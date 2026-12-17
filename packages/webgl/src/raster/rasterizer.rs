@@ -325,6 +325,133 @@ fn separable_try_2x2(
 /// `0` = per-pixel lanes (`vrs_2x2` off), `1` = 2x2 variable-rate lanes.
 const SEPARABLE_TRY: [SeparableTryFn; 2] = [separable_try_native, separable_try_2x2];
 
+/// Runtime-indexed tables retaining the large draw setup, binning, and raster passes
+/// out of `draw_primitives_with`; wasm-opt single-caller inlining ignores
+/// `#[inline(never)]`.
+type RasterNewFn = for<'a> fn(
+    &'a mut DrawCtx<'a>,
+    &'a [PreparedTri],
+    &'a [f32],
+    &'a mut Batch,
+    &'a mut RenderTarget,
+    Option<&'a mut TileCache>,
+    &'a mut ShaderVm,
+    Option<&'a NativeFragKernel>,
+    &'a mut HizState,
+    &'a mut VrsConsts,
+    &'a mut Rect,
+) -> Raster<'a>;
+
+#[allow(clippy::too_many_arguments)]
+fn raster_new_cached<'a>(
+    ctx: &'a mut DrawCtx<'a>,
+    tris: &'a [PreparedTri],
+    vary: &'a [f32],
+    batch: &'a mut Batch,
+    target: &'a mut RenderTarget,
+    cache: Option<&'a mut TileCache>,
+    vm: &'a mut ShaderVm,
+    native_kernel: Option<&'a NativeFragKernel>,
+    hiz: &'a mut HizState,
+    consts: &'a mut VrsConsts,
+    tile: &'a mut Rect,
+) -> Raster<'a> {
+    Raster::new(
+        ctx,
+        tris,
+        vary,
+        batch,
+        target,
+        cache,
+        vm,
+        native_kernel,
+        hiz,
+        consts,
+        tile,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_new_uncached<'a>(
+    ctx: &'a mut DrawCtx<'a>,
+    tris: &'a [PreparedTri],
+    vary: &'a [f32],
+    batch: &'a mut Batch,
+    target: &'a mut RenderTarget,
+    _cache: Option<&'a mut TileCache>,
+    vm: &'a mut ShaderVm,
+    native_kernel: Option<&'a NativeFragKernel>,
+    hiz: &'a mut HizState,
+    consts: &'a mut VrsConsts,
+    tile: &'a mut Rect,
+) -> Raster<'a> {
+    Raster::new(
+        ctx,
+        tris,
+        vary,
+        batch,
+        target,
+        None,
+        vm,
+        native_kernel,
+        hiz,
+        consts,
+        tile,
+    )
+}
+
+/// `0` = target tile cache unused, `1` = tiled draw.
+const RASTER_NEW: [RasterNewFn; 2] = [raster_new_uncached, raster_new_cached];
+
+/// `0` = empty bin list, `1` = scattered tile bins.
+type RasterRunFn = for<'a, 'b, 'c, 'd> fn(&'a mut Raster<'b>, &'c [u32], &'d [u32], i32);
+
+fn raster_run_empty<'a, 'b, 'c, 'd>(
+    raster: &'a mut Raster<'b>,
+    _bin_tris: &'c [u32],
+    _bin_offsets: &'d [u32],
+    _tiles_x: i32,
+) {
+    raster.run(&[], &[], 0);
+}
+
+fn raster_run_entry<'a, 'b, 'c, 'd>(
+    raster: &'a mut Raster<'b>,
+    bin_tris: &'c [u32],
+    bin_offsets: &'d [u32],
+    tiles_x: i32,
+) {
+    raster.run(bin_tris, bin_offsets, tiles_x);
+}
+
+const RASTER_RUN: [RasterRunFn; 2] = [raster_run_empty, raster_run_entry];
+
+/// `0` = fewer than eight triangles (no sort), `1` = sort then build bins.
+type RasterBinsFn = fn(&mut Rasterizer, &DrawState, &CompiledProgram, usize, i32);
+
+fn prepare_bins_small(
+    rasterizer: &mut Rasterizer,
+    _state: &DrawState,
+    _program: &CompiledProgram,
+    tile_count: usize,
+    tiles_x: i32,
+) {
+    rasterizer.build_bins(tile_count, tiles_x);
+}
+
+fn prepare_bins_sorted(
+    rasterizer: &mut Rasterizer,
+    state: &DrawState,
+    program: &CompiledProgram,
+    tile_count: usize,
+    tiles_x: i32,
+) {
+    rasterizer.sort_front_to_back(state, program);
+    rasterizer.build_bins(tile_count, tiles_x);
+}
+
+const RASTER_BINS: [RasterBinsFn; 2] = [prepare_bins_small, prepare_bins_sorted];
+
 impl Rasterizer {
     /// Caps the scratch one draw may allocate. Defaults to unlimited.
     pub fn set_max_scratch_bytes(&mut self, max_bytes: usize) {
@@ -592,14 +719,13 @@ impl Rasterizer {
             state,
             target,
         );
-        let color_is_rgba8 = matches!(
-            target.colors[0].as_ref(),
-            Some(plane) if plane.format() == ColorFormat::Rgba8
-        );
-        let color_is_rgba32f = matches!(
-            target.colors[0].as_ref(),
-            Some(plane) if plane.format() == ColorFormat::Rgba32F
-        );
+        let color_format = target
+            .colors
+            .first()
+            .and_then(Option::as_ref)
+            .map(ColorPlane::format);
+        let color_is_rgba8 = color_format == Some(ColorFormat::Rgba8);
+        let color_is_rgba32f = color_format == Some(ColorFormat::Rgba32F);
         let single_f32 = color_is_rgba32f
             && writes_color
             && color_outputs == 1
@@ -715,6 +841,8 @@ impl Rasterizer {
             target.mark_frame_dirty_all();
         }
         self.batch.reset(vary_stride);
+        let mut tiles_x = 0i32;
+        let mut tile_count = 0usize;
         // One `Raster` binding across all modes keeps the hot-path frame small.
         let mut raster;
         match mode {
@@ -722,7 +850,7 @@ impl Rasterizer {
             | PrimitiveMode::Lines
             | PrimitiveMode::LineStrip
             | PrimitiveMode::LineLoop => {
-                raster = Raster::new(
+                raster = RASTER_NEW[usize::from(use_cache)](
                     &mut ctx,
                     &[],
                     &[],
@@ -739,9 +867,9 @@ impl Rasterizer {
             PrimitiveMode::Triangles
             | PrimitiveMode::TriangleStrip
             | PrimitiveMode::TriangleFan => {
-                let tiles_x = (clip.w + TILE_SIZE - 1) / TILE_SIZE;
+                tiles_x = (clip.w + TILE_SIZE - 1) / TILE_SIZE;
                 let tiles_y = (clip.h + TILE_SIZE - 1) / TILE_SIZE;
-                let tile_count = (tiles_x * tiles_y).max(0) as usize;
+                tile_count = (tiles_x * tiles_y).max(0) as usize;
                 self.tris.clear();
                 self.sort_active = false;
                 self.vary.clear();
@@ -751,8 +879,6 @@ impl Rasterizer {
                 if self.bin_counts.len() < tile_count {
                     self.bin_counts.resize(tile_count, 0);
                 }
-                let per_tri = Self::per_tri_scratch_bytes(vary_stride);
-                let bin_counts_bytes = tile_count.saturating_mul(core::mem::size_of::<u32>());
                 let proj_bytes = match indexed {
                     Some(idx) => match idx
                         .unique_len
@@ -767,20 +893,26 @@ impl Rasterizer {
                     },
                     None => 0,
                 };
-                let max_tris = match per_tri {
-                    Some(per) if per > 0 => {
-                        self.max_scratch_bytes
-                            .saturating_sub(bin_counts_bytes)
-                            .saturating_sub(proj_bytes)
-                            / per
-                    }
-                    _ => 0,
+                let (max_tris, vary_cap) = if self.max_scratch_bytes == usize::MAX {
+                    (usize::MAX, usize::MAX)
+                } else {
+                    let per_tri = Self::per_tri_scratch_bytes(vary_stride);
+                    let bin_counts_bytes = tile_count.saturating_mul(core::mem::size_of::<u32>());
+                    let max_tris = match per_tri {
+                        Some(per) if per > 0 => {
+                            self.max_scratch_bytes
+                                .saturating_sub(bin_counts_bytes)
+                                .saturating_sub(proj_bytes)
+                                / per
+                        }
+                        _ => 0,
+                    };
+                    let vary_cap = max_tris
+                        .checked_mul(vary_stride)
+                        .and_then(|n| n.checked_mul(3))
+                        .unwrap_or(usize::MAX);
+                    (max_tris, vary_cap)
                 };
-                let vary_cap = max_tris
-                    .checked_mul(vary_stride)
-                    .and_then(|n| n.checked_mul(3))
-                    .unwrap_or(usize::MAX);
-                self.proj_verts.clear();
                 let oom = {
                     let clip_scratch = &mut *self.clip_scratch;
                     let proj_verts = &mut self.proj_verts;
@@ -815,11 +947,13 @@ impl Rasterizer {
                     self.last_draw_oom = true;
                     return;
                 }
+                if self.tris.is_empty() {
+                    return;
+                }
                 if !frag_depth && !stencil_on && !force_vm && preset_kernel.is_none() {
                     self.recognize_native_kernel(program, writes_color);
                 }
-                if !self.tris.is_empty()
-                    && self.tris.len() <= 2
+                if self.tris.len() <= 2
                     && writes_color
                     && color_outputs == 1
                     && !state.depth.test_enabled
@@ -849,8 +983,9 @@ impl Rasterizer {
                         return;
                     }
                 }
-                self.sort_front_to_back(state, program);
-                self.build_bins(tile_count, tiles_x);
+                RASTER_BINS[usize::from(self.tris.len() >= 8)](
+                    self, state, program, tile_count, tiles_x,
+                );
                 if self.last_draw_oom {
                     return;
                 }
@@ -870,7 +1005,7 @@ impl Rasterizer {
                 } else {
                     None
                 };
-                raster = Raster::new(
+                raster = RASTER_NEW[usize::from(use_cache)](
                     &mut ctx,
                     &self.tris,
                     &self.vary,
@@ -896,11 +1031,9 @@ impl Rasterizer {
             PrimitiveMode::Triangles
             | PrimitiveMode::TriangleStrip
             | PrimitiveMode::TriangleFan => {
-                let tiles_x = (clip.w + TILE_SIZE - 1) / TILE_SIZE;
-                let tiles_y = (clip.h + TILE_SIZE - 1) / TILE_SIZE;
-                let tile_count = (tiles_x * tiles_y).max(0) as usize;
                 let total = self.bin_offsets[tile_count] as usize;
-                raster.run(
+                RASTER_RUN[usize::from(total != 0)](
+                    &mut raster,
                     &self.bin_tris[..total],
                     &self.bin_offsets[..tile_count + 1],
                     tiles_x,
@@ -1122,6 +1255,9 @@ impl Rasterizer {
 
     /// True when the live scratch, including `total` bin entries, fits the cap.
     pub(super) fn bins_fit_scratch(&self, total: usize, tile_count: usize) -> bool {
+        if self.max_scratch_bytes == usize::MAX {
+            return true;
+        }
         let bytes = (|| -> Option<usize> {
             let tris = self
                 .tris
@@ -2067,5 +2203,206 @@ void main() {
         );
         assert_bin_counts_clean(&shared, "lines draw");
         assert_same(&line_target, &want_line, "lines draw");
+    }
+
+    #[test]
+    fn draws_that_emit_no_triangles_keep_bins_clean() {
+        let prog = program();
+        let slots = (prog.total_varying_slots as usize).min(MAX_VARYING_SLOTS);
+        let stride = CLIP_HEADER_FLOATS + slots;
+        let corners = [
+            [-0.5f32, -0.5, 0.0, 1.0],
+            [0.5, -0.5, 0.0, 1.0],
+            [0.0, 0.5, 0.0, 1.0],
+        ];
+        let mut rows = Vec::new();
+        for (i, clip) in corners.iter().enumerate() {
+            push_row(&mut rows, *clip, i as f32, slots);
+        }
+        let mut culled_st = state(64, 64, false);
+        culled_st.cull_mode = CullMode::FrontAndBack;
+        let mut target = RenderTarget::new(64, 64, true, false).expect("target");
+        let mut raster = Rasterizer::new();
+        let mut vm = ShaderVm::new();
+        draw_direct(
+            &mut raster,
+            &mut vm,
+            &prog,
+            &culled_st,
+            &mut target,
+            PrimitiveMode::Triangles,
+            &rows,
+            stride,
+        );
+        assert!(raster.tris.is_empty(), "culled triangle must emit nothing");
+        assert!(!raster.last_draw_oom(), "culled draw must not OOM");
+        assert_bin_counts_clean(&raster, "culled draw");
+        assert!(
+            target
+                .primary_rgba8()
+                .expect("rgba8")
+                .iter()
+                .all(|&b| b == 0),
+            "culled draw painted pixels"
+        );
+
+        draw_direct(
+            &mut raster,
+            &mut vm,
+            &prog,
+            &culled_st,
+            &mut target,
+            PrimitiveMode::Triangles,
+            &[],
+            stride,
+        );
+        assert_bin_counts_clean(&raster, "empty vertex draw");
+        assert!(!raster.last_draw_oom(), "empty draw must not OOM");
+    }
+
+    #[test]
+    fn multi_tile_clipped_draw_bins_and_matches_untiled_reference() {
+        let prog = program();
+        let slots = (prog.total_varying_slots as usize).min(MAX_VARYING_SLOTS);
+        let stride = CLIP_HEADER_FLOATS + slots;
+        let clips = [
+            [-1.5f32, -1.5, 0.0, 1.0],
+            [1.5, -1.5, 0.0, 1.0],
+            [0.0, 1.5, 0.0, 1.0],
+        ];
+        let mut rows = Vec::new();
+        for (i, clip) in clips.iter().enumerate() {
+            push_row(&mut rows, *clip, i as f32, slots);
+        }
+        let st = state(96, 64, true);
+        let mut target = RenderTarget::new(96, 64, true, false).expect("target");
+        let mut raster = Rasterizer::new();
+        let mut vm = ShaderVm::new();
+        draw_direct(
+            &mut raster,
+            &mut vm,
+            &prog,
+            &st,
+            &mut target,
+            PrimitiveMode::Triangles,
+            &rows,
+            stride,
+        );
+        assert!(!raster.last_draw_oom(), "clipped draw must fit");
+        assert_eq!(raster.tris.len(), 1, "one clipped triangle expected");
+        let tiles_x = (96 + TILE_SIZE - 1) / TILE_SIZE;
+        let tiles_y = (64 + TILE_SIZE - 1) / TILE_SIZE;
+        let tile_count = (tiles_x * tiles_y) as usize;
+        let total = raster.bin_offsets[tile_count] as usize;
+        assert!(
+            total > 1 && total <= tile_count,
+            "clipped triangle must span several tiles, got {total}"
+        );
+        assert!(
+            raster.bin_offsets[..=tile_count]
+                .windows(2)
+                .all(|pair| pair[0] <= pair[1]),
+            "bin offsets must be monotonic"
+        );
+        assert!(
+            raster.bin_tris[..total].iter().all(|&tri| tri == 0),
+            "single triangle bin must hold only index 0"
+        );
+        assert_bin_counts_clean(&raster, "multi-tile clipped draw");
+        assert!(
+            target
+                .primary_rgba8()
+                .expect("rgba8")
+                .iter()
+                .any(|&b| b != 0),
+            "clipped draw painted nothing"
+        );
+
+        let mut want_target = RenderTarget::new(96, 64, true, false).expect("target");
+        let mut want = Rasterizer::new();
+        want.set_force_untiled(true);
+        let mut want_vm = ShaderVm::new();
+        draw_direct(
+            &mut want,
+            &mut want_vm,
+            &prog,
+            &st,
+            &mut want_target,
+            PrimitiveMode::Triangles,
+            &rows,
+            stride,
+        );
+        assert_same(&target, &want_target, "multi-tile clipped draw");
+    }
+
+    #[test]
+    fn sorted_bins_follow_z_order_and_match_unsorted_render() {
+        let prog = program();
+        let slots = (prog.total_varying_slots as usize).min(MAX_VARYING_SLOTS);
+        let stride = CLIP_HEADER_FLOATS + slots;
+        let base = [
+            [-0.8f32, -0.8, 0.0, 1.0],
+            [0.8, -0.8, 0.0, 1.0],
+            [0.0, 0.8, 0.0, 1.0],
+        ];
+        let order = [5.0f32, 2.0, 7.0, 0.0, 4.0, 1.0, 6.0, 3.0];
+        let mut rows = Vec::new();
+        for (tri, slot) in order.iter().enumerate() {
+            let z = -0.8 + slot * 0.1;
+            for (v, p) in base.iter().enumerate() {
+                push_row(&mut rows, [p[0], p[1], z, 1.0], (tri * 3 + v) as f32, slots);
+            }
+        }
+        let st = state(32, 32, true);
+        let mut target = RenderTarget::new(32, 32, true, false).expect("target");
+        let mut raster = Rasterizer::new();
+        let mut vm = ShaderVm::new();
+        draw_direct(
+            &mut raster,
+            &mut vm,
+            &prog,
+            &st,
+            &mut target,
+            PrimitiveMode::Triangles,
+            &rows,
+            stride,
+        );
+        assert!(!raster.last_draw_oom(), "sorted draw must fit");
+        assert_eq!(raster.tris.len(), order.len());
+        assert!(raster.sort_active, "front-to-back sort must be active");
+        let tile_count = 1usize;
+        let total = raster.bin_offsets[tile_count] as usize;
+        assert_eq!(total, order.len(), "every triangle must bin in the tile");
+        let mut prev_z = f32::NEG_INFINITY;
+        for &tri in &raster.bin_tris[..total] {
+            let z = raster.tris[tri as usize].z[0];
+            assert!(z >= prev_z, "bins must run nearest-first");
+            prev_z = z;
+        }
+        assert_bin_counts_clean(&raster, "sorted draw");
+
+        let mut want_target = RenderTarget::new(32, 32, true, false).expect("target");
+        let mut want = Rasterizer::new();
+        want.set_front_to_back_sort(false);
+        let mut want_vm = ShaderVm::new();
+        draw_direct(
+            &mut want,
+            &mut want_vm,
+            &prog,
+            &st,
+            &mut want_target,
+            PrimitiveMode::Triangles,
+            &rows,
+            stride,
+        );
+        assert!(
+            target
+                .primary_rgba8()
+                .expect("rgba8")
+                .iter()
+                .any(|&b| b != 0),
+            "sorted draw painted nothing"
+        );
+        assert_same(&target, &want_target, "sorted draw");
     }
 }

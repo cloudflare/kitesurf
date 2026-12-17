@@ -106,27 +106,42 @@ impl TileRange {
 }
 
 /// Edge planes `a*x + b*y + c` of the stored normalized triangle vertices, matching
-/// `PreparedTri::edge` bit for bit.
-fn tile_edges(pos: [[f32; 2]; 3]) -> [(f32, f32, f32); 3] {
+/// `PreparedTri::edge` bit for bit, plus the most positive tile corner per edge.
+#[derive(Clone, Copy)]
+struct RejectEdge {
+    a: f32,
+    b: f32,
+    c: f32,
+    px: i32,
+    py: i32,
+}
+
+/// Builds the edge planes and corner offsets used to reject empty tiles.
+fn reject_edges(pos: [[f32; 2]; 3]) -> [RejectEdge; 3] {
     core::array::from_fn(|i| {
         let p = pos[i];
         let q = pos[(i + 1) % 3];
-        (p[1] - q[1], q[0] - p[0], p[0] * q[1] - q[0] * p[1])
+        let a = p[1] - q[1];
+        let b = q[0] - p[0];
+        RejectEdge {
+            a,
+            b,
+            c: p[0] * q[1] - q[0] * p[1],
+            px: if a >= 0.0 { TILE_SIZE - 1 } else { 0 },
+            py: if b >= 0.0 { TILE_SIZE - 1 } else { 0 },
+        }
     })
 }
 
 /// True when no edge rejects the tile, evaluating each edge at its most positive
 /// corner pixel centre with the rasterizer's own arithmetic and rounding order.
-fn tile_passes(edges: &[(f32, f32, f32); 3], range: &TileRange, tx: i32, ty: i32) -> bool {
-    let [ox, oy] = range.tile_origin();
-    for &(a, b, c) in edges {
-        let px = if a >= 0.0 { TILE_SIZE - 1 } else { 0 };
-        let py = if b >= 0.0 { TILE_SIZE - 1 } else { 0 };
-        let x = (ox + tx * TILE_SIZE + px) as f32 + 0.5;
-        let y = (oy + ty * TILE_SIZE + py) as f32 + 0.5;
-        let by = b * y;
-        let ey = by + c;
-        let ax = a * x;
+fn tile_passes(edges: &[RejectEdge; 3], ox: i32, oy: i32, tx: i32, ty: i32) -> bool {
+    for edge in edges {
+        let x = (ox + tx * TILE_SIZE + edge.px) as f32 + 0.5;
+        let y = (oy + ty * TILE_SIZE + edge.py) as f32 + 0.5;
+        let by = edge.b * y;
+        let ey = by + edge.c;
+        let ax = edge.a * x;
         let e = ax + ey;
         if e < -TILE_REJECT_EPS {
             return false;
@@ -138,16 +153,20 @@ fn tile_passes(edges: &[(f32, f32, f32); 3], range: &TileRange, tx: i32, ty: i32
 /// Adds one to the bin count of every non-rejected tile in `range`.
 fn count_tri_bins_reject(bin_counts: &mut [u32], tiles_x: i32, range: &TileRange) {
     let [tx0, ty0, tx1, ty1] = range.tile_bounds();
-    let edges = tile_edges(range.pos);
+    let edges = reject_edges(range.pos);
+    let [ox, oy] = range.tile_origin();
+    let span = (tx1 - tx0 + 1) as usize;
     for ty in ty0..=ty1 {
-        for tx in tx0..=tx1 {
-            if !tile_passes(&edges, range, tx, ty) {
-                continue;
-            }
-            let Ok(tile) = usize::try_from(ty * tiles_x + tx) else {
-                continue;
-            };
-            if let Some(count) = bin_counts.get_mut(tile) {
+        let Ok(start) = usize::try_from(ty * tiles_x + tx0) else {
+            continue;
+        };
+        let end = start.saturating_add(span).min(bin_counts.len());
+        let Some(row) = bin_counts.get_mut(start..end) else {
+            continue;
+        };
+        for (offset, count) in row.iter_mut().enumerate() {
+            let tx = tx0 + offset as i32;
+            if tile_passes(&edges, ox, oy, tx, ty) {
                 *count += 1;
             }
         }
@@ -224,29 +243,63 @@ pub(super) fn scatter_tri_bins(
     range: TileRange,
 ) {
     let [tx0, ty0, tx1, ty1] = range.tile_bounds();
+    if tx0 == tx1 && ty0 == ty1 {
+        let Ok(tile) = usize::try_from(ty0 * tiles_x + tx0) else {
+            return;
+        };
+        let Some(slot) = bin_cursor.get_mut(tile) else {
+            return;
+        };
+        let at = *slot as usize;
+        if let Some(dst) = bin_tris.get_mut(at) {
+            *dst = tri;
+            *slot += 1;
+        }
+        return;
+    }
     let edges = if range.rejects() {
-        Some(tile_edges(range.pos))
+        Some(reject_edges(range.pos))
     } else {
         None
     };
-    for ty in ty0..=ty1 {
-        for tx in tx0..=tx1 {
-            if let Some(edges) = &edges {
-                if !tile_passes(edges, &range, tx, ty) {
-                    continue;
-                }
-            }
-            let tile = ty * tiles_x + tx;
-            if tile < 0 {
-                continue;
-            }
-            let Some(slot) = bin_cursor.get_mut(tile as usize) else {
+    let [ox, oy] = range.tile_origin();
+    let span = (tx1 - tx0 + 1) as usize;
+    if let Some(edges) = &edges {
+        for ty in ty0..=ty1 {
+            let Ok(start) = usize::try_from(ty * tiles_x + tx0) else {
                 continue;
             };
-            let at = *slot as usize;
-            if let Some(dst) = bin_tris.get_mut(at) {
-                *dst = tri;
-                *slot += 1;
+            let end = start.saturating_add(span).min(bin_cursor.len());
+            let Some(row) = bin_cursor.get_mut(start..end) else {
+                continue;
+            };
+            for (offset, slot) in row.iter_mut().enumerate() {
+                let tx = tx0 + offset as i32;
+                if !tile_passes(edges, ox, oy, tx, ty) {
+                    continue;
+                }
+                let at = *slot as usize;
+                if let Some(dst) = bin_tris.get_mut(at) {
+                    *dst = tri;
+                    *slot += 1;
+                }
+            }
+        }
+    } else {
+        for ty in ty0..=ty1 {
+            let Ok(start) = usize::try_from(ty * tiles_x + tx0) else {
+                continue;
+            };
+            let end = start.saturating_add(span).min(bin_cursor.len());
+            let Some(row) = bin_cursor.get_mut(start..end) else {
+                continue;
+            };
+            for slot in row {
+                let at = *slot as usize;
+                if let Some(dst) = bin_tris.get_mut(at) {
+                    *dst = tri;
+                    *slot += 1;
+                }
             }
         }
     }
@@ -340,10 +393,11 @@ impl Binner<'_> {
                 tris <= self.tris_cap
                     && vary <= self.vary_cap
                     && tiles <= self.tris_cap
-                    && matches!(
-                        self.scratch_bytes(tris, vary, tiles),
-                        Some(bytes) if bytes <= self.max_scratch_bytes
-                    )
+                    && (self.max_scratch_bytes == usize::MAX
+                        || matches!(
+                            self.scratch_bytes(tris, vary, tiles),
+                            Some(bytes) if bytes <= self.max_scratch_bytes
+                        ))
             }
             _ => false,
         };
@@ -1142,14 +1196,14 @@ impl Binner<'_> {
         let (ty0, ty1) = ((y0 - clip.y) / TILE_SIZE, (y1 - 1 - clip.y) / TILE_SIZE);
         let range = TileRange::new(tx0, ty0, tx1, ty1, [clip.x, clip.y], pos);
         self.tri_tiles.push(range);
-        if range.rejects() {
-            count_tri_bins_reject(self.bin_counts, self.tiles_x, &range);
-        } else if tx0 == tx1 && ty0 == ty1 {
+        if tx0 == tx1 && ty0 == ty1 {
             if let Ok(tile) = usize::try_from(ty0 * self.tiles_x + tx0) {
                 if let Some(count) = self.bin_counts.get_mut(tile) {
                     *count += 1;
                 }
             }
+        } else if range.rejects() {
+            count_tri_bins_reject(self.bin_counts, self.tiles_x, &range);
         } else {
             count_tri_bins(self.bin_counts, self.tiles_x, tx0, ty0, tx1, ty1);
         }
@@ -1230,5 +1284,125 @@ impl Binner<'_> {
         let slope = dzdx.abs().max(dzdy.abs());
         let r = 1.0 / 16_777_216.0;
         state.polygon_offset_factor * slope + state.polygon_offset_units * r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rasterizer() -> Rasterizer {
+        Rasterizer::new()
+    }
+
+    fn tile_range(tx0: i32, ty0: i32, tx1: i32, ty1: i32) -> TileRange {
+        TileRange::new(tx0, ty0, tx1, ty1, [0, 0], None)
+    }
+
+    #[test]
+    fn build_bins_empty_clears_counts_and_writes_zero_offsets() {
+        let mut r = rasterizer();
+        r.bin_counts = vec![0; 4];
+        r.build_bins(4, 2);
+        assert_eq!(&r.bin_offsets[..=4], &[0, 0, 0, 0, 0]);
+        assert_eq!(&r.bin_cursor[..4], &[0, 0, 0, 0]);
+        assert!(r.bin_tris.is_empty());
+        assert!(r.bin_counts[..4].iter().all(|&count| count == 0));
+    }
+
+    #[test]
+    fn build_bins_single_tile_scatters_triangle_index() {
+        let mut r = rasterizer();
+        r.bin_counts = vec![0, 1, 0, 0];
+        r.tri_tiles = vec![tile_range(1, 0, 1, 0)];
+        r.build_bins(4, 2);
+        assert_eq!(&r.bin_offsets[..=4], &[0, 0, 1, 1, 1]);
+        assert_eq!(&r.bin_cursor[..4], &[0, 1, 1, 1]);
+        assert_eq!(&r.bin_tris[..1], &[0]);
+        assert!(r.bin_counts[..4].iter().all(|&count| count == 0));
+    }
+
+    #[test]
+    fn build_bins_multi_tile_fills_each_touched_tile() {
+        let mut r = rasterizer();
+        r.bin_counts = vec![2, 1, 1, 0];
+        r.tri_tiles = vec![tile_range(0, 0, 1, 0), tile_range(0, 0, 0, 1)];
+        r.build_bins(4, 2);
+        assert_eq!(&r.bin_offsets[..=4], &[0, 2, 3, 4, 4]);
+        assert_eq!(&r.bin_cursor[..4], &[2, 3, 4, 4]);
+        assert_eq!(&r.bin_tris[..4], &[0, 1, 0, 1]);
+        assert!(r.bin_counts[..4].iter().all(|&count| count == 0));
+    }
+
+    #[test]
+    fn build_bins_front_to_back_order_uses_sort_order() {
+        let mut r = rasterizer();
+        r.bin_counts = vec![2, 1, 1, 0];
+        r.tri_tiles = vec![tile_range(0, 0, 1, 0), tile_range(0, 0, 0, 1)];
+        r.sort_active = true;
+        r.sort_a = vec![(1u64 << 32) | 1, 2u64 << 32];
+        r.build_bins(4, 2);
+        assert_eq!(&r.bin_offsets[..=4], &[0, 2, 3, 4, 4]);
+        assert_eq!(&r.bin_tris[..4], &[1, 0, 0, 1]);
+        assert!(r.bin_counts[..4].iter().all(|&count| count == 0));
+    }
+
+    #[test]
+    fn build_bins_clipped_and_out_of_bounds_tiles_are_skipped() {
+        let range = tile_range(1, 1, 3, 2);
+        let mut raster = rasterizer();
+        raster.bin_counts = vec![0; 4];
+        count_tri_bins(&mut raster.bin_counts, 2, 1, 1, 3, 2);
+        assert_eq!(&raster.bin_counts[..4], &[0, 0, 0, 1]);
+        let mut cursor = [0u32, 0, 0, 0];
+        let mut bins = [9u32; 1];
+        scatter_tri_bins(&mut cursor, &mut bins, 2, 7, range);
+        assert_eq!(cursor, [0, 0, 0, 1]);
+        assert_eq!(bins, [7]);
+
+        let mut clipped = rasterizer();
+        clipped.bin_counts = vec![0, 0, 0, 1];
+        clipped.tri_tiles = vec![range];
+        clipped.build_bins(4, 2);
+        assert_eq!(&clipped.bin_offsets[..=4], &[0, 0, 0, 0, 1]);
+        assert_eq!(&clipped.bin_cursor[..4], &[0, 0, 0, 1]);
+        assert_eq!(&clipped.bin_tris[..1], &[0]);
+        assert!(clipped.bin_counts[..4].iter().all(|&count| count == 0));
+
+        let mut flat = [0u32; 4];
+        count_tri_bins(&mut flat, 2, 0, 0, 1, 1);
+        assert_eq!(flat, [1, 1, 1, 1]);
+        let mut reject_counts = [0u32; 4];
+        let reject_range = TileRange::new(
+            0,
+            0,
+            1,
+            1,
+            [0, 0],
+            Some([[0.0, 0.0], [40.0, 0.0], [0.0, 40.0]]),
+        );
+        count_tri_bins_reject(&mut reject_counts, 2, &reject_range);
+        assert_eq!(reject_counts, [1, 1, 1, 0]);
+        let mut cursor = [0u32, 1, 2, 3];
+        let mut bins = [9u32; 3];
+        scatter_tri_bins(&mut cursor, &mut bins, 2, 5, reject_range);
+        assert_eq!(cursor, [1, 2, 3, 3]);
+        assert_eq!(bins, [5, 5, 5]);
+
+        let mut rejected = rasterizer();
+        rejected.bin_counts = vec![1, 1, 1, 0];
+        rejected.tri_tiles = vec![reject_range];
+        rejected.build_bins(4, 2);
+        assert_eq!(&rejected.bin_offsets[..=4], &[0, 1, 2, 3, 3]);
+        assert_eq!(&rejected.bin_cursor[..4], &[1, 2, 3, 3]);
+        assert_eq!(&rejected.bin_tris[..3], &[0, 0, 0]);
+        assert!(rejected.bin_counts[..4].iter().all(|&count| count == 0));
+
+        let single = tile_range(0, 1, 0, 1);
+        let mut cursor = [0u32, 0, 0, 0];
+        let mut bins = [9u32; 1];
+        scatter_tri_bins(&mut cursor, &mut bins, 2, 3, single);
+        assert_eq!(cursor, [0, 0, 1, 0]);
+        assert_eq!(bins, [3]);
     }
 }
