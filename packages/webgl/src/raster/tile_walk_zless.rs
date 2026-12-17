@@ -297,6 +297,17 @@ impl TriRowCtx {
 /// Static disabled context for covered walks that never consult a row span.
 pub(super) static DISABLED_SPAN_CTX: TriRowCtx = TriRowCtx::disabled();
 
+/// Clipped tile AABB size at which analytic row spans pay for their setup: eight quads wide
+/// and six quad rows tall, so at least 48 quads are pruned before the f64 setup is amortized.
+const ZLESS_SPAN_MIN_W: i32 = 16;
+const ZLESS_SPAN_MIN_H: i32 = 12;
+
+/// True when the clipped tile box is large enough for analytic row spans to pay off.
+#[inline(always)]
+pub(super) fn zless_use_row_spans(x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    x1 - x0 >= ZLESS_SPAN_MIN_W && y1 - y0 >= ZLESS_SPAN_MIN_H
+}
+
 /// Builds the analytic span context for one clipped tile box, skipping tiny or
 /// overflowing triangles so the walk falls back to the full AABB.
 #[inline(never)]
@@ -440,6 +451,62 @@ pub(super) fn tri_row_span(ctx: &TriRowCtx, y: i32, dy: i32, x_start: i32, step:
         return pack_row_span(x_start, span0, span1, x_start, x_start);
     }
     pack_row_span(x_start, span0, span1, full0, full1)
+}
+
+/// Runtime-indexed wide-box span dispatch, so `wasm-opt` cannot re-inline the analytic
+/// loop into the small-box walk and restore its frame and register pressure.
+type ZlessWideFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri);
+
+fn zless_wide_less_fine_nocache(r: &mut Raster<'_>, t: &PreparedTri) {
+    r.zless_span_wide::<false, false, false>(t);
+}
+fn zless_wide_less_vrs_nocache(r: &mut Raster<'_>, t: &PreparedTri) {
+    r.zless_span_wide::<false, true, false>(t);
+}
+fn zless_wide_less_fine_cached(r: &mut Raster<'_>, t: &PreparedTri) {
+    r.zless_span_wide::<false, false, true>(t);
+}
+fn zless_wide_less_vrs_cached(r: &mut Raster<'_>, t: &PreparedTri) {
+    r.zless_span_wide::<false, true, true>(t);
+}
+fn zless_wide_lequal_fine_nocache(r: &mut Raster<'_>, t: &PreparedTri) {
+    r.zless_span_wide::<true, false, false>(t);
+}
+fn zless_wide_lequal_vrs_nocache(r: &mut Raster<'_>, t: &PreparedTri) {
+    r.zless_span_wide::<true, true, false>(t);
+}
+fn zless_wide_lequal_fine_cached(r: &mut Raster<'_>, t: &PreparedTri) {
+    r.zless_span_wide::<true, false, true>(t);
+}
+fn zless_wide_lequal_vrs_cached(r: &mut Raster<'_>, t: &PreparedTri) {
+    r.zless_span_wide::<true, true, true>(t);
+}
+
+/// Index is `(lequal << 2) | (vrs << 1) | cached`.
+const ZLESS_WIDE: [ZlessWideFn; 8] = [
+    zless_wide_less_fine_nocache,
+    zless_wide_less_fine_cached,
+    zless_wide_less_vrs_nocache,
+    zless_wide_less_vrs_cached,
+    zless_wide_lequal_fine_nocache,
+    zless_wide_lequal_fine_cached,
+    zless_wide_lequal_vrs_nocache,
+    zless_wide_lequal_vrs_cached,
+];
+
+/// Dispatches wide boxes through the table from runtime flags, so `wasm-opt` keeps the
+/// analytic loop out of the small-box callers and never folds the table index.
+#[cold]
+#[inline(never)]
+fn zless_span_wide_dispatch(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    lequal: bool,
+    vrs: bool,
+    cached: bool,
+) {
+    let idx = ((lequal as usize) << 2) | ((vrs as usize) << 1) | (cached as usize);
+    ZLESS_WIDE[idx](r, t);
 }
 
 /// Runtime-indexed uncached early-Z span dispatch, so each of the eight monomorphized walks
@@ -714,6 +781,105 @@ impl<'a> Raster<'a> {
         }
     }
 
+    /// Wide-box early-Z quad walk with analytic per-row span clipping. Outlined through
+    /// `ZLESS_WIDE` so narrow boxes keep the unclipped-AABB loop and its register allocation.
+    #[inline(never)]
+    fn zless_span_wide<const LEQUAL: bool, const VRS: bool, const CACHED: bool>(
+        &mut self,
+        tri: &PreparedTri,
+    ) {
+        let (x0, y0, x1, y1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
+        let stride = self.ctx.vary_stride;
+        let vary = self.vary;
+        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else {
+            return;
+        };
+        let ctx = tri_row_ctx(tri, x0, y0, x1, y1);
+        let tile = *self.tile;
+        let skip_blocks = self.hiz_skip_mask::<LEQUAL>(tri);
+        let bx0 = ((x0 - tile.x) >> 3) as u32;
+        let bx1 = ((x1 - 1 - tile.x) >> 3) as u32;
+        let x_blocks = ((1u16 << (bx1 - bx0 + 1)) - 1) << bx0;
+        let x_start = x0 & !1;
+        let x_int0 = (x0 + 1) & !1;
+        let x_int1 = x1 - 1;
+        let mut qy = y0 & !1;
+        while qy < y1 {
+            let ly = qy - tile.y;
+            if skip_blocks != 0 && (ly as u32) < TILE_SIZE as u32 && (ly & 7) == 0 {
+                let by = (ly >> 3) as u32;
+                let row = x_blocks << (by << 2);
+                if skip_blocks & row == row {
+                    #[cfg(test)]
+                    if let Some(cache) = self.cache.as_mut() {
+                        let rows = ((y1.min(qy + 8) - qy + 1) / 2) as usize;
+                        let cols = ((x1 - x_start + 1) / 2) as usize;
+                        cache.hiz_skips += rows * cols;
+                    }
+                    qy += 8;
+                    continue;
+                }
+            }
+            let packed = tri_row_span(&ctx, qy, 1, x_start, 2);
+            let span_x0 = x_start + (packed as u16 as i32);
+            let span_x1 = x_start + ((packed >> 16) as u16 as i32);
+            if span_x0 >= span_x1 {
+                qy += 2;
+                continue;
+            }
+            let ys = quad_ys(qy, &self.zless);
+            self.zless.ey = [
+                self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
+                self.zless.eb[1].mul(ys).add(self.zless.ec[1]),
+                self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
+            ];
+            let pair_y = (ly as u32) < (TILE_SIZE - 1) as u32;
+            let row_interior = qy >= y0 && qy + 1 < y1;
+            let row_skip = if skip_blocks != 0 && (ly & 7) != 7 {
+                let by = ((ly as u32) >> 3) & 3;
+                (skip_blocks >> (by << 2)) & 0xF
+            } else {
+                0
+            };
+            let mut qx = span_x0;
+            while qx < span_x1 {
+                let lx = qx - tile.x;
+                if row_skip != 0 && (lx & 7) != 7 && row_skip & (1 << ((lx >> 3) & 3)) != 0 {
+                    #[cfg(test)]
+                    if let Some(cache) = self.cache.as_mut() {
+                        cache.hiz_skips += 1;
+                    }
+                    qx += 2;
+                    continue;
+                }
+                let pair_ok = qx + 2 < span_x1 && pair_y && (lx as u32) <= (TILE_SIZE - 4) as u32;
+                if pair_ok {
+                    let lxb = lx + 2;
+                    let skip_b =
+                        row_skip != 0 && (lxb & 7) != 7 && row_skip & (1 << ((lxb >> 3) & 3)) != 0;
+                    if !skip_b {
+                        let interior = row_interior && qx >= x_int0 && qx + 2 < x_int1;
+                        self.zless_quad_pair::<LEQUAL, false, VRS, CACHED, true>(
+                            tri, qx, qy, tile.x, tile.y, interior, src,
+                        );
+                        qx += 4;
+                        continue;
+                    }
+                }
+                let interior = row_interior && qx >= x_int0 && qx < x_int1;
+                let depth_idx = (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5)
+                    | ((lx as u32) & (TILE_SIZE as u32 - 1));
+                self.zless_quad::<LEQUAL, false, VRS, CACHED>(
+                    tri, qx, qy, depth_idx, interior, src,
+                );
+                qx += 2;
+            }
+            qy += 2;
+        }
+        self.finish_staged_vrs(tri);
+        self.tighten_hiz(tri);
+    }
+
     /// The early-Z quad walk over one clipped tile box. `COVERED` skips the fill-rule compare
     /// when the caller proved every sample inside, leaving coverage to the bounds mask. The
     /// per-triangle constants stay in `ZlessTri` and the quad sample point is rebuilt from the
@@ -745,13 +911,10 @@ impl<'a> Raster<'a> {
             self.flush();
         }
         zless_tri(&mut self.zless, tri, x0, y0, x1, y1);
-        let ctx_owned;
-        let ctx: &TriRowCtx = if COVERED {
-            &DISABLED_SPAN_CTX
-        } else {
-            ctx_owned = tri_row_ctx(tri, x0, y0, x1, y1);
-            &ctx_owned
-        };
+        if !COVERED && zless_use_row_spans(x0, y0, x1, y1) {
+            zless_span_wide_dispatch(self, tri, LEQUAL, VRS, CACHED);
+            return;
+        }
         let tile = *self.tile;
         let skip_blocks = self.hiz_skip_mask::<LEQUAL>(tri);
         // Horizontal 8x8 blocks touched by the clipped box, so a rejected block row can
@@ -782,18 +945,6 @@ impl<'a> Raster<'a> {
                     continue;
                 }
             }
-            let (span_x0, span_x1) = if COVERED {
-                (x_start, x1)
-            } else {
-                let packed = tri_row_span(ctx, qy, 1, x_start, 2);
-                let span_x0 = x_start + (packed as u16 as i32);
-                let span_x1 = x_start + ((packed >> 16) as u16 as i32);
-                if span_x0 >= span_x1 {
-                    qy += 2;
-                    continue;
-                }
-                (span_x0, span_x1)
-            };
             let ys = quad_ys(qy, &self.zless);
             self.zless.ey = [
                 self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
@@ -808,8 +959,8 @@ impl<'a> Raster<'a> {
             } else {
                 0
             };
-            let mut qx = span_x0;
-            while qx < span_x1 {
+            let mut qx = x_start;
+            while qx < x1 {
                 let lx = qx - tile.x;
                 // A quad on a block boundary spans two bounds, so only skip whole quads.
                 if row_skip != 0 && (lx & 7) != 7 && row_skip & (1 << ((lx >> 3) & 3)) != 0 {
@@ -820,14 +971,14 @@ impl<'a> Raster<'a> {
                     qx += 2;
                     continue;
                 }
-                let pair_ok = qx + 2 < span_x1 && pair_y && (lx as u32) <= (TILE_SIZE - 4) as u32;
+                let pair_ok = qx + 2 < x1 && pair_y && (lx as u32) <= (TILE_SIZE - 4) as u32;
                 if pair_ok {
                     let lxb = lx + 2;
                     let skip_b =
                         row_skip != 0 && (lxb & 7) != 7 && row_skip & (1 << ((lxb >> 3) & 3)) != 0;
                     if !skip_b {
                         let interior = row_interior && qx >= x_int0 && qx + 2 < x_int1;
-                        self.zless_quad_pair::<LEQUAL, COVERED, VRS, CACHED>(
+                        self.zless_quad_pair::<LEQUAL, COVERED, VRS, CACHED, false>(
                             tri, qx, qy, tile.x, tile.y, interior, src,
                         );
                         qx += 4;
@@ -1125,6 +1276,7 @@ impl<'a> Raster<'a> {
         const COVERED: bool,
         const VRS: bool,
         const CACHED: bool,
+        const WIDE: bool,
     >(
         &mut self,
         tri: &PreparedTri,
@@ -1228,6 +1380,52 @@ impl<'a> Raster<'a> {
                 let (bx0, by0, bx1, by1) =
                     (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
                 if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
+                    if WIDE {
+                        if qy < by0 {
+                            cov_a &= !0b0011;
+                        }
+                        if qy + 1 >= by1 {
+                            cov_a &= !0b1100;
+                        }
+                        if qx < bx0 {
+                            cov_a &= !0b0101;
+                        }
+                        if qx + 1 >= bx1 {
+                            cov_a &= !0b1010;
+                        }
+                    } else {
+                        if qx < bx0 {
+                            cov_a &= !0b0101;
+                        }
+                        if qx + 1 >= bx1 {
+                            cov_a &= !0b1010;
+                        }
+                        if qy < by0 {
+                            cov_a &= !0b0011;
+                        }
+                        if qy + 1 >= by1 {
+                            cov_a &= !0b1100;
+                        }
+                    }
+                }
+            }
+        } else {
+            let (bx0, by0, bx1, by1) = bounds;
+            if !interior && cov_a != 0 && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
+                if WIDE {
+                    if qy < by0 {
+                        cov_a &= !0b0011;
+                    }
+                    if qy + 1 >= by1 {
+                        cov_a &= !0b1100;
+                    }
+                    if qx < bx0 {
+                        cov_a &= !0b0101;
+                    }
+                    if qx + 1 >= bx1 {
+                        cov_a &= !0b1010;
+                    }
+                } else {
                     if qx < bx0 {
                         cov_a &= !0b0101;
                     }
@@ -1240,22 +1438,6 @@ impl<'a> Raster<'a> {
                     if qy + 1 >= by1 {
                         cov_a &= !0b1100;
                     }
-                }
-            }
-        } else {
-            let (bx0, by0, bx1, by1) = bounds;
-            if !interior && cov_a != 0 && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
-                if qx < bx0 {
-                    cov_a &= !0b0101;
-                }
-                if qx + 1 >= bx1 {
-                    cov_a &= !0b1010;
-                }
-                if qy < by0 {
-                    cov_a &= !0b0011;
-                }
-                if qy + 1 >= by1 {
-                    cov_a &= !0b1100;
                 }
             }
         }
@@ -1337,11 +1519,11 @@ impl<'a> Raster<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Builds a prepared triangle normalized to positive screen area like the binner.
-    fn prep_tri(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2]) -> PreparedTri {
+    pub(crate) fn prep_tri(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2]) -> PreparedTri {
         let area = (p1[0] as f64 - p0[0] as f64) * (p2[1] as f64 - p0[1] as f64)
             - (p1[1] as f64 - p0[1] as f64) * (p2[0] as f64 - p0[0] as f64);
         assert!(area != 0.0, "degenerate test triangle");
@@ -1400,7 +1582,7 @@ mod tests {
     /// Walks a clipped box either over the full AABB or with analytic row spans.
     /// Returns the covered-pixel map and the number of quad or super-quad visits.
     #[allow(clippy::too_many_arguments)]
-    fn walk_box(
+    pub(crate) fn walk_box(
         tri: &PreparedTri,
         x0: i32,
         y0: i32,
@@ -1602,5 +1784,38 @@ mod tests {
         let packed = tri_row_span(&ctx, 0, 1, 0, 2);
         assert_eq!(packed, pack_row_span(0, 0, 32, 0, 0));
         assert_box_parity(&tri, 0, 0, 32, 32);
+    }
+
+    #[test]
+    pub(super) fn small_clipped_boxes_take_fast_unclipped_aabb_walk() {
+        assert!(!zless_use_row_spans(0, 0, 12, 10));
+        assert!(!zless_use_row_spans(0, 0, 15, 12));
+        assert!(!zless_use_row_spans(0, 0, 16, 11));
+        assert!(zless_use_row_spans(0, 0, 16, 12));
+        assert!(zless_use_row_spans(0, 0, 32, 32));
+        let boxes = [(0, 0, 12, 10), (2, 1, 14, 11), (0, 0, 10, 10)];
+        for (x0, y0, x1, y1) in boxes {
+            assert!(x1 - x0 <= 12 && y1 - y0 <= 10);
+            let tri = prep_tri(
+                [x0 as f32, y0 as f32],
+                [x1 as f32, y0 as f32],
+                [x0 as f32, y1 as f32],
+            );
+            for (step, dy) in [(2, 1), (4, 3)] {
+                let use_spans = if step == 4 {
+                    super::super::vrs_walk::vrs_use_row_spans(x0, y0, x1, y1)
+                } else {
+                    zless_use_row_spans(x0, y0, x1, y1)
+                };
+                assert!(!use_spans);
+                let (want, full) = walk_box(&tri, x0, y0, x1, y1, step, dy, false);
+                let (got, span) = walk_box(&tri, x0, y0, x1, y1, step, dy, true);
+                let (gated, gated_visits) = walk_box(&tri, x0, y0, x1, y1, step, dy, use_spans);
+                assert_eq!(got, want, "small box pixel diff {x0},{y0},{x1},{y1}");
+                assert_eq!(gated, want, "gated small box pixel diff");
+                assert_eq!(gated_visits, full, "small box must walk the full AABB");
+                assert!(span < full, "analytic reference must prune the small box");
+            }
+        }
     }
 }

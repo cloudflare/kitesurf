@@ -5,6 +5,17 @@
 use super::tile_walk_zless::{tri_row_ctx, tri_row_span, TriRowCtx, DISABLED_SPAN_CTX};
 use super::*;
 
+/// Clipped tile AABB size at which analytic row spans pay for their setup: four super-quads
+/// across and four super-quad rows tall, so at least 16 super-quads are pruned.
+const VRS_SPAN_MIN_W: i32 = 16;
+const VRS_SPAN_MIN_H: i32 = 16;
+
+/// True when the clipped tile box is large enough for analytic row spans to pay off.
+#[inline(always)]
+pub(super) fn vrs_use_row_spans(x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    x1 - x0 >= VRS_SPAN_MIN_W && y1 - y0 >= VRS_SPAN_MIN_H
+}
+
 /// Loads one tile-local depth row of four pixels, clamped so the slice bounds check folds.
 /// Callers only pass indices from interior 4x4 super-quads, where `idx + 3 < TILE_PIXELS`.
 #[inline(always)]
@@ -580,16 +591,17 @@ impl<'a> Raster<'a> {
         let lane_count = 4usize.min(self.ctx.vary_stride.wrapping_add(4));
         let skip_blocks = self.hiz_skip_mask_any(tri);
         let x_start = x0 & !3;
+        let use_spans = !covered && vrs_use_row_spans(x0, y0, x1, y1);
         let ctx_owned;
-        let ctx: &TriRowCtx = if covered {
-            &DISABLED_SPAN_CTX
-        } else {
+        let ctx: &TriRowCtx = if use_spans {
             ctx_owned = tri_row_ctx(tri, x0, y0, x1, y1);
             &ctx_owned
+        } else {
+            &DISABLED_SPAN_CTX
         };
         let mut sy = y0 & !3;
         while sy < y1 {
-            let (span_x0, span_x1, full_x0, full_x1) = if covered {
+            let (span_x0, span_x1, full_x0, full_x1) = if !use_spans {
                 (x_start, x1, 0, 0)
             } else {
                 let packed = tri_row_span(ctx, sy, 3, x_start, 4);
@@ -1027,6 +1039,40 @@ impl<'a> Raster<'a> {
         }
         if self.batch.vrs_quads == VRS_QUADS {
             self.flush();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tile_walk_zless::tests::{prep_tri, walk_box};
+    use super::*;
+
+    #[test]
+    pub(super) fn small_clipped_triangles_take_fast_unclipped_aabb_walk() {
+        assert!(!vrs_use_row_spans(0, 0, 12, 10));
+        assert!(!vrs_use_row_spans(0, 0, 16, 15));
+        assert!(!vrs_use_row_spans(0, 0, 15, 16));
+        assert!(vrs_use_row_spans(0, 0, 16, 16));
+        assert!(vrs_use_row_spans(0, 0, 32, 32));
+        for (x0, y0, x1, y1) in [(0, 0, 12, 10), (4, 2, 16, 12), (0, 0, 10, 10)] {
+            assert!(x1 - x0 <= 12 && y1 - y0 <= 10);
+            assert!(!vrs_use_row_spans(x0, y0, x1, y1));
+            let tri = prep_tri(
+                [x0 as f32, y0 as f32],
+                [x1 as f32, y0 as f32],
+                [x0 as f32, y1 as f32],
+            );
+            let (want, full) = walk_box(&tri, x0, y0, x1, y1, 4, 3, false);
+            let (got, span) = walk_box(&tri, x0, y0, x1, y1, 4, 3, true);
+            let (gated, gated_visits) = walk_box(&tri, x0, y0, x1, y1, 4, 3, false);
+            assert_eq!(got, want, "small clipped VRS box pixel diff");
+            assert_eq!(gated, want, "gated small clipped VRS box pixel diff");
+            assert_eq!(
+                gated_visits, full,
+                "small clipped VRS box must walk the full AABB"
+            );
+            assert!(span < full, "analytic reference must prune the small box");
         }
     }
 }
