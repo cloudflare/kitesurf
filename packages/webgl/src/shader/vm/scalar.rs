@@ -7,10 +7,23 @@ use crate::math::{Lane16, Lane4};
 use crate::math::trunc_i32_bounded_v128;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
-    f32x4_abs, f32x4_convert_i32x4, f32x4_ge, f32x4_lt, f32x4_mul, f32x4_splat, f32x4_sub,
-    f32x4_trunc, i8x16_bitmask, i32x4, i32x4_eq, i32x4_extract_lane, i32x4_shl, i32x4_shr,
-    i32x4_shuffle, i32x4_splat, i32x4_sub, u32x4_shr, v128, v128_and, v128_or, v128_xor,
+    f32x4_abs, f32x4_convert_i32x4, f32x4_ge, f32x4_lt, f32x4_mul, f32x4_ne, f32x4_splat,
+    f32x4_sub, f32x4_trunc, i8x16_bitmask, i32x4, i32x4_add, i32x4_eq, i32x4_extract_lane,
+    i32x4_max, i32x4_shl, i32x4_shr, i32x4_shuffle, i32x4_splat, i32x4_sub, u32x4_shr, v128,
+    v128_and, v128_or, v128_xor,
 };
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    target_feature = "relaxed-simd"
+))]
+use core::arch::wasm32::{f32x4_relaxed_max, f32x4_relaxed_min};
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(target_feature = "relaxed-simd")
+))]
+use core::arch::wasm32::{f32x4_pmax, f32x4_pmin};
 use crate::shader::ir::{BitCast, BitUnOp, Op};
 
 use super::util::{lane4_from_halves, lane4_halves, mask_from_nonzero, rd_lane4, wr_lane4};
@@ -306,7 +319,98 @@ pub(super) fn exec_sincos<R: RegFile>(
     });
 }
 
-/// One quad of `pow` or `atan2`, outlined so the four-quad loop does not hold either
+/// `log2(1 + f) / f` minimax coefficients, matching `math::LOG2_C` so the positive-exponent
+/// `pow` fast path rounds identically to `Lane4::pow`.
+const LOG2_C: [f32; 7] = [
+    1.442_696_5,
+    -0.721_364,
+    0.480_629_15,
+    -0.359_350_65,
+    0.295_633_6,
+    -0.269_506_28,
+    0.172_128_74,
+];
+
+/// `log2` of positive finite input, bit-identical to `math::log2_pos_fast_v128` (wasm) and
+/// `log2_pos_fast_f32` (host), including the non-finite pass-through.
+#[cfg(all(test, target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn log2_pos_fast_lane4(x: Lane4) -> Lane4 {
+    const BIAS_BITS: i32 = 0x3f35_04f3;
+    let c = i32x4_max(x.0, i32x4_splat(f32::MIN_POSITIVE.to_bits() as i32));
+    let u = i32x4_sub(c, i32x4_splat(BIAS_BITS));
+    let e = Lane4(f32x4_convert_i32x4(i32x4_shr(u, 23)));
+    let m = Lane4(i32x4_add(
+        v128_and(u, i32x4_splat(0x007f_ffff)),
+        i32x4_splat(BIAS_BITS),
+    ));
+    let f = m.sub(Lane4::splat_f32(1.0));
+    let f2 = f.mul(f);
+    let f4 = f2.mul(f2);
+    let p01 = Lane4::splat_f32(LOG2_C[1]).mul_add(f, Lane4::splat_f32(LOG2_C[0]));
+    let p23 = Lane4::splat_f32(LOG2_C[3]).mul_add(f, Lane4::splat_f32(LOG2_C[2]));
+    let p45 = Lane4::splat_f32(LOG2_C[5]).mul_add(f, Lane4::splat_f32(LOG2_C[4]));
+    let p6 = Lane4::splat_f32(LOG2_C[6]).mul_add(f2, p45);
+    let p = f4.mul_add(p6, f2.mul_add(p23, p01));
+    let y = f.mul_add(p, e);
+    let nonfinite = x.sub(x).ne(Lane4::zero());
+    Lane4::select(nonfinite, x, y)
+}
+
+/// Host `log2_pos_fast_lane4`; see the wasm form above.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn log2_pos_fast_lane4(x: Lane4) -> Lane4 {
+    const BIAS_BITS: i32 = 0x3f35_04f3;
+    let bits = x.to_bits();
+    let u = core::array::from_fn::<i32, 4, _>(|i| {
+        (bits[i] as i32)
+            .max(f32::MIN_POSITIVE.to_bits() as i32)
+            .wrapping_sub(BIAS_BITS)
+    });
+    let e = Lane4::from_bits(core::array::from_fn(|i| ((u[i] >> 23) as f32).to_bits()));
+    let m = Lane4::from_bits(core::array::from_fn(|i| {
+        ((u[i] & 0x007f_ffff) + BIAS_BITS) as u32
+    }));
+    let f = m.sub(Lane4::splat_f32(1.0));
+    let f2 = f.mul(f);
+    let f4 = f2.mul(f2);
+    let p01 = Lane4::splat_f32(LOG2_C[1]).mul_add(f, Lane4::splat_f32(LOG2_C[0]));
+    let p23 = Lane4::splat_f32(LOG2_C[3]).mul_add(f, Lane4::splat_f32(LOG2_C[2]));
+    let p45 = Lane4::splat_f32(LOG2_C[5]).mul_add(f, Lane4::splat_f32(LOG2_C[4]));
+    let p6 = Lane4::splat_f32(LOG2_C[6]).mul_add(f2, p45);
+    let p = f4.mul_add(p6, f2.mul_add(p23, p01));
+    let y = f.mul_add(p, e);
+    let nonfinite = x.sub(x).ne(Lane4::zero());
+    Lane4::select(nonfinite, x, y)
+}
+
+/// `pow` with a positive exponent `y` already splatted across the quad: skips the `exp == 0`
+/// select of `Lane4::pow`, since `y > 0` never takes it.
+#[cfg(any(test, not(all(target_arch = "wasm32", target_feature = "simd128"))))]
+#[inline(always)]
+fn pow_positive_uniform_lane4(x: Lane4, y: Lane4) -> Lane4 {
+    let zero = Lane4::zero();
+    let raw = log2_pos_fast_lane4(x).mul(y).exp2();
+    Lane4::select(x.le(zero), zero, raw)
+}
+
+/// A register whose 16 lanes are all the same finite positive exponent.
+#[inline(always)]
+pub(super) fn uniform_positive_lane16(v: Lane16) -> Option<f32> {
+    let y = v.0[0].to_f32s()[0];
+    if !(y.is_finite() && y > 0.0) {
+        return None;
+    }
+    let splat = Lane4::splat_f32(y);
+    if v.eq(Lane16([splat; 4])).mask_all() {
+        Some(y)
+    } else {
+        None
+    }
+}
+
+/// One `pow` or `atan2` quad, outlined so the four-quad loop does not hold either
 /// transcendental's constant vectors in one frame (which spilled 13 vectors on x86-64).
 /// The destination is written in place, so the call has no aggregate return slot.
 #[inline(never)]
@@ -319,9 +423,194 @@ fn atan2_quad<R: RegFile>(regs: &mut R, dst: u16, q: u8, a: Lane4, b: Lane4) {
     regs.set_q4(dst, q, a.atan2(b));
 }
 
-/// The heavy binary transcendentals, outlined for the same reason as the unary ones. The
-/// `pow`/`atan2` choice is made once, outside the per-quad loop, and each live quad calls one
-/// single-quad helper.
+/// First `pow` stage for a uniform positive exponent: `log2(x) * y` for all four quads,
+/// folding `x <= 0` to `-127` so `exp2` returns the exact `+0.0` result without a select.
+/// Uses a runtime zero from `y - y` so Binaryen shares one splat per constant across quads.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+pub(super) fn exec_pow_log2_4quads<R: RegFile>(regs: &mut R, dst: u16, src: u16, y: f32) {
+    let z = y - y;
+    let zi = (z.to_bits() & 0x7fff_ffff) as i32;
+    let bias = i32x4_splat(0x3f35_04f3_i32.wrapping_add(zi));
+    let min_pos = i32x4_splat((f32::MIN_POSITIVE.to_bits() as i32).wrapping_add(zi));
+    let mant_mask = i32x4_splat(0x007f_ffff_i32.wrapping_add(zi));
+    let one = Lane4::splat_f32(1.0 + z);
+    let c0 = Lane4::splat_f32(LOG2_C[0] + z);
+    let c1 = Lane4::splat_f32(LOG2_C[1] + z);
+    let c2 = Lane4::splat_f32(LOG2_C[2] + z);
+    let c3 = Lane4::splat_f32(LOG2_C[3] + z);
+    let c4 = Lane4::splat_f32(LOG2_C[4] + z);
+    let c5 = Lane4::splat_f32(LOG2_C[5] + z);
+    let c6 = Lane4::splat_f32(LOG2_C[6] + z);
+    let zero = Lane4::splat_f32(z);
+    let lo = Lane4::splat_f32(-127.0 + z);
+    let ys = Lane4::splat_f32(y);
+    let log2_one = |x: Lane4| -> Lane4 {
+        let c = Lane4(i32x4_max(x.0, min_pos));
+        let u = Lane4(i32x4_sub(c.0, bias));
+        let e = Lane4(f32x4_convert_i32x4(i32x4_shr(u.0, 23)));
+        let m = Lane4(i32x4_add(v128_and(u.0, mant_mask), bias));
+        let f = m.sub(one);
+        let f2 = f.mul(f);
+        let f4 = f2.mul(f2);
+        let p01 = c1.mul_add(f, c0);
+        let p23 = c3.mul_add(f, c2);
+        let p45 = c5.mul_add(f, c4);
+        let p6 = c6.mul_add(f2, p45);
+        let p = f4.mul_add(p6, f2.mul_add(p23, p01));
+        let v = f.mul_add(p, e);
+        let nonfinite = Lane4(f32x4_ne(f32x4_sub(x.0, x.0), zero.0));
+        let raw = Lane4::select(nonfinite, x, v).mul(ys);
+        Lane4::select(x.le(zero), lo, raw)
+    };
+    let l0 = log2_one(regs.get_q4(src, 0));
+    regs.set_q4(dst, 0, l0);
+    let l1 = log2_one(regs.get_q4(src, 1));
+    regs.set_q4(dst, 1, l1);
+    let l2 = log2_one(regs.get_q4(src, 2));
+    regs.set_q4(dst, 2, l2);
+    let l3 = log2_one(regs.get_q4(src, 3));
+    regs.set_q4(dst, 3, l3);
+}
+
+/// Second `pow` stage: `exp2` over all four quads of `dst`, sharing one set of splats.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+pub(super) fn exec_pow_exp2_4quads<R: RegFile>(regs: &mut R, dst: u16, y: f32) {
+    let z = y - y;
+    let zi = (z.to_bits() & 0x7fff_ffff) as i32;
+    let lo = Lane4::splat_f32(-127.0 + z);
+    let hi = Lane4::splat_f32(128.0 + z);
+    let one = Lane4::splat_f32(1.0 + z);
+    let e0 = Lane4::splat_f32(6.931_471_8e-1 + z);
+    let e2 = Lane4::splat_f32(5.550_357e-2 + z);
+    let e3 = Lane4::splat_f32(2.402_234_8e-1 + z);
+    let e4 = Lane4::splat_f32(1.339_086_7e-3 + z);
+    let e5 = Lane4::splat_f32(9.666_374e-3 + z);
+    let exp_bias = i32x4_splat(127_i32.wrapping_add(zi));
+    let exp2_one = |v: Lane4| -> Lane4 {
+        let x = {
+            #[cfg(target_feature = "relaxed-simd")]
+            {
+                Lane4(f32x4_relaxed_max(lo.0, f32x4_relaxed_min(hi.0, v.0)))
+            }
+            #[cfg(not(target_feature = "relaxed-simd"))]
+            {
+                Lane4(f32x4_pmax(f32x4_pmin(v.0, hi.0), lo.0))
+            }
+        };
+        let n = x.round();
+        let f = x.sub(n);
+        let f2 = f.mul(f);
+        let p01 = e0.mul_add(f, one);
+        let p23 = e2.mul_add(f, e3);
+        let p45 = e4.mul_add(f, e5);
+        let p = f2.mul_add(f2.mul_add(p45, p23), p01);
+        let exp_bits = Lane4(i32x4_shl(
+            i32x4_add(trunc_i32_bounded_v128(n.0), exp_bias),
+            23,
+        ));
+        p.mul(exp_bits)
+    };
+    let r0 = exp2_one(regs.get_q4(dst, 0));
+    regs.set_q4(dst, 0, r0);
+    let r1 = exp2_one(regs.get_q4(dst, 1));
+    regs.set_q4(dst, 1, r1);
+    let r2 = exp2_one(regs.get_q4(dst, 2));
+    regs.set_q4(dst, 2, r2);
+    let r3 = exp2_one(regs.get_q4(dst, 3));
+    regs.set_q4(dst, 3, r3);
+}
+
+/// Host `pow` for all four quads with a uniform positive exponent, built from `Lane4::pow`'s
+/// own helpers so host parity tests stay bit-identical.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(never)]
+pub(super) fn exec_pow_4quads_uniform_host<R: RegFile>(
+    regs: &mut R,
+    dst: u16,
+    src: u16,
+    y: f32,
+    active: &Lane16,
+) {
+    let ys = Lane4::splat_f32(y);
+    for_quads!(q, {
+        if active.0[q].mask_any() {
+            let x = regs.get_q4(src, q as u8);
+            regs.set_q4(dst, q as u8, pow_positive_uniform_lane4(x, ys));
+        }
+    });
+}
+
+/// Four quads of `pow` with a uniform positive exponent; the all-live path shares one set of
+/// constants, partial masks keep the per-quad helper so dead quads retain their old lanes.
+#[inline(never)]
+pub(super) fn exec_pow_4quads_uniform<R: RegFile>(
+    regs: &mut R,
+    dst: u16,
+    src: u16,
+    y: f32,
+    active: &Lane16,
+) {
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let _ = (dst, src);
+        exec_pow_4quads_uniform_host(regs, dst, src, y, active);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if all_quads_live(active) {
+            exec_pow_log2_4quads(regs, dst, src, y);
+            exec_pow_exp2_4quads(regs, dst, y);
+        } else {
+            let ys = Lane4::splat_f32(y);
+            for_quads!(q, {
+                if active.0[q].mask_any() {
+                    let x = regs.get_q4(src, q as u8);
+                    pow_quad(regs, dst, q as u8, x, ys);
+                }
+            });
+        }
+    }
+}
+
+/// Four quads of `pow` with per-quad exponent quads in `ev`.
+#[inline(never)]
+pub(super) fn exec_pow_4quads_exp<R: RegFile>(
+    regs: &mut R,
+    dst: u16,
+    src: u16,
+    ev: &Lane16,
+    active: &Lane16,
+) {
+    for_quads!(q, {
+        if active.0[q].mask_any() {
+            let x = regs.get_q4(src, q as u8);
+            pow_quad(regs, dst, q as u8, x, ev.0[q]);
+        }
+    });
+}
+
+/// One register of `pow` over all live quads: a uniform positive exponent splats once and
+/// skips the zero-exponent select, other exponents use each quad's own exponent.
+#[inline(never)]
+pub(super) fn exec_pow_4quads<R: RegFile>(
+    regs: &mut R,
+    dst: u16,
+    src: u16,
+    exp: u16,
+    active: &Lane16,
+) {
+    let ev = regs.rd(exp);
+    if let Some(y) = uniform_positive_lane16(ev) {
+        exec_pow_4quads_uniform(regs, dst, src, y, active);
+    } else {
+        exec_pow_4quads_exp(regs, dst, src, &ev, active);
+    }
+}
+
+/// The heavy binary transcendentals, outlined for the same reason as the unary ones. `pow`
+/// runs all four quads in one outlined helper; `atan2` keeps one single-quad helper per quad.
 #[inline(never)]
 pub(super) fn exec_binary_transcendental<R: RegFile>(
     regs: &mut R,
@@ -331,21 +620,16 @@ pub(super) fn exec_binary_transcendental<R: RegFile>(
     is_pow: bool,
     active: &Lane16,
 ) {
-    macro_rules! quad_loop {
-        ($f:ident) => {
-            for_quads!(q, {
-                if active.0[q].mask_any() {
-                    let (av, bv) = (regs.get_q4(a, q as u8), regs.get_q4(b, q as u8));
-                    $f(regs, dst, q as u8, av, bv);
-                }
-            });
-        };
-    }
     if is_pow {
-        quad_loop!(pow_quad);
-    } else {
-        quad_loop!(atan2_quad);
+        exec_pow_4quads(regs, dst, a, b, active);
+        return;
     }
+    for_quads!(q, {
+        if active.0[q].mask_any() {
+            let (av, bv) = (regs.get_q4(a, q as u8), regs.get_q4(b, q as u8));
+            atan2_quad(regs, dst, q as u8, av, bv);
+        }
+    });
 }
 
 /// One `BitOp` over one quad on the host, matching `int_binop`'s float-encoded integer model.
@@ -681,5 +965,192 @@ pub(super) fn exec_masked_alu(regs: &mut [Lane16], op: Op, active: &Lane16, all_
             wr(regs, dst, old.andnot(mask));
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge_bases() -> [f32; 16] {
+        [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            2.0,
+            0.5,
+            1e-30,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            0.25,
+            3.5,
+            -2.0,
+            1e30,
+        ]
+    }
+
+    #[test]
+    fn pow_positive_uniform_matches_lane_pow_bit_for_bit() {
+        let bases = edge_bases();
+        let exps = [
+            0.454_545_44,
+            1.0,
+            2.2,
+            0.5,
+            32.0,
+            5.0,
+            f32::INFINITY,
+            1e-30,
+            0.000_1,
+        ];
+        for y in exps {
+            let ys = Lane4::splat_f32(y);
+            for chunk in bases.chunks_exact(4) {
+                let x = Lane4::from_f32s(chunk[0], chunk[1], chunk[2], chunk[3]);
+                assert_eq!(
+                    pow_positive_uniform_lane4(x, ys).to_bits(),
+                    x.pow(ys).to_bits(),
+                    "base {chunk:?} exp {y}"
+                );
+            }
+            let mut seed = 0x1234_5678u32;
+            for _ in 0..512 {
+                let mut next = || {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    f32::from_bits(seed)
+                };
+                let x = Lane4::from_f32s(next(), next(), next(), next());
+                assert_eq!(
+                    pow_positive_uniform_lane4(x, ys).to_bits(),
+                    x.pow(ys).to_bits(),
+                    "random base {x:?} exp {y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uniform_positive_lane16_accepts_only_one_positive_splat() {
+        let positive = uniform_positive_lane16(Lane16::splat_f32(0.454_545_44)).expect("positive");
+        assert_eq!(positive.to_bits(), 0.454_545_44f32.to_bits());
+        assert!(uniform_positive_lane16(Lane16::splat_f32(f32::INFINITY)).is_none());
+        assert!(uniform_positive_lane16(Lane16::splat_f32(0.0)).is_none());
+        assert!(uniform_positive_lane16(Lane16::splat_f32(-0.0)).is_none());
+        assert!(uniform_positive_lane16(Lane16::splat_f32(-2.0)).is_none());
+        assert!(uniform_positive_lane16(Lane16::splat_f32(f32::NAN)).is_none());
+        let mut mixed_vals = [1.5f32; 16];
+        mixed_vals[15] = 1.500_000_1;
+        assert!(uniform_positive_lane16(Lane16::from_array(mixed_vals)).is_none());
+    }
+
+    #[test]
+    fn pow_4quads_all_live_uniform_matches_lane_pow() {
+        let src = Lane16::from_array(edge_bases());
+        for y in [0.454_545_44, 1.0, 2.2, 0.5, 32.0, 5.0, 0.000_1] {
+            let mut regs = [Lane16::zero(); 4];
+            regs[0] = src;
+            regs[2] = Lane16::splat_f32(y);
+            exec_pow_4quads(
+                &mut super::super::SliceRegs(&mut regs),
+                1,
+                0,
+                2,
+                &Lane16::all_ones(),
+            );
+            let got = regs[1];
+            for q in 0..4usize {
+                let want = src.0[q].pow(Lane4::splat_f32(y));
+                assert_eq!(got.0[q].to_bits(), want.to_bits(), "exp {y} quad {q}");
+            }
+        }
+        let mut seed = 0x9e37_79b9u32;
+        for _ in 0..64 {
+            let mut next = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                f32::from_bits(seed)
+            };
+            let src = Lane16::from_array(core::array::from_fn(|_| next()));
+            let y = 0.454_545_44f32;
+            let mut regs = [Lane16::zero(); 4];
+            regs[0] = src;
+            regs[2] = Lane16::splat_f32(y);
+            exec_pow_4quads(
+                &mut super::super::SliceRegs(&mut regs),
+                1,
+                0,
+                2,
+                &Lane16::all_ones(),
+            );
+            for q in 0..4usize {
+                let want = src.0[q].pow(Lane4::splat_f32(y));
+                assert_eq!(regs[1].0[q].to_bits(), want.to_bits(), "random quad {q}");
+            }
+        }
+    }
+
+    #[test]
+    fn pow_4quads_matches_lane_pow_and_keeps_dead_quads() {
+        let bases = edge_bases();
+        let src = Lane16::from_array(bases);
+        let old = Lane16::splat_f32(-7.25);
+        let exp_quads = Lane16::from_array([
+            0.5,
+            1.5,
+            2.0,
+            3.0,
+            0.0,
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            4.0,
+            0.25,
+            10.0,
+            0.75,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ]);
+        let active = Lane16([
+            Lane4::mask_from_bools([true, false, true, false]),
+            Lane4::zero(),
+            Lane4::all_ones(),
+            Lane4::mask_from_bools([false, true, false, true]),
+        ]);
+        let mut regs = [Lane16::zero(); 8];
+        regs[0] = src;
+        regs[2] = exp_quads;
+        regs[1] = old;
+        exec_pow_4quads(&mut super::super::SliceRegs(&mut regs), 1, 0, 2, &active);
+        let got = regs[1];
+        for q in 0..4usize {
+            let live = active.0[q].mask_any();
+            let want = if live {
+                src.0[q].pow(exp_quads.0[q])
+            } else {
+                old.0[q]
+            };
+            assert_eq!(got.0[q].to_bits(), want.to_bits(), "quad {q}");
+        }
+
+        let mut regs = [Lane16::zero(); 8];
+        regs[0] = src;
+        regs[2] = Lane16::splat_f32(0.454_545_44);
+        regs[1] = old;
+        exec_pow_4quads(&mut super::super::SliceRegs(&mut regs), 1, 0, 2, &active);
+        let got = regs[1];
+        for q in 0..4usize {
+            let live = active.0[q].mask_any();
+            let want = if live {
+                src.0[q].pow(Lane4::splat_f32(0.454_545_44))
+            } else {
+                old.0[q]
+            };
+            assert_eq!(got.0[q].to_bits(), want.to_bits(), "uniform quad {q}");
+        }
     }
 }

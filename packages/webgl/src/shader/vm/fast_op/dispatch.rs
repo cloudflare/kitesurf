@@ -2756,4 +2756,178 @@ mod dispatch_arm_tests {
             &[Tag::SubMulAdd],
         );
     }
+
+    #[test]
+    fn pow3s_fusion_matches_wide_and_negative_controls() {
+        let pow = |dst, a, b| Op::Pow { dst, a, b };
+        let mut initial = initial_regs();
+        initial[0] = Lane16::from_array([
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e-30,
+            0.5,
+            2.0,
+            3.0,
+            4.0,
+            5.0,
+            6.0,
+            7.0,
+            8.0,
+        ]);
+        initial[3] = Lane16::splat_f32(0.454_545_44);
+        let ops = vec![pow(4, 0, 3), pow(5, 1, 3), pow(6, 2, 3)];
+        let mut compiled = Vec::new();
+        assert!(compile(&ops, &mut compiled), "pow window compiles");
+        assert_eq!(compiled.len(), 1, "three pows fuse into one op");
+        assert_eq!(compiled[0].tag(), Tag::BinaryMath);
+        assert_eq!(compiled[0].e(), 3);
+        check_parity(&compiled, &ops, initial, true);
+
+        let mut varied = initial_regs();
+        varied[0] = initial[0];
+        let ops = vec![pow(4, 0, 3), pow(5, 1, 3), pow(6, 2, 3)];
+        let mut compiled = Vec::new();
+        assert!(compile(&ops, &mut compiled), "varied exponent compiles");
+        assert_eq!(compiled.len(), 1);
+        check_parity(&compiled, &ops, varied, true);
+
+        let in_place = vec![pow(4, 4, 3), pow(5, 5, 3), pow(6, 6, 3)];
+        let mut compiled = Vec::new();
+        assert!(compile(&in_place, &mut compiled));
+        assert_eq!(compiled.len(), 1);
+        check_parity(&compiled, &in_place, initial_regs(), true);
+
+        for ops in [
+            vec![pow(4, 0, 3), pow(5, 1, 4), pow(6, 2, 3)],
+            vec![pow(4, 0, 3), pow(6, 1, 3), pow(7, 2, 3)],
+            vec![pow(4, 0, 5), pow(5, 1, 5), pow(6, 2, 5)],
+            vec![pow(4, 6, 3), pow(5, 7, 3), pow(6, 8, 3)],
+        ] {
+            let mut compiled = Vec::new();
+            assert!(compile(&ops, &mut compiled), "{ops:?} compiles");
+            assert_eq!(compiled.len(), 3, "{ops:?} stays split");
+            assert!(compiled.iter().all(|op| op.e() == 0));
+            check_parity(&compiled, &ops, initial_regs(), true);
+        }
+    }
+
+    #[test]
+    fn sub_abs_max_fusion_matches_wide_and_negative_controls() {
+        let sub = |dst, a, b| Op::Sub { dst, a, b };
+        let abs = |dst, src| Op::Abs { dst, src };
+        let max = |dst, a, b| Op::Max { dst, a, b };
+        let cases = vec![
+            vec![sub(4, 0, 1), abs(5, 4), max(6, 5, 2)],
+            vec![sub(4, 0, 1), abs(5, 4), max(6, 2, 5)],
+            vec![sub(4, 0, 1), abs(4, 4), max(6, 4, 2)],
+            vec![sub(4, 0, 1), abs(5, 4), max(4, 5, 2)],
+            vec![sub(4, 0, 1), abs(5, 4), max(6, 4, 5)],
+            vec![sub(4, 0, 1), abs(5, 4), max(5, 5, 2)],
+        ];
+        for ops in cases {
+            let mut compiled = Vec::new();
+            assert!(compile(&ops, &mut compiled), "{ops:?} compiles");
+            assert_eq!(compiled.len(), 1, "{ops:?} fuses");
+            assert_eq!(compiled[0].tag(), Tag::MaxMin);
+            assert_ne!(compiled[0].imm() & 0x100, 0, "{ops:?} marker");
+            check_parity(&compiled, &ops, initial_regs(), true);
+        }
+        for ops in [
+            vec![sub(4, 0, 1), abs(5, 6), max(7, 5, 2)],
+            vec![sub(4, 0, 1), abs(5, 4), max(6, 0, 2)],
+        ] {
+            let mut compiled = Vec::new();
+            assert!(compile(&ops, &mut compiled));
+            assert_eq!(compiled.len(), 3, "{ops:?} stays split");
+            check_parity(&compiled, &ops, initial_regs(), true);
+        }
+    }
+
+    #[test]
+    fn compare_or_fusion_matches_wide_and_negative_controls() {
+        let lt = |dst, a, b| Op::Lt { dst, a, b };
+        let gt = |dst, a, b| Op::Gt { dst, a, b };
+        let or = |dst, a, b| Op::Or { dst, a, b };
+        let ranges = vec![
+            vec![lt(4, 0, 1), gt(5, 0, 2), or(6, 4, 5)],
+            vec![lt(4, 0, 1), gt(5, 0, 2), or(6, 5, 4)],
+            vec![lt(4, 0, 1), gt(5, 0, 2), or(4, 4, 5)],
+            vec![lt(4, 0, 1), gt(5, 0, 2), or(5, 4, 5)],
+        ];
+        for ops in ranges {
+            let mut compiled = Vec::new();
+            assert!(compile(&ops, &mut compiled), "{ops:?} compiles");
+            assert_eq!(compiled.len(), 1, "{ops:?} fuses");
+            assert_eq!(compiled[0].tag(), Tag::DivLt);
+            assert_eq!(compiled[0].imm() >> 8, 0x01);
+            check_parity(&compiled, &ops, initial_regs(), true);
+        }
+        let pairs = vec![
+            (vec![lt(4, 0, 1), or(5, 3, 4)], 0x02),
+            (vec![gt(4, 0, 1), or(5, 3, 4)], 0x03),
+            (vec![lt(4, 0, 1), or(5, 4, 3)], 0x02),
+            (vec![gt(4, 0, 1), or(5, 4, 4)], 0x03),
+        ];
+        for (ops, marker) in pairs {
+            let mut compiled = Vec::new();
+            assert!(compile(&ops, &mut compiled), "{ops:?} compiles");
+            assert_eq!(compiled.len(), 1, "{ops:?} fuses");
+            assert_eq!(compiled[0].tag(), Tag::DivLt);
+            assert_eq!(compiled[0].imm() >> 8, marker);
+            check_parity(&compiled, &ops, initial_regs(), true);
+        }
+        // The range form rejects different operands, aliased destinations and a write to the
+        // compare's input, but the trailing `Gt`+`Or` pair may still fuse on its own.
+        for ops in [
+            vec![lt(4, 0, 1), gt(5, 1, 2), or(6, 4, 5)],
+            vec![lt(4, 0, 1), gt(5, 0, 4), or(6, 4, 5)],
+            vec![lt(4, 0, 1), gt(4, 0, 2), or(6, 4, 5)],
+        ] {
+            let mut compiled = Vec::new();
+            assert!(compile(&ops, &mut compiled));
+            assert_eq!(compiled.len(), 2, "{ops:?} keeps the range split");
+            assert_eq!(compiled[1].tag(), Tag::DivLt);
+            assert_eq!(compiled[1].imm() >> 8, 0x03);
+            check_parity(&compiled, &ops, initial_regs(), true);
+        }
+        for ops in [
+            vec![lt(4, 0, 1), gt(5, 0, 2), or(6, 4, 3)],
+            vec![lt(4, 0, 1), or(5, 3, 2)],
+        ] {
+            let mut compiled = Vec::new();
+            assert!(compile(&ops, &mut compiled));
+            assert_eq!(compiled.len(), ops.len(), "{ops:?} stays split");
+            check_parity(&compiled, &ops, initial_regs(), true);
+        }
+    }
+
+    #[test]
+    fn existing_div_lt_and_max_min_markers_stay_clear() {
+        let ops = vec![
+            Op::Div { dst: 4, a: 0, b: 1 },
+            Op::Lt { dst: 5, a: 0, b: 2 },
+        ];
+        let mut compiled = Vec::new();
+        assert!(compile(&ops, &mut compiled));
+        assert_eq!(compiled.len(), 1);
+        assert_eq!(compiled[0].tag(), Tag::DivLt);
+        assert_eq!(compiled[0].imm() >> 8, 0);
+        check_parity(&compiled, &ops, initial_regs(), true);
+
+        let ops = vec![
+            Op::Max { dst: 4, a: 0, b: 1 },
+            Op::Min { dst: 5, a: 1, b: 2 },
+        ];
+        let mut compiled = Vec::new();
+        assert!(compile(&ops, &mut compiled));
+        assert_eq!(compiled.len(), 1);
+        assert_eq!(compiled[0].tag(), Tag::MaxMin);
+        assert_eq!(compiled[0].imm() & 0x100, 0);
+        check_parity(&compiled, &ops, initial_regs(), true);
+    }
 }

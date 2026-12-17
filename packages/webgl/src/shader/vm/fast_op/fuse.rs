@@ -194,6 +194,26 @@ fn fuse_pair(a: FastOp, b: FastOp, next: u8) -> Option<FastOp> {
             b.b(),
             u16::from(b.c()),
         )),
+        (Tag::Lt, Tag::Or) | (Tag::Gt, Tag::Or) => {
+            let cmp_dst = a.a();
+            let other = if b.b() == cmp_dst {
+                b.c()
+            } else if b.c() == cmp_dst {
+                b.b()
+            } else {
+                return None;
+            };
+            let marker = if a.tag() == Tag::Lt { 0x0200 } else { 0x0300 };
+            Some(FastOp::new(
+                Tag::DivLt,
+                b.a(),
+                a.b(),
+                a.c(),
+                other,
+                cmp_dst,
+                marker,
+            ))
+        }
         (Tag::Or, Tag::MaskedClearIf) => Some(FastOp::new(
             Tag::OrMaskedClearIf,
             a.a(),
@@ -590,6 +610,79 @@ fn fuse_triple(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
             ));
         }
         return None;
+    }
+    // Three consecutive `pow`s over contiguous register windows with one shared exponent
+    // collapse into one `BinaryMath` word with a nonzero `e` count; `exec_pow_vec_fast` runs
+    // the window with one uniform-exponent check and one splat.
+    if a.tag() == Tag::BinaryMath
+        && b.tag() == Tag::BinaryMath
+        && c.tag() == Tag::BinaryMath
+        && a.d() == 0
+        && b.d() == 0
+        && c.d() == 0
+        && a.e() == 0
+        && b.e() == 0
+        && c.e() == 0
+        && a.imm() == 0
+        && b.imm() == 0
+        && c.imm() == 0
+    {
+        let (dst, src, exp) = (a.a(), a.b(), a.c());
+        if dst < 254
+            && src < 254
+            && b.a() == dst + 1
+            && c.a() == dst + 2
+            && b.b() == src + 1
+            && c.b() == src + 2
+            && b.c() == exp
+            && c.c() == exp
+            && !reg_in_window(exp, dst, 3)
+            && ranges_disjoint_or_same(dst, src, 3)
+        {
+            return Some(FastOp::new(Tag::BinaryMath, dst, src, exp, 0, 3, 0));
+        }
+    }
+    // `(v < lo) | (v > hi)` shares `v`, so the three ops pack into one marker `DivLt` word.
+    if a.tag() == Tag::Lt && b.tag() == Tag::Gt && c.tag() == Tag::Or {
+        let (lt_dst, v, lo) = (a.a(), a.b(), a.c());
+        let (gt_dst, hi) = (b.a(), b.c());
+        let or_matches =
+            (c.b() == lt_dst && c.c() == gt_dst) || (c.b() == gt_dst && c.c() == lt_dst);
+        if b.b() == v && lt_dst != gt_dst && v != lt_dst && hi != lt_dst && or_matches {
+            return Some(FastOp::new(
+                Tag::DivLt,
+                c.a(),
+                v,
+                lo,
+                hi,
+                lt_dst,
+                u16::from(gt_dst) | 0x0100,
+            ));
+        }
+    }
+    // `max(abs(a - b), other)` packs into one marker `MaxMin` word; the marker bit 9 keeps
+    // the original operand order of the `Max`.
+    if a.tag() == Tag::Sub && b.tag() == Tag::Abs && c.tag() == Tag::Max {
+        let (sub_dst, sub_a, sub_b) = (a.a(), a.b(), a.c());
+        let (abs_dst, abs_src) = (b.a(), b.b());
+        let (mx, my) = (c.b(), c.c());
+        if abs_src == sub_dst && (mx == abs_dst || my == abs_dst) {
+            let (other, abs_first) = if mx == abs_dst {
+                (my, true)
+            } else {
+                (mx, false)
+            };
+            let marker = 0x100 | if abs_first { 0 } else { 0x200 };
+            return Some(FastOp::new(
+                Tag::MaxMin,
+                sub_dst,
+                sub_a,
+                sub_b,
+                abs_dst,
+                c.a(),
+                u16::from(other) | marker,
+            ));
+        }
     }
     // `z.xy * z.xy` feeding a dot product, an early-exit compare on that dot and a second
     // `z.xy * z.xy`: the second multiply reuses the first square and the source of the dot.

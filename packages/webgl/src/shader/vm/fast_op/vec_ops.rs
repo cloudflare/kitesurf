@@ -187,6 +187,43 @@ pub(super) fn un_from(v: u16) -> VecUnOp {
     }
 }
 
+/// Fused consecutive `pow`s over one source window: shares the active mask and one uniform
+/// positive exponent check across the whole window, calling the 4-quad helper per register.
+#[inline(never)]
+pub(super) fn exec_pow_vec_fast(regs: &mut [Lane16; FAST_REG_CAP], active: &Lane16, op: FastOp) {
+    let count = op.e();
+    if count == 0 {
+        return;
+    }
+    let (dst, src, exp) = (op.ra(), op.rb(), op.rc());
+    let exp_lane = regs[usize::from(op.c())];
+    let uniform = super::super::scalar::uniform_positive_lane16(exp_lane);
+    let mut regs = FastRegs(regs);
+    if let Some(y) = uniform {
+        let all_live = active.0.iter().all(|q| q.mask_any());
+        for k in 0..u16::from(count) {
+            let (d, s) = (dst + k, src + k);
+            if all_live {
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                {
+                    super::super::scalar::exec_pow_log2_4quads(&mut regs, d, s, y);
+                    super::super::scalar::exec_pow_exp2_4quads(&mut regs, d, y);
+                }
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                {
+                    super::super::scalar::exec_pow_4quads_uniform(&mut regs, d, s, y, active);
+                }
+            } else {
+                super::super::scalar::exec_pow_4quads_uniform(&mut regs, d, s, y, active);
+            }
+        }
+    } else {
+        for k in 0..u16::from(count) {
+            super::super::scalar::exec_pow_4quads(&mut regs, dst + k, src + k, exp, active);
+        }
+    }
+}
+
 /// Unary, binary and paired transcendentals on the fixed register file: direct array borrows
 /// avoid `SliceRegs` Option checks and the shadow frame on the hottest math path.
 #[inline(never)]
@@ -196,6 +233,10 @@ pub(super) fn exec_transcendental_fast(
     op: FastOp,
     binary: bool,
 ) {
+    if binary && op.e() != 0 {
+        exec_pow_vec_fast(regs, active, op);
+        return;
+    }
     let mut regs = FastRegs(regs);
     if binary {
         exec_binary_transcendental(&mut regs, op.ra(), op.rb(), op.rc(), op.d() == 0, active);
@@ -924,10 +965,76 @@ pub(super) fn exec_mul_add_mul_add_fast(regs: &mut [Lane16; FAST_REG_CAP], op: F
     regs.wr(op.re(), v);
 }
 
+/// Fused compare-or chains (`Lt`/`Gt` into `Or`) and `Sub`/`Abs`/`Max` chains, packed into the
+/// existing `DivLt`/`MaxMin` tags with a nonzero immediate marker so `run` needs no new arm.
+#[inline(always)]
+fn exec_cmp_or_marker(regs: &mut FastRegs, op: FastOp) {
+    let marker = (op.imm() >> 8) as u8;
+    if marker == 0x01 {
+        let v = regs.rd(op.rb());
+        let lt = v.lt(regs.rd(op.rc()));
+        let gt = v.gt(regs.rd(op.rd()));
+        regs.wr(op.re(), lt);
+        regs.wr(u16::from(op.imm() as u8), gt);
+        regs.wr(op.ra(), lt.or(gt));
+        return;
+    }
+    let v = regs.rd(op.rb());
+    let operand = regs.rd(op.rc());
+    let cmp_dst = op.re();
+    let other = op.rd();
+    let other_old = if other == cmp_dst {
+        None
+    } else {
+        Some(regs.rd(other))
+    };
+    let cmp = if marker == 0x02 {
+        v.lt(operand)
+    } else {
+        v.gt(operand)
+    };
+    let other_v = other_old.unwrap_or(cmp);
+    regs.wr(cmp_dst, cmp);
+    regs.wr(op.ra(), cmp.or(other_v));
+}
+
+#[inline(always)]
+fn exec_sub_abs_max_marker(regs: &mut FastRegs, op: FastOp) {
+    let (sub_dst, sub_a, sub_b) = (op.ra(), op.rb(), op.rc());
+    let (abs_dst, max_dst) = (op.rd(), op.re());
+    let other = u16::from(op.imm() as u8);
+    let abs_first = op.imm() & 0x200 == 0;
+    let t = regs.rd(sub_a).sub(regs.rd(sub_b));
+    regs.wr(sub_dst, t);
+    let abs_t = t.abs();
+    regs.wr(abs_dst, abs_t);
+    let other_v = if other == abs_dst {
+        abs_t
+    } else if other == sub_dst {
+        t
+    } else {
+        regs.rd(other)
+    };
+    let v = if abs_first {
+        abs_t.max(other_v)
+    } else {
+        other_v.max(abs_t)
+    };
+    regs.wr(max_dst, v);
+}
+
 /// Fused `MulAddUnaryMulFract`-style non-hot math pairs kept out of the dispatch loop.
 #[inline(never)]
 pub(super) fn exec_cold_math_pair(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     let mut regs = FastRegs(regs);
+    if op.tag() == Tag::DivLt && op.imm() & 0xFF00 != 0 {
+        exec_cmp_or_marker(&mut regs, op);
+        return;
+    }
+    if op.tag() == Tag::MaxMin && op.imm() & 0x100 != 0 {
+        exec_sub_abs_max_marker(&mut regs, op);
+        return;
+    }
     match op.tag() {
         Tag::MulMax => {
             let t = regs.rd(op.rb()).mul(regs.rd(op.rc()));
