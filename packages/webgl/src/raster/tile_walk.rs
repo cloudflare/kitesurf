@@ -4,6 +4,27 @@
 
 use super::*;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::{i32x4_shuffle, u64x2};
+
+/// Broadcasts two adjacent varying constants from one 64-bit load on wasm32 SIMD.
+#[inline(always)]
+fn splat_pair(a: f32, d1: f32) -> (Lane4, Lane4) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let lo = u64::from(a.to_bits()) | (u64::from(d1.to_bits()) << 32);
+        let v = u64x2(lo, 0);
+        (
+            Lane4(i32x4_shuffle::<0, 0, 0, 0>(v, v)),
+            Lane4(i32x4_shuffle::<1, 1, 1, 1>(v, v)),
+        )
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        (Lane4::splat_f32(a), Lane4::splat_f32(d1))
+    }
+}
+
 /// The arena stores one interleaved `(v0, (v1-v0)*iw1, (v2-v0)*iw2)` triple per varying
 /// slot, so a quad reads three adjacent floats and needs two weights, not three.
 #[inline(always)]
@@ -260,6 +281,57 @@ fn quad_center_lane(w: Lane4) -> f32 {
     }
 }
 
+/// Runtime-indexed read-only span dispatch, so `wasm-opt` keeps each span out of the
+/// `tile_walk_*` dispatcher and gives every monomorphization its own frame.
+type ReadOnlySpanFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, i32, i32, u16);
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn read_only_span_entry<const COVERED: bool, const CMP: u8, const VRS: bool>(
+    r: &mut Raster<'_>,
+    tri: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    skip_blocks: u16,
+) {
+    r.read_only_span::<COVERED, CMP, VRS>(tri, x0, y0, x1, y1, skip_blocks);
+}
+
+/// Index is `(covered << 1) | vrs`.
+const READ_ONLY_SPANS_EQUAL: [ReadOnlySpanFn; 4] = [
+    read_only_span_entry::<false, READ_ONLY_EQUAL, false>,
+    read_only_span_entry::<false, READ_ONLY_EQUAL, true>,
+    read_only_span_entry::<true, READ_ONLY_EQUAL, false>,
+    read_only_span_entry::<true, READ_ONLY_EQUAL, true>,
+];
+const READ_ONLY_SPANS_GREATER: [ReadOnlySpanFn; 4] = [
+    read_only_span_entry::<false, READ_ONLY_GREATER, false>,
+    read_only_span_entry::<false, READ_ONLY_GREATER, true>,
+    read_only_span_entry::<true, READ_ONLY_GREATER, false>,
+    read_only_span_entry::<true, READ_ONLY_GREATER, true>,
+];
+const READ_ONLY_SPANS_GEQUAL: [ReadOnlySpanFn; 4] = [
+    read_only_span_entry::<false, READ_ONLY_GEQUAL, false>,
+    read_only_span_entry::<false, READ_ONLY_GEQUAL, true>,
+    read_only_span_entry::<true, READ_ONLY_GEQUAL, false>,
+    read_only_span_entry::<true, READ_ONLY_GEQUAL, true>,
+];
+
+type EqualHizSkipFn = for<'a> fn(&Raster<'a>, &PreparedTri, i32, i32, i32, i32) -> u16;
+
+fn equal_hiz_skip_a(r: &Raster<'_>, tri: &PreparedTri, x0: i32, y0: i32, x1: i32, y1: i32) -> u16 {
+    r.equal_hiz_skip_mask(tri, x0, y0, x1, y1)
+}
+
+fn equal_hiz_skip_b(r: &Raster<'_>, tri: &PreparedTri, x0: i32, y0: i32, x1: i32, y1: i32) -> u16 {
+    r.equal_hiz_skip_mask(tri, x0, y0, x1, y1)
+}
+
+/// Duplicated across the runtime VRS bit so `wasm-opt` keeps the skip out of the dispatcher.
+const EQUAL_HIZ_SKIP: [EqualHizSkipFn; 2] = [equal_hiz_skip_a, equal_hiz_skip_b];
+
 impl<'a> Raster<'a> {
     /// Early-Z read-only depth walk (`EQUAL`/`GREATER`/`GEQUAL` with `depthMask(false)`):
     /// the SIMD compare runs before queueing, so occluded quads skip shading and the
@@ -279,23 +351,94 @@ impl<'a> Raster<'a> {
             self.flush();
         }
         zless_tri(&mut self.zless, tri, x0, y0, x1, y1);
-        let covered = (x1 - x0) >= 4 && (y1 - y0) >= 4 && box_interior(tri, x0, y0, x1, y1);
-        if self.vrs {
-            if covered {
-                self.read_only_span::<true, CMP, true>(tri, x0, y0, x1, y1);
-            } else {
-                self.read_only_span::<false, CMP, true>(tri, x0, y0, x1, y1);
-            }
-        } else if covered {
-            self.read_only_span::<true, CMP, false>(tri, x0, y0, x1, y1);
+        let skip_blocks = if CMP == READ_ONLY_EQUAL {
+            EQUAL_HIZ_SKIP[usize::from(self.vrs)](self, tri, x0, y0, x1, y1)
         } else {
-            self.read_only_span::<false, CMP, false>(tri, x0, y0, x1, y1);
+            0
+        };
+        let covered = (x1 - x0) >= 4 && (y1 - y0) >= 4 && box_interior(tri, x0, y0, x1, y1);
+        let code = (usize::from(covered) << 1) | usize::from(self.vrs);
+        if CMP == READ_ONLY_EQUAL {
+            READ_ONLY_SPANS_EQUAL[code](self, tri, x0, y0, x1, y1, skip_blocks);
+        } else if CMP == READ_ONLY_GREATER {
+            READ_ONLY_SPANS_GREATER[code](self, tri, x0, y0, x1, y1, skip_blocks);
+        } else {
+            READ_ONLY_SPANS_GEQUAL[code](self, tri, x0, y0, x1, y1, skip_blocks);
         }
         self.finish_staged_vrs(tri);
     }
 
+    /// 8x8 blocks whose depth max is strictly below the triangle's minimum depth, so no
+    /// `EQUAL` sample can match. Uses the target's persisted bound, else the tile depth.
+    #[inline(never)]
+    pub(super) fn equal_hiz_skip_mask(
+        &self,
+        tri: &PreparedTri,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) -> u16 {
+        let mut min_z = tri.z[0].min(tri.z[1]).min(tri.z[2]) + tri.depth_bias;
+        if !min_z.is_finite() {
+            return 0;
+        }
+        min_z = min_z.clamp(0.0, 1.0);
+        let tile = *self.tile;
+        let (tx, ty) = (tile.x, tile.y);
+        if tx >= 0 && ty >= 0 && (tx & (TILE_SIZE - 1)) == 0 && (ty & (TILE_SIZE - 1)) == 0 {
+            if let Some(hiz) = self
+                .target
+                .tile_hiz_max((tx / TILE_SIZE) as usize, (ty / TILE_SIZE) as usize)
+            {
+                let mut mask = 0u16;
+                for (i, &max_z) in hiz.iter().enumerate() {
+                    if hiz_rejects(min_z, max_z, true) {
+                        mask |= 1u16 << i;
+                    }
+                }
+                return mask;
+            }
+        }
+        let Some(cache) = self.cache.as_ref() else {
+            return 0;
+        };
+        let lx0 = (x0 - tx).clamp(0, TILE_SIZE);
+        let ly0 = (y0 - ty).clamp(0, TILE_SIZE);
+        let lx1 = (x1 - tx).clamp(0, TILE_SIZE);
+        let ly1 = (y1 - ty).clamp(0, TILE_SIZE);
+        if lx0 >= lx1 || ly0 >= ly1 {
+            return 0;
+        }
+        let bx0 = (lx0 >> 3) as u32;
+        let bx1 = ((lx1 - 1) >> 3) as u32;
+        let by0 = (ly0 >> 3) as u32;
+        let by1 = ((ly1 - 1) >> 3) as u32;
+        let mut mask = 0u16;
+        for by in by0..=by1 {
+            let r0 = (by << 3).max(ly0 as u32) as usize;
+            let r1 = ((by << 3) + 8).min(ly1 as u32) as usize;
+            for bx in bx0..=bx1 {
+                let c0 = (bx << 3).max(lx0 as u32) as usize;
+                let c1 = ((bx << 3) + 8).min(lx1 as u32) as usize;
+                let mut max_z = f32::NEG_INFINITY;
+                for r in r0..r1 {
+                    let base = r * TILE_STRIDE;
+                    for c in c0..c1 {
+                        max_z = max_z.max(cache.depth[(base + c) & TILE_MASK]);
+                    }
+                }
+                if hiz_rejects(min_z, max_z, true) {
+                    mask |= 1u16 << (((by << 2) | bx) & 15);
+                }
+            }
+        }
+        mask
+    }
+
     /// One clipped box of the read-only early-Z walk, row by row.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn read_only_span<const COVERED: bool, const CMP: u8, const VRS: bool>(
         &mut self,
         tri: &PreparedTri,
@@ -303,6 +446,7 @@ impl<'a> Raster<'a> {
         y0: i32,
         x1: i32,
         y1: i32,
+        skip_blocks: u16,
     ) {
         let stride = self.ctx.vary_stride;
         let vary = self.vary;
@@ -325,12 +469,36 @@ impl<'a> Raster<'a> {
                 .all(|e| e.a.is_finite() && e.b.is_finite() && e.c.is_finite());
         let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
         let (tile_x, tile_y) = (self.tile.x, self.tile.y);
+        let x_blocks = if skip_blocks != 0 {
+            let bx0 = ((x0 - tile_x) >> 3) as u32;
+            let bx1 = ((x1 - 1 - tile_x) >> 3) as u32;
+            ((1u16 << (bx1 - bx0 + 1)) - 1) << bx0
+        } else {
+            0
+        };
         let x_start = x0 & !1;
         let x_int0 = (x0 + 1) & !1;
         let x_int1 = x1 - 1;
         self.batch.front = tri.front_facing;
         let mut qy = y0 & !1;
         while qy < y1 {
+            let row = qy - tile_y;
+            if skip_blocks != 0 && (row as u32) < TILE_SIZE as u32 && (row & 7) == 0 {
+                let by = (row >> 3) as u32;
+                let block_row = x_blocks << (by << 2);
+                if skip_blocks & block_row == block_row {
+                    #[cfg(test)]
+                    {
+                        let rows = ((y1.min(qy + 8) - qy + 1) / 2) as usize;
+                        let cols = ((x1 - x_start + 1) / 2) as usize;
+                        if let Some(cache) = self.cache.as_mut() {
+                            cache.hiz_skips += rows * cols;
+                        }
+                    }
+                    qy += 8;
+                    continue;
+                }
+            }
             let ys = quad_ys(qy, &self.zless);
             let ey = [
                 self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
@@ -338,13 +506,28 @@ impl<'a> Raster<'a> {
                 self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
             ];
             let row_interior = qy >= y0 && qy + 1 < y1;
-            let row = qy - tile_y;
             let row_base = (row as usize).wrapping_mul(TILE_STRIDE);
             let row_bits = 1u32 << ((row as u32) & (TILE_SIZE as u32 - 1));
             let next_row_bits = 1u32 << (((row + 1) as u32) & (TILE_SIZE as u32 - 1));
             let mut qx = x_start;
             let mut xs = quad_xs(x_start, &self.zless);
             while qx < x1 {
+                let lx = qx - tile_x;
+                if skip_blocks != 0
+                    && (lx & 7) != 7
+                    && (row & 7) != 7
+                    && skip_blocks & (1 << ((((row >> 3) << 2) | (lx >> 3)) as usize & 15)) != 0
+                {
+                    #[cfg(test)]
+                    {
+                        if let Some(cache) = self.cache.as_mut() {
+                            cache.hiz_skips += 1;
+                        }
+                    }
+                    qx += 2;
+                    xs = xs.add(two);
+                    continue;
+                }
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
                 let (cov_bits, e0, e2) = if COVERED {
                     let mut cov = 0xF;
@@ -409,9 +592,8 @@ impl<'a> Raster<'a> {
                 let w2 = e0.mul(inv_area);
                 let w1 = e2.mul(inv_area);
                 let z = interp_depth_lane(&zc, w1, w2, bias);
-                let col = qx - tile_x;
                 let cur = match self.cache.as_ref() {
-                    Some(cache) => cached_depth_quad(cache, row, row_base, col, interior),
+                    Some(cache) => cached_depth_quad(cache, row, row_base, lx, interior),
                     None => {
                         if interior {
                             self.load_depth_quad_cache_interior(qx, qy)
@@ -1230,38 +1412,39 @@ impl<'a> Raster<'a> {
         if self.batch.fs_in.len() < stride {
             return false;
         }
-        let const_inv_inv_w = self.zless.const_inv_inv_w;
-        let need_inv_w = self.need_inv_w;
-        let (inv_w, inv_inv_w) = if !need_inv_w {
-            (self.zless.zero, self.zless.zero)
+        let Some(src) = src.get(..stride * 3) else {
+            return false;
+        };
+        let builtin_mask = ctx.builtin_mask;
+        // The arena stores `(v0, (v1-v0)*iw1, (v2-v0)*iw2)`, so `v0` is the only base term.
+        let (inv_w, pw1, pw2) = if !self.need_inv_w {
+            let zero = Lane4::zero();
+            (zero, w1.mul(zero), w2.mul(zero))
         } else {
-            match const_inv_inv_w {
-                Some(inv_inv_w) => (self.zless.inv_w, inv_inv_w),
+            match self.zless.const_inv_inv_w {
+                Some(inv_inv_w) => {
+                    if tri.inv_w[0] == 1.0 {
+                        (self.zless.inv_w, w1, w2)
+                    } else {
+                        (self.zless.inv_w, w1.mul(inv_inv_w), w2.mul(inv_inv_w))
+                    }
+                }
                 None => {
                     let iwc = &self.zless.iwc;
                     let mut inv_w = iwc[0].add(w1.mul(iwc[1])).add(w2.mul(iwc[2]));
-                    if inv_w.le(self.zless.zero).mask_any() {
+                    if inv_w.le(Lane4::zero()).mask_any() {
                         inv_w = inv_w.max(self.zless.min_pos);
                     }
                     // One reciprocal replaces `stride` divides; `mul` beats `div` on x86 and ARM64.
-                    (inv_w, self.zless.one.div(inv_w))
+                    let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w);
+                    (inv_w, w1.mul(inv_inv_w), w2.mul(inv_inv_w))
                 }
             }
-        };
-        // The arena stores `(v0, (v1-v0)*iw1, (v2-v0)*iw2)`, so `v0` is the only base term.
-        let (pw1, pw2) = if need_inv_w && const_inv_inv_w.is_some() && tri.inv_w[0] == 1.0 {
-            (w1, w2)
-        } else {
-            (w1.mul(inv_inv_w), w2.mul(inv_inv_w))
-        };
-        let Some(src) = src.get(..stride * 3) else {
-            return false;
         };
         let lane0 = ql * 4;
         self.batch.qx[ql] = qx;
         self.batch.qy[ql] = qy;
         self.batch.depth[ql] = z;
-        let builtin_mask = ctx.builtin_mask;
         if builtin_mask & FRAG_COORD_W_MASK != 0 {
             self.batch.inv_w[ql] = inv_w;
         }
@@ -1282,9 +1465,8 @@ impl<'a> Raster<'a> {
         }
         for (out, v) in self.batch.fs_in.iter_mut().zip(src.chunks_exact(3)) {
             let [a, d1, d2] = v else { continue };
-            out.0[ql] = Lane4::splat_f32(*a)
-                .add(Lane4::splat_f32(*d1).mul(pw1))
-                .add(Lane4::splat_f32(*d2).mul(pw2));
+            let (s0, s1) = splat_pair(*a, *d1);
+            out.0[ql] = s0.add(s1.mul(pw1)).add(Lane4::splat_f32(*d2).mul(pw2));
         }
         self.batch.cov |= cov_bits << lane0;
         self.batch.early_ok |= ok_bits << lane0;
@@ -1314,7 +1496,8 @@ impl<'a> Raster<'a> {
         let stride = ctx.vary_stride;
         let need_inv_w = self.need_inv_w;
         let (inv_w, inv_inv_w) = if !need_inv_w {
-            (self.zless.zero, self.zless.zero)
+            let zero = Lane4::zero();
+            (zero, zero)
         } else {
             match self.zless.const_inv_inv_w {
                 Some(inv_inv_w) => (self.zless.inv_w, inv_inv_w),
@@ -1322,10 +1505,10 @@ impl<'a> Raster<'a> {
                     let mut inv_w = self.zless.iwc[0]
                         .add(w1.mul(self.zless.iwc[1]))
                         .add(w2.mul(self.zless.iwc[2]));
-                    if inv_w.le(self.zless.zero).mask_any() {
+                    if inv_w.le(Lane4::zero()).mask_any() {
                         inv_w = inv_w.max(self.zless.min_pos);
                     }
-                    (inv_w, self.zless.one.div(inv_w))
+                    (inv_w, Lane4::splat_f32(1.0).div(inv_w))
                 }
             }
         };
@@ -1343,10 +1526,10 @@ impl<'a> Raster<'a> {
         };
         for (out, v) in self.batch.fs_in.iter_mut().zip(src.chunks_exact(3)) {
             let [a, d1, d2] = v else { continue };
-            out.0[ql] = Lane4::splat_f32(*a)
-                .add(Lane4::splat_f32(*d1).mul(pw1))
-                .add(Lane4::splat_f32(*d2).mul(pw2));
+            let (s0, s1) = splat_pair(*a, *d1);
+            out.0[ql] = s0.add(s1.mul(pw1)).add(Lane4::splat_f32(*d2).mul(pw2));
         }
+
         if ctx.builtin_mask & FRAG_COORD_XY_MASK != 0 {
             self.fill_frag_coords(qx, qy, ql);
         }
@@ -1369,6 +1552,373 @@ impl<'a> Raster<'a> {
             let h = self.ctx.height;
             let ys = quad_ys(qy, &self.zless);
             self.batch.frag_y[ql] = Lane4::splat_f32(h).sub(ys);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader::compile_and_link;
+    use crate::shader::ir::{GlApi, NullSampler};
+    use crate::target::{DepthState, StencilFace, StencilState};
+
+    const VS: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec4 a_color;
+varying vec4 v_color;
+void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+
+    const FS: &str = r#"
+precision highp float;
+varying vec4 v_color;
+void main() { gl_FragColor = vec4(v_color.rgb, 1.0); }
+"#;
+
+    fn program() -> CompiledProgram {
+        compile_and_link(VS, FS, GlApi::WebGl1, &[]).expect("program links")
+    }
+
+    fn target(w: u32, h: u32) -> RenderTarget {
+        RenderTarget::new(w, h, true, true).expect("render target")
+    }
+
+    fn state(w: u32, h: u32) -> DrawState {
+        DrawState {
+            viewport: Rect {
+                x: 0,
+                y: 0,
+                w: w as i32,
+                h: h as i32,
+            },
+            ..DrawState::default()
+        }
+    }
+
+    fn varying(x: f32, y: f32, z: f32, w: f32, slots: &[f32]) -> ClipVertex {
+        let mut v = ClipVertex {
+            clip: [x, y, z, w],
+            point_size: 1.0,
+            varyings: [0.0; MAX_VARYING_SLOTS],
+        };
+        v.varyings[..slots.len()].copy_from_slice(slots);
+        v
+    }
+
+    fn pixel(t: &RenderTarget, x: usize, y: usize) -> [u8; 4] {
+        let bytes = t.primary_rgba8().expect("rgba8 attachment");
+        let base = (y * t.width as usize + x) * 4;
+        [
+            bytes[base],
+            bytes[base + 1],
+            bytes[base + 2],
+            bytes[base + 3],
+        ]
+    }
+
+    fn assert_identical(a: &RenderTarget, b: &RenderTarget) {
+        assert_eq!(a.width, b.width);
+        assert_eq!(a.height, b.height);
+        assert_eq!(a.primary_rgba8(), b.primary_rgba8());
+        assert_eq!(a.depth.as_deref(), b.depth.as_deref());
+        assert_eq!(a.stencil.as_deref(), b.stencil.as_deref());
+    }
+
+    fn generic_state(mut st: DrawState) -> DrawState {
+        st.stencil = StencilState {
+            enabled: true,
+            front: StencilFace::default(),
+            back: StencilFace::default(),
+        };
+        st
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rect_quad(
+        w: f32,
+        h: f32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        z: f32,
+        color: [f32; 4],
+    ) -> [ClipVertex; 6] {
+        let cx = |x: i32| (x as f32 / w) * 2.0 - 1.0;
+        let cy = |y: i32| 1.0 - (y as f32 / h) * 2.0;
+        let a = varying(cx(x0), cy(y0), z, 1.0, &color);
+        let b = varying(cx(x1), cy(y0), z, 1.0, &color);
+        let c = varying(cx(x1), cy(y1), z, 1.0, &color);
+        let d = varying(cx(x0), cy(y1), z, 1.0, &color);
+        [a, b, c, a, c, d]
+    }
+
+    #[test]
+    fn equal_hiz_blocks_skip_and_match_without_persistent_bound() {
+        let prog = program();
+        assert!(
+            prog.fs.reflection.trivial.is_none(),
+            "shader must take the VM path"
+        );
+        let (w, h) = (32u32, 32u32);
+        let depth_st = DepthState {
+            test_enabled: true,
+            write_mask: true,
+            func: CompareFunc::Less,
+            ..DepthState::default()
+        };
+        let left = rect_quad(w as f32, h as f32, 0, 0, 16, 32, -0.4, [0.0; 4]);
+        let right = rect_quad(w as f32, h as f32, 16, 0, 32, 32, 0.0, [0.0; 4]);
+        let red = rect_quad(w as f32, h as f32, 0, 0, 32, 32, 0.0, [1.0, 0.0, 0.0, 1.0]);
+        let green = rect_quad(w as f32, h as f32, 8, 8, 24, 24, 0.0, [0.0, 1.0, 0.0, 1.0]);
+        let mut verts = Vec::new();
+        verts.extend_from_slice(&red);
+        verts.extend_from_slice(&green);
+        let equal_st = DrawState {
+            depth: DepthState {
+                test_enabled: true,
+                write_mask: false,
+                func: CompareFunc::Equal,
+                ..DepthState::default()
+            },
+            ..state(w, h)
+        };
+        let run =
+            |persistent: bool, drop_hiz: bool, st: &DrawState| -> (RenderTarget, usize, usize) {
+                let mut t = target(w, h);
+                t.clear_color([0.0, 0.0, 0.0, 0.0], [true; 4], None);
+                let mut raster = Rasterizer::new();
+                raster.set_persistent_hiz(persistent);
+                let mut vm = ShaderVm::new();
+                let mut prepass = state(w, h);
+                prepass.depth = depth_st;
+                prepass.color_mask = [false; 4];
+                for quad in [&left, &right] {
+                    raster.draw_primitives(
+                        PrimitiveMode::Triangles,
+                        quad,
+                        &prog,
+                        &[],
+                        &NullSampler,
+                        &prepass,
+                        &mut t,
+                        &mut vm,
+                    );
+                }
+                if drop_hiz {
+                    t.invalidate_hiz();
+                }
+                raster.draw_primitives(
+                    PrimitiveMode::Triangles,
+                    &verts,
+                    &prog,
+                    &[],
+                    &NullSampler,
+                    st,
+                    &mut t,
+                    &mut vm,
+                );
+                (t, raster.cache.hiz_skips, raster.read_only_zless_quads)
+            };
+        let (fast, skips, quads) = run(true, false, &equal_st);
+        assert!(quads > 0, "EQUAL draw must take the read-only early-Z path");
+        assert!(skips > 0, "occluded 8x8 blocks must be skipped");
+        let (reference, _, _) = run(false, false, &equal_st);
+        assert_identical(&fast, &reference);
+        let (fallback, fallback_skips, _) = run(true, true, &equal_st);
+        assert!(
+            fallback_skips > 0,
+            "fallback depth scan must still skip blocks"
+        );
+        assert_identical(&fast, &fallback);
+        let (generic, _, _) = run(true, false, &generic_state(equal_st));
+        assert_identical(&fast, &generic);
+        assert_eq!(pixel(&fast, 4, 4), [0, 0, 0, 0]);
+        assert_eq!(pixel(&fast, 20, 4), [255, 0, 0, 255]);
+        assert_eq!(pixel(&fast, 20, 20), [0, 255, 0, 255]);
+        assert_eq!(pixel(&fast, 12, 20), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn greater_and_gequal_never_skip_lower_depth_blocks() {
+        let prog = program();
+        let (w, h) = (32u32, 32u32);
+        let red = rect_quad(w as f32, h as f32, 0, 0, 32, 32, 0.0, [1.0, 0.0, 0.0, 1.0]);
+        let green = rect_quad(w as f32, h as f32, 8, 8, 24, 24, 0.0, [0.0, 1.0, 0.0, 1.0]);
+        let mut verts = Vec::new();
+        verts.extend_from_slice(&red);
+        verts.extend_from_slice(&green);
+        for func in [CompareFunc::Greater, CompareFunc::Gequal] {
+            let st = DrawState {
+                depth: DepthState {
+                    test_enabled: true,
+                    write_mask: false,
+                    func,
+                    ..DepthState::default()
+                },
+                ..state(w, h)
+            };
+            let run = |st: &DrawState| -> (RenderTarget, usize, usize) {
+                let mut t = target(w, h);
+                t.clear_color([0.0, 0.0, 0.0, 0.0], [true; 4], None);
+                t.clear_depth(0.0, true, None);
+                let mut raster = Rasterizer::new();
+                let mut vm = ShaderVm::new();
+                raster.draw_primitives(
+                    PrimitiveMode::Triangles,
+                    &verts,
+                    &prog,
+                    &[],
+                    &NullSampler,
+                    st,
+                    &mut t,
+                    &mut vm,
+                );
+                (t, raster.cache.hiz_skips, raster.read_only_zless_quads)
+            };
+            let (fast, skips, quads) = run(&st);
+            assert!(quads > 0, "{func:?} must take the read-only early-Z path");
+            assert_eq!(skips, 0, "{func:?} must not reject lower-depth blocks");
+            assert_eq!(pixel(&fast, 4, 4), [255, 0, 0, 255]);
+            assert_eq!(pixel(&fast, 20, 20), [0, 255, 0, 255]);
+            let (generic, _, _) = run(&generic_state(st));
+            assert_identical(&fast, &generic);
+        }
+    }
+
+    fn expected_pw(inv_w: [f32; 3], w1: Lane4, w2: Lane4) -> (Lane4, Lane4, Lane4) {
+        let mut inv_w_lane = Lane4::splat_f32(inv_w[0]);
+        let (pw1, pw2) = match tri_const_inv_inv_w(inv_w) {
+            Some(inv) => {
+                if inv_w[0] == 1.0 {
+                    (w1, w2)
+                } else {
+                    (w1.mul(inv), w2.mul(inv))
+                }
+            }
+            None => {
+                let iwc = tri_lane(inv_w);
+                inv_w_lane = iwc[0].add(w1.mul(iwc[1])).add(w2.mul(iwc[2]));
+                if inv_w_lane.le(Lane4::zero()).mask_any() {
+                    inv_w_lane = inv_w_lane.max(Lane4::splat_f32(f32::MIN_POSITIVE));
+                }
+                let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w_lane);
+                (w1.mul(inv_inv_w), w2.mul(inv_inv_w))
+            }
+        };
+        (inv_w_lane, pw1, pw2)
+    }
+
+    #[test]
+    fn queue_fine_quad_parity_for_affine_and_perspective_varyings() {
+        let prog = program();
+        let src = [0.25f32, -0.5, 0.75, 0.5, 1.25, -0.125];
+        let w1 = Lane4::from_f32s(0.125, 0.25, 0.375, 0.5);
+        let w2 = Lane4::from_f32s(-0.25, 0.5, -0.75, 1.0);
+        let z = Lane4::from_f32s(0.25, 0.5, 0.75, 1.0);
+        for inv_w in [[1.0, 1.0, 1.0], [2.0, 2.0, 2.0], [1.0, 2.0, 4.0]] {
+            let mut batch = Box::new(Batch::default());
+            batch.reset(2);
+            let mut t = RenderTarget::new(8, 8, false, false).expect("render target");
+            let mut vm = ShaderVm::new();
+            let mut hiz = HizState::default();
+            let mut consts = VrsConsts::default();
+            let mut tile = Rect {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+            };
+            let st = DrawState {
+                viewport: tile,
+                ..DrawState::default()
+            };
+            let samplers = NullSampler;
+            let mut ctx = Box::new(DrawCtx {
+                program: &prog,
+                fs_uniforms: &[],
+                samplers: &samplers,
+                state: &st,
+                clip: tile,
+                height: 8.0,
+                vary_stride: 2,
+                flat_mask: 0,
+                uses_discard: false,
+                fast_color: None,
+                fast_rgba: None,
+                fast_packed: None,
+                color_outputs: 1,
+                writes_color: true,
+                has_depth: false,
+                has_stencil: false,
+                cache: CachePlan::default(),
+                builtin_mask: FRAG_COORD_W_MASK,
+                needs_depth: false,
+                has_pixel_test: false,
+                opaque_direct_color: false,
+                color_is_rgba8: true,
+                force_opaque_alpha: false,
+                line_batching: false,
+                frag_depth: false,
+                vrs_2x2: false,
+            });
+            {
+                let mut raster = Raster::new(
+                    &mut ctx,
+                    &[],
+                    &[],
+                    &mut batch,
+                    &mut t,
+                    None,
+                    &mut vm,
+                    None,
+                    &mut hiz,
+                    &mut consts,
+                    &mut tile,
+                );
+                let tri = PreparedTri {
+                    pos: [[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]],
+                    z: [0.5; 3],
+                    inv_w,
+                    inv_area: 0.25,
+                    depth_bias: 0.0,
+                    min: [0, 0],
+                    max: [8, 8],
+                    front_facing: true,
+                    inv_inv_w: 0.0,
+                    vary_base: 0,
+                };
+                zless_tri(&mut raster.zless, &tri, 0, 0, 8, 8);
+                raster.queue_fine_quad(&tri, 2, 4, 0xF, 0x7, w1, w2, z, &src);
+            }
+            let (inv_w_lane, pw1, pw2) = expected_pw(inv_w, w1, w2);
+            assert_eq!(
+                batch.inv_w[0].to_bits(),
+                inv_w_lane.to_bits(),
+                "inv_w parity for {inv_w:?}"
+            );
+            assert_eq!(batch.depth[0].to_bits(), z.to_bits());
+            assert_eq!((batch.qx[0], batch.qy[0]), (2, 4));
+            assert_eq!(batch.cov, 0xF);
+            assert_eq!(batch.early_ok, 0x7);
+            assert_eq!(batch.quad_keys[0], quad_key(2, 4));
+            assert_eq!(batch.rows, (1 << 4) | (1 << 5));
+            let p1 = pw1.to_f32s();
+            let p2 = pw2.to_f32s();
+            for slot in 0..2 {
+                let [a, d1, d2] = [src[slot * 3], src[slot * 3 + 1], src[slot * 3 + 2]];
+                let got = batch.fs_in[slot].0[0].to_f32s();
+                for lane in 0..4 {
+                    let want = (a + d1 * p1[lane]) + d2 * p2[lane];
+                    assert_eq!(
+                        got[lane].to_bits(),
+                        want.to_bits(),
+                        "slot {slot} lane {lane} inv_w {inv_w:?}"
+                    );
+                }
+            }
         }
     }
 }
