@@ -8,20 +8,6 @@
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 use super::*;
 
-/// True when two tap vectors hold the same four indices.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn taps_equal(a: Tap4, b: Tap4) -> bool {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        Lane4(i32x4_eq(a, b)).mask_all()
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        a == b
-    }
-}
-
 /// Raw bits of lane 0 of a `Lane4`, so equal-V quads reuse the hoisted row taps.
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
@@ -40,7 +26,7 @@ fn v_lane0_bits(v: Lane4) -> i32 {
 /// bit for bit with separate multiply and subtract (no fused multiply-add).
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
-pub(super) fn f32_plain_axis_taps(c: Lane4, bound: i32, repeat: bool) -> Option<QuadAxis> {
+fn f32_plain_axis_taps(c: Lane4, bound: i32, repeat: bool) -> Option<QuadAxis> {
     let x = c
         .mul(Lane4::splat_f32((bound + 1) as f32))
         .sub(Lane4::splat_f32(0.5));
@@ -63,14 +49,52 @@ pub(super) fn f32_plain_taps_pair(
     u: Lane4,
     v: Lane4,
 ) -> Option<(QuadAxis, QuadAxis)> {
-    Some((
-        f32_plain_axis_taps(u, x_bound, x_repeat)?,
-        f32_plain_axis_taps(v, y_bound, y_repeat)?,
-    ))
+    let half = Lane4::splat_f32(0.5);
+    let x = u.mul(Lane4::splat_f32((x_bound + 1) as f32)).sub(half);
+    let y = v.mul(Lane4::splat_f32((y_bound + 1) as f32)).sub(half);
+    let (flx, fly) = (x.floor(), y.floor());
+    let limit = Lane4::splat_f32(1e9);
+    if !flx.abs().lt(limit).and(fly.abs().lt(limit)).mask_all() {
+        return None;
+    }
+    let (x0, x1) = pot_axis_plain_bound(flx, x_bound, x_repeat);
+    let (y0, y1) = pot_axis_plain_bound(fly, y_bound, y_repeat);
+    Some(((x0, x1, x.sub(flx)), (y0, y1, y.sub(fly))))
+}
+
+/// One RGBA f32 texel loaded as a single `f32x4` from an in-bounds row slice.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn f32_texel_row(row: &[[f32; 4]], index: usize) -> Lane4 {
+    let px = row[index];
+    Lane4::from_f32s(px[0], px[1], px[2], px[3])
+}
+
+/// Bilinear blend of one pixel's four RGBA texels, matching scalar `lerp4` bit for bit.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn f32_bilerp_lane(
+    pixels: &[[f32; 4]],
+    p00: usize,
+    p10: usize,
+    p01: usize,
+    p11: usize,
+    fx: Lane4,
+    fy: Lane4,
+    last: usize,
+) -> Lane4 {
+    let c00 = f32_texel_at(pixels, p00, last);
+    let c10 = f32_texel_at(pixels, p10, last);
+    let top = c00.add(c10.sub(c00).mul(fx));
+    let c01 = f32_texel_at(pixels, p01, last);
+    let c11 = f32_texel_at(pixels, p11, last);
+    let bot = c01.add(c11.sub(c01).mul(fx));
+    top.add(bot.sub(top).mul(fy))
 }
 
 /// Row-hoisted plain F32 batch for strips whose active quads each have one constant V:
-/// resolves each row once, skips inactive quads, and loads `f32x4` texels directly.
+/// resolves each row once into a bounded row slice, so the lane loads need no clamp.
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -90,26 +114,33 @@ pub(super) fn sample_f32_linear_vrs_row_4quads(
         return false;
     }
     let last = pixels.len() - 1;
-    let mut r0 = 0usize;
-    let mut r1 = 0usize;
-    let mut same_row = false;
+    let max_x = (x_bound.max(0) as usize).min(last);
+    let row_len = max_x + 1;
+    let max_row = last - max_x;
+    let mut row0 = &pixels[..row_len];
+    let mut row1 = row0;
     let mut fy_splat = Lane4::zero();
     let mut prev_v_bits = 0i32;
     let mut have_row = false;
-    let uniform_v = v_all_equal(v);
     for q in 0..4 {
         if qm & (1 << q) == 0 {
             continue;
         }
         let vq = v.0[q];
         let v_bits = v_lane0_bits(vq);
-        if !have_row || (!uniform_v && v_bits != prev_v_bits) {
+        if !have_row || v_bits != prev_v_bits {
             let Some((y0, y1, fy)) = f32_plain_axis_taps(vq, y_bound, y_repeat) else {
                 return false;
             };
-            r0 = tap_lane::<0>(y0) * w;
-            r1 = tap_lane::<0>(y1) * w;
-            same_row = r0 == r1;
+            let r0 = (tap_lane::<0>(y0) * w).min(max_row);
+            let r1 = (tap_lane::<0>(y1) * w).min(max_row);
+            let (Some(next0), Some(next1)) =
+                (pixels.get(r0..r0 + row_len), pixels.get(r1..r1 + row_len))
+            else {
+                return false;
+            };
+            row0 = next0;
+            row1 = next1;
             fy_splat = splat_lane4(fy, 0);
             prev_v_bits = v_bits;
             have_row = true;
@@ -119,45 +150,18 @@ pub(super) fn sample_f32_linear_vrs_row_4quads(
         };
         let (xa, xb) = (tap_array(x0), tap_array(x1));
         let fxs = fx.to_f32s();
-        let same_col = taps_equal(x0, x1);
         let mut lanes = [Lane4::zero(); 4];
-        if same_row {
-            if same_col {
-                for l in 0..4 {
-                    let c = f32_texel_at(pixels, r0 + xa[l], last);
-                    let fx_l = Lane4::splat_f32(fxs[l]);
-                    let top = c.add(c.sub(c).mul(fx_l));
-                    lanes[l] = top.add(top.sub(top).mul(fy_splat));
-                }
-            } else {
-                for l in 0..4 {
-                    let c00 = f32_texel_at(pixels, r0 + xa[l], last);
-                    let c10 = f32_texel_at(pixels, r0 + xb[l], last);
-                    let fx_l = Lane4::splat_f32(fxs[l]);
-                    let top = c00.add(c10.sub(c00).mul(fx_l));
-                    lanes[l] = top.add(top.sub(top).mul(fy_splat));
-                }
-            }
-        } else if same_col {
-            for l in 0..4 {
-                let c00 = f32_texel_at(pixels, r0 + xa[l], last);
-                let c01 = f32_texel_at(pixels, r1 + xa[l], last);
-                let fx_l = Lane4::splat_f32(fxs[l]);
-                let top = c00.add(c00.sub(c00).mul(fx_l));
-                let bot = c01.add(c01.sub(c01).mul(fx_l));
-                lanes[l] = top.add(bot.sub(top).mul(fy_splat));
-            }
-        } else {
-            for l in 0..4 {
-                let c00 = f32_texel_at(pixels, r0 + xa[l], last);
-                let c10 = f32_texel_at(pixels, r0 + xb[l], last);
-                let fx_l = Lane4::splat_f32(fxs[l]);
-                let top = c00.add(c10.sub(c00).mul(fx_l));
-                let c01 = f32_texel_at(pixels, r1 + xa[l], last);
-                let c11 = f32_texel_at(pixels, r1 + xb[l], last);
-                let bot = c01.add(c11.sub(c01).mul(fx_l));
-                lanes[l] = top.add(bot.sub(top).mul(fy_splat));
-            }
+        for l in 0..4 {
+            let ia = xa[l].min(max_x);
+            let ib = xb[l].min(max_x);
+            let c00 = f32_texel_row(row0, ia);
+            let c10 = f32_texel_row(row0, ib);
+            let fx_l = Lane4::splat_f32(fxs[l]);
+            let top = c00.add(c10.sub(c00).mul(fx_l));
+            let c01 = f32_texel_row(row1, ia);
+            let c11 = f32_texel_row(row1, ib);
+            let bot = c01.add(c11.sub(c01).mul(fx_l));
+            lanes[l] = top.add(bot.sub(top).mul(fy_splat));
         }
         write_quad_into(out, q, Lane4::transpose4(lanes));
     }
@@ -197,8 +201,27 @@ pub(super) fn sample_f32_linear_general_4quads(
         let p10 = row_offset_taps_w(x.1, y.0, w_row);
         let p01 = row_offset_taps_w(x.0, y.1, w_row);
         let p11 = row_offset_taps_w(x.1, y.1, w_row);
-        let quad = f32_linear_quad_at(pixels, p00, p10, p01, p11, x.2, y.2, last);
-        write_quad_into(out, q, quad);
+        let (a, b, c, d) = (
+            tap_array(p00),
+            tap_array(p10),
+            tap_array(p01),
+            tap_array(p11),
+        );
+        let (fxs, fys) = (x.2.to_f32s(), y.2.to_f32s());
+        let mut lanes = [Lane4::zero(); 4];
+        for l in 0..4 {
+            lanes[l] = f32_bilerp_lane(
+                pixels,
+                a[l],
+                b[l],
+                c[l],
+                d[l],
+                Lane4::splat_f32(fxs[l]),
+                Lane4::splat_f32(fys[l]),
+                last,
+            );
+        }
+        write_quad_into(out, q, Lane4::transpose4(lanes));
     }
     true
 }
@@ -598,5 +621,74 @@ mod tests {
             &got,
             "npot",
         );
+    }
+
+    /// Non-finite and huge active coordinates reject both plain kernels; inactive quads are
+    /// skipped, so a bad coordinate there leaves active quads matching scalar bit for bit.
+    #[test]
+    fn f32_plain_kernels_reject_bad_coords_and_skip_inactive_quads() {
+        let level = ramp_level(8, 4);
+        let (w, h) = (level.width as usize, level.height as usize);
+        let TexelData::F32(data) = &level.data else {
+            panic!("ramp level is F32");
+        };
+        let pixels = data.as_chunks::<4>().0;
+        let (xb, yb) = ((w - 1) as i32, (h - 1) as i32);
+        let good_u = quad_lanes([[0.25, 0.5, 0.75, 0.125]; 4]);
+        let const_v = quad_lanes([[0.5, 0.5, 0.5, 0.5]; 4]);
+        let mut mixed_rows = [[0.5; 4]; 4];
+        mixed_rows[2] = [0.25, 0.5, 0.75, 0.125];
+        let mixed_v = quad_lanes(mixed_rows);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e12, -1e12] {
+            let mut bad_rows = [[0.25, 0.5, 0.75, 0.125]; 4];
+            bad_rows[0] = [bad, 0.25, 0.5, 0.75];
+            let bad_u = quad_lanes(bad_rows);
+            let bad_v = quad_lanes([
+                [bad, 0.5, 0.5, 0.5],
+                [0.5, 0.5, 0.5, 0.5],
+                [0.5, 0.5, 0.5, 0.5],
+                [0.5, 0.5, 0.5, 0.5],
+            ]);
+            for (repeat, wrap) in [(false, WrapMode::ClampToEdge), (true, WrapMode::Repeat)] {
+                let state = states(wrap);
+                for qm in [0x1u8, 0xF] {
+                    let mut out = [Lane16::zero(); 4];
+                    assert!(!sample_f32_linear_plain_4quads(
+                        pixels, w, h, xb, yb, repeat, repeat, &bad_u, &const_v, qm, &mut out
+                    ));
+                    let mut out = [Lane16::zero(); 4];
+                    assert!(!sample_f32_linear_plain_4quads(
+                        pixels, w, h, xb, yb, repeat, repeat, &good_u, &bad_v, qm, &mut out
+                    ));
+                    let mut out = [Lane16::zero(); 4];
+                    assert!(!sample_f32_level_4quads(
+                        &level,
+                        &state,
+                        FilterMode::Linear,
+                        &bad_u,
+                        &const_v,
+                        qm,
+                        &mut out
+                    ));
+                }
+                // Inactive quad 0 holds the bad coordinate: active quads still match scalar.
+                for (v, label) in [(const_v, "vrs-row"), (mixed_v, "general")] {
+                    let mut out = [Lane16::zero(); 4];
+                    assert!(sample_f32_linear_plain_4quads(
+                        pixels, w, h, xb, yb, repeat, repeat, &bad_u, &v, 0xC, &mut out
+                    ));
+                    assert_batch_matches_scalar(
+                        &level,
+                        &state,
+                        FilterMode::Linear,
+                        &bad_u,
+                        &v,
+                        0xC,
+                        &out,
+                        label,
+                    );
+                }
+            }
+        }
     }
 }
