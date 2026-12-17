@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::i64x2_extract_lane;
+
 /// Component-wise min or max of two packed RGBA8 pixels.
 #[inline(always)]
 pub(super) fn blend_minmax_px(dst: [u8; 4], src: [u8; 4], max: bool) -> [u8; 4] {
@@ -302,6 +305,19 @@ pub(super) fn minmax_cached_quad(
     core::array::from_fn(|i| blend_minmax_px(dst[i], s[i], max))
 }
 
+/// Packs four in-unit channel quads into one RGBA8 quad vector, one pixel per 32-bit lane.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn pack_fixed_src_v128(sr: Lane4, sg: Lane4, sb: Lane4, sa: Lane4) -> v128 {
+    v128_or(
+        v128_or(pack_u8_lanes_unit(sr), i32x4_shl(pack_u8_lanes_unit(sg), 8)),
+        v128_or(
+            i32x4_shl(pack_u8_lanes_unit(sb), 16),
+            i32x4_shl(pack_u8_lanes_unit(sa), 24),
+        ),
+    )
+}
+
 /// Fixed-point cached blend of a four-pixel quad, two pixels per `u16x8` vector.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
@@ -312,13 +328,7 @@ pub(super) fn blend_cached_fixed_quad_const<const KIND: u8>(
     sa: Lane4,
     dst: [[u8; 4]; 4],
 ) -> [[u8; 4]; 4] {
-    let packed = v128_or(
-        v128_or(pack_u8_lanes_unit(sr), i32x4_shl(pack_u8_lanes_unit(sg), 8)),
-        v128_or(
-            i32x4_shl(pack_u8_lanes_unit(sb), 16),
-            i32x4_shl(pack_u8_lanes_unit(sa), 24),
-        ),
-    );
+    let packed = pack_fixed_src_v128(sr, sg, sb, sa);
     let out01 = blend_fixed_pair_u16_const::<KIND>(
         u16x8_extend_low_u8x16(packed),
         fixed_dst_pair(dst[0], dst[1]),
@@ -334,6 +344,23 @@ pub(super) fn blend_cached_fixed_quad_const<const KIND: u8>(
         (i32x4_extract_lane::<2>(bytes) as u32).to_le_bytes(),
         (i32x4_extract_lane::<3>(bytes) as u32).to_le_bytes(),
     ]
+}
+
+/// Reads two adjacent RGBA8 pixels from the tile cache starting at byte offset `b`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn read_color_row_pair(cache: &TileCache, b: usize) -> u64 {
+    let bytes = cache.color.as_flattened();
+    let pair: &[u8; 8] = bytes[b..b + 8].try_into().unwrap();
+    u64::from_le_bytes(*pair)
+}
+
+/// Writes two adjacent RGBA8 pixels to the tile cache starting at byte offset `b`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn write_color_row_pair(cache: &mut TileCache, b: usize, word: u64) {
+    let bytes = cache.color.as_flattened_mut();
+    bytes[b..b + 8].copy_from_slice(&word.to_le_bytes());
 }
 
 /// Fixed-point cached blend of a four-pixel quad, two pixels per `u16x8` vector.
@@ -526,6 +553,7 @@ fn blend_cached_quad_store<const FIXED: bool, const KIND: u8>(
     idx: usize,
     qm: u32,
     alpha_or: u32,
+    alpha_pair: u64,
 ) -> u32 {
     let at0 = idx;
     let at1 = (idx + 1) & TILE_MASK;
@@ -535,13 +563,45 @@ fn blend_cached_quad_store<const FIXED: bool, const KIND: u8>(
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             if FIXED && src_lanes_in_unit(sr, sg, sb, sa) {
-                let dst = [
-                    cache.color[at0],
-                    cache.color[at1],
-                    cache.color[at2],
-                    cache.color[at3],
-                ];
-                blend_cached_fixed_quad_const::<KIND>(sr, sg, sb, sa, dst)
+                let packed = pack_fixed_src_v128(sr, sg, sb, sa);
+                let b0 = at0 * 4;
+                let b2 = at2 * 4;
+                let full = qm == 0xF && b0 + 8 <= TILE_PIXELS * 4 && b2 + 8 <= TILE_PIXELS * 4;
+                let dst = if full {
+                    u64x2(
+                        read_color_row_pair(cache, b0),
+                        read_color_row_pair(cache, b2),
+                    )
+                } else {
+                    u64x2(
+                        u64::from(u32::from_le_bytes(cache.color[at0]))
+                            | (u64::from(u32::from_le_bytes(cache.color[at1])) << 32),
+                        u64::from(u32::from_le_bytes(cache.color[at2]))
+                            | (u64::from(u32::from_le_bytes(cache.color[at3])) << 32),
+                    )
+                };
+                let out01 = blend_fixed_pair_u16_const::<KIND>(
+                    u16x8_extend_low_u8x16(packed),
+                    u16x8_extend_low_u8x16(dst),
+                );
+                let out23 = blend_fixed_pair_u16_const::<KIND>(
+                    u16x8_extend_high_u8x16(packed),
+                    u16x8_extend_high_u8x16(dst),
+                );
+                let bytes = u8x16_narrow_i16x8(out01, out23);
+                if full {
+                    let top_out = (i64x2_extract_lane::<0>(bytes) as u64) | alpha_pair;
+                    let bot_out = (i64x2_extract_lane::<1>(bytes) as u64) | alpha_pair;
+                    write_color_row_pair(cache, b0, top_out);
+                    write_color_row_pair(cache, b2, bot_out);
+                    return row_mask(at0) | row_mask(at2);
+                }
+                [
+                    (i32x4_extract_lane::<0>(bytes) as u32).to_le_bytes(),
+                    (i32x4_extract_lane::<1>(bytes) as u32).to_le_bytes(),
+                    (i32x4_extract_lane::<2>(bytes) as u32).to_le_bytes(),
+                    (i32x4_extract_lane::<3>(bytes) as u32).to_le_bytes(),
+                ]
             } else {
                 let dst = [
                     cache.color[at0],
@@ -554,7 +614,7 @@ fn blend_cached_quad_store<const FIXED: bool, const KIND: u8>(
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         {
-            let _ = (FIXED, KIND, sr, sg, sb, sa);
+            let _ = (FIXED, KIND, sr, sg, sb, sa, alpha_pair);
             let dst = [
                 cache.color[at0],
                 cache.color[at1],
@@ -610,6 +670,7 @@ fn blend_cached_nodepth_loop<const FIXED: bool, const KIND: u8>(
     _func: CompareFunc,
 ) {
     let mut dirty_c = 0u32;
+    let alpha_pair = (u64::from(alpha_or) << 32) | u64::from(alpha_or);
     for q in 0..batch.quads {
         let ql = q & QUAD_MASK;
         let qm = (write_mask >> (ql * 4)) & 0xF;
@@ -627,6 +688,7 @@ fn blend_cached_nodepth_loop<const FIXED: bool, const KIND: u8>(
                 idx,
                 qm,
                 alpha_or,
+                alpha_pair,
             );
         }
     }
@@ -648,6 +710,7 @@ fn blend_cached_depth_loop<const FIXED: bool, const KIND: u8>(
 ) {
     let mut dirty_c = 0u32;
     let mut dirty_d = 0u32;
+    let alpha_pair = (u64::from(alpha_or) << 32) | u64::from(alpha_or);
     for q in 0..batch.quads {
         let ql = q & QUAD_MASK;
         let mut qm = (write_mask >> (ql * 4)) & 0xF;
@@ -716,6 +779,7 @@ fn blend_cached_depth_loop<const FIXED: bool, const KIND: u8>(
                     idx,
                     qm,
                     alpha_or,
+                    alpha_pair,
                 );
             }
         }
@@ -795,5 +859,383 @@ impl<'a> Raster<'a> {
             write_depth,
             func,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_cache() -> TileCache {
+        let mut cache = TileCache::default();
+        for (i, px) in cache.color.iter_mut().enumerate() {
+            let n = i as u8;
+            *px = [
+                n.wrapping_mul(7).wrapping_add(3),
+                n.wrapping_mul(13).wrapping_add(5),
+                n.wrapping_mul(29).wrapping_add(11),
+                n.wrapping_mul(17).wrapping_add(19),
+            ];
+        }
+        cache
+    }
+
+    fn channels(pixels: [[f32; 4]; 4]) -> [Lane4; 4] {
+        core::array::from_fn(|c| {
+            Lane4::from_f32s(pixels[0][c], pixels[1][c], pixels[2][c], pixels[3][c])
+        })
+    }
+
+    fn expected_blend<const FIXED: bool>(
+        fast_kind: BlendFastKind,
+        fixed_kind: BlendFixedKind,
+        ch: [Lane4; 4],
+        dst: [[u8; 4]; 4],
+    ) -> [[u8; 4]; 4] {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            if FIXED && src_lanes_in_unit(ch[0], ch[1], ch[2], ch[3]) {
+                let r = ch[0].to_f32s();
+                let g = ch[1].to_f32s();
+                let b = ch[2].to_f32s();
+                let a = ch[3].to_f32s();
+                return core::array::from_fn(|i| {
+                    let src = [pack_u8(r[i]), pack_u8(g[i]), pack_u8(b[i]), pack_u8(a[i])];
+                    blend_fixed_pixel(fixed_kind, src, dst[i])
+                });
+            }
+        }
+        let _ = (FIXED, fixed_kind);
+        blend_cached_float_quad(fast_kind, ch[0], ch[1], ch[2], ch[3], dst)
+    }
+
+    fn quad_ats(tile: Rect, qx: i32, qy: i32) -> [usize; 4] {
+        let idx = (((qy - tile.y) * TILE_STRIDE as i32 + (qx - tile.x)) as usize) & TILE_MASK;
+        [
+            idx,
+            (idx + 1) & TILE_MASK,
+            (idx + TILE_STRIDE) & TILE_MASK,
+            (idx + TILE_STRIDE + 1) & TILE_MASK,
+        ]
+    }
+
+    fn expected_dirty(ats: [usize; 4], mask: u32) -> u32 {
+        if mask == 0xF {
+            row_mask(ats[0]) | row_mask(ats[2])
+        } else {
+            let mut dirty = 0u32;
+            for (i, &at) in ats.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    dirty |= row_mask(at);
+                }
+            }
+            dirty
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_loop_case<const FIXED: bool, const KIND: u8>(
+        fast_kind: BlendFastKind,
+        fixed_kind: BlendFixedKind,
+        tile: Rect,
+        qx: i32,
+        qy: i32,
+        mask: u32,
+        src_pixels: [[f32; 4]; 4],
+        alpha_or: u32,
+    ) {
+        let mut batch = Batch {
+            quads: 1,
+            ..Default::default()
+        };
+        batch.qx[0] = qx;
+        batch.qy[0] = qy;
+        let ch = channels(src_pixels);
+        for (c, lane) in ch.iter().enumerate() {
+            batch.outs[0][c].0[0] = *lane;
+        }
+        let mut cache = base_cache();
+        let before = cache.color;
+        blend_cached_nodepth_loop::<FIXED, KIND>(
+            &batch,
+            &mut cache,
+            tile,
+            mask,
+            fast_kind,
+            alpha_or,
+            false,
+            CompareFunc::Always,
+        );
+        let ats = quad_ats(tile, qx, qy);
+        let dst = [
+            before[ats[0]],
+            before[ats[1]],
+            before[ats[2]],
+            before[ats[3]],
+        ];
+        let blended = expected_blend::<FIXED>(fast_kind, fixed_kind, ch, dst);
+        let mut expected = before;
+        if mask == 0xF {
+            for (i, &at) in ats.iter().enumerate() {
+                expected[at] = or_packed_px(blended[i], alpha_or);
+            }
+        } else {
+            for (i, &at) in ats.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    expected[at] = or_packed_px(blended[i], alpha_or);
+                }
+            }
+        }
+        assert_eq!(
+            cache.color, expected,
+            "tile={tile:?} q=({qx},{qy}) mask={mask:#x}"
+        );
+        assert_eq!(
+            cache.dirty_color,
+            expected_dirty(ats, mask),
+            "dirty tile={tile:?} q=({qx},{qy}) mask={mask:#x}"
+        );
+    }
+
+    fn run_all_kinds(
+        tile: Rect,
+        qx: i32,
+        qy: i32,
+        mask: u32,
+        src_pixels: [[f32; 4]; 4],
+        alpha_or: u32,
+    ) {
+        let src_alpha = BlendFastKind::SrcAlpha { alpha_one: false };
+        let src_alpha_one = BlendFastKind::SrcAlpha { alpha_one: true };
+        check_loop_case::<false, FIXED_SRC_ALPHA>(
+            src_alpha,
+            BlendFixedKind::SrcAlpha { alpha_one: false },
+            tile,
+            qx,
+            qy,
+            mask,
+            src_pixels,
+            alpha_or,
+        );
+        check_loop_case::<false, FIXED_SRC_ALPHA_ONE_ALPHA>(
+            src_alpha_one,
+            BlendFixedKind::SrcAlpha { alpha_one: true },
+            tile,
+            qx,
+            qy,
+            mask,
+            src_pixels,
+            alpha_or,
+        );
+        check_loop_case::<false, FIXED_PREMULT>(
+            BlendFastKind::Premult,
+            BlendFixedKind::Premult,
+            tile,
+            qx,
+            qy,
+            mask,
+            src_pixels,
+            alpha_or,
+        );
+        check_loop_case::<true, FIXED_SRC_ALPHA>(
+            src_alpha,
+            BlendFixedKind::SrcAlpha { alpha_one: false },
+            tile,
+            qx,
+            qy,
+            mask,
+            src_pixels,
+            alpha_or,
+        );
+        check_loop_case::<true, FIXED_SRC_ALPHA_ONE_ALPHA>(
+            src_alpha_one,
+            BlendFixedKind::SrcAlpha { alpha_one: true },
+            tile,
+            qx,
+            qy,
+            mask,
+            src_pixels,
+            alpha_or,
+        );
+        check_loop_case::<true, FIXED_PREMULT>(
+            BlendFastKind::Premult,
+            BlendFixedKind::Premult,
+            tile,
+            qx,
+            qy,
+            mask,
+            src_pixels,
+            alpha_or,
+        );
+    }
+
+    fn source_sets() -> [[[f32; 4]; 4]; 4] {
+        [
+            [
+                [0.25, 0.5, 0.75, 0.0],
+                [0.0, 1.0, 0.5, 1.0],
+                [0.8, 0.1, 0.2, 0.5],
+                [1.0, 0.0, 0.3, 1.0 / 255.0],
+            ],
+            [[0.0, 0.0, 0.0, 0.0]; 4],
+            [
+                [0.2, 0.4, 0.6, 1.0],
+                [0.9, 0.1, 0.8, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0, 1.0],
+            ],
+            [
+                [0.2, 0.3, 0.4, 0.0],
+                [0.7, 0.6, 0.5, 0.0],
+                [0.1, 0.9, 0.2, 0.0],
+                [0.4, 0.8, 0.6, 0.0],
+            ],
+        ]
+    }
+
+    #[test]
+    fn cached_nodepth_loop_full_quad_matches_reference_at_tile_edges() {
+        let tile = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 32,
+        };
+        let positions = [
+            (0, 0),
+            (2, 4),
+            (30, 30),
+            (31, 30),
+            (30, 31),
+            (31, 31),
+            (0, 31),
+            (-1, 0),
+            (0, -1),
+        ];
+        for (pi, &(qx, qy)) in positions.iter().enumerate() {
+            for (si, src) in source_sets().into_iter().enumerate() {
+                let alpha_or = if (pi + si) & 1 == 0 { 0 } else { 0xFF00_0000 };
+                run_all_kinds(tile, qx, qy, 0xF, src, alpha_or);
+            }
+        }
+    }
+
+    #[test]
+    fn cached_nodepth_loop_partial_masks_match_reference() {
+        let tile = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 32,
+        };
+        let src = source_sets()[0];
+        for mask in 0..=0xE {
+            for (qx, qy) in [(2, 4), (30, 30), (31, 30), (30, 31), (31, 31)] {
+                run_all_kinds(tile, qx, qy, mask, src, 0);
+            }
+        }
+        run_all_kinds(tile, 2, 4, 0, src, 0xFF00_0000);
+    }
+
+    #[test]
+    fn cached_nodepth_loop_tile_offset_matches_reference() {
+        let tile = Rect {
+            x: 32,
+            y: 64,
+            w: 32,
+            h: 32,
+        };
+        let src = source_sets()[0];
+        for (qx, qy) in [(34, 66), (62, 94), (63, 95), (32, 95), (31, 64)] {
+            for mask in [0x1, 0x5, 0xA, 0xF] {
+                run_all_kinds(tile, qx, qy, mask, src, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn cached_nodepth_loop_batch_slots_match_reference() {
+        let tile = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 32,
+        };
+        let src = source_sets()[0];
+        let positions = [(2, 2), (10, 6), (20, 12), (28, 28)];
+        let masks = [0xFu32, 0x5, 0xA, 0x3];
+        let mut batch = Batch {
+            quads: positions.len(),
+            ..Default::default()
+        };
+        let ch = channels(src);
+        for (ql, &(qx, qy)) in positions.iter().enumerate() {
+            batch.qx[ql] = qx;
+            batch.qy[ql] = qy;
+            for (c, lane) in ch.iter().enumerate() {
+                batch.outs[0][c].0[ql] = *lane;
+            }
+        }
+        let write_mask = masks
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (ql, &m)| acc | (m << (ql * 4)));
+        for fixed in [false, true] {
+            let mut cache = base_cache();
+            let before = cache.color;
+            if fixed {
+                blend_cached_nodepth_loop::<true, FIXED_PREMULT>(
+                    &batch,
+                    &mut cache,
+                    tile,
+                    write_mask,
+                    BlendFastKind::Premult,
+                    0,
+                    false,
+                    CompareFunc::Always,
+                );
+            } else {
+                blend_cached_nodepth_loop::<false, FIXED_SRC_ALPHA>(
+                    &batch,
+                    &mut cache,
+                    tile,
+                    write_mask,
+                    BlendFastKind::SrcAlpha { alpha_one: false },
+                    0,
+                    false,
+                    CompareFunc::Always,
+                );
+            }
+            let mut expected = before;
+            let mut dirty = 0u32;
+            for (ql, &(qx, qy)) in positions.iter().enumerate() {
+                let ats = quad_ats(tile, qx, qy);
+                let dst = [
+                    before[ats[0]],
+                    before[ats[1]],
+                    before[ats[2]],
+                    before[ats[3]],
+                ];
+                let blended = if fixed {
+                    expected_blend::<true>(BlendFastKind::Premult, BlendFixedKind::Premult, ch, dst)
+                } else {
+                    expected_blend::<false>(
+                        BlendFastKind::SrcAlpha { alpha_one: false },
+                        BlendFixedKind::SrcAlpha { alpha_one: false },
+                        ch,
+                        dst,
+                    )
+                };
+                let mask = masks[ql];
+                for (i, &at) in ats.iter().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        expected[at] = or_packed_px(blended[i], 0);
+                    }
+                }
+                dirty |= expected_dirty(ats, mask);
+            }
+            assert_eq!(cache.color, expected, "fixed={fixed}");
+            assert_eq!(cache.dirty_color, dirty, "fixed={fixed}");
+        }
     }
 }
