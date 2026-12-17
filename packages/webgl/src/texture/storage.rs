@@ -4,6 +4,75 @@
 
 use super::*;
 
+/// Same-face cube quad through the POT RGBA8 kernels first, then the general same-face
+/// fallback; outlined so `sample_cube_quad_into` stays small.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_cube_same_face_pot_into(
+    tex: &Texture,
+    state: &SamplerState,
+    face: usize,
+    s: Lane4,
+    t: Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) {
+    let Some((window, dims)) = tex.level_window(face, state) else {
+        write_quad_into(out, q, opaque_black());
+        return;
+    };
+    if sample_cube_face_pot_into(window, dims, state, s, t, out, q) {
+        return;
+    }
+    sample_cube_face_quad_fallback_into(window, dims, state, s, t, out, q);
+}
+
+/// Same-face cube quad for differing min/mag filters, which need the mixed-filter path.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_cube_same_face_fallback_into(
+    tex: &Texture,
+    state: &SamplerState,
+    face: usize,
+    s: Lane4,
+    t: Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) {
+    let Some((window, dims)) = tex.level_window(face, state) else {
+        write_quad_into(out, q, opaque_black());
+        return;
+    };
+    sample_cube_face_quad_fallback_into(window, dims, state, s, t, out, q);
+}
+
+type CubeSameFn = fn(&Texture, &SamplerState, usize, Lane4, Lane4, &mut [Lane16; 4], usize);
+static CUBE_SAME: [CubeSameFn; 2] = [
+    sample_cube_same_face_pot_into,
+    sample_cube_same_face_fallback_into,
+];
+
+type CubeCrossFn = fn(&Texture, &SamplerState, Lane4, Lane4, Lane4, &mut [Lane16; 4], usize);
+static CUBE_CROSS: [CubeCrossFn; 2] = [
+    sample_cube_cross_base_into,
+    sample_cube_cross_lod_into_implicit,
+];
+
+/// Same-face dispatch kept behind a runtime table so `sample_cube_quad_into` stays small.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_cube_same_face_dispatch(
+    tex: &Texture,
+    state: &SamplerState,
+    face: usize,
+    s: Lane4,
+    t: Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) {
+    CUBE_SAME[usize::from(state.min_filter != state.mag_filter)](tex, state, face, s, t, out, q);
+}
+
 impl Texture {
     /// Creates an empty texture with `1` face (`Tex2D`) or `6` faces (`CubeMap`).
     pub fn new(target: TextureTarget) -> Self {
@@ -1996,6 +2065,12 @@ impl Texture {
         if self.faces.len() < 6 || !self.has_base_texels() {
             return opaque_black();
         }
+        if let Some((face, s, t)) = cube_project_uniform(x, y, z) {
+            let f = cube_face_index(face);
+            if let Some((window, dims)) = self.level_window(f, state) {
+                return sample_cube_face_quad(window, dims, state, s.to_f32s(), t.to_f32s());
+            }
+        }
         let (face, s, t) = cube_face_quad(x, y, z);
         let faces = face.to_f32s().map(|f| f as usize);
         let ss = s.to_f32s();
@@ -2029,76 +2104,6 @@ impl Texture {
         sample_cube_cross_lod_quad(self, state, &faces, &ss, &ts, w, h, true)
     }
 
-    /// Same-face linear POT cube path, mirroring `sample_cube_face_pot_linear_into` so the hot
-    /// path keeps `s`/`t` in registers instead of spilling them across an out-of-line call.
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn sample_cube_pot_linear_fast(
-        window: &[MipLevel],
-        dims: (u32, u32),
-        state: &SamplerState,
-        ss: Lane4,
-        ts: Lane4,
-        out: &mut [Lane16; 4],
-        q: usize,
-    ) -> bool {
-        let (w, h) = dims;
-        if w == 0 || h == 0 || !w.is_power_of_two() || !h.is_power_of_two() {
-            return false;
-        }
-        let Some(first) = window.first() else {
-            return false;
-        };
-        let single = state.mip_filter == MipFilterMode::None || window.len() <= 1;
-        let level = if single {
-            first
-        } else {
-            let max = window.len() - 1;
-            let lod = state.implicit_lod(ss, ts, w, h);
-            let (lo, hi, frac) = mip_levels(lod, state.mip_filter, max);
-            let Some(low) = window.get(lo) else {
-                return false;
-            };
-            if lo != hi {
-                let Some(high) = window.get(hi) else {
-                    return false;
-                };
-                if !cube_pot_level_quad_into(low, state, ss, ts, out, q) {
-                    return false;
-                }
-                let a = quad_color(out, q);
-                if !cube_pot_level_quad_into(high, state, ss, ts, out, q) {
-                    return false;
-                }
-                write_lerp_into(out, q, a, quad_color(out, q), Lane4::splat_f32(frac));
-                return true;
-            }
-            low
-        };
-        cube_pot_level_quad_into(level, state, ss, ts, out, q)
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn sample_cube_same_face_cold(
-        &self,
-        state: &SamplerState,
-        x: Lane4,
-        y: Lane4,
-        z: Lane4,
-        out: &mut [Lane16; 4],
-        q: usize,
-    ) {
-        let (face, s, t) = cube_face_quad(x, y, z);
-        let f0 = cube_face_index(face);
-        if let Some((window, dims)) = self.level_window(f0, state) {
-            sample_cube_face_quad_into(window, dims, state, s, t, out, q);
-            return;
-        }
-        sample_cube_cross_face_into(self, state, x, y, z, out, q);
-    }
-
     /// Samples one cube quad straight into quad `q` of `out`, avoiding a color array.
     /// The caller has verified that `self` holds a complete, non-empty cube map.
     #[inline(never)]
@@ -2112,27 +2117,22 @@ impl Texture {
         out: &mut [Lane16; 4],
         q: usize,
     ) {
+        if let Some((face, s, t)) = cube_project_uniform(x, y, z) {
+            let f = cube_face_index(face);
+            sample_cube_same_face_dispatch(self, state, f, s, t, out, q);
+            return;
+        }
         let (face, s, t) = cube_face_quad(x, y, z);
         let f0f = lane0_f32(face);
-        let same_face = face.eq(Lane4::splat_f32(f0f)).mask_all();
         // A quad that stays on one face (>95% on spheres and skyboxes) samples 4-wide.
-        if same_face {
+        if face.eq(Lane4::splat_f32(f0f)).mask_all() {
             let f0 = cube_face_index(face);
-            if let Some((window, dims)) = self.level_window(f0, state) {
-                if state.min_filter == FilterMode::Linear
-                    && state.mag_filter == FilterMode::Linear
-                    && Self::sample_cube_pot_linear_fast(window, dims, state, s, t, out, q)
-                {
-                    return;
-                }
-            }
+            sample_cube_same_face_dispatch(self, state, f0, s, t, out, q);
+            return;
         }
-        type CubeColdFn = fn(&Texture, &SamplerState, Lane4, Lane4, Lane4, &mut [Lane16; 4], usize);
-        static CUBE_COLD: [CubeColdFn; 2] = [
-            sample_cube_cross_face_into,
-            Texture::sample_cube_same_face_cold,
-        ];
-        CUBE_COLD[usize::from(same_face)](self, state, x, y, z, out, q);
+        CUBE_CROSS[usize::from(state.mip_filter != MipFilterMode::None)](
+            self, state, x, y, z, out, q,
+        );
     }
 
     /// Samples one cube quad at an explicit per-lane LOD straight into quad `q` of `out`.
@@ -2151,7 +2151,21 @@ impl Texture {
         q: usize,
     ) {
         let q = q & 3;
-        let (face, s, t) = cube_face_quad(x.0[q], y.0[q], z.0[q]);
+        let (xq, yq, zq) = (x.0[q], y.0[q], z.0[q]);
+        if let Some((face, s, t)) = cube_project_uniform(xq, yq, zq) {
+            let f = cube_face_index(face);
+            if let Some((window, _)) = self.level_window(f, state) {
+                if sample_cube_face_lod_into(window, state, &s, &t, lod, q, out) {
+                    return;
+                }
+            }
+            let faces = [f; 4];
+            let ls = lod.0[q].to_f32s();
+            let color = self.sample_cube_lod_from_lanes(state, faces, s.to_f32s(), t.to_f32s(), ls);
+            write_quad_into(out, q, color);
+            return;
+        }
+        let (face, s, t) = cube_face_quad(xq, yq, zq);
         let f0f = lane0_f32(face);
         // A quad that stays on one face samples 4-wide, as the non-LOD cube path does.
         if face.eq(Lane4::splat_f32(f0f)).mask_all() {
@@ -2319,7 +2333,10 @@ impl Texture {
         if self.faces.len() < 6 || !self.has_base_texels() {
             return opaque_black();
         }
-        let (face, s, t) = cube_face_quad(x, y, z);
+        let (face, s, t) = match cube_project_uniform(x, y, z) {
+            Some(projected) => projected,
+            None => cube_face_quad(x, y, z),
+        };
         let faces = face.to_f32s().map(|f| f as usize);
         self.sample_cube_lod_from_lanes(state, faces, s.to_f32s(), t.to_f32s(), lod.to_f32s())
     }
@@ -2340,5 +2357,459 @@ impl Texture {
             sample_cube_lod_lane(self, state, &faces, &ss, &ts, &ls, &mut out, lane);
         }
         lanes_from(out)
+    }
+}
+
+#[cfg(test)]
+mod cube_simd_parity_tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum FormatKind {
+        U8,
+        F16,
+        F32,
+    }
+
+    type QuadDirs = ([f32; 4], [f32; 4], [f32; 4]);
+
+    fn make_cube(kind: FormatKind, size: u32, levels: usize) -> Texture {
+        let mut tex = Texture::new(TextureTarget::CubeMap);
+        for face in 0..6usize {
+            let (mut w, mut h) = (size, size);
+            for level in 0..levels {
+                match kind {
+                    FormatKind::U8 => {
+                        let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+                        for y in 0..h {
+                            for x in 0..w {
+                                let base =
+                                    (x * 37 + y * 53 + face as u32 * 29 + level as u32 * 17) as u8;
+                                bytes.extend_from_slice(&[
+                                    base,
+                                    base.wrapping_mul(3),
+                                    base.wrapping_add(91),
+                                    255,
+                                ]);
+                            }
+                        }
+                        tex.upload_2d(
+                            face,
+                            level,
+                            w,
+                            h,
+                            TexFormat::Rgba8,
+                            TexDataType::UnsignedByte,
+                            Some(&bytes),
+                            UnpackParams::default(),
+                        )
+                        .expect("u8 cube upload");
+                    }
+                    FormatKind::F16 => {
+                        let mut bytes = Vec::new();
+                        for y in 0..h {
+                            for x in 0..w {
+                                let vals = [
+                                    ((x as i32 * 3 + y as i32 * 5 + face as i32 + level as i32) % 7)
+                                        as f32
+                                        * 0.125
+                                        - 0.25,
+                                    ((x as i32 + y as i32 * 2 + face as i32 * 3) % 5) as f32 * 0.25
+                                        - 0.5,
+                                    ((x as i32 * 2 + y as i32 + face as i32) % 3) as f32 * 0.5
+                                        - 0.25,
+                                    if (x + y + face as u32).is_multiple_of(4) {
+                                        0.5
+                                    } else {
+                                        1.0
+                                    },
+                                ];
+                                for v in vals {
+                                    bytes.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+                                }
+                            }
+                        }
+                        tex.upload_2d(
+                            face,
+                            level,
+                            w,
+                            h,
+                            TexFormat::Rgba16F,
+                            TexDataType::HalfFloat,
+                            Some(&bytes),
+                            UnpackParams::default(),
+                        )
+                        .expect("f16 cube upload");
+                    }
+                    FormatKind::F32 => {
+                        let mut vals = Vec::with_capacity((w * h * 4) as usize);
+                        for y in 0..h {
+                            for x in 0..w {
+                                vals.extend_from_slice(&[
+                                    ((x as i32 * 3 + y as i32 * 5 + face as i32 + level as i32) % 9)
+                                        as f32
+                                        * 0.125
+                                        - 0.5,
+                                    ((x as i32 + y as i32 * 2 + face as i32 * 3) % 7) as f32 * 0.25
+                                        - 0.75,
+                                    ((x as i32 * 2 + y as i32 + face as i32) % 5) as f32 * 0.5
+                                        - 1.0,
+                                    if (x + y + face as u32 + level as u32).is_multiple_of(3) {
+                                        0.25
+                                    } else {
+                                        1.0
+                                    },
+                                ]);
+                            }
+                        }
+                        tex.upload_rgba32f(face, level, w, h, &vals)
+                            .expect("f32 cube upload");
+                    }
+                }
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
+            }
+        }
+        tex
+    }
+
+    fn face_quad_dirs(face: usize, a: [f32; 4], b: [f32; 4]) -> QuadDirs {
+        let mut xs = [0.0f32; 4];
+        let mut ys = [0.0f32; 4];
+        let mut zs = [0.0f32; 4];
+        for lane in 0..4 {
+            let (x, y, z) = match face {
+                0 => (1.0, a[lane], b[lane]),
+                1 => (-1.0, a[lane], b[lane]),
+                2 => (a[lane], 1.0, b[lane]),
+                3 => (a[lane], -1.0, b[lane]),
+                4 => (a[lane], b[lane], 1.0),
+                _ => (a[lane], b[lane], -1.0),
+            };
+            xs[lane] = x;
+            ys[lane] = y;
+            zs[lane] = z;
+        }
+        (xs, ys, zs)
+    }
+
+    fn cube_quads() -> Vec<QuadDirs> {
+        let mut quads = Vec::new();
+        for face in 0..6 {
+            quads.push(face_quad_dirs(
+                face,
+                [-0.25, 0.125, 0.5, -0.5],
+                [-0.5, 0.25, -0.125, 0.375],
+            ));
+            quads.push(face_quad_dirs(
+                face,
+                [0.75, -0.875, 0.875, -0.75],
+                [-0.625, 0.625, -0.75, 0.75],
+            ));
+            quads.push(face_quad_dirs(
+                face,
+                [0.5, 0.25, -0.5, -0.25],
+                [0.25, -0.5, 0.5, -0.25],
+            ));
+        }
+        // Seams, corners, degenerate zeros, mixed signs and one general direction quad.
+        quads.push((
+            [1.0, 0.5, 1.0, 0.25],
+            [0.5, 1.0, 0.25, 1.0],
+            [0.25, 0.25, 0.5, 0.5],
+        ));
+        quads.push((
+            [-1.0, 0.5, -1.0, -0.25],
+            [0.5, -0.25, 0.25, -0.5],
+            [0.25, 1.0, 0.5, -1.0],
+        ));
+        quads.push((
+            [1.0, 1.0, 1.0, -1.0],
+            [1.0, -1.0, 1.0, 1.0],
+            [1.0, 1.0, -1.0, 1.0],
+        ));
+        quads.push((
+            [0.0, 0.0, 0.0, -0.0],
+            [0.0, -0.0, 0.0, 0.0],
+            [0.0, 0.0, -0.0, 0.0],
+        ));
+        quads.push((
+            [0.0, 1.0, 0.0, -1.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ));
+        quads.push((
+            [1.0, -1.0, 1.0, -1.0],
+            [0.125, 0.125, -0.25, -0.25],
+            [0.5, -0.5, 0.25, -0.25],
+        ));
+        quads.push((
+            [0.375, -0.3, 0.7, 0.125],
+            [0.2, 0.4, -0.35, 0.6],
+            [-0.5, 0.3, 0.2, -0.7],
+        ));
+        while quads.len() % 4 != 0 {
+            quads.push(face_quad_dirs(
+                0,
+                [-0.25, 0.125, 0.5, -0.5],
+                [-0.5, 0.25, -0.125, 0.375],
+            ));
+        }
+        quads
+    }
+
+    fn batch_lanes(quads: &[QuadDirs]) -> (Lane16, Lane16, Lane16) {
+        let pick = |f: fn(&QuadDirs) -> [f32; 4]| {
+            Lane16(core::array::from_fn(|q| {
+                let a = f(&quads[q]);
+                Lane4::from_f32s(a[0], a[1], a[2], a[3])
+            }))
+        };
+        (pick(|q| q.0), pick(|q| q.1), pick(|q| q.2))
+    }
+
+    fn active_quads(mask: u8) -> Lane16 {
+        Lane16(core::array::from_fn(|q| {
+            if mask & (1 << q) != 0 {
+                Lane4::all_ones()
+            } else {
+                Lane4::zero()
+            }
+        }))
+    }
+
+    fn scalar_quad_ref(
+        tex: &Texture,
+        state: &SamplerState,
+        x: Lane4,
+        y: Lane4,
+        z: Lane4,
+    ) -> [Lane4; 4] {
+        let (xs, ys, zs) = (x.to_f32s(), y.to_f32s(), z.to_f32s());
+        let mut faces = [0usize; 4];
+        let mut ss = [0.0f32; 4];
+        let mut ts = [0.0f32; 4];
+        for lane in 0..4 {
+            let (face, s, t) = cube_face(xs[lane], ys[lane], zs[lane]);
+            faces[lane] = face;
+            ss[lane] = s;
+            ts[lane] = t;
+        }
+        if faces[0] == faces[1] && faces[0] == faces[2] && faces[0] == faces[3] {
+            if let Some((window, dims)) = tex.level_window(faces[0], state) {
+                return sample_cube_face_quad(window, dims, state, ss, ts);
+            }
+        }
+        tex.sample_cube_cross_face(state, faces, ss, ts)
+    }
+
+    fn scalar_lod_ref(
+        tex: &Texture,
+        state: &SamplerState,
+        x: Lane4,
+        y: Lane4,
+        z: Lane4,
+        lod: Lane4,
+    ) -> [Lane4; 4] {
+        let (xs, ys, zs) = (x.to_f32s(), y.to_f32s(), z.to_f32s());
+        let ls = lod.to_f32s();
+        let mut out = [[0.0f32; 4]; 4];
+        for lane in 0..4 {
+            let (face, s, t) = cube_face(xs[lane], ys[lane], zs[lane]);
+            let c = tex.sample_face_lod(face, s, t, ls[lane], state);
+            for ch in 0..4 {
+                out[ch][lane] = c[ch];
+            }
+        }
+        lanes_from(out)
+    }
+
+    fn assert_color_close(got: &[Lane4; 4], want: &[Lane4; 4], tol: f32, ctx: &str) {
+        for c in 0..4 {
+            let (g, w) = (got[c].to_f32s(), want[c].to_f32s());
+            for lane in 0..4 {
+                if tol == 0.0 {
+                    assert_eq!(
+                        got[c].to_bits()[lane],
+                        want[c].to_bits()[lane],
+                        "{ctx} c{c} lane{lane}: {} vs {}",
+                        g[lane],
+                        w[lane]
+                    );
+                } else {
+                    let ok =
+                        (g[lane] - w[lane]).abs() <= tol || (g[lane].is_nan() && w[lane].is_nan());
+                    assert!(ok, "{ctx} c{c} lane{lane}: {} vs {}", g[lane], w[lane]);
+                }
+            }
+        }
+    }
+
+    fn assert_color_bits(got: &[Lane4; 4], want: &[Lane4; 4], ctx: &str) {
+        for c in 0..4 {
+            assert_eq!(
+                got[c].to_bits(),
+                want[c].to_bits(),
+                "{ctx} c{c}: {:?} vs {:?}",
+                got[c].to_f32s(),
+                want[c].to_f32s()
+            );
+        }
+    }
+
+    fn lod_cases() -> Vec<Lane16> {
+        let mixed = Lane16(core::array::from_fn(|_| {
+            Lane4::from_f32s(0.0, 0.5, 1.0, 1.5)
+        }));
+        let nonfinite = Lane16(core::array::from_fn(|_| {
+            Lane4::from_f32s(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25)
+        }));
+        vec![
+            Lane16::splat_f32(0.0),
+            Lane16::splat_f32(0.5),
+            Lane16::splat_f32(1.0),
+            Lane16::splat_f32(2.5),
+            mixed,
+            nonfinite,
+        ]
+    }
+
+    fn cube_states() -> Vec<SamplerState> {
+        let mut states = Vec::new();
+        for wrap in [
+            WrapMode::Repeat,
+            WrapMode::ClampToEdge,
+            WrapMode::MirroredRepeat,
+        ] {
+            for mip in [
+                MipFilterMode::None,
+                MipFilterMode::Nearest,
+                MipFilterMode::Linear,
+            ] {
+                for (min_filter, mag_filter) in [
+                    (FilterMode::Linear, FilterMode::Linear),
+                    (FilterMode::Nearest, FilterMode::Nearest),
+                    (FilterMode::Linear, FilterMode::Nearest),
+                    (FilterMode::Nearest, FilterMode::Linear),
+                ] {
+                    states.push(SamplerState {
+                        min_filter,
+                        mag_filter,
+                        mip_filter: mip,
+                        wrap_s: wrap,
+                        wrap_t: wrap,
+                        ..SamplerState::default()
+                    });
+                }
+            }
+        }
+        states
+    }
+
+    #[test]
+    fn cube_batch_implicit_and_lod_match_scalar_reference_across_formats() {
+        let quads = cube_quads();
+        let lods = lod_cases();
+        let states = cube_states();
+        let textures = [
+            (FormatKind::U8, make_cube(FormatKind::U8, 4, 3)),
+            (FormatKind::U8, make_cube(FormatKind::U8, 3, 2)),
+            (FormatKind::F16, make_cube(FormatKind::F16, 4, 3)),
+            (FormatKind::F16, make_cube(FormatKind::F16, 3, 1)),
+            (FormatKind::F32, make_cube(FormatKind::F32, 4, 3)),
+            (FormatKind::F32, make_cube(FormatKind::F32, 3, 1)),
+        ];
+        let masks = [0xF, 0x5, 0xA, 0x1, 0x8, 0xE];
+        for (kind, tex) in &textures {
+            for state in &states {
+                let mut bound = BoundSamplers::new();
+                assert!(bound.bind(0, tex, *state));
+                let linear = state.min_filter == FilterMode::Linear
+                    || state.mag_filter == FilterMode::Linear;
+                let tol = match (kind, linear) {
+                    (FormatKind::U8, true) => 1.0 / 255.0,
+                    (FormatKind::U8, false) => 0.0,
+                    (FormatKind::F16, true) | (FormatKind::F32, true) => 1e-5,
+                    (FormatKind::F16, false) | (FormatKind::F32, false) => 0.0,
+                };
+                for (bi, chunk) in quads.chunks(4).enumerate() {
+                    let (x16, y16, z16) = batch_lanes(chunk);
+                    let active = active_quads(masks[bi % masks.len()]);
+                    let mask = masks[bi % masks.len()];
+                    let mut out = [Lane16::zero(); 4];
+                    bound.sample_cube_16(0, &x16, &y16, &z16, &active, &mut out);
+                    for q in 0..4 {
+                        if mask & (1 << q) == 0 {
+                            for channel in &out {
+                                assert_eq!(channel.0[q].to_bits(), [0; 4]);
+                            }
+                            continue;
+                        }
+                        let (xq, yq, zq) = (x16.0[q], y16.0[q], z16.0[q]);
+                        let want_batch = bound.sample_cube(0, xq, yq, zq);
+                        assert_color_bits(
+                            &quad_color(&out, q),
+                            &want_batch,
+                            &format!("cube16 {kind:?} {state:?} b{bi} q{q}"),
+                        );
+                        let want_scalar = scalar_quad_ref(tex, state, xq, yq, zq);
+                        assert_color_close(
+                            &quad_color(&out, q),
+                            &want_scalar,
+                            tol,
+                            &format!("cube16-scalar {kind:?} {state:?} b{bi} q{q}"),
+                        );
+                    }
+                    for (li, lod) in lods.iter().enumerate() {
+                        let mut out = [Lane16::zero(); 4];
+                        bound.sample_cube_lod_16(0, &x16, &y16, &z16, lod, &active, &mut out);
+                        for q in 0..4 {
+                            if mask & (1 << q) == 0 {
+                                for channel in &out {
+                                    assert_eq!(channel.0[q].to_bits(), [0; 4]);
+                                }
+                                continue;
+                            }
+                            let (xq, yq, zq) = (x16.0[q], y16.0[q], z16.0[q]);
+                            let lodq = lod.0[q];
+                            let want = tex.sample_cube_lod(state, xq, yq, zq, lodq);
+                            assert_color_close(
+                                &quad_color(&out, q),
+                                &want,
+                                tol,
+                                &format!("cubelod {kind:?} {state:?} b{bi} l{li} q{q}"),
+                            );
+                            let want_scalar = scalar_lod_ref(tex, state, xq, yq, zq, lodq);
+                            assert_color_close(
+                                &quad_color(&out, q),
+                                &want_scalar,
+                                tol,
+                                &format!("cubelod-scalar {kind:?} {state:?} b{bi} l{li} q{q}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // A partially active lane still samples its whole quad.
+        let tex = &textures[0].1;
+        let state = SamplerState::default();
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, tex, state));
+        let mut active = [Lane4::zero(); 4];
+        active[2] = Lane4::from_f32s(1.0, 0.0, 0.0, 0.0).ne(Lane4::zero());
+        let active = Lane16(active);
+        let chunk = &quads[0..4];
+        let (x16, y16, z16) = batch_lanes(chunk);
+        let mut out = [Lane16::zero(); 4];
+        bound.sample_cube_16(0, &x16, &y16, &z16, &active, &mut out);
+        for q in 0..4 {
+            let want = if q == 2 {
+                bound.sample_cube(0, x16.0[q], y16.0[q], z16.0[q])
+            } else {
+                [Lane4::zero(); 4]
+            };
+            assert_color_bits(&quad_color(&out, q), &want, &format!("partial q{q}"));
+        }
     }
 }
