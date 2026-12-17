@@ -159,6 +159,34 @@ js_binary(
     visibility = ["//tests/wpt:__pkg__"],
 )
 
+js_library(
+    name = "webgl_cts_shared",
+    srcs = ["webgl-cts-shared.mjs"],
+)
+
+js_binary(
+    name = "webgl_cts_bucket",
+    data = [
+        ":webgl_cts_shared",
+        "//packages/engine-server:pkg",
+    ],
+    entry_point = "webgl-cts-bucket.mjs",
+    visibility = ["//tests/webgl-cts:__pkg__"],
+)
+
+js_binary(
+    name = "webgl_cts_merge",
+    data = [":webgl_cts_shared"],
+    entry_point = "webgl-cts-merge.mjs",
+    visibility = ["//tests/webgl-cts:__pkg__"],
+)
+
+js_library(
+    name = "webgl_cts_gate",
+    srcs = ["webgl-cts-gate.mjs"],
+    visibility = ["//tests/webgl-cts:__pkg__"],
+)
+
 js_binary(
     name = "wpt_engine",
     data = [":engine_launcher"],

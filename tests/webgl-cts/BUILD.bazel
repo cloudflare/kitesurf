@@ -1,0 +1,207 @@
+load(
+    ":defs.bzl",
+    "webgl_cts_buckets",
+    "webgl_cts_gate",
+    "webgl_cts_merge",
+    "webgl_cts_sharded",
+)
+
+# ---- WebGL 1 (976 tests across 17 buckets, ~50-75 tests per bucket) ----
+
+_V1_BUCKETS = (
+    webgl_cts_sharded(
+        name = "v1_conformance_glsl",
+        version = 1,
+        prefixes = ["conformance/glsl/"],
+        shards = 5,
+    ) +
+    webgl_cts_sharded(
+        name = "v1_conformance_textures",
+        version = 1,
+        prefixes = ["conformance/textures/"],
+        shards = 3,
+    ) +
+    webgl_cts_sharded(
+        name = "v1_conformance_ogles",
+        version = 1,
+        prefixes = ["conformance/ogles/"],
+        shards = 2,
+    ) +
+    webgl_cts_buckets(
+        version = 1,
+        specs = [
+            ("v1_conformance_extensions", ["conformance/extensions/"]),
+            ("v1_conformance_more", ["conformance/more/"]),
+            ("v1_conformance_rendering", ["conformance/rendering/"]),
+            ("v1_conformance_uniforms", ["conformance/uniforms/"]),
+            ("v1_deqp_data", ["deqp/data/"]),
+            (
+                "v1_conformance_core_a",
+                [
+                    "conformance/attribs/",
+                    "conformance/buffers/",
+                    "conformance/canvas/",
+                    "conformance/context/",
+                    "conformance/limits/",
+                ],
+            ),
+            (
+                "v1_conformance_core_b",
+                [
+                    "conformance/misc/",
+                    "conformance/offscreencanvas/",
+                    "conformance/programs/",
+                    "conformance/reading/",
+                    "conformance/renderbuffers/",
+                    "conformance/state/",
+                    "conformance/typedarrays/",
+                ],
+            ),
+        ],
+    )
+)
+
+# ---- WebGL 2 (2924 tests across 49 buckets, ~50-70 tests per bucket) ----
+
+_V2_BUCKETS = (
+    webgl_cts_sharded(
+        name = "v2_conformance2_textures",
+        version = 2,
+        prefixes = ["conformance2/textures/"],
+        shards = 14,
+    ) +
+    webgl_cts_sharded(
+        name = "v2_deqp_functional",
+        version = 2,
+        prefixes = ["deqp/functional/"],
+        shards = 13,
+    ) +
+    webgl_cts_sharded(
+        name = "v2_conformance_glsl",
+        version = 2,
+        prefixes = ["conformance/glsl/"],
+        shards = 5,
+    ) +
+    webgl_cts_sharded(
+        name = "v2_conformance_textures",
+        version = 2,
+        prefixes = ["conformance/textures/"],
+        shards = 3,
+    ) +
+    webgl_cts_sharded(
+        name = "v2_conformance_ogles",
+        version = 2,
+        prefixes = ["conformance/ogles/"],
+        shards = 2,
+    ) +
+    webgl_cts_buckets(
+        version = 2,
+        specs = [
+            ("v2_conformance2_glsl3", ["conformance2/glsl3/"]),
+            ("v2_conformance2_rendering", ["conformance2/rendering/"]),
+            ("v2_conformance_more", ["conformance/more/"]),
+            ("v2_conformance_rendering", ["conformance/rendering/"]),
+            ("v2_deqp_other", ["deqp/data/", "deqp/framework/"]),
+            ("v2_conformance_uniforms", ["conformance/uniforms/"]),
+            ("v2_conformance2_extensions", ["conformance2/extensions/"]),
+            ("v2_conformance_extensions", ["conformance/extensions/"]),
+            (
+                "v2_conformance_core_a",
+                [
+                    "conformance/attribs/",
+                    "conformance/buffers/",
+                    "conformance/canvas/",
+                    "conformance/context/",
+                    "conformance/limits/",
+                ],
+            ),
+            (
+                "v2_conformance_core_b",
+                [
+                    "conformance/misc/",
+                    "conformance/offscreencanvas/",
+                    "conformance/programs/",
+                    "conformance/reading/",
+                    "conformance/renderbuffers/",
+                    "conformance/state/",
+                    "conformance/typedarrays/",
+                ],
+            ),
+            (
+                "v2_conformance2_core_a",
+                [
+                    "conformance2/attribs/",
+                    "conformance2/buffers/",
+                    "conformance2/canvas/",
+                    "conformance2/context/",
+                    "conformance2/misc/",
+                    "conformance2/offscreencanvas/",
+                    "conformance2/programs/",
+                ],
+            ),
+            (
+                "v2_conformance2_core_b",
+                [
+                    "conformance2/query/",
+                    "conformance2/reading/",
+                    "conformance2/renderbuffers/",
+                    "conformance2/samplers/",
+                    "conformance2/state/",
+                    "conformance2/sync/",
+                    "conformance2/transform_feedback/",
+                    "conformance2/uniforms/",
+                    "conformance2/vertex_arrays/",
+                    "conformance2/wasm/",
+                ],
+            ),
+        ],
+    )
+)
+
+filegroup(
+    name = "webgl1_buckets",
+    srcs = [":" + b for b in _V1_BUCKETS],
+)
+
+filegroup(
+    name = "webgl2_buckets",
+    srcs = [":" + b for b in _V2_BUCKETS],
+)
+
+filegroup(
+    name = "buckets",
+    srcs = [":webgl1_buckets", ":webgl2_buckets"],
+)
+
+webgl_cts_merge(
+    name = "webgl1_merged",
+    buckets = _V1_BUCKETS,
+    versions = [1],
+)
+
+webgl_cts_merge(
+    name = "webgl2_merged",
+    buckets = _V2_BUCKETS,
+    versions = [2],
+)
+
+webgl_cts_merge(
+    name = "merged",
+    buckets = _V1_BUCKETS + _V2_BUCKETS,
+    versions = [1, 2],
+)
+
+webgl_cts_gate(
+    name = "webgl1_gate",
+    merged = "webgl1_merged",
+)
+
+webgl_cts_gate(
+    name = "webgl2_gate",
+    merged = "webgl2_merged",
+)
+
+webgl_cts_gate(
+    name = "gate",
+    merged = "merged",
+)

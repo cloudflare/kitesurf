@@ -710,6 +710,23 @@ wpt_editing(
     script = "//packages/dom-shim:scripts/editing-implementation.mjs",
 )
 
+# Pinned Khronos WebGL 1 & 2 Conformance Test Suite (sdk/tests only).
+http_archive(
+    name = "webgl_cts",
+    build_file_content = """
+exports_files(["00_test_list.txt"])
+
+filegroup(
+    name = "tests",
+    srcs = glob(["**/*"]),
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "8da9dda8dfafaf2163a7a6c449b8933eb075ebec300f0dd260467d09a31af9dd",
+    strip_prefix = "WebGL-39443210f7f81db4773eb104facadfb85d05dfa4/sdk/tests",
+    url = "https://github.com/KhronosGroup/WebGL/archive/39443210f7f81db4773eb104facadfb85d05dfa4.tar.gz",
+)
+
 # Root modules may provide typed string maps for these profiles; empty maps run locally.
 executor_profiles = use_extension("//bazel:executor_profiles.bzl", "executor_profiles")
 use_repo(executor_profiles, "kitesurf_executor_profiles")
