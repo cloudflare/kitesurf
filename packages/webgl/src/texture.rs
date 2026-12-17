@@ -6,6 +6,7 @@
 
 use crate::math::{Lane16, Lane4};
 use crate::shader::ir::{TextureSampler, MAX_SAMPLERS};
+use std::rc::Rc;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
@@ -465,7 +466,7 @@ impl SamplerState {
 #[derive(Clone, Debug)]
 pub enum TexelData {
     U8(Vec<u8>),
-    F32(Vec<f32>),
+    F32(Rc<Vec<f32>>),
     /// Four IEEE-754 binary16 channels per texel, 8 bytes per texel for `Rgba16F`.
     F16(Vec<u16>),
     /// One `f32` depth per texel; samples as `[d, d, d, 1]` like the old `F32` depth storage.
@@ -486,7 +487,8 @@ impl TexelData {
         match self {
             Self::U8(d) | Self::R8(d) | Self::Rg8(d) | Self::Rgb8(d) => d.len(),
             Self::Rgb565(d) | Self::F16(d) => d.len() * 2,
-            Self::F32(d) | Self::Depth(d) => d.len() * 4,
+            Self::F32(d) => d.len() * 4,
+            Self::Depth(d) => d.len() * 4,
         }
     }
 
@@ -589,7 +591,7 @@ impl MipLevel {
         let h = self.height as usize;
         match &mut self.data {
             TexelData::U8(d) => swap_rows(d, w * 4, h),
-            TexelData::F32(d) => swap_rows(d, w * 4, h),
+            TexelData::F32(d) => swap_rows(Rc::make_mut(d).as_mut_slice(), w * 4, h),
             TexelData::F16(d) => swap_rows(d, w * 4, h),
             TexelData::Depth(d) => swap_rows(d, w, h),
             TexelData::R8(d) => swap_rows(d, w, h),
@@ -629,7 +631,7 @@ impl MipLevel {
                 for v in d {
                     out.extend_from_slice(&[v, v, v, 1.0]);
                 }
-                TexelData::F32(out)
+                TexelData::F32(Rc::new(out))
             }
             TexelData::R8(d) => {
                 let mut out = Vec::with_capacity(d.len() * 4);

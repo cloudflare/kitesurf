@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use std::rc::Rc;
 
 /// Same-face cube quad through the POT RGBA8 kernels first, then the general same-face
 /// fallback; outlined so `sample_cube_quad_into` stays small.
@@ -483,7 +484,13 @@ impl Texture {
             return Err("face index out of range");
         };
         ensure_levels(levels, level);
-        let uploaded = MipLevel::new(width, height, 1, TexFormat::Rgba32F, TexelData::F32(rgba));
+        let uploaded = MipLevel::new(
+            width,
+            height,
+            1,
+            TexFormat::Rgba32F,
+            TexelData::F32(Rc::new(rgba)),
+        );
         if level < levels.len() {
             levels[level] = uploaded;
         } else {
@@ -810,6 +817,7 @@ impl Texture {
             {
                 if let TexelData::F32(dst) = &mut l.data {
                     if dst.len() == count {
+                        let dst = Rc::make_mut(dst);
                         for row in 0..h {
                             let src = (h - 1 - row) * w * 4;
                             let dst_row = row * w * 4;
@@ -993,7 +1001,7 @@ impl Texture {
             if l.width == width && l.height == height && l.depth.max(1) == 1 && l.format == format {
                 if let TexelData::F32(dst) = &mut l.data {
                     if dst.len() == count {
-                        dst.copy_from_slice(&rgba[..count]);
+                        Rc::make_mut(dst).copy_from_slice(&rgba[..count]);
                         reused = true;
                     }
                 }
@@ -1010,7 +1018,7 @@ impl Texture {
             height,
             1,
             format,
-            TexelData::F32(rgba[..count].to_vec()),
+            TexelData::F32(Rc::new(rgba[..count].to_vec())),
         );
         stored.set_y_flipped(true);
         if level < levels.len() {
@@ -1018,6 +1026,98 @@ impl Texture {
         } else {
             levels.push(stored);
         }
+    }
+
+    /// Installs a top-down RGBA32F plane as `F32` storage under `format` (`Rgba16F` or
+    /// `Rgba32F`), sharing `buf` with the FBO plane in O(1) with no copy or allocation.
+    #[inline(never)]
+    pub(crate) fn install_rgba32f_topdown_shared(
+        &mut self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+        format: TexFormat,
+        buf: Rc<Vec<f32>>,
+    ) {
+        let count = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if width > MAX_TEXTURE_DIM
+            || height > MAX_TEXTURE_DIM
+            || level >= MAX_MIP_LEVELS
+            || face >= self.expected_faces()
+            || buf.len() != count
+        {
+            return;
+        }
+        self.is_float = true;
+        self.ensure_faces();
+        let Some(levels) = self.faces.get_mut(face) else {
+            return;
+        };
+        if let Some(l) = levels.get_mut(level) {
+            if l.width == width && l.height == height && l.depth.max(1) == 1 && l.format == format {
+                l.data = TexelData::F32(buf);
+                l.set_y_flipped(true);
+                return;
+            }
+        }
+        ensure_levels(levels, level);
+        let mut stored = MipLevel::new(width, height, 1, format, TexelData::F32(buf));
+        stored.set_y_flipped(true);
+        if level < levels.len() {
+            levels[level] = stored;
+        } else {
+            levels.push(stored);
+        }
+    }
+
+    /// Shared top-down `F32` payload of a level whose dimensions and format match an FBO plane.
+    pub(crate) fn shared_topdown_f32(
+        &self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+    ) -> Option<&Rc<Vec<f32>>> {
+        let count = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        let l = self.faces.get(face)?.get(level)?;
+        if l.width != width
+            || l.height != height
+            || l.depth.max(1) != 1
+            || !l.y_flipped()
+            || !matches!(l.format, TexFormat::Rgba16F | TexFormat::Rgba32F)
+        {
+            return None;
+        }
+        let TexelData::F32(rc) = &l.data else {
+            return None;
+        };
+        (rc.len() == count).then_some(rc)
+    }
+
+    /// Drops a level's shared `F32` payload when it is the same allocation as `plane`.
+    /// The caller marks the owning FBO dirty so the next texture read re-syncs it.
+    pub(crate) fn detach_shared_f32_level(
+        &mut self,
+        face: usize,
+        level: usize,
+        plane: &Rc<Vec<f32>>,
+    ) -> bool {
+        let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) else {
+            return false;
+        };
+        let TexelData::F32(tex_rc) = &mut l.data else {
+            return false;
+        };
+        if !Rc::ptr_eq(tex_rc, plane) {
+            return false;
+        }
+        *tex_rc = Rc::new(Vec::new());
+        true
     }
 
     /// Uploads a top-down depth plane as `Depth` storage and marks the level `y_flipped`,
@@ -1501,7 +1601,7 @@ impl Texture {
             w,
             h,
             TexFormat::Rgba32F,
-            TexelData::F32(flipped),
+            TexelData::F32(Rc::new(flipped)),
         );
     }
 

@@ -1670,7 +1670,7 @@ pub(super) fn sample_2d_shadow_16_truncated_sources_match_scalar() {
     for (format, data) in [
         (
             TexFormat::Rgba32F,
-            TexelData::F32(vec![0.25, 0.75, 0.5, 1.0, 0.1]),
+            TexelData::F32(Rc::new(vec![0.25, 0.75, 0.5, 1.0, 0.1])),
         ),
         (TexFormat::Rgba8, TexelData::U8(vec![64, 128, 192, 255, 32])),
     ] {
@@ -2323,7 +2323,7 @@ pub(super) fn texel_fetch_2d_rgba32f_bit_exact_with_out_of_bounds_and_partial_ma
         height: 2,
         depth: 1,
         format: TexFormat::Rgba32F,
-        data: TexelData::F32(floats.clone()),
+        data: TexelData::F32(Rc::new(floats.clone())),
         y_flipped: false,
     });
     let mut bound = BoundSamplers::new();

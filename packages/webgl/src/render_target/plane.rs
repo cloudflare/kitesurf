@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::state::Rect;
+use std::rc::Rc;
 
 /// Converts a normalized `f32` channel to an 8-bit value with rounding.
 #[inline(always)]
@@ -326,10 +327,12 @@ impl core::ops::DerefMut for Rgba8Bytes {
 }
 
 /// One color attachment plane: normalized 8-bit, sRGB-encoded 8-bit, or unclamped f32 RGBA.
+/// The float payload is shared with its FBO texture attachment, so writes copy on write only
+/// when a reader still holds the old plane.
 #[derive(Clone, Debug)]
 pub enum ColorPlane {
     Rgba8(Rgba8Bytes),
-    Rgba32F(Vec<f32>),
+    Rgba32F(Rc<Vec<f32>>),
 }
 
 impl ColorPlane {
@@ -342,13 +345,68 @@ impl ColorPlane {
     }
 
     pub fn new_rgba32f(w: u32, h: u32) -> Self {
-        Self::Rgba32F(vec![0.0; plane_len(w, h, 4)])
+        Self::Rgba32F(Rc::new(vec![0.0; plane_len(w, h, 4)]))
     }
 
     pub fn byte_size(&self) -> usize {
         match self {
             Self::Rgba8(v) => v.len(),
             Self::Rgba32F(v) => v.len() * core::mem::size_of::<f32>(),
+        }
+    }
+
+    /// Float RGBA texels when this is a 32-bit float plane.
+    #[inline(always)]
+    pub fn as_f32_slice(&self) -> Option<&[f32]> {
+        match self {
+            Self::Rgba32F(v) => Some(v.as_slice()),
+            Self::Rgba8(_) => None,
+        }
+    }
+
+    /// Mutable float RGBA texels, cloning the shared buffer only when another owner exists.
+    #[inline(always)]
+    pub fn as_f32_mut(&mut self) -> Option<&mut [f32]> {
+        match self {
+            Self::Rgba32F(v) => {
+                if Rc::strong_count(v) != 1 || Rc::weak_count(v) != 0 {
+                    cow_f32_mut(v);
+                }
+                match Rc::get_mut(v) {
+                    Some(vec) => Some(vec.as_mut_slice()),
+                    None => {
+                        debug_assert!(false, "float plane must be unique after CoW");
+                        None
+                    }
+                }
+            }
+            Self::Rgba8(_) => None,
+        }
+    }
+
+    /// Mutable float RGBA texels without copying, or `None` when the plane is still shared.
+    #[inline(always)]
+    pub(crate) fn try_as_f32_mut(&mut self) -> Option<&mut [f32]> {
+        match self {
+            Self::Rgba32F(v) => Rc::get_mut(v).map(Vec::as_mut_slice),
+            Self::Rgba8(_) => None,
+        }
+    }
+
+    /// Shared float plane allocation, for zero-copy FBO/texture handoff.
+    pub(crate) fn shared_f32(&self) -> Option<&Rc<Vec<f32>>> {
+        match self {
+            Self::Rgba32F(v) => Some(v),
+            Self::Rgba8(_) => None,
+        }
+    }
+
+    /// Makes a shared float plane uniquely owned before a rasterizer draw writes it.
+    pub(crate) fn ensure_f32_unique(&mut self) {
+        if let Self::Rgba32F(rc) = self {
+            if Rc::strong_count(rc) != 1 || Rc::weak_count(rc) != 0 {
+                cow_f32_mut(rc);
+            }
         }
     }
 
@@ -453,6 +511,12 @@ impl ColorPlane {
                 }
             }
             Self::Rgba32F(v) => {
+                if Rc::strong_count(v) != 1 || Rc::weak_count(v) != 0 {
+                    cow_f32_mut(v);
+                }
+                let Some(v) = Rc::get_mut(v) else {
+                    return;
+                };
                 if color_mask == [true; 4] {
                     let Some(dst) = v.get_mut(base..base + 4) else {
                         return;
@@ -472,6 +536,13 @@ impl ColorPlane {
             }
         }
     }
+}
+
+/// Copy-on-write clone for a still-shared float plane, kept out of hot flush code.
+#[cold]
+#[inline(never)]
+fn cow_f32_mut(rc: &mut Rc<Vec<f32>>) {
+    let _ = Rc::make_mut(rc);
 }
 
 /// Storage format of one color attachment plane.

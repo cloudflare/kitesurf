@@ -1234,7 +1234,7 @@ pub(super) fn compact_payloads_sample_bit_exactly_like_expanded_storage() {
         }
         assert_eq!(channels, SrcFormat::from_gl(src_gl).unwrap().channels());
         let decoded = if float {
-            TexelData::F32(floats)
+            TexelData::F32(Rc::new(floats))
         } else {
             TexelData::U8(bytes)
         };
@@ -2589,7 +2589,7 @@ pub(super) fn texel_fetch_2d_16_flipped_f32_matches_gl_orientation() {
         height: h,
         depth: 1,
         format: TexFormat::Rgba32F,
-        data: TexelData::F32(gl_floats.clone()),
+        data: TexelData::F32(Rc::new(gl_floats.clone())),
         y_flipped: false,
     });
     let row = (w * 4) as usize;
@@ -2598,7 +2598,7 @@ pub(super) fn texel_fetch_2d_16_flipped_f32_matches_gl_orientation() {
         flipped_floats.extend_from_slice(&gl_floats[r * row..(r + 1) * row]);
     }
     let mut flipped_level = gl_tex.faces[0][0].clone();
-    flipped_level.data = TexelData::F32(flipped_floats);
+    flipped_level.data = TexelData::F32(Rc::new(flipped_floats));
     flipped_level.set_y_flipped(true);
     assert!(flipped_level.y_flipped());
     let mut flipped_tex = Texture::new(TextureTarget::Tex2D);

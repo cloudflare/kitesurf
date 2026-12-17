@@ -11,6 +11,7 @@ mod drawing;
 mod framebuffer_tests;
 mod state_tests;
 mod texture_tests;
+mod zero_copy_tests;
 
 use self::basics::*;
 use self::drawing::*;

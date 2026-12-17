@@ -19,6 +19,10 @@ impl<'a> Raster<'a> {
         consts: &'a mut VrsConsts,
         tile: &'a mut Rect,
     ) -> Self {
+        // Hot flushes assume each float plane is uniquely owned for the duration of the draw.
+        for plane in target.colors.iter_mut().flatten() {
+            plane.ensure_f32_unique();
+        }
         let fast_opaque = cache.is_some() && !ctx.frag_depth && ctx.fast_opaque();
         let fast_opaque_discard = cache.is_some() && !ctx.frag_depth && ctx.fast_opaque_discard();
         let opaque_untested = cache.is_some() && ctx.fast_opaque_untested();

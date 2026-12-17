@@ -6,6 +6,7 @@ use super::geometry::{dst_topdown_region, rect_fits_plane, rect_in_bounds};
 use super::lifecycle::RenderTarget;
 use super::plane::{linear_to_srgb_u8, srgb_to_linear_u8, to_u8, ColorPlane};
 use super::state::Rect;
+use std::rc::Rc;
 
 /// Direct linear RGBA8 byte -> sRGB RGBA8 byte LUT for the RGB channels.
 #[rustfmt::skip]
@@ -304,7 +305,7 @@ fn blit_kernel_1to1_rgba32f_to_rgba32f(args: &mut BlitArgs<'_>) -> bool {
     };
     blit_1to1_rgba32f_to_rgba32f(
         src,
-        dst,
+        Rc::make_mut(dst).as_mut_slice(),
         src_dims,
         dst_dims,
         src_gl_rect,
@@ -2521,7 +2522,7 @@ mod tests {
                 -1e30,
                 f32::MIN_POSITIVE,
             ];
-            for (i, slot) in buf.iter_mut().enumerate() {
+            for (i, slot) in Rc::make_mut(buf).iter_mut().enumerate() {
                 let k = i as u32;
                 *slot = if k.is_multiple_of(5) {
                     special[(k as usize / 5) % special.len()]
@@ -2649,7 +2650,7 @@ mod tests {
             let src = f32_target(sw, sh);
             let mut dst = rgba8_target(dw, dh, true);
             let src_floats = match src.colors[0].as_ref().unwrap() {
-                ColorPlane::Rgba32F(v) => v.clone(),
+                ColorPlane::Rgba32F(v) => v.as_ref().clone(),
                 ColorPlane::Rgba8(_) => panic!("expected float plane"),
             };
             let mut expected = dst.primary_rgba8().unwrap().to_vec();

@@ -6,6 +6,7 @@ use super::geometry::{is_full_rect, rect_fits_plane, row_span};
 use super::lifecycle::RenderTarget;
 use super::plane::{srgb_pack, to_u8, ColorPlane, TileClean, TILE_CLEAN_SIZE};
 use super::state::Rect;
+use std::rc::Rc;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{i32x4, i32x4_splat, u64x2, u64x2_extract_lane, v128_or};
@@ -63,7 +64,14 @@ impl RenderTarget {
                 return;
             };
             if !skip {
-                clear_color_rgba32f(buf, width, height, rect, rgba, mask);
+                clear_color_rgba32f(
+                    Rc::make_mut(buf).as_mut_slice(),
+                    width,
+                    height,
+                    rect,
+                    rgba,
+                    mask,
+                );
             }
         }
         if attachment == 0 && !skip {
@@ -155,9 +163,14 @@ impl RenderTarget {
                         clear_color_rgba8_masked(&mut px.bytes, width, height, rect, packed, mask);
                     }
                 }
-                ColorPlane::Rgba32F(buf) => {
-                    clear_color_rgba32f(buf, width, height, rect, rgba, mask)
-                }
+                ColorPlane::Rgba32F(buf) => clear_color_rgba32f(
+                    Rc::make_mut(buf).as_mut_slice(),
+                    width,
+                    height,
+                    rect,
+                    rgba,
+                    mask,
+                ),
             }
         }
         if attachment == 0 {

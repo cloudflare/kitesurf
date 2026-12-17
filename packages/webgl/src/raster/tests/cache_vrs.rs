@@ -719,7 +719,7 @@ pub(super) fn rgba32f_additive_fast_flush_matches_per_pixel_reference() {
     let (w, h) = (17u32, 13u32);
     let make = || {
         let mut t = f32_target(w, h);
-        if let Some(ColorPlane::Rgba32F(v)) = t.colors[0].as_mut() {
+        if let Some(v) = t.colors[0].as_mut().and_then(ColorPlane::as_f32_mut) {
             for (i, x) in v.iter_mut().enumerate() {
                 *x = ((i % 29) as f32 - 7.0) * 0.25;
             }
@@ -772,7 +772,7 @@ pub(super) fn rgba32f_untested_overlapping_additive_matches_generic() {
     let make = || {
         let mut t = RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false)
             .expect("f32 target");
-        if let Some(ColorPlane::Rgba32F(v)) = t.colors[0].as_mut() {
+        if let Some(v) = t.colors[0].as_mut().and_then(ColorPlane::as_f32_mut) {
             for (i, x) in v.iter_mut().enumerate() {
                 *x = ((i % 17) as f32 - 5.0) * 0.125;
             }
@@ -870,7 +870,7 @@ pub(super) fn rgba32f_vrs_matches_exact_for_opaque_and_additive() {
         let make = || {
             let mut t = f32_target(w, h);
             if additive {
-                if let Some(ColorPlane::Rgba32F(v)) = t.colors[0].as_mut() {
+                if let Some(v) = t.colors[0].as_mut().and_then(ColorPlane::as_f32_mut) {
                     for px in v.chunks_exact_mut(4) {
                         px.copy_from_slice(&[0.1, 0.2, 0.3, 0.4]);
                     }

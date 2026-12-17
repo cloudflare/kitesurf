@@ -2491,7 +2491,7 @@ void main() { fragColor = vec4(v, 0.0, 0.0, 1.0); }
         let ColorPlane::Rgba32F(b) = generic.colors[0].as_ref().expect("plane") else {
             panic!("expected Rgba32F target");
         };
-        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
             let delta = (i64::from(x.to_bits()) - i64::from(y.to_bits())).abs();
             assert!(delta <= 1, "lane {i}: {x} vs {y} differs by {delta} ULP");
             assert_eq!(pack_u8(*x), pack_u8(*y), "lane {i} packs differently");
@@ -3080,7 +3080,7 @@ void main() {
             panic!("expected Rgba32F target");
         };
         assert_eq!(pa.len(), pb.len());
-        for (i, (x, y)) in pa.iter().zip(pb).enumerate() {
+        for (i, (x, y)) in pa.iter().zip(pb.iter()).enumerate() {
             assert_eq!(x.to_bits(), y.to_bits(), "lane {i}: {x} vs {y}");
         }
     }

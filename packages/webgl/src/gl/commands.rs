@@ -210,8 +210,32 @@ impl GlContext {
             let depth_mask = self.depth_mask;
             let stencil_value = (self.clear_stencil_value & 0xFF) as u8;
             let stencil_mask = self.stencil_state.front.write_mask;
-            let mut dirty_mask = 0u8;
             let writes_color = color_mask.iter().any(|&channel| channel);
+            let mut dirty_mask = 0u8;
+            if let Some(fbo) = self.framebuffers.get(&draw_fbo) {
+                if mask & constants::COLOR_BUFFER_BIT != 0 && writes_color {
+                    for index in fbo.draw_buffers.into_iter().flatten() {
+                        if index < MAX_MRT_OUTPUTS
+                            && fbo.target.colors.get(index).is_some_and(Option::is_some)
+                        {
+                            dirty_mask |= 1u8 << index;
+                        }
+                    }
+                }
+                if mask & constants::DEPTH_BUFFER_BIT != 0
+                    && depth_mask
+                    && fbo.target.depth.is_some()
+                {
+                    dirty_mask |= FBO_DEPTH_DIRTY_BIT;
+                }
+                if mask & constants::STENCIL_BUFFER_BIT != 0
+                    && stencil_mask != 0
+                    && fbo.target.stencil.is_some()
+                {
+                    dirty_mask |= FBO_STENCIL_DIRTY_BIT;
+                }
+            }
+            self.release_stale_fbo_shared_tex(draw_fbo, dirty_mask, &[]);
             if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
                 let draw_buffers = fbo.draw_buffers;
                 if mask & constants::COLOR_BUFFER_BIT != 0 && writes_color {
@@ -219,24 +243,15 @@ impl GlContext {
                         if fbo.target.colors.get(index).is_some_and(Option::is_some) {
                             fbo.target
                                 .clear_color_attachment(index, color, color_mask, scissor);
-                            if index < MAX_MRT_OUTPUTS {
-                                dirty_mask |= 1u8 << index;
-                            }
                         }
                     }
                 }
                 if mask & constants::DEPTH_BUFFER_BIT != 0 {
                     fbo.target.clear_depth(depth, depth_mask, scissor);
-                    if depth_mask && fbo.target.depth.is_some() {
-                        dirty_mask |= FBO_DEPTH_DIRTY_BIT;
-                    }
                 }
                 if mask & constants::STENCIL_BUFFER_BIT != 0 {
                     fbo.target
                         .clear_stencil(stencil_value, stencil_mask, scissor);
-                    if stencil_mask != 0 && fbo.target.stencil.is_some() {
-                        dirty_mask |= FBO_STENCIL_DIRTY_BIT;
-                    }
                 }
             }
             self.mark_fbo_dirty_mask(draw_fbo, dirty_mask);
@@ -296,9 +311,7 @@ impl GlContext {
                         .clear_color_attachment(index, rgba, mask, scissor);
                     self.dirty = true;
                 } else {
-                    let dirty = if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
-                        fbo.target
-                            .clear_color_attachment(index, rgba, mask, scissor);
+                    let dirty = if let Some(fbo) = self.framebuffers.get(&draw_fbo) {
                         if index < MAX_MRT_OUTPUTS
                             && mask.iter().any(|&channel| channel)
                             && fbo.target.colors.get(index).is_some_and(Option::is_some)
@@ -310,6 +323,11 @@ impl GlContext {
                     } else {
                         0
                     };
+                    self.release_stale_fbo_shared_tex(draw_fbo, dirty, &[]);
+                    if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
+                        fbo.target
+                            .clear_color_attachment(index, rgba, mask, scissor);
+                    }
                     self.mark_fbo_dirty_mask(draw_fbo, dirty);
                 }
             }

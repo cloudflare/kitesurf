@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use std::rc::Rc;
 
 impl<'a> Raster<'a> {
     /// MRT path: reached whenever a draw writes more than one color output. Deferred
@@ -67,7 +68,9 @@ impl<'a> Raster<'a> {
                 return false;
             };
             let supported = match self.target.colors.get(att) {
-                Some(Some(ColorPlane::Rgba32F(_))) => true,
+                Some(Some(ColorPlane::Rgba32F(rc))) => {
+                    Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0
+                }
                 Some(Some(ColorPlane::Rgba8(px))) => !px.srgb,
                 _ => false,
             };
@@ -96,15 +99,11 @@ impl<'a> Raster<'a> {
             };
             match colors.get_mut(att) {
                 Some(Some(ColorPlane::Rgba32F(floats))) => {
-                    MRT_RGBA32F_LOOP[variant](
-                        batch,
-                        i,
-                        alive_bits,
-                        early,
-                        floats.as_mut_slice(),
-                        width,
-                        height,
-                    );
+                    let Some(floats) = Rc::get_mut(floats).map(Vec::as_mut_slice) else {
+                        debug_assert!(false, "MRT float plane must be uniquely owned");
+                        return false;
+                    };
+                    MRT_RGBA32F_LOOP[variant](batch, i, alive_bits, early, floats, width, height);
                 }
                 Some(Some(ColorPlane::Rgba8(px))) if !px.srgb => {
                     MRT_RGBA8_LOOP[variant](

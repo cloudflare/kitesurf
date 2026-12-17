@@ -418,15 +418,17 @@ pub(super) fn write_pixel_color(
                 }
                 return;
             }
-            ColorPlane::Rgba32F(floats) => {
+            ColorPlane::Rgba32F(_) => {
                 let out = force_alpha([r, g, b, a], state.force_opaque_alpha);
                 let base = idx * 4;
-                if let Some(dst) = floats.get_mut(base..base + 4) {
-                    for (slot, value) in dst.iter_mut().zip(out) {
-                        *slot = value;
+                if let Some(floats) = plane.try_as_f32_mut() {
+                    if let Some(dst) = floats.get_mut(base..base + 4) {
+                        for (slot, value) in dst.iter_mut().zip(out) {
+                            *slot = value;
+                        }
                     }
+                    return;
                 }
-                return;
             }
             _ => {}
         }

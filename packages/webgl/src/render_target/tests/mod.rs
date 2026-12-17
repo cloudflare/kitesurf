@@ -237,7 +237,7 @@ fn assert_rgb_preserved(
 fn seeded_rgba32f(width: u32, height: u32) -> RenderTarget {
     let mut target =
         RenderTarget::with_colors(width, height, &[ColorFormat::Rgba32F], false, false).unwrap();
-    if let Some(ColorPlane::Rgba32F(buf)) = target.colors[0].as_mut() {
+    if let Some(buf) = target.colors[0].as_mut().and_then(ColorPlane::as_f32_mut) {
         let special = [
             f32::NAN,
             f32::INFINITY,

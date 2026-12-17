@@ -5,6 +5,50 @@
 //! Framebuffer objects, renderbuffers, plane sync, blits, and readback.
 
 use super::prelude::*;
+use std::rc::Rc;
+
+/// Runtime table so wasm-opt keeps the top-down float install out of `sync_fbo_mask`.
+type InstallRgba32fTopdownFn = fn(&mut Texture, usize, usize, u32, u32, TexFormat, &Rc<Vec<f32>>);
+
+fn install_rgba32f_topdown_copy(
+    texture: &mut Texture,
+    face: usize,
+    level: usize,
+    width: u32,
+    height: u32,
+    format: TexFormat,
+    buf: &Rc<Vec<f32>>,
+) {
+    texture.upload_rgba32f_topdown(face, level, width, height, format, buf);
+}
+
+fn install_rgba32f_topdown_shared(
+    texture: &mut Texture,
+    face: usize,
+    level: usize,
+    width: u32,
+    height: u32,
+    format: TexFormat,
+    buf: &Rc<Vec<f32>>,
+) {
+    texture.install_rgba32f_topdown_shared(face, level, width, height, format, Rc::clone(buf));
+}
+
+const INSTALL_RGBA32F_TOPDOWN: [InstallRgba32fTopdownFn; 2] =
+    [install_rgba32f_topdown_copy, install_rgba32f_topdown_shared];
+
+/// Runtime table so wasm-opt keeps flipped uploads out of `sync_fbo_mask`.
+type UploadFlippedFn = fn(&mut Texture, usize, usize, u32, u32, &[f32]);
+
+const UPLOAD_FLIPPED_2D: [UploadFlippedFn; 2] = [
+    Texture::upload_rgba32f_flipped,
+    Texture::upload_rgba16f_flipped,
+];
+
+const UPLOAD_FLIPPED_LAYER: [UploadFlippedFn; 2] = [
+    Texture::upload_layer_rgba32f_flipped,
+    Texture::upload_layer_rgba16f_flipped,
+];
 
 impl GlContext {
     pub(super) fn fbo_for_target(&self, target_gl: u32) -> Option<u32> {
@@ -552,10 +596,17 @@ impl GlContext {
 
     /// Hydrates one color, depth or stencil plane from a dirty writer or its attachment.
     #[inline(never)]
-    pub(super) fn hydrate_plane(&mut self, reader_id: u32, plane: HydratePlane<'_>, reuse: bool) {
+    pub(super) fn hydrate_plane(
+        &mut self,
+        reader_id: u32,
+        plane: HydratePlane<'_>,
+        reuse: bool,
+        width: u32,
+        height: u32,
+    ) {
         match plane {
             HydratePlane::Color { attachment, plane } => {
-                self.hydrate_color_plane(reader_id, attachment, plane, reuse);
+                self.hydrate_color_plane(reader_id, attachment, plane, reuse, width, height);
             }
             HydratePlane::Depth { attachment, plane } => {
                 self.hydrate_depth_plane(reader_id, attachment, plane, reuse);
@@ -573,6 +624,8 @@ impl GlContext {
         attachment: Attachment,
         plane: &mut ColorPlane,
         reuse: bool,
+        width: u32,
+        height: u32,
     ) {
         let writer = self.dirty_color_writer(reader_id, attachment);
         if writer.is_none() && self.attachment_is_zero(attachment) {
@@ -611,22 +664,34 @@ impl GlContext {
                                 tex.target,
                                 TextureTarget::Tex2DArray | TextureTarget::Tex3D
                             );
-                        hydrated = match plane {
-                            ColorPlane::Rgba8(buf) => {
-                                if layered {
-                                    tex.copy_layer_rgba8_flipped(level, layer, buf)
-                                } else {
-                                    tex.copy_level_rgba8_flipped(face, level, buf)
+                        if !layered {
+                            if let Some(shared) = tex.shared_topdown_f32(face, level, width, height)
+                            {
+                                if let ColorPlane::Rgba32F(plane_rc) = plane {
+                                    *plane_rc = Rc::clone(shared);
+                                    hydrated = true;
                                 }
                             }
-                            ColorPlane::Rgba32F(buf) => {
-                                if layered {
-                                    tex.copy_layer_rgba32f_flipped(level, layer, buf)
-                                } else {
-                                    tex.copy_level_rgba32f_flipped(face, level, buf)
+                        }
+                        if !hydrated {
+                            hydrated = match plane {
+                                ColorPlane::Rgba8(buf) => {
+                                    if layered {
+                                        tex.copy_layer_rgba8_flipped(level, layer, buf)
+                                    } else {
+                                        tex.copy_level_rgba8_flipped(face, level, buf)
+                                    }
                                 }
-                            }
-                        };
+                                ColorPlane::Rgba32F(buf) => {
+                                    let buf = Rc::make_mut(buf).as_mut_slice();
+                                    if layered {
+                                        tex.copy_layer_rgba32f_flipped(level, layer, buf)
+                                    } else {
+                                        tex.copy_level_rgba32f_flipped(face, level, buf)
+                                    }
+                                }
+                            };
+                        }
                     }
                 }
                 Attachment::Renderbuffer { id: rb_id } => {
@@ -640,6 +705,7 @@ impl GlContext {
                                 }
                             }
                             ColorPlane::Rgba32F(buf) => {
+                                let buf = Rc::make_mut(buf);
                                 let count = buf.len().min(rb.data.len() / 4);
                                 for (slot, bytes) in
                                     buf.iter_mut().take(count).zip(rb.data.chunks_exact(4))
@@ -903,6 +969,8 @@ impl GlContext {
                     plane,
                 },
                 reuse,
+                width,
+                height,
             );
         }
         if old_dirty & FBO_DEPTH_DIRTY_BIT != 0 {
@@ -916,6 +984,8 @@ impl GlContext {
                         plane: depth_buf,
                     },
                     reuse,
+                    width,
+                    height,
                 );
             }
         }
@@ -930,6 +1000,8 @@ impl GlContext {
                         plane: stencil_buf,
                     },
                     reuse,
+                    width,
+                    height,
                 );
             }
         }
@@ -1819,36 +1891,170 @@ impl GlContext {
         out
     }
 
-    /// Marks the planes a draw wrote as dirty, limited to the FBO's attached planes.
-    pub(super) fn mark_fbo_draw_dirty(&mut self, id: u32) {
+    /// Color planes the current draw state will mark dirty on `id`.
+    pub(super) fn draw_color_dirty_mask(&self, id: u32) -> u8 {
+        if id == 0 || !self.draw_state.color_mask.iter().any(|&mask| mask) {
+            return 0;
+        }
+        let Some(fbo) = self.framebuffers.get(&id) else {
+            return 0;
+        };
+        let mut mask = 0u8;
+        for slot in fbo.draw_buffers.iter().flatten() {
+            let index = *slot;
+            if index < MAX_MRT_OUTPUTS && fbo.target.colors.get(index).is_some_and(Option::is_some)
+            {
+                mask |= 1u8 << index;
+            }
+        }
+        mask
+    }
+
+    /// Depth and stencil planes the current draw state will mark dirty on `id`.
+    pub(super) fn draw_depth_stencil_dirty_mask(&self, id: u32) -> u8 {
         if id == 0 {
-            return;
+            return 0;
         }
         let state = &self.draw_state;
-        let writes_color = state.color_mask.iter().any(|&mask| mask);
         let writes_depth = state.depth.test_enabled && state.depth.write_mask;
         let writes_stencil = state.stencil.enabled
             && (state.stencil.front.write_mask != 0 || state.stencil.back.write_mask != 0);
+        let Some(fbo) = self.framebuffers.get(&id) else {
+            return 0;
+        };
         let mut mask = 0u8;
-        if let Some(fbo) = self.framebuffers.get(&id) {
-            if writes_color {
-                for slot in fbo.draw_buffers.iter().flatten() {
-                    let index = *slot;
-                    if index < MAX_MRT_OUTPUTS
-                        && fbo.target.colors.get(index).is_some_and(Option::is_some)
-                    {
-                        mask |= 1u8 << index;
-                    }
-                }
+        if writes_depth && fbo.target.depth.is_some() {
+            mask |= FBO_DEPTH_DIRTY_BIT;
+        }
+        if writes_stencil && fbo.target.stencil.is_some() {
+            mask |= FBO_STENCIL_DIRTY_BIT;
+        }
+        mask
+    }
+
+    /// Marks the planes a draw wrote as dirty, limited to the FBO's attached planes.
+    pub(super) fn mark_fbo_draw_dirty(&mut self, id: u32) {
+        let mask = self.draw_color_dirty_mask(id) | self.draw_depth_stencil_dirty_mask(id);
+        self.mark_fbo_dirty_mask(id, mask);
+    }
+
+    /// Marks only the depth/stencil planes when color planes were marked before the draw.
+    pub(super) fn mark_fbo_draw_depth_stencil_dirty(&mut self, id: u32) {
+        let mask = self.draw_depth_stencil_dirty_mask(id);
+        self.mark_fbo_dirty_mask(id, mask);
+    }
+
+    /// True when a plane in `color_mask` shares its float payload with its attached texture.
+    pub(super) fn fbo_has_shared_f32_attachment(&self, id: u32, color_mask: u8) -> bool {
+        let Some(fbo) = self.framebuffers.get(&id) else {
+            return false;
+        };
+        for index in 0..MAX_MRT_OUTPUTS {
+            if color_mask & (1u8 << index) == 0 {
+                continue;
             }
-            if writes_depth && fbo.target.depth.is_some() {
-                mask |= FBO_DEPTH_DIRTY_BIT;
+            let Some(Attachment::Texture {
+                id: tex_id,
+                level,
+                face,
+                layer,
+            }) = fbo.colors[index]
+            else {
+                continue;
+            };
+            if layer > 0 {
+                continue;
             }
-            if writes_stencil && fbo.target.stencil.is_some() {
-                mask |= FBO_STENCIL_DIRTY_BIT;
+            let Some(plane_rc) = fbo
+                .target
+                .colors
+                .get(index)
+                .and_then(Option::as_ref)
+                .and_then(ColorPlane::shared_f32)
+            else {
+                continue;
+            };
+            let Some(tex) = self.textures.get(&tex_id) else {
+                continue;
+            };
+            if matches!(tex.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D) {
+                continue;
+            }
+            let level = level.max(0) as usize;
+            if tex
+                .shared_topdown_f32(face, level, fbo.target.width, fbo.target.height)
+                .is_some_and(|shared| Rc::ptr_eq(shared, plane_rc))
+            {
+                return true;
             }
         }
-        self.mark_fbo_dirty_mask(id, mask);
+        false
+    }
+
+    /// Drops stale shared float payloads before an FBO's color planes are written. A balanced
+    /// sync shares the FBO plane's `Rc` into its texture; releasing that texture reference
+    /// first keeps the next write in place. Sampled textures stay shared so feedback loops
+    /// keep copy-on-write, and callers mark released planes dirty so reads re-sync them.
+    #[inline(never)]
+    pub(super) fn release_stale_fbo_shared_tex(
+        &mut self,
+        fbo_id: u32,
+        color_mask: u8,
+        sampled: &[u32],
+    ) -> bool {
+        if fbo_id == 0 || color_mask == 0 {
+            return false;
+        }
+        let mut released = false;
+        for index in 0..MAX_MRT_OUTPUTS {
+            if color_mask & (1u8 << index) == 0 {
+                continue;
+            }
+            let Some((tex_id, face, level, plane_rc)) =
+                self.framebuffers.get(&fbo_id).and_then(|fbo| {
+                    let Some(Attachment::Texture {
+                        id: tex_id,
+                        level,
+                        face,
+                        layer,
+                    }) = fbo.colors[index]
+                    else {
+                        return None;
+                    };
+                    if layer > 0 {
+                        return None;
+                    }
+                    let plane_rc = fbo
+                        .target
+                        .colors
+                        .get(index)
+                        .and_then(Option::as_ref)?
+                        .shared_f32()?;
+                    Some((tex_id, face, level.max(0) as usize, plane_rc))
+                })
+            else {
+                continue;
+            };
+            if sampled.contains(&tex_id) {
+                continue;
+            }
+            let Some(texture) = self.textures.get_mut(&tex_id) else {
+                continue;
+            };
+            if matches!(
+                texture.target,
+                TextureTarget::Tex2DArray | TextureTarget::Tex3D
+            ) {
+                continue;
+            }
+            let old_bytes = texture.byte_size();
+            if texture.detach_shared_f32_level(face, level, plane_rc) {
+                let new_bytes = texture.byte_size();
+                replace_counter_bytes(&mut self.memory_bytes, old_bytes, new_bytes);
+                released = true;
+            }
+        }
+        released
     }
 
     /// Uploads the selected dirty bits of one FBO into their attached textures/renderbuffers.
@@ -2037,7 +2243,10 @@ impl GlContext {
                     {
                         let reuse = texture.level_bytes(face, level) == texels.saturating_mul(16);
                         let old_bytes = if reuse { 0 } else { texture.byte_size() };
-                        texture.upload_rgba32f_topdown(face, level, width, height, fmt, buf);
+                        let shared = usize::from(buf.len() == texels.saturating_mul(4));
+                        INSTALL_RGBA32F_TOPDOWN[shared](
+                            texture, face, level, width, height, fmt, buf,
+                        );
                         if !reuse {
                             let new_bytes = texture.byte_size();
                             replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
@@ -2053,16 +2262,18 @@ impl GlContext {
                             && texture.level_bytes(face, level) == texels.saturating_mul(16)
                     };
                 let old_bytes = if reuse { 0 } else { texture.byte_size() };
+                let flipped = usize::from(is_f16);
                 if layered {
-                    if is_f16 {
-                        texture.upload_layer_rgba16f_flipped(level, layer, width, height, buf);
-                    } else {
-                        texture.upload_layer_rgba32f_flipped(level, layer, width, height, buf);
-                    }
-                } else if is_f16 {
-                    texture.upload_rgba16f_flipped(face, level, width, height, buf);
+                    UPLOAD_FLIPPED_LAYER[flipped](
+                        texture,
+                        level,
+                        layer,
+                        width,
+                        height,
+                        buf.as_slice(),
+                    );
                 } else {
-                    texture.upload_rgba32f_flipped(face, level, width, height, buf);
+                    UPLOAD_FLIPPED_2D[flipped](texture, face, level, width, height, buf.as_slice());
                 }
                 if !reuse {
                     let new_bytes = texture.byte_size();
@@ -2550,6 +2761,31 @@ impl GlContext {
                 dst.blit_stencil_from(src, src_rect, dst_rect, scissor);
             }
         };
+        let dst_dirty_mask = if dst_id == 0 {
+            0
+        } else if let Some(fbo) = self.framebuffers.get(&dst_id) {
+            let mut mask = 0u8;
+            if wants_color
+                && dst_attachment < MAX_MRT_OUTPUTS
+                && fbo
+                    .target
+                    .colors
+                    .get(dst_attachment)
+                    .is_some_and(Option::is_some)
+            {
+                mask |= 1u8 << dst_attachment;
+            }
+            if wants_depth && fbo.target.depth.is_some() {
+                mask |= FBO_DEPTH_DIRTY_BIT;
+            }
+            if wants_stencil && fbo.target.stencil.is_some() {
+                mask |= FBO_STENCIL_DIRTY_BIT;
+            }
+            mask
+        } else {
+            0
+        };
+        self.release_stale_fbo_shared_tex(dst_id, dst_dirty_mask, &[]);
         match (src_id, dst_id) {
             (0, 0) => {
                 if wants_color {
@@ -2606,6 +2842,7 @@ impl GlContext {
                         {
                             if bytes > self.max_memory_bytes {
                                 self.set_error(constants::OUT_OF_MEMORY);
+                                self.mark_fbo_dirty_mask(src, dst_dirty_mask);
                                 return;
                             }
                         }
@@ -2636,26 +2873,7 @@ impl GlContext {
             self.default_target.force_opaque_alpha_rect(rect);
         }
         if dst_id != 0 {
-            let mut mask = 0u8;
-            if let Some(fbo) = self.framebuffers.get(&dst_id) {
-                if wants_color
-                    && dst_attachment < MAX_MRT_OUTPUTS
-                    && fbo
-                        .target
-                        .colors
-                        .get(dst_attachment)
-                        .is_some_and(Option::is_some)
-                {
-                    mask |= 1u8 << dst_attachment;
-                }
-                if wants_depth && fbo.target.depth.is_some() {
-                    mask |= FBO_DEPTH_DIRTY_BIT;
-                }
-                if wants_stencil && fbo.target.stencil.is_some() {
-                    mask |= FBO_STENCIL_DIRTY_BIT;
-                }
-            }
-            self.mark_fbo_dirty_mask(dst_id, mask);
+            self.mark_fbo_dirty_mask(dst_id, dst_dirty_mask);
         }
     }
 }
@@ -3028,6 +3246,7 @@ impl GlContext {
 mod tests {
     use super::super::prelude::*;
     use crate::texture::TexelData;
+    use std::rc::Rc;
 
     fn context_quality(quality: GlQuality) -> GlContext {
         let mut ctx = GlContext::new(ContextConfig {
@@ -3090,7 +3309,7 @@ mod tests {
         };
         GlContext::sync_color_plane_to_attachment(
             attachment,
-            &ColorPlane::Rgba32F(plane.clone()),
+            &ColorPlane::Rgba32F(Rc::new(plane.clone())),
             4,
             4,
             true,
@@ -3134,7 +3353,7 @@ mod tests {
         };
         GlContext::sync_color_plane_to_attachment(
             attachment,
-            &ColorPlane::Rgba32F(plane.clone()),
+            &ColorPlane::Rgba32F(Rc::new(plane.clone())),
             4,
             4,
             false,
@@ -3166,7 +3385,7 @@ mod tests {
         };
         GlContext::sync_color_plane_to_attachment(
             attachment,
-            &ColorPlane::Rgba32F(plane.clone()),
+            &ColorPlane::Rgba32F(Rc::new(plane.clone())),
             4,
             4,
             true,

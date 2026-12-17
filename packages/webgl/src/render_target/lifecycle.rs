@@ -8,6 +8,7 @@ use super::plane::{plane_len, ColorFormat, ColorPlane, TileClean, TILE_CLEAN_SIZ
 use super::state::Rect;
 use crate::math::Lane4;
 use crate::shader::ir::MAX_MRT_OUTPUTS;
+use std::rc::Rc;
 
 /// Largest supported render-target width or height.
 pub const MAX_TARGET_DIM: u32 = 4096;
@@ -541,7 +542,7 @@ impl RenderTarget {
                 }
             }
             Some(ColorPlane::Rgba32F(floats)) => {
-                for alpha in floats.iter_mut().skip(3).step_by(4) {
+                for alpha in Rc::make_mut(floats).iter_mut().skip(3).step_by(4) {
                     *alpha = 1.0;
                 }
                 self.clean.invalidate_color0();
@@ -572,7 +573,7 @@ impl RenderTarget {
                 }
             }
             ColorPlane::Rgba32F(floats) => {
-                Self::force_opaque_alpha_rect_f32(floats, width, rect);
+                Self::force_opaque_alpha_rect_f32(Rc::make_mut(floats).as_mut_slice(), width, rect);
             }
         }
         // Only part of the plane changed, so no whole-tile clear value survives.

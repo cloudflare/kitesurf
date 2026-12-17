@@ -820,7 +820,7 @@ pub(super) fn mrt_float_opaque_zless_and_batched_flush_match_depth() {
     draw(PrimitiveMode::Triangles, &near, &near_prog, &st, &mut t);
     let floats = |t: &RenderTarget, plane: usize| -> Vec<f32> {
         match t.colors[plane].as_ref().expect("plane") {
-            ColorPlane::Rgba32F(v) => v.clone(),
+            ColorPlane::Rgba32F(v) => v.as_ref().clone(),
             _ => panic!("expected Rgba32F"),
         }
     };

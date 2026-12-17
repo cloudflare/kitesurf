@@ -217,7 +217,7 @@ pub(super) fn zeroed_for_format(
         return TexelData::F16(vec![0; texels * 4]);
     }
     if format.is_float() || format.is_integer() {
-        return TexelData::F32(vec![0.0; texels * 4]);
+        return TexelData::F32(Rc::new(vec![0.0; texels * 4]));
     }
     if texels >= PACK_MIN_TEXELS {
         match format {
@@ -386,7 +386,7 @@ pub(super) fn zeroed_texels_depth(
         .saturating_mul(depth.max(1) as usize)
         .saturating_mul(4);
     if is_float {
-        TexelData::F32(vec![0.0; count])
+        TexelData::F32(Rc::new(vec![0.0; count]))
     } else {
         TexelData::U8(vec![0; count])
     }

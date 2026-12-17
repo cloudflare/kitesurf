@@ -1701,6 +1701,53 @@ impl GlContext {
         }
     }
 
+    /// Texture ids bound to the program's active sampler slots, for feedback-loop checks.
+    pub(super) fn sampled_texture_ids(&self, pid: u32, out: &mut [u32; MAX_SAMPLERS * 2]) -> usize {
+        let Some(program) = self.programs.get(&pid) else {
+            return 0;
+        };
+        let sources = SamplerSources {
+            textures: &self.textures,
+            samplers: &self.samplers,
+            bound_2d: &self.bound_textures,
+            bound_array: &self.bound_textures_array,
+            bound_3d: &self.bound_textures_3d,
+            bound_sampler: &self.bound_samplers,
+            nearest_mips: self.quality.bilinear_mipmaps,
+            webgl2: self.api == GlApi::WebGl2,
+        };
+        let mut count = 0usize;
+        for (slots, targets, units) in [
+            (
+                &program.vs_sampler_slots,
+                &program.vs_sampler_targets,
+                &program.vs_sampler_units,
+            ),
+            (
+                &program.fs_sampler_slots,
+                &program.fs_sampler_targets,
+                &program.fs_sampler_units,
+            ),
+        ] {
+            for (index, &slot) in slots.iter().enumerate() {
+                let Some(&unit_value) = units.get(slot as usize) else {
+                    continue;
+                };
+                let unit = unit_value as usize;
+                if unit >= MAX_SAMPLERS {
+                    continue;
+                }
+                let target = targets.get(index).copied().unwrap_or(TextureTarget::Tex2D);
+                let texture_id = sources.binding(target, unit);
+                if texture_id != 0 && !out[..count].contains(&texture_id) && count < out.len() {
+                    out[count] = texture_id;
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     #[inline(never)]
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub(super) fn draw_indices(
@@ -1863,6 +1910,23 @@ impl GlContext {
         #[cfg(test)]
         if cache_hit {
             self.clip_cache_hits += 1;
+        }
+        // Release stale shared float texture payloads before the draw mutates the FBO plane;
+        // marking color planes dirty now keeps any later exit safe. Sampled textures stay
+        // shared so feedback loops keep copy-on-write.
+        let draw_color_mask = self.draw_color_dirty_mask(draw_fbo);
+        let mut early_color_dirty = false;
+        if draw_color_mask != 0 && self.fbo_has_shared_f32_attachment(draw_fbo, draw_color_mask) {
+            let mut sampled = [0u32; MAX_SAMPLERS * 2];
+            let sampled_count = self.sampled_texture_ids(pid, &mut sampled);
+            if self.release_stale_fbo_shared_tex(
+                draw_fbo,
+                draw_color_mask,
+                &sampled[..sampled_count],
+            ) {
+                self.mark_fbo_dirty_mask(draw_fbo, draw_color_mask);
+                early_color_dirty = true;
+            }
         }
         let Some(program) = self.programs.get(&pid) else {
             return;
@@ -2263,7 +2327,11 @@ impl GlContext {
             self.last_vs_draw = (pid, program.uniform_gen);
         }
         self.trim_draw_scratch(draw_oom);
-        self.mark_fbo_draw_dirty(draw_fbo);
+        if early_color_dirty {
+            self.mark_fbo_draw_depth_stencil_dirty(draw_fbo);
+        } else {
+            self.mark_fbo_draw_dirty(draw_fbo);
+        }
     }
 
     /// Drops triangles that cannot produce a fragment, so no clip, varying or bin work is

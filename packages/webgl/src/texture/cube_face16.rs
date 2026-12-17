@@ -825,6 +825,7 @@ mod tests {
                 }
             }
             TexelData::F32(data) => {
+                let data = Rc::make_mut(data);
                 for r in 0..h / 2 {
                     let (lo, hi) = data.split_at_mut((h - 1 - r) * row);
                     lo[r * row..(r + 1) * row].swap_with_slice(&mut hi[..row]);
@@ -1507,7 +1508,7 @@ mod tests {
         let TexelData::F32(data) = &mut ftex.faces[0][2].data else {
             panic!("f32 level expected");
         };
-        for (i, value) in data.iter_mut().enumerate() {
+        for (i, value) in Rc::make_mut(data).iter_mut().enumerate() {
             match i % 4 {
                 0 => *value = f32::INFINITY,
                 1 => *value = f32::NAN,

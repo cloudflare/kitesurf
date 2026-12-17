@@ -281,7 +281,7 @@ mod tests {
                 }
             }
         }
-        MipLevel::new(w, h, 1, TexFormat::Rgba32F, TexelData::F32(data))
+        MipLevel::new(w, h, 1, TexFormat::Rgba32F, TexelData::F32(Rc::new(data)))
     }
 
     /// The same level with its rows reversed into top-down order and marked `y_flipped`.
@@ -294,7 +294,13 @@ mod tests {
         for row in (0..h).rev() {
             rows.extend_from_slice(&data[row * w * 4..(row + 1) * w * 4]);
         }
-        let mut level = MipLevel::new(src.width, src.height, 1, src.format, TexelData::F32(rows));
+        let mut level = MipLevel::new(
+            src.width,
+            src.height,
+            1,
+            src.format,
+            TexelData::F32(Rc::new(rows)),
+        );
         level.set_y_flipped(true);
         level
     }

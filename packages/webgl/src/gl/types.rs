@@ -5,6 +5,7 @@
 //! Shared constants, resource records, byte accounting, and clip-cache types.
 
 use super::prelude::*;
+use std::rc::Rc;
 
 pub(super) struct IdHasher(u64);
 
@@ -1198,7 +1199,7 @@ pub(super) fn empty_target() -> RenderTarget {
 pub(super) fn zero_color_plane(plane: &mut ColorPlane) {
     match plane {
         ColorPlane::Rgba8(buf) => buf.bytes.fill(0),
-        ColorPlane::Rgba32F(buf) => buf.fill(0.0),
+        ColorPlane::Rgba32F(buf) => Rc::make_mut(buf).fill(0.0),
     }
 }
 
@@ -1215,6 +1216,7 @@ pub(super) fn copy_color_plane_into(dst: &mut ColorPlane, src: &ColorPlane, reus
             true
         }
         (ColorPlane::Rgba32F(d), ColorPlane::Rgba32F(s)) => {
+            let d = Rc::make_mut(d);
             let count = d.len().min(s.len());
             d[..count].copy_from_slice(&s[..count]);
             if reuse && count < d.len() {

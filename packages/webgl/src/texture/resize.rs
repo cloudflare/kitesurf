@@ -49,6 +49,20 @@ pub(super) fn blit(
             return;
         }
     }
+    if let TexelData::F32(dst_floats) = dst {
+        let dst_floats = Rc::make_mut(dst_floats);
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                let rgba = read_texel(src, row * src_width as usize + col);
+                let index = (y0 as usize + row) * dst_width as usize + x0 as usize + col;
+                let base = index * 4;
+                if let Some(slot) = dst_floats.get_mut(base..base + 4) {
+                    slot.copy_from_slice(&rgba);
+                }
+            }
+        }
+        return;
+    }
     for row in 0..h as usize {
         for col in 0..w as usize {
             let rgba = read_texel(src, row * src_width as usize + col);
@@ -755,7 +769,7 @@ mod tests {
             height: 4,
             depth: 1,
             format: TexFormat::Rgba32F,
-            data: TexelData::F32((0..64).map(|i| ((i % 17) as f32) / 16.0).collect()),
+            data: TexelData::F32(Rc::new((0..64).map(|i| ((i % 17) as f32) / 16.0).collect())),
             y_flipped: false,
         };
         let got = downsample(&f32_src, 2, 2, TexFormat::Rgba32F);

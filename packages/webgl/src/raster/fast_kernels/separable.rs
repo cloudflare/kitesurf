@@ -14,6 +14,7 @@ use crate::texture::{
     FilterMode, MipFilterMode, MipLevel, SamplerState, TexFormat, TexelData, Texture,
     TextureTarget, WrapMode,
 };
+use std::rc::Rc;
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 use crate::texture::f16_to_f32;
@@ -1605,9 +1606,12 @@ fn run_plan(
             bytes: &mut px.bytes,
             stride: width,
         },
-        ColorPlane::Rgba32F(v) => PlaneMut::F32 {
-            floats: v,
-            stride: width,
+        ColorPlane::Rgba32F(v) => match Rc::get_mut(v) {
+            Some(v) => PlaneMut::F32 {
+                floats: v.as_mut_slice(),
+                stride: width,
+            },
+            None => return false,
         },
         _ => return false,
     };

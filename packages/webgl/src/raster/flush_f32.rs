@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use std::rc::Rc;
 
 /// Partial-mask or out-of-bounds VRS `Rgba32F` quad, outlined so the full-quad fast path
 /// keeps a small frame and no spills.
@@ -417,20 +418,30 @@ impl<'a> Raster<'a> {
     /// into the float plane, adding the destination for additive blends.
     #[inline(never)]
     pub(super) fn flush_f32_target_quads(&mut self, write_mask: u32, additive: bool) {
+        let RenderTarget {
+            width: target_w,
+            height: target_h,
+            colors,
+            depth,
+            ..
+        } = &mut *self.target;
+        let width = *target_w as usize;
+        let height = *target_h as usize;
+        let Some(Some(ColorPlane::Rgba32F(rc))) = colors.get_mut(0) else {
+            return;
+        };
+        let Some(floats) = Rc::get_mut(rc).map(Vec::as_mut_slice) else {
+            debug_assert!(false, "rasterizer float plane must be uniquely owned");
+            return;
+        };
         let ctx = self.ctx;
         let force = ctx.force_opaque_alpha;
         let write_depth = self.flush_write_depth;
-        let width = self.target.width as usize;
-        let height = self.target.height as usize;
         #[cfg(test)]
         {
             self.f32_fast_flushes += 1;
         }
         let batch = &*self.batch;
-        let RenderTarget { colors, depth, .. } = &mut *self.target;
-        let Some(Some(ColorPlane::Rgba32F(floats))) = colors.get_mut(0) else {
-            return;
-        };
         for q in 0..batch.quads {
             let ql = q & QUAD_MASK;
             let qm = (write_mask >> (ql * 4)) & 0xF;
@@ -542,11 +553,25 @@ impl<'a> Raster<'a> {
     /// additive loops are separate monomorphizations so the inner row stores stay branch-free.
     #[inline(never)]
     pub(super) fn flush_vrs_f32<const ADDITIVE: bool>(&mut self) {
+        let RenderTarget {
+            width: target_w,
+            height: target_h,
+            colors,
+            depth,
+            ..
+        } = &mut *self.target;
+        let width = *target_w as usize;
+        let height = *target_h as usize;
+        let Some(Some(ColorPlane::Rgba32F(rc))) = colors.get_mut(0) else {
+            return;
+        };
+        let Some(floats) = Rc::get_mut(rc).map(Vec::as_mut_slice) else {
+            debug_assert!(false, "rasterizer float plane must be uniquely owned");
+            return;
+        };
         let ctx = self.ctx;
         let force = ctx.force_opaque_alpha;
         let write_depth = self.flush_write_depth;
-        let width = self.target.width as usize;
-        let height = self.target.height as usize;
         #[cfg(test)]
         {
             self.f32_fast_flushes += 1;
@@ -556,11 +581,6 @@ impl<'a> Raster<'a> {
         if n == 0 {
             return;
         }
-        let RenderTarget { colors, depth, .. } = &mut *self.target;
-        let Some(Some(ColorPlane::Rgba32F(floats))) = colors.get_mut(0) else {
-            return;
-        };
-        let floats = floats.as_mut_slice();
         let mut depth_slice: Option<&mut [f32]> = if write_depth {
             depth.as_deref_mut()
         } else {
@@ -1140,7 +1160,7 @@ mod tests {
             _ => panic!("{label}: expected Rgba32F"),
         };
         assert_eq!(fa.len(), fb.len(), "{label}: color length");
-        for (i, (x, y)) in fa.iter().zip(fb).enumerate() {
+        for (i, (x, y)) in fa.iter().zip(fb.iter()).enumerate() {
             assert_eq!(x.to_bits(), y.to_bits(), "{label}: color lane {i}");
         }
         match (&a.depth, &b.depth) {
@@ -1189,7 +1209,7 @@ mod tests {
         let mut fast =
             RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], depth_present, false)
                 .expect("render target");
-        if let Some(ColorPlane::Rgba32F(v)) = fast.colors[0].as_mut() {
+        if let Some(v) = fast.colors[0].as_mut().and_then(ColorPlane::as_f32_mut) {
             v.copy_from_slice(color_init);
         }
         if depth_present {
@@ -1205,10 +1225,11 @@ mod tests {
             run_fast::<false>(prog, w, h, force, write_depth, batch, &mut fast);
         }
         let RenderTarget { colors, depth, .. } = &mut reference;
-        let floats = match colors[0].as_mut().expect("color") {
-            ColorPlane::Rgba32F(v) => v.as_mut_slice(),
-            _ => panic!("expected Rgba32F"),
-        };
+        let floats = colors[0]
+            .as_mut()
+            .expect("color")
+            .as_f32_mut()
+            .expect("expected Rgba32F");
         let mut depth_slice = if write_depth {
             depth.as_deref_mut()
         } else {

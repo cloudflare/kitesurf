@@ -8,6 +8,7 @@ mod part1;
 mod part2;
 mod part3;
 mod part4;
+mod zero_copy;
 
 use part1::*;
 use part2::*;

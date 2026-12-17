@@ -476,7 +476,7 @@ pub(super) fn trilinear_batch_matches_independently_uploaded_mip_levels() {
             height: 4,
             depth: 1,
             format: TexFormat::Rgba32F,
-            data: TexelData::F32(vec![0.25; 64]),
+            data: TexelData::F32(Rc::new(vec![0.25; 64])),
             y_flipped: false,
         },
         MipLevel {
@@ -670,7 +670,7 @@ pub(super) fn batch_sampling_preserves_empty_and_short_texture_behavior() {
     let mut short = gradient(4, 4);
     short.faces[0][0].data = TexelData::U8(vec![128; 12]);
     let mut float = gradient(4, 4);
-    float.faces[0][0].data = TexelData::F32(vec![0.5; 64]);
+    float.faces[0][0].data = TexelData::F32(Rc::new(vec![0.5; 64]));
     let pot = gradient(4, 4);
     let npot = gradient(3, 3);
     for (name, tex) in [
@@ -1877,7 +1877,7 @@ pub(super) fn paired_levels(width: u32, height: u32) -> (MipLevel, MipLevel) {
             height,
             depth: 1,
             format: TexFormat::Rgba32F,
-            data: TexelData::F32(floats),
+            data: TexelData::F32(Rc::new(floats)),
             y_flipped: false,
         },
     )
@@ -2339,7 +2339,7 @@ pub(super) fn push_float_level(tex: &mut Texture, width: u32, height: u32) {
         height,
         depth: 1,
         format: TexFormat::Rgba32F,
-        data: TexelData::F32(floats),
+        data: TexelData::F32(Rc::new(floats)),
         y_flipped: false,
     });
 }

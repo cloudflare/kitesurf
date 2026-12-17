@@ -962,7 +962,7 @@ fn clear_color_rgba32f_nonzero_fill_matches_reference_on_odd_widths() {
                 let mut target =
                     RenderTarget::with_colors(width, height, &[ColorFormat::Rgba32F], false, false)
                         .unwrap();
-                if let Some(ColorPlane::Rgba32F(buf)) = target.colors[0].as_mut() {
+                if let Some(buf) = target.colors[0].as_mut().and_then(ColorPlane::as_f32_mut) {
                     buf.fill(-7.5);
                 }
                 target.clear_color_attachment(0, rgba, [true; 4], None);
@@ -977,7 +977,7 @@ fn clear_color_rgba32f_nonzero_fill_matches_reference_on_odd_widths() {
     let rgba = [0.125, -3.5, 7.0, 0.5];
     let mut target =
         RenderTarget::with_colors(width, height, &[ColorFormat::Rgba32F], false, false).unwrap();
-    if let Some(ColorPlane::Rgba32F(buf)) = target.colors[0].as_mut() {
+    if let Some(buf) = target.colors[0].as_mut().and_then(ColorPlane::as_f32_mut) {
         buf.fill(-7.5);
     }
     let scissor = Some(Rect {
@@ -1049,7 +1049,7 @@ fn rgba32f_whole_clear_skips_when_clean_and_reclears_when_dirty() {
         h: 8,
     });
     assert!(!target.clean.color0_all_clean_f32(width, height, [0; 4]));
-    if let Some(ColorPlane::Rgba32F(buf)) = target.colors[0].as_mut() {
+    if let Some(buf) = target.colors[0].as_mut().and_then(ColorPlane::as_f32_mut) {
         buf.fill(7.0);
     }
     target.clear_color_attachment(0, [0.0; 4], [true; 4], None);
@@ -1090,7 +1090,7 @@ fn rgba32f_clear_after_blit_rewrites_dirty_plane() {
         RenderTarget::with_colors(width, height, &[ColorFormat::Rgba32F], false, false).unwrap();
     let mut src =
         RenderTarget::with_colors(width, height, &[ColorFormat::Rgba32F], false, false).unwrap();
-    if let Some(ColorPlane::Rgba32F(buf)) = src.colors[0].as_mut() {
+    if let Some(buf) = src.colors[0].as_mut().and_then(ColorPlane::as_f32_mut) {
         buf.fill(1.0);
     }
     target.clear_color_attachment(0, [0.0; 4], [true; 4], None);
@@ -1218,7 +1218,7 @@ fn blit_rgba32f_to_rgba32f_1to1_preserves_bits() {
     let mut expected =
         RenderTarget::with_colors(7, 5, &[ColorFormat::Rgba32F], false, false).unwrap();
     for target in [&mut actual, &mut expected] {
-        if let Some(ColorPlane::Rgba32F(buf)) = target.colors[0].as_mut() {
+        if let Some(buf) = target.colors[0].as_mut().and_then(ColorPlane::as_f32_mut) {
             buf.fill(-9.0);
         }
     }

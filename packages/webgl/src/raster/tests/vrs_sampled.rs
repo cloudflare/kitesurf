@@ -352,7 +352,7 @@ pub(super) fn write_pixel_color_rgba32f_and_blended_rgba8_match_slow() {
                 slow.colors[att].as_ref().unwrap(),
             ) {
                 (ColorPlane::Rgba32F(a), ColorPlane::Rgba32F(b)) => {
-                    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                    for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
                         assert_eq!(x.to_bits(), y.to_bits(), "force={force} att={att} lane {i}");
                     }
                 }

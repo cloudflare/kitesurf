@@ -325,12 +325,12 @@ pub(super) fn direct_upload(
                 .collect(),
         ),
         // `Float` storage is a raw bit copy of each 32-bit component, so no decode is needed.
-        _ => TexelData::F32(
+        _ => TexelData::F32(Rc::new(
             bytes
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect(),
-        ),
+        )),
     })
 }
 
@@ -899,7 +899,7 @@ pub(super) fn write_texel(data: &mut TexelData, index: usize, rgba: [f32; 4]) {
             }
         }
         TexelData::F32(d) => {
-            if let Some(s) = d.get_mut(base..base + 4) {
+            if let Some(s) = Rc::make_mut(d).get_mut(base..base + 4) {
                 for (slot, v) in s.iter_mut().zip(rgba) {
                     *slot = v;
                 }
