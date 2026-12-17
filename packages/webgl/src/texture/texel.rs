@@ -109,6 +109,10 @@ pub(super) fn type_layout(comps: usize, ty: TexDataType) -> (usize, usize, bool)
         TexDataType::UnsignedShort565
         | TexDataType::UnsignedShort4444
         | TexDataType::UnsignedShort5551 => (1, 2, true),
+        TexDataType::UnsignedInt2101010Rev
+        | TexDataType::UnsignedInt10F11F11FRev
+        | TexDataType::UnsignedInt5999Rev => (1, 4, true),
+        TexDataType::Float32UnsignedInt248Rev => (1, 8, true),
     }
 }
 
@@ -139,6 +143,83 @@ pub(super) fn packed_rgba(ty: TexDataType, v: u16) -> [f32; 4] {
             let a = v & 0x1;
             [r as f32 / 31.0, g as f32 / 31.0, b as f32 / 31.0, a as f32]
         }
+    }
+}
+
+/// Decodes an unsigned 11-bit float: 5 exponent bits (bias 15) and 6 mantissa bits.
+fn decode_float11(bits: u32) -> f32 {
+    let e = (bits >> 6) & 0x1f;
+    let m = bits & 0x3f;
+    if e == 0 {
+        return m as f32 * f32::from_bits((127 - 20) << 23);
+    }
+    if e == 31 {
+        return if m == 0 { f32::INFINITY } else { f32::NAN };
+    }
+    f32::from_bits(((e + 112) << 23) | (m << 17))
+}
+
+/// Decodes an unsigned 10-bit float: 5 exponent bits (bias 15) and 5 mantissa bits.
+fn decode_float10(bits: u32) -> f32 {
+    let e = (bits >> 5) & 0x1f;
+    let m = bits & 0x1f;
+    if e == 0 {
+        return m as f32 * f32::from_bits((127 - 19) << 23);
+    }
+    if e == 31 {
+        return if m == 0 { f32::INFINITY } else { f32::NAN };
+    }
+    f32::from_bits(((e + 112) << 23) | (m << 18))
+}
+
+/// Reads one packed client texel of any width, zero-padding missing bytes.
+pub(super) fn read_packed_rgba(
+    ty: TexDataType,
+    bytes: &[u8],
+    offset: usize,
+    integer: bool,
+) -> [f32; 4] {
+    match ty {
+        TexDataType::UnsignedInt2101010Rev => {
+            let v = read_u32(bytes, offset);
+            let r = v & 0x3ff;
+            let g = (v >> 10) & 0x3ff;
+            let b = (v >> 20) & 0x3ff;
+            let a = (v >> 30) & 0x3;
+            if integer {
+                [r as f32, g as f32, b as f32, a as f32]
+            } else {
+                [
+                    r as f32 / 1023.0,
+                    g as f32 / 1023.0,
+                    b as f32 / 1023.0,
+                    a as f32 / 3.0,
+                ]
+            }
+        }
+        TexDataType::UnsignedInt10F11F11FRev => {
+            let v = read_u32(bytes, offset);
+            [
+                decode_float11(v & 0x7ff),
+                decode_float11((v >> 11) & 0x7ff),
+                decode_float10((v >> 22) & 0x3ff),
+                1.0,
+            ]
+        }
+        TexDataType::UnsignedInt5999Rev => {
+            let v = read_u32(bytes, offset);
+            let r = (v & 0x1ff) as f32;
+            let g = ((v >> 9) & 0x1ff) as f32;
+            let b = ((v >> 18) & 0x1ff) as f32;
+            let exp = (v >> 27) & 0x1f;
+            let scale = f32::from_bits((exp + 103) << 23);
+            [r * scale, g * scale, b * scale, 1.0]
+        }
+        TexDataType::Float32UnsignedInt248Rev => {
+            let d = f32::from_bits(read_u32(bytes, offset));
+            [d, d, d, 1.0]
+        }
+        _ => packed_rgba(ty, read_u16(bytes, offset)),
     }
 }
 
@@ -273,7 +354,14 @@ pub(super) fn decode_stores_f32(internal: TexFormat, integer_src: bool, ty: TexD
     internal.is_float()
         || internal.is_integer()
         || integer_src
-        || matches!(ty, TexDataType::Float | TexDataType::HalfFloat)
+        || matches!(
+            ty,
+            TexDataType::Float
+                | TexDataType::HalfFloat
+                | TexDataType::UnsignedInt10F11F11FRev
+                | TexDataType::UnsignedInt5999Rev
+                | TexDataType::Float32UnsignedInt248Rev
+        )
 }
 
 /// Client bytes that already are the stored RGBA texels, with no unpack transform applied.
@@ -361,7 +449,7 @@ pub(super) fn decode_src_texels(
     let texel_bytes = if packed_depth {
         4
     } else if packed {
-        2
+        comp_bytes
     } else {
         comps * comp_bytes
     };
@@ -411,6 +499,7 @@ pub(super) fn decode_src_texels(
     if !float_out
         && !integer
         && !depth_src
+        && matches!(internal, TexFormat::Rgba8 | TexFormat::Srgb8Alpha8)
         && src == SrcFormat::Rgba
         && ty == TexDataType::UnsignedByte
         && !unpack.premultiply_alpha
@@ -474,7 +563,7 @@ pub(super) fn decode_src_texels(
                     let d = (v >> 8) as f32 * (1.0 / 16_777_215.0);
                     src.expand([d, 0.0, 0.0, 1.0])
                 } else if packed {
-                    packed_rgba(ty, read_u16(bytes.unwrap_or(&[]), offset))
+                    read_packed_rgba(ty, bytes.unwrap_or(&[]), offset, integer)
                 } else {
                     let mut c = [0.0f32; 4];
                     for (i, slot) in c.iter_mut().take(comps).enumerate() {

@@ -128,8 +128,8 @@ impl TexFormat {
     /// Decodes the WebGL 1 & 2 internal/format enums this module understands.
     pub fn from_gl(gl: u32) -> Option<Self> {
         match gl {
-            0x1908 => Some(Self::Rgba8),
-            0x1907 => Some(Self::Rgb8),
+            0x1908 | 0x8058 | 0x8056 | 0x8057 => Some(Self::Rgba8),
+            0x1907 | 0x8051 | 0x8D62 => Some(Self::Rgb8),
             0x1906 => Some(Self::Alpha8),
             0x1909 => Some(Self::Luminance8),
             0x190A => Some(Self::LuminanceAlpha8),
@@ -138,9 +138,12 @@ impl TexFormat {
             // 16-bit float and half-float internal formats share F32-backed storage.
             0x881A | 0x881B | 0x822D | 0x822F => Some(Self::Rgba16F),
             0x8814 | 0x8815 | 0x822E | 0x8230 => Some(Self::Rgba32F),
-            0x8C41 => Some(Self::Srgb8),
-            0x8C43 => Some(Self::Srgb8Alpha8),
-            0x88F0 | 0x84F9 => Some(Self::Depth24Stencil8),
+            // Signed-normalized and packed HDR formats keep signed/wide values in F32.
+            0x8F94..=0x8F97 => Some(Self::Rgba32F),
+            0x8059 | 0x8C3A | 0x8C3D => Some(Self::Rgba32F),
+            0x8C40 | 0x8C41 => Some(Self::Srgb8),
+            0x8C42 | 0x8C43 => Some(Self::Srgb8Alpha8),
+            0x88F0 | 0x84F9 | 0x8CAD => Some(Self::Depth24Stencil8),
             // Every other depth format this renderer supports samples as 32-bit float.
             0x1902 | 0x81A5 | 0x81A6 | 0x8CAC => Some(Self::Depth32F),
             // GLES 3.0 sized integer internal formats.
@@ -156,12 +159,13 @@ impl TexFormat {
             0x823A => Some(Self::Rg16Ui),
             0x823B => Some(Self::Rg32I),
             0x823C => Some(Self::Rg32Ui),
-            0x8D8E => Some(Self::Rgba8I),
-            0x8D7C => Some(Self::Rgba8Ui),
-            0x8D88 => Some(Self::Rgba16I),
-            0x8D76 => Some(Self::Rgba16Ui),
-            0x8D82 => Some(Self::Rgba32I),
-            0x8D70 => Some(Self::Rgba32Ui),
+            0x8D8F | 0x8D8E => Some(Self::Rgba8I),
+            0x8D7D | 0x8D7C => Some(Self::Rgba8Ui),
+            0x8D89 | 0x8D88 => Some(Self::Rgba16I),
+            0x8D77 | 0x8D76 => Some(Self::Rgba16Ui),
+            0x906F => Some(Self::Rgba16Ui),
+            0x8D83 | 0x8D82 => Some(Self::Rgba32I),
+            0x8D71 | 0x8D70 => Some(Self::Rgba32Ui),
             _ => None,
         }
     }
@@ -261,6 +265,10 @@ pub enum TexDataType {
     UnsignedShort565,
     UnsignedShort4444,
     UnsignedShort5551,
+    UnsignedInt2101010Rev,
+    UnsignedInt10F11F11FRev,
+    UnsignedInt5999Rev,
+    Float32UnsignedInt248Rev,
 }
 
 impl TexDataType {
@@ -279,6 +287,10 @@ impl TexDataType {
             0x8363 => Some(Self::UnsignedShort565),
             0x8033 => Some(Self::UnsignedShort4444),
             0x8034 => Some(Self::UnsignedShort5551),
+            0x8368 => Some(Self::UnsignedInt2101010Rev),
+            0x8C3B => Some(Self::UnsignedInt10F11F11FRev),
+            0x8C3E => Some(Self::UnsignedInt5999Rev),
+            0x8DAD => Some(Self::Float32UnsignedInt248Rev),
             _ => None,
         }
     }

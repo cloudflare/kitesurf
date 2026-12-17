@@ -16,6 +16,7 @@ mod program_slab;
 mod programs;
 mod source_pack;
 mod state;
+mod tex_rgba8;
 mod textures;
 mod types;
 mod vertex;

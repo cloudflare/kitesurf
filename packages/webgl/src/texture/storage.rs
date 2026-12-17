@@ -228,7 +228,14 @@ impl Texture {
         }
         let is_float = format.is_float()
             || format.is_integer()
-            || matches!(ty, TexDataType::Float | TexDataType::HalfFloat);
+            || matches!(
+                ty,
+                TexDataType::Float
+                    | TexDataType::HalfFloat
+                    | TexDataType::UnsignedInt10F11F11FRev
+                    | TexDataType::UnsignedInt5999Rev
+                    | TexDataType::Float32UnsignedInt248Rev
+            );
         let data = pack_decoded(
             decode_texels(width, height, format, ty, bytes, unpack),
             format,
@@ -1474,7 +1481,14 @@ impl Texture {
     ) -> Result<(), u32> {
         self.is_float = internal.is_float()
             || internal.is_integer()
-            || matches!(ty, TexDataType::Float | TexDataType::HalfFloat);
+            || matches!(
+                ty,
+                TexDataType::Float
+                    | TexDataType::HalfFloat
+                    | TexDataType::UnsignedInt10F11F11FRev
+                    | TexDataType::UnsignedInt5999Rev
+                    | TexDataType::Float32UnsignedInt248Rev
+            );
         self.ensure_faces();
         let Some(levels) = self.faces.get_mut(face) else {
             return Err(GL_INVALID_VALUE);
