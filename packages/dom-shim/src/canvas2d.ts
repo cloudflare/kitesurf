@@ -3715,6 +3715,38 @@ function resizeBitmapPixels(
   return out;
 }
 
+function flipBitmapRows(data: Uint8ClampedArray, width: number, height: number): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(data.length);
+  const rowBytes = width * 4;
+  for (let row = 0; row < height; row++) {
+    const src = (height - 1 - row) * rowBytes;
+    out.set(data.subarray(src, src + rowBytes), row * rowBytes);
+  }
+  return out;
+}
+
+function premultiplyBitmapPixels(data: Uint8ClampedArray): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(data.length);
+  for (let i = 0; i < data.length; i += 4) {
+    const a = data[i + 3];
+    out[i] = ((data[i] * a + 127) / 255) | 0;
+    out[i + 1] = ((data[i + 1] * a + 127) / 255) | 0;
+    out[i + 2] = ((data[i + 2] * a + 127) / 255) | 0;
+    out[i + 3] = a;
+  }
+  return out;
+}
+
+function readBitmapOption(options: Record<string, unknown>, key: string, allowed: readonly string[]): string | undefined {
+  const value = Reflect.get(options, key);
+  if (value === undefined) return undefined;
+  const text = String(value);
+  if (!allowed.includes(text)) {
+    throw new TypeError(`createImageBitmap: invalid ${key} '${text}'`);
+  }
+  return text;
+}
+
 export async function createImageBitmap(
   source: unknown,
   ...args: unknown[]
@@ -3733,6 +3765,15 @@ export async function createImageBitmap(
     if (args.length >= 5) options = args[4];
   } else if (args.length !== 0) {
     throw new TypeError("createImageBitmap: invalid arguments");
+  }
+
+  let imageOrientation: string | undefined;
+  let premultiplyAlpha: string | undefined;
+  if (isRecord(options)) {
+    imageOrientation = readBitmapOption(options, "imageOrientation", ["from-image", "none", "flipY"]);
+    premultiplyAlpha = readBitmapOption(options, "premultiplyAlpha", ["default", "none", "premultiply"]);
+    readBitmapOption(options, "colorSpaceConversion", ["default", "none"]);
+    readBitmapOption(options, "resizeQuality", ["pixelated", "low", "medium", "high"]);
   }
 
   const originClean = sourceOriginClean(source);
@@ -3778,6 +3819,13 @@ export async function createImageBitmap(
     data = resizeBitmapPixels(data, width, height, outWidth, outHeight);
     width = outWidth;
     height = outHeight;
+  }
+
+  if (imageOrientation === "flipY") {
+    data = flipBitmapRows(data, width, height);
+  }
+  if (premultiplyAlpha === "premultiply") {
+    data = premultiplyBitmapPixels(data);
   }
 
   return new ImageBitmapImpl(IMAGE_BITMAP_TOKEN, width, height, data, originClean);
