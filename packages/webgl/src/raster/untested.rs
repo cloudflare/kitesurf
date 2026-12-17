@@ -797,9 +797,9 @@ impl<'a> Raster<'a> {
     }
 
     /// Covered affine fast path for `tile_tri_opaque_untested`: the caller proved every
-    /// sample in the clipped box passes every fill rule and `inv_w` is constant, so the
-    /// varying value is a plane in the quad sample coordinates. Each strip adds one
-    /// per-varying row term and one precomputed column term.
+    /// sample in the clipped box passes every fill rule and `inv_w` is constant, so each
+    /// edge weight is linear in the quad sample coordinates. Row-only weights hoist one
+    /// per-varying row term; the remaining weights step per quad in the generic order.
     #[inline(never)]
     pub(super) fn tile_tri_opaque_untested_covered_affine(
         &mut self,
@@ -817,13 +817,17 @@ impl<'a> Raster<'a> {
         let Some(src) = vary.get(base..base + 3 * stride) else {
             return;
         };
-        // This path fills whole strips from slot 0, so any queued batch lands first.
-        if self.pending_len() > 0 || self.batch.multi_tri {
+        // Quads from the previous triangle stay queued while the facing matches, so a
+        // tile's overlapping sprites share full 16-lane batches instead of partial flushes.
+        if self.pending_len() > 0 && tri.front_facing != self.batch.front {
             self.flush();
         }
-        self.batch.front = tri.front_facing;
-        self.batch.cov = 0;
-        self.batch.early_ok = 0;
+        if self.batch.quads == 0 {
+            self.batch.front = tri.front_facing;
+            self.batch.cov = 0;
+            self.batch.early_ok = 0;
+        }
+        let is_rect = tri.is_rect();
         let need_inv_w = self.need_inv_w;
         let zero = self.zless.zero;
         let edges = tri.edges();
@@ -857,17 +861,14 @@ impl<'a> Raster<'a> {
         let height = ctx.height;
         let simple = stride == 0 && !needs_z;
         let inv_inv_w_lane = Lane4::splat_f32(1.0 / tri.inv_w[0]);
-        let pw_scale = if !need_inv_w {
-            0.0
-        } else if skip_w_scale {
-            1.0
-        } else {
-            1.0 / tri.inv_w[0]
-        };
-        // e0 depends only on x and e2 only on y when those edge terms vanish; then the
-        // generic two-step varying form collapses to one row term and one column term.
+        #[cfg(test)]
         let exact_axis = !simple && edges[0].b == 0.0 && edges[2].a == 0.0;
-        if exact_axis {
+        // A horizontal edge 2 leaves `w1` y-only and a horizontal edge 0 leaves `w2`
+        // y-only; that term hoists to one row term per varying in the generic order.
+        let w1_y_only = !simple && edges[2].a == 0.0;
+        let w2_y_only = !simple && !w1_y_only && edges[0].a == 0.0;
+        let row_hoist = w1_y_only || w2_y_only;
+        if stride != 0 || needs_z {
             let Batch {
                 affine_base,
                 affine_dx,
@@ -877,53 +878,16 @@ impl<'a> Raster<'a> {
             for (i, v) in src.chunks_exact(3).take(stride).enumerate() {
                 let [a, d1, d2] = v else { continue };
                 affine_base[i] = *a;
-                affine_dy[i] = *d1;
-                affine_dx[i] = *d2;
+                affine_dx[i] = *d1;
+                affine_dy[i] = *d2;
             }
-        } else if stride != 0 {
-            let scale = tri.inv_area * pw_scale;
-            let Batch {
-                affine_base,
-                affine_dx,
-                affine_dy,
-                ..
-            } = &mut *self.batch;
-            for (i, v) in src.chunks_exact(3).take(stride).enumerate() {
-                let [a, d1, d2] = v else { continue };
-                let s1 = *d1 * scale;
-                let s2 = *d2 * scale;
-                affine_dx[i] = s1 * edges[2].a + s2 * edges[0].a;
-                affine_dy[i] = s1 * edges[2].b + s2 * edges[0].b;
-                affine_base[i] = *a + s1 * edges[2].c + s2 * edges[0].c;
-            }
-        }
-        if exact_axis || stride != 0 {
             let n_cols = (((x1 - x_start) + 1) / 2).clamp(0, AFFINE_COLS as i32) as usize;
-            if exact_axis {
-                let ys_first = quad_ys(y0 & !1, &self.zless);
-                let ey0_lane = self.zless.eb[0].mul(ys_first).add(self.zless.ec[0]);
-                let ea0 = self.zless.ea[0];
-                let inv_area = self.zless.inv_area;
-                for k in 0..n_cols {
-                    let qx = x_start + 2 * k as i32;
-                    let xs = quad_xs(qx, &self.zless);
-                    let e0 = xs.mul(ea0).add(ey0_lane);
-                    let w2 = e0.mul(inv_area);
-                    let pw2 = if !need_inv_w {
-                        zero
-                    } else if skip_w_scale {
-                        w2
-                    } else {
-                        w2.mul(inv_inv_w_lane)
-                    };
-                    self.batch.affine_col_w2[k] = w2;
-                    self.batch.affine_col_pw2[k] = pw2;
-                }
-            } else {
-                for k in 0..n_cols {
-                    let qx = x_start + 2 * k as i32;
-                    self.batch.affine_col_pw2[k] = quad_xs(qx, &self.zless);
-                }
+            let ea0 = self.zless.ea[0];
+            let ea2 = self.zless.ea[2];
+            for k in 0..n_cols {
+                let xs = quad_xs(x_start + 2 * k as i32, &self.zless);
+                self.batch.affine_col_w2[k] = xs.mul(ea0);
+                self.batch.affine_col_pw2[k] = xs.mul(ea2);
             }
         }
         let mut qy = y0 & !1;
@@ -937,11 +901,10 @@ impl<'a> Raster<'a> {
             } else {
                 zero
             };
-            let mut exact_z_row = zero;
-            if row_interior {
-                if exact_axis {
+            if row_interior && stride != 0 && row_hoist {
+                let inv_area = self.zless.inv_area;
+                if w1_y_only {
                     let e2 = self.zless.ey[2].add(zero);
-                    let inv_area = self.zless.inv_area;
                     let w1 = e2.mul(inv_area);
                     let pw1 = if !need_inv_w {
                         zero
@@ -950,37 +913,33 @@ impl<'a> Raster<'a> {
                     } else {
                         w1.mul(inv_inv_w_lane)
                     };
-                    let zc = self.zless.zc;
-                    if needs_z {
-                        exact_z_row = zc[0].add(w1.mul(zc[1]));
-                    }
-                    if stride != 0 {
-                        let Batch {
-                            affine_row,
-                            affine_base,
-                            affine_dy,
-                            ..
-                        } = &mut *self.batch;
-                        for i in 0..stride {
-                            affine_row[i] = Lane4::splat_f32(affine_base[i])
-                                .add(Lane4::splat_f32(affine_dy[i]).mul(pw1));
-                        }
-                    }
-                } else if stride != 0 {
-                    let y_top = qy as f32 + 0.5;
-                    let y_bot = qy as f32 + 1.5;
                     let Batch {
                         affine_row,
                         affine_base,
+                        affine_dx,
+                        ..
+                    } = &mut *self.batch;
+                    for i in 0..stride {
+                        affine_row[i] = Lane4::splat_f32(affine_base[i])
+                            .add(Lane4::splat_f32(affine_dx[i]).mul(pw1));
+                    }
+                } else {
+                    let e0 = self.zless.ey[0].add(zero);
+                    let w2 = e0.mul(inv_area);
+                    let pw2 = if !need_inv_w {
+                        zero
+                    } else if skip_w_scale {
+                        w2
+                    } else {
+                        w2.mul(inv_inv_w_lane)
+                    };
+                    let Batch {
+                        affine_row,
                         affine_dy,
                         ..
                     } = &mut *self.batch;
                     for i in 0..stride {
-                        let base = affine_base[i];
-                        let dy = affine_dy[i];
-                        let top = base + dy * y_top;
-                        let bot = base + dy * y_bot;
-                        affine_row[i] = Lane4::from_f32s(top, top, bot, bot);
+                        affine_row[i] = Lane4::splat_f32(affine_dy[i]).mul(pw2);
                     }
                 }
             }
@@ -993,89 +952,134 @@ impl<'a> Raster<'a> {
                     }
                     qx += 2;
                 }
-                while qx + 6 < x_int1 {
-                    if self.batch.quads > 0 {
+                while qx < x_int1 {
+                    let remaining = (((x_int1 - qx) + 1) / 2) as usize;
+                    // Non-rect triangles keep whole four-quad strips and leave partial edge
+                    // rows to the generic covered walk.
+                    if !is_rect && (self.batch.quads > 0 || remaining < QUADS_PER_BATCH) {
+                        if remaining < QUADS_PER_BATCH {
+                            break;
+                        }
                         self.flush();
                     }
+                    let slot_base = self.batch.quads;
+                    let room = QUADS_PER_BATCH - slot_base;
+                    let n = room.min(remaining);
                     {
                         let col0 = ((qx - x_start) >> 1) as usize;
                         let mut xs_arr = [zero; QUADS_PER_BATCH];
                         if need_xy_builtin {
-                            for (ql, xs) in xs_arr.iter_mut().enumerate() {
-                                *xs = quad_xs(qx + (ql as i32) * 2, &self.zless);
+                            for j in 0..n {
+                                let slot = (slot_base + j) & QUAD_MASK;
+                                xs_arr[slot] = quad_xs(qx + (j as i32) * 2, &self.zless);
                             }
                         }
-                        let inv_w_lane = self.zless.inv_w;
-                        let zc2 = self.zless.zc[2];
-                        let bias = self.zless.bias;
-                        {
-                            let Batch {
-                                qx: bqx,
-                                qy: bqy,
-                                depth,
-                                inv_w,
-                                frag_x,
-                                frag_y: bfy,
-                                affine_col_w2,
-                                affine_col_pw2,
-                                affine_row,
-                                affine_dx,
-                                fs_in,
-                                ..
-                            } = &mut *self.batch;
-                            for ql in 0..QUADS_PER_BATCH {
-                                let slot_qx = qx + (ql as i32) * 2;
-                                bqx[ql] = slot_qx;
-                                bqy[ql] = qy;
+                        let zless = &self.zless;
+                        let Batch {
+                            qx: bqx,
+                            qy: bqy,
+                            depth,
+                            inv_w,
+                            frag_x,
+                            frag_y: bfy,
+                            affine_col_w2,
+                            affine_col_pw2,
+                            affine_base,
+                            affine_dx,
+                            affine_dy,
+                            affine_row,
+                            fs_in,
+                            ..
+                        } = &mut *self.batch;
+                        for j in 0..n {
+                            let slot = (slot_base + j) & QUAD_MASK;
+                            let slot_qx = qx + (j as i32) * 2;
+                            bqx[slot] = slot_qx;
+                            bqy[slot] = qy;
+                            let (pw1, pw2) = if !simple {
+                                let col = col0 + j;
+                                let e0 = affine_col_w2[col].add(zless.ey[0]);
+                                let e2 = affine_col_pw2[col].add(zless.ey[2]);
+                                let inv_area = zless.inv_area;
+                                let w1 = e2.mul(inv_area);
+                                let w2 = e0.mul(inv_area);
                                 if needs_z {
-                                    let z = exact_z_row.add(affine_col_w2[col0 + ql].mul(zc2));
-                                    depth[ql] = if bias != 0.0 {
+                                    let z = zless.zc[0]
+                                        .add(w1.mul(zless.zc[1]))
+                                        .add(w2.mul(zless.zc[2]));
+                                    let bias = zless.bias;
+                                    depth[slot] = if bias != 0.0 {
                                         z.add(Lane4::splat_f32(bias))
                                     } else {
                                         z
                                     };
                                 } else {
-                                    depth[ql] = zero;
+                                    depth[slot] = zero;
                                 }
-                                if need_w_builtin {
-                                    inv_w[ql] = inv_w_lane;
-                                }
-                                if need_xy_builtin {
-                                    frag_x[ql] = xs_arr[ql];
-                                    bfy[ql] = frag_y;
-                                }
+                                let pw1 = if !need_inv_w {
+                                    zero
+                                } else if skip_w_scale {
+                                    w1
+                                } else {
+                                    w1.mul(inv_inv_w_lane)
+                                };
+                                let pw2 = if !need_inv_w {
+                                    zero
+                                } else if skip_w_scale {
+                                    w2
+                                } else {
+                                    w2.mul(inv_inv_w_lane)
+                                };
+                                (pw1, pw2)
+                            } else {
+                                depth[slot] = zero;
+                                (zero, zero)
+                            };
+                            if need_w_builtin {
+                                inv_w[slot] = zless.inv_w;
+                            }
+                            if need_xy_builtin {
+                                frag_x[slot] = xs_arr[slot];
+                                bfy[slot] = frag_y;
                             }
                             if stride != 0 {
                                 for i in 0..stride {
-                                    let d = Lane4::splat_f32(affine_dx[i]);
-                                    let row = affine_row[i];
                                     let Some(out) = fs_in.get_mut(i) else {
                                         continue;
                                     };
-                                    for ql in 0..QUADS_PER_BATCH {
-                                        out.0[ql] = row.add(d.mul(affine_col_pw2[col0 + ql]));
-                                    }
+                                    let t1 = if w1_y_only {
+                                        affine_row[i]
+                                    } else {
+                                        Lane4::splat_f32(affine_base[i])
+                                            .add(Lane4::splat_f32(affine_dx[i]).mul(pw1))
+                                    };
+                                    let t2 = if w2_y_only {
+                                        affine_row[i]
+                                    } else {
+                                        Lane4::splat_f32(affine_dy[i]).mul(pw2)
+                                    };
+                                    out.0[slot] = t1.add(t2);
                                 }
                             }
                         }
                         #[cfg(test)]
                         if !exact_axis {
-                            self.direct_affine_quads += QUADS_PER_BATCH;
+                            self.direct_affine_quads += n;
                         }
                     }
-                    self.batch.cov = 0xFFFF;
-                    self.batch.early_ok = 0xFFFF;
+                    let shift = slot_base * 4;
+                    let bits = ((1u32 << (n * 4)) - 1) << shift;
+                    self.batch.cov |= bits;
+                    self.batch.early_ok |= bits;
                     self.batch.rows |= quad_row_mask(qy, tile.y, 0xF);
-                    self.batch.quads = QUADS_PER_BATCH;
-                    self.flush();
-                    qx += 2 * QUADS_PER_BATCH as i32;
+                    self.batch.quads = slot_base + n;
+                    if self.batch.quads == QUADS_PER_BATCH {
+                        self.flush();
+                    }
+                    qx += 2 * n as i32;
                 }
                 while qx < x1 {
-                    let cov = if qx >= x_int0 && qx < x_int1 {
-                        0xF
-                    } else {
-                        quad_cov_bounds(qx, qy, x0, y0, x1, y1)
-                    };
+                    let cov = quad_cov_bounds(qx, qy, x0, y0, x1, y1);
                     if cov != 0 {
                         self.covered_exact_quad(tri, qx, qy, cov, src);
                     }
@@ -1091,9 +1095,6 @@ impl<'a> Raster<'a> {
                 }
             }
             qy += 2;
-        }
-        if self.batch.quads > 0 {
-            self.flush();
         }
     }
 

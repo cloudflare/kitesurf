@@ -46,11 +46,15 @@ pub(super) fn can_collapse_rect(ctx: &DrawCtx<'_>) -> bool {
         return false;
     }
     // Coarse VRS (mipmapped textures or explicit derivatives) relies on 4x4 super-quad
-    // lane spacing in `vrs_walk`; skip rect collapse so those draws keep VRS 2x2.
-    if ctx.vrs_2x2
+    // lane spacing in `vrs_walk`; skip rect collapse only when that packing actually runs.
+    // A `gl_FragCoord` read already disables VRS in `run.rs`, so `fwidth` plus
+    // `gl_FragCoord` keeps the fine rect path.
+    let vrs_coarse = ctx.vrs_2x2
         && ctx.color_is_rgba8
-        && (ctx.samplers.any_mip_or_dual_filter() || ctx.program.fs.uses_explicit_derivatives())
-    {
+        && ctx.fast_color.is_none()
+        && (ctx.builtin_mask & FRAG_COORD_MASK) == 0
+        && (ctx.samplers.any_mip_or_dual_filter() || ctx.program.fs.uses_explicit_derivatives());
+    if vrs_coarse {
         return false;
     }
     if ctx.color_is_rgba8 {
@@ -373,7 +377,65 @@ pub(super) fn try_collapse_rect_pair(
 mod tests {
     use super::*;
     use crate::shader::compile_and_link;
-    use crate::shader::ir::{GlApi, NullSampler};
+    use crate::shader::ir::{GlApi, NullSampler, TextureSampler};
+    use crate::texture::{
+        BoundSamplers, FilterMode, MipFilterMode, SamplerState, TexDataType, TexFormat, Texture,
+        TextureTarget, UnpackParams, WrapMode,
+    };
+
+    const SPRITE_VS: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec2 a_uv;
+attribute vec4 a_color;
+varying vec2 v_uv;
+varying vec4 v_color;
+void main() {
+    v_uv = a_uv;
+    v_color = a_color;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"#;
+
+    const SPRITE_FS: &str = r#"
+precision highp float;
+varying vec2 v_uv;
+varying vec4 v_color;
+uniform sampler2D u_sprite;
+void main() {
+    vec2 p = v_uv * 2.0 - 1.0;
+    float r = length(p);
+    float edge = max(fwidth(r), 0.001);
+    float alpha = clamp((1.0 - r) / edge, 0.0, 1.0);
+    vec4 tex = texture2D(u_sprite, v_uv);
+    float glow = 0.8 + 0.2 * sin(gl_FragCoord.x * 0.05 + gl_FragCoord.y * 0.04);
+    vec3 col = v_color.rgb * tex.rgb * glow;
+    gl_FragColor = vec4(col, v_color.a) * alpha;
+}
+"#;
+
+    const SPRITE_FS_NO_COORD: &str = r#"
+precision highp float;
+varying vec2 v_uv;
+varying vec4 v_color;
+uniform sampler2D u_sprite;
+void main() {
+    vec2 p = v_uv * 2.0 - 1.0;
+    float r = length(p);
+    float edge = max(fwidth(r), 0.001);
+    float alpha = clamp((1.0 - r) / edge, 0.0, 1.0);
+    vec4 tex = texture2D(u_sprite, v_uv);
+    gl_FragColor = vec4(v_color.rgb * tex.rgb, v_color.a) * alpha;
+}
+"#;
+
+    const MIP_FS: &str = r#"
+precision highp float;
+varying vec2 v_uv;
+varying vec4 v_color;
+uniform sampler2D u_sprite;
+void main() { gl_FragColor = texture2D(u_sprite, v_uv) * v_color; }
+"#;
 
     const VS_VARY: &str = r#"
 precision highp float;
@@ -478,6 +540,126 @@ void main() {
             corner(x1, y1, c[2]),
             corner(x0, y1, c[3]),
         ]
+    }
+
+    fn vertex_slots(x: f32, y: f32, slots: &[f32]) -> ClipVertex {
+        let mut v = ClipVertex {
+            clip: [x, y, 0.0, 1.0],
+            point_size: 1.0,
+            varyings: [0.0; MAX_VARYING_SLOTS],
+        };
+        v.varyings[..slots.len()].copy_from_slice(slots);
+        v
+    }
+
+    /// Sprite-batch corner order (bottom-left, bottom-right, top-right, ...), with `uv`
+    /// spanning the screen rect and `color` constant across the quad.
+    fn sprite_quad(w: u32, h: u32, rect: [f32; 4], color: [f32; 4]) -> [ClipVertex; 6] {
+        let [x0, y0, x1, y1] = rect;
+        let corner = |sx: f32, sy: f32| {
+            let u = (sx - x0) / (x1 - x0);
+            let v = (sy - y0) / (y1 - y0);
+            vertex_slots(
+                clip_x(sx, w),
+                clip_y(sy, h),
+                &[u, v, color[0], color[1], color[2], color[3]],
+            )
+        };
+        [
+            corner(x0, y1),
+            corner(x1, y1),
+            corner(x1, y0),
+            corner(x0, y1),
+            corner(x1, y0),
+            corner(x0, y0),
+        ]
+    }
+
+    fn sprite_texture(mips: bool) -> Texture {
+        let mut bytes = Vec::with_capacity(32 * 32 * 4);
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                bytes.extend_from_slice(&[
+                    (x * 7 + y * 3) as u8,
+                    (y * 5 + x) as u8,
+                    ((x + y) * 4) as u8,
+                    255,
+                ]);
+            }
+        }
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        tex.upload_2d(
+            0,
+            0,
+            32,
+            32,
+            TexFormat::Rgba8,
+            TexDataType::UnsignedByte,
+            Some(&bytes),
+            UnpackParams::default(),
+        )
+        .expect("texture upload");
+        if mips {
+            tex.generate_mipmaps();
+        }
+        tex
+    }
+
+    fn linear_sampler(mips: bool) -> SamplerState {
+        SamplerState {
+            min_filter: FilterMode::Linear,
+            mip_filter: if mips {
+                MipFilterMode::Linear
+            } else {
+                MipFilterMode::None
+            },
+            mag_filter: FilterMode::Linear,
+            wrap_s: WrapMode::ClampToEdge,
+            wrap_t: WrapMode::ClampToEdge,
+            ..SamplerState::default()
+        }
+    }
+
+    fn premult_blend_state(mut st: DrawState) -> DrawState {
+        st.blend = BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::One,
+            dst_rgb: BlendFactor::OneMinusSrcAlpha,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::OneMinusSrcAlpha,
+            ..BlendState::default()
+        };
+        st
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_textured(
+        verts: &[ClipVertex],
+        prog: &CompiledProgram,
+        st: &DrawState,
+        samplers: &dyn TextureSampler,
+        w: u32,
+        h: u32,
+        vrs: bool,
+    ) -> (RenderTarget, Rasterizer) {
+        let mut t = RenderTarget::new(w, h, false, false).expect("target");
+        t.clear_color([0.05, 0.06, 0.1, 1.0], [true; 4], None);
+        let mut r = Rasterizer::new();
+        r.set_vrs_2x2(vrs);
+        r.set_force_vm(true);
+        r.set_front_to_back_sort(false);
+        let mut vm = ShaderVm::new();
+        r.draw_primitives(
+            PrimitiveMode::Triangles,
+            verts,
+            prog,
+            &[],
+            samplers,
+            st,
+            &mut t,
+            &mut vm,
+        );
+        (t, r)
     }
 
     fn bin_entries(r: &Rasterizer) -> usize {
@@ -890,5 +1072,162 @@ void main() {
             }
         }
         assert_eq!(target.primary_rgba8().expect("rgba8"), want.as_slice());
+    }
+
+    #[test]
+    fn sprite_batch_like_fwidth_fragcoord_quads_collapse_to_rects() {
+        let prog = compile_and_link(SPRITE_VS, SPRITE_FS, GlApi::WebGl1, &[]).expect("link");
+        assert!(
+            prog.fs.uses_explicit_derivatives(),
+            "fwidth must be detected"
+        );
+        assert_ne!(
+            prog.fs.reflection.builtin_mask & FRAG_COORD_XY_MASK,
+            0,
+            "gl_FragCoord.xy must be tracked"
+        );
+        let tex = sprite_texture(false);
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, linear_sampler(false)));
+        assert!(!bound.any_mip_or_dual_filter());
+        let (w, h) = (64u32, 64u32);
+        let st = premult_blend_state(state(w, h));
+        let verts = sprite_quad(w, h, [18.5, 11.25, 44.75, 33.5], [0.9, 0.55, 0.3, 0.65]);
+        let (fast, raster) = render_textured(&verts, &prog, &st, &bound, w, h, true);
+        assert_eq!(
+            raster.tris.len(),
+            1,
+            "fwidth + gl_FragCoord sprite must collapse to one rect"
+        );
+        assert!(raster.tris[0].is_rect());
+        assert!(
+            raster.direct_affine_quads > 0,
+            "collapsed sprite must take the direct affine strip path"
+        );
+        let (reference, ref_raster) =
+            render_textured(&verts, &prog, &generic_state(st), &bound, w, h, true);
+        assert_eq!(ref_raster.tris.len(), 2, "reference stays two triangles");
+        assert_same(&fast, &reference, "sprite-batch rect vs two triangles");
+        assert!(fast.primary_rgba8().expect("rgba8").iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn fwidth_and_mipmap_without_frag_coord_keep_coarse_vrs() {
+        let (w, h) = (64u32, 64u32);
+        let tex = sprite_texture(false);
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, linear_sampler(false)));
+        let st = premult_blend_state(state(w, h));
+        // A 30x30 quad inside one tile is wide enough for the coarse VRS walk.
+        let verts = sprite_quad(w, h, [1.0, 1.0, 31.0, 31.0], [0.9, 0.55, 0.3, 0.65]);
+
+        // fwidth without gl_FragCoord keeps coarse VRS instead of collapsing.
+        let deriv =
+            compile_and_link(SPRITE_VS, SPRITE_FS_NO_COORD, GlApi::WebGl1, &[]).expect("link");
+        assert!(deriv.fs.uses_explicit_derivatives());
+        assert_eq!(deriv.fs.reflection.builtin_mask & FRAG_COORD_MASK, 0);
+        let (_, deriv_raster) = render_textured(&verts, &deriv, &st, &bound, w, h, true);
+        assert_eq!(
+            deriv_raster.tris.len(),
+            2,
+            "fwidth-only quad must not collapse"
+        );
+        assert!(deriv_raster.tris.iter().all(|t| !t.is_rect()));
+        assert!(
+            deriv_raster.vrs_quads_pushed > 0,
+            "fwidth-only draw must keep coarse VRS 2x2"
+        );
+
+        // A mipmapped sampler without gl_FragCoord also keeps coarse VRS.
+        let mip_tex = sprite_texture(true);
+        let mut mip_bound = BoundSamplers::new();
+        assert!(mip_bound.bind(0, &mip_tex, linear_sampler(true)));
+        assert!(mip_bound.any_mip_or_dual_filter());
+        let mip = compile_and_link(SPRITE_VS, MIP_FS, GlApi::WebGl1, &[]).expect("link");
+        assert_eq!(mip.fs.reflection.builtin_mask & FRAG_COORD_MASK, 0);
+        let (_, mip_raster) = render_textured(&verts, &mip, &state(w, h), &mip_bound, w, h, true);
+        assert_eq!(mip_raster.tris.len(), 2, "mipmapped quad must not collapse");
+        assert!(mip_raster.tris.iter().all(|t| !t.is_rect()));
+        assert!(
+            mip_raster.vrs_quads_pushed > 0,
+            "mipmapped draw must keep coarse VRS 2x2"
+        );
+    }
+
+    #[test]
+    fn overlapping_partial_tile_blended_rects_match_two_triangle_reference() {
+        let prog = program(FS_VARY);
+        let (w, h) = (70u32, 50u32);
+        let st = premult_blend_state(state(w, h));
+        // Coplanar corner colors so each rect pair collapses, with a per-rect gradient.
+        let plane = |c0: [f32; 4], c1: [f32; 4], c2: [f32; 4]| {
+            let mut c3 = [0.0f32; 4];
+            for (i, out) in c3.iter_mut().enumerate() {
+                *out = c0[i] + c2[i] - c1[i];
+            }
+            [c0, c1, c2, c3]
+        };
+        let quads = [
+            (
+                [3.5f32, 4.25, 18.5, 19.5],
+                plane(
+                    [0.9, 0.2, 0.1, 0.6],
+                    [0.8, 0.3, 0.2, 0.55],
+                    [0.7, 0.4, 0.3, 0.5],
+                ),
+            ),
+            (
+                [10.0, 8.0, 26.0, 24.0],
+                plane(
+                    [0.1, 0.8, 0.2, 0.5],
+                    [0.2, 0.7, 0.3, 0.45],
+                    [0.3, 0.6, 0.4, 0.4],
+                ),
+            ),
+            (
+                [15.25, 12.5, 34.75, 28.5],
+                plane(
+                    [0.2, 0.3, 0.9, 0.7],
+                    [0.3, 0.4, 0.8, 0.65],
+                    [0.4, 0.5, 0.7, 0.6],
+                ),
+            ),
+            (
+                [5.0, 18.0, 21.0, 36.0],
+                plane(
+                    [0.8, 0.7, 0.1, 0.4],
+                    [0.7, 0.6, 0.2, 0.35],
+                    [0.6, 0.5, 0.3, 0.3],
+                ),
+            ),
+            (
+                [22.5, 9.75, 41.25, 30.25],
+                plane(
+                    [0.3, 0.9, 0.8, 0.6],
+                    [0.4, 0.8, 0.7, 0.55],
+                    [0.5, 0.7, 0.6, 0.5],
+                ),
+            ),
+        ];
+        let mut verts = Vec::new();
+        for (rect, colors) in quads {
+            verts.extend_from_slice(&rect_quad(w, h, rect, colors));
+        }
+        let (fast, raster) = render_textured(&verts, &prog, &st, &NullSampler, w, h, false);
+        assert_eq!(
+            raster.tris.len(),
+            quads.len(),
+            "every partial quad must collapse to one rect"
+        );
+        assert!(raster.tris.iter().all(|t| t.is_rect()));
+        assert!(raster.direct_affine_quads > 0);
+        let (reference, ref_raster) =
+            render_textured(&verts, &prog, &generic_state(st), &NullSampler, w, h, false);
+        assert_eq!(ref_raster.tris.len(), quads.len() * 2);
+        assert_same(
+            &fast,
+            &reference,
+            "overlapping partial-tile rects vs two triangles",
+        );
     }
 }
