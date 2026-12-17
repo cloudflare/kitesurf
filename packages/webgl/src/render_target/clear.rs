@@ -59,6 +59,17 @@ impl RenderTarget {
             && mask == [true; 4]
             && whole
             && self.clean.color0_all_clean_f32(width, height, bits);
+        if self.color0_f32_defer && attachment == 0 && mask == [true; 4] && whole {
+            if !skip {
+                self.clean.mark_color0_clean_f32(width, height, bits);
+            }
+            self.mark_frame_dirty_xywh(rect.x, rect.y, rect.w, rect.h);
+            return;
+        }
+        // A partial or masked clear leaves the rest of the plane holding the clear value.
+        if attachment == 0 && !(mask == [true; 4] && whole) {
+            self.materialize_color0_f32();
+        }
         {
             let Some(Some(ColorPlane::Rgba32F(buf))) = self.colors.get_mut(attachment) else {
                 return;
@@ -142,6 +153,9 @@ impl RenderTarget {
         let rect = Rect { x, y, w, h };
         let width = self.width;
         let height = self.height;
+        if attachment == 0 {
+            self.materialize_color0_f32();
+        }
         let mut color0_clean = None;
         {
             let Some(Some(plane)) = self.colors.get_mut(attachment) else {
@@ -727,7 +741,7 @@ fn clear_color_rgba32f_masked(
 
 /// Fills one RGBA32F span, using bulk zero stores for an exact +0.0 clear.
 #[inline(always)]
-fn fill_rgba32f_span(span: &mut [f32], rgba: [f32; 4]) {
+pub(super) fn fill_rgba32f_span(span: &mut [f32], rgba: [f32; 4]) {
     if rgba.iter().all(|channel| channel.to_bits() == 0) {
         span.fill(0.0);
         return;
@@ -759,5 +773,153 @@ fn fill_rgba32f_pattern(span: &mut [f32], rgba: [f32; 4]) {
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
         span.as_chunks_mut::<4>().0.fill(rgba);
+    }
+}
+
+#[cfg(test)]
+mod deferred_color0_tests {
+    use super::*;
+    use crate::target::{ColorFormat, ColorPlane, Rect};
+
+    #[test]
+    fn deferred_whole_rgba32f_clear_materializes_exact_bits() {
+        let (w, h) = (7u32, 5u32);
+        let mut target =
+            RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false).unwrap();
+        target.enable_color0_f32_deferral();
+        let clear = [-0.0f32, 0.5, -0.0, 2.0];
+        target.clear_color_attachment(0, clear, [true; 4], None);
+        assert!(target.is_color0_f32_deferred());
+        // Negative control: the backing plane is still unchanged until materialized.
+        if let Some(ColorPlane::Rgba32F(buf)) = target.colors[0].as_ref() {
+            assert!(
+                buf.iter().all(|v| v.to_bits() == 0),
+                "deferred clear wrote bytes"
+            );
+        }
+        // Readback sees the deferred value without forcing materialization.
+        let floats = target.read_pixels_rgba32f(0, 0, 0, 1, 1, 4);
+        for (ch, want) in clear.iter().enumerate() {
+            assert_eq!(
+                floats[ch].to_bits(),
+                want.to_bits(),
+                "float read channel {ch}"
+            );
+        }
+        let typed = target
+            .read_pixels_typed_capped(0, 0, 0, 1, 1, 0x1908, 0x1406, 4, 0, 0, 0, 1024)
+            .expect("typed read");
+        for (ch, want) in clear.iter().enumerate() {
+            let at = ch * 4;
+            let got = u32::from_le_bytes([typed[at], typed[at + 1], typed[at + 2], typed[at + 3]]);
+            assert_eq!(got, want.to_bits(), "typed read channel {ch}");
+        }
+        assert!(target.is_color0_f32_deferred());
+        // Repeating the same whole clear keeps the deferred state.
+        target.clear_color_attachment(0, clear, [true; 4], None);
+        assert!(target.is_color0_f32_deferred());
+        target.materialize_all();
+        assert!(!target.is_color0_f32_deferred());
+        let plane = target.colors[0].as_ref().unwrap();
+        for idx in 0..(w * h) as usize {
+            let got = plane.read_rgba(idx);
+            for (ch, want) in clear.iter().enumerate() {
+                assert_eq!(
+                    got[ch].to_bits(),
+                    want.to_bits(),
+                    "pixel {idx} channel {ch} signed zero or value mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_and_masked_rgba32f_clears_materialize_before_writing() {
+        let (w, h) = (6u32, 4u32);
+        let mut target =
+            RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false).unwrap();
+        target.enable_color0_f32_deferral();
+        let clear = [-0.0f32, 1.5, 2.5, 3.5];
+        target.clear_color_attachment(0, clear, [true; 4], None);
+        assert!(target.is_color0_f32_deferred());
+        let scissor = Some(Rect {
+            x: 1,
+            y: 1,
+            w: 2,
+            h: 2,
+        });
+        target.clear_color_attachment(0, [9.0; 4], [true; 4], scissor);
+        assert!(!target.is_color0_f32_deferred());
+        let rect = target.gl_scissor_to_topdown(scissor);
+        let plane = target.colors[0].as_ref().unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let xi = x as i32;
+                let yi = y as i32;
+                let inside =
+                    xi >= rect.x && xi < rect.x + rect.w && yi >= rect.y && yi < rect.y + rect.h;
+                let want = if inside { [9.0f32; 4] } else { clear };
+                let got = plane.read_rgba((y * w + x) as usize);
+                for (ch, want) in want.iter().enumerate() {
+                    assert_eq!(got[ch].to_bits(), want.to_bits(), "({x},{y}) channel {ch}");
+                }
+            }
+        }
+        target.clear_color_attachment(0, [4.0, 5.0, 6.0, 7.0], [true; 4], None);
+        assert!(target.is_color0_f32_deferred());
+        target.clear_color_attachment(
+            0,
+            [-1.0, -2.0, -3.0, -4.0],
+            [false, true, false, true],
+            None,
+        );
+        assert!(!target.is_color0_f32_deferred());
+        let plane = target.colors[0].as_ref().unwrap();
+        let want = [4.0f32, -2.0, 6.0, -4.0];
+        for idx in 0..(w * h) as usize {
+            let got = plane.read_rgba(idx);
+            for (ch, want) in want.iter().enumerate() {
+                assert_eq!(
+                    got[ch].to_bits(),
+                    want.to_bits(),
+                    "masked {idx} channel {ch}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn discard_deferred_color0_marks_dirty_without_writing() {
+        let mut target =
+            RenderTarget::with_colors(5, 4, &[ColorFormat::Rgba32F], false, false).unwrap();
+        target.enable_color0_f32_deferral();
+        if let Some(ColorPlane::Rgba32F(buf)) = target.colors[0].as_mut() {
+            Rc::make_mut(buf).fill(7.5);
+        }
+        target.clear_color_attachment(0, [1.0, 2.0, 3.0, 4.0], [true; 4], None);
+        assert!(target.is_color0_f32_deferred());
+        target.discard_deferred_color0_f32();
+        assert!(!target.is_color0_f32_deferred());
+        assert!(!target.is_color0_tile_clean(0, 0));
+        if let Some(ColorPlane::Rgba32F(buf)) = target.colors[0].as_ref() {
+            assert!(buf.iter().all(|v| v.to_bits() == 7.5f32.to_bits()));
+        }
+    }
+
+    #[test]
+    fn force_opaque_alpha_materializes_deferred_rgba32f_clear() {
+        let mut target =
+            RenderTarget::with_colors(3, 2, &[ColorFormat::Rgba32F], false, false).unwrap();
+        target.enable_color0_f32_deferral();
+        target.clear_color_attachment(0, [0.25, 0.5, 0.75, 0.5], [true; 4], None);
+        assert!(target.is_color0_f32_deferred());
+        target.force_opaque_alpha();
+        assert!(!target.is_color0_f32_deferred());
+        let plane = target.colors[0].as_ref().unwrap();
+        let got = plane.read_rgba(0);
+        let want = [0.25f32, 0.5, 0.75, 1.0];
+        for (ch, want) in want.iter().enumerate() {
+            assert_eq!(got[ch].to_bits(), want.to_bits(), "channel {ch}");
+        }
     }
 }

@@ -517,6 +517,13 @@ impl Rasterizer {
         }
     }
 
+    /// Drops the deferred color0 clear before a draw that overwrites every pixel.
+    fn full_opaque_overwrite_clean(target: &mut RenderTarget) {
+        target.discard_deferred_color0_f32();
+        target.invalidate_all_clean();
+        target.mark_frame_dirty_all();
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub(super) fn draw_primitives_with(
@@ -710,10 +717,6 @@ impl Rasterizer {
                     | PrimitiveMode::TriangleStrip
                     | PrimitiveMode::TriangleFan
             );
-        if !tiled {
-            target.invalidate_all_clean();
-            target.mark_frame_dirty_all();
-        }
         self.batch.reset(vary_stride);
         // One `Raster` binding across all modes keeps the hot-path frame small.
         let mut raster;
@@ -722,6 +725,10 @@ impl Rasterizer {
             | PrimitiveMode::Lines
             | PrimitiveMode::LineStrip
             | PrimitiveMode::LineLoop => {
+                if !tiled {
+                    target.invalidate_all_clean();
+                    target.mark_frame_dirty_all();
+                }
                 raster = Raster::new(
                     &mut ctx,
                     &[],
@@ -818,7 +825,7 @@ impl Rasterizer {
                 if !frag_depth && !stencil_on && !force_vm && preset_kernel.is_none() {
                     self.recognize_native_kernel(program, writes_color);
                 }
-                if !self.tris.is_empty()
+                let separable_candidate = !self.tris.is_empty()
                     && self.tris.len() <= 2
                     && writes_color
                     && color_outputs == 1
@@ -829,8 +836,38 @@ impl Rasterizer {
                     && state.draw_buffers[0] == Some(0)
                     && !frag_depth
                     && !ctx.uses_discard
-                    && !force_vm
-                {
+                    && !force_vm;
+                let full_target_clip = clip.x == 0
+                    && clip.y == 0
+                    && clip.w == target.width as i32
+                    && clip.h == target.height as i32;
+                let full_opaque_overwrite = color_is_rgba32f
+                    && writes_color
+                    && color_outputs == 1
+                    && !state.depth.test_enabled
+                    && !state.stencil.enabled
+                    && !state.blend.enabled
+                    && state.color_mask == [true; 4]
+                    && state.draw_buffers[0] == Some(0)
+                    && !frag_depth
+                    && !ctx.uses_discard
+                    && full_target_clip;
+                let single_full_rect = full_opaque_overwrite
+                    && self.tris.len() == 1
+                    && self.tris[0].is_rect()
+                    && self.tris[0].min[0] <= 0
+                    && self.tris[0].min[1] <= 0
+                    && self.tris[0].max[0] >= target.width as i32
+                    && self.tris[0].max[1] >= target.height as i32;
+                let can_discard_deferred = !tiled
+                    && target.is_color0_f32_deferred()
+                    && full_opaque_overwrite
+                    && (single_full_rect || separable_candidate);
+                if !tiled && !can_discard_deferred {
+                    target.invalidate_all_clean();
+                    target.mark_frame_dirty_all();
+                }
+                if separable_candidate {
                     let sep_index = usize::from(self.vrs_2x2);
                     if SEPARABLE_TRY[sep_index](
                         self,
@@ -841,6 +878,9 @@ impl Rasterizer {
                         target,
                         samplers,
                     ) {
+                        if !tiled && can_discard_deferred {
+                            Self::full_opaque_overwrite_clean(target);
+                        }
                         #[cfg(test)]
                         {
                             self.native_evals += 1;
@@ -853,6 +893,14 @@ impl Rasterizer {
                 self.build_bins(tile_count, tiles_x);
                 if self.last_draw_oom {
                     return;
+                }
+                if !tiled && can_discard_deferred {
+                    if single_full_rect {
+                        Self::full_opaque_overwrite_clean(target);
+                    } else {
+                        target.invalidate_all_clean();
+                        target.mark_frame_dirty_all();
+                    }
                 }
                 let kernel = if frag_depth || stencil_on || force_vm {
                     None
@@ -2067,5 +2115,200 @@ void main() {
         );
         assert_bin_counts_clean(&shared, "lines draw");
         assert_same(&line_target, &want_line, "lines draw");
+    }
+}
+
+#[cfg(test)]
+mod deferred_clear_tests {
+    use super::*;
+    use crate::shader::compile_and_link;
+    use crate::shader::ir::{GlApi, NullSampler};
+    use crate::target::{BlendFactor, BlendState, ColorFormat, ColorPlane, Rect};
+
+    const VS: &str = "#version 300 es
+precision highp float;
+layout(location=0) in vec4 a_clip;
+void main(){gl_Position=a_clip;}";
+    const CONST_FS: &str = "#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){fragColor=vec4(0.25,0.5,0.75,1.0);}";
+
+    fn fullscreen_rows() -> Vec<f32> {
+        let corners = [
+            [-1.0f32, -1.0],
+            [1.0, -1.0],
+            [1.0, 1.0],
+            [-1.0, -1.0],
+            [1.0, 1.0],
+            [-1.0, 1.0],
+        ];
+        let mut rows = Vec::new();
+        for [x, y] in corners {
+            rows.extend_from_slice(&[x, y, 0.0, 1.0, 1.0]);
+        }
+        rows
+    }
+
+    fn state(w: u32, h: u32) -> DrawState {
+        DrawState {
+            viewport: Rect {
+                x: 0,
+                y: 0,
+                w: w as i32,
+                h: h as i32,
+            },
+            ..DrawState::default()
+        }
+    }
+
+    fn f32_target(w: u32, h: u32) -> RenderTarget {
+        RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false).expect("target")
+    }
+
+    fn assert_f32_pixels(target: &RenderTarget, want_pixel: impl Fn(i32, i32) -> [f32; 4]) {
+        let (w, h) = (target.width, target.height);
+        match target.colors[0].as_ref().expect("color") {
+            ColorPlane::Rgba32F(buf) => {
+                for y in 0..h as i32 {
+                    for x in 0..w as i32 {
+                        let idx = (y as usize * w as usize + x as usize) * 4;
+                        let want = want_pixel(x, y);
+                        for (ch, want) in want.iter().enumerate() {
+                            assert_eq!(
+                                buf[idx + ch].to_bits(),
+                                want.to_bits(),
+                                "pixel ({x},{y}) channel {ch}"
+                            );
+                        }
+                    }
+                }
+            }
+            ColorPlane::Rgba8(_) => panic!("expected float plane"),
+        }
+    }
+
+    fn draw_fullscreen(
+        raster: &mut Rasterizer,
+        vm: &mut ShaderVm,
+        prog: &CompiledProgram,
+        st: &DrawState,
+        target: &mut RenderTarget,
+    ) {
+        let rows = fullscreen_rows();
+        raster.draw_primitives_with(
+            PrimitiveMode::Triangles,
+            &rows,
+            CLIP_HEADER_FLOATS,
+            prog,
+            &[],
+            &NullSampler,
+            st,
+            target,
+            vm,
+            Some(None),
+            None,
+        );
+    }
+
+    #[test]
+    fn full_opaque_rect_discards_deferred_rgba32f_clear() {
+        let prog = compile_and_link(VS, CONST_FS, GlApi::WebGl2, &[]).expect("program");
+        let mut target = f32_target(16, 16);
+        target.enable_color0_f32_deferral();
+        target.clear_color_attachment(0, [-0.0, 0.5, 1.25, 2.0], [true; 4], None);
+        assert!(target.is_color0_f32_deferred());
+        let ptr = match target.colors[0].as_ref().expect("plane") {
+            ColorPlane::Rgba32F(buf) => buf.as_ptr() as usize,
+            ColorPlane::Rgba8(_) => panic!("expected float plane"),
+        };
+        let mut raster = Rasterizer::new();
+        let mut vm = ShaderVm::new();
+        draw_fullscreen(&mut raster, &mut vm, &prog, &state(16, 16), &mut target);
+        assert!(!raster.last_draw_oom());
+        assert!(!target.is_color0_f32_deferred());
+        assert_eq!(raster.tris.len(), 1);
+        assert!(raster.tris[0].is_rect(), "fullscreen quad must collapse");
+        match target.colors[0].as_ref().expect("plane") {
+            ColorPlane::Rgba32F(buf) => assert_eq!(buf.as_ptr() as usize, ptr),
+            ColorPlane::Rgba8(_) => panic!("expected float plane"),
+        }
+        let want = [0.25f32, 0.5, 0.75, 1.0];
+        assert_f32_pixels(&target, |_, _| want);
+    }
+
+    #[test]
+    fn partial_scissor_and_blended_draws_materialize_deferred_clear() {
+        let prog = compile_and_link(VS, CONST_FS, GlApi::WebGl2, &[]).expect("program");
+        let clear = [-0.0f32, 0.5, 1.25, 2.0];
+        let mut target = f32_target(16, 16);
+        target.enable_color0_f32_deferral();
+        target.clear_color_attachment(0, clear, [true; 4], None);
+        assert!(target.is_color0_f32_deferred());
+        let scissor = Rect {
+            x: 2,
+            y: 3,
+            w: 8,
+            h: 6,
+        };
+        let mut st = state(16, 16);
+        st.scissor = Some(scissor);
+        let mut raster = Rasterizer::new();
+        let mut vm = ShaderVm::new();
+        draw_fullscreen(&mut raster, &mut vm, &prog, &st, &mut target);
+        assert!(!raster.last_draw_oom());
+        assert!(!target.is_color0_f32_deferred());
+        let rect = target.gl_scissor_to_topdown(Some(scissor));
+        let painted = [0.25f32, 0.5, 0.75, 1.0];
+        assert_f32_pixels(&target, |x, y| {
+            let inside = x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h;
+            if inside {
+                painted
+            } else {
+                clear
+            }
+        });
+
+        let mut blended = f32_target(16, 16);
+        blended.enable_color0_f32_deferral();
+        blended.clear_color_attachment(0, clear, [true; 4], None);
+        assert!(blended.is_color0_f32_deferred());
+        let mut blend_state = state(16, 16);
+        blend_state.blend = BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::One,
+            dst_rgb: BlendFactor::One,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::One,
+            ..BlendState::default()
+        };
+        draw_fullscreen(&mut raster, &mut vm, &prog, &blend_state, &mut blended);
+        assert!(!raster.last_draw_oom());
+        assert!(!blended.is_color0_f32_deferred());
+        let sum = [0.25f32, 1.0, 2.0, 3.0];
+        assert_f32_pixels(&blended, |_, _| sum);
+    }
+
+    #[test]
+    fn oom_early_return_keeps_deferred_clear_pending() {
+        let prog = compile_and_link(VS, CONST_FS, GlApi::WebGl2, &[]).expect("program");
+        let mut target = f32_target(16, 16);
+        target.enable_color0_f32_deferral();
+        target.clear_color_attachment(0, [1.0, 2.0, 3.0, 4.0], [true; 4], None);
+        assert!(target.is_color0_f32_deferred());
+        let mut raster = Rasterizer::new();
+        // 16x16 has one tile: 4 bytes of bin counts leave no room for a triangle.
+        raster.set_max_scratch_bytes(4);
+        let mut vm = ShaderVm::new();
+        draw_fullscreen(&mut raster, &mut vm, &prog, &state(16, 16), &mut target);
+        assert!(raster.last_draw_oom());
+        assert!(target.is_color0_f32_deferred());
+        assert!(target.is_color0_tile_clean(0, 0));
+        match target.colors[0].as_ref().expect("plane") {
+            ColorPlane::Rgba32F(buf) => {
+                assert!(buf.iter().all(|v| v.to_bits() == 0), "OOM draw wrote bytes")
+            }
+            ColorPlane::Rgba8(_) => panic!("expected float plane"),
+        }
     }
 }

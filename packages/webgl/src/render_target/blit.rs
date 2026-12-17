@@ -85,6 +85,15 @@ impl RenderTarget {
         if region.is_empty() {
             return;
         }
+        let whole_dst = region.x == 0
+            && region.y == 0
+            && region.w == self.width as i32
+            && region.h == self.height as i32;
+        if dst_att == 0 && whole_dst {
+            self.discard_deferred_color0_f32();
+        } else {
+            self.materialize_color0_f32();
+        }
         self.clean.invalidate_color0();
         self.mark_frame_dirty(region);
         let dst_width = self.width;
@@ -2689,5 +2698,62 @@ mod tests {
         assert_eq!(out[0], expected, "linear average encodes to {expected}");
         assert_ne!(out[0], 128, "byte-space average would be 128");
         assert_eq!(out[3], 255);
+    }
+
+    #[test]
+    fn deferred_clear_blit_materializes_outside_partial_region_and_discards_whole() {
+        let (w, h) = (4u32, 4u32);
+        let clear = [-0.0f32, 0.25, 0.5, 1.0];
+        let src_color = [2.0f32, 3.0, 4.0, 5.0];
+        let mut src =
+            RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false).expect("src");
+        src.clear_color_attachment(0, src_color, [true; 4], None);
+        let mut dst =
+            RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false).expect("dst");
+        dst.enable_color0_f32_deferral();
+        dst.clear_color_attachment(0, clear, [true; 4], None);
+        assert!(dst.is_color0_f32_deferred());
+        // A partial blit must materialize the deferred clear for untouched pixels.
+        dst.blit_color_from(&src, 0, 0, [0, 0, 2, 2], [0, 0, 2, 2], false, None);
+        assert!(!dst.is_color0_f32_deferred());
+        let plane = dst.colors[0].as_ref().unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let inside = x < 2 && y >= 2;
+                let want = if inside { src_color } else { clear };
+                let got = plane.read_rgba((y * w + x) as usize);
+                for (ch, want) in want.iter().enumerate() {
+                    assert_eq!(
+                        got[ch].to_bits(),
+                        want.to_bits(),
+                        "partial ({x},{y}) channel {ch}"
+                    );
+                }
+            }
+        }
+        // A whole-target blit drops the deferred clear without writing it first.
+        dst.clear_color_attachment(0, clear, [true; 4], None);
+        assert!(dst.is_color0_f32_deferred());
+        let before_ptr = match dst.colors[0].as_ref().unwrap() {
+            ColorPlane::Rgba32F(buf) => buf.as_ptr() as usize,
+            ColorPlane::Rgba8(_) => panic!("expected float plane"),
+        };
+        dst.blit_color_from(&src, 0, 0, [0, 0, 4, 4], [0, 0, 4, 4], false, None);
+        assert!(!dst.is_color0_f32_deferred());
+        match dst.colors[0].as_ref().unwrap() {
+            ColorPlane::Rgba32F(buf) => {
+                assert_eq!(
+                    buf.as_ptr() as usize,
+                    before_ptr,
+                    "whole blit copied the plane"
+                );
+                for px in buf.chunks_exact(4) {
+                    for (ch, want) in src_color.iter().enumerate() {
+                        assert_eq!(px[ch].to_bits(), want.to_bits(), "whole blit channel {ch}");
+                    }
+                }
+            }
+            ColorPlane::Rgba8(_) => panic!("expected float plane"),
+        }
     }
 }
