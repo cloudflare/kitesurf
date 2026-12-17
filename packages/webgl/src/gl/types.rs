@@ -155,6 +155,20 @@ pub(super) const WEBGL2_EXTENSIONS: &[&str] = &[
     "WEBGL_lose_context",
 ];
 
+/// Extensions the page has enabled through `getExtension`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EnabledExtensions {
+    pub ext_color_buffer_float: bool,
+    pub ext_color_buffer_half_float: bool,
+    pub oes_texture_float: bool,
+    pub oes_texture_float_linear: bool,
+    pub oes_texture_half_float: bool,
+    pub oes_texture_half_float_linear: bool,
+    pub webgl_depth_texture: bool,
+    pub ext_srgb: bool,
+    pub ext_texture_filter_anisotropic: bool,
+}
+
 /// Canvas and memory configuration for a new context.
 #[derive(Clone, Copy, Debug)]
 pub struct ContextConfig {

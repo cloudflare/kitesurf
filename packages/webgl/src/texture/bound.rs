@@ -659,7 +659,7 @@ impl<'a> BoundSamplers<'a> {
         }
     }
 
-    /// Dimensions of the 3D texture bound to `slot` at mip `lod`.
+    /// Dimensions of the 3D texture bound to `slot` at mip `lod` from `TEXTURE_BASE_LEVEL`.
     pub fn texture_size_3d(&self, slot: usize, lod: i32) -> (u32, u32, u32) {
         let Some((tex, _)) = self.get_slot(slot) else {
             return (1, 1, 1);
@@ -667,7 +667,9 @@ impl<'a> BoundSamplers<'a> {
         let Some(levels) = tex.faces.first().filter(|l| !l.is_empty()) else {
             return (1, 1, 1);
         };
-        let idx = (lod.max(0) as usize).min(levels.len() - 1);
+        let base = tex.effective_base_level();
+        let idx = base.saturating_add(lod.max(0) as usize);
+        let idx = idx.min(levels.len() - 1);
         let Some(level) = levels.get(idx) else {
             return (1, 1, 1);
         };

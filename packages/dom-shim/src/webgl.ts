@@ -145,6 +145,7 @@ export interface WebGlDomBridge {
   webglGetActiveUniformBlockName(nodeId: number, program: number, index: number): string;
   webglCheckFramebufferStatus(nodeId: number, target: number): number;
   webglGetSupportedExtensions(nodeId: number): string[];
+  webglEnableExtension?(nodeId: number, name: string): void;
   webglGetShaderPrecisionFormat(
     nodeId: number,
     shaderType: number,
@@ -2220,6 +2221,11 @@ class WebGlContextBase {
     if (cached !== undefined) return cached;
     const extension = this.#makeExtension(key);
     this.#extensions.set(key, extension);
+    if (extension !== null && this.#syncReady()) {
+      try {
+        bridge().webglEnableExtension?.(this.#id, key);
+      } catch {}
+    }
     return extension;
   }
 

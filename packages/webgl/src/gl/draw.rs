@@ -2131,6 +2131,8 @@ impl GlContext {
                 },
                 None => (self.clip_verts.flat(), self.clip_verts.stride()),
             };
+            self.rasterizer
+                .set_vrs_2x2(self.quality.vrs_2x2 && target.width >= 128 && target.height >= 128);
             self.rasterizer.draw_primitives_cached(
                 primitive,
                 vertices,
@@ -2283,6 +2285,9 @@ impl GlContext {
                         None => return,
                     }
                 };
+                self.rasterizer.set_vrs_2x2(
+                    self.quality.vrs_2x2 && target.width >= 128 && target.height >= 128,
+                );
                 if indexed_triangles {
                     self.rasterizer.draw_indexed_triangles_with(
                         self.unique_verts.flat(),

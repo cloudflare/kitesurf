@@ -1569,6 +1569,7 @@ fn rgba16f_uploads_subimages_mipmaps_and_samples() {
         Some(&bytes),
     );
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.enable_extension("EXT_color_buffer_float");
     ctx.generate_mipmap(constants::TEXTURE_2D);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     let texture = ctx.textures.get(&mip_tex).expect("texture");

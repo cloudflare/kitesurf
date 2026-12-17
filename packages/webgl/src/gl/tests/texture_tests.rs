@@ -4171,3 +4171,199 @@ fn pbo_tex_image_and_sub_image_2d_and_3d_upload_and_validate_errors() {
     );
     assert_eq!(gl1.get_error(), constants::INVALID_OPERATION);
 }
+
+#[test]
+fn texture_size_2d_and_3d_honor_non_zero_base_level() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_storage_2d(constants::TEXTURE_2D, 4, constants::RGBA8, 31, 17);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.textures[&tex].size_at_lod(1), (15.0, 8.0));
+    ctx.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL, 1);
+    assert_eq!(ctx.textures[&tex].size_at_lod(0), (15.0, 8.0));
+    assert_eq!(ctx.textures[&tex].size_at_lod(1), (7.0, 4.0));
+    assert_eq!(ctx.textures[&tex].size_at_lod(2), (3.0, 2.0));
+
+    let vol = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, vol);
+    ctx.tex_storage_3d(constants::TEXTURE_3D, 4, constants::RGBA8, 32, 16, 8);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    {
+        let texture = ctx.textures.get(&vol).expect("volume");
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, texture, SamplerState::default()));
+        assert_eq!(bound.texture_size_3d(0, 1), (16, 8, 4));
+    }
+    ctx.tex_parameteri(constants::TEXTURE_3D, constants::TEXTURE_BASE_LEVEL, 1);
+    let texture = ctx.textures.get(&vol).expect("volume");
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, texture, SamplerState::default()));
+    assert_eq!(bound.texture_size_3d(0, 0), (16, 8, 4));
+    assert_eq!(bound.texture_size_3d(0, 1), (8, 4, 2));
+    assert_eq!(bound.texture_size_3d(0, 2), (4, 2, 1));
+}
+
+#[test]
+fn generate_mipmap_gates_float_formats_on_extensions() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA32F,
+        4,
+        4,
+        constants::RGBA,
+        constants::FLOAT,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.generate_mipmap(constants::TEXTURE_2D);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.enable_extension("EXT_color_buffer_float");
+    ctx.generate_mipmap(constants::TEXTURE_2D);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.enable_extension("oes_texture_float_linear");
+    ctx.generate_mipmap(constants::TEXTURE_2D);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert!(ctx.textures[&tex].mip_count() > 1);
+
+    let mut plain = context(GlApi::WebGl2);
+    let half = plain.create_texture();
+    plain.bind_texture(constants::TEXTURE_2D, half);
+    plain.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA16F,
+        4,
+        4,
+        constants::RGBA,
+        constants::HALF_FLOAT,
+        None,
+    );
+    assert_eq!(plain.get_error(), constants::NO_ERROR);
+    plain.generate_mipmap(constants::TEXTURE_2D);
+    assert_eq!(plain.get_error(), constants::INVALID_OPERATION);
+    plain.enable_extension("EXT_color_buffer_float");
+    plain.generate_mipmap(constants::TEXTURE_2D);
+    assert_eq!(plain.get_error(), constants::NO_ERROR);
+    assert!(plain.textures[&half].mip_count() > 1);
+}
+
+#[test]
+fn copy_tex_sub_image_2d_and_3d_preserve_out_of_bounds_texels() {
+    let mut ctx = context(GlApi::WebGl2);
+    ctx.clear_color(1.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    let source = [255u8, 0, 0, 255];
+    let fill = [136u8; 2 * 2 * 4];
+
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&fill),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.copy_tex_sub_image_2d(constants::TEXTURE_2D, 0, 0, 0, -2, -2, 2, 2);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let (_, _, pixels) = ctx.textures[&tex].copy_rgba8(0, 0).expect("2d");
+    assert!(
+        pixels.chunks_exact(4).all(|px| px == [136, 136, 136, 136]),
+        "2d out-of-bounds copy changed texels"
+    );
+    ctx.copy_tex_sub_image_2d(constants::TEXTURE_2D, 0, 0, 0, -1, 0, 2, 2);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let (_, _, pixels) = ctx.textures[&tex].copy_rgba8(0, 0).expect("2d");
+    for (index, px) in pixels.chunks_exact(4).enumerate() {
+        let want = if index % 2 == 0 {
+            [136, 136, 136, 136]
+        } else {
+            source
+        };
+        assert_eq!(px, want, "2d pixel {index}");
+    }
+    ctx.copy_tex_sub_image_2d(constants::TEXTURE_2D, 0, 1, 0, -2, -2, 2, 2);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    let missing = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, missing);
+    ctx.copy_tex_sub_image_2d(constants::TEXTURE_2D, 0, 0, 0, 0, 0, 1, 1);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    let vol = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, vol);
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        2,
+        2,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&fill),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.copy_tex_sub_image_3d(constants::TEXTURE_3D, 0, 0, 0, 0, -2, -2, 2, 2);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let (_, _, pixels) = ctx.textures[&vol].copy_rgba8(0, 0).expect("3d");
+    assert!(
+        pixels.chunks_exact(4).all(|px| px == [136, 136, 136, 136]),
+        "3d out-of-bounds copy changed texels"
+    );
+    ctx.copy_tex_sub_image_3d(constants::TEXTURE_3D, 0, 0, 0, 0, -1, 0, 2, 2);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let (_, _, pixels) = ctx.textures[&vol].copy_rgba8(0, 0).expect("3d");
+    for (index, px) in pixels.chunks_exact(4).enumerate() {
+        let want = if index % 2 == 0 {
+            [136, 136, 136, 136]
+        } else {
+            source
+        };
+        assert_eq!(px, want, "3d pixel {index}");
+    }
+    ctx.copy_tex_sub_image_3d(constants::TEXTURE_3D, 0, 0, 0, 1, -2, -2, 2, 2);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    ctx.copy_tex_sub_image_3d(constants::TEXTURE_3D, 0, 1, 0, 0, -2, -2, 2, 2);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+}
+
+#[test]
+fn balanced_vrs_2x2_skips_small_targets_and_renders_exact_pixels() {
+    let render = |quality: GlQuality| {
+        let mut ctx = make_context(4, 4, GlApi::WebGl2, true, true, DEFAULT_MAX_MEMORY_BYTES);
+        ctx.set_quality(quality);
+        let prog = link(
+            &mut ctx,
+            "#version 300 es\nprecision highp float;\nin vec2 a_pos;\nout vec4 v_color;\n\
+             void main(){v_color = vec4(a_pos * 0.5 + 0.5, 0.25, 1.0);\
+             gl_Position = vec4(a_pos, 0.0, 1.0);}",
+            "#version 300 es\nprecision highp float;\nin vec4 v_color;\nout vec4 fragColor;\n\
+             void main(){vec3 c = v_color.rgb; fragColor = vec4(c * c, 1.0);}",
+        );
+        ctx.use_program(prog);
+        covering_triangle(&mut ctx);
+        ctx.viewport(0, 0, 4, 4);
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        ctx.read_pixels(0, 0, 4, 4)
+    };
+    let exact = render(GlQuality::exact());
+    let balanced = render(GlQuality::balanced());
+    assert_eq!(balanced, exact);
+    assert_ne!(
+        &exact[0..4],
+        &exact[4..8],
+        "adjacent pixels must be distinct"
+    );
+}

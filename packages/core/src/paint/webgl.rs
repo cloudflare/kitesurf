@@ -424,28 +424,30 @@ fn rasterize_svg_image(
 ) -> Option<(u32, u32, DecodedPixels)> {
     use anyrender::ImageRenderer as _;
     let aspect = svg.viewbox_aspect_ratio().filter(|&r| r > 0.0);
-    let (w, h) = match (svg.intrinsic_width(), svg.intrinsic_height()) {
-        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w.round() as u32, h.round() as u32),
-        (Some(w), None) if w > 0.0 => match aspect {
-            Some(r) => (w.round() as u32, (w / r).round().max(1.0) as u32),
+    let (w, h) = match (attr_w, attr_h) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
+        (Some(w), None) if w > 0 => match aspect {
+            Some(r) => (w, (w as f32 / r).round().max(1.0) as u32),
             None => (0, 0),
         },
-        (None, Some(h)) if h > 0.0 => match aspect {
-            Some(r) => ((h * r).round().max(1.0) as u32, h.round() as u32),
+        (None, Some(h)) if h > 0 => match aspect {
+            Some(r) => ((h as f32 * r).round().max(1.0) as u32, h),
             None => (0, 0),
         },
-        _ => match (attr_w, attr_h) {
-            (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
-            (Some(w), None) if w > 0 => match aspect {
-                Some(r) => (w, (w as f32 / r).round().max(1.0) as u32),
+        (Some(0), _) | (_, Some(0)) => (0, 0),
+        (None, None) => match (svg.intrinsic_width(), svg.intrinsic_height()) {
+            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w.round() as u32, h.round() as u32),
+            (Some(w), None) if w > 0.0 => match aspect {
+                Some(r) => (w.round() as u32, (w / r).round().max(1.0) as u32),
                 None => (0, 0),
             },
-            (None, Some(h)) if h > 0 => match aspect {
-                Some(r) => ((h as f32 * r).round().max(1.0) as u32, h),
+            (None, Some(h)) if h > 0.0 => match aspect {
+                Some(r) => ((h * r).round().max(1.0) as u32, h.round() as u32),
                 None => (0, 0),
             },
             _ => (0, 0),
         },
+        _ => (0, 0),
     };
     if w == 0 || h == 0 {
         return Some((0, 0, DecodedPixels::Owned(Vec::new())));
@@ -604,17 +606,25 @@ fn decoded_image(
         el.name.local.eq_ignore_ascii_case(&local_name!("img"))
             || el.name.local.eq_ignore_ascii_case(&local_name!("canvas"))
     };
-    let (is_canvas, detached) = {
+    let (is_canvas, detached, canvas_dims) = {
         let doc = handle.doc.try_borrow().ok()?;
         let node = doc.get_node(internal_id)?;
         let element = node.element_data().filter(is_source)?;
-        (
-            element
-                .name
-                .local
-                .eq_ignore_ascii_case(&local_name!("canvas")),
-            node.parent_id().is_none(),
-        )
+        let is_canvas = element
+            .name
+            .local
+            .eq_ignore_ascii_case(&local_name!("canvas"));
+        let canvas_dims = is_canvas.then(|| {
+            (
+                attr_value(element, &local_name!("width"))
+                    .and_then(parse_html_dim_attr)
+                    .unwrap_or(300),
+                attr_value(element, &local_name!("height"))
+                    .and_then(parse_html_dim_attr)
+                    .unwrap_or(150),
+            )
+        });
+        (is_canvas, node.parent_id().is_none(), canvas_dims)
     };
     // A <canvas> source may have no presented image yet, so read its live
     // backing store instead. The borrow drops before the caller takes webgl.
@@ -638,6 +648,18 @@ fn decoded_image(
         if let Some(pixels) = webgl_framebuffer(handle, source_node_id) {
             return Some(pixels);
         }
+        let (w, h) = canvas_dims.unwrap_or((300, 150));
+        if w == 0 || h == 0 {
+            return Some((0, 0, DecodedPixels::Owned(Vec::new())));
+        }
+        if w > MAX_CANVAS_DIM || h > MAX_CANVAS_DIM || (w as u64) * (h as u64) > MAX_DECODE_PIXELS {
+            return None;
+        }
+        return Some((
+            w,
+            h,
+            DecodedPixels::Owned(vec![0u8; (w as usize) * (h as usize) * 4]),
+        ));
     }
     let svg_info = {
         let doc = handle.doc.try_borrow().ok()?;
@@ -1384,6 +1406,11 @@ impl DomHandle {
         array.into()
     }
 
+    #[wasm_bindgen(js_name = "webglEnableExtension")]
+    pub fn webgl_enable_extension(&self, node_id: u32, name: &str) {
+        with_context(self, node_id, |ctx| ctx.enable_extension(name));
+    }
+
     #[wasm_bindgen(js_name = "webglGetShaderPrecisionFormat")]
     pub fn webgl_get_shader_precision_format(
         &self,
@@ -2090,11 +2117,13 @@ fn to_js<T: serde::Serialize>(value: &T) -> JsValue {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_html_dim_attr, rasterize_svg_image, rgba_slices_equal, unpremultiply_rgba8_in_place,
+        decoded_image, parse_html_dim_attr, rasterize_svg_image, rgba_slices_equal,
+        unpremultiply_rgba8_in_place,
     };
+    use crate::DomHandle;
 
     #[test]
-    fn rasterize_svg_image_renders_natural_size_and_falls_back_to_attrs() {
+    fn rasterize_svg_image_attr_size_overrides_natural_size() {
         let svg = blitz_dom::util::parse_svg_image(
             br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2">
               <rect fill="#f00" width="2" height="1"/>
@@ -2107,6 +2136,17 @@ mod tests {
         let slice = pixels.as_slice();
         assert_eq!(&slice[0..4], &[255, 0, 0, 255]);
         assert_eq!(&slice[8..12], &[0, 255, 0, 255]);
+
+        let (wa, ha, larger) = rasterize_svg_image(&svg, Some(4), Some(4)).expect("attr override");
+        assert_eq!((wa, ha), (4, 4));
+        let scaled = larger.as_slice();
+        assert_eq!(scaled.len(), 4 * 4 * 4);
+        assert_eq!(&scaled[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&scaled[(3 * 4) * 4..(3 * 4 + 1) * 4], &[0, 255, 0, 255]);
+
+        let (wz, hz, empty) = rasterize_svg_image(&svg, Some(0), Some(0)).expect("zero attrs");
+        assert_eq!((wz, hz), (0, 0));
+        assert!(empty.as_slice().is_empty());
 
         let viewbox_only = blitz_dom::util::parse_svg_image(
             br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
@@ -2126,6 +2166,30 @@ mod tests {
         assert_eq!(&s[0..4], &[0, 0, 255, 255]);
         assert_eq!(&s[12..16], &[0, 0, 0, 0]);
         assert_eq!(&s[(3 * 4 + 3) * 4..(3 * 4 + 4) * 4], &[255, 255, 0, 255]);
+    }
+
+    #[test]
+    fn uninitialized_canvas_uses_html_attributes_for_zeroed_pixels() {
+        let dom = DomHandle::new(
+            "<!doctype html><canvas width=16 height=16></canvas>",
+            "https://page.test/",
+        );
+        let canvas = dom.query_selector("canvas").expect("canvas") as u32;
+        let internal = dom.resolve_node_id(canvas).expect("internal node");
+        let (w, h, pixels) = decoded_image(&dom, canvas, internal).expect("decoded canvas");
+        assert_eq!((w, h), (16, 16));
+        assert_eq!(pixels.as_slice().len(), 16 * 16 * 4);
+        assert!(pixels.as_slice().iter().all(|&byte| byte == 0));
+
+        let zero = DomHandle::new(
+            "<!doctype html><canvas width=0 height=0></canvas>",
+            "https://page.test/",
+        );
+        let canvas = zero.query_selector("canvas").expect("canvas") as u32;
+        let internal = zero.resolve_node_id(canvas).expect("internal node");
+        let (w, h, pixels) = decoded_image(&zero, canvas, internal).expect("zero canvas");
+        assert_eq!((w, h), (0, 0));
+        assert!(pixels.as_slice().is_empty());
     }
 
     #[test]

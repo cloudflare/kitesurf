@@ -2609,14 +2609,23 @@ impl Texture {
         Lane4::transpose4(px)
     }
 
-    /// Dimensions of face 0 at mip `lod`, clamped to the allocated range.
+    /// Dimensions of face 0 at mip `lod` relative to `TEXTURE_BASE_LEVEL`.
     pub fn size_at_lod(&self, lod: i32) -> (f32, f32) {
         let levels = match self.faces.first() {
             Some(l) if !l.is_empty() => l,
             _ => return (0.0, 0.0),
         };
-        let idx = (lod.max(0) as usize).min(levels.len() - 1);
-        match levels.get(idx) {
+        if lod < 0 {
+            return (0.0, 0.0);
+        }
+        let base = self.effective_base_level();
+        let idx = base.saturating_add(lod as usize);
+        let level = if base == 0 {
+            levels.get(idx.min(levels.len() - 1))
+        } else {
+            levels.get(idx)
+        };
+        match level {
             Some(l) => (l.width as f32, l.height as f32),
             None => (0.0, 0.0),
         }

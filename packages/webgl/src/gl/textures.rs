@@ -1362,12 +1362,32 @@ impl GlContext {
         let Some(read_plane) = self.require_read_plane(read_id) else {
             return;
         };
+        let level_index = level as usize;
+        let (dst_w, dst_h, dst_d) = {
+            let Some(tex) = self.textures.get(&id) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            if !tex.has_level(0, level_index) {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+            let (w, h) = tex.level_dims(0, level_index).unwrap_or((0, 0));
+            (w, h, tex.level_depth(0, level_index))
+        };
+        if (xoffset as u64) + (width as u64) > dst_w as u64
+            || (yoffset as u64) + (height as u64) > dst_h as u64
+            || zoffset as u64 >= dst_d as u64
+        {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
         // The decoder allocates 4 B/texel for R32F, 8 B/texel for Rg32F/F16 and 16 B/texel for
         // remaining float/integer levels.
         let per_texel = self
             .textures
             .get(&id)
-            .and_then(|t| t.level_format(0, level as usize))
+            .and_then(|t| t.level_format(0, level_index))
             .map_or(4, |fmt| match fmt {
                 TexFormat::R32F => 4,
                 TexFormat::Rg32F => 8,
@@ -1398,11 +1418,24 @@ impl GlContext {
         // `read_attachment_*` needs the evicted read target back before it reads pixels.
         self.ensure_fbo_hydrated(read_id);
         self.sync_framebuffer(read_id);
-        let mut bytes = self.read_attachment_rgba8(read_id, read_plane, x, y, width, height);
+        let (fb_w, fb_h) = self.read_framebuffer_dims(read_id);
+        let sx0 = (x as i64).max(0).min(fb_w as i64);
+        let sy0 = (y as i64).max(0).min(fb_h as i64);
+        let sx1 = (x as i64 + width as i64).max(0).min(fb_w as i64);
+        let sy1 = (y as i64 + height as i64).max(0).min(fb_h as i64);
+        if sx1 <= sx0 || sy1 <= sy0 {
+            return;
+        }
+        let clip_w = (sx1 - sx0) as i32;
+        let clip_h = (sy1 - sy0) as i32;
+        let dst_x = (xoffset as i64 + (sx0 - x as i64)) as u32;
+        let dst_y = (yoffset as i64 + (sy0 - y as i64)) as u32;
+        let mut bytes =
+            self.read_attachment_rgba8(read_id, read_plane, sx0 as i32, sy0 as i32, clip_w, clip_h);
         if let Some(dst_fmt) = self
             .textures
             .get(&id)
-            .and_then(|t| t.level_format(0, level as usize))
+            .and_then(|t| t.level_format(0, level_index))
         {
             mask_copied_rgba8(&mut bytes, dst_fmt);
         }
@@ -1411,12 +1444,12 @@ impl GlContext {
                 return;
             };
             tex.sub_image_3d(
-                level as usize,
-                xoffset as u32,
-                yoffset as u32,
+                level_index,
+                dst_x,
+                dst_y,
                 zoffset as u32,
-                width as u32,
-                height as u32,
+                clip_w as u32,
+                clip_h as u32,
                 1,
                 constants::RGBA,
                 TexDataType::UnsignedByte,
@@ -1428,13 +1461,8 @@ impl GlContext {
             Ok(()) => {
                 let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
                 self.adjust_memory(old_total, new_total);
-                self.set_texture_level_zero(id, level as usize, false);
-                self.refresh_framebuffers_using_texture_image(
-                    id,
-                    0,
-                    level as usize,
-                    zoffset as usize,
-                );
+                self.set_texture_level_zero(id, level_index, false);
+                self.refresh_framebuffers_using_texture_image(id, 0, level_index, zoffset as usize);
             }
             Err(code) => self.set_error(code),
         }
@@ -1477,6 +1505,22 @@ impl GlContext {
             || base_format.is_depth()
             || (self.api == GlApi::WebGl2 && base_format == TexFormat::Srgb8);
         if invalid_format {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let float_format_allowed = match base_format {
+            TexFormat::Rgba32F | TexFormat::R32F | TexFormat::Rg32F => {
+                self.enabled_extensions.oes_texture_float_linear
+                    && ((self.api == GlApi::WebGl1 && self.enabled_extensions.oes_texture_float)
+                        || self.enabled_extensions.ext_color_buffer_float)
+            }
+            TexFormat::Rgba16F => {
+                self.enabled_extensions.ext_color_buffer_float
+                    || self.enabled_extensions.ext_color_buffer_half_float
+            }
+            _ => true,
+        };
+        if !float_format_allowed {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
@@ -1598,6 +1642,21 @@ impl GlContext {
             }
         }
         out
+    }
+
+    /// Read framebuffer `(width, height)` in the coordinate space readbacks use.
+    pub(super) fn read_framebuffer_dims(&self, fbo_id: u32) -> (u32, u32) {
+        if fbo_id == 0 {
+            if self.display_capped() {
+                (self.logical_width, self.logical_height)
+            } else {
+                (self.default_target.width, self.default_target.height)
+            }
+        } else {
+            self.framebuffers
+                .get(&fbo_id)
+                .map_or((0, 0), |fbo| (fbo.target.width, fbo.target.height))
+        }
     }
 
     pub(super) fn read_attachment_rgba8(
@@ -1878,12 +1937,30 @@ impl GlContext {
         let Some(read_plane) = self.require_read_plane(read_id) else {
             return;
         };
+        let level_index = level as usize;
+        let (dst_w, dst_h) = {
+            let Some(tex) = self.textures.get(&id) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            if !tex.has_level(face, level_index) {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+            tex.level_dims(face, level_index).unwrap_or((0, 0))
+        };
+        if (xoffset as u64) + (width as u64) > dst_w as u64
+            || (yoffset as u64) + (height as u64) > dst_h as u64
+        {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
         // The decoder allocates 4 B/texel for R32F, 8 B/texel for Rg32F/F16 and 16 B/texel for
         // remaining float/integer levels.
         let per_texel = self
             .textures
             .get(&id)
-            .and_then(|t| t.level_format(face, level as usize))
+            .and_then(|t| t.level_format(face, level_index))
             .map_or(4, |fmt| match fmt {
                 TexFormat::R32F => 4,
                 TexFormat::Rg32F => 8,
@@ -1906,7 +1983,7 @@ impl GlContext {
             };
             (
                 tex.byte_size(),
-                tex.level_writable_extra_bytes(face, level as usize),
+                tex.level_writable_extra_bytes(face, level_index),
             )
         };
         if self.memory_bytes.saturating_add(extra) > self.max_memory_bytes {
@@ -1917,8 +1994,20 @@ impl GlContext {
         // `read_attachment_*` needs the evicted read target back before it reads pixels.
         self.ensure_fbo_hydrated(read_id);
         self.sync_framebuffer(read_id);
-        let mut bytes = self.read_attachment_rgba8(read_id, read_plane, x, y, width, height);
-        let level_index = level as usize;
+        let (fb_w, fb_h) = self.read_framebuffer_dims(read_id);
+        let sx0 = (x as i64).max(0).min(fb_w as i64);
+        let sy0 = (y as i64).max(0).min(fb_h as i64);
+        let sx1 = (x as i64 + width as i64).max(0).min(fb_w as i64);
+        let sy1 = (y as i64 + height as i64).max(0).min(fb_h as i64);
+        if sx1 <= sx0 || sy1 <= sy0 {
+            return;
+        }
+        let clip_w = (sx1 - sx0) as i32;
+        let clip_h = (sy1 - sy0) as i32;
+        let dst_x = (xoffset as i64 + (sx0 - x as i64)) as u32;
+        let dst_y = (yoffset as i64 + (sy0 - y as i64)) as u32;
+        let mut bytes =
+            self.read_attachment_rgba8(read_id, read_plane, sx0 as i32, sy0 as i32, clip_w, clip_h);
         if let Some(dst_fmt) = self
             .textures
             .get(&id)
@@ -1926,15 +2015,15 @@ impl GlContext {
         {
             mask_copied_rgba8(&mut bytes, dst_fmt);
         }
-        let width_u = width as u32;
-        let height_u = height as u32;
-        let needed = (width_u as usize)
-            .saturating_mul(height_u as usize)
+        let clip_w_u = clip_w as u32;
+        let clip_h_u = clip_h as u32;
+        let needed = (clip_w_u as usize)
+            .saturating_mul(clip_h_u as usize)
             .saturating_mul(4);
-        let replace_storage = xoffset == 0
-            && yoffset == 0
-            && width > 0
-            && height > 0
+        let replace_storage = dst_x == 0
+            && dst_y == 0
+            && clip_w > 0
+            && clip_h > 0
             && bytes.len() == needed
             && !self.texture_is_immutable(id)
             && self.textures.get(&id).is_some_and(|tex| {
@@ -1943,7 +2032,7 @@ impl GlContext {
                     && level_index == 0
                     && tex.mip_count() == 1
                     && !tex.is_float
-                    && tex.level_dims(face, level_index) == Some((width_u, height_u))
+                    && tex.level_dims(face, level_index) == Some((clip_w_u, clip_h_u))
                     && tex.level_format(face, level_index) == Some(TexFormat::Rgba8)
                     && tex.level_bytes(face, level_index) == needed
             });
@@ -1952,16 +2041,16 @@ impl GlContext {
                 return;
             };
             if replace_storage {
-                tex.set_from_rgba8(width_u, height_u, bytes);
+                tex.set_from_rgba8(clip_w_u, clip_h_u, bytes);
                 Ok(())
             } else {
                 tex.sub_image_2d_src(
                     face,
                     level_index,
-                    xoffset as u32,
-                    yoffset as u32,
-                    width_u,
-                    height_u,
+                    dst_x,
+                    dst_y,
+                    clip_w_u,
+                    clip_h_u,
                     constants::RGBA,
                     TexDataType::UnsignedByte,
                     &bytes,
@@ -1973,12 +2062,12 @@ impl GlContext {
             Ok(()) => {
                 let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
                 self.adjust_memory(old_total, new_total);
-                self.set_texture_level_zero(id, level as usize, false);
+                self.set_texture_level_zero(id, level_index, false);
             }
             Err(code) => self.set_error(code),
         }
         // Keep attached FBO shadows in sync with the patched level.
-        self.refresh_framebuffers_using_texture_image(id, face, level as usize, usize::MAX);
+        self.refresh_framebuffers_using_texture_image(id, face, level_index, usize::MAX);
     }
 
     pub fn create_sampler(&mut self) -> u32 {

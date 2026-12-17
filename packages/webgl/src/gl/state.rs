@@ -17,6 +17,8 @@ pub struct GlContext {
     pub(super) max_memory_bytes: usize,
     /// Opt-in quality/performance knobs; `GlQuality::exact()` by default.
     pub(super) quality: GlQuality,
+    /// Extensions enabled through `getExtension`, defaulting to none.
+    pub(super) enabled_extensions: EnabledExtensions,
     /// O(1) retained-byte counter, updated on every allocation and release.
     pub(super) memory_bytes: usize,
     pub(super) alpha: bool,
@@ -253,6 +255,7 @@ impl GlContext {
             display_size: None,
             max_memory_bytes,
             quality: GlQuality::exact(),
+            enabled_extensions: EnabledExtensions::default(),
             memory_bytes,
             alpha,
             premultiplied_alpha,
@@ -1221,6 +1224,30 @@ impl GlContext {
         match self.api {
             GlApi::WebGl1 => WEBGL1_EXTENSIONS,
             GlApi::WebGl2 => WEBGL2_EXTENSIONS,
+        }
+    }
+
+    /// Records that the page enabled a supported extension, matching ASCII case-insensitively.
+    pub fn enable_extension(&mut self, name: &str) {
+        let exts = &mut self.enabled_extensions;
+        if name.eq_ignore_ascii_case("EXT_color_buffer_float") {
+            exts.ext_color_buffer_float = true;
+        } else if name.eq_ignore_ascii_case("EXT_color_buffer_half_float") {
+            exts.ext_color_buffer_half_float = true;
+        } else if name.eq_ignore_ascii_case("OES_texture_float") {
+            exts.oes_texture_float = true;
+        } else if name.eq_ignore_ascii_case("OES_texture_float_linear") {
+            exts.oes_texture_float_linear = true;
+        } else if name.eq_ignore_ascii_case("OES_texture_half_float") {
+            exts.oes_texture_half_float = true;
+        } else if name.eq_ignore_ascii_case("OES_texture_half_float_linear") {
+            exts.oes_texture_half_float_linear = true;
+        } else if name.eq_ignore_ascii_case("WEBGL_depth_texture") {
+            exts.webgl_depth_texture = true;
+        } else if name.eq_ignore_ascii_case("EXT_sRGB") {
+            exts.ext_srgb = true;
+        } else if name.eq_ignore_ascii_case("EXT_texture_filter_anisotropic") {
+            exts.ext_texture_filter_anisotropic = true;
         }
     }
 

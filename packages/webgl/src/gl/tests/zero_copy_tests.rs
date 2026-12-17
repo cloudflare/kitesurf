@@ -426,6 +426,8 @@ fn balanced_generate_mipmap_cow_keeps_fbo_plane_intact() {
 
     ctx.active_texture(constants::TEXTURE0);
     ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.enable_extension("EXT_color_buffer_float");
+    ctx.enable_extension("OES_texture_float_linear");
     ctx.generate_mipmap(constants::TEXTURE_2D);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 

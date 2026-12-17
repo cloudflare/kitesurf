@@ -63,6 +63,7 @@ const bridge = vi.hoisted(() => ({
   uploadDomImageRectCalls: [] as unknown[][],
   uploadRgba8Calls: [] as unknown[][],
   canvasPixels: new Uint8Array(0),
+  enableExtensionCalls: [] as [number, string][],
   clearedCanvasIds: [] as number[],
   canvasFlushes: 0,
   attributes: new Map<number, string[]>(),
@@ -133,6 +134,9 @@ vi.mock("../src/state.js", async (importOriginal) => {
           bridge.endFrames += 1;
         },
         webglRelease: () => {},
+        webglEnableExtension: (nodeId: number, name: string) => {
+          bridge.enableExtensionCalls.push([nodeId, name]);
+        },
         clearCanvasPixels: (nodeId: number) => {
           bridge.clearedCanvasIds.push(nodeId);
         },
@@ -522,6 +526,7 @@ beforeEach(() => {
   bridge.uploadDomImageRectCalls.length = 0;
   bridge.uploadRgba8Calls.length = 0;
   bridge.canvasPixels = new Uint8Array(0);
+  bridge.enableExtensionCalls.length = 0;
   bridge.clearedCanvasIds.length = 0;
   bridge.canvasFlushes = 0;
   bridge.attributes.clear();
@@ -1416,6 +1421,26 @@ it("matches extension names case-insensitively and scopes them by WebGL version"
   }
   // Canonical mixed-case names survive the case-insensitive lookup.
   expect(gl1.getSupportedExtensions()).toContain("OES_vertex_array_object");
+});
+
+it("enables each supported extension once through the bridge", () => {
+  const gl2 = context();
+  expect(gl2.getExtension("OES_texture_float_linear")).not.toBeNull();
+  expect(bridge.enableExtensionCalls).toEqual([[1, "oes_texture_float_linear"]]);
+
+  expect(gl2.getExtension("oes_texture_float_linear")).not.toBeNull();
+  expect(bridge.enableExtensionCalls).toHaveLength(1);
+
+  expect(gl2.getExtension("OES_texture_float")).toBeNull();
+  expect(gl2.getExtension("NOT_A_WEBGL_EXTENSION")).toBeNull();
+  expect(bridge.enableExtensionCalls).toHaveLength(1);
+
+  const gl1 = webgl1Context();
+  expect(gl1.getExtension("OES_texture_float_linear")).not.toBeNull();
+  expect(bridge.enableExtensionCalls).toEqual([
+    [1, "oes_texture_float_linear"],
+    [2, "oes_texture_float_linear"],
+  ]);
 });
 
 it("flushes finish() and the read hook without ending the frame", () => {
