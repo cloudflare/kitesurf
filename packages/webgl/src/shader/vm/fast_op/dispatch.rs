@@ -21,7 +21,7 @@ use super::math_ops::{
 };
 use super::sample_ops::{
     exec_load_input_store_fast, exec_load_reg_indexed, exec_load_uniform_indexed,
-    exec_sample_2d_fast, exec_sample_2d_shadow_fast, exec_sample_escape_fast,
+    exec_sample_2d_fast, exec_sample_2d_shadow_cached, exec_sample_escape_fast,
     exec_sampler_other_fast, exec_vec_load, exec_vec_load_return_fast, exec_vec_store,
 };
 use super::span_ops::exec_uniform_span;
@@ -653,6 +653,7 @@ pub(in crate::shader::vm) fn run(
     let mut all_active = active_in.mask_all();
     let mut pc = 0usize;
     let mut back_jumps = 0u32;
+    let mut last_shadow = None;
 
     // Rare block entry/else/exit: one outlined wrapper keeps the shared ten-argument
     // `exec_loop_ctl` out of this frame. The returned word packs target, `sp` and `all_active`.
@@ -830,7 +831,14 @@ pub(in crate::shader::vm) fn run(
                 );
             }
             Tag::Sample2DShadow => {
-                exec_sample_2d_shadow_fast(&mut *regs.0, ctx, &masks.active, all_active, op);
+                exec_sample_2d_shadow_cached(
+                    &mut *regs.0,
+                    ctx,
+                    &masks.active,
+                    all_active,
+                    op,
+                    &mut last_shadow,
+                );
             }
             Tag::Sample2DLod | Tag::SampleCubeLod | Tag::TextureSize2D => {
                 exec_sampler_other_fast(&mut *regs.0, ctx, &masks.active, all_active, op);
@@ -2929,5 +2937,103 @@ mod dispatch_arm_tests {
         assert_eq!(compiled[0].tag(), Tag::MaxMin);
         assert_eq!(compiled[0].imm() & 0x100, 0);
         check_parity(&compiled, &ops, initial_regs(), true);
+    }
+}
+
+#[cfg(test)]
+mod shadow_cache_tests {
+    use super::*;
+    use crate::math::{Lane16, Lane4};
+    use crate::shader::ir::{FastShadowUnit, TextureSampler, MAX_MRT_OUTPUTS};
+    use crate::shader::vm::{Ctx, FastRegs, LaneMasks, Outs, FAST_REG_CAP};
+    use core::cell::Cell;
+
+    struct ShadowProbe {
+        depth: [f32; 4],
+        resolves: Cell<u32>,
+    }
+
+    impl TextureSampler for ShadowProbe {
+        fn sample_2d(&self, _sampler: u8, _u: Lane4, _v: Lane4) -> [Lane4; 4] {
+            [Lane4::zero(); 4]
+        }
+
+        fn sample_2d_lod(&self, _sampler: u8, _u: Lane4, _v: Lane4, _lod: Lane4) -> [Lane4; 4] {
+            [Lane4::zero(); 4]
+        }
+
+        fn sample_cube(&self, _sampler: u8, _x: Lane4, _y: Lane4, _z: Lane4) -> [Lane4; 4] {
+            [Lane4::zero(); 4]
+        }
+
+        fn texel_fetch_2d(&self, _sampler: u8, _x: Lane4, _y: Lane4, _lod: Lane4) -> [Lane4; 4] {
+            [Lane4::zero(); 4]
+        }
+
+        fn texture_size_2d(&self, _sampler: u8, _lod: i32) -> (f32, f32) {
+            (2.0, 2.0)
+        }
+
+        fn fast_shadow_unit(&self, sampler: u8) -> Option<FastShadowUnit<'_>> {
+            if sampler > 1 {
+                return None;
+            }
+            self.resolves.set(self.resolves.get() + 1);
+            Some(FastShadowUnit {
+                depth: &self.depth,
+                width: 2,
+                height: 2,
+                y_flipped: false,
+                linear: false,
+                func: 0x0203,
+            })
+        }
+    }
+
+    #[test]
+    fn consecutive_shadow_taps_reuse_cached_unit_and_resolve_per_sampler() {
+        let probe = ShadowProbe {
+            depth: [0.25, 0.5, 0.75, 0.25],
+            resolves: Cell::new(0),
+        };
+        let ctx = Ctx {
+            uniforms: &[],
+            samplers: &probe,
+            builtins: &[],
+            inputs: &[],
+            const_pool: &[],
+            fragment: true,
+            deriv_scale: 1.0,
+        };
+        let op = |dst: u8, sampler: u8| FastOp::new(Tag::Sample2DShadow, dst, 1, 2, 3, sampler, 0);
+        let fast_ops = [op(0, 0), op(0, 0), op(0, 0), op(4, 1), op(4, 1), op(8, 2)];
+        let mut regs = [Lane16::zero(); FAST_REG_CAP];
+        regs[1] = Lane16::splat_f32(0.5);
+        regs[2] = Lane16::splat_f32(0.5);
+        regs[3] = Lane16::splat_f32(0.5);
+        let mut frag = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+        let mut outs = Outs {
+            vert: None,
+            frag: Some(&mut frag),
+        };
+        let mut masks = LaneMasks::new();
+        let _ = run(
+            &fast_ops,
+            &[],
+            FastRegs(&mut regs),
+            &mut masks,
+            &ctx,
+            &mut outs,
+            Lane16::all_ones(),
+        );
+        // Sampler 0 and 1 each resolve once across their repeated taps; sampler 2 falls back.
+        assert_eq!(probe.resolves.get(), 2);
+        let zero = Lane16::zero().to_array().map(f32::to_bits);
+        assert_eq!(regs[0].to_array().map(f32::to_bits), zero);
+        assert_eq!(regs[4].to_array().map(f32::to_bits), zero);
+        assert_eq!(
+            regs[8].to_array().map(f32::to_bits),
+            Lane16::splat_f32(1.0).to_array().map(f32::to_bits)
+        );
     }
 }

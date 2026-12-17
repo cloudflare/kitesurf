@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use crate::shader::ir::FastShadowUnit;
 
 impl TextureSampler for BoundSamplers<'_> {
     fn sample_2d_16(
@@ -19,6 +20,11 @@ impl TextureSampler for BoundSamplers<'_> {
     fn fast_2d_unit(&self, sampler: u8) -> Option<Fast2DUnit<'_>> {
         let (tex, state) = self.get(sampler)?;
         resolve_fast_2d(tex, state)
+    }
+
+    fn fast_shadow_unit(&self, sampler: u8) -> Option<FastShadowUnit<'_>> {
+        let (tex, state) = self.get(sampler)?;
+        resolve_fast_shadow(tex, state)
     }
 
     fn separable_2d_level(&self, sampler: u8) -> Option<(&MipLevel, &SamplerState)> {

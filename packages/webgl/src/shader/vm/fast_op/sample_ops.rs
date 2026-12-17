@@ -9,7 +9,7 @@ use super::super::{
 use super::dispatch::{exec_return_vec4_slow, ExitState};
 use super::{FastOp, Tag};
 use crate::math::{Lane16, Lane4};
-use crate::shader::ir::Op;
+use crate::shader::ir::{FastShadowUnit, Op};
 
 /// Splits the register file into the two sampler inputs and a mutable four-register window.
 /// Returns `None` when an input overlaps the window or the window leaves the file.
@@ -494,15 +494,16 @@ pub(super) fn exec_sample_escape_fast(
     }
 }
 
-/// `Sample2DShadow` direct path: one sampler call merged into `dst` for the active lanes,
-/// matching the cold escape's active-mask handling without the wide-op indirection.
+/// `Sample2DShadow` direct path with a one-slot unit cache: consecutive taps on the same
+/// shadow sampler skip resolving the level, wrap, filter and compare on every call.
 #[inline(never)]
-pub(super) fn exec_sample_2d_shadow_fast(
+pub(super) fn exec_sample_2d_shadow_cached<'a>(
     regs: &mut [Lane16; FAST_REG_CAP],
-    ctx: &Ctx<'_>,
+    ctx: &Ctx<'a>,
     active: &Lane16,
     all_active: bool,
     op: FastOp,
+    last_shadow: &mut Option<(u8, FastShadowUnit<'a>)>,
 ) {
     if !all_active && !active.mask_any() {
         return;
@@ -513,16 +514,48 @@ pub(super) fn exec_sample_2d_shadow_fast(
         usize::from(op.c()),
         usize::from(op.d()),
     );
-    let value = ctx.samplers.sample_2d_shadow_16(
-        usize::from(op.e()),
-        &regs[u],
-        &regs[v],
-        &regs[rz],
-        active,
-    );
+    let sampler = op.e();
+    if let Some((cached, unit)) = last_shadow.as_ref() {
+        if *cached == sampler {
+            let value = unit.sample_16(&regs[u], &regs[v], &regs[rz], active);
+            regs[dst] = if all_active {
+                value
+            } else {
+                Lane16::select(*active, value, regs[dst])
+            };
+            return;
+        }
+    }
+    let value = if let Some(unit) = ctx.samplers.fast_shadow_unit(sampler) {
+        let value = unit.sample_16(&regs[u], &regs[v], &regs[rz], active);
+        *last_shadow = Some((sampler, unit));
+        value
+    } else {
+        ctx.samplers.sample_2d_shadow_16(
+            usize::from(sampler),
+            &regs[u],
+            &regs[v],
+            &regs[rz],
+            active,
+        )
+    };
     regs[dst] = if all_active {
         value
     } else {
         Lane16::select(*active, value, regs[dst])
     };
+}
+
+/// `Sample2DShadow` direct path: one sampler call merged into `dst` for the active lanes,
+/// matching the cold escape's active-mask handling without the wide-op indirection.
+#[inline(never)]
+pub(super) fn exec_sample_2d_shadow_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    ctx: &Ctx<'_>,
+    active: &Lane16,
+    all_active: bool,
+    op: FastOp,
+) {
+    let mut last_shadow = None;
+    exec_sample_2d_shadow_cached(regs, ctx, active, all_active, op, &mut last_shadow);
 }

@@ -1202,6 +1202,18 @@ impl RawShader {
     }
 }
 
+/// One bound `sampler2DShadow` unit resolved once for a run of taps that share a sampler, so a
+/// multi-tap shadow loop skips the level, wrap, filter and compare dispatch on every tap.
+#[derive(Clone, Copy)]
+pub struct FastShadowUnit<'a> {
+    pub(crate) depth: &'a [f32],
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) y_flipped: bool,
+    pub(crate) linear: bool,
+    pub(crate) func: u32,
+}
+
 /// Texture lookup contract called by the SIMD shader VM for each 2x2 quad (`Lane4`).
 pub trait TextureSampler {
     /// True when a bound sampler samples mipmaps or uses different min/mag filters, so its
@@ -1232,6 +1244,12 @@ pub trait TextureSampler {
     /// Resolves one bound unit to a kernel a run of taps on that unit can reuse, so a
     /// multi-tap shader resolves the level, filter and wrap once instead of once per tap.
     fn fast_2d_unit(&self, _sampler: u8) -> Option<crate::texture::Fast2DUnit<'_>> {
+        None
+    }
+
+    /// Resolves one bound shadow unit to the tight clamp depth kernel a tap run can reuse,
+    /// so a multi-tap shadow loop resolves the level and compare once instead of per tap.
+    fn fast_shadow_unit(&self, _sampler: u8) -> Option<FastShadowUnit<'_>> {
         None
     }
 

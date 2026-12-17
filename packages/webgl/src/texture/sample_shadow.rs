@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use crate::shader::ir::FastShadowUnit;
 
 /// Decodes a `GL_TEXTURE_COMPARE_FUNC` and applies ES 3.0 §3.8.14 Table 3.21:
 /// the comparison is `D_ref op D_t`, so `ref_z` is the left operand and the
@@ -590,13 +591,82 @@ pub(super) const SHADOW_DEPTH_CLAMP: [ShadowDepthClampFn; 2] = [
     sample_shadow_depth_linear_clamp_16,
 ];
 
+/// Resolves a bound unit to the tight clamp depth kernel a tap run can reuse. Conditions
+/// mirror [`sample_shadow_depth_clamp_16`] plus the `CompareRefToTexture`, matching-filter,
+/// base-level-zero subset; anything else keeps the general shadow path.
+pub(super) fn resolve_fast_shadow<'a>(
+    tex: &'a Texture,
+    state: &SamplerState,
+) -> Option<FastShadowUnit<'a>> {
+    if tex.target != TextureTarget::Tex2D || state.base_level != 0 {
+        return None;
+    }
+    if state.wrap_s != WrapMode::ClampToEdge || state.wrap_t != WrapMode::ClampToEdge {
+        return None;
+    }
+    if state.compare_mode != 0x884E || state.min_filter != state.mag_filter {
+        return None;
+    }
+    let func = state.compare_func;
+    if func != 0x0201 && func != 0x0203 {
+        return None;
+    }
+    let (window, dims) = tex.level_window(0, state)?;
+    let level = window.first()?;
+    let (w, h) = dims;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let TexelData::Depth(data) = &level.data else {
+        return None;
+    };
+    let count = (w as usize).saturating_mul(h as usize);
+    if count == 0 || data.len() < count {
+        return None;
+    }
+    Some(FastShadowUnit {
+        depth: data.get(..count)?,
+        width: w,
+        height: h,
+        y_flipped: level.y_flipped(),
+        linear: state.min_filter == FilterMode::Linear,
+        func,
+    })
+}
+
+impl FastShadowUnit<'_> {
+    /// Samples each live quad of a 16-lane batch, on the kernel
+    /// [`sample_2d_shadow_16_impl`] would have reached for this resolved unit.
+    #[inline(never)]
+    pub fn sample_16(&self, u: &Lane16, v: &Lane16, ref_z: &Lane16, active: &Lane16) -> Lane16 {
+        let v_flipped;
+        let v_fast = if self.y_flipped {
+            v_flipped = Lane16::splat_f32(1.0).sub(*v);
+            &v_flipped
+        } else {
+            v
+        };
+        SHADOW_DEPTH_CLAMP[usize::from(self.linear)](
+            self.depth,
+            self.width as usize,
+            (self.width - 1) as i32,
+            (self.height - 1) as i32,
+            u,
+            v_fast,
+            ref_z,
+            active,
+            self.func,
+        )
+    }
+}
+
 /// Tight `sampler2DShadow` batch for compact depth levels with `CLAMP_TO_EDGE` wraps and
 /// LESS/LEQUAL compares; `None` for other wraps, compare functions, or truncated storage.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sample_shadow_depth_clamp_16(
-    tex: &Texture,
     state: &SamplerState,
+    level: &MipLevel,
     u: &Lane16,
     v: &Lane16,
     ref_z: &Lane16,
@@ -605,9 +675,7 @@ pub(super) fn sample_shadow_depth_clamp_16(
     if state.wrap_s != WrapMode::ClampToEdge || state.wrap_t != WrapMode::ClampToEdge {
         return None;
     }
-    let (window, dims) = tex.level_window(0, state)?;
-    let level = window.first()?;
-    let (w, h) = dims;
+    let (w, h) = (level.width, level.height);
     if w == 0 || h == 0 {
         return None;
     }
@@ -642,20 +710,18 @@ pub(super) fn sample_shadow_depth_clamp_16(
     ))
 }
 
-/// Batched shadow entry: resolves the window and depth source once per 16-lane batch.
+/// Batched shadow entry for a resolved level: the generic format kernels for one 16-lane batch.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sample_2d_shadow_16_fast(
-    tex: &Texture,
     state: &SamplerState,
+    level: &MipLevel,
     u: &Lane16,
     v: &Lane16,
     ref_z: &Lane16,
     active: &Lane16,
 ) -> Option<Lane16> {
-    let (window, dims) = tex.level_window(0, state)?;
-    let level = window.first()?;
-    let (w, h) = dims;
+    let (w, h) = (level.width, level.height);
     if w == 0 || h == 0 {
         return Some(Lane16([Lane4::zero(); 4]));
     }
@@ -812,7 +878,7 @@ pub(super) fn sample_2d_shadow_pair(
 /// Shadow-kernel dispatch table: the runtime index keeps `wasm-opt -O3` from folding the
 /// generic format kernels into `sample_2d_shadow_16_impl`.
 pub(super) type ShadowFastFn =
-    fn(&Texture, &SamplerState, &Lane16, &Lane16, &Lane16, &Lane16) -> Option<Lane16>;
+    fn(&SamplerState, &MipLevel, &Lane16, &Lane16, &Lane16, &Lane16) -> Option<Lane16>;
 
 pub(super) const SHADOW_FAST: [ShadowFastFn; 2] =
     [sample_shadow_depth_clamp_16, sample_2d_shadow_16_fast];
@@ -828,12 +894,16 @@ pub(super) fn sample_2d_shadow_16_impl(
     ref_z: &Lane16,
     active: &Lane16,
 ) -> Lane16 {
-    let clamp = state.wrap_s == WrapMode::ClampToEdge && state.wrap_t == WrapMode::ClampToEdge;
-    let idx = usize::from(!clamp);
-    let flipped = tex
-        .level_window(0, state)
-        .and_then(|(window, _)| window.first())
-        .is_some_and(MipLevel::y_flipped);
+    let Some((window, (w, h))) = tex.level_window(0, state) else {
+        return Lane16([Lane4::zero(); 4]);
+    };
+    if w == 0 || h == 0 {
+        return Lane16([Lane4::zero(); 4]);
+    }
+    let Some(level) = window.first() else {
+        return Lane16([Lane4::zero(); 4]);
+    };
+    let flipped = level.y_flipped();
     let v_flipped;
     let v_fast = if flipped {
         v_flipped = Lane16::splat_f32(1.0).sub(*v);
@@ -841,10 +911,12 @@ pub(super) fn sample_2d_shadow_16_impl(
     } else {
         v
     };
-    if let Some(result) = SHADOW_FAST[idx](tex, state, u, v_fast, ref_z, active) {
+    let clamp = state.wrap_s == WrapMode::ClampToEdge && state.wrap_t == WrapMode::ClampToEdge;
+    let idx = usize::from(!clamp);
+    if let Some(result) = SHADOW_FAST[idx](state, level, u, v_fast, ref_z, active) {
         return result;
     }
-    if let Some(result) = SHADOW_FAST[idx ^ 1](tex, state, u, v_fast, ref_z, active) {
+    if let Some(result) = SHADOW_FAST[idx ^ 1](state, level, u, v_fast, ref_z, active) {
         return result;
     }
     sample_2d_shadow_16_scalar(tex, state, u, v, ref_z, active)
@@ -865,4 +937,204 @@ pub(super) fn sample_2d_shadow_16_scalar(
     let lo = sample_2d_shadow_pair(tex, state, u, v, ref_z, active, 0, 1);
     let hi = sample_2d_shadow_pair(tex, state, u, v, ref_z, active, 2, 3);
     Lane16([lo[0], lo[1], hi[0], hi[1]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader::ir::TextureSampler;
+
+    fn depth_texture(width: u32, height: u32, flipped: bool) -> Texture {
+        let depths: Vec<f32> = (0..(width * height) as usize)
+            .map(|i| ((i * 7) % 17) as f32 / 16.0)
+            .collect();
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        if flipped {
+            tex.upload_depth_f32_topdown(0, 0, width, height, &depths);
+        } else {
+            tex.upload_depth_f32(0, 0, width, height, &depths)
+                .expect("depth upload");
+        }
+        tex
+    }
+
+    fn clamp_shadow_state(filter: FilterMode, compare_func: u32) -> SamplerState {
+        SamplerState {
+            min_filter: filter,
+            mag_filter: filter,
+            mip_filter: MipFilterMode::None,
+            wrap_s: WrapMode::ClampToEdge,
+            wrap_t: WrapMode::ClampToEdge,
+            compare_mode: 0x884E,
+            compare_func,
+            ..SamplerState::default()
+        }
+    }
+
+    fn rotated_coords(coords: &[f32; 16], stride: usize) -> Lane16 {
+        Lane16::from_array(core::array::from_fn(|i| {
+            coords[(i * stride + 1) % coords.len()]
+        }))
+    }
+
+    const COORDS: [f32; 16] = [
+        -1.5,
+        -0.25,
+        0.0,
+        0.0625,
+        0.5,
+        0.999,
+        1.0,
+        1.25,
+        2.0,
+        3.5,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -0.0,
+        1e30,
+        -1e30,
+    ];
+
+    fn active_masks() -> [Lane16; 3] {
+        [
+            Lane16::all_ones(),
+            Lane16([
+                Lane4::all_ones(),
+                Lane4::from_f32s(1.0, 0.0, 1.0, 0.0),
+                Lane4::zero(),
+                Lane4::from_f32s(0.0, 1.0, 0.0, 1.0),
+            ]),
+            Lane16::zero(),
+        ]
+    }
+
+    #[test]
+    fn fast_shadow_unit_matches_bound_shadow_16() {
+        let u = rotated_coords(&COORDS, 1);
+        let v = rotated_coords(&COORDS, 5);
+        let refs = Lane16::from_array(core::array::from_fn(|i| match i % 4 {
+            0 => 0.0,
+            1 => 0.25,
+            2 => 0.5,
+            _ => 0.75,
+        }));
+        let masks = active_masks();
+        for &(w, h) in &[(1u32, 1u32), (4, 4), (5, 3), (8, 8)] {
+            for &flipped in &[false, true] {
+                let tex = depth_texture(w, h, flipped);
+                for filter in [FilterMode::Nearest, FilterMode::Linear] {
+                    for func in [0x0201u32, 0x0203] {
+                        let state = clamp_shadow_state(filter, func);
+                        let mut bound = BoundSamplers::new();
+                        assert!(bound.bind(0, &tex, state));
+                        let unit = bound.fast_shadow_unit(0).expect("fast shadow unit");
+                        for active in &masks {
+                            let want = bound.sample_2d_shadow_16(0, &u, &v, &refs, active);
+                            let got = unit.sample_16(&u, &v, &refs, active);
+                            assert_eq!(
+                                got.to_array().map(f32::to_bits),
+                                want.to_array().map(f32::to_bits),
+                                "{w}x{h} flipped={flipped} {filter:?} {func:#x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_shadow_unit_applies_y_flip() {
+        let u = Lane16::splat_f32(0.5);
+        let v = Lane16::splat_f32(0.25);
+        let refs = Lane16::splat_f32(0.75);
+        let active = Lane16::all_ones();
+        let state = clamp_shadow_state(FilterMode::Nearest, 0x0203);
+        let mut plain = BoundSamplers::new();
+        let plain_tex = depth_texture(4, 4, false);
+        assert!(plain.bind(0, &plain_tex, state));
+        let plain_out = plain
+            .fast_shadow_unit(0)
+            .expect("plain unit")
+            .sample_16(&u, &v, &refs, &active);
+        let mut flipped = BoundSamplers::new();
+        let flipped_tex = depth_texture(4, 4, true);
+        assert!(flipped.bind(0, &flipped_tex, state));
+        let flipped_out = flipped
+            .fast_shadow_unit(0)
+            .expect("flipped unit")
+            .sample_16(&u, &v, &refs, &active);
+        assert_ne!(
+            plain_out.to_array().map(f32::to_bits),
+            flipped_out.to_array().map(f32::to_bits),
+            "y_flipped must reach the fast kernel"
+        );
+    }
+
+    #[test]
+    fn fast_shadow_unit_rejects_non_clamp_compare_and_non_depth() {
+        let tex = depth_texture(4, 4, false);
+        let base = clamp_shadow_state(FilterMode::Linear, 0x0203);
+        let mut bound = BoundSamplers::new();
+
+        let mut repeat = base;
+        repeat.wrap_s = WrapMode::Repeat;
+        assert!(bound.bind(0, &tex, repeat));
+        assert!(bound.fast_shadow_unit(0).is_none(), "REPEAT stays general");
+
+        let mut no_compare = base;
+        no_compare.compare_mode = 0;
+        assert!(bound.bind(0, &tex, no_compare));
+        assert!(
+            bound.fast_shadow_unit(0).is_none(),
+            "CompareMode::None stays general"
+        );
+
+        let mut rgba = Texture::new(TextureTarget::Tex2D);
+        rgba.upload_rgba32f(0, 0, 4, 4, &[0.25; 64])
+            .expect("rgba32f upload");
+        assert!(bound.bind(0, &rgba, base));
+        assert!(
+            bound.fast_shadow_unit(0).is_none(),
+            "non-depth storage stays general"
+        );
+
+        let mut greater = base;
+        greater.compare_func = 0x0204;
+        assert!(bound.bind(0, &tex, greater));
+        assert!(bound.fast_shadow_unit(0).is_none(), "GREATER stays general");
+
+        let mut dual = base;
+        dual.mag_filter = FilterMode::Nearest;
+        assert!(bound.bind(0, &tex, dual));
+        assert!(
+            bound.fast_shadow_unit(0).is_none(),
+            "dual filter stays general"
+        );
+
+        let mut base_one = base;
+        base_one.base_level = 1;
+        assert!(bound.bind(0, &tex, base_one));
+        assert!(
+            bound.fast_shadow_unit(0).is_none(),
+            "base_level 1 stays general"
+        );
+
+        assert!(bound.bind(0, &tex, base));
+        let unit = bound.fast_shadow_unit(0).expect("clamp depth unit");
+        let u = Lane16::splat_f32(0.5);
+        let v = Lane16::splat_f32(0.5);
+        let rz = Lane16::splat_f32(0.5);
+        let active = Lane16::all_ones();
+        assert_eq!(
+            unit.sample_16(&u, &v, &rz, &active)
+                .to_array()
+                .map(f32::to_bits),
+            bound
+                .sample_2d_shadow_16(0, &u, &v, &rz, &active)
+                .to_array()
+                .map(f32::to_bits)
+        );
+    }
 }
