@@ -2499,6 +2499,41 @@ it("routes WebGL 2 explicit-size canvas uploads to webglUploadDomImageRect", () 
   expect(bridge.execs).toHaveLength(0);
 });
 
+it("unwraps OffscreenCanvas backing canvases for WebGL uploads and flushes them", () => {
+  const gl = context();
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const rgba = constant(gl, "RGBA");
+  const unsignedByte = constant(gl, "UNSIGNED_BYTE");
+  let flushed = 0;
+  const backing = {
+    _id: 43,
+    width: 2,
+    height: 2,
+    __ks2dCtx: {
+      __ksFlushForRead() {
+        flushed += 1;
+      },
+    },
+  };
+  const offscreen = { __ksBackingCanvas: backing };
+  const calls = recordDomImageRectUploads();
+
+  gl.texImage2D(texture2d, 0, rgba, rgba, unsignedByte, offscreen);
+  gl.texSubImage2D(texture2d, 0, 0, 0, rgba, unsignedByte, offscreen);
+  gl.flush();
+
+  expect(flushed).toBe(2);
+  expect(calls).toEqual([
+    [1, texture2d, 0, rgba, undefined, undefined, 1, rgba, unsignedByte, false, false, 0, 0, 0, 43],
+    [1, texture2d, 0, rgba, undefined, undefined, 1, rgba, unsignedByte, true, false, 0, 0, 0, 43],
+  ]);
+
+  // Negative control: an object without _id or __ksBackingCanvas does not trigger a DOM upload.
+  calls.length = 0;
+  gl.texImage2D(texture2d, 0, rgba, rgba, unsignedByte, {});
+  expect(calls).toHaveLength(0);
+});
+
 it("routes WebGL 2 texImage3D and texSubImage3D ImageData through webglUploadRgba8", () => {
   const gl = context();
   const texture3d = constant(gl, "TEXTURE_3D");

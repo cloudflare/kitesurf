@@ -1081,9 +1081,16 @@ function bitmapPixels(bitmap: object): { width: number; height: number; data: Ui
   }
 }
 
+function unwrapDomSource(value: unknown): unknown {
+  if (typeof value !== "object" || value === null) return value;
+  const backing = Reflect.get(value, "__ksBackingCanvas");
+  return typeof backing === "object" && backing !== null ? backing : value;
+}
+
 function nodeIdOf(value: unknown): number {
-  if (typeof value !== "object" || value === null) return -1;
-  const id = Reflect.get(value, "_id");
+  const target = unwrapDomSource(value);
+  if (typeof target !== "object" || target === null) return -1;
+  const id = Reflect.get(target, "_id");
   return typeof id === "number" && id >= 0 ? id : -1;
 }
 
@@ -1736,8 +1743,9 @@ class WebGlContextBase {
 
   // A <canvas> source may still hold queued 2D or WebGL commands; drain them before the read.
   #flushSourceForRead(source: unknown): void {
-    if (source === this.#canvas) return;
-    flushCanvasSource(source);
+    const target = unwrapDomSource(source);
+    if (target === this.#canvas) return;
+    flushCanvasSource(target);
   }
 
   #markTainted(): void {
