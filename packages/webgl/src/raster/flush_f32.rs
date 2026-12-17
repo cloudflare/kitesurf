@@ -592,7 +592,9 @@ impl<'a> Raster<'a> {
             Lane4::zero()
         };
         let alpha_one = Lane4::from_bits([0, 0, 0, 1.0f32.to_bits()]);
+        // Full coverage and early-Z masks pack as 0x0F0F; reject other first quads early.
         if n == VRS_QUADS
+            && batch.vrs_mask[0] == 0x0F0F
             && vrs_f32_full_row(batch, width, height)
             && flush_vrs_f32_row::<ADDITIVE>(
                 batch,
@@ -606,7 +608,7 @@ impl<'a> Raster<'a> {
         {
             return;
         }
-        flush_vrs_f32_generic(
+        flush_vrs_f32_generic_dispatch(
             batch,
             floats,
             reborrow_depth(&mut depth_slice),
@@ -627,11 +629,20 @@ fn reborrow_depth<'a, 'b: 'a>(depth: &'a mut Option<&'b mut [f32]>) -> Option<&'
     }
 }
 
-/// Non-contiguous, partial, or clipped VRS batches; outlined so the full-row fast path
-/// stays compact and the monomorphized quad loop has two callers and never gets inlined.
+type VrsF32GenericFn =
+    for<'a, 'b, 'c> fn(&'a Batch, &'b mut [f32], Option<&'c mut [f32]>, usize, usize, bool);
+
+/// Runtime-indexed table keeps `wasm-opt` from inlining both generic VRS F32
+/// monomorphizations into the row fast path.
+const VRS_F32_GENERIC: [VrsF32GenericFn; 2] = [
+    flush_vrs_f32_generic::<false>,
+    flush_vrs_f32_generic::<true>,
+];
+
+/// Dispatches to the generic VRS F32 loop through a runtime-indexed table.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn flush_vrs_f32_generic(
+fn flush_vrs_f32_generic_dispatch(
     batch: &Batch,
     floats: &mut [f32],
     depth: Option<&mut [f32]>,
@@ -640,23 +651,24 @@ fn flush_vrs_f32_generic(
     force: bool,
     additive: bool,
 ) {
-    if additive {
-        flush_vrs_f32_generic_loop::<true>(batch, floats, depth, width, height, force);
-    } else {
-        flush_vrs_f32_generic_loop::<false>(batch, floats, depth, width, height, force);
-    }
+    VRS_F32_GENERIC[usize::from(additive)](batch, floats, depth, width, height, force);
 }
 
-/// Slot-rolled generic VRS flush for non-contiguous, partial, or clipped batches.
-#[inline(always)]
-fn flush_vrs_f32_generic_loop<const ADDITIVE: bool>(
+/// Non-contiguous, partial, or clipped VRS batches; outlined so the full-row fast path
+/// stays compact. Full quads run inline per lane; masked or clipped quads take the cold path.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn flush_vrs_f32_generic<const ADDITIVE: bool>(
     batch: &Batch,
     floats: &mut [f32],
-    mut depth: Option<&mut [f32]>,
+    depth: Option<&mut [f32]>,
     width: usize,
     height: usize,
     force: bool,
 ) {
+    if let Some(buf) = depth {
+        flush_vrs_f32_generic_depth(batch, buf, width, height);
+    }
     let n = batch.vrs_quads.min(VRS_QUADS);
     let alpha_mask = if ADDITIVE && force {
         Lane4::from_bits([0, 0, 0, u32::MAX])
@@ -664,74 +676,207 @@ fn flush_vrs_f32_generic_loop<const ADDITIVE: bool>(
         Lane4::zero()
     };
     let alpha_one = Lane4::from_bits([0, 0, 0, 1.0f32.to_bits()]);
-    let force_mask = Lane4::from_bits([0u32.wrapping_sub(u32::from(force)); 4]);
-    let one_lane = Lane4::splat_f32(1.0);
-    for slot in 0..QUADS_PER_BATCH {
+    'slot: for slot in 0..QUADS_PER_BATCH {
         let q0 = slot * 4;
         if q0 >= n {
             break;
         }
-        let alpha = Lane4::select(force_mask, one_lane, batch.outs[0][3].0[slot]);
+        let alpha = if force {
+            Lane4::splat_f32(1.0)
+        } else {
+            batch.outs[0][3].0[slot]
+        };
         let [c0, c1, c2, c3] = Lane4::transpose4([
             batch.outs[0][0].0[slot],
             batch.outs[0][1].0[slot],
             batch.outs[0][2].0[slot],
             alpha,
         ]);
-        flush_vrs_f32_quad::<ADDITIVE>(
-            batch,
-            q0,
-            c0,
-            floats,
-            depth.as_deref_mut(),
-            width,
-            height,
-            force,
-            alpha_mask,
-            alpha_one,
-        );
-        if q0 + 1 < n {
-            flush_vrs_f32_quad::<ADDITIVE>(
+        if !flush_vrs_f32_lane_inline::<ADDITIVE>(
+            batch, q0, c0, floats, width, height, alpha_mask, alpha_one,
+        ) {
+            flush_vrs_f32_slot_tail::<ADDITIVE>(batch, q0, floats, width, height, force);
+            continue 'slot;
+        }
+        if q0 + 1 < n
+            && !flush_vrs_f32_lane_inline::<ADDITIVE>(
                 batch,
                 q0 + 1,
                 c1,
                 floats,
-                depth.as_deref_mut(),
                 width,
                 height,
-                force,
                 alpha_mask,
                 alpha_one,
-            );
+            )
+        {
+            flush_vrs_f32_slot_tail::<ADDITIVE>(batch, q0 + 1, floats, width, height, force);
+            continue 'slot;
         }
-        if q0 + 2 < n {
-            flush_vrs_f32_quad::<ADDITIVE>(
+        if q0 + 2 < n
+            && !flush_vrs_f32_lane_inline::<ADDITIVE>(
                 batch,
                 q0 + 2,
                 c2,
                 floats,
-                depth.as_deref_mut(),
                 width,
                 height,
-                force,
                 alpha_mask,
                 alpha_one,
-            );
+            )
+        {
+            flush_vrs_f32_slot_tail::<ADDITIVE>(batch, q0 + 2, floats, width, height, force);
+            continue 'slot;
         }
-        if q0 + 3 < n {
-            flush_vrs_f32_quad::<ADDITIVE>(
+        if q0 + 3 < n
+            && !flush_vrs_f32_lane_inline::<ADDITIVE>(
                 batch,
                 q0 + 3,
                 c3,
                 floats,
-                depth.as_deref_mut(),
                 width,
                 height,
-                force,
                 alpha_mask,
                 alpha_one,
-            );
+            )
+        {
+            flush_vrs_f32_slot_tail::<ADDITIVE>(batch, q0 + 3, floats, width, height, force);
+            continue 'slot;
         }
+    }
+}
+
+/// Writes full-resolution depth for a generic VRS batch in quad order.
+#[inline(never)]
+fn flush_vrs_f32_generic_depth(batch: &Batch, buf: &mut [f32], width: usize, height: usize) {
+    let n = batch.vrs_quads.min(VRS_QUADS);
+    for q in 0..n {
+        let m = vrs_mask_ok(batch.vrs_mask[q]);
+        if m == 0 {
+            continue;
+        }
+        let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
+        let zs = sanitize_depth_lane(batch.vrs_depth[q]).to_f32s();
+        let in_bounds =
+            px0 >= 0 && py0 >= 0 && (px0 as usize) + 1 < width && (py0 as usize) + 1 < height;
+        if m == 0xF && in_bounds {
+            let base = py0 as usize * width + px0 as usize;
+            store_depth_row2(buf, base, zs[0], zs[1]);
+            store_depth_row2(buf, base + width, zs[2], zs[3]);
+            continue;
+        }
+        let mut bits = m;
+        while bits != 0 {
+            let li = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let px = px0 + (li as i32 & 1);
+            let py = py0 + (li as i32 >> 1);
+            if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
+                continue;
+            }
+            if let Some(slot) = buf.get_mut(py as usize * width + px as usize) {
+                *slot = zs[li & 3];
+            }
+        }
+    }
+}
+
+/// Writes one quad's two colour row pairs from its shared `Lane4` colour.
+#[inline(always)]
+fn write_vrs_f32_quad_rows<const ADDITIVE: bool>(
+    floats: &mut [f32],
+    base: usize,
+    width: usize,
+    color: Lane4,
+    alpha_mask: Lane4,
+    alpha_one: Lane4,
+) {
+    let top = base * 4;
+    let bot = (base + width) * 4;
+    if ADDITIVE {
+        add_f32_row_pair(floats, top, color, alpha_mask, alpha_one);
+        add_f32_row_pair(floats, bot, color, alpha_mask, alpha_one);
+    } else {
+        store_f32_row_pair(floats, top, color);
+        store_f32_row_pair(floats, bot, color);
+    }
+}
+
+/// Writes one full-quad VRS quad inline; returns false when the quad needs the cold tail.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn flush_vrs_f32_lane_inline<const ADDITIVE: bool>(
+    batch: &Batch,
+    q: usize,
+    color: Lane4,
+    floats: &mut [f32],
+    width: usize,
+    height: usize,
+    alpha_mask: Lane4,
+    alpha_one: Lane4,
+) -> bool {
+    let m = vrs_mask_ok(batch.vrs_mask[q]);
+    if m == 0 {
+        return true;
+    }
+    let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
+    let in_bounds =
+        px0 >= 0 && py0 >= 0 && (px0 as usize) + 1 < width && (py0 as usize) + 1 < height;
+    if m != 0xF || !in_bounds {
+        return false;
+    }
+    let base = py0 as usize * width + px0 as usize;
+    write_vrs_f32_quad_rows::<ADDITIVE>(floats, base, width, color, alpha_mask, alpha_one);
+    true
+}
+
+/// Cold remainder of a VRS slot after a masked or clipped quad; preserves quad order.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn flush_vrs_f32_slot_tail<const ADDITIVE: bool>(
+    batch: &Batch,
+    q_start: usize,
+    floats: &mut [f32],
+    width: usize,
+    height: usize,
+    force: bool,
+) {
+    let n = batch.vrs_quads.min(VRS_QUADS);
+    let end = (((q_start >> 2) + 1) * 4).min(n);
+    let alpha_mask = if ADDITIVE && force {
+        Lane4::from_bits([0, 0, 0, u32::MAX])
+    } else {
+        Lane4::zero()
+    };
+    let alpha_one = Lane4::from_bits([0, 0, 0, 1.0f32.to_bits()]);
+    for q in q_start..end {
+        let m = vrs_mask_ok(batch.vrs_mask[q]);
+        if m == 0 {
+            continue;
+        }
+        let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
+        let in_bounds =
+            px0 >= 0 && py0 >= 0 && (px0 as usize) + 1 < width && (py0 as usize) + 1 < height;
+        if m == 0xF && in_bounds {
+            let slot = (q >> 2) & QUAD_MASK;
+            let lane = q & 3;
+            let a = if force {
+                1.0
+            } else {
+                lane_of(batch.outs[0][3].0[slot], lane)
+            };
+            let color = Lane4::from_f32s(
+                lane_of(batch.outs[0][0].0[slot], lane),
+                lane_of(batch.outs[0][1].0[slot], lane),
+                lane_of(batch.outs[0][2].0[slot], lane),
+                a,
+            );
+            let base = py0 as usize * width + px0 as usize;
+            write_vrs_f32_quad_rows::<ADDITIVE>(floats, base, width, color, alpha_mask, alpha_one);
+            continue;
+        }
+        flush_vrs_f32_partial(batch, q, floats, None, width, height, ADDITIVE, force);
     }
 }
 
@@ -757,49 +902,6 @@ fn vrs_f32_full_row(batch: &Batch, width: usize, height: usize) -> bool {
         q += 1;
     }
     true
-}
-
-/// Writes one full-quad VRS quad, falling back to the partial path for masked or clipped quads.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn flush_vrs_f32_quad<const ADDITIVE: bool>(
-    batch: &Batch,
-    q: usize,
-    color: Lane4,
-    floats: &mut [f32],
-    mut depth: Option<&mut [f32]>,
-    width: usize,
-    height: usize,
-    force: bool,
-    alpha_mask: Lane4,
-    alpha_one: Lane4,
-) {
-    let m = vrs_mask_ok(batch.vrs_mask[q]);
-    if m == 0 {
-        return;
-    }
-    let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
-    let in_bounds =
-        px0 >= 0 && py0 >= 0 && (px0 as usize) + 1 < width && (py0 as usize) + 1 < height;
-    if m == 0xF && in_bounds {
-        let base = py0 as usize * width + px0 as usize;
-        if let Some(buf) = depth.as_deref_mut() {
-            let zs = sanitize_depth_lane(batch.vrs_depth[q]).to_f32s();
-            store_depth_row2(buf, base, zs[0], zs[1]);
-            store_depth_row2(buf, base + width, zs[2], zs[3]);
-        }
-        let top = base * 4;
-        let bot = (base + width) * 4;
-        if ADDITIVE {
-            add_f32_row_pair(floats, top, color, alpha_mask, alpha_one);
-            add_f32_row_pair(floats, bot, color, alpha_mask, alpha_one);
-        } else {
-            store_f32_row_pair(floats, top, color);
-            store_f32_row_pair(floats, bot, color);
-        }
-        return;
-    }
-    flush_vrs_f32_partial(batch, q, floats, depth, width, height, ADDITIVE, force);
 }
 
 /// Writes a 16-quad VRS batch that tiles one row contiguously, with one row-slice bounds
