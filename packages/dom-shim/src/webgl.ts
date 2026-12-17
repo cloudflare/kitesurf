@@ -268,7 +268,8 @@ function securityError(): Error {
   return Object.assign(new Error(message), { name: "SecurityError" });
 }
 
-const PUSH_MIN_INTERVAL_MS = 66;
+// WebGL presents right after a frame unless canvasPushMs opts into a coalescing delay.
+const PUSH_MIN_INTERVAL_MS = 0;
 
 function pushMinIntervalMs(): number {
   const value = Number(ksInternals.canvasPushMs) | 0;
@@ -819,17 +820,6 @@ function copyTypedBytes(
   return bytes;
 }
 
-/** The bytes of a scratch-backed uniform view, or a fresh byte view for user typed arrays. */
-function floatBytesOf(view: Float32Array): Uint8Array {
-  if (view === floatScratchViews[view.length]) return floatScratchBytes[view.length];
-  return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
-}
-
-function intBytesOf(view: Int32Array): Uint8Array {
-  if (view === intScratchViews[view.length]) return intScratchBytes[view.length];
-  return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
-}
-
 function copyFloats(list: ArrayLike<number>, offset: number, length: number): Float32Array {
   if (length <= 0) return EMPTY_FLOAT32;
   if (length <= UNIFORM_SCRATCH_SIZE && !floatScratchBusy) {
@@ -1276,7 +1266,14 @@ class WebGlContextBase {
       if (rc === -1 || rc === -3) this.#loseContext();
     });
     this.#pushNow = () => {
+      if (this.#timer !== null) {
+        try {
+          clearTimeout(this.#timer);
+        } catch {}
+        this.#timer = null;
+      }
       getInternalState().pendingCanvasPushes.delete(this.#pushNow);
+      if (!this.#drawn) return;
       this.#present();
     };
     // The Boa fast path runs whitelisted calls against the wasm context directly. Flush first
@@ -3237,6 +3234,54 @@ class WebGlContextBase {
     this.#b().tryUniformInts(copyTypedBytes, op, loc, bytes, 0, 0);
   }
 
+  // Encodes a float uniform sub-range straight into the command buffer without a byte-view
+  // allocation; Boa typed arrays take the fast copy above.
+  #uniformFloatValues(
+    op: number,
+    loc: number,
+    transpose: number,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    if (this.#boaFloats(op, loc, transpose, data, srcOffset, srcLength)) return;
+    const list = data as ArrayLike<number> | null | undefined;
+    if (!list || typeof list.length !== "number") {
+      this.#b().uniformFloatsFrom(op, loc, transpose, EMPTY_FLOAT32, 0, 0);
+      return;
+    }
+    const offset = Math.max(0, toInt(srcOffset));
+    const length =
+      srcLength === undefined
+        ? Math.max(0, list.length - offset)
+        : Math.min(Math.max(0, toInt(srcLength)), Math.max(0, list.length - offset));
+    const direct = unwrappedView(data, 4, "Float32Array", Float32Array);
+    this.#b().uniformFloatsFrom(op, loc, transpose, direct ?? list, offset, length);
+  }
+
+  // The integer counterpart of #uniformFloatValues.
+  #uniformIntValues(
+    op: number,
+    loc: number,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    if (this.#boaInts(op, loc, data, srcOffset, srcLength)) return;
+    const list = data as ArrayLike<number> | null | undefined;
+    if (!list || typeof list.length !== "number") {
+      this.#b().uniformIntsFrom(op, loc, EMPTY_INT32, 0, 0);
+      return;
+    }
+    const offset = Math.max(0, toInt(srcOffset));
+    const length =
+      srcLength === undefined
+        ? Math.max(0, list.length - offset)
+        : Math.min(Math.max(0, toInt(srcLength)), Math.max(0, list.length - offset));
+    const direct = unwrappedView(data, 4, "Int32Array", Int32Array);
+    this.#b().uniformIntsFrom(op, loc, direct ?? list, offset, length);
+  }
+
   uniform1f(location: unknown, x: number): void {
     const loc = WebGLUniformLocation.locationOf(location);
     const values = floatScratchViews[1];
@@ -3251,9 +3296,7 @@ class WebGlContextBase {
     srcLength?: number,
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
-    if (this.#boaFloats(WEBGL_CMD_OP.UNIFORM1FV, loc, -1, data, srcOffset, srcLength)) return;
-    const bytes = floatBytesOf(floatView(data, srcOffset, srcLength));
-    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM1FV, loc, -1, bytes);
+    this.#uniformFloatValues(WEBGL_CMD_OP.UNIFORM1FV, loc, -1, data, srcOffset, srcLength);
   }
 
   uniform1i(location: unknown, x: number): void {
@@ -3270,9 +3313,7 @@ class WebGlContextBase {
     srcLength?: number,
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
-    if (this.#boaInts(WEBGL_CMD_OP.UNIFORM1IV, loc, data, srcOffset, srcLength)) return;
-    const bytes = intBytesOf(intView(data, srcOffset, srcLength));
-    this.#uniformIntBytes(WEBGL_CMD_OP.UNIFORM1IV, loc, bytes);
+    this.#uniformIntValues(WEBGL_CMD_OP.UNIFORM1IV, loc, data, srcOffset, srcLength);
   }
 
   uniform2f(location: unknown, x: number, y: number): void {
@@ -3292,9 +3333,7 @@ class WebGlContextBase {
     srcLength?: number,
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
-    if (this.#boaFloats(WEBGL_CMD_OP.UNIFORM2FV, loc, -1, data, srcOffset, srcLength)) return;
-    const bytes = floatBytesOf(floatView(data, srcOffset, srcLength));
-    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM2FV, loc, -1, bytes);
+    this.#uniformFloatValues(WEBGL_CMD_OP.UNIFORM2FV, loc, -1, data, srcOffset, srcLength);
   }
 
   uniform2i(location: unknown, x: number, y: number): void {
@@ -3314,9 +3353,7 @@ class WebGlContextBase {
     srcLength?: number,
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
-    if (this.#boaInts(WEBGL_CMD_OP.UNIFORM2IV, loc, data, srcOffset, srcLength)) return;
-    const bytes = intBytesOf(intView(data, srcOffset, srcLength));
-    this.#uniformIntBytes(WEBGL_CMD_OP.UNIFORM2IV, loc, bytes);
+    this.#uniformIntValues(WEBGL_CMD_OP.UNIFORM2IV, loc, data, srcOffset, srcLength);
   }
 
   uniform3f(location: unknown, x: number, y: number, z: number): void {
@@ -3338,9 +3375,7 @@ class WebGlContextBase {
     srcLength?: number,
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
-    if (this.#boaFloats(WEBGL_CMD_OP.UNIFORM3FV, loc, -1, data, srcOffset, srcLength)) return;
-    const bytes = floatBytesOf(floatView(data, srcOffset, srcLength));
-    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM3FV, loc, -1, bytes);
+    this.#uniformFloatValues(WEBGL_CMD_OP.UNIFORM3FV, loc, -1, data, srcOffset, srcLength);
   }
 
   uniform3i(location: unknown, x: number, y: number, z: number): void {
@@ -3362,9 +3397,7 @@ class WebGlContextBase {
     srcLength?: number,
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
-    if (this.#boaInts(WEBGL_CMD_OP.UNIFORM3IV, loc, data, srcOffset, srcLength)) return;
-    const bytes = intBytesOf(intView(data, srcOffset, srcLength));
-    this.#uniformIntBytes(WEBGL_CMD_OP.UNIFORM3IV, loc, bytes);
+    this.#uniformIntValues(WEBGL_CMD_OP.UNIFORM3IV, loc, data, srcOffset, srcLength);
   }
 
   uniform4f(location: unknown, x: number, y: number, z: number, w: number): void {
@@ -3388,9 +3421,7 @@ class WebGlContextBase {
     srcLength?: number,
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
-    if (this.#boaFloats(WEBGL_CMD_OP.UNIFORM4FV, loc, -1, data, srcOffset, srcLength)) return;
-    const bytes = floatBytesOf(floatView(data, srcOffset, srcLength));
-    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM4FV, loc, -1, bytes);
+    this.#uniformFloatValues(WEBGL_CMD_OP.UNIFORM4FV, loc, -1, data, srcOffset, srcLength);
   }
 
   uniform4i(location: unknown, x: number, y: number, z: number, w: number): void {
@@ -3414,9 +3445,7 @@ class WebGlContextBase {
     srcLength?: number,
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
-    if (this.#boaInts(WEBGL_CMD_OP.UNIFORM4IV, loc, data, srcOffset, srcLength)) return;
-    const bytes = intBytesOf(intView(data, srcOffset, srcLength));
-    this.#uniformIntBytes(WEBGL_CMD_OP.UNIFORM4IV, loc, bytes);
+    this.#uniformIntValues(WEBGL_CMD_OP.UNIFORM4IV, loc, data, srcOffset, srcLength);
   }
 
   uniformMatrix2fv(
@@ -3427,18 +3456,14 @@ class WebGlContextBase {
     srcLength?: number,
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
-    const transposed = !!transpose;
-    const direct = this.#boaFloats(
+    this.#uniformFloatValues(
       WEBGL_CMD_OP.UNIFORM_MATRIX2FV,
       loc,
-      transposed ? 1 : 0,
+      transpose ? 1 : 0,
       data,
       srcOffset,
       srcLength,
     );
-    if (direct) return;
-    const bytes = floatBytesOf(floatView(data, srcOffset, srcLength));
-    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM_MATRIX2FV, loc, transposed ? 1 : 0, bytes);
   }
 
   uniformMatrix3fv(
@@ -3449,18 +3474,14 @@ class WebGlContextBase {
     srcLength?: number,
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
-    const transposed = !!transpose;
-    const direct = this.#boaFloats(
+    this.#uniformFloatValues(
       WEBGL_CMD_OP.UNIFORM_MATRIX3FV,
       loc,
-      transposed ? 1 : 0,
+      transpose ? 1 : 0,
       data,
       srcOffset,
       srcLength,
     );
-    if (direct) return;
-    const bytes = floatBytesOf(floatView(data, srcOffset, srcLength));
-    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM_MATRIX3FV, loc, transposed ? 1 : 0, bytes);
   }
 
   uniformMatrix4fv(
@@ -3471,18 +3492,14 @@ class WebGlContextBase {
     srcLength?: number,
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
-    const transposed = !!transpose;
-    const direct = this.#boaFloats(
+    this.#uniformFloatValues(
       WEBGL_CMD_OP.UNIFORM_MATRIX4FV,
       loc,
-      transposed ? 1 : 0,
+      transpose ? 1 : 0,
       data,
       srcOffset,
       srcLength,
     );
-    if (direct) return;
-    const bytes = floatBytesOf(floatView(data, srcOffset, srcLength));
-    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM_MATRIX4FV, loc, transposed ? 1 : 0, bytes);
   }
 
   useProgram(program: unknown): void {

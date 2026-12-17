@@ -7,11 +7,12 @@
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { ksGlobal, dom } from "../state.js";
+import { getInternalState } from "../internal-state.js";
 import { canvas2dCache } from "../registries.js";
 import { flushCanvasSource, makeCanvas2DContext } from "../canvas2d.js";
 import { makeWebGLContext, releaseWebGLContext, type WebGlContext } from "../webgl.js";
 import { htmlParseInteger } from "./reflect.js";
-import { elementAttributes } from "./element.js";
+import { attributeChangeSteps, elementAttributes } from "./element.js";
 import { HTMLElement, checkInternalConstruct } from "./html-element.js";
 
 // The registered wrapper and its cache entry, so a stale finalization for a
@@ -93,14 +94,32 @@ interface HTMLCanvasElement extends Pick<Idl.HTMLCanvasElement, "width" | "heigh
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-getcontext
 type CanvasContextMode = "2d" | "webgl" | "webgl2";
 
+const DEFAULT_CANVAS_WIDTH = 300;
+const DEFAULT_CANVAS_HEIGHT = 150;
+
 class HTMLCanvasElement extends HTMLElement implements Idl.HTMLCanvasElement {
   // The context published for canvas2d's source-flush hook: the 2D context, or the WebGL
   // context, which presents its drawing buffer when that hook runs.
   declare __ksWebglCtx?: WebGlContext;
   declare __ksCtxMode?: CanvasContextMode;
+  // Parsed width/height cache keyed by `_attrFlatCache` identity and the attribute sequence.
+  _ksDimFlat: string[] | null = null;
+  _ksDimSeq = -1;
+  _ksWidth = DEFAULT_CANVAS_WIDTH;
+  _ksHeight = DEFAULT_CANVAS_HEIGHT;
+  _ksInDimSet = false;
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
     checkInternalConstruct(token, "HTMLCanvasElement");
+  }
+  [attributeChangeSteps](localName: string, value: string | null): void {
+    super[attributeChangeSteps](localName, value);
+    if (localName !== "width" && localName !== "height") return;
+    this._ksDimFlat = null;
+    if (this._ksInDimSet) return;
+    try {
+      this.__ksWebglCtx?.__ksCanvasResized();
+    } catch {}
   }
   getContext(contextType?: string, attributes?: unknown): Idl.RenderingContext | null {
     const kind = String(contextType ?? "").toLowerCase();
@@ -178,6 +197,13 @@ class HTMLCanvasElement extends HTMLElement implements Idl.HTMLCanvasElement {
   }
 }
 
+function parseCanvasDimension(raw: string | null, def: number): number {
+  if (raw == null) return def;
+  const n = htmlParseInteger(raw);
+  if (n == null || n < 0) return def;
+  return n;
+}
+
 // Canvas width/height reflect as unsigned long and reset any live WebGL drawing buffer.
 function defineCanvasDimension(
   proto: HTMLCanvasElement,
@@ -189,23 +215,46 @@ function defineCanvasDimension(
     configurable: true,
     enumerable: true,
     get(this: HTMLCanvasElement) {
-      const raw = elementAttributes.get.call(this, attrName);
-      if (raw == null) return def;
-      const n = htmlParseInteger(raw);
-      if (n == null || n < 0) return def;
-      return n;
+      const flat = this._attrFlatCache;
+      if (
+        flat !== null &&
+        flat === this._ksDimFlat &&
+        (getInternalState().attrSeq | 0) === this._ksDimSeq
+      ) {
+        return propName === "width" ? this._ksWidth : this._ksHeight;
+      }
+      const width = parseCanvasDimension(
+        elementAttributes.get.call(this, "width"),
+        DEFAULT_CANVAS_WIDTH,
+      );
+      const height = parseCanvasDimension(
+        elementAttributes.get.call(this, "height"),
+        DEFAULT_CANVAS_HEIGHT,
+      );
+      this._ksWidth = width;
+      this._ksHeight = height;
+      this._ksDimFlat = this._attrFlatCache;
+      this._ksDimSeq = getInternalState().attrSeq | 0;
+      return propName === "width" ? width : height;
     },
     set(this: HTMLCanvasElement, value: number) {
       const u = value >>> 0;
       const n = u > 2147483647 ? def : u;
-      elementAttributes.set.call(this, attrName, String(n));
+      this._ksDimFlat = null;
+      this._ksInDimSet = true;
+      try {
+        elementAttributes.set.call(this, attrName, String(n));
+      } finally {
+        this._ksInDimSet = false;
+      }
+      this._ksDimFlat = null;
       try {
         this.__ksWebglCtx?.__ksCanvasResized();
       } catch {}
     },
   });
 }
-defineCanvasDimension(HTMLCanvasElement.prototype, "width", "width", 300);
-defineCanvasDimension(HTMLCanvasElement.prototype, "height", "height", 150);
+defineCanvasDimension(HTMLCanvasElement.prototype, "width", "width", DEFAULT_CANVAS_WIDTH);
+defineCanvasDimension(HTMLCanvasElement.prototype, "height", "height", DEFAULT_CANVAS_HEIGHT);
 
 export { HTMLCanvasElement };

@@ -59,6 +59,9 @@ const bridge = vi.hoisted(() => ({
   decodeImageBytes: undefined as ((bytes: Uint8Array) => Uint8Array) | undefined,
   canvasPixels: new Uint8Array(0),
   clearedCanvasIds: [] as number[],
+  canvasFlushes: 0,
+  attributes: new Map<number, string[]>(),
+  attributeListCalls: 0,
   execs: [] as Uint8Array[],
   readPixels: new Uint8Array(0),
   bufferSubData: new Uint8Array(0),
@@ -128,6 +131,36 @@ vi.mock("../src/state.js", async (importOriginal) => {
         canvasGetImageData: () => bridge.canvasPixels,
         canvasIsOriginClean: () => true,
         canvasApplyOps: () => 1,
+        canvasFlush: () => {
+          bridge.canvasFlushes += 1;
+          return 1;
+        },
+        attributeList: (nodeId: number) => {
+          bridge.attributeListCalls += 1;
+          return { attributes: bridge.attributes.get(nodeId) ?? [] };
+        },
+        setAttribute: (nodeId: number, name: string, value: string) => {
+          const flat = bridge.attributes.get(nodeId) ?? [];
+          for (let i = 0; i < flat.length; i += 2) {
+            if (flat[i] === name) {
+              flat[i + 1] = value;
+              return true;
+            }
+          }
+          flat.push(name, value);
+          bridge.attributes.set(nodeId, flat);
+          return true;
+        },
+        removeAttribute: (nodeId: number, name: string) => {
+          const flat = bridge.attributes.get(nodeId) ?? [];
+          for (let i = 0; i < flat.length; i += 2) {
+            if (flat[i] === name) {
+              flat.splice(i, 2);
+              return true;
+            }
+          }
+          return false;
+        },
         webglCreateObject: (_nodeId: number, _kind: number, _extra: number) => {
           const id = bridge.nextObjectId++;
           bridge.createIds.push(id);
@@ -372,6 +405,74 @@ function viewOf(view: ArrayBufferView): Uint8Array {
   return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
 }
 
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+function uniformBytes(
+  op: number,
+  location: number,
+  transpose: number,
+  length: number,
+  payload: Uint8Array,
+): Uint8Array {
+  const header = transpose < 0 ? 9 : 10;
+  const out = new Uint8Array(header + payload.length);
+  const view = new DataView(out.buffer);
+  out[0] = op;
+  view.setInt32(1, location, true);
+  let at = 5;
+  if (transpose >= 0) {
+    out[at] = transpose;
+    at += 1;
+  }
+  view.setUint32(at, length, true);
+  out.set(payload, at + 4);
+  return out;
+}
+
+function typedFloatBytes(
+  values: Float32Array,
+  offset = 0,
+  length = Math.max(0, values.length - offset),
+): Uint8Array {
+  return new Uint8Array(values.buffer, values.byteOffset + offset * 4, length * 4).slice();
+}
+
+function plainFloatBytes(
+  values: ArrayLike<number>,
+  offset = 0,
+  length = Math.max(0, values.length - offset),
+): Uint8Array {
+  const out = new Float32Array(length);
+  for (let i = 0; i < length; i++) out[i] = Number(values[offset + i]) || 0;
+  return viewOf(out).slice();
+}
+
+function typedIntBytes(
+  values: Int32Array,
+  offset = 0,
+  length = Math.max(0, values.length - offset),
+): Uint8Array {
+  return new Uint8Array(values.buffer, values.byteOffset + offset * 4, length * 4).slice();
+}
+
+function plainIntBytes(
+  values: ArrayLike<number>,
+  offset = 0,
+  length = Math.max(0, values.length - offset),
+): Uint8Array {
+  const out = new Int32Array(length);
+  for (let i = 0; i < length; i++) out[i] = Number(values[offset + i]) | 0;
+  return viewOf(out).slice();
+}
+
 function webgl1Context(): WebGLRenderingContext {
   const ctx = makeWebGLContext({ _id: 2, width: 4, height: 4 }, "webgl", {});
   if (!(ctx instanceof WebGLRenderingContext)) throw new Error("context creation failed");
@@ -397,6 +498,9 @@ beforeEach(() => {
   bridge.decodeImageBytes = undefined;
   bridge.canvasPixels = new Uint8Array(0);
   bridge.clearedCanvasIds.length = 0;
+  bridge.canvasFlushes = 0;
+  bridge.attributes.clear();
+  bridge.attributeListCalls = 0;
   bridge.execs.length = 0;
   bridge.readPixels = new Uint8Array(0);
   bridge.bufferSubData = new Uint8Array(0);
@@ -1156,6 +1260,8 @@ it("evicts a deleted buffer and texture from live tracking", () => {
   const buffer = ctx.createBuffer();
   const texture = ctx.createTexture();
   if (!buffer || !texture) throw new Error("object creation failed");
+  ctx.bindBuffer(constant(ctx, "ARRAY_BUFFER"), buffer);
+  ctx.bindTexture(constant(ctx, "TEXTURE_2D"), texture);
   expect(ctx.isBuffer(buffer)).toBe(true);
   expect(ctx.isTexture(texture)).toBe(true);
 
@@ -1964,4 +2070,234 @@ it("invalidates state shadows on delete, context loss, and the Boa flush hook", 
   ctx.enable(blend);
   ctx.flush();
   expect(bridge.execs).toHaveLength(0);
+});
+
+it("cancels a pending WebGL push timer when pending pushes are drained", () => {
+  vi.useFakeTimers();
+  const pending = getInternalState().pendingCanvasPushes;
+  try {
+    pending.clear();
+    context();
+    const binding = bridge.binding;
+    if (!binding) throw new Error("webglBindFastPath was not called");
+
+    const timersBefore = vi.getTimerCount();
+    binding.markDrawn();
+    expect(pending.size).toBe(1);
+    expect(vi.getTimerCount()).toBe(timersBefore + 1);
+    const push = [...pending][0];
+
+    push();
+    expect(pending.size).toBe(0);
+    expect(bridge.presents).toBe(1);
+    expect(vi.getTimerCount()).toBe(timersBefore);
+
+    // The cleared timer must not present a second time.
+    vi.advanceTimersByTime(1000);
+    expect(bridge.presents).toBe(1);
+
+    // Calling the drained callback again without a new draw does nothing.
+    push();
+    expect(bridge.presents).toBe(1);
+
+    // Negative control: a new draw schedules a new present.
+    binding.markDrawn();
+    expect(pending.size).toBe(1);
+    vi.advanceTimersByTime(1000);
+    expect(bridge.presents).toBe(2);
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    pending.clear();
+  }
+});
+
+it("cancels a pending Canvas 2D push timer when pending pushes are drained", () => {
+  vi.useFakeTimers();
+  const pending = getInternalState().pendingCanvasPushes;
+  const canvas = { _id: 51, width: 4, height: 4, isConnected: true };
+  canvas2dCache.set(51, { deref: () => canvas });
+  try {
+    pending.clear();
+    const ctx = makeCanvas2DContext(canvas);
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, 1, 1);
+    expect(pending.size).toBe(1);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    const push = [...pending][0];
+
+    push();
+    expect(pending.size).toBe(0);
+    expect(bridge.canvasFlushes).toBe(1);
+
+    // The cleared trailing timer must not flush the canvas a second time.
+    vi.advanceTimersByTime(1000);
+    expect(bridge.canvasFlushes).toBe(1);
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    pending.clear();
+    canvas2dCache.delete(51);
+  }
+});
+
+it("caches canvas dimensions and invalidates them from attribute changes", () => {
+  bridge.attributes.set(31, ["width", "640", "height", "480"]);
+  const canvas = new HTMLCanvasElement(
+    31,
+    { nodeType: 1, nodeName: "CANVAS", localName: "canvas", nodeValue: "" },
+    InternalElementCtorToken,
+  );
+  expect(canvas.width).toBe(640);
+  expect(canvas.height).toBe(480);
+  const reads = bridge.attributeListCalls;
+  expect(reads).toBe(1);
+  expect(canvas.width).toBe(640);
+  expect(canvas.height).toBe(480);
+  expect(bridge.attributeListCalls).toBe(reads);
+
+  const ctx = makeWebGLContext(canvas, "webgl2", {});
+  if (!ctx) throw new Error("context creation failed");
+  Object.defineProperty(canvas, "__ksWebglCtx", { value: ctx, configurable: true });
+  bridge.resizes.length = 0;
+
+  canvas.width = 320;
+  expect(canvas.width).toBe(320);
+  expect(canvas.height).toBe(480);
+  expect(bridge.resizes).toEqual([[31, 320, 480]]);
+
+  canvas.setAttribute("width", "200");
+  expect(canvas.width).toBe(200);
+  expect(bridge.resizes.at(-1)).toEqual([31, 200, 480]);
+
+  canvas.removeAttribute("height");
+  expect(canvas.height).toBe(150);
+  expect(bridge.resizes.at(-1)).toEqual([31, 200, 150]);
+
+  canvas.setAttributeNS(null, "height", "240");
+  expect(canvas.height).toBe(240);
+  expect(canvas.width).toBe(200);
+  expect(bridge.resizes.at(-1)).toEqual([31, 200, 240]);
+
+  canvas.removeAttribute("width");
+  expect(canvas.width).toBe(300);
+  expect(canvas.height).toBe(240);
+  expect(bridge.resizes.at(-1)).toEqual([31, 300, 240]);
+
+  canvas.setAttribute("width", "not-a-number");
+  canvas.setAttribute("height", "-4");
+  expect(canvas.width).toBe(300);
+  expect(canvas.height).toBe(150);
+});
+
+it("encodes uniform float vectors and matrices with exact command bytes", () => {
+  const floats = new Float32Array([-0, NaN, Infinity, -Infinity, 1.5, -2.25, 3, 4]);
+  const plain = Array.from(floats);
+  const typed = encode((ctx) => {
+    ctx.uniform1fv({}, floats);
+    ctx.uniform2fv({}, floats, 1, 2);
+    ctx.uniform3fv({}, floats, 2, 3);
+    ctx.uniform4fv({}, floats, 4, 4);
+    ctx.uniformMatrix4fv({}, false, floats);
+    ctx.uniformMatrix4fv({}, true, floats, 2, 6);
+  });
+  const expectedTyped = concatBytes([
+    uniformBytes(WEBGL_CMD_OP.UNIFORM1FV, -1, -1, 8, typedFloatBytes(floats)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM2FV, -1, -1, 2, typedFloatBytes(floats, 1, 2)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM3FV, -1, -1, 3, typedFloatBytes(floats, 2, 3)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM4FV, -1, -1, 4, typedFloatBytes(floats, 4, 4)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM_MATRIX4FV, -1, 0, 8, typedFloatBytes(floats)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM_MATRIX4FV, -1, 1, 6, typedFloatBytes(floats, 2, 6)),
+  ]);
+  expect([...typed]).toEqual([...expectedTyped]);
+
+  const plainEncoded = encode((ctx) => {
+    ctx.uniform1fv({}, plain);
+    ctx.uniform2fv({}, plain, 1, 2);
+    ctx.uniform3fv({}, plain, 2, 3);
+    ctx.uniform4fv({}, plain, 4, 4);
+    ctx.uniformMatrix4fv({}, false, plain);
+    ctx.uniformMatrix4fv({}, true, plain, 2, 6);
+  });
+  const expectedPlain = concatBytes([
+    uniformBytes(WEBGL_CMD_OP.UNIFORM1FV, -1, -1, 8, plainFloatBytes(plain)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM2FV, -1, -1, 2, plainFloatBytes(plain, 1, 2)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM3FV, -1, -1, 3, plainFloatBytes(plain, 2, 3)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM4FV, -1, -1, 4, plainFloatBytes(plain, 4, 4)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM_MATRIX4FV, -1, 0, 8, plainFloatBytes(plain)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM_MATRIX4FV, -1, 1, 6, plainFloatBytes(plain, 2, 6)),
+  ]);
+  expect([...plainEncoded]).toEqual([...expectedPlain]);
+});
+
+it("encodes uniform int vectors with exact command bytes", () => {
+  const ints = new Int32Array([-1, 2, -3, 4, 5, -6]);
+  const plain = [-1, 2, -3, 4294967297, -0, NaN];
+  const typed = encode((ctx) => {
+    ctx.uniform1iv({}, ints);
+    ctx.uniform2iv({}, ints, 1, 2);
+    ctx.uniform3iv({}, ints, 2, 3);
+    ctx.uniform4iv({}, ints, 0, 4);
+  });
+  const expectedTyped = concatBytes([
+    uniformBytes(WEBGL_CMD_OP.UNIFORM1IV, -1, -1, 6, typedIntBytes(ints)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM2IV, -1, -1, 2, typedIntBytes(ints, 1, 2)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM3IV, -1, -1, 3, typedIntBytes(ints, 2, 3)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM4IV, -1, -1, 4, typedIntBytes(ints, 0, 4)),
+  ]);
+  expect([...typed]).toEqual([...expectedTyped]);
+
+  const plainEncoded = encode((ctx) => {
+    ctx.uniform1iv({}, plain);
+    ctx.uniform2iv({}, plain, 1, 2);
+    ctx.uniform3iv({}, plain, 2, 3);
+    ctx.uniform4iv({}, plain, 0, 4);
+  });
+  const expectedPlain = concatBytes([
+    uniformBytes(WEBGL_CMD_OP.UNIFORM1IV, -1, -1, 6, plainIntBytes(plain)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM2IV, -1, -1, 2, plainIntBytes(plain, 1, 2)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM3IV, -1, -1, 3, plainIntBytes(plain, 2, 3)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM4IV, -1, -1, 4, plainIntBytes(plain, 0, 4)),
+  ]);
+  expect([...plainEncoded]).toEqual([...expectedPlain]);
+});
+
+it("clamps uniform sub-ranges like the float view does", () => {
+  const floats = new Float32Array([1, 2, 3, 4]);
+  const actual = encode((ctx) => {
+    ctx.uniform1fv({}, floats, 2, 99);
+    ctx.uniform1fv({}, floats, -5, 2);
+    ctx.uniform1fv({}, floats, 9);
+  });
+  const expected = concatBytes([
+    uniformBytes(WEBGL_CMD_OP.UNIFORM1FV, -1, -1, 2, typedFloatBytes(floats, 2, 2)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM1FV, -1, -1, 2, typedFloatBytes(floats, 0, 2)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM1FV, -1, -1, 0, new Uint8Array(0)),
+  ]);
+  expect([...actual]).toEqual([...expected]);
+});
+
+it("encodes large uniform arrays through the bulk copy path", () => {
+  const floats = new Float32Array(80);
+  const ints = new Int32Array(80);
+  for (let i = 0; i < 80; i++) {
+    floats[i] = i * 0.5 - 7;
+    ints[i] = i * 1000 - 40000;
+  }
+  const plain = Array.from({ length: 80 }, (_, i) => i - 20);
+  const actual = encode((ctx) => {
+    ctx.uniform1fv({}, floats);
+    ctx.uniform4fv({}, floats, 5, 70);
+    ctx.uniform1iv({}, ints);
+    ctx.uniform4iv({}, ints, 3, 70);
+    ctx.uniform2fv({}, plain, 2, 70);
+  });
+  const expected = concatBytes([
+    uniformBytes(WEBGL_CMD_OP.UNIFORM1FV, -1, -1, 80, typedFloatBytes(floats)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM4FV, -1, -1, 70, typedFloatBytes(floats, 5, 70)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM1IV, -1, -1, 80, typedIntBytes(ints)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM4IV, -1, -1, 70, typedIntBytes(ints, 3, 70)),
+    uniformBytes(WEBGL_CMD_OP.UNIFORM2FV, -1, -1, 70, plainFloatBytes(plain, 2, 70)),
+  ]);
+  expect([...actual]).toEqual([...expected]);
 });

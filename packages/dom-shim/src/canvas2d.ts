@@ -1967,6 +1967,12 @@ function buildContextImpl(canvas: CanvasHost) {
 
   function pushNow(): void {
     getInternalState().pendingCanvasPushes.delete(pushNow);
+    if (trailingTimer != null) {
+      try {
+        clearTimeout(trailingTimer);
+      } catch {}
+      trailingTimer = null;
+    }
     dbg.attempts++;
     if (!isLive()) {
       dbg.last = "stale";

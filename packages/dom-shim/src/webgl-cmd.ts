@@ -116,6 +116,9 @@ const FIXED_COMMAND_MAX_BYTES = 64;
 /** Payload room reserved before a Boa copy, so the common small upload never reserves twice. */
 const BOA_PAYLOAD_SLACK = 64;
 
+/** Uniform payloads up to this many elements write element by element; larger ones copy bytes. */
+const UNIFORM_DIRECT_MAX_ELEMENTS = 64;
+
 /** The element type a Boa copy accepts, as `DomHandle.webglCopyBoaBuffer` numbers them. */
 export const WEBGL_BOA_COPY_KIND = {
   BYTES: 0,
@@ -847,6 +850,78 @@ export class WebGlCmdBuf {
     this.#u32(copied >>> 2);
     this.#len += copied;
     return true;
+  }
+
+  /**
+   * A `uniform*fv` or `uniformMatrix*fv` command encoded straight from an array-like source.
+   * `transpose` is -1 for the vector commands, whose header carries no transpose byte.
+   */
+  uniformFloatsFrom(
+    op: number,
+    location: number,
+    transpose: number,
+    values: ArrayLike<number>,
+    offset: number,
+    length: number,
+  ): void {
+    const count = length > 0 ? length : 0;
+    const headerBytes = transpose < 0 ? 9 : 10;
+    this.#beginCommand(headerBytes + count * 4);
+    this.#op(op, true);
+    this.#i32(location);
+    if (transpose >= 0) this.#u8(transpose);
+    this.#u32(count);
+    if (count === 0) return;
+    if (values instanceof Float32Array) {
+      if (count > UNIFORM_DIRECT_MAX_ELEMENTS) {
+        const bytes = new Uint8Array(values.buffer, values.byteOffset + offset * 4, count * 4);
+        this.#bytes.set(bytes, this.#len);
+        this.#len += count * 4;
+        return;
+      }
+      for (let i = 0; i < count; i++) {
+        this.#view.setFloat32(this.#len, values[offset + i], true);
+        this.#len += 4;
+      }
+      return;
+    }
+    for (let i = 0; i < count; i++) {
+      this.#view.setFloat32(this.#len, Number(values[offset + i]) || 0, true);
+      this.#len += 4;
+    }
+  }
+
+  /** A `uniform*iv` command encoded straight from an array-like source. */
+  uniformIntsFrom(
+    op: number,
+    location: number,
+    values: ArrayLike<number>,
+    offset: number,
+    length: number,
+  ): void {
+    const count = length > 0 ? length : 0;
+    this.#beginCommand(9 + count * 4);
+    this.#op(op, true);
+    this.#i32(location);
+    this.#u32(count);
+    if (count === 0) return;
+    if (values instanceof Int32Array) {
+      if (count > UNIFORM_DIRECT_MAX_ELEMENTS) {
+        const bytes = new Uint8Array(values.buffer, values.byteOffset + offset * 4, count * 4);
+        this.#bytes.set(bytes, this.#len);
+        this.#len += count * 4;
+        return;
+      }
+      for (let i = 0; i < count; i++) {
+        this.#view.setInt32(this.#len, values[offset + i], true);
+        this.#len += 4;
+      }
+      return;
+    }
+    for (let i = 0; i < count; i++) {
+      this.#view.setInt32(this.#len, Number(values[offset + i]) | 0, true);
+      this.#len += 4;
+    }
   }
 
   activeTexture(unit: number): void {

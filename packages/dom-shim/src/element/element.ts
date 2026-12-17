@@ -1580,6 +1580,10 @@ class Element extends NodeBase implements Idl.Element {
     if (customAttributeHook) {
       customAttributeHook(this, localName, oldValue, strValue, ns);
     }
+    const elNs = elemNs.get(this._id);
+    if (ns === null && (!elNs || elNs.ns === HTML_NS)) {
+      this[attributeChangeSteps](localName, strValue);
+    }
   }
   getAttributeNS(namespace: string | null, localName: string) {
     if (typeof localName !== "string") return null;
