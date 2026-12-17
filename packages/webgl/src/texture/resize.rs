@@ -4,6 +4,12 @@
 
 use super::*;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::{
+    i16x8_add, i16x8_shuffle, i16x8_splat, u16x8_extend_high_u8x16, u16x8_extend_low_u8x16,
+    u16x8_shr, u64x2, u64x2_extract_lane, u8x16_narrow_i16x8, v128,
+};
+
 pub(super) fn blit(
     dst: &mut TexelData,
     dst_width: u32,
@@ -69,12 +75,141 @@ pub(super) fn zeroed_mip_target(
     zeroed_texels_depth(width, height, depth, src.stores_float())
 }
 
+/// True when a U8 level with RGBA-like format can use the even-dimension SIMD box filter.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn even_u8_box_filter(format: TexFormat, src: &MipLevel, dw: u32, dh: u32) -> bool {
+    matches!(
+        format,
+        TexFormat::Rgba8 | TexFormat::Srgb8 | TexFormat::Srgb8Alpha8
+    ) && matches!(&src.data, TexelData::U8(_))
+        && dw.checked_mul(2) == Some(src.width)
+        && dh.checked_mul(2) == Some(src.height)
+}
+
+/// Loads 16 bytes as one `v128`; LLVM folds the two `u64` reads into a single load.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn load_16(bytes: &[u8; 16]) -> v128 {
+    let (words, _) = bytes.as_chunks::<8>();
+    u64x2(u64::from_le_bytes(words[0]), u64::from_le_bytes(words[1]))
+}
+
+/// Averages two pairs of RGBA8 source pixels into two rounded RGBA8 output pixels.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn box_filter_pair_u16(top: v128, bot: v128) -> v128 {
+    let top_lo = u16x8_extend_low_u8x16(top);
+    let top_hi = u16x8_extend_high_u8x16(top);
+    let bot_lo = u16x8_extend_low_u8x16(bot);
+    let bot_hi = u16x8_extend_high_u8x16(bot);
+    let vlo = i16x8_add(top_lo, bot_lo);
+    let vhi = i16x8_add(top_hi, bot_hi);
+    let lo_pairs = i16x8_shuffle::<0, 1, 2, 3, 8, 9, 10, 11>(vlo, vhi);
+    let hi_pairs = i16x8_shuffle::<4, 5, 6, 7, 12, 13, 14, 15>(vlo, vhi);
+    let sum = i16x8_add(i16x8_add(lo_pairs, hi_pairs), i16x8_splat(2));
+    u16x8_shr(sum, 2)
+}
+
+/// Four output pixels from 32 bytes of each source row, as one 16-byte store.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn box_filter_4px(top: &[u8; 32], bot: &[u8; 32]) -> [u8; 16] {
+    let (top_halves, _) = top.as_chunks::<16>();
+    let (bot_halves, _) = bot.as_chunks::<16>();
+    let lo = box_filter_pair_u16(load_16(&top_halves[0]), load_16(&bot_halves[0]));
+    let hi = box_filter_pair_u16(load_16(&top_halves[1]), load_16(&bot_halves[1]));
+    let packed = u8x16_narrow_i16x8(lo, hi);
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&u64x2_extract_lane::<0>(packed).to_le_bytes());
+    out[8..].copy_from_slice(&u64x2_extract_lane::<1>(packed).to_le_bytes());
+    out
+}
+
+/// Two output pixels from 16 bytes of each source row.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn box_filter_2px(top: &[u8; 16], bot: &[u8; 16]) -> [u8; 8] {
+    let sum = box_filter_pair_u16(load_16(top), load_16(bot));
+    let packed = u8x16_narrow_i16x8(sum, sum);
+    u64x2_extract_lane::<0>(packed).to_le_bytes()
+}
+
+/// One output pixel from the last 8 bytes of each source row.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn box_filter_1px(top: &[u8; 8], bot: &[u8; 8]) -> [u8; 4] {
+    let top_v = u64x2(u64::from_le_bytes(*top), 0);
+    let bot_v = u64x2(u64::from_le_bytes(*bot), 0);
+    let sum = box_filter_pair_u16(top_v, bot_v);
+    let packed = u8x16_narrow_i16x8(sum, sum);
+    (u64x2_extract_lane::<0>(packed) as u32).to_le_bytes()
+}
+
+/// 2x2 box filter of one even-sized RGBA8 plane into `dst`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn box_filter_rgba8_plane(src: &[u8], sw: usize, dh: usize, dst: &mut [u8]) {
+    let src_row_bytes = sw * 4;
+    let pair_rows_bytes = src_row_bytes * 2;
+    let dst_row_bytes = src_row_bytes / 2;
+    let src = &src[..pair_rows_bytes * dh];
+    let dst = &mut dst[..dst_row_bytes * dh];
+    for (pair, dst_row) in src
+        .chunks_exact(pair_rows_bytes)
+        .zip(dst.chunks_exact_mut(dst_row_bytes))
+    {
+        let (row0, row1) = pair.split_at(src_row_bytes);
+        let (top_chunks, top_rem) = row0.as_chunks::<32>();
+        let (bot_chunks, bot_rem) = row1.as_chunks::<32>();
+        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<16>();
+        for ((top, bot), out) in top_chunks
+            .iter()
+            .zip(bot_chunks.iter())
+            .zip(dst_chunks.iter_mut())
+        {
+            *out = box_filter_4px(top, bot);
+        }
+        let (top16, top8) = top_rem.as_chunks::<16>();
+        let (bot16, bot8) = bot_rem.as_chunks::<16>();
+        if dst_rem.len() >= 8 {
+            let (dst2, dst1) = dst_rem.split_at_mut(8);
+            if let (Some(top), Some(bot)) = (top16.first(), bot16.first()) {
+                dst2.copy_from_slice(&box_filter_2px(top, bot));
+            }
+            let (top8, _) = top8.as_chunks::<8>();
+            let (bot8, _) = bot8.as_chunks::<8>();
+            if let (Some(top), Some(bot)) = (top8.first(), bot8.first()) {
+                dst1.copy_from_slice(&box_filter_1px(top, bot));
+            }
+        } else {
+            let (top8, _) = top_rem.as_chunks::<8>();
+            let (bot8, _) = bot_rem.as_chunks::<8>();
+            if let (Some(top), Some(bot)) = (top8.first(), bot8.first()) {
+                dst_rem.copy_from_slice(&box_filter_1px(top, bot));
+            }
+        }
+    }
+}
+
 #[inline(never)]
 pub(super) fn downsample(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) -> TexelData {
     let sw = src.width as usize;
     let sh = src.height as usize;
     if sw == 0 || sh == 0 {
         return zeroed_for_format(dw, dh, 1, format);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if even_u8_box_filter(format, src, dw, dh) {
+        if let TexelData::U8(bytes) = &src.data {
+            let src_len = sw.saturating_mul(sh).saturating_mul(4);
+            if bytes.len() >= src_len {
+                let mut out = zeroed_mip_target(dw, dh, 1, format, &src.data);
+                if let TexelData::U8(dst) = &mut out {
+                    box_filter_rgba8_plane(bytes, sw, dh as usize, dst);
+                    return pack_decoded(out, format, dw, dh, 1);
+                }
+            }
+        }
     }
     let mut out = zeroed_mip_target(dw, dh, 1, format, &src.data);
     for y in 0..dh as usize {
@@ -105,9 +240,32 @@ pub(super) fn downsample_layers(src: &MipLevel, dw: u32, dh: u32, format: TexFor
     if sw == 0 || sh == 0 {
         return zeroed_for_format(dw, dh, depth as u32, format);
     }
-    let mut out = zeroed_mip_target(dw, dh, depth as u32, format, &src.data);
     let src_layer = sw * sh;
     let dst_layer = dw as usize * dh as usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if even_u8_box_filter(format, src, dw, dh) {
+        if let TexelData::U8(bytes) = &src.data {
+            let src_plane = src_layer.saturating_mul(4);
+            let needed = src_plane.saturating_mul(depth);
+            if bytes.len() >= needed {
+                let dst_plane = dst_layer.saturating_mul(4);
+                let mut out = zeroed_mip_target(dw, dh, depth as u32, format, &src.data);
+                if let TexelData::U8(dst) = &mut out {
+                    for (z, plane) in dst.chunks_exact_mut(dst_plane).enumerate() {
+                        let start = z * src_plane;
+                        box_filter_rgba8_plane(
+                            &bytes[start..start + src_plane],
+                            sw,
+                            dh as usize,
+                            plane,
+                        );
+                    }
+                    return pack_decoded(out, format, dw, dh, depth as u32);
+                }
+            }
+        }
+    }
+    let mut out = zeroed_mip_target(dw, dh, depth as u32, format, &src.data);
     for z in 0..depth {
         for y in 0..dh as usize {
             for x in 0..dw as usize {
@@ -421,5 +579,196 @@ pub(super) fn nearest_tap(wrap: AxisWrap, t: f32, size: u32) -> usize {
         AxisWrap::NpotRepeat(n) if fast => i0.rem_euclid(n) as usize,
         AxisWrap::Mirror(n) => wrap_index_narrow(floor as i64, n as u32, WrapMode::MirroredRepeat),
         _ => wrap_index_narrow(floor as i64, size, wrap.mode()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scalar_downsample(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) -> TexelData {
+        let sw = src.width as usize;
+        let sh = src.height as usize;
+        if sw == 0 || sh == 0 {
+            return zeroed_for_format(dw, dh, 1, format);
+        }
+        let mut out = zeroed_mip_target(dw, dh, 1, format, &src.data);
+        for y in 0..dh as usize {
+            for x in 0..dw as usize {
+                let x0 = (x * 2).min(sw - 1);
+                let x1 = (x * 2 + 1).min(sw - 1);
+                let y0 = (y * 2).min(sh - 1);
+                let y1 = (y * 2 + 1).min(sh - 1);
+                let a = read_level_texel(src, y0 * sw + x0);
+                let b = read_level_texel(src, y0 * sw + x1);
+                let c = read_level_texel(src, y1 * sw + x0);
+                let d = read_level_texel(src, y1 * sw + x1);
+                let mut avg = [0.0f32; 4];
+                for (i, slot) in avg.iter_mut().enumerate() {
+                    *slot = (a[i] + b[i] + c[i] + d[i]) * 0.25;
+                }
+                write_texel(&mut out, y * dw as usize + x, avg);
+            }
+        }
+        pack_decoded(out, format, dw, dh, 1)
+    }
+
+    fn scalar_downsample_layers(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) -> TexelData {
+        let (sw, sh) = (src.width as usize, src.height as usize);
+        let depth = src.depth.max(1) as usize;
+        let mut out = zeroed_mip_target(dw, dh, depth as u32, format, &src.data);
+        let src_layer = sw * sh;
+        let dst_layer = dw as usize * dh as usize;
+        for z in 0..depth {
+            for y in 0..dh as usize {
+                for x in 0..dw as usize {
+                    let x0 = (x * 2).min(sw - 1);
+                    let x1 = (x * 2 + 1).min(sw - 1);
+                    let y0 = (y * 2).min(sh - 1);
+                    let y1 = (y * 2 + 1).min(sh - 1);
+                    let base = z * src_layer;
+                    let a = read_level_texel(src, base + y0 * sw + x0);
+                    let b = read_level_texel(src, base + y0 * sw + x1);
+                    let c = read_level_texel(src, base + y1 * sw + x0);
+                    let d = read_level_texel(src, base + y1 * sw + x1);
+                    let mut avg = [0.0f32; 4];
+                    for (i, slot) in avg.iter_mut().enumerate() {
+                        *slot = (a[i] + b[i] + c[i] + d[i]) * 0.25;
+                    }
+                    write_texel(&mut out, z * dst_layer + y * dw as usize + x, avg);
+                }
+            }
+        }
+        pack_decoded(out, format, dw, dh, depth as u32)
+    }
+
+    fn patterned_rgba(w: u32, h: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let base = x.wrapping_mul(37).wrapping_add(y.wrapping_mul(91));
+                for c in 0..4u32 {
+                    let v = match (x, y, c) {
+                        (0, 0, 0) => 0,
+                        (1, 0, 0) => 255,
+                        (0, 1, 0) => 255,
+                        (1, 1, 0) => 0,
+                        (0, 0, 1) => 255,
+                        (1, 0, 1) => 254,
+                        (0, 1, 1) => 0,
+                        (1, 1, 1) => 1,
+                        _ => ((base + c * 17 + (x ^ y) * 5 + 3) & 255) as u8,
+                    };
+                    bytes.push(v);
+                }
+            }
+        }
+        bytes
+    }
+
+    fn u8_level(w: u32, h: u32, format: TexFormat, bytes: Vec<u8>) -> MipLevel {
+        MipLevel {
+            width: w,
+            height: h,
+            depth: 1,
+            format,
+            data: TexelData::U8(bytes),
+        }
+    }
+
+    fn assert_same(got: &TexelData, want: &TexelData, label: &str) {
+        match (got, want) {
+            (TexelData::U8(a), TexelData::U8(b)) => assert_eq!(a, b, "{label}"),
+            (TexelData::Rgb8(a), TexelData::Rgb8(b)) => assert_eq!(a, b, "{label}"),
+            (TexelData::F16(a), TexelData::F16(b)) => assert_eq!(a, b, "{label}"),
+            (TexelData::F32(a), TexelData::F32(b)) => {
+                let ab: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
+                let bb: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(ab, bb, "{label}");
+            }
+            _ => panic!("unexpected texel storage for {label}"),
+        }
+    }
+
+    #[test]
+    fn even_rgba8_downsample_matches_scalar() {
+        for (w, h) in [(2, 2), (4, 4), (8, 4), (64, 64), (256, 256)] {
+            let src = u8_level(w, h, TexFormat::Rgba8, patterned_rgba(w, h));
+            let (dw, dh) = (w / 2, h / 2);
+            let got = downsample(&src, dw, dh, TexFormat::Rgba8);
+            let want = scalar_downsample(&src, dw, dh, TexFormat::Rgba8);
+            assert_same(&got, &want, &format!("rgba8 {w}x{h}"));
+        }
+    }
+
+    #[test]
+    fn npot_downsample_falls_back_like_scalar() {
+        for (w, h, dw, dh) in [(17, 13, 8, 6), (17, 12, 8, 6), (16, 13, 8, 6), (5, 3, 2, 1)] {
+            let src = u8_level(w, h, TexFormat::Rgba8, patterned_rgba(w, h));
+            let got = downsample(&src, dw, dh, TexFormat::Rgba8);
+            let want = scalar_downsample(&src, dw, dh, TexFormat::Rgba8);
+            assert_same(&got, &want, &format!("npot {w}x{h}"));
+        }
+    }
+
+    #[test]
+    fn srgb_downsample_matches_scalar_without_lut() {
+        for (w, h) in [(2, 2), (4, 4), (64, 64)] {
+            let src = u8_level(w, h, TexFormat::Srgb8Alpha8, patterned_rgba(w, h));
+            let (dw, dh) = (w / 2, h / 2);
+            let got = downsample(&src, dw, dh, TexFormat::Srgb8Alpha8);
+            let want = scalar_downsample(&src, dw, dh, TexFormat::Srgb8Alpha8);
+            assert_same(&got, &want, &format!("srgb {w}x{h}"));
+        }
+        // Negative control: scalar averages raw sRGB bytes, not LUT-decoded values.
+        let src = u8_level(
+            2,
+            2,
+            TexFormat::Srgb8Alpha8,
+            vec![128, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+        );
+        let got = downsample(&src, 1, 1, TexFormat::Srgb8Alpha8);
+        let TexelData::U8(bytes) = got else {
+            panic!("expected U8 sRGB mip");
+        };
+        assert_eq!(bytes, vec![32, 0, 0, 255]);
+    }
+
+    #[test]
+    fn even_rgba8_layers_downsample_matches_scalar() {
+        let (w, h, depth) = (4, 4, 2);
+        let mut bytes = patterned_rgba(w, h);
+        let layer = patterned_rgba(w, h);
+        bytes.extend(layer.into_iter().map(|b| b.wrapping_add(37)));
+        let mut src = u8_level(w, h, TexFormat::Rgba8, bytes);
+        src.depth = depth;
+        let got = downsample_layers(&src, 2, 2, TexFormat::Rgba8);
+        let want = scalar_downsample_layers(&src, 2, 2, TexFormat::Rgba8);
+        assert_same(&got, &want, "rgba8 layers");
+    }
+
+    #[test]
+    fn float_downsample_matches_scalar() {
+        let f32_src = MipLevel {
+            width: 4,
+            height: 4,
+            depth: 1,
+            format: TexFormat::Rgba32F,
+            data: TexelData::F32((0..64).map(|i| ((i % 17) as f32) / 16.0).collect()),
+        };
+        let got = downsample(&f32_src, 2, 2, TexFormat::Rgba32F);
+        let want = scalar_downsample(&f32_src, 2, 2, TexFormat::Rgba32F);
+        assert_same(&got, &want, "rgba32f");
+
+        let f16_src = MipLevel {
+            width: 4,
+            height: 4,
+            depth: 1,
+            format: TexFormat::Rgba16F,
+            data: TexelData::F16((0..64).map(|i| (i * 257) as u16).collect()),
+        };
+        let got = downsample(&f16_src, 2, 2, TexFormat::Rgba16F);
+        let want = scalar_downsample(&f16_src, 2, 2, TexFormat::Rgba16F);
+        assert_same(&got, &want, "rgba16f");
     }
 }
