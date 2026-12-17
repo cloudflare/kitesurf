@@ -330,6 +330,63 @@ thread_local! {
     static FLOAT_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static INT_SCRATCH: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
     static UINT_SCRATCH: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static BYTE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static V8_TYPED_META: RefCell<Option<V8TypedMeta>> = const { RefCell::new(None) };
+}
+
+struct V8TypedMeta {
+    f32_proto: JsValue,
+    i32_proto: JsValue,
+    u32_proto: JsValue,
+    u8_proto: JsValue,
+    i8_proto: JsValue,
+    u8c_proto: JsValue,
+    u16_proto: JsValue,
+    i16_proto: JsValue,
+    f64_proto: JsValue,
+    length_key: JsValue,
+    buffer_key: JsValue,
+    byte_offset_key: JsValue,
+    byte_length_key: JsValue,
+}
+
+impl V8TypedMeta {
+    fn init() -> Self {
+        Self {
+            f32_proto: js_sys::Object::get_prototype_of(&js_sys::Float32Array::new_with_length(0))
+                .into(),
+            i32_proto: js_sys::Object::get_prototype_of(&js_sys::Int32Array::new_with_length(0))
+                .into(),
+            u32_proto: js_sys::Object::get_prototype_of(&js_sys::Uint32Array::new_with_length(0))
+                .into(),
+            u8_proto: js_sys::Object::get_prototype_of(&js_sys::Uint8Array::new_with_length(0))
+                .into(),
+            i8_proto: js_sys::Object::get_prototype_of(&js_sys::Int8Array::new_with_length(0))
+                .into(),
+            u8c_proto: js_sys::Object::get_prototype_of(
+                &js_sys::Uint8ClampedArray::new_with_length(0),
+            )
+            .into(),
+            u16_proto: js_sys::Object::get_prototype_of(&js_sys::Uint16Array::new_with_length(0))
+                .into(),
+            i16_proto: js_sys::Object::get_prototype_of(&js_sys::Int16Array::new_with_length(0))
+                .into(),
+            f64_proto: js_sys::Object::get_prototype_of(&js_sys::Float64Array::new_with_length(0))
+                .into(),
+            length_key: JsValue::from_str("length"),
+            buffer_key: JsValue::from_str("buffer"),
+            byte_offset_key: JsValue::from_str("byteOffset"),
+            byte_length_key: JsValue::from_str("byteLength"),
+        }
+    }
+}
+
+fn with_v8_typed_meta<R>(f: impl FnOnce(&V8TypedMeta) -> R) -> R {
+    V8_TYPED_META.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let meta = slot.get_or_insert_with(V8TypedMeta::init);
+        f(meta)
+    })
 }
 
 pub(crate) fn bind(
@@ -845,6 +902,8 @@ fn src_length_arg(args: &[BoaValue], index: usize) -> Option<Option<usize>> {
 
 // Cap on elements one fast-path uniform copy may pull from a JS array or view.
 const MAX_FASTPATH_ARRAY_ELEMS: usize = 65_536;
+// Cap on bytes one fast-path bufferSubData copy may pull from a bridged V8 view.
+const MAX_FASTPATH_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 // Scratch vectors above the first bound shrink back to the second after each call.
 const SCRATCH_MAX_CAPACITY: usize = 4_096;
 const SCRATCH_KEEP_CAPACITY: usize = 1_024;
@@ -971,6 +1030,135 @@ fn collect_array<T>(
     true
 }
 
+fn collect_v8_typed_slice<T: Copy>(
+    len: usize,
+    byte_len: usize,
+    offset: usize,
+    length: Option<usize>,
+    zero: T,
+    out: &mut Vec<T>,
+    copy_to: impl FnOnce(&mut [T]),
+) -> bool {
+    if byte_len != len.saturating_mul(std::mem::size_of::<T>()) || len > MAX_FASTPATH_ARRAY_ELEMS {
+        return false;
+    }
+    let start = offset.min(len);
+    let take = length.map_or(len - start, |want| want.min(len - start));
+    if take == 0 {
+        return true;
+    }
+    let start_len = out.len();
+    out.resize(start_len + len, zero);
+    copy_to(&mut out[start_len..start_len + len]);
+    if start > 0 {
+        out.copy_within(start_len + start..start_len + start + take, start_len);
+    }
+    out.truncate(start_len + take);
+    true
+}
+
+fn is_plain_v8_view(v8: &JsValue, expected_proto: &JsValue, length_key: &JsValue) -> bool {
+    js_sys::ArrayBuffer::is_view(v8)
+        && JsValue::from(js_sys::Object::get_prototype_of(v8)) == *expected_proto
+        && !js_sys::Object::has_own(v8.unchecked_ref::<js_sys::Object>(), length_key)
+}
+
+fn collect_v8_floats(
+    obj: &JsObject,
+    ctx: &mut Context,
+    offset: usize,
+    length: Option<usize>,
+    out: &mut Vec<f32>,
+) -> bool {
+    let Some(handle) = bridged_v8_handle(obj, ctx) else {
+        return false;
+    };
+    let v8 = get_v8(handle);
+    with_v8_quiet(ctx, || {
+        with_v8_typed_meta(|meta| {
+            if !is_plain_v8_view(&v8, &meta.f32_proto, &meta.length_key) {
+                return false;
+            }
+            let Some(array) = v8.dyn_ref::<js_sys::Float32Array>() else {
+                return false;
+            };
+            collect_v8_typed_slice(
+                array.length() as usize,
+                array.byte_length() as usize,
+                offset,
+                length,
+                0.0,
+                out,
+                |dst| array.copy_to(dst),
+            )
+        })
+    })
+}
+
+fn collect_v8_ints(
+    obj: &JsObject,
+    ctx: &mut Context,
+    offset: usize,
+    length: Option<usize>,
+    out: &mut Vec<i32>,
+) -> bool {
+    let Some(handle) = bridged_v8_handle(obj, ctx) else {
+        return false;
+    };
+    let v8 = get_v8(handle);
+    with_v8_quiet(ctx, || {
+        with_v8_typed_meta(|meta| {
+            if !is_plain_v8_view(&v8, &meta.i32_proto, &meta.length_key) {
+                return false;
+            }
+            let Some(array) = v8.dyn_ref::<js_sys::Int32Array>() else {
+                return false;
+            };
+            collect_v8_typed_slice(
+                array.length() as usize,
+                array.byte_length() as usize,
+                offset,
+                length,
+                0,
+                out,
+                |dst| array.copy_to(dst),
+            )
+        })
+    })
+}
+
+fn collect_v8_uints(
+    obj: &JsObject,
+    ctx: &mut Context,
+    offset: usize,
+    length: Option<usize>,
+    out: &mut Vec<u32>,
+) -> bool {
+    let Some(handle) = bridged_v8_handle(obj, ctx) else {
+        return false;
+    };
+    let v8 = get_v8(handle);
+    with_v8_quiet(ctx, || {
+        with_v8_typed_meta(|meta| {
+            if !is_plain_v8_view(&v8, &meta.u32_proto, &meta.length_key) {
+                return false;
+            }
+            let Some(array) = v8.dyn_ref::<js_sys::Uint32Array>() else {
+                return false;
+            };
+            collect_v8_typed_slice(
+                array.length() as usize,
+                array.byte_length() as usize,
+                offset,
+                length,
+                0,
+                out,
+                |dst| array.copy_to(dst),
+            )
+        })
+    })
+}
+
 fn collect_floats(
     value: Option<&BoaValue>,
     ctx: &mut Context,
@@ -992,7 +1180,7 @@ fn collect_floats(
             f32::from_le_bytes,
         );
     }
-    if let Ok(array) = JsArray::from_object(obj) {
+    if let Ok(array) = JsArray::from_object(obj.clone()) {
         return collect_array(&array, ctx, offset, length, out, |number| {
             if number.is_nan() {
                 0.0
@@ -1001,7 +1189,7 @@ fn collect_floats(
             }
         });
     }
-    false
+    collect_v8_floats(&obj, ctx, offset, length, out)
 }
 
 fn collect_ints(
@@ -1025,10 +1213,10 @@ fn collect_ints(
             i32::from_le_bytes,
         );
     }
-    if let Ok(array) = JsArray::from_object(obj) {
+    if let Ok(array) = JsArray::from_object(obj.clone()) {
         return collect_array(&array, ctx, offset, length, out, to_int32);
     }
-    false
+    collect_v8_ints(&obj, ctx, offset, length, out)
 }
 
 fn collect_uints(
@@ -1052,10 +1240,10 @@ fn collect_uints(
             u32::from_le_bytes,
         );
     }
-    if let Ok(array) = JsArray::from_object(obj) {
+    if let Ok(array) = JsArray::from_object(obj.clone()) {
         return collect_array(&array, ctx, offset, length, out, to_uint32);
     }
-    false
+    collect_v8_uints(&obj, ctx, offset, length, out)
 }
 
 fn scalar_f32(node_id: u32, comps: u8, args: &[BoaValue], ctx: &mut Context) -> Option<()> {
@@ -1237,8 +1425,160 @@ fn boa_buffer_window(obj: &JsObject, ctx: &mut Context) -> Option<(BoaValue, usi
     Some((BoaValue::from(buffer), 0, length, 1))
 }
 
-// `bufferSubData` straight from the Boa view's bytes in linear memory: no V8 allocation
-// and no copy beyond the one into the GL buffer. A missing or foreign source falls back.
+fn v8_typed_view_window(v8: &JsValue) -> Option<(JsValue, usize, usize, usize)> {
+    if !js_sys::ArrayBuffer::is_view(v8) {
+        return None;
+    }
+    let obj: &js_sys::Object = v8.unchecked_ref();
+    let proto: JsValue = js_sys::Object::get_prototype_of(v8).into();
+    with_v8_typed_meta(|meta| {
+        if js_sys::Object::has_own(obj, &meta.buffer_key)
+            || js_sys::Object::has_own(obj, &meta.byte_offset_key)
+            || js_sys::Object::has_own(obj, &meta.byte_length_key)
+        {
+            return None;
+        }
+        if proto == meta.f32_proto {
+            let a = v8.dyn_ref::<js_sys::Float32Array>()?;
+            return Some((
+                a.buffer().into(),
+                a.byte_offset() as usize,
+                a.byte_length() as usize,
+                4,
+            ));
+        }
+        if proto == meta.u8_proto {
+            let a = v8.dyn_ref::<js_sys::Uint8Array>()?;
+            return Some((
+                a.buffer().into(),
+                a.byte_offset() as usize,
+                a.byte_length() as usize,
+                1,
+            ));
+        }
+        if proto == meta.u16_proto {
+            let a = v8.dyn_ref::<js_sys::Uint16Array>()?;
+            return Some((
+                a.buffer().into(),
+                a.byte_offset() as usize,
+                a.byte_length() as usize,
+                2,
+            ));
+        }
+        if proto == meta.i32_proto {
+            let a = v8.dyn_ref::<js_sys::Int32Array>()?;
+            return Some((
+                a.buffer().into(),
+                a.byte_offset() as usize,
+                a.byte_length() as usize,
+                4,
+            ));
+        }
+        if proto == meta.u32_proto {
+            let a = v8.dyn_ref::<js_sys::Uint32Array>()?;
+            return Some((
+                a.buffer().into(),
+                a.byte_offset() as usize,
+                a.byte_length() as usize,
+                4,
+            ));
+        }
+        if proto == meta.i16_proto {
+            let a = v8.dyn_ref::<js_sys::Int16Array>()?;
+            return Some((
+                a.buffer().into(),
+                a.byte_offset() as usize,
+                a.byte_length() as usize,
+                2,
+            ));
+        }
+        if proto == meta.i8_proto {
+            let a = v8.dyn_ref::<js_sys::Int8Array>()?;
+            return Some((
+                a.buffer().into(),
+                a.byte_offset() as usize,
+                a.byte_length() as usize,
+                1,
+            ));
+        }
+        if proto == meta.u8c_proto {
+            let a = v8.dyn_ref::<js_sys::Uint8ClampedArray>()?;
+            return Some((
+                a.buffer().into(),
+                a.byte_offset() as usize,
+                a.byte_length() as usize,
+                1,
+            ));
+        }
+        if proto == meta.f64_proto {
+            let a = v8.dyn_ref::<js_sys::Float64Array>()?;
+            return Some((
+                a.buffer().into(),
+                a.byte_offset() as usize,
+                a.byte_length() as usize,
+                8,
+            ));
+        }
+        None
+    })
+}
+
+fn v8_buffer_sub_data(
+    node_id: u32,
+    target: u32,
+    offset: usize,
+    data: &JsObject,
+    elem_offset: usize,
+    elem_count: Option<usize>,
+    ctx: &mut Context,
+) -> Option<()> {
+    let handle = bridged_v8_handle(data, ctx)?;
+    let v8 = get_v8(handle);
+    BYTE_SCRATCH.with(|scratch| {
+        let mut bytes = scratch.try_borrow_mut().ok()?;
+        bytes.clear();
+        let copied = with_v8_quiet(ctx, || {
+            let (buffer, view_offset, view_len, per) = v8_typed_view_window(&v8)?;
+            let shift = match per {
+                1 => 0,
+                2 => 1,
+                4 => 2,
+                8 => 3,
+                _ => return None,
+            };
+            let available = (view_len >> shift).saturating_sub(elem_offset);
+            let take = elem_count.map_or(available, |count| count.min(available));
+            let start = view_offset.checked_add(elem_offset.checked_mul(per)?)?;
+            let take_bytes = take.checked_mul(per)?;
+            if take_bytes > MAX_FASTPATH_BUFFER_BYTES {
+                return None;
+            }
+            let start_u32 = u32::try_from(start).ok()?;
+            let len_u32 = u32::try_from(take_bytes).ok()?;
+            if take_bytes > 0 {
+                let view = js_sys::Uint8Array::new_with_byte_offset_and_length(
+                    &buffer, start_u32, len_u32,
+                );
+                if view.length() as usize != take_bytes {
+                    return None;
+                }
+                bytes.resize(take_bytes, 0);
+                view.copy_to(&mut bytes[..take_bytes]);
+            }
+            Some(())
+        });
+        let result = copied.and_then(|()| {
+            run_gl_fast(node_id, |gl| {
+                gl.buffer_sub_data(target, offset, bytes.as_slice())
+            })
+        });
+        trim_scratch(&mut bytes);
+        result
+    })
+}
+
+// `bufferSubData` straight from a Boa or bridged V8 view's bytes: no V8 command-buffer
+// bounce or epoch bump. A missing or exotic source falls back to the generic bridge.
 #[inline(never)]
 fn buffer_sub_data(node_id: u32, args: &[BoaValue], ctx: &mut Context) -> Option<()> {
     let target = u32_at(args, 0)?;
@@ -1246,7 +1586,9 @@ fn buffer_sub_data(node_id: u32, args: &[BoaValue], ctx: &mut Context) -> Option
     let data = args.get(2)?.as_object()?;
     let elem_offset = src_offset_arg(args, 3)?;
     let elem_count = src_length_arg(args, 4)?;
-    let (buffer, view_offset, view_len, per) = boa_buffer_window(&data, ctx)?;
+    let Some((buffer, view_offset, view_len, per)) = boa_buffer_window(&data, ctx) else {
+        return v8_buffer_sub_data(node_id, target, offset, &data, elem_offset, elem_count, ctx);
+    };
     let bytes = JsArrayBuffer::from_object(buffer.as_object()?.clone()).ok()?;
     let bytes = bytes.data()?;
     let shift = match per {

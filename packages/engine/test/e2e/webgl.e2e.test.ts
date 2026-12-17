@@ -398,3 +398,123 @@ void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }`,
   const center = (32 * png.width + 32) * 4;
   expect([...png.data.slice(center, center + 4)]).toEqual([255, 0, 0, 255]);
 }, 120_000);
+
+test("Boa WebGL fastpath accepts bridged V8 typed arrays and falls back on proxied views", async ({
+  page,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><body><canvas id="gl" width="32" height="32"></canvas><script>
+      globalThis.__v8Verts = new Float32Array([99, 99, -1, -1, 3, -1, -1, 3, 99]);
+      globalThis.__v8Mat = new Float32Array([
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+      ]);
+      globalThis.__v8Color = new Float32Array([0, 0.25, 0.5, 0.75, 1.0, 0]);
+      globalThis.__v8Mode = new Int32Array([99, 1]);
+      globalThis.__v8Mask = new Uint32Array([99, 1]);
+      globalThis.__proxyReads = 0;
+      const proxyTarget = new Float32Array([0.0, 1.0, 0.0, 1.0]);
+      globalThis.__v8ProxyColor = new Proxy(proxyTarget, {
+        get(target, prop, receiver) {
+          globalThis.__proxyReads += 1;
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+    </script></body>`,
+  );
+
+  const out = await page.evaluate(() => {
+    const g = globalThis as typeof globalThis & {
+      __v8Verts: Float32Array;
+      __v8Mat: Float32Array;
+      __v8Color: Float32Array;
+      __v8Mode: Int32Array;
+      __v8Mask: Uint32Array;
+      __v8ProxyColor: Float32Array;
+      __proxyReads: number;
+    };
+    const canvas = document.getElementById("gl");
+    if (!(canvas instanceof HTMLCanvasElement)) throw new Error("canvas is missing");
+    const gl = canvas.getContext("webgl2");
+    if (!gl) throw new Error("WebGL 2 context is unavailable");
+
+    const compile = (type: number, source: string): WebGLShader => {
+      const shader = gl.createShader(type);
+      if (!shader) throw new Error("createShader failed");
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        throw new Error(`shader compile failed: ${gl.getShaderInfoLog(shader)}`);
+      }
+      return shader;
+    };
+
+    const vs = compile(
+      gl.VERTEX_SHADER,
+      `#version 300 es
+in vec2 a_pos;
+uniform mat4 u_mat;
+void main() { gl_Position = u_mat * vec4(a_pos, 0.0, 1.0); }`,
+    );
+    const fs = compile(
+      gl.FRAGMENT_SHADER,
+      `#version 300 es
+precision mediump float;
+uniform vec4 u_color;
+uniform int u_mode;
+uniform uint u_mask;
+out vec4 fragColor;
+void main() {
+  fragColor = (u_mode == 1 && u_mask == 1u) ? u_color : vec4(1.0, 0.0, 0.0, 1.0);
+}`,
+    );
+    const program = gl.createProgram();
+    if (!program) throw new Error("createProgram failed");
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(`program link failed: ${gl.getProgramInfoLog(program)}`);
+    }
+
+    const buffer = gl.createBuffer();
+    if (!buffer) throw new Error("createBuffer failed");
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, 24, gl.DYNAMIC_DRAW);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, g.__v8Verts, 2, 6);
+
+    const pos = gl.getAttribLocation(program, "a_pos");
+    gl.enableVertexAttribArray(pos);
+    gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 0, 0);
+    gl.useProgram(program);
+    gl.uniformMatrix4fv(gl.getUniformLocation(program, "u_mat"), false, g.__v8Mat);
+    gl.uniform4fv(gl.getUniformLocation(program, "u_color"), g.__v8Color, 1, 4);
+    gl.uniform1iv(gl.getUniformLocation(program, "u_mode"), g.__v8Mode, 1, 1);
+    gl.uniform1uiv(gl.getUniformLocation(program, "u_mask"), g.__v8Mask, 1, 1);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    const p1 = new Uint8Array(4);
+    gl.readPixels(16, 16, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p1);
+
+    gl.uniform4fv(gl.getUniformLocation(program, "u_color"), g.__v8ProxyColor);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const p2 = new Uint8Array(4);
+    gl.readPixels(16, 16, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p2);
+
+    return {
+      p1: Array.from(p1),
+      p2: Array.from(p2),
+      proxyReads: g.__proxyReads,
+      error: gl.getError(),
+    };
+  });
+
+  expect(out.error).toBe(0);
+  expect(out.p1).toEqual([64, 128, 191, 255]);
+  expect(out.p2).toEqual([0, 255, 0, 255]);
+  expect(out.proxyReads).toBeGreaterThan(0);
+}, 120_000);
