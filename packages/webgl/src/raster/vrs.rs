@@ -148,6 +148,13 @@ pub(super) fn quad_key(qx: i32, qy: i32) -> u64 {
     ((qx as u32 as u64) << 32) | (qy as u32 as u64)
 }
 
+/// Extracts one lane's packed RGBA8 word from a slot's two `u64` halves.
+#[inline(always)]
+fn slot_word(lo: u64, hi: u64, lane: usize) -> u32 {
+    let pair = if lane & 2 == 0 { lo } else { hi };
+    (pair >> ((lane & 1) << 5)) as u32
+}
+
 /// AoS form of one VRS quad centre's fast blend: `src * mul + dst * factor`, or the
 /// source operand for the component-wise `Min`/`Max` mode (`mode` 1/2). The source
 /// colour is uniform across the quad, so the coefficients are built once per quad.
@@ -424,6 +431,85 @@ fn lane4_max(v: Lane4) -> f32 {
         7,
     >(m.0, m.0));
     m.max(hi).to_f32s()[0]
+}
+
+/// Horizontal maximum of the active lanes of a sanitized depth quad.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn active_lane_max(v: Lane4, m: u32) -> f32 {
+    if m == 0xF {
+        return lane4_max(v);
+    }
+    let active = Lane4::from_bits([
+        0u32.wrapping_sub(m & 1),
+        0u32.wrapping_sub((m >> 1) & 1),
+        0u32.wrapping_sub((m >> 2) & 1),
+        0u32.wrapping_sub((m >> 3) & 1),
+    ]);
+    lane4_max(Lane4::select(
+        active,
+        v,
+        Lane4::splat_f32(f32::NEG_INFINITY),
+    ))
+}
+
+/// Horizontal maximum of the active lanes of a sanitized depth quad.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn active_lane_max(v: Lane4, m: u32) -> f32 {
+    let z = v.to_f32s();
+    let mut bits = m;
+    let mut max = f32::NEG_INFINITY;
+    while bits != 0 {
+        let li = (bits.trailing_zeros() as usize) & 3;
+        bits &= bits - 1;
+        if z[li] > max {
+            max = z[li];
+        }
+    }
+    max
+}
+
+/// Updates one sanitized quad's Hi-Z block and depth bound; `z` is clamped finite,
+/// so only the sanitizer's `non_finite` lane bits can taint the bound.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn note_block_quad_sanitized(
+    written: &mut [u64; 16],
+    written_z: &mut [f32; 16],
+    qx: i32,
+    qy: i32,
+    tile_x: i32,
+    tile_y: i32,
+    z: Lane4,
+    non_finite: u32,
+    m: u32,
+) -> bool {
+    let lx = qx - tile_x;
+    let ly = qy - tile_y;
+    if (lx as u32) < (TILE_SIZE - 1) as u32
+        && (ly as u32) < (TILE_SIZE - 1) as u32
+        && (lx & 7) < 7
+        && (ly & 7) < 7
+    {
+        let b = (((ly >> 3) << 2) | (lx >> 3)) as usize & 15;
+        let bit = ((ly & 7) * 8 + (lx & 7)) as u32;
+        let q4 = u64::from(m & 3) | (u64::from(m & 0xC) << 6);
+        written[b] |= q4 << bit;
+        if non_finite & m != 0 {
+            written_z[b] = f32::INFINITY;
+            return true;
+        }
+        let zmax = active_lane_max(z, m);
+        if zmax > written_z[b] {
+            written_z[b] = zmax;
+        }
+        return false;
+    }
+    let zs = z.to_f32s();
+    note_block_quad_slow(
+        written, written_z, qx, qy, tile_x, tile_y, zs[0], zs[1], zs[2], zs[3], non_finite, m,
+    )
 }
 
 /// Stores four depth lanes at `off` in a tile depth row.
@@ -806,15 +892,14 @@ fn pack_slot_words(r: Lane4, g: Lane4, b: Lane4, a: Lane4) -> v128 {
 }
 
 /// Fixed-point VRS quad commit from a pre-packed source word, two pixels per `u16x8`.
+/// Rows that do not wrap load and store as `u64` pairs; wrapped or partial quads
+/// commit only the masked pixels directly.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn blend_fixed_vrs_quad_word<const KIND: u8>(
     cache: &mut TileCache,
     at0: usize,
-    at1: usize,
     at2: usize,
-    at3: usize,
     alpha_or: u32,
     word: u32,
     qm: u32,
@@ -829,14 +914,18 @@ fn blend_fixed_vrs_quad_word<const KIND: u8>(
         let dst = u64x2(top, bot);
         let out01 = blend_fixed_pair_u16_const::<KIND>(src, u16x8_extend_low_u8x16(dst));
         let out23 = blend_fixed_pair_u16_const::<KIND>(src, u16x8_extend_high_u8x16(dst));
-        let bytes = u8x16_narrow_i16x8(out01, out23);
-        let bytes = v128_or(bytes, i32x4_splat(alpha_or as i32));
+        let bytes = v128_or(
+            u8x16_narrow_i16x8(out01, out23),
+            i32x4_splat(alpha_or as i32),
+        );
         let top_out = i64x2_extract_lane::<0>(bytes) as u64;
         let bot_out = i64x2_extract_lane::<1>(bytes) as u64;
         color[b0..b0 + 8].copy_from_slice(&top_out.to_le_bytes());
         color[b2..b2 + 8].copy_from_slice(&bot_out.to_le_bytes());
         return;
     }
+    let at1 = (at0 + 1) & TILE_MASK;
+    let at3 = (at2 + 1) & TILE_MASK;
     let dst01 = fixed_dst_pair_at(cache, at0)
         .unwrap_or_else(|| fixed_dst_pair(cache.color[at0], cache.color[at1]));
     let dst23 = fixed_dst_pair_at(cache, at2)
@@ -859,22 +948,19 @@ fn blend_fixed_vrs_quad_word<const KIND: u8>(
     let out23 = blend_fixed_pair_u16(fixed, src, dst23);
     let (p0, p1) = narrow_fixed_pair(out01);
     let (p2, p3) = narrow_fixed_pair(out23);
-    let words = [
-        u32::from_le_bytes(p0) | alpha_or,
-        u32::from_le_bytes(p1) | alpha_or,
-        u32::from_le_bytes(p2) | alpha_or,
-        u32::from_le_bytes(p3) | alpha_or,
-    ];
-    let ats = [at0, at1, at2, at3];
+    let top_out = u64::from(u32::from_le_bytes(p0) | alpha_or)
+        | (u64::from(u32::from_le_bytes(p1) | alpha_or) << 32);
+    let bot_out = u64::from(u32::from_le_bytes(p2) | alpha_or)
+        | (u64::from(u32::from_le_bytes(p3) | alpha_or) << 32);
     let mut bits = qm;
     while bits != 0 {
         let li = (bits.trailing_zeros() as usize) & 3;
         bits &= bits - 1;
-        if let (Some(&at), Some(&w)) = (ats.get(li), words.get(li)) {
-            if let Some(px) = cache.color.get_mut(at) {
-                *px = w.to_le_bytes();
-            }
-        }
+        let pick = 0u64.wrapping_sub(u64::from((li >> 1) as u32));
+        let pair = top_out ^ ((top_out ^ bot_out) & pick);
+        let word = (pair >> ((li & 1) << 5)) as u32;
+        let at = ((if li & 2 == 0 { at0 } else { at2 }) + (li & 1)) & TILE_MASK;
+        cache.color[at] = word.to_le_bytes();
     }
 }
 
@@ -989,9 +1075,7 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
         if m == 0 {
             continue;
         }
-        let pick = 0u64.wrapping_sub(u64::from((lane >> 1) as u32));
-        let pair = lo ^ ((lo ^ hi) & pick);
-        let word = (pair >> ((lane & 1) << 5)) as u32;
+        let word = slot_word(lo, hi, lane);
         let px = word.to_le_bytes();
         let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
         let at0 = ((py0 - tile_y) as usize * TILE_STRIDE + (px0 - tile_x) as usize) & TILE_MASK;
@@ -1059,18 +1143,14 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
             }
         }
         if WRITE_DEPTH && TRACK {
-            let zs = zl.to_f32s();
-            tainted |= note_block_quad(
+            tainted |= note_block_quad_sanitized(
                 hiz_written,
                 hiz_written_z,
                 px0,
                 py0,
                 tile_x,
                 tile_y,
-                zs[0],
-                zs[1],
-                zs[2],
-                zs[3],
+                zl,
                 non_finite,
                 m,
             );
@@ -1211,7 +1291,7 @@ fn flush_vrs_blend_impl<const FIXED: u8>(
                 }
             }
             if use_word {
-                blend_fixed_vrs_quad_word::<FIXED>(cache, at0, at1, at2, at3, alpha_or, word, m);
+                blend_fixed_vrs_quad_word::<FIXED>(cache, at0, at2, alpha_or, word, m);
                 continue;
             }
             blend_fast_vrs_quad_float(cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, m);
@@ -2012,6 +2092,536 @@ mod tests {
         assert_eq!(cache.depth[idx(1, 1)], depth_before[idx(1, 1)]);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn reference_blend_flush(
+        cache: &mut TileCache,
+        batch: &Batch,
+        tile_x: i32,
+        tile_y: i32,
+        n: usize,
+        write_depth: bool,
+        track: bool,
+        alpha_or: u32,
+        kind: BlendFastKind,
+        hiz_written: &mut [u64; 16],
+        hiz_written_z: &mut [f32; 16],
+    ) -> bool {
+        let n = n.min(VRS_QUADS);
+        let mut tainted = false;
+        for q in 0..n {
+            let slot = (q >> 2) & QUAD_MASK;
+            let lane = q & 3;
+            let m = vrs_mask_ok(batch.vrs_mask[q]);
+            if m == 0 {
+                continue;
+            }
+            let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
+            let at0 = ((py0 - tile_y) as usize * TILE_STRIDE + (px0 - tile_x) as usize) & TILE_MASK;
+            let at1 = (at0 + 1) & TILE_MASK;
+            let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
+            let at3 = (at2 + 1) & TILE_MASK;
+            if write_depth {
+                let (zl, non_finite) = sanitize_depth_lane_masked(batch.vrs_depth[q]);
+                let zs = zl.to_f32s();
+                let ats = [at0, at1, at2, at3];
+                for (i, &at) in ats.iter().enumerate() {
+                    if m & (1 << i) != 0 {
+                        cache.depth[at] = zs[i];
+                    }
+                }
+                if track {
+                    tainted |= note_block_quad(
+                        hiz_written,
+                        hiz_written_z,
+                        px0,
+                        py0,
+                        tile_x,
+                        tile_y,
+                        zs[0],
+                        zs[1],
+                        zs[2],
+                        zs[3],
+                        non_finite,
+                        m,
+                    );
+                }
+            }
+            let r = lane_of(batch.outs[0][0].0[slot], lane);
+            let g = lane_of(batch.outs[0][1].0[slot], lane);
+            let b = lane_of(batch.outs[0][2].0[slot], lane);
+            let a = lane_of(batch.outs[0][3].0[slot], lane);
+            blend_fast_vrs_quad_float(cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, m);
+        }
+        tainted
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[allow(clippy::too_many_arguments)]
+    fn reference_fixed_blend_flush(
+        cache: &mut TileCache,
+        batch: &Batch,
+        tile_x: i32,
+        tile_y: i32,
+        n: usize,
+        write_depth: bool,
+        track: bool,
+        alpha_or: u32,
+        kind: BlendFastKind,
+        hiz_written: &mut [u64; 16],
+        hiz_written_z: &mut [f32; 16],
+    ) -> bool {
+        let fixed = blend_fixed_kind(kind).expect("fixed kind");
+        let n = n.min(VRS_QUADS);
+        let mut tainted = false;
+        for q in 0..n {
+            let slot = (q >> 2) & QUAD_MASK;
+            let lane = q & 3;
+            let m = vrs_mask_ok(batch.vrs_mask[q]);
+            if m == 0 {
+                continue;
+            }
+            let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
+            let at0 = ((py0 - tile_y) as usize * TILE_STRIDE + (px0 - tile_x) as usize) & TILE_MASK;
+            let at1 = (at0 + 1) & TILE_MASK;
+            let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
+            let at3 = (at2 + 1) & TILE_MASK;
+            if write_depth {
+                let (zl, non_finite) = sanitize_depth_lane_masked(batch.vrs_depth[q]);
+                let zs = zl.to_f32s();
+                let ats = [at0, at1, at2, at3];
+                for (i, &at) in ats.iter().enumerate() {
+                    if m & (1 << i) != 0 {
+                        cache.depth[at] = zs[i];
+                    }
+                }
+                if track {
+                    tainted |= note_block_quad(
+                        hiz_written,
+                        hiz_written_z,
+                        px0,
+                        py0,
+                        tile_x,
+                        tile_y,
+                        zs[0],
+                        zs[1],
+                        zs[2],
+                        zs[3],
+                        non_finite,
+                        m,
+                    );
+                }
+            }
+            let src = [
+                pack_u8(lane_of(batch.outs[0][0].0[slot], lane)),
+                pack_u8(lane_of(batch.outs[0][1].0[slot], lane)),
+                pack_u8(lane_of(batch.outs[0][2].0[slot], lane)),
+                pack_u8(lane_of(batch.outs[0][3].0[slot], lane)),
+            ];
+            let ats = [at0, at1, at2, at3];
+            for (i, &at) in ats.iter().enumerate() {
+                if m & (1 << i) != 0 {
+                    let out = blend_fixed_pixel(fixed, src, cache.color[at]);
+                    cache.color[at] = (u32::from_le_bytes(out) | alpha_or).to_le_bytes();
+                }
+            }
+        }
+        tainted
+    }
+
+    fn blend_commit_batch(multi_tri: bool) -> Box<Batch> {
+        let mut batch = test_batch();
+        let quads = [
+            (4, 4, 0xF, 0xF, [0.25, 0.5, 0.75, 1.0], [0.8, 0.2, 0.1, 0.5]),
+            (4, 4, 0x5, 0x5, [0.5, 0.25, 0.75, 0.0], [0.2, 0.7, 0.4, 0.6]),
+            (
+                4,
+                4,
+                0xA,
+                0xA,
+                [0.75, 0.5, 0.25, 0.5],
+                [0.1, 0.3, 0.9, 0.25],
+            ),
+            (
+                31,
+                30,
+                0xF,
+                0xF,
+                [0.3, 0.3, 0.3, 0.3],
+                [0.1, 0.9, 0.5, 0.25],
+            ),
+            (31, 31, 0xF, 0xF, [0.6, 0.6, 0.6, 0.6], [0.6, 0.2, 0.8, 0.4]),
+            (10, 6, 0xC, 0x3, [0.4, 0.4, 0.4, 0.4], [0.5, 0.5, 0.5, 0.5]),
+            (8, 8, 0xF, 0x7, [0.7, 0.2, 0.4, 0.9], [0.4, 0.3, 0.2, 0.1]),
+            (12, 8, 0x3, 0xF, [0.9, 0.4, 0.2, 0.1], [0.3, 0.9, 0.7, 0.3]),
+        ];
+        for (q, &(px, py, cov, early, z, rgba)) in quads.iter().enumerate() {
+            set_quad(&mut batch, q, px, py, cov, early, z, rgba);
+        }
+        batch.vrs_quads = quads.len();
+        batch.multi_tri = multi_tri;
+        batch
+    }
+
+    #[test]
+    fn opaque_single_and_multi_tri_commit_parity_with_hiz_bounds() {
+        for multi_tri in [false, true] {
+            let batch = blend_commit_batch(multi_tri);
+            for alpha_or in [0u32, 0xFF00_0000] {
+                let start_hw = [0x0101_0101_0101_0101u64; 16];
+                let start_hz = core::array::from_fn(|i| {
+                    if i & 1 == 0 {
+                        0.95
+                    } else {
+                        0.01 + i as f32 * 0.001
+                    }
+                });
+                for (write_depth, track) in [(false, false), (true, false), (true, true)] {
+                    let mut got = init_cache();
+                    let mut want = init_cache();
+                    let mut got_hw = start_hw;
+                    let mut want_hw = start_hw;
+                    let mut got_hz = start_hz;
+                    let mut want_hz = start_hz;
+                    let got_tainted = flush_vrs_opaque_general(
+                        &mut got,
+                        &batch,
+                        0,
+                        0,
+                        batch.vrs_quads,
+                        write_depth,
+                        track,
+                        alpha_or,
+                        &mut got_hw,
+                        &mut got_hz,
+                    );
+                    let want_tainted = reference_flush(
+                        &mut want,
+                        &batch,
+                        0,
+                        0,
+                        batch.vrs_quads,
+                        write_depth,
+                        track,
+                        alpha_or,
+                        &mut want_hw,
+                        &mut want_hz,
+                    );
+                    let label = format!(
+                        "multi_tri={multi_tri} alpha={alpha_or:#x} depth={write_depth} track={track}"
+                    );
+                    assert_same_state(
+                        &got,
+                        &want,
+                        &got_hw,
+                        &want_hw,
+                        &got_hz,
+                        &want_hz,
+                        got_tainted,
+                        want_tainted,
+                        &label,
+                    );
+                    for i in 0..16 {
+                        assert!(
+                            got_hz[i] >= start_hz[i],
+                            "{label}: Hi-Z bound lowered at block {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_multi_tri_nonfinite_depth_taints_and_dispatch_matches_general() {
+        let mut batch = test_batch();
+        let n = 4usize;
+        let quads = [
+            (
+                4,
+                4,
+                0xF,
+                0x3,
+                [f32::NAN, 0.5, 0.25, 0.75],
+                [0.5, 0.25, 0.75, 0.0],
+            ),
+            (
+                4,
+                4,
+                0x5,
+                0x5,
+                [0.25, 0.5, 0.75, 1.0],
+                [0.25, 0.5, 0.75, 0.0],
+            ),
+            (31, 31, 0xF, 0xF, [0.2, 0.4, 0.6, 0.8], [0.1, 0.2, 0.3, 0.4]),
+            (8, 8, 0x7, 0xF, [0.3, 0.3, 0.3, 0.3], [0.6, 0.5, 0.4, 0.3]),
+        ];
+        for (q, &(px, py, cov, early, z, rgba)) in quads.iter().enumerate() {
+            set_quad(&mut batch, q, px, py, cov, early, z, rgba);
+        }
+        batch.vrs_quads = n;
+        batch.multi_tri = true;
+        for alpha_or in [0u32, 0xFF00_0000] {
+            let mut dispatch_cache = init_cache();
+            let mut general_cache = init_cache();
+            let mut want_cache = init_cache();
+            let mut d_hw = [0u64; 16];
+            let mut g_hw = [0u64; 16];
+            let mut w_hw = [0u64; 16];
+            let mut d_hz = [0.0f32; 16];
+            let mut g_hz = [0.0f32; 16];
+            let mut w_hz = [0.0f32; 16];
+            let d_tainted = flush_vrs_opaque(
+                &mut dispatch_cache,
+                &batch,
+                0,
+                0,
+                n,
+                true,
+                true,
+                alpha_or,
+                &mut d_hw,
+                &mut d_hz,
+            );
+            let g_tainted = flush_vrs_opaque_general(
+                &mut general_cache,
+                &batch,
+                0,
+                0,
+                n,
+                true,
+                true,
+                alpha_or,
+                &mut g_hw,
+                &mut g_hz,
+            );
+            let w_tainted = reference_flush(
+                &mut want_cache,
+                &batch,
+                0,
+                0,
+                n,
+                true,
+                true,
+                alpha_or,
+                &mut w_hw,
+                &mut w_hz,
+            );
+            assert!(d_tainted && g_tainted && w_tainted);
+            assert_eq!(dispatch_cache.color, general_cache.color);
+            assert_eq!(dispatch_cache.depth, general_cache.depth);
+            assert_eq!(d_hw, g_hw);
+            assert_eq!(d_hz, g_hz);
+            assert_same_state(
+                &dispatch_cache,
+                &want_cache,
+                &d_hw,
+                &w_hw,
+                &d_hz,
+                &w_hz,
+                d_tainted,
+                w_tainted,
+                "multi_tri nonfinite",
+            );
+        }
+    }
+
+    #[test]
+    fn blend_single_and_multi_tri_commit_parity_with_hiz_bounds() {
+        for multi_tri in [false, true] {
+            let batch = blend_commit_batch(multi_tri);
+            for alpha_or in [0u32, 0xFF00_0000] {
+                let start_hw = [0x5555_5555_5555_5555u64; 16];
+                let start_hz = core::array::from_fn(|i| {
+                    if i & 1 == 0 {
+                        0.9
+                    } else {
+                        0.02 + i as f32 * 0.002
+                    }
+                });
+                for (write_depth, track) in [(false, false), (true, false), (true, true)] {
+                    let mut got = init_cache();
+                    let mut want = init_cache();
+                    let mut got_hw = start_hw;
+                    let mut want_hw = start_hw;
+                    let mut got_hz = start_hz;
+                    let mut want_hz = start_hz;
+                    let got_tainted = flush_vrs_blend(
+                        &mut got,
+                        &batch,
+                        0,
+                        0,
+                        batch.vrs_quads,
+                        write_depth,
+                        track,
+                        alpha_or,
+                        BlendFastKind::OneOne,
+                        &mut got_hw,
+                        &mut got_hz,
+                    );
+                    let want_tainted = reference_blend_flush(
+                        &mut want,
+                        &batch,
+                        0,
+                        0,
+                        batch.vrs_quads,
+                        write_depth,
+                        track,
+                        alpha_or,
+                        BlendFastKind::OneOne,
+                        &mut want_hw,
+                        &mut want_hz,
+                    );
+                    let label = format!(
+                        "multi_tri={multi_tri} alpha={alpha_or:#x} depth={write_depth} track={track}"
+                    );
+                    assert_same_state(
+                        &got,
+                        &want,
+                        &got_hw,
+                        &want_hw,
+                        &got_hz,
+                        &want_hz,
+                        got_tainted,
+                        want_tainted,
+                        &label,
+                    );
+                    for i in 0..16 {
+                        assert!(
+                            got_hz[i] >= start_hz[i],
+                            "{label}: Hi-Z bound lowered at block {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[test]
+    fn blend_fixed_vrs_quad_word_matches_scalar_for_all_masks_and_edges() {
+        fn check<const KIND: u8>(fixed: BlendFixedKind) {
+            let src = [0x40u8, 0x80, 0xC0, 0x40];
+            let word = u32::from_le_bytes(src);
+            let positions = [
+                (4usize, 4usize),
+                (0, 0),
+                (30, 30),
+                (31, 30),
+                (30, 31),
+                (31, 31),
+            ];
+            for &(px, py) in &positions {
+                let at0 = (py * TILE_STRIDE + px) & TILE_MASK;
+                let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
+                let ats = [at0, (at0 + 1) & TILE_MASK, at2, (at2 + 1) & TILE_MASK];
+                for qm in 0..=0xFu32 {
+                    for alpha_or in [0u32, 0xFF00_0000] {
+                        let mut got = init_cache();
+                        let before = got.color;
+                        let depth_before = got.depth;
+                        blend_fixed_vrs_quad_word::<KIND>(&mut got, at0, at2, alpha_or, word, qm);
+                        let mut expected = before;
+                        for (i, &at) in ats.iter().enumerate() {
+                            if qm & (1 << i) != 0 {
+                                let out = blend_fixed_pixel(fixed, src, before[at]);
+                                expected[at] = (u32::from_le_bytes(out) | alpha_or).to_le_bytes();
+                            }
+                        }
+                        let label =
+                            format!("kind={KIND} pos=({px},{py}) mask={qm:#x} alpha={alpha_or:#x}");
+                        assert_eq!(got.color, expected, "{label}: color");
+                        assert_eq!(got.depth, depth_before, "{label}: depth");
+                    }
+                }
+            }
+        }
+        check::<FIXED_SRC_ALPHA>(BlendFixedKind::SrcAlpha { alpha_one: false });
+        check::<FIXED_SRC_ALPHA_ONE_ALPHA>(BlendFixedKind::SrcAlpha { alpha_one: true });
+        check::<FIXED_PREMULT>(BlendFixedKind::Premult);
+        check::<FIXED_SRC_ALPHA_ONE>(BlendFixedKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::SrcAlpha,
+        });
+        check::<FIXED_SRC_ALPHA_ONE_ALPHA_ONE>(BlendFixedKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::One,
+        });
+        check::<FIXED_SRC_ALPHA_ONE_KEEP>(BlendFixedKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::Keep,
+        });
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[test]
+    fn blend_fixed_commit_matches_scalar_for_fixed_kinds_and_hiz() {
+        let kinds = [
+            BlendFastKind::SrcAlpha { alpha_one: false },
+            BlendFastKind::SrcAlpha { alpha_one: true },
+            BlendFastKind::Premult,
+            BlendFastKind::SrcAlphaOne {
+                alpha: SrcAlphaOneAlpha::SrcAlpha,
+            },
+            BlendFastKind::SrcAlphaOne {
+                alpha: SrcAlphaOneAlpha::One,
+            },
+            BlendFastKind::SrcAlphaOne {
+                alpha: SrcAlphaOneAlpha::Keep,
+            },
+        ];
+        let batch = blend_commit_batch(true);
+        for kind in kinds {
+            for alpha_or in [0u32, 0xFF00_0000] {
+                let start_hz = core::array::from_fn(|i| 0.9 - i as f32 * 0.01);
+                for (write_depth, track) in [(false, false), (true, false), (true, true)] {
+                    let mut got = init_cache();
+                    let mut want = init_cache();
+                    let mut got_hw = [0u64; 16];
+                    let mut want_hw = [0u64; 16];
+                    let mut got_hz = start_hz;
+                    let mut want_hz = start_hz;
+                    let got_tainted = flush_vrs_blend(
+                        &mut got,
+                        &batch,
+                        0,
+                        0,
+                        batch.vrs_quads,
+                        write_depth,
+                        track,
+                        alpha_or,
+                        kind,
+                        &mut got_hw,
+                        &mut got_hz,
+                    );
+                    let want_tainted = reference_fixed_blend_flush(
+                        &mut want,
+                        &batch,
+                        0,
+                        0,
+                        batch.vrs_quads,
+                        write_depth,
+                        track,
+                        alpha_or,
+                        kind,
+                        &mut want_hw,
+                        &mut want_hz,
+                    );
+                    let label = format!(
+                        "kind={kind:?} alpha={alpha_or:#x} depth={write_depth} track={track}"
+                    );
+                    assert_same_state(
+                        &got,
+                        &want,
+                        &got_hw,
+                        &want_hw,
+                        &got_hz,
+                        &want_hz,
+                        got_tainted,
+                        want_tainted,
+                        &label,
+                    );
+                }
+            }
+        }
+    }
+
     fn varying_program() -> CompiledProgram {
         const VS: &str = r#"
 precision highp float;
@@ -2115,6 +2725,83 @@ void main() { gl_FragColor = v_color; }
                 }
             }
             assert!(covered > 0, "triangle must cover pixels");
+        }
+    }
+
+    fn vrs_multi_tri_depth_target(lequal: bool, vrs: bool, near_first: bool) -> RenderTarget {
+        let prog = varying_program();
+        let st = DrawState {
+            viewport: Rect {
+                x: 0,
+                y: 0,
+                w: 32,
+                h: 32,
+            },
+            depth: DepthState {
+                test_enabled: true,
+                write_mask: true,
+                func: if lequal {
+                    CompareFunc::Lequal
+                } else {
+                    CompareFunc::Less
+                },
+                ..DepthState::default()
+            },
+            ..DrawState::default()
+        };
+        let tri = |z: f32, color: [f32; 4]| {
+            [
+                clip_vertex(-0.5, -0.5, z, color),
+                clip_vertex(-0.125, -0.5, z, color),
+                clip_vertex(-0.5, -0.125, z, color),
+            ]
+        };
+        let near = tri(-0.5, [1.0, 0.0, 0.0, 1.0]);
+        let far = tri(0.5, [0.0, 0.0, 1.0, 1.0]);
+        let mut verts = Vec::new();
+        if near_first {
+            verts.extend_from_slice(&near);
+            verts.extend_from_slice(&far);
+        } else {
+            verts.extend_from_slice(&far);
+            verts.extend_from_slice(&near);
+        }
+        let mut target = RenderTarget::new(32, 32, true, true).expect("target");
+        let mut raster = Rasterizer::new();
+        raster.set_vrs_2x2(vrs);
+        let mut vm = ShaderVm::new();
+        raster.draw_primitives(
+            PrimitiveMode::Triangles,
+            &verts,
+            &prog,
+            &[],
+            &NullSampler,
+            &st,
+            &mut target,
+            &mut vm,
+        );
+        target
+    }
+
+    #[test]
+    fn vrs_multi_tri_depth_rejection_matches_exact() {
+        for lequal in [false, true] {
+            for near_first in [false, true] {
+                let exact = vrs_multi_tri_depth_target(lequal, false, near_first);
+                let vrs = vrs_multi_tri_depth_target(lequal, true, near_first);
+                assert_eq!(exact.depth, vrs.depth, "depth diverged");
+                let exact_px = exact.primary_rgba8().unwrap();
+                let vrs_px = vrs.primary_rgba8().unwrap();
+                assert_eq!(exact_px, vrs_px, "color diverged");
+                let mut covered = 0usize;
+                for px in vrs_px.chunks_exact(4) {
+                    if px[3] != 0 {
+                        covered += 1;
+                        assert_eq!(px, [255, 0, 0, 255], "near triangle must win");
+                    }
+                }
+                assert!(covered > 0, "triangles must cover pixels");
+            }
         }
     }
 }
