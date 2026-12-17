@@ -268,6 +268,15 @@ fn untested_full_general(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect) {
 /// `0` = full-tile affine plane strips, `1` = barycentric general strips.
 const UNTESTED_FULL_STRIP: [UntestedFullFn; 2] = [untested_full_planes, untested_full_general];
 
+fn untested_covered_barycentric_fine_a(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect) {
+    r.tile_tri_opaque_untested_covered_barycentric_fine(tri, tile);
+}
+
+/// `0` = fine covered barycentric strip, `1` = general covered full-tile strips. The table
+/// keeps the fine strip out of the dispatcher.
+const UNTESTED_COVERED_TILE: [UntestedFullFn; 2] =
+    [untested_covered_barycentric_fine_a, untested_covered_full];
+
 impl<'a> Raster<'a> {
     /// Untested sibling of `tile_tri_opaque_zless`: no depth test or stencil, so opaque
     /// draws skip the per-pixel test; fast-blend draws also reach here and still read
@@ -342,9 +351,15 @@ impl<'a> Raster<'a> {
             };
             let affine_strip = exact_axis || (affine && !self.needs_z);
             let call_affine = covered && affine_strip;
-            if call_affine || covers_tile {
-                let code = usize::from(!call_affine);
-                UNTESTED_COVERED[code](self, tri, tile);
+            if call_affine {
+                UNTESTED_COVERED[0](self, tri, tile);
+                return;
+            }
+            if covers_tile {
+                let blocked = u32::from(self.quad_skip_weights)
+                    | u32::from(self.quad_path_a)
+                    | ((tile.x | tile.y) & 1) as u32;
+                UNTESTED_COVERED_TILE[usize::from(blocked != 0)](self, tri, tile);
                 return;
             }
         }
@@ -529,6 +544,7 @@ impl<'a> Raster<'a> {
             self.zless.bias = tri.depth_bias;
         }
         let zero = self.zless.zero;
+        let two = self.zless.two;
         let x_start = x0 & !1;
         let x_int0 = (x0 + 1) & !1;
         let x_int1 = x1 - 1;
@@ -545,8 +561,8 @@ impl<'a> Raster<'a> {
             ];
             let row_interior = qy >= y_int0 && qy < y_int1;
             let mut qx = x_start;
+            let mut xs = quad_xs(qx, &self.zless);
             loop {
-                let xs = quad_xs(qx, &self.zless);
                 let e0 = xs.mul(ea[0]).add(ey[0]);
                 let e1 = xs.mul(ea[1]).add(ey[1]);
                 let e2 = xs.mul(ea[2]).add(ey[2]);
@@ -583,6 +599,7 @@ impl<'a> Raster<'a> {
                 if qx >= x1 {
                     break;
                 }
+                xs = xs.add(two);
             }
             qy += 2;
             rows -= 1;
@@ -1795,6 +1812,222 @@ impl<'a> Raster<'a> {
         }
     }
 
+    /// Covered aligned full-tile perspective strip for fine (`!vrs`) draws: every quad in
+    /// the tile is fully covered, so each batch of four consecutive 2x2 quads writes the
+    /// batch slots straight-line with no edge coverage tests or per-quad queueing. The
+    /// edge, weight, depth, and varying arithmetic mirrors the generic fine quad walk.
+    #[inline(never)]
+    fn tile_tri_opaque_untested_covered_barycentric_fine(&mut self, tri: &PreparedTri, tile: Rect) {
+        debug_assert_eq!(tile.w, TILE_SIZE);
+        debug_assert_eq!(tile.h, TILE_SIZE);
+        debug_assert_eq!((tile.x | tile.y) & 1, 0);
+        let ctx = self.ctx;
+        let stride = ctx.vary_stride;
+        let vary = self.vary;
+        let base = tri.vary_base;
+        let Some(src) = vary.get(base..base + 3 * stride) else {
+            return;
+        };
+        if self.batch.fs_in.len() < stride {
+            return;
+        }
+        if self.pending_len() > 0 || self.batch.multi_tri {
+            self.flush();
+        }
+        self.batch.front = tri.front_facing;
+        self.batch.cov = 0;
+        self.batch.early_ok = 0;
+        self.batch.rows = 0;
+        let edges = tri.edges();
+        let edge0 = edges[0];
+        let edge2 = edges[2];
+        let ea0 = Lane4::splat_f32(edge0.a);
+        let eb0 = Lane4::splat_f32(edge0.b);
+        let ec0 = Lane4::splat_f32(edge0.c);
+        let ea2 = Lane4::splat_f32(edge2.a);
+        let eb2 = Lane4::splat_f32(edge2.b);
+        let ec2 = Lane4::splat_f32(edge2.c);
+        let inv_area = Lane4::splat_f32(tri.inv_area);
+        let zero = self.zless.zero;
+        let min_pos = Lane4::splat_f32(f32::MIN_POSITIVE);
+        let needs_z = self.needs_z;
+        let zc = if needs_z { tri_lane(tri.z) } else { [zero; 3] };
+        let bias = tri.depth_bias;
+        let need_inv_w = self.need_inv_w;
+        let const_inv_inv_w = if need_inv_w {
+            tri_const_inv_inv_w(tri.inv_w)
+        } else {
+            None
+        };
+        let inv_w0 = if need_inv_w {
+            Lane4::splat_f32(tri.inv_w[0])
+        } else {
+            zero
+        };
+        let iwc = if need_inv_w {
+            tri_lane(tri.inv_w)
+        } else {
+            [zero; 3]
+        };
+        let skip_w_scale = const_inv_inv_w.is_some() && tri.inv_w[0] == 1.0;
+        let flat_mask = ctx.flat_mask;
+        let used_mask = if stride == 0 {
+            0
+        } else if stride >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << stride) - 1
+        };
+        let mut flat_direct = 0u64;
+        if flat_mask & used_mask != 0 {
+            for (i, v) in src.chunks_exact(3).enumerate().take(stride) {
+                let [a, d1, d2] = v else { continue };
+                if (flat_mask >> i) & 1 != 0
+                    && *d1 == 0.0
+                    && *d2 == 0.0
+                    && a.is_finite()
+                    && !(*a == 0.0 && a.is_sign_negative())
+                {
+                    flat_direct |= 1u64 << i;
+                }
+            }
+        }
+        let builtin_mask = ctx.builtin_mask;
+        let need_w_builtin = builtin_mask & FRAG_COORD_W_MASK != 0;
+        let need_xy_builtin = builtin_mask & FRAG_COORD_XY_MASK != 0;
+        let height = ctx.height;
+        let tile_x = tile.x;
+        let tile_y = tile.y;
+        let x_end = tile_x + TILE_SIZE;
+        let y_end = tile_y + TILE_SIZE;
+        let mut qy = tile_y;
+        while qy < y_end {
+            let yf = qy as f32;
+            let ys = Lane4::from_f32s(yf + 0.5, yf + 0.5, yf + 1.5, yf + 1.5);
+            let ey0 = eb0.mul(ys).add(ec0);
+            let ey2 = eb2.mul(ys).add(ec2);
+            let frag_y = if need_xy_builtin {
+                let top = height - (yf + 0.5);
+                let bot = height - ((qy + 1) as f32 + 0.5);
+                Lane4::from_f32s(top, top, bot, bot)
+            } else {
+                zero
+            };
+            let row_bits = quad_row_mask(qy, tile_y, 0xF);
+            let mut qx = tile_x;
+            while qx < x_end {
+                let mut pw1s = [zero; QUADS_PER_BATCH];
+                let mut pw2s = [zero; QUADS_PER_BATCH];
+                let mut flat_ok_bits = 0u32;
+                {
+                    let Batch {
+                        qx: bqx,
+                        qy: bqy,
+                        depth: bdepth,
+                        inv_w: binv_w,
+                        frag_x,
+                        frag_y: bfy,
+                        fs_in,
+                        ..
+                    } = &mut *self.batch;
+                    macro_rules! fill_quad {
+                        ($k:expr, $qxk:expr) => {{
+                            let xs = Lane4::from_f32s(
+                                $qxk as f32 + 0.5,
+                                $qxk as f32 + 1.5,
+                                $qxk as f32 + 0.5,
+                                $qxk as f32 + 1.5,
+                            );
+                            let e0 = xs.mul(ea0).add(ey0);
+                            let e2 = xs.mul(ea2).add(ey2);
+                            let w1 = e2.mul(inv_area);
+                            let w2 = e0.mul(inv_area);
+                            let (inv_w, pw1, pw2) = if !need_inv_w {
+                                (zero, zero, zero)
+                            } else if let Some(inv_inv_w) = const_inv_inv_w {
+                                if skip_w_scale {
+                                    (inv_w0, w1, w2)
+                                } else {
+                                    (inv_w0, w1.mul(inv_inv_w), w2.mul(inv_inv_w))
+                                }
+                            } else {
+                                let mut inv_w = iwc[0].add(w1.mul(iwc[1])).add(w2.mul(iwc[2]));
+                                if inv_w.le(zero).mask_any() {
+                                    inv_w = inv_w.max(min_pos);
+                                }
+                                let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w);
+                                (inv_w, w1.mul(inv_inv_w), w2.mul(inv_inv_w))
+                            };
+                            pw1s[$k] = pw1;
+                            pw2s[$k] = pw2;
+                            if flat_direct != 0
+                                && pw1
+                                    .add(pw2)
+                                    .abs()
+                                    .lt(Lane4::splat_f32(f32::INFINITY))
+                                    .mask_all()
+                            {
+                                flat_ok_bits |= 1 << $k;
+                            }
+                            bqx[$k] = $qxk;
+                            bqy[$k] = qy;
+                            bdepth[$k] = if needs_z {
+                                interp_depth_lane(&zc, w1, w2, bias)
+                            } else {
+                                zero
+                            };
+                            if need_w_builtin {
+                                binv_w[$k] = inv_w;
+                            }
+                            if need_xy_builtin {
+                                frag_x[$k] = Lane4::from_f32s(
+                                    $qxk as f32 + 0.5,
+                                    $qxk as f32 + 1.5,
+                                    $qxk as f32 + 0.5,
+                                    $qxk as f32 + 1.5,
+                                );
+                                bfy[$k] = frag_y;
+                            }
+                        }};
+                    }
+                    fill_quad!(0, qx);
+                    fill_quad!(1, qx + 2);
+                    fill_quad!(2, qx + 4);
+                    fill_quad!(3, qx + 6);
+                    if stride != 0 {
+                        let all_flat_ok = flat_ok_bits == 0xF;
+                        for (i, v) in src.chunks_exact(3).enumerate().take(stride) {
+                            let [a, d1, d2] = v else { continue };
+                            let Some(out) = fs_in.get_mut(i) else {
+                                continue;
+                            };
+                            let s0 = Lane4::splat_f32(*a);
+                            if all_flat_ok && (flat_direct >> i) & 1 != 0 {
+                                out.0 = [s0; QUADS_PER_BATCH];
+                            } else {
+                                let s1 = Lane4::splat_f32(*d1);
+                                let s2 = Lane4::splat_f32(*d2);
+                                out.0 = [
+                                    s0.add(s1.mul(pw1s[0])).add(s2.mul(pw2s[0])),
+                                    s0.add(s1.mul(pw1s[1])).add(s2.mul(pw2s[1])),
+                                    s0.add(s1.mul(pw1s[2])).add(s2.mul(pw2s[2])),
+                                    s0.add(s1.mul(pw1s[3])).add(s2.mul(pw2s[3])),
+                                ];
+                            }
+                        }
+                    }
+                }
+                self.batch.cov |= 0xFFFF;
+                self.batch.early_ok |= 0xFFFF;
+                self.batch.rows |= row_bits;
+                self.batch.quads = QUADS_PER_BATCH;
+                self.flush();
+                qx += 2 * QUADS_PER_BATCH as i32;
+            }
+            qy += 2;
+        }
+    }
+
     /// Covered affine strip walk driven by the screen-space varying planes in
     /// `batch.affine_*`: rows hoist `base + dy * ys`, and each quad adds one `dx * xs` FMA.
     #[inline(never)]
@@ -1855,7 +2088,6 @@ impl<'a> Raster<'a> {
                 let slot_base = self.batch.quads;
                 let room = QUADS_PER_BATCH - slot_base;
                 let n = room.min(remaining);
-                let mut xs = [zero; QUADS_PER_BATCH];
                 let mut filled = 0usize;
                 let mut all_cov = 0u32;
                 {
@@ -1881,8 +2113,7 @@ impl<'a> Raster<'a> {
                         let slot_qx = qx + (j as i32) * 2;
                         let cov = quad_cov_bounds(slot_qx, qy, x0, y0, x1, y1);
                         if cov != 0 {
-                            let at = filled & QUAD_MASK;
-                            let slot = (slot_base + at) & QUAD_MASK;
+                            let slot = (slot_base + filled) & QUAD_MASK;
                             let lane0 = slot * 4;
                             *bcov |= cov << lane0;
                             *bearly |= cov << lane0;
@@ -1893,35 +2124,27 @@ impl<'a> Raster<'a> {
                             if need_w_builtin {
                                 binv_w[slot] = inv_w;
                             }
-                            if need_xs {
-                                xs[at] = xs_q;
-                                if need_xy_builtin {
-                                    frag_x[slot] = xs_q;
-                                    bfy[slot] = frag_y;
+                            if need_xy_builtin {
+                                frag_x[slot] = xs_q;
+                                bfy[slot] = frag_y;
+                            }
+                            if stride != 0 {
+                                for (out, (&row, &dx)) in fs_in
+                                    .iter_mut()
+                                    .zip(affine_row.iter().zip(affine_dx.iter()))
+                                    .take(stride)
+                                {
+                                    out.0[slot] = if dx == 0.0 {
+                                        row
+                                    } else {
+                                        Lane4::splat_f32(dx).mul_add(xs_q, row)
+                                    };
                                 }
                             }
                             filled += 1;
                         }
                         if need_xs {
                             xs_q = xs_q.add(two);
-                        }
-                    }
-                    if stride != 0 {
-                        for (out, (&row, &dx)) in fs_in
-                            .iter_mut()
-                            .zip(affine_row.iter().zip(affine_dx.iter()))
-                            .take(stride)
-                        {
-                            if dx == 0.0 {
-                                for (k, _) in xs.iter().enumerate().take(filled) {
-                                    out.0[(slot_base + k) & QUAD_MASK] = row;
-                                }
-                            } else {
-                                let d = Lane4::splat_f32(dx);
-                                for (k, xs_k) in xs.iter().enumerate().take(filled) {
-                                    out.0[(slot_base + k) & QUAD_MASK] = d.mul_add(*xs_k, row);
-                                }
-                            }
                         }
                     }
                 }
@@ -3405,5 +3628,335 @@ void main() {
         assert_eq!(pushed, 0, "gl_FragCoord.z must keep VRS off");
         assert_eq!(exact_pushed, 0);
         assert_rgba8_bits_equal(&vrs, &exact);
+    }
+
+    const PICK_VS: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in mat4 instanceMatrix;
+layout(location = 5) in float aId;
+uniform mat4 uMvp;
+flat out int vId;
+void main() {
+  vId = int(aId + 0.5);
+  gl_Position = uMvp * instanceMatrix * vec4(aPos, 1.0);
+}"#;
+
+    const PICK_FS: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+flat in int vId;
+out vec4 fragColor;
+void main() {
+  int id = vId;
+  fragColor = vec4(
+    float(id & 255) / 255.0,
+    float((id >> 8) & 255) / 255.0,
+    float((id >> 16) & 255) / 255.0,
+    1.0);
+}"#;
+
+    fn render_persp_vrs_raster(
+        prog: &CompiledProgram,
+        verts: &[ClipVertex],
+        w: u32,
+        h: u32,
+        state: DrawState,
+        opts: VrsOpts,
+    ) -> (RenderTarget, Rasterizer) {
+        let mut t = RenderTarget::new(w, h, opts.depth_test, false).expect("target");
+        let mut st = state;
+        if opts.depth_test {
+            st.depth = DepthState {
+                test_enabled: true,
+                write_mask: true,
+                func: CompareFunc::Lequal,
+                ..DepthState::default()
+            };
+            t.clear_depth(1.0, true, None);
+        }
+        let mut r = Rasterizer::new();
+        r.set_vrs_2x2(opts.vrs);
+        r.set_force_vm(true);
+        r.set_front_to_back_sort(false);
+        r.force_vrs_generic = opts.force_generic;
+        let mut vm = ShaderVm::new();
+        r.draw_primitives(
+            PrimitiveMode::Triangles,
+            verts,
+            prog,
+            &[],
+            &NullSampler,
+            &st,
+            &mut t,
+            &mut vm,
+        );
+        (t, r)
+    }
+
+    /// Picking-id-int-style flat perspective triangles satisfy the flat-only VRS predicate,
+    /// so the flat VRS walk handles them instead of the generic barycentric walk.
+    #[test]
+    pub(super) fn picking_id_flat_varying_satisfies_flat_only_predicate() {
+        let prog = compile_and_link(PICK_VS, PICK_FS, GlApi::WebGl2, &[]).expect("link");
+        assert_eq!(prog.total_varying_slots, 1);
+        assert_eq!(prog.flat_varying_mask & 1, 1);
+        let (w, h) = (64u32, 64u32);
+        let st = vrs_draw_state(w, h);
+        let verts = flat_id_verts(w, h);
+        let (_, raster) = render_persp_vrs_raster(
+            &prog,
+            &verts,
+            w,
+            h,
+            st,
+            VrsOpts {
+                f32_target: false,
+                depth_test: false,
+                vrs: true,
+                force_generic: false,
+            },
+        );
+        assert!(!raster.tris.is_empty());
+        for tri in &raster.tris {
+            let src = &raster.vary[tri.vary_base..tri.vary_base + 3];
+            assert!(
+                untested_vrs_flat_only_impl(tri, src, 1, prog.flat_varying_mask),
+                "flat-only predicate rejected picking-like triangle"
+            );
+        }
+    }
+
+    const VS_COVER_FINE: &str = r#"#version 300 es
+precision highp float;
+in vec4 a_clip;
+in vec3 a_v;
+out vec3 vA;
+out vec3 vB;
+out vec4 vC;
+void main() {
+  vA = a_v;
+  vB = a_v * 0.5 + 0.25;
+  vC = vec4(a_v, 1.0);
+  gl_Position = a_clip;
+}"#;
+
+    const FS_COVER_FINE: &str = r#"#version 300 es
+precision highp float;
+in vec3 vA;
+in vec3 vB;
+in vec4 vC;
+out vec4 fragColor;
+void main() {
+  vec3 c = vA * 0.4 + vB * 0.3 + vC.rgb * 0.2
+    + vec3(gl_FragCoord.x, gl_FragCoord.y, gl_FragCoord.w * 0.25) * 0.002;
+  fragColor = vec4(c, vC.a);
+}"#;
+
+    const FS_COVER_FINE_Z: &str = r#"#version 300 es
+precision highp float;
+in vec3 vA;
+in vec4 vC;
+out vec4 fragColor;
+void main() {
+  vec3 c = vec3(vA.r, vA.g, gl_FragCoord.z) * 0.5
+    + vec3(gl_FragCoord.x, gl_FragCoord.y, 0.0) * 0.002;
+  fragColor = vec4(c, vC.a);
+}"#;
+
+    const VS_COVER_FINE_FLAT: &str = r#"#version 300 es
+precision highp float;
+in vec4 a_clip;
+in vec3 a_v;
+flat out vec4 vFlat;
+out vec3 vSmooth;
+void main() {
+  vFlat = vec4(a_v, 1.0);
+  vSmooth = a_v * 0.75;
+  gl_Position = a_clip;
+}"#;
+
+    const FS_COVER_FINE_FLAT: &str = r#"#version 300 es
+precision highp float;
+flat in vec4 vFlat;
+in vec3 vSmooth;
+out vec4 fragColor;
+void main() {
+  vec3 c = vFlat.rgb * 0.5 + vSmooth * 0.3
+    + vec3(gl_FragCoord.x, gl_FragCoord.y, 0.0) * 0.001;
+  fragColor = vec4(c, vFlat.a);
+}"#;
+
+    fn fine_clip_vertex(ndc_x: f32, ndc_y: f32, clip_w: f32, v: &[f32]) -> ClipVertex {
+        let mut varyings = [0.0; MAX_VARYING_SLOTS];
+        varyings[..v.len()].copy_from_slice(v);
+        ClipVertex {
+            clip: [ndc_x * clip_w, ndc_y * clip_w, 0.0, clip_w],
+            point_size: 1.0,
+            varyings,
+        }
+    }
+
+    /// A full-viewport perspective triangle whose varyings and `clip.w` vary across the
+    /// screen; it covers every aligned 32x32 tile.
+    fn fine_covered_triangle(flat: bool) -> [ClipVertex; 3] {
+        let corners = [
+            (-3.0f32, -3.0f32, 1.0f32),
+            (6.0, -3.0, 1.7),
+            (-3.0, 6.0, 1.4),
+        ];
+        let mut out = [ClipVertex {
+            clip: [0.0; 4],
+            point_size: 1.0,
+            varyings: [0.0; MAX_VARYING_SLOTS],
+        }; 3];
+        for (i, &(x, y, w)) in corners.iter().enumerate() {
+            let t = i as f32;
+            let base = [0.15 + 0.3 * t, 0.35 + 0.2 * t, 0.75 - 0.15 * t];
+            let mut v = [0.0; 10];
+            if flat {
+                v[0..3].copy_from_slice(&base);
+                v[3] = 1.0;
+                v[4..7].copy_from_slice(&[0.3 + 0.2 * t, 0.5, 0.7 - 0.1 * t]);
+                out[i] = fine_clip_vertex(x, y, w, &v[..7]);
+            } else {
+                v[0..3].copy_from_slice(&base);
+                v[3..6].copy_from_slice(&[
+                    base[0] * 0.5 + 0.25,
+                    base[1] * 0.5 + 0.25,
+                    base[2] * 0.5 + 0.25,
+                ]);
+                v[6..10].copy_from_slice(&[base[0], base[1], base[2], 1.0]);
+                out[i] = fine_clip_vertex(x, y, w, &v);
+            }
+        }
+        out
+    }
+
+    fn render_fine_reference(
+        prog: &CompiledProgram,
+        verts: &[ClipVertex],
+        w: u32,
+        h: u32,
+        state: DrawState,
+        untiled: bool,
+    ) -> RenderTarget {
+        let mut t = RenderTarget::new(w, h, false, false).expect("target");
+        let mut r = Rasterizer::new();
+        r.set_force_vm(true);
+        r.set_front_to_back_sort(false);
+        r.set_force_untiled(untiled);
+        let mut vm = ShaderVm::new();
+        r.draw_primitives(
+            PrimitiveMode::Triangles,
+            verts,
+            prog,
+            &[],
+            &NullSampler,
+            &state,
+            &mut t,
+            &mut vm,
+        );
+        t
+    }
+
+    fn render_fine_direct(
+        prog: &CompiledProgram,
+        verts: &[ClipVertex],
+        w: u32,
+        h: u32,
+        state: DrawState,
+    ) -> RenderTarget {
+        let mut t = RenderTarget::new(w, h, false, false).expect("target");
+        let mut r = Rasterizer::new();
+        r.set_force_vm(true);
+        r.set_front_to_back_sort(false);
+        let mut vm = ShaderVm::new();
+        r.draw_primitives(
+            PrimitiveMode::Triangles,
+            verts,
+            prog,
+            &[],
+            &NullSampler,
+            &state,
+            &mut t,
+            &mut vm,
+        );
+        t
+    }
+
+    /// Covered aligned perspective tiles with `gl_FragCoord.xy`/`.w` (no VRS, no affine
+    /// `inv_w`) take the fine covered barycentric strip and stay bit-identical to the
+    /// generic untiled reference.
+    #[test]
+    pub(super) fn covered_fine_barycentric_matches_untiled_frag_coord() {
+        let prog =
+            compile_and_link(VS_COVER_FINE, FS_COVER_FINE, GlApi::WebGl2, &[]).expect("link");
+        assert_eq!(prog.total_varying_slots, 10);
+        assert_ne!(prog.fs.reflection.builtin_mask & FRAG_COORD_XY_MASK, 0);
+        let (w, h) = (64u32, 64u32);
+        let st = vrs_draw_state(w, h);
+        let verts = fine_covered_triangle(false);
+        let fast = render_fine_direct(&prog, &verts, w, h, st);
+        let reference = render_fine_reference(&prog, &verts, w, h, st, true);
+        assert_rgba8_bits_equal(&fast, &reference);
+    }
+
+    /// A flat varying alongside a smooth perspective varying stays bit-identical through
+    /// the fine covered strip, exercising the direct flat-slot splat path.
+    #[test]
+    pub(super) fn covered_fine_barycentric_flat_varying_matches_untiled() {
+        let prog = compile_and_link(VS_COVER_FINE_FLAT, FS_COVER_FINE_FLAT, GlApi::WebGl2, &[])
+            .expect("link");
+        assert_eq!(prog.total_varying_slots, 7);
+        assert_eq!(prog.flat_varying_mask & 0xF, 0xF);
+        let (w, h) = (64u32, 64u32);
+        let st = vrs_draw_state(w, h);
+        let verts = fine_covered_triangle(true);
+        let fast = render_fine_direct(&prog, &verts, w, h, st);
+        let reference = render_fine_reference(&prog, &verts, w, h, st, true);
+        assert_rgba8_bits_equal(&fast, &reference);
+    }
+
+    /// Reading `gl_FragCoord.z` sets `needs_z` on the fine covered strip; depth interpolation
+    /// must still match the generic reference bit for bit.
+    #[test]
+    pub(super) fn covered_fine_barycentric_needs_z_matches_untiled() {
+        let prog =
+            compile_and_link(VS_COVER_FINE, FS_COVER_FINE_Z, GlApi::WebGl2, &[]).expect("link");
+        assert_eq!(prog.total_varying_slots, 7);
+        assert_ne!(
+            prog.fs.reflection.builtin_mask & (1 << builtin_id::FRAG_COORD_Z),
+            0
+        );
+        let (w, h) = (64u32, 64u32);
+        let st = vrs_draw_state(w, h);
+        let verts = fine_covered_triangle(false);
+        let fast = render_fine_direct(&prog, &verts, w, h, st);
+        let reference = render_fine_reference(&prog, &verts, w, h, st, true);
+        assert_rgba8_bits_equal(&fast, &reference);
+    }
+
+    /// Negative control: an odd tile origin disqualifies the aligned fine covered strip and
+    /// the existing covered full-tile path remains bit-identical to the generic reference.
+    #[test]
+    pub(super) fn covered_fine_barycentric_odd_tile_origin_matches_untiled() {
+        let prog =
+            compile_and_link(VS_COVER_FINE, FS_COVER_FINE, GlApi::WebGl2, &[]).expect("link");
+        let (w, h) = (64u32, 64u32);
+        let st = DrawState {
+            viewport: Rect {
+                x: 1,
+                y: 1,
+                w: 63,
+                h: 63,
+            },
+            ..DrawState::default()
+        };
+        let verts = fine_covered_triangle(false);
+        let fast = render_fine_direct(&prog, &verts, w, h, st);
+        let reference = render_fine_reference(&prog, &verts, w, h, st, true);
+        assert_rgba8_bits_equal(&fast, &reference);
     }
 }
