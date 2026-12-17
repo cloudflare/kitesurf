@@ -546,6 +546,114 @@ pub(super) fn f32_linear_quad_at(
     Lane4::transpose4(lanes)
 }
 
+/// One F32 quad's nearest texels on a clamp pair, transposed into channel lanes.
+#[inline(always)]
+pub(super) fn f32_nearest_clamp_quad(
+    pixels: &[[f32; 4]],
+    xa: ClampNearestAxis,
+    ya: ClampNearestAxis,
+    w_row: RowWidth,
+    last: usize,
+    uq: Lane4,
+    vq: Lane4,
+) -> [Lane4; 4] {
+    let xs = xa.taps(uq);
+    let ys = ya.taps(vq);
+    f32_nearest_quad_at(pixels, row_offset_taps_w(xs, ys, w_row), last)
+}
+
+/// Writes one F32 nearest-clamp quad, flipping `v` when the level is top-down.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn f32_nearest_clamp_quad_out<const FLIP_Y: bool>(
+    pixels: &[[f32; 4]],
+    out: &mut [Lane16; 4],
+    q: usize,
+    xa: ClampNearestAxis,
+    ya: ClampNearestAxis,
+    w_row: RowWidth,
+    last: usize,
+    one: Lane4,
+    u: &Lane16,
+    v: &Lane16,
+) {
+    let uq = u.0[q];
+    let vq = if FLIP_Y { one.sub(v.0[q]) } else { v.0[q] };
+    let quad = f32_nearest_clamp_quad(pixels, xa, ya, w_row, last, uq, vq);
+    write_quad_into(out, q, quad);
+}
+
+/// Nearest F32 quads on a `CLAMP_TO_EDGE` pair, matching the scalar wrap bit for bit.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sample_f32_nearest_clamp_4quads<const FLIP_Y: bool>(
+    pixels: &[[f32; 4]],
+    w: usize,
+    w_max: i32,
+    h_max: i32,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) {
+    // Callers slice to `count > 0`; proving non-empty drops the per-tap bounds check.
+    assert!(!pixels.is_empty());
+    let last = pixels.len() - 1;
+    if qm == 0xF {
+        let one = Lane4::splat_f32(1.0);
+        let xa = ClampNearestAxis::new(w_max);
+        let ya = ClampNearestAxis::new(h_max);
+        let w_row = row_width(w);
+        f32_nearest_clamp_quad_out::<FLIP_Y>(pixels, out, 0, xa, ya, w_row, last, one, u, v);
+        f32_nearest_clamp_quad_out::<FLIP_Y>(pixels, out, 1, xa, ya, w_row, last, one, u, v);
+        f32_nearest_clamp_quad_out::<FLIP_Y>(pixels, out, 2, xa, ya, w_row, last, one, u, v);
+        f32_nearest_clamp_quad_out::<FLIP_Y>(pixels, out, 3, xa, ya, w_row, last, one, u, v);
+    } else {
+        sample_f32_nearest_clamp_4quads_partial(
+            pixels, w, w_max, h_max, u, v, qm, out, last, FLIP_Y,
+        );
+    }
+}
+
+/// Partial-mask arm of [`sample_f32_nearest_clamp_4quads`], leaving skipped quads untouched.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_f32_nearest_clamp_4quads_partial(
+    pixels: &[[f32; 4]],
+    w: usize,
+    w_max: i32,
+    h_max: i32,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+    last: usize,
+    flip_y: bool,
+) {
+    let one = Lane4::splat_f32(1.0);
+    let xa = ClampNearestAxis::new(w_max);
+    let ya = ClampNearestAxis::new(h_max);
+    let w_row = row_width(w);
+    for q in 0..4 {
+        if qm & (1 << q) == 0 {
+            continue;
+        }
+        let uq = u.0[q];
+        let vq = if flip_y { one.sub(v.0[q]) } else { v.0[q] };
+        let quad = f32_nearest_clamp_quad(pixels, xa, ya, w_row, last, uq, vq);
+        write_quad_into(out, q, quad);
+    }
+}
+
+/// Runtime-indexed nearest-clamp table: index is `usize::from(y_flipped)`.
+pub(super) type F32NearestClampFn =
+    fn(&[[f32; 4]], usize, i32, i32, &Lane16, &Lane16, u8, &mut [Lane16; 4]);
+
+pub(super) const F32_NEAREST_CLAMP_QUADS: [F32NearestClampFn; 2] = [
+    sample_f32_nearest_clamp_4quads::<false>,
+    sample_f32_nearest_clamp_4quads::<true>,
+];
+
 /// Nearest F32 quads on a plain wrap: transpose each quad's texels into channel lanes.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -645,6 +753,22 @@ pub(super) fn sample_f32_level_4quads(
     // One length check for the whole batch; every tap below is inside `0..count`.
     if count == 0 || pixels.len() != count {
         return false;
+    }
+    if filter == FilterMode::Nearest
+        && state.wrap_s == WrapMode::ClampToEdge
+        && state.wrap_t == WrapMode::ClampToEdge
+    {
+        F32_NEAREST_CLAMP_QUADS[usize::from(level.y_flipped())](
+            pixels,
+            w as usize,
+            (w - 1) as i32,
+            (h - 1) as i32,
+            u,
+            v,
+            qm,
+            out,
+        );
+        return true;
     }
     let rs = TapRule::from_axis(axis_wrap(w, state.wrap_s));
     let rt = TapRule::from_axis(axis_wrap(h, state.wrap_t));
@@ -763,10 +887,26 @@ pub(super) fn sample_depth_linear_4quads(
     true
 }
 
+/// One compact-depth quad's nearest texels on a clamp pair.
+#[inline(always)]
+pub(super) fn depth_nearest_clamp_quad(
+    depth: &[f32],
+    xa: ClampNearestAxis,
+    ya: ClampNearestAxis,
+    w_row: RowWidth,
+    last: usize,
+    uq: Lane4,
+    vq: Lane4,
+) -> Lane4 {
+    let xs = xa.taps(uq);
+    let ys = ya.taps(vq);
+    depth_gather(depth, row_offset_taps_w(xs, ys, w_row), last)
+}
+
 /// Nearest compact-depth quads on a `CLAMP_TO_EDGE` pair.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_depth_nearest_clamp_4quads(
+pub(super) fn sample_depth_nearest_clamp_4quads<const FLIP_Y: bool>(
     depth: &[f32],
     w: usize,
     w_max: i32,
@@ -776,9 +916,45 @@ pub(super) fn sample_depth_nearest_clamp_4quads(
     qm: u8,
     out: &mut [Lane16; 4],
 ) {
-    let Some(last) = depth.len().checked_sub(1) else {
-        return;
-    };
+    // Callers slice to `count > 0`; proving non-empty drops the per-tap bounds check.
+    assert!(!depth.is_empty());
+    let last = depth.len() - 1;
+    if qm == 0xF {
+        let one = Lane4::splat_f32(1.0);
+        let xa = ClampNearestAxis::new(w_max);
+        let ya = ClampNearestAxis::new(h_max);
+        let w_row = row_width(w);
+        for q in 0..4 {
+            let uq = u.0[q];
+            let vq = if FLIP_Y { one.sub(v.0[q]) } else { v.0[q] };
+            let value = depth_nearest_clamp_quad(depth, xa, ya, w_row, last, uq, vq);
+            out[0].0[q] = value;
+            out[1].0[q] = value;
+            out[2].0[q] = value;
+            out[3].0[q] = one;
+        }
+    } else {
+        sample_depth_nearest_clamp_4quads_partial(
+            depth, w, w_max, h_max, u, v, qm, out, last, FLIP_Y,
+        );
+    }
+}
+
+/// Partial-mask arm of [`sample_depth_nearest_clamp_4quads`], leaving skipped quads untouched.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_depth_nearest_clamp_4quads_partial(
+    depth: &[f32],
+    w: usize,
+    w_max: i32,
+    h_max: i32,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+    last: usize,
+    flip_y: bool,
+) {
     let one = Lane4::splat_f32(1.0);
     let xa = ClampNearestAxis::new(w_max);
     let ya = ClampNearestAxis::new(h_max);
@@ -787,9 +963,9 @@ pub(super) fn sample_depth_nearest_clamp_4quads(
         if qm & (1 << q) == 0 {
             continue;
         }
-        let xs = xa.taps(u.0[q]);
-        let ys = ya.taps(v.0[q]);
-        let value = depth_gather(depth, row_offset_taps_w(xs, ys, w_row), last);
+        let uq = u.0[q];
+        let vq = if flip_y { one.sub(v.0[q]) } else { v.0[q] };
+        let value = depth_nearest_clamp_quad(depth, xa, ya, w_row, last, uq, vq);
         out[0].0[q] = value;
         out[1].0[q] = value;
         out[2].0[q] = value;
@@ -800,7 +976,7 @@ pub(super) fn sample_depth_nearest_clamp_4quads(
 /// Linear compact-depth quads on a `CLAMP_TO_EDGE` pair.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_depth_linear_clamp_4quads(
+pub(super) fn sample_depth_linear_clamp_4quads<const FLIP_Y: bool>(
     depth: &[f32],
     w: usize,
     w_max: i32,
@@ -819,8 +995,10 @@ pub(super) fn sample_depth_linear_clamp_4quads(
         if qm & (1 << q) == 0 {
             continue;
         }
-        let x = clamp_linear_taps(u.0[q], w_max);
-        let y = clamp_linear_taps(v.0[q], h_max);
+        let uq = u.0[q];
+        let vq = if FLIP_Y { one.sub(v.0[q]) } else { v.0[q] };
+        let x = clamp_linear_taps(uq, w_max);
+        let y = clamp_linear_taps(vq, h_max);
         let d00 = depth_gather(depth, row_offset_taps_w(x.0, y.0, w_row), last);
         let d10 = depth_gather(depth, row_offset_taps_w(x.1, y.0, w_row), last);
         let top = d00.add(d10.sub(d00).mul(x.2));
@@ -845,13 +1023,16 @@ pub(super) type DepthQuadFn =
 pub(super) const DEPTH_QUADS: [DepthQuadFn; 2] =
     [sample_depth_nearest_4quads, sample_depth_linear_4quads];
 
-/// Runtime-indexed filter table for the clamp-specialized depth quad kernels.
+/// Runtime-indexed filter table for the clamp-specialized depth quad kernels:
+/// `(linear << 1) | y_flipped`.
 pub(super) type DepthClampQuadFn =
     fn(&[f32], usize, i32, i32, &Lane16, &Lane16, u8, &mut [Lane16; 4]);
 
-pub(super) const DEPTH_CLAMP_QUADS: [DepthClampQuadFn; 2] = [
-    sample_depth_nearest_clamp_4quads,
-    sample_depth_linear_clamp_4quads,
+pub(super) const DEPTH_CLAMP_QUADS: [DepthClampQuadFn; 4] = [
+    sample_depth_nearest_clamp_4quads::<false>,
+    sample_depth_nearest_clamp_4quads::<true>,
+    sample_depth_linear_clamp_4quads::<false>,
+    sample_depth_linear_clamp_4quads::<true>,
 ];
 
 /// Samples one compact depth level for every active quad with `filter`; false when the level
@@ -880,16 +1061,10 @@ pub(super) fn sample_depth_level_4quads(
         return false;
     }
     let depth = &data[..count];
-    let v_flipped;
-    let v = if level.y_flipped() {
-        v_flipped = Lane16::splat_f32(1.0).sub(*v);
-        &v_flipped
-    } else {
-        v
-    };
+    let flipped = level.y_flipped();
     let idx = usize::from(filter == FilterMode::Linear);
     if state.wrap_s == WrapMode::ClampToEdge && state.wrap_t == WrapMode::ClampToEdge {
-        DEPTH_CLAMP_QUADS[idx](
+        DEPTH_CLAMP_QUADS[idx * 2 + usize::from(flipped)](
             depth,
             w as usize,
             (w - 1) as i32,
@@ -901,10 +1076,291 @@ pub(super) fn sample_depth_level_4quads(
         );
         return true;
     }
+    let v_flipped;
+    let v = if flipped {
+        v_flipped = Lane16::splat_f32(1.0).sub(*v);
+        &v_flipped
+    } else {
+        v
+    };
     let rs = TapRule::from_axis(axis_wrap(w, state.wrap_s));
     let rt = TapRule::from_axis(axis_wrap(h, state.wrap_t));
     if !plain_float_rule(rs) || !plain_float_rule(rt) {
         return false;
     }
     DEPTH_QUADS[idx](depth, w as usize, rs, rt, u, v, qm, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gl_level(w: u32, h: u32, format: TexFormat, data: TexelData, flipped: bool) -> MipLevel {
+        let data = if flipped {
+            match data {
+                TexelData::F32(f) => {
+                    let mut rows = Vec::with_capacity(f.len());
+                    let row = w as usize * 4;
+                    for r in (0..h as usize).rev() {
+                        rows.extend_from_slice(&f[r * row..(r + 1) * row]);
+                    }
+                    TexelData::F32(std::rc::Rc::new(rows))
+                }
+                TexelData::Depth(d) => {
+                    let mut rows = Vec::with_capacity(d.len());
+                    let row = w as usize;
+                    for r in (0..h as usize).rev() {
+                        rows.extend_from_slice(&d[r * row..(r + 1) * row]);
+                    }
+                    TexelData::Depth(rows)
+                }
+                other => other,
+            }
+        } else {
+            data
+        };
+        let mut level = MipLevel::new(w, h, 1, format, data);
+        level.set_y_flipped(flipped);
+        level
+    }
+
+    fn f32_texels(w: u32, h: u32) -> Vec<f32> {
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                data.extend_from_slice(&[
+                    ((x * 3 + y * 5) % 13) as f32 * 0.0625 - 0.25,
+                    ((x + y * 2) % 7) as f32 * 0.125,
+                    ((x * 5 + y) % 11) as f32 * 0.0625,
+                    ((y * 3 + x) % 5) as f32 * 0.25,
+                ]);
+            }
+        }
+        data
+    }
+
+    fn depth_texels(w: u32, h: u32) -> Vec<f32> {
+        (0..(w * h) as usize)
+            .map(|i| ((i * 7) % 17) as f32 / 16.0)
+            .collect()
+    }
+
+    fn quad_lanes(rows: [[f32; 4]; 4]) -> Lane16 {
+        Lane16(core::array::from_fn(|q| {
+            Lane4::from_f32s(rows[q][0], rows[q][1], rows[q][2], rows[q][3])
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assert_level_matches_scalar(
+        level: &MipLevel,
+        state: &SamplerState,
+        filter: FilterMode,
+        u: &Lane16,
+        v: &Lane16,
+        qm: u8,
+        got: &[Lane16; 4],
+        label: &str,
+    ) {
+        for q in 0..4 {
+            if qm & (1 << q) == 0 {
+                for (c, channel) in got.iter().enumerate() {
+                    assert_eq!(
+                        channel.0[q].to_bits(),
+                        [0u32; 4],
+                        "{label} inactive q{q} c{c} was written"
+                    );
+                }
+                continue;
+            }
+            let us = u.0[q].to_f32s();
+            let vs = v.0[q].to_f32s();
+            for l in 0..4 {
+                let v_ref = if level.y_flipped() {
+                    1.0 - vs[l]
+                } else {
+                    vs[l]
+                };
+                let want = sample_level(level, us[l], v_ref, filter, state.wrap_s, state.wrap_t);
+                let got_lane = [
+                    got[0].0[q].to_f32s()[l],
+                    got[1].0[q].to_f32s()[l],
+                    got[2].0[q].to_f32s()[l],
+                    got[3].0[q].to_f32s()[l],
+                ];
+                for (c, (&got_c, &want_c)) in got_lane.iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        got_c.to_bits(),
+                        want_c.to_bits(),
+                        "{label} q{q} l{l} c{c}: got {got_c} want {want_c}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// F32 nearest clamp batches stay bit-exact to the scalar sampler across formats,
+    /// flips, partial masks, and non-finite or out-of-range coordinates.
+    #[test]
+    fn f32_nearest_clamp_4quads_matches_scalar_for_formats_flip_and_edges() {
+        let us = quad_lanes([
+            [-0.5f32, 0.0, 0.25, 1.0],
+            [1.5, 2.0, -1.0, 0.5],
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0],
+            [0.75, 0.125, 0.875, 0.375],
+        ]);
+        let vs = quad_lanes([
+            [0.0f32, 0.25, 1.0, -0.25],
+            [0.5, 1.25, -1.5, 2.0],
+            [0.5, 0.5, 0.5, 0.5],
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0],
+        ]);
+        let us_repeat = quad_lanes([
+            [0.13f32, 0.37, 0.61, 0.89],
+            [0.02, 0.51, 0.99, 0.25],
+            [-1.2, 1.7, 2.5, -3.9],
+            [0.5, 0.5, 0.5, 0.5],
+        ]);
+        let vs_repeat = quad_lanes([
+            [0.21f32, 0.43, 0.67, 0.93],
+            [0.99, 0.01, 0.5, 0.75],
+            [1.3, -2.1, 0.0, 4.4],
+            [0.5, 0.5, 0.5, 0.5],
+        ]);
+        for format in [TexFormat::Rgba32F, TexFormat::Rgba16F] {
+            for (w, h) in [(8u32, 8u32), (5, 3)] {
+                for flipped in [false, true] {
+                    let level = gl_level(
+                        w,
+                        h,
+                        format,
+                        TexelData::F32(std::rc::Rc::new(f32_texels(w, h))),
+                        flipped,
+                    );
+                    for (wrap, u, v) in [
+                        (WrapMode::ClampToEdge, &us, &vs),
+                        (WrapMode::Repeat, &us_repeat, &vs_repeat),
+                    ] {
+                        if wrap == WrapMode::Repeat && (w, h) != (8, 8) {
+                            continue;
+                        }
+                        let state = SamplerState {
+                            min_filter: FilterMode::Nearest,
+                            mag_filter: FilterMode::Nearest,
+                            mip_filter: MipFilterMode::None,
+                            wrap_s: wrap,
+                            wrap_t: wrap,
+                            ..SamplerState::default()
+                        };
+                        for qm in [0xF, 0x5, 0x8, 0x1] {
+                            let mut got = [Lane16::zero(); 4];
+                            assert!(
+                                sample_f32_level_4quads(
+                                    &level,
+                                    &state,
+                                    FilterMode::Nearest,
+                                    u,
+                                    v,
+                                    qm,
+                                    &mut got
+                                ),
+                                "{format:?} {w}x{h} {wrap:?} flipped={flipped} qm={qm:#x}"
+                            );
+                            assert_level_matches_scalar(
+                                &level,
+                                &state,
+                                FilterMode::Nearest,
+                                u,
+                                v,
+                                qm,
+                                &got,
+                                &format!("f32 {format:?} {wrap:?} flipped={flipped} qm={qm:#x}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Depth clamp batches stay bit-exact to the scalar sampler across filters, flips,
+    /// partial masks, and edge or non-finite coordinates.
+    #[test]
+    fn depth_clamp_4quads_matches_scalar_for_filters_flip_and_edges() {
+        let us = quad_lanes([
+            [-0.5f32, 0.0, 0.25, 1.0],
+            [1.5, 2.0, -1.0, 0.5],
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0],
+            [0.75, 0.125, 0.875, 0.375],
+        ]);
+        let vs = quad_lanes([
+            [0.0f32, 0.25, 1.0, -0.25],
+            [0.5, 1.25, -1.5, 2.0],
+            [0.5, 0.5, 0.5, 0.5],
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0],
+        ]);
+        let us_repeat = quad_lanes([
+            [0.13f32, 0.37, 0.61, 0.89],
+            [0.02, 0.51, 0.99, 0.25],
+            [-1.2, 1.7, 2.5, -3.9],
+            [0.5, 0.5, 0.5, 0.5],
+        ]);
+        let vs_repeat = quad_lanes([
+            [0.21f32, 0.43, 0.67, 0.93],
+            [0.99, 0.01, 0.5, 0.75],
+            [1.3, -2.1, 0.0, 4.4],
+            [0.5, 0.5, 0.5, 0.5],
+        ]);
+        for (w, h) in [(8u32, 8u32), (5, 3)] {
+            for flipped in [false, true] {
+                let level = gl_level(
+                    w,
+                    h,
+                    TexFormat::Depth32F,
+                    TexelData::Depth(depth_texels(w, h)),
+                    flipped,
+                );
+                for filter in [FilterMode::Nearest, FilterMode::Linear] {
+                    for (wrap, u, v) in [
+                        (WrapMode::ClampToEdge, &us, &vs),
+                        (WrapMode::Repeat, &us_repeat, &vs_repeat),
+                    ] {
+                        if wrap == WrapMode::Repeat && (w, h) != (8, 8) {
+                            continue;
+                        }
+                        let state = SamplerState {
+                            min_filter: filter,
+                            mag_filter: filter,
+                            mip_filter: MipFilterMode::None,
+                            wrap_s: wrap,
+                            wrap_t: wrap,
+                            ..SamplerState::default()
+                        };
+                        for qm in [0xF, 0x5, 0x8, 0x1] {
+                            let mut got = [Lane16::zero(); 4];
+                            assert!(
+                                sample_depth_level_4quads(
+                                    &level, &state, filter, u, v, qm, &mut got
+                                ),
+                                "{w}x{h} {filter:?} {wrap:?} flipped={flipped} qm={qm:#x}"
+                            );
+                            assert_level_matches_scalar(
+                                &level,
+                                &state,
+                                filter,
+                                u,
+                                v,
+                                qm,
+                                &got,
+                                &format!(
+                                    "depth {w}x{h} {filter:?} {wrap:?} \
+                                     flipped={flipped} qm={qm:#x}"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -501,10 +501,10 @@ pub(super) fn clamp_linear_taps(c: Lane4, max: i32) -> QuadAxis {
     }
 }
 
-/// Tight nearest `sampler2DShadow` batch for compact depth with clamp wraps and LESS/LEQUAL.
+/// Tight nearest `sampler2DShadow` batch for compact depth on a clamp pair.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_shadow_depth_nearest_clamp_16(
+pub(super) fn sample_shadow_depth_nearest_clamp_16<const FLIP_Y: bool>(
     depth: &[f32],
     w: usize,
     w_max: i32,
@@ -532,7 +532,8 @@ pub(super) fn sample_shadow_depth_nearest_clamp_16(
     for (q, slot) in out.iter_mut().enumerate() {
         let refs = clamp_ref_lane(ref_z.0[q]);
         let xs = xa.taps(u.0[q]);
-        let ys = ya.taps(v.0[q]);
+        let vq = if FLIP_Y { one.sub(v.0[q]) } else { v.0[q] };
+        let ys = ya.taps(vq);
         let d = depth_gather(depth, row_offset_taps_w(xs, ys, w_row), last);
         let mask = shadow_compare_clamped_mask(lequal_mask, d, refs);
         let value = one.mask_zero(mask);
@@ -542,10 +543,10 @@ pub(super) fn sample_shadow_depth_nearest_clamp_16(
     Lane16(out)
 }
 
-/// Tight linear `sampler2DShadow` batch for compact depth with clamp wraps and LESS/LEQUAL.
+/// Tight linear `sampler2DShadow` batch for compact depth on a clamp pair.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_shadow_depth_linear_clamp_16(
+pub(super) fn sample_shadow_depth_linear_clamp_16<const FLIP_Y: bool>(
     depth: &[f32],
     w: usize,
     w_max: i32,
@@ -557,14 +558,17 @@ pub(super) fn sample_shadow_depth_linear_clamp_16(
     func: u32,
 ) -> Lane16 {
     let zero = Lane4::zero();
+    let one = Lane4::splat_f32(1.0);
     // Callers slice to `count > 0`; proving non-empty drops the per-tap bounds check.
     assert!(!depth.is_empty());
     let last = depth.len() - 1;
     let mut out = [zero; 4];
     for (q, slot) in out.iter_mut().enumerate() {
         let refs = clamp_ref_lane(ref_z.0[q]);
-        let x = clamp_linear_taps(u.0[q], w_max);
-        let y = clamp_linear_taps(v.0[q], h_max);
+        let uq = u.0[q];
+        let vq = if FLIP_Y { one.sub(v.0[q]) } else { v.0[q] };
+        let x = clamp_linear_taps(uq, w_max);
+        let y = clamp_linear_taps(vq, h_max);
         let d00 = depth_gather(depth, row_offset_taps(x.0, y.0, w), last);
         let d10 = depth_gather(depth, row_offset_taps(x.1, y.0, w), last);
         let d01 = depth_gather(depth, row_offset_taps(x.0, y.1, w), last);
@@ -582,13 +586,16 @@ pub(super) fn sample_shadow_depth_linear_clamp_16(
     Lane16(out)
 }
 
-/// Runtime-indexed filter table so `wasm-opt -O3` keeps both tight clamp kernels outlined.
+/// Runtime-indexed clamp kernel table: `(linear << 1) | flip_y`, keeping both specialized
+/// kernels outlined for `wasm-opt -O3`.
 pub(super) type ShadowDepthClampFn =
     fn(&[f32], usize, i32, i32, &Lane16, &Lane16, &Lane16, &Lane16, u32) -> Lane16;
 
-pub(super) const SHADOW_DEPTH_CLAMP: [ShadowDepthClampFn; 2] = [
-    sample_shadow_depth_nearest_clamp_16,
-    sample_shadow_depth_linear_clamp_16,
+pub(super) const SHADOW_DEPTH_CLAMP: [ShadowDepthClampFn; 4] = [
+    sample_shadow_depth_nearest_clamp_16::<false>,
+    sample_shadow_depth_nearest_clamp_16::<true>,
+    sample_shadow_depth_linear_clamp_16::<false>,
+    sample_shadow_depth_linear_clamp_16::<true>,
 ];
 
 /// Resolves a bound unit to the tight clamp depth kernel a tap run can reuse. Conditions
@@ -639,20 +646,14 @@ impl FastShadowUnit<'_> {
     /// [`sample_2d_shadow_16_impl`] would have reached for this resolved unit.
     #[inline(never)]
     pub fn sample_16(&self, u: &Lane16, v: &Lane16, ref_z: &Lane16, active: &Lane16) -> Lane16 {
-        let v_flipped;
-        let v_fast = if self.y_flipped {
-            v_flipped = Lane16::splat_f32(1.0).sub(*v);
-            &v_flipped
-        } else {
-            v
-        };
-        SHADOW_DEPTH_CLAMP[usize::from(self.linear)](
+        let idx = (usize::from(self.linear) << 1) | usize::from(self.y_flipped);
+        SHADOW_DEPTH_CLAMP[idx](
             self.depth,
             self.width as usize,
             (self.width - 1) as i32,
             (self.height - 1) as i32,
             u,
-            v_fast,
+            v,
             ref_z,
             active,
             self.func,
@@ -696,7 +697,7 @@ pub(super) fn sample_shadow_depth_clamp_16(
     }
     let depth = &data[..count];
     let linear = state.min_filter == FilterMode::Linear || state.mag_filter == FilterMode::Linear;
-    let idx = usize::from(linear);
+    let idx = usize::from(linear) << 1;
     Some(SHADOW_DEPTH_CLAMP[idx](
         depth,
         w as usize,
@@ -1037,6 +1038,96 @@ mod tests {
                                 want.to_array().map(f32::to_bits),
                                 "{w}x{h} flipped={flipped} {filter:?} {func:#x}"
                             );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fast shadow units keep their flip-specialized clamp kernels bit-exact to both the
+    /// bound sampler and the scalar lane reference across wraps, compares, and edge values.
+    #[test]
+    fn fast_shadow_unit_clamp_and_repeat_match_scalar_edges() {
+        let us = [
+            [-0.25f32, 0.0, 0.999, 1.0],
+            [1.25, 0.5, -1.5, 2.0],
+            [0.5, 0.0, 0.25, 0.75],
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.125],
+        ];
+        let vs = [
+            [0.0f32, 0.999, 1.0, -0.25],
+            [0.25, 1.25, 0.5, -1.0],
+            [1.0, 0.0, 0.75, 0.25],
+            [0.5, 0.5, 0.5, 0.5],
+        ];
+        let refs = [
+            [0.0f32, 0.25, 0.5, 0.75],
+            [1.0, -0.0, 1.5, -0.5],
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.125],
+            [0.5, 0.25, 0.75, 0.0],
+        ];
+        let active = Lane16([
+            Lane4::all_ones(),
+            Lane4::from_f32s(1.0, 0.0, 1.0, 0.0),
+            Lane4::zero(),
+            Lane4::from_f32s(0.0, 1.0, 0.0, 1.0),
+        ]);
+        let (u, v, rz) = (
+            Lane16::from_array(core::array::from_fn(|i| us[(i / 4) % 4][i % 4])),
+            Lane16::from_array(core::array::from_fn(|i| vs[(i / 4) % 4][i % 4])),
+            Lane16::from_array(core::array::from_fn(|i| refs[(i / 4) % 4][i % 4])),
+        );
+        for (w, h) in [(8u32, 8u32), (5, 3)] {
+            for flipped in [false, true] {
+                let tex = depth_texture(w, h, flipped);
+                for wrap in [WrapMode::ClampToEdge, WrapMode::Repeat] {
+                    for filter in [FilterMode::Nearest, FilterMode::Linear] {
+                        for func in [0x0201u32, 0x0203] {
+                            let state = SamplerState {
+                                wrap_s: wrap,
+                                wrap_t: wrap,
+                                ..clamp_shadow_state(filter, func)
+                            };
+                            let mut bound = BoundSamplers::new();
+                            assert!(bound.bind(0, &tex, state));
+                            let unit = bound.fast_shadow_unit(0);
+                            let got = match &unit {
+                                Some(unit) => unit.sample_16(&u, &v, &rz, &active),
+                                None => bound.sample_2d_shadow_16(0, &u, &v, &rz, &active),
+                            };
+                            let want = bound.sample_2d_shadow_16(0, &u, &v, &rz, &active);
+                            assert_eq!(
+                                got.to_array().map(f32::to_bits),
+                                want.to_array().map(f32::to_bits),
+                                "{w}x{h} flipped={flipped} {wrap:?} {filter:?} {func:#x}"
+                            );
+                            let got = got.to_array();
+                            for q in 0..4 {
+                                for l in 0..4 {
+                                    let uv = u.0[q].to_f32s()[l];
+                                    let vv = v.0[q].to_f32s()[l];
+                                    let rv = rz.0[q].to_f32s()[l];
+                                    let live = active.0[q].to_f32s()[l] != 0.0;
+                                    let scalar = if live {
+                                        super::sample_shadow_lane(
+                                            &tex,
+                                            &state,
+                                            uv.to_bits(),
+                                            vv.to_bits(),
+                                            rv.to_bits(),
+                                        )
+                                    } else {
+                                        0.0
+                                    };
+                                    assert_eq!(
+                                        got[q * 4 + l].to_bits(),
+                                        scalar.to_bits(),
+                                        "{w}x{h} flipped={flipped} {wrap:?} \
+                                         {filter:?} {func:#x} q{q} l{l}"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
