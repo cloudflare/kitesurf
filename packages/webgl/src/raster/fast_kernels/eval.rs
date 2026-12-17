@@ -73,12 +73,12 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
 ) -> bool {
     let consts = &tape.consts;
     // Every temporary lane is written before it is read, so the shared file needs no zeroing.
+    let mut fast_unit: Option<(u8, Option<Fast2DUnit<'_>>)> = None;
     let mut run_ctx = RunCtx {
         deltas: UvDeltas::none(),
         inputs,
         consts,
         active,
-        fast_unit: None,
     };
     if FUSED && tape.uv_delta_count != 0 {
         run_ctx.deltas.resolve_into(tape, uniforms);
@@ -102,13 +102,10 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             // A fused sample op resolves its unit once per run of taps that share it, so a
             // 9-tap blur reuses one level, filter and wrap resolution instead of per tap.
             let sampler = fused_sampler(op);
-            if run_ctx.fast_unit.as_ref().map(|(cached, _)| *cached) != Some(sampler) {
-                resolve_fast_unit(&mut run_ctx.fast_unit, samplers, sampler);
+            if fast_unit.as_ref().map(|(cached, _)| *cached) != Some(sampler) {
+                resolve_fast_unit(&mut fast_unit, samplers, sampler);
             }
-            let unit = run_ctx
-                .fast_unit
-                .as_ref()
-                .and_then(|(_, unit)| unit.as_ref());
+            let unit = fast_unit.as_ref().and_then(|(_, unit)| unit.as_ref());
             if kind == K_SAMPLE2D_MADD {
                 if op.kind() & 0x80 != 0 {
                     let regs = &mut *tape_regs;
@@ -123,6 +120,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                             ops.get(cur_pos..).unwrap_or(&[]),
                             tape.uv_ops.get(uv_i..).unwrap_or(&[]),
                             &run_ctx,
+                            unit,
                         )
                     } else {
                         0
@@ -177,7 +175,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             K_SAMPLE2D => {
                 let sampler = op.c();
                 let unit = if cache_fast_unit {
-                    cached_fast_unit(&mut run_ctx.fast_unit, samplers, sampler)
+                    cached_fast_unit(&mut fast_unit, samplers, sampler)
                 } else {
                     None
                 };

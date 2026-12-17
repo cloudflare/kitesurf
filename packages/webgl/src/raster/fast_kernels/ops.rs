@@ -23,21 +23,6 @@ pub(super) fn lane16_bits(v: Lane16) -> u16 {
     bits
 }
 
-/// Cold fallback for a missing input or uniform slot; `eval_tape` rejects those tapes first,
-/// so this stays out of line to keep the operand load sequences compact.
-#[cold]
-#[inline(never)]
-fn missing_lane(src: u8, off: usize) -> Lane16 {
-    Lane16::splat_f32(f32::from_bits((src as u32) ^ (off as u32)))
-}
-
-/// Cold quad fallback for a missing input or uniform slot in the per-quad resolver.
-#[cold]
-#[inline(never)]
-fn missing_quad(src: u8, off: usize, q: usize) -> Lane4 {
-    Lane4::splat_f32(f32::from_bits((src as u32) ^ (off as u32) ^ (q as u32)))
-}
-
 /// Resolves one operand lane from a temporary file of runtime length `mask + 1`.
 #[inline(always)]
 fn lane_at_slice(
@@ -56,11 +41,11 @@ fn lane_at_slice(
         SRC_INPUT => inputs
             .get((src as usize & 63) + off)
             .copied()
-            .unwrap_or_else(|| missing_lane(src, off)),
+            .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(src) ^ (off as u32)))),
         SRC_UNIFORM => uniforms
             .get((src as usize & 63) + off)
             .map(|&v| Lane16::splat_f32(v))
-            .unwrap_or_else(|| missing_lane(src, off)),
+            .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(src) ^ (off as u32)))),
         _ => Lane16::splat_f32(consts[((src as usize) + off) & (MAX_TAPE_CONSTS - 1)]),
     }
 }
@@ -82,12 +67,14 @@ fn lane_at_q_slice(
         return regs[((src as usize) + off) & mask].0[q & 3];
     }
     match src >> 6 {
-        SRC_INPUT => inputs
-            .get((src as usize & 63) + off)
-            .map_or_else(|| missing_quad(src, off, q), |v| v.0[q & 3]),
-        SRC_UNIFORM => uniforms
-            .get((src as usize & 63) + off)
-            .map_or_else(|| missing_quad(src, off, q), |&v| Lane4::splat_f32(v)),
+        SRC_INPUT => inputs.get((src as usize & 63) + off).map_or_else(
+            || Lane4::splat_f32(f32::from_bits(u32::from(src) ^ (off as u32) ^ (q as u32))),
+            |v| v.0[q & 3],
+        ),
+        SRC_UNIFORM => uniforms.get((src as usize & 63) + off).map_or_else(
+            || Lane4::splat_f32(f32::from_bits(u32::from(src) ^ (off as u32) ^ (q as u32))),
+            |&v| Lane4::splat_f32(v),
+        ),
         _ => Lane4::splat_f32(consts[((src as usize) + off) & (MAX_TAPE_CONSTS - 1)]),
     }
 }
@@ -596,16 +583,6 @@ pub(super) fn tape_vmuls(
     true
 }
 
-/// Evaluates one quad of a vector fused multiply-add with a scalar factor.
-#[inline(always)]
-fn fmadds_quad(a: Lane4, s: Lane4, c: Lane4, sub: bool) -> Lane4 {
-    if sub {
-        a.mul_sub(s, c)
-    } else {
-        a.mul_add(s, c)
-    }
-}
-
 /// Evaluates one lane of `VFMADDS` into `regs[(dst + k) & mask]`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -625,8 +602,14 @@ fn vfmadds_lane(
     let a = quads_of(lane_src(a_src, k, regs, mask, inputs, uniforms, consts));
     let c = quads_of(lane_src(c_src, k, regs, mask, inputs, uniforms, consts));
     let out = &mut regs[(dst + k) & mask];
-    for q in 0..4 {
-        out.0[q] = fmadds_quad(a[q], s[q], c[q], sub);
+    if sub {
+        for q in 0..4 {
+            out.0[q] = a[q].mul_sub(s[q], c[q]);
+        }
+    } else {
+        for q in 0..4 {
+            out.0[q] = a[q].mul_add(s[q], c[q]);
+        }
     }
 }
 
@@ -1005,12 +988,11 @@ pub(super) struct UvDeltas {
 }
 
 /// Operand context shared by a tape's shifted-sample run.
-pub(super) struct RunCtx<'a, 'b> {
+pub(super) struct RunCtx<'a> {
     pub(super) deltas: UvDeltas,
     pub(super) inputs: &'a [Lane16],
     pub(super) consts: &'a [f32; MAX_TAPE_CONSTS],
     pub(super) active: &'a Lane16,
-    pub(super) fast_unit: Option<(u8, Option<Fast2DUnit<'b>>)>,
 }
 
 impl UvDeltas {
@@ -1322,10 +1304,11 @@ pub(super) fn tape_sample2d_madd_uv_run(
     regs: &mut TapeRegs,
     ops: &[MicroOp],
     uv_ops: &[u8],
-    run: &RunCtx<'_, '_>,
+    run: &RunCtx<'_>,
+    unit: Option<&Fast2DUnit<'_>>,
 ) -> usize {
     let Some(first) = ops.first() else { return 0 };
-    let Some(unit) = run.fast_unit.as_ref().and_then(|(_, unit)| unit.as_ref()) else {
+    let Some(unit) = unit else {
         return 0;
     };
     let inputs = run.inputs;
