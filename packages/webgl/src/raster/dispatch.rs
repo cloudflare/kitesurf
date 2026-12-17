@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::i64x2_extract_lane;
+
 /// Runtime-indexed cold flush dispatch: `wasm-opt -O3` inlines every single-caller
 /// `#[inline(never)]` helper into `Raster::flush`, so the cold VRS, depth-only,
 /// `gl_FragDepth`, and MRT flushes are reached through one table call instead.
@@ -230,6 +233,114 @@ pub(super) fn target_flush_none(_r: &mut Raster<'_>, _mask: u32) -> bool {
     false
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+type QuadWords = v128;
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+type QuadWords = [u32; 4];
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn quad_words_from_rows(top: u64, bot: u64) -> QuadWords {
+    u64x2(top, bot)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn quad_words_from_rows(top: u64, bot: u64) -> QuadWords {
+    [
+        top as u32,
+        (top >> 32) as u32,
+        bot as u32,
+        (bot >> 32) as u32,
+    ]
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn dst_channel_v128(words: v128, shift: u32) -> Lane4 {
+    let c = v128_and(i32x4_shr(words, shift), i32x4_splat(0xFF));
+    Lane4(f32x4_convert_u32x4(c))
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn pack_rgba8_quad_v128(r: Lane4, g: Lane4, b: Lane4, a: Lane4, alpha_or: u32) -> v128 {
+    #[cfg(target_feature = "relaxed-simd")]
+    let px = v128_or(
+        v128_or(pack_u8_lanes(r), i32x4_shl(pack_u8_lanes(g), 8)),
+        v128_or(
+            i32x4_shl(pack_u8_lanes(b), 16),
+            i32x4_shl(pack_u8_lanes(a), 24),
+        ),
+    );
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    let px = {
+        let rg = i16x8_narrow_i32x4(pack_u8_lanes(r), pack_u8_lanes(g));
+        let ba = i16x8_narrow_i32x4(pack_u8_lanes(b), pack_u8_lanes(a));
+        let planar = u8x16_narrow_i16x8(rg, ba);
+        i8x16_shuffle::<0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15>(planar, planar)
+    };
+    v128_or(px, i32x4_splat(alpha_or as i32))
+}
+
+/// Blends one quad as four packed RGBA8 words, matching `blend_target_quad_kind`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn blend_target_quad_words<const KIND: u8>(
+    sr: Lane4,
+    sg: Lane4,
+    sb: Lane4,
+    sa: Lane4,
+    dst: QuadWords,
+    alpha_or: u32,
+) -> QuadWords {
+    if KIND == 0 {
+        return pack_rgba8_quad_v128(sr, sg, sb, sa, alpha_or);
+    }
+    let inv = Lane4::splat_f32(1.0).sub(sa);
+    let r = blend_target_channel::<KIND>(sr, sa, div_255(dst_channel_v128(dst, 0)), inv);
+    let mut packed = pack_u8_lanes(r);
+    let g = blend_target_channel::<KIND>(sg, sa, div_255(dst_channel_v128(dst, 8)), inv);
+    packed = v128_or(packed, i32x4_shl(pack_u8_lanes(g), 8));
+    let b = blend_target_channel::<KIND>(sb, sa, div_255(dst_channel_v128(dst, 16)), inv);
+    packed = v128_or(packed, i32x4_shl(pack_u8_lanes(b), 16));
+    let a = blend_target_alpha::<KIND>(sa, div_255(dst_channel_v128(dst, 24)), inv);
+    packed = v128_or(packed, i32x4_shl(pack_u8_lanes(a), 24));
+    v128_or(packed, i32x4_splat(alpha_or as i32))
+}
+
+/// Blends one quad as four packed RGBA8 words, matching `blend_target_quad_kind`.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn blend_target_quad_words<const KIND: u8>(
+    sr: Lane4,
+    sg: Lane4,
+    sb: Lane4,
+    sa: Lane4,
+    dst: QuadWords,
+    alpha_or: u32,
+) -> QuadWords {
+    blend_target_quad_kind::<KIND>(sr, sg, sb, sa, dst, alpha_or)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn packed_row_pair(packed: QuadWords) -> (u64, u64) {
+    (
+        i64x2_extract_lane::<0>(packed) as u64,
+        i64x2_extract_lane::<1>(packed) as u64,
+    )
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn packed_row_pair(packed: QuadWords) -> (u64, u64) {
+    (
+        (packed[0] as u64) | ((packed[1] as u64) << 32),
+        (packed[2] as u64) | ((packed[3] as u64) << 32),
+    )
+}
+
 /// Untiled linear-RGBA8 flush: writes each quad's surviving lanes straight into the
 /// target plane, one SIMD pack or blend per quad. Returns false when slot 0 is not a
 /// linear RGBA8 plane, so the caller keeps the general path.
@@ -252,7 +363,17 @@ pub(super) fn flush_rgba8_target_quads<const KIND: u8>(r: &mut Raster<'_>, mask:
         return false;
     }
     let bytes = &mut plane.bytes;
-    for q in 0..batch.quads {
+    let Some(row_bytes) = width.checked_mul(4) else {
+        return false;
+    };
+    let Some(plane_len) = row_bytes.checked_mul(height) else {
+        return false;
+    };
+    if bytes.len() < plane_len {
+        return false;
+    }
+    let quads = batch.quads.min(QUADS_PER_BATCH);
+    for q in 0..quads {
         let ql = q & QUAD_MASK;
         let qm = (mask >> (ql * 4)) & 0xF;
         if qm == 0 {
@@ -260,70 +381,65 @@ pub(super) fn flush_rgba8_target_quads<const KIND: u8>(r: &mut Raster<'_>, mask:
         }
         let px0 = batch.qx[ql];
         let py0 = batch.qy[ql];
-        let mut full = qm == 0xF
-            && px0 >= 0
-            && py0 >= 0
-            && (px0 as usize) + 1 < width
-            && (py0 as usize) + 1 < height;
-        let top = if full {
-            (py0 as usize * width + px0 as usize) * 4
-        } else {
-            0
-        };
-        let bot = top + width * 4;
-        let mut dst = [0u32; 4];
-        if full {
-            let rows = (bytes.get(top..top + 8), bytes.get(bot..bot + 8));
-            if let (Some(top_row), Some(bot_row)) = rows {
-                if let (Ok(top_row), Ok(bot_row)) =
-                    (<&[u8; 8]>::try_from(top_row), <&[u8; 8]>::try_from(bot_row))
-                {
-                    let top_word = u64::from_le_bytes(*top_row);
-                    let bot_word = u64::from_le_bytes(*bot_row);
-                    dst = [
-                        top_word as u32,
-                        (top_word >> 32) as u32,
-                        bot_word as u32,
-                        (bot_word >> 32) as u32,
-                    ];
-                } else {
-                    full = false;
-                }
-            } else {
-                full = false;
-            }
-        }
-        if !full {
-            for (li, slot) in dst.iter_mut().enumerate() {
-                let px = px0 + (li as i32 & 1);
-                let py = py0 + (li as i32 >> 1);
-                if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
-                    continue;
-                }
-                let base = (py as usize * width + px as usize) * 4;
-                if let Some(px_bytes) = bytes.get(base..base + 4) {
-                    if let Ok(px_bytes) = <&[u8; 4]>::try_from(px_bytes) {
-                        *slot = u32::from_le_bytes(*px_bytes);
-                    }
-                }
-            }
-        }
         let sr = batch.outs[0][0].0[ql];
         let sg = batch.outs[0][1].0[ql];
         let sb = batch.outs[0][2].0[ql];
         let sa = batch.outs[0][3].0[ql];
-        let out = blend_target_quad_kind::<KIND>(sr, sg, sb, sa, dst, alpha_or);
+        let full = qm == 0xF
+            && px0 >= 0
+            && py0 >= 0
+            && (px0 as usize) + 1 < width
+            && (py0 as usize) + 1 < height;
         if full {
-            let top_out = (out[0] as u64) | ((out[1] as u64) << 32);
-            let bot_out = (out[2] as u64) | ((out[3] as u64) << 32);
-            if let Some(row) = bytes.get_mut(top..top + 8) {
-                row.copy_from_slice(&top_out.to_le_bytes());
+            let top = (py0 as usize * width + px0 as usize) * 4;
+            let bot = top + row_bytes;
+            if let Some(span) = bytes.get_mut(top..bot + 8) {
+                let Some((top_row, rest)) = span.split_at_mut_checked(8) else {
+                    continue;
+                };
+                let Some(bot_row) = rest.get_mut(row_bytes - 8..) else {
+                    continue;
+                };
+                let Ok(top_row) = <&mut [u8; 8]>::try_from(top_row) else {
+                    continue;
+                };
+                let Ok(bot_row) = <&mut [u8; 8]>::try_from(bot_row) else {
+                    continue;
+                };
+                let top_word = u64::from_le_bytes(*top_row);
+                let bot_word = u64::from_le_bytes(*bot_row);
+                let packed = blend_target_quad_words::<KIND>(
+                    sr,
+                    sg,
+                    sb,
+                    sa,
+                    quad_words_from_rows(top_word, bot_word),
+                    alpha_or,
+                );
+                let (top_out, bot_out) = packed_row_pair(packed);
+                *top_row = top_out.to_le_bytes();
+                *bot_row = bot_out.to_le_bytes();
+                continue;
             }
-            if let Some(row) = bytes.get_mut(bot..bot + 8) {
-                row.copy_from_slice(&bot_out.to_le_bytes());
-            }
-            continue;
         }
+        let mut dst = [0u32; 4];
+        for (li, slot) in dst.iter_mut().enumerate() {
+            if qm & (1 << li) == 0 {
+                continue;
+            }
+            let px = px0 + (li as i32 & 1);
+            let py = py0 + (li as i32 >> 1);
+            if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
+                continue;
+            }
+            let base = (py as usize * width + px as usize) * 4;
+            if let Some(px_bytes) = bytes.get(base..base + 4) {
+                if let Ok(px_bytes) = <&[u8; 4]>::try_from(px_bytes) {
+                    *slot = u32::from_le_bytes(*px_bytes);
+                }
+            }
+        }
+        let out = blend_target_quad_kind::<KIND>(sr, sg, sb, sa, dst, alpha_or);
         for (li, px_out) in out.iter().enumerate() {
             if qm & (1 << li) == 0 {
                 continue;
@@ -683,3 +799,464 @@ pub(super) fn frag_depth_flush_target(r: &mut Raster<'_>, alive: u32) -> bool {
 
 pub(super) const FRAG_DEPTH_FLUSH: [FragDepthFlushFn; 2] =
     [frag_depth_flush_cached, frag_depth_flush_target];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gl::GlQuality;
+    use crate::shader::compile_and_link;
+    use crate::shader::ir::{GlApi, NullSampler};
+    use crate::shader::CompiledProgram;
+
+    const VS: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+
+    const FS: &str = r#"
+precision highp float;
+void main() { gl_FragColor = vec4(1.0); }
+"#;
+
+    fn test_program() -> CompiledProgram {
+        compile_and_link(VS, FS, GlApi::WebGl1, &[]).expect("program links")
+    }
+
+    fn initial_byte(i: usize) -> u8 {
+        let p = i >> 2;
+        let v = match i & 3 {
+            0 => p,
+            1 => p.wrapping_mul(3),
+            2 => p.wrapping_mul(5),
+            _ => p.wrapping_mul(7),
+        };
+        (v & 0xFF) as u8
+    }
+
+    fn default_bytes(width: u32, height: u32) -> Vec<u8> {
+        (0..width as usize * height as usize * 4)
+            .map(initial_byte)
+            .collect()
+    }
+
+    fn set_quads(batch: &mut Batch, positions: &[(i32, i32)], src: &[[f32; 4]; 4]) {
+        batch.quads = positions.len().min(QUADS_PER_BATCH);
+        for (ql, &(qx, qy)) in positions.iter().take(QUADS_PER_BATCH).enumerate() {
+            batch.qx[ql] = qx;
+            batch.qy[ql] = qy;
+            for (c, out) in batch.outs[0].iter_mut().enumerate() {
+                out.0[ql] = Lane4::from_f32s(src[0][c], src[1][c], src[2][c], src[3][c]);
+            }
+        }
+    }
+
+    fn flush_target(
+        prog: &CompiledProgram,
+        kind: u8,
+        t: &mut RenderTarget,
+        force: bool,
+        quality: GlQuality,
+        mask: u32,
+        setup: impl FnOnce(&mut Batch),
+    ) -> bool {
+        let st = DrawState {
+            viewport: Rect {
+                x: 0,
+                y: 0,
+                w: t.width as i32,
+                h: t.height as i32,
+            },
+            force_opaque_alpha: force,
+            ..DrawState::default()
+        };
+        let mut batch = Box::new(Batch::default());
+        batch.reset(0);
+        setup(&mut batch);
+        let mut vm = ShaderVm::new();
+        let mut hiz = HizState::default();
+        let mut consts = VrsConsts::default();
+        let mut tile = Rect {
+            x: 0,
+            y: 0,
+            w: t.width as i32,
+            h: t.height as i32,
+        };
+        let samplers = NullSampler;
+        let mut ctx = Box::new(DrawCtx {
+            program: prog,
+            fs_uniforms: &[],
+            samplers: &samplers,
+            state: &st,
+            clip: tile,
+            height: t.height as f32,
+            vary_stride: 0,
+            flat_mask: 0,
+            uses_discard: false,
+            fast_color: None,
+            fast_rgba: None,
+            fast_packed: None,
+            color_outputs: 1,
+            writes_color: true,
+            has_depth: false,
+            has_stencil: false,
+            cache: CachePlan::default(),
+            builtin_mask: 0,
+            needs_depth: false,
+            has_pixel_test: false,
+            opaque_direct_color: false,
+            color_is_rgba8: true,
+            force_opaque_alpha: force,
+            line_batching: false,
+            frag_depth: false,
+            vrs_2x2: quality.vrs_2x2,
+        });
+        let mut raster = Raster::new(
+            &mut ctx,
+            &[],
+            &[],
+            &mut batch,
+            t,
+            None,
+            &mut vm,
+            None,
+            &mut hiz,
+            &mut consts,
+            &mut tile,
+        );
+        match kind {
+            0 => flush_rgba8_target_quads::<0>(&mut raster, mask),
+            1 => flush_rgba8_target_quads::<1>(&mut raster, mask),
+            2 => flush_rgba8_target_quads::<2>(&mut raster, mask),
+            3 => flush_rgba8_target_quads::<3>(&mut raster, mask),
+            4 => flush_rgba8_target_quads::<4>(&mut raster, mask),
+            5 => flush_rgba8_target_quads::<5>(&mut raster, mask),
+            6 => flush_rgba8_target_quads::<6>(&mut raster, mask),
+            _ => panic!("kind {kind} has no target flush"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_kind(
+        prog: &CompiledProgram,
+        kind: u8,
+        width: u32,
+        height: u32,
+        force: bool,
+        quality: GlQuality,
+        mask: u32,
+        init: &[u8],
+        setup: impl FnOnce(&mut Batch),
+    ) -> (Vec<u8>, bool) {
+        let mut t = RenderTarget::new(width, height, false, false).expect("target");
+        {
+            let Some(ColorPlane::Rgba8(px)) = t.colors[0].as_mut() else {
+                panic!("linear RGBA8 plane");
+            };
+            px.bytes.copy_from_slice(init);
+        }
+        let ok = flush_target(prog, kind, &mut t, force, quality, mask, setup);
+        (t.primary_rgba8().expect("rgba8").to_vec(), ok)
+    }
+
+    fn blend_kind(kind: u8) -> Option<LinearBlendKind> {
+        match kind {
+            1 => Some(LinearBlendKind::SrcAlpha),
+            2 => Some(LinearBlendKind::AlphaOne),
+            3 => Some(LinearBlendKind::KeepAlpha),
+            4 => Some(LinearBlendKind::Premult),
+            5 => Some(LinearBlendKind::OneOne),
+            6 => Some(LinearBlendKind::SrcAlphaOne),
+            _ => None,
+        }
+    }
+
+    fn reference_flush(
+        kind: u8,
+        width: usize,
+        height: usize,
+        force: bool,
+        init: &[u8],
+        batch: &Batch,
+        mask: u32,
+    ) -> Vec<u8> {
+        let mut bytes = init.to_vec();
+        let quads = batch.quads.min(QUADS_PER_BATCH);
+        for q in 0..quads {
+            let ql = q & QUAD_MASK;
+            let qm = (mask >> (ql * 4)) & 0xF;
+            if qm == 0 {
+                continue;
+            }
+            let px0 = batch.qx[ql];
+            let py0 = batch.qy[ql];
+            let sr = batch.outs[0][0].0[ql].to_f32s();
+            let sg = batch.outs[0][1].0[ql].to_f32s();
+            let sb = batch.outs[0][2].0[ql].to_f32s();
+            let sa = batch.outs[0][3].0[ql].to_f32s();
+            for li in 0..4usize {
+                if qm & (1 << li) == 0 {
+                    continue;
+                }
+                let px = px0 + (li as i32 & 1);
+                let py = py0 + (li as i32 >> 1);
+                if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
+                    continue;
+                }
+                let base = (py as usize * width + px as usize) * 4;
+                let dst = [
+                    bytes[base],
+                    bytes[base + 1],
+                    bytes[base + 2],
+                    bytes[base + 3],
+                ];
+                let src = [sr[li], sg[li], sb[li], sa[li]];
+                let out = match blend_kind(kind) {
+                    Some(kind) => force_alpha_packed(blend_linear_px(dst, src, kind), force),
+                    None => force_alpha_packed(
+                        [
+                            pack_u8(src[0]),
+                            pack_u8(src[1]),
+                            pack_u8(src[2]),
+                            pack_u8(src[3]),
+                        ],
+                        force,
+                    ),
+                };
+                bytes[base..base + 4].copy_from_slice(&out);
+            }
+        }
+        bytes
+    }
+
+    const NORMAL_SRC: [[f32; 4]; 4] = [
+        [0.9, 0.1, 0.2, 0.5],
+        [0.8, 0.25, 0.5, 1.0],
+        [0.0, 1.0, 0.5, 0.0],
+        [0.3, 0.6, 0.9, 1.0 / 255.0],
+    ];
+
+    const EDGE_SRC: [[f32; 4]; 4] = [
+        [f32::NAN, 0.5, 0.5, 0.5],
+        [f32::INFINITY, 0.25, 0.5, 0.5],
+        [-1.0, 2.0, 0.5, 1.5],
+        [1.5, -0.2, 0.25, 0.75],
+    ];
+
+    const SATURATE_SRC: [[f32; 4]; 4] = [
+        [1.0, 1.0, 1.0, 1.0],
+        [0.9, 0.9, 0.9, 0.9],
+        [0.5, 0.5, 0.5, 0.5],
+        [0.0, 0.0, 0.0, 0.0],
+    ];
+
+    type FlushConfig = (u32, u32, [(i32, i32); 4], u32);
+
+    #[test]
+    fn rgba8_target_flush_matches_scalar_reference_across_kinds_masks_and_edges() {
+        let prog = test_program();
+        let configs: [FlushConfig; 3] = [
+            (
+                7,
+                5,
+                [(0, 0), (2, 0), (-1, -1), (5, 3)],
+                0xF | (0x5 << 4) | (0xF << 8) | (0xA << 12),
+            ),
+            (
+                6,
+                6,
+                [(1, 1), (2, 2), (3, 1), (4, 4)],
+                0xF | (0x7 << 4) | (0xF << 8) | (0xF << 12),
+            ),
+            (
+                5,
+                5,
+                [(0, 0), (2, 0), (0, 2), (2, 2)],
+                0x5 | (0xA << 4) | (0x1 << 8) | (0x8 << 12),
+            ),
+        ];
+        let sources = [NORMAL_SRC, EDGE_SRC, SATURATE_SRC];
+        for kind in 0..=6u8 {
+            for force in [false, true] {
+                for (width, height, positions, mask) in &configs {
+                    for src in &sources {
+                        let init = default_bytes(*width, *height);
+                        let setup = {
+                            let positions = *positions;
+                            let src = *src;
+                            move |batch: &mut Batch| set_quads(batch, &positions, &src)
+                        };
+                        let (got, ok) = flush_kind(
+                            &prog,
+                            kind,
+                            *width,
+                            *height,
+                            force,
+                            GlQuality::exact(),
+                            *mask,
+                            &init,
+                            setup,
+                        );
+                        assert!(ok, "kind={kind} force={force}");
+                        let mut ref_batch = Box::new(Batch::default());
+                        ref_batch.reset(0);
+                        set_quads(&mut ref_batch, positions, src);
+                        let want = reference_flush(
+                            kind,
+                            *width as usize,
+                            *height as usize,
+                            force,
+                            &init,
+                            &ref_batch,
+                            *mask,
+                        );
+                        assert_eq!(got, want, "kind={kind} force={force} size={width}x{height}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rgba8_target_flush_kind5_saturates_every_destination_byte() {
+        let prog = test_program();
+        let width = 8u32;
+        let height = 8u32;
+        let positions = [(0, 0), (2, 0), (0, 2), (2, 2)];
+        let mask = 0xFFFFu32;
+        let src = [
+            [0.75, 0.25, 0.5, 0.125],
+            [0.9, 0.1, 0.8, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.5, 0.5, 0.5, 0.5],
+        ];
+        for force in [false, true] {
+            for batch_idx in 0..16u32 {
+                let mut init = default_bytes(width, height);
+                for idx in 0..16u32 {
+                    let p = batch_idx * 16 + idx;
+                    let q = idx / 4;
+                    let li = idx % 4;
+                    let x = ((q & 1) * 2 + (li & 1)) as usize;
+                    let y = ((q >> 1) * 2 + (li >> 1)) as usize;
+                    let base = (y * width as usize + x) * 4;
+                    let bytes = [
+                        p as u8,
+                        p.wrapping_mul(3) as u8,
+                        p.wrapping_mul(5) as u8,
+                        p.wrapping_mul(7) as u8,
+                    ];
+                    init[base..base + 4].copy_from_slice(&bytes);
+                }
+                let setup = move |batch: &mut Batch| set_quads(batch, &positions, &src);
+                let (got, ok) = flush_kind(
+                    &prog,
+                    5,
+                    width,
+                    height,
+                    force,
+                    GlQuality::exact(),
+                    mask,
+                    &init,
+                    setup,
+                );
+                assert!(ok, "force={force} batch={batch_idx}");
+                let mut ref_batch = Box::new(Batch::default());
+                ref_batch.reset(0);
+                set_quads(&mut ref_batch, &positions, &src);
+                let want = reference_flush(
+                    5,
+                    width as usize,
+                    height as usize,
+                    force,
+                    &init,
+                    &ref_batch,
+                    mask,
+                );
+                assert_eq!(got, want, "force={force} batch={batch_idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn rgba8_target_flush_is_identical_for_exact_and_balanced_quality() {
+        let prog = test_program();
+        let width = 6u32;
+        let height = 6u32;
+        let positions = [(1, 1), (2, 2), (4, 4), (-1, 0)];
+        let mask = 0xF | (0x7 << 4) | (0x5 << 8) | (0xA << 12);
+        let init = default_bytes(width, height);
+        for kind in 0..=6u8 {
+            for force in [false, true] {
+                let make_setup = || {
+                    move |batch: &mut Batch| {
+                        set_quads(batch, &positions, &NORMAL_SRC);
+                    }
+                };
+                let (exact, ok_exact) = flush_kind(
+                    &prog,
+                    kind,
+                    width,
+                    height,
+                    force,
+                    GlQuality::exact(),
+                    mask,
+                    &init,
+                    make_setup(),
+                );
+                let (balanced, ok_balanced) = flush_kind(
+                    &prog,
+                    kind,
+                    width,
+                    height,
+                    force,
+                    GlQuality::balanced(),
+                    mask,
+                    &init,
+                    make_setup(),
+                );
+                assert!(ok_exact && ok_balanced, "kind={kind} force={force}");
+                assert_eq!(exact, balanced, "kind={kind} force={force}");
+            }
+        }
+    }
+
+    #[test]
+    fn rgba8_target_flush_rejects_srgb_and_short_planes() {
+        let prog = test_program();
+        let positions = [(0, 0), (2, 0), (0, 2), (2, 2)];
+        let setup = || move |batch: &mut Batch| set_quads(batch, &positions, &NORMAL_SRC);
+        let mut srgb = RenderTarget::new(8, 8, false, false).expect("target");
+        srgb.colors[0] = Some(ColorPlane::new_srgb8_alpha8(8, 8));
+        let srgb_before = srgb.primary_rgba8().expect("rgba8").to_vec();
+        assert!(!flush_target(
+            &prog,
+            5,
+            &mut srgb,
+            false,
+            GlQuality::exact(),
+            0xFFFF,
+            setup(),
+        ));
+        assert_eq!(srgb.primary_rgba8().expect("rgba8"), srgb_before);
+
+        let mut short = RenderTarget::new(8, 8, false, false).expect("target");
+        {
+            let Some(ColorPlane::Rgba8(px)) = short.colors[0].as_mut() else {
+                panic!("rgba8");
+            };
+            px.bytes.truncate(16);
+        }
+        let short_before = short.primary_rgba8().expect("rgba8").to_vec();
+        assert!(!flush_target(
+            &prog,
+            5,
+            &mut short,
+            false,
+            GlQuality::exact(),
+            0xFFFF,
+            setup(),
+        ));
+        assert_eq!(short.primary_rgba8().expect("rgba8"), short_before);
+    }
+}
