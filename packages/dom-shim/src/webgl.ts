@@ -1148,6 +1148,7 @@ interface WebGlShared {
   readonly id: number;
   readonly cmd: WebGlCmdBuf;
   readonly live: Set<object>;
+  readonly everBound: WeakSet<object>;
   readonly samplers: Map<number, WebGLSampler | null>;
   readonly uniformBuffers: Map<number, WebGLBuffer | null>;
   ensureSize(): void;
@@ -1193,6 +1194,9 @@ class WebGlContextBase {
   #attrs: Record<string, unknown>;
   #extensions = new Map<string, object | null>();
   #live = new Set<object>();
+  // Handles bound at least once, matching GL's IsBuffer/IsTexture/IsFramebuffer/IsRenderbuffer.
+  #everBound = new WeakSet<object>();
+  #textureSlots = new WeakMap<WebGLTexture, number>();
   #timer: ReturnType<typeof setTimeout> | null = null;
   // The wrappers this context created, so a GL name read back from Rust maps to its object.
   #handlesById = new Map<number, WebGlHandle>();
@@ -1452,6 +1456,9 @@ class WebGlContextBase {
       ensureSize: () => self.#ensureSize(),
       get live() {
         return self.#live;
+      },
+      get everBound() {
+        return self.#everBound;
       },
       get samplers() {
         return self.#samplers;
@@ -2098,23 +2105,37 @@ class WebGlContextBase {
     const valid = isBufferTarget(key) && (id === 0 || (value !== null && this.#live.has(value)));
     if (valid && this.#boundBuffers.get(key) === id) return;
     this.#b().bindBuffer(name, id);
-    if (valid) this.#boundBuffers.set(key, id);
+    if (valid) {
+      this.#boundBuffers.set(key, id);
+      if (value !== null) this.#everBound.add(value);
+    }
   }
 
   bindFramebuffer(target: number, framebuffer: unknown): void {
     const value = framebuffer instanceof WebGLFramebuffer ? framebuffer : null;
-    if (this.#webgl2 && target === C2.READ_FRAMEBUFFER) this.#readFramebuffer = value;
-    else if (this.#webgl2 && target === C2.DRAW_FRAMEBUFFER) this.#framebuffer = value;
-    else {
-      this.#framebuffer = value;
-      this.#readFramebuffer = value;
+    const t = toInt(target);
+    const validTarget =
+      t === C1.FRAMEBUFFER ||
+      (this.#webgl2 && (t === C2.READ_FRAMEBUFFER || t === C2.DRAW_FRAMEBUFFER));
+    if (validTarget) {
+      if (this.#webgl2 && t === C2.READ_FRAMEBUFFER) this.#readFramebuffer = value;
+      else if (this.#webgl2 && t === C2.DRAW_FRAMEBUFFER) this.#framebuffer = value;
+      else {
+        this.#framebuffer = value;
+        this.#readFramebuffer = value;
+      }
+      if (value !== null && this.#live.has(value)) this.#everBound.add(value);
     }
     this.#b().bindFramebuffer(target, nameOf(value));
   }
 
   bindRenderbuffer(target: number, renderbuffer: unknown): void {
-    this.#renderbuffer = renderbuffer instanceof WebGLRenderbuffer ? renderbuffer : null;
-    this.#b().bindRenderbuffer(target, nameOf(this.#renderbuffer));
+    const value = renderbuffer instanceof WebGLRenderbuffer ? renderbuffer : null;
+    if (toInt(target) === C1.RENDERBUFFER) {
+      this.#renderbuffer = value;
+      if (value !== null && this.#live.has(value)) this.#everBound.add(value);
+    }
+    this.#b().bindRenderbuffer(target, nameOf(value));
   }
 
   bindTexture(target: number, texture: unknown): void {
@@ -2122,15 +2143,25 @@ class WebGlContextBase {
     const id = nameOf(value);
     const slot = textureSlot(target >>> 0);
     const unit = this.#activeUnit();
-    if (slot < 0 || unit < 0) {
+    if (slot < 0) {
       this.#b().bindTexture(target, id);
       return;
     }
-    const valid = id === 0 || (value !== null && this.#live.has(value));
-    const key = unit * 4 + slot;
-    if (valid && this.#boundTextures.get(key) === id) return;
-    this.#b().bindTexture(target, id);
-    if (valid) this.#boundTextures.set(key, id);
+    const prevSlot = value !== null ? this.#textureSlots.get(value) : undefined;
+    const targetOk = prevSlot === undefined || prevSlot === slot;
+    const valid = id === 0 || (value !== null && this.#live.has(value) && targetOk);
+    if (unit >= 0) {
+      const key = unit * 4 + slot;
+      if (valid && this.#boundTextures.get(key) === id) return;
+      this.#b().bindTexture(target, id);
+      if (valid) this.#boundTextures.set(key, id);
+    } else {
+      this.#b().bindTexture(target, id);
+    }
+    if (valid && value !== null) {
+      this.#everBound.add(value);
+      this.#textureSlots.set(value, slot);
+    }
   }
 
   blendColor(red: number, green: number, blue: number, alpha: number): void {
@@ -2903,7 +2934,7 @@ class WebGlContextBase {
   }
 
   isBuffer(buffer: unknown): boolean {
-    return buffer instanceof WebGLBuffer && this.#live.has(buffer);
+    return buffer instanceof WebGLBuffer && this.#live.has(buffer) && this.#everBound.has(buffer);
   }
 
   isEnabled(cap: number): boolean {
@@ -2916,7 +2947,11 @@ class WebGlContextBase {
   }
 
   isFramebuffer(framebuffer: unknown): boolean {
-    return framebuffer instanceof WebGLFramebuffer && this.#live.has(framebuffer);
+    return (
+      framebuffer instanceof WebGLFramebuffer &&
+      this.#live.has(framebuffer) &&
+      this.#everBound.has(framebuffer)
+    );
   }
 
   isProgram(program: unknown): boolean {
@@ -2924,7 +2959,11 @@ class WebGlContextBase {
   }
 
   isRenderbuffer(renderbuffer: unknown): boolean {
-    return renderbuffer instanceof WebGLRenderbuffer && this.#live.has(renderbuffer);
+    return (
+      renderbuffer instanceof WebGLRenderbuffer &&
+      this.#live.has(renderbuffer) &&
+      this.#everBound.has(renderbuffer)
+    );
   }
 
   isShader(shader: unknown): boolean {
@@ -2932,7 +2971,9 @@ class WebGlContextBase {
   }
 
   isTexture(texture: unknown): boolean {
-    return texture instanceof WebGLTexture && this.#live.has(texture);
+    return (
+      texture instanceof WebGLTexture && this.#live.has(texture) && this.#everBound.has(texture)
+    );
   }
 
   lineWidth(width: number): void {
@@ -3571,7 +3612,11 @@ class WebGlContextBase {
   }
 
   #isVertexArray(array: unknown): boolean {
-    return array instanceof WebGLVertexArrayObject && this.#live.has(array);
+    return (
+      array instanceof WebGLVertexArrayObject &&
+      this.#live.has(array) &&
+      this.#everBound.has(array)
+    );
   }
 
   #bindVertexArray(array: unknown): void {
@@ -3581,7 +3626,10 @@ class WebGlContextBase {
     const valid = id === 0 || (next !== null && this.#live.has(next));
     if (valid && id === this.#vaoId) return;
     this.#b().bindVertexArray(id);
-    if (valid) this.#vaoId = id;
+    if (valid) {
+      this.#vaoId = id;
+      if (next !== null) this.#everBound.add(next);
+    }
     // ELEMENT_ARRAY_BUFFER is VAO state, so a VAO switch drops its cached binding.
     this.#boundBuffers.delete(C1.ELEMENT_ARRAY_BUFFER);
   }
@@ -3710,7 +3758,15 @@ export class WebGL2RenderingContext extends WebGlContextBase {
 
   bindBufferBase(target: number, index: number, buffer: unknown): void {
     const value = buffer instanceof WebGLBuffer ? buffer : null;
-    this.__ksBase.uniformBuffers.set(toInt(target), value);
+    const t = toInt(target);
+    this.__ksBase.uniformBuffers.set(t, value);
+    if (
+      value !== null &&
+      this.__ksBase.live.has(value) &&
+      (t === C2.UNIFORM_BUFFER || t === C2.TRANSFORM_FEEDBACK_BUFFER)
+    ) {
+      this.__ksBase.everBound.add(value);
+    }
     this.__ksBase.cmd.bindBufferBase(target, index, nameOf(value));
   }
 
@@ -3722,7 +3778,15 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     size: number,
   ): void {
     const value = buffer instanceof WebGLBuffer ? buffer : null;
-    this.__ksBase.uniformBuffers.set(toInt(target), value);
+    const t = toInt(target);
+    this.__ksBase.uniformBuffers.set(t, value);
+    if (
+      value !== null &&
+      this.__ksBase.live.has(value) &&
+      (t === C2.UNIFORM_BUFFER || t === C2.TRANSFORM_FEEDBACK_BUFFER)
+    ) {
+      this.__ksBase.everBound.add(value);
+    }
     this.__ksBase.cmd.bindBufferRange(target, index, nameOf(value), offset, size);
   }
 
@@ -3733,9 +3797,12 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   bindTransformFeedback(target: number, transformFeedback: unknown): void {
-    void target;
-    this.__ksBase.transformFeedback =
+    const value =
       transformFeedback instanceof WebGLTransformFeedback ? transformFeedback : null;
+    if (toInt(target) === C2.TRANSFORM_FEEDBACK) {
+      this.__ksBase.transformFeedback = value;
+      if (value !== null && this.__ksBase.live.has(value)) this.__ksBase.everBound.add(value);
+    }
   }
 
   bindVertexArray(array: unknown): void {
@@ -4199,7 +4266,8 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   isTransformFeedback(transformFeedback: unknown): boolean {
     return (
       transformFeedback instanceof WebGLTransformFeedback &&
-      this.__ksBase.live.has(transformFeedback)
+      this.__ksBase.live.has(transformFeedback) &&
+      this.__ksBase.everBound.has(transformFeedback)
     );
   }
 

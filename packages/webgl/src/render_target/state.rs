@@ -80,6 +80,26 @@ impl BlendFactor {
             _ => return None,
         })
     }
+
+    pub const fn to_gl(self) -> u32 {
+        match self {
+            Self::Zero => 0x0000,
+            Self::One => 0x0001,
+            Self::SrcColor => 0x0300,
+            Self::OneMinusSrcColor => 0x0301,
+            Self::DstColor => 0x0306,
+            Self::OneMinusDstColor => 0x0307,
+            Self::SrcAlpha => 0x0302,
+            Self::OneMinusSrcAlpha => 0x0303,
+            Self::DstAlpha => 0x0304,
+            Self::OneMinusDstAlpha => 0x0305,
+            Self::ConstantColor => 0x8001,
+            Self::OneMinusConstantColor => 0x8002,
+            Self::ConstantAlpha => 0x8003,
+            Self::OneMinusConstantAlpha => 0x8004,
+            Self::SrcAlphaSaturate => 0x0308,
+        }
+    }
 }
 
 /// Blend equation (`glBlendEquation`).
@@ -102,6 +122,16 @@ impl BlendEquation {
             0x8008 => Self::Max,
             _ => return None,
         })
+    }
+
+    pub const fn to_gl(self) -> u32 {
+        match self {
+            Self::Add => 0x8006,
+            Self::Subtract => 0x800A,
+            Self::ReverseSubtract => 0x800B,
+            Self::Min => 0x8007,
+            Self::Max => 0x8008,
+        }
     }
 }
 
@@ -347,6 +377,19 @@ impl CompareFunc {
         })
     }
 
+    pub const fn to_gl(self) -> u32 {
+        match self {
+            Self::Never => 0x0200,
+            Self::Less => 0x0201,
+            Self::Equal => 0x0202,
+            Self::Lequal => 0x0203,
+            Self::Greater => 0x0204,
+            Self::Notequal => 0x0205,
+            Self::Gequal => 0x0206,
+            Self::Always => 0x0207,
+        }
+    }
+
     #[inline(always)]
     pub fn test_f32(self, a: f32, b: f32) -> bool {
         match self {
@@ -402,6 +445,19 @@ impl StencilOp {
             0x150A => Self::Invert,
             _ => return None,
         })
+    }
+
+    pub const fn to_gl(self) -> u32 {
+        match self {
+            Self::Keep => 0x1E00,
+            Self::Zero => 0x0000,
+            Self::Replace => 0x1E01,
+            Self::Incr => 0x1E02,
+            Self::IncrWrap => 0x8507,
+            Self::Decr => 0x1E03,
+            Self::DecrWrap => 0x8508,
+            Self::Invert => 0x150A,
+        }
     }
 
     #[inline(always)]

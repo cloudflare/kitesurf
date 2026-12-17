@@ -878,6 +878,87 @@ fn texture_2d_and_cube_map_keep_separate_unit_bindings() {
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
 
+#[test]
+fn get_parameter_and_unbound_fbo_attachment_rules_match_spec() {
+    let mut ctx = context(GlApi::WebGl1);
+    assert_eq!(
+        ctx.get_parameter(constants::DITHER),
+        ParameterValue::Bool(true)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::BLEND_SRC_RGB),
+        ParameterValue::Int(constants::ONE as i32)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::BLEND_DST_RGB),
+        ParameterValue::Int(constants::ZERO as i32)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::CULL_FACE_MODE),
+        ParameterValue::Int(constants::BACK as i32)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::FRONT_FACE),
+        ParameterValue::Int(constants::CCW as i32)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::DEPTH_FUNC),
+        ParameterValue::Int(constants::LESS as i32)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::SAMPLE_ALPHA_TO_COVERAGE),
+        ParameterValue::Bool(false)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::SAMPLE_COVERAGE),
+        ParameterValue::Bool(false)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::COMPRESSED_TEXTURE_FORMATS),
+        ParameterValue::Uints(Vec::new())
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // Attaching a texture or renderbuffer before its first bind must fail with INVALID_OPERATION.
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    let tex = ctx.create_texture();
+    let rb = ctx.create_renderbuffer();
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        tex,
+        0,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.framebuffer_renderbuffer(
+        constants::FRAMEBUFFER,
+        constants::DEPTH_ATTACHMENT,
+        constants::RENDERBUFFER,
+        rb,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // Once bound to the matching target, attachment succeeds without error.
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.bind_renderbuffer(constants::RENDERBUFFER, rb);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        tex,
+        0,
+    );
+    ctx.framebuffer_renderbuffer(
+        constants::FRAMEBUFFER,
+        constants::DEPTH_ATTACHMENT,
+        constants::RENDERBUFFER,
+        rb,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
 /// `VERTEX_ARRAY_BINDING` (0x85B5) reports the bound VAO, which the Boa fast path reads
 /// to decide whether `bindVertexArray` needs a round trip.
 #[test]

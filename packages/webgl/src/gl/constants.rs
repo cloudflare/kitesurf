@@ -121,6 +121,9 @@ pub const DEPTH_WRITEMASK: u32 = 0x0B72;
 pub const DEPTH_CLEAR_VALUE: u32 = 0x0B73;
 pub const DEPTH_FUNC: u32 = 0x0B74;
 pub const DEPTH_BITS: u32 = 0x0D56;
+pub const RED_BITS: u32 = 0x0D52;
+pub const GREEN_BITS: u32 = 0x0D53;
+pub const BLUE_BITS: u32 = 0x0D54;
 pub const ALPHA_BITS: u32 = 0x0D55;
 pub const STENCIL_BITS: u32 = 0x0D57;
 pub const STENCIL_CLEAR_VALUE: u32 = 0x0B91;
@@ -413,6 +416,9 @@ pub const MAX_ELEMENTS_INDICES: u32 = 0x80E9;
 pub const MAX_ELEMENTS_VERTICES: u32 = 0x80E8;
 pub const MAX_CLIENT_WAIT_TIMEOUT_WEBGL: u32 = 0x9247;
 pub const SUBPIXEL_BITS: u32 = 0x0D50;
+pub const ALIASED_POINT_SIZE_RANGE: u32 = 0x846D;
+pub const ALIASED_LINE_WIDTH_RANGE: u32 = 0x846E;
+pub const COMPRESSED_TEXTURE_FORMATS: u32 = 0x86A3;
 
 // String queries.
 pub const VENDOR: u32 = 0x1F00;

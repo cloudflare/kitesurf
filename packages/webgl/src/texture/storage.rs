@@ -85,6 +85,7 @@ impl Texture {
             target,
             sampler: SamplerState::default(),
             is_float: false,
+            ever_bound: false,
             faces: vec![Vec::new(); faces],
             immutable_levels: None,
         }

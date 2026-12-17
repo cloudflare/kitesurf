@@ -234,6 +234,7 @@ impl GlQuality {
 pub enum ParameterValue {
     Int(i32),
     Ints(Vec<i32>),
+    Uints(Vec<u32>),
     Float(f32),
     Floats(Vec<f32>),
     Bool(bool),
@@ -1080,6 +1081,8 @@ pub(super) struct RenderbufferObject {
     pub(super) samples: u32,
     /// Internal format the store was specified with, reported by `getRenderbufferParameter`.
     pub(super) internal_fmt: u32,
+    /// True once `bindRenderbuffer` has bound this renderbuffer at least once.
+    pub(super) ever_bound: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -2218,6 +2218,8 @@ fn reuses_vertex_outputs_across_varying_counts() {
 fn capability_bits_match_enable_disable_semantics() {
     let mut ctx = context(GlApi::WebGl1);
     assert!(!ctx.is_enabled(constants::DEPTH_TEST));
+    assert!(ctx.is_enabled(constants::DITHER));
+    ctx.disable(constants::DITHER);
     assert!(!ctx.is_enabled(constants::DITHER));
     ctx.enable(constants::DEPTH_TEST);
     ctx.enable(constants::BLEND);

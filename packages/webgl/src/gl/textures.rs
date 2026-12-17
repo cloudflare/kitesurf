@@ -139,9 +139,20 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
-        if id != 0 && !self.textures.contains_key(&id) {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
+        let expected = Self::texture_target_of(target_gl);
+        if id != 0 {
+            let Some(texture) = self.textures.get_mut(&id) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            if texture.ever_bound && texture.target != expected {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+            if !texture.ever_bound {
+                texture.target = expected;
+                texture.ever_bound = true;
+            }
         }
         let unit = self.active_unit_index();
         match target_gl {
@@ -149,14 +160,6 @@ impl GlContext {
             constants::TEXTURE_2D_ARRAY => self.bound_textures_array[unit] = id,
             constants::TEXTURE_3D => self.bound_textures_3d[unit] = id,
             _ => self.bound_textures[unit] = id,
-        }
-        if id != 0 {
-            let expected = Self::texture_target_of(target_gl);
-            if let Some(texture) = self.textures.get_mut(&id) {
-                if texture.mip_count() == 0 {
-                    texture.target = expected;
-                }
-            }
         }
     }
 

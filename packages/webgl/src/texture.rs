@@ -707,6 +707,8 @@ pub struct Texture {
     pub target: TextureTarget,
     pub sampler: SamplerState,
     pub is_float: bool,
+    /// True once `bindTexture` has assigned this texture to a target.
+    pub ever_bound: bool,
     faces: Vec<Vec<MipLevel>>,
     /// Level count fixed by `allocate_storage` (`texStorage2D`), or `None` when mutable.
     immutable_levels: Option<usize>,

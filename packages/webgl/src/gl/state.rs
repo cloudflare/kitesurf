@@ -292,7 +292,7 @@ impl GlContext {
             bound_samplers: [0; MAX_SAMPLERS],
             active_texture: constants::TEXTURE0,
             current_program: None,
-            cap_bits: 0,
+            cap_bits: Self::cap_bit(constants::DITHER).unwrap_or(0),
             viewport: [0, 0, width as i32, height as i32],
             scissor_box: [0, 0, width as i32, height as i32],
             color_mask: [true; 4],
@@ -773,9 +773,123 @@ impl GlContext {
             | constants::SCISSOR_TEST
             | constants::STENCIL_TEST
             | constants::DITHER
-            | constants::POLYGON_OFFSET_FILL => ParameterValue::Bool(self.is_enabled(pname)),
+            | constants::POLYGON_OFFSET_FILL
+            | constants::SAMPLE_ALPHA_TO_COVERAGE
+            | constants::SAMPLE_COVERAGE => ParameterValue::Bool(self.is_enabled(pname)),
+            constants::RASTERIZER_DISCARD if self.api == GlApi::WebGl2 => {
+                ParameterValue::Bool(self.is_enabled(pname))
+            }
             constants::DEPTH_WRITEMASK => ParameterValue::Bool(self.depth_mask),
             constants::COLOR_WRITEMASK => ParameterValue::BoolArray(self.color_mask.to_vec()),
+            constants::BLEND_SRC_RGB => {
+                ParameterValue::Int(self.blend_state.src_rgb.to_gl() as i32)
+            }
+            constants::BLEND_DST_RGB => {
+                ParameterValue::Int(self.blend_state.dst_rgb.to_gl() as i32)
+            }
+            constants::BLEND_SRC_ALPHA => {
+                ParameterValue::Int(self.blend_state.src_alpha.to_gl() as i32)
+            }
+            constants::BLEND_DST_ALPHA => {
+                ParameterValue::Int(self.blend_state.dst_alpha.to_gl() as i32)
+            }
+            constants::BLEND_EQUATION_RGB => {
+                ParameterValue::Int(self.blend_state.eq_rgb.to_gl() as i32)
+            }
+            constants::BLEND_EQUATION_ALPHA => {
+                ParameterValue::Int(self.blend_state.eq_alpha.to_gl() as i32)
+            }
+            constants::CULL_FACE_MODE => ParameterValue::Int(self.cull_mode as i32),
+            constants::FRONT_FACE => ParameterValue::Int(self.front_face as i32),
+            constants::DEPTH_FUNC => ParameterValue::Int(self.depth_func as i32),
+            constants::LINE_WIDTH => ParameterValue::Float(self.line_width),
+            constants::POLYGON_OFFSET_FACTOR => ParameterValue::Float(self.polygon_offset_factor),
+            constants::POLYGON_OFFSET_UNITS => ParameterValue::Float(self.polygon_offset_units),
+            constants::ALIASED_LINE_WIDTH_RANGE => ParameterValue::Floats(vec![1.0, 1.0]),
+            constants::ALIASED_POINT_SIZE_RANGE => ParameterValue::Floats(vec![1.0, 1024.0]),
+            constants::GENERATE_MIPMAP_HINT => ParameterValue::Int(constants::DONT_CARE as i32),
+            constants::FRAGMENT_SHADER_DERIVATIVE_HINT if self.api == GlApi::WebGl2 => {
+                ParameterValue::Int(constants::DONT_CARE as i32)
+            }
+            constants::SAMPLE_COVERAGE_VALUE => ParameterValue::Float(1.0),
+            constants::SAMPLE_COVERAGE_INVERT => ParameterValue::Bool(false),
+            constants::SAMPLE_BUFFERS => ParameterValue::Int(0),
+            constants::STENCIL_FUNC => {
+                ParameterValue::Int(self.stencil_state.front.func.to_gl() as i32)
+            }
+            constants::STENCIL_FAIL => {
+                ParameterValue::Int(self.stencil_state.front.fail.to_gl() as i32)
+            }
+            constants::STENCIL_PASS_DEPTH_FAIL => {
+                ParameterValue::Int(self.stencil_state.front.zfail.to_gl() as i32)
+            }
+            constants::STENCIL_PASS_DEPTH_PASS => {
+                ParameterValue::Int(self.stencil_state.front.zpass.to_gl() as i32)
+            }
+            constants::STENCIL_REF => ParameterValue::Int(self.stencil_state.front.ref_val as i32),
+            constants::STENCIL_VALUE_MASK => {
+                ParameterValue::Int(self.stencil_state.front.read_mask as i32)
+            }
+            constants::STENCIL_WRITEMASK => {
+                ParameterValue::Int(self.stencil_state.front.write_mask as i32)
+            }
+            constants::STENCIL_BACK_FUNC => {
+                ParameterValue::Int(self.stencil_state.back.func.to_gl() as i32)
+            }
+            constants::STENCIL_BACK_FAIL => {
+                ParameterValue::Int(self.stencil_state.back.fail.to_gl() as i32)
+            }
+            constants::STENCIL_BACK_PASS_DEPTH_FAIL => {
+                ParameterValue::Int(self.stencil_state.back.zfail.to_gl() as i32)
+            }
+            constants::STENCIL_BACK_PASS_DEPTH_PASS => {
+                ParameterValue::Int(self.stencil_state.back.zpass.to_gl() as i32)
+            }
+            constants::STENCIL_BACK_REF => {
+                ParameterValue::Int(self.stencil_state.back.ref_val as i32)
+            }
+            constants::STENCIL_BACK_VALUE_MASK => {
+                ParameterValue::Int(self.stencil_state.back.read_mask as i32)
+            }
+            constants::STENCIL_BACK_WRITEMASK => {
+                ParameterValue::Int(self.stencil_state.back.write_mask as i32)
+            }
+            constants::RED_BITS | constants::GREEN_BITS | constants::BLUE_BITS => {
+                ParameterValue::Int(8)
+            }
+            constants::SUBPIXEL_BITS => ParameterValue::Int(4),
+            constants::UNPACK_FLIP_Y_WEBGL => ParameterValue::Bool(self.unpack.flip_y),
+            constants::UNPACK_PREMULTIPLY_ALPHA_WEBGL => {
+                ParameterValue::Bool(self.unpack.premultiply_alpha)
+            }
+            constants::UNPACK_COLORSPACE_CONVERSION_WEBGL => {
+                ParameterValue::Int(constants::BROWSER_DEFAULT_WEBGL as i32)
+            }
+            constants::COMPRESSED_TEXTURE_FORMATS => ParameterValue::Uints(Vec::new()),
+            constants::PACK_ROW_LENGTH if self.api == GlApi::WebGl2 => {
+                ParameterValue::Int(self.pack_row_length as i32)
+            }
+            constants::PACK_SKIP_PIXELS if self.api == GlApi::WebGl2 => {
+                ParameterValue::Int(self.pack_skip_pixels as i32)
+            }
+            constants::PACK_SKIP_ROWS if self.api == GlApi::WebGl2 => {
+                ParameterValue::Int(self.pack_skip_rows as i32)
+            }
+            constants::UNPACK_ROW_LENGTH if self.api == GlApi::WebGl2 => {
+                ParameterValue::Int(self.unpack.row_length as i32)
+            }
+            constants::UNPACK_SKIP_PIXELS if self.api == GlApi::WebGl2 => {
+                ParameterValue::Int(self.unpack.skip_pixels as i32)
+            }
+            constants::UNPACK_SKIP_ROWS if self.api == GlApi::WebGl2 => {
+                ParameterValue::Int(self.unpack.skip_rows as i32)
+            }
+            constants::UNPACK_IMAGE_HEIGHT if self.api == GlApi::WebGl2 => {
+                ParameterValue::Int(self.unpack.image_height as i32)
+            }
+            constants::UNPACK_SKIP_IMAGES if self.api == GlApi::WebGl2 => {
+                ParameterValue::Int(self.unpack.skip_images as i32)
+            }
             constants::ARRAY_BUFFER_BINDING => ParameterValue::Int(self.bound_array_buffer as i32),
             constants::ELEMENT_ARRAY_BUFFER_BINDING => ParameterValue::Int(
                 self.vaos

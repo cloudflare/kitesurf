@@ -154,16 +154,27 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
-        let face = match textarget {
-            constants::TEXTURE_2D => 0,
-            constants::TEXTURE_CUBE_MAP_POSITIVE_X..=constants::TEXTURE_CUBE_MAP_NEGATIVE_Z => {
-                (textarget - constants::TEXTURE_CUBE_MAP_POSITIVE_X) as usize
-            }
+        let (face, expected_target) = match textarget {
+            constants::TEXTURE_2D => (0, TextureTarget::Tex2D),
+            constants::TEXTURE_CUBE_MAP_POSITIVE_X..=constants::TEXTURE_CUBE_MAP_NEGATIVE_Z => (
+                (textarget - constants::TEXTURE_CUBE_MAP_POSITIVE_X) as usize,
+                TextureTarget::CubeMap,
+            ),
             _ => {
                 self.set_error(constants::INVALID_ENUM);
                 return;
             }
         };
+        if tex_id != 0 {
+            let Some(tex) = self.textures.get(&tex_id) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            if !tex.ever_bound || tex.target != expected_target {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+        }
         // `textarget` must name the bound texture's own target; a layered texture attaches
         // through `framebufferTextureLayer` instead of a 2D face.
         if tex_id != 0 {
@@ -362,9 +373,15 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        if rb_id != 0 && !self.renderbuffers.contains_key(&rb_id) {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
+        if rb_id != 0 {
+            let Some(rb) = self.renderbuffers.get(&rb_id) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            if !rb.ever_bound {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
         }
         let color_index = if (constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT3)
             .contains(&attachment)
@@ -1578,6 +1595,7 @@ impl GlContext {
                 zeroed: true,
                 samples: 0,
                 internal_fmt: constants::RGBA8,
+                ever_bound: false,
             },
         );
         id
@@ -1624,9 +1642,12 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
-        if id != 0 && !self.renderbuffers.contains_key(&id) {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
+        if id != 0 {
+            let Some(rb) = self.renderbuffers.get_mut(&id) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            rb.ever_bound = true;
         }
         self.bound_renderbuffer = id;
     }
