@@ -35,6 +35,7 @@ use core::arch::wasm32::i32x4_relaxed_laneselect;
 
 const GL_INVALID_ENUM: u32 = 0x0500;
 const GL_INVALID_VALUE: u32 = 0x0501;
+const GL_INVALID_OPERATION: u32 = 0x0502;
 
 /// Largest supported texture edge in texels.
 pub const MAX_TEXTURE_DIM: u32 = 4096;

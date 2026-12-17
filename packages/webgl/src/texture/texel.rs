@@ -470,19 +470,19 @@ pub(super) fn decode_src_texels(
         height as usize
     };
     let image_stride = stride.saturating_mul(image_rows);
-    if require_full {
+    if require_full && width > 0 && height > 0 && depth > 0 {
         if let Some(bytes) = bytes {
             let last_image = skip_images as usize + depth as usize - 1;
             let last_row = unpack
                 .skip_rows
-                .saturating_add(image_rows.saturating_sub(1));
+                .saturating_add((height as usize).saturating_sub(1));
             let required = last_image
                 .saturating_mul(image_stride)
                 .saturating_add(last_row.saturating_mul(stride))
                 .saturating_add(unpack.skip_pixels.saturating_mul(texel_bytes))
                 .saturating_add(width as usize * texel_bytes);
             if bytes.len() < required {
-                return Err(GL_INVALID_VALUE);
+                return Err(GL_INVALID_OPERATION);
             }
         }
     }

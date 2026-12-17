@@ -117,6 +117,20 @@ fn tex_sub_image_3d_writes_only_the_selected_array_layer() {
         constants::UNSIGNED_BYTE,
         &[255, 0, 0, 255],
     );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.tex_sub_image_3d(
+        constants::TEXTURE_2D_ARRAY,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        -1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        &[255, 0, 0, 255],
+    );
     assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
 }
 

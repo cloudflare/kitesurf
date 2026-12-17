@@ -2773,7 +2773,7 @@ fn unpack_image_state_is_ignored_on_a_2d_upload() {
         constants::UNSIGNED_BYTE,
         Some(&pixels),
     );
-    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
 }
 
 /// Back-face stencil state must reach a back-facing triangle, not only the front face.
@@ -3091,4 +3091,146 @@ fn sampler_cube_shadow_and_2d_array_shadow_compare_depth_per_face_and_layer() {
 
     let px = ctx.read_pixels(2, 2, 1, 1);
     assert_eq!(px, vec![255, 0, 255, 0]);
+}
+
+#[test]
+fn copy_tex_image_and_sub_image_mask_channels_by_target_format() {
+    let mut ctx = context(GlApi::WebGl2);
+    ctx.clear_color(0.2, 0.4, 0.6, 0.5);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+
+    for (internal, want) in [
+        (constants::ALPHA, [0, 0, 0, 128]),
+        (constants::LUMINANCE, [51, 51, 51, 255]),
+        (constants::LUMINANCE_ALPHA, [51, 51, 51, 128]),
+        (constants::RGB, [51, 102, 153, 255]),
+        (constants::RGBA, [51, 102, 153, 128]),
+    ] {
+        let tex = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, tex);
+        ctx.copy_tex_image_2d(constants::TEXTURE_2D, 0, internal, 0, 0, 2, 2);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let (_, _, rgba) = ctx.textures[&tex].copy_rgba8(0, 0).expect("copied");
+        assert_eq!(&rgba[..4], &want, "copyTexImage2D format {internal:#x}");
+
+        ctx.clear_color(0.8, 0.6, 0.4, 0.25);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.copy_tex_sub_image_2d(constants::TEXTURE_2D, 0, 0, 0, 0, 0, 1, 1);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let (_, _, sub) = ctx.textures[&tex].copy_rgba8(0, 0).expect("sub copied");
+        let sub_want = match internal {
+            constants::ALPHA => [0, 0, 0, 64],
+            constants::LUMINANCE => [204, 204, 204, 255],
+            constants::LUMINANCE_ALPHA => [204, 204, 204, 64],
+            constants::RGB => [204, 153, 102, 255],
+            _ => [204, 153, 102, 64],
+        };
+        assert_eq!(&sub[..4], &sub_want, "copyTexSubImage2D {internal:#x}");
+        ctx.clear_color(0.2, 0.4, 0.6, 0.5);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+    }
+}
+
+#[test]
+fn tex_storage_and_sub_image_validate_dimensions_immutability_and_cubemaps() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+
+    // Undefined level is INVALID_OPERATION; a 0x0 defined level rejects non-zero sub-updates.
+    ctx.tex_sub_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        0,
+        0,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        &[0; 4],
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        0,
+        0,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&[]),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.tex_sub_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        0,
+        0,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        &[0; 4],
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+
+    // Zero dimensions in texStorage2D/3D and non-square cube maps are INVALID_VALUE.
+    ctx.tex_storage_2d(constants::TEXTURE_2D, 1, constants::RGBA8, 0, 4);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    let cube = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_CUBE_MAP, cube);
+    ctx.tex_storage_2d(constants::TEXTURE_CUBE_MAP, 1, constants::RGBA8, 4, 2);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    let vol = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, vol);
+    ctx.tex_storage_3d(constants::TEXTURE_3D, 1, constants::RGBA8, 0, 4, 4);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+
+    // Re-specifying an immutable texture is INVALID_OPERATION.
+    let imm = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, imm);
+    ctx.tex_storage_2d(constants::TEXTURE_2D, 1, constants::RGBA8, 2, 2);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.tex_storage_2d(constants::TEXTURE_2D, 1, constants::RGBA8, 2, 2);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // Incomplete cube map rejects generateMipmap until all 6 square faces match.
+    ctx.bind_texture(constants::TEXTURE_CUBE_MAP, cube);
+    ctx.tex_image_2d(
+        constants::TEXTURE_CUBE_MAP_POSITIVE_X,
+        0,
+        constants::RGBA8,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    ctx.generate_mipmap(constants::TEXTURE_CUBE_MAP);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    for face in 1..6u32 {
+        ctx.tex_image_2d(
+            constants::TEXTURE_CUBE_MAP_POSITIVE_X + face,
+            0,
+            constants::RGBA8,
+            2,
+            2,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            None,
+        );
+    }
+    ctx.generate_mipmap(constants::TEXTURE_CUBE_MAP);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }

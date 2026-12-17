@@ -6,6 +6,53 @@
 
 use super::prelude::*;
 
+/// Maps framebuffer RGBA8 pixels onto the channel layout of `fmt` for `copyTex*`.
+fn mask_copied_rgba8(bytes: &mut [u8], fmt: TexFormat) {
+    match fmt {
+        TexFormat::Alpha8 => {
+            for px in bytes.chunks_exact_mut(4) {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+            }
+        }
+        TexFormat::Luminance8 => {
+            for px in bytes.chunks_exact_mut(4) {
+                let l = px[0];
+                px[1] = l;
+                px[2] = l;
+                px[3] = 255;
+            }
+        }
+        TexFormat::LuminanceAlpha8 => {
+            for px in bytes.chunks_exact_mut(4) {
+                let l = px[0];
+                px[1] = l;
+                px[2] = l;
+            }
+        }
+        TexFormat::Rgb8 | TexFormat::Srgb8 => {
+            for px in bytes.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+        TexFormat::R8 => {
+            for px in bytes.chunks_exact_mut(4) {
+                px[1] = 0;
+                px[2] = 0;
+                px[3] = 255;
+            }
+        }
+        TexFormat::Rg8 => {
+            for px in bytes.chunks_exact_mut(4) {
+                px[2] = 0;
+                px[3] = 255;
+            }
+        }
+        _ => {}
+    }
+}
+
 impl GlContext {
     pub(super) fn active_unit_index(&self) -> usize {
         (self.active_texture.saturating_sub(constants::TEXTURE0) as usize).min(MAX_SAMPLERS - 1)
@@ -359,7 +406,7 @@ impl GlContext {
             return;
         };
         let id = self.bound_texture_for(target_gl);
-        if id == 0 {
+        if id == 0 || self.texture_is_immutable(id) {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
@@ -656,13 +703,19 @@ impl GlContext {
         if self.lost() {
             return;
         }
-        if levels <= 0 || width < 0 || height < 0 {
+        if levels <= 0 || width <= 0 || height <= 0 {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
         let expected = match target_gl {
             constants::TEXTURE_2D => TextureTarget::Tex2D,
-            constants::TEXTURE_CUBE_MAP => TextureTarget::CubeMap,
+            constants::TEXTURE_CUBE_MAP => {
+                if width != height {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                TextureTarget::CubeMap
+            }
             _ => {
                 self.set_error(constants::INVALID_ENUM);
                 return;
@@ -676,7 +729,7 @@ impl GlContext {
             return;
         }
         let id = self.bound_texture_for(target_gl);
-        if id == 0 {
+        if id == 0 || self.texture_is_immutable(id) {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
@@ -789,13 +842,17 @@ impl GlContext {
         if self.lost() {
             return;
         }
-        if level < 0 || width < 0 || height < 0 || depth < 1 {
+        if level < 0 || width < 0 || height < 0 || depth < 0 {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
         let Some(id) = self.volume_target(target_gl) else {
             return;
         };
+        if self.texture_is_immutable(id) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         // A 2D array caps its layer count; a 3D texture is bounded by `MAX_TEXTURE_DIM`.
         let is_array = self
             .textures
@@ -869,7 +926,7 @@ impl GlContext {
         if self.lost() {
             return;
         }
-        if level < 0 || x < 0 || y < 0 || z < 0 || width < 0 || height < 0 || depth < 1 {
+        if level < 0 || x < 0 || y < 0 || z < 0 || width < 0 || height < 0 || depth < 0 {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
@@ -952,7 +1009,7 @@ impl GlContext {
         if self.lost() {
             return;
         }
-        if levels <= 0 || width < 0 || height < 0 || depth < 1 {
+        if levels <= 0 || width <= 0 || height <= 0 || depth <= 0 {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
@@ -975,6 +1032,10 @@ impl GlContext {
         let Some(id) = self.volume_target(target_gl) else {
             return;
         };
+        if self.texture_is_immutable(id) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         let fmt = internal_tex_format(internal_fmt, constants::RGBA);
         let Some(tex) = self.textures.get(&id) else {
             return;
@@ -1086,7 +1147,14 @@ impl GlContext {
         // `read_attachment_*` needs the evicted read target back before it reads pixels.
         self.ensure_fbo_hydrated(read_id);
         self.sync_framebuffer(read_id);
-        let bytes = self.read_attachment_rgba8(read_id, read_plane, x, y, width, height);
+        let mut bytes = self.read_attachment_rgba8(read_id, read_plane, x, y, width, height);
+        if let Some(dst_fmt) = self
+            .textures
+            .get(&id)
+            .and_then(|t| t.level_format(0, level as usize))
+        {
+            mask_copied_rgba8(&mut bytes, dst_fmt);
+        }
         let written = {
             let Some(tex) = self.textures.get_mut(&id) else {
                 return;
@@ -1160,6 +1228,19 @@ impl GlContext {
             TextureTarget::CubeMap => 6usize,
             TextureTarget::Tex2D | TextureTarget::Tex2DArray | TextureTarget::Tex3D => 1usize,
         };
+        if tex.target == TextureTarget::CubeMap {
+            let expected_dims = Some((base_width, base_height));
+            let expected_fmt = tex.level_format(0, 0);
+            let cube_complete = base_width == base_height
+                && (0..6).all(|face| {
+                    tex.level_dims(face, 0) == expected_dims
+                        && tex.level_format(face, 0) == expected_fmt
+                });
+            if !cube_complete {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+        }
         let base: usize = (0..faces).map(|face| tex.level_bytes(face, 0)).sum();
         let old_total = tex.byte_size();
         let old_sublevels = old_total.saturating_sub(base);
@@ -1339,7 +1420,7 @@ impl GlContext {
             return;
         };
         let id = self.bound_texture_for(target_gl);
-        if id == 0 {
+        if id == 0 || self.texture_is_immutable(id) {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
@@ -1424,15 +1505,17 @@ impl GlContext {
                 }
             }
         } else {
-            let bytes = self.read_attachment_rgba8(read_id, read_plane, x, y, width, height);
+            let mut bytes = self.read_attachment_rgba8(read_id, read_plane, x, y, width, height);
+            mask_copied_rgba8(&mut bytes, fmt);
             if let Some(tex) = self.textures.get_mut(&id) {
                 if tex
-                    .upload_2d(
+                    .upload_2d_src(
                         face,
                         level as usize,
                         width as u32,
                         height as u32,
                         fmt,
+                        constants::RGBA,
                         TexDataType::UnsignedByte,
                         Some(&bytes),
                         UnpackParams::default(),
@@ -1538,8 +1621,15 @@ impl GlContext {
         // `read_attachment_*` needs the evicted read target back before it reads pixels.
         self.ensure_fbo_hydrated(read_id);
         self.sync_framebuffer(read_id);
-        let bytes = self.read_attachment_rgba8(read_id, read_plane, x, y, width, height);
+        let mut bytes = self.read_attachment_rgba8(read_id, read_plane, x, y, width, height);
         let level_index = level as usize;
+        if let Some(dst_fmt) = self
+            .textures
+            .get(&id)
+            .and_then(|t| t.level_format(face, level_index))
+        {
+            mask_copied_rgba8(&mut bytes, dst_fmt);
+        }
         let width_u = width as u32;
         let height_u = height as u32;
         let needed = (width_u as usize)
@@ -1569,14 +1659,14 @@ impl GlContext {
                 tex.set_from_rgba8(width_u, height_u, bytes);
                 Ok(())
             } else {
-                tex.sub_image_2d(
+                tex.sub_image_2d_src(
                     face,
                     level_index,
                     xoffset as u32,
                     yoffset as u32,
                     width_u,
                     height_u,
-                    TexFormat::Rgba8,
+                    constants::RGBA,
                     TexDataType::UnsignedByte,
                     &bytes,
                     UnpackParams::default(),
@@ -1589,7 +1679,7 @@ impl GlContext {
                 self.adjust_memory(old_total, new_total);
                 self.set_texture_level_zero(id, level as usize, false);
             }
-            Err(_) => self.set_error(constants::INVALID_VALUE),
+            Err(code) => self.set_error(code),
         }
         // Keep attached FBO shadows in sync with the patched level.
         self.refresh_framebuffers_using_texture_image(id, face, level as usize, usize::MAX);

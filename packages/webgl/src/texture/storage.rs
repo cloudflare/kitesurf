@@ -1284,7 +1284,14 @@ impl Texture {
         }
         let (dst_w, dst_h, internal) = match self.faces.get(face).and_then(|l| l.get(level)) {
             Some(l) if l.width > 0 && l.height > 0 => (l.width, l.height, l.format),
-            _ => return Err(GL_INVALID_VALUE),
+            Some(_) => {
+                return if x == 0 && y == 0 && w == 0 && h == 0 {
+                    Ok(())
+                } else {
+                    Err(GL_INVALID_VALUE)
+                };
+            }
+            None => return Err(GL_INVALID_OPERATION),
         };
         if x.checked_add(w).is_none_or(|end| end > dst_w)
             || y.checked_add(h).is_none_or(|end| end > dst_h)
@@ -1352,7 +1359,14 @@ impl Texture {
         let src = SrcFormat::from_gl(src_format).ok_or(GL_INVALID_ENUM)?;
         let (dst_w, dst_h, dst_d, internal) = match self.faces.first().and_then(|l| l.get(level)) {
             Some(l) if l.width > 0 && l.height > 0 => (l.width, l.height, l.depth.max(1), l.format),
-            _ => return Err(GL_INVALID_VALUE),
+            Some(_) => {
+                return if x == 0 && y == 0 && z == 0 && w == 0 && h == 0 && d == 0 {
+                    Ok(())
+                } else {
+                    Err(GL_INVALID_VALUE)
+                };
+            }
+            None => return Err(GL_INVALID_OPERATION),
         };
         if x.checked_add(w).is_none_or(|end| end > dst_w)
             || y.checked_add(h).is_none_or(|end| end > dst_h)

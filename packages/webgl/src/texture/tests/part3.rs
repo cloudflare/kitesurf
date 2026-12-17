@@ -742,7 +742,7 @@ pub(super) fn red_and_r32f_uploads_expand_alpha_to_one() {
             Some(&[1]),
             UnpackParams::default(),
         ),
-        Err(0x0501)
+        Err(GL_INVALID_OPERATION)
     );
     assert!(!short.has_level(0, 0));
 }
@@ -2210,7 +2210,7 @@ pub(super) fn direct_rgba_upload_matches_the_decoder_and_keeps_unpack_transforms
             Some(&bytes[..60]),
             UnpackParams::default(),
         ),
-        Err(0x0501)
+        Err(GL_INVALID_OPERATION)
     );
     assert!(!short.has_level(0, 0));
     // `RGBA32F` keeps its bits through the same contiguous path.

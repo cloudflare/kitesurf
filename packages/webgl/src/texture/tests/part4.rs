@@ -1831,7 +1831,7 @@ pub(super) fn decode_ignores_image_state_for_a_2d_transfer() {
         Some(&pixels),
         unpack,
     );
-    assert_eq!(err, Err(GL_INVALID_VALUE));
+    assert_eq!(err, Err(GL_INVALID_OPERATION));
 }
 
 /// Uploads a width x height sRGB texture with varying bytes, including non-opaque alpha.
