@@ -2850,11 +2850,11 @@ class WebGlContextBase {
     if (!(location instanceof WebGLUniformLocation)) return null;
     const loc = WebGLUniformLocation.locationOf(location);
     if (loc < 0) return null;
-    const query = bridge().webglGetUniform;
-    if (!query) return null;
+    const handle = bridge();
+    if (typeof handle.webglGetUniform !== "function") return null;
     this.#flushSized();
     try {
-      return query(this.#id, WebGlHandle.nameOf(program), loc);
+      return handle.webglGetUniform(this.#id, WebGlHandle.nameOf(program), loc);
     } catch {
       return null;
     }
@@ -2872,16 +2872,16 @@ class WebGlContextBase {
 
   getVertexAttrib(index: number, pname: number): unknown {
     const name = toInt(pname);
-    const query = bridge().webglGetVertexAttrib;
-    if (query) {
+    const handle = bridge();
+    if (typeof handle.webglGetVertexAttrib === "function") {
       this.#flushSized();
       try {
-        const raw = query(this.#id, toInt(index) >>> 0, name >>> 0);
+        const raw = handle.webglGetVertexAttrib(this.#id, toInt(index) >>> 0, name >>> 0);
         if (name === C1.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) {
           const id = typeof raw === "number" ? raw | 0 : 0;
           if (id <= 0) return null;
-          const handle = this.#handlesById.get(id);
-          return handle instanceof WebGLBuffer ? handle : null;
+          const bound = this.#handlesById.get(id);
+          return bound instanceof WebGLBuffer ? bound : null;
         }
         if (name === C1.CURRENT_VERTEX_ATTRIB) return floatArrayOf(raw);
         return raw;
@@ -2917,11 +2917,11 @@ class WebGlContextBase {
 
   getVertexAttribOffset(index: number, pname: number): number {
     const name = toInt(pname);
-    const query = bridge().webglGetVertexAttribOffset;
-    if (query) {
+    const handle = bridge();
+    if (typeof handle.webglGetVertexAttribOffset === "function") {
       this.#flushSized();
       try {
-        return query(this.#id, toInt(index) >>> 0, name >>> 0) | 0;
+        return handle.webglGetVertexAttribOffset(this.#id, toInt(index) >>> 0, name >>> 0) | 0;
       } catch {}
     }
     if (name !== C1.VERTEX_ATTRIB_ARRAY_POINTER) return 0;
