@@ -739,6 +739,7 @@ pub(super) fn cube_mipmapped_sampling_still_selects_levels() {
             depth: 1,
             format: TexFormat::Rgba8,
             data: TexelData::U8([255u8, 0, 0, 255].repeat(64)),
+            y_flipped: false,
         });
         levels.push(MipLevel {
             width: 4,
@@ -746,6 +747,7 @@ pub(super) fn cube_mipmapped_sampling_still_selects_levels() {
             depth: 1,
             format: TexFormat::Rgba8,
             data: TexelData::U8([0u8, 255, 0, 255].repeat(16)),
+            y_flipped: false,
         });
     }
     let state = SamplerState {
@@ -1298,6 +1300,7 @@ pub(super) fn flipped_rgba16f_copy_decodes_every_half_pattern() {
         depth: 1,
         format: TexFormat::Rgba16F,
         data: TexelData::F16(half),
+        y_flipped: false,
     });
     let mut out = vec![0.0f32; (w * h * 4) as usize];
     assert!(tex.copy_level_rgba32f_flipped(0, 0, &mut out));

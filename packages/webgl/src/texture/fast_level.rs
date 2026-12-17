@@ -651,6 +651,26 @@ pub(super) fn sample_f32_level_4quads(
     if !plain_float_rule(rs) || !plain_float_rule(rt) {
         return false;
     }
+    let v_flipped;
+    let v = if level.y_flipped() {
+        v_flipped = Lane16::splat_f32(1.0).sub(*v);
+        &v_flipped
+    } else {
+        v
+    };
+    #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+    if filter == FilterMode::Linear {
+        if let (Some((xr, xb)), Some((yr, yb))) = (
+            plain_axis_wrap(axis_wrap(w, state.wrap_s)),
+            plain_axis_wrap(axis_wrap(h, state.wrap_t)),
+        ) {
+            if sample_f32_linear_plain_4quads(
+                pixels, w as usize, h as usize, xb, yb, xr, yr, u, v, qm, out,
+            ) {
+                return true;
+            }
+        }
+    }
     let idx = usize::from(filter == FilterMode::Linear);
     F32_QUADS[idx](pixels, w as usize, rs, rt, u, v, qm, out)
 }
@@ -860,6 +880,13 @@ pub(super) fn sample_depth_level_4quads(
         return false;
     }
     let depth = &data[..count];
+    let v_flipped;
+    let v = if level.y_flipped() {
+        v_flipped = Lane16::splat_f32(1.0).sub(*v);
+        &v_flipped
+    } else {
+        v
+    };
     let idx = usize::from(filter == FilterMode::Linear);
     if state.wrap_s == WrapMode::ClampToEdge && state.wrap_t == WrapMode::ClampToEdge {
         DEPTH_CLAMP_QUADS[idx](

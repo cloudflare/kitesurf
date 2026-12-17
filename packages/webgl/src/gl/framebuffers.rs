@@ -1854,6 +1854,7 @@ impl GlContext {
     /// Uploads the selected dirty bits of one FBO into their attached textures/renderbuffers.
     pub(super) fn sync_fbo_mask(&mut self, id: u32, mask: u8) {
         let mut written = [None; MAX_MRT_OUTPUTS + 2];
+        let y_flip_store = self.quality.vrs_2x2;
         let clean = {
             let Some(fbo) = self.framebuffers.get_mut(&id) else {
                 self.forget_dirty_fbo(id);
@@ -1893,6 +1894,7 @@ impl GlContext {
                     plane,
                     width,
                     height,
+                    y_flip_store,
                     &mut self.textures,
                     &mut self.renderbuffers,
                     &mut self.memory_bytes,
@@ -1910,6 +1912,7 @@ impl GlContext {
                         depth_buf,
                         width,
                         height,
+                        y_flip_store,
                         &mut self.textures,
                         &mut self.renderbuffers,
                         &mut self.memory_bytes,
@@ -1960,6 +1963,7 @@ impl GlContext {
         plane: &ColorPlane,
         width: u32,
         height: u32,
+        y_flip_store: bool,
         textures: &mut IdMap<Texture>,
         renderbuffers: &mut IdMap<RenderbufferObject>,
         memory_bytes: &mut usize,
@@ -2027,6 +2031,20 @@ impl GlContext {
                 let format = texture.level_format(face, level);
                 let is_f16 = format == Some(TexFormat::Rgba16F);
                 let texels = (width as usize).saturating_mul(height as usize);
+                if y_flip_store && !layered {
+                    if let Some(fmt) =
+                        format.filter(|f| *f == TexFormat::Rgba16F || *f == TexFormat::Rgba32F)
+                    {
+                        let reuse = texture.level_bytes(face, level) == texels.saturating_mul(16);
+                        let old_bytes = if reuse { 0 } else { texture.byte_size() };
+                        texture.upload_rgba32f_topdown(face, level, width, height, fmt, buf);
+                        if !reuse {
+                            let new_bytes = texture.byte_size();
+                            replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+                        }
+                        return;
+                    }
+                }
                 let reuse = !layered
                     && if is_f16 {
                         texture.level_bytes(face, level) == texels.saturating_mul(8)
@@ -2077,6 +2095,7 @@ impl GlContext {
         depth_buf: &[f32],
         width: u32,
         height: u32,
+        y_flip_store: bool,
         textures: &mut IdMap<Texture>,
         renderbuffers: &mut IdMap<RenderbufferObject>,
         memory_bytes: &mut usize,
@@ -2104,6 +2123,8 @@ impl GlContext {
                 let old_bytes = texture.byte_size();
                 if layered {
                     texture.upload_layer_depth_f32_flipped(level, layer, width, height, depth_buf);
+                } else if y_flip_store {
+                    texture.upload_depth_f32_topdown(face, level, width, height, depth_buf);
                 } else {
                     texture.upload_depth_f32_flipped(face, level, width, height, depth_buf);
                 }
@@ -2999,6 +3020,230 @@ impl GlContext {
                 program.uniform_gen = program.uniform_gen.wrapping_add(1);
             }
             program.ubo_sync_generation = generation;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::prelude::*;
+    use crate::texture::TexelData;
+
+    fn context_quality(quality: GlQuality) -> GlContext {
+        let mut ctx = GlContext::new(ContextConfig {
+            width: 4,
+            height: 4,
+            api: GlApi::WebGl2,
+            depth: true,
+            stencil: false,
+            alpha: true,
+            premultiplied_alpha: false,
+            preserve_drawing_buffer: false,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+        })
+        .expect("context");
+        ctx.set_quality(quality);
+        ctx
+    }
+
+    fn float_texture(ctx: &mut GlContext, internal: u32) -> u32 {
+        let tex = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, tex);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            internal,
+            4,
+            4,
+            constants::RGBA,
+            constants::HALF_FLOAT,
+            None,
+        );
+        tex
+    }
+
+    /// Top-down 4x4 RGBA32F plane whose red channel names its row and column.
+    fn plane_4x4() -> Vec<f32> {
+        let mut plane = vec![0.0f32; 4 * 4 * 4];
+        for row in 0..4 {
+            for col in 0..4 {
+                let at = (row * 4 + col) * 4;
+                plane[at] = (row * 10 + col) as f32;
+                plane[at + 1] = 1.0;
+                plane[at + 2] = 2.0;
+                plane[at + 3] = 3.0;
+            }
+        }
+        plane
+    }
+
+    #[test]
+    fn balanced_fbo_sync_stores_rgba32f_plane_as_flipped_f32_without_f16() {
+        let mut ctx = context_quality(GlQuality::balanced());
+        let tex = float_texture(&mut ctx, constants::RGBA16F);
+        let plane = plane_4x4();
+        let attachment = Attachment::Texture {
+            id: tex,
+            level: 0,
+            face: 0,
+            layer: 0,
+        };
+        GlContext::sync_color_plane_to_attachment(
+            attachment,
+            &ColorPlane::Rgba32F(plane.clone()),
+            4,
+            4,
+            true,
+            &mut ctx.textures,
+            &mut ctx.renderbuffers,
+            &mut ctx.memory_bytes,
+        );
+        let texture = ctx.textures.get(&tex).expect("texture");
+        let level = texture.test_level(0, 0).expect("level 0");
+        assert_eq!(level.format, TexFormat::Rgba16F);
+        assert!(level.y_flipped(), "balanced sync stores top-down rows");
+        match &level.data {
+            TexelData::F32(data) => assert_eq!(data.as_slice(), plane.as_slice()),
+            other => panic!("balanced sync stored {other:?}, expected F32"),
+        }
+        assert_eq!(texture.level_bytes(0, 0), 4 * 4 * 16);
+        // Hydration from the flipped level is one flat copy of the same top-down plane.
+        let mut hydrated = vec![0.0f32; 4 * 4 * 4];
+        assert!(texture.copy_level_rgba32f_flipped(0, 0, &mut hydrated));
+        assert_eq!(hydrated, plane);
+        // GL-orientation copies and mutators see reversed rows until normalized.
+        let mut gl_order = vec![0.0f32; 4 * 4 * 4];
+        assert!(texture.copy_level_rgba32f(0, 0, &mut gl_order));
+        let mut expected_gl = Vec::with_capacity(plane.len());
+        for row in (0..4).rev() {
+            expected_gl.extend_from_slice(&plane[row * 16..(row + 1) * 16]);
+        }
+        assert_eq!(gl_order, expected_gl);
+    }
+
+    #[test]
+    fn exact_fbo_sync_still_stores_rgba16f_as_f16_in_gl_orientation() {
+        let mut ctx = context_quality(GlQuality::exact());
+        let tex = float_texture(&mut ctx, constants::RGBA16F);
+        let plane = plane_4x4();
+        let attachment = Attachment::Texture {
+            id: tex,
+            level: 0,
+            face: 0,
+            layer: 0,
+        };
+        GlContext::sync_color_plane_to_attachment(
+            attachment,
+            &ColorPlane::Rgba32F(plane.clone()),
+            4,
+            4,
+            false,
+            &mut ctx.textures,
+            &mut ctx.renderbuffers,
+            &mut ctx.memory_bytes,
+        );
+        let texture = ctx.textures.get(&tex).expect("texture");
+        let level = texture.test_level(0, 0).expect("level 0");
+        assert_eq!(level.format, TexFormat::Rgba16F);
+        assert!(!level.y_flipped(), "exact sync keeps GL row order");
+        assert!(
+            matches!(&level.data, TexelData::F16(data) if data.len() == 4 * 4 * 4),
+            "exact sync must keep F16 storage"
+        );
+        assert_eq!(texture.level_bytes(0, 0), 4 * 4 * 8);
+    }
+
+    #[test]
+    fn balanced_ensure_gl_orientation_restores_gl_rows_before_mutators() {
+        let mut ctx = context_quality(GlQuality::balanced());
+        let tex = float_texture(&mut ctx, constants::RGBA16F);
+        let plane = plane_4x4();
+        let attachment = Attachment::Texture {
+            id: tex,
+            level: 0,
+            face: 0,
+            layer: 0,
+        };
+        GlContext::sync_color_plane_to_attachment(
+            attachment,
+            &ColorPlane::Rgba32F(plane.clone()),
+            4,
+            4,
+            true,
+            &mut ctx.textures,
+            &mut ctx.renderbuffers,
+            &mut ctx.memory_bytes,
+        );
+        let mut expected_gl = Vec::with_capacity(plane.len());
+        for row in (0..4).rev() {
+            expected_gl.extend_from_slice(&plane[row * 16..(row + 1) * 16]);
+        }
+        // generateMipmaps normalizes level 0 before reading its texels.
+        ctx.textures
+            .get_mut(&tex)
+            .expect("texture")
+            .generate_mipmaps();
+        let texture = ctx.textures.get(&tex).expect("texture");
+        assert!(texture.test_level(0, 0).is_some_and(|l| !l.y_flipped()));
+        let mut gl_order = vec![0.0f32; 4 * 4 * 4];
+        assert!(texture.copy_level_rgba32f(0, 0, &mut gl_order));
+        assert_eq!(gl_order, expected_gl);
+        assert!(texture.test_level(0, 1).is_some());
+    }
+
+    #[test]
+    fn tex_sub_image_2d_reuses_rgba8_storage_pointer_across_uploads() {
+        let mut ctx = context_quality(GlQuality::exact());
+        let tex = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, tex);
+        let first: Vec<u8> = (0..4 * 4 * 4).map(|i| i as u8).collect();
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            constants::RGBA8,
+            4,
+            4,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            Some(&first),
+        );
+        let ptr = match &ctx
+            .textures
+            .get(&tex)
+            .expect("tex")
+            .test_level(0, 0)
+            .expect("l0")
+            .data
+        {
+            TexelData::U8(data) => data.as_ptr() as usize,
+            other => panic!("expected U8 storage, got {other:?}"),
+        };
+        for value in [7u8, 99u8, 250u8] {
+            let frame = vec![value; 4 * 4 * 4];
+            ctx.tex_sub_image_2d(
+                constants::TEXTURE_2D,
+                0,
+                0,
+                0,
+                4,
+                4,
+                constants::RGBA,
+                constants::UNSIGNED_BYTE,
+                &frame,
+            );
+            let level = ctx
+                .textures
+                .get(&tex)
+                .expect("tex")
+                .test_level(0, 0)
+                .expect("l0");
+            match &level.data {
+                TexelData::U8(data) => {
+                    assert_eq!(data.as_ptr() as usize, ptr, "storage was reallocated");
+                    assert!(data.iter().all(|&b| b == value));
+                }
+                other => panic!("expected U8 storage, got {other:?}"),
+            }
         }
     }
 }

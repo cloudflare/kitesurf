@@ -599,7 +599,7 @@ impl GlContext {
                 return;
             };
             if replace_storage {
-                tex.set_from_rgba8(width_u, height_u, data[..needed].to_vec());
+                tex.upload_2d_rgba8_reuse(width_u, height_u, TexFormat::Rgba8, &data[..needed]);
                 Ok(())
             } else if level_replaceable && unpack.flip_y {
                 tex.upload_2d_flipped(face, level_index, width_u, height_u, &data[..needed]);

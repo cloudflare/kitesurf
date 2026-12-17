@@ -886,6 +886,7 @@ mod plain_tests {
             depth: 1,
             format: TexFormat::Rgba16F,
             data: TexelData::F16(data),
+            y_flipped: false,
         }
     }
 

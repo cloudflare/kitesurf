@@ -312,6 +312,7 @@ pub(super) fn sample_f16_plain_handles_subnormals_without_bailing() {
         depth: 1,
         format: TexFormat::Rgba16F,
         data: TexelData::F16(vec![0; 4]),
+        y_flipped: false,
     };
     for p in (1..0x0400u16).chain(0x8001..=0x83ff) {
         {
@@ -970,6 +971,7 @@ pub(super) fn sample_f16_zero_fraction_matches_scalar_for_every_half_pattern() {
         depth: 1,
         format: TexFormat::Rgba16F,
         data: TexelData::F16(vec![0; 16]),
+        y_flipped: false,
     };
     let mut out = [Lane16::zero(); 4];
     let check = |level: &MipLevel, out: &mut [Lane16; 4]| {
@@ -1173,6 +1175,7 @@ pub(super) fn packed_and_reference(
         depth: 1,
         format: reference_format,
         data: decoded.clone(),
+        y_flipped: false,
     };
     let packed = pack_decoded(decoded, format, width, height, 1);
     assert!(
@@ -1186,6 +1189,7 @@ pub(super) fn packed_and_reference(
             depth: 1,
             format,
             data: packed,
+            y_flipped: false,
         },
         reference,
     )
@@ -2561,4 +2565,104 @@ pub(super) fn row_hoisted_pot_batches_match_generic_bit_exact() {
         alpha_mask,
         &mut out_pk,
     ));
+}
+
+/// 16-lane `texelFetch` on a `y_flipped` F32 level matches GL orientation bit for bit.
+#[test]
+pub(super) fn texel_fetch_2d_16_flipped_f32_matches_gl_orientation() {
+    let (w, h) = (3u32, 2u32);
+    let mut gl_floats = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            gl_floats.extend_from_slice(&[
+                f32::from_bits(0x3f00_0000 + i * 4),
+                f32::from_bits(0x8000_0000 | i),
+                f32::from_bits(0x7fc0_0000 | i),
+                i as f32 + 0.25,
+            ]);
+        }
+    }
+    let mut gl_tex = Texture::new(TextureTarget::Tex2D);
+    gl_tex.faces[0].push(MipLevel {
+        width: w,
+        height: h,
+        depth: 1,
+        format: TexFormat::Rgba32F,
+        data: TexelData::F32(gl_floats.clone()),
+        y_flipped: false,
+    });
+    let row = (w * 4) as usize;
+    let mut flipped_floats = Vec::with_capacity(gl_floats.len());
+    for r in (0..h as usize).rev() {
+        flipped_floats.extend_from_slice(&gl_floats[r * row..(r + 1) * row]);
+    }
+    let mut flipped_level = gl_tex.faces[0][0].clone();
+    flipped_level.data = TexelData::F32(flipped_floats);
+    flipped_level.set_y_flipped(true);
+    assert!(flipped_level.y_flipped());
+    let mut flipped_tex = Texture::new(TextureTarget::Tex2D);
+    flipped_tex.faces[0].push(flipped_level);
+
+    let xs = [
+        [-1.0f32, 0.0, 2.0, 3.0],
+        [1.0, 2.0, 0.0, 1.0],
+        [0.0, 2.0, 1.0, 3.0],
+        [1.0, 0.0, 2.0, 1.0],
+    ];
+    let ys = [
+        [0.0f32, 1.0, 0.0, 1.0],
+        [1.0, 0.0, 2.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [2.0, 0.0, 1.0, 1.0],
+    ];
+    let (x, y) = (lanes16(&xs), lanes16(&ys));
+    let zero = Lane16::zero();
+    let active = Lane16::all_ones();
+    let mut gl_bound = BoundSamplers::new();
+    assert!(gl_bound.bind(0, &gl_tex, SamplerState::default()));
+    let mut flipped_bound = BoundSamplers::new();
+    assert!(flipped_bound.bind(0, &flipped_tex, SamplerState::default()));
+    let mut gl_out = [Lane16::zero(); 4];
+    let mut flipped_out = [Lane16::zero(); 4];
+    gl_bound.texel_fetch_2d_16(0, &x, &y, &zero, &active, &mut gl_out);
+    flipped_bound.texel_fetch_2d_16(0, &x, &y, &zero, &active, &mut flipped_out);
+    for q in 0..4 {
+        for l in 0..4 {
+            let (ix, iy) = (xs[q][l], ys[q][l]);
+            let want = if (0.0..w as f32).contains(&ix) && (0.0..h as f32).contains(&iy) {
+                let i = (iy as usize * w as usize + ix as usize) * 4;
+                [
+                    gl_floats[i],
+                    gl_floats[i + 1],
+                    gl_floats[i + 2],
+                    gl_floats[i + 3],
+                ]
+            } else {
+                [0.0; 4]
+            };
+            for c in 0..4 {
+                let got = flipped_out[c].0[q].to_f32s()[l];
+                assert_eq!(
+                    got.to_bits(),
+                    gl_out[c].0[q].to_f32s()[l].to_bits(),
+                    "flipped vs gl q{q} l{l} c{c} ({ix}, {iy})"
+                );
+                assert_eq!(
+                    got.to_bits(),
+                    want[c].to_bits(),
+                    "gl orientation q{q} l{l} c{c} ({ix}, {iy})"
+                );
+            }
+        }
+    }
+    // Negative control: stored row 0 is GL row 1, so a non-flipped fetch would differ.
+    assert_eq!(
+        flipped_out[0].0[2].to_f32s()[0].to_bits(),
+        gl_floats[0].to_bits()
+    );
+    assert_ne!(
+        flipped_out[0].0[2].to_f32s()[0].to_bits(),
+        gl_floats[row].to_bits()
+    );
 }

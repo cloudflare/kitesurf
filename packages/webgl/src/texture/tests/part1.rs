@@ -82,6 +82,7 @@ pub(super) fn two_level_texture() -> Texture {
         depth: 1,
         format: TexFormat::Rgba8,
         data: TexelData::U8([0, 255, 0, 255].repeat(16)),
+        y_flipped: false,
     });
     tex
 }
@@ -174,6 +175,7 @@ pub(super) fn coarse_cube_lod_matches_a_2x2_quad_and_the_unbiased_control_is_one
             depth: 1,
             format: TexFormat::Rgba8,
             data: TexelData::U8([0, 255, 0, 255].repeat(16)),
+            y_flipped: false,
         });
     }
     let state = SamplerState {
@@ -467,6 +469,7 @@ pub(super) fn trilinear_batch_matches_independently_uploaded_mip_levels() {
             depth: 1,
             format: TexFormat::Rgba8,
             data: TexelData::U8((0..24).map(|i| i * 10).collect()),
+            y_flipped: false,
         },
         MipLevel {
             width: 4,
@@ -474,6 +477,7 @@ pub(super) fn trilinear_batch_matches_independently_uploaded_mip_levels() {
             depth: 1,
             format: TexFormat::Rgba32F,
             data: TexelData::F32(vec![0.25; 64]),
+            y_flipped: false,
         },
         MipLevel {
             width: 4,
@@ -481,6 +485,7 @@ pub(super) fn trilinear_batch_matches_independently_uploaded_mip_levels() {
             depth: 1,
             format: TexFormat::Rgba8,
             data: TexelData::U8(vec![128; 12]),
+            y_flipped: false,
         },
         MipLevel {
             width: 0,
@@ -488,6 +493,7 @@ pub(super) fn trilinear_batch_matches_independently_uploaded_mip_levels() {
             depth: 1,
             format: TexFormat::Rgba8,
             data: TexelData::U8(vec![]),
+            y_flipped: false,
         },
     ] {
         let mut tex = gradient(8, 8);
@@ -1864,6 +1870,7 @@ pub(super) fn paired_levels(width: u32, height: u32) -> (MipLevel, MipLevel) {
             depth: 1,
             format: TexFormat::Rgba8,
             data: TexelData::U8(bytes),
+            y_flipped: false,
         },
         MipLevel {
             width,
@@ -1871,6 +1878,7 @@ pub(super) fn paired_levels(width: u32, height: u32) -> (MipLevel, MipLevel) {
             depth: 1,
             format: TexFormat::Rgba32F,
             data: TexelData::F32(floats),
+            y_flipped: false,
         },
     )
 }
@@ -2332,6 +2340,7 @@ pub(super) fn push_float_level(tex: &mut Texture, width: u32, height: u32) {
         depth: 1,
         format: TexFormat::Rgba32F,
         data: TexelData::F32(floats),
+        y_flipped: false,
     });
 }
 
@@ -2355,6 +2364,7 @@ pub(super) fn push_f16_level(tex: &mut Texture, width: u32, height: u32) {
         depth: 1,
         format: TexFormat::Rgba16F,
         data: TexelData::F16(halves),
+        y_flipped: false,
     });
 }
 

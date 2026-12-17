@@ -45,6 +45,11 @@ pub(super) fn sample_shadow_lane(
         return 0.0;
     }
     let ref_bits = clamp_ref_bits(ref_bits);
+    let v_bits = if level.y_flipped() {
+        (1.0f32 - f32::from_bits(v_bits)).to_bits()
+    } else {
+        v_bits
+    };
     let func = if state.compare_mode == 0x884E {
         state.compare_func
     } else {
@@ -825,10 +830,21 @@ pub(super) fn sample_2d_shadow_16_impl(
 ) -> Lane16 {
     let clamp = state.wrap_s == WrapMode::ClampToEdge && state.wrap_t == WrapMode::ClampToEdge;
     let idx = usize::from(!clamp);
-    if let Some(result) = SHADOW_FAST[idx](tex, state, u, v, ref_z, active) {
+    let flipped = tex
+        .level_window(0, state)
+        .and_then(|(window, _)| window.first())
+        .is_some_and(MipLevel::y_flipped);
+    let v_flipped;
+    let v_fast = if flipped {
+        v_flipped = Lane16::splat_f32(1.0).sub(*v);
+        &v_flipped
+    } else {
+        v
+    };
+    if let Some(result) = SHADOW_FAST[idx](tex, state, u, v_fast, ref_z, active) {
         return result;
     }
-    if let Some(result) = SHADOW_FAST[idx ^ 1](tex, state, u, v, ref_z, active) {
+    if let Some(result) = SHADOW_FAST[idx ^ 1](tex, state, u, v_fast, ref_z, active) {
         return result;
     }
     sample_2d_shadow_16_scalar(tex, state, u, v, ref_z, active)

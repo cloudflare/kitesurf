@@ -186,7 +186,7 @@ impl TextureSampler for BoundSamplers<'_> {
                 // `RGBA32F` storage is 16 B per texel: the same batched fetch with no
                 // normalization, which is what the float levels need.
                 if let TexelData::F32(data) = &level.data {
-                    if !level.is_srgb() {
+                    if !level.is_srgb() && !level.y_flipped() {
                         let w = level.width as usize;
                         let h = level.height as usize;
                         let count = w.saturating_mul(h);

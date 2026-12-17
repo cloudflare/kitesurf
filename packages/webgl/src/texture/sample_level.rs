@@ -4,6 +4,36 @@
 
 use super::*;
 
+/// Flips `v` to compensate for a top-down (`y_flipped`) level; identity for GL-ordered levels.
+#[inline(always)]
+pub(super) fn flip_v_scalar(level: &MipLevel, v: f32) -> f32 {
+    if level.y_flipped() {
+        1.0 - v
+    } else {
+        v
+    }
+}
+
+/// Flips `v` lanes to compensate for a top-down (`y_flipped`) level.
+#[inline(always)]
+pub(super) fn flip_v_lanes(level: &MipLevel, v: Lane4) -> Lane4 {
+    if level.y_flipped() {
+        Lane4::splat_f32(1.0).sub(v)
+    } else {
+        v
+    }
+}
+
+/// Flips four `v` lanes to compensate for a top-down (`y_flipped`) level.
+#[inline(always)]
+pub(super) fn flip_v_us(level: &MipLevel, vs: [f32; 4]) -> [f32; 4] {
+    if level.y_flipped() {
+        [1.0 - vs[0], 1.0 - vs[1], 1.0 - vs[2], 1.0 - vs[3]]
+    } else {
+        vs
+    }
+}
+
 /// Samples one lane of a mixed-filter quad into `out[channel][lane]`, so the caller keeps
 /// no lane vectors live across the four scalar samples.
 #[inline(never)]
@@ -26,7 +56,7 @@ pub(super) fn sample_level_lane_into(
     let c = sample_level(
         level,
         us[lane],
-        vs[lane],
+        flip_v_scalar(level, vs[lane]),
         filter,
         state.wrap_s,
         state.wrap_t,
@@ -917,7 +947,14 @@ pub(super) fn sample_cube_cross_base_lane(
         .level_window(face, state)
         .and_then(|(window, _)| window.first())
     {
-        Some(level) => sample_level(level, s, t, filter, state.wrap_s, state.wrap_t),
+        Some(level) => sample_level(
+            level,
+            s,
+            flip_v_scalar(level, t),
+            filter,
+            state.wrap_s,
+            state.wrap_t,
+        ),
         None => [0.0, 0.0, 0.0, 1.0],
     };
     let lane = lane & 3;
@@ -1039,6 +1076,7 @@ pub(super) fn sample_level_quad(
         return sample_level_float_quad(level, us, vs, filter, wrap_s, wrap_t);
     }
     if let TexelData::U8(bytes) = &level.data {
+        let vs = flip_v_us(level, vs);
         return sample_level_u8_quad(
             bytes,
             level.width,
@@ -1054,7 +1092,7 @@ pub(super) fn sample_level_quad(
     // agree bit for bit; only sRGB and f32 storage keep the per-texel decode.
     if let Some(packed) = packed_level(level, wrap_s, wrap_t) {
         let u = Lane4::from_f32s(us[0], us[1], us[2], us[3]);
-        let v = Lane4::from_f32s(vs[0], vs[1], vs[2], vs[3]);
+        let v = flip_v_lanes(level, Lane4::from_f32s(vs[0], vs[1], vs[2], vs[3]));
         return packed.color(filter, u, v);
     }
     sample_level_float_quad(level, us, vs, filter, wrap_s, wrap_t)
@@ -1081,6 +1119,7 @@ pub(super) fn sample_level_lanes(
         return sample_level_float_quad(level, us, vs, filter, wrap_s, wrap_t);
     }
     if let TexelData::U8(bytes) = &level.data {
+        let vs = flip_v_us(level, vs);
         return sample_level_u8_quad(
             bytes,
             level.width,
@@ -1092,7 +1131,8 @@ pub(super) fn sample_level_lanes(
             wrap_t,
         );
     }
-    if let Some(color) = packed_level_color_usvs(level, &us, &vs, filter, wrap_s, wrap_t) {
+    let vs_packed = flip_v_us(level, vs);
+    if let Some(color) = packed_level_color_usvs(level, &us, &vs_packed, filter, wrap_s, wrap_t) {
         return color;
     }
     sample_level_float_quad(level, us, vs, filter, wrap_s, wrap_t)
@@ -1122,6 +1162,7 @@ pub(super) fn sample_level_lanes_into(
         return;
     }
     if let TexelData::U8(bytes) = &level.data {
+        let vs = flip_v_us(level, vs);
         sample_level_u8_quad_into(
             bytes,
             level.width,
@@ -1136,7 +1177,8 @@ pub(super) fn sample_level_lanes_into(
         );
         return;
     }
-    if packed_level_color_into_usvs(level, &us, &vs, filter, wrap_s, wrap_t, out, q) {
+    let vs_packed = flip_v_us(level, vs);
+    if packed_level_color_into_usvs(level, &us, &vs_packed, filter, wrap_s, wrap_t, out, q) {
         return;
     }
     sample_level_float_quad_into(level, &us, &vs, filter, wrap_s, wrap_t, out, q);
@@ -1180,7 +1222,14 @@ pub(super) fn sample_level_float_lane_scalar_into(
     lane: usize,
 ) {
     let lane = lane & 3;
-    let c = sample_level(level, us[lane], vs[lane], filter, wrap_s, wrap_t);
+    let c = sample_level(
+        level,
+        us[lane],
+        flip_v_scalar(level, vs[lane]),
+        filter,
+        wrap_s,
+        wrap_t,
+    );
     out[0][lane] = c[0];
     out[1][lane] = c[1];
     out[2][lane] = c[2];
@@ -1203,7 +1252,14 @@ pub(super) fn sample_level_float_lane_into(
     lane: usize,
 ) {
     let lane = lane & 3;
-    let c = sample_level(level, us[lane], vs[lane], filter, wrap_s, wrap_t);
+    let c = sample_level(
+        level,
+        us[lane],
+        flip_v_scalar(level, vs[lane]),
+        filter,
+        wrap_s,
+        wrap_t,
+    );
     write_lane_into(out, q, lane, c);
 }
 

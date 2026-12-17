@@ -1040,25 +1040,27 @@ pub(super) fn texel_fetch_2d_16_other(
 ) {
     if zero_lod {
         if let Some(level) = levels.and_then(|l| l.first()) {
-            if let TexelData::U8(bytes) = &level.data {
-                let w = level.width as usize;
-                let h = level.height as usize;
-                let count = w.saturating_mul(h);
-                if count != 0 {
-                    if let Some(pixels) = bytes.as_chunks::<4>().0.get(..count) {
-                        let srgb = level.is_srgb();
-                        for q in 0..4 {
-                            if qm & (1 << q) == 0 {
-                                continue;
+            if !level.y_flipped() {
+                if let TexelData::U8(bytes) = &level.data {
+                    let w = level.width as usize;
+                    let h = level.height as usize;
+                    let count = w.saturating_mul(h);
+                    if count != 0 {
+                        if let Some(pixels) = bytes.as_chunks::<4>().0.get(..count) {
+                            let srgb = level.is_srgb();
+                            for q in 0..4 {
+                                if qm & (1 << q) == 0 {
+                                    continue;
+                                }
+                                let color = if srgb {
+                                    texel_fetch_srgb_u8_quad(pixels, w, h, x.0[q], y.0[q])
+                                } else {
+                                    texel_fetch_u8_quad(pixels, w, h, x.0[q], y.0[q])
+                                };
+                                write_quad_into(out, q, color);
                             }
-                            let color = if srgb {
-                                texel_fetch_srgb_u8_quad(pixels, w, h, x.0[q], y.0[q])
-                            } else {
-                                texel_fetch_u8_quad(pixels, w, h, x.0[q], y.0[q])
-                            };
-                            write_quad_into(out, q, color);
+                            return;
                         }
-                        return;
                     }
                 }
             }
@@ -1087,7 +1089,7 @@ pub(super) fn texel_fetch_2d_16_fallback(
     if let Some(levels) = levels {
         if levels
             .iter()
-            .all(|l| matches!(l.data, TexelData::U8(_)) && !l.is_srgb())
+            .all(|l| matches!(l.data, TexelData::U8(_)) && !l.is_srgb() && !l.y_flipped())
             && texel_fetch_2d_16_varying(levels, x, y, lod, qm, out)
         {
             return;

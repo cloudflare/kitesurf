@@ -496,6 +496,19 @@ impl TexelData {
     }
 }
 
+/// Reverses the order of `row`-element rows across the `rows` entries of `data`.
+fn swap_rows<T: Copy>(data: &mut [T], row: usize, rows: usize) {
+    if row == 0 || rows <= 1 {
+        return;
+    }
+    let rows = rows.min(data.len() / row);
+    for r in 0..rows / 2 {
+        let other = rows - 1 - r;
+        let (lo, hi) = data.split_at_mut(other * row);
+        lo[r * row..(r + 1) * row].swap_with_slice(&mut hi[..row]);
+    }
+}
+
 /// One allocated mip level of one face.
 #[derive(Clone, Debug)]
 pub struct MipLevel {
@@ -506,18 +519,85 @@ pub struct MipLevel {
     /// Internal format this level was uploaded with, which selects sRGB and integer decoding.
     pub format: TexFormat,
     pub data: TexelData,
+    /// True when rows are stored top-down (`RenderTarget` plane order, row 0 = top) instead of
+    /// GL bottom-up. Only `balanced` FBO sync sets this on 2D attachments; samplers flip `v`
+    /// and mutators call `ensure_gl_orientation` before GL-ordered writes.
+    pub(crate) y_flipped: bool,
 }
 
 impl MipLevel {
+    /// Allocates a level in GL orientation (`y_flipped == false`).
+    pub(crate) fn new(
+        width: u32,
+        height: u32,
+        depth: u32,
+        format: TexFormat,
+        data: TexelData,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            depth,
+            format,
+            data,
+            y_flipped: false,
+        }
+    }
+
     /// An allocated slot with no texels: a lower level no `texImage2D` call ever defined.
     fn empty() -> Self {
-        Self {
-            width: 0,
-            height: 0,
-            depth: 1,
-            format: TexFormat::Rgba8,
-            data: TexelData::U8(Vec::new()),
+        Self::new(0, 0, 1, TexFormat::Rgba8, TexelData::U8(Vec::new()))
+    }
+
+    /// True when rows are stored top-down (row 0 = top).
+    #[inline(always)]
+    pub(crate) fn y_flipped(&self) -> bool {
+        self.y_flipped
+    }
+
+    /// Sets the row-orientation flag.
+    #[inline(always)]
+    pub(crate) fn set_y_flipped(&mut self, flipped: bool) {
+        self.y_flipped = flipped;
+    }
+
+    /// Maps a GL-oriented linear texel index onto this level's stored row order.
+    #[inline(always)]
+    pub(crate) fn gl_index(&self, index: usize) -> usize {
+        if !self.y_flipped() {
+            return index;
         }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 {
+            return index;
+        }
+        let row = index / w;
+        if row >= h {
+            return index;
+        }
+        (h - 1 - row) * w + (index - row * w)
+    }
+
+    /// Swaps the stored rows into GL bottom-up order and clears `y_flipped`. Partial writes,
+    /// mipmap generation and non-flip-aware reads call this before touching the texels.
+    pub(crate) fn ensure_gl_orientation(&mut self) {
+        if !self.y_flipped() {
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        match &mut self.data {
+            TexelData::U8(d) => swap_rows(d, w * 4, h),
+            TexelData::F32(d) => swap_rows(d, w * 4, h),
+            TexelData::F16(d) => swap_rows(d, w * 4, h),
+            TexelData::Depth(d) => swap_rows(d, w, h),
+            TexelData::R8(d) => swap_rows(d, w, h),
+            TexelData::Rg8(d) => swap_rows(d, w * 2, h),
+            TexelData::Rgb8(d) => swap_rows(d, w * 3, h),
+            TexelData::Rgb565(d) => swap_rows(d, w, h),
+        }
+        self.set_y_flipped(false);
     }
 
     /// True when sampling this level must decode its RGB bytes through the sRGB LUT.
@@ -637,6 +717,7 @@ mod sample_3d;
 mod sample_array;
 mod sample_batch;
 mod sample_f16;
+mod sample_f32_vrs;
 mod resize;
 mod sample_level;
 mod sample_packed;
@@ -664,6 +745,8 @@ use sample_3d::*;
 use sample_array::*;
 use sample_batch::*;
 use sample_f16::*;
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+use sample_f32_vrs::*;
 use resize::*;
 use sample_level::*;
 use sample_packed::*;

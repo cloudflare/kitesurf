@@ -673,6 +673,7 @@ mod tests {
             depth: 1,
             format,
             data: TexelData::U8(bytes),
+            y_flipped: false,
         }
     }
 
@@ -755,6 +756,7 @@ mod tests {
             depth: 1,
             format: TexFormat::Rgba32F,
             data: TexelData::F32((0..64).map(|i| ((i % 17) as f32) / 16.0).collect()),
+            y_flipped: false,
         };
         let got = downsample(&f32_src, 2, 2, TexFormat::Rgba32F);
         let want = scalar_downsample(&f32_src, 2, 2, TexFormat::Rgba32F);
@@ -766,6 +768,7 @@ mod tests {
             depth: 1,
             format: TexFormat::Rgba16F,
             data: TexelData::F16((0..64).map(|i| (i * 257) as u16).collect()),
+            y_flipped: false,
         };
         let got = downsample(&f16_src, 2, 2, TexFormat::Rgba16F);
         let want = scalar_downsample(&f16_src, 2, 2, TexFormat::Rgba16F);
