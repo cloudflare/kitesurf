@@ -471,6 +471,24 @@ impl Texture {
         Ok(())
     }
 
+    /// Installs a prebuilt compact `f32` level, sharing `store_float_level`'s slot rules.
+    fn install_f32_level(&mut self, face: usize, level: usize, uploaded: MipLevel) {
+        if face >= self.expected_faces() || level >= MAX_MIP_LEVELS {
+            return;
+        }
+        self.is_float = true;
+        self.ensure_faces();
+        let Some(levels) = self.faces.get_mut(face) else {
+            return;
+        };
+        ensure_levels(levels, level);
+        if level < levels.len() {
+            levels[level] = uploaded;
+        } else {
+            levels.push(uploaded);
+        }
+    }
+
     /// Validates and installs one F32 level, sharing `upload_2d`'s slot rules.
     pub(super) fn store_float_level(
         &mut self,
@@ -817,22 +835,56 @@ impl Texture {
             return;
         }
         let mut reused = false;
+        let mut preserved_format = None;
         if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
-            if l.width == width
-                && l.height == height
-                && l.depth.max(1) == 1
-                && l.format == TexFormat::Rgba32F
-            {
-                if let TexelData::F32(dst) = &mut l.data {
-                    if dst.len() == count {
-                        let dst = Rc::make_mut(dst);
-                        for row in 0..h {
-                            let src = (h - 1 - row) * w * 4;
-                            let dst_row = row * w * 4;
-                            dst[dst_row..dst_row + w * 4].copy_from_slice(&rgba[src..src + w * 4]);
+            if l.width == width && l.height == height && l.depth.max(1) == 1 {
+                match l.format {
+                    TexFormat::Rgba32F => {
+                        if let TexelData::F32(dst) = &mut l.data {
+                            if dst.len() == count {
+                                let dst = Rc::make_mut(dst);
+                                for row in 0..h {
+                                    let src = (h - 1 - row) * w * 4;
+                                    let dst_row = row * w * 4;
+                                    dst[dst_row..dst_row + w * 4]
+                                        .copy_from_slice(&rgba[src..src + w * 4]);
+                                }
+                                reused = true;
+                            }
                         }
-                        reused = true;
                     }
+                    TexFormat::R32F => {
+                        preserved_format = Some(TexFormat::R32F);
+                        if let TexelData::R32F(dst) = &mut l.data {
+                            if dst.len() == w * h {
+                                for row in 0..h {
+                                    let src = (h - 1 - row) * w * 4;
+                                    let dst_row = row * w;
+                                    for col in 0..w {
+                                        dst[dst_row + col] = rgba[src + col * 4];
+                                    }
+                                }
+                                reused = true;
+                            }
+                        }
+                    }
+                    TexFormat::Rg32F => {
+                        preserved_format = Some(TexFormat::Rg32F);
+                        if let TexelData::Rg32F(dst) = &mut l.data {
+                            if dst.len() == w * h * 2 {
+                                for row in 0..h {
+                                    let src = (h - 1 - row) * w * 4;
+                                    let dst_row = row * w * 2;
+                                    for col in 0..w {
+                                        dst[dst_row + col * 2] = rgba[src + col * 4];
+                                        dst[dst_row + col * 2 + 1] = rgba[src + col * 4 + 1];
+                                    }
+                                }
+                                reused = true;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             if reused {
@@ -843,12 +895,46 @@ impl Texture {
             self.is_float = true;
             return;
         }
-        let mut flipped = Vec::with_capacity(count);
-        for row in 0..h {
-            let src = (h - 1 - row) * w * 4;
-            flipped.extend_from_slice(&rgba[src..src + w * 4]);
+        match preserved_format {
+            Some(TexFormat::R32F) => {
+                let mut flipped = Vec::with_capacity(w * h);
+                for row in 0..h {
+                    let src = (h - 1 - row) * w * 4;
+                    for col in 0..w {
+                        flipped.push(rgba[src + col * 4]);
+                    }
+                }
+                let uploaded =
+                    MipLevel::new(width, height, 1, TexFormat::R32F, TexelData::R32F(flipped));
+                self.install_f32_level(face, level, uploaded);
+            }
+            Some(TexFormat::Rg32F) => {
+                let mut flipped = Vec::with_capacity(w * h * 2);
+                for row in 0..h {
+                    let src = (h - 1 - row) * w * 4;
+                    for col in 0..w {
+                        flipped.push(rgba[src + col * 4]);
+                        flipped.push(rgba[src + col * 4 + 1]);
+                    }
+                }
+                let uploaded = MipLevel::new(
+                    width,
+                    height,
+                    1,
+                    TexFormat::Rg32F,
+                    TexelData::Rg32F(flipped),
+                );
+                self.install_f32_level(face, level, uploaded);
+            }
+            _ => {
+                let mut flipped = Vec::with_capacity(count);
+                for row in 0..h {
+                    let src = (h - 1 - row) * w * 4;
+                    flipped.extend_from_slice(&rgba[src..src + w * 4]);
+                }
+                let _ = self.store_float_level(face, level, width, height, flipped);
+            }
         }
-        let _ = self.store_float_level(face, level, width, height, flipped);
     }
 
     /// Uploads a top-down RGBA16F plane, storing plane row `r` as level row `h - 1 - r`.
@@ -1619,6 +1705,44 @@ impl Texture {
         if w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM || rgba.len() < count {
             return;
         }
+        let existing = self.level_format(0, level);
+        if existing == Some(TexFormat::R32F) {
+            let mut flipped = Vec::with_capacity((w as usize) * (h as usize));
+            for row in 0..h as usize {
+                let src = (h as usize - 1 - row) * w as usize * 4;
+                for col in 0..w as usize {
+                    flipped.push(rgba[src + col * 4]);
+                }
+            }
+            self.store_layer(
+                level,
+                layer,
+                w,
+                h,
+                TexFormat::R32F,
+                TexelData::R32F(flipped),
+            );
+            return;
+        }
+        if existing == Some(TexFormat::Rg32F) {
+            let mut flipped = Vec::with_capacity((w as usize) * (h as usize) * 2);
+            for row in 0..h as usize {
+                let src = (h as usize - 1 - row) * w as usize * 4;
+                for col in 0..w as usize {
+                    flipped.push(rgba[src + col * 4]);
+                    flipped.push(rgba[src + col * 4 + 1]);
+                }
+            }
+            self.store_layer(
+                level,
+                layer,
+                w,
+                h,
+                TexFormat::Rg32F,
+                TexelData::Rg32F(flipped),
+            );
+            return;
+        }
         let mut flipped = Vec::with_capacity(count);
         for row in 0..h as usize {
             let src = (h as usize - 1 - row) * w as usize * 4;
@@ -1760,7 +1884,13 @@ impl Texture {
 
     /// Bytes one stored texel occupies, exactly as `decode_src_texels` allocates it.
     pub fn storage_bytes_per_texel(internal: TexFormat, src_format: u32, ty: TexDataType) -> usize {
-        if internal == TexFormat::Rgba16F {
+        if internal == TexFormat::R32F {
+            return 4;
+        }
+        if internal == TexFormat::Rg32F {
+            return 8;
+        }
+        if internal.stores_f16() {
             return 8;
         }
         let integer_src = is_integer_client_format(src_format);
@@ -1786,7 +1916,13 @@ impl Texture {
         if internal.is_depth() {
             return texels.saturating_mul(4);
         }
-        if internal == TexFormat::Rgba16F {
+        if internal == TexFormat::R32F {
+            return texels.saturating_mul(4);
+        }
+        if internal == TexFormat::Rg32F {
+            return texels.saturating_mul(8);
+        }
+        if internal.stores_f16() {
             return texels.saturating_mul(8);
         }
         if decode_stores_f32(internal, is_integer_client_format(src_format), ty) {

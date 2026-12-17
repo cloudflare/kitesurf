@@ -213,7 +213,13 @@ pub(super) fn zeroed_for_format(
     if format.is_depth() {
         return TexelData::Depth(vec![0.0; texels]);
     }
-    if format == TexFormat::Rgba16F {
+    if format == TexFormat::R32F {
+        return TexelData::R32F(vec![0.0; texels]);
+    }
+    if format == TexFormat::Rg32F {
+        return TexelData::Rg32F(vec![0.0; texels * 2]);
+    }
+    if format.stores_f16() {
         return TexelData::F16(vec![0; texels * 4]);
     }
     if format.is_float() || format.is_integer() {
@@ -241,7 +247,13 @@ pub(super) fn stored_level_bytes(format: TexFormat, texels: usize) -> usize {
     if format.is_depth() {
         return texels.saturating_mul(4);
     }
-    if format == TexFormat::Rgba16F {
+    if format == TexFormat::R32F {
+        return texels.saturating_mul(4);
+    }
+    if format == TexFormat::Rg32F {
+        return texels.saturating_mul(8);
+    }
+    if format.stores_f16() {
         return texels.saturating_mul(8);
     }
     if format.is_float() || format.is_integer() {

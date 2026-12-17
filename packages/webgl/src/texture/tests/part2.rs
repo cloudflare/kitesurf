@@ -1088,9 +1088,13 @@ pub(super) fn depth_and_float_format_decoding() {
     assert_eq!(TexFormat::from_gl(0x8815), Some(TexFormat::Rgba32F));
     assert_eq!(TexFormat::from_gl(0x881B), Some(TexFormat::Rgba16F));
     assert_eq!(TexFormat::from_gl(0x822D), Some(TexFormat::Rgba16F));
-    assert_eq!(TexFormat::from_gl(0x822E), Some(TexFormat::Rgba32F));
+    assert_eq!(TexFormat::from_gl(0x822E), Some(TexFormat::R32F));
     assert_eq!(TexFormat::from_gl(0x822F), Some(TexFormat::Rgba16F));
-    assert_eq!(TexFormat::from_gl(0x8230), Some(TexFormat::Rgba32F));
+    assert_eq!(TexFormat::from_gl(0x8230), Some(TexFormat::Rg32F));
+    assert_eq!(TexFormat::from_gl(0x8F94), Some(TexFormat::Rgba16F));
+    assert_eq!(TexFormat::from_gl(0x8059), Some(TexFormat::Rgba16F));
+    assert_eq!(TexFormat::from_gl(0x8C3A), Some(TexFormat::Rgba16F));
+    assert_eq!(TexFormat::from_gl(0x8C3D), Some(TexFormat::Rgba16F));
     assert!(TexFormat::Depth32F.is_depth());
     assert!(TexFormat::Depth32F.is_float());
     assert!(!TexFormat::Rgba32F.is_depth());

@@ -68,7 +68,7 @@ pub(super) struct F16Level<'a> {
 #[inline(always)]
 pub(super) fn f16_level<'a>(level: &'a MipLevel, state: &SamplerState) -> Option<F16Level<'a>> {
     let (w, h) = (level.width, level.height);
-    if w == 0 || h == 0 || level.format != TexFormat::Rgba16F || level.is_srgb() {
+    if w == 0 || h == 0 || !level.format.stores_f16() || level.is_srgb() {
         return None;
     }
     let TexelData::F16(data) = &level.data else {

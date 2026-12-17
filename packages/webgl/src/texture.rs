@@ -99,6 +99,8 @@ pub enum TexFormat {
     LuminanceAlpha8,
     R8,
     Rg8,
+    R32F,
+    Rg32F,
     Rgba16F,
     Rgba32F,
     Depth32F,
@@ -136,12 +138,13 @@ impl TexFormat {
             0x190A => Some(Self::LuminanceAlpha8),
             0x8229 => Some(Self::R8),
             0x822B => Some(Self::Rg8),
-            // 16-bit float and half-float internal formats share F32-backed storage.
-            0x881A | 0x881B | 0x822D | 0x822F => Some(Self::Rgba16F),
-            0x8814 | 0x8815 | 0x822E | 0x8230 => Some(Self::Rgba32F),
-            // Signed-normalized and packed HDR formats keep signed/wide values in F32.
-            0x8F94..=0x8F97 => Some(Self::Rgba32F),
-            0x8059 | 0x8C3A | 0x8C3D => Some(Self::Rgba32F),
+            // Half-float, signed-normalized and packed HDR formats share F16-backed storage.
+            0x881A | 0x881B | 0x822D | 0x822F | 0x8F94..=0x8F97 | 0x8059 | 0x8C3A | 0x8C3D => {
+                Some(Self::Rgba16F)
+            }
+            0x822E => Some(Self::R32F),
+            0x8230 => Some(Self::Rg32F),
+            0x8814 | 0x8815 => Some(Self::Rgba32F),
             0x8C40 | 0x8C41 => Some(Self::Srgb8),
             0x8C42 | 0x8C43 => Some(Self::Srgb8Alpha8),
             0x88F0 | 0x84F9 | 0x8CAD => Some(Self::Depth24Stencil8),
@@ -187,6 +190,7 @@ impl TexFormat {
             Self::Rgb8 | Self::Srgb8 => 3,
             Self::LuminanceAlpha8
             | Self::Rg8
+            | Self::Rg32F
             | Self::Rg8I
             | Self::Rg8Ui
             | Self::Rg16I
@@ -196,6 +200,7 @@ impl TexFormat {
             Self::Alpha8
             | Self::Luminance8
             | Self::R8
+            | Self::R32F
             | Self::Depth32F
             | Self::Depth24Stencil8
             | Self::R8I
@@ -211,7 +216,26 @@ impl TexFormat {
     pub fn is_float(self) -> bool {
         matches!(
             self,
-            Self::Rgba16F | Self::Rgba32F | Self::Depth32F | Self::Depth24Stencil8
+            Self::Rgba16F
+                | Self::Rgba32F
+                | Self::R32F
+                | Self::Rg32F
+                | Self::Depth32F
+                | Self::Depth24Stencil8
+        )
+    }
+
+    /// True for formats stored as four half-float channels (8 B/texel).
+    pub fn stores_f16(self) -> bool {
+        matches!(
+            self,
+            Self::Rgba16F
+                | Self::R8I
+                | Self::R8Ui
+                | Self::Rg8I
+                | Self::Rg8Ui
+                | Self::Rgba8I
+                | Self::Rgba8Ui
         )
     }
 
@@ -484,6 +508,10 @@ pub enum TexelData {
     F16(Vec<u16>),
     /// One `f32` depth per texel; samples as `[d, d, d, 1]` like the old `F32` depth storage.
     Depth(Vec<f32>),
+    /// One `f32` per texel for `R32F`; samples as `[r, 0, 0, 1]`.
+    R32F(Vec<f32>),
+    /// Two `f32`s per texel for `Rg32F`; samples as `[r, g, 0, 1]`.
+    Rg32F(Vec<f32>),
     /// One byte per texel for `R8`, `Alpha8` or `Luminance8`.
     R8(Vec<u8>),
     /// Two bytes per texel for `Rg8` or `LuminanceAlpha8`.
@@ -501,13 +529,16 @@ impl TexelData {
             Self::U8(d) | Self::R8(d) | Self::Rg8(d) | Self::Rgb8(d) => d.len(),
             Self::Rgb565(d) | Self::F16(d) => d.len() * 2,
             Self::F32(d) => d.len() * 4,
-            Self::Depth(d) => d.len() * 4,
+            Self::Depth(d) | Self::R32F(d) | Self::Rg32F(d) => d.len() * 4,
         }
     }
 
     /// True when the payload stores float texels, which the mip box filter must average in float.
     fn stores_float(&self) -> bool {
-        matches!(self, Self::F32(_) | Self::F16(_) | Self::Depth(_))
+        matches!(
+            self,
+            Self::F32(_) | Self::F16(_) | Self::Depth(_) | Self::R32F(_) | Self::Rg32F(_)
+        )
     }
 }
 
@@ -609,6 +640,8 @@ impl MipLevel {
             TexelData::Depth(d) => swap_rows(d, w, h),
             TexelData::R8(d) => swap_rows(d, w, h),
             TexelData::Rg8(d) => swap_rows(d, w * 2, h),
+            TexelData::R32F(d) => swap_rows(d, w, h),
+            TexelData::Rg32F(d) => swap_rows(d, w * 2, h),
             TexelData::Rgb8(d) => swap_rows(d, w * 3, h),
             TexelData::Rgb565(d) => swap_rows(d, w, h),
         }
@@ -639,6 +672,8 @@ impl MipLevel {
             TexelData::U8(d) => TexelData::U8(d),
             TexelData::F32(d) => TexelData::F32(d),
             TexelData::F16(d) => TexelData::F16(d),
+            TexelData::R32F(d) => TexelData::R32F(d),
+            TexelData::Rg32F(d) => TexelData::Rg32F(d),
             TexelData::Depth(d) => {
                 let mut out = Vec::with_capacity(d.len() * 4);
                 for v in d {
@@ -694,7 +729,11 @@ impl MipLevel {
             .saturating_mul(self.height as usize)
             .saturating_mul(self.depth.max(1) as usize);
         let promoted = match &self.data {
-            TexelData::U8(_) | TexelData::F32(_) | TexelData::F16(_) => return 0,
+            TexelData::U8(_)
+            | TexelData::F32(_)
+            | TexelData::F16(_)
+            | TexelData::R32F(_)
+            | TexelData::Rg32F(_) => return 0,
             // A compact depth level expands to `F32` RGBA, four floats per texel.
             TexelData::Depth(_) => texels.saturating_mul(16),
             TexelData::R8(_) | TexelData::Rg8(_) | TexelData::Rgb8(_) | TexelData::Rgb565(_) => {

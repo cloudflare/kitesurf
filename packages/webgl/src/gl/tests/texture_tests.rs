@@ -3234,3 +3234,196 @@ fn tex_storage_and_sub_image_validate_dimensions_immutability_and_cubemaps() {
     ctx.generate_mipmap(constants::TEXTURE_CUBE_MAP);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
+
+/// Compact float and 8-bit integer storage keeps the true per-texel width and round-trips
+/// values exactly, while RGBA32F stays at 16 B/texel with full f32 precision.
+#[test]
+fn compact_formats_store_narrow_texels_and_round_trip_exactly() {
+    use crate::texture::TexelData;
+
+    let mut ctx = context(GlApi::WebGl2);
+
+    let r32f_values = [0.1f32, -3.25, 1.0 / 3.0, 1e-30];
+    let r32f_bytes: Vec<u8> = r32f_values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let r32f = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, r32f);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::R32F,
+        4,
+        1,
+        constants::RED,
+        constants::FLOAT,
+        Some(&r32f_bytes),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let tex = ctx.textures.get(&r32f).expect("r32f texture");
+    assert_eq!(tex.level_format(0, 0), Some(TexFormat::R32F));
+    assert_eq!(tex.level_bytes(0, 0), 4 * 4, "R32F is 4 B/texel");
+    match &tex.test_level(0, 0).expect("r32f level").data {
+        TexelData::R32F(d) => {
+            let got: Vec<u32> = d.iter().map(|v| v.to_bits()).collect();
+            let want: Vec<u32> = r32f_values.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got, want, "R32F f32 bits round-trip");
+        }
+        other => panic!("expected R32F storage, got {other:?}"),
+    }
+
+    let rg32f_values = [0.1f32, 2.5, -1.0 / 3.0, 123.456];
+    let rg32f_bytes: Vec<u8> = rg32f_values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let rg32f = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, rg32f);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RG32F,
+        2,
+        1,
+        constants::RG,
+        constants::FLOAT,
+        Some(&rg32f_bytes),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let tex = ctx.textures.get(&rg32f).expect("rg32f texture");
+    assert_eq!(tex.level_format(0, 0), Some(TexFormat::Rg32F));
+    assert_eq!(tex.level_bytes(0, 0), 2 * 8, "RG32F is 8 B/texel");
+    match &tex.test_level(0, 0).expect("rg32f level").data {
+        TexelData::Rg32F(d) => {
+            let got: Vec<u32> = d.iter().map(|v| v.to_bits()).collect();
+            let want: Vec<u32> = rg32f_values.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got, want, "RG32F f32 bits round-trip");
+        }
+        other => panic!("expected Rg32F storage, got {other:?}"),
+    }
+
+    let r8ui = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, r8ui);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::R8UI,
+        4,
+        1,
+        constants::RED_INTEGER,
+        constants::UNSIGNED_BYTE,
+        Some(&[0, 7, 128, 255]),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let tex = ctx.textures.get(&r8ui).expect("r8ui texture");
+    assert_eq!(tex.level_format(0, 0), Some(TexFormat::R8Ui));
+    assert_eq!(tex.level_bytes(0, 0), 4 * 8, "R8UI is 8 B/texel");
+    assert!(matches!(
+        tex.test_level(0, 0).expect("r8ui level").data,
+        TexelData::F16(_)
+    ));
+    let mut out = vec![0.0f32; 4 * 4];
+    assert!(tex.copy_level_rgba32f(0, 0, &mut out));
+    for (i, value) in [0.0f32, 7.0, 128.0, 255.0].into_iter().enumerate() {
+        assert_eq!(
+            &out[i * 4..i * 4 + 4],
+            &[value, 0.0, 0.0, 1.0],
+            "R8UI texel {i}"
+        );
+    }
+
+    let rgba8ui = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, rgba8ui);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8UI,
+        2,
+        1,
+        constants::RGBA_INTEGER,
+        constants::UNSIGNED_BYTE,
+        Some(&[10, 20, 30, 40, 255, 0, 128, 1]),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let tex = ctx.textures.get(&rgba8ui).expect("rgba8ui texture");
+    assert_eq!(tex.level_format(0, 0), Some(TexFormat::Rgba8Ui));
+    assert_eq!(tex.level_bytes(0, 0), 2 * 8, "RGBA8UI is 8 B/texel");
+    assert!(matches!(
+        tex.test_level(0, 0).expect("rgba8ui level").data,
+        TexelData::F16(_)
+    ));
+    let mut out = vec![0.0f32; 2 * 4];
+    assert!(tex.copy_level_rgba32f(0, 0, &mut out));
+    assert_eq!(out, vec![10.0, 20.0, 30.0, 40.0, 255.0, 0.0, 128.0, 1.0]);
+
+    for internal in [constants::R11F_G11F_B10F, constants::RGB9_E5] {
+        let tex_id = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, tex_id);
+        let pixels = [0.5f32, 0.25, 0.125, 1.0, 0.0, 2.0];
+        let bytes: Vec<u8> = pixels.iter().flat_map(|v| v.to_le_bytes()).collect();
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            internal,
+            2,
+            1,
+            constants::RGB,
+            constants::FLOAT,
+            Some(&bytes),
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let tex = ctx.textures.get(&tex_id).expect("packed HDR texture");
+        assert_eq!(tex.level_format(0, 0), Some(TexFormat::Rgba16F));
+        assert_eq!(tex.level_bytes(0, 0), 2 * 8, "{internal:#x} is 8 B/texel");
+        assert!(matches!(
+            tex.test_level(0, 0).expect("packed HDR level").data,
+            TexelData::F16(_)
+        ));
+    }
+
+    let rgb10_a2 = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, rgb10_a2);
+    let pixels = [0.5f32, 0.25, 0.125, 1.0];
+    let bytes: Vec<u8> = pixels.iter().flat_map(|v| v.to_le_bytes()).collect();
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGB10_A2,
+        1,
+        1,
+        constants::RGBA,
+        constants::FLOAT,
+        Some(&bytes),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let tex = ctx.textures.get(&rgb10_a2).expect("rgb10_a2 texture");
+    assert_eq!(tex.level_format(0, 0), Some(TexFormat::Rgba16F));
+    assert_eq!(tex.level_bytes(0, 0), 8, "RGB10_A2 is 8 B/texel");
+
+    // Negative control: RGBA32F keeps 16 B/texel F32 storage and full 32-bit precision.
+    let precise = 1.0f32 + f32::EPSILON;
+    let rgba32f_values = [precise, -0.0f32, f32::from_bits(0x3f00_0001), 1.0];
+    let rgba32f_bytes: Vec<u8> = rgba32f_values
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let rgba32f = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, rgba32f);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA32F,
+        1,
+        1,
+        constants::RGBA,
+        constants::FLOAT,
+        Some(&rgba32f_bytes),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let tex = ctx.textures.get(&rgba32f).expect("rgba32f texture");
+    assert_eq!(tex.level_format(0, 0), Some(TexFormat::Rgba32F));
+    assert_eq!(tex.level_bytes(0, 0), 16, "RGBA32F is 16 B/texel");
+    match &tex.test_level(0, 0).expect("rgba32f level").data {
+        TexelData::F32(d) => {
+            let got: Vec<u32> = d.iter().map(|v| v.to_bits()).collect();
+            let want: Vec<u32> = rgba32f_values.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got, want, "RGBA32F keeps full 32-bit precision");
+        }
+        other => panic!("expected F32 storage, got {other:?}"),
+    }
+}

@@ -1114,13 +1114,16 @@ impl GlContext {
         let Some(read_plane) = self.require_read_plane(read_id) else {
             return;
         };
-        // The decoder allocates 8 B/texel for RGBA16F and 16 B/texel for float/integer levels.
+        // The decoder allocates 4 B/texel for R32F, 8 B/texel for Rg32F/F16 and 16 B/texel for
+        // remaining float/integer levels.
         let per_texel = self
             .textures
             .get(&id)
             .and_then(|t| t.level_format(0, level as usize))
             .map_or(4, |fmt| match fmt {
-                TexFormat::Rgba16F => 8,
+                TexFormat::R32F => 4,
+                TexFormat::Rg32F => 8,
+                f if f.stores_f16() => 8,
                 f if f.is_float() || f.is_integer() => 16,
                 _ => 4,
             });
@@ -1456,12 +1459,12 @@ impl GlContext {
         let is_float = fmt.is_float();
         let old = tex.level_bytes(face, level as usize);
         let old_total = tex.byte_size();
-        let new = if fmt == TexFormat::Rgba16F {
-            (width as usize)
-                .saturating_mul(height as usize)
-                .saturating_mul(8)
-        } else {
-            Texture::estimate_upload_bytes(width as u32, height as u32, is_float)
+        let texels = (width as usize).saturating_mul(height as usize);
+        let new = match fmt {
+            TexFormat::R32F => texels.saturating_mul(4),
+            TexFormat::Rg32F => texels.saturating_mul(8),
+            f if f.stores_f16() => texels.saturating_mul(8),
+            _ => Texture::estimate_upload_bytes(width as u32, height as u32, is_float),
         };
         let used = self.memory_used_bytes();
         if used.saturating_sub(old).saturating_add(new) > self.max_memory_bytes {
@@ -1487,6 +1490,32 @@ impl GlContext {
                         TexFormat::Rgba16F,
                         TexDataType::HalfFloat,
                         Some(&halves),
+                        UnpackParams::default(),
+                    )
+                    .is_err()
+                {
+                    self.set_error(constants::INVALID_VALUE);
+                }
+            }
+        } else if matches!(fmt, TexFormat::R32F | TexFormat::Rg32F) {
+            let floats = self.read_attachment_rgba32f(read_id, read_plane, x, y, width, height);
+            let channels = if fmt == TexFormat::R32F { 1 } else { 2 };
+            let mut bytes = Vec::with_capacity(floats.len() / 4 * channels * 4);
+            for px in floats.chunks_exact(4) {
+                for v in &px[..channels] {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            if let Some(tex) = self.textures.get_mut(&id) {
+                if tex
+                    .upload_2d(
+                        face,
+                        level as usize,
+                        width as u32,
+                        height as u32,
+                        fmt,
+                        TexDataType::Float,
+                        Some(&bytes),
                         UnpackParams::default(),
                     )
                     .is_err()
@@ -1585,13 +1614,16 @@ impl GlContext {
         let Some(read_plane) = self.require_read_plane(read_id) else {
             return;
         };
-        // The decoder allocates 8 B/texel for RGBA16F and 16 B/texel for float/integer levels.
+        // The decoder allocates 4 B/texel for R32F, 8 B/texel for Rg32F/F16 and 16 B/texel for
+        // remaining float/integer levels.
         let per_texel = self
             .textures
             .get(&id)
             .and_then(|t| t.level_format(face, level as usize))
             .map_or(4, |fmt| match fmt {
-                TexFormat::Rgba16F => 8,
+                TexFormat::R32F => 4,
+                TexFormat::Rg32F => 8,
+                f if f.stores_f16() => 8,
                 f if f.is_float() || f.is_integer() => 16,
                 _ => 4,
             });

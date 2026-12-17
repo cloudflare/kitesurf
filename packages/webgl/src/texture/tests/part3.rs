@@ -926,14 +926,35 @@ pub(super) fn storage_bytes_per_texel_matches_the_decoder() {
             0x1908u32,
             TexDataType::UnsignedByte,
             4usize,
+            false,
         ),
-        (TexFormat::Rgba8, 0x8D99, TexDataType::UnsignedByte, 16),
-        (TexFormat::Rgba8, 0x1908, TexDataType::Float, 16),
-        (TexFormat::Rgba32F, 0x1908, TexDataType::UnsignedByte, 16),
-        (TexFormat::Rgba8Ui, 0x1908, TexDataType::UnsignedByte, 16),
+        (
+            TexFormat::Rgba8,
+            0x8D99,
+            TexDataType::UnsignedByte,
+            16,
+            true,
+        ),
+        (TexFormat::Rgba8, 0x1908, TexDataType::Float, 16, true),
+        (
+            TexFormat::Rgba32F,
+            0x1908,
+            TexDataType::UnsignedByte,
+            16,
+            true,
+        ),
+        (TexFormat::R32F, 0x1903, TexDataType::Float, 4, true),
+        (TexFormat::Rg32F, 0x8227, TexDataType::Float, 8, true),
+        (
+            TexFormat::Rgba8Ui,
+            0x1908,
+            TexDataType::UnsignedByte,
+            8,
+            true,
+        ),
     ];
     let bytes = vec![0u8; 64];
-    for (internal, src_format, ty, want) in cases {
+    for (internal, src_format, ty, want, float) in cases {
         assert_eq!(
             Texture::storage_bytes_per_texel(internal, src_format, ty),
             want
@@ -956,7 +977,7 @@ pub(super) fn storage_bytes_per_texel_matches_the_decoder() {
             want,
             "decoder disagrees for {internal:?}"
         );
-        assert_eq!(tex.is_float_or_int_level(0, 0), want == 16);
+        assert_eq!(tex.is_float_or_int_level(0, 0), float);
     }
 }
 

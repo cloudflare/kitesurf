@@ -80,11 +80,8 @@ pub(super) fn zeroed_mip_target(
     format: TexFormat,
     src: &TexelData,
 ) -> TexelData {
-    if format == TexFormat::Rgba16F {
-        let texels = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(depth.max(1) as usize);
-        return TexelData::F16(vec![0; texels * 4]);
+    if format == TexFormat::R32F || format == TexFormat::Rg32F || format.stores_f16() {
+        return zeroed_for_format(width, height, depth, format);
     }
     zeroed_texels_depth(width, height, depth, src.stores_float())
 }
@@ -697,6 +694,16 @@ mod tests {
             (TexelData::Rgb8(a), TexelData::Rgb8(b)) => assert_eq!(a, b, "{label}"),
             (TexelData::F16(a), TexelData::F16(b)) => assert_eq!(a, b, "{label}"),
             (TexelData::F32(a), TexelData::F32(b)) => {
+                let ab: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
+                let bb: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(ab, bb, "{label}");
+            }
+            (TexelData::R32F(a), TexelData::R32F(b)) => {
+                let ab: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
+                let bb: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(ab, bb, "{label}");
+            }
+            (TexelData::Rg32F(a), TexelData::Rg32F(b)) => {
                 let ab: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
                 let bb: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
                 assert_eq!(ab, bb, "{label}");

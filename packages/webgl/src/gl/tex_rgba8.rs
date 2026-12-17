@@ -680,7 +680,7 @@ impl GlContext {
         if self.lost() {
             return;
         }
-        if level < 0 || width < 0 || height < 0 || depth < 1 {
+        if level < 0 || width < 0 || height < 0 || depth < 0 {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
@@ -690,6 +690,9 @@ impl GlContext {
         };
         if !is_supported_format(format) {
             self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        if depth == 0 {
             return;
         }
         let unpack = self.unpack;
@@ -755,7 +758,7 @@ impl GlContext {
         if self.lost() {
             return;
         }
-        if level < 0 || x < 0 || y < 0 || z < 0 || width < 0 || height < 0 || depth < 1 {
+        if level < 0 || x < 0 || y < 0 || z < 0 || width < 0 || height < 0 || depth < 0 {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
@@ -765,6 +768,9 @@ impl GlContext {
         };
         if !is_supported_format(format) {
             self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        if depth == 0 {
             return;
         }
         let unpack = self.unpack;
@@ -863,6 +869,8 @@ mod tests {
                     ]
                 })
                 .collect(),
+            TexelData::R32F(d) => d.iter().map(|&v| [v, 0.0, 0.0, 1.0]).collect(),
+            TexelData::Rg32F(d) => d.chunks_exact(2).map(|c| [c[0], c[1], 0.0, 1.0]).collect(),
             other => panic!("unexpected storage: {other:?}"),
         }
     }
@@ -968,7 +976,7 @@ mod tests {
             false,
         );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
-        assert_close(stored(&ctx, id)[0], [1.0, u8f(128), u8f(64), 1.0], 1e-6);
+        assert_close(stored(&ctx, id)[0], [1.0, u8f(128), u8f(64), 1.0], 1e-3);
     }
 
     #[test]
@@ -1043,7 +1051,7 @@ mod tests {
         assert_close(
             pixels[1],
             [514.0 / 1023.0, 257.0 / 1023.0, 128.0 / 1023.0, 2.0 / 3.0],
-            1e-6,
+            5e-4,
         );
     }
 

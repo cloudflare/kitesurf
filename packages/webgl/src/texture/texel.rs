@@ -295,11 +295,13 @@ pub(super) fn decode_texels(
         false,
     )
     .unwrap_or_else(|_| {
-        if format == TexFormat::Rgba16F {
-            let count = (width as usize)
-                .saturating_mul(height as usize)
-                .saturating_mul(4);
-            TexelData::F16(vec![0; count])
+        let texels = (width as usize).saturating_mul(height as usize);
+        if format == TexFormat::R32F {
+            TexelData::R32F(vec![0.0; texels])
+        } else if format == TexFormat::Rg32F {
+            TexelData::Rg32F(vec![0.0; texels * 2])
+        } else if format.stores_f16() {
+            TexelData::F16(vec![0; texels * 4])
         } else {
             zeroed_texels(width, height, format.is_float())
         }
@@ -325,6 +327,7 @@ impl SrcFormat {
             TexFormat::Luminance8 => Self::Luminance,
             TexFormat::LuminanceAlpha8 => Self::LuminanceAlpha,
             TexFormat::R8
+            | TexFormat::R32F
             | TexFormat::R8I
             | TexFormat::R8Ui
             | TexFormat::R16I
@@ -332,6 +335,7 @@ impl SrcFormat {
             | TexFormat::R32I
             | TexFormat::R32Ui => Self::Red,
             TexFormat::Rg8
+            | TexFormat::Rg32F
             | TexFormat::Rg8I
             | TexFormat::Rg8Ui
             | TexFormat::Rg16I
@@ -486,10 +490,14 @@ pub(super) fn decode_src_texels(
             }
         }
     }
-    let mut out = if internal == TexFormat::Rgba16F {
-        let texels = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(depth as usize);
+    let texels = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(depth as usize);
+    let mut out = if internal == TexFormat::R32F {
+        TexelData::R32F(vec![0.0; texels])
+    } else if internal == TexFormat::Rg32F {
+        TexelData::Rg32F(vec![0.0; texels * 2])
+    } else if internal.stores_f16() {
         TexelData::F16(vec![0; texels * 4])
     } else {
         zeroed_texels_depth(width, height, depth, float_out)
@@ -628,6 +636,17 @@ pub(super) fn read_texel_fmt(data: &TexelData, format: TexFormat, index: usize) 
             Some(&v) => [v, v, v, 1.0],
             None => [0.0; 4],
         },
+        TexelData::R32F(d) => match d.get(index) {
+            Some(&v) => [v, 0.0, 0.0, 1.0],
+            None => [0.0; 4],
+        },
+        TexelData::Rg32F(d) => {
+            let base = index * 2;
+            match d.get(base..base + 2) {
+                Some(s) => [s[0], s[1], 0.0, 1.0],
+                None => [0.0; 4],
+            }
+        }
         TexelData::R8(d) => match d.get(index) {
             Some(&v) => {
                 let v = from_u8(v);
@@ -715,6 +734,17 @@ pub(super) fn read_level_texel_lane_inline(level: &MipLevel, index: usize) -> La
             Some(&v) => Lane4::from_f32s(v, v, v, 1.0),
             None => Lane4::zero(),
         },
+        TexelData::R32F(d) => match d.get(index) {
+            Some(&v) => Lane4::from_f32s(v, 0.0, 0.0, 1.0),
+            None => Lane4::zero(),
+        },
+        TexelData::Rg32F(d) => {
+            let base = index * 2;
+            match d.get(base..base + 2) {
+                Some(s) => Lane4::from_f32s(s[0], s[1], 0.0, 1.0),
+                None => Lane4::zero(),
+            }
+        }
         TexelData::R8(d) => match d.get(index) {
             Some(&v) => {
                 let v = from_u8(v);
@@ -999,6 +1029,18 @@ pub(super) fn write_texel(data: &mut TexelData, index: usize, rgba: [f32; 4]) {
                 for (slot, v) in s.iter_mut().zip(rgba) {
                     *slot = f32_to_f16(v);
                 }
+            }
+        }
+        TexelData::R32F(d) => {
+            if let Some(slot) = d.get_mut(index) {
+                *slot = rgba[0];
+            }
+        }
+        TexelData::Rg32F(d) => {
+            let dst = index * 2;
+            if let Some(s) = d.get_mut(dst..dst + 2) {
+                s[0] = rgba[0];
+                s[1] = rgba[1];
             }
         }
         // Every write path calls `MipLevel::ensure_writable` first; a compact payload here
