@@ -57,6 +57,10 @@ const bridge = vi.hoisted(() => ({
       ) => number)
     | undefined,
   decodeImageBytes: undefined as ((bytes: Uint8Array) => Uint8Array) | undefined,
+  uploadDomImageRect: undefined as ((...args: unknown[]) => boolean) | undefined,
+  uploadRgba8: undefined as ((...args: unknown[]) => boolean) | undefined,
+  uploadDomImageRectCalls: [] as unknown[][],
+  uploadRgba8Calls: [] as unknown[][],
   canvasPixels: new Uint8Array(0),
   clearedCanvasIds: [] as number[],
   canvasFlushes: 0,
@@ -219,6 +223,12 @@ vi.mock("../src/state.js", async (importOriginal) => {
         },
         get decodeImageBytes() {
           return bridge.decodeImageBytes;
+        },
+        get webglUploadDomImageRect() {
+          return bridge.uploadDomImageRect;
+        },
+        get webglUploadRgba8() {
+          return bridge.uploadRgba8;
         },
         webglUniformUiv: (
           _nodeId: number,
@@ -496,6 +506,10 @@ beforeEach(() => {
   bridge.texImage2DBoa = undefined;
   bridge.texSubImage2DBoa = undefined;
   bridge.decodeImageBytes = undefined;
+  bridge.uploadDomImageRect = undefined;
+  bridge.uploadRgba8 = undefined;
+  bridge.uploadDomImageRectCalls.length = 0;
+  bridge.uploadRgba8Calls.length = 0;
   bridge.canvasPixels = new Uint8Array(0);
   bridge.clearedCanvasIds.length = 0;
   bridge.canvasFlushes = 0;
@@ -2300,4 +2314,282 @@ it("encodes large uniform arrays through the bulk copy path", () => {
     uniformBytes(WEBGL_CMD_OP.UNIFORM2FV, -1, -1, 70, plainFloatBytes(plain, 2, 70)),
   ]);
   expect([...actual]).toEqual([...expected]);
+});
+
+function recordRgba8Uploads(): unknown[][] {
+  const calls: unknown[][] = [];
+  bridge.uploadRgba8 = (...args) => {
+    calls.push(args);
+    return true;
+  };
+  bridge.uploadRgba8Calls = calls;
+  return calls;
+}
+
+function recordDomImageRectUploads(): unknown[][] {
+  const calls: unknown[][] = [];
+  bridge.uploadDomImageRect = (...args) => {
+    calls.push(args);
+    return true;
+  };
+  bridge.uploadDomImageRectCalls = calls;
+  return calls;
+}
+
+it("routes WebGL 2 explicit-size texImage2D and texSubImage2D ImageData to webglUploadRgba8", () => {
+  const gl = context();
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const rgba = constant(gl, "RGBA");
+  const rgba8 = constant(gl, "RGBA8");
+  const unsignedByte = constant(gl, "UNSIGNED_BYTE");
+  const pixels = new Uint8ClampedArray(2 * 2 * 4).fill(7);
+  const image = { width: 2, height: 2, data: pixels };
+  const calls = recordRgba8Uploads();
+
+  gl.texImage2D(texture2d, 0, rgba8, 5, 6, 0, rgba, unsignedByte, image);
+  gl.texSubImage2D(texture2d, 0, 3, 4, 5, 6, rgba, unsignedByte, image);
+  gl.flush();
+
+  expect(calls).toHaveLength(2);
+  expect(calls[0].slice(0, 15)).toEqual([
+    1,
+    texture2d,
+    0,
+    rgba8,
+    5,
+    6,
+    1,
+    rgba,
+    unsignedByte,
+    false,
+    false,
+    0,
+    0,
+    0,
+    2,
+  ]);
+  expect(calls[0][15]).toBe(2);
+  expect([...(calls[0][16] as Uint8Array)]).toEqual(new Array(16).fill(7));
+  expect(calls[0][17]).toBe(false);
+
+  expect(calls[1].slice(0, 15)).toEqual([
+    1,
+    texture2d,
+    0,
+    rgba,
+    5,
+    6,
+    1,
+    rgba,
+    unsignedByte,
+    true,
+    false,
+    3,
+    4,
+    0,
+    2,
+  ]);
+  expect(calls[1][15]).toBe(2);
+  expect(calls[1][17]).toBe(false);
+  expect(bridge.execs).toHaveLength(0);
+});
+
+it("routes WebGL 2 explicit-size ImageBitmap uploads to webglUploadRgba8 with isImageBitmap", () => {
+  const gl = context();
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const rgba = constant(gl, "RGBA");
+  const rgba8 = constant(gl, "RGBA8");
+  const unsignedByte = constant(gl, "UNSIGNED_BYTE");
+  const bitmap = {
+    width: 2,
+    height: 2,
+    close() {},
+    get [Symbol.toStringTag](): string {
+      return "ImageBitmap";
+    },
+  };
+  const drawn: unknown[] = [];
+  const scratch = {
+    _id: 92,
+    width: 0,
+    height: 0,
+    getContext: () => ({
+      drawImage: (source: unknown) => drawn.push(source),
+      getImageData: (_x: number, _y: number, w: number, h: number) => {
+        const data = new Uint8ClampedArray(w * h * 4);
+        data.fill(200);
+        return { width: w, height: h, data };
+      },
+    }),
+  };
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Reflect.set(globalThis, "document", {
+    createElement: (tag: string) => (tag === "canvas" ? scratch : null),
+  });
+  const calls = recordRgba8Uploads();
+  try {
+    gl.texImage2D(texture2d, 0, rgba8, 3, 4, 0, rgba, unsignedByte, bitmap);
+    gl.texSubImage2D(texture2d, 0, 1, 2, 3, 4, rgba, unsignedByte, bitmap);
+    gl.flush();
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "document", saved);
+    else Reflect.deleteProperty(globalThis, "document");
+  }
+
+  expect(drawn).toEqual([bitmap, bitmap]);
+  expect(calls).toHaveLength(2);
+  expect(calls[0].slice(0, 15)).toEqual([
+    1,
+    texture2d,
+    0,
+    rgba8,
+    3,
+    4,
+    1,
+    rgba,
+    unsignedByte,
+    false,
+    false,
+    0,
+    0,
+    0,
+    2,
+  ]);
+  expect(calls[0][15]).toBe(2);
+  expect([...(calls[0][16] as Uint8Array)]).toEqual(new Array(16).fill(200));
+  expect(calls[0][17]).toBe(true);
+  expect(calls[1].slice(0, 15)).toEqual([
+    1,
+    texture2d,
+    0,
+    rgba,
+    3,
+    4,
+    1,
+    rgba,
+    unsignedByte,
+    true,
+    false,
+    1,
+    2,
+    0,
+    2,
+  ]);
+  expect(calls[1][17]).toBe(true);
+});
+
+it("routes WebGL 2 explicit-size canvas uploads to webglUploadDomImageRect", () => {
+  const gl = context();
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const rgba = constant(gl, "RGBA");
+  const rgba8 = constant(gl, "RGBA8");
+  const unsignedByte = constant(gl, "UNSIGNED_BYTE");
+  const canvas = { _id: 42, width: 2, height: 2 };
+  const calls = recordDomImageRectUploads();
+
+  gl.texImage2D(texture2d, 0, rgba8, 7, 8, 0, rgba, unsignedByte, canvas);
+  gl.texSubImage2D(texture2d, 0, 1, 2, 7, 8, rgba, unsignedByte, canvas);
+  gl.flush();
+
+  expect(calls).toEqual([
+    [1, texture2d, 0, rgba8, 7, 8, 1, rgba, unsignedByte, false, false, 0, 0, 0, 42],
+    [1, texture2d, 0, rgba, 7, 8, 1, rgba, unsignedByte, true, false, 1, 2, 0, 42],
+  ]);
+  expect(bridge.uploadRgba8Calls).toHaveLength(0);
+  expect(bridge.execs).toHaveLength(0);
+});
+
+it("routes WebGL 2 texImage3D and texSubImage3D ImageData through webglUploadRgba8", () => {
+  const gl = context();
+  const texture3d = constant(gl, "TEXTURE_3D");
+  const rgba = constant(gl, "RGBA");
+  const rgba8 = constant(gl, "RGBA8");
+  const unsignedByte = constant(gl, "UNSIGNED_BYTE");
+  const image = { width: 2, height: 2, data: new Uint8ClampedArray(16).fill(9) };
+  const calls = recordRgba8Uploads();
+
+  gl.texImage3D(texture3d, 0, rgba8, 4, 5, 6, 0, rgba, unsignedByte, image);
+  gl.texImage3D(texture3d, 0, rgba8, 4, 5, 6, rgba, unsignedByte, image);
+  gl.texSubImage3D(texture3d, 0, 1, 2, 3, 4, 5, 6, rgba, unsignedByte, image);
+  gl.flush();
+
+  expect(calls).toHaveLength(3);
+  const expectedImage = [1, texture3d, 0];
+  expect(calls[0].slice(0, 14)).toEqual([
+    ...expectedImage,
+    rgba8,
+    4,
+    5,
+    6,
+    rgba,
+    unsignedByte,
+    false,
+    true,
+    0,
+    0,
+    0,
+  ]);
+  expect(calls[0][14]).toBe(2);
+  expect(calls[0][15]).toBe(2);
+  expect([...(calls[0][16] as Uint8Array)]).toEqual(new Array(16).fill(9));
+  expect(calls[0][17]).toBe(false);
+  expect(calls[1]).toEqual(calls[0]);
+  expect(calls[2].slice(0, 14)).toEqual([
+    ...expectedImage,
+    rgba,
+    4,
+    5,
+    6,
+    rgba,
+    unsignedByte,
+    true,
+    true,
+    1,
+    2,
+    3,
+  ]);
+  expect(calls[2][14]).toBe(2);
+  expect(calls[2][17]).toBe(false);
+  expect(bridge.execs).toHaveLength(0);
+});
+
+it("routes WebGL 2 3D canvas uploads to webglUploadDomImageRect with depth and z", () => {
+  const gl = context();
+  const texture3d = constant(gl, "TEXTURE_3D");
+  const rgba = constant(gl, "RGBA");
+  const rgba8 = constant(gl, "RGBA8");
+  const unsignedByte = constant(gl, "UNSIGNED_BYTE");
+  const canvas = { _id: 43, width: 2, height: 2 };
+  const calls = recordDomImageRectUploads();
+
+  gl.texImage3D(texture3d, 0, rgba8, 4, 5, 6, 0, rgba, unsignedByte, canvas);
+  gl.texSubImage3D(texture3d, 0, 1, 2, 3, 4, 5, 6, rgba, unsignedByte, canvas);
+  gl.flush();
+
+  expect(calls).toEqual([
+    [1, texture3d, 0, rgba8, 4, 5, 6, rgba, unsignedByte, false, true, 0, 0, 0, 43],
+    [1, texture3d, 0, rgba, 4, 5, 6, rgba, unsignedByte, true, true, 1, 2, 3, 43],
+  ]);
+  expect(bridge.execs).toHaveLength(0);
+});
+
+it("keeps 9-arg texImage2D with a typed array on the command-buffer path", () => {
+  const gl = context();
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const rgba = constant(gl, "RGBA");
+  const unsignedByte = constant(gl, "UNSIGNED_BYTE");
+  const payload = new Uint8Array(16).fill(3);
+  const calls = recordRgba8Uploads();
+
+  gl.texImage2D(texture2d, 0, rgba, 2, 2, 0, rgba, unsignedByte, payload);
+  gl.flush();
+
+  expect(calls).toHaveLength(0);
+  expect(bridge.execs).toHaveLength(1);
+  const bytes = bridge.execs[0];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  expect(bytes[0]).toBe(WEBGL_CMD_OP.TEX_IMAGE_2D);
+  expect(view.getInt32(13, true)).toBe(2);
+  expect(view.getInt32(17, true)).toBe(2);
+  expect([...bytes.subarray(34)]).toEqual(new Array(16).fill(3));
 });

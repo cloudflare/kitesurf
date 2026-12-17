@@ -506,7 +506,6 @@ fn source_origin_clean(handle: &DomHandle, source_node_id: u32, internal_id: Nod
 fn decoded_image(
     handle: &DomHandle,
     source_node_id: u32,
-    target_node_id: u32,
     internal_id: NodeId,
 ) -> Option<(u32, u32, DecodedPixels)> {
     let is_source = |el: &&ElementData| {
@@ -536,18 +535,16 @@ fn decoded_image(
                 return Some((w, h, DecodedPixels::Owned(rgba)));
             }
         }
-        if source_node_id != target_node_id {
-            let clean = handle
-                .webgl
-                .try_borrow()
-                .ok()
-                .is_some_and(|reg| !reg.tainted.contains(&source_node_id));
-            if !clean {
-                return None;
-            }
-            if let Some(pixels) = webgl_framebuffer(handle, source_node_id) {
-                return Some(pixels);
-            }
+        let clean = handle
+            .webgl
+            .try_borrow()
+            .ok()
+            .is_some_and(|reg| !reg.tainted.contains(&source_node_id));
+        if !clean {
+            return None;
+        }
+        if let Some(pixels) = webgl_framebuffer(handle, source_node_id) {
+            return Some(pixels);
         }
     }
     let encoded = {
@@ -1451,18 +1448,153 @@ impl DomHandle {
         yoff: i32,
         src_node_id: u32,
     ) -> bool {
-        self.webgl_upload_dom_image_inner(
+        self.upload_dom_image_rect_inner(
             node_id,
             target,
             level,
             internal_fmt,
+            None,
+            None,
+            1,
             format,
             ty,
             sub,
+            false,
             xoff,
             yoff,
+            0,
             src_node_id,
         )
+    }
+
+    #[wasm_bindgen(js_name = "webglUploadDomImageRect")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The wasm ABI exposes the upload rectangle as flat arguments."
+    )]
+    pub fn webgl_upload_dom_image_rect(
+        &self,
+        node_id: u32,
+        target: u32,
+        level: i32,
+        internal_fmt: u32,
+        width: Option<i32>,
+        height: Option<i32>,
+        depth: i32,
+        format: u32,
+        ty: u32,
+        sub: bool,
+        is_3d: bool,
+        xoff: i32,
+        yoff: i32,
+        zoff: i32,
+        src_node_id: u32,
+    ) -> bool {
+        self.upload_dom_image_rect_inner(
+            node_id,
+            target,
+            level,
+            internal_fmt,
+            width,
+            height,
+            depth,
+            format,
+            ty,
+            sub,
+            is_3d,
+            xoff,
+            yoff,
+            zoff,
+            src_node_id,
+        )
+    }
+
+    #[wasm_bindgen(js_name = "webglUploadRgba8")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The wasm ABI exposes the upload rectangle as flat arguments."
+    )]
+    pub fn webgl_upload_rgba8(
+        &self,
+        node_id: u32,
+        target: u32,
+        level: i32,
+        internal_fmt: u32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        ty: u32,
+        sub: bool,
+        is_3d: bool,
+        xoff: i32,
+        yoff: i32,
+        zoff: i32,
+        src_w: u32,
+        src_h: u32,
+        rgba8: &[u8],
+        is_image_bitmap: bool,
+    ) -> bool {
+        with_context(self, node_id, |ctx| match (sub, is_3d) {
+            (true, true) => ctx.tex_sub_image_3d_from_rgba8(
+                target,
+                level,
+                xoff,
+                yoff,
+                zoff,
+                width,
+                height,
+                depth,
+                format,
+                ty,
+                src_w,
+                src_h,
+                rgba8,
+                is_image_bitmap,
+            ),
+            (false, true) => ctx.tex_image_3d_from_rgba8(
+                target,
+                level,
+                internal_fmt,
+                width,
+                height,
+                depth,
+                format,
+                ty,
+                src_w,
+                src_h,
+                rgba8,
+                is_image_bitmap,
+            ),
+            (true, false) => ctx.tex_sub_image_2d_from_rgba8(
+                target,
+                level,
+                xoff,
+                yoff,
+                width,
+                height,
+                format,
+                ty,
+                src_w,
+                src_h,
+                rgba8,
+                is_image_bitmap,
+            ),
+            (false, false) => ctx.tex_image_2d_from_rgba8(
+                target,
+                level,
+                internal_fmt,
+                width,
+                height,
+                format,
+                ty,
+                src_w,
+                src_h,
+                rgba8,
+                is_image_bitmap,
+            ),
+        })
+        .is_some()
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
@@ -1470,23 +1602,24 @@ impl DomHandle {
         clippy::too_many_arguments,
         reason = "The wasm ABI exposes the upload rectangle as flat arguments."
     )]
-    fn webgl_upload_dom_image_inner(
+    fn upload_dom_image_rect_inner(
         &self,
         node_id: u32,
         target: u32,
         level: i32,
         internal_fmt: u32,
+        width: Option<i32>,
+        height: Option<i32>,
+        depth: i32,
         format: u32,
         ty: u32,
         sub: bool,
+        is_3d: bool,
         xoff: i32,
         yoff: i32,
+        zoff: i32,
         src_node_id: u32,
     ) -> bool {
-        // A DOM image decodes to straight-alpha RGBA8, so any other client format is unsupported.
-        if format != constants::RGBA || ty != constants::UNSIGNED_BYTE {
-            return false;
-        }
         let Some(internal_id) = self.resolve_node_id(src_node_id) else {
             return false;
         };
@@ -1496,38 +1629,73 @@ impl DomHandle {
             }
             return false;
         }
-        let Some((width, height, data)) = decoded_image(self, src_node_id, node_id, internal_id)
+        let Some((src_w_u32, src_h_u32, data)) = decoded_image(self, src_node_id, internal_id)
         else {
             return false;
         };
-        let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height)) else {
+        let (Ok(src_w), Ok(src_h)) = (i32::try_from(src_w_u32), i32::try_from(src_h_u32)) else {
             return false;
         };
-        with_context(self, node_id, |ctx| {
-            if sub {
-                ctx.tex_sub_image_2d(
-                    target,
-                    level,
-                    xoff,
-                    yoff,
-                    width,
-                    height,
-                    format,
-                    ty,
-                    data.as_slice(),
-                );
-            } else {
-                ctx.tex_image_2d(
-                    target,
-                    level,
-                    internal_fmt,
-                    width,
-                    height,
-                    format,
-                    ty,
-                    Some(data.as_slice()),
-                );
-            }
+        let width = width.unwrap_or(src_w);
+        let height = height.unwrap_or(src_h);
+        with_context(self, node_id, |ctx| match (sub, is_3d) {
+            (true, true) => ctx.tex_sub_image_3d_from_rgba8(
+                target,
+                level,
+                xoff,
+                yoff,
+                zoff,
+                width,
+                height,
+                depth,
+                format,
+                ty,
+                src_w_u32,
+                src_h_u32,
+                data.as_slice(),
+                false,
+            ),
+            (false, true) => ctx.tex_image_3d_from_rgba8(
+                target,
+                level,
+                internal_fmt,
+                width,
+                height,
+                depth,
+                format,
+                ty,
+                src_w_u32,
+                src_h_u32,
+                data.as_slice(),
+                false,
+            ),
+            (true, false) => ctx.tex_sub_image_2d_from_rgba8(
+                target,
+                level,
+                xoff,
+                yoff,
+                width,
+                height,
+                format,
+                ty,
+                src_w_u32,
+                src_h_u32,
+                data.as_slice(),
+                false,
+            ),
+            (false, false) => ctx.tex_image_2d_from_rgba8(
+                target,
+                level,
+                internal_fmt,
+                width,
+                height,
+                format,
+                ty,
+                src_w_u32,
+                src_h_u32,
+                data.as_slice(),
+                false,
+            ),
         })
         .is_some()
     }

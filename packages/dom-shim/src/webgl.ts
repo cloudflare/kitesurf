@@ -232,6 +232,43 @@ export interface WebGlDomBridge {
     yoffset: number,
     srcNodeId: number,
   ): boolean;
+  webglUploadDomImageRect?(
+    nodeId: number,
+    target: number,
+    level: number,
+    internalFormat: number,
+    width: number | undefined,
+    height: number | undefined,
+    depth: number,
+    format: number,
+    type: number,
+    sub: boolean,
+    is3d: boolean,
+    xoffset: number,
+    yoffset: number,
+    zoffset: number,
+    srcNodeId: number,
+  ): boolean;
+  webglUploadRgba8?(
+    nodeId: number,
+    target: number,
+    level: number,
+    internalFormat: number,
+    width: number,
+    height: number,
+    depth: number,
+    format: number,
+    type: number,
+    sub: boolean,
+    is3d: boolean,
+    xoffset: number,
+    yoffset: number,
+    zoffset: number,
+    srcWidth: number,
+    srcHeight: number,
+    rgba8: Uint8Array,
+    isImageBitmap: boolean,
+  ): boolean;
   /** Resolves whether a node is a `<canvas>` or `<img>` and its authoritative `src`. */
   canvasSourceInfo?(nodeId: number): { kind: "canvas" | "img"; src: string } | null;
   /** Whether a canvas node's pixels are origin-clean. */
@@ -968,6 +1005,10 @@ function imageDataOf(value: unknown): ImageDataLike | null {
   return { width, height, data };
 }
 
+function isTexImageSource(value: unknown): boolean {
+  return nodeIdOf(value) >= 0 || isImageBitmap(value) || imageDataOf(value) !== null;
+}
+
 const IMAGE_BITMAP_TAG = "[object ImageBitmap]";
 
 /** True for a page-realm ImageBitmap: the shim's class, or an object tagged as one. */
@@ -1166,6 +1207,22 @@ interface WebGlShared {
   ): void;
   vertexAttribDivisor(index: number, divisor: number): void;
   drawBuffers(buffers: ArrayLike<number>): void;
+  upload(
+    target: number,
+    level: number,
+    internalFormat: number,
+    format: number,
+    type: number,
+    sub: boolean,
+    x: number,
+    y: number,
+    source: unknown,
+    width?: number,
+    height?: number,
+    depth?: number,
+    z?: number,
+    is3d?: boolean,
+  ): void;
 }
 
 // The shared implementation: every WebGL 1 method and the state both interfaces need. The WebGL 2
@@ -1493,6 +1550,38 @@ class WebGlContextBase {
         self.#drawElementsInstanced(mode, count, type, offset, instanceCount),
       vertexAttribDivisor: (index, divisor) => self.#vertexAttribDivisor(index, divisor),
       drawBuffers: (buffers) => self.#drawBuffers(buffers),
+      upload: (
+        target,
+        level,
+        internalFormat,
+        format,
+        type,
+        sub,
+        x,
+        y,
+        source,
+        width,
+        height,
+        depth,
+        z,
+        is3d,
+      ) =>
+        self.#upload(
+          target,
+          level,
+          internalFormat,
+          format,
+          type,
+          sub,
+          x,
+          y,
+          source,
+          width,
+          height,
+          depth,
+          z,
+          is3d,
+        ),
     };
   }
 
@@ -1697,6 +1786,11 @@ class WebGlContextBase {
     x: number,
     y: number,
     source: unknown,
+    width?: number,
+    height?: number,
+    depth = 1,
+    z = 0,
+    is3d = false,
   ): void {
     const id = nodeIdOf(source);
     if (id >= 0) {
@@ -1705,18 +1799,39 @@ class WebGlContextBase {
       this.#flushSourceForRead(source);
       this.#checkSourceOriginClean(id);
       try {
-        bridge().webglUploadDomImage(
-          this.#id,
-          target,
-          level,
-          internalFormat,
-          format,
-          type,
-          sub,
-          x,
-          y,
-          id,
-        );
+        const handle = bridge();
+        if (typeof handle.webglUploadDomImageRect === "function") {
+          handle.webglUploadDomImageRect(
+            this.#id,
+            target,
+            level,
+            internalFormat,
+            width,
+            height,
+            depth,
+            format,
+            type,
+            sub,
+            is3d,
+            x,
+            y,
+            z,
+            id,
+          );
+        } else if (!is3d) {
+          handle.webglUploadDomImage(
+            this.#id,
+            target,
+            level,
+            internalFormat,
+            format,
+            type,
+            sub,
+            x,
+            y,
+            id,
+          );
+        }
       } catch {}
       return;
     }
@@ -1728,34 +1843,64 @@ class WebGlContextBase {
       const pixels = bitmapPixels(source);
       const cmd = this.#b();
       if (pixels) {
+        const w = width ?? pixels.width;
+        const h = height ?? pixels.height;
+        const handle = bridge();
+        if (typeof handle.webglUploadRgba8 === "function") {
+          if (!this.#syncReady()) return;
+          try {
+            handle.webglUploadRgba8(
+              this.#id,
+              target,
+              level,
+              internalFormat,
+              w,
+              h,
+              depth,
+              format,
+              type,
+              sub,
+              is3d,
+              x,
+              y,
+              z,
+              pixels.width,
+              pixels.height,
+              pixels.data,
+              true,
+            );
+          } catch {}
+          return;
+        }
+        if (is3d) {
+          if (sub) {
+            cmd.texSubImage3D(
+              target,
+              level,
+              x,
+              y,
+              z,
+              w,
+              h,
+              depth,
+              format,
+              type,
+              pixels.data,
+            );
+          } else {
+            cmd.texImage3D(target, level, internalFormat, w, h, depth, format, type, pixels.data);
+          }
+          return;
+        }
         if (sub) {
-          cmd.texSubImage2D(
-            target,
-            level,
-            x,
-            y,
-            pixels.width,
-            pixels.height,
-            format,
-            type,
-            pixels.data,
-          );
+          cmd.texSubImage2D(target, level, x, y, w, h, format, type, pixels.data);
         } else {
-          cmd.texImage2D(
-            target,
-            level,
-            internalFormat,
-            pixels.width,
-            pixels.height,
-            format,
-            type,
-            pixels.data,
-          );
+          cmd.texImage2D(target, level, internalFormat, w, h, format, type, pixels.data);
         }
         return;
       }
       // A closed or unreadable bitmap uploads no pixels rather than a blank level.
-      if (sub) return;
+      if (sub || is3d) return;
       cmd.texImage2D(target, level, internalFormat, 0, 0, format, type, null);
       return;
     }
@@ -1764,19 +1909,47 @@ class WebGlContextBase {
     if (image) {
       const data = image.data as ArrayBufferView;
       const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      const w = width ?? image.width;
+      const h = height ?? image.height;
+      const handle = bridge();
+      if (typeof handle.webglUploadRgba8 === "function") {
+        if (!this.#syncReady()) return;
+        try {
+          handle.webglUploadRgba8(
+            this.#id,
+            target,
+            level,
+            internalFormat,
+            w,
+            h,
+            depth,
+            format,
+            type,
+            sub,
+            is3d,
+            x,
+            y,
+            z,
+            image.width,
+            image.height,
+            bytes,
+            false,
+          );
+        } catch {}
+        return;
+      }
+      if (is3d) {
+        if (sub) {
+          cmd.texSubImage3D(target, level, x, y, z, w, h, depth, format, type, bytes);
+        } else {
+          cmd.texImage3D(target, level, internalFormat, w, h, depth, format, type, bytes);
+        }
+        return;
+      }
       if (sub) {
-        cmd.texSubImage2D(target, level, x, y, image.width, image.height, format, type, bytes);
+        cmd.texSubImage2D(target, level, x, y, w, h, format, type, bytes);
       } else {
-        cmd.texImage2D(
-          target,
-          level,
-          internalFormat,
-          image.width,
-          image.height,
-          format,
-          type,
-          bytes,
-        );
+        cmd.texImage2D(target, level, internalFormat, w, h, format, type, bytes);
       }
       return;
     }
@@ -3166,6 +3339,10 @@ class WebGlContextBase {
     ) {
       return;
     }
+    if (args.length === 9 && isTexImageSource(data)) {
+      this.#upload(target, level, internalFormat, format, type, false, 0, 0, data, width, height);
+      return;
+    }
     this.#b().texImage2D(
       target,
       level,
@@ -3206,6 +3383,10 @@ class WebGlContextBase {
     if (
       this.#texSubImage2DBoa(target, level, x, y, width, height, format, type, data, srcOffset ?? 0)
     ) {
+      return;
+    }
+    if (args.length === 9 && isTexImageSource(data)) {
+      this.#upload(target, level, format, format, type, true, x, y, data, width, height);
       return;
     }
     const bytes = bytesOf(data, srcOffset);
@@ -4334,6 +4515,44 @@ export class WebGL2RenderingContext extends WebGlContextBase {
 
   texImage3D(...args: unknown[]): void {
     const cmd = this.__ksBase.cmd;
+    if (args.length === 10 && isTexImageSource(args[9])) {
+      this.__ksBase.upload(
+        toInt(args[0]),
+        toInt(args[1]),
+        toInt(args[2]),
+        toInt(args[7]),
+        toInt(args[8]),
+        false,
+        0,
+        0,
+        args[9],
+        toInt(args[3]),
+        toInt(args[4]),
+        toInt(args[5]),
+        0,
+        true,
+      );
+      return;
+    }
+    if (args.length === 9 && isTexImageSource(args[8])) {
+      this.__ksBase.upload(
+        toInt(args[0]),
+        toInt(args[1]),
+        toInt(args[2]),
+        toInt(args[6]),
+        toInt(args[7]),
+        false,
+        0,
+        0,
+        args[8],
+        toInt(args[3]),
+        toInt(args[4]),
+        toInt(args[5]),
+        0,
+        true,
+      );
+      return;
+    }
     if (args.length >= 10) {
       const srcOffset = args.length >= 11 ? toInt(args[10]) : undefined;
       cmd.texImage3D(
@@ -4390,6 +4609,25 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   texSubImage3D(...args: unknown[]): void {
     const cmd = this.__ksBase.cmd;
     const source = args[10];
+    if (isTexImageSource(source)) {
+      this.__ksBase.upload(
+        toInt(args[0]),
+        toInt(args[1]),
+        toInt(args[8]),
+        toInt(args[8]),
+        toInt(args[9]),
+        true,
+        toInt(args[2]),
+        toInt(args[3]),
+        source,
+        toInt(args[5]),
+        toInt(args[6]),
+        toInt(args[7]),
+        toInt(args[4]),
+        true,
+      );
+      return;
+    }
     const bytes = bytesOf(source, args.length >= 12 ? toInt(args[11]) : undefined);
     if (bytes) {
       cmd.texSubImage3D(
