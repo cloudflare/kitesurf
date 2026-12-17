@@ -840,7 +840,7 @@ fn micro_tape_tracks_temp_bounds() {
 fn micro_tape_stays_compact() {
     let size = core::mem::size_of::<NativeFragKernel>();
     println!("size_of::<NativeFragKernel>() = {size}");
-    // 122 five-byte micro-ops plus the constant window, UV deltas and output operands.
+    // 109 five-byte micro-ops plus the constant window, UV deltas and output operands.
     assert!(size <= 720, "kernel is {size} bytes");
 }
 
@@ -3295,4 +3295,404 @@ void main() {
         .iter()
         .any(|op| op.kind() & 0x9f == K_EXT && op.c() == EXT_VMINS));
     check_kernel_parity(&live, &kernel, 64);
+}
+
+const SKIN_PCF_GROUND_VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+uniform mat4 uViewProj;
+uniform mat4 uModel;
+uniform mat4 uLightViewProj;
+out vec3 vWorld;
+out vec4 vShadowCoord;
+void main() {
+  vec4 world = uModel * vec4(aPos, 1.0);
+  vWorld = world.xyz;
+  vShadowCoord = uLightViewProj * world;
+  gl_Position = uViewProj * world;
+}"#;
+
+const SKIN_PCF_GROUND_FS: &str = r#"#version 300 es
+precision highp float;
+in vec3 vWorld;
+in vec4 vShadowCoord;
+uniform sampler2D uShadowMap;
+uniform vec3 uLightPos;
+uniform vec3 uEye;
+uniform vec3 uBaseColor;
+out vec4 fragColor;
+float interleavedGradientNoise(vec2 p) {
+  vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
+  return fract(magic.z * fract(dot(p, magic.xy)));
+}
+float unpackDepth(vec4 v) {
+  return dot(v, vec4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 1.0 / 16581375.0));
+}
+float pcf5(vec3 proj, float bias, vec2 fragCoord) {
+  vec2 texel = vec2(1.0 / 256.0);
+  float angle = interleavedGradientNoise(fragCoord) * 6.2831853;
+  float s = sin(angle);
+  float c = cos(angle);
+  vec2 r = vec2(c, s) * texel * 1.5;
+  float sum = 0.0;
+  sum += step(proj.z - bias, unpackDepth(texture(uShadowMap, proj.xy)));
+  sum += step(proj.z - bias, unpackDepth(texture(uShadowMap, proj.xy + vec2(r.x, r.y))));
+  sum += step(proj.z - bias, unpackDepth(texture(uShadowMap, proj.xy + vec2(-r.y, r.x))));
+  sum += step(proj.z - bias, unpackDepth(texture(uShadowMap, proj.xy + vec2(-r.x, -r.y))));
+  sum += step(proj.z - bias, unpackDepth(texture(uShadowMap, proj.xy + vec2(r.y, -r.x))));
+  return sum * 0.2;
+}
+void main() {
+  vec3 N = normalize(vec3(0.0, 1.0, 0.0));
+  vec3 L = normalize(uLightPos - vWorld);
+  vec3 V = normalize(uEye - vWorld);
+  vec3 H = normalize(L + V);
+  float diff = max(dot(N, L), 0.0);
+  float sp = max(dot(N, H), 0.0);
+  sp = sp * sp;
+  sp = sp * sp;
+  sp = sp * sp;
+  vec3 proj = vShadowCoord.xyz / vShadowCoord.w;
+  proj = proj * 0.5 + 0.5;
+  float shadow = pcf5(proj, 0.003, gl_FragCoord.xy);
+  vec3 col = uBaseColor * (0.15 + 0.85 * diff * shadow) + vec3(0.3, 0.32, 0.35) * sp * shadow;
+  fragColor = vec4(col, 1.0);
+}"#;
+
+const DEFERRED_LIGHT_VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+uniform mat4 uProj;
+uniform mat4 uModel;
+void main() {
+  gl_Position = uProj * uModel * vec4(aPos, 1.0);
+}"#;
+
+const DEFERRED_LIGHT_FS: &str = r#"#version 300 es
+precision highp float;
+uniform sampler2D uAlbedo;
+uniform sampler2D uNormalPos;
+uniform vec2 uInvRes;
+uniform vec2 uProjScale;
+uniform vec3 uLightPosView;
+uniform vec3 uLightDir;
+uniform vec3 uLightColor;
+uniform float uRange;
+uniform float uCosInner;
+uniform float uCosOuter;
+out vec4 fragColor;
+void main() {
+  vec2 uv = gl_FragCoord.xy * uInvRes;
+  vec4 albedo = texture(uAlbedo, uv);
+  if (albedo.a < 0.5) {
+    discard;
+  }
+  vec4 np = texture(uNormalPos, uv);
+  float d = np.a;
+  vec2 ndc = uv * 2.0 - 1.0;
+  vec3 p = vec3(ndc.x * d / uProjScale.x, ndc.y * d / uProjScale.y, -d);
+  vec3 N = normalize(np.xyz);
+  vec3 toLight = uLightPosView - p;
+  float dist = length(toLight);
+  vec3 L = toLight / max(dist, 0.0001);
+  float att = clamp(1.0 - dist / uRange, 0.0, 1.0);
+  att *= att;
+  vec3 fromLight = -L;
+  float cosAngle = dot(fromLight, uLightDir);
+  float spot = smoothstep(uCosOuter, uCosInner, cosAngle);
+  float diff = max(dot(N, L), 0.0);
+  float halo = max(dot(N, L) * 0.5 + 0.5, 0.0);
+  vec3 contrib = albedo.rgb * uLightColor * (diff + 0.15 * halo) * att * spot;
+  fragColor = vec4(contrib, 0.0);
+}"#;
+
+const GLASS_VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+uniform mat4 uViewProj;
+uniform mat4 uModel;
+uniform mat3 uNormalMat;
+out vec3 vWorld;
+out vec3 vNormal;
+void main() {
+  vec4 world = uModel * vec4(aPos, 1.0);
+  vWorld = world.xyz;
+  vNormal = uNormalMat * aNormal;
+  gl_Position = uViewProj * vec4(aPos, 1.0);
+}"#;
+
+const GLASS_FS: &str = r#"#version 300 es
+precision highp float;
+in vec3 vWorld;
+in vec3 vNormal;
+uniform samplerCube uEnv;
+uniform vec3 uEye;
+uniform vec3 uLightDir;
+uniform float uIor;
+out vec4 fragColor;
+void main() {
+  vec3 N = normalize(vNormal);
+  vec3 V = normalize(uEye - vWorld);
+  vec3 I = -V;
+  float ndv = max(dot(N, V), 0.0);
+  vec3 refrR = refract(I, N, 1.0 / (uIor - 0.06));
+  vec3 refrG = refract(I, N, 1.0 / uIor);
+  vec3 refrB = refract(I, N, 1.0 / (uIor + 0.06));
+  vec3 refrCol = vec3(
+    texture(uEnv, refrR).r,
+    texture(uEnv, refrG).g,
+    texture(uEnv, refrB).b
+  );
+  vec3 R = reflect(I, N);
+  vec3 reflCol = texture(uEnv, R).rgb;
+  float fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+  vec3 col = mix(refrCol * 1.15, reflCol, fresnel);
+  vec3 L = normalize(uLightDir);
+  vec3 H = normalize(L + V);
+  float spec = pow(max(dot(N, H), 0.0), 72.0);
+  col += vec3(1.0, 0.98, 0.94) * spec * 1.4;
+  float alpha = clamp(0.42 + fresnel * 0.5 + spec, 0.0, 1.0);
+  fragColor = vec4(col * alpha, alpha);
+}"#;
+
+fn webgl2_program(vs: &str, fs: &str, attribs: &[(&str, u32)]) -> CompiledProgram {
+    let attrs: Vec<(String, u32)> = attribs
+        .iter()
+        .map(|&(name, loc)| (name.to_string(), loc))
+        .collect();
+    compile_and_link(vs, fs, GlApi::WebGl2, &attrs).expect("program links")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ctx_eval_parity(
+    prog: &CompiledProgram,
+    kernel: &NativeFragKernel,
+    vm: &mut ShaderVm,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    frag_x: Lane16,
+    frag_y: Lane16,
+    active: Lane16,
+) -> ([[Lane16; 4]; 1], [[Lane16; 4]; 1], u16) {
+    let sampler = GradientSampler;
+    let builtins = FragmentBuiltins {
+        frag_coord_x: frag_x,
+        frag_coord_y: frag_y,
+        frag_coord_z: Lane16::splat_f32(0.5),
+        frag_coord_w: Lane16::splat_f32(1.0),
+        front_facing: Lane16::all_ones(),
+        point_coord_x: Lane16::zero(),
+        point_coord_y: Lane16::zero(),
+    };
+    let aux = TapeAux {
+        frag_x: &frag_x.0,
+        frag_y: &frag_y.0,
+        deriv_scale: 1.0,
+    };
+    vm.init_draw(&prog.fs, uniforms, &sampler);
+    let mut vm_out = [[Lane16::zero(); 4]; 1];
+    let alive = vm.exec_fragment(
+        &prog.fs,
+        uniforms,
+        &sampler,
+        &builtins,
+        inputs,
+        active,
+        &mut vm_out,
+    );
+    let mut native_out = [[Lane16::zero(); 4]; 1];
+    let mut discard_mask = 0u16;
+    let mut regs = [Lane16::zero(); 32];
+    let ok = if kernel.uses_discard() {
+        kernel.eval_color_discard_ctx(
+            inputs,
+            uniforms,
+            &sampler,
+            active,
+            &mut native_out,
+            &mut discard_mask,
+            &mut regs,
+            Some(&aux),
+        )
+    } else {
+        kernel.eval_color_ctx(
+            inputs,
+            uniforms,
+            &sampler,
+            active,
+            &mut native_out,
+            &mut regs,
+            Some(&aux),
+        )
+    };
+    assert!(ok, "native kernel fell back to the VM");
+    let active_bits = lane16_bits(active);
+    if kernel.uses_discard() {
+        let want = active_bits & !lane16_bits(alive);
+        assert_eq!(discard_mask, want, "discard mask differs from the VM");
+    }
+    for ch in 0..4 {
+        let native = bits(native_out[0][ch]);
+        let expected = bits(vm_out[0][ch]);
+        for lane in 0..16 {
+            if active_bits & (1 << lane) == 0 || discard_mask & (1 << lane) != 0 {
+                continue;
+            }
+            assert_eq!(native[lane], expected[lane], "channel {ch} lane {lane}");
+        }
+    }
+    (vm_out, native_out, discard_mask)
+}
+
+fn ctx_parity(prog: &CompiledProgram, kernel: &NativeFragKernel, rounds: u32) -> bool {
+    let mut rng = Rng(0x7f4a_7c15);
+    let mut vm = ShaderVm::new();
+    let mut saw_discard = false;
+    for round in 0..rounds {
+        let frag_x = Lane16::from_array(core::array::from_fn(|lane| {
+            (round as f32 * 0.37 + lane as f32 * 1.13) % 97.0 + 0.5
+        }));
+        let frag_y = Lane16::from_array(core::array::from_fn(|lane| {
+            (round as f32 * 0.21 + lane as f32 * 0.73) % 89.0 + 0.25
+        }));
+        let uniforms = uniforms_for(prog, &mut rng);
+        let inputs = inputs_for(prog, &mut rng);
+        let active = if round % 3 == 0 {
+            mask_from_bits(0x3653)
+        } else {
+            Lane16::all_ones()
+        };
+        let (_, _, mask) = ctx_eval_parity(
+            prog, kernel, &mut vm, &inputs, &uniforms, frag_x, frag_y, active,
+        );
+        saw_discard |= mask != 0;
+    }
+    saw_discard
+}
+
+#[test]
+fn skinning_pcf_ground_is_a_micro_tape_and_matches_the_vm() {
+    let prog = webgl2_program(SKIN_PCF_GROUND_VS, SKIN_PCF_GROUND_FS, &[("aPos", 0)]);
+    let kernel = recognize(&prog, true).expect("skinning ground recognized");
+    let NativeFragKernel::Micro(tape) = kernel else {
+        panic!("expected a micro tape");
+    };
+    assert!(tape.uses_aux());
+    assert!(usize::from(tape.len) <= MAX_TAPE_OPS);
+    assert!(
+        tape.num_temps <= 16,
+        "skinning ground temps={}",
+        tape.num_temps
+    );
+    ctx_parity(&prog, &kernel, 24);
+    assert_eq!(prog.total_varying_slots, 7);
+    let mut rng = Rng(0x51ed_270b);
+    let uniforms = uniforms_for(&prog, &mut rng);
+    let frag_x = Lane16::from_array(core::array::from_fn(|lane| 12.5 + lane as f32 * 0.75));
+    let frag_y = Lane16::from_array(core::array::from_fn(|lane| 30.25 - lane as f32 * 0.5));
+    let mut vm = ShaderVm::new();
+    let mut colors = Vec::new();
+    for z in [-2.0f32, 4.0] {
+        let mut inputs = inputs_for(&prog, &mut rng);
+        inputs[3] = Lane16::splat_f32(0.25);
+        inputs[4] = Lane16::splat_f32(0.5);
+        inputs[5] = Lane16::splat_f32(z);
+        inputs[6] = Lane16::splat_f32(1.0);
+        let (_, native_out, _) = ctx_eval_parity(
+            &prog,
+            &kernel,
+            &mut vm,
+            &inputs,
+            &uniforms,
+            frag_x,
+            frag_y,
+            Lane16::all_ones(),
+        );
+        colors.push([
+            bits(native_out[0][0]),
+            bits(native_out[0][1]),
+            bits(native_out[0][2]),
+        ]);
+    }
+    assert_ne!(colors[0], colors[1], "shadow hit and miss must differ");
+}
+
+#[test]
+fn deferred_spotlights_light_pass_packs_16_temps_and_matches_the_vm() {
+    let prog = webgl2_program(DEFERRED_LIGHT_VS, DEFERRED_LIGHT_FS, &[("aPos", 0)]);
+    assert_eq!(
+        recognize(&prog, true),
+        None,
+        "default recognize rejects discard"
+    );
+    let kernel = recognize_opts(&prog, true, true).expect("discard light pass recognized");
+    let NativeFragKernel::Micro(tape) = kernel else {
+        panic!("expected a micro tape");
+    };
+    assert!(tape.has_discard());
+    assert!(tape.uses_aux());
+    assert!(
+        tape.num_temps <= 16,
+        "deferred light temps={}",
+        tape.num_temps
+    );
+    assert!(
+        ctx_parity(&prog, &kernel, 24),
+        "light pass must discard lanes"
+    );
+}
+
+#[test]
+fn env_refract_glass_is_a_micro_tape_and_matches_the_vm() {
+    let prog = webgl2_program(GLASS_VS, GLASS_FS, &[("aPos", 0), ("aNormal", 1)]);
+    let kernel = recognize(&prog, true).expect("glass recognized");
+    let NativeFragKernel::Micro(tape) = kernel else {
+        panic!("expected a micro tape");
+    };
+    assert!(usize::from(tape.len) <= MAX_TAPE_OPS);
+    assert!(usize::from(tape.num_temps) <= MAX_TEMPS);
+    ctx_parity(&prog, &kernel, 16);
+}
+
+#[test]
+fn sixteen_plus_live_temps_stay_on_the_wide_tape_and_match_the_vm() {
+    const VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+out vec3 vA;
+out vec3 vB;
+void main() {
+  vA = aNormal;
+  vB = aPos;
+  gl_Position = vec4(aPos, 1.0);
+}"#;
+    const FS: &str = r#"#version 300 es
+precision highp float;
+in vec3 vA;
+in vec3 vB;
+out vec4 fragColor;
+void main() {
+  vec3 a0 = normalize(vA);
+  vec3 a1 = normalize(vB);
+  vec3 a2 = normalize(vA + vB);
+  vec3 a3 = normalize(vA - vB);
+  vec3 a4 = normalize(vA * 1.3 + vB * 0.7);
+  vec3 a5 = normalize(vA * 0.7 - vB * 1.3);
+  vec3 s = a0 * 1.0 + a1 * 2.0 + a2 * 3.0 + a3 * 4.0 + a4 * 5.0 + a5 * 6.0;
+  fragColor = vec4(s, 1.0);
+}"#;
+    let prog = webgl2_program(VS, FS, &[("aPos", 0), ("aNormal", 1)]);
+    let kernel = recognize(&prog, true).expect("wide shader recognized");
+    let NativeFragKernel::Micro(tape) = kernel else {
+        panic!("expected a micro tape");
+    };
+    assert!(
+        tape.num_temps > 16,
+        "negative control must need >16 live temps, got {}",
+        tape.num_temps
+    );
+    assert!(usize::from(tape.num_temps) <= MAX_TEMPS);
+    check_kernel_parity(&prog, &kernel, 32);
 }

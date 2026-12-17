@@ -289,11 +289,12 @@ const MAX_TEMPS: usize = 32;
 /// Fixed 32-lane temporary file shared by every tape kernel.
 type TapeRegs = [Lane16; MAX_TEMPS];
 /// Longest tape a kernel stores; covers the 23-tap UnrealBloom Gaussian blur.
-const MAX_TAPE_OPS: usize = 122;
+const MAX_TAPE_OPS: usize = 109;
 /// Most texture samples a tape may carry; covers the 23-tap UnrealBloom Gaussian blur.
 const MAX_TAPE_SAMPLES: u8 = 24;
-/// Largest window of literal constants a tape can address.
-const MAX_TAPE_CONSTS: usize = 16;
+/// Largest window of literal constants a tape can address. Power of two so the operand
+/// decoder masks a six-bit constant slot with `MAX_TAPE_CONSTS - 1`.
+const MAX_TAPE_CONSTS: usize = 32;
 /// Most outlined ops an unfused ALU tape may carry before the VM's packed path is faster;
 /// keeps heavy vector shaders like MSDF UI on `fast_op::run`. Sample tapes are exempt.
 const MAX_WIDE_UNFUSED_OPS: usize = 48;

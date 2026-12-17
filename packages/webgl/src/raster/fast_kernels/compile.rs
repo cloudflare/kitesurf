@@ -1605,7 +1605,687 @@ fn encode_tape_ops(
         tape.flags |= FLAG_USES_AUX;
     }
     tape.uv_delta_count = delta_count as u8;
+    if let Some(new_max) = compact_tape_temps(tape, *op_len) {
+        tape.num_temps = new_max;
+    }
     Some(())
+}
+
+/// Which operand byte of a micro-op carries a temporary run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TempField {
+    A,
+    B,
+    C,
+    /// The destination run read back in place by a fused accumulate op.
+    Dst,
+}
+
+/// One temporary run read or written by a micro-op, with the event id per lane.
+#[derive(Clone, Copy)]
+struct TempRun {
+    field: TempField,
+    base: u8,
+    lanes: u8,
+    events: [u16; 4],
+}
+
+impl TempRun {
+    const NONE: Self = Self {
+        field: TempField::A,
+        base: 0,
+        lanes: 0,
+        events: [0; 4],
+    };
+}
+
+/// Decoded temporary reads and writes of one micro-op.
+#[derive(Clone, Copy)]
+struct OpTemps {
+    reads: [TempRun; 8],
+    read_count: u8,
+    write: Option<TempRun>,
+}
+
+impl OpTemps {
+    const NONE: Self = Self {
+        reads: [TempRun::NONE; 8],
+        read_count: 0,
+        write: None,
+    };
+}
+
+/// One temporary value written by a micro-op and its live range.
+struct TempEvent {
+    old_start: u8,
+    lanes: u8,
+    start: usize,
+    ends: [usize; 4],
+}
+
+impl TempEvent {
+    fn touch(&mut self, slot: u8, at: usize) {
+        if slot >= self.old_start && slot < self.old_start + self.lanes {
+            let lane = usize::from(slot - self.old_start);
+            self.ends[lane] = self.ends[lane].max(at);
+        }
+    }
+}
+
+/// A contiguous run of temporary events that must stay adjacent after compaction.
+struct TempGroup {
+    old_start: u8,
+    width: u8,
+    start: usize,
+    new_base: u8,
+}
+
+fn temp_read(
+    field: TempField,
+    src: u8,
+    lanes: u8,
+    reads: &mut [TempRun; 8],
+    count: &mut usize,
+) -> Option<()> {
+    if lanes == 0 || src >= 64 {
+        return Some(());
+    }
+    if lanes > 4 || usize::from(src & 63) + usize::from(lanes) > MAX_TEMPS {
+        return None;
+    }
+    let slot = reads.get_mut(*count)?;
+    *slot = TempRun {
+        field,
+        base: src & 63,
+        lanes,
+        events: [0; 4],
+    };
+    *count += 1;
+    Some(())
+}
+
+/// Decodes the temporary runs one micro-op reads and writes, matching the evaluator arms.
+fn decode_op_temps(op: &MicroOp) -> Option<OpTemps> {
+    let full = op.kind();
+    let kind = full & 0x1f;
+    let width = ((full >> 5) & 3) + 1;
+    let flag = full & 0x80 != 0;
+    let mut out = OpTemps::NONE;
+    let mut count = 0usize;
+    {
+        let mut push = |field: TempField, src: u8, lanes: u8| -> Option<()> {
+            temp_read(field, src, lanes, &mut out.reads, &mut count)
+        };
+        let mut write = |base: u8, lanes: u8| -> Option<()> {
+            if lanes == 0 {
+                return Some(());
+            }
+            if lanes > 4 || usize::from(base) + usize::from(lanes) > MAX_TEMPS {
+                return None;
+            }
+            out.write = Some(TempRun {
+                field: TempField::Dst,
+                base,
+                lanes,
+                events: [0; 4],
+            });
+            Some(())
+        };
+        match kind {
+            K_MOV | K_NEG => {
+                push(TempField::A, op.a(), 1)?;
+                write(op.dst(), 1)?;
+            }
+            K_CMP | K_AND => {
+                push(TempField::A, op.a(), 1)?;
+                push(TempField::B, op.b(), 1)?;
+                write(op.dst(), 1)?;
+            }
+            K_ADD | K_SUB | K_MUL | K_DIV | K_MAX | K_MIN => {
+                if flag && kind == K_MIN {
+                    push(TempField::A, op.a(), width)?;
+                    push(TempField::B, op.b(), 1)?;
+                    push(TempField::C, op.c(), 1)?;
+                    write(op.dst(), width)?;
+                } else if flag && (kind == K_MUL || kind == K_DIV) {
+                    push(TempField::A, op.a(), width)?;
+                    push(TempField::B, op.b(), width)?;
+                    push(TempField::C, op.c(), width)?;
+                    write(op.dst(), width)?;
+                } else if flag {
+                    return None;
+                } else if width == 1 {
+                    push(TempField::A, op.a(), 1)?;
+                    push(TempField::B, op.b(), 1)?;
+                    write(op.dst(), 1)?;
+                } else {
+                    push(TempField::A, op.a(), width)?;
+                    push(TempField::B, op.b(), width)?;
+                    write(op.dst(), width)?;
+                }
+            }
+            K_VADD | K_VSUB | K_VMUL | K_VMULS => {
+                if flag {
+                    push(TempField::A, op.a(), width)?;
+                    push(TempField::B, op.b(), 1)?;
+                    push(TempField::C, op.c(), 1)?;
+                    write(op.dst(), width)?;
+                } else if kind == K_VMULS {
+                    push(TempField::A, op.a(), width)?;
+                    push(TempField::B, op.b(), 1)?;
+                    write(op.dst(), width)?;
+                } else {
+                    push(TempField::A, op.a(), width)?;
+                    push(TempField::B, op.b(), width)?;
+                    write(op.dst(), width)?;
+                }
+            }
+            K_VFMADD => {
+                push(TempField::A, op.a(), width)?;
+                push(TempField::B, op.b(), width)?;
+                push(TempField::C, op.c(), width)?;
+                write(op.dst(), width)?;
+            }
+            K_VFMADDS => {
+                push(TempField::A, op.a(), width)?;
+                push(TempField::B, op.b(), 1)?;
+                push(TempField::C, op.c(), width)?;
+                write(op.dst(), width)?;
+            }
+            K_SELECT => {
+                if flag {
+                    push(TempField::A, op.a(), 1)?;
+                    push(TempField::B, op.b(), width)?;
+                    push(TempField::C, op.c(), width)?;
+                    write(op.dst(), width)?;
+                } else {
+                    push(TempField::A, op.a(), 1)?;
+                    push(TempField::B, op.b(), 1)?;
+                    push(TempField::C, op.c(), 1)?;
+                    write(op.dst(), 1)?;
+                }
+            }
+            K_CLAMP => {
+                push(TempField::A, op.a(), 1)?;
+                push(TempField::B, op.b(), 1)?;
+                push(TempField::C, op.c(), 1)?;
+                write(op.dst(), 1)?;
+            }
+            K_POW => {
+                if flag {
+                    push(TempField::A, op.a(), width)?;
+                    push(TempField::B, op.b(), width)?;
+                    push(TempField::C, op.c(), 1)?;
+                    write(op.dst(), width)?;
+                } else {
+                    push(TempField::A, op.a(), 1)?;
+                    push(TempField::B, op.b(), 1)?;
+                    write(op.dst(), 1)?;
+                }
+            }
+            K_MULADD => {
+                if flag {
+                    push(TempField::A, op.a(), 1)?;
+                    push(TempField::B, op.b(), 1)?;
+                    push(TempField::C, op.c(), 1)?;
+                    write(op.dst(), 1)?;
+                } else {
+                    push(TempField::A, op.a(), width)?;
+                    push(TempField::B, op.b(), 1)?;
+                    push(TempField::C, op.c(), width)?;
+                    write(op.dst(), width)?;
+                }
+            }
+            K_SQRT | K_RSQRT => {
+                if kind == K_SQRT && flag {
+                    push(TempField::A, op.a(), 1)?;
+                    push(TempField::B, op.b(), 1)?;
+                } else {
+                    push(TempField::A, op.a(), 1)?;
+                }
+                write(op.dst(), 1)?;
+            }
+            K_DOT3 => {
+                push(TempField::A, op.a(), 3)?;
+                push(TempField::B, op.b(), 3)?;
+                write(op.dst(), 1)?;
+            }
+            K_NORM3 => {
+                push(TempField::A, op.a(), 3)?;
+                write(op.dst(), 3)?;
+            }
+            K_NORM3_BIN => {
+                push(TempField::A, op.a(), 3)?;
+                push(TempField::B, op.b(), 3)?;
+                write(op.dst(), 3)?;
+            }
+            K_DOT3_MAX if !flag => {
+                push(TempField::A, op.a(), 3)?;
+                push(TempField::B, op.b(), 3)?;
+                push(TempField::C, op.c(), 1)?;
+                write(op.dst(), 1)?;
+            }
+            K_DOT3_MAX => match op.c() {
+                EXT_REFLECT3 => {
+                    push(TempField::A, op.a(), 3)?;
+                    push(TempField::B, op.b(), 3)?;
+                    write(op.dst(), 3)?;
+                }
+                EXT_SINCOS => {
+                    push(TempField::A, op.a(), 1)?;
+                    write(op.dst(), 2)?;
+                }
+                EXT_SAMPLE2D_LOD | EXT_SAMPLE_CUBE | EXT_SAMPLE2D_SHADOW => {
+                    push(TempField::A, op.a(), 3)?;
+                    write(op.dst(), width)?;
+                }
+                EXT_SAMPLE_CUBE_LOD => {
+                    push(TempField::A, op.a(), 4)?;
+                    write(op.dst(), width)?;
+                }
+                EXT_MUL_SIN | EXT_MUL_COS => {
+                    push(TempField::A, op.a(), 1)?;
+                    push(TempField::B, op.b(), 1)?;
+                    write(op.dst(), 1)?;
+                }
+                EXT_VADDS | EXT_VSUBS | EXT_VSUBR | EXT_VMAXS | EXT_VMINS | EXT_VDIVS
+                | EXT_VSTEPS | EXT_VSTEPR | EXT_VDIVR => {
+                    push(TempField::A, op.a(), width)?;
+                    push(TempField::B, op.b(), 1)?;
+                    write(op.dst(), width)?;
+                }
+                EXT_VNEG..=EXT_VCOS => {
+                    push(TempField::A, op.a(), width)?;
+                    write(op.dst(), width)?;
+                }
+                EXT_SIN | EXT_COS | EXT_ABS | EXT_FLOOR | EXT_FRACT | EXT_EXP | EXT_EXP2
+                | EXT_LOG | EXT_LOG2 | EXT_DFDX | EXT_DFDY | EXT_FWIDTH => {
+                    push(TempField::A, op.a(), 1)?;
+                    write(op.dst(), 1)?;
+                }
+                EXT_FRAG_X | EXT_FRAG_Y => {
+                    write(op.dst(), 1)?;
+                }
+                _ => return None,
+            },
+            K_SAMPLE2D => {
+                push(TempField::A, op.a(), 1)?;
+                push(TempField::B, op.b(), 1)?;
+                write(op.dst(), 4)?;
+            }
+            K_SAMPLE2D_MULS | K_SAMPLE2D_MADD => {
+                let base = op.dst() & 31;
+                push(TempField::A, op.a(), 1)?;
+                push(TempField::B, op.b(), 1)?;
+                push(TempField::C, op.c(), 1)?;
+                if kind == K_SAMPLE2D_MADD {
+                    push(TempField::Dst, base, width)?;
+                }
+                write(base, width)?;
+            }
+            K_LOAD => {
+                write(op.dst(), width)?;
+            }
+            K_DISCARD_IF => {
+                push(TempField::A, op.a(), 1)?;
+            }
+            K_DISCARD_CMP => {
+                push(TempField::A, op.a(), 1)?;
+                push(TempField::B, op.b(), 1)?;
+            }
+            _ => return None,
+        }
+    }
+    out.read_count = count as u8;
+    Some(out)
+}
+
+fn uf_find(parent: &mut [u16], x: u16) -> u16 {
+    let mut root = x;
+    while parent[usize::from(root)] != root {
+        root = parent[usize::from(root)];
+    }
+    let mut cur = x;
+    while parent[usize::from(cur)] != root {
+        let next = parent[usize::from(cur)];
+        parent[usize::from(cur)] = root;
+        cur = next;
+    }
+    root
+}
+
+fn uf_union(parent: &mut [u16], a: u16, b: u16) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra != rb {
+        parent[usize::from(rb)] = ra;
+    }
+}
+
+fn map_temp_slot(
+    old_slot: u8,
+    event: u16,
+    events: &[TempEvent],
+    event_group: &[u16],
+    groups: &[TempGroup],
+    limit: usize,
+) -> Option<u8> {
+    let e = events.get(usize::from(event))?;
+    if old_slot < e.old_start || old_slot >= e.old_start.checked_add(e.lanes)? {
+        return None;
+    }
+    let group = *event_group.get(usize::from(event))?;
+    let grp = groups.get(usize::from(group))?;
+    if old_slot < grp.old_start || old_slot >= grp.old_start.checked_add(grp.width)? {
+        return None;
+    }
+    let slot = usize::from(grp.new_base) + usize::from(old_slot - grp.old_start);
+    (slot < limit).then_some(slot as u8)
+}
+
+fn map_temp_run(
+    run: &TempRun,
+    events: &[TempEvent],
+    event_group: &[u16],
+    groups: &[TempGroup],
+    limit: usize,
+) -> Option<u8> {
+    let mut base = None;
+    for k in 0..usize::from(run.lanes) {
+        let old_slot = run.base.checked_add(k as u8)?;
+        let slot = map_temp_slot(old_slot, run.events[k], events, event_group, groups, limit)?;
+        match base {
+            None => base = Some(slot),
+            Some(b) if usize::from(b) + k == usize::from(slot) => {}
+            _ => return None,
+        }
+    }
+    base
+}
+
+/// Renumbers tape temporaries over their live ranges so dense indices fit the 16-temp path.
+fn compact_tape_temps(tape: &mut MicroTape, op_len: usize) -> Option<u8> {
+    let ops = &tape.ops[..op_len];
+    if ops.is_empty() {
+        return None;
+    }
+    let mut current = [u16::MAX; MAX_TEMPS];
+    let mut events: Vec<TempEvent> = Vec::new();
+    let mut parent: Vec<u16> = Vec::new();
+    let mut metas: Vec<OpTemps> = Vec::with_capacity(ops.len());
+    let mut delta_events = [None; MAX_UV_DELTAS];
+    let mut out_events = [None; 4];
+    let mut uv_i = 0usize;
+    for (i, op) in ops.iter().enumerate() {
+        let mut access = decode_op_temps(op)?;
+        let kind = op.kind() & 0x1f;
+        let fused_sample = matches!(kind, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD);
+        if fused_sample && op.kind() & 0x80 != 0 {
+            let packed = *tape.uv_ops.get(uv_i)?;
+            uv_i += 1;
+            for nibble in [packed & 0x0f, packed >> 4] {
+                let id = usize::from(nibble & 7);
+                if id >= usize::from(tape.uv_delta_count) {
+                    return None;
+                }
+                let byte = tape.uv_deltas[id];
+                if byte >= 64 {
+                    continue;
+                }
+                let slot = usize::from(byte & 63);
+                let event = *current.get(slot)?;
+                if event == u16::MAX {
+                    return None;
+                }
+                match delta_events[id] {
+                    None => delta_events[id] = Some(event),
+                    Some(prev) if prev != event => return None,
+                    _ => {}
+                }
+                let e = events.get_mut(usize::from(event))?;
+                e.touch(byte & 63, i);
+            }
+        }
+        for r in 0..usize::from(access.read_count) {
+            let run = access.reads[r];
+            let mut lane_events = [0u16; 4];
+            for (k, slot_event) in lane_events
+                .iter_mut()
+                .enumerate()
+                .take(usize::from(run.lanes))
+            {
+                let slot = usize::from(run.base) + k;
+                let event = *current.get(slot)?;
+                if event == u16::MAX {
+                    return None;
+                }
+                *slot_event = event;
+                let e = events.get_mut(usize::from(event))?;
+                e.touch(slot as u8, i);
+            }
+            for k in 1..usize::from(run.lanes) {
+                uf_union(&mut parent, lane_events[0], lane_events[k]);
+            }
+            access.reads[r].events = lane_events;
+        }
+        if let Some(w) = access.write {
+            let in_place = (0..usize::from(access.read_count)).find(|&r| {
+                let rr = access.reads[r];
+                rr.field == TempField::Dst && rr.base == w.base && rr.lanes == w.lanes
+            });
+            if let Some(r) = in_place {
+                access.write = Some(access.reads[r]);
+            } else {
+                let event = u16::try_from(events.len()).ok()?;
+                events.push(TempEvent {
+                    old_start: w.base,
+                    lanes: w.lanes,
+                    start: i,
+                    ends: [i; 4],
+                });
+                parent.push(event);
+                let mut lane_events = [0u16; 4];
+                for (k, slot_event) in lane_events
+                    .iter_mut()
+                    .enumerate()
+                    .take(usize::from(w.lanes))
+                {
+                    let slot = usize::from(w.base) + k;
+                    if slot >= MAX_TEMPS {
+                        return None;
+                    }
+                    current[slot] = event;
+                    *slot_event = event;
+                }
+                access.write = Some(TempRun {
+                    field: TempField::Dst,
+                    base: w.base,
+                    lanes: w.lanes,
+                    events: lane_events,
+                });
+            }
+        }
+        metas.push(access);
+    }
+    for (id, event) in delta_events
+        .iter()
+        .enumerate()
+        .take(usize::from(tape.uv_delta_count))
+    {
+        if tape.uv_deltas[id] < 64 && event.is_none() {
+            return None;
+        }
+    }
+    for (ch, &byte) in tape.out.iter().enumerate() {
+        if byte >= 64 {
+            continue;
+        }
+        let slot = usize::from(byte & 63);
+        let event = *current.get(slot)?;
+        if event == u16::MAX {
+            return None;
+        }
+        out_events[ch] = Some(event);
+        let e = events.get_mut(usize::from(event))?;
+        e.touch(byte & 63, ops.len());
+    }
+    let mut roots = Vec::with_capacity(events.len());
+    for ev in 0..events.len() {
+        roots.push(uf_find(&mut parent, ev as u16));
+    }
+    let mut root_group = vec![u16::MAX; events.len()];
+    let mut groups: Vec<TempGroup> = Vec::new();
+    let mut lane_sums: Vec<u32> = Vec::new();
+    for (ev, &root) in roots.iter().enumerate() {
+        let group = if root_group[usize::from(root)] == u16::MAX {
+            let index = u16::try_from(groups.len()).ok()?;
+            root_group[usize::from(root)] = index;
+            let e = events.get(ev)?;
+            groups.push(TempGroup {
+                old_start: e.old_start,
+                width: e.lanes,
+                start: e.start,
+                new_base: 0,
+            });
+            lane_sums.push(0);
+            index
+        } else {
+            root_group[usize::from(root)]
+        };
+        let e = events.get(ev)?;
+        let grp = groups.get_mut(usize::from(group))?;
+        let lo = grp.old_start.min(e.old_start);
+        let hi = (u16::from(grp.old_start) + u16::from(grp.width))
+            .max(u16::from(e.old_start) + u16::from(e.lanes));
+        grp.old_start = lo;
+        grp.width = u8::try_from(hi - u16::from(lo)).ok()?;
+        grp.start = grp.start.min(e.start);
+        lane_sums[usize::from(group)] += u32::from(e.lanes);
+    }
+    let mut event_group = Vec::with_capacity(events.len());
+    for &root in &roots {
+        event_group.push(root_group[usize::from(root)]);
+    }
+    for (g, grp) in groups.iter().enumerate() {
+        if u32::from(grp.width) != lane_sums[g]
+            || usize::from(grp.old_start) + usize::from(grp.width) > MAX_TEMPS
+        {
+            return None;
+        }
+    }
+    let limit = if tape.needs_scratch() {
+        MAX_TEMPS - 4
+    } else {
+        MAX_TEMPS
+    };
+    let mut lane_ends: Vec<Vec<usize>> = groups
+        .iter()
+        .map(|g| vec![g.start; usize::from(g.width)])
+        .collect();
+    for (ev, e) in events.iter().enumerate() {
+        let group = usize::from(event_group[ev]);
+        let grp = groups.get(group)?;
+        let offset = usize::from(e.old_start.checked_sub(grp.old_start)?);
+        for k in 0..usize::from(e.lanes) {
+            let ends = lane_ends.get_mut(group)?.get_mut(offset + k)?;
+            *ends = (*ends).max(e.ends[k]);
+        }
+    }
+    let mut live: u32 = 0;
+    let mut allocated = vec![false; groups.len()];
+    let mut lane_live: Vec<Vec<bool>> = groups
+        .iter()
+        .map(|g| vec![false; usize::from(g.width)])
+        .collect();
+    let mut new_max = 0usize;
+    for i in 0..ops.len() {
+        for g in 0..groups.len() {
+            if !allocated[g] {
+                continue;
+            }
+            for k in 0..lane_live[g].len() {
+                if lane_live[g][k] && lane_ends[g][k] < i {
+                    lane_live[g][k] = false;
+                    live &= !(1u32 << (usize::from(groups[g].new_base) + k));
+                }
+            }
+        }
+        for g in 0..groups.len() {
+            if groups[g].start != i {
+                continue;
+            }
+            let width = groups[g].width;
+            if width == 0 || usize::from(width) > limit {
+                return None;
+            }
+            let base = (0..=limit - usize::from(width))
+                .find(|&base| live & run_mask(base as u8, width) == 0)?;
+            live |= run_mask(base as u8, width);
+            groups[g].new_base = base as u8;
+            allocated[g] = true;
+            for slot in lane_live[g].iter_mut() {
+                *slot = true;
+            }
+            new_max = new_max.max(base + usize::from(width));
+        }
+    }
+    if new_max == 0 || new_max >= usize::from(tape.num_temps) {
+        return None;
+    }
+    for meta in &metas {
+        for r in 0..usize::from(meta.read_count) {
+            map_temp_run(&meta.reads[r], &events, &event_group, &groups, limit)?;
+        }
+        if let Some(w) = meta.write {
+            map_temp_run(&w, &events, &event_group, &groups, limit)?;
+        }
+    }
+    let mut new_deltas = tape.uv_deltas;
+    for (id, slot) in new_deltas
+        .iter_mut()
+        .enumerate()
+        .take(usize::from(tape.uv_delta_count))
+    {
+        let byte = tape.uv_deltas[id];
+        if byte >= 64 {
+            continue;
+        }
+        let event = delta_events[id]?;
+        *slot = map_temp_slot(byte & 63, event, &events, &event_group, &groups, limit)?;
+    }
+    let mut new_out = tape.out;
+    for (ch, slot) in new_out.iter_mut().enumerate() {
+        let byte = tape.out[ch];
+        if byte >= 64 {
+            continue;
+        }
+        let event = out_events[ch]?;
+        *slot = map_temp_slot(byte & 63, event, &events, &event_group, &groups, limit)?;
+    }
+    for (i, meta) in metas.iter().enumerate() {
+        let op = tape.ops[i];
+        let (mut a, mut b, mut c) = (op.a(), op.b(), op.c());
+        for r in 0..usize::from(meta.read_count) {
+            let run = meta.reads[r];
+            let base = map_temp_run(&run, &events, &event_group, &groups, limit)?;
+            match run.field {
+                TempField::A => a = base,
+                TempField::B => b = base,
+                TempField::C => c = base,
+                TempField::Dst => {}
+            }
+        }
+        let dst = if let Some(w) = meta.write {
+            let base = map_temp_run(&w, &events, &event_group, &groups, limit)?;
+            (base & 0x1f) | (op.dst() & 0xe0)
+        } else {
+            op.dst()
+        };
+        tape.ops[i] = MicroOp::new(op.kind(), dst, a, b, c);
+    }
+    tape.uv_deltas = new_deltas;
+    tape.out = new_out;
+    Some(new_max as u8)
 }
 
 /// Assigns temporaries to the raw ops and packs them into `tape`.
