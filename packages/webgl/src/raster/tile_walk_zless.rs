@@ -911,10 +911,6 @@ impl<'a> Raster<'a> {
         if self.pending_len() > 0 && tri.front_facing != self.batch.front {
             self.flush();
         }
-        if !VRS {
-            // Fine batches keep `batch.front` across resets, so set it once per triangle.
-            self.batch.front = tri.front_facing;
-        }
         zless_tri(&mut self.zless, tri, x0, y0, x1, y1);
         // Small boxes keep the unclipped-AABB loop; wide boxes take the outlined analytic walk.
         if !COVERED && zless_use_row_spans(x0, y0, x1, y1) {
@@ -1220,7 +1216,7 @@ impl<'a> Raster<'a> {
         if VRS {
             self.push_vrs_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
         } else {
-            self.queue_fine_quad_ready(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
+            self.queue_fine_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
         }
     }
 
@@ -1262,14 +1258,14 @@ impl<'a> Raster<'a> {
             if VRS {
                 self.push_vrs_quad(tri, qx, qy, cov_a, ok_a, w1a, w2a, za, src);
             } else {
-                self.queue_fine_quad_ready(tri, qx, qy, cov_a, ok_a, w1a, w2a, za, src);
+                self.queue_fine_quad(tri, qx, qy, cov_a, ok_a, w1a, w2a, za, src);
             }
         }
         if ok_b != 0 {
             if VRS {
                 self.push_vrs_quad(tri, qx + 2, qy, cov_b, ok_b, w1b, w2b, zb, src);
             } else {
-                self.queue_fine_quad_ready(tri, qx + 2, qy, cov_b, ok_b, w1b, w2b, zb, src);
+                self.queue_fine_quad(tri, qx + 2, qy, cov_b, ok_b, w1b, w2b, zb, src);
             }
         }
     }

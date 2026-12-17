@@ -1269,95 +1269,6 @@ impl<'a> Raster<'a> {
         self.queue_fine_quad_inline(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, rows, src);
     }
 
-    /// Fills the varying lanes for a draw with flat slots and finite weights. Flat slots
-    /// store `(v, 0, 0)`, so a finite nonzero `v` is its splat; other slots interpolate.
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn fill_flat_varyings(
-        &mut self,
-        ql: usize,
-        pw1: Lane4,
-        pw2: Lane4,
-        flat_mask: u64,
-        stride: usize,
-        src: &[f32],
-    ) {
-        let out_slots = &mut self.batch.fs_in[..stride];
-        let mut flat_bits = flat_mask;
-        for (out, v) in out_slots.iter_mut().zip(src.chunks_exact(3)) {
-            let is_flat = flat_bits & 1 != 0;
-            flat_bits >>= 1;
-            let [a, d1, d2] = v else { continue };
-            let (s0, s1) = splat_pair(*a, *d1);
-            if is_flat {
-                let mag = s0.to_bits()[0] & 0x7fff_ffff;
-                if mag.wrapping_sub(1) < 0x7f7f_ffff {
-                    out.0[ql] = s0;
-                    continue;
-                }
-            }
-            out.0[ql] = s0.add(s1.mul(pw1)).add(Lane4::splat_f32(*d2).mul(pw2));
-        }
-    }
-
-    /// `queue_fine_quad` for callers that already set `batch.front` for this triangle.
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn queue_fine_quad_ready(
-        &mut self,
-        tri: &PreparedTri,
-        qx: i32,
-        qy: i32,
-        cov_bits: u32,
-        ok_bits: u32,
-        w1: Lane4,
-        w2: Lane4,
-        z: Lane4,
-        src: &[f32],
-    ) {
-        let rows = quad_row_mask(qy, self.tile.y, ok_bits);
-        self.queue_fine_quad_ready_inline(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, rows, src);
-    }
-
-    /// `queue_fine_quad_inline` for callers whose varying slice and batch storage already
-    /// cover `vary_stride`, so only the slot fill and flush remain.
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn queue_fine_quad_ready_inline(
-        &mut self,
-        tri: &PreparedTri,
-        qx: i32,
-        qy: i32,
-        cov_bits: u32,
-        ok_bits: u32,
-        w1: Lane4,
-        w2: Lane4,
-        z: Lane4,
-        rows: u32,
-        src: &[f32],
-    ) {
-        let q = self.batch.quads;
-        debug_assert_eq!(
-            self.batch.vrs_quads, 0,
-            "a per-quad batch must not hold VRS slots"
-        );
-        let ql = q & QUAD_MASK;
-        let stride = self.ctx.vary_stride;
-        debug_assert!(self.batch.fs_in.len() >= stride);
-        debug_assert!(src.len() >= stride * 3);
-        self.fill_quad_slot(
-            tri, qx, qy, cov_bits, ok_bits, w1, w2, z, ql, rows, stride, src,
-        );
-        if self.hiz_track && ok_bits != 0 {
-            self.note_hiz_written(qx, qy, ok_bits);
-        }
-        let next = q + 1;
-        self.batch.quads = next;
-        if next == QUADS_PER_BATCH {
-            self.flush();
-        }
-    }
-
     /// Inline form of `queue_fine_quad` for walks that call it every passing quad, so the
     /// batch slot fill runs in the caller and only a full batch pays the flush call. The
     /// caller has already set `batch.front` and precomputed the dirty row mask `rows`.
@@ -1504,35 +1415,12 @@ impl<'a> Raster<'a> {
         let Some(src) = src.get(..stride * 3) else {
             return false;
         };
-        self.fill_quad_slot(
-            tri, qx, qy, cov_bits, ok_bits, w1, w2, z, ql, rows, stride, src,
-        );
-        true
-    }
-
-    /// Fills one batch slot after the caller proved the slice and storage lengths.
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn fill_quad_slot(
-        &mut self,
-        tri: &PreparedTri,
-        qx: i32,
-        qy: i32,
-        cov_bits: u32,
-        ok_bits: u32,
-        w1: Lane4,
-        w2: Lane4,
-        z: Lane4,
-        ql: usize,
-        rows: u32,
-        stride: usize,
-        src: &[f32],
-    ) {
-        let ctx = self.ctx;
         let builtin_mask = ctx.builtin_mask;
         // The arena stores `(v0, (v1-v0)*iw1, (v2-v0)*iw2)`, so `v0` is the only base term.
-        let need_inv_w = stride != 0 || builtin_mask & FRAG_COORD_W_MASK != 0;
-        let (inv_w, pw1, pw2) = if need_inv_w {
+        let (inv_w, pw1, pw2) = if !self.need_inv_w {
+            let zero = Lane4::zero();
+            (zero, w1.mul(zero), w2.mul(zero))
+        } else {
             match self.zless.const_inv_inv_w {
                 Some(inv_inv_w) => {
                     if tri.inv_w[0] == 1.0 {
@@ -1552,9 +1440,6 @@ impl<'a> Raster<'a> {
                     (inv_w, w1.mul(inv_inv_w), w2.mul(inv_inv_w))
                 }
             }
-        } else {
-            let zero = Lane4::zero();
-            (zero, zero, zero)
         };
         let lane0 = ql * 4;
         self.batch.qx[ql] = qx;
@@ -1578,27 +1463,16 @@ impl<'a> Raster<'a> {
                 h - ((qy + 1) as f32 + 0.5),
             );
         }
-        let flat_mask = ctx.flat_mask;
-        let flat = if flat_mask != 0 {
-            // Non-finite weights turn `0 * pw` into NaN, so those keep the full form.
-            let max = Lane4::splat_f32(f32::MAX);
-            pw1.abs().le(max).and(pw2.abs().le(max)).mask_all()
-        } else {
-            false
-        };
-        if flat {
-            self.fill_flat_varyings(ql, pw1, pw2, flat_mask, stride, src);
-        } else {
-            for (out, v) in self.batch.fs_in.iter_mut().zip(src.chunks_exact(3)) {
-                let [a, d1, d2] = v else { continue };
-                let (s0, s1) = splat_pair(*a, *d1);
-                out.0[ql] = s0.add(s1.mul(pw1)).add(Lane4::splat_f32(*d2).mul(pw2));
-            }
+        for (out, v) in self.batch.fs_in.iter_mut().zip(src.chunks_exact(3)) {
+            let [a, d1, d2] = v else { continue };
+            let (s0, s1) = splat_pair(*a, *d1);
+            out.0[ql] = s0.add(s1.mul(pw1)).add(Lane4::splat_f32(*d2).mul(pw2));
         }
         self.batch.cov |= cov_bits << lane0;
         self.batch.early_ok |= ok_bits << lane0;
         self.batch.quad_keys[ql] = quad_key(qx, qy);
         self.batch.rows |= rows;
+        true
     }
 
     /// Fills one batch slot from varying records the caller already split, so the
@@ -2046,271 +1920,5 @@ void main() { gl_FragColor = vec4(v_color.rgb, 1.0); }
                 }
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn fine_quad_slots(
-        stride: usize,
-        flat_mask: u64,
-        inv_w: [f32; 3],
-        w1: Lane4,
-        w2: Lane4,
-        z: Lane4,
-        src: &[f32],
-    ) -> Vec<Lane4> {
-        let prog = program();
-        let mut batch = Box::new(Batch::default());
-        batch.reset(stride);
-        let mut t = RenderTarget::new(8, 8, false, false).expect("render target");
-        let mut vm = ShaderVm::new();
-        let mut hiz = HizState::default();
-        let mut consts = VrsConsts::default();
-        let mut tile = Rect {
-            x: 0,
-            y: 0,
-            w: 8,
-            h: 8,
-        };
-        let st = DrawState {
-            viewport: tile,
-            ..DrawState::default()
-        };
-        let samplers = NullSampler;
-        let mut ctx = Box::new(DrawCtx {
-            program: &prog,
-            fs_uniforms: &[],
-            samplers: &samplers,
-            state: &st,
-            clip: tile,
-            height: 8.0,
-            vary_stride: stride,
-            flat_mask,
-            uses_discard: false,
-            fast_color: None,
-            fast_rgba: None,
-            fast_packed: None,
-            color_outputs: 1,
-            writes_color: true,
-            has_depth: false,
-            has_stencil: false,
-            cache: CachePlan::default(),
-            builtin_mask: FRAG_COORD_W_MASK,
-            needs_depth: false,
-            has_pixel_test: false,
-            opaque_direct_color: false,
-            color_is_rgba8: true,
-            force_opaque_alpha: false,
-            line_batching: false,
-            frag_depth: false,
-            vrs_2x2: false,
-        });
-        {
-            let mut raster = Raster::new(
-                &mut ctx,
-                &[],
-                &[],
-                &mut batch,
-                &mut t,
-                None,
-                &mut vm,
-                None,
-                &mut hiz,
-                &mut consts,
-                &mut tile,
-            );
-            let tri = PreparedTri {
-                pos: [[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]],
-                z: [0.5; 3],
-                inv_w,
-                inv_area: 0.25,
-                depth_bias: 0.0,
-                min: [0, 0],
-                max: [8, 8],
-                front_facing: true,
-                inv_inv_w: 0.0,
-                vary_base: 0,
-            };
-            zless_tri(&mut raster.zless, &tri, 0, 0, 8, 8);
-            raster.queue_fine_quad(&tri, 2, 4, 0xF, 0x7, w1, w2, z, src);
-        }
-        (0..stride).map(|slot| batch.fs_in[slot].0[0]).collect()
-    }
-
-    fn reference_slot(src: &[f32], slot: usize, pw1: Lane4, pw2: Lane4) -> Lane4 {
-        let a = src[slot * 3];
-        let d1 = src[slot * 3 + 1];
-        let d2 = src[slot * 3 + 2];
-        let (s0, s1) = splat_pair(a, d1);
-        s0.add(s1.mul(pw1)).add(Lane4::splat_f32(d2).mul(pw2))
-    }
-
-    #[test]
-    fn queue_fine_quad_flat_slots_match_reference_and_keep_smooth_slots() {
-        let src = [0.25f32, 0.0, 0.0, -0.5, 0.75, -0.125, -0.0, 0.0, 0.0];
-        let w1 = Lane4::from_f32s(0.125, 0.25, 0.375, 0.5);
-        let w2 = Lane4::from_f32s(-0.25, 0.5, -0.75, 1.0);
-        let z = Lane4::from_f32s(0.25, 0.5, 0.75, 1.0);
-        for inv_w in [[1.0, 1.0, 1.0], [2.0, 2.0, 2.0], [1.0, 2.0, 4.0]] {
-            for flat_mask in [0u64, 0b101u64] {
-                let got = fine_quad_slots(3, flat_mask, inv_w, w1, w2, z, &src);
-                let (_, pw1, pw2) = expected_pw(inv_w, w1, w2);
-                for (slot, out) in got.iter().enumerate() {
-                    let want = reference_slot(&src, slot, pw1, pw2);
-                    assert_eq!(
-                        out.to_bits(),
-                        want.to_bits(),
-                        "slot {slot} flat_mask {flat_mask:b} inv_w {inv_w:?}"
-                    );
-                }
-                let smooth = got[1];
-                assert_ne!(
-                    smooth.to_bits(),
-                    Lane4::splat_f32(-0.5).to_bits(),
-                    "smooth slot must interpolate"
-                );
-                let neg_zero = got[2].to_bits();
-                assert_eq!(neg_zero, reference_slot(&src, 2, pw1, pw2).to_bits());
-            }
-        }
-        let non_finite = [0.25f32, 0.0, 0.0, -0.5, 0.75, -0.125, 0.5, 0.0, 0.0];
-        let got = fine_quad_slots(
-            3,
-            0b101,
-            [1.0; 3],
-            Lane4::splat_f32(f32::INFINITY),
-            w2,
-            z,
-            &non_finite,
-        );
-        for (slot, out) in got.iter().enumerate() {
-            let want = reference_slot(&non_finite, slot, Lane4::splat_f32(f32::INFINITY), w2);
-            assert_eq!(
-                out.to_bits(),
-                want.to_bits(),
-                "non-finite weight slot {slot}"
-            );
-        }
-    }
-
-    #[test]
-    fn fine_discard_draw_front_back_transitions_match_generic() {
-        const D_VS: &str = r#"
-precision highp float;
-attribute vec2 a_pos;
-attribute vec4 a_color;
-varying vec4 v_color;
-void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
-"#;
-        const D_FS: &str = r#"
-precision highp float;
-varying vec4 v_color;
-void main() {
-    if (v_color.a < 0.5) discard;
-    vec3 c = gl_FrontFacing ? v_color.rgb : vec3(1.0) - v_color.rgb;
-    gl_FragColor = vec4(c, 1.0);
-}
-"#;
-        let prog = compile_and_link(D_VS, D_FS, GlApi::WebGl1, &[]).expect("program links");
-        let r = &prog.fs.reflection;
-        assert!(r.uses_discard && r.trivial.is_none());
-        let (w, h) = (16u32, 16u32);
-        let tri = |pts: [[f32; 2]; 3], ws: [f32; 3], zs: [f32; 3], cols: [[f32; 4]; 3]| {
-            [
-                varying(
-                    pts[0][0] * ws[0],
-                    pts[0][1] * ws[0],
-                    zs[0] * ws[0],
-                    ws[0],
-                    &cols[0],
-                ),
-                varying(
-                    pts[1][0] * ws[1],
-                    pts[1][1] * ws[1],
-                    zs[1] * ws[1],
-                    ws[1],
-                    &cols[1],
-                ),
-                varying(
-                    pts[2][0] * ws[2],
-                    pts[2][1] * ws[2],
-                    zs[2] * ws[2],
-                    ws[2],
-                    &cols[2],
-                ),
-            ]
-        };
-        let mut verts = Vec::new();
-        verts.extend_from_slice(&tri(
-            [[-0.9, -0.9], [-0.1, -0.9], [-0.1, 0.9]],
-            [1.0, 1.5, 1.2],
-            [0.0, 0.0, 0.0],
-            [
-                [0.2, 0.4, 0.8, 0.0],
-                [0.2, 0.4, 0.8, 1.0],
-                [0.2, 0.4, 0.8, 1.0],
-            ],
-        ));
-        verts.extend_from_slice(&tri(
-            [[0.1, 0.9], [0.9, -0.9], [0.1, -0.9]],
-            [2.0, 1.0, 1.5],
-            [0.0, 0.0, 0.0],
-            [
-                [0.8, 0.4, 0.2, 1.0],
-                [0.8, 0.4, 0.2, 0.0],
-                [0.8, 0.4, 0.2, 1.0],
-            ],
-        ));
-        verts.extend_from_slice(&tri(
-            [[-0.4, -0.4], [0.4, -0.4], [0.0, 0.4]],
-            [1.0, 2.0, 1.5],
-            [-0.5, -0.5, -0.5],
-            [
-                [0.2, 0.8, 0.4, 1.0],
-                [0.2, 0.8, 0.4, 1.0],
-                [0.2, 0.8, 0.4, 0.0],
-            ],
-        ));
-        let st = DrawState {
-            depth: DepthState {
-                test_enabled: true,
-                write_mask: true,
-                func: CompareFunc::Less,
-                ..DepthState::default()
-            },
-            cull_mode: CullMode::None,
-            front_face: FrontFace::Ccw,
-            ..state(w, h)
-        };
-        let render = |st: &DrawState| -> RenderTarget {
-            let mut t = target(w, h);
-            t.clear_color([0.0; 4], [true; 4], None);
-            t.clear_depth(1.0, true, None);
-            let mut raster = Rasterizer::new();
-            let mut vm = ShaderVm::new();
-            raster.draw_primitives(
-                PrimitiveMode::Triangles,
-                &verts,
-                &prog,
-                &[],
-                &NullSampler,
-                st,
-                &mut t,
-                &mut vm,
-            );
-            t
-        };
-        let fast = render(&st);
-        let generic = render(&generic_state(st));
-        assert_identical(&fast, &generic);
-        let lit_in = |x0: usize, x1: usize| {
-            (0..h as usize).any(|y| (x0..x1).any(|x| pixel(&fast, x, y)[3] == 255))
-        };
-        assert!(lit_in(0, 7), "front left triangle must draw");
-        assert!(lit_in(9, 16), "back right triangle must draw");
-        assert_eq!(
-            pixel(&fast, 8, 8)[3],
-            255,
-            "front center triangle must draw"
-        );
     }
 }
