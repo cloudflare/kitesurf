@@ -26,39 +26,40 @@ impl Rgba8Source<'_> {
         let Some(src_x) = self.skip_pixels.checked_add(col) else {
             return [0; 4];
         };
-        let src_y = if is_3d {
+        let logical_y = if is_3d {
             let img_h = if self.image_height > 0 {
                 self.image_height
             } else {
                 height
             };
-            let y_in = if self.flip_y { height - 1 - row } else { row };
             let Some(slice_index) = self.skip_images.checked_add(slice) else {
                 return [0; 4];
             };
-            let Some(src_y) = slice_index
+            let Some(y) = slice_index
                 .checked_mul(img_h)
                 .and_then(|v| v.checked_add(self.skip_rows))
-                .and_then(|v| v.checked_add(y_in))
+                .and_then(|v| v.checked_add(row))
             else {
                 return [0; 4];
             };
-            src_y
-        } else if self.flip_y {
-            let Some(src_y) = self
+            y
+        } else {
+            let Some(y) = self.skip_rows.checked_add(row) else {
+                return [0; 4];
+            };
+            y
+        };
+        let src_y = if self.flip_y {
+            let Some(y) = self
                 .src_h
                 .checked_sub(1)
-                .and_then(|v| v.checked_sub(self.skip_rows))
-                .and_then(|v| v.checked_sub(row))
+                .and_then(|v| v.checked_sub(logical_y))
             else {
                 return [0; 4];
             };
-            src_y
+            y
         } else {
-            let Some(src_y) = self.skip_rows.checked_add(row) else {
-                return [0; 4];
-            };
-            src_y
+            logical_y
         };
         if src_x >= self.src_w || src_y >= self.src_h {
             return [0; 4];
@@ -422,7 +423,7 @@ fn encode_region_bounded(
         for row in 0..height {
             for col in 0..width {
                 let mut px = source.pixel(col, row, slice, height, is_3d);
-                if source.premultiply && !integer {
+                if source.premultiply {
                     px = premultiply_pixel(px);
                 }
                 encode_pixel(format, ty, px, integer, &mut out);
@@ -1231,11 +1232,11 @@ mod tests {
     }
 
     #[test]
-    fn premultiply_alpha_scales_rgb_but_not_integer_formats() {
+    fn premultiply_alpha_scales_rgb_including_integer_formats() {
         let mut ctx = context();
         let id = bind_2d(&mut ctx);
         ctx.pixel_storei(constants::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
-        let source = [255, 128, 64, 128, 0, 0, 0, 255];
+        let source = [255, 128, 64, 128, 255, 0, 0, 0];
         ctx.tex_image_2d_from_rgba8(
             constants::TEXTURE_2D,
             0,
@@ -1262,7 +1263,7 @@ mod tests {
             constants::TEXTURE_2D,
             0,
             constants::RGBA8UI,
-            1,
+            2,
             1,
             constants::RGBA_INTEGER,
             constants::UNSIGNED_BYTE,
@@ -1272,7 +1273,30 @@ mod tests {
             false,
         );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
-        assert_eq!(stored(&ctx, ui)[0], [255.0, 128.0, 64.0, 128.0]);
+        let ui_pixels = stored(&ctx, ui);
+        assert_eq!(ui_pixels[0], [128.0, 64.0, 32.0, 128.0]);
+        assert_eq!(ui_pixels[1], [0.0, 0.0, 0.0, 0.0]);
+
+        ctx.pixel_storei(constants::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+        let unpremult = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, unpremult);
+        ctx.tex_image_2d_from_rgba8(
+            constants::TEXTURE_2D,
+            0,
+            constants::RGBA8UI,
+            2,
+            1,
+            constants::RGBA_INTEGER,
+            constants::UNSIGNED_BYTE,
+            2,
+            1,
+            &source,
+            false,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let raw_pixels = stored(&ctx, unpremult);
+        assert_eq!(raw_pixels[0], [255.0, 128.0, 64.0, 128.0]);
+        assert_eq!(raw_pixels[1], [255.0, 0.0, 0.0, 0.0]);
     }
 
     #[test]
@@ -1467,5 +1491,61 @@ mod tests {
         assert_eq!(pixels.len(), 2);
         assert_close(pixels[0], [1.0, 0.0, 0.0, 1.0], 1e-6);
         assert_close(pixels[1], [0.0, 1.0, 0.0, 1.0], 1e-6);
+    }
+
+    #[test]
+    fn image_3d_flip_y_flips_whole_source_before_slicing() {
+        let mut ctx = context();
+        let id = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_3D, id);
+        // 1x4 top-down source: rows 0..2 red, rows 2..4 blue.
+        let source = [
+            255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+        ];
+        ctx.pixel_storei(constants::UNPACK_FLIP_Y_WEBGL, 1);
+        ctx.tex_image_3d_from_rgba8(
+            constants::TEXTURE_3D,
+            0,
+            constants::RGBA8,
+            1,
+            2,
+            2,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            1,
+            4,
+            &source,
+            false,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let pixels = stored(&ctx, id);
+        assert_eq!(pixels.len(), 4);
+        assert_close(pixels[0], [0.0, 0.0, 1.0, 1.0], 1e-6);
+        assert_close(pixels[1], [0.0, 0.0, 1.0, 1.0], 1e-6);
+        assert_close(pixels[2], [1.0, 0.0, 0.0, 1.0], 1e-6);
+        assert_close(pixels[3], [1.0, 0.0, 0.0, 1.0], 1e-6);
+
+        let strided = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_3D, strided);
+        ctx.pixel_storei(constants::UNPACK_IMAGE_HEIGHT, 2);
+        ctx.tex_image_3d_from_rgba8(
+            constants::TEXTURE_3D,
+            0,
+            constants::RGBA8,
+            1,
+            1,
+            2,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            1,
+            4,
+            &source,
+            false,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let strided_pixels = stored(&ctx, strided);
+        assert_eq!(strided_pixels.len(), 2);
+        assert_close(strided_pixels[0], [0.0, 0.0, 1.0, 1.0], 1e-6);
+        assert_close(strided_pixels[1], [1.0, 0.0, 0.0, 1.0], 1e-6);
     }
 }
