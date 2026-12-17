@@ -67,13 +67,14 @@ pub(super) fn sample_shadow_lane(
     }
 }
 
-/// Clamps a lane of reference depths the way `clamp_ref_bits` does.
+/// Clamps a lane of reference depths the way `clamp_ref_bits` does; only comparisons read the
+/// result, so the `-0.0` sign and NaN operand order of `max`/`min` do not change any output.
 #[inline(always)]
 pub(super) fn clamp_ref_lane(z: Lane4) -> Lane4 {
     let zero = Lane4::zero();
-    let finite = z.eq(z).and(z.abs().le(Lane4::splat_f32(f32::MAX)));
-    let z = Lane4::select(finite, z, zero);
-    z.max(zero).min(Lane4::splat_f32(1.0))
+    let finite = z.abs().le(Lane4::splat_f32(f32::MAX));
+    let clamped = zero.max(z).min(Lane4::splat_f32(1.0));
+    Lane4::select(finite, clamped, zero)
 }
 
 /// `compare_pass` over four lanes as 1.0/0.0 values, keeping `D_ref op D_t`.
@@ -397,8 +398,15 @@ pub(super) fn sample_shadow_4quads<S: ShadowDepthSource>(
     Some(Lane16(out))
 }
 
-/// `D_t op D_ref` for the LESS and LEQUAL shadow compares the tight clamp kernel handles,
-/// keeping only one predicted branch on the compare function instead of a full switch.
+/// `D_t op D_ref` compare mask for the LESS and LEQUAL shadow compares the tight clamp kernel
+/// handles. `lequal_mask` is all-ones for `LEQUAL` and zero for `LESS`, so the compare stays
+/// branchless inside the quad loop.
+#[inline(always)]
+pub(super) fn shadow_compare_clamped_mask(lequal_mask: Lane4, depth: Lane4, refs: Lane4) -> Lane4 {
+    depth.gt(refs).or(depth.eq(refs).and(lequal_mask))
+}
+
+/// `D_t op D_ref` compare for one quad, keeping a single predicted branch on the compare func.
 #[inline(always)]
 pub(super) fn shadow_compare_clamped(func: u32, depth: Lane4, refs: Lane4) -> Lane4 {
     let mask = if func == 0x0203 {
@@ -409,22 +417,46 @@ pub(super) fn shadow_compare_clamped(func: u32, depth: Lane4, refs: Lane4) -> La
     Lane4::select(mask, Lane4::splat_f32(1.0), Lane4::zero())
 }
 
+/// Hoisted float splats for one `CLAMP_TO_EDGE` nearest axis.
+#[derive(Clone, Copy)]
+pub(super) struct ClampNearestAxis {
+    size_f: Lane4,
+    max_f: Lane4,
+    zero: Lane4,
+}
+
+impl ClampNearestAxis {
+    #[inline(always)]
+    pub(super) fn new(max: i32) -> Self {
+        Self {
+            size_f: Lane4::splat_f32((max + 1) as f32),
+            max_f: Lane4::splat_f32(max as f32),
+            zero: Lane4::splat_f32(0.0),
+        }
+    }
+
+    /// Nearest taps for one `CLAMP_TO_EDGE` axis, matching `wrap_index`'s clamp bit for bit.
+    #[inline(always)]
+    pub(super) fn taps(self, c: Lane4) -> Tap4 {
+        let x = c.mul(self.size_f);
+        // `pmax(zero, x)` maps NaN and negatives to 0; `pmin` then caps infinity at `max`.
+        let clamped = self.max_f.min(self.zero.max(x));
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            crate::math::trunc_i32_bounded_v128(clamped.0)
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let fs = clamped.to_f32s();
+            tap4_from_array(core::array::from_fn(|l| fs[l] as i32 as usize))
+        }
+    }
+}
+
 /// Nearest taps for one `CLAMP_TO_EDGE` axis, matching `wrap_index`'s clamp bit for bit.
 #[inline(always)]
 pub(super) fn clamp_nearest_taps(c: Lane4, max: i32) -> Tap4 {
-    let x = c.mul(Lane4::splat_f32((max + 1) as f32));
-    let zero = Lane4::splat_f32(0.0);
-    // `pmax(zero, x)` maps NaN and negatives to 0; `pmin` then caps infinity at `max`.
-    let clamped = Lane4::splat_f32(max as f32).min(zero.max(x));
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        crate::math::trunc_i32_bounded_v128(clamped.0)
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let fs = clamped.to_f32s();
-        tap4_from_array(core::array::from_fn(|l| fs[l] as i32 as usize))
-    }
+    ClampNearestAxis::new(max).taps(c)
 }
 
 /// Bilinear taps for one `CLAMP_TO_EDGE` axis, matching `wrap_coord`'s clamp bit for bit.
@@ -469,7 +501,6 @@ pub(super) fn clamp_linear_taps(c: Lane4, max: i32) -> QuadAxis {
 pub(super) fn sample_shadow_depth_nearest_clamp_16(
     depth: &[f32],
     w: usize,
-    last: usize,
     w_max: i32,
     h_max: i32,
     u: &Lane16,
@@ -479,15 +510,28 @@ pub(super) fn sample_shadow_depth_nearest_clamp_16(
     func: u32,
 ) -> Lane16 {
     let zero = Lane4::zero();
-    let mut out = [Lane4::zero(); 4];
+    let one = Lane4::splat_f32(1.0);
+    let lequal_mask = if func == 0x0203 {
+        Lane4::all_ones()
+    } else {
+        zero
+    };
+    // Callers slice to `count > 0`; proving non-empty drops the per-tap bounds check.
+    assert!(!depth.is_empty());
+    let last = depth.len() - 1;
+    let xa = ClampNearestAxis::new(w_max);
+    let ya = ClampNearestAxis::new(h_max);
+    let w_row = row_width(w);
+    let mut out = [zero; 4];
     for (q, slot) in out.iter_mut().enumerate() {
         let refs = clamp_ref_lane(ref_z.0[q]);
-        let xs = clamp_nearest_taps(u.0[q], w_max);
-        let ys = clamp_nearest_taps(v.0[q], h_max);
-        let depth = depth_gather(depth, row_offset_taps(xs, ys, w), last);
-        let value = shadow_compare_clamped(func, depth, refs);
-        let mask = active.0[q].ne(zero);
-        *slot = Lane4::select(mask, value, zero);
+        let xs = xa.taps(u.0[q]);
+        let ys = ya.taps(v.0[q]);
+        let d = depth_gather(depth, row_offset_taps_w(xs, ys, w_row), last);
+        let mask = shadow_compare_clamped_mask(lequal_mask, d, refs);
+        let value = one.mask_zero(mask);
+        let active_mask = active.0[q].ne(zero);
+        *slot = value.mask_zero(active_mask);
     }
     Lane16(out)
 }
@@ -498,7 +542,6 @@ pub(super) fn sample_shadow_depth_nearest_clamp_16(
 pub(super) fn sample_shadow_depth_linear_clamp_16(
     depth: &[f32],
     w: usize,
-    last: usize,
     w_max: i32,
     h_max: i32,
     u: &Lane16,
@@ -508,7 +551,10 @@ pub(super) fn sample_shadow_depth_linear_clamp_16(
     func: u32,
 ) -> Lane16 {
     let zero = Lane4::zero();
-    let mut out = [Lane4::zero(); 4];
+    // Callers slice to `count > 0`; proving non-empty drops the per-tap bounds check.
+    assert!(!depth.is_empty());
+    let last = depth.len() - 1;
+    let mut out = [zero; 4];
     for (q, slot) in out.iter_mut().enumerate() {
         let refs = clamp_ref_lane(ref_z.0[q]);
         let x = clamp_linear_taps(u.0[q], w_max);
@@ -524,15 +570,15 @@ pub(super) fn sample_shadow_depth_linear_clamp_16(
         let top = c00.add(c10.sub(c00).mul(x.2));
         let bot = c01.add(c11.sub(c01).mul(x.2));
         let value = top.add(bot.sub(top).mul(y.2));
-        let mask = active.0[q].ne(zero);
-        *slot = Lane4::select(mask, value, zero);
+        let active_mask = active.0[q].ne(zero);
+        *slot = Lane4::select(active_mask, value, zero);
     }
     Lane16(out)
 }
 
 /// Runtime-indexed filter table so `wasm-opt -O3` keeps both tight clamp kernels outlined.
 pub(super) type ShadowDepthClampFn =
-    fn(&[f32], usize, usize, i32, i32, &Lane16, &Lane16, &Lane16, &Lane16, u32) -> Lane16;
+    fn(&[f32], usize, i32, i32, &Lane16, &Lane16, &Lane16, &Lane16, u32) -> Lane16;
 
 pub(super) const SHADOW_DEPTH_CLAMP: [ShadowDepthClampFn; 2] = [
     sample_shadow_depth_nearest_clamp_16,
@@ -581,7 +627,6 @@ pub(super) fn sample_shadow_depth_clamp_16(
     Some(SHADOW_DEPTH_CLAMP[idx](
         depth,
         w as usize,
-        count - 1,
         (w - 1) as i32,
         (h - 1) as i32,
         u,
