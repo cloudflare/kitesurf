@@ -192,6 +192,12 @@ pub(super) fn sample_cube_16_bound(
     out: &mut [Lane16; 4],
 ) {
     let qm = active_mask_clear(active, out);
+    if qm == 0 {
+        return;
+    }
+    if CUBE_FACE16_BATCH[usize::from(qm & 1)](tex, state, x, y, z, None, qm, out) {
+        return;
+    }
     for q in 0..4 {
         if qm & (1 << q) == 0 {
             continue;
@@ -335,6 +341,12 @@ impl<'a> BoundSamplers<'a> {
         };
         if tex.faces.len() < 6 || !tex.has_base_texels() {
             fill_missing(active, out);
+            return;
+        }
+        if qm == 0 {
+            return;
+        }
+        if CUBE_FACE16_BATCH[2 + usize::from(qm & 1)](tex, state, x, y, z, Some(lod), qm, out) {
             return;
         }
         for q in 0..4 {
