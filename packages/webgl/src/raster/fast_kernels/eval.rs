@@ -4,6 +4,42 @@
 
 use super::ops::*;
 use super::*;
+use crate::texture::Fast2DUnit;
+
+/// Evaluates scalar `Add`/`Sub`/`Mul` when both operands are temporaries, avoiding the
+/// outlined helper's call, width check and kind dispatch for the common tape shape.
+#[inline(always)]
+fn scalar_bin_temps(regs: &mut TapeRegs, head: u32, kind: u8) -> bool {
+    if !matches!(kind, K_ADD | K_SUB | K_MUL) {
+        return false;
+    }
+    let a = (head >> 16) as u8;
+    let b = (head >> 24) as u8;
+    if a >= 64 || b >= 64 {
+        return false;
+    }
+    let mask = MAX_TEMPS - 1;
+    let av = regs[usize::from(a) & mask];
+    let bv = regs[usize::from(b) & mask];
+    let dst = usize::from((head >> 8) as u8) & mask;
+    regs[dst] = match kind {
+        K_ADD => av.add(bv),
+        K_SUB => av.sub(bv),
+        _ => av.mul(bv),
+    };
+    true
+}
+
+/// Resolves one bound 2D unit into the tape's one-slot cache; outlined so the hot loop
+/// only compares the cached sampler slot and keeps no resolve locals live.
+#[inline(never)]
+fn resolve_fast_unit<'a>(
+    cache: &mut Option<(u8, Option<Fast2DUnit<'a>>)>,
+    samplers: &'a dyn TextureSampler,
+    sampler: u8,
+) {
+    *cache = Some((sampler, samplers.fast_2d_unit(sampler)));
+}
 
 /// Evaluates a tape over all 16 lanes at once, loading each operand only in the arm that
 /// reads it so at most two Lane16 values stay live on x86-64.
@@ -52,7 +88,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             // 9-tap blur reuses one level, filter and wrap resolution instead of per tap.
             let sampler = fused_sampler(op);
             if run_ctx.fast_unit.as_ref().map(|(cached, _)| *cached) != Some(sampler) {
-                run_ctx.fast_unit = Some((sampler, samplers.fast_2d_unit(sampler)));
+                resolve_fast_unit(&mut run_ctx.fast_unit, samplers, sampler);
             }
             let unit = run_ctx
                 .fast_unit
@@ -124,7 +160,25 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
         let regs = &mut *tape_regs;
         match kind {
             K_SAMPLE2D => {
-                tape_sample2d(regs, op, inputs, uniforms, consts, samplers, active);
+                let sampler = op.c();
+                if run_ctx.fast_unit.as_ref().map(|(cached, _)| *cached) != Some(sampler) {
+                    resolve_fast_unit(&mut run_ctx.fast_unit, samplers, sampler);
+                }
+                let unit = run_ctx
+                    .fast_unit
+                    .as_ref()
+                    .and_then(|(_, unit)| unit.as_ref());
+                tape_sample2d(
+                    regs,
+                    op.head_key(),
+                    sampler,
+                    inputs,
+                    uniforms,
+                    consts,
+                    samplers,
+                    active,
+                    unit,
+                );
             }
             K_DISCARD_IF => {
                 if let Some(m) = discard_mask.as_deref_mut() {
@@ -134,11 +188,6 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             K_DISCARD_CMP => {
                 if let Some(m) = discard_mask.as_deref_mut() {
                     tape_discard_cmp(&*regs, op, inputs, uniforms, consts, active, m);
-                }
-            }
-            K_LOAD => {
-                if !tape_load(regs, op, inputs, uniforms, consts) {
-                    return false;
                 }
             }
             K_VMULS => {
@@ -170,43 +219,27 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                         return false;
                     }
                 } else if op.kind() & 0x60 == 0 {
-                    if !tape_scalar_bin(regs, op, inputs, uniforms, consts) {
+                    if !scalar_bin_temps(regs, op.head_key(), kind)
+                        && !tape_scalar_bin_head(regs, op.head_key(), inputs, uniforms, consts)
+                    {
                         return false;
                     }
                 } else if !tape_vbin(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
-            K_CLAMP => {
-                if op.kind() & 0x80 != 0 {
-                    if !tape_sub_div_clamp(regs, op, inputs, uniforms, consts) {
-                        return false;
-                    }
-                } else if !tape_clamp(regs, op, inputs, uniforms, consts) {
-                    return false;
-                }
-            }
             K_VFMADDS => {
-                if !tape_vfmadds(regs, op, inputs, uniforms, consts) {
+                if !tape_vfmadds(regs, op.head_key(), op.c(), inputs, uniforms, consts) {
                     return false;
                 }
             }
             K_MULADD => {
                 if op.kind() & 0x80 != 0 {
                     tape_sin_madd(regs, op, inputs, uniforms, consts);
-                } else if !tape_vfmadds(regs, op, inputs, uniforms, consts) {
+                } else if !tape_vfmadds(regs, op.head_key(), op.c(), inputs, uniforms, consts) {
                     return false;
                 }
             }
-            K_SELECT => tape_select(regs, op, inputs, uniforms, consts),
-            K_POW => {
-                if op.kind() & 0x80 != 0 {
-                    tape_vec_mix_s(regs, op, inputs, uniforms, consts);
-                } else {
-                    tape_pow(regs, op, inputs, uniforms, consts);
-                }
-            }
-            K_SQRT | K_RSQRT => tape_sqrt(regs, op, inputs, uniforms, consts),
             K_DOT3 => {
                 if !tape_dot3(regs, op, inputs, uniforms, consts) {
                     return false;
@@ -250,6 +283,20 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                         }
                         code if (EXT_VNEG..=EXT_VCOS).contains(&code) => {
                             if !tape_vec_unary(regs, op, inputs, uniforms, consts) {
+                                return false;
+                            }
+                        }
+                        code if (EXT_VSTEPS..=EXT_VSTEPR).contains(&code)
+                            && op.kind() & 0x60 == 0 =>
+                        {
+                            if !tape_scalar_step(
+                                regs,
+                                op.head_key(),
+                                code,
+                                inputs,
+                                uniforms,
+                                consts,
+                            ) {
                                 return false;
                             }
                         }
@@ -720,6 +767,7 @@ pub(super) fn eval_tape(
 mod tests {
     use super::super::*;
     use crate::math::{Lane16, Lane4};
+    use crate::texture::Fast2DUnit;
     use crate::shader::compile_and_link;
     use crate::shader::ir::{GlApi, TextureSampler};
     use crate::shader::vm::{FragmentBuiltins, ShaderVm};
@@ -1260,5 +1308,190 @@ void main() {
             None,
             "post-fusion tapes past MAX_TAPE_OPS stay on the VM"
         );
+    }
+
+    struct UnitProbe<'a> {
+        inner: &'a crate::texture::BoundSamplers<'a>,
+        resolves: core::cell::Cell<u32>,
+        disable: bool,
+    }
+
+    impl TextureSampler for UnitProbe<'_> {
+        fn fast_2d_unit(&self, sampler: u8) -> Option<Fast2DUnit<'_>> {
+            self.resolves.set(self.resolves.get() + 1);
+            if self.disable {
+                None
+            } else {
+                self.inner.fast_2d_unit(sampler)
+            }
+        }
+
+        fn sample_2d_16(
+            &self,
+            sampler: u8,
+            u: &Lane16,
+            v: &Lane16,
+            active: &Lane16,
+            out: &mut [Lane16; 4],
+        ) {
+            self.inner.sample_2d_16(sampler, u, v, active, out);
+        }
+
+        fn sample_2d(&self, sampler: u8, u: Lane4, v: Lane4) -> [Lane4; 4] {
+            self.inner.sample_2d(sampler, u, v)
+        }
+
+        fn sample_2d_lod(&self, sampler: u8, u: Lane4, v: Lane4, lod: Lane4) -> [Lane4; 4] {
+            self.inner.sample_2d_lod(sampler, u, v, lod)
+        }
+
+        fn sample_cube(&self, sampler: u8, x: Lane4, y: Lane4, z: Lane4) -> [Lane4; 4] {
+            self.inner.sample_cube(sampler, x, y, z)
+        }
+
+        fn texel_fetch_2d(&self, sampler: u8, x: Lane4, y: Lane4, lod: Lane4) -> [Lane4; 4] {
+            self.inner.texel_fetch_2d(sampler, x, y, lod)
+        }
+
+        fn texture_size_2d(&self, sampler: u8, lod: i32) -> (f32, f32) {
+            self.inner.texture_size_2d(sampler, lod)
+        }
+    }
+
+    fn unit_texture(seed: u8) -> crate::texture::Texture {
+        use crate::texture::{TexDataType, TexFormat, Texture, TextureTarget, UnpackParams};
+        let mut bytes = Vec::with_capacity(32 * 32 * 4);
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                bytes.extend_from_slice(&[
+                    (x * 7 + y * 13 + u32::from(seed)) as u8,
+                    (x * 29 + y * 3 + u32::from(seed) * 5) as u8,
+                    (x ^ (y * 5) ^ u32::from(seed)) as u8,
+                    255,
+                ]);
+            }
+        }
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        tex.upload_2d(
+            0,
+            0,
+            32,
+            32,
+            TexFormat::Rgba8,
+            TexDataType::UnsignedByte,
+            Some(&bytes),
+            UnpackParams::default(),
+        )
+        .expect("upload");
+        tex
+    }
+
+    /// Two samplers with two taps each in one unfused tape resolve each unit once, and the
+    /// `fast_2d_unit` miss path stays bit-exact with the VM.
+    #[test]
+    fn unfused_multi_sampler_taps_cache_one_unit_per_sampler() {
+        use crate::texture::{BoundSamplers, SamplerState};
+        const FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uA;
+uniform sampler2D uB;
+out vec4 fragColor;
+void main() {
+  vec4 a = texture(uA, vUv);
+  vec4 c = texture(uA, vUv + vec2(0.05, 0.0));
+  vec4 b = texture(uB, vUv);
+  vec4 d = texture(uB, vUv + vec2(0.0, 0.05));
+  fragColor = vec4(a.r + b.r + c.r + d.r, a.g + c.g, b.g + d.g, a.a);
+}
+"#;
+        let prog = program(QUAD_VS, FS, GlApi::WebGl2, &[]);
+        let kernel = recognize(&prog, true).expect("two-sampler tape recognized");
+        let NativeFragKernel::Micro(tape) = kernel else {
+            panic!("expected micro tape");
+        };
+        let ops = &tape.ops[..tape.len as usize];
+        assert!(!tape.has_fused(), "taps must stay unfused");
+        assert!(ops
+            .iter()
+            .any(|op| op.kind() & 0x1f == K_SAMPLE2D && op.c() == 0));
+        assert!(ops
+            .iter()
+            .any(|op| op.kind() & 0x1f == K_SAMPLE2D && op.c() == 1));
+
+        let tex_a = unit_texture(1);
+        let tex_b = unit_texture(9);
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex_a, SamplerState::default()));
+        assert!(bound.bind(1, &tex_b, SamplerState::default()));
+        let uniforms = uniforms_for(&prog);
+        let inputs = inputs_for(&prog);
+        let frag_x = Lane16::from_array(core::array::from_fn(|i| (i % 8) as f32 + 0.5));
+        let frag_y = Lane16::from_array(core::array::from_fn(|i| 16.0 - (i / 8) as f32 - 0.5));
+        let aux = TapeAux {
+            frag_x: &frag_x.0,
+            frag_y: &frag_y.0,
+            deriv_scale: 1.0,
+        };
+        let builtins = FragmentBuiltins {
+            frag_coord_x: frag_x,
+            frag_coord_y: frag_y,
+            frag_coord_z: Lane16::splat_f32(0.5),
+            frag_coord_w: Lane16::splat_f32(1.0),
+            front_facing: Lane16::all_ones(),
+            point_coord_x: Lane16::zero(),
+            point_coord_y: Lane16::zero(),
+        };
+        let active = mask_from_bits(0x3653);
+        let mut vm = ShaderVm::new();
+        for disable in [false, true] {
+            let probe = UnitProbe {
+                inner: &bound,
+                resolves: core::cell::Cell::new(0),
+                disable,
+            };
+            vm.init_draw(&prog.fs, &uniforms, &probe);
+            let mut vm_out = [[Lane16::zero(); 4]; 1];
+            let _alive = vm.exec_fragment(
+                &prog.fs,
+                &uniforms,
+                &probe,
+                &builtins,
+                &inputs,
+                active,
+                &mut vm_out,
+            );
+            probe.resolves.set(0);
+            let mut native_out = [[Lane16::zero(); 4]; 1];
+            let mut regs = [Lane16::zero(); 32];
+            assert!(kernel.eval_color_ctx(
+                &inputs,
+                &uniforms,
+                &probe,
+                active,
+                &mut native_out,
+                &mut regs,
+                Some(&aux),
+            ));
+            assert_eq!(
+                probe.resolves.get(),
+                2,
+                "one resolve per sampler (disable={disable})"
+            );
+            let active_bits = lane16_bits(active);
+            for ch in 0..4 {
+                let native = native_out[0][ch].to_array().map(f32::to_bits);
+                let expected = vm_out[0][ch].to_array().map(f32::to_bits);
+                for lane in 0..16 {
+                    if active_bits & (1 << lane) == 0 {
+                        continue;
+                    }
+                    assert_eq!(
+                        native[lane], expected[lane],
+                        "channel {ch} lane {lane} disable={disable}"
+                    );
+                }
+            }
+        }
     }
 }

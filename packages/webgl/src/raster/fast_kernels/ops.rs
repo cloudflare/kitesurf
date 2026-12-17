@@ -410,14 +410,13 @@ pub(super) fn tape_vbin(
 /// Evaluates one scalar binary lane op over all four quads without a width loop.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_scalar_bin(
+pub(super) fn tape_scalar_bin_head(
     regs: &mut TapeRegs,
-    op: &MicroOp,
+    head: u32,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    let head = op.head_key();
     if head & 0x60 != 0 {
         return false;
     }
@@ -437,6 +436,19 @@ pub(super) fn tape_scalar_bin(
         _ => return false,
     };
     true
+}
+
+/// Evaluates one scalar binary lane op from an op reference.
+#[cfg(test)]
+#[inline(always)]
+pub(super) fn tape_scalar_bin(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    tape_scalar_bin_head(regs, op.head_key(), inputs, uniforms, consts)
 }
 
 /// Evaluates `smoothstep` over a contiguous lane run, matching the VM's quad order.
@@ -584,35 +596,79 @@ pub(super) fn tape_vmuls(
     true
 }
 
-/// Evaluates a vector fused multiply-add with a scalar factor (`VFMADDS`).
+/// Evaluates one quad of a vector fused multiply-add with a scalar factor.
+#[inline(always)]
+fn fmadds_quad(a: Lane4, s: Lane4, c: Lane4, sub: bool) -> Lane4 {
+    if sub {
+        a.mul_sub(s, c)
+    } else {
+        a.mul_add(s, c)
+    }
+}
+
+/// Evaluates one lane of `VFMADDS` into `regs[(dst + k) & mask]`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn vfmadds_lane(
+    regs: &mut TapeRegs,
+    dst: usize,
+    k: usize,
+    a_src: u8,
+    c_src: u8,
+    s: &[Lane4; 4],
+    sub: bool,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) {
+    let mask = MAX_TEMPS - 1;
+    let a = quads_of(lane_src(a_src, k, regs, mask, inputs, uniforms, consts));
+    let c = quads_of(lane_src(c_src, k, regs, mask, inputs, uniforms, consts));
+    let out = &mut regs[(dst + k) & mask];
+    for q in 0..4 {
+        out.0[q] = fmadds_quad(a[q], s[q], c[q], sub);
+    }
+}
+
+/// Evaluates a vector fused multiply-add with a scalar factor (`VFMADDS`), unrolled over the
+/// four lane widths so no loop backedge keeps vectors live across a stack check.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tape_vfmadds(
     regs: &mut TapeRegs,
-    op: &MicroOp,
+    head: u32,
+    c_byte: u8,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let width = usize::from(((head >> 5) & 3) as u8) + 1;
     let mask = MAX_TEMPS - 1;
-    let dst = op.dst() as usize & mask;
+    let dst = usize::from((head >> 8) as u8) & mask;
     if dst + width > MAX_TEMPS {
         return false;
     }
-    let sub = op.kind() & 0x80 != 0;
-    let s = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
-    for k in 0..width {
-        let a = quads_of(lane_src(op.a(), k, regs, mask, inputs, uniforms, consts));
-        let c = quads_of(lane_src(op.c(), k, regs, mask, inputs, uniforms, consts));
-        let out = &mut regs[(dst + k) & mask];
-        for q in 0..4 {
-            out.0[q] = if sub {
-                a[q].mul_sub(s[q], c[q])
-            } else {
-                a[q].mul_add(s[q], c[q])
-            };
-        }
+    let sub = head & 0x80 != 0;
+    let a_src = (head >> 16) as u8;
+    let b_src = (head >> 24) as u8;
+    let s = quads_of(lane_src(b_src, 0, regs, mask, inputs, uniforms, consts));
+    vfmadds_lane(
+        regs, dst, 0, a_src, c_byte, &s, sub, inputs, uniforms, consts,
+    );
+    if width > 1 {
+        vfmadds_lane(
+            regs, dst, 1, a_src, c_byte, &s, sub, inputs, uniforms, consts,
+        );
+    }
+    if width > 2 {
+        vfmadds_lane(
+            regs, dst, 2, a_src, c_byte, &s, sub, inputs, uniforms, consts,
+        );
+    }
+    if width > 3 {
+        vfmadds_lane(
+            regs, dst, 3, a_src, c_byte, &s, sub, inputs, uniforms, consts,
+        );
     }
     true
 }
@@ -719,19 +775,25 @@ fn sample_window(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tape_sample2d(
     regs: &mut TapeRegs,
-    op: &MicroOp,
+    head: u32,
+    sampler: u8,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
     samplers: &dyn TextureSampler,
     active: &Lane16,
+    unit: Option<&Fast2DUnit<'_>>,
 ) {
-    let dst = op.dst() as usize & (MAX_TEMPS - 1);
-    if let Some((u, v, out)) = sample_window(regs, dst, op.a(), op.b()) {
-        samplers.sample_2d_16(op.c(), u, v, active, out);
+    let dst = usize::from((head >> 8) as u8) & (MAX_TEMPS - 1);
+    let a_src = (head >> 16) as u8;
+    let b_src = (head >> 24) as u8;
+    if let Some((u, v, out)) = sample_window(regs, dst, a_src, b_src) {
+        sample_2d_16_with(unit, samplers, sampler, u, v, active, out);
         return;
     }
-    tape_sample2d_slow(regs, dst, op, inputs, uniforms, consts, samplers, active);
+    tape_sample2d_slow(
+        regs, dst, a_src, b_src, sampler, inputs, uniforms, consts, samplers, active, unit,
+    );
 }
 
 /// Slow sample path for input, uniform, const or overlapping-destination operands.
@@ -741,21 +803,24 @@ pub(super) fn tape_sample2d(
 fn tape_sample2d_slow(
     regs: &mut TapeRegs,
     dst: usize,
-    op: &MicroOp,
+    a_src: u8,
+    b_src: u8,
+    sampler: u8,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
     samplers: &dyn TextureSampler,
     active: &Lane16,
+    unit: Option<&Fast2DUnit<'_>>,
 ) {
     let mask = MAX_TEMPS - 1;
-    let u = lane_at_slice(op.a(), 0, regs, mask, inputs, uniforms, consts);
-    let v = lane_at_slice(op.b(), 0, regs, mask, inputs, uniforms, consts);
+    let u = lane_at_slice(a_src, 0, regs, mask, inputs, uniforms, consts);
+    let v = lane_at_slice(b_src, 0, regs, mask, inputs, uniforms, consts);
     if let Some(out) = regs.get_mut(dst..dst + 4).and_then(|s| s.try_into().ok()) {
-        samplers.sample_2d_16(op.c(), &u, &v, active, out);
+        sample_2d_16_with(unit, samplers, sampler, &u, &v, active, out);
         return;
     }
-    tape_sample2d_wrapped(regs, dst, op, &u, &v, samplers, active);
+    tape_sample2d_wrapped(regs, dst, sampler, &u, &v, samplers, active, unit);
 }
 
 /// Wraps the four sampled lanes across the end of a small temporary file.
@@ -765,15 +830,16 @@ fn tape_sample2d_slow(
 fn tape_sample2d_wrapped(
     regs: &mut TapeRegs,
     dst: usize,
-    op: &MicroOp,
+    sampler: u8,
     u: &Lane16,
     v: &Lane16,
     samplers: &dyn TextureSampler,
     active: &Lane16,
+    unit: Option<&Fast2DUnit<'_>>,
 ) {
     let mask = MAX_TEMPS - 1;
     let mut sampled = [Lane16::zero(); 4];
-    samplers.sample_2d_16(op.c(), u, v, active, &mut sampled);
+    sample_2d_16_with(unit, samplers, sampler, u, v, active, &mut sampled);
     for k in 0..4 {
         regs[(dst + k) & mask] = sampled[k];
     }
@@ -1823,10 +1889,100 @@ pub(super) fn tape_cold_op(
                 regs[(dst + k) & mask] = Lane16(out);
             }
         }
-        _ => return false,
+        _ => {
+            let Some(Some(run)) = COLD_OPS.get(usize::from(kind & 0x1f)) else {
+                return false;
+            };
+            return run(regs, op, inputs, uniforms, consts);
+        }
     }
     true
 }
+
+type ColdFn = fn(&mut TapeRegs, &MicroOp, &[Lane16], &[f32], &[f32; MAX_TAPE_CONSTS]) -> bool;
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_load_entry(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    tape_load(regs, op, inputs, uniforms, consts)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_clamp_entry(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    if op.kind() & 0x80 != 0 {
+        tape_sub_div_clamp(regs, op, inputs, uniforms, consts)
+    } else {
+        tape_clamp(regs, op, inputs, uniforms, consts)
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_select_entry(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    tape_select(regs, op, inputs, uniforms, consts);
+    true
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_pow_entry(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    if op.kind() & 0x80 != 0 {
+        tape_vec_mix_s(regs, op, inputs, uniforms, consts);
+    } else {
+        tape_pow(regs, op, inputs, uniforms, consts);
+    }
+    true
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_sqrt_entry(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    tape_sqrt(regs, op, inputs, uniforms, consts);
+    true
+}
+
+/// Runtime-indexed dispatch so `wasm-opt` cannot single-caller inline these cold helpers.
+static COLD_OPS: [Option<ColdFn>; 32] = {
+    let mut table: [Option<ColdFn>; 32] = [None; 32];
+    table[K_SELECT as usize] = Some(tape_select_entry);
+    table[K_CLAMP as usize] = Some(tape_clamp_entry);
+    table[K_POW as usize] = Some(tape_pow_entry);
+    table[K_SQRT as usize] = Some(tape_sqrt_entry);
+    table[K_RSQRT as usize] = Some(tape_sqrt_entry);
+    table[K_LOAD as usize] = Some(tape_load_entry);
+    table
+};
 
 /// Applies one fast-range `sin` pair with shared constants, matching `sin_fast_v128` exactly.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -2312,6 +2468,34 @@ pub(super) fn tape_vec_unary(
             }
         }
     }
+    true
+}
+
+/// Evaluates one scalar `step(edge, x)` (`EXT_VSTEPS`) or `step(x, edge)` (`EXT_VSTEPR`)
+/// lane, matching the broadcast-op loop without its bounds checks.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tape_scalar_step(
+    regs: &mut TapeRegs,
+    head: u32,
+    code: u8,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    if head & 0x60 != 0 {
+        return false;
+    }
+    let dst = usize::from((head >> 8) as u8) & (MAX_TEMPS - 1);
+    let a = lane16_src((head >> 16) as u8, 0, regs, inputs, uniforms, consts);
+    let b = lane16_src((head >> 24) as u8, 0, regs, inputs, uniforms, consts);
+    let one = Lane16::splat_f32(1.0);
+    let cmp = match code {
+        EXT_VSTEPS => b.ge(a),
+        EXT_VSTEPR => a.ge(b),
+        _ => return false,
+    };
+    regs[dst] = cmp.and(one);
     true
 }
 
