@@ -128,6 +128,31 @@ fn load_depth_superquad_interior(cache: &TileCache, tile: Rect, sx: i32, sy: i32
     [q0, q1, q2, q3]
 }
 
+/// Broadcasts lane `idx` of `v` and returns its value, without a branch table.
+#[inline(always)]
+fn pick_lane_f32(v: Lane4, idx: u32) -> f32 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{f32x4_extract_lane, i32x4, i8x16_add, i8x16_splat, i8x16_swizzle};
+        // Bytes 0,1,2,3 repeat so adding `idx * 4` selects lane `idx`'s bytes.
+        let base = i32x4(0x0302_0100, 0x0302_0100, 0x0302_0100, 0x0302_0100);
+        let sel = i8x16_add(base, i8x16_splat((idx * 4) as i8));
+        f32x4_extract_lane::<0>(i8x16_swizzle(v.0, sel))
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        v.to_f32s()[idx as usize & 3]
+    }
+}
+
+/// Picks the lowest covered pixel's centre barycentrics without a jump table bounds check.
+/// Matches `(bits.trailing_zeros() & 3)` for every `u32`, including `bits == 0`.
+#[inline(always)]
+fn pick_cov_lane(w1: Lane4, w2: Lane4, bits: u32) -> (f32, f32) {
+    let idx = bits.trailing_zeros() & 3;
+    (pick_lane_f32(w1, idx), pick_lane_f32(w2, idx))
+}
+
 impl<'a> Raster<'a> {
     /// Covered interior super-quad with depth and SIMD early-Z: every sub-quad is inside the
     /// triangle box, so coverage is fixed and the four sub-quads share two row edge terms.
@@ -189,10 +214,8 @@ impl<'a> Raster<'a> {
             let e2 = xs.mul(ea2).add(ey2);
             let w2 = e0.mul(inv_area);
             let w1 = e2.mul(inv_area);
-            let w1s = w1.to_f32s();
-            let c1c = (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25;
-            let w2s = w2.to_f32s();
-            let c2c = (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25;
+            let c1c = Self::quad_center_lane(w1);
+            let c2c = Self::quad_center_lane(w2);
             let z = interp_depth_lane(&zc, w1, w2, bias);
             let at = (q + lane) & (VRS_QUADS - 1);
             self.batch.vrs_pos[at] = pack_vrs_origin(qx, qy);
@@ -308,20 +331,11 @@ impl<'a> Raster<'a> {
             // curved normals outside thin triangles.
             let w2 = e0.mul(inv_area);
             let w1 = e2.mul(inv_area);
-            let w1s = w1.to_f32s();
-            let w2s = w2.to_f32s();
-            let (c1c, c2c) = if cov_bits == 0xF || cov_bits == 0 {
-                (
-                    (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25,
-                    (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25,
-                )
+            // `cov_bits` is a 4-lane mask: zero or four set bits are the centre cases.
+            let (c1c, c2c) = if cov_bits.count_ones() & 3 == 0 {
+                (Self::quad_center_lane(w1), Self::quad_center_lane(w2))
             } else {
-                match (cov_bits.trailing_zeros() as usize) & 3 {
-                    0 => (w1s[0], w2s[0]),
-                    1 => (w1s[1], w2s[1]),
-                    2 => (w1s[2], w2s[2]),
-                    _ => (w1s[3], w2s[3]),
-                }
+                pick_cov_lane(w1, w2, cov_bits)
             };
             let z = if needs_z {
                 interp_depth_lane(&self.consts.zc, w1, w2, bias)
@@ -430,20 +444,10 @@ impl<'a> Raster<'a> {
             }
             let w2 = e0.mul(inv_area);
             let w1 = e2.mul(inv_area);
-            let w1s = w1.to_f32s();
-            let w2s = w2.to_f32s();
             let (c1c, c2c) = if cov_bits == 0xF || cov_bits == 0 {
-                (
-                    (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25,
-                    (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25,
-                )
+                (Self::quad_center_lane(w1), Self::quad_center_lane(w2))
             } else {
-                match (cov_bits.trailing_zeros() as usize) & 3 {
-                    0 => (w1s[0], w2s[0]),
-                    1 => (w1s[1], w2s[1]),
-                    2 => (w1s[2], w2s[2]),
-                    _ => (w1s[3], w2s[3]),
-                }
+                pick_cov_lane(w1, w2, cov_bits)
             };
             let z = if needs_z {
                 interp_depth_lane(&self.consts.zc, w1, w2, bias)
@@ -1088,7 +1092,8 @@ impl<'a> Raster<'a> {
                 || (self.batch.vrs_stage_start & 3) + self.batch.vrs_stage_len == lane,
             "staged VRS lanes must stay aligned"
         );
-        if self.batch.vrs_stage_len == 0 {
+        let stage_len = self.batch.vrs_stage_len;
+        if stage_len == 0 {
             self.batch.vrs_stage_start = q;
         }
         // Full-visibility quads shade at the centre; partial quads pick a visible pixel so thin
@@ -1096,18 +1101,11 @@ impl<'a> Raster<'a> {
         let (c1, c2) = if ok_bits == 0xF {
             (Self::quad_center_lane(w1), Self::quad_center_lane(w2))
         } else {
-            let w1s = w1.to_f32s();
-            let w2s = w2.to_f32s();
-            match (ok_bits.trailing_zeros() as usize) & 3 {
-                0 => (w1s[0], w2s[0]),
-                1 => (w1s[1], w2s[1]),
-                2 => (w1s[2], w2s[2]),
-                _ => (w1s[3], w2s[3]),
-            }
+            pick_cov_lane(w1, w2, ok_bits)
         };
         self.batch.vrs_stage_c1[lane] = c1;
         self.batch.vrs_stage_c2[lane] = c2;
-        self.batch.vrs_stage_len += 1;
+        self.batch.vrs_stage_len = stage_len + 1;
         // `gl_FragCoord` is excluded by the VRS gate, so no per-quad builtin needs packing.
         self.batch.vrs_pos[q] = pack_vrs_origin(qx, qy);
         self.batch.vrs_mask[q] = (cov_bits as u16 & 0xFF) | ((ok_bits as u16 & 0xFF) << 8);

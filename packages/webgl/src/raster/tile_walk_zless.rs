@@ -862,8 +862,15 @@ impl<'a> Raster<'a> {
                     if !skip_b {
                         let interior = row_interior && qx >= x_int0 && qx + 2 < x_int1;
                         let bounds = row_y_mask | (u32::from(interior) << 4);
+                        let depth_idx = (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5)
+                            | ((lx as u32) & (TILE_SIZE as u32 - 1));
                         self.zless_quad_pair::<LEQUAL, false, VRS, CACHED, true>(
-                            tri, qx, qy, tile.x, tile.y, bounds, src,
+                            tri,
+                            qx,
+                            qy,
+                            depth_idx as usize,
+                            bounds,
+                            src,
                         );
                         qx += 4;
                         continue;
@@ -986,8 +993,15 @@ impl<'a> Raster<'a> {
                     if !skip_b {
                         let interior = row_interior && qx >= x_int0 && qx + 2 < x_int1;
                         let bounds = row_y_mask | (u32::from(interior) << 4);
+                        let depth_idx = (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5)
+                            | ((lx as u32) & (TILE_SIZE as u32 - 1));
                         self.zless_quad_pair::<LEQUAL, COVERED, VRS, CACHED, false>(
-                            tri, qx, qy, tile.x, tile.y, bounds, src,
+                            tri,
+                            qx,
+                            qy,
+                            depth_idx as usize,
+                            bounds,
+                            src,
                         );
                         qx += 4;
                         continue;
@@ -1292,8 +1306,7 @@ impl<'a> Raster<'a> {
         tri: &PreparedTri,
         qx: i32,
         qy: i32,
-        tile_x: i32,
-        tile_y: i32,
+        depth_idx: usize,
         bounds: u32,
         src: &[f32],
     ) {
@@ -1329,12 +1342,6 @@ impl<'a> Raster<'a> {
                 self.finish_staged_vrs(tri);
                 self.flush();
             }
-            let depth_idx = {
-                let lx = qx - tile_x;
-                let ly = qy - tile_y;
-                (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5
-                    | ((lx as u32) & (TILE_SIZE as u32 - 1))) as usize
-            };
             let (cur_a, cur_b) = if CACHED {
                 let Some(cache) = self.cache.as_ref() else {
                     return;
@@ -1359,6 +1366,11 @@ impl<'a> Raster<'a> {
             );
             return;
         }
+        let (bx0, bx1) = if interior {
+            (0, 0)
+        } else {
+            (self.zless.x0, self.zless.x1)
+        };
         let xs_a = quad_xs(qx, &self.zless);
         let xs_b = xs_a.add(Lane4::splat_f32(2.0));
         let e0a = xs_a.mul(self.zless.ea[0]).add(self.zless.ey[0]);
@@ -1370,7 +1382,6 @@ impl<'a> Raster<'a> {
             .and(e2a.ge(self.zless.eth[2]))
             .bitmask();
         if !interior && cov_a != 0 {
-            let (bx0, bx1) = (self.zless.x0, self.zless.x1);
             // The wide copy applies the row mask in another order so LLVM keeps it distinct
             // from the small-box monomorphization.
             if WIDE {
@@ -1400,7 +1411,6 @@ impl<'a> Raster<'a> {
             .and(e2b.ge(self.zless.eth[2]))
             .bitmask();
         if !interior && cov_b != 0 {
-            let (bx0, bx1) = (self.zless.x0, self.zless.x1);
             if qxb < bx0 {
                 cov_b &= !0b0101;
             }
@@ -1416,12 +1426,6 @@ impl<'a> Raster<'a> {
             self.finish_staged_vrs(tri);
             self.flush();
         }
-        let depth_idx = {
-            let lx = qx - tile_x;
-            let ly = qy - tile_y;
-            (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5 | ((lx as u32) & (TILE_SIZE as u32 - 1)))
-                as usize
-        };
         let (cur_a, cur_b) = if CACHED {
             let Some(cache) = self.cache.as_ref() else {
                 return;
