@@ -550,7 +550,7 @@ pub(super) struct FsSpecVariant {
 /// One folded vertex-stage plan, keyed by the draw it was folded for.
 #[derive(Clone, Debug)]
 pub(super) struct VsPlanCache {
-    /// `(program, uniform_gen, instance-attribute mask)` the plan was prepared from.
+    /// `(program, vs_uniform_gen, instance-attribute mask)` the plan was prepared from.
     pub(super) key: (u32, u64, u64),
     pub(super) plan: VsFastPlan,
 }
@@ -564,10 +564,10 @@ pub(super) fn update_vs_plan(
     kernel: &VsFastKernel,
     uniforms: &[f32],
     pid: u32,
-    uniform_gen: u64,
+    vs_uniform_gen: u64,
     inst_attr_mask: u64,
 ) {
-    let plan_key = (pid, uniform_gen, inst_attr_mask);
+    let plan_key = (pid, vs_uniform_gen, inst_attr_mask);
     if vs_plan.as_ref().map(|cache| cache.key) == Some(plan_key) {
         return;
     }
@@ -597,6 +597,11 @@ pub(super) struct ProgramObject {
     pub(super) slab: StringSlab,
     pub(super) vs_uniforms: Box<[f32]>,
     pub(super) fs_uniforms: Box<[f32]>,
+    /// Bit `slot` marks a vertex-stage uniform slot the compiled VS reads, including every
+    /// element a dynamic `LoadUniformIndexed` can select, sized to `vs_uniforms`.
+    pub(super) vs_uniform_mask: Box<[u64]>,
+    /// True when the vertex stage reads a uniform-block member, so a block sync may change it.
+    pub(super) vs_reads_uniform_block: bool,
     /// Vertex-stage sampler unit per slot; a slot index is that stage's own linked slot.
     pub(super) vs_sampler_units: Box<[u32; MAX_SAMPLERS]>,
     /// Fragment-stage sampler unit per slot, kept apart so equal slot indices never collide.
@@ -615,7 +620,11 @@ pub(super) struct ProgramObject {
     /// Bumped whenever a stage uniform value changes or the program re-links, so a draw can
     /// reuse the previous `ShaderVm::init_draw` when both program and generation match.
     pub(super) uniform_gen: u64,
-    /// `uniform_gen` at the last draw, so a clip-cache key is skipped while uniforms animate.
+    /// Bumped only when a uniform value the vertex stage reads changes or the program re-links,
+    /// so a fragment-only uniform write keeps the VS clip cache and folded plan valid.
+    pub(super) vs_uniform_gen: u64,
+    /// `vs_uniform_gen` at the last draw, so a clip-cache key is skipped while VS uniforms
+    /// animate, while a fragment-only uniform change still reuses a cached stream.
     pub(super) clip_cache_gen: u64,
     /// Draw identity and buffer versions of the last clip-cache probe.
     pub(super) clip_probe_valid: bool,
@@ -630,6 +639,7 @@ pub(super) struct ProgramObject {
     pub(super) clip_key: u128,
     pub(super) clip_key_probe_id: u64,
     pub(super) clip_key_probe_sig: u64,
+    /// `vs_uniform_gen` the cached clip key was built for.
     pub(super) clip_key_uniform_gen: u64,
     pub(super) clip_key_link_gen: u64,
     pub(super) clip_key_indices_gen: u64,
@@ -661,6 +671,8 @@ impl ProgramObject {
             slab: StringSlab::default(),
             vs_uniforms: Box::new([]),
             fs_uniforms: Box::new([]),
+            vs_uniform_mask: Box::new([]),
+            vs_reads_uniform_block: false,
             vs_sampler_units: Box::new([0; MAX_SAMPLERS]),
             fs_sampler_units: Box::new([0; MAX_SAMPLERS]),
             vs_sampler_slots: Box::new([]),
@@ -670,6 +682,7 @@ impl ProgramObject {
             block_bindings: Box::new([]),
             ubo_sync_generation: 0,
             uniform_gen: 0,
+            vs_uniform_gen: 0,
             clip_cache_gen: u64::MAX,
             clip_probe_valid: false,
             clip_probe_id: 0,
@@ -690,6 +703,15 @@ impl ProgramObject {
             deleted: false,
         }
     }
+
+    /// True when `slot` is a vertex-stage uniform slot the compiled VS reads. A slot past the
+    /// mask is treated as read so an unexpected index stays conservative.
+    pub(super) fn vs_reads_slot(&self, slot: usize) -> bool {
+        match self.vs_uniform_mask.get(slot >> 6) {
+            Some(word) => (*word >> (slot & 63)) & 1 != 0,
+            None => !self.vs_uniform_mask.is_empty(),
+        }
+    }
 }
 
 // A program lives behind a `Box`, so a registry bucket holds one pointer, not the whole object.
@@ -702,6 +724,8 @@ pub(super) struct LinkedStages {
     pub(super) compiled: Box<CompiledProgram>,
     pub(super) fast_kernel: Option<Box<NativeFragKernel>>,
     pub(super) vs_fast: Option<VsFastKernel>,
+    pub(super) vs_uniform_mask: Box<[u64]>,
+    pub(super) vs_reads_uniform_block: bool,
     pub(super) fs_branch_slots: Box<[u32]>,
     pub(super) fs_spec_source: Option<Box<RawShader>>,
     pub(super) vs_setup_stable: bool,
@@ -829,6 +853,12 @@ pub(super) fn build_linked_stages(
     // Recognize before compaction empties the wide op stream this walks; discard tapes cache.
     let fast_kernel = boxed_fast_kernel(&compiled);
     let vs_fast = detect_vs_fast(&compiled.vs);
+    let vs_uniform_mask =
+        collect_vs_uniform_mask(&compiled.vs, usize::from(compiled.vs_uniform_f32s));
+    let vs_reads_uniform_block = compiled
+        .uniforms
+        .iter()
+        .any(|uniform| uniform.block_name.is_some() && uniform.vs_offset.is_some());
     // The link tables and slab now own every name the stage reflection duplicated.
     compiled.vs.compact_for_program();
     compiled.fs.compact_for_program();
@@ -836,10 +866,42 @@ pub(super) fn build_linked_stages(
         compiled,
         fast_kernel,
         vs_fast,
+        vs_uniform_mask,
+        vs_reads_uniform_block,
         fs_branch_slots,
         fs_spec_source,
         vs_setup_stable,
     }))
+}
+
+/// Bit `slot` marks a vertex-stage uniform slot the compiled VS reads, including every slot
+/// a dynamic `LoadUniformIndexed` can select, so a write to any of them invalidates VS output.
+#[inline(never)]
+pub(super) fn collect_vs_uniform_mask(vs: &CompiledShader, slots: usize) -> Box<[u64]> {
+    let mut mask = vec![0u64; slots.div_ceil(64)].into_boxed_slice();
+    let mut mark = |slot: usize| {
+        if slot < slots {
+            if let Some(word) = mask.get_mut(slot >> 6) {
+                *word |= 1u64 << (slot & 63);
+            }
+        }
+    };
+    for &(_, slot) in &vs.uniform_inits {
+        mark(slot as usize);
+    }
+    for op in vs.setup_ops.iter().chain(vs.ops.iter()) {
+        if let Op::LoadUniformIndexed {
+            base, stride, len, ..
+        } = *op
+        {
+            let base = base as usize;
+            let span = (len as usize).saturating_mul((stride as usize).max(1));
+            for slot in base..base.saturating_add(span) {
+                mark(slot);
+            }
+        }
+    }
+    mask
 }
 
 /// Resolves each stage's sampler slot targets from the linked uniform table.
@@ -918,6 +980,8 @@ pub(super) fn build_and_commit_program(
         compiled,
         fast_kernel,
         vs_fast,
+        vs_uniform_mask,
+        vs_reads_uniform_block,
         fs_branch_slots,
         fs_spec_source,
         vs_setup_stable,
@@ -948,6 +1012,8 @@ pub(super) fn build_and_commit_program(
         slab,
         vs_uniforms: vec![0.0; vs_uniform_f32s as usize].into_boxed_slice(),
         fs_uniforms: vec![0.0; fs_uniform_f32s as usize].into_boxed_slice(),
+        vs_uniform_mask,
+        vs_reads_uniform_block,
         vs_sampler_units: Box::new([0; MAX_SAMPLERS]),
         fs_sampler_units: Box::new([0; MAX_SAMPLERS]),
         vs_sampler_slots: vs_sampler_slots.into_boxed_slice(),
@@ -957,6 +1023,7 @@ pub(super) fn build_and_commit_program(
         block_bindings: vec![u32::MAX; block_count].into_boxed_slice(),
         ubo_sync_generation: 0,
         uniform_gen,
+        vs_uniform_gen: uniform_gen,
         clip_cache_gen: u64::MAX,
         clip_probe_valid: false,
         clip_probe_id: 0,
@@ -1506,6 +1573,7 @@ pub(super) fn program_bytes(program: &ProgramObject) -> usize {
         .as_ref()
         .map_or(0, |_| size_of::<NativeFragKernel>());
     let locations = program.locations.len() * size_of::<UniformLocationEntry>();
+    let vs_uniform_mask = program.vs_uniform_mask.len() * size_of::<u64>();
     let blocks = program.block_bindings.len() * size_of::<u32>();
     let attached = program.attached.len() * size_of::<u32>();
     let bound = program
@@ -1537,6 +1605,7 @@ pub(super) fn program_bytes(program: &ProgramObject) -> usize {
         + compiled
         + kernel
         + locations
+        + vs_uniform_mask
         + program.slab.heap_bytes()
         + blocks
         + program.vs_sampler_slots.len()

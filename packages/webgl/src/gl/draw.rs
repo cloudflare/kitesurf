@@ -1440,7 +1440,7 @@ impl GlContext {
             if program.clip_key_valid
                 && program.clip_key_probe_id == probe_id
                 && program.clip_key_probe_sig == probe_sig
-                && program.clip_key_uniform_gen == program.uniform_gen
+                && program.clip_key_uniform_gen == program.vs_uniform_gen
                 && program.clip_key_link_gen == link_gen
                 && program.clip_key_indices_gen == gen
             {
@@ -1450,7 +1450,7 @@ impl GlContext {
         let mut key = ClipKey::new();
         key.write_u32(pid);
         key.write_u64(link_gen);
-        key.write_u64(program.uniform_gen);
+        key.write_u64(program.vs_uniform_gen);
         key.write_u64(stride as u64);
         key.write_u32(primitive as u32);
         key.write_u32(base_instance);
@@ -1510,7 +1510,7 @@ impl GlContext {
             program.clip_key = key;
             program.clip_key_probe_id = probe_id;
             program.clip_key_probe_sig = probe_sig;
-            program.clip_key_uniform_gen = program.uniform_gen;
+            program.clip_key_uniform_gen = program.vs_uniform_gen;
             program.clip_key_link_gen = link_gen;
             program.clip_key_indices_gen = gen;
         } else {
@@ -1608,20 +1608,17 @@ impl GlContext {
         Some((specialized, fast_kernel))
     }
 
-    /// Builds one stage's bound sampler set on the heap, or `None` when it reads no samplers.
+    /// Builds one stage's bound sampler set into caller storage, with no draw-time allocation.
     #[inline(never)]
     pub(super) fn build_sampler_set<'a>(
         sources: &SamplerSources<'a>,
         slots: &[u8],
         targets: &[TextureTarget],
         units: &[u32; MAX_SAMPLERS],
-    ) -> Option<Box<BoundSamplers<'a>>> {
-        if slots.is_empty() {
-            return None;
-        }
-        let mut set = Box::new(BoundSamplers::new());
+    ) -> BoundSamplers<'a> {
+        let mut set = BoundSamplers::new();
         sources.bind_stage(slots, targets, units, &mut set);
-        Some(set)
+        set
     }
 
     /// Dirty bits of `fbo_id` whose attached textures the program's samplers read.
@@ -1722,7 +1719,7 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         };
-        let (has_fs_branch, needs_ubo_sync, has_samplers) = {
+        let (has_fs_branch, needs_ubo_sync, has_samplers, vs_block_reads, ubo_gen_before) = {
             let Some(program) = self.programs.get(&pid) else {
                 self.set_error(constants::INVALID_OPERATION);
                 return;
@@ -1736,6 +1733,8 @@ impl GlContext {
                 program.slab.block_count() != 0
                     && program.ubo_sync_generation != self.ubo_generation,
                 !program.fs_sampler_slots.is_empty() || !program.vs_sampler_slots.is_empty(),
+                program.vs_reads_uniform_block,
+                program.uniform_gen,
             )
         };
         let batched = instance_count > 1
@@ -1774,6 +1773,15 @@ impl GlContext {
             None
         };
         SYNC_UNIFORM_BLOCKS[usize::from(needs_ubo_sync)](self, pid);
+        // A block sync copies both stages' members; a program whose VS reads a block member
+        // treats any changed block value as a vertex-uniform change.
+        if needs_ubo_sync && vs_block_reads {
+            if let Some(program) = self.programs.get_mut(&pid) {
+                if program.uniform_gen != ubo_gen_before {
+                    program.vs_uniform_gen = program.vs_uniform_gen.wrapping_add(1);
+                }
+            }
+        }
         // Constant uniform gates are specialized once per distinct value set, so the draw below
         // runs the folded fragment stage without recompiling.
         let fs_variant = SELECT_FS_VARIANT[usize::from(has_fs_branch)](self, pid);
@@ -1789,18 +1797,18 @@ impl GlContext {
                 .get(&draw_fbo)
                 .map_or(0, |fbo| fbo.target.height)
         };
-        let (varying_slots, uniform_gen, cache_stable) = {
+        let (varying_slots, vs_uniform_gen, cache_stable) = {
             let Some(program) = self.programs.get(&pid) else {
                 return;
             };
             let Some(compiled) = program.compiled.as_deref() else {
                 return;
             };
-            let uniform_gen = program.uniform_gen;
+            let vs_uniform_gen = program.vs_uniform_gen;
             (
                 compiled.total_varying_slots as usize,
-                uniform_gen,
-                program.clip_cache_gen == u64::MAX || program.clip_cache_gen == uniform_gen,
+                vs_uniform_gen,
+                program.clip_cache_gen == u64::MAX || program.clip_cache_gen == vs_uniform_gen,
             )
         };
         // A static draw's vertex output is reused verbatim when nothing it reads changed.
@@ -1874,28 +1882,30 @@ impl GlContext {
             nearest_mips: self.quality.bilinear_mipmaps,
             webgl2: self.api == GlApi::WebGl2,
         };
-        let fs_samplers = if program.fs_sampler_slots.is_empty() {
-            None
+        let fs_storage;
+        let fs_sampler_set: &BoundSamplers<'_> = if program.fs_sampler_slots.is_empty() {
+            &NO_SAMPLERS
         } else {
-            Self::build_sampler_set(
+            fs_storage = Self::build_sampler_set(
                 &sources,
                 &program.fs_sampler_slots,
                 &program.fs_sampler_targets,
                 &program.fs_sampler_units,
-            )
+            );
+            &fs_storage
         };
-        let vs_samplers = if program.vs_sampler_slots.is_empty() {
-            None
+        let vs_storage;
+        let vs_sampler_set: &BoundSamplers<'_> = if program.vs_sampler_slots.is_empty() {
+            &NO_SAMPLERS
         } else {
-            Self::build_sampler_set(
+            vs_storage = Self::build_sampler_set(
                 &sources,
                 &program.vs_sampler_slots,
                 &program.vs_sampler_targets,
                 &program.vs_sampler_units,
-            )
+            );
+            &vs_storage
         };
-        let fs_sampler_set: &BoundSamplers<'_> = fs_samplers.as_deref().unwrap_or(&NO_SAMPLERS);
-        let vs_sampler_set: &BoundSamplers<'_> = vs_samplers.as_deref().unwrap_or(&NO_SAMPLERS);
         let total_slots = vert_out::VARYING_BASE as usize + varying_slots;
         let vao = self.vaos.get(&self.bound_vao).unwrap_or(&EMPTY_VAO);
         let layout_key = AttributeLayoutKey {
@@ -1945,13 +1955,17 @@ impl GlContext {
                 self.vs_outputs.resize_with(total_slots, Lane16::zero);
             }
             // `init_draw` only fills registers the draw-level ops never write, so consecutive
-            // draws of one program with unchanged uniforms can reuse its register file.
+            // draws of one program with unchanged vertex uniforms can reuse its register file.
             let draw_key = (pid, program.uniform_gen);
-            if !program.vs_setup_stable || self.last_vs_draw != draw_key {
+            let vs_ready = program.vs_setup_stable
+                && self.last_vs_gen == (pid, program.vs_uniform_gen)
+                && (program.vs_sampler_slots.is_empty() || self.last_vs_draw == draw_key);
+            if !vs_ready {
                 self.vs_vm
                     .init_draw(&compiled.vs, &program.vs_uniforms, vs_sampler_set);
-                self.last_vs_draw = draw_key;
+                self.last_vs_gen = (pid, program.vs_uniform_gen);
             }
+            self.last_vs_draw = draw_key;
             // Fold the vertex stage's uniforms once per draw; a repeat draw reuses the plan,
             // and a stage the kernel declines leaves `None` so the batch runs the VM unchanged.
             match program.vs_fast.as_ref() {
@@ -1961,7 +1975,7 @@ impl GlContext {
                     kernel,
                     &program.vs_uniforms,
                     pid,
-                    program.uniform_gen,
+                    program.vs_uniform_gen,
                     inst_attr_mask,
                 ),
                 None => self.vs_plan = None,
@@ -2206,7 +2220,8 @@ impl GlContext {
             self.set_error(constants::OUT_OF_MEMORY);
         }
         if let Some(program) = self.programs.get_mut(&pid) {
-            program.clip_cache_gen = uniform_gen;
+            program.clip_cache_gen = vs_uniform_gen;
+            self.last_vs_draw = (pid, program.uniform_gen);
         }
         self.trim_draw_scratch(draw_oom);
         self.mark_fbo_draw_dirty(draw_fbo);
@@ -2260,5 +2275,315 @@ impl GlContext {
         if draw_oom {
             self.replace_rasterizer();
         }
+    }
+}
+
+#[cfg(test)]
+mod vs_uniform_gen_tests {
+    use super::*;
+
+    fn context(api: GlApi) -> GlContext {
+        GlContext::new(ContextConfig {
+            width: 8,
+            height: 8,
+            api,
+            depth: true,
+            stencil: false,
+            alpha: true,
+            premultiplied_alpha: false,
+            preserve_drawing_buffer: false,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+        })
+        .expect("context")
+    }
+
+    fn link(ctx: &mut GlContext, vs: &str, fs: &str) -> u32 {
+        let vs_id = ctx.create_shader(constants::VERTEX_SHADER);
+        ctx.shader_source(vs_id, vs);
+        assert!(
+            ctx.compile_shader(vs_id),
+            "vertex shader: {}",
+            ctx.get_shader_info_log(vs_id)
+        );
+        let fs_id = ctx.create_shader(constants::FRAGMENT_SHADER);
+        ctx.shader_source(fs_id, fs);
+        assert!(
+            ctx.compile_shader(fs_id),
+            "fragment shader: {}",
+            ctx.get_shader_info_log(fs_id)
+        );
+        let program = ctx.create_program();
+        ctx.attach_shader(program, vs_id);
+        ctx.attach_shader(program, fs_id);
+        assert!(
+            ctx.link_program(program),
+            "link: {}",
+            ctx.get_program_info_log(program)
+        );
+        program
+    }
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    /// Left-half quad in clip space: pixel (1, 4) is inside, pixel (6, 4) is outside.
+    const LEFT_QUAD: [f32; 12] = [
+        -1.0, -1.0, 0.0, -1.0, 0.0, 1.0, -1.0, -1.0, 0.0, 1.0, -1.0, 1.0,
+    ];
+
+    fn quad_vao(ctx: &mut GlContext, stride: i32, index_attr: Option<(u32, usize)>) -> u32 {
+        let vao = ctx.create_vertex_array();
+        ctx.bind_vertex_array(vao);
+        let vbo = ctx.create_buffer();
+        ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+        if index_attr.is_some() {
+            let mut data = Vec::with_capacity(LEFT_QUAD.len() * 3);
+            for vertex in LEFT_QUAD.chunks_exact(2) {
+                data.extend_from_slice(&vertex[0].to_le_bytes());
+                data.extend_from_slice(&vertex[1].to_le_bytes());
+                data.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            ctx.buffer_data(constants::ARRAY_BUFFER, &data);
+        } else {
+            ctx.buffer_data(constants::ARRAY_BUFFER, &f32_bytes(&LEFT_QUAD));
+        }
+        ctx.vertex_attrib_pointer(0, 2, constants::FLOAT, false, stride, 0);
+        ctx.enable_vertex_attrib_array(0);
+        if let Some((location, offset)) = index_attr {
+            ctx.vertex_attrib_pointer(location, 1, constants::FLOAT, false, stride, offset);
+            ctx.enable_vertex_attrib_array(location);
+        }
+        vao
+    }
+
+    fn pixel(ctx: &mut GlContext, x: i32, y: i32) -> [u8; 4] {
+        let rgba = ctx.read_pixels(x, y, 1, 1);
+        [rgba[0], rgba[1], rgba[2], rgba[3]]
+    }
+
+    fn gens(ctx: &GlContext, program: u32) -> (u64, u64) {
+        let program = ctx.programs.get(&program).expect("program");
+        (program.uniform_gen, program.vs_uniform_gen)
+    }
+
+    #[test]
+    fn fragment_only_uniform_write_keeps_vs_clip_cache() {
+        let mut ctx = context(GlApi::WebGl1);
+        let program = link(
+            &mut ctx,
+            "precision highp float;\nattribute vec2 a_pos;\nuniform vec2 u_shift;\n\
+             void main(){gl_Position=vec4(a_pos+u_shift,0.0,1.0);}",
+            "precision mediump float;\nuniform vec4 u_color;\n\
+             void main(){gl_FragColor=u_color;}",
+        );
+        ctx.use_program(program);
+        quad_vao(&mut ctx, 8, None);
+        let shift = ctx.get_uniform_location(program, "u_shift");
+        let color = ctx.get_uniform_location(program, "u_color");
+        assert!(shift >= 0 && color >= 0);
+        ctx.uniform2f(shift, 0.0, 0.0);
+        ctx.uniform4f(color, 1.0, 0.0, 0.0, 1.0);
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+        assert_eq!(ctx.clip_cache_hits, 0);
+        assert_eq!(pixel(&mut ctx, 1, 4), [255, 0, 0, 255]);
+        assert_eq!(pixel(&mut ctx, 6, 4), [0, 0, 0, 255]);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+        assert_eq!(ctx.clip_cache_hits, 1);
+
+        let (uniform_gen, vs_gen) = gens(&ctx, program);
+        ctx.uniform4f(color, 0.0, 1.0, 0.0, 1.0);
+        let (next_uniform, next_vs) = gens(&ctx, program);
+        assert_ne!(next_uniform, uniform_gen);
+        assert_eq!(next_vs, vs_gen, "FS-only write bumped vs_uniform_gen");
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+        assert_eq!(
+            ctx.clip_cache_hits, 2,
+            "FS-only write missed the clip cache"
+        );
+        assert_eq!(pixel(&mut ctx, 1, 4), [0, 255, 0, 255]);
+        assert_eq!(pixel(&mut ctx, 6, 4), [0, 0, 0, 255]);
+
+        ctx.uniform2f(shift, 1.0, 0.0);
+        assert_ne!(gens(&ctx, program).1, vs_gen);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+        assert_eq!(
+            ctx.clip_cache_hits, 2,
+            "VS uniform write must miss the cache"
+        );
+        assert_eq!(pixel(&mut ctx, 1, 4), [0, 0, 0, 255]);
+        assert_eq!(pixel(&mut ctx, 6, 4), [0, 255, 0, 255]);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+
+    #[test]
+    fn dynamic_uniform_array_write_bumps_vs_generation() {
+        let mut ctx = context(GlApi::WebGl1);
+        let program = link(
+            &mut ctx,
+            "precision highp float;\nattribute vec2 a_pos;\nattribute float a_idx;\n\
+             uniform vec2 u_offsets[4];\n\
+             void main(){int i=int(a_idx);gl_Position=vec4(a_pos+u_offsets[i],0.0,1.0);}",
+            "precision mediump float;\nuniform vec4 u_color;\n\
+             void main(){gl_FragColor=u_color;}",
+        );
+        ctx.use_program(program);
+        let index_loc = ctx.get_attrib_location(program, "a_idx");
+        assert!(index_loc >= 0);
+        quad_vao(&mut ctx, 12, Some((index_loc as u32, 8)));
+        let offsets0 = ctx.get_uniform_location(program, "u_offsets[0]");
+        let offsets1 = ctx.get_uniform_location(program, "u_offsets[1]");
+        let color = ctx.get_uniform_location(program, "u_color");
+        assert!(offsets0 >= 0 && offsets1 >= 0 && color >= 0);
+        ctx.uniform2fv(offsets0, &[0.0; 8]);
+        ctx.uniform4f(color, 1.0, 0.0, 0.0, 1.0);
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+        assert_eq!(ctx.clip_cache_hits, 1);
+        assert_eq!(pixel(&mut ctx, 1, 4), [255, 0, 0, 255]);
+
+        let vs_gen = gens(&ctx, program).1;
+        ctx.uniform2fv(offsets1, &[1.0, 0.0]);
+        assert_ne!(
+            gens(&ctx, program).1,
+            vs_gen,
+            "dynamic array element write did not bump vs_uniform_gen"
+        );
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+        assert_eq!(
+            ctx.clip_cache_hits, 1,
+            "dynamic array write must miss the cache"
+        );
+        assert_eq!(pixel(&mut ctx, 1, 4), [255, 0, 0, 255]);
+        assert_eq!(pixel(&mut ctx, 6, 4), [0, 0, 0, 255]);
+
+        let vs_gen = gens(&ctx, program).1;
+        ctx.uniform2fv(offsets0, &[1.0, 0.0]);
+        assert_ne!(gens(&ctx, program).1, vs_gen);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+        assert_eq!(ctx.clip_cache_hits, 1);
+        assert_eq!(pixel(&mut ctx, 1, 4), [0, 0, 0, 255]);
+        assert_eq!(pixel(&mut ctx, 6, 4), [255, 0, 0, 255]);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+
+    #[test]
+    fn vertex_uniform_block_write_bumps_vs_generation() {
+        let mut ctx = context(GlApi::WebGl2);
+        let program = link(
+            &mut ctx,
+            "#version 300 es\nprecision highp float;\nlayout(location=0) in vec2 a_pos;\n\
+             layout(std140) uniform Xform { vec4 u_shift; };\n\
+             void main(){gl_Position=vec4(a_pos+u_shift.xy,0.0,1.0);}",
+            "#version 300 es\nprecision mediump float;\nuniform vec4 u_color;\n\
+             out vec4 fragColor;\nvoid main(){fragColor=u_color;}",
+        );
+        ctx.use_program(program);
+        quad_vao(&mut ctx, 8, None);
+        let color = ctx.get_uniform_location(program, "u_color");
+        assert!(color >= 0);
+        let block = ctx.get_uniform_block_index(program, "Xform");
+        assert_ne!(block, constants::INVALID_INDEX);
+        let ubo = ctx.create_buffer();
+        ctx.bind_buffer(constants::UNIFORM_BUFFER, ubo);
+        ctx.buffer_data(constants::UNIFORM_BUFFER, &f32_bytes(&[0.0; 4]));
+        ctx.bind_buffer_base(constants::UNIFORM_BUFFER, 0, ubo);
+        ctx.uniform_block_binding(program, block, 0);
+        ctx.uniform4f(color, 1.0, 0.0, 0.0, 1.0);
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+        assert_eq!(ctx.clip_cache_hits, 1);
+        assert_eq!(pixel(&mut ctx, 1, 4), [255, 0, 0, 255]);
+
+        let vs_gen = gens(&ctx, program).1;
+        ctx.uniform4f(color, 0.0, 1.0, 0.0, 1.0);
+        assert_eq!(gens(&ctx, program).1, vs_gen);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+        assert_eq!(
+            ctx.clip_cache_hits, 2,
+            "FS-only write missed the clip cache"
+        );
+        assert_eq!(pixel(&mut ctx, 1, 4), [0, 255, 0, 255]);
+
+        ctx.bind_buffer(constants::UNIFORM_BUFFER, ubo);
+        ctx.buffer_sub_data(
+            constants::UNIFORM_BUFFER,
+            0,
+            &f32_bytes(&[1.0, 0.0, 0.0, 0.0]),
+        );
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+        assert_ne!(
+            gens(&ctx, program).1,
+            vs_gen,
+            "VS uniform block change did not bump vs_uniform_gen"
+        );
+        assert_eq!(ctx.clip_cache_hits, 2, "VS block write must miss the cache");
+        assert_eq!(pixel(&mut ctx, 1, 4), [0, 0, 0, 255]);
+        assert_eq!(pixel(&mut ctx, 6, 4), [0, 255, 0, 255]);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+
+    #[test]
+    fn fragment_only_uniform_block_write_keeps_vs_clip_cache() {
+        let mut ctx = context(GlApi::WebGl2);
+        let program = link(
+            &mut ctx,
+            "#version 300 es\nprecision highp float;\nlayout(location=0) in vec2 a_pos;\n\
+             void main(){gl_Position=vec4(a_pos,0.0,1.0);}",
+            "#version 300 es\nprecision mediump float;\n\
+             layout(std140) uniform Tint { vec4 u_tint; };\n\
+             out vec4 fragColor;\nvoid main(){fragColor=u_tint;}",
+        );
+        ctx.use_program(program);
+        quad_vao(&mut ctx, 8, None);
+        let block = ctx.get_uniform_block_index(program, "Tint");
+        assert_ne!(block, constants::INVALID_INDEX);
+        let ubo = ctx.create_buffer();
+        ctx.bind_buffer(constants::UNIFORM_BUFFER, ubo);
+        ctx.buffer_data(constants::UNIFORM_BUFFER, &f32_bytes(&[1.0, 0.0, 0.0, 1.0]));
+        ctx.bind_buffer_base(constants::UNIFORM_BUFFER, 0, ubo);
+        ctx.uniform_block_binding(program, block, 0);
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+        assert_eq!(ctx.clip_cache_hits, 1);
+        assert_eq!(pixel(&mut ctx, 1, 4), [255, 0, 0, 255]);
+
+        let vs_gen = gens(&ctx, program).1;
+        ctx.bind_buffer(constants::UNIFORM_BUFFER, ubo);
+        ctx.buffer_sub_data(
+            constants::UNIFORM_BUFFER,
+            0,
+            &f32_bytes(&[0.0, 1.0, 0.0, 1.0]),
+        );
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+        assert_eq!(
+            gens(&ctx, program).1,
+            vs_gen,
+            "FS-only block write bumped vs_uniform_gen"
+        );
+        assert_eq!(
+            ctx.clip_cache_hits, 2,
+            "FS-only block write missed the clip cache"
+        );
+        assert_eq!(pixel(&mut ctx, 1, 4), [0, 255, 0, 255]);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 }

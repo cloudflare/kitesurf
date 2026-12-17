@@ -143,9 +143,11 @@ pub struct GlContext {
     /// Reused transpose buffer for `uniform_matrix*fv` with `transpose = true`.
     pub(super) uniform_scratch: Vec<f32>,
     pub(super) last_vertex_batches: u32,
-    /// `(program, uniform_gen)` the last `vs_vm.init_draw` ran for; `(0, 0)` means none.
+    /// `(program, uniform_gen)` of the last VS draw; `(0, 0)` means none.
     pub(super) last_vs_draw: (u32, u64),
-    /// The folded vertex plan and the `(program, uniform_gen)` it was built for.
+    /// `(program, vs_uniform_gen)` the VS register file was last initialized for.
+    pub(super) last_vs_gen: (u32, u64),
+    /// The folded vertex plan and the `(program, vs_uniform_gen)` it was built for.
     pub(super) vs_plan: Option<VsPlanCache>,
     /// Reusable buffers a per-draw vertex-plan rebuild borrows instead of allocating.
     pub(super) vs_scratch: VsFastScratch,
@@ -340,6 +342,7 @@ impl GlContext {
             uniform_scratch: Vec::new(),
             last_vertex_batches: 0,
             last_vs_draw: (0, 0),
+            last_vs_gen: (0, 0),
             vs_plan: None,
             vs_scratch: VsFastScratch::default(),
             next_buffer_version: 0,

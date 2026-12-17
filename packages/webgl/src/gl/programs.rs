@@ -218,6 +218,7 @@ impl GlContext {
         }
         if self.last_vs_draw.0 == id {
             self.last_vs_draw = (0, 0);
+            self.last_vs_gen = (0, 0);
         }
         // Deleting the last program that attaches a deleted shader reaps that shader.
         for shader in attached {
@@ -305,6 +306,8 @@ impl GlContext {
             program.compiled = None;
             program.fast_kernel = None;
             program.vs_fast = None;
+            program.vs_uniform_mask = Box::new([]);
+            program.vs_reads_uniform_block = false;
             program.ubo_sync_generation = 0;
             program.fs_branch_slots = Box::new([]);
             program.fs_spec_source = None;
@@ -662,13 +665,17 @@ impl GlContext {
         }
         let count = values.len().min(remaining);
         let mut changed = false;
+        let mut vs_changed = false;
         for (i, &value) in values.iter().take(count).enumerate() {
             let value = if is_bool { bool_lane(value) } else { value };
             if let Some(off) = vs_offset {
-                if let Some(slot) = program.vs_uniforms.get_mut(off as usize + i) {
-                    if *slot != value {
-                        *slot = value;
+                let slot = off as usize + i;
+                let reads = program.vs_reads_slot(slot);
+                if let Some(current) = program.vs_uniforms.get_mut(slot) {
+                    if *current != value {
+                        *current = value;
                         changed = true;
+                        vs_changed |= reads;
                     }
                 }
             }
@@ -683,6 +690,9 @@ impl GlContext {
         }
         if changed {
             program.uniform_gen = program.uniform_gen.wrapping_add(1);
+        }
+        if vs_changed {
+            program.vs_uniform_gen = program.vs_uniform_gen.wrapping_add(1);
         }
     }
 
