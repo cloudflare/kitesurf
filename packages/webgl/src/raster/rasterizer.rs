@@ -537,9 +537,24 @@ impl Rasterizer {
             mode,
             PrimitiveMode::Triangles | PrimitiveMode::TriangleStrip | PrimitiveMode::TriangleFan
         );
-        let use_cache = !frag_depth
-            && ((color_is_rgba8 && color_outputs <= 1 && state.draw_buffers[0] == Some(0))
-                || (depth_only_target && triangle_mode && !writes_color && color_outputs == 0));
+        // A `gl_FragDepth` draw may use the tile cache for single-RGBA8 color writes, but
+        // `flush` still needs its late-Z branch: discard draws bypass the cache because the
+        // cached discard flush tests the interpolated depth instead of the shader output.
+        let frag_depth_cache = frag_depth
+            && writes_color
+            && !program.fs.reflection.uses_discard
+            && state.depth.test_enabled
+            && state.depth.write_mask
+            && color_is_rgba8
+            && color_outputs <= 1
+            && state.draw_buffers[0] == Some(0);
+        let use_cache = frag_depth_cache
+            || (!frag_depth
+                && ((color_is_rgba8 && color_outputs <= 1 && state.draw_buffers[0] == Some(0))
+                    || (depth_only_target
+                        && triangle_mode
+                        && !writes_color
+                        && color_outputs == 0)));
         #[cfg(test)]
         let use_cache = use_cache && !self.force_untiled;
         // Points, lines, and every cache-bypassing draw commit straight to the target,

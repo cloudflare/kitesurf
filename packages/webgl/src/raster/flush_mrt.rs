@@ -362,7 +362,7 @@ impl<'a> Raster<'a> {
             for q in 0..batch.quads {
                 let ql = q & QUAD_MASK;
                 let m = (alive_bits >> (ql * 4)) & 0xF;
-                if m != 0xF {
+                if m == 0 {
                     continue;
                 }
                 let px0 = batch.qx[ql];
@@ -405,7 +405,7 @@ impl<'a> Raster<'a> {
                 let written = frag_depth_quad(batch, ql);
                 let z = resolve_frag_depth_lane(written, zs);
                 let cmp = if lequal { z.le(cur) } else { z.lt(cur) };
-                let pass = cmp.bitmask() & 0xF;
+                let pass = m & cmp.bitmask();
                 if pass == 0 {
                     continue;
                 }

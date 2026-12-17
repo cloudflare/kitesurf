@@ -19,8 +19,8 @@ impl<'a> Raster<'a> {
         consts: &'a mut VrsConsts,
         tile: &'a mut Rect,
     ) -> Self {
-        let fast_opaque = cache.is_some() && ctx.fast_opaque();
-        let fast_opaque_discard = cache.is_some() && ctx.fast_opaque_discard();
+        let fast_opaque = cache.is_some() && !ctx.frag_depth && ctx.fast_opaque();
+        let fast_opaque_discard = cache.is_some() && !ctx.frag_depth && ctx.fast_opaque_discard();
         let opaque_untested = cache.is_some() && ctx.fast_opaque_untested();
         let color_is_rgba32f = matches!(
             target.colors[0].as_ref(),
@@ -96,7 +96,7 @@ impl<'a> Raster<'a> {
                     ctx.fast_color,
                     Some(TrivialFragment::ConstantColor(_) | TrivialFragment::UniformColor { .. })
                 ));
-        let blend_fast = if cache.is_some() {
+        let blend_fast = if cache.is_some() && !ctx.frag_depth {
             ctx.blend_fast_kind()
         } else {
             BlendFastKind::None
@@ -119,6 +119,7 @@ impl<'a> Raster<'a> {
             && !ctx.program.fs.reflection.needs_quad_neighbours;
         let lequal = ctx.state.depth.func == CompareFunc::Lequal;
         let read_only_zless = cache.is_some()
+            && !ctx.frag_depth
             && flush_depth_test
             && !ctx.state.stencil.enabled
             && !flush_write_depth
@@ -130,6 +131,7 @@ impl<'a> Raster<'a> {
                 || (ctx.writes_color && ctx.uses_discard && discard_cached_commit(ctx))
                 || blend_fast != BlendFastKind::None);
         let depth_only = cache.is_some()
+            && !ctx.frag_depth
             && !ctx.writes_color
             && !ctx.uses_discard
             && !ctx.state.stencil.enabled
@@ -138,7 +140,7 @@ impl<'a> Raster<'a> {
         let need_inv_w =
             ctx.vary_stride != 0 || ctx.builtin_mask & (1 << builtin_id::FRAG_COORD_W) != 0;
         let needs_z = ctx.needs_depth || ctx.builtin_mask & (1 << builtin_id::FRAG_COORD_Z) != 0;
-        let quad_path_a = !ctx.writes_color && !ctx.uses_discard;
+        let quad_path_a = !ctx.writes_color && !ctx.uses_discard && !ctx.frag_depth;
         let quad_generic = !quad_path_a && ctx.fast_color.is_none();
         let quad_trivial = matches!(
             ctx.fast_color,
@@ -477,7 +479,17 @@ impl<'a> Raster<'a> {
         } else if native_opaque || self.opaque_const {
             self.tile_bin_opaque_zless(bin, tris, tile);
             self.flush();
-        } else if opaque_untested || blend_untested || f32_untested {
+        } else if opaque_untested
+            || blend_untested
+            || f32_untested
+            || (self.ctx.frag_depth
+                && !self.ctx.state.stencil.enabled
+                && self.ctx.writes_color
+                && self.ctx.color_outputs == 1
+                && self.ctx.state.draw_buffers[0] == Some(0)
+                && !self.vrs)
+            || (self.ctx.state.stencil.enabled && self.stencil_tile_untested(row_min, row_max))
+        {
             for &t in bin {
                 let Some(tri) = tris.get(t as usize) else {
                     continue;
@@ -524,6 +536,48 @@ impl<'a> Raster<'a> {
         }
         self.store_tile_rows(row_min, row_max);
         self.persist_tile_hiz(tile);
+    }
+
+    /// True when every loaded stencil pixel of this tile passes the test, so the untested
+    /// walker's coverage-only lanes can stand in for the generic per-pixel stencil test.
+    #[inline(never)]
+    pub(super) fn stencil_tile_untested(&self, row_min: i32, row_max: i32) -> bool {
+        let ctx = self.ctx;
+        if !ctx.state.stencil.enabled
+            || !ctx.has_stencil
+            || ctx.state.depth.test_enabled
+            || ctx.frag_depth
+            || !ctx.writes_color
+            || ctx.color_outputs != 1
+            || ctx.state.draw_buffers[0] != Some(0)
+            || ctx.uses_discard
+            || ctx.state.blend.enabled
+            || ctx.state.color_mask != [true; 4]
+            || !ctx.color_is_rgba8
+            || self.vrs
+        {
+            return false;
+        }
+        let Some(cache) = self.cache.as_ref() else {
+            return false;
+        };
+        let tile = *self.tile;
+        let tw = (self.target.width as i32 - tile.x).clamp(0, TILE_SIZE) as usize;
+        if tw == 0 {
+            return false;
+        }
+        let lo = row_min.clamp(0, TILE_SIZE) as usize;
+        let hi = row_max.clamp(0, TILE_SIZE) as usize;
+        if lo >= hi {
+            return false;
+        }
+        let Some(rows) = cache.stencil.get(lo * TILE_STRIDE..hi * TILE_STRIDE) else {
+            return false;
+        };
+        let front = &ctx.state.stencil.front;
+        let back = &ctx.state.stencil.back;
+        stencil_face_passes_rows(front, rows, tw)
+            && (front == back || stencil_face_passes_rows(back, rows, tw))
     }
 
     /// True when the depth test can reject every fragment of this draw, so a whole tile can
@@ -724,9 +778,11 @@ impl<'a> Raster<'a> {
         }
         let write_depth = self.ctx.state.depth.test_enabled && self.ctx.state.depth.write_mask;
         // A discarded fragment writes no depth, so a full quad's `ok_bits` cannot prove
-        // the block was overwritten; only non-discard draws may tighten the bound. Tracking
-        // also runs without a bound, so a non-finite write can still taint the tile.
-        self.hiz_track = write_depth && !self.ctx.uses_discard && self.cache.is_some();
+        // the block was overwritten; only non-discard draws may tighten the bound. A
+        // `gl_FragDepth` write can only lower depth for `LESS`/`LEQUAL`, so its inherited
+        // bound stays valid without per-quad tracking.
+        self.hiz_track =
+            write_depth && !self.ctx.uses_discard && !self.ctx.frag_depth && self.cache.is_some();
     }
 
     /// Writes back only the touched rows of the planes this draw could have modified.
@@ -995,5 +1051,786 @@ impl<'a> Raster<'a> {
         } else {
             self.tile_tri_opaque_zless::<false>(tri, tile);
         }
+    }
+}
+
+/// True when every byte of `rows` in the first `cols` columns passes `face`'s stencil test.
+fn stencil_face_passes_rows(face: &StencilFace, rows: &[u8], cols: usize) -> bool {
+    if cols == 0 {
+        return true;
+    }
+    let ref_masked = face.ref_val & face.read_mask;
+    if face.func == CompareFunc::Always {
+        return true;
+    }
+    if face.func == CompareFunc::Never {
+        return false;
+    }
+    if face.read_mask == 0 {
+        return face.func.test_u8(ref_masked, 0);
+    }
+    if face.func == CompareFunc::Equal && face.read_mask == 0xFF {
+        let want = face.ref_val;
+        let want_word = u64::from_ne_bytes([want; 8]);
+        for row in rows.chunks_exact(TILE_STRIDE) {
+            let Some(slice) = row.get(..cols) else {
+                return false;
+            };
+            let chunks = slice.chunks_exact(8);
+            let rem = chunks.remainder();
+            for chunk in chunks {
+                let Ok(word) = <[u8; 8]>::try_from(chunk) else {
+                    return false;
+                };
+                if u64::from_ne_bytes(word) != want_word {
+                    return false;
+                }
+            }
+            if rem.iter().any(|&b| b != want) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for row in rows.chunks_exact(TILE_STRIDE) {
+        let Some(slice) = row.get(..cols) else {
+            return false;
+        };
+        for &b in slice {
+            if !face.func.test_u8(ref_masked, b & face.read_mask) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use crate::shader::compile_and_link;
+    use crate::shader::ir::{GlApi, NullSampler};
+    use crate::target::{DepthState, StencilState};
+
+    const VS_DEPTH: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute float a_depth;
+varying float v_depth;
+void main() { v_depth = a_depth; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+    const FS_FRAG_DEPTH: &str = r#"
+#extension GL_EXT_frag_depth : enable
+precision highp float;
+varying float v_depth;
+void main() { gl_FragDepthEXT = v_depth; gl_FragColor = vec4(0.8, 0.2, 0.1, 1.0); }
+"#;
+    const FS_FRAG_DEPTH_DISCARD: &str = r#"
+#extension GL_EXT_frag_depth : enable
+precision highp float;
+varying float v_depth;
+void main() {
+    if (gl_FragCoord.x < 18.5) discard;
+    gl_FragDepthEXT = v_depth;
+    gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+    const VS_POS: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+    const FS_CONST: &str = r#"
+precision mediump float;
+void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }
+"#;
+    const VS_COLOR: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec3 a_color;
+varying vec3 v_color;
+void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+    const FS_COLOR: &str = r#"
+precision mediump float;
+varying vec3 v_color;
+void main() { gl_FragColor = vec4(v_color, 1.0); }
+"#;
+
+    fn program(vs: &str, fs: &str) -> CompiledProgram {
+        compile_and_link(vs, fs, GlApi::WebGl1, &[]).expect("program links")
+    }
+
+    fn vertex(x: f32, y: f32, z: f32, vary: &[f32]) -> ClipVertex {
+        let mut varyings = [0.0; MAX_VARYING_SLOTS];
+        varyings[..vary.len()].copy_from_slice(vary);
+        ClipVertex {
+            clip: [x, y, z, 1.0],
+            point_size: 1.0,
+            varyings,
+        }
+    }
+
+    fn state(w: u32, h: u32) -> DrawState {
+        DrawState {
+            viewport: Rect {
+                x: 0,
+                y: 0,
+                w: w as i32,
+                h: h as i32,
+            },
+            ..DrawState::default()
+        }
+    }
+
+    fn default_init(t: &mut RenderTarget) {
+        t.clear_color([0.25, 0.5, 0.75, 1.0], [true; 4], None);
+        t.clear_depth(0.75, true, None);
+        t.clear_stencil(0, 0xFF, None);
+    }
+
+    fn depth_init(t: &mut RenderTarget) {
+        default_init(t);
+        t.clear_depth(0.1, true, None);
+    }
+
+    fn greater_hiz_init(t: &mut RenderTarget) {
+        default_init(t);
+        t.clear_depth(0.25, true, None);
+    }
+
+    fn depth_tri(depths: [f32; 3]) -> [ClipVertex; 3] {
+        [
+            vertex(-0.8, -0.7, 0.0, &[depths[0]]),
+            vertex(0.9, -0.4, 0.0, &[depths[1]]),
+            vertex(-0.3, 0.85, 0.0, &[depths[2]]),
+        ]
+    }
+
+    fn full_depth_tri(depth: f32) -> [ClipVertex; 3] {
+        [
+            vertex(-1.0, -1.0, 0.0, &[depth]),
+            vertex(3.0, -1.0, 0.0, &[depth]),
+            vertex(-1.0, 3.0, 0.0, &[depth]),
+        ]
+    }
+
+    fn full_pos_tri() -> [ClipVertex; 3] {
+        [
+            vertex(-1.0, -1.0, 0.0, &[]),
+            vertex(3.0, -1.0, 0.0, &[]),
+            vertex(-1.0, 3.0, 0.0, &[]),
+        ]
+    }
+
+    fn color_quad() -> [ClipVertex; 6] {
+        [
+            vertex(-1.0, -1.0, 0.0, &[1.0, 0.2, 0.1]),
+            vertex(1.0, -1.0, 0.0, &[0.2, 1.0, 0.1]),
+            vertex(1.0, 1.0, 0.0, &[0.1, 0.2, 1.0]),
+            vertex(-1.0, -1.0, 0.0, &[1.0, 0.2, 0.1]),
+            vertex(1.0, 1.0, 0.0, &[0.1, 0.2, 1.0]),
+            vertex(-1.0, 1.0, 0.0, &[0.9, 0.8, 0.3]),
+        ]
+    }
+
+    fn left_mask_quad(w: u32) -> [ClipVertex; 6] {
+        let x1 = -1.0 + 2.0 * 40.0 / w as f32;
+        [
+            vertex(-1.0, -1.0, 0.0, &[]),
+            vertex(x1, -1.0, 0.0, &[]),
+            vertex(x1, 1.0, 0.0, &[]),
+            vertex(-1.0, -1.0, 0.0, &[]),
+            vertex(x1, 1.0, 0.0, &[]),
+            vertex(-1.0, 1.0, 0.0, &[]),
+        ]
+    }
+
+    fn mask_state(w: u32, h: u32) -> DrawState {
+        let face = StencilFace {
+            func: CompareFunc::Always,
+            ref_val: 1,
+            read_mask: 0xFF,
+            write_mask: 0xFF,
+            zpass: StencilOp::Replace,
+            ..StencilFace::default()
+        };
+        let mut st = state(w, h);
+        st.color_mask = [false; 4];
+        st.stencil = StencilState {
+            enabled: true,
+            front: face,
+            back: face,
+        };
+        st
+    }
+
+    fn stencil_fill_state(
+        w: u32,
+        h: u32,
+        face: StencilFace,
+        depth: Option<DepthState>,
+    ) -> DrawState {
+        let mut st = state(w, h);
+        st.stencil = StencilState {
+            enabled: true,
+            front: face,
+            back: face,
+        };
+        if let Some(depth) = depth {
+            st.depth = depth;
+        }
+        st
+    }
+
+    struct Draw<'a> {
+        verts: &'a [ClipVertex],
+        prog: &'a CompiledProgram,
+        state: &'a DrawState,
+    }
+
+    fn render(
+        w: u32,
+        h: u32,
+        untiled: bool,
+        scalar_frag_depth: bool,
+        init: fn(&mut RenderTarget),
+        draws: &[Draw<'_>],
+    ) -> (RenderTarget, usize) {
+        let mut t = RenderTarget::new(w, h, true, true).expect("target");
+        init(&mut t);
+        let mut raster = Rasterizer::new();
+        raster.set_force_untiled(untiled);
+        raster.set_force_scalar_frag_depth(scalar_frag_depth);
+        let mut vm = ShaderVm::new();
+        for d in draws {
+            raster.draw_primitives(
+                PrimitiveMode::Triangles,
+                d.verts,
+                d.prog,
+                &[],
+                &NullSampler,
+                d.state,
+                &mut t,
+                &mut vm,
+            );
+        }
+        (t, raster.store_rows_written)
+    }
+
+    fn assert_same(a: &mut RenderTarget, b: &mut RenderTarget, what: &str) {
+        a.materialize_all();
+        b.materialize_all();
+        assert_eq!(a.width, b.width, "{what}: width");
+        assert_eq!(a.height, b.height, "{what}: height");
+        assert_eq!(
+            a.primary_rgba8().expect("rgba8"),
+            b.primary_rgba8().expect("rgba8"),
+            "{what}: color"
+        );
+        let da = a.depth.as_ref().expect("depth");
+        let db = b.depth.as_ref().expect("depth");
+        assert_eq!(da.len(), db.len(), "{what}: depth length");
+        for (i, (x, y)) in da.iter().zip(db.iter()).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "{what}: depth[{i}]");
+        }
+        assert_eq!(
+            a.stencil.as_ref().expect("stencil"),
+            b.stencil.as_ref().expect("stencil"),
+            "{what}: stencil"
+        );
+    }
+
+    fn pixel(t: &RenderTarget, x: usize, y: usize) -> [u8; 4] {
+        let bytes = t.primary_rgba8().expect("rgba8");
+        let base = (y * t.width as usize + x) * 4;
+        [
+            bytes[base],
+            bytes[base + 1],
+            bytes[base + 2],
+            bytes[base + 3],
+        ]
+    }
+
+    #[test]
+    pub(super) fn frag_depth_cached_opaque_and_partial_edges_match_untiled() {
+        let prog = program(VS_DEPTH, FS_FRAG_DEPTH);
+        assert!(prog.fs.reflection.writes_frag_depth);
+        let (w, h) = (37u32, 29u32);
+        let mut verts = Vec::new();
+        verts.extend_from_slice(&full_depth_tri(0.3));
+        verts.extend_from_slice(&depth_tri([0.15, 0.55, 0.85]));
+        verts.extend_from_slice(&depth_tri([0.4, 0.2, 0.7]));
+        let cases = [
+            (false, true, CompareFunc::Less, [true; 4], false),
+            (true, true, CompareFunc::Less, [true; 4], false),
+            (true, true, CompareFunc::Lequal, [true; 4], false),
+            (true, false, CompareFunc::Less, [true; 4], false),
+            (
+                true,
+                true,
+                CompareFunc::Less,
+                [true, false, true, false],
+                true,
+            ),
+        ];
+        for (i, &(test, write, func, color_mask, force)) in cases.iter().enumerate() {
+            let mut st = state(w, h);
+            st.depth = DepthState {
+                test_enabled: test,
+                write_mask: write,
+                func,
+                ..DepthState::default()
+            };
+            st.color_mask = color_mask;
+            st.force_opaque_alpha = force;
+            let draws = [Draw {
+                verts: &verts,
+                prog: &prog,
+                state: &st,
+            }];
+            let (mut fast, rows) = render(w, h, false, false, default_init, &draws);
+            let (mut slow, _) = render(w, h, true, true, default_init, &draws);
+            assert_same(&mut fast, &mut slow, &format!("frag depth case {i}"));
+            if test && write {
+                assert!(rows > 0, "frag depth case {i} must use the tile cache");
+            } else {
+                assert_eq!(rows, 0, "frag depth case {i} stays on the target path");
+            }
+        }
+    }
+
+    #[test]
+    pub(super) fn frag_depth_discard_and_nonfinite_match_untiled() {
+        let discard_prog = program(VS_DEPTH, FS_FRAG_DEPTH_DISCARD);
+        assert!(discard_prog.fs.reflection.writes_frag_depth);
+        assert!(discard_prog.fs.reflection.uses_discard);
+        let (w, h) = (37u32, 29u32);
+        let mut dverts = Vec::new();
+        dverts.extend_from_slice(&full_depth_tri(0.25));
+        dverts.extend_from_slice(&depth_tri([0.2, 0.5, 0.8]));
+        for &(test, func) in &[
+            (false, CompareFunc::Less),
+            (true, CompareFunc::Less),
+            (true, CompareFunc::Lequal),
+        ] {
+            let mut st = state(w, h);
+            st.depth = DepthState {
+                test_enabled: test,
+                write_mask: true,
+                func,
+                ..DepthState::default()
+            };
+            let draws = [Draw {
+                verts: &dverts,
+                prog: &discard_prog,
+                state: &st,
+            }];
+            let (mut fast, rows) = render(w, h, false, false, default_init, &draws);
+            let (mut slow, _) = render(w, h, true, true, default_init, &draws);
+            assert_same(
+                &mut fast,
+                &mut slow,
+                &format!("discard frag depth test={test} func={func:?}"),
+            );
+            assert_eq!(
+                rows, 0,
+                "discard frag depth must stay on the uncached target path"
+            );
+            fast.materialize_all();
+            assert_eq!(
+                pixel(&fast, 1, 4),
+                [64, 128, 191, 255],
+                "discarded pixel keeps the clear color"
+            );
+        }
+        let face = StencilFace {
+            func: CompareFunc::Always,
+            ref_val: 0x3C,
+            read_mask: 0xFF,
+            write_mask: 0xFF,
+            zpass: StencilOp::Replace,
+            ..StencilFace::default()
+        };
+        let mut stencil = state(w, h);
+        stencil.depth = DepthState {
+            test_enabled: true,
+            write_mask: true,
+            func: CompareFunc::Lequal,
+            ..DepthState::default()
+        };
+        stencil.stencil = StencilState {
+            enabled: true,
+            front: face,
+            back: face,
+        };
+        let draws = [Draw {
+            verts: &dverts,
+            prog: &discard_prog,
+            state: &stencil,
+        }];
+        let (mut fast, rows) = render(w, h, false, false, default_init, &draws);
+        let (mut slow, _) = render(w, h, true, true, default_init, &draws);
+        assert_same(&mut fast, &mut slow, "discard frag depth stencil");
+        assert_eq!(rows, 0, "discard frag depth stays uncached with stencil");
+        let prog = program(VS_DEPTH, FS_FRAG_DEPTH);
+        let mut nverts = Vec::new();
+        nverts.extend_from_slice(&full_depth_tri(f32::NAN));
+        nverts.extend_from_slice(&depth_tri([f32::INFINITY; 3]));
+        nverts.extend_from_slice(&depth_tri([f32::NEG_INFINITY; 3]));
+        nverts.extend_from_slice(&depth_tri([-2.0, 4.0, 0.2]));
+        for &(test, write) in &[(true, true), (false, true), (true, false)] {
+            let mut st = state(w, h);
+            st.depth = DepthState {
+                test_enabled: test,
+                write_mask: write,
+                func: CompareFunc::Less,
+                ..DepthState::default()
+            };
+            let draws = [Draw {
+                verts: &nverts,
+                prog: &prog,
+                state: &st,
+            }];
+            let (mut fast, rows) = render(w, h, false, false, default_init, &draws);
+            let (mut slow, _) = render(w, h, true, true, default_init, &draws);
+            assert_same(
+                &mut fast,
+                &mut slow,
+                &format!("non-finite test={test} write={write}"),
+            );
+            if test && write {
+                assert!(rows > 0, "non-finite frag depth must use the tile cache");
+            } else {
+                assert_eq!(rows, 0, "non-finite frag depth stays on the target path");
+            }
+        }
+    }
+
+    #[test]
+    pub(super) fn frag_depth_cached_stencil_and_blend_match_untiled() {
+        let prog = program(VS_DEPTH, FS_FRAG_DEPTH);
+        let (w, h) = (37u32, 29u32);
+        let mut verts = Vec::new();
+        verts.extend_from_slice(&full_depth_tri(0.2));
+        verts.extend_from_slice(&depth_tri([0.3, 0.4, 0.6]));
+        let face = StencilFace {
+            func: CompareFunc::Always,
+            ref_val: 0x3C,
+            read_mask: 0xFF,
+            write_mask: 0xFF,
+            zpass: StencilOp::Replace,
+            ..StencilFace::default()
+        };
+        let mut st = state(w, h);
+        st.depth = DepthState {
+            test_enabled: true,
+            write_mask: true,
+            func: CompareFunc::Less,
+            ..DepthState::default()
+        };
+        st.stencil = StencilState {
+            enabled: true,
+            front: face,
+            back: face,
+        };
+        let draws = [Draw {
+            verts: &verts,
+            prog: &prog,
+            state: &st,
+        }];
+        let (mut fast, rows) = render(w, h, false, false, default_init, &draws);
+        let (mut slow, _) = render(w, h, true, true, default_init, &draws);
+        assert_same(&mut fast, &mut slow, "frag depth stencil");
+        assert!(rows > 0, "frag depth stencil must use the tile cache");
+        fast.materialize_all();
+        assert_eq!(fast.stencil.as_ref().expect("stencil")[0], 0x3C);
+
+        let mut blend = state(w, h);
+        blend.depth = DepthState {
+            test_enabled: true,
+            write_mask: true,
+            func: CompareFunc::Less,
+            ..DepthState::default()
+        };
+        blend.blend = BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::SrcAlpha,
+            dst_rgb: BlendFactor::OneMinusSrcAlpha,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::OneMinusSrcAlpha,
+            ..BlendState::default()
+        };
+        let draws = [Draw {
+            verts: &verts,
+            prog: &prog,
+            state: &blend,
+        }];
+        let (mut fast, rows) = render(w, h, false, false, default_init, &draws);
+        let (mut slow, _) = render(w, h, true, true, default_init, &draws);
+        assert_same(&mut fast, &mut slow, "frag depth blend");
+        assert!(rows > 0, "frag depth blend must use the tile cache");
+    }
+
+    #[test]
+    pub(super) fn frag_depth_persistent_hiz_sequence_matches_untiled() {
+        let fd_prog = program(VS_DEPTH, FS_FRAG_DEPTH);
+        let color_prog = program(VS_POS, FS_CONST);
+        let (w, h) = (64u32, 64u32);
+        let fd_verts = full_depth_tri(0.8);
+        let normal_verts = full_pos_tri();
+        let mut fd_state = state(w, h);
+        fd_state.depth = DepthState {
+            test_enabled: true,
+            write_mask: true,
+            func: CompareFunc::Greater,
+            ..DepthState::default()
+        };
+        let mut normal_state = state(w, h);
+        normal_state.depth = DepthState {
+            test_enabled: true,
+            write_mask: true,
+            func: CompareFunc::Less,
+            ..DepthState::default()
+        };
+        let draws = [
+            Draw {
+                verts: &fd_verts,
+                prog: &fd_prog,
+                state: &fd_state,
+            },
+            Draw {
+                verts: &normal_verts,
+                prog: &color_prog,
+                state: &normal_state,
+            },
+        ];
+        let (mut fast, _) = render(w, h, false, false, greater_hiz_init, &draws);
+        let (mut slow, _) = render(w, h, true, true, greater_hiz_init, &draws);
+        assert_same(&mut fast, &mut slow, "frag depth greater hiz sequence");
+        fast.materialize_all();
+        assert_eq!(pixel(&fast, 32, 32), [0, 255, 0, 255]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stencil_case(
+        w: u32,
+        h: u32,
+        mask_prog: &CompiledProgram,
+        fill_prog: &CompiledProgram,
+        mask_verts: &[ClipVertex],
+        fill_verts: &[ClipVertex],
+        mask_st: &DrawState,
+        fill_st: &DrawState,
+        init: fn(&mut RenderTarget),
+        what: &str,
+    ) -> RenderTarget {
+        let draws = [
+            Draw {
+                verts: mask_verts,
+                prog: mask_prog,
+                state: mask_st,
+            },
+            Draw {
+                verts: fill_verts,
+                prog: fill_prog,
+                state: fill_st,
+            },
+        ];
+        let (mut fast, _) = render(w, h, false, false, init, &draws);
+        let (mut slow, _) = render(w, h, true, true, init, &draws);
+        assert_same(&mut fast, &mut slow, what);
+        fast
+    }
+
+    #[test]
+    pub(super) fn stencil_varying_color_pass_fail_matches_untiled() {
+        let mask_prog = program(VS_POS, FS_CONST);
+        let fill_prog = program(VS_COLOR, FS_COLOR);
+        assert!(fill_prog.fs.reflection.trivial.is_none());
+        let (w, h) = (70u32, 50u32);
+        let mask_verts = left_mask_quad(w);
+        let fill_verts = color_quad();
+        let mask_st = mask_state(w, h);
+        let face = StencilFace {
+            func: CompareFunc::Equal,
+            ref_val: 1,
+            read_mask: 0xFF,
+            write_mask: 0,
+            ..StencilFace::default()
+        };
+        let fill_st = stencil_fill_state(w, h, face, None);
+        let mut fast = stencil_case(
+            w,
+            h,
+            &mask_prog,
+            &fill_prog,
+            &mask_verts,
+            &fill_verts,
+            &mask_st,
+            &fill_st,
+            default_init,
+            "stencil equal mixed pass/fail",
+        );
+        fast.materialize_all();
+        assert_ne!(
+            pixel(&fast, 10, 10),
+            pixel(&fast, 60, 10),
+            "stencil must reject the right side"
+        );
+        let fail_face = StencilFace {
+            func: CompareFunc::Equal,
+            ref_val: 2,
+            ..face
+        };
+        let fail_st = stencil_fill_state(w, h, fail_face, None);
+        let mut fast = stencil_case(
+            w,
+            h,
+            &mask_prog,
+            &fill_prog,
+            &mask_verts,
+            &fill_verts,
+            &mask_st,
+            &fail_st,
+            default_init,
+            "stencil equal mismatch",
+        );
+        fast.materialize_all();
+        assert_eq!(pixel(&fast, 10, 10), [64, 128, 191, 255]);
+    }
+
+    #[test]
+    pub(super) fn stencil_varying_color_ops_match_untiled() {
+        let mask_prog = program(VS_POS, FS_CONST);
+        let fill_prog = program(VS_COLOR, FS_COLOR);
+        let (w, h) = (70u32, 50u32);
+        let mask_verts = left_mask_quad(w);
+        let fill_verts = color_quad();
+        let mask_st = mask_state(w, h);
+
+        let pass_face = StencilFace {
+            func: CompareFunc::Always,
+            ref_val: 0x33,
+            read_mask: 0xFF,
+            write_mask: 0xFF,
+            zpass: StencilOp::Replace,
+            ..StencilFace::default()
+        };
+        let pass_st = stencil_fill_state(w, h, pass_face, None);
+        let mut fast = stencil_case(
+            w,
+            h,
+            &mask_prog,
+            &fill_prog,
+            &mask_verts,
+            &fill_verts,
+            &mask_st,
+            &pass_st,
+            default_init,
+            "stencil zpass replace",
+        );
+        fast.materialize_all();
+        assert!(fast
+            .stencil
+            .as_ref()
+            .expect("stencil")
+            .iter()
+            .all(|&s| s == 0x33));
+        assert_ne!(pixel(&fast, 10, 10), [64, 128, 191, 255]);
+
+        let fail_face = StencilFace {
+            func: CompareFunc::Equal,
+            ref_val: 0x22,
+            read_mask: 0xFF,
+            write_mask: 0xFF,
+            fail: StencilOp::Replace,
+            ..StencilFace::default()
+        };
+        let fail_st = stencil_fill_state(w, h, fail_face, None);
+        let mut fast = stencil_case(
+            w,
+            h,
+            &mask_prog,
+            &fill_prog,
+            &mask_verts,
+            &fill_verts,
+            &mask_st,
+            &fail_st,
+            default_init,
+            "stencil fail replace",
+        );
+        fast.materialize_all();
+        assert!(fast
+            .stencil
+            .as_ref()
+            .expect("stencil")
+            .iter()
+            .all(|&s| s == 0x22));
+        assert_eq!(pixel(&fast, 10, 10), [64, 128, 191, 255]);
+
+        let zfail_face = StencilFace {
+            func: CompareFunc::Always,
+            ref_val: 0x55,
+            read_mask: 0xFF,
+            write_mask: 0xFF,
+            zfail: StencilOp::Replace,
+            ..StencilFace::default()
+        };
+        let zfail_depth = DepthState {
+            test_enabled: true,
+            write_mask: false,
+            func: CompareFunc::Less,
+            ..DepthState::default()
+        };
+        let zfail_st = stencil_fill_state(w, h, zfail_face, Some(zfail_depth));
+        let mut fast = stencil_case(
+            w,
+            h,
+            &mask_prog,
+            &fill_prog,
+            &mask_verts,
+            &fill_verts,
+            &mask_st,
+            &zfail_st,
+            depth_init,
+            "stencil zfail replace",
+        );
+        fast.materialize_all();
+        assert!(fast
+            .stencil
+            .as_ref()
+            .expect("stencil")
+            .iter()
+            .all(|&s| s == 0x55));
+        assert_eq!(pixel(&fast, 10, 10), [64, 128, 191, 255]);
+
+        let mixed_face = StencilFace {
+            func: CompareFunc::Equal,
+            ref_val: 1,
+            read_mask: 0xFF,
+            write_mask: 0xFF,
+            fail: StencilOp::Invert,
+            ..StencilFace::default()
+        };
+        let mixed_st = stencil_fill_state(w, h, mixed_face, None);
+        let mut fast = stencil_case(
+            w,
+            h,
+            &mask_prog,
+            &fill_prog,
+            &mask_verts,
+            &fill_verts,
+            &mask_st,
+            &mixed_st,
+            default_init,
+            "stencil mixed fail invert",
+        );
+        fast.materialize_all();
+        let stencil = fast.stencil.as_ref().expect("stencil");
+        assert_eq!(stencil[10 * w as usize + 10], 1);
+        assert_eq!(stencil[10 * w as usize + 60], 0xFF);
+        assert_ne!(pixel(&fast, 10, 10), [64, 128, 191, 255]);
+        assert_eq!(pixel(&fast, 60, 10), [64, 128, 191, 255]);
     }
 }
