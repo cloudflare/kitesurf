@@ -545,19 +545,29 @@ pub(super) fn write_pixel_att(
     write_pixel_color(state, target, idx, i, r, g, b, a);
 }
 
-/// Writes two pixels of one `Rgba32F` row from a shared pixel colour, with one bounds
+/// Writes two pixels of one `Rgba32F` row from a shared `Lane4` colour, with one bounds
 /// check per row; the split `[f32; 4]` assignments lower to two `v128.store`s.
 #[inline(always)]
-pub(super) fn store_f32_row_pair(floats: &mut [f32], top: usize, color: [f32; 4]) {
+pub(super) fn store_f32_row_pair(floats: &mut [f32], top: usize, color: Lane4) {
     let Some(dst) = floats.get_mut(top..top + 8) else {
         return;
     };
+    let Ok(dst) = <&mut [f32; 8]>::try_from(dst) else {
+        return;
+    };
+    store_f32_pair8(dst, color);
+}
+
+/// Writes two pixels of one `Rgba32F` row into a pre-sliced pair, from a `Lane4` colour.
+#[inline(always)]
+pub(super) fn store_f32_pair8(dst: &mut [f32; 8], color: Lane4) {
     let (lo, hi) = dst.split_at_mut(4);
     let (Ok(lo), Ok(hi)) = (<&mut [f32; 4]>::try_from(lo), <&mut [f32; 4]>::try_from(hi)) else {
         return;
     };
-    *lo = color;
-    *hi = color;
+    let px = color.to_f32s();
+    *lo = px;
+    *hi = px;
 }
 
 /// Writes two distinct pixels of one `Rgba32F` row with one bounds check for the row.
@@ -592,6 +602,16 @@ pub(super) fn add_f32_row_pair(
     let Some(dst) = floats.get_mut(top..top + 8) else {
         return;
     };
+    let Ok(dst) = <&mut [f32; 8]>::try_from(dst) else {
+        return;
+    };
+    add_f32_pair8(dst, color, mask, one);
+}
+
+/// Adds a shared pixel colour to a pre-sliced `Rgba32F` row pair, replacing alpha with
+/// `one` where `mask` is set. One vector add per pixel.
+#[inline(always)]
+pub(super) fn add_f32_pair8(dst: &mut [f32; 8], color: Lane4, mask: Lane4, one: Lane4) {
     let (lo, hi) = dst.split_at_mut(4);
     let (Ok(lo), Ok(hi)) = (<&mut [f32; 4]>::try_from(lo), <&mut [f32; 4]>::try_from(hi)) else {
         return;
