@@ -13,6 +13,36 @@ pub(super) fn vrs_mask_ok(pair: u16) -> u32 {
     u32::from((pair & (pair >> 8)) & 0xFF)
 }
 
+/// Four-lane depth sanitize returning the sanitized lanes and their finite lane mask.
+/// A finite lane clamps to `0..=1`, while NaN and infinities become `1.0`; `z - z` is
+/// NaN only for those non-finite inputs, so the finite test needs no absolute-value or
+/// infinity constants.
+#[inline(always)]
+fn sanitize_depth_lane_finite(z: Lane4) -> (Lane4, Lane4) {
+    let one = Lane4::splat_f32(1.0);
+    let diff = z.sub(z);
+    let finite = diff.eq(diff);
+    let clamped = z.max(Lane4::zero()).min(one);
+    (Lane4::select(finite, clamped, one), finite)
+}
+
+/// Four-lane depth sanitize plus a bitmask of non-finite input lanes.
+#[inline(always)]
+fn sanitize_depth_lane_checked(z: Lane4) -> (Lane4, u32) {
+    let (zl, finite) = sanitize_depth_lane_finite(z);
+    (zl, (!finite.bitmask()) & 0xF)
+}
+
+/// Four-lane depth sanitize without the non-finite lane mask; see `sanitize_depth_lane_checked`.
+#[inline(always)]
+fn sanitize_depth_lane_plain(z: Lane4) -> Lane4 {
+    let one = Lane4::splat_f32(1.0);
+    let diff = z.sub(z);
+    let finite = diff.eq(diff);
+    let clamped = z.max(Lane4::zero()).min(one);
+    Lane4::select(finite, clamped, one)
+}
+
 impl Default for VrsConsts {
     fn default() -> Self {
         Self {
@@ -471,22 +501,19 @@ fn active_lane_max(v: Lane4, m: u32) -> f32 {
 }
 
 /// Updates one sanitized quad's Hi-Z block and depth bound; `z` is clamped finite,
-/// so only the sanitizer's `non_finite` lane bits can taint the bound.
+/// so only the sanitizer's `non_finite` lane bits can taint the bound. `(lx, ly)` is
+/// the quad origin already made tile-local by the caller.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn note_block_quad_sanitized(
     written: &mut [u64; 16],
     written_z: &mut [f32; 16],
-    qx: i32,
-    qy: i32,
-    tile_x: i32,
-    tile_y: i32,
+    lx: i32,
+    ly: i32,
     z: Lane4,
     non_finite: u32,
     m: u32,
 ) -> bool {
-    let lx = qx - tile_x;
-    let ly = qy - tile_y;
     if (lx as u32) < (TILE_SIZE - 1) as u32
         && (ly as u32) < (TILE_SIZE - 1) as u32
         && (lx & 7) < 7
@@ -508,7 +535,7 @@ fn note_block_quad_sanitized(
     }
     let zs = z.to_f32s();
     note_block_quad_slow(
-        written, written_z, qx, qy, tile_x, tile_y, zs[0], zs[1], zs[2], zs[3], non_finite, m,
+        written, written_z, lx, ly, 0, 0, zs[0], zs[1], zs[2], zs[3], non_finite, m,
     )
 }
 
@@ -668,10 +695,11 @@ fn flush_vrs_opaque_fine(
         store_color_chunk(crow0, off + 16, bot);
         store_color_chunk(crow1, off + 16, bot);
         if write_depth {
-            let (z0, nf0) = sanitize_depth_lane_masked(batch.vrs_depth[q]);
-            let (z1, nf1) = sanitize_depth_lane_masked(batch.vrs_depth[q + 1]);
-            let (z2, nf2) = sanitize_depth_lane_masked(batch.vrs_depth[q + 2]);
-            let (z3, nf3) = sanitize_depth_lane_masked(batch.vrs_depth[q + 3]);
+            let (z0, f0) = sanitize_depth_lane_finite(batch.vrs_depth[q]);
+            let (z1, f1) = sanitize_depth_lane_finite(batch.vrs_depth[q + 1]);
+            let (z2, f2) = sanitize_depth_lane_finite(batch.vrs_depth[q + 2]);
+            let (z3, f3) = sanitize_depth_lane_finite(batch.vrs_depth[q + 3]);
+            let all_finite = f0.and(f1).and(f2).and(f3);
             let (top01, bot01) = depth_quad_row_pair(z0, z1);
             let (top23, bot23) = depth_quad_row_pair(z2, z3);
             let doff = s * 8;
@@ -682,7 +710,7 @@ fn flush_vrs_opaque_fine(
             if track {
                 let b = (((ly >> 3) << 2) | s) & 15;
                 hiz_written[b] |= 0xFFFFu64 << ((ly & 7) * 8);
-                if (nf0 | nf1 | nf2 | nf3) != 0 {
+                if !all_finite.mask_all() {
                     hiz_written_z[b] = f32::INFINITY;
                     tainted = true;
                 } else {
@@ -765,10 +793,10 @@ fn flush_vrs_opaque_coarse(
         store_color_chunk(crow2, off, bot);
         store_color_chunk(crow3, off, bot);
         if write_depth {
-            let (z0, nf0) = sanitize_depth_lane_masked(batch.vrs_depth[q]);
-            let (z1, nf1) = sanitize_depth_lane_masked(batch.vrs_depth[q + 1]);
-            let (z2, nf2) = sanitize_depth_lane_masked(batch.vrs_depth[q + 2]);
-            let (z3, nf3) = sanitize_depth_lane_masked(batch.vrs_depth[q + 3]);
+            let (z0, nf0) = sanitize_depth_lane_checked(batch.vrs_depth[q]);
+            let (z1, nf1) = sanitize_depth_lane_checked(batch.vrs_depth[q + 1]);
+            let (z2, nf2) = sanitize_depth_lane_checked(batch.vrs_depth[q + 2]);
+            let (z3, nf3) = sanitize_depth_lane_checked(batch.vrs_depth[q + 3]);
             let (top01, bot01) = depth_quad_row_pair(z0, z1);
             let (top23, bot23) = depth_quad_row_pair(z2, z3);
             let x = lx + s * 4;
@@ -1078,15 +1106,17 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
         let word = slot_word(lo, hi, lane);
         let px = word.to_le_bytes();
         let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
-        let at0 = ((py0 - tile_y) as usize * TILE_STRIDE + (px0 - tile_x) as usize) & TILE_MASK;
+        let lx = px0 - tile_x;
+        let ly = py0 - tile_y;
+        let at0 = (ly as usize * TILE_STRIDE + lx as usize) & TILE_MASK;
         let at1 = (at0 + 1) & TILE_MASK;
         let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
         let at3 = (at2 + 1) & TILE_MASK;
         let (zl, non_finite) = if WRITE_DEPTH {
             if TRACK {
-                sanitize_depth_lane_masked(batch.vrs_depth[q])
+                sanitize_depth_lane_checked(batch.vrs_depth[q])
             } else {
-                (sanitize_depth_lane(batch.vrs_depth[q]), 0)
+                (sanitize_depth_lane_plain(batch.vrs_depth[q]), 0)
             }
         } else {
             (Lane4::zero(), 0u32)
@@ -1102,9 +1132,9 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
             if WRITE_DEPTH {
                 let zs = zl.to_f32s();
                 depth[at0] = zs[0];
-                depth[at1] = zs[1];
+                depth[at0 + 1] = zs[1];
                 depth[at2] = zs[2];
-                depth[at3] = zs[3];
+                depth[at2 + 1] = zs[3];
             }
         } else if m == 0xF {
             color[at0] = px;
@@ -1143,17 +1173,8 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
             }
         }
         if WRITE_DEPTH && TRACK {
-            tainted |= note_block_quad_sanitized(
-                hiz_written,
-                hiz_written_z,
-                px0,
-                py0,
-                tile_x,
-                tile_y,
-                zl,
-                non_finite,
-                m,
-            );
+            tainted |=
+                note_block_quad_sanitized(hiz_written, hiz_written_z, lx, ly, zl, non_finite, m);
         }
     }
     tainted
@@ -2006,6 +2027,197 @@ mod tests {
             want_tainted,
             "offsets",
         );
+    }
+
+    #[test]
+    fn depth_sanitize_fast_paths_match_generic_for_edge_bits() {
+        let values = [
+            0.0f32,
+            -0.0,
+            0.125,
+            1.0,
+            1.5,
+            -0.25,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::NAN,
+            f32::from_bits(0x7fc0_0001),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for (i, &a) in values.iter().enumerate() {
+            for (j, &b) in values.iter().enumerate() {
+                let z = Lane4::from_f32s(
+                    a,
+                    b,
+                    values[(i + 5) % values.len()],
+                    values[(j + 7) % values.len()],
+                );
+                let (checked, non_finite) = sanitize_depth_lane_checked(z);
+                let (want, want_non_finite) = sanitize_depth_lane_masked(z);
+                assert_eq!(checked.to_bits(), want.to_bits(), "checked bits {i},{j}");
+                assert_eq!(non_finite, want_non_finite, "checked mask {i},{j}");
+                let plain = sanitize_depth_lane_plain(z);
+                let want_plain = sanitize_depth_lane(z);
+                assert_eq!(plain.to_bits(), want_plain.to_bits(), "plain bits {i},{j}");
+            }
+        }
+    }
+
+    #[test]
+    fn general_opaque_boundary_odd_origins_and_partial_masks_match_reference() {
+        let mut batch = test_batch();
+        let (tile_x, tile_y) = (9, 11);
+        let quads = [
+            (tile_x + 5, tile_y + 2, 0xF, 0xF, [0.25, 0.5, 0.75, 1.0]),
+            (tile_x + 3, tile_y + 30, 0xF, 0xF, [0.1, 0.2, 0.3, 0.4]),
+            (tile_x + 31, tile_y + 31, 0xF, 0xF, [0.4, 0.3, 0.2, 0.1]),
+            (tile_x + 31, tile_y + 30, 0xF, 0xF, [0.5, 0.6, 0.7, 0.8]),
+            (
+                tile_x + 7,
+                tile_y + 8,
+                0x5,
+                0xF,
+                [f32::NAN, 0.5, 0.25, 0.75],
+            ),
+            (
+                tile_x + 8,
+                tile_y + 9,
+                0xF,
+                0xA,
+                [0.25, f32::INFINITY, f32::NEG_INFINITY, 0.5],
+            ),
+            (tile_x + 31, tile_y + 30, 0x9, 0xF, [0.9, 0.1, 0.2, 0.3]),
+            (
+                tile_x + 6,
+                tile_y + 6,
+                0xF,
+                0xF,
+                [0.5, f32::NAN, 0.25, f32::INFINITY],
+            ),
+        ];
+        for (q, &(px, py, cov, early, z)) in quads.iter().enumerate() {
+            set_quad(&mut batch, q, px, py, cov, early, z, [0.25, 0.5, 0.75, 0.0]);
+        }
+        batch.vrs_quads = quads.len();
+        for alpha_or in [0u32, 0xFF00_0000] {
+            for (write_depth, track) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let mut got = init_cache();
+                let mut want = init_cache();
+                let mut got_hw = [0x5555_5555_5555_5555u64; 16];
+                let mut want_hw = got_hw;
+                let mut got_hz = core::array::from_fn(|i| 0.25 + i as f32 * 0.02);
+                let mut want_hz = got_hz;
+                let got_tainted = flush_vrs_opaque_general(
+                    &mut got,
+                    &batch,
+                    tile_x,
+                    tile_y,
+                    quads.len(),
+                    write_depth,
+                    track,
+                    alpha_or,
+                    &mut got_hw,
+                    &mut got_hz,
+                );
+                let want_tainted = reference_flush(
+                    &mut want,
+                    &batch,
+                    tile_x,
+                    tile_y,
+                    quads.len(),
+                    write_depth,
+                    track,
+                    alpha_or,
+                    &mut want_hw,
+                    &mut want_hz,
+                );
+                let label = format!("alpha={alpha_or:#x} depth={write_depth} track={track}");
+                assert_eq!(got_tainted, write_depth && track, "{label}: taint");
+                assert_same_state(
+                    &got,
+                    &want,
+                    &got_hw,
+                    &want_hw,
+                    &got_hz,
+                    &want_hz,
+                    got_tainted,
+                    want_tainted,
+                    &label,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fine_opaque_row_odd_origin_matches_reference() {
+        let mut batch = test_batch();
+        let (tile_x, tile_y) = (3, 5);
+        let (x0, y0) = (tile_x, tile_y + 30);
+        for q in 0..VRS_QUADS {
+            let z = if q == 3 {
+                [f32::NAN, 0.25, 0.5, 0.75]
+            } else if q == 7 {
+                [0.2, f32::INFINITY, 0.5, 0.75]
+            } else if q == 11 {
+                [0.2, 0.3, f32::NEG_INFINITY, 0.75]
+            } else {
+                let base = 0.05 + q as f32 * 0.05;
+                [base, base + 0.01, base + 0.02, base + 0.03]
+            };
+            let rgba = [q as f32 / 16.0, 0.25, 1.0 - q as f32 / 16.0, 0.5];
+            set_quad(&mut batch, q, x0 + 2 * q as i32, y0, 0xF, 0xF, z, rgba);
+        }
+        batch.vrs_quads = VRS_QUADS;
+        for alpha_or in [0u32, 0xFF00_0000] {
+            for (write_depth, track) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let mut got = init_cache();
+                let mut want = init_cache();
+                let mut got_hw = [0x5555_5555_5555_5555u64; 16];
+                let mut want_hw = got_hw;
+                let mut got_hz = core::array::from_fn(|i| 0.25 + i as f32 * 0.02);
+                let mut want_hz = got_hz;
+                let got_tainted = flush_vrs_opaque(
+                    &mut got,
+                    &batch,
+                    tile_x,
+                    tile_y,
+                    VRS_QUADS,
+                    write_depth,
+                    track,
+                    alpha_or,
+                    &mut got_hw,
+                    &mut got_hz,
+                );
+                let want_tainted = reference_flush(
+                    &mut want,
+                    &batch,
+                    tile_x,
+                    tile_y,
+                    VRS_QUADS,
+                    write_depth,
+                    track,
+                    alpha_or,
+                    &mut want_hw,
+                    &mut want_hz,
+                );
+                let label = format!("alpha={alpha_or:#x} depth={write_depth} track={track}");
+                assert_eq!(got_tainted, write_depth && track, "{label}: taint");
+                assert_same_state(
+                    &got,
+                    &want,
+                    &got_hw,
+                    &want_hw,
+                    &got_hz,
+                    &want_hz,
+                    got_tainted,
+                    want_tainted,
+                    &label,
+                );
+            }
+        }
     }
 
     #[test]
