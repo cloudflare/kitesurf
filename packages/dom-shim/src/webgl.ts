@@ -958,25 +958,27 @@ function bytesOf(data: unknown, srcOffset?: number, srcLength?: number): Uint8Ar
   if (ArrayBuffer.isView(data)) {
     const view = data;
     const per = elementBytesOf(view);
-    const offset = Math.max(0, toInt(srcOffset)) * per;
-    const available = Math.max(0, view.byteLength - offset);
+    const offset = (srcOffset === undefined ? 0 : toInt(srcOffset) >>> 0) * per;
+    const safeOffset = Math.min(offset, view.byteLength);
+    const available = Math.max(0, view.byteLength - safeOffset);
     const wanted =
       srcLength === undefined
         ? available
         : Math.min(available, Math.max(0, toInt(srcLength)) * per);
-    return new Uint8Array(view.buffer, view.byteOffset + offset, wanted);
+    return new Uint8Array(view.buffer, view.byteOffset + safeOffset, wanted);
   }
   if (typeof data === "object" && data !== null) {
     const raw = unwrapBuffer(data);
     if (raw) {
       const per = Number(Reflect.get(data, "BYTES_PER_ELEMENT")) || 1;
-      const offset = Math.max(0, toInt(srcOffset)) * per;
-      const available = Math.max(0, raw.byteLength - offset);
+      const offset = (srcOffset === undefined ? 0 : toInt(srcOffset) >>> 0) * per;
+      const safeOffset = Math.min(offset, raw.byteLength);
+      const available = Math.max(0, raw.byteLength - safeOffset);
       const wanted =
         srcLength === undefined
           ? available
           : Math.min(available, Math.max(0, toInt(srcLength)) * per);
-      return raw.subarray(offset, offset + wanted);
+      return raw.subarray(safeOffset, safeOffset + wanted);
     }
   }
   if (Array.isArray(data)) {
@@ -1230,6 +1232,7 @@ interface WebGlShared {
     z?: number,
     is3d?: boolean,
   ): void;
+  recordError(code: number): void;
 }
 
 // The shared implementation: every WebGL 1 method and the state both interfaces need. The WebGL 2
@@ -1245,6 +1248,8 @@ class WebGlContextBase {
   #drawn = false;
   // One CONTEXT_LOST_WEBGL is owed to the page after the context dies, then getError is clean.
   #lostErrorPending = false;
+  // First GL error latched on the shim side before reaching Rust (e.g. non-zero border).
+  #pendingError = 0;
   #attrs: Record<string, unknown>;
   #extensions = new Map<string, object | null>();
   #live = new Set<object>();
@@ -1589,6 +1594,7 @@ class WebGlContextBase {
           z,
           is3d,
         ),
+      recordError: (code) => self.#setError(code),
     };
   }
 
@@ -1783,6 +1789,12 @@ class WebGlContextBase {
     }
   }
 
+  #setError(code: number): void {
+    if (!this.#lost && this.#pendingError === 0) {
+      this.#pendingError = code;
+    }
+  }
+
   // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
   #upload(
     target: number,
@@ -1800,6 +1812,10 @@ class WebGlContextBase {
     z = 0,
     is3d = false,
   ): void {
+    if (this.#webgl2 && this.#uniformBuffers.get(C2.PIXEL_UNPACK_BUFFER)) {
+      this.#setError(C1.INVALID_OPERATION);
+      return;
+    }
     const id = nodeIdOf(source);
     if (id >= 0) {
       if (!this.#syncReady()) return;
@@ -2519,11 +2535,14 @@ class WebGlContextBase {
     } catch {}
   }
 
-  // Compressed texture formats have no software decoder here: the call is accepted and the
-  // texture keeps its previous storage rather than reporting an error the page cannot fix.
-  compressedTexImage2D(): void {}
+  // No compressed texture extensions are exposed, so every compressed format enum is invalid.
+  compressedTexImage2D(): void {
+    this.#setError(C1.INVALID_ENUM);
+  }
 
-  compressedTexSubImage2D(): void {}
+  compressedTexSubImage2D(): void {
+    this.#setError(C1.INVALID_ENUM);
+  }
 
   // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
   copyTexImage2D(
@@ -2815,9 +2834,14 @@ class WebGlContextBase {
       return C1.CONTEXT_LOST_WEBGL;
     }
     try {
-      return bridge().webglGetError(this.#id) | 0;
+      const rustErr = bridge().webglGetError(this.#id) | 0;
+      const shimErr = this.#pendingError;
+      this.#pendingError = 0;
+      return rustErr !== 0 ? rustErr : shimErr;
     } catch {
-      return C1.NO_ERROR;
+      const shimErr = this.#pendingError;
+      this.#pendingError = 0;
+      return shimErr;
     }
   }
 
@@ -3330,6 +3354,10 @@ class WebGlContextBase {
     const internalFormat = toInt(args[2]);
     const width = toInt(args[3]);
     const height = toInt(args[4]);
+    if (toInt(args[5]) !== 0) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
     const format = toInt(args[6]);
     const type = toInt(args[7]);
     if (
@@ -4102,9 +4130,13 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     return C2.ALREADY_SIGNALED;
   }
 
-  compressedTexImage3D(): void {}
+  compressedTexImage3D(): void {
+    this.__ksBase.recordError(C1.INVALID_ENUM);
+  }
 
-  compressedTexSubImage3D(): void {}
+  compressedTexSubImage3D(): void {
+    this.__ksBase.recordError(C1.INVALID_ENUM);
+  }
 
   copyBufferSubData(
     readTarget: number,
@@ -4523,6 +4555,10 @@ export class WebGL2RenderingContext extends WebGlContextBase {
 
   texImage3D(...args: unknown[]): void {
     const cmd = this.__ksBase.cmd;
+    if (args.length >= 10 && toInt(args[6]) !== 0) {
+      this.__ksBase.recordError(C1.INVALID_VALUE);
+      return;
+    }
     if (args.length === 10 && isTexImageSource(args[9])) {
       this.__ksBase.upload(
         toInt(args[0]),

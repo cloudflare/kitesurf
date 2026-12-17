@@ -2628,3 +2628,50 @@ it("keeps 9-arg texImage2D with a typed array on the command-buffer path", () =>
   expect(view.getInt32(17, true)).toBe(2);
   expect([...bytes.subarray(34)]).toEqual(new Array(16).fill(3));
 });
+
+it("reports GL errors for compressedTex, non-zero border, PBO DOM uploads, and huge srcOffset", () => {
+  const gl = context();
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const texture3d = constant(gl, "TEXTURE_3D");
+  const rgba = constant(gl, "RGBA");
+  const rgba8 = constant(gl, "RGBA8");
+  const unsignedByte = constant(gl, "UNSIGNED_BYTE");
+  const invalidEnum = constant(gl, "INVALID_ENUM");
+  const invalidValue = constant(gl, "INVALID_VALUE");
+  const invalidOperation = constant(gl, "INVALID_OPERATION");
+  const noError = constant(gl, "NO_ERROR");
+  const unpackBuf = constant(gl, "PIXEL_UNPACK_BUFFER");
+
+  gl.compressedTexImage2D();
+  expect(gl.getError()).toBe(invalidEnum);
+  expect(gl.getError()).toBe(noError);
+  gl.compressedTexSubImage2D();
+  expect(gl.getError()).toBe(invalidEnum);
+  gl.compressedTexImage3D();
+  expect(gl.getError()).toBe(invalidEnum);
+  gl.compressedTexSubImage3D();
+  expect(gl.getError()).toBe(invalidEnum);
+
+  gl.texImage2D(texture2d, 0, rgba, 1, 1, 1, rgba, unsignedByte, null);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.texImage3D(texture3d, 0, rgba8, 1, 1, 1, 1, rgba, unsignedByte, null);
+  expect(gl.getError()).toBe(invalidValue);
+
+  const pbo = gl.createBuffer();
+  gl.bindBuffer(unpackBuf, pbo);
+  const calls = recordDomImageRectUploads();
+  gl.texSubImage2D(texture2d, 0, 0, 0, rgba, unsignedByte, { _id: 50, width: 1, height: 1 });
+  expect(gl.getError()).toBe(invalidOperation);
+  expect(calls).toHaveLength(0);
+
+  // Negative control: unbinding the PBO lets the DOM upload proceed cleanly.
+  gl.bindBuffer(unpackBuf, null);
+  gl.texSubImage2D(texture2d, 0, 0, 0, rgba, unsignedByte, { _id: 50, width: 1, height: 1 });
+  expect(gl.getError()).toBe(noError);
+  expect(calls).toHaveLength(1);
+
+  // Out-of-range srcOffset must not throw a RangeError in bytesOf.
+  expect(() => {
+    gl.texImage2D(texture2d, 0, rgba, 1, 1, 0, rgba, unsignedByte, new Uint8Array(4), 99);
+  }).not.toThrow();
+});
