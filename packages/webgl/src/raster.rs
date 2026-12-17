@@ -191,7 +191,7 @@ struct PreparedTri {
     max: [i32; 2],
     front_facing: bool,
     /// `1 / inv_w[0]` when all three vertex reciprocals are equal, finite, and positive;
-    /// `0.0` otherwise, so VRS centre interpolation skips the affine check per group.
+    /// `0.0` otherwise. Negative marks a collapsed axis-aligned rect.
     inv_inv_w: f32,
     /// First of `3 * vary_stride` interleaved `(v0, v1-v0, v2-v0)` values in the arena.
     vary_base: usize,
@@ -346,8 +346,8 @@ pub struct Rasterizer {
     bin_offsets: Vec<u32>,
     bin_cursor: Vec<u32>,
     bin_tris: Vec<u32>,
-    /// `[tx0, ty0, tx1, ty1]` tile range per prepared triangle.
-    tri_tiles: Vec<[i32; 4]>,
+    /// Tile footprint and rejection data per prepared triangle.
+    tri_tiles: Vec<TileRange>,
     /// Packed `(f32_sort_key(z_min) << 32) | tri_index` entries, sorted when active.
     sort_a: Vec<u64>,
     /// Ping-pong buffer for the LSD radix sort passes.
@@ -439,7 +439,7 @@ struct Binner<'a> {
     tris: &'a mut Vec<PreparedTri>,
     vary: &'a mut Vec<f32>,
     bin_counts: &'a mut [u32],
-    tri_tiles: &'a mut Vec<[i32; 4]>,
+    tri_tiles: &'a mut Vec<TileRange>,
     tiles_x: i32,
     max_scratch_bytes: usize,
     tris_cap: usize,
@@ -618,6 +618,7 @@ mod lines_points;
 mod pack;
 mod pixel;
 mod rasterizer;
+mod rect;
 mod run;
 mod sampled;
 mod setup;
@@ -640,6 +641,7 @@ use self::flush_f32::*;
 use self::geometry::*;
 use self::pack::*;
 use self::pixel::*;
+use self::rect::*;
 #[allow(unused_imports)]
 use self::sampled::*;
 use self::setup::*;

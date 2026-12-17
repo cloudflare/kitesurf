@@ -103,6 +103,10 @@ impl<'a> Raster<'a> {
     /// boundary tiles keep the generic per-quad coverage.
     #[inline(never)]
     pub(super) fn tile_tri_opaque_untested(&mut self, tri: &PreparedTri, tile: Rect) {
+        if tri.is_rect() {
+            self.tile_tri_opaque_untested_rect(tri, tile);
+            return;
+        }
         self.begin_tri();
         let ctx = self.ctx;
         let (x0, y0, x1, y1) = tri_bounds(tri, tile);
@@ -254,6 +258,206 @@ impl<'a> Raster<'a> {
         self.finish_staged_vrs(tri);
     }
 
+    /// Untested walk for a collapsed rect: every pixel inside its integer bounds is
+    /// covered, so the covered fast paths need no edge coverage tests.
+    #[inline(never)]
+    pub(super) fn tile_tri_opaque_untested_rect(&mut self, tri: &PreparedTri, tile: Rect) {
+        self.begin_tri();
+        let ctx = self.ctx;
+        let (x0, y0, x1, y1) = tri_bounds(tri, tile);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let width = self.target.width as i32;
+        let height = self.target.height as i32;
+        let covers_tile = rect_covers_tile(tri, tile, ctx.clip, width, height);
+        if self.vrs {
+            if !self.needs_z {
+                if covers_tile && (tile.x & 1) == 0 && (tile.y & 1) == 0 {
+                    if self.tile_tri_opaque_untested_vrs_covered_affine(tri, tile, x0, y0, x1, y1) {
+                        return;
+                    }
+                } else if self.tile_tri_opaque_untested_vrs_rect(tri, tile, x0, y0, x1, y1) {
+                    return;
+                }
+            }
+        } else {
+            if covers_tile {
+                self.tile_tri_opaque_untested_full(tri, tile);
+            } else {
+                self.tile_tri_opaque_untested_covered_affine(tri, tile);
+            }
+            return;
+        }
+        self.tile_tri_opaque_untested_rect_quads(tri, x0, y0, x1, y1);
+    }
+
+    /// Affine VRS boundary scan for a rect: coverage comes from the rect bounds, while
+    /// the varying planes still use the stored triangle's edges.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tile_tri_opaque_untested_vrs_rect(
+        &mut self,
+        tri: &PreparedTri,
+        _tile: Rect,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) -> bool {
+        if x0 >= x1 || y0 >= y1 {
+            return true;
+        }
+        let ctx = self.ctx;
+        let stride = ctx.vary_stride;
+        let vary = self.vary;
+        let base = tri.vary_base;
+        let Some(src) = vary.get(base..base + 3 * stride) else {
+            return true;
+        };
+        if self.batch.fs_in.len() < stride {
+            return false;
+        }
+        let edges = tri.edges();
+        let scale = tri.inv_area * tri.affine_inv_inv_w();
+        let plane_safe = {
+            let Batch {
+                affine_base,
+                affine_dx,
+                affine_dy,
+                ..
+            } = &mut *self.batch;
+            fill_affine_planes(&edges, scale, src, affine_base, affine_dx, affine_dy)
+        };
+        if !plane_safe {
+            return false;
+        }
+        if self.pending_len() > 0 && tri.front_facing != self.batch.front {
+            self.flush();
+        }
+        let x_start = x0 & !1;
+        let mut qy = y0 & !1;
+        let mut rows = ((y1 - qy + 1) / 2) as u32;
+        while rows != 0 {
+            let mut qx = x_start;
+            loop {
+                let cov_bits = quad_cov_bounds(qx, qy, x0, y0, x1, y1);
+                if cov_bits != 0 {
+                    self.push_vrs_affine_quad(tri, qx, qy, cov_bits);
+                }
+                qx += 2;
+                if qx >= x1 {
+                    break;
+                }
+            }
+            qy += 2;
+            rows -= 1;
+        }
+        self.finish_staged_vrs_affine();
+        true
+    }
+
+    /// Generic rect quad walk with bounds-only coverage, used when the affine plane
+    /// fast paths decline or when depth is read.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn tile_tri_opaque_untested_rect_quads(
+        &mut self,
+        tri: &PreparedTri,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) {
+        let ctx = self.ctx;
+        if self.pending_len() > 0 && tri.front_facing != self.batch.front {
+            self.flush();
+        }
+        let edges = tri.edges();
+        let ea = [
+            Lane4::splat_f32(edges[0].a),
+            Lane4::splat_f32(edges[1].a),
+            Lane4::splat_f32(edges[2].a),
+        ];
+        let eb = [
+            Lane4::splat_f32(edges[0].b),
+            Lane4::splat_f32(edges[1].b),
+            Lane4::splat_f32(edges[2].b),
+        ];
+        let ec = [
+            Lane4::splat_f32(edges[0].c),
+            Lane4::splat_f32(edges[1].c),
+            Lane4::splat_f32(edges[2].c),
+        ];
+        let eth = edge_thresholds(&edges);
+        let inv_area = Lane4::splat_f32(tri.inv_area);
+        self.zless.ea = ea;
+        self.zless.eb = eb;
+        self.zless.ec = ec;
+        self.zless.eth = eth;
+        self.zless.inv_area = inv_area;
+        let needs_z = self.needs_z;
+        let zc = tri_lane(tri.z);
+        if needs_z {
+            self.zless.zc = zc;
+        }
+        let const_inv_inv_w = tri_const_inv_inv_w(tri.inv_w);
+        self.zless.const_inv_inv_w = const_inv_inv_w;
+        if const_inv_inv_w.is_some() {
+            self.zless.inv_w = Lane4::splat_f32(tri.inv_w[0]);
+        } else {
+            self.zless.iwc = tri_lane(tri.inv_w);
+        }
+        let bias = tri.depth_bias;
+        self.zless.bias = bias;
+        let zero = self.zless.zero;
+        let stride = ctx.vary_stride;
+        let vary = self.vary;
+        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else {
+            return;
+        };
+        let vrs = self.vrs;
+        let x_start = x0 & !1;
+        let mut qy = y0 & !1;
+        let mut rows = ((y1 - qy + 1) / 2) as u32;
+        while rows != 0 {
+            let ys = quad_ys(qy, &self.zless);
+            let ey = [
+                self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
+                self.zless.eb[1].mul(ys).add(self.zless.ec[1]),
+                self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
+            ];
+            let mut qx = x_start;
+            loop {
+                let cov_bits = quad_cov_bounds(qx, qy, x0, y0, x1, y1);
+                if cov_bits != 0 {
+                    let xs = quad_xs(qx, &self.zless);
+                    let e0 = xs.mul(ea[0]).add(ey[0]);
+                    let e2 = xs.mul(ea[2]).add(ey[2]);
+                    let w1 = e2.mul(inv_area);
+                    let w2 = e0.mul(inv_area);
+                    let z = if needs_z {
+                        interp_depth_lane(&zc, w1, w2, bias)
+                    } else {
+                        zero
+                    };
+                    if vrs {
+                        self.push_vrs_quad(tri, qx, qy, cov_bits, cov_bits, w1, w2, z, src);
+                    } else {
+                        self.queue_fine_quad(tri, qx, qy, cov_bits, cov_bits, w1, w2, z, src);
+                    }
+                }
+                qx += 2;
+                if qx >= x1 {
+                    break;
+                }
+            }
+            qy += 2;
+            rows -= 1;
+        }
+        self.finish_staged_vrs(tri);
+    }
+
     /// Affine VRS boundary scan: fills the screen-space varying planes and returns false
     /// when the triangle needs the generic barycentric VRS path for bit-exact parity.
     #[inline(never)]
@@ -390,7 +594,7 @@ impl<'a> Raster<'a> {
             return false;
         }
         let edges = tri.edges();
-        let scale = tri.inv_area * tri.inv_inv_w;
+        let scale = tri.inv_area * tri.affine_inv_inv_w();
         let plane_safe = {
             let Batch {
                 affine_base,

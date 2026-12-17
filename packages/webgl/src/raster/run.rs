@@ -415,8 +415,10 @@ impl<'a> Raster<'a> {
             }
         }
         let covers_tile = |t: u32| {
-            tris.get(t as usize)
-                .is_some_and(|tri| tri_covers_tile(tri, tile, clip, width, height))
+            tris.get(t as usize).is_some_and(|tri| {
+                tri_covers_tile(tri, tile, clip, width, height)
+                    || rect_covers_tile(tri, tile, clip, width, height)
+            })
         };
         let skip_load = color_only
             && ((opaque_untested
@@ -512,7 +514,11 @@ impl<'a> Raster<'a> {
                 let Some(tri) = tris.get(t as usize) else {
                     continue;
                 };
-                self.tile_tri_generic(tri, tile);
+                if tri.is_rect() {
+                    self.tile_tri_opaque_untested_rect(tri, tile);
+                } else {
+                    self.tile_tri_generic(tri, tile);
+                }
             }
             self.flush();
         }
@@ -928,6 +934,14 @@ impl<'a> Raster<'a> {
             let Some(tri) = tris.get(t as usize) else {
                 continue;
             };
+            if tri.is_rect() {
+                if self.vrs {
+                    self.flush();
+                    self.vrs = false;
+                }
+                self.tile_tri_opaque_untested_rect(tri, tile);
+                continue;
+            }
             let x0 = tri.min[0].max(tile.x);
             let x1 = tri.max[0].min(tile.x + tile.w);
             let y0 = tri.min[1].max(tile.y);

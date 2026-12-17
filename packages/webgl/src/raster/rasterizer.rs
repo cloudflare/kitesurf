@@ -252,7 +252,7 @@ impl Rasterizer {
             .checked_mul(3)?
             .checked_mul(core::mem::size_of::<f32>())?;
         core::mem::size_of::<PreparedTri>()
-            .checked_add(core::mem::size_of::<[i32; 4]>())?
+            .checked_add(core::mem::size_of::<TileRange>())?
             .checked_add(vary)?
             .checked_add(SORT_BYTES_PER_TRI)
     }
@@ -869,7 +869,7 @@ impl Rasterizer {
             let tiles = self
                 .tri_tiles
                 .len()
-                .checked_mul(core::mem::size_of::<[i32; 4]>())?;
+                .checked_mul(core::mem::size_of::<TileRange>())?;
             let counts = self
                 .bin_counts
                 .len()
