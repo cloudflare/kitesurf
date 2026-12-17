@@ -102,6 +102,246 @@ fn load_depth_pair_tile(cache: &TileCache, idx: usize) -> (Lane4, Lane4) {
     }
 }
 
+/// Splits two contiguous depth rows into the left and right 2x2 quads.
+#[inline(always)]
+fn split_depth_pair(top: Lane4, bot: Lane4) -> (Lane4, Lane4) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let left = Lane4(i8x16_shuffle::<
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+        >(top.0, bot.0));
+        let right = Lane4(i8x16_shuffle::<
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+        >(top.0, bot.0));
+        (left, right)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let t = top.to_f32s();
+        let d = bot.to_f32s();
+        (
+            Lane4::from_f32s(t[0], t[1], d[0], d[1]),
+            Lane4::from_f32s(t[2], t[3], d[2], d[3]),
+        )
+    }
+}
+
+/// Loads one uncached depth quad whose four pixels the clipped box proved inside the target.
+#[inline(always)]
+fn load_depth_quad_target_interior(depth: &[f32], width: usize, qx: i32, qy: i32) -> Option<Lane4> {
+    let idx = qy as usize * width + qx as usize;
+    let (Some(&[a, b]), Some(&[c, d])) = (
+        depth.get(idx..idx + 2),
+        depth.get(idx + width..idx + width + 2),
+    ) else {
+        return None;
+    };
+    Some(Lane4::from_f32s(a, b, c, d))
+}
+
+/// Loads one uncached depth quad, checking its 2x2 box once before the row loads.
+#[inline(always)]
+fn load_depth_quad_target_checked(
+    depth: &[f32],
+    width: usize,
+    height: usize,
+    qx: i32,
+    qy: i32,
+) -> Option<Lane4> {
+    if qx < 0 || qy < 0 {
+        return None;
+    }
+    let (xu, yu) = (qx as usize, qy as usize);
+    if xu + 1 >= width || yu + 1 >= height {
+        return None;
+    }
+    let idx = yu * width + xu;
+    let (Some(&[a, b]), Some(&[c, d])) = (
+        depth.get(idx..idx + 2),
+        depth.get(idx + width..idx + width + 2),
+    ) else {
+        return None;
+    };
+    Some(Lane4::from_f32s(a, b, c, d))
+}
+
+/// Loads two uncached depth quads whose pixels the clipped box proved inside the target.
+#[inline(always)]
+fn load_depth_pair_target_interior(
+    depth: &[f32],
+    width: usize,
+    qx: i32,
+    qy: i32,
+) -> Option<(Lane4, Lane4)> {
+    let idx = qy as usize * width + qx as usize;
+    let (Some(&[a, b, c, d]), Some(&[e, f, g, h])) = (
+        depth.get(idx..idx + 4),
+        depth.get(idx + width..idx + width + 4),
+    ) else {
+        return None;
+    };
+    Some(split_depth_pair(
+        Lane4::from_f32s(a, b, c, d),
+        Lane4::from_f32s(e, f, g, h),
+    ))
+}
+
+/// Loads two uncached depth quads, checking their 2x4 box once before the row loads.
+#[inline(always)]
+fn load_depth_pair_target_checked(
+    depth: &[f32],
+    width: usize,
+    height: usize,
+    qx: i32,
+    qy: i32,
+) -> Option<(Lane4, Lane4)> {
+    if qx < 0 || qy < 0 {
+        return None;
+    }
+    let (xu, yu) = (qx as usize, qy as usize);
+    if xu + 3 >= width || yu + 1 >= height {
+        return None;
+    }
+    let idx = yu * width + xu;
+    let (Some(&[a, b, c, d]), Some(&[e, f, g, h])) = (
+        depth.get(idx..idx + 4),
+        depth.get(idx + width..idx + width + 4),
+    ) else {
+        return None;
+    };
+    Some(split_depth_pair(
+        Lane4::from_f32s(a, b, c, d),
+        Lane4::from_f32s(e, f, g, h),
+    ))
+}
+
+/// Runtime-indexed uncached early-Z span dispatch, so each of the eight monomorphized walks
+/// keeps its own frame and stays out of one 54 KB function.
+type ZlessNoCacheFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, i32, i32);
+
+fn zless_nocache_less_fine_bounds(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) {
+    r.zless_span_impl::<false, false, false, false>(t, x0, y0, x1, y1);
+}
+fn zless_nocache_less_fine_covered(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) {
+    r.zless_span_impl::<false, true, false, false>(t, x0, y0, x1, y1);
+}
+fn zless_nocache_less_vrs_bounds(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) {
+    r.zless_span_impl::<false, false, true, false>(t, x0, y0, x1, y1);
+}
+fn zless_nocache_less_vrs_covered(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) {
+    r.zless_span_impl::<false, true, true, false>(t, x0, y0, x1, y1);
+}
+fn zless_nocache_lequal_fine_bounds(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) {
+    r.zless_span_impl::<true, false, false, false>(t, x0, y0, x1, y1);
+}
+fn zless_nocache_lequal_fine_covered(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) {
+    r.zless_span_impl::<true, true, false, false>(t, x0, y0, x1, y1);
+}
+fn zless_nocache_lequal_vrs_bounds(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) {
+    r.zless_span_impl::<true, false, true, false>(t, x0, y0, x1, y1);
+}
+fn zless_nocache_lequal_vrs_covered(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) {
+    r.zless_span_impl::<true, true, true, false>(t, x0, y0, x1, y1);
+}
+
+/// Index is `(lequal << 2) | (covered << 1) | vrs`.
+const ZLESS_NOCACHE: [ZlessNoCacheFn; 8] = [
+    zless_nocache_less_fine_bounds,
+    zless_nocache_less_vrs_bounds,
+    zless_nocache_less_fine_covered,
+    zless_nocache_less_vrs_covered,
+    zless_nocache_lequal_fine_bounds,
+    zless_nocache_lequal_vrs_bounds,
+    zless_nocache_lequal_fine_covered,
+    zless_nocache_lequal_vrs_covered,
+];
+
 impl<'a> Raster<'a> {
     /// VRS-packed early-Z quad walk: each covered quad stages a 2x2 centre sample.
     #[inline(never)]
@@ -138,8 +378,8 @@ impl<'a> Raster<'a> {
         }
     }
 
-    /// Cold span entry for uncached targets (MRT early-Z), dispatched at runtime.
-    #[cold]
+    /// Span entry for uncached targets (MRT early-Z), dispatched through the table so each
+    /// depth func/coverage/VRS walk keeps its own frame instead of one 54 KB function.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn zless_span_nocache(
@@ -153,41 +393,62 @@ impl<'a> Raster<'a> {
         covered: bool,
         vrs: bool,
     ) {
-        match (lequal, covered, vrs) {
-            (false, false, false) => {
-                self.zless_span_impl::<false, false, false, false>(tri, x0, y0, x1, y1)
-            }
-            (false, false, true) => {
-                self.zless_span_impl::<false, false, true, false>(tri, x0, y0, x1, y1)
-            }
-            (false, true, false) => {
-                self.zless_span_impl::<false, true, false, false>(tri, x0, y0, x1, y1)
-            }
-            (false, true, true) => {
-                self.zless_span_impl::<false, true, true, false>(tri, x0, y0, x1, y1)
-            }
-            (true, false, false) => {
-                self.zless_span_impl::<true, false, false, false>(tri, x0, y0, x1, y1)
-            }
-            (true, false, true) => {
-                self.zless_span_impl::<true, false, true, false>(tri, x0, y0, x1, y1)
-            }
-            (true, true, false) => {
-                self.zless_span_impl::<true, true, false, false>(tri, x0, y0, x1, y1)
-            }
-            (true, true, true) => {
-                self.zless_span_impl::<true, true, true, false>(tri, x0, y0, x1, y1)
-            }
-        }
+        let idx = ((lequal as usize) << 2) | ((covered as usize) << 1) | (vrs as usize);
+        ZLESS_NOCACHE[idx](self, tri, x0, y0, x1, y1);
     }
 
-    /// Cold depth-pair load for a span without a tile cache, shared across quad walks.
+    /// Boundary depth-pair load for a span without a tile cache; rare screen-edge fallback.
     #[cold]
     #[inline(never)]
-    fn zless_depth_pair_nocache(&self, qx: i32, qy: i32) -> (Lane4, Lane4) {
+    fn zless_depth_pair_nocache_edge(&self, qx: i32, qy: i32) -> (Lane4, Lane4) {
         match self.load_depth_pair(qx, qy) {
             Some(pair) => pair,
             None => self.load_depth_pair_fallback(qx, qy),
+        }
+    }
+
+    /// Boundary depth-quad load for a span without a tile cache.
+    #[cold]
+    #[inline(never)]
+    fn zless_depth_quad_nocache_edge(&self, qx: i32, qy: i32) -> Lane4 {
+        self.load_depth_quad(qx, qy)
+    }
+
+    /// Depth-pair load for a span without a tile cache, one box check then two row loads.
+    #[inline(always)]
+    fn zless_depth_pair_nocache(&self, qx: i32, qy: i32, interior: bool) -> (Lane4, Lane4) {
+        let Some(depth) = self.target.depth.as_deref() else {
+            return (Lane4::splat_f32(1.0), Lane4::splat_f32(1.0));
+        };
+        let width = self.target.width as usize;
+        let pair = if interior {
+            load_depth_pair_target_interior(depth, width, qx, qy)
+        } else {
+            let height = self.target.height as usize;
+            load_depth_pair_target_checked(depth, width, height, qx, qy)
+        };
+        match pair {
+            Some(pair) => pair,
+            None => self.zless_depth_pair_nocache_edge(qx, qy),
+        }
+    }
+
+    /// Depth-quad load for a span without a tile cache, one box check then two row loads.
+    #[inline(always)]
+    fn zless_depth_quad_nocache(&self, qx: i32, qy: i32, interior: bool) -> Lane4 {
+        let Some(depth) = self.target.depth.as_deref() else {
+            return Lane4::splat_f32(1.0);
+        };
+        let width = self.target.width as usize;
+        let quad = if interior {
+            load_depth_quad_target_interior(depth, width, qx, qy)
+        } else {
+            let height = self.target.height as usize;
+            load_depth_quad_target_checked(depth, width, height, qx, qy)
+        };
+        match quad {
+            Some(quad) => quad,
+            None => self.zless_depth_quad_nocache_edge(qx, qy),
         }
     }
 
@@ -212,6 +473,7 @@ impl<'a> Raster<'a> {
     }
 
     /// True when either covered quad of a horizontal pair already has a queued origin.
+    /// One pass over the queued origins checks both quads, halving the scan loads.
     #[inline(always)]
     fn zless_pending_has_pair<const VRS: bool>(
         &self,
@@ -221,8 +483,38 @@ impl<'a> Raster<'a> {
         cov_a: u32,
         cov_b: u32,
     ) -> bool {
-        (cov_a != 0 && self.zless_pending_has_quad::<VRS>(qx, qy))
-            || (cov_b != 0 && self.zless_pending_has_quad::<VRS>(qxb, qy))
+        if VRS {
+            let a_on = cov_a != 0;
+            let b_on = cov_b != 0;
+            if !a_on && !b_on {
+                return false;
+            }
+            let queued = self.batch.vrs_quads.min(VRS_QUADS);
+            if queued == 0 {
+                return false;
+            }
+            let pos = &self.batch.vrs_pos[..queued];
+            // `qxb == qx + 2` and both origins are non-negative, so the packed key for
+            // the right quad is `key + 2`; one key register covers both quads.
+            let both = a_on & b_on;
+            let key = if a_on {
+                pack_vrs_origin(qx, qy)
+            } else {
+                pack_vrs_origin(qxb, qy)
+            };
+            let mut i = 0;
+            while i < pos.len() {
+                let d = pos[i].wrapping_sub(key);
+                if (d == 0) | ((d == 2) & both) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        } else {
+            (cov_a != 0 && self.batch.has_quad(qx, qy))
+                || (cov_b != 0 && self.batch.has_quad(qxb, qy))
+        }
     }
 
     /// The early-Z quad walk over one clipped tile box. `COVERED` skips the fill-rule compare
@@ -472,7 +764,7 @@ impl<'a> Raster<'a> {
                     load_depth_quad_tile_edge(cache, depth_idx)
                 }
             } else {
-                self.load_depth_quad(qx, qy)
+                self.zless_depth_quad_nocache(qx, qy, interior)
             };
             self.zless_queue_quad::<LEQUAL, VRS>(tri, qx, qy, w1, w2, cov_bits, cur, src);
             return;
@@ -526,7 +818,7 @@ impl<'a> Raster<'a> {
                 load_depth_quad_tile_edge(cache, depth_idx)
             }
         } else {
-            self.load_depth_quad(qx, qy)
+            self.zless_depth_quad_nocache(qx, qy, interior)
         };
         self.zless_queue_quad::<LEQUAL, VRS>(tri, qx, qy, w1, w2, cov_bits, cur, src);
     }
@@ -546,7 +838,7 @@ impl<'a> Raster<'a> {
         src: &[f32],
     ) {
         let z = interp_depth_lane(&self.zless.zc, w1, w2, self.zless.bias);
-        let zl = z.max(self.zless.zero).min(self.zless.one);
+        let zl = z.max(Lane4::zero()).min(Lane4::splat_f32(1.0));
         let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
         let ok_bits = cov_bits & pass.bitmask();
         if ok_bits == 0 {
@@ -579,8 +871,6 @@ impl<'a> Raster<'a> {
     ) {
         let zc = self.zless.zc;
         let bias = self.zless.bias;
-        let zero = self.zless.zero;
-        let one = self.zless.one;
         let za = zc[0].add(w1a.mul(zc[1])).add(w2a.mul(zc[2]));
         let zb = zc[0].add(w1b.mul(zc[1])).add(w2b.mul(zc[2]));
         let (za, zb) = if bias != 0.0 {
@@ -589,6 +879,8 @@ impl<'a> Raster<'a> {
         } else {
             (za, zb)
         };
+        let zero = Lane4::zero();
+        let one = Lane4::splat_f32(1.0);
         let zla = za.max(zero).min(one);
         let zlb = zb.max(zero).min(one);
         let ok_a = cov_a & if LEQUAL { zla.le(cur_a) } else { zla.lt(cur_a) }.bitmask();
@@ -682,10 +974,10 @@ impl<'a> Raster<'a> {
                 };
                 load_depth_pair_tile(cache, depth_idx)
             } else {
-                self.zless_depth_pair_nocache(qx, qy)
+                self.zless_depth_pair_nocache(qx, qy, interior)
             };
             let xs_a = quad_xs(qx, &self.zless);
-            let xs_b = xs_a.add(self.zless.two);
+            let xs_b = xs_a.add(Lane4::splat_f32(2.0));
             let inv_area = self.zless.inv_area;
             let ea0 = self.zless.ea[0];
             let ey0 = self.zless.ey[0];
@@ -701,28 +993,54 @@ impl<'a> Raster<'a> {
             return;
         }
         let xs_a = quad_xs(qx, &self.zless);
-        let xs_b = xs_a.add(self.zless.two);
+        let xs_b = xs_a.add(Lane4::splat_f32(2.0));
         let e0a = xs_a.mul(self.zless.ea[0]).add(self.zless.ey[0]);
         let e1a = xs_a.mul(self.zless.ea[1]).add(self.zless.ey[1]);
         let e2a = xs_a.mul(self.zless.ea[2]).add(self.zless.ey[2]);
+        let bounds = if VRS {
+            (0, 0, 0, 0)
+        } else {
+            (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1)
+        };
         let mut cov_a = e0a
             .ge(self.zless.eth[0])
             .and(e1a.ge(self.zless.eth[1]))
             .and(e2a.ge(self.zless.eth[2]))
             .bitmask();
-        let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
-        if !interior && cov_a != 0 && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
-            if qx < bx0 {
-                cov_a &= !0b0101;
+        if VRS {
+            if !interior && cov_a != 0 {
+                let (bx0, by0, bx1, by1) =
+                    (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
+                if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
+                    if qx < bx0 {
+                        cov_a &= !0b0101;
+                    }
+                    if qx + 1 >= bx1 {
+                        cov_a &= !0b1010;
+                    }
+                    if qy < by0 {
+                        cov_a &= !0b0011;
+                    }
+                    if qy + 1 >= by1 {
+                        cov_a &= !0b1100;
+                    }
+                }
             }
-            if qx + 1 >= bx1 {
-                cov_a &= !0b1010;
-            }
-            if qy < by0 {
-                cov_a &= !0b0011;
-            }
-            if qy + 1 >= by1 {
-                cov_a &= !0b1100;
+        } else {
+            let (bx0, by0, bx1, by1) = bounds;
+            if !interior && cov_a != 0 && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
+                if qx < bx0 {
+                    cov_a &= !0b0101;
+                }
+                if qx + 1 >= bx1 {
+                    cov_a &= !0b1010;
+                }
+                if qy < by0 {
+                    cov_a &= !0b0011;
+                }
+                if qy + 1 >= by1 {
+                    cov_a &= !0b1100;
+                }
             }
         }
         let e0b = xs_b.mul(self.zless.ea[0]).add(self.zless.ey[0]);
@@ -733,18 +1051,41 @@ impl<'a> Raster<'a> {
             .and(e1b.ge(self.zless.eth[1]))
             .and(e2b.ge(self.zless.eth[2]))
             .bitmask();
-        if !interior && cov_b != 0 && (qxb < bx0 || qxb + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
-            if qxb < bx0 {
-                cov_b &= !0b0101;
+        if VRS {
+            if !interior && cov_b != 0 {
+                let (bx0, by0, bx1, by1) =
+                    (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
+                if qxb < bx0 || qxb + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
+                    if qxb < bx0 {
+                        cov_b &= !0b0101;
+                    }
+                    if qxb + 1 >= bx1 {
+                        cov_b &= !0b1010;
+                    }
+                    if qy < by0 {
+                        cov_b &= !0b0011;
+                    }
+                    if qy + 1 >= by1 {
+                        cov_b &= !0b1100;
+                    }
+                }
             }
-            if qxb + 1 >= bx1 {
-                cov_b &= !0b1010;
-            }
-            if qy < by0 {
-                cov_b &= !0b0011;
-            }
-            if qy + 1 >= by1 {
-                cov_b &= !0b1100;
+        } else {
+            let (bx0, by0, bx1, by1) = bounds;
+            if !interior && cov_b != 0 && (qxb < bx0 || qxb + 1 >= bx1 || qy < by0 || qy + 1 >= by1)
+            {
+                if qxb < bx0 {
+                    cov_b &= !0b0101;
+                }
+                if qxb + 1 >= bx1 {
+                    cov_b &= !0b1010;
+                }
+                if qy < by0 {
+                    cov_b &= !0b0011;
+                }
+                if qy + 1 >= by1 {
+                    cov_b &= !0b1100;
+                }
             }
         }
         if cov_a == 0 && cov_b == 0 {
@@ -766,7 +1107,7 @@ impl<'a> Raster<'a> {
             };
             load_depth_pair_tile(cache, depth_idx)
         } else {
-            self.zless_depth_pair_nocache(qx, qy)
+            self.zless_depth_pair_nocache(qx, qy, interior)
         };
         let inv_area = self.zless.inv_area;
         let w2a = e0a.mul(inv_area);
