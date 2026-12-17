@@ -1328,17 +1328,17 @@
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock 5f84e5874831ec2a4f012f38e8b98103159f6b2d111f64d5dcac248e08856a5e",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml f3da662ab2613be64340bf48aaca206dfc80de48347b2177b6f0d6466566356a",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json e2afb507ba74d7c253e2276a0fb4f8d4626d290cb306ed7943381b450a112ec4",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml c6a2e2b99326f868908772999dbf09f2bcb0c78b5ebdcfa9ea4d428d0a6906ff",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json fbb2c0f732a6898abd099ce7633f7dd81fe951545c485dd7fc2579b88a20e4db",
           "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock 970fd0e25ba86cf3c7687147446fd22b3ea94efaef56932c065de8bbc3294981",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml d879e9b281187a2cd98b89649b04d8140643382c1658b71934549a5d156b64a5",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json e2afb507ba74d7c253e2276a0fb4f8d4626d290cb306ed7943381b450a112ec4",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml dc053f073911a47a38fd94fdcbfa15e5905bf6959f94045d65e2b892c698e58b",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json fbb2c0f732a6898abd099ce7633f7dd81fe951545c485dd7fc2579b88a20e4db",
           "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock 7ab32186b5bdd66cb0d1e6efb6cd7c40778724070cf2c4291f01f96fa48272fe",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 78f34adf642388fea9c48305b164e2c497233fb4edcfeca6631d516f7b145c7f",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json e2afb507ba74d7c253e2276a0fb4f8d4626d290cb306ed7943381b450a112ec4",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml e3e79dc1c60024eabfc83db64587597afcfc405a792dba8565f0863b86dd5453",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json fbb2c0f732a6898abd099ce7633f7dd81fe951545c485dd7fc2579b88a20e4db",
           "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.lock b1f3ee03b6c8f59466b8bda2bf0bf8e92d654e5d5a87f4dc08e3371d51fc0fec",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.toml 72a44b65f1e6f529dde28a645ac5524d2d12d560381dcf159cd752032f1057f2",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//patched.json e2afb507ba74d7c253e2276a0fb4f8d4626d290cb306ed7943381b450a112ec4",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.toml 1eb8043c008f2c42d15d27a307ca4e21cda77f5ceb93a704d5c783879f3e0175",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//patched.json fbb2c0f732a6898abd099ce7633f7dd81fe951545c485dd7fc2579b88a20e4db",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -3842,7 +3842,8 @@
                 "-p1"
               ],
               "patches": [
-                "@@//scripts:patches/js-sys-0.3.107/0001-Cross-strings-as-UTF-16-or-Latin-1-units.patch"
+                "@@//scripts:patches/js-sys-0.3.107/0001-Cross-strings-as-UTF-16-or-Latin-1-units.patch",
+                "@@//scripts:patches/js-sys-0.3.107/0002-Add-js_sys-js_str-for-string-literals-created-once.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a",
@@ -6611,7 +6612,8 @@
               ],
               "patches": [
                 "@@//scripts:patches/wasm-bindgen-0.2.130/0001-Allow-T-and-str-returns-borrowed-from-self.patch",
-                "@@//scripts:patches/wasm-bindgen-0.2.130/0002-Cross-strings-as-UTF-16-or-Latin-1-units.patch"
+                "@@//scripts:patches/wasm-bindgen-0.2.130/0002-Cross-strings-as-UTF-16-or-Latin-1-units.patch",
+                "@@//scripts:patches/wasm-bindgen-0.2.130/0003-Add-JsValue-kind-to-classify-a-value-in-one-call.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c",
@@ -7876,7 +7878,8 @@
                 "-p1"
               ],
               "patches": [
-                "@@//scripts:patches/js-sys-0.3.107/0001-Cross-strings-as-UTF-16-or-Latin-1-units.patch"
+                "@@//scripts:patches/js-sys-0.3.107/0001-Cross-strings-as-UTF-16-or-Latin-1-units.patch",
+                "@@//scripts:patches/js-sys-0.3.107/0002-Add-js_sys-js_str-for-string-literals-created-once.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a",
@@ -8869,7 +8872,8 @@
               ],
               "patches": [
                 "@@//scripts:patches/wasm-bindgen-0.2.130/0001-Allow-T-and-str-returns-borrowed-from-self.patch",
-                "@@//scripts:patches/wasm-bindgen-0.2.130/0002-Cross-strings-as-UTF-16-or-Latin-1-units.patch"
+                "@@//scripts:patches/wasm-bindgen-0.2.130/0002-Cross-strings-as-UTF-16-or-Latin-1-units.patch",
+                "@@//scripts:patches/wasm-bindgen-0.2.130/0003-Add-JsValue-kind-to-classify-a-value-in-one-call.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c",
@@ -10788,7 +10792,9 @@
               ],
               "patches": [
                 "@@//scripts:patches/wasm-bindgen-cli-support-0.2.130/0001-Encode-strings-longer-than-64-units-with-encodeInto.patch",
-                "@@//scripts:patches/wasm-bindgen-cli-support-0.2.130/0002-Cross-strings-as-UTF-16-or-Latin-1-units.patch"
+                "@@//scripts:patches/wasm-bindgen-cli-support-0.2.130/0002-Cross-strings-as-UTF-16-or-Latin-1-units.patch",
+                "@@//scripts:patches/wasm-bindgen-cli-support-0.2.130/0003-Add-short-ASCII-fast-path-in-getStringFromWasm.patch",
+                "@@//scripts:patches/wasm-bindgen-cli-support-0.2.130/0004-Add-JsValue-kind-to-classify-a-value-in-one-call.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "2a0b02907e04196ef0148c858bb700aa3916630f8a6fb1dfed0924443239469b",
