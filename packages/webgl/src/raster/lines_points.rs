@@ -4,6 +4,10 @@
 
 use super::*;
 
+/// Scratch slot in the idle `Batch::affine_row` for one point row's `gl_PointCoord.y`;
+/// quad columns use slots `0..32` and the row lane uses slot `32`.
+const POINT_ROW_PC_Y_SLOT: usize = 32;
+
 impl<'a> Raster<'a> {
     /// Packs point sprites into 2x2 quads so up to 16 pixels share one `vm.run` batch.
     /// Points batch across the draw unless a depth-tested sprite overlaps pending quads.
@@ -15,14 +19,34 @@ impl<'a> Raster<'a> {
         budget: &mut usize,
     ) -> bool {
         let ctx = self.ctx;
-        let vary_stride = ctx.vary_stride;
+        let state = ctx.state;
         let clip = ctx.clip;
-        let point_mask = ctx.builtin_mask
-            & ((1 << builtin_id::POINT_COORD_X) | (1 << builtin_id::POINT_COORD_Y));
+        let clip_x0 = clip.x;
+        let clip_y0 = clip.y;
+        let clip_x1 = clip.x + clip.w;
+        let clip_y1 = clip.y + clip.h;
+        let height = ctx.height;
+        let vary_stride = ctx.vary_stride;
+        let builtin_mask = ctx.builtin_mask;
+        let point_mask =
+            builtin_mask & ((1 << builtin_id::POINT_COORD_X) | (1 << builtin_id::POINT_COORD_Y));
         let early_test = ctx.has_pixel_test && !ctx.uses_discard;
+        let need_frag_w = builtin_mask & (1 << builtin_id::FRAG_COORD_W) != 0;
+        let need_frag_x = builtin_mask & (1 << builtin_id::FRAG_COORD_X) != 0;
+        let need_frag_y = builtin_mask & (1 << builtin_id::FRAG_COORD_Y) != 0;
+        let frag_flags =
+            u32::from(need_frag_w) | (u32::from(need_frag_x) << 1) | (u32::from(need_frag_y) << 2);
+        let vp = state.viewport;
+        let vp_x = vp.x as f32;
+        let vp_y = vp.y as f32;
+        let vp_w = vp.w as f32;
+        let vp_h = vp.h as f32;
+        let range_near = state.depth.range_near;
+        let range = state.depth.range_far - range_near;
+        let mut budget_left = *budget;
         let mut truncated = false;
         'points: for v in vertices.chunks_exact(stride) {
-            if *budget == 0 {
+            if budget_left == 0 {
                 truncated = true;
                 break;
             }
@@ -33,27 +57,31 @@ impl<'a> Raster<'a> {
             {
                 continue;
             }
-            let Some((pos, depth, inv_w)) = project_clip(pos_clip, ctx.state, ctx.height) else {
+            let w = pos_clip[3];
+            if !w.is_finite() || w <= MIN_CLIP_W {
                 continue;
-            };
+            }
+            let inv_w = 1.0 / w;
+            let nx = pos_clip[0] * inv_w;
+            let ny = pos_clip[1] * inv_w;
+            let nz = pos_clip[2] * inv_w;
+            let sx = vp_x + (nx * 0.5 + 0.5) * vp_w;
+            let sy_top = height - (vp_y + (ny * 0.5 + 0.5) * vp_h);
+            let depth = (nz * 0.5 + 0.5) * range + range_near;
             let size = vert_point_size(v);
             if !size.is_finite() {
                 continue;
             }
             // Aliased points clamp to the advertised [1, 64] range, never to 0 pixels.
             let size = size.clamp(1.0, MAX_POINT_SIZE);
-            let left = pos[0] - size * 0.5;
-            let top = pos[1] - size * 0.5;
-            let x0 = ((left - 0.5).ceil() as i32)
-                .max(clip.x)
-                .min(clip.x + clip.w);
+            let left = sx - size * 0.5;
+            let top = sy_top - size * 0.5;
+            let x0 = ((left - 0.5).ceil() as i32).max(clip_x0).min(clip_x1);
             let x1 = ((left + size - 0.5).ceil() as i32)
-                .max(clip.x)
-                .min(clip.x + clip.w);
-            let y0 = ((top - 0.5).ceil() as i32).max(clip.y).min(clip.y + clip.h);
-            let y1 = ((top + size - 0.5).ceil() as i32)
-                .max(clip.y)
-                .min(clip.y + clip.h);
+                .max(clip_x0)
+                .min(clip_x1);
+            let y0 = ((top - 0.5).ceil() as i32).max(clip_y0).min(clip_y1);
+            let y1 = ((top + size - 0.5).ceil() as i32).max(clip_y0).min(clip_y1);
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
@@ -68,60 +96,73 @@ impl<'a> Raster<'a> {
             {
                 self.flush();
             }
-            // A point rect needs no even alignment, so quads start at the rect corner.
+            // A point rect needs no even alignment, so quads start at the rect corner. Every
+            // quad except the odd last column or row is fully covered, so coverage is fixed
+            // per column and row instead of recomputed from pixel bounds.
+            let width = (x1 - x0) as usize;
+            let odd_width = width & 1 != 0;
+            let cols = width.div_ceil(2);
+            // Reuse the idle triangle affine scratch for each quad column's `gl_PointCoord.x`
+            // lane, and divide all four lanes with one exact `f32x4.div` per column.
+            if point_mask != 0 {
+                let size_lane = Lane4::splat_f32(size);
+                for col in 0..cols {
+                    let qx = x0 + (col as i32) * 2;
+                    let u0 = qx as f32 + 0.5 - left;
+                    let u1 = (qx + 1) as f32 + 0.5 - left;
+                    self.batch.affine_row[col & 31] =
+                        Lane4::from_f32s(u0, u1, u0, u1).div(size_lane);
+                }
+            }
             let mut qy = y0;
             'rows: while qy < y1 {
-                let mut qx = x0;
-                while qx < x1 {
-                    let cov = if qx + 1 < x1 && qy + 1 < y1 {
-                        0xF
+                let row_full = qy + 1 < y1;
+                let cov_full: u32 = if row_full { 0xF } else { 0x3 };
+                let cov_partial: u32 = if row_full { 0x5 } else { 0x1 };
+                if point_mask != 0 {
+                    let size_lane = Lane4::splat_f32(size);
+                    let v0 = qy as f32 + 0.5 - top;
+                    let v1 = (qy + 1) as f32 + 0.5 - top;
+                    self.batch.affine_row[POINT_ROW_PC_Y_SLOT] =
+                        Lane4::from_f32s(v0, v0, v1, v1).div(size_lane);
+                }
+                for col in 0..cols {
+                    let qx = x0 + (col as i32) * 2;
+                    let cov = if odd_width && col + 1 == cols {
+                        cov_partial
                     } else {
+                        cov_full
+                    };
+                    // A discard defers its depth test to the flush, exactly like `shade_one`.
+                    let ok = if early_test {
                         let mut bits = 0u32;
-                        for i in 0..4 {
-                            let px = qx + (i & 1);
-                            let py = qy + (i >> 1);
-                            if px >= x0 && px < x1 && py >= y0 && py < y1 {
+                        let mut m = cov;
+                        while m != 0 {
+                            let i = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let px = qx + (i as i32 & 1);
+                            let py = qy + (i as i32 >> 1);
+                            if self.test_px(px, py, z, true) {
                                 bits |= 1 << i;
                             }
                         }
                         bits
+                    } else {
+                        cov
                     };
-                    if cov != 0 {
-                        // A discard defers its depth test to the flush, exactly like `shade_one`.
-                        let ok = if !ctx.uses_discard && ctx.has_pixel_test {
-                            let mut bits = 0u32;
-                            let mut m = cov;
-                            while m != 0 {
-                                let i = m.trailing_zeros() as usize;
-                                m &= m - 1;
-                                let px = qx + (i as i32 & 1);
-                                let py = qy + (i as i32 >> 1);
-                                if self.test_px(px, py, z, true) {
-                                    bits |= 1 << i;
-                                }
-                            }
-                            bits
-                        } else {
-                            cov
-                        };
-                        if ok != 0 {
-                            if *budget == 0 {
-                                truncated = true;
-                                break 'rows;
-                            }
-                            *budget -= 1;
-                            if self.batch.quads == QUADS_PER_BATCH {
-                                self.flush();
-                            }
-                            self.queue_point_quad(
-                                qx, qy, cov, ok, z, inv_w, vary, left, top, size, point_mask,
-                            );
-                            if self.batch.quads == QUADS_PER_BATCH {
-                                self.flush();
-                            }
+                    if ok != 0 {
+                        if budget_left == 0 {
+                            truncated = true;
+                            break 'rows;
+                        }
+                        budget_left -= 1;
+                        self.queue_point_quad(
+                            qx, qy, cov, ok, z, inv_w, height, vary, col, frag_flags, point_mask,
+                        );
+                        if self.batch.quads == QUADS_PER_BATCH {
+                            self.flush();
                         }
                     }
-                    qx += 2;
                 }
                 qy += 2;
             }
@@ -129,6 +170,7 @@ impl<'a> Raster<'a> {
                 break 'points;
             }
         }
+        *budget = budget_left;
         self.flush();
         truncated
     }
@@ -148,7 +190,7 @@ impl<'a> Raster<'a> {
     }
 
     /// Fills one batch slot with a point's constant varyings, depth, and builtins.
-    #[inline(never)]
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn queue_point_quad(
         &mut self,
@@ -156,54 +198,54 @@ impl<'a> Raster<'a> {
         qy: i32,
         cov_bits: u32,
         ok_bits: u32,
-        depth: f32,
+        z: f32,
         inv_w: f32,
+        height: f32,
         vary: &[f32],
-        left: f32,
-        top: f32,
-        size: f32,
+        col: usize,
+        frag_flags: u32,
         point_mask: u16,
     ) {
-        let ctx = self.ctx;
-        let ql = self.batch.quads & QUAD_MASK;
-        if self.batch.quads == 0 {
+        let quads = self.batch.quads;
+        let ql = quads & QUAD_MASK;
+        if quads == 0 {
             self.batch.front = true;
         }
-        for (slot, value) in self.batch.fs_in.iter_mut().enumerate() {
-            value.0[ql] = Lane4::splat_f32(vary.get(slot).copied().unwrap_or(0.0));
+        for (dst, &value) in self.batch.fs_in.iter_mut().zip(vary) {
+            dst.0[ql] = Lane4::splat_f32(value);
         }
         let lane0 = ql * 4;
         self.batch.qx[ql] = qx;
         self.batch.qy[ql] = qy;
-        self.batch.depth[ql] = Lane4::splat_f32(depth);
-        if ctx.builtin_mask != 0 {
-            let h = ctx.height;
-            self.batch.inv_w[ql] = Lane4::splat_f32(inv_w);
-            self.batch.frag_x[ql] = Lane4::from_f32s(
-                qx as f32 + 0.5,
-                qx as f32 + 1.5,
-                qx as f32 + 0.5,
-                qx as f32 + 1.5,
-            );
-            self.batch.frag_y[ql] = Lane4::from_f32s(
-                h - (qy as f32 + 0.5),
-                h - (qy as f32 + 0.5),
-                h - ((qy + 1) as f32 + 0.5),
-                h - ((qy + 1) as f32 + 0.5),
-            );
+        self.batch.depth[ql] = Lane4::splat_f32(z);
+        if frag_flags != 0 {
+            if frag_flags & 1 != 0 {
+                self.batch.inv_w[ql] = Lane4::splat_f32(inv_w);
+            }
+            if frag_flags & 2 != 0 {
+                self.batch.frag_x[ql] = Lane4::from_f32s(
+                    qx as f32 + 0.5,
+                    qx as f32 + 1.5,
+                    qx as f32 + 0.5,
+                    qx as f32 + 1.5,
+                );
+            }
+            if frag_flags & 4 != 0 {
+                self.batch.frag_y[ql] = Lane4::from_f32s(
+                    height - (qy as f32 + 0.5),
+                    height - (qy as f32 + 0.5),
+                    height - ((qy + 1) as f32 + 0.5),
+                    height - ((qy + 1) as f32 + 0.5),
+                );
+            }
         }
         if point_mask != 0 {
-            // Same `(px + 0.5 - left) / size` order as the removed per-pixel loop.
-            let pcx = |px: i32| (px as f32 + 0.5 - left) / size;
-            let pcy = |py: i32| (py as f32 + 0.5 - top) / size;
-            self.batch.pc_x[ql] = Lane4::from_f32s(pcx(qx), pcx(qx + 1), pcx(qx), pcx(qx + 1));
-            self.batch.pc_y[ql] = Lane4::from_f32s(pcy(qy), pcy(qy), pcy(qy + 1), pcy(qy + 1));
+            self.batch.pc_x[ql] = self.batch.affine_row[col & 31];
+            self.batch.pc_y[ql] = self.batch.affine_row[POINT_ROW_PC_Y_SLOT];
         }
         self.batch.cov |= cov_bits << lane0;
         self.batch.early_ok |= ok_bits << lane0;
-        self.batch.quad_keys[ql] = quad_key(qx, qy);
-        self.batch.rows |= quad_row_mask(qy, self.tile.y, ok_bits);
-        self.batch.quads += 1;
+        self.batch.quads = quads + 1;
     }
 
     #[inline(never)]
