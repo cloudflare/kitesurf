@@ -417,6 +417,10 @@ const K_SMOOTHSTEP_PRE: u8 = 0x80 | K_DIV;
 const K_NOT: u8 = 0x80 | K_NEG;
 const K_VMIXS: u8 = 0x80 | K_POW;
 const K_VCLAMPS: u8 = 0x80 | K_MIN;
+/// Fuses `dot(a, b) + c` for a three-lane dot product and a scalar addend.
+const K_DOT3_ADD: u8 = 0x80 | K_DOT3;
+/// Fuses `step(edge, x)` into the scalar sum that accumulates it.
+const K_STEP_ADD: u8 = 0x80 | K_AND;
 
 /// One native SIMD micro-op. The packed head holds `kind` in its low byte (opcode in its low
 /// five bits, `width - 1` in bits 5-6), `dst` next, then operands `a` and `b`; `c` holds the
@@ -531,5 +535,454 @@ impl MicroTape {
     /// lookup can amortize across taps instead of running once per single-tap batch.
     fn multi_sample(&self) -> bool {
         self.flags & FLAG_MULTI_SAMPLE != 0
+    }
+}
+
+#[cfg(test)]
+mod micro_tests {
+    use super::*;
+    use crate::math::{Lane16, Lane4};
+    use crate::shader::compile_and_link;
+    use crate::shader::ir::{GlApi, TextureSampler};
+    use crate::shader::vm::{FragmentBuiltins, ShaderVm};
+    use crate::shader::CompiledProgram;
+
+    struct HashSampler;
+
+    impl TextureSampler for HashSampler {
+        fn sample_2d(&self, s: u8, u: Lane4, v: Lane4) -> [Lane4; 4] {
+            let us = u.to_f32s();
+            let vs = v.to_f32s();
+            let k = f32::from(s) * 0.125 + 0.25;
+            let mut px = [[0.0f32; 4]; 4];
+            for (l, (a, b)) in us.into_iter().zip(vs).enumerate() {
+                let (x, y) = (a * 7.0 + k, b * 5.0 + k * 0.5);
+                let frac = |t: f32| t - t.floor();
+                px[l] = [frac(x), frac(y), frac(x * y), frac(x + y + 0.5)];
+            }
+            let mut out = [Lane4::zero(); 4];
+            for (ch, dst) in out.iter_mut().enumerate() {
+                *dst = Lane4::from_f32s(px[0][ch], px[1][ch], px[2][ch], px[3][ch]);
+            }
+            out
+        }
+
+        fn sample_2d_lod(&self, s: u8, u: Lane4, v: Lane4, _lod: Lane4) -> [Lane4; 4] {
+            self.sample_2d(s, u, v)
+        }
+
+        fn sample_cube(&self, s: u8, x: Lane4, y: Lane4, z: Lane4) -> [Lane4; 4] {
+            self.sample_2d(s, x, y.add(z))
+        }
+
+        fn texel_fetch_2d(&self, s: u8, x: Lane4, y: Lane4, _lod: Lane4) -> [Lane4; 4] {
+            self.sample_2d(s, x, y)
+        }
+
+        fn texture_size_2d(&self, _slot: u8, _lod: i32) -> (f32, f32) {
+            (256.0, 256.0)
+        }
+    }
+
+    struct Rng(u32);
+
+    impl Rng {
+        fn next(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            (self.0 >> 8) as f32 / 16_777_216.0 * 4.0 - 2.0
+        }
+    }
+
+    fn compile(vs: &str, fs: &str, api: GlApi, attrs: &[(&str, u32)]) -> CompiledProgram {
+        let attrs: Vec<(String, u32)> = attrs
+            .iter()
+            .map(|&(name, loc)| (name.to_string(), loc))
+            .collect();
+        compile_and_link(vs, fs, api, &attrs).expect("program links")
+    }
+
+    fn bits(v: Lane16) -> [u32; 16] {
+        v.to_array().map(f32::to_bits)
+    }
+
+    fn mask_from_bits(mask: u16) -> Lane16 {
+        Lane16(core::array::from_fn(|q| {
+            Lane4::from_bits(core::array::from_fn(|l| {
+                if mask & (1 << (q * 4 + l)) != 0 {
+                    u32::MAX
+                } else {
+                    0
+                }
+            }))
+        }))
+    }
+
+    fn uniforms_for(prog: &CompiledProgram, rng: &mut Rng) -> Vec<f32> {
+        let mut u = vec![0.0f32; prog.fs_uniform_f32s as usize];
+        for d in &prog.uniforms {
+            let Some(off) = d.fs_offset else { continue };
+            if d.ty.is_sampler() {
+                continue;
+            }
+            let per = d.ty.scalar_count();
+            let elems = d.array_len.max(1) as usize;
+            let stride = if d.array_stride == 0 {
+                per
+            } else {
+                d.array_stride as usize
+            };
+            for e in 0..elems {
+                for k in 0..per {
+                    let v = match d.name.as_str() {
+                        "uRange" => 4.0 + rng.next().abs(),
+                        _ => rng.next() * 0.5 + 0.5,
+                    };
+                    if let Some(slot) = u.get_mut(off as usize + e * stride + k) {
+                        *slot = v;
+                    }
+                }
+            }
+        }
+        u
+    }
+
+    fn inputs_for(prog: &CompiledProgram, rng: &mut Rng) -> Vec<Lane16> {
+        (0..prog.total_varying_slots as usize)
+            .map(|i| {
+                let mut lanes = [0.0f32; 16];
+                for (l, lane) in lanes.iter_mut().enumerate() {
+                    // Every fourth lane is zero, which exercises zero-length normals.
+                    *lane = if (i + l) % 4 == 0 { 0.0 } else { rng.next() };
+                }
+                Lane16::from_array(lanes)
+            })
+            .collect()
+    }
+
+    fn parity_ctx(
+        prog: &CompiledProgram,
+        kernel: &NativeFragKernel,
+        frag_x: Lane16,
+        frag_y: Lane16,
+        active: Lane16,
+        rng: &mut Rng,
+    ) {
+        let sampler = HashSampler;
+        let uniforms = uniforms_for(prog, rng);
+        let inputs = inputs_for(prog, rng);
+        let builtins = FragmentBuiltins {
+            frag_coord_x: frag_x,
+            frag_coord_y: frag_y,
+            frag_coord_z: Lane16::splat_f32(0.5),
+            frag_coord_w: Lane16::all_ones(),
+            front_facing: Lane16::all_ones(),
+            point_coord_x: Lane16::zero(),
+            point_coord_y: Lane16::zero(),
+        };
+        let aux = TapeAux {
+            frag_x: &frag_x.0,
+            frag_y: &frag_y.0,
+            deriv_scale: 1.0,
+        };
+        let mut vm = ShaderVm::new();
+        vm.init_draw(&prog.fs, &uniforms, &sampler);
+        let mut vm_out = [[Lane16::zero(); 4]; 1];
+        vm.exec_fragment(
+            &prog.fs,
+            &uniforms,
+            &sampler,
+            &builtins,
+            &inputs,
+            active,
+            &mut vm_out,
+        );
+        let mut native_out = [[Lane16::zero(); 4]; 1];
+        let mut regs = [Lane16::zero(); 32];
+        assert!(kernel.eval_color_ctx(
+            &inputs,
+            &uniforms,
+            &sampler,
+            active,
+            &mut native_out,
+            &mut regs,
+            Some(&aux),
+        ));
+        let active_bits = super::ops::lane16_bits(active);
+        for ch in 0..4 {
+            let native = bits(native_out[0][ch]);
+            let expected = bits(vm_out[0][ch]);
+            for lane in 0..16 {
+                if active_bits & (1 << lane) == 0 {
+                    continue;
+                }
+                assert_eq!(native[lane], expected[lane], "channel {ch} lane {lane}");
+            }
+        }
+    }
+
+    fn parity_rounds(prog: &CompiledProgram, kernel: &NativeFragKernel, rounds: u32) {
+        let mut rng = Rng(0x9e37_79b9);
+        for round in 0..rounds {
+            let frag_x = Lane16::from_array(core::array::from_fn(|l| {
+                (round as f32 * 0.37 + l as f32 * 1.13) % 97.0 + 0.5
+            }));
+            let frag_y = Lane16::from_array(core::array::from_fn(|l| {
+                (round as f32 * 0.21 + l as f32 * 0.73) % 89.0 + 0.25
+            }));
+            let active = if round % 3 == 0 {
+                mask_from_bits(0x3653)
+            } else {
+                Lane16::all_ones()
+            };
+            parity_ctx(prog, kernel, frag_x, frag_y, active, &mut rng);
+        }
+    }
+
+    const SKIN_PCF_GROUND_FS: &str = r#"#version 300 es
+precision highp float;
+in vec3 vWorld;
+in vec4 vShadowCoord;
+uniform sampler2D uShadowMap;
+uniform vec3 uLightPos;
+uniform vec3 uEye;
+uniform vec3 uBaseColor;
+out vec4 fragColor;
+float interleavedGradientNoise(vec2 p) {
+  vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
+  return fract(magic.z * fract(dot(p, magic.xy)));
+}
+float unpackDepth(vec4 v) {
+  return dot(v, vec4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 1.0 / 16581375.0));
+}
+float pcf5(vec3 proj, float bias, vec2 fragCoord) {
+  vec2 texel = vec2(1.0 / 256.0);
+  float angle = interleavedGradientNoise(fragCoord) * 6.2831853;
+  float s = sin(angle);
+  float c = cos(angle);
+  vec2 r = vec2(c, s) * texel * 1.5;
+  float sum = 0.0;
+  sum += step(proj.z - bias, unpackDepth(texture(uShadowMap, proj.xy)));
+  sum += step(proj.z - bias, unpackDepth(texture(uShadowMap, proj.xy + vec2(r.x, r.y))));
+  sum += step(proj.z - bias, unpackDepth(texture(uShadowMap, proj.xy + vec2(-r.y, r.x))));
+  sum += step(proj.z - bias, unpackDepth(texture(uShadowMap, proj.xy + vec2(-r.x, -r.y))));
+  sum += step(proj.z - bias, unpackDepth(texture(uShadowMap, proj.xy + vec2(r.y, -r.x))));
+  return sum * 0.2;
+}
+void main() {
+  vec3 N = normalize(vec3(0.0, 1.0, 0.0));
+  vec3 L = normalize(uLightPos - vWorld);
+  vec3 V = normalize(uEye - vWorld);
+  vec3 H = normalize(L + V);
+  float diff = max(dot(N, L), 0.0);
+  float sp = max(dot(N, H), 0.0);
+  sp = sp * sp;
+  sp = sp * sp;
+  sp = sp * sp;
+  vec3 proj = vShadowCoord.xyz / vShadowCoord.w;
+  proj = proj * 0.5 + 0.5;
+  float shadow = pcf5(proj, 0.003, gl_FragCoord.xy);
+  vec3 col = uBaseColor * (0.15 + 0.85 * diff * shadow) + vec3(0.3, 0.32, 0.35) * sp * shadow;
+  fragColor = vec4(col, 1.0);
+}"#;
+
+    const SKIN_PCF_GROUND_VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+uniform mat4 uViewProj;
+uniform mat4 uModel;
+uniform mat4 uLightViewProj;
+out vec3 vWorld;
+out vec4 vShadowCoord;
+void main() {
+  vec4 world = uModel * vec4(aPos, 1.0);
+  vWorld = world.xyz;
+  vShadowCoord = uLightViewProj * world;
+  gl_Position = uViewProj * world;
+}"#;
+
+    const VS_UV: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec2 a_uv;
+varying vec2 v_uv;
+void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+
+    const VS_NORMALS: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec3 a_n;
+attribute vec3 a_b;
+varying vec3 v_n;
+varying vec3 v_b;
+void main() { v_n = a_n; v_b = a_b; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+
+    #[test]
+    fn skinning_pcf_fuses_taps_and_matches_vm() {
+        let prog = compile(
+            SKIN_PCF_GROUND_VS,
+            SKIN_PCF_GROUND_FS,
+            GlApi::WebGl2,
+            &[("aPos", 0)],
+        );
+        let kernel = recognize(&prog, true).expect("skinning ground recognized");
+        let NativeFragKernel::Micro(tape) = kernel else {
+            panic!("expected a micro tape");
+        };
+        let ops = &tape.ops[..tape.len as usize];
+        let dot3_add = ops
+            .iter()
+            .filter(|op| op.kind() & 0x1f == K_DOT3 && op.kind() & 0x80 != 0)
+            .count();
+        let step_add = ops
+            .iter()
+            .filter(|op| op.kind() & 0x9f == K_STEP_ADD)
+            .count();
+        let shifted = ops
+            .iter()
+            .filter(|op| op.kind() & 0x1f == K_SAMPLE2D && op.kind() & 0x80 != 0)
+            .count();
+        assert_eq!(ops.len(), 50, "skinning ground tape op count");
+        assert_eq!(dot3_add, 5, "every unpackDepth dot adds its alpha channel");
+        assert_eq!(step_add, 4, "four accumulated taps fuse step into the sum");
+        assert_eq!(shifted, 4, "four offset taps fuse their UV offset");
+        assert_eq!(
+            tape.uv_delta_count, 2,
+            "two rotated offsets share the table"
+        );
+        assert!(
+            tape.num_temps <= 16,
+            "skinning ground temps={}",
+            tape.num_temps
+        );
+        parity_rounds(&prog, &kernel, 16);
+    }
+
+    #[test]
+    fn pcf_fusions_reject_live_intermediates() {
+        const FS: &str = r#"
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_tex;
+void main() {
+  vec4 t = texture2D(u_tex, v_uv);
+  float d = dot(t.xyz, vec3(1.0, 1.0 / 255.0, 1.0 / 65025.0));
+  float e = d + t.x;
+  float f = d * 0.5;
+  float g = step(0.5, t.x);
+  float h = g + 0.25;
+  float k = g * 0.5;
+  gl_FragColor = vec4(e, f, h, k);
+}
+"#;
+        let prog = compile(VS_UV, FS, GlApi::WebGl1, &[]);
+        let kernel = recognize(&prog, true).expect("negative control recognized");
+        let NativeFragKernel::Micro(tape) = kernel else {
+            panic!("expected a micro tape");
+        };
+        let ops = &tape.ops[..tape.len as usize];
+        assert!(
+            !ops.iter().any(|op| op.kind() & 0x9f == K_DOT3_ADD),
+            "a live dot result keeps the add separate"
+        );
+        assert!(
+            !ops.iter().any(|op| op.kind() & 0x9f == K_STEP_ADD),
+            "a live step result keeps the add separate"
+        );
+        parity_rounds(&prog, &kernel, 16);
+    }
+
+    #[test]
+    fn mul_add_chain_fuses_only_when_intermediate_dies() {
+        const FS_FUSED: &str = r#"
+precision highp float;
+varying vec2 v_uv;
+uniform vec4 u_a;
+uniform vec4 u_b;
+void main() {
+  float t = v_uv.x * u_a.z + u_b.w;
+  gl_FragColor = vec4(t, v_uv.y * 2.0, 1.0, 1.0);
+}
+"#;
+        let prog = compile(VS_UV, FS_FUSED, GlApi::WebGl1, &[]);
+        let kernel = recognize(&prog, true).expect("muladd shader recognized");
+        let NativeFragKernel::Micro(tape) = kernel else {
+            panic!("expected a micro tape");
+        };
+        let ops = &tape.ops[..tape.len as usize];
+        assert!(
+            ops.iter().any(|op| op.kind() & 0x9f == K_MULADD),
+            "scalar multiply-add must stay one op"
+        );
+        parity_rounds(&prog, &kernel, 16);
+
+        const FS_LIVE: &str = r#"
+precision highp float;
+varying vec2 v_uv;
+uniform vec4 u_a;
+uniform vec4 u_b;
+void main() {
+  float p = v_uv.x * u_a.z;
+  float q = p + u_b.w;
+  float r = p * 0.5;
+  gl_FragColor = vec4(q, r, 1.0, 1.0);
+}
+"#;
+        let prog = compile(VS_UV, FS_LIVE, GlApi::WebGl1, &[]);
+        let kernel = recognize(&prog, true).expect("live product recognized");
+        let NativeFragKernel::Micro(tape) = kernel else {
+            panic!("expected a micro tape");
+        };
+        let ops = &tape.ops[..tape.len as usize];
+        assert!(
+            !ops.iter().any(|op| op.kind() & 0x9f == K_MULADD),
+            "a live product must not fuse into the add"
+        );
+        parity_rounds(&prog, &kernel, 16);
+    }
+
+    #[test]
+    fn norm3_bin_sources_match_the_vm_bit_for_bit() {
+        const FS: &str = r#"
+precision highp float;
+varying vec3 v_n;
+varying vec3 v_b;
+uniform vec3 u_a;
+uniform vec3 u_b;
+void main() {
+  vec3 a = normalize(u_a - v_n);
+  vec3 b = normalize(v_n - u_a);
+  vec3 c = normalize(v_n + v_b);
+  vec3 d = normalize(u_a + u_b);
+  vec3 e = normalize(u_a - u_b);
+  gl_FragColor = vec4(a + b + c + d + e, 1.0);
+}
+"#;
+        let prog = compile(VS_NORMALS, FS, GlApi::WebGl1, &[]);
+        let kernel = recognize(&prog, true).expect("normals recognized");
+        let NativeFragKernel::Micro(tape) = kernel else {
+            panic!("expected a micro tape");
+        };
+        let ops = &tape.ops[..tape.len as usize];
+        let norm3_bin = ops
+            .iter()
+            .filter(|op| op.kind() & 0x1f == K_NORM3_BIN)
+            .count();
+        assert!(
+            norm3_bin >= 5,
+            "expected five combined normalize ops, got {norm3_bin}"
+        );
+        assert!(tape.num_temps <= 16);
+        parity_rounds(&prog, &kernel, 32);
+
+        let mut regs = [Lane16::zero(); 32];
+        let bad = MicroOp::new(K_NORM3_BIN | (2 << 5), 30, 0, 0, 0);
+        assert!(
+            !super::ops::tape_norm3_bin(&mut regs, &bad, &[], &[], &[0.0; MAX_TAPE_CONSTS]),
+            "destination past the temp file must be rejected"
+        );
     }
 }

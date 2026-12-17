@@ -135,6 +135,8 @@ fn emit_op(
 fn operand_lanes(kind: u8, width: u8) -> [u8; 4] {
     match kind {
         K_DOT3 => [3, 3, 0, 0],
+        K_DOT3_ADD => [3, 3, 1, 0],
+        K_STEP_ADD => [1, 1, 1, 0],
         K_NORM3 => [3, 0, 0, 0],
         K_VADD | K_VSUB | K_VMUL | K_DIV | K_MAX | K_MIN => [width, width, 0, 0],
         K_VMULS => [width, 1, 0, 0],
@@ -373,7 +375,7 @@ fn source_masks(raw: &[RawOp]) -> (u64, u64, u64, bool) {
                 reads += 1;
             }
         }
-        if matches!(op.kind(), K_SAMPLE2D_MULS | K_SAMPLE2D_MADD) {
+        if matches!(op.kind(), K_SAMPLE2D | K_SAMPLE2D_MULS | K_SAMPLE2D_MADD) {
             if op.imm & UV_PATH_BIT != 0 {
                 any_uv = true;
             }
@@ -623,6 +625,62 @@ fn fuse_lit_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
                 a: first.a(),
                 b: first.b(),
                 c: second.b(),
+                d: [RVal::Unused; 4],
+                du: RVal::Unused,
+                dv: RVal::Unused,
+                imm: 0,
+            };
+            raw.remove(i + 1);
+            i += 1;
+            continue;
+        }
+        if first.kind() == K_DOT3
+            && first.width == 3
+            && first.lanes == 1
+            && second.kind() == K_ADD
+            && second.width == 1
+            && second.lanes == 1
+            && second.a()[0] == RVal::Temp(first.dst())
+            && !matches!(second.b()[0], RVal::Temp(r) if r == first.dst() || r == second.dst())
+            && (second.dst() == first.dst() || !reg_live_after(raw, out_vals, i + 2, first.dst()))
+        {
+            raw[i] = RawOp {
+                kind: K_DOT3_ADD,
+                width: 3,
+                dst: second.dst(),
+                lanes: 1,
+                a: first.a(),
+                b: first.b(),
+                c: [second.b()[0], RVal::Unused, RVal::Unused, RVal::Unused],
+                d: [RVal::Unused; 4],
+                du: RVal::Unused,
+                dv: RVal::Unused,
+                imm: 0,
+            };
+            raw.remove(i + 1);
+            i += 1;
+            continue;
+        }
+        if first.kind() == K_EXT
+            && first.imm == EXT_VSTEPS
+            && first.width == 1
+            && first.lanes == 1
+            && second.kind() == K_ADD
+            && second.width == 1
+            && second.lanes == 1
+            && second.b()[0] == RVal::Temp(first.dst())
+            && second.dst() != first.dst()
+            && !matches!(second.a()[0], RVal::Temp(r) if r == first.dst())
+            && !reg_live_after(raw, out_vals, i + 2, first.dst())
+        {
+            raw[i] = RawOp {
+                kind: K_STEP_ADD,
+                width: 1,
+                dst: second.dst(),
+                lanes: 1,
+                a: first.a(),
+                b: first.b(),
+                c: [second.a()[0], RVal::Unused, RVal::Unused, RVal::Unused],
                 d: [RVal::Unused; 4],
                 du: RVal::Unused,
                 dv: RVal::Unused,
@@ -1158,13 +1216,22 @@ pub(super) fn fuse_uv_offsets(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
     let mut resolved: Vec<(usize, UvCoord, UvCoord)> = Vec::new();
     for i in 0..raw.len() {
         let op = raw[i];
+        let plain = op.kind() == K_SAMPLE2D;
         let fused = matches!(op.kind(), K_SAMPLE2D_MULS | K_SAMPLE2D_MADD);
-        if !fused || op.width == 0 || op.width > 4 || op.lanes != op.width {
+        if (!fused && !plain)
+            || op.width == 0
+            || op.width > 4
+            || op.lanes != op.width
+            || (plain && op.imm >= 8)
+        {
             continue;
         }
         let Some((u, v)) = resolve_uv_pair(raw, i, op.a()[0], op.b()[0]) else {
             continue;
         };
+        if plain && (!matches!(u.base, RVal::Temp(_)) || !matches!(v.base, RVal::Temp(_))) {
+            continue;
+        }
         if u.delta != RVal::Unused || v.delta != RVal::Unused {
             any_shifted = true;
         }
@@ -1419,7 +1486,8 @@ fn encode_tape_ops(
             op_len,
         )?;
         let fused_sample = matches!(op.kind(), K_SAMPLE2D_MADD | K_SAMPLE2D_MULS);
-        let uv = fused_sample && op.imm & UV_PATH_BIT != 0;
+        let plain_sample = op.kind() == K_SAMPLE2D;
+        let uv = (fused_sample || plain_sample) && op.imm & UV_PATH_BIT != 0;
         if uv {
             let mut coord = |delta: RVal, sub: bool| -> Option<u8> {
                 let byte = if delta == RVal::Unused {
@@ -1467,6 +1535,8 @@ fn encode_tape_ops(
         let width_bits = op.width.saturating_sub(1) & 3;
         let c_byte = if let Some((idx, _)) = high_load {
             (idx >> 6) as u8
+        } else if plain_sample && uv {
+            op.imm & 7
         } else if matches!(op.kind(), K_SAMPLE2D | K_DISCARD_CMP | K_CMP | K_EXT) {
             op.imm
         } else {
@@ -1746,6 +1816,9 @@ fn decode_op_temps(op: &MicroOp) -> Option<OpTemps> {
             K_CMP | K_AND => {
                 push(TempField::A, op.a(), 1)?;
                 push(TempField::B, op.b(), 1)?;
+                if kind == K_AND && flag {
+                    push(TempField::C, op.c(), 1)?;
+                }
                 write(op.dst(), 1)?;
             }
             K_ADD | K_SUB | K_MUL | K_DIV | K_MAX | K_MIN => {
@@ -1855,6 +1928,9 @@ fn decode_op_temps(op: &MicroOp) -> Option<OpTemps> {
             K_DOT3 => {
                 push(TempField::A, op.a(), 3)?;
                 push(TempField::B, op.b(), 3)?;
+                if flag {
+                    push(TempField::C, op.c(), 1)?;
+                }
                 write(op.dst(), 1)?;
             }
             K_NORM3 => {
@@ -2027,7 +2103,7 @@ fn compact_tape_temps(tape: &mut MicroTape, op_len: usize) -> Option<u8> {
         let mut access = decode_op_temps(op)?;
         let kind = op.kind() & 0x1f;
         let fused_sample = matches!(kind, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD);
-        if fused_sample && op.kind() & 0x80 != 0 {
+        if (fused_sample || kind == K_SAMPLE2D) && op.kind() & 0x80 != 0 {
             let packed = *tape.uv_ops.get(uv_i)?;
             uv_i += 1;
             for nibble in [packed & 0x0f, packed >> 4] {
