@@ -17,6 +17,7 @@ mod compile;
 mod eval;
 mod ops;
 mod recognize;
+pub(crate) mod separable;
 mod specialized;
 #[cfg(test)]
 mod tests;
