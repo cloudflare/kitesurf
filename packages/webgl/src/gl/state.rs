@@ -90,6 +90,10 @@ pub struct GlContext {
     pub(super) rasterizer: One<Rasterizer>,
     /// Latest draw-state snapshot, filled before each draw so it never lives on the draw stack.
     pub(super) draw_state: DrawState,
+    /// True when a render-state source changed since `draw_state` was last rebuilt.
+    pub(super) draw_state_dirty: bool,
+    /// Bound draw FBO `draw_state` was built for, since `framebuffers.rs` can rebind directly.
+    pub(super) draw_state_fbo: u32,
     pub(super) vs_vm: One<ShaderVm>,
     pub(super) fs_vm: One<ShaderVm>,
     pub(super) vs_outputs: Vec<Lane16>,
@@ -160,6 +164,9 @@ pub struct GlContext {
     /// Test-only clip-cache hit count, proving a static frame reuses vertex output.
     #[cfg(test)]
     pub(super) clip_cache_hits: u64,
+    /// Test-only full draw-state rebuild count, proving clean draws skip the rebuild.
+    #[cfg(test)]
+    pub(super) draw_state_refreshes: u64,
     /// Test-only decoded-index count, proving repeated draws reuse the staged indices.
     #[cfg(test)]
     pub(super) index_decodes: u64,
@@ -307,6 +314,8 @@ impl GlContext {
             context_lost: false,
             rasterizer,
             draw_state: DrawState::default(),
+            draw_state_dirty: true,
+            draw_state_fbo: 0,
             vs_vm: Self::boxed_shader_vm(),
             fs_vm: Self::boxed_shader_vm(),
             vs_outputs: Vec::new(),
@@ -350,6 +359,8 @@ impl GlContext {
             clip_cache: StaticClipCache::default(),
             #[cfg(test)]
             clip_cache_hits: 0,
+            #[cfg(test)]
+            draw_state_refreshes: 0,
             #[cfg(test)]
             index_decodes: 0,
             #[cfg(test)]
@@ -518,6 +529,7 @@ impl GlContext {
         self.logical_height = height;
         self.viewport = [0, 0, width as i32, height as i32];
         self.scissor_box = [0, 0, width as i32, height as i32];
+        self.draw_state_dirty = true;
         Ok(())
     }
 
@@ -530,6 +542,9 @@ impl GlContext {
         } else {
             None
         };
+        if self.display_size != previous {
+            self.draw_state_dirty = true;
+        }
         let (bw, bh) = self.backing_dimensions();
         if (bw, bh) == (self.default_target.width, self.default_target.height) {
             return;
@@ -585,6 +600,7 @@ impl GlContext {
         let resized = self.default_target.byte_size();
         self.adjust_memory(old, resized);
         self.dirty = true;
+        self.draw_state_dirty = true;
         Ok(())
     }
 

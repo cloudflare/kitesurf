@@ -29,7 +29,10 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        self.cap_bits |= bit;
+        if self.cap_bits & bit == 0 {
+            self.cap_bits |= bit;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn disable(&mut self, cap: u32) {
@@ -37,7 +40,10 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        self.cap_bits &= !bit;
+        if self.cap_bits & bit != 0 {
+            self.cap_bits &= !bit;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn is_enabled(&self, cap: u32) -> bool {
@@ -49,7 +55,11 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        self.viewport = [x, y, width, height];
+        let next = [x, y, width, height];
+        if self.viewport != next {
+            self.viewport = next;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn scissor(&mut self, x: i32, y: i32, width: i32, height: i32) {
@@ -57,15 +67,26 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        self.scissor_box = [x, y, width, height];
+        let next = [x, y, width, height];
+        if self.scissor_box != next {
+            self.scissor_box = next;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn color_mask(&mut self, r: bool, g: bool, b: bool, a: bool) {
-        self.color_mask = [r, g, b, a];
+        let next = [r, g, b, a];
+        if self.color_mask != next {
+            self.color_mask = next;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn depth_mask(&mut self, flag: bool) {
-        self.depth_mask = flag;
+        if self.depth_mask != flag {
+            self.depth_mask = flag;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn depth_func(&mut self, func: u32) {
@@ -73,7 +94,10 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
-        self.depth_func = func;
+        if self.depth_func != func {
+            self.depth_func = func;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn depth_range(&mut self, near: f32, far: f32) {
@@ -81,7 +105,11 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        self.depth_range = [near.clamp(0.0, 1.0), far.clamp(0.0, 1.0)];
+        let next = [near.clamp(0.0, 1.0), far.clamp(0.0, 1.0)];
+        if self.depth_range != next {
+            self.depth_range = next;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn clear_color(&mut self, r: f32, g: f32, b: f32, a: f32) {
@@ -385,10 +413,18 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        self.blend_state.src_rgb = src;
-        self.blend_state.dst_rgb = dst;
-        self.blend_state.src_alpha = src;
-        self.blend_state.dst_alpha = dst;
+        let blend = &mut self.blend_state;
+        if blend.src_rgb != src
+            || blend.dst_rgb != dst
+            || blend.src_alpha != src
+            || blend.dst_alpha != dst
+        {
+            blend.src_rgb = src;
+            blend.dst_rgb = dst;
+            blend.src_alpha = src;
+            blend.dst_alpha = dst;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn blend_func_separate(
@@ -411,10 +447,18 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        self.blend_state.src_rgb = srgb;
-        self.blend_state.dst_rgb = drgb;
-        self.blend_state.src_alpha = sa;
-        self.blend_state.dst_alpha = da;
+        let blend = &mut self.blend_state;
+        if blend.src_rgb != srgb
+            || blend.dst_rgb != drgb
+            || blend.src_alpha != sa
+            || blend.dst_alpha != da
+        {
+            blend.src_rgb = srgb;
+            blend.dst_rgb = drgb;
+            blend.src_alpha = sa;
+            blend.dst_alpha = da;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn blend_equation(&mut self, mode: u32) {
@@ -422,8 +466,12 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        self.blend_state.eq_rgb = equation;
-        self.blend_state.eq_alpha = equation;
+        let blend = &mut self.blend_state;
+        if blend.eq_rgb != equation || blend.eq_alpha != equation {
+            blend.eq_rgb = equation;
+            blend.eq_alpha = equation;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn blend_equation_separate(&mut self, rgb: u32, alpha: u32) {
@@ -434,17 +482,25 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        self.blend_state.eq_rgb = rgb_eq;
-        self.blend_state.eq_alpha = alpha_eq;
+        let blend = &mut self.blend_state;
+        if blend.eq_rgb != rgb_eq || blend.eq_alpha != alpha_eq {
+            blend.eq_rgb = rgb_eq;
+            blend.eq_alpha = alpha_eq;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn blend_color(&mut self, r: f32, g: f32, b: f32, a: f32) {
-        self.blend_state.constant_color = [
+        let next = [
             r.clamp(0.0, 1.0),
             g.clamp(0.0, 1.0),
             b.clamp(0.0, 1.0),
             a.clamp(0.0, 1.0),
         ];
+        if self.blend_state.constant_color != next {
+            self.blend_state.constant_color = next;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub(super) fn face_pair(&self, face: u32) -> Option<([bool; 2], bool)> {
@@ -463,10 +519,14 @@ impl GlContext {
         }
         let compare =
             crate::target::CompareFunc::from_gl(func).unwrap_or(crate::target::CompareFunc::Always);
+        let before = self.stencil_state;
         for face in [&mut self.stencil_state.front, &mut self.stencil_state.back] {
             face.func = compare;
             face.ref_val = (ref_val & 0xFF) as u8;
             face.read_mask = (mask & 0xFF) as u8;
+        }
+        if self.stencil_state != before {
+            self.draw_state_dirty = true;
         }
     }
 
@@ -481,6 +541,7 @@ impl GlContext {
         };
         let compare =
             crate::target::CompareFunc::from_gl(func).unwrap_or(crate::target::CompareFunc::Always);
+        let before = self.stencil_state;
         if faces[0] {
             self.stencil_state.front.func = compare;
             self.stencil_state.front.ref_val = (ref_val & 0xFF) as u8;
@@ -490,6 +551,9 @@ impl GlContext {
             self.stencil_state.back.func = compare;
             self.stencil_state.back.ref_val = (ref_val & 0xFF) as u8;
             self.stencil_state.back.read_mask = (mask & 0xFF) as u8;
+        }
+        if self.stencil_state != before {
+            self.draw_state_dirty = true;
         }
     }
 
@@ -502,10 +566,14 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        let before = self.stencil_state;
         for face in [&mut self.stencil_state.front, &mut self.stencil_state.back] {
             face.fail = fail_op;
             face.zfail = zfail_op;
             face.zpass = zpass_op;
+        }
+        if self.stencil_state != before {
+            self.draw_state_dirty = true;
         }
     }
 
@@ -522,6 +590,7 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        let before = self.stencil_state;
         if faces[0] {
             self.stencil_state.front.fail = fail_op;
             self.stencil_state.front.zfail = zfail_op;
@@ -532,11 +601,18 @@ impl GlContext {
             self.stencil_state.back.zfail = zfail_op;
             self.stencil_state.back.zpass = zpass_op;
         }
+        if self.stencil_state != before {
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn stencil_mask(&mut self, mask: u32) {
+        let before = self.stencil_state;
         self.stencil_state.front.write_mask = (mask & 0xFF) as u8;
         self.stencil_state.back.write_mask = (mask & 0xFF) as u8;
+        if self.stencil_state != before {
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn stencil_mask_separate(&mut self, face: u32, mask: u32) {
@@ -544,11 +620,15 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        let before = self.stencil_state;
         if faces[0] {
             self.stencil_state.front.write_mask = (mask & 0xFF) as u8;
         }
         if faces[1] {
             self.stencil_state.back.write_mask = (mask & 0xFF) as u8;
+        }
+        if self.stencil_state != before {
+            self.draw_state_dirty = true;
         }
     }
 
@@ -560,7 +640,10 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
-        self.cull_mode = mode;
+        if self.cull_mode != mode {
+            self.cull_mode = mode;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn front_face(&mut self, mode: u32) {
@@ -568,12 +651,18 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
-        self.front_face = mode;
+        if self.front_face != mode {
+            self.front_face = mode;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn polygon_offset(&mut self, factor: f32, units: f32) {
-        self.polygon_offset_factor = factor;
-        self.polygon_offset_units = units;
+        if self.polygon_offset_factor != factor || self.polygon_offset_units != units {
+            self.polygon_offset_factor = factor;
+            self.polygon_offset_units = units;
+            self.draw_state_dirty = true;
+        }
     }
 
     pub fn line_width(&mut self, width: f32) {
@@ -581,7 +670,10 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        self.line_width = width;
+        if self.line_width != width {
+            self.line_width = width;
+            self.draw_state_dirty = true;
+        }
     }
 
     #[cfg(test)]
@@ -652,8 +744,22 @@ impl GlContext {
     }
 
     /// Refreshes the context's draw-state scratch so a draw never keeps `DrawState` on stack.
+    /// A clean draw reuses the scratch; FBO buffers are re-checked because `framebuffers.rs`
+    /// can rebind or remap them without touching `draw_state_dirty`.
     #[inline(never)]
     pub(super) fn refresh_draw_state(&mut self) {
+        if !self.draw_state_dirty && self.bound_draw_fbo == self.draw_state_fbo {
+            if self.bound_draw_fbo == 0 {
+                return;
+            }
+            let current = self
+                .framebuffers
+                .get(&self.bound_draw_fbo)
+                .map(|fbo| fbo.draw_buffers);
+            if current == Some(self.draw_state.draw_buffers) {
+                return;
+            }
+        }
         let caps = self.cap_bits;
         let fbo_buffers = if self.bound_draw_fbo == 0 {
             None
@@ -734,5 +840,231 @@ impl GlContext {
             }
         }
         state.force_opaque_alpha = force_opaque_alpha;
+        self.draw_state_dirty = false;
+        self.draw_state_fbo = self.bound_draw_fbo;
+        #[cfg(test)]
+        {
+            self.draw_state_refreshes += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::prelude::*;
+
+    fn context(alpha: bool) -> GlContext {
+        GlContext::new(ContextConfig {
+            width: 8,
+            height: 8,
+            api: GlApi::WebGl2,
+            depth: true,
+            stencil: true,
+            alpha,
+            premultiplied_alpha: false,
+            preserve_drawing_buffer: false,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+        })
+        .expect("context")
+    }
+
+    fn assert_matches_snapshot(ctx: &GlContext) {
+        let expected = ctx.draw_state_snapshot();
+        let actual = &ctx.draw_state;
+        assert_eq!(actual.viewport, expected.viewport);
+        assert_eq!(actual.scissor, expected.scissor);
+        assert_eq!(actual.cull_mode, expected.cull_mode);
+        assert_eq!(actual.front_face, expected.front_face);
+        assert_eq!(actual.depth, expected.depth);
+        assert_eq!(actual.stencil, expected.stencil);
+        assert_eq!(actual.blend, expected.blend);
+        assert_eq!(actual.color_mask, expected.color_mask);
+        assert_eq!(
+            actual.polygon_offset_enabled,
+            expected.polygon_offset_enabled
+        );
+        assert_eq!(actual.polygon_offset_factor, expected.polygon_offset_factor);
+        assert_eq!(actual.polygon_offset_units, expected.polygon_offset_units);
+        assert_eq!(actual.line_width, expected.line_width);
+        assert_eq!(actual.draw_buffers, expected.draw_buffers);
+        assert_eq!(actual.force_opaque_alpha, expected.force_opaque_alpha);
+    }
+
+    fn refresh_checked(ctx: &mut GlContext) {
+        ctx.refresh_draw_state();
+        assert_matches_snapshot(ctx);
+    }
+
+    #[test]
+    fn refresh_draw_state_skips_clean_draws_and_tracks_every_change() {
+        let mut ctx = context(false);
+        refresh_checked(&mut ctx);
+        assert_eq!(ctx.draw_state_refreshes, 1);
+        refresh_checked(&mut ctx);
+        assert_eq!(
+            ctx.draw_state_refreshes, 1,
+            "an unchanged draw reuses draw_state"
+        );
+
+        // Every state mutator marks the scratch dirty once and ignores redundant repeats.
+        let expect_change = |ctx: &mut GlContext, label: &str| {
+            let before = ctx.draw_state_refreshes;
+            refresh_checked(ctx);
+            assert_eq!(
+                ctx.draw_state_refreshes,
+                before + 1,
+                "changed state must rebuild: {label}"
+            );
+            refresh_checked(ctx);
+            assert_eq!(
+                ctx.draw_state_refreshes,
+                before + 1,
+                "clean repeat must reuse: {label}"
+            );
+        };
+        ctx.enable(constants::DEPTH_TEST);
+        expect_change(&mut ctx, "enable depth");
+        ctx.enable(constants::DEPTH_TEST);
+        refresh_checked(&mut ctx);
+        assert_eq!(ctx.draw_state_refreshes, 2);
+        ctx.enable(constants::BLEND);
+        expect_change(&mut ctx, "enable blend");
+        ctx.enable(constants::SCISSOR_TEST);
+        expect_change(&mut ctx, "enable scissor");
+        ctx.enable(constants::CULL_FACE);
+        expect_change(&mut ctx, "enable cull");
+        ctx.enable(constants::POLYGON_OFFSET_FILL);
+        expect_change(&mut ctx, "enable polygon offset");
+        ctx.disable(constants::BLEND);
+        expect_change(&mut ctx, "disable blend");
+        ctx.disable(constants::BLEND);
+        ctx.disable(constants::BLEND);
+        refresh_checked(&mut ctx);
+        assert_eq!(ctx.draw_state_refreshes, 7);
+
+        ctx.viewport(1, 2, 4, 4);
+        expect_change(&mut ctx, "viewport");
+        ctx.viewport(1, 2, 4, 4);
+        ctx.scissor(0, 1, 2, 3);
+        expect_change(&mut ctx, "scissor");
+        ctx.scissor(0, 1, 2, 3);
+        ctx.color_mask(false, true, false, true);
+        expect_change(&mut ctx, "color mask");
+        ctx.color_mask(false, true, false, true);
+        ctx.depth_mask(false);
+        expect_change(&mut ctx, "depth mask");
+        ctx.depth_mask(false);
+        ctx.depth_func(constants::GREATER);
+        expect_change(&mut ctx, "depth func");
+        ctx.depth_func(constants::GREATER);
+        ctx.depth_range(0.25, 0.75);
+        expect_change(&mut ctx, "depth range");
+        ctx.depth_range(0.25, 0.75);
+
+        // Rejected values keep their error and leave the cached scratch untouched.
+        let before = ctx.draw_state_refreshes;
+        ctx.viewport(0, 0, -1, 4);
+        assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+        ctx.depth_range(0.8, 0.2);
+        assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+        ctx.depth_func(0xDEAD);
+        assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+        refresh_checked(&mut ctx);
+        assert_eq!(ctx.draw_state_refreshes, before);
+
+        ctx.blend_func(constants::SRC_ALPHA, constants::ONE_MINUS_SRC_ALPHA);
+        expect_change(&mut ctx, "blend func");
+        ctx.blend_func(constants::SRC_ALPHA, constants::ONE_MINUS_SRC_ALPHA);
+        ctx.blend_func_separate(
+            constants::ONE,
+            constants::ONE,
+            constants::SRC_ALPHA,
+            constants::ZERO,
+        );
+        expect_change(&mut ctx, "blend func separate");
+        ctx.blend_func_separate(
+            constants::ONE,
+            constants::ONE,
+            constants::SRC_ALPHA,
+            constants::ZERO,
+        );
+        ctx.blend_equation(constants::FUNC_SUBTRACT);
+        expect_change(&mut ctx, "blend equation");
+        ctx.blend_equation(constants::FUNC_SUBTRACT);
+        ctx.blend_equation_separate(constants::FUNC_SUBTRACT, constants::FUNC_ADD);
+        expect_change(&mut ctx, "blend equation separate");
+        ctx.blend_equation_separate(constants::FUNC_SUBTRACT, constants::FUNC_ADD);
+        ctx.blend_color(0.5, 0.25, 0.75, 1.0);
+        expect_change(&mut ctx, "blend color");
+
+        ctx.stencil_func(constants::LESS, 1, 0xFF);
+        expect_change(&mut ctx, "stencil func");
+        ctx.stencil_func(constants::LESS, 1, 0xFF);
+        ctx.stencil_func_separate(constants::BACK, constants::EQUAL, 2, 0x0F);
+        expect_change(&mut ctx, "stencil func separate");
+        ctx.stencil_func_separate(constants::BACK, constants::EQUAL, 2, 0x0F);
+        ctx.stencil_op(constants::KEEP, constants::INCR, constants::DECR);
+        expect_change(&mut ctx, "stencil op");
+        ctx.stencil_op(constants::KEEP, constants::INCR, constants::DECR);
+        ctx.stencil_op_separate(
+            constants::FRONT,
+            constants::REPLACE,
+            constants::ZERO,
+            constants::INVERT,
+        );
+        expect_change(&mut ctx, "stencil op separate");
+        ctx.stencil_op_separate(
+            constants::FRONT,
+            constants::REPLACE,
+            constants::ZERO,
+            constants::INVERT,
+        );
+        ctx.stencil_mask(0x0F);
+        expect_change(&mut ctx, "stencil mask");
+        ctx.stencil_mask(0x0F);
+        ctx.stencil_mask_separate(constants::BACK, 0xF0);
+        expect_change(&mut ctx, "stencil mask separate");
+        ctx.stencil_mask_separate(constants::BACK, 0xF0);
+
+        ctx.cull_face(constants::FRONT);
+        expect_change(&mut ctx, "cull face");
+        ctx.cull_face(constants::FRONT);
+        ctx.front_face(constants::CW);
+        expect_change(&mut ctx, "front face");
+        ctx.front_face(constants::CW);
+        ctx.polygon_offset(1.0, 2.0);
+        expect_change(&mut ctx, "polygon offset");
+        ctx.polygon_offset(1.0, 2.0);
+        ctx.line_width(2.0);
+        expect_change(&mut ctx, "line width");
+        ctx.line_width(2.0);
+
+        // FBO switches and remapped draw buffers are detected without a dirty hook.
+        let fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        expect_change(&mut ctx, "bind fbo");
+        assert!(!ctx.draw_state.force_opaque_alpha);
+        let before = ctx.draw_state_refreshes;
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        refresh_checked(&mut ctx);
+        assert_eq!(ctx.draw_state_refreshes, before);
+        ctx.draw_buffers(&[constants::COLOR_ATTACHMENT1]);
+        expect_change(&mut ctx, "draw buffers");
+        assert_eq!(ctx.draw_state.draw_buffers[0], Some(1));
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        expect_change(&mut ctx, "unbind fbo");
+        assert!(ctx.draw_state.force_opaque_alpha);
+        assert_eq!(ctx.draw_state.draw_buffers, [Some(0), None, None, None]);
+
+        // Resize resets the viewport and scissor boxes; a display cap rescales them.
+        ctx.resize(4, 4).expect("resize");
+        expect_change(&mut ctx, "resize");
+        assert_eq!(ctx.draw_state.viewport.w, 4);
+        ctx.set_quality(GlQuality::balanced());
+        ctx.resize(8, 8).expect("resize");
+        refresh_checked(&mut ctx);
+        ctx.set_display_size(4, 4);
+        expect_change(&mut ctx, "display cap");
+        assert_eq!(ctx.draw_state.viewport.w, 4);
     }
 }

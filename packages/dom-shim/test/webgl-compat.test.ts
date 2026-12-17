@@ -92,6 +92,11 @@ const bridge = vi.hoisted(() => ({
   presentRc: 0,
   endFrames: 0,
   attachment: { name: 0, type: 0 },
+  onExec: undefined as ((bytes: Uint8Array) => void) | undefined,
+  error: 0,
+  getProgramParameter: undefined as
+    | ((nodeId: number, program: number, pname: number) => number)
+    | undefined,
 }));
 
 vi.mock("../src/state.js", async (importOriginal) => {
@@ -106,6 +111,7 @@ vi.mock("../src/state.js", async (importOriginal) => {
         },
         webglExec: (_nodeId: number, bytes: Uint8Array) => {
           bridge.execs.push(bytes.slice());
+          bridge.onExec?.(bytes);
           return bridge.execRc;
         },
         webglPresent: () => {
@@ -148,7 +154,11 @@ vi.mock("../src/state.js", async (importOriginal) => {
         get webglGetUniform() {
           return bridge.getUniform;
         },
-        webglGetError: () => 0,
+        webglGetError: () => {
+          const code = bridge.error;
+          bridge.error = 0;
+          return code;
+        },
         webglReadPixels: () => bridge.readPixels.slice(),
         webglGetBufferSubData: (
           _nodeId: number,
@@ -212,7 +222,9 @@ vi.mock("../src/state.js", async (importOriginal) => {
         },
         webglGetUniformLocation: () => 0,
         webglGetShaderParameter: () => 0,
-        webglGetProgramParameter: () => 0,
+        get webglGetProgramParameter() {
+          return bridge.getProgramParameter ?? (() => 0);
+        },
         webglBindFastPath: (
           gl: unknown,
           nodeId: number,
@@ -404,6 +416,9 @@ beforeEach(() => {
   bridge.presentRc = 0;
   bridge.endFrames = 0;
   bridge.attachment = { name: 0, type: 0 };
+  bridge.onExec = undefined;
+  bridge.error = 0;
+  bridge.getProgramParameter = undefined;
   boaStores.length = 0;
   boaTraps = 0;
   copyCalls = 0;
@@ -1290,7 +1305,7 @@ it("flushes finish() and the read hook without ending the frame", () => {
   expect(bridge.presents).toBe(1);
   expect(bridge.endFrames).toBe(1);
 
-  ctx.enable(blend);
+  ctx.disable(blend);
   bridge.execs.length = 0;
   ctx.__ksFlushForRead();
   expect(bridge.execs).toHaveLength(1);
@@ -1701,4 +1716,252 @@ it("unwraps a Boa buffer part before constructing a Blob", async () => {
   const buffer = new Uint8Array(await file.arrayBuffer());
 
   expect([...buffer]).toEqual([1, 2, 3, 4]);
+});
+
+it("skips redundant GL state commands and still encodes distinct changes", () => {
+  const ctx = context();
+  const blend = constant(ctx, "BLEND");
+  const depthTest = constant(ctx, "DEPTH_TEST");
+  const cullFaceCap = constant(ctx, "CULL_FACE");
+  const front = constant(ctx, "FRONT");
+  const back = constant(ctx, "BACK");
+  const cw = constant(ctx, "CW");
+  const ccw = constant(ctx, "CCW");
+  const never = constant(ctx, "NEVER");
+  const less = constant(ctx, "LESS");
+  const srcAlpha = constant(ctx, "SRC_ALPHA");
+  const oneMinusSrcAlpha = constant(ctx, "ONE_MINUS_SRC_ALPHA");
+  const one = constant(ctx, "ONE");
+  const zero = constant(ctx, "ZERO");
+  const funcAdd = constant(ctx, "FUNC_ADD");
+  const funcSubtract = constant(ctx, "FUNC_SUBTRACT");
+  const texture2d = constant(ctx, "TEXTURE_2D");
+  const texture0 = constant(ctx, "TEXTURE0");
+  const arrayBuffer = constant(ctx, "ARRAY_BUFFER");
+  const unpackFlipY = constant(ctx, "UNPACK_FLIP_Y_WEBGL");
+
+  const vao = ctx.createVertexArray();
+  const buffer = ctx.createBuffer();
+  const texture = ctx.createTexture();
+  if (!vao || !buffer || !texture) throw new Error("object creation failed");
+
+  const apply = (): void => {
+    ctx.enable(depthTest);
+    ctx.enable(blend);
+    ctx.depthMask(false);
+    ctx.depthFunc(never);
+    ctx.cullFace(front);
+    ctx.frontFace(cw);
+    ctx.colorMask(false, true, false, true);
+    ctx.blendFunc(srcAlpha, oneMinusSrcAlpha);
+    ctx.blendEquation(funcSubtract);
+    ctx.viewport(1, 2, 3, 4);
+    ctx.scissor(1, 2, 3, 4);
+    ctx.activeTexture(texture0 + 1);
+    ctx.bindTexture(texture2d, texture);
+    ctx.pixelStorei(unpackFlipY, 1);
+    ctx.bindBuffer(arrayBuffer, buffer);
+    ctx.bindVertexArray(vao);
+  };
+
+  bridge.execs.length = 0;
+  apply();
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0].length).toBeGreaterThan(0);
+
+  bridge.execs.length = 0;
+  apply();
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(0);
+
+  // Distinct values on every tracked setter still reach Rust.
+  bridge.execs.length = 0;
+  ctx.disable(depthTest);
+  ctx.enable(cullFaceCap);
+  ctx.depthMask(true);
+  ctx.depthFunc(less);
+  ctx.cullFace(back);
+  ctx.frontFace(ccw);
+  ctx.colorMask(true, true, true, true);
+  ctx.blendFunc(one, zero);
+  ctx.blendFuncSeparate(one, one, one, zero);
+  ctx.blendEquation(funcAdd);
+  ctx.blendEquationSeparate(funcSubtract, funcAdd);
+  ctx.viewport(2, 2, 3, 4);
+  ctx.scissor(2, 2, 3, 4);
+  ctx.activeTexture(texture0 + 2);
+  ctx.bindTexture(texture2d, texture);
+  ctx.pixelStorei(unpackFlipY, 0);
+  ctx.bindBuffer(arrayBuffer, null);
+  ctx.bindVertexArray(null);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.DISABLE);
+
+  // Texture bindings are tracked per active unit, so unit 1 still holds its binding.
+  bridge.execs.length = 0;
+  ctx.activeTexture(texture0 + 1);
+  ctx.bindTexture(texture2d, texture);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.ACTIVE_TEXTURE);
+  expect(bridge.execs[0].length).toBe(5);
+});
+
+it("keeps invalid GL enums and negative sizes reaching Rust for getError", () => {
+  const ctx = context();
+  const blend = constant(ctx, "BLEND");
+  const invalidEnum = constant(ctx, "INVALID_ENUM");
+  const invalidValue = constant(ctx, "INVALID_VALUE");
+  const noError = constant(ctx, "NO_ERROR");
+  const front = constant(ctx, "FRONT");
+  const back = constant(ctx, "BACK");
+  const frontAndBack = constant(ctx, "FRONT_AND_BACK");
+  const cw = constant(ctx, "CW");
+  const ccw = constant(ctx, "CCW");
+  const validCaps = new Set([
+    constant(ctx, "DEPTH_TEST"),
+    constant(ctx, "STENCIL_TEST"),
+    blend,
+    constant(ctx, "CULL_FACE"),
+    constant(ctx, "SCISSOR_TEST"),
+    constant(ctx, "POLYGON_OFFSET_FILL"),
+    constant(ctx, "DITHER"),
+    constant(ctx, "SAMPLE_ALPHA_TO_COVERAGE"),
+    constant(ctx, "SAMPLE_COVERAGE"),
+    constant(ctx, "RASTERIZER_DISCARD"),
+  ]);
+
+  bridge.onExec = (bytes) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const op = bytes[0];
+    if (op === WEBGL_CMD_OP.ENABLE || op === WEBGL_CMD_OP.DISABLE) {
+      if (!validCaps.has(view.getUint32(1, true))) bridge.error = invalidEnum;
+    } else if (op === WEBGL_CMD_OP.VIEWPORT || op === WEBGL_CMD_OP.SCISSOR) {
+      if (view.getInt32(9, true) < 0 || view.getInt32(13, true) < 0) {
+        bridge.error = invalidValue;
+      }
+    } else if (op === WEBGL_CMD_OP.DEPTH_FUNC) {
+      const value = view.getUint32(1, true);
+      if (value < 0x0200 || value > 0x0207) bridge.error = invalidEnum;
+    } else if (op === WEBGL_CMD_OP.CULL_FACE) {
+      const value = view.getUint32(1, true);
+      if (value !== front && value !== back && value !== frontAndBack) bridge.error = invalidEnum;
+    } else if (op === WEBGL_CMD_OP.FRONT_FACE) {
+      const value = view.getUint32(1, true);
+      if (value !== cw && value !== ccw) bridge.error = invalidEnum;
+    }
+  };
+
+  ctx.enable(0xdead);
+  expect(ctx.getError()).toBe(invalidEnum);
+  expect(ctx.getError()).toBe(noError);
+
+  ctx.enable(blend);
+  expect(ctx.getError()).toBe(noError);
+  bridge.execs.length = 0;
+  ctx.enable(blend);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(0);
+
+  ctx.viewport(0, 0, -1, 4);
+  expect(ctx.getError()).toBe(invalidValue);
+  ctx.viewport(0, 0, -1, 4);
+  expect(ctx.getError()).toBe(invalidValue);
+
+  ctx.depthFunc(0xdead);
+  expect(ctx.getError()).toBe(invalidEnum);
+  ctx.depthFunc(0xdead);
+  expect(ctx.getError()).toBe(invalidEnum);
+
+  ctx.cullFace(0xdead);
+  expect(ctx.getError()).toBe(invalidEnum);
+  ctx.frontFace(0xdead);
+  expect(ctx.getError()).toBe(invalidEnum);
+});
+
+it("invalidates state shadows on delete, context loss, and the Boa flush hook", () => {
+  const ctx = context();
+  const texture2d = constant(ctx, "TEXTURE_2D");
+  const blend = constant(ctx, "BLEND");
+  const linkStatus = constant(ctx, "LINK_STATUS");
+  const texture = ctx.createTexture();
+  const program = ctx.createProgram();
+  if (!texture || !program) throw new Error("object creation failed");
+  const [, programId] = bridge.createIds;
+  let linked = true;
+  bridge.getProgramParameter = (_nodeId, programName, pname) =>
+    pname === linkStatus && programName === programId && linked ? 1 : 0;
+
+  ctx.linkProgram(program);
+  bridge.execs.length = 0;
+  ctx.useProgram(program);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.USE_PROGRAM);
+  bridge.execs.length = 0;
+  ctx.useProgram(program);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(0);
+
+  // A failed relink invalidates the cached current program.
+  linked = false;
+  ctx.linkProgram(program);
+  bridge.execs.length = 0;
+  ctx.useProgram(program);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(1);
+  linked = true;
+  ctx.linkProgram(program);
+  bridge.execs.length = 0;
+  ctx.useProgram(program);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(1);
+  bridge.execs.length = 0;
+  ctx.deleteProgram(program);
+  ctx.useProgram(program);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(1);
+
+  ctx.bindTexture(texture2d, texture);
+  ctx.flush();
+  bridge.execs.length = 0;
+  ctx.bindTexture(texture2d, texture);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(0);
+  ctx.deleteTexture(texture);
+  bridge.execs.length = 0;
+  ctx.bindTexture(texture2d, texture);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(1);
+
+  ctx.enable(blend);
+  ctx.flush();
+  bridge.execs.length = 0;
+  ctx.enable(blend);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(0);
+  ctx.forceContextLoss();
+  ctx.restoreContext();
+  bridge.execs.length = 0;
+  ctx.enable(blend);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(1);
+
+  const binding = bridge.binding;
+  if (!binding) throw new Error("webglBindFastPath was not called");
+  bridge.execs.length = 0;
+  ctx.enable(blend);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(0);
+  binding.flush();
+  bridge.execs.length = 0;
+  ctx.enable(blend);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(1);
+  bridge.execs.length = 0;
+  ctx.enable(blend);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(0);
 });

@@ -317,6 +317,120 @@ const FRAMEBUFFER_ATTACHMENT_OBJECT_NAME = 0x8cd1;
 
 const toInt = (value: unknown): number => Number(value) | 0;
 
+// Rust `MAX_SAMPLERS`: valid ACTIVE_TEXTURE units are TEXTURE0..TEXTURE0 + MAX_SAMPLERS.
+const MAX_SAMPLERS = 16;
+
+// Shadow-state sentinel: NaN never equals a valid argument, so an invalidated shadow re-emits.
+const SHADOW_UNKNOWN = Number.NaN;
+
+// The bit Rust `cap_bit` toggles for each accepted capability, or 0 for an invalid enum.
+function capBit(cap: number): number {
+  switch (cap) {
+    case C1.DEPTH_TEST:
+      return 1 << 0;
+    case C1.STENCIL_TEST:
+      return 1 << 1;
+    case C1.BLEND:
+      return 1 << 2;
+    case C1.CULL_FACE:
+      return 1 << 3;
+    case C1.SCISSOR_TEST:
+      return 1 << 4;
+    case C1.POLYGON_OFFSET_FILL:
+      return 1 << 5;
+    case C1.DITHER:
+      return 1 << 6;
+    case C1.SAMPLE_ALPHA_TO_COVERAGE:
+      return 1 << 7;
+    case C1.SAMPLE_COVERAGE:
+      return 1 << 8;
+    case C2.RASTERIZER_DISCARD:
+      return 1 << 9;
+    default:
+      return 0;
+  }
+}
+
+// The texture slot a bind target selects, or -1 for an invalid enum.
+function textureSlot(target: number): number {
+  switch (target) {
+    case C1.TEXTURE_2D:
+      return 0;
+    case C1.TEXTURE_CUBE_MAP:
+      return 1;
+    case C2.TEXTURE_2D_ARRAY:
+      return 2;
+    case C2.TEXTURE_3D:
+      return 3;
+    default:
+      return -1;
+  }
+}
+
+// Whether Rust `is_buffer_target` accepts this bind target.
+function isBufferTarget(target: number): boolean {
+  switch (target) {
+    case C1.ARRAY_BUFFER:
+    case C1.ELEMENT_ARRAY_BUFFER:
+    case C2.UNIFORM_BUFFER:
+    case C2.COPY_READ_BUFFER:
+    case C2.COPY_WRITE_BUFFER:
+    case C2.PIXEL_PACK_BUFFER:
+    case C2.PIXEL_UNPACK_BUFFER:
+    case C2.TRANSFORM_FEEDBACK_BUFFER:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Whether Rust `BlendFactor::from_gl` accepts this factor.
+function isBlendFactor(value: number): boolean {
+  return (
+    value <= C1.ONE ||
+    (value >= C1.SRC_COLOR && value <= C1.SRC_ALPHA_SATURATE) ||
+    (value >= C1.CONSTANT_COLOR && value <= C1.ONE_MINUS_CONSTANT_ALPHA)
+  );
+}
+
+// Whether Rust `BlendEquation::from_gl` accepts this equation.
+function isBlendEquation(value: number): boolean {
+  switch (value) {
+    case C1.FUNC_ADD:
+    case C1.FUNC_SUBTRACT:
+    case C1.FUNC_REVERSE_SUBTRACT:
+    case C2.MIN:
+    case C2.MAX:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Whether Rust `pixel_storei` accepts this name and value.
+function validPixelStore(pname: number, param: number): boolean {
+  switch (pname) {
+    case C1.UNPACK_ALIGNMENT:
+    case C1.PACK_ALIGNMENT:
+      return param === 1 || param === 2 || param === 4 || param === 8;
+    case C2.UNPACK_ROW_LENGTH:
+    case C2.UNPACK_SKIP_PIXELS:
+    case C2.UNPACK_SKIP_ROWS:
+    case C2.UNPACK_IMAGE_HEIGHT:
+    case C2.UNPACK_SKIP_IMAGES:
+    case C2.PACK_ROW_LENGTH:
+    case C2.PACK_SKIP_PIXELS:
+    case C2.PACK_SKIP_ROWS:
+      return param >= 0;
+    case C1.UNPACK_FLIP_Y_WEBGL:
+    case C1.UNPACK_PREMULTIPLY_ALPHA_WEBGL:
+    case C1.UNPACK_COLORSPACE_CONVERSION_WEBGL:
+      return true;
+    default:
+      return false;
+  }
+}
+
 function defineTag(ctor: { prototype: object }, name: string): void {
   try {
     Object.defineProperty(ctor.prototype, Symbol.toStringTag, {
@@ -1099,6 +1213,36 @@ class WebGlContextBase {
   #clearColorValue = [0, 0, 0, 0];
   #blendColorValue = [0, 0, 0, 0];
   #depthRangeValue = [0, 1];
+  // Shadow GL state for skipping redundant commands. Rust holds the authoritative copy; the
+  // Boa fast-path flush and context loss invalidate these so a stale shadow can never skip.
+  #capsKnown: number = 0;
+  #capsEnabled: number = 0;
+  #viewportX = SHADOW_UNKNOWN;
+  #viewportY = SHADOW_UNKNOWN;
+  #viewportW = SHADOW_UNKNOWN;
+  #viewportH = SHADOW_UNKNOWN;
+  #scissorX = SHADOW_UNKNOWN;
+  #scissorY = SHADOW_UNKNOWN;
+  #scissorW = SHADOW_UNKNOWN;
+  #scissorH = SHADOW_UNKNOWN;
+  #colorMask: number = 0xf;
+  #depthMask: boolean | null = true;
+  #depthFunc: number = C1.LESS;
+  #cullFace: number = C1.BACK;
+  #frontFace: number = C1.CCW;
+  #blendSrcRgb: number = C1.ONE;
+  #blendDstRgb: number = C1.ZERO;
+  #blendSrcAlpha: number = C1.ONE;
+  #blendDstAlpha: number = C1.ZERO;
+  #blendEqRgb: number = C1.FUNC_ADD;
+  #blendEqAlpha: number = C1.FUNC_ADD;
+  #activeTexture: number = C1.TEXTURE0;
+  #program: number = 0;
+  #vaoId: number = 0;
+  #boundTextures = new Map<number, number>();
+  #boundBuffers = new Map<number, number>();
+  #pixelStore = new Map<number, number>();
+  #linkedPrograms = new WeakSet<object>();
   #shaderSources = new WeakMap<object, string>();
   #shaderTypes = new WeakMap<object, number>();
   #attached = new WeakMap<object, Set<object>>();
@@ -1133,12 +1277,13 @@ class WebGlContextBase {
     };
     // The Boa fast path runs whitelisted calls against the wasm context directly. Flush first
     // so V8's queued bytes keep their order, and resize there too because the fast path never
-    // reads canvas.width itself.
+    // reads canvas.width itself. Fast-path calls bypass V8's shadow state, so drop it here.
     try {
       bridge().webglBindFastPath?.(
         this,
         this.#id,
         () => {
+          this.#invalidateStateShadows();
           this.#ensureSize();
           this.#flush();
         },
@@ -1178,9 +1323,50 @@ class WebGlContextBase {
     this.#width = width;
     this.#height = height;
     if (this.#lost) return;
+    this.#invalidateSizedShadows();
     try {
       bridge().webglResize(this.#id, width, height);
     } catch {}
+  }
+
+  // Rust `resize` resets the viewport and scissor boxes to the new drawing-buffer size.
+  #invalidateSizedShadows(): void {
+    this.#viewportX = SHADOW_UNKNOWN;
+    this.#viewportY = SHADOW_UNKNOWN;
+    this.#viewportW = SHADOW_UNKNOWN;
+    this.#viewportH = SHADOW_UNKNOWN;
+    this.#scissorX = SHADOW_UNKNOWN;
+    this.#scissorY = SHADOW_UNKNOWN;
+    this.#scissorW = SHADOW_UNKNOWN;
+    this.#scissorH = SHADOW_UNKNOWN;
+  }
+
+  // Drops every cached state shadow so the next call of each kind re-emits to Rust.
+  #invalidateStateShadows(): void {
+    this.#capsKnown = 0;
+    this.#invalidateSizedShadows();
+    this.#colorMask = -1;
+    this.#depthMask = null;
+    this.#depthFunc = SHADOW_UNKNOWN;
+    this.#cullFace = SHADOW_UNKNOWN;
+    this.#frontFace = SHADOW_UNKNOWN;
+    this.#blendSrcRgb = SHADOW_UNKNOWN;
+    this.#blendDstRgb = SHADOW_UNKNOWN;
+    this.#blendSrcAlpha = SHADOW_UNKNOWN;
+    this.#blendDstAlpha = SHADOW_UNKNOWN;
+    this.#blendEqRgb = SHADOW_UNKNOWN;
+    this.#blendEqAlpha = SHADOW_UNKNOWN;
+    this.#activeTexture = SHADOW_UNKNOWN;
+    this.#program = SHADOW_UNKNOWN;
+    this.#vaoId = SHADOW_UNKNOWN;
+    this.#boundTextures.clear();
+    this.#boundBuffers.clear();
+    this.#pixelStore.clear();
+  }
+
+  #activeUnit(): number {
+    const unit = this.#activeTexture - C1.TEXTURE0;
+    return unit >= 0 && unit < MAX_SAMPLERS ? unit : -1;
   }
 
   #flush(): void {
@@ -1832,6 +2018,7 @@ class WebGlContextBase {
     this.#lost = true;
     this.#lostErrorPending = true;
     this.#cmd.reset();
+    this.#invalidateStateShadows();
     this.#dispatch("webglcontextlost", true);
   }
 
@@ -1840,6 +2027,7 @@ class WebGlContextBase {
     this.#lost = true;
     this.#lostErrorPending = true;
     this.#cmd.reset();
+    this.#invalidateStateShadows();
     try {
       bridge().webglForceContextLoss(this.#id);
     } catch {}
@@ -1850,6 +2038,7 @@ class WebGlContextBase {
     if (!this.#lost) return;
     this.#lost = false;
     this.#lostErrorPending = false;
+    this.#invalidateStateShadows();
     try {
       bridge().webglRestoreContext(this.#id);
     } catch {}
@@ -1867,7 +2056,12 @@ class WebGlContextBase {
   // ---- WebGL 1: state ---------------------------------------------------
 
   activeTexture(texture: number): void {
+    const unit = texture >>> 0;
+    if (unit === this.#activeTexture) return;
     this.#b().activeTexture(texture);
+    if (unit >= C1.TEXTURE0 && unit < C1.TEXTURE0 + MAX_SAMPLERS) {
+      this.#activeTexture = unit;
+    }
   }
 
   attachShader(program: unknown, shader: unknown): void {
@@ -1899,7 +2093,12 @@ class WebGlContextBase {
     if (this.#webgl2 && name !== C1.ARRAY_BUFFER && name !== C1.ELEMENT_ARRAY_BUFFER) {
       this.#uniformBuffers.set(name, value);
     }
-    this.#b().bindBuffer(name, nameOf(value));
+    const id = nameOf(value);
+    const key = name >>> 0;
+    const valid = isBufferTarget(key) && (id === 0 || (value !== null && this.#live.has(value)));
+    if (valid && this.#boundBuffers.get(key) === id) return;
+    this.#b().bindBuffer(name, id);
+    if (valid) this.#boundBuffers.set(key, id);
   }
 
   bindFramebuffer(target: number, framebuffer: unknown): void {
@@ -1920,7 +2119,18 @@ class WebGlContextBase {
 
   bindTexture(target: number, texture: unknown): void {
     const value = texture instanceof WebGLTexture ? texture : null;
-    this.#b().bindTexture(target, nameOf(value));
+    const id = nameOf(value);
+    const slot = textureSlot(target >>> 0);
+    const unit = this.#activeUnit();
+    if (slot < 0 || unit < 0) {
+      this.#b().bindTexture(target, id);
+      return;
+    }
+    const valid = id === 0 || (value !== null && this.#live.has(value));
+    const key = unit * 4 + slot;
+    if (valid && this.#boundTextures.get(key) === id) return;
+    this.#b().bindTexture(target, id);
+    if (valid) this.#boundTextures.set(key, id);
   }
 
   blendColor(red: number, green: number, blue: number, alpha: number): void {
@@ -1929,19 +2139,78 @@ class WebGlContextBase {
   }
 
   blendEquation(mode: number): void {
+    const value = mode >>> 0;
+    const valid = isBlendEquation(value);
+    if (valid && value === this.#blendEqRgb && value === this.#blendEqAlpha) return;
     this.#b().blendEquation(mode);
+    if (valid) {
+      this.#blendEqRgb = value;
+      this.#blendEqAlpha = value;
+    }
   }
 
   blendEquationSeparate(modeRgb: number, modeAlpha: number): void {
+    const rgb = modeRgb >>> 0;
+    const alpha = modeAlpha >>> 0;
+    const valid = isBlendEquation(rgb) && isBlendEquation(alpha);
+    if (valid && rgb === this.#blendEqRgb && alpha === this.#blendEqAlpha) return;
     this.#b().blendEquationSeparate(modeRgb, modeAlpha);
+    if (valid) {
+      this.#blendEqRgb = rgb;
+      this.#blendEqAlpha = alpha;
+    }
   }
 
   blendFunc(sfactor: number, dfactor: number): void {
+    const src = sfactor >>> 0;
+    const dst = dfactor >>> 0;
+    const valid = isBlendFactor(src) && isBlendFactor(dst) && dst !== C1.SRC_ALPHA_SATURATE;
+    if (
+      valid &&
+      src === this.#blendSrcRgb &&
+      dst === this.#blendDstRgb &&
+      src === this.#blendSrcAlpha &&
+      dst === this.#blendDstAlpha
+    ) {
+      return;
+    }
     this.#b().blendFunc(sfactor, dfactor);
+    if (valid) {
+      this.#blendSrcRgb = src;
+      this.#blendDstRgb = dst;
+      this.#blendSrcAlpha = src;
+      this.#blendDstAlpha = dst;
+    }
   }
 
   blendFuncSeparate(srcRgb: number, dstRgb: number, srcAlpha: number, dstAlpha: number): void {
+    const sr = srcRgb >>> 0;
+    const dr = dstRgb >>> 0;
+    const sa = srcAlpha >>> 0;
+    const da = dstAlpha >>> 0;
+    const valid =
+      isBlendFactor(sr) &&
+      isBlendFactor(dr) &&
+      isBlendFactor(sa) &&
+      isBlendFactor(da) &&
+      dr !== C1.SRC_ALPHA_SATURATE &&
+      da !== C1.SRC_ALPHA_SATURATE;
+    if (
+      valid &&
+      sr === this.#blendSrcRgb &&
+      dr === this.#blendDstRgb &&
+      sa === this.#blendSrcAlpha &&
+      da === this.#blendDstAlpha
+    ) {
+      return;
+    }
     this.#b().blendFuncSeparate(srcRgb, dstRgb, srcAlpha, dstAlpha);
+    if (valid) {
+      this.#blendSrcRgb = sr;
+      this.#blendDstRgb = dr;
+      this.#blendSrcAlpha = sa;
+      this.#blendDstAlpha = da;
+    }
   }
 
   bufferData(
@@ -2028,7 +2297,10 @@ class WebGlContextBase {
   }
 
   colorMask(red: unknown, green: unknown, blue: unknown, alpha: unknown): void {
+    const mask = (red ? 1 : 0) | (green ? 2 : 0) | (blue ? 4 : 0) | (alpha ? 8 : 0);
+    if (mask === this.#colorMask) return;
     this.#b().colorMask(!!red, !!green, !!blue, !!alpha);
+    this.#colorMask = mask;
   }
 
   compileShader(shader: unknown): void {
@@ -2115,11 +2387,16 @@ class WebGlContextBase {
   }
 
   cullFace(mode: number): void {
+    const value = mode >>> 0;
+    const valid = value === C1.FRONT || value === C1.BACK || value === C1.FRONT_AND_BACK;
+    if (valid && value === this.#cullFace) return;
     this.#b().cullFace(mode);
+    if (valid) this.#cullFace = value;
   }
 
   deleteBuffer(buffer: unknown): void {
     if (buffer === this.#arrayBuffer) this.#arrayBuffer = null;
+    this.#boundBuffers.clear();
     this.#destroy(buffer, KIND_BUFFER);
   }
 
@@ -2130,6 +2407,8 @@ class WebGlContextBase {
   }
 
   deleteProgram(program: unknown): void {
+    if (program instanceof WebGLProgram) this.#linkedPrograms.delete(program);
+    this.#program = SHADOW_UNKNOWN;
     this.#destroy(program, KIND_PROGRAM);
   }
 
@@ -2143,15 +2422,23 @@ class WebGlContextBase {
   }
 
   deleteTexture(texture: unknown): void {
+    this.#boundTextures.clear();
     this.#destroy(texture, KIND_TEXTURE);
   }
 
   depthFunc(func: number): void {
+    const value = func >>> 0;
+    const valid = value >= C1.NEVER && value <= C1.ALWAYS;
+    if (valid && value === this.#depthFunc) return;
     this.#b().depthFunc(func);
+    if (valid) this.#depthFunc = value;
   }
 
   depthMask(flag: unknown): void {
-    this.#b().depthMask(!!flag);
+    const value = !!flag;
+    if (value === this.#depthMask) return;
+    this.#b().depthMask(value);
+    this.#depthMask = value;
   }
 
   depthRange(zNear: number, zFar: number): void {
@@ -2170,7 +2457,15 @@ class WebGlContextBase {
   }
 
   disable(cap: number): void {
+    const bit = capBit(cap >>> 0);
+    if (bit !== 0 && (this.#capsKnown & bit) !== 0 && (this.#capsEnabled & bit) === 0) {
+      return;
+    }
     this.#b().disable(cap);
+    if (bit !== 0) {
+      this.#capsEnabled &= ~bit;
+      this.#capsKnown |= bit;
+    }
   }
 
   disableVertexAttribArray(index: number): void {
@@ -2192,7 +2487,15 @@ class WebGlContextBase {
   }
 
   enable(cap: number): void {
+    const bit = capBit(cap >>> 0);
+    if (bit !== 0 && (this.#capsKnown & bit) !== 0 && (this.#capsEnabled & bit) !== 0) {
+      return;
+    }
     this.#b().enable(cap);
+    if (bit !== 0) {
+      this.#capsEnabled |= bit;
+      this.#capsKnown |= bit;
+    }
   }
 
   enableVertexAttribArray(index: number): void {
@@ -2230,7 +2533,11 @@ class WebGlContextBase {
   }
 
   frontFace(mode: number): void {
+    const value = mode >>> 0;
+    const valid = value === C1.CW || value === C1.CCW;
+    if (valid && value === this.#frontFace) return;
     this.#b().frontFace(mode);
+    if (valid) this.#frontFace = value;
   }
 
   generateMipmap(target: number): void {
@@ -2637,10 +2944,25 @@ class WebGlContextBase {
     try {
       bridge().webglLinkProgram(this.#id, nameOf(program));
     } catch {}
+    if (program instanceof WebGLProgram) {
+      const name = WebGlHandle.nameOf(program);
+      let linked = false;
+      try {
+        linked = !!bridge().webglGetProgramParameter(this.#id, name, C1.LINK_STATUS);
+      } catch {}
+      if (linked) this.#linkedPrograms.add(program);
+      else this.#linkedPrograms.delete(program);
+      if (name === this.#program) this.#program = SHADOW_UNKNOWN;
+    }
   }
 
   pixelStorei(pname: number, param: number): void {
+    const name = pname >>> 0;
+    const value = param | 0;
+    const valid = validPixelStore(name, value);
+    if (valid && this.#pixelStore.get(name) === value) return;
     this.#b().pixelStorei(pname, param);
+    if (valid) this.#pixelStore.set(name, value);
   }
 
   polygonOffset(factor: number, units: number): void {
@@ -2711,7 +3033,27 @@ class WebGlContextBase {
 
   scissor(x: number, y: number, width: number, height: number): void {
     this.#ensureSize();
+    const sx = x | 0;
+    const sy = y | 0;
+    const sw = width | 0;
+    const sh = height | 0;
+    if (sw < 0 || sh < 0) {
+      this.#b().scissor(x, y, width, height);
+      return;
+    }
+    if (
+      sx === this.#scissorX &&
+      sy === this.#scissorY &&
+      sw === this.#scissorW &&
+      sh === this.#scissorH
+    ) {
+      return;
+    }
     this.#b().scissor(x, y, width, height);
+    this.#scissorX = sx;
+    this.#scissorY = sy;
+    this.#scissorW = sw;
+    this.#scissorH = sh;
   }
 
   shaderSource(shader: unknown, source: string): void {
@@ -3103,7 +3445,15 @@ class WebGlContextBase {
   }
 
   useProgram(program: unknown): void {
-    this.#b().useProgram(nameOf(program instanceof WebGLProgram ? program : null));
+    const handle = program instanceof WebGLProgram ? program : null;
+    const id = nameOf(handle);
+    if (id === this.#program) return;
+    this.#b().useProgram(id);
+    if (id === 0) {
+      this.#program = 0;
+    } else if (handle !== null && this.#live.has(handle) && this.#linkedPrograms.has(handle)) {
+      this.#program = id;
+    }
   }
 
   validateProgram(program: unknown): void {
@@ -3182,7 +3532,27 @@ class WebGlContextBase {
 
   viewport(x: number, y: number, width: number, height: number): void {
     this.#ensureSize();
+    const vx = x | 0;
+    const vy = y | 0;
+    const vw = width | 0;
+    const vh = height | 0;
+    if (vw < 0 || vh < 0) {
+      this.#b().viewport(x, y, width, height);
+      return;
+    }
+    if (
+      vx === this.#viewportX &&
+      vy === this.#viewportY &&
+      vw === this.#viewportW &&
+      vh === this.#viewportH
+    ) {
+      return;
+    }
     this.#b().viewport(x, y, width, height);
+    this.#viewportX = vx;
+    this.#viewportY = vy;
+    this.#viewportW = vw;
+    this.#viewportH = vh;
   }
 
   // ---- primitives WebGL 2 promotes to core methods ----------------------
@@ -3195,6 +3565,8 @@ class WebGlContextBase {
 
   #deleteVertexArray(array: unknown): void {
     if (array === this.#vertexArray) this.#vertexArray = null;
+    this.#vaoId = SHADOW_UNKNOWN;
+    this.#boundBuffers.delete(C1.ELEMENT_ARRAY_BUFFER);
     this.#destroy(array, KIND_VERTEX_ARRAY);
   }
 
@@ -3203,8 +3575,15 @@ class WebGlContextBase {
   }
 
   #bindVertexArray(array: unknown): void {
-    this.#vertexArray = array instanceof WebGLVertexArrayObject ? array : null;
-    this.#b().bindVertexArray(nameOf(this.#vertexArray));
+    const next = array instanceof WebGLVertexArrayObject ? array : null;
+    this.#vertexArray = next;
+    const id = nameOf(next);
+    const valid = id === 0 || (next !== null && this.#live.has(next));
+    if (valid && id === this.#vaoId) return;
+    this.#b().bindVertexArray(id);
+    if (valid) this.#vaoId = id;
+    // ELEMENT_ARRAY_BUFFER is VAO state, so a VAO switch drops its cached binding.
+    this.#boundBuffers.delete(C1.ELEMENT_ARRAY_BUFFER);
   }
 
   #drawArraysInstanced(mode: number, first: number, count: number, instanceCount: number): void {
@@ -3280,6 +3659,7 @@ class WebGlContextBase {
 
   __ksRelease(): void {
     this.#lost = true;
+    this.#invalidateStateShadows();
     this.#cmd.reset();
     if (this.#timer !== null) {
       try {
