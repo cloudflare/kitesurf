@@ -3,9 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::super::{
-    activate, exec_discard, exec_divergent_return, exec_sincos, exec_texel_fetch_fast,
-    mask_from_nonzero, merge_frag_return, push_depth, st, st_set, Ctx, FastRegs, LaneMasks, Outs,
-    RegFile, FAST_REG_CAP,
+    activate, exec_discard, exec_divergent_return, exec_texel_fetch_fast, mask_from_nonzero,
+    merge_frag_return, push_depth, st, st_set, Ctx, FastRegs, LaneMasks, Outs, RegFile,
+    FAST_REG_CAP,
 };
 use super::chains::{
     exec_abs_fast, exec_deriv_fast, exec_dot3_max, exec_fract_fast, exec_masked_fast,
@@ -903,7 +903,7 @@ pub(in crate::shader::vm) fn run(
                 exec_transcendental_fast(&mut *regs.0, &masks.active, op, false);
             }
             Tag::SinCos => {
-                exec_sincos(&mut regs, op.ra(), op.rb(), op.rc(), &masks.active);
+                exec_transcendental_fast(&mut *regs.0, &masks.active, op, false);
             }
             Tag::BinaryMath => {
                 exec_transcendental_fast(&mut *regs.0, &masks.active, op, true);
@@ -992,13 +992,8 @@ pub(in crate::shader::vm) fn run(
                 regs.wr(op.ra(), v);
             }
             Tag::Mul => {
-                let b = regs.rd(op.rb());
-                let c = if op.rc() == op.rb() {
-                    b
-                } else {
-                    regs.rd(op.rc())
-                };
-                regs.wr(op.ra(), b.mul(c));
+                let v = regs.rd(op.rb()).mul(regs.rd(op.rc()));
+                regs.wr(op.ra(), v);
             }
             Tag::Div => {
                 let v = regs.rd(op.rb()).div(regs.rd(op.rc()));
