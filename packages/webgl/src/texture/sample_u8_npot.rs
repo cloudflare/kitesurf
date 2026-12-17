@@ -263,12 +263,125 @@ pub(super) fn mirror_axis_taps<const POT: bool>(size: i32, c: Lane4) -> Option<Q
         Some((mirror_taps(i0, bound), mirror_taps(i1, bound), x.sub(fl)))
     } else {
         let x = c.mul(size_f).sub(half);
-        TapRule {
-            kind: TapKind::NpotMirror,
-            bound: size,
+        let period = size_f.add(size_f);
+        if !x.abs().le(period).mask_all() {
+            return None;
         }
-        .npot_mirror_taps(x)
+        let zero = Lane4::zero();
+        let m = x.add(period.mask_zero(x.lt(zero)));
+        let m = m.sub(period.mask_zero(m.ge(period)));
+        let period_minus_one = period.sub(Lane4::splat_f32(1.0));
+        let xm = Lane4::select(m.ge(size_f), period_minus_one.sub(m), m);
+        let fl = xm.floor();
+        let i = crate::math::trunc_i32_bounded_v128(fl.0);
+        let one_i = i32x4_splat(1);
+        let n_minus_one = i32x4_sub(crate::math::trunc_i32_bounded_v128(size_f.0), one_i);
+        let t0 = i32x4_max(i, i32x4_splat(0));
+        let t1 = i32x4_min(i32x4_add(i, one_i), n_minus_one);
+        Some((t0, t1, xm.sub(fl)))
     }
+}
+
+/// Gathers one NPOT quad's four corner words, zero-filling a tap past the slice so the
+/// gather needs no per-lane scalar clamp.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn row_taps_checked(
+    pixels: &[[u8; 4]],
+    w: usize,
+    x: QuadAxis,
+    y: QuadAxis,
+) -> ([u32; 4], [u32; 4], [u32; 4], [u32; 4]) {
+    let ws = i32x4_splat(w as i32);
+    let row0 = i32x4_mul(y.0, ws);
+    let row1 = i32x4_mul(y.1, ws);
+    let idx00 = tap_array(i32x4_add(row0, x.0));
+    let idx10 = tap_array(i32x4_add(row0, x.1));
+    let idx01 = tap_array(i32x4_add(row1, x.0));
+    let idx11 = tap_array(i32x4_add(row1, x.1));
+    let texel = |index: usize| {
+        let px = pixels.get(index).unwrap_or(&[0u8; 4]);
+        u32::from_le_bytes(*px)
+    };
+    let mut p00 = [0u32; 4];
+    let mut p10 = [0u32; 4];
+    let mut p01 = [0u32; 4];
+    let mut p11 = [0u32; 4];
+    for l in 0..4 {
+        p00[l] = texel(idx00[l]);
+        p10[l] = texel(idx10[l]);
+        p01[l] = texel(idx01[l]);
+        p11[l] = texel(idx11[l]);
+    }
+    (p00, p10, p01, p11)
+}
+
+/// `blend_quad_npot_into` over [`row_taps_checked`].
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn blend_quad_npot_checked_into(
+    out: &mut [Lane16; 4],
+    q: usize,
+    pixels: &[[u8; 4]],
+    w: usize,
+    x: QuadAxis,
+    y: QuadAxis,
+) {
+    let scale = Lane4::splat_f32(INV_255_65536);
+    let (p00, p10, p01, p11) = row_taps_checked(pixels, w, x, y);
+    let px = bilerp_rgba8_quad(p00, p10, p01, p11, fixed_weights4(x.2), fixed_weights4(y.2));
+    out[0].0[q] = px[0].mul(scale);
+    out[1].0[q] = px[1].mul(scale);
+    out[2].0[q] = px[2].mul(scale);
+    out[3].0[q] = px[3].mul(scale);
+}
+
+/// Both axes' NPOT mirrored taps from runtime sizes, sharing the fold constants.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn mirror_npot_taps_pair(
+    x_size: i32,
+    y_size: i32,
+    u: Lane4,
+    v: Lane4,
+) -> Option<(QuadAxis, QuadAxis)> {
+    let half = Lane4::splat_f32(0.5);
+    let xs = Lane4::splat_f32(x_size as f32);
+    let ys = Lane4::splat_f32(y_size as f32);
+    let x = u.mul(xs).sub(half);
+    let y = v.mul(ys).sub(half);
+    let x_period = xs.add(xs);
+    let y_period = ys.add(ys);
+    if !x.abs().le(x_period).mask_all() || !y.abs().le(y_period).mask_all() {
+        return None;
+    }
+    let zero = Lane4::zero();
+    let one_f = Lane4::splat_f32(1.0);
+    let x_one = x_period.sub(one_f);
+    let y_one = y_period.sub(one_f);
+    let xm = {
+        let m = x.add(x_period.mask_zero(x.lt(zero)));
+        let m = m.sub(x_period.mask_zero(m.ge(x_period)));
+        Lane4::select(m.ge(xs), x_one.sub(m), m)
+    };
+    let ym = {
+        let m = y.add(y_period.mask_zero(y.lt(zero)));
+        let m = m.sub(y_period.mask_zero(m.ge(y_period)));
+        Lane4::select(m.ge(ys), y_one.sub(m), m)
+    };
+    let (flx, fly) = (xm.floor(), ym.floor());
+    let one_i = i32x4_splat(1);
+    let ix = crate::math::trunc_i32_bounded_v128(flx.0);
+    let iy = crate::math::trunc_i32_bounded_v128(fly.0);
+    let x_last = i32x4_sub(crate::math::trunc_i32_bounded_v128(xs.0), one_i);
+    let y_last = i32x4_sub(crate::math::trunc_i32_bounded_v128(ys.0), one_i);
+    let zero_i = i32x4_splat(0);
+    let x_t0 = i32x4_max(ix, zero_i);
+    let y_t0 = i32x4_max(iy, zero_i);
+    let x_t1 = i32x4_min(i32x4_add(ix, one_i), x_last);
+    let y_t1 = i32x4_min(i32x4_add(iy, one_i), y_last);
+    Some(((x_t0, x_t1, xm.sub(flx)), (y_t0, y_t1, ym.sub(fly))))
 }
 
 /// Four-quad NPOT linear batch for two mirrored axes; false past the fast tap range.
@@ -289,13 +402,21 @@ pub(super) fn sample_u8_linear_npot_4quads_mirror2<const XPOT: bool, const YPOT:
         if qm & (1 << q) == 0 {
             continue;
         }
-        let (Some(x), Some(y)) = (
-            mirror_axis_taps::<XPOT>(x_size, u.0[q]),
-            mirror_axis_taps::<YPOT>(y_size, v.0[q]),
-        ) else {
+        let taps = if !XPOT && !YPOT {
+            mirror_npot_taps_pair(x_size, y_size, u.0[q], v.0[q])
+        } else {
+            match (
+                mirror_axis_taps::<XPOT>(x_size, u.0[q]),
+                mirror_axis_taps::<YPOT>(y_size, v.0[q]),
+            ) {
+                (Some(x), Some(y)) => Some((x, y)),
+                _ => None,
+            }
+        };
+        let Some((x, y)) = taps else {
             return false;
         };
-        blend_quad_npot_into(out, q, pix, row, x, y);
+        blend_quad_npot_checked_into(out, q, pix, row, x, y);
     }
     true
 }
@@ -321,7 +442,7 @@ pub(super) fn sample_u8_linear_npot_4quads_plain<const XK: u8, const YK: u8>(
         let Some((x, y)) = fast_taps_npot_pair::<XK, YK>(x_bound, y_bound, u.0[q], v.0[q]) else {
             return false;
         };
-        blend_quad_npot_into(out, q, pix, row, x, y);
+        blend_quad_npot_checked_into(out, q, pix, row, x, y);
     }
     true
 }

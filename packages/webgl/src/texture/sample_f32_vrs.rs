@@ -38,6 +38,27 @@ fn f32_plain_axis_taps(c: Lane4, bound: i32, repeat: bool) -> Option<QuadAxis> {
     Some((t0, t1, x.sub(fl)))
 }
 
+/// `f32_plain_axis_taps` for a quad whose four V lanes are bit-identical: the floored
+/// coordinate splat has one value, so a lane-0 magnitude bit test replaces the vector
+/// range mask.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn f32_plain_const_axis_taps(c: Lane4, bound: i32, repeat: bool) -> Option<QuadAxis> {
+    let x = c
+        .mul(Lane4::splat_f32((bound + 1) as f32))
+        .sub(Lane4::splat_f32(0.5));
+    let fl = x.floor();
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let in_range = (i32x4_extract_lane::<0>(fl.0) as u32 & 0x7fff_ffff) < 1e9f32.to_bits();
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    let in_range = fl.to_f32s()[0].abs() < 1e9;
+    if !in_range {
+        return None;
+    }
+    let (t0, t1) = pot_axis_plain_bound(fl, bound, repeat);
+    Some((t0, t1, x.sub(fl)))
+}
+
 /// Bilinear taps for a plain POT repeat/clamp pair with the wrap kinds chosen at runtime.
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
@@ -129,7 +150,7 @@ pub(super) fn sample_f32_linear_vrs_row_4quads(
         let vq = v.0[q];
         let v_bits = v_lane0_bits(vq);
         if !have_row || v_bits != prev_v_bits {
-            let Some((y0, y1, fy)) = f32_plain_axis_taps(vq, y_bound, y_repeat) else {
+            let Some((y0, y1, fy)) = f32_plain_const_axis_taps(vq, y_bound, y_repeat) else {
                 return false;
             };
             let r0 = (tap_lane::<0>(y0) * w).min(max_row);
@@ -693,6 +714,66 @@ mod tests {
                         &out,
                         label,
                     );
+                }
+            }
+        }
+    }
+
+    /// Constant-V VRS row batches on 1x1, odd clamp, large and POT levels match scalar
+    /// for edge coordinates and fall back bit-exactly on non-finite V values.
+    #[test]
+    fn f32_vrs_row_matches_scalar_across_unit_odd_and_large_levels() {
+        let u = quad_lanes([
+            [0.0, 0.5, 1.0, -0.25],
+            [0.25, 0.75, 0.125, 0.625],
+            [1.25, -1.5, 0.02, 0.99],
+            [0.33, 0.66, 0.01, 0.5],
+        ]);
+        let v_rows = [
+            [0.0, 1.0, -0.25, 1.25],
+            [0.5, 0.5, 0.5, 0.5],
+            [f32::NAN, 0.25, 0.75, f32::INFINITY],
+            [1e12, -1e12, 0.125, 0.875],
+        ];
+        for &(w, h) in &[(1u32, 1u32), (3, 5), (17, 9), (257, 129), (8, 4)] {
+            let level = ramp_level(w, h);
+            for wrap in [WrapMode::ClampToEdge, WrapMode::Repeat] {
+                if wrap == WrapMode::Repeat && !(w.is_power_of_two() && h.is_power_of_two()) {
+                    continue;
+                }
+                let state = states(wrap);
+                for rows in v_rows {
+                    let vrs = quad_lanes(rows.map(|v| [v; 4]));
+                    for qm in [0xF, 0x5, 0xC] {
+                        let expect_fast = (0..4).all(|q| {
+                            qm & (1 << q) == 0
+                                || (rows[q].is_finite()
+                                    && (rows[q] * h as f32 - 0.5).floor().abs() < 1e9)
+                        });
+                        let mut got = [Lane16::zero(); 4];
+                        let fast = sample_f32_level_4quads(
+                            &level,
+                            &state,
+                            FilterMode::Linear,
+                            &u,
+                            &vrs,
+                            qm,
+                            &mut got,
+                        );
+                        assert_eq!(fast, expect_fast, "vrs row fast-path match");
+                        if fast {
+                            assert_batch_matches_scalar(
+                                &level,
+                                &state,
+                                FilterMode::Linear,
+                                &u,
+                                &vrs,
+                                qm,
+                                &got,
+                                "vrs row dims",
+                            );
+                        }
+                    }
                 }
             }
         }
