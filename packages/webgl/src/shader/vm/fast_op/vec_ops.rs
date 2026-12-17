@@ -483,14 +483,15 @@ pub(super) fn exec_vec_bin_s_fast(
 ) {
     let mut regs = FastRegs(regs);
     let count = op.rd();
+    let (dst, src, scalar) = (op.ra(), op.rb(), op.rc());
+    let s = regs.rd(scalar);
     macro_rules! bin_loop {
         ($method:ident) => {{
-            let s = regs.rd(op.rc());
             unroll4!(
                 count,
                 |i| {
-                    let v = regs.rd(op.rb() + i).$method(s);
-                    regs.wr(op.ra() + i, v);
+                    let v = regs.rd(src + i).$method(s);
+                    regs.wr(dst + i, v);
                 },
                 {}
             );
@@ -498,12 +499,11 @@ pub(super) fn exec_vec_bin_s_fast(
     }
     macro_rules! bin_loop_rev {
         ($f:expr) => {{
-            let s = regs.rd(op.rc());
             unroll4!(
                 count,
                 |i| {
-                    let v = $f(s, regs.rd(op.rb() + i));
-                    regs.wr(op.ra() + i, v);
+                    let v = $f(s, regs.rd(src + i));
+                    regs.wr(dst + i, v);
                 },
                 {}
             );
@@ -554,12 +554,11 @@ pub(super) fn exec_vec_bin_s_fast(
         }
         x if x == VecBinOp::Step as u16 => {
             if count <= 4 {
-                let s = regs.rd(op.rc());
                 unroll4!(
                     count,
                     |i| {
-                        let v = s.ge(regs.rd(op.rb() + i)).and(Lane16::splat_f32(1.0));
-                        regs.wr(op.ra() + i, v);
+                        let v = s.ge(regs.rd(src + i)).and(Lane16::splat_f32(1.0));
+                        regs.wr(dst + i, v);
                     },
                     {}
                 );
@@ -587,13 +586,14 @@ pub(super) fn exec_vec_un_fast(
     all_active: bool,
 ) {
     let mut regs = FastRegs(regs);
+    let (dst, src) = (op.ra(), op.rb());
     macro_rules! un_loop {
         ($method:ident) => {{
             unroll4!(
                 op.rd(),
                 |i| {
-                    let v = regs.rd(op.rb() + i).$method();
-                    regs.wr(op.ra() + i, v);
+                    let v = regs.rd(src + i).$method();
+                    regs.wr(dst + i, v);
                 },
                 {
                     exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
@@ -605,14 +605,7 @@ pub(super) fn exec_vec_un_fast(
     // once and the register reads need no bounds checks.
     macro_rules! vec_un_math {
         ($op:ident) => {
-            exec_vec_un_math(
-                &mut regs,
-                VecUnOp::$op,
-                op.rd() as u8,
-                op.ra(),
-                op.rb(),
-                active,
-            )
+            exec_vec_un_math(&mut regs, VecUnOp::$op, op.rd() as u8, dst, src, active)
         };
     }
     match op.re() {
@@ -684,33 +677,34 @@ pub(super) fn exec_sqrt_mul_mul_add_fast(regs: &mut [Lane16; FAST_REG_CAP], op: 
 pub(super) fn exec_vec_fmadd_floor_fract_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     let mut regs = FastRegs(regs);
     let count = (op.imm() >> 8) as u8;
+    let (dst, a, c) = (op.ra(), op.rb(), op.rd());
     let s = regs.rd(op.rc());
     let fdst = u16::from(op.e());
     let frdst = u16::from(op.imm() as u8);
     unroll4!(
         count,
         |i| {
-            let v = regs.rd(op.rb() + i).mul_add(s, regs.rd(op.rd() + i));
-            regs.wr(op.ra() + i, v);
+            let v = regs.rd(a + i).mul_add(s, regs.rd(c + i));
+            regs.wr(dst + i, v);
         },
         {
             for i in 0..count {
                 let v = regs
-                    .rd(op.rb() + u16::from(i))
-                    .mul_add(s, regs.rd(op.rd() + u16::from(i)));
-                regs.wr(op.ra() + u16::from(i), v);
+                    .rd(a + u16::from(i))
+                    .mul_add(s, regs.rd(c + u16::from(i)));
+                regs.wr(dst + u16::from(i), v);
             }
         }
     );
     unroll4!(
         count,
         |i| {
-            let v = regs.rd(op.ra() + i).floor();
+            let v = regs.rd(dst + i).floor();
             regs.wr(fdst + i, v);
         },
         {
             for i in 0..count {
-                let v = regs.rd(op.ra() + u16::from(i)).floor();
+                let v = regs.rd(dst + u16::from(i)).floor();
                 regs.wr(fdst + u16::from(i), v);
             }
         }
@@ -718,12 +712,12 @@ pub(super) fn exec_vec_fmadd_floor_fract_fast(regs: &mut [Lane16; FAST_REG_CAP],
     unroll4!(
         count,
         |i| {
-            let v = regs.rd(op.ra() + i).fract();
+            let v = regs.rd(dst + i).fract();
             regs.wr(frdst + i, v);
         },
         {
             for i in 0..count {
-                let v = regs.rd(op.ra() + u16::from(i)).fract();
+                let v = regs.rd(dst + u16::from(i)).fract();
                 regs.wr(frdst + u16::from(i), v);
             }
         }
@@ -732,25 +726,50 @@ pub(super) fn exec_vec_fmadd_floor_fract_fast(regs: &mut [Lane16; FAST_REG_CAP],
 
 /// Interleaved `VecFmaddFloorFract` for register windows that pass the fusion safety check:
 /// one lane computes fmadd, floor and fract while its value is still in a register.
-#[inline(always)]
+#[inline(never)]
 pub(super) fn exec_vec_fmadd_floor_fract_interleaved(
     regs: &mut [Lane16; FAST_REG_CAP],
     op: FastOp,
 ) {
     let mut regs = FastRegs(regs);
     let count = ((op.imm() >> 8) & 0x7F) as u8;
+    let (dst, a, c) = (op.ra(), op.rb(), op.rd());
     let s = regs.rd(op.rc());
     let fdst = u16::from(op.e());
     let frdst = u16::from(op.imm() as u8);
     unroll4!(
         count,
         |i| {
-            let v = regs.rd(op.rb() + i).mul_add(s, regs.rd(op.rd() + i));
-            regs.wr(op.ra() + i, v);
+            let v = regs.rd(a + i).mul_add(s, regs.rd(c + i));
+            regs.wr(dst + i, v);
             regs.wr(fdst + i, v.floor());
             regs.wr(frdst + i, v.fract());
         },
         {}
+    );
+}
+
+/// `VecFmaddS` direct path for counts up to four: the scalar is loaded once and the lane body
+/// stays outlined so `run` carries no four-lane fused multiply-add window.
+#[inline(never)]
+pub(super) fn exec_vec_fmadd_s_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    active: &Lane16,
+    op: FastOp,
+    all_active: bool,
+) {
+    let mut regs = FastRegs(regs);
+    let (dst, a, c) = (op.ra(), op.rb(), op.rd());
+    let s = regs.rd(op.rc());
+    unroll4!(
+        op.re(),
+        |i| {
+            let v = regs.rd(a + i).mul_add(s, regs.rd(c + i));
+            regs.wr(dst + i, v);
+        },
+        {
+            exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
+        }
     );
 }
 

@@ -4,32 +4,34 @@
 
 use super::super::{
     activate, exec_discard, exec_divergent_return, exec_sincos, exec_texel_fetch_fast,
-    exec_unary_transcendental, mask_from_nonzero, merge_frag_return, push_depth, st, st_set, Ctx,
-    FastRegs, LaneMasks, Outs, RegFile, FAST_REG_CAP,
+    mask_from_nonzero, merge_frag_return, push_depth, st, st_set, Ctx, FastRegs, LaneMasks, Outs,
+    RegFile, FAST_REG_CAP,
 };
 use super::chains::{
     exec_abs_fast, exec_deriv_fast, exec_dot3_max, exec_fract_fast, exec_masked_fast,
-    exec_mul_chain3, exec_mul_mul_add_exit_vec_bin2, exec_norm3_fast, exec_sub_mul_add_chain,
-    exec_sub_mul_masked_add_chain, exec_vec3_fast, exec_vec3_sub_norm3, exec_vec_bin_norm3,
-    exec_vec_bin_smooth_u_chain,
+    exec_mul_chain3, exec_mul_mul_add_exit_vec_bin2, exec_norm3_fast, exec_rare_arm,
+    exec_sub_mul_add_chain, exec_sub_mul_masked_add_chain, exec_vec3_fast, exec_vec3_sub_norm3,
+    exec_vec_bin_norm3, exec_vec_bin_smooth_u_chain,
 };
 use super::cold_ops::{exec_cold_fast, exec_rare_fast};
 use super::math_ops::{
-    cmp_mask_byte, exec_mul_add_unary_sin_fast, exec_mul_fract_fast, exec_scalar_sin_chain_fast,
-    exec_scalar_sin_chain_masked, exec_sin_mul_fract_active,
+    cmp_mask_byte, exec_arg_dot3_fast, exec_arg_dot3_vec_fmsub2_fast, exec_mul_fract_fast,
+    exec_reduce_dot3_fast, exec_scalar_sin_chain_fast, exec_scalar_sin_chain_masked,
+    exec_sin_mul_fract_active,
 };
 use super::sample_ops::{
-    exec_load_input_store_fast, exec_load_uniform_indexed, exec_sample_2d_fast,
-    exec_sample_2d_shadow_fast, exec_sample_escape_fast, exec_sampler_other_fast, exec_vec_load,
-    exec_vec_load_return_fast, exec_vec_store,
+    exec_load_input_store_fast, exec_load_reg_indexed, exec_load_uniform_indexed,
+    exec_sample_2d_fast, exec_sample_2d_shadow_fast, exec_sample_escape_fast,
+    exec_sampler_other_fast, exec_vec_load, exec_vec_load_return_fast, exec_vec_store,
 };
 use super::span_ops::exec_uniform_span;
 use super::vec_ops::{
     exec_bitwise_fast, exec_cold_math_pair, exec_dot3_fast, exec_math_fast,
-    exec_mul_add_mul_add_fast, exec_sqrt_mul_mul_add_fast, exec_transcendental_fast,
-    exec_vec_bin_fast, exec_vec_bin_s_fast, exec_vec_bin_s_mul_add_fast,
-    exec_vec_bin_s_mul_mul_fast, exec_vec_bin_s_mul_sub_fast, exec_vec_fmadd_fast,
-    exec_vec_fmadd_floor_fract_interleaved, exec_vec_masked_fmadd_s_fast, exec_vec_op_fast,
+    exec_mul_add_mul_add_fast, exec_sqrt_mul_mul_add_fast, exec_sub_mul_add_cold,
+    exec_transcendental_fast, exec_vec_bin_fast, exec_vec_bin_s_fast, exec_vec_bin_s_mul_add_fast,
+    exec_vec_bin_s_mul_mul_fast, exec_vec_bin_s_mul_sub_fast, exec_vec_clamp_s_cold,
+    exec_vec_fmadd_fast, exec_vec_fmadd_floor_fract_interleaved, exec_vec_fmadd_s_fast,
+    exec_vec_fmsub_s_cold, exec_vec_masked_fmadd_s_fast, exec_vec_op_fast, exec_vec_select_cold,
     exec_vec_un_fast,
 };
 use super::super::util::cmp_mask4_code;
@@ -108,6 +110,10 @@ pub(super) fn exec_return_vec4_slow(
     if op.tag() == Tag::VecLoadInputReturnVec4 {
         return exec_vec_load_return_fast(regs, ctx, outs, masks, op, sp, all_alive, all_active);
     }
+    // Defensive second call site keeps `exec_rare_arm` outlined under `wasm-opt -O3`.
+    if op.tag() == 0xFF {
+        let _ = exec_rare_arm(regs, masks, ctx, outs, op, sp, all_alive, all_active);
+    }
     let fragment = ctx.fragment;
     let src = op.ra();
     let still_live = if all_alive {
@@ -156,6 +162,8 @@ fn exec_loop_ctl_cold(
         let tail = [op; 5];
         let _ = exec_loop_escape_chain(regs, masks, op, &tail, sp, all_alive, 0);
         let _ = exec_loop_escape_quads_cold(regs, masks, op, &tail, sp, all_alive, 0);
+        exec_vec_fmadd_floor_fract_interleaved(regs, op);
+        exec_vec_fmadd_s_fast(regs, &masks.active, op, all_active);
     }
     let mut regs = FastRegs(regs);
     let mut sp = sp;
@@ -724,20 +732,12 @@ pub(in crate::shader::vm) fn run(
                     }
                 }
             }
-            Tag::LoadRegIndexed
-            | Tag::ArgDot3
-            | Tag::ArgDot3VecFmsub
-            | Tag::ArgDot3VecFmsub2
-            | Tag::ReduceDot3
+            Tag::ArgDot3VecFmsub
             | Tag::Rsqrt
             | Tag::Not
             | Tag::Select
-            | Tag::VecFmsubS
-            | Tag::VecSelect
-            | Tag::VecClampS
             | Tag::LoadBuiltin
-            | Tag::LoadInput
-            | Tag::SubMulAdd => {
+            | Tag::LoadInput => {
                 exec_cold_fast(
                     &mut *regs.0,
                     ctx,
@@ -854,6 +854,30 @@ pub(in crate::shader::vm) fn run(
             Tag::BitBin => {
                 exec_bitwise_fast(&mut *regs.0, op);
             }
+            Tag::LoadRegIndexed => {
+                exec_load_reg_indexed(&mut *regs.0, op.a(), op.b(), op.imm(), op.c(), op.d());
+            }
+            Tag::ArgDot3 => {
+                exec_arg_dot3_fast(&mut *regs.0, &masks.active, all_active, op);
+            }
+            Tag::ArgDot3VecFmsub2 => {
+                exec_arg_dot3_vec_fmsub2_fast(&mut *regs.0, &masks.active, all_active, op);
+            }
+            Tag::ReduceDot3 => {
+                exec_reduce_dot3_fast(&mut *regs.0, &masks.active, all_active, op);
+            }
+            Tag::VecFmsubS => {
+                exec_vec_fmsub_s_cold(&mut *regs.0, &masks.active, op, all_active);
+            }
+            Tag::VecSelect => {
+                exec_vec_select_cold(&mut *regs.0, &masks.active, op, all_active);
+            }
+            Tag::VecClampS => {
+                exec_vec_clamp_s_cold(&mut *regs.0, &masks.active, op, all_active);
+            }
+            Tag::SubMulAdd => {
+                exec_sub_mul_add_cold(&mut *regs.0, op);
+            }
             Tag::LoadUniformIndexed => {
                 exec_load_uniform_indexed(
                     &mut *regs.0,
@@ -899,25 +923,51 @@ pub(in crate::shader::vm) fn run(
                     op,
                 );
             }
-            Tag::StoreOutput => {
-                let value = *regs.slot(op.a());
-                let slot = usize::from(op.imm());
-                if fragment {
-                    if let Some(out) = outs.frag.as_mut().and_then(|out| out.get_mut(slot / 4)) {
-                        if all_active {
-                            out[slot % 4] = value;
-                        } else {
-                            let old = out[slot % 4];
-                            out[slot % 4] = Lane16::select(masks.active, value, old);
-                        }
+            Tag::AddMul
+            | Tag::GtGt
+            | Tag::SubDivClamp
+            | Tag::MulMaskedMulAdd
+            | Tag::MaskedAddMaskedMulAdd
+            | Tag::MaskPopMaskedAddLoopEnd
+            | Tag::OrMaskedClearIf
+            | Tag::VecMaskedMov
+            | Tag::VecMixS
+            | Tag::MulAddUnary
+            | Tag::MaskedAdd
+            | Tag::MaskPush
+            | Tag::IfCmpMov
+            | Tag::StoreOutput => {
+                let packed = exec_rare_arm(
+                    &mut *regs.0,
+                    &mut *masks,
+                    ctx,
+                    &mut *outs,
+                    op,
+                    sp,
+                    all_alive,
+                    all_active,
+                );
+                let target = packed as u32;
+                sp = ((packed >> 32) & 0xFF) as usize;
+                all_active = (packed >> 40) & 1 != 0;
+                if (packed >> 41) & 1 != 0 {
+                    back_jumps += 1;
+                    if back_jumps >= super::super::MAX_BACK_JUMPS {
+                        break;
                     }
-                } else if let Some(out) = outs.vert.as_mut().and_then(|out| out.get_mut(slot)) {
-                    *out = value;
+                }
+                if target != u32::MAX {
+                    pc = target as usize;
+                    continue;
                 }
             }
             Tag::Mov => {
-                let v = *regs.slot(op.b());
-                *regs.slot_mut(op.a()) = v;
+                let v = regs.slot(op.b()).0;
+                let dst = usize::from(op.a());
+                regs.0[dst].0[0] = v[0];
+                regs.0[dst].0[1] = v[1];
+                regs.0[dst].0[2] = v[2];
+                regs.0[dst].0[3] = v[3];
             }
             Tag::LoadConst => {
                 let bits = ctx.const_pool.get(op.imm() as usize).copied().unwrap_or(0);
@@ -997,43 +1047,26 @@ pub(in crate::shader::vm) fn run(
                 exec_dot3_max(&mut *regs.0, op);
             }
             Tag::VecMov => {
+                let dst = op.a();
+                let src = op.b();
                 unroll4!(
                     op.rd(),
                     |i| {
-                        let v = regs.rd(op.rb() + i);
-                        regs.wr(op.ra() + i, v);
+                        let s = usize::from(src.wrapping_add(i as u8));
+                        let d = usize::from(dst.wrapping_add(i as u8));
+                        let v0 = regs.0[s].0[0];
+                        let v1 = regs.0[s].0[1];
+                        let v2 = regs.0[s].0[2];
+                        let v3 = regs.0[s].0[3];
+                        regs.0[d].0[0] = v0;
+                        regs.0[d].0[1] = v1;
+                        regs.0[d].0[2] = v2;
+                        regs.0[d].0[3] = v3;
                     },
                     {
                         exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
                     }
                 );
-            }
-            Tag::VecMaskedMov => {
-                if all_active {
-                    unroll4!(
-                        op.rd(),
-                        |i| {
-                            let v = regs.rd(op.rb() + i);
-                            regs.wr(op.ra() + i, v);
-                        },
-                        {
-                            exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
-                        }
-                    );
-                } else {
-                    let active = masks.active;
-                    unroll4!(
-                        op.rd(),
-                        |i| {
-                            let v = regs.rd(op.rb() + i);
-                            let old = regs.rd(op.ra() + i);
-                            regs.wr(op.ra() + i, Lane16::select(active, v, old));
-                        },
-                        {
-                            exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
-                        }
-                    );
-                }
             }
             Tag::VecBin => {
                 exec_vec_bin_fast(&mut *regs.0, &masks.active, slow_ops, pc, op, all_active);
@@ -1054,17 +1087,7 @@ pub(in crate::shader::vm) fn run(
                 exec_vec_fmadd_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::VecFmaddS => {
-                let s = regs.rd(op.rc());
-                unroll4!(
-                    op.re(),
-                    |i| {
-                        let v = regs.rd(op.rb() + i).mul_add(s, regs.rd(op.rd() + i));
-                        regs.wr(op.ra() + i, v);
-                    },
-                    {
-                        exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
-                    }
-                );
+                exec_vec_fmadd_s_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::VecFmaddFloorFract => {
                 if op.imm() & 0x8000 != 0 && ((op.imm() >> 8) & 0x7F) <= 4 {
@@ -1082,20 +1105,6 @@ pub(in crate::shader::vm) fn run(
                         pc,
                     );
                 }
-            }
-            Tag::VecMixS => {
-                let t = regs.rd(op.rd());
-                unroll4!(
-                    op.re(),
-                    |i| {
-                        let a = regs.rd(op.rb() + i);
-                        let v = regs.rd(op.rc() + i).sub(a).mul_add(t, a);
-                        regs.wr(op.ra() + i, v);
-                    },
-                    {
-                        exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
-                    }
-                );
             }
             Tag::VecUn => {
                 exec_vec_un_fast(&mut *regs.0, &masks.active, slow_ops, pc, op, all_active);
@@ -1115,13 +1124,6 @@ pub(in crate::shader::vm) fn run(
                 let v = regs.rd(op.rb()).gt(regs.rd(op.rc()));
                 regs.wr(op.ra(), v);
             }
-            Tag::GtGt => {
-                let v = regs.rd(op.rb()).gt(regs.rd(op.rc()));
-                regs.wr(op.ra(), v);
-                let b2 = u16::from(op.imm() as u8);
-                let v2 = regs.rd(op.re()).gt(regs.rd(b2));
-                regs.wr(op.rd(), v2);
-            }
             Tag::Ge => {
                 let v = regs.rd(op.rb()).ge(regs.rd(op.rc()));
                 regs.wr(op.ra(), v);
@@ -1134,6 +1136,13 @@ pub(in crate::shader::vm) fn run(
                 let v = regs.rd(op.rb()).ne(regs.rd(op.rc()));
                 regs.wr(op.ra(), v);
             }
+            Tag::Step => {
+                let v = regs
+                    .rd(op.rc())
+                    .ge(regs.rd(op.rb()))
+                    .and(Lane16::splat_f32(1.0));
+                regs.wr(op.ra(), v);
+            }
             Tag::And => {
                 let v = regs.rd(op.rb()).and(regs.rd(op.rc()));
                 regs.wr(op.ra(), v);
@@ -1142,53 +1151,12 @@ pub(in crate::shader::vm) fn run(
                 let v = regs.rd(op.rb()).or(regs.rd(op.rc()));
                 regs.wr(op.ra(), v);
             }
-            Tag::OrMaskedClearIf => {
-                let (a, b, c, d, e) = (op.ra(), op.rb(), op.rc(), op.rd(), op.re());
-                macro_rules! quad {
-                    ($q:expr) => {{
-                        let q = $q;
-                        let v = regs.0[usize::from(b)].0[q].or(regs.0[usize::from(c)].0[q]);
-                        regs.0[usize::from(a)].0[q] = v;
-                        let mask =
-                            masks.active.0[q].and(regs.0[usize::from(e)].0[q].ne(Lane4::zero()));
-                        let old = regs.0[usize::from(d)].0[q];
-                        regs.0[usize::from(d)].0[q] = old.andnot(mask);
-                    }};
-                }
-                quad!(0);
-                quad!(1);
-                quad!(2);
-                quad!(3);
-            }
-            Tag::MaskedAdd => {
-                let b = regs.rd(op.rb());
-                let c = if op.rc() == op.rb() {
-                    b
-                } else {
-                    regs.rd(op.rc())
-                };
-                let v = b.add(c);
-                let out = if all_active {
-                    v
-                } else {
-                    let old = if op.ra() == op.rb() {
-                        b
-                    } else if op.ra() == op.rc() {
-                        c
-                    } else {
-                        regs.rd(op.ra())
-                    };
-                    Lane16::select(masks.active, v, old)
-                };
-                regs.wr(op.ra(), out);
-            }
             Tag::MaskedMov
             | Tag::MaskedMov2
             | Tag::MaskedSub
             | Tag::MaskedMul
             | Tag::MaskedMulAdd
-            | Tag::MaskedClearIf
-            | Tag::Step => {
+            | Tag::MaskedClearIf => {
                 exec_masked_fast(&mut *regs.0, &masks.active, all_active, op);
             }
             Tag::Jump => {
@@ -1282,54 +1250,6 @@ pub(in crate::shader::vm) fn run(
                 pc = op.imm() as usize;
                 continue;
             }
-            Tag::MaskPopMaskedAddLoopEnd => {
-                let popped = sp > 0;
-                let (active1, all1) = if popped {
-                    sp -= 1;
-                    let parent = st(&masks.stack, sp);
-                    let active1 = activate(parent, masks.retired, all_alive);
-                    let all1 = active1.mask_all();
-                    (active1, all1)
-                } else {
-                    (masks.active, all_active)
-                };
-                let b = regs.rd(op.rb());
-                let c = if op.rc() == op.rb() {
-                    b
-                } else {
-                    regs.rd(op.rc())
-                };
-                let v = b.add(c);
-                let out = if all1 {
-                    v
-                } else {
-                    let old = if op.ra() == op.rb() {
-                        b
-                    } else if op.ra() == op.rc() {
-                        c
-                    } else {
-                        regs.rd(op.ra())
-                    };
-                    Lane16::select(active1, v, old)
-                };
-                regs.wr(op.ra(), out);
-                if sp > 0 {
-                    sp -= 1;
-                    let parent = st(&masks.stack, sp);
-                    let active = activate(parent, masks.retired, all_alive);
-                    all_active = active.mask_all();
-                    masks.active = active;
-                } else if popped {
-                    masks.active = active1;
-                    all_active = all1;
-                }
-                back_jumps += 1;
-                if back_jumps >= super::super::MAX_BACK_JUMPS {
-                    break;
-                }
-                pc = op.imm() as usize;
-                continue;
-            }
             Tag::SubMulMaskedAddChain => {
                 let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
                 let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
@@ -1393,24 +1313,7 @@ pub(in crate::shader::vm) fn run(
                     continue;
                 }
             }
-            Tag::MaskPush => {
-                let next = st(&masks.stack, sp).and(mask_from_nonzero(regs.rd(op.ra())));
-                push_depth(&mut sp);
-                st_set(&mut masks.stack, sp, next);
-                let active = if all_alive {
-                    next
-                } else {
-                    next.andnot(masks.retired)
-                };
-                let any = active.mask_any();
-                all_active = any && active.mask_all();
-                masks.active = active;
-                if !any {
-                    pc = op.imm() as usize;
-                    continue;
-                }
-            }
-            Tag::IfCmp | Tag::IfCmpMov => {
+            Tag::IfCmp => {
                 let next = st(&masks.stack, sp).and(cmp_mask_byte(
                     op.c(),
                     regs.rd(op.ra()),
@@ -1429,18 +1332,6 @@ pub(in crate::shader::vm) fn run(
                 if !any {
                     pc = op.imm() as usize;
                     continue;
-                }
-                if op.tag() == Tag::IfCmpMov {
-                    let v = regs.rd(op.re());
-                    let old = regs.rd(op.rd());
-                    regs.wr(
-                        op.rd(),
-                        if all_active {
-                            v
-                        } else {
-                            Lane16::select(active, v, old)
-                        },
-                    );
                 }
             }
             Tag::MaskPop => {
@@ -1520,21 +1411,6 @@ pub(in crate::shader::vm) fn run(
                 regs.wr(op.ra(), t);
                 regs.wr(op.rd(), v);
             }
-            Tag::MulAddUnary => {
-                if (op.imm() >> 8) as u8 == 0 && op.imm() as u8 == op.a() {
-                    exec_mul_add_unary_sin_fast(&mut *regs.0, &masks.active, all_active, op);
-                } else {
-                    let v = regs.rd(op.rb()).mul_add(regs.rd(op.rc()), regs.rd(op.rd()));
-                    regs.wr(op.ra(), v);
-                    exec_unary_transcendental(
-                        &mut regs,
-                        (op.imm() >> 8) as u8,
-                        u16::from(op.e()),
-                        u16::from(op.imm() as u8),
-                        &masks.active,
-                    );
-                }
-            }
             Tag::MulAddUnaryMulFract => {
                 if (op.imm() >> 8) as u8 == 0x80 && all_active {
                     exec_sin_mul_fract_active(&mut *regs.0, op);
@@ -1559,76 +1435,6 @@ pub(in crate::shader::vm) fn run(
                 let v = regs.rd(op.re()).mul(regs.rd(b));
                 regs.wr(op.rd(), v);
             }
-            Tag::AddMul => {
-                let (a, b, c, d, e) = (op.ra(), op.rb(), op.rc(), op.rd(), op.re());
-                let bimm = u16::from(op.imm() as u8);
-                let t = {
-                    let bv = regs.rd(b);
-                    let cv = if c == b { bv } else { regs.rd(c) };
-                    bv.add(cv)
-                };
-                // Resolve both factors from the pre-store register file, so only the result and
-                // its two operands stay live instead of the four source copies.
-                if op.imm() & 0x8000 != 0 {
-                    let r = if bimm == a { t } else { regs.rd(bimm) };
-                    regs.wr(a, t);
-                    regs.wr(d, t.mul(r));
-                } else {
-                    let l = if e == a { t } else { regs.rd(e) };
-                    let r = if bimm == e {
-                        l
-                    } else if bimm == a {
-                        t
-                    } else {
-                        regs.rd(bimm)
-                    };
-                    regs.wr(a, t);
-                    regs.wr(d, l.mul(r));
-                }
-            }
-            Tag::MulMaskedMulAdd => {
-                let m = regs.rd(op.rb()).mul(regs.rd(op.rc()));
-                regs.wr(op.ra(), m);
-                let lo = u16::from(op.imm() as u8);
-                let hi = u16::from((op.imm() >> 8) as u8);
-                let v = regs.rd(op.re()).mul_add(regs.rd(lo), regs.rd(hi));
-                let out = if all_active {
-                    v
-                } else {
-                    Lane16::select(masks.active, v, regs.rd(op.rd()))
-                };
-                regs.wr(op.rd(), out);
-            }
-            Tag::MaskedAddMaskedMulAdd => {
-                let v = regs.rd(op.rb()).add(regs.rd(op.rc()));
-                let out = if all_active {
-                    v
-                } else {
-                    Lane16::select(masks.active, v, regs.rd(op.ra()))
-                };
-                regs.wr(op.ra(), out);
-                let lo = u16::from(op.imm() as u8);
-                let hi = u16::from((op.imm() >> 8) as u8);
-                let e = regs.rd(op.re());
-                let l = regs.rd(lo);
-                let h = regs.rd(hi);
-                let v2 = e.mul_add(l, h);
-                let out2 = if all_active {
-                    v2
-                } else {
-                    let old2 = if op.rd() == lo {
-                        l
-                    } else if op.rd() == hi {
-                        h
-                    } else if op.rd() == op.re() {
-                        e
-                    } else {
-                        regs.rd(op.rd())
-                    };
-                    Lane16::select(masks.active, v2, old2)
-                };
-                regs.wr(op.rd(), out2);
-            }
             Tag::MulMulAdd => {
                 let t = regs.rd(op.rb()).mul(regs.rd(op.rc()));
                 regs.wr(op.ra(), t);
@@ -1652,18 +1458,6 @@ pub(in crate::shader::vm) fn run(
                 quad!(1);
                 quad!(2);
                 quad!(3);
-            }
-            Tag::SubDivClamp => {
-                let b = regs.rd(op.rb());
-                let c = regs.rd(op.rc());
-                let t = b.sub(c);
-                regs.wr(op.ra(), t);
-                let q = t.div(regs.rd(op.re()));
-                regs.wr(op.rd(), q);
-                let lo = regs.rd(u16::from(op.imm() as u8));
-                let hi = regs.rd(u16::from((op.imm() >> 8) as u8));
-                let v = q.max(lo).min(hi);
-                regs.wr(op.ra(), v);
             }
             _ => {}
         }
@@ -1965,5 +1759,1001 @@ mod loop_escape_tests {
             *dst = 30;
         }
         assert_parity(&ops, false);
+    }
+}
+
+#[cfg(test)]
+mod dispatch_arm_tests {
+    use super::super::{compile, FastOp, Tag};
+    use super::*;
+    use crate::math::{Lane16, Lane4};
+    use crate::shader::ir::{CmpOp, NullSampler, Op, VecBinOp, VecUnOp, MAX_MRT_OUTPUTS};
+    use crate::shader::vm::{run_impl, Ctx, FastRegs, LaneMasks, Outs, SliceRegs, FAST_REG_CAP};
+
+    fn parity_masks() -> [Lane16; 4] {
+        let partial = Lane16([
+            Lane4::mask_from_bools([true, false, true, false]),
+            Lane4::mask_from_bools([false, false, true, true]),
+            Lane4::all_ones(),
+            Lane4::mask_from_bools([true, true, false, false]),
+        ]);
+        let dead_quad = Lane16([
+            Lane4::mask_from_bools([true, false, true, false]),
+            Lane4::zero(),
+            Lane4::all_ones(),
+            Lane4::mask_from_bools([true, true, false, false]),
+        ]);
+        [Lane16::all_ones(), partial, dead_quad, Lane16::zero()]
+    }
+
+    fn initial_regs() -> [Lane16; FAST_REG_CAP] {
+        let mut regs = [Lane16::zero(); FAST_REG_CAP];
+        for (r, slot) in regs.iter_mut().enumerate() {
+            *slot = Lane16::from_array(core::array::from_fn(|i| {
+                ((r * 5 + i * 7) % 23) as f32 / 23.0 - 0.5
+            }));
+        }
+        regs[1] = Lane16::from_array([
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e-30,
+            0.5,
+            2.0,
+            3.0,
+            4.0,
+            5.0,
+            6.0,
+            7.0,
+            8.0,
+        ]);
+        regs[2] = Lane16::from_array(core::array::from_fn(|i| {
+            if i % 3 == 0 {
+                0.0
+            } else {
+                (i as f32) * 0.25 - 1.0
+            }
+        }));
+        regs[3] = Lane16::from_array(core::array::from_fn(|i| {
+            if i == 5 {
+                f32::INFINITY
+            } else if i == 11 {
+                f32::NAN
+            } else {
+                1.5 - (i as f32) * 0.125
+            }
+        }));
+        regs
+    }
+
+    fn check_parity(
+        fast_ops: &[FastOp],
+        wide_ops: &[Op],
+        initial: [Lane16; FAST_REG_CAP],
+        fragment: bool,
+    ) {
+        let ctx = Ctx {
+            uniforms: &[],
+            samplers: &NullSampler,
+            builtins: &[],
+            inputs: &[],
+            const_pool: &[],
+            fragment,
+            deriv_scale: 1.0,
+        };
+        for active in parity_masks() {
+            let mut fast_regs = initial;
+            let mut wide_regs = initial;
+            let mut vert_fast = [Lane16::zero(); 4];
+            let mut frag_fast = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+            let mut vert_wide = [Lane16::zero(); 4];
+            let mut frag_wide = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+            let mut outs_fast = Outs {
+                vert: if fragment { None } else { Some(&mut vert_fast) },
+                frag: if fragment { Some(&mut frag_fast) } else { None },
+            };
+            let mut outs_wide = Outs {
+                vert: if fragment { None } else { Some(&mut vert_wide) },
+                frag: if fragment { Some(&mut frag_wide) } else { None },
+            };
+            let mut masks_fast = LaneMasks::new();
+            let mut masks_wide = LaneMasks::new();
+            let fast_mask = run(
+                fast_ops,
+                wide_ops,
+                FastRegs(&mut fast_regs),
+                &mut masks_fast,
+                &ctx,
+                &mut outs_fast,
+                active,
+            );
+            let wide_mask = run_impl(
+                SliceRegs(&mut wide_regs[..]),
+                &mut masks_wide,
+                &ctx,
+                &mut outs_wide,
+                wide_ops,
+                active,
+            );
+            assert_eq!(
+                fast_mask.to_array().map(f32::to_bits),
+                wide_mask.to_array().map(f32::to_bits),
+                "returned mask differs"
+            );
+            assert_eq!(
+                masks_fast.active.to_array().map(f32::to_bits),
+                masks_wide.active.to_array().map(f32::to_bits),
+                "active mask differs"
+            );
+            for r in 0..FAST_REG_CAP {
+                assert_eq!(
+                    fast_regs[r].to_array().map(f32::to_bits),
+                    wide_regs[r].to_array().map(f32::to_bits),
+                    "register {r} differs"
+                );
+            }
+            if fragment {
+                for slot in 0..MAX_MRT_OUTPUTS {
+                    for lane in 0..4 {
+                        assert_eq!(
+                            frag_fast[slot][lane].to_array().map(f32::to_bits),
+                            frag_wide[slot][lane].to_array().map(f32::to_bits),
+                            "fragment output slot {slot} lane {lane} differs"
+                        );
+                    }
+                }
+            } else {
+                for lane in 0..4 {
+                    assert_eq!(
+                        vert_fast[lane].to_array().map(f32::to_bits),
+                        vert_wide[lane].to_array().map(f32::to_bits),
+                        "vertex output lane {lane} differs"
+                    );
+                }
+            }
+        }
+    }
+
+    fn assert_case(ops: &[Op], expected_tags: &[u8], fragment: bool) {
+        let mut compiled = Vec::new();
+        assert!(compile(ops, &mut compiled), "program lowers: {ops:?}");
+        let tags: Vec<u8> = compiled.iter().map(|op| op.tag()).collect();
+        for &tag in expected_tags {
+            assert!(
+                compiled.iter().any(|op| op.tag() == tag),
+                "expected tag {tag}, got {tags:?}"
+            );
+        }
+        check_parity(&compiled, ops, initial_regs(), fragment);
+    }
+
+    fn assert_op(ops: &[Op], expected_tags: &[u8]) {
+        assert_case(ops, expected_tags, true);
+    }
+
+    #[test]
+    fn empty_program_and_out_of_range_targets_terminate() {
+        check_parity(&[], &[], initial_regs(), true);
+
+        // A taken `MaskPush`/`IfCmpMov`/`MaskPopMaskedAddLoopEnd` branch whose target is past
+        // the end of the stream must terminate cleanly and match the wide interpreter.
+        let mut branch_init = initial_regs();
+        branch_init[1] = Lane16::zero();
+        let fast = [FastOp::new(Tag::MaskPush, 1, 0, 0, 0, 0, u16::MAX)];
+        let wide = [Op::MaskPush {
+            cond: 1,
+            skip: u32::MAX,
+        }];
+        check_parity(&fast, &wide, branch_init, true);
+
+        let mut cmp_init = initial_regs();
+        cmp_init[1] = Lane16::splat_f32(1.0);
+        cmp_init[2] = Lane16::splat_f32(0.0);
+        let fast = [FastOp::new(
+            Tag::IfCmpMov,
+            1,
+            2,
+            CmpOp::Lt as u8,
+            3,
+            4,
+            u16::MAX,
+        )];
+        let wide = [
+            Op::IfCmp {
+                op: CmpOp::Lt,
+                a: 1,
+                b: 2,
+                skip: u32::MAX,
+            },
+            Op::MaskedMov { dst: 3, src: 4 },
+        ];
+        check_parity(&fast, &wide, cmp_init, true);
+        let mut cmp_init = initial_regs();
+        cmp_init[1] = Lane16::splat_f32(0.0);
+        cmp_init[2] = Lane16::splat_f32(1.0);
+        check_parity(&fast, &wide, cmp_init, true);
+
+        let fast = [FastOp::new(
+            Tag::MaskPopMaskedAddLoopEnd,
+            3,
+            1,
+            2,
+            0,
+            0,
+            u16::MAX,
+        )];
+        let wide = [
+            Op::MaskPop,
+            Op::MaskedAdd { dst: 3, a: 1, b: 2 },
+            Op::LoopEnd { target: u32::MAX },
+        ];
+        check_parity(&fast, &wide, initial_regs(), true);
+
+        let fast = [
+            FastOp::new(Tag::MaskPush, 1, 0, 0, 0, 0, 2),
+            FastOp::new(Tag::MaskPopMaskedAddLoopEnd, 3, 1, 2, 0, 0, u16::MAX),
+        ];
+        let wide = [
+            Op::MaskPush { cond: 1, skip: 4 },
+            Op::MaskPop,
+            Op::MaskedAdd { dst: 3, a: 1, b: 2 },
+            Op::LoopEnd { target: u32::MAX },
+        ];
+        check_parity(&fast, &wide, initial_regs(), true);
+    }
+
+    #[test]
+    fn moved_rare_arms_match_wide_for_masks_aliases_and_specials() {
+        let cases: Vec<(Vec<Op>, Vec<u8>)> = vec![
+            (
+                vec![
+                    Op::Add {
+                        dst: 10,
+                        a: 1,
+                        b: 2,
+                    },
+                    Op::Mul {
+                        dst: 11,
+                        a: 3,
+                        b: 4,
+                    },
+                ],
+                vec![Tag::AddMul],
+            ),
+            (
+                vec![
+                    Op::Add {
+                        dst: 10,
+                        a: 1,
+                        b: 2,
+                    },
+                    Op::Mul {
+                        dst: 11,
+                        a: 10,
+                        b: 4,
+                    },
+                ],
+                vec![Tag::AddMul],
+            ),
+            (
+                vec![
+                    Op::Gt {
+                        dst: 10,
+                        a: 1,
+                        b: 2,
+                    },
+                    Op::Gt {
+                        dst: 11,
+                        a: 3,
+                        b: 4,
+                    },
+                ],
+                vec![Tag::GtGt],
+            ),
+            (
+                vec![
+                    Op::Sub {
+                        dst: 10,
+                        a: 1,
+                        b: 2,
+                    },
+                    Op::Div {
+                        dst: 11,
+                        a: 10,
+                        b: 3,
+                    },
+                    Op::Clamp {
+                        dst: 10,
+                        x: 11,
+                        lo: 4,
+                        hi: 5,
+                    },
+                ],
+                vec![Tag::SubDivClamp],
+            ),
+            (
+                vec![
+                    Op::Mul {
+                        dst: 10,
+                        a: 1,
+                        b: 2,
+                    },
+                    Op::MaskedMulAdd {
+                        dst: 11,
+                        a: 3,
+                        b: 4,
+                        c: 5,
+                    },
+                ],
+                vec![Tag::MulMaskedMulAdd],
+            ),
+            (
+                vec![
+                    Op::MaskedAdd {
+                        dst: 10,
+                        a: 1,
+                        b: 2,
+                    },
+                    Op::MaskedMulAdd {
+                        dst: 11,
+                        a: 3,
+                        b: 4,
+                        c: 5,
+                    },
+                ],
+                vec![Tag::MaskedAddMaskedMulAdd],
+            ),
+            (
+                vec![
+                    Op::MaskedAdd {
+                        dst: 10,
+                        a: 1,
+                        b: 2,
+                    },
+                    Op::MaskedMulAdd {
+                        dst: 10,
+                        a: 3,
+                        b: 10,
+                        c: 4,
+                    },
+                ],
+                vec![Tag::MaskedAddMaskedMulAdd],
+            ),
+            (
+                vec![
+                    Op::MaskPush { cond: 1, skip: 4 },
+                    Op::MaskPop,
+                    Op::MaskedAdd {
+                        dst: 10,
+                        a: 1,
+                        b: 2,
+                    },
+                    Op::LoopEnd { target: 4 },
+                ],
+                vec![Tag::MaskPush, Tag::MaskPopMaskedAddLoopEnd],
+            ),
+            (
+                vec![
+                    Op::MaskPop,
+                    Op::MaskedAdd {
+                        dst: 10,
+                        a: 1,
+                        b: 2,
+                    },
+                    Op::LoopEnd { target: 3 },
+                ],
+                vec![Tag::MaskPopMaskedAddLoopEnd],
+            ),
+            (
+                vec![
+                    Op::Or {
+                        dst: 10,
+                        a: 1,
+                        b: 2,
+                    },
+                    Op::MaskedClearIf { dst: 11, cond: 3 },
+                ],
+                vec![Tag::OrMaskedClearIf],
+            ),
+            (
+                vec![
+                    Op::MulAdd {
+                        dst: 10,
+                        a: 1,
+                        b: 2,
+                        c: 3,
+                    },
+                    Op::Sin { dst: 11, src: 10 },
+                ],
+                vec![Tag::MulAddUnary],
+            ),
+            (
+                vec![
+                    Op::MulAdd {
+                        dst: 10,
+                        a: 1,
+                        b: 2,
+                        c: 3,
+                    },
+                    Op::Exp2 { dst: 11, src: 5 },
+                ],
+                vec![Tag::MulAddUnary],
+            ),
+            (
+                vec![
+                    Op::IfCmp {
+                        op: CmpOp::Lt,
+                        a: 1,
+                        b: 2,
+                        skip: 2,
+                    },
+                    Op::MaskedMov { dst: 10, src: 3 },
+                    Op::MaskPop,
+                ],
+                vec![Tag::IfCmpMov],
+            ),
+            (
+                vec![
+                    Op::MaskPush { cond: 1, skip: 2 },
+                    Op::MaskPop,
+                    Op::Mov { dst: 10, src: 1 },
+                ],
+                vec![Tag::MaskPush],
+            ),
+            (
+                vec![Op::VecMaskedMov {
+                    count: 3,
+                    dst: 10,
+                    src: 5,
+                }],
+                vec![Tag::VecMaskedMov],
+            ),
+            (
+                vec![Op::VecMaskedMov {
+                    count: 3,
+                    dst: 5,
+                    src: 6,
+                }],
+                vec![Tag::VecMaskedMov],
+            ),
+            (
+                vec![Op::VecMixS {
+                    dst: 10,
+                    a: 5,
+                    b: 6,
+                    t: 1,
+                    count: 3,
+                }],
+                vec![Tag::VecMixS],
+            ),
+            (
+                vec![
+                    Op::VecFmaddS {
+                        count: 3,
+                        dst: 10,
+                        a: 5,
+                        s: 1,
+                        c: 6,
+                    },
+                    Op::VecUn {
+                        op: VecUnOp::Floor,
+                        count: 3,
+                        dst: 13,
+                        src: 10,
+                    },
+                    Op::VecUn {
+                        op: VecUnOp::Fract,
+                        count: 3,
+                        dst: 16,
+                        src: 10,
+                    },
+                ],
+                vec![Tag::VecFmaddFloorFract],
+            ),
+            (
+                vec![
+                    Op::VecFmaddS {
+                        count: 2,
+                        dst: 10,
+                        a: 5,
+                        s: 1,
+                        c: 6,
+                    },
+                    Op::VecUn {
+                        op: VecUnOp::Floor,
+                        count: 2,
+                        dst: 11,
+                        src: 10,
+                    },
+                    Op::VecUn {
+                        op: VecUnOp::Fract,
+                        count: 2,
+                        dst: 13,
+                        src: 10,
+                    },
+                ],
+                vec![Tag::VecFmaddFloorFract],
+            ),
+            (
+                vec![
+                    Op::StoreOutput { slot: 0, src: 1 },
+                    Op::StoreOutput { slot: 3, src: 2 },
+                    Op::StoreOutput { slot: 4, src: 3 },
+                ],
+                vec![Tag::StoreOutput],
+            ),
+        ];
+        for (ops, tags) in cases {
+            assert_case(&ops, &tags, true);
+        }
+        assert_case(
+            &[
+                Op::StoreOutput { slot: 0, src: 1 },
+                Op::StoreOutput { slot: 3, src: 2 },
+            ],
+            &[Tag::StoreOutput],
+            false,
+        );
+    }
+
+    #[test]
+    fn direct_arms_and_vector_helpers_match_wide() {
+        let scalar_cases: Vec<(Op, Vec<u8>)> = vec![
+            (Op::Mov { dst: 1, src: 1 }, vec![Tag::Mov]),
+            (Op::Mov { dst: 10, src: 1 }, vec![Tag::Mov]),
+            (
+                Op::Add {
+                    dst: 10,
+                    a: 1,
+                    b: 2,
+                },
+                vec![Tag::Add],
+            ),
+            (
+                Op::Sub {
+                    dst: 10,
+                    a: 1,
+                    b: 2,
+                },
+                vec![Tag::Sub],
+            ),
+            (
+                Op::Mul {
+                    dst: 10,
+                    a: 1,
+                    b: 1,
+                },
+                vec![Tag::Mul],
+            ),
+            (
+                Op::MulAdd {
+                    dst: 10,
+                    a: 1,
+                    b: 2,
+                    c: 3,
+                },
+                vec![Tag::MulAdd],
+            ),
+            (
+                Op::Div {
+                    dst: 10,
+                    a: 1,
+                    b: 2,
+                },
+                vec![Tag::Div],
+            ),
+            (
+                Op::Min {
+                    dst: 10,
+                    a: 1,
+                    b: 2,
+                },
+                vec![Tag::Min],
+            ),
+            (
+                Op::Max {
+                    dst: 10,
+                    a: 1,
+                    b: 2,
+                },
+                vec![Tag::Max],
+            ),
+            (
+                Op::Clamp {
+                    dst: 10,
+                    x: 1,
+                    lo: 2,
+                    hi: 3,
+                },
+                vec![Tag::Clamp],
+            ),
+            (Op::Neg { dst: 10, src: 1 }, vec![Tag::Neg]),
+            (Op::Sqrt { dst: 10, src: 2 }, vec![Tag::Sqrt]),
+            (Op::Floor { dst: 10, src: 1 }, vec![Tag::Floor]),
+            (Op::Abs { dst: 10, src: 1 }, vec![Tag::Abs]),
+            (Op::Fract { dst: 10, src: 1 }, vec![Tag::Fract]),
+            (
+                Op::Step {
+                    dst: 10,
+                    edge: 2,
+                    x: 1,
+                },
+                vec![Tag::Step],
+            ),
+            (Op::MaskedAdd { dst: 1, a: 1, b: 2 }, vec![Tag::MaskedAdd]),
+            (Op::MaskedAdd { dst: 2, a: 1, b: 2 }, vec![Tag::MaskedAdd]),
+        ];
+        for (op, tags) in scalar_cases {
+            assert_op(&[op], &tags);
+        }
+        for op in [
+            Op::Lt {
+                dst: 10,
+                a: 1,
+                b: 2,
+            },
+            Op::Le {
+                dst: 10,
+                a: 1,
+                b: 2,
+            },
+            Op::Gt {
+                dst: 10,
+                a: 1,
+                b: 2,
+            },
+            Op::Ge {
+                dst: 10,
+                a: 1,
+                b: 2,
+            },
+            Op::Eq {
+                dst: 10,
+                a: 1,
+                b: 2,
+            },
+            Op::Ne {
+                dst: 10,
+                a: 1,
+                b: 2,
+            },
+            Op::And {
+                dst: 10,
+                a: 1,
+                b: 2,
+            },
+            Op::Or {
+                dst: 10,
+                a: 1,
+                b: 2,
+            },
+        ] {
+            let tag = match op {
+                Op::Lt { .. } => Tag::Lt,
+                Op::Le { .. } => Tag::Le,
+                Op::Gt { .. } => Tag::Gt,
+                Op::Ge { .. } => Tag::Ge,
+                Op::Eq { .. } => Tag::Eq,
+                Op::Ne { .. } => Tag::Ne,
+                Op::And { .. } => Tag::And,
+                _ => Tag::Or,
+            };
+            assert_op(&[op], &[tag]);
+        }
+
+        let bin_ops = [
+            VecBinOp::Add,
+            VecBinOp::Sub,
+            VecBinOp::Mul,
+            VecBinOp::Div,
+            VecBinOp::Min,
+            VecBinOp::Max,
+            VecBinOp::Step,
+            VecBinOp::SubR,
+            VecBinOp::DivR,
+        ];
+        for op in bin_ops {
+            assert_op(
+                &[Op::VecBinS {
+                    op,
+                    count: 3,
+                    dst: 10,
+                    a: 5,
+                    s: 1,
+                }],
+                &[Tag::VecBinS],
+            );
+            assert_op(
+                &[Op::VecBin {
+                    op,
+                    count: 3,
+                    dst: 10,
+                    a: 5,
+                    b: 6,
+                }],
+                &[Tag::VecBin],
+            );
+        }
+        assert_op(
+            &[Op::VecBinS {
+                op: VecBinOp::Mul,
+                count: 5,
+                dst: 10,
+                a: 5,
+                s: 1,
+            }],
+            &[Tag::VecBinS],
+        );
+        assert_op(
+            &[Op::VecBin {
+                op: VecBinOp::Add,
+                count: 5,
+                dst: 10,
+                a: 5,
+                b: 6,
+            }],
+            &[Tag::VecBin],
+        );
+        assert_op(
+            &[Op::VecBinS {
+                op: VecBinOp::Sub,
+                count: 3,
+                dst: 10,
+                a: 5,
+                s: 11,
+            }],
+            &[Tag::VecBinS],
+        );
+
+        let un_ops = [
+            VecUnOp::Neg,
+            VecUnOp::Abs,
+            VecUnOp::Sqrt,
+            VecUnOp::Floor,
+            VecUnOp::Fract,
+            VecUnOp::Exp,
+            VecUnOp::Exp2,
+            VecUnOp::Sin,
+            VecUnOp::Cos,
+        ];
+        for op in un_ops {
+            assert_op(
+                &[Op::VecUn {
+                    op,
+                    count: 3,
+                    dst: 10,
+                    src: 5,
+                }],
+                &[Tag::VecUn],
+            );
+        }
+        assert_op(
+            &[Op::VecUn {
+                op: VecUnOp::Floor,
+                count: 5,
+                dst: 10,
+                src: 5,
+            }],
+            &[Tag::VecUn],
+        );
+
+        let vector_cases: Vec<(Op, Vec<u8>)> = vec![
+            (
+                Op::VecMov {
+                    count: 3,
+                    dst: 10,
+                    src: 5,
+                },
+                vec![Tag::VecMov],
+            ),
+            (
+                Op::VecMov {
+                    count: 3,
+                    dst: 5,
+                    src: 6,
+                },
+                vec![Tag::VecMov],
+            ),
+            (
+                Op::VecMaskedMov {
+                    count: 3,
+                    dst: 10,
+                    src: 5,
+                },
+                vec![Tag::VecMaskedMov],
+            ),
+            (
+                Op::VecFmaddS {
+                    count: 3,
+                    dst: 10,
+                    a: 5,
+                    s: 1,
+                    c: 6,
+                },
+                vec![Tag::VecFmaddS],
+            ),
+            (
+                Op::VecFmaddS {
+                    count: 5,
+                    dst: 10,
+                    a: 5,
+                    s: 1,
+                    c: 6,
+                },
+                vec![Tag::VecFmaddS],
+            ),
+            (
+                Op::VecFmaddS {
+                    count: 2,
+                    dst: 10,
+                    a: 5,
+                    s: 10,
+                    c: 6,
+                },
+                vec![Tag::VecFmaddS],
+            ),
+            (
+                Op::VecFmsubS {
+                    count: 3,
+                    dst: 10,
+                    a: 5,
+                    s: 1,
+                    c: 6,
+                },
+                vec![Tag::VecFmsubS],
+            ),
+            (
+                Op::VecSelect {
+                    count: 3,
+                    dst: 10,
+                    cond: 1,
+                    t: 5,
+                    f: 6,
+                },
+                vec![Tag::VecSelect],
+            ),
+            (
+                Op::VecClampS {
+                    dst: 10,
+                    src: 5,
+                    lo: 1,
+                    hi: 2,
+                    count: 3,
+                },
+                vec![Tag::VecClampS],
+            ),
+            (
+                Op::VecMixS {
+                    dst: 10,
+                    a: 5,
+                    b: 6,
+                    t: 1,
+                    count: 3,
+                },
+                vec![Tag::VecMixS],
+            ),
+            (
+                Op::VecFmadd {
+                    count: 3,
+                    dst: 10,
+                    a: 5,
+                    b: 6,
+                    c: 7,
+                },
+                vec![Tag::VecFmadd],
+            ),
+            (
+                Op::VecMaskedFmaddS {
+                    count: 3,
+                    dst: 10,
+                    a: 5,
+                    s: 1,
+                    c: 6,
+                },
+                vec![Tag::VecMaskedFmaddS],
+            ),
+            (
+                Op::LoadRegIndexed {
+                    dst: 10,
+                    base: 20,
+                    idx: 1,
+                    stride: 2,
+                    len: 3,
+                },
+                vec![Tag::LoadRegIndexed],
+            ),
+            (
+                Op::LoadRegIndexed {
+                    dst: 10,
+                    base: 20,
+                    idx: 1,
+                    stride: 2,
+                    len: 0,
+                },
+                vec![Tag::LoadRegIndexed],
+            ),
+            (
+                Op::ArgDot3 {
+                    dst: 10,
+                    dir: 20,
+                    base: 30,
+                    score: u16::MAX,
+                    count: 4,
+                    cmp: CmpOp::Gt,
+                },
+                vec![Tag::ArgDot3],
+            ),
+            (
+                Op::ArgDot3 {
+                    dst: 10,
+                    dir: 20,
+                    base: 30,
+                    score: 40,
+                    count: 3,
+                    cmp: CmpOp::Lt,
+                },
+                vec![Tag::ArgDot3],
+            ),
+            (
+                Op::ReduceDot3 {
+                    dst: 10,
+                    dir: 20,
+                    base: 30,
+                    count: 4,
+                    is_min: false,
+                },
+                vec![Tag::ReduceDot3],
+            ),
+            (
+                Op::ReduceDot3 {
+                    dst: 10,
+                    dir: 20,
+                    base: 30,
+                    count: 3,
+                    is_min: true,
+                },
+                vec![Tag::ReduceDot3],
+            ),
+        ];
+        for (op, tags) in vector_cases {
+            assert_op(&[op], &tags);
+        }
+        // `Sub` alone is not the fused arm; pair it with a non-fast `MulAdd` to hit it.
+        assert_op(
+            &[
+                Op::Sub {
+                    dst: 10,
+                    a: 1,
+                    b: 2,
+                },
+                Op::MulAdd {
+                    dst: 11,
+                    a: 3,
+                    b: 4,
+                    c: 5,
+                },
+            ],
+            &[Tag::SubMulAdd],
+        );
+        assert_op(
+            &[
+                Op::Sub {
+                    dst: 10,
+                    a: 1,
+                    b: 2,
+                },
+                Op::MulAdd {
+                    dst: 11,
+                    a: 10,
+                    b: 4,
+                    c: 5,
+                },
+            ],
+            &[Tag::SubMulAdd],
+        );
     }
 }

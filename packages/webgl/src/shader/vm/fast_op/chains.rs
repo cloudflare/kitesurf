@@ -3,10 +3,12 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::super::{
-    activate, cross3_lanes, exec_vec_op, mask_from_nonzero, push_depth, reflect3_lanes,
-    scale_deriv, smoothstep_lanes, st, st_set, FastRegs, LaneMasks, RegFile, FAST_REG_CAP,
+    activate, cross3_lanes, exec_unary_transcendental, exec_vec_op, mask_from_nonzero, push_depth,
+    reflect3_lanes, scale_deriv, smoothstep_lanes, st, st_set, Ctx, FastRegs, LaneMasks, Outs,
+    RegFile, FAST_REG_CAP,
 };
-use super::math_ops::{cmp_mask_byte, dot3};
+use super::math_ops::{cmp_mask_byte, dot3, exec_mul_add_unary_sin_fast};
+use super::vec_ops::exec_vec_op_fast;
 use super::{FastOp, Tag};
 use crate::math::{Lane16, Lane4};
 use crate::shader::ir::{Op, VecBinOp};
@@ -662,6 +664,358 @@ pub(super) fn exec_dot3_max(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     quad!(1);
     quad!(2);
     quad!(3);
+}
+
+/// Cold packed arms (fused ALU, mask-stack, vector-move/mix, store-output and conditional-move
+/// forms) that share one outlined body so `run` stays compact. Returns target, `sp`,
+/// `all_active` and a back-jump flag packed into one `u64`; `u32::MAX` means no branch.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exec_rare_arm(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    masks: &mut LaneMasks,
+    ctx: &Ctx<'_>,
+    outs: &mut Outs<'_>,
+    op: FastOp,
+    sp: usize,
+    all_alive: bool,
+    all_active: bool,
+) -> u64 {
+    let mut sp = sp;
+    let mut all_active = all_active;
+    let mut back = 0u64;
+    let target = match op.tag() {
+        Tag::AddMul => {
+            let mut regs = FastRegs(regs);
+            let (a, b, c, d, e) = (op.ra(), op.rb(), op.rc(), op.rd(), op.re());
+            let bimm = u16::from(op.imm() as u8);
+            let t = {
+                let bv = regs.rd(b);
+                let cv = if c == b { bv } else { regs.rd(c) };
+                bv.add(cv)
+            };
+            // Resolve both factors from the pre-store register file, so only the result and
+            // its two operands stay live instead of the four source copies.
+            if op.imm() & 0x8000 != 0 {
+                let r = if bimm == a { t } else { regs.rd(bimm) };
+                regs.wr(a, t);
+                regs.wr(d, t.mul(r));
+            } else {
+                let l = if e == a { t } else { regs.rd(e) };
+                let r = if bimm == e {
+                    l
+                } else if bimm == a {
+                    t
+                } else {
+                    regs.rd(bimm)
+                };
+                regs.wr(a, t);
+                regs.wr(d, l.mul(r));
+            }
+            None
+        }
+        Tag::GtGt => {
+            let mut regs = FastRegs(regs);
+            let v = regs.rd(op.rb()).gt(regs.rd(op.rc()));
+            regs.wr(op.ra(), v);
+            let b2 = u16::from(op.imm() as u8);
+            let v2 = regs.rd(op.re()).gt(regs.rd(b2));
+            regs.wr(op.rd(), v2);
+            None
+        }
+        Tag::SubDivClamp => {
+            let mut regs = FastRegs(regs);
+            let b = regs.rd(op.rb());
+            let c = regs.rd(op.rc());
+            let t = b.sub(c);
+            regs.wr(op.ra(), t);
+            let q = t.div(regs.rd(op.re()));
+            regs.wr(op.rd(), q);
+            let lo = regs.rd(u16::from(op.imm() as u8));
+            let hi = regs.rd(u16::from((op.imm() >> 8) as u8));
+            let v = q.max(lo).min(hi);
+            regs.wr(op.ra(), v);
+            None
+        }
+        Tag::MulMaskedMulAdd => {
+            let mut regs = FastRegs(regs);
+            let m = regs.rd(op.rb()).mul(regs.rd(op.rc()));
+            regs.wr(op.ra(), m);
+            let lo = u16::from(op.imm() as u8);
+            let hi = u16::from((op.imm() >> 8) as u8);
+            let v = regs.rd(op.re()).mul_add(regs.rd(lo), regs.rd(hi));
+            let out = if all_active {
+                v
+            } else {
+                Lane16::select(masks.active, v, regs.rd(op.rd()))
+            };
+            regs.wr(op.rd(), out);
+            None
+        }
+        Tag::MaskedAddMaskedMulAdd => {
+            let mut regs = FastRegs(regs);
+            let v = regs.rd(op.rb()).add(regs.rd(op.rc()));
+            let out = if all_active {
+                v
+            } else {
+                Lane16::select(masks.active, v, regs.rd(op.ra()))
+            };
+            regs.wr(op.ra(), out);
+            let lo = u16::from(op.imm() as u8);
+            let hi = u16::from((op.imm() >> 8) as u8);
+            let e = regs.rd(op.re());
+            let l = regs.rd(lo);
+            let h = regs.rd(hi);
+            let v2 = e.mul_add(l, h);
+            let out2 = if all_active {
+                v2
+            } else {
+                let old2 = if op.rd() == lo {
+                    l
+                } else if op.rd() == hi {
+                    h
+                } else if op.rd() == op.re() {
+                    e
+                } else {
+                    regs.rd(op.rd())
+                };
+                Lane16::select(masks.active, v2, old2)
+            };
+            regs.wr(op.rd(), out2);
+            None
+        }
+        Tag::MaskPopMaskedAddLoopEnd => {
+            let mut regs = FastRegs(regs);
+            let popped = sp > 0;
+            let (active1, all1) = if popped {
+                sp -= 1;
+                let parent = st(&masks.stack, sp);
+                let active1 = activate(parent, masks.retired, all_alive);
+                let all1 = active1.mask_all();
+                (active1, all1)
+            } else {
+                (masks.active, all_active)
+            };
+            let b = regs.rd(op.rb());
+            let c = if op.rc() == op.rb() {
+                b
+            } else {
+                regs.rd(op.rc())
+            };
+            let v = b.add(c);
+            let out = if all1 {
+                v
+            } else {
+                let old = if op.ra() == op.rb() {
+                    b
+                } else if op.ra() == op.rc() {
+                    c
+                } else {
+                    regs.rd(op.ra())
+                };
+                Lane16::select(active1, v, old)
+            };
+            regs.wr(op.ra(), out);
+            if sp > 0 {
+                sp -= 1;
+                let parent = st(&masks.stack, sp);
+                let active = activate(parent, masks.retired, all_alive);
+                all_active = active.mask_all();
+                masks.active = active;
+            } else if popped {
+                masks.active = active1;
+                all_active = all1;
+            }
+            back = 1;
+            Some(u32::from(op.imm()))
+        }
+        Tag::OrMaskedClearIf => {
+            let (a, b, c, d, e) = (op.ra(), op.rb(), op.rc(), op.rd(), op.re());
+            macro_rules! quad {
+                ($q:expr) => {{
+                    let q = $q;
+                    let v = regs[usize::from(b)].0[q].or(regs[usize::from(c)].0[q]);
+                    regs[usize::from(a)].0[q] = v;
+                    let mask = masks.active.0[q].and(regs[usize::from(e)].0[q].ne(Lane4::zero()));
+                    let old = regs[usize::from(d)].0[q];
+                    regs[usize::from(d)].0[q] = old.andnot(mask);
+                }};
+            }
+            quad!(0);
+            quad!(1);
+            quad!(2);
+            quad!(3);
+            None
+        }
+        Tag::VecMaskedMov => {
+            let dst = op.a();
+            let src = op.b();
+            if all_active {
+                unroll4!(
+                    op.d(),
+                    |i| {
+                        let s = usize::from(src.wrapping_add(i as u8));
+                        let d = usize::from(dst.wrapping_add(i as u8));
+                        let v0 = regs[s].0[0];
+                        let v1 = regs[s].0[1];
+                        let v2 = regs[s].0[2];
+                        let v3 = regs[s].0[3];
+                        regs[d].0[0] = v0;
+                        regs[d].0[1] = v1;
+                        regs[d].0[2] = v2;
+                        regs[d].0[3] = v3;
+                    },
+                    {
+                        exec_vec_op_fast(&mut regs[..], &masks.active, op, all_active);
+                    }
+                );
+            } else {
+                let active = masks.active;
+                unroll4!(
+                    op.d(),
+                    |i| {
+                        let s = usize::from(src.wrapping_add(i as u8));
+                        let d = usize::from(dst.wrapping_add(i as u8));
+                        let v = regs[s];
+                        let old = regs[d];
+                        regs[d] = Lane16::select(active, v, old);
+                    },
+                    {
+                        exec_vec_op_fast(&mut regs[..], &masks.active, op, all_active);
+                    }
+                );
+            }
+            None
+        }
+        Tag::MulAddUnary => {
+            if (op.imm() >> 8) as u8 == 0 && op.imm() as u8 == op.a() {
+                exec_mul_add_unary_sin_fast(regs, &masks.active, all_active, op);
+            } else {
+                let mut regs = FastRegs(regs);
+                let v = regs.rd(op.rb()).mul_add(regs.rd(op.rc()), regs.rd(op.rd()));
+                regs.wr(op.ra(), v);
+                exec_unary_transcendental(
+                    &mut regs,
+                    (op.imm() >> 8) as u8,
+                    u16::from(op.e()),
+                    u16::from(op.imm() as u8),
+                    &masks.active,
+                );
+            }
+            None
+        }
+        Tag::VecMixS => {
+            let mut regs = FastRegs(regs);
+            let t = regs.rd(op.rd());
+            unroll4!(
+                op.re(),
+                |i| {
+                    let a = regs.rd(op.rb() + i);
+                    let v = regs.rd(op.rc() + i).sub(a).mul_add(t, a);
+                    regs.wr(op.ra() + i, v);
+                },
+                {
+                    exec_vec_op_fast(regs.as_mut_slice(), &masks.active, op, all_active);
+                }
+            );
+            None
+        }
+        Tag::MaskedAdd => {
+            let mut regs = FastRegs(regs);
+            let b = regs.rd(op.rb());
+            let c = if op.rc() == op.rb() {
+                b
+            } else {
+                regs.rd(op.rc())
+            };
+            let v = b.add(c);
+            let out = if all_active {
+                v
+            } else {
+                let old = if op.ra() == op.rb() {
+                    b
+                } else if op.ra() == op.rc() {
+                    c
+                } else {
+                    regs.rd(op.ra())
+                };
+                Lane16::select(masks.active, v, old)
+            };
+            regs.wr(op.ra(), out);
+            None
+        }
+        Tag::MaskPush => {
+            let next = st(&masks.stack, sp).and(mask_from_nonzero(regs[usize::from(op.a())]));
+            push_depth(&mut sp);
+            st_set(&mut masks.stack, sp, next);
+            let active = if all_alive {
+                next
+            } else {
+                next.andnot(masks.retired)
+            };
+            let any = active.mask_any();
+            all_active = any && active.mask_all();
+            masks.active = active;
+            if !any {
+                Some(u32::from(op.imm()))
+            } else {
+                None
+            }
+        }
+        Tag::IfCmpMov => {
+            let next = st(&masks.stack, sp).and(cmp_mask_byte(
+                op.c(),
+                regs[usize::from(op.a())],
+                regs[usize::from(op.b())],
+            ));
+            push_depth(&mut sp);
+            st_set(&mut masks.stack, sp, next);
+            let active = if all_alive {
+                next
+            } else {
+                next.andnot(masks.retired)
+            };
+            let any = active.mask_any();
+            all_active = any && active.mask_all();
+            masks.active = active;
+            if !any {
+                Some(u32::from(op.imm()))
+            } else {
+                let mut regs = FastRegs(regs);
+                let v = regs.rd(op.re());
+                let old = regs.rd(op.rd());
+                regs.wr(
+                    op.rd(),
+                    if all_active {
+                        v
+                    } else {
+                        Lane16::select(active, v, old)
+                    },
+                );
+                None
+            }
+        }
+        Tag::StoreOutput => {
+            let value = regs[usize::from(op.a())];
+            let slot = usize::from(op.imm());
+            if ctx.fragment {
+                if let Some(out) = outs.frag.as_mut().and_then(|out| out.get_mut(slot / 4)) {
+                    if all_active {
+                        out[slot % 4] = value;
+                    } else {
+                        let old = out[slot % 4];
+                        out[slot % 4] = Lane16::select(masks.active, value, old);
+                    }
+                }
+            } else if let Some(out) = outs.vert.as_mut().and_then(|out| out.get_mut(slot)) {
+                *out = value;
+            }
+            None
+        }
+        _ => None,
+    };
+    let target = target.unwrap_or(u32::MAX);
+    u64::from(target) | ((sp as u64 & 0xFF) << 32) | (u64::from(all_active) << 40) | (back << 41)
 }
 
 /// The wide vector body for a `VecBin`/`VecUn` opcode with no inline packed arm: unreachable for
