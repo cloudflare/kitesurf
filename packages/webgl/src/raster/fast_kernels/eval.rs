@@ -80,7 +80,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
         active,
         fast_unit: None,
     };
-    if tape.uv_delta_count != 0 {
+    if FUSED && tape.uv_delta_count != 0 {
         run_ctx.deltas.resolve_into(tape, uniforms);
     }
     let cache_fast_unit = FUSED || tape.multi_sample();
@@ -181,34 +181,17 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 } else {
                     None
                 };
-                if op.kind() & 0x80 != 0 {
-                    let packed = tape.uv_ops.get(uv_i).copied().unwrap_or(0);
-                    uv_i += 1;
-                    tape_sample2d_shift(
-                        regs,
-                        op,
-                        packed,
-                        inputs,
-                        uniforms,
-                        samplers,
-                        active,
-                        tape,
-                        &run_ctx.deltas,
-                        unit,
-                    );
-                } else {
-                    tape_sample2d(
-                        regs,
-                        op.head_key(),
-                        sampler,
-                        inputs,
-                        uniforms,
-                        consts,
-                        samplers,
-                        active,
-                        unit,
-                    );
-                }
+                tape_sample2d(
+                    regs,
+                    op.head_key(),
+                    sampler,
+                    inputs,
+                    uniforms,
+                    consts,
+                    samplers,
+                    active,
+                    unit,
+                );
             }
             K_DISCARD_IF => {
                 if let Some(m) = discard_mask.as_deref_mut() {
@@ -220,13 +203,18 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                     tape_discard_cmp(&*regs, op, inputs, uniforms, consts, active, m);
                 }
             }
-            K_VMULS | K_VADD | K_VSUB | K_VMUL => {
+            K_VMULS => {
                 if op.kind() & 0x80 != 0 {
                     if !tape_vmul_chain(regs, op, inputs, uniforms, consts) {
                         return false;
                     }
-                } else if kind == K_VMULS {
-                    if !tape_vmuls(regs, op, inputs, uniforms, consts) {
+                } else if !tape_vmuls(regs, op, inputs, uniforms, consts) {
+                    return false;
+                }
+            }
+            K_VADD | K_VSUB | K_VMUL => {
+                if op.kind() & 0x80 != 0 {
+                    if !tape_vmul_chain(regs, op, inputs, uniforms, consts) {
                         return false;
                     }
                 } else if !tape_vbin(regs, op, inputs, uniforms, consts) {
@@ -253,8 +241,13 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                     return false;
                 }
             }
-            K_VFMADDS | K_MULADD => {
-                if kind == K_MULADD && op.kind() & 0x80 != 0 {
+            K_VFMADDS => {
+                if !tape_vfmadds(regs, op.head_key(), op.c(), inputs, uniforms, consts) {
+                    return false;
+                }
+            }
+            K_MULADD => {
+                if op.kind() & 0x80 != 0 {
                     tape_sin_madd(regs, op, inputs, uniforms, consts);
                 } else if !tape_vfmadds(regs, op.head_key(), op.c(), inputs, uniforms, consts) {
                     return false;
@@ -303,6 +296,20 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                         }
                         code if (EXT_VNEG..=EXT_VCOS).contains(&code) => {
                             if !tape_vec_unary(regs, op, inputs, uniforms, consts) {
+                                return false;
+                            }
+                        }
+                        code if (EXT_VSTEPS..=EXT_VSTEPR).contains(&code)
+                            && op.kind() & 0x60 == 0 =>
+                        {
+                            if !tape_scalar_step(
+                                regs,
+                                op.head_key(),
+                                code,
+                                inputs,
+                                uniforms,
+                                consts,
+                            ) {
                                 return false;
                             }
                         }

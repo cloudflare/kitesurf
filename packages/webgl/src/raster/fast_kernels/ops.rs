@@ -796,51 +796,6 @@ pub(super) fn tape_sample2d(
     );
 }
 
-/// Evaluates a plain 2D sample at base UVs shifted by scalar or per-lane deltas.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn tape_sample2d_shift(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    packed: u8,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    samplers: &dyn TextureSampler,
-    active: &Lane16,
-    tape: &MicroTape,
-    deltas: &UvDeltas,
-    unit: Option<&Fast2DUnit<'_>>,
-) {
-    let mask = MAX_TEMPS - 1;
-    let dst = op.dst() as usize & mask;
-    let u = uv_coord(
-        op.a(),
-        packed & 0x0f,
-        regs,
-        mask,
-        tape,
-        inputs,
-        uniforms,
-        deltas,
-    );
-    let v = uv_coord(
-        op.b(),
-        packed >> 4,
-        regs,
-        mask,
-        tape,
-        inputs,
-        uniforms,
-        deltas,
-    );
-    let sampler = op.c();
-    if let Some(out) = regs.get_mut(dst..dst + 4).and_then(|s| s.try_into().ok()) {
-        sample_2d_16_with(unit, samplers, sampler, &u, &v, active, out);
-        return;
-    }
-    tape_sample2d_wrapped(regs, dst, sampler, &u, &v, samplers, active, unit);
-}
-
 /// Slow sample path for input, uniform, const or overlapping-destination operands.
 #[cold]
 #[inline(never)]
@@ -1628,23 +1583,11 @@ pub(super) fn tape_dot3(
     let Some(b) = resolve_run3(op.b(), head, tail, dst, 1, inputs, uniforms, consts) else {
         return false;
     };
-    let addend = if op.kind() & 0x80 != 0 {
-        let Some(c) = resolve_run1(op.c(), head, tail, dst, 1, inputs, uniforms, consts) else {
-            return false;
-        };
-        Some(c)
-    } else {
-        None
-    };
     let mut quads = [Lane4::zero(); 4];
     for (q, slot) in quads.iter_mut().enumerate() {
         let av = a.quad(q);
         let bv = b.quad(q);
-        let mut d = av[0].mul(bv[0]).add(av[1].mul(bv[1])).add(av[2].mul(bv[2]));
-        if let Some(c) = addend {
-            d = d.add(c.quad(q));
-        }
-        *slot = d;
+        *slot = av[0].mul(bv[0]).add(av[1].mul(bv[1])).add(av[2].mul(bv[2]));
     }
     out[0] = Lane16(quads);
     true
@@ -1680,13 +1623,12 @@ fn norm3_pair(a: [Lane4; 3], b: [Lane4; 3]) -> ([Lane4; 3], [Lane4; 3]) {
 /// Writes two normalized quads into consecutive quad slots of `out`.
 #[inline(always)]
 fn norm3_store_pair(out: &mut [Lane16; 3], q: usize, a: [Lane4; 3], b: [Lane4; 3]) {
-    let (lo, hi) = (q & 3, (q + 1) & 3);
-    out[0].0[lo] = a[0];
-    out[1].0[lo] = a[1];
-    out[2].0[lo] = a[2];
-    out[0].0[hi] = b[0];
-    out[1].0[hi] = b[1];
-    out[2].0[hi] = b[2];
+    out[0].0[q] = a[0];
+    out[1].0[q] = a[1];
+    out[2].0[q] = a[2];
+    out[0].0[q + 1] = b[0];
+    out[1].0[q + 1] = b[1];
+    out[2].0[q + 1] = b[2];
 }
 
 /// Broadcasts one normalized quad into all four quad slots of `out`.
@@ -1746,39 +1688,43 @@ pub(super) fn tape_norm3(
     true
 }
 
-/// Splats a resolved scalar three-lane run into three broadcast quads.
+/// Resolves one operand's quads `q` and `q + 1` as three components, splatting scalar runs.
 #[inline(always)]
-fn splat3(s: &[f32; 3]) -> [Lane4; 3] {
-    [
-        Lane4::splat_f32(s[0]),
-        Lane4::splat_f32(s[1]),
-        Lane4::splat_f32(s[2]),
-    ]
+fn run3_quad_pair(run: &Run3, q: usize) -> ([Lane4; 3], [Lane4; 3]) {
+    match run {
+        Run3::Lanes(s) => (
+            [s[0].0[q], s[1].0[q], s[2].0[q]],
+            [s[0].0[q + 1], s[1].0[q + 1], s[2].0[q + 1]],
+        ),
+        Run3::Scalars(s) => {
+            let v = [
+                Lane4::splat_f32(s[0]),
+                Lane4::splat_f32(s[1]),
+                Lane4::splat_f32(s[2]),
+            ];
+            (v, v)
+        }
+    }
 }
 
-/// Normalizes two pairs of summed quads, issuing both square roots and divides together.
+/// Adds, normalizes and stores one pair of quads `q` and `q + 1` from two resolved runs.
 #[inline(always)]
-fn norm3_norm_pair(m0: [Lane4; 3], m1: [Lane4; 3]) -> ([Lane4; 3], [Lane4; 3]) {
-    let lim = Lane4::splat_f32(1e-8);
-    let one = Lane4::splat_f32(1.0);
-    let d0 = m0[0].mul(m0[0]).add(m0[1].mul(m0[1])).add(m0[2].mul(m0[2]));
-    let d1 = m1[0].mul(m1[0]).add(m1[1].mul(m1[1])).add(m1[2].mul(m1[2]));
-    let r0 = d0.max(lim).sqrt();
-    let r1 = d1.max(lim).sqrt();
-    let i0 = one.div(r0);
-    let i1 = one.div(r1);
-    (
-        [m0[0].mul(i0), m0[1].mul(i0), m0[2].mul(i0)],
-        [m1[0].mul(i1), m1[1].mul(i1), m1[2].mul(i1)],
-    )
-}
-
-/// Normalizes one summed quad into its three channels.
-#[inline(always)]
-fn norm3_norm_quad(m: [Lane4; 3]) -> [Lane4; 3] {
-    let d = m[0].mul(m[0]).add(m[1].mul(m[1])).add(m[2].mul(m[2]));
-    let inv = d.max(Lane4::splat_f32(1e-8)).rsqrt();
-    [m[0].mul(inv), m[1].mul(inv), m[2].mul(inv)]
+fn norm3_bin_pair(a: &Run3, b: &Run3, out: &mut [Lane16; 3], sign: Lane4, q: usize) {
+    let (a0, a1) = run3_quad_pair(a, q);
+    let (b0, b1) = run3_quad_pair(b, q);
+    let (n0, n1) = norm3_pair(
+        [
+            a0[0].add(b0[0].xor(sign)),
+            a0[1].add(b0[1].xor(sign)),
+            a0[2].add(b0[2].xor(sign)),
+        ],
+        [
+            a1[0].add(b1[0].xor(sign)),
+            a1[1].add(b1[1].xor(sign)),
+            a1[2].add(b1[2].xor(sign)),
+        ],
+    );
+    norm3_store_pair(out, q, n0, n1);
 }
 
 #[inline(never)]
@@ -1811,71 +1757,8 @@ pub(super) fn tape_norm3_bin(
         return false;
     };
     let sign = Lane4::splat_f32(f32::from_bits(sign_bits));
-    match (&a, &b) {
-        (Run3::Lanes(a), Run3::Lanes(b)) => {
-            for q in (0..4).step_by(2) {
-                let (lo, hi) = (q & 3, (q + 1) & 3);
-                let m0 = [
-                    a[0].0[lo].add(b[0].0[lo].xor(sign)),
-                    a[1].0[lo].add(b[1].0[lo].xor(sign)),
-                    a[2].0[lo].add(b[2].0[lo].xor(sign)),
-                ];
-                let m1 = [
-                    a[0].0[hi].add(b[0].0[hi].xor(sign)),
-                    a[1].0[hi].add(b[1].0[hi].xor(sign)),
-                    a[2].0[hi].add(b[2].0[hi].xor(sign)),
-                ];
-                let (n0, n1) = norm3_norm_pair(m0, m1);
-                norm3_store_pair(out, q, n0, n1);
-            }
-        }
-        (Run3::Lanes(a), Run3::Scalars(s)) => {
-            let b = splat3(s);
-            let b = [b[0].xor(sign), b[1].xor(sign), b[2].xor(sign)];
-            for q in (0..4).step_by(2) {
-                let (lo, hi) = (q & 3, (q + 1) & 3);
-                let m0 = [
-                    a[0].0[lo].add(b[0]),
-                    a[1].0[lo].add(b[1]),
-                    a[2].0[lo].add(b[2]),
-                ];
-                let m1 = [
-                    a[0].0[hi].add(b[0]),
-                    a[1].0[hi].add(b[1]),
-                    a[2].0[hi].add(b[2]),
-                ];
-                let (n0, n1) = norm3_norm_pair(m0, m1);
-                norm3_store_pair(out, q, n0, n1);
-            }
-        }
-        (Run3::Scalars(s), Run3::Lanes(b)) => {
-            let a = splat3(s);
-            for q in (0..4).step_by(2) {
-                let (lo, hi) = (q & 3, (q + 1) & 3);
-                let m0 = [
-                    a[0].add(b[0].0[lo].xor(sign)),
-                    a[1].add(b[1].0[lo].xor(sign)),
-                    a[2].add(b[2].0[lo].xor(sign)),
-                ];
-                let m1 = [
-                    a[0].add(b[0].0[hi].xor(sign)),
-                    a[1].add(b[1].0[hi].xor(sign)),
-                    a[2].add(b[2].0[hi].xor(sign)),
-                ];
-                let (n0, n1) = norm3_norm_pair(m0, m1);
-                norm3_store_pair(out, q, n0, n1);
-            }
-        }
-        (Run3::Scalars(sa), Run3::Scalars(sb)) => {
-            let a = splat3(sa);
-            let b = splat3(sb);
-            let m = [
-                a[0].add(b[0].xor(sign)),
-                a[1].add(b[1].xor(sign)),
-                a[2].add(b[2].xor(sign)),
-            ];
-            norm3_store_all(out, norm3_norm_quad(m));
-        }
+    for q in (0..4).step_by(2) {
+        norm3_bin_pair(&a, &b, out, sign, q);
     }
     true
 }
@@ -1989,19 +1872,10 @@ pub(super) fn tape_cold_op(
             let a = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
             let b = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
             let mut out = [Lane4::zero(); 4];
-            if op.kind() & 0x80 != 0 {
-                let acc = quads_of(lane_src(op.c(), 0, regs, mask, inputs, uniforms, consts));
-                let one = Lane4::splat_f32(1.0);
-                for q in 0..4 {
-                    out[q] = acc[q].add(b[q].ge(a[q]).and(one));
-                }
-                regs[dst] = Lane16(out);
-            } else {
-                for q in 0..4 {
-                    out[q] = a[q].and(b[q]);
-                }
-                regs[dst] = Lane16(out);
+            for q in 0..4 {
+                out[q] = a[q].and(b[q]);
             }
+            regs[dst] = Lane16(out);
         }
         K_VFMADD => {
             for k in 0..width {
@@ -2524,22 +2398,6 @@ pub(super) fn tape_scalar_unary(
     if width != 1 || dst + width > MAX_TEMPS {
         return false;
     }
-    let code = op.c();
-    if matches!(code, EXT_FLOOR | EXT_FRACT) {
-        let v = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
-        let mut out = [Lane4::zero(); 4];
-        if code == EXT_FLOOR {
-            for q in 0..4 {
-                out[q] = v[q].floor();
-            }
-        } else {
-            for q in 0..4 {
-                out[q] = v[q].fract();
-            }
-        }
-        regs[dst] = Lane16(out);
-        return true;
-    }
     for q in 0..4 {
         if !tape_scalar_unary_quad(regs, dst, q, op, inputs, uniforms, consts) {
             return false;
@@ -2610,6 +2468,34 @@ pub(super) fn tape_vec_unary(
             }
         }
     }
+    true
+}
+
+/// Evaluates one scalar `step(edge, x)` (`EXT_VSTEPS`) or `step(x, edge)` (`EXT_VSTEPR`)
+/// lane, matching the broadcast-op loop without its bounds checks.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tape_scalar_step(
+    regs: &mut TapeRegs,
+    head: u32,
+    code: u8,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    if head & 0x60 != 0 {
+        return false;
+    }
+    let dst = usize::from((head >> 8) as u8) & (MAX_TEMPS - 1);
+    let a = lane16_src((head >> 16) as u8, 0, regs, inputs, uniforms, consts);
+    let b = lane16_src((head >> 24) as u8, 0, regs, inputs, uniforms, consts);
+    let one = Lane16::splat_f32(1.0);
+    let cmp = match code {
+        EXT_VSTEPS => b.ge(a),
+        EXT_VSTEPR => a.ge(b),
+        _ => return false,
+    };
+    regs[dst] = cmp.and(one);
     true
 }
 
