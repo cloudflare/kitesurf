@@ -546,6 +546,11 @@ fn srgb_fbo_round_trips_through_sampling_and_reports_its_encoding() {
         constants::UNSIGNED_BYTE,
         None,
     );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::LINEAR as i32,
+    );
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     let fbo = ctx.create_framebuffer();
     ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
@@ -693,9 +698,9 @@ fn read_pixels_typed_caps_the_source_read_before_allocating() {
 fn tex_image_3d_integer_source_charges_16_bytes_per_texel() {
     let mut ctx = context(GlApi::WebGl2);
     let tex = ctx.create_texture();
-    ctx.bind_texture(constants::TEXTURE_3D, tex);
+    ctx.bind_texture(constants::TEXTURE_2D_ARRAY, tex);
     ctx.tex_image_3d(
-        constants::TEXTURE_3D,
+        constants::TEXTURE_2D_ARRAY,
         0,
         constants::RGBA8,
         2048,
@@ -709,9 +714,9 @@ fn tex_image_3d_integer_source_charges_16_bytes_per_texel() {
 
     // Negative control: a small integer upload still fits the budget.
     let small = ctx.create_texture();
-    ctx.bind_texture(constants::TEXTURE_3D, small);
+    ctx.bind_texture(constants::TEXTURE_2D_ARRAY, small);
     ctx.tex_image_3d(
-        constants::TEXTURE_3D,
+        constants::TEXTURE_2D_ARRAY,
         0,
         constants::RGBA8,
         256,
@@ -3426,4 +3431,438 @@ fn compact_formats_store_narrow_texels_and_round_trip_exactly() {
         }
         other => panic!("expected F32 storage, got {other:?}"),
     }
+}
+
+#[test]
+fn gl_default_texture_state_and_tex_parameter_api_rules() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MIN_FILTER),
+        ParameterValue::Int(constants::NEAREST_MIPMAP_LINEAR as i32)
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let sampler = ctx.create_sampler();
+    assert_eq!(
+        ctx.samplers.get(&sampler).expect("sampler").mip_filter,
+        MipFilterMode::Linear
+    );
+
+    // WebGL 2 allows TEXTURE_WRAP_R on TEXTURE_2D and reports immutability state.
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_WRAP_R,
+        constants::CLAMP_TO_EDGE as i32,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_WRAP_R),
+        ParameterValue::Int(constants::CLAMP_TO_EDGE as i32)
+    );
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_IMMUTABLE_FORMAT),
+        ParameterValue::Bool(false)
+    );
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_IMMUTABLE_LEVELS),
+        ParameterValue::Int(0)
+    );
+
+    let immutable = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, immutable);
+    ctx.tex_storage_2d(constants::TEXTURE_2D, 3, constants::RGBA8, 8, 8);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_IMMUTABLE_FORMAT),
+        ParameterValue::Bool(true)
+    );
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_IMMUTABLE_LEVELS),
+        ParameterValue::Int(3)
+    );
+
+    // Read-only pnames are rejected through both parameter entry points.
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_IMMUTABLE_FORMAT,
+        0,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    ctx.tex_parameterf(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_IMMUTABLE_LEVELS,
+        0.0,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+
+    // WebGL 1 rejects WebGL 2-only pnames, including float LOD and wrap R queries.
+    let mut gl1 = context(GlApi::WebGl1);
+    let tex1 = gl1.create_texture();
+    gl1.bind_texture(constants::TEXTURE_2D, tex1);
+    assert_eq!(
+        gl1.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MIN_FILTER),
+        ParameterValue::Int(constants::NEAREST_MIPMAP_LINEAR as i32)
+    );
+    assert_eq!(gl1.get_error(), constants::NO_ERROR);
+    for pname in [
+        constants::TEXTURE_WRAP_R,
+        constants::TEXTURE_BASE_LEVEL,
+        constants::TEXTURE_MAX_LEVEL,
+        constants::TEXTURE_MIN_LOD,
+        constants::TEXTURE_MAX_LOD,
+        constants::TEXTURE_COMPARE_MODE,
+        constants::TEXTURE_COMPARE_FUNC,
+        constants::TEXTURE_IMMUTABLE_FORMAT,
+        constants::TEXTURE_IMMUTABLE_LEVELS,
+    ] {
+        gl1.tex_parameteri(constants::TEXTURE_2D, pname, constants::REPEAT as i32);
+        assert_eq!(gl1.get_error(), constants::INVALID_ENUM, "set {pname:#x}");
+        assert_eq!(
+            gl1.get_tex_parameter(constants::TEXTURE_2D, pname),
+            ParameterValue::Unsupported,
+            "get {pname:#x}"
+        );
+        assert_eq!(gl1.get_error(), constants::INVALID_ENUM, "query {pname:#x}");
+    }
+    gl1.tex_parameterf(constants::TEXTURE_2D, constants::TEXTURE_MIN_LOD, 0.0);
+    assert_eq!(gl1.get_error(), constants::INVALID_ENUM);
+    // Negative control: WebGL 1 still accepts its own wrap parameters.
+    gl1.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_WRAP_T,
+        constants::CLAMP_TO_EDGE as i32,
+    );
+    assert_eq!(gl1.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn generate_mipmap_honors_base_and_max_levels_and_preserves_other_levels() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    let red = [255u8, 0, 0, 255].repeat(8 * 8);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        8,
+        8,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&red),
+    );
+    let green = [0u8, 255, 0, 255].repeat(4 * 4);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        1,
+        constants::RGBA8,
+        4,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&green),
+    );
+    let blue = [0u8, 0, 255, 255].repeat(2 * 2);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        2,
+        constants::RGBA8,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&blue),
+    );
+    let yellow = [255u8, 255, 0, 255];
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        3,
+        constants::RGBA8,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&yellow),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL, 1);
+    ctx.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_MAX_LEVEL, 2);
+    ctx.generate_mipmap(constants::TEXTURE_2D);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let texture = ctx.textures.get(&tex).expect("texture");
+    assert_eq!(texture.level_dims(0, 0), Some((8, 8)));
+    assert_eq!(texture.level_dims(0, 1), Some((4, 4)));
+    assert_eq!(texture.level_dims(0, 2), Some((2, 2)));
+    assert_eq!(texture.level_dims(0, 3), Some((1, 1)));
+    let red_px = texture.copy_rgba8(0, 0).expect("level 0").2;
+    assert_eq!(&red_px[..4], &[255, 0, 0, 255], "level 0 is preserved");
+    let level2 = texture.copy_rgba8(0, 2).expect("level 2").2;
+    assert!(
+        level2.chunks_exact(4).all(|px| px == [0, 255, 0, 255]),
+        "level 2 is derived from base level 1"
+    );
+    let level3 = texture.copy_rgba8(0, 3).expect("level 3").2;
+    assert_eq!(&level3[..4], &[255, 255, 0, 255], "level 3 is preserved");
+
+    // Negative control: base above max is INVALID_OPERATION and changes nothing.
+    ctx.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL, 2);
+    ctx.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_MAX_LEVEL, 1);
+    let before = ctx.textures.get(&tex).expect("texture").byte_size();
+    ctx.generate_mipmap(constants::TEXTURE_2D);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    assert_eq!(ctx.textures.get(&tex).expect("texture").byte_size(), before);
+}
+
+#[test]
+fn generate_mipmap_rejects_unrenderable_formats_but_allows_srgb8_alpha8() {
+    let mut ctx = context(GlApi::WebGl2);
+    for (internal, format, ty) in [
+        (
+            constants::DEPTH_COMPONENT32F,
+            constants::DEPTH_COMPONENT,
+            constants::FLOAT,
+        ),
+        (
+            constants::R8UI,
+            constants::RED_INTEGER,
+            constants::UNSIGNED_BYTE,
+        ),
+        (constants::SRGB8, constants::RGB, constants::UNSIGNED_BYTE),
+    ] {
+        let tex = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, tex);
+        ctx.tex_image_2d(constants::TEXTURE_2D, 0, internal, 4, 4, format, ty, None);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR, "upload {internal:#x}");
+        ctx.generate_mipmap(constants::TEXTURE_2D);
+        assert_eq!(
+            ctx.get_error(),
+            constants::INVALID_OPERATION,
+            "generate {internal:#x}"
+        );
+    }
+    let srgb = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, srgb);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::SRGB8_ALPHA8,
+        4,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.generate_mipmap(constants::TEXTURE_2D);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.textures.get(&srgb).expect("texture").mip_count(), 3);
+}
+
+#[test]
+fn tex_dimension_limits_and_storage_level_errors() {
+    let mut ctx = context(GlApi::WebGl2);
+    let max = ctx.max_allocatable_side();
+    let max_levels = (u32::BITS - max.leading_zeros()) as i32;
+    assert!(ctx.validate_tex_dims(TextureTarget::Tex2D, max_levels - 1, 1, 1, 1));
+    assert!(!ctx.validate_tex_dims(TextureTarget::Tex2D, max_levels, 1, 1, 1));
+    assert!(ctx.validate_tex_dims(TextureTarget::Tex2D, 1, (max >> 1) as i32, 1, 1));
+    assert!(!ctx.validate_tex_dims(TextureTarget::Tex2D, 1, (max >> 1) as i32 + 1, 1, 1));
+    assert!(!ctx.validate_tex_dims(TextureTarget::CubeMap, 0, 4, 2, 1));
+    assert!(ctx.validate_tex_dims(TextureTarget::CubeMap, 0, 4, 4, 1));
+    assert!(!ctx.validate_tex_dims(
+        TextureTarget::Tex2DArray,
+        0,
+        4,
+        4,
+        MAX_ARRAY_TEXTURE_LAYERS as i32 + 1
+    ));
+    assert!(ctx.validate_tex_dims(
+        TextureTarget::Tex2DArray,
+        0,
+        4,
+        4,
+        MAX_ARRAY_TEXTURE_LAYERS as i32
+    ));
+    assert!(!ctx.validate_tex_dims(TextureTarget::Tex2D, -1, 1, 1, 1));
+
+    // Public upload entry points map validation failures to INVALID_VALUE.
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        max_levels,
+        constants::RGBA8,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        1,
+        constants::RGBA8,
+        (max >> 1) as i32 + 1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    let cube = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_CUBE_MAP, cube);
+    ctx.tex_image_2d(
+        constants::TEXTURE_CUBE_MAP_POSITIVE_X,
+        0,
+        constants::RGBA8,
+        4,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+
+    // WebGL 1 rejects non-power-of-two dimensions above level 0.
+    let gl1 = context(GlApi::WebGl1);
+    assert!(!gl1.validate_tex_dims(TextureTarget::Tex2D, 1, 3, 2, 1));
+    assert!(gl1.validate_tex_dims(TextureTarget::Tex2D, 1, 2, 2, 1));
+    assert!(gl1.validate_tex_dims(TextureTarget::Tex2D, 0, 3, 2, 1));
+    let mut gl1 = context(GlApi::WebGl1);
+    let npot = gl1.create_texture();
+    gl1.bind_texture(constants::TEXTURE_2D, npot);
+    gl1.tex_image_2d(
+        constants::TEXTURE_2D,
+        1,
+        constants::RGBA8,
+        4,
+        3,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(gl1.get_error(), constants::INVALID_VALUE);
+
+    // texStorage2D too many levels is INVALID_OPERATION; oversize dimensions INVALID_VALUE.
+    let stored = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, stored);
+    ctx.tex_storage_2d(constants::TEXTURE_2D, 4, constants::RGBA8, 4, 4);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.tex_storage_2d(constants::TEXTURE_2D, 3, constants::RGBA8, 4, 4);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let oversize = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, oversize);
+    ctx.tex_storage_2d(
+        constants::TEXTURE_2D,
+        1,
+        constants::RGBA8,
+        max as i32 + 1,
+        1,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    let array = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D_ARRAY, array);
+    ctx.tex_storage_3d(constants::TEXTURE_2D_ARRAY, 5, constants::RGBA8, 8, 8, 2);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+}
+
+#[test]
+fn unpack_bounds_reject_overflowing_skips() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    let pixels = vec![0u8; 4 * 4 * 4];
+    ctx.pixel_storei(constants::UNPACK_ROW_LENGTH, 4);
+    ctx.pixel_storei(constants::UNPACK_SKIP_PIXELS, 3);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&pixels),
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    // Negative control: skip_pixels + width == row_length is accepted.
+    ctx.pixel_storei(constants::UNPACK_SKIP_PIXELS, 2);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&pixels),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    // Null uploads ignore unpack parameter constraints.
+    ctx.pixel_storei(constants::UNPACK_SKIP_PIXELS, 8);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // 3D uploads also bound skip_rows + height by the effective image height.
+    ctx.pixel_storei(constants::UNPACK_ROW_LENGTH, 0);
+    ctx.pixel_storei(constants::UNPACK_SKIP_PIXELS, 0);
+    ctx.pixel_storei(constants::UNPACK_IMAGE_HEIGHT, 2);
+    ctx.pixel_storei(constants::UNPACK_SKIP_ROWS, 1);
+    let vol = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, vol);
+    let volume = vec![0u8; 4 * 4 * 4 * 4];
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        2,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&volume),
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.pixel_storei(constants::UNPACK_SKIP_ROWS, 0);
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        2,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&volume),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // A 2D upload allows skip_rows greater than the upload height.
+    ctx.pixel_storei(constants::UNPACK_IMAGE_HEIGHT, 0);
+    ctx.pixel_storei(constants::UNPACK_SKIP_ROWS, 3);
+    let flat = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, flat);
+    let flat_data = vec![1u8; 16];
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&flat_data),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }

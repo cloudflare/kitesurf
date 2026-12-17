@@ -398,6 +398,15 @@ impl Default for SamplerState {
 }
 
 impl SamplerState {
+    /// WebGL default texture state: `TEXTURE_MIN_FILTER = NEAREST_MIPMAP_LINEAR`.
+    pub fn gl_default() -> Self {
+        Self {
+            min_filter: FilterMode::Nearest,
+            mip_filter: MipFilterMode::Linear,
+            ..Self::default()
+        }
+    }
+
     /// Reachable `(base, last)` level indices for a face holding `count` levels.
     #[inline(always)]
     pub fn level_range(&self, count: usize) -> (usize, usize) {

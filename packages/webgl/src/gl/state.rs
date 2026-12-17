@@ -981,7 +981,12 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return ParameterValue::Unsupported;
         };
+        if self.api == GlApi::WebGl1 && is_webgl2_only_texture_pname(pname) {
+            self.set_error(constants::INVALID_ENUM);
+            return ParameterValue::Unsupported;
+        }
         let state = tex.sampler;
+        let immutable_levels = tex.immutable_levels();
         match pname {
             constants::TEXTURE_MIN_FILTER => ParameterValue::Int(min_filter_gl(&state) as i32),
             constants::TEXTURE_MAG_FILTER => {
@@ -996,6 +1001,10 @@ impl GlContext {
             constants::TEXTURE_MAX_LOD => ParameterValue::Float(state.max_lod),
             constants::TEXTURE_COMPARE_MODE => ParameterValue::Int(state.compare_mode as i32),
             constants::TEXTURE_COMPARE_FUNC => ParameterValue::Int(state.compare_func as i32),
+            constants::TEXTURE_IMMUTABLE_FORMAT => ParameterValue::Bool(immutable_levels.is_some()),
+            constants::TEXTURE_IMMUTABLE_LEVELS => {
+                ParameterValue::Int(immutable_levels.unwrap_or(0) as i32)
+            }
             constants::TEXTURE_MAX_ANISOTROPY_EXT => ParameterValue::Float(state.max_anisotropy),
             _ => {
                 self.set_error(constants::INVALID_ENUM);

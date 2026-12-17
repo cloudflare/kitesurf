@@ -1989,18 +1989,19 @@ fn budget_rejects_oversized_uploads_and_resize_without_mutating() {
         width: 8,
         height: 8,
         depth: true,
-        max_memory_bytes: 4096,
+        max_memory_bytes: 2048,
         ..ContextConfig::default()
     })
     .expect("context");
     let texture = ctx.create_texture();
     ctx.bind_texture(constants::TEXTURE_2D, texture);
+    // 16x16 is the largest side this budget advertises, so the refusal is the memory cap.
     ctx.tex_image_2d(
         constants::TEXTURE_2D,
         0,
         constants::RGBA8,
-        64,
-        64,
+        16,
+        16,
         constants::RGBA,
         constants::UNSIGNED_BYTE,
         None,
@@ -2455,16 +2456,18 @@ fn new_rejects_oversized_framebuffer_before_allocating() {
 
 #[test]
 fn cube_map_storage_charges_all_six_faces() {
-    let mut ctx = context(GlApi::WebGl2);
+    let mut ctx = GlContext::new(ContextConfig {
+        width: 16,
+        height: 16,
+        api: GlApi::WebGl2,
+        depth: true,
+        max_memory_bytes: 4096,
+        ..ContextConfig::default()
+    })
+    .expect("context");
     let tex = ctx.create_texture();
     ctx.bind_texture(constants::TEXTURE_CUBE_MAP, tex);
-    ctx.tex_storage_2d(
-        constants::TEXTURE_CUBE_MAP,
-        12,
-        constants::RGBA8,
-        2048,
-        2048,
-    );
+    ctx.tex_storage_2d(constants::TEXTURE_CUBE_MAP, 4, constants::RGBA8, 8, 8);
     assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
 }
 
@@ -2474,7 +2477,7 @@ fn tex_storage_huge_level_count_is_rejected_immediately() {
     let tex = ctx.create_texture();
     ctx.bind_texture(constants::TEXTURE_2D, tex);
     ctx.tex_storage_2d(constants::TEXTURE_2D, i32::MAX, constants::RGBA8, 1, 1);
-    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
 }
 
 #[test]

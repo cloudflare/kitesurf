@@ -1447,6 +1447,13 @@ impl DomHandle {
         match with_context(self, node_id, |ctx| ctx.get_tex_parameter(target, pname)) {
             Some(ParameterValue::Int(value)) => value as f64,
             Some(ParameterValue::Float(value)) => value as f64,
+            Some(ParameterValue::Bool(value)) => {
+                if value {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
             _ => f64::NAN,
         }
     }

@@ -106,13 +106,74 @@ impl GlContext {
         )
     }
 
+    /// Validates `level` and texture dimensions against per-level and target limits.
+    pub(super) fn validate_tex_dims(
+        &self,
+        target: TextureTarget,
+        level: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+    ) -> bool {
+        if level < 0 || width < 0 || height < 0 || depth < 0 {
+            return false;
+        }
+        let max_size = match target {
+            TextureTarget::Tex2D | TextureTarget::Tex2DArray => self.max_allocatable_side(),
+            TextureTarget::CubeMap => self.max_cube_side(),
+            TextureTarget::Tex3D => self.max_allocatable_3d_side(),
+        };
+        let max_levels = (u32::BITS - max_size.leading_zeros()) as i32;
+        if level >= max_levels {
+            return false;
+        }
+        let max_at_level = max_size >> (level as u32);
+        if width as u32 > max_at_level || height as u32 > max_at_level {
+            return false;
+        }
+        if target == TextureTarget::CubeMap && width != height {
+            return false;
+        }
+        if target == TextureTarget::Tex3D && depth as u32 > max_at_level {
+            return false;
+        }
+        if target == TextureTarget::Tex2DArray && depth as u32 > MAX_ARRAY_TEXTURE_LAYERS {
+            return false;
+        }
+        // WebGL 1 forbids non-power-of-two dimensions above level 0.
+        if self.api == GlApi::WebGl1
+            && level > 0
+            && (width > 0 || height > 0)
+            && (!(width as u32).is_power_of_two() || !(height as u32).is_power_of_two())
+        {
+            return false;
+        }
+        true
+    }
+
+    /// True when `pname` is read-only or not available in this context's API version.
+    pub(super) fn reject_texture_parameter(&mut self, pname: u32) -> bool {
+        if (self.api == GlApi::WebGl1 && is_webgl2_only_texture_pname(pname))
+            || matches!(
+                pname,
+                constants::TEXTURE_IMMUTABLE_FORMAT | constants::TEXTURE_IMMUTABLE_LEVELS
+            )
+        {
+            self.set_error(constants::INVALID_ENUM);
+            return true;
+        }
+        false
+    }
+
     pub fn create_texture(&mut self) -> u32 {
         let bytes = size_of::<Texture>() + TEXTURE_ZERO_ENTRY_BYTES;
         if self.object_limit_reached() || !self.reserve_entry(bytes) {
             return 0;
         }
         let id = self.alloc_id();
-        self.textures.insert(id, Texture::new(TextureTarget::Tex2D));
+        let mut texture = Texture::new(TextureTarget::Tex2D);
+        texture.sampler = SamplerState::gl_default();
+        self.textures.insert(id, texture);
         self.texture_zero_levels.insert(id, 0u64);
         id
     }
@@ -225,14 +286,7 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
-        // `TEXTURE_WRAP_R` only exists on the volumetric and array targets.
-        if pname == constants::TEXTURE_WRAP_R
-            && !matches!(
-                target_gl,
-                constants::TEXTURE_3D | constants::TEXTURE_2D_ARRAY
-            )
-        {
-            self.set_error(constants::INVALID_ENUM);
+        if self.reject_texture_parameter(pname) {
             return;
         }
         let id = self.bound_texture_for(target_gl);
@@ -254,16 +308,19 @@ impl GlContext {
 
     /// `glTexParameterf`; float LOD and anisotropy parameters keep their fractional value.
     pub fn tex_parameterf(&mut self, target_gl: u32, pname: u32, param: f32) {
+        if !Self::is_texture_target(target_gl) {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        if self.reject_texture_parameter(pname) {
+            return;
+        }
         if matches!(
             pname,
             constants::TEXTURE_MIN_LOD
                 | constants::TEXTURE_MAX_LOD
                 | constants::TEXTURE_MAX_ANISOTROPY_EXT
         ) {
-            if !Self::is_texture_target(target_gl) {
-                self.set_error(constants::INVALID_ENUM);
-                return;
-            }
             let id = self.bound_texture_for(target_gl);
             if id == 0 {
                 self.set_error(constants::INVALID_OPERATION);
@@ -405,6 +462,10 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if !self.validate_tex_dims(expected, level, width, height, 1) {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
         let id = self.bound_texture_for(target_gl);
         if id == 0 || self.texture_is_immutable(id) {
             self.set_error(constants::INVALID_OPERATION);
@@ -707,14 +768,14 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        let expected = match target_gl {
-            constants::TEXTURE_2D => TextureTarget::Tex2D,
+        let (expected, max_size) = match target_gl {
+            constants::TEXTURE_2D => (TextureTarget::Tex2D, self.max_allocatable_side()),
             constants::TEXTURE_CUBE_MAP => {
                 if width != height {
                     self.set_error(constants::INVALID_VALUE);
                     return;
                 }
-                TextureTarget::CubeMap
+                (TextureTarget::CubeMap, self.max_cube_side())
             }
             _ => {
                 self.set_error(constants::INVALID_ENUM);
@@ -723,9 +784,13 @@ impl GlContext {
         };
         // Validate the level count before any loop over it, so a huge value cannot spin.
         let (width, height) = (width as u32, height as u32);
-        let max_levels = max_mip_levels(width.max(height));
-        if levels as usize > MAX_TEXTURE_MIP_LEVELS || levels as usize > max_levels {
+        if width > max_size || height > max_size {
             self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let max_levels = max_mip_levels(width.max(height));
+        if levels as usize > max_levels {
+            self.set_error(constants::INVALID_OPERATION);
             return;
         }
         let id = self.bound_texture_for(target_gl);
@@ -853,12 +918,8 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        // A 2D array caps its layer count; a 3D texture is bounded by `MAX_TEXTURE_DIM`.
-        let is_array = self
-            .textures
-            .get(&id)
-            .is_some_and(|t| t.target == TextureTarget::Tex2DArray);
-        if is_array && depth as u32 > MAX_ARRAY_TEXTURE_LAYERS {
+        let target = Self::texture_target_of(target_gl);
+        if !self.validate_tex_dims(target, level, width, height, depth) {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
@@ -1014,9 +1075,26 @@ impl GlContext {
             return;
         }
         let (w, h, d) = (width as u32, height as u32, depth as u32);
-        let is_array = target_gl == constants::TEXTURE_2D_ARRAY;
+        let target = match target_gl {
+            constants::TEXTURE_3D => TextureTarget::Tex3D,
+            constants::TEXTURE_2D_ARRAY => TextureTarget::Tex2DArray,
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                return;
+            }
+        };
+        let is_array = target == TextureTarget::Tex2DArray;
+        let max_size = if is_array {
+            self.max_allocatable_side()
+        } else {
+            self.max_allocatable_3d_side()
+        };
         // A 2D array's layer count is not a mip dimension and is capped at 256 layers.
-        if is_array && d > MAX_ARRAY_TEXTURE_LAYERS {
+        if w > max_size
+            || h > max_size
+            || (!is_array && d > max_size)
+            || (is_array && d > MAX_ARRAY_TEXTURE_LAYERS)
+        {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
@@ -1025,8 +1103,8 @@ impl GlContext {
         } else {
             max_mip_levels(w.max(h).max(d))
         };
-        if levels as usize > MAX_TEXTURE_MIP_LEVELS || levels as usize > max_levels {
-            self.set_error(constants::INVALID_VALUE);
+        if levels as usize > max_levels {
+            self.set_error(constants::INVALID_OPERATION);
             return;
         }
         let Some(id) = self.volume_target(target_gl) else {
@@ -1205,21 +1283,35 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        // Flush pending draws into level 0 before deriving the mip chain from it.
+        // Flush pending draws into the bound base level before deriving the chain.
         self.sync_texture_attachments(id);
         let Some(tex) = self.textures.get(&id) else {
             self.set_error(constants::INVALID_OPERATION);
             return;
         };
-        let (base_width, base_height) = tex.base_dims();
-        // ES 3.0 §3.8.9: the level-base array must be specified, so a missing or empty
-        // level 0 is INVALID_OPERATION instead of an empty chain.
-        if base_width == 0 || base_height == 0 {
+        let base = tex.effective_base_level();
+        let last = tex.effective_max_level();
+        if base > last {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let Some((base_width, base_height)) = tex.level_dims(0, base) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        };
+        let Some(base_format) = tex.level_format(0, base) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        };
+        let invalid_format = base_format.is_integer()
+            || base_format.is_depth()
+            || (self.api == GlApi::WebGl2 && base_format == TexFormat::Srgb8);
+        if invalid_format {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
         let is_2d_or_cube = matches!(tex.target, TextureTarget::Tex2D | TextureTarget::CubeMap);
-        // WebGL 1 rejects mip generation for a non-power-of-two texture.
+        // WebGL 1 rejects mip generation for a non-power-of-two base level.
         if self.api == GlApi::WebGl1
             && is_2d_or_cube
             && !(base_width.is_power_of_two() && base_height.is_power_of_two())
@@ -1227,28 +1319,23 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        let faces = match tex.target {
-            TextureTarget::CubeMap => 6usize,
-            TextureTarget::Tex2D | TextureTarget::Tex2DArray | TextureTarget::Tex3D => 1usize,
-        };
         if tex.target == TextureTarget::CubeMap {
             let expected_dims = Some((base_width, base_height));
-            let expected_fmt = tex.level_format(0, 0);
+            let expected_fmt = Some(base_format);
             let cube_complete = base_width == base_height
                 && (0..6).all(|face| {
-                    tex.level_dims(face, 0) == expected_dims
-                        && tex.level_format(face, 0) == expected_fmt
+                    tex.level_dims(face, base) == expected_dims
+                        && tex.level_format(face, base) == expected_fmt
                 });
             if !cube_complete {
                 self.set_error(constants::INVALID_OPERATION);
                 return;
             }
         }
-        let base: usize = (0..faces).map(|face| tex.level_bytes(face, 0)).sum();
         let old_total = tex.byte_size();
-        let old_sublevels = old_total.saturating_sub(base);
+        let old_overwritten = tex.existing_generated_mipmap_bytes();
         let delta = tex.estimate_mipmap_delta_bytes();
-        if !self.fits_after_eviction(old_sublevels, delta, None) {
+        if !self.fits_after_eviction(old_overwritten, delta, None) {
             self.set_error(constants::OUT_OF_MEMORY);
             return;
         }
@@ -1261,9 +1348,16 @@ impl GlContext {
         }
         let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
         self.adjust_memory(old_total, new_total);
-        let zero0 = self.texture_level_is_zero(id, 0);
-        let levels = self.textures.get(&id).map_or(0, Texture::mip_count);
-        self.set_texture_zero_levels(id, levels, zero0);
+        let zero_base = self.texture_level_is_zero(id, base);
+        if let Some(stop) = self
+            .textures
+            .get(&id)
+            .and_then(Texture::generated_mipmap_stop_level)
+        {
+            for level in (base + 1)..=stop {
+                self.set_texture_level_zero(id, level, zero_base);
+            }
+        }
     }
 
     /// Reads the bound read framebuffer's read buffer as tightly packed RGBA8.
@@ -1414,14 +1508,14 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        if width as u32 > MAX_TEXTURE_DIM || height as u32 > MAX_TEXTURE_DIM {
-            self.set_error(constants::INVALID_VALUE);
-            return;
-        }
         let Some((face, expected)) = self.resolve_face(target_gl) else {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if !self.validate_tex_dims(expected, level, width, height, 1) {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
         let id = self.bound_texture_for(target_gl);
         if id == 0 || self.texture_is_immutable(id) {
             self.set_error(constants::INVALID_OPERATION);
@@ -1722,7 +1816,7 @@ impl GlContext {
             return 0;
         }
         let id = self.alloc_id();
-        self.samplers.insert(id, SamplerState::default());
+        self.samplers.insert(id, SamplerState::gl_default());
         id
     }
 

@@ -474,19 +474,39 @@ pub(super) fn decode_src_texels(
         height as usize
     };
     let image_stride = stride.saturating_mul(image_rows);
-    if require_full && width > 0 && height > 0 && depth > 0 {
+    if require_full {
         if let Some(bytes) = bytes {
-            let last_image = skip_images as usize + depth as usize - 1;
-            let last_row = unpack
-                .skip_rows
-                .saturating_add((height as usize).saturating_sub(1));
-            let required = last_image
-                .saturating_mul(image_stride)
-                .saturating_add(last_row.saturating_mul(stride))
-                .saturating_add(unpack.skip_pixels.saturating_mul(texel_bytes))
-                .saturating_add(width as usize * texel_bytes);
-            if bytes.len() < required {
+            let effective_row_len = if unpack.row_length > 0 {
+                unpack.row_length
+            } else {
+                width as usize
+            };
+            if unpack.skip_pixels.saturating_add(width as usize) > effective_row_len {
                 return Err(GL_INVALID_OPERATION);
+            }
+            if is_3d {
+                let effective_img_h = if unpack.image_height > 0 {
+                    unpack.image_height as usize
+                } else {
+                    height as usize
+                };
+                if unpack.skip_rows.saturating_add(height as usize) > effective_img_h {
+                    return Err(GL_INVALID_OPERATION);
+                }
+            }
+            if width > 0 && height > 0 && depth > 0 {
+                let last_image = skip_images as usize + depth as usize - 1;
+                let last_row = unpack
+                    .skip_rows
+                    .saturating_add((height as usize).saturating_sub(1));
+                let required = last_image
+                    .saturating_mul(image_stride)
+                    .saturating_add(last_row.saturating_mul(stride))
+                    .saturating_add(unpack.skip_pixels.saturating_mul(texel_bytes))
+                    .saturating_add(width as usize * texel_bytes);
+                if bytes.len() < required {
+                    return Err(GL_INVALID_OPERATION);
+                }
             }
         }
     }
@@ -694,6 +714,16 @@ pub(super) fn read_texel_fmt(data: &TexelData, format: TexFormat, index: usize) 
 /// Reads one texel of `level`, applying the channel expansion its format needs.
 pub(super) fn read_level_texel(level: &MipLevel, index: usize) -> [f32; 4] {
     read_texel_fmt(&level.data, level.format, index)
+}
+
+/// Reads one texel of `level` as linear RGBA when its format is sRGB.
+pub(super) fn read_level_srgb_texel(level: &MipLevel, index: usize) -> [f32; 4] {
+    let c = read_level_texel(level, index);
+    if level.format.is_srgb() {
+        srgb_rgba(c)
+    } else {
+        c
+    }
 }
 
 /// Reads one texel of `level` as a register-returned `Lane4`, so callers avoid the

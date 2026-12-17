@@ -137,6 +137,54 @@ impl Texture {
         self.faces.iter().map(|f| f.len()).max().unwrap_or(0)
     }
 
+    /// Fixed `texStorage` level count, or `None` for mutable texture storage.
+    pub fn immutable_levels(&self) -> Option<usize> {
+        self.immutable_levels
+    }
+
+    /// `TEXTURE_BASE_LEVEL` clamped to the immutable level count.
+    pub fn effective_base_level(&self) -> usize {
+        let base = self.sampler.base_level;
+        match self.immutable_levels {
+            Some(n) if n > 0 => base.min(n - 1),
+            _ => base,
+        }
+    }
+
+    /// `TEXTURE_MAX_LEVEL` clamped to the internal cap and immutable level count.
+    pub fn effective_max_level(&self) -> usize {
+        let max_l = self.sampler.max_level.min(MAX_MIP_LEVELS - 1);
+        match self.immutable_levels {
+            Some(n) if n > 0 => max_l.min(n - 1),
+            _ => max_l,
+        }
+    }
+
+    /// Last level `generate_mipmaps` produces, or `None` when the range is empty.
+    pub fn generated_mipmap_stop_level(&self) -> Option<usize> {
+        let base = self.effective_base_level();
+        let last = self.effective_max_level();
+        if base > last {
+            return None;
+        }
+        let base_level = self.faces.first()?.get(base)?;
+        if base_level.width == 0 || base_level.height == 0 {
+            return None;
+        }
+        let is_3d = self.target == TextureTarget::Tex3D;
+        let (mut w, mut h, mut d) = (base_level.width, base_level.height, base_level.depth.max(1));
+        let mut level = base;
+        while level < last && !(w <= 1 && h <= 1 && (!is_3d || d <= 1)) {
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+            if is_3d {
+                d = (d / 2).max(1);
+            }
+            level += 1;
+        }
+        Some(level)
+    }
+
     pub(super) fn expected_faces(&self) -> usize {
         match self.target {
             TextureTarget::CubeMap => 6,
@@ -300,43 +348,55 @@ impl Texture {
         Ok(())
     }
 
-    /// Regenerates the mip chain of every face: 2x2 for 2D/cube and each array layer,
-    /// 2x2x2 for 3D, down to `1x1` (and `1x1x1` for 3D). A `texStorage` level count caps it.
+    /// Regenerates the mip chain of every face from `TEXTURE_BASE_LEVEL` to
+    /// `TEXTURE_MAX_LEVEL`, preserving levels outside the generated range.
     pub fn generate_mipmaps(&mut self) {
         let is_3d = self.target == TextureTarget::Tex3D;
-        let max_levels = self.immutable_levels.unwrap_or(MAX_MIP_LEVELS);
+        let base = self.effective_base_level();
+        let last = self.effective_max_level();
+        if base > last {
+            return;
+        }
         for face in self.faces.iter_mut() {
-            if let Some(base) = face.first_mut() {
-                base.ensure_gl_orientation();
-            }
-            let (mut w, mut h, mut d, format) = match face.first() {
-                Some(l0) if l0.width > 0 && l0.height > 0 => {
-                    (l0.width, l0.height, l0.depth.max(1), l0.format)
+            let (mut w, mut h, mut d, format) = match face.get_mut(base) {
+                Some(base_level) => {
+                    base_level.ensure_gl_orientation();
+                    if base_level.width == 0 || base_level.height == 0 {
+                        continue;
+                    }
+                    (
+                        base_level.width,
+                        base_level.height,
+                        base_level.depth.max(1),
+                        base_level.format,
+                    )
                 }
-                _ => continue,
+                None => continue,
             };
-            face.truncate(1);
-            loop {
-                if face.len() >= max_levels {
-                    break;
-                }
-                let done = w <= 1 && h <= 1 && (!is_3d || d <= 1);
-                if done {
+            let mut level = base + 1;
+            while level <= last {
+                if w <= 1 && h <= 1 && (!is_3d || d <= 1) {
                     break;
                 }
                 let nw = (w / 2).max(1);
                 let nh = (h / 2).max(1);
                 let nd = if is_3d { (d / 2).max(1) } else { d };
-                let data = match face.last() {
+                let data = match face.get(level - 1) {
                     Some(prev) if is_3d => downsample_3d(prev, nw, nh, nd, format),
                     Some(prev) if d > 1 => downsample_layers(prev, nw, nh, format),
                     Some(prev) => downsample(prev, nw, nh, format),
                     None => break,
                 };
-                face.push(MipLevel::new(nw, nh, nd, format, data));
+                let generated = MipLevel::new(nw, nh, nd, format, data);
+                if level < face.len() {
+                    face[level] = generated;
+                } else {
+                    face.push(generated);
+                }
                 w = nw;
                 h = nh;
                 d = nd;
+                level += 1;
             }
         }
     }
@@ -1944,34 +2004,60 @@ impl Texture {
         stored_level_bytes(internal, texels)
     }
 
-    /// Bytes a full box-filtered chain would add below the base level of every face. A
-    /// `texStorage` level count caps the chain, so `generate_mipmaps` can never exceed it.
-    pub fn estimate_mipmap_delta_bytes(&self) -> usize {
+    /// Visits every `(face, level, w, h, d, format)` `generate_mipmaps` regenerates.
+    fn generated_mip_levels(&self, mut visit: impl FnMut(usize, usize, u32, u32, u32, TexFormat)) {
+        let base = self.effective_base_level();
+        let last = self.effective_max_level();
+        if base > last {
+            return;
+        }
         let is_3d = self.target == TextureTarget::Tex3D;
-        let max_levels = self.immutable_levels.unwrap_or(MAX_MIP_LEVELS);
-        let mut total = 0usize;
-        for face in &self.faces {
-            let Some(base) = face.first() else { continue };
-            let format = base.format;
-            let (mut w, mut h, mut d) = (base.width, base.height, base.depth.max(1));
-            let mut level = 1usize;
-            loop {
-                let done = w <= 1 && h <= 1 && (!is_3d || d <= 1);
-                if done || level >= max_levels {
+        for (face_index, face) in self.faces.iter().enumerate() {
+            let Some(base_level) = face.get(base) else {
+                continue;
+            };
+            if base_level.width == 0 || base_level.height == 0 {
+                continue;
+            }
+            let format = base_level.format;
+            let (mut w, mut h, mut d) =
+                (base_level.width, base_level.height, base_level.depth.max(1));
+            let mut level = base + 1;
+            while level <= last {
+                if w <= 1 && h <= 1 && (!is_3d || d <= 1) {
                     break;
                 }
-                level += 1;
                 w = (w / 2).max(1);
                 h = (h / 2).max(1);
                 if is_3d {
                     d = (d / 2).max(1);
                 }
-                let texels = (w as usize)
-                    .saturating_mul(h as usize)
-                    .saturating_mul(d as usize);
-                total = total.saturating_add(stored_level_bytes(format, texels));
+                visit(face_index, level, w, h, d, format);
+                level += 1;
             }
         }
+    }
+
+    /// Bytes the generated `base + 1..=stop` levels add, replacing any existing levels.
+    pub fn estimate_mipmap_delta_bytes(&self) -> usize {
+        let mut total = 0usize;
+        self.generated_mip_levels(|_, _, w, h, d, format| {
+            let texels = (w as usize)
+                .saturating_mul(h as usize)
+                .saturating_mul(d as usize);
+            total = total.saturating_add(stored_level_bytes(format, texels));
+        });
+        total
+    }
+
+    /// Bytes held by existing levels that `generate_mipmaps` overwrites.
+    pub fn existing_generated_mipmap_bytes(&self) -> usize {
+        let mut total = 0usize;
+        self.generated_mip_levels(|face_index, level, _, _, _, _| {
+            if let Some(existing) = self.faces.get(face_index).and_then(|f| f.get(level)) {
+                total = total.saturating_add(existing.data.byte_size());
+            }
+        });
         total
     }
 

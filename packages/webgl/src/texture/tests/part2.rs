@@ -1770,8 +1770,8 @@ pub(super) fn texture_max_level_caps_the_required_mip_chain() {
     tex.sampler.max_level = 0;
     assert!(tex.is_complete(true), "q = 0 needs the base level only");
     // A cap past `p` changes nothing: the chain ends at the 1x1 level.
-    tex.generate_mipmaps();
     tex.sampler.max_level = 1000;
+    tex.generate_mipmaps();
     assert!(tex.is_complete(true));
 }
 

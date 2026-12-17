@@ -104,6 +104,9 @@ const bridge = vi.hoisted(() => ({
   getProgramParameter: undefined as
     | ((nodeId: number, program: number, pname: number) => number)
     | undefined,
+  getTexParameter: undefined as
+    | ((nodeId: number, target: number, pname: number) => number)
+    | undefined,
 }));
 
 vi.mock("../src/state.js", async (importOriginal) => {
@@ -267,6 +270,9 @@ vi.mock("../src/state.js", async (importOriginal) => {
         webglGetShaderParameter: () => 0,
         get webglGetProgramParameter() {
           return bridge.getProgramParameter ?? (() => 0);
+        },
+        get webglGetTexParameter() {
+          return bridge.getTexParameter ?? (() => 0);
         },
         webglBindFastPath: (
           gl: unknown,
@@ -537,6 +543,7 @@ beforeEach(() => {
   bridge.onExec = undefined;
   bridge.error = 0;
   bridge.getProgramParameter = undefined;
+  bridge.getTexParameter = undefined;
   boaStores.length = 0;
   boaTraps = 0;
   copyCalls = 0;
@@ -1459,6 +1466,41 @@ it("reports SHADER_TYPE and ATTACHED_SHADERS as integer enums", () => {
   // Negative control: status queries still return booleans, not integers.
   expect(ctx.getShaderParameter(vs, constant(ctx, "COMPILE_STATUS"))).toBe(false);
   expect(ctx.getProgramParameter(program, constant(ctx, "LINK_STATUS"))).toBe(false);
+});
+
+it("preserves float getTexParameter values and returns boolean immutable format", () => {
+  const gl = context();
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const minLod = constant(gl, "TEXTURE_MIN_LOD");
+  const immutableFormat = constant(gl, "TEXTURE_IMMUTABLE_FORMAT");
+  const immutableLevels = constant(gl, "TEXTURE_IMMUTABLE_LEVELS");
+  const seen: number[][] = [];
+  let reply = -1000.5;
+  bridge.getTexParameter = (_nodeId, target, pname) => {
+    seen.push([target, pname]);
+    return reply;
+  };
+
+  // Fractional LOD values must not be truncated with `| 0`.
+  expect(gl.getTexParameter(texture2d, minLod)).toBe(-1000.5);
+
+  // `TEXTURE_IMMUTABLE_FORMAT` maps nonzero to boolean `true`.
+  reply = 1;
+  expect(gl.getTexParameter(texture2d, immutableFormat)).toBe(true);
+  reply = 0;
+  expect(gl.getTexParameter(texture2d, immutableFormat)).toBe(false);
+  expect(gl.getTexParameter(texture2d, immutableLevels)).toBe(0);
+
+  // Unsupported/unknown pnames reach the shim as NaN and must produce null.
+  reply = Number.NaN;
+  expect(gl.getTexParameter(texture2d, minLod)).toBeNull();
+  expect(seen).toEqual([
+    [texture2d, minLod],
+    [texture2d, immutableFormat],
+    [texture2d, immutableFormat],
+    [texture2d, immutableLevels],
+    [texture2d, minLod],
+  ]);
 });
 
 it("resets WebGL when canvas.width or height is assigned its current value", () => {

@@ -86,14 +86,12 @@ pub(super) fn zeroed_mip_target(
     zeroed_texels_depth(width, height, depth, src.stores_float())
 }
 
-/// True when a U8 level with RGBA-like format can use the even-dimension SIMD box filter.
+/// True when a linear U8 RGBA level can use the even-dimension SIMD box filter.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn even_u8_box_filter(format: TexFormat, src: &MipLevel, dw: u32, dh: u32) -> bool {
-    matches!(
-        format,
-        TexFormat::Rgba8 | TexFormat::Srgb8 | TexFormat::Srgb8Alpha8
-    ) && matches!(&src.data, TexelData::U8(_))
+    format == TexFormat::Rgba8
+        && matches!(&src.data, TexelData::U8(_))
         && dw.checked_mul(2) == Some(src.width)
         && dh.checked_mul(2) == Some(src.height)
 }
@@ -202,6 +200,24 @@ fn box_filter_rgba8_plane(src: &[u8], sw: usize, dh: usize, dst: &mut [u8]) {
     }
 }
 
+/// IEC 61966-2-1 sRGB transfer function from linear light to an encoded channel.
+pub(super) fn linear_to_srgb_channel(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Encodes RGB channels back to sRGB after a linear-space mip filter; alpha stays linear.
+#[inline(always)]
+fn encode_srgb_avg(avg: &mut [f32; 4]) {
+    avg[0] = linear_to_srgb_channel(avg[0]);
+    avg[1] = linear_to_srgb_channel(avg[1]);
+    avg[2] = linear_to_srgb_channel(avg[2]);
+}
+
 #[inline(never)]
 pub(super) fn downsample(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) -> TexelData {
     let sw = src.width as usize;
@@ -223,19 +239,23 @@ pub(super) fn downsample(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) ->
         }
     }
     let mut out = zeroed_mip_target(dw, dh, 1, format, &src.data);
+    let srgb = format.is_srgb();
     for y in 0..dh as usize {
         for x in 0..dw as usize {
             let x0 = (x * 2).min(sw - 1);
             let x1 = (x * 2 + 1).min(sw - 1);
             let y0 = (y * 2).min(sh - 1);
             let y1 = (y * 2 + 1).min(sh - 1);
-            let a = read_level_texel(src, y0 * sw + x0);
-            let b = read_level_texel(src, y0 * sw + x1);
-            let c = read_level_texel(src, y1 * sw + x0);
-            let d = read_level_texel(src, y1 * sw + x1);
+            let a = read_level_srgb_texel(src, y0 * sw + x0);
+            let b = read_level_srgb_texel(src, y0 * sw + x1);
+            let c = read_level_srgb_texel(src, y1 * sw + x0);
+            let d = read_level_srgb_texel(src, y1 * sw + x1);
             let mut avg = [0.0f32; 4];
             for (i, slot) in avg.iter_mut().enumerate() {
                 *slot = (a[i] + b[i] + c[i] + d[i]) * 0.25;
+            }
+            if srgb {
+                encode_srgb_avg(&mut avg);
             }
             write_texel(&mut out, y * dw as usize + x, avg);
         }
@@ -277,6 +297,7 @@ pub(super) fn downsample_layers(src: &MipLevel, dw: u32, dh: u32, format: TexFor
         }
     }
     let mut out = zeroed_mip_target(dw, dh, depth as u32, format, &src.data);
+    let srgb = format.is_srgb();
     for z in 0..depth {
         for y in 0..dh as usize {
             for x in 0..dw as usize {
@@ -285,13 +306,16 @@ pub(super) fn downsample_layers(src: &MipLevel, dw: u32, dh: u32, format: TexFor
                 let y0 = (y * 2).min(sh - 1);
                 let y1 = (y * 2 + 1).min(sh - 1);
                 let base = z * src_layer;
-                let a = read_level_texel(src, base + y0 * sw + x0);
-                let b = read_level_texel(src, base + y0 * sw + x1);
-                let c = read_level_texel(src, base + y1 * sw + x0);
-                let d = read_level_texel(src, base + y1 * sw + x1);
+                let a = read_level_srgb_texel(src, base + y0 * sw + x0);
+                let b = read_level_srgb_texel(src, base + y0 * sw + x1);
+                let c = read_level_srgb_texel(src, base + y1 * sw + x0);
+                let d = read_level_srgb_texel(src, base + y1 * sw + x1);
                 let mut avg = [0.0f32; 4];
                 for (i, slot) in avg.iter_mut().enumerate() {
                     *slot = (a[i] + b[i] + c[i] + d[i]) * 0.25;
+                }
+                if srgb {
+                    encode_srgb_avg(&mut avg);
                 }
                 write_texel(&mut out, z * dst_layer + y * dw as usize + x, avg);
             }
@@ -317,6 +341,7 @@ pub(super) fn downsample_3d(
     let mut out = zeroed_mip_target(dw, dh, dd, format, &src.data);
     let src_layer = sw * sh;
     let dst_layer = dw as usize * dh as usize;
+    let srgb = format.is_srgb();
     for z in 0..dd as usize {
         let z0 = (z * 2).min(sd - 1);
         let z1 = (z * 2 + 1).min(sd - 1);
@@ -329,13 +354,16 @@ pub(super) fn downsample_3d(
                 let mut avg = [0.0f32; 4];
                 for dz in [z0, z1] {
                     let base = dz * src_layer;
-                    let a = read_level_texel(src, base + y0 * sw + x0);
-                    let b = read_level_texel(src, base + y0 * sw + x1);
-                    let c = read_level_texel(src, base + y1 * sw + x0);
-                    let d = read_level_texel(src, base + y1 * sw + x1);
+                    let a = read_level_srgb_texel(src, base + y0 * sw + x0);
+                    let b = read_level_srgb_texel(src, base + y0 * sw + x1);
+                    let c = read_level_srgb_texel(src, base + y1 * sw + x0);
+                    let d = read_level_srgb_texel(src, base + y1 * sw + x1);
                     for (i, slot) in avg.iter_mut().enumerate() {
                         *slot += (a[i] + b[i] + c[i] + d[i]) * 0.125;
                     }
+                }
+                if srgb {
+                    encode_srgb_avg(&mut avg);
                 }
                 write_texel(&mut out, z * dst_layer + y * dw as usize + x, avg);
             }
@@ -604,19 +632,23 @@ mod tests {
             return zeroed_for_format(dw, dh, 1, format);
         }
         let mut out = zeroed_mip_target(dw, dh, 1, format, &src.data);
+        let srgb = format.is_srgb();
         for y in 0..dh as usize {
             for x in 0..dw as usize {
                 let x0 = (x * 2).min(sw - 1);
                 let x1 = (x * 2 + 1).min(sw - 1);
                 let y0 = (y * 2).min(sh - 1);
                 let y1 = (y * 2 + 1).min(sh - 1);
-                let a = read_level_texel(src, y0 * sw + x0);
-                let b = read_level_texel(src, y0 * sw + x1);
-                let c = read_level_texel(src, y1 * sw + x0);
-                let d = read_level_texel(src, y1 * sw + x1);
+                let a = read_level_srgb_texel(src, y0 * sw + x0);
+                let b = read_level_srgb_texel(src, y0 * sw + x1);
+                let c = read_level_srgb_texel(src, y1 * sw + x0);
+                let d = read_level_srgb_texel(src, y1 * sw + x1);
                 let mut avg = [0.0f32; 4];
                 for (i, slot) in avg.iter_mut().enumerate() {
                     *slot = (a[i] + b[i] + c[i] + d[i]) * 0.25;
+                }
+                if srgb {
+                    encode_srgb_avg(&mut avg);
                 }
                 write_texel(&mut out, y * dw as usize + x, avg);
             }
@@ -742,18 +774,32 @@ mod tests {
             let want = scalar_downsample(&src, dw, dh, TexFormat::Srgb8Alpha8);
             assert_same(&got, &want, &format!("srgb {w}x{h}"));
         }
-        // Negative control: scalar averages raw sRGB bytes, not LUT-decoded values.
+        // Negative control: sRGB averages in linear space, so 1/4 red encodes to 137,
+        // not the raw-byte average 64.
         let src = u8_level(
             2,
             2,
             TexFormat::Srgb8Alpha8,
-            vec![128, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+            vec![255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
         );
         let got = downsample(&src, 1, 1, TexFormat::Srgb8Alpha8);
         let TexelData::U8(bytes) = got else {
             panic!("expected U8 sRGB mip");
         };
-        assert_eq!(bytes, vec![32, 0, 0, 255]);
+        assert_eq!(bytes, vec![137, 0, 0, 255]);
+        assert_ne!(bytes[0], 64, "raw sRGB-byte averaging would give 64");
+        // Alpha stays linear: averaging 1.0 and three 0.0 alphas gives byte 64.
+        let alpha = u8_level(
+            2,
+            2,
+            TexFormat::Srgb8Alpha8,
+            vec![255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        let got = downsample(&alpha, 1, 1, TexFormat::Srgb8Alpha8);
+        let TexelData::U8(bytes) = got else {
+            panic!("expected U8 sRGB mip");
+        };
+        assert_eq!(bytes, vec![137, 0, 0, 64]);
     }
 
     #[test]

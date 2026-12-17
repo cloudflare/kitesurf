@@ -3038,12 +3038,16 @@ class WebGlContextBase {
     }
   }
 
-  getTexParameter(target: number, pname: number): number {
-    if (!this.#syncReady()) return 0;
+  getTexParameter(target: number, pname: number): number | boolean | null {
+    if (!this.#syncReady()) return null;
+    const name = toInt(pname);
     try {
-      return bridge().webglGetTexParameter(this.#id, toInt(target), toInt(pname)) | 0;
+      const raw = bridge().webglGetTexParameter(this.#id, toInt(target), name);
+      if (Number.isNaN(raw)) return null;
+      if (name === C2.TEXTURE_IMMUTABLE_FORMAT) return raw !== 0;
+      return raw;
     } catch {
-      return 0;
+      return null;
     }
   }
 

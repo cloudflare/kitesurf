@@ -1627,6 +1627,22 @@ pub(super) fn program_bytes(program: &ProgramObject) -> usize {
         + program.log.len()
 }
 
+/// True for texture/sampler parameter names WebGL 2 adds to WebGL 1.
+pub(super) fn is_webgl2_only_texture_pname(pname: u32) -> bool {
+    matches!(
+        pname,
+        constants::TEXTURE_WRAP_R
+            | constants::TEXTURE_BASE_LEVEL
+            | constants::TEXTURE_MAX_LEVEL
+            | constants::TEXTURE_MIN_LOD
+            | constants::TEXTURE_MAX_LOD
+            | constants::TEXTURE_COMPARE_MODE
+            | constants::TEXTURE_COMPARE_FUNC
+            | constants::TEXTURE_IMMUTABLE_FORMAT
+            | constants::TEXTURE_IMMUTABLE_LEVELS
+    )
+}
+
 /// Applies one `glTexParameteri`/`glSamplerParameteri` value; `Err` carries the GL error.
 pub(super) fn apply_sampler_param(
     state: &mut SamplerState,

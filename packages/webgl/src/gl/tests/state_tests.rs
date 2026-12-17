@@ -340,6 +340,11 @@ fn blit_reads_target_without_upload_and_sampling_syncs_attachment() {
         constants::UNSIGNED_BYTE,
         None,
     );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::LINEAR as i32,
+    );
     let fbo = ctx.create_framebuffer();
     ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
     ctx.framebuffer_texture_2d(
@@ -792,6 +797,11 @@ fn repeated_textured_draws_use_current_bound_textures() {
         constants::UNSIGNED_BYTE,
         Some(&[255u8, 0, 0, 255].repeat(4)),
     );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::LINEAR as i32,
+    );
     let blue = ctx.create_texture();
     ctx.bind_texture(constants::TEXTURE_2D, blue);
     ctx.tex_image_2d(
@@ -803,6 +813,11 @@ fn repeated_textured_draws_use_current_bound_textures() {
         constants::RGBA,
         constants::UNSIGNED_BYTE,
         Some(&[0u8, 0, 255, 255].repeat(4)),
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::LINEAR as i32,
     );
     ctx.bind_texture(constants::TEXTURE_2D, red);
     ctx.draw_arrays(constants::TRIANGLES, 0, 3);

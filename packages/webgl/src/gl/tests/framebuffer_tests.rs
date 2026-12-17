@@ -92,6 +92,11 @@ fn r2_render_to_texture_orientation() {
         constants::UNSIGNED_BYTE,
         None,
     );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::LINEAR as i32,
+    );
     let fbo = ctx.create_framebuffer();
     ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
     ctx.framebuffer_texture_2d(
@@ -2316,8 +2321,24 @@ fn tex_sub_image_2d_charges_the_packed_level_promotion() {
 
 #[test]
 fn tex_sub_image_2d_refuses_a_promotion_over_the_budget() {
-    let budget = 512 * 1024;
+    let budget = 2 * 1024 * 1024;
     let mut ctx = make_context(8, 8, GlApi::WebGl2, false, true, budget);
+    // Fill most of the budget so the R8 promotion's extra bytes exceed the cap.
+    for size in [512, 64] {
+        let filler = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, filler);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            constants::RGBA8,
+            size,
+            size,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            None,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR, "filler {size}");
+    }
     let tex = ctx.create_texture();
     ctx.bind_texture(constants::TEXTURE_2D, tex);
     ctx.tex_image_2d(
