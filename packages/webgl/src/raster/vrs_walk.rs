@@ -1057,7 +1057,8 @@ mod tests {
         assert!(vrs_use_row_spans(0, 0, 32, 32));
         for (x0, y0, x1, y1) in [(0, 0, 12, 10), (4, 2, 16, 12), (0, 0, 10, 10)] {
             assert!(x1 - x0 <= 12 && y1 - y0 <= 10);
-            assert!(!vrs_use_row_spans(x0, y0, x1, y1));
+            let use_spans = vrs_use_row_spans(x0, y0, x1, y1);
+            assert!(!use_spans);
             let tri = prep_tri(
                 [x0 as f32, y0 as f32],
                 [x1 as f32, y0 as f32],
@@ -1065,7 +1066,7 @@ mod tests {
             );
             let (want, full) = walk_box(&tri, x0, y0, x1, y1, 4, 3, false);
             let (got, span) = walk_box(&tri, x0, y0, x1, y1, 4, 3, true);
-            let (gated, gated_visits) = walk_box(&tri, x0, y0, x1, y1, 4, 3, false);
+            let (gated, gated_visits) = walk_box(&tri, x0, y0, x1, y1, 4, 3, use_spans);
             assert_eq!(got, want, "small clipped VRS box pixel diff");
             assert_eq!(gated, want, "gated small clipped VRS box pixel diff");
             assert_eq!(

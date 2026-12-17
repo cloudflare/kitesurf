@@ -783,6 +783,7 @@ impl<'a> Raster<'a> {
 
     /// Wide-box early-Z quad walk with analytic per-row span clipping. Outlined through
     /// `ZLESS_WIDE` so narrow boxes keep the unclipped-AABB loop and its register allocation.
+    /// Uses the per-triangle state set by `zless_span_impl` before dispatch.
     #[inline(never)]
     fn zless_span_wide<const LEQUAL: bool, const VRS: bool, const CACHED: bool>(
         &mut self,
@@ -911,6 +912,7 @@ impl<'a> Raster<'a> {
             self.flush();
         }
         zless_tri(&mut self.zless, tri, x0, y0, x1, y1);
+        // Small boxes keep the unclipped-AABB loop; wide boxes take the outlined analytic walk.
         if !COVERED && zless_use_row_spans(x0, y0, x1, y1) {
             zless_span_wide_dispatch(self, tri, LEQUAL, VRS, CACHED);
             return;
@@ -1269,6 +1271,8 @@ impl<'a> Raster<'a> {
     }
 
     /// Two horizontally adjacent early-Z quads sharing one pair of contiguous row loads.
+    /// `WIDE` keeps the wide-box monomorphization distinct so the small-box one stays
+    /// eligible for inlining.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn zless_quad_pair<
@@ -1380,6 +1384,8 @@ impl<'a> Raster<'a> {
                 let (bx0, by0, bx1, by1) =
                     (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
                 if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
+                    // The wide copy applies the same masks in another order so LLVM keeps it
+                    // distinct from the small-box monomorphization.
                     if WIDE {
                         if qy < by0 {
                             cov_a &= !0b0011;
@@ -1412,6 +1418,7 @@ impl<'a> Raster<'a> {
         } else {
             let (bx0, by0, bx1, by1) = bounds;
             if !interior && cov_a != 0 && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
+                // Same mask order swap as the VRS branch above, for the wide monomorphization.
                 if WIDE {
                     if qy < by0 {
                         cov_a &= !0b0011;
