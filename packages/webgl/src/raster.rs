@@ -197,6 +197,35 @@ struct PreparedTri {
     vary_base: usize,
 }
 
+/// One pre-projected unique vertex of an indexed triangle draw.
+#[derive(Clone, Copy, Default)]
+struct ProjectedVert {
+    sx: f32,
+    sy: f32,
+    z: f32,
+    inv_w: f32,
+    /// Low six bits: frustum half-space outcode. Bit 6: needs clipping. Bit 7: bad `w`.
+    mask: u8,
+}
+
+/// Bit set in `ProjectedVert::mask` when the vertex needs the clipping path.
+const PROJ_NEEDS_CLIP: u8 = 1 << 6;
+/// Bit set in `ProjectedVert::mask` when `project_clip` would reject the vertex.
+const PROJ_REJECT_W: u8 = 1 << 7;
+/// Low six bits of `ProjectedVert::mask`: frustum half-space outcode.
+const PROJ_OUTCODE_MASK: u8 = 0x3F;
+
+/// Indexed triangle input for the dedup fast path.
+#[derive(Clone, Copy)]
+struct IndexedTriangles<'a> {
+    /// Per-index unique-vertex slot, in draw order.
+    slots: &'a [u32],
+    /// Unique vertices per instance.
+    unique_len: usize,
+    /// Instances packed into the vertex stream.
+    instances: usize,
+}
+
 /// One directed edge plane `e(x, y) = a*x + b*y + c` with its fill rule.
 #[derive(Clone, Copy)]
 struct Edge {
@@ -357,6 +386,8 @@ pub struct Rasterizer {
     /// Per-digit histograms for one radix pass, boxed to keep `Rasterizer` small.
     radix_counts: Box<[u32; 256]>,
     clip_scratch: Box<ClipScratch>,
+    /// Pre-projected unique vertices for the indexed triangle fast path.
+    proj_verts: Vec<ProjectedVert>,
     cache: TileCache,
     batch: Box<Batch>,
     native_kernel: Option<NativeFragKernel>,
@@ -444,6 +475,8 @@ struct Binner<'a> {
     max_scratch_bytes: usize,
     tris_cap: usize,
     vary_cap: usize,
+    /// Live projected-vertex bytes reserved by an indexed draw, zero otherwise.
+    proj_bytes: usize,
     oom: bool,
 }
 

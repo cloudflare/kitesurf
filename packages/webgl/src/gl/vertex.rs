@@ -513,6 +513,27 @@ pub(super) fn shade_batch(
     append_clip_vertices(outputs, batch_len, varying_slots, out, outcodes);
 }
 
+/// True when some triangle of a compact clip stream shares an outside frustum half-space.
+fn clip_stream_frustum_reject(data: &[f32], stride: usize) -> bool {
+    if stride < CLIP_HEADER_FLOATS {
+        return false;
+    }
+    let count = data.len().checked_div(stride).unwrap_or(0);
+    for triangle in 0..count / 3 {
+        let base = triangle * 3 * stride;
+        let code0 = clip_outcode_at(data, base);
+        if code0 != 0
+            && code0
+                & clip_outcode_at(data, base + stride)
+                & clip_outcode_at(data, base + stride * 2)
+                != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Stores a static draw's raw clip stream in the bounded clip cache.
 #[inline(never)]
 pub(super) fn store_clip_cache_entry(
@@ -523,26 +544,50 @@ pub(super) fn store_clip_cache_entry(
 ) {
     let data = clip_verts.flat();
     let stride = clip_verts.stride();
-    let count = data.len().checked_div(stride).unwrap_or(0);
-    let mut frustum_reject = false;
-    if stride >= CLIP_HEADER_FLOATS {
-        for triangle in 0..count / 3 {
-            let base = triangle * 3 * stride;
-            let code0 = clip_outcode_at(data, base);
-            if code0 != 0
-                && code0
-                    & clip_outcode_at(data, base + stride)
-                    & clip_outcode_at(data, base + stride * 2)
-                    != 0
-            {
-                frustum_reject = true;
-                break;
-            }
-        }
-    }
     let entry = ClipCacheEntry {
         key,
         clip: data.to_vec(),
+        stride,
+        indices: indices.to_vec(),
+        frustum_reject: clip_stream_frustum_reject(data, stride),
+        culled_key: None,
+        culled: None,
+    };
+    cache.insert(entry);
+}
+
+/// Expands a deduped indexed stream into the clip cache's flat triangle form.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn store_clip_cache_indexed(
+    unique_verts: &ClipVerts,
+    slots: &[u32],
+    unique_len: usize,
+    group: usize,
+    cache: &mut StaticClipCache,
+    key: u128,
+    indices: &[u32],
+) {
+    let data = unique_verts.flat();
+    let stride = unique_verts.stride();
+    let mut clip = Vec::new();
+    if stride != 0 && group != 0 && unique_len != 0 && !slots.is_empty() {
+        clip.reserve(group.saturating_mul(slots.len()).saturating_mul(stride));
+        for instance in 0..group {
+            let base = instance.saturating_mul(unique_len);
+            for &slot in slots {
+                let row = base.saturating_add(slot as usize);
+                let at = row.saturating_mul(stride);
+                if let Some(vertex) = data.get(at..at.saturating_add(stride)) {
+                    clip.extend_from_slice(vertex);
+                }
+            }
+        }
+    }
+    let frustum_reject = clip_stream_frustum_reject(&clip, stride);
+    let entry = ClipCacheEntry {
+        key,
+        clip,
         stride,
         indices: indices.to_vec(),
         frustum_reject,

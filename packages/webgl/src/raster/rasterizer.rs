@@ -39,6 +39,7 @@ impl Rasterizer {
             sort_active: false,
             radix_counts: Box::new([0u32; 256]),
             clip_scratch: Box::default(),
+            proj_verts: Vec::new(),
             cache: TileCache {
                 color: [[0; 4]; TILE_PIXELS],
                 // Every read of the depth or Hi-Z planes follows a tile load that fills
@@ -289,6 +290,7 @@ impl Rasterizer {
             target,
             vm,
             None,
+            None,
         )
     }
 
@@ -319,7 +321,46 @@ impl Rasterizer {
             target,
             vm,
             Some(kernel),
+            None,
         )
+    }
+
+    /// Indexed triangle draw over deduped unique vertices: projects each unique vertex once
+    /// and expands the index slots inside the binner.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_indexed_triangles_with(
+        &mut self,
+        vertices: &[f32],
+        stride: usize,
+        slots: &[u32],
+        unique_len: usize,
+        instances: usize,
+        program: &CompiledProgram,
+        fs_uniforms: &[f32],
+        samplers: &dyn TextureSampler,
+        state: &DrawState,
+        target: &mut RenderTarget,
+        vm: &mut ShaderVm,
+        kernel: Option<&NativeFragKernel>,
+    ) {
+        self.draw_primitives_with(
+            PrimitiveMode::Triangles,
+            vertices,
+            stride,
+            program,
+            fs_uniforms,
+            samplers,
+            state,
+            target,
+            vm,
+            Some(kernel),
+            Some(IndexedTriangles {
+                slots,
+                unique_len,
+                instances,
+            }),
+        );
     }
 
     /// Recognizes the draw's native kernel into the reusable slot without a stack copy.
@@ -346,6 +387,7 @@ impl Rasterizer {
         target: &mut RenderTarget,
         vm: &mut ShaderVm,
         preset_kernel: Option<Option<&NativeFragKernel>>,
+        indexed: Option<IndexedTriangles<'_>>,
     ) {
         self.last_draw_oom = false;
         #[cfg(test)]
@@ -370,6 +412,11 @@ impl Rasterizer {
             || target.height == 0
         {
             return;
+        }
+        if let Some(idx) = indexed {
+            if idx.unique_len == 0 || idx.instances == 0 || idx.slots.is_empty() {
+                return;
+            }
         }
         let Some(clip) = clip_rect(state, target) else {
             return;
@@ -556,9 +603,26 @@ impl Rasterizer {
                 self.bin_counts.resize(tile_count, 0);
                 let per_tri = Self::per_tri_scratch_bytes(vary_stride);
                 let bin_counts_bytes = tile_count.saturating_mul(core::mem::size_of::<u32>());
+                let proj_bytes = match indexed {
+                    Some(idx) => match idx
+                        .unique_len
+                        .checked_mul(idx.instances)
+                        .and_then(|n| n.checked_mul(core::mem::size_of::<ProjectedVert>()))
+                    {
+                        Some(bytes) => bytes,
+                        None => {
+                            self.last_draw_oom = true;
+                            return;
+                        }
+                    },
+                    None => 0,
+                };
                 let max_tris = match per_tri {
                     Some(per) if per > 0 => {
-                        self.max_scratch_bytes.saturating_sub(bin_counts_bytes) / per
+                        self.max_scratch_bytes
+                            .saturating_sub(bin_counts_bytes)
+                            .saturating_sub(proj_bytes)
+                            / per
                     }
                     _ => 0,
                 };
@@ -566,8 +630,10 @@ impl Rasterizer {
                     .checked_mul(vary_stride)
                     .and_then(|n| n.checked_mul(3))
                     .unwrap_or(usize::MAX);
+                self.proj_verts.clear();
                 let oom = {
                     let clip_scratch = &mut *self.clip_scratch;
+                    let proj_verts = &mut self.proj_verts;
                     let ctx_ref: &DrawCtx = &ctx_box;
                     let mut binner = Binner {
                         ctx: ctx_ref,
@@ -579,9 +645,21 @@ impl Rasterizer {
                         max_scratch_bytes: self.max_scratch_bytes,
                         tris_cap: max_tris,
                         vary_cap,
+                        proj_bytes,
                         oom: false,
                     };
-                    binner.emit_mode(mode, vertices, stride, clip_scratch);
+                    match indexed {
+                        Some(idx) => {
+                            binner.emit_indexed_triangles(
+                                vertices,
+                                stride,
+                                idx,
+                                clip_scratch,
+                                proj_verts,
+                            );
+                        }
+                        None => binner.emit_mode(mode, vertices, stride, clip_scratch),
+                    }
                     binner.oom
                 };
                 if oom {
@@ -926,13 +1004,415 @@ impl Rasterizer {
                 .sort_b
                 .capacity()
                 .checked_mul(core::mem::size_of::<u64>())?;
+            let proj = self
+                .proj_verts
+                .capacity()
+                .checked_mul(core::mem::size_of::<ProjectedVert>())?;
             tris.checked_add(vary)?
                 .checked_add(tiles)?
                 .checked_add(counts)?
                 .checked_add(bins)?
                 .checked_add(sort_a)?
-                .checked_add(sort_b)
+                .checked_add(sort_b)?
+                .checked_add(proj)
         })();
         matches!(bytes, Some(bytes) if bytes <= self.max_scratch_bytes)
+    }
+}
+
+#[cfg(test)]
+mod indexed_tests {
+    use super::*;
+    use crate::shader::compile_and_link;
+    use crate::shader::ir::{GlApi, NullSampler};
+    use crate::target::DepthState;
+
+    const VS: &str = r#"#version 300 es
+precision highp float;
+layout(location=0) in vec4 a_clip;
+layout(location=1) in vec4 a_color;
+flat out vec4 v_flat;
+out vec4 v_smooth;
+void main() {
+  v_flat = a_color;
+  v_smooth = a_color * vec4(1.0, 0.5, 0.25, 1.0);
+  gl_Position = a_clip;
+}"#;
+    const FS: &str = r#"#version 300 es
+precision highp float;
+flat in vec4 v_flat;
+in vec4 v_smooth;
+out vec4 fragColor;
+void main() {
+  fragColor = vec4(v_flat.rgb * 0.5 + v_smooth.rgb * 0.5, 1.0);
+}"#;
+
+    fn program() -> CompiledProgram {
+        compile_and_link(VS, FS, GlApi::WebGl2, &[]).expect("program links")
+    }
+
+    fn state(w: u32, h: u32, depth: bool) -> DrawState {
+        DrawState {
+            viewport: Rect {
+                x: 0,
+                y: 0,
+                w: w as i32,
+                h: h as i32,
+            },
+            depth: DepthState {
+                test_enabled: depth,
+                write_mask: depth,
+                func: CompareFunc::Less,
+                ..DepthState::default()
+            },
+            ..DrawState::default()
+        }
+    }
+
+    fn push_row(out: &mut Vec<f32>, clip: [f32; 4], seed: f32, slots: usize) {
+        out.extend_from_slice(&clip);
+        out.push(1.0);
+        for slot in 0..slots {
+            let v = ((seed * 0.37 + slot as f32 * 0.11) * 7.0).fract();
+            out.push(v * 0.8 + 0.1);
+        }
+    }
+
+    fn expand(
+        unique: &[f32],
+        stride: usize,
+        unique_len: usize,
+        instances: usize,
+        slots: &[u32],
+    ) -> Vec<f32> {
+        let mut out = Vec::new();
+        for instance in 0..instances {
+            let base = instance * unique_len;
+            for &slot in slots {
+                let at = (base + slot as usize) * stride;
+                if let Some(row) = unique.get(at..at + stride) {
+                    out.extend_from_slice(row);
+                }
+            }
+        }
+        out
+    }
+
+    fn render_expanded(
+        prog: &CompiledProgram,
+        st: &DrawState,
+        expanded: &[f32],
+        stride: usize,
+        w: u32,
+        h: u32,
+    ) -> RenderTarget {
+        let mut target = RenderTarget::new(w, h, true, false).expect("target");
+        let mut raster = Rasterizer::new();
+        let mut vm = ShaderVm::new();
+        raster.draw_primitives_with(
+            PrimitiveMode::Triangles,
+            expanded,
+            stride,
+            prog,
+            &[],
+            &NullSampler,
+            st,
+            &mut target,
+            &mut vm,
+            Some(None),
+            None,
+        );
+        target
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_indexed(
+        prog: &CompiledProgram,
+        st: &DrawState,
+        unique: &[f32],
+        stride: usize,
+        slots: &[u32],
+        unique_len: usize,
+        instances: usize,
+        w: u32,
+        h: u32,
+    ) -> RenderTarget {
+        let mut target = RenderTarget::new(w, h, true, false).expect("target");
+        let mut raster = Rasterizer::new();
+        let mut vm = ShaderVm::new();
+        raster.draw_indexed_triangles_with(
+            unique,
+            stride,
+            slots,
+            unique_len,
+            instances,
+            prog,
+            &[],
+            &NullSampler,
+            st,
+            &mut target,
+            &mut vm,
+            None,
+        );
+        target
+    }
+
+    fn assert_same(a: &RenderTarget, b: &RenderTarget, what: &str) {
+        assert_eq!(a.primary_rgba8(), b.primary_rgba8(), "{what} color");
+        assert_eq!(a.depth, b.depth, "{what} depth");
+    }
+
+    #[test]
+    fn indexed_closed_mesh_matches_expanded() {
+        let prog = program();
+        assert_ne!(prog.flat_varying_mask, 0, "flat varying must be active");
+        let slots = (prog.total_varying_slots as usize).min(MAX_VARYING_SLOTS);
+        let stride = CLIP_HEADER_FLOATS + slots;
+        let corners = [
+            [-0.8f32, -0.8, 0.8, 1.0],
+            [0.8, -0.8, 0.8, 1.0],
+            [0.8, 0.8, 0.8, 1.0],
+            [-0.8, 0.8, 0.8, 1.0],
+            [-0.8, -0.8, -0.8, 1.0],
+            [0.8, -0.8, -0.8, 1.0],
+            [0.8, 0.8, -0.8, 1.0],
+            [-0.8, 0.8, -0.8, 1.0],
+        ];
+        let indices = [
+            0u32, 1, 2, 0, 2, 3, 1, 5, 6, 1, 6, 2, 5, 4, 7, 5, 7, 6, 4, 0, 3, 4, 3, 7, 3, 2, 6, 3,
+            6, 7, 4, 5, 1, 4, 1, 0,
+        ];
+        for depth in [false, true] {
+            for cull_mode in [
+                CullMode::None,
+                CullMode::Front,
+                CullMode::Back,
+                CullMode::FrontAndBack,
+            ] {
+                for front_face in [FrontFace::Ccw, FrontFace::Cw] {
+                    for instances in [1usize, 3] {
+                        let mut unique = Vec::new();
+                        for instance in 0..instances {
+                            let shift = (instance as f32 - 0.5) * 0.15;
+                            for (vertex, corner) in corners.iter().enumerate() {
+                                let clip = [
+                                    corner[0] + shift,
+                                    corner[1],
+                                    corner[2] + instance as f32 * 0.05,
+                                    corner[3],
+                                ];
+                                let seed = vertex as f32 + instance as f32 * 11.0;
+                                push_row(&mut unique, clip, seed, slots);
+                            }
+                        }
+                        let mut st = state(24, 24, depth);
+                        st.cull_mode = cull_mode;
+                        st.front_face = front_face;
+                        let expanded = expand(&unique, stride, corners.len(), instances, &indices);
+                        let want = render_expanded(&prog, &st, &expanded, stride, 24, 24);
+                        let got = render_indexed(
+                            &prog,
+                            &st,
+                            &unique,
+                            stride,
+                            &indices,
+                            corners.len(),
+                            instances,
+                            24,
+                            24,
+                        );
+                        let what = format!(
+                            "depth={depth} cull={cull_mode:?} front={front_face:?} \
+                             instances={instances}"
+                        );
+                        if cull_mode != CullMode::FrontAndBack {
+                            assert!(
+                                want.primary_rgba8().expect("rgba8").iter().any(|&b| b != 0),
+                                "{what}: reference painted nothing"
+                            );
+                        }
+                        assert_same(&want, &got, &what);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_rect_pair_fallback_matches_expanded() {
+        let prog = program();
+        let slots = (prog.total_varying_slots as usize).min(MAX_VARYING_SLOTS);
+        let stride = CLIP_HEADER_FLOATS + slots;
+        let corners = [
+            [-1.0f32, -1.0, 0.0, 1.0],
+            [1.0, -1.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ];
+        let mut unique = Vec::new();
+        for (vertex, corner) in corners.iter().enumerate() {
+            push_row(&mut unique, *corner, vertex as f32, slots);
+        }
+        let indices = [0u32, 1, 2, 0, 2, 3];
+        let st = state(16, 16, false);
+        let expanded = expand(&unique, stride, corners.len(), 1, &indices);
+        let want = render_expanded(&prog, &st, &expanded, stride, 16, 16);
+        let got = render_indexed(&prog, &st, &unique, stride, &indices, 4, 1, 16, 16);
+        assert!(
+            want.primary_rgba8().expect("rgba8").iter().any(|&b| b != 0),
+            "indexed rect painted nothing"
+        );
+        assert_same(&want, &got, "4-vertex indexed rect");
+    }
+
+    #[test]
+    fn indexed_clipped_triangles_match_expanded() {
+        let prog = program();
+        let slots = (prog.total_varying_slots as usize).min(MAX_VARYING_SLOTS);
+        let stride = CLIP_HEADER_FLOATS + slots;
+        let clips = [
+            [-0.8f32, -0.8, 0.0, 1.0],
+            [0.8, -0.8, 0.0, 1.0],
+            [0.0, 0.8, 0.0, 1.0],
+            [-0.6, -0.6, -2.0, 1.0],
+            [0.6, -0.6, -1.0, 1.0],
+            [0.0, 0.7, 2.0, 1.0],
+            [-0.8, 0.2, 0.0, -1.0],
+            [0.8, 0.2, 0.0, 0.0],
+            [-0.5, 0.0, 0.0, MIN_CLIP_W],
+            [0.5, 0.0, 0.0, MIN_CLIP_W * 0.5],
+            [0.2, 0.3, 0.0, 2e-6],
+            [0.3, 0.2, 0.0, f32::INFINITY],
+            [f32::NAN, 0.0, 0.0, 1.0],
+            [f32::INFINITY, 0.0, 0.0, 1.0],
+            [0.0, f32::NAN, 0.0, 1.0],
+            [2.0, -0.5, 0.0, 1.0],
+            [3.0, -0.5, 0.0, 1.0],
+            [2.5, 0.5, 0.0, 1.0],
+            [0.0, 0.0, f32::INFINITY, f32::INFINITY],
+        ];
+        let mut unique = Vec::new();
+        for (vertex, clip) in clips.iter().enumerate() {
+            push_row(&mut unique, *clip, vertex as f32, slots);
+        }
+        let indices = [
+            0u32, 1, 2, 0, 1, 3, 0, 1, 4, 0, 1, 5, 6, 0, 1, 7, 0, 1, 8, 0, 1, 9, 0, 1, 10, 0, 1,
+            11, 0, 1, 12, 0, 1, 13, 0, 1, 14, 0, 1, 15, 16, 17, 3, 4, 5, 8, 9, 10, 0, 2, 6, 0, 2,
+            11, 18, 0, 1,
+        ];
+        for depth in [false, true] {
+            let st = state(32, 32, depth);
+            let expanded = expand(&unique, stride, clips.len(), 1, &indices);
+            let want = render_expanded(&prog, &st, &expanded, stride, 32, 32);
+            let got = render_indexed(
+                &prog,
+                &st,
+                &unique,
+                stride,
+                &indices,
+                clips.len(),
+                1,
+                32,
+                32,
+            );
+            assert!(
+                want.primary_rgba8().expect("rgba8").iter().any(|&b| b != 0),
+                "clipped depth={depth}: reference painted nothing"
+            );
+            assert_same(&want, &got, &format!("clipped depth={depth}"));
+        }
+    }
+
+    #[test]
+    fn indexed_proj_verts_respect_scratch_budget() {
+        let prog = program();
+        let slots = (prog.total_varying_slots as usize).min(MAX_VARYING_SLOTS);
+        let stride = CLIP_HEADER_FLOATS + slots;
+        let budget = 1024usize;
+        let unique_len = 100usize;
+        let mut unique = Vec::new();
+        for vertex in 0..unique_len {
+            let x = -0.9 + (vertex % 10) as f32 * 0.2;
+            let y = -0.9 + (vertex / 10) as f32 * 0.2;
+            push_row(&mut unique, [x, y, 0.0, 1.0], vertex as f32, slots);
+        }
+        let indices: Vec<u32> = (0..6u32).collect();
+        let mut target = RenderTarget::new(8, 8, true, false).expect("target");
+        let mut raster = Rasterizer::new();
+        raster.set_max_scratch_bytes(budget);
+        let mut vm = ShaderVm::new();
+        let st = state(8, 8, true);
+        raster.draw_indexed_triangles_with(
+            &unique,
+            stride,
+            &indices,
+            unique_len,
+            1,
+            &prog,
+            &[],
+            &NullSampler,
+            &st,
+            &mut target,
+            &mut vm,
+            None,
+        );
+        assert!(
+            raster.last_draw_oom(),
+            "over-budget projected batch must OOM"
+        );
+        assert!(
+            raster.proj_verts.capacity() * core::mem::size_of::<ProjectedVert>() <= budget,
+            "projected scratch exceeded the budget"
+        );
+        assert_eq!(
+            target
+                .primary_rgba8()
+                .expect("rgba8")
+                .iter()
+                .filter(|&&b| b != 0)
+                .count(),
+            0,
+            "rejected draw must paint nothing"
+        );
+
+        let mut small_unique = Vec::new();
+        for vertex in 0..3usize {
+            let clip = match vertex {
+                0 => [-1.0, -1.0, 0.0, 1.0],
+                1 => [3.0, -1.0, 0.0, 1.0],
+                _ => [-1.0, 3.0, 0.0, 1.0],
+            };
+            push_row(&mut small_unique, clip, vertex as f32, slots);
+        }
+        let mut target = RenderTarget::new(8, 8, true, false).expect("target");
+        let mut raster = Rasterizer::new();
+        raster.set_max_scratch_bytes(budget);
+        let mut vm = ShaderVm::new();
+        raster.draw_indexed_triangles_with(
+            &small_unique,
+            stride,
+            &[0u32, 1, 2],
+            3,
+            1,
+            &prog,
+            &[],
+            &NullSampler,
+            &st,
+            &mut target,
+            &mut vm,
+            None,
+        );
+        assert!(!raster.last_draw_oom(), "small indexed draw must fit");
+        assert!(
+            raster.proj_verts.capacity() * core::mem::size_of::<ProjectedVert>() <= budget,
+            "small projected scratch exceeded the budget"
+        );
+        let painted = target
+            .primary_rgba8()
+            .expect("rgba8")
+            .iter()
+            .filter(|&&b| b != 0)
+            .count();
+        assert!(painted > 0, "small indexed draw must paint pixels");
     }
 }

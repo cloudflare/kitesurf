@@ -2083,12 +2083,13 @@ impl GlContext {
                 self.dirty = true;
             }
         } else {
+            let indexed_triangles = dedup.is_some() && primitive == PrimitiveMode::Triangles;
             let mut done = 0u32;
             while done < instance_count {
                 let group = group_instances.min(instance_count - done);
                 let first_instance = base_instance.wrapping_add(done);
                 self.clip_verts.begin(varying_slots);
-                let cull = if fuse_cull {
+                let cull = if fuse_cull && !indexed_triangles {
                     TriangleCull::for_draw(state, draw_height, self.clip_verts.stride())
                 } else {
                     TriangleCull::None
@@ -2129,24 +2130,38 @@ impl GlContext {
                         outcodes,
                     );
                     self.last_vertex_batches = self.last_vertex_batches.wrapping_add(batches);
-                    let unique_len = self.used_verts.len();
-                    let stride = self.unique_verts.stride();
-                    let precomputed = if collect_outcodes {
-                        Some(self.unique_outcodes.as_slice())
+                    if indexed_triangles {
+                        if let Some(key) = cache_key {
+                            store_clip_cache_indexed(
+                                &self.unique_verts,
+                                &self.dedup_remapped,
+                                self.used_verts.len(),
+                                group as usize,
+                                &mut self.clip_cache,
+                                key,
+                                indices,
+                            );
+                        }
                     } else {
-                        None
-                    };
-                    // Both dedup builders leave the per-index slot list in `dedup_remapped`.
-                    Self::expand_sparse_vertices(
-                        &mut self.clip_verts,
-                        &self.unique_verts,
-                        stride,
-                        unique_len,
-                        group as usize,
-                        &self.dedup_remapped,
-                        cull,
-                        precomputed,
-                    );
+                        let unique_len = self.used_verts.len();
+                        let stride = self.unique_verts.stride();
+                        let precomputed = if collect_outcodes {
+                            Some(self.unique_outcodes.as_slice())
+                        } else {
+                            None
+                        };
+                        // Both dedup builders leave the per-index slot list in `dedup_remapped`.
+                        Self::expand_sparse_vertices(
+                            &mut self.clip_verts,
+                            &self.unique_verts,
+                            stride,
+                            unique_len,
+                            group as usize,
+                            &self.dedup_remapped,
+                            cull,
+                            precomputed,
+                        );
+                    }
                 } else {
                     let shade_cull = match cull {
                         TriangleCull::Test { .. } => cull,
@@ -2179,9 +2194,16 @@ impl GlContext {
                 // Store the raw vertex output before `reject_triangle_verts` trims it, so a hit
                 // replays the same pre-cull stream the miss produced.
                 if let Some(key) = cache_key {
-                    store_clip_cache_entry(&self.clip_verts, &mut self.clip_cache, key, indices);
+                    if !indexed_triangles {
+                        store_clip_cache_entry(
+                            &self.clip_verts,
+                            &mut self.clip_cache,
+                            key,
+                            indices,
+                        );
+                    }
                 }
-                if primitive == PrimitiveMode::Triangles && !fuse_cull {
+                if primitive == PrimitiveMode::Triangles && !fuse_cull && !indexed_triangles {
                     // Rejecting here skips the clip, varying and bin work a culled triangle would
                     // only pay for before the rasterizer dropped it anyway.
                     Self::reject_triangle_verts(&mut self.clip_verts, state, draw_height);
@@ -2194,19 +2216,36 @@ impl GlContext {
                         None => return,
                     }
                 };
-                let (vertices, stride) = (self.clip_verts.flat(), self.clip_verts.stride());
-                self.rasterizer.draw_primitives_cached(
-                    primitive,
-                    vertices,
-                    stride,
-                    draw_program,
-                    &program.fs_uniforms,
-                    fs_sampler_set,
-                    state,
-                    target,
-                    &mut self.fs_vm,
-                    draw_kernel,
-                );
+                if indexed_triangles {
+                    self.rasterizer.draw_indexed_triangles_with(
+                        self.unique_verts.flat(),
+                        self.unique_verts.stride(),
+                        &self.dedup_remapped,
+                        self.used_verts.len(),
+                        group as usize,
+                        draw_program,
+                        &program.fs_uniforms,
+                        fs_sampler_set,
+                        state,
+                        target,
+                        &mut self.fs_vm,
+                        draw_kernel,
+                    );
+                } else {
+                    let (vertices, stride) = (self.clip_verts.flat(), self.clip_verts.stride());
+                    self.rasterizer.draw_primitives_cached(
+                        primitive,
+                        vertices,
+                        stride,
+                        draw_program,
+                        &program.fs_uniforms,
+                        fs_sampler_set,
+                        state,
+                        target,
+                        &mut self.fs_vm,
+                        draw_kernel,
+                    );
+                }
                 if self.rasterizer.last_draw_oom() {
                     draw_oom = true;
                 }
@@ -2584,6 +2623,87 @@ mod vs_uniform_gen_tests {
             "FS-only block write missed the clip cache"
         );
         assert_eq!(pixel(&mut ctx, 1, 4), [0, 255, 0, 255]);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+
+    #[test]
+    fn indexed_dedup_cache_hit_matches_miss() {
+        let mut ctx = context(GlApi::WebGl2);
+        let program = link(
+            &mut ctx,
+            "precision highp float;\nattribute vec2 a_pos;\nattribute float a_id;\n\
+             varying float v_id;\n\
+             void main(){v_id=a_id;gl_Position=vec4(a_pos,0.0,1.0);}",
+            "precision mediump float;\nvarying float v_id;\n\
+             void main(){gl_FragColor=vec4(v_id,0.25,0.5,1.0);}",
+        );
+        ctx.use_program(program);
+        let vao = ctx.create_vertex_array();
+        ctx.bind_vertex_array(vao);
+        let vbo = ctx.create_buffer();
+        ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+        let mut verts = Vec::new();
+        for iy in 0..4u32 {
+            for ix in 0..4u32 {
+                let x = -0.9 + ix as f32 * 0.6;
+                let y = -0.9 + iy as f32 * 0.6;
+                let id = (iy * 4 + ix) as f32 / 15.0;
+                for value in [x, y, id] {
+                    verts.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+        ctx.buffer_data(constants::ARRAY_BUFFER, &verts);
+        ctx.vertex_attrib_pointer(0, 2, constants::FLOAT, false, 12, 0);
+        ctx.enable_vertex_attrib_array(0);
+        let id_loc = ctx.get_attrib_location(program, "a_id");
+        assert!(id_loc >= 0, "missing a_id attribute");
+        ctx.vertex_attrib_pointer(id_loc as u32, 1, constants::FLOAT, false, 12, 8);
+        ctx.enable_vertex_attrib_array(id_loc as u32);
+        let mut indices = Vec::new();
+        for iy in 0..3u32 {
+            for ix in 0..3u32 {
+                let a = iy * 4 + ix;
+                let b = a + 4;
+                let c = a + 1;
+                let d = b + 1;
+                for index in [a, b, c, c, b, d] {
+                    indices.extend_from_slice(&(index as u16).to_le_bytes());
+                }
+            }
+        }
+        let ibo = ctx.create_buffer();
+        ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, ibo);
+        ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &indices);
+        let count = (indices.len() / 2) as i32;
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_elements(constants::TRIANGLES, count, constants::UNSIGNED_SHORT, 0);
+        let miss = ctx.read_pixels(0, 0, 8, 8);
+        assert_eq!(ctx.clip_cache_hits, 0, "first indexed draw must miss");
+        assert_eq!(
+            ctx.clip_cache.entries.len(),
+            1,
+            "indexed draw stored no entry"
+        );
+        let stride = CLIP_HEADER_FLOATS + ctx.active_varying_slots();
+        assert_eq!(
+            ctx.clip_cache.entries[0].clip.len(),
+            count as usize * stride,
+            "indexed entry must keep the expanded stream"
+        );
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_elements(constants::TRIANGLES, count, constants::UNSIGNED_SHORT, 0);
+        assert_eq!(ctx.clip_cache_hits, 1, "repeat indexed draw must hit");
+        assert_eq!(
+            ctx.read_pixels(0, 0, 8, 8),
+            miss,
+            "cache hit changed pixels"
+        );
+        assert!(
+            miss.chunks_exact(4).any(|px| px[0] != 0),
+            "indexed mesh painted nothing"
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 }

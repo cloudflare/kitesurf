@@ -291,6 +291,44 @@ fn tri_unclipped(a: &[f32], b: &[f32], c: &[f32]) -> bool {
         && cz <= cw
 }
 
+/// Relative margin matching the draw-side frustum reject outcode.
+const PROJ_REJECT_MARGIN: f32 = 1e-6;
+
+/// Frustum half-space outcode of one clip-space vertex, matching `clip_outcode`.
+#[inline]
+fn projected_outcode(x: f32, y: f32, z: f32, w: f32) -> u8 {
+    let axis = |a: f32, b: f32| {
+        let eps = -PROJ_REJECT_MARGIN * (a.abs() + b.abs());
+        (a + b < eps, b - a < eps)
+    };
+    let (x0, x1) = axis(x, w);
+    let (y0, y1) = axis(y, w);
+    let (z0, z1) = axis(z, w);
+    u8::from(x0)
+        | (u8::from(x1) << 1)
+        | (u8::from(y0) << 2)
+        | (u8::from(y1) << 3)
+        | (u8::from(z0) << 4)
+        | (u8::from(z1) << 5)
+}
+
+/// One unique-vertex row of the indexed stream, or `None` past the stream.
+#[inline]
+fn indexed_row(
+    vertices: &[f32],
+    stride: usize,
+    rows: usize,
+    base: usize,
+    slot: u32,
+) -> Option<&[f32]> {
+    let row = base.checked_add(slot as usize)?;
+    if row >= rows {
+        return None;
+    }
+    let at = row.checked_mul(stride)?;
+    vertices.get(at..at.checked_add(stride)?)
+}
+
 impl Binner<'_> {
     /// Admits `add` more triangle/vary/tile elements, flagging `oom` when they do not fit.
     pub(super) fn admit(&mut self, add_tris: usize, add_vary: usize, add_tiles: usize) -> bool {
@@ -326,7 +364,8 @@ impl Binner<'_> {
             .checked_mul(core::mem::size_of::<u32>())?;
         tris.checked_add(vary)?
             .checked_add(tiles)?
-            .checked_add(counts)
+            .checked_add(counts)?
+            .checked_add(self.proj_bytes)
     }
 
     /// Largest triangle capacity whose live scratch fits `max_scratch_bytes`.
@@ -347,7 +386,10 @@ impl Binner<'_> {
             .bin_counts
             .len()
             .saturating_mul(core::mem::size_of::<u32>());
-        let avail = self.max_scratch_bytes.saturating_sub(counts);
+        let avail = self
+            .max_scratch_bytes
+            .saturating_sub(counts)
+            .saturating_sub(self.proj_bytes);
         (avail / per.max(1)).min(self.tris_cap)
     }
 
@@ -414,6 +456,232 @@ impl Binner<'_> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Pre-projects every unique vertex once and emits indexed triangles through the fast path.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    #[inline(never)]
+    pub(super) fn emit_indexed_triangles(
+        &mut self,
+        vertices: &[f32],
+        stride: usize,
+        indexed: IndexedTriangles<'_>,
+        scratch: &mut ClipScratch,
+        proj_verts: &mut Vec<ProjectedVert>,
+    ) {
+        proj_verts.clear();
+        let IndexedTriangles {
+            slots,
+            unique_len,
+            instances,
+        } = indexed;
+        if self.oom || slots.len() < 3 || unique_len == 0 || instances == 0 || stride == 0 {
+            return;
+        }
+        if can_collapse_rect(self.ctx) && unique_len.saturating_mul(2) >= slots.len() {
+            self.emit_indexed_pairs(vertices, stride, unique_len, instances, slots, scratch);
+            return;
+        }
+        let Some(proj_count) = unique_len.checked_mul(instances) else {
+            self.oom = true;
+            return;
+        };
+        let Some(proj_bytes) = proj_count.checked_mul(core::mem::size_of::<ProjectedVert>()) else {
+            self.oom = true;
+            return;
+        };
+        if proj_bytes != self.proj_bytes
+            || !matches!(self.scratch_bytes(0, 0, 0), Some(bytes) if bytes <= self.max_scratch_bytes)
+        {
+            self.oom = true;
+            return;
+        }
+        let counts = self
+            .bin_counts
+            .len()
+            .saturating_mul(core::mem::size_of::<u32>());
+        let proj_cap = if self.max_scratch_bytes == usize::MAX {
+            usize::MAX
+        } else {
+            self.max_scratch_bytes.saturating_sub(counts) / core::mem::size_of::<ProjectedVert>()
+        };
+        if !reserve_within(proj_verts, proj_count, proj_cap) {
+            self.oom = true;
+            return;
+        }
+        let state = self.ctx.state;
+        let vp = state.viewport;
+        let vp_x = vp.x as f32;
+        let vp_y = vp.y as f32;
+        let vp_w = vp.w as f32;
+        let vp_h = vp.h as f32;
+        let height = self.ctx.height;
+        let range = state.depth.range_far - state.depth.range_near;
+        let near = state.depth.range_near;
+        for row in 0..proj_count {
+            let at = row.saturating_mul(stride);
+            let clip = vertices
+                .get(at..at.saturating_add(4))
+                .and_then(|slice| <&[f32; 4]>::try_from(slice).ok());
+            let Some(&[x, y, z, w]) = clip else {
+                proj_verts.push(ProjectedVert {
+                    mask: PROJ_NEEDS_CLIP | PROJ_REJECT_W,
+                    ..ProjectedVert::default()
+                });
+                continue;
+            };
+            let mut mask = projected_outcode(x, y, z, w);
+            let unclipped = w >= MIN_CLIP_W && z + w >= 0.0 && z <= w;
+            if !unclipped || !x.is_finite() || !y.is_finite() || !w.is_finite() {
+                mask |= PROJ_NEEDS_CLIP;
+            }
+            if !w.is_finite() || w <= MIN_CLIP_W {
+                mask |= PROJ_REJECT_W;
+            }
+            let (sx, sy, sz, inv_w) = if w >= MIN_CLIP_W {
+                let inv_w = 1.0 / w;
+                let nx = x * inv_w;
+                let ny = y * inv_w;
+                let nz = z * inv_w;
+                let sx = vp_x + (nx * 0.5 + 0.5) * vp_w;
+                let sy = height - (vp_y + (ny * 0.5 + 0.5) * vp_h);
+                let sz = (nz * 0.5 + 0.5) * range + near;
+                (sx, sy, sz, inv_w)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            proj_verts.push(ProjectedVert {
+                sx,
+                sy,
+                z: sz,
+                inv_w,
+                mask,
+            });
+        }
+        for instance in 0..instances {
+            let Some(base) = instance.checked_mul(unique_len) else {
+                self.oom = true;
+                return;
+            };
+            let Some(proj_inst) = proj_verts.get(base..base.saturating_add(unique_len)) else {
+                continue;
+            };
+            for tri in slots.chunks_exact(3) {
+                if self.oom {
+                    return;
+                }
+                let Some(&[i0, i1, i2]) = tri.first_chunk::<3>() else {
+                    continue;
+                };
+                let (Some(p0), Some(p1), Some(p2)) = (
+                    proj_inst.get(i0 as usize),
+                    proj_inst.get(i1 as usize),
+                    proj_inst.get(i2 as usize),
+                ) else {
+                    continue;
+                };
+                if (p0.mask & p1.mask & p2.mask) & PROJ_OUTCODE_MASK != 0 {
+                    continue;
+                }
+                let any_mask = p0.mask | p1.mask | p2.mask;
+                let (Some(v0), Some(v1), Some(v2)) = (
+                    indexed_row(vertices, stride, proj_count, base, i0),
+                    indexed_row(vertices, stride, proj_count, base, i1),
+                    indexed_row(vertices, stride, proj_count, base, i2),
+                ) else {
+                    continue;
+                };
+                if any_mask & PROJ_NEEDS_CLIP != 0 {
+                    self.emit_clipped_triangle(v0, v1, v2, scratch);
+                    continue;
+                }
+                if any_mask & PROJ_REJECT_W != 0 {
+                    continue;
+                }
+                self.emit_projected(p0, p1, p2, v0, v1, v2);
+            }
+        }
+    }
+
+    /// Emits one pre-projected unclipped triangle from its unique vertex rows.
+    #[inline]
+    fn emit_projected(
+        &mut self,
+        p0: &ProjectedVert,
+        p1: &ProjectedVert,
+        p2: &ProjectedVert,
+        a: &[f32],
+        b: &[f32],
+        c: &[f32],
+    ) {
+        let proj = [
+            [p0.sx, p0.sy, p0.z, p0.inv_w],
+            [p1.sx, p1.sy, p1.z, p1.inv_w],
+            [p2.sx, p2.sy, p2.z, p2.inv_w],
+        ];
+        let Some(prepared) = self.prepare(&proj[0], &proj[1], &proj[2], true) else {
+            return;
+        };
+        let Some(vary_base) = self.append_varyings(&prepared, &proj, a, b, c) else {
+            return;
+        };
+        self.commit(&prepared, vary_base);
+    }
+
+    /// Emits indexed triangles in consecutive pairs so an axis-aligned screen rect can collapse.
+    #[inline(never)]
+    fn emit_indexed_pairs(
+        &mut self,
+        vertices: &[f32],
+        stride: usize,
+        unique_len: usize,
+        instances: usize,
+        slots: &[u32],
+        scratch: &mut ClipScratch,
+    ) {
+        let Some(rows) = unique_len.checked_mul(instances) else {
+            self.oom = true;
+            return;
+        };
+        for instance in 0..instances {
+            let Some(base) = instance.checked_mul(unique_len) else {
+                self.oom = true;
+                return;
+            };
+            let mut chunks = slots.chunks_exact(3);
+            while let Some(t0) = chunks.next() {
+                if self.oom {
+                    return;
+                }
+                let Some(&[a0, b0, c0]) = t0.first_chunk::<3>() else {
+                    continue;
+                };
+                let (Some(v0), Some(v1), Some(v2)) = (
+                    indexed_row(vertices, stride, rows, base, a0),
+                    indexed_row(vertices, stride, rows, base, b0),
+                    indexed_row(vertices, stride, rows, base, c0),
+                ) else {
+                    continue;
+                };
+                let Some(t1) = chunks.next() else {
+                    self.emit_triangle(v0, v1, v2, scratch);
+                    continue;
+                };
+                let Some(&[a1, b1, c1]) = t1.first_chunk::<3>() else {
+                    self.emit_triangle(v0, v1, v2, scratch);
+                    continue;
+                };
+                let (Some(w0), Some(w1), Some(w2)) = (
+                    indexed_row(vertices, stride, rows, base, a1),
+                    indexed_row(vertices, stride, rows, base, b1),
+                    indexed_row(vertices, stride, rows, base, c1),
+                ) else {
+                    self.emit_triangle(v0, v1, v2, scratch);
+                    continue;
+                };
+                self.emit_pair((v0, v1, v2), (w0, w1, w2), scratch);
+            }
         }
     }
 
