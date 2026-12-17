@@ -266,6 +266,14 @@ pub(super) fn cache_write_rgba(cache: &mut TileCache, idx: usize, rgba: [f32; 4]
     *px = ((dst & keep) | (src & !keep)).to_le_bytes();
 }
 
+/// Writes one pre-packed RGBA8 pixel through a precomputed byte mask into the tile cache.
+#[inline(always)]
+pub(super) fn cache_write_packed_masked(cache: &mut TileCache, idx: usize, word: u32, keep: u32) {
+    let px = &mut cache.color[idx & TILE_MASK];
+    let dst = u32::from_le_bytes(*px);
+    *px = ((dst & keep) | (word & !keep)).to_le_bytes();
+}
+
 /// Writes one packed RGBA8 pixel through a precomputed keep mask into a byte plane.
 #[inline(always)]
 pub(super) fn write_rgba8_px_masked(bytes: &mut [u8], idx: usize, px: [u8; 4], keep: u32) {
@@ -317,9 +325,13 @@ pub(super) fn flush_frag_depth_target_quad_general<const LEQUAL: bool>(
         )
     };
     let cur = Lane4::from_f32s(depth_buf[i0], depth_buf[i1], depth_buf[i2], depth_buf[i3]);
-    let zs = sanitize_depth_lane(batch.depth[ql]);
     let written = frag_depth_quad(batch, ql);
-    let z = resolve_frag_depth_lane(written, zs);
+    let z = if written.ne(written).bitmask() == 0 {
+        written.max(Lane4::zero()).min(Lane4::splat_f32(1.0))
+    } else {
+        let zs = sanitize_depth_lane(batch.depth[ql]);
+        resolve_frag_depth_lane(written, zs)
+    };
     let cmp = if LEQUAL { z.le(cur) } else { z.lt(cur) };
     let pass = m & cmp.bitmask();
     if pass == 0 {
@@ -497,21 +509,25 @@ pub(super) fn cache_blend_pixel(
     cache_write_rgba(cache, idx, out, mask);
 }
 
-/// Cold masked cached color commit: builds the scalar RGBA array out of the caller's frame.
+/// Cold masked cached color commit: writes one packed pixel through a precomputed mask.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn cache_write_masked(
-    ctx: &DrawCtx,
     cache: &mut TileCache,
     idx: usize,
     r: f32,
     g: f32,
     b: f32,
     a: f32,
+    keep: u32,
+    alpha_or: u32,
 ) {
-    let force = ctx.force_opaque_alpha;
-    let mask = force_alpha_mask(ctx.state.color_mask, force);
-    cache_write_rgba(cache, idx, force_alpha([r, g, b, a], force), mask);
+    let src = u32::from_le_bytes(pack_u8x4_scalar(r, g, b, a)) | alpha_or;
+    let idx = idx & TILE_MASK;
+    cache.dirty_color |= row_mask(idx);
+    let px = &mut cache.color[idx];
+    let dst = u32::from_le_bytes(*px);
+    *px = ((dst & keep) | (src & !keep)).to_le_bytes();
 }
 
 /// Tile-cache variant of `write_pixel`; the cache only holds draw buffer 0.
@@ -543,7 +559,10 @@ pub(super) fn write_pixel_cache(
         cache.color[idx & TILE_MASK] = px;
         cache.mark_color(idx);
     } else {
-        cache_write_masked(ctx, cache, idx, r, g, b, a);
+        let force = ctx.force_opaque_alpha;
+        let keep = color_mask_keep(force_alpha_mask(ctx.state.color_mask, force));
+        let alpha_or = if force { 0xFF00_0000 } else { 0 };
+        cache_write_masked(cache, idx, r, g, b, a, keep, alpha_or);
     }
 }
 

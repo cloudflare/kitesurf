@@ -222,19 +222,18 @@ impl<'a> Raster<'a> {
     /// Cached SIMD `gl_FragDepth` flush: one compare and one pack per quad into the tile.
     #[inline(never)]
     pub(super) fn flush_single_frag_depth_cached(&mut self, alive_bits: u32) {
-        let ctx = self.ctx;
         let tile = *self.tile;
+        let lequal = self.lequal;
+        let write_depth = self.flush_write_depth;
+        let alpha_or = self.flush_alpha_or;
+        let force = alpha_or != 0;
+        let state = self.ctx.state;
         let batch = &*self.batch;
         let Some(cache) = self.cache.as_mut() else {
             return;
         };
-        let state = ctx.state;
-        let lequal = state.depth.func == CompareFunc::Lequal;
-        let write_depth = state.depth.write_mask;
-        let force = ctx.force_opaque_alpha;
         let full_mask = state.color_mask == [true; 4];
         let keep = color_mask_keep(force_alpha_mask(state.color_mask, force));
-        let alpha_or = if force { 0xFF00_0000 } else { 0 };
         let mut rows = 0u32;
         for q in 0..batch.quads {
             let ql = q & QUAD_MASK;
@@ -244,44 +243,65 @@ impl<'a> Raster<'a> {
             }
             let px0 = batch.qx[ql];
             let py0 = batch.qy[ql];
-            let base =
-                ((py0 - tile.y) as usize * TILE_STRIDE + (px0 - tile.x) as usize) & TILE_MASK;
-            let at0 = base;
-            let at1 = (base + 1) & TILE_MASK;
-            let at2 = (base + TILE_STRIDE) & TILE_MASK;
-            let at3 = (base + TILE_STRIDE + 1) & TILE_MASK;
-            let cur = Lane4::from_f32s(
-                cache.depth[at0],
-                cache.depth[at1],
-                cache.depth[at2],
-                cache.depth[at3],
-            );
-            let zs = sanitize_depth_lane(batch.depth[ql]);
+            let raw = ((py0 - tile.y) as usize * TILE_STRIDE) + (px0 - tile.x) as usize;
+            let pair_ok = raw <= TILE_PIXELS - TILE_STRIDE - 2;
+            let cur = if pair_ok {
+                let top = &cache.depth[raw..raw + 2];
+                let bot = &cache.depth[raw + TILE_STRIDE..raw + TILE_STRIDE + 2];
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                {
+                    let a = Lane4::from_f32s(top[0], top[1], 0.0, 0.0);
+                    let b = Lane4::from_f32s(bot[0], bot[1], 0.0, 0.0);
+                    Lane4(core::arch::wasm32::i32x4_shuffle::<0, 1, 4, 5>(a.0, b.0))
+                }
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                {
+                    Lane4::from_f32s(top[0], top[1], bot[0], bot[1])
+                }
+            } else {
+                let base = raw & TILE_MASK;
+                Lane4::from_f32s(
+                    cache.depth[base],
+                    cache.depth[(base + 1) & TILE_MASK],
+                    cache.depth[(base + TILE_STRIDE) & TILE_MASK],
+                    cache.depth[(base + TILE_STRIDE + 1) & TILE_MASK],
+                )
+            };
             let written = frag_depth_quad(batch, ql);
-            let z = resolve_frag_depth_lane(written, zs);
+            let z = if written.ne(written).bitmask() == 0 {
+                written.max(Lane4::zero()).min(Lane4::splat_f32(1.0))
+            } else {
+                let zs = sanitize_depth_lane(batch.depth[ql]);
+                resolve_frag_depth_lane(written, zs)
+            };
             let cmp = if lequal { z.le(cur) } else { z.lt(cur) };
             let pass = m & cmp.bitmask();
             if pass == 0 {
                 continue;
             }
             let zf = z.to_f32s();
-            let ats = [at0, at1, at2, at3];
             if write_depth {
-                if pass == 0xF {
-                    cache.depth[at0] = zf[0];
-                    cache.depth[at1] = zf[1];
-                    cache.depth[at2] = zf[2];
-                    cache.depth[at3] = zf[3];
+                if pair_ok && pass == 0xF {
+                    cache.depth[raw..raw + 2].copy_from_slice(&zf[0..2]);
+                    cache.depth[raw + TILE_STRIDE..raw + TILE_STRIDE + 2]
+                        .copy_from_slice(&zf[2..4]);
                 } else {
+                    let base = raw & TILE_MASK;
+                    let ats = [
+                        base,
+                        (base + 1) & TILE_MASK,
+                        (base + TILE_STRIDE) & TILE_MASK,
+                        (base + TILE_STRIDE + 1) & TILE_MASK,
+                    ];
                     let mut dm = pass;
                     while dm != 0 {
                         let li = dm.trailing_zeros() as usize;
                         dm &= dm - 1;
-                        cache.depth[ats[li & 3]] = zf[li & 3];
+                        cache.depth[ats[li & 3] & TILE_MASK] = zf[li & 3];
                     }
                 }
             }
-            let packed = pack_rgba8_quad_or(
+            let w = pack_rgba8_quad_or_words(
                 batch.outs[0][0].0[ql],
                 batch.outs[0][1].0[ql],
                 batch.outs[0][2].0[ql],
@@ -289,31 +309,48 @@ impl<'a> Raster<'a> {
                 alpha_or,
             );
             if full_mask {
-                if pass == 0xF {
-                    cache.color[at0] = packed[0];
-                    cache.color[at1] = packed[1];
-                    cache.color[at2] = packed[2];
-                    cache.color[at3] = packed[3];
+                if pair_ok && pass == 0xF {
+                    let flat = cache.color.as_flattened_mut();
+                    let b0 = raw * 4;
+                    let b2 = (raw + TILE_STRIDE) * 4;
+                    let top = (u64::from(w[1]) << 32) | u64::from(w[0]);
+                    let bot = (u64::from(w[3]) << 32) | u64::from(w[2]);
+                    flat[b0..b0 + 8].copy_from_slice(&top.to_le_bytes());
+                    flat[b2..b2 + 8].copy_from_slice(&bot.to_le_bytes());
+                    rows |= row_mask(raw) | row_mask(raw + TILE_STRIDE);
                 } else {
+                    let base = raw & TILE_MASK;
+                    let ats = [
+                        base,
+                        (base + 1) & TILE_MASK,
+                        (base + TILE_STRIDE) & TILE_MASK,
+                        (base + TILE_STRIDE + 1) & TILE_MASK,
+                    ];
                     let mut cm = pass;
                     while cm != 0 {
                         let li = cm.trailing_zeros() as usize;
                         cm &= cm - 1;
-                        cache.color[ats[li & 3]] = packed[li & 3];
+                        cache.color[ats[li & 3] & TILE_MASK] = w[li & 3].to_le_bytes();
                     }
+                    rows |= quad_row_mask(py0, tile.y, pass);
                 }
             } else {
+                let base = raw & TILE_MASK;
+                let ats = [
+                    base,
+                    (base + 1) & TILE_MASK,
+                    (base + TILE_STRIDE) & TILE_MASK,
+                    (base + TILE_STRIDE + 1) & TILE_MASK,
+                ];
                 let mut cm = pass;
                 while cm != 0 {
                     let li = cm.trailing_zeros() as usize;
                     cm &= cm - 1;
-                    let at = ats[li & 3];
-                    let dst = u32::from_le_bytes(cache.color[at]);
-                    let src = u32::from_le_bytes(packed[li & 3]);
-                    cache.color[at] = ((dst & keep) | (src & !keep)).to_le_bytes();
+                    let at = ats[li & 3] & TILE_MASK;
+                    cache_write_packed_masked(cache, at, w[li & 3], keep);
                 }
+                rows |= quad_row_mask(py0, tile.y, pass);
             }
-            rows |= quad_row_mask(py0, tile.y, pass);
         }
         if rows != 0 {
             cache.dirty_color |= rows;
@@ -325,8 +362,11 @@ impl<'a> Raster<'a> {
 
     /// Uncached SIMD `gl_FragDepth` flush directly into a linear RGBA8 target.
     pub(super) fn flush_single_frag_depth_target(&mut self, alive_bits: u32) -> bool {
-        let ctx = self.ctx;
-        let state = ctx.state;
+        let state = self.ctx.state;
+        let lequal = self.lequal;
+        let write_depth = self.flush_write_depth;
+        let alpha_or = self.flush_alpha_or;
+        let force = alpha_or != 0;
         let batch = &*self.batch;
         let target = &mut *self.target;
         if target.width == 0 || target.height == 0 {
@@ -350,12 +390,8 @@ impl<'a> Raster<'a> {
         let Some(bytes) = px.bytes.get_mut(..depth_len * 4) else {
             return false;
         };
-        let lequal = state.depth.func == CompareFunc::Lequal;
-        let write_depth = state.depth.write_mask;
-        let force = ctx.force_opaque_alpha;
         let full_mask = state.color_mask == [true; 4];
         let keep = color_mask_keep(force_alpha_mask(state.color_mask, force));
-        let alpha_or = if force { 0xFF00_0000 } else { 0 };
         let mut fast_done = 0u32;
         if full_mask {
             for q in 0..batch.quads {
@@ -400,26 +436,36 @@ impl<'a> Raster<'a> {
                         Lane4::from_f32s(top[0], top[1], bot[0], bot[1])
                     }
                 };
-                let zs = sanitize_depth_lane(batch.depth[ql]);
                 let written = frag_depth_quad(batch, ql);
-                let z = resolve_frag_depth_lane(written, zs);
+                let z = if written.ne(written).bitmask() == 0 {
+                    written.max(Lane4::zero()).min(Lane4::splat_f32(1.0))
+                } else {
+                    let zs = sanitize_depth_lane(batch.depth[ql]);
+                    resolve_frag_depth_lane(written, zs)
+                };
                 let cmp = if lequal { z.le(cur) } else { z.lt(cur) };
                 let pass = m & cmp.bitmask();
                 if pass == 0 {
                     continue;
                 }
                 if write_depth {
-                    if pass & 1 != 0 && base < depth_buf.len() {
-                        depth_buf[base] = lane_of(z, 0);
-                    }
-                    if pass & 2 != 0 && base + 1 < depth_buf.len() {
-                        depth_buf[base + 1] = lane_of(z, 1);
-                    }
-                    if pass & 4 != 0 && bot_start < depth_buf.len() {
-                        depth_buf[bot_start] = lane_of(z, 2);
-                    }
-                    if pass & 8 != 0 && bot_start + 1 < depth_buf.len() {
-                        depth_buf[bot_start + 1] = lane_of(z, 3);
+                    let zf = z.to_f32s();
+                    if pass == 0xF {
+                        depth_buf[base..top_end].copy_from_slice(&zf[0..2]);
+                        depth_buf[bot_start..bot_end].copy_from_slice(&zf[2..4]);
+                    } else {
+                        if pass & 1 != 0 {
+                            depth_buf[base] = zf[0];
+                        }
+                        if pass & 2 != 0 {
+                            depth_buf[base + 1] = zf[1];
+                        }
+                        if pass & 4 != 0 {
+                            depth_buf[bot_start] = zf[2];
+                        }
+                        if pass & 8 != 0 {
+                            depth_buf[bot_start + 1] = zf[3];
+                        }
                     }
                 }
                 let w = pack_rgba8_quad_or_words(
@@ -503,5 +549,248 @@ impl<'a> Raster<'a> {
     #[inline(never)]
     pub(super) fn flush_mrt_frag_depth(&mut self, alive_bits: u32, front: bool) {
         self.flush_frag_depth_scalar(alive_bits, front, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader::compile_and_link;
+    use crate::shader::ir::{GlApi, NullSampler};
+    use crate::shader::CompiledProgram;
+    use crate::target::DepthState;
+
+    const VS: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+    const FS: &str = r#"
+precision highp float;
+void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }
+"#;
+
+    type CachedOut = (Vec<[u8; 4]>, Vec<f32>, u32, u32);
+
+    fn test_program() -> CompiledProgram {
+        compile_and_link(VS, FS, GlApi::WebGl1, &[]).expect("program links")
+    }
+
+    fn cached_state(
+        func: CompareFunc,
+        write_mask: bool,
+        color_mask: [bool; 4],
+        force_opaque_alpha: bool,
+    ) -> DrawState {
+        let mut st = DrawState {
+            viewport: Rect {
+                x: 0,
+                y: 0,
+                w: 32,
+                h: 32,
+            },
+            color_mask,
+            force_opaque_alpha,
+            ..DrawState::default()
+        };
+        st.depth = DepthState {
+            test_enabled: true,
+            write_mask,
+            func,
+            ..DepthState::default()
+        };
+        st
+    }
+
+    fn setup_batch(batch: &mut Batch, cache: &mut TileCache) {
+        batch.quads = 4;
+        batch.multi_tri = true;
+        let positions = [(0, 0), (30, 30), (31, 31), (0, 0)];
+        for (q, &(qx, qy)) in positions.iter().enumerate() {
+            batch.qx[q] = qx;
+            batch.qy[q] = qy;
+            batch.quad_keys[q] = quad_key(qx, qy);
+        }
+        for (i, d) in cache.depth.iter_mut().enumerate() {
+            *d = if i % 5 == 0 { 0.55 } else { 0.85 };
+        }
+        for (i, px) in cache.color.iter_mut().enumerate() {
+            *px = [(i % 251) as u8, 0x40, 0x80, 0x20];
+        }
+        batch.depth[0] = Lane4::from_f32s(0.4, 0.6, 0.2, 0.95);
+        batch.depth[1] = Lane4::from_f32s(0.3, 0.5, 0.7, 0.1);
+        batch.depth[2] = Lane4::from_f32s(0.1, 0.2, 0.3, 0.4);
+        batch.depth[3] = Lane4::from_f32s(0.7, 0.8, 0.9, 0.35);
+        let slot = frag_out::DEPTH as usize;
+        batch.outs[slot / 4][slot % 4].0[0] = Lane4::from_f32s(0.2, 0.9, f32::NAN, -2.0);
+        batch.outs[slot / 4][slot % 4].0[1] = Lane4::from_f32s(4.0, f32::INFINITY, 0.25, 0.85);
+        batch.outs[slot / 4][slot % 4].0[2] = Lane4::from_f32s(0.3, 0.3, 0.3, 0.3);
+        batch.outs[slot / 4][slot % 4].0[3] = Lane4::from_f32s(0.15, 0.7, 0.5, 0.05);
+        for q in 0..QUADS_PER_BATCH {
+            let base = q as f32 * 0.2;
+            batch.outs[0][0].0[q] = Lane4::from_f32s(0.1 + base, 0.3, 0.5, 0.7);
+            batch.outs[0][1].0[q] = Lane4::from_f32s(0.2, 0.25 + base, 0.4, 0.6);
+            batch.outs[0][2].0[q] = Lane4::from_f32s(0.3, 0.4, 0.5 + base, 0.8);
+            batch.outs[0][3].0[q] = Lane4::from_f32s(1.0, 0.5, 0.25, 0.1 + base);
+        }
+    }
+
+    fn run_cached(
+        prog: &CompiledProgram,
+        st: &DrawState,
+        force_scalar: bool,
+        alive: u32,
+    ) -> CachedOut {
+        let mut target = RenderTarget::new(32, 32, true, true).expect("render target");
+        let mut batch = Box::new(Batch::default());
+        batch.reset(0);
+        let mut cache = TileCache {
+            loaded_color: u32::MAX,
+            ..Default::default()
+        };
+        setup_batch(&mut batch, &mut cache);
+        let mut vm = ShaderVm::new();
+        let mut hiz = HizState::default();
+        let mut consts = VrsConsts::default();
+        let mut tile = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 32,
+        };
+        let samplers = NullSampler;
+        {
+            let mut ctx = Box::new(DrawCtx {
+                program: prog,
+                fs_uniforms: &[],
+                samplers: &samplers,
+                state: st,
+                clip: tile,
+                height: 32.0,
+                vary_stride: 0,
+                flat_mask: 0,
+                uses_discard: false,
+                fast_color: None,
+                fast_rgba: None,
+                fast_packed: None,
+                color_outputs: 1,
+                writes_color: true,
+                has_depth: true,
+                has_stencil: st.stencil.enabled,
+                cache: CachePlan::default(),
+                builtin_mask: 0,
+                needs_depth: true,
+                has_pixel_test: true,
+                opaque_direct_color: false,
+                color_is_rgba8: true,
+                force_opaque_alpha: st.force_opaque_alpha,
+                line_batching: false,
+                frag_depth: true,
+                vrs_2x2: false,
+            });
+            let mut raster = Raster::new(
+                &mut ctx,
+                &[],
+                &[],
+                &mut batch,
+                &mut target,
+                Some(&mut cache),
+                &mut vm,
+                None,
+                &mut hiz,
+                &mut consts,
+                &mut tile,
+            );
+            raster.force_scalar_frag_depth = force_scalar;
+            raster.flush_single_frag_depth(alive, true);
+        }
+        (
+            cache.color.to_vec(),
+            cache.depth.to_vec(),
+            cache.dirty_color,
+            cache.dirty_depth,
+        )
+    }
+
+    #[test]
+    fn frag_depth_cached_matches_scalar_across_funcs_masks_and_alpha() {
+        let prog = test_program();
+        let alive_cases = [
+            0xF0FF, 0x00FF, 0x000F, 0x0005, 0x00A0, 0x0100, 0x1000, 0x1034,
+        ];
+        for &func in &[CompareFunc::Less, CompareFunc::Lequal] {
+            for &write_mask in &[true, false] {
+                for &force in &[false, true] {
+                    for &alive in &alive_cases {
+                        let st = cached_state(func, write_mask, [true; 4], force);
+                        let fast = run_cached(&prog, &st, false, alive);
+                        let slow = run_cached(&prog, &st, true, alive);
+                        assert_eq!(
+                            fast, slow,
+                            "func={func:?} write_mask={write_mask} force={force} alive={alive:#x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frag_depth_cached_clamps_nonfinite_and_out_of_range_depths() {
+        let prog = test_program();
+        let st = cached_state(CompareFunc::Less, true, [true; 4], false);
+        let out = run_cached(&prog, &st, false, 0x00FF);
+        assert_eq!(out.1[0].to_bits(), 0.2f32.to_bits());
+        assert_eq!(out.1[1].to_bits(), 0.85f32.to_bits());
+        assert_eq!(out.1[32].to_bits(), 0.2f32.to_bits());
+        assert_eq!(out.1[33].to_bits(), 0.0f32.to_bits());
+        assert_eq!(out.1[990].to_bits(), 0.55f32.to_bits());
+        assert_eq!(out.1[991].to_bits(), 0.85f32.to_bits());
+        assert_eq!(out.1[1022].to_bits(), 0.25f32.to_bits());
+        assert_eq!(out.1[1023].to_bits(), 0.85f32.to_bits());
+    }
+
+    #[test]
+    fn frag_depth_cached_partial_color_mask_preserves_unmasked_channels() {
+        let prog = test_program();
+        let st = cached_state(CompareFunc::Less, true, [true, false, true, false], false);
+        let out = run_cached(&prog, &st, false, 0x000F);
+        assert_eq!(out.0[0][1], 0x40);
+        assert_eq!(out.0[0][3], 0x20);
+        assert_eq!(out.0[1], [1, 0x40, 0x80, 0x20]);
+        assert_eq!(out.0[32][1], 0x40);
+        assert_eq!(out.0[32][3], 0x20);
+        let forced = cached_state(CompareFunc::Less, true, [false; 4], true);
+        let out = run_cached(&prog, &forced, false, 0x000F);
+        assert_eq!(out.0[0], [0, 0x40, 0x80, 0xFF]);
+        assert_eq!(out.0[1], [1, 0x40, 0x80, 0x20]);
+        assert_eq!(out.0[32], [32, 0x40, 0x80, 0xFF]);
+        assert_eq!(out.0[33], [33, 0x40, 0x80, 0xFF]);
+    }
+
+    #[test]
+    fn frag_depth_cached_overlapping_quads_multi_tri_matches_scalar() {
+        let prog = test_program();
+        let st = cached_state(CompareFunc::Less, true, [true; 4], false);
+        let fast = run_cached(&prog, &st, false, 0xF0FF);
+        let slow = run_cached(&prog, &st, true, 0xF0FF);
+        assert_eq!(fast, slow);
+        assert_eq!(fast.1[0].to_bits(), 0.15f32.to_bits());
+        assert_eq!(fast.1[1].to_bits(), 0.7f32.to_bits());
+        assert_eq!(fast.1[32].to_bits(), 0.2f32.to_bits());
+        assert_eq!(fast.1[33].to_bits(), 0.0f32.to_bits());
+    }
+
+    #[test]
+    fn frag_depth_cached_greater_uses_scalar_reference_and_matches() {
+        let prog = test_program();
+        let st = cached_state(CompareFunc::Greater, true, [true; 4], false);
+        let fast = run_cached(&prog, &st, false, 0x00FF);
+        let slow = run_cached(&prog, &st, true, 0x00FF);
+        assert_eq!(fast, slow);
+        assert_eq!(fast.1[0].to_bits(), 0.55f32.to_bits());
+        assert_eq!(fast.1[1].to_bits(), 0.9f32.to_bits());
+        assert_eq!(fast.1[2].to_bits(), 0.85f32.to_bits());
+        assert_eq!(fast.1[3].to_bits(), 0.85f32.to_bits());
     }
 }
