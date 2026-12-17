@@ -668,6 +668,26 @@ pub(super) fn blend_quad_masked_shifted_into(
         fixed_weights4_pre(x.2, weight_scale, weight_half),
         fixed_weights4_pre(y.2, weight_scale, weight_half),
     );
+    if x_taps_uniform(x.0, x.1) && rows_uniform(row0, row1) {
+        let texel = |index: usize| i32x4_splat(u32::from_le_bytes(pixels[index & mask]) as i32);
+        let xa = tap_lane::<0>(x.0);
+        let xb = tap_lane::<0>(x.1);
+        let r0 = tap_lane::<0>(row0);
+        let r1 = tap_lane::<0>(row1);
+        let ch = bilerp_rgba8_quad_v(
+            texel(r0 | xa),
+            texel(r0 | xb),
+            texel(r1 | xa),
+            texel(r1 | xb),
+            wx,
+            wy,
+        );
+        out[0].0[q] = Lane4(f32x4_convert_i32x4(ch[0])).mul(scale);
+        out[1].0[q] = Lane4(f32x4_convert_i32x4(ch[1])).mul(scale);
+        out[2].0[q] = Lane4(f32x4_convert_i32x4(ch[2])).mul(scale);
+        out[3].0[q] = Lane4(f32x4_convert_i32x4(ch[3])).mul(scale);
+        return;
+    }
     let (p00, p10, p01, p11) = masked_taps_shifted(pixels, mask, row0, row1, x.0, x.1);
     let px = bilerp_rgba8_quad(p00, p10, p01, p11, wx, wy);
     out[0].0[q] = px[0].mul(scale);
@@ -727,7 +747,6 @@ pub(super) fn sample_u8_linear_pot_4quads_plain<const XR: bool, const YR: bool>(
         pix,
         x_hi,
         y_hi,
-        row_scale,
         limit,
         neg_half,
         weight_scale,
@@ -766,7 +785,6 @@ pub(super) fn sample_u8_linear_pot_4quads_plain_scaled<const XR: bool, const YR:
     pix: &[[u8; 4]],
     x_hi: v128,
     y_hi: v128,
-    row_scale: v128,
     limit: Lane4,
     neg_half: Lane4,
     weight_scale: Lane4,
@@ -797,6 +815,8 @@ pub(super) fn sample_u8_linear_pot_4quads_plain_scaled<const XR: bool, const YR:
         let (y0, y1) = pot_axis_plain_pre::<YR>(fly, y_hi, one);
         let x_axis = (x0, x1, x.sub(flx));
         let y_axis = (y0, y1, y.sub(fly));
+        // POT axes have `x_hi == w - 1`, so `x_hi + one` is the row stride `w`.
+        let row_scale = i32x4_add(x_hi, one);
         let row0 = i32x4_mul(y_axis.0, row_scale);
         let row1 = i32x4_mul(y_axis.1, row_scale);
         blend_quad_masked_shifted_into(
@@ -1282,23 +1302,21 @@ fn pack_pot_uniform_cols_quad(
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn pack_pot_cell_group(
+fn pack_pot_cell_group<const XR: bool, const ROWS_SAME: bool>(
     pix: &[[u8; 4]],
     x_bound: i32,
     x_size: Lane4,
-    u: &[Lane4],
+    u: &[Lane4; 4],
     fl: Lane4,
     row0: v128,
     row1: v128,
     wy: v128,
     alpha_mask: v128,
-    out: &mut [[u8; 4]],
-    xr: bool,
-    rows_same: bool,
+    out: &mut [[u8; 4]; 16],
 ) -> bool {
     let half = Lane4::splat_f32(0.5);
     let x_hi = i32x4_splat(x_bound);
-    let (x0, x1) = if xr {
+    let (x0, x1) = if XR {
         pot_axis_plain::<true>(fl, x_hi)
     } else {
         pot_clamp_taps(fl, x_hi, x_size)
@@ -1306,7 +1324,7 @@ fn pack_pot_cell_group(
     let xa = tap_lane::<0>(x0);
     let xb = tap_lane::<0>(x1);
     let wydup = v128_or(wy, i32x4_shl(wy, 16));
-    let (col_a, col_b) = if rows_same {
+    let (col_a, col_b) = if ROWS_SAME {
         let w = x_bound as usize + 1;
         if w == 0 {
             return false;
@@ -1378,7 +1396,7 @@ fn pack_pot_cell_group(
     };
     for (uq, chunk) in u.iter().zip(out.chunks_exact_mut(4)) {
         let x = uq.mul_sub(x_size, half);
-        let wx = fixed_weights4(x.sub(x.floor()));
+        let wx = fixed_weights4(x.sub(fl));
         let px = blend(wx);
         let [p0, p1, p2, p3] = chunk else {
             return false;
@@ -1395,28 +1413,23 @@ fn pack_pot_cell_group(
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn pack_pot_uniform_cells_4quads(
+fn pack_pot_uniform_cells_4quads<const XR: bool, const ROWS_SAME: bool>(
     pix: &[[u8; 4]],
     x_bound: i32,
     x_size: Lane4,
-    u: &[Lane4],
+    u: &[Lane4; 4],
     row0: v128,
     row1: v128,
     wy: v128,
     alpha_mask: v128,
-    out: &mut [[u8; 4]],
-    xr: bool,
-    rows_same: bool,
+    out: &mut [[u8; 4]; 16],
 ) -> bool {
-    if u.len() != 4 || out.len() != 16 {
-        return false;
-    }
     let half = Lane4::splat_f32(0.5);
     let fl0 = u[0].mul_sub(x_size, half).floor();
     let fl1 = u[1].mul_sub(x_size, half).floor();
     let fl2 = u[2].mul_sub(x_size, half).floor();
     let fl3 = u[3].mul_sub(x_size, half).floor();
-    if xr {
+    if XR {
         let max_abs = i32x4_max(
             i32x4_max(fl0.abs().0, fl1.abs().0),
             i32x4_max(fl2.abs().0, fl3.abs().0),
@@ -1439,26 +1452,124 @@ fn pack_pot_uniform_cells_4quads(
     let eq2 = eq(fl2, fl0);
     let eq3 = eq(fl3, fl0);
     if eq1 && eq2 && eq3 {
-        return pack_pot_cell_group(
-            pix, x_bound, x_size, u, fl0, row0, row1, wy, alpha_mask, out, xr, rows_same,
+        return pack_pot_cell_group::<XR, ROWS_SAME>(
+            pix, x_bound, x_size, u, fl0, row0, row1, wy, alpha_mask, out,
         );
     }
-    let (split, second) = if eq1 && eq2 {
+    pack_pot_uniform_cells_split(
+        pix, x_bound, x_size, u, fl0, fl1, fl2, fl3, row0, row1, wy, alpha_mask, out, XR, ROWS_SAME,
+    )
+}
+
+/// Boundary batches whose four quads span two X texel cells.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pack_pot_uniform_cells_split(
+    pix: &[[u8; 4]],
+    x_bound: i32,
+    x_size: Lane4,
+    u: &[Lane4; 4],
+    fl0: Lane4,
+    fl1: Lane4,
+    fl2: Lane4,
+    fl3: Lane4,
+    row0: v128,
+    row1: v128,
+    wy: v128,
+    alpha_mask: v128,
+    out: &mut [[u8; 4]; 16],
+    xr: bool,
+    rows_same: bool,
+) -> bool {
+    let eq = |a: Lane4, b: Lane4| Lane4(i32x4_eq(a.0, b.0)).mask_all();
+    let (split, second) = if eq(fl1, fl0) && eq(fl2, fl0) {
         (3usize, fl3)
-    } else if eq1 && eq(fl2, fl3) {
+    } else if eq(fl1, fl0) && eq(fl2, fl3) {
         (2, fl2)
     } else if eq(fl1, fl2) && eq(fl1, fl3) {
         (1, fl1)
     } else {
         return false;
     };
-    let (u_a, u_b) = u.split_at(split);
-    let (out_a, out_b) = out.split_at_mut(split * 4);
-    pack_pot_cell_group(
-        pix, x_bound, x_size, u_a, fl0, row0, row1, wy, alpha_mask, out_a, xr, rows_same,
-    ) && pack_pot_cell_group(
-        pix, x_bound, x_size, u_b, second, row0, row1, wy, alpha_mask, out_b, xr, rows_same,
-    )
+    // Pad each cell group to four quads and keep only its own output rows.
+    let (u_a, u_b, keep_a, keep_b) = match split {
+        1 => ([u[0], u[0], u[0], u[0]], [u[1], u[2], u[3], u[3]], 4, 12),
+        2 => ([u[0], u[1], u[0], u[1]], [u[2], u[3], u[2], u[3]], 8, 8),
+        _ => ([u[0], u[1], u[2], u[2]], [u[3], u[3], u[3], u[3]], 12, 4),
+    };
+    let mut scratch_a = [[0u8; 4]; 16];
+    if !pack_pot_cell_group_dyn(
+        pix,
+        x_bound,
+        x_size,
+        &u_a,
+        fl0,
+        row0,
+        row1,
+        wy,
+        alpha_mask,
+        &mut scratch_a,
+        xr,
+        rows_same,
+    ) {
+        return false;
+    }
+    out[..keep_a].copy_from_slice(&scratch_a[..keep_a]);
+    let mut scratch_b = [[0u8; 4]; 16];
+    if !pack_pot_cell_group_dyn(
+        pix,
+        x_bound,
+        x_size,
+        &u_b,
+        second,
+        row0,
+        row1,
+        wy,
+        alpha_mask,
+        &mut scratch_b,
+        xr,
+        rows_same,
+    ) {
+        return false;
+    }
+    out[keep_a..].copy_from_slice(&scratch_b[..keep_b]);
+    true
+}
+
+/// Runtime-specialized cell group call for the rare split boundary batches.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn pack_pot_cell_group_dyn(
+    pix: &[[u8; 4]],
+    x_bound: i32,
+    x_size: Lane4,
+    u: &[Lane4; 4],
+    fl: Lane4,
+    row0: v128,
+    row1: v128,
+    wy: v128,
+    alpha_mask: v128,
+    out: &mut [[u8; 4]; 16],
+    xr: bool,
+    rows_same: bool,
+) -> bool {
+    match (xr, rows_same) {
+        (true, true) => pack_pot_cell_group::<true, true>(
+            pix, x_bound, x_size, u, fl, row0, row1, wy, alpha_mask, out,
+        ),
+        (true, false) => pack_pot_cell_group::<true, false>(
+            pix, x_bound, x_size, u, fl, row0, row1, wy, alpha_mask, out,
+        ),
+        (false, true) => pack_pot_cell_group::<false, true>(
+            pix, x_bound, x_size, u, fl, row0, row1, wy, alpha_mask, out,
+        ),
+        (false, false) => pack_pot_cell_group::<false, false>(
+            pix, x_bound, x_size, u, fl, row0, row1, wy, alpha_mask, out,
+        ),
+    }
 }
 
 /// Row-hoisted packed POT batch: constant V across the strip resolves the V taps, row
@@ -1487,18 +1598,8 @@ pub(super) fn sample_u8_packed_pot_4quads_rows<
     let x_hi = i32x4_splat(x_bound);
     let wy_paired = Lane4(i32x4_eq(wy, i32x4_shuffle::<1, 0, 3, 2>(wy, wy))).mask_all();
     if wy_paired
-        && pack_pot_uniform_cells_4quads(
-            pix,
-            x_bound,
-            x_size,
-            &u.0,
-            row0,
-            row1,
-            wy,
-            alpha_mask,
-            &mut out[..],
-            XR,
-            ROWS_SAME,
+        && pack_pot_uniform_cells_4quads::<XR, ROWS_SAME>(
+            pix, x_bound, x_size, &u.0, row0, row1, wy, alpha_mask, out,
         )
     {
         return true;
@@ -2468,7 +2569,6 @@ mod tests {
             pix,
             x_hi,
             y_hi,
-            row_scale,
             limit,
             neg_half,
             weight_scale,
@@ -2742,18 +2842,8 @@ mod tests {
         let mut fast = [[0u8; 4]; 16];
         let mut rows = [[0u8; 4]; 16];
         let u_same = strip_u_1080p(8);
-        assert!(pack_pot_uniform_cells_4quads(
-            &pix,
-            127,
-            x_size,
-            &u_same.0,
-            row0,
-            row1,
-            wy,
-            alpha_mask,
-            &mut fast[..],
-            false,
-            true,
+        assert!(pack_pot_uniform_cells_4quads::<false, true>(
+            &pix, 127, x_size, &u_same.0, row0, row1, wy, alpha_mask, &mut fast,
         ));
         assert!(sample_u8_packed_pot_4quads_rows::<false, false, true>(
             &pix, 127, x_size, &u_same, row0, row1, wy, alpha_mask, &mut rows,
@@ -2763,7 +2853,7 @@ mod tests {
             let u_split = strip_u_1080p(qx);
             let mut fast_split = [[0u8; 4]; 16];
             let mut rows_split = [[0u8; 4]; 16];
-            assert!(pack_pot_uniform_cells_4quads(
+            assert!(pack_pot_uniform_cells_4quads::<false, true>(
                 &pix,
                 127,
                 x_size,
@@ -2772,9 +2862,7 @@ mod tests {
                 row1,
                 wy,
                 alpha_mask,
-                &mut fast_split[..],
-                false,
-                true,
+                &mut fast_split,
             ));
             assert!(sample_u8_packed_pot_4quads_rows::<false, false, true>(
                 &pix,
@@ -2792,18 +2880,8 @@ mod tests {
         let mut out = [[0u8; 4]; 16];
         let u_edge = strip_u_1080p(0);
         assert!(
-            !pack_pot_uniform_cells_4quads(
-                &pix,
-                127,
-                x_size,
-                &u_edge.0,
-                row0,
-                row1,
-                wy,
-                alpha_mask,
-                &mut out[..],
-                false,
-                true,
+            !pack_pot_uniform_cells_4quads::<false, true>(
+                &pix, 127, x_size, &u_edge.0, row0, row1, wy, alpha_mask, &mut out,
             ),
             "in-quad boundary must decline"
         );
@@ -2817,7 +2895,7 @@ mod tests {
             ],
         );
         assert!(
-            !pack_pot_uniform_cells_4quads(
+            !pack_pot_uniform_cells_4quads::<false, true>(
                 &pix,
                 127,
                 x_size,
@@ -2826,32 +2904,20 @@ mod tests {
                 row1,
                 wy,
                 alpha_mask,
-                &mut out[..],
-                false,
-                true,
+                &mut out,
             ),
             "non-contiguous cells must decline"
         );
         let huge = Lane16([Lane4::splat_f32(1e30); 4]);
         assert!(
-            !pack_pot_uniform_cells_4quads(
-                &pix,
-                127,
-                x_size,
-                &huge.0,
-                row0,
-                row1,
-                wy,
-                alpha_mask,
-                &mut out[..],
-                true,
-                true,
+            !pack_pot_uniform_cells_4quads::<true, true>(
+                &pix, 127, x_size, &huge.0, row0, row1, wy, alpha_mask, &mut out,
             ),
             "huge repeat UVs must decline"
         );
         let mut fast_clamp = [[0u8; 4]; 16];
         let mut rows_clamp = [[0u8; 4]; 16];
-        assert!(pack_pot_uniform_cells_4quads(
+        assert!(pack_pot_uniform_cells_4quads::<false, true>(
             &pix,
             127,
             x_size,
@@ -2860,9 +2926,7 @@ mod tests {
             row1,
             wy,
             alpha_mask,
-            &mut fast_clamp[..],
-            false,
-            true,
+            &mut fast_clamp,
         ));
         assert!(sample_u8_packed_pot_4quads_rows::<false, false, true>(
             &pix,
