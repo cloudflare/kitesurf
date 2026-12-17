@@ -209,6 +209,57 @@ pub(super) fn quad_cov_bounds(qx: i32, qy: i32, x0: i32, y0: i32, x1: i32, y1: i
     cov
 }
 
+/// Loads one cached depth quad at tile-local `(col, row)` with `row_base` already masked.
+/// Interior quads read two adjacent pairs; boundary quads fold each coordinate into the tile.
+#[inline(always)]
+fn cached_depth_quad(
+    cache: &TileCache,
+    row: i32,
+    row_base: usize,
+    col: i32,
+    interior: bool,
+) -> Lane4 {
+    if interior {
+        let idx = (row_base + col as usize) & TILE_MASK;
+        Lane4::from_f32s(
+            cache.depth[idx],
+            cache.depth[(idx + 1) & TILE_MASK],
+            cache.depth[(idx + TILE_STRIDE) & TILE_MASK],
+            cache.depth[(idx + TILE_STRIDE + 1) & TILE_MASK],
+        )
+    } else {
+        let c0 = (col as usize) & (TILE_SIZE as usize - 1);
+        let c1 = ((col + 1) as usize) & (TILE_SIZE as usize - 1);
+        let r0 = ((row as usize) & (TILE_SIZE as usize - 1)) * TILE_STRIDE;
+        let r1 = (((row + 1) as usize) & (TILE_SIZE as usize - 1)) * TILE_STRIDE;
+        Lane4::from_f32s(
+            cache.depth[(r0 + c0) & TILE_MASK],
+            cache.depth[(r0 + c1) & TILE_MASK],
+            cache.depth[(r1 + c0) & TILE_MASK],
+            cache.depth[(r1 + c1) & TILE_MASK],
+        )
+    }
+}
+
+/// Average of the four lanes of a full VRS quad, in the scalar left-to-right order so the
+/// centre barycentrics stay bit-identical.
+#[inline(always)]
+fn quad_center_lane(w: Lane4) -> f32 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{f32x4_add, f32x4_extract_lane, f32x4_mul, f32x4_splat, i32x4_shuffle};
+        let s = f32x4_add(w.0, i32x4_shuffle::<1, 1, 1, 1>(w.0, w.0));
+        let s = f32x4_add(s, i32x4_shuffle::<2, 2, 2, 2>(w.0, w.0));
+        let s = f32x4_add(s, i32x4_shuffle::<3, 3, 3, 3>(w.0, w.0));
+        f32x4_extract_lane::<0>(f32x4_mul(s, f32x4_splat(0.25)))
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let v = w.to_f32s();
+        (((v[0] + v[1]) + v[2]) + v[3]) * 0.25
+    }
+}
+
 impl<'a> Raster<'a> {
     /// Early-Z read-only depth walk (`EQUAL`/`GREATER`/`GEQUAL` with `depthMask(false)`):
     /// the SIMD compare runs before queueing, so occluded quads skip shading and the
@@ -229,17 +280,23 @@ impl<'a> Raster<'a> {
         }
         zless_tri(&mut self.zless, tri, x0, y0, x1, y1);
         let covered = (x1 - x0) >= 4 && (y1 - y0) >= 4 && box_interior(tri, x0, y0, x1, y1);
-        if covered {
-            self.read_only_span::<true, CMP>(tri, x0, y0, x1, y1);
+        if self.vrs {
+            if covered {
+                self.read_only_span::<true, CMP, true>(tri, x0, y0, x1, y1);
+            } else {
+                self.read_only_span::<false, CMP, true>(tri, x0, y0, x1, y1);
+            }
+        } else if covered {
+            self.read_only_span::<true, CMP, false>(tri, x0, y0, x1, y1);
         } else {
-            self.read_only_span::<false, CMP>(tri, x0, y0, x1, y1);
+            self.read_only_span::<false, CMP, false>(tri, x0, y0, x1, y1);
         }
         self.finish_staged_vrs(tri);
     }
 
     /// One clipped box of the read-only early-Z walk, row by row.
     #[inline(never)]
-    pub(super) fn read_only_span<const COVERED: bool, const CMP: u8>(
+    pub(super) fn read_only_span<const COVERED: bool, const CMP: u8, const VRS: bool>(
         &mut self,
         tri: &PreparedTri,
         x0: i32,
@@ -253,12 +310,12 @@ impl<'a> Raster<'a> {
             return;
         };
         let ea = self.zless.ea;
-        let eth = self.zless.eth;
         let inv_area = self.zless.inv_area;
         let zc = self.zless.zc;
         let bias = self.zless.bias;
         let zero = self.zless.zero;
         let one = self.zless.one;
+        let two = self.zless.two;
         let edges = tri.edges();
         let finite_depth = tri.z.iter().all(|z| z.is_finite())
             && bias.is_finite()
@@ -267,10 +324,11 @@ impl<'a> Raster<'a> {
                 .iter()
                 .all(|e| e.a.is_finite() && e.b.is_finite() && e.c.is_finite());
         let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
-        let vrs = self.vrs;
+        let (tile_x, tile_y) = (self.tile.x, self.tile.y);
         let x_start = x0 & !1;
         let x_int0 = (x0 + 1) & !1;
         let x_int1 = x1 - 1;
+        self.batch.front = tri.front_facing;
         let mut qy = y0 & !1;
         while qy < y1 {
             let ys = quad_ys(qy, &self.zless);
@@ -280,7 +338,12 @@ impl<'a> Raster<'a> {
                 self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
             ];
             let row_interior = qy >= y0 && qy + 1 < y1;
+            let row = qy - tile_y;
+            let row_base = (row as usize).wrapping_mul(TILE_STRIDE);
+            let row_bits = 1u32 << ((row as u32) & (TILE_SIZE as u32 - 1));
+            let next_row_bits = 1u32 << (((row + 1) as u32) & (TILE_SIZE as u32 - 1));
             let mut qx = x_start;
+            let mut xs = quad_xs(x_start, &self.zless);
             while qx < x1 {
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
                 let (cov_bits, e0, e2) = if COVERED {
@@ -301,14 +364,14 @@ impl<'a> Raster<'a> {
                     }
                     if cov == 0 {
                         qx += 2;
+                        xs = xs.add(two);
                         continue;
                     }
-                    let xs = quad_xs(qx, &self.zless);
                     let e0 = xs.mul(ea[0]).add(ey[0]);
                     let e2 = xs.mul(ea[2]).add(ey[2]);
                     (cov, e0, e2)
                 } else {
-                    let xs = quad_xs(qx, &self.zless);
+                    let eth = self.zless.eth;
                     let e0 = xs.mul(ea[0]).add(ey[0]);
                     let e1 = xs.mul(ea[1]).add(ey[1]);
                     let e2 = xs.mul(ea[2]).add(ey[2]);
@@ -319,6 +382,7 @@ impl<'a> Raster<'a> {
                         .bitmask();
                     if cov == 0 {
                         qx += 2;
+                        xs = xs.add(two);
                         continue;
                     }
                     if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
@@ -337,6 +401,7 @@ impl<'a> Raster<'a> {
                     }
                     if cov == 0 {
                         qx += 2;
+                        xs = xs.add(two);
                         continue;
                     }
                     (cov, e0, e2)
@@ -344,10 +409,16 @@ impl<'a> Raster<'a> {
                 let w2 = e0.mul(inv_area);
                 let w1 = e2.mul(inv_area);
                 let z = interp_depth_lane(&zc, w1, w2, bias);
-                let cur = if interior {
-                    self.load_depth_quad_cache_interior(qx, qy)
-                } else {
-                    self.load_depth_quad_cache_boundary(qx, qy)
+                let col = qx - tile_x;
+                let cur = match self.cache.as_ref() {
+                    Some(cache) => cached_depth_quad(cache, row, row_base, col, interior),
+                    None => {
+                        if interior {
+                            self.load_depth_quad_cache_interior(qx, qy)
+                        } else {
+                            self.load_depth_quad_cache_boundary(qx, qy)
+                        }
+                    }
                 };
                 let zl = if finite_depth {
                     z.max(zero).min(one)
@@ -367,13 +438,57 @@ impl<'a> Raster<'a> {
                     {
                         self.read_only_zless_quads += 1;
                     }
-                    if vrs {
-                        self.push_vrs_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
+                    let m0 = 0u32.wrapping_sub(u32::from(ok_bits & 0b0011 != 0));
+                    let m1 = 0u32.wrapping_sub(u32::from(ok_bits & 0b1100 != 0));
+                    let row_mask = (row_bits & m0) | (next_row_bits & m1);
+                    if VRS {
+                        let q = self.batch.vrs_quads;
+                        let lane = q & 3;
+                        let stage_len = self.batch.vrs_stage_len;
+                        if stage_len == 0 {
+                            self.batch.vrs_stage_start = q;
+                        }
+                        let (c1, c2) = if ok_bits == 0xF {
+                            (quad_center_lane(w1), quad_center_lane(w2))
+                        } else {
+                            let w1s = w1.to_f32s();
+                            let w2s = w2.to_f32s();
+                            match (ok_bits.trailing_zeros() as usize) & 3 {
+                                0 => (w1s[0], w2s[0]),
+                                1 => (w1s[1], w2s[1]),
+                                2 => (w1s[2], w2s[2]),
+                                _ => (w1s[3], w2s[3]),
+                            }
+                        };
+                        self.batch.vrs_stage_c1[lane] = c1;
+                        self.batch.vrs_stage_c2[lane] = c2;
+                        self.batch.vrs_stage_len = stage_len + 1;
+                        self.batch.vrs_pos[q] = pack_vrs_origin(qx, qy);
+                        self.batch.vrs_mask[q] =
+                            (cov_bits as u16 & 0xFF) | ((ok_bits as u16 & 0xFF) << 8);
+                        self.batch.vrs_rows |= row_mask;
+                        self.batch.vrs_depth[q] = z;
+                        self.batch.cov |= 1 << q;
+                        let next = q + 1;
+                        self.batch.vrs_quads = next;
+                        #[cfg(test)]
+                        {
+                            self.vrs_quads_pushed += 1;
+                        }
+                        if lane == 3 {
+                            self.finish_vrs_stage(tri, src);
+                            if next == VRS_QUADS {
+                                self.flush();
+                            }
+                        }
                     } else {
-                        self.queue_fine_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
+                        self.queue_fine_quad_inline(
+                            tri, qx, qy, cov_bits, ok_bits, w1, w2, z, row_mask, src,
+                        );
                     }
                 }
                 qx += 2;
+                xs = xs.add(two);
             }
             qy += 2;
         }
@@ -402,7 +517,8 @@ impl<'a> Raster<'a> {
     }
 
     /// One clipped box of the depth-only walk, with the same 8x8 Hi-Z block skips as
-    /// the early-Z opaque walk.
+    /// the early-Z opaque walk. The quad body is inlined so the cache depth slice, row
+    /// bits, and Hi-Z coverage stay in locals across the whole row.
     #[inline(never)]
     pub(super) fn depth_only_span<const LEQUAL: bool, const COVERED: bool>(
         &mut self,
@@ -413,176 +529,208 @@ impl<'a> Raster<'a> {
         y1: i32,
     ) {
         let tile = *self.tile;
+        let (tile_x, tile_y) = (tile.x, tile.y);
         let skip_blocks = self.hiz_skip_mask::<LEQUAL>(tri);
-        let bx0 = ((x0 - tile.x) >> 3) as u32;
-        let bx1 = ((x1 - 1 - tile.x) >> 3) as u32;
+        let bx0 = ((x0 - tile_x) >> 3) as u32;
+        let bx1 = ((x1 - 1 - tile_x) >> 3) as u32;
         let x_blocks = ((1u16 << (bx1 - bx0 + 1)) - 1) << bx0;
         let x_start = x0 & !1;
         let x_int0 = (x0 + 1) & !1;
         let x_int1 = x1 - 1;
+        let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
+        let ea = self.zless.ea;
+        let inv_area = self.zless.inv_area;
+        let zc = self.zless.zc;
+        let bias = self.zless.bias;
+        let zero = self.zless.zero;
+        let one = self.zless.one;
+        let two = self.zless.two;
+        let edges = tri.edges();
+        let finite_depth = tri.z.iter().all(|z| z.is_finite())
+            && bias.is_finite()
+            && tri.inv_area.is_finite()
+            && edges
+                .iter()
+                .all(|e| e.a.is_finite() && e.b.is_finite() && e.c.is_finite());
+        debug_assert!(self.hiz_track, "depth-only walk requires Hi-Z tracking");
+        let Some(cache) = self.cache.as_deref_mut() else {
+            return;
+        };
+        let mut dirty = 0u32;
+        let mut tri_blocks = 0u16;
+        #[cfg(test)]
+        let mut hiz_skips = 0usize;
         let mut qy = y0 & !1;
         while qy < y1 {
-            let ly = qy - tile.y;
+            let ly = qy - tile_y;
             if skip_blocks != 0 && (ly as u32) < TILE_SIZE as u32 && (ly & 7) == 0 {
                 let by = (ly >> 3) as u32;
                 let row = x_blocks << (by << 2);
                 if skip_blocks & row == row {
                     #[cfg(test)]
-                    if let Some(cache) = self.cache.as_mut() {
+                    {
                         let rows = ((y1.min(qy + 8) - qy + 1) / 2) as usize;
                         let cols = ((x1 - x_start + 1) / 2) as usize;
-                        cache.hiz_skips += rows * cols;
+                        hiz_skips += rows * cols;
                     }
                     qy += 8;
                     continue;
                 }
             }
             let ys = quad_ys(qy, &self.zless);
-            self.zless.ey = [
+            let ey = [
                 self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
                 self.zless.eb[1].mul(ys).add(self.zless.ec[1]),
                 self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
             ];
             let row_interior = qy >= y0 && qy + 1 < y1;
+            let row_bits = 1u32 << ((ly as u32) & (TILE_SIZE as u32 - 1));
+            let next_row_bits = 1u32 << (((ly + 1) as u32) & (TILE_SIZE as u32 - 1));
+            let row_base = (ly as usize).wrapping_mul(TILE_STRIDE);
             let mut qx = x_start;
+            let mut xs = quad_xs(x_start, &self.zless);
             while qx < x1 {
-                let lx = qx - tile.x;
+                let lx = qx - tile_x;
                 if skip_blocks != 0
                     && (lx & 7) != 7
                     && (ly & 7) != 7
-                    && skip_blocks & (1 << hiz_block_local(lx, ly)) != 0
+                    && skip_blocks & (1 << ((((ly >> 3) << 2) | (lx >> 3)) as usize & 15)) != 0
                 {
                     #[cfg(test)]
-                    if let Some(cache) = self.cache.as_mut() {
-                        cache.hiz_skips += 1;
+                    {
+                        hiz_skips += 1;
                     }
                     qx += 2;
+                    xs = xs.add(two);
                     continue;
                 }
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
-                self.depth_only_quad::<LEQUAL, COVERED>(qx, qy, interior);
+                let (cov_bits, e0, e2) = if COVERED {
+                    let mut cov = 0xF;
+                    if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
+                        if qx < bx0 {
+                            cov &= !0b0101;
+                        }
+                        if qx + 1 >= bx1 {
+                            cov &= !0b1010;
+                        }
+                        if qy < by0 {
+                            cov &= !0b0011;
+                        }
+                        if qy + 1 >= by1 {
+                            cov &= !0b1100;
+                        }
+                    }
+                    if cov == 0 {
+                        qx += 2;
+                        xs = xs.add(two);
+                        continue;
+                    }
+                    let e0 = xs.mul(ea[0]).add(ey[0]);
+                    let e2 = xs.mul(ea[2]).add(ey[2]);
+                    (cov, e0, e2)
+                } else {
+                    let eth = self.zless.eth;
+                    let e0 = xs.mul(ea[0]).add(ey[0]);
+                    let e1 = xs.mul(ea[1]).add(ey[1]);
+                    let e2 = xs.mul(ea[2]).add(ey[2]);
+                    let mut cov = e0
+                        .ge(eth[0])
+                        .and(e1.ge(eth[1]))
+                        .and(e2.ge(eth[2]))
+                        .bitmask();
+                    if cov == 0 {
+                        qx += 2;
+                        xs = xs.add(two);
+                        continue;
+                    }
+                    if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
+                        if qx < bx0 {
+                            cov &= !0b0101;
+                        }
+                        if qx + 1 >= bx1 {
+                            cov &= !0b1010;
+                        }
+                        if qy < by0 {
+                            cov &= !0b0011;
+                        }
+                        if qy + 1 >= by1 {
+                            cov &= !0b1100;
+                        }
+                    }
+                    if cov == 0 {
+                        qx += 2;
+                        xs = xs.add(two);
+                        continue;
+                    }
+                    (cov, e0, e2)
+                };
+                let w2 = e0.mul(inv_area);
+                let w1 = e2.mul(inv_area);
+                let z = interp_depth_lane(&zc, w1, w2, bias);
+                let zl = if finite_depth {
+                    z.max(zero).min(one)
+                } else {
+                    sanitize_depth_lane(z)
+                };
+                let cur = cached_depth_quad(cache, ly, row_base, lx, interior);
+                let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
+                let ok_bits = cov_bits & pass.bitmask();
+                if ok_bits == 0 {
+                    qx += 2;
+                    xs = xs.add(two);
+                    continue;
+                }
+                let base = (row_base + lx as usize) & TILE_MASK;
+                let at1 = (base + 1) & TILE_MASK;
+                let at2 = (base + TILE_STRIDE) & TILE_MASK;
+                let at3 = (at2 + 1) & TILE_MASK;
+                let zs = zl.to_f32s();
+                if ok_bits == 0xF {
+                    cache.depth[base] = zs[0];
+                    cache.depth[at1] = zs[1];
+                    cache.depth[at2] = zs[2];
+                    cache.depth[at3] = zs[3];
+                    dirty |= row_bits | next_row_bits;
+                } else {
+                    if ok_bits & 1 != 0 {
+                        cache.depth[base] = zs[0];
+                    }
+                    if ok_bits & 2 != 0 {
+                        cache.depth[at1] = zs[1];
+                    }
+                    if ok_bits & 4 != 0 {
+                        cache.depth[at2] = zs[2];
+                    }
+                    if ok_bits & 8 != 0 {
+                        cache.depth[at3] = zs[3];
+                    }
+                    if ok_bits & 0b0011 != 0 {
+                        dirty |= row_bits;
+                    }
+                    if ok_bits & 0b1100 != 0 {
+                        dirty |= next_row_bits;
+                    }
+                }
+                let cx = lx & 7;
+                let cy = ly & 7;
+                if (lx | ly) >= 0 && cx < 7 && cy < 7 {
+                    let bit = (cy * 8 + cx) as u32;
+                    let q4 = ((ok_bits & 0b0011) | ((ok_bits & 0b1100) << 6)) as u64;
+                    let b = ((((ly >> 3) << 2) | (lx >> 3)) as usize) & 15;
+                    self.hiz.written[b] |= q4 << bit;
+                    tri_blocks |= 1u16 << b;
+                }
                 qx += 2;
+                xs = xs.add(two);
             }
             qy += 2;
         }
-    }
-
-    /// One depth-only quad: coverage, depth compare, and a direct write of the passing lanes.
-    #[inline(never)]
-    pub(super) fn depth_only_quad<const LEQUAL: bool, const COVERED: bool>(
-        &mut self,
-        qx: i32,
-        qy: i32,
-        interior: bool,
-    ) {
-        let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
-        let (cov_bits, e0, e2) = if COVERED {
-            let mut cov = 0xF;
-            if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
-                if qx < bx0 {
-                    cov &= !0b0101;
-                }
-                if qx + 1 >= bx1 {
-                    cov &= !0b1010;
-                }
-                if qy < by0 {
-                    cov &= !0b0011;
-                }
-                if qy + 1 >= by1 {
-                    cov &= !0b1100;
-                }
-            }
-            if cov == 0 {
-                return;
-            }
-            let xs = quad_xs(qx, &self.zless);
-            let e0 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]);
-            let e2 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]);
-            (cov, e0, e2)
-        } else {
-            let xs = quad_xs(qx, &self.zless);
-            let e0 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]);
-            let e1 = xs.mul(self.zless.ea[1]).add(self.zless.ey[1]);
-            let e2 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]);
-            let mut cov = e0
-                .ge(self.zless.eth[0])
-                .and(e1.ge(self.zless.eth[1]))
-                .and(e2.ge(self.zless.eth[2]))
-                .bitmask();
-            if cov == 0 {
-                return;
-            }
-            if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
-                if qx < bx0 {
-                    cov &= !0b0101;
-                }
-                if qx + 1 >= bx1 {
-                    cov &= !0b1010;
-                }
-                if qy < by0 {
-                    cov &= !0b0011;
-                }
-                if qy + 1 >= by1 {
-                    cov &= !0b1100;
-                }
-            }
-            if cov == 0 {
-                return;
-            }
-            (cov, e0, e2)
-        };
-        let inv_area = self.zless.inv_area;
-        let w2 = e0.mul(inv_area);
-        let w1 = e2.mul(inv_area);
-        let z = interp_depth_lane(&self.zless.zc, w1, w2, self.zless.bias);
-        let zl = sanitize_depth_lane(z);
-        let cur = if interior && self.cache.is_some() {
-            self.load_depth_quad_cache_interior(qx, qy)
-        } else {
-            self.load_depth_quad(qx, qy)
-        };
-        let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
-        let ok_bits = cov_bits & pass.bitmask();
-        if ok_bits == 0 {
-            return;
-        }
-        let tile = *self.tile;
-        let base = ((qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize) & TILE_MASK;
-        let at1 = (base + 1) & TILE_MASK;
-        let at2 = (base + TILE_STRIDE) & TILE_MASK;
-        let at3 = (at2 + 1) & TILE_MASK;
-        let zs = zl.to_f32s();
-        {
-            let Some(cache) = self.cache.as_mut() else {
-                return;
-            };
-            if ok_bits == 0xF {
-                cache.depth[base] = zs[0];
-                cache.depth[at1] = zs[1];
-                cache.depth[at2] = zs[2];
-                cache.depth[at3] = zs[3];
-                cache.dirty_depth |= row_mask(base) | row_mask(at2);
-            } else {
-                if ok_bits & 1 != 0 {
-                    cache.depth[base] = zs[0];
-                    cache.dirty_depth |= row_mask(base);
-                }
-                if ok_bits & 2 != 0 {
-                    cache.depth[at1] = zs[1];
-                    cache.dirty_depth |= row_mask(at1);
-                }
-                if ok_bits & 4 != 0 {
-                    cache.depth[at2] = zs[2];
-                    cache.dirty_depth |= row_mask(at2);
-                }
-                if ok_bits & 8 != 0 {
-                    cache.depth[at3] = zs[3];
-                    cache.dirty_depth |= row_mask(at3);
-                }
-            }
-        }
-        if self.hiz_track {
-            self.note_hiz_written(qx, qy, ok_bits);
+        cache.dirty_depth |= dirty;
+        self.hiz.tri_blocks |= tri_blocks;
+        #[cfg(test)]
+        if hiz_skips != 0 {
+            cache.hiz_skips += hiz_skips;
         }
     }
 
@@ -932,17 +1080,39 @@ impl<'a> Raster<'a> {
         z: Lane4,
         src: &[f32],
     ) {
+        if self.batch.quads == 0 {
+            self.batch.front = tri.front_facing;
+        }
+        let rows = quad_row_mask(qy, self.tile.y, ok_bits);
+        self.queue_fine_quad_inline(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, rows, src);
+    }
+
+    /// Inline form of `queue_fine_quad` for walks that call it every passing quad, so the
+    /// batch slot fill runs in the caller and only a full batch pays the flush call. The
+    /// caller has already set `batch.front` and precomputed the dirty row mask `rows`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn queue_fine_quad_inline(
+        &mut self,
+        tri: &PreparedTri,
+        qx: i32,
+        qy: i32,
+        cov_bits: u32,
+        ok_bits: u32,
+        w1: Lane4,
+        w2: Lane4,
+        z: Lane4,
+        rows: u32,
+        src: &[f32],
+    ) {
         let q = self.batch.quads;
         debug_assert_eq!(
             self.batch.vrs_quads, 0,
             "a per-quad batch must not hold VRS slots"
         );
-        if q == 0 {
-            self.batch.front = tri.front_facing;
-        }
         // `quads` is always below `QUADS_PER_BATCH` here, so the mask keeps the index in range.
         let ql = q & QUAD_MASK;
-        if !self.queue_quad_slot(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, ql, src) {
+        if !self.queue_quad_slot(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, ql, rows, src) {
             return;
         }
         if self.hiz_track && ok_bits != 0 {
@@ -1052,6 +1222,7 @@ impl<'a> Raster<'a> {
         w2: Lane4,
         z: Lane4,
         ql: usize,
+        rows: u32,
         src: &[f32],
     ) -> bool {
         let ctx = self.ctx;
@@ -1118,9 +1289,7 @@ impl<'a> Raster<'a> {
         self.batch.cov |= cov_bits << lane0;
         self.batch.early_ok |= ok_bits << lane0;
         self.batch.quad_keys[ql] = quad_key(qx, qy);
-        if ok_bits != 0 {
-            self.batch.rows |= quad_row_mask(qy, self.tile.y, ok_bits);
-        }
+        self.batch.rows |= rows;
         true
     }
 
