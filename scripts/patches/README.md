@@ -212,9 +212,13 @@ One-line orientation (see each series' patches for the full why):
   object literals (with optional `null_proto` and `skip_if_undefined`)
   in one crossing; `#[wasm_bindgen(return_into)]` lets typed-array
   exports copy directly into a caller-supplied buffer or allocator
-  callback; and short owned `String`/`Vec<T>`/`Box<[T]>` returns copy
+  callback; short owned `String`/`Vec<T>`/`Box<[T]>` returns copy
   into a 4 KiB static return scratch buffer (`__wbindgen_ret_scratch`) so
-  JS skips `__wbindgen_free` on empty and scratch-backed returns. The halves only work
+  JS skips `__wbindgen_free` on empty and scratch-backed returns; and
+  synchronous borrowed `&str` and primitive `&[T]` arguments bump-allocate
+  in an 8 KiB static input scratch buffer (`__wbindgen_arg_scratch`) to
+  avoid `malloc`, `realloc`, and Rust `dealloc` (and all `pass*ToWasm`
+  helpers skip `malloc` on empty inputs). The halves only work
   together: `scripts/wasm-bindgen` builds the CLI from the patched support
   crate, and Bazel and `get-wasm-bindgen.mjs` both use it instead of the
   upstream release binary.

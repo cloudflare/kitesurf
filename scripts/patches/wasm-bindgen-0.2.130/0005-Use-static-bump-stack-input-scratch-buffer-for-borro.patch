@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Thu, 17 Dec 2026 00:46:36 +0000
+Subject: [PATCH] Use static bump-stack input scratch buffer for borrowed &str
+ and &[T] args
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Add an 8 KiB, 16-byte-aligned static `.bss` buffer `__wbindgen_arg_scratch`
+(disabled under `target_feature = "atomics"` and `emscripten`) and replace
+`RefFromWasmAbi::Anchor` for `str` and primitive `[T]` with `StrRefAnchor`
+and `SliceRefAnchor<T>`. On drop, the anchor skips `dealloc` for zero-length
+slices and pointers inside `__wbindgen_arg_scratch`, falling back to `Vec`
+deallocation for heap overflow buffers. `LongRefFromWasmAbi` keeps `Box<str>`
+and `Box<[T]>` for async exports, and `__wbindgen_free` defensively ignores
+addresses inside `__wbindgen_arg_scratch`.
+
+beep-boop-🤖
+
+Signed-off-by: Rui Figueira <rfigueira@cloudflare.com>
+---
+ src/convert/slices.rs | 142 +++++++++++++++++++++++++++++++++++++++---
+ src/rt/mod.rs         |  42 ++++++++++++-
+ 2 files changed, 176 insertions(+), 8 deletions(-)
+
+diff --git a/src/convert/slices.rs b/src/convert/slices.rs
+index 728a7cb..885955a 100644
+--- a/src/convert/slices.rs
++++ b/src/convert/slices.rs
+@@ -147,6 +147,65 @@ impl<T> DerefMut for MutSlice<T> {
+     }
+ }
+
++/// Anchor for `RefFromWasmAbi` on primitive slices (`&[T]`) that skips
++/// deallocation when JS placed the bytes in `__wbindgen_arg_scratch` or when
++/// the slice is empty.
++pub struct SliceRefAnchor<T> {
++    ptr: *mut T,
++    len: usize,
++}
++
++impl<T> SliceRefAnchor<T> {
++    #[inline]
++    pub(crate) unsafe fn from_raw_parts(ptr: *mut T, len: usize) -> Self {
++        Self { ptr, len }
++    }
++}
++
++impl<T: core::panic::RefUnwindSafe> core::panic::UnwindSafe for SliceRefAnchor<T> {}
++impl<T: core::panic::RefUnwindSafe> core::panic::RefUnwindSafe for SliceRefAnchor<T> {}
++
++impl<T> Deref for SliceRefAnchor<T> {
++    type Target = [T];
++
++    #[inline]
++    fn deref(&self) -> &[T] {
++        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
++    }
++}
++
++impl<T> Drop for SliceRefAnchor<T> {
++    #[inline]
++    fn drop(&mut self) {
++        if self.len == 0 || mem::size_of::<T>() == 0 {
++            return;
++        }
++        #[cfg(all(
++            any(target_family = "wasm", test),
++            not(target_feature = "atomics"),
++            not(target_os = "emscripten")
++        ))]
++        if crate::__rt::in_arg_scratch(self.ptr as usize) {
++            return;
++        }
++        unsafe {
++            drop(Vec::from_raw_parts(self.ptr, self.len, self.len));
++        }
++    }
++}
++
++/// Anchor for `RefFromWasmAbi for str` backed by [`SliceRefAnchor<u8>`].
++pub struct StrRefAnchor(SliceRefAnchor<u8>);
++
++impl Deref for StrRefAnchor {
++    type Target = str;
++
++    #[inline]
++    fn deref(&self) -> &str {
++        unsafe { str::from_utf8_unchecked(&self.0) }
++    }
++}
++
+ macro_rules! vectors {
+     ($($t:ty)*) => ($(
+         vectors_internal!($t, scratch);
+@@ -279,11 +338,14 @@ macro_rules! vectors_internal {
+
+         impl RefFromWasmAbi for [$t] {
+             type Abi = WasmSlice;
+-            type Anchor = Box<[$t]>;
++            type Anchor = SliceRefAnchor<$t>;
+
+             #[inline]
+-            unsafe fn ref_from_abi(js: WasmSlice) -> Box<[$t]> {
+-                <Box<[$t]>>::from_abi(js)
++            unsafe fn ref_from_abi(js: WasmSlice) -> SliceRefAnchor<$t> {
++                SliceRefAnchor::from_raw_parts(
++                    js.ptr.into_usize() as *mut $t,
++                    js.len.into_usize(),
++                )
+             }
+         }
+
+@@ -305,7 +367,7 @@ macro_rules! vectors_internal {
+
+             #[inline]
+             unsafe fn long_ref_from_abi(js: WasmSlice) -> Box<[$t]> {
+-                Self::ref_from_abi(js)
++                <Box<[$t]>>::from_abi(js)
+             }
+         }
+     };
+@@ -723,11 +785,11 @@ str_ref_into_wasm_abi!(String, Box<str>, Cow<'_, str>);
+
+ impl RefFromWasmAbi for str {
+     type Abi = <[u8] as RefFromWasmAbi>::Abi;
+-    type Anchor = Box<str>;
++    type Anchor = StrRefAnchor;
+
+     #[inline]
+     unsafe fn ref_from_abi(js: Self::Abi) -> Self::Anchor {
+-        mem::transmute::<Box<[u8]>, Box<str>>(<Box<[u8]>>::from_abi(js))
++        StrRefAnchor(<[u8] as RefFromWasmAbi>::ref_from_abi(js))
+     }
+ }
+
+@@ -737,7 +799,7 @@ impl LongRefFromWasmAbi for str {
+
+     #[inline]
+     unsafe fn long_ref_from_abi(js: Self::Abi) -> Self::Anchor {
+-        Self::ref_from_abi(js)
++        mem::transmute::<Box<[u8]>, Box<str>>(<Box<[u8]>>::from_abi(js))
+     }
+ }
+
+@@ -1021,4 +1083,70 @@ mod return_scratch_tests {
+         assert_ne!(slice.ptr.into_usize(), scratch_abi_word());
+         assert_eq!(slice.len.into_usize(), max_elems + 1);
+     }
++
++    #[test]
++    fn arg_scratch_boundaries() {
++        use crate::__rt::{__wbindgen_arg_scratch, in_arg_scratch, ARG_SCRATCH_CAP};
++
++        let base = core::ptr::addr_of_mut!(__wbindgen_arg_scratch) as *mut u8;
++        let base_addr = base as usize;
++
++        assert!(in_arg_scratch(base_addr));
++        assert!(in_arg_scratch(base_addr + ARG_SCRATCH_CAP - 1));
++        assert!(!in_arg_scratch(base_addr.wrapping_sub(1)));
++        assert!(!in_arg_scratch(base_addr + ARG_SCRATCH_CAP));
++
++        // Empty borrowed string & slice: aligned non-null ptr, len 0, no dealloc.
++        let empty_str = StrRefAnchor(unsafe { SliceRefAnchor::from_raw_parts(1 as *mut u8, 0) });
++        assert_eq!(&*empty_str, "");
++        drop(empty_str);
++
++        let empty_u32 = unsafe { SliceRefAnchor::<u32>::from_raw_parts(4 as *mut u32, 0) };
++        assert_eq!(&*empty_u32, &[]);
++        drop(empty_u32);
++
++        // Two simultaneous non-overlapping borrowed strings in arg scratch
++        // (multi-arg / re-entrant bump-stack layout), including exact end.
++        let s1 = "hello";
++        let s2 = "wörld😀";
++        unsafe {
++            core::ptr::copy_nonoverlapping(s1.as_ptr(), base, s1.len());
++            core::ptr::copy_nonoverlapping(s2.as_ptr(), base.add(s1.len()), s2.len());
++            let a1 = StrRefAnchor(SliceRefAnchor::from_raw_parts(base, s1.len()));
++            let a2 = StrRefAnchor(SliceRefAnchor::from_raw_parts(base.add(s1.len()), s2.len()));
++            assert_eq!(&*a1, s1);
++            assert_eq!(&*a2, s2);
++            drop(a2);
++            drop(a1);
++        }
++
++        // Exact cap fill in arg scratch (should NOT call dealloc on drop).
++        unsafe {
++            core::ptr::write_bytes(base, b'z', ARG_SCRATCH_CAP);
++            let full = StrRefAnchor(SliceRefAnchor::from_raw_parts(base, ARG_SCRATCH_CAP));
++            assert_eq!(full.len(), ARG_SCRATCH_CAP);
++            assert!(full.bytes().all(|b| b == b'z'));
++            drop(full);
++        }
++
++        // Aligned u32 slice inside arg scratch at non-zero aligned offset.
++        unsafe {
++            let p = base.add(16) as *mut u32;
++            *p = 0x1122_3344;
++            *p.add(1) = 0x5566_7788;
++            let s = SliceRefAnchor::from_raw_parts(p, 2);
++            assert_eq!(&*s, &[0x1122_3344, 0x5566_7788]);
++            drop(s);
++        }
++
++        // Heap-allocated fallback (> cap): Anchor::drop must free it via Vec.
++        let mut heap = alloc::vec![b'k'; ARG_SCRATCH_CAP + 1].into_boxed_slice();
++        let heap_ptr = heap.as_mut_ptr();
++        let heap_len = heap.len();
++        mem::forget(heap);
++        assert!(!in_arg_scratch(heap_ptr as usize));
++        let heap_anchor = StrRefAnchor(unsafe { SliceRefAnchor::from_raw_parts(heap_ptr, heap_len) });
++        assert_eq!(heap_anchor.len(), ARG_SCRATCH_CAP + 1);
++        drop(heap_anchor);
++    }
+ }
+diff --git a/src/rt/mod.rs b/src/rt/mod.rs
+index 3888e15..32cd785 100644
+--- a/src/rt/mod.rs
++++ b/src/rt/mod.rs
+@@ -972,6 +972,44 @@ pub unsafe fn copy_to_return_scratch(src: *const u8, byte_len: usize) -> Option<
+     Some(dst as usize)
+ }
+
++#[cfg(all(
++    any(target_family = "wasm", test),
++    not(target_feature = "atomics"),
++    not(target_os = "emscripten")
++))]
++/// Capacity in bytes of the static bump-stack scratch buffer used to pass
++/// borrowed `&str` and primitive `&[T]` arguments without malloc/dealloc.
++// Keep in sync with `ARG_SCRATCH_CAP` in `wasm-bindgen-cli-support`.
++pub const ARG_SCRATCH_CAP: usize = 8192;
++
++#[cfg(all(
++    any(target_family = "wasm", test),
++    not(target_feature = "atomics"),
++    not(target_os = "emscripten")
++))]
++#[repr(C, align(16))]
++pub struct ArgScratch([u8; ARG_SCRATCH_CAP]);
++
++#[cfg(all(
++    any(target_family = "wasm", test),
++    not(target_feature = "atomics"),
++    not(target_os = "emscripten")
++))]
++#[no_mangle]
++pub static mut __wbindgen_arg_scratch: ArgScratch = ArgScratch([0; ARG_SCRATCH_CAP]);
++
++/// Returns `true` if `ptr` lies within `__wbindgen_arg_scratch`.
++#[cfg(all(
++    any(target_family = "wasm", test),
++    not(target_feature = "atomics"),
++    not(target_os = "emscripten")
++))]
++#[inline]
++pub fn in_arg_scratch(ptr: usize) -> bool {
++    let base = core::ptr::addr_of!(__wbindgen_arg_scratch) as usize;
++    ptr.wrapping_sub(base) < ARG_SCRATCH_CAP
++}
++
+ #[no_mangle]
+ pub unsafe extern "C" fn __wbindgen_free(ptr: WasmPtr<u8>, size: WasmWord, align: WasmWord) {
+     let size = size.into_usize();
+@@ -986,7 +1024,9 @@ pub unsafe extern "C" fn __wbindgen_free(ptr: WasmPtr<u8>, size: WasmWord, align
+         not(target_feature = "atomics"),
+         not(target_os = "emscripten")
+     ))]
+-    if ptr == core::ptr::addr_of!(__wbindgen_ret_scratch) as *mut u8 {
++    if ptr == core::ptr::addr_of!(__wbindgen_ret_scratch) as *mut u8
++        || in_arg_scratch(ptr as usize)
++    {
+         return;
+     }
+     let align = align.into_usize();

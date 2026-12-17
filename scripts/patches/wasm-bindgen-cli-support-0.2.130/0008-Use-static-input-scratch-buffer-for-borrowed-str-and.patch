@@ -1,0 +1,783 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Thu, 17 Dec 2026 00:46:36 +0000
+Subject: [PATCH] Use static input scratch buffer for borrowed &str and &[T]
+ args
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Record `__wbindgen_arg_scratch`'s constant linear-memory address into
+`WasmBindgenAux` before `unexport_intrinsics` removes the export, and emit
+a JS bump-stack cursor (`__wbg_arg_scratch_sp`, saved/restored in `finally`)
+for synchronous, non-JSPI borrowed `&str` and primitive `&[T]` arguments on
+non-shared 32-bit memories.
+
+- `passBorrowedStringToWasm` encodes short ASCII strings directly into the
+  scratch buffer and medium strings via `encodeInto`, skipping `malloc`,
+  `realloc`, and Rust `dealloc` when they fit, and falling back to
+  `passStringToWasm` on overflow.
+- `passBorrowedArray*ToWasm` aligns `__wbg_arg_scratch_sp` to element size
+  and copies into the scratch buffer, falling back to `malloc` on overflow.
+- Owned `String`/`Vec<T>`, `async` exports, and `jspi` exports keep heap
+  allocation (`borrowed: false`).
+- All `pass*ToWasm` helpers skip `malloc` when `length === 0`, returning
+  the aligned non-null pointer (`align`) directly.
+
+beep-boop-🤖
+
+Signed-off-by: Rui Figueira <rfigueira@cloudflare.com>
+---
+ src/js/binding.rs      |  61 ++++++++--
+ src/js/mod.rs          | 261 ++++++++++++++++++++++++++++++++++++++++-
+ src/wit/incoming.rs    |  13 ++
+ src/wit/mod.rs         |  38 ++++--
+ src/wit/nonstandard.rs |   4 +
+ src/wit/outgoing.rs    |   1 +
+ src/wit/standard.rs    |   3 +
+ 7 files changed, 362 insertions(+), 19 deletions(-)
+
+diff --git a/src/js/binding.rs b/src/js/binding.rs
+index 5acf345..6ef79e4 100644
+--- a/src/js/binding.rs
++++ b/src/js/binding.rs
+@@ -72,6 +72,10 @@ pub struct JsBuilder<'a, 'b> {
+     /// JS code to execute in a `finally` block in case any exceptions happen.
+     finally: String,
+
++    /// Whether this function has already saved `__wbg_arg_scratch_sp` into
++    /// `__wbg_sp` and scheduled its restore in `finally`.
++    saved_arg_scratch_sp: bool,
++
+     /// The instruction being translated.
+     instr: InstrState,
+
+@@ -319,6 +323,10 @@ const BODY_GLOBALS: &[&str] = &[
+     "__wbgSuperSkip",
+     "__wbg_call_guard",
+     "__wbg_handle_catch",
++    "__wbg_ret_scratch",
++    "__wbg_arg_scratch",
++    "__wbg_arg_scratch_end",
++    "__wbg_arg_scratch_sp",
+ ];
+
+ impl<'a, 'b> Builder<'a, 'b> {
+@@ -1103,6 +1111,7 @@ impl<'a, 'b> JsBuilder<'a, 'b> {
+             tmp: 0,
+             pre_try: String::new(),
+             finally: String::new(),
++            saved_arg_scratch_sp: false,
+             instr: InstrState::default(),
+             guard: None,
+             prelude: Vec::new(),
+@@ -1644,14 +1653,30 @@ impl<'a, 'b> JsBuilder<'a, 'b> {
+         }
+     }
+
++    fn ensure_arg_scratch_guard(&mut self) {
++        if !self.saved_arg_scratch_sp {
++            self.saved_arg_scratch_sp = true;
++            writeln!(self.pre_try, "const __wbg_sp = __wbg_arg_scratch_sp;").unwrap();
++            self.locals.insert("__wbg_sp".into());
++            self.finally("__wbg_arg_scratch_sp = __wbg_sp;");
++        }
++    }
++
+     fn string_to_memory(
+         &mut self,
+         mem: walrus::MemoryId,
+         malloc: walrus::FunctionId,
+         free: walrus::FunctionId,
+         realloc: Option<walrus::FunctionId>,
++        borrowed: bool,
+     ) {
+-        let pass = self.cx.expose_pass_string_to_wasm(mem);
++        let use_scratch = borrowed && self.cx.expose_arg_scratch(mem);
++        let pass = if use_scratch {
++            self.ensure_arg_scratch_guard();
++            self.cx.expose_pass_borrowed_string_to_wasm(mem)
++        } else {
++            self.cx.expose_pass_string_to_wasm(mem)
++        };
+         let val = self.pop();
+         let malloc = self.cx.export_name_of(malloc);
+         let i = self.tmp();
+@@ -1663,13 +1688,14 @@ impl<'a, 'b> JsBuilder<'a, 'b> {
+             format!("{pass}({val}, {malloc}{realloc})"),
+         );
+         let len = self.declare("const", format!("len{i}"), "WASM_VECTOR_LEN".into());
+-        let release = self.vector_release(&VectorKind::String, mem, free, &ptr, &len);
++        let release = self.vector_release(&VectorKind::String, mem, free, &ptr, &len, use_scratch);
+         self.release(release);
+         self.push(ptr);
+         self.push(len);
+     }
+
+-    /// Releases a vector JS allocated at `ptr`, unless it's absent.
++    /// Releases a vector JS allocated at `ptr`, unless it's absent, empty, or
++    /// backed by the static input scratch buffer.
+     fn vector_release(
+         &mut self,
+         kind: &VectorKind,
+@@ -1677,6 +1703,7 @@ impl<'a, 'b> JsBuilder<'a, 'b> {
+         free: walrus::FunctionId,
+         ptr: &str,
+         len: &str,
++        in_arg_scratch: bool,
+     ) -> String {
+         let free = self.cx.wasm_export_of(free);
+         let size = kind.size();
+@@ -1706,7 +1733,13 @@ impl<'a, 'b> JsBuilder<'a, 'b> {
+             }
+             _ => String::new(),
+         };
+-        format!("if ({ptr}) {{ {elems}{free}({ptr}, {len} * {size}, {size}); }}")
++        let cond = if in_arg_scratch {
++            let cap = Context::ARG_SCRATCH_CAP;
++            format!("{ptr} && {len} && (({ptr} - __wbg_arg_scratch) >>> 0) >= {cap}")
++        } else {
++            format!("{ptr} && {len}")
++        };
++        format!("if ({cond}) {{ {elems}{free}({ptr}, {len} * {size}, {size}); }}")
+     }
+ }
+
+@@ -2041,8 +2074,9 @@ fn instruction(
+             malloc,
+             free,
+             realloc,
++            borrowed,
+         } => {
+-            js.string_to_memory(*mem, *malloc, *free, *realloc);
++            js.string_to_memory(*mem, *malloc, *free, *realloc, *borrowed);
+         }
+
+         Instruction::Retptr { size } => {
+@@ -2377,10 +2411,17 @@ fn instruction(
+             malloc,
+             free,
+             mem,
++            borrowed,
+         } => {
+             let val = js.pop();
+             js.assert_array_like(&val, kind);
+-            let func = js.cx.pass_to_wasm_function(kind.clone(), *mem);
++            let use_scratch = *borrowed && js.cx.expose_arg_scratch(*mem);
++            let func = if use_scratch {
++                js.ensure_arg_scratch_guard();
++                js.cx.pass_borrowed_to_wasm_function(kind.clone(), *mem)
++            } else {
++                js.cx.pass_to_wasm_function(kind.clone(), *mem)
++            };
+             let malloc = js.cx.wasm_export_of(*malloc);
+             let i = js.tmp();
+             let ptr = js.declare(
+@@ -2389,7 +2430,7 @@ fn instruction(
+                 format!("{func}({val}, {malloc})"),
+             );
+             let len = js.declare("const", format!("len{i}"), "WASM_VECTOR_LEN".into());
+-            let release = js.vector_release(kind, *mem, *free, &ptr, &len);
++            let release = js.vector_release(kind, *mem, *free, &ptr, &len, use_scratch);
+             js.release(release);
+             js.push(ptr);
+             js.push(len);
+@@ -2471,7 +2512,7 @@ fn instruction(
+             );
+             let len = js.vector_len(&val, *kind);
+             let len = js.declare("var", format!("len{i}"), len);
+-            let release = js.vector_release(&VectorKind::String, *mem, *free, &ptr, &len);
++            let release = js.vector_release(&VectorKind::String, *mem, *free, &ptr, &len, false);
+             js.release(release);
+             js.push(ptr);
+             js.push(len);
+@@ -2497,7 +2538,7 @@ fn instruction(
+             );
+             let len = js.vector_len(&val, *option_kind);
+             let len = js.declare("var", format!("len{i}"), len);
+-            let release = js.vector_release(kind, *mem, *free, &ptr, &len);
++            let release = js.vector_release(kind, *mem, *free, &ptr, &len, false);
+             js.release(release);
+             js.push(ptr);
+             js.push(len);
+@@ -2518,7 +2559,7 @@ fn instruction(
+             let ptr = js.declare("var", format!("ptr{i}"), format!("{func}({val}, {malloc})"));
+             let len = js.declare("var", format!("len{i}"), "WASM_VECTOR_LEN".into());
+             // Then pass it the pointer and the length of where we copied it.
+-            let release = js.vector_release(kind, *mem, *free, &ptr, &len);
++            let release = js.vector_release(kind, *mem, *free, &ptr, &len, false);
+             js.release(release);
+             js.push(ptr);
+             js.push(len);
+diff --git a/src/js/mod.rs b/src/js/mod.rs
+index 53159b1..0cc42a6 100644
+--- a/src/js/mod.rs
++++ b/src/js/mod.rs
+@@ -3168,6 +3168,10 @@ if (require('worker_threads').isMainThread) {{
+         };
+         let encode_as_ascii = format!(
+             "\
++                if (arg.length === 0) {{
++                    WASM_VECTOR_LEN = 0;
++                    return 1;
++                }}
+                 if (realloc === undefined) {{
+                     const buf = cachedTextEncoder.encode(arg);
+                     const ptr = malloc(buf.length, 1){ptr_coerce};
+@@ -3240,6 +3244,85 @@ if (require('worker_threads').isMainThread) {{
+         ret
+     }
+
++    fn expose_pass_borrowed_string_to_wasm(&mut self, memory: MemoryId) -> MemView {
++        const ASCII_LOOP_MAX_UNITS: u32 = 64;
++
++        self.expose_wasm_vector_len();
++        self.expose_text_encoder(memory);
++        let pass_owned = self.expose_pass_string_to_wasm(memory);
++        let mem = self.expose_uint8_memory(memory);
++        let ret = MemView {
++            name: "passBorrowedStringToWasm".into(),
++            num: mem.num,
++        };
++        let is_emscripten = matches!(self.config.mode, OutputMode::Emscripten);
++        let mem_formatted = mem.access(is_emscripten);
++        let debug = if self.config.debug {
++            "if (typeof(arg) !== 'string') throw new Error(`expected a string argument, found ${typeof(arg)}`);\n"
++        } else {
++            ""
++        };
++        let ascii_loop_max = ASCII_LOOP_MAX_UNITS;
++        let func_decl = format!(
++            "
++                function {ret}(arg, malloc, realloc) {{
++                    {debug}const len = arg.length;
++                    if (len === 0) {{
++                        WASM_VECTOR_LEN = 0;
++                        return 1;
++                    }}
++                    const sp = __wbg_arg_scratch_sp;
++                    const avail = __wbg_arg_scratch_end - sp;
++                    if (len <= avail) {{
++                        const mem = {mem_formatted};
++                        if (len <= {ascii_loop_max}) {{
++                            let offset = 0;
++                            for (; offset < len; offset++) {{
++                                const code = arg.charCodeAt(offset);
++                                if (code > 0x7F) break;
++                                mem[sp + offset] = code;
++                            }}
++                            if (offset === len) {{
++                                __wbg_arg_scratch_sp = sp + offset;
++                                WASM_VECTOR_LEN = offset;
++                                return sp;
++                            }}
++                            const sub = offset !== 0 ? arg.slice(offset) : arg;
++                            const ret = cachedTextEncoder.encodeInto(sub, mem.subarray(sp + offset, sp + avail));
++                            if (ret.read === sub.length) {{
++                                offset += ret.written;
++                                __wbg_arg_scratch_sp = sp + offset;
++                                WASM_VECTOR_LEN = offset;
++                                return sp;
++                            }}
++                        }} else {{
++                            const ret = cachedTextEncoder.encodeInto(arg, mem.subarray(sp, sp + avail));
++                            if (ret.read === len) {{
++                                __wbg_arg_scratch_sp = sp + ret.written;
++                                WASM_VECTOR_LEN = ret.written;
++                                return sp;
++                            }}
++                        }}
++                    }}
++                    return {pass_owned}(arg, malloc, realloc);
++                }}
++                "
++        );
++        self.intrinsic(
++            ret.to_string().into(),
++            None,
++            func_decl.into(),
++            &[
++                "arg_scratch",
++                "cachedTextEncoder",
++                "WASM_VECTOR_LEN",
++                mem.name.as_ref(),
++                &pass_owned.to_string(),
++            ],
++        );
++        ret
++    }
++
+     fn expose_pass_array8_to_wasm(&mut self, memory: MemoryId) -> MemView {
+         let view = self.expose_uint8_memory(memory);
+         self.pass_array_to_wasm("passArray8ToWasm", view, 1)
+@@ -3296,6 +3379,10 @@ if (require('worker_threads').isMainThread) {{
+                     format!(
+                         "
+                         function {ret}(array, malloc) {{
++                            if (array.length === 0) {{
++                                WASM_VECTOR_LEN = 0;
++                                return 4;
++                            }}
+                             const ptr = malloc(array.length * 4, 4){ptr_coerce};
+                             for (let i = 0; i < array.length; i++) {{
+                                 const add = {add}(array[i]);
+@@ -3319,6 +3406,10 @@ if (require('worker_threads').isMainThread) {{
+                         format!(
+                             "
+                         function {ret}(array, malloc) {{
++                            if (array.length === 0) {{
++                                WASM_VECTOR_LEN = 0;
++                                return 4;
++                            }}
+                             const ptr = malloc(array.length * 4, 4){ptr_coerce};
+                             const mem = {mem_formatted};
+                             for (let i = 0; i < array.length; i++) {{
+@@ -3357,9 +3448,14 @@ if (require('worker_threads').isMainThread) {{
+         let func_decl = format!(
+             "
+                 function {ret}(arg, malloc) {{
+-                    const ptr = malloc(arg.length * {size}, {size}){ptr_coerce};
++                    const len = arg.length;
++                    if (len === 0) {{
++                        WASM_VECTOR_LEN = 0;
++                        return {size};
++                    }}
++                    const ptr = malloc(len * {size}, {size}){ptr_coerce};
+                     {view_access}.set(arg, ptr / {size});
+-                    WASM_VECTOR_LEN = arg.length;
++                    WASM_VECTOR_LEN = len;
+                     return ptr;
+                 }}
+                 "
+@@ -3373,6 +3469,62 @@ if (require('worker_threads').isMainThread) {{
+         ret
+     }
+
++    fn pass_borrowed_array_to_wasm(
++        &mut self,
++        name: &'static str,
++        view: MemView,
++        size: usize,
++    ) -> MemView {
++        let ret = MemView {
++            name: name.into(),
++            num: view.num,
++        };
++        self.expose_wasm_vector_len();
++        let ptr_coerce = self.coerce_ptr_suffix();
++        let is_emscripten = matches!(self.config.mode, OutputMode::Emscripten);
++        let view_access = view.access(is_emscripten);
++        let (aligned_sp, ptr_index) = if size == 1 {
++            ("__wbg_arg_scratch_sp".to_string(), "ptr".to_string())
++        } else {
++            let mask = size - 1;
++            (
++                format!("(((__wbg_arg_scratch_sp + {mask}) & ~{mask}) >>> 0)"),
++                format!("ptr / {size}"),
++            )
++        };
++        let func_decl = format!(
++            "
++                function {ret}(arg, malloc) {{
++                    const len = arg.length;
++                    if (len === 0) {{
++                        WASM_VECTOR_LEN = 0;
++                        return {size};
++                    }}
++                    const byteLen = len * {size};
++                    const ptr = {aligned_sp};
++                    const end = ptr + byteLen;
++                    if (end <= __wbg_arg_scratch_end) {{
++                        {view_access}.set(arg, {ptr_index});
++                        __wbg_arg_scratch_sp = end;
++                        WASM_VECTOR_LEN = len;
++                        return ptr;
++                    }}
++                    const heapPtr = malloc(byteLen, {size}){ptr_coerce};
++                    {view_access}.set(arg, heapPtr / {size});
++                    WASM_VECTOR_LEN = len;
++                    return heapPtr;
++                }}
++                "
++        );
++        self.intrinsic(
++            ret.to_string().into(),
++            None,
++            func_decl.into(),
++            &["arg_scratch", view.name.as_ref(), "WASM_VECTOR_LEN"],
++        );
++        ret
++    }
++
+     fn expose_text_encoder(&mut self, memory: MemoryId) {
+         let is_emscripten = matches!(self.config.mode, OutputMode::Emscripten);
+         if is_emscripten {
+@@ -4351,6 +4503,39 @@ if (require('worker_threads').isMainThread) {{
+         );
+     }
+
++    fn pass_borrowed_to_wasm_function(&mut self, t: VectorKind, memory: MemoryId) -> MemView {
++        match t {
++            VectorKind::String => self.expose_pass_borrowed_string_to_wasm(memory),
++            VectorKind::I8 | VectorKind::U8 | VectorKind::ClampedU8 => {
++                let view = self.expose_uint8_memory(memory);
++                self.pass_borrowed_array_to_wasm("passBorrowedArray8ToWasm", view, 1)
++            }
++            VectorKind::U16 | VectorKind::I16 => {
++                let view = self.expose_uint16_memory(memory);
++                self.pass_borrowed_array_to_wasm("passBorrowedArray16ToWasm", view, 2)
++            }
++            VectorKind::I32 | VectorKind::U32 => {
++                let view = self.expose_uint32_memory(memory);
++                self.pass_borrowed_array_to_wasm("passBorrowedArray32ToWasm", view, 4)
++            }
++            VectorKind::I64 | VectorKind::U64 => {
++                let view = self.expose_uint64_memory(memory);
++                self.pass_borrowed_array_to_wasm("passBorrowedArray64ToWasm", view, 8)
++            }
++            VectorKind::F32 => {
++                let view = self.expose_f32_memory(memory);
++                self.pass_borrowed_array_to_wasm("passBorrowedArrayF32ToWasm", view, 4)
++            }
++            VectorKind::F64 => {
++                let view = self.expose_f64_memory(memory);
++                self.pass_borrowed_array_to_wasm("passBorrowedArrayF64ToWasm", view, 8)
++            }
++            VectorKind::Externref | VectorKind::NamedExternref(_) => {
++                self.expose_pass_array_jsvalue_to_wasm(memory)
++            }
++        }
++    }
++
+     fn pass_to_wasm_function(&mut self, t: VectorKind, memory: MemoryId) -> MemView {
+         match t {
+             VectorKind::String => self.expose_pass_string_to_wasm(memory),
+@@ -4468,6 +4653,39 @@ if (require('worker_threads').isMainThread) {{
+         Some("__wbg_ret_scratch")
+     }
+
++    /// Capacity in bytes of `__wbindgen_arg_scratch` (keep in sync with
++    /// `ARG_SCRATCH_CAP` in `wasm-bindgen/src/rt/mod.rs`).
++    pub(crate) const ARG_SCRATCH_CAP: u32 = 8192;
++
++    /// Returns `true` and emits the module-level input scratch state if the
++    /// Wasm module provided `__wbindgen_arg_scratch` as a constant global on a
++    /// non-shared, 32-bit, non-Emscripten memory.
++    pub(crate) fn expose_arg_scratch(&mut self, memory: MemoryId) -> bool {
++        if self.memory64 || matches!(self.config.mode, OutputMode::Emscripten) {
++            return false;
++        }
++        if self.module.memories.get(memory).shared {
++            return false;
++        }
++        let Some(addr) = self.aux.arg_scratch else {
++            return false;
++        };
++        let addr = addr as u32;
++        let Some(end) = addr.checked_add(Self::ARG_SCRATCH_CAP) else {
++            return false;
++        };
++        self.intrinsic(
++            "arg_scratch".into(),
++            "__wbg_arg_scratch".into(),
++            format!(
++                "const __wbg_arg_scratch = {addr};\nconst __wbg_arg_scratch_end = {end};\nlet __wbg_arg_scratch_sp = {addr};"
++            )
++            .into(),
++            &[],
++        );
++        true
++    }
++
+     /// Returns a JS condition that is truthy iff `(ptr, len)` needs
+     /// `__wbindgen_free`: non-empty and not pointing at the static return
+     /// scratch buffer.
+@@ -4762,6 +4980,12 @@ if (require('worker_threads').isMainThread) {{
+             );
+         }
+
++        if self.has_intrinsic("arg_scratch") {
++            reset_statements.push(
++                "if (typeof __wbg_arg_scratch_sp !== 'undefined') __wbg_arg_scratch_sp = __wbg_arg_scratch;".to_string(),
++            );
++        }
++
+         if self.has_intrinsic("heap") {
+             let mut heap_reset = format!(
+                 "\
+@@ -8791,4 +9015,37 @@ mod tests {
+         );
+         assert_eq!(make_ctx(true, Some(4096)), "ret[1]|false");
+     }
++
++    #[test]
++    fn expose_arg_scratch_respects_memory_flags() {
++        use crate::wit::{NonstandardWitSection, WasmBindgenAux};
++        use crate::Bindgen;
++
++        let check = |shared: bool, memory64: bool, scratch_addr: Option<i64>| -> (bool, Option<String>) {
++            let mut module = walrus::Module::default();
++            let mem = module.memories.add_local(shared, memory64, 1, Some(16), None);
++            let mut aux = WasmBindgenAux::default();
++            aux.arg_scratch = scratch_addr;
++            let wit = NonstandardWitSection::default();
++            let config = Bindgen::new();
++            let mut cx = super::Context::new(&mut module, &config, &wit, &aux).unwrap();
++            let enabled = cx.expose_arg_scratch(mem);
++            let body = cx
++                .intrinsics
++                .as_ref()
++                .and_then(|m| m.get("arg_scratch"))
++                .map(|s| s.to_string());
++            (enabled, body)
++        };
++
++        assert_eq!(check(false, false, None), (false, None));
++        assert_eq!(check(true, false, Some(8192)), (false, None));
++        assert_eq!(check(false, true, Some(8192)), (false, None));
++        let (enabled, body) = check(false, false, Some(8192));
++        assert!(enabled);
++        let body = body.unwrap();
++        assert!(body.contains("const __wbg_arg_scratch = 8192;"));
++        assert!(body.contains("const __wbg_arg_scratch_end = 16384;"));
++        assert!(body.contains("let __wbg_arg_scratch_sp = 8192;"));
++    }
+ }
+diff --git a/src/wit/incoming.rs b/src/wit/incoming.rs
+index 40c7285..45ec06b 100644
+--- a/src/wit/incoming.rs
++++ b/src/wit/incoming.rs
+@@ -168,6 +168,7 @@ impl InstructionBuilder<'_, '_> {
+                         free: self.cx.free()?,
+                         realloc: self.cx.realloc(),
+                         mem: self.cx.memory()?,
++                        borrowed: false,
+                     },
+                     &[ptr_ty.clone(), ptr_ty],
+                 );
+@@ -188,6 +189,7 @@ impl InstructionBuilder<'_, '_> {
+                         malloc: self.cx.malloc()?,
+                         free: self.cx.free()?,
+                         mem: self.cx.memory()?,
++                        borrowed: false,
+                     },
+                     &[ptr_ty.clone(), ptr_ty],
+                 );
+@@ -260,6 +262,7 @@ impl InstructionBuilder<'_, '_> {
+             Descriptor::String | Descriptor::CachedString => {
+                 // This allocation is cleaned up once it's received in Rust.
+                 let ptr_ty = self.ptr_ty();
++                let borrowed = self.allow_arg_scratch;
+                 self.instruction(
+                     &[AdapterType::String],
+                     Instruction::StringToMemory {
+@@ -267,6 +270,7 @@ impl InstructionBuilder<'_, '_> {
+                         free: self.cx.free()?,
+                         realloc: self.cx.realloc(),
+                         mem: self.cx.memory()?,
++                        borrowed,
+                     },
+                     &[ptr_ty.clone(), ptr_ty],
+                 );
+@@ -297,6 +301,13 @@ impl InstructionBuilder<'_, '_> {
+                         &[AdapterType::I32],
+                     );
+                 } else {
++                    let borrowed = self.allow_arg_scratch
++                        && !matches!(
++                            kind,
++                            crate::descriptor::VectorKind::Externref
++                                | crate::descriptor::VectorKind::NamedExternref(_)
++                                | crate::descriptor::VectorKind::String
++                        );
+                     self.instruction(
+                         &[AdapterType::Vector(kind.clone())],
+                         Instruction::VectorToMemory {
+@@ -304,6 +315,7 @@ impl InstructionBuilder<'_, '_> {
+                             malloc: self.cx.malloc()?,
+                             free: self.cx.free()?,
+                             mem: self.cx.memory()?,
++                            borrowed,
+                         },
+                         &[ptr_ty.clone(), ptr_ty],
+                     );
+@@ -650,6 +662,7 @@ impl InstructionBuilder<'_, '_> {
+             // as an argument.
+             return_position: true,
+             seq_value: SeqValue::View,
++            allow_arg_scratch: false,
+         };
+         // Every element that isn't in place reaches here, so this is what
+         // rejects one the glue can't encode. Element encoders must not call
+diff --git a/src/wit/mod.rs b/src/wit/mod.rs
+index 88eacef..f03c52c 100644
+--- a/src/wit/mod.rs
++++ b/src/wit/mod.rs
+@@ -66,7 +66,7 @@ struct Context<'a> {
+     /// creating each export adapter. Used to avoid incorrect deduplication
+     /// when wasm-ld ICF merges invoke functions for different closure types
+     /// into the same export.
+-    export_adapter_sigs: HashMap<AdapterId, (Vec<Descriptor>, Descriptor, Option<Descriptor>)>,
++    export_adapter_sigs: HashMap<AdapterId, (Vec<Descriptor>, Descriptor, Option<Descriptor>, bool)>,
+     /// Owned JS-binding metadata for generic (per-monomorphisation) imports,
+     /// recorded during the AST import pass and keyed by `shim`. The generic
+     /// import discovery pass (`bind_generic_imports`) joins the interpreted
+@@ -152,6 +152,9 @@ struct InstructionBuilder<'a, 'b> {
+     /// The mode of the `Descriptor::SeqMode` being lowered, read where the
+     /// typed sequence it wraps is materialised.
+     seq_value: SeqValue,
++    /// Whether borrowed `&str` and primitive `&[T]` arguments may use the
++    /// static `__wbindgen_arg_scratch` bump buffer (sync non-JSPI exports only).
++    allow_arg_scratch: bool,
+ }
+
+ impl InstructionBuilder<'_, '_> {
+@@ -222,6 +225,7 @@ pub fn process(
+     cx.find_exn_store();
+     cx.find_destroy_closure();
+     cx.find_return_scratch();
++    cx.find_arg_scratch();
+
+     // The JSPI transform (`transforms::jspi`) needs `__wbindgen_malloc`/
+     // `__wbindgen_free` to evacuate fiber shadow stacks around suspensions,
+@@ -1351,7 +1355,8 @@ impl<'a> Context<'a> {
+                 desc: v.desc.map(String::from),
+             })
+             .collect();
+-        let id = self.export_adapter(export_id, descriptor)?;
++        let allow_arg_scratch = !export.function.asyncness && !export.function.jspi;
++        let id = self.export_adapter_with_scratch(export_id, descriptor, allow_arg_scratch)?;
+         let has_receiver = matches!(
+             &kind,
+             AuxExportKind::Method {
+@@ -2646,9 +2651,18 @@ impl<'a> Context<'a> {
+     /// Creates an adapter function for the `export` given to have the
+     /// `signature` specified.
+     fn export_adapter(
++        &mut self,
++        export: ExportId,
++        signature: Function,
++    ) -> Result<AdapterId, Error> {
++        self.export_adapter_with_scratch(export, signature, true)
++    }
++
++    fn export_adapter_with_scratch(
+         &mut self,
+         mut export: ExportId,
+         mut signature: Function,
++        allow_arg_scratch: bool,
+     ) -> Result<AdapterId, Error> {
+         // Same export might be requested multiple times due to codegen-units,
+         // or because wasm-ld ICF merged invoke functions for different closure
+@@ -2659,6 +2673,7 @@ impl<'a> Context<'a> {
+             signature.arguments.clone(),
+             signature.ret.clone(),
+             signature.inner_ret.clone(),
++            allow_arg_scratch,
+         );
+         if let Some((_, adapter_id)) = self
+             .adapters
+@@ -2695,6 +2710,7 @@ impl<'a> Context<'a> {
+
+         // Figure out how to translate all the incoming arguments ...
+         let mut args = self.instruction_builder(false);
++        args.allow_arg_scratch = allow_arg_scratch;
+         for (i, arg) in signature.arguments.iter().enumerate() {
+             args.incoming(arg).with_context(|| {
+                 format!(
+@@ -2833,6 +2849,7 @@ impl<'a> Context<'a> {
+             instructions: Vec::new(),
+             return_position,
+             seq_value: SeqValue::View,
++            allow_arg_scratch: false,
+         }
+     }
+
+@@ -2917,12 +2934,11 @@ impl<'a> Context<'a> {
+             });
+     }
+
+-    fn find_return_scratch(&mut self) {
+-        self.aux.return_scratch = self
+-            .module
++    fn find_const_global(&self, name: &str) -> Option<i64> {
++        self.module
+             .exports
+             .iter()
+-            .find(|e| e.name == "__wbindgen_ret_scratch")
++            .find(|e| e.name == name)
+             .and_then(|e| match e.item {
+                 walrus::ExportItem::Global(g) => match &self.module.globals.get(g).kind {
+                     walrus::GlobalKind::Local(walrus::ConstExpr::Value(walrus::ir::Value::I32(
+@@ -2934,7 +2950,15 @@ impl<'a> Context<'a> {
+                     _ => None,
+                 },
+                 _ => None,
+-            });
++            })
++    }
++
++    fn find_return_scratch(&mut self) {
++        self.aux.return_scratch = self.find_const_global("__wbindgen_ret_scratch");
++    }
++
++    fn find_arg_scratch(&mut self) {
++        self.aux.arg_scratch = self.find_const_global("__wbindgen_arg_scratch");
+     }
+
+     fn find_destroy_closure(&mut self) {
+diff --git a/src/wit/nonstandard.rs b/src/wit/nonstandard.rs
+index fa2a418..ffad3ae 100644
+--- a/src/wit/nonstandard.rs
++++ b/src/wit/nonstandard.rs
+@@ -114,6 +114,10 @@ pub struct WasmBindgenAux {
+     /// before `unexport_intrinsics` removes the export.
+     pub return_scratch: Option<i64>,
+
++    /// Constant linear-memory address of `__wbindgen_arg_scratch`, recorded
++    /// before `unexport_intrinsics` removes the export.
++    pub arg_scratch: Option<i64>,
++
+     /// The imported JSTag for catching JavaScript exceptions in Wasm.
+     /// When this is `Some`, all imports with `catch` use Wasm catch wrappers
+     /// instead of JS `handleError` wrappers.
+diff --git a/src/wit/outgoing.rs b/src/wit/outgoing.rs
+index e1fbac2..49d59b0 100644
+--- a/src/wit/outgoing.rs
++++ b/src/wit/outgoing.rs
+@@ -806,6 +806,7 @@ impl InstructionBuilder<'_, '_> {
+             // matches the Rust ABI types in the buffer.
+             return_position: true,
+             seq_value: SeqValue::View,
++            allow_arg_scratch: false,
+         };
+         // Every element that isn't in place reaches here, so this is what
+         // rejects one the glue can't decode. Element decoders must neither call into wasm
+diff --git a/src/wit/standard.rs b/src/wit/standard.rs
+index 020d11f..28720a8 100644
+--- a/src/wit/standard.rs
++++ b/src/wit/standard.rs
+@@ -360,6 +360,7 @@ pub enum Instruction {
+         malloc: walrus::FunctionId,
+         free: walrus::FunctionId,
+         mem: walrus::MemoryId,
++        borrowed: bool,
+     },
+     MutableSliceToMemory {
+         kind: VectorKind,
+@@ -382,6 +383,7 @@ pub enum Instruction {
+         free: walrus::FunctionId,
+         mem: walrus::MemoryId,
+         realloc: Option<walrus::FunctionId>,
++        borrowed: bool,
+     },
+     /// Pops a pointer + length, pushes a string
+     MemoryToString(walrus::MemoryId),
+@@ -693,6 +695,7 @@ impl walrus::CustomSection for NonstandardWitSection {
+                     malloc,
+                     free,
+                     realloc,
++                    ..
+                 } => {
+                     roots.push_memory(mem);
+                     roots.push_func(malloc);
