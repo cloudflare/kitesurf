@@ -1,0 +1,495 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Thu, 17 Dec 2026 00:10:31 +0000
+Subject: [PATCH] Use static return scratch buffer for short String and Vec
+ returns
+
+Signed-off-by: Rui Figueira <rfigueira@cloudflare.com>
+---
+ src/convert/impls.rs  |  37 ++++++++++
+ src/convert/slices.rs | 167 ++++++++++++++++++++++++++++++++++++++++--
+ src/convert/traits.rs |  53 ++++++++++++++
+ src/rt/mod.rs         |  57 ++++++++++++++
+ 4 files changed, 309 insertions(+), 5 deletions(-)
+
+diff --git a/src/convert/impls.rs b/src/convert/impls.rs
+index fe18ff6..dc03d0a 100644
+--- a/src/convert/impls.rs
++++ b/src/convert/impls.rs
+@@ -766,6 +766,11 @@ impl<T: OptionIntoWasmAbi> MaybeIntoWasmAbi for T {
+         self.into_abi()
+     }
+
++    #[inline]
++    fn into_maybe_return_abi(self) -> T::Abi {
++        self.into_return_abi()
++    }
++
+     #[inline]
+     fn none() -> T::Abi {
+         <T as OptionIntoWasmAbi>::none()
+@@ -801,6 +806,14 @@ impl<T: MaybeIntoWasmAbi> IntoWasmAbi for Option<T> {
+             Some(me) => me.into_maybe_abi(),
+         }
+     }
++
++    #[inline]
++    fn into_return_abi(self) -> T::MaybeAbi {
++        match self {
++            None => T::none(),
++            Some(me) => me.into_maybe_return_abi(),
++        }
++    }
+ }
+
+ impl<T: MaybeFromWasmAbi> FromWasmAbi for Option<T> {
+@@ -835,6 +848,14 @@ impl<T: NullableIntoWasmAbi> IntoWasmAbi for Nullable<T> {
+             Nullable::Value(me) => me.into_maybe_abi(),
+         }
+     }
++
++    #[inline]
++    fn into_return_abi(self) -> T::MaybeAbi {
++        match self {
++            Nullable::Null => T::null(),
++            Nullable::Value(me) => me.into_maybe_return_abi(),
++        }
++    }
+ }
+
+ /// `Option<Nullable<T>>` is `None` for `T`'s `undefined` ABI value.
+@@ -905,6 +926,11 @@ impl<T: IntoWasmAbi> IntoWasmAbi for Clamped<T> {
+     fn into_abi(self) -> Self::Abi {
+         self.0.into_abi()
+     }
++
++    #[inline]
++    fn into_return_abi(self) -> Self::Abi {
++        self.0.into_return_abi()
++    }
+ }
+
+ impl<T: FromWasmAbi> FromWasmAbi for Clamped<T> {
+@@ -992,6 +1018,17 @@ where
+
+     #[inline]
+     fn return_abi(self) -> Self::Abi {
++        match self {
++            Ok(v) => Ok(v.into_return_abi()),
++            Err(e) => {
++                let jsval = e.into();
++                Err(jsval.into_abi())
++            }
++        }
++    }
++
++    #[inline]
++    fn return_abi_deferred(self) -> Self::Abi {
+         match self {
+             Ok(v) => Ok(v.into_abi()),
+             Err(e) => {
+diff --git a/src/convert/slices.rs b/src/convert/slices.rs
+index bfa8bc0..728a7cb 100644
+--- a/src/convert/slices.rs
++++ b/src/convert/slices.rs
+@@ -149,13 +149,74 @@ impl<T> DerefMut for MutSlice<T> {
+
+ macro_rules! vectors {
+     ($($t:ty)*) => ($(
+-        vectors_internal!($t);
++        vectors_internal!($t, scratch);
+         vectors_internal!(MaybeUninit<$t>);
+     )*)
+ }
+
++macro_rules! vector_return_scratch {
++    ($t:ty, scratch) => {
++        #[inline]
++        fn vector_into_return_abi(vector: Box<[$t]>) -> WasmSlice {
++            #[cfg(all(
++                any(target_family = "wasm", test),
++                not(target_feature = "atomics"),
++                not(target_os = "emscripten")
++            ))]
++            {
++                const _: () = assert!(mem::align_of::<$t>() <= 16);
++                let len = vector.len();
++                if len == 0 {
++                    return WasmSlice::from_usize(mem::align_of::<$t>(), 0);
++                }
++                if let Some(byte_len) = len.checked_mul(mem::size_of::<$t>()) {
++                    if let Some(ptr) = unsafe {
++                        crate::__rt::copy_to_return_scratch(
++                            vector.as_ptr() as *const u8,
++                            byte_len,
++                        )
++                    } {
++                        return WasmSlice::from_usize(ptr, len);
++                    }
++                }
++            }
++            Self::vector_into_abi(vector)
++        }
++
++        #[inline]
++        fn vec_into_return_abi(vector: Vec<$t>) -> WasmSlice {
++            #[cfg(all(
++                any(target_family = "wasm", test),
++                not(target_feature = "atomics"),
++                not(target_os = "emscripten")
++            ))]
++            {
++                const _: () = assert!(mem::align_of::<$t>() <= 16);
++                let len = vector.len();
++                if len == 0 {
++                    // Drop any over-allocated capacity here; non-null aligned
++                    // pointer keeps `Some(vec![])` distinct from `None`.
++                    return WasmSlice::from_usize(mem::align_of::<$t>(), 0);
++                }
++                if let Some(byte_len) = len.checked_mul(mem::size_of::<$t>()) {
++                    if let Some(ptr) = unsafe {
++                        crate::__rt::copy_to_return_scratch(
++                            vector.as_ptr() as *const u8,
++                            byte_len,
++                        )
++                    } {
++                        return WasmSlice::from_usize(ptr, len);
++                    }
++                }
++            }
++            Self::vector_into_abi(vector.into_boxed_slice())
++        }
++    };
++    ($t:ty) => {};
++}
++
+ macro_rules! vectors_internal {
+-    ($t:ty) => {
++    ($t:ty $(, $scratch:tt)?) => {
+         impl WasmDescribeVector for $t {
+             #[cfg_attr(wasm_bindgen_unstable_test_coverage, coverage(off))]
+             fn describe_vector() {
+@@ -174,6 +235,8 @@ macro_rules! vectors_internal {
+                 mem::forget(vector);
+                 WasmSlice::from_usize(ptr as usize, len)
+             }
++
++            vector_return_scratch!($t $(, $scratch)?);
+         }
+
+         impl VectorFromWasmAbi for $t {
+@@ -306,7 +369,7 @@ cfg_if! {
+
+ impl<T> IntoWasmAbi for Vec<T>
+ where
+-    Box<[T]>: IntoWasmAbi<Abi = WasmSlice>,
++    T: VectorIntoWasmAbi<Abi = WasmSlice>,
+ {
+     type Abi = <Box<[T]> as IntoWasmAbi>::Abi;
+
+@@ -314,11 +377,16 @@ where
+     fn into_abi(self) -> Self::Abi {
+         self.into_boxed_slice().into_abi()
+     }
++
++    #[inline]
++    fn into_return_abi(self) -> Self::Abi {
++        T::vec_into_return_abi(self)
++    }
+ }
+
+ impl<T> OptionIntoWasmAbi for Vec<T>
+ where
+-    Box<[T]>: IntoWasmAbi<Abi = WasmSlice>,
++    T: VectorIntoWasmAbi<Abi = WasmSlice>,
+ {
+     #[inline]
+     fn none() -> WasmSlice {
+@@ -328,7 +396,7 @@ where
+
+ impl_nullable_into_shared_abi!(
+     null = js_null_slice();
+-    [T] Vec<T> where Box<[T]>: IntoWasmAbi<Abi = WasmSlice>
++    [T] Vec<T> where T: VectorIntoWasmAbi<Abi = WasmSlice>
+ );
+
+ /// How a borrowed `&[Self]` crosses to JS.
+@@ -574,6 +642,11 @@ impl IntoWasmAbi for String {
+         // then returned, so use-after-free cannot occur.
+         unsafe_get_cached_str(&self).unwrap_or_else(|| self.into_bytes().into_abi())
+     }
++
++    #[inline]
++    fn into_return_abi(self) -> Self::Abi {
++        unsafe_get_cached_str(&self).unwrap_or_else(|| self.into_bytes().into_return_abi())
++    }
+ }
+
+ impl OptionIntoWasmAbi for String {
+@@ -712,6 +785,11 @@ impl<T: VectorIntoWasmAbi> IntoWasmAbi for Box<[T]> {
+     fn into_abi(self) -> Self::Abi {
+         T::vector_into_abi(self)
+     }
++
++    #[inline]
++    fn into_return_abi(self) -> Self::Abi {
++        T::vector_into_return_abi(self)
++    }
+ }
+
+ impl<T> OptionIntoWasmAbi for Box<[T]>
+@@ -865,3 +943,82 @@ where
+         <Nullable<&'a T> as OptionIntoWasmAbi>::none()
+     }
+ }
++
++#[cfg(all(test, not(target_feature = "atomics"), not(target_os = "emscripten")))]
++mod return_scratch_tests {
++    use super::*;
++    use crate::convert::ReturnWasmAbi;
++    use crate::__rt::{__wbindgen_ret_scratch, RETURN_SCRATCH_CAP};
++
++    fn scratch_ptr() -> *const u8 {
++        core::ptr::addr_of!(__wbindgen_ret_scratch) as *const u8
++    }
++
++    fn scratch_abi_word() -> usize {
++        WasmWord::from_usize(scratch_ptr() as usize).into_usize()
++    }
++
++    #[test]
++    fn return_scratch_boundaries() {
++        let cap = RETURN_SCRATCH_CAP;
++
++        // Empty string: non-null aligned ptr, len 0 (not scratch).
++        let empty = String::new().return_abi();
++        assert_eq!(empty.ptr.into_usize(), 1);
++        assert_eq!(empty.len.into_usize(), 0);
++
++        // Option::Some("") stays distinct from None (ptr = 0).
++        let some_empty = Some(String::new()).return_abi();
++        assert_eq!(some_empty.ptr.into_usize(), 1);
++        assert_eq!(some_empty.len.into_usize(), 0);
++        let none = Option::<String>::None.return_abi();
++        assert_eq!(none.ptr.into_usize(), 0);
++        assert_eq!(none.len.into_usize(), 0);
++
++        // Short / cap-1 / cap strings go through the static scratch buffer.
++        for len in [1, 13, cap - 1, cap] {
++            let s: String = (0..len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
++            let expected = s.as_bytes().to_vec();
++            let slice = s.return_abi();
++            assert_eq!(slice.ptr.into_usize(), scratch_abi_word());
++            assert_eq!(slice.len.into_usize(), len);
++            let bytes = unsafe { core::slice::from_raw_parts(scratch_ptr(), len) };
++            assert_eq!(bytes, expected.as_slice());
++        }
++
++        // cap + 1 exceeds scratch and falls back to heap allocation.
++        let big = "x".repeat(cap + 1);
++        let slice = big.return_abi();
++        assert_ne!(slice.ptr.into_usize(), scratch_abi_word());
++        assert_eq!(slice.len.into_usize(), cap + 1);
++
++        // return_abi_deferred bypasses scratch even for short strings.
++        let deferred = String::from("abc").return_abi_deferred();
++        assert_ne!(deferred.ptr.into_usize(), scratch_abi_word());
++        assert_eq!(deferred.len.into_usize(), 3);
++
++        // Vec<i32> boundaries: empty, short, exact-cap, and cap + 1.
++        let max_elems = cap / mem::size_of::<i32>();
++        let empty = Vec::<i32>::with_capacity(64).return_abi();
++        assert_eq!(empty.ptr.into_usize(), mem::align_of::<i32>());
++        assert_eq!(empty.len.into_usize(), 0);
++
++        for count in [1, 50, max_elems] {
++            let mut v = Vec::with_capacity(count + 17);
++            for i in 0..count {
++                v.push(i as i32 * 3 - 7);
++            }
++            let expected = v.clone();
++            let slice = v.return_abi();
++            assert_eq!(slice.ptr.into_usize(), scratch_abi_word());
++            assert_eq!(slice.len.into_usize(), count);
++            let got = unsafe { core::slice::from_raw_parts(scratch_ptr() as *const i32, count) };
++            assert_eq!(got, expected.as_slice());
++        }
++
++        let big: Vec<i32> = (0..(max_elems + 1) as i32).collect();
++        let slice = big.return_abi();
++        assert_ne!(slice.ptr.into_usize(), scratch_abi_word());
++        assert_eq!(slice.len.into_usize(), max_elems + 1);
++    }
++}
+diff --git a/src/convert/traits.rs b/src/convert/traits.rs
+index 106b77c..71aff7c 100644
+--- a/src/convert/traits.rs
++++ b/src/convert/traits.rs
+@@ -24,6 +24,18 @@ pub trait IntoWasmAbi: WasmDescribe {
+     /// Convert `self` into `Self::Abi` so that it can be sent across the wasm
+     /// ABI boundary.
+     fn into_abi(self) -> Self::Abi;
++
++    /// Convert `self` into `Self::Abi` for a synchronous return to JS, where
++    /// the JS wrapper consumes the returned buffer before any re-entrant Wasm
++    /// call.
++    #[doc(hidden)]
++    #[inline]
++    fn into_return_abi(self) -> Self::Abi
++    where
++        Self: Sized,
++    {
++        self.into_abi()
++    }
+ }
+
+ /// A type whose shared references can cross the Wasm ABI, i.e.
+@@ -291,6 +303,17 @@ pub trait MaybeIntoWasmAbi: IntoWasmAbi {
+     /// Converts a value into the `Option<Self>` ABI.
+     fn into_maybe_abi(self) -> Self::MaybeAbi;
+
++    /// Like [`into_maybe_abi`](Self::into_maybe_abi), for a synchronous return
++    /// to JS.
++    #[doc(hidden)]
++    #[inline]
++    fn into_maybe_return_abi(self) -> Self::MaybeAbi
++    where
++        Self: Sized,
++    {
++        self.into_maybe_abi()
++    }
++
+     /// Returns the ABI value for `None`, which JS reads as `undefined`.
+     ///
+     /// It should be guaranteed that
+@@ -446,6 +469,18 @@ pub trait ReturnWasmAbi: WasmDescribe {
+     /// Same as `IntoWasmAbi::into_abi`, except that it may throw and never
+     /// return in the case of `Err`.
+     fn return_abi(self) -> Self::Abi;
++
++    /// Like [`return_abi`](Self::return_abi), but the returned value may
++    /// outlive the immediate JS boundary (e.g. a `jspi` export or a
++    /// `return_into` callback), so it must not use static return scratch space.
++    #[doc(hidden)]
++    #[inline]
++    fn return_abi_deferred(self) -> Self::Abi
++    where
++        Self: Sized,
++    {
++        self.return_abi()
++    }
+ }
+
+ impl<T: IntoWasmAbi> ReturnWasmAbi for T {
+@@ -453,11 +488,17 @@ impl<T: IntoWasmAbi> ReturnWasmAbi for T {
+
+     #[inline]
+     fn return_abi(self) -> Self::Abi {
++        self.into_return_abi()
++    }
++
++    #[inline]
++    fn return_abi_deferred(self) -> Self::Abi {
+         self.into_abi()
+     }
+ }
+
+ use alloc::boxed::Box;
++use alloc::vec::Vec;
+ use core::marker::Sized;
+
+ /// Trait for element types to implement IntoWasmAbi for vectors of
+@@ -472,6 +513,18 @@ pub trait VectorIntoWasmAbi: WasmDescribeVector + Sized {
+     type Abi: WasmAbi;
+
+     fn vector_into_abi(vector: Box<[Self]>) -> Self::Abi;
++
++    #[doc(hidden)]
++    #[inline]
++    fn vector_into_return_abi(vector: Box<[Self]>) -> Self::Abi {
++        Self::vector_into_abi(vector)
++    }
++
++    #[doc(hidden)]
++    #[inline]
++    fn vec_into_return_abi(vector: Vec<Self>) -> Self::Abi {
++        Self::vector_into_return_abi(vector.into_boxed_slice())
++    }
+ }
+
+ /// Trait for element types to implement FromWasmAbi for vectors of
+diff --git a/src/rt/mod.rs b/src/rt/mod.rs
+index 8b06eaf..3888e15 100644
+--- a/src/rt/mod.rs
++++ b/src/rt/mod.rs
+@@ -923,6 +923,55 @@ fn malloc_failure() -> ! {
+     }
+ }
+
++#[cfg(all(
++    any(target_family = "wasm", test),
++    not(target_feature = "atomics"),
++    not(target_os = "emscripten")
++))]
++/// Capacity in bytes of the static scratch buffer used to return short
++/// owned strings and primitive vectors without a second JS->Wasm free call.
++pub const RETURN_SCRATCH_CAP: usize = 4096;
++
++#[cfg(all(
++    any(target_family = "wasm", test),
++    not(target_feature = "atomics"),
++    not(target_os = "emscripten")
++))]
++#[repr(C, align(16))]
++pub struct ReturnScratch([u8; RETURN_SCRATCH_CAP]);
++
++#[cfg(all(
++    any(target_family = "wasm", test),
++    not(target_feature = "atomics"),
++    not(target_os = "emscripten")
++))]
++#[no_mangle]
++pub static mut __wbindgen_ret_scratch: ReturnScratch = ReturnScratch([0; RETURN_SCRATCH_CAP]);
++
++/// Copies `byte_len` bytes from `src` into `__wbindgen_ret_scratch` when
++/// `0 < byte_len <= RETURN_SCRATCH_CAP`, returning the scratch address.
++///
++/// # Safety
++///
++/// `src` must be valid for reads of `byte_len` bytes and must not overlap
++/// `__wbindgen_ret_scratch`. The caller must only return the resulting address
++/// across a synchronous Wasm export/closure boundary whose JS wrapper reads the
++/// buffer before any re-entrant Wasm call.
++#[cfg(all(
++    any(target_family = "wasm", test),
++    not(target_feature = "atomics"),
++    not(target_os = "emscripten")
++))]
++#[inline]
++pub unsafe fn copy_to_return_scratch(src: *const u8, byte_len: usize) -> Option<usize> {
++    if byte_len == 0 || byte_len > RETURN_SCRATCH_CAP {
++        return None;
++    }
++    let dst = core::ptr::addr_of_mut!(__wbindgen_ret_scratch) as *mut u8;
++    core::ptr::copy_nonoverlapping(src, dst, byte_len);
++    Some(dst as usize)
++}
++
+ #[no_mangle]
+ pub unsafe extern "C" fn __wbindgen_free(ptr: WasmPtr<u8>, size: WasmWord, align: WasmWord) {
+     let size = size.into_usize();
+@@ -932,6 +981,14 @@ pub unsafe extern "C" fn __wbindgen_free(ptr: WasmPtr<u8>, size: WasmWord, align
+         return;
+     }
+     let ptr = ptr.into_ptr();
++    #[cfg(all(
++        any(target_family = "wasm", test),
++        not(target_feature = "atomics"),
++        not(target_os = "emscripten")
++    ))]
++    if ptr == core::ptr::addr_of!(__wbindgen_ret_scratch) as *mut u8 {
++        return;
++    }
+     let align = align.into_usize();
+     let layout = Layout::from_size_align_unchecked(size, align);
+     dealloc(ptr, layout);

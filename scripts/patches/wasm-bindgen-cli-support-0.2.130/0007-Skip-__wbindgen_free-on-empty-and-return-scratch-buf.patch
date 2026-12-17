@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Thu, 17 Dec 2026 00:10:31 +0000
+Subject: [PATCH] Skip __wbindgen_free on empty and return-scratch buffers
+
+Signed-off-by: Rui Figueira <rfigueira@cloudflare.com>
+---
+ src/js/binding.rs      | 25 ++++++++++++-----
+ src/js/mod.rs          | 61 ++++++++++++++++++++++++++++++++++++++++++
+ src/wit/mod.rs         | 21 +++++++++++++++
+ src/wit/nonstandard.rs |  4 +++
+ 4 files changed, 104 insertions(+), 7 deletions(-)
+
+diff --git a/src/js/binding.rs b/src/js/binding.rs
+index 4048fcb..5acf345 100644
+--- a/src/js/binding.rs
++++ b/src/js/binding.rs
+@@ -1862,7 +1862,13 @@ fn instruction(
+             // return values of the function.
+             match (invoc.defer(), results) {
+                 (true, 0) => {
+-                    js.finally(&maybe_wrap_export_call(&call, guard));
++                    let wrapped = maybe_wrap_export_call(&call, guard);
++                    if let Instruction::DeferFree { .. } = instr {
++                        let cond = js.cx.needs_free_cond(&args[0], &args[1]);
++                        js.finally(&format!("if ({cond}) {{\n{wrapped}\n}}"));
++                    } else {
++                        js.finally(&wrapped);
++                    }
+                 }
+                 (true, _) => panic!("deferred calls must have no results"),
+                 (false, 0) if js.cx.current_adapter_suspending => {
+@@ -2680,7 +2686,10 @@ fn instruction(
+
+             if *owned {
+                 let free = js.cx.wasm_export_of(*free);
+-                js.prelude(&format!("if ({ptr} !== 0) {{ {free}({ptr}, {len}, 1); }}",));
++                let cond = js.cx.needs_free_cond(&ptr, &len);
++                js.prelude(&format!(
++                    "if ({ptr} !== 0 && {cond}) {{ {free}({ptr}, {len}, 1); }}",
++                ));
+             }
+
+             let v = js.local(format!("v{tmp}"));
+@@ -2805,6 +2814,7 @@ fn instruction(
+             };
+             let i = js.tmp();
+             let free = js.cx.wasm_export_of(*free);
++            let free_cond = js.cx.needs_free_cond(&ptr, &len);
+             if let Some(out_arg) = js
+                 .return_into_arg
+                 .as_deref()
+@@ -2817,7 +2827,7 @@ fn instruction(
+                 js.prelude(&format!("v{i} = {copy}({f}({ptr}, {len}), {out_arg});"));
+                 js.prelude("} finally {");
+                 js.prelude(&format!(
+-                    "{free}({ptr}, {len} * {size}, {size});",
++                    "if ({free_cond}) {free}({ptr}, {len} * {size}, {size});",
+                     size = kind.size()
+                 ));
+                 js.prelude("}");
+@@ -2825,7 +2835,7 @@ fn instruction(
+                 let load = seq_value_expr(format!("{f}({ptr}, {len})"), kind, mode);
+                 js.prelude(&format!("var v{i} = {load};"));
+                 js.prelude(&format!(
+-                    "{free}({ptr}, {len} * {size}, {size});",
++                    "if ({free_cond}) {free}({ptr}, {len} * {size}, {size});",
+                     size = kind.size()
+                 ));
+             }
+@@ -2849,6 +2859,7 @@ fn instruction(
+             };
+             let i = js.tmp();
+             let free = js.cx.wasm_export_of(*free);
++            let free_cond = js.cx.needs_free_cond(&ptr, &len);
+             let init = empty_vector_init(&len, *option_kind);
+             js.prelude(&format!("let v{i}{init};"));
+             js.prelude(&format!("if ({ptr} !== 0) {{"));
+@@ -2863,7 +2874,7 @@ fn instruction(
+                 js.prelude(&format!("v{i} = {copy}({f}({ptr}, {len}), {out_arg});"));
+                 js.prelude("} finally {");
+                 js.prelude(&format!(
+-                    "{free}({ptr}, {len} * {size}, {size});",
++                    "if ({free_cond}) {free}({ptr}, {len} * {size}, {size});",
+                     size = kind.size()
+                 ));
+                 js.prelude("}");
+@@ -2871,7 +2882,7 @@ fn instruction(
+                 let load = seq_value_expr(format!("{f}({ptr}, {len})"), kind, mode);
+                 js.prelude(&format!("v{i} = {load};"));
+                 js.prelude(&format!(
+-                    "{free}({ptr}, {len} * {size}, {size});",
++                    "if ({free_cond}) {free}({ptr}, {len} * {size}, {size});",
+                     size = kind.size()
+                 ));
+             }
+@@ -2937,7 +2948,7 @@ fn instruction(
+                 for (const {end} = {p} + {len} * {stride}; {p} < {end}; {p} += {stride}) {{
+                 {body}{v}.push({value});
+                 }}
+-                {free}({ptr}, {len} * {stride}, {align});
++                if ({len}) {free}({ptr}, {len} * {stride}, {align});
+                 "
+             ));
+             if optional.is_some() {
+diff --git a/src/js/mod.rs b/src/js/mod.rs
+index d8e4af9..53159b1 100644
+--- a/src/js/mod.rs
++++ b/src/js/mod.rs
+@@ -4448,6 +4448,36 @@ if (require('worker_threads').isMainThread) {{
+         "copyToOut"
+     }
+
++    /// Returns the JS identifier holding the static `__wbindgen_ret_scratch`
++    /// address if the Wasm module provided it as a constant global on a
++    /// non-shared, non-Emscripten memory.
++    fn return_scratch_expr(&mut self) -> Option<&'static str> {
++        if matches!(self.config.mode, OutputMode::Emscripten) {
++            return None;
++        }
++        if self.module.memories.iter().any(|m| m.shared) {
++            return None;
++        }
++        let addr = self.aux.return_scratch?;
++        self.intrinsic(
++            "ret_scratch".into(),
++            "__wbg_ret_scratch".into(),
++            format!("const __wbg_ret_scratch = {addr};").into(),
++            &[],
++        );
++        Some("__wbg_ret_scratch")
++    }
++
++    /// Returns a JS condition that is truthy iff `(ptr, len)` needs
++    /// `__wbindgen_free`: non-empty and not pointing at the static return
++    /// scratch buffer.
++    pub(crate) fn needs_free_cond(&mut self, ptr: &str, len: &str) -> String {
++        match self.return_scratch_expr() {
++            Some(scratch) => format!("{ptr} !== {scratch} && {len}"),
++            None => len.to_string(),
++        }
++    }
++
+     fn expose_is_like_none(&mut self) {
+         self.intrinsic(
+             "is_like_none".into(),
+@@ -8730,4 +8760,35 @@ mod tests {
+         assert_eq!(scope.generate("ptr"), "ptr3");
+         assert_eq!(scope.generate("class"), "_class");
+     }
++
++    #[test]
++    fn needs_free_cond_uses_return_scratch_when_exported() {
++        use crate::wit::{NonstandardWitSection, WasmBindgenAux};
++        use crate::{Bindgen, OutputMode};
++
++        let make_ctx = |shared: bool, scratch_addr: Option<i64>| -> String {
++            let mut module = walrus::Module::default();
++            module.memories.add_local(shared, false, 1, Some(16), None);
++            let mut aux = WasmBindgenAux::default();
++            aux.return_scratch = scratch_addr;
++            let wit = NonstandardWitSection::default();
++            let config = Bindgen::new();
++            let mut cx = super::Context::new(&mut module, &config, &wit, &aux).unwrap();
++            assert!(!matches!(cx.config.mode, OutputMode::Emscripten));
++            let cond = cx.needs_free_cond("ret[0]", "ret[1]");
++            let has_const = cx
++                .intrinsics
++                .as_ref()
++                .and_then(|m| m.get("ret_scratch"))
++                .is_some_and(|body| body.contains("const __wbg_ret_scratch = 4096;"));
++            format!("{cond}|{has_const}")
++        };
++
++        assert_eq!(make_ctx(false, None), "ret[1]|false");
++        assert_eq!(
++            make_ctx(false, Some(4096)),
++            "ret[0] !== __wbg_ret_scratch && ret[1]|true"
++        );
++        assert_eq!(make_ctx(true, Some(4096)), "ret[1]|false");
++    }
+ }
+diff --git a/src/wit/mod.rs b/src/wit/mod.rs
+index 9311e6d..88eacef 100644
+--- a/src/wit/mod.rs
++++ b/src/wit/mod.rs
+@@ -221,6 +221,7 @@ pub fn process(
+     }
+     cx.find_exn_store();
+     cx.find_destroy_closure();
++    cx.find_return_scratch();
+
+     // The JSPI transform (`transforms::jspi`) needs `__wbindgen_malloc`/
+     // `__wbindgen_free` to evacuate fiber shadow stacks around suspensions,
+@@ -2916,6 +2917,26 @@ impl<'a> Context<'a> {
+             });
+     }
+
++    fn find_return_scratch(&mut self) {
++        self.aux.return_scratch = self
++            .module
++            .exports
++            .iter()
++            .find(|e| e.name == "__wbindgen_ret_scratch")
++            .and_then(|e| match e.item {
++                walrus::ExportItem::Global(g) => match &self.module.globals.get(g).kind {
++                    walrus::GlobalKind::Local(walrus::ConstExpr::Value(walrus::ir::Value::I32(
++                        v,
++                    ))) => Some(i64::from(*v)),
++                    walrus::GlobalKind::Local(walrus::ConstExpr::Value(walrus::ir::Value::I64(
++                        v,
++                    ))) if (*v as u64) <= (1u64 << 53) => Some(*v),
++                    _ => None,
++                },
++                _ => None,
++            });
++    }
++
+     fn find_destroy_closure(&mut self) {
+         self.aux.destroy_closure = self
+             .module
+diff --git a/src/wit/nonstandard.rs b/src/wit/nonstandard.rs
+index 92eb0bd..fa2a418 100644
+--- a/src/wit/nonstandard.rs
++++ b/src/wit/nonstandard.rs
+@@ -110,6 +110,10 @@ pub struct WasmBindgenAux {
+     /// promise rejected. Recorded before `unexport_intrinsics` removes it.
+     pub jspi_set_rejected: Option<walrus::FunctionId>,
+
++    /// Constant linear-memory address of `__wbindgen_ret_scratch`, recorded
++    /// before `unexport_intrinsics` removes the export.
++    pub return_scratch: Option<i64>,
++
+     /// The imported JSTag for catching JavaScript exceptions in Wasm.
+     /// When this is `Some`, all imports with `catch` use Wasm catch wrappers
+     /// instead of JS `handleError` wrappers.

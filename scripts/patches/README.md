@@ -210,9 +210,11 @@ One-line orientation (see each series' patches for the full why):
   creates fixed JS string literals once per thread in static externref
   table slots; `#[wasm_bindgen(object_literal)]` emits plain JS
   object literals (with optional `null_proto` and `skip_if_undefined`)
-  in one crossing; and `#[wasm_bindgen(return_into)]` lets typed-array
+  in one crossing; `#[wasm_bindgen(return_into)]` lets typed-array
   exports copy directly into a caller-supplied buffer or allocator
-  callback. The halves only work
+  callback; and short owned `String`/`Vec<T>`/`Box<[T]>` returns copy
+  into a 4 KiB static return scratch buffer (`__wbindgen_ret_scratch`) so
+  JS skips `__wbindgen_free` on empty and scratch-backed returns. The halves only work
   together: `scripts/wasm-bindgen` builds the CLI from the patched support
   crate, and Bazel and `get-wasm-bindgen.mjs` both use it instead of the
   upstream release binary.
