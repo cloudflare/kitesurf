@@ -462,6 +462,28 @@ struct ScanState {
     source: SourceScanState,
 }
 
+fn is_js_mime_type(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/ecmascript"
+            | "application/javascript"
+            | "application/x-ecmascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "text/javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-ecmascript"
+            | "text/x-javascript"
+    )
+}
+
 impl ScanState {
     #[inline]
     fn template_depth(&self) -> usize {
@@ -912,12 +934,17 @@ impl ScanState {
             }
             return;
         }
-        if !raw_type.is_empty()
-            && raw_type != "text/javascript"
-            && raw_type != "application/javascript"
-            && raw_type != "module"
+        if !raw_type.is_empty() {
+            if raw_type != "module" && !is_js_mime_type(&raw_type) {
+                return;
+            }
+        } else if let Some(lang) = attr(&attrs, "language")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
         {
-            return;
+            if !is_js_mime_type(&format!("text/{}", lang.to_ascii_lowercase())) {
+                return;
+            }
         }
         // A browser that runs modules skips a classic script marked nomodule: no fetch, no events.
         if raw_type != "module" && attrs.nomodule {

@@ -184,12 +184,38 @@ fn ground_truth(html: &str) -> Value {
             }
             continue;
         }
-        if !raw_type.is_empty()
-            && raw_type != "text/javascript"
-            && raw_type != "application/javascript"
-            && raw_type != "module"
+        let is_js = |mime: &str| {
+            matches!(
+                mime,
+                "application/ecmascript"
+                    | "application/javascript"
+                    | "application/x-ecmascript"
+                    | "application/x-javascript"
+                    | "text/ecmascript"
+                    | "text/javascript"
+                    | "text/javascript1.0"
+                    | "text/javascript1.1"
+                    | "text/javascript1.2"
+                    | "text/javascript1.3"
+                    | "text/javascript1.4"
+                    | "text/javascript1.5"
+                    | "text/jscript"
+                    | "text/livescript"
+                    | "text/x-ecmascript"
+                    | "text/x-javascript"
+            )
+        };
+        if !raw_type.is_empty() {
+            if raw_type != "module" && !is_js(&raw_type) {
+                continue;
+            }
+        } else if let Some(lang) = attr(&attrs, "language")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
         {
-            continue;
+            if !is_js(&format!("text/{}", lang.to_ascii_lowercase())) {
+                continue;
+            }
         }
         let src = attr(&attrs, "src").map(str::trim).unwrap_or("");
         let body = if src.is_empty() {
@@ -363,14 +389,17 @@ fn script_type_filtering_and_index_consumption() {
     let html = concat!(
         "<script type=text/plain>data blob</script>",
         "<script type='application/ld+json'>{\"a\":1}</script>",
+        "<script language='x-shader/x-vertex'>void main(){}</script>",
         "<script>real()</script>",
+        "<script language='JavaScript'>legacy()</script>",
         "<script type=module src=/m.js></script>",
     );
     check(html);
     let v = scan_value(html);
-    assert_eq!(v["scripts"][0]["scriptDomIndex"], 2);
-    assert_eq!(v["scripts"][1]["scriptDomIndex"], 3);
-    assert_eq!(v["scripts"][1]["kind"], "module");
+    assert_eq!(v["scripts"][0]["scriptDomIndex"], 3);
+    assert_eq!(v["scripts"][1]["scriptDomIndex"], 4);
+    assert_eq!(v["scripts"][2]["scriptDomIndex"], 5);
+    assert_eq!(v["scripts"][2]["kind"], "module");
 }
 
 #[test]

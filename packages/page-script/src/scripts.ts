@@ -97,13 +97,28 @@ export function extractScripts(): ScriptDescriptor[] {
       attrs[String(flat[j]).toLowerCase()] = String(flat[j + 1] ?? "");
     }
     const rawType = (attrs.type || "").trim().toLowerCase();
-    if (
-      rawType !== "" &&
-      rawType !== "text/javascript" &&
-      rawType !== "application/javascript" &&
-      rawType !== "module"
-    ) {
-      continue;
+    const isJsMime = (mime: string): boolean =>
+      mime === "application/ecmascript" ||
+      mime === "application/javascript" ||
+      mime === "application/x-ecmascript" ||
+      mime === "application/x-javascript" ||
+      mime === "text/ecmascript" ||
+      mime === "text/javascript" ||
+      mime === "text/javascript1.0" ||
+      mime === "text/javascript1.1" ||
+      mime === "text/javascript1.2" ||
+      mime === "text/javascript1.3" ||
+      mime === "text/javascript1.4" ||
+      mime === "text/javascript1.5" ||
+      mime === "text/jscript" ||
+      mime === "text/livescript" ||
+      mime === "text/x-ecmascript" ||
+      mime === "text/x-javascript";
+    if (rawType !== "") {
+      if (rawType !== "module" && !isJsMime(rawType)) continue;
+    } else {
+      const lang = (attrs.language || "").trim().toLowerCase();
+      if (lang !== "" && !isJsMime(`text/${lang}`)) continue;
     }
     // A browser that runs modules skips a classic script marked nomodule (scan.rs agrees).
     if (rawType !== "module" && "nomodule" in attrs) continue;
