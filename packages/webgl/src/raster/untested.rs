@@ -96,6 +96,102 @@ fn untested_vrs_affine_full(
 const UNTESTED_VRS_AFFINE: [UntestedVrsAffineFn; 2] =
     [untested_vrs_affine_bounds, untested_vrs_affine_full];
 
+type UntestedVrsCoveredFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, Rect) -> bool;
+
+#[inline(never)]
+fn untested_vrs_covered_barycentric(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect) -> bool {
+    r.tile_tri_opaque_untested_vrs_covered_barycentric(tri, tile)
+}
+
+#[inline(never)]
+fn untested_vrs_covered_barycentric_alt(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect) -> bool {
+    r.tile_tri_opaque_untested_vrs_covered_barycentric(tri, tile)
+}
+
+/// Distinct wrappers keep `wasm-opt` from folding the indirect call back into the dispatcher.
+const UNTESTED_VRS_COVERED: [UntestedVrsCoveredFn; 2] = [
+    untested_vrs_covered_barycentric,
+    untested_vrs_covered_barycentric_alt,
+];
+
+type UntestedVrsFlatFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, i32, i32);
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn untested_vrs_flat_a(r: &mut Raster<'_>, tri: &PreparedTri, x0: i32, y0: i32, x1: i32, y1: i32) {
+    r.tile_tri_opaque_untested_vrs_flat_quads(tri, x0, y0, x1, y1);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn untested_vrs_flat_b(r: &mut Raster<'_>, tri: &PreparedTri, x0: i32, y0: i32, x1: i32, y1: i32) {
+    r.tile_tri_opaque_untested_vrs_flat_quads(tri, x0, y0, x1, y1);
+}
+
+/// Distinct wrappers keep `wasm-opt` from inlining the flat walk into the generic walk.
+const UNTESTED_VRS_FLAT: [UntestedVrsFlatFn; 2] = [untested_vrs_flat_a, untested_vrs_flat_b];
+
+/// True when every used varying slot is a finite flat value stored as `(a, 0, 0)`, so the
+/// VRS walk can write the constant directly without barycentric weights.
+#[inline(never)]
+fn untested_vrs_flat_only_impl(
+    tri: &PreparedTri,
+    src: &[f32],
+    stride: usize,
+    flat_mask: u64,
+) -> bool {
+    if stride == 0 {
+        return false;
+    }
+    let used_mask = if stride >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << stride) - 1
+    };
+    if flat_mask & used_mask != used_mask {
+        return false;
+    }
+    if !(tri.inv_area.is_finite() && tri.inv_area > 0.0) {
+        return false;
+    }
+    for v in src.chunks_exact(3).take(stride) {
+        let [a, d1, d2] = v else { return false };
+        if !a.is_finite() || *d1 != 0.0 || *d2 != 0.0 || (*a == 0.0 && a.is_sign_negative()) {
+            return false;
+        }
+    }
+    true
+}
+
+type UntestedVrsFlatOnlyFn = for<'a, 'b> fn(&'a PreparedTri, &'b [f32], usize, u64) -> bool;
+
+#[inline(never)]
+fn untested_vrs_flat_only_a(tri: &PreparedTri, src: &[f32], stride: usize, flat_mask: u64) -> bool {
+    untested_vrs_flat_only_impl(tri, src, stride, flat_mask)
+}
+
+#[inline(never)]
+fn untested_vrs_flat_only_b(tri: &PreparedTri, src: &[f32], stride: usize, flat_mask: u64) -> bool {
+    untested_vrs_flat_only_impl(tri, src, stride, flat_mask)
+}
+
+/// Distinct wrappers keep `wasm-opt` from inlining the flat-slot test into the walk.
+const UNTESTED_VRS_FLAT_ONLY: [UntestedVrsFlatOnlyFn; 2] =
+    [untested_vrs_flat_only_a, untested_vrs_flat_only_b];
+
+/// True when a covered tile is quad-aligned and inside the clip, so a full row of 16 VRS
+/// quads fills one batch without partial edge quads.
+#[inline(always)]
+fn untested_vrs_full_row(
+    tri: &PreparedTri,
+    tile: Rect,
+    clip: Rect,
+    width: i32,
+    height: i32,
+) -> bool {
+    (tile.x & 1) == 0 && (tile.y & 1) == 0 && tri_covers_tile(tri, tile, clip, width, height)
+}
+
 /// Runtime-indexed walk dispatch so `wasm-opt -O3` keeps the plane, barycentric, and
 /// VRS fallback loops outlined with their own frames instead of folding them together.
 type UntestedWalkFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, Rect, i32, i32, i32, i32);
@@ -192,19 +288,31 @@ impl<'a> Raster<'a> {
         let affine = tri.inv_inv_w > 0.0;
         if self.vrs {
             // Affine VRS draws step varyings as a screen-space plane and pack a full
-            // tile row of 16 quads; non-affine draws keep the per-quad walk below.
-            if affine && !self.needs_z {
-                let covers_tile = tri_covers_tile(
+            // tile row of 16 quads; other covered tiles take the barycentric row strip,
+            // and non-covered draws keep the per-quad walk below.
+            if !self.needs_z {
+                let full_row = untested_vrs_full_row(
                     tri,
                     tile,
                     ctx.clip,
                     self.target.width as i32,
                     self.target.height as i32,
                 );
-                let full_row = covers_tile && (tile.x & 1) == 0 && (tile.y & 1) == 0;
-                let code = usize::from(full_row);
-                if UNTESTED_VRS_AFFINE[code](self, tri, tile, x0, y0, x1, y1) {
-                    return;
+                if affine {
+                    let code = usize::from(full_row);
+                    if UNTESTED_VRS_AFFINE[code](self, tri, tile, x0, y0, x1, y1) {
+                        return;
+                    }
+                }
+                #[cfg(test)]
+                let allow_covered = !self.force_vrs_generic;
+                #[cfg(not(test))]
+                let allow_covered = true;
+                if full_row && allow_covered {
+                    let code = usize::from(self.vrs);
+                    if UNTESTED_VRS_COVERED[code](self, tri, tile) {
+                        return;
+                    }
                 }
             }
         } else {
@@ -381,6 +489,23 @@ impl<'a> Raster<'a> {
         let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else {
             return;
         };
+        let needs_z = self.needs_z;
+        #[cfg(test)]
+        let allow_flat = !self.force_vrs_generic;
+        #[cfg(not(test))]
+        let allow_flat = true;
+        if allow_flat
+            && !needs_z
+            && UNTESTED_VRS_FLAT_ONLY[usize::from(tri.front_facing)](
+                tri,
+                src,
+                stride,
+                self.ctx.flat_mask,
+            )
+        {
+            UNTESTED_VRS_FLAT[usize::from(tri.front_facing)](self, tri, x0, y0, x1, y1);
+            return;
+        }
         let edges = tri.edges();
         let ea = [
             Lane4::splat_f32(edges[0].a),
@@ -399,13 +524,16 @@ impl<'a> Raster<'a> {
         ];
         let eth = edge_thresholds(&edges);
         let inv_area = Lane4::splat_f32(tri.inv_area);
-        let needs_z = self.needs_z;
         if needs_z {
             self.zless.zc = tri_lane(tri.z);
             self.zless.bias = tri.depth_bias;
         }
         let zero = self.zless.zero;
         let x_start = x0 & !1;
+        let x_int0 = (x0 + 1) & !1;
+        let x_int1 = x1 - 1;
+        let y_int0 = (y0 + 1) & !1;
+        let y_int1 = y1 - 1;
         let mut qy = y0 & !1;
         let mut rows = ((y1 - qy + 1) / 2) as u32;
         while rows != 0 {
@@ -415,6 +543,7 @@ impl<'a> Raster<'a> {
                 eb[1].mul(ys).add(ec[1]),
                 eb[2].mul(ys).add(ec[2]),
             ];
+            let row_interior = qy >= y_int0 && qy < y_int1;
             let mut qx = x_start;
             loop {
                 let xs = quad_xs(qx, &self.zless);
@@ -424,7 +553,8 @@ impl<'a> Raster<'a> {
                 let cov = e0.ge(eth[0]).and(e1.ge(eth[1])).and(e2.ge(eth[2]));
                 let mut cov_bits = cov.bitmask();
                 if cov_bits != 0 {
-                    if qx < x0 || qx + 1 >= x1 || qy < y0 || qy + 1 >= y1 {
+                    let interior = row_interior && qx >= x_int0 && qx < x_int1;
+                    if !interior {
                         if qx < x0 {
                             cov_bits &= !0b0101;
                         }
@@ -458,6 +588,135 @@ impl<'a> Raster<'a> {
             rows -= 1;
         }
         self.finish_staged_vrs(tri);
+    }
+
+    /// Flat-only VRS quad walk for untested draws: every varying is a constant flat value,
+    /// so coverage still uses the three edge functions but no barycentric weights or
+    /// per-quad staging are needed. Flat values are written once per four-quad slot.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn tile_tri_opaque_untested_vrs_flat_quads(
+        &mut self,
+        tri: &PreparedTri,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) {
+        let stride = self.ctx.vary_stride;
+        let vary = self.vary;
+        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else {
+            return;
+        };
+        let edges = tri.edges();
+        let ea = [
+            Lane4::splat_f32(edges[0].a),
+            Lane4::splat_f32(edges[1].a),
+            Lane4::splat_f32(edges[2].a),
+        ];
+        let eb = [
+            Lane4::splat_f32(edges[0].b),
+            Lane4::splat_f32(edges[1].b),
+            Lane4::splat_f32(edges[2].b),
+        ];
+        let ec = [
+            Lane4::splat_f32(edges[0].c),
+            Lane4::splat_f32(edges[1].c),
+            Lane4::splat_f32(edges[2].c),
+        ];
+        let eth = edge_thresholds(&edges);
+        let x_start = x0 & !1;
+        let x_int0 = (x0 + 1) & !1;
+        let x_int1 = x1 - 1;
+        let y_int0 = (y0 + 1) & !1;
+        let y_int1 = y1 - 1;
+        let tile_y = self.tile.y;
+        self.batch.front = tri.front_facing;
+        let mut q = self.batch.vrs_quads;
+        let mut cov = self.batch.cov;
+        let mut rows_mask = self.batch.vrs_rows;
+        let mut stage_start = 0usize;
+        let mut stage_len = 0usize;
+        let mut qy = y0 & !1;
+        let mut rows = ((y1 - qy + 1) / 2) as u32;
+        while rows != 0 {
+            let ys = quad_ys(qy, &self.zless);
+            let ey = [
+                eb[0].mul(ys).add(ec[0]),
+                eb[1].mul(ys).add(ec[1]),
+                eb[2].mul(ys).add(ec[2]),
+            ];
+            let row_interior = qy >= y_int0 && qy < y_int1;
+            let mut qx = x_start;
+            loop {
+                let xs = quad_xs(qx, &self.zless);
+                let e0 = xs.mul(ea[0]).add(ey[0]);
+                let e1 = xs.mul(ea[1]).add(ey[1]);
+                let e2 = xs.mul(ea[2]).add(ey[2]);
+                let cov_lane = e0.ge(eth[0]).and(e1.ge(eth[1])).and(e2.ge(eth[2]));
+                let mut cov_bits = cov_lane.bitmask();
+                if cov_bits != 0 {
+                    let interior = row_interior && qx >= x_int0 && qx < x_int1;
+                    if !interior {
+                        if qx < x0 {
+                            cov_bits &= !0b0101;
+                        }
+                        if qx + 1 >= x1 {
+                            cov_bits &= !0b1010;
+                        }
+                        if qy < y0 {
+                            cov_bits &= !0b0011;
+                        }
+                        if qy + 1 >= y1 {
+                            cov_bits &= !0b1100;
+                        }
+                    }
+                    if cov_bits != 0 {
+                        let lane = q & 3;
+                        let at = q & (VRS_QUADS - 1);
+                        if stage_len == 0 {
+                            stage_start = q;
+                        }
+                        stage_len += 1;
+                        self.batch.vrs_pos[at] = pack_vrs_origin(qx, qy);
+                        let mask = (cov_bits as u16 & 0xFF) | ((cov_bits as u16 & 0xFF) << 8);
+                        self.batch.vrs_mask[at] = mask;
+                        rows_mask |= quad_row_mask(qy, tile_y, cov_bits);
+                        cov |= 1 << at;
+                        q += 1;
+                        #[cfg(test)]
+                        {
+                            self.vrs_quads_pushed += 1;
+                        }
+                        if lane == 3 {
+                            self.write_vrs_flat_slot(stage_start, stage_len, src);
+                            stage_len = 0;
+                            if q == VRS_QUADS {
+                                self.batch.vrs_quads = q;
+                                self.batch.cov = cov;
+                                self.batch.vrs_rows = rows_mask;
+                                self.flush();
+                                q = 0;
+                                cov = 0;
+                                rows_mask = 0;
+                            }
+                        }
+                    }
+                }
+                qx += 2;
+                if qx >= x1 {
+                    break;
+                }
+            }
+            qy += 2;
+            rows -= 1;
+        }
+        if stage_len != 0 {
+            self.write_vrs_flat_slot(stage_start, stage_len, src);
+        }
+        self.batch.vrs_quads = q;
+        self.batch.cov = cov;
+        self.batch.vrs_rows = rows_mask;
     }
 
     /// Untested walk for a collapsed rect: every pixel inside its integer bounds is
@@ -871,6 +1130,188 @@ impl<'a> Raster<'a> {
                     };
                 }
                 let origin = x_origin | (u64::from(qy as u32) << 32);
+                for (q, pos) in vrs_pos.iter_mut().enumerate() {
+                    *pos = origin + (2 * q as u64);
+                }
+                vrs_mask.fill(0x0F0F);
+            }
+            self.batch.vrs_rows = quad_row_mask(qy, tile_y, 0xF);
+            self.batch.vrs_quads = VRS_QUADS;
+            self.batch.cov = 0xFFFF;
+            self.batch.early_ok = 0xFFFF;
+            #[cfg(test)]
+            {
+                self.vrs_quads_pushed += VRS_QUADS;
+            }
+            self.flush();
+            qy += 2;
+        }
+        true
+    }
+
+    /// Covered full-row perspective VRS strip: every quad in the aligned tile is fully
+    /// covered and samples its centre. Four horizontal quads share one `Lane4` group, so
+    /// each edge evaluation covers four quads and varyings go straight into the batch.
+    /// Centre barycentrics keep the generic path's four-corner average order bit-exact.
+    #[inline(never)]
+    pub(super) fn tile_tri_opaque_untested_vrs_covered_barycentric(
+        &mut self,
+        tri: &PreparedTri,
+        tile: Rect,
+    ) -> bool {
+        let ctx = self.ctx;
+        let stride = ctx.vary_stride;
+        let vary = self.vary;
+        let base = tri.vary_base;
+        let Some(src) = vary.get(base..base + 3 * stride) else {
+            return true;
+        };
+        if self.batch.fs_in.len() < stride {
+            return false;
+        }
+        if self.pending_len() > 0 || self.batch.multi_tri {
+            self.flush();
+        }
+        self.batch.front = tri.front_facing;
+        self.batch.cov = 0;
+        self.batch.early_ok = 0;
+        let edge0 = tri.edge(0);
+        let edge2 = tri.edge(2);
+        let (a0, b0, c0) = (edge0.a, edge0.b, edge0.c);
+        let (a2, b2, c2) = (edge2.a, edge2.b, edge2.c);
+        let inv_area_s = tri.inv_area;
+        let inv_inv_w_const = tri.inv_inv_w;
+        let iw = tri.inv_w;
+        let iw0 = iw[0];
+        let iw1 = iw[1] - iw[0];
+        let iw2 = iw[2] - iw[0];
+        let flat_mask = ctx.flat_mask;
+        let used_mask = if stride == 0 {
+            0
+        } else if stride >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << stride) - 1
+        };
+        let mut flat_direct = 0u64;
+        if flat_mask & used_mask != 0 {
+            for (i, v) in src.chunks_exact(3).enumerate().take(stride) {
+                let [a, d1, d2] = v else { continue };
+                if (flat_mask >> i) & 1 != 0
+                    && *d1 == 0.0
+                    && *d2 == 0.0
+                    && a.is_finite()
+                    && !(*a == 0.0 && a.is_sign_negative())
+                {
+                    flat_direct |= 1u64 << i;
+                }
+            }
+        }
+        let x0 = tile.x;
+        let tile_y = tile.y;
+        let y_end = tile_y + TILE_SIZE;
+        let x_origin = u64::from(x0 as u32);
+        let groups = 4usize.min(stride.wrapping_add(4));
+        let mut qy = tile_y;
+        while qy < y_end {
+            let yf = qy as f32;
+            let yt = yf + 0.5;
+            let yb = yf + 1.5;
+            let ey0_t = b0 * yt + c0;
+            let ey0_b = b0 * yb + c0;
+            let ey2_t = b2 * yt + c2;
+            let ey2_b = b2 * yb + c2;
+            let origin = x_origin | (u64::from(qy as u32) << 32);
+            for g in 0..groups {
+                let slot = g & QUAD_MASK;
+                let qx0 = x0 + (g as i32) * 8;
+                let xl = Lane4::from_f32s(
+                    qx0 as f32 + 0.5,
+                    (qx0 + 2) as f32 + 0.5,
+                    (qx0 + 4) as f32 + 0.5,
+                    (qx0 + 6) as f32 + 0.5,
+                );
+                let xr = Lane4::from_f32s(
+                    qx0 as f32 + 1.5,
+                    (qx0 + 2) as f32 + 1.5,
+                    (qx0 + 4) as f32 + 1.5,
+                    (qx0 + 6) as f32 + 1.5,
+                );
+                let inv_area = Lane4::splat_f32(inv_area_s);
+                let ea0 = Lane4::splat_f32(a0);
+                let xl0 = xl.mul(ea0);
+                let xr0 = xr.mul(ea0);
+                let ey0_t_l = Lane4::splat_f32(ey0_t);
+                let ey0_b_l = Lane4::splat_f32(ey0_b);
+                let bc2 = xl0
+                    .add(ey0_t_l)
+                    .mul(inv_area)
+                    .add(xr0.add(ey0_t_l).mul(inv_area))
+                    .add(xl0.add(ey0_b_l).mul(inv_area))
+                    .add(xr0.add(ey0_b_l).mul(inv_area))
+                    .mul(Lane4::splat_f32(0.25));
+                let ea2 = Lane4::splat_f32(a2);
+                let xl2 = xl.mul(ea2);
+                let xr2 = xr.mul(ea2);
+                let ey2_t_l = Lane4::splat_f32(ey2_t);
+                let ey2_b_l = Lane4::splat_f32(ey2_b);
+                let bc1 = xl2
+                    .add(ey2_t_l)
+                    .mul(inv_area)
+                    .add(xr2.add(ey2_t_l).mul(inv_area))
+                    .add(xl2.add(ey2_b_l).mul(inv_area))
+                    .add(xr2.add(ey2_b_l).mul(inv_area))
+                    .mul(Lane4::splat_f32(0.25));
+                let fast = if inv_inv_w_const > 0.0 {
+                    let inf = Lane4::splat_f32(f32::INFINITY);
+                    if bc1.add(bc2).abs().lt(inf).mask_all() {
+                        let s = Lane4::splat_f32(inv_inv_w_const);
+                        Some((bc1.mul(s), bc2.mul(s)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let (pw1, pw2) = match fast {
+                    Some(pair) => pair,
+                    None => {
+                        let raw_inv_w = Lane4::splat_f32(iw0)
+                            .add(bc1.mul(Lane4::splat_f32(iw1)))
+                            .add(bc2.mul(Lane4::splat_f32(iw2)));
+                        let inv_w = Lane4::select(
+                            raw_inv_w.le(Lane4::zero()),
+                            Lane4::splat_f32(f32::MIN_POSITIVE),
+                            raw_inv_w,
+                        );
+                        let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w);
+                        (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w))
+                    }
+                };
+                let pw_finite = flat_direct != 0
+                    && pw1
+                        .add(pw2)
+                        .abs()
+                        .lt(Lane4::splat_f32(f32::INFINITY))
+                        .mask_all();
+                {
+                    let Batch { fs_in, .. } = &mut *self.batch;
+                    for (i, (v, out)) in src.chunks_exact(3).zip(fs_in.iter_mut()).enumerate() {
+                        let [a, d1, d2] = v else { continue };
+                        out.0[slot] = if pw_finite && (flat_direct >> i) & 1 != 0 {
+                            Lane4::splat_f32(*a)
+                        } else {
+                            Lane4::splat_f32(*a)
+                                .add(Lane4::splat_f32(*d1).mul(pw1))
+                                .add(Lane4::splat_f32(*d2).mul(pw2))
+                        };
+                    }
+                }
+            }
+            {
+                let Batch {
+                    vrs_pos, vrs_mask, ..
+                } = &mut *self.batch;
                 for (q, pos) in vrs_pos.iter_mut().enumerate() {
                     *pos = origin + (2 * q as u64);
                 }
@@ -2497,5 +2938,472 @@ void main() {
         let (fast, _) = render_plane(&z_prog, &st, &z_verts, w, h);
         let (generic, _) = render_plane(&z_prog, &plane_generic_state(st), &z_verts, w, h);
         assert_pixels_identical(&fast, &generic);
+    }
+
+    const VS_PERSPECTIVE_V: &str = r#"
+#version 300 es
+precision highp float;
+in vec4 a_clip;
+in vec3 a_v;
+out vec3 v;
+void main() { v = a_v; gl_Position = a_clip; }
+"#;
+
+    const FS_PERSPECTIVE_V: &str = r#"
+#version 300 es
+precision highp float;
+in vec3 v;
+out vec4 fragColor;
+void main() {
+    fragColor = vec4(v.r * v.r, v.g * 0.7 + v.b * 0.3, v.b, 1.0);
+}
+"#;
+
+    const VS_FLAT_ID: &str = r#"
+#version 300 es
+precision highp float;
+precision highp int;
+in vec4 a_clip;
+in float a_id;
+flat out int vId;
+void main() { vId = int(a_id + 0.5); gl_Position = a_clip; }
+"#;
+
+    const FS_FLAT_ID: &str = r#"
+#version 300 es
+precision highp float;
+precision highp int;
+flat in int vId;
+out vec4 fragColor;
+void main() {
+    int id = vId;
+    fragColor = vec4(
+        float(id & 255) / 255.0,
+        float((id >> 8) & 255) / 255.0,
+        float((id >> 16) & 255) / 255.0,
+        1.0);
+}
+"#;
+
+    fn ndc_vertex(ndc_x: f32, ndc_y: f32, clip_w: f32, v: [f32; 4]) -> ClipVertex {
+        let mut varyings = [0.0; MAX_VARYING_SLOTS];
+        varyings[0..4].copy_from_slice(&v);
+        ClipVertex {
+            clip: [ndc_x * clip_w, ndc_y * clip_w, 0.0, clip_w],
+            point_size: 1.0,
+            varyings,
+        }
+    }
+
+    fn screen_vertex(w: u32, h: u32, px: f32, py: f32, clip_w: f32, v: [f32; 4]) -> ClipVertex {
+        let ndc_x = px / w as f32 * 2.0 - 1.0;
+        let ndc_y = 1.0 - py / h as f32 * 2.0;
+        ndc_vertex(ndc_x, ndc_y, clip_w, v)
+    }
+
+    #[derive(Clone, Copy)]
+    struct VrsOpts {
+        f32_target: bool,
+        depth_test: bool,
+        vrs: bool,
+        force_generic: bool,
+    }
+
+    fn render_persp_vrs(
+        prog: &CompiledProgram,
+        verts: &[ClipVertex],
+        w: u32,
+        h: u32,
+        state: DrawState,
+        opts: VrsOpts,
+    ) -> (RenderTarget, usize) {
+        let mut t = if opts.f32_target {
+            RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false).expect("target")
+        } else {
+            RenderTarget::new(w, h, opts.depth_test, false).expect("target")
+        };
+        let mut st = state;
+        if opts.depth_test {
+            st.depth = DepthState {
+                test_enabled: true,
+                write_mask: true,
+                func: CompareFunc::Lequal,
+                ..DepthState::default()
+            };
+            t.clear_depth(1.0, true, None);
+        }
+        let mut r = Rasterizer::new();
+        r.set_vrs_2x2(opts.vrs);
+        r.set_force_vm(true);
+        r.set_front_to_back_sort(false);
+        r.force_vrs_generic = opts.force_generic;
+        let mut vm = ShaderVm::new();
+        r.draw_primitives(
+            PrimitiveMode::Triangles,
+            verts,
+            prog,
+            &[],
+            &NullSampler,
+            &st,
+            &mut t,
+            &mut vm,
+        );
+        (t, r.vrs_quads_pushed)
+    }
+
+    fn vrs_draw_state(w: u32, h: u32) -> DrawState {
+        DrawState {
+            viewport: Rect {
+                x: 0,
+                y: 0,
+                w: w as i32,
+                h: h as i32,
+            },
+            ..DrawState::default()
+        }
+    }
+
+    fn assert_rgba8_bits_equal(a: &RenderTarget, b: &RenderTarget) {
+        assert_eq!(a.width, b.width);
+        assert_eq!(a.height, b.height);
+        assert_eq!(
+            a.primary_rgba8().expect("rgba8"),
+            b.primary_rgba8().expect("rgba8")
+        );
+    }
+
+    fn assert_rgba32f_bits_equal(a: &RenderTarget, b: &RenderTarget) {
+        let ColorPlane::Rgba32F(pa) = a.colors[0].as_ref().expect("plane a") else {
+            panic!("expected Rgba32F target");
+        };
+        let ColorPlane::Rgba32F(pb) = b.colors[0].as_ref().expect("plane b") else {
+            panic!("expected Rgba32F target");
+        };
+        assert_eq!(pa.len(), pb.len());
+        for (i, (x, y)) in pa.iter().zip(pb).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "lane {i}: {x} vs {y}");
+        }
+    }
+
+    /// A perspective triangle covering whole aligned tiles takes the covered barycentric VRS
+    /// strip; RGBA8 and Rgba32F output must stay bit-identical to the generic VRS walk.
+    #[test]
+    pub(super) fn perspective_covered_tile_vrs_matches_generic_vrs() {
+        let prog =
+            compile_and_link(VS_PERSPECTIVE_V, FS_PERSPECTIVE_V, GlApi::WebGl2, &[]).expect("link");
+        assert_eq!(prog.total_varying_slots, 3);
+        let (w, h) = (64u32, 64u32);
+        let st = vrs_draw_state(w, h);
+        let verts = [
+            ndc_vertex(-3.0, -3.0, 1.0, [0.15, 0.35, 0.75, 0.0]),
+            ndc_vertex(6.0, -3.0, 1.7, [0.85, 0.55, 0.25, 0.0]),
+            ndc_vertex(-3.0, 6.0, 1.4, [0.45, 0.95, 0.65, 0.0]),
+        ];
+        for f32_target in [false, true] {
+            let opts = VrsOpts {
+                f32_target,
+                depth_test: false,
+                vrs: true,
+                force_generic: false,
+            };
+            let (fast, pushed) = render_persp_vrs(&prog, &verts, w, h, st, opts);
+            let (reference, ref_pushed) = render_persp_vrs(
+                &prog,
+                &verts,
+                w,
+                h,
+                st,
+                VrsOpts {
+                    force_generic: true,
+                    ..opts
+                },
+            );
+            assert_eq!(pushed, (w * h / 4) as usize, "every quad must shade once");
+            assert_eq!(pushed, ref_pushed);
+            if f32_target {
+                assert_rgba32f_bits_equal(&fast, &reference);
+            } else {
+                assert_rgba8_bits_equal(&fast, &reference);
+            }
+        }
+    }
+
+    /// An affine covered tile whose varying depends on both axes declines the plane strip and
+    /// still matches the generic VRS walk bit for bit.
+    #[test]
+    pub(super) fn covered_affine_declined_tile_takes_barycentric_vrs_strip() {
+        let prog =
+            compile_and_link(VS_PERSPECTIVE_V, FS_PERSPECTIVE_V, GlApi::WebGl2, &[]).expect("link");
+        let (w, h) = (64u32, 64u32);
+        let st = vrs_draw_state(w, h);
+        let verts = [
+            ndc_vertex(-3.0, -3.0, 1.0, [0.1, 0.2, 0.3, 0.0]),
+            ndc_vertex(6.0, -3.0, 1.0, [0.9, 0.4, 0.7, 0.0]),
+            ndc_vertex(-3.0, 6.0, 1.0, [0.3, 0.8, 0.5, 0.0]),
+        ];
+        let opts = VrsOpts {
+            f32_target: false,
+            depth_test: false,
+            vrs: true,
+            force_generic: false,
+        };
+        let (fast, pushed) = render_persp_vrs(&prog, &verts, w, h, st, opts);
+        let (reference, ref_pushed) = render_persp_vrs(
+            &prog,
+            &verts,
+            w,
+            h,
+            st,
+            VrsOpts {
+                force_generic: true,
+                ..opts
+            },
+        );
+        assert_eq!(pushed, (w * h / 4) as usize);
+        assert_eq!(pushed, ref_pushed);
+        assert_rgba8_bits_equal(&fast, &reference);
+    }
+
+    /// A small perspective triangle with partial edge quads must match the depth-tested VRS
+    /// path bit for bit across both walkers.
+    #[test]
+    pub(super) fn small_perspective_triangle_vrs_matches_depth_tested_vrs() {
+        let prog =
+            compile_and_link(VS_PERSPECTIVE_V, FS_PERSPECTIVE_V, GlApi::WebGl2, &[]).expect("link");
+        let (w, h) = (64u32, 64u32);
+        let st = vrs_draw_state(w, h);
+        let verts = [
+            screen_vertex(w, h, 12.0, 10.0, 1.0, [0.2, 0.4, 0.6, 0.0]),
+            screen_vertex(w, h, 50.0, 18.0, 1.7, [0.8, 0.3, 0.5, 0.0]),
+            screen_vertex(w, h, 20.0, 46.0, 1.3, [0.4, 0.9, 0.2, 0.0]),
+        ];
+        let (untested, untested_pushed) = render_persp_vrs(
+            &prog,
+            &verts,
+            w,
+            h,
+            st,
+            VrsOpts {
+                f32_target: false,
+                depth_test: false,
+                vrs: true,
+                force_generic: false,
+            },
+        );
+        let (tested, tested_pushed) = render_persp_vrs(
+            &prog,
+            &verts,
+            w,
+            h,
+            st,
+            VrsOpts {
+                f32_target: false,
+                depth_test: true,
+                vrs: true,
+                force_generic: false,
+            },
+        );
+        assert!(untested_pushed > 0, "small triangle must queue VRS quads");
+        assert_eq!(untested_pushed, tested_pushed);
+        assert_rgba8_bits_equal(&untested, &tested);
+    }
+
+    fn flat_id_verts(w: u32, h: u32) -> Vec<ClipVertex> {
+        vec![
+            screen_vertex(w, h, 10.0, 8.0, 1.0, [7.0, 0.0, 0.0, 0.0]),
+            screen_vertex(w, h, 44.0, 12.0, 1.6, [7.0, 0.0, 0.0, 0.0]),
+            screen_vertex(w, h, 16.0, 40.0, 1.3, [7.0, 0.0, 0.0, 0.0]),
+            screen_vertex(w, h, 24.0, 16.0, 1.2, [300.0, 0.0, 0.0, 0.0]),
+            screen_vertex(w, h, 58.0, 22.0, 1.8, [300.0, 0.0, 0.0, 0.0]),
+            screen_vertex(w, h, 30.0, 50.0, 1.4, [300.0, 0.0, 0.0, 0.0]),
+            screen_vertex(w, h, 4.0, 30.0, 1.1, [70000.0, 0.0, 0.0, 0.0]),
+            screen_vertex(w, h, 40.0, 44.0, 1.5, [70000.0, 0.0, 0.0, 0.0]),
+            screen_vertex(w, h, 8.0, 58.0, 1.25, [70000.0, 0.0, 0.0, 0.0]),
+        ]
+    }
+
+    /// Flat varying IDs like `picking-id-int`: the flat-only fast path skips barycentric
+    /// weights yet matches the generic VRS walk bit for bit across partial edge quads and
+    /// multiple overlapping triangles in one tile.
+    #[test]
+    pub(super) fn flat_perspective_varying_vrs_matches_generic_vrs() {
+        let prog = compile_and_link(VS_FLAT_ID, FS_FLAT_ID, GlApi::WebGl2, &[]).expect("link");
+        assert_eq!(prog.total_varying_slots, 1);
+        assert_eq!(prog.flat_varying_mask & 1, 1);
+        let (w, h) = (64u32, 64u32);
+        let st = vrs_draw_state(w, h);
+        let verts = flat_id_verts(w, h);
+        let opts = VrsOpts {
+            f32_target: false,
+            depth_test: false,
+            vrs: true,
+            force_generic: false,
+        };
+        let (fast, pushed) = render_persp_vrs(&prog, &verts, w, h, st, opts);
+        let (reference, ref_pushed) = render_persp_vrs(
+            &prog,
+            &verts,
+            w,
+            h,
+            st,
+            VrsOpts {
+                force_generic: true,
+                ..opts
+            },
+        );
+        assert!(pushed > 0, "flat VRS draw must queue quad centres");
+        assert_eq!(pushed, ref_pushed);
+        assert_rgba8_bits_equal(&fast, &reference);
+        let pixels = fast.primary_rgba8().expect("rgba8");
+        assert!(pixels.chunks_exact(4).any(|p| p == [7, 0, 0, 255]));
+        assert!(pixels.chunks_exact(4).any(|p| p == [44, 1, 0, 255]));
+    }
+
+    /// Depth-tested flat VRS draws exercise the staged flat-slot finish and must stay
+    /// bit-identical to the per-pixel path because every covered pixel gets the same value.
+    #[test]
+    pub(super) fn depth_tested_flat_vrs_matches_per_pixel() {
+        let prog = compile_and_link(VS_FLAT_ID, FS_FLAT_ID, GlApi::WebGl2, &[]).expect("link");
+        let (w, h) = (64u32, 64u32);
+        let st = vrs_draw_state(w, h);
+        let verts = flat_id_verts(w, h);
+        let (vrs, pushed) = render_persp_vrs(
+            &prog,
+            &verts,
+            w,
+            h,
+            st,
+            VrsOpts {
+                f32_target: false,
+                depth_test: true,
+                vrs: true,
+                force_generic: false,
+            },
+        );
+        let (exact, exact_pushed) = render_persp_vrs(
+            &prog,
+            &verts,
+            w,
+            h,
+            st,
+            VrsOpts {
+                f32_target: false,
+                depth_test: true,
+                vrs: false,
+                force_generic: false,
+            },
+        );
+        assert!(pushed > 0, "depth-tested flat VRS must queue quad centres");
+        assert_eq!(exact_pushed, 0);
+        assert_rgba8_bits_equal(&vrs, &exact);
+    }
+
+    /// Negative control: an odd tile origin disqualifies the aligned covered strip even when
+    /// the triangle covers the tile, while an aligned tile still qualifies.
+    #[test]
+    pub(super) fn odd_tile_origin_disqualifies_covered_vrs_strip() {
+        let tri = PreparedTri {
+            pos: [[-10.0, -10.0], [100.0, -10.0], [-10.0, 100.0]],
+            z: [0.0; 3],
+            inv_w: [1.0, 1.5, 1.25],
+            inv_area: 1.0,
+            depth_bias: 0.0,
+            min: [-10, -10],
+            max: [100, 100],
+            front_facing: true,
+            inv_inv_w: 0.0,
+            vary_base: 0,
+        };
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 64,
+        };
+        let aligned = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 32,
+        };
+        assert!(untested_vrs_full_row(&tri, aligned, clip, 64, 64));
+        let odd_x = Rect {
+            x: 1,
+            y: 0,
+            w: 32,
+            h: 32,
+        };
+        let odd_y = Rect {
+            x: 0,
+            y: 1,
+            w: 32,
+            h: 32,
+        };
+        assert!(tri_covers_tile(&tri, odd_x, clip, 64, 64));
+        assert!(!untested_vrs_full_row(&tri, odd_x, clip, 64, 64));
+        assert!(!untested_vrs_full_row(&tri, odd_y, clip, 64, 64));
+        let partial_clip = Rect {
+            x: 0,
+            y: 0,
+            w: 31,
+            h: 32,
+        };
+        assert!(!untested_vrs_full_row(&tri, aligned, partial_clip, 64, 64));
+    }
+
+    /// Negative control: reading `gl_FragCoord.z` disables VRS entirely, so the covered
+    /// strip cannot run and the VRS toggle stays bit-identical to the per-pixel draw.
+    #[test]
+    pub(super) fn frag_coord_z_never_enters_covered_vrs_strip() {
+        const FS_FRAG_Z: &str = r#"
+#version 300 es
+precision highp float;
+in vec3 v;
+out vec4 fragColor;
+void main() {
+    fragColor = vec4(v.r, v.g, gl_FragCoord.z * 0.5, 1.0);
+}
+"#;
+        let prog = compile_and_link(VS_PERSPECTIVE_V, FS_FRAG_Z, GlApi::WebGl2, &[]).expect("link");
+        assert_ne!(
+            prog.fs.reflection.builtin_mask & (1 << builtin_id::FRAG_COORD_Z),
+            0
+        );
+        let (w, h) = (64u32, 64u32);
+        let st = vrs_draw_state(w, h);
+        let verts = [
+            ndc_vertex(-3.0, -3.0, 1.0, [0.15, 0.35, 0.75, 0.0]),
+            ndc_vertex(6.0, -3.0, 1.7, [0.85, 0.55, 0.25, 0.0]),
+            ndc_vertex(-3.0, 6.0, 1.4, [0.45, 0.95, 0.65, 0.0]),
+        ];
+        let (vrs, pushed) = render_persp_vrs(
+            &prog,
+            &verts,
+            w,
+            h,
+            st,
+            VrsOpts {
+                f32_target: false,
+                depth_test: false,
+                vrs: true,
+                force_generic: false,
+            },
+        );
+        let (exact, exact_pushed) = render_persp_vrs(
+            &prog,
+            &verts,
+            w,
+            h,
+            st,
+            VrsOpts {
+                f32_target: false,
+                depth_test: false,
+                vrs: false,
+                force_generic: false,
+            },
+        );
+        assert_eq!(pushed, 0, "gl_FragCoord.z must keep VRS off");
+        assert_eq!(exact_pushed, 0);
+        assert_rgba8_bits_equal(&vrs, &exact);
     }
 }
