@@ -523,7 +523,24 @@ void main() {
     fn assert_same(a: &RenderTarget, b: &RenderTarget, what: &str) {
         assert_eq!(a.width, b.width, "{what}");
         assert_eq!(a.height, b.height, "{what}");
-        assert_eq!(a.primary_rgba8(), b.primary_rgba8(), "{what}");
+        let pa = a.primary_rgba8().expect("rgba8 a");
+        let pb = b.primary_rgba8().expect("rgba8 b");
+        if pa != pb {
+            let mut diffs = 0usize;
+            let mut max_abs = 0u8;
+            let mut first = None;
+            for (i, (&x, &y)) in pa.iter().zip(pb.iter()).enumerate() {
+                if x != y {
+                    diffs += 1;
+                    max_abs = max_abs.max(x.abs_diff(y));
+                    if first.is_none() {
+                        let px = i / 4;
+                        first = Some((px % a.width as usize, px / a.width as usize, i % 4, x, y));
+                    }
+                }
+            }
+            panic!("{what}: {diffs} channel diffs, max_abs={max_abs}, first={first:?}");
+        }
     }
 
     /// Two triangles covering the screen rect `[x0, x1] x [y0, y1]` in clip space.
@@ -1093,22 +1110,52 @@ void main() {
         let (w, h) = (64u32, 64u32);
         let st = premult_blend_state(state(w, h));
         let verts = sprite_quad(w, h, [18.5, 11.25, 44.75, 33.5], [0.9, 0.55, 0.3, 0.65]);
-        let (fast, raster) = render_textured(&verts, &prog, &st, &bound, w, h, true);
+        let (fast_exact, raster_exact) = render_textured(&verts, &prog, &st, &bound, w, h, false);
         assert_eq!(
-            raster.tris.len(),
+            raster_exact.tris.len(),
             1,
-            "fwidth + gl_FragCoord sprite must collapse to one rect"
+            "exact sprite must collapse to one rect"
         );
-        assert!(raster.tris[0].is_rect());
+        assert!(raster_exact.tris[0].is_rect());
         assert!(
-            raster.direct_affine_quads > 0,
-            "collapsed sprite must take the direct affine strip path"
+            raster_exact.direct_affine_quads > 0,
+            "exact collapsed sprite must take the direct affine strip path"
         );
         let (reference, ref_raster) =
-            render_textured(&verts, &prog, &generic_state(st), &bound, w, h, true);
+            render_textured(&verts, &prog, &generic_state(st), &bound, w, h, false);
         assert_eq!(ref_raster.tris.len(), 2, "reference stays two triangles");
-        assert_same(&fast, &reference, "sprite-batch rect vs two triangles");
-        assert!(fast.primary_rgba8().expect("rgba8").iter().any(|&b| b != 0));
+        assert_same(
+            &fast_exact,
+            &reference,
+            "sprite-batch rect vs two triangles (exact)",
+        );
+
+        // Under balanced VRS mode, gl_FragCoord disables coarse VRS so the sprite still
+        // collapses to one rect; the u16x8 cached blend stays within +/-1 LSB of float.
+        let (fast_vrs, raster_vrs) = render_textured(&verts, &prog, &st, &bound, w, h, true);
+        assert_eq!(
+            raster_vrs.tris.len(),
+            1,
+            "fwidth + gl_FragCoord sprite must collapse to one rect under VRS"
+        );
+        assert!(raster_vrs.tris[0].is_rect());
+        assert!(
+            raster_vrs.direct_affine_quads > 0,
+            "collapsed sprite must take the direct affine strip path"
+        );
+        let pa = fast_vrs.primary_rgba8().expect("rgba8 fast_vrs");
+        let pb = reference.primary_rgba8().expect("rgba8 ref");
+        let max_abs = pa
+            .iter()
+            .zip(pb.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_abs <= 1,
+            "balanced sprite rect must stay within +/-1 LSB of float reference, got {max_abs}"
+        );
+        assert!(pa.iter().any(|&b| b != 0));
     }
 
     #[test]
