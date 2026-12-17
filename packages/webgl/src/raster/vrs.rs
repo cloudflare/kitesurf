@@ -301,9 +301,11 @@ fn vrs_depth_quad(
     let (zl, non_finite) = sanitize_depth_lane_masked(z);
     let zs = zl.to_f32s();
     let (z0, z1, z2, z3) = (zs[0], zs[1], zs[2], zs[3]);
-    if m == 0xF && at0 != TILE_MASK && at2 != TILE_MASK {
-        cache.depth[at0..at0 + 2].copy_from_slice(&[z0, z1]);
-        cache.depth[at2..at2 + 2].copy_from_slice(&[z2, z3]);
+    if m == 0xF {
+        cache.depth[at0] = z0;
+        cache.depth[at1] = z1;
+        cache.depth[at2] = z2;
+        cache.depth[at3] = z3;
     } else {
         if m & 1 != 0 {
             cache.depth[at0] = z0;
@@ -716,34 +718,6 @@ type VrsOpaqueFlushFn = for<'a, 'b, 'c, 'd> fn(
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[allow(clippy::too_many_arguments)]
-fn vrs_opaque_flush_general_entry(
-    cache: &mut TileCache,
-    batch: &Batch,
-    tile_x: i32,
-    tile_y: i32,
-    n: usize,
-    write_depth: bool,
-    track: bool,
-    alpha_or: u32,
-    hiz_written: &mut [u64; 16],
-    hiz_written_z: &mut [f32; 16],
-) -> Option<bool> {
-    Some(flush_vrs_opaque_general(
-        cache,
-        batch,
-        tile_x,
-        tile_y,
-        n,
-        write_depth,
-        track,
-        alpha_or,
-        hiz_written,
-        hiz_written_z,
-    ))
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[allow(clippy::too_many_arguments)]
 fn vrs_opaque_flush_fine_entry(
     cache: &mut TileCache,
     batch: &Batch,
@@ -798,10 +772,10 @@ fn vrs_opaque_flush_coarse_entry(
     )
 }
 
-/// `0` general, `1` fine row, `2` coarse super-quad row.
+/// `1` fine row, `2` coarse super-quad row; slot `0` mirrors fine so the table keeps its index.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 const VRS_OPAQUE_FLUSH: [VrsOpaqueFlushFn; 3] = [
-    vrs_opaque_flush_general_entry,
+    vrs_opaque_flush_fine_entry,
     vrs_opaque_flush_fine_entry,
     vrs_opaque_flush_coarse_entry,
 ];
@@ -939,7 +913,7 @@ pub(super) fn flush_vrs_opaque(
                 return tainted;
             }
         }
-        if let Some(tainted) = VRS_OPAQUE_FLUSH[0](
+        return flush_vrs_opaque_general(
             cache,
             batch,
             tile_x,
@@ -950,10 +924,7 @@ pub(super) fn flush_vrs_opaque(
             alpha_or,
             hiz_written,
             hiz_written_z,
-        ) {
-            return tainted;
-        }
-        return false;
+        );
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     flush_vrs_opaque_general(
@@ -970,28 +941,40 @@ pub(super) fn flush_vrs_opaque(
     )
 }
 
+/// Runtime-indexed general opaque VRS loop: color-only, depth, or depth with Hi-Z.
+type VrsOpaqueGeneralFn = for<'a, 'b, 'c, 'd> fn(
+    &'a mut TileCache,
+    &'b Batch,
+    i32,
+    i32,
+    usize,
+    u32,
+    &'c mut [u64; 16],
+    &'d mut [f32; 16],
+) -> bool;
+
 /// General opaque VRS commit for partial, non-contiguous, or boundary batches.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn flush_vrs_opaque_general(
+fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
     cache: &mut TileCache,
     batch: &Batch,
     tile_x: i32,
     tile_y: i32,
     n: usize,
-    write_depth: bool,
-    track: bool,
     alpha_or: u32,
     hiz_written: &mut [u64; 16],
     hiz_written_z: &mut [f32; 16],
 ) -> bool {
+    let n = n.min(VRS_QUADS);
+    let TileCache { color, depth, .. } = cache;
     let mut tainted = false;
     let mut lo = 0u64;
     let mut hi = 0u64;
     for q in 0..n {
-        let slot = (q >> 2) & QUAD_MASK;
         let lane = q & 3;
         if lane == 0 {
+            let slot = (q >> 2) & QUAD_MASK;
             let [w0, w1, w2, w3] = pack_rgba8_quad_or_words(
                 batch.outs[0][0].0[slot],
                 batch.outs[0][1].0[slot],
@@ -1006,57 +989,132 @@ fn flush_vrs_opaque_general(
         if m == 0 {
             continue;
         }
+        let pick = 0u64.wrapping_sub(u64::from((lane >> 1) as u32));
+        let pair = lo ^ ((lo ^ hi) & pick);
+        let word = (pair >> ((lane & 1) << 5)) as u32;
+        let px = word.to_le_bytes();
         let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
         let at0 = ((py0 - tile_y) as usize * TILE_STRIDE + (px0 - tile_x) as usize) & TILE_MASK;
         let at1 = (at0 + 1) & TILE_MASK;
         let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
         let at3 = (at2 + 1) & TILE_MASK;
-        if write_depth {
-            tainted |= vrs_depth_quad(
-                cache,
-                batch.vrs_depth[q],
-                m,
-                at0,
-                at1,
-                at2,
-                at3,
+        let (zl, non_finite) = if WRITE_DEPTH {
+            if TRACK {
+                sanitize_depth_lane_masked(batch.vrs_depth[q])
+            } else {
+                (sanitize_depth_lane(batch.vrs_depth[q]), 0)
+            }
+        } else {
+            (Lane4::zero(), 0u32)
+        };
+        if m == 0xF && at0 != TILE_MASK && at2 != TILE_MASK {
+            let dup = u64::from(word) | (u64::from(word) << 32);
+            let bytes = dup.to_le_bytes();
+            let flat = color.as_flattened_mut();
+            let b0 = at0 * 4;
+            flat[b0..b0 + 8].copy_from_slice(&bytes);
+            let b2 = at2 * 4;
+            flat[b2..b2 + 8].copy_from_slice(&bytes);
+            if WRITE_DEPTH {
+                let zs = zl.to_f32s();
+                depth[at0] = zs[0];
+                depth[at1] = zs[1];
+                depth[at2] = zs[2];
+                depth[at3] = zs[3];
+            }
+        } else if m == 0xF {
+            color[at0] = px;
+            color[at1] = px;
+            color[at2] = px;
+            color[at3] = px;
+            if WRITE_DEPTH {
+                let zs = zl.to_f32s();
+                depth[at0] = zs[0];
+                depth[at1] = zs[1];
+                depth[at2] = zs[2];
+                depth[at3] = zs[3];
+            }
+        } else if WRITE_DEPTH {
+            let zs = zl.to_f32s();
+            let mut bits = m;
+            while bits != 0 {
+                let li = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let at = (at0 + ((li & 1) | ((li & 2) << 4))) & TILE_MASK;
+                depth[at] = match li {
+                    0 => zs[0],
+                    1 => zs[1],
+                    2 => zs[2],
+                    _ => zs[3],
+                };
+                color[at] = px;
+            }
+        } else {
+            let mut bits = m;
+            while bits != 0 {
+                let li = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let at = (at0 + ((li & 1) | ((li & 2) << 4))) & TILE_MASK;
+                color[at] = px;
+            }
+        }
+        if WRITE_DEPTH && TRACK {
+            let zs = zl.to_f32s();
+            tainted |= note_block_quad(
+                hiz_written,
+                hiz_written_z,
                 px0,
                 py0,
                 tile_x,
                 tile_y,
-                track,
-                hiz_written,
-                hiz_written_z,
+                zs[0],
+                zs[1],
+                zs[2],
+                zs[3],
+                non_finite,
+                m,
             );
-        }
-        let pick = 0u64.wrapping_sub(u64::from((lane >> 1) as u32));
-        let pair = lo ^ ((lo ^ hi) & pick);
-        let word = (pair >> ((lane & 1) << 5)) as u32;
-        if m == 0xF && at0 != TILE_MASK && at2 != TILE_MASK {
-            let dup = u64::from(word) | (u64::from(word) << 32);
-            let bytes = dup.to_le_bytes();
-            let color = cache.color.as_flattened_mut();
-            let b0 = at0 * 4;
-            color[b0..b0 + 8].copy_from_slice(&bytes);
-            let b2 = at2 * 4;
-            color[b2..b2 + 8].copy_from_slice(&bytes);
-        } else {
-            let px = word.to_le_bytes();
-            if m & 1 != 0 {
-                cache.color[at0] = px;
-            }
-            if m & 2 != 0 {
-                cache.color[at1] = px;
-            }
-            if m & 4 != 0 {
-                cache.color[at2] = px;
-            }
-            if m & 8 != 0 {
-                cache.color[at3] = px;
-            }
         }
     }
     tainted
+}
+
+/// `0` color-only, `1` depth, `2` depth with Hi-Z tracking.
+const VRS_OPAQUE_GENERAL: [VrsOpaqueGeneralFn; 3] = [
+    flush_vrs_opaque_general_impl::<false, false>,
+    flush_vrs_opaque_general_impl::<true, false>,
+    flush_vrs_opaque_general_impl::<true, true>,
+];
+
+/// General opaque VRS commit for partial, non-contiguous, or boundary batches.
+#[allow(clippy::too_many_arguments)]
+fn flush_vrs_opaque_general(
+    cache: &mut TileCache,
+    batch: &Batch,
+    tile_x: i32,
+    tile_y: i32,
+    n: usize,
+    write_depth: bool,
+    track: bool,
+    alpha_or: u32,
+    hiz_written: &mut [u64; 16],
+    hiz_written_z: &mut [f32; 16],
+) -> bool {
+    let code = match (write_depth, track) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+    };
+    VRS_OPAQUE_GENERAL[code](
+        cache,
+        batch,
+        tile_x,
+        tile_y,
+        n,
+        alpha_or,
+        hiz_written,
+        hiz_written_z,
+    )
 }
 
 /// Fast-blend VRS commit specialized on one fixed-point family.
@@ -1507,4 +1565,556 @@ pub(super) fn blend_fast_vrs_quad(
         }
     }
     blend_fast_vrs_quad_float(cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, qm);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader::compile_and_link;
+    use crate::shader::ir::{GlApi, NullSampler};
+    use crate::shader::vm::ShaderVm;
+    use crate::target::DepthState;
+
+    fn test_batch() -> Box<Batch> {
+        let mut batch = Box::new(Batch::default());
+        batch.reset(0);
+        batch
+    }
+
+    fn init_cache() -> Box<TileCache> {
+        let mut cache = Box::new(TileCache::default());
+        for (i, px) in cache.color.iter_mut().enumerate() {
+            *px = [
+                (i & 0x7F) as u8,
+                ((i * 3) & 0x7F) as u8,
+                ((i * 5) & 0x7F) as u8,
+                0x80,
+            ];
+        }
+        for (i, z) in cache.depth.iter_mut().enumerate() {
+            *z = 0.125 + (i & 63) as f32 / 256.0;
+        }
+        cache
+    }
+
+    fn set_quad_color(batch: &mut Batch, q: usize, rgba: [f32; 4]) {
+        let slot = (q >> 2) & QUAD_MASK;
+        let lane = q & 3;
+        for (c, &channel) in rgba.iter().enumerate() {
+            let mut vals = batch.outs[0][c].0[slot].to_f32s();
+            vals[lane] = channel;
+            batch.outs[0][c].0[slot] = Lane4::from_f32s(vals[0], vals[1], vals[2], vals[3]);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_quad(
+        batch: &mut Batch,
+        q: usize,
+        px: i32,
+        py: i32,
+        cov: u8,
+        early: u8,
+        z: [f32; 4],
+        rgba: [f32; 4],
+    ) {
+        batch.vrs_pos[q] = pack_vrs_origin(px, py);
+        batch.vrs_mask[q] = u16::from(cov) | (u16::from(early) << 8);
+        batch.vrs_depth[q] = Lane4::from_f32s(z[0], z[1], z[2], z[3]);
+        set_quad_color(batch, q, rgba);
+    }
+
+    fn scalar_word(batch: &Batch, slot: usize, lane: usize, alpha_or: u32) -> u32 {
+        let r = pack_u8(lane_of(batch.outs[0][0].0[slot], lane));
+        let g = pack_u8(lane_of(batch.outs[0][1].0[slot], lane));
+        let b = pack_u8(lane_of(batch.outs[0][2].0[slot], lane));
+        let a = pack_u8(lane_of(batch.outs[0][3].0[slot], lane));
+        u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16) | (u32::from(a) << 24) | alpha_or
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reference_flush(
+        cache: &mut TileCache,
+        batch: &Batch,
+        tile_x: i32,
+        tile_y: i32,
+        n: usize,
+        write_depth: bool,
+        track: bool,
+        alpha_or: u32,
+        hiz_written: &mut [u64; 16],
+        hiz_written_z: &mut [f32; 16],
+    ) -> bool {
+        let n = n.min(VRS_QUADS);
+        let mut tainted = false;
+        for q in 0..n {
+            let slot = (q >> 2) & QUAD_MASK;
+            let lane = q & 3;
+            let m = vrs_mask_ok(batch.vrs_mask[q]);
+            if m == 0 {
+                continue;
+            }
+            let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
+            let at0 = ((py0 - tile_y) as usize * TILE_STRIDE + (px0 - tile_x) as usize) & TILE_MASK;
+            let ats = [
+                at0,
+                (at0 + 1) & TILE_MASK,
+                (at0 + TILE_STRIDE) & TILE_MASK,
+                (at0 + TILE_STRIDE + 1) & TILE_MASK,
+            ];
+            let raw = batch.vrs_depth[q].to_f32s();
+            let mut zs = [0.0f32; 4];
+            let mut non_finite = 0u32;
+            for (i, &v) in raw.iter().enumerate() {
+                if v.abs() < f32::INFINITY {
+                    zs[i] = v.clamp(0.0, 1.0);
+                } else {
+                    zs[i] = 1.0;
+                    non_finite |= 1 << i;
+                }
+            }
+            let px = scalar_word(batch, slot, lane, alpha_or).to_le_bytes();
+            if write_depth {
+                for (i, &at) in ats.iter().enumerate() {
+                    if m & (1 << i) != 0 {
+                        cache.depth[at] = zs[i];
+                    }
+                }
+            }
+            for (i, &at) in ats.iter().enumerate() {
+                if m & (1 << i) != 0 {
+                    cache.color[at] = px;
+                }
+            }
+            if write_depth && track {
+                tainted |= note_block_quad(
+                    hiz_written,
+                    hiz_written_z,
+                    px0,
+                    py0,
+                    tile_x,
+                    tile_y,
+                    zs[0],
+                    zs[1],
+                    zs[2],
+                    zs[3],
+                    non_finite,
+                    m,
+                );
+            }
+        }
+        tainted
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assert_same_state(
+        got: &TileCache,
+        want: &TileCache,
+        got_hiz: &[u64; 16],
+        want_hiz: &[u64; 16],
+        got_z: &[f32; 16],
+        want_z: &[f32; 16],
+        got_tainted: bool,
+        want_tainted: bool,
+        label: &str,
+    ) {
+        assert_eq!(got.color, want.color, "{label}: color");
+        assert_eq!(got.depth, want.depth, "{label}: depth");
+        assert_eq!(got_hiz, want_hiz, "{label}: hiz bits");
+        for i in 0..16 {
+            assert_eq!(
+                got_z[i].to_bits(),
+                want_z[i].to_bits(),
+                "{label}: hiz z[{i}]"
+            );
+        }
+        assert_eq!(got_tainted, want_tainted, "{label}: tainted");
+    }
+
+    #[test]
+    fn general_opaque_matches_reference_for_all_masks_and_alpha() {
+        let mut batch = test_batch();
+        let positions = [(4, 4), (10, 20), (31, 31), (31, 30), (5, 4), (0, 0)];
+        let n = positions.len();
+        batch.vrs_quads = n;
+        for mask in 1..=0xFu8 {
+            for (q, &(px, py)) in positions.iter().enumerate() {
+                let (cov, early) = if q & 1 == 0 { (0xF, mask) } else { (mask, 0xF) };
+                let base = 0.125 + q as f32 * 0.125;
+                let z = [base, base + 0.03125, 0.5, 0.75];
+                let rgba = [base, 0.25, 0.5, 0.0];
+                set_quad(&mut batch, q, px, py, cov, early, z, rgba);
+            }
+            for alpha_or in [0u32, 0xFF00_0000] {
+                for (write_depth, track) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let mut got = init_cache();
+                    let mut want = init_cache();
+                    let mut got_hw = [0x0101_0101_0101_0101u64; 16];
+                    let mut want_hw = got_hw;
+                    let mut got_hz = core::array::from_fn(|i| 0.05 + i as f32 * 0.01);
+                    let mut want_hz = got_hz;
+                    let got_tainted = flush_vrs_opaque_general(
+                        &mut got,
+                        &batch,
+                        0,
+                        0,
+                        n,
+                        write_depth,
+                        track,
+                        alpha_or,
+                        &mut got_hw,
+                        &mut got_hz,
+                    );
+                    let want_tainted = reference_flush(
+                        &mut want,
+                        &batch,
+                        0,
+                        0,
+                        n,
+                        write_depth,
+                        track,
+                        alpha_or,
+                        &mut want_hw,
+                        &mut want_hz,
+                    );
+                    let label = format!(
+                        "mask={mask:#x} alpha={alpha_or:#x} depth={write_depth} track={track}"
+                    );
+                    assert_same_state(
+                        &got,
+                        &want,
+                        &got_hw,
+                        &want_hw,
+                        &got_hz,
+                        &want_hz,
+                        got_tainted,
+                        want_tainted,
+                        &label,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn general_opaque_matches_reference_for_small_batches() {
+        let mut batch = test_batch();
+        for n in [1usize, 2, 3, 4, 5, 7, 8, 12, 16] {
+            for q in 0..n {
+                let px = 3 + (q as i32 % 5) * 4;
+                let py = 5 + (q as i32 / 5) * 4;
+                let mask = [0x1u8, 0x3, 0x7, 0xE, 0xF, 0x5, 0xA, 0xC][q & 7];
+                let z = [0.25, 0.5, 0.75, 1.0];
+                set_quad(&mut batch, q, px, py, 0xF, mask, z, [0.25, 0.5, 0.75, 0.0]);
+            }
+            batch.vrs_quads = n;
+            for (write_depth, track) in [(false, false), (true, false), (true, true)] {
+                let mut got = init_cache();
+                let mut want = init_cache();
+                let mut got_hw = [0u64; 16];
+                let mut want_hw = [0u64; 16];
+                let mut got_hz = [0.0f32; 16];
+                let mut want_hz = [0.0f32; 16];
+                let got_tainted = flush_vrs_opaque(
+                    &mut got,
+                    &batch,
+                    0,
+                    0,
+                    n,
+                    write_depth,
+                    track,
+                    0,
+                    &mut got_hw,
+                    &mut got_hz,
+                );
+                let want_tainted = reference_flush(
+                    &mut want,
+                    &batch,
+                    0,
+                    0,
+                    n,
+                    write_depth,
+                    track,
+                    0,
+                    &mut want_hw,
+                    &mut want_hz,
+                );
+                let label = format!("n={n} depth={write_depth} track={track}");
+                assert_same_state(
+                    &got,
+                    &want,
+                    &got_hw,
+                    &want_hw,
+                    &got_hz,
+                    &want_hz,
+                    got_tainted,
+                    want_tainted,
+                    &label,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn general_opaque_handles_nonfinite_depth_and_tile_offsets() {
+        let mut batch = test_batch();
+        let tile_x = 3;
+        let tile_y = 5;
+        let n = 6usize;
+        let quads = [
+            (tile_x, tile_y, 0xF, 0xF, [0.25; 4]),
+            (tile_x + 31, tile_y + 31, 0xF, 0xF, [0.5; 4]),
+            (
+                tile_x + 8,
+                tile_y + 8,
+                0xF,
+                0xF,
+                [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25],
+            ),
+            (tile_x + 9, tile_y + 8, 0x5, 0xF, [0.75, 0.75, 0.75, 0.75]),
+            (tile_x + 8, tile_y + 9, 0xA, 0xF, [-1.0, 2.0, 0.0, 0.5]),
+            (tile_x + 16, tile_y + 16, 0xF, 0x7, [0.125; 4]),
+        ];
+        for (q, &(px, py, cov, early, z)) in quads.iter().enumerate() {
+            set_quad(&mut batch, q, px, py, cov, early, z, [0.5, 0.25, 0.75, 0.0]);
+        }
+        batch.vrs_quads = n;
+        let mut got = init_cache();
+        let mut want = init_cache();
+        let mut got_hw = [0x5555_5555_5555_5555u64; 16];
+        let mut want_hw = got_hw;
+        let mut got_hz = core::array::from_fn(|i| 0.5 + i as f32 * 0.01);
+        let mut want_hz = got_hz;
+        let got_tainted = flush_vrs_opaque_general(
+            &mut got,
+            &batch,
+            tile_x,
+            tile_y,
+            n,
+            true,
+            true,
+            0xFF00_0000,
+            &mut got_hw,
+            &mut got_hz,
+        );
+        let want_tainted = reference_flush(
+            &mut want,
+            &batch,
+            tile_x,
+            tile_y,
+            n,
+            true,
+            true,
+            0xFF00_0000,
+            &mut want_hw,
+            &mut want_hz,
+        );
+        assert!(
+            got_tainted && want_tainted,
+            "non-finite depth must taint Hi-Z"
+        );
+        assert_same_state(
+            &got,
+            &want,
+            &got_hw,
+            &want_hw,
+            &got_hz,
+            &want_hz,
+            got_tainted,
+            want_tainted,
+            "offsets",
+        );
+    }
+
+    #[test]
+    fn general_opaque_overlapping_quads_commit_in_order() {
+        let mut batch = test_batch();
+        let n = 8usize;
+        let quads = [
+            (4, 4, 0xF, [0.25; 4], [1.0, 0.0, 0.0, 0.0]),
+            (4, 4, 0x5, [0.5; 4], [0.0, 1.0, 0.0, 0.0]),
+            (4, 4, 0xA, [0.75; 4], [0.0, 0.0, 1.0, 0.0]),
+            (5, 4, 0x1, [1.0; 4], [1.0, 1.0, 0.0, 0.0]),
+            (10, 10, 0xF, [0.5; 4], [0.0, 0.0, 0.0, 0.0]),
+            (20, 20, 0x2, [0.25; 4], [0.25, 0.25, 0.25, 0.25]),
+            (21, 20, 0x8, [0.75; 4], [0.75, 0.75, 0.75, 0.75]),
+            (12, 12, 0x6, [0.5; 4], [0.5, 0.5, 0.5, 0.5]),
+        ];
+        for (q, &(px, py, mask, z, rgba)) in quads.iter().enumerate() {
+            set_quad(&mut batch, q, px, py, mask, mask, z, rgba);
+        }
+        batch.vrs_quads = n;
+        for alpha_or in [0u32, 0xFF00_0000] {
+            let mut cache = init_cache();
+            let mut hw = [0u64; 16];
+            let mut hz = [0.0f32; 16];
+            let tainted = flush_vrs_opaque_general(
+                &mut cache, &batch, 0, 0, n, true, true, alpha_or, &mut hw, &mut hz,
+            );
+            assert!(!tainted, "finite overlapping quads must not taint Hi-Z");
+            let alpha = if alpha_or == 0 { 0 } else { 255 };
+            let px = |x: usize, y: usize| cache.color[(y * TILE_STRIDE + x) & TILE_MASK];
+            assert_eq!(px(4, 4), [0, 255, 0, alpha]);
+            assert_eq!(px(5, 4), [255, 255, 0, alpha]);
+            assert_eq!(px(4, 5), [0, 255, 0, alpha]);
+            assert_eq!(px(5, 5), [0, 0, 255, alpha]);
+            assert_eq!(px(10, 10), [0, 0, 0, alpha]);
+            assert_eq!(cache.depth[(4 * TILE_STRIDE + 4) & TILE_MASK], 0.5);
+            assert_eq!(cache.depth[(4 * TILE_STRIDE + 5) & TILE_MASK], 1.0);
+            assert_eq!(cache.depth[(5 * TILE_STRIDE + 4) & TILE_MASK], 0.5);
+            assert_eq!(cache.depth[(5 * TILE_STRIDE + 5) & TILE_MASK], 0.75);
+        }
+    }
+
+    #[test]
+    fn general_opaque_early_mask_leaves_occluded_lanes_untouched() {
+        let mut batch = test_batch();
+        let (x, y) = (6, 8);
+        set_quad(
+            &mut batch,
+            0,
+            x,
+            y,
+            0xF,
+            0x5,
+            [0.25, 0.5, 0.75, 1.0],
+            [0.25, 0.5, 0.75, 0.0],
+        );
+        batch.vrs_quads = 1;
+        let mut cache = init_cache();
+        let before = cache.color;
+        let depth_before = cache.depth;
+        let mut hw = [0u64; 16];
+        let mut hz = [0.0f32; 16];
+        flush_vrs_opaque_general(
+            &mut cache,
+            &batch,
+            0,
+            0,
+            1,
+            true,
+            true,
+            0xFF00_0000,
+            &mut hw,
+            &mut hz,
+        );
+        let idx =
+            |dx: usize, dy: usize| ((y as usize + dy) * TILE_STRIDE + x as usize + dx) & TILE_MASK;
+        assert_eq!(cache.color[idx(0, 0)], [64, 128, 191, 255]);
+        assert_eq!(cache.color[idx(0, 1)], [64, 128, 191, 255]);
+        assert_eq!(cache.color[idx(1, 0)], before[idx(1, 0)]);
+        assert_eq!(cache.color[idx(1, 1)], before[idx(1, 1)]);
+        assert_eq!(cache.depth[idx(0, 0)], 0.25);
+        assert_eq!(cache.depth[idx(0, 1)], 0.75);
+        assert_eq!(cache.depth[idx(1, 0)], depth_before[idx(1, 0)]);
+        assert_eq!(cache.depth[idx(1, 1)], depth_before[idx(1, 1)]);
+    }
+
+    fn varying_program() -> CompiledProgram {
+        const VS: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec4 a_color;
+varying vec4 v_color;
+void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+        const FS: &str = r#"
+precision highp float;
+varying vec4 v_color;
+void main() { gl_FragColor = v_color; }
+"#;
+        compile_and_link(VS, FS, GlApi::WebGl1, &[]).expect("program links")
+    }
+
+    fn clip_vertex(x: f32, y: f32, z: f32, color: [f32; 4]) -> ClipVertex {
+        let mut v = ClipVertex {
+            clip: [x, y, z, 1.0],
+            point_size: 1.0,
+            varyings: [0.0; MAX_VARYING_SLOTS],
+        };
+        v.varyings[..4].copy_from_slice(&color);
+        v
+    }
+
+    fn vrs_depth_occlusion_target(lequal: bool, vrs: bool) -> RenderTarget {
+        let prog = varying_program();
+        let st = DrawState {
+            viewport: Rect {
+                x: 0,
+                y: 0,
+                w: 32,
+                h: 32,
+            },
+            depth: DepthState {
+                test_enabled: true,
+                write_mask: true,
+                func: if lequal {
+                    CompareFunc::Lequal
+                } else {
+                    CompareFunc::Less
+                },
+                ..DepthState::default()
+            },
+            ..DrawState::default()
+        };
+        let tri = |color: [f32; 4]| {
+            [
+                clip_vertex(-0.5, -0.5, 0.0, color),
+                clip_vertex(-0.125, -0.5, 0.0, color),
+                clip_vertex(-0.5, -0.125, 0.0, color),
+            ]
+        };
+        let red = tri([1.0, 0.0, 0.0, 1.0]);
+        let green = tri([0.0, 1.0, 0.0, 1.0]);
+        let mut target = RenderTarget::new(32, 32, true, true).expect("target");
+        let mut raster = Rasterizer::new();
+        raster.set_vrs_2x2(vrs);
+        let mut vm = ShaderVm::new();
+        for verts in [&red, &green] {
+            raster.draw_primitives(
+                PrimitiveMode::Triangles,
+                verts,
+                &prog,
+                &[],
+                &NullSampler,
+                &st,
+                &mut target,
+                &mut vm,
+            );
+        }
+        target
+    }
+
+    #[test]
+    fn vrs_depth_occlusion_matches_exact_for_less_and_lequal() {
+        for lequal in [false, true] {
+            let exact = vrs_depth_occlusion_target(lequal, false);
+            let vrs = vrs_depth_occlusion_target(lequal, true);
+            assert_eq!(
+                exact.depth, vrs.depth,
+                "VRS depth diverged for lequal={lequal}"
+            );
+            assert_eq!(
+                exact.primary_rgba8().unwrap(),
+                vrs.primary_rgba8().unwrap(),
+                "VRS color diverged for lequal={lequal}"
+            );
+            let expected = if lequal {
+                [0, 255, 0, 255]
+            } else {
+                [255, 0, 0, 255]
+            };
+            let bytes = exact.primary_rgba8().unwrap();
+            let mut covered = 0usize;
+            for px in bytes.chunks_exact(4) {
+                if px[3] != 0 {
+                    covered += 1;
+                    assert_eq!(px, expected, "lequal={lequal}");
+                }
+            }
+            assert!(covered > 0, "triangle must cover pixels");
+        }
+    }
 }
