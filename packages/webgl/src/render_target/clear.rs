@@ -321,40 +321,53 @@ pub(super) fn fill_alpha_255(bytes: &mut [u8]) {
     }
 }
 
-/// Minimum span where repeating a pattern by doubling with bulk copies beats stores.
+/// Minimum span where aligned vector pattern stores beat byte or doubling copies.
 pub(super) const PATTERN_COPY_MIN_BYTES: usize = 64 * 1024;
 
-/// Fills a small float span, using bulk zero stores for an exact +0.0 clear.
-#[inline(always)]
-fn fill_f32_span_small(span: &mut [f32], value: f32) {
-    if value.to_bits() == 0 {
-        span.fill(0.0);
-    } else {
-        span.fill(value);
-    }
-}
+/// Minimum float span where the aligned vector fill beats the scalar slice fill.
+const VECTOR_FILL_MIN_F32: usize = 16;
 
-/// Repeats one float over a large span by doubling a bulk copy.
+/// Repeats one float over a span with 16-byte-aligned vector stores.
 #[inline(never)]
 fn fill_f32_bulk(span: &mut [f32], value: f32) {
-    let splat = [value; 4];
-    if let Some(first) = span.get_mut(..4) {
-        first.copy_from_slice(&splat);
+    let addr = span.as_ptr() as usize;
+    let pre = (((16 - (addr & 15)) & 15) / 4).min(span.len());
+    let (head, rest) = span.split_at_mut(pre);
+    match pre {
+        0 => {}
+        1 => head[0] = value,
+        2 => {
+            head[0] = value;
+            head[1] = value;
+        }
+        _ => {
+            head[0] = value;
+            head[1] = value;
+            head[2] = value;
+        }
     }
-    let mut filled = 4usize;
-    while filled < span.len() {
-        let n = filled.min(span.len() - filled);
-        span.copy_within(0..n, filled);
-        filled += n;
+    let splat = [value; 4];
+    let (quads, tail) = rest.as_chunks_mut::<4>();
+    quads.fill(splat);
+    match tail.len() {
+        0 => {}
+        1 => tail[0] = value,
+        2 => {
+            tail[0] = value;
+            tail[1] = value;
+        }
+        _ => {
+            tail[0] = value;
+            tail[1] = value;
+            tail[2] = value;
+        }
     }
 }
 
-/// Fills a float span, using bulk copies above the pattern threshold.
+/// Fills a float span with the aligned vector path once it is long enough.
 #[inline(always)]
 pub(super) fn fill_f32_span(span: &mut [f32], value: f32) {
-    if value.to_bits() == 0 {
-        span.fill(0.0);
-    } else if span.len() >= PATTERN_COPY_MIN_BYTES / 4 {
+    if span.len() >= VECTOR_FILL_MIN_F32 {
         fill_f32_bulk(span, value);
     } else {
         span.fill(value);
@@ -381,7 +394,7 @@ pub(super) fn fill_plane_f32(buf: &mut [f32], width: u32, height: u32, rect: Rec
     for py in rect.y..rect.y + rect.h {
         let (start, end) = row_span(width, rect, py, 1);
         if let Some(row) = buf.get_mut(start..end) {
-            fill_f32_span_small(row, value);
+            fill_f32_span(row, value);
         }
     }
 }
@@ -540,7 +553,7 @@ pub(super) fn fill_rgba8_rect(
             (start, start + rect.h as usize * width as usize * 4)
         };
         if let Some(span) = buf.get_mut(start..end) {
-            fill_rgba8_span(span, packed, uniform);
+            fill_rgba8_span(span, packed);
         }
         return;
     }
@@ -552,14 +565,10 @@ pub(super) fn fill_rgba8_rect(
     }
 }
 
-/// Fills a contiguous RGBA8 span, using bulk copies above the pattern threshold.
+/// Fills a contiguous RGBA8 span, using aligned vector stores above the threshold.
 #[inline(always)]
-fn fill_rgba8_span(buf: &mut [u8], packed: [u8; 4], uniform: bool) {
-    if uniform {
-        buf.fill(packed[0]);
-    } else {
-        fill_rgba8_pattern(buf, packed);
-    }
+fn fill_rgba8_span(buf: &mut [u8], packed: [u8; 4]) {
+    fill_rgba8_pattern(buf, packed);
 }
 
 /// Fills one RGBA8 row, whose byte length stays below the bulk pattern threshold.
@@ -573,7 +582,7 @@ fn fill_rgba8_row_span(buf: &mut [u8], packed: [u8; 4], uniform: bool) {
 }
 
 /// Fills an RGBA8 byte span with a repeating non-uniform pixel pattern.
-#[inline(always)]
+#[inline(never)]
 pub(super) fn fill_rgba8_pattern(buf: &mut [u8], packed: [u8; 4]) {
     if buf.len() >= PATTERN_COPY_MIN_BYTES {
         fill_rgba8_bulk(buf, packed);
@@ -582,19 +591,22 @@ pub(super) fn fill_rgba8_pattern(buf: &mut [u8], packed: [u8; 4]) {
     }
 }
 
-/// Repeats one RGBA8 pixel over a large span by doubling a bulk copy.
-#[inline(always)]
+/// Repeats one RGBA8 pixel over a span with 16-byte-aligned vector stores.
+#[inline(never)]
 fn fill_rgba8_bulk(buf: &mut [u8], packed: [u8; 4]) {
-    let [r, g, b, a] = packed;
-    let pat = [r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a];
-    let (head, _) = buf.as_chunks_mut::<16>();
-    head[0] = pat;
-    let mut filled = 16usize;
-    while filled < buf.len() {
-        let n = filled.min(buf.len() - filled);
-        buf.copy_within(0..n, filled);
-        filled += n;
-    }
+    let addr = buf.as_ptr() as usize;
+    let pre = ((16 - (addr & 15)) & 15).min(buf.len());
+    let shift = ((pre & 3) as u32) * 8;
+    let rot = u32::from_le_bytes(packed).rotate_right(shift).to_le_bytes();
+    let [rr, gg, bb, aa] = rot;
+    let pat = [
+        rr, gg, bb, aa, rr, gg, bb, aa, rr, gg, bb, aa, rr, gg, bb, aa,
+    ];
+    let (head, rest) = buf.split_at_mut(pre);
+    fill_rgba8_pattern_small(head, packed);
+    let (chunks, tail) = rest.as_chunks_mut::<16>();
+    chunks.fill(pat);
+    fill_rgba8_pattern_small(tail, rot);
 }
 
 /// Fills a small RGBA8 span with a repeating non-uniform pixel pattern.
@@ -725,39 +737,349 @@ fn clear_color_rgba32f_masked(
     }
 }
 
-/// Fills one RGBA32F span, using bulk zero stores for an exact +0.0 clear.
+/// Fills one RGBA32F span, using aligned vector stores for an exact +0.0 clear.
 #[inline(always)]
 fn fill_rgba32f_span(span: &mut [f32], rgba: [f32; 4]) {
     if rgba.iter().all(|channel| channel.to_bits() == 0) {
-        span.fill(0.0);
+        fill_f32_span(span, 0.0);
         return;
     }
     fill_rgba32f_pattern(span, rgba);
 }
 
-/// Fills one RGBA32F span with a pre-splatted pixel, one vector store per pixel.
+/// Splats one RGBA32F pixel through the SIMD128 lane round trip.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
+fn rgba32f_splat(rgba: [f32; 4]) -> [f32; 4] {
+    let v = i32x4(
+        rgba[0].to_bits() as i32,
+        rgba[1].to_bits() as i32,
+        rgba[2].to_bits() as i32,
+        rgba[3].to_bits() as i32,
+    );
+    let lo = u64x2_extract_lane::<0>(v);
+    let hi = u64x2_extract_lane::<1>(v);
+    [
+        f32::from_bits(lo as u32),
+        f32::from_bits((lo >> 32) as u32),
+        f32::from_bits(hi as u32),
+        f32::from_bits((hi >> 32) as u32),
+    ]
+}
+
+/// Fills one RGBA32F span with an aligned 16-byte vector store loop.
+#[inline(never)]
 fn fill_rgba32f_pattern(span: &mut [f32], rgba: [f32; 4]) {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let v = i32x4(
-            rgba[0].to_bits() as i32,
-            rgba[1].to_bits() as i32,
-            rgba[2].to_bits() as i32,
-            rgba[3].to_bits() as i32,
-        );
-        let lo = u64x2_extract_lane::<0>(v);
-        let hi = u64x2_extract_lane::<1>(v);
-        let splat = [
-            f32::from_bits(lo as u32),
-            f32::from_bits((lo >> 32) as u32),
-            f32::from_bits(hi as u32),
-            f32::from_bits((hi >> 32) as u32),
-        ];
-        span.as_chunks_mut::<4>().0.fill(splat);
+    let full = span.len() & !3;
+    if full == 0 {
+        return;
     }
+    let addr = span.as_ptr() as usize;
+    let pre = (((16 - (addr & 15)) & 15) / 4).min(full);
+    match pre {
+        0 => {}
+        1 => span[0] = rgba[0],
+        2 => {
+            span[0] = rgba[0];
+            span[1] = rgba[1];
+        }
+        _ => {
+            span[0] = rgba[0];
+            span[1] = rgba[1];
+            span[2] = rgba[2];
+        }
+    }
+    let rest = &mut span[pre..full];
+    let rot = match pre {
+        0 => rgba,
+        1 => [rgba[1], rgba[2], rgba[3], rgba[0]],
+        2 => [rgba[2], rgba[3], rgba[0], rgba[1]],
+        _ => [rgba[3], rgba[0], rgba[1], rgba[2]],
+    };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let splat = rgba32f_splat(rot);
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        span.as_chunks_mut::<4>().0.fill(rgba);
+    let splat = rot;
+    let (quads, tail) = rest.as_chunks_mut::<4>();
+    quads.fill(splat);
+    match tail.len() {
+        0 => {}
+        1 => tail[0] = rot[0],
+        2 => {
+            tail[0] = rot[0];
+            tail[1] = rot[1];
+        }
+        _ => {
+            tail[0] = rot[0];
+            tail[1] = rot[1];
+            tail[2] = rot[2];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_pattern_bytes(len: usize, packed: [u8; 4]) {
+        for off in 0..16usize {
+            let mut buf: Vec<u8> = (0..len + 32)
+                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(11))
+                .collect();
+            let before = buf.clone();
+            fill_rgba8_pattern(&mut buf[off..off + len], packed);
+            for i in 0..len {
+                assert_eq!(
+                    buf[off + i],
+                    packed[i & 3],
+                    "len={len} off={off} i={i} packed={packed:?}"
+                );
+            }
+            assert_eq!(&buf[..off], &before[..off], "len={len} off={off} prefix");
+            assert_eq!(
+                &buf[off + len..],
+                &before[off + len..],
+                "len={len} off={off} suffix"
+            );
+        }
+    }
+
+    #[test]
+    fn fill_rgba8_pattern_matches_reference_across_alignments_and_threshold() {
+        let patterns = [[1u8, 2, 3, 4], [13, 13, 13, 13], [9, 0, 128, 255]];
+        for packed in patterns {
+            for len in [
+                0usize, 1, 2, 3, 4, 7, 15, 16, 17, 31, 64, 127, 128, 129, 255,
+            ] {
+                check_pattern_bytes(len, packed);
+            }
+            for len in [
+                PATTERN_COPY_MIN_BYTES - 1,
+                PATTERN_COPY_MIN_BYTES,
+                PATTERN_COPY_MIN_BYTES + 1,
+                PATTERN_COPY_MIN_BYTES + 17,
+            ] {
+                for off in [0usize, 1, 2, 3, 7, 8, 9, 15] {
+                    let mut buf: Vec<u8> = (0..len + 16)
+                        .map(|i| (i as u8).wrapping_mul(17).wrapping_add(5))
+                        .collect();
+                    let before = buf.clone();
+                    fill_rgba8_pattern(&mut buf[off..off + len], packed);
+                    for i in 0..len {
+                        assert_eq!(
+                            buf[off + i],
+                            packed[i & 3],
+                            "len={len} off={off} i={i} packed={packed:?}"
+                        );
+                    }
+                    assert_eq!(&buf[..off], &before[..off]);
+                    assert_eq!(&buf[off + len..], &before[off + len..]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_rgba8_rect_matches_reference_for_odd_and_partial_rects() {
+        for (width, height) in [(17u32, 9u32), (1, 1), (32, 32), (33, 31), (7, 13)] {
+            let rects = [
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: width as i32,
+                    h: height as i32,
+                },
+                Rect {
+                    x: 0,
+                    y: 2,
+                    w: width as i32,
+                    h: (height as i32 - 3).max(0),
+                },
+                Rect {
+                    x: 1,
+                    y: 1,
+                    w: (width as i32 - 3).max(1),
+                    h: (height as i32 - 3).max(1),
+                },
+                Rect {
+                    x: width as i32 - 1,
+                    y: height as i32 - 1,
+                    w: 1,
+                    h: 1,
+                },
+                Rect {
+                    x: -1,
+                    y: 0,
+                    w: 2,
+                    h: 2,
+                },
+            ];
+            for rect in rects {
+                for packed in [[1u8, 2, 3, 4], [9, 9, 9, 9], [255, 0, 128, 7]] {
+                    let len = width as usize * height as usize * 4;
+                    let mut buf: Vec<u8> = (0..len)
+                        .map(|i| (i as u8).wrapping_mul(29).wrapping_add(7))
+                        .collect();
+                    let before = buf.clone();
+                    fill_rgba8_rect(&mut buf, width, height, rect, packed);
+                    let fits = rect.x >= 0
+                        && rect.y >= 0
+                        && rect.x + rect.w <= width as i32
+                        && rect.y + rect.h <= height as i32
+                        && rect.w > 0
+                        && rect.h > 0;
+                    for y in 0..height as i32 {
+                        for x in 0..width as i32 {
+                            let base = (y as usize * width as usize + x as usize) * 4;
+                            let inside = fits
+                                && x >= rect.x
+                                && x < rect.x + rect.w
+                                && y >= rect.y
+                                && y < rect.y + rect.h;
+                            let want = if inside {
+                                packed
+                            } else {
+                                [
+                                    before[base],
+                                    before[base + 1],
+                                    before[base + 2],
+                                    before[base + 3],
+                                ]
+                            };
+                            assert_eq!(
+                                &buf[base..base + 4],
+                                &want,
+                                "size={width}x{height} rect={rect:?} packed={packed:?} at ({x},{y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_f32_span_matches_reference_across_lengths_and_offsets() {
+        for value in [
+            0.0f32,
+            -0.0,
+            0.375,
+            f32::from_bits(0x7fc0_1234),
+            f32::from_bits(0xff80_0001),
+        ] {
+            for len in 0..40usize {
+                for off in 0..4usize {
+                    let mut buf = vec![7.0f32; len + 8];
+                    let before = buf.clone();
+                    fill_f32_span(&mut buf[off..off + len], value);
+                    for i in 0..len {
+                        assert_eq!(
+                            buf[off + i].to_bits(),
+                            value.to_bits(),
+                            "len={len} off={off} i={i}"
+                        );
+                    }
+                    assert_eq!(&buf[..off], &before[..off]);
+                    assert_eq!(&buf[off + len..], &before[off + len..]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_plane_f32_matches_reference_for_odd_rects() {
+        for (width, height) in [(17u32, 9u32), (800, 1), (3, 11)] {
+            let rects = [
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: width as i32,
+                    h: height as i32,
+                },
+                Rect {
+                    x: 0,
+                    y: 1,
+                    w: width as i32,
+                    h: (height as i32 - 1).max(1),
+                },
+                Rect {
+                    x: 2,
+                    y: 1,
+                    w: (width as i32 - 3).max(1),
+                    h: (height as i32 - 2).max(1),
+                },
+            ];
+            for rect in rects {
+                for value in [0.0f32, -0.0, 0.5, 1.0] {
+                    let len = width as usize * height as usize;
+                    let mut buf: Vec<f32> = (0..len).map(|i| 1.5 + i as f32).collect();
+                    let before = buf.clone();
+                    fill_plane_f32(&mut buf, width, height, rect, value);
+                    for y in 0..height as usize {
+                        for x in 0..width as usize {
+                            let idx = y * width as usize + x;
+                            let inside = (x as i32) >= rect.x
+                                && (x as i32) < rect.x + rect.w
+                                && (y as i32) >= rect.y
+                                && (y as i32) < rect.y + rect.h;
+                            let want = if inside {
+                                value.to_bits()
+                            } else {
+                                before[idx].to_bits()
+                            };
+                            assert_eq!(
+                                buf[idx].to_bits(),
+                                want,
+                                "size={width}x{height} rect={rect:?} at ({x},{y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_rgba32f_span_matches_reference_across_patterns_and_offsets() {
+        let patterns = [
+            [0.0f32, 0.0, 0.0, 0.0],
+            [-0.0, 0.0, 0.0, 0.0],
+            [0.25, 0.5, 0.75, 1.0],
+            [
+                f32::from_bits(0x7fc0_0001),
+                -1.0,
+                0.0,
+                f32::from_bits(0x7f80_0000),
+            ],
+        ];
+        for rgba in patterns {
+            let zero = rgba.iter().all(|c| c.to_bits() == 0);
+            for len in 0..40usize {
+                for off in 0..4usize {
+                    let mut buf = vec![7.0f32; len + 8];
+                    let before = buf.clone();
+                    fill_rgba32f_span(&mut buf[off..off + len], rgba);
+                    let filled = if zero { len } else { len & !3 };
+                    for i in 0..len {
+                        let want = if i < filled {
+                            if zero {
+                                0.0f32
+                            } else {
+                                rgba[i & 3]
+                            }
+                        } else {
+                            before[off + i]
+                        };
+                        assert_eq!(
+                            buf[off + i].to_bits(),
+                            want.to_bits(),
+                            "len={len} off={off} i={i} rgba={rgba:?}"
+                        );
+                    }
+                    assert_eq!(&buf[..off], &before[..off]);
+                    assert_eq!(&buf[off + len..], &before[off + len..]);
+                }
+            }
+        }
     }
 }
