@@ -163,6 +163,8 @@ pub(super) fn exec_slow_op(
         | Op::TextureSize2D { .. }
         | Op::SampleCubeLod { .. }
         | Op::Sample2DShadow { .. }
+        | Op::SampleCubeShadow { .. }
+        | Op::Sample2DArrayShadow { .. }
         | Op::Sample2DArray { .. }
         | Op::Sample2DArrayLod { .. }
         | Op::Sample3D { .. }

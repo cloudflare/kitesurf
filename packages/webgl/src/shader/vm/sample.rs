@@ -302,6 +302,38 @@ fn exec_sample_cold(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, op: Op)
             let old = rd(regs, dst);
             wr(regs, dst, Lane16::select(*active, value, old));
         }
+        Op::SampleCubeShadow {
+            dst,
+            sampler,
+            dir,
+            ref_z,
+        } => {
+            let xv = regs.get(usize::from(dir)).unwrap_or(&zero);
+            let yv = regs.get(usize::from(dir.wrapping_add(1))).unwrap_or(&zero);
+            let zv = regs.get(usize::from(dir.wrapping_add(2))).unwrap_or(&zero);
+            let rz = regs.get(usize::from(ref_z)).unwrap_or(&zero);
+            let value =
+                ctx.samplers
+                    .sample_cube_shadow_16(sampler as usize, xv, yv, zv, rz, active);
+            let old = rd(regs, dst);
+            wr(regs, dst, Lane16::select(*active, value, old));
+        }
+        Op::Sample2DArrayShadow {
+            dst,
+            sampler,
+            uvl,
+            ref_z,
+        } => {
+            let uv = regs.get(usize::from(uvl)).unwrap_or(&zero);
+            let vv = regs.get(usize::from(uvl.wrapping_add(1))).unwrap_or(&zero);
+            let lv = regs.get(usize::from(uvl.wrapping_add(2))).unwrap_or(&zero);
+            let rz = regs.get(usize::from(ref_z)).unwrap_or(&zero);
+            let value =
+                ctx.samplers
+                    .sample_2d_array_shadow_16(sampler as usize, uv, vv, lv, rz, active);
+            let old = rd(regs, dst);
+            wr(regs, dst, Lane16::select(*active, value, old));
+        }
         Op::Sample2DArray {
             dst,
             sampler,

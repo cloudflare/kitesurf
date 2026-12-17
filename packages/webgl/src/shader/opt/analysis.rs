@@ -76,6 +76,8 @@ impl Op {
                 | Op::TexelFetch2D { .. }
                 | Op::SampleCubeLod { .. }
                 | Op::Sample2DShadow { .. }
+                | Op::SampleCubeShadow { .. }
+                | Op::Sample2DArrayShadow { .. }
                 | Op::Sample2DArray { .. }
                 | Op::Sample2DArrayLod { .. }
                 | Op::Sample3D { .. }
@@ -697,6 +699,18 @@ impl Op {
                 f(v);
                 f(ref_z);
             }
+            Op::SampleCubeShadow { dir, ref_z, .. } => {
+                for k in 0..3u16 {
+                    f(dir.wrapping_add(k));
+                }
+                f(ref_z);
+            }
+            Op::Sample2DArrayShadow { uvl, ref_z, .. } => {
+                for k in 0..3u16 {
+                    f(uvl.wrapping_add(k));
+                }
+                f(ref_z);
+            }
             Op::Sample2DArray { u, v, layer, .. } => {
                 f(u);
                 f(v);
@@ -923,7 +937,9 @@ impl Op {
                     f(dst.wrapping_add(k));
                 }
             }
-            Op::Sample2DShadow { dst, .. } => f(dst),
+            Op::Sample2DShadow { dst, .. }
+            | Op::SampleCubeShadow { dst, .. }
+            | Op::Sample2DArrayShadow { dst, .. } => f(dst),
             Op::TextureSize2D { dst, .. } => {
                 f(dst);
                 f(dst.wrapping_add(1));
@@ -1082,6 +1098,9 @@ impl Op {
             Op::Sample2DShadow { u, v, ref_z, .. } => {
                 f.map(u);
                 f.map(v);
+                f.map(ref_z);
+            }
+            Op::SampleCubeShadow { ref_z, .. } | Op::Sample2DArrayShadow { ref_z, .. } => {
                 f.map(ref_z);
             }
             Op::Sample2DArray { u, v, layer, .. } => {
@@ -1296,6 +1315,14 @@ impl Op {
                 f(xyz, 3);
             }
             Op::Sample2DShadow { dst, .. } => f(dst, 1),
+            Op::SampleCubeShadow { dst, dir, .. } => {
+                f(dst, 1);
+                f(dir, 3);
+            }
+            Op::Sample2DArrayShadow { dst, uvl, .. } => {
+                f(dst, 1);
+                f(uvl, 3);
+            }
             Op::TextureSize2D { dst, .. } => f(dst, 2),
             Op::TextureSize3D { dst, .. } => f(dst, 3),
             Op::VecMixS {
@@ -1404,8 +1431,8 @@ impl Op {
             }
             Op::VecStoreOutput { count, src, .. } => f(src, usize::from(*count)),
             Op::ReturnVec4 { src } => f(src, 4),
-            Op::SampleCubeLod { dir, .. } => f(dir, 3),
-            Op::Sample2DArrayLod { uvl, .. } => f(uvl, 3),
+            Op::SampleCubeLod { dir, .. } | Op::SampleCubeShadow { dir, .. } => f(dir, 3),
+            Op::Sample2DArrayLod { uvl, .. } | Op::Sample2DArrayShadow { uvl, .. } => f(uvl, 3),
             Op::Sample3DLod { uvw, .. } => f(uvw, 3),
             Op::TexelFetch2DArray { xyl, .. } => f(xyl, 3),
             Op::TexelFetch3D { xyz, .. } => f(xyz, 3),
@@ -1620,6 +1647,20 @@ impl Op {
                 *dst = f(*dst);
                 *u = f(*u);
                 *v = f(*v);
+                *ref_z = f(*ref_z);
+            }
+            Op::SampleCubeShadow {
+                dst, dir, ref_z, ..
+            } => {
+                *dst = f(*dst);
+                *dir = f(*dir);
+                *ref_z = f(*ref_z);
+            }
+            Op::Sample2DArrayShadow {
+                dst, uvl, ref_z, ..
+            } => {
+                *dst = f(*dst);
+                *uvl = f(*uvl);
                 *ref_z = f(*ref_z);
             }
             Op::Sample2DArray {

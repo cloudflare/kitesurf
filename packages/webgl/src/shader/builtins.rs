@@ -1302,29 +1302,93 @@ impl Builder {
         kind: SamplerKind,
         args: &[Val],
     ) -> Result<Val, String> {
-        if kind != SamplerKind::Shadow2D {
-            return Err(err_shadow_sampler(name));
-        }
-        match name {
-            "texture" | "texture2D" => {
-                expect_args!(name, args, 1);
+        match (kind, name) {
+            (SamplerKind::Shadow2D, "texture" | "texture2D") => {
+                if !(1..=2).contains(&args.len()) {
+                    return Err(err_exact_arg_count(name, 1, args.len()));
+                }
                 self.sample_2d_shadow(sampler, &args[0])
             }
-            "textureProj" | "texture2DProj" => {
-                expect_args!(name, args, 1);
+            (SamplerKind::Shadow2D, "textureLod") => {
+                expect_args!(name, args, 2);
+                self.sample_2d_shadow(sampler, &args[0])
+            }
+            (SamplerKind::Shadow2D, "textureGrad") => {
+                expect_args!(name, args, 3);
+                self.sample_2d_shadow(sampler, &args[0])
+            }
+            (SamplerKind::Shadow2D, "textureProj" | "texture2DProj") => {
+                if !(1..=2).contains(&args.len()) {
+                    return Err(err_exact_arg_count(name, 1, args.len()));
+                }
                 let p = self.projective_p3(&args[0])?;
                 self.sample_2d_shadow(sampler, &p)
             }
-            "textureOffset" => {
+            (SamplerKind::Shadow2D, "textureProjLod") => {
                 expect_args!(name, args, 2);
+                let p = self.projective_p3(&args[0])?;
+                self.sample_2d_shadow(sampler, &p)
+            }
+            (SamplerKind::Shadow2D, "textureProjGrad") => {
+                expect_args!(name, args, 3);
+                let p = self.projective_p3(&args[0])?;
+                self.sample_2d_shadow(sampler, &p)
+            }
+            (SamplerKind::Shadow2D, "textureOffset") => {
+                if !(2..=3).contains(&args.len()) {
+                    return Err(err_exact_arg_count(name, 2, args.len()));
+                }
                 let p = self.offset_p3(sampler, &args[0], &args[1])?;
                 self.sample_2d_shadow(sampler, &p)
             }
-            "textureProjOffset" => {
-                expect_args!(name, args, 2);
+            (SamplerKind::Shadow2D, "textureLodOffset") => {
+                expect_args!(name, args, 3);
+                let p = self.offset_p3(sampler, &args[0], &args[2])?;
+                self.sample_2d_shadow(sampler, &p)
+            }
+            (SamplerKind::Shadow2D, "textureGradOffset") => {
+                expect_args!(name, args, 4);
+                let p = self.offset_p3(sampler, &args[0], &args[3])?;
+                self.sample_2d_shadow(sampler, &p)
+            }
+            (SamplerKind::Shadow2D, "textureProjOffset") => {
+                if !(2..=3).contains(&args.len()) {
+                    return Err(err_exact_arg_count(name, 2, args.len()));
+                }
                 let p = self.projective_p3(&args[0])?;
                 let p = self.offset_p3(sampler, &p, &args[1])?;
                 self.sample_2d_shadow(sampler, &p)
+            }
+            (SamplerKind::Shadow2D, "textureProjLodOffset") => {
+                expect_args!(name, args, 3);
+                let p = self.projective_p3(&args[0])?;
+                let p = self.offset_p3(sampler, &p, &args[2])?;
+                self.sample_2d_shadow(sampler, &p)
+            }
+            (SamplerKind::Shadow2D, "textureProjGradOffset") => {
+                expect_args!(name, args, 4);
+                let p = self.projective_p3(&args[0])?;
+                let p = self.offset_p3(sampler, &p, &args[3])?;
+                self.sample_2d_shadow(sampler, &p)
+            }
+            (SamplerKind::ShadowCube, "texture") => {
+                if !(1..=2).contains(&args.len()) {
+                    return Err(err_exact_arg_count(name, 1, args.len()));
+                }
+                self.sample_cube_shadow(sampler, &args[0])
+            }
+            (SamplerKind::Shadow2DArray, "texture") => {
+                expect_args!(name, args, 1);
+                self.sample_2d_array_shadow(sampler, &args[0])
+            }
+            (SamplerKind::Shadow2DArray, "textureOffset") => {
+                expect_args!(name, args, 2);
+                let p = self.coerce(&args[0], &Ty::vec(4))?;
+                let uv = self.swizzle(&p, "xy")?;
+                let uv = self.offset_uv(sampler, &uv, &args[1])?;
+                let lz = self.swizzle(&p, "zw")?;
+                let shifted = self.join(&Ty::vec(4), &[uv, lz])?;
+                self.sample_2d_array_shadow(sampler, &shifted)
             }
             _ => Err(err_texture_sampler_type(name)),
         }
@@ -1472,6 +1536,36 @@ impl Builder {
             u: p.lane(0),
             v: p.lane(1),
             ref_z: p.lane(2),
+        });
+        Ok(dst)
+    }
+
+    /// Compares `p = (dx, dy, dz, ref_z)` against the cube shadow map at `sampler`.
+    pub fn sample_cube_shadow(&mut self, sampler: u8, p: &Val) -> Result<Val, String> {
+        let p = self.coerce(p, &Ty::vec(4))?;
+        let dir = self.swizzle(&p, "xyz")?;
+        let dir = self.contiguous(&dir);
+        let dst = self.alloc(&Ty::FLOAT);
+        self.emit(Op::SampleCubeShadow {
+            dst: dst.lane(0),
+            sampler,
+            dir: dir.lane(0),
+            ref_z: p.lane(3),
+        });
+        Ok(dst)
+    }
+
+    /// Compares `p = (u, v, layer, ref_z)` against the 2D array shadow map at `sampler`.
+    pub fn sample_2d_array_shadow(&mut self, sampler: u8, p: &Val) -> Result<Val, String> {
+        let p = self.coerce(p, &Ty::vec(4))?;
+        let uvl = self.swizzle(&p, "xyz")?;
+        let uvl = self.contiguous(&uvl);
+        let dst = self.alloc(&Ty::FLOAT);
+        self.emit(Op::Sample2DArrayShadow {
+            dst: dst.lane(0),
+            sampler,
+            uvl: uvl.lane(0),
+            ref_z: p.lane(3),
         });
         Ok(dst)
     }
@@ -2934,12 +3028,6 @@ fn err_texture_sampler_type(name: &str) -> String {
 #[inline(never)]
 fn err_texture_needs_2d(name: &str) -> String {
     format!("{name}() needs a sampler2D, found a samplerCube")
-}
-
-#[cold]
-#[inline(never)]
-fn err_shadow_sampler(name: &str) -> String {
-    format!("{name}() is not supported with this shadow sampler")
 }
 
 #[cold]

@@ -216,6 +216,8 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
         // wide op and never add a dispatch arm (or a register window) to the hot loop.
         Op::Sample2DArray { .. }
         | Op::Sample2DArrayLod { .. }
+        | Op::SampleCubeShadow { .. }
+        | Op::Sample2DArrayShadow { .. }
         | Op::Sample3D { .. }
         | Op::Sample3DLod { .. }
         | Op::TexelFetch2DArray { .. }

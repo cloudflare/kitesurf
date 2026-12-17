@@ -328,6 +328,8 @@ pub fn uses_implicit_lod(ops: &[Op]) -> bool {
                 | Op::Sample2DArray { .. }
                 | Op::Sample3D { .. }
                 | Op::Sample2DShadow { .. }
+                | Op::SampleCubeShadow { .. }
+                | Op::Sample2DArrayShadow { .. }
         )
     })
 }
@@ -909,6 +911,20 @@ pub enum Op {
         v: u16,
         ref_z: u16,
     },
+    /// Depth comparison against a cube shadow map; `dir` is 3 contiguous registers `x, y, z`.
+    SampleCubeShadow {
+        dst: u16,
+        sampler: u8,
+        dir: u16,
+        ref_z: u16,
+    },
+    /// Depth comparison against a 2D array shadow map; `uvl` is 3 contiguous registers `u, v, layer`.
+    Sample2DArrayShadow {
+        dst: u16,
+        sampler: u8,
+        uvl: u16,
+        ref_z: u16,
+    },
     Sample2DArray {
         dst: u16,
         sampler: u8,
@@ -1391,6 +1407,34 @@ pub trait TextureSampler {
         _slot: usize,
         _u: &crate::math::Lane16,
         _v: &crate::math::Lane16,
+        _ref_z: &crate::math::Lane16,
+        _active: &crate::math::Lane16,
+    ) -> crate::math::Lane16 {
+        crate::math::Lane16::splat_f32(1.0)
+    }
+
+    /// Compares `ref_z` against a cube shadow map face selected by `(x, y, z)`.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_cube_shadow_16(
+        &self,
+        _slot: usize,
+        _x: &crate::math::Lane16,
+        _y: &crate::math::Lane16,
+        _z: &crate::math::Lane16,
+        _ref_z: &crate::math::Lane16,
+        _active: &crate::math::Lane16,
+    ) -> crate::math::Lane16 {
+        crate::math::Lane16::splat_f32(1.0)
+    }
+
+    /// Compares `ref_z` against a 2D array shadow map layer selected by `layer`.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_2d_array_shadow_16(
+        &self,
+        _slot: usize,
+        _u: &crate::math::Lane16,
+        _v: &crate::math::Lane16,
+        _layer: &crate::math::Lane16,
         _ref_z: &crate::math::Lane16,
         _active: &crate::math::Lane16,
     ) -> crate::math::Lane16 {

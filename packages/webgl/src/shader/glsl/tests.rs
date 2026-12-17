@@ -2071,18 +2071,40 @@ void main() {
     // The projective form divides by `w` before comparing.
     assert!(fs.ops.iter().any(|op| matches!(op, Op::Div { .. })));
 
-    // Negative control: the shadow samplers have no depth op of their own yet.
-    let cube = err(
+    // Cube and 2D-array shadow samplers compile to their dedicated depth-comparison ops.
+    let cube = ok(
         r#"#version 300 es
 precision highp float;
 uniform samplerCubeShadow u_shadow;
 out vec4 fragColor;
-void main() { fragColor = vec4(texture(u_shadow, vec4(0.0))); }
+void main() { fragColor = vec4(texture(u_shadow, vec4(0.0, 0.0, 1.0, 0.5))); }
 "#,
         ShaderStage::Fragment,
         GlApi::WebGl2,
     );
-    assert!(cube.contains("not supported"), "{cube}");
+    assert!(
+        cube.ops
+            .iter()
+            .any(|op| matches!(op, Op::SampleCubeShadow { .. })),
+        "samplerCubeShadow must emit SampleCubeShadow"
+    );
+    let array = ok(
+        r#"#version 300 es
+precision highp float;
+uniform sampler2DArrayShadow u_shadow;
+out vec4 fragColor;
+void main() { fragColor = vec4(texture(u_shadow, vec4(0.5, 0.5, 1.0, 0.5))); }
+"#,
+        ShaderStage::Fragment,
+        GlApi::WebGl2,
+    );
+    assert!(
+        array
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::Sample2DArrayShadow { .. })),
+        "sampler2DArrayShadow must emit Sample2DArrayShadow"
+    );
 }
 
 #[test]

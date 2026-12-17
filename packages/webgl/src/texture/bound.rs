@@ -380,6 +380,40 @@ impl<'a> BoundSamplers<'a> {
         sample_2d_shadow_16_impl(tex, state, u, v, ref_z, active)
     }
 
+    /// `samplerCubeShadow`: compares each lane's reference against the selected cube face depth.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_cube_shadow_16(
+        &self,
+        slot: usize,
+        x: &Lane16,
+        y: &Lane16,
+        z: &Lane16,
+        ref_z: &Lane16,
+        active: &Lane16,
+    ) -> Lane16 {
+        let Some((tex, state)) = self.get_slot(slot) else {
+            return Lane16([Lane4::zero(); 4]);
+        };
+        sample_cube_shadow_16_impl(tex, state, x, y, z, ref_z, active)
+    }
+
+    /// `sampler2DArrayShadow`: compares each lane's reference against the selected layer depth.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_2d_array_shadow_16(
+        &self,
+        slot: usize,
+        u: &Lane16,
+        v: &Lane16,
+        layer: &Lane16,
+        ref_z: &Lane16,
+        active: &Lane16,
+    ) -> Lane16 {
+        let Some((tex, state)) = self.get_slot(slot) else {
+            return Lane16([Lane4::zero(); 4]);
+        };
+        sample_2d_array_shadow_16_impl(tex, state, u, v, layer, ref_z, active)
+    }
+
     /// `sampler2DArray` sampling with a per-lane layer index.
     #[allow(clippy::too_many_arguments)]
     pub fn sample_2d_array_16(
@@ -767,6 +801,32 @@ impl TextureSampler for CoarseLodSampler<'_> {
         active: &Lane16,
     ) -> Lane16 {
         self.inner.sample_2d_shadow_16(slot, u, v, ref_z, active)
+    }
+
+    fn sample_cube_shadow_16(
+        &self,
+        slot: usize,
+        x: &Lane16,
+        y: &Lane16,
+        z: &Lane16,
+        ref_z: &Lane16,
+        active: &Lane16,
+    ) -> Lane16 {
+        self.inner
+            .sample_cube_shadow_16(slot, x, y, z, ref_z, active)
+    }
+
+    fn sample_2d_array_shadow_16(
+        &self,
+        slot: usize,
+        u: &Lane16,
+        v: &Lane16,
+        layer: &Lane16,
+        ref_z: &Lane16,
+        active: &Lane16,
+    ) -> Lane16 {
+        self.inner
+            .sample_2d_array_shadow_16(slot, u, v, layer, ref_z, active)
     }
 
     fn sample_2d_array_16(

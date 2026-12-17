@@ -26,22 +26,21 @@ pub(super) fn compare_pass(func: u32, depth: f32, ref_z: f32) -> f32 {
     }
 }
 
-/// `sampler2DShadow`: one lane's comparison, with 2x2 PCF when the filter is `LINEAR`.
-#[inline(never)]
-pub(super) fn sample_shadow_lane(
-    tex: &Texture,
+/// Evaluates one shadow-comparison sample on `level` at `layer_offset` texels.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_shadow_level(
+    level: &MipLevel,
+    w: u32,
+    h: u32,
+    layer_offset: usize,
     state: &SamplerState,
+    wrap_s: WrapMode,
+    wrap_t: WrapMode,
     u_bits: u32,
     v_bits: u32,
     ref_bits: u32,
 ) -> f32 {
-    let Some((window, dims)) = tex.level_window(0, state) else {
-        return 0.0;
-    };
-    let Some(level) = window.first() else {
-        return 0.0;
-    };
-    let (w, h) = dims;
     if w == 0 || h == 0 {
         return 0.0;
     }
@@ -56,21 +55,162 @@ pub(super) fn sample_shadow_lane(
     } else {
         0x0203
     };
-    let depth_at = |x: usize, y: usize| read_depth_bits(level, y * w as usize + x);
+    let depth_at = |x: usize, y: usize| read_depth_bits(level, layer_offset + y * w as usize + x);
     let linear = state.min_filter == FilterMode::Linear || state.mag_filter == FilterMode::Linear;
     if linear {
-        let (x0, x1, fx_bits) = wrap_coord_bits(u_bits, w, state.wrap_s);
-        let (y0, y1, fy_bits) = wrap_coord_bits(v_bits, h, state.wrap_t);
+        let (x0, x1, fx_bits) = wrap_coord_bits(u_bits, w, wrap_s);
+        let (y0, y1, fy_bits) = wrap_coord_bits(v_bits, h, wrap_t);
         let c00 = compare_depth_bits(func, depth_at(x0, y0), ref_bits);
         let c10 = compare_depth_bits(func, depth_at(x1, y0), ref_bits);
         let c01 = compare_depth_bits(func, depth_at(x0, y1), ref_bits);
         let c11 = compare_depth_bits(func, depth_at(x1, y1), ref_bits);
         pcf_bits(c00, c10, c01, c11, fx_bits, fy_bits)
     } else {
-        let xi = wrap_nearest_bits(u_bits, w, state.wrap_s);
-        let yi = wrap_nearest_bits(v_bits, h, state.wrap_t);
+        let xi = wrap_nearest_bits(u_bits, w, wrap_s);
+        let yi = wrap_nearest_bits(v_bits, h, wrap_t);
         compare_depth_bits(func, depth_at(xi, yi), ref_bits) as f32
     }
+}
+
+/// `sampler2DShadow`: one lane's comparison, with 2x2 PCF when the filter is `LINEAR`.
+#[inline(never)]
+pub(super) fn sample_shadow_lane(
+    tex: &Texture,
+    state: &SamplerState,
+    u_bits: u32,
+    v_bits: u32,
+    ref_bits: u32,
+) -> f32 {
+    let Some((window, (w, h))) = tex.level_window(0, state) else {
+        return 0.0;
+    };
+    let Some(level) = window.first() else {
+        return 0.0;
+    };
+    sample_shadow_level(
+        level,
+        w,
+        h,
+        0,
+        state,
+        state.wrap_s,
+        state.wrap_t,
+        u_bits,
+        v_bits,
+        ref_bits,
+    )
+}
+
+/// `samplerCubeShadow`: projects each active direction to its cube face and compares depth.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sample_cube_shadow_16_impl(
+    tex: &Texture,
+    state: &SamplerState,
+    x: &Lane16,
+    y: &Lane16,
+    z: &Lane16,
+    ref_z: &Lane16,
+    active: &Lane16,
+) -> Lane16 {
+    let mut out = [Lane4::zero(); 4];
+    for (q, dst) in out.iter_mut().enumerate() {
+        let mask = active.0[q].bitmask();
+        if mask == 0 {
+            continue;
+        }
+        let xs = x.0[q].to_f32s();
+        let ys = y.0[q].to_f32s();
+        let zs = z.0[q].to_f32s();
+        let rs = ref_z.0[q].to_f32s();
+        let mut vals = [0.0f32; 4];
+        for lane in 0..4 {
+            if mask & (1 << lane) == 0 {
+                continue;
+            }
+            let (face, u, v) = cube_face(xs[lane], ys[lane], zs[lane]);
+            let Some((window, (w, h))) = tex.level_window(face, state) else {
+                continue;
+            };
+            let Some(level) = window.first() else {
+                continue;
+            };
+            vals[lane] = sample_shadow_level(
+                level,
+                w,
+                h,
+                0,
+                state,
+                WrapMode::ClampToEdge,
+                WrapMode::ClampToEdge,
+                u.to_bits(),
+                v.to_bits(),
+                rs[lane].to_bits(),
+            );
+        }
+        *dst = Lane4::from_f32s(vals[0], vals[1], vals[2], vals[3]);
+    }
+    Lane16(out)
+}
+
+/// `sampler2DArrayShadow`: selects each active lane's layer and compares depth.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sample_2d_array_shadow_16_impl(
+    tex: &Texture,
+    state: &SamplerState,
+    u: &Lane16,
+    v: &Lane16,
+    layer: &Lane16,
+    ref_z: &Lane16,
+    active: &Lane16,
+) -> Lane16 {
+    let Some((window, (w, h))) = tex.level_window(0, state) else {
+        return Lane16([Lane4::zero(); 4]);
+    };
+    let Some(level) = window.first() else {
+        return Lane16([Lane4::zero(); 4]);
+    };
+    let layers = level.depth.max(1);
+    let layer_stride = (w as usize).saturating_mul(h as usize);
+    let max_layer = (layers - 1) as f32;
+    let mut out = [Lane4::zero(); 4];
+    for (q, dst) in out.iter_mut().enumerate() {
+        let mask = active.0[q].bitmask();
+        if mask == 0 {
+            continue;
+        }
+        let us = u.0[q].to_f32s();
+        let vs = v.0[q].to_f32s();
+        let ls = layer.0[q].to_f32s();
+        let rs = ref_z.0[q].to_f32s();
+        let mut vals = [0.0f32; 4];
+        for lane in 0..4 {
+            if mask & (1 << lane) == 0 {
+                continue;
+            }
+            let l = ls[lane];
+            let layer_idx = if l.is_finite() {
+                (l + 0.5).floor().clamp(0.0, max_layer) as usize
+            } else {
+                0
+            };
+            vals[lane] = sample_shadow_level(
+                level,
+                w,
+                h,
+                layer_idx.saturating_mul(layer_stride),
+                state,
+                state.wrap_s,
+                state.wrap_t,
+                us[lane].to_bits(),
+                vs[lane].to_bits(),
+                rs[lane].to_bits(),
+            );
+        }
+        *dst = Lane4::from_f32s(vals[0], vals[1], vals[2], vals[3]);
+    }
+    Lane16(out)
 }
 
 /// Clamps a lane of reference depths the way `clamp_ref_bits` does; only comparisons read the

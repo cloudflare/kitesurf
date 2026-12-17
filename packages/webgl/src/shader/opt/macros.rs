@@ -245,6 +245,14 @@ macro_rules! op_reads {
                 $one!(v);
                 $one!(ref_z);
             }
+            Op::SampleCubeShadow { dir, ref_z, .. } => {
+                $range!(dir, 3u32);
+                $one!(ref_z);
+            }
+            Op::Sample2DArrayShadow { uvl, ref_z, .. } => {
+                $range!(uvl, 3u32);
+                $one!(ref_z);
+            }
             Op::Sample2DArray { u, v, layer, .. } => {
                 $one!(u);
                 $one!(v);
@@ -428,7 +436,9 @@ macro_rules! op_writes {
             | Op::Sample3DLod { dst, .. }
             | Op::TexelFetch2DArray { dst, .. }
             | Op::TexelFetch3D { dst, .. } => $range!(dst, 4u32),
-            Op::Sample2DShadow { dst, .. } => $one!(dst),
+            Op::Sample2DShadow { dst, .. }
+            | Op::SampleCubeShadow { dst, .. }
+            | Op::Sample2DArrayShadow { dst, .. } => $one!(dst),
             Op::TextureSize2D { dst, .. } => $range!(dst, 2u32),
             Op::TextureSize3D { dst, .. } => $range!(dst, 3u32),
             Op::StoreRegIndexed {

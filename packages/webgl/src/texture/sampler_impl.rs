@@ -259,6 +259,30 @@ impl TextureSampler for BoundSamplers<'_> {
         BoundSamplers::sample_2d_shadow_16(self, slot, u, v, ref_z, active)
     }
 
+    fn sample_cube_shadow_16(
+        &self,
+        slot: usize,
+        x: &Lane16,
+        y: &Lane16,
+        z: &Lane16,
+        ref_z: &Lane16,
+        active: &Lane16,
+    ) -> Lane16 {
+        BoundSamplers::sample_cube_shadow_16(self, slot, x, y, z, ref_z, active)
+    }
+
+    fn sample_2d_array_shadow_16(
+        &self,
+        slot: usize,
+        u: &Lane16,
+        v: &Lane16,
+        layer: &Lane16,
+        ref_z: &Lane16,
+        active: &Lane16,
+    ) -> Lane16 {
+        BoundSamplers::sample_2d_array_shadow_16(self, slot, u, v, layer, ref_z, active)
+    }
+
     fn sample_2d_array_16(
         &self,
         slot: usize,

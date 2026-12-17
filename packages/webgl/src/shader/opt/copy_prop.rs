@@ -484,7 +484,15 @@ impl Op {
                 changed |= alias_range(alias, src, 4, None);
             }
             Op::SampleCubeLod { dir, lod, .. }
+            | Op::SampleCubeShadow {
+                dir, ref_z: lod, ..
+            }
             | Op::Sample2DArrayLod { uvl: dir, lod, .. }
+            | Op::Sample2DArrayShadow {
+                uvl: dir,
+                ref_z: lod,
+                ..
+            }
             | Op::Sample3DLod { uvw: dir, lod, .. }
             | Op::TexelFetch2DArray { xyl: dir, lod, .. }
             | Op::TexelFetch3D { xyz: dir, lod, .. } => {

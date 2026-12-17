@@ -2974,3 +2974,121 @@ fn shader_and_program_parameters_report_type_and_attached_count() {
         None
     );
 }
+
+#[test]
+fn sampler_cube_shadow_and_2d_array_shadow_compare_depth_per_face_and_layer() {
+    let mut ctx = context(GlApi::WebGl2);
+
+    // Cube shadow map: +X face at depth 0.8 (lit for ref 0.5), -X face at depth 0.2 (shadowed).
+    let cube = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_CUBE_MAP, cube);
+    for face in 0..6u32 {
+        let depth: f32 = if face == 0 { 0.8 } else { 0.2 };
+        let data: Vec<u8> = [depth; 4].iter().flat_map(|d| d.to_le_bytes()).collect();
+        ctx.tex_image_2d(
+            constants::TEXTURE_CUBE_MAP_POSITIVE_X + face,
+            0,
+            constants::DEPTH_COMPONENT32F,
+            2,
+            2,
+            constants::DEPTH_COMPONENT,
+            constants::FLOAT,
+            Some(&data),
+        );
+    }
+    ctx.tex_parameteri(
+        constants::TEXTURE_CUBE_MAP,
+        constants::TEXTURE_MIN_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_CUBE_MAP,
+        constants::TEXTURE_MAG_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_CUBE_MAP,
+        constants::TEXTURE_COMPARE_MODE,
+        constants::COMPARE_REF_TO_TEXTURE as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_CUBE_MAP,
+        constants::TEXTURE_COMPARE_FUNC,
+        constants::LEQUAL as i32,
+    );
+
+    // 2D array shadow map: layer 0 at depth 0.8 (lit), layer 1 at depth 0.2 (shadowed).
+    let arr = ctx.create_texture();
+    ctx.active_texture(constants::TEXTURE1);
+    ctx.bind_texture(constants::TEXTURE_2D_ARRAY, arr);
+    let mut arr_data = Vec::new();
+    for &depth in &[0.8f32, 0.2f32] {
+        for _ in 0..4 {
+            arr_data.extend_from_slice(&depth.to_le_bytes());
+        }
+    }
+    ctx.tex_image_3d(
+        constants::TEXTURE_2D_ARRAY,
+        0,
+        constants::DEPTH_COMPONENT32F,
+        2,
+        2,
+        2,
+        constants::DEPTH_COMPONENT,
+        constants::FLOAT,
+        Some(&arr_data),
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D_ARRAY,
+        constants::TEXTURE_MIN_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D_ARRAY,
+        constants::TEXTURE_MAG_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D_ARRAY,
+        constants::TEXTURE_COMPARE_MODE,
+        constants::COMPARE_REF_TO_TEXTURE as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D_ARRAY,
+        constants::TEXTURE_COMPARE_FUNC,
+        constants::LEQUAL as i32,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    let prog = link(
+        &mut ctx,
+        "#version 300 es\n\
+         in vec2 a_pos;\n\
+         void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }",
+        "#version 300 es\n\
+         precision highp float;\n\
+         uniform highp samplerCubeShadow u_cube;\n\
+         uniform highp sampler2DArrayShadow u_arr;\n\
+         out vec4 fragColor;\n\
+         void main() {\n\
+           float c_lit = texture(u_cube, vec4(1.0, 0.0, 0.0, 0.5));\n\
+           float c_shd = texture(u_cube, vec4(-1.0, 0.0, 0.0, 0.5));\n\
+           float a_lit = texture(u_arr, vec4(0.5, 0.5, 0.0, 0.5));\n\
+           float a_shd = texture(u_arr, vec4(0.5, 0.5, 1.0, 0.5));\n\
+           fragColor = vec4(c_lit, c_shd, a_lit, a_shd);\n\
+         }",
+    );
+    ctx.use_program(prog);
+    let u_cube = ctx.get_uniform_location(prog, "u_cube");
+    let u_arr = ctx.get_uniform_location(prog, "u_arr");
+    assert!(u_cube >= 0 && u_arr >= 0);
+    ctx.uniform1i(u_cube, 0);
+    ctx.uniform1i(u_arr, 1);
+    covering_triangle(&mut ctx);
+    ctx.viewport(0, 0, 4, 4);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    let px = ctx.read_pixels(2, 2, 1, 1);
+    assert_eq!(px, vec![255, 0, 255, 0]);
+}
