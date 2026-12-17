@@ -6,7 +6,7 @@ use super::*;
 
 /// Loads a 2x2 depth quad from a tile cache whose four pixels lie inside the tile.
 #[inline(always)]
-pub(super) fn load_depth_quad_tile_interior(cache: &TileCache, idx: usize) -> Lane4 {
+fn load_depth_quad_tile_interior(cache: &TileCache, idx: usize) -> Lane4 {
     let idx = idx.min(TILE_PIXELS - 2 - TILE_STRIDE);
     let Some(&[a, b]) = cache.depth.get(idx..idx + 2) else {
         return Lane4::splat_f32(1.0);
@@ -779,26 +779,6 @@ impl<'a> Raster<'a> {
         }
     }
 
-    /// Out-of-line same-pixel pair overlap scan for covered VRS walks, keeping the
-    /// pending scan out of the hot inline loop and off read-only depth batches.
-    #[inline(never)]
-    fn zless_pending_pair_covered<const VRS: bool>(
-        &self,
-        qx: i32,
-        qxb: i32,
-        qy: i32,
-        cov_a: u32,
-        cov_b: u32,
-    ) -> bool {
-        self.zless_pending_has_pair::<VRS>(qx, qxb, qy, cov_a, cov_b)
-    }
-
-    /// Out-of-line same-pixel quad overlap scan for covered VRS walks.
-    #[inline(never)]
-    fn zless_pending_quad_covered<const VRS: bool>(&self, qx: i32, qy: i32) -> bool {
-        self.zless_pending_has_quad::<VRS>(qx, qy)
-    }
-
     /// Wide-box early-Z quad walk with analytic per-row span clipping. Outlined through
     /// `ZLESS_WIDE` so narrow boxes keep the unclipped-AABB loop and its register allocation.
     /// Uses the per-triangle state set by `zless_span_impl` before dispatch.
@@ -1140,16 +1120,8 @@ impl<'a> Raster<'a> {
                     }
                 }
             }
-            // Read-only depth never changes in a batch, so only depth-writing draws need a
-            // same-pixel flush; flush order already preserves color and blend order.
-            let overlap = if COVERED {
-                self.flush_write_depth
-                    && self.batch.multi_tri
-                    && self.zless_pending_quad_covered::<VRS>(qx, qy)
-            } else {
-                self.batch.multi_tri && self.zless_pending_has_quad::<VRS>(qx, qy)
-            };
-            if overlap {
+            // Coverage needs no edge values, so the same-pixel flush runs before any vector.
+            if self.batch.multi_tri && self.zless_pending_has_quad::<VRS>(qx, qy) {
                 self.finish_staged_vrs(tri);
                 self.flush();
             }
@@ -1204,14 +1176,7 @@ impl<'a> Raster<'a> {
                 }
             }
         }
-        let overlap = if COVERED {
-            self.flush_write_depth
-                && self.batch.multi_tri
-                && self.zless_pending_quad_covered::<VRS>(qx, qy)
-        } else {
-            self.batch.multi_tri && self.zless_pending_has_quad::<VRS>(qx, qy)
-        };
-        if overlap {
+        if self.batch.multi_tri && self.zless_pending_has_quad::<VRS>(qx, qy) {
             self.finish_staged_vrs(tri);
             self.flush();
         }
@@ -1359,15 +1324,8 @@ impl<'a> Raster<'a> {
                     return;
                 }
             }
-            let overlap = if COVERED {
-                self.flush_write_depth
-                    && self.batch.multi_tri
-                    && self.zless_pending_pair_covered::<VRS>(qx, qxb, qy, cov_a, cov_b)
-            } else {
-                self.batch.multi_tri
-                    && self.zless_pending_has_pair::<VRS>(qx, qxb, qy, cov_a, cov_b)
-            };
-            if overlap {
+            if self.batch.multi_tri && self.zless_pending_has_pair::<VRS>(qx, qxb, qy, cov_a, cov_b)
+            {
                 self.finish_staged_vrs(tri);
                 self.flush();
             }
@@ -1454,14 +1412,7 @@ impl<'a> Raster<'a> {
         if cov_a == 0 && cov_b == 0 {
             return;
         }
-        let overlap = if COVERED {
-            self.flush_write_depth
-                && self.batch.multi_tri
-                && self.zless_pending_pair_covered::<VRS>(qx, qxb, qy, cov_a, cov_b)
-        } else {
-            self.batch.multi_tri && self.zless_pending_has_pair::<VRS>(qx, qxb, qy, cov_a, cov_b)
-        };
-        if overlap {
+        if self.batch.multi_tri && self.zless_pending_has_pair::<VRS>(qx, qxb, qy, cov_a, cov_b) {
             self.finish_staged_vrs(tri);
             self.flush();
         }

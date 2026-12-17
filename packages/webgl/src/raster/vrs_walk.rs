@@ -2,9 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::tile_walk_zless::{
-    load_depth_quad_tile_interior, tri_row_ctx, tri_row_span, TriRowCtx, DISABLED_SPAN_CTX,
-};
+use super::tile_walk_zless::{tri_row_ctx, tri_row_span, TriRowCtx, DISABLED_SPAN_CTX};
 use super::*;
 
 /// Clipped tile AABB size at which analytic row spans pay for their setup: four super-quads
@@ -130,198 +128,6 @@ fn load_depth_superquad_interior(cache: &TileCache, tile: Rect, sx: i32, sy: i32
     [q0, q1, q2, q3]
 }
 
-/// Broadcasts each 32-bit lane of a `Lane4` to all four lanes, using byte shuffles so
-/// LLVM keeps the wide load instead of folding back into scalar splat loads.
-#[inline(always)]
-fn splat_f32_lane0(v: Lane4) -> Lane4 {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        Lane4(core::arch::wasm32::i8x16_shuffle::<
-            0,
-            1,
-            2,
-            3,
-            0,
-            1,
-            2,
-            3,
-            0,
-            1,
-            2,
-            3,
-            0,
-            1,
-            2,
-            3,
-        >(v.0, v.0))
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        Lane4::splat_f32(v.to_f32s()[0])
-    }
-}
-
-/// Broadcasts lane 1 of a `Lane4` to all four lanes.
-#[inline(always)]
-fn splat_f32_lane1(v: Lane4) -> Lane4 {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        Lane4(core::arch::wasm32::i8x16_shuffle::<
-            4,
-            5,
-            6,
-            7,
-            4,
-            5,
-            6,
-            7,
-            4,
-            5,
-            6,
-            7,
-            4,
-            5,
-            6,
-            7,
-        >(v.0, v.0))
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        Lane4::splat_f32(v.to_f32s()[1])
-    }
-}
-
-/// Broadcasts lane 2 of a `Lane4` to all four lanes.
-#[inline(always)]
-fn splat_f32_lane2(v: Lane4) -> Lane4 {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        Lane4(core::arch::wasm32::i8x16_shuffle::<
-            8,
-            9,
-            10,
-            11,
-            8,
-            9,
-            10,
-            11,
-            8,
-            9,
-            10,
-            11,
-            8,
-            9,
-            10,
-            11,
-        >(v.0, v.0))
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        Lane4::splat_f32(v.to_f32s()[2])
-    }
-}
-
-/// Broadcasts lane 3 of a `Lane4` to all four lanes.
-#[inline(always)]
-fn splat_f32_lane3(v: Lane4) -> Lane4 {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        Lane4(core::arch::wasm32::i8x16_shuffle::<
-            12,
-            13,
-            14,
-            15,
-            12,
-            13,
-            14,
-            15,
-            12,
-            13,
-            14,
-            15,
-            12,
-            13,
-            14,
-            15,
-        >(v.0, v.0))
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        Lane4::splat_f32(v.to_f32s()[3])
-    }
-}
-
-/// Stores one VRS stage lane value into a slot, blending when `KEEP` is set.
-#[inline(always)]
-fn store_vrs_stage_lane<const KEEP: bool>(dst: &mut Lane4, val: Lane4, keep: Lane4) {
-    *dst = if KEEP {
-        Lane4::select(keep, val, *dst)
-    } else {
-        val
-    };
-}
-
-/// Writes interleaved `(a, d1, d2)` varying triples into one VRS stage slot. Four triples
-/// (12 floats) are read as three 16-byte loads, cutting one bounds check per varying.
-#[inline(always)]
-fn write_vrs_stage_slot<const KEEP: bool>(
-    src: &[f32],
-    fs_in: &mut [Lane16],
-    slot: usize,
-    pw1: Lane4,
-    pw2: Lane4,
-    keep: Lane4,
-) {
-    let n = (src.len() / 3).min(fs_in.len());
-    let Some(src) = src.get(..n * 3) else {
-        return;
-    };
-    let Some(fs_in) = fs_in.get_mut(..n) else {
-        return;
-    };
-    let blocks = n / 4;
-    let (head, tail) = src.split_at(blocks * 12);
-    let (fs_head, fs_tail) = fs_in.split_at_mut(blocks * 4);
-    for (chunk, outs) in head.chunks_exact(12).zip(fs_head.chunks_exact_mut(4)) {
-        let &[a0, d10, d20, a1, d11, d21, a2, d12, d22, a3, d13, d23] = chunk else {
-            continue;
-        };
-        let l0 = Lane4::from_f32s(a0, d10, d20, a1);
-        let l1 = Lane4::from_f32s(d11, d21, a2, d12);
-        let l2 = Lane4::from_f32s(d22, a3, d13, d23);
-        let vals = [
-            splat_f32_lane0(l0)
-                .add(splat_f32_lane1(l0).mul(pw1))
-                .add(splat_f32_lane2(l0).mul(pw2)),
-            splat_f32_lane3(l0)
-                .add(splat_f32_lane0(l1).mul(pw1))
-                .add(splat_f32_lane1(l1).mul(pw2)),
-            splat_f32_lane2(l1)
-                .add(splat_f32_lane3(l1).mul(pw1))
-                .add(splat_f32_lane0(l2).mul(pw2)),
-            splat_f32_lane1(l2)
-                .add(splat_f32_lane2(l2).mul(pw1))
-                .add(splat_f32_lane3(l2).mul(pw2)),
-        ];
-        let [o0, o1, o2, o3] = outs else {
-            continue;
-        };
-        store_vrs_stage_lane::<KEEP>(&mut o0.0[slot], vals[0], keep);
-        store_vrs_stage_lane::<KEEP>(&mut o1.0[slot], vals[1], keep);
-        store_vrs_stage_lane::<KEEP>(&mut o2.0[slot], vals[2], keep);
-        store_vrs_stage_lane::<KEEP>(&mut o3.0[slot], vals[3], keep);
-    }
-    for (v, out) in tail.chunks_exact(3).zip(fs_tail.iter_mut()) {
-        let [a, d1, d2] = v else {
-            continue;
-        };
-        let val = Lane4::splat_f32(*a)
-            .add(Lane4::splat_f32(*d1).mul(pw1))
-            .add(Lane4::splat_f32(*d2).mul(pw2));
-        store_vrs_stage_lane::<KEEP>(&mut out.0[slot], val, keep);
-    }
-}
-
 impl<'a> Raster<'a> {
     /// Covered interior super-quad with depth and SIMD early-Z: every sub-quad is inside the
     /// triangle box, so coverage is fixed and the four sub-quads share two row edge terms.
@@ -372,10 +178,6 @@ impl<'a> Raster<'a> {
         let tile_y = tile.y;
         let mut rows = self.batch.vrs_rows;
         for lane in 0..lane_count {
-            #[cfg(test)]
-            {
-                self.vrs_sub_quads += 1;
-            }
             let odd_x = lane & 1 != 0;
             let bot_y = lane & 2 != 0;
             let qx = sx + ((lane as i32 & 1) << 1);
@@ -456,24 +258,6 @@ impl<'a> Raster<'a> {
         let ec0 = self.consts.ec[0];
         let ec2 = self.consts.ec[2];
         let inv_area = self.consts.inv_area;
-        let zc = if needs_z {
-            self.consts.zc
-        } else {
-            [Lane4::zero(); 3]
-        };
-        let (ea1, eb1, ec1, eth0, eth1, eth2) = if covered {
-            let zero = Lane4::zero();
-            (zero, zero, zero, zero, zero, zero)
-        } else {
-            (
-                self.consts.ea[1],
-                self.consts.eb[1],
-                self.consts.ec[1],
-                self.consts.eth[0],
-                self.consts.eth[1],
-                self.consts.eth[2],
-            )
-        };
         let Some(cache) = self.cache.as_deref() else {
             return self.vrs_eval_superquad_no_cache(
                 tri, sx, sy, x0, y0, x1, y1, flags, lane_count, LEQUAL,
@@ -497,8 +281,13 @@ impl<'a> Raster<'a> {
             let mut cov_bits = if covered {
                 0xF
             } else {
-                let e1 = xs.mul(ea1).add(eb1.mul(ys).add(ec1));
-                e0.ge(eth0).and(e1.ge(eth1)).and(e2.ge(eth2)).bitmask()
+                let e1 = xs
+                    .mul(self.consts.ea[1])
+                    .add(self.consts.eb[1].mul(ys).add(self.consts.ec[1]));
+                e0.ge(self.consts.eth[0])
+                    .and(e1.ge(self.consts.eth[1]))
+                    .and(e2.ge(self.consts.eth[2]))
+                    .bitmask()
             };
             if cov_bits != 0 && !interior {
                 if qx < x0 {
@@ -535,7 +324,7 @@ impl<'a> Raster<'a> {
                 }
             };
             let z = if needs_z {
-                interp_depth_lane(&zc, w1, w2, bias)
+                interp_depth_lane(&self.consts.zc, w1, w2, bias)
             } else {
                 Lane4::zero()
             };
@@ -544,13 +333,7 @@ impl<'a> Raster<'a> {
             self.batch.vrs_depth[at] = z;
             let ok_bits = if use_simd_depth && cov_bits != 0 {
                 let zl = sanitize_depth_lane(z);
-                let cur = if interior {
-                    let col = (qx - tile.x) as usize;
-                    let row = (qy - tile.y) as usize;
-                    load_depth_quad_tile_interior(cache, row * TILE_STRIDE + col)
-                } else {
-                    load_depth_quad_masked(cache, tile, qx, qy)
-                };
+                let cur = load_depth_quad_masked(cache, tile, qx, qy);
                 let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
                 cov_bits & pass.bitmask()
             } else {
@@ -964,7 +747,7 @@ impl<'a> Raster<'a> {
                 let full_sq = interior && full_x0 < full_x1 && sx >= full_x0 && sx < full_x1;
                 let flags = if full_sq { flags | 1 } else { flags };
                 let code = usize::from(lequal);
-                let any_ok = if flags & 1 != 0 && interior && needs_z && has_pixel_test && simd_z {
+                let any_ok = if covered && interior && needs_z && has_pixel_test && simd_z {
                     VRS_EVAL_COVERED[code](self, tri, sx, sy, lane_count)
                 } else {
                     VRS_EVAL[code](self, tri, sx, sy, x0, y0, x1, y1, flags, lane_count)
@@ -1102,14 +885,12 @@ impl<'a> Raster<'a> {
             .add(Lane4::splat_f32(tri.depth_bias));
         self.batch.vrs_stage_len = 0;
         if lo == 0 && len == 4 {
-            write_vrs_stage_slot::<false>(
-                src,
-                &mut self.batch.fs_in,
-                slot,
-                pw1,
-                pw2,
-                Lane4::zero(),
-            );
+            for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
+                let [a, d1, d2] = v else { continue };
+                out.0[slot] = Lane4::splat_f32(*a)
+                    .add(Lane4::splat_f32(*d1).mul(pw1))
+                    .add(Lane4::splat_f32(*d2).mul(pw2));
+            }
             self.batch.depth[slot] = depth;
             return;
         }
@@ -1119,7 +900,13 @@ impl<'a> Raster<'a> {
             lo <= 2 && hi > 2,
             lo <= 3 && hi > 3,
         ]);
-        write_vrs_stage_slot::<true>(src, &mut self.batch.fs_in, slot, pw1, pw2, keep);
+        for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
+            let [a, d1, d2] = v else { continue };
+            let val = Lane4::splat_f32(*a)
+                .add(Lane4::splat_f32(*d1).mul(pw1))
+                .add(Lane4::splat_f32(*d2).mul(pw2));
+            out.0[slot] = Lane4::select(keep, val, out.0[slot]);
+        }
         self.batch.depth[slot] = Lane4::select(keep, depth, self.batch.depth[slot]);
     }
 
@@ -1428,247 +1215,6 @@ impl<'a> Raster<'a> {
 mod tests {
     use super::super::tile_walk_zless::tests::{prep_tri, walk_box};
     use super::*;
-    use crate::shader::compile_and_link;
-    use crate::shader::ir::{GlApi, NullSampler};
-    use crate::target::{BlendFactor, BlendState, DepthState};
-
-    fn overlap_program(vec2: bool) -> CompiledProgram {
-        let (vs, fs) = if vec2 {
-            (
-                r#"
-precision highp float;
-attribute vec2 a_pos;
-attribute vec2 a_uv;
-varying vec2 v_uv;
-void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }
-"#,
-                r#"
-precision highp float;
-varying vec2 v_uv;
-void main() { gl_FragColor = vec4(abs(v_uv), 0.5, 1.0); }
-"#,
-            )
-        } else {
-            (
-                r#"
-precision highp float;
-attribute vec2 a_pos;
-attribute vec4 a_color;
-varying vec4 v_color;
-void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
-"#,
-                r#"
-precision highp float;
-varying vec4 v_color;
-void main() { gl_FragColor = vec4(abs(v_color.rgb), v_color.a); }
-"#,
-            )
-        };
-        compile_and_link(vs, fs, GlApi::WebGl1, &[]).expect("program links")
-    }
-
-    fn clip_color(x: f32, y: f32, z: f32, color: [f32; 4]) -> ClipVertex {
-        let mut v = ClipVertex {
-            clip: [x, y, z, 1.0],
-            point_size: 1.0,
-            varyings: [0.0; MAX_VARYING_SLOTS],
-        };
-        v.varyings[..4].copy_from_slice(&color);
-        v
-    }
-
-    fn clip_uv(x: f32, y: f32, z: f32, uv: [f32; 2]) -> ClipVertex {
-        let mut v = ClipVertex {
-            clip: [x, y, z, 1.0],
-            point_size: 1.0,
-            varyings: [0.0; MAX_VARYING_SLOTS],
-        };
-        v.varyings[..2].copy_from_slice(&uv);
-        v
-    }
-
-    /// A triangle far larger than the viewport, so every tile's clipped box is inside it.
-    fn big_tri_color(z: f32, color: [f32; 4]) -> [ClipVertex; 3] {
-        [
-            clip_color(-2.0, -2.0, z, color),
-            clip_color(5.0, -2.0, z, color),
-            clip_color(-2.0, 5.0, z, color),
-        ]
-    }
-
-    fn big_tri_uv(z: f32, uv: [f32; 2]) -> [ClipVertex; 3] {
-        [
-            clip_uv(-2.0, -2.0, z, uv),
-            clip_uv(5.0, -2.0, z, uv),
-            clip_uv(-2.0, 5.0, z, uv),
-        ]
-    }
-
-    fn render_overlap(
-        prog: &CompiledProgram,
-        st: &DrawState,
-        verts: &[ClipVertex],
-        vrs: bool,
-    ) -> (RenderTarget, usize) {
-        let mut t = RenderTarget::new(8, 6, true, true).expect("target");
-        let mut raster = Rasterizer::new();
-        raster.set_vrs_2x2(vrs);
-        raster.set_front_to_back_sort(false);
-        let mut vm = ShaderVm::new();
-        raster.draw_primitives(
-            PrimitiveMode::Triangles,
-            verts,
-            prog,
-            &[],
-            &NullSampler,
-            st,
-            &mut t,
-            &mut vm,
-        );
-        (t, raster.vrs_quads_pushed)
-    }
-
-    fn overlap_state(blend: Option<BlendState>, depth_write: bool) -> DrawState {
-        DrawState {
-            viewport: Rect {
-                x: 0,
-                y: 0,
-                w: 8,
-                h: 6,
-            },
-            depth: DepthState {
-                test_enabled: true,
-                write_mask: depth_write,
-                func: CompareFunc::Less,
-                ..DepthState::default()
-            },
-            blend: blend.unwrap_or_default(),
-            ..DrawState::default()
-        }
-    }
-
-    #[test]
-    pub(super) fn vrs_covered_read_only_depth_overlap_matches_exact() {
-        let prog = overlap_program(false);
-        let blend = BlendState {
-            enabled: true,
-            src_rgb: BlendFactor::SrcAlpha,
-            dst_rgb: BlendFactor::OneMinusSrcAlpha,
-            src_alpha: BlendFactor::One,
-            dst_alpha: BlendFactor::OneMinusSrcAlpha,
-            ..BlendState::default()
-        };
-        let st = overlap_state(Some(blend), false);
-        let mut verts = Vec::new();
-        verts.extend_from_slice(&big_tri_color(-0.5, [1.0, 0.0, 0.0, 0.5]));
-        verts.extend_from_slice(&big_tri_color(0.5, [0.0, 0.0, 1.0, 0.5]));
-        let (exact, exact_pushed) = render_overlap(&prog, &st, &verts, false);
-        let (vrs, pushed) = render_overlap(&prog, &st, &verts, true);
-        assert_eq!(exact_pushed, 0, "exact path must not queue VRS centres");
-        assert!(
-            pushed >= 20,
-            "VRS covered path must queue both triangles' quads"
-        );
-        assert_eq!(
-            exact.primary_rgba8(),
-            vrs.primary_rgba8(),
-            "read-only depth overlap changed blended color"
-        );
-        assert_eq!(exact.depth, vrs.depth, "read-only depth plane changed");
-        let bytes = vrs.primary_rgba8().expect("rgba8");
-        assert!(
-            bytes.chunks_exact(4).all(|px| px[3] > 0),
-            "both blended triangles must cover the viewport"
-        );
-    }
-
-    #[test]
-    pub(super) fn vrs_covered_depth_write_overlap_flushes_between_triangles() {
-        let prog = overlap_program(false);
-        let blend = BlendState {
-            enabled: true,
-            src_rgb: BlendFactor::SrcAlpha,
-            dst_rgb: BlendFactor::OneMinusSrcAlpha,
-            src_alpha: BlendFactor::One,
-            dst_alpha: BlendFactor::OneMinusSrcAlpha,
-            ..BlendState::default()
-        };
-        for near_first in [false, true] {
-            let st = overlap_state(Some(blend), true);
-            let near = big_tri_color(-0.5, [1.0, 0.0, 0.0, 1.0]);
-            let far = big_tri_color(0.5, [0.0, 1.0, 0.0, 1.0]);
-            let mut verts = Vec::new();
-            if near_first {
-                verts.extend_from_slice(&near);
-                verts.extend_from_slice(&far);
-            } else {
-                verts.extend_from_slice(&far);
-                verts.extend_from_slice(&near);
-            }
-            let (exact, _) = render_overlap(&prog, &st, &verts, false);
-            let (vrs, pushed) = render_overlap(&prog, &st, &verts, true);
-            assert!(
-                pushed >= 12,
-                "VRS covered path must queue the nearer triangle's quads: {pushed}"
-            );
-            if !near_first {
-                assert!(
-                    pushed >= 20,
-                    "far-first order must also queue the far triangle: {pushed}"
-                );
-            }
-            assert_eq!(
-                exact.primary_rgba8(),
-                vrs.primary_rgba8(),
-                "depth-write overlap near_first={near_first} color diverged"
-            );
-            assert_eq!(
-                exact.depth, vrs.depth,
-                "depth-write overlap near_first={near_first} depth diverged"
-            );
-            let bytes = vrs.primary_rgba8().expect("rgba8");
-            assert!(
-                bytes
-                    .chunks_exact(4)
-                    .all(|px| px.iter().zip([255, 0, 0, 255]).all(|(a, b)| *a == b)),
-                "near red triangle must win near_first={near_first}"
-            );
-            let depth = vrs.depth.expect("depth plane");
-            assert!(
-                depth.iter().all(|&z| (z - 0.25).abs() < 1e-6),
-                "near depth must win near_first={near_first}"
-            );
-        }
-    }
-
-    #[test]
-    pub(super) fn vrs_covered_read_only_depth_overlap_vec2_matches_exact() {
-        let prog = overlap_program(true);
-        let blend = BlendState {
-            enabled: true,
-            src_rgb: BlendFactor::SrcAlpha,
-            dst_rgb: BlendFactor::OneMinusSrcAlpha,
-            src_alpha: BlendFactor::One,
-            dst_alpha: BlendFactor::OneMinusSrcAlpha,
-            ..BlendState::default()
-        };
-        let st = overlap_state(Some(blend), false);
-        let mut verts = Vec::new();
-        verts.extend_from_slice(&big_tri_uv(-0.5, [0.25, 0.5]));
-        verts.extend_from_slice(&big_tri_uv(0.5, [0.75, 0.25]));
-        let (exact, _) = render_overlap(&prog, &st, &verts, false);
-        let (vrs, pushed) = render_overlap(&prog, &st, &verts, true);
-        assert!(
-            pushed >= 20,
-            "VRS covered path must queue both triangles' quads"
-        );
-        assert_eq!(
-            exact.primary_rgba8(),
-            vrs.primary_rgba8(),
-            "vec2 varying overlap changed blended color"
-        );
-        assert_eq!(exact.depth, vrs.depth, "vec2 varying overlap changed depth");
-    }
 
     #[test]
     pub(super) fn small_clipped_triangles_take_fast_unclipped_aabb_walk() {
