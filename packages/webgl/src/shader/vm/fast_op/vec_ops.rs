@@ -1023,10 +1023,260 @@ fn exec_sub_abs_max_marker(regs: &mut FastRegs, op: FastOp) {
     regs.wr(max_dst, v);
 }
 
+/// Marker bits in the immediate of the shared math-pair tags; each marker routes to its own
+/// outlined handler so `run` dispatches every super-op through `exec_cold_math_pair`.
+pub(super) const MARK_MULADD_SQRT: u16 = 0x0100;
+pub(super) const MARK_STEP_MUL: u16 = 0x0200;
+pub(super) const MARK_ADD_CMP: u16 = 0x0400;
+pub(super) const MARK_CHAIN_MUL: u16 = 0x0100;
+pub(super) const MARK_NEG_MAX: u16 = 0x0200;
+pub(super) const MARK_ADD_STEP: u16 = 0x0400;
+pub(super) const MARK_MAX_DIV: u16 = 0x0400;
+pub(super) const MARK_DIV_CLAMP: u16 = 0x0400;
+pub(super) const MARK_MULADD_DIV: u16 = 0x0800;
+pub(super) const MARK_MUL_MULADD: u16 = 0x1000;
+pub(super) const FLAG_MULADD_MUL_LEFT: u16 = 0x2000;
+pub(super) const MARK_MULADD_SQRT3: u16 = 0x4000;
+pub(super) const MARK_DIV_MIX_CHAIN: u16 = 0x8000;
+pub(super) const MARK_MULADD_CHAIN_MUL: u16 = 0x8000;
+
+#[inline(always)]
+fn step_one(edge: Lane16, x: Lane16) -> Lane16 {
+    x.ge(edge).and(Lane16::splat_f32(1.0))
+}
+
+/// Handles the marker-encoded math pair and chain super-ops; false for the original tags so
+/// `exec_cold_math_pair` keeps their paths unchanged.
+fn exec_marked_math_pair(regs: &mut FastRegs, op: FastOp) -> bool {
+    let imm = op.imm();
+    let marker = imm & 0xFF00;
+    let flags = imm & 0x00FF;
+    match op.tag() {
+        Tag::SubMin => {
+            if marker == MARK_MULADD_SQRT {
+                let t = regs
+                    .rd(u16::from(op.b()))
+                    .mul_add(regs.rd(u16::from(op.c())), regs.rd(u16::from(op.d())));
+                regs.wr(u16::from(op.a()), t);
+                regs.wr(u16::from(op.e()), t.sqrt());
+                return true;
+            }
+            if marker == MARK_STEP_MUL {
+                let s = step_one(regs.rd(u16::from(op.b())), regs.rd(u16::from(op.c())));
+                regs.wr(u16::from(op.a()), s);
+                let other = if op.e() == op.a() {
+                    s
+                } else {
+                    regs.rd(u16::from(op.e()))
+                };
+                let v = if flags & 1 != 0 {
+                    s.mul(other)
+                } else {
+                    other.mul(s)
+                };
+                regs.wr(u16::from(op.d()), v);
+                return true;
+            }
+            if marker == MARK_ADD_CMP {
+                let t = regs.rd(u16::from(op.b())).add(regs.rd(u16::from(op.c())));
+                regs.wr(u16::from(op.a()), t);
+                let other = if op.e() == op.a() {
+                    t
+                } else {
+                    regs.rd(u16::from(op.e()))
+                };
+                let (left, right) = if flags & 1 != 0 {
+                    (t, other)
+                } else {
+                    (other, t)
+                };
+                let v = if flags & 2 != 0 {
+                    left.gt(right)
+                } else {
+                    left.lt(right)
+                };
+                regs.wr(u16::from(op.d()), v);
+                return true;
+            }
+            false
+        }
+        Tag::SubMax => {
+            if marker == MARK_CHAIN_MUL {
+                let t = regs.rd(u16::from(op.b())).mul(regs.rd(u16::from(op.c())));
+                regs.wr(u16::from(op.a()), t);
+                let other = if op.e() == op.a() {
+                    t
+                } else {
+                    regs.rd(u16::from(op.e()))
+                };
+                let v = if flags & 1 != 0 {
+                    t.mul(other)
+                } else {
+                    other.mul(t)
+                };
+                regs.wr(u16::from(op.d()), v);
+                return true;
+            }
+            if marker == MARK_NEG_MAX {
+                let t = regs.rd(u16::from(op.b())).neg();
+                regs.wr(u16::from(op.a()), t);
+                let other = if op.d() == op.a() {
+                    t
+                } else {
+                    regs.rd(u16::from(op.d()))
+                };
+                let v = if flags & 1 != 0 {
+                    t.max(other)
+                } else {
+                    other.max(t)
+                };
+                regs.wr(u16::from(op.c()), v);
+                return true;
+            }
+            if marker == MARK_ADD_STEP {
+                let t = regs.rd(u16::from(op.b())).add(regs.rd(u16::from(op.c())));
+                regs.wr(u16::from(op.a()), t);
+                let other = if op.e() == op.a() {
+                    t
+                } else {
+                    regs.rd(u16::from(op.e()))
+                };
+                let v = if flags & 1 != 0 {
+                    step_one(t, other)
+                } else {
+                    step_one(other, t)
+                };
+                regs.wr(u16::from(op.d()), v);
+                return true;
+            }
+            false
+        }
+        Tag::DivLt => {
+            if imm >> 8 != MARK_MAX_DIV >> 8 {
+                return false;
+            }
+            let m = regs.rd(u16::from(op.d())).max(regs.rd(u16::from(op.e())));
+            regs.wr(u16::from(op.c()), m);
+            let num = if op.b() == op.c() {
+                m
+            } else {
+                regs.rd(u16::from(op.b()))
+            };
+            regs.wr(u16::from(op.a()), num.div(m));
+            true
+        }
+        Tag::MaxMin => {
+            let hi = imm >> 8;
+            if hi & (MARK_MULADD_CHAIN_MUL >> 8) != 0 {
+                let t = regs
+                    .rd(u16::from(op.b()))
+                    .mul_add(regs.rd(u16::from(op.c())), regs.rd(u16::from(op.d())));
+                regs.wr(u16::from(op.a()), t);
+                let other_reg = u16::from(flags as u8);
+                let other = if other_reg == u16::from(op.a()) {
+                    t
+                } else {
+                    regs.rd(other_reg)
+                };
+                let (left, right) = if imm & FLAG_MULADD_MUL_LEFT != 0 {
+                    (t, other)
+                } else {
+                    (other, t)
+                };
+                regs.wr(u16::from(op.e()), left.mul(right));
+                return true;
+            }
+            if hi & (MARK_MULADD_SQRT3 >> 8) != 0 {
+                let sq = regs.rd(u16::from(op.b()));
+                let t = sq.mul(sq);
+                regs.wr(u16::from(op.a()), t);
+                let other = if op.d() == op.a() {
+                    t
+                } else {
+                    regs.rd(u16::from(op.d()))
+                };
+                let addend_reg = u16::from(flags as u8);
+                let addend = if addend_reg == u16::from(op.a()) {
+                    t
+                } else {
+                    regs.rd(addend_reg)
+                };
+                let (left, right) = if imm & FLAG_MULADD_MUL_LEFT != 0 {
+                    (t, other)
+                } else {
+                    (other, t)
+                };
+                let v = left.mul_add(right, addend);
+                regs.wr(u16::from(op.c()), v);
+                regs.wr(u16::from(op.e()), v.sqrt());
+                return true;
+            }
+            if marker == MARK_DIV_CLAMP {
+                let q = regs.rd(u16::from(op.b())).div(regs.rd(u16::from(op.c())));
+                regs.wr(u16::from(op.a()), q);
+                let lo = if op.e() == op.a() {
+                    q
+                } else {
+                    regs.rd(u16::from(op.e()))
+                };
+                let hi_reg = u16::from(flags as u8);
+                let hi = if hi_reg == u16::from(op.a()) {
+                    q
+                } else {
+                    regs.rd(hi_reg)
+                };
+                regs.wr(u16::from(op.d()), q.max(lo).min(hi));
+                return true;
+            }
+            if marker == MARK_MULADD_DIV {
+                let t = regs
+                    .rd(u16::from(op.b()))
+                    .mul_add(regs.rd(u16::from(op.c())), regs.rd(u16::from(op.d())));
+                regs.wr(u16::from(op.a()), t);
+                let num_reg = u16::from(flags as u8);
+                let num = if num_reg == u16::from(op.a()) {
+                    t
+                } else {
+                    regs.rd(num_reg)
+                };
+                regs.wr(u16::from(op.e()), num.div(t));
+                return true;
+            }
+            if hi == MARK_MUL_MULADD >> 8 || hi == (MARK_MUL_MULADD | FLAG_MULADD_MUL_LEFT) >> 8 {
+                let t = regs.rd(u16::from(op.b())).mul(regs.rd(u16::from(op.c())));
+                regs.wr(u16::from(op.a()), t);
+                let other = if op.e() == op.a() {
+                    t
+                } else {
+                    regs.rd(u16::from(op.e()))
+                };
+                let addend_reg = u16::from(flags as u8);
+                let addend = if addend_reg == u16::from(op.a()) {
+                    t
+                } else {
+                    regs.rd(addend_reg)
+                };
+                let (left, right) = if hi & 0x20 != 0 {
+                    (t, other)
+                } else {
+                    (other, t)
+                };
+                regs.wr(u16::from(op.d()), left.mul_add(right, addend));
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Fused `MulAddUnaryMulFract`-style non-hot math pairs kept out of the dispatch loop.
 #[inline(never)]
 pub(super) fn exec_cold_math_pair(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     let mut regs = FastRegs(regs);
+    if exec_marked_math_pair(&mut regs, op) {
+        return;
+    }
     if op.tag() == Tag::DivLt && op.imm() & 0xFF00 != 0 {
         exec_cmp_or_marker(&mut regs, op);
         return;

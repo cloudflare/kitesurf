@@ -4,6 +4,11 @@
 
 use super::super::SELF_SEED_SCORE;
 use super::math_ops::dot3_disjoint;
+use super::vec_ops::{
+    FLAG_MULADD_MUL_LEFT, MARK_ADD_CMP, MARK_ADD_STEP, MARK_CHAIN_MUL, MARK_DIV_CLAMP,
+    MARK_DIV_MIX_CHAIN, MARK_MAX_DIV, MARK_MULADD_CHAIN_MUL, MARK_MULADD_DIV, MARK_MULADD_SQRT,
+    MARK_MULADD_SQRT3, MARK_MUL_MULADD, MARK_NEG_MAX, MARK_STEP_MUL,
+};
 use super::{FastOp, Tag};
 use crate::shader::ir::{CmpOp, VecBinOp, VecUnOp};
 
@@ -562,6 +567,186 @@ fn fuse_pair(a: FastOp, b: FastOp, next: u8) -> Option<FastOp> {
             b.b(),
             0,
         )),
+        // Marker-encoded pairs share the outlined math-pair arm so `run` gains no new dispatch
+        // arms; each handler preserves the sequential register reads and writes.
+        (Tag::MulAdd, Tag::Sqrt) if b.b() == a.a() => Some(FastOp::new(
+            Tag::SubMin,
+            a.a(),
+            a.b(),
+            a.c(),
+            a.d(),
+            b.a(),
+            MARK_MULADD_SQRT,
+        )),
+        (Tag::Step, Tag::Mul) if b.b() == a.a() || b.c() == a.a() => {
+            let step_dst = a.a();
+            let (other, left) = if b.b() == step_dst {
+                (b.c(), 1u16)
+            } else {
+                (b.b(), 0u16)
+            };
+            Some(FastOp::new(
+                Tag::SubMin,
+                a.a(),
+                a.b(),
+                a.c(),
+                b.a(),
+                other,
+                MARK_STEP_MUL | left,
+            ))
+        }
+        (Tag::Add, Tag::Gt) | (Tag::Add, Tag::Lt) if b.b() == a.a() || b.c() == a.a() => {
+            let add_dst = a.a();
+            let (other, left) = if b.b() == add_dst {
+                (b.c(), 1u16)
+            } else {
+                (b.b(), 0u16)
+            };
+            let kind = if b.tag() == Tag::Gt { 2u16 } else { 0u16 };
+            Some(FastOp::new(
+                Tag::SubMin,
+                a.a(),
+                a.b(),
+                a.c(),
+                b.a(),
+                other,
+                MARK_ADD_CMP | left | kind,
+            ))
+        }
+        (Tag::Mul, Tag::Mul) if b.b() == a.a() || b.c() == a.a() => {
+            let dst1 = a.a();
+            let (other, left) = if b.b() == dst1 {
+                (b.c(), 1u16)
+            } else {
+                (b.b(), 0u16)
+            };
+            if other == a.b() || other == a.c() {
+                return None;
+            }
+            Some(FastOp::new(
+                Tag::SubMax,
+                a.a(),
+                a.b(),
+                a.c(),
+                b.a(),
+                other,
+                MARK_CHAIN_MUL | left,
+            ))
+        }
+        (Tag::Neg, Tag::Max) if b.b() == a.a() || b.c() == a.a() => {
+            let neg_dst = a.a();
+            let (other, first) = if b.b() == neg_dst {
+                (b.c(), 1u16)
+            } else {
+                (b.b(), 0u16)
+            };
+            Some(FastOp::new(
+                Tag::SubMax,
+                a.a(),
+                a.b(),
+                b.a(),
+                other,
+                0,
+                MARK_NEG_MAX | first,
+            ))
+        }
+        (Tag::Add, Tag::Step) if b.b() == a.a() || b.c() == a.a() => {
+            let add_dst = a.a();
+            let (other, is_edge) = if b.b() == add_dst {
+                (b.c(), 1u16)
+            } else {
+                (b.b(), 0u16)
+            };
+            Some(FastOp::new(
+                Tag::SubMax,
+                a.a(),
+                a.b(),
+                a.c(),
+                b.a(),
+                other,
+                MARK_ADD_STEP | is_edge,
+            ))
+        }
+        (Tag::Max, Tag::Div) if b.c() == a.a() => Some(FastOp::new(
+            Tag::DivLt,
+            b.a(),
+            b.b(),
+            a.a(),
+            a.b(),
+            a.c(),
+            MARK_MAX_DIV,
+        )),
+        (Tag::Div, Tag::Clamp) if b.b() == a.a() => Some(FastOp::new(
+            Tag::MaxMin,
+            a.a(),
+            a.b(),
+            a.c(),
+            b.a(),
+            b.c(),
+            MARK_DIV_CLAMP | u16::from(b.d()),
+        )),
+        (Tag::MulAdd, Tag::Div) if b.c() == a.a() => Some(FastOp::new(
+            Tag::MaxMin,
+            a.a(),
+            a.b(),
+            a.c(),
+            a.d(),
+            b.a(),
+            MARK_MULADD_DIV | u16::from(b.b()),
+        )),
+        (Tag::MulAdd, Tag::Mul) if b.b() == a.a() || b.c() == a.a() => {
+            let ma_dst = a.a();
+            let (other, left) = if b.b() == ma_dst {
+                (b.c(), 1u16)
+            } else {
+                (b.b(), 0u16)
+            };
+            let flag = if left != 0 { FLAG_MULADD_MUL_LEFT } else { 0 };
+            Some(FastOp::new(
+                Tag::MaxMin,
+                a.a(),
+                a.b(),
+                a.c(),
+                a.d(),
+                b.a(),
+                MARK_MULADD_CHAIN_MUL | flag | u16::from(other),
+            ))
+        }
+        (Tag::Mul, Tag::MulAdd)
+            if next != Tag::UnaryMath && b.d() != a.a() && (b.b() == a.a() || b.c() == a.a()) =>
+        {
+            let dst1 = a.a();
+            let left = b.b() == dst1;
+            let other = if left { b.c() } else { b.b() };
+            let flag = if left { FLAG_MULADD_MUL_LEFT } else { 0 };
+            Some(FastOp::new(
+                Tag::MaxMin,
+                a.a(),
+                a.b(),
+                a.c(),
+                b.a(),
+                other,
+                MARK_MUL_MULADD | flag | u16::from(b.d()),
+            ))
+        }
+        (Tag::VecClampS, Tag::Sample2DShadow)
+            if a.e() == 2
+                && a.a() != u8::MAX
+                && b.imm() == 0
+                && b.e() < 0x80
+                && b.b() == a.a()
+                && b.c() == a.a().wrapping_add(1) =>
+        {
+            Some(FastOp::new(
+                Tag::Sample2DShadow,
+                b.a(),
+                a.a(),
+                a.b(),
+                b.d(),
+                b.e() | 0x80,
+                u16::from(a.c()) | (u16::from(a.d()) << 8),
+            ))
+        }
         _ => None,
     }
 }
@@ -610,6 +795,28 @@ fn fuse_triple(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
             ));
         }
         return None;
+    }
+    // Squaring `Mul`, a `MulAdd` that multiplies by that square, and `Sqrt` of the result keep
+    // the square, product and root in locals instead of round-tripping through the register file.
+    if a.tag() == Tag::Mul
+        && b.tag() == Tag::MulAdd
+        && c.tag() == Tag::Sqrt
+        && a.b() == a.c()
+        && c.b() == b.a()
+        && (b.b() == a.a() || b.c() == a.a())
+    {
+        let left = b.b() == a.a();
+        let other = if left { b.c() } else { b.b() };
+        let flag = if left { FLAG_MULADD_MUL_LEFT } else { 0 };
+        return Some(FastOp::new(
+            Tag::MaxMin,
+            a.a(),
+            a.b(),
+            b.a(),
+            other,
+            c.a(),
+            MARK_MULADD_SQRT3 | flag | u16::from(b.d()),
+        ));
     }
     // Three consecutive `pow`s over contiguous register windows with one shared exponent
     // collapse into one `BinaryMath` word with a nonzero `e` count; `exec_pow_vec_fast` runs
@@ -1008,6 +1215,35 @@ fn fuse_vec_bin_smooth_u(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
     ))
 }
 
+/// Fuses `VecBin Mul`, `VecBinS Div` of that result and a `VecBinSMulAddS` mix of the division
+/// result into one chain whose next two words carry the original `VecBinS` and `VecBinSMulAddS`.
+fn fuse_vec_bin_div_mix_chain(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
+    if a.tag() != Tag::VecBin || b.tag() != Tag::VecBinS || c.tag() != Tag::VecBinSMulAddS {
+        return None;
+    }
+    let count = a.d();
+    if count == 0
+        || count > 4
+        || a.e() != VecBinOp::Mul as u8
+        || b.e() != VecBinOp::Div as u8
+        || b.d() != count
+        || (c.imm() as u8) != count
+        || b.b() != a.a()
+        || c.b() != b.a()
+    {
+        return None;
+    }
+    Some(FastOp::new(
+        Tag::VecBinSmoothU,
+        a.a(),
+        a.b(),
+        a.c(),
+        a.d(),
+        a.e(),
+        MARK_DIV_MIX_CHAIN,
+    ))
+}
+
 /// Fuses three scalar `Mul`s where the second multiplies the first result and the third squares
 /// the second, keeping the intermediate products in registers.
 fn fuse_mul_chain3(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
@@ -1338,6 +1574,18 @@ fn fuse_pass(raw: &[FastOp]) -> Option<Vec<FastOp>> {
                 continue;
             }
             if let Some(head) = fuse_vec_bin_smooth_u(raw[i], raw[i + 1], raw[i + 2]) {
+                if out.len() + 2 > u16::MAX as usize {
+                    return None;
+                }
+                let at = u16::try_from(out.len()).ok()?;
+                for k in 0..3 {
+                    out.push(if k == 0 { head } else { raw[i + k] });
+                    map[i + k] = at + k as u16;
+                }
+                i += 3;
+                continue;
+            }
+            if let Some(head) = fuse_vec_bin_div_mix_chain(raw[i], raw[i + 1], raw[i + 2]) {
                 if out.len() + 2 > u16::MAX as usize {
                     return None;
                 }

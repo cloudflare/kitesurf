@@ -8,10 +8,51 @@ use super::super::{
     RegFile, FAST_REG_CAP,
 };
 use super::math_ops::{cmp_mask_byte, dot3, exec_mul_add_unary_sin_fast};
-use super::vec_ops::exec_vec_op_fast;
+use super::sample_ops::exec_sample_2d_shadow_cached;
+use super::vec_ops::{exec_vec_bin_s_mul_add_fast, exec_vec_op_fast, MARK_DIV_MIX_CHAIN};
 use super::{FastOp, Tag};
 use crate::math::{Lane16, Lane4};
-use crate::shader::ir::{Op, VecBinOp};
+use crate::shader::ir::{FastShadowUnit, Op, VecBinOp};
+
+/// `Sample2DShadow` with the optional fused `VecClampS` of its two uv registers. The fused form
+/// clamps into the uv registers first and then samples through the cached shadow-unit path, so
+/// register writes, active-lane merging and sampler caching match the unfused pair.
+#[inline(never)]
+pub(super) fn exec_sample_2d_shadow_dispatch<'a>(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    ctx: &Ctx<'a>,
+    active: &Lane16,
+    all_active: bool,
+    op: FastOp,
+    last_shadow: &mut Option<(u8, FastShadowUnit<'a>)>,
+) {
+    let sampler = op.e();
+    if sampler & 0x80 == 0 {
+        exec_sample_2d_shadow_cached(regs, ctx, active, all_active, op, last_shadow);
+        return;
+    }
+    let u = op.b();
+    let src = usize::from(op.c());
+    let lo_reg = usize::from(op.imm() as u8);
+    let hi_reg = usize::from((op.imm() >> 8) as u8);
+    let lo = regs[lo_reg];
+    let hi = regs[hi_reg];
+    let u_i = usize::from(u);
+    for k in 0..2usize {
+        let v = regs[src + k].max(lo).min(hi);
+        regs[u_i + k] = v;
+    }
+    let sample = FastOp::new(
+        Tag::Sample2DShadow,
+        op.a(),
+        u,
+        u.wrapping_add(1),
+        op.d(),
+        sampler & 0x7F,
+        0,
+    );
+    exec_sample_2d_shadow_cached(regs, ctx, active, all_active, sample, last_shadow);
+}
 
 /// `MulMulAddExitVecBin2`: the squared components, dot product and updated pair stay in
 /// registers, returning target, `sp` and `all_active` packed like `exec_sub_mul_masked_add_chain`.
@@ -193,6 +234,69 @@ pub(super) fn exec_sub_mul_add_chain(
     regs[usize::from(d2)] = v3;
 }
 
+/// `VecBin Mul`, `VecBinS Div` and `VecBinSMulAddS` mix chain for a two-lane projection offset:
+/// each stage keeps the original op's per-lane order and reads the previous stage's writes.
+#[inline(never)]
+fn exec_vec_bin_div_mix_chain(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    op1: FastOp,
+    op2: FastOp,
+    op3: FastOp,
+) {
+    let count = op1.d();
+    {
+        let mut regs = FastRegs(regs);
+        macro_rules! step {
+            ($i:expr) => {{
+                let i = $i;
+                let v = regs.rd(op1.rb() + i).mul(regs.rd(op1.rc() + i));
+                regs.wr(op1.ra() + i, v);
+            }};
+        }
+        if count > 0 {
+            let i = 0u16;
+            step!(i);
+        }
+        if count > 1 {
+            let i = 1u16;
+            step!(i);
+        }
+        if count > 2 {
+            let i = 2u16;
+            step!(i);
+        }
+        if count > 3 {
+            let i = 3u16;
+            step!(i);
+        }
+        let s = regs.rd(op2.rc());
+        macro_rules! step_div {
+            ($i:expr) => {{
+                let i = $i;
+                let v = regs.rd(op2.rb() + i).div(s);
+                regs.wr(op2.ra() + i, v);
+            }};
+        }
+        if count > 0 {
+            let i = 0u16;
+            step_div!(i);
+        }
+        if count > 1 {
+            let i = 1u16;
+            step_div!(i);
+        }
+        if count > 2 {
+            let i = 2u16;
+            step_div!(i);
+        }
+        if count > 3 {
+            let i = 3u16;
+            step_div!(i);
+        }
+    }
+    exec_vec_bin_s_mul_add_fast(regs, op3);
+}
+
 /// `VecBin Mul` square, `VecBinSMulSub` smooth term and `VecBin Mul` result over the same
 /// register window: the square and subtract result stay in locals instead of round-tripping.
 #[inline(never)]
@@ -202,6 +306,10 @@ pub(super) fn exec_vec_bin_smooth_u_chain(
     op2: FastOp,
     op3: FastOp,
 ) {
+    if op1.imm() & MARK_DIV_MIX_CHAIN != 0 {
+        exec_vec_bin_div_mix_chain(regs, op1, op2, op3);
+        return;
+    }
     let mut regs = FastRegs(regs);
     let count = op1.d();
     let src = u16::from(op1.b());
