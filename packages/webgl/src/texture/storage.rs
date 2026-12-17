@@ -2002,23 +2002,31 @@ impl Texture {
         }
     }
 
+    /// The sampler's reachable level slice of `face`, without its base dimensions.
+    pub(super) fn level_window_slice(
+        &self,
+        face: usize,
+        state: &SamplerState,
+    ) -> Option<&[MipLevel]> {
+        let levels = self.faces.get(face).filter(|l| !l.is_empty())?;
+        // The default sampler reaches the whole chain; skip the clamp math and range `get`.
+        let last = levels.len() - 1;
+        if state.base_level == 0 && state.max_level >= last {
+            return Some(levels);
+        }
+        let (base, max) = state.level_range(levels.len());
+        // `level_range` always yields a valid non-empty window; `get` keeps the range slice
+        // panic path out of the hot samplers.
+        levels.get(base..=max)
+    }
+
     /// The sampler's reachable level slice of `face` plus its base dimensions.
     pub(super) fn level_window(
         &self,
         face: usize,
         state: &SamplerState,
     ) -> Option<(&[MipLevel], (u32, u32))> {
-        let levels = self.faces.get(face).filter(|l| !l.is_empty())?;
-        // The default sampler reaches the whole chain; skip the clamp math and range `get`.
-        let last = levels.len() - 1;
-        let window = if state.base_level == 0 && state.max_level >= last {
-            levels
-        } else {
-            let (base, max) = state.level_range(levels.len());
-            // `level_range` always yields a valid non-empty window; `get` keeps the range slice
-            // panic path out of the hot samplers.
-            levels.get(base..=max)?
-        };
+        let window = self.level_window_slice(face, state)?;
         let l = window.first()?;
         Some((window, (l.width, l.height)))
     }
@@ -2252,28 +2260,28 @@ impl Texture {
     ) {
         let q = q & 3;
         let (xq, yq, zq) = (x.0[q], y.0[q], z.0[q]);
-        if let Some((face, s, t)) = cube_project_uniform(xq, yq, zq) {
+        let (face, s, t, uniform) = match cube_project_uniform(xq, yq, zq) {
+            Some((face, s, t)) => (face, s, t, true),
+            None => {
+                let (face, s, t) = cube_face_quad(xq, yq, zq);
+                (face, s, t, false)
+            }
+        };
+        // A quad that stays on one face samples 4-wide, as the non-LOD cube path does.
+        if uniform || face.eq(Lane4::splat_f32(lane0_f32(face))).mask_all() {
             let f = cube_face_index(face);
-            if let Some((window, _)) = self.level_window(f, state) {
+            if let Some(window) = self.level_window_slice(f, state) {
                 if sample_cube_face_lod_into(window, state, &s, &t, lod, q, out) {
                     return;
                 }
             }
-            let faces = [f; 4];
-            let ls = lod.0[q].to_f32s();
-            let color = self.sample_cube_lod_from_lanes(state, faces, s.to_f32s(), t.to_f32s(), ls);
-            write_quad_into(out, q, color);
-            return;
-        }
-        let (face, s, t) = cube_face_quad(xq, yq, zq);
-        let f0f = lane0_f32(face);
-        // A quad that stays on one face samples 4-wide, as the non-LOD cube path does.
-        if face.eq(Lane4::splat_f32(f0f)).mask_all() {
-            let f0 = cube_face_index(face);
-            if let Some((window, _)) = self.level_window(f0, state) {
-                if sample_cube_face_lod_into(window, state, &s, &t, lod, q, out) {
-                    return;
-                }
+            if uniform {
+                let faces = [f; 4];
+                let ls = lod.0[q].to_f32s();
+                let color =
+                    self.sample_cube_lod_from_lanes(state, faces, s.to_f32s(), t.to_f32s(), ls);
+                write_quad_into(out, q, color);
+                return;
             }
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             if sample_cube_cross_lod_into(self, state, face, &s, &t, lod, q, out) {
@@ -2804,6 +2812,277 @@ mod cube_simd_parity_tests {
             }
         }
         states
+    }
+
+    fn per_quad_lod_states() -> Vec<SamplerState> {
+        let mut states = Vec::new();
+        for wrap in [
+            WrapMode::Repeat,
+            WrapMode::ClampToEdge,
+            WrapMode::MirroredRepeat,
+        ] {
+            for mip in [
+                MipFilterMode::None,
+                MipFilterMode::Nearest,
+                MipFilterMode::Linear,
+            ] {
+                for filter in [FilterMode::Linear, FilterMode::Nearest] {
+                    states.push(SamplerState {
+                        min_filter: filter,
+                        mag_filter: filter,
+                        mip_filter: mip,
+                        wrap_s: wrap,
+                        wrap_t: wrap,
+                        ..SamplerState::default()
+                    });
+                }
+            }
+        }
+        states
+    }
+
+    fn per_quad_lod_quads() -> Vec<QuadDirs> {
+        let mut quads = Vec::new();
+        for face in 0..6 {
+            quads.push(face_quad_dirs(
+                face,
+                [-0.25, 0.125, 0.5, -0.5],
+                [-0.5, 0.25, -0.125, 0.375],
+            ));
+        }
+        quads.push((
+            [1.0, 0.5, 1.0, 0.25],
+            [0.5, 1.0, 0.25, 1.0],
+            [0.25, 0.25, 0.5, 0.5],
+        ));
+        quads.push((
+            [1.0, -1.0, 1.0, -1.0],
+            [0.125, 0.125, -0.25, -0.25],
+            [0.5, -0.5, 0.25, -0.25],
+        ));
+        quads.push((
+            [0.0, 0.0, 0.0, -0.0],
+            [0.0, -0.0, 0.0, 0.0],
+            [0.0, 0.0, -0.0, 0.0],
+        ));
+        quads.push((
+            [f32::NAN, 1.0, f32::INFINITY, -1e20],
+            [1.0, 0.0, 0.0, 0.5],
+            [0.0, 1.0, 0.0, 0.25],
+        ));
+        while quads.len() % 4 != 0 {
+            quads.push(face_quad_dirs(
+                0,
+                [-0.25, 0.125, 0.5, -0.5],
+                [-0.5, 0.25, -0.125, 0.375],
+            ));
+        }
+        quads
+    }
+
+    #[test]
+    fn per_quad_lod_matches_scalar_reference_across_faces_lods_and_seams() {
+        let quads = per_quad_lod_quads();
+        let states = per_quad_lod_states();
+        let mixed = Lane16(core::array::from_fn(|_| {
+            Lane4::from_f32s(0.0, 0.5, 1.0, 1.5)
+        }));
+        let varying_integer = Lane16(core::array::from_fn(|_| {
+            Lane4::from_f32s(0.0, 1.0, 4.0, 1.25)
+        }));
+        let lods = [
+            Lane16::splat_f32(0.0),
+            Lane16::splat_f32(0.5),
+            Lane16::splat_f32(1.0),
+            Lane16::splat_f32(1.25),
+            Lane16::splat_f32(4.0),
+            mixed,
+            varying_integer,
+            Lane16(core::array::from_fn(|_| {
+                Lane4::from_f32s(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25)
+            })),
+        ];
+        let textures = [
+            (FormatKind::U8, make_cube(FormatKind::U8, 8, 4)),
+            (FormatKind::F16, make_cube(FormatKind::F16, 8, 4)),
+            (FormatKind::F32, make_cube(FormatKind::F32, 8, 4)),
+        ];
+        for (kind, tex) in &textures {
+            for state in &states {
+                let linear = state.min_filter == FilterMode::Linear;
+                let tol = match (kind, linear) {
+                    (FormatKind::U8, true) => 1.0 / 255.0,
+                    (FormatKind::U8, false) => 0.0,
+                    (FormatKind::F16, true) | (FormatKind::F32, true) => 1e-5,
+                    (FormatKind::F16, false) | (FormatKind::F32, false) => 0.0,
+                };
+                for chunk in quads.chunks(4) {
+                    let (x16, y16, z16) = batch_lanes(chunk);
+                    for (li, lod) in lods.iter().enumerate() {
+                        let mut out = [Lane16::zero(); 4];
+                        for q in 0..4 {
+                            tex.sample_cube_lod_quad_into(
+                                state, &x16, &y16, &z16, lod, &mut out, q,
+                            );
+                            let (xq, yq, zq) = (x16.0[q], y16.0[q], z16.0[q]);
+                            let want_scalar = scalar_lod_ref(tex, state, xq, yq, zq, lod.0[q]);
+                            assert_color_close(
+                                &quad_color(&out, q),
+                                &want_scalar,
+                                tol,
+                                &format!("quadlod {kind:?} {state:?} l{li} q{q}"),
+                            );
+                            let want = tex.sample_cube_lod(state, xq, yq, zq, lod.0[q]);
+                            assert_color_close(
+                                &quad_color(&out, q),
+                                &want,
+                                tol,
+                                &format!("quadlod-api {kind:?} {state:?} l{li} q{q}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_lod_skips_high_level_and_keeps_finite_parity() {
+        let state = SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::Linear,
+            wrap_s: WrapMode::ClampToEdge,
+            wrap_t: WrapMode::ClampToEdge,
+            ..SamplerState::default()
+        };
+        let (x16, y16, z16) = batch_lanes(&per_quad_lod_quads()[0..4]);
+        let integer_lods = [0.0f32, 1.0, 2.0, 4.0];
+        let fractional = Lane16::splat_f32(1.5);
+
+        let f32_base = make_cube(FormatKind::F32, 8, 4);
+        let mut f32_variant = make_cube(FormatKind::F32, 8, 4);
+        for face in 0..6 {
+            let changed = vec![7.5f32; 2 * 2 * 4];
+            f32_variant
+                .upload_rgba32f(face, 2, 2, 2, &changed)
+                .expect("f32 high level overwrite");
+        }
+        let u8_base = make_cube(FormatKind::U8, 8, 4);
+        let mut u8_variant = make_cube(FormatKind::U8, 8, 4);
+        for face in 0..6 {
+            let changed = vec![217u8; 2 * 2 * 4];
+            u8_variant
+                .upload_2d(
+                    face,
+                    2,
+                    2,
+                    2,
+                    TexFormat::Rgba8,
+                    TexDataType::UnsignedByte,
+                    Some(&changed),
+                    UnpackParams::default(),
+                )
+                .expect("u8 high level overwrite");
+        }
+        for lod in integer_lods {
+            let l = Lane16::splat_f32(lod);
+            let mut base_f32 = [Lane16::zero(); 4];
+            let mut variant_f32 = [Lane16::zero(); 4];
+            let mut base_u8 = [Lane16::zero(); 4];
+            let mut variant_u8 = [Lane16::zero(); 4];
+            for q in 0..4 {
+                f32_base.sample_cube_lod_quad_into(&state, &x16, &y16, &z16, &l, &mut base_f32, q);
+                f32_variant.sample_cube_lod_quad_into(
+                    &state,
+                    &x16,
+                    &y16,
+                    &z16,
+                    &l,
+                    &mut variant_f32,
+                    q,
+                );
+                u8_base.sample_cube_lod_quad_into(&state, &x16, &y16, &z16, &l, &mut base_u8, q);
+                u8_variant.sample_cube_lod_quad_into(
+                    &state,
+                    &x16,
+                    &y16,
+                    &z16,
+                    &l,
+                    &mut variant_u8,
+                    q,
+                );
+                let (xq, yq, zq) = (x16.0[q], y16.0[q], z16.0[q]);
+                let want = scalar_lod_ref(&f32_base, &state, xq, yq, zq, l.0[q]);
+                assert_color_bits(
+                    &quad_color(&base_f32, q),
+                    &want,
+                    &format!("f32 integer lod {lod} q{q}"),
+                );
+                // LOD 2 selects the overwritten level 2 as its low level; other integer
+                // LODs keep the same low level across the two cubes.
+                if lod != 2.0 {
+                    assert_color_bits(
+                        &quad_color(&base_f32, q),
+                        &quad_color(&variant_f32, q),
+                        &format!("f32 high-level skip {lod} q{q}"),
+                    );
+                    assert_color_bits(
+                        &quad_color(&base_u8, q),
+                        &quad_color(&variant_u8, q),
+                        &format!("u8 high-level skip {lod} q{q}"),
+                    );
+                }
+            }
+        }
+        // Fractional LOD still reads the high level, so the changed level moves the result.
+        let mut base_frac = [Lane16::zero(); 4];
+        let mut variant_frac = [Lane16::zero(); 4];
+        for q in 0..4 {
+            f32_base.sample_cube_lod_quad_into(
+                &state,
+                &x16,
+                &y16,
+                &z16,
+                &fractional,
+                &mut base_frac,
+                q,
+            );
+            f32_variant.sample_cube_lod_quad_into(
+                &state,
+                &x16,
+                &y16,
+                &z16,
+                &fractional,
+                &mut variant_frac,
+                q,
+            );
+        }
+        assert!(base_frac[0].0[0].to_bits() != variant_frac[0].0[0].to_bits());
+        // A finite -0.0 low texel blends with a positive high texel to +0.0 at integer LOD.
+        let mut neg_zero = make_cube(FormatKind::F32, 4, 3);
+        for face in 0..6 {
+            let low = vec![-0.0f32; 2 * 2 * 4];
+            let high = vec![1.0f32; 4];
+            neg_zero
+                .upload_rgba32f(face, 1, 2, 2, &low)
+                .expect("neg-zero low level");
+            neg_zero
+                .upload_rgba32f(face, 2, 1, 1, &high)
+                .expect("positive high level");
+        }
+        let l = Lane16::splat_f32(1.0);
+        let mut got = [Lane16::zero(); 4];
+        for q in 0..4 {
+            neg_zero.sample_cube_lod_quad_into(&state, &x16, &y16, &z16, &l, &mut got, q);
+            let (xq, yq, zq) = (x16.0[q], y16.0[q], z16.0[q]);
+            let want = scalar_lod_ref(&neg_zero, &state, xq, yq, zq, l.0[q]);
+            assert_color_bits(
+                &quad_color(&got, q),
+                &want,
+                &format!("f32 signed-zero integer lod q{q}"),
+            );
+        }
     }
 
     #[test]

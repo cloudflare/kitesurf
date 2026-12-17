@@ -34,6 +34,51 @@ pub(super) fn flip_v_us(level: &MipLevel, vs: [f32; 4]) -> [f32; 4] {
     }
 }
 
+/// True when any lane of quad `q` in `out` is a negative zero.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn quad_has_neg_zero(out: &[Lane16; 4], q: usize) -> bool {
+    let q = q & 3;
+    let neg = i32x4_splat(i32::MIN);
+    let m = v128_or(
+        v128_or(i32x4_eq(out[0].0[q].0, neg), i32x4_eq(out[1].0[q].0, neg)),
+        v128_or(i32x4_eq(out[2].0[q].0, neg), i32x4_eq(out[3].0[q].0, neg)),
+    );
+    Lane4(m).mask_any()
+}
+
+/// Host replay of [`quad_has_neg_zero`].
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn quad_has_neg_zero(out: &[Lane16; 4], q: usize) -> bool {
+    let q = q & 3;
+    (0..4).any(|c| out[c].0[q].to_bits().contains(&0x8000_0000))
+}
+
+/// Truncates lane 0 of a non-negative finite vector to an index clamped to `max`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn level_index_of(v: Lane4, max: usize) -> usize {
+    let i = crate::math::trunc_i32_bounded_v128(v.0);
+    (i32x4_extract_lane::<0>(i) as u32 as usize).min(max)
+}
+
+/// Host replay of [`level_index_of`], matching the scalar saturating cast.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn level_index_of(v: Lane4, max: usize) -> usize {
+    (v.to_f32s()[0] as usize).min(max)
+}
+
+/// Lane mask of axes where all three absolute components are finite. The `i32x4_max` of the
+/// three non-negative abs bit patterns is one of the inputs, so one compare rejects NaN and
+/// infinity in every axis.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn cube_finite_axes(ax: Lane4, ay: Lane4, az: Lane4, inf: Lane4) -> Lane4 {
+    Lane4(i32x4_max(i32x4_max(ax.0, ay.0), az.0)).lt(inf)
+}
+
 /// Uniform-face cube projection: `(face, s, t)` when all four lanes select one face with a
 /// finite, non-zero major axis. `face` holds that index in every lane, matching the
 /// [`cube_face_quad`] shape so callers index it with [`cube_face_index`].
@@ -60,7 +105,10 @@ pub(super) fn cube_project_uniform(x: Lane4, y: Lane4, z: Lane4) -> Option<(Lane
     };
     // Finite components and a positive major axis reject zero, NaN and infinity, where the
     // scalar table selects face 0 at the face centre.
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     let finite = ax.lt(inf).and(ay.lt(inf)).and(az.lt(inf));
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let finite = cube_finite_axes(ax, ay, az, inf);
     if !finite.and(m.gt(zero)).mask_all() {
         return None;
     }
@@ -71,7 +119,7 @@ pub(super) fn cube_project_uniform(x: Lane4, y: Lane4, z: Lane4) -> Option<(Lane
     }
     let sign = Lane4::splat_f32(-0.0);
     let pos_sign = pos.and(sign);
-    let neg_sign = pos.not().and(sign);
+    let neg_sign = pos_sign.xor(sign);
     let (sc, tc) = match axis {
         0 => (z.xor(pos_sign), y.neg()),
         1 => (x, z.xor(neg_sign)),
@@ -359,6 +407,139 @@ pub(super) fn cube_pot_mirror_level_into(
     true
 }
 
+/// Gathers the four corner words of one POT cube quad into per-pixel vectors; each corner
+/// is built after its four masked texel loads so only four indices stay live at once.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn cube_masked_corners(
+    pixels: &[[u8; 4]],
+    mask: usize,
+    row0: v128,
+    row1: v128,
+    x0: v128,
+    x1: v128,
+) -> [v128; 4] {
+    let texel = |index: usize| u32::from_le_bytes(pixels[index & mask]);
+    let corner = |row: v128, col: v128| {
+        let idx = v128_or(row, col);
+        u32x4(
+            texel(tap_lane::<0>(idx)),
+            texel(tap_lane::<1>(idx)),
+            texel(tap_lane::<2>(idx)),
+            texel(tap_lane::<3>(idx)),
+        )
+    };
+    let c00 = corner(row0, x0);
+    let c10 = corner(row0, x1);
+    let c01 = corner(row1, x0);
+    let c11 = corner(row1, x1);
+    [c00, c10, c01, c11]
+}
+
+/// Linear POT RGBA8 cube face sample over validated `w * h` face pixels.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn cube_pot_level_linear_valid_into(
+    pixels: &[[u8; 4]],
+    w: u32,
+    h: u32,
+    y_flipped: bool,
+    state: &SamplerState,
+    ss: &Lane4,
+    ts: &Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) -> bool {
+    let (ss, ts) = (
+        *ss,
+        if y_flipped {
+            Lane4::splat_f32(1.0).sub(*ts)
+        } else {
+            *ts
+        },
+    );
+    let (x_repeat, x_bound) = match state.wrap_s {
+        WrapMode::Repeat => (true, (w - 1) as i32),
+        WrapMode::ClampToEdge => (false, (w - 1) as i32),
+        WrapMode::MirroredRepeat => {
+            return cube_pot_mirror_level_into(pixels, w, h, state, ss, ts, out, q);
+        }
+    };
+    let (y_repeat, y_bound) = match state.wrap_t {
+        WrapMode::Repeat => (true, (h - 1) as i32),
+        WrapMode::ClampToEdge => (false, (h - 1) as i32),
+        WrapMode::MirroredRepeat => {
+            return cube_pot_mirror_level_into(pixels, w, h, state, ss, ts, out, q);
+        }
+    };
+    let Some((x, y)) = fast_taps_pot_pair_dyn(x_bound, y_bound, x_repeat, y_repeat, ss, ts) else {
+        return false;
+    };
+    let w_shift = w.trailing_zeros();
+    let (wx, wy) = (fixed_weights4(x.2), fixed_weights4(y.2));
+    let row0 = i32x4_shl(y.0, w_shift);
+    let row1 = i32x4_shl(y.1, w_shift);
+    let mask = pixels.len() - 1;
+    let corners = if x_taps_uniform(x.0, x.1) && rows_uniform(row0, row1) {
+        let texel = |index: usize| u32::from_le_bytes(pixels[index & mask]);
+        let (xa, xb) = (tap_lane::<0>(x.0), tap_lane::<0>(x.1));
+        let (r0, r1) = (tap_lane::<0>(row0), tap_lane::<0>(row1));
+        let (t00, t10, t01, t11) = (
+            texel(r0 | xa),
+            texel(r0 | xb),
+            texel(r1 | xa),
+            texel(r1 | xb),
+        );
+        [
+            i32x4_splat(t00 as i32),
+            i32x4_splat(t10 as i32),
+            i32x4_splat(t01 as i32),
+            i32x4_splat(t11 as i32),
+        ]
+    } else {
+        cube_masked_corners(pixels, mask, row0, row1, x.0, x.1)
+    };
+    let ch = bilerp_rgba8_quad_v(corners[0], corners[1], corners[2], corners[3], wx, wy);
+    let scale = Lane4::splat_f32(INV_255_65536);
+    let q = q & 3;
+    out[0].0[q] = Lane4(f32x4_convert_i32x4(ch[0])).mul(scale);
+    out[1].0[q] = Lane4(f32x4_convert_i32x4(ch[1])).mul(scale);
+    out[2].0[q] = Lane4(f32x4_convert_i32x4(ch[2])).mul(scale);
+    out[3].0[q] = Lane4(f32x4_convert_i32x4(ch[3])).mul(scale);
+    true
+}
+
+/// Host replay of [`cube_pot_level_linear_valid_into`] over validated face pixels.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn cube_pot_level_linear_valid_into(
+    pixels: &[[u8; 4]],
+    w: u32,
+    h: u32,
+    y_flipped: bool,
+    state: &SamplerState,
+    ss: &Lane4,
+    ts: &Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) -> bool {
+    let (ss, ts) = (
+        *ss,
+        if y_flipped {
+            Lane4::splat_f32(1.0).sub(*ts)
+        } else {
+            *ts
+        },
+    );
+    let (Some(ws), Some(wt)) = (fast_wrap(w, state.wrap_s), fast_wrap(h, state.wrap_t)) else {
+        return false;
+    };
+    sample_u8_linear_pot_quad_into(pixels, w as usize, h, ss, ts, ws, wt, out, q);
+    true
+}
+
 /// Samples one POT RGBA8 cube face level straight into `out`, false when it does not fit.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -373,53 +554,7 @@ pub(super) fn cube_pot_level_quad_into(
     let Some((pixels, w, h)) = cube_pot_level(level) else {
         return false;
     };
-    let (ss, ts) = (*ss, flip_v_lanes(level, *ts));
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let (x_repeat, x_bound) = match state.wrap_s {
-            WrapMode::Repeat => (true, (w - 1) as i32),
-            WrapMode::ClampToEdge => (false, (w - 1) as i32),
-            WrapMode::MirroredRepeat => {
-                return cube_pot_mirror_level_into(pixels, w, h, state, ss, ts, out, q);
-            }
-        };
-        let (y_repeat, y_bound) = match state.wrap_t {
-            WrapMode::Repeat => (true, (h - 1) as i32),
-            WrapMode::ClampToEdge => (false, (h - 1) as i32),
-            WrapMode::MirroredRepeat => {
-                return cube_pot_mirror_level_into(pixels, w, h, state, ss, ts, out, q);
-            }
-        };
-        let Some((x, y)) = fast_taps_pot_pair_dyn(x_bound, y_bound, x_repeat, y_repeat, ss, ts)
-        else {
-            return false;
-        };
-        let w_shift = w.trailing_zeros();
-        let (wx, wy) = (fixed_weights4(x.2), fixed_weights4(y.2));
-        let (p00, p10, p01, p11) = if x_taps_uniform(x.0, x.1) {
-            let row0 = i32x4_shl(y.0, w_shift);
-            let row1 = i32x4_shl(y.1, w_shift);
-            if rows_uniform(row0, row1) {
-                masked_taps_rows::<true>(pixels, pixels.len() - 1, row0, row1, x.0, x.1)
-            } else {
-                masked_taps(pixels, w_shift, x, y)
-            }
-        } else {
-            masked_taps(pixels, w_shift, x, y)
-        };
-        let px = bilerp_rgba8_quad(p00, p10, p01, p11, wx, wy);
-        let scale = Lane4::splat_f32(INV_255_65536);
-        write_quad_into(out, q, core::array::from_fn(|c| px[c].mul(scale)));
-        true
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let (Some(ws), Some(wt)) = (fast_wrap(w, state.wrap_s), fast_wrap(h, state.wrap_t)) else {
-            return false;
-        };
-        sample_u8_linear_pot_quad_into(pixels, w as usize, h, ss, ts, ws, wt, out, q);
-        true
-    }
+    cube_pot_level_linear_valid_into(pixels, w, h, level.y_flipped(), state, ss, ts, out, q)
 }
 
 /// Samples one POT RGBA8 cube face level with nearest filtering straight into `out`;
@@ -675,6 +810,24 @@ pub(super) fn sample_cube_f32_level_into(
     true
 }
 
+/// One POT RGBA8 cube face level, dispatching the filter once for the single-level path.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_cube_pot_level_into(
+    level: &MipLevel,
+    state: &SamplerState,
+    filter: FilterMode,
+    s: &Lane4,
+    t: &Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) -> bool {
+    match filter {
+        FilterMode::Linear => cube_pot_level_quad_into(level, state, s, t, out, q),
+        FilterMode::Nearest => cube_pot_level_nearest_quad_into(level, state, s, t, out, q),
+    }
+}
+
 /// One POT RGBA8 cube face level pair at an explicit LOD, blending when `high_level` is
 /// present and the fraction is non-zero. False when a level leaves the fast range.
 #[inline(never)]
@@ -739,6 +892,50 @@ fn sample_cube_f32_lod_into(
     true
 }
 
+/// Same-face fallback for non-POT storage, mixed formats and F16; outlined so the POT RGBA8
+/// and F32 level kernels keep a small frame.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_cube_face_lod_fallback_into(
+    window: &[MipLevel],
+    low_level: &MipLevel,
+    state: &SamplerState,
+    filter: FilterMode,
+    s: &Lane4,
+    t: &Lane4,
+    lo: usize,
+    hi: usize,
+    frac: &Lane4,
+    frac_zero: bool,
+    out: &mut [Lane16; 4],
+    q: usize,
+) -> bool {
+    let high_level = if hi == lo { None } else { window.get(hi) };
+    if let Some(low) = any_fast_u8_level(low_level, state) {
+        if hi == lo || frac_zero {
+            return cube_u8_levels_into(&low, None, filter, s, t, frac, out, q);
+        }
+        let Some(high) = high_level.and_then(|l| any_fast_u8_level(l, state)) else {
+            return false;
+        };
+        return cube_u8_levels_into(&low, Some(&high), filter, s, t, frac, out, q);
+    }
+    let Some(high_level) = high_level else {
+        return cube_f16_levels_into(low_level, None, state, filter, s, t, frac, out, q);
+    };
+    cube_f16_levels_into(
+        low_level,
+        Some(high_level),
+        state,
+        filter,
+        s,
+        t,
+        frac,
+        out,
+        q,
+    )
+}
+
 /// One same-face cube quad at a per-lane explicit LOD on the RGBA8, F32 and F16 kernels;
 /// false when the lanes disagree on the level pair or storage needs the general path. The
 /// `s`/`t`/`lod` lanes arrive by reference so the caller carries no vectors across the call.
@@ -765,35 +962,41 @@ pub(super) fn sample_cube_face_lod_into(
         .min(Lane4::splat_f32(state.max_lod))
         .max(zero);
     let clamped0 = Lane4::select(finite, clamped0, zero);
-    let mag = clamped0.le(zero);
-    let mag_all = mag.mask_all();
-    if mag.mask_any() && !mag_all {
+    let mag_mask = clamped0.le(zero).bitmask();
+    if mag_mask != 0 && mag_mask != 0xF {
         // A quad that straddles `lod == 0` mixes both filters per lane.
         return false;
     }
+    let mag_all = mag_mask == 0xF;
     let clamped = clamped0.min(Lane4::splat_f32(max as f32));
-    let (lo, hi, frac) = match state.mip_filter {
+    let (lo, hi, frac, frac_zero) = match state.mip_filter {
         // `lod <= 0` (or a non-finite one) selects the mag filter at level 0, unblended.
-        _ if mag_all => (0, 0, zero),
-        MipFilterMode::None => (0, 0, zero),
+        _ if mag_all => (0, 0, zero, true),
+        MipFilterMode::None => (0, 0, zero, true),
         MipFilterMode::Nearest => {
             let t0 = clamped.trunc();
             let f = clamped.sub(t0);
             let idx = t0.add(Lane4::select(f.ge(half), one, zero));
-            let idx0 = (idx.to_f32s()[0] as usize).min(max);
+            let idx0 = level_index_of(idx, max);
             if !idx.eq(Lane4::splat_f32(idx0 as f32)).mask_all() {
                 return false;
             }
-            (idx0, idx0, zero)
+            (idx0, idx0, zero, true)
         }
         MipFilterMode::Linear => {
             let fl = clamped.floor();
-            let lo0 = (fl.to_f32s()[0] as usize).min(max);
-            if !fl.eq(Lane4::splat_f32(lo0 as f32)).mask_all() {
+            let lo0 = level_index_of(fl, max);
+            let lo_lane = Lane4::splat_f32(lo0 as f32);
+            if !fl.eq(lo_lane).mask_all() {
                 return false;
             }
-            let frac = clamped.sub(Lane4::splat_f32(lo0 as f32));
-            (lo0, (lo0 + 1).min(max), frac)
+            let frac_zero = clamped.eq(lo_lane).mask_all();
+            let frac = if frac_zero {
+                zero
+            } else {
+                clamped.sub(lo_lane)
+            };
+            (lo0, (lo0 + 1).min(max), frac, frac_zero)
         }
     };
     let filter = if mag_all {
@@ -804,10 +1007,12 @@ pub(super) fn sample_cube_face_lod_into(
     let Some(low_level) = window.get(lo) else {
         return false;
     };
-    let high_level = if hi == lo { None } else { window.get(hi) };
-    let frac_zero = frac.eq(zero).mask_all();
-    // POT RGBA8 and F32 levels run straight on their level kernels; the runtime table keeps
-    // both helpers out of this frame and out of each other's way.
+    // POT RGBA8 and F32 levels run straight on their level kernels; the runtime tables keep
+    // the helpers out of this frame and out of each other's way.
+    type CubeLevelFastFn =
+        fn(&MipLevel, &SamplerState, FilterMode, &Lane4, &Lane4, &mut [Lane16; 4], usize) -> bool;
+    static CUBE_LEVEL_FAST: [CubeLevelFastFn; 2] =
+        [sample_cube_pot_level_into, sample_cube_f32_level_into];
     type CubeLodFastFn = fn(
         &MipLevel,
         Option<&MipLevel>,
@@ -831,31 +1036,52 @@ pub(super) fn sample_cube_face_lod_into(
     } else {
         2
     };
-    if fast < 2 && CUBE_LOD_FAST[fast](low_level, high_level, state, filter, s, t, &frac, out, q) {
-        return true;
-    }
-    if let Some(low) = any_fast_u8_level(low_level, state) {
-        if hi == lo || frac_zero {
-            return cube_u8_levels_into(&low, None, filter, s, t, &frac, out, q);
+    if fast == 0 && frac_zero {
+        if let TexelData::U8(bytes) = &low_level.data {
+            let count = (low_level.width as usize).saturating_mul(low_level.height as usize);
+            if let Some(pixels) = bytes.as_chunks::<4>().0.get(..count) {
+                let ok = match filter {
+                    FilterMode::Linear => cube_pot_level_linear_valid_into(
+                        pixels,
+                        low_level.width,
+                        low_level.height,
+                        low_level.y_flipped(),
+                        state,
+                        s,
+                        t,
+                        out,
+                        q,
+                    ),
+                    FilterMode::Nearest => {
+                        CUBE_LEVEL_FAST[0](low_level, state, filter, s, t, out, q)
+                    }
+                };
+                if ok {
+                    return true;
+                }
+            }
         }
-        let Some(high) = high_level.and_then(|l| any_fast_u8_level(l, state)) else {
-            return false;
-        };
-        return cube_u8_levels_into(&low, Some(&high), filter, s, t, &frac, out, q);
+    } else if fast < 2 && frac_zero {
+        if CUBE_LEVEL_FAST[fast](low_level, state, filter, s, t, out, q) {
+            // A finite negative-zero low lane blends to +0 with a non-negative high texel
+            // under `a + (b - a) * 0`, so only that rare case keeps the two-level blend.
+            if fast == 1 && quad_has_neg_zero(out, q) {
+                let high_level = if hi == lo { None } else { window.get(hi) };
+                if CUBE_LOD_FAST[1](low_level, high_level, state, filter, s, t, &zero, out, q) {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+    } else if fast < 2 {
+        let high_level = if hi == lo { None } else { window.get(hi) };
+        if CUBE_LOD_FAST[fast](low_level, high_level, state, filter, s, t, &frac, out, q) {
+            return true;
+        }
     }
-    let Some(high_level) = high_level else {
-        return cube_f16_levels_into(low_level, None, state, filter, s, t, &frac, out, q);
-    };
-    cube_f16_levels_into(
-        low_level,
-        Some(high_level),
-        state,
-        filter,
-        s,
-        t,
-        &frac,
-        out,
-        q,
+    sample_cube_face_lod_fallback_into(
+        window, low_level, state, filter, s, t, lo, hi, &frac, frac_zero, out, q,
     )
 }
 
@@ -1033,7 +1259,7 @@ pub(super) fn sample_cube_cross_lod_into(
         if !mask.mask_any() {
             continue;
         }
-        let Some((window, _)) = tex.level_window(f, state) else {
+        let Some(window) = tex.level_window_slice(f, state) else {
             return false;
         };
         if !sample_cube_face_lod_into(window, state, s, t, lod, q, out) {
