@@ -668,26 +668,6 @@ pub(super) fn blend_quad_masked_shifted_into(
         fixed_weights4_pre(x.2, weight_scale, weight_half),
         fixed_weights4_pre(y.2, weight_scale, weight_half),
     );
-    if x_taps_uniform(x.0, x.1) && rows_uniform(row0, row1) {
-        let texel = |index: usize| i32x4_splat(u32::from_le_bytes(pixels[index & mask]) as i32);
-        let xa = tap_lane::<0>(x.0);
-        let xb = tap_lane::<0>(x.1);
-        let r0 = tap_lane::<0>(row0);
-        let r1 = tap_lane::<0>(row1);
-        let ch = bilerp_rgba8_quad_v(
-            texel(r0 | xa),
-            texel(r0 | xb),
-            texel(r1 | xa),
-            texel(r1 | xb),
-            wx,
-            wy,
-        );
-        out[0].0[q] = Lane4(f32x4_convert_i32x4(ch[0])).mul(scale);
-        out[1].0[q] = Lane4(f32x4_convert_i32x4(ch[1])).mul(scale);
-        out[2].0[q] = Lane4(f32x4_convert_i32x4(ch[2])).mul(scale);
-        out[3].0[q] = Lane4(f32x4_convert_i32x4(ch[3])).mul(scale);
-        return;
-    }
     let (p00, p10, p01, p11) = masked_taps_shifted(pixels, mask, row0, row1, x.0, x.1);
     let px = bilerp_rgba8_quad(p00, p10, p01, p11, wx, wy);
     out[0].0[q] = px[0].mul(scale);
