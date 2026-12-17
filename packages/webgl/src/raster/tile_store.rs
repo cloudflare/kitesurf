@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::i8x16_shuffle;
+
 /// Recomputes the per-8x8 `max_z` bound from the depth rows this draw loaded.
 /// Blocks with no loaded row get `1.0`, which can never reject a `[0, 1]` triangle.
 pub(super) fn compute_hiz(cache: &mut TileCache, row_lo: usize, row_hi: usize) -> bool {
@@ -58,10 +61,81 @@ pub(super) fn hiz_block_local(lx: i32, ly: i32) -> usize {
     (((ly >> 3) << 2) | (lx >> 3)) as usize
 }
 
+/// Horizontal maximum of a quad's lanes, left-biased so equal lanes keep the earliest.
+#[inline(always)]
+fn lane4_max(v: Lane4) -> f32 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let swap = Lane4(i8x16_shuffle::<
+            4,
+            5,
+            6,
+            7,
+            0,
+            1,
+            2,
+            3,
+            12,
+            13,
+            14,
+            15,
+            8,
+            9,
+            10,
+            11,
+        >(v.0, v.0));
+        let m = v.max(swap);
+        let hi = Lane4(i8x16_shuffle::<
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+        >(m.0, m.0));
+        m.max(hi).to_f32s()[0]
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let z = v.to_f32s();
+        let mut max = z[0];
+        if z[1] > max {
+            max = z[1];
+        }
+        if z[2] > max {
+            max = z[2];
+        }
+        if z[3] > max {
+            max = z[3];
+        }
+        max
+    }
+}
+
+/// Canonical lane mask of the active pixels in a 4-bit quad coverage mask.
+#[inline(always)]
+fn quad_lane_mask(m: u32) -> Lane4 {
+    Lane4::from_bits([
+        0u32.wrapping_sub(m & 1),
+        0u32.wrapping_sub((m >> 1) & 1),
+        0u32.wrapping_sub((m >> 2) & 1),
+        0u32.wrapping_sub((m >> 3) & 1),
+    ])
+}
+
 /// Records the pixels of a 2x2 sub-quad a coarse-VRS flush wrote, with the depth it stored.
-/// A sub-quad on a block boundary spans two blocks, but its pixels are still block-local.
-/// A full in-tile quad whose pixels share one 8x8 block is the common case and updates that
-/// block with one read-modify-write instead of four per-pixel iterations.
+/// Any in-tile quad whose pixels share one 8x8 block updates that block in one branchless
+/// read-modify-write; only a block-boundary or out-of-tile quad takes the scalar fallback.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn note_block_quad(
@@ -78,44 +152,46 @@ pub(super) fn note_block_quad(
     non_finite: u32,
     m: u32,
 ) -> bool {
-    if m == 0xF {
-        let lx = qx - tile_x;
-        let ly = qy - tile_y;
-        if (lx as u32) < (TILE_SIZE - 1) as u32 && (ly as u32) < (TILE_SIZE - 1) as u32 {
-            let cx = lx & 7;
-            let cy = ly & 7;
-            if cx < 7 && cy < 7 {
-                let b = (((ly >> 3) << 2) | (lx >> 3)) as usize & 15;
-                let bit = (cy * 8 + cx) as u32;
-                written[b] |= (0b11u64 << bit) | (0b11u64 << (bit + 8));
-                if non_finite & m != 0 {
-                    // Stored as 1.0, which can exceed the inherited bound; force a taint.
-                    written_z[b] = f32::INFINITY;
-                    return true;
-                }
-                let mut zmax = z0;
-                if z1 > zmax {
-                    zmax = z1;
-                }
-                if z2 > zmax {
-                    zmax = z2;
-                }
-                if z3 > zmax {
-                    zmax = z3;
-                }
-                if zmax > written_z[b] {
-                    written_z[b] = zmax;
-                }
-                return false;
-            }
+    let m = m & 0xF;
+    if m == 0 {
+        return false;
+    }
+    let lx = qx - tile_x;
+    let ly = qy - tile_y;
+    if (lx as u32) < (TILE_SIZE - 1) as u32
+        && (ly as u32) < (TILE_SIZE - 1) as u32
+        && (lx & 7) < 7
+        && (ly & 7) < 7
+    {
+        let b = (((ly >> 3) << 2) | (lx >> 3)) as usize & 15;
+        let bit = ((ly & 7) * 8 + (lx & 7)) as u32;
+        let q4 = u64::from(m & 3) | (u64::from(m & 0xC) << 6);
+        written[b] |= q4 << bit;
+        let z = Lane4::from_f32s(z0, z1, z2, z3);
+        let finite = z.abs().lt(Lane4::splat_f32(f32::INFINITY));
+        let (zmax, active_nonfinite) = if m == 0xF {
+            (lane4_max(z), !finite.mask_all())
+        } else {
+            let active = quad_lane_mask(m);
+            let active_z = Lane4::select(active, z, Lane4::splat_f32(f32::NEG_INFINITY));
+            (lane4_max(active_z), active.andnot(finite).mask_any())
+        };
+        if ((non_finite & m) != 0) | active_nonfinite {
+            // Stored as 1.0, which can exceed the inherited bound; force a taint.
+            written_z[b] = f32::INFINITY;
+            return true;
         }
+        if zmax > written_z[b] {
+            written_z[b] = zmax;
+        }
+        return false;
     }
     note_block_quad_slow(
         written, written_z, qx, qy, tile_x, tile_y, z0, z1, z2, z3, non_finite, m,
     )
 }
 
-/// Partial-coverage or block-boundary branch of `note_block_quad`, outlined from the VRS loop.
+/// Block-boundary or out-of-tile branch of `note_block_quad`, outlined from the VRS loop.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -152,7 +228,7 @@ pub(super) fn note_block_quad_slow(
         let b = (((ly >> 3) << 2) | (lx >> 3)) as usize & 15;
         let bit = ((ly & 7) * 8 + (lx & 7)) as u32;
         written[b] |= 1u64 << bit;
-        if non_finite & (1 << i) != 0 {
+        if non_finite & (1 << i) != 0 || !z.is_finite() {
             // Stored as 1.0, which can exceed the inherited bound; force a taint.
             written_z[b] = f32::INFINITY;
             tainted = true;
@@ -544,4 +620,327 @@ pub(super) fn store_tile(
         target.mark_stencil_dirty(rect);
     }
     written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ORIGINS: [(i32, i32); 26] = [
+        (0, 0),
+        (2, 4),
+        (6, 14),
+        (8, 8),
+        (16, 24),
+        (30, 30),
+        (1, 1),
+        (3, 5),
+        (9, 8),
+        (8, 9),
+        (17, 14),
+        (29, 29),
+        (7, 0),
+        (0, 7),
+        (7, 7),
+        (15, 16),
+        (23, 7),
+        (31, 0),
+        (0, 31),
+        (30, 31),
+        (31, 30),
+        (31, 31),
+        (-1, 0),
+        (-2, 2),
+        (32, 0),
+        (0, 32),
+    ];
+
+    fn expected_bits(lx: i32, ly: i32, m: u32) -> [u64; 16] {
+        let mut bits = [0u64; 16];
+        for i in 0..4u32 {
+            if m & (1 << i) == 0 {
+                continue;
+            }
+            let px = lx + (i as i32 & 1);
+            let py = ly + (i as i32 >> 1);
+            if px < 0 || py < 0 || px >= TILE_SIZE || py >= TILE_SIZE {
+                continue;
+            }
+            let b = (((py >> 3) << 2) | (px >> 3)) as usize & 15;
+            bits[b] |= 1u64 << ((py & 7) * 8 + (px & 7));
+        }
+        bits
+    }
+
+    fn expected_z_and_taint(
+        lx: i32,
+        ly: i32,
+        z: [f32; 4],
+        non_finite: u32,
+        m: u32,
+        initial_z: [f32; 16],
+    ) -> ([f32; 16], bool) {
+        let mut out = initial_z;
+        let mut tainted = false;
+        for i in 0..4u32 {
+            if m & (1 << i) == 0 {
+                continue;
+            }
+            let px = lx + (i as i32 & 1);
+            let py = ly + (i as i32 >> 1);
+            if px < 0 || py < 0 || px >= TILE_SIZE || py >= TILE_SIZE {
+                continue;
+            }
+            let b = (((py >> 3) << 2) | (px >> 3)) as usize & 15;
+            if non_finite & (1 << i) != 0 || !z[i as usize].is_finite() {
+                out[b] = f32::INFINITY;
+                tainted = true;
+            } else if z[i as usize] > out[b] {
+                out[b] = z[i as usize];
+            }
+        }
+        (out, tainted)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assert_parity(
+        tile_x: i32,
+        tile_y: i32,
+        lx: i32,
+        ly: i32,
+        z: [f32; 4],
+        non_finite: u32,
+        m: u32,
+        initial_written: [u64; 16],
+        initial_z: [f32; 16],
+    ) {
+        let qx = tile_x + lx;
+        let qy = tile_y + ly;
+        let mut fast_written = initial_written;
+        let mut fast_z = initial_z;
+        let fast_tainted = note_block_quad(
+            &mut fast_written,
+            &mut fast_z,
+            qx,
+            qy,
+            tile_x,
+            tile_y,
+            z[0],
+            z[1],
+            z[2],
+            z[3],
+            non_finite,
+            m,
+        );
+        let mut slow_written = initial_written;
+        let mut slow_z = initial_z;
+        let slow_tainted = note_block_quad_slow(
+            &mut slow_written,
+            &mut slow_z,
+            qx,
+            qy,
+            tile_x,
+            tile_y,
+            z[0],
+            z[1],
+            z[2],
+            z[3],
+            non_finite,
+            m,
+        );
+        let bits = expected_bits(lx, ly, m);
+        let mut want_written = initial_written;
+        for (want, extra) in want_written.iter_mut().zip(bits.iter()) {
+            *want |= *extra;
+        }
+        let (want_z, want_tainted) = expected_z_and_taint(lx, ly, z, non_finite, m, initial_z);
+        let label =
+            format!("tile=({tile_x},{tile_y}) lx={lx} ly={ly} m={m:#x} nf={non_finite:#x} z={z:?}");
+        assert_eq!(fast_written, want_written, "{label}: fast bits");
+        assert_eq!(slow_written, want_written, "{label}: slow bits");
+        assert_eq!(fast_tainted, want_tainted, "{label}: fast taint");
+        assert_eq!(slow_tainted, want_tainted, "{label}: slow taint");
+        for (i, (got, want)) in fast_z.iter().zip(want_z.iter()).enumerate() {
+            assert_eq!(got.to_bits(), want.to_bits(), "{label}: fast z[{i}]");
+        }
+        for (i, (got, want)) in slow_z.iter().zip(want_z.iter()).enumerate() {
+            assert_eq!(got.to_bits(), want.to_bits(), "{label}: slow z[{i}]");
+        }
+    }
+
+    #[test]
+    fn note_block_quad_matches_slow_for_all_masks_and_origins() {
+        let z_sets = [
+            [0.125f32, 0.25, 0.5, 0.75],
+            [0.0, -0.0, 0.0, -0.0],
+            [0.75, 0.5, 0.25, 0.125],
+            [-1.0, 2.0, 0.0, 0.5],
+        ];
+        let tiles = [(0, 0), (3, 5), (-4, 7)];
+        let initial_written: [u64; 16] =
+            core::array::from_fn(|i| 0x0101_0101_0101_0101u64.rotate_left((i as u32 * 4) & 63));
+        let initial_z_sets = [
+            core::array::from_fn(|i| 0.05 + i as f32 * 0.01),
+            core::array::from_fn(|i| if i & 1 == 0 { -0.0 } else { 0.0 }),
+            core::array::from_fn(|i| if i & 1 == 0 { f32::NEG_INFINITY } else { 0.5 }),
+        ];
+        for &(tile_x, tile_y) in &tiles {
+            for &(lx, ly) in &ORIGINS {
+                for m in 0..=15u32 {
+                    for z in z_sets {
+                        for non_finite in [0u32, 0x5, 0xF] {
+                            for initial_z in initial_z_sets {
+                                assert_parity(
+                                    tile_x,
+                                    tile_y,
+                                    lx,
+                                    ly,
+                                    z,
+                                    non_finite,
+                                    m,
+                                    initial_written,
+                                    initial_z,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for m in [0x10u32, 0x1F, 0xFF] {
+            assert_parity(
+                0,
+                0,
+                2,
+                4,
+                [0.125, 0.25, 0.5, 0.75],
+                0,
+                m,
+                initial_written,
+                initial_z_sets[0],
+            );
+        }
+    }
+
+    #[test]
+    fn note_block_quad_taints_only_active_nonfinite_lanes() {
+        let origins = [(0, 0), (2, 4), (1, 1), (9, 8), (7, 0), (0, 7), (31, 31)];
+        let nonfinite = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        for &(lx, ly) in &origins {
+            for m in 0..=15u32 {
+                for lane in 0..4u32 {
+                    for &bad in &nonfinite {
+                        let mut z = [0.1f32, 0.2, 0.3, 0.4];
+                        z[lane as usize] = bad;
+                        let initial_written = [0u64; 16];
+                        let initial_z = [0.5f32; 16];
+                        assert_parity(0, 0, lx, ly, z, 0, m, initial_written, initial_z);
+                        let active = m & (1 << lane) != 0;
+                        let px = lx + (lane as i32 & 1);
+                        let py = ly + (lane as i32 >> 1);
+                        let in_tile = px >= 0 && py >= 0 && px < TILE_SIZE && py < TILE_SIZE;
+                        let mut written = initial_written;
+                        let mut written_z = initial_z;
+                        let tainted = note_block_quad(
+                            &mut written,
+                            &mut written_z,
+                            lx,
+                            ly,
+                            0,
+                            0,
+                            z[0],
+                            z[1],
+                            z[2],
+                            z[3],
+                            0,
+                            m,
+                        );
+                        let label = format!("lx={lx} ly={ly} m={m:#x} lane={lane} bad={bad}");
+                        if active && in_tile {
+                            let b = (((py >> 3) << 2) | (px >> 3)) as usize & 15;
+                            assert!(tainted, "{label}: active nonfinite must taint");
+                            assert_eq!(
+                                written_z[b].to_bits(),
+                                f32::INFINITY.to_bits(),
+                                "{label}: active nonfinite bound"
+                            );
+                        } else {
+                            assert!(!tainted, "{label}: inactive nonfinite must not taint");
+                            for (got, want) in written_z.iter().zip(initial_z.iter()) {
+                                assert_eq!(got.to_bits(), want.to_bits(), "{label}: bound");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn note_block_quad_nonfinite_flag_masks_with_active_lanes() {
+        let origins = [(0, 0), (2, 4), (1, 1), (7, 0)];
+        for &(lx, ly) in &origins {
+            for m in 0..=15u32 {
+                for lane in 0..4u32 {
+                    let z = [0.1f32, 0.2, 0.3, 0.4];
+                    let non_finite = 1u32 << lane;
+                    let initial_written = [0u64; 16];
+                    let initial_z = [0.5f32; 16];
+                    assert_parity(0, 0, lx, ly, z, non_finite, m, initial_written, initial_z);
+                    let active = m & (1 << lane) != 0;
+                    let mut written = initial_written;
+                    let mut written_z = initial_z;
+                    let tainted = note_block_quad(
+                        &mut written,
+                        &mut written_z,
+                        lx,
+                        ly,
+                        0,
+                        0,
+                        z[0],
+                        z[1],
+                        z[2],
+                        z[3],
+                        non_finite,
+                        m,
+                    );
+                    assert_eq!(tainted, active, "lx={lx} ly={ly} m={m:#x} lane={lane}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn note_block_quad_empty_mask_is_a_no_op() {
+        for &(lx, ly) in &ORIGINS {
+            for z in [
+                [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5],
+                [0.1, 0.2, 0.3, 0.4],
+            ] {
+                let written = [0x0101_0101_0101_0101u64; 16];
+                let written_z = core::array::from_fn(|i| 0.05 + i as f32 * 0.01);
+                let mut fast_written = written;
+                let mut fast_z = written_z;
+                let tainted = note_block_quad(
+                    &mut fast_written,
+                    &mut fast_z,
+                    lx,
+                    ly,
+                    0,
+                    0,
+                    z[0],
+                    z[1],
+                    z[2],
+                    z[3],
+                    0xF,
+                    0,
+                );
+                assert!(!tainted, "lx={lx} ly={ly}: empty mask tainted");
+                assert_eq!(fast_written, written);
+                for (got, want) in fast_z.iter().zip(written_z.iter()) {
+                    assert_eq!(got.to_bits(), want.to_bits());
+                }
+            }
+        }
+    }
 }
