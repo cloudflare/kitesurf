@@ -2470,39 +2470,61 @@ pub(crate) fn encode_qoi_rgba_into(
     let mut current = u32::from_le_bytes(*px);
     loop {
         if current == prev_u32 {
-            let (n, next, value) = qoi_run_scan(rest, prev_u32);
-            rest = next;
-            let mut rem = n >> 1;
-            while rem >= max_run {
-                if fill >= QOI_CHUNK_BYTES {
-                    if let Some(slice) = buf.get(..fill) {
-                        flush_chunk(out, slice);
+            // Duplicate pairs are common, so resolve a single repeat without SIMD setup
+            // or the chunked run loop; fill is below QOI_CHUNK_BYTES here.
+            let mut continue_run = true;
+            let mut scan = rest;
+            let mut matched_bonus = 0usize;
+            if let Some((px, tail)) = rest.split_first_chunk::<4>() {
+                let value = u32::from_le_bytes(*px);
+                if value != prev_u32 {
+                    rest = tail;
+                    if let Some(cell) = buf.get_mut(fill) {
+                        *cell = QOI_OP_RUN;
                     }
-                    fill = 0;
+                    fill += 1;
+                    current = value;
+                    continue_run = false;
+                } else {
+                    scan = tail;
+                    matched_bonus = 2;
                 }
-                let full = (rem / max_run).min(QOI_CHUNK_BYTES - fill);
-                if let Some(slice) = buf.get_mut(fill..fill + full) {
-                    slice.fill(QOI_OP_RUN | (QOI_MAX_RUN - 1));
-                }
-                fill += full;
-                rem -= full * max_run;
             }
-            if rem > 0 {
-                if fill >= QOI_CHUNK_BYTES {
-                    if let Some(slice) = buf.get(..fill) {
-                        flush_chunk(out, slice);
+            if continue_run {
+                let (n, next, value) = qoi_run_scan(scan, prev_u32);
+                rest = next;
+                let mut rem = (n + matched_bonus) >> 1;
+                while rem >= max_run {
+                    if fill >= QOI_CHUNK_BYTES {
+                        if let Some(slice) = buf.get(..fill) {
+                            flush_chunk(out, slice);
+                        }
+                        fill = 0;
                     }
-                    fill = 0;
+                    let full = (rem / max_run).min(QOI_CHUNK_BYTES - fill);
+                    if let Some(slice) = buf.get_mut(fill..fill + full) {
+                        slice.fill(QOI_OP_RUN | (QOI_MAX_RUN - 1));
+                    }
+                    fill += full;
+                    rem -= full * max_run;
                 }
-                if let Some(cell) = buf.get_mut(fill) {
-                    *cell = QOI_OP_RUN | (rem as u8 - 1);
+                if rem > 0 {
+                    if fill >= QOI_CHUNK_BYTES {
+                        if let Some(slice) = buf.get(..fill) {
+                            flush_chunk(out, slice);
+                        }
+                        fill = 0;
+                    }
+                    if let Some(cell) = buf.get_mut(fill) {
+                        *cell = QOI_OP_RUN | (rem as u8 - 1);
+                    }
+                    fill += 1;
                 }
-                fill += 1;
+                if n & 1 == 0 {
+                    break;
+                }
+                current = value;
             }
-            if n & 1 == 0 {
-                break;
-            }
-            current = value;
         }
         let Some(next_fill) =
             encode_qoi_pixel(current, prev_u32, fill, out, start, limit, buf, index)
@@ -3470,6 +3492,62 @@ mod tests {
     fn qoi_rejects_incompressible_noise() {
         let noise = noise_pixels(128 * 128 * 4);
         assert!(encode_qoi_rgba(&noise, 128, 128).is_none());
+    }
+
+    #[test]
+    fn qoi_duplicate_pairs_and_long_runs_match_reference() {
+        for run in [1usize, 2, 3, 4, 5, 61, 62, 63, 64, 124, 125, 126, 4000] {
+            for (pre, post) in [(0usize, 0usize), (1, 1), (7, 9)] {
+                let w = pre + run + post;
+                let rgba = qoi_pattern(w as u32, 1, |x, _| {
+                    let x = x as usize;
+                    if x < pre {
+                        [10 + x as u8, 20, 30, 255]
+                    } else if x < pre + run {
+                        [40, 50, 60, 255]
+                    } else {
+                        [70 + (x - pre - run) as u8, 80, 90, 255]
+                    }
+                });
+                assert_qoi_reference_parity(&rgba, w as u32, 1, &format!("run {run} pre {pre}"));
+            }
+        }
+    }
+
+    #[test]
+    fn qoi_chunk_boundaries_with_pairs_and_runs_match_reference() {
+        for prefix in 0..=320usize {
+            let mut pixels = Vec::with_capacity((prefix + 140) * 4);
+            for i in 0..prefix {
+                let v = (i * 3) as u8;
+                let a = if i % 11 == 0 { 128 } else { 255 };
+                pixels.extend_from_slice(&[v, v.wrapping_add(7), (i * 5) as u8, a]);
+            }
+            if prefix % 3 == 0 {
+                pixels.extend_from_slice(&[200, 100, 50, 255]);
+            }
+            pixels.extend_from_slice(&[90, 80, 70, 255]);
+            pixels.extend_from_slice(&[90, 80, 70, 255]);
+            pixels.extend_from_slice(&[33, 44, 55, 128].repeat(130));
+            pixels.extend_from_slice(&[10, 20, 30, 77]);
+            let w = (pixels.len() / 4) as u32;
+            let qoi = assert_qoi_reference_parity(&pixels, w, 1, &format!("chunk prefix {prefix}"))
+                .expect("boundary pattern should encode");
+            if prefix >= 200 {
+                assert!(qoi.len() > QOI_CHUNK_BYTES, "expected staging flush");
+            }
+        }
+    }
+
+    #[test]
+    fn qoi_reject_truncates_flushed_runs_from_prefixed_out() {
+        let mut mixed = noise_pixels(64 * 64 * 4);
+        mixed[..8].copy_from_slice(&[50, 60, 70, 255, 50, 60, 70, 255]);
+        mixed[8..8 + 400 * 4].fill(0);
+        let mut out = vec![9u8, 8, 7];
+        assert!(!encode_qoi_rgba_into(&mixed, 64, 64, &mut out));
+        assert_eq!(out, vec![9u8, 8, 7]);
+        assert!(reference_qoi_rgba(&mixed, 64, 64).is_none());
     }
 
     #[test]
