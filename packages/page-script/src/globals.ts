@@ -953,22 +953,37 @@ export function installGlobals(
   if (!evalPatched) {
     evalPatched = true;
     const nativeEval = globalThis.eval;
-    globalThis.eval = function (src: unknown): unknown {
-      if (typeof src !== "string") return src;
-      try {
-        return nativeEval(src);
-      } catch (e: any) {
-        if (
-          e &&
-          e.name === "EvalError" &&
-          typeof e.message === "string" &&
-          e.message.includes("Code generation from strings disallowed")
-        ) {
-          return ks_eval_page(src);
+    // Leave V8's intrinsic %eval% unwrapped when native eval is permitted so direct `eval(...)`
+    // keeps caller lexical scope; wrapping it turns every call into an indirect global eval.
+    let needsBoaFallback = false;
+    try {
+      nativeEval("");
+    } catch (e: any) {
+      needsBoaFallback = Boolean(
+        e &&
+        e.name === "EvalError" &&
+        typeof e.message === "string" &&
+        e.message.includes("Code generation from strings disallowed"),
+      );
+    }
+    if (needsBoaFallback) {
+      globalThis.eval = function (src: unknown): unknown {
+        if (typeof src !== "string") return src;
+        try {
+          return nativeEval(src);
+        } catch (e: any) {
+          if (
+            e &&
+            e.name === "EvalError" &&
+            typeof e.message === "string" &&
+            e.message.includes("Code generation from strings disallowed")
+          ) {
+            return ks_eval_page(src);
+          }
+          throw e;
         }
-        throw e;
-      }
-    };
+      };
+    }
   }
   if (doc && win) {
     globalThis.document = doc;

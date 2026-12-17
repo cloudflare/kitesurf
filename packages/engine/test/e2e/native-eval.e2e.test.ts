@@ -32,10 +32,11 @@ test("with KITESURF_NATIVE_EVAL, CDP and page evaluation run on V8", async ({ br
   const page = await browser.newPage();
   const session = await page.createCDPSession();
   try {
-    await setContent(page, `<script>window.answer = () => 42;</script>`);
+    await setContent(page, `<script>window.answer = () => 42; window.directEval = (local) => eval("local + 1");</script>`);
     expect(await evaluate(session, STACK)).toMatch(/^\s+at eval \(/);
     expect(await evaluate(session, `eval(${JSON.stringify(STACK)})`)).toMatch(/^\s+at eval \(/);
     expect(await evaluate(session, "new Function('return answer()')()")).toBe(42);
+    expect(await evaluate(session, "directEval(41)")).toBe(42);
 
     const { result } = await session.send("Runtime.evaluate", { expression: "document.body" });
     const called = await session.send("Runtime.callFunctionOn", {
