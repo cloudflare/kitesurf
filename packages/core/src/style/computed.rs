@@ -216,10 +216,13 @@ fn layout_margin_available(styles: &::style::properties::ComputedValues) -> bool
         )
 }
 
-pub(crate) struct CdpComputedProp {
+#[wasm_bindgen(plain_object)]
+pub struct CdpComputedProp {
     pub(crate) name: String,
     pub(crate) value: String,
+    #[wasm_bindgen(skip_if_undefined)]
     computed: Option<String>,
+    #[wasm_bindgen(skip_if_undefined)]
     unresolved: Option<String>,
 }
 
@@ -392,36 +395,14 @@ pub(crate) fn css_number_g6(v: f64) -> String {
 }
 
 #[wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(object_literal)]
-    fn js_cdp_computed_prop(
-        name: &str,
-        value: &str,
-        #[wasm_bindgen(skip_if_undefined)] computed: Option<&str>,
-        #[wasm_bindgen(skip_if_undefined)] unresolved: Option<&str>,
-    ) -> JsValue;
-}
-
-fn computed_props_to_js(props: &[CdpComputedProp]) -> Vec<JsValue> {
-    props
-        .iter()
-        .map(|prop| {
-            js_cdp_computed_prop(
-                &prop.name,
-                &prop.value,
-                prop.computed.as_deref(),
-                prop.unresolved.as_deref(),
-            )
-        })
-        .collect()
-}
-
-#[wasm_bindgen]
 impl DomHandle {
     #[wasm_bindgen(js_name = "computedStylePseudo")]
-    pub fn computed_style_pseudo(&self, node_id: u32, pseudo: &str) -> Option<Vec<JsValue>> {
-        self.computed_pseudo_props(node_id, pseudo)
-            .map(|props| computed_props_to_js(&props))
+    pub fn computed_style_pseudo(
+        &self,
+        node_id: u32,
+        pseudo: &str,
+    ) -> Nullable<Vec<CdpComputedProp>> {
+        Nullable::from(self.computed_pseudo_props(node_id, pseudo))
     }
 
     /// The pseudo-element's longhands, or an empty list when the pseudo does not
@@ -527,12 +508,12 @@ impl DomHandle {
     }
 
     #[wasm_bindgen(js_name = "computedStyle")]
-    pub fn computed_style(&self, node_id: u32) -> Option<Vec<JsValue>> {
-        self.computed_props(node_id)
-            .map(|props| computed_props_to_js(&props))
+    pub fn computed_style(&self, node_id: u32) -> Nullable<Vec<CdpComputedProp>> {
+        Nullable::from(self.computed_props(node_id))
     }
 
     /// Every longhand's `getComputedStyle` entry; `None` while the document is borrowed.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub(crate) fn computed_props(&self, node_id: u32) -> Option<Vec<CdpComputedProp>> {
         if self.layout_mode.get() == LayoutMode::Off {
             return Some(Vec::new());

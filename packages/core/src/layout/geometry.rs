@@ -45,23 +45,13 @@ pub(crate) fn svg_natural_dimensions(
     }
 }
 
-// The TypeScript shape of a serialized Rect (getBoundingClientRect).
-#[wasm_bindgen(typescript_custom_section)]
-const TS_RECT: &str = r#"
-export interface KsLayoutRect {
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-    hasBox?: boolean;
-}
-"#;
-
-pub(crate) struct Rect {
+#[wasm_bindgen(plain_object, js_name = "KsLayoutRect")]
+pub struct Rect {
     pub(crate) x: f32,
     pub(crate) y: f32,
     pub(crate) width: f32,
     pub(crate) height: f32,
+    #[wasm_bindgen(js_name = "hasBox", skip_if_undefined)]
     pub(crate) has_box: Option<bool>,
 }
 
@@ -1670,17 +1660,17 @@ impl DomHandle {
 
     /// Per-line content rects for `DOM.getContentQuads`: one rect per line box
     /// for an inline node, and the single border box otherwise.
-    #[wasm_bindgen(
-        js_name = "getContentRects",
-        unchecked_return_type = "KsLayoutRect[] | undefined"
-    )]
-    pub fn get_content_rects(&self, node_id: u32) -> Option<Vec<JsValue>> {
+    #[wasm_bindgen(js_name = "getContentRects")]
+    pub fn get_content_rects(&self, node_id: u32) -> Nullable<Vec<Rect>> {
         if self.layout_mode.get() == LayoutMode::Off {
-            return Some(Vec::new());
+            return Nullable::Value(Vec::new());
         }
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
-        let doc = self.doc.try_borrow().ok()?;
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return Nullable::Null,
+        };
         let rects = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let Some(node) = internal_id.and_then(|id| doc.get_node(id)) else {
                 return Vec::new();
@@ -1695,7 +1685,7 @@ impl DomHandle {
                 .unwrap_or_else(|| vec![bounding_rect_for_node(&doc, node)])
         }))
         .unwrap_or_default();
-        Some(rects.iter().map(Rect::to_js).collect())
+        Nullable::Value(rects)
     }
 
     /// ResizeObserver's two boxes in one call: `[contentWidth, contentHeight, borderWidth,
