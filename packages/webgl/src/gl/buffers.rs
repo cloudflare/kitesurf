@@ -392,6 +392,18 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
+        let read_element = self
+            .buffers
+            .get(&read_id)
+            .is_some_and(|b| b.bound_kind == Some(BufferTargetKind::Element));
+        let write_element = self
+            .buffers
+            .get(&write_id)
+            .is_some_and(|b| b.bound_kind == Some(BufferTargetKind::Element));
+        if read_element != write_element {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         if self.tf_buffer_mutation_blocked(read_id) || self.tf_buffer_mutation_blocked(write_id) {
             return;
         }
@@ -410,6 +422,11 @@ impl GlContext {
             return;
         }
         if read_id == write_id {
+            let overlaps = read_offset < write_end && write_offset < read_end;
+            if overlaps {
+                self.set_error(constants::INVALID_VALUE);
+                return;
+            }
             if let Some(buffer) = self.buffers.get_mut(&read_id) {
                 buffer.data.copy_within(read_offset..read_end, write_offset);
             }
@@ -521,15 +538,20 @@ impl GlContext {
                     self.bump_ubo_generation();
                     return;
                 }
-                let Some(buffer) = self.buffers.get(&id) else {
+                if !self.buffers.contains_key(&id) {
                     self.set_error(constants::INVALID_OPERATION);
                     return;
-                };
+                }
                 if self.buffer_name_deleted(id) {
                     self.set_error(constants::INVALID_OPERATION);
                     return;
                 }
-                if size == 0 || offset.saturating_add(size) > buffer.data.len() {
+                // The buffer size is resolved at draw time, so a small or empty store is legal.
+                if size == 0
+                    || size > i32::MAX as usize
+                    || offset > i32::MAX as usize
+                    || !offset.is_multiple_of(UNIFORM_BUFFER_OFFSET_ALIGNMENT as usize)
+                {
                     self.set_error(constants::INVALID_VALUE);
                     return;
                 }
@@ -562,7 +584,12 @@ impl GlContext {
                     }
                     return;
                 }
-                if !offset.is_multiple_of(4) || !size.is_multiple_of(4) || size == 0 {
+                if !offset.is_multiple_of(4)
+                    || !size.is_multiple_of(4)
+                    || size == 0
+                    || size > i32::MAX as usize
+                    || offset > i32::MAX as usize
+                {
                     self.set_error(constants::INVALID_VALUE);
                     return;
                 }

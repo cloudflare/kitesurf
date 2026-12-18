@@ -1048,7 +1048,9 @@ impl GlContext {
         {
             return true;
         }
-        self.vaos.values().any(|vao| {
+        // Only the currently bound VAO affects the current draw state; an unbound VAO
+        // referencing this buffer must not block bufferData on a transform feedback target.
+        self.vaos.get(&self.bound_vao).is_some_and(|vao| {
             vao.element_buffer == id
                 || vao
                     .attribs

@@ -1417,6 +1417,103 @@ fn depth_texture_round_trips_rendered_depth_and_samples_in_second_pass() {
     );
 }
 
+fn sampled_depth_pixel(api: GlApi, internal: u32, ty: u32) -> [u8; 4] {
+    let mut ctx = context(api);
+    if api == GlApi::WebGl1 {
+        ctx.enable_extension("WEBGL_depth_texture");
+    }
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        internal,
+        1,
+        1,
+        constants::DEPTH_COMPONENT,
+        ty,
+        None,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAG_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_WRAP_S,
+        constants::CLAMP_TO_EDGE as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_WRAP_T,
+        constants::CLAMP_TO_EDGE as i32,
+    );
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::DEPTH_ATTACHMENT,
+        constants::TEXTURE_2D,
+        tex,
+        0,
+    );
+    ctx.clear_depth(0.25);
+    ctx.clear(constants::DEPTH_BUFFER_BIT);
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+    ctx.sync_framebuffer(fbo);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    let prog = link(
+        &mut ctx,
+        "precision highp float;\nattribute vec2 a_pos;\nvarying vec2 v_uv;\n\
+             void main(){v_uv=a_pos*0.5+0.5;gl_Position=vec4(a_pos,0.0,1.0);}",
+        "precision mediump float;\nvarying vec2 v_uv;\nuniform sampler2D u_depth;\n\
+             void main(){gl_FragColor=vec4(texture2D(u_depth,v_uv));}",
+    );
+    ctx.use_program(prog);
+    let location = ctx.get_uniform_location(prog, "u_depth");
+    ctx.active_texture(constants::TEXTURE0);
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.uniform1i(location, 0);
+    ctx.disable(constants::DEPTH_TEST);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    covering_triangle(&mut ctx);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    center_pixel(&mut ctx)
+}
+
+/// WebGL 2 samples depth textures as `(D, 0, 0, 1)`; WebGL 1 samples `(D, D, D, 1)`.
+#[test]
+fn webgl2_depth_texture_samples_red_only_and_webgl1_repeats_depth() {
+    let webgl2 = sampled_depth_pixel(
+        GlApi::WebGl2,
+        constants::DEPTH_COMPONENT16,
+        constants::UNSIGNED_SHORT,
+    );
+    assert!((i32::from(webgl2[0]) - 64).abs() <= 2, "webgl2 {webgl2:?}");
+    assert_eq!(webgl2[1], 0, "webgl2 {webgl2:?}");
+    assert_eq!(webgl2[2], 0, "webgl2 {webgl2:?}");
+    assert_eq!(webgl2[3], 255, "webgl2 {webgl2:?}");
+
+    let webgl1 = sampled_depth_pixel(
+        GlApi::WebGl1,
+        constants::DEPTH_COMPONENT,
+        constants::UNSIGNED_INT,
+    );
+    assert!((i32::from(webgl1[0]) - 64).abs() <= 2, "webgl1 {webgl1:?}");
+    assert!((i32::from(webgl1[1]) - 64).abs() <= 2, "webgl1 {webgl1:?}");
+    assert!((i32::from(webgl1[2]) - 64).abs() <= 2, "webgl1 {webgl1:?}");
+    assert_eq!(webgl1[3], 255, "webgl1 {webgl1:?}");
+}
+
 #[test]
 fn float_framebuffer_preserves_hdr_values_above_one() {
     let mut ctx = context(GlApi::WebGl2);

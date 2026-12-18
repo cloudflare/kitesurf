@@ -587,7 +587,7 @@ fn uniform_setters_and_bind_attrib_location_validate_errors() {
     assert_eq!(ctx.get_uniform(prog, u_s), Some(ParameterValue::Int(3)));
     ctx.uniform1i(u_s, -1);
     assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
-    ctx.uniform1i(u_s, MAX_SAMPLERS as i32);
+    ctx.uniform1i(u_s, MAX_TEXTURE_UNITS as i32);
     assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
     assert_eq!(
         ctx.get_uniform(prog, u_s),
@@ -628,7 +628,11 @@ fn uniform_setters_and_bind_attrib_location_validate_errors() {
     ctx.uniform1fv(u_arr0, &[1.0, 2.0]);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     ctx.uniform1fv(u_arr1, &[1.0, 2.0]);
-    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_uniform(prog, u_arr1),
+        Some(ParameterValue::Float(1.0))
+    );
     ctx.uniform1f(u_f, 2.0);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     ctx.uniform3f(u_v, 1.0, 2.0, 3.0);

@@ -2142,7 +2142,7 @@ fn every_advertised_max_pname_is_answered() {
         (constants::MAX_VARYING_VECTORS, 16),
         (constants::MAX_TEXTURE_IMAGE_UNITS, 16),
         (constants::MAX_VERTEX_TEXTURE_IMAGE_UNITS, 16),
-        (constants::MAX_COMBINED_TEXTURE_IMAGE_UNITS, 16),
+        (constants::MAX_COMBINED_TEXTURE_IMAGE_UNITS, 32),
         (constants::MAX_DRAW_BUFFERS, 4),
         (constants::MAX_COLOR_ATTACHMENTS, 4),
         (constants::MAX_UNIFORM_BUFFER_BINDINGS, 24),

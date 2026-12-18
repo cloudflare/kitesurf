@@ -49,7 +49,12 @@ fn sample_shadow_level_with_linear(
     if w == 0 || h == 0 {
         return 0.0;
     }
-    let ref_bits = clamp_ref_bits(ref_bits);
+    let clamp = !level.is_float_depth();
+    let ref_bits = if clamp {
+        clamp_ref_bits(ref_bits)
+    } else {
+        ref_bits
+    };
     let v_bits = if level.y_flipped() {
         (1.0f32 - f32::from_bits(v_bits)).to_bits()
     } else {
@@ -64,15 +69,15 @@ fn sample_shadow_level_with_linear(
     if linear {
         let (x0, x1, fx_bits) = wrap_coord_bits(u_bits, w, wrap_s);
         let (y0, y1, fy_bits) = wrap_coord_bits(v_bits, h, wrap_t);
-        let c00 = compare_depth_bits(func, depth_at(x0, y0), ref_bits);
-        let c10 = compare_depth_bits(func, depth_at(x1, y0), ref_bits);
-        let c01 = compare_depth_bits(func, depth_at(x0, y1), ref_bits);
-        let c11 = compare_depth_bits(func, depth_at(x1, y1), ref_bits);
+        let c00 = compare_depth_bits(func, depth_at(x0, y0), ref_bits, clamp);
+        let c10 = compare_depth_bits(func, depth_at(x1, y0), ref_bits, clamp);
+        let c01 = compare_depth_bits(func, depth_at(x0, y1), ref_bits, clamp);
+        let c11 = compare_depth_bits(func, depth_at(x1, y1), ref_bits, clamp);
         pcf_bits(c00, c10, c01, c11, fx_bits, fy_bits)
     } else {
         let xi = wrap_nearest_bits(u_bits, w, wrap_s);
         let yi = wrap_nearest_bits(v_bits, h, wrap_t);
-        compare_depth_bits(func, depth_at(xi, yi), ref_bits) as f32
+        compare_depth_bits(func, depth_at(xi, yi), ref_bits, clamp) as f32
     }
 }
 
@@ -418,16 +423,37 @@ pub(super) fn clamp_ref_lane(z: Lane4) -> Lane4 {
     Lane4::select(finite, clamped, zero)
 }
 
+/// Reference depths for a shadow compare: fixed-point depth clamps to `[0, 1]`, while
+/// floating-point depth formats compare both operands unclamped.
+#[inline(always)]
+pub(super) fn shadow_ref_lane(ref_z: Lane4, clamp: bool) -> Lane4 {
+    if clamp {
+        clamp_ref_lane(ref_z)
+    } else {
+        ref_z
+    }
+}
+
 /// Clamps four fetched float depths to `[0, 1]` before a shadow compare; NaN stays NaN.
 #[inline(always)]
 pub(super) fn clamp_depth_lane(depth: Lane4) -> Lane4 {
     depth.max(Lane4::zero()).min(Lane4::splat_f32(1.0))
 }
 
+/// Clamps or passes through four fetched depths according to the level's depth format.
+#[inline(always)]
+pub(super) fn shadow_depth_lane(depth: Lane4, clamp: bool) -> Lane4 {
+    if clamp {
+        clamp_depth_lane(depth)
+    } else {
+        depth
+    }
+}
+
 /// `compare_pass` over four lanes as 1.0/0.0 values, keeping `D_ref op D_t`.
 #[inline(always)]
-pub(super) fn shadow_compare_lane(func: u32, depth: Lane4, ref_z: Lane4) -> Lane4 {
-    let depth = clamp_depth_lane(depth);
+pub(super) fn shadow_compare_lane(func: u32, depth: Lane4, ref_z: Lane4, clamp: bool) -> Lane4 {
+    let depth = shadow_depth_lane(depth, clamp);
     let zero = Lane4::zero();
     let one = Lane4::splat_f32(1.0);
     let ordered = depth.eq(depth);
@@ -574,6 +600,7 @@ pub(super) fn sample_shadow_quad_pot<S: ShadowDepthSource>(
     y_repeat: bool,
     y_bound: i32,
     func: u32,
+    clamp: bool,
     u: Lane4,
     v: Lane4,
     ref_z: Lane4,
@@ -591,15 +618,15 @@ pub(super) fn sample_shadow_quad_pot<S: ShadowDepthSource>(
     let Some((x, y)) = fast_taps_pot_pair_dyn(x_bound, y_bound, x_repeat, y_repeat, u, v) else {
         return false;
     };
-    let refs = clamp_ref_lane(ref_z);
+    let refs = shadow_ref_lane(ref_z, clamp);
     let d00 = shadow_depth_corner_pot(src, x.0, y.0, w_shift, mask);
     let d10 = shadow_depth_corner_pot(src, x.1, y.0, w_shift, mask);
     let d01 = shadow_depth_corner_pot(src, x.0, y.1, w_shift, mask);
     let d11 = shadow_depth_corner_pot(src, x.1, y.1, w_shift, mask);
-    let c00 = shadow_compare_lane(func, d00, refs);
-    let c10 = shadow_compare_lane(func, d10, refs);
-    let c01 = shadow_compare_lane(func, d01, refs);
-    let c11 = shadow_compare_lane(func, d11, refs);
+    let c00 = shadow_compare_lane(func, d00, refs, clamp);
+    let c10 = shadow_compare_lane(func, d10, refs, clamp);
+    let c01 = shadow_compare_lane(func, d01, refs, clamp);
+    let c11 = shadow_compare_lane(func, d11, refs, clamp);
     let top = c00.add(c10.sub(c00).mul(x.2));
     let bot = c01.add(c11.sub(c01).mul(x.2));
     let value = top.add(bot.sub(top).mul(y.2));
@@ -620,6 +647,7 @@ pub(super) fn sample_shadow_4quads_pot<S: ShadowDepthSource>(
     y_repeat: bool,
     y_bound: i32,
     func: u32,
+    clamp: bool,
     u: &Lane16,
     v: &Lane16,
     ref_z: &Lane16,
@@ -639,6 +667,7 @@ pub(super) fn sample_shadow_4quads_pot<S: ShadowDepthSource>(
             y_repeat,
             y_bound,
             func,
+            clamp,
             u.0[q],
             v.0[q],
             ref_z.0[q],
@@ -664,6 +693,7 @@ pub(super) fn sample_shadow_source<S: ShadowDepthSource>(
     ws: TapRule,
     wt: TapRule,
     func: u32,
+    clamp: bool,
     linear: bool,
     u: &Lane16,
     v: &Lane16,
@@ -680,13 +710,14 @@ pub(super) fn sample_shadow_source<S: ShadowDepthSource>(
             y_repeat,
             y_bound,
             func,
+            clamp,
             u,
             v,
             ref_z,
             active,
         );
     }
-    sample_shadow_4quads(src, w, ws, wt, func, linear, u, v, ref_z, active)
+    sample_shadow_4quads(src, w, ws, wt, func, clamp, linear, u, v, ref_z, active)
 }
 
 /// Batched `sampler2DShadow` kernel for one depth source, returning `None` for huge coords.
@@ -698,6 +729,7 @@ pub(super) fn sample_shadow_4quads<S: ShadowDepthSource>(
     ws: TapRule,
     wt: TapRule,
     func: u32,
+    clamp: bool,
     linear: bool,
     u: &Lane16,
     v: &Lane16,
@@ -706,7 +738,7 @@ pub(super) fn sample_shadow_4quads<S: ShadowDepthSource>(
 ) -> Option<Lane16> {
     let mut out = [Lane4::zero(); 4];
     for (q, slot) in out.iter_mut().enumerate() {
-        let refs = clamp_ref_lane(ref_z.0[q]);
+        let refs = shadow_ref_lane(ref_z.0[q], clamp);
         let value = if linear {
             let x = fast_taps_rule(ws, u.0[q])?;
             let (x0, x1, fx) = (tap_array(x.0), tap_array(x.1), x.2);
@@ -720,10 +752,10 @@ pub(super) fn sample_shadow_4quads<S: ShadowDepthSource>(
                     src.at(ys[3] * w + xs[3]),
                 )
             };
-            let c00 = shadow_compare_lane(func, depth(x0, y0), refs);
-            let c10 = shadow_compare_lane(func, depth(x1, y0), refs);
-            let c01 = shadow_compare_lane(func, depth(x0, y1), refs);
-            let c11 = shadow_compare_lane(func, depth(x1, y1), refs);
+            let c00 = shadow_compare_lane(func, depth(x0, y0), refs, clamp);
+            let c10 = shadow_compare_lane(func, depth(x1, y0), refs, clamp);
+            let c01 = shadow_compare_lane(func, depth(x0, y1), refs, clamp);
+            let c11 = shadow_compare_lane(func, depth(x1, y1), refs, clamp);
             let top = c00.add(c10.sub(c00).mul(fx));
             let bot = c01.add(c11.sub(c01).mul(fx));
             top.add(bot.sub(top).mul(fy))
@@ -739,7 +771,7 @@ pub(super) fn sample_shadow_4quads<S: ShadowDepthSource>(
                 src.at(ys[2] * w + xs[2]),
                 src.at(ys[3] * w + xs[3]),
             );
-            shadow_compare_lane(func, d, refs)
+            shadow_compare_lane(func, d, refs, clamp)
         };
         let mask = active.0[q].ne(Lane4::zero());
         *slot = Lane4::select(mask, value, Lane4::zero());
@@ -751,15 +783,20 @@ pub(super) fn sample_shadow_4quads<S: ShadowDepthSource>(
 /// handles. `lequal_mask` is all-ones for `LEQUAL` and zero for `LESS`, so the compare stays
 /// branchless inside the quad loop.
 #[inline(always)]
-pub(super) fn shadow_compare_clamped_mask(lequal_mask: Lane4, depth: Lane4, refs: Lane4) -> Lane4 {
-    let depth = clamp_depth_lane(depth);
+pub(super) fn shadow_compare_clamped_mask(
+    lequal_mask: Lane4,
+    depth: Lane4,
+    refs: Lane4,
+    clamp: bool,
+) -> Lane4 {
+    let depth = shadow_depth_lane(depth, clamp);
     depth.gt(refs).or(depth.eq(refs).and(lequal_mask))
 }
 
 /// `D_t op D_ref` compare for one quad, keeping a single predicted branch on the compare func.
 #[inline(always)]
-pub(super) fn shadow_compare_clamped(func: u32, depth: Lane4, refs: Lane4) -> Lane4 {
-    let depth = clamp_depth_lane(depth);
+pub(super) fn shadow_compare_clamped(func: u32, depth: Lane4, refs: Lane4, clamp: bool) -> Lane4 {
+    let depth = shadow_depth_lane(depth, clamp);
     let mask = if func == 0x0203 {
         depth.ge(refs)
     } else {
@@ -880,7 +917,7 @@ pub(super) fn sample_shadow_depth_nearest_clamp_16<const FLIP_Y: bool>(
         let vq = if FLIP_Y { one.sub(v.0[q]) } else { v.0[q] };
         let ys = ya.taps(vq);
         let d = depth_gather(depth, row_offset_taps_w(xs, ys, w_row), last);
-        let mask = shadow_compare_clamped_mask(lequal_mask, d, refs);
+        let mask = shadow_compare_clamped_mask(lequal_mask, d, refs, true);
         let value = one.mask_zero(mask);
         let active_mask = active.0[q].ne(zero);
         *slot = value.mask_zero(active_mask);
@@ -918,10 +955,10 @@ pub(super) fn sample_shadow_depth_linear_clamp_16<const FLIP_Y: bool>(
         let d10 = depth_gather(depth, row_offset_taps(x.1, y.0, w), last);
         let d01 = depth_gather(depth, row_offset_taps(x.0, y.1, w), last);
         let d11 = depth_gather(depth, row_offset_taps(x.1, y.1, w), last);
-        let c00 = shadow_compare_clamped(func, d00, refs);
-        let c10 = shadow_compare_clamped(func, d10, refs);
-        let c01 = shadow_compare_clamped(func, d01, refs);
-        let c11 = shadow_compare_clamped(func, d11, refs);
+        let c00 = shadow_compare_clamped(func, d00, refs, true);
+        let c10 = shadow_compare_clamped(func, d10, refs, true);
+        let c01 = shadow_compare_clamped(func, d01, refs, true);
+        let c11 = shadow_compare_clamped(func, d11, refs, true);
         let top = c00.add(c10.sub(c00).mul(x.2));
         let bot = c01.add(c11.sub(c01).mul(x.2));
         let value = top.add(bot.sub(top).mul(y.2));
@@ -970,6 +1007,10 @@ pub(super) fn resolve_fast_shadow<'a>(
     let level = window.first()?;
     let (w, h) = dims;
     if w == 0 || h == 0 {
+        return None;
+    }
+    // Floating-point depth compares operands unclamped, so it keeps the general path.
+    if level.is_float_depth() {
         return None;
     }
     let TexelData::Depth(data) = &level.data else {
@@ -1026,6 +1067,10 @@ pub(super) fn sample_shadow_depth_clamp_16(
     }
     let (w, h) = (level.width, level.height);
     if w == 0 || h == 0 {
+        return None;
+    }
+    // Floating-point depth compares operands unclamped, so it keeps the general path.
+    if level.is_float_depth() {
         return None;
     }
     let func = if state.compare_mode == 0x884E {
@@ -1092,6 +1137,7 @@ pub(super) fn sample_2d_shadow_16_fast(
     };
     let wu = w as usize;
     let hu = h as usize;
+    let clamp = !level.is_float_depth();
     match &level.data {
         TexelData::Depth(d) => sample_shadow_source(
             DepthSource(d),
@@ -1101,6 +1147,7 @@ pub(super) fn sample_2d_shadow_16_fast(
             ws,
             wt,
             func,
+            clamp,
             linear,
             u,
             v,
@@ -1115,6 +1162,7 @@ pub(super) fn sample_2d_shadow_16_fast(
             ws,
             wt,
             func,
+            clamp,
             linear,
             u,
             v,
@@ -1129,6 +1177,7 @@ pub(super) fn sample_2d_shadow_16_fast(
             ws,
             wt,
             func,
+            clamp,
             linear,
             u,
             v,
@@ -1143,6 +1192,7 @@ pub(super) fn sample_2d_shadow_16_fast(
             ws,
             wt,
             func,
+            clamp,
             linear,
             u,
             v,
@@ -1739,5 +1789,74 @@ mod tests {
                 .to_array()
                 .map(f32::to_bits)
         );
+    }
+
+    fn depth_texture_with_gl_format(depth: f32, gl_internal_format: u32) -> Texture {
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        tex.upload_depth_f32(0, 0, 1, 1, &[depth])
+            .expect("depth upload");
+        tex.set_level_gl_format(0, 0, gl_internal_format, 0x1406);
+        tex
+    }
+
+    fn shadow_pass_lane(tex: &Texture, state: &SamplerState, ref_z: f32) -> f32 {
+        let lane = sample_shadow_lane(
+            tex,
+            state,
+            0.5f32.to_bits(),
+            0.5f32.to_bits(),
+            ref_z.to_bits(),
+        );
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, tex, *state));
+        let u = Lane16::splat_f32(0.5);
+        let v = Lane16::splat_f32(0.5);
+        let rz = Lane16::splat_f32(ref_z);
+        let batch = bound
+            .sample_2d_shadow_16(0, &u, &v, &rz, &Lane16::all_ones())
+            .to_array()[0];
+        assert_eq!(lane.to_bits(), batch.to_bits(), "scalar and batch differ");
+        lane
+    }
+
+    /// Floating-point depth formats compare `D_t` and `D_ref` unclamped (ES 3.0 §3.8.15),
+    /// while fixed-point formats and the default internal format clamp both into `[0, 1]`.
+    #[test]
+    fn float_depth_shadow_compare_does_not_clamp_operands() {
+        // (depth, ref, LESS, LEQUAL, GREATER) for the unclamped compare; the four cases
+        // separately distinguish clamping either operand below zero and above one.
+        let cases = [
+            (-0.1f32, -0.5f32, 1.0f32, 1.0f32, 0.0f32),
+            (-0.5, -0.1, 0.0, 0.0, 1.0),
+            (1.5, 1.1, 1.0, 1.0, 0.0),
+            (1.1, 1.5, 0.0, 0.0, 1.0),
+        ];
+        for filter in [FilterMode::Nearest, FilterMode::Linear] {
+            for &(depth, ref_z, less, lequal, greater) in &cases {
+                for gl_format in [0x8CACu32, 0x8CAD] {
+                    let tex = depth_texture_with_gl_format(depth, gl_format);
+                    for (func, want) in [(0x0201u32, less), (0x0203, lequal), (0x0204, greater)] {
+                        let state = clamp_shadow_state(filter, func);
+                        assert_eq!(
+                            shadow_pass_lane(&tex, &state, ref_z).to_bits(),
+                            want.to_bits(),
+                            "float {gl_format:#x} {filter:?} {func:#x} {depth}/{ref_z}"
+                        );
+                    }
+                }
+                // Fixed-point depth clamps both operands: every compare sees 0 vs 0 or 1 vs 1.
+                for gl_format in [0x81A6u32, 0] {
+                    let tex = depth_texture_with_gl_format(depth, gl_format);
+                    for (func, want) in [(0x0201u32, 0.0f32), (0x0203, 1.0f32), (0x0204, 0.0f32)] {
+                        let state = clamp_shadow_state(filter, func);
+                        assert_eq!(
+                            shadow_pass_lane(&tex, &state, ref_z).to_bits(),
+                            want.to_bits(),
+                            "fixed {gl_format:#x} {filter:?} {func:#x} {depth}/{ref_z}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -64,11 +64,11 @@ pub(super) const CLIP_CACHE_KEY: [ClipCacheKeyFn; 2] =
 pub(super) struct SamplerSources<'a> {
     pub(super) textures: &'a IdMap<Texture>,
     pub(super) samplers: &'a IdMap<SamplerState>,
-    pub(super) bound_2d: &'a [u32; MAX_SAMPLERS],
-    pub(super) bound_cube: &'a [u32; MAX_SAMPLERS],
-    pub(super) bound_array: &'a [u32; MAX_SAMPLERS],
-    pub(super) bound_3d: &'a [u32; MAX_SAMPLERS],
-    pub(super) bound_sampler: &'a [u32; MAX_SAMPLERS],
+    pub(super) bound_2d: &'a [u32; MAX_TEXTURE_UNITS],
+    pub(super) bound_cube: &'a [u32; MAX_TEXTURE_UNITS],
+    pub(super) bound_array: &'a [u32; MAX_TEXTURE_UNITS],
+    pub(super) bound_3d: &'a [u32; MAX_TEXTURE_UNITS],
+    pub(super) bound_sampler: &'a [u32; MAX_TEXTURE_UNITS],
     pub(super) nearest_mips: bool,
     pub(super) webgl2: bool,
     pub(super) api: GlApi,
@@ -100,7 +100,7 @@ impl<'a> SamplerSources<'a> {
                 continue;
             };
             let unit = unit_value as usize;
-            if unit >= MAX_SAMPLERS {
+            if unit >= MAX_TEXTURE_UNITS {
                 continue;
             }
             let target = targets.get(index).copied().unwrap_or(TextureTarget::Tex2D);
@@ -120,6 +120,9 @@ impl<'a> SamplerSources<'a> {
             } else {
                 texture.sampler
             };
+            // WebGL 2 samples every depth texture as `(D, 0, 0, 1)`; WebGL 1 keeps the
+            // `WEBGL_depth_texture` luminance expansion `(D, D, D, 1)`.
+            effective.depth_red_only = self.webgl2;
             // A sampler uses linear filtering for mag LINEAR or min LINEAR/NEAREST_MIPMAP_LINEAR/
             // LINEAR_MIPMAP_NEAREST/LINEAR_MIPMAP_LINEAR.
             let linear_filtering = effective.mag_filter == FilterMode::Linear
@@ -1243,6 +1246,7 @@ pub(super) fn build_locations(
                 remaining: (array_len - index) * scalar,
                 is_sampler,
                 is_bool,
+                is_array: uniform.is_array || array_len > 1,
                 ty: uniform.ty,
                 vs_sampler_slot: if is_sampler {
                     uniform

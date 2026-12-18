@@ -95,6 +95,42 @@ fn begin_tf(ctx: &mut GlContext, program: u32, _mode: u32) -> u32 {
     tf
 }
 
+/// An unbound VAO referencing a transform feedback buffer must not block `bufferData`
+/// on the transform feedback target, while the bound VAO still does.
+#[test]
+fn buffer_data_ignores_unbound_vao_references_to_transform_feedback_buffer() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tf_buffer = ctx.create_buffer();
+    let unbound_vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(unbound_vao);
+    ctx.bind_buffer(constants::ARRAY_BUFFER, tf_buffer);
+    ctx.buffer_data(constants::ARRAY_BUFFER, &[0u8; 16]);
+    ctx.vertex_attrib_pointer(0, 4, constants::FLOAT, false, 0, 0);
+    ctx.enable_vertex_attrib_array(0);
+    ctx.bind_vertex_array(0);
+    ctx.bind_buffer(constants::ARRAY_BUFFER, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    let tf = ctx.create_transform_feedback();
+    ctx.bind_transform_feedback(constants::TRANSFORM_FEEDBACK, tf);
+    ctx.bind_buffer_base(constants::TRANSFORM_FEEDBACK_BUFFER, 0, tf_buffer);
+    ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, tf_buffer);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    ctx.buffer_data(constants::TRANSFORM_FEEDBACK_BUFFER, &[0u8; 16]);
+    assert_eq!(
+        ctx.get_error(),
+        constants::NO_ERROR,
+        "an unbound VAO reference must not block bufferData"
+    );
+
+    // Negative control: the same buffer referenced by the bound VAO is rejected.
+    ctx.bind_vertex_array(unbound_vao);
+    ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, tf_buffer);
+    ctx.buffer_data(constants::TRANSFORM_FEEDBACK_BUFFER, &[0u8; 16]);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+}
+
 #[test]
 fn captures_interleaved_points_from_a_tf_only_varying() {
     let mut ctx = context(GlApi::WebGl2);

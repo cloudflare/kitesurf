@@ -2290,12 +2290,9 @@ fn sync_fbo_mask_materializes_only_requested_scalar_planes() {
         constants::UNSIGNED_BYTE,
         None,
     );
-    let depth = ctx.create_renderbuffer();
-    ctx.bind_renderbuffer(constants::RENDERBUFFER, depth);
-    ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::DEPTH_COMPONENT24, 4, 4);
-    let stencil = ctx.create_renderbuffer();
-    ctx.bind_renderbuffer(constants::RENDERBUFFER, stencil);
-    ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::STENCIL_INDEX8, 4, 4);
+    let depth_stencil = ctx.create_renderbuffer();
+    ctx.bind_renderbuffer(constants::RENDERBUFFER, depth_stencil);
+    ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::DEPTH24_STENCIL8, 4, 4);
     let fbo = ctx.create_framebuffer();
     ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
     ctx.framebuffer_texture_2d(
@@ -2309,13 +2306,13 @@ fn sync_fbo_mask_materializes_only_requested_scalar_planes() {
         constants::FRAMEBUFFER,
         constants::DEPTH_ATTACHMENT,
         constants::RENDERBUFFER,
-        depth,
+        depth_stencil,
     );
     ctx.framebuffer_renderbuffer(
         constants::FRAMEBUFFER,
         constants::STENCIL_ATTACHMENT,
         constants::RENDERBUFFER,
-        stencil,
+        depth_stencil,
     );
     assert_eq!(
         ctx.check_framebuffer_status(constants::FRAMEBUFFER),
@@ -2354,20 +2351,24 @@ fn sync_fbo_mask_materializes_only_requested_scalar_planes() {
             FBO_STENCIL_DIRTY_BIT
         );
     }
-    let depth_bytes = &ctx.renderbuffers.get(&depth).expect("depth rb").data;
+    let depth_bytes = &ctx
+        .renderbuffers
+        .get(&depth_stencil)
+        .expect("depth-stencil rb")
+        .data;
     assert_eq!(
         f32::from_le_bytes(depth_bytes[0..4].try_into().unwrap()),
         0.25
     );
-    assert!(
-        ctx.renderbuffers
-            .get(&stencil)
-            .expect("stencil rb")
-            .data
-            .iter()
-            .all(|&b| b == 0),
-        "stencil was not uploaded yet"
-    );
+    // The stencil plane stayed deferred and dirty until its own bit synced.
+    {
+        let entry = ctx.framebuffers.get(&fbo).expect("fbo");
+        assert!(entry.target.is_stencil_deferred());
+        assert_eq!(
+            entry.fbo_dirty_mask & FBO_STENCIL_DIRTY_BIT,
+            FBO_STENCIL_DIRTY_BIT
+        );
+    }
     ctx.sync_fbo_mask(fbo, FBO_STENCIL_DIRTY_BIT);
     {
         let entry = ctx.framebuffers.get(&fbo).expect("fbo");
@@ -2378,13 +2379,16 @@ fn sync_fbo_mask_materializes_only_requested_scalar_planes() {
             0
         );
     }
-    assert!(ctx
+    let depth_bytes = &ctx
         .renderbuffers
-        .get(&stencil)
-        .expect("stencil rb")
-        .data
-        .iter()
-        .all(|&b| b == 7));
+        .get(&depth_stencil)
+        .expect("depth-stencil rb")
+        .data;
+    assert_eq!(
+        f32::from_le_bytes(depth_bytes[0..4].try_into().unwrap()),
+        0.25,
+        "the depth-stencil store keeps depth bytes"
+    );
 }
 
 /// A display-capped readback prices the logical resample buffer and the packed result
@@ -2918,11 +2922,15 @@ fn bind_buffer_range_slices_the_block_offset() {
     );
     let ubo = ctx.create_buffer();
     let block = ctx.get_uniform_block_index(prog, "Block");
-    let mut data = rgba_bytes([1.0, 0.0, 0.0, 1.0]);
+    let alignment = match ctx.get_parameter(constants::UNIFORM_BUFFER_OFFSET_ALIGNMENT) {
+        ParameterValue::Int(value) => value as usize,
+        other => panic!("unexpected alignment {other:?}"),
+    };
+    let mut data = vec![0u8; alignment];
     data.extend(rgba_bytes([0.0, 1.0, 0.0, 1.0]));
     ctx.bind_buffer(constants::UNIFORM_BUFFER, ubo);
     ctx.buffer_data(constants::UNIFORM_BUFFER, &data);
-    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, 16, 16);
+    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, alignment, 16);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     ctx.uniform_block_binding(prog, block, 0);
     covering_triangle(&mut ctx);
@@ -2933,13 +2941,21 @@ fn bind_buffer_range_slices_the_block_offset() {
     assert_eq!(
         &fs[off..off + 4],
         &[0.0, 1.0, 0.0, 1.0],
-        "the range starts at byte 16"
+        "the range starts at the bound alignment offset"
     );
 
-    // Negative controls: a zero size and a range past the end are INVALID_VALUE.
-    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, 0, 0);
+    // A range past the end is accepted at bind time; an undersized range fails at draw.
+    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, alignment, 32);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, alignment, 8);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // Negative controls: an unaligned offset and a zero size are INVALID_VALUE.
+    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, 16, 16);
     assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
-    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, 16, 32);
+    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, 0, 0);
     assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
 }
 

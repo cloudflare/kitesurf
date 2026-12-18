@@ -5,6 +5,129 @@
 use super::*;
 use crate::shader::ir::FastShadowUnit;
 
+impl BoundSamplers<'_> {
+    /// Body of [`TextureSampler::sample_2d_lod_16`] before the WebGL 2 depth swizzle.
+    #[inline(never)]
+    fn sample_2d_lod_16_raw(
+        &self,
+        sampler: u8,
+        u: &Lane16,
+        v: &Lane16,
+        lod: &Lane16,
+        active: &Lane16,
+        out: &mut [Lane16; 4],
+    ) {
+        let qm = active_mask_clear(active, out);
+        if qm == 0 {
+            return;
+        }
+        let Some((tex, state)) = self.get(sampler) else {
+            for q in 0..4 {
+                if qm & (1 << q) != 0 {
+                    write_quad_into(out, q, opaque_black());
+                }
+            }
+            return;
+        };
+        if let Some((levels, _)) = tex.level_window(0, state) {
+            // A single-level F32/F16 texture (shadow map, HDR target) has one reachable level
+            // for every LOD; with matching filters it takes the 16-wide float kernel.
+            if levels.len() <= 1 && state.min_filter == state.mag_filter {
+                if let Some(level) = levels.first() {
+                    if sample_f32_level_4quads(level, state, state.mag_filter, u, v, qm, out)
+                        || sample_depth_level_4quads(level, state, state.mag_filter, u, v, qm, out)
+                        || sample_f16_level_4quads(level, state, state.mag_filter, u, v, qm, out)
+                    {
+                        return;
+                    }
+                }
+            }
+            if !levels.iter().any(|l| l.is_srgb()) {
+                // A mip chain keeps its base level's POT-ness, and a POT level never
+                // resolves as NPOT (or the reverse), so the arm is picked once, not tried
+                // twice: the failed arm used to redo the whole rho and level analysis.
+                let pot = levels
+                    .first()
+                    .is_some_and(|l| l.width.is_power_of_two() && l.height.is_power_of_two());
+                let sampled = if pot {
+                    sample_2d_lod_pot_16(levels, state, u, v, lod, qm, out)
+                } else {
+                    sample_2d_lod_npot_16(levels, state, u, v, lod, qm, out)
+                };
+                if sampled {
+                    return;
+                }
+            } else if sample_2d_lod_srgb_16(levels, state, u, v, lod, qm, out) {
+                return;
+            }
+        }
+        // A quad whose lanes floor to different levels keeps the per-lane sampler.
+        sample_2d_lod_16_quads(tex, state, u, v, lod, out, qm);
+    }
+
+    /// Body of [`TextureSampler::texel_fetch_2d_16`] before the WebGL 2 depth swizzle.
+    #[inline(never)]
+    fn texel_fetch_2d_16_raw(
+        &self,
+        sampler: u8,
+        x: &Lane16,
+        y: &Lane16,
+        lod: &Lane16,
+        active: &Lane16,
+        out: &mut [Lane16; 4],
+    ) {
+        let qm = active_mask_clear(active, out);
+        if qm == 0 {
+            return;
+        }
+        let Some((tex, _)) = self.get(sampler) else {
+            // An unbound slot keeps the per-lane opaque-black default for active quads.
+            for q in 0..4 {
+                if qm & (1 << q) != 0 {
+                    write_quad_into(out, q, opaque_black());
+                }
+            }
+            return;
+        };
+        let zero_lod = (0..4).all(|q| qm & (1 << q) == 0 || lod.0[q].eq(Lane4::zero()).mask_all());
+        // `texelFetch` indexes the stored levels directly, so this mirrors
+        // `Texture::texel_fetch_2d` and hoists level 0 for all 16 lanes.
+        let levels = tex
+            .faces
+            .first()
+            .filter(|l| !l.is_empty())
+            .map(Vec::as_slice);
+        if zero_lod {
+            if let Some(level) = levels.and_then(|l| l.first()) {
+                // `RGBA32F` storage is 16 B per texel: the same batched fetch with no
+                // normalization, which is what the float levels need.
+                if let TexelData::F32(data) = &level.data {
+                    if !level.is_srgb() && !level.y_flipped() {
+                        let w = level.width as usize;
+                        let h = level.height as usize;
+                        let count = w.saturating_mul(h);
+                        if count != 0 {
+                            if let Some(pixels) = data.as_chunks::<4>().0.get(..count) {
+                                for q in 0..4 {
+                                    if qm & (1 << q) == 0 {
+                                        continue;
+                                    }
+                                    let color = texel_fetch_f32_quad(pixels, w, h, x.0[q], y.0[q]);
+                                    write_quad_into(out, q, color);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            texel_fetch_2d_16_other(tex, levels, x, y, lod, true, qm, out);
+            return;
+        }
+        texel_fetch_2d_16_other(tex, levels, x, y, lod, false, qm, out);
+    }
+}
+
 impl TextureSampler for BoundSamplers<'_> {
     fn has_vrs_incompatible_sampler(&self) -> bool {
         BoundSamplers::has_vrs_incompatible_sampler(self)
@@ -63,52 +186,8 @@ impl TextureSampler for BoundSamplers<'_> {
         active: &Lane16,
         out: &mut [Lane16; 4],
     ) {
-        let qm = active_mask_clear(active, out);
-        if qm == 0 {
-            return;
-        }
-        let Some((tex, state)) = self.get(sampler) else {
-            for q in 0..4 {
-                if qm & (1 << q) != 0 {
-                    write_quad_into(out, q, opaque_black());
-                }
-            }
-            return;
-        };
-        if let Some((levels, _)) = tex.level_window(0, state) {
-            // A single-level F32/F16 texture (shadow map, HDR target) has one reachable level
-            // for every LOD; with matching filters it takes the 16-wide float kernel.
-            if levels.len() <= 1 && state.min_filter == state.mag_filter {
-                if let Some(level) = levels.first() {
-                    if sample_f32_level_4quads(level, state, state.mag_filter, u, v, qm, out)
-                        || sample_depth_level_4quads(level, state, state.mag_filter, u, v, qm, out)
-                        || sample_f16_level_4quads(level, state, state.mag_filter, u, v, qm, out)
-                    {
-                        return;
-                    }
-                }
-            }
-            if !levels.iter().any(|l| l.is_srgb()) {
-                // A mip chain keeps its base level's POT-ness, and a POT level never
-                // resolves as NPOT (or the reverse), so the arm is picked once, not tried
-                // twice: the failed arm used to redo the whole rho and level analysis.
-                let pot = levels
-                    .first()
-                    .is_some_and(|l| l.width.is_power_of_two() && l.height.is_power_of_two());
-                let sampled = if pot {
-                    sample_2d_lod_pot_16(levels, state, u, v, lod, qm, out)
-                } else {
-                    sample_2d_lod_npot_16(levels, state, u, v, lod, qm, out)
-                };
-                if sampled {
-                    return;
-                }
-            } else if sample_2d_lod_srgb_16(levels, state, u, v, lod, qm, out) {
-                return;
-            }
-        }
-        // A quad whose lanes floor to different levels keeps the per-lane sampler.
-        sample_2d_lod_16_quads(tex, state, u, v, lod, out, qm);
+        self.sample_2d_lod_16_raw(sampler, u, v, lod, active, out);
+        self.swizzle_depth_unit(sampler, out);
     }
 
     fn sample_cube_16(
@@ -164,7 +243,11 @@ impl TextureSampler for BoundSamplers<'_> {
 
     fn texel_fetch_2d(&self, sampler: u8, x: Lane4, y: Lane4, lod: Lane4) -> [Lane4; 4] {
         match self.get(sampler) {
-            Some((tex, _)) => tex.texel_fetch_2d(x, y, lod),
+            Some((tex, state)) => {
+                let mut color = tex.texel_fetch_2d(x, y, lod);
+                swizzle_depth_lanes(&mut color, tex.depth_red_only(state));
+                color
+            }
             None => opaque_black(),
         }
     }
@@ -181,55 +264,8 @@ impl TextureSampler for BoundSamplers<'_> {
         active: &Lane16,
         out: &mut [Lane16; 4],
     ) {
-        let qm = active_mask_clear(active, out);
-        if qm == 0 {
-            return;
-        }
-        let Some((tex, _)) = self.get(sampler) else {
-            // An unbound slot keeps the per-lane opaque-black default for active quads.
-            for q in 0..4 {
-                if qm & (1 << q) != 0 {
-                    write_quad_into(out, q, opaque_black());
-                }
-            }
-            return;
-        };
-        let zero_lod = (0..4).all(|q| qm & (1 << q) == 0 || lod.0[q].eq(Lane4::zero()).mask_all());
-        // `texelFetch` indexes the stored levels directly, so this mirrors
-        // `Texture::texel_fetch_2d` and hoists level 0 for all 16 lanes.
-        let levels = tex
-            .faces
-            .first()
-            .filter(|l| !l.is_empty())
-            .map(Vec::as_slice);
-        if zero_lod {
-            if let Some(level) = levels.and_then(|l| l.first()) {
-                // `RGBA32F` storage is 16 B per texel: the same batched fetch with no
-                // normalization, which is what the float levels need.
-                if let TexelData::F32(data) = &level.data {
-                    if !level.is_srgb() && !level.y_flipped() {
-                        let w = level.width as usize;
-                        let h = level.height as usize;
-                        let count = w.saturating_mul(h);
-                        if count != 0 {
-                            if let Some(pixels) = data.as_chunks::<4>().0.get(..count) {
-                                for q in 0..4 {
-                                    if qm & (1 << q) == 0 {
-                                        continue;
-                                    }
-                                    let color = texel_fetch_f32_quad(pixels, w, h, x.0[q], y.0[q]);
-                                    write_quad_into(out, q, color);
-                                }
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-            texel_fetch_2d_16_other(tex, levels, x, y, lod, true, qm, out);
-            return;
-        }
-        texel_fetch_2d_16_other(tex, levels, x, y, lod, false, qm, out);
+        self.texel_fetch_2d_16_raw(sampler, x, y, lod, active, out);
+        self.swizzle_depth_unit(sampler, out);
     }
 
     fn texture_size_2d(&self, sampler: u8, lod: i32) -> (f32, f32) {
@@ -365,5 +401,212 @@ impl TextureSampler for BoundSamplers<'_> {
 
     fn texture_size_3d(&self, slot: usize, lod: i32) -> (u32, u32, u32) {
         BoundSamplers::texture_size_3d(self, slot, lod)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn depth_texture(format_gl: u32, format: TexFormat, depth: f32) -> Texture {
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        tex.faces[0].push(MipLevel {
+            width: 1,
+            height: 1,
+            depth: 1,
+            format,
+            gl_internal_format: format_gl,
+            gl_type: 0x1406,
+            data: TexelData::Depth(vec![depth]),
+            y_flipped: false,
+        });
+        tex
+    }
+
+    fn nearest_state(depth_red_only: bool) -> SamplerState {
+        SamplerState {
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            mip_filter: MipFilterMode::None,
+            wrap_s: WrapMode::ClampToEdge,
+            wrap_t: WrapMode::ClampToEdge,
+            depth_red_only,
+            ..SamplerState::default()
+        }
+    }
+
+    fn assert_depth_channels(got: [f32; 4], depth: f32, red_only: bool, label: &str) {
+        let gb = if red_only { 0.0 } else { depth };
+        let want = [depth, gb, gb, 1.0];
+        for (c, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "{label} c{c}: got {g} want {w}");
+        }
+    }
+
+    fn assert_depth_batch(out: &[Lane16; 4], depth: f32, red_only: bool, label: &str) {
+        assert_depth_channels(
+            [
+                out[0].0[0].to_f32s()[0],
+                out[1].0[0].to_f32s()[0],
+                out[2].0[0].to_f32s()[0],
+                out[3].0[0].to_f32s()[0],
+            ],
+            depth,
+            red_only,
+            label,
+        );
+    }
+
+    fn assert_depth_lanes(out: &[Lane4; 4], depth: f32, red_only: bool, label: &str) {
+        assert_depth_channels(
+            [
+                out[0].to_f32s()[0],
+                out[1].to_f32s()[0],
+                out[2].to_f32s()[0],
+                out[3].to_f32s()[0],
+            ],
+            depth,
+            red_only,
+            label,
+        );
+    }
+
+    /// WebGL 2 samples every depth format as `(D, 0, 0, 1)`, while WebGL 1 keeps the
+    /// `WEBGL_depth_texture` `(D, D, D, 1)` expansion across every non-shadow path.
+    #[test]
+    fn webgl2_depth_samples_zero_green_and_blue_while_webgl1_repeats_depth() {
+        let formats = [
+            (0x81A5u32, TexFormat::Depth32F),
+            (0x81A6, TexFormat::Depth32F),
+            (0x8CAC, TexFormat::Depth32F),
+            (0x88F0, TexFormat::Depth24Stencil8),
+            (0x8CAD, TexFormat::Depth24Stencil8),
+        ];
+        let half4 = Lane4::splat_f32(0.5);
+        let zero4 = Lane4::zero();
+        let half16 = Lane16::splat_f32(0.5);
+        let zero16 = Lane16::zero();
+        let active = Lane16::all_ones();
+        for (format_gl, format) in formats {
+            for red_only in [false, true] {
+                let tex = depth_texture(format_gl, format, 0.25);
+                let state = nearest_state(red_only);
+                let label = format!("{format_gl:#x} red_only={red_only}");
+
+                let sample_2d = tex.sample_2d(&state, half4, half4);
+                assert_depth_lanes(&sample_2d, 0.25, red_only, &format!("{label} sample_2d"));
+                let sample_lod = tex.sample_2d_lod(&state, half4, half4, zero4);
+                assert_depth_lanes(
+                    &sample_lod,
+                    0.25,
+                    red_only,
+                    &format!("{label} sample_2d_lod"),
+                );
+
+                let mut bound = BoundSamplers::new();
+                assert!(bound.bind(0, &tex, state));
+
+                let mut out = [Lane16::zero(); 4];
+                bound.sample_2d_16(0, &half16, &half16, &active, &mut out);
+                assert_depth_batch(&out, 0.25, red_only, &format!("{label} sample_2d_16"));
+                let mut out = [Lane16::zero(); 4];
+                bound.sample_2d_lod_16(0, &half16, &half16, &zero16, &active, &mut out);
+                assert_depth_batch(&out, 0.25, red_only, &format!("{label} sample_2d_lod_16"));
+
+                let fetched = bound.texel_fetch_2d(0, zero4, zero4, zero4);
+                assert_depth_lanes(&fetched, 0.25, red_only, &format!("{label} texel_fetch_2d"));
+                let mut out = [Lane16::zero(); 4];
+                bound.texel_fetch_2d_16(0, &zero16, &zero16, &zero16, &active, &mut out);
+                assert_depth_batch(&out, 0.25, red_only, &format!("{label} texel_fetch_2d_16"));
+            }
+        }
+    }
+
+    /// Cube and 2D-array depth sampling applies the same WebGL 2 red-only swizzle.
+    #[test]
+    fn webgl2_depth_swizzle_covers_cube_and_array_samplers() {
+        let mut cube = Texture::new(TextureTarget::CubeMap);
+        for face in 0..6 {
+            cube.upload_depth_f32(face, 0, 1, 1, &[0.25])
+                .expect("cube depth upload");
+            cube.set_level_gl_format(face, 0, 0x8CAC, 0x1406);
+        }
+        let mut array = Texture::new(TextureTarget::Tex2DArray);
+        array.faces[0].push(MipLevel {
+            width: 1,
+            height: 1,
+            depth: 2,
+            format: TexFormat::Depth32F,
+            gl_internal_format: 0x8CAC,
+            gl_type: 0x1406,
+            data: TexelData::Depth(vec![0.25, 0.5]),
+            y_flipped: false,
+        });
+        let x = Lane16::splat_f32(0.5);
+        let y = Lane16::splat_f32(0.0);
+        let z = Lane16::splat_f32(0.0);
+        let u = Lane16::splat_f32(0.5);
+        let v = Lane16::splat_f32(0.5);
+        let layer0 = Lane16::splat_f32(0.0);
+        let zero16 = Lane16::zero();
+        let active = Lane16::all_ones();
+        for red_only in [false, true] {
+            let mut bound = BoundSamplers::new();
+            assert!(bound.bind(0, &cube, nearest_state(red_only)));
+            let mut out = [Lane16::zero(); 4];
+            bound.sample_cube_16(0, &x, &y, &z, &active, &mut out);
+            assert_depth_batch(&out, 0.25, red_only, &format!("cube red_only={red_only}"));
+            let mut out = [Lane16::zero(); 4];
+            bound.sample_cube_lod_16(0, &x, &y, &z, &zero16, &active, &mut out);
+            assert_depth_batch(
+                &out,
+                0.25,
+                red_only,
+                &format!("cube lod red_only={red_only}"),
+            );
+
+            let mut bound = BoundSamplers::new();
+            assert!(bound.bind(0, &array, nearest_state(red_only)));
+            let mut out = [Lane16::zero(); 4];
+            bound.sample_2d_array_16(0, &u, &v, &layer0, &active, &mut out);
+            assert_depth_batch(&out, 0.25, red_only, &format!("array red_only={red_only}"));
+            let mut out = [Lane16::zero(); 4];
+            bound.sample_2d_array_lod_16(0, &u, &v, &layer0, &zero16, &active, &mut out);
+            assert_depth_batch(
+                &out,
+                0.25,
+                red_only,
+                &format!("array lod red_only={red_only}"),
+            );
+            let mut out = [Lane16::zero(); 4];
+            bound.texel_fetch_2d_array_16(0, &zero16, &zero16, &layer0, &zero16, &active, &mut out);
+            assert_depth_batch(
+                &out,
+                0.25,
+                red_only,
+                &format!("array fetch red_only={red_only}"),
+            );
+        }
+    }
+
+    /// Negative control: non-depth textures keep all channels even with `depth_red_only`.
+    #[test]
+    fn depth_swizzle_leaves_color_textures_untouched() {
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        tex.upload_rgba32f(0, 0, 1, 1, &[0.25, 0.5, 0.75, 1.0])
+            .expect("rgba32f upload");
+        let state = nearest_state(true);
+        let half = Lane4::splat_f32(0.5);
+        let out = tex.sample_2d(&state, half, half);
+        assert_eq!(
+            [
+                out[0].to_f32s()[0],
+                out[1].to_f32s()[0],
+                out[2].to_f32s()[0],
+                out[3].to_f32s()[0],
+            ]
+            .map(f32::to_bits),
+            [0.25f32, 0.5, 0.75, 1.0].map(f32::to_bits)
+        );
     }
 }

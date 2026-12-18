@@ -184,6 +184,7 @@ pub(super) fn sample_2d_16_biased(
 ) {
     let biased = with_lod_bias(state, bias);
     sample_2d_16_bound(tex, &biased, u, v, active, out);
+    swizzle_depth_16(out, tex.depth_red_only(&biased));
 }
 
 /// The 16-wide cube sampler body, on a borrowed sampler state.
@@ -228,6 +229,7 @@ pub(super) fn sample_cube_16_biased(
 ) {
     let biased = with_lod_bias(state, bias);
     sample_cube_16_bound(tex, &biased, x, y, z, active, out);
+    swizzle_depth_16(out, tex.depth_red_only(&biased));
 }
 
 impl<'a> BoundSamplers<'a> {
@@ -288,6 +290,7 @@ impl<'a> BoundSamplers<'a> {
         } else {
             sample_2d_16_biased(tex, state, bias, u, v, active, out);
         }
+        swizzle_depth_16(out, tex.depth_red_only(state));
     }
 
     /// The 16-wide implicit-LOD cube sampler with an extra LOD `bias` on every bound unit.
@@ -315,6 +318,25 @@ impl<'a> BoundSamplers<'a> {
         } else {
             sample_cube_16_biased(tex, state, bias, x, y, z, active, out);
         }
+        swizzle_depth_16(out, tex.depth_red_only(state));
+    }
+
+    /// Applies the WebGL 2 `(D, 0, 0, 1)` swizzle to a sampled 16-lane batch on `slot`.
+    #[inline(always)]
+    pub(super) fn swizzle_depth_slot(&self, slot: usize, out: &mut [Lane16; 4]) {
+        let red_only = self
+            .get_slot(slot)
+            .is_some_and(|(tex, state)| tex.depth_red_only(state));
+        swizzle_depth_16(out, red_only);
+    }
+
+    /// Applies the WebGL 2 `(D, 0, 0, 1)` swizzle to a sampled 16-lane batch on `sampler`.
+    #[inline(always)]
+    pub(super) fn swizzle_depth_unit(&self, sampler: u8, out: &mut [Lane16; 4]) {
+        let red_only = self
+            .get(sampler)
+            .is_some_and(|(tex, state)| tex.depth_red_only(state));
+        swizzle_depth_16(out, red_only);
     }
 
     /// Binds `tex` to `unit`; returns false when `unit` is out of range.
@@ -368,6 +390,7 @@ impl<'a> BoundSamplers<'a> {
             return;
         }
         if CUBE_FACE16_BATCH[2 + usize::from(qm & 1)](tex, state, x, y, z, Some(lod), qm, out) {
+            swizzle_depth_16(out, tex.depth_red_only(state));
             return;
         }
         for q in 0..4 {
@@ -376,6 +399,7 @@ impl<'a> BoundSamplers<'a> {
             }
             tex.sample_cube_lod_quad_into(state, x, y, z, lod, out, q);
         }
+        swizzle_depth_16(out, tex.depth_red_only(state));
     }
 
     /// `sampler2DShadow`: compares each lane's reference against the stored depth.
@@ -440,6 +464,7 @@ impl<'a> BoundSamplers<'a> {
         out: &mut [Lane16; 4],
     ) {
         self.sample_array_batch(slot, u, v, layer, None, active, out);
+        self.swizzle_depth_slot(slot, out);
     }
 
     /// `sampler2DArray` sampling at an explicit per-lane LOD.
@@ -455,6 +480,7 @@ impl<'a> BoundSamplers<'a> {
         out: &mut [Lane16; 4],
     ) {
         self.sample_array_batch(slot, u, v, layer, Some(lod), active, out);
+        self.swizzle_depth_slot(slot, out);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -536,6 +562,7 @@ impl<'a> BoundSamplers<'a> {
         out: &mut [Lane16; 4],
     ) {
         self.sample_3d_batch(slot, u, v, w, None, active, out);
+        self.swizzle_depth_slot(slot, out);
     }
 
     /// `sampler3D` sampling at an explicit per-lane LOD.
@@ -551,6 +578,7 @@ impl<'a> BoundSamplers<'a> {
         out: &mut [Lane16; 4],
     ) {
         self.sample_3d_batch(slot, u, v, w, Some(lod), active, out);
+        self.swizzle_depth_slot(slot, out);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -591,7 +619,7 @@ impl<'a> BoundSamplers<'a> {
         out: &mut [Lane16; 4],
     ) {
         let qm = active_mask_clear(active, out);
-        let Some((tex, _)) = self.get_slot(slot) else {
+        let Some((tex, state)) = self.get_slot(slot) else {
             *out = [Lane16::zero(); 4];
             return;
         };
@@ -626,6 +654,7 @@ impl<'a> BoundSamplers<'a> {
             });
             write_quad_into(out, q, Lane4::transpose4(lanes));
         }
+        swizzle_depth_16(out, tex.depth_red_only(state));
     }
 
     /// Exact `texelFetch` for a 3D texture; out-of-range lanes read `[0, 0, 0, 0]`.
@@ -641,7 +670,7 @@ impl<'a> BoundSamplers<'a> {
         out: &mut [Lane16; 4],
     ) {
         let qm = active_mask_clear(active, out);
-        let Some((tex, _)) = self.get_slot(slot) else {
+        let Some((tex, state)) = self.get_slot(slot) else {
             *out = [Lane16::zero(); 4];
             return;
         };
@@ -671,6 +700,7 @@ impl<'a> BoundSamplers<'a> {
             });
             write_quad_into(out, q, Lane4::transpose4(lanes));
         }
+        swizzle_depth_16(out, tex.depth_red_only(state));
     }
 
     /// Dimensions of the 3D texture bound to `slot` at mip `lod` from `TEXTURE_BASE_LEVEL`.

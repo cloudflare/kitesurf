@@ -36,8 +36,14 @@ pub(super) fn uniform_block_stride(uniform: &link::LinkedUniform) -> usize {
         return scalar;
     }
     let cols = attribute_columns(uniform.ty);
-    // std140 pads every matrix column to four floats.
-    let element = if cols > 1 { cols * 4 } else { scalar };
+    // std140 pads every matrix vector to four floats; row-major matrices store rows as vectors.
+    let element = if cols > 1 {
+        let rows = scalar / cols;
+        let vectors = if uniform.is_row_major { rows } else { cols };
+        vectors * 4
+    } else {
+        scalar
+    };
     if uniform.array_stride > 0 {
         uniform.array_stride as usize
     } else if uniform.array_len > 1 {
@@ -71,6 +77,24 @@ pub(super) fn read_f32(bytes: Option<&[u8]>) -> f32 {
             f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
         }
         _ => 0.0,
+    }
+}
+
+/// Decodes one 32-bit uniform-block lane into the VM's uniform slot encoding.
+pub(super) fn read_ubo_lane(bytes: Option<&[u8]>, kind: UboLaneKind) -> f32 {
+    let Some(bytes) = bytes.filter(|bytes| bytes.len() == 4) else {
+        return 0.0;
+    };
+    let word = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    match kind {
+        UboLaneKind::Float => f32::from_le_bytes(word),
+        UboLaneKind::Int => i32::from_le_bytes(word) as f32,
+        UboLaneKind::Uint => (u32::from_le_bytes(word) as i32) as f32,
+        UboLaneKind::Bool => bool_lane(if u32::from_le_bytes(word) != 0 {
+            1.0
+        } else {
+            0.0
+        }),
     }
 }
 

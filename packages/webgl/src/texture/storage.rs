@@ -2642,6 +2642,14 @@ impl Texture {
     /// Samples face 0 with one uniform 2x2 quad LOD derived from `u`/`v` derivatives.
     #[inline(always)]
     pub fn sample_2d(&self, state: &SamplerState, u: Lane4, v: Lane4) -> [Lane4; 4] {
+        let mut color = self.sample_2d_raw(state, u, v);
+        swizzle_depth_lanes(&mut color, self.depth_red_only(state));
+        color
+    }
+
+    /// Body of [`Texture::sample_2d`] before the WebGL 2 depth swizzle.
+    #[inline(always)]
+    fn sample_2d_raw(&self, state: &SamplerState, u: Lane4, v: Lane4) -> [Lane4; 4] {
         let Some(levels) = self.faces.first().filter(|f| !f.is_empty()) else {
             return opaque_black();
         };
@@ -2669,6 +2677,20 @@ impl Texture {
     /// Samples face 0 at an explicit per-lane mip level.
     #[inline(never)]
     pub fn sample_2d_lod(
+        &self,
+        state: &SamplerState,
+        u: Lane4,
+        v: Lane4,
+        lod: Lane4,
+    ) -> [Lane4; 4] {
+        let mut color = self.sample_2d_lod_raw(state, u, v, lod);
+        swizzle_depth_lanes(&mut color, self.depth_red_only(state));
+        color
+    }
+
+    /// Body of [`Texture::sample_2d_lod`] before the WebGL 2 depth swizzle.
+    #[inline(never)]
+    fn sample_2d_lod_raw(
         &self,
         state: &SamplerState,
         u: Lane4,
@@ -2778,6 +2800,13 @@ impl Texture {
 
     /// Samples a cube map with the GL ES 2.0 major-axis face selection table.
     pub fn sample_cube(&self, state: &SamplerState, x: Lane4, y: Lane4, z: Lane4) -> [Lane4; 4] {
+        let mut color = self.sample_cube_raw(state, x, y, z);
+        swizzle_depth_lanes(&mut color, self.depth_red_only(state));
+        color
+    }
+
+    /// Body of [`Texture::sample_cube`] before the WebGL 2 depth swizzle.
+    fn sample_cube_raw(&self, state: &SamplerState, x: Lane4, y: Lane4, z: Lane4) -> [Lane4; 4] {
         if self.faces.len() < 6 || !self.has_base_texels() {
             return opaque_black();
         }
@@ -2996,6 +3025,19 @@ impl Texture {
         lod: f32,
         state: &SamplerState,
     ) -> [f32; 4] {
+        let color = self.sample_face_lod_raw(face, s, t, lod, state);
+        swizzle_depth_f32(color, self.depth_red_only(state))
+    }
+
+    /// Body of [`Texture::sample_face_lod`] before the WebGL 2 depth swizzle.
+    fn sample_face_lod_raw(
+        &self,
+        face: usize,
+        s: f32,
+        t: f32,
+        lod: f32,
+        state: &SamplerState,
+    ) -> [f32; 4] {
         let levels = match self.faces.get(face) {
             Some(l) if !l.is_empty() => l,
             _ => return [0.0, 0.0, 0.0, 1.0],
@@ -3048,6 +3090,21 @@ impl Texture {
     /// Samples a cube map at an explicit per-lane LOD, including trilinear mip blends.
     #[inline(never)]
     pub fn sample_cube_lod(
+        &self,
+        state: &SamplerState,
+        x: Lane4,
+        y: Lane4,
+        z: Lane4,
+        lod: Lane4,
+    ) -> [Lane4; 4] {
+        let mut color = self.sample_cube_lod_raw(state, x, y, z, lod);
+        swizzle_depth_lanes(&mut color, self.depth_red_only(state));
+        color
+    }
+
+    /// Body of [`Texture::sample_cube_lod`] before the WebGL 2 depth swizzle.
+    #[inline(never)]
+    fn sample_cube_lod_raw(
         &self,
         state: &SamplerState,
         x: Lane4,

@@ -98,6 +98,9 @@ pub(super) const MAX_DRAW_CHUNK_VERTS: usize = 131_072;
 /// Total vertices one draw call may stream, so a single call cannot run unbounded.
 pub(super) const MAX_TOTAL_DRAW_VERTS: usize = 4_000_000;
 
+/// Maximum combined texture image units (`MAX_COMBINED_TEXTURE_IMAGE_UNITS`).
+pub const MAX_TEXTURE_UNITS: usize = 32;
+
 /// Maximum uniform buffer binding points (`MAX_UNIFORM_BUFFER_BINDINGS`).
 pub const MAX_UBO_BINDINGS: usize = 24;
 
@@ -509,6 +512,8 @@ pub(super) struct UniformLocationEntry {
     pub(super) remaining: usize,
     pub(super) is_sampler: bool,
     pub(super) is_bool: bool,
+    /// True when the uniform was declared as an array, even at length one.
+    pub(super) is_array: bool,
     /// Declared type, so `getUniform` returns the value in the WebGL shape for that type.
     pub(super) ty: GlType,
     /// Sampler slot in the vertex stage, independent of the fragment stage's own slots.
@@ -641,6 +646,15 @@ pub(super) enum HydratePlane<'a> {
     },
 }
 
+/// How one uniform-block member's 32-bit lanes decode into the VM uniform slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UboLaneKind {
+    Float,
+    Int,
+    Uint,
+    Bool,
+}
+
 /// One uniform-block field copy from a bound buffer into a stage uniform buffer.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct UniformBlockCopy {
@@ -649,7 +663,7 @@ pub(super) struct UniformBlockCopy {
     pub(super) buffer_id: u32,
     pub(super) byte: usize,
     pub(super) count: usize,
-    pub(super) is_bool: bool,
+    pub(super) lane_kind: UboLaneKind,
 }
 
 /// Most draw-time constant-uniform specializations one program keeps before falling back to
@@ -1060,6 +1074,42 @@ pub(super) fn zero_tf_vertex_outputs(vs: &mut CompiledShader) {
     vs.ops = ops;
 }
 
+/// Drops declared vertex attributes that no surviving op reads; declaration-only loads are dead.
+#[inline(never)]
+pub(super) fn filter_active_attributes(vs: &RawShader, attributes: &mut Vec<link::LinkedAttrib>) {
+    let live = opt::live_registers(&vs.ops, usize::from(vs.num_regs));
+    let mut loaded = 0u64;
+    let mut mark = |slot: u16| {
+        if slot < 64 {
+            loaded |= 1u64 << slot;
+        }
+    };
+    for op in &vs.ops {
+        match *op {
+            Op::LoadInput { dst, slot } if live.get(dst as usize).copied().unwrap_or(false) => {
+                mark(slot);
+            }
+            Op::VecLoadInput { dst, slot, count } => {
+                for offset in 0..u16::from(count) {
+                    let reg = dst.saturating_add(offset);
+                    if live.get(reg as usize).copied().unwrap_or(false) {
+                        mark(slot.saturating_add(offset));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    attributes.retain(|attrib| {
+        let start = attrib.vs_slot;
+        let count = attrib.ty.scalar_count() as u16;
+        (0..count).any(|offset| {
+            let slot = start.saturating_add(offset);
+            slot < 64 && loaded & (1u64 << slot) != 0
+        })
+    });
+}
+
 /// Links, optimizes and recognizes kernels for both stages in one outlined frame.
 #[inline(never)]
 pub(super) fn build_linked_stages(
@@ -1069,7 +1119,8 @@ pub(super) fn build_linked_stages(
     tf_varyings: &[String],
     tf_mode: TfBufferMode,
 ) -> Result<Box<LinkedStages>, String> {
-    let linked = link_stages_boxed(vs, fs, bound, tf_varyings)?;
+    let mut linked = link_stages_boxed(vs, fs, bound, tf_varyings)?;
+    filter_active_attributes(&linked.vs, &mut linked.attributes);
     let tf_layout = resolve_tf_layout(tf_varyings, tf_mode, &linked.varyings)?;
     // The post-varying-remap fragment IR is the one specialization must start from, and the
     // optimizer consumes it, so keep a copy only when a gate makes one worth keeping.
@@ -1401,12 +1452,14 @@ pub(super) struct FramebufferObject {
 
 impl FramebufferObject {
     pub(super) fn new() -> Self {
+        let mut draw_buffers: [Option<usize>; MAX_MRT_OUTPUTS] = core::array::from_fn(|_| None);
+        draw_buffers[0] = Some(0);
         Self {
             colors: core::array::from_fn(|_| None),
             depth: None,
             stencil: None,
             target: empty_target(),
-            draw_buffers: core::array::from_fn(|_| None),
+            draw_buffers,
             read_buffer: ReadBuffer::Default,
             draw_buffers_explicit: false,
             fbo_dirty_mask: 0,

@@ -1018,11 +1018,11 @@ impl GlContext {
                 return false;
             }
         }
-        if components == 0 || (values_len != 0 && !values_len.is_multiple_of(components)) {
-            self.set_error(constants::INVALID_OPERATION);
+        if components == 0 || values_len == 0 || !values_len.is_multiple_of(components) {
+            self.set_error(constants::INVALID_VALUE);
             return false;
         }
-        if values_len > entry.remaining {
+        if values_len > entry.remaining && !entry.is_array {
             self.set_error(constants::INVALID_OPERATION);
             return false;
         }
@@ -1121,7 +1121,7 @@ impl GlContext {
         };
         if let Some((vs_slot, fs_slot, remaining)) = sampler {
             for &value in values.iter().take(remaining) {
-                if value < 0 || value as usize >= MAX_SAMPLERS {
+                if value < 0 || value as usize >= MAX_TEXTURE_UNITS {
                     self.set_error(constants::INVALID_VALUE);
                     return;
                 }
@@ -1169,10 +1169,26 @@ impl GlContext {
             3 => GlType::Mat3,
             _ => GlType::Mat4,
         };
+        self.write_uniform_matrix_typed(location, transpose, values, expected);
+    }
+
+    /// Shared square and non-square matrix write; WebGL 2 accepts row-major transposed input.
+    pub(super) fn write_uniform_matrix_typed(
+        &mut self,
+        location: i32,
+        transpose: bool,
+        values: &[f32],
+        expected: GlType,
+    ) {
+        if transpose && self.api != GlApi::WebGl2 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let block = expected.scalar_count();
         if !self.validate_uniform_write(
             location,
             UniformSetter::Matrix(expected),
-            dim * dim,
+            block,
             values.len(),
         ) {
             return;
@@ -1181,14 +1197,15 @@ impl GlContext {
             self.commit_uniform_f32(location, values);
             return;
         }
-        let block = dim * dim;
+        let cols = attribute_columns(expected);
+        let rows = (block / cols).max(1);
         let mut scratch = core::mem::take(&mut self.uniform_scratch);
         scratch.clear();
-        scratch.extend_from_slice(values);
-        for chunk in scratch.chunks_exact_mut(block) {
-            for row in 0..dim {
-                for col in row + 1..dim {
-                    chunk.swap(row * dim + col, col * dim + row);
+        scratch.reserve(values.len());
+        for chunk in values.chunks_exact(block) {
+            for col in 0..cols {
+                for row in 0..rows {
+                    scratch.push(chunk[row * cols + col]);
                 }
             }
         }
@@ -1272,7 +1289,7 @@ impl GlContext {
         self.write_uniform_matrix(location, transpose, v, 4);
     }
 
-    /// Non-square matrices have no transpose form in WebGL 2.
+    /// Non-square matrix writes share the square transpose rules.
     pub(super) fn write_uniform_matrix_rect(
         &mut self,
         location: i32,
@@ -1280,19 +1297,7 @@ impl GlContext {
         v: &[f32],
         expected: GlType,
     ) {
-        if transpose {
-            self.set_error(constants::INVALID_VALUE);
-            return;
-        }
-        if !self.validate_uniform_write(
-            location,
-            UniformSetter::Matrix(expected),
-            expected.scalar_count(),
-            v.len(),
-        ) {
-            return;
-        }
-        self.commit_uniform_f32(location, v);
+        self.write_uniform_matrix_typed(location, transpose, v, expected);
     }
 
     pub fn uniform_matrix_2x3fv(&mut self, location: i32, transpose: bool, v: &[f32]) {

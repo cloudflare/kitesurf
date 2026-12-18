@@ -968,19 +968,27 @@ fn draws_validate_bound_uniform_block_size_and_range() {
 
     let ubo = ctx.create_buffer();
     ctx.bind_buffer(constants::UNIFORM_BUFFER, ubo);
-    let mut data = Vec::new();
-    for color in [[1.0f32, 0.0, 0.0, 1.0], [0.0f32, 1.0, 0.0, 1.0]] {
-        for value in color {
-            data.extend_from_slice(&value.to_le_bytes());
+    let alignment = match ctx.get_parameter(constants::UNIFORM_BUFFER_OFFSET_ALIGNMENT) {
+        ParameterValue::Int(value) => value as usize,
+        other => panic!("unexpected alignment {other:?}"),
+    };
+    let mut data = vec![0u8; alignment + 16];
+    for (offset, color) in [
+        (0usize, [1.0f32, 0.0, 0.0, 1.0]),
+        (alignment, [0.0f32, 1.0, 0.0, 1.0]),
+    ] {
+        for (index, value) in color.into_iter().enumerate() {
+            let at = offset + index * 4;
+            data[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
     }
     ctx.buffer_data(constants::UNIFORM_BUFFER, &data);
-    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, 16, 8);
+    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, alignment, 8);
     ctx.draw_arrays(constants::TRIANGLES, 0, 3);
     assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
     assert_eq!(ctx.read_pixels(0, 0, 1, 1), vec![0, 0, 0, 255]);
 
-    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, 16, 16);
+    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, alignment, 16);
     ctx.draw_arrays(constants::TRIANGLES, 0, 3);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     assert_eq!(ctx.read_pixels(0, 0, 1, 1), vec![0, 255, 0, 255]);
@@ -2085,4 +2093,1098 @@ fn deleted_transform_feedback_buffer_stays_attached_until_its_object_is_deleted(
     );
     ctx.delete_transform_feedback(tf);
     assert!(!ctx.buffers.contains_key(&out));
+}
+
+fn uniform_offset(ctx: &GlContext, prog: u32, name: &str) -> usize {
+    ctx.programs
+        .get(&prog)
+        .expect("program")
+        .compiled
+        .as_ref()
+        .expect("compiled")
+        .uniforms
+        .iter()
+        .find(|uniform| uniform.name == name)
+        .and_then(|uniform| uniform.fs_offset.or(uniform.vs_offset))
+        .unwrap_or_else(|| panic!("missing uniform {name}")) as usize
+}
+
+#[test]
+fn ubo_member_lanes_decode_by_declared_type_and_std140_stride_holds() {
+    let mut ctx = context(GlApi::WebGl2);
+    let vs = "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
+        void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }";
+    let fs = "#version 300 es\nprecision highp float;\n\
+        layout(std140) uniform Data { int i; uint u; bool b; vec4 f; };\n\
+        out vec4 c;\nvoid main(){ c = vec4(float(i), float(u), b ? 1.0 : 0.0, f.x); }";
+    let prog = link(&mut ctx, vs, fs);
+    let block = ctx.get_uniform_block_index(prog, "Data");
+    assert_ne!(block, constants::INVALID_INDEX);
+    let mut data = vec![0u8; 32];
+    data[0..4].copy_from_slice(&7i32.to_le_bytes());
+    data[4..8].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    data[8..12].copy_from_slice(&1u32.to_le_bytes());
+    data[16..20].copy_from_slice(&0.25f32.to_le_bytes());
+    let ubo = ctx.create_buffer();
+    ctx.bind_buffer(constants::UNIFORM_BUFFER, ubo);
+    ctx.buffer_data(constants::UNIFORM_BUFFER, &data);
+    ctx.bind_buffer_base(constants::UNIFORM_BUFFER, 0, ubo);
+    ctx.uniform_block_binding(prog, block, 0);
+    ctx.sync_uniform_blocks(prog);
+    let i_at = uniform_offset(&ctx, prog, "i");
+    let u_at = uniform_offset(&ctx, prog, "u");
+    let b_at = uniform_offset(&ctx, prog, "b");
+    let f_at = uniform_offset(&ctx, prog, "f");
+    let slots = &ctx.programs.get(&prog).expect("program").fs_uniforms;
+    assert_eq!(slots[i_at], 7.0, "int lane decodes as its numeric value");
+    assert_eq!(
+        slots[u_at],
+        (0x8000_0000u32 as i32) as f32,
+        "uint keeps the signed register encoding"
+    );
+    assert_eq!(
+        slots[b_at].to_bits(),
+        u32::MAX,
+        "nonzero bool lane is an all-ones mask"
+    );
+    assert_eq!(slots[f_at], 0.25, "float lane decodes as f32 bits");
+
+    // Negative control: raw float bits in an int member do not decode as a float.
+    data[0..4].copy_from_slice(&1.5f32.to_le_bytes());
+    data[8..12].copy_from_slice(&0u32.to_le_bytes());
+    ctx.buffer_data(constants::UNIFORM_BUFFER, &data);
+    ctx.sync_uniform_blocks(prog);
+    let slots = &ctx.programs.get(&prog).expect("program").fs_uniforms;
+    assert_eq!(
+        slots[i_at],
+        (1.5f32.to_bits() as i32) as f32,
+        "int lane must not read float bits as f32"
+    );
+    assert_eq!(slots[b_at], 0.0, "zero bool lane decodes to zero");
+
+    // Row-major non-square std140 matrices use four slots per row, and arrays stride by 16 bytes.
+    let fs_matrix = "#version 300 es\nprecision highp float;\n\
+        layout(std140, row_major) uniform MatrixBlock { mat2x3 m; float arr[3]; };\n\
+        out vec4 c;\nvoid main(){ c = vec4(m[0][0], arr[1], 0.0, 1.0); }";
+    let prog_matrix = link(&mut ctx, vs, fs_matrix);
+    let block = ctx.get_uniform_block_index(prog_matrix, "MatrixBlock");
+    assert_ne!(block, constants::INVALID_INDEX);
+    let mut matrix_data = vec![0u8; 96];
+    for (slot, value) in [
+        (0usize, 1.0f32),
+        (1, 2.0),
+        (4, 3.0),
+        (5, 4.0),
+        (8, 5.0),
+        (9, 6.0),
+    ] {
+        let at = slot * 4;
+        matrix_data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (slot, value) in [(12usize, 7.0f32), (16, 8.0), (20, 9.0)] {
+        let at = slot * 4;
+        matrix_data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let matrix_ubo = ctx.create_buffer();
+    ctx.bind_buffer(constants::UNIFORM_BUFFER, matrix_ubo);
+    ctx.buffer_data(constants::UNIFORM_BUFFER, &matrix_data);
+    ctx.bind_buffer_base(constants::UNIFORM_BUFFER, 0, matrix_ubo);
+    ctx.uniform_block_binding(prog_matrix, block, 0);
+    ctx.sync_uniform_blocks(prog_matrix);
+    let m_at = uniform_offset(&ctx, prog_matrix, "m");
+    let arr_at = uniform_offset(&ctx, prog_matrix, "arr");
+    let slots = &ctx.programs.get(&prog_matrix).expect("program").fs_uniforms;
+    assert_eq!(
+        (
+            slots[m_at],
+            slots[m_at + 1],
+            slots[m_at + 4],
+            slots[m_at + 5],
+            slots[m_at + 8],
+            slots[m_at + 9]
+        ),
+        (1.0, 2.0, 3.0, 4.0, 5.0, 6.0),
+        "row-major mat2x3 rows land on std140 16-byte strides"
+    );
+    assert_eq!(
+        (slots[arr_at], slots[arr_at + 4], slots[arr_at + 8]),
+        (7.0, 8.0, 9.0),
+        "std140 scalar array elements stride by four slots"
+    );
+}
+
+#[test]
+fn srgb_renderbuffer_format_and_blit_missing_channels() {
+    let mut ctx = context(GlApi::WebGl2);
+    enable_test_extensions(&mut ctx);
+    let srgb_fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, srgb_fbo);
+    let srgb = attach_renderbuffer(
+        &mut ctx,
+        constants::COLOR_ATTACHMENT0,
+        constants::SRGB8_ALPHA8,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.attachment_color_format(&Attachment::Renderbuffer { id: srgb }),
+        ColorFormat::Srgb8Alpha8
+    );
+    ctx.clear_color(0.5, 0.5, 0.5, 0.5);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR, "clear srgb");
+    let fbo = ctx.bound_draw_fbo;
+    assert_eq!(
+        ctx.framebuffers.get(&fbo).expect("fbo").target.colors[0]
+            .as_ref()
+            .expect("srgb plane")
+            .read_rgba(0)
+            .map(|value| (value * 255.0).round() as u8),
+        [128, 128, 128, 128],
+        "read_rgba decodes the sRGB plane back to linear"
+    );
+    ctx.sync_framebuffer(fbo);
+    let rb = ctx.renderbuffers.get(&srgb).expect("srgb renderbuffer");
+    assert_eq!(
+        &rb.data[0..4],
+        &[188, 188, 188, 128],
+        "sRGB renderbuffer stores encoded RGB and linear alpha"
+    );
+    let linear = attach_renderbuffer(&mut ctx, constants::COLOR_ATTACHMENT0, constants::RGBA8);
+    assert_eq!(
+        ctx.attachment_color_format(&Attachment::Renderbuffer { id: linear }),
+        ColorFormat::Rgba8,
+        "RGBA8 stays linear"
+    );
+
+    // Blitting from an attachment without an alpha channel forces opaque destination alpha.
+    for (format, expected) in [
+        (constants::R8, [64u8, 0, 0, 255]),
+        (constants::RG8, [64, 128, 0, 255]),
+        (constants::RGB8, [64, 128, 191, 255]),
+        (constants::RGB565, [66, 130, 189, 255]),
+        (constants::R32F, [64, 0, 0, 255]),
+        (constants::RG32F, [64, 128, 0, 255]),
+        (constants::R11F_G11F_B10F, [64, 128, 191, 255]),
+    ] {
+        let (src_fbo, _) = {
+            let rb = ctx.create_renderbuffer();
+            ctx.bind_renderbuffer(constants::RENDERBUFFER, rb);
+            ctx.renderbuffer_storage(constants::RENDERBUFFER, format, 1, 1);
+            assert_eq!(ctx.get_error(), constants::NO_ERROR, "storage {format:#x}");
+            let fbo = ctx.create_framebuffer();
+            ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+            ctx.framebuffer_renderbuffer(
+                constants::FRAMEBUFFER,
+                constants::COLOR_ATTACHMENT0,
+                constants::RENDERBUFFER,
+                rb,
+            );
+            (fbo, rb)
+        };
+        ctx.clear_color(0.25, 0.5, 0.75, 0.5);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        let (dst_fbo, dst_rb) = {
+            let rb = ctx.create_renderbuffer();
+            ctx.bind_renderbuffer(constants::RENDERBUFFER, rb);
+            ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::RGBA8, 1, 1);
+            let fbo = ctx.create_framebuffer();
+            ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+            ctx.framebuffer_renderbuffer(
+                constants::FRAMEBUFFER,
+                constants::COLOR_ATTACHMENT0,
+                constants::RENDERBUFFER,
+                rb,
+            );
+            (fbo, rb)
+        };
+        ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, src_fbo);
+        ctx.bind_framebuffer(constants::DRAW_FRAMEBUFFER, dst_fbo);
+        ctx.blit_framebuffer(
+            0,
+            0,
+            1,
+            1,
+            0,
+            0,
+            1,
+            1,
+            constants::COLOR_BUFFER_BIT,
+            constants::NEAREST,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR, "blit {format:#x}");
+        ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, dst_fbo);
+        let pixel = ctx.read_pixels(0, 0, 1, 1);
+        assert_eq!(&pixel[..4], &expected, "blit from {format:#x}");
+        let _ = dst_rb;
+    }
+
+    // Negative control: an RGBA source keeps its partial alpha through the blit.
+    let alpha_src = {
+        let rb = ctx.create_renderbuffer();
+        ctx.bind_renderbuffer(constants::RENDERBUFFER, rb);
+        ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::RGBA8, 1, 1);
+        let fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        ctx.framebuffer_renderbuffer(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::RENDERBUFFER,
+            rb,
+        );
+        fbo
+    };
+    ctx.clear_color(0.25, 0.5, 0.75, 0.25);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    let alpha_dst = {
+        let rb = ctx.create_renderbuffer();
+        ctx.bind_renderbuffer(constants::RENDERBUFFER, rb);
+        ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::RGBA8, 1, 1);
+        let fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        ctx.framebuffer_renderbuffer(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::RENDERBUFFER,
+            rb,
+        );
+        fbo
+    };
+    ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, alpha_src);
+    ctx.bind_framebuffer(constants::DRAW_FRAMEBUFFER, alpha_dst);
+    ctx.blit_framebuffer(
+        0,
+        0,
+        1,
+        1,
+        0,
+        0,
+        1,
+        1,
+        constants::COLOR_BUFFER_BIT,
+        constants::NEAREST,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, alpha_dst);
+    assert_eq!(
+        &ctx.read_pixels(0, 0, 1, 1)[..4],
+        &[64, 128, 191, 64],
+        "RGBA8 alpha is preserved"
+    );
+}
+
+#[test]
+fn bind_buffer_range_allows_small_stores_and_copy_restrictions_hold() {
+    let mut ctx = context(GlApi::WebGl2);
+    let empty = ctx.create_buffer();
+    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 1, empty, 0, 64);
+    assert_eq!(
+        ctx.get_error(),
+        constants::NO_ERROR,
+        "an empty uniform buffer may still bind a range"
+    );
+    assert_eq!(
+        ctx.get_indexed_parameter(constants::UNIFORM_BUFFER_BINDING, 1),
+        ParameterValue::Int(empty as i32)
+    );
+    assert_eq!(
+        ctx.get_indexed_parameter(constants::UNIFORM_BUFFER_SIZE, 1),
+        ParameterValue::Int(64)
+    );
+
+    // Draw-time validation rejects a range whose live storage is too small.
+    let vs = "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
+        void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }";
+    let fs = "#version 300 es\nprecision highp float;\n\
+        uniform Block { vec4 tint; };\nout vec4 c;\nvoid main(){ c = tint; }";
+    let prog = link(&mut ctx, vs, fs);
+    let block = ctx.get_uniform_block_index(prog, "Block");
+    ctx.uniform_block_binding(prog, block, 1);
+    let tiny = ctx.create_buffer();
+    ctx.bind_buffer(constants::UNIFORM_BUFFER, tiny);
+    ctx.buffer_data(constants::UNIFORM_BUFFER, &[0u8; 8]);
+    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 1, tiny, 0, 16);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.use_program(prog);
+    covering_triangle(&mut ctx);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 1, tiny, 0, 0);
+    assert_eq!(
+        ctx.get_error(),
+        constants::INVALID_VALUE,
+        "a zero range size is still invalid"
+    );
+    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 1, tiny, 1, 16);
+    assert_eq!(
+        ctx.get_error(),
+        constants::INVALID_VALUE,
+        "an unaligned uniform range offset is invalid"
+    );
+    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 1, tiny, 0, usize::MAX);
+    assert_eq!(
+        ctx.get_error(),
+        constants::INVALID_VALUE,
+        "a wrapped negative range size is invalid"
+    );
+
+    // Element-array buffers cannot copy to or from non-element buffers, including via COPYS.
+    let element = ctx.create_buffer();
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, element);
+    ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &[1u8, 2, 3, 4, 5, 6, 7, 8]);
+    let other = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, other);
+    ctx.buffer_data(constants::ARRAY_BUFFER, &[0u8; 8]);
+    ctx.copy_buffer_sub_data(
+        constants::ELEMENT_ARRAY_BUFFER,
+        constants::ARRAY_BUFFER,
+        0,
+        0,
+        4,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.copy_buffer_sub_data(
+        constants::ARRAY_BUFFER,
+        constants::ELEMENT_ARRAY_BUFFER,
+        0,
+        0,
+        4,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.bind_buffer(constants::COPY_READ_BUFFER, element);
+    ctx.bind_buffer(constants::COPY_WRITE_BUFFER, other);
+    ctx.copy_buffer_sub_data(
+        constants::COPY_READ_BUFFER,
+        constants::COPY_WRITE_BUFFER,
+        0,
+        0,
+        4,
+    );
+    assert_eq!(
+        ctx.get_error(),
+        constants::INVALID_OPERATION,
+        "the underlying element kind still restricts copies"
+    );
+    let element_dst = ctx.create_buffer();
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, element_dst);
+    ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &[0u8; 8]);
+    ctx.bind_buffer(constants::COPY_READ_BUFFER, element);
+    ctx.bind_buffer(constants::COPY_WRITE_BUFFER, element_dst);
+    ctx.copy_buffer_sub_data(
+        constants::COPY_READ_BUFFER,
+        constants::COPY_WRITE_BUFFER,
+        0,
+        0,
+        4,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, element_dst);
+    let mut copied = [0u8; 4];
+    ctx.get_buffer_sub_data(constants::ELEMENT_ARRAY_BUFFER, 0, &mut copied);
+    assert_eq!(copied, [1, 2, 3, 4]);
+
+    // Same-buffer overlapping ranges fail; disjoint copies succeed.
+    let shared = ctx.create_buffer();
+    ctx.bind_buffer(constants::COPY_READ_BUFFER, shared);
+    ctx.buffer_data(constants::COPY_READ_BUFFER, &[10u8, 11, 12, 13, 0, 0, 0, 0]);
+    ctx.bind_buffer(constants::COPY_WRITE_BUFFER, shared);
+    ctx.copy_buffer_sub_data(
+        constants::COPY_READ_BUFFER,
+        constants::COPY_WRITE_BUFFER,
+        0,
+        4,
+        4,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let mut data = [0u8; 8];
+    ctx.get_buffer_sub_data(constants::COPY_READ_BUFFER, 0, &mut data);
+    assert_eq!(data, [10, 11, 12, 13, 10, 11, 12, 13]);
+    ctx.copy_buffer_sub_data(
+        constants::COPY_READ_BUFFER,
+        constants::COPY_WRITE_BUFFER,
+        0,
+        2,
+        4,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    ctx.copy_buffer_sub_data(
+        constants::COPY_READ_BUFFER,
+        constants::COPY_WRITE_BUFFER,
+        0,
+        0,
+        9,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+
+    // Negative control: unrelated buffers copy freely across non-element targets.
+    let array_dst = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, array_dst);
+    ctx.buffer_data(constants::ARRAY_BUFFER, &[0u8; 8]);
+    ctx.bind_buffer(constants::COPY_READ_BUFFER, other);
+    ctx.bind_buffer(constants::COPY_WRITE_BUFFER, array_dst);
+    ctx.buffer_data(constants::COPY_READ_BUFFER, &[9u8; 8]);
+    ctx.copy_buffer_sub_data(
+        constants::COPY_READ_BUFFER,
+        constants::COPY_WRITE_BUFFER,
+        0,
+        0,
+        4,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn combined_texture_units_report_and_address_thirty_two_units() {
+    let mut ctx = context(GlApi::WebGl2);
+    assert_eq!(
+        ctx.get_parameter(constants::MAX_TEXTURE_IMAGE_UNITS),
+        ParameterValue::Int(16)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::MAX_VERTEX_TEXTURE_IMAGE_UNITS),
+        ParameterValue::Int(16)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::MAX_COMBINED_TEXTURE_IMAGE_UNITS),
+        ParameterValue::Int(32)
+    );
+    ctx.active_texture(constants::TEXTURE0 + 31);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_parameter(constants::ACTIVE_TEXTURE),
+        ParameterValue::Int((constants::TEXTURE0 + 31) as i32)
+    );
+    ctx.active_texture(constants::TEXTURE0 + 32);
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    assert_eq!(
+        ctx.get_parameter(constants::ACTIVE_TEXTURE),
+        ParameterValue::Int((constants::TEXTURE0 + 31) as i32),
+        "a rejected unit leaves ACTIVE_TEXTURE unchanged"
+    );
+
+    let texture = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, texture);
+    assert_eq!(ctx.bound_textures[31], texture);
+    assert_eq!(ctx.bound_textures[0], 0);
+    ctx.bind_sampler(31, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.bind_sampler(32, 0);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+
+    // A single-stage sampler may name unit 31 and draw from it.
+    let vs = "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
+        out vec2 v_uv;\nvoid main(){ v_uv = a_pos * 0.5 + 0.5;\n\
+        gl_Position = vec4(a_pos, 0.0, 1.0); }";
+    let fs = "#version 300 es\nprecision highp float;\n\
+        uniform sampler2D u_s;\nin vec2 v_uv;\nout vec4 c;\n\
+        void main(){ c = texture(u_s, vec2(0.5)); }";
+    let prog = link(&mut ctx, vs, fs);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&[0, 255, 0, 255]),
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAG_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.use_program(prog);
+    covering_triangle(&mut ctx);
+    let loc = ctx.get_uniform_location(prog, "u_s");
+    ctx.uniform1i(loc, 31);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR, "unit 31 samples");
+    assert_eq!(center_pixel(&mut ctx), [0, 255, 0, 255]);
+    ctx.uniform1i(loc, 32);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    assert_eq!(
+        ctx.get_uniform(prog, loc),
+        Some(ParameterValue::Int(31)),
+        "a rejected sampler unit does not mutate the slot"
+    );
+}
+
+#[test]
+fn matrix_transpose_and_oversized_uniform_arrays_follow_webgl2() {
+    let mut ctx = context(GlApi::WebGl2);
+    let vs = "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
+        void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }";
+    let fs = "#version 300 es\nprecision highp float;\n\
+        uniform mat2 m2;\nuniform mat2x3 m23;\nuniform float arr[3];\n\
+        uniform vec2 varr[3];\nuniform mat2 marr[2];\nuniform vec2 single;\n\
+        out vec4 c;\n\
+        void main(){ c = vec4(m2[0][0], m23[0][0], arr[0] + varr[0].x + marr[0][0][0], single.x); }";
+    let prog = link(&mut ctx, vs, fs);
+    ctx.use_program(prog);
+    let m2 = ctx.get_uniform_location(prog, "m2");
+    let m23 = ctx.get_uniform_location(prog, "m23");
+    let arr = ctx.get_uniform_location(prog, "arr");
+    let varr = ctx.get_uniform_location(prog, "varr");
+    let marr = ctx.get_uniform_location(prog, "marr");
+    let single = ctx.get_uniform_location(prog, "single");
+    let m2_at = uniform_offset(&ctx, prog, "m2");
+    let m23_at = uniform_offset(&ctx, prog, "m23");
+    let arr_at = uniform_offset(&ctx, prog, "arr");
+    let varr_at = uniform_offset(&ctx, prog, "varr");
+    let marr_at = uniform_offset(&ctx, prog, "marr");
+
+    ctx.uniform_matrix2fv(m2, true, &[1.0, 3.0, 2.0, 4.0]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let slots = &ctx.programs.get(&prog).expect("program").fs_uniforms;
+    assert_eq!(&slots[m2_at..m2_at + 4], &[1.0, 2.0, 3.0, 4.0]);
+
+    ctx.uniform_matrix_2x3fv(m23, true, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let slots = &ctx.programs.get(&prog).expect("program").fs_uniforms;
+    assert_eq!(&slots[m23_at..m23_at + 6], &[1.0, 3.0, 5.0, 2.0, 4.0, 6.0]);
+
+    ctx.uniform_matrix2fv(m2, false, &[0.0; 3]);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    ctx.uniform_matrix_2x3fv(m23, false, &[0.0; 5]);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+
+    // Oversized positive-multiple arrays are truncated to the remaining elements.
+    ctx.uniform2fv(varr, &[9.0; 6]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.uniform1fv(arr, &[1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let slots = &ctx.programs.get(&prog).expect("program").fs_uniforms;
+    assert_eq!(&slots[arr_at..arr_at + 3], &[1.0, 2.0, 3.0]);
+    assert_eq!(
+        &slots[varr_at..varr_at + 6],
+        &[9.0; 6],
+        "truncating arr must not spill into the next uniform"
+    );
+    ctx.uniform_matrix2fv(
+        marr,
+        false,
+        &[
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+        ],
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let slots = &ctx.programs.get(&prog).expect("program").fs_uniforms;
+    assert_eq!(
+        &slots[marr_at..marr_at + 8],
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    );
+
+    // Negative controls: non-multiples and empty arrays are INVALID_VALUE; non-array
+    // uniforms with more than one element are INVALID_OPERATION.
+    ctx.uniform2fv(varr, &[1.0, 2.0, 3.0]);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    ctx.uniform1fv(arr, &[]);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    ctx.uniform_matrix2fv(marr, false, &[0.0; 10]);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    ctx.uniform2fv(varr, &[1.0, 2.0]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.uniform2fv(single, &[1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // WebGL 1 keeps rejecting transpose = true for every matrix form.
+    let mut webgl1 = context(GlApi::WebGl1);
+    let prog1 = link(
+        &mut webgl1,
+        "precision highp float;\nattribute vec2 a_pos;\n\
+             void main(){gl_Position=vec4(a_pos,0.0,1.0);}",
+        "precision mediump float;\nuniform mat2 m2;\n\
+             void main(){gl_FragColor=vec4(m2[0][0]);}",
+    );
+    webgl1.use_program(prog1);
+    let loc = webgl1.get_uniform_location(prog1, "m2");
+    webgl1.uniform_matrix2fv(loc, true, &[1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(webgl1.get_error(), constants::INVALID_VALUE);
+    webgl1.uniform_matrix2fv(loc, false, &[1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(webgl1.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn inactive_attributes_skip_type_checks_and_draw_buffer_and_discard_rules_hold() {
+    let mut ctx = context(GlApi::WebGl2);
+    let inactive_vs = "#version 300 es\nprecision highp float;\n\
+        in ivec4 p;\nin ivec4 a;\nvoid main(){ gl_Position = vec4(p); }";
+    let fs = "#version 300 es\nprecision mediump float;\n\
+        out vec4 c;\nvoid main(){ c = vec4(1.0); }";
+    let prog = {
+        let sh = ctx.create_shader(constants::VERTEX_SHADER);
+        ctx.shader_source(sh, inactive_vs);
+        assert!(ctx.compile_shader(sh));
+        let fsh = ctx.create_shader(constants::FRAGMENT_SHADER);
+        ctx.shader_source(fsh, fs);
+        assert!(ctx.compile_shader(fsh));
+        let p = ctx.create_program();
+        ctx.attach_shader(p, sh);
+        ctx.attach_shader(p, fsh);
+        ctx.bind_attrib_location(p, 2, "p");
+        ctx.bind_attrib_location(p, 3, "a");
+        assert!(ctx.link_program(p), "{}", ctx.get_program_info_log(p));
+        p
+    };
+    ctx.use_program(prog);
+    covering_triangle(&mut ctx);
+    ctx.vertex_attrib_i4i(2, 1, 0, 0, 0);
+    ctx.vertex_attrib_4f(3, 0.0, 1.0, 0.0, 0.0);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(
+        ctx.get_error(),
+        constants::NO_ERROR,
+        "an inactive attribute's generic type is ignored"
+    );
+
+    let active_vs = "#version 300 es\nprecision highp float;\n\
+        in vec4 a_pos;\nin ivec2 a_i;\n\
+        void main(){ gl_Position = vec4(a_pos.xy + vec2(float(a_i.x), 0.0) * 0.0, 0.0, 1.0); }";
+    let active = link(&mut ctx, active_vs, fs);
+    ctx.use_program(active);
+    covering_triangle(&mut ctx);
+    ctx.vertex_attrib_4f(1, 0.0, 0.0, 0.0, 0.0);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(
+        ctx.get_error(),
+        constants::INVALID_OPERATION,
+        "an active integer attribute rejects a float generic value"
+    );
+
+    // Newly created FBOs default DRAW_BUFFER0 to COLOR_ATTACHMENT0.
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    assert_eq!(
+        ctx.get_parameter(constants::DRAW_BUFFER0),
+        ParameterValue::Int(constants::COLOR_ATTACHMENT0 as i32)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::DRAW_BUFFER1),
+        ParameterValue::Int(constants::NONE as i32)
+    );
+
+    attach_renderbuffer(&mut ctx, constants::COLOR_ATTACHMENT0, constants::RGBA8);
+    attach_renderbuffer(&mut ctx, constants::COLOR_ATTACHMENT1, constants::RGBA8);
+    ctx.draw_buffers(&[constants::COLOR_ATTACHMENT0, constants::COLOR_ATTACHMENT1]);
+    let single_out = link(
+        &mut ctx,
+        "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
+             void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }",
+        "#version 300 es\nprecision mediump float;\n\
+             out vec4 c;\nvoid main(){ c = vec4(1.0); }",
+    );
+    ctx.use_program(single_out);
+    covering_triangle(&mut ctx);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.enable(constants::RASTERIZER_DISCARD);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(
+        ctx.get_error(),
+        constants::NO_ERROR,
+        "RASTERIZER_DISCARD skips fragment output validation"
+    );
+    ctx.disable(constants::RASTERIZER_DISCARD);
+
+    // Fragment output base types must match the corresponding color attachment class.
+    let mrt = link(
+        &mut ctx,
+        "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
+             void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }",
+        "#version 300 es\nprecision mediump float;\nout vec4 o[2];\n\
+             void main(){ o[0] = vec4(1.0, 0.0, 0.0, 1.0);\n\
+             o[1] = vec4(0.0, 1.0, 0.0, 1.0); }",
+    );
+    let fbo_types = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo_types);
+    attach_renderbuffer(&mut ctx, constants::COLOR_ATTACHMENT0, constants::RGBA8);
+    attach_renderbuffer(&mut ctx, constants::COLOR_ATTACHMENT1, constants::RGBA8UI);
+    ctx.use_program(mrt);
+    covering_triangle(&mut ctx);
+    ctx.draw_buffers(&[constants::COLOR_ATTACHMENT0, constants::COLOR_ATTACHMENT1]);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.draw_buffers(&[constants::COLOR_ATTACHMENT0, constants::NONE]);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    let uint_out = link(
+        &mut ctx,
+        "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
+             void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }",
+        "#version 300 es\nprecision mediump float;\n\
+             out uvec4 c;\nvoid main(){ c = uvec4(1u, 2u, 3u, 4u); }",
+    );
+    ctx.use_program(uint_out);
+    covering_triangle(&mut ctx);
+    ctx.draw_buffers(&[constants::COLOR_ATTACHMENT1]);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.draw_buffers(&[constants::COLOR_ATTACHMENT0]);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+}
+
+#[test]
+fn read_buffer_missing_images_invalidate_and_framebuffer_parameter_rules() {
+    let mut ctx = context(GlApi::WebGl2);
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    let color = attach_renderbuffer(&mut ctx, constants::COLOR_ATTACHMENT0, constants::RGBA8);
+    ctx.clear_color(1.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.read_buffer(constants::BACK);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.read_buffer(constants::COLOR_ATTACHMENT1);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let pixels = ctx.read_pixels(0, 0, 1, 1);
+    assert!(pixels.is_empty());
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    ctx.copy_tex_image_2d(constants::TEXTURE_2D, 0, constants::RGBA8, 0, 0, 1, 1);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.copy_tex_sub_image_2d(constants::TEXTURE_2D, 0, 0, 0, 0, 0, 1, 1);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    ctx.read_buffer(constants::COLOR_ATTACHMENT0);
+    let draw = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::DRAW_FRAMEBUFFER, draw);
+    attach_renderbuffer(&mut ctx, constants::COLOR_ATTACHMENT0, constants::RGBA8);
+    ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, fbo);
+    ctx.read_buffer(constants::COLOR_ATTACHMENT1);
+    ctx.blit_framebuffer(
+        0,
+        0,
+        1,
+        1,
+        0,
+        0,
+        1,
+        1,
+        constants::COLOR_BUFFER_BIT,
+        constants::NEAREST,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, draw);
+    ctx.draw_buffers(&[constants::NONE]);
+    ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, fbo);
+    ctx.blit_framebuffer(
+        0,
+        0,
+        1,
+        1,
+        0,
+        0,
+        1,
+        1,
+        constants::COLOR_BUFFER_BIT,
+        constants::NEAREST,
+    );
+    assert_eq!(
+        ctx.get_error(),
+        constants::NO_ERROR,
+        "both sides missing an image is a legal no-op"
+    );
+
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.invalidate_framebuffer(constants::FRAMEBUFFER, &[constants::DEPTH_ATTACHMENT]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.invalidate_framebuffer(constants::FRAMEBUFFER, &[constants::STENCIL_ATTACHMENT]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.invalidate_sub_framebuffer(
+        constants::FRAMEBUFFER,
+        &[constants::COLOR_ATTACHMENT0],
+        -5,
+        -5,
+        20,
+        20,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.invalidate_framebuffer(constants::FRAMEBUFFER, &[constants::COLOR_ATTACHMENT0 + 4]);
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+
+    // Default framebuffer accepts BACK, and the WebGL 2 attachment queries succeed.
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+    ctx.read_buffer(constants::BACK);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE
+        ),
+        ParameterValue::Unsupported
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    ctx.get_framebuffer_attachment_parameter(
+        constants::FRAMEBUFFER,
+        constants::BACK,
+        constants::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.get_framebuffer_attachment_parameter(
+        constants::FRAMEBUFFER,
+        constants::DEPTH,
+        constants::FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.get_framebuffer_attachment_parameter(
+        constants::FRAMEBUFFER,
+        constants::STENCIL,
+        constants::FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::FRAMEBUFFER_ATTACHMENT_RED_SIZE
+        ),
+        ParameterValue::Int(8)
+    );
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::FRAMEBUFFER_ATTACHMENT_BLUE_SIZE
+        ),
+        ParameterValue::Int(8)
+    );
+    attach_renderbuffer(
+        &mut ctx,
+        constants::DEPTH_ATTACHMENT,
+        constants::DEPTH_COMPONENT16,
+    );
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_ATTACHMENT,
+            constants::FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE
+        ),
+        ParameterValue::Int(16)
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let _ = color;
+
+    // WebGL 1 rejects READ_FRAMEBUFFER and non-zero levels.
+    let mut webgl1 = raw_context(GlApi::WebGl1, true, false);
+    let fbo1 = webgl1.create_framebuffer();
+    webgl1.bind_framebuffer(constants::FRAMEBUFFER, fbo1);
+    assert_eq!(
+        webgl1.check_framebuffer_status(constants::READ_FRAMEBUFFER),
+        0
+    );
+    assert_eq!(webgl1.get_error(), constants::INVALID_ENUM);
+    let tex1 = webgl1.create_texture();
+    webgl1.bind_texture(constants::TEXTURE_2D, tex1);
+    webgl1.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    webgl1.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        tex1,
+        1,
+    );
+    assert_eq!(webgl1.get_error(), constants::INVALID_VALUE);
+    webgl1.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT1,
+        constants::TEXTURE_2D,
+        tex1,
+        0,
+    );
+    assert_eq!(webgl1.get_error(), constants::INVALID_ENUM);
+    webgl1.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        tex1,
+        0,
+    );
+    assert_eq!(webgl1.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn framebuffer_texture_layer_boundaries_and_multisample_depth_stencil() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex3d = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, tex3d);
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA,
+        1,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&[0u8; 4]),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_layer(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        tex3d,
+        0,
+        0,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    let max_size = match ctx.get_parameter(constants::MAX_3D_TEXTURE_SIZE) {
+        ParameterValue::Int(value) => value,
+        other => panic!("unexpected MAX_3D_TEXTURE_SIZE {other:?}"),
+    };
+    let max_levels = (u32::BITS - (max_size as u32).leading_zeros()) as i32;
+    ctx.framebuffer_texture_layer(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        tex3d,
+        max_levels - 1,
+        0,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+    );
+    ctx.framebuffer_texture_layer(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        tex3d,
+        max_levels,
+        0,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    ctx.framebuffer_texture_layer(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        tex3d,
+        0,
+        max_size,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+
+    // Depth and stencil must name the same image.
+    let tex_layers = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D_ARRAY, tex_layers);
+    ctx.tex_image_3d(
+        constants::TEXTURE_2D_ARRAY,
+        0,
+        constants::DEPTH24_STENCIL8,
+        1,
+        1,
+        2,
+        constants::DEPTH_STENCIL,
+        constants::UNSIGNED_INT_24_8,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let fbo_layers = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo_layers);
+    ctx.framebuffer_texture_layer(
+        constants::FRAMEBUFFER,
+        constants::DEPTH_ATTACHMENT,
+        tex_layers,
+        0,
+        0,
+    );
+    ctx.framebuffer_texture_layer(
+        constants::FRAMEBUFFER,
+        constants::STENCIL_ATTACHMENT,
+        tex_layers,
+        0,
+        0,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_STENCIL_ATTACHMENT,
+            constants::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME
+        ),
+        ParameterValue::Int(tex_layers as i32)
+    );
+    ctx.framebuffer_texture_layer(
+        constants::FRAMEBUFFER,
+        constants::STENCIL_ATTACHMENT,
+        tex_layers,
+        0,
+        1,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_UNSUPPORTED
+    );
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_STENCIL_ATTACHMENT,
+            constants::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME
+        ),
+        ParameterValue::Int(tex_layers as i32)
+    );
+
+    let rb = ctx.create_renderbuffer();
+    ctx.bind_renderbuffer(constants::RENDERBUFFER, rb);
+    ctx.renderbuffer_storage_multisample(
+        constants::RENDERBUFFER,
+        0,
+        constants::DEPTH_STENCIL,
+        1,
+        1,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.renderbuffer_storage_multisample(
+        constants::RENDERBUFFER,
+        1,
+        constants::DEPTH_STENCIL,
+        1,
+        1,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.renderbuffer_storage_multisample(
+        constants::RENDERBUFFER,
+        2,
+        constants::DEPTH_STENCIL,
+        1,
+        1,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
 }

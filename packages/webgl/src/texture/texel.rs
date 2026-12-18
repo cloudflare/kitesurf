@@ -1006,10 +1006,16 @@ pub(super) fn clamp_depth_for_compare(depth: f32) -> f32 {
     }
 }
 
-/// Outlined texel compare on bit-encoded inputs.
+/// Outlined texel compare on bit-encoded inputs; `clamp` is false for floating-point
+/// depth formats, whose operands are compared unclamped (ES 3.0 §3.8.15).
 #[inline(never)]
-pub(super) fn compare_depth_bits(func: u32, depth_bits: u32, ref_bits: u32) -> u32 {
-    let depth = clamp_depth_for_compare(f32::from_bits(depth_bits));
+pub(super) fn compare_depth_bits(func: u32, depth_bits: u32, ref_bits: u32, clamp: bool) -> u32 {
+    let depth = f32::from_bits(depth_bits);
+    let depth = if clamp {
+        clamp_depth_for_compare(depth)
+    } else {
+        depth
+    };
     (compare_pass(func, depth, f32::from_bits(ref_bits)) != 0.0) as u32
 }
 

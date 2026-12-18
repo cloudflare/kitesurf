@@ -446,37 +446,43 @@ impl GlContext {
 
     /// Fails with `INVALID_FRAMEBUFFER_OPERATION` when the draw FBO is incomplete.
     pub(super) fn draw_framebuffer_ready(&mut self) -> bool {
-        if self.check_framebuffer_status(constants::DRAW_FRAMEBUFFER)
-            != constants::FRAMEBUFFER_COMPLETE
+        let discard = self.raster_discard_enabled();
+        if !discard
+            && self.framebuffer_status_bound(self.bound_draw_fbo) != constants::FRAMEBUFFER_COMPLETE
         {
             self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
             return false;
         }
-        let missing_outputs = self.current_program.is_some_and(|pid| {
-            self.programs
-                .get(&pid)
-                .and_then(|program| program.compiled.as_ref())
-                .is_some_and(|compiled| {
-                    let outputs = compiled.fs.reflection.color_output_count as usize;
-                    let default_buffers = [Some(0), None, None, None];
-                    let buffers = if self.bound_draw_fbo == 0 {
-                        &default_buffers
-                    } else {
-                        match self.framebuffers.get(&self.bound_draw_fbo) {
-                            Some(fbo) => &fbo.draw_buffers,
-                            None => &default_buffers,
-                        }
-                    };
-                    self.color_mask.iter().any(|m| *m)
-                        && buffers
-                            .iter()
-                            .enumerate()
-                            .any(|(i, slot)| slot.is_some() && i >= outputs)
-                })
-        });
-        if missing_outputs {
-            self.set_error(constants::INVALID_OPERATION);
-            return false;
+        if !discard {
+            let missing_outputs = self.current_program.is_some_and(|pid| {
+                self.programs
+                    .get(&pid)
+                    .and_then(|program| program.compiled.as_ref())
+                    .is_some_and(|compiled| {
+                        let outputs = compiled.fs.reflection.color_output_count as usize;
+                        let default_buffers = [Some(0), None, None, None];
+                        let buffers = if self.bound_draw_fbo == 0 {
+                            &default_buffers
+                        } else {
+                            match self.framebuffers.get(&self.bound_draw_fbo) {
+                                Some(fbo) => &fbo.draw_buffers,
+                                None => &default_buffers,
+                            }
+                        };
+                        self.color_mask.iter().any(|m| *m)
+                            && buffers
+                                .iter()
+                                .enumerate()
+                                .any(|(i, slot)| slot.is_some() && i >= outputs)
+                    })
+            });
+            if missing_outputs {
+                self.set_error(constants::INVALID_OPERATION);
+                return false;
+            }
+            if !self.validate_draw_fragment_output_types() {
+                return false;
+            }
         }
         let mut feedback_loop = false;
         let mut incompatible_sampler = false;
@@ -505,7 +511,7 @@ impl GlContext {
                                 continue;
                             };
                             let unit = unit_value as usize;
-                            if unit >= MAX_SAMPLERS {
+                            if unit >= MAX_TEXTURE_UNITS {
                                 continue;
                             }
                             let target =
@@ -696,6 +702,68 @@ impl GlContext {
             }
             _ => AttribClass::Float,
         }
+    }
+
+    /// Fragment output base type of the active shader at draw-buffer `location`.
+    fn fragment_output_class(
+        compiled: &crate::shader::CompiledProgram,
+        location: usize,
+    ) -> format_validation::InternalFormatClass {
+        for output in &compiled.fs.reflection.color_outputs {
+            let width = if output.is_array {
+                output.array_len as usize
+            } else {
+                1
+            };
+            let base = output.location as usize;
+            if location >= base && location < base.saturating_add(width) {
+                return match output.ty {
+                    GlType::Int | GlType::IVec2 | GlType::IVec3 | GlType::IVec4 => {
+                        format_validation::InternalFormatClass::SignedInt
+                    }
+                    GlType::UInt | GlType::UVec2 | GlType::UVec3 | GlType::UVec4 => {
+                        format_validation::InternalFormatClass::UnsignedInt
+                    }
+                    _ => format_validation::InternalFormatClass::FloatOrNorm,
+                };
+            }
+        }
+        format_validation::InternalFormatClass::FloatOrNorm
+    }
+
+    /// Validates fragment shader output base types against bound draw color attachment classes.
+    fn validate_draw_fragment_output_types(&mut self) -> bool {
+        let Some(program) = self
+            .current_program
+            .and_then(|pid| self.programs.get(&pid))
+            .and_then(|program| program.compiled.as_deref())
+        else {
+            return true;
+        };
+        let draw_fbo = self.bound_draw_fbo;
+        let default_buffers = [Some(0), None, None, None];
+        let buffers = if draw_fbo == 0 {
+            &default_buffers
+        } else {
+            match self.framebuffers.get(&draw_fbo) {
+                Some(fbo) => &fbo.draw_buffers,
+                None => return true,
+            }
+        };
+        let valid = buffers.iter().enumerate().all(|(location, slot)| {
+            let Some(attachment_index) = slot else {
+                return true;
+            };
+            let Some(attachment_class) = self.color_attachment_class(draw_fbo, *attachment_index)
+            else {
+                return true;
+            };
+            Self::fragment_output_class(program, location) == attachment_class
+        });
+        if !valid {
+            self.set_error(constants::INVALID_OPERATION);
+        }
+        valid
     }
 
     /// Validates enabled attribute bindings and active shader input type classes before a draw.
@@ -2226,7 +2294,7 @@ impl GlContext {
                     continue;
                 };
                 let unit = unit_value as usize;
-                if unit >= MAX_SAMPLERS {
+                if unit >= MAX_TEXTURE_UNITS {
                     continue;
                 }
                 let target = targets.get(index).copied().unwrap_or(TextureTarget::Tex2D);
@@ -2301,7 +2369,7 @@ impl GlContext {
                     continue;
                 };
                 let unit = unit_value as usize;
-                if unit >= MAX_SAMPLERS {
+                if unit >= MAX_TEXTURE_UNITS {
                     continue;
                 }
                 let target = targets.get(index).copied().unwrap_or(TextureTarget::Tex2D);

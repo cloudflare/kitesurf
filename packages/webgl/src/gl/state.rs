@@ -75,14 +75,14 @@ pub struct GlContext {
     /// `READ_BUFFER` of the default framebuffer, which has no `FramebufferObject`.
     pub(super) default_read_buffer: ReadBuffer,
     pub(super) bound_renderbuffer: u32,
-    pub(super) bound_textures: [u32; MAX_SAMPLERS],
+    pub(super) bound_textures: [u32; MAX_TEXTURE_UNITS],
     /// `TEXTURE_CUBE_MAP` bindings, tracked separately from `TEXTURE_2D` per unit.
-    pub(super) bound_textures_cube: [u32; MAX_SAMPLERS],
+    pub(super) bound_textures_cube: [u32; MAX_TEXTURE_UNITS],
     /// `TEXTURE_2D_ARRAY` bindings, tracked separately from 2D/cube per unit.
-    pub(super) bound_textures_array: [u32; MAX_SAMPLERS],
+    pub(super) bound_textures_array: [u32; MAX_TEXTURE_UNITS],
     /// `TEXTURE_3D` bindings, tracked separately from 2D/cube per unit.
-    pub(super) bound_textures_3d: [u32; MAX_SAMPLERS],
-    pub(super) bound_samplers: [u32; MAX_SAMPLERS],
+    pub(super) bound_textures_3d: [u32; MAX_TEXTURE_UNITS],
+    pub(super) bound_samplers: [u32; MAX_TEXTURE_UNITS],
     pub(super) active_texture: u32,
     pub(super) current_program: Option<u32>,
     pub(super) cap_bits: u16,
@@ -321,11 +321,11 @@ impl GlContext {
             bound_draw_fbo: 0,
             default_read_buffer: ReadBuffer::Default,
             bound_renderbuffer: 0,
-            bound_textures: [0; MAX_SAMPLERS],
-            bound_textures_cube: [0; MAX_SAMPLERS],
-            bound_textures_array: [0; MAX_SAMPLERS],
-            bound_textures_3d: [0; MAX_SAMPLERS],
-            bound_samplers: [0; MAX_SAMPLERS],
+            bound_textures: [0; MAX_TEXTURE_UNITS],
+            bound_textures_cube: [0; MAX_TEXTURE_UNITS],
+            bound_textures_array: [0; MAX_TEXTURE_UNITS],
+            bound_textures_3d: [0; MAX_TEXTURE_UNITS],
+            bound_samplers: [0; MAX_TEXTURE_UNITS],
             active_texture: constants::TEXTURE0,
             current_program: None,
             cap_bits: Self::cap_bit_for(api, constants::DITHER).unwrap_or(0),
@@ -765,10 +765,11 @@ impl GlContext {
                 ParameterValue::Int(MAX_FRAGMENT_UNIFORM_VECTORS as i32)
             }
             constants::MAX_VARYING_VECTORS => ParameterValue::Int((MAX_VARYING_SLOTS / 4) as i32),
-            constants::MAX_TEXTURE_IMAGE_UNITS
-            | constants::MAX_VERTEX_TEXTURE_IMAGE_UNITS
-            | constants::MAX_COMBINED_TEXTURE_IMAGE_UNITS => {
+            constants::MAX_TEXTURE_IMAGE_UNITS | constants::MAX_VERTEX_TEXTURE_IMAGE_UNITS => {
                 ParameterValue::Int(MAX_SAMPLERS as i32)
+            }
+            constants::MAX_COMBINED_TEXTURE_IMAGE_UNITS => {
+                ParameterValue::Int(MAX_TEXTURE_UNITS as i32)
             }
             constants::MAX_DRAW_BUFFERS | constants::MAX_COLOR_ATTACHMENTS => {
                 if self.api == GlApi::WebGl1 && !self.enabled_extensions.webgl_draw_buffers {
@@ -1134,9 +1135,7 @@ impl GlContext {
     /// `(format, type)` pair `IMPLEMENTATION_COLOR_READ_*` reports for the read framebuffer,
     /// or `None` with `INVALID_OPERATION` when it is incomplete or has no readable color buffer.
     fn implementation_color_read_pair(&mut self) -> Option<(u32, u32)> {
-        if self.check_framebuffer_status(constants::READ_FRAMEBUFFER)
-            != constants::FRAMEBUFFER_COMPLETE
-        {
+        if self.framebuffer_status_bound(self.bound_read_fbo) != constants::FRAMEBUFFER_COMPLETE {
             self.set_error(constants::INVALID_OPERATION);
             return None;
         }
@@ -1411,9 +1410,37 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return ParameterValue::Unsupported;
         };
+        if self.api == GlApi::WebGl1 {
+            if pname == constants::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING
+                && !self.enabled_extensions.ext_srgb
+            {
+                self.set_error(constants::INVALID_ENUM);
+                return ParameterValue::Unsupported;
+            }
+            if pname == constants::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE
+                && !self.enabled_extensions.ext_color_buffer_half_float
+                && !self.enabled_extensions.ext_color_buffer_float
+            {
+                self.set_error(constants::INVALID_ENUM);
+                return ParameterValue::Unsupported;
+            }
+        }
         if fbo_id == 0 {
-            self.set_error(constants::INVALID_OPERATION);
-            return ParameterValue::Unsupported;
+            if self.api != GlApi::WebGl2 {
+                self.set_error(constants::INVALID_OPERATION);
+                return ParameterValue::Unsupported;
+            }
+            let bits = self.bound_framebuffer_bits();
+            let (components, depth, stencil) = match attachment {
+                constants::BACK => ([bits[0], bits[1], bits[2], bits[3]], 0, 0),
+                constants::DEPTH => ([0, 0, 0, 0], bits[4], 0),
+                constants::STENCIL => ([0, 0, 0, 0], 0, bits[5]),
+                _ => {
+                    self.set_error(constants::INVALID_ENUM);
+                    return ParameterValue::Unsupported;
+                }
+            };
+            return self.framebuffer_size_parameter(pname, components, depth, stencil);
         }
         let Some(fbo) = self.framebuffers.get(&fbo_id) else {
             self.set_error(constants::INVALID_OPERATION);
@@ -1425,7 +1452,12 @@ impl GlContext {
             }
             constants::DEPTH_ATTACHMENT => fbo.depth,
             constants::STENCIL_ATTACHMENT => fbo.stencil,
-            constants::DEPTH_STENCIL_ATTACHMENT => fbo.depth.or(fbo.stencil),
+            constants::DEPTH_STENCIL_ATTACHMENT => match (fbo.depth, fbo.stencil) {
+                (Some(depth), Some(stencil)) if Self::same_attachment_object(depth, stencil) => {
+                    Some(depth)
+                }
+                _ => None,
+            },
             _ => {
                 self.set_error(constants::INVALID_ENUM);
                 return ParameterValue::Unsupported;
@@ -1485,10 +1517,6 @@ impl GlContext {
                 }
             },
             constants::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING => {
-                if self.api == GlApi::WebGl1 && !self.enabled_extensions.ext_srgb {
-                    self.set_error(constants::INVALID_ENUM);
-                    return ParameterValue::Unsupported;
-                }
                 let srgb = match slot {
                     Attachment::Texture {
                         id, level, face, ..
@@ -1497,7 +1525,12 @@ impl GlContext {
                         .get(&id)
                         .and_then(|t| t.level_format(face, level.max(0) as usize))
                         .is_some_and(TexFormat::is_srgb),
-                    Attachment::Renderbuffer { .. } => false,
+                    Attachment::Renderbuffer { id } => {
+                        self.renderbuffers.get(&id).is_some_and(|r| {
+                            r.internal_fmt == constants::SRGB8_ALPHA8
+                                || r.internal_fmt == constants::SRGB8
+                        })
+                    }
                 };
                 ParameterValue::Int(if srgb {
                     constants::SRGB
@@ -1506,31 +1539,84 @@ impl GlContext {
                 } as i32)
             }
             constants::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE => {
-                if self.api == GlApi::WebGl1
-                    && !self.enabled_extensions.ext_color_buffer_half_float
-                    && !self.enabled_extensions.ext_color_buffer_float
-                {
-                    self.set_error(constants::INVALID_ENUM);
-                    return ParameterValue::Unsupported;
-                }
-                let is_float = match slot {
-                    Attachment::Texture {
-                        id, level, face, ..
-                    } => self
-                        .textures
-                        .get(&id)
-                        .and_then(|t| t.level_format(face, level.max(0) as usize))
-                        .is_some_and(TexFormat::is_float),
-                    Attachment::Renderbuffer { id } => {
-                        self.renderbuffers.get(&id).is_some_and(|r| r.is_float)
+                let gl_ifmt = self.attachment_gl_internal_format(slot);
+                let ty = match format_validation::gl_internal_format_class(gl_ifmt) {
+                    format_validation::InternalFormatClass::SignedInt => constants::INT,
+                    format_validation::InternalFormatClass::UnsignedInt => constants::UNSIGNED_INT,
+                    format_validation::InternalFormatClass::FloatOrNorm => {
+                        if format_validation::gl_internal_format_is_float(gl_ifmt) {
+                            constants::FLOAT
+                        } else {
+                            constants::UNSIGNED_NORMALIZED
+                        }
                     }
                 };
-                let ty = if is_float {
-                    constants::FLOAT
-                } else {
-                    constants::UNSIGNED_NORMALIZED
-                };
                 ParameterValue::Int(ty as i32)
+            }
+            constants::FRAMEBUFFER_ATTACHMENT_RED_SIZE
+            | constants::FRAMEBUFFER_ATTACHMENT_GREEN_SIZE
+            | constants::FRAMEBUFFER_ATTACHMENT_BLUE_SIZE
+            | constants::FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE
+            | constants::FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE
+            | constants::FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE => {
+                let gl_ifmt = self.attachment_gl_internal_format(slot);
+                let bits = format_validation::gl_internal_format_component_bits(gl_ifmt);
+                let components = [
+                    bits[0] as i32,
+                    bits[1] as i32,
+                    bits[2] as i32,
+                    bits[3] as i32,
+                ];
+                let depth = format_validation::depth_bits_for_internal_format(gl_ifmt);
+                let stencil = format_validation::stencil_bits_for_internal_format(gl_ifmt);
+                self.framebuffer_size_parameter(pname, components, depth, stencil)
+            }
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                ParameterValue::Unsupported
+            }
+        }
+    }
+
+    /// True when two attachments name the same WebGL object (texture id or renderbuffer id).
+    fn same_attachment_object(a: Attachment, b: Attachment) -> bool {
+        match (a, b) {
+            (Attachment::Texture { id: x, .. }, Attachment::Texture { id: y, .. }) => x == y,
+            (Attachment::Renderbuffer { id: x }, Attachment::Renderbuffer { id: y }) => x == y,
+            _ => false,
+        }
+    }
+
+    /// Answers one framebuffer component-size pname from bits `[R, G, B, A], depth, stencil`.
+    fn framebuffer_size_parameter(
+        &mut self,
+        pname: u32,
+        components: [i32; 4],
+        depth: i32,
+        stencil: i32,
+    ) -> ParameterValue {
+        match pname {
+            constants::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE => {
+                ParameterValue::Int(constants::NONE as i32)
+            }
+            constants::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME => ParameterValue::Int(0),
+            constants::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING => {
+                ParameterValue::Int(constants::LINEAR as i32)
+            }
+            constants::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE => {
+                ParameterValue::Int(constants::UNSIGNED_NORMALIZED as i32)
+            }
+            constants::FRAMEBUFFER_ATTACHMENT_RED_SIZE => ParameterValue::Int(components[0]),
+            constants::FRAMEBUFFER_ATTACHMENT_GREEN_SIZE => ParameterValue::Int(components[1]),
+            constants::FRAMEBUFFER_ATTACHMENT_BLUE_SIZE => ParameterValue::Int(components[2]),
+            constants::FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE => ParameterValue::Int(components[3]),
+            constants::FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE => ParameterValue::Int(depth),
+            constants::FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE => ParameterValue::Int(stencil),
+            constants::FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL
+            | constants::FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE
+            | constants::FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER => {
+                self.set_error(constants::INVALID_OPERATION);
+                ParameterValue::Unsupported
             }
             _ => {
                 self.set_error(constants::INVALID_ENUM);

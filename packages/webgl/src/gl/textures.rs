@@ -211,7 +211,8 @@ fn required_unpack_bytes(
 
 impl GlContext {
     pub(super) fn active_unit_index(&self) -> usize {
-        (self.active_texture.saturating_sub(constants::TEXTURE0) as usize).min(MAX_SAMPLERS - 1)
+        (self.active_texture.saturating_sub(constants::TEXTURE0) as usize)
+            .min(MAX_TEXTURE_UNITS - 1)
     }
 
     /// Texture bound to `target_gl` on the active unit; each GL target keeps its own slot.
@@ -393,7 +394,8 @@ impl GlContext {
     }
 
     pub fn active_texture(&mut self, unit_gl: u32) {
-        if !(constants::TEXTURE0..constants::TEXTURE0 + MAX_SAMPLERS as u32).contains(&unit_gl) {
+        if !(constants::TEXTURE0..constants::TEXTURE0 + MAX_TEXTURE_UNITS as u32).contains(&unit_gl)
+        {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
@@ -1690,9 +1692,7 @@ impl GlContext {
         for fbo_id in self.framebuffers_using_texture(id) {
             self.sync_framebuffer(fbo_id);
         }
-        if self.check_framebuffer_status(constants::READ_FRAMEBUFFER)
-            != constants::FRAMEBUFFER_COMPLETE
-        {
+        if self.framebuffer_status_bound(self.bound_read_fbo) != constants::FRAMEBUFFER_COMPLETE {
             self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
             return;
         }
@@ -2249,9 +2249,7 @@ impl GlContext {
                 return;
             }
         }
-        if self.check_framebuffer_status(constants::READ_FRAMEBUFFER)
-            != constants::FRAMEBUFFER_COMPLETE
-        {
+        if self.framebuffer_status_bound(self.bound_read_fbo) != constants::FRAMEBUFFER_COMPLETE {
             self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
             return;
         }
@@ -2449,9 +2447,7 @@ impl GlContext {
         for fbo_id in self.framebuffers_using_texture(id) {
             self.sync_framebuffer(fbo_id);
         }
-        if self.check_framebuffer_status(constants::READ_FRAMEBUFFER)
-            != constants::FRAMEBUFFER_COMPLETE
-        {
+        if self.framebuffer_status_bound(self.bound_read_fbo) != constants::FRAMEBUFFER_COMPLETE {
             self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
             return;
         }
@@ -2666,7 +2662,7 @@ impl GlContext {
     }
 
     pub fn bind_sampler(&mut self, unit: u32, id: u32) {
-        if unit as usize >= MAX_SAMPLERS {
+        if unit as usize >= MAX_TEXTURE_UNITS {
             self.set_error(constants::INVALID_VALUE);
             return;
         }

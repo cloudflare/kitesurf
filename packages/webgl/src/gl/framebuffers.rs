@@ -300,8 +300,9 @@ fn adjust_attachment_pixel_rgba32f(px: &mut [f32], gl_ifmt: u32) {
 impl GlContext {
     pub(super) fn fbo_for_target(&self, target_gl: u32) -> Option<u32> {
         match target_gl {
-            constants::FRAMEBUFFER | constants::DRAW_FRAMEBUFFER => Some(self.bound_draw_fbo),
-            constants::READ_FRAMEBUFFER => Some(self.bound_read_fbo),
+            constants::FRAMEBUFFER => Some(self.bound_draw_fbo),
+            constants::DRAW_FRAMEBUFFER if self.api == GlApi::WebGl2 => Some(self.bound_draw_fbo),
+            constants::READ_FRAMEBUFFER if self.api == GlApi::WebGl2 => Some(self.bound_read_fbo),
             _ => None,
         }
     }
@@ -343,8 +344,8 @@ impl GlContext {
                 self.bound_read_fbo = id;
                 self.bound_draw_fbo = id;
             }
-            constants::READ_FRAMEBUFFER => self.bound_read_fbo = id,
-            constants::DRAW_FRAMEBUFFER => self.bound_draw_fbo = id,
+            constants::READ_FRAMEBUFFER if self.api == GlApi::WebGl2 => self.bound_read_fbo = id,
+            constants::DRAW_FRAMEBUFFER if self.api == GlApi::WebGl2 => self.bound_draw_fbo = id,
             _ => {
                 self.set_error(constants::INVALID_ENUM);
                 return;
@@ -401,6 +402,13 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
+        if color_index.is_some_and(|index| index > 0)
+            && self.api == GlApi::WebGl1
+            && !self.enabled_extensions.webgl_draw_buffers
+        {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
         let (face, expected_target) = match textarget {
             constants::TEXTURE_2D => (0, TextureTarget::Tex2D),
             constants::TEXTURE_CUBE_MAP_POSITIVE_X..=constants::TEXTURE_CUBE_MAP_NEGATIVE_Z => (
@@ -412,6 +420,14 @@ impl GlContext {
                 return;
             }
         };
+        if self.api == GlApi::WebGl1 && level != 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        if level >= self.max_texture_levels(expected_target) {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
         if tex_id != 0 {
             let Some(tex) = self.textures.get(&tex_id) else {
                 self.set_error(constants::INVALID_OPERATION);
@@ -550,6 +566,13 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
+        if color_index.is_some_and(|index| index > 0)
+            && self.api == GlApi::WebGl1
+            && !self.enabled_extensions.webgl_draw_buffers
+        {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
         let attachment_value = if tex_id == 0 {
             None
         } else {
@@ -560,8 +583,21 @@ impl GlContext {
                 self.set_error(constants::INVALID_OPERATION);
                 return;
             }
+            if level >= self.max_texture_levels(tex.target) {
+                self.set_error(constants::INVALID_VALUE);
+                return;
+            }
+            let layer_limit = if tex.target == TextureTarget::Tex2DArray {
+                MAX_ARRAY_TEXTURE_LAYERS
+            } else {
+                self.max_allocatable_3d_side()
+            };
+            if layer as u32 >= layer_limit {
+                self.set_error(constants::INVALID_VALUE);
+                return;
+            }
             let depth = tex.level_depth(0, level as usize);
-            if depth == 0 || layer as u32 >= depth {
+            if depth > 0 && layer as u32 >= depth {
                 self.set_error(constants::INVALID_VALUE);
                 return;
             }
@@ -649,6 +685,13 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
+        if color_index.is_some_and(|index| index > 0)
+            && self.api == GlApi::WebGl1
+            && !self.enabled_extensions.webgl_draw_buffers
+        {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
         let attachment_value = if rb_id == 0 {
             None
         } else {
@@ -681,6 +724,16 @@ impl GlContext {
             return;
         }
         self.refresh_after_attachment_change(fbo_id);
+    }
+
+    /// Maximum mip level count for one texture target, from the advertised size limit.
+    fn max_texture_levels(&self, target: TextureTarget) -> i32 {
+        let max_size = match target {
+            TextureTarget::Tex2D | TextureTarget::Tex2DArray => self.max_allocatable_side(),
+            TextureTarget::CubeMap => self.max_cube_side(),
+            TextureTarget::Tex3D => self.max_allocatable_3d_side(),
+        };
+        (u32::BITS - max_size.leading_zeros()) as i32
     }
 
     pub(super) fn attachment_dims(&self, attachment: &Attachment) -> Option<(u32, u32)> {
@@ -739,12 +792,13 @@ impl GlContext {
                 }
             }
             Attachment::Renderbuffer { id } => {
-                if self
-                    .renderbuffers
-                    .get(&id)
-                    .is_some_and(|r| r.is_float || is_wide_color_internal_format(r.internal_fmt))
-                {
+                let Some(r) = self.renderbuffers.get(&id) else {
+                    return ColorFormat::Rgba8;
+                };
+                if r.is_float || is_wide_color_internal_format(r.internal_fmt) {
                     ColorFormat::Rgba32F
+                } else if r.internal_fmt == constants::SRGB8_ALPHA8 {
+                    ColorFormat::Srgb8Alpha8
                 } else {
                     ColorFormat::Rgba8
                 }
@@ -1317,6 +1371,19 @@ impl GlContext {
             self.mark_fbo_dirty_mask(id, old_dirty);
         }
         self.adjust_memory(old, new_bytes);
+        let color_bits = ((1u16 << MAX_MRT_OUTPUTS) - 1) as u8;
+        let attached_colors = self.framebuffers.get(&id).map_or(0, |fbo| {
+            let mut mask = 0u8;
+            for (index, attachment) in fbo.colors.iter().enumerate() {
+                if attachment.is_some() {
+                    mask |= 1u8 << index;
+                }
+            }
+            mask
+        }) & color_bits;
+        if attached_colors != 0 {
+            self.adjust_fbo_color_attachments(id, attached_colors);
+        }
     }
 
     /// Rebuilds an FBO target that `evict_inactive_fbo_targets` dropped, from its attachments.
@@ -1717,12 +1784,16 @@ impl GlContext {
         }
     }
 
-    pub fn check_framebuffer_status(&self, target_gl: u32) -> u32 {
-        let id = match target_gl {
-            constants::FRAMEBUFFER | constants::DRAW_FRAMEBUFFER => self.bound_draw_fbo,
-            constants::READ_FRAMEBUFFER => self.bound_read_fbo,
-            _ => return constants::FRAMEBUFFER_UNSUPPORTED,
+    pub fn check_framebuffer_status(&mut self, target_gl: u32) -> u32 {
+        let Some(id) = self.fbo_for_target(target_gl) else {
+            self.set_error(constants::INVALID_ENUM);
+            return 0;
         };
+        self.framebuffer_status_bound(id)
+    }
+
+    /// Completeness status of one bound framebuffer id, without GL target validation.
+    pub(super) fn framebuffer_status_bound(&self, id: u32) -> u32 {
         if id == 0 {
             return constants::FRAMEBUFFER_COMPLETE;
         }
@@ -1795,6 +1866,37 @@ impl GlContext {
         if attached == 0 {
             return constants::FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
         }
+        // ES 3.0 §4.4.2: one image may not back two attachment points; depth and stencil
+        // may share one only when they name the same image.
+        let mut images: [Option<Attachment>; MAX_MRT_OUTPUTS] = [None; MAX_MRT_OUTPUTS];
+        let mut image_count = 0usize;
+        for color in fbo.colors.iter().flatten() {
+            if images[..image_count]
+                .iter()
+                .flatten()
+                .any(|other| Self::same_attachment_image(*other, *color))
+            {
+                return constants::FRAMEBUFFER_UNSUPPORTED;
+            }
+            if fbo
+                .depth
+                .is_some_and(|other| Self::same_attachment_image(other, *color))
+                || fbo
+                    .stencil
+                    .is_some_and(|other| Self::same_attachment_image(other, *color))
+            {
+                return constants::FRAMEBUFFER_UNSUPPORTED;
+            }
+            if image_count < images.len() {
+                images[image_count] = Some(*color);
+                image_count += 1;
+            }
+        }
+        if let (Some(depth), Some(stencil)) = (fbo.depth, fbo.stencil) {
+            if !Self::same_attachment_image(depth, stencil) {
+                return constants::FRAMEBUFFER_UNSUPPORTED;
+            }
+        }
         constants::FRAMEBUFFER_COMPLETE
     }
 
@@ -1859,7 +1961,13 @@ impl GlContext {
                 }
                 ReadBuffer::Attachment(attachment)
             }
-            constants::BACK if id == 0 => ReadBuffer::Attachment(0),
+            constants::BACK => {
+                if id != 0 {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                }
+                ReadBuffer::Attachment(0)
+            }
             _ => {
                 self.set_error(constants::INVALID_ENUM);
                 return;
@@ -1890,11 +1998,24 @@ impl GlContext {
         }
     }
 
-    /// Resolves the read plane, raising `INVALID_OPERATION` when `READ_BUFFER` is `NONE`.
+    /// True when the selected read plane names an attached image with storage.
+    pub(super) fn read_plane_has_image(&self, fbo_id: u32, plane: usize) -> bool {
+        if fbo_id == 0 {
+            return true;
+        }
+        self.framebuffers
+            .get(&fbo_id)
+            .and_then(|fbo| fbo.colors.get(plane).copied().flatten())
+            .is_some_and(|attachment| self.attachment_exists(&attachment))
+    }
+
+    /// Resolves the read plane, raising `INVALID_OPERATION` when `READ_BUFFER` is `NONE`
+    /// or has no attached image.
     pub(super) fn require_read_plane(&mut self, fbo_id: u32) -> Option<usize> {
         let plane = self.read_plane(fbo_id);
-        if plane.is_none() {
+        if plane.is_none() || !plane.is_some_and(|plane| self.read_plane_has_image(fbo_id, plane)) {
             self.set_error(constants::INVALID_OPERATION);
+            return None;
         }
         plane
     }
@@ -1954,6 +2075,8 @@ impl GlContext {
                 ..=constants::COLOR_ATTACHMENT3
                     | constants::DEPTH
                     | constants::STENCIL
+                    | constants::DEPTH_ATTACHMENT
+                    | constants::STENCIL_ATTACHMENT
                     | constants::DEPTH_STENCIL_ATTACHMENT
         )
     }
@@ -2134,6 +2257,10 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if internal_fmt == constants::DEPTH_STENCIL && samples > 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         if width as u32 > MAX_TARGET_DIM || height as u32 > MAX_TARGET_DIM {
             self.set_error(constants::INVALID_VALUE);
             return;
@@ -2449,6 +2576,14 @@ impl GlContext {
 
     /// Uploads the selected dirty bits of one FBO into their attached textures/renderbuffers.
     pub(super) fn sync_fbo_mask(&mut self, id: u32, mask: u8) {
+        let color_bits = ((1u16 << MAX_MRT_OUTPUTS) - 1) as u8;
+        let color_mask = self
+            .framebuffers
+            .get(&id)
+            .map_or(0, |fbo| fbo.fbo_dirty_mask & mask & color_bits);
+        if color_mask != 0 {
+            self.adjust_fbo_color_attachments(id, color_mask);
+        }
         let mut written = [None; MAX_MRT_OUTPUTS + 2];
         let y_flip_store = self.quality.vrs_2x2;
         let clean = {
@@ -3190,10 +3325,8 @@ impl GlContext {
         if mask == 0 {
             return;
         }
-        if self.check_framebuffer_status(constants::READ_FRAMEBUFFER)
-            != constants::FRAMEBUFFER_COMPLETE
-            || self.check_framebuffer_status(constants::DRAW_FRAMEBUFFER)
-                != constants::FRAMEBUFFER_COMPLETE
+        if self.framebuffer_status_bound(self.bound_read_fbo) != constants::FRAMEBUFFER_COMPLETE
+            || self.framebuffer_status_bound(self.bound_draw_fbo) != constants::FRAMEBUFFER_COMPLETE
         {
             self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
             return;
@@ -3231,8 +3364,56 @@ impl GlContext {
         let dst_rect = [dst_x0, dst_y0, dst_w as i32, dst_h as i32];
         let src_id = self.bound_read_fbo;
         let dst_id = self.bound_draw_fbo;
-        // `readBuffer(NONE)` leaves no color plane to blit from.
-        if wants_color && self.read_plane(src_id).is_none() {
+        // `readBuffer(NONE)` leaves no color plane to blit from; a read attachment without an
+        // image is an error only when an active draw attachment would receive the blit.
+        let src_plane = self.read_plane(src_id);
+        if wants_color {
+            if src_plane.is_none() {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+            let src_has_image = src_id == 0
+                || src_plane.is_some_and(|plane| self.read_plane_has_image(src_id, plane));
+            let dst_has_image = dst_id == 0
+                || self.framebuffers.get(&dst_id).is_some_and(|fbo| {
+                    fbo.draw_buffers.iter().flatten().any(|&attachment| {
+                        fbo.colors
+                            .get(attachment)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|att| self.attachment_exists(&att))
+                    })
+                });
+            if !src_has_image && dst_has_image {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+        }
+        let plane_has_image = |ctx: &Self, fbo_id: u32, depth: bool| -> bool {
+            if fbo_id == 0 {
+                return if depth {
+                    ctx.default_target.depth.is_some()
+                } else {
+                    ctx.default_target.stencil.is_some()
+                };
+            }
+            let Some(fbo) = ctx.framebuffers.get(&fbo_id) else {
+                return false;
+            };
+            let attachment = if depth { fbo.depth } else { fbo.stencil };
+            attachment.is_some_and(|attachment| ctx.attachment_exists(&attachment))
+        };
+        if wants_depth
+            && !plane_has_image(self, src_id, true)
+            && plane_has_image(self, dst_id, true)
+        {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if wants_stencil
+            && !plane_has_image(self, src_id, false)
+            && plane_has_image(self, dst_id, false)
+        {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
@@ -3325,6 +3506,15 @@ impl GlContext {
         if src_id != 0 {
             if let Some(fbo) = self.framebuffers.get_mut(&src_id) {
                 fbo.target.materialize_all();
+            }
+            if wants_color {
+                if let Some(bit) = (src_attachment < MAX_MRT_OUTPUTS)
+                    .then(|| 1u8.checked_shl(src_attachment as u32))
+                    .flatten()
+                {
+                    // Missing channels read as zero and absent alpha as one, as in attachment storage.
+                    self.adjust_fbo_color_attachments(src_id, bit);
+                }
             }
         }
         let dst_dirty_mask = if dst_id == 0 {
@@ -3590,27 +3780,25 @@ impl GlContext {
         if self.context_lost {
             return Ok(Vec::new());
         }
-        if self.check_framebuffer_status(constants::READ_FRAMEBUFFER)
-            != constants::FRAMEBUFFER_COMPLETE
-        {
+        if self.framebuffer_status_bound(self.bound_read_fbo) != constants::FRAMEBUFFER_COMPLETE {
             return Err(constants::INVALID_FRAMEBUFFER_OPERATION);
         }
         let id = self.bound_read_fbo;
         // An evicted read target is rebuilt from its attachments before the readback.
         self.ensure_fbo_hydrated(id);
         self.sync_framebuffer(id);
-        // `readBuffer(NONE)` disables every read, on the default framebuffer too.
-        if self.read_plane(id).is_none() {
+        // `readBuffer(NONE)` disables every read, on the default framebuffer too; a selected
+        // attachment with no image is also an incomplete read target.
+        let read_plane = self.read_plane(id);
+        if read_plane.is_none()
+            || !read_plane.is_some_and(|plane| self.read_plane_has_image(id, plane))
+        {
             return Err(constants::INVALID_OPERATION);
         }
         if id == 0 && self.display_capped() {
             return self.read_pixels_scaled(x, y, width, height, format, ty);
         }
-        let attachment = if id == 0 {
-            0
-        } else {
-            self.read_plane(id).unwrap_or(0)
-        };
+        let attachment = if id == 0 { 0 } else { read_plane.unwrap_or(0) };
         let target = if id == 0 {
             &self.default_target
         } else {
@@ -4053,6 +4241,16 @@ impl GlContext {
         }
     }
 
+    /// Lane decoding class for one uniform-block member type.
+    fn ubo_lane_kind(ty: GlType) -> UboLaneKind {
+        match ty {
+            GlType::Int | GlType::IVec2 | GlType::IVec3 | GlType::IVec4 => UboLaneKind::Int,
+            GlType::UInt | GlType::UVec2 | GlType::UVec3 | GlType::UVec4 => UboLaneKind::Uint,
+            GlType::Bool | GlType::BVec2 | GlType::BVec3 | GlType::BVec4 => UboLaneKind::Bool,
+            _ => UboLaneKind::Float,
+        }
+    }
+
     #[inline(never)]
     pub(super) fn sync_uniform_blocks(&mut self, pid: u32) {
         let generation = self.ubo_generation;
@@ -4116,7 +4314,7 @@ impl GlContext {
             let array_len = uniform.array_len.max(1) as usize;
             let stride = uniform_block_stride(uniform);
             let count = stride.saturating_mul(array_len);
-            let is_bool = is_bool_type(uniform.ty);
+            let lane_kind = Self::ubo_lane_kind(uniform.ty);
             // `bindBufferBase` tracks the live length so a later `bufferData` growth is seen.
             let bound_end = match binding.size {
                 Some(size) => binding.offset.saturating_add(size),
@@ -4133,7 +4331,7 @@ impl GlContext {
                         buffer_id: binding.id,
                         byte,
                         count,
-                        is_bool,
+                        lane_kind,
                     });
                 }
             }
@@ -4148,7 +4346,7 @@ impl GlContext {
                         buffer_id: binding.id,
                         byte,
                         count,
-                        is_bool,
+                        lane_kind,
                     });
                 }
             }
@@ -4171,10 +4369,7 @@ impl GlContext {
             };
             for i in 0..copy.count {
                 let base = copy.byte + i * 4;
-                let mut value = read_f32(buffer.data.get(base..base + 4));
-                if copy.is_bool {
-                    value = bool_lane(value);
-                }
+                let value = read_ubo_lane(buffer.data.get(base..base + 4), copy.lane_kind);
                 if let Some(slot) = uniforms.get_mut(copy.dst + i) {
                     if *slot != value {
                         *slot = value;

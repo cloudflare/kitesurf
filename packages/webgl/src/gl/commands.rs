@@ -212,9 +212,7 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        if self.check_framebuffer_status(constants::DRAW_FRAMEBUFFER)
-            != constants::FRAMEBUFFER_COMPLETE
-        {
+        if self.framebuffer_status_bound(self.bound_draw_fbo) != constants::FRAMEBUFFER_COMPLETE {
             self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
             return;
         }
@@ -339,7 +337,7 @@ impl GlContext {
     }
 
     /// Format class of one color draw buffer attachment; `None` when it has no image.
-    fn color_attachment_class(
+    pub(super) fn color_attachment_class(
         &self,
         draw_fbo: u32,
         index: usize,
@@ -401,9 +399,7 @@ impl GlContext {
         if self.lost() {
             return;
         }
-        if self.check_framebuffer_status(constants::DRAW_FRAMEBUFFER)
-            != constants::FRAMEBUFFER_COMPLETE
-        {
+        if self.framebuffer_status_bound(self.bound_draw_fbo) != constants::FRAMEBUFFER_COMPLETE {
             self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
             return;
         }
@@ -489,9 +485,7 @@ impl GlContext {
         if self.lost() {
             return;
         }
-        if self.check_framebuffer_status(constants::DRAW_FRAMEBUFFER)
-            != constants::FRAMEBUFFER_COMPLETE
-        {
+        if self.framebuffer_status_bound(self.bound_draw_fbo) != constants::FRAMEBUFFER_COMPLETE {
             self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
             return;
         }
@@ -588,9 +582,7 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        if self.check_framebuffer_status(constants::DRAW_FRAMEBUFFER)
-            != constants::FRAMEBUFFER_COMPLETE
-        {
+        if self.framebuffer_status_bound(self.bound_draw_fbo) != constants::FRAMEBUFFER_COMPLETE {
             self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
             return;
         }
