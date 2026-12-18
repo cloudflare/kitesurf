@@ -25,6 +25,9 @@ pub struct GlContext {
     /// O(1) retained-byte counter, updated on every allocation and release.
     pub(super) memory_bytes: usize,
     pub(super) alpha: bool,
+    /// Requested `antialias` attribute; a multisampled default framebuffer rejects blits
+    /// into it even though the software backbuffer stores one sample.
+    pub(super) antialias: bool,
     pub(super) premultiplied_alpha: bool,
     pub(super) preserve_drawing_buffer: bool,
     pub(super) default_target: Box<RenderTarget>,
@@ -287,6 +290,7 @@ impl GlContext {
             enabled_extensions: EnabledExtensions::default(),
             memory_bytes,
             alpha,
+            antialias: false,
             premultiplied_alpha,
             preserve_drawing_buffer,
             default_target,
@@ -673,6 +677,11 @@ impl GlContext {
     pub fn set_quality(&mut self, quality: GlQuality) {
         self.quality = quality;
         self.rasterizer.set_vrs_2x2(quality.vrs_2x2);
+    }
+
+    /// Records the requested `antialias` context attribute, used by blit validation.
+    pub fn set_antialias(&mut self, antialias: bool) {
+        self.antialias = antialias;
     }
 
     /// The active quality knobs.

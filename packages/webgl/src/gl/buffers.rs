@@ -475,7 +475,7 @@ impl GlContext {
                 }
                 self.record_buffer_target_kind(id, target);
                 self.bound_uniform_buffer = id;
-                // Resolve the live buffer length at draw time so a later `bufferData` growth is seen.
+                // Resolve live buffer length at draw time so later `bufferData` growth is seen.
                 self.ubo_bindings[index as usize] = Some(UboBinding {
                     id,
                     offset: 0,

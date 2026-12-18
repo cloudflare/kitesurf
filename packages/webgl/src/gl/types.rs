@@ -460,6 +460,9 @@ pub(super) struct ResolvedAttrib {
     pub(super) normalized: bool,
     pub(super) divisor: u32,
     pub(super) is_float: bool,
+    /// True when the vertex shader declares this input as an integer type, so inexact
+    /// 32-bit attribute values keep their raw bit pattern instead of a rounded f32.
+    pub(super) integer_input: bool,
 }
 
 impl Default for ResolvedAttrib {
@@ -477,6 +480,7 @@ impl Default for ResolvedAttrib {
             normalized: false,
             divisor: 0,
             is_float: true,
+            integer_input: false,
         }
     }
 }

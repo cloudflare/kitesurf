@@ -770,6 +770,7 @@ fn contiguous_float_fetch_handles_aligned_layouts_and_short_buffers() {
         normalized: false,
         divisor: 0,
         is_float: true,
+        integer_input: false,
     };
     let mut bases = [0usize; 16];
     for (lane, base) in bases.iter_mut().enumerate().take(4) {
@@ -854,6 +855,7 @@ fn contiguous_float_fast_paths_match_slow_bit_for_bit() {
             normalized: false,
             divisor: 0,
             is_float: true,
+            integer_input: false,
         };
         for (bases, expected_fast) in [
             (&uniform, true),
@@ -914,6 +916,7 @@ fn sequential_float_fetch_matches_slow_bit_for_bit() {
                 normalized: false,
                 divisor: 0,
                 is_float: true,
+                integer_input: false,
             };
             for first_index in [0u32, 3] {
                 let mut fast = [Lane16::zero(); MAX_ATTRIB_SLOTS];
@@ -961,6 +964,7 @@ fn sequential_float_fetch_matches_slow_bit_for_bit() {
         normalized: false,
         divisor: 0,
         is_float: true,
+        integer_input: false,
     };
     let mut inputs = [Lane16::zero(); MAX_ATTRIB_SLOTS];
     assert!(!write_float_lanes_sequential(
@@ -1057,6 +1061,7 @@ fn halves_float_fetch_matches_slow_bit_for_bit() {
                 normalized: false,
                 divisor: 0,
                 is_float: true,
+                integer_input: false,
             };
             for (first, second) in [(0u32, 8u32), (3, 0), (1, 2)] {
                 let mut fast = [Lane16::zero(); MAX_ATTRIB_SLOTS];
@@ -1131,6 +1136,7 @@ fn halves_float_fetch_matches_slow_bit_for_bit() {
         normalized: false,
         divisor: 0,
         is_float: true,
+        integer_input: false,
     };
     let mut inputs = [Lane16::zero(); MAX_ATTRIB_SLOTS];
     assert!(!write_float_lanes_halves(

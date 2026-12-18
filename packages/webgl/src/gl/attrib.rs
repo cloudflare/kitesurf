@@ -208,7 +208,13 @@ pub(super) fn f16_to_f32_slice(src: &[u16], out: &mut [f32]) {
     }
 }
 
-pub(super) fn read_attrib_component(data: &[u8], base: usize, ty: u32, normalized: bool) -> f32 {
+pub(super) fn read_attrib_component(
+    data: &[u8],
+    base: usize,
+    ty: u32,
+    normalized: bool,
+    exact_integer: bool,
+) -> f32 {
     match ty {
         constants::BYTE => data.get(base).map_or(0.0, |&byte| {
             let value = byte as i8;
@@ -239,8 +245,24 @@ pub(super) fn read_attrib_component(data: &[u8], base: usize, ty: u32, normalize
                 value as f32
             }
         }),
-        constants::INT => read_i32(data, base).map_or(0.0, |value| value as f32),
-        constants::UNSIGNED_INT => read_u32(data, base).map_or(0.0, |value| value as f32),
+        constants::INT => read_i32(data, base).map_or(0.0, |value| {
+            let numeric = value as f32;
+            if !exact_integer || (numeric as f64) == f64::from(value) {
+                numeric
+            } else {
+                // Keep the exact 32-bit lane for values past f32's integer precision.
+                f32::from_bits(value as u32)
+            }
+        }),
+        constants::UNSIGNED_INT => read_u32(data, base).map_or(0.0, |value| {
+            let numeric = value as f32;
+            if !exact_integer || (numeric as f64) == f64::from(value) {
+                numeric
+            } else {
+                // Keep the exact 32-bit lane for values past f32's integer precision.
+                f32::from_bits(value)
+            }
+        }),
         constants::HALF_FLOAT => read_u16(data, base).map_or(0.0, f16_to_f32),
         constants::FLOAT => read_f32(data.get(base..base.saturating_add(4))),
         _ => 0.0,
@@ -1626,6 +1648,7 @@ pub(super) fn generic_component(
             base.saturating_add(comp * attrib.comp_size),
             attrib.ty,
             attrib.normalized,
+            attrib.integer_input,
         )
     } else if comp == 3 {
         1.0

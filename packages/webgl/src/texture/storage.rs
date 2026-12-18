@@ -709,17 +709,15 @@ impl Texture {
         self.is_float = true;
         self.ensure_faces();
         let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
+        let prev_format = self
+            .level_format(face, level)
+            .filter(|format| format.is_depth())
+            .unwrap_or(TexFormat::Depth32F);
         let Some(levels) = self.faces.get_mut(face) else {
             return Err("face index out of range");
         };
         ensure_levels(levels, level);
-        let mut uploaded = MipLevel::new(
-            width,
-            height,
-            1,
-            TexFormat::Depth32F,
-            TexelData::Depth(depth),
-        );
+        let mut uploaded = MipLevel::new(width, height, 1, prev_format, TexelData::Depth(depth));
         uploaded.gl_internal_format = prev_gl.0;
         uploaded.gl_type = prev_gl.1;
         if level < levels.len() {
@@ -1298,10 +1296,7 @@ impl Texture {
         }
         let mut reused = false;
         if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
-            if l.width == width
-                && l.height == height
-                && l.depth.max(1) == 1
-                && l.format == TexFormat::Depth32F
+            if l.width == width && l.height == height && l.depth.max(1) == 1 && l.format.is_depth()
             {
                 if let TexelData::Depth(dst) = &mut l.data {
                     if dst.len() == texels {
@@ -1511,16 +1506,17 @@ impl Texture {
         self.is_float = true;
         self.ensure_faces();
         let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
+        let prev_format = self
+            .level_format(face, level)
+            .filter(|format| format.is_depth())
+            .unwrap_or(TexFormat::Depth32F);
         let Some(levels) = self.faces.get_mut(face) else {
             return;
         };
         ensure_levels(levels, level);
         let mut reused = false;
         if let Some(l) = levels.get_mut(level) {
-            if l.width == width
-                && l.height == height
-                && l.depth.max(1) == 1
-                && l.format == TexFormat::Depth32F
+            if l.width == width && l.height == height && l.depth.max(1) == 1 && l.format.is_depth()
             {
                 if let TexelData::Depth(dst) = &mut l.data {
                     if dst.len() == texels {
@@ -1540,7 +1536,7 @@ impl Texture {
             width,
             height,
             1,
-            TexFormat::Depth32F,
+            prev_format,
             TexelData::Depth(depth[..texels].to_vec()),
         );
         stored.gl_internal_format = prev_gl.0;

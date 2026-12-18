@@ -461,6 +461,7 @@ pub(super) fn resolve_for_test<'a>(
         &ctx.generic_attribs,
         vao,
         active,
+        0,
         &mut per_vertex,
         &mut per_instance,
         &mut data_slices,

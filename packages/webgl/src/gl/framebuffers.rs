@@ -1274,6 +1274,10 @@ impl GlContext {
         }
         let mut hydrated = false;
         if let Some(writer_id) = writer {
+            // A whole-plane clear is deferred until materialized, so flush the writer first.
+            if let Some(fbo) = self.framebuffers.get_mut(&writer_id) {
+                fbo.target.materialize_depth();
+            }
             let src = self
                 .framebuffers
                 .get(&writer_id)
@@ -1350,6 +1354,10 @@ impl GlContext {
             #[cfg(test)]
             {
                 self.fbo_hydrate_copies += 1;
+            }
+            // A whole-plane clear is deferred until materialized, so flush the writer first.
+            if let Some(fbo) = self.framebuffers.get_mut(&writer_id) {
+                fbo.target.materialize_stencil();
             }
             let src = self
                 .framebuffers
@@ -2356,11 +2364,8 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        if !attachments
-            .iter()
-            .all(|&a| Self::is_invalidate_attachment_enum(fbo_id == 0, a))
-        {
-            self.set_error(constants::INVALID_ENUM);
+        if let Some(code) = Self::invalidate_attachments_error(fbo_id == 0, attachments) {
+            self.set_error(code);
         }
     }
 
@@ -2384,31 +2389,45 @@ impl GlContext {
         }
         // `x`/`y` are accepted unvalidated: they do not affect the no-op outcome.
         let _ = (x, y);
-        if !attachments
-            .iter()
-            .all(|&a| Self::is_invalidate_attachment_enum(fbo_id == 0, a))
-        {
-            self.set_error(constants::INVALID_ENUM);
+        if let Some(code) = Self::invalidate_attachments_error(fbo_id == 0, attachments) {
+            self.set_error(code);
         }
     }
 
-    /// True for the attachment enums `glInvalidateFramebuffer` accepts on one target:
-    /// `COLOR`/`DEPTH`/`STENCIL` for the default framebuffer, attachment points otherwise.
-    pub(super) fn is_invalidate_attachment_enum(default_fbo: bool, attachment: u32) -> bool {
-        if default_fbo {
-            return matches!(
+    /// Error code for an invalidate attachment list: unknown tokens are `INVALID_ENUM`,
+    /// while recognized attachment enums on the wrong framebuffer kind or past
+    /// `MAX_COLOR_ATTACHMENTS` are `INVALID_OPERATION`.
+    pub(super) fn invalidate_attachments_error(
+        default_fbo: bool,
+        attachments: &[u32],
+    ) -> Option<u32> {
+        let mut operation_error = false;
+        for &attachment in attachments {
+            let color_index = (constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT0 + 15)
+                .contains(&attachment)
+                .then(|| attachment - constants::COLOR_ATTACHMENT0);
+            let default_token = matches!(
                 attachment,
                 constants::COLOR | constants::DEPTH | constants::STENCIL
             );
+            let attachment_token = color_index.is_some()
+                || matches!(
+                    attachment,
+                    constants::DEPTH_ATTACHMENT
+                        | constants::STENCIL_ATTACHMENT
+                        | constants::DEPTH_STENCIL_ATTACHMENT
+                );
+            if !default_token && !attachment_token {
+                return Some(constants::INVALID_ENUM);
+            }
+            if color_index.is_some_and(|index| index as usize >= MAX_MRT_OUTPUTS)
+                || (default_fbo && attachment_token)
+                || (!default_fbo && default_token)
+            {
+                operation_error = true;
+            }
         }
-        matches!(
-            attachment,
-            constants::COLOR_ATTACHMENT0
-                ..=constants::COLOR_ATTACHMENT3
-                    | constants::DEPTH_ATTACHMENT
-                    | constants::STENCIL_ATTACHMENT
-                    | constants::DEPTH_STENCIL_ATTACHMENT
-        )
+        operation_error.then_some(constants::INVALID_OPERATION)
     }
 
     pub fn create_renderbuffer(&mut self) -> u32 {
@@ -2534,11 +2553,8 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
-        if width < 0
-            || height < 0
-            || width as u32 > MAX_TARGET_DIM
-            || height as u32 > MAX_TARGET_DIM
-        {
+        let max_side = self.max_allocatable_side();
+        if width < 0 || height < 0 || width as u32 > max_side || height as u32 > max_side {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
@@ -2627,7 +2643,8 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        if width as u32 > MAX_TARGET_DIM || height as u32 > MAX_TARGET_DIM {
+        let max_side = self.max_allocatable_side();
+        if width as u32 > max_side || height as u32 > max_side {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
@@ -3782,6 +3799,11 @@ impl GlContext {
             self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
             return;
         }
+        // An antialiased default framebuffer is multisampled, so no blit may target it.
+        if self.bound_draw_fbo == 0 && self.antialias {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         // Both sides are read below, so an evicted target on either is rebuilt first.
         self.ensure_fbo_hydrated(self.bound_read_fbo);
         self.ensure_fbo_hydrated(self.bound_draw_fbo);
@@ -3991,6 +4013,24 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
+        // GLES 3.0 §4.3.2: depth and stencil blits require matching attachment formats.
+        let plane_formats_differ = |src: Option<Attachment>, dst: Option<Attachment>| {
+            matches!(
+                (src, dst),
+                (Some(src), Some(dst))
+                    if self.attachment_gl_internal_format(src)
+                        != self.attachment_gl_internal_format(dst)
+            )
+        };
+        if src_id != 0
+            && dst_id != 0
+            && ((wants_depth && plane_formats_differ(src_depth_attachment, dst_depth_attachment))
+                || (wants_stencil
+                    && plane_formats_differ(src_stencil_attachment, dst_stencil_attachment)))
+        {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         if wants_color {
             let read_attachment = if src_id == 0 {
                 None
@@ -4049,7 +4089,7 @@ impl GlContext {
                     .then(|| 1u8.checked_shl(src_attachment as u32))
                     .flatten()
                 {
-                    // Missing channels read as zero and absent alpha as one, as in attachment storage.
+                    // Missing channels read as zero and absent alpha as one, matching storage.
                     self.adjust_fbo_color_attachments(src_id, bit);
                 }
             }

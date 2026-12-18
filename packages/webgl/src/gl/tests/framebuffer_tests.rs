@@ -2793,6 +2793,7 @@ fn int_2_10_10_10_rev_attributes_decode_normalized() {
         normalized: true,
         divisor: 0,
         is_float: false,
+        integer_input: false,
     };
     let mut data_slices: [&[u8]; MAX_VERTEX_ATTRIBS] = [&[]; MAX_VERTEX_ATTRIBS];
     data_slices[0] = &bytes;
@@ -3312,7 +3313,7 @@ fn immutable_tex_draw_feedback_clamps_base_and_max_level() {
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
 
-fn attach_test_renderbuffer(
+pub(super) fn attach_test_renderbuffer(
     ctx: &mut GlContext,
     attachment: u32,
     format: u32,
@@ -4258,16 +4259,22 @@ fn invalidate_default_framebuffer_accepts_default_attachment_enums() {
     );
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 
-    // The clear bit masks and user attachment points are not default-framebuffer tokens.
+    // Clear bit masks are unknown enums; user attachment points are wrong-target errors.
     for attachment in [
         constants::COLOR_BUFFER_BIT,
         constants::DEPTH_BUFFER_BIT,
         constants::STENCIL_BUFFER_BIT,
-        constants::COLOR_ATTACHMENT0,
-        constants::DEPTH_ATTACHMENT,
     ] {
         ctx.invalidate_framebuffer(constants::FRAMEBUFFER, &[attachment]);
         assert_eq!(ctx.get_error(), constants::INVALID_ENUM, "{attachment:#x}");
+    }
+    for attachment in [constants::COLOR_ATTACHMENT0, constants::DEPTH_ATTACHMENT] {
+        ctx.invalidate_framebuffer(constants::FRAMEBUFFER, &[attachment]);
+        assert_eq!(
+            ctx.get_error(),
+            constants::INVALID_OPERATION,
+            "{attachment:#x}"
+        );
     }
 
     // Negative controls: unknown attachment enums and negative regions still error.
@@ -5178,10 +5185,16 @@ fn invalidate_attachment_enums_match_framebuffer_kind() {
         constants::COLOR,
         constants::DEPTH,
         constants::STENCIL,
-        constants::COLOR_BUFFER_BIT,
-        constants::DEPTH_BUFFER_BIT,
         constants::COLOR_ATTACHMENT0 + 4,
     ] {
+        ctx.invalidate_framebuffer(constants::FRAMEBUFFER, &[invalid]);
+        assert_eq!(
+            ctx.get_error(),
+            constants::INVALID_OPERATION,
+            "fbo {invalid:#x}"
+        );
+    }
+    for invalid in [constants::COLOR_BUFFER_BIT, constants::DEPTH_BUFFER_BIT] {
         ctx.invalidate_framebuffer(constants::FRAMEBUFFER, &[invalid]);
         assert_eq!(ctx.get_error(), constants::INVALID_ENUM, "fbo {invalid:#x}");
     }
@@ -5225,15 +5238,16 @@ fn invalidate_attachment_enums_match_framebuffer_kind() {
         constants::DEPTH_ATTACHMENT,
         constants::STENCIL_ATTACHMENT,
         constants::DEPTH_STENCIL_ATTACHMENT,
-        constants::COLOR_BUFFER_BIT,
     ] {
         ctx.invalidate_framebuffer(constants::FRAMEBUFFER, &[invalid]);
         assert_eq!(
             ctx.get_error(),
-            constants::INVALID_ENUM,
+            constants::INVALID_OPERATION,
             "default {invalid:#x}"
         );
     }
+    ctx.invalidate_framebuffer(constants::FRAMEBUFFER, &[constants::COLOR_BUFFER_BIT]);
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
 }
 
 #[test]

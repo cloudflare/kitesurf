@@ -15,6 +15,7 @@ mod renderer_conformance;
 mod state_tests;
 mod texture_tests;
 mod transform_feedback;
+mod wave8;
 mod zero_copy_tests;
 
 use self::basics::*;

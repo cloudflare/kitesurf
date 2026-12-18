@@ -132,11 +132,13 @@ fn sampler_type_compatible(sampler: SamplerTypeClass, tex: &Texture, state: &Sam
 impl GlContext {
     /// Resolves active `(location, slot)` pairs into the draw scratch, splitting per-instance
     /// attributes directly. `None` means an enabled attribute has a missing or deleted buffer.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_active_attribs<'a>(
         buffers: &'a IdMap<BufferObject>,
         generic_attribs: &[[f32; 4]; MAX_VERTEX_ATTRIBS],
         vao: &VertexArray,
         active: &[(u32, u32)],
+        integer_slots: u64,
         per_vertex: &mut [ResolvedAttrib],
         per_instance: &mut [ResolvedAttrib],
         data_slices: &mut [&'a [u8]; MAX_VERTEX_ATTRIBS],
@@ -181,6 +183,7 @@ impl GlContext {
                 normalized: attrib.normalized,
                 divisor: attrib.divisor,
                 is_float: attrib.ty == constants::FLOAT,
+                integer_input: (slot as usize) < 64 && integer_slots & (1u64 << slot) != 0,
             };
             if let Some(entry) = data_slices.get_mut(total) {
                 *entry = data;
@@ -512,15 +515,15 @@ impl GlContext {
                     .and_then(|program| program.compiled.as_ref())
                     .is_some_and(|compiled| {
                         let declared = compiled.fs.reflection.color_output_count as usize;
-                        // A shader that writes no color still gets the auto-declared
-                        // `gl_FragColor`, which broadcasts to every active draw buffer. Treat
-                        // that unused output as the one implicit location 0, not full MRT.
-                        let outputs =
-                            if declared > 1 && !Self::fragment_writes_any_value(&compiled.fs) {
-                                1
-                            } else {
-                                declared
-                            };
+                        // WebGL 1 auto-declares gl_FragColor/gl_FragData even when the shader
+                        // writes no color; such a shader has no output for any active buffer.
+                        let outputs = if !Self::fragment_writes_any_value(&compiled.fs)
+                            && self.api == GlApi::WebGl1
+                        {
+                            0
+                        } else {
+                            declared
+                        };
                         let default_buffers = [self.default_draw_buffer, None, None, None];
                         let buffers = if self.bound_draw_fbo == 0 {
                             &default_buffers
@@ -2916,11 +2919,27 @@ impl GlContext {
             }
             self.resolved_attribs_counts
         } else {
+            let integer_slots = {
+                let mut mask = 0u64;
+                for attrib in &compiled.attributes {
+                    if attrib.builtin || Self::shader_attrib_class(attrib.ty) == AttribClass::Float
+                    {
+                        continue;
+                    }
+                    let start = attrib.vs_slot as usize;
+                    let end = start.saturating_add(attrib.ty.scalar_count());
+                    for bit in start..end.min(64) {
+                        mask |= 1u64 << bit;
+                    }
+                }
+                mask
+            };
             let Some(counts) = Self::resolve_active_attribs(
                 &self.buffers,
                 &self.generic_attribs,
                 vao,
                 &self.active_locs,
+                integer_slots,
                 self.per_vertex_attribs.as_mut(),
                 self.per_instance_attribs.as_mut(),
                 &mut data_slices,
@@ -2982,8 +3001,14 @@ impl GlContext {
                 },
                 None => (self.clip_verts.flat(), self.clip_verts.stride()),
             };
+            let vrs_rgba8_ok = target
+                .colors
+                .iter()
+                .flatten()
+                .all(|plane| plane.as_f32_slice().is_none());
             self.rasterizer.set_vrs_2x2(
                 self.quality.vrs_2x2
+                    && vrs_rgba8_ok
                     && vrs_fbo_ok
                     && vrs_viewport_ok
                     && target.width >= 128
@@ -3159,8 +3184,14 @@ impl GlContext {
                         None => return,
                     }
                 };
+                let vrs_rgba8_ok = target
+                    .colors
+                    .iter()
+                    .flatten()
+                    .all(|plane| plane.as_f32_slice().is_none());
                 self.rasterizer.set_vrs_2x2(
                     self.quality.vrs_2x2
+                        && vrs_rgba8_ok
                         && vrs_fbo_ok
                         && vrs_viewport_ok
                         && target.width >= 128

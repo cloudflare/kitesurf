@@ -2920,7 +2920,7 @@ fn read_buffer_missing_images_invalidate_and_framebuffer_parameter_rules() {
     );
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     ctx.invalidate_framebuffer(constants::FRAMEBUFFER, &[constants::COLOR_ATTACHMENT0 + 4]);
-    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
 
     // Default framebuffer accepts BACK, and the WebGL 2 attachment queries succeed.
     ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
@@ -4495,6 +4495,22 @@ fn webgl1_draw_buffers_missing_outputs_and_broadcast_are_checked() {
         pixels.iter().all(|p| p == &[0, 0, 0, 0]),
         "default-zero uniform broadcasts as transparent black: {pixels:?}"
     );
+
+    // On the default framebuffer a no-write shader still lacks an output for BACK.
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+    let no_write_fb = link(&mut ctx, vs, no_write);
+    ctx.use_program(no_write_fb);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(
+        ctx.get_error(),
+        constants::INVALID_OPERATION,
+        "no-write shader on the default framebuffer"
+    );
+    // Negative control: gl_FragColor fills the single BACK output without error.
+    let red_fb = link(&mut ctx, vs, red);
+    ctx.use_program(red_fb);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
 
 #[test]
