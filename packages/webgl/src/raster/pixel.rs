@@ -52,6 +52,7 @@ pub(super) fn write_pixel_planes(
     depth: f32,
     front: bool,
 ) {
+    target.samples_passed = true;
     if state.stencil.enabled {
         if let Some(buf) = target.stencil.as_mut() {
             let face = stencil_face(state, front);

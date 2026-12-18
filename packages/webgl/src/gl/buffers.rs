@@ -50,8 +50,28 @@ impl GlContext {
     #[inline(never)]
     pub fn delete_buffer(&mut self, id: u32) {
         self.clip_cache.clear();
-        let removed = self.buffers.remove(&id).map_or(0, |b| buffer_bytes(&b));
-        self.adjust_memory(removed, 0);
+        // Deleting a buffer attached to the bound transform feedback object unbinds it there;
+        // an unbound object keeps the buffer alive until it is deleted or unbound.
+        let bound = self.bound_transform_feedback;
+        if let Some(tf) = self.transform_feedbacks.get_mut(&bound) {
+            for binding in &mut tf.bindings {
+                if binding.buffer == id {
+                    *binding = TfBinding::default();
+                }
+            }
+        }
+        let held_by_tf = self
+            .transform_feedbacks
+            .values()
+            .any(|tf| tf.bindings.iter().any(|binding| binding.buffer == id));
+        if held_by_tf {
+            if !self.deferred_deleted_buffers.contains(&id) {
+                self.deferred_deleted_buffers.push(id);
+            }
+        } else {
+            let removed = self.buffers.remove(&id).map_or(0, |b| buffer_bytes(&b));
+            self.adjust_memory(removed, 0);
+        }
         if self.bound_array_buffer == id {
             self.bound_array_buffer = 0;
         }
@@ -145,6 +165,9 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
+        if self.tf_buffer_mutation_blocked(id) {
+            return;
+        }
         if !self.reserve_buffer_growth(id, data.len()) {
             return;
         }
@@ -176,6 +199,9 @@ impl GlContext {
         let id = self.buffer_for_target(target);
         if id == 0 {
             self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if self.tf_buffer_mutation_blocked(id) {
             return;
         }
         if !self.reserve_buffer_growth(id, size) {
@@ -211,6 +237,9 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
+        if self.tf_buffer_mutation_blocked(id) {
+            return;
+        }
         let Some(buffer) = self.buffers.get_mut(&id) else {
             self.set_error(constants::INVALID_OPERATION);
             return;
@@ -237,6 +266,9 @@ impl GlContext {
         let id = self.buffer_for_target(target);
         if id == 0 {
             self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if self.tf_buffer_mutation_blocked(id) {
             return;
         }
         let Some(buffer) = self.buffers.get(&id) else {
@@ -273,6 +305,9 @@ impl GlContext {
         let write_id = self.buffer_for_target(write_target);
         if read_id == 0 || write_id == 0 {
             self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if self.tf_buffer_mutation_blocked(read_id) || self.tf_buffer_mutation_blocked(write_id) {
             return;
         }
         let Some(read_end) = read_offset.checked_add(size) else {
@@ -317,30 +352,58 @@ impl GlContext {
     }
 
     pub fn bind_buffer_base(&mut self, target: u32, index: u32, id: u32) {
-        if target != constants::UNIFORM_BUFFER {
-            self.set_error(constants::INVALID_ENUM);
-            return;
+        match target {
+            constants::UNIFORM_BUFFER => {
+                if index as usize >= MAX_UBO_BINDINGS {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                if id == 0 {
+                    self.ubo_bindings[index as usize] = None;
+                    self.bump_ubo_generation();
+                    return;
+                }
+                if !self.buffers.contains_key(&id) {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                }
+                // Resolve the live buffer length at draw time so a later `bufferData` growth is seen.
+                self.ubo_bindings[index as usize] = Some(UboBinding {
+                    id,
+                    offset: 0,
+                    size: None,
+                });
+                self.bump_ubo_generation();
+            }
+            constants::TRANSFORM_FEEDBACK_BUFFER => {
+                if index as usize >= MAX_TF_SEPARATE_ATTRIBS {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                if self.tf_active() {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                }
+                if id != 0 && !self.buffers.contains_key(&id) {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                }
+                self.bound_transform_feedback_buffer = id;
+                let bound = self.bound_transform_feedback;
+                if let Some(tf) = self.transform_feedbacks.get_mut(&bound) {
+                    tf.bindings[index as usize] = if id == 0 {
+                        TfBinding::default()
+                    } else {
+                        TfBinding {
+                            buffer: id,
+                            offset: 0,
+                            size: None,
+                        }
+                    };
+                }
+            }
+            _ => self.set_error(constants::INVALID_ENUM),
         }
-        if index as usize >= MAX_UBO_BINDINGS {
-            self.set_error(constants::INVALID_VALUE);
-            return;
-        }
-        if id == 0 {
-            self.ubo_bindings[index as usize] = None;
-            self.bump_ubo_generation();
-            return;
-        }
-        if !self.buffers.contains_key(&id) {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        }
-        // Resolve the live buffer length at draw time so a later `bufferData` growth is seen.
-        self.ubo_bindings[index as usize] = Some(UboBinding {
-            id,
-            offset: 0,
-            size: None,
-        });
-        self.bump_ubo_generation();
     }
 
     pub fn bind_buffer_range(
@@ -351,33 +414,76 @@ impl GlContext {
         offset: usize,
         size: usize,
     ) {
-        if target != constants::UNIFORM_BUFFER {
-            self.set_error(constants::INVALID_ENUM);
-            return;
+        match target {
+            constants::UNIFORM_BUFFER => {
+                if index as usize >= MAX_UBO_BINDINGS {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                if id == 0 {
+                    self.ubo_bindings[index as usize] = None;
+                    self.bump_ubo_generation();
+                    return;
+                }
+                let Some(buffer) = self.buffers.get(&id) else {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                };
+                if size == 0 || offset.saturating_add(size) > buffer.data.len() {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                self.ubo_bindings[index as usize] = Some(UboBinding {
+                    id,
+                    offset,
+                    size: Some(size),
+                });
+                self.bump_ubo_generation();
+            }
+            constants::TRANSFORM_FEEDBACK_BUFFER => {
+                if index as usize >= MAX_TF_SEPARATE_ATTRIBS {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                if self.tf_active() {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                }
+                if id == 0 {
+                    self.bound_transform_feedback_buffer = 0;
+                    let bound = self.bound_transform_feedback;
+                    if let Some(tf) = self.transform_feedbacks.get_mut(&bound) {
+                        tf.bindings[index as usize] = TfBinding::default();
+                    }
+                    return;
+                }
+                if !offset.is_multiple_of(4) || !size.is_multiple_of(4) || size == 0 {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                let Some(buffer) = self.buffers.get(&id) else {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                };
+                if offset
+                    .checked_add(size)
+                    .is_none_or(|end| end > buffer.data.len())
+                {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                self.bound_transform_feedback_buffer = id;
+                let bound = self.bound_transform_feedback;
+                if let Some(tf) = self.transform_feedbacks.get_mut(&bound) {
+                    tf.bindings[index as usize] = TfBinding {
+                        buffer: id,
+                        offset,
+                        size: Some(size),
+                    };
+                }
+            }
+            _ => self.set_error(constants::INVALID_ENUM),
         }
-        if index as usize >= MAX_UBO_BINDINGS {
-            self.set_error(constants::INVALID_VALUE);
-            return;
-        }
-        if id == 0 {
-            self.ubo_bindings[index as usize] = None;
-            self.bump_ubo_generation();
-            return;
-        }
-        let Some(buffer) = self.buffers.get(&id) else {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        };
-        if size == 0 || offset.saturating_add(size) > buffer.data.len() {
-            self.set_error(constants::INVALID_VALUE);
-            return;
-        }
-        self.ubo_bindings[index as usize] = Some(UboBinding {
-            id,
-            offset,
-            size: Some(size),
-        });
-        self.bump_ubo_generation();
     }
 
     pub fn create_vertex_array(&mut self) -> u32 {

@@ -535,6 +535,9 @@ pub(super) fn store_tile(
     } else {
         (!0u32 << lo) & (!0u32 >> (32 - hi))
     };
+    if ((cache.dirty_color | cache.dirty_depth | cache.dirty_stencil) & span) != 0 {
+        target.samples_passed = true;
+    }
     let mut written = 0usize;
     let mut color_stored = false;
     let mut depth_stored = false;

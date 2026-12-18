@@ -418,6 +418,9 @@ impl<'a> Raster<'a> {
     /// into the float plane, adding the destination for additive blends.
     #[inline(never)]
     pub(super) fn flush_f32_target_quads(&mut self, write_mask: u32, additive: bool) {
+        if write_mask != 0 {
+            self.target.samples_passed = true;
+        }
         let RenderTarget {
             width: target_w,
             height: target_h,

@@ -99,6 +99,11 @@ pub enum CmdOp {
     FramebufferTextureLayer = 82,
     RenderbufferStorageMultisample = 83,
     InvalidateFramebuffer = 84,
+    BindTransformFeedback = 85,
+    BeginTransformFeedback = 86,
+    EndTransformFeedback = 87,
+    PauseTransformFeedback = 88,
+    ResumeTransformFeedback = 89,
 }
 
 impl CmdOp {
@@ -189,6 +194,11 @@ impl CmdOp {
             82 => Self::FramebufferTextureLayer,
             83 => Self::RenderbufferStorageMultisample,
             84 => Self::InvalidateFramebuffer,
+            85 => Self::BindTransformFeedback,
+            86 => Self::BeginTransformFeedback,
+            87 => Self::EndTransformFeedback,
+            88 => Self::PauseTransformFeedback,
+            89 => Self::ResumeTransformFeedback,
             _ => return None,
         })
     }
@@ -1118,6 +1128,34 @@ impl CmdWriter {
         self.push_u32(target);
         self.push_u32s(attachments);
     }
+
+    /// Encodes `glBindTransformFeedback(target, id)`.
+    pub fn bind_transform_feedback(&mut self, target: u32, id: u32) {
+        self.push_op(CmdOp::BindTransformFeedback);
+        self.push_u32(target);
+        self.push_u32(id);
+    }
+
+    /// Encodes `glBeginTransformFeedback(primitiveMode)`.
+    pub fn begin_transform_feedback(&mut self, primitive_mode: u32) {
+        self.push_op(CmdOp::BeginTransformFeedback);
+        self.push_u32(primitive_mode);
+    }
+
+    /// Encodes `glEndTransformFeedback()`.
+    pub fn end_transform_feedback(&mut self) {
+        self.push_op(CmdOp::EndTransformFeedback);
+    }
+
+    /// Encodes `glPauseTransformFeedback()`.
+    pub fn pause_transform_feedback(&mut self) {
+        self.push_op(CmdOp::PauseTransformFeedback);
+    }
+
+    /// Encodes `glResumeTransformFeedback()`.
+    pub fn resume_transform_feedback(&mut self) {
+        self.push_op(CmdOp::ResumeTransformFeedback);
+    }
 }
 
 /// Bounds-checked little-endian reader over one command buffer.
@@ -2030,6 +2068,15 @@ fn decode_program_misc_cmd(
             let size = reader.u32()? as usize;
             ctx.copy_buffer_sub_data(read_target, write_target, read_offset, write_offset, size);
         }
+        CmdOp::BindTransformFeedback => {
+            let target = reader.u32()?;
+            let id = reader.u32()?;
+            ctx.bind_transform_feedback(target, id);
+        }
+        CmdOp::BeginTransformFeedback => ctx.begin_transform_feedback(reader.u32()?),
+        CmdOp::EndTransformFeedback => ctx.end_transform_feedback(),
+        CmdOp::PauseTransformFeedback => ctx.pause_transform_feedback(),
+        CmdOp::ResumeTransformFeedback => ctx.resume_transform_feedback(),
         _ => {}
     }
     Ok(())
@@ -2479,7 +2526,7 @@ mod tests {
     #[test]
     fn unknown_opcode_returns_error_without_panicking() {
         let mut ctx = context();
-        for byte in [0u8, 85, 0xEE, 0xFF] {
+        for byte in [0u8, 0x7E, 0xEE, 0xFF] {
             let Err(message) = execute_commands(&mut ctx, &[byte]) else {
                 panic!("opcode 0x{byte:02X} decoded successfully");
             };

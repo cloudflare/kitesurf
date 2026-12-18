@@ -45,7 +45,7 @@ export interface WebGlDomBridge {
   webglEndFrame(nodeId: number): void;
   webglRelease(nodeId: number): void;
   webglCreateObject(nodeId: number, kind: number, extra: number): number;
-  webglDeleteObject(nodeId: number, kind: number, id: number): void;
+  webglDeleteObject(nodeId: number, kind: number, id: number): boolean | void;
   webglShaderSource(nodeId: number, shader: number, source: string): void;
   webglCompileShader(nodeId: number, shader: number): void;
   webglAttachShader(nodeId: number, program: number, shader: number): void;
@@ -173,6 +173,21 @@ export interface WebGlDomBridge {
     attachment: number,
     pname: number,
   ): number | null | undefined;
+  webglTransformFeedbackVaryings?(
+    nodeId: number,
+    program: number,
+    varyings: string[],
+    bufferMode: number,
+  ): void;
+  webglGetTransformFeedbackVarying?(
+    nodeId: number,
+    program: number,
+    index: number,
+  ): { name: string; size: number; type: number } | null;
+  webglGetIndexedParameter?(nodeId: number, target: number, index: number): unknown;
+  webglBeginQuery?(nodeId: number, target: number): void;
+  webglEndQuery?(nodeId: number, target: number): void;
+  webglGetQueryResult?(nodeId: number, target: number): number;
   webglGetBufferSubData(
     nodeId: number,
     target: number,
@@ -364,6 +379,7 @@ const KIND_FRAMEBUFFER = 5;
 const KIND_RENDERBUFFER = 6;
 const KIND_VERTEX_ARRAY = 7;
 const KIND_SAMPLER = 8;
+const KIND_TRANSFORM_FEEDBACK = 9;
 
 // The rasterizer's `MAX_VERTEX_ATTRIBS`: index 16 and above is INVALID_VALUE, never shadow state.
 const MAX_VERTEX_ATTRIBS = 16;
@@ -674,8 +690,7 @@ export class WebGLSampler extends WebGLObject {
   }
 }
 
-// Query, sync and transform-feedback objects have no wasm side: the software rasterizer has no
-// asynchronous pipeline to observe, so they answer as already complete.
+// Query and sync objects have no wasm name: their state lives on the context.
 export class WebGLQuery extends WebGLObject {
   constructor(token: symbol) {
     super(token, 0, 0);
@@ -689,8 +704,8 @@ export class WebGLSync extends WebGLObject {
 }
 
 export class WebGLTransformFeedback extends WebGLObject {
-  constructor(token: symbol) {
-    super(token, 0, 0);
+  constructor(token: symbol, name: number) {
+    super(token, KIND_TRANSFORM_FEEDBACK, name);
   }
 }
 
@@ -1362,6 +1377,13 @@ function extensionAllowed(name: string, webgl2: boolean): boolean {
   return webgl2 ? !WEBGL1_ONLY_EXTENSIONS.has(key) : !WEBGL2_ONLY_EXTENSIONS.has(key);
 }
 
+interface QueryState {
+  target: number;
+  active: boolean;
+  available: boolean;
+  result: number;
+}
+
 // The state and primitives both context interfaces share. WebGL 2 is a separate class, which
 // cannot read this class's #private fields, so it reaches them through this record.
 interface WebGlShared {
@@ -1385,6 +1407,16 @@ interface WebGlShared {
     method: string,
   ): T | null;
   register<T extends object>(object: T): T;
+  track<T extends WebGLObject>(object: T): T;
+  destroyChecked(object: unknown, kind: number): boolean;
+  objectForId(id: number): WebGLObject | null;
+  requireOwned(object: WebGLObject): boolean;
+  beginQuery(target: number, query: WebGLQuery): void;
+  endQuery(target: number): void;
+  queryParameter(query: WebGLQuery, pname: number): unknown;
+  deleteQuery(query: WebGLQuery): void;
+  getQuery(target: number, pname: number): WebGLQuery | null;
+  isQueryLive(query: WebGLQuery): boolean;
   attrib(index: number): AttribState | null;
   forget(object: unknown): void;
   createVertexArray(): WebGLVertexArrayObject | null;
@@ -1476,6 +1508,8 @@ class WebGlContextBase {
   #renderbuffer: WebGLRenderbuffer | null = null;
   #vertexArray: WebGLVertexArrayObject | null = null;
   #transformFeedback: WebGLTransformFeedback | null = null;
+  #activeQueries = new Map<number, WebGLQuery>();
+  #queryStates = new WeakMap<WebGLQuery, QueryState>();
   #samplers = new Map<number, WebGLSampler | null>();
   #uniformBuffers = new Map<number, WebGLBuffer | null>();
   // The ARRAY_BUFFER binding this context saw. getVertexAttrib reads live Rust state, so the
@@ -1806,6 +1840,16 @@ class WebGlContextBase {
         method: string,
       ) => self.#deleteTarget(value, ctor, method),
       register: <T extends object>(object: T) => self.#register(object),
+      track: <T extends WebGLObject>(object: T) => self.#track(object),
+      destroyChecked: (object, kind) => self.#destroyChecked(object, kind),
+      objectForId: (id) => self.#handlesById.get(id) ?? null,
+      requireOwned: (object) => self.#requireOwned(object),
+      beginQuery: (target, query) => self.#beginQuery(target, query),
+      endQuery: (target) => self.#endQuery(target),
+      queryParameter: (query, pname) => self.#queryParameter(query, pname),
+      deleteQuery: (query) => self.#deleteQuery(query),
+      getQuery: (target, pname) => self.#getQuery(target, pname),
+      isQueryLive: (query) => self.#live.has(query) && !self.#deleted.has(query),
       attrib: (index) => self.#attrib(index),
       forget: (object) => self.#forget(object),
       createVertexArray: () => self.#createVertexArray(),
@@ -2010,6 +2054,140 @@ class WebGlContextBase {
     try {
       bridge().webglDeleteObject(this.#id, kind, name);
     } catch {}
+  }
+
+  // Deletes only after Rust accepts; a refused delete leaves the wrapper live.
+  #destroyChecked(object: unknown, kind: number): boolean {
+    if (!(object instanceof WebGLObject)) return false;
+    if (!this.#live.has(object)) return false;
+    const name = WebGLObject.nameOf(object);
+    if (!this.#syncReady()) return false;
+    let accepted = true;
+    try {
+      const rc: unknown = bridge().webglDeleteObject(this.#id, kind, name);
+      accepted = rc !== false;
+    } catch {}
+    if (!accepted) return false;
+    this.#forget(object);
+    return true;
+  }
+
+  #validQueryTarget(target: number): boolean {
+    return (
+      target === C2.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN ||
+      target === C2.ANY_SAMPLES_PASSED ||
+      target === C2.ANY_SAMPLES_PASSED_CONSERVATIVE
+    );
+  }
+
+  #beginQuery(target: number, query: WebGLQuery): void {
+    if (!this.#validQueryTarget(target)) {
+      this.#setError(C1.INVALID_ENUM);
+      return;
+    }
+    if (!this.#live.has(query) || this.#deleted.has(query)) {
+      this.#setError(C1.INVALID_OPERATION);
+      return;
+    }
+    if (this.#activeQueries.has(target)) {
+      this.#setError(C1.INVALID_OPERATION);
+      return;
+    }
+    const previous = this.#queryStates.get(query);
+    if (previous?.active) {
+      this.#setError(C1.INVALID_OPERATION);
+      return;
+    }
+    if (!this.#syncReady()) return;
+    try {
+      bridge().webglBeginQuery?.(this.#id, target);
+    } catch {}
+    this.#activeQueries.set(target, query);
+    this.#queryStates.set(query, { target, active: true, available: false, result: 0 });
+  }
+
+  #endQuery(target: number): void {
+    if (!this.#validQueryTarget(target)) {
+      this.#setError(C1.INVALID_ENUM);
+      return;
+    }
+    const query = this.#activeQueries.get(target);
+    if (!query) {
+      this.#setError(C1.INVALID_OPERATION);
+      return;
+    }
+    if (!this.#syncReady()) return;
+    this.#activeQueries.delete(target);
+    let result = 0;
+    try {
+      bridge().webglEndQuery?.(this.#id, target);
+      result = Number(bridge().webglGetQueryResult?.(this.#id, target) ?? 0) | 0;
+    } catch {}
+    const state = this.#queryStates.get(query);
+    if (state) {
+      state.active = false;
+      state.available = false;
+      state.result = result;
+    }
+    const markAvailable = () => {
+      if (state && this.#live.has(query)) state.available = true;
+    };
+    try {
+      setTimeout(markAvailable, 0);
+    } catch {
+      markAvailable();
+    }
+    if (this.#deleted.has(query)) this.#forget(query);
+  }
+
+  #queryParameter(query: WebGLQuery, pname: number): unknown {
+    if (!this.#live.has(query)) {
+      this.#setError(C1.INVALID_OPERATION);
+      return null;
+    }
+    const state = this.#queryStates.get(query);
+    if (!state) {
+      this.#setError(C1.INVALID_OPERATION);
+      return null;
+    }
+    if (state.active) {
+      this.#setError(C1.INVALID_OPERATION);
+      return null;
+    }
+    const name = pname >>> 0;
+    if (name === C2.QUERY_RESULT_AVAILABLE) return state.available;
+    if (name === C2.QUERY_RESULT) {
+      if (!state.available) {
+        this.#setError(C1.INVALID_OPERATION);
+        return null;
+      }
+      if (state.target === C2.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
+        return state.result >>> 0;
+      }
+      return state.result !== 0;
+    }
+    this.#setError(C1.INVALID_ENUM);
+    return null;
+  }
+
+  #deleteQuery(query: WebGLQuery): void {
+    if (!this.#live.has(query)) {
+      if (!this.#deleted.has(query)) this.#setError(C1.INVALID_OPERATION);
+      return;
+    }
+    if (this.#queryStates.get(query)?.active) {
+      this.#deleted.add(query);
+      return;
+    }
+    this.#forget(query);
+  }
+
+  #getQuery(target: number, pname: number): WebGLQuery | null {
+    if (!this.#validQueryTarget(target) || (pname >>> 0) !== C2.CURRENT_QUERY) {
+      this.#setError(C1.INVALID_ENUM);
+      return null;
+    }
+    return this.#activeQueries.get(target) ?? null;
   }
 
   // The live integer state Rust holds, which the fast path may have updated without V8.
@@ -2746,6 +2924,8 @@ class WebGlContextBase {
     this.#programLinkGen = new WeakMap<WebGLProgram, number>();
     this.#samplers.clear();
     this.#uniformBuffers.clear();
+    this.#activeQueries = new Map();
+    this.#queryStates = new WeakMap();
     this.#attribs = [];
     this.#arrayBuffer = null;
     this.#currentProgram = null;
@@ -3247,9 +3427,15 @@ class WebGlContextBase {
   deleteBuffer(buffer: unknown): void {
     const owned = this.#deleteTarget(buffer, WebGLBuffer, "deleteBuffer");
     if (owned === null) return;
+    const name = WebGLObject.nameOf(owned);
     if (owned === this.#arrayBuffer) this.#arrayBuffer = null;
     this.#boundBuffers.clear();
+    for (const [key, bound] of this.#uniformBuffers) {
+      if (bound === owned) this.#uniformBuffers.delete(key);
+    }
     this.#destroy(owned, KIND_BUFFER);
+    // An unbound transform feedback object may still hold the buffer alive.
+    if (name > 0) this.#handlesById.set(name, owned);
   }
 
   deleteFramebuffer(framebuffer: unknown): void {
@@ -3689,7 +3875,10 @@ class WebGlContextBase {
       if (name === C2.PIXEL_UNPACK_BUFFER_BINDING) {
         return this.#uniformBuffers.get(C2.PIXEL_UNPACK_BUFFER) ?? null;
       }
-      if (name === C2.TRANSFORM_FEEDBACK_BINDING) return this.#transformFeedback;
+      if (name === C2.TRANSFORM_FEEDBACK_BINDING) {
+        const live = this.#liveBinding(name);
+        return live !== undefined ? live : this.#transformFeedback;
+      }
       if (name === C2.TRANSFORM_FEEDBACK_BUFFER_BINDING) {
         return this.#uniformBuffers.get(C2.TRANSFORM_FEEDBACK_BUFFER) ?? null;
       }
@@ -5089,12 +5278,12 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   // ---- WebGL 2 ----------------------------------------------------------
 
   beginQuery(target: number, query: unknown): void {
-    void target;
-    void query;
+    const ownedQuery = webGlObjectArg(query, WebGLQuery, "beginQuery");
+    this.__ksBase.beginQuery(toInt(target), ownedQuery);
   }
 
   beginTransformFeedback(primitiveMode: number): void {
-    void primitiveMode;
+    this.__ksBase.cmd.beginTransformFeedback(toInt(primitiveMode));
   }
 
   bindBufferBase(target: number, index: number, buffer: unknown): void {
@@ -5159,7 +5348,9 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       this.__ksBase.recordError(C1.INVALID_OPERATION);
       return;
     }
-    if (toInt(target) === C2.TRANSFORM_FEEDBACK) {
+    const t = toInt(target);
+    this.__ksBase.cmd.bindTransformFeedback(t, nameOf(value));
+    if (t === C2.TRANSFORM_FEEDBACK) {
       this.__ksBase.transformFeedback = value;
       if (value !== null) this.__ksBase.everBound.add(value);
     }
@@ -5316,13 +5507,14 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     return this.__ksBase.register(new WebGLQuery(CTOR));
   }
 
+  createTransformFeedback(): WebGLTransformFeedback | null {
+    const name = this.__ksBase.create(KIND_TRANSFORM_FEEDBACK, 0);
+    return this.__ksBase.track(new WebGLTransformFeedback(CTOR, name));
+  }
+
   createSampler(): WebGLSampler | null {
     const name = this.__ksBase.create(KIND_SAMPLER, 0);
     return this.__ksBase.register(new WebGLSampler(CTOR, name));
-  }
-
-  createTransformFeedback(): WebGLTransformFeedback | null {
-    return this.__ksBase.register(new WebGLTransformFeedback(CTOR));
   }
 
   createVertexArray(): WebGLVertexArrayObject | null {
@@ -5331,7 +5523,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
 
   deleteQuery(query: unknown): void {
     const owned = this.__ksBase.deleteTarget(query, WebGLQuery, "deleteQuery");
-    if (owned !== null) this.__ksBase.forget(owned);
+    if (owned !== null) this.__ksBase.deleteQuery(owned);
   }
 
   deleteSampler(sampler: unknown): void {
@@ -5355,10 +5547,10 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       "deleteTransformFeedback",
     );
     if (owned === null) return;
+    if (!this.__ksBase.destroyChecked(owned, KIND_TRANSFORM_FEEDBACK)) return;
     if (owned === this.__ksBase.transformFeedback) {
       this.__ksBase.transformFeedback = null;
     }
-    this.__ksBase.forget(owned);
   }
 
   deleteVertexArray(array: unknown): void {
@@ -5407,10 +5599,12 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   endQuery(target: number): void {
-    void target;
+    this.__ksBase.endQuery(toInt(target));
   }
 
-  endTransformFeedback(): void {}
+  endTransformFeedback(): void {
+    this.__ksBase.cmd.endTransformFeedback();
+  }
 
   fenceSync(condition: number, flags: number): WebGLSync | null {
     void condition;
@@ -5545,9 +5739,24 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   getIndexedParameter(target: number, index: number): unknown {
-    void index;
-    if (toInt(target) === C2.TRANSFORM_FEEDBACK_BUFFER_BINDING) return null;
-    return null;
+    if (!this.__ksBase.syncReady()) return null;
+    const t = toInt(target);
+    let raw: unknown = null;
+    try {
+      raw = bridge().webglGetIndexedParameter?.(this.__ksBase.id, t, toInt(index)) ?? null;
+    } catch {
+      return null;
+    }
+    if (
+      t === C2.TRANSFORM_FEEDBACK_BUFFER_BINDING ||
+      t === C2.UNIFORM_BUFFER_BINDING
+    ) {
+      const id = typeof raw === "number" ? raw | 0 : 0;
+      if (id === 0) return null;
+      const object = this.__ksBase.objectForId(id);
+      return object instanceof WebGLBuffer ? object : null;
+    }
+    return typeof raw === "number" ? raw : null;
   }
 
   getInternalformatParameter(target: number, internalFormat: number, pname: number): unknown {
@@ -5558,18 +5767,12 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   getQuery(target: number, pname: number): WebGLQuery | null {
-    void target;
-    void pname;
-    return null;
+    return this.__ksBase.getQuery(toInt(target), toInt(pname));
   }
 
   getQueryParameter(query: unknown, pname: number): unknown {
-    const name = toInt(pname);
-    if (name === C2.QUERY_RESULT_AVAILABLE) return true;
-    if (name === C2.QUERY_RESULT) {
-      return query instanceof WebGLQuery ? 1 : 0;
-    }
-    return null;
+    const owned = webGlObjectArg(query, WebGLQuery, "getQueryParameter");
+    return this.__ksBase.queryParameter(owned, toInt(pname));
   }
 
   getSamplerParameter(sampler: unknown, pname: number): number {
@@ -5589,9 +5792,23 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   getTransformFeedbackVarying(program: unknown, index: number): WebGLActiveInfo | null {
-    void program;
-    void index;
-    return null;
+    const ownedProgram = webGlObjectArg(
+      program,
+      WebGLProgram,
+      "getTransformFeedbackVarying",
+    );
+    if (!this.__ksBase.syncReady()) return null;
+    if (!this.__ksBase.requireOwned(ownedProgram)) return null;
+    try {
+      const info = bridge().webglGetTransformFeedbackVarying?.(
+        this.__ksBase.id,
+        WebGLObject.nameOf(ownedProgram),
+        toInt(index),
+      );
+      return info ? new WebGLActiveInfo(CTOR, info.name, info.size, info.type) : null;
+    } catch {
+      return null;
+    }
   }
 
   getUniformBlockIndex(program: unknown, name: string): number {
@@ -5641,7 +5858,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       throw new TypeError("Failed to execute 'isQuery': argument is not of type 'WebGLQuery'.");
     }
     if (this.isContextLost()) return false;
-    return this.__ksBase.live.has(query);
+    return this.__ksBase.isQueryLive(query);
   }
 
   isSampler(sampler: unknown): boolean {
@@ -5679,7 +5896,9 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     return this.__ksBase.isVertexArray(array);
   }
 
-  pauseTransformFeedback(): void {}
+  pauseTransformFeedback(): void {
+    this.__ksBase.cmd.pauseTransformFeedback();
+  }
 
   readBuffer(src: number): void {
     this.__ksBase.cmd.readBuffer(src);
@@ -5701,7 +5920,9 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     );
   }
 
-  resumeTransformFeedback(): void {}
+  resumeTransformFeedback(): void {
+    this.__ksBase.cmd.resumeTransformFeedback();
+  }
 
   samplerParameterf(sampler: unknown, pname: number, param: number): void {
     if (!this.__ksBase.syncReady()) return;
@@ -5961,9 +6182,20 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     varyings: ArrayLike<string>,
     bufferMode: number,
   ): void {
-    void program;
-    void varyings;
-    void bufferMode;
+    const ownedProgram = webGlObjectArg(program, WebGLProgram, "transformFeedbackVaryings");
+    if (!this.__ksBase.syncReady()) return;
+    if (!this.__ksBase.requireOwned(ownedProgram)) return;
+    const names: string[] = [];
+    const count = toInt(varyings.length);
+    for (let i = 0; i < count; i++) names.push(String(varyings[i]));
+    try {
+      bridge().webglTransformFeedbackVaryings?.(
+        this.__ksBase.id,
+        WebGLObject.nameOf(ownedProgram),
+        names,
+        toInt(bufferMode),
+      );
+    } catch {}
   }
 
   uniform1ui(location: unknown, x: number): void {

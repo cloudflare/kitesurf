@@ -48,6 +48,18 @@ pub struct GlContext {
     pub(super) bound_pixel_pack_buffer: u32,
     pub(super) bound_pixel_unpack_buffer: u32,
     pub(super) bound_transform_feedback_buffer: u32,
+    /// Transform feedback objects, with id `0` always present as the default object.
+    pub(super) transform_feedbacks: IdMap<TfObject>,
+    /// Buffer ids whose deletion was deferred because a transform feedback object still holds them.
+    pub(super) deferred_deleted_buffers: Vec<u32>,
+    pub(super) bound_transform_feedback: u32,
+    pub(super) tf_primitives_written_counter: u64,
+    pub(super) tf_query_active: bool,
+    pub(super) tf_query_result: u64,
+    pub(super) samples_passed_counter: u64,
+    pub(super) occlusion_query_active: bool,
+    pub(super) occlusion_query_target: u32,
+    pub(super) occlusion_query_result: u64,
     pub(super) ubo_bindings: Box<[Option<UboBinding>]>,
     /// Bumped by every change that can alter a program's uniform-block inputs.
     pub(super) ubo_generation: u64,
@@ -249,6 +261,8 @@ impl GlContext {
         let memory_bytes = default_target.byte_size().saturating_add(default_vao_bytes);
         let mut vaos = IdMap::default();
         vaos.insert(0, VertexArray::default());
+        let mut transform_feedbacks = IdMap::default();
+        transform_feedbacks.insert(0, TfObject::default());
         let rasterizer = Self::boxed_rasterizer(max_memory_bytes);
         Ok(Self {
             api,
@@ -283,6 +297,16 @@ impl GlContext {
             bound_pixel_pack_buffer: 0,
             bound_pixel_unpack_buffer: 0,
             bound_transform_feedback_buffer: 0,
+            transform_feedbacks,
+            deferred_deleted_buffers: Vec::new(),
+            bound_transform_feedback: 0,
+            tf_primitives_written_counter: 0,
+            tf_query_active: false,
+            tf_query_result: 0,
+            samples_passed_counter: 0,
+            occlusion_query_active: false,
+            occlusion_query_target: 0,
+            occlusion_query_result: 0,
             ubo_bindings: vec![None; MAX_UBO_BINDINGS].into_boxed_slice(),
             ubo_generation: 1,
             bound_vao: 0,
@@ -748,6 +772,35 @@ impl GlContext {
                 ParameterValue::Int(MAX_MRT_OUTPUTS as i32)
             }
             constants::MAX_UNIFORM_BUFFER_BINDINGS => ParameterValue::Int(MAX_UBO_BINDINGS as i32),
+            constants::MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS
+            | constants::MAX_TRANSFORM_FEEDBACK_BUFFERS => {
+                ParameterValue::Int(MAX_TF_SEPARATE_ATTRIBS as i32)
+            }
+            constants::MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS => {
+                ParameterValue::Int(MAX_TF_INTERLEAVED_COMPONENTS as i32)
+            }
+            constants::MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS => {
+                ParameterValue::Int(MAX_TF_SEPARATE_COMPONENTS as i32)
+            }
+            constants::TRANSFORM_FEEDBACK_ACTIVE => ParameterValue::Bool(
+                self.transform_feedbacks
+                    .get(&self.bound_transform_feedback)
+                    .is_some_and(|tf| tf.active),
+            ),
+            constants::TRANSFORM_FEEDBACK_PAUSED => ParameterValue::Bool(
+                self.transform_feedbacks
+                    .get(&self.bound_transform_feedback)
+                    .is_some_and(|tf| tf.active && tf.paused),
+            ),
+            constants::TRANSFORM_FEEDBACK_BINDING => {
+                ParameterValue::Int(self.bound_transform_feedback as i32)
+            }
+            constants::TRANSFORM_FEEDBACK_BUFFER_BINDING => {
+                ParameterValue::Int(self.bound_transform_feedback_buffer as i32)
+            }
+            constants::UNIFORM_BUFFER_BINDING => {
+                ParameterValue::Int(self.bound_uniform_buffer as i32)
+            }
             constants::MAX_3D_TEXTURE_SIZE => {
                 ParameterValue::Int(self.max_allocatable_3d_side() as i32)
             }
@@ -1379,6 +1432,7 @@ impl GlContext {
             + self.vaos.len()
             + self.shaders.len()
             + self.programs.len()
+            + self.transform_feedbacks.len()
     }
 
     /// Rejects a new object when the context already holds `MAX_LIVE_OBJECTS`.

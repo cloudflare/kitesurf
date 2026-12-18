@@ -92,6 +92,11 @@ impl GlContext {
         Self::cap_bit_for(self.api, cap).is_some_and(|bit| self.cap_bits & bit != 0)
     }
 
+    /// True when `RASTERIZER_DISCARD` discards any primitive or clear this context issues.
+    pub(super) fn raster_discard_enabled(&self) -> bool {
+        self.cap_is_set(constants::RASTERIZER_DISCARD)
+    }
+
     pub fn viewport(&mut self, x: i32, y: i32, width: i32, height: i32) {
         if width < 0 || height < 0 {
             self.set_error(constants::INVALID_VALUE);
@@ -211,6 +216,9 @@ impl GlContext {
             != constants::FRAMEBUFFER_COMPLETE
         {
             self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
+            return;
+        }
+        if self.raster_discard_enabled() {
             return;
         }
         let scissor = if self.is_enabled(constants::SCISSOR_TEST) {
@@ -340,6 +348,9 @@ impl GlContext {
                 let Some(index) = self.draw_buffer_plane(draw_fbo, slot) else {
                     return;
                 };
+                if self.raster_discard_enabled() {
+                    return;
+                }
                 let mask = self.color_mask;
                 let plane_bit = if index < MAX_MRT_OUTPUTS {
                     1u8 << index
@@ -384,6 +395,9 @@ impl GlContext {
                     self.set_error(constants::INVALID_VALUE);
                     return;
                 }
+                if self.raster_discard_enabled() {
+                    return;
+                }
                 let mask = self.depth_mask;
                 let skip = self.clear_skip_hydrate_mask(draw_fbo, constants::DEPTH_BUFFER_BIT);
                 self.ensure_fbo_hydrated_for_clear(draw_fbo, skip);
@@ -425,6 +439,9 @@ impl GlContext {
             != constants::FRAMEBUFFER_COMPLETE
         {
             self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
+            return;
+        }
+        if self.raster_discard_enabled() {
             return;
         }
         let scissor = if self.is_enabled(constants::SCISSOR_TEST) {

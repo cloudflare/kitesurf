@@ -80,6 +80,9 @@ impl<'a> Raster<'a> {
         }
         let width = self.target.width as usize;
         let height = self.target.height as usize;
+        if (alive_bits & early) != 0 {
+            self.target.samples_passed = true;
+        }
         let write_depth =
             ctx.state.depth.test_enabled && ctx.state.depth.write_mask && ctx.has_depth;
         let batch = &*self.batch;

@@ -712,6 +712,12 @@ pub(super) struct ProgramObject {
     pub(super) fs_spec_cache: Vec<FsSpecVariant>,
     /// Set by `delete_program`; a deleted program stays usable while it is current.
     pub(super) deleted: bool,
+    /// Pending `transformFeedbackVaryings` names, applied at the next successful link.
+    pub(super) pending_tf_varyings: Vec<String>,
+    /// Pending `TRANSFORM_FEEDBACK_BUFFER_MODE` value.
+    pub(super) pending_tf_mode: u32,
+    /// Linked transform-feedback capture layout, `None` before a successful link.
+    pub(super) tf_layout: Option<TfLayout>,
 }
 
 impl ProgramObject {
@@ -758,6 +764,9 @@ impl ProgramObject {
             fs_spec_source: None,
             fs_spec_cache: Vec::new(),
             deleted: false,
+            pending_tf_varyings: Vec::new(),
+            pending_tf_mode: constants::INTERLEAVED_ATTRIBS,
+            tf_layout: None,
         }
     }
 
@@ -786,6 +795,7 @@ pub(super) struct LinkedStages {
     pub(super) fs_branch_slots: Box<[u32]>,
     pub(super) fs_spec_source: Option<Box<RawShader>>,
     pub(super) vs_setup_stable: bool,
+    pub(super) tf_layout: TfLayout,
 }
 
 /// Consumes each attached shader's raw IR, re-parsing when a later link needs it again.
@@ -851,8 +861,9 @@ pub(super) fn link_stages_boxed(
     vs: Box<RawShader>,
     fs: Box<RawShader>,
     bound: &[(String, u32)],
+    tf_varyings: &[String],
 ) -> Result<Box<LinkedProgram>, String> {
-    link::link_raw(*vs, *fs, bound).map(Box::new)
+    link::link_raw_capturing(*vs, *fs, bound, tf_varyings).map(Box::new)
 }
 
 /// Clones a stage IR onto the heap for draw-time specialization.
@@ -896,8 +907,11 @@ pub(super) fn build_linked_stages(
     vs: Box<RawShader>,
     fs: Box<RawShader>,
     bound: &[(String, u32)],
+    tf_varyings: &[String],
+    tf_mode: TfBufferMode,
 ) -> Result<Box<LinkedStages>, String> {
-    let linked = link_stages_boxed(vs, fs, bound)?;
+    let linked = link_stages_boxed(vs, fs, bound, tf_varyings)?;
+    let tf_layout = resolve_tf_layout(tf_varyings, tf_mode, &linked.varyings)?;
     // The post-varying-remap fragment IR is the one specialization must start from, and the
     // optimizer consumes it, so keep a copy only when a gate makes one worth keeping.
     let fs_branch_slots = fs_spec_slots(&linked.fs, &linked.uniforms, linked.fs_uniform_f32s);
@@ -929,6 +943,7 @@ pub(super) fn build_linked_stages(
         fs_branch_slots,
         fs_spec_source,
         vs_setup_stable,
+        tf_layout,
     }))
 }
 
@@ -1043,6 +1058,7 @@ pub(super) fn build_and_commit_program(
         fs_branch_slots,
         fs_spec_source,
         vs_setup_stable,
+        tf_layout,
     } = *stages;
     let vs_uniform_f32s = compiled.vs_uniform_f32s;
     let fs_uniform_f32s = compiled.fs_uniform_f32s;
@@ -1056,6 +1072,10 @@ pub(super) fn build_and_commit_program(
         collect_stage_slots(&locations, &fs_targets, |entry| entry.fs_sampler_slot);
     let block_count = slab.block_count();
     let (old_total, previous_gen, deleted) = previous_program_state(programs, prog);
+    let (pending_tf_varyings, pending_tf_mode) = programs
+        .get(&prog)
+        .map(|program| (program.pending_tf_varyings.clone(), program.pending_tf_mode))
+        .unwrap_or_else(|| (Vec::new(), constants::INTERLEAVED_ATTRIBS));
     let uniform_gen = previous_gen.wrapping_add(1);
     // Price the candidate with the same helper that prices the committed object.
     let mut candidate = Box::new(ProgramObject {
@@ -1100,6 +1120,9 @@ pub(super) fn build_and_commit_program(
         fs_spec_source,
         fs_spec_cache: Vec::new(),
         deleted,
+        pending_tf_varyings,
+        pending_tf_mode,
+        tf_layout: Some(tf_layout),
     });
     let mut new_total = program_bytes(&candidate);
     if memory_bytes
@@ -1652,6 +1675,18 @@ pub(super) fn program_bytes(program: &ProgramObject) -> usize {
         .iter()
         .map(|(name, _)| name.len() + size_of::<u32>())
         .sum::<usize>();
+    let tf = program
+        .pending_tf_varyings
+        .iter()
+        .map(|name| name.len() + size_of::<String>())
+        .sum::<usize>()
+        + program.tf_layout.as_ref().map_or(0, |layout| {
+            layout
+                .varyings
+                .iter()
+                .map(|varying| varying.name.len() + size_of::<TfVaryingInfo>())
+                .sum::<usize>()
+        });
     let spec = program.fs_branch_slots.len() * size_of::<u32>()
         + program
             .fs_spec_source
@@ -1685,6 +1720,7 @@ pub(super) fn program_bytes(program: &ProgramObject) -> usize {
             * size_of::<TextureTarget>()
         + attached
         + bound
+        + tf
         + spec
         + program
             .vs_fast

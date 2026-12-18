@@ -371,6 +371,7 @@ impl GlContext {
             program.fs_branch_slots = Box::new([]);
             program.fs_spec_source = None;
             program.fs_spec_cache.clear();
+            program.tf_layout = None;
             program.log = String::new();
         }
         // Price the log against the failure state: a message that does not fit is dropped.
@@ -402,8 +403,15 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return false;
         };
+        if self.program_in_active_tf(prog) {
+            self.set_error(constants::INVALID_OPERATION);
+            return false;
+        }
         let attached = program.attached.clone();
         let bound = program.bound_attribs.clone();
+        let tf_varyings = program.pending_tf_varyings.clone();
+        let tf_mode =
+            TfBufferMode::from_gl(program.pending_tf_mode).unwrap_or(TfBufferMode::Interleaved);
         let api = self.api;
         let supported = self.shader_extensions();
         // Linking consumes the raw IR, so a linked program never keeps a second copy of it.
@@ -429,7 +437,7 @@ impl GlContext {
                 "program needs one compiled vertex and one compiled fragment shader".to_string(),
             );
         };
-        let stages = match build_linked_stages(vs, fs, &bound) {
+        let stages = match build_linked_stages(vs, fs, &bound, &tf_varyings, tf_mode) {
             Ok(stages) => stages,
             Err(message) => return self.fail_link(prog, message),
         };
@@ -484,11 +492,28 @@ impl GlContext {
             constants::ATTACHED_SHADERS => Some(program.attached.len() as i32),
             constants::ACTIVE_UNIFORMS => Some(self.get_active_uniforms(prog).len() as i32),
             constants::ACTIVE_ATTRIBUTES => Some(self.get_active_attribs(prog).len() as i32),
+            constants::TRANSFORM_FEEDBACK_VARYINGS => Some(
+                program
+                    .tf_layout
+                    .as_ref()
+                    .map_or(0, |layout| layout.varyings.len() as i32),
+            ),
+            constants::TRANSFORM_FEEDBACK_BUFFER_MODE => Some(
+                program
+                    .tf_layout
+                    .as_ref()
+                    .map_or(program.pending_tf_mode, |layout| layout.mode.gl_enum())
+                    as i32,
+            ),
             _ => None,
         }
     }
 
     pub fn use_program(&mut self, prog: u32) {
+        if self.tf_capture_active() {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         let previous = self.current_program;
         if prog == 0 {
             self.current_program = None;

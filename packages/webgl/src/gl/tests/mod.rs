@@ -13,6 +13,7 @@ mod framebuffer_tests;
 mod renderer_conformance;
 mod state_tests;
 mod texture_tests;
+mod transform_feedback;
 mod zero_copy_tests;
 
 use self::basics::*;

@@ -127,6 +127,15 @@ const bridge = vi.hoisted(() => ({
     | ((nodeId: number, program: number, name: string) => number)
     | undefined,
   uniformLocationCalls: [] as [number, number, string][],
+  deleteResult: undefined as boolean | undefined,
+  transformFeedbackVaryings: [] as { program: number; varyings: string[]; mode: number }[],
+  transformFeedbackVaryingInfo: undefined as
+    | ((program: number, index: number) => { name: string; size: number; type: number } | null)
+    | undefined,
+  indexedParameter: undefined as ((target: number, index: number) => unknown) | undefined,
+  beginQueryCalls: [] as number[],
+  endQueryCalls: [] as number[],
+  queryResult: 0,
 }));
 
 vi.mock("../src/state.js", async (importOriginal) => {
@@ -202,7 +211,33 @@ vi.mock("../src/state.js", async (importOriginal) => {
         },
         webglDeleteObject: (nodeId: number, kind: number, id: number) => {
           bridge.deleteCalls.push([nodeId, kind, id]);
+          return bridge.deleteResult;
         },
+        webglTransformFeedbackVaryings: (
+          _nodeId: number,
+          program: number,
+          varyings: string[],
+          mode: number,
+        ) => {
+          bridge.transformFeedbackVaryings.push({
+            program,
+            varyings: [...varyings],
+            mode,
+          });
+        },
+        webglGetTransformFeedbackVarying: (_nodeId: number, program: number, index: number) =>
+          bridge.transformFeedbackVaryingInfo
+            ? bridge.transformFeedbackVaryingInfo(program, index)
+            : null,
+        webglGetIndexedParameter: (_nodeId: number, target: number, index: number) =>
+          bridge.indexedParameter ? bridge.indexedParameter(target, index) : 0,
+        webglBeginQuery: (_nodeId: number, target: number) => {
+          bridge.beginQueryCalls.push(target);
+        },
+        webglEndQuery: (_nodeId: number, target: number) => {
+          bridge.endQueryCalls.push(target);
+        },
+        webglGetQueryResult: () => bridge.queryResult,
         webglGetParameter: (_nodeId: number, pname: number) => bridge.bindings.get(pname) ?? 0,
         get webglGetFramebufferAttachmentParameter() {
           if (bridge.getFramebufferAttachmentParameter) {
@@ -363,7 +398,9 @@ import {
   WebGLContextEvent,
   WebGLObject,
   WebGLProgram,
+  WebGLQuery,
   WebGLRenderingContext,
+  WebGLTransformFeedback,
 } from "../src/webgl.js";
 
 // A non-ArrayBuffer.isView object that forwards to a real byte store, like a Boa typed array
@@ -622,6 +659,13 @@ beforeEach(() => {
   bridge.deleteCalls.length = 0;
   bridge.getUniformLocation = undefined;
   bridge.uniformLocationCalls.length = 0;
+  bridge.deleteResult = undefined;
+  bridge.transformFeedbackVaryings.length = 0;
+  bridge.transformFeedbackVaryingInfo = undefined;
+  bridge.indexedParameter = undefined;
+  bridge.beginQueryCalls.length = 0;
+  bridge.endQueryCalls.length = 0;
+  bridge.queryResult = 0;
   boaStores.length = 0;
   boaTraps = 0;
   copyCalls = 0;
@@ -4046,5 +4090,158 @@ it("handles zero-sized canvases, clamps drawing buffers, and rejects negative of
     vi.clearAllTimers();
     vi.useRealTimers();
     getInternalState().pendingCanvasPushes.clear();
+  }
+});
+
+it("binds, encodes and deletes WebGL 2 transform feedback objects", () => {
+  const gl = context();
+  const target = constant(gl, "TRANSFORM_FEEDBACK");
+  const binding = constant(gl, "TRANSFORM_FEEDBACK_BINDING");
+  const tf = gl.createTransformFeedback();
+  if (!tf) throw new Error("createTransformFeedback failed");
+  const name = bridge.createIds.at(-1) ?? 0;
+  expect(name).toBeGreaterThan(0);
+  expect(gl.isTransformFeedback(tf)).toBe(false);
+  expect(() => gl.bindTransformFeedback(target, {} as WebGLTransformFeedback)).toThrow(TypeError);
+
+  bridge.bindings.set(binding, name);
+  bridge.execs.length = 0;
+  gl.bindTransformFeedback(target, tf);
+  expect(gl.isTransformFeedback(tf)).toBe(true);
+  expect(gl.getParameter(binding)).toBe(tf);
+  gl.flush();
+  expect(bridge.execs).toHaveLength(1);
+  const bytes = bridge.execs[0];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  expect(bytes[0]).toBe(WEBGL_CMD_OP.BIND_TRANSFORM_FEEDBACK);
+  expect(view.getUint32(1, true)).toBe(target);
+  expect(view.getUint32(5, true)).toBe(name);
+
+  // A refused Rust delete keeps the wrapper live.
+  bridge.deleteResult = false;
+  gl.deleteTransformFeedback(tf);
+  expect(gl.isTransformFeedback(tf)).toBe(true);
+  expect(bridge.deleteCalls.at(-1)).toEqual([1, 9, name]);
+
+  bridge.deleteResult = undefined;
+  gl.deleteTransformFeedback(tf);
+  expect(gl.isTransformFeedback(tf)).toBe(false);
+  expect(gl.getParameter(binding)).toBeNull();
+});
+
+it("encodes transform feedback begin, pause, resume and end commands", () => {
+  const gl = context();
+  bridge.execs.length = 0;
+  gl.beginTransformFeedback(constant(gl, "POINTS"));
+  gl.pauseTransformFeedback();
+  gl.resumeTransformFeedback();
+  gl.endTransformFeedback();
+  gl.flush();
+  const bytes = bridge.execs.flatMap((chunk) => [...chunk]);
+  expect(bytes).toEqual([
+    WEBGL_CMD_OP.BEGIN_TRANSFORM_FEEDBACK,
+    0,
+    0,
+    0,
+    0,
+    WEBGL_CMD_OP.PAUSE_TRANSFORM_FEEDBACK,
+    WEBGL_CMD_OP.RESUME_TRANSFORM_FEEDBACK,
+    WEBGL_CMD_OP.END_TRANSFORM_FEEDBACK,
+  ]);
+});
+
+it("forwards transform feedback varyings and reflects feedback outputs", () => {
+  const gl = context();
+  const program = gl.createProgram();
+  if (!program) throw new Error("createProgram failed");
+  const programName = bridge.createIds.at(-1) ?? 0;
+  const interleaved = constant(gl, "INTERLEAVED_ATTRIBS");
+  gl.transformFeedbackVaryings(program, ["out_add", "out_mul"], interleaved);
+  expect(bridge.transformFeedbackVaryings).toEqual([
+    { program: programName, varyings: ["out_add", "out_mul"], mode: interleaved },
+  ]);
+  expect(() => gl.transformFeedbackVaryings(null as unknown as WebGLProgram, [], interleaved)).toThrow(
+    TypeError,
+  );
+
+  const floatVec4 = constant(gl, "FLOAT_VEC4");
+  bridge.transformFeedbackVaryingInfo = (_program, index) =>
+    index === 0 ? { name: "out_add", size: 1, type: floatVec4 } : null;
+  const info = gl.getTransformFeedbackVarying(program, 0);
+  expect(info?.name).toBe("out_add");
+  expect(info?.size).toBe(1);
+  expect(info?.type).toBe(floatVec4);
+  expect(gl.getTransformFeedbackVarying(program, 1)).toBeNull();
+  expect(() => gl.getTransformFeedbackVarying(null as unknown as WebGLProgram, 0)).toThrow(TypeError);
+});
+
+it("resolves indexed buffer parameters to WebGL wrappers and numbers", () => {
+  const gl = context();
+  const bindingTarget = constant(gl, "TRANSFORM_FEEDBACK_BUFFER_BINDING");
+  const startTarget = constant(gl, "TRANSFORM_FEEDBACK_BUFFER_START");
+  const sizeTarget = constant(gl, "TRANSFORM_FEEDBACK_BUFFER_SIZE");
+  const buffer = gl.createBuffer();
+  if (!buffer) throw new Error("createBuffer failed");
+  const bufferName = bridge.createIds.at(-1) ?? 0;
+
+  bridge.indexedParameter = (target, index) => {
+    if (target === bindingTarget) return index === 0 ? bufferName : 0;
+    if (target === startTarget) return 16;
+    if (target === sizeTarget) return 64;
+    return null;
+  };
+  expect(gl.getIndexedParameter(bindingTarget, 0)).toBe(buffer);
+  expect(gl.getIndexedParameter(bindingTarget, 1)).toBeNull();
+  expect(gl.getIndexedParameter(startTarget, 0)).toBe(16);
+  expect(gl.getIndexedParameter(sizeTarget, 0)).toBe(64);
+});
+
+it("defers query result availability until a later task", () => {
+  vi.useFakeTimers();
+  try {
+    const gl = context();
+    const tfTarget = constant(gl, "TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN");
+    const anyTarget = constant(gl, "ANY_SAMPLES_PASSED");
+    const current = constant(gl, "CURRENT_QUERY");
+    const available = constant(gl, "QUERY_RESULT_AVAILABLE");
+    const result = constant(gl, "QUERY_RESULT");
+    const invalidOperation = constant(gl, "INVALID_OPERATION");
+
+    const query = gl.createQuery();
+    if (!query) throw new Error("createQuery failed");
+    gl.beginQuery(tfTarget, query);
+    expect(bridge.beginQueryCalls).toEqual([tfTarget]);
+    expect(gl.getQuery(tfTarget, current)).toBe(query);
+    expect(gl.getQueryParameter(query, available)).toBeNull();
+    expect(gl.getError()).toBe(invalidOperation);
+
+    bridge.queryResult = 3;
+    gl.endQuery(tfTarget);
+    expect(bridge.endQueryCalls).toEqual([tfTarget]);
+    expect(gl.getQuery(tfTarget, current)).toBeNull();
+    expect(gl.getQueryParameter(query, available)).toBe(false);
+    expect(gl.getQueryParameter(query, result)).toBeNull();
+    expect(gl.getError()).toBe(invalidOperation);
+    vi.advanceTimersByTime(1);
+    expect(gl.getQueryParameter(query, available)).toBe(true);
+    expect(gl.getQueryParameter(query, result)).toBe(3);
+
+    const samples = gl.createQuery();
+    if (!samples) throw new Error("createQuery failed");
+    gl.beginQuery(anyTarget, samples);
+    bridge.queryResult = 1;
+    gl.endQuery(anyTarget);
+    expect(gl.getQueryParameter(samples, available)).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(gl.getQueryParameter(samples, available)).toBe(true);
+    expect(gl.getQueryParameter(samples, result)).toBe(true);
+
+    gl.deleteQuery(query);
+    expect(gl.isQuery(query)).toBe(false);
+    expect(() => gl.beginQuery(tfTarget, null as unknown as WebGLQuery)).toThrow(TypeError);
+    expect(() => gl.getQueryParameter(null as unknown as WebGLQuery, available)).toThrow(TypeError);
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
   }
 });

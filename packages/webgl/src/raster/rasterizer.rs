@@ -661,6 +661,7 @@ impl Rasterizer {
         indexed: Option<IndexedTriangles<'_>>,
     ) {
         self.last_draw_oom = false;
+        target.samples_passed = false;
         #[cfg(test)]
         {
             self.store_rows_written = 0;

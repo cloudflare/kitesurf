@@ -355,6 +355,9 @@ pub(super) fn flush_rgba8_target_quads<const KIND: u8>(r: &mut Raster<'_>, mask:
     let width = r.target.width as usize;
     let height = r.target.height as usize;
     let batch = &*r.batch;
+    if mask != 0 {
+        r.target.samples_passed = true;
+    }
     let RenderTarget { colors, .. } = &mut *r.target;
     let Some(Some(ColorPlane::Rgba8(plane))) = colors.get_mut(0) else {
         return false;

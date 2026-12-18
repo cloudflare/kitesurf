@@ -640,10 +640,19 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if !self.prepare_tf_draw(primitive, count as usize, 1, false) {
+            return;
+        }
         if count == 0 {
             return;
         }
         if !self.draw_within_budget(count as usize) {
+            return;
+        }
+        if self.tf_capture_active() && !self.draw_whole_within_budget(count as usize) {
+            return;
+        }
+        if self.raster_discard_enabled() && !self.tf_capture_active() {
             return;
         }
         self.draw_sequential(primitive, first, count as usize, 1);
@@ -662,6 +671,9 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if !self.prepare_tf_draw(primitive, count as usize, 1, true) {
+            return;
+        }
         if self.element_draw_target(ty, offset).is_none() {
             return;
         }
@@ -672,6 +684,9 @@ impl GlContext {
             return;
         }
         if !self.draw_within_budget(count as usize) {
+            return;
+        }
+        if self.raster_discard_enabled() {
             return;
         }
         self.draw_scratch_indices(primitive, 0, 1, false);
@@ -696,6 +711,9 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if !self.prepare_tf_draw(primitive, count as usize, instance_count as u32, false) {
+            return;
+        }
         if count == 0 || instance_count == 0 {
             return;
         }
@@ -704,6 +722,12 @@ impl GlContext {
         }
         let vertices = (count as usize).saturating_mul(instance_count as usize);
         if !self.draw_within_budget(vertices) {
+            return;
+        }
+        if self.tf_capture_active() && !self.draw_whole_within_budget(vertices) {
+            return;
+        }
+        if self.raster_discard_enabled() && !self.tf_capture_active() {
             return;
         }
         self.draw_sequential(primitive, first, count as usize, instance_count as u32);
@@ -729,6 +753,9 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if !self.prepare_tf_draw(primitive, count as usize, instance_count as u32, true) {
+            return;
+        }
         if self.element_draw_target(ty, offset).is_none() {
             return;
         }
@@ -743,6 +770,9 @@ impl GlContext {
         }
         let vertices = (count as usize).saturating_mul(instance_count as usize);
         if !self.draw_within_budget(vertices) {
+            return;
+        }
+        if self.raster_discard_enabled() {
             return;
         }
         self.draw_scratch_indices(primitive, 0, instance_count as u32, false);
@@ -769,6 +799,9 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if !self.prepare_tf_draw(primitive, count as usize, 1, true) {
+            return;
+        }
         if count == 0 {
             return;
         }
@@ -776,6 +809,9 @@ impl GlContext {
             return;
         }
         if !self.read_indices(ty, offset, count as usize) {
+            return;
+        }
+        if self.raster_discard_enabled() {
             return;
         }
         self.draw_scratch_indices(primitive, 0, 1, false);
@@ -799,6 +835,11 @@ impl GlContext {
         count: usize,
         instance_count: u32,
     ) {
+        if self.tf_capture_active() {
+            self.fill_index_scratch(first as u32, count);
+            self.draw_scratch_indices(primitive, 0, instance_count, true);
+            return;
+        }
         let chunk = self.draw_chunk_verts();
         if count <= chunk {
             self.fill_index_scratch(first as u32, count);
@@ -863,6 +904,17 @@ impl GlContext {
         sequential: bool,
         dedup_key: Option<IndexSlice>,
     ) {
+        if self.tf_capture_active() {
+            self.draw_indices(
+                primitive,
+                indices,
+                base_instance,
+                instance_count,
+                sequential,
+                None,
+            );
+            return;
+        }
         let chunk = self.draw_chunk_verts();
         if indices.len() > chunk {
             for instance in 0..instance_count {
@@ -2069,6 +2121,11 @@ impl GlContext {
                 program.uniform_gen,
             )
         };
+        let tf_capture = self.tf_capture_active();
+        let discard = self.raster_discard_enabled();
+        if discard && !tf_capture {
+            return;
+        }
         let batched = instance_count > 1
             && matches!(
                 primitive,
@@ -2092,14 +2149,14 @@ impl GlContext {
             end: key.start + indices.len(),
             ..key
         });
-        let dedup = if sequential {
+        let dedup = if sequential || tf_capture {
             None
         } else {
             self.build_dedup(indices, dedup_key)
         };
         let indices_gen = if sequential {
             Some(0)
-        } else if matches!(dedup, Some(Dedup::Dense)) && self.dedup_cache_valid {
+        } else if !tf_capture && matches!(dedup, Some(Dedup::Dense)) && self.dedup_cache_valid {
             Some(u64::from(self.dedup_gen))
         } else {
             None
@@ -2146,7 +2203,7 @@ impl GlContext {
         // A static draw's vertex output is reused verbatim when nothing it reads changed.
         // A uniform change makes every cached entry for this program unreachable, so skip
         // hashing and copying the stream while the draw's uniforms animate.
-        let want_cache_key = cache_stable && instance_count == 1;
+        let want_cache_key = cache_stable && instance_count == 1 && !tf_capture;
         let cache_key = CLIP_CACHE_KEY[usize::from(want_cache_key)](
             self,
             pid,
@@ -2384,7 +2441,7 @@ impl GlContext {
             Self::splat_generic_attribs(per_instance, inputs);
         }
         // Cache entries store the raw pre-cull stream, so only uncached draws fuse culling.
-        let fuse_cull = primitive == PrimitiveMode::Triangles && cache_key.is_none();
+        let fuse_cull = primitive == PrimitiveMode::Triangles && cache_key.is_none() && !tf_capture;
         let (draw_program, draw_kernel) =
             match fs_variant.and_then(|i| program.fs_spec_cache.get(i)) {
                 Some(variant) => (&*variant.program, variant.fast_kernel.as_deref()),
@@ -2393,6 +2450,8 @@ impl GlContext {
         let mut draw_oom = false;
         let is_default = draw_fbo == 0;
         let state = &self.draw_state;
+        let mut tf_staged_clip: Vec<f32> = Vec::new();
+        let mut tf_staged_groups: Vec<(usize, usize, usize, usize)> = Vec::new();
         if cache_hit {
             // A clip-cache hit replays one static instance from the stored stream.
             let target: &mut RenderTarget = if is_default {
@@ -2434,6 +2493,10 @@ impl GlContext {
             );
             if self.rasterizer.last_draw_oom() {
                 draw_oom = true;
+            }
+            let passed_samples = target.samples_passed;
+            if passed_samples && self.occlusion_query_active {
+                self.samples_passed_counter = 1;
             }
             if is_default {
                 self.dirty = true;
@@ -2559,6 +2622,20 @@ impl GlContext {
                         );
                     }
                 }
+                if tf_capture {
+                    let start = tf_staged_clip.len();
+                    tf_staged_clip.extend_from_slice(self.clip_verts.flat());
+                    tf_staged_groups.push((
+                        start,
+                        indices.len(),
+                        group as usize,
+                        self.clip_verts.stride(),
+                    ));
+                }
+                if discard {
+                    done += group;
+                    continue;
+                }
                 if primitive == PrimitiveMode::Triangles && !fuse_cull && !indexed_triangles {
                     // Rejecting here skips the clip, varying and bin work a culled triangle would
                     // only pay for before the rasterizer dropped it anyway.
@@ -2608,10 +2685,46 @@ impl GlContext {
                 if self.rasterizer.last_draw_oom() {
                     draw_oom = true;
                 }
+                let passed_samples = target.samples_passed;
+                if passed_samples && self.occlusion_query_active {
+                    self.samples_passed_counter = 1;
+                }
                 if is_default {
                     self.dirty = true;
                 }
                 done += group;
+            }
+        }
+        if tf_capture {
+            let bound = self.bound_transform_feedback;
+            let layout = self
+                .transform_feedbacks
+                .get(&bound)
+                .and_then(|tf| self.programs.get(&tf.program))
+                .and_then(|program| program.tf_layout.clone());
+            if let Some(layout) = layout {
+                for (start, vertex_count, instance_count, stride) in tf_staged_groups {
+                    let stream = tf_staged_clip.get(start..).unwrap_or(&[]);
+                    let Some(tf) = self.transform_feedbacks.get_mut(&bound) else {
+                        break;
+                    };
+                    let written = capture_primitives(
+                        &super::transform_feedback::TfStream {
+                            draw_mode: primitive,
+                            vertex_count,
+                            instance_count,
+                            clip_verts: stream,
+                            clip_stride: stride,
+                        },
+                        &layout,
+                        tf,
+                        &mut self.buffers,
+                    );
+                    if written > 0 {
+                        self.tf_primitives_written_counter =
+                            self.tf_primitives_written_counter.saturating_add(written);
+                    }
+                }
             }
         }
         if draw_oom {
@@ -2622,10 +2735,12 @@ impl GlContext {
             self.last_vs_draw = (pid, program.uniform_gen);
         }
         self.trim_draw_scratch(draw_oom);
-        if early_color_dirty {
-            self.mark_fbo_draw_depth_stencil_dirty(draw_fbo);
-        } else {
-            self.mark_fbo_draw_dirty(draw_fbo);
+        if !discard {
+            if early_color_dirty {
+                self.mark_fbo_draw_depth_stencil_dirty(draw_fbo);
+            } else {
+                self.mark_fbo_draw_dirty(draw_fbo);
+            }
         }
     }
 

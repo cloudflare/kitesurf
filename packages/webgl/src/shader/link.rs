@@ -223,6 +223,7 @@ pub fn link_raw_capturing(
             &mut program.varyings,
             &mut program.total_varying_slots,
             &mut program.flat_varying_mask,
+            transform_feedback_varyings,
             &mut error,
         );
     }
@@ -357,12 +358,14 @@ fn link_attributes(
 
 /// Matches fragment inputs to vertex outputs and compacts both into `0..total`.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn link_varyings(
     vs: &mut RawShader,
     fs: &mut RawShader,
     out: &mut Vec<LinkedVarying>,
     total: &mut u16,
     flat_mask_out: &mut u64,
+    captured: &[String],
     err: &mut String,
 ) -> bool {
     out.clear();
@@ -385,10 +388,37 @@ fn link_varyings(
             .enumerate()
             .position(|(i, f)| linked_fs[i].is_none() && same_varying_key(v, f))
         else {
-            // Unmatched vertex outputs are legal in GLSL ES and dropped so DCE removes them.
-            for k in 0..count {
-                vs_remap.insert(vert_out::VARYING_BASE + v.slot_start + k, None);
+            if !varying_captured(captured, &v.name) {
+                // Unmatched vertex outputs are legal in GLSL ES and dropped so DCE removes them.
+                for k in 0..count {
+                    vs_remap.insert(vert_out::VARYING_BASE + v.slot_start + k, None);
+                }
+                continue;
             }
+            // A transform feedback output survives even when no fragment input names it.
+            if next_slot + count > MAX_VARYING_SLOTS as u16 {
+                return fail_varying_slots(err);
+            }
+            if v.flat {
+                flat_mask |= slot_range_mask(next_slot, count);
+            }
+            for k in 0..count {
+                vs_remap.insert(
+                    vert_out::VARYING_BASE + v.slot_start + k,
+                    Some(vert_out::VARYING_BASE + next_slot + k),
+                );
+            }
+            out.push(LinkedVarying {
+                name: v.name.clone(),
+                ty: v.ty,
+                array_len: v.array_len,
+                flat: v.flat,
+                vs_slot: next_slot,
+                fs_slot: next_slot,
+                scalar_count: count,
+            });
+            linked_vs[vi] = Some((next_slot, v.flat));
+            next_slot += count;
             continue;
         };
         let f = &fs.reflection.varyings[index];
@@ -546,7 +576,7 @@ fn prune_unread_varyings(
 ) {
     let live = loaded_varying_slots(fs, &opt::live_registers(&fs.ops, fs.num_regs as usize));
     let reads = |v: &LinkedVarying| live & slot_range_mask(v.fs_slot, v.scalar_count) != 0;
-    let captured_by_tf = |v: &LinkedVarying| captured.iter().any(|name| name == &v.name);
+    let captured_by_tf = |v: &LinkedVarying| varying_captured(captured, &v.name);
     if varyings.iter().all(|v| reads(v) || captured_by_tf(v)) {
         return;
     }
@@ -633,6 +663,14 @@ fn prune_unread_varyings(
     *varyings = kept;
     *total_varying_slots = next;
     *flat_varying_mask = flat;
+}
+
+/// True when a transform feedback varying name captures `varying`, array element or whole array.
+fn varying_captured(captured: &[String], varying: &str) -> bool {
+    let base = varying.split('[').next().unwrap_or(varying);
+    captured
+        .iter()
+        .any(|name| name.split('[').next().unwrap_or(name) == base)
 }
 
 /// Which fragment input pairs with a vertex output: matching locations when both have one,

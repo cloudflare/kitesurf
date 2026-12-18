@@ -66,6 +66,8 @@ pub struct RenderTarget {
     hiz_blocks: Vec<HzBlock>,
     /// Bit `i` set when `hiz_blocks[i]` bounds every depth pixel of tile `i`.
     hiz_valid: Vec<u64>,
+    /// True when the last rasterized draw passed and committed at least one sample.
+    pub(crate) samples_passed: bool,
 }
 
 impl RenderTarget {
@@ -81,6 +83,7 @@ impl RenderTarget {
             frame_dirty: Vec::new(),
             hiz_blocks: Vec::new(),
             hiz_valid: Vec::new(),
+            samples_passed: false,
         }
     }
 
@@ -142,6 +145,7 @@ impl RenderTarget {
             frame_dirty,
             hiz_blocks,
             hiz_valid,
+            samples_passed: false,
         })
     }
 
@@ -192,6 +196,7 @@ impl RenderTarget {
             frame_dirty,
             hiz_blocks,
             hiz_valid,
+            samples_passed: false,
         })
     }
 

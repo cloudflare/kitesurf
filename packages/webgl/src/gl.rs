@@ -19,6 +19,7 @@ mod source_pack;
 mod state;
 mod tex_rgba8;
 mod textures;
+mod transform_feedback;
 mod types;
 mod vertex;
 

@@ -1040,24 +1040,51 @@ impl DomHandle {
             6 => ctx.create_renderbuffer(),
             7 => ctx.create_vertex_array(),
             8 => ctx.create_sampler(),
+            9 => ctx.create_transform_feedback(),
             _ => 0,
         })
         .unwrap_or(0)
     }
 
     #[wasm_bindgen(js_name = "webglDeleteObject")]
-    pub fn webgl_delete_object(&self, node_id: u32, kind: u32, id: u32) {
+    pub fn webgl_delete_object(&self, node_id: u32, kind: u32, id: u32) -> bool {
         with_context(self, node_id, |ctx| match kind {
-            1 => ctx.delete_buffer(id),
-            2 => ctx.delete_shader(id),
-            3 => ctx.delete_program(id),
-            4 => ctx.delete_texture(id),
-            5 => ctx.delete_framebuffer(id),
-            6 => ctx.delete_renderbuffer(id),
-            7 => ctx.delete_vertex_array(id),
-            8 => ctx.delete_sampler(id),
-            _ => {}
-        });
+            1 => {
+                ctx.delete_buffer(id);
+                true
+            }
+            2 => {
+                ctx.delete_shader(id);
+                true
+            }
+            3 => {
+                ctx.delete_program(id);
+                true
+            }
+            4 => {
+                ctx.delete_texture(id);
+                true
+            }
+            5 => {
+                ctx.delete_framebuffer(id);
+                true
+            }
+            6 => {
+                ctx.delete_renderbuffer(id);
+                true
+            }
+            7 => {
+                ctx.delete_vertex_array(id);
+                true
+            }
+            8 => {
+                ctx.delete_sampler(id);
+                true
+            }
+            9 => ctx.delete_transform_feedback(id),
+            _ => true,
+        })
+        .unwrap_or(false)
     }
 
     #[wasm_bindgen(js_name = "webglShaderSource")]
@@ -1280,6 +1307,68 @@ impl DomHandle {
         with_context(self, node_id, |ctx| {
             ctx.draw_range_elements(mode, start, end, count, ty, offset as usize);
         });
+    }
+
+    #[wasm_bindgen(js_name = "webglTransformFeedbackVaryings")]
+    pub fn webgl_transform_feedback_varyings(
+        &self,
+        node_id: u32,
+        program: u32,
+        varyings: js_sys::Array,
+        buffer_mode: u32,
+    ) {
+        let names: Vec<String> = varyings
+            .iter()
+            .filter_map(|value| value.as_string())
+            .collect();
+        with_context(self, node_id, |ctx| {
+            ctx.transform_feedback_varyings(program, names, buffer_mode);
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglGetTransformFeedbackVarying")]
+    pub fn webgl_get_transform_feedback_varying(
+        &self,
+        node_id: u32,
+        program: u32,
+        index: u32,
+    ) -> JsValue {
+        let info = with_context(self, node_id, |ctx| {
+            ctx.get_transform_feedback_varying(program, index)
+        });
+        match info {
+            Some(Some((name, ty, size))) => to_js(&ActiveInfo {
+                name: &name,
+                size: size as u32,
+                ty,
+            }),
+            _ => JsValue::NULL,
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglGetIndexedParameter")]
+    pub fn webgl_get_indexed_parameter(&self, node_id: u32, target: u32, index: u32) -> JsValue {
+        match with_context(self, node_id, |ctx| {
+            ctx.get_indexed_parameter(target, index)
+        }) {
+            Some(value) => parameter_to_js(value),
+            None => JsValue::NULL,
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglBeginQuery")]
+    pub fn webgl_begin_query(&self, node_id: u32, target: u32) {
+        with_context(self, node_id, |ctx| ctx.begin_query(target));
+    }
+
+    #[wasm_bindgen(js_name = "webglEndQuery")]
+    pub fn webgl_end_query(&self, node_id: u32, target: u32) {
+        with_context(self, node_id, |ctx| ctx.end_query(target));
+    }
+
+    #[wasm_bindgen(js_name = "webglGetQueryResult")]
+    pub fn webgl_get_query_result(&self, node_id: u32, target: u32) -> i32 {
+        with_context(self, node_id, |ctx| ctx.query_result(target)).unwrap_or(0)
     }
 
     #[wasm_bindgen(js_name = "webglGetError")]

@@ -93,6 +93,11 @@ export const WEBGL_CMD_OP = {
   FRAMEBUFFER_TEXTURE_LAYER: 82,
   RENDERBUFFER_STORAGE_MULTISAMPLE: 83,
   INVALIDATE_FRAMEBUFFER: 84,
+  BIND_TRANSFORM_FEEDBACK: 85,
+  BEGIN_TRANSFORM_FEEDBACK: 86,
+  END_TRANSFORM_FEEDBACK: 87,
+  PAUSE_TRANSFORM_FEEDBACK: 88,
+  RESUME_TRANSFORM_FEEDBACK: 89,
 } as const;
 
 /** Flush threshold: a batch never grows past this, so one frame's commands stay bounded. */
@@ -1316,5 +1321,28 @@ export class WebGlCmdBuf {
     this.#op(WEBGL_CMD_OP.INVALIDATE_FRAMEBUFFER, true);
     this.#u32(target);
     this.#uintList(uints);
+  }
+
+  bindTransformFeedback(target: number, id: number): void {
+    this.#op(WEBGL_CMD_OP.BIND_TRANSFORM_FEEDBACK);
+    this.#u32(target);
+    this.#u32(id);
+  }
+
+  beginTransformFeedback(primitiveMode: number): void {
+    this.#op(WEBGL_CMD_OP.BEGIN_TRANSFORM_FEEDBACK);
+    this.#u32(primitiveMode);
+  }
+
+  endTransformFeedback(): void {
+    this.#op(WEBGL_CMD_OP.END_TRANSFORM_FEEDBACK);
+  }
+
+  pauseTransformFeedback(): void {
+    this.#op(WEBGL_CMD_OP.PAUSE_TRANSFORM_FEEDBACK);
+  }
+
+  resumeTransformFeedback(): void {
+    this.#op(WEBGL_CMD_OP.RESUME_TRANSFORM_FEEDBACK);
   }
 }
