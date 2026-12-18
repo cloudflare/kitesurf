@@ -204,7 +204,8 @@ function parseCanvasDimension(raw: string | null, def: number): number {
   return n;
 }
 
-// Canvas width/height reflect as unsigned long and reset any live WebGL drawing buffer.
+// Canvas width/height reflect as unsigned long and reset any live WebGL drawing buffer when
+// the assigned dimension changes; assigning the current value is a no-op.
 function defineCanvasDimension(
   proto: HTMLCanvasElement,
   propName: "width" | "height",
@@ -240,6 +241,7 @@ function defineCanvasDimension(
     set(this: HTMLCanvasElement, value: number) {
       const u = value >>> 0;
       const n = u > 2147483647 ? def : u;
+      const previous = parseCanvasDimension(elementAttributes.get.call(this, attrName), def);
       this._ksDimFlat = null;
       this._ksInDimSet = true;
       try {
@@ -248,6 +250,7 @@ function defineCanvasDimension(
         this._ksInDimSet = false;
       }
       this._ksDimFlat = null;
+      if (n === previous) return;
       try {
         this.__ksWebglCtx?.__ksCanvasResized();
       } catch {}

@@ -41,7 +41,7 @@ export interface WebGlDomBridge {
   ): boolean;
   webglResize(nodeId: number, width: number, height: number): void;
   webglExec(nodeId: number, cmds: Uint8Array): number;
-  webglPresent(nodeId: number): number;
+  webglPresent(nodeId: number, force: boolean): number;
   webglEndFrame(nodeId: number): void;
   webglRelease(nodeId: number): void;
   webglCreateObject(nodeId: number, kind: number, extra: number): number;
@@ -1260,7 +1260,12 @@ function isBoaArgument(value: unknown): boolean {
   );
 }
 
-// A compressed upload takes an ArrayBufferView; WebGL 2's PBO overload passes imageSize and offset.
+// A compressed upload takes an ArrayBufferView; WebGL 2's PBO overload passes imageSize and
+// a GLintptr offset, which converts null and undefined to zero like other WebIDL integers.
+function isPboOffset(value: unknown): boolean {
+  return value === null || value === undefined || typeof value === "number";
+}
+
 function validateCompressedData(
   webgl2: boolean,
   args: unknown[],
@@ -1273,7 +1278,7 @@ function validateCompressedData(
     webgl2 &&
     args.length === dataIndex + 2 &&
     typeof data === "number" &&
-    typeof args[dataIndex + 1] === "number";
+    isPboOffset(args[dataIndex + 1]);
   if (pbo) return;
   throw new TypeError(`Failed to execute '${name}': data is not of type 'ArrayBufferView'.`);
 }
@@ -1627,8 +1632,31 @@ function imageDataOf(value: unknown): ImageDataLike | null {
   return { width, height, data };
 }
 
+// Only HTML image sources are valid TexImageSource nodes; other elements such as <b> or <div>
+// carry an _id too, so the WebIDL argument check has to look at the element tag.
+function isDomTexImageSource(value: unknown): boolean {
+  const target = unwrapDomSource(value);
+  if (typeof target !== "object" || target === null) return false;
+  let id: unknown;
+  try {
+    id = Reflect.get(target, "_id");
+  } catch {
+    return false;
+  }
+  if (typeof id !== "number" || id < 0) return false;
+  let local: unknown;
+  try {
+    local = Reflect.get(target, "localName");
+  } catch {
+    return false;
+  }
+  if (typeof local !== "string") return true;
+  const tag = local.toLowerCase();
+  return tag === "canvas" || tag === "img" || tag === "video";
+}
+
 function isTexImageSource(value: unknown): boolean {
-  return nodeIdOf(value) >= 0 || isImageBitmap(value) || imageDataOf(value) !== null;
+  return isDomTexImageSource(value) || isImageBitmap(value) || imageDataOf(value) !== null;
 }
 
 const IMAGE_BITMAP_TAG = "[object ImageBitmap]";
@@ -1828,6 +1856,7 @@ interface WebGlShared {
   hasExt(name: string): boolean;
   boundBufferFor(target: number): WebGLBuffer | null;
   allowBufferBinding(buffer: WebGLBuffer | null, targetKind: "element" | "other"): boolean;
+  recordBufferBinding(target: number, id: number): void;
   ensureSize(): void;
   attribBuffer(): WebGLBuffer | null;
   vertexArray: WebGLVertexArrayObject | null;
@@ -2341,6 +2370,9 @@ class WebGlContextBase {
       hasExt: (name) => self.#hasExt(name),
       boundBufferFor: (target) => self.#boundBufferFor(target),
       allowBufferBinding: (buffer, targetKind) => self.#allowBufferBinding(buffer, targetKind),
+      recordBufferBinding: (target, id) => {
+        self.#boundBuffers.set(target >>> 0, id | 0);
+      },
       attribBuffer: () => self.#attribBuffer(),
       get vertexArray() {
         return self.#vertexArray;
@@ -2477,10 +2509,14 @@ class WebGlContextBase {
     if (this.#lost) return;
     let rc = 0;
     try {
-      rc = bridge().webglPresent(this.#id) | 0;
-      if (rc === -3) this.#loseContext();
-      else bridge().webglEndFrame(this.#id);
-      this.#drawn = false;
+      rc = bridge().webglPresent(this.#id, false) | 0;
+      if (rc === -3) {
+        this.#loseContext();
+      } else {
+        // Only a connected canvas is composited; a detached one keeps its drawing buffer.
+        if (this.#canvas.isConnected !== false) bridge().webglEndFrame(this.#id);
+        this.#drawn = false;
+      }
     } catch {}
     if (this.#lost) return;
     bumpPaintNeutral(this.#id);
@@ -3071,7 +3107,7 @@ class WebGlContextBase {
     const entries = this.#attachments.get(fbo);
     if (object === null) {
       if (!entries) return;
-      if (key === C2.DEPTH_STENCIL_ATTACHMENT) {
+      if (this.#webgl2 && key === C2.DEPTH_STENCIL_ATTACHMENT) {
         entries.delete(C1.DEPTH_ATTACHMENT);
         entries.delete(C1.STENCIL_ATTACHMENT);
       } else {
@@ -3089,7 +3125,7 @@ class WebGlContextBase {
       map = new Map();
       this.#attachments.set(fbo, map);
     }
-    if (key === C2.DEPTH_STENCIL_ATTACHMENT) {
+    if (this.#webgl2 && key === C2.DEPTH_STENCIL_ATTACHMENT) {
       map.set(C1.DEPTH_ATTACHMENT, record);
       map.set(C1.STENCIL_ATTACHMENT, record);
     } else {
@@ -3104,7 +3140,7 @@ class WebGlContextBase {
     const entries = this.#attachments.get(fbo);
     if (!entries) return null;
     const key = toInt(attachment) >>> 0;
-    if (key === C2.DEPTH_STENCIL_ATTACHMENT) {
+    if (this.#webgl2 && key === C2.DEPTH_STENCIL_ATTACHMENT) {
       const depth = entries.get(C1.DEPTH_ATTACHMENT);
       const stencil = entries.get(C1.STENCIL_ATTACHMENT);
       if (depth && stencil && depth.kind === stencil.kind && depth.id === stencil.id) {
@@ -3115,16 +3151,30 @@ class WebGlContextBase {
     return entries.get(key) ?? null;
   }
 
-  // Deleting an object detaches it only from the framebuffer bound at delete time.
+  // Deleting an object detaches it only from the framebuffer bound at delete time, and the
+  // backend must see that detach even when another framebuffer keeps the object alive.
   #detachFromBoundFramebuffers(object: WebGLObject): void {
+    const seen = new Set<WebGLFramebuffer>();
     for (const fbo of [this.#framebuffer, this.#readFramebuffer]) {
-      if (!(fbo instanceof WebGLFramebuffer)) continue;
+      if (!(fbo instanceof WebGLFramebuffer) || seen.has(fbo)) continue;
+      seen.add(fbo);
       const entries = this.#attachments.get(fbo);
       if (!entries) continue;
-      for (const [key, record] of entries) {
-        if (record.object === object) entries.delete(key);
+      let target: number = C1.FRAMEBUFFER;
+      if (this.#webgl2 && fbo !== this.#readFramebuffer) target = C2.DRAW_FRAMEBUFFER;
+      else if (this.#webgl2 && fbo !== this.#framebuffer) target = C2.READ_FRAMEBUFFER;
+      let removed = false;
+      for (const [key, record] of [...entries]) {
+        if (record.object !== object) continue;
+        entries.delete(key);
+        if (record.kind === "renderbuffer") {
+          this.#b().framebufferRenderbuffer(target, key, C1.RENDERBUFFER, 0);
+        } else {
+          this.#b().framebufferTexture2D(target, key, C1.TEXTURE_2D, 0, 0);
+        }
+        removed = true;
       }
-      if (entries.size === 0) this.#attachments.delete(fbo);
+      if (removed && entries.size === 0) this.#attachments.delete(fbo);
     }
   }
 
@@ -4797,7 +4847,20 @@ class WebGlContextBase {
         }
         return handle;
       }
-      if (handle === 0) return deletedTracked !== null ? deletedTracked.object : null;
+      if (handle === 0) {
+        if (!this.#webgl2) {
+          const type = optionalBridgeInt(
+            bridge().webglGetFramebufferAttachmentParameter(
+              this.#id,
+              toInt(target),
+              toInt(attachment),
+              C1.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+            ),
+          );
+          if (type === C1.NONE) this.#setError(C1.INVALID_ENUM);
+        }
+        return deletedTracked !== null ? deletedTracked.object : null;
+      }
       const type = optionalBridgeInt(
         bridge().webglGetFramebufferAttachmentParameter(
           this.#id,
@@ -5482,6 +5545,10 @@ class WebGlContextBase {
     if (pixels === null || typeof pixels !== "object") return;
     const destinationOffset = toIndex(dstOffset);
     const view = ArrayBuffer.isView(pixels) ? pixels : null;
+    if (view !== null && !viewMatchesGlType(view, toInt(type), this.#webgl2)) {
+      this.#setError(C1.INVALID_OPERATION);
+      return;
+    }
     let target: Uint8Array;
     let raw: Uint8Array | null = null;
     let start = 0;
@@ -5639,7 +5706,7 @@ class WebGlContextBase {
   }
 
   texImage2D(...args: unknown[]): void {
-    if (args.length <= 6) {
+    if (args.length < 9) {
       if (args.length < 6) {
         throw new TypeError("Failed to execute 'texImage2D': 6 arguments required");
       }
@@ -5759,7 +5826,7 @@ class WebGlContextBase {
   }
 
   texSubImage2D(...args: unknown[]): void {
-    if (args.length <= 7) {
+    if (args.length < 9) {
       if (args.length < 7) {
         throw new TypeError("Failed to execute 'texSubImage2D': 7 arguments required");
       }
@@ -6591,7 +6658,7 @@ class WebGlContextBase {
     this.#b().drawBuffers(list);
   }
 
-  // The canvas width or height was assigned; WebGL resets the drawing buffer even when unchanged.
+  // The canvas width or height changed; WebGL resets the drawing buffer to transparent black.
   __ksCanvasResized(): void {
     if (this.#lost) {
       this.#cmd.reset();
@@ -6601,6 +6668,7 @@ class WebGlContextBase {
     this.#flush();
     this.#width = -1;
     this.#ensureSize();
+    this.#present();
   }
 
   // The frame boundary: flush queued commands and copy the drawing buffer to the canvas surface.
@@ -6608,22 +6676,19 @@ class WebGlContextBase {
     this.#present();
   }
 
-  // Flushes queued commands and publishes the drawing buffer to the canvas image for 2D reads.
-  // The frame stays open, so a preserve-false buffer is not cleared mid-frame.
+  // Flushes queued commands and publishes the live drawing buffer to the canvas image for
+  // 2D reads. The frame stays open so a preserve-false buffer clears only on its scheduled
+  // present, not in the middle of a page frame.
   __ksFlushForRead(): void {
     this.#flushSized();
-    if (this.#lost || !this.#drawn) return;
+    if (this.#lost) return;
     let rc = 0;
     try {
-      rc = bridge().webglPresent(this.#id) | 0;
+      rc = bridge().webglPresent(this.#id, true) | 0;
     } catch {
       return;
     }
-    if (rc === -3) {
-      this.#loseContext();
-      return;
-    }
-    if (rc !== -2) this.#drawn = false;
+    if (rc === -3) this.#loseContext();
   }
 
   __ksConnectedPush(): void {
@@ -6701,6 +6766,9 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       return;
     }
     this.__ksBase.uniformBuffers.set(t, value);
+    if (t === C2.UNIFORM_BUFFER || t === C2.TRANSFORM_FEEDBACK_BUFFER) {
+      this.__ksBase.recordBufferBinding(t, nameOf(value));
+    }
     if (
       value !== null &&
       this.__ksBase.live.has(value) &&
@@ -6731,6 +6799,9 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       return;
     }
     this.__ksBase.uniformBuffers.set(t, value);
+    if (t === C2.UNIFORM_BUFFER || t === C2.TRANSFORM_FEEDBACK_BUFFER) {
+      this.__ksBase.recordBufferBinding(t, nameOf(value));
+    }
     if (
       value !== null &&
       this.__ksBase.live.has(value) &&

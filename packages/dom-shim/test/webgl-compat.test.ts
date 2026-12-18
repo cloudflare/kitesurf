@@ -1750,7 +1750,8 @@ it("flushes finish() and the read hook without ending the frame", () => {
   bridge.execs.length = 0;
   ctx.__ksFlushForRead();
   expect(bridge.execs).toHaveLength(1);
-  expect(bridge.presents).toBe(1);
+  // The read hook republishes the live drawing buffer without ending the frame.
+  expect(bridge.presents).toBe(2);
   expect(bridge.endFrames).toBe(1);
 });
 
@@ -1817,7 +1818,7 @@ it("preserves float getTexParameter values and returns boolean immutable format"
   ]);
 });
 
-it("resets WebGL when canvas.width or height is assigned its current value", () => {
+it("keeps the WebGL drawing buffer when canvas.width or height is assigned its current value", () => {
   const attrs = new Map<string, string>();
   const savedGet = elementAttributes.get;
   const savedSet = elementAttributes.set;
@@ -1841,16 +1842,12 @@ it("resets WebGL when canvas.width or height is assigned its current value", () 
     bridge.resizes.length = 0;
 
     canvas.width = canvas.width;
-    expect(bridge.resizes).toEqual([[11, 4, 4]]);
     canvas.height = canvas.height;
-    expect(bridge.resizes).toEqual([
-      [11, 4, 4],
-      [11, 4, 4],
-    ]);
+    expect(bridge.resizes).toEqual([]);
 
-    // Negative control: a changed dimension also resizes the drawing buffer.
+    // Negative control: a changed dimension resets the drawing buffer.
     canvas.width = 8;
-    expect(bridge.resizes.at(-1)).toEqual([11, 8, 4]);
+    expect(bridge.resizes).toEqual([[11, 8, 4]]);
   } finally {
     Reflect.set(elementAttributes, "get", savedGet);
     Reflect.set(elementAttributes, "set", savedSet);
@@ -5387,9 +5384,12 @@ it("dispatches readPixels to a PBO offset or a client destination", () => {
     target.set([1, 2, 3, 4], 0);
     return 4;
   };
-  gl2.readPixels(0, 0, 1, 1, 6408, 5121, words, 1);
+  gl2.readPixels(0, 0, 1, 1, 6408, 5125, words, 1);
   expect(words[0]).toBe(0);
   expect([...new Uint8Array(words.buffer, 4, 4)]).toEqual([1, 2, 3, 4]);
+
+  gl2.readPixels(0, 0, 1, 1, 6408, 5121, words, 1);
+  expect(gl2.getError()).toBe(invalidOperation);
 
   const tiny = new Uint8Array([7, 7, 7, 7]);
   bridge.readPixelsInto = (_nodeId, _x, _y, _w, _h, _f, _t, target) => {
@@ -6366,4 +6366,200 @@ it("reports RGB8 for an alpha:false drawing buffer and gates storage formats", (
   gl2.drawingBufferStorage(constant(gl2, "RGBA8"), 4097, 4);
   expect(gl2.getError()).toBe(invalidValue);
   expect(gl2.drawingBufferFormat).toBe(constant(gl2, "RGBA16F"));
+});
+
+it("keeps the bindBuffer cache in step with indexed buffer bindings", () => {
+  const gl = context();
+  const tfBuffer = constant(gl, "TRANSFORM_FEEDBACK_BUFFER");
+  const staticDraw = constant(gl, "STATIC_DRAW");
+  const buffer = gl.createBuffer();
+  if (!buffer) throw new Error("buffer creation failed");
+
+  gl.bindBuffer(tfBuffer, buffer);
+  gl.bufferData(tfBuffer, 48, staticDraw);
+  gl.flush();
+
+  gl.bindBufferBase(tfBuffer, 0, buffer);
+  gl.flush();
+  bridge.execs.length = 0;
+  // The generic binding already names the buffer, so binding it again emits nothing.
+  gl.bindBuffer(tfBuffer, buffer);
+  gl.flush();
+  expect(bridge.execs).toHaveLength(0);
+
+  // Negative control: unbinding through bindBufferBase must let a later bindBuffer emit.
+  gl.bindBufferBase(tfBuffer, 0, null);
+  gl.flush();
+  bridge.execs.length = 0;
+  gl.bindBuffer(tfBuffer, buffer);
+  gl.flush();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.BIND_BUFFER);
+
+  gl.bindBufferRange(tfBuffer, 0, buffer, 0, 16);
+  gl.flush();
+  bridge.execs.length = 0;
+  gl.bindBuffer(tfBuffer, buffer);
+  gl.flush();
+  expect(bridge.execs).toHaveLength(0);
+  gl.bindBufferRange(tfBuffer, 0, null, 0, 16);
+  gl.flush();
+  bridge.execs.length = 0;
+  gl.bindBuffer(tfBuffer, buffer);
+  gl.flush();
+  expect(bridge.execs).toHaveLength(1);
+});
+
+it("detaches a deleted bound attachment while a non-bound framebuffer keeps it alive", () => {
+  const gl = context();
+  const framebufferTarget = constant(gl, "FRAMEBUFFER");
+  const color0 = constant(gl, "COLOR_ATTACHMENT0");
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const renderbufferTarget = constant(gl, "RENDERBUFFER");
+  const framebufferA = gl.createFramebuffer();
+  const framebufferB = gl.createFramebuffer();
+  const texture = gl.createTexture();
+  if (!framebufferA || !framebufferB || !texture) throw new Error("object creation failed");
+  const textureName = WebGLObject.nameOf(texture);
+
+  gl.bindFramebuffer(framebufferTarget, framebufferA);
+  gl.framebufferTexture2D(framebufferTarget, color0, texture2d, texture, 0);
+  gl.bindFramebuffer(framebufferTarget, framebufferB);
+  gl.framebufferTexture2D(framebufferTarget, color0, texture2d, texture, 0);
+  gl.bindFramebuffer(framebufferTarget, framebufferA);
+  gl.flush();
+  bridge.execs.length = 0;
+  bridge.deleteCalls.length = 0;
+
+  gl.deleteTexture(texture);
+  expect(bridge.execs).toHaveLength(1);
+  const command = bridge.execs[0];
+  expect(command[0]).toBe(WEBGL_CMD_OP.FRAMEBUFFER_TEXTURE_2D);
+  const view = new DataView(command.buffer, command.byteOffset, command.byteLength);
+  expect(view.getUint32(1, true)).toBe(framebufferTarget);
+  expect(view.getUint32(5, true)).toBe(color0);
+  expect(view.getUint32(13, true)).toBe(0);
+  expect(bridge.deleteCalls).toEqual([]);
+
+  gl.bindFramebuffer(framebufferTarget, framebufferB);
+  gl.framebufferTexture2D(framebufferTarget, color0, texture2d, null, 0);
+  gl.flush();
+  // Detaching from the last framebuffer releases the deferred backend delete.
+  expect(bridge.deleteCalls).toEqual([[1, 4, textureName]]);
+
+  const renderbuffer = gl.createRenderbuffer();
+  const framebufferC = gl.createFramebuffer();
+  if (!renderbuffer || !framebufferC) throw new Error("object creation failed");
+  const renderbufferName = WebGLObject.nameOf(renderbuffer);
+  gl.bindFramebuffer(framebufferTarget, framebufferC);
+  gl.framebufferRenderbuffer(framebufferTarget, color0, renderbufferTarget, renderbuffer);
+  gl.flush();
+  bridge.execs.length = 0;
+  bridge.deleteCalls.length = 0;
+  gl.deleteRenderbuffer(renderbuffer);
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.FRAMEBUFFER_RENDERBUFFER);
+  expect(bridge.deleteCalls).toEqual([[1, 6, renderbufferName]]);
+});
+
+it("reports WebGL 1 INVALID_ENUM for OBJECT_NAME of an unattached framebuffer point", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const framebuffer = constant(gl1, "FRAMEBUFFER");
+  const color0 = constant(gl1, "COLOR_ATTACHMENT0");
+  const objectName = constant(gl1, "FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
+  const invalidEnum = constant(gl1, "INVALID_ENUM");
+  const noError = constant(gl1, "NO_ERROR");
+
+  expect(gl1.getFramebufferAttachmentParameter(framebuffer, color0, objectName)).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(gl2.getFramebufferAttachmentParameter(framebuffer, color0, objectName)).toBeNull();
+  expect(gl2.getError()).toBe(noError);
+});
+
+it("accepts a null offset in WebGL 2 PBO compressed texture overloads", () => {
+  const gl = context();
+  const invalidEnum = constant(gl, "INVALID_ENUM");
+  gl.compressedTexImage2D(0, 0, 0, 4, 4, 0, 0, null);
+  expect(gl.getError()).toBe(invalidEnum);
+  gl.compressedTexSubImage2D(0, 0, 0, 0, 4, 4, 0, 0, null);
+  expect(gl.getError()).toBe(invalidEnum);
+  expect(() => gl.compressedTexImage2D(0, 0, 0, 4, 4, 0, null, 0)).toThrow(TypeError);
+});
+
+it("rejects non-image elements as TexImageSource and too-few texture upload arguments", () => {
+  const gl = context();
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const rgba = constant(gl, "RGBA");
+  const unsignedByte = constant(gl, "UNSIGNED_BYTE");
+  const noError = constant(gl, "NO_ERROR");
+  const bogus = { _id: 91, localName: "b", width: 1, height: 1 };
+  const canvas = { _id: 92, localName: "canvas", width: 1, height: 1 };
+
+  expect(() => gl.texImage2D(texture2d, 0, rgba, rgba, unsignedByte, bogus as never)).toThrow(
+    TypeError,
+  );
+  expect(() =>
+    gl.texSubImage2D(texture2d, 0, 0, 0, rgba, unsignedByte, bogus as never),
+  ).toThrow(TypeError);
+  expect(() =>
+    gl.texImage2D(texture2d, 0, rgba, rgba, unsignedByte, canvas as never),
+  ).not.toThrow();
+  expect(gl.getError()).toBe(noError);
+
+  expect(() => gl.texImage2D(texture2d, 0, rgba, 2, 2, 0, rgba, unsignedByte)).toThrow(TypeError);
+  expect(() =>
+    gl.texImage2D(texture2d, 0, rgba, 2, 2, 0, rgba, unsignedByte, null, null),
+  ).not.toThrow();
+  expect(() =>
+    gl.texSubImage2D(texture2d, 0, 0, 0, 0, 0, rgba, unsignedByte),
+  ).toThrow(TypeError);
+  expect(() =>
+    gl.texSubImage2D(
+      texture2d,
+      0,
+      0,
+      0,
+      0,
+      0,
+      rgba,
+      unsignedByte,
+      new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+      null,
+    ),
+  ).not.toThrow();
+  expect(gl.getError()).toBe(noError);
+});
+
+it("keeps the read hook publishing without ending the frame and skips end frames when detached", () => {
+  vi.useFakeTimers();
+  const pending = getInternalState().pendingCanvasPushes;
+  try {
+    pending.clear();
+    const connected = { _id: 61, width: 4, height: 4, isConnected: true };
+    const ctx = makeWebGLContext(connected, "webgl2", {});
+    if (!ctx) throw new Error("context creation failed");
+    ctx.clear(constant(ctx, "COLOR_BUFFER_BIT"));
+    ctx.__ksFlushForRead();
+    expect(bridge.presents).toBe(1);
+    expect(bridge.endFrames).toBe(0);
+    vi.advanceTimersByTime(0);
+    expect(bridge.presents).toBe(2);
+    expect(bridge.endFrames).toBe(1);
+
+    bridge.presents = 0;
+    bridge.endFrames = 0;
+    pending.clear();
+    const detached = { _id: 62, width: 4, height: 4, isConnected: false };
+    const offscreen = makeWebGLContext(detached, "webgl2", {});
+    if (!offscreen) throw new Error("context creation failed");
+    offscreen.clear(constant(offscreen, "COLOR_BUFFER_BIT"));
+    vi.advanceTimersByTime(0);
+    expect(bridge.presents).toBe(1);
+    expect(bridge.endFrames).toBe(0);
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    pending.clear();
+  }
 });

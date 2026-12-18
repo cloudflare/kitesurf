@@ -29,7 +29,8 @@ const WEBGL_MAX_MEMORY_BYTES: usize = 80 * 1024 * 1024;
 /// 128 MiB Workers isolate limit.
 const WEBGL_ISOLATE_MAX_MEMORY_BYTES: usize = 96 * 1024 * 1024;
 
-/// Below this much remaining isolate budget a new context cannot hold a frame, so it is refused.
+/// Below this much remaining isolate budget a new context cannot hold a frame, so the oldest
+/// live context is evicted to make room.
 const WEBGL_MIN_CONTEXT_MEMORY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Allocations one transient decode may make: the RGBA output plus decoder state.
@@ -48,6 +49,8 @@ const MIN_DISPLAY_CLAMP_DIM: u32 = 256;
 #[derive(Default)]
 pub(crate) struct WebGlRegistry {
     pub(crate) contexts: HashMap<u32, Box<GlContext>>,
+    /// Context creation order, so a new context over budget can evict the oldest one.
+    context_order: Vec<u32>,
     /// Contexts whose first draw this frame already scheduled a present.
     pub(crate) drawn_notified: HashSet<u32>,
     /// Size, content hash and a weak reference to each context's last published frame, so an
@@ -61,10 +64,19 @@ impl WebGlRegistry {
     /// Drops the context backing `node_id`, if any.
     pub(crate) fn release(&mut self, node_id: u32) {
         self.contexts.remove(&node_id);
+        self.context_order.retain(|id| *id != node_id);
         self.drawn_notified.remove(&node_id);
         self.last_present.remove(&node_id);
         self.tainted.remove(&node_id);
         clear_presented_hash();
+    }
+
+    /// Oldest context other than `node_id` that can be evicted to free isolate memory.
+    fn oldest_other_context(&self, node_id: u32) -> Option<u32> {
+        self.context_order
+            .iter()
+            .copied()
+            .find(|id| *id != node_id && self.contexts.contains_key(id))
     }
 
     /// Encodes the default framebuffer as a straight-alpha RGBA8 PNG.
@@ -75,13 +87,50 @@ impl WebGlRegistry {
         let Some(ctx) = self.contexts.get(&node_id) else {
             return Vec::new();
         };
-        let (width, height) = ctx.dimensions();
-        let rgba = ctx.framebuffer_rgba8();
-        if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
+        let Some((width, height, rgba)) = straight_framebuffer(ctx) else {
             return Vec::new();
-        }
-        crate::paint::screenshot::encode_png(rgba, width, height).unwrap_or_default()
+        };
+        crate::paint::screenshot::encode_png(&rgba, width, height).unwrap_or_default()
     }
+}
+
+/// Largest power-of-two side the WebGL memory budget lets a context advertise as its viewport
+/// and texture limit. Mirrors `GlContext::max_allocatable_side`.
+fn max_backing_side(max_memory_bytes: usize) -> u32 {
+    let budget = max_memory_bytes / 2;
+    let mut side = 1u32;
+    while side < kitesurf_webgl::texture::MAX_TEXTURE_DIM {
+        let next = side * 2;
+        let bytes = (next as usize)
+            .saturating_mul(next as usize)
+            .saturating_mul(4);
+        if bytes > budget {
+            break;
+        }
+        side = next;
+    }
+    side
+}
+
+/// Straight-alpha RGBA8 copy of a WebGL canvas's drawing buffer. A premultiplied drawing
+/// buffer is unpremultiplied for canvas display, export, and DOM upload.
+fn straight_framebuffer(ctx: &GlContext) -> Option<(u32, u32, Vec<u8>)> {
+    let (width, height) = ctx.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let pixels = ctx.framebuffer_rgba8();
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if pixels.len() != expected {
+        return None;
+    }
+    let mut rgba = pixels.to_vec();
+    if ctx.get_context_attributes().premultiplied_alpha {
+        unpremultiply_rgba8_in_place(&mut rgba);
+    }
+    Some((width, height, rgba))
 }
 
 /// Runs `f` on the context for `node_id`, dropping the context if the call panics so a
@@ -289,12 +338,8 @@ impl DecodedPixels {
 fn webgl_framebuffer(handle: &DomHandle, node_id: u32) -> Option<(u32, u32, DecodedPixels)> {
     let registry = handle.webgl.try_borrow().ok()?;
     let ctx = registry.contexts.get(&node_id)?;
-    let (width, height) = ctx.dimensions();
-    let rgba = ctx.framebuffer_rgba8();
-    if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
-        return None;
-    }
-    Some((width, height, DecodedPixels::Owned(rgba.to_vec())))
+    let (width, height, rgba) = straight_framebuffer(ctx)?;
+    Some((width, height, DecodedPixels::Owned(rgba)))
 }
 
 /// Decodes a detached image for one upload, bounded to `MAX_DECODE_DIM` and a 96 MiB allocation
@@ -811,41 +856,83 @@ impl DomHandle {
         let Ok(mut registry) = self.webgl.try_borrow_mut() else {
             return false;
         };
-        // Charge the whole isolate: a per-context cap alone lets several canvases sum past it.
-        let used: usize = registry
-            .contexts
-            .iter()
-            .filter(|(id, _)| **id != node_id)
-            .map(|(_, ctx)| ctx.memory_used_bytes())
-            .sum();
-        let remaining = WEBGL_ISOLATE_MAX_MEMORY_BYTES.saturating_sub(used);
-        if remaining < WEBGL_MIN_CONTEXT_MEMORY_BYTES {
-            return false;
+        // A drawing buffer never exceeds the advertised viewport limit; resize preserves the
+        // viewport, so the initial session size has to match the clamped buffer from creation.
+        let max_side = max_backing_side(WEBGL_MAX_MEMORY_BYTES);
+        let requested_width = width.min(max_side);
+        let requested_height = height.min(max_side);
+        if registry.contexts.contains_key(&node_id) {
+            registry.release(node_id);
         }
-        let config = ContextConfig {
-            width,
-            height,
-            api: if webgl2 { GlApi::WebGl2 } else { GlApi::WebGl1 },
-            depth,
-            stencil,
-            alpha,
-            premultiplied_alpha: premult,
-            preserve_drawing_buffer: preserve,
-            max_memory_bytes: WEBGL_MAX_MEMORY_BYTES.min(remaining),
-        };
-        match GlContext::new(config) {
-            Ok(mut ctx) => {
-                ctx.set_quality(GlQuality::balanced());
-                if let Some((display_width, display_height)) = box_size {
-                    ctx.set_display_size(display_width, display_height);
-                }
-                registry.contexts.insert(node_id, Box::new(ctx));
-                registry.drawn_notified.remove(&node_id);
-                registry.last_present.remove(&node_id);
-                registry.tainted.remove(&node_id);
-                true
+        loop {
+            // Charge the whole isolate: a per-context cap alone lets several canvases sum past it.
+            let used: usize = registry
+                .contexts
+                .iter()
+                .filter(|(id, _)| **id != node_id)
+                .map(|(_, ctx)| ctx.memory_used_bytes())
+                .sum();
+            let remaining = WEBGL_ISOLATE_MAX_MEMORY_BYTES.saturating_sub(used);
+            if remaining < WEBGL_MIN_CONTEXT_MEMORY_BYTES {
+                let Some(victim) = registry.oldest_other_context(node_id) else {
+                    return false;
+                };
+                registry.release(victim);
+                #[cfg(target_arch = "wasm32")]
+                crate::js::webgl_fastpath::release(victim);
+                continue;
             }
-            Err(_) => false,
+            let max_memory_bytes = WEBGL_MAX_MEMORY_BYTES.min(remaining);
+            let side = max_backing_side(max_memory_bytes);
+            let (width, height) = if requested_width > side || requested_height > side {
+                match registry.oldest_other_context(node_id) {
+                    Some(victim) => {
+                        registry.release(victim);
+                        #[cfg(target_arch = "wasm32")]
+                        crate::js::webgl_fastpath::release(victim);
+                        continue;
+                    }
+                    // No context can be freed: fall back to the smaller advertised side.
+                    None => (requested_width.min(side), requested_height.min(side)),
+                }
+            } else {
+                (requested_width, requested_height)
+            };
+            let config = ContextConfig {
+                width,
+                height,
+                api: if webgl2 { GlApi::WebGl2 } else { GlApi::WebGl1 },
+                depth,
+                stencil,
+                alpha,
+                premultiplied_alpha: premult,
+                preserve_drawing_buffer: preserve,
+                max_memory_bytes,
+            };
+            match GlContext::new(config) {
+                Ok(mut ctx) => {
+                    ctx.set_quality(GlQuality::balanced());
+                    if let Some((display_width, display_height)) = box_size {
+                        ctx.set_display_size(display_width, display_height);
+                    }
+                    registry.contexts.insert(node_id, Box::new(ctx));
+                    registry.context_order.push(node_id);
+                    registry.drawn_notified.remove(&node_id);
+                    registry.last_present.remove(&node_id);
+                    registry.tainted.remove(&node_id);
+                    return true;
+                }
+                Err(_) => {
+                    // Over-budget creation evicts the oldest live context, as browsers lose the
+                    // oldest WebGL context when too many are active.
+                    let Some(victim) = registry.oldest_other_context(node_id) else {
+                        return false;
+                    };
+                    registry.release(victim);
+                    #[cfg(target_arch = "wasm32")]
+                    crate::js::webgl_fastpath::release(victim);
+                }
+            }
         }
     }
 
@@ -887,12 +974,12 @@ impl DomHandle {
     }
 
     #[wasm_bindgen(js_name = "webglPresent")]
-    pub fn webgl_present(&self, node_id: u32) -> i32 {
-        self.webgl_present_inner(node_id)
+    pub fn webgl_present(&self, node_id: u32, force: bool) -> i32 {
+        self.webgl_present_inner(node_id, force)
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    fn webgl_present_inner(&self, node_id: u32) -> i32 {
+    fn webgl_present_inner(&self, node_id: u32, force: bool) -> i32 {
         let Some(internal_id) = self.resolve_node_id(node_id) else {
             return -1;
         };
@@ -912,29 +999,45 @@ impl DomHandle {
         let ctx: &mut GlContext = &mut **ctx;
         // Keep one catch_unwind in `webgl_present` so wasm32 CFGStackify never sees two regions.
         let rendered = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            if !ctx.take_dirty() {
+            let dirty = ctx.take_dirty();
+            if !dirty && !force {
                 return None;
             }
             let (width, height) = ctx.dimensions();
             if width == 0 || height == 0 {
                 return None;
             }
-            let pixels = ctx.framebuffer_rgba8();
+            let src = ctx.framebuffer_rgba8();
+            let expected = (width as usize)
+                .checked_mul(height as usize)?
+                .checked_mul(4)?;
+            if src.len() != expected {
+                return None;
+            }
+            let attrs = ctx.get_context_attributes();
+            let needs_unpremul = attrs.premultiplied_alpha && attrs.alpha;
+            let (pixels, hash) = if needs_unpremul {
+                let mut rgba = src.to_vec();
+                unpremultiply_rgba8_in_place(&mut rgba);
+                let hash = image_hash_u64(&rgba);
+                (rgba, hash)
+            } else {
+                copy_rgba_with_hash(src)
+            };
             let unchanged = prev
                 .as_ref()
                 .is_some_and(|(prev_w, prev_h, prev_hash, frame)| {
                     *prev_w == width
                         && *prev_h == height
                         && match frame.upgrade() {
-                            Some(last) => rgba_slices_equal(last.as_slice(), pixels),
-                            None => image_hash_u64(pixels) == *prev_hash,
+                            Some(last) => rgba_slices_equal(last.as_slice(), &pixels),
+                            None => hash == *prev_hash,
                         }
                 });
             if unchanged {
                 return None;
             }
-            let (rgba, hash) = copy_rgba_with_hash(pixels);
-            Some((width, height, hash, rgba))
+            Some((width, height, hash, pixels))
         }));
         let rendered = match rendered {
             Ok(rendered) => rendered,
