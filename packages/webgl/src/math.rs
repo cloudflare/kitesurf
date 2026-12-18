@@ -47,15 +47,18 @@ const PI: f32 = core::f32::consts::PI;
 /// exact scalar `sin`/`cos` per lane, where three-term Cody-Waite reduction loses precision.
 const TRIG_FAST_LIMIT: f32 = 65_536.0;
 
-/// `log2(1 + f) / f` degree-6 minimax on `[sqrt(0.5) - 1, sqrt(2) - 1]`, `INV_LN_2` folded in.
-const LOG2_C: [f32; 7] = [
-    1.442_696_5,
-    -0.721_364,
-    0.480_629_15,
-    -0.359_350_65,
-    0.295_633_6,
-    -0.269_506_28,
-    0.172_128_74,
+/// `log2(1 + f) / f` degree-8 minimax on `[sqrt(0.5) - 1, sqrt(2) - 1]`, `INV_LN_2` folded in.
+/// Degree 8 keeps `log2` and `log` within OpenGL ES 3.0's 3-ULP highp precision bound.
+pub(crate) const LOG2_C: [f32; 9] = [
+    core::f32::consts::LOG2_E,
+    -0.721_347_45,
+    0.480_903_06,
+    -0.360_696_97,
+    0.288_151,
+    -0.239_127_4,
+    0.213_612_06,
+    -0.205_696_46,
+    0.129_903_11,
 ];
 
 /// `a * b + c` in one instruction where the target has FMA: `f32x4.relaxed_madd`, which is
@@ -381,7 +384,7 @@ fn quadrant_pair_v128(q: v128, sin: v128, cos: v128) -> (v128, v128) {
 
 /// `log2` core for positive finite input: subtract the `sqrt(0.5)` bit pattern to split the
 /// exponent and put the mantissa in `[sqrt(0.5), sqrt(2))` without a compare or select, then
-/// evaluate the division-free degree-6 minimax in `f = m - 1` (Estrin, `INV_LN_2` folded into
+/// evaluate the division-free degree-8 minimax in `f = m - 1` (Estrin, `INV_LN_2` folded into
 /// `LOG2_C`). Non-finite input returns `x` for `pow`; other non-positive input is clamped.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
@@ -400,8 +403,10 @@ fn log2_pos_fast_v128(x: v128) -> v128 {
     let p01 = madd(f32x4_splat(LOG2_C[1]), f, f32x4_splat(LOG2_C[0]));
     let p23 = madd(f32x4_splat(LOG2_C[3]), f, f32x4_splat(LOG2_C[2]));
     let p45 = madd(f32x4_splat(LOG2_C[5]), f, f32x4_splat(LOG2_C[4]));
-    let p6 = madd(f32x4_splat(LOG2_C[6]), f2, p45);
-    let p = madd(f4, p6, madd(f2, p23, p01));
+    let p67 = madd(f32x4_splat(LOG2_C[7]), f, f32x4_splat(LOG2_C[6]));
+    let p47 = madd(f2, p67, p45);
+    let p03 = madd(f2, p23, p01);
+    let p = madd(f4, madd(f4, f32x4_splat(LOG2_C[8]), p47), p03);
     let y = madd(f, p, e);
     let nonfinite = f32x4_ne(f32x4_sub(x, x), f32x4_splat(0.0));
     laneselect(x, y, nonfinite)
@@ -1144,8 +1149,10 @@ fn log2_pos_fast_f32(x: f32) -> f32 {
     let p01 = LOG2_C[1].mul_add(f, LOG2_C[0]);
     let p23 = LOG2_C[3].mul_add(f, LOG2_C[2]);
     let p45 = LOG2_C[5].mul_add(f, LOG2_C[4]);
-    let p6 = LOG2_C[6].mul_add(f2, p45);
-    let p = f4.mul_add(p6, f2.mul_add(p23, p01));
+    let p67 = LOG2_C[7].mul_add(f, LOG2_C[6]);
+    let p47 = f2.mul_add(p67, p45);
+    let p03 = f2.mul_add(p23, p01);
+    let p = f4.mul_add(f4.mul_add(LOG2_C[8], p47), p03);
     f.mul_add(p, e)
 }
 

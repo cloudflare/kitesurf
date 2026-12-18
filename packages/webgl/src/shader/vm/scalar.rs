@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use crate::math::{Lane16, Lane4};
+use crate::math::{Lane16, Lane4, LOG2_C};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::math::trunc_i32_bounded_v128;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -317,18 +317,6 @@ pub(super) fn exec_sincos<R: RegFile>(
     });
 }
 
-/// `log2(1 + f) / f` minimax coefficients, matching `math::LOG2_C` so the positive-exponent
-/// `pow` fast path rounds identically to `Lane4::pow`.
-const LOG2_C: [f32; 7] = [
-    1.442_696_5,
-    -0.721_364,
-    0.480_629_15,
-    -0.359_350_65,
-    0.295_633_6,
-    -0.269_506_28,
-    0.172_128_74,
-];
-
 /// `log2` of positive finite input, bit-identical to `math::log2_pos_fast_v128` (wasm) and
 /// `log2_pos_fast_f32` (host), including the non-finite pass-through.
 #[cfg(all(test, target_arch = "wasm32", target_feature = "simd128"))]
@@ -348,8 +336,10 @@ fn log2_pos_fast_lane4(x: Lane4) -> Lane4 {
     let p01 = Lane4::splat_f32(LOG2_C[1]).mul_add(f, Lane4::splat_f32(LOG2_C[0]));
     let p23 = Lane4::splat_f32(LOG2_C[3]).mul_add(f, Lane4::splat_f32(LOG2_C[2]));
     let p45 = Lane4::splat_f32(LOG2_C[5]).mul_add(f, Lane4::splat_f32(LOG2_C[4]));
-    let p6 = Lane4::splat_f32(LOG2_C[6]).mul_add(f2, p45);
-    let p = f4.mul_add(p6, f2.mul_add(p23, p01));
+    let p67 = Lane4::splat_f32(LOG2_C[7]).mul_add(f, Lane4::splat_f32(LOG2_C[6]));
+    let p47 = f2.mul_add(p67, p45);
+    let p03 = f2.mul_add(p23, p01);
+    let p = f4.mul_add(f4.mul_add(Lane4::splat_f32(LOG2_C[8]), p47), p03);
     let y = f.mul_add(p, e);
     let nonfinite = x.sub(x).ne(Lane4::zero());
     Lane4::select(nonfinite, x, y)
@@ -376,8 +366,10 @@ fn log2_pos_fast_lane4(x: Lane4) -> Lane4 {
     let p01 = Lane4::splat_f32(LOG2_C[1]).mul_add(f, Lane4::splat_f32(LOG2_C[0]));
     let p23 = Lane4::splat_f32(LOG2_C[3]).mul_add(f, Lane4::splat_f32(LOG2_C[2]));
     let p45 = Lane4::splat_f32(LOG2_C[5]).mul_add(f, Lane4::splat_f32(LOG2_C[4]));
-    let p6 = Lane4::splat_f32(LOG2_C[6]).mul_add(f2, p45);
-    let p = f4.mul_add(p6, f2.mul_add(p23, p01));
+    let p67 = Lane4::splat_f32(LOG2_C[7]).mul_add(f, Lane4::splat_f32(LOG2_C[6]));
+    let p47 = f2.mul_add(p67, p45);
+    let p03 = f2.mul_add(p23, p01);
+    let p = f4.mul_add(f4.mul_add(Lane4::splat_f32(LOG2_C[8]), p47), p03);
     let y = f.mul_add(p, e);
     let nonfinite = x.sub(x).ne(Lane4::zero());
     Lane4::select(nonfinite, x, y)
@@ -440,6 +432,8 @@ pub(super) fn exec_pow_log2_4quads<R: RegFile>(regs: &mut R, dst: u16, src: u16,
     let c4 = Lane4::splat_f32(LOG2_C[4] + z);
     let c5 = Lane4::splat_f32(LOG2_C[5] + z);
     let c6 = Lane4::splat_f32(LOG2_C[6] + z);
+    let c7 = Lane4::splat_f32(LOG2_C[7] + z);
+    let c8 = Lane4::splat_f32(LOG2_C[8] + z);
     let zero = Lane4::splat_f32(z);
     let lo = Lane4::splat_f32(-127.0 + z);
     let ys = Lane4::splat_f32(y);
@@ -454,8 +448,10 @@ pub(super) fn exec_pow_log2_4quads<R: RegFile>(regs: &mut R, dst: u16, src: u16,
         let p01 = c1.mul_add(f, c0);
         let p23 = c3.mul_add(f, c2);
         let p45 = c5.mul_add(f, c4);
-        let p6 = c6.mul_add(f2, p45);
-        let p = f4.mul_add(p6, f2.mul_add(p23, p01));
+        let p67 = c7.mul_add(f, c6);
+        let p47 = f2.mul_add(p67, p45);
+        let p03 = f2.mul_add(p23, p01);
+        let p = f4.mul_add(f4.mul_add(c8, p47), p03);
         let v = f.mul_add(p, e);
         let nonfinite = Lane4(f32x4_ne(f32x4_sub(x.0, x.0), zero.0));
         let raw = Lane4::select(nonfinite, x, v).mul(ys);
