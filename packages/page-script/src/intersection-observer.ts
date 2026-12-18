@@ -8,6 +8,7 @@ import { ensurePaintDom, invalidatePaintDom } from "./paint.ts";
 import { getInternalState } from "./internal-state.js";
 import { ksEventCtors, ksGlobal, ksGlobalByKey, state } from "./state.ts";
 import { pushException } from "./exception-buffer.ts";
+import { isAnimating } from "./transitions.ts";
 import type { DomRect as Rect } from "./types.ts";
 
 const MIN_VISIBILITY_DELAY_MS = 100;
@@ -16,6 +17,8 @@ const POLL_INTERVAL_MS = 100;
 const FRAME_MS = 16;
 
 const MAX_FORCED_BACKOFF_MS = 250;
+
+const MAX_ANCESTOR_HOPS = 10_000;
 
 type Margin = { value: number; percent: boolean };
 
@@ -122,14 +125,18 @@ function viewport(win: any): Rect {
   };
 }
 
-function syntaxError(message: string): Error {
+function domError(name: string, message: string): Error {
   const DOMExceptionConstructor = ksGlobal.DOMException;
   if (typeof DOMExceptionConstructor === "function") {
-    return new DOMExceptionConstructor(message, "SyntaxError");
+    return new DOMExceptionConstructor(message, name);
   }
   const error = new Error(message);
-  error.name = "SyntaxError";
+  error.name = name;
   return error;
+}
+
+function syntaxError(message: string): Error {
+  return domError("SyntaxError", message);
 }
 
 function parseMargins(input: unknown): Margin[] {
@@ -196,6 +203,27 @@ function parseThresholds(value: unknown): number[] {
     return number;
   });
   return [...new Set(thresholds)].sort((left, right) => left - right);
+}
+
+// `delay` is a `long long` member: WebIDL converts NaN and the infinities to 0, the way
+// toTimerLong does for timeout delays. https://webidl.spec.whatwg.org/#es-long-long
+function parseDelay(value: unknown): number {
+  if (value === undefined) return 0;
+  const number = Number(value);
+  if (!Number.isFinite(number) || number === 0) return 0;
+  return Math.trunc(number);
+}
+
+// A target inside the root's shadow tree is still under the root, so the walk crosses
+// ShadowRoot.host. https://dom.spec.whatwg.org/#concept-shadow-including-descendant
+function shadowIncludingContains(root: any, target: any): boolean {
+  let node: any = target;
+  for (let hops = 0; node && hops < MAX_ANCESTOR_HOPS; hops++) {
+    if (node === root) return true;
+    const parent = node.parentNode;
+    node = parent ?? (node.nodeType === 11 ? node.host : null);
+  }
+  return false;
 }
 
 function defineAttribute(
@@ -371,6 +399,21 @@ function rootBounds(observer: ObserverInstance, win: any): Rect | null {
   return observer._root && observer._root.nodeType === 1 ? rect(observer._root) : viewport(win);
 }
 
+function outsideRootEntry(target: any): EntryData {
+  // A target that is not a shadow-including descendant of an explicit root never intersects
+  // and reports all-zero rects (including rootBounds), per Intersection Observer §3.3.1.
+  return {
+    time: Number(ksGlobal.performance?.now?.()) || Date.now(),
+    target,
+    rootBounds: zeroRect(),
+    boundingClientRect: zeroRect(),
+    intersectionRect: zeroRect(),
+    isIntersecting: false,
+    isVisible: false,
+    intersectionRatio: 0,
+  };
+}
+
 function entryFor(
   observer: ObserverInstance,
   target: any,
@@ -457,9 +500,14 @@ export function recheckIntersectionObservers(kind: "frame" | "poll" | "layout"):
     timer = null;
     poll(false);
   }
+  // A running CSS animation moves boxes without a mutation, so the gate can
+  // stay unchanged between frames while a transform crosses the viewport. Read
+  // the geometry anyway, as ResizeObserver does, subject to the backoff below.
+  const animating = isAnimating();
   const next = gateValue(installedWindow);
-  if (next === gate) return;
+  if (!animating && next === gate) return;
   if (
+    !animating &&
     state.dom?.layoutClean() === true &&
     state.paintCacheViewportW === state.paintViewportW &&
     state.paintCacheViewportH === state.paintViewportH
@@ -472,6 +520,10 @@ export function recheckIntersectionObservers(kind: "frame" | "poll" | "layout"):
   }
   if (kind === "layout") return;
   const now = Date.now();
+  // A running animation reads geometry without a mutation, so it takes this path every frame.
+  // The backoff still applies to it: an infinite animation would otherwise pin the observer at
+  // one resolve per frame forever. It doubles from FRAME_MS to MAX_FORCED_BACKOFF_MS and only
+  // resets after a quiet stretch.
   if (now - lastForcedAt < forcedBackoffMs) {
     stats.skipped++;
     return;
@@ -539,8 +591,14 @@ export function installIntersectionObserver(
     const scrollMargins = parseMargins(init.scrollMargin);
     const thresholdValues = Object.freeze(parseThresholds(init.threshold));
     const trackVisibility = Boolean(init.trackVisibility);
-    let delay = Math.trunc(Number(init.delay) || 0);
-    if (trackVisibility && delay < MIN_VISIBILITY_DELAY_MS) delay = MIN_VISIBILITY_DELAY_MS;
+    const delay = parseDelay(init.delay);
+    // Visibility tracking is expensive, so the engine requires the delay that amortizes it.
+    if (trackVisibility && delay < MIN_VISIBILITY_DELAY_MS) {
+      throw domError(
+        "NotSupportedError",
+        "trackVisibility requires a delay of at least " + MIN_VISIBILITY_DELAY_MS,
+      );
+    }
     Object.defineProperties(this, {
       _callback: { configurable: true, value: callback },
       _targets: { configurable: true, value: new Map() },
@@ -628,7 +686,12 @@ export function installIntersectionObserver(
           this._targets.set(target, null);
           return;
         }
-        const current = entryFor(this, target, win, resolve);
+        const current =
+          this._root != null &&
+          this._root.nodeType === 1 &&
+          !shadowIncludingContains(this._root, target)
+            ? outsideRootEntry(target)
+            : entryFor(this, target, win, resolve);
         if (current === null) return;
         if (previous && this._delay > 0 && current.time - previous.time < this._delay) {
           return;

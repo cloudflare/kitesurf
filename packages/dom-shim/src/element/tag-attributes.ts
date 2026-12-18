@@ -20,8 +20,10 @@ import {
   REFERRER_POLICY_KEYWORDS,
 } from "./reflect.js";
 import { clearScriptForceAsync, scriptForceAsync } from "../mutations/observer.js";
+import { linkLoadFired } from "../registries.js";
 import { attributeChangeSteps, Element, elementAttributes } from "./element.js";
 import { installIdlHandlersOn } from "./event-handlers.js";
+import { applyLinkStylesheetState, setLinkExplicitlyEnabled } from "./load-events.js";
 import { HTMLInputElement } from "./forms/input.js";
 import { HTMLImageElement } from "./image.js";
 import { HTMLLegendElement } from "./forms/fieldset.js";
@@ -243,6 +245,33 @@ defineReflectedString(HTMLLinkElement.prototype, "rev", "rev");
 defineReflectedString(HTMLLinkElement.prototype, "target", "target");
 defineReflectedString(HTMLLinkElement.prototype, "rel", "rel");
 
+// The disabled attribute decides whether the sheet is associated with the document.
+// Setting disabled to false only enables an alternate when the attribute was present;
+// the attribute change steps below record that explicitly enabled state.
+defineAttribute(HTMLLinkElement.prototype, "disabled", {
+  get() {
+    return this.hasAttribute("disabled");
+  },
+  set(v: boolean) {
+    if (v) this.setAttribute("disabled", "");
+    else this.removeAttribute("disabled");
+  },
+});
+
+Object.defineProperty(HTMLLinkElement.prototype, attributeChangeSteps, {
+  configurable: true,
+  value(this: Element, name: string, value: string | null, oldValue?: string | null) {
+    if (name === "disabled") setLinkExplicitlyEnabled(this, value == null);
+    if (name === "disabled" || name === "rel" || name === "href") {
+      // A no-op rel write does not change the link relation; explicit href writes
+      // still clear linkLoadFired so retrying a failed stylesheet fires load/error.
+      if (name === "rel" && oldValue === value) return;
+      if (name !== "disabled") linkLoadFired.delete(this._id);
+      applyLinkStylesheetState(this);
+    }
+  },
+});
+
 defineReflectedString(HTMLMetaElement.prototype, "name", "name");
 defineReflectedString(HTMLMetaElement.prototype, "content", "content");
 defineReflectedString(HTMLMetaElement.prototype, "httpEquiv", "http-equiv");
@@ -251,6 +280,17 @@ defineReflectedString(HTMLMetaElement.prototype, "media", "media");
 
 defineReflectedString(HTMLStyleElement.prototype, "media", "media");
 defineReflectedString(HTMLStyleElement.prototype, "type", "type");
+// The element's disabled state is its sheet's, not a content attribute.
+defineAttribute(HTMLStyleElement.prototype, "disabled", {
+  get() {
+    const s = this.sheet;
+    return s ? s.disabled : false;
+  },
+  set(v) {
+    const s = this.sheet;
+    if (s) s.disabled = !!v;
+  },
+});
 
 defineReflectedString(HTMLBaseElement.prototype, "target", "target");
 

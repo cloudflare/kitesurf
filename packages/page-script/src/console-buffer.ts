@@ -74,8 +74,9 @@ export function installConsoleWrapper(): void {
   const realDebug = bind("debug", realLog);
   const realTrace = bind("trace", realLog);
 
-  ksGlobal.console = {
-    ...(originalConsole as Record<string, unknown>),
+  const nsProto = Object.create(Object.prototype);
+  const wrapper = Object.assign(Object.create(nsProto), {
+    ...originalConsole,
     log: (...args: unknown[]) => {
       pushConsole("log", args);
       try {
@@ -124,7 +125,14 @@ export function installConsoleWrapper(): void {
         realLog(...args);
       } catch {}
     },
-  } as Console;
+  });
+  Object.defineProperty(wrapper, Symbol.toStringTag, {
+    value: "console",
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  ksGlobal.console = wrapper as Console;
 }
 
 export function drainConsole(): ConsoleEntry[] {

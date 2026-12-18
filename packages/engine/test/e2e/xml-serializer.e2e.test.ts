@@ -163,3 +163,63 @@ test("XMLSerializer declares and prefixes namespaces as Chrome does", async ({ p
     xmlAttribute: '<svg xmlns="http://www.w3.org/2000/svg" xml:foo="test"/>',
   });
 });
+
+test("XMLSerializer preserves ancestor-bound and setAttributeNS namespaces on DOMParser XML", async ({
+  page,
+}) => {
+  await setContent(page, "<!doctype html><body></body>");
+  const serialized = await page.evaluate(() => {
+    const serialize = (node: Node) => new XMLSerializer().serializeToString(node);
+    const doc = new DOMParser().parseFromString(
+      '<root xmlns:p="urn:p"><child p:a="1"></child></root>',
+      "application/xml",
+    );
+    const root = doc.querySelector("root")!;
+    const child = doc.querySelector("child")!;
+    const wholeRoot = serialize(root);
+    const detachedChild = serialize(child);
+
+    const dynamic = new DOMParser().parseFromString("<item></item>", "application/xml");
+    const item = dynamic.querySelector("item")!;
+    item.setAttributeNS("urn:q", "q:b", "2");
+    const hasNs = item.hasAttributeNS("urn:q", "b");
+    const gotNs = item.getAttributeNS("urn:q", "b");
+    // Replacing the same (namespace, localName) with another prefix updates in place, no duplicate.
+    item.setAttributeNS("urn:q", "r:b", "3");
+    const withSetAttrNS = serialize(item);
+    item.removeAttributeNS("urn:q", "b");
+    const afterRemoveAttrNS = serialize(item);
+
+    // Deep clones preserve both ancestor-bound and setAttributeNS descendant namespaces.
+    const nested = new DOMParser().parseFromString(
+      '<r xmlns:p="urn:p"><a><c p:x="1"></c></a></r>',
+      "application/xml",
+    );
+    const clonedAncestorBound = serialize(nested.querySelector("a")!.cloneNode(true));
+    const dynTree = new DOMParser().parseFromString("<r><c></c></r>", "application/xml");
+    dynTree.querySelector("c")!.setAttributeNS("urn:q", "q:b", "2");
+    const clonedDynamic = serialize(dynTree.querySelector("r")!.cloneNode(true));
+
+    return {
+      wholeRoot,
+      detachedChild,
+      hasNs,
+      gotNs,
+      withSetAttrNS,
+      afterRemoveAttrNS,
+      clonedAncestorBound,
+      clonedDynamic,
+    };
+  });
+
+  expect(serialized).toEqual({
+    wholeRoot: '<root xmlns:p="urn:p"><child p:a="1"/></root>',
+    detachedChild: '<child xmlns:ns1="urn:p" ns1:a="1"/>',
+    hasNs: true,
+    gotNs: "2",
+    withSetAttrNS: '<item xmlns:ns1="urn:q" ns1:b="3"/>',
+    afterRemoveAttrNS: "<item/>",
+    clonedAncestorBound: '<a><c xmlns:ns1="urn:p" ns1:x="1"/></a>',
+    clonedDynamic: '<r><c xmlns:ns1="urn:q" ns1:b="2"/></r>',
+  });
+});

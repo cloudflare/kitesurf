@@ -214,13 +214,16 @@ fn a_text_hit_on_a_one_character_link_targets_the_link() {
     let paragraph = dom.query_selector("#p").expect("#p");
     let (left, top, width, height) = dom.test_get_inline_aware_rect(link);
 
-    // The centre of "2" is the left half of its only cluster, whose start byte
-    // also ends the previous text node. It must resolve to the link, not <p>.
-    assert_eq!(
-        hit(&dom, left + width / 2.0, top + height / 2.0),
-        link as i32,
-        "the centre of a one-character link must hit the link"
-    );
+    // Both edges of "2" are a text-node boundary: the left half resolves the
+    // previous node's end and the right half the next node's start. The hit's
+    // own text node must win at every point inside the link's box.
+    for fraction in [0.1f32, 0.25, 0.5, 0.75, 0.9] {
+        assert_eq!(
+            hit(&dom, left + width * fraction, top + height / 2.0),
+            link as i32,
+            "the link must be hit at {fraction} of its width"
+        );
+    }
     // Negative control: the text before the link still resolves to <p>.
     assert_eq!(
         hit(&dom, left - width / 2.0, top + height / 2.0),

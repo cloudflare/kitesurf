@@ -216,6 +216,7 @@ export function packBoaResult(
     j?: string;
     v?: string;
     d?: string;
+    t?: string;
     message?: string;
     name?: string;
   };
@@ -253,6 +254,12 @@ export function packBoaResult(
         value = JSON.parse(envelope.j as string);
       } catch {
         value = null;
+      }
+      // JSON.stringify renders a String object exactly like its primitive, so the envelope's
+      // typeof tag is what keeps `new String("x")` an object (a javascript: URL navigates only
+      // for a primitive string result).
+      if (envelope.t === "stringobject") {
+        return packResult(Object(value), true);
       }
       return packResult(value, true);
     }

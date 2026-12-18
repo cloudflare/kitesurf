@@ -6,7 +6,7 @@
 // Timers attach to the session's IoContext, so they fire after a method reply; the post-load
 // `setTimeout(0)` drain runs before load settles.
 
-import { notePaintWake } from "./internal-state.js";
+import { getInternalState, notePaintWake } from "./internal-state.js";
 import {
   setAnimationTaskScheduler,
   setModelContextTaskScheduler,
@@ -109,6 +109,26 @@ export function hasPendingAnimationFrames(): boolean {
   return rafQueue.size > 0;
 }
 
+// A layout change can move a new element under a stationary pointer. The pointer state lives in
+// index.ts, which installs its hover recheck here so every animation frame runs it.
+let layoutHoverRecheck: (() => void) | null = null;
+
+export function setLayoutHoverRecheck(recheck: (() => void) | null): void {
+  layoutHoverRecheck = recheck;
+}
+
+// The mutation sequence the last hover recheck observed. A pump with no animation-frame callback
+// rechecks only when the DOM changed since then, so idle ticks do no layout work.
+let lastHoverRecheckSeq = -1;
+
+function recheckLayoutHoverIfMutated(): void {
+  if (!layoutHoverRecheck) return;
+  const seq = getInternalState().mutationSeq | 0;
+  if (seq === lastHoverRecheckSeq) return;
+  lastHoverRecheckSeq = seq;
+  layoutHoverRecheck();
+}
+
 function rafFrameDueAt(): number {
   return rafDriverTurn ? rafBatchDueAt : rafNextFrameAt;
 }
@@ -130,7 +150,11 @@ function publishAnimationFrameTime(frameTimeMs: number): void {
 
 export function pumpAnimationFrames(deadlineMs?: number): number {
   if (pageTasksPaused()) return 0;
-  if (rafQueue.size === 0) return 0;
+  if (rafQueue.size === 0) {
+    // A page with no animation-frame callback still needs the hover recheck after a layout change.
+    recheckLayoutHoverIfMutated();
+    return 0;
+  }
   if ((rafDriven() && !rafDriverTurn) || Date.now() < rafFrameDueAt()) {
     scheduleRafBackstop();
     return 0;
@@ -189,6 +213,8 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
     }
   }
   recheckIntersectionObservers("frame");
+  layoutHoverRecheck?.();
+  lastHoverRecheckSeq = getInternalState().mutationSeq | 0;
   lastPumpMs = Date.now() - pumpStartedAt;
   scheduleRafBackstop();
   return callbacksRun;

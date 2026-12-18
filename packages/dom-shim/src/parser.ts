@@ -25,6 +25,7 @@ import {
   DOCUMENT_FRAGMENT_NODE,
   HTML_NS,
   MATHML_NS,
+  MAX_NODE_ANCESTOR_HOPS,
   SVG_NS,
   notSupported,
 } from "./constants.js";
@@ -253,6 +254,8 @@ class ParsedElement {
       this.nodeType === ELEMENT_NODE && weakSetContains(parsedHandleExactNames, handle)
         ? handle.elementName(id)
         : undefined;
+    const isXmlHandle = this.nodeType === ELEMENT_NODE && weakSetContains(parsedHandleXml, handle);
+    const attrPairs = info && Array.isArray(info.attributes) ? info.attributes : null;
     if (exact) {
       const [ns, prefix, local] = exact;
       this.namespaceURI = ns || null;
@@ -261,17 +264,13 @@ class ParsedElement {
       this.nodeName = this.tagName = prefix ? prefix + ":" + local : local;
     } else if (this.nodeType !== ELEMENT_NODE) {
       this.namespaceURI = null;
-    } else if (weakSetContains(parsedHandleXml, handle)) {
-      const xmlnsAttr = (() => {
-        try {
-          const attrs = parsedAttrs(handle, id);
-          for (const a of attrs) if (a.name === "xmlns") return a.value;
-        } catch {}
-        return null;
-      })();
-      this.namespaceURI = xmlnsAttr;
+    } else if (isXmlHandle) {
+      this.namespaceURI = findAttrPairValue(attrPairs, "xmlns");
     } else {
       this.namespaceURI = HTML_NS;
+    }
+    if (isXmlHandle) {
+      recordParsedAttrNamespaces(handle, id, attrPairs);
     }
   }
   get textContent(): string {
@@ -636,12 +635,17 @@ class ParsedElement {
     if (!this.ownerDocument || !this.ownerDocument._mutable) {
       throw notSupported("setAttribute on DOMParser result (read-only)");
     }
+    const attrName = String(name);
+    const handle = requireParsedHandle(this);
     try {
-      requireParsedHandle(this).setAttribute(this._id, String(name), String(value));
+      handle.setAttribute(this._id, attrName, String(value));
+      if (attrName === "xmlns" || attrName.startsWith("xmlns:")) {
+        parsedXmlScopeCache.delete(handle);
+      }
     } catch {}
   }
   setAttributeNS(
-    _namespaceURI: string | null,
+    namespaceURI: string | null,
     qualifiedName: string,
     value: string | Idl.TrustedType,
   ): void {
@@ -649,40 +653,81 @@ class ParsedElement {
       throw notSupported("setAttributeNS on DOMParser result (read-only)");
     }
     const name = String(qualifiedName);
+    const ns = namespaceURI == null || namespaceURI === "" ? null : String(namespaceURI);
+    const colon = name.indexOf(":");
+    const localName = colon >= 0 ? name.slice(colon + 1) : name;
+    const handle = requireParsedHandle(this);
+    const existing =
+      ns !== null && ns !== XMLNS_NS
+        ? findParsedAttrByNsLocal(handle, this._id, ns, localName)
+        : null;
+    const targetName = existing ?? name;
     try {
-      requireParsedHandle(this).setAttribute(this._id, name, String(value));
+      handle.setAttribute(this._id, targetName, String(value));
+      if (targetName === "xmlns" || targetName.startsWith("xmlns:")) {
+        parsedXmlScopeCache.delete(handle);
+      }
+      if (existing === null) {
+        recordSingleParsedAttrNamespace(handle, this._id, name, ns);
+      }
     } catch {}
   }
-  getAttributeNS(_namespaceURI: unknown, localName: unknown): string | null {
-    return this.getAttribute(String(localName));
+  getAttributeNS(namespaceURI: unknown, localName: unknown): string | null {
+    const attrName = resolveParsedAttrName(
+      requireParsedHandle(this),
+      this._id,
+      namespaceURI,
+      localName,
+    );
+    return attrName === null ? null : this.getAttribute(attrName);
   }
-  hasAttributeNS(_namespaceURI: unknown, localName: unknown): boolean {
-    return this.hasAttribute(String(localName));
+  hasAttributeNS(namespaceURI: unknown, localName: unknown): boolean {
+    const attrName = resolveParsedAttrName(
+      requireParsedHandle(this),
+      this._id,
+      namespaceURI,
+      localName,
+    );
+    return attrName !== null && this.hasAttribute(attrName);
   }
-  removeAttributeNS(_namespaceURI: unknown, localName: unknown): void {
-    this.removeAttribute(String(localName));
+  removeAttributeNS(namespaceURI: unknown, localName: unknown): void {
+    const attrName = resolveParsedAttrName(
+      requireParsedHandle(this),
+      this._id,
+      namespaceURI,
+      localName,
+    );
+    if (attrName !== null) this.removeAttribute(attrName);
   }
   cloneNode(_deep?: unknown): ParsedElement | null {
+    const handle = requireParsedHandle(this);
     let newId = -1;
     try {
-      newId = requireParsedHandle(this).deepCloneNode(this._id);
+      newId = handle.deepCloneNode(this._id);
     } catch {}
     if (newId < 0) {
       try {
         const tag = (this.tagName || "div").toLowerCase();
-        newId = requireParsedHandle(this).createElement(tag);
+        newId = handle.createElement(tag);
       } catch {
         throw notSupported("cloneNode: wasm trap");
       }
     }
-    return getOrCreateParsedNode(requireParsedHandle(this), newId, this.ownerDocument);
+    copyClonedSubtreeAttrNamespaces(handle, this._id, newId);
+    return getOrCreateParsedNode(handle, newId, this.ownerDocument);
   }
   removeAttribute(name: unknown): void {
     if (!this.ownerDocument || !this.ownerDocument._mutable) {
       throw notSupported("removeAttribute on DOMParser result (read-only)");
     }
+    const attrName = String(name);
+    const handle = requireParsedHandle(this);
     try {
-      requireParsedHandle(this).removeAttribute(this._id, String(name));
+      handle.removeAttribute(this._id, attrName);
+      if (attrName === "xmlns" || attrName.startsWith("xmlns:")) {
+        parsedXmlScopeCache.delete(handle);
+      }
+      deleteParsedAttrNamespace(handle, this._id, attrName);
     } catch {}
   }
   addEventListener(): void {}
@@ -1479,6 +1524,298 @@ function xmlDocumentFromHandle(
 }
 
 Object.assign(ParsedElement.prototype, { __ks_isParsedElement: true });
+
+export interface ParsedAttributeNamespace {
+  ns: string | null;
+  prefix: string | null;
+  localName: string;
+}
+
+// Namespaces of attributes on parser-owned XML elements, keyed by DomHandle -> node id ->
+// stored qualified name. Filled on ParsedElement construction, setAttributeNS, and cloneNode,
+// then read by XMLSerializer.
+const parsedAttrNsByHandle = new WeakMap<
+  DomHandle,
+  Map<number, Map<string, ParsedAttributeNamespace>>
+>();
+
+// Memoized in-scope `xmlns:prefix -> uri` bindings per (DomHandle, node id) so ancestor
+// resolution stays O(N) across arbitrarily deep XML trees instead of O(N * depth).
+const parsedXmlScopeCache = new WeakMap<DomHandle, Map<number, ReadonlyMap<string, string>>>();
+const EMPTY_XML_BINDINGS: ReadonlyMap<string, string> = new Map();
+
+export function getParsedAttrNamespaces(
+  handle: DomHandle,
+  id: number,
+): ReadonlyMap<string, ParsedAttributeNamespace> | undefined {
+  return parsedAttrNsByHandle.get(handle)?.get(id);
+}
+
+function getOrCreateHandleAttrNsMap(
+  handle: DomHandle,
+): Map<number, Map<string, ParsedAttributeNamespace>> {
+  let byId = parsedAttrNsByHandle.get(handle);
+  if (!byId) {
+    byId = new Map();
+    parsedAttrNsByHandle.set(handle, byId);
+  }
+  return byId;
+}
+
+function findAttrPairValue(attrPairs: readonly unknown[] | null, target: string): string | null {
+  if (!attrPairs) return null;
+  for (let i = 0; i < attrPairs.length - 1; i += 2) {
+    if (attrPairs[i] === target) {
+      const value = attrPairs[i + 1];
+      return typeof value === "string" ? value : null;
+    }
+  }
+  return null;
+}
+
+function safeNodeAttrPairs(handle: DomHandle, id: number): readonly unknown[] | null {
+  try {
+    const info = handle.nodeInfo(id);
+    return info && Array.isArray(info.attributes) ? info.attributes : null;
+  } catch {
+    return null;
+  }
+}
+
+function extendXmlScopeBindings(
+  inherited: ReadonlyMap<string, string>,
+  pairs: readonly unknown[] | null,
+): ReadonlyMap<string, string> {
+  if (!pairs) return inherited;
+  let ownMap: Map<string, string> | null = null;
+  for (let j = 0; j < pairs.length - 1; j += 2) {
+    const name = pairs[j];
+    const value = pairs[j + 1];
+    if (typeof name !== "string" || typeof value !== "string" || !name.startsWith("xmlns:")) {
+      continue;
+    }
+    const prefix = name.slice(6);
+    if (prefix === "") continue;
+    if (!ownMap) ownMap = new Map(inherited);
+    ownMap.set(prefix, value);
+  }
+  return ownMap ?? inherited;
+}
+
+function resolveXmlScopeBindings(
+  handle: DomHandle,
+  id: number,
+  ownAttrPairs?: readonly unknown[] | null,
+): ReadonlyMap<string, string> {
+  let scopeCache = parsedXmlScopeCache.get(handle);
+  if (!scopeCache) {
+    scopeCache = new Map();
+    parsedXmlScopeCache.set(handle, scopeCache);
+  }
+  const existing = scopeCache.get(id);
+  if (existing !== undefined) return existing;
+
+  // Walk upward only until we hit a cached ancestor or the root, then compute top-down so
+  // nodes without own xmlns: declarations share their parent's map reference directly.
+  const chain: number[] = [];
+  let cur = id;
+  let hops = 0;
+  let inherited: ReadonlyMap<string, string> = EMPTY_XML_BINDINGS;
+  while (cur >= 0 && hops++ < MAX_NODE_ANCESTOR_HOPS) {
+    const cached = scopeCache.get(cur);
+    if (cached !== undefined) {
+      inherited = cached;
+      break;
+    }
+    chain.push(cur);
+    let parent = -1;
+    try {
+      parent = handle.parentId(cur);
+    } catch {
+      break;
+    }
+    if (parent < 0 || parent === cur) break;
+    cur = parent;
+  }
+
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const nodeId = chain[i];
+    const pairs =
+      nodeId === id && ownAttrPairs !== undefined
+        ? ownAttrPairs
+        : safeNodeAttrPairs(handle, nodeId);
+    inherited = extendXmlScopeBindings(inherited, pairs);
+    scopeCache.set(nodeId, inherited);
+  }
+  return inherited;
+}
+
+function recordParsedAttrNamespaces(
+  handle: DomHandle,
+  id: number,
+  attrPairs: readonly unknown[] | null,
+): void {
+  if (!attrPairs || attrPairs.length < 2) return;
+  const existing = parsedAttrNsByHandle.get(handle)?.get(id);
+  if (existing !== undefined) return;
+
+  const prefixed: Array<{ name: string; prefix: string; localName: string }> = [];
+  for (let i = 0; i < attrPairs.length - 1; i += 2) {
+    const name = attrPairs[i];
+    if (typeof name !== "string") continue;
+    if (name === "xmlns" || name === ":xmlns" || name.startsWith("xmlns:")) continue;
+    const colon = name.indexOf(":");
+    if (colon <= 0) continue;
+    prefixed.push({
+      name,
+      prefix: name.slice(0, colon),
+      localName: name.slice(colon + 1),
+    });
+  }
+  if (prefixed.length === 0) return;
+
+  let bindings: ReadonlyMap<string, string> | null = null;
+  const attrNamespaces = new Map<string, ParsedAttributeNamespace>();
+  for (const entry of prefixed) {
+    let attrNs: string | undefined;
+    if (entry.prefix === "xml") {
+      attrNs = XML_NS;
+    } else {
+      if (bindings === null) bindings = resolveXmlScopeBindings(handle, id, attrPairs);
+      attrNs = bindings.get(entry.prefix);
+    }
+    if (attrNs === undefined || attrNs === "") continue;
+    attrNamespaces.set(entry.name, {
+      ns: attrNs,
+      prefix: entry.prefix,
+      localName: entry.localName,
+    });
+  }
+  if (attrNamespaces.size > 0) {
+    getOrCreateHandleAttrNsMap(handle).set(id, attrNamespaces);
+  }
+}
+
+function copyClonedSubtreeAttrNamespaces(
+  handle: DomHandle,
+  srcRootId: number,
+  dstRootId: number,
+): void {
+  const isXml = weakSetContains(parsedHandleXml, handle);
+  const byId = parsedAttrNsByHandle.get(handle);
+  if (!isXml && !byId) return;
+
+  const stack: Array<[number, number]> = [[srcRootId, dstRootId]];
+  while (stack.length > 0) {
+    const pair = stack.pop();
+    if (!pair) break;
+    const [srcId, dstId] = pair;
+    if (isXml && !parsedAttrNsByHandle.get(handle)?.has(srcId)) {
+      recordParsedAttrNamespaces(handle, srcId, safeNodeAttrPairs(handle, srcId));
+    }
+    const srcMap = parsedAttrNsByHandle.get(handle)?.get(srcId);
+    if (srcMap && srcMap.size > 0) {
+      getOrCreateHandleAttrNsMap(handle).set(dstId, new Map(srcMap));
+    }
+    let srcChildren: Uint32Array | number[];
+    let dstChildren: Uint32Array | number[];
+    try {
+      srcChildren = handle.childIds(srcId);
+      dstChildren = handle.childIds(dstId);
+    } catch {
+      continue;
+    }
+    const count = Math.min(srcChildren.length, dstChildren.length);
+    for (let i = 0; i < count; i++) {
+      stack.push([srcChildren[i], dstChildren[i]]);
+    }
+  }
+}
+
+function findParsedAttrByNsLocal(
+  handle: DomHandle,
+  id: number,
+  ns: string | null,
+  localName: string,
+): string | null {
+  const map = parsedAttrNsByHandle.get(handle)?.get(id);
+  if (!map) return null;
+  for (const [storedName, info] of map) {
+    if (info.ns === ns && info.localName === localName) return storedName;
+  }
+  return null;
+}
+
+function resolveParsedAttrName(
+  handle: DomHandle,
+  id: number,
+  namespaceURI: unknown,
+  localName: unknown,
+): string | null {
+  const ns = namespaceURI == null || namespaceURI === "" ? null : String(namespaceURI);
+  const local = String(localName);
+  if (ns === XMLNS_NS) {
+    return local === "xmlns" ? "xmlns" : `xmlns:${local}`;
+  }
+  if (ns !== null) {
+    return findParsedAttrByNsLocal(handle, id, ns, local);
+  }
+  const map = parsedAttrNsByHandle.get(handle)?.get(id);
+  if (map?.has(local)) return null;
+  return local;
+}
+
+function recordSingleParsedAttrNamespace(
+  handle: DomHandle,
+  id: number,
+  qualifiedName: string,
+  ns: string | null,
+): void {
+  if (ns === null) {
+    deleteParsedAttrNamespace(handle, id, qualifiedName);
+    return;
+  }
+  const colon = qualifiedName.indexOf(":");
+  const prefix = colon >= 0 ? qualifiedName.slice(0, colon) : null;
+  const localName = colon >= 0 ? qualifiedName.slice(colon + 1) : qualifiedName;
+  const byId = getOrCreateHandleAttrNsMap(handle);
+  let map = byId.get(id);
+  if (!map) {
+    map = new Map();
+    byId.set(id, map);
+  }
+  map.set(qualifiedName, { ns, prefix, localName });
+}
+
+function deleteParsedAttrNamespace(handle: DomHandle, id: number, attrName: string): void {
+  const byId = parsedAttrNsByHandle.get(handle);
+  const map = byId?.get(id);
+  if (!map) return;
+  map.delete(attrName);
+  if (map.size === 0) byId?.delete(id);
+}
+
+// HTML void elements, which an XML serialization of an HTML element closes inline.
+export const XML_VOID_ELEMENTS = new Set([
+  "area",
+  "base",
+  "basefont",
+  "bgsound",
+  "br",
+  "col",
+  "embed",
+  "frame",
+  "hr",
+  "img",
+  "input",
+  "keygen",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
 
 export {
   DOMParser,

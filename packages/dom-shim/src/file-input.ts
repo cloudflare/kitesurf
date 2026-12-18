@@ -116,7 +116,7 @@ function snapshotBits(bits: unknown): string | null {
   for (const part of bits) {
     if (typeof part === "string") {
       out += binaryString(encoder.encode(part));
-    } else if (part instanceof ArrayBuffer) {
+    } else if (typeof part === "object" && part !== null && isArrayBuffer(part)) {
       out += binaryString(new Uint8Array(part));
     } else if (ArrayBuffer.isView(part)) {
       out += binaryString(new Uint8Array(part.buffer, part.byteOffset, part.byteLength));
@@ -140,10 +140,107 @@ export function binaryString(u8: Uint8Array): string {
   return s;
 }
 
+type BlobPartValue = NonNullable<BlobParts>[number];
+
+// WebIDL USVString conversion: each unpaired surrogate becomes U+FFFD, while
+// a valid surrogate pair stays whole.
+function toWellFormedString(value: string): string {
+  // Well-formed strings need no rebuilding; only a surrogate code unit can be lone.
+  if (!/[\uD800-\uDFFF]/.test(value)) return value;
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const unit = value.charCodeAt(i);
+    const next = value.charCodeAt(i + 1);
+    if (unit >= 0xd800 && unit <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+      out += value.slice(i, i + 2);
+      i++;
+    } else if (unit >= 0xd800 && unit <= 0xdfff) {
+      out += "\uFFFD";
+    } else {
+      out += value[i];
+    }
+  }
+  return out;
+}
+
+// Captured at load so page code cannot replace the accessor. Each getter brand
+// checks its receiver, so it accepts a buffer from any realm, unlike instanceof.
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  "byteLength",
+)?.get;
+const sharedArrayBufferByteLength =
+  typeof SharedArrayBuffer === "function"
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength")?.get
+    : undefined;
+
+function isArrayBuffer(value: object): value is ArrayBuffer | SharedArrayBuffer {
+  if (arrayBufferByteLength) {
+    try {
+      Reflect.apply(arrayBufferByteLength, value, []);
+      return true;
+    } catch {
+      // A SharedArrayBuffer has its own byteLength getter.
+    }
+  }
+  if (!sharedArrayBufferByteLength) return false;
+  try {
+    Reflect.apply(sharedArrayBufferByteLength, value, []);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// WebIDL sequence conversion converts each yielded part before reading the next
+// one, so a part whose toString/valueOf mutates the source affects later steps.
+function convertPart(part: BlobPartValue): BlobPartValue {
+  if (typeof part === "string") return toWellFormedString(part);
+  // String() on a symbol throws anyway, but say why rather than relying on the
+  // implicit conversion.
+  if (typeof part === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
+  // Native binary parts cross the boundary unchanged; NativeBlob also covers
+  // KsFile and KsBlob, whose prototypes derive from it.
+  if (part instanceof NativeBlob || isArrayBuffer(part) || ArrayBuffer.isView(part)) {
+    return part;
+  }
+  return toWellFormedString(String(part));
+}
+
+function drainParts(iter: Iterator<BlobPartValue>): BlobPartValue[] {
+  const parts: BlobPartValue[] = [];
+  for (;;) {
+    const step = iter.next();
+    // WebIDL sequence conversion requires the iterator result to be an object.
+    if (typeof step !== "object" || step === null) {
+      throw new TypeError("Iterator result is not an object");
+    }
+    if (step.done) break;
+    parts.push(convertPart(step.value));
+  }
+  return parts;
+}
+
+// The static BlobParts type hides that page code passes any iterable object.
+function iteratorMethod(value: object): (() => Iterator<BlobPartValue>) | undefined {
+  const method = (value as { [Symbol.iterator]?: () => Iterator<BlobPartValue> })[Symbol.iterator];
+  return typeof method === "function" ? method : undefined;
+}
+
 // jsg checks blob parts with V8 IsArray(), which does not unwrap Boa's
-// lazy array proxies. Materialize them before passing them to jsg.
+// lazy array proxies. Materialize them before passing them to jsg. Page
+// code also passes iterables (String objects, typed arrays, plain objects
+// with @@iterator), which the native constructor rejects unless they are arrays.
 function materializeParts(bits: BlobParts): BlobParts {
-  return Array.isArray(bits) ? Array.from(bits) : bits;
+  // Primitives and non-iterable objects keep their value so the native
+  // constructor throws the WebIDL TypeError for them.
+  if (typeof bits !== "object" || bits === null) return bits;
+  if (Array.isArray(bits)) return drainParts(bits[Symbol.iterator]());
+  // WebIDL sequence conversion reads @@iterator once, so reuse the method
+  // rather than letting the loop read the observable getter again.
+  const iteratorFn = iteratorMethod(bits);
+  if (iteratorFn === undefined) return bits;
+  return drainParts(iteratorFn.call(bits));
 }
 
 export class KsFile extends NativeFile {
@@ -154,6 +251,9 @@ export class KsFile extends NativeFile {
     return v instanceof NativeFile;
   }
   constructor(bits: BlobParts, name: string, options?: ConstructorParameters<typeof File>[2]) {
+    if (arguments.length < 2) {
+      throw new TypeError("Failed to construct 'File': 2 arguments required.");
+    }
     bits = materializeParts(bits);
     super(bits, name, options);
     // null: the content is not readable synchronously.

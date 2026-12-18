@@ -124,6 +124,110 @@ function redefine(obj: object, key: PropertyKey, desc: PropertyDescriptor): void
   Object.defineProperty(obj, key, desc);
 }
 
+// A fresh function object with the original's name and length. WebIDL gives every interface its
+// own copies of the members it includes, so two interfaces must never share a getter or setter
+// function object: attributes-accessors-unique-function-objects.html walks the window's
+// prototypes and fails on the first shared one.
+function copyFunction(fn: Function): (...args: unknown[]) => unknown {
+  const copy = function (this: unknown, ...args: unknown[]): unknown {
+    return Reflect.apply(fn, this, args);
+  };
+  Object.defineProperty(copy, "name", {
+    value: fn.name,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(copy, "length", {
+    value: fn.length,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  return copy;
+}
+
+/** Installs mixin members as own members of an interface prototype, with fresh accessors. */
+// Each interface's copy carries its own getter and setter:
+// attributes-accessors-unique-function-objects.html walks the window's prototypes and fails on the
+// first function two of them share.
+export function installInterfaceMembers(
+  target: object,
+  sourceProto: object,
+  names: readonly string[],
+): void {
+  for (const name of names) {
+    const own = Object.getOwnPropertyDescriptor(target, name);
+    if (own) {
+      if (own.enumerable === false && own.configurable) {
+        try {
+          Object.defineProperty(target, name, { ...own, enumerable: true });
+        } catch {}
+      }
+      continue;
+    }
+    const desc = Object.getOwnPropertyDescriptor(sourceProto, name);
+    if (!desc) continue;
+    const copied: PropertyDescriptor = { configurable: true, enumerable: true };
+    if (desc.get || desc.set) {
+      if (desc.get) copied.get = copyFunction(desc.get);
+      if (desc.set) copied.set = copyFunction(desc.set);
+    } else {
+      copied.value = desc.value;
+      copied.writable = true;
+    }
+    try {
+      Object.defineProperty(target, name, copied);
+    } catch {}
+  }
+}
+
+/** Installs a [PutForwards] attribute on an interface that inherits the getter. */
+// https://webidl.spec.whatwg.org/#PutForwards: the setter reads the attribute, so a getter the
+// page installed on the instance answers, rejects a value that is not an object, then performs
+// OrdinarySet on the forwarded member. A refused OrdinarySet is not an error.
+export function installPutForwards(proto: object, name: string, forwarded: string): void {
+  if (Object.prototype.hasOwnProperty.call(proto, name)) return;
+  let getter: (() => unknown) | undefined;
+  let source: object | null = Object.getPrototypeOf(proto);
+  for (let depth = 0; source !== null && depth < 64; depth++) {
+    const desc = Object.getOwnPropertyDescriptor(source, name);
+    if (desc) {
+      getter = desc.get;
+      break;
+    }
+    source = Object.getPrototypeOf(source);
+  }
+  if (typeof getter !== "function") return;
+  const setter = function (this: unknown, value: unknown): void {
+    const target: unknown = Reflect.get(this as object, name);
+    if (target === null || (typeof target !== "object" && typeof target !== "function")) {
+      throw new TypeError(
+        `Failed to set the '${name}' property: the attribute's value is not an object.`,
+      );
+    }
+    Reflect.set(target as object, forwarded, value);
+  };
+  Object.defineProperty(setter, "name", {
+    value: `set ${name}`,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(setter, "length", {
+    value: 1,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(proto, name, {
+    configurable: true,
+    enumerable: true,
+    get: copyFunction(getter),
+    set: setter,
+  });
+}
+
 /** Applies pinned WebIDL names, prototype links, descriptors, and receiver checks to a class. */
 export function finalizeInterface(C: InterfaceObject, meta: InterfaceMeta): void {
   const proto = C.prototype;
