@@ -231,6 +231,7 @@ impl Texture {
             return Err(GL_INVALID_OPERATION);
         };
         dest.ensure_gl_orientation();
+        dest.promote_u8_to_f32();
         dest.ensure_writable();
         let format = dest.format;
         for row in 0..height as usize {
@@ -285,6 +286,7 @@ impl Texture {
             return Err(GL_INVALID_OPERATION);
         };
         dest.ensure_gl_orientation();
+        dest.promote_u8_to_f32();
         dest.ensure_writable();
         let format = dest.format;
         for row in 0..height as usize {
@@ -550,6 +552,12 @@ impl Texture {
             None => return Err("mip level not allocated"),
         };
         dest.ensure_gl_orientation();
+        if dest.format == TexFormat::Rgba32F
+            && matches!(dest.data, TexelData::U8(_))
+            && !matches!(src, TexelData::U8(_))
+        {
+            dest.promote_u8_to_f32();
+        }
         dest.ensure_writable();
         let dst_format = dest.format;
         blit(
@@ -1722,6 +1730,12 @@ impl Texture {
             None => return Err(GL_INVALID_VALUE),
         };
         dest.ensure_gl_orientation();
+        if dest.format == TexFormat::Rgba32F
+            && matches!(dest.data, TexelData::U8(_))
+            && !matches!(decoded, TexelData::U8(_))
+        {
+            dest.promote_u8_to_f32();
+        }
         dest.ensure_writable();
         blit(
             &mut dest.data,
@@ -1805,6 +1819,12 @@ impl Texture {
             return Err(GL_INVALID_VALUE);
         };
         l.ensure_gl_orientation();
+        if l.format == TexFormat::Rgba32F
+            && matches!(l.data, TexelData::U8(_))
+            && !matches!(decoded, TexelData::U8(_))
+        {
+            l.promote_u8_to_f32();
+        }
         l.ensure_writable();
         let stride = dst_w as usize;
         for image in 0..d as usize {
@@ -2227,6 +2247,12 @@ impl Texture {
             new_slot.gl_type = prev_gl.1;
             if old_layers != 0 {
                 // Existing array layers keep their bytes when a new layer grows the level.
+                if new_slot.format == TexFormat::Rgba32F
+                    && matches!(new_slot.data, TexelData::U8(_))
+                    && !matches!(old.data, TexelData::U8(_))
+                {
+                    new_slot.promote_u8_to_f32();
+                }
                 new_slot.ensure_writable();
                 for index in 0..old_layers {
                     let texel = read_texel_fmt(&old.data, old.format, index);
@@ -2234,6 +2260,12 @@ impl Texture {
                 }
             }
             *slot = new_slot;
+        }
+        if slot.format == TexFormat::Rgba32F
+            && matches!(slot.data, TexelData::U8(_))
+            && !matches!(plane, TexelData::U8(_))
+        {
+            slot.promote_u8_to_f32();
         }
         slot.ensure_writable();
         let dst_format = slot.format;
@@ -2264,6 +2296,9 @@ impl Texture {
         }
         if internal.stores_f16() {
             return 8;
+        }
+        if compact_rgba32f_source(internal, src_format, ty) {
+            return 4;
         }
         let integer_src = is_integer_client_format(src_format);
         if decode_stores_f32(internal, integer_src, ty) {
@@ -2297,6 +2332,9 @@ impl Texture {
         if internal.stores_f16() {
             return texels.saturating_mul(8);
         }
+        if compact_rgba32f_source(internal, src_format, ty) {
+            return texels.saturating_mul(4);
+        }
         if decode_stores_f32(internal, is_integer_client_format(src_format), ty) {
             return texels.saturating_mul(16);
         }
@@ -2313,6 +2351,9 @@ impl Texture {
         let texels = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(depth.max(1) as usize);
+        if internal == TexFormat::Rgba32F {
+            return texels.saturating_mul(4);
+        }
         stored_level_bytes(internal, texels)
     }
 
@@ -2395,6 +2436,14 @@ impl Texture {
             .get(face)
             .and_then(|l| l.get(level))
             .map(|l| l.data.stores_float())
+    }
+
+    /// True when one `Rgba32F` level stores normalized bytes until a float write promotes it.
+    pub fn level_is_compact_u8_float(&self, face: usize, level: usize) -> bool {
+        self.faces
+            .get(face)
+            .and_then(|l| l.get(level))
+            .is_some_and(|l| l.format == TexFormat::Rgba32F && matches!(l.data, TexelData::U8(_)))
     }
 
     /// Internal format of one allocated, non-empty level, or `None` when it has no texels.
@@ -2548,10 +2597,10 @@ impl Texture {
         if w == 0 || h == 0 || w != h {
             return false;
         }
-        // Formats collapse to the stored texel type: float-backed and 8-bit storage differ.
-        let float = first.data.stores_float();
+        // Formats collapse to the float tag: compact U8 and F32 RGBA32F faces both match.
+        let float = first.format.is_float();
         self.faces.iter().take(6).all(|face| match face.first() {
-            Some(l) => l.width == w && l.height == h && l.data.stores_float() == float,
+            Some(l) => l.width == w && l.height == h && l.format.is_float() == float,
             None => false,
         })
     }

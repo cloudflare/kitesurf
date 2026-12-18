@@ -109,6 +109,16 @@ fn is_supported_format(format: u32) -> bool {
     )
 }
 
+/// True when an 8-bit RGBA/RGB source uploads into compact U8-backed float storage.
+fn is_compact_rgba32f_source(internal_fmt: u32, format: u32, ty: u32) -> bool {
+    ty == constants::FLOAT
+        && matches!(format, constants::RGBA | constants::RGB)
+        && matches!(
+            internal_fmt,
+            constants::RGBA32F | constants::RGB32F | constants::RGBA | constants::RGB
+        )
+}
+
 /// Components written for one client format, plus their count.
 fn selected_channels(format: u32, px: [u8; 4]) -> ([u8; 4], usize) {
     let [r, g, b, a] = px;
@@ -535,6 +545,7 @@ impl GlContext {
             self.set_error(code);
             return;
         }
+        let compact_u8_float = is_compact_rgba32f_source(internal_fmt, format, ty);
         if let Some(needed) = plain_2d_copy_len(
             width,
             height,
@@ -574,9 +585,14 @@ impl GlContext {
             flip_y: !is_image_bitmap && unpack.flip_y,
             premultiply: !is_image_bitmap && unpack.premultiply_alpha,
         };
+        let encoded_ty = if compact_u8_float {
+            TexDataType::UnsignedByte
+        } else {
+            data_type
+        };
         let Some(bytes) = encode_region_bounded(
             format,
-            data_type,
+            encoded_ty,
             width as usize,
             height as usize,
             1,
@@ -589,16 +605,29 @@ impl GlContext {
         };
         let prev = self.unpack;
         self.unpack = tight_unpack();
-        self.tex_image_2d(
-            target_gl,
-            level,
-            internal_fmt,
-            width,
-            height,
-            format,
-            ty,
-            Some(&bytes),
-        );
+        if compact_u8_float {
+            self.tex_image_2d_compact_u8_float(
+                target_gl,
+                level,
+                internal_fmt,
+                width,
+                height,
+                format,
+                ty,
+                &bytes,
+            );
+        } else {
+            self.tex_image_2d(
+                target_gl,
+                level,
+                internal_fmt,
+                width,
+                height,
+                format,
+                ty,
+                Some(&bytes),
+            );
+        }
         self.unpack = prev;
     }
 
@@ -634,7 +663,8 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
-        if let Some((lvl_ifmt, lvl_ty)) = self.destination_level_gl_format_2d(target_gl, level) {
+        let level_gl_format = self.destination_level_gl_format_2d(target_gl, level);
+        if let Some((lvl_ifmt, lvl_ty)) = level_gl_format {
             if let Err(code) = format_validation::validate_level_upload_format(
                 self.api,
                 &self.enabled_extensions,
@@ -648,6 +678,8 @@ impl GlContext {
                 return;
             }
         }
+        let compact_u8_float = level_gl_format
+            .is_some_and(|(lvl_ifmt, _)| is_compact_rgba32f_source(lvl_ifmt, format, ty));
         if let Some(needed) = plain_2d_copy_len(
             width,
             height,
@@ -688,9 +720,14 @@ impl GlContext {
             flip_y: !is_image_bitmap && unpack.flip_y,
             premultiply: !is_image_bitmap && unpack.premultiply_alpha,
         };
+        let encoded_ty = if compact_u8_float {
+            TexDataType::UnsignedByte
+        } else {
+            data_type
+        };
         let Some(bytes) = encode_region_bounded(
             format,
-            data_type,
+            encoded_ty,
             width as usize,
             height as usize,
             1,
@@ -703,7 +740,13 @@ impl GlContext {
         };
         let prev = self.unpack;
         self.unpack = tight_unpack();
-        self.tex_sub_image_2d(target_gl, level, x, y, width, height, format, ty, &bytes);
+        if compact_u8_float {
+            self.tex_sub_image_2d_compact_u8_float(
+                target_gl, level, x, y, width, height, format, ty, &bytes,
+            );
+        } else {
+            self.tex_sub_image_2d(target_gl, level, x, y, width, height, format, ty, &bytes);
+        }
         self.unpack = prev;
     }
 
@@ -749,6 +792,7 @@ impl GlContext {
             self.set_error(code);
             return;
         }
+        let compact_u8_float = is_compact_rgba32f_source(internal_fmt, format, ty);
         if depth == 0 {
             return;
         }
@@ -764,9 +808,14 @@ impl GlContext {
             flip_y: !is_image_bitmap && unpack.flip_y,
             premultiply: !is_image_bitmap && unpack.premultiply_alpha,
         };
+        let encoded_ty = if compact_u8_float {
+            TexDataType::UnsignedByte
+        } else {
+            data_type
+        };
         let Some(bytes) = encode_region_bounded(
             format,
-            data_type,
+            encoded_ty,
             width as usize,
             height as usize,
             depth as usize,
@@ -779,17 +828,31 @@ impl GlContext {
         };
         let prev = self.unpack;
         self.unpack = tight_unpack();
-        self.tex_image_3d(
-            target_gl,
-            level,
-            internal_fmt,
-            width,
-            height,
-            depth,
-            format,
-            ty,
-            Some(&bytes),
-        );
+        if compact_u8_float {
+            self.tex_image_3d_compact_u8_float(
+                target_gl,
+                level,
+                internal_fmt,
+                width,
+                height,
+                depth,
+                format,
+                ty,
+                &bytes,
+            );
+        } else {
+            self.tex_image_3d(
+                target_gl,
+                level,
+                internal_fmt,
+                width,
+                height,
+                depth,
+                format,
+                ty,
+                Some(&bytes),
+            );
+        }
         self.unpack = prev;
     }
 
@@ -827,7 +890,8 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
-        if let Some((lvl_ifmt, lvl_ty)) = self.destination_level_gl_format_3d(target_gl, level) {
+        let level_gl_format = self.destination_level_gl_format_3d(target_gl, level);
+        if let Some((lvl_ifmt, lvl_ty)) = level_gl_format {
             if let Err(code) = format_validation::validate_level_upload_format(
                 self.api,
                 &self.enabled_extensions,
@@ -841,6 +905,8 @@ impl GlContext {
                 return;
             }
         }
+        let compact_u8_float = level_gl_format
+            .is_some_and(|(lvl_ifmt, _)| is_compact_rgba32f_source(lvl_ifmt, format, ty));
         if depth == 0 {
             return;
         }
@@ -856,9 +922,14 @@ impl GlContext {
             flip_y: !is_image_bitmap && unpack.flip_y,
             premultiply: !is_image_bitmap && unpack.premultiply_alpha,
         };
+        let encoded_ty = if compact_u8_float {
+            TexDataType::UnsignedByte
+        } else {
+            data_type
+        };
         let Some(bytes) = encode_region_bounded(
             format,
-            data_type,
+            encoded_ty,
             width as usize,
             height as usize,
             depth as usize,
@@ -871,9 +942,15 @@ impl GlContext {
         };
         let prev = self.unpack;
         self.unpack = tight_unpack();
-        self.tex_sub_image_3d(
-            target_gl, level, x, y, z, width, height, depth, format, ty, &bytes,
-        );
+        if compact_u8_float {
+            self.tex_sub_image_3d_compact_u8_float(
+                target_gl, level, x, y, z, width, height, depth, format, ty, &bytes,
+            );
+        } else {
+            self.tex_sub_image_3d(
+                target_gl, level, x, y, z, width, height, depth, format, ty, &bytes,
+            );
+        }
         self.unpack = prev;
     }
 }
@@ -1652,5 +1729,376 @@ mod tests {
         assert_eq!(strided_pixels.len(), 2);
         assert_close(strided_pixels[0], [0.0, 0.0, 1.0, 1.0], 1e-6);
         assert_close(strided_pixels[1], [1.0, 0.0, 0.0, 1.0], 1e-6);
+    }
+
+    fn copied_rgba32f(ctx: &GlContext, id: u32) -> Vec<[f32; 4]> {
+        let texture = ctx.textures.get(&id).expect("texture");
+        let (w, h) = texture.level_dims(0, 0).expect("dims");
+        let mut out = vec![0.0f32; w as usize * h as usize * 4];
+        assert!(texture.copy_level_rgba32f(0, 0, &mut out));
+        out.chunks_exact(4)
+            .map(|c| [c[0], c[1], c[2], c[3]])
+            .collect()
+    }
+
+    #[test]
+    fn rgba32f_null_and_rgba8_sub_image_stay_compact_u8() {
+        let mut ctx = context();
+        let id = bind_2d(&mut ctx);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            constants::RGBA32F,
+            256,
+            256,
+            constants::RGBA,
+            constants::FLOAT,
+            None,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        {
+            let tex = ctx.textures.get(&id).expect("texture");
+            assert_eq!(tex.level_format(0, 0), Some(TexFormat::Rgba32F));
+            assert_eq!(
+                tex.level_gl_format(0, 0),
+                Some((constants::RGBA32F, constants::FLOAT))
+            );
+            assert_eq!(tex.level_bytes(0, 0), 256 * 256 * 4);
+            assert!(matches!(
+                tex.test_level(0, 0).expect("level").data,
+                TexelData::U8(_)
+            ));
+        }
+        let mut source = Vec::with_capacity(256 * 256 * 4);
+        for i in 0..256 * 256u32 {
+            source.extend_from_slice(&[
+                (i % 256) as u8,
+                ((i * 7) % 256) as u8,
+                ((i * 13) % 256) as u8,
+                ((i * 29) % 256) as u8,
+            ]);
+        }
+        ctx.tex_sub_image_2d_from_rgba8(
+            constants::TEXTURE_2D,
+            0,
+            0,
+            0,
+            256,
+            256,
+            constants::RGBA,
+            constants::FLOAT,
+            256,
+            256,
+            &source,
+            false,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let tex = ctx.textures.get(&id).expect("texture");
+        assert_eq!(tex.level_format(0, 0), Some(TexFormat::Rgba32F));
+        assert_eq!(
+            tex.level_gl_format(0, 0),
+            Some((constants::RGBA32F, constants::FLOAT))
+        );
+        assert_eq!(tex.level_bytes(0, 0), 256 * 256 * 4);
+        assert!(matches!(
+            tex.test_level(0, 0).expect("level").data,
+            TexelData::U8(_)
+        ));
+        let sampled = copied_rgba32f(&ctx, id);
+        for index in [0usize, 1, 127, 255, 256, 65535] {
+            let px = &source[index * 4..index * 4 + 4];
+            assert_close(
+                sampled[index],
+                [u8f(px[0]), u8f(px[1]), u8f(px[2]), u8f(px[3])],
+                1e-6,
+            );
+        }
+    }
+
+    #[test]
+    fn rgb32f_and_3d_uploads_stay_compact_u8() {
+        let mut ctx = context();
+        let rgb = bind_2d(&mut ctx);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            constants::RGB32F,
+            2,
+            1,
+            constants::RGB,
+            constants::FLOAT,
+            None,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let source = [10, 20, 30, 99, 40, 50, 60, 7];
+        ctx.tex_sub_image_2d_from_rgba8(
+            constants::TEXTURE_2D,
+            0,
+            0,
+            0,
+            2,
+            1,
+            constants::RGB,
+            constants::FLOAT,
+            2,
+            1,
+            &source,
+            false,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let tex = ctx.textures.get(&rgb).expect("rgb texture");
+        assert_eq!(tex.level_format(0, 0), Some(TexFormat::Rgba32F));
+        assert_eq!(
+            tex.level_gl_format(0, 0),
+            Some((constants::RGB32F, constants::FLOAT))
+        );
+        assert_eq!(tex.level_bytes(0, 0), 2 * 4);
+        assert!(matches!(
+            tex.test_level(0, 0).expect("level").data,
+            TexelData::U8(_)
+        ));
+        let sampled = copied_rgba32f(&ctx, rgb);
+        assert_close(sampled[0], [u8f(10), u8f(20), u8f(30), 1.0], 1e-6);
+        assert_close(sampled[1], [u8f(40), u8f(50), u8f(60), 1.0], 1e-6);
+
+        let source3d = [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+            25, 26, 27, 28, 29, 30, 31, 32,
+        ];
+        let vol = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_3D, vol);
+        ctx.tex_image_3d(
+            constants::TEXTURE_3D,
+            0,
+            constants::RGBA32F,
+            2,
+            2,
+            2,
+            constants::RGBA,
+            constants::FLOAT,
+            None,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        ctx.tex_sub_image_3d_from_rgba8(
+            constants::TEXTURE_3D,
+            0,
+            0,
+            0,
+            0,
+            2,
+            2,
+            2,
+            constants::RGBA,
+            constants::FLOAT,
+            2,
+            4,
+            &source3d,
+            false,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        {
+            let tex = ctx.textures.get(&vol).expect("3d texture");
+            assert_eq!(tex.level_format(0, 0), Some(TexFormat::Rgba32F));
+            assert_eq!(
+                tex.level_gl_format(0, 0),
+                Some((constants::RGBA32F, constants::FLOAT))
+            );
+            assert_eq!(tex.level_depth(0, 0), 2);
+            assert_eq!(tex.level_bytes(0, 0), 8 * 4);
+            assert!(matches!(
+                tex.test_level(0, 0).expect("level").data,
+                TexelData::U8(_)
+            ));
+        }
+        let vol_pixels = stored(&ctx, vol);
+        assert_eq!(vol_pixels.len(), 8);
+        for (i, px) in vol_pixels.iter().enumerate() {
+            let s = &source3d[i * 4..i * 4 + 4];
+            assert_close(*px, [u8f(s[0]), u8f(s[1]), u8f(s[2]), u8f(s[3])], 1e-6);
+        }
+
+        let arr = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D_ARRAY, arr);
+        ctx.tex_image_3d_from_rgba8(
+            constants::TEXTURE_2D_ARRAY,
+            0,
+            constants::RGB32F,
+            2,
+            2,
+            2,
+            constants::RGB,
+            constants::FLOAT,
+            2,
+            4,
+            &source3d,
+            false,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let tex = ctx.textures.get(&arr).expect("array texture");
+        assert_eq!(tex.level_format(0, 0), Some(TexFormat::Rgba32F));
+        assert_eq!(
+            tex.level_gl_format(0, 0),
+            Some((constants::RGB32F, constants::FLOAT))
+        );
+        assert_eq!(tex.level_depth(0, 0), 2);
+        assert_eq!(tex.level_bytes(0, 0), 8 * 4);
+        assert!(matches!(
+            tex.test_level(0, 0).expect("level").data,
+            TexelData::U8(_)
+        ));
+        let arr_pixels = stored(&ctx, arr);
+        assert_eq!(arr_pixels.len(), 8);
+        for (i, px) in arr_pixels.iter().enumerate() {
+            let s = &source3d[i * 4..i * 4 + 4];
+            assert_close(*px, [u8f(s[0]), u8f(s[1]), u8f(s[2]), 1.0], 1e-6);
+        }
+    }
+
+    #[test]
+    fn compact_rgba32f_promotes_on_non_byte_sub_image() {
+        let mut ctx = context();
+        let id = bind_2d(&mut ctx);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            constants::RGBA32F,
+            2,
+            1,
+            constants::RGBA,
+            constants::FLOAT,
+            None,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        ctx.tex_sub_image_2d_from_rgba8(
+            constants::TEXTURE_2D,
+            0,
+            0,
+            0,
+            2,
+            1,
+            constants::RGBA,
+            constants::FLOAT,
+            2,
+            1,
+            &[10, 20, 30, 255, 40, 50, 60, 128],
+            false,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        assert!(matches!(
+            ctx.textures
+                .get(&id)
+                .expect("texture")
+                .test_level(0, 0)
+                .expect("level")
+                .data,
+            TexelData::U8(_)
+        ));
+        let mut floats = Vec::new();
+        for v in [2.5f32, -1.25, 0.75, 1.0] {
+            floats.extend_from_slice(&v.to_le_bytes());
+        }
+        ctx.tex_sub_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            1,
+            0,
+            1,
+            1,
+            constants::RGBA,
+            constants::FLOAT,
+            &floats,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let tex = ctx.textures.get(&id).expect("texture");
+        assert_eq!(tex.level_format(0, 0), Some(TexFormat::Rgba32F));
+        assert_eq!(
+            tex.level_gl_format(0, 0),
+            Some((constants::RGBA32F, constants::FLOAT))
+        );
+        assert_eq!(tex.level_bytes(0, 0), 2 * 16);
+        assert!(matches!(
+            tex.test_level(0, 0).expect("level").data,
+            TexelData::F32(_)
+        ));
+        let sampled = copied_rgba32f(&ctx, id);
+        assert_close(sampled[0], [u8f(10), u8f(20), u8f(30), 1.0], 1e-6);
+        assert_eq!(sampled[1], [2.5, -1.25, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn compact_rgba32f_stress_stays_under_ten_mib() {
+        let mut ctx = context();
+        let side = 384usize;
+        let mut source = Vec::with_capacity(side * side * 4);
+        for i in 0..side * side {
+            source.extend_from_slice(&[
+                (i % 256) as u8,
+                ((i * 3) % 256) as u8,
+                ((i * 5) % 256) as u8,
+                ((i * 7) % 256) as u8,
+            ]);
+        }
+        for i in 0..12 {
+            let tex = ctx.create_texture();
+            ctx.bind_texture(constants::TEXTURE_2D, tex);
+            if i % 2 == 0 {
+                ctx.tex_image_2d_from_rgba8(
+                    constants::TEXTURE_2D,
+                    0,
+                    constants::RGBA32F,
+                    side as i32,
+                    side as i32,
+                    constants::RGBA,
+                    constants::FLOAT,
+                    side as u32,
+                    side as u32,
+                    &source,
+                    false,
+                );
+            } else {
+                ctx.tex_image_2d(
+                    constants::TEXTURE_2D,
+                    0,
+                    constants::RGBA32F,
+                    side as i32,
+                    side as i32,
+                    constants::RGBA,
+                    constants::FLOAT,
+                    None,
+                );
+                assert_eq!(ctx.get_error(), constants::NO_ERROR);
+                ctx.tex_sub_image_2d_from_rgba8(
+                    constants::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    side as i32,
+                    side as i32,
+                    constants::RGBA,
+                    constants::FLOAT,
+                    side as u32,
+                    side as u32,
+                    &source,
+                    false,
+                );
+            }
+            assert_eq!(ctx.get_error(), constants::NO_ERROR, "texture {i}");
+            let texture = ctx.textures.get(&tex).expect("texture");
+            assert_eq!(
+                texture.level_bytes(0, 0),
+                side * side * 4,
+                "texture {i} is 4 B/texel"
+            );
+            assert!(matches!(
+                texture.test_level(0, 0).expect("level").data,
+                TexelData::U8(_)
+            ));
+        }
+        assert!(
+            ctx.memory_used_bytes() < 10 * 1024 * 1024,
+            "12 compact RGBA32F textures retain {} bytes",
+            ctx.memory_used_bytes()
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 }

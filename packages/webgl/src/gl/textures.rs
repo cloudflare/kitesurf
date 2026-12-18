@@ -158,6 +158,15 @@ fn client_texel_bytes(format: u32, ty: TexDataType) -> usize {
     }
 }
 
+/// True when `format`/`dtype` decode into compact normalized `U8` texels.
+fn compact_u8_float_decodes(format: u32, dtype: TexDataType) -> bool {
+    dtype == TexDataType::UnsignedByte
+        && matches!(
+            format,
+            constants::RGBA | constants::RGB | constants::SRGB_EXT | constants::SRGB_ALPHA_EXT
+        )
+}
+
 /// Client bytes needed for a full upload, or `None` when unpack skip or row bounds overflow.
 fn required_unpack_bytes(
     width: u32,
@@ -790,6 +799,58 @@ impl GlContext {
         ty: u32,
         data: Option<&[u8]>,
     ) {
+        self.tex_image_2d_impl(
+            target_gl,
+            level,
+            internal_fmt,
+            width,
+            height,
+            format,
+            ty,
+            data,
+            false,
+        );
+    }
+
+    /// `texImage2D` from compact normalized byte data for an `RGBA32F`/`RGB32F` target.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tex_image_2d_compact_u8_float(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        internal_fmt: u32,
+        width: i32,
+        height: i32,
+        format: u32,
+        gl_ty: u32,
+        bytes: &[u8],
+    ) {
+        self.tex_image_2d_impl(
+            target_gl,
+            level,
+            internal_fmt,
+            width,
+            height,
+            format,
+            gl_ty,
+            Some(bytes),
+            true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tex_image_2d_impl(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        internal_fmt: u32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+        data: Option<&[u8]>,
+        compact_u8_float: bool,
+    ) {
         if self.lost() {
             return;
         }
@@ -853,7 +914,7 @@ impl GlContext {
             return;
         };
         let fmt = internal_tex_format(internal_fmt, format);
-        let dtype = match TexDataType::from_gl(ty) {
+        let parsed_dtype = match TexDataType::from_gl(ty) {
             Some(dtype) => dtype,
             // Depth uploads allocate float storage; their texels arrive via `upload_depth_f32`.
             None if fmt.is_depth()
@@ -865,6 +926,11 @@ impl GlContext {
                 self.set_error(constants::INVALID_ENUM);
                 return;
             }
+        };
+        let dtype = if compact_u8_float {
+            TexDataType::UnsignedByte
+        } else {
+            parsed_dtype
         };
         if let Some(bytes) = data {
             if width > 0 && height > 0 {
@@ -906,7 +972,13 @@ impl GlContext {
         // decoder packs narrow formats, so the budget charges the real packed size.
         let old = tex.level_bytes(face, level as usize);
         let old_total = tex.byte_size();
-        let new = Texture::estimate_stored_bytes(upload_w, upload_h, 1, fmt, format, dtype);
+        let new = if compact_u8_float || (data.is_none() && fmt == TexFormat::Rgba32F) {
+            (upload_w as usize)
+                .saturating_mul(upload_h as usize)
+                .saturating_mul(4)
+        } else {
+            Texture::estimate_stored_bytes(upload_w, upload_h, 1, fmt, format, dtype)
+        };
         if !self.fits_after_eviction(old, new, None) {
             self.set_error(constants::OUT_OF_MEMORY);
             return;
@@ -935,7 +1007,9 @@ impl GlContext {
         }
         if let Some(tex) = self.textures.get_mut(&id) {
             tex.set_level_gl_format(face, level as usize, internal_fmt, ty);
-            if data.is_none() && !format_validation::gl_internal_format_has_alpha(internal_fmt) {
+            if (data.is_none() || compact_u8_float)
+                && !format_validation::gl_internal_format_has_alpha(internal_fmt)
+            {
                 tex.set_level_opaque_alpha(face, level as usize);
             }
         }
@@ -1010,6 +1084,44 @@ impl GlContext {
         ty: u32,
         data: &[u8],
     ) {
+        self.tex_sub_image_2d_impl(
+            target_gl, level, x, y, width, height, format, ty, data, false,
+        );
+    }
+
+    /// `texSubImage2D` from compact normalized byte data for an `RGBA32F`/`RGB32F` level.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tex_sub_image_2d_compact_u8_float(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        gl_ty: u32,
+        bytes: &[u8],
+    ) {
+        self.tex_sub_image_2d_impl(
+            target_gl, level, x, y, width, height, format, gl_ty, bytes, true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tex_sub_image_2d_impl(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+        data: &[u8],
+        compact_u8_float: bool,
+    ) {
         if self.lost() {
             return;
         }
@@ -1039,9 +1151,14 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        let Some(dtype) = TexDataType::from_gl(ty) else {
+        let Some(parsed_dtype) = TexDataType::from_gl(ty) else {
             self.set_error(constants::INVALID_ENUM);
             return;
+        };
+        let dtype = if compact_u8_float {
+            TexDataType::UnsignedByte
+        } else {
+            parsed_dtype
         };
         let (internal, lvl_ifmt, lvl_ty) = {
             let Some(target) = self.textures.get(&id) else {
@@ -1088,18 +1205,21 @@ impl GlContext {
         for fbo_id in self.framebuffers_using_texture(id) {
             self.sync_framebuffer(fbo_id);
         }
-        // A partial write expands a packed level to 4 B/texel RGBA, so refuse the promotion
-        // before it allocates and charge the retained delta after it lands.
+        // A partial write expands a packed level to 4 B/texel RGBA, and a non-byte write
+        // promotes a compact U8 float level to F32; refuse both before either allocates.
+        let decodes_compact_u8 = compact_u8_float_decodes(format, dtype);
         let (old_total, extra) = {
             let Some(tex) = self.textures.get(&id) else {
                 return;
             };
-            (
-                tex.byte_size(),
-                tex.level_writable_extra_bytes(face, level as usize),
-            )
+            let level_index = level as usize;
+            let mut extra = tex.level_writable_extra_bytes(face, level_index);
+            if tex.level_is_compact_u8_float(face, level_index) && !decodes_compact_u8 {
+                extra = extra.saturating_add(tex.level_bytes(face, level_index).saturating_mul(3));
+            }
+            (tex.byte_size(), extra)
         };
-        if self.memory_bytes.saturating_add(extra) > self.max_memory_bytes {
+        if !self.fits_after_eviction(0, extra, None) {
             self.set_error(constants::OUT_OF_MEMORY);
             return;
         }
@@ -1346,6 +1466,62 @@ impl GlContext {
         ty: u32,
         data: Option<&[u8]>,
     ) {
+        self.tex_image_3d_impl(
+            target_gl,
+            level,
+            internal_fmt,
+            width,
+            height,
+            depth,
+            format,
+            ty,
+            data,
+            false,
+        );
+    }
+
+    /// `texImage3D` from compact normalized byte data for an `RGBA32F`/`RGB32F` target.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tex_image_3d_compact_u8_float(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        internal_fmt: u32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        gl_ty: u32,
+        bytes: &[u8],
+    ) {
+        self.tex_image_3d_impl(
+            target_gl,
+            level,
+            internal_fmt,
+            width,
+            height,
+            depth,
+            format,
+            gl_ty,
+            Some(bytes),
+            true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tex_image_3d_impl(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        internal_fmt: u32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        ty: u32,
+        data: Option<&[u8]>,
+        compact_u8_float: bool,
+    ) {
         if self.lost() {
             return;
         }
@@ -1387,7 +1563,7 @@ impl GlContext {
             return;
         }
         let fmt = internal_tex_format(internal_fmt, format);
-        let dtype = match TexDataType::from_gl(ty) {
+        let parsed_dtype = match TexDataType::from_gl(ty) {
             Some(dtype) => dtype,
             None if fmt.is_depth()
                 && matches!(ty, constants::UNSIGNED_SHORT | constants::UNSIGNED_INT) =>
@@ -1398,6 +1574,11 @@ impl GlContext {
                 self.set_error(constants::INVALID_ENUM);
                 return;
             }
+        };
+        let dtype = if compact_u8_float {
+            TexDataType::UnsignedByte
+        } else {
+            parsed_dtype
         };
         let (w, h, d) = (width as u32, height as u32, depth as u32);
         if let Some(bytes) = data {
@@ -1420,7 +1601,11 @@ impl GlContext {
         let old = tex.level_bytes(0, level as usize);
         let old_total = tex.byte_size();
         // Charge the packed stored size, which is 4 B/texel for depth and narrow formats.
-        let new = Texture::estimate_stored_bytes(w, h, d, fmt, format, dtype);
+        let new = if compact_u8_float || (data.is_none() && fmt == TexFormat::Rgba32F) {
+            Self::volume_bytes(w, h, d, 4)
+        } else {
+            Texture::estimate_stored_bytes(w, h, d, fmt, format, dtype)
+        };
         if !self.fits_after_eviction(old, new, None) {
             self.set_error(constants::OUT_OF_MEMORY);
             return;
@@ -1441,7 +1626,9 @@ impl GlContext {
         }
         if let Some(tex) = self.textures.get_mut(&id) {
             tex.set_level_gl_format(0, level as usize, internal_fmt, ty);
-            if data.is_none() && !format_validation::gl_internal_format_has_alpha(internal_fmt) {
+            if (data.is_none() || compact_u8_float)
+                && !format_validation::gl_internal_format_has_alpha(internal_fmt)
+            {
                 tex.set_level_opaque_alpha(0, level as usize);
             }
         }
@@ -1467,6 +1654,48 @@ impl GlContext {
         ty: u32,
         data: &[u8],
     ) {
+        self.tex_sub_image_3d_impl(
+            target_gl, level, x, y, z, width, height, depth, format, ty, data, false,
+        );
+    }
+
+    /// `texSubImage3D` from compact normalized byte data for an `RGBA32F`/`RGB32F` level.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tex_sub_image_3d_compact_u8_float(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        gl_ty: u32,
+        bytes: &[u8],
+    ) {
+        self.tex_sub_image_3d_impl(
+            target_gl, level, x, y, z, width, height, depth, format, gl_ty, bytes, true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tex_sub_image_3d_impl(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        ty: u32,
+        data: &[u8],
+        compact_u8_float: bool,
+    ) {
         if self.lost() {
             return;
         }
@@ -1485,9 +1714,14 @@ impl GlContext {
         let Some(id) = self.volume_target(target_gl) else {
             return;
         };
-        let Some(dtype) = TexDataType::from_gl(ty) else {
+        let Some(parsed_dtype) = TexDataType::from_gl(ty) else {
             self.set_error(constants::INVALID_ENUM);
             return;
+        };
+        let dtype = if compact_u8_float {
+            TexDataType::UnsignedByte
+        } else {
+            parsed_dtype
         };
         let (internal, lvl_ifmt, lvl_ty) = {
             let Some(tex) = self.textures.get(&id) else {
@@ -1522,18 +1756,21 @@ impl GlContext {
         for fbo_id in self.framebuffers_using_texture(id) {
             self.sync_framebuffer(fbo_id);
         }
-        // A partial write expands a packed level to 4 B/texel RGBA, so refuse the promotion
-        // before it allocates and charge the retained delta after it lands.
+        // A partial write expands a packed level to 4 B/texel RGBA, and a non-byte write
+        // promotes a compact U8 float level to F32; refuse both before either allocates.
+        let decodes_compact_u8 = compact_u8_float_decodes(format, dtype);
         let (old_total, extra) = {
             let Some(tex) = self.textures.get(&id) else {
                 return;
             };
-            (
-                tex.byte_size(),
-                tex.level_writable_extra_bytes(0, level as usize),
-            )
+            let level_index = level as usize;
+            let mut extra = tex.level_writable_extra_bytes(0, level_index);
+            if tex.level_is_compact_u8_float(0, level_index) && !decodes_compact_u8 {
+                extra = extra.saturating_add(tex.level_bytes(0, level_index).saturating_mul(3));
+            }
+            (tex.byte_size(), extra)
         };
-        if self.memory_bytes.saturating_add(extra) > self.max_memory_bytes {
+        if !self.fits_after_eviction(0, extra, None) {
             self.set_error(constants::OUT_OF_MEMORY);
             return;
         }

@@ -388,6 +388,20 @@ pub(super) fn decode_stores_f32(internal: TexFormat, integer_src: bool, ty: TexD
         )
 }
 
+/// True when an `Rgba32F` upload stores normalized RGBA/RGB bytes as compact `U8` texels.
+pub(super) fn compact_rgba32f_source(
+    internal: TexFormat,
+    src_format: u32,
+    ty: TexDataType,
+) -> bool {
+    internal == TexFormat::Rgba32F
+        && ty == TexDataType::UnsignedByte
+        && matches!(
+            SrcFormat::from_gl(src_format),
+            Some(SrcFormat::Rgba | SrcFormat::Rgb)
+        )
+}
+
 /// Client bytes that already are the stored RGBA texels, with no unpack transform applied.
 /// Only a plain top-down `RGBA` upload of `RGBA8`/`RGBA32F` qualifies: `flip_y`,
 /// `premultiply_alpha`, a row length or any skip would move bytes, and a padded row stride
@@ -465,7 +479,11 @@ pub(super) fn decode_src_texels(
     let depth = depth.max(1);
     let integer = src.is_integer() || internal.is_integer();
     let depth_src = src.is_depth();
-    let float_out = decode_stores_f32(internal, src.is_integer(), ty);
+    let compact_u8_float = internal == TexFormat::Rgba32F
+        && (bytes.is_none()
+            || (ty == TexDataType::UnsignedByte
+                && matches!(src, SrcFormat::Rgba | SrcFormat::Rgb)));
+    let float_out = !compact_u8_float && decode_stores_f32(internal, src.is_integer(), ty);
     let comps = src.channels();
     let (_, comp_bytes, packed) = type_layout(comps, ty);
     // A packed 24:8 `DEPTH_STENCIL` texel is one 32-bit word, not four channels.
@@ -533,6 +551,9 @@ pub(super) fn decode_src_texels(
     let texels = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(depth as usize);
+    if internal == TexFormat::Rgba32F && bytes.is_none() {
+        return Ok(TexelData::U8(vec![0; texels.saturating_mul(4)]));
+    }
     let mut out = if internal == TexFormat::R32F {
         TexelData::R32F(vec![0.0; texels])
     } else if internal == TexFormat::Rg32F {
@@ -549,7 +570,10 @@ pub(super) fn decode_src_texels(
     if !float_out
         && !integer
         && !depth_src
-        && matches!(internal, TexFormat::Rgba8 | TexFormat::Srgb8Alpha8)
+        && matches!(
+            internal,
+            TexFormat::Rgba8 | TexFormat::Srgb8Alpha8 | TexFormat::Rgba32F
+        )
         && src == SrcFormat::Rgba
         && ty == TexDataType::UnsignedByte
         && !unpack.premultiply_alpha

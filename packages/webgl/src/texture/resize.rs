@@ -94,7 +94,12 @@ pub(super) fn zeroed_mip_target(
     {
         return zeroed_for_format(width, height, depth, format);
     }
-    zeroed_texels_depth(width, height, depth, src.stores_float())
+    zeroed_texels_depth(
+        width,
+        height,
+        depth,
+        src.stores_float() || format.is_float(),
+    )
 }
 
 /// True when a linear U8 RGBA level can use the even-dimension SIMD box filter.

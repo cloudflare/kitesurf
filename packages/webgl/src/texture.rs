@@ -665,6 +665,18 @@ impl MipLevel {
         (h - 1 - row) * w + (index - row * w)
     }
 
+    /// Expands a compact U8 `Rgba32F` level to `F32` texels so arbitrary floats can be stored.
+    pub(crate) fn promote_u8_to_f32(&mut self) {
+        if self.format != TexFormat::Rgba32F {
+            return;
+        }
+        let values: Vec<f32> = match &self.data {
+            TexelData::U8(bytes) => bytes.iter().map(|&b| b as f32 * (1.0 / 255.0)).collect(),
+            _ => return,
+        };
+        self.data = TexelData::F32(Rc::new(values));
+    }
+
     /// Swaps the stored rows into GL bottom-up order and clears `y_flipped`. Partial writes,
     /// mipmap generation and non-flip-aware reads call this before touching the texels.
     pub(crate) fn ensure_gl_orientation(&mut self) {

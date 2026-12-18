@@ -821,12 +821,14 @@ pub(super) fn allocate_storage_fmt_keeps_the_srgb_tag() {
         .allocate_storage_fmt(1, 1, 1, TexFormat::Rgba32F)
         .expect("storage");
     assert_eq!(float.level_format(0, 0), Some(TexFormat::Rgba32F));
-    assert!(float.is_float_or_int_level(0, 0));
+    assert_eq!(float.level_bytes(0, 0), 4);
+    assert!(!float.is_float_or_int_level(0, 0));
     assert!(!float.is_float_or_int_level(0, 1));
     let mut legacy = Texture::new(TextureTarget::Tex2D);
     legacy.allocate_storage(1, 2, 2, true).expect("storage");
     assert_eq!(legacy.level_format(0, 0), Some(TexFormat::Rgba32F));
-    assert!(legacy.is_float_or_int_level(0, 0));
+    assert_eq!(legacy.level_bytes(0, 0), 2 * 2 * 4);
+    assert!(!legacy.is_float_or_int_level(0, 0));
     assert_eq!(Texture::new(TextureTarget::Tex2D).level_format(0, 0), None);
 }
 
@@ -929,9 +931,10 @@ pub(super) fn storage_bytes_per_texel_matches_the_decoder() {
             TexFormat::Rgba32F,
             0x1908,
             TexDataType::UnsignedByte,
-            16,
-            true,
+            4,
+            false,
         ),
+        (TexFormat::Rgba32F, 0x1908, TexDataType::Float, 16, true),
         (TexFormat::R32F, 0x1903, TexDataType::Float, 4, true),
         (TexFormat::Rg32F, 0x8227, TexDataType::Float, 8, true),
         (

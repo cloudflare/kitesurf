@@ -314,6 +314,9 @@ pub(super) fn zeroed_for_format(
     if format.stores_f16() {
         return TexelData::F16(vec![0u16; texels * 4]);
     }
+    if format == TexFormat::Rgba32F {
+        return TexelData::U8(vec![0; texels * 4]);
+    }
     if format.is_u8_integer() {
         return zeroed_u8_integer(width, height, depth, format);
     }
@@ -434,7 +437,7 @@ pub(super) fn stored_level_bytes(format: TexFormat, texels: usize) -> usize {
 /// Packs one large opaque diffuse level to RGB565, or `None` when it stays expanded.
 #[inline(never)]
 pub(super) fn pack_rgb565_level(level: &MipLevel) -> Option<Vec<u16>> {
-    if level.format.is_u8_integer() {
+    if level.format.is_u8_integer() || level.format.is_float() {
         return None;
     }
     match &level.data {

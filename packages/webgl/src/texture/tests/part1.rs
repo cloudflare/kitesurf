@@ -1244,10 +1244,32 @@ pub(super) fn rgba16f_levels_store_half_floats_at_eight_bytes_per_texel() {
         Texture::storage_bytes_per_texel(TexFormat::Rgba16F, 0x1908, TexDataType::HalfFloat),
         8
     );
-    // Negative control: full-float storage stays 16 B/texel.
+    // Zeroed RGBA32F storage is compact U8 (4 B/texel); real Float uploads stay 16.
     assert_eq!(
         Texture::estimate_storage_level_bytes(2048, 1024, 1, TexFormat::Rgba32F),
+        bytes / 2
+    );
+    assert_eq!(
+        Texture::estimate_stored_bytes(
+            2048,
+            1024,
+            1,
+            TexFormat::Rgba32F,
+            0x1908,
+            TexDataType::Float
+        ),
         2 * bytes
+    );
+    assert_eq!(
+        Texture::estimate_stored_bytes(
+            2048,
+            1024,
+            1,
+            TexFormat::Rgba32F,
+            0x1908,
+            TexDataType::UnsignedByte
+        ),
+        bytes / 2
     );
 }
 
