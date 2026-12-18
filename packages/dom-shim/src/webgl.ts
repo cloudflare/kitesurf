@@ -447,6 +447,37 @@ function isBufferTarget(target: number): boolean {
   }
 }
 
+// Bytes per component for a valid vertexAttribPointer type, or 0 for invalid types.
+function attribTypeBytes(type: number, webgl2: boolean): number {
+  switch (type) {
+    case C1.BYTE:
+    case C1.UNSIGNED_BYTE:
+      return 1;
+    case C1.SHORT:
+    case C1.UNSIGNED_SHORT:
+      return 2;
+    case C1.HALF_FLOAT:
+      return webgl2 ? 2 : 0;
+    case C1.FLOAT:
+    case C1.INT:
+    case C1.UNSIGNED_INT:
+      return webgl2 || type === C1.FLOAT ? 4 : 0;
+    case C2.INT_2_10_10_10_REV:
+    case C2.UNSIGNED_INT_2_10_10_10_REV:
+      return webgl2 ? 4 : 0;
+    default:
+      return 0;
+  }
+}
+
+type WebGLColorSpace = "srgb" | "display-p3";
+
+function webGLColorSpaceOf(value: unknown): WebGLColorSpace {
+  const text = String(value);
+  if (text === "srgb" || text === "display-p3") return text;
+  throw new TypeError("WebGL color space must be 'srgb' or 'display-p3'.");
+}
+
 // Whether Rust `BlendFactor::from_gl` accepts this factor.
 function isBlendFactor(value: number): boolean {
   return (
@@ -616,12 +647,33 @@ export class WebGLTransformFeedback extends WebGLObject {
 
 export class WebGLUniformLocation {
   #location: number;
-  constructor(token: symbol, location: number) {
+  #program: WebGLProgram | null;
+  #linkGen: number;
+  #context: WebGlContextBase | null;
+  constructor(
+    token: symbol,
+    location: number,
+    program: WebGLProgram | null = null,
+    linkGen = 0,
+    context: WebGlContextBase | null = null,
+  ) {
     if (token !== CTOR) throw new TypeError("Illegal constructor");
     this.#location = location | 0;
+    this.#program = program;
+    this.#linkGen = linkGen;
+    this.#context = context;
   }
   static locationOf(value: unknown): number {
     return value instanceof WebGLUniformLocation ? value.#location : -1;
+  }
+  static programOf(location: WebGLUniformLocation): WebGLProgram | null {
+    return location.#program;
+  }
+  static linkGenOf(location: WebGLUniformLocation): number {
+    return location.#linkGen;
+  }
+  static contextOf(location: WebGLUniformLocation): WebGlContextBase | null {
+    return location.#context;
   }
 }
 
@@ -671,10 +723,28 @@ export interface WebGLContextEventInit extends Idl.EventInit {
   statusMessage?: string;
 }
 
+function webGLContextEventArgs(
+  type: string,
+  init: WebGLContextEventInit | undefined,
+  argc: number,
+): [string, WebGLContextEventInit | undefined] {
+  if (argc < 1) {
+    throw new TypeError(
+      "Failed to construct 'WebGLContextEvent': 1 argument required, but only 0 present.",
+    );
+  }
+  if (init !== undefined && init !== null && typeof init !== "object") {
+    throw new TypeError(
+      "Failed to construct 'WebGLContextEvent': parameter 2 is not of type 'WebGLContextEventInit'.",
+    );
+  }
+  return [type, init];
+}
+
 export class WebGLContextEvent extends KsEvent {
   #statusMessage: string;
   constructor(type: string, init?: WebGLContextEventInit) {
-    super(type, init);
+    super(...webGLContextEventArgs(type, init, arguments.length));
     this.#statusMessage = init && typeof init.statusMessage === "string" ? init.statusMessage : "";
   }
   get statusMessage(): string {
@@ -1277,6 +1347,7 @@ interface WebGlShared {
   ): void;
   vertexAttribDivisor(index: number, divisor: number): void;
   drawBuffers(buffers: ArrayLike<number>): void;
+  validateUniformLocation(location: unknown): number | null;
   upload(
     target: number,
     level: number,
@@ -1384,11 +1455,18 @@ class WebGlContextBase {
   #vaoId: number = 0;
   #boundTextures = new Map<number, number>();
   #boundBuffers = new Map<number, number>();
+  #bufferUsage = new WeakMap<WebGLBuffer, number>();
   #pixelStore = new Map<number, number>();
   #linkedPrograms = new WeakSet<object>();
+  #programLinkGen = new WeakMap<WebGLProgram, number>();
+  #ownedPrograms = new WeakSet<WebGLProgram>();
+  #linkGeneration = 0;
+  #currentProgram: WebGLProgram | null = null;
   #shaderSources = new WeakMap<object, string>();
   #shaderTypes = new WeakMap<object, number>();
   #attached = new WeakMap<object, Set<object>>();
+  #drawingBufferColorSpace: WebGLColorSpace = "srgb";
+  #unpackColorSpace: WebGLColorSpace = "srgb";
   #pushNow: () => void;
   #shared: WebGlShared | null = null;
 
@@ -1458,6 +1536,26 @@ class WebGlContextBase {
     return this.#height;
   }
 
+  get drawingBufferFormat(): number {
+    return C2.RGBA8;
+  }
+
+  get drawingBufferColorSpace(): WebGLColorSpace {
+    return this.#drawingBufferColorSpace;
+  }
+
+  set drawingBufferColorSpace(value: string) {
+    this.#drawingBufferColorSpace = webGLColorSpaceOf(value);
+  }
+
+  get unpackColorSpace(): WebGLColorSpace {
+    return this.#unpackColorSpace;
+  }
+
+  set unpackColorSpace(value: string) {
+    this.#unpackColorSpace = webGLColorSpaceOf(value);
+  }
+
   /** The shared state a WebGL 2 context reaches, because it cannot read this class's #private. */
   get __ksBase(): WebGlShared {
     this.#shared ??= this.#makeShared();
@@ -1508,6 +1606,7 @@ class WebGlContextBase {
     this.#blendEqAlpha = SHADOW_UNKNOWN;
     this.#activeTexture = SHADOW_UNKNOWN;
     this.#program = SHADOW_UNKNOWN;
+    this.#currentProgram = null;
     this.#vaoId = SHADOW_UNKNOWN;
     this.#boundTextures.clear();
     this.#boundBuffers.clear();
@@ -1642,6 +1741,7 @@ class WebGlContextBase {
         self.#drawElementsInstanced(mode, count, type, offset, instanceCount),
       vertexAttribDivisor: (index, divisor) => self.#vertexAttribDivisor(index, divisor),
       drawBuffers: (buffers) => self.#drawBuffers(buffers),
+      validateUniformLocation: (location) => self.#validateUniformLocation(location),
       upload: (
         target,
         level,
@@ -1857,6 +1957,73 @@ class WebGlContextBase {
     if (at < 0 || at >= MAX_VERTEX_ATTRIBS) return null;
     while (this.#attribs.length <= at) this.#attribs.push(newAttrib());
     return this.#attribs[at];
+  }
+
+  #validBufferUsage(usage: number): boolean {
+    switch (usage) {
+      case C1.STREAM_DRAW:
+      case C1.STATIC_DRAW:
+      case C1.DYNAMIC_DRAW:
+        return true;
+      case C2.STREAM_READ:
+      case C2.STREAM_COPY:
+      case C2.STATIC_READ:
+      case C2.STATIC_COPY:
+      case C2.DYNAMIC_READ:
+      case C2.DYNAMIC_COPY:
+        return this.#webgl2;
+      default:
+        return false;
+    }
+  }
+
+  #boundBufferFor(target: number): WebGLBuffer | null {
+    const key = target >>> 0;
+    if (key === C1.ARRAY_BUFFER) return this.#arrayBuffer;
+    if (this.#webgl2) {
+      const tracked = this.#uniformBuffers.get(key);
+      if (tracked !== undefined) return tracked;
+    }
+    const id = this.#boundBuffers.get(key);
+    if (id === undefined || id === 0) return null;
+    const bound = this.#handlesById.get(id);
+    return bound instanceof WebGLBuffer ? bound : null;
+  }
+
+  #recordBufferUsage(target: number, usage: number): void {
+    const bound = this.#boundBufferFor(target);
+    if (bound !== null) this.#bufferUsage.set(bound, usage);
+  }
+
+  #isCurrentProgram(program: WebGLProgram): boolean {
+    if (this.#currentProgram === program) return true;
+    if (this.#program === SHADOW_UNKNOWN) {
+      return this.#binding(C1.CURRENT_PROGRAM) === program;
+    }
+    return false;
+  }
+
+  // Null and undefined locations are silent no-ops; legacy non-location objects keep -1.
+  #validateUniformLocation(location: unknown): number | null {
+    if (location === null || location === undefined) return null;
+    if (!(location instanceof WebGLUniformLocation)) {
+      return WebGLUniformLocation.locationOf(location);
+    }
+    if (WebGLUniformLocation.contextOf(location) !== this) {
+      this.#setError(C1.INVALID_OPERATION);
+      return null;
+    }
+    const program = WebGLUniformLocation.programOf(location);
+    if (program === null || !this.#isCurrentProgram(program)) {
+      this.#setError(C1.INVALID_OPERATION);
+      return null;
+    }
+    if (WebGLUniformLocation.linkGenOf(location) !== (this.#programLinkGen.get(program) ?? 0)) {
+      this.#setError(C1.INVALID_OPERATION);
+      return null;
+    }
+    const loc = WebGLUniformLocation.locationOf(location);
+    return loc >= 0 ? loc : null;
   }
 
   // A <canvas> source may still hold queued 2D or WebGL commands; drain them before the read.
@@ -2484,15 +2651,17 @@ class WebGlContextBase {
     const validTarget =
       t === C1.FRAMEBUFFER ||
       (this.#webgl2 && (t === C2.READ_FRAMEBUFFER || t === C2.DRAW_FRAMEBUFFER));
-    if (validTarget) {
-      if (this.#webgl2 && t === C2.READ_FRAMEBUFFER) this.#readFramebuffer = value;
-      else if (this.#webgl2 && t === C2.DRAW_FRAMEBUFFER) this.#framebuffer = value;
-      else {
-        this.#framebuffer = value;
-        this.#readFramebuffer = value;
-      }
-      if (value !== null && this.#live.has(value)) this.#everBound.add(value);
+    if (!validTarget) {
+      this.#setError(C1.INVALID_ENUM);
+      return;
     }
+    if (this.#webgl2 && t === C2.READ_FRAMEBUFFER) this.#readFramebuffer = value;
+    else if (this.#webgl2 && t === C2.DRAW_FRAMEBUFFER) this.#framebuffer = value;
+    else {
+      this.#framebuffer = value;
+      this.#readFramebuffer = value;
+    }
+    if (value !== null && this.#live.has(value)) this.#everBound.add(value);
     this.#b().bindFramebuffer(target, nameOf(value));
   }
 
@@ -2508,12 +2677,15 @@ class WebGlContextBase {
   bindTexture(target: number, texture: unknown): void {
     const value = texture instanceof WebGLTexture ? texture : null;
     const id = nameOf(value);
-    const slot = textureSlot(target >>> 0);
-    const unit = this.#activeUnit();
-    if (slot < 0) {
-      this.#b().bindTexture(target, id);
+    const key = target >>> 0;
+    const slot = textureSlot(key);
+    const validTarget =
+      slot >= 0 && (this.#webgl2 || key === C1.TEXTURE_2D || key === C1.TEXTURE_CUBE_MAP);
+    if (!validTarget) {
+      this.#setError(C1.INVALID_ENUM);
       return;
     }
+    const unit = this.#activeUnit();
     const prevSlot = value !== null ? this.#textureSlots.get(value) : undefined;
     const targetOk = prevSlot === undefined || prevSlot === slot;
     const valid = id === 0 || (value !== null && this.#live.has(value) && targetOk);
@@ -2636,9 +2808,39 @@ class WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
+    const usageValue = (usage ?? 0) >>> 0;
+    if (!this.#validBufferUsage(usageValue)) {
+      this.#setError(C1.INVALID_ENUM);
+      return;
+    }
+    if (data === null || data === undefined) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
     const cmd = this.#b();
     if (typeof data === "number") {
-      cmd.bufferDataZeroed(target, data);
+      if (data < 0 || !Number.isFinite(data)) {
+        this.#setError(C1.INVALID_VALUE);
+        return;
+      }
+      cmd.bufferDataZeroed(target, Math.trunc(data));
+      this.#recordBufferUsage(target, usageValue);
+      return;
+    }
+    if (typeof data === "string" || typeof data === "boolean" || Array.isArray(data)) {
+      const converted = Number(data);
+      if (!Number.isFinite(converted)) {
+        cmd.bufferDataZeroed(target, 0);
+        this.#recordBufferUsage(target, usageValue);
+        return;
+      }
+      const size = Math.trunc(converted);
+      if (size < 0) {
+        this.#setError(C1.INVALID_VALUE);
+        return;
+      }
+      cmd.bufferDataZeroed(target, size);
+      this.#recordBufferUsage(target, usageValue);
       return;
     }
     const direct =
@@ -2650,13 +2852,18 @@ class WebGlContextBase {
         boaElemOffset(srcOffset),
         boaElemCount(srcLength),
       );
-    if (direct) return;
+    if (direct) {
+      this.#recordBufferUsage(target, usageValue);
+      return;
+    }
     const bytes = bytesOf(data, srcOffset, srcLength);
     if (!bytes) {
       cmd.bufferDataZeroed(target, 0);
+      this.#recordBufferUsage(target, usageValue);
       return;
     }
     cmd.bufferData(target, bytes);
+    this.#recordBufferUsage(target, usageValue);
   }
 
   bufferSubData(
@@ -2801,7 +3008,9 @@ class WebGlContextBase {
   }
 
   createProgram(): WebGLProgram | null {
-    return this.#track(new WebGLProgram(CTOR, this.#create(KIND_PROGRAM, 0)));
+    const program = new WebGLProgram(CTOR, this.#create(KIND_PROGRAM, 0));
+    this.#ownedPrograms.add(program);
+    return this.#track(program);
   }
 
   createRenderbuffer(): WebGLRenderbuffer | null {
@@ -2840,6 +3049,7 @@ class WebGlContextBase {
 
   deleteProgram(program: unknown): void {
     if (program instanceof WebGLProgram) this.#linkedPrograms.delete(program);
+    if (program === this.#currentProgram) this.#currentProgram = null;
     this.#program = SHADOW_UNKNOWN;
     this.#destroy(program, KIND_PROGRAM);
   }
@@ -3032,12 +3242,35 @@ class WebGlContextBase {
     }
   }
 
-  getBufferParameter(target: number, pname: number): number {
-    if (!this.#syncReady()) return 0;
+  getBufferParameter(target: number, pname: number): number | null {
+    if (!this.#syncReady()) return null;
+    const t = toInt(target);
+    const key = t >>> 0;
+    const validTarget =
+      isBufferTarget(key) &&
+      (this.#webgl2 || key === C1.ARRAY_BUFFER || key === C1.ELEMENT_ARRAY_BUFFER);
+    if (!validTarget) {
+      this.#setError(C1.INVALID_ENUM);
+      return null;
+    }
+    const name = toInt(pname);
+    if (name !== C1.BUFFER_SIZE && name !== C1.BUFFER_USAGE) {
+      this.#setError(C1.INVALID_ENUM);
+      return null;
+    }
+    const bound = this.#boundBufferFor(key);
+    if (bound === null) {
+      this.#setError(C1.INVALID_OPERATION);
+      return null;
+    }
+    if (name === C1.BUFFER_USAGE) {
+      return this.#bufferUsage.get(bound) ?? C1.STATIC_DRAW;
+    }
     try {
-      return bridge().webglGetBufferParameter(this.#id, toInt(target), toInt(pname)) | 0;
+      const value = bridge().webglGetBufferParameter(this.#id, t, name) | 0;
+      return this.#lost ? null : value;
     } catch {
-      return 0;
+      return this.#lost ? null : 0;
     }
   }
 
@@ -3310,6 +3543,17 @@ class WebGlContextBase {
   getUniform(program: unknown, location: unknown): unknown {
     if (!(program instanceof WebGLProgram) || !this.#live.has(program)) return null;
     if (!(location instanceof WebGLUniformLocation)) return null;
+    if (
+      WebGLUniformLocation.contextOf(location) !== this ||
+      WebGLUniformLocation.programOf(location) !== program
+    ) {
+      this.#setError(C1.INVALID_OPERATION);
+      return null;
+    }
+    if (WebGLUniformLocation.linkGenOf(location) !== (this.#programLinkGen.get(program) ?? 0)) {
+      this.#setError(C1.INVALID_OPERATION);
+      return null;
+    }
     const loc = WebGLUniformLocation.locationOf(location);
     if (loc < 0) return null;
     const handle = bridge();
@@ -3324,9 +3568,40 @@ class WebGlContextBase {
 
   getUniformLocation(program: unknown, name: string): WebGLUniformLocation | null {
     if (!this.#syncReady()) return null;
+    if (!(program instanceof WebGLProgram)) {
+      this.#setError(C1.INVALID_VALUE);
+      return null;
+    }
+    if (!this.#ownedPrograms.has(program)) {
+      this.#setError(C1.INVALID_OPERATION);
+      return null;
+    }
+    if (!this.#live.has(program)) {
+      this.#setError(C1.INVALID_VALUE);
+      return null;
+    }
+    if (!this.#linkedPrograms.has(program)) {
+      this.#setError(C1.INVALID_OPERATION);
+      return null;
+    }
+    const text = String(name);
+    const maxLength = this.#webgl2 ? 1024 : 256;
+    if (text.length > maxLength || /[^\x00-\x7f]/.test(text)) {
+      this.#setError(C1.INVALID_VALUE);
+      return null;
+    }
+    if (text.startsWith("gl_")) return null;
     try {
-      const location = bridge().webglGetUniformLocation(this.#id, nameOf(program), String(name));
-      return location >= 0 ? new WebGLUniformLocation(CTOR, location) : null;
+      const location = bridge().webglGetUniformLocation(this.#id, nameOf(program), text);
+      return location >= 0
+        ? new WebGLUniformLocation(
+            CTOR,
+            location,
+            program,
+            this.#programLinkGen.get(program) ?? 0,
+            this,
+          )
+        : null;
     } catch {
       return null;
     }
@@ -3466,6 +3741,10 @@ class WebGlContextBase {
 
   linkProgram(program: unknown): void {
     if (!this.#syncReady()) return;
+    this.#linkGeneration += 1;
+    if (program instanceof WebGLProgram) {
+      this.#programLinkGen.set(program, this.#linkGeneration);
+    }
     try {
       bridge().webglLinkProgram(this.#id, nameOf(program));
     } catch {}
@@ -3907,7 +4186,8 @@ class WebGlContextBase {
   }
 
   uniform1f(location: unknown, x: number): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     const values = floatScratchViews[1];
     values[0] = Number(x);
     this.#uniformBytes(WEBGL_CMD_OP.UNIFORM1FV, loc, -1, floatScratchBytes[1]);
@@ -3919,12 +4199,14 @@ class WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     this.#uniformFloatValues(WEBGL_CMD_OP.UNIFORM1FV, loc, -1, data, srcOffset, srcLength);
   }
 
   uniform1i(location: unknown, x: number): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     const values = intScratchViews[1];
     values[0] = toInt(x);
     this.#uniformIntBytes(WEBGL_CMD_OP.UNIFORM1IV, loc, intScratchBytes[1]);
@@ -3936,12 +4218,14 @@ class WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     this.#uniformIntValues(WEBGL_CMD_OP.UNIFORM1IV, loc, data, srcOffset, srcLength);
   }
 
   uniform2f(location: unknown, x: number, y: number): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     const vx = Number(x);
     const vy = Number(y);
     const values = floatScratchViews[2];
@@ -3956,12 +4240,14 @@ class WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     this.#uniformFloatValues(WEBGL_CMD_OP.UNIFORM2FV, loc, -1, data, srcOffset, srcLength);
   }
 
   uniform2i(location: unknown, x: number, y: number): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     const vx = toInt(x);
     const vy = toInt(y);
     const values = intScratchViews[2];
@@ -3976,12 +4262,14 @@ class WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     this.#uniformIntValues(WEBGL_CMD_OP.UNIFORM2IV, loc, data, srcOffset, srcLength);
   }
 
   uniform3f(location: unknown, x: number, y: number, z: number): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     const vx = Number(x);
     const vy = Number(y);
     const vz = Number(z);
@@ -3998,12 +4286,14 @@ class WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     this.#uniformFloatValues(WEBGL_CMD_OP.UNIFORM3FV, loc, -1, data, srcOffset, srcLength);
   }
 
   uniform3i(location: unknown, x: number, y: number, z: number): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     const vx = toInt(x);
     const vy = toInt(y);
     const vz = toInt(z);
@@ -4020,12 +4310,14 @@ class WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     this.#uniformIntValues(WEBGL_CMD_OP.UNIFORM3IV, loc, data, srcOffset, srcLength);
   }
 
   uniform4f(location: unknown, x: number, y: number, z: number, w: number): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     const vx = Number(x);
     const vy = Number(y);
     const vz = Number(z);
@@ -4044,12 +4336,14 @@ class WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     this.#uniformFloatValues(WEBGL_CMD_OP.UNIFORM4FV, loc, -1, data, srcOffset, srcLength);
   }
 
   uniform4i(location: unknown, x: number, y: number, z: number, w: number): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     const vx = toInt(x);
     const vy = toInt(y);
     const vz = toInt(z);
@@ -4068,7 +4362,8 @@ class WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     this.#uniformIntValues(WEBGL_CMD_OP.UNIFORM4IV, loc, data, srcOffset, srcLength);
   }
 
@@ -4079,7 +4374,12 @@ class WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    if (!this.#webgl2 && Boolean(transpose)) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     this.#uniformFloatValues(
       WEBGL_CMD_OP.UNIFORM_MATRIX2FV,
       loc,
@@ -4097,7 +4397,12 @@ class WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    if (!this.#webgl2 && Boolean(transpose)) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     this.#uniformFloatValues(
       WEBGL_CMD_OP.UNIFORM_MATRIX3FV,
       loc,
@@ -4115,7 +4420,12 @@ class WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    const loc = WebGLUniformLocation.locationOf(location);
+    if (!this.#webgl2 && Boolean(transpose)) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
+    const loc = this.#validateUniformLocation(location);
+    if (loc === null) return;
     this.#uniformFloatValues(
       WEBGL_CMD_OP.UNIFORM_MATRIX4FV,
       loc,
@@ -4133,8 +4443,10 @@ class WebGlContextBase {
     this.#b().useProgram(id);
     if (id === 0) {
       this.#program = 0;
+      this.#currentProgram = null;
     } else if (handle !== null && this.#live.has(handle) && this.#linkedPrograms.has(handle)) {
       this.#program = id;
+      this.#currentProgram = handle;
     }
   }
 
@@ -4193,22 +4505,47 @@ class WebGlContextBase {
     stride: number,
     offset: number,
   ): void {
+    const ty = toInt(type);
+    const compSize = attribTypeBytes(ty, this.#webgl2);
+    if (compSize === 0) {
+      this.#setError(C1.INVALID_ENUM);
+      return;
+    }
+    const sizeValue = toInt(size);
+    if (sizeValue < 1 || sizeValue > 4) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
+    const strideValue = toInt(stride);
+    if (strideValue < 0 || strideValue > 255) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
+    const offsetValue = toInt(offset);
+    if (offsetValue < 0) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
+    if (offsetValue % compSize !== 0 || strideValue % compSize !== 0) {
+      this.#setError(C1.INVALID_OPERATION);
+      return;
+    }
     const attrib = this.#attrib(index);
     if (attrib) {
-      attrib.size = toInt(size);
-      attrib.type = toInt(type);
+      attrib.size = sizeValue;
+      attrib.type = ty;
       attrib.normalized = !!normalized;
-      attrib.stride = toInt(stride);
-      attrib.offset = Math.max(0, toInt(offset));
+      attrib.stride = strideValue;
+      attrib.offset = offsetValue;
       attrib.buffer = this.#arrayBuffer;
     }
     this.#b().vertexAttribPointer(
       index,
-      size,
-      type,
+      sizeValue,
+      ty,
       !!normalized,
-      stride,
-      Math.max(0, toInt(offset)),
+      strideValue,
+      offsetValue,
     );
   }
 
@@ -5298,7 +5635,8 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcLength?: number,
   ): void {
     if (!this.__ksBase.syncReady()) return;
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.__ksBase.validateUniformLocation(location);
+    if (loc === null) return;
     const copied = isBoaArgument(data)
       ? copyBoaBytes(
           data,
@@ -5384,7 +5722,8 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
   ): void {
     if (!this.__ksBase.syncReady()) return;
-    const loc = WebGLUniformLocation.locationOf(location);
+    const loc = this.__ksBase.validateUniformLocation(location);
+    if (loc === null) return;
     const copied = isBoaArgument(data)
       ? copyBoaBytes(data, WEBGL_BOA_COPY_KIND.FLOAT32, boaElemOffset(srcOffset), -1)
       : -1;

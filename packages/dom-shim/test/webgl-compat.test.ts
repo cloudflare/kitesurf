@@ -112,6 +112,14 @@ const bridge = vi.hoisted(() => ({
   getTexParameter: undefined as
     | ((nodeId: number, target: number, pname: number) => number)
     | undefined,
+  getBufferParameter: undefined as
+    | ((nodeId: number, target: number, pname: number) => number)
+    | undefined,
+  bufferParameterCalls: [] as number[][],
+  getUniformLocation: undefined as
+    | ((nodeId: number, program: number, name: string) => number)
+    | undefined,
+  uniformLocationCalls: [] as [number, number, string][],
 }));
 
 vi.mock("../src/state.js", async (importOriginal) => {
@@ -281,7 +289,16 @@ vi.mock("../src/state.js", async (importOriginal) => {
             height,
           ]);
         },
-        webglGetUniformLocation: () => 0,
+        get webglGetUniformLocation() {
+          return (nodeId: number, program: number, name: string) => {
+            bridge.uniformLocationCalls.push([nodeId, program, name]);
+            return bridge.getUniformLocation ? bridge.getUniformLocation(nodeId, program, name) : 0;
+          };
+        },
+        webglGetBufferParameter: (nodeId: number, target: number, pname: number) => {
+          bridge.bufferParameterCalls.push([nodeId, target, pname]);
+          return bridge.getBufferParameter ? bridge.getBufferParameter(nodeId, target, pname) : 0;
+        },
         webglGetShaderParameter: () => 0,
         get webglGetProgramParameter() {
           return bridge.getProgramParameter ?? (() => 0);
@@ -325,7 +342,9 @@ import {
 import {
   makeWebGLContext,
   WebGL2RenderingContext,
+  WebGLContextEvent,
   WebGLObject,
+  WebGLProgram,
   WebGLRenderingContext,
 } from "../src/webgl.js";
 
@@ -515,6 +534,15 @@ function webgl1Context(): WebGLRenderingContext {
   return ctx;
 }
 
+function createLinkedProgram(gl: WebGLRenderingContext | WebGL2RenderingContext): WebGLProgram {
+  const program = gl.createProgram();
+  if (!program) throw new Error("program creation failed");
+  const linkStatus = constant(gl, "LINK_STATUS");
+  bridge.getProgramParameter = (_nodeId, _program, pname) => (pname === linkStatus ? 1 : 0);
+  gl.linkProgram(program);
+  return program;
+}
+
 let win: ShimWindow;
 let savedEvent: PropertyDescriptor | undefined;
 let savedProgressEvent: PropertyDescriptor | undefined;
@@ -569,6 +597,10 @@ beforeEach(() => {
   bridge.error = 0;
   bridge.getProgramParameter = undefined;
   bridge.getTexParameter = undefined;
+  bridge.getBufferParameter = undefined;
+  bridge.bufferParameterCalls.length = 0;
+  bridge.getUniformLocation = undefined;
+  bridge.uniformLocationCalls.length = 0;
   boaStores.length = 0;
   boaTraps = 0;
   copyCalls = 0;
@@ -616,7 +648,7 @@ it("uploads a Boa Uint8Array proxy's exact bytes with bufferData", () => {
   unwrapTo(store, proxy);
   const ctx = context();
 
-  ctx.bufferData(34962, proxy);
+  ctx.bufferData(34962, proxy, 0x88e4);
   ctx.flush();
 
   expect(bridge.execs).toHaveLength(1);
@@ -700,8 +732,8 @@ it("copies Boa buffer bytes with no proxy trap and identical bytes", () => {
   const proxy = new OpaqueBoaArray(bytes, 1, WEBGL_BOA_COPY_KIND.BYTES);
   bridge.copy = copyBoa;
 
-  const direct = encode((ctx) => ctx.bufferData(34962, proxy));
-  const plain = encode((ctx) => ctx.bufferData(34962, bytes));
+  const direct = encode((ctx) => ctx.bufferData(34962, proxy, 0x88e4));
+  const plain = encode((ctx) => ctx.bufferData(34962, bytes, 0x88e4));
 
   expect(boaTraps).toBe(0);
   expect(copyCalls).toBe(1);
@@ -760,12 +792,12 @@ it("retries a Boa copy after the command buffer reallocates", () => {
   copyFailures = 1;
 
   const direct = encode((ctx) => {
-    ctx.bufferData(34962, fill);
-    ctx.bufferData(34963, proxy);
+    ctx.bufferData(34962, fill, 0x88e4);
+    ctx.bufferData(34963, proxy, 0x88e4);
   });
   const plain = encode((ctx) => {
-    ctx.bufferData(34962, fill);
-    ctx.bufferData(34963, bytes);
+    ctx.bufferData(34962, fill, 0x88e4);
+    ctx.bufferData(34963, bytes, 0x88e4);
   });
 
   expect(boaTraps).toBe(0);
@@ -1024,7 +1056,8 @@ it("registers a live context with the Boa fast path and answers its callbacks", 
   expect(bridge.execs).toHaveLength(1);
   expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.ENABLE);
 
-  const location = ctx.getUniformLocation({}, "u");
+  const program = createLinkedProgram(ctx);
+  const location = ctx.getUniformLocation(program, "u");
   expect(binding.extractHandle(location)).toBe((1 << 28) | 0);
   expect(binding.extractHandle({})).toBe(-2);
   expect(binding.extractHandle(null)).toBe(-1);
@@ -1187,9 +1220,9 @@ it("queues vertexAttribPointer calls without flushing the bridge", () => {
 
 it("reads uniform values from Rust for a live program and location", () => {
   const ctx = context();
-  const program = ctx.createProgram();
+  const program = createLinkedProgram(ctx);
   const location = ctx.getUniformLocation(program, "u");
-  if (!program || !location) throw new Error("uniform setup failed");
+  if (!location) throw new Error("uniform setup failed");
   const programId = bridge.createIds[0];
 
   bridge.getUniform = (_nodeId, prog, loc) => {
@@ -1204,9 +1237,9 @@ it("reads uniform values from Rust for a live program and location", () => {
 
 it("returns null for a uniform read on a foreign program or location", () => {
   const ctx = context();
-  const program = ctx.createProgram();
+  const program = createLinkedProgram(ctx);
   const location = ctx.getUniformLocation(program, "u");
-  if (!program || !location) throw new Error("uniform setup failed");
+  if (!location) throw new Error("uniform setup failed");
 
   let calls = 0;
   bridge.getUniform = () => {
@@ -3302,4 +3335,401 @@ it("validates compressedTexImage2D and compressedTexSubImage2D data arguments", 
   gl2.compressedTexSubImage2D(0, 0, 0, 0, 1, 1, 0, 16, 0);
   expect(gl2.getError()).toBe(invalidEnum);
   expect(() => gl2.compressedTexImage2D(0, 0, 0, 1, 1, 0, null, 0)).toThrow(TypeError);
+});
+
+it("rejects invalid bind targets per WebGL version without forwarding commands", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const invalidEnum = constant(gl1, "INVALID_ENUM");
+  const noError = constant(gl1, "NO_ERROR");
+  const framebufferTarget = constant(gl1, "FRAMEBUFFER");
+  const texture2d = constant(gl1, "TEXTURE_2D");
+  const textureCube = constant(gl1, "TEXTURE_CUBE_MAP");
+  const readFramebuffer = constant(gl2, "READ_FRAMEBUFFER");
+  const drawFramebuffer = constant(gl2, "DRAW_FRAMEBUFFER");
+  const texture3d = constant(gl2, "TEXTURE_3D");
+  const texture2dArray = constant(gl2, "TEXTURE_2D_ARRAY");
+  const rejected = gl1.createTexture();
+  const accepted = gl1.createTexture();
+  if (!rejected || !accepted) throw new Error("texture creation failed");
+  bridge.execs.length = 0;
+
+  gl1.bindFramebuffer(readFramebuffer, null);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.bindFramebuffer(drawFramebuffer, null);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.bindFramebuffer(0xdead, null);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.bindTexture(texture3d, rejected);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.bindTexture(texture2dArray, rejected);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.bindTexture(0xdead, rejected);
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(gl1.isTexture(rejected)).toBe(false);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(0);
+
+  // Negative controls: valid targets reach Rust, and WebGL 2 accepts its extra targets.
+  gl1.bindFramebuffer(framebufferTarget, null);
+  gl1.bindTexture(texture2d, accepted);
+  gl1.bindTexture(textureCube, null);
+  gl2.bindFramebuffer(readFramebuffer, null);
+  gl2.bindFramebuffer(drawFramebuffer, null);
+  gl2.bindTexture(texture3d, null);
+  gl2.bindTexture(texture2dArray, null);
+  gl1.flush();
+  gl2.flush();
+  expect(gl1.getError()).toBe(noError);
+  expect(gl2.getError()).toBe(noError);
+  expect(gl1.isTexture(accepted)).toBe(true);
+  expect(bridge.execs.length).toBeGreaterThanOrEqual(2);
+});
+
+it("validates bufferData arguments, tracks BUFFER_USAGE, and validates getBufferParameter", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const invalidEnum = constant(gl1, "INVALID_ENUM");
+  const invalidValue = constant(gl1, "INVALID_VALUE");
+  const invalidOperation = constant(gl1, "INVALID_OPERATION");
+  const noError = constant(gl1, "NO_ERROR");
+  const arrayBuffer = constant(gl1, "ARRAY_BUFFER");
+  const elementBuffer = constant(gl1, "ELEMENT_ARRAY_BUFFER");
+  const uniformBuffer = constant(gl2, "UNIFORM_BUFFER");
+  const staticDraw = constant(gl1, "STATIC_DRAW");
+  const dynamicDraw = constant(gl1, "DYNAMIC_DRAW");
+  const streamDraw = constant(gl1, "STREAM_DRAW");
+  const staticRead = constant(gl2, "STATIC_READ");
+  const dynamicCopy = constant(gl2, "DYNAMIC_COPY");
+  const bufferSize = constant(gl1, "BUFFER_SIZE");
+  const bufferUsage = constant(gl1, "BUFFER_USAGE");
+
+  // Invalid usage and data are rejected before any command is queued.
+  gl1.bufferData(arrayBuffer, new Uint8Array(4), 0xdead);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.bufferData(arrayBuffer, new Uint8Array(4), staticRead);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.bufferData(arrayBuffer, null, staticDraw);
+  expect(gl1.getError()).toBe(invalidValue);
+  gl1.bufferData(arrayBuffer, undefined, staticDraw);
+  expect(gl1.getError()).toBe(invalidValue);
+  gl1.bufferData(arrayBuffer, -4, staticDraw);
+  expect(gl1.getError()).toBe(invalidValue);
+  gl1.bufferData(arrayBuffer, Number.NaN, staticDraw);
+  expect(gl1.getError()).toBe(invalidValue);
+  gl1.bufferData(arrayBuffer, Number.POSITIVE_INFINITY, staticDraw);
+  expect(gl1.getError()).toBe(invalidValue);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(0);
+
+  const buffer = gl1.createBuffer();
+  if (!buffer) throw new Error("buffer creation failed");
+  gl1.bindBuffer(arrayBuffer, buffer);
+  gl1.bufferData(arrayBuffer, 0, staticDraw);
+  expect(gl1.getError()).toBe(noError);
+  expect(gl1.getBufferParameter(arrayBuffer, bufferUsage)).toBe(staticDraw);
+  gl1.bufferData(arrayBuffer, new Uint8Array(4), dynamicDraw);
+  expect(gl1.getError()).toBe(noError);
+  bridge.getBufferParameter = (_nodeId, _target, pname) => (pname === bufferSize ? 4 : 0);
+  expect(gl1.getBufferParameter(arrayBuffer, bufferSize)).toBe(4);
+  gl1.bufferData(arrayBuffer, 0, streamDraw);
+  expect(gl1.getBufferParameter(arrayBuffer, bufferUsage)).toBe(streamDraw);
+
+  // WebGL 2 accepts the extra usage hints and buffer targets.
+  const buffer2 = gl2.createBuffer();
+  if (!buffer2) throw new Error("buffer creation failed");
+  gl2.bindBuffer(arrayBuffer, buffer2);
+  gl2.bufferData(arrayBuffer, new Uint8Array(2), staticRead);
+  expect(gl2.getError()).toBe(noError);
+  expect(gl2.getBufferParameter(arrayBuffer, bufferUsage)).toBe(staticRead);
+  gl2.bufferData(arrayBuffer, 6, dynamicCopy);
+  expect(gl2.getError()).toBe(noError);
+  expect(gl2.getBufferParameter(arrayBuffer, bufferUsage)).toBe(dynamicCopy);
+
+  // Error paths: invalid target/pname, missing binding, and WebGL 1 target gating.
+  expect(gl1.getBufferParameter(0xdead, bufferSize)).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(gl1.getBufferParameter(arrayBuffer, 0xdead)).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(gl1.getBufferParameter(elementBuffer, bufferUsage)).toBeNull();
+  expect(gl1.getError()).toBe(invalidOperation);
+  expect(gl1.getBufferParameter(uniformBuffer, bufferUsage)).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(gl2.getBufferParameter(uniformBuffer, bufferUsage)).toBeNull();
+  expect(gl2.getError()).toBe(invalidOperation);
+  gl2.bindBuffer(uniformBuffer, buffer2);
+  gl2.bufferData(uniformBuffer, new Uint8Array(4), staticRead);
+  expect(gl2.getBufferParameter(uniformBuffer, bufferUsage)).toBe(staticRead);
+
+  // Negative control: a valid element-array binding reports BUFFER_SIZE and usage.
+  const element = gl1.createBuffer();
+  if (!element) throw new Error("buffer creation failed");
+  gl1.bindBuffer(elementBuffer, element);
+  gl1.bufferData(elementBuffer, new Uint8Array(6), staticDraw);
+  bridge.getBufferParameter = (_nodeId, _target, pname) => (pname === bufferSize ? 6 : 0);
+  expect(gl1.getBufferParameter(elementBuffer, bufferSize)).toBe(6);
+  expect(gl1.getBufferParameter(elementBuffer, bufferUsage)).toBe(staticDraw);
+});
+
+it("returns null from getBufferParameter when the context is lost", () => {
+  const { canvas } = canvasWithEvents(13);
+  const ctx = makeWebGLContext(canvas, "webgl2", {});
+  if (!ctx) throw new Error("context creation failed");
+  const arrayBuffer = constant(ctx, "ARRAY_BUFFER");
+  const buffer = ctx.createBuffer();
+  if (!buffer) throw new Error("buffer creation failed");
+  ctx.bindBuffer(arrayBuffer, buffer);
+  ctx.bufferData(arrayBuffer, new Uint8Array(4), constant(ctx, "STATIC_DRAW"));
+  ctx.forceContextLoss();
+  expect(ctx.getBufferParameter(arrayBuffer, constant(ctx, "BUFFER_SIZE"))).toBeNull();
+});
+
+it("validates getUniformLocation program ownership, name length, and errors", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const invalidValue = constant(gl1, "INVALID_VALUE");
+  const invalidOperation = constant(gl1, "INVALID_OPERATION");
+  const noError = constant(gl1, "NO_ERROR");
+  const unlinked = gl1.createProgram();
+  const deleted = createLinkedProgram(gl1);
+  const valid = createLinkedProgram(gl1);
+  const foreign = createLinkedProgram(gl2);
+  if (!unlinked) throw new Error("program creation failed");
+  gl1.deleteProgram(deleted);
+
+  expect(gl1.getUniformLocation(valid, "u_color")).not.toBeNull();
+  expect(gl1.getError()).toBe(noError);
+  expect(gl1.getUniformLocation(valid, "u_absent")).not.toBeNull();
+  expect(gl1.getError()).toBe(noError);
+
+  const callsBefore = bridge.uniformLocationCalls.length;
+  expect(gl1.getUniformLocation(valid, "gl_ignored")).toBeNull();
+  expect(gl1.getError()).toBe(noError);
+  expect(bridge.uniformLocationCalls.length).toBe(callsBefore);
+
+  expect(gl1.getUniformLocation(deleted, "u_color")).toBeNull();
+  expect(gl1.getError()).toBe(invalidValue);
+  expect(gl1.getUniformLocation(foreign, "u_color")).toBeNull();
+  expect(gl1.getError()).toBe(invalidOperation);
+  expect(gl1.getUniformLocation(unlinked, "u_color")).toBeNull();
+  expect(gl1.getError()).toBe(invalidOperation);
+  expect(gl1.getUniformLocation(null, "u_color")).toBeNull();
+  expect(gl1.getError()).toBe(invalidValue);
+  expect(gl1.getUniformLocation(valid, "a".repeat(256))).not.toBeNull();
+  expect(gl1.getError()).toBe(noError);
+  expect(gl1.getUniformLocation(valid, "a".repeat(257))).toBeNull();
+  expect(gl1.getError()).toBe(invalidValue);
+  expect(gl2.getUniformLocation(foreign, "a".repeat(1024))).not.toBeNull();
+  expect(gl2.getError()).toBe(noError);
+  expect(gl2.getUniformLocation(foreign, "a".repeat(1025))).toBeNull();
+  expect(gl2.getError()).toBe(invalidValue);
+  expect(gl1.getUniformLocation(valid, "u_\u00e0")).toBeNull();
+  expect(gl1.getError()).toBe(invalidValue);
+});
+
+it("rejects uniform setters for non-current, foreign, and relinked locations", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const invalidOperation = constant(gl1, "INVALID_OPERATION");
+  const invalidValue = constant(gl1, "INVALID_VALUE");
+  const noError = constant(gl1, "NO_ERROR");
+  const program = createLinkedProgram(gl1);
+  const other = createLinkedProgram(gl1);
+  const location = gl1.getUniformLocation(program, "u");
+  if (!location) throw new Error("uniform setup failed");
+  bridge.execs.length = 0;
+
+  // Null and undefined locations are silent no-ops.
+  gl1.uniform1f(null, 1);
+  gl1.uniform1f(undefined, 1);
+  expect(gl1.getError()).toBe(noError);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(0);
+
+  // A location from a non-current program is INVALID_OPERATION.
+  gl1.useProgram(other);
+  gl1.flush();
+  bridge.execs.length = 0;
+  gl1.uniform1f(location, 1);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(0);
+
+  // With the owning program current the setter encodes.
+  gl1.useProgram(program);
+  gl1.flush();
+  bridge.execs.length = 0;
+  gl1.uniform1f(location, 2);
+  expect(gl1.getError()).toBe(noError);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.UNIFORM1FV);
+
+  // A foreign-context location is rejected before the current-program check.
+  const foreignProgram = createLinkedProgram(gl2);
+  const foreignLocation = gl2.getUniformLocation(foreignProgram, "u");
+  if (!foreignLocation) throw new Error("uniform setup failed");
+  gl1.flush();
+  bridge.execs.length = 0;
+  gl1.uniform1f(foreignLocation, 3);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(0);
+
+  // WebGL 1 rejects matrix transpose before encoding.
+  gl1.uniformMatrix4fv(location, true, new Float32Array(16));
+  expect(gl1.getError()).toBe(invalidValue);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(0);
+  gl1.uniformMatrix4fv(location, false, new Float32Array(16));
+  expect(gl1.getError()).toBe(noError);
+  gl1.flush();
+
+  // Relinking invalidates old locations for both setters and getUniform.
+  gl1.linkProgram(program);
+  gl1.useProgram(program);
+  gl1.flush();
+  bridge.execs.length = 0;
+  gl1.uniform1f(location, 4);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(0);
+  bridge.getUniform = () => new Float32Array([1, 2, 3, 4]);
+  expect(gl1.getUniform(program, location)).toBeNull();
+  expect(gl1.getError()).toBe(invalidOperation);
+
+  // Negative control: a fresh location from the relinked program works again, and
+  // getUniform still works while a different program is current.
+  gl1.useProgram(program);
+  gl1.flush();
+  bridge.execs.length = 0;
+  const fresh = gl1.getUniformLocation(program, "u");
+  if (!fresh) throw new Error("uniform setup failed");
+  gl1.uniform1f(fresh, 5);
+  expect(gl1.getError()).toBe(noError);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.UNIFORM1FV);
+  gl1.useProgram(other);
+  gl1.flush();
+  expect(gl1.getUniform(program, fresh)).toEqual(new Float32Array([1, 2, 3, 4]));
+  expect(gl1.getError()).toBe(noError);
+});
+
+it("gates vertexAttribPointer types and validates arguments before mutating state", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const invalidEnum = constant(gl1, "INVALID_ENUM");
+  const invalidValue = constant(gl1, "INVALID_VALUE");
+  const invalidOperation = constant(gl1, "INVALID_OPERATION");
+  const noError = constant(gl1, "NO_ERROR");
+  const float = constant(gl1, "FLOAT");
+  const short = constant(gl1, "SHORT");
+  const byte = constant(gl1, "BYTE");
+
+  for (const type of [
+    constant(gl2, "INT"),
+    constant(gl2, "UNSIGNED_INT"),
+    constant(gl2, "HALF_FLOAT"),
+    constant(gl2, "INT_2_10_10_10_REV"),
+    constant(gl2, "UNSIGNED_INT_2_10_10_10_REV"),
+  ]) {
+    gl1.vertexAttribPointer(0, 2, type, false, 0, 0);
+    expect(gl1.getError()).toBe(invalidEnum);
+  }
+  gl1.vertexAttribPointer(0, 1, 0x140c, false, 0, 0);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.vertexAttribPointer(0, 0, float, false, 0, 0);
+  expect(gl1.getError()).toBe(invalidValue);
+  gl1.vertexAttribPointer(0, 5, float, false, 0, 0);
+  expect(gl1.getError()).toBe(invalidValue);
+  gl1.vertexAttribPointer(0, 2, float, false, 256, 0);
+  expect(gl1.getError()).toBe(invalidValue);
+  gl1.vertexAttribPointer(0, 2, float, false, -1, 0);
+  expect(gl1.getError()).toBe(invalidValue);
+  gl1.vertexAttribPointer(0, 2, float, false, 0, -1);
+  expect(gl1.getError()).toBe(invalidValue);
+  gl1.vertexAttribPointer(0, 2, float, false, 2, 0);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.vertexAttribPointer(0, 2, float, false, 0, 2);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.vertexAttribPointer(0, 2, short, false, 2, 1);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(0);
+
+  const size = constant(gl1, "VERTEX_ATTRIB_ARRAY_SIZE");
+  const typeName = constant(gl1, "VERTEX_ATTRIB_ARRAY_TYPE");
+  expect(gl1.getVertexAttrib(0, size)).toBe(4);
+  expect(gl1.getVertexAttrib(0, typeName)).toBe(float);
+
+  gl1.vertexAttribPointer(0, 2, short, true, 4, 2);
+  expect(gl1.getError()).toBe(noError);
+  expect(gl1.getVertexAttrib(0, size)).toBe(2);
+  expect(gl1.getVertexAttrib(0, typeName)).toBe(short);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.VERTEX_ATTRIB_POINTER);
+
+  // A rejected call after valid state leaves shadow state unchanged and emits nothing.
+  bridge.execs.length = 0;
+  gl1.vertexAttribPointer(0, 3, float, false, 3, 0);
+  expect(gl1.getError()).toBe(invalidOperation);
+  expect(gl1.getVertexAttrib(0, size)).toBe(2);
+  expect(gl1.getVertexAttrib(0, typeName)).toBe(short);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(0);
+
+  // WebGL 2 accepts the extra types and alignment rules.
+  gl2.vertexAttribPointer(0, 2, constant(gl2, "HALF_FLOAT"), false, 4, 2);
+  expect(gl2.getError()).toBe(noError);
+  gl2.vertexAttribPointer(0, 4, constant(gl2, "INT_2_10_10_10_REV"), true, 8, 4);
+  expect(gl2.getError()).toBe(noError);
+  gl2.vertexAttribPointer(0, 2, byte, false, 1, 1);
+  expect(gl2.getError()).toBe(noError);
+  gl2.flush();
+  expect(bridge.execs).toHaveLength(3);
+  expect(bridge.execs.every((exec) => exec[0] === WEBGL_CMD_OP.VERTEX_ATTRIB_POINTER)).toBe(true);
+});
+
+it("exposes drawingBufferFormat and color space attributes with validation", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  expect(gl1.drawingBufferFormat).toBe(0x8058);
+  expect(gl2.drawingBufferFormat).toBe(0x8058);
+  expect(gl1.drawingBufferColorSpace).toBe("srgb");
+  expect(gl1.unpackColorSpace).toBe("srgb");
+  gl1.drawingBufferColorSpace = "display-p3";
+  expect(gl1.drawingBufferColorSpace).toBe("display-p3");
+  gl1.drawingBufferColorSpace = "srgb";
+  gl2.unpackColorSpace = "display-p3";
+  expect(gl2.unpackColorSpace).toBe("display-p3");
+  expect(() => {
+    gl1.drawingBufferColorSpace = "rec2020";
+  }).toThrow(TypeError);
+  expect(gl1.drawingBufferColorSpace).toBe("srgb");
+  expect(() => {
+    gl1.unpackColorSpace = "p3";
+  }).toThrow(TypeError);
+  expect(gl1.unpackColorSpace).toBe("srgb");
+  expect(() => {
+    gl2.drawingBufferColorSpace = 5 as unknown as string;
+  }).toThrow(TypeError);
+
+  const keys: string[] = [];
+  for (const key in gl1) keys.push(key);
+  expect(keys).toEqual(
+    expect.arrayContaining(["drawingBufferFormat", "drawingBufferColorSpace", "unpackColorSpace"]),
+  );
+});
+
+it("validates WebGLContextEvent constructor arguments", () => {
+  expect(() => Reflect.construct(WebGLContextEvent, [])).toThrow(TypeError);
+  expect(() => Reflect.construct(WebGLContextEvent, ["webglcontextlost", 5])).toThrow(TypeError);
+  expect(() => Reflect.construct(WebGLContextEvent, ["webglcontextlost", null])).not.toThrow();
+  const event = new WebGLContextEvent("webglcontextlost", { statusMessage: "lost" });
+  expect(event.type).toBe("webglcontextlost");
+  expect(event.statusMessage).toBe("lost");
+  const plain = new WebGLContextEvent("webglcontextrestored");
+  expect(plain.statusMessage).toBe("");
 });
