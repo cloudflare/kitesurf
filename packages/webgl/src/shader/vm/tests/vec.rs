@@ -961,6 +961,7 @@ fn compact_for_program_keeps_fragment_results_bit_identical() {
                 location: Some(0),
                 ty: crate::shader::ir::GlType::Vec4,
                 slot_start: 0,
+                active: true,
             });
         assert!(raw.fast_ops.is_none(), "a hand-built shader starts wide");
         assert_eq!(raw.op_count(), len);

@@ -105,6 +105,7 @@ pub(crate) fn preprocess_with_token_limit(
         active: ShaderExtensions::default(),
         timeline: ExtensionTimeline::default(),
         seen_tokens: false,
+        seen_version: false,
         global_invariant: false,
     };
     for (name, value) in [
@@ -182,6 +183,8 @@ struct Preprocessor {
     timeline: ExtensionTimeline,
     /// True once any non-preprocessor token line has appeared.
     seen_tokens: bool,
+    /// True after the active `#version` directive has been seen.
+    seen_version: bool,
     /// True after an active `#pragma STDGL invariant(all)`.
     global_invariant: bool,
 }
@@ -303,6 +306,10 @@ impl Preprocessor {
                     if seen_code {
                         return Err(at("#version must be the first line".into()));
                     }
+                    if self.seen_version {
+                        return Err(at("#version may only appear once".into()));
+                    }
+                    self.seen_version = true;
                 }
                 "define" => self.define(rest).map_err(at)?,
                 "undef" => {
@@ -498,7 +505,14 @@ impl Preprocessor {
         if self.version >= 300 && body.iter().any(|t| t == "##") {
             return Err("token pasting (##) is not available in GLSL ES 3.00".into());
         }
-        self.macros.insert(name.to_string(), Macro { params, body });
+        let replacement = Macro { params, body };
+        if let Some(existing) = self.macros.get(name) {
+            if existing.params != replacement.params || existing.body != replacement.body {
+                return Err(format!("macro '{name}' redefined"));
+            }
+            return Ok(());
+        }
+        self.macros.insert(name.to_string(), replacement);
         Ok(())
     }
 

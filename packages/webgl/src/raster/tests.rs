@@ -17,6 +17,7 @@ use crate::texture::{
 mod affine_blend;
 mod basic;
 mod cache_vrs;
+mod discontinuous_vrs;
 mod frag_depth_final;
 mod lines_tiling;
 mod native_hiz;
@@ -32,6 +33,8 @@ use self::affine_blend::*;
 use self::basic::*;
 #[allow(unused_imports)]
 use self::cache_vrs::*;
+#[allow(unused_imports)]
+use self::discontinuous_vrs::*;
 #[allow(unused_imports)]
 use self::frag_depth_final::*;
 #[allow(unused_imports)]

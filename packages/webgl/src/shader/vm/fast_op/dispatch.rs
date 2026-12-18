@@ -34,7 +34,7 @@ use super::vec_ops::{
     exec_vec_fmsub_s_cold, exec_vec_masked_fmadd_s_fast, exec_vec_op_fast, exec_vec_select_cold,
     exec_vec_un_fast,
 };
-use super::super::util::cmp_mask4_code;
+use super::super::util::{cmp_mask4_code, loop_cond_mask};
 use super::{FastOp, Tag};
 use crate::math::{Lane16, Lane4};
 use crate::shader::ir::{CmpOp, Op};
@@ -200,7 +200,11 @@ fn exec_loop_ctl_cold(
             target
         }
         Tag::LoopPush => {
-            let next = st(&masks.stack, sp).and(mask_from_nonzero(regs.rd(op.ra())));
+            let next = loop_cond_mask(
+                st(&masks.stack, sp),
+                st(&masks.stack, 0),
+                mask_from_nonzero(regs.rd(op.ra())),
+            );
             let next_active = activate(next, masks.retired, all_alive);
             if !next_active.mask_any() {
                 Some(u32::from(op.imm()))
@@ -1176,7 +1180,11 @@ pub(in crate::shader::vm) fn run(
                 loop_ctl!(op);
             }
             Tag::LoopLt => {
-                let next = st(&masks.stack, sp).and(regs.rd(op.ra()).lt(regs.rd(op.rb())));
+                let next = loop_cond_mask(
+                    st(&masks.stack, sp),
+                    st(&masks.stack, 0),
+                    regs.rd(op.ra()).lt(regs.rd(op.rb())),
+                );
                 let next_active = activate(next, masks.retired, all_alive);
                 if !next_active.mask_any() {
                     pc = op.imm() as usize;
@@ -1220,7 +1228,7 @@ pub(in crate::shader::vm) fn run(
                     .rd(op.ra())
                     .lt(regs.rd(op.rb()))
                     .and(mask_from_nonzero(regs.rd(op.rc())));
-                let next = st(&masks.stack, sp).and(cond);
+                let next = loop_cond_mask(st(&masks.stack, sp), st(&masks.stack, 0), cond);
                 let next_active = if all_alive {
                     next
                 } else {

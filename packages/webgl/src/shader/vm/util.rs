@@ -113,6 +113,20 @@ pub(super) fn activate(next: Lane16, retired: Lane16, all_alive: bool) -> Lane16
     }
 }
 
+/// Mask pushed by a loop header for `cond`. A lane-uniform condition at the coverage root
+/// admits the inactive quad lanes as helper invocations, so loop-carried values (like an
+/// induction variable read by `dFdx`/`dFdy`/`fwidth` or implicit LOD) stay in sync across the
+/// quad instead of freezing inactive lanes at their pre-loop value.
+#[inline(always)]
+pub(super) fn loop_cond_mask(parent: Lane16, root: Lane16, cond: Lane16) -> Lane16 {
+    let same_parent = parent.0.map(|q| q.to_bits()) == root.0.map(|q| q.to_bits());
+    if same_parent && cond.mask_all() {
+        cond
+    } else {
+        parent.and(cond)
+    }
+}
+
 /// Reads one 2x2 quad from a saturating register file.
 #[inline(always)]
 pub(super) fn rd_lane4(regs: &[Lane16], i: u16, q: usize) -> Lane4 {

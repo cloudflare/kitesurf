@@ -3,112 +3,234 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use crate::shader::ir::{Op, VecBinOp, VecUnOp};
+use crate::shader::vm::fast_op::{FastOp, Tag};
 
-/// True when a fast-op tag encodes a comparison, selection, mask, or control-flow step whose
-/// result can change abruptly across a 2x2 quad, so quad-centre sampling could move a branch
-/// boundary relative to the per-pixel path.
-fn fast_op_breaks_vrs(tag: u8) -> bool {
-    use crate::shader::vm::fast_op::Tag;
-    matches!(
-        tag,
+/// `SubMin`/`SubMax` immediate markers in `shader::vm::fast_op::vec_ops`; these fuse a `step`
+/// or comparison into the pair, unlike the plain sub/min/max and sqrt markers.
+const FAST_SUB_MIN_STEP_OR_CMP: u16 = 0x0600;
+const FAST_SUB_MAX_STEP: u16 = 0x0400;
+
+/// True when a packed fast op encodes a comparison, selection, mask, branch, discard, or
+/// discontinuous math step whose result can jump across a 2x2 quad, so quad-centre sampling
+/// could move a boundary relative to the per-pixel path. Unknown tags stay conservative.
+fn fast_op_breaks_vrs(op: FastOp) -> bool {
+    match op.tag() {
         Tag::Lt
-            | Tag::Le
-            | Tag::Gt
-            | Tag::Ge
-            | Tag::Eq
-            | Tag::Ne
-            | Tag::Step
-            | Tag::And
-            | Tag::Or
-            | Tag::Not
-            | Tag::Select
-            | Tag::VecSelect
-            | Tag::MaskedMov
-            | Tag::MaskedAdd
-            | Tag::MaskedSub
-            | Tag::MaskedMul
-            | Tag::MaskedMulAdd
-            | Tag::MaskedClearIf
-            | Tag::Jump
-            | Tag::LoopPush
-            | Tag::LoopLt
-            | Tag::LoopLtAnd
-            | Tag::LoopEnd
-            | Tag::MaskPush
-            | Tag::IfCmp
-            | Tag::MaskElse
-            | Tag::MaskPop
-            | Tag::ExitIf
-            | Tag::ExitIfCmp
-            | Tag::EndIfExit
-            | Tag::Discard
-            | Tag::IfCmpMov
-            | Tag::MaskElseAdd
-            | Tag::EndIfExitMul
-            | Tag::GtGt
-            | Tag::OrMaskedClearIf
-            | Tag::MaskPopMaskedAdd
-            | Tag::MaskPopIfCmp
-            | Tag::MaskPopMaskedAddLoopEnd
-            | Tag::MaskElseAddPop
-            | Tag::MaskedMov2
-            | Tag::MaskPushMov
-            | Tag::MaskPushMov2
-            | Tag::DivLt
-            | Tag::MulMulAddExitVecBin2
-            | Tag::MaskedAddMaskPopMaskedAddLoopEnd
-            | Tag::SubMulMaskedAddChain
-            | Tag::Floor
-            | Tag::Fract
-            | Tag::Smoothstep
-            | Tag::MulFract
-    )
+        | Tag::Le
+        | Tag::Gt
+        | Tag::Ge
+        | Tag::Eq
+        | Tag::Ne
+        | Tag::Step
+        | Tag::And
+        | Tag::Or
+        | Tag::Not
+        | Tag::Select
+        | Tag::VecSelect
+        | Tag::VecMaskedMov
+        | Tag::VecMaskedFmaddS
+        | Tag::MaskedMov
+        | Tag::MaskedAdd
+        | Tag::MaskedSub
+        | Tag::MaskedMul
+        | Tag::MaskedMulAdd
+        | Tag::MaskedClearIf
+        | Tag::Jump
+        | Tag::LoopPush
+        | Tag::LoopLt
+        | Tag::LoopLtAnd
+        | Tag::LoopEnd
+        | Tag::MaskPush
+        | Tag::IfCmp
+        | Tag::MaskElse
+        | Tag::MaskPop
+        | Tag::ExitIf
+        | Tag::ExitIfCmp
+        | Tag::EndIfExit
+        | Tag::Discard
+        | Tag::IfCmpMov
+        | Tag::MaskElseAdd
+        | Tag::EndIfExitMul
+        | Tag::GtGt
+        | Tag::OrMaskedClearIf
+        | Tag::MaskPopMaskedAdd
+        | Tag::MaskPopIfCmp
+        | Tag::MaskPopMaskedAddLoopEnd
+        | Tag::MaskElseAddPop
+        | Tag::MaskedMov2
+        | Tag::MaskPushMov
+        | Tag::MaskPushMov2
+        | Tag::DivLt
+        | Tag::MulMulAddExitVecBin2
+        | Tag::MaskedAddMaskPopMaskedAddLoopEnd
+        | Tag::SubMulMaskedAddChain
+        | Tag::LoopEscapeChain
+        | Tag::Floor
+        | Tag::Fract
+        | Tag::Mod
+        | Tag::FloorMod
+        | Tag::Trunc
+        | Tag::Smoothstep
+        | Tag::MulFract
+        | Tag::VecFmaddFloorFract
+        | Tag::MulAddUnaryMulFract
+        | Tag::ScalarSinChain
+        | Tag::MulMaskedMulAdd
+        | Tag::MaskedAddMaskedMulAdd
+        | Tag::ArgDot3
+        | Tag::ArgDot3VecFmsub
+        | Tag::ArgDot3VecFmsub2
+        | Tag::Sample2DShadow
+        | Tag::Slow
+        | Tag::Sample
+        | Tag::RareMath => true,
+        Tag::VecUn => {
+            let code = op.e();
+            code == VecUnOp::Floor as u8 || code == VecUnOp::Fract as u8
+        }
+        Tag::VecBin | Tag::VecBinS => {
+            let code = op.e();
+            code == VecBinOp::Step as u8 || code == VecBinOp::StepR as u8
+        }
+        Tag::SubMin => op.imm() & FAST_SUB_MIN_STEP_OR_CMP != 0,
+        Tag::SubMax => op.imm() & FAST_SUB_MAX_STEP != 0,
+        Tag::Sample2D
+        | Tag::Sample2DLod
+        | Tag::TexelFetch2D
+        | Tag::UnaryMath
+        | Tag::SinCos
+        | Tag::BinaryMath
+        | Tag::BitBin
+        | Tag::LoadBuiltin
+        | Tag::LoadInput
+        | Tag::StoreOutput
+        | Tag::VecLoadInput
+        | Tag::VecStoreOutput
+        | Tag::LoadConst
+        | Tag::LoadUniformIndexed
+        | Tag::LoadRegIndexed
+        | Tag::Mov
+        | Tag::Add
+        | Tag::Sub
+        | Tag::Mul
+        | Tag::MulAdd
+        | Tag::Div
+        | Tag::Neg
+        | Tag::Min
+        | Tag::Max
+        | Tag::Clamp
+        | Tag::Sqrt
+        | Tag::Rsqrt
+        | Tag::Abs
+        | Tag::Dot3
+        | Tag::ReduceDot3
+        | Tag::Norm3
+        | Tag::VecMov
+        | Tag::VecFmaddS
+        | Tag::VecFmadd
+        | Tag::VecFmsubS
+        | Tag::ReturnVec4
+        | Tag::VecMixS
+        | Tag::VecClampS
+        | Tag::UniformSpan
+        | Tag::Reflect3
+        | Tag::Cross3
+        | Tag::SubMulAdd
+        | Tag::MulAddUnary
+        | Tag::SubMul
+        | Tag::MulMax
+        | Tag::AddMul
+        | Tag::MulMulAdd
+        | Tag::Mul2
+        | Tag::MulAddMulAdd
+        | Tag::MaxMin
+        | Tag::Deriv
+        | Tag::SubMulAddFast
+        | Tag::SubDivClamp
+        | Tag::VecBinSMulSub
+        | Tag::SqrtMulMulAdd
+        | Tag::VecBinSMulMul
+        | Tag::SubMulAddChain
+        | Tag::VecBinSmoothU
+        | Tag::VecBinSMulAddS
+        | Tag::LoadInputStoreOutput
+        | Tag::MulChain3
+        | Tag::Vec3SubNorm3
+        | Tag::VecLoadInputReturnVec4
+        | Tag::VecBinNorm3
+        | Tag::Dot3Max
+        | Tag::SampleCubeLod
+        | Tag::TextureSize2D => false,
+        _ => true,
+    }
 }
 
-/// True when the fragment program has no comparison, selection, mask, or control-flow step
-/// that a 2x2 quad-centre sample could shift differently from per-pixel shading.
+/// True when the fragment program has no comparison, selection, mask, branch, discard, or
+/// discontinuous math step that a 2x2 quad-centre sample could shift from per-pixel shading.
 fn fragment_vrs_eligible(program: &crate::shader::CompiledProgram) -> bool {
     let fs = &program.fs;
     if let Some(ops) = fs.fast_ops.as_deref() {
-        return !ops.iter().any(|op| fast_op_breaks_vrs(op.tag()));
+        return !ops.iter().any(|op| fast_op_breaks_vrs(*op));
     }
     !fs.ops.iter().any(|op| {
         matches!(
             op,
-            crate::shader::ir::Op::Lt { .. }
-                | crate::shader::ir::Op::Le { .. }
-                | crate::shader::ir::Op::Gt { .. }
-                | crate::shader::ir::Op::Ge { .. }
-                | crate::shader::ir::Op::Eq { .. }
-                | crate::shader::ir::Op::Ne { .. }
-                | crate::shader::ir::Op::Step { .. }
-                | crate::shader::ir::Op::Smoothstep { .. }
-                | crate::shader::ir::Op::And { .. }
-                | crate::shader::ir::Op::Or { .. }
-                | crate::shader::ir::Op::Not { .. }
-                | crate::shader::ir::Op::Select { .. }
-                | crate::shader::ir::Op::VecSelect { .. }
-                | crate::shader::ir::Op::MaskedMov { .. }
-                | crate::shader::ir::Op::MaskedClearIf { .. }
-                | crate::shader::ir::Op::MaskedAdd { .. }
-                | crate::shader::ir::Op::MaskedSub { .. }
-                | crate::shader::ir::Op::MaskedMul { .. }
-                | crate::shader::ir::Op::MaskedMulAdd { .. }
-                | crate::shader::ir::Op::Jump { .. }
-                | crate::shader::ir::Op::LoopPush { .. }
-                | crate::shader::ir::Op::LoopLt { .. }
-                | crate::shader::ir::Op::LoopLtAnd { .. }
-                | crate::shader::ir::Op::LoopEnd { .. }
-                | crate::shader::ir::Op::MaskPush { .. }
-                | crate::shader::ir::Op::IfCmp { .. }
-                | crate::shader::ir::Op::MaskElse { .. }
-                | crate::shader::ir::Op::MaskPop
-                | crate::shader::ir::Op::ExitIf { .. }
-                | crate::shader::ir::Op::ExitIfCmp { .. }
-                | crate::shader::ir::Op::EndIfExit { .. }
-                | crate::shader::ir::Op::Discard
-                | crate::shader::ir::Op::Floor { .. }
-                | crate::shader::ir::Op::Fract { .. }
+            Op::Lt { .. }
+                | Op::Le { .. }
+                | Op::Gt { .. }
+                | Op::Ge { .. }
+                | Op::Eq { .. }
+                | Op::Ne { .. }
+                | Op::Step { .. }
+                | Op::Smoothstep { .. }
+                | Op::And { .. }
+                | Op::Or { .. }
+                | Op::Not { .. }
+                | Op::Select { .. }
+                | Op::VecSelect { .. }
+                | Op::VecMaskedMov { .. }
+                | Op::VecMaskedFmaddS { .. }
+                | Op::MaskedMov { .. }
+                | Op::MaskedClearIf { .. }
+                | Op::MaskedAdd { .. }
+                | Op::MaskedSub { .. }
+                | Op::MaskedMul { .. }
+                | Op::MaskedMulAdd { .. }
+                | Op::Jump { .. }
+                | Op::LoopPush { .. }
+                | Op::LoopLt { .. }
+                | Op::LoopLtAnd { .. }
+                | Op::LoopEnd { .. }
+                | Op::MaskPush { .. }
+                | Op::IfCmp { .. }
+                | Op::MaskElse { .. }
+                | Op::MaskPop
+                | Op::ExitIf { .. }
+                | Op::ExitIfCmp { .. }
+                | Op::EndIfExit { .. }
+                | Op::Discard
+                | Op::Mod { .. }
+                | Op::FloorMod { .. }
+                | Op::Floor { .. }
+                | Op::Fract { .. }
+                | Op::Sign { .. }
+                | Op::Trunc { .. }
+                | Op::Ceil { .. }
+                | Op::Round { .. }
+                | Op::ArgDot3 { .. }
+                | Op::VecBin {
+                    op: VecBinOp::Step | VecBinOp::StepR,
+                    ..
+                }
+                | Op::VecBinS {
+                    op: VecBinOp::Step | VecBinOp::StepR,
+                    ..
+                }
+                | Op::VecUn {
+                    op: VecUnOp::Floor | VecUnOp::Fract,
+                    ..
+                }
         )
     })
 }

@@ -203,12 +203,12 @@ impl FastOp {
     }
 
     #[inline(always)]
-    pub(super) fn e(self) -> u8 {
+    pub(crate) fn e(self) -> u8 {
         (self.0 >> 40) as u8
     }
 
     #[inline(always)]
-    pub(super) fn imm(self) -> u16 {
+    pub(crate) fn imm(self) -> u16 {
         (self.0 >> 48) as u16
     }
 

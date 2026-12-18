@@ -299,7 +299,16 @@ impl Compiler {
     /// Bracket expressions are skipped without evaluating them, so plain reads are never parsed
     /// as speculative assignment targets and their index expressions have no side effects.
     fn place_maybe_written(&self, allow_incdec: bool) -> bool {
-        let mut i = self.toks.pos + 1;
+        let mut i = self.toks.pos;
+        let mut open = 0i32;
+        while *self.toks.tok(i) == Tok::LParen {
+            open += 1;
+            i += 1;
+        }
+        if !matches!(self.toks.tok(i), Tok::Ident(_)) {
+            return false;
+        }
+        i += 1;
         loop {
             match self.toks.tok(i) {
                 Tok::Dot if matches!(self.toks.tok(i + 1), Tok::Ident(_)) => i += 2,
@@ -321,8 +330,13 @@ impl Compiler {
                         i += 1;
                     }
                 }
-                Tok::PlusPlus | Tok::MinusMinus => return allow_incdec,
-                t => return is_assignment_op(t),
+                Tok::RParen if open > 0 => {
+                    open -= 1;
+                    i += 1;
+                }
+                Tok::PlusPlus | Tok::MinusMinus if open == 0 => return allow_incdec,
+                t if open == 0 => return is_assignment_op(t),
+                _ => return false,
             }
         }
     }
@@ -335,19 +349,28 @@ impl Compiler {
         allow_incdec: bool,
     ) -> Result<Option<Place>, String> {
         let start = self.toks.pos;
-        let Tok::Ident(name) = self.toks.peek() else {
+        let mut peek = start;
+        let mut parens = 0usize;
+        while *self.toks.tok(peek) == Tok::LParen {
+            parens += 1;
+            peek += 1;
+        }
+        let Tok::Ident(name) = self.toks.tok(peek) else {
             return Ok(None);
         };
-        if *self.toks.peek_at(1) == Tok::LParen {
+        if *self.toks.tok(peek + 1) == Tok::LParen {
             return Ok(None);
         }
         if name == "gl_FragData" {
+            if parens != 0 {
+                return Ok(None);
+            }
             return self.frag_data_place();
         }
         if target_only && !self.place_maybe_written(allow_incdec) {
             return Ok(None);
         }
-        let Some(binding) = self.b.lookup_ref(name) else {
+        let Some(binding) = self.b.lookup_ref_at(name, peek) else {
             return Ok(None);
         };
         if !binding.mutable {
@@ -355,6 +378,7 @@ impl Compiler {
         }
         let binding = binding.clone();
         let mut place = self.b.place(binding, name)?;
+        self.toks.pos = peek;
         self.advance();
         let mut bad_swizzle: Option<String> = None;
         loop {
@@ -372,9 +396,18 @@ impl Compiler {
                     }
                 };
                 if self.b.struct_def(&place.ty()).is_some() {
+                    let field_unsigned = self.b.field_unsigned(&place.ty(), sel);
                     let next = self.b.place_field(&place, sel);
                     self.advance();
                     place = next?;
+                    if let Some(unsigned) = field_unsigned {
+                        let root = place.root().clone();
+                        if unsigned {
+                            self.mark_unsigned(&root);
+                        } else if place.ty().kind() == Kind::Int {
+                            self.clear_unsigned(&root);
+                        }
+                    }
                 } else {
                     let next = self.b.place_swizzle(&place, sel);
                     self.advance();
@@ -392,8 +425,25 @@ impl Compiler {
             } else if self.toks.eat(&Tok::LBracket) {
                 let index = self.expr()?;
                 self.toks.expect(&Tok::RBracket)?;
+                if self.version == Version::Essl100
+                    && self.stage == ShaderStage::Fragment
+                    && matches!(place.ty(), Ty::Array { .. })
+                    && !self.b.is_uniform_value(place.root())
+                    && self.b.const_value(&index).is_none()
+                {
+                    return Err(
+                        "fragment shader array indices must be constant-index-expressions".into(),
+                    );
+                }
                 place = self.b.place_index(&place, &index)?;
+            } else if *self.toks.peek() == Tok::RParen && parens > 0 {
+                self.advance();
+                parens -= 1;
             } else {
+                if parens != 0 {
+                    self.toks.pos = start;
+                    return Ok(None);
+                }
                 if let Some(e) = bad_swizzle {
                     if is_assignment_op(self.toks.peek()) {
                         return Err(e);
@@ -1016,18 +1066,42 @@ impl Compiler {
                             return Err(msg);
                         }
                     };
-                    let next = if self.b.struct_def(&v.ty).is_some() {
+                    let is_struct = self.b.struct_def(&v.ty).is_some();
+                    let field_unsigned = if is_struct {
+                        self.b.field_unsigned(&v.ty, sel)
+                    } else {
+                        None
+                    };
+                    let next = if is_struct {
                         self.b.field_value(&v, sel)
                     } else {
                         self.b.swizzle(&v, sel)
                     };
                     self.advance();
                     v = next?;
+                    if let Some(unsigned) = field_unsigned {
+                        if unsigned {
+                            self.mark_unsigned(&v);
+                        } else if v.ty.kind() == Kind::Int {
+                            self.clear_unsigned(&v);
+                        }
+                    }
                 }
                 Tok::LBracket => {
                     self.advance();
                     let index = self.expr()?;
                     self.toks.expect(&Tok::RBracket)?;
+                    if self.version == Version::Essl100
+                        && self.stage == ShaderStage::Fragment
+                        && matches!(v.ty, Ty::Array { .. })
+                        && !self.b.is_uniform_value(&v)
+                        && self.b.const_value(&index).is_none()
+                    {
+                        return Err(
+                            "fragment shader array indices must be constant-index-expressions"
+                                .into(),
+                        );
+                    }
                     let elem = self.b.index(&v, &index)?;
                     v = self.keep_unsigned(elem, &[&v]);
                 }
@@ -1069,7 +1143,7 @@ impl Compiler {
                 self.advance();
                 return Ok(self.b.const_bool(false));
             }
-            if let Some(binding) = self.b.lookup_ref(name) {
+            if let Some(binding) = self.b.lookup_ref_at(name, self.toks.pos) {
                 let value = binding.value();
                 self.advance();
                 return Ok(value);
@@ -1516,6 +1590,19 @@ impl Compiler {
         self.arg_pool.pop().unwrap_or_else(|| Vec::with_capacity(4))
     }
 
+    /// Captures a by-value argument before later argument side effects can change it.
+    fn freeze_argument(&mut self, v: Val) -> Val {
+        if v.origin != Origin::Var {
+            return v;
+        }
+        let unsigned = self.is_unsigned(&v);
+        let copy = self.b.copy(&v);
+        if unsigned {
+            self.mark_unsigned(&copy);
+        }
+        copy
+    }
+
     /// Returns a finished argument buffer to the pool, keeping at most `MAX_ARG_POOL`.
     fn recycle_args(&mut self, mut args: Vec<Val>) {
         args.clear();
@@ -1543,6 +1630,7 @@ impl Compiler {
 
     #[inline(never)]
     fn user_call(&mut self, name: &str) -> Result<Val, String> {
+        let call_pos = self.toks.pos;
         let count = self.argument_count();
         let (candidate_idx, candidate) = {
             let overloads = self
@@ -1582,7 +1670,15 @@ impl Compiler {
                     self.toks.pos = end;
                     Arg::ValuePath(value, path)
                 }
-                ParamQual::In => Arg::Value(self.assign()?),
+                ParamQual::In => {
+                    let value = self.assign()?;
+                    let value = if i + 1 < count {
+                        self.freeze_argument(value)
+                    } else {
+                        value
+                    };
+                    Arg::Value(value)
+                }
                 _ => Arg::Place(
                     self.required_place(|| format!("argument {} of '{name}' (out)", i + 1))?,
                 ),
@@ -1604,6 +1700,12 @@ impl Compiler {
                 .cloned()
                 .ok_or_else(|| err_no_overload_arity(name, count))?
         };
+        if f.first_decl_pos >= call_pos {
+            if self.frames.iter().any(|frame| frame.name == name) {
+                return Err(err_self_recursion(name));
+            }
+            return Err(format!("function '{name}' is not declared before use"));
+        }
         let result = self.inline(&f, args)?;
         let v = match result {
             Some(v) => v,
@@ -1685,18 +1787,14 @@ impl Compiler {
                             &place.ty(),
                         ));
                     }
-                    if let Some(binding) = place.as_binding() {
-                        self.b.bind(param.name.clone(), binding);
-                    } else {
-                        let temp = self.b.alloc(&param.ty);
-                        if param.qual != ParamQual::Out {
-                            let initial = self.b.load(&place)?;
-                            let temp_place = self.b.place_of(&temp);
-                            self.b.store(&temp_place, &initial)?;
-                        }
-                        let binding = self.b.declare(param.name.clone(), temp, true);
-                        out_places.push((binding.val.clone(), place));
+                    let temp = self.b.alloc(&param.ty);
+                    if param.qual != ParamQual::Out {
+                        let initial = self.b.load(&place)?;
+                        let temp_place = self.b.place_of(&temp);
+                        self.b.store(&temp_place, &initial)?;
                     }
+                    let binding = self.b.declare(param.name.clone(), temp, true);
+                    out_places.push((binding.val.clone(), place));
                 }
                 Arg::Sampler(_) => {}
             }
@@ -1723,6 +1821,9 @@ impl Compiler {
             break_base: self.break_stack.len(),
         });
         let (saved_pos, saved_cleared) = (self.toks.pos, self.cleared.len());
+        if !self.compiled_bodies.contains(&f.body) {
+            self.compiled_bodies.push(f.body);
+        }
         self.toks.pos = f.body;
         let body = self.shared_block();
         self.toks.pos = saved_pos;
@@ -1766,24 +1867,34 @@ impl Compiler {
 
     /// Binds a by-value call argument to its inlined parameter.
     fn bind_in_param(&mut self, f: &Function, param: &Param, v: Val) -> Result<(), String> {
-        let v = self
+        let mut v = self
             .b
             .coerce(&v, &param.ty)
             .map_err(|e| format!("argument '{}' of '{}': {e}", param.name, f.name))?;
+        if self.b.const_lanes(&v).is_some() {
+            let unsigned = self.is_unsigned(&v);
+            let copy = self.b.copy(&v);
+            if unsigned {
+                self.mark_unsigned(&copy);
+            } else if v.ty.kind() == Kind::Int {
+                self.clear_unsigned(&copy);
+            }
+            v = copy;
+        }
         if param.ty.kind() == Kind::Int && self.is_unsigned(&v) != param.unsigned {
             return Err(format!(
                 "argument '{}' of '{}' mixes signed and unsigned integer types",
                 param.name, f.name
             ));
         }
-        let mutable = self.may_write(f.body + 1, f.end, &param.name);
-        let owned = mutable || v.origin == Origin::Fresh;
+        let mutable = !param.constant && self.may_write(f.body + 1, f.end, &param.name);
+        let owned = mutable || v.origin != Origin::Fixed;
         let binding = self.b.declare(param.name.clone(), v, mutable);
         if param.unsigned {
             if owned {
                 self.mark_unsigned(&binding.val);
             }
-        } else if param.ty.kind() == Kind::Int {
+        } else if param.ty.kind() == Kind::Int && owned {
             self.clear_unsigned(&binding.val);
         }
         Ok(())

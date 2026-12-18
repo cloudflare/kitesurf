@@ -11,8 +11,8 @@ use super::scalar::{
     exec_sincos, exec_unary_transcendental, unary_parts,
 };
 use super::util::{
-    activate, cmp_mask, get_q4, mask_from_nonzero, push_depth, rd_lane4, set_q4, st, st_set,
-    wr_lane4, DstSplit,
+    activate, cmp_mask, get_q4, loop_cond_mask, mask_from_nonzero, push_depth, rd_lane4, set_q4,
+    st, st_set, wr_lane4, DstSplit,
 };
 use super::vector::{
     vec_load_input, vec_load_input_checked, vec_store_output, vec_store_output_checked,
@@ -193,7 +193,11 @@ pub(super) fn exec_loop_ctl(
     let mut all_active = all_active;
     let target = match *op {
         Op::LoopPush { cond, exit } => {
-            let next = st(&masks.stack, sp_val).and(mask_from_nonzero(rd(regs, cond)));
+            let next = loop_cond_mask(
+                st(&masks.stack, sp_val),
+                st(&masks.stack, 0),
+                mask_from_nonzero(rd(regs, cond)),
+            );
             let next_active = activate(next, masks.retired, all_alive);
             if !next_active.mask_any() {
                 Some(exit)
@@ -206,7 +210,11 @@ pub(super) fn exec_loop_ctl(
             }
         }
         Op::LoopLt { a, b, exit } => {
-            let next = st(&masks.stack, sp_val).and(rd(regs, a).lt(rd(regs, b)));
+            let next = loop_cond_mask(
+                st(&masks.stack, sp_val),
+                st(&masks.stack, 0),
+                rd(regs, a).lt(rd(regs, b)),
+            );
             let next_active = activate(next, masks.retired, all_alive);
             if !next_active.mask_any() {
                 Some(exit)
@@ -356,7 +364,7 @@ pub(super) fn exec_mask_ctl(
             let cond = rd(regs, a)
                 .lt(rd(regs, b))
                 .and(mask_from_nonzero(rd(regs, flag)));
-            let next = st(&masks.stack, sp_val).and(cond);
+            let next = loop_cond_mask(st(&masks.stack, sp_val), st(&masks.stack, 0), cond);
             let next_active = activate(next, masks.retired, all_alive);
             if !next_active.mask_any() {
                 Some(exit)

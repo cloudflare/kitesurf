@@ -173,6 +173,7 @@ fn fast_source(src: &str) -> Option<(bool, bool)> {
     let mut saw_directive = false;
     let mut global_invariant = false;
     let mut seen_code = false;
+    let mut seen_version = false;
     let mut i = 0;
     while i < bytes.len() {
         let line_start = i;
@@ -191,7 +192,14 @@ fn fast_source(src: &str) -> Option<(bool, bool)> {
                 .count();
             let name = &directive[..name_len];
             let ignorable = match name {
-                "version" => !seen_code,
+                "version" => {
+                    if seen_code || seen_version {
+                        false
+                    } else {
+                        seen_version = true;
+                        true
+                    }
+                }
                 "extension" => false,
                 "pragma" | "line" => true,
                 "" => directive[name_len..].trim().is_empty(),
@@ -304,6 +312,8 @@ pub(crate) struct Param {
     pub name: String,
     pub ty: Ty,
     pub qual: ParamQual,
+    /// True when the parameter was qualified `const`.
+    pub constant: bool,
     /// Set for a `sampler2D` / `samplerCube` parameter, which binds a texture unit.
     pub sampler: Option<SamplerKind>,
     /// True for a `uint` / `uvec*` parameter, whose `>>` is a logical shift.
@@ -317,9 +327,23 @@ pub(crate) struct Function {
     /// True when the declared return type is `uint` / `uvec*`.
     pub ret_unsigned: bool,
     pub params: Vec<Param>,
+    /// Earliest token position where this function's prototype or definition appeared.
+    pub first_decl_pos: usize,
     /// Token index of the body's `{` and its matching `}`.
     pub body: usize,
     pub end: usize,
+}
+
+/// One top-level function prototype or definition, for ordering and signature checks.
+#[derive(Clone)]
+pub(crate) struct FunctionDecl {
+    pub name: String,
+    pub ret: Option<Ty>,
+    pub ret_unsigned: bool,
+    pub params: Vec<Param>,
+    /// Token index of the function name.
+    pub decl_pos: usize,
+    pub has_body: bool,
 }
 
 /// An inlined call being compiled.
@@ -390,7 +414,6 @@ pub(crate) struct Qualifiers {
     pub flat: bool,
     pub invariant: bool,
     pub location: Option<u32>,
-    pub std140: bool,
     /// `Some(true)` for `row_major`, `Some(false)` for `column_major`.
     pub row_major: Option<bool>,
     pub precision: Option<Precision>,
@@ -513,6 +536,10 @@ pub(crate) struct Compiler {
     /// True when `gl_FragColor` broadcasts to every active draw buffer.
     pub broadcast_frag_color: bool,
     pub functions: Vec<(String, Vec<Function>)>,
+    /// Every function prototype and definition in source order.
+    pub function_decls: Vec<FunctionDecl>,
+    /// Function bodies compiled so far, so validation skips bodies already checked.
+    pub compiled_bodies: Vec<usize>,
     /// Every function name seen, including prototypes, for name-conflict checks.
     pub function_names: Vec<String>,
     pub frames: Vec<Frame>,
@@ -606,6 +633,8 @@ impl Compiler {
             extensions,
             broadcast_frag_color: false,
             functions: Vec::new(),
+            function_decls: Vec::new(),
+            compiled_bodies: Vec::new(),
             function_names: Vec::new(),
             frames: Vec::new(),
             loops: Vec::new(),
@@ -900,10 +929,90 @@ impl Compiler {
         let r = self.block();
         self.b.pop_scope();
         r?;
-        self.store_stage_outputs()
+        self.store_stage_outputs()?;
+        self.validate_user_functions()
+    }
+
+    /// Compiles every function body not reached from `main`, so unused declarations still get
+    /// full semantic validation (statement legality, parameter qualifiers, ordering).
+    fn validate_user_functions(&mut self) -> Result<(), String> {
+        let main_body = self.find_function("main", 0).map(|f| f.body);
+        let functions: Vec<Function> = self
+            .functions
+            .iter()
+            .flat_map(|(_, overloads)| overloads.iter().cloned())
+            .collect();
+        let saved_b = self.b.clone();
+        let saved_pos = self.toks.pos;
+        let saved_uses_discard = self.uses_discard;
+        let saved_writes_depth = self.writes_frag_depth;
+        let saved_frag_depth = self.frag_depth;
+        let saved_frag_data = self.frag_data.clone();
+        let saved_unsigned = self.unsigned.clone();
+        let saved_aliases = self.sampler_aliases.clone();
+        let saved_void_regs = self.void_regs.clone();
+        let saved_cleared = self.cleared.clone();
+        let saved_main_live = self.main_live;
+        let saved_unroll = self.unroll_tokens_remaining;
+        let saved_anon = self.anon_structs;
+        let saved_sequence = self.sequence_non_const;
+        let saved_depth = self.depth;
+        for f in functions {
+            if Some(f.body) == main_body || self.compiled_bodies.contains(&f.body) {
+                continue;
+            }
+            self.b = saved_b.clone();
+            self.toks.pos = saved_pos;
+            self.uses_discard = saved_uses_discard;
+            self.writes_frag_depth = saved_writes_depth;
+            self.frag_depth = saved_frag_depth;
+            self.frag_data = saved_frag_data.clone();
+            self.unsigned = saved_unsigned.clone();
+            self.sampler_aliases = saved_aliases.clone();
+            self.void_regs = saved_void_regs.clone();
+            self.cleared = saved_cleared.clone();
+            self.main_live = saved_main_live;
+            self.unroll_tokens_remaining = saved_unroll;
+            self.anon_structs = saved_anon;
+            self.sequence_non_const = saved_sequence;
+            self.depth = saved_depth;
+            let mut args = Vec::with_capacity(f.params.len());
+            for param in &f.params {
+                if param.sampler.is_some() {
+                    args.push(Arg::Sampler(0));
+                } else if param.qual == ParamQual::In {
+                    let zero = self.b.zero(&param.ty);
+                    args.push(Arg::Value(zero));
+                } else {
+                    let temp = self.b.alloc(&param.ty);
+                    args.push(Arg::Place(self.b.place_of(&temp)));
+                }
+            }
+            if let Err(e) = self.inline(&f, args) {
+                self.b = saved_b;
+                return Err(e);
+            }
+        }
+        self.b = saved_b;
+        self.toks.pos = saved_pos;
+        self.uses_discard = saved_uses_discard;
+        self.writes_frag_depth = saved_writes_depth;
+        self.frag_depth = saved_frag_depth;
+        self.frag_data = saved_frag_data;
+        self.unsigned = saved_unsigned;
+        self.sampler_aliases = saved_aliases;
+        self.void_regs = saved_void_regs;
+        self.cleared = saved_cleared;
+        self.main_live = saved_main_live;
+        self.unroll_tokens_remaining = saved_unroll;
+        self.anon_structs = saved_anon;
+        self.sequence_non_const = saved_sequence;
+        self.depth = saved_depth;
+        Ok(())
     }
 
     fn reflection(&mut self) -> ShaderReflection {
+        let attributes = self.active_attributes();
         let varyings = self.active_varyings();
         let color_outputs = self
             .color_out
@@ -926,7 +1035,7 @@ impl Compiler {
             })
         });
         ShaderReflection {
-            attributes: std::mem::take(&mut self.attribs),
+            attributes,
             uniforms: std::mem::take(&mut self.uniforms),
             link_sigs,
             varyings,
@@ -949,11 +1058,62 @@ impl Compiler {
         }
     }
 
-    /// Fragment inputs that appear only in their declaration are not statically used, so
-    /// GLSL ES 1.00 §4.3.5 and 3.00 §4.3.4 let them link without a matching vertex output.
+    /// Marks vertex attributes that appear only in their declaration as inactive: they do not
+    /// consume attribute locations or count against the link-time attribute limit.
+    fn active_attributes(&mut self) -> Vec<AttribDesc> {
+        let mut attributes = std::mem::take(&mut self.attribs);
+        if self.stage != ShaderStage::Vertex || attributes.is_empty() {
+            return attributes;
+        }
+        let mut counts = vec![0u32; attributes.len()];
+        let mut i = 0;
+        loop {
+            match self.toks.tok(i) {
+                Tok::Eof => break,
+                Tok::Ident(s) => {
+                    for (a, count) in attributes.iter().zip(counts.iter_mut()) {
+                        if a.name.as_bytes() == s.as_bytes() {
+                            *count += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        for (a, count) in attributes.iter_mut().zip(counts) {
+            a.active = count > 1;
+        }
+        attributes
+    }
+
+    /// Marks varyings that appear only in their declaration as inactive; fragment inputs that
+    /// are not statically used need no matching vertex output.
     fn active_varyings(&mut self) -> Vec<VaryingDesc> {
         if self.stage != ShaderStage::Fragment {
-            return std::mem::take(&mut self.varyings);
+            let mut varyings = std::mem::take(&mut self.varyings);
+            if !varyings.is_empty() {
+                let mut counts = vec![0u32; varyings.len()];
+                let mut i = 0;
+                loop {
+                    match self.toks.tok(i) {
+                        Tok::Eof => break,
+                        Tok::Ident(s) => {
+                            for (v, count) in varyings.iter().zip(counts.iter_mut()) {
+                                if v.name.as_bytes() == s.as_bytes() {
+                                    *count += 1;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                for (v, count) in varyings.iter_mut().zip(counts) {
+                    v.active = count > 1;
+                }
+            }
+            return varyings;
         }
         if self.varyings.is_empty() {
             return Vec::new();

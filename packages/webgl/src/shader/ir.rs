@@ -235,6 +235,8 @@ pub struct AttribDesc {
     pub ty: GlType,
     /// Scalar input slot (`location * 4`) assigned during compile/link.
     pub slot_start: u16,
+    /// True when the shader source reads the attribute outside its declaration.
+    pub active: bool,
 }
 
 /// A GLSL precision qualifier. Booleans and structs have no precision.
@@ -304,6 +306,8 @@ pub struct VaryingDesc {
     pub struct_sig: Option<String>,
     /// Total scalar slots this varying occupies (including struct fields and arrays).
     pub scalar_count: u16,
+    /// True when the shader source reads or writes the varying outside its declaration.
+    pub active: bool,
 }
 
 /// Recognized trivial fragment shader patterns that the rasterizer can fast-path without the VM.
@@ -978,7 +982,7 @@ pub enum Op {
         dir: u16,
         ref_z: u16,
     },
-    /// Depth comparison against a 2D array shadow map; `uvl` is 3 contiguous registers `u, v, layer`.
+    /// Depth comparison against a 2D array shadow map (`uvl` holds `u, v, layer`).
     Sample2DArrayShadow {
         dst: u16,
         sampler: u8,

@@ -113,6 +113,18 @@ impl Compiler {
                         Some(ret)
                     }
                 };
+                if quals.uniform
+                    || quals.input
+                    || quals.output
+                    || quals.attribute
+                    || quals.varying
+                    || quals.invariant
+                {
+                    return Err(
+                        "a function return type cannot have a storage or invariant qualifier"
+                            .into(),
+                    );
+                }
                 self.function(ty, Self::is_unsigned_name(type_name))?;
                 continue;
             }
@@ -178,8 +190,16 @@ impl Compiler {
     }
 
     fn function(&mut self, ret: Option<Ty>, ret_unsigned: bool) -> Result<(), String> {
+        let decl_pos = self.toks.pos;
         let name = self.toks.expect_ident()?;
         validate_user_ident(&name, self.version, self.ident_limit)?;
+        if let Some(ret) = &ret {
+            if self.version == Version::Essl100 && self.type_contains_array(ret) {
+                return Err(format!(
+                    "a GLSL ES 1.00 function cannot return '{name}' type {ret}: it contains an array"
+                ));
+            }
+        }
         if self.version == Version::Essl300 && crate::shader::builtins::is_builtin_function(&name) {
             return Err(format!(
                 "'{name}' is a builtin function and cannot be redeclared"
@@ -299,10 +319,16 @@ impl Compiler {
                 self.declarator_type(&base_ty, type_suffix, name_suffix, None, &name)?
             };
             let unsigned = Self::is_unsigned_name(type_name);
+            if seen_const && qual != ParamQual::In {
+                return Err(format!(
+                    "a 'const' parameter of '{name}' cannot be 'out' or 'inout'"
+                ));
+            }
             params.push(Param {
                 name,
                 ty,
                 qual,
+                constant: seen_const,
                 sampler,
                 unsigned,
             });
@@ -311,8 +337,46 @@ impl Compiler {
             }
         }
         self.toks.expect(&Tok::RParen)?;
-        if self.toks.eat(&Tok::Semi) {
-            return Ok(()); // a prototype
+        if self.version == Version::Essl100
+            && crate::shader::builtins::is_builtin_function(&name)
+            && !params.is_empty()
+            && params
+                .iter()
+                .all(|param| matches!(param.ty, Ty::Vec(Kind::Float, _) | Ty::Mat { .. }))
+        {
+            return Err(format!(
+                "'{name}' redeclares the builtin function with the same parameters"
+            ));
+        }
+        if name == "main" && (ret.is_some() || !params.is_empty()) {
+            return Err("'main' must be declared 'void main()'".into());
+        }
+        let has_body = !self.toks.eat(&Tok::Semi);
+        let decl = FunctionDecl {
+            name: name.clone(),
+            ret: ret.clone(),
+            ret_unsigned,
+            params: params.clone(),
+            decl_pos,
+            has_body,
+        };
+        self.check_function_decl(&decl)?;
+        let first_decl_pos = self
+            .function_decls
+            .iter()
+            .filter(|old| {
+                old.name == decl.name
+                    && old.params.len() == decl.params.len()
+                    && old.params.iter().zip(&decl.params).all(|(a, b)| {
+                        a.ty == b.ty && a.sampler == b.sampler && a.unsigned == b.unsigned
+                    })
+            })
+            .map(|old| old.decl_pos)
+            .min()
+            .unwrap_or(decl_pos);
+        self.function_decls.push(decl);
+        if !has_body {
+            return Ok(());
         }
         let body = self.toks.pos;
         let end = self.skip_balanced_toks(&Tok::LBrace, &Tok::RBrace)?;
@@ -322,25 +386,62 @@ impl Compiler {
             ret,
             ret_unsigned,
             params,
+            first_decl_pos,
             body,
             end,
         };
         if let Some((_, overloads)) = self.functions.iter_mut().find(|(n, _)| *n == key) {
-            let duplicate = overloads.iter().any(|old| {
-                old.params.len() == f.params.len()
-                    && old.params.iter().zip(&f.params).all(|(a, b)| {
-                        a.ty == b.ty && a.sampler == b.sampler && a.unsigned == b.unsigned
-                    })
-            });
-            if duplicate {
-                return Err(format!("redefinition of function '{}'", f.name));
-            }
             overloads.push(f);
         } else {
             if self.b.lookup_ref(&key).is_some() || self.b.struct_named(&key).is_some() {
                 return Err(format!("'{key}' is already declared"));
             }
             self.functions.push((key, vec![f]));
+        }
+        Ok(())
+    }
+
+    /// Rejects duplicate, redeclared, or mismatched function prototypes and definitions.
+    fn check_function_decl(&self, decl: &FunctionDecl) -> Result<(), String> {
+        for old in &self.function_decls {
+            if old.name != decl.name {
+                continue;
+            }
+            let same_signature = old.params.len() == decl.params.len()
+                && old.params.iter().zip(&decl.params).all(|(a, b)| {
+                    a.ty == b.ty && a.sampler == b.sampler && a.unsigned == b.unsigned
+                });
+            if !same_signature {
+                continue;
+            }
+            let matches = old.ret == decl.ret
+                && old.ret_unsigned == decl.ret_unsigned
+                && old
+                    .params
+                    .iter()
+                    .zip(&decl.params)
+                    .all(|(a, b)| a.qual == b.qual && a.constant == b.constant);
+            if !decl.has_body {
+                if self.version == Version::Essl300 {
+                    if !matches {
+                        return Err(format!(
+                            "function '{}' does not match its prototype",
+                            decl.name
+                        ));
+                    }
+                    continue;
+                }
+                return Err(format!("redeclaration of function '{}'", decl.name));
+            }
+            if old.has_body {
+                return Err(format!("redefinition of function '{}'", decl.name));
+            }
+            if !matches {
+                return Err(format!(
+                    "function '{}' does not match its prototype",
+                    decl.name
+                ));
+            }
         }
         Ok(())
     }
@@ -361,6 +462,15 @@ impl Compiler {
             let field_quals = self.qualifiers()?;
             if field_quals.invariant {
                 return Err("'invariant' cannot qualify a uniform block member".into());
+            }
+            if field_quals.constant
+                || field_quals.uniform
+                || field_quals.input
+                || field_quals.output
+                || field_quals.attribute
+                || field_quals.varying
+            {
+                return Err("a uniform block member cannot have a storage qualifier".into());
             }
             let type_name = self.toks.expect_ident()?;
             let ty = self.type_named(&type_name)?;
@@ -421,7 +531,6 @@ impl Compiler {
         let signature = self.uniform_block_signature(
             &block_ty,
             block_row_major,
-            quals.std140,
             is_array,
             array_len,
             &field_row_major,
@@ -453,7 +562,7 @@ impl Compiler {
                         data_size,
                         false,
                     )?;
-                    self.b.declare(name, value, false);
+                    self.b.declare_at(name, value, false, self.toks.pos);
                 }
                 None => {
                     // Block members are visible unqualified; bind each one to its own range.
@@ -488,7 +597,8 @@ impl Compiler {
                             data_size,
                             field.unsigned,
                         )?;
-                        self.b.declare(field.name.clone(), value, false);
+                        self.b
+                            .declare_at(field.name.clone(), value, false, self.toks.pos);
                         offset = offset
                             .checked_add(field_layout.size)
                             .ok_or("uniform block is too large")?;
@@ -528,7 +638,7 @@ impl Compiler {
             let value = self
                 .b
                 .join(&Ty::array(block_ty.clone(), array_len), &parts)?;
-            self.b.declare(instance, value, false);
+            self.b.declare_at(instance, value, false, self.toks.pos);
         }
         Ok(())
     }
@@ -538,12 +648,12 @@ impl Compiler {
         &self,
         block_ty: &Ty,
         block_row_major: bool,
-        std140: bool,
         is_array: bool,
         array_len: u32,
         field_row_major: &[bool],
     ) -> String {
-        let mut sig = String::from(if std140 { "std140" } else { "default" });
+        // WebGL 2 forbids `shared` and `packed`, so an omitted block layout means std140.
+        let mut sig = String::from("std140");
         sig.push(if block_row_major { 'R' } else { 'C' });
         if is_array {
             sig.push_str(&format!("[{array_len}]"));
@@ -909,6 +1019,7 @@ impl Compiler {
     ) -> Result<(), String> {
         let precision = self.resolve_precision(type_name, ty, quals.precision)?;
         loop {
+            let decl_pos = self.toks.pos;
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version, self.ident_limit)?;
             self.check_redeclare(&name)?;
@@ -946,7 +1057,7 @@ impl Compiler {
                 let unsigned = Self::is_unsigned_name(type_name);
                 let value =
                     self.flatten_uniform_value(name.clone(), &ty, None, precision, unsigned)?;
-                let binding = self.b.declare(name, value, false);
+                let binding = self.b.declare_at(name, value, false, decl_pos);
                 if unsigned {
                     self.mark_unsigned(&binding.val);
                 }
@@ -1039,12 +1150,20 @@ impl Compiler {
         if self.b.struct_def(ty).is_some() {
             return Err(format!("attribute type '{type_name}' cannot be a struct"));
         }
+        if self.version == Version::Essl100
+            && !matches!(ty, Ty::Vec(Kind::Float, 1..=4) | Ty::Mat { .. })
+        {
+            return Err(format!(
+                "attribute type '{type_name}' must be a float scalar, vector or matrix"
+            ));
+        }
         if type_suffix != ArraySuffix::None {
             return Err("attribute arrays are not supported".into());
         }
         let _ = self.resolve_precision(type_name, ty, quals.precision)?;
         let unsigned = Self::is_unsigned_name(type_name);
         loop {
+            let decl_pos = self.toks.pos;
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version, self.ident_limit)?;
             self.check_redeclare(&name)?;
@@ -1070,12 +1189,13 @@ impl Compiler {
                 location: quals.location,
                 ty: gl_type_of_unsigned(ty, unsigned),
                 slot_start: slot,
+                active: true,
             });
             let value = self.b.load_input(ty, slot);
             if unsigned {
                 self.mark_unsigned(&value);
             }
-            self.b.declare(name, value, false);
+            self.b.declare_at(name, value, false, decl_pos);
             if !self.toks.eat(&Tok::Comma) {
                 return self.toks.expect(&Tok::Semi);
             }
@@ -1137,6 +1257,7 @@ impl Compiler {
         let _ = self.resolve_precision(type_name, ty, quals.precision)?;
         let unsigned = Self::is_unsigned_name(type_name);
         loop {
+            let decl_pos = self.toks.pos;
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version, self.ident_limit)?;
             self.check_redeclare(&name)?;
@@ -1164,12 +1285,13 @@ impl Compiler {
                 slot_start: slot,
                 struct_sig,
                 scalar_count: count,
+                active: true,
             });
             let value = self.b.alloc(&ty);
             if unsigned {
                 self.mark_unsigned(&value);
             }
-            self.b.declare(name, value, true);
+            self.b.declare_at(name, value, true, decl_pos);
             self.varying_out.push((index, slot, ty));
             if !self.toks.eat(&Tok::Comma) {
                 return self.toks.expect(&Tok::Semi);
@@ -1196,6 +1318,7 @@ impl Compiler {
         let _ = self.resolve_precision(type_name, ty, quals.precision)?;
         let unsigned = Self::is_unsigned_name(type_name);
         loop {
+            let decl_pos = self.toks.pos;
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version, self.ident_limit)?;
             self.check_redeclare(&name)?;
@@ -1221,12 +1344,13 @@ impl Compiler {
                 slot_start: slot,
                 struct_sig,
                 scalar_count: count,
+                active: true,
             });
             let value = self.b.load_input(&ty, slot);
             if unsigned {
                 self.mark_unsigned(&value);
             }
-            self.b.declare(name, value, false);
+            self.b.declare_at(name, value, false, decl_pos);
             if !self.toks.eat(&Tok::Comma) {
                 return self.toks.expect(&Tok::Semi);
             }
@@ -1340,7 +1464,7 @@ impl Compiler {
         if unsigned {
             self.mark_unsigned(&value);
         }
-        self.b.declare(name.clone(), value, true);
+        self.b.declare_at(name.clone(), value, true, self.toks.pos);
         self.color_out.push(ColorOutput {
             name,
             location,
@@ -1372,6 +1496,7 @@ impl Compiler {
                         val: pos,
                         mutable: true,
                         depth: 0,
+                        decl_pos: 0,
                     },
                 );
                 if uses.point_size {
@@ -1383,6 +1508,7 @@ impl Compiler {
                             val: size,
                             mutable: true,
                             depth: 0,
+                            decl_pos: 0,
                         },
                     );
                 }
@@ -1446,6 +1572,7 @@ impl Compiler {
                             val: value,
                             mutable: true,
                             depth: 0,
+                            decl_pos: 0,
                         },
                     );
                 }
@@ -1463,6 +1590,7 @@ impl Compiler {
                             val: out,
                             mutable: true,
                             depth: 0,
+                            decl_pos: 0,
                         },
                     );
                     self.color_out.push(ColorOutput {
@@ -1830,7 +1958,7 @@ impl Compiler {
     }
 
     /// Parses `struct Name { fields }` and defines its type, leaving the cursor after `}`.
-    fn struct_definition(&mut self) -> Result<(String, Ty), String> {
+    pub(super) fn struct_definition(&mut self) -> Result<(String, Ty), String> {
         self.advance();
         let name = if *self.toks.peek() == Tok::LBrace {
             self.anon_structs += 1;
@@ -1880,6 +2008,9 @@ impl Compiler {
             self.toks.expect(&Tok::Semi)?;
         }
         self.toks.expect(&Tok::RBrace)?;
+        if fields.is_empty() {
+            return Err(format!("struct '{name}' must have at least one member"));
+        }
         if (self.b.in_global_scope() && self.function_name_taken(&name))
             || self.b.declared_in_innermost_scope(&name)
         {
@@ -1897,18 +2028,19 @@ impl Compiler {
                 ));
             }
         }
-        let ty = self.b.define_struct(&name, fields)?;
+        let ty = self.b.define_struct_at(&name, fields, self.toks.pos)?;
         Ok((name, ty))
     }
 
     /// Declares the inline variables after an unqualified `struct { ... }` definition.
-    fn declare_struct_variables(
+    pub(super) fn declare_struct_variables(
         &mut self,
         ty: &Ty,
         constant: bool,
         global: bool,
     ) -> Result<(), String> {
         loop {
+            let decl_pos = self.toks.pos;
             let var = self.toks.expect_ident()?;
             validate_user_ident(&var, self.version, self.ident_limit)?;
             self.check_redeclare(&var)?;
@@ -1944,7 +2076,8 @@ impl Compiler {
                     .map_err(|e| format!("initializing '{var}': {e}"))?,
                 None => self.b.zero(&var_ty),
             };
-            self.b.declare(var, val, !constant);
+            let pos = if global { decl_pos } else { 0 };
+            self.b.declare_at(var, val, !constant, pos);
             if !self.toks.eat(&Tok::Comma) {
                 return self.toks.expect(&Tok::Semi);
             }
@@ -2198,7 +2331,7 @@ impl Compiler {
         self.toks.expect(&Tok::LParen)?;
         loop {
             if self.toks.eat_ident("std140") {
-                q.std140 = true;
+                // Every WebGL 2 uniform block is std140, matching the default layout.
             } else if self.toks.eat_ident("row_major") {
                 q.row_major = Some(true);
             } else if self.toks.eat_ident("column_major") {
@@ -2357,6 +2490,11 @@ impl Compiler {
 
     pub(crate) fn try_type_named(&self, name: &str) -> Result<Option<Ty>, String> {
         if let Some(ty) = self.b.struct_named(name) {
+            if let Some(def) = self.b.struct_def(&ty) {
+                if def.decl_pos > self.toks.pos {
+                    return Err(format!("struct '{name}' is used before its declaration"));
+                }
+            }
             return Ok(Some(ty));
         }
         // GLSL ES 1.00 does not reserve the ES 3.00 type names, so they are ordinary identifiers.
@@ -2502,6 +2640,9 @@ impl Compiler {
         }
         let v = self.expr()?;
         self.toks.expect(&Tok::RBracket)?;
+        if v.ty.kind() != Kind::Int || !v.ty.is_scalar() {
+            return Err("array size must be a constant integer".into());
+        }
         let n = self
             .b
             .const_int(&v)

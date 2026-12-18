@@ -181,15 +181,19 @@ impl Compiler {
         let v = self.expr()?;
         let assigned =
             (start..self.toks.pos).any(|i| super::expr::is_assignment_op(self.toks.tok(i)));
-        if matches!(v.ty, Ty::Struct { .. } | Ty::Array { .. })
-            && !assigned
-            && !constructor
-            && !call
-        {
+        if matches!(v.ty, Ty::Struct { .. }) && !assigned && !constructor && !call {
             return Err(format!(
                 "a {} value cannot stand alone as a statement",
                 v.ty
             ));
+        }
+        if let Ty::Array { elem, .. } = &v.ty {
+            if matches!(**elem, Ty::Struct { .. }) && !assigned && !constructor && !call {
+                return Err(format!(
+                    "a {} value cannot stand alone as a statement",
+                    v.ty
+                ));
+            }
         }
         self.toks.expect(&Tok::Semi)
     }
@@ -235,12 +239,20 @@ impl Compiler {
 
     /// `[const] type name [= init] {, name [= init]};`
     pub(crate) fn declaration(&mut self, global: bool) -> Result<(), String> {
+        let decl_pos = self.toks.pos;
         let quals = self.qualifiers()?;
         if quals.uniform || quals.input || quals.output || quals.attribute || quals.varying {
             return Err("storage qualifiers are only allowed at global scope".into());
         }
         if quals.invariant {
             return Err("'invariant' is only allowed on global shader outputs and varyings".into());
+        }
+        if self.toks.is_ident("struct") {
+            let (_, ty) = self.struct_definition()?;
+            if self.toks.eat(&Tok::Semi) {
+                return Ok(());
+            }
+            return self.declare_struct_variables(&ty, quals.constant, global);
         }
         let (base, unsigned, signed_int) = match self.toks.peek() {
             Tok::Ident(type_name) => {
@@ -262,6 +274,9 @@ impl Compiler {
         let type_suffix = self.type_array_suffix()?;
         let leading_comma = self.toks.eat(&Tok::Comma);
         if !leading_comma && self.toks.eat(&Tok::Semi) {
+            if type_suffix != ArraySuffix::None {
+                return Err("a declaration needs a variable name".into());
+            }
             return Ok(());
         }
         loop {
@@ -319,7 +334,11 @@ impl Compiler {
             // only an immutable alias of a shared constant must keep its signed tag.
             let mutable = !quals.constant;
             let owned = mutable || val.origin == Origin::Fresh;
-            let binding = self.b.declare(name, val, mutable);
+            let binding = if global {
+                self.b.declare_at(name, val, mutable, decl_pos)
+            } else {
+                self.b.declare(name, val, mutable)
+            };
             if unsigned {
                 if owned {
                     self.mark_unsigned(&binding.val);
@@ -619,7 +638,10 @@ impl Compiler {
         };
         match loop_var {
             Some(want) => name.as_str() == want,
-            None => self.b.lookup_ref(name.as_str()).is_some_and(|b| b.mutable),
+            None => self
+                .b
+                .lookup_ref_at(name.as_str(), self.toks.pos)
+                .is_some_and(|b| b.mutable),
         }
     }
 
@@ -630,7 +652,7 @@ impl Compiler {
         if super::decl::is_non_const_builtin(name) {
             return false;
         }
-        let Some(binding) = self.b.lookup_ref(name) else {
+        let Some(binding) = self.b.lookup_ref_at(name, self.toks.pos) else {
             return false;
         };
         !binding.mutable && self.b.const_value(&binding.val).is_some()

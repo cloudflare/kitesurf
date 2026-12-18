@@ -61,6 +61,7 @@ fn uniform_pack_vars(uniforms: &[UniformDesc]) -> Vec<PackVar> {
 fn varying_pack_vars(varyings: &[VaryingDesc]) -> Vec<PackVar> {
     varyings
         .iter()
+        .filter(|v| v.active)
         .map(|v| {
             let (rows, cols) = packing_shape(v.ty);
             PackVar {
@@ -491,6 +492,9 @@ fn link_attributes(
 ) -> bool {
     let mut used: HashSet<u32> = HashSet::new();
     for a in &vs.reflection.attributes {
+        if !a.active {
+            continue;
+        }
         let Some(location) = a.location else { continue };
         let count = attribute_locations(a.ty);
         if location
@@ -506,7 +510,12 @@ fn link_attributes(
         }
     }
     for (name, location) in bound {
-        let Some(a) = vs.reflection.attributes.iter().find(|a| &a.name == name) else {
+        let Some(a) = vs
+            .reflection
+            .attributes
+            .iter()
+            .find(|a| a.active && &a.name == name)
+        else {
             continue;
         };
         if a.location.is_some() {
@@ -530,6 +539,9 @@ fn link_attributes(
     out.reserve(vs.reflection.attributes.len());
     let mut remap: HashMap<u16, u16> = HashMap::new();
     for a in &vs.reflection.attributes {
+        if !a.active {
+            continue;
+        }
         let count = attribute_locations(a.ty);
         let location = match a.location {
             Some(location) => location,
@@ -597,9 +609,14 @@ fn link_attributes(
     }
 
     // Keep reflection consistent with the rewritten bytecode.
-    for (desc, linked) in vs.reflection.attributes.iter_mut().zip(out.iter()) {
-        desc.slot_start = linked.vs_slot;
-        desc.location = Some(linked.location);
+    for desc in &mut vs.reflection.attributes {
+        if let Some(linked) = out
+            .iter()
+            .find(|linked| !linked.builtin && linked.name == desc.name)
+        {
+            desc.slot_start = linked.vs_slot;
+            desc.location = Some(linked.location);
+        }
     }
     true
 }
@@ -1362,6 +1379,7 @@ void main(){fragColor=vec4(v_uv,0.0,1.0);}
             slot_start: 8,
             struct_sig: None,
             scalar_count: 4,
+            active: true,
         });
         let program = link_raw(v, f, &[]).expect("link");
         assert!(program.varyings.iter().all(|v| v.name != "vUnused"));

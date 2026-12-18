@@ -245,6 +245,8 @@ pub struct Binding {
     pub mutable: bool,
     /// The mask depth where the variable was declared. See `Builder::mov`.
     pub depth: usize,
+    /// Source token index of a global declaration; zero for locals and builtins.
+    pub decl_pos: usize,
 }
 
 impl Binding {
@@ -289,6 +291,7 @@ impl Place {
             val: self.root.clone(),
             mutable: true,
             depth: self.depth,
+            decl_pos: 0,
         })
     }
 
@@ -362,8 +365,11 @@ pub struct StructDef {
     pub name: String,
     pub fields: Vec<StructField>,
     pub lanes: usize,
+    /// Source token index where the struct was declared; zero for builtins.
+    pub decl_pos: usize,
 }
 
+#[derive(Clone)]
 pub struct Builder {
     ops: Vec<Op>,
     next_reg: usize,
@@ -732,6 +738,15 @@ impl Builder {
         visible.chain(global).find_map(|scope| scope.get(name))
     }
 
+    /// `lookup_ref` at source token `pos`: globals declared after `pos` are not yet visible.
+    pub(crate) fn lookup_ref_at(&self, name: &str, pos: usize) -> Option<&Binding> {
+        let binding = self.lookup_ref(name)?;
+        if binding.decl_pos != 0 && binding.decl_pos > pos {
+            return None;
+        }
+        Some(binding)
+    }
+
     pub fn bind(&mut self, name: String, binding: Binding) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name, binding);
@@ -742,6 +757,11 @@ impl Builder {
     /// copies anything else; an immutable one aliases `v` unless a later assignment could
     /// change `v`, which a snapshot copy prevents.
     pub fn declare(&mut self, name: String, v: Val, mutable: bool) -> Binding {
+        self.declare_at(name, v, mutable, 0)
+    }
+
+    /// Declares a global binding whose source position guards uses before its declaration.
+    pub fn declare_at(&mut self, name: String, v: Val, mutable: bool, decl_pos: usize) -> Binding {
         let needs_copy = if mutable {
             v.origin != Origin::Fresh
         } else {
@@ -754,6 +774,7 @@ impl Builder {
             val: Val::owned(ty, origin, lanes),
             mutable,
             depth: self.mask_depth,
+            decl_pos,
         };
         self.bind(name, binding.clone());
         binding
@@ -766,6 +787,16 @@ impl Builder {
         name: &str,
         fields: Vec<StructFieldInit>,
     ) -> Result<Ty, String> {
+        self.define_struct_at(name, fields, 0)
+    }
+
+    /// Defines a source struct whose declaration position guards uses before it.
+    pub fn define_struct_at(
+        &mut self,
+        name: &str,
+        fields: Vec<StructFieldInit>,
+        decl_pos: usize,
+    ) -> Result<Ty, String> {
         if self
             .struct_scopes
             .last()
@@ -773,7 +804,7 @@ impl Builder {
         {
             return Err(format!("struct '{name}' is already defined in this scope"));
         }
-        let (ty, id) = self.add_struct(name, fields)?;
+        let (ty, id) = self.add_struct(name, fields, decl_pos)?;
         if let Some(scope) = self.struct_scopes.last_mut() {
             scope.insert(name.to_string(), id);
         }
@@ -787,13 +818,14 @@ impl Builder {
         name: &str,
         fields: Vec<StructFieldInit>,
     ) -> Result<Ty, String> {
-        self.add_struct(name, fields).map(|(ty, _)| ty)
+        self.add_struct(name, fields, 0).map(|(ty, _)| ty)
     }
 
     fn add_struct(
         &mut self,
         name: &str,
         fields: Vec<StructFieldInit>,
+        decl_pos: usize,
     ) -> Result<(Ty, u16), String> {
         let mut offset = 0;
         let mut resolved = Vec::with_capacity(fields.len());
@@ -816,6 +848,7 @@ impl Builder {
             name: name.to_string(),
             fields: resolved,
             lanes: offset,
+            decl_pos,
         });
         Ok((Ty::Struct { id, lanes }, id))
     }
@@ -845,6 +878,20 @@ impl Builder {
             Ty::Struct { id, .. } => self.structs.get(*id as usize),
             _ => None,
         }
+    }
+
+    /// True when struct field `name` of `ty` is an unsigned integer field.
+    pub fn field_unsigned(&self, ty: &Ty, name: &str) -> Option<bool> {
+        let def = self.struct_def(ty)?;
+        let field = def.fields.iter().find(|field| field.name == name)?;
+        Some(field.unsigned && field.ty.kind() == Kind::Int)
+    }
+
+    /// True when every lane of `v` is a uniform slot.
+    pub fn is_uniform_value(&self, v: &Val) -> bool {
+        v.lanes()
+            .iter()
+            .all(|lane| self.uniform_regs.contains_key(lane))
     }
 
     /// The type and scalar offset of field `name` of a struct value.
