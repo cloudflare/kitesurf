@@ -1218,8 +1218,17 @@ fn fetches_float_attributes_with_unaligned_stride() {
     let buffer = ctx.create_buffer();
     ctx.bind_buffer(constants::ARRAY_BUFFER, buffer);
     ctx.buffer_data(constants::ARRAY_BUFFER, &data);
-    ctx.vertex_attrib_pointer(0, 2, constants::FLOAT, false, 10, 2);
-    ctx.enable_vertex_attrib_array(0);
+    // `vertexAttribPointer` rejects unaligned pointers, so seed the fetch layout directly.
+    {
+        let attrib = &mut ctx.vaos.get_mut(&vao).expect("vao").attribs[0];
+        attrib.enabled = true;
+        attrib.size = 2;
+        attrib.ty = constants::FLOAT;
+        attrib.normalized = false;
+        attrib.stride = 10;
+        attrib.offset = 2;
+        attrib.buffer = buffer;
+    }
 
     let indices = [0u32, 1, 2, 3, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let inputs = fetch_attribs(&ctx, vao, &[0], &indices, &[0u32; 16]);

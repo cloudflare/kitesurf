@@ -476,12 +476,45 @@ impl GlContext {
         offset: usize,
         kind: AttribPointer,
     ) {
-        if !(1..=4).contains(&size) || stride < 0 {
+        if !(1..=4).contains(&size) || !(0..=255).contains(&stride) {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        if type_size(ty).is_none() {
+        let Some(component_size) = type_size(ty) else {
             self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        if self.api == GlApi::WebGl1
+            && matches!(
+                ty,
+                constants::INT
+                    | constants::UNSIGNED_INT
+                    | constants::HALF_FLOAT
+                    | constants::INT_2_10_10_10_REV
+                    | constants::UNSIGNED_INT_2_10_10_10_REV
+            )
+        {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        // Packed 2_10_10_10 attributes require a full four-component pointer.
+        if matches!(
+            ty,
+            constants::INT_2_10_10_10_REV | constants::UNSIGNED_INT_2_10_10_10_REV
+        ) && size != 4
+        {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if self.bound_array_buffer == 0 && offset != 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        // WebGL spec §6.14: offset and stride must be multiples of the component size.
+        if !offset.is_multiple_of(component_size)
+            || !(stride as usize).is_multiple_of(component_size)
+        {
+            self.set_error(constants::INVALID_OPERATION);
             return;
         }
         let buffer = self.bound_array_buffer;

@@ -225,6 +225,41 @@ impl Texture {
         }
     }
 
+    /// Writes one top-down integer layer bottom-up, preserving the level's integer format
+    /// and every other layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_layer_integer_flipped(
+        &mut self,
+        level: usize,
+        layer: usize,
+        width: u32,
+        height: u32,
+        format: TexFormat,
+        values: &[f32],
+    ) {
+        let w = width as usize;
+        let h = height as usize;
+        let count = w.saturating_mul(h).saturating_mul(4);
+        if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || level >= MAX_MIP_LEVELS {
+            return;
+        }
+        if values.len() < count {
+            return;
+        }
+        let mut flipped = Vec::with_capacity(count);
+        for row in 0..h {
+            let src = (h - 1 - row) * w * 4;
+            flipped.extend_from_slice(&values[src..src + w * 4]);
+        }
+        let plane = if format.stores_f16() {
+            TexelData::F16(flipped.iter().map(|&v| f32_to_f16(v)).collect())
+        } else {
+            TexelData::F32(Rc::new(flipped))
+        };
+        self.is_float = true;
+        self.store_layer(level, layer, width, height, format, plane);
+    }
+
     /// Replaces a sub-rectangle of an integer level from raw f32 channel values.
     #[allow(clippy::too_many_arguments)]
     pub fn sub_image_integer_2d(

@@ -1360,6 +1360,50 @@ pub(super) fn max_mip_levels(max_dim: u32) -> usize {
     (u32::BITS - max_dim.leading_zeros()) as usize
 }
 
+/// True for color internal formats that need RGBA32F storage instead of RGBA8, so channel
+/// precision above 8 bits or integer ranges survive. Shared by renderbuffers and FBOs.
+pub(super) fn is_wide_color_internal_format(internal_fmt: u32) -> bool {
+    matches!(
+        internal_fmt,
+        constants::RGBA16F
+            | constants::RGBA32F
+            | constants::R16F
+            | constants::R32F
+            | constants::RG16F
+            | constants::RG32F
+            | constants::RGB16F
+            | constants::RGB32F
+            | constants::R11F_G11F_B10F
+            | constants::RGB9_E5
+            | constants::RGB10_A2
+            | constants::RGB10_A2UI
+            | constants::R8I
+            | constants::R8UI
+            | constants::R16I
+            | constants::R16UI
+            | constants::R32I
+            | constants::R32UI
+            | constants::RG8I
+            | constants::RG8UI
+            | constants::RG16I
+            | constants::RG16UI
+            | constants::RG32I
+            | constants::RG32UI
+            | constants::RGB8I
+            | constants::RGB8UI
+            | constants::RGB16I
+            | constants::RGB16UI
+            | constants::RGB32I
+            | constants::RGB32UI
+            | constants::RGBA8I
+            | constants::RGBA8UI
+            | constants::RGBA16I
+            | constants::RGBA16UI
+            | constants::RGBA32I
+            | constants::RGBA32UI
+    )
+}
+
 /// `(is_float, is_depth, is_stencil, bytes_per_pixel)` for a renderbuffer internal format.
 pub(super) fn renderbuffer_format(internal_fmt: u32) -> Option<(bool, bool, bool, usize)> {
     let is_depth = matches!(
@@ -1374,40 +1418,7 @@ pub(super) fn renderbuffer_format(internal_fmt: u32) -> Option<(bool, bool, bool
         internal_fmt,
         constants::STENCIL_INDEX8 | constants::DEPTH24_STENCIL8 | constants::DEPTH32F_STENCIL8
     );
-    let is_float = matches!(
-        internal_fmt,
-        constants::RGBA16F
-            | constants::RGBA32F
-            | constants::R16F
-            | constants::R32F
-            | constants::RG16F
-            | constants::RG32F
-            | constants::RGB16F
-            | constants::RGB32F
-            | constants::R11F_G11F_B10F
-            | constants::RGB9_E5
-    );
-    let is_integer = matches!(
-        internal_fmt,
-        constants::R8I
-            | constants::R8UI
-            | constants::R16I
-            | constants::R16UI
-            | constants::R32I
-            | constants::R32UI
-            | constants::RG8I
-            | constants::RG8UI
-            | constants::RG16I
-            | constants::RG16UI
-            | constants::RG32I
-            | constants::RG32UI
-            | constants::RGBA8I
-            | constants::RGBA8UI
-            | constants::RGBA16I
-            | constants::RGBA16UI
-            | constants::RGBA32I
-            | constants::RGBA32UI
-    );
+    let is_wide = is_wide_color_internal_format(internal_fmt);
     let is_color = matches!(
         internal_fmt,
         constants::RGBA8
@@ -1416,23 +1427,22 @@ pub(super) fn renderbuffer_format(internal_fmt: u32) -> Option<(bool, bool, bool
             | constants::RGBA4
             | constants::RGB5_A1
             | constants::SRGB8_ALPHA8
-            | constants::RGB10_A2
             | constants::R8
             | constants::RG8
     );
-    if !(is_color || is_float || is_integer || is_depth || is_stencil) {
+    if !(is_color || is_wide || is_depth || is_stencil) {
         return None;
     }
     let bytes = if is_depth {
         4
-    } else if is_float || is_integer {
+    } else if is_wide {
         16
     } else if is_stencil {
         1
     } else {
         4
     };
-    Some((is_float || is_integer, is_depth, is_stencil, bytes))
+    Some((is_wide, is_depth, is_stencil, bytes))
 }
 
 /// Heap bytes retained by one stage's reflection tables, including every owned name.

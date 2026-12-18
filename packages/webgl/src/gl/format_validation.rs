@@ -118,6 +118,23 @@ fn format_info(fmt: u32) -> Option<FormatInfo> {
     Some(info)
 }
 
+/// Component class of a color internal format for `blitFramebuffer` compatibility checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InternalFormatClass {
+    SignedInt,
+    UnsignedInt,
+    FloatOrNorm,
+}
+
+/// `blitFramebuffer` class of a color internal format; unknown formats read as normalized.
+pub(super) fn gl_internal_format_class(fmt: u32) -> InternalFormatClass {
+    match format_info(fmt).map(|info| info.class) {
+        Some(ColorClass::SignedInteger) => InternalFormatClass::SignedInt,
+        Some(ColorClass::UnsignedInteger) => InternalFormatClass::UnsignedInt,
+        _ => InternalFormatClass::FloatOrNorm,
+    }
+}
+
 fn is_webgl1_base_or_ext_format(format: u32, ext: &EnabledExtensions) -> bool {
     match format {
         constants::ALPHA

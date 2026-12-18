@@ -272,25 +272,44 @@ impl GlContext {
         }
     }
 
-    /// Reads `count` element indices into the shared scratch, reusing its capacity and skipping
-    /// the decode when the same element-buffer range is still staged.
-    pub(super) fn read_indices(&mut self, ty: u32, offset: usize, count: usize) -> bool {
+    /// Validates the element index type, bound element buffer and offset alignment, returning
+    /// `(buffer_id, index_size)`.
+    pub(super) fn element_draw_target(&mut self, ty: u32, offset: usize) -> Option<(u32, usize)> {
+        let size = match ty {
+            constants::UNSIGNED_BYTE => 1,
+            constants::UNSIGNED_SHORT => 2,
+            constants::UNSIGNED_INT => {
+                if self.api == GlApi::WebGl1 && !self.enabled_extensions.oes_element_index_uint {
+                    self.set_error(constants::INVALID_ENUM);
+                    return None;
+                }
+                4
+            }
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                return None;
+            }
+        };
         let id = self
             .vaos
             .get(&self.bound_vao)
             .map_or(0, |v| v.element_buffer);
         if id == 0 {
             self.set_error(constants::INVALID_OPERATION);
-            return false;
+            return None;
         }
-        let size = match ty {
-            constants::UNSIGNED_BYTE => 1,
-            constants::UNSIGNED_SHORT => 2,
-            constants::UNSIGNED_INT => 4,
-            _ => {
-                self.set_error(constants::INVALID_ENUM);
-                return false;
-            }
+        if !offset.is_multiple_of(size) {
+            self.set_error(constants::INVALID_OPERATION);
+            return None;
+        }
+        Some((id, size))
+    }
+
+    /// Reads `count` element indices into the shared scratch, reusing its capacity and skipping
+    /// the decode when the same element-buffer range is still staged.
+    pub(super) fn read_indices(&mut self, ty: u32, offset: usize, count: usize) -> bool {
+        let Some((id, size)) = self.element_draw_target(ty, offset) else {
+            return false;
         };
         let Some((data_len, version)) = self
             .buffers
@@ -301,7 +320,7 @@ impl GlContext {
             return false;
         };
         let Some(end) = count.checked_mul(size).and_then(|n| offset.checked_add(n)) else {
-            self.set_error(constants::INVALID_VALUE);
+            self.set_error(constants::INVALID_OPERATION);
             return false;
         };
         if end > data_len {
@@ -562,6 +581,48 @@ impl GlContext {
         self.draw_indices(primitive, indices, base_instance, 1, sequential, dedup_key);
     }
 
+    /// WebGL 1 `ANGLE_instanced_arrays` requires an active enabled attribute with divisor zero.
+    pub(super) fn webgl1_instanced_divisor_ok(&mut self) -> bool {
+        if self.api != GlApi::WebGl1 || !self.enabled_extensions.angle_instanced_arrays {
+            return true;
+        }
+        let Some(pid) = self.current_program else {
+            return true;
+        };
+        let Some(compiled) = self
+            .programs
+            .get(&pid)
+            .and_then(|program| program.compiled.as_ref())
+        else {
+            return true;
+        };
+        if compiled.attributes.is_empty() {
+            return true;
+        }
+        let vao = self.vaos.get(&self.bound_vao).unwrap_or(&EMPTY_VAO);
+        let mut any_enabled = false;
+        for attrib in &compiled.attributes {
+            let cols = attribute_columns(attrib.ty);
+            for col in 0..cols {
+                let location = attrib.location + col as u32;
+                let Some(entry) = vao.attribs.get(location as usize) else {
+                    continue;
+                };
+                if entry.enabled {
+                    any_enabled = true;
+                    if entry.divisor == 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        if any_enabled {
+            self.set_error(constants::INVALID_OPERATION);
+            return false;
+        }
+        true
+    }
+
     #[inline(never)]
     pub fn draw_arrays(&mut self, mode: u32, first: i32, count: i32) {
         if !self.draw_framebuffer_ready() {
@@ -597,13 +658,16 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if self.element_draw_target(ty, offset).is_none() {
+            return;
+        }
         if count == 0 {
             return;
         }
-        if !self.draw_within_budget(count as usize) {
+        if !self.read_indices(ty, offset, count as usize) {
             return;
         }
-        if !self.read_indices(ty, offset, count as usize) {
+        if !self.draw_within_budget(count as usize) {
             return;
         }
         self.draw_scratch_indices(primitive, 0, 1, false);
@@ -629,6 +693,9 @@ impl GlContext {
             return;
         };
         if count == 0 || instance_count == 0 {
+            return;
+        }
+        if !self.webgl1_instanced_divisor_ok() {
             return;
         }
         let vertices = (count as usize).saturating_mul(instance_count as usize);
@@ -658,14 +725,20 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if self.element_draw_target(ty, offset).is_none() {
+            return;
+        }
         if count == 0 || instance_count == 0 {
+            return;
+        }
+        if !self.webgl1_instanced_divisor_ok() {
+            return;
+        }
+        if !self.read_indices(ty, offset, count as usize) {
             return;
         }
         let vertices = (count as usize).saturating_mul(instance_count as usize);
         if !self.draw_within_budget(vertices) {
-            return;
-        }
-        if !self.read_indices(ty, offset, count as usize) {
             return;
         }
         self.draw_scratch_indices(primitive, 0, instance_count as u32, false);

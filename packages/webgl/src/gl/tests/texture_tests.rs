@@ -459,6 +459,8 @@ fn get_vertex_attrib_offset_reports_the_pointer_offset() {
     let mut ctx = context(GlApi::WebGl2);
     let vao = ctx.create_vertex_array();
     ctx.bind_vertex_array(vao);
+    let buffer = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, buffer);
     ctx.vertex_attrib_pointer(0, 3, constants::FLOAT, false, 24, 12);
     assert_eq!(
         ctx.get_vertex_attrib_offset(0, constants::VERTEX_ATTRIB_ARRAY_POINTER),

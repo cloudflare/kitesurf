@@ -1127,6 +1127,7 @@ fn draws_arrays_and_elements_in_batches() {
     let int_buffer = ctx.create_buffer();
     ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, int_buffer);
     ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &int_bytes);
+    ctx.enable_extension("OES_element_index_uint");
     ctx.last_vertex_batches = 0;
     ctx.draw_elements(constants::TRIANGLES, 16, constants::UNSIGNED_INT, 0);
     assert_eq!(ctx.last_vertex_batches, 1);

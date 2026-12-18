@@ -7,6 +7,7 @@
 use super::prelude::*;
 
 mod basics;
+mod conformance_wave;
 mod drawing;
 mod framebuffer_tests;
 mod state_tests;
