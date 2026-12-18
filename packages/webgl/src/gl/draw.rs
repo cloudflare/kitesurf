@@ -2698,7 +2698,9 @@ impl GlContext {
         self.refresh_draw_state();
         let vrs_viewport_ok =
             self.draw_state.viewport.w >= 128 && self.draw_state.viewport.h >= 128;
-        let vrs_fbo_ok = self.draw_fbo_blendable(draw_fbo);
+        // 2x2 VRS targets the presented default framebuffer; offscreen FBOs can be read back
+        // or resampled verbatim in later passes where 2x2 shading blocks fail tight checks.
+        let vrs_fbo_ok = draw_fbo == 0;
         let draw_height = if draw_fbo == 0 {
             self.default_target.height
         } else {

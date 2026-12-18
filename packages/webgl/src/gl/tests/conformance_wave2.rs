@@ -1261,6 +1261,99 @@ fn vrs_2x2_skips_nearest_filtered_samplers() {
     );
 }
 
+fn render_offscreen_fbo_vrs(quality: GlQuality) -> Vec<u8> {
+    let mut ctx = sized_context(128, 128, false, false);
+    ctx.set_quality(quality);
+    let vs = "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
+        out vec2 v_uv;\nvoid main(){ v_uv = a_pos * 0.5 + 0.5;\n\
+        gl_Position = vec4(a_pos, 0.0, 1.0); }";
+    let fs = "#version 300 es\nprecision highp float;\n\
+        uniform sampler2D u_tex;\nuniform vec4 u_scale;\nin vec2 v_uv;\nout vec4 c;\n\
+        void main(){ c = texture(u_tex, v_uv) * u_scale; }";
+    let prog = link(&mut ctx, vs, fs);
+    ctx.use_program(prog);
+    covering_triangle(&mut ctx);
+    let mut bytes = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let hi = ((x >> 1) + (y >> 1)) & 1 == 0;
+            bytes.extend_from_slice(&[
+                if hi { 255 } else { 0 },
+                if (x + y) & 1 == 0 { 255 } else { 0 },
+                0,
+                255,
+            ]);
+        }
+    }
+    let src_tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, src_tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        64,
+        64,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&bytes),
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::LINEAR as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAG_FILTER,
+        constants::LINEAR as i32,
+    );
+    let fbo_tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, fbo_tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RG8,
+        128,
+        128,
+        constants::RG,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        fbo_tex,
+        0,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    ctx.bind_texture(constants::TEXTURE_2D, src_tex);
+    ctx.uniform1i(ctx.get_uniform_location(prog, "u_tex"), 0);
+    ctx.uniform4fv(
+        ctx.get_uniform_location(prog, "u_scale"),
+        &[1.0, 1.0, 1.0, 1.0],
+    );
+    ctx.viewport(0, 0, 128, 128);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.read_pixels(0, 0, 128, 128)
+}
+
+#[test]
+fn vrs_2x2_skips_offscreen_framebuffers() {
+    let exact = render_offscreen_fbo_vrs(GlQuality::exact());
+    let balanced = render_offscreen_fbo_vrs(GlQuality::balanced());
+    assert_eq!(
+        exact, balanced,
+        "offscreen FBO draws must not apply 2x2 VRS block shading"
+    );
+}
+
 #[test]
 fn vrs_sampler_helper_flags_nearest_compare_and_integer_samplers() {
     let mut bound = BoundSamplers::new();
