@@ -105,6 +105,10 @@ pub enum CmdOp {
     PauseTransformFeedback = 88,
     ResumeTransformFeedback = 89,
     SampleCoverage = 90,
+    CompressedTexImage2D = 91,
+    CompressedTexSubImage2D = 92,
+    CompressedTexImage3D = 93,
+    CompressedTexSubImage3D = 94,
 }
 
 impl CmdOp {
@@ -201,6 +205,10 @@ impl CmdOp {
             88 => Self::PauseTransformFeedback,
             89 => Self::ResumeTransformFeedback,
             90 => Self::SampleCoverage,
+            91 => Self::CompressedTexImage2D,
+            92 => Self::CompressedTexSubImage2D,
+            93 => Self::CompressedTexImage3D,
+            94 => Self::CompressedTexSubImage3D,
             _ => return None,
         })
     }
@@ -1090,6 +1098,217 @@ impl CmdWriter {
         self.push_i32(depth);
     }
 
+    fn push_compressed_blob(&mut self, data: &[u8]) {
+        self.push_u8(0);
+        self.push_blob(data);
+    }
+
+    fn push_compressed_pbo(&mut self, image_size: i32, offset: u32) {
+        self.push_u8(1);
+        self.push_i32(image_size);
+        self.push_u32(offset);
+    }
+
+    /// Encodes `glCompressedTexImage2D` with inline block bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compressed_tex_image_2d(
+        &mut self,
+        target: u32,
+        level: i32,
+        internal_format: u32,
+        width: i32,
+        height: i32,
+        border: i32,
+        data: &[u8],
+    ) {
+        self.push_op(CmdOp::CompressedTexImage2D);
+        self.push_u32(target);
+        self.push_i32(level);
+        self.push_u32(internal_format);
+        self.push_i32(width);
+        self.push_i32(height);
+        self.push_i32(border);
+        self.push_compressed_blob(data);
+    }
+
+    /// Encodes the WebGL 2 PBO overload of `glCompressedTexImage2D`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compressed_tex_image_2d_pbo(
+        &mut self,
+        target: u32,
+        level: i32,
+        internal_format: u32,
+        width: i32,
+        height: i32,
+        border: i32,
+        image_size: i32,
+        offset: u32,
+    ) {
+        self.push_op(CmdOp::CompressedTexImage2D);
+        self.push_u32(target);
+        self.push_i32(level);
+        self.push_u32(internal_format);
+        self.push_i32(width);
+        self.push_i32(height);
+        self.push_i32(border);
+        self.push_compressed_pbo(image_size, offset);
+    }
+
+    /// Encodes `glCompressedTexSubImage2D` with inline block bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compressed_tex_sub_image_2d(
+        &mut self,
+        target: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        data: &[u8],
+    ) {
+        self.push_op(CmdOp::CompressedTexSubImage2D);
+        self.push_u32(target);
+        self.push_i32(level);
+        self.push_i32(x);
+        self.push_i32(y);
+        self.push_i32(width);
+        self.push_i32(height);
+        self.push_u32(format);
+        self.push_compressed_blob(data);
+    }
+
+    /// Encodes the WebGL 2 PBO overload of `glCompressedTexSubImage2D`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compressed_tex_sub_image_2d_pbo(
+        &mut self,
+        target: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        image_size: i32,
+        offset: u32,
+    ) {
+        self.push_op(CmdOp::CompressedTexSubImage2D);
+        self.push_u32(target);
+        self.push_i32(level);
+        self.push_i32(x);
+        self.push_i32(y);
+        self.push_i32(width);
+        self.push_i32(height);
+        self.push_u32(format);
+        self.push_compressed_pbo(image_size, offset);
+    }
+
+    /// Encodes `glCompressedTexImage3D` with inline block bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compressed_tex_image_3d(
+        &mut self,
+        target: u32,
+        level: i32,
+        internal_format: u32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        border: i32,
+        data: &[u8],
+    ) {
+        self.push_op(CmdOp::CompressedTexImage3D);
+        self.push_u32(target);
+        self.push_i32(level);
+        self.push_u32(internal_format);
+        self.push_i32(width);
+        self.push_i32(height);
+        self.push_i32(depth);
+        self.push_i32(border);
+        self.push_compressed_blob(data);
+    }
+
+    /// Encodes the WebGL 2 PBO overload of `glCompressedTexImage3D`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compressed_tex_image_3d_pbo(
+        &mut self,
+        target: u32,
+        level: i32,
+        internal_format: u32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        border: i32,
+        image_size: i32,
+        offset: u32,
+    ) {
+        self.push_op(CmdOp::CompressedTexImage3D);
+        self.push_u32(target);
+        self.push_i32(level);
+        self.push_u32(internal_format);
+        self.push_i32(width);
+        self.push_i32(height);
+        self.push_i32(depth);
+        self.push_i32(border);
+        self.push_compressed_pbo(image_size, offset);
+    }
+
+    /// Encodes `glCompressedTexSubImage3D` with inline block bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compressed_tex_sub_image_3d(
+        &mut self,
+        target: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        data: &[u8],
+    ) {
+        self.push_op(CmdOp::CompressedTexSubImage3D);
+        self.push_u32(target);
+        self.push_i32(level);
+        self.push_i32(x);
+        self.push_i32(y);
+        self.push_i32(z);
+        self.push_i32(width);
+        self.push_i32(height);
+        self.push_i32(depth);
+        self.push_u32(format);
+        self.push_compressed_blob(data);
+    }
+
+    /// Encodes the WebGL 2 PBO overload of `glCompressedTexSubImage3D`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compressed_tex_sub_image_3d_pbo(
+        &mut self,
+        target: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        image_size: i32,
+        offset: u32,
+    ) {
+        self.push_op(CmdOp::CompressedTexSubImage3D);
+        self.push_u32(target);
+        self.push_i32(level);
+        self.push_i32(x);
+        self.push_i32(y);
+        self.push_i32(z);
+        self.push_i32(width);
+        self.push_i32(height);
+        self.push_i32(depth);
+        self.push_u32(format);
+        self.push_compressed_pbo(image_size, offset);
+    }
+
     /// Encodes `glFramebufferTextureLayer`.
     pub fn framebuffer_texture_layer(
         &mut self,
@@ -1203,6 +1422,7 @@ enum FlagKind {
     Transpose,
     TexImageData,
     TexImage3DData,
+    CompressedDataMode,
 }
 
 impl FlagKind {
@@ -1213,6 +1433,7 @@ impl FlagKind {
             Self::Transpose => "transpose",
             Self::TexImageData => "tex image data present",
             Self::TexImage3DData => "tex image 3d data present",
+            Self::CompressedDataMode => "compressed data mode",
         }
     }
 }
@@ -1670,7 +1891,11 @@ fn decode_command(
         | CmdOp::CopyTexSubImage2D
         | CmdOp::TexImage3D
         | CmdOp::TexSubImage3D
-        | CmdOp::TexStorage3D => decode_texture_cmd(ctx, op, reader)?,
+        | CmdOp::TexStorage3D
+        | CmdOp::CompressedTexImage2D
+        | CmdOp::CompressedTexSubImage2D
+        | CmdOp::CompressedTexImage3D
+        | CmdOp::CompressedTexSubImage3D => decode_texture_cmd(ctx, op, reader)?,
         CmdOp::BindFramebuffer
         | CmdOp::FramebufferTexture2D
         | CmdOp::FramebufferRenderbuffer
@@ -1817,6 +2042,139 @@ fn decode_texture_cmd(
             let height = reader.i32()?;
             let depth = reader.i32()?;
             ctx.tex_storage_3d(target, levels, internal_format, width, height, depth);
+        }
+        CmdOp::CompressedTexImage2D => {
+            let target = reader.u32()?;
+            let level = reader.i32()?;
+            let internal_format = reader.u32()?;
+            let width = reader.i32()?;
+            let height = reader.i32()?;
+            let border = reader.i32()?;
+            let pbo = decode_bool(reader.u8()?, FlagKind::CompressedDataMode)?;
+            if pbo {
+                let image_size = reader.i32()?;
+                let offset = reader.u32()?;
+                ctx.compressed_tex_image_2d_pbo(
+                    target,
+                    level,
+                    internal_format,
+                    width,
+                    height,
+                    border,
+                    image_size,
+                    i64::from(offset),
+                );
+            } else {
+                let data = reader.blob()?;
+                ctx.compressed_tex_image_2d(
+                    target,
+                    level,
+                    internal_format,
+                    width,
+                    height,
+                    border,
+                    data,
+                );
+            }
+        }
+        CmdOp::CompressedTexSubImage2D => {
+            let target = reader.u32()?;
+            let level = reader.i32()?;
+            let x = reader.i32()?;
+            let y = reader.i32()?;
+            let width = reader.i32()?;
+            let height = reader.i32()?;
+            let format = reader.u32()?;
+            let pbo = decode_bool(reader.u8()?, FlagKind::CompressedDataMode)?;
+            if pbo {
+                let image_size = reader.i32()?;
+                let offset = reader.u32()?;
+                ctx.compressed_tex_sub_image_2d_pbo(
+                    target,
+                    level,
+                    x,
+                    y,
+                    width,
+                    height,
+                    format,
+                    image_size,
+                    i64::from(offset),
+                );
+            } else {
+                let data = reader.blob()?;
+                ctx.compressed_tex_sub_image_2d(target, level, x, y, width, height, format, data);
+            }
+        }
+        CmdOp::CompressedTexImage3D => {
+            let target = reader.u32()?;
+            let level = reader.i32()?;
+            let internal_format = reader.u32()?;
+            let width = reader.i32()?;
+            let height = reader.i32()?;
+            let depth = reader.i32()?;
+            let border = reader.i32()?;
+            let pbo = decode_bool(reader.u8()?, FlagKind::CompressedDataMode)?;
+            if pbo {
+                let image_size = reader.i32()?;
+                let offset = reader.u32()?;
+                ctx.compressed_tex_image_3d_pbo(
+                    target,
+                    level,
+                    internal_format,
+                    width,
+                    height,
+                    depth,
+                    border,
+                    image_size,
+                    i64::from(offset),
+                );
+            } else {
+                let data = reader.blob()?;
+                ctx.compressed_tex_image_3d(
+                    target,
+                    level,
+                    internal_format,
+                    width,
+                    height,
+                    depth,
+                    border,
+                    data,
+                );
+            }
+        }
+        CmdOp::CompressedTexSubImage3D => {
+            let target = reader.u32()?;
+            let level = reader.i32()?;
+            let x = reader.i32()?;
+            let y = reader.i32()?;
+            let z = reader.i32()?;
+            let width = reader.i32()?;
+            let height = reader.i32()?;
+            let depth = reader.i32()?;
+            let format = reader.u32()?;
+            let pbo = decode_bool(reader.u8()?, FlagKind::CompressedDataMode)?;
+            if pbo {
+                let image_size = reader.i32()?;
+                let offset = reader.u32()?;
+                ctx.compressed_tex_sub_image_3d_pbo(
+                    target,
+                    level,
+                    x,
+                    y,
+                    z,
+                    width,
+                    height,
+                    depth,
+                    format,
+                    image_size,
+                    i64::from(offset),
+                );
+            } else {
+                let data = reader.blob()?;
+                ctx.compressed_tex_sub_image_3d(
+                    target, level, x, y, z, width, height, depth, format, data,
+                );
+            }
         }
         _ => {}
     }
@@ -2772,5 +3130,93 @@ mod tests {
             capacity <= SCRATCH_KEEP_ELEMS,
             "scratch kept {capacity} floats"
         );
+    }
+
+    #[test]
+    fn compressed_texture_commands_round_trip() {
+        let mut ctx = GlContext::new(ContextConfig {
+            width: 4,
+            height: 4,
+            api: GlApi::WebGl2,
+            depth: false,
+            stencil: false,
+            alpha: true,
+            premultiplied_alpha: false,
+            preserve_drawing_buffer: false,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+        })
+        .expect("context");
+        ctx.enable_extension("WEBGL_compressed_texture_s3tc");
+        let format = constants::COMPRESSED_RGB_S3TC_DXT1_EXT;
+        let red = [0x00u8, 0xF8, 0x00, 0x00, 0, 0, 0, 0];
+        let green = [0xE0u8, 0x07, 0x00, 0x00, 0, 0, 0, 0];
+        let tex2d = ctx.create_texture();
+        let tex3d = ctx.create_texture();
+        let pbo = ctx.create_buffer();
+        let mut pbo_data = vec![0xAAu8; 4];
+        pbo_data.extend_from_slice(&red);
+        pbo_data.extend_from_slice(&green);
+        let baseline = ctx.memory_used_bytes();
+        let mut writer = CmdWriter::new();
+        writer.bind_texture(constants::TEXTURE_2D, tex2d);
+        writer.compressed_tex_image_2d(constants::TEXTURE_2D, 0, format, 4, 4, 0, &red);
+        writer.compressed_tex_sub_image_2d(constants::TEXTURE_2D, 0, 0, 0, 4, 4, format, &green);
+        writer.bind_texture(constants::TEXTURE_2D_ARRAY, tex3d);
+        writer.compressed_tex_image_3d(constants::TEXTURE_2D_ARRAY, 0, format, 4, 4, 1, 0, &red);
+        writer.compressed_tex_sub_image_3d(
+            constants::TEXTURE_2D_ARRAY,
+            0,
+            0,
+            0,
+            0,
+            4,
+            4,
+            1,
+            format,
+            &green,
+        );
+        writer.bind_buffer(constants::PIXEL_UNPACK_BUFFER, pbo);
+        writer.buffer_data(constants::PIXEL_UNPACK_BUFFER, &pbo_data);
+        writer.compressed_tex_image_2d_pbo(constants::TEXTURE_2D, 0, format, 4, 4, 0, 8, 4);
+        writer.compressed_tex_sub_image_2d_pbo(constants::TEXTURE_2D, 0, 0, 0, 4, 4, format, 8, 12);
+        writer.compressed_tex_image_3d_pbo(
+            constants::TEXTURE_2D_ARRAY,
+            0,
+            format,
+            4,
+            4,
+            1,
+            0,
+            8,
+            4,
+        );
+        writer.compressed_tex_sub_image_3d_pbo(
+            constants::TEXTURE_2D_ARRAY,
+            0,
+            0,
+            0,
+            0,
+            4,
+            4,
+            1,
+            format,
+            8,
+            12,
+        );
+        assert_eq!(
+            execute_commands(&mut ctx, writer.as_bytes()).expect("compressed commands"),
+            12
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let level_bytes = 2 * 8;
+        assert_eq!(
+            ctx.memory_used_bytes(),
+            baseline + pbo_data.len() + level_bytes
+        );
+        let bytes = writer.as_bytes();
+        let Err(message) = execute_commands(&mut ctx, &bytes[..bytes.len() - 1]) else {
+            panic!("truncated compressed commands decoded successfully");
+        };
+        assert!(message.contains("unexpected end of buffer"), "{message}");
     }
 }

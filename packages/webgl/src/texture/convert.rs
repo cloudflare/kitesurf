@@ -302,6 +302,9 @@ pub(super) fn zeroed_for_format(
     let texels = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(depth.max(1) as usize);
+    if let TexFormat::Compressed(cf) = format {
+        return TexelData::Compressed(CompressedBlocks::zeroed(cf, width, height, depth.max(1)));
+    }
     if format.is_depth() {
         return TexelData::Depth(vec![0.0; texels]);
     }
@@ -397,7 +400,8 @@ pub(super) fn set_opaque_alpha(data: &mut TexelData, is_integer: bool) {
         | TexelData::R8(_)
         | TexelData::Rg8(_)
         | TexelData::Rgb8(_)
-        | TexelData::Rgb565(_) => {}
+        | TexelData::Rgb565(_)
+        | TexelData::Compressed(_) => {}
     }
 }
 

@@ -125,6 +125,7 @@ pub enum TexFormat {
     Rgba16Ui,
     Rgba32I,
     Rgba32Ui,
+    Compressed(CompressedFormat),
 }
 
 impl TexFormat {
@@ -170,7 +171,7 @@ impl TexFormat {
             0x906F => Some(Self::Rgba16Ui),
             0x8D83 | 0x8D82 => Some(Self::Rgba32I),
             0x8D71 | 0x8D70 => Some(Self::Rgba32Ui),
-            _ => None,
+            _ => CompressedFormat::from_gl(gl).map(Self::Compressed),
         }
     }
 
@@ -209,6 +210,7 @@ impl TexFormat {
             | Self::R16Ui
             | Self::R32I
             | Self::R32Ui => 1,
+            Self::Compressed(cf) => cf.channels(),
         }
     }
 
@@ -235,9 +237,23 @@ impl TexFormat {
         matches!(self, Self::Depth32F | Self::Depth24Stencil8)
     }
 
-    /// True for `SRGB8`/`SRGB8_ALPHA8`, whose RGB bytes decode through the sRGB LUT.
+    /// True for `SRGB8`/`SRGB8_ALPHA8` and sRGB S3TC formats, decoded through the sRGB LUT.
     pub fn is_srgb(self) -> bool {
         matches!(self, Self::Srgb8 | Self::Srgb8Alpha8)
+            || matches!(self, Self::Compressed(cf) if cf.is_srgb())
+    }
+
+    /// True for block-compressed S3TC and RGTC storage.
+    pub fn is_compressed(self) -> bool {
+        matches!(self, Self::Compressed(_))
+    }
+
+    /// Compressed format of this storage, or `None` for uncompressed formats.
+    pub fn compressed_format(self) -> Option<CompressedFormat> {
+        match self {
+            Self::Compressed(cf) => Some(cf),
+            _ => None,
+        }
     }
 
     /// True for the GLES 3.0 sized integer formats (`isampler`/`usampler`).
@@ -549,6 +565,8 @@ pub enum TexelData {
     /// Two bytes per texel: RGB565 packed little-endian, alpha always 1. Halves texture RAM
     /// for large opaque diffuse levels; sampling expands it through `read_texel_fmt`.
     Rgb565(Vec<u16>),
+    /// Raw S3TC/RGTC blocks, decoded per texel by `CompressedBlocks::decode_texel`.
+    Compressed(CompressedBlocks),
 }
 
 impl TexelData {
@@ -558,6 +576,7 @@ impl TexelData {
             Self::Rgb565(d) | Self::F16(d) => d.len() * 2,
             Self::F32(d) => d.len() * 4,
             Self::Depth(d) | Self::R32F(d) | Self::Rg32F(d) => d.len() * 4,
+            Self::Compressed(d) => d.byte_size(),
         }
     }
 
@@ -696,6 +715,7 @@ impl MipLevel {
             TexelData::Rg32F(d) => swap_rows(d, w * 2, h),
             TexelData::Rgb8(d) => swap_rows(d, w * 3, h),
             TexelData::Rgb565(d) => swap_rows(d, w, h),
+            TexelData::Compressed(_) => {}
         }
         self.set_y_flipped(false);
     }
@@ -771,6 +791,7 @@ impl MipLevel {
                 }
                 TexelData::U8(out)
             }
+            TexelData::Compressed(d) => TexelData::Compressed(d),
         };
     }
 
@@ -785,7 +806,8 @@ impl MipLevel {
             | TexelData::F32(_)
             | TexelData::F16(_)
             | TexelData::R32F(_)
-            | TexelData::Rg32F(_) => return 0,
+            | TexelData::Rg32F(_)
+            | TexelData::Compressed(_) => return 0,
             // A compact depth level expands to `F32` RGBA, four floats per texel.
             TexelData::Depth(_) => texels.saturating_mul(16),
             TexelData::R8(_) | TexelData::Rg8(_) | TexelData::Rgb8(_) | TexelData::Rgb565(_) => {
@@ -867,6 +889,7 @@ impl Texture {
 }
 
 mod bound;
+pub mod compressed;
 mod convert;
 mod cube_face16;
 mod cube_sample;
@@ -896,6 +919,7 @@ pub(crate) use convert::{f16_to_f32, f32_to_f16};
 #[cfg(test)]
 pub(crate) use convert::u8_int_to_lane;
 pub use bound::{BoundSamplers, CoarseLodSampler, SUPER_QUAD_LOD_BIAS};
+pub use self::compressed::{CompressedBlocks, CompressedFormat};
 pub use sample_u8_pot::{resolve_fast_2d, Fast2DUnit};
 
 use bound::*;

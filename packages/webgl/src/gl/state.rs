@@ -9,6 +9,36 @@ use super::prelude::*;
 /// WebGL 2 default-framebuffer attachment object type (0x8218), absent from the constants table.
 const FRAMEBUFFER_DEFAULT: u32 = 0x8218;
 
+/// Formats exposed through `COMPRESSED_TEXTURE_FORMATS` for the enabled extensions.
+fn compressed_texture_formats(ext: &EnabledExtensions) -> Vec<u32> {
+    let mut formats = Vec::new();
+    if ext.webgl_compressed_texture_s3tc {
+        formats.extend_from_slice(&[
+            constants::COMPRESSED_RGB_S3TC_DXT1_EXT,
+            constants::COMPRESSED_RGBA_S3TC_DXT1_EXT,
+            constants::COMPRESSED_RGBA_S3TC_DXT3_EXT,
+            constants::COMPRESSED_RGBA_S3TC_DXT5_EXT,
+        ]);
+    }
+    if ext.webgl_compressed_texture_s3tc_srgb {
+        formats.extend_from_slice(&[
+            constants::COMPRESSED_SRGB_S3TC_DXT1_EXT,
+            constants::COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT,
+            constants::COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT,
+            constants::COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT,
+        ]);
+    }
+    if ext.ext_texture_compression_rgtc {
+        formats.extend_from_slice(&[
+            constants::COMPRESSED_RED_RGTC1_EXT,
+            constants::COMPRESSED_SIGNED_RED_RGTC1_EXT,
+            constants::COMPRESSED_RED_GREEN_RGTC2_EXT,
+            constants::COMPRESSED_SIGNED_RED_GREEN_RGTC2_EXT,
+        ]);
+    }
+    formats
+}
+
 /// Complete WebGL 1 & WebGL 2 context: objects, bindings, fixed-function state, and draws.
 pub struct GlContext {
     pub(super) api: GlApi,
@@ -1131,7 +1161,9 @@ impl GlContext {
                 ParameterValue::Int(self.unpack_colorspace as i32)
             }
             // `UNPACK_COLORSPACE_CONVERSION_WEBGL` only stores the GL enum.
-            constants::COMPRESSED_TEXTURE_FORMATS => ParameterValue::Uints(Vec::new()),
+            constants::COMPRESSED_TEXTURE_FORMATS => {
+                ParameterValue::Uints(compressed_texture_formats(&self.enabled_extensions))
+            }
             constants::PACK_ROW_LENGTH if self.api == GlApi::WebGl2 => {
                 ParameterValue::Int(self.pack_row_length as i32)
             }
@@ -1958,6 +1990,12 @@ impl GlContext {
             exts.ext_render_snorm = true;
         } else if name.eq_ignore_ascii_case("WEBGL_render_shared_exponent") {
             exts.webgl_render_shared_exponent = true;
+        } else if name.eq_ignore_ascii_case("WEBGL_compressed_texture_s3tc") {
+            exts.webgl_compressed_texture_s3tc = true;
+        } else if name.eq_ignore_ascii_case("WEBGL_compressed_texture_s3tc_srgb") {
+            exts.webgl_compressed_texture_s3tc_srgb = true;
+        } else if name.eq_ignore_ascii_case("EXT_texture_compression_rgtc") {
+            exts.ext_texture_compression_rgtc = true;
         }
     }
 

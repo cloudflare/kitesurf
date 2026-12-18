@@ -726,8 +726,42 @@ pub(super) fn validate_level_upload_format(
 }
 
 /// True only for the ES 3.0 sized internal formats accepted by `texStorage2D`/`3D`.
+#[cfg(test)]
 pub(super) fn is_valid_tex_storage_internal_format(internal_fmt: u32) -> bool {
     is_es3_sized_internal_format(internal_fmt)
+}
+
+/// True when `fmt` is a compressed format enabled by its WebGL extension.
+pub(super) fn is_compressed_format_enabled(ext: &EnabledExtensions, fmt: u32) -> bool {
+    match CompressedFormat::from_gl(fmt) {
+        Some(
+            CompressedFormat::SrgbS3tcDxt1
+            | CompressedFormat::SrgbAlphaS3tcDxt1
+            | CompressedFormat::SrgbAlphaS3tcDxt3
+            | CompressedFormat::SrgbAlphaS3tcDxt5,
+        ) => ext.webgl_compressed_texture_s3tc_srgb,
+        Some(
+            CompressedFormat::RgbS3tcDxt1
+            | CompressedFormat::RgbaS3tcDxt1
+            | CompressedFormat::RgbaS3tcDxt3
+            | CompressedFormat::RgbaS3tcDxt5,
+        ) => ext.webgl_compressed_texture_s3tc,
+        Some(
+            CompressedFormat::RedRgtc1
+            | CompressedFormat::SignedRedRgtc1
+            | CompressedFormat::RedGreenRgtc2
+            | CompressedFormat::SignedRedGreenRgtc2,
+        ) => ext.ext_texture_compression_rgtc,
+        None => false,
+    }
+}
+
+/// True for ES 3.0 sized formats and compressed formats with their extension enabled.
+pub(super) fn is_valid_tex_storage_internal_format_for(
+    ext: &EnabledExtensions,
+    internal_fmt: u32,
+) -> bool {
+    is_es3_sized_internal_format(internal_fmt) || is_compressed_format_enabled(ext, internal_fmt)
 }
 
 fn is_webgl1_color_renderable(
@@ -1013,6 +1047,7 @@ pub(super) fn gl_internal_format_for_tex_format(fmt: TexFormat) -> u32 {
         TexFormat::Rgba16Ui => constants::RGBA16UI,
         TexFormat::Rgba32I => constants::RGBA32I,
         TexFormat::Rgba32Ui => constants::RGBA32UI,
+        TexFormat::Compressed(cf) => cf.gl_enum(),
     }
 }
 

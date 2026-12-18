@@ -9,6 +9,7 @@ pub mod constants;
 mod attrib;
 mod buffers;
 mod commands;
+mod compressed_textures;
 mod draw;
 mod format_validation;
 mod framebuffers;

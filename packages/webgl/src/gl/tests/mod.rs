@@ -7,6 +7,7 @@
 use super::prelude::*;
 
 mod basics;
+mod compressed_texture_tests;
 mod conformance_wave;
 mod conformance_wave2;
 mod drawing;

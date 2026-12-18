@@ -2233,6 +2233,9 @@ fn supported_extensions_and_context_loss_are_stable() {
             "EXT_color_buffer_half_float",
             "OES_texture_float_linear",
             "WEBGL_lose_context",
+            "WEBGL_compressed_texture_s3tc",
+            "WEBGL_compressed_texture_s3tc_srgb",
+            "EXT_texture_compression_rgtc",
         ]
     );
     assert!(!webgl2.is_context_lost());

@@ -1180,6 +1180,10 @@ impl GlContext {
                 lvl_ty,
             )
         };
+        if internal.is_compressed() {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         if let Err(code) = format_validation::validate_level_upload_format(
             self.api,
             &self.enabled_extensions,
@@ -1325,8 +1329,17 @@ impl GlContext {
                 return;
             }
         };
-        if !format_validation::is_valid_tex_storage_internal_format(internal_fmt) {
+        if !format_validation::is_valid_tex_storage_internal_format_for(
+            &self.enabled_extensions,
+            internal_fmt,
+        ) {
             self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        if CompressedFormat::from_gl(internal_fmt).is_some()
+            && (!(width as u32).is_multiple_of(4) || !(height as u32).is_multiple_of(4))
+        {
+            self.set_error(constants::INVALID_OPERATION);
             return;
         }
         // Validate the level count before any loop over it, so a huge value cannot spin.
@@ -1735,6 +1748,10 @@ impl GlContext {
                 lvl_ty,
             )
         };
+        if internal.is_compressed() {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         if let Err(code) = format_validation::validate_level_upload_format(
             self.api,
             &self.enabled_extensions,
@@ -1830,9 +1847,22 @@ impl GlContext {
             }
         };
         let is_array = target == TextureTarget::Tex2DArray;
-        if !format_validation::is_valid_tex_storage_internal_format(internal_fmt) {
+        if !format_validation::is_valid_tex_storage_internal_format_for(
+            &self.enabled_extensions,
+            internal_fmt,
+        ) {
             self.set_error(constants::INVALID_ENUM);
             return;
+        }
+        if CompressedFormat::from_gl(internal_fmt).is_some() {
+            if target == TextureTarget::Tex3D {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+            if !w.is_multiple_of(4) || !h.is_multiple_of(4) {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
         }
         let max_size = if is_array {
             self.max_allocatable_side()
@@ -1939,6 +1969,15 @@ impl GlContext {
             return;
         };
         let level_index = level as usize;
+        if self
+            .textures
+            .get(&id)
+            .and_then(|tex| tex.level_format(0, level_index))
+            .is_some_and(TexFormat::is_compressed)
+        {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         for fbo_id in self.framebuffers_using_texture(id) {
             self.sync_framebuffer(fbo_id);
         }
@@ -2135,6 +2174,7 @@ impl GlContext {
             .map_or(0, |(gl_ifmt, _)| gl_ifmt);
         let invalid_format = base_format.is_integer()
             || base_format.is_depth()
+            || base_format.is_compressed()
             || (self.api == GlApi::WebGl1 && base_format.is_srgb())
             || (self.api == GlApi::WebGl2 && base_format == TexFormat::Srgb8)
             || matches!(
@@ -2705,6 +2745,15 @@ impl GlContext {
             }
         }
         let level_index = level as usize;
+        if self
+            .textures
+            .get(&id)
+            .and_then(|tex| tex.level_format(face, level_index))
+            .is_some_and(TexFormat::is_compressed)
+        {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         // Flush pending draws into this texture before patching its level.
         for fbo_id in self.framebuffers_using_texture(id) {
             self.sync_framebuffer(fbo_id);

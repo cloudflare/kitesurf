@@ -99,6 +99,10 @@ export const WEBGL_CMD_OP = {
   PAUSE_TRANSFORM_FEEDBACK: 88,
   RESUME_TRANSFORM_FEEDBACK: 89,
   SAMPLE_COVERAGE: 90,
+  COMPRESSED_TEX_IMAGE_2D: 91,
+  COMPRESSED_TEX_SUB_IMAGE_2D: 92,
+  COMPRESSED_TEX_IMAGE_3D: 93,
+  COMPRESSED_TEX_SUB_IMAGE_3D: 94,
 } as const;
 
 /** Flush threshold: a batch never grows past this, so one frame's commands stay bounded. */
@@ -1267,6 +1271,205 @@ export class WebGlCmdBuf {
     this.#u32(format);
     this.#u32(ty);
     this.#blob(data);
+  }
+
+  compressedTexImage2D(
+    target: number,
+    level: number,
+    internalFormat: number,
+    width: number,
+    height: number,
+    border: number,
+    data: Uint8Array,
+  ): void {
+    this.#beginCommand(30 + data.length);
+    this.#op(WEBGL_CMD_OP.COMPRESSED_TEX_IMAGE_2D, true);
+    this.#u32(target);
+    this.#i32(level);
+    this.#u32(internalFormat);
+    this.#i32(width);
+    this.#i32(height);
+    this.#i32(border);
+    this.#u8(0);
+    this.#blob(data);
+  }
+
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  compressedTexImage2DPbo(
+    target: number,
+    level: number,
+    internalFormat: number,
+    width: number,
+    height: number,
+    border: number,
+    imageSize: number,
+    offset: number,
+  ): void {
+    this.#op(WEBGL_CMD_OP.COMPRESSED_TEX_IMAGE_2D);
+    this.#u32(target);
+    this.#i32(level);
+    this.#u32(internalFormat);
+    this.#i32(width);
+    this.#i32(height);
+    this.#i32(border);
+    this.#u8(1);
+    this.#i32(imageSize);
+    this.#u32(offset);
+  }
+
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  compressedTexSubImage2D(
+    target: number,
+    level: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    format: number,
+    data: Uint8Array,
+  ): void {
+    this.#beginCommand(34 + data.length);
+    this.#op(WEBGL_CMD_OP.COMPRESSED_TEX_SUB_IMAGE_2D, true);
+    this.#u32(target);
+    this.#i32(level);
+    this.#i32(x);
+    this.#i32(y);
+    this.#i32(width);
+    this.#i32(height);
+    this.#u32(format);
+    this.#u8(0);
+    this.#blob(data);
+  }
+
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  compressedTexSubImage2DPbo(
+    target: number,
+    level: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    format: number,
+    imageSize: number,
+    offset: number,
+  ): void {
+    this.#op(WEBGL_CMD_OP.COMPRESSED_TEX_SUB_IMAGE_2D);
+    this.#u32(target);
+    this.#i32(level);
+    this.#i32(x);
+    this.#i32(y);
+    this.#i32(width);
+    this.#i32(height);
+    this.#u32(format);
+    this.#u8(1);
+    this.#i32(imageSize);
+    this.#u32(offset);
+  }
+
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  compressedTexImage3D(
+    target: number,
+    level: number,
+    internalFormat: number,
+    width: number,
+    height: number,
+    depth: number,
+    border: number,
+    data: Uint8Array,
+  ): void {
+    this.#beginCommand(34 + data.length);
+    this.#op(WEBGL_CMD_OP.COMPRESSED_TEX_IMAGE_3D, true);
+    this.#u32(target);
+    this.#i32(level);
+    this.#u32(internalFormat);
+    this.#i32(width);
+    this.#i32(height);
+    this.#i32(depth);
+    this.#i32(border);
+    this.#u8(0);
+    this.#blob(data);
+  }
+
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  compressedTexImage3DPbo(
+    target: number,
+    level: number,
+    internalFormat: number,
+    width: number,
+    height: number,
+    depth: number,
+    border: number,
+    imageSize: number,
+    offset: number,
+  ): void {
+    this.#op(WEBGL_CMD_OP.COMPRESSED_TEX_IMAGE_3D);
+    this.#u32(target);
+    this.#i32(level);
+    this.#u32(internalFormat);
+    this.#i32(width);
+    this.#i32(height);
+    this.#i32(depth);
+    this.#i32(border);
+    this.#u8(1);
+    this.#i32(imageSize);
+    this.#u32(offset);
+  }
+
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  compressedTexSubImage3D(
+    target: number,
+    level: number,
+    x: number,
+    y: number,
+    z: number,
+    width: number,
+    height: number,
+    depth: number,
+    format: number,
+    data: Uint8Array,
+  ): void {
+    this.#beginCommand(42 + data.length);
+    this.#op(WEBGL_CMD_OP.COMPRESSED_TEX_SUB_IMAGE_3D, true);
+    this.#u32(target);
+    this.#i32(level);
+    this.#i32(x);
+    this.#i32(y);
+    this.#i32(z);
+    this.#i32(width);
+    this.#i32(height);
+    this.#i32(depth);
+    this.#u32(format);
+    this.#u8(0);
+    this.#blob(data);
+  }
+
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  compressedTexSubImage3DPbo(
+    target: number,
+    level: number,
+    x: number,
+    y: number,
+    z: number,
+    width: number,
+    height: number,
+    depth: number,
+    format: number,
+    imageSize: number,
+    offset: number,
+  ): void {
+    this.#op(WEBGL_CMD_OP.COMPRESSED_TEX_SUB_IMAGE_3D);
+    this.#u32(target);
+    this.#i32(level);
+    this.#i32(x);
+    this.#i32(y);
+    this.#i32(z);
+    this.#i32(width);
+    this.#i32(height);
+    this.#i32(depth);
+    this.#u32(format);
+    this.#u8(1);
+    this.#i32(imageSize);
+    this.#u32(offset);
   }
 
   texStorage3D(

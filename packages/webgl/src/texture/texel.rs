@@ -361,6 +361,7 @@ impl SrcFormat {
             | TexFormat::Rg32Ui => Self::RgInteger,
             TexFormat::Depth32F => Self::Depth,
             TexFormat::Depth24Stencil8 => Self::DepthStencil,
+            TexFormat::Compressed(_) => Self::Rgba,
         }
     }
 }
@@ -759,6 +760,7 @@ pub(super) fn read_texel_fmt(data: &TexelData, format: TexFormat, index: usize) 
             ],
             None => [0.0; 4],
         },
+        TexelData::Compressed(b) => b.decode_texel(index),
     }
 }
 
@@ -876,6 +878,10 @@ pub(super) fn read_level_texel_lane_inline(level: &MipLevel, index: usize) -> La
             ),
             None => Lane4::zero(),
         },
+        TexelData::Compressed(b) => {
+            let c = b.decode_texel(index);
+            Lane4::from_f32s(c[0], c[1], c[2], c[3])
+        }
     }
 }
 
@@ -1156,6 +1162,7 @@ pub(super) fn write_texel(data: &mut TexelData, index: usize, rgba: [f32; 4]) {
         | TexelData::R8(_)
         | TexelData::Rg8(_)
         | TexelData::Rgb8(_)
-        | TexelData::Rgb565(_) => {}
+        | TexelData::Rgb565(_)
+        | TexelData::Compressed(_) => {}
     }
 }

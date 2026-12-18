@@ -1300,6 +1300,106 @@ function validateCompressedData(
   throw new TypeError(`Failed to execute '${name}': data is not of type 'ArrayBufferView'.`);
 }
 
+function compressedFormatExtension(format: number): string | null {
+  switch (format >>> 0) {
+    case 0x83f0:
+    case 0x83f1:
+    case 0x83f2:
+    case 0x83f3:
+      return "webgl_compressed_texture_s3tc";
+    case 0x8c4c:
+    case 0x8c4d:
+    case 0x8c4e:
+    case 0x8c4f:
+      return "webgl_compressed_texture_s3tc_srgb";
+    case 0x8dbb:
+    case 0x8dbc:
+    case 0x8dbd:
+    case 0x8dbe:
+      return "ext_texture_compression_rgtc";
+    default:
+      return null;
+  }
+}
+
+type CompressedPayload =
+  | { readonly kind: "pbo"; readonly imageSize: number; readonly offset: number }
+  | { readonly kind: "bytes"; readonly bytes: Uint8Array }
+  | { readonly kind: "error"; readonly code: number };
+
+function toOptionalIndex(value: unknown): number | undefined {
+  return value === undefined || value === null ? undefined : toIndex(value);
+}
+
+function toOptionalNonZeroLength(value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  const length = toIndex(value);
+  return length === 0 ? undefined : length;
+}
+
+function resolveCompressedPayload(
+  webgl2: boolean,
+  args: unknown[],
+  dataIndex: number,
+  name: string,
+): CompressedPayload {
+  validateCompressedData(webgl2, args, dataIndex, name);
+  const data = args[dataIndex];
+  if (
+    webgl2 &&
+    args.length === dataIndex + 2 &&
+    typeof data === "number" &&
+    isPboOffset(args[dataIndex + 1])
+  ) {
+    const imageSize = toInt(data);
+    const rawOffset = args[dataIndex + 1];
+    const offset =
+      rawOffset === null || rawOffset === undefined ? 0 : Math.trunc(Number(rawOffset));
+    if (!Number.isFinite(offset) || offset < 0) {
+      return { kind: "error", code: C1.INVALID_VALUE };
+    }
+    if (offset > 0xffff_ffff) {
+      return { kind: "error", code: C1.INVALID_OPERATION };
+    }
+    return { kind: "pbo", imageSize, offset };
+  }
+  if (ArrayBuffer.isView(data)) {
+    if (!webgl2) {
+      return {
+        kind: "bytes",
+        bytes: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+      };
+    }
+    const per = elementBytesOf(data);
+    const totalElems = Math.floor(data.byteLength / per);
+    const rawOffsetArg = args[dataIndex + 1];
+    const rawOffNum =
+      rawOffsetArg === undefined || rawOffsetArg === null ? 0 : Math.trunc(Number(rawOffsetArg));
+    const rawLengthArg = args[dataIndex + 2];
+    const rawLenNum =
+      rawLengthArg === undefined || rawLengthArg === null ? 0 : Math.trunc(Number(rawLengthArg));
+    if (rawOffNum < 0 || rawOffNum > totalElems) {
+      return { kind: "error", code: C1.INVALID_VALUE };
+    }
+    if (rawLenNum < 0) {
+      return { kind: "error", code: C1.INVALID_VALUE };
+    }
+    const srcOffset = Number.isNaN(rawOffNum) ? 0 : rawOffNum;
+    const lenOverride = Number.isNaN(rawLenNum) ? 0 : rawLenNum;
+    if (srcOffset > totalElems || (lenOverride > 0 && srcOffset + lenOverride > totalElems)) {
+      return { kind: "error", code: C1.INVALID_VALUE };
+    }
+    const byteStart = data.byteOffset + srcOffset * per;
+    const byteLen = lenOverride > 0 ? lenOverride * per : data.byteLength - srcOffset * per;
+    return { kind: "bytes", bytes: new Uint8Array(data.buffer, byteStart, byteLen) };
+  }
+  const srcOffset = webgl2 ? toOptionalIndex(args[dataIndex + 1]) : undefined;
+  const srcLength = webgl2 ? toOptionalNonZeroLength(args[dataIndex + 2]) : undefined;
+  const bytes = bytesOf(data, srcOffset, srcLength);
+  if (bytes === null) return { kind: "error", code: C1.INVALID_VALUE };
+  return { kind: "bytes", bytes };
+}
+
 /** `webglCopyBoaBuffer` through the bridge, or -1 when the handle has no such method. */
 function copyBoaPayload(
   value: unknown,
@@ -1818,6 +1918,9 @@ const EXTENSION_NAMES = [
   "WEBGL_lose_context",
   "WEBGL_debug_renderer_info",
   "EXT_texture_filter_anisotropic",
+  "WEBGL_compressed_texture_s3tc",
+  "WEBGL_compressed_texture_s3tc_srgb",
+  "EXT_texture_compression_rgtc",
 ];
 
 // WebGL 2 promotes these to core, so a WebGL 2 context answers null for them.
@@ -1864,6 +1967,7 @@ interface SyncState {
 interface WebGlShared {
   readonly id: number;
   readonly cmd: WebGlCmdBuf;
+  readonly lost: boolean;
   readonly live: Set<object>;
   readonly everBound: WeakSet<object>;
   readonly samplers: Map<number, WebGLSampler | null>;
@@ -2382,6 +2486,9 @@ class WebGlContextBase {
       },
       get cmd() {
         return self.#b();
+      },
+      get lost() {
+        return self.#lost;
       },
       ensureSize: () => self.#ensureSize(),
       get live() {
@@ -3897,6 +4004,27 @@ class WebGlContextBase {
         };
       case "webgl_depth_texture":
         return { UNSIGNED_INT_24_8_WEBGL: 0x84fa };
+      case "webgl_compressed_texture_s3tc":
+        return {
+          COMPRESSED_RGB_S3TC_DXT1_EXT: 0x83f0,
+          COMPRESSED_RGBA_S3TC_DXT1_EXT: 0x83f1,
+          COMPRESSED_RGBA_S3TC_DXT3_EXT: 0x83f2,
+          COMPRESSED_RGBA_S3TC_DXT5_EXT: 0x83f3,
+        };
+      case "webgl_compressed_texture_s3tc_srgb":
+        return {
+          COMPRESSED_SRGB_S3TC_DXT1_EXT: 0x8c4c,
+          COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: 0x8c4d,
+          COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT: 0x8c4e,
+          COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: 0x8c4f,
+        };
+      case "ext_texture_compression_rgtc":
+        return {
+          COMPRESSED_RED_RGTC1_EXT: 0x8dbb,
+          COMPRESSED_SIGNED_RED_RGTC1_EXT: 0x8dbc,
+          COMPRESSED_RED_GREEN_RGTC2_EXT: 0x8dbd,
+          COMPRESSED_SIGNED_RED_GREEN_RGTC2_EXT: 0x8dbe,
+        };
       case "oes_texture_half_float":
         return { HALF_FLOAT_OES: 0x8d61 };
       case "oes_texture_float":
@@ -4473,21 +4601,85 @@ class WebGlContextBase {
     } catch {}
   }
 
-  // No compressed texture extensions are exposed, so every compressed format enum is invalid.
   compressedTexImage2D(...args: unknown[]): void {
     if (args.length < 7) {
       throw new TypeError("Failed to execute 'compressedTexImage2D': 7 arguments required");
     }
-    validateCompressedData(this.#webgl2, args, 6, "compressedTexImage2D");
-    this.#setError(C1.INVALID_ENUM);
+    const payload = resolveCompressedPayload(this.#webgl2, args, 6, "compressedTexImage2D");
+    if (this.#lost) return;
+    const target = toInt(args[0]);
+    const level = toInt(args[1]);
+    const internalFormat = toInt(args[2]);
+    const width = toInt(args[3]);
+    const height = toInt(args[4]);
+    const border = toInt(args[5]);
+    const ext = compressedFormatExtension(internalFormat);
+    if (!ext || !this.#hasExt(ext)) {
+      this.#setError(C1.INVALID_ENUM);
+      return;
+    }
+    if (payload.kind === "error") {
+      this.#setError(payload.code);
+      return;
+    }
+    this.#ensureSize();
+    this.#noteTextureAllocation(target, width, height);
+    const cmd = this.#b();
+    if (payload.kind === "pbo") {
+      cmd.compressedTexImage2DPbo(
+        target,
+        level,
+        internalFormat,
+        width,
+        height,
+        border,
+        payload.imageSize,
+        payload.offset,
+      );
+      return;
+    }
+    cmd.compressedTexImage2D(target, level, internalFormat, width, height, border, payload.bytes);
   }
 
   compressedTexSubImage2D(...args: unknown[]): void {
     if (args.length < 8) {
       throw new TypeError("Failed to execute 'compressedTexSubImage2D': 8 arguments required");
     }
-    validateCompressedData(this.#webgl2, args, 7, "compressedTexSubImage2D");
-    this.#setError(C1.INVALID_ENUM);
+    const payload = resolveCompressedPayload(this.#webgl2, args, 7, "compressedTexSubImage2D");
+    if (this.#lost) return;
+    const target = toInt(args[0]);
+    const level = toInt(args[1]);
+    const x = toInt(args[2]);
+    const y = toInt(args[3]);
+    const width = toInt(args[4]);
+    const height = toInt(args[5]);
+    const format = toInt(args[6]);
+    const ext = compressedFormatExtension(format);
+    if (!ext || !this.#hasExt(ext)) {
+      this.#setError(C1.INVALID_ENUM);
+      return;
+    }
+    if (payload.kind === "error") {
+      this.#setError(payload.code);
+      return;
+    }
+    this.#ensureSize();
+    const cmd = this.#b();
+    if (payload.kind === "pbo") {
+      cmd.compressedTexSubImage2DPbo(
+        target,
+        level,
+        x,
+        y,
+        width,
+        height,
+        format,
+        payload.imageSize,
+        payload.offset,
+      );
+      return;
+    }
+    cmd.compressedTexSubImage2D(target, level, x, y, width, height, format, payload.bytes);
   }
 
   // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
@@ -7093,14 +7285,107 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     if (args.length < 8) {
       throw new TypeError("Failed to execute 'compressedTexImage3D': 8 arguments required");
     }
-    this.__ksBase.recordError(C1.INVALID_ENUM);
+    const payload = resolveCompressedPayload(true, args, 7, "compressedTexImage3D");
+    if (this.__ksBase.lost) return;
+    const target = toInt(args[0]);
+    const level = toInt(args[1]);
+    const internalFormat = toInt(args[2]);
+    const width = toInt(args[3]);
+    const height = toInt(args[4]);
+    const depth = toInt(args[5]);
+    const border = toInt(args[6]);
+    const ext = compressedFormatExtension(internalFormat);
+    if (!ext || !this.__ksBase.hasExt(ext)) {
+      this.__ksBase.recordError(C1.INVALID_ENUM);
+      return;
+    }
+    if (payload.kind === "error") {
+      this.__ksBase.recordError(payload.code);
+      return;
+    }
+    this.__ksBase.ensureSize();
+    this.__ksBase.noteTextureAllocation(target, width, height, depth);
+    const cmd = this.__ksBase.cmd;
+    if (payload.kind === "pbo") {
+      cmd.compressedTexImage3DPbo(
+        target,
+        level,
+        internalFormat,
+        width,
+        height,
+        depth,
+        border,
+        payload.imageSize,
+        payload.offset,
+      );
+      return;
+    }
+    cmd.compressedTexImage3D(
+      target,
+      level,
+      internalFormat,
+      width,
+      height,
+      depth,
+      border,
+      payload.bytes,
+    );
   }
 
   compressedTexSubImage3D(...args: unknown[]): void {
     if (args.length < 10) {
       throw new TypeError("Failed to execute 'compressedTexSubImage3D': 10 arguments required");
     }
-    this.__ksBase.recordError(C1.INVALID_ENUM);
+    const payload = resolveCompressedPayload(true, args, 9, "compressedTexSubImage3D");
+    if (this.__ksBase.lost) return;
+    const target = toInt(args[0]);
+    const level = toInt(args[1]);
+    const x = toInt(args[2]);
+    const y = toInt(args[3]);
+    const z = toInt(args[4]);
+    const width = toInt(args[5]);
+    const height = toInt(args[6]);
+    const depth = toInt(args[7]);
+    const format = toInt(args[8]);
+    const ext = compressedFormatExtension(format);
+    if (!ext || !this.__ksBase.hasExt(ext)) {
+      this.__ksBase.recordError(C1.INVALID_ENUM);
+      return;
+    }
+    if (payload.kind === "error") {
+      this.__ksBase.recordError(payload.code);
+      return;
+    }
+    this.__ksBase.ensureSize();
+    const cmd = this.__ksBase.cmd;
+    if (payload.kind === "pbo") {
+      cmd.compressedTexSubImage3DPbo(
+        target,
+        level,
+        x,
+        y,
+        z,
+        width,
+        height,
+        depth,
+        format,
+        payload.imageSize,
+        payload.offset,
+      );
+      return;
+    }
+    cmd.compressedTexSubImage3D(
+      target,
+      level,
+      x,
+      y,
+      z,
+      width,
+      height,
+      depth,
+      format,
+      payload.bytes,
+    );
   }
 
   copyBufferSubData(

@@ -150,6 +150,9 @@ pub(super) const WEBGL1_EXTENSIONS: &[&str] = &[
     "EXT_frag_depth",
     "EXT_sRGB",
     "WEBGL_lose_context",
+    "WEBGL_compressed_texture_s3tc",
+    "WEBGL_compressed_texture_s3tc_srgb",
+    "EXT_texture_compression_rgtc",
 ];
 
 /// Extensions implemented for WebGL 2; the WebGL 1 list above is core functionality there.
@@ -158,6 +161,9 @@ pub(super) const WEBGL2_EXTENSIONS: &[&str] = &[
     "EXT_color_buffer_half_float",
     "OES_texture_float_linear",
     "WEBGL_lose_context",
+    "WEBGL_compressed_texture_s3tc",
+    "WEBGL_compressed_texture_s3tc_srgb",
+    "EXT_texture_compression_rgtc",
 ];
 
 /// Extensions the page has enabled through `getExtension`.
@@ -186,6 +192,9 @@ pub struct EnabledExtensions {
     pub webgl_multi_draw: bool,
     pub ext_render_snorm: bool,
     pub webgl_render_shared_exponent: bool,
+    pub webgl_compressed_texture_s3tc: bool,
+    pub webgl_compressed_texture_s3tc_srgb: bool,
+    pub ext_texture_compression_rgtc: bool,
 }
 
 #[cfg(test)]
@@ -216,6 +225,9 @@ impl EnabledExtensions {
             webgl_multi_draw: true,
             ext_render_snorm: true,
             webgl_render_shared_exponent: true,
+            webgl_compressed_texture_s3tc: true,
+            webgl_compressed_texture_s3tc_srgb: true,
+            ext_texture_compression_rgtc: true,
         }
     }
 }

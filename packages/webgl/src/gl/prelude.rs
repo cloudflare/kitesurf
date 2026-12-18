@@ -41,8 +41,8 @@ pub(super) use crate::target::{
     MAX_TARGET_DIM,
 };
 pub(super) use crate::texture::{
-    BoundSamplers, FilterMode, MipFilterMode, SamplerState, TexDataType, TexFormat, Texture,
-    TextureTarget, UnpackParams, WrapMode, MAX_TEXTURE_DIM,
+    BoundSamplers, CompressedFormat, FilterMode, MipFilterMode, SamplerState, TexDataType,
+    TexFormat, Texture, TextureTarget, UnpackParams, WrapMode, MAX_TEXTURE_DIM,
 };
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]

@@ -429,13 +429,13 @@ impl Texture {
             for level in 0..count {
                 let w = mip_dim(width, level);
                 let h = mip_dim(height, level);
-                face.push(MipLevel::new(
-                    w,
-                    h,
-                    1,
-                    internal,
-                    zeroed_for_format(w, h, 1, internal),
-                ));
+                let mut allocated =
+                    MipLevel::new(w, h, 1, internal, zeroed_for_format(w, h, 1, internal));
+                if let TexFormat::Compressed(cf) = internal {
+                    allocated.gl_internal_format = cf.gl_enum();
+                    allocated.gl_type = 0;
+                }
+                face.push(allocated);
             }
         }
         Ok(())
@@ -456,6 +456,125 @@ impl Texture {
         };
         self.allocate_storage_fmt(levels, width, height, internal)
             .map_err(|_| "invalid texture storage")
+    }
+
+    /// Installs one compressed 2D/cube level from raw block bytes.
+    pub fn upload_compressed_2d(
+        &mut self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+        cf: CompressedFormat,
+        data: &[u8],
+    ) {
+        if face >= self.expected_faces() || level >= MAX_MIP_LEVELS {
+            return;
+        }
+        self.is_float = false;
+        self.ensure_faces();
+        let Some(levels) = self.faces.get_mut(face) else {
+            return;
+        };
+        ensure_levels(levels, level);
+        let mut uploaded = MipLevel::new(
+            width,
+            height,
+            1,
+            TexFormat::Compressed(cf),
+            TexelData::Compressed(CompressedBlocks::new(cf, width, height, 1, data.to_vec())),
+        );
+        uploaded.gl_internal_format = cf.gl_enum();
+        uploaded.gl_type = 0;
+        if level < levels.len() {
+            levels[level] = uploaded;
+        } else {
+            levels.push(uploaded);
+        }
+    }
+
+    /// Patches one block-aligned rectangle of an existing compressed 2D/cube level.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sub_update_compressed_2d(
+        &mut self,
+        face: usize,
+        level: usize,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        data: &[u8],
+    ) {
+        let Some(level_ref) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) else {
+            return;
+        };
+        if let TexelData::Compressed(blocks) = &mut level_ref.data {
+            blocks.sub_update(x, y, 0, width, height, 1, data);
+        }
+    }
+
+    /// Installs one compressed 2D-array level from raw per-layer block bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_compressed_3d(
+        &mut self,
+        level: usize,
+        width: u32,
+        height: u32,
+        depth: u32,
+        cf: CompressedFormat,
+        data: &[u8],
+    ) {
+        if level >= MAX_MIP_LEVELS {
+            return;
+        }
+        let depth = depth.max(1);
+        self.is_float = false;
+        self.ensure_faces();
+        let Some(levels) = self.faces.first_mut() else {
+            return;
+        };
+        ensure_levels(levels, level);
+        let mut uploaded = MipLevel::new(
+            width,
+            height,
+            depth,
+            TexFormat::Compressed(cf),
+            TexelData::Compressed(CompressedBlocks::new(
+                cf,
+                width,
+                height,
+                depth,
+                data.to_vec(),
+            )),
+        );
+        uploaded.gl_internal_format = cf.gl_enum();
+        uploaded.gl_type = 0;
+        if level < levels.len() {
+            levels[level] = uploaded;
+        } else {
+            levels.push(uploaded);
+        }
+    }
+
+    /// Patches one block-aligned sub-box of an existing compressed 2D-array level.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sub_update_compressed_3d(
+        &mut self,
+        level: usize,
+        x: u32,
+        y: u32,
+        z: u32,
+        width: u32,
+        height: u32,
+        depth: u32,
+        data: &[u8],
+    ) {
+        let Some(level_ref) = self.faces.first_mut().and_then(|l| l.get_mut(level)) else {
+            return;
+        };
+        if let TexelData::Compressed(blocks) = &mut level_ref.data {
+            blocks.sub_update(x, y, z, width, height, depth, data);
+        }
     }
 
     /// Uploads one level of one face, mirroring `texImage2D` / `texSubImage2D`.
@@ -1881,13 +2000,13 @@ impl Texture {
             let h = mip_dim(height, level);
             // Only a 3D texture halves z; a 2D array keeps every layer at every level.
             let d = if is_3d { mip_dim(depth, level) } else { depth };
-            face.push(MipLevel::new(
-                w,
-                h,
-                d,
-                internal,
-                zeroed_for_format(w, h, d, internal),
-            ));
+            let mut allocated =
+                MipLevel::new(w, h, d, internal, zeroed_for_format(w, h, d, internal));
+            if let TexFormat::Compressed(cf) = internal {
+                allocated.gl_internal_format = cf.gl_enum();
+                allocated.gl_type = 0;
+            }
+            face.push(allocated);
         }
         Ok(())
     }
@@ -2348,6 +2467,11 @@ impl Texture {
         depth: u32,
         internal: TexFormat,
     ) -> usize {
+        if let TexFormat::Compressed(cf) = internal {
+            return cf
+                .expected_bytes(width, height, depth.max(1))
+                .unwrap_or(usize::MAX);
+        }
         let texels = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(depth.max(1) as usize);

@@ -3036,10 +3036,12 @@ it("reports GL errors for compressedTex, non-zero border, PBO DOM uploads, and h
   gl.compressedTexSubImage2D(0, 0, 0, 0, 0, 0, 0, new Uint8Array(4));
   expect(gl.getError()).toBe(invalidEnum);
   expect(() => gl.compressedTexImage3D()).toThrow(TypeError);
-  gl.compressedTexImage3D(0, 0, 0, 0, 0, 0, 0, null);
+  expect(() => gl.compressedTexImage3D(0, 0, 0, 0, 0, 0, 0, null)).toThrow(TypeError);
+  gl.compressedTexImage3D(0, 0, 0, 0, 0, 0, 0, new Uint8Array(4));
   expect(gl.getError()).toBe(invalidEnum);
   expect(() => gl.compressedTexSubImage3D()).toThrow(TypeError);
-  gl.compressedTexSubImage3D(0, 0, 0, 0, 0, 0, 0, 0, 0, null);
+  expect(() => gl.compressedTexSubImage3D(0, 0, 0, 0, 0, 0, 0, 0, 0, null)).toThrow(TypeError);
+  gl.compressedTexSubImage3D(0, 0, 0, 0, 0, 0, 0, 0, 0, new Uint8Array(4));
   expect(gl.getError()).toBe(invalidEnum);
 
   gl.texImage2D(texture2d, 0, rgba, 1, 1, 1, rgba, unsignedByte, null);
@@ -3607,6 +3609,264 @@ it("validates compressedTexImage2D and compressedTexSubImage2D data arguments", 
   gl2.compressedTexSubImage2D(0, 0, 0, 0, 1, 1, 0, 16, 0);
   expect(gl2.getError()).toBe(invalidEnum);
   expect(() => gl2.compressedTexImage2D(0, 0, 0, 1, 1, 0, null, 0)).toThrow(TypeError);
+});
+
+it("advertises and returns the compressed texture extensions in both WebGL versions", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const expected: Record<string, Record<string, number>> = {
+    WEBGL_compressed_texture_s3tc: {
+      COMPRESSED_RGB_S3TC_DXT1_EXT: 0x83f0,
+      COMPRESSED_RGBA_S3TC_DXT1_EXT: 0x83f1,
+      COMPRESSED_RGBA_S3TC_DXT3_EXT: 0x83f2,
+      COMPRESSED_RGBA_S3TC_DXT5_EXT: 0x83f3,
+    },
+    WEBGL_compressed_texture_s3tc_srgb: {
+      COMPRESSED_SRGB_S3TC_DXT1_EXT: 0x8c4c,
+      COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: 0x8c4d,
+      COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT: 0x8c4e,
+      COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: 0x8c4f,
+    },
+    EXT_texture_compression_rgtc: {
+      COMPRESSED_RED_RGTC1_EXT: 0x8dbb,
+      COMPRESSED_SIGNED_RED_RGTC1_EXT: 0x8dbc,
+      COMPRESSED_RED_GREEN_RGTC2_EXT: 0x8dbd,
+      COMPRESSED_SIGNED_RED_GREEN_RGTC2_EXT: 0x8dbe,
+    },
+  };
+
+  for (const gl of [gl1, gl2]) {
+    expect(gl.getSupportedExtensions()).toEqual(expect.arrayContaining(Object.keys(expected)));
+    for (const [name, constants] of Object.entries(expected)) {
+      const ext = gl.getExtension(name) as Record<string, number> | null;
+      if (!ext) throw new Error(`missing ${name}`);
+      expect(ext).toEqual(constants);
+    }
+  }
+});
+
+it("encodes compressedTex commands for every WebGL 2 overload", () => {
+  const gl = context();
+  const s3tc = gl.getExtension("WEBGL_compressed_texture_s3tc") as Record<string, number> | null;
+  if (!s3tc) throw new Error("missing WEBGL_compressed_texture_s3tc");
+  const format = s3tc.COMPRESSED_RGBA_S3TC_DXT1_EXT;
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const texture3d = constant(gl, "TEXTURE_3D");
+  const noError = constant(gl, "NO_ERROR");
+  const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const viewOf = (bytes: Uint8Array): DataView =>
+    new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const flushExec = (): Uint8Array => {
+    gl.flush();
+    expect(bridge.execs).toHaveLength(1);
+    const bytes = bridge.execs[0];
+    bridge.execs.length = 0;
+    return bytes;
+  };
+
+  gl.compressedTexImage2D(texture2d, 1, format, 4, 2, 0, payload);
+  let bytes = flushExec();
+  let view = viewOf(bytes);
+  expect(bytes[0]).toBe(WEBGL_CMD_OP.COMPRESSED_TEX_IMAGE_2D);
+  expect(view.getUint32(1, true)).toBe(texture2d);
+  expect(view.getInt32(5, true)).toBe(1);
+  expect(view.getUint32(9, true)).toBe(format);
+  expect(view.getInt32(13, true)).toBe(4);
+  expect(view.getInt32(17, true)).toBe(2);
+  expect(view.getInt32(21, true)).toBe(0);
+  expect(bytes[25]).toBe(0);
+  expect(view.getUint32(26, true)).toBe(payload.length);
+  expect([...bytes.subarray(30)]).toEqual([...payload]);
+  expect(bytes).toHaveLength(30 + payload.length);
+
+  gl.compressedTexImage2D(texture2d, 1, format, 4, 2, 0, 16, 12);
+  bytes = flushExec();
+  view = viewOf(bytes);
+  expect(bytes[0]).toBe(WEBGL_CMD_OP.COMPRESSED_TEX_IMAGE_2D);
+  expect(bytes[25]).toBe(1);
+  expect(view.getInt32(26, true)).toBe(16);
+  expect(view.getUint32(30, true)).toBe(12);
+  expect(bytes).toHaveLength(34);
+
+  gl.compressedTexSubImage2D(texture2d, 1, 2, 3, 4, 2, format, payload);
+  bytes = flushExec();
+  view = viewOf(bytes);
+  expect(bytes[0]).toBe(WEBGL_CMD_OP.COMPRESSED_TEX_SUB_IMAGE_2D);
+  expect(view.getUint32(1, true)).toBe(texture2d);
+  expect(view.getInt32(5, true)).toBe(1);
+  expect(view.getInt32(9, true)).toBe(2);
+  expect(view.getInt32(13, true)).toBe(3);
+  expect(view.getInt32(17, true)).toBe(4);
+  expect(view.getInt32(21, true)).toBe(2);
+  expect(view.getUint32(25, true)).toBe(format);
+  expect(bytes[29]).toBe(0);
+  expect(view.getUint32(30, true)).toBe(payload.length);
+  expect([...bytes.subarray(34)]).toEqual([...payload]);
+  expect(bytes).toHaveLength(34 + payload.length);
+
+  gl.compressedTexSubImage2D(texture2d, 1, 2, 3, 4, 2, format, 12, 20);
+  bytes = flushExec();
+  view = viewOf(bytes);
+  expect(bytes[0]).toBe(WEBGL_CMD_OP.COMPRESSED_TEX_SUB_IMAGE_2D);
+  expect(bytes[29]).toBe(1);
+  expect(view.getInt32(30, true)).toBe(12);
+  expect(view.getUint32(34, true)).toBe(20);
+  expect(bytes).toHaveLength(38);
+
+  gl.compressedTexImage3D(texture3d, 1, format, 4, 2, 3, 0, payload);
+  bytes = flushExec();
+  view = viewOf(bytes);
+  expect(bytes[0]).toBe(WEBGL_CMD_OP.COMPRESSED_TEX_IMAGE_3D);
+  expect(view.getUint32(1, true)).toBe(texture3d);
+  expect(view.getInt32(5, true)).toBe(1);
+  expect(view.getUint32(9, true)).toBe(format);
+  expect(view.getInt32(13, true)).toBe(4);
+  expect(view.getInt32(17, true)).toBe(2);
+  expect(view.getInt32(21, true)).toBe(3);
+  expect(view.getInt32(25, true)).toBe(0);
+  expect(bytes[29]).toBe(0);
+  expect(view.getUint32(30, true)).toBe(payload.length);
+  expect([...bytes.subarray(34)]).toEqual([...payload]);
+  expect(bytes).toHaveLength(34 + payload.length);
+
+  gl.compressedTexImage3D(texture3d, 1, format, 4, 2, 3, 0, 16, 8);
+  bytes = flushExec();
+  view = viewOf(bytes);
+  expect(bytes[0]).toBe(WEBGL_CMD_OP.COMPRESSED_TEX_IMAGE_3D);
+  expect(bytes[29]).toBe(1);
+  expect(view.getInt32(30, true)).toBe(16);
+  expect(view.getUint32(34, true)).toBe(8);
+  expect(bytes).toHaveLength(38);
+
+  gl.compressedTexSubImage3D(texture3d, 1, 2, 3, 4, 4, 2, 3, format, payload);
+  bytes = flushExec();
+  view = viewOf(bytes);
+  expect(bytes[0]).toBe(WEBGL_CMD_OP.COMPRESSED_TEX_SUB_IMAGE_3D);
+  expect(view.getUint32(1, true)).toBe(texture3d);
+  expect(view.getInt32(5, true)).toBe(1);
+  expect(view.getInt32(9, true)).toBe(2);
+  expect(view.getInt32(13, true)).toBe(3);
+  expect(view.getInt32(17, true)).toBe(4);
+  expect(view.getInt32(21, true)).toBe(4);
+  expect(view.getInt32(25, true)).toBe(2);
+  expect(view.getInt32(29, true)).toBe(3);
+  expect(view.getUint32(33, true)).toBe(format);
+  expect(bytes[37]).toBe(0);
+  expect(view.getUint32(38, true)).toBe(payload.length);
+  expect([...bytes.subarray(42)]).toEqual([...payload]);
+  expect(bytes).toHaveLength(42 + payload.length);
+
+  gl.compressedTexSubImage3D(texture3d, 1, 2, 3, 4, 4, 2, 3, format, 12, 24);
+  bytes = flushExec();
+  view = viewOf(bytes);
+  expect(bytes[0]).toBe(WEBGL_CMD_OP.COMPRESSED_TEX_SUB_IMAGE_3D);
+  expect(bytes[37]).toBe(1);
+  expect(view.getInt32(38, true)).toBe(12);
+  expect(view.getUint32(42, true)).toBe(24);
+  expect(bytes).toHaveLength(46);
+  expect(gl.getError()).toBe(noError);
+});
+
+it("honors WebGL 2 compressed texture source ranges and PBO offset limits", () => {
+  const gl = context();
+  const s3tc = gl.getExtension("WEBGL_compressed_texture_s3tc") as Record<string, number> | null;
+  if (!s3tc) throw new Error("missing WEBGL_compressed_texture_s3tc");
+  const format = s3tc.COMPRESSED_RGBA_S3TC_DXT3_EXT;
+  const srgbFormat = 0x8c4c;
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const texture3d = constant(gl, "TEXTURE_3D");
+  const invalidEnum = constant(gl, "INVALID_ENUM");
+  const invalidValue = constant(gl, "INVALID_VALUE");
+  const invalidOperation = constant(gl, "INVALID_OPERATION");
+  const noError = constant(gl, "NO_ERROR");
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = i + 1;
+  const words = new Uint32Array(bytes.buffer);
+  const flushOne = (): Uint8Array => {
+    gl.flush();
+    expect(bridge.execs).toHaveLength(1);
+    const exec = bridge.execs[0];
+    bridge.execs.length = 0;
+    return exec;
+  };
+  const payloadOf = (exec: Uint8Array): Uint8Array => {
+    const view = new DataView(exec.buffer, exec.byteOffset, exec.byteLength);
+    const sub = exec[0] === WEBGL_CMD_OP.COMPRESSED_TEX_SUB_IMAGE_2D;
+    const start = sub ? 34 : 30;
+    const length = view.getUint32(start - 4, true);
+    return exec.subarray(start, start + length);
+  };
+
+  gl.compressedTexImage2D(texture2d, 0, format, 4, 2, 0, words, 1, 2);
+  expect([...payloadOf(flushOne())]).toEqual([5, 6, 7, 8, 9, 10, 11, 12]);
+  gl.compressedTexImage2D(texture2d, 0, format, 4, 2, 0, words, 2);
+  expect([...payloadOf(flushOne())]).toEqual([9, 10, 11, 12, 13, 14, 15, 16]);
+  gl.compressedTexImage2D(texture2d, 0, format, 4, 2, 0, words, 3, 0);
+  expect([...payloadOf(flushOne())]).toEqual([13, 14, 15, 16]);
+  gl.compressedTexImage2D(texture2d, 0, format, 4, 2, 0, words, Number.NaN, 0);
+  expect([...payloadOf(flushOne())]).toEqual([...bytes]);
+  gl.compressedTexSubImage2D(texture2d, 0, 0, 0, 4, 2, format, words, 1, 2);
+  expect([...payloadOf(flushOne())]).toEqual([5, 6, 7, 8, 9, 10, 11, 12]);
+  expect(gl.getError()).toBe(noError);
+
+  gl.compressedTexImage2D(texture2d, 0, format, 4, 2, 0, words, 17);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.compressedTexImage2D(texture2d, 0, format, 4, 2, 0, words, 12, 8);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.compressedTexImage2D(texture2d, 0, format, 4, 2, 0, words, -1);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.compressedTexImage2D(texture2d, 0, format, 4, 2, 0, words, 0, -1);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.compressedTexSubImage2D(texture2d, 0, 0, 0, 4, 2, format, words, 1, 99);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.compressedTexImage3D(texture3d, 0, format, 4, 2, 1, 0, words, 17);
+  expect(gl.getError()).toBe(invalidValue);
+
+  gl.compressedTexImage2D(texture2d, 0, format, 4, 2, 0, 16, -1);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.compressedTexImage2D(texture2d, 0, format, 4, 2, 0, 16, 0x1_0000_0000);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.compressedTexSubImage3D(texture3d, 0, 0, 0, 0, 1, 1, 1, format, 16, 0x1_0000_0000);
+  expect(gl.getError()).toBe(invalidOperation);
+
+  gl.compressedTexImage2D(texture2d, 0, srgbFormat, 4, 2, 0, bytes);
+  expect(gl.getError()).toBe(invalidEnum);
+  gl.compressedTexImage3D(texture3d, 0, srgbFormat, 4, 2, 1, 0, bytes);
+  expect(gl.getError()).toBe(invalidEnum);
+  gl.compressedTexSubImage3D(texture3d, 0, 0, 0, 0, 1, 1, 1, srgbFormat, bytes);
+  expect(gl.getError()).toBe(invalidEnum);
+  gl.flush();
+  expect(bridge.execs).toHaveLength(0);
+});
+
+it("encodes compressedTex commands on WebGL 1 and ignores extra source arguments", () => {
+  const gl = webgl1Context();
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const invalidEnum = constant(gl, "INVALID_ENUM");
+  const noError = constant(gl, "NO_ERROR");
+  const payload = new Uint8Array([9, 8, 7, 6]);
+  bridge.execs.length = 0;
+
+  gl.compressedTexImage2D(texture2d, 0, 0x83f0, 4, 4, 0, payload);
+  expect(gl.getError()).toBe(invalidEnum);
+  gl.flush();
+  expect(bridge.execs).toHaveLength(0);
+
+  gl.getExtension("WEBGL_compressed_texture_s3tc");
+  gl.compressedTexImage2D(texture2d, 2, 0x83f0, 4, 4, 0, payload, 1, 2);
+  gl.compressedTexSubImage2D(texture2d, 2, 1, 2, 4, 4, 0x83f0, payload);
+  gl.flush();
+  expect(bridge.execs).toHaveLength(1);
+  const bytes = bridge.execs[0];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  expect(bytes[0]).toBe(WEBGL_CMD_OP.COMPRESSED_TEX_IMAGE_2D);
+  expect(view.getUint32(26, true)).toBe(payload.length);
+  expect([...bytes.subarray(30, 34)]).toEqual([9, 8, 7, 6]);
+  expect(bytes[34]).toBe(WEBGL_CMD_OP.COMPRESSED_TEX_SUB_IMAGE_2D);
+  expect(view.getUint32(64, true)).toBe(payload.length);
+  expect([...bytes.subarray(68, 72)]).toEqual([9, 8, 7, 6]);
+  expect(bytes).toHaveLength(30 + payload.length + 34 + payload.length);
+  expect(gl.getError()).toBe(noError);
 });
 
 it("rejects invalid bind targets per WebGL version without forwarding commands", () => {
