@@ -9,6 +9,7 @@ use super::*;
 #[test]
 fn texture_cube_lod_ext_returns_the_requested_level() {
     let mut ctx = context(GlApi::WebGl1);
+    ctx.enable_extension("EXT_shader_texture_lod");
     let cube = ctx.create_texture();
     ctx.bind_texture(constants::TEXTURE_CUBE_MAP, cube);
     for face in 0..6u32 {
@@ -51,7 +52,8 @@ fn texture_cube_lod_ext_returns_the_requested_level() {
         &mut ctx,
         "precision highp float;\nattribute vec2 a_pos;\nvarying vec3 v_dir;\n\
              void main(){v_dir=vec3(a_pos,1.0);gl_Position=vec4(a_pos,0.0,1.0);}",
-        "precision mediump float;\nuniform samplerCube u_cube;\nvarying vec3 v_dir;\n\
+        "#extension GL_EXT_shader_texture_lod : require\nprecision mediump float;\n\
+             uniform samplerCube u_cube;\nvarying vec3 v_dir;\n\
              void main(){gl_FragColor=textureCubeLodEXT(u_cube, v_dir, 1.0);}",
     );
     ctx.use_program(prog);
@@ -729,14 +731,15 @@ fn tex_image_3d_integer_source_charges_16_bytes_per_texel() {
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
 
-/// `EXT_texture_filter_anisotropic` answers Chrome's probe: a `1.0` capability, a silent
+/// `EXT_texture_filter_anisotropic` answers Chrome's probe: a `16.0` capability, a silent
 /// `texParameterf(1.0)`, `INVALID_VALUE` below it, and the stored value read back.
 #[test]
 fn anisotropic_filter_extension_matches_chrome() {
     let mut ctx = context(GlApi::WebGl2);
+    ctx.enable_extension("EXT_texture_filter_anisotropic");
     assert_eq!(
         ctx.get_parameter(constants::MAX_TEXTURE_MAX_ANISOTROPY_EXT),
-        ParameterValue::Float(1.0)
+        ParameterValue::Float(16.0)
     );
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     let tex = ctx.create_texture();
@@ -772,12 +775,12 @@ fn anisotropic_filter_extension_matches_chrome() {
     ctx.tex_parameteri(
         constants::TEXTURE_2D,
         constants::TEXTURE_MAX_ANISOTROPY_EXT,
-        16,
+        32,
     );
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     assert_eq!(
         ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MAX_ANISOTROPY_EXT),
-        ParameterValue::Float(1.0)
+        ParameterValue::Float(16.0)
     );
     // Negative control: an unrelated pname still reports `INVALID_ENUM`.
     ctx.tex_parameteri(constants::TEXTURE_2D, 0x1234, 1);
@@ -5238,4 +5241,361 @@ fn copy_tex_image_and_sub_image_reject_feedback_loops() {
     assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
     ctx.copy_tex_sub_image_3d(constants::TEXTURE_3D, 0, 0, 0, 1, 0, 0, 1, 1);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn webgl1_extension_gating_rejects_disabled_and_allows_enabled() {
+    let mut ctx = context(GlApi::WebGl1);
+    assert_eq!(
+        ctx.get_parameter(constants::MAX_DRAW_BUFFERS),
+        ParameterValue::Unsupported
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    assert_eq!(
+        ctx.get_parameter(constants::MAX_COLOR_ATTACHMENTS),
+        ParameterValue::Unsupported
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    assert_eq!(
+        ctx.get_parameter(constants::MAX_TEXTURE_MAX_ANISOTROPY_EXT),
+        ParameterValue::Unsupported
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MAX_ANISOTROPY_EXT),
+        ParameterValue::Unsupported
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    ctx.tex_parameterf(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAX_ANISOTROPY_EXT,
+        2.0,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAX_ANISOTROPY_EXT,
+        2,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        tex,
+        0,
+    );
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING
+        ),
+        ParameterValue::Unsupported
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE
+        ),
+        ParameterValue::Unsupported
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+
+    let none = EnabledExtensions::default();
+    assert!(!format_validation::is_color_renderable_texture_format(
+        GlApi::WebGl1,
+        &none,
+        constants::RGBA16F,
+        false
+    ));
+    let oes_half = EnabledExtensions {
+        oes_texture_half_float: true,
+        ..none
+    };
+    assert!(!format_validation::is_color_renderable_texture_format(
+        GlApi::WebGl1,
+        &oes_half,
+        constants::RGBA16F,
+        false
+    ));
+    let oes_float = EnabledExtensions {
+        oes_texture_float: true,
+        ..none
+    };
+    assert!(!format_validation::is_color_renderable_texture_format(
+        GlApi::WebGl1,
+        &oes_float,
+        constants::RGBA32F,
+        false
+    ));
+    let half = EnabledExtensions {
+        ext_color_buffer_half_float: true,
+        ..none
+    };
+    assert!(format_validation::is_color_renderable_texture_format(
+        GlApi::WebGl1,
+        &half,
+        constants::RGBA16F,
+        false
+    ));
+    let float = EnabledExtensions {
+        ext_color_buffer_float: true,
+        ..none
+    };
+    assert!(format_validation::is_color_renderable_texture_format(
+        GlApi::WebGl1,
+        &float,
+        constants::RGBA32F,
+        false
+    ));
+    let all = EnabledExtensions::all();
+    assert!(format_validation::is_color_renderable_texture_format(
+        GlApi::WebGl1,
+        &all,
+        constants::RGB16F,
+        false
+    ));
+
+    ctx.enable_extension("WEBGL_draw_buffers");
+    assert_eq!(
+        ctx.get_parameter(constants::MAX_DRAW_BUFFERS),
+        ParameterValue::Int(4)
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.enable_extension("EXT_texture_filter_anisotropic");
+    assert_eq!(
+        ctx.get_parameter(constants::MAX_TEXTURE_MAX_ANISOTROPY_EXT),
+        ParameterValue::Float(16.0)
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.tex_parameterf(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAX_ANISOTROPY_EXT,
+        4.0,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MAX_ANISOTROPY_EXT),
+        ParameterValue::Float(4.0)
+    );
+    ctx.enable_extension("EXT_sRGB");
+    ctx.enable_extension("WEBGL_color_buffer_float");
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING
+        ),
+        ParameterValue::Int(constants::LINEAR as i32)
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE
+        ),
+        ParameterValue::Int(constants::UNSIGNED_NORMALIZED as i32)
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // `WEBGL_depth_texture` accepts only level 0, non-cube, null-data depth uploads.
+    let depth_before = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, depth_before);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::DEPTH_COMPONENT,
+        1,
+        1,
+        constants::DEPTH_COMPONENT,
+        constants::UNSIGNED_SHORT,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    ctx.enable_extension("WEBGL_depth_texture");
+    let depth = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, depth);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::DEPTH_COMPONENT,
+        2,
+        2,
+        constants::DEPTH_COMPONENT,
+        constants::UNSIGNED_SHORT,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        1,
+        constants::DEPTH_COMPONENT,
+        1,
+        1,
+        constants::DEPTH_COMPONENT,
+        constants::UNSIGNED_SHORT,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::DEPTH_COMPONENT,
+        1,
+        1,
+        constants::DEPTH_COMPONENT,
+        constants::UNSIGNED_SHORT,
+        Some(&[0u8; 2]),
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.tex_sub_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        0,
+        0,
+        1,
+        1,
+        constants::DEPTH_COMPONENT,
+        constants::UNSIGNED_SHORT,
+        &[0u8; 2],
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    let cube = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_CUBE_MAP, cube);
+    ctx.tex_image_2d(
+        constants::TEXTURE_CUBE_MAP_POSITIVE_X,
+        0,
+        constants::DEPTH_COMPONENT,
+        1,
+        1,
+        constants::DEPTH_COMPONENT,
+        constants::UNSIGNED_SHORT,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+}
+
+#[test]
+fn copy_tex_image_and_sub_image_masks_float_channels() {
+    let mut ctx = context(GlApi::WebGl2);
+    ctx.enable_extension("EXT_color_buffer_float");
+    let cases = [
+        (
+            constants::RGBA16F,
+            constants::R16F,
+            [0.25, 0.0, 0.0, 1.0],
+            [0.125, 0.0, 0.0, 1.0],
+        ),
+        (
+            constants::RGBA16F,
+            constants::RG16F,
+            [0.25, 0.5, 0.0, 1.0],
+            [0.125, 0.375, 0.0, 1.0],
+        ),
+        (
+            constants::RGBA16F,
+            constants::RGB16F,
+            [0.25, 0.5, 0.75, 1.0],
+            [0.125, 0.375, 0.625, 1.0],
+        ),
+        (
+            constants::RGBA32F,
+            constants::RGB32F,
+            [0.25, 0.5, 0.75, 1.0],
+            [0.125, 0.375, 0.625, 1.0],
+        ),
+    ];
+    for (src_fmt, dst_fmt, full, sub) in cases {
+        let src = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, src);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            src_fmt,
+            2,
+            2,
+            constants::RGBA,
+            constants::FLOAT,
+            None,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::TEXTURE_2D,
+            src,
+            0,
+        );
+        assert_eq!(
+            ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+            constants::FRAMEBUFFER_COMPLETE
+        );
+        ctx.clear_color(0.25, 0.5, 0.75, 0.5);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+
+        let dst = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, dst);
+        ctx.copy_tex_image_2d(constants::TEXTURE_2D, 0, dst_fmt, 0, 0, 2, 2);
+        assert_eq!(
+            ctx.get_error(),
+            constants::NO_ERROR,
+            "copyTexImage2D into {dst_fmt:#x}"
+        );
+        let mut values = vec![0.0f32; 16];
+        assert!(ctx
+            .textures
+            .get(&dst)
+            .expect("destination texture")
+            .copy_level_rgba32f(0, 0, &mut values));
+        assert_eq!(
+            &values[0..4],
+            &full,
+            "copyTexImage2D channels for {dst_fmt:#x}"
+        );
+
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        ctx.clear_color(0.125, 0.375, 0.625, 0.25);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.bind_texture(constants::TEXTURE_2D, dst);
+        ctx.copy_tex_sub_image_2d(constants::TEXTURE_2D, 0, 0, 0, 0, 0, 1, 1);
+        assert_eq!(
+            ctx.get_error(),
+            constants::NO_ERROR,
+            "copyTexSubImage2D into {dst_fmt:#x}"
+        );
+        let mut values = vec![0.0f32; 16];
+        assert!(ctx
+            .textures
+            .get(&dst)
+            .expect("destination texture")
+            .copy_level_rgba32f(0, 0, &mut values));
+        assert_eq!(
+            &values[0..4],
+            &sub,
+            "copyTexSubImage2D channels for {dst_fmt:#x}"
+        );
+    }
 }

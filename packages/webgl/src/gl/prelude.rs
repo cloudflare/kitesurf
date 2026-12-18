@@ -23,6 +23,7 @@ pub(super) use crate::draw_state::{
 };
 pub(super) use crate::math::{Lane16, Lane4};
 pub(super) use crate::raster::{NativeFragKernel, Rasterizer};
+pub(super) use crate::shader::extensions::ShaderExtensions;
 pub(super) use crate::shader::glsl;
 pub(super) use crate::shader::ir::{
     vert_out, AttribDesc, CompiledShader, GlApi, GlType, Op, RawShader, ShaderReflection,

@@ -85,6 +85,17 @@ fn integer_gl_channel_count(gl_ifmt: u32, fallback: TexFormat) -> usize {
     }
 }
 
+/// Channel count encoded by a float GL internal format.
+fn float_gl_channel_count(gl_ifmt: u32, fallback: TexFormat) -> usize {
+    match gl_ifmt {
+        constants::R16F | constants::R32F => 1,
+        constants::RG16F | constants::RG32F => 2,
+        constants::RGB16F | constants::RGB32F | constants::R11F_G11F_B10F | constants::RGB9_E5 => 3,
+        constants::RGBA16F | constants::RGBA32F => 4,
+        _ => fallback.channels().min(4),
+    }
+}
+
 /// Masks raw integer f32 channels to the destination's channel layout.
 fn mask_copied_rgba32f(values: &mut [f32], channels: usize) {
     for px in values.chunks_exact_mut(4) {
@@ -303,6 +314,8 @@ impl GlContext {
                 pname,
                 constants::TEXTURE_IMMUTABLE_FORMAT | constants::TEXTURE_IMMUTABLE_LEVELS
             )
+            || (pname == constants::TEXTURE_MAX_ANISOTROPY_EXT
+                && !self.enabled_extensions.ext_texture_filter_anisotropic)
         {
             self.set_error(constants::INVALID_ENUM);
             return true;
@@ -765,6 +778,16 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if self.api == GlApi::WebGl1
+            && matches!(
+                format,
+                constants::DEPTH_COMPONENT | constants::DEPTH_STENCIL
+            )
+            && (target_gl != constants::TEXTURE_2D || level != 0 || data.is_some())
+        {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         if !self.validate_tex_dims(expected, level, width, height, 1) {
             self.set_error(constants::INVALID_VALUE);
             return;
@@ -975,6 +998,15 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if self.api == GlApi::WebGl1
+            && matches!(
+                format,
+                constants::DEPTH_COMPONENT | constants::DEPTH_STENCIL
+            )
+        {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         let id = self.bound_texture_for(target_gl);
         if id == 0 {
             self.set_error(constants::INVALID_OPERATION);
@@ -2272,7 +2304,8 @@ impl GlContext {
                 );
             }
         } else if fmt == TexFormat::Rgba16F {
-            let floats = self.read_attachment_rgba32f(read_id, read_plane, x, y, width, height);
+            let mut floats = self.read_attachment_rgba32f(read_id, read_plane, x, y, width, height);
+            mask_copied_rgba32f(&mut floats, float_gl_channel_count(internal_fmt, fmt));
             let mut halves = vec![0u8; floats.len().saturating_mul(2)];
             f32_to_f16_slice(&floats, &mut halves);
             if let Some(tex) = self.textures.get_mut(&id) {
@@ -2319,7 +2352,8 @@ impl GlContext {
                 }
             }
         } else if is_float {
-            let floats = self.read_attachment_rgba32f(read_id, read_plane, x, y, width, height);
+            let mut floats = self.read_attachment_rgba32f(read_id, read_plane, x, y, width, height);
+            mask_copied_rgba32f(&mut floats, float_gl_channel_count(internal_fmt, fmt));
             if let Some(tex) = self.textures.get_mut(&id) {
                 if tex
                     .upload_rgba32f(face, level as usize, width as u32, height as u32, &floats)
@@ -2415,6 +2449,15 @@ impl GlContext {
         };
         if let Some(dst_gl_ifmt) = self.destination_level_gl_internal_format(id, face, level_index)
         {
+            if self.api == GlApi::WebGl1
+                && matches!(
+                    dst_gl_ifmt,
+                    constants::DEPTH_COMPONENT | constants::DEPTH_STENCIL
+                )
+            {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
             if let Some(src_ifmt) = self.read_fbo_color_gl_internal_format(read_id, read_plane) {
                 if let Err(code) = format_validation::validate_copy_tex_image_format(
                     self.api,
@@ -2515,6 +2558,18 @@ impl GlContext {
             mask_copied_rgba32f(
                 &mut floats,
                 integer_gl_channel_count(dst_gl_ifmt, dst_fmt.unwrap_or(TexFormat::Rgba8)),
+            );
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
+            tex.sub_image_integer_2d(face, level_index, dst_x, dst_y, clip_w_u, clip_h_u, &floats)
+        } else if dst_fmt.is_some_and(TexFormat::is_float) {
+            let mut floats = self.read_attachment_rgba32f(
+                read_id, read_plane, sx0 as i32, sy0 as i32, clip_w, clip_h,
+            );
+            mask_copied_rgba32f(
+                &mut floats,
+                float_gl_channel_count(dst_gl_ifmt, dst_fmt.unwrap_or(TexFormat::Rgba8)),
             );
             let Some(tex) = self.textures.get_mut(&id) else {
                 return;

@@ -5,10 +5,11 @@
 //! GLSL ES 1.00 / 3.00 preprocessor.
 //! Strips comments and line continuations, then processes `#version`, `#define`/`#undef`
 //! (object- and function-like, with `##` pasting), the conditional family with `defined(X)`
-//! and integer expressions, `#error`, and the ignored `#extension`, `#pragma` and `#line`.
+//! and integer expressions, `#error`, `#extension`, and the ignored `#pragma` and `#line`.
 
 use std::collections::HashMap;
 
+use crate::shader::extensions::{ExtensionTimeline, ShaderExtensions};
 use crate::shader::lex::{lex_into, Tok, Tokens};
 
 /// Nested macro expansion stops here, which also bounds pathological sources.
@@ -50,6 +51,16 @@ pub fn declared_version(src: &str) -> Result<Option<u32>, String> {
 
 /// Runs the preprocessor for GLSL ES `version` (100 or 300) and returns plain GLSL text.
 pub fn preprocess(src: &str, version: u32) -> Result<String, String> {
+    preprocess_with_extensions(src, version, ShaderExtensions::all()).map(|(text, _)| text)
+}
+
+/// Runs the preprocessor with the context's supported extensions and returns the text plus
+/// the per-line active extension timeline.
+pub fn preprocess_with_extensions(
+    src: &str,
+    version: u32,
+    supported: ShaderExtensions,
+) -> Result<(String, ExtensionTimeline), String> {
     let text = strip_comments(src);
     let mut pp = Preprocessor {
         macros: HashMap::new(),
@@ -58,6 +69,10 @@ pub fn preprocess(src: &str, version: u32) -> Result<String, String> {
         emitted_bytes: 0,
         spent_expansions: 0,
         version,
+        supported,
+        active: ShaderExtensions::default(),
+        timeline: ExtensionTimeline::default(),
+        seen_tokens: false,
     };
     for (name, value) in [
         ("GL_ES", 1i64),
@@ -71,6 +86,30 @@ pub fn preprocess(src: &str, version: u32) -> Result<String, String> {
                 body: vec![value.to_string()],
             },
         );
+    }
+    if version < 300 {
+        for (name, enabled) in [
+            (
+                "GL_OES_standard_derivatives",
+                supported.oes_standard_derivatives,
+            ),
+            ("GL_EXT_frag_depth", supported.ext_frag_depth),
+            (
+                "GL_EXT_shader_texture_lod",
+                supported.ext_shader_texture_lod,
+            ),
+            ("GL_EXT_draw_buffers", supported.ext_draw_buffers),
+        ] {
+            if enabled {
+                pp.macros.insert(
+                    name.into(),
+                    Macro {
+                        params: None,
+                        body: vec!["1".into()],
+                    },
+                );
+            }
+        }
     }
     pp.run(&text)
 }
@@ -101,6 +140,13 @@ struct Preprocessor {
     spent_expansions: usize,
     /// `100` or `300`: `##` pasting is rejected in ES 3.00.
     version: u32,
+    /// Extensions the context supports for this compile.
+    supported: ShaderExtensions,
+    /// Extensions active from the `#extension` directives seen so far.
+    active: ShaderExtensions,
+    timeline: ExtensionTimeline,
+    /// True once any non-preprocessor token line has appeared.
+    seen_tokens: bool,
 }
 
 /// Expansion counters shared across one line, so a macro DAG bomb fails cleanly.
@@ -109,7 +155,7 @@ struct ExpandStats {
 }
 
 impl Preprocessor {
-    fn run(mut self, text: &str) -> Result<String, String> {
+    fn run(mut self, text: &str) -> Result<(String, ExtensionTimeline), String> {
         let lines: Vec<&str> = text.split('\n').collect();
         // A trailing newline produces an empty final entry that must not add another line.
         let count = if text.ends_with('\n') {
@@ -137,6 +183,7 @@ impl Preprocessor {
             let Some(directive) = trimmed.strip_prefix('#') else {
                 if active && !trimmed.is_empty() {
                     seen_code = true;
+                    self.seen_tokens = true;
                     let budget = MAX_PREPROCESSED_BYTES.saturating_sub(self.out.len() + consumed);
                     let expanded = self.expand_line(&line, budget).map_err(at)?;
                     append_checked(&mut self.out, &expanded).map_err(at)?;
@@ -219,7 +266,8 @@ impl Preprocessor {
                     self.macros.remove(rest.trim());
                 }
                 "error" => return Err(at(format!("#error{rest}"))),
-                "extension" | "pragma" | "line" => {}
+                "extension" => self.extension(rest, line_no).map_err(at)?,
+                "pragma" | "line" => {}
                 other => return Err(at(format!("unknown directive #{other}"))),
             }
             if name != "version" && !name.is_empty() {
@@ -232,7 +280,55 @@ impl Preprocessor {
         if !conds.is_empty() {
             return Err("unterminated #if".into());
         }
-        Ok(self.out)
+        Ok((self.out, self.timeline))
+    }
+
+    /// Applies one `#extension <name> : <behavior>` directive.
+    fn extension(&mut self, rest: &str, line_no: u32) -> Result<(), String> {
+        let toks = pp_tokens(rest)?;
+        if toks.len() != 3 || toks[1] != ":" {
+            return Err("#extension needs '<name> : <behavior>'".into());
+        }
+        let (name, behavior) = (toks[0].as_str(), toks[2].as_str());
+        if !matches!(behavior, "require" | "enable" | "warn" | "disable") {
+            return Err(format!(
+                "unsupported #extension behavior '{behavior}'; use require, enable, warn or disable"
+            ));
+        }
+        if behavior == "disable" && self.version < 300 && self.seen_tokens {
+            return Err("#extension disable must appear before shader code".into());
+        }
+        if name == "all" {
+            match behavior {
+                "require" | "enable" => {
+                    return Err(format!(
+                        "#extension all : {behavior} is invalid; all allows only warn or disable"
+                    ));
+                }
+                "disable" => self.active.disable_all(),
+                _ => {}
+            }
+        } else if let Some(supported) = self.supported.supported(name) {
+            match behavior {
+                "require" => {
+                    if !supported {
+                        return Err(format!("extension {name} is not supported"));
+                    }
+                    self.active.set(name, true);
+                }
+                "enable" | "warn" => {
+                    if supported {
+                        self.active.set(name, true);
+                    }
+                }
+                "disable" => self.active.set(name, false),
+                _ => {}
+            }
+        } else if behavior == "require" {
+            return Err(format!("extension {name} is not supported"));
+        }
+        self.timeline.record(line_no, self.active);
+        Ok(())
     }
 
     fn expand_line(&mut self, line: &str, budget: usize) -> Result<String, String> {

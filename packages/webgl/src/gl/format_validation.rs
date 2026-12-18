@@ -652,11 +652,9 @@ fn is_webgl1_color_renderable(
     }
     match internal_fmt {
         constants::RGBA16F | constants::RGB16F => {
-            allow_float_render || ext.ext_color_buffer_half_float || ext.oes_texture_half_float
+            allow_float_render || ext.ext_color_buffer_half_float
         }
-        constants::RGBA32F | constants::RGB32F => {
-            allow_float_render || ext.ext_color_buffer_float || ext.oes_texture_float
-        }
+        constants::RGBA32F | constants::RGB32F => allow_float_render || ext.ext_color_buffer_float,
         _ => false,
     }
 }
@@ -1986,32 +1984,48 @@ mod tests {
             constants::RGBA32F,
             false
         ));
-        let oes_half = EnabledExtensions {
+        let float_texture_only = EnabledExtensions {
             oes_texture_half_float: true,
-            ..no_ext()
-        };
-        assert!(is_color_renderable_texture_format(
-            GlApi::WebGl1,
-            &oes_half,
-            constants::RGBA16F,
-            false
-        ));
-        let float = EnabledExtensions {
             oes_texture_float: true,
             ..no_ext()
         };
-        assert!(is_color_renderable_texture_format(
-            GlApi::WebGl1,
-            &float,
+        for fmt in [
+            constants::RGBA16F,
+            constants::RGB16F,
             constants::RGBA32F,
-            false
-        ));
-        assert!(is_color_renderable_texture_format(
-            GlApi::WebGl1,
-            &float,
             constants::RGB32F,
-            false
-        ));
+        ] {
+            assert!(!is_color_renderable_texture_format(
+                GlApi::WebGl1,
+                &float_texture_only,
+                fmt,
+                false
+            ));
+        }
+        let half_render = EnabledExtensions {
+            ext_color_buffer_half_float: true,
+            ..no_ext()
+        };
+        for fmt in [constants::RGBA16F, constants::RGB16F] {
+            assert!(is_color_renderable_texture_format(
+                GlApi::WebGl1,
+                &half_render,
+                fmt,
+                false
+            ));
+        }
+        let float_render = EnabledExtensions {
+            ext_color_buffer_float: true,
+            ..no_ext()
+        };
+        for fmt in [constants::RGBA32F, constants::RGB32F] {
+            assert!(is_color_renderable_texture_format(
+                GlApi::WebGl1,
+                &float_render,
+                fmt,
+                false
+            ));
+        }
         for fmt in [
             constants::RGBA16F,
             constants::RGB16F,

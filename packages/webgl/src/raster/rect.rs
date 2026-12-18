@@ -398,6 +398,7 @@ void main() {
 "#;
 
     const SPRITE_FS: &str = r#"
+#extension GL_OES_standard_derivatives : enable
 precision highp float;
 varying vec2 v_uv;
 varying vec4 v_color;
@@ -415,6 +416,7 @@ void main() {
 "#;
 
     const SPRITE_FS_NO_COORD: &str = r#"
+#extension GL_OES_standard_derivatives : enable
 precision highp float;
 varying vec2 v_uv;
 varying vec4 v_color;

@@ -2238,6 +2238,29 @@ fn capability_bits_match_enable_disable_semantics() {
 }
 
 #[test]
+fn is_enabled_unknown_cap_sets_invalid_enum() {
+    let mut webgl1 = context(GlApi::WebGl1);
+    assert!(!webgl1.is_enabled(0x1234));
+    assert_eq!(webgl1.get_error(), constants::INVALID_ENUM);
+
+    webgl1.enable(constants::RASTERIZER_DISCARD);
+    assert_eq!(webgl1.get_error(), constants::INVALID_ENUM);
+    assert!(!webgl1.is_enabled(constants::RASTERIZER_DISCARD));
+    assert_eq!(webgl1.get_error(), constants::INVALID_ENUM);
+
+    let mut webgl2 = context(GlApi::WebGl2);
+    webgl2.enable(constants::RASTERIZER_DISCARD);
+    assert_eq!(webgl2.get_error(), constants::NO_ERROR);
+    assert!(webgl2.is_enabled(constants::RASTERIZER_DISCARD));
+    assert_eq!(webgl2.get_error(), constants::NO_ERROR);
+    webgl2.disable(constants::RASTERIZER_DISCARD);
+    assert!(!webgl2.is_enabled(constants::RASTERIZER_DISCARD));
+    assert_eq!(webgl2.get_error(), constants::NO_ERROR);
+    assert!(!webgl2.is_enabled(0x1234));
+    assert_eq!(webgl2.get_error(), constants::INVALID_ENUM);
+}
+
+#[test]
 fn blits_between_default_and_framebuffers() {
     let mut ctx = context(GlApi::WebGl2);
     ctx.clear_color(0.25, 0.5, 0.75, 1.0);

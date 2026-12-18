@@ -503,7 +503,8 @@ void main() {
   vColor = aColor;
   gl_Position = vec4(aPos, 0.0, 1.0);
 }"#;
-    const SPRITE_FS: &str = r#"precision highp float;
+    const SPRITE_FS: &str = r#"#extension GL_OES_standard_derivatives : enable
+precision highp float;
 varying vec2 vUv;
 varying vec4 vColor;
 uniform sampler2D uSprite;

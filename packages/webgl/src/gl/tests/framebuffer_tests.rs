@@ -2033,12 +2033,14 @@ fn compact_stride_sizes_the_draw_chunk_and_the_instanced_batch() {
 fn chunked_100k_triangle_frame_throughput() {
     use std::time::Instant;
     let mut ctx = chunked_draw_context(DEFAULT_MAX_MEMORY_BYTES);
+    ctx.enable_extension("OES_standard_derivatives");
     let prog = link(
         &mut ctx,
         "precision highp float;\nattribute vec3 a_pos;\nattribute vec3 a_nrm;\n\
              varying vec3 v_nrm;\nvarying vec3 v_pos;\n\
              void main(){v_nrm=a_nrm;v_pos=a_pos;gl_Position=vec4(a_pos,1.0);}",
-        "precision highp float;\nvarying vec3 v_nrm;\nvarying vec3 v_pos;\n\
+        "#extension GL_OES_standard_derivatives : require\nprecision highp float;\n\
+             varying vec3 v_nrm;\nvarying vec3 v_pos;\n\
              void main(){\n\
                vec3 d = dFdx(v_pos) + dFdy(v_pos);\n\
                vec3 n = normalize(v_nrm + d);\n\

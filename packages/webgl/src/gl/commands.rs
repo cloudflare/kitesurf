@@ -7,7 +7,7 @@
 use super::prelude::*;
 
 impl GlContext {
-    pub(super) fn cap_bit(cap: u32) -> Option<u16> {
+    pub(super) fn cap_bit_for(api: GlApi, cap: u32) -> Option<u16> {
         let bit = match cap {
             constants::DEPTH_TEST => CAP_DEPTH_TEST,
             constants::STENCIL_TEST => CAP_STENCIL_TEST,
@@ -18,14 +18,18 @@ impl GlContext {
             constants::DITHER => 1 << 6,
             constants::SAMPLE_ALPHA_TO_COVERAGE => 1 << 7,
             constants::SAMPLE_COVERAGE => 1 << 8,
-            constants::RASTERIZER_DISCARD => 1 << 9,
+            constants::RASTERIZER_DISCARD if api == GlApi::WebGl2 => 1 << 9,
             _ => return None,
         };
         Some(bit)
     }
 
+    pub(super) fn cap_bit(&self, cap: u32) -> Option<u16> {
+        Self::cap_bit_for(self.api, cap)
+    }
+
     pub fn enable(&mut self, cap: u32) {
-        let Some(bit) = Self::cap_bit(cap) else {
+        let Some(bit) = self.cap_bit(cap) else {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
@@ -36,7 +40,7 @@ impl GlContext {
     }
 
     pub fn disable(&mut self, cap: u32) {
-        let Some(bit) = Self::cap_bit(cap) else {
+        let Some(bit) = self.cap_bit(cap) else {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
@@ -46,8 +50,19 @@ impl GlContext {
         }
     }
 
-    pub fn is_enabled(&self, cap: u32) -> bool {
-        Self::cap_bit(cap).is_some_and(|bit| self.cap_bits & bit != 0)
+    pub fn is_enabled(&mut self, cap: u32) -> bool {
+        match self.cap_bit(cap) {
+            Some(bit) => self.cap_bits & bit != 0,
+            None => {
+                self.set_error(constants::INVALID_ENUM);
+                false
+            }
+        }
+    }
+
+    /// True when a known capability bit is set, without reporting an error.
+    fn cap_is_set(&self, cap: u32) -> bool {
+        Self::cap_bit_for(self.api, cap).is_some_and(|bit| self.cap_bits & bit != 0)
     }
 
     pub fn viewport(&mut self, x: i32, y: i32, width: i32, height: i32) {
@@ -126,7 +141,7 @@ impl GlContext {
 
     /// Planes a pending unscissored clear overwrites completely, so hydration can skip them.
     pub(super) fn clear_skip_hydrate_mask(&self, fbo_id: u32, mask: u32) -> u8 {
-        if fbo_id == 0 || self.is_enabled(constants::SCISSOR_TEST) {
+        if fbo_id == 0 || self.cap_is_set(constants::SCISSOR_TEST) {
             return 0;
         }
         let Some(fbo) = self.framebuffers.get(&fbo_id) else {
@@ -703,7 +718,7 @@ impl GlContext {
                 .get(&self.bound_draw_fbo)
                 .map_or([Some(0), None, None, None], |f| f.draw_buffers)
         };
-        let cull_mode = if !self.is_enabled(constants::CULL_FACE) {
+        let cull_mode = if !self.cap_is_set(constants::CULL_FACE) {
             CullMode::None
         } else {
             match self.cull_mode {
@@ -724,7 +739,7 @@ impl GlContext {
                 w: viewport[2],
                 h: viewport[3],
             },
-            scissor: if self.is_enabled(constants::SCISSOR_TEST) {
+            scissor: if self.cap_is_set(constants::SCISSOR_TEST) {
                 Some(self.scissor_rect())
             } else {
                 None
@@ -736,7 +751,7 @@ impl GlContext {
                 FrontFace::Ccw
             },
             depth: DepthState {
-                test_enabled: self.is_enabled(constants::DEPTH_TEST),
+                test_enabled: self.cap_is_set(constants::DEPTH_TEST),
                 write_mask: self.depth_mask,
                 func: crate::target::CompareFunc::from_gl(self.depth_func)
                     .unwrap_or(crate::target::CompareFunc::Less),
@@ -744,15 +759,15 @@ impl GlContext {
                 range_far: self.depth_range[1],
             },
             stencil: StencilState {
-                enabled: self.is_enabled(constants::STENCIL_TEST),
+                enabled: self.cap_is_set(constants::STENCIL_TEST),
                 ..self.stencil_state
             },
             blend: BlendState {
-                enabled: self.is_enabled(constants::BLEND),
+                enabled: self.cap_is_set(constants::BLEND),
                 ..self.blend_state
             },
             color_mask: self.color_mask,
-            polygon_offset_enabled: self.is_enabled(constants::POLYGON_OFFSET_FILL),
+            polygon_offset_enabled: self.cap_is_set(constants::POLYGON_OFFSET_FILL),
             polygon_offset_factor: self.polygon_offset_factor,
             polygon_offset_units: self.polygon_offset_units,
             line_width: self.line_width,

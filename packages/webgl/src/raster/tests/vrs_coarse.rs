@@ -202,6 +202,7 @@ pub(super) fn blend_zless_overlapping_translucent_quads_match_generic() {
 #[test]
 pub(super) fn vrs_2x2_activates_on_explicit_derivative_shaders() {
     const FS_DERIV: &str = r#"
+#extension GL_OES_standard_derivatives : enable
 precision highp float;
 uniform sampler2D u_tex;
 varying vec2 v_uv;

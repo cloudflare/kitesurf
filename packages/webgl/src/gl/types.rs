@@ -116,9 +116,8 @@ pub(super) const UNIFORM_BUFFER_OFFSET_ALIGNMENT: i32 = 256;
 /// `MAX_TEXTURE_LOD_BIAS` reported by `getParameter`.
 pub(super) const MAX_TEXTURE_LOD_BIAS: f32 = 2.0;
 
-/// `MAX_TEXTURE_MAX_ANISOTROPY_EXT` reported by `getParameter`: the sampler is isotropic,
-/// and the extension requires a capability of at least `1.0`.
-pub(super) const MAX_ANISOTROPY: f32 = 1.0;
+/// `MAX_TEXTURE_MAX_ANISOTROPY_EXT` reported by `getParameter`, above the `2.0` floor.
+pub(super) const MAX_ANISOTROPY: f32 = 16.0;
 
 /// `MAX_ELEMENTS_VERTICES`/`MAX_ELEMENTS_INDICES` reported by `getParameter`.
 pub(super) const MAX_ELEMENTS: i32 = 65_536;
@@ -167,6 +166,48 @@ pub struct EnabledExtensions {
     pub webgl_depth_texture: bool,
     pub ext_srgb: bool,
     pub ext_texture_filter_anisotropic: bool,
+    pub oes_standard_derivatives: bool,
+    pub ext_frag_depth: bool,
+    pub ext_shader_texture_lod: bool,
+    pub webgl_draw_buffers: bool,
+    pub ext_blend_minmax: bool,
+    pub oes_vertex_array_object: bool,
+    pub angle_instanced_arrays: bool,
+    pub oes_element_index_uint: bool,
+    pub ext_float_blend: bool,
+    pub khr_parallel_shader_compile: bool,
+    pub ext_depth_clamp: bool,
+    pub webgl_multi_draw: bool,
+}
+
+#[cfg(test)]
+impl EnabledExtensions {
+    /// Every implemented extension enabled, for standalone tests without a context.
+    pub fn all() -> Self {
+        Self {
+            ext_color_buffer_float: true,
+            ext_color_buffer_half_float: true,
+            oes_texture_float: true,
+            oes_texture_float_linear: true,
+            oes_texture_half_float: true,
+            oes_texture_half_float_linear: true,
+            webgl_depth_texture: true,
+            ext_srgb: true,
+            ext_texture_filter_anisotropic: true,
+            oes_standard_derivatives: true,
+            ext_frag_depth: true,
+            ext_shader_texture_lod: true,
+            webgl_draw_buffers: true,
+            ext_blend_minmax: true,
+            oes_vertex_array_object: true,
+            angle_instanced_arrays: true,
+            oes_element_index_uint: true,
+            ext_float_blend: true,
+            khr_parallel_shader_compile: true,
+            ext_depth_clamp: true,
+            webgl_multi_draw: true,
+        }
+    }
 }
 
 /// Canvas and memory configuration for a new context.
@@ -414,9 +455,9 @@ pub(super) struct ShaderObject {
 
 impl ShaderObject {
     /// Rebuilds the frontend IR from the packed source when a later link needs it again.
-    pub(super) fn reparse(&self, api: GlApi) -> Option<RawShader> {
+    pub(super) fn reparse(&self, api: GlApi, supported: ShaderExtensions) -> Option<RawShader> {
         let stage = GlContext::stage_of(self.stage)?;
-        glsl::compile_stage(&self.source.unpack(), stage, api).ok()
+        glsl::compile_stage_with_extensions(&self.source.unpack(), stage, api, supported).ok()
     }
 }
 
@@ -753,6 +794,7 @@ pub(super) fn take_stage_raws(
     shaders: &mut IdMap<ShaderObject>,
     attached: &[u32],
     api: GlApi,
+    supported: ShaderExtensions,
     memory_bytes: usize,
     max_memory_bytes: usize,
 ) -> (Option<Box<RawShader>>, Option<Box<RawShader>>, bool) {
@@ -769,7 +811,7 @@ pub(super) fn take_stage_raws(
         // A second link re-parses the packed source instead of retaining the IR twice.
         let raw = match shader.raw.take() {
             Some(raw) => Some(raw),
-            None => match shader.reparse(api) {
+            None => match shader.reparse(api, supported) {
                 Some(raw) => {
                     // The recompiled IR is transient, so refuse it before it passes the cap.
                     if memory_bytes.saturating_add(raw_shader_bytes(&raw)) > max_memory_bytes {

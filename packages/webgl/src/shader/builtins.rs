@@ -1151,7 +1151,7 @@ impl Builder {
                 let uv = self.projective_uv(&args[0])?;
                 self.sample_2d(sampler, &uv)
             }
-            "texture2DProjLod" | "textureProjLod" => {
+            "texture2DProjLod" | "texture2DProjLodEXT" | "textureProjLod" => {
                 expect_args!(name, args, 2);
                 let uv = self.projective_uv(&args[0])?;
                 self.sample_2d_lod(sampler, &uv, &args[1])

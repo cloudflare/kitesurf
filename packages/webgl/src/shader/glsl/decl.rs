@@ -748,7 +748,7 @@ impl Compiler {
     // -- Builtins ---------------------------------------------------------------------------
 
     pub(super) fn predeclare(&mut self) -> Result<(), String> {
-        let mut uses = self.scan_builtin_uses();
+        let mut uses = self.scan_builtin_uses()?;
         self.predeclare_builtin_constants(&uses)?;
         match self.stage {
             ShaderStage::Vertex => {
@@ -891,7 +891,11 @@ impl Compiler {
             ),
             (
                 "gl_MaxDrawBuffers",
-                MAX_MRT_OUTPUTS as f32,
+                if self.version == Version::Essl100 && !self.supported.ext_draw_buffers {
+                    1.0
+                } else {
+                    MAX_MRT_OUTPUTS as f32
+                },
                 uses.max_draw_buffers,
             ),
             (
@@ -939,14 +943,14 @@ impl Compiler {
     }
 
     /// Collects builtin identifiers, `gl_FragData` indices and the token end in one pass.
-    fn scan_builtin_uses(&self) -> BuiltinUses {
+    fn scan_builtin_uses(&self) -> Result<BuiltinUses, String> {
         let mut uses = BuiltinUses::default();
         let mut i = 0;
         loop {
             match self.toks.tok(i) {
                 Tok::Eof => {
                     uses.token_end = i;
-                    return uses;
+                    return Ok(uses);
                 }
                 Tok::Ident(s) => match s.as_bytes() {
                     b"gl_PointSize" => uses.point_size = true,
@@ -955,8 +959,23 @@ impl Compiler {
                     b"gl_FragCoord" => uses.frag_coord = true,
                     b"gl_FrontFacing" => uses.front_facing = true,
                     b"gl_PointCoord" => uses.point_coord = true,
-                    b"gl_FragDepth" => uses.frag_depth = true,
-                    b"gl_FragDepthEXT" => uses.frag_depth_ext = true,
+                    b"gl_FragDepth" => {
+                        if self.version == Version::Essl100 {
+                            return Err("gl_FragDepth needs GLSL ES 3.00 (#version 300 es)".into());
+                        }
+                        uses.frag_depth = true;
+                    }
+                    b"gl_FragDepthEXT" => {
+                        if self.version == Version::Essl100
+                            && !self.active_extensions(self.toks.line_at(i)).ext_frag_depth
+                        {
+                            return Err(
+                                "gl_FragDepthEXT needs #extension GL_EXT_frag_depth : enable"
+                                    .into(),
+                            );
+                        }
+                        uses.frag_depth_ext = true;
+                    }
                     b"gl_MaxVertexAttribs" => uses.max_vertex_attribs = true,
                     b"gl_MaxTextureImageUnits" => uses.max_texture_image_units = true,
                     b"gl_MaxCombinedTextureImageUnits" => {
@@ -967,11 +986,22 @@ impl Compiler {
                     b"gl_MaxFragmentUniformVectors" => uses.max_fragment_uniform_vectors = true,
                     b"gl_MaxVaryingVectors" => uses.max_varying_vectors = true,
                     b"gl_DepthRange" => uses.depth_range = true,
-                    b"gl_FragData" => {
-                        if let (Tok::LBracket, Tok::Int(n)) =
-                            (self.toks.tok(i + 1), self.toks.tok(i + 2))
-                        {
-                            uses.frag_data.push(*n as usize);
+                    b"gl_FragData"
+                        if self.version == Version::Essl100
+                            && *self.toks.tok(i + 1) == Tok::LBracket =>
+                    {
+                        match (self.toks.tok(i + 2), self.toks.tok(i + 3)) {
+                            (Tok::Int(n), Tok::RBracket)
+                                if (0..MAX_MRT_OUTPUTS as i64).contains(n) =>
+                            {
+                                uses.frag_data.push(*n as usize);
+                            }
+                            (Tok::Int(_), Tok::RBracket) => {}
+                            _ => {
+                                for index in 0..MAX_MRT_OUTPUTS {
+                                    uses.frag_data.push(index);
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -1027,6 +1057,11 @@ impl Compiler {
                     [(name, 0)] => Some(name.as_str()),
                     _ => None,
                 };
+                let broadcast = single_zero == Some("gl_FragColor")
+                    && self.frag_data.is_empty()
+                    && self.version == Version::Essl100
+                    && self.extensions.final_state().ext_draw_buffers;
+                self.broadcast_frag_color = broadcast;
                 if let Some(name) = single_zero.filter(|_| self.frag_data.is_empty()) {
                     let value = self
                         .b
@@ -1034,6 +1069,11 @@ impl Compiler {
                         .ok_or_else(|| format!("missing output '{name}'"))?
                         .value();
                     let value = self.color_output_vec4(&value)?;
+                    if broadcast {
+                        for slot in 1..MAX_MRT_OUTPUTS {
+                            self.b.store_output((slot * 4) as u16, &value);
+                        }
+                    }
                     self.b.return_vec4(&value)?;
                 } else {
                     for i in 0..self.color_out.len() {

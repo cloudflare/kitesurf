@@ -6,6 +6,7 @@
 
 pub mod builtins;
 pub mod codegen;
+pub mod extensions;
 pub mod glsl;
 pub mod ir;
 pub mod lex;
@@ -33,14 +34,17 @@ pub struct CompiledProgram {
 }
 
 /// Compiles GLSL vertex + fragment source, links them, and runs optimization + verification.
+/// Standalone callers have no context, so every shader extension is supported.
 pub fn compile_and_link(
     vs_src: &str,
     fs_src: &str,
     api: GlApi,
     bound_attribs: &[(String, u32)],
 ) -> Result<CompiledProgram, String> {
-    let vs_raw = glsl::compile_stage(vs_src, ShaderStage::Vertex, api)?;
-    let fs_raw = glsl::compile_stage(fs_src, ShaderStage::Fragment, api)?;
+    let extensions = extensions::ShaderExtensions::all();
+    let vs_raw = glsl::compile_stage_with_extensions(vs_src, ShaderStage::Vertex, api, extensions)?;
+    let fs_raw =
+        glsl::compile_stage_with_extensions(fs_src, ShaderStage::Fragment, api, extensions)?;
     let linked = link::link_raw(vs_raw, fs_raw, bound_attribs)?;
     let vs = opt::optimize_and_verify(linked.vs)?;
     let fs = opt::optimize_and_verify(linked.fs)?;

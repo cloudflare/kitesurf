@@ -58,7 +58,7 @@ fn discard_and_frag_depth_are_not_native() {
     assert_eq!(recognize(&discard, false), None);
     let depth = program(
         VS_VARY,
-        "precision highp float;\nvarying vec4 v_color;\nvoid main() { gl_FragColor = v_color; gl_FragDepth = 0.5; }",
+        "#extension GL_EXT_frag_depth : enable\nprecision highp float;\nvarying vec4 v_color;\nvoid main() { gl_FragColor = v_color; gl_FragDepthEXT = 0.5; }",
     );
     assert_eq!(recognize(&depth, true), None);
 }
@@ -2058,7 +2058,8 @@ void main() {
   gl_Position = vec4(aPos, 0.0, 1.0);
 }"#;
 
-const SPRITE_FS: &str = r#"precision highp float;
+const SPRITE_FS: &str = r#"#extension GL_OES_standard_derivatives : enable
+precision highp float;
 varying vec2 vUv;
 varying vec4 vColor;
 uniform sampler2D uSprite;
@@ -2210,6 +2211,7 @@ varying vec2 v_uv;
 void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }
 "#;
     const FS: &str = r#"
+#extension GL_OES_standard_derivatives : enable
 precision highp float;
 uniform sampler2D u_tex;
 varying vec2 v_uv;

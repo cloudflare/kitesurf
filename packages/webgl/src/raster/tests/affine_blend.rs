@@ -8,7 +8,8 @@ use super::*;
 /// derivative so a VRS draw selects the coarse super-quad packing.
 pub(super) fn affine_varying_program(n: usize, derivatives: bool) -> CompiledProgram {
     let mut vs = String::from("precision highp float;\nattribute vec2 a_pos;\n");
-    let mut fs = String::from("precision highp float;\n");
+    let mut fs =
+        String::from("#extension GL_OES_standard_derivatives : enable\nprecision highp float;\n");
     for i in 0..n {
         vs.push_str(&format!("varying float v{i};\n"));
         fs.push_str(&format!("varying float v{i};\n"));

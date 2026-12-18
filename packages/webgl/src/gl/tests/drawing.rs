@@ -1685,6 +1685,7 @@ fn rgba16f_fbo_round_trip_evicts_to_half_storage_and_resamples() {
 fn mrt_writes_and_reads_both_attachments_independently() {
     let mut ctx = context(GlApi::WebGl1);
     ctx.enable_extension("OES_texture_float");
+    ctx.enable_extension("WEBGL_draw_buffers");
     let color0 = ctx.create_texture();
     ctx.bind_texture(constants::TEXTURE_2D, color0);
     ctx.tex_image_2d(
@@ -1735,7 +1736,7 @@ fn mrt_writes_and_reads_both_attachments_independently() {
         &mut ctx,
         "precision highp float;\nattribute vec2 a_pos;\n\
              void main(){gl_Position=vec4(a_pos,0.0,1.0);}",
-        "precision mediump float;\nvoid main(){\n\
+        "#extension GL_EXT_draw_buffers : require\nprecision mediump float;\nvoid main(){\n\
              gl_FragData[0]=vec4(1.0,0.0,0.0,1.0);\n\
              gl_FragData[1]=vec4(0.0,1.0,0.5,1.0);\n}",
     );
@@ -1763,6 +1764,119 @@ fn mrt_writes_and_reads_both_attachments_independently() {
         .expect("color1")
         .copy_level_rgba32f(0, 0, &mut floats));
     assert_eq!(&floats[center..center + 4], &[0.0, 1.0, 128.0 / 255.0, 1.0]);
+}
+
+#[test]
+fn gl_frag_color_broadcasts_to_active_draw_buffers() {
+    let mut ctx = context(GlApi::WebGl1);
+    ctx.enable_extension("WEBGL_draw_buffers");
+    let mut textures = Vec::new();
+    for _ in 0..2 {
+        let texture = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, texture);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            constants::RGBA,
+            8,
+            8,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            None,
+        );
+        textures.push(texture);
+    }
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    for (index, texture) in textures.iter().enumerate() {
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0 + index as u32,
+            constants::TEXTURE_2D,
+            *texture,
+            0,
+        );
+    }
+    ctx.draw_buffers(&[constants::COLOR_ATTACHMENT0, constants::COLOR_ATTACHMENT1]);
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    let vs = "precision highp float;\nattribute vec2 a_pos;\n\
+         void main(){gl_Position=vec4(a_pos,0.0,1.0);}";
+    let broadcast_fs = "#extension GL_EXT_draw_buffers : require\nprecision mediump float;\n\
+         void main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);}";
+    let prog = link(&mut ctx, vs, broadcast_fs);
+    ctx.use_program(prog);
+    covering_triangle(&mut ctx);
+    ctx.viewport(0, 0, 8, 8);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+    ctx.sync_framebuffer(fbo);
+    let center = (4 * 8 + 4) * 4;
+    for texture in &textures {
+        let mut bytes = vec![0u8; 8 * 8 * 4];
+        assert!(ctx
+            .textures
+            .get(texture)
+            .expect("attachment texture")
+            .copy_level_rgba8(0, 0, &mut bytes));
+        assert_eq!(
+            &bytes[center..center + 4],
+            &[255, 0, 0, 255],
+            "gl_FragColor broadcasts to every active draw buffer"
+        );
+    }
+
+    // An early return still broadcasts the value written before it.
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    let returning_fs = "#extension GL_EXT_draw_buffers : require\nprecision mediump float;\n\
+         uniform float u_zero;\n\
+         void main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);\
+         if(u_zero<1.0){return;}\
+         gl_FragColor=vec4(0.0,0.0,1.0,1.0);}";
+    let returning = link(&mut ctx, vs, returning_fs);
+    ctx.use_program(returning);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+    ctx.sync_framebuffer(fbo);
+    for texture in &textures {
+        let mut bytes = vec![0u8; 8 * 8 * 4];
+        assert!(ctx
+            .textures
+            .get(texture)
+            .expect("attachment texture")
+            .copy_level_rgba8(0, 0, &mut bytes));
+        assert_eq!(&bytes[center..center + 4], &[255, 0, 0, 255]);
+    }
+
+    // Negative control: without the shader directive, gl_FragColor does not broadcast
+    // and a draw with a missing fragment output reports INVALID_OPERATION.
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    let plain_fs = "precision mediump float;\n\
+         void main(){gl_FragColor=vec4(0.0,0.0,1.0,1.0);}";
+    let plain = link(&mut ctx, vs, plain_fs);
+    ctx.use_program(plain);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+    ctx.sync_framebuffer(fbo);
+    for texture in &textures {
+        let mut bytes = vec![0u8; 8 * 8 * 4];
+        assert!(ctx
+            .textures
+            .get(texture)
+            .expect("attachment texture")
+            .copy_level_rgba8(0, 0, &mut bytes));
+        assert_eq!(&bytes[center..center + 4], &[0, 0, 0, 255]);
+    }
 }
 
 /// The default framebuffer advertises one color buffer, so extra MRT outputs are dropped

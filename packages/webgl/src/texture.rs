@@ -372,7 +372,7 @@ pub struct SamplerState {
     pub lod_bias: f32,
     pub compare_mode: u32,
     pub compare_func: u32,
-    /// `EXT_texture_filter_anisotropic` level, always `1.0` because the sampler is isotropic.
+    /// `EXT_texture_filter_anisotropic` level, clamped to the advertised capability.
     pub max_anisotropy: f32,
 }
 

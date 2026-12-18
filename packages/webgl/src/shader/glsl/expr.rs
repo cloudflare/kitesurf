@@ -93,6 +93,19 @@ fn is_derivative(name: &str) -> bool {
     matches!(name, "dFdx" | "dFdy" | "fwidth")
 }
 
+/// `EXT_shader_texture_lod` entry points, which ESSL 3.00 replaces with `texture*`.
+fn is_texture_lod_ext(name: &str) -> bool {
+    matches!(
+        name,
+        "texture2DLodEXT"
+            | "textureCubeLodEXT"
+            | "texture2DProjLodEXT"
+            | "texture2DGradEXT"
+            | "texture2DProjGradEXT"
+            | "textureCubeGradEXT"
+    )
+}
+
 /// Builtins whose result is a `uint`, so a following `>>` is logical.
 fn is_uint_builtin(name: &str) -> bool {
     matches!(
@@ -115,6 +128,7 @@ fn is_texture_function(name: &str) -> bool {
             | "texture2DLodEXT"
             | "texture2DProj"
             | "texture2DProjLod"
+            | "texture2DProjLodEXT"
             | "textureProj"
             | "textureProjLod"
             | "textureCube"
@@ -330,6 +344,10 @@ impl Compiler {
         if self.stage != ShaderStage::Fragment {
             return Err("gl_FragData is only available in fragment shaders".into());
         }
+        if self.version == Version::Essl300 {
+            return Err("gl_FragData is not available in GLSL ES 3.00".into());
+        }
+        let line = self.toks.line();
         self.advance();
         self.toks.expect(&Tok::LBracket)?;
         let index = self.expr()?;
@@ -338,6 +356,16 @@ impl Compiler {
             .b
             .const_int(&index)
             .ok_or("gl_FragData needs a constant index")?;
+        if !(0..MAX_MRT_OUTPUTS as i64).contains(&i) {
+            return Err(format!(
+                "gl_FragData[{i}] is out of range; gl_FragData has {MAX_MRT_OUTPUTS} outputs"
+            ));
+        }
+        if i >= 1 && !self.active_extensions(line).ext_draw_buffers {
+            return Err(
+                "gl_FragData[i] with i >= 1 needs #extension GL_EXT_draw_buffers : enable".into(),
+            );
+        }
         let value = self
             .frag_data
             .iter()
@@ -839,6 +867,7 @@ impl Compiler {
     fn primary(&mut self) -> Result<Val, String> {
         if let Tok::Ident(name) = self.toks.peek() {
             if *self.toks.peek_at(1) == Tok::LParen {
+                let line = self.toks.line();
                 if name.len() <= MAX_STACK_IDENT {
                     let mut buf = [0u8; MAX_STACK_IDENT];
                     let len = name.len();
@@ -846,12 +875,12 @@ impl Compiler {
                     self.advance();
                     self.toks.expect(&Tok::LParen)?;
                     if let Ok(word) = std::str::from_utf8(&buf[..len]) {
-                        return self.call(word);
+                        return self.call(word, line);
                     }
                 }
                 let name = self.toks.expect_ident()?;
                 self.toks.expect(&Tok::LParen)?;
-                return self.call(&name);
+                return self.call(&name, line);
             }
             if *self.toks.peek_at(1) == Tok::LBracket && self.try_type_named(name)?.is_some() {
                 let name = self.toks.expect_ident()?;
@@ -972,7 +1001,7 @@ impl Compiler {
     }
 
     /// After `name(`: a constructor, user function or builtin call.
-    fn call(&mut self, name: &str) -> Result<Val, String> {
+    fn call(&mut self, name: &str, line: u32) -> Result<Val, String> {
         if let Some(ty) = self.try_type_named(name)? {
             let args = self.value_args()?;
             let v = match self.b.construct(&ty, &args) {
@@ -992,14 +1021,37 @@ impl Compiler {
             self.recycle_args(args);
             return result;
         }
+        let active = self.active_extensions(line);
         let special = if self.function_overloads(name).is_some() {
             Some(0usize)
         } else if is_texture_function(name) {
+            if self.version != Version::Essl300 && is_es3_texture(name) {
+                return Err(err_builtin_needs_es3(name));
+            }
+            if is_texture_lod_ext(name) {
+                if self.version == Version::Essl300 {
+                    return Err(format!(
+                        "'{name}' is not available in GLSL ES 3.00; use textureLod or textureGrad"
+                    ));
+                }
+                if !active.ext_shader_texture_lod {
+                    return Err(format!(
+                        "{name} needs #extension GL_EXT_shader_texture_lod : enable"
+                    ));
+                }
+            }
             Some(1)
-        } else if is_derivative(name) && self.stage != ShaderStage::Fragment {
-            return Err(err_derivative_stage(name));
-        } else if self.version != Version::Essl300 && (is_es3_builtin(name) || is_es3_texture(name))
-        {
+        } else if is_derivative(name) {
+            if self.stage != ShaderStage::Fragment {
+                return Err(err_derivative_stage(name));
+            }
+            if self.version != Version::Essl300 && !active.oes_standard_derivatives {
+                return Err(format!(
+                    "{name} needs #extension GL_OES_standard_derivatives : enable"
+                ));
+            }
+            None
+        } else if self.version != Version::Essl300 && is_es3_builtin(name) {
             return Err(err_builtin_needs_es3(name));
         } else {
             match name {

@@ -295,7 +295,7 @@ impl GlContext {
             bound_samplers: [0; MAX_SAMPLERS],
             active_texture: constants::TEXTURE0,
             current_program: None,
-            cap_bits: Self::cap_bit(constants::DITHER).unwrap_or(0),
+            cap_bits: Self::cap_bit_for(api, constants::DITHER).unwrap_or(0),
             viewport: [0, 0, width as i32, height as i32],
             scissor_box: [0, 0, width as i32, height as i32],
             color_mask: [true; 4],
@@ -739,6 +739,10 @@ impl GlContext {
                 ParameterValue::Int(MAX_SAMPLERS as i32)
             }
             constants::MAX_DRAW_BUFFERS | constants::MAX_COLOR_ATTACHMENTS => {
+                if self.api == GlApi::WebGl1 && !self.enabled_extensions.webgl_draw_buffers {
+                    self.set_error(constants::INVALID_ENUM);
+                    return ParameterValue::Unsupported;
+                }
                 ParameterValue::Int(MAX_MRT_OUTPUTS as i32)
             }
             constants::MAX_UNIFORM_BUFFER_BINDINGS => ParameterValue::Int(MAX_UBO_BINDINGS as i32),
@@ -759,7 +763,13 @@ impl GlContext {
                 ParameterValue::Int(MAX_ELEMENTS)
             }
             constants::MAX_TEXTURE_LOD_BIAS => ParameterValue::Float(MAX_TEXTURE_LOD_BIAS),
-            constants::MAX_TEXTURE_MAX_ANISOTROPY_EXT => ParameterValue::Float(MAX_ANISOTROPY),
+            constants::MAX_TEXTURE_MAX_ANISOTROPY_EXT => {
+                if !self.enabled_extensions.ext_texture_filter_anisotropic {
+                    self.set_error(constants::INVALID_ENUM);
+                    return ParameterValue::Unsupported;
+                }
+                ParameterValue::Float(MAX_ANISOTROPY)
+            }
             constants::UNIFORM_BUFFER_OFFSET_ALIGNMENT => {
                 ParameterValue::Int(UNIFORM_BUFFER_OFFSET_ALIGNMENT)
             }
@@ -1010,7 +1020,13 @@ impl GlContext {
             constants::TEXTURE_IMMUTABLE_LEVELS => {
                 ParameterValue::Int(immutable_levels.unwrap_or(0) as i32)
             }
-            constants::TEXTURE_MAX_ANISOTROPY_EXT => ParameterValue::Float(state.max_anisotropy),
+            constants::TEXTURE_MAX_ANISOTROPY_EXT => {
+                if !self.enabled_extensions.ext_texture_filter_anisotropic {
+                    self.set_error(constants::INVALID_ENUM);
+                    return ParameterValue::Unsupported;
+                }
+                ParameterValue::Float(state.max_anisotropy)
+            }
             _ => {
                 self.set_error(constants::INVALID_ENUM);
                 ParameterValue::Unsupported
@@ -1158,6 +1174,10 @@ impl GlContext {
                 }
             },
             constants::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING => {
+                if self.api == GlApi::WebGl1 && !self.enabled_extensions.ext_srgb {
+                    self.set_error(constants::INVALID_ENUM);
+                    return ParameterValue::Unsupported;
+                }
                 let srgb = match slot {
                     Attachment::Texture {
                         id, level, face, ..
@@ -1175,6 +1195,13 @@ impl GlContext {
                 } as i32)
             }
             constants::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE => {
+                if self.api == GlApi::WebGl1
+                    && !self.enabled_extensions.ext_color_buffer_half_float
+                    && !self.enabled_extensions.ext_color_buffer_float
+                {
+                    self.set_error(constants::INVALID_ENUM);
+                    return ParameterValue::Unsupported;
+                }
                 let is_float = match slot {
                     Attachment::Texture {
                         id, level, face, ..
@@ -1249,6 +1276,32 @@ impl GlContext {
             exts.ext_srgb = true;
         } else if name.eq_ignore_ascii_case("EXT_texture_filter_anisotropic") {
             exts.ext_texture_filter_anisotropic = true;
+        } else if name.eq_ignore_ascii_case("WEBGL_color_buffer_float") {
+            exts.ext_color_buffer_float = true;
+        } else if name.eq_ignore_ascii_case("OES_standard_derivatives") {
+            exts.oes_standard_derivatives = true;
+        } else if name.eq_ignore_ascii_case("EXT_frag_depth") {
+            exts.ext_frag_depth = true;
+        } else if name.eq_ignore_ascii_case("EXT_shader_texture_lod") {
+            exts.ext_shader_texture_lod = true;
+        } else if name.eq_ignore_ascii_case("WEBGL_draw_buffers") {
+            exts.webgl_draw_buffers = true;
+        } else if name.eq_ignore_ascii_case("EXT_blend_minmax") {
+            exts.ext_blend_minmax = true;
+        } else if name.eq_ignore_ascii_case("OES_vertex_array_object") {
+            exts.oes_vertex_array_object = true;
+        } else if name.eq_ignore_ascii_case("ANGLE_instanced_arrays") {
+            exts.angle_instanced_arrays = true;
+        } else if name.eq_ignore_ascii_case("OES_element_index_uint") {
+            exts.oes_element_index_uint = true;
+        } else if name.eq_ignore_ascii_case("EXT_float_blend") {
+            exts.ext_float_blend = true;
+        } else if name.eq_ignore_ascii_case("KHR_parallel_shader_compile") {
+            exts.khr_parallel_shader_compile = true;
+        } else if name.eq_ignore_ascii_case("EXT_depth_clamp") {
+            exts.ext_depth_clamp = true;
+        } else if name.eq_ignore_ascii_case("WEBGL_multi_draw") {
+            exts.webgl_multi_draw = true;
         }
     }
 

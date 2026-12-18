@@ -23,8 +23,9 @@ use crate::shader::ir::{
 };
 use std::borrow::Cow;
 
+use crate::shader::extensions::{ExtensionTimeline, ShaderExtensions};
 use crate::shader::lex::{describe, lex_into_stripping_directives, Cursor, Tok, Tokens};
-use crate::shader::preprocess::{declared_version, preprocess};
+use crate::shader::preprocess::{declared_version, preprocess_with_extensions};
 use decl::sampler_name;
 pub(crate) use expr::Arg;
 use ident::validate_user_ident;
@@ -67,6 +68,16 @@ fn declared_version_slow(src: &str) -> Result<Option<u32>, String> {
 
 /// Compiles one shader stage to unoptimized bytecode with reflection.
 pub fn compile_stage(src: &str, stage: ShaderStage, api: GlApi) -> Result<RawShader, String> {
+    compile_stage_with_extensions(src, stage, api, ShaderExtensions::default())
+}
+
+/// Compiles one shader stage with the context's supported shader extensions.
+pub fn compile_stage_with_extensions(
+    src: &str,
+    stage: ShaderStage,
+    api: GlApi,
+    supported: ShaderExtensions,
+) -> Result<RawShader, String> {
     let version = match (api, declared_version_fast(src)?) {
         (GlApi::WebGl1, Some(300)) => {
             return Err(
@@ -82,9 +93,9 @@ pub fn compile_stage(src: &str, stage: ShaderStage, api: GlApi) -> Result<RawSha
     } else {
         100
     };
-    let (text, strip_directives) = prepare_source(src, number)?;
+    let (text, strip_directives, extensions) = prepare_source(src, number, supported)?;
     let toks = lex_sized(&text, strip_directives)?;
-    let mut c = Compiler::new(Cursor::new(toks), version, stage);
+    let mut c = Compiler::new(Cursor::new(toks), version, stage, supported, extensions);
     match c.program() {
         Ok(()) => {
             let reflection = c.reflection();
@@ -160,7 +171,8 @@ fn fast_source(src: &str) -> Option<bool> {
             let name = &directive[..name_len];
             let ignorable = match name {
                 "version" => !seen_code,
-                "extension" | "pragma" | "line" | "" => true,
+                "extension" => false,
+                "pragma" | "line" | "" => true,
                 _ => false,
             };
             if !ignorable {
@@ -185,21 +197,36 @@ fn fast_source(src: &str) -> Option<bool> {
     Some(saw_directive)
 }
 
-/// Returns the text the lexer reads and whether it must skip ignored directive lines: `src`
-/// itself when preprocessing would only copy it, or the preprocessed text otherwise.
-fn prepare_source(src: &str, number: u32) -> Result<(Cow<'_, str>, bool), String> {
+/// Returns the text the lexer reads, whether it must skip ignored directive lines, and the
+/// `#extension` timeline: `src` itself when preprocessing would only copy it, otherwise the
+/// preprocessed text.
+fn prepare_source(
+    src: &str,
+    number: u32,
+    supported: ShaderExtensions,
+) -> Result<(Cow<'_, str>, bool, ExtensionTimeline), String> {
     if !src.is_ascii() {
-        return Ok((Cow::Owned(preprocess_slow(src, number)?), false));
+        let (text, extensions) = preprocess_slow(src, number, supported)?;
+        return Ok((Cow::Owned(text), false, extensions));
     }
     if src.as_bytes().contains(&b'\\') {
-        return Ok((Cow::Owned(preprocess_slow(src, number)?), false));
+        let (text, extensions) = preprocess_slow(src, number, supported)?;
+        return Ok((Cow::Owned(text), false, extensions));
     }
     if number >= 300 && has_unsigned_literal(src) {
-        return Ok((Cow::Owned(preprocess_slow(src, number)?), false));
+        let (text, extensions) = preprocess_slow(src, number, supported)?;
+        return Ok((Cow::Owned(text), false, extensions));
     }
     match fast_source(src) {
-        Some(strip_directives) => Ok((Cow::Borrowed(src), strip_directives)),
-        None => Ok((Cow::Owned(preprocess_slow(src, number)?), false)),
+        Some(strip_directives) => Ok((
+            Cow::Borrowed(src),
+            strip_directives,
+            ExtensionTimeline::default(),
+        )),
+        None => {
+            let (text, extensions) = preprocess_slow(src, number, supported)?;
+            Ok((Cow::Owned(text), false, extensions))
+        }
     }
 }
 
@@ -207,8 +234,12 @@ fn prepare_source(src: &str, number: u32) -> Result<(Cow<'_, str>, bool), String
 /// keep wasm-opt's single-caller inliner from folding it back in.
 #[cold]
 #[inline(never)]
-fn preprocess_slow(src: &str, number: u32) -> Result<String, String> {
-    preprocess(src, number)
+fn preprocess_slow(
+    src: &str,
+    number: u32,
+    supported: ShaderExtensions,
+) -> Result<(String, ExtensionTimeline), String> {
+    preprocess_with_extensions(src, number, supported)
 }
 
 /// Inlined calls nest at most this deep; GLSL ES has no recursion.
@@ -368,6 +399,12 @@ pub(crate) struct Compiler {
     pub b: Builder,
     pub version: Version,
     pub stage: ShaderStage,
+    /// Extensions the context supports for this compile.
+    pub supported: ShaderExtensions,
+    /// Active extension state over the source, from `#extension` directives.
+    pub extensions: ExtensionTimeline,
+    /// True when `gl_FragColor` broadcasts to every active draw buffer.
+    pub broadcast_frag_color: bool,
     pub functions: Vec<(String, Vec<Function>)>,
     pub frames: Vec<Frame>,
     pub loops: Vec<LoopFrame>,
@@ -411,12 +448,21 @@ pub(crate) struct Compiler {
 }
 
 impl Compiler {
-    pub(crate) fn new(toks: Cursor, version: Version, stage: ShaderStage) -> Self {
+    pub(crate) fn new(
+        toks: Cursor,
+        version: Version,
+        stage: ShaderStage,
+        supported: ShaderExtensions,
+        extensions: ExtensionTimeline,
+    ) -> Self {
         Self {
             toks,
             b: Builder::new(),
             version,
             stage,
+            supported,
+            extensions,
+            broadcast_frag_color: false,
             functions: Vec::new(),
             frames: Vec::new(),
             loops: Vec::new(),
@@ -660,6 +706,9 @@ impl Compiler {
     }
 
     fn color_output_count(&self) -> u8 {
+        if self.broadcast_frag_color {
+            return MAX_MRT_OUTPUTS as u8;
+        }
         let from_outs = self
             .color_out
             .iter()
@@ -673,6 +722,11 @@ impl Compiler {
             .max()
             .unwrap_or(0);
         from_outs.max(from_data).max(1)
+    }
+
+    /// Active ESSL 1.00 extensions at a source line.
+    pub(super) fn active_extensions(&self, line: u32) -> ShaderExtensions {
+        self.extensions.active_at(line)
     }
 
     pub(crate) fn find_function(&self, name: &str, params: usize) -> Option<&Function> {

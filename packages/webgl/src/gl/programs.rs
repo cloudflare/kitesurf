@@ -7,6 +7,17 @@
 use super::prelude::*;
 
 impl GlContext {
+    /// Shader-level extensions derived from the context's enabled extensions.
+    pub(super) fn shader_extensions(&self) -> ShaderExtensions {
+        let ext = &self.enabled_extensions;
+        ShaderExtensions {
+            oes_standard_derivatives: ext.oes_standard_derivatives,
+            ext_frag_depth: ext.ext_frag_depth,
+            ext_shader_texture_lod: ext.ext_shader_texture_lod,
+            ext_draw_buffers: ext.webgl_draw_buffers,
+        }
+    }
+
     pub(super) fn stage_of(gl_stage: u32) -> Option<ShaderStage> {
         match gl_stage {
             constants::VERTEX_SHADER => Some(ShaderStage::Vertex),
@@ -108,8 +119,10 @@ impl GlContext {
         let source_bytes = shader.source.heap_bytes();
         let source = shader.source.unpack();
         let api = self.api;
+        let supported = self.shader_extensions();
         let stage = Self::stage_of(shader.stage);
-        let compiled = stage.map(|stage| glsl::compile_stage(&source, stage, api));
+        let compiled =
+            stage.map(|stage| glsl::compile_stage_with_extensions(&source, stage, api, supported));
 
         let mut log = String::new();
         let mut raw = None;
@@ -346,12 +359,14 @@ impl GlContext {
         let attached = program.attached.clone();
         let bound = program.bound_attribs.clone();
         let api = self.api;
+        let supported = self.shader_extensions();
         // Linking consumes the raw IR, so a linked program never keeps a second copy of it.
         let shader_bytes_before = self.attached_shader_bytes(&attached);
         let (vs, fs, over_budget) = take_stage_raws(
             &mut self.shaders,
             &attached,
             api,
+            supported,
             self.memory_bytes,
             self.max_memory_bytes,
         );

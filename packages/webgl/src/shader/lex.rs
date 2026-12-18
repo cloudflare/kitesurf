@@ -659,7 +659,12 @@ impl Cursor {
 
     /// The source line of the current token.
     pub fn line(&self) -> u32 {
-        let i = self.pos.min(self.lines.len().saturating_sub(1));
+        self.line_at(self.pos)
+    }
+
+    /// Source line of the token at `index`.
+    pub fn line_at(&self, index: usize) -> u32 {
+        let i = index.min(self.lines.len().saturating_sub(1));
         self.lines.get(i).copied().unwrap_or(1)
     }
 

@@ -15,7 +15,7 @@ use crate::shader::opt::optimize_and_verify;
 use crate::shader::vm::{FragmentBuiltins, ShaderVm};
 
 fn compile(src: &str, stage: ShaderStage, api: GlApi) -> Result<RawShader, String> {
-    compile_stage(src, stage, api)
+    compile_stage_with_extensions(src, stage, api, ShaderExtensions::all())
 }
 
 fn ok(src: &str, stage: ShaderStage, api: GlApi) -> RawShader {
@@ -334,7 +334,7 @@ fn mutual_recursion_across_overloads_still_rejected() {
 
 #[test]
 fn gl_frag_data_writes_multiple_attachments() {
-    let src = "precision mediump float;\nvoid main(){gl_FragData[1]=vec4(1.0);gl_FragData[0]=vec4(0.5);}\n";
+    let src = "#extension GL_EXT_draw_buffers : require\nprecision mediump float;\nvoid main(){gl_FragData[1]=vec4(1.0);gl_FragData[0]=vec4(0.5);}\n";
     let fs = ok(src, ShaderStage::Fragment, GlApi::WebGl1);
     assert_eq!(fs.reflection.color_output_count, 2);
     let slots: Vec<u16> = fs
@@ -638,7 +638,7 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv, 2.0); }
     assert!(alive.all_true());
     assert_eq!(samplers.lods.borrow().len(), 4);
 
-    let es1_grad = r#"
+    let es1_grad = r#"#extension GL_EXT_shader_texture_lod : enable
 precision highp float;
 uniform sampler2D u_tex;
 varying vec2 v_uv;
@@ -1927,7 +1927,7 @@ uniform samplerCube u_env;
 uniform vec3 u_dir;
 out vec4 fragColor;
 void main() {
-  fragColor = textureLod(u_env, u_dir.yxz, 2.0) + textureCubeLodEXT(u_env, u_dir.zxy, 3.0);
+  fragColor = textureLod(u_env, u_dir.yxz, 2.0) + textureCubeLod(u_env, u_dir.zxy, 3.0);
 }
 "#,
         ShaderStage::Fragment,
@@ -1944,7 +1944,7 @@ void main() {
     assert_eq!(
         lod.len(),
         2,
-        "textureLod and textureCubeLodEXT both use the LOD op"
+        "textureLod and textureCubeLod both use the LOD op"
     );
     for &(dir, _) in &lod {
         // A swizzled direction is not already consecutive, so the lowering copies it.
@@ -2353,23 +2353,24 @@ fn fast_path_matches_preprocessor_tokens_and_fallbacks() {
     let fast_cases = [
         "#version 300 es\nprecision highp float;\nvoid main(){gl_FragColor=vec4(1.0);}",
         concat!(
-            "#version 100\n#extension GL_EXT_x : enable\n#line 7\n",
+            "#version 100\n#line 7\n",
             "#pragma optimize(on)\nprecision mediump float;\nvoid main(){}"
         ),
         "precision highp float;\nvoid main(){float x=1.0;}",
         "/* a */\nvoid main(){}",
-        "\n  #extension GL_EXT_x : enable\nvoid main(){}",
     ];
     for src in fast_cases {
         assert!(fast_source(src).is_some(), "{src}");
-        let slow = preprocess(src, 300).expect("preprocess");
+        let slow = crate::shader::preprocess::preprocess(src, 300).expect("preprocess");
         let slow_toks = lex_sized(&slow, false).expect("slow lex");
-        let (text, strip) = prepare_source(src, 300).expect("prepare");
+        let (text, strip, _) = prepare_source(src, 300, ShaderExtensions::all()).expect("prepare");
         let fast_toks = lex_sized(&text, strip).expect("fast lex");
         assert_eq!(fast_toks.toks, slow_toks.toks, "{src}");
         assert_eq!(fast_toks.lines, slow_toks.lines, "{src}");
     }
     let slow_cases = [
+        "#version 100\n#extension GL_EXT_x : enable\nvoid main(){}",
+        "\n  #extension GL_EXT_x : enable\nvoid main(){}",
         "#define X 1\nvoid main(){}",
         "#if 1\nvoid main(){}\n#endif",
         "#unknown directive\nvoid main(){}",
@@ -2382,11 +2383,15 @@ fn fast_path_matches_preprocessor_tokens_and_fallbacks() {
     }
     // `0u` is rewritten only for ES 3.00, so that version takes the preprocessor path.
     assert!(matches!(
-        prepare_source("uint x = 0u;\n", 300).expect("prepare").0,
+        prepare_source("uint x = 0u;\n", 300, ShaderExtensions::all())
+            .expect("prepare")
+            .0,
         Cow::Owned(_)
     ));
     assert!(matches!(
-        prepare_source("uint x = 0u;\n", 100).expect("prepare").0,
+        prepare_source("uint x = 0u;\n", 100, ShaderExtensions::all())
+            .expect("prepare")
+            .0,
         Cow::Borrowed(_)
     ));
 }
@@ -3156,6 +3161,152 @@ void main() {
         );
         let e = err(&src, ShaderStage::Fragment, GlApi::WebGl2);
         assert!(e.contains("scalar bool"), "{expr}: {e}");
+    }
+}
+
+#[test]
+fn essl1_extension_directives_gate_builtins_and_macros() {
+    let all = ShaderExtensions::all();
+    let compile = |src: &str, api: GlApi, supported: ShaderExtensions| {
+        compile_stage_with_extensions(src, ShaderStage::Fragment, api, supported)
+    };
+
+    let deriv =
+        "precision mediump float;\nvoid main(){ float x = dFdx(1.0); gl_FragColor = vec4(x); }\n";
+    let err = compile(deriv, GlApi::WebGl1, all).expect_err("dFdx needs the directive");
+    assert!(err.contains("GL_OES_standard_derivatives"), "{err}");
+    let enabled = format!("#extension GL_OES_standard_derivatives : enable\n{deriv}");
+    compile(&enabled, GlApi::WebGl1, all).expect("enabled derivative compiles");
+    let err = compile(&enabled, GlApi::WebGl1, ShaderExtensions::default())
+        .expect_err("an unsupported enable is ignored");
+    assert!(err.contains("GL_OES_standard_derivatives"), "{err}");
+    let required = format!("#extension GL_OES_standard_derivatives : require\n{deriv}");
+    let err = compile(&required, GlApi::WebGl1, ShaderExtensions::default())
+        .expect_err("an unsupported require fails");
+    assert!(err.contains("not supported"), "{err}");
+    let late = "precision mediump float;\nvoid main(){\n#extension GL_OES_standard_derivatives : enable\n float x = dFdx(1.0); gl_FragColor = vec4(x); }\n";
+    compile(late, GlApi::WebGl1, all).expect("a late enable compiles from its line on");
+
+    let frag_depth = "precision mediump float;\nvoid main(){ gl_FragColor = vec4(1.0); gl_FragDepthEXT = 1.0; }\n";
+    let err =
+        compile(frag_depth, GlApi::WebGl1, all).expect_err("gl_FragDepthEXT needs the directive");
+    assert!(err.contains("GL_EXT_frag_depth"), "{err}");
+    let frag_depth_ext = format!("#extension GL_EXT_frag_depth : enable\n{frag_depth}");
+    let fs = compile(&frag_depth_ext, GlApi::WebGl1, all).expect("enabled frag depth compiles");
+    assert!(fs.reflection.writes_frag_depth);
+    let bare_depth =
+        "precision mediump float;\nvoid main(){ gl_FragColor = vec4(1.0); gl_FragDepth = 1.0; }\n";
+    let err = compile(bare_depth, GlApi::WebGl1, all).expect_err("bare gl_FragDepth is ES 3.00");
+    assert!(err.contains("gl_FragDepth"), "{err}");
+
+    let lod = "precision mediump float;\nuniform sampler2D u_tex;\nvarying vec2 v_uv;\nvoid main(){ gl_FragColor = texture2DLodEXT(u_tex, v_uv, 0.0); }\n";
+    let err = compile(lod, GlApi::WebGl1, all).expect_err("texture2DLodEXT needs the directive");
+    assert!(err.contains("GL_EXT_shader_texture_lod"), "{err}");
+    let lod_ext = format!("#extension GL_EXT_shader_texture_lod : enable\n{lod}");
+    compile(&lod_ext, GlApi::WebGl1, all).expect("enabled texture LOD compiles");
+    let lod_es3 = "#version 300 es\nprecision highp float;\nuniform samplerCube u_env;\nin vec3 v_dir;\nout vec4 fragColor;\nvoid main(){ fragColor = textureCubeLodEXT(u_env, v_dir, 1.0); }\n";
+    let err = compile(lod_es3, GlApi::WebGl2, all).expect_err("EXT texture LOD is ES 1.00 only");
+    assert!(err.contains("GLSL ES 3.00"), "{err}");
+
+    let frag_data0 = "precision mediump float;\nvoid main(){ gl_FragData[0] = vec4(1.0); }\n";
+    compile(frag_data0, GlApi::WebGl1, all).expect("gl_FragData[0] is core ESSL 1.00");
+    let frag_data1 = "precision mediump float;\nvoid main(){ gl_FragData[1] = vec4(1.0); }\n";
+    let err =
+        compile(frag_data1, GlApi::WebGl1, all).expect_err("gl_FragData[1] needs the directive");
+    assert!(err.contains("GL_EXT_draw_buffers"), "{err}");
+    let frag_data1_ext = format!("#extension GL_EXT_draw_buffers : enable\n{frag_data1}");
+    let fs = compile(&frag_data1_ext, GlApi::WebGl1, all).expect("enabled MRT compiles");
+    assert_eq!(fs.reflection.color_output_count, 2);
+    let frag_data4 = "precision mediump float;\nvoid main(){ gl_FragData[4] = vec4(1.0); }\n";
+    let frag_data4_ext = format!("#extension GL_EXT_draw_buffers : enable\n{frag_data4}");
+    let err =
+        compile(&frag_data4_ext, GlApi::WebGl1, all).expect_err("gl_FragData[4] is out of range");
+    assert!(err.contains("out of range"), "{err}");
+
+    let max_buffers_src =
+        "precision mediump float;\nvoid main(){ gl_FragColor = vec4(float(gl_MaxDrawBuffers)); }\n";
+    for (supported, want) in [(ShaderExtensions::default(), 1.0f32), (all, 4.0f32)] {
+        let raw = compile(max_buffers_src, GlApi::WebGl1, supported)
+            .expect("gl_MaxDrawBuffers shader compiles");
+        let shader = optimize_and_verify(raw).expect("optimizes");
+        let mut vm = ShaderVm::new();
+        vm.init_draw(&shader, &[], &NullSampler);
+        let mut outputs = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+        vm.exec_fragment(
+            &shader,
+            &[],
+            &NullSampler,
+            &fragment_builtins(),
+            &[],
+            Lane16::all_ones(),
+            &mut outputs,
+        );
+        assert_eq!(outputs[0][0].to_array()[0], want, "gl_MaxDrawBuffers");
+    }
+    let max_frag_data = "#extension GL_EXT_draw_buffers : require\nprecision mediump float;\nvoid main(){ gl_FragData[gl_MaxDrawBuffers] = vec4(0.0); }\n";
+    assert!(
+        compile(max_frag_data, GlApi::WebGl1, all).is_err(),
+        "gl_FragData[gl_MaxDrawBuffers] must fail compilation"
+    );
+
+    let macro_src = "#ifdef GL_EXT_frag_depth\n#error extension macro defined\n#endif\nprecision mediump float;\nvoid main(){ gl_FragColor = vec4(1.0); }\n";
+    preprocess_with_extensions(macro_src, 100, ShaderExtensions::default())
+        .expect("the macro stays undefined without the extension");
+    let err = preprocess_with_extensions(
+        macro_src,
+        100,
+        ShaderExtensions {
+            ext_frag_depth: true,
+            ..ShaderExtensions::default()
+        },
+    )
+    .expect_err("the macro is defined for a supported extension");
+    assert!(err.contains("extension macro defined"), "{err}");
+    let macro_value =
+        "#if GL_EXT_frag_depth != 1\n#error wrong macro value\n#endif\nvoid main(){}\n";
+    preprocess_with_extensions(
+        macro_value,
+        100,
+        ShaderExtensions {
+            ext_frag_depth: true,
+            ..ShaderExtensions::default()
+        },
+    )
+    .expect("the macro value is 1");
+    let err = preprocess_with_extensions(macro_value, 100, ShaderExtensions::default())
+        .expect_err("the macro is undefined when unsupported");
+    assert!(err.contains("wrong macro value"), "{err}");
+
+    let disabled = format!(
+        "#extension GL_EXT_frag_depth : enable\n#extension GL_EXT_frag_depth : disable\n{frag_depth}"
+    );
+    let err = compile(&disabled, GlApi::WebGl1, all).expect_err("disable turns the extension off");
+    assert!(err.contains("GL_EXT_frag_depth"), "{err}");
+    let all_disabled =
+        format!("#extension GL_EXT_frag_depth : enable\n#extension all : disable\n{frag_depth}");
+    let err = compile(&all_disabled, GlApi::WebGl1, all).expect_err("all : disable turns it off");
+    assert!(err.contains("GL_EXT_frag_depth"), "{err}");
+    let late_disable = "#extension GL_EXT_frag_depth : enable\nprecision mediump float;\nvoid main(){ gl_FragColor = vec4(1.0); gl_FragDepthEXT = 1.0;\n#extension GL_EXT_frag_depth : disable\n}\n";
+    let err = compile(late_disable, GlApi::WebGl1, all).expect_err("a late disable is rejected");
+    assert!(err.contains("before shader code"), "{err}");
+    let late_all_disable = "#extension GL_EXT_frag_depth : enable\nprecision mediump float;\nvoid main(){ gl_FragColor = vec4(1.0); gl_FragDepthEXT = 1.0; }\n#extension all : disable\n";
+    let err = compile(late_all_disable, GlApi::WebGl1, all)
+        .expect_err("a late all : disable is rejected");
+    assert!(err.contains("before shader code"), "{err}");
+
+    for bad in [
+        "#extension all : require\n",
+        "#extension all : enable\n",
+        "#extension unknown : require\n",
+        "#extension GL_EXT_frag_depth : bogus\n",
+        "#extension GL_EXT_frag_depth\n",
+    ] {
+        let src =
+            format!("{bad}precision mediump float;\nvoid main(){{ gl_FragColor = vec4(1.0); }}\n");
+        assert!(
+            compile(&src, GlApi::WebGl1, all).is_err(),
+            "directive must fail: {bad}"
+        );
     }
 }
 

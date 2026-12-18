@@ -377,6 +377,32 @@ impl GlContext {
             self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
             return false;
         }
+        let missing_outputs = self.current_program.is_some_and(|pid| {
+            self.programs
+                .get(&pid)
+                .and_then(|program| program.compiled.as_ref())
+                .is_some_and(|compiled| {
+                    let outputs = compiled.fs.reflection.color_output_count as usize;
+                    let default_buffers = [Some(0), None, None, None];
+                    let buffers = if self.bound_draw_fbo == 0 {
+                        &default_buffers
+                    } else {
+                        match self.framebuffers.get(&self.bound_draw_fbo) {
+                            Some(fbo) => &fbo.draw_buffers,
+                            None => &default_buffers,
+                        }
+                    };
+                    self.color_mask.iter().any(|m| *m)
+                        && buffers
+                            .iter()
+                            .enumerate()
+                            .any(|(i, slot)| slot.is_some() && i >= outputs)
+                })
+        });
+        if missing_outputs {
+            self.set_error(constants::INVALID_OPERATION);
+            return false;
+        }
         let mut feedback_loop = false;
         if self.bound_draw_fbo != 0 {
             if let Some(pid) = self.current_program {
