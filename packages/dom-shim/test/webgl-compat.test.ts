@@ -113,9 +113,16 @@ const bridge = vi.hoisted(() => ({
     | ((nodeId: number, target: number, pname: number) => number)
     | undefined,
   getBufferParameter: undefined as
-    | ((nodeId: number, target: number, pname: number) => number)
+    | ((nodeId: number, target: number, pname: number) => number | null | undefined)
+    | undefined,
+  getRenderbufferParameter: undefined as
+    | ((nodeId: number, target: number, pname: number) => number | null | undefined)
+    | undefined,
+  getFramebufferAttachmentParameter: undefined as
+    | ((nodeId: number, target: number, attachment: number, pname: number) => number | null | undefined)
     | undefined,
   bufferParameterCalls: [] as number[][],
+  deleteCalls: [] as number[][],
   getUniformLocation: undefined as
     | ((nodeId: number, program: number, name: string) => number)
     | undefined,
@@ -193,18 +200,29 @@ vi.mock("../src/state.js", async (importOriginal) => {
           bridge.createIds.push(id);
           return id;
         },
-        webglDeleteObject: () => {},
-        webglGetParameter: (_nodeId: number, pname: number) => bridge.bindings.get(pname) ?? 0,
-        webglGetFramebufferAttachmentParameter: (
-          _nodeId: number,
-          _target: number,
-          _attachment: number,
-          pname: number,
-        ) => {
-          if (pname === 0x8cd1) return bridge.attachment.name;
-          if (pname === 0x8cd0) return bridge.attachment.type;
-          return 0;
+        webglDeleteObject: (nodeId: number, kind: number, id: number) => {
+          bridge.deleteCalls.push([nodeId, kind, id]);
         },
+        webglGetParameter: (_nodeId: number, pname: number) => bridge.bindings.get(pname) ?? 0,
+        get webglGetFramebufferAttachmentParameter() {
+          if (bridge.getFramebufferAttachmentParameter) {
+            return bridge.getFramebufferAttachmentParameter;
+          }
+          return (
+            _nodeId: number,
+            _target: number,
+            _attachment: number,
+            pname: number,
+          ) => {
+            if (pname === 0x8cd1) return bridge.attachment.name;
+            if (pname === 0x8cd0) return bridge.attachment.type;
+            return 0;
+          };
+        },
+        webglGetRenderbufferParameter: (_nodeId: number, target: number, pname: number) =>
+          bridge.getRenderbufferParameter
+            ? bridge.getRenderbufferParameter(_nodeId, target, pname)
+            : 0,
         get webglGetVertexAttrib() {
           return bridge.getVertexAttrib;
         },
@@ -598,7 +616,10 @@ beforeEach(() => {
   bridge.getProgramParameter = undefined;
   bridge.getTexParameter = undefined;
   bridge.getBufferParameter = undefined;
+  bridge.getRenderbufferParameter = undefined;
+  bridge.getFramebufferAttachmentParameter = undefined;
   bridge.bufferParameterCalls.length = 0;
+  bridge.deleteCalls.length = 0;
   bridge.getUniformLocation = undefined;
   bridge.uniformLocationCalls.length = 0;
   boaStores.length = 0;
@@ -1305,7 +1326,7 @@ function canvasWithEvents(id: number): {
   };
 }
 
-it("reports a lost context when webglExec says Rust dropped it", () => {
+it("reports a lost context when webglExec says Rust dropped it", async () => {
   const { canvas, events } = canvasWithEvents(7);
   const ctx = makeWebGLContext(canvas, "webgl2", {});
   if (!(ctx instanceof WebGL2RenderingContext)) throw new Error("context creation failed");
@@ -1314,13 +1335,15 @@ it("reports a lost context when webglExec says Rust dropped it", () => {
   ctx.drawArrays(constant(ctx, "TRIANGLES"), 0, 3);
   ctx.flush();
 
-  expect(events).toEqual(["webglcontextlost"]);
+  expect(events).toEqual([]);
   expect(ctx.isContextLost()).toBe(true);
   expect(ctx.getError()).toBe(constant(ctx, "CONTEXT_LOST_WEBGL"));
   expect(ctx.getError()).toBe(constant(ctx, "NO_ERROR"));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(events).toEqual(["webglcontextlost"]);
 });
 
-it("reports a lost context when webglPresent says Rust dropped it", () => {
+it("reports a lost context when webglPresent says Rust dropped it", async () => {
   const { canvas, events } = canvasWithEvents(8);
   const ctx = makeWebGLContext(canvas, "webgl2", {});
   if (!(ctx instanceof WebGL2RenderingContext)) throw new Error("context creation failed");
@@ -1328,10 +1351,12 @@ it("reports a lost context when webglPresent says Rust dropped it", () => {
   bridge.presentRc = -3;
   ctx.__ksPresent();
 
-  expect(events).toEqual(["webglcontextlost"]);
+  expect(events).toEqual([]);
   expect(ctx.isContextLost()).toBe(true);
   expect(ctx.getError()).toBe(constant(ctx, "CONTEXT_LOST_WEBGL"));
   expect(ctx.getError()).toBe(constant(ctx, "NO_ERROR"));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(events).toEqual(["webglcontextlost"]);
 });
 
 it("evicts a deleted buffer and texture from live tracking", () => {
@@ -1857,7 +1882,7 @@ it("forwards a Boa sub-image upload directly and flushes queued commands first",
   expect(calls[0][10]).toBe(3);
 });
 
-it("reports a lost context when webglTexImage2DBoa says Rust dropped it", () => {
+it("reports a lost context when webglTexImage2DBoa says Rust dropped it", async () => {
   const { canvas, events } = canvasWithEvents(9);
   const ctx = makeWebGLContext(canvas, "webgl2", {});
   if (!(ctx instanceof WebGL2RenderingContext)) throw new Error("context creation failed");
@@ -1866,8 +1891,10 @@ it("reports a lost context when webglTexImage2DBoa says Rust dropped it", () => 
 
   ctx.texImage2D(3553, 0, 6408, 2, 2, 0, 6408, 5121, proxy);
 
-  expect(events).toEqual(["webglcontextlost"]);
+  expect(events).toEqual([]);
   expect(ctx.isContextLost()).toBe(true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(events).toEqual(["webglcontextlost"]);
 });
 
 it("returns getImageData pixels as a view over the bridge buffer", () => {
@@ -2170,7 +2197,8 @@ it("invalidates state shadows on delete, context loss, and the Boa flush hook", 
   bridge.execs.length = 0;
   ctx.bindTexture(texture2d, texture);
   ctx.flush();
-  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs).toHaveLength(0);
+  expect(ctx.getError()).toBe(constant(ctx, "INVALID_OPERATION"));
 
   ctx.enable(blend);
   ctx.flush();
@@ -2185,8 +2213,18 @@ it("invalidates state shadows on delete, context loss, and the Boa flush hook", 
     }
     return true;
   });
-  ctx.forceContextLoss();
-  ctx.restoreContext();
+  vi.useFakeTimers();
+  try {
+    ctx.forceContextLoss();
+    expect(ctx.isContextLost()).toBe(true);
+    vi.advanceTimersByTime(0);
+    ctx.restoreContext();
+    expect(ctx.isContextLost()).toBe(true);
+    vi.advanceTimersByTime(0);
+    expect(ctx.isContextLost()).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
   bridge.execs.length = 0;
   ctx.enable(blend);
   ctx.flush();
@@ -3178,42 +3216,55 @@ it("reports null attributes while lost and refuses restore without preventDefaul
   expect(gl.getError()).toBe(invalidOperation);
   expect(gl.isContextLost()).toBe(false);
 
-  gl.forceContextLoss();
-  expect(gl.isContextLost()).toBe(true);
-  expect(events).toEqual(["webglcontextlost"]);
-  expect(gl.getContextAttributes()).toBeNull();
-  expect(gl.getError()).toBe(contextLost);
-  expect(gl.getError()).toBe(noError);
-  gl.restoreContext();
-  expect(gl.isContextLost()).toBe(true);
-  expect(gl.getContextAttributes()).toBeNull();
+  vi.useFakeTimers();
+  try {
+    gl.forceContextLoss();
+    expect(gl.isContextLost()).toBe(true);
+    expect(events).toEqual([]);
+    expect(gl.getContextAttributes()).toBeNull();
+    expect(gl.getError()).toBe(contextLost);
+    expect(gl.getError()).toBe(noError);
+    vi.advanceTimersByTime(0);
+    expect(events).toEqual(["webglcontextlost"]);
+    gl.restoreContext();
+    expect(gl.getError()).toBe(invalidOperation);
+    expect(gl.isContextLost()).toBe(true);
+    expect(gl.getContextAttributes()).toBeNull();
 
-  const restoredEvents: string[] = [];
-  const restoringCanvas = {
-    _id: 6,
-    width: 4,
-    height: 4,
-    dispatchEvent(event: unknown): boolean {
-      const type = String(Reflect.get(Object(event), "type"));
-      restoredEvents.push(type);
-      if (type === "webglcontextlost") {
-        const preventDefault: unknown = Reflect.get(Object(event), "preventDefault");
-        if (typeof preventDefault === "function") preventDefault.call(event);
-      }
-      return true;
-    },
-  };
-  const restored = makeWebGLContext(restoringCanvas, "webgl", {});
-  if (!restored) throw new Error("context creation failed");
-  restored.forceContextLoss();
-  expect(restored.isContextLost()).toBe(true);
-  restored.restoreContext();
-  expect(restored.isContextLost()).toBe(false);
-  expect(restoredEvents).toEqual(["webglcontextlost", "webglcontextrestored"]);
-  // Restoring clears the pending CONTEXT_LOST_WEBGL error.
-  expect(restored.getError()).toBe(noError);
-  restored.restoreContext();
-  expect(restored.getError()).toBe(invalidOperation);
+    const restoredEvents: string[] = [];
+    const restoringCanvas = {
+      _id: 6,
+      width: 4,
+      height: 4,
+      dispatchEvent(event: unknown): boolean {
+        const type = String(Reflect.get(Object(event), "type"));
+        restoredEvents.push(type);
+        if (type === "webglcontextlost") {
+          const preventDefault: unknown = Reflect.get(Object(event), "preventDefault");
+          if (typeof preventDefault === "function") preventDefault.call(event);
+        }
+        return true;
+      },
+    };
+    const restored = makeWebGLContext(restoringCanvas, "webgl", {});
+    if (!restored) throw new Error("context creation failed");
+    restored.forceContextLoss();
+    expect(restored.isContextLost()).toBe(true);
+    expect(restoredEvents).toEqual([]);
+    vi.advanceTimersByTime(0);
+    expect(restoredEvents).toEqual(["webglcontextlost"]);
+    restored.restoreContext();
+    expect(restored.isContextLost()).toBe(true);
+    vi.advanceTimersByTime(0);
+    expect(restored.isContextLost()).toBe(false);
+    expect(restoredEvents).toEqual(["webglcontextlost", "webglcontextrestored"]);
+    // Restoring clears the pending CONTEXT_LOST_WEBGL error.
+    expect(restored.getError()).toBe(noError);
+    restored.restoreContext();
+    expect(restored.getError()).toBe(invalidOperation);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("gates extension-only parameters, equations, attachments, and shader status", () => {
@@ -3480,8 +3531,14 @@ it("returns null from getBufferParameter when the context is lost", () => {
   if (!buffer) throw new Error("buffer creation failed");
   ctx.bindBuffer(arrayBuffer, buffer);
   ctx.bufferData(arrayBuffer, new Uint8Array(4), constant(ctx, "STATIC_DRAW"));
-  ctx.forceContextLoss();
-  expect(ctx.getBufferParameter(arrayBuffer, constant(ctx, "BUFFER_SIZE"))).toBeNull();
+  vi.useFakeTimers();
+  try {
+    ctx.forceContextLoss();
+    expect(ctx.getBufferParameter(arrayBuffer, constant(ctx, "BUFFER_SIZE"))).toBeNull();
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
 });
 
 it("validates getUniformLocation program ownership, name length, and errors", () => {
@@ -3513,8 +3570,8 @@ it("validates getUniformLocation program ownership, name length, and errors", ()
   expect(gl1.getError()).toBe(invalidOperation);
   expect(gl1.getUniformLocation(unlinked, "u_color")).toBeNull();
   expect(gl1.getError()).toBe(invalidOperation);
-  expect(gl1.getUniformLocation(null, "u_color")).toBeNull();
-  expect(gl1.getError()).toBe(invalidValue);
+  expect(() => gl1.getUniformLocation(null, "u_color")).toThrow(TypeError);
+  expect(gl1.getError()).toBe(noError);
   expect(gl1.getUniformLocation(valid, "a".repeat(256))).not.toBeNull();
   expect(gl1.getError()).toBe(noError);
   expect(gl1.getUniformLocation(valid, "a".repeat(257))).toBeNull();
@@ -3732,4 +3789,262 @@ it("validates WebGLContextEvent constructor arguments", () => {
   expect(event.statusMessage).toBe("lost");
   const plain = new WebGLContextEvent("webglcontextrestored");
   expect(plain.statusMessage).toBe("");
+});
+
+it("exposes WebGL 1 constants without EXTENSIONS, HALF_FLOAT, or __ks hooks", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const keys: string[] = [];
+  for (const key in gl1) keys.push(key);
+  expect(keys.some((key) => key.startsWith("__ks"))).toBe(false);
+  expect("EXTENSIONS" in gl1).toBe(false);
+  expect("EXTENSIONS" in WebGLRenderingContext).toBe(false);
+  expect("HALF_FLOAT" in gl1).toBe(false);
+  expect(Reflect.get(gl2, "HALF_FLOAT")).toBe(0x140b);
+  expect(Reflect.get(gl1, "FLOAT")).toBe(0x1406);
+  expect(keys).toEqual(expect.arrayContaining(["drawingBufferWidth", "useProgram"]));
+});
+
+it("maps bridge parameter None values to null while keeping zero", () => {
+  const gl = context();
+  const arrayBuffer = constant(gl, "ARRAY_BUFFER");
+  const bufferSize = constant(gl, "BUFFER_SIZE");
+  const renderbufferTarget = constant(gl, "RENDERBUFFER");
+  const rbWidth = constant(gl, "RENDERBUFFER_WIDTH");
+  const framebufferTarget = constant(gl, "FRAMEBUFFER");
+  const colorAttachment0 = constant(gl, "COLOR_ATTACHMENT0");
+  const componentType = 0x8211;
+  const buffer = gl.createBuffer();
+  const renderbuffer = gl.createRenderbuffer();
+  const framebuffer = gl.createFramebuffer();
+  if (!buffer || !renderbuffer || !framebuffer) throw new Error("object creation failed");
+  gl.bindBuffer(arrayBuffer, buffer);
+  gl.bufferData(arrayBuffer, new Uint8Array(4), constant(gl, "STATIC_DRAW"));
+  gl.bindRenderbuffer(renderbufferTarget, renderbuffer);
+  gl.bindFramebuffer(framebufferTarget, framebuffer);
+
+  bridge.getBufferParameter = () => undefined;
+  expect(gl.getBufferParameter(arrayBuffer, bufferSize)).toBeNull();
+  bridge.getBufferParameter = () => 0;
+  expect(gl.getBufferParameter(arrayBuffer, bufferSize)).toBe(0);
+  bridge.getBufferParameter = () => 7;
+  expect(gl.getBufferParameter(arrayBuffer, bufferSize)).toBe(7);
+
+  bridge.getRenderbufferParameter = () => undefined;
+  expect(gl.getRenderbufferParameter(renderbufferTarget, rbWidth)).toBeNull();
+  bridge.getRenderbufferParameter = () => 0;
+  expect(gl.getRenderbufferParameter(renderbufferTarget, rbWidth)).toBe(0);
+
+  bridge.getFramebufferAttachmentParameter = () => undefined;
+  expect(gl.getFramebufferAttachmentParameter(framebufferTarget, colorAttachment0, componentType)).toBeNull();
+  bridge.getFramebufferAttachmentParameter = () => 0;
+  expect(gl.getFramebufferAttachmentParameter(framebufferTarget, colorAttachment0, componentType)).toBe(0);
+});
+
+it("queues lost events and returns lost-state values until restored", () => {
+  const events: string[] = [];
+  const canvas = {
+    _id: 71,
+    width: 4,
+    height: 4,
+    dispatchEvent(event: unknown): boolean {
+      events.push(String(Reflect.get(Object(event), "type")));
+      return true;
+    },
+  };
+  const gl = makeWebGLContext(canvas, "webgl", {});
+  if (!gl) throw new Error("context creation failed");
+  const arrayBuffer = constant(gl, "ARRAY_BUFFER");
+  const buffer = gl.createBuffer();
+  const renderbuffer = gl.createRenderbuffer();
+  const shader = gl.createShader(constant(gl, "VERTEX_SHADER"));
+  const program = gl.createProgram();
+  if (!buffer || !renderbuffer || !shader || !program) throw new Error("creation failed");
+  gl.bindBuffer(arrayBuffer, buffer);
+  gl.bindRenderbuffer(constant(gl, "RENDERBUFFER"), renderbuffer);
+  gl.bindFramebuffer(constant(gl, "FRAMEBUFFER"), gl.createFramebuffer());
+  gl.attachShader(program, shader);
+  gl.compileShader(shader);
+  gl.shaderSource(shader, "void main() {}");
+  const ext = gl.getExtension("WEBGL_lose_context") as {
+    loseContext(): void;
+    restoreContext(): void;
+  } | null;
+  if (!ext) throw new Error("missing WEBGL_lose_context");
+
+  vi.useFakeTimers();
+  try {
+    ext.loseContext();
+    expect(gl.isContextLost()).toBe(true);
+    expect(events).toEqual([]);
+    expect(gl.getError()).toBe(constant(gl, "CONTEXT_LOST_WEBGL"));
+    expect(gl.getError()).toBe(constant(gl, "NO_ERROR"));
+    expect(gl.checkFramebufferStatus(constant(gl, "FRAMEBUFFER"))).toBe(
+      constant(gl, "FRAMEBUFFER_UNSUPPORTED"),
+    );
+    expect(gl.getAttachedShaders(program)).toBeNull();
+    expect(gl.getBufferParameter(arrayBuffer, constant(gl, "BUFFER_SIZE"))).toBeNull();
+    expect(gl.getRenderbufferParameter(constant(gl, "RENDERBUFFER"), constant(gl, "RENDERBUFFER_WIDTH"))).toBeNull();
+    expect(
+      gl.getFramebufferAttachmentParameter(
+        constant(gl, "FRAMEBUFFER"),
+        constant(gl, "COLOR_ATTACHMENT0"),
+        constant(gl, "FRAMEBUFFER_ATTACHMENT_OBJECT_NAME"),
+      ),
+    ).toBeNull();
+    expect(gl.getProgramInfoLog(program)).toBeNull();
+    expect(gl.getShaderInfoLog(shader)).toBeNull();
+    expect(gl.getShaderSource(shader)).toBeNull();
+    expect(gl.getSupportedExtensions()).toBeNull();
+    expect(gl.getExtension("OES_texture_float")).toBeNull();
+
+    ext.loseContext();
+    expect(gl.getError()).toBe(constant(gl, "INVALID_OPERATION"));
+    vi.advanceTimersByTime(0);
+    expect(events).toEqual(["webglcontextlost"]);
+    ext.restoreContext();
+    expect(gl.getError()).toBe(constant(gl, "INVALID_OPERATION"));
+    expect(gl.isContextLost()).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("rejects foreign and wrongly typed WebGL objects before forwarding", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const arrayBuffer = constant(gl1, "ARRAY_BUFFER");
+  const texture2d = constant(gl1, "TEXTURE_2D");
+  const bufferA = gl1.createBuffer();
+  const bufferB = gl2.createBuffer();
+  const framebufferB = gl2.createFramebuffer();
+  const renderbufferB = gl2.createRenderbuffer();
+  const textureB = gl2.createTexture();
+  const shaderB = gl2.createShader(constant(gl2, "VERTEX_SHADER"));
+  const programB = gl2.createProgram();
+  const programA = gl1.createProgram();
+  const shaderA = gl1.createShader(constant(gl1, "VERTEX_SHADER"));
+  if (
+    !bufferA ||
+    !bufferB ||
+    !framebufferB ||
+    !renderbufferB ||
+    !textureB ||
+    !shaderB ||
+    !programB ||
+    !programA ||
+    !shaderA
+  ) {
+    throw new Error("object creation failed");
+  }
+  const invalidOperation = constant(gl1, "INVALID_OPERATION");
+  const noError = constant(gl1, "NO_ERROR");
+
+  expect(() => gl1.compileShader(null)).toThrow(TypeError);
+  expect(() => gl1.linkProgram(0)).toThrow(TypeError);
+  expect(() => gl1.attachShader(programA, null)).toThrow(TypeError);
+  expect(() => gl1.attachShader(programA, textureB)).toThrow(TypeError);
+  expect(() => gl1.bindBuffer(arrayBuffer, 0)).toThrow(TypeError);
+  expect(() => gl1.bindBuffer(arrayBuffer, textureB)).toThrow(TypeError);
+  expect(() => gl1.isBuffer(programA)).toThrow(TypeError);
+  expect(gl1.isBuffer(null)).toBe(false);
+  expect(gl1.isBuffer(undefined)).toBe(false);
+  expect(gl1.isBuffer(bufferB)).toBe(false);
+  expect(gl1.getError()).toBe(noError);
+
+  bridge.execs.length = 0;
+  gl1.bindBuffer(arrayBuffer, bufferB);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.bindTexture(texture2d, textureB);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.bindFramebuffer(constant(gl1, "FRAMEBUFFER"), framebufferB);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.bindRenderbuffer(constant(gl1, "RENDERBUFFER"), renderbufferB);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.attachShader(programA, shaderB);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.compileShader(shaderB);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.linkProgram(programB);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.deleteBuffer(bufferB);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.getActiveAttrib(programB, 0);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.framebufferTexture2D(
+    constant(gl1, "FRAMEBUFFER"),
+    constant(gl1, "COLOR_ATTACHMENT0"),
+    texture2d,
+    textureB,
+    0,
+  );
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(0);
+
+  gl1.bindBuffer(arrayBuffer, bufferA);
+  expect(gl1.getError()).toBe(noError);
+  gl1.deleteBuffer(bufferA);
+  expect(gl1.getError()).toBe(noError);
+  const deletesBefore = bridge.deleteCalls.length;
+  gl1.deleteBuffer(bufferA);
+  expect(gl1.getError()).toBe(noError);
+  expect(bridge.deleteCalls.length).toBe(deletesBefore);
+  gl1.bindBuffer(arrayBuffer, bufferA);
+  expect(gl1.getError()).toBe(invalidOperation);
+  expect(gl1.isBuffer(bufferA)).toBe(false);
+  gl1.bindBuffer(arrayBuffer, null);
+  expect(gl1.getError()).toBe(noError);
+  expect(() => gl1.getUniformLocation(null, "u")).toThrow(TypeError);
+  expect(() => gl1.getUniform(programA, null)).toThrow(TypeError);
+});
+
+it("handles zero-sized canvases, clamps drawing buffers, and rejects negative offsets", () => {
+  const canvas = { _id: 81, width: 0, height: 0 };
+  bridge.bindings.set(0x84e8, 2048);
+  const gl = makeWebGLContext(canvas, "webgl", {});
+  if (!gl) throw new Error("context creation failed");
+  expect(gl.isContextLost()).toBe(false);
+  expect(gl.drawingBufferWidth).toBe(1);
+  expect(gl.drawingBufferHeight).toBe(1);
+  expect(bridge.resizes.at(-1)).toEqual([81, 1, 1]);
+
+  canvas.width = 2;
+  expect(gl.drawingBufferWidth).toBe(2);
+  canvas.width = 0;
+  expect(gl.drawingBufferWidth).toBe(1);
+  canvas.width = 8192;
+  canvas.height = 8192;
+  expect(gl.drawingBufferWidth).toBe(2048);
+  expect(gl.drawingBufferHeight).toBe(2048);
+  canvas.width = 4;
+  canvas.height = 4;
+  expect(gl.drawingBufferWidth).toBe(4);
+  expect(gl.drawingBufferHeight).toBe(4);
+
+  vi.useFakeTimers();
+  try {
+    const invalidValue = constant(gl, "INVALID_VALUE");
+    bridge.execs.length = 0;
+    gl.drawElements(constant(gl, "POINTS"), 0, constant(gl, "UNSIGNED_SHORT"), -1);
+    expect(gl.getError()).toBe(invalidValue);
+    gl.flush();
+    expect(bridge.execs).toHaveLength(0);
+    gl.drawElements(constant(gl, "POINTS"), 0, constant(gl, "UNSIGNED_SHORT"), 0);
+    gl.flush();
+    expect(bridge.execs).toHaveLength(1);
+    const gl2 = context();
+    gl2.drawElementsInstanced(
+      constant(gl2, "POINTS"),
+      0,
+      constant(gl2, "UNSIGNED_SHORT"),
+      -4,
+      1,
+    );
+    expect(gl2.getError()).toBe(constant(gl2, "INVALID_VALUE"));
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    getInternalState().pendingCanvasPushes.clear();
+  }
 });

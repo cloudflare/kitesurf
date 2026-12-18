@@ -22,7 +22,7 @@ const matchingCases: readonly ViewCase[] = [
   { name: "UNSIGNED_INT", glType: C1.UNSIGNED_INT, view: new Uint32Array(4) },
   { name: "INT", glType: C1.INT, view: new Int32Array(4) },
   { name: "FLOAT", glType: C1.FLOAT, view: new Float32Array(4) },
-  { name: "HALF_FLOAT", glType: C1.HALF_FLOAT, view: new Uint16Array(4) },
+  { name: "HALF_FLOAT", glType: C2.HALF_FLOAT, view: new Uint16Array(4) },
   { name: "HALF_FLOAT_OES", glType: HALF_FLOAT_OES, view: new Uint16Array(4) },
   { name: "UNSIGNED_SHORT_5_6_5", glType: C1.UNSIGNED_SHORT_5_6_5, view: new Uint16Array(4) },
   { name: "UNSIGNED_SHORT_4_4_4_4", glType: C1.UNSIGNED_SHORT_4_4_4_4, view: new Uint16Array(4) },
@@ -61,8 +61,8 @@ const mismatchCases: readonly ViewCase[] = [
   { name: "INT/Int16Array", glType: C1.INT, view: new Int16Array(4) },
   { name: "FLOAT/Uint32Array", glType: C1.FLOAT, view: new Uint32Array(4) },
   { name: "FLOAT/Float64Array", glType: C1.FLOAT, view: new Float64Array(4) },
-  { name: "HALF_FLOAT/Uint8Array", glType: C1.HALF_FLOAT, view: new Uint8Array(4) },
-  { name: "HALF_FLOAT/Float32Array", glType: C1.HALF_FLOAT, view: new Float32Array(4) },
+  { name: "HALF_FLOAT/Uint8Array", glType: C2.HALF_FLOAT, view: new Uint8Array(4) },
+  { name: "HALF_FLOAT/Float32Array", glType: C2.HALF_FLOAT, view: new Float32Array(4) },
   { name: "HALF_FLOAT_OES/Float32Array", glType: HALF_FLOAT_OES, view: new Float32Array(4) },
   {
     name: "UNSIGNED_SHORT_5_6_5/Uint32Array",
@@ -109,7 +109,7 @@ const knownTextureTypes: readonly number[] = [
   C1.UNSIGNED_INT,
   C1.INT,
   C1.FLOAT,
-  C1.HALF_FLOAT,
+  C2.HALF_FLOAT,
   HALF_FLOAT_OES,
   C1.UNSIGNED_SHORT_5_6_5,
   C1.UNSIGNED_SHORT_4_4_4_4,
@@ -126,7 +126,7 @@ const byteWidthCases: ReadonlyArray<{ readonly glType: number; readonly bytes: n
   { glType: C1.UNSIGNED_BYTE, bytes: 1 },
   { glType: C1.SHORT, bytes: 2 },
   { glType: C1.UNSIGNED_SHORT, bytes: 2 },
-  { glType: C1.HALF_FLOAT, bytes: 2 },
+  { glType: C2.HALF_FLOAT, bytes: 2 },
   { glType: HALF_FLOAT_OES, bytes: 2 },
   { glType: C1.UNSIGNED_SHORT_5_6_5, bytes: 2 },
   { glType: C1.UNSIGNED_SHORT_4_4_4_4, bytes: 2 },
@@ -181,8 +181,8 @@ describe("viewMatchesGlType", () => {
   it("accepts Float16Array for HALF_FLOAT and HALF_FLOAT_OES when available", () => {
     const view = makeFloat16View();
     if (view === null) return;
-    expect(viewMatchesGlType(view, C1.HALF_FLOAT, true)).toBe(true);
-    expect(viewMatchesGlType(view, C1.HALF_FLOAT, false)).toBe(true);
+    expect(viewMatchesGlType(view, C2.HALF_FLOAT, true)).toBe(true);
+    expect(viewMatchesGlType(view, C2.HALF_FLOAT, false)).toBe(true);
     expect(viewMatchesGlType(view, HALF_FLOAT_OES, true)).toBe(true);
     expect(viewMatchesGlType(view, C1.UNSIGNED_SHORT, true)).toBe(false);
   });
@@ -196,7 +196,7 @@ describe("viewMatchesGlType", () => {
 
   it("detects Float16Array by constructor name when the tag is generic", () => {
     const named = { constructor: { name: "Float16Array" } };
-    expect(viewMatchesGlType(named, C1.HALF_FLOAT, true)).toBe(true);
+    expect(viewMatchesGlType(named, C2.HALF_FLOAT, true)).toBe(true);
   });
 
   for (const glType of knownTextureTypes) {

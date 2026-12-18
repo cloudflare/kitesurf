@@ -1527,15 +1527,20 @@ impl DomHandle {
     }
 
     #[wasm_bindgen(js_name = "webglGetBufferParameter")]
-    pub fn webgl_get_buffer_parameter(&self, node_id: u32, target: u32, pname: u32) -> i32 {
-        parameter_int(with_context(self, node_id, |ctx| {
+    pub fn webgl_get_buffer_parameter(&self, node_id: u32, target: u32, pname: u32) -> Option<i32> {
+        parameter_opt_int(with_context(self, node_id, |ctx| {
             ctx.get_buffer_parameter(target, pname)
         }))
     }
 
     #[wasm_bindgen(js_name = "webglGetRenderbufferParameter")]
-    pub fn webgl_get_renderbuffer_parameter(&self, node_id: u32, target: u32, pname: u32) -> i32 {
-        parameter_int(with_context(self, node_id, |ctx| {
+    pub fn webgl_get_renderbuffer_parameter(
+        &self,
+        node_id: u32,
+        target: u32,
+        pname: u32,
+    ) -> Option<i32> {
+        parameter_opt_int(with_context(self, node_id, |ctx| {
             ctx.get_renderbuffer_parameter(target, pname)
         }))
     }
@@ -1547,8 +1552,8 @@ impl DomHandle {
         target: u32,
         attachment: u32,
         pname: u32,
-    ) -> i32 {
-        parameter_int(with_context(self, node_id, |ctx| {
+    ) -> Option<i32> {
+        parameter_opt_int(with_context(self, node_id, |ctx| {
             ctx.get_framebuffer_attachment_parameter(target, attachment, pname)
         }))
     }
@@ -2139,11 +2144,11 @@ fn parameter_to_js(value: ParameterValue) -> JsValue {
     }
 }
 
-/// The integer a scalar `get*Parameter` result carries, or zero when it has none.
-fn parameter_int(value: Option<ParameterValue>) -> i32 {
+/// The integer a scalar `get*Parameter` result carries, or `None` when it has none.
+fn parameter_opt_int(value: Option<ParameterValue>) -> Option<i32> {
     match value {
-        Some(ParameterValue::Int(value)) => value,
-        _ => 0,
+        Some(ParameterValue::Int(value)) => Some(value),
+        _ => None,
     }
 }
 

@@ -28,7 +28,7 @@ const VIEWS_BY_TYPE: ReadonlyMap<number, readonly string[]> = new Map<
   [C1.INT, ["Int32Array"]],
   [C1.UNSIGNED_INT, ["Uint32Array"]],
   [C1.FLOAT, ["Float32Array"]],
-  [C1.HALF_FLOAT, HALF_FLOAT_VIEWS],
+  [C2.HALF_FLOAT, HALF_FLOAT_VIEWS],
   [HALF_FLOAT_OES, HALF_FLOAT_VIEWS],
   [C1.UNSIGNED_SHORT_5_6_5, ["Uint16Array"]],
   [C1.UNSIGNED_SHORT_4_4_4_4, ["Uint16Array"]],
@@ -111,7 +111,7 @@ export function elementBytesForGlType(glType: number): number {
       return 1;
     case C1.SHORT:
     case C1.UNSIGNED_SHORT:
-    case C1.HALF_FLOAT:
+    case C2.HALF_FLOAT:
     case HALF_FLOAT_OES:
     case C1.UNSIGNED_SHORT_5_6_5:
     case C1.UNSIGNED_SHORT_4_4_4_4:
