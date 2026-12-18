@@ -24,7 +24,11 @@ export function expandTestList(ctsRoot, relFile, version) {
 }
 
 function parseListLine(raw, version) {
-  const line = raw.replace(/\/\/.*$/, "").trim();
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith(";") || trimmed.startsWith("//")) {
+    return null;
+  }
+  const line = trimmed.replace(/\/\/.*$/, "").trim();
   if (!line) return null;
   const toks = line.split(/\s+/);
   let minVer = 1;
