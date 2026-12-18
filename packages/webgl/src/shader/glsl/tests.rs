@@ -2403,8 +2403,8 @@ fn fast_path_matches_preprocessor_tokens_and_fallbacks() {
     let fast_cases = [
         "#version 300 es\nprecision highp float;\nvoid main(){gl_FragColor=vec4(1.0);}",
         concat!(
-            "#version 100\n#line 7\n",
-            "#pragma optimize(on)\nprecision mediump float;\nvoid main(){}"
+            "#version 100\n#pragma optimize(on)\n",
+            "precision mediump float;\nvoid main(){}"
         ),
         "precision highp float;\nvoid main(){float x=1.0;}",
         "/* a */\nvoid main(){}",
@@ -2428,6 +2428,9 @@ fn fast_path_matches_preprocessor_tokens_and_fallbacks() {
         "void main(){}\n#version 300 es",
         "// #define X\nvoid main(){}",
         "/* x */ #version 300 es\nvoid main(){}",
+        "#version 100\n#line 7\n#pragma optimize(on)\nprecision mediump float;\nvoid main(){}",
+        "precision mediump float;\nfloat x = float(__LINE__);\nvoid main(){}",
+        "precision mediump float;\nfloat x = float(GL_ES);\nvoid main(){}",
     ];
     for src in slow_cases {
         assert!(fast_source(src).is_none(), "{src}");

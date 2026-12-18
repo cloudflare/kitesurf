@@ -43,7 +43,11 @@ pub(crate) enum Version {
 /// malformed directives fall back to the preprocessor's `declared_version`.
 fn declared_version_fast(src: &str) -> Result<Option<u32>, String> {
     if let Some(rest) = src.strip_prefix("#version 300 es") {
-        if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() {
+        let line_end = rest.find('\n').unwrap_or(rest.len());
+        if rest.as_bytes()[..line_end]
+            .iter()
+            .all(|b| b.is_ascii_whitespace())
+        {
             return Ok(Some(300));
         }
         return declared_version_slow(src);
@@ -169,6 +173,9 @@ fn has_unsigned_literal(s: &str) -> bool {
 /// `#line`). Returns whether the lexer must skip those directive lines and whether the source
 /// sets `#pragma STDGL invariant(all)`.
 fn fast_source(src: &str) -> Option<(bool, bool)> {
+    if src.contains("__") || src.contains("GL_") {
+        return None;
+    }
     let bytes = src.as_bytes();
     let mut saw_directive = false;
     let mut global_invariant = false;
@@ -201,7 +208,8 @@ fn fast_source(src: &str) -> Option<(bool, bool)> {
                     }
                 }
                 "extension" => false,
-                "pragma" | "line" => true,
+                "pragma" => true,
+                "line" => false,
                 "" => directive[name_len..].trim().is_empty(),
                 _ => false,
             };
