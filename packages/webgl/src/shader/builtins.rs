@@ -1146,11 +1146,17 @@ impl Builder {
                 [uv, bias] => self.sample_2d_bias(sampler, uv, bias),
                 _ => Err(err_texture_arity(name, args.len())),
             },
-            "texture2DProj" | "textureProj" => {
-                expect_args!(name, args, 1);
-                let uv = self.projective_uv(&args[0])?;
-                self.sample_2d(sampler, &uv)
-            }
+            "texture2DProj" | "textureProj" => match args {
+                [p] => {
+                    let uv = self.projective_uv(p)?;
+                    self.sample_2d(sampler, &uv)
+                }
+                [p, bias] => {
+                    let uv = self.projective_uv(p)?;
+                    self.sample_2d_bias(sampler, &uv, bias)
+                }
+                _ => Err(err_texture_arity(name, args.len())),
+            },
             "texture2DProjLod" | "texture2DProjLodEXT" | "textureProjLod" => {
                 expect_args!(name, args, 2);
                 let uv = self.projective_uv(&args[0])?;
@@ -1169,38 +1175,65 @@ impl Builder {
                 let uv = self.projective_uv(&args[0])?;
                 self.sample_2d_grad(sampler, &uv, &args[1], &args[2])
             }
-            "textureOffset" => {
-                expect_args!(name, args, 2);
-                let uv = self.offset_uv(sampler, &args[0], &args[1])?;
-                self.sample_2d(sampler, &uv)
-            }
-            "textureProjOffset" => {
-                expect_args!(name, args, 2);
-                let uv = self.projective_uv(&args[0])?;
-                let uv = self.offset_uv(sampler, &uv, &args[1])?;
-                self.sample_2d(sampler, &uv)
-            }
+            "textureOffset" => match args {
+                [uv, offset] => {
+                    let uv = self.coerce(uv, &Ty::vec(2))?;
+                    let lod = self.implicit_lod_2d(sampler, &uv)?;
+                    let uv = self.offset_uv(sampler, &uv, offset, Some(&lod))?;
+                    self.sample_2d(sampler, &uv)
+                }
+                [uv, offset, bias] => {
+                    let uv = self.coerce(uv, &Ty::vec(2))?;
+                    let lod = self.implicit_lod_2d(sampler, &uv)?;
+                    let lod = self.arith(Arith::Add, &lod, bias)?;
+                    let uv = self.offset_uv(sampler, &uv, offset, Some(&lod))?;
+                    self.sample_2d_bias(sampler, &uv, bias)
+                }
+                _ => Err(err_texture_arity(name, args.len())),
+            },
+            "textureProjOffset" => match args {
+                [p, offset] => {
+                    let uv = self.projective_uv(p)?;
+                    let lod = self.implicit_lod_2d(sampler, &uv)?;
+                    let uv = self.offset_uv(sampler, &uv, offset, Some(&lod))?;
+                    self.sample_2d(sampler, &uv)
+                }
+                [p, offset, bias] => {
+                    let uv = self.projective_uv(p)?;
+                    let lod = self.implicit_lod_2d(sampler, &uv)?;
+                    let lod = self.arith(Arith::Add, &lod, bias)?;
+                    let uv = self.offset_uv(sampler, &uv, offset, Some(&lod))?;
+                    self.sample_2d_bias(sampler, &uv, bias)
+                }
+                _ => Err(err_texture_arity(name, args.len())),
+            },
             "textureLodOffset" => {
                 expect_args!(name, args, 3);
-                let uv = self.offset_uv(sampler, &args[0], &args[2])?;
+                let uv = self.offset_uv(sampler, &args[0], &args[2], Some(&args[1]))?;
                 self.sample_2d_lod(sampler, &uv, &args[1])
             }
             "textureGradOffset" => {
                 expect_args!(name, args, 4);
-                let uv = self.offset_uv(sampler, &args[0], &args[3])?;
-                self.sample_2d_grad(sampler, &uv, &args[1], &args[2])
+                let gx = self.coerce(&args[1], &Ty::vec(2))?;
+                let gy = self.coerce(&args[2], &Ty::vec(2))?;
+                let lod = self.grad_lod_2d(sampler, &gx, &gy)?;
+                let uv = self.offset_uv(sampler, &args[0], &args[3], Some(&lod))?;
+                self.sample_2d_grad(sampler, &uv, &gx, &gy)
             }
             "textureProjLodOffset" => {
                 expect_args!(name, args, 3);
                 let uv = self.projective_uv(&args[0])?;
-                let uv = self.offset_uv(sampler, &uv, &args[2])?;
+                let uv = self.offset_uv(sampler, &uv, &args[2], Some(&args[1]))?;
                 self.sample_2d_lod(sampler, &uv, &args[1])
             }
             "textureProjGradOffset" => {
                 expect_args!(name, args, 4);
                 let uv = self.projective_uv(&args[0])?;
-                let uv = self.offset_uv(sampler, &uv, &args[3])?;
-                self.sample_2d_grad(sampler, &uv, &args[1], &args[2])
+                let gx = self.coerce(&args[1], &Ty::vec(2))?;
+                let gy = self.coerce(&args[2], &Ty::vec(2))?;
+                let lod = self.grad_lod_2d(sampler, &gx, &gy)?;
+                let uv = self.offset_uv(sampler, &uv, &args[3], Some(&lod))?;
+                self.sample_2d_grad(sampler, &uv, &gx, &gy)
             }
             "texelFetch" => {
                 expect_args!(name, args, 2);
@@ -1221,22 +1254,22 @@ impl Builder {
         match name {
             "textureCube" | "texture" => match args {
                 [dir] => self.sample_cube(sampler, dir),
-                // A bias is applied on top of the implicit LOD, which this backend derives
-                // from the direction alone, so the bias becomes the explicit LOD.
-                [dir, bias] => self.sample_cube_lod(sampler, dir, bias),
+                // A bias is applied on top of the implicit LOD.
+                [dir, bias] => self.sample_cube_bias(sampler, dir, bias),
                 _ => Err(err_texture_arity(name, args.len())),
             },
             "textureCubeLod" | "textureCubeLodEXT" | "textureLod" => {
                 expect_args!(name, args, 2);
                 self.sample_cube_lod(sampler, &args[0], &args[1])
             }
-            // A cube gradient has no LOD path here; the base level is sampled.
-            "textureCubeGradEXT" => {
+            "textureGrad" | "textureCubeGradEXT" => {
                 expect_args!(name, args, 3);
-                let base = self.constant(Kind::Float, 0.0);
-                self.sample_cube_lod(sampler, &args[0], &base)
+                let dir = self.coerce(&args[0], &Ty::vec(3))?;
+                let gx = self.coerce(&args[1], &Ty::vec(3))?;
+                let gy = self.coerce(&args[2], &Ty::vec(3))?;
+                let lod = self.grad_lod_cube(sampler, &dir, &gx, &gy)?;
+                self.sample_cube_lod(sampler, &dir, &lod)
             }
-            "textureGrad" => Err(err_texture_needs_2d(name)),
             _ => Err(err_texture_sampler_type(name)),
         }
     }
@@ -1248,18 +1281,54 @@ impl Builder {
         args: &[Val],
     ) -> Result<Val, String> {
         match name {
-            "texture" | "texture2DArray" => {
-                expect_args!(name, args, 1);
-                self.sample_2d_array(sampler, &args[0])
-            }
+            "texture" | "texture2DArray" => match args {
+                [uvl] => self.sample_2d_array(sampler, uvl),
+                [uvl, bias] => self.sample_2d_array_bias(sampler, uvl, bias),
+                _ => Err(err_texture_arity(name, args.len())),
+            },
             "textureLod" | "texture2DArrayLod" => {
                 expect_args!(name, args, 2);
                 self.sample_2d_array_lod(sampler, &args[0], &args[1])
             }
-            "textureOffset" | "texture2DArrayOffset" => {
-                expect_args!(name, args, 2);
-                let uvl = self.offset_uvl(sampler, &args[0], &args[1])?;
-                self.sample_2d_array(sampler, &uvl)
+            "textureGrad" => {
+                expect_args!(name, args, 3);
+                let uvl = self.coerce(&args[0], &Ty::vec(3))?;
+                let gx = self.coerce(&args[1], &Ty::vec(2))?;
+                let gy = self.coerce(&args[2], &Ty::vec(2))?;
+                let lod = self.grad_lod_2d(sampler, &gx, &gy)?;
+                self.sample_2d_array_lod(sampler, &uvl, &lod)
+            }
+            "textureOffset" | "texture2DArrayOffset" => match args {
+                [uvl, offset] => {
+                    let uvl = self.coerce(uvl, &Ty::vec(3))?;
+                    let uv = self.swizzle(&uvl, "xy")?;
+                    let lod = self.implicit_lod_2d(sampler, &uv)?;
+                    let uvl = self.offset_uvl(sampler, &uvl, offset, Some(&lod))?;
+                    self.sample_2d_array(sampler, &uvl)
+                }
+                [uvl, offset, bias] => {
+                    let uvl = self.coerce(uvl, &Ty::vec(3))?;
+                    let uv = self.swizzle(&uvl, "xy")?;
+                    let lod = self.implicit_lod_2d(sampler, &uv)?;
+                    let lod = self.arith(Arith::Add, &lod, bias)?;
+                    let uvl = self.offset_uvl(sampler, &uvl, offset, Some(&lod))?;
+                    self.sample_2d_array_bias(sampler, &uvl, bias)
+                }
+                _ => Err(err_texture_arity(name, args.len())),
+            },
+            "textureLodOffset" => {
+                expect_args!(name, args, 3);
+                let uvl = self.offset_uvl(sampler, &args[0], &args[2], Some(&args[1]))?;
+                self.sample_2d_array_lod(sampler, &uvl, &args[1])
+            }
+            "textureGradOffset" => {
+                expect_args!(name, args, 4);
+                let uvl = self.coerce(&args[0], &Ty::vec(3))?;
+                let gx = self.coerce(&args[1], &Ty::vec(2))?;
+                let gy = self.coerce(&args[2], &Ty::vec(2))?;
+                let lod = self.grad_lod_2d(sampler, &gx, &gy)?;
+                let uvl = self.offset_uvl(sampler, &uvl, &args[3], Some(&lod))?;
+                self.sample_2d_array_lod(sampler, &uvl, &lod)
             }
             "texelFetch" | "texelFetch2DArray" => {
                 expect_args!(name, args, 2);
@@ -1278,18 +1347,107 @@ impl Builder {
 
     fn call_texture_3d(&mut self, name: &str, sampler: u8, args: &[Val]) -> Result<Val, String> {
         match name {
-            "texture" | "texture3D" => {
-                expect_args!(name, args, 1);
-                self.sample_3d(sampler, &args[0])
-            }
+            "texture" | "texture3D" => match args {
+                [uvw] => self.sample_3d(sampler, uvw),
+                [uvw, bias] => self.sample_3d_bias(sampler, uvw, bias),
+                _ => Err(err_texture_arity(name, args.len())),
+            },
             "textureLod" | "texture3DLod" => {
                 expect_args!(name, args, 2);
                 self.sample_3d_lod(sampler, &args[0], &args[1])
             }
-            "textureOffset" | "texture3DOffset" => {
+            "textureGrad" | "texture3DGrad" => {
+                expect_args!(name, args, 3);
+                let uvw = self.coerce(&args[0], &Ty::vec(3))?;
+                let gx = self.coerce(&args[1], &Ty::vec(3))?;
+                let gy = self.coerce(&args[2], &Ty::vec(3))?;
+                let lod = self.grad_lod_3d(sampler, &gx, &gy)?;
+                self.sample_3d_lod(sampler, &uvw, &lod)
+            }
+            "textureProj" | "texture3DProj" => match args {
+                [p] => {
+                    let uvw = self.projective_uv3(p)?;
+                    self.sample_3d(sampler, &uvw)
+                }
+                [p, bias] => {
+                    let uvw = self.projective_uv3(p)?;
+                    self.sample_3d_bias(sampler, &uvw, bias)
+                }
+                _ => Err(err_texture_arity(name, args.len())),
+            },
+            "textureProjLod" | "texture3DProjLod" => {
                 expect_args!(name, args, 2);
-                let uvw = self.offset_uvw(sampler, &args[0], &args[1])?;
-                self.sample_3d(sampler, &uvw)
+                let uvw = self.projective_uv3(&args[0])?;
+                self.sample_3d_lod(sampler, &uvw, &args[1])
+            }
+            "textureProjGrad" | "texture3DProjGrad" => {
+                expect_args!(name, args, 3);
+                let uvw = self.projective_uv3(&args[0])?;
+                let gx = self.coerce(&args[1], &Ty::vec(3))?;
+                let gy = self.coerce(&args[2], &Ty::vec(3))?;
+                let lod = self.grad_lod_3d(sampler, &gx, &gy)?;
+                self.sample_3d_lod(sampler, &uvw, &lod)
+            }
+            "textureOffset" | "texture3DOffset" => match args {
+                [uvw, offset] => {
+                    let uvw = self.coerce(uvw, &Ty::vec(3))?;
+                    let lod = self.implicit_lod_3d(sampler, &uvw)?;
+                    let uvw = self.offset_uvw(sampler, &uvw, offset, Some(&lod))?;
+                    self.sample_3d(sampler, &uvw)
+                }
+                [uvw, offset, bias] => {
+                    let uvw = self.coerce(uvw, &Ty::vec(3))?;
+                    let lod = self.implicit_lod_3d(sampler, &uvw)?;
+                    let lod = self.arith(Arith::Add, &lod, bias)?;
+                    let uvw = self.offset_uvw(sampler, &uvw, offset, Some(&lod))?;
+                    self.sample_3d_bias(sampler, &uvw, bias)
+                }
+                _ => Err(err_texture_arity(name, args.len())),
+            },
+            "textureLodOffset" | "texture3DLodOffset" => {
+                expect_args!(name, args, 3);
+                let uvw = self.offset_uvw(sampler, &args[0], &args[2], Some(&args[1]))?;
+                self.sample_3d_lod(sampler, &uvw, &args[1])
+            }
+            "textureGradOffset" | "texture3DGradOffset" => {
+                expect_args!(name, args, 4);
+                let uvw = self.coerce(&args[0], &Ty::vec(3))?;
+                let gx = self.coerce(&args[1], &Ty::vec(3))?;
+                let gy = self.coerce(&args[2], &Ty::vec(3))?;
+                let lod = self.grad_lod_3d(sampler, &gx, &gy)?;
+                let uvw = self.offset_uvw(sampler, &uvw, &args[3], Some(&lod))?;
+                self.sample_3d_lod(sampler, &uvw, &lod)
+            }
+            "textureProjOffset" | "texture3DProjOffset" => match args {
+                [p, offset] => {
+                    let uvw = self.projective_uv3(p)?;
+                    let lod = self.implicit_lod_3d(sampler, &uvw)?;
+                    let uvw = self.offset_uvw(sampler, &uvw, offset, Some(&lod))?;
+                    self.sample_3d(sampler, &uvw)
+                }
+                [p, offset, bias] => {
+                    let uvw = self.projective_uv3(p)?;
+                    let lod = self.implicit_lod_3d(sampler, &uvw)?;
+                    let lod = self.arith(Arith::Add, &lod, bias)?;
+                    let uvw = self.offset_uvw(sampler, &uvw, offset, Some(&lod))?;
+                    self.sample_3d_bias(sampler, &uvw, bias)
+                }
+                _ => Err(err_texture_arity(name, args.len())),
+            },
+            "textureProjLodOffset" | "texture3DProjLodOffset" => {
+                expect_args!(name, args, 3);
+                let uvw = self.projective_uv3(&args[0])?;
+                let uvw = self.offset_uvw(sampler, &uvw, &args[2], Some(&args[1]))?;
+                self.sample_3d_lod(sampler, &uvw, &args[1])
+            }
+            "textureProjGradOffset" | "texture3DProjGradOffset" => {
+                expect_args!(name, args, 4);
+                let uvw = self.projective_uv3(&args[0])?;
+                let gx = self.coerce(&args[1], &Ty::vec(3))?;
+                let gy = self.coerce(&args[2], &Ty::vec(3))?;
+                let lod = self.grad_lod_3d(sampler, &gx, &gy)?;
+                let uvw = self.offset_uvw(sampler, &uvw, &args[3], Some(&lod))?;
+                self.sample_3d_lod(sampler, &uvw, &lod)
             }
             "texelFetch" | "texelFetch3D" => {
                 expect_args!(name, args, 2);
@@ -1315,12 +1473,10 @@ impl Builder {
         args: &[Val],
     ) -> Result<Val, String> {
         match (kind, name) {
-            (SamplerKind::Shadow2D, "texture" | "texture2D") => {
-                if !(1..=2).contains(&args.len()) {
-                    return Err(err_exact_arg_count(name, 1, args.len()));
-                }
-                self.sample_2d_shadow(sampler, &args[0])
-            }
+            (SamplerKind::Shadow2D, "texture" | "texture2D") => match args {
+                [p] | [p, _] => self.sample_2d_shadow(sampler, p),
+                _ => Err(err_exact_arg_count(name, 1, args.len())),
+            },
             (SamplerKind::Shadow2D, "textureLod") => {
                 expect_args!(name, args, 2);
                 self.sample_2d_shadow(sampler, &args[0])
@@ -1329,13 +1485,13 @@ impl Builder {
                 expect_args!(name, args, 3);
                 self.sample_2d_shadow(sampler, &args[0])
             }
-            (SamplerKind::Shadow2D, "textureProj" | "texture2DProj") => {
-                if !(1..=2).contains(&args.len()) {
-                    return Err(err_exact_arg_count(name, 1, args.len()));
+            (SamplerKind::Shadow2D, "textureProj" | "texture2DProj") => match args {
+                [p] | [p, _] => {
+                    let p = self.projective_p3(p)?;
+                    self.sample_2d_shadow(sampler, &p)
                 }
-                let p = self.projective_p3(&args[0])?;
-                self.sample_2d_shadow(sampler, &p)
-            }
+                _ => Err(err_exact_arg_count(name, 1, args.len())),
+            },
             (SamplerKind::Shadow2D, "textureProjLod") => {
                 expect_args!(name, args, 2);
                 let p = self.projective_p3(&args[0])?;
@@ -1346,62 +1502,64 @@ impl Builder {
                 let p = self.projective_p3(&args[0])?;
                 self.sample_2d_shadow(sampler, &p)
             }
-            (SamplerKind::Shadow2D, "textureOffset") => {
-                if !(2..=3).contains(&args.len()) {
-                    return Err(err_exact_arg_count(name, 2, args.len()));
+            (SamplerKind::Shadow2D, "textureOffset") => match args {
+                [p, offset] | [p, offset, _] => {
+                    let p = self.offset_p3(sampler, p, offset, None)?;
+                    self.sample_2d_shadow(sampler, &p)
                 }
-                let p = self.offset_p3(sampler, &args[0], &args[1])?;
-                self.sample_2d_shadow(sampler, &p)
-            }
+                _ => Err(err_exact_arg_count(name, 2, args.len())),
+            },
             (SamplerKind::Shadow2D, "textureLodOffset") => {
                 expect_args!(name, args, 3);
-                let p = self.offset_p3(sampler, &args[0], &args[2])?;
+                let p = self.offset_p3(sampler, &args[0], &args[2], Some(&args[1]))?;
                 self.sample_2d_shadow(sampler, &p)
             }
             (SamplerKind::Shadow2D, "textureGradOffset") => {
                 expect_args!(name, args, 4);
-                let p = self.offset_p3(sampler, &args[0], &args[3])?;
+                let p = self.offset_p3(sampler, &args[0], &args[3], None)?;
                 self.sample_2d_shadow(sampler, &p)
             }
-            (SamplerKind::Shadow2D, "textureProjOffset") => {
-                if !(2..=3).contains(&args.len()) {
-                    return Err(err_exact_arg_count(name, 2, args.len()));
+            (SamplerKind::Shadow2D, "textureProjOffset") => match args {
+                [p, offset] | [p, offset, _] => {
+                    let p = self.projective_p3(p)?;
+                    let p = self.offset_p3(sampler, &p, offset, None)?;
+                    self.sample_2d_shadow(sampler, &p)
                 }
-                let p = self.projective_p3(&args[0])?;
-                let p = self.offset_p3(sampler, &p, &args[1])?;
-                self.sample_2d_shadow(sampler, &p)
-            }
+                _ => Err(err_exact_arg_count(name, 2, args.len())),
+            },
             (SamplerKind::Shadow2D, "textureProjLodOffset") => {
                 expect_args!(name, args, 3);
                 let p = self.projective_p3(&args[0])?;
-                let p = self.offset_p3(sampler, &p, &args[2])?;
+                let p = self.offset_p3(sampler, &p, &args[2], Some(&args[1]))?;
                 self.sample_2d_shadow(sampler, &p)
             }
             (SamplerKind::Shadow2D, "textureProjGradOffset") => {
                 expect_args!(name, args, 4);
                 let p = self.projective_p3(&args[0])?;
-                let p = self.offset_p3(sampler, &p, &args[3])?;
+                let p = self.offset_p3(sampler, &p, &args[3], None)?;
                 self.sample_2d_shadow(sampler, &p)
             }
-            (SamplerKind::ShadowCube, "texture") => {
-                if !(1..=2).contains(&args.len()) {
-                    return Err(err_exact_arg_count(name, 1, args.len()));
-                }
+            (SamplerKind::ShadowCube, "texture") => match args {
+                [p] | [p, _] => self.sample_cube_shadow(sampler, p),
+                _ => Err(err_exact_arg_count(name, 1, args.len())),
+            },
+            (SamplerKind::ShadowCube, "textureLod") => {
+                expect_args!(name, args, 2);
+                self.sample_cube_shadow(sampler, &args[0])
+            }
+            (SamplerKind::ShadowCube, "textureGrad") => {
+                expect_args!(name, args, 3);
                 self.sample_cube_shadow(sampler, &args[0])
             }
             (SamplerKind::Shadow2DArray, "texture") => {
                 expect_args!(name, args, 1);
                 self.sample_2d_array_shadow(sampler, &args[0])
             }
-            (SamplerKind::Shadow2DArray, "textureOffset") => {
-                expect_args!(name, args, 2);
-                let p = self.coerce(&args[0], &Ty::vec(4))?;
-                let uv = self.swizzle(&p, "xy")?;
-                let uv = self.offset_uv(sampler, &uv, &args[1])?;
-                let lz = self.swizzle(&p, "zw")?;
-                let shifted = self.join(&Ty::vec(4), &[uv, lz])?;
-                self.sample_2d_array_shadow(sampler, &shifted)
+            (SamplerKind::Shadow2DArray, "textureGrad") => {
+                expect_args!(name, args, 3);
+                self.sample_2d_array_shadow(sampler, &args[0])
             }
+            (SamplerKind::Shadow2DArray, "textureOffset") => Err(err_texture_sampler_type(name)),
             _ => Err(err_texture_sampler_type(name)),
         }
     }
@@ -1416,6 +1574,17 @@ impl Builder {
         self.arith(Arith::Div, &xy, &q)
     }
 
+    /// `(x, y, z) / w` for a projectively sampled 3D coordinate.
+    fn projective_uv3(&mut self, v: &Val) -> Result<Val, String> {
+        let n = v.ty.lanes();
+        if !(3..=4).contains(&n) {
+            return Err(err_projective_coords("texture", &v.ty));
+        }
+        let xyz = self.swizzle(v, "xyz")?;
+        let q = self.swizzle(v, if n == 4 { "w" } else { "z" })?;
+        self.arith(Arith::Div, &xyz, &q)
+    }
+
     /// `(x, y, z) / w` for a shadow comparison, which keeps the reference depth.
     fn projective_p3(&mut self, v: &Val) -> Result<Val, String> {
         let n = v.ty.lanes();
@@ -1427,42 +1596,110 @@ impl Builder {
         self.arith(Arith::Div, &xyz, &q)
     }
 
-    /// `uv + vec2(offset) / textureSize`: shifts a normalized coordinate by whole texels.
-    fn offset_uv(&mut self, sampler: u8, uv: &Val, offset: &Val) -> Result<Val, String> {
+    /// The mip level whose texel dimensions scale a `*Offset` lookup, rounded from `lod`.
+    fn offset_mip_level(&mut self, lod: Option<&Val>) -> Result<Val, String> {
+        let Some(lod) = lod else {
+            return Ok(self.constant(Kind::Int, 0.0));
+        };
+        let lod = self.coerce(lod, &Ty::FLOAT)?;
+        let zero = self.constant(Kind::Float, 0.0);
+        let clamped = self.zip(&lod, &zero, |dst, a, b| Op::Max { dst, a, b })?;
+        let half = self.constant(Kind::Float, 0.5);
+        let shifted = self.arith(Arith::Add, &clamped, &half)?;
+        let ceiled = self.unary(&shifted, |dst, src| Op::Ceil { dst, src });
+        let one = self.constant(Kind::Float, 1.0);
+        let level = self.arith(Arith::Sub, &ceiled, &one)?;
+        Ok(self.convert(&level, Kind::Int))
+    }
+
+    fn positive_dims2(&mut self, w: u16, h: u16) -> Result<Val, String> {
+        let one = self.constant(Kind::Float, 1.0);
+        let w = self.zip(&self.scalar_at(w), &one, |dst, a, b| Op::Max { dst, a, b })?;
+        let h = self.zip(&self.scalar_at(h), &one, |dst, a, b| Op::Max { dst, a, b })?;
+        self.join(&Ty::vec(2), &[w, h])
+    }
+
+    fn positive_dims3(&mut self, w: u16, h: u16, d: u16) -> Result<Val, String> {
+        let one = self.constant(Kind::Float, 1.0);
+        let w = self.zip(&self.scalar_at(w), &one, |dst, a, b| Op::Max { dst, a, b })?;
+        let h = self.zip(&self.scalar_at(h), &one, |dst, a, b| Op::Max { dst, a, b })?;
+        let d = self.zip(&self.scalar_at(d), &one, |dst, a, b| Op::Max { dst, a, b })?;
+        self.join(&Ty::vec(3), &[w, h, d])
+    }
+
+    fn offset_dims2(&mut self, sampler: u8, lod: Option<&Val>) -> Result<Val, String> {
+        let level = self.offset_mip_level(lod)?;
+        let size = self.texture_size_2d(sampler, &level)?;
+        let dims = self.convert(&size, Kind::Float);
+        self.positive_dims2(dims.lane(0), dims.lane(1))
+    }
+
+    fn offset_dims3(&mut self, sampler: u8, lod: Option<&Val>) -> Result<Val, String> {
+        let level = self.offset_mip_level(lod)?;
+        let size = self.texture_size_3d(sampler, &level)?;
+        let dims = self.convert(&size, Kind::Float);
+        self.positive_dims3(dims.lane(0), dims.lane(1), dims.lane(2))
+    }
+
+    /// `uv + vec2(offset) / dims`: shifts a normalized coordinate by whole texels at the
+    /// sampled mip level.
+    fn offset_uv(
+        &mut self,
+        sampler: u8,
+        uv: &Val,
+        offset: &Val,
+        lod: Option<&Val>,
+    ) -> Result<Val, String> {
         let uv = self.coerce(uv, &Ty::vec(2))?;
-        let offset = self.convert(offset, Kind::Float);
-        let (w, h) = self.sampler_dims(sampler)?;
-        let dims = self.join(&Ty::vec(2), &[self.scalar_at(w), self.scalar_at(h)])?;
+        let offset = self.coerce(offset, &Ty::Vec(Kind::Int, 2))?;
+        let offset = self.convert(&offset, Kind::Float);
+        let dims = self.offset_dims2(sampler, lod)?;
         let delta = self.arith(Arith::Div, &offset, &dims)?;
         self.arith(Arith::Add, &uv, &delta)
     }
 
     /// `(u, v, ref_z)` with the texel offset applied to `u` and `v`.
-    fn offset_p3(&mut self, sampler: u8, p: &Val, offset: &Val) -> Result<Val, String> {
+    fn offset_p3(
+        &mut self,
+        sampler: u8,
+        p: &Val,
+        offset: &Val,
+        lod: Option<&Val>,
+    ) -> Result<Val, String> {
         let p = self.coerce(p, &Ty::vec(3))?;
         let uv = self.swizzle(&p, "xy")?;
-        let uv = self.offset_uv(sampler, &uv, offset)?;
+        let uv = self.offset_uv(sampler, &uv, offset, lod)?;
         let z = self.swizzle(&p, "z")?;
         self.join(&Ty::vec(3), &[uv, z])
     }
 
     /// `(u, v, layer)` with the texel offset applied to `u` and `v` only.
-    fn offset_uvl(&mut self, sampler: u8, uvl: &Val, offset: &Val) -> Result<Val, String> {
+    fn offset_uvl(
+        &mut self,
+        sampler: u8,
+        uvl: &Val,
+        offset: &Val,
+        lod: Option<&Val>,
+    ) -> Result<Val, String> {
         let uvl = self.coerce(uvl, &Ty::vec(3))?;
         let uv = self.swizzle(&uvl, "xy")?;
-        let uv = self.offset_uv(sampler, &uv, offset)?;
+        let uv = self.offset_uv(sampler, &uv, offset, lod)?;
         let layer = self.swizzle(&uvl, "z")?;
         self.join(&Ty::vec(3), &[uv, layer])
     }
 
     /// `uvw + vec3(offset) / textureSize3D`: shifts a normalized volume coordinate.
-    fn offset_uvw(&mut self, sampler: u8, uvw: &Val, offset: &Val) -> Result<Val, String> {
+    fn offset_uvw(
+        &mut self,
+        sampler: u8,
+        uvw: &Val,
+        offset: &Val,
+        lod: Option<&Val>,
+    ) -> Result<Val, String> {
         let uvw = self.coerce(uvw, &Ty::vec(3))?;
         let offset = self.coerce(offset, &Ty::Vec(Kind::Int, 3))?;
         let offset = self.convert(&offset, Kind::Float);
-        let zero = self.constant(Kind::Int, 0.0);
-        let dims = self.texture_size_3d(sampler, &zero)?;
-        let dims = self.convert(&dims, Kind::Float);
+        let dims = self.offset_dims3(sampler, lod)?;
         let delta = self.arith(Arith::Div, &offset, &dims)?;
         self.arith(Arith::Add, &uvw, &delta)
     }
@@ -1701,6 +1938,143 @@ impl Builder {
         dv_dy: u16,
     ) -> Result<Val, String> {
         Ok(grad_lod_steps(self, w, h, du_dx, dv_dx, du_dy, dv_dy))
+    }
+
+    fn implicit_lod_2d(&mut self, sampler: u8, uv: &Val) -> Result<Val, String> {
+        let uv = self.coerce(uv, &Ty::vec(2))?;
+        let (w, h) = self.sampler_dims(sampler)?;
+        let (du_dx, dv_dx, du_dy, dv_dy) = self.uv_gradients(uv.lane(0), uv.lane(1));
+        self.grad_lod(w, h, du_dx, dv_dx, du_dy, dv_dy)
+    }
+
+    fn grad_lod_2d(&mut self, sampler: u8, ddx: &Val, ddy: &Val) -> Result<Val, String> {
+        let ddx = self.coerce(ddx, &Ty::vec(2))?;
+        let ddy = self.coerce(ddy, &Ty::vec(2))?;
+        let (w, h) = self.sampler_dims(sampler)?;
+        self.grad_lod(w, h, ddx.lane(0), ddx.lane(1), ddy.lane(0), ddy.lane(1))
+    }
+
+    fn vec3_square_sum(&mut self, a: &Val, b: &Val, c: &Val) -> Result<Val, String> {
+        let aa = self.arith(Arith::Mul, a, a)?;
+        let bb = self.arith(Arith::Mul, b, b)?;
+        let cc = self.arith(Arith::Mul, c, c)?;
+        let ab = self.arith(Arith::Add, &aa, &bb)?;
+        self.arith(Arith::Add, &ab, &cc)
+    }
+
+    fn grad_lod_3d(&mut self, sampler: u8, ddx: &Val, ddy: &Val) -> Result<Val, String> {
+        let ddx = self.coerce(ddx, &Ty::vec(3))?;
+        let ddy = self.coerce(ddy, &Ty::vec(3))?;
+        let zero = self.constant(Kind::Int, 0.0);
+        let size = self.texture_size_3d(sampler, &zero)?;
+        let dims = self.convert(&size, Kind::Float);
+        let (w, h, d) = (dims.lane(0), dims.lane(1), dims.lane(2));
+        let scale = |this: &mut Self, v: &Val, r: usize| -> Result<Val, String> {
+            let c = this.scalar_at(v.lane(r));
+            let dim = this.scalar_at([w, h, d][r]);
+            this.arith(Arith::Mul, &c, &dim)
+        };
+        let x0 = scale(self, &ddx, 0)?;
+        let y0 = scale(self, &ddx, 1)?;
+        let z0 = scale(self, &ddx, 2)?;
+        let x1 = scale(self, &ddy, 0)?;
+        let y1 = scale(self, &ddy, 1)?;
+        let z1 = scale(self, &ddy, 2)?;
+        let s0 = self.vec3_square_sum(&x0, &y0, &z0)?;
+        let s1 = self.vec3_square_sum(&x1, &y1, &z1)?;
+        let rho = self.zip(&s0, &s1, |dst, a, b| Op::Max { dst, a, b })?;
+        let eps = self.constant(Kind::Float, 1e-30);
+        let rho = self.zip(&rho, &eps, |dst, a, b| Op::Max { dst, a, b })?;
+        let log = self.unary(&rho, |dst, src| Op::Log2 { dst, src });
+        let half = self.constant(Kind::Float, 0.5);
+        self.arith(Arith::Mul, &log, &half)
+    }
+
+    fn implicit_lod_3d(&mut self, sampler: u8, uvw: &Val) -> Result<Val, String> {
+        let uvw = self.coerce(uvw, &Ty::vec(3))?;
+        let gx = self.vector_gradient(&uvw, false)?;
+        let gy = self.vector_gradient(&uvw, true)?;
+        self.grad_lod_3d(sampler, &gx, &gy)
+    }
+
+    /// Component-wise `dFdx`/`dFdy` of a vector, as a same-shaped vector.
+    fn vector_gradient(&mut self, v: &Val, dy: bool) -> Result<Val, String> {
+        let lanes = v.ty.lanes();
+        let mut parts = Vec::with_capacity(lanes);
+        for l in 0..lanes {
+            let s = self.scalar_at(v.lane(l));
+            let d = if dy {
+                self.unary(&s, |dst, src| Op::DfDy { dst, src })
+            } else {
+                self.unary(&s, |dst, src| Op::DfDx { dst, src })
+            };
+            parts.push(d);
+        }
+        self.join(&v.ty, &parts)
+    }
+
+    fn grad_lod_cube(
+        &mut self,
+        sampler: u8,
+        dir: &Val,
+        ddx: &Val,
+        ddy: &Val,
+    ) -> Result<Val, String> {
+        let dir = self.coerce(dir, &Ty::vec(3))?;
+        let ddx = self.coerce(ddx, &Ty::vec(3))?;
+        let ddy = self.coerce(ddy, &Ty::vec(3))?;
+        let zero = self.constant(Kind::Int, 0.0);
+        let size = self.texture_size_2d(sampler, &zero)?;
+        let d = self.convert(&size, Kind::Float).lane(0);
+        let z = self.swizzle(&dir, "z")?;
+        let m = self.unary(&z, |dst, src| Op::Abs { dst, src });
+        let two = self.constant(Kind::Float, 2.0);
+        let denom = self.arith(Arith::Mul, &m, &two)?;
+        let eps = self.constant(Kind::Float, 1e-30);
+        let denom = self.zip(&denom, &eps, |dst, a, b| Op::Max { dst, a, b })?;
+        let scale = |this: &mut Self, v: &Val, lane: usize| -> Result<Val, String> {
+            let c = this.scalar_at(v.lane(lane));
+            this.arith(Arith::Div, &c, &denom)
+        };
+        let du_dx = scale(self, &ddx, 0)?;
+        let dv_dx = scale(self, &ddx, 1)?;
+        let du_dy = scale(self, &ddy, 0)?;
+        let dv_dy = scale(self, &ddy, 1)?;
+        self.grad_lod(
+            d,
+            d,
+            du_dx.lane(0),
+            dv_dx.lane(0),
+            du_dy.lane(0),
+            dv_dy.lane(0),
+        )
+    }
+
+    fn sample_cube_bias(&mut self, sampler: u8, dir: &Val, bias: &Val) -> Result<Val, String> {
+        let dir = self.coerce(dir, &Ty::vec(3))?;
+        let gx = self.vector_gradient(&dir, false)?;
+        let gy = self.vector_gradient(&dir, true)?;
+        let lod = self.grad_lod_cube(sampler, &dir, &gx, &gy)?;
+        let bias = self.coerce(bias, &Ty::FLOAT)?;
+        let lod = self.arith(Arith::Add, &lod, &bias)?;
+        self.sample_cube_lod(sampler, &dir, &lod)
+    }
+
+    fn sample_2d_array_bias(&mut self, sampler: u8, uvl: &Val, bias: &Val) -> Result<Val, String> {
+        let uvl = self.coerce(uvl, &Ty::vec(3))?;
+        let uv = self.swizzle(&uvl, "xy")?;
+        let lod = self.implicit_lod_2d(sampler, &uv)?;
+        let bias = self.coerce(bias, &Ty::FLOAT)?;
+        let lod = self.arith(Arith::Add, &lod, &bias)?;
+        self.sample_2d_array_lod(sampler, &uvl, &lod)
+    }
+
+    fn sample_3d_bias(&mut self, sampler: u8, uvw: &Val, bias: &Val) -> Result<Val, String> {
+        let uvw = self.coerce(uvw, &Ty::vec(3))?;
+        let lod = self.implicit_lod_3d(sampler, &uvw)?;
+        let bias = self.coerce(bias, &Ty::FLOAT)?;
+        let lod = self.arith(Arith::Add, &lod, &bias)?;
+        self.sample_3d_lod(sampler, &uvw, &lod)
     }
 
     /// Unfiltered integer texel fetch at `xy` and mip `lod`.
@@ -3035,12 +3409,6 @@ fn err_texture_arity(name: &str, found: usize) -> String {
 #[inline(never)]
 fn err_texture_sampler_type(name: &str) -> String {
     format!("{name}() cannot be used with this sampler type")
-}
-
-#[cold]
-#[inline(never)]
-fn err_texture_needs_2d(name: &str) -> String {
-    format!("{name}() needs a sampler2D, found a samplerCube")
 }
 
 #[cold]

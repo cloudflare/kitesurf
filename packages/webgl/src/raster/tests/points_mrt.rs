@@ -167,6 +167,14 @@ out float v_p;
 void main() { v_p = a_p; gl_Position = vec4(a_pos, 0.0, 1.0); }
 "#;
 
+pub(super) const VS_P_FLAT: &str = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+in float a_p;
+flat out float v_p;
+void main() { v_p = a_p; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+
 pub(super) const FS_P: &str = r#"#version 300 es
 precision highp float;
 in float v_p;
@@ -184,7 +192,7 @@ void main() { fragColor = vec4(v_p, 0.0, 0.0, 1.0); }
 #[test]
 pub(super) fn perspective_correct_and_flat_varyings() {
     let smooth = program2(VS_P, FS_P);
-    let flat = program2(VS_P, FS_P_FLAT);
+    let flat = program2(VS_P_FLAT, FS_P_FLAT);
     assert_eq!(smooth.total_varying_slots, 1);
     assert_eq!(smooth.flat_varying_mask, 0);
     assert_eq!(flat.flat_varying_mask & 1, 1);

@@ -24,6 +24,13 @@ impl Compiler {
             let start = self.toks.pos;
             let quals = self.qualifiers()?;
             if quals.invariant
+                && (quals.uniform
+                    || quals.attribute
+                    || (quals.input && self.stage == ShaderStage::Vertex))
+            {
+                return Err("'invariant' can only qualify shader outputs and varyings".into());
+            }
+            if quals.invariant
                 && !quals.uniform
                 && !quals.varying
                 && !quals.input
@@ -43,7 +50,7 @@ impl Compiler {
                 continue;
             }
             if quals.uniform
-                && matches!(self.toks.peek(), Tok::Ident(_))
+                && matches!(self.toks.peek(), Tok::Ident(s) if s != "struct")
                 && *self.toks.peek_at(1) == Tok::LBrace
             {
                 self.uniform_block(&quals)?;
@@ -776,6 +783,9 @@ impl Compiler {
                     self.resolve_sampler_precision(type_name, kind, quals.precision)?,
                 )?;
             } else {
+                if let Some(sig) = self.struct_type_signature(&ty, true) {
+                    self.uniform_structs.push((name.clone(), sig));
+                }
                 let unsigned = Self::is_unsigned_name(type_name);
                 let value =
                     self.flatten_uniform_value(name.clone(), &ty, None, precision, unsigned)?;
@@ -899,6 +909,41 @@ impl Compiler {
         }
     }
 
+    fn validate_varying_type(
+        &self,
+        ty: &Ty,
+        quals: &Qualifiers,
+        direction: &str,
+    ) -> Result<(), String> {
+        let elem = elem_of(ty);
+        match self.version {
+            Version::Essl100 => {
+                if matches!(elem, Ty::Vec(Kind::Int | Kind::Bool, _)) {
+                    return Err(format!(
+                        "a GLSL ES 1.00 varying {direction} must be floating-point, found {ty}"
+                    ));
+                }
+            }
+            Version::Essl300 => match elem {
+                Ty::Vec(Kind::Bool, _) => {
+                    return Err(format!("a varying {direction} cannot be boolean"));
+                }
+                Ty::Vec(Kind::Int, _) if !quals.flat => {
+                    return Err(format!(
+                        "an integer varying {direction} must be qualified 'flat'"
+                    ));
+                }
+                Ty::Struct { .. } if self.type_contains_array(elem) => {
+                    return Err(format!(
+                        "a struct varying {direction} cannot contain an array"
+                    ));
+                }
+                _ => {}
+            },
+        }
+        Ok(())
+    }
+
     fn varying_out_declaration(
         &mut self,
         type_name: &str,
@@ -916,6 +961,8 @@ impl Compiler {
             let array = self.array_suffix()?;
             let (ty, len) = self.apply_array(ty, array, None)?;
             self.check_lanes(&ty, || format!("varying '{name}'"))?;
+            self.validate_varying_type(&ty, quals, "output")?;
+            let struct_sig = self.struct_type_signature(&ty, false);
             let slot = self.varying_slots;
             let count =
                 u16::try_from(ty.lanes()).map_err(|_| "varying is too large".to_string())?;
@@ -933,6 +980,8 @@ impl Compiler {
                 is_invariant: quals.invariant
                     || (self.global_invariant && self.stage == ShaderStage::Vertex),
                 slot_start: slot,
+                struct_sig,
+                scalar_count: count,
             });
             let value = self.b.alloc(&ty);
             if unsigned {
@@ -969,6 +1018,8 @@ impl Compiler {
             let array = self.array_suffix()?;
             let (ty, len) = self.apply_array(ty, array, None)?;
             self.check_lanes(&ty, || format!("varying '{name}'"))?;
+            self.validate_varying_type(&ty, quals, "input")?;
+            let struct_sig = self.struct_type_signature(&ty, false);
             let slot = self.varying_slots;
             let count =
                 u16::try_from(ty.lanes()).map_err(|_| "varying is too large".to_string())?;
@@ -984,6 +1035,8 @@ impl Compiler {
                 flat: quals.flat,
                 is_invariant: quals.invariant,
                 slot_start: slot,
+                struct_sig,
+                scalar_count: count,
             });
             let value = self.b.load_input(&ty, slot);
             if unsigned {
@@ -1243,6 +1296,10 @@ impl Compiler {
         &mut self,
         uses: &BuiltinUses,
     ) -> Result<(), String> {
+        // Matches `MAX_COMBINED_TEXTURE_IMAGE_UNITS` reported by `gl.getParameter`.
+        const MAX_COMBINED_TEXTURE_IMAGE_UNITS: f32 = 32.0;
+        let max_combined_texture_image_units =
+            MAX_COMBINED_TEXTURE_IMAGE_UNITS.max(MAX_SAMPLERS as f32);
         let limits = [
             (
                 "gl_MaxVertexAttribs",
@@ -1255,8 +1312,13 @@ impl Compiler {
                 uses.max_texture_image_units,
             ),
             (
-                "gl_MaxCombinedTextureImageUnits",
+                "gl_MaxVertexTextureImageUnits",
                 MAX_SAMPLERS as f32,
+                uses.max_vertex_texture_image_units,
+            ),
+            (
+                "gl_MaxCombinedTextureImageUnits",
+                max_combined_texture_image_units,
                 uses.max_combined_texture_image_units,
             ),
             (
@@ -1282,6 +1344,26 @@ impl Compiler {
                 "gl_MaxVaryingVectors",
                 (MAX_VARYING_SLOTS / 4) as f32,
                 uses.max_varying_vectors,
+            ),
+            (
+                "gl_MaxVertexOutputVectors",
+                16.0,
+                uses.max_vertex_output_vectors,
+            ),
+            (
+                "gl_MaxFragmentInputVectors",
+                16.0,
+                uses.max_fragment_input_vectors,
+            ),
+            (
+                "gl_MinProgramTexelOffset",
+                -8.0,
+                uses.min_program_texel_offset,
+            ),
+            (
+                "gl_MaxProgramTexelOffset",
+                7.0,
+                uses.max_program_texel_offset,
             ),
         ];
         for (name, value, used) in limits {
@@ -1388,6 +1470,9 @@ impl Compiler {
                     }
                     b"gl_MaxVertexAttribs" => uses.max_vertex_attribs = true,
                     b"gl_MaxTextureImageUnits" => uses.max_texture_image_units = true,
+                    b"gl_MaxVertexTextureImageUnits" => {
+                        uses.max_vertex_texture_image_units = true;
+                    }
                     b"gl_MaxCombinedTextureImageUnits" => {
                         uses.max_combined_texture_image_units = true;
                     }
@@ -1395,6 +1480,10 @@ impl Compiler {
                     b"gl_MaxVertexUniformVectors" => uses.max_vertex_uniform_vectors = true,
                     b"gl_MaxFragmentUniformVectors" => uses.max_fragment_uniform_vectors = true,
                     b"gl_MaxVaryingVectors" => uses.max_varying_vectors = true,
+                    b"gl_MaxVertexOutputVectors" => uses.max_vertex_output_vectors = true,
+                    b"gl_MaxFragmentInputVectors" => uses.max_fragment_input_vectors = true,
+                    b"gl_MinProgramTexelOffset" => uses.min_program_texel_offset = true,
+                    b"gl_MaxProgramTexelOffset" => uses.max_program_texel_offset = true,
                     b"gl_DepthRange" => uses.depth_range = true,
                     b"gl_FragData"
                         if self.version == Version::Essl100
@@ -1549,8 +1638,14 @@ impl Compiler {
     /// Parses `struct Name { fields }` and defines its type, leaving the cursor after `}`.
     fn struct_definition(&mut self) -> Result<(String, Ty), String> {
         self.advance();
-        let name = self.toks.expect_ident()?;
-        validate_user_ident(&name, self.version, self.ident_limit)?;
+        let name = if *self.toks.peek() == Tok::LBrace {
+            self.anon_structs += 1;
+            format!("__anon_struct{}", self.anon_structs)
+        } else {
+            let name = self.toks.expect_ident()?;
+            validate_user_ident(&name, self.version, self.ident_limit)?;
+            name
+        };
         self.toks.expect(&Tok::LBrace)?;
         let mut fields = Vec::new();
         while *self.toks.peek() != Tok::RBrace && !self.toks.at_end() {
@@ -1618,7 +1713,9 @@ impl Compiler {
             let suffix = self.array_suffix()?;
             let saved_sequence = self.sequence_non_const;
             self.sequence_non_const = false;
+            let mut init_start = self.toks.pos;
             let init = if self.toks.eat(&Tok::Eq) {
+                init_start = self.toks.pos;
                 if global {
                     self.validate_global_initializer()?;
                 }
@@ -1626,9 +1723,15 @@ impl Compiler {
             } else {
                 None
             };
+            let init_end = self.toks.pos;
             let saw_sequence = std::mem::replace(&mut self.sequence_non_const, saved_sequence);
-            if constant && self.version == Version::Essl300 && saw_sequence {
-                return Err(format!("const '{var}' needs a constant expression"));
+            if constant {
+                if saw_sequence {
+                    return Err(format!("const '{var}' needs a constant expression"));
+                }
+                if init.is_some() {
+                    self.validate_const_initializer(init_start, init_end, &var)?;
+                }
             }
             let (var_ty, _) = self.apply_array(ty, suffix, init.as_ref())?;
             self.check_lanes(&var_ty, || format!("'{var}'"))?;
@@ -1644,6 +1747,75 @@ impl Compiler {
                 return self.toks.expect(&Tok::Semi);
             }
         }
+    }
+
+    /// Rejects a `const` initializer that reads mutable variables, uniforms, stage inputs,
+    /// function parameters or calls a non-constant function.
+    pub(super) fn validate_const_initializer(
+        &self,
+        start: usize,
+        end: usize,
+        name: &str,
+    ) -> Result<(), String> {
+        let needs_const = || format!("const '{name}' needs a constant expression");
+        let mut i = start;
+        while i < end {
+            let tok = self.toks.tok(i);
+            if super::expr::is_assignment_op(tok) {
+                return Err(needs_const());
+            }
+            if let Tok::Ident(word) = tok {
+                let ident = word.as_str();
+                if i > start && *self.toks.tok(i - 1) == Tok::Dot {
+                    i += 1;
+                    continue;
+                }
+                if *self.toks.tok(i + 1) == Tok::LParen {
+                    if self.function_overloads(ident).is_some()
+                        || super::expr::is_texture_function(ident)
+                        || is_non_const_builtin(ident)
+                    {
+                        return Err(needs_const());
+                    }
+                } else if *self.toks.tok(i + 1) == Tok::LBracket
+                    && self.try_type_named(ident)?.is_some()
+                {
+                    // Array constructor `T[...](...)`.
+                } else if ident == "true" || ident == "false" {
+                } else if self.try_type_named(ident)?.is_some() {
+                    // Type keyword in a constructor or array type.
+                } else if let Some(binding) = self.b.lookup_ref(ident) {
+                    let field_parent = self
+                        .uniforms
+                        .iter()
+                        .any(|u| u.name == ident || u.name.starts_with(&format!("{ident}.")));
+                    let is_stage_input = self.attribs.iter().any(|a| a.name == ident)
+                        || self.varyings.iter().any(|v| v.name == ident)
+                        || self.samplers.iter().any(|(s, _)| s == ident)
+                        || self
+                            .samplers
+                            .iter()
+                            .any(|(s, _)| s.starts_with(&format!("{ident}.")));
+                    let is_param = self.frames.last().is_some_and(|frame| {
+                        self.functions.iter().any(|(_, overloads)| {
+                            overloads.iter().any(|f| {
+                                f.body == frame.body && f.params.iter().any(|p| p.name == ident)
+                            })
+                        })
+                    });
+                    if binding.mutable || field_parent || is_stage_input || is_param {
+                        return Err(needs_const());
+                    }
+                } else if is_non_const_builtin(ident)
+                    || super::expr::is_texture_function(ident)
+                    || ident == "gl_DepthRange"
+                {
+                    return Err(needs_const());
+                }
+            }
+            i += 1;
+        }
+        Ok(())
     }
 
     /// Rejects global initializers that perform calls, writes, or read non-constant inputs.
@@ -1724,6 +1896,7 @@ impl Compiler {
 
     pub(crate) fn qualifiers(&mut self) -> Result<Qualifiers, String> {
         let mut q = Qualifiers::default();
+        let mut last_rank = 0u8;
         loop {
             let action = match self.toks.peek() {
                 Tok::Ident(word) => match word.as_bytes() {
@@ -1746,6 +1919,24 @@ impl Compiler {
                 },
                 _ => return Ok(q),
             };
+            let rank = match action {
+                8 => 1,
+                7 | 9 => 2,
+                1..=6 => 3,
+                11 => 4,
+                _ => 0,
+            };
+            if rank != 0 {
+                if rank < last_rank {
+                    return Err("type qualifiers are out of order".into());
+                }
+                last_rank = rank;
+            }
+            if (1..=6).contains(&action)
+                && (q.constant || q.uniform || q.output || q.input || q.varying || q.attribute)
+            {
+                return Err("a declaration has more than one storage qualifier".into());
+            }
             match action {
                 1 => q.constant = true,
                 2 => q.uniform = true,
@@ -1823,12 +2014,9 @@ impl Compiler {
                     .const_int(&v)
                     .ok_or("layout location must be a constant")?;
                 q.location = Some(u32::try_from(location).map_err(|_| "negative layout location")?);
-            } else if matches!(self.toks.peek(), Tok::Ident(_)) {
-                // Unknown layout qualifiers (`index`, `binding`, ...) are accepted and ignored.
-                self.advance();
-                if self.toks.eat(&Tok::Eq) {
-                    self.expr()?;
-                }
+            } else if let Tok::Ident(word) = self.toks.peek() {
+                let word = word.as_str().to_string();
+                return Err(format!("unknown layout qualifier '{word}'"));
             } else {
                 return self.toks.expect_ident().map(|_| ());
             }

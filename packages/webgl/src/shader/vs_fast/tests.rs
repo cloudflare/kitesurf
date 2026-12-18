@@ -410,6 +410,67 @@ fn instance_coefficients_rebind_per_instance() {
 }
 
 #[test]
+fn cross_with_attribute_operands_matches_the_vm_bit_for_bit() {
+    const FS_CROSS: &str = r#"
+        precision highp float;
+        varying vec3 v_cross;
+        void main() { gl_FragColor = vec4(v_cross, 1.0); }
+    "#;
+    const VS_CROSS: &str = r#"
+        precision highp float;
+        attribute vec3 a;
+        attribute vec3 b;
+        varying vec3 v_cross;
+        void main() {
+            v_cross = cross(a, b);
+            gl_Position = vec4(a, 1.0);
+        }
+    "#;
+    let prog = program_with(VS_CROSS, FS_CROSS, &[("a", 0), ("b", 1)]);
+    let kernel = VsFastKernel::detect(&prog.vs).expect("kernel detects cross");
+    let uniforms = uniform_array(&prog, &[]);
+    let plan = kernel.prepare(&uniforms).expect("plan prepares cross");
+    let mut inputs = [Lane16::zero(); 64];
+    inputs[0] = Lane16::from_array(core::array::from_fn(|l| l as f32 * 0.37 - 2.0));
+    inputs[1] = Lane16::from_array(core::array::from_fn(|l| l as f32 * -0.21 + 1.5));
+    inputs[2] = Lane16::from_array(core::array::from_fn(|l| l as f32 * 0.13 - 0.7));
+    inputs[3] = Lane16::from_array(core::array::from_fn(|l| l as f32 * 0.29 + 0.4));
+    inputs[4] = Lane16::from_array(core::array::from_fn(|l| l as f32 * -0.41 - 1.1));
+    inputs[5] = Lane16::from_array(core::array::from_fn(|l| l as f32 * 0.17 + 2.2));
+    let slots = vert_out::VARYING_BASE as usize + prog.total_varying_slots as usize;
+    let mut vm = ShaderVm::new();
+    vm.init_draw(&prog.vs, &uniforms, &NullSampler);
+    let mut expected = vec![Lane16::zero(); slots];
+    let builtins = VertexBuiltins {
+        vertex_id: Lane16::zero(),
+        instance_id: Lane16::zero(),
+    };
+    vm.exec_vertex(
+        &prog.vs,
+        &uniforms,
+        &NullSampler,
+        &builtins,
+        &inputs,
+        &mut expected,
+    );
+    let mut actual = vec![Lane16::zero(); slots];
+    plan.exec_16(&inputs, &mut actual);
+    for slot in 0..slots {
+        let want = expected[slot].to_array();
+        let got = actual[slot].to_array();
+        for lane in 0..16 {
+            assert_eq!(
+                want[lane].to_bits(),
+                got[lane].to_bits(),
+                "slot {slot} lane {lane}: {} vs {}",
+                want[lane],
+                got[lane]
+            );
+        }
+    }
+}
+
+#[test]
 fn narrow_bilinear_product_matches_the_vm() {
     const VS: &str = r#"
             precision highp float;

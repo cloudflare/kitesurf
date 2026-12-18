@@ -300,6 +300,10 @@ pub struct VaryingDesc {
     pub is_invariant: bool,
     /// Scalar varying slot index (`0..MAX_VARYING_SLOTS`).
     pub slot_start: u16,
+    /// Canonical struct type signature for a struct varying, compared across stages.
+    pub struct_sig: Option<String>,
+    /// Total scalar slots this varying occupies (including struct fields and arrays).
+    pub scalar_count: u16,
 }
 
 /// Recognized trivial fragment shader patterns that the rasterizer can fast-path without the VM.
@@ -326,6 +330,8 @@ pub struct ShaderReflection {
     pub varyings: Vec<VaryingDesc>,
     /// Fragment color outputs with their base locations and array lengths.
     pub color_outputs: Vec<FragOutputDesc>,
+    /// Top-level struct uniform names paired with their canonical struct type signatures.
+    pub uniform_structs: Vec<(String, String)>,
     /// Total number of `f32` uniform slots referenced by this stage.
     pub uniform_f32_count: u16,
     /// Total sampler slots referenced (`0..=MAX_SAMPLERS`).

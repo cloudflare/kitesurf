@@ -935,15 +935,12 @@ impl Builder {
                 (Ty::Mat { cols, rows }, from) if from.is_scalar() => {
                     let s = self.convert(arg, Kind::Float).lane(0);
                     let zero = self.const_f32(0.0).lane(0);
-                    let lanes: Vec<u16> = (0..(*cols as usize) * (*rows as usize))
-                        .map(|i| {
-                            if i % (*rows as usize + 1) == 0 {
-                                s
-                            } else {
-                                zero
-                            }
-                        })
-                        .collect();
+                    let mut lanes = Vec::with_capacity((*cols as usize) * (*rows as usize));
+                    for c in 0..*cols {
+                        for r in 0..*rows {
+                            lanes.push(if c == r { s } else { zero });
+                        }
+                    }
                     return Ok(Val::owned(ty.clone(), arg.origin.shared(), lanes));
                 }
                 (Ty::Vec(..), from) if from.is_scalar() => {

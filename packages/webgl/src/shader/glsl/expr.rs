@@ -235,6 +235,18 @@ impl Compiler {
                 _ => None,
             };
             if let Some(op) = op {
+                let reserved = match self.toks.peek() {
+                    Tok::PercentEq => Some("the '%=' operator"),
+                    Tok::AmpEq => Some("the '&=' operator"),
+                    Tok::PipeEq => Some("the '|=' operator"),
+                    Tok::CaretEq => Some("the '^=' operator"),
+                    Tok::ShlEq => Some("the '<<=' operator"),
+                    Tok::ShrEq => Some("the '>>=' operator"),
+                    _ => None,
+                };
+                if let Some(what) = reserved {
+                    self.require_es3(what)?;
+                }
                 self.advance();
                 let rhs = self.assign()?;
                 match op {
@@ -267,18 +279,8 @@ impl Compiler {
                 }
                 return self.b.load(&place);
             }
-            let step = match self.toks.peek() {
-                Tok::PlusPlus => Some(true),
-                Tok::MinusMinus => Some(false),
-                _ => None,
-            };
-            if let Some(up) = step {
-                self.advance();
-                let current = self.b.load(&place)?;
-                let old = self.b.copy(&current);
-                self.step(&place, up)?;
-                return Ok(old);
-            }
+            // Postfix increment is a postfix expression, so higher-precedence operators may
+            // follow it; `postfix` handles it after the full expression is parsed.
             self.toks.pos = start;
         }
         self.ternary()
@@ -953,7 +955,21 @@ impl Compiler {
     }
 
     fn postfix(&mut self) -> Result<Val, String> {
-        let mut v = self.primary()?;
+        let start = self.toks.pos;
+        let mut v = match self.place_path(true)? {
+            Some(place) if matches!(self.toks.peek(), Tok::PlusPlus | Tok::MinusMinus) => {
+                let up = *self.toks.peek() == Tok::PlusPlus;
+                self.advance();
+                let current = self.b.load(&place)?;
+                let old = self.b.copy(&current);
+                self.step(&place, up)?;
+                old
+            }
+            _ => {
+                self.toks.pos = start;
+                self.primary()?
+            }
+        };
         loop {
             match self.toks.peek() {
                 Tok::Dot => {
@@ -1322,6 +1338,24 @@ impl Compiler {
             args.push(self.assign()?);
         }
         self.toks.expect(&Tok::RParen)?;
+        if self.version == Version::Essl100 {
+            let bias_in_vertex = args.len() > 1
+                && self.stage == ShaderStage::Vertex
+                && matches!(
+                    name,
+                    "texture2D" | "textureCube" | "texture2DProj" | "textureProj"
+                );
+            let lod_in_fragment = self.stage == ShaderStage::Fragment
+                && matches!(name, "texture2DLod" | "textureCubeLod");
+            if bias_in_vertex {
+                return Err(format!(
+                    "{name} with a bias is only available in fragment shaders"
+                ));
+            }
+            if lod_in_fragment {
+                return Err(format!("{name} is only available in vertex shaders"));
+            }
+        }
         self.validate_texture_offset(name, kind, &args)?;
         let v = self.b.call_texture(name, slot, kind, &args)?;
         self.recycle_args(args);
@@ -1382,8 +1416,21 @@ impl Compiler {
                 name.push('.');
                 name.push_str(&field);
             } else if self.toks.eat(&Tok::LBracket) {
+                let start = self.toks.pos;
                 let index = self.expr()?;
+                let end = self.toks.pos;
                 self.toks.expect(&Tok::RBracket)?;
+                if self.version == Version::Essl300
+                    && (start..end).any(|i| {
+                        matches!(self.toks.tok(i), Tok::Ident(word)
+                            if self.unrolled_loop_vars.iter().any(|v| v == word.as_str()))
+                    })
+                {
+                    return Err(
+                        "GLSL ES 3.00 sampler array indices must be constant integral expressions"
+                            .into(),
+                    );
+                }
                 let i = self
                     .b
                     .const_int(&index)

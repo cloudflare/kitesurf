@@ -5547,3 +5547,241 @@ void main (void) {
 "#;
     compile_and_link(vs, fs).expect("bool uniform shaders link");
 }
+
+#[test]
+fn shader_validation_and_builtin_regressions() {
+    let mut fails = Vec::new();
+    macro_rules! check_fail {
+        ($name:expr, $src:expr, $stage:expr, $api:expr $(,)?) => {
+            if compile($src, $stage, $api).is_ok() {
+                fails.push(format!("{}: compiled but should fail", $name));
+            }
+        };
+    }
+    macro_rules! check_ok {
+        ($name:expr, $src:expr, $stage:expr, $api:expr $(,)?) => {
+            if let Err(e) = compile($src, $stage, $api) {
+                fails.push(format!("{}: failed: {e}", $name));
+            }
+        };
+    }
+    let v = ShaderStage::Vertex;
+    let f = ShaderStage::Fragment;
+    let g1 = GlApi::WebGl1;
+    let g2 = GlApi::WebGl2;
+    check_ok!(
+        "while_pp",
+        "#version 300 es\nprecision highp float;\nout vec4 c;\nvoid main(){ int i = 0; while (i++ < 3); c = vec4(1.0); }\n",
+        f, g2,
+    );
+    check_fail!(
+        "const_uniform",
+        "precision mediump float;\nuniform float u;\nvoid main(){ const float c = u; gl_FragColor = vec4(c); }\n",
+        f, g1,
+    );
+    check_fail!(
+        "const_variable",
+        "precision mediump float;\nvoid main(){ float x = 1.0; const float c = x; gl_FragColor = vec4(c); }\n",
+        f, g1,
+    );
+    check_fail!(
+        "const_param",
+        "precision mediump float;\nfloat func(const float p){ const float c = p; return c; }\nvoid main(){ gl_FragColor = vec4(func(1.0)); }\n",
+        f, g1,
+    );
+    check_fail!(
+        "const_func",
+        "precision mediump float;\nfloat func(){ return 1.0; }\nvoid main(){ const float c = func(); gl_FragColor = vec4(c); }\n",
+        f, g1,
+    );
+    check_ok!(
+        "const_const",
+        "precision mediump float;\nvoid main(){ const float a = 10.0; const float b = a; gl_FragColor = vec4(b); }\n",
+        f, g1,
+    );
+    check_fail!(
+        "qual_order",
+        "precision mediump float;\nvoid main(){ mediump uniform float x; gl_FragColor = vec4(x); }\n",
+        f, g1,
+    );
+    check_fail!(
+        "invariant_attr",
+        "invariant attribute mediump float val;\nvoid main(){ gl_Position = vec4(val); }\n",
+        v,
+        g1,
+    );
+    check_fail!(
+        "invariant_uniform",
+        "invariant uniform mediump float val;\nvoid main(){ gl_Position = vec4(val); }\n",
+        v,
+        g1,
+    );
+    check_fail!(
+        "reserved_image",
+        "#version 300 es\nprecision mediump float;\nout vec4 c;\nvoid main(){ float image1DShadow = 1.0; c = vec4(image1DShadow); }\n",
+        f, g2,
+    );
+    check_fail!(
+        "essl1_mod_eq",
+        "precision mediump float;\nvoid main(){ int x = 3; x %= 2; gl_FragColor = vec4(float(x)); }\n",
+        f, g1,
+    );
+    check_fail!(
+        "essl1_shift_eq",
+        "precision mediump float;\nvoid main(){ int x = 3; x <<= 2; gl_FragColor = vec4(float(x)); }\n",
+        f, g1,
+    );
+    check_fail!(
+        "essl1_bias_vs",
+        "precision mediump float;\nuniform sampler2D s;\nvoid main(){ gl_Position = texture2D(s, vec2(0.0), 1.0); }\n",
+        v, g1,
+    );
+    check_fail!(
+        "essl1_lod_fs",
+        "precision mediump float;\nuniform sampler2D s;\nvoid main(){ gl_FragColor = texture2DLod(s, vec2(0.0), 1.0); }\n",
+        f, g1,
+    );
+    check_fail!(
+        "shadow_offset",
+        "#version 300 es\nprecision highp float;\nuniform sampler2DArrayShadow s;\nout vec4 c;\nvoid main(){ c = vec4(textureOffset(s, vec4(0.0), ivec2(1))); }\n",
+        f, g2,
+    );
+    check_fail!(
+        "switch_dup",
+        "#version 300 es\nprecision highp float;\nout vec4 c;\nvoid main(){ int x = 1; switch (x) { case 1: c = vec4(1.0); break; case 1: c = vec4(0.0); break; } }\n",
+        f, g2,
+    );
+    check_fail!(
+        "switch_dup_default",
+        "#version 300 es\nprecision highp float;\nout vec4 c;\nvoid main(){ int x = 1; switch (x) { default: c = vec4(1.0); break; default: c = vec4(0.0); break; } }\n",
+        f, g2,
+    );
+    check_fail!(
+        "switch_nonconst",
+        "#version 300 es\nprecision highp float;\nout vec4 c;\nvoid main(){ int x = 1; int y = 2; switch (x) { case y: c = vec4(1.0); break; } }\n",
+        f, g2,
+    );
+    check_fail!(
+        "switch_pre",
+        "#version 300 es\nprecision highp float;\nout vec4 c;\nvoid main(){ int x = 1; switch (x) { x = 2; case 1: c = vec4(1.0); break; } }\n",
+        f, g2,
+    );
+    check_fail!(
+        "varying_int_g1",
+        "precision mediump float;\nvarying int v;\nvoid main(){ v = 1; gl_Position = vec4(0.0); }\n",
+        v, g1,
+    );
+    check_fail!(
+        "varying_bool_g1",
+        "precision mediump float;\nvarying bool v;\nvoid main(){ v = true; gl_Position = vec4(0.0); }\n",
+        v, g1,
+    );
+    check_fail!(
+        "varying_int_g2_noflat",
+        "#version 300 es\nprecision highp float;\nout int v;\nvoid main(){ v = 1; gl_Position = vec4(0.0); }\n",
+        v, g2,
+    );
+    check_ok!(
+        "varying_int_g2_flat",
+        "#version 300 es\nprecision highp float;\nflat out int v;\nvoid main(){ v = 1; gl_Position = vec4(0.0); }\n",
+        v, g2,
+    );
+    check_fail!(
+        "varying_bool_g2",
+        "#version 300 es\nprecision highp float;\nflat out bool v;\nvoid main(){ v = true; gl_Position = vec4(0.0); }\n",
+        v, g2,
+    );
+    check_fail!(
+        "varying_struct_array",
+        "#version 300 es\nprecision highp float;\nstruct S { float a[3]; };\nout S v;\nvoid main(){ v.a[0] = 1.0; gl_Position = vec4(0.0); }\n",
+        v, g2,
+    );
+    check_fail!(
+        "sampler_loop_g2",
+        "#version 300 es\nprecision highp float;\nuniform sampler2D s[2];\nin vec2 uv;\nout vec4 c;\nvoid main(){ for (int i = 0; i < 2; i++) { c = texture(s[i], uv); } }\n",
+        f, g2,
+    );
+    check_ok!(
+        "sampler_const_g2",
+        "#version 300 es\nprecision highp float;\nuniform sampler2D s[2];\nin vec2 uv;\nout vec4 c;\nvoid main(){ c = texture(s[1], uv); }\n",
+        f, g2,
+    );
+    // struct varying/uniform mismatches link
+    let vs_struct_var = "#version 300 es\nprecision highp float;\nstruct S { float a; vec2 b; };\nout S v;\nvoid main(){ v.a = 1.0; v.b = vec2(0.0); gl_Position = vec4(0.0); }\n";
+    let fs_struct_var = "#version 300 es\nprecision highp float;\nstruct S { float a; vec3 b; };\nin S v;\nout vec4 c;\nvoid main(){ c = vec4(v.a, v.b); }\n";
+    if compile_and_link(vs_struct_var, fs_struct_var).is_ok() {
+        fails.push("struct_varying_mismatch linked".into());
+    }
+    let vs_u = "#version 300 es\nprecision highp float;\nstruct info { vec4 pos; };\nuniform info uni;\nvoid main(){ gl_Position = uni.pos; }\n";
+    let fs_u_name = "#version 300 es\nprecision highp float;\nstruct info2 { vec4 pos; };\nuniform info2 uni;\nin vec4 p;\nout vec4 c;\nvoid main(){ c = uni.pos; }\n";
+    if compile_and_link(vs_u, fs_u_name).is_ok() {
+        fails.push("struct_uniform_name_mismatch linked".into());
+    }
+    let fs_u_field = "#version 300 es\nprecision highp float;\nstruct info { vec4 pos1; };\nuniform info uni;\nout vec4 c;\nvoid main(){ c = uni.pos1; }\n";
+    if compile_and_link(vs_u, fs_u_field).is_ok() {
+        fails.push("struct_uniform_field_mismatch linked".into());
+    }
+    let vs_flat = "#version 300 es\nprecision highp float;\nflat out float v;\nvoid main(){ v = 1.0; gl_Position = vec4(0.0); }\n";
+    let fs_smooth = "#version 300 es\nprecision highp float;\nin float v;\nout vec4 c;\nvoid main(){ c = vec4(v); }\n";
+    if compile_and_link(vs_flat, fs_smooth).is_ok() {
+        fails.push("interpolation mismatch linked".into());
+    }
+    // unnamed struct uniform (ESSL1) must compile/link
+    let vs_unnamed = "uniform struct { float f; vec4 v; } u_struct;\nvoid main(){ gl_Position = u_struct.f * u_struct.v; }\n";
+    check_ok!("unnamed_struct_vs", vs_unnamed, v, g1);
+
+    // ESSL 3.00 texture overloads: cube gradients, projective 3D and offset-bias forms.
+    let tex_shaders = [
+        (
+            "cube_grad",
+            "#version 300 es\nprecision highp float;\nuniform samplerCube s;\nin vec3 d;\nout vec4 c;\nvoid main(){ c = textureGrad(s, d, d, d); }\n",
+        ),
+        (
+            "proj_bias",
+            "#version 300 es\nprecision highp float;\nuniform sampler2D s;\nin vec3 p;\nout vec4 c;\nvoid main(){ c = textureProj(s, p, 1.0); }\n",
+        ),
+        (
+            "proj_3d",
+            "#version 300 es\nprecision highp float;\nprecision highp sampler3D;\nuniform sampler3D s;\nin vec4 p;\nout vec4 c;\nvoid main(){ c = textureProj(s, p) + textureProj(s, p, 1.0) + textureProjLod(s, p, 1.0) + textureProjGrad(s, p, p.xyz, p.xyz); }\n",
+        ),
+        (
+            "offset_bias",
+            "#version 300 es\nprecision highp float;\nuniform sampler2D s;\nin vec2 uv;\nout vec4 c;\nvoid main(){ c = textureOffset(s, uv, ivec2(1), 1.0) + textureProjOffset(s, vec3(uv, 1.0), ivec2(1), 1.0); }\n",
+        ),
+        (
+            "grad_offset",
+            "#version 300 es\nprecision highp float;\nprecision highp sampler3D;\nuniform sampler3D s;\nin vec3 uv;\nout vec4 c;\nvoid main(){ c = textureGradOffset(s, uv, uv, uv, ivec3(1)) + textureLodOffset(s, uv, 1.0, ivec3(1)) + textureProjGradOffset(s, vec4(uv, 1.0), uv, uv, ivec3(1)) + textureProjLodOffset(s, vec4(uv, 1.0), 1.0, ivec3(1)); }\n",
+        ),
+    ];
+    for (name, src) in tex_shaders {
+        check_ok!(name, src, f, g2);
+    }
+    // scalar to mat4x2 diagonal
+    let mat_src = "#version 300 es\nprecision highp float;\nout vec4 c;\nvoid main(){ mat4x2 m = mat4x2(2.0); c = vec4(m[0][0], m[1][1], m[2][0], m[0][1]); }\n";
+    match compile(mat_src, f, g2) {
+        Ok(_) => {
+            let out = run_fragment_uniforms(mat_src, g2, &[], &NullSampler);
+            let a = [0, 1, 2, 3].map(|i| out[0][i].to_array()[0]);
+            if a != [2.0, 2.0, 0.0, 0.0] {
+                fails.push(format!("mat4x2(2.0) got {a:?}"));
+            }
+        }
+        Err(e) => fails.push(format!("mat4x2 ctor: {e}")),
+    }
+    // builtin constants values
+    let const_src = "#version 300 es\nprecision highp float;\nout vec4 c;\nvoid main(){ c = vec4(float(gl_MaxVertexTextureImageUnits), float(gl_MaxCombinedTextureImageUnits), float(gl_MaxVertexOutputVectors), float(gl_MaxFragmentInputVectors)); }\n";
+    match compile(const_src, f, g2) {
+        Ok(_) => {
+            let out = run_fragment_uniforms(const_src, g2, &[], &NullSampler);
+            let a = [0, 1, 2, 3].map(|i| out[0][i].to_array()[0]);
+            if a != [16.0, 32.0, 16.0, 16.0] {
+                fails.push(format!("builtin consts got {a:?}"));
+            }
+        }
+        Err(e) => fails.push(format!("builtin consts: {e}")),
+    }
+    for fail in &fails {
+        eprintln!("DIAG: {fail}");
+    }
+    assert!(fails.is_empty(), "{} diag failures", fails.len());
+}

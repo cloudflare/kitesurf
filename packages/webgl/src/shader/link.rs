@@ -628,7 +628,7 @@ fn link_varyings(
     let mut flat_mask: u64 = 0;
 
     for (vi, v) in vs.reflection.varyings.iter().enumerate() {
-        let count = (v.ty.scalar_count() as u32 * v.array_len.max(1)) as u16;
+        let count = v.scalar_count;
         let Some(index) = fs
             .reflection
             .varyings
@@ -670,8 +670,21 @@ fn link_varyings(
             continue;
         };
         let f = &fs.reflection.varyings[index];
-        if v.ty != f.ty || v.array_len != f.array_len {
+        if v.ty != f.ty
+            || v.array_len != f.array_len
+            || v.struct_sig != f.struct_sig
+            || v.scalar_count != f.scalar_count
+        {
             return fail_varying_type(err, &v.name, v.ty, f.ty);
+        }
+        if vs.reflection.glsl_version == 300 && v.flat != f.flat {
+            err.clear();
+            let _ = write!(
+                err,
+                "varying '{}' has different interpolation qualifiers in the two stages",
+                v.name
+            );
+            return false;
         }
         if vs.reflection.glsl_version == 100 && v.is_invariant != f.is_invariant {
             return fail_varying_invariance(err, &v.name);
@@ -711,7 +724,7 @@ fn link_varyings(
         .iter()
         .enumerate()
         .find(|(i, f)| {
-            let count = (f.ty.scalar_count() as u32 * f.array_len.max(1)) as u16;
+            let count = f.scalar_count;
             linked_fs[*i].is_none() && loaded_slots & slot_range_mask(f.slot_start, count) != 0
         })
         .map(|(_, f)| f)
@@ -959,6 +972,66 @@ fn merge_uniforms(
 ) -> bool {
     out.clear();
     out.reserve(vs.reflection.uniforms.len() + fs.reflection.uniforms.len());
+    for (root, sig) in &vs.reflection.uniform_structs {
+        match fs
+            .reflection
+            .uniform_structs
+            .iter()
+            .find(|(n, _)| n == root)
+        {
+            Some((_, other)) if other != sig => {
+                return set_error_named(
+                    err,
+                    "uniform struct '",
+                    root,
+                    "' has different types or precision in the two stages",
+                );
+            }
+            None if fs
+                .reflection
+                .uniforms
+                .iter()
+                .any(|u| u.name == *root || u.name.starts_with(&format!("{root}."))) =>
+            {
+                return set_error_named(
+                    err,
+                    "uniform struct '",
+                    root,
+                    "' has different types or precision in the two stages",
+                );
+            }
+            _ => {}
+        }
+    }
+    for (root, sig) in &fs.reflection.uniform_structs {
+        if let Some((_, other)) = vs
+            .reflection
+            .uniform_structs
+            .iter()
+            .find(|(n, _)| n == root)
+        {
+            if other != sig {
+                return set_error_named(
+                    err,
+                    "uniform struct '",
+                    root,
+                    "' has different types or precision in the two stages",
+                );
+            }
+        } else if vs
+            .reflection
+            .uniforms
+            .iter()
+            .any(|u| u.name == *root || u.name.starts_with(&format!("{root}.")))
+        {
+            return set_error_named(
+                err,
+                "uniform struct '",
+                root,
+                "' has different types in the two stages",
+            );
+        }
+    }
     let mut by_key: HashMap<(Option<String>, String), usize> =
         HashMap::with_capacity(vs.reflection.uniforms.len() + fs.reflection.uniforms.len());
     for u in &vs.reflection.uniforms {
@@ -991,7 +1064,7 @@ fn merge_uniforms(
                     err,
                     "uniform '",
                     &u.name,
-                    "' has different types in the two stages",
+                    "' has different types or precision in the two stages",
                 );
             }
             if existing.precision != u.precision {
@@ -1265,6 +1338,8 @@ void main(){fragColor=vec4(v_uv,0.0,1.0);}
             flat: false,
             is_invariant: false,
             slot_start: 8,
+            struct_sig: None,
+            scalar_count: 4,
         });
         let program = link_raw(v, f, &[]).expect("link");
         assert!(program.varyings.iter().all(|v| v.name != "vUnused"));

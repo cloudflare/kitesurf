@@ -192,6 +192,9 @@ impl Compiler {
         if quals.uniform || quals.input || quals.output || quals.attribute || quals.varying {
             return Err("storage qualifiers are only allowed at global scope".into());
         }
+        if quals.invariant {
+            return Err("'invariant' is only allowed on global shader outputs and varyings".into());
+        }
         let (base, unsigned, signed_int) = match self.toks.peek() {
             Tok::Ident(type_name) => {
                 let unsigned = Self::is_unsigned_name(type_name);
@@ -220,7 +223,9 @@ impl Compiler {
             let needs_len = matches!(suffix, ArraySuffix::Unsized);
             let saved_sequence = self.sequence_non_const;
             self.sequence_non_const = false;
+            let mut init_start = self.toks.pos;
             let init = if self.toks.eat(&Tok::Eq) {
+                init_start = self.toks.pos;
                 if global {
                     self.validate_global_initializer()?;
                 }
@@ -228,9 +233,15 @@ impl Compiler {
             } else {
                 None
             };
+            let init_end = self.toks.pos;
             let saw_sequence = std::mem::replace(&mut self.sequence_non_const, saved_sequence);
-            if quals.constant && self.version == Version::Essl300 && saw_sequence {
-                return Err(format!("const '{name}' needs a constant expression"));
+            if quals.constant {
+                if saw_sequence {
+                    return Err(format!("const '{name}' needs a constant expression"));
+                }
+                if init.is_some() {
+                    self.validate_const_initializer(init_start, init_end, &name)?;
+                }
             }
             let (ty, _) = self.apply_array(&base, suffix, init.as_ref())?;
             self.check_lanes(&ty, || format!("'{name}'"))?;
@@ -669,7 +680,14 @@ impl Compiler {
     }
 
     /// Compiles the body once per trip, with the loop variable as a constant.
-    fn unrolled(&mut self, mut unroll: Unroll) -> Result<(), String> {
+    fn unrolled(&mut self, unroll: Unroll) -> Result<(), String> {
+        self.unrolled_loop_vars.push(unroll.name.clone());
+        let result = self.unrolled_inner(unroll);
+        self.unrolled_loop_vars.pop();
+        result
+    }
+
+    fn unrolled_inner(&mut self, mut unroll: Unroll) -> Result<(), String> {
         for i in 0..unroll.count {
             let v = f32::from_bits(unroll.values[i]);
             self.toks.pos = unroll.body;
@@ -786,6 +804,8 @@ impl Compiler {
     /// Records every `case` / `default` label.
     fn scan_cases(&mut self, open: usize, close: usize) -> Result<Vec<CaseLabel>, String> {
         let mut labels = Vec::new();
+        let mut seen_values = std::collections::HashSet::new();
+        let mut saw_default = false;
         let mut depth = 0i32;
         let mut i = open + 1;
         while i < close {
@@ -801,9 +821,30 @@ impl Compiler {
                     i += 1;
                     continue;
                 }
+                if labels.is_empty() && i != open + 1 {
+                    return Err("statements are not allowed before the first case label".into());
+                }
                 let is_default = matches!(self.toks.tok(i), Tok::Ident(s) if s == "default");
                 self.toks.pos = i + 1;
-                let value = if is_default { None } else { Some(self.expr()?) };
+                let value = if is_default {
+                    if saw_default {
+                        return Err("duplicate 'default' label in switch".into());
+                    }
+                    saw_default = true;
+                    None
+                } else {
+                    let value = self.expr()?;
+                    if !value.ty.is_scalar() || value.ty.kind() != Kind::Int {
+                        return Err("case label must be a constant integer expression".into());
+                    }
+                    let Some(constant) = self.b.const_int(&value) else {
+                        return Err("case label must be a constant integer expression".into());
+                    };
+                    if !seen_values.insert(constant) {
+                        return Err(format!("duplicate case label {constant} in switch"));
+                    }
+                    Some(value)
+                };
                 self.toks.expect(&Tok::Colon)?;
                 let body_start = self.toks.pos;
                 labels.push(CaseLabel {
@@ -815,6 +856,9 @@ impl Compiler {
             } else {
                 i += 1;
             }
+        }
+        if labels.is_empty() && open + 1 < close {
+            return Err("statements are not allowed before the first case label".into());
         }
         Ok(labels)
     }

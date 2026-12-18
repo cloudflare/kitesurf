@@ -466,11 +466,16 @@ struct BuiltinUses {
     frag_depth_ext: bool,
     max_vertex_attribs: bool,
     max_texture_image_units: bool,
+    max_vertex_texture_image_units: bool,
     max_combined_texture_image_units: bool,
     max_draw_buffers: bool,
     max_vertex_uniform_vectors: bool,
     max_fragment_uniform_vectors: bool,
     max_varying_vectors: bool,
+    max_vertex_output_vectors: bool,
+    max_fragment_input_vectors: bool,
+    min_program_texel_offset: bool,
+    max_program_texel_offset: bool,
     depth_range: bool,
     /// Constant indices written through `gl_FragData[i]`.
     frag_data: Vec<usize>,
@@ -502,6 +507,8 @@ pub(crate) struct Compiler {
     pub cleared: Vec<u16>,
     pub attribs: Vec<AttribDesc>,
     pub uniforms: Vec<UniformDesc>,
+    /// Top-level struct uniform names paired with canonical signatures for linking.
+    pub uniform_structs: Vec<(String, String)>,
     pub varyings: Vec<VaryingDesc>,
     pub uniform_f32: u16,
     pub sampler_count: u8,
@@ -543,6 +550,10 @@ pub(crate) struct Compiler {
     pub(super) void_regs: Vec<u16>,
     /// True when an ESSL 3.00 sequence expression was parsed in the current initializer.
     pub(super) sequence_non_const: bool,
+    /// Loop variables whose unrolled bodies are currently being compiled.
+    pub(super) unrolled_loop_vars: Vec<String>,
+    /// Counter for compiler-generated names of anonymous structs.
+    pub(super) anon_structs: u32,
 }
 
 impl Compiler {
@@ -577,6 +588,7 @@ impl Compiler {
             cleared: Vec::new(),
             attribs: Vec::new(),
             uniforms: Vec::with_capacity(8),
+            uniform_structs: Vec::new(),
             varyings: Vec::new(),
             uniform_f32: 0,
             sampler_count: 0,
@@ -602,6 +614,8 @@ impl Compiler {
             precisions: vec![PrecisionDefaults::for_stage(stage)],
             void_regs: Vec::new(),
             sequence_non_const: false,
+            unrolled_loop_vars: Vec::new(),
+            anon_structs: 0,
         }
     }
 
@@ -727,6 +741,63 @@ impl Compiler {
         })
     }
 
+    /// Canonical type spelling used to compare struct types across shader stages.
+    pub(super) fn struct_type_signature(&self, ty: &Ty, include_precision: bool) -> Option<String> {
+        let base = match ty {
+            Ty::Array { elem, .. } => elem.as_ref(),
+            other => other,
+        };
+        matches!(base, Ty::Struct { .. }).then(|| self.type_signature(ty, include_precision))
+    }
+
+    fn type_signature(&self, ty: &Ty, include_precision: bool) -> String {
+        match ty {
+            Ty::Vec(kind, n) => {
+                let base = match kind {
+                    Kind::Float => "float",
+                    Kind::Int => "int",
+                    Kind::Bool => "bool",
+                };
+                if *n == 1 {
+                    base.to_string()
+                } else {
+                    format!("{base}{n}")
+                }
+            }
+            Ty::Mat { cols, rows } => format!("mat{cols}x{rows}"),
+            Ty::Array { elem, len } => {
+                format!("{}[{len}]", self.type_signature(elem, include_precision))
+            }
+            Ty::Struct { .. } => {
+                let Some(def) = self.b.struct_def(ty) else {
+                    return "struct?".to_string();
+                };
+                let mut sig = def.name.clone();
+                sig.push('{');
+                for field in &def.fields {
+                    sig.push_str(&field.name);
+                    sig.push(':');
+                    if field.unsigned && field.ty.kind() == Kind::Int {
+                        sig.push('u');
+                    }
+                    sig.push_str(&self.type_signature(&field.ty, include_precision));
+                    if include_precision {
+                        sig.push(':');
+                        sig.push_str(match field.precision {
+                            Some(Precision::Lowp) => "low",
+                            Some(Precision::Mediump) => "med",
+                            Some(Precision::Highp) => "high",
+                            None => "none",
+                        });
+                    }
+                    sig.push(';');
+                }
+                sig.push('}');
+                sig
+            }
+        }
+    }
+
     /// Advances past a non-Eof token without cloning it.
     pub(super) fn advance(&mut self) {
         self.toks.pos += 1;
@@ -826,6 +897,7 @@ impl Compiler {
         ShaderReflection {
             attributes: std::mem::take(&mut self.attribs),
             uniforms: std::mem::take(&mut self.uniforms),
+            uniform_structs: std::mem::take(&mut self.uniform_structs),
             varyings,
             color_outputs,
             uniform_f32_count: self.uniform_f32,
