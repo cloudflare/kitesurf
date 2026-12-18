@@ -799,6 +799,13 @@ pub(super) fn apply_constant_branches(
                 continue;
             }
             for slot in arm.lo..arm.hi {
+                // Only ops directly inside the removed mask push (depth 1, no prior kill) become
+                // unmasked; nested branches or loops keep their own mask depth.
+                if depths.get(slot).copied().unwrap_or(0) != 1
+                    || reach.get(slot).copied().unwrap_or(true)
+                {
+                    continue;
+                }
                 let lowered = match shader.ops[slot] {
                     Op::MaskedMov { dst, src } => Some(Op::Mov { dst, src }),
                     Op::VecMaskedMov { count, dst, src } => Some(Op::VecMov { count, dst, src }),

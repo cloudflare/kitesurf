@@ -21,6 +21,8 @@ struct Unroll {
     count: usize,
     /// Token index of the body statement.
     body: usize,
+    has_break: bool,
+    has_continue: bool,
 }
 
 impl Compiler {
@@ -732,6 +734,13 @@ impl Compiler {
             let v = match (tok(i), kind) {
                 (Tok::Int(n), Kind::Int) => *n as f32,
                 (Tok::Float(f), Kind::Float) => *f,
+                (Tok::Ident(ident), _) => {
+                    let binding = self.b.lookup_ref_at(ident, i)?;
+                    if binding.mutable || binding.val.ty != Ty::Vec(kind, 1) {
+                        return None;
+                    }
+                    self.b.const_value(&binding.val)?
+                }
                 _ => return None,
             };
             Some((sign * v, i + 1))
@@ -796,15 +805,29 @@ impl Compiler {
 
         let body = close + 1;
         let end = self.statement_end(body);
-        let exits = (body..end).any(|i| match tok(i) {
-            Tok::Ident(s) => {
-                s == "break" || s == "continue" || (s == "return" && !self.frames.is_empty())
+        let mut has_break = false;
+        let mut has_continue = false;
+        let mut has_return = false;
+        let mut has_index = false;
+        for i in body..end {
+            match tok(i) {
+                Tok::LBracket => has_index = true,
+                Tok::Ident(s) => match s.as_bytes() {
+                    b"break" => has_break = true,
+                    b"continue" => has_continue = true,
+                    b"return" => has_return = true,
+                    _ => {}
+                },
+                _ => {}
             }
-            _ => false,
-        });
+        }
+        let has_exits = has_break || has_continue || (has_return && !self.frames.is_empty());
+        // Keep loops with control-flow exits rolled unless ESSL 1.00 needs constant-index
+        // unrolling (e.g. sampler arrays or fragment-shader arrays indexed by the loop variable).
+        let exits_blocked = has_exits && !(self.version == Version::Essl100 && has_index);
         let cost = (end - body).saturating_mul(count);
         let too_big = cost > self.unroll_tokens_remaining;
-        if count == 0 || exits || too_big || self.may_write(body, end, name) {
+        if count == 0 || exits_blocked || too_big || self.may_write(body, end, name) {
             return None;
         }
         self.unroll_tokens_remaining -= cost;
@@ -814,6 +837,8 @@ impl Compiler {
             values,
             count,
             body,
+            has_break: has_break || (has_return && !self.frames.is_empty()),
+            has_continue,
         })
     }
 
@@ -826,9 +851,26 @@ impl Compiler {
     }
 
     fn unrolled_inner(&mut self, mut unroll: Unroll) -> Result<(), String> {
+        let needs_loop_frame = unroll.has_break || unroll.has_continue;
+        let looping = unroll.has_break.then(|| self.b.new_flag(true));
+        let iterating = unroll.has_continue.then(|| self.b.new_flag(true));
+        if needs_loop_frame {
+            self.loops.push(LoopFrame { looping, iterating });
+            self.break_stack.push(BreakScope::Loop);
+        }
+        let mut result = Ok(());
         for i in 0..unroll.count {
             let v = f32::from_bits(unroll.values[i]);
             self.toks.pos = unroll.body;
+            let gate = if i > 0 {
+                looping.map(|flag| self.b.begin_if(self.b.flag_val(flag).lane(0)))
+            } else {
+                None
+            };
+            if let Some(flag) = iterating {
+                self.b.rearm_flag(flag);
+                self.cleared.retain(|&f| f != flag);
+            }
             self.b.push_scope();
             let c = self.b.constant(unroll.kind, v);
             let name = if i + 1 == unroll.count {
@@ -839,9 +881,18 @@ impl Compiler {
             self.b.declare(name, c, false);
             let r = self.scoped_stmt();
             self.b.pop_scope();
-            r?;
+            if let Some(gate) = gate {
+                self.b.end_if(gate);
+            }
+            if let Err(err) = r {
+                result = Err(err);
+                break;
+            }
         }
-        Ok(())
+        if needs_loop_frame {
+            self.pop_loop();
+        }
+        result
     }
 
     fn while_stmt(&mut self) -> Result<(), String> {

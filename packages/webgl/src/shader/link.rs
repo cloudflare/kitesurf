@@ -491,31 +491,30 @@ fn link_attributes(
     err: &mut String,
 ) -> bool {
     let mut used: HashSet<u32> = HashSet::new();
+    let mut explicit_used: HashSet<u32> = HashSet::new();
     for a in &vs.reflection.attributes {
-        if !a.active {
-            continue;
-        }
         let Some(location) = a.location else { continue };
         let count = attribute_locations(a.ty);
         if location
             .checked_add(count)
             .is_none_or(|end| end > MAX_ATTRIB_LOCATIONS)
         {
-            return fail_attribute_range(err, &a.name, location, count);
+            if a.active {
+                return fail_attribute_range(err, &a.name, location, count);
+            }
+            continue;
         }
         for l in location..location + count {
-            if !used.insert(l) {
+            if !explicit_used.insert(l) {
                 return fail_shared_location(err, l);
+            }
+            if a.active {
+                used.insert(l);
             }
         }
     }
     for (name, location) in bound {
-        let Some(a) = vs
-            .reflection
-            .attributes
-            .iter()
-            .find(|a| a.active && &a.name == name)
-        else {
+        let Some(a) = vs.reflection.attributes.iter().find(|a| &a.name == name) else {
             continue;
         };
         if a.location.is_some() {
@@ -526,11 +525,17 @@ fn link_attributes(
             .checked_add(count)
             .is_none_or(|end| end > MAX_ATTRIB_LOCATIONS)
         {
-            return fail_bound_range(err, name, *location, count);
+            if a.active {
+                return fail_bound_range(err, name, *location, count);
+            }
+            continue;
         }
         for l in *location..location + count {
-            if !used.insert(l) {
+            if !explicit_used.insert(l) {
                 return fail_bound_taken(err, name, l);
+            }
+            if a.active {
+                used.insert(l);
             }
         }
     }

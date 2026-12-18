@@ -548,9 +548,9 @@ pub(super) fn coalesce_copy_chains(shader: &mut CompiledShader) -> bool {
         let mut lane = 0u16;
         let mut ok = true;
         while lane < count {
-            let found = (stop..i)
-                .rev()
-                .find(|&p| blocks[p] == block && op_writes_reg(&shader.ops[p], src + lane));
+            let found = (stop..i).rev().find(|&p| {
+                !drop[p] && blocks[p] == block && op_writes_reg(&shader.ops[p], src + lane)
+            });
             let Some(p) = found else {
                 ok = false;
                 break;
@@ -575,9 +575,10 @@ pub(super) fn coalesce_copy_chains(shader: &mut CompiledShader) -> bool {
         }
         let clear = plan.iter().all(|&(p, base, to, width)| {
             !(p + 1..i).any(|k| {
-                op_reads_range(&shader.ops[k], base, width)
-                    || op_reads_range(&shader.ops[k], to, width)
-                    || op_writes_range(&shader.ops[k], to, width)
+                !drop[k]
+                    && (op_reads_range(&shader.ops[k], base, width)
+                        || op_reads_range(&shader.ops[k], to, width)
+                        || op_writes_range(&shader.ops[k], to, width))
             })
         });
         if !clear || !value_dead_after(&shader.ops, &blocks, src, count, i) {

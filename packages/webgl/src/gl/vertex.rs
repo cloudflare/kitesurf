@@ -138,10 +138,11 @@ impl<'a> SamplerSources<'a> {
             if !texture.is_complete_with_sampler(&effective, self.webgl2) {
                 continue;
             }
-            // WebGL 2 depth textures are not filterable: a LINEAR filter makes the
-            // texture incomplete, unlike WebGL 1 `WEBGL_depth_texture` which allows it.
+            // WebGL 2 depth textures without compare mode are not filterable: a LINEAR filter
+            // makes them incomplete, unlike WebGL 1 `WEBGL_depth_texture` or shadow samplers.
             let depth_linear_incomplete = self.api == GlApi::WebGl2
                 && linear_filtering
+                && effective.compare_mode == constants::NONE
                 && texture
                     .level_format(0, effective.base_level)
                     .is_some_and(TexFormat::is_depth);

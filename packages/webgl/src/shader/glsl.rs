@@ -981,10 +981,20 @@ impl Compiler {
                 if param.sampler.is_some() {
                     args.push(Arg::Sampler(0));
                 } else if param.qual == ParamQual::In {
-                    let zero = self.b.zero(&param.ty);
+                    let zero = if param.unsigned {
+                        let z = self.b.zero(&param.ty);
+                        let copy = self.b.copy(&z);
+                        self.mark_unsigned(&copy);
+                        copy
+                    } else {
+                        self.b.zero(&param.ty)
+                    };
                     args.push(Arg::Value(zero));
                 } else {
                     let temp = self.b.alloc(&param.ty);
+                    if param.unsigned {
+                        self.mark_unsigned(&temp);
+                    }
                     args.push(Arg::Place(self.b.place_of(&temp)));
                 }
             }

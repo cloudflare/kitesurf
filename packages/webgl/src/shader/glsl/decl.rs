@@ -340,9 +340,11 @@ impl Compiler {
         if self.version == Version::Essl100
             && crate::shader::builtins::is_builtin_function(&name)
             && !params.is_empty()
-            && params
-                .iter()
-                .all(|param| matches!(param.ty, Ty::Vec(Kind::Float, _) | Ty::Mat { .. }))
+            && params.iter().all(|param| match param.ty {
+                Ty::Vec(Kind::Float, _) => true,
+                Ty::Mat { .. } => name == "matrixCompMult",
+                _ => false,
+            })
         {
             return Err(format!(
                 "'{name}' redeclares the builtin function with the same parameters"
@@ -464,7 +466,6 @@ impl Compiler {
                 return Err("'invariant' cannot qualify a uniform block member".into());
             }
             if field_quals.constant
-                || field_quals.uniform
                 || field_quals.input
                 || field_quals.output
                 || field_quals.attribute

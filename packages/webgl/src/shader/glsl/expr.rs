@@ -1794,6 +1794,11 @@ impl Compiler {
                         self.b.store(&temp_place, &initial)?;
                     }
                     let binding = self.b.declare(param.name.clone(), temp, true);
+                    if param.unsigned {
+                        self.mark_unsigned(&binding.val);
+                    } else if param.ty.kind() == Kind::Int {
+                        self.clear_unsigned(&binding.val);
+                    }
                     out_places.push((binding.val.clone(), place));
                 }
                 Arg::Sampler(_) => {}
