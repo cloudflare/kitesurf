@@ -322,7 +322,12 @@ import {
   WEBGL_CMD_SHRINK_THRESHOLD,
   WebGlCmdBuf,
 } from "../src/webgl-cmd.js";
-import { makeWebGLContext, WebGL2RenderingContext, WebGLRenderingContext } from "../src/webgl.js";
+import {
+  makeWebGLContext,
+  WebGL2RenderingContext,
+  WebGLObject,
+  WebGLRenderingContext,
+} from "../src/webgl.js";
 
 // A non-ArrayBuffer.isView object that forwards to a real byte store, like a Boa typed array
 // proxy. It exposes only the properties the bridge reads, so a per-element loop would see
@@ -2140,6 +2145,13 @@ it("invalidates state shadows on delete, context loss, and the Boa flush hook", 
   ctx.enable(blend);
   ctx.flush();
   expect(bridge.execs).toHaveLength(0);
+  Reflect.set(ctx.canvas, "dispatchEvent", (event: unknown): boolean => {
+    if (String(Reflect.get(Object(event), "type")) === "webglcontextlost") {
+      const preventDefault: unknown = Reflect.get(Object(event), "preventDefault");
+      if (typeof preventDefault === "function") preventDefault.call(event);
+    }
+    return true;
+  });
   ctx.forceContextLoss();
   ctx.restoreContext();
   bridge.execs.length = 0;
@@ -2723,11 +2735,13 @@ it("reports GL errors for compressedTex, non-zero border, PBO DOM uploads, and h
   const unpackBuf = constant(gl, "PIXEL_UNPACK_BUFFER");
 
   expect(() => gl.compressedTexImage2D()).toThrow(TypeError);
-  gl.compressedTexImage2D(0, 0, 0, 0, 0, 0, null);
+  expect(() => gl.compressedTexImage2D(0, 0, 0, 0, 0, 0, null)).toThrow(TypeError);
+  gl.compressedTexImage2D(0, 0, 0, 0, 0, 0, new Uint8Array(4));
   expect(gl.getError()).toBe(invalidEnum);
   expect(gl.getError()).toBe(noError);
   expect(() => gl.compressedTexSubImage2D()).toThrow(TypeError);
-  gl.compressedTexSubImage2D(0, 0, 0, 0, 0, 0, 0, null);
+  expect(() => gl.compressedTexSubImage2D(0, 0, 0, 0, 0, 0, 0, null)).toThrow(TypeError);
+  gl.compressedTexSubImage2D(0, 0, 0, 0, 0, 0, 0, new Uint8Array(4));
   expect(gl.getError()).toBe(invalidEnum);
   expect(() => gl.compressedTexImage3D()).toThrow(TypeError);
   gl.compressedTexImage3D(0, 0, 0, 0, 0, 0, 0, null);
@@ -2995,4 +3009,297 @@ it("rejects cross-origin texture sources without tainting the WebGL canvas", () 
 
   expect(bridge.taintedIds).toEqual([]);
   expect(gl.getError()).toBe(noError);
+});
+
+it("exposes WebGL methods and accessors as enumerable prototype members", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const keysOf = (value: object): string[] => {
+    const keys: string[] = [];
+    for (const key in value) keys.push(key);
+    return keys;
+  };
+  const keys1 = keysOf(gl1);
+  expect(keys1).toEqual(
+    expect.arrayContaining([
+      "useProgram",
+      "clearColor",
+      "createFramebuffer",
+      "canvas",
+      "drawingBufferWidth",
+    ]),
+  );
+  expect(keys1).not.toContain("constructor");
+  // WebGL 1 keeps WebGL 2-only methods absent from its interface.
+  expect(keys1).not.toContain("texImage3D");
+  const keys2 = keysOf(gl2);
+  expect(keys2).toContain("texImage3D");
+  expect(keys2).toContain("useProgram");
+  expect(keys2).toContain("canvas");
+});
+
+it("exposes WebGLObject with a label and an illegal constructor guard", () => {
+  const gl = context();
+  const texture = gl.createTexture();
+  if (!texture) throw new Error("texture creation failed");
+  expect(texture).toBeInstanceOf(WebGLObject);
+  expect(Reflect.get(globalThis, "WebGLObject")).toBe(WebGLObject);
+  expect(texture.label).toBe("");
+  texture.label = "tex";
+  expect(texture.label).toBe("tex");
+  Reflect.set(texture, "label", 7);
+  expect(texture.label).toBe("7");
+  expect(() => Reflect.construct(WebGLObject, [])).toThrow(TypeError);
+  const descriptor = Object.getOwnPropertyDescriptor(WebGLObject.prototype, "label");
+  expect(descriptor?.enumerable).toBe(true);
+});
+
+it("exposes WebGL 1 framebuffer and renderbuffer constants on WebGL 1", () => {
+  const gl1 = webgl1Context();
+  const expected: [string, number][] = [
+    ["FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE", 0x8cd0],
+    ["FRAMEBUFFER_ATTACHMENT_OBJECT_NAME", 0x8cd1],
+    ["FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL", 0x8cd2],
+    ["FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE", 0x8cd3],
+    ["RENDERBUFFER_WIDTH", 0x8d42],
+    ["RENDERBUFFER_HEIGHT", 0x8d43],
+    ["RENDERBUFFER_INTERNAL_FORMAT", 0x8d44],
+    ["RENDERBUFFER_RED_SIZE", 0x8d50],
+    ["RENDERBUFFER_GREEN_SIZE", 0x8d51],
+    ["RENDERBUFFER_BLUE_SIZE", 0x8d52],
+    ["RENDERBUFFER_ALPHA_SIZE", 0x8d53],
+    ["RENDERBUFFER_DEPTH_SIZE", 0x8d54],
+    ["RENDERBUFFER_STENCIL_SIZE", 0x8d55],
+  ];
+  for (const [name, value] of expected) {
+    expect(Reflect.get(WebGLRenderingContext, name)).toBe(value);
+    expect(Reflect.get(gl1, name)).toBe(value);
+  }
+  // WebGL 2-only constants stay off the WebGL 1 interface.
+  expect(
+    Reflect.get(WebGLRenderingContext, "FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER"),
+  ).toBeUndefined();
+  expect(Reflect.get(WebGLRenderingContext, "RENDERBUFFER_SAMPLES")).toBeUndefined();
+});
+
+it("implements hint state and gates derivative hints on OES_standard_derivatives", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const generateMipmapHint = constant(gl1, "GENERATE_MIPMAP_HINT");
+  const fastest = constant(gl1, "FASTEST");
+  const nicest = constant(gl1, "NICEST");
+  const dontCare = constant(gl1, "DONT_CARE");
+  const invalidEnum = constant(gl1, "INVALID_ENUM");
+  const noError = constant(gl1, "NO_ERROR");
+  const derivativeHint = 0x8b8b;
+
+  expect(gl1.getParameter(generateMipmapHint)).toBe(dontCare);
+  gl1.hint(generateMipmapHint, fastest);
+  expect(gl1.getParameter(generateMipmapHint)).toBe(fastest);
+  gl1.hint(generateMipmapHint, nicest);
+  expect(gl1.getParameter(generateMipmapHint)).toBe(nicest);
+  gl1.hint(generateMipmapHint, dontCare);
+  expect(gl1.getParameter(generateMipmapHint)).toBe(dontCare);
+  expect(gl1.getError()).toBe(noError);
+
+  // Invalid mode or target latches INVALID_ENUM and leaves the stored hint unchanged.
+  gl1.hint(generateMipmapHint, 0xdead);
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(gl1.getParameter(generateMipmapHint)).toBe(dontCare);
+  gl1.hint(0xdead, fastest);
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(gl1.getParameter(generateMipmapHint)).toBe(dontCare);
+
+  // WebGL 1 needs OES_standard_derivatives for FRAGMENT_SHADER_DERIVATIVE_HINT; WebGL 2 has it.
+  expect(gl1.getParameter(derivativeHint)).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.hint(derivativeHint, fastest);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.getExtension("OES_standard_derivatives");
+  gl1.hint(derivativeHint, fastest);
+  expect(gl1.getParameter(derivativeHint)).toBe(fastest);
+  expect(gl2.getParameter(derivativeHint)).toBe(dontCare);
+  gl2.hint(derivativeHint, nicest);
+  expect(gl2.getParameter(derivativeHint)).toBe(nicest);
+});
+
+it("reports null attributes while lost and refuses restore without preventDefault", () => {
+  const events: string[] = [];
+  const refusingCanvas = {
+    _id: 5,
+    width: 4,
+    height: 4,
+    dispatchEvent(event: unknown): boolean {
+      events.push(String(Reflect.get(Object(event), "type")));
+      return true;
+    },
+  };
+  const gl = makeWebGLContext(refusingCanvas, "webgl", {});
+  if (!gl) throw new Error("context creation failed");
+  const invalidOperation = constant(gl, "INVALID_OPERATION");
+  const noError = constant(gl, "NO_ERROR");
+  const contextLost = constant(gl, "CONTEXT_LOST_WEBGL");
+
+  expect(gl.getContextAttributes()).not.toBeNull();
+  gl.restoreContext();
+  expect(gl.getError()).toBe(invalidOperation);
+  expect(gl.isContextLost()).toBe(false);
+
+  gl.forceContextLoss();
+  expect(gl.isContextLost()).toBe(true);
+  expect(events).toEqual(["webglcontextlost"]);
+  expect(gl.getContextAttributes()).toBeNull();
+  expect(gl.getError()).toBe(contextLost);
+  expect(gl.getError()).toBe(noError);
+  gl.restoreContext();
+  expect(gl.isContextLost()).toBe(true);
+  expect(gl.getContextAttributes()).toBeNull();
+
+  const restoredEvents: string[] = [];
+  const restoringCanvas = {
+    _id: 6,
+    width: 4,
+    height: 4,
+    dispatchEvent(event: unknown): boolean {
+      const type = String(Reflect.get(Object(event), "type"));
+      restoredEvents.push(type);
+      if (type === "webglcontextlost") {
+        const preventDefault: unknown = Reflect.get(Object(event), "preventDefault");
+        if (typeof preventDefault === "function") preventDefault.call(event);
+      }
+      return true;
+    },
+  };
+  const restored = makeWebGLContext(restoringCanvas, "webgl", {});
+  if (!restored) throw new Error("context creation failed");
+  restored.forceContextLoss();
+  expect(restored.isContextLost()).toBe(true);
+  restored.restoreContext();
+  expect(restored.isContextLost()).toBe(false);
+  expect(restoredEvents).toEqual(["webglcontextlost", "webglcontextrestored"]);
+  // Restoring clears the pending CONTEXT_LOST_WEBGL error.
+  expect(restored.getError()).toBe(noError);
+  restored.restoreContext();
+  expect(restored.getError()).toBe(invalidOperation);
+});
+
+it("gates extension-only parameters, equations, attachments, and shader status", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const invalidEnum = constant(gl1, "INVALID_ENUM");
+  const noError = constant(gl1, "NO_ERROR");
+  const unmaskedVendor = 0x9245;
+  const unmaskedRenderer = 0x9246;
+  const vaoBinding = 0x85b5;
+  const attribDivisor = 0x88fe;
+  const minExt = 0x8007;
+  const maxExt = 0x8008;
+  const colorAttachment0 = constant(gl1, "COLOR_ATTACHMENT0");
+  const colorAttachment1 = 0x8ce1;
+  const colorAttachment15 = 0x8cef;
+  const completionStatus = 0x91b1;
+  const framebuffer = constant(gl1, "FRAMEBUFFER");
+  const renderbuffer = constant(gl1, "RENDERBUFFER");
+  const texture2d = constant(gl1, "TEXTURE_2D");
+  const vertexShader = constant(gl1, "VERTEX_SHADER");
+
+  // Debug renderer info stays hidden until WEBGL_debug_renderer_info is enabled.
+  expect(gl1.getParameter(unmaskedVendor)).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(gl1.getParameter(unmaskedRenderer)).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.getExtension("WEBGL_debug_renderer_info");
+  expect(gl1.getParameter(unmaskedVendor)).toBe("Kitesurf");
+  expect(gl1.getParameter(unmaskedRenderer)).toBe("Kitesurf Software WebGL");
+
+  // VERTEX_ARRAY_BINDING is core only in WebGL 2; WebGL 1 needs OES_vertex_array_object.
+  expect(gl1.getParameter(vaoBinding)).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.getExtension("OES_vertex_array_object");
+  gl1.getParameter(vaoBinding);
+  expect(gl1.getError()).toBe(noError);
+  gl2.getParameter(vaoBinding);
+  expect(gl2.getError()).toBe(noError);
+
+  // VERTEX_ATTRIB_ARRAY_DIVISOR is core only in WebGL 2; WebGL 1 needs ANGLE_instanced_arrays.
+  expect(gl1.getVertexAttrib(0, attribDivisor)).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.getExtension("ANGLE_instanced_arrays");
+  expect(gl1.getVertexAttrib(0, attribDivisor)).toBe(0);
+  expect(gl1.getError()).toBe(noError);
+  expect(gl2.getVertexAttrib(0, attribDivisor)).toBe(0);
+  expect(gl2.getError()).toBe(noError);
+
+  // MIN_EXT/MAX_EXT blend equations need EXT_blend_minmax in WebGL 1.
+  gl1.blendEquation(minExt);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.blendEquationSeparate(constant(gl1, "FUNC_ADD"), maxExt);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.getExtension("EXT_blend_minmax");
+  gl1.blendEquation(minExt);
+  expect(gl1.getError()).toBe(noError);
+  gl1.blendEquationSeparate(minExt, maxExt);
+  expect(gl1.getError()).toBe(noError);
+  gl2.blendEquation(minExt);
+  expect(gl2.getError()).toBe(noError);
+
+  // COLOR_ATTACHMENT1..15 need WEBGL_draw_buffers in WebGL 1 and are core in WebGL 2.
+  gl1.framebufferTexture2D(framebuffer, colorAttachment1, texture2d, null, 0);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.framebufferRenderbuffer(framebuffer, colorAttachment1, renderbuffer, null);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.framebufferTexture2D(framebuffer, colorAttachment0, texture2d, null, 0);
+  expect(gl1.getError()).toBe(noError);
+  const drawBuffers = gl1.getExtension("WEBGL_draw_buffers") as Record<string, unknown>;
+  expect(drawBuffers.COLOR_ATTACHMENT0_WEBGL).toBe(0x8ce0);
+  expect(drawBuffers.COLOR_ATTACHMENT1_WEBGL).toBe(0x8ce1);
+  expect(drawBuffers.COLOR_ATTACHMENT15_WEBGL).toBe(0x8cef);
+  expect(drawBuffers.DRAW_BUFFER0_WEBGL).toBe(0x8825);
+  expect(drawBuffers.DRAW_BUFFER15_WEBGL).toBe(0x8834);
+  gl1.framebufferTexture2D(framebuffer, colorAttachment1, texture2d, null, 0);
+  expect(gl1.getError()).toBe(noError);
+  gl1.framebufferRenderbuffer(framebuffer, colorAttachment1, renderbuffer, null);
+  expect(gl1.getError()).toBe(noError);
+  gl2.framebufferTexture2D(framebuffer, colorAttachment15, texture2d, null, 0);
+  expect(gl2.getError()).toBe(noError);
+
+  const srgb = gl1.getExtension("EXT_sRGB") as Record<string, unknown>;
+  expect(srgb.SRGB_EXT).toBe(0x8c40);
+  expect(srgb.FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING_EXT).toBe(0x8210);
+
+  // COMPLETION_STATUS_KHR stays rejected unless KHR_parallel_shader_compile is enabled.
+  const shader = gl1.createShader(vertexShader);
+  const program = gl1.createProgram();
+  if (!shader || !program) throw new Error("object creation failed");
+  expect(gl1.getShaderParameter(shader, completionStatus)).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(gl1.getProgramParameter(program, completionStatus)).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+});
+
+it("validates compressedTexImage2D and compressedTexSubImage2D data arguments", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const invalidEnum = constant(gl1, "INVALID_ENUM");
+  const noError = constant(gl1, "NO_ERROR");
+  const bytes = new Uint8Array(4);
+
+  expect(() => gl1.compressedTexImage2D(0, 0, 0, 1, 1, 0, null)).toThrow(TypeError);
+  expect(() => gl1.compressedTexImage2D(0, 0, 0, 1, 1, 0, undefined)).toThrow(TypeError);
+  expect(() => gl1.compressedTexImage2D(0, 0, 0, 1, 1, 0, "x")).toThrow(TypeError);
+  expect(() => gl1.compressedTexSubImage2D(0, 0, 0, 0, 1, 1, 0, null)).toThrow(TypeError);
+  expect(() => gl1.compressedTexSubImage2D(0, 0, 0, 0, 1, 1, 0, "x")).toThrow(TypeError);
+
+  gl1.compressedTexImage2D(0, 0, 0, 1, 1, 0, bytes);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.compressedTexSubImage2D(0, 0, 0, 0, 1, 1, 0, bytes);
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(gl1.getError()).toBe(noError);
+
+  // WebGL 2's PBO overload passes numeric imageSize and offset instead of a view.
+  gl2.compressedTexImage2D(0, 0, 0, 1, 1, 0, 16, 0);
+  expect(gl2.getError()).toBe(invalidEnum);
+  gl2.compressedTexSubImage2D(0, 0, 0, 0, 1, 1, 0, 16, 0);
+  expect(gl2.getError()).toBe(invalidEnum);
+  expect(() => gl2.compressedTexImage2D(0, 0, 0, 1, 1, 0, null, 0)).toThrow(TypeError);
 });

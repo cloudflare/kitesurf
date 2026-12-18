@@ -366,11 +366,11 @@ const MAX_TEXTURE_MAX_ANISOTROPY_EXT = 0x84ff;
 const TEXTURE_MAX_ANISOTROPY_EXT = 0x84fe;
 const VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE = 0x88fe;
 const COLOR_ATTACHMENT0_WEBGL = 0x8ce0;
+const DRAW_BUFFER0_WEBGL = 0x8825;
 const MAX_COLOR_ATTACHMENTS_WEBGL = 0x8cdf;
 const MAX_DRAW_BUFFERS_WEBGL = 0x8824;
-// WebGL 1 enums the shared constant table only lists under WebGL 2.
-const FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE = 0x8cd0;
-const FRAMEBUFFER_ATTACHMENT_OBJECT_NAME = 0x8cd1;
+const MAX_DRAW_BUFFERS = 16;
+const COMPLETION_STATUS_KHR = 0x91b1;
 
 const toInt = (value: unknown): number => Number(value) | 0;
 
@@ -505,72 +505,90 @@ function defineTag(ctor: { prototype: object }, name: string): void {
   } catch {}
 }
 
+// WebIDL exposes interface operations and attributes on the prototype as enumerable members.
+function makePrototypeEnumerable(proto: object): void {
+  for (const key of Object.getOwnPropertyNames(proto)) {
+    if (key === "constructor") continue;
+    const desc = Object.getOwnPropertyDescriptor(proto, key);
+    if (desc && !desc.enumerable && desc.configurable) {
+      Object.defineProperty(proto, key, { ...desc, enumerable: true });
+    }
+  }
+}
+
 // One GL object: its wasm name and the kind its delete call needs. The name stays in a private
 // field, so page code cannot read or replace it.
-class WebGlHandle {
+export class WebGLObject {
   #name: number;
   #kind: number;
+  #label = "";
   constructor(token: symbol, kind: number, name: number) {
     if (token !== CTOR) throw new TypeError("Illegal constructor");
     this.#kind = kind;
     this.#name = name | 0;
   }
-  static nameOf(handle: WebGlHandle): number {
+  get label(): string {
+    return this.#label;
+  }
+  set label(value: string) {
+    this.#label = String(value);
+  }
+  static nameOf(handle: WebGLObject): number {
     return handle.#name;
   }
-  static kindOf(handle: WebGlHandle): number {
+  static kindOf(handle: WebGLObject): number {
     return handle.#kind;
   }
 }
 
 /** The GL name behind a wrapper, or 0 for null and for anything that is not a wrapper. */
 function nameOf(value: unknown): number {
-  return value instanceof WebGlHandle ? WebGlHandle.nameOf(value) : 0;
+  return value instanceof WebGLObject ? WebGLObject.nameOf(value) : 0;
 }
 
-export class WebGLBuffer extends WebGlHandle {
+export class WebGLBuffer extends WebGLObject {
   constructor(token: symbol, name: number) {
     super(token, KIND_BUFFER, name);
   }
 }
 
-export class WebGLTexture extends WebGlHandle {
+export class WebGLTexture extends WebGLObject {
   constructor(token: symbol, name: number) {
     super(token, KIND_TEXTURE, name);
   }
 }
 
-export class WebGLFramebuffer extends WebGlHandle {
+export class WebGLFramebuffer extends WebGLObject {
   constructor(token: symbol, name: number) {
     super(token, KIND_FRAMEBUFFER, name);
   }
 }
 
-export class WebGLRenderbuffer extends WebGlHandle {
+export class WebGLRenderbuffer extends WebGLObject {
   constructor(token: symbol, name: number) {
     super(token, KIND_RENDERBUFFER, name);
   }
 }
 
-export class WebGLProgram extends WebGlHandle {
+export class WebGLProgram extends WebGLObject {
   constructor(token: symbol, name: number) {
     super(token, KIND_PROGRAM, name);
   }
 }
 
-export class WebGLShader extends WebGlHandle {
+export class WebGLShader extends WebGLObject {
   constructor(token: symbol, name: number) {
     super(token, KIND_SHADER, name);
   }
 }
 
-export class WebGLVertexArrayObject extends WebGlHandle {
+export class WebGLVertexArrayObject extends WebGLObject {
   constructor(token: symbol, name: number) {
     super(token, KIND_VERTEX_ARRAY, name);
   }
 }
 
-export class WebGLSampler extends WebGlHandle {
+export class WebGLSampler extends WebGLObject {
   constructor(token: symbol, name: number) {
     super(token, KIND_SAMPLER, name);
   }
@@ -578,19 +596,19 @@ export class WebGLSampler extends WebGlHandle {
 
 // Query, sync and transform-feedback objects have no wasm side: the software rasterizer has no
 // asynchronous pipeline to observe, so they answer as already complete.
-export class WebGLQuery extends WebGlHandle {
+export class WebGLQuery extends WebGLObject {
   constructor(token: symbol) {
     super(token, 0, 0);
   }
 }
 
-export class WebGLSync extends WebGlHandle {
+export class WebGLSync extends WebGLObject {
   constructor(token: symbol) {
     super(token, 0, 0);
   }
 }
 
-export class WebGLTransformFeedback extends WebGlHandle {
+export class WebGLTransformFeedback extends WebGLObject {
   constructor(token: symbol) {
     super(token, 0, 0);
   }
@@ -774,6 +792,24 @@ function isBoaArgument(value: unknown): boolean {
     !ArrayBuffer.isView(value) &&
     !Array.isArray(value)
   );
+}
+
+// A compressed upload takes an ArrayBufferView; WebGL 2's PBO overload passes imageSize and offset.
+function validateCompressedData(
+  webgl2: boolean,
+  args: unknown[],
+  dataIndex: number,
+  name: string,
+): void {
+  const data = args[dataIndex];
+  if (ArrayBuffer.isView(data) || isBoaArgument(data)) return;
+  const pbo =
+    webgl2 &&
+    args.length === dataIndex + 2 &&
+    typeof data === "number" &&
+    typeof args[dataIndex + 1] === "number";
+  if (pbo) return;
+  throw new TypeError(`Failed to execute '${name}': data is not of type 'ArrayBufferView'.`);
 }
 
 /** `webglCopyBoaBuffer` through the bridge, or -1 when the handle has no such method. */
@@ -1142,15 +1178,15 @@ function extractHandle(value: unknown): number {
     return location >= 0 ? encodeHandle(HANDLE_KIND_LOCATION, location) : -2;
   }
   if (value instanceof WebGLProgram) {
-    return encodeHandle(HANDLE_KIND_PROGRAM, WebGlHandle.nameOf(value));
+    return encodeHandle(HANDLE_KIND_PROGRAM, WebGLObject.nameOf(value));
   }
   if (value instanceof WebGLBuffer)
-    return encodeHandle(HANDLE_KIND_BUFFER, WebGlHandle.nameOf(value));
+    return encodeHandle(HANDLE_KIND_BUFFER, WebGLObject.nameOf(value));
   if (value instanceof WebGLTexture) {
-    return encodeHandle(HANDLE_KIND_TEXTURE, WebGlHandle.nameOf(value));
+    return encodeHandle(HANDLE_KIND_TEXTURE, WebGLObject.nameOf(value));
   }
   if (value instanceof WebGLVertexArrayObject) {
-    return encodeHandle(HANDLE_KIND_VERTEX_ARRAY, WebGlHandle.nameOf(value));
+    return encodeHandle(HANDLE_KIND_VERTEX_ARRAY, WebGLObject.nameOf(value));
   }
   return -2;
 }
@@ -1286,7 +1322,10 @@ class WebGlContextBase {
   #width = 0;
   #height = 0;
   #lost = false;
+  #restoreAllowed = false;
   #drawn = false;
+  #mipmapHint: number = C1.DONT_CARE;
+  #derivativeHint: number = C1.DONT_CARE;
   // One CONTEXT_LOST_WEBGL is owed to the page after the context dies, then getError is clean.
   #lostErrorPending = false;
   // First GL error latched on the shim side before reaching Rust (e.g. non-zero border).
@@ -1299,7 +1338,7 @@ class WebGlContextBase {
   #textureSlots = new WeakMap<WebGLTexture, number>();
   #timer: ReturnType<typeof setTimeout> | null = null;
   // The wrappers this context created, so a GL name read back from Rust maps to its object.
-  #handlesById = new Map<number, WebGlHandle>();
+  #handlesById = new Map<number, WebGLObject>();
   // Texture and renderbuffer GL names overlap, so each kind keeps its own handle index.
   #textures = new Map<number, WebGLTexture>();
   #renderbuffers = new Map<number, WebGLRenderbuffer>();
@@ -1728,30 +1767,30 @@ class WebGlContextBase {
   }
 
   // Registers a named wrapper in the live set and in the GL-name index Rust queries use.
-  #track<T extends WebGlHandle>(object: T): T {
-    const name = WebGlHandle.nameOf(object);
+  #track<T extends WebGLObject>(object: T): T {
+    const name = WebGLObject.nameOf(object);
     if (name > 0) this.#handlesById.set(name, object);
     return this.#register(object);
   }
 
   // Textures and renderbuffers answer framebuffer-attachment queries by their own GL name.
   #trackTexture(texture: WebGLTexture): WebGLTexture {
-    const name = WebGlHandle.nameOf(texture);
+    const name = WebGLObject.nameOf(texture);
     if (name > 0) this.#textures.set(name, texture);
     return this.#track(texture);
   }
 
   #trackRenderbuffer(renderbuffer: WebGLRenderbuffer): WebGLRenderbuffer {
-    const name = WebGlHandle.nameOf(renderbuffer);
+    const name = WebGLObject.nameOf(renderbuffer);
     if (name > 0) this.#renderbuffers.set(name, renderbuffer);
     return this.#register(renderbuffer);
   }
 
   // Drops a wrapper from the live set and the GL-name indexes without a wasm delete call.
   #forget(object: unknown): void {
-    if (!(object instanceof WebGlHandle)) return;
+    if (!(object instanceof WebGLObject)) return;
     this.#live.delete(object);
-    const name = WebGlHandle.nameOf(object);
+    const name = WebGLObject.nameOf(object);
     if (name <= 0) return;
     if (this.#handlesById.get(name) === object) this.#handlesById.delete(name);
     if (object instanceof WebGLTexture && this.#textures.get(name) === object) {
@@ -1763,11 +1802,11 @@ class WebGlContextBase {
   }
 
   #destroy(object: unknown, kind: number): void {
-    if (!(object instanceof WebGlHandle)) return;
+    if (!(object instanceof WebGLObject)) return;
     this.#forget(object);
     if (!this.#syncReady()) return;
     try {
-      bridge().webglDeleteObject(this.#id, kind, WebGlHandle.nameOf(object));
+      bridge().webglDeleteObject(this.#id, kind, WebGLObject.nameOf(object));
     } catch {}
   }
 
@@ -1781,12 +1820,12 @@ class WebGlContextBase {
   }
 
   // The wrapper bound to a handle parameter, read back from Rust's live GL name.
-  #binding(pname: number): WebGlHandle | null {
+  #binding(pname: number): WebGLObject | null {
     return this.#handlesById.get(this.#glParameter(pname)) ?? null;
   }
 
   // Live Rust binding when the bridge reports a numeric handle id, or undefined for stubs.
-  #liveBinding(pname: number): WebGlHandle | null | undefined {
+  #liveBinding(pname: number): WebGLObject | null | undefined {
     try {
       const raw = bridge().webglGetParameter(this.#id, pname);
       if (typeof raw !== "number") return undefined;
@@ -1858,6 +1897,11 @@ class WebGlContextBase {
     if (!this.#lost && this.#pendingError === 0) {
       this.#pendingError = code;
     }
+  }
+
+  #hasExt(name: string): boolean {
+    const entry = this.#extensions.get(name);
+    return entry !== undefined && entry !== null;
   }
 
   // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
@@ -2174,7 +2218,8 @@ class WebGlContextBase {
 
   // ---- WebGL 1: context -------------------------------------------------
 
-  getContextAttributes(): Record<string, unknown> {
+  getContextAttributes(): Record<string, unknown> | null {
+    if (this.#lost) return null;
     try {
       const attrs = bridge().webglGetContextAttributes(this.#id);
       if (attrs) return attrs;
@@ -2266,15 +2311,20 @@ class WebGlContextBase {
             self.#vertexAttribDivisor(index, divisor);
           },
         };
-      case "webgl_draw_buffers":
-        return {
-          COLOR_ATTACHMENT0_WEBGL,
+      case "webgl_draw_buffers": {
+        const ext: Record<string, number | ((buffers: unknown) => void)> = {
           MAX_COLOR_ATTACHMENTS_WEBGL,
           MAX_DRAW_BUFFERS_WEBGL,
           drawBuffersWEBGL(buffers: unknown): void {
             self.#drawBuffers(buffers as ArrayLike<number>);
           },
         };
+        for (let i = 0; i < MAX_DRAW_BUFFERS; i++) {
+          ext[`COLOR_ATTACHMENT${i}_WEBGL`] = COLOR_ATTACHMENT0_WEBGL + i;
+          ext[`DRAW_BUFFER${i}_WEBGL`] = DRAW_BUFFER0_WEBGL + i;
+        }
+        return ext;
+      }
       case "webgl_lose_context":
         return {
           loseContext(): void {
@@ -2302,7 +2352,12 @@ class WebGlContextBase {
       case "oes_standard_derivatives":
         return { FRAGMENT_SHADER_DERIVATIVE_HINT_OES: 0x8b8b };
       case "ext_srgb":
-        return { SRGB_EXT: 0x8c40, SRGB_ALPHA_EXT: 0x8c42, SRGB8_ALPHA8_EXT: 0x8c43 };
+        return {
+          SRGB_EXT: 0x8c40,
+          SRGB_ALPHA_EXT: 0x8c42,
+          SRGB8_ALPHA8_EXT: 0x8c43,
+          FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING_EXT: 0x8210,
+        };
       case "webgl_depth_texture":
         return { UNSIGNED_INT_24_8_WEBGL: 0x84fa };
       case "oes_texture_half_float":
@@ -2328,7 +2383,7 @@ class WebGlContextBase {
     this.#lostErrorPending = true;
     this.#cmd.reset();
     this.#invalidateStateShadows();
-    this.#dispatch("webglcontextlost", true);
+    this.#restoreAllowed = this.#dispatch("webglcontextlost", true);
   }
 
   forceContextLoss(): void {
@@ -2340,13 +2395,21 @@ class WebGlContextBase {
     try {
       bridge().webglForceContextLoss(this.#id);
     } catch {}
-    this.#dispatch("webglcontextlost", true);
+    this.#restoreAllowed = this.#dispatch("webglcontextlost", true);
   }
 
   restoreContext(): void {
-    if (!this.#lost) return;
+    if (!this.#lost) {
+      this.#setError(C1.INVALID_OPERATION);
+      return;
+    }
+    if (!this.#restoreAllowed) return;
     this.#lost = false;
+    this.#restoreAllowed = false;
     this.#lostErrorPending = false;
+    this.#pendingError = 0;
+    this.#mipmapHint = C1.DONT_CARE;
+    this.#derivativeHint = C1.DONT_CARE;
     this.#invalidateStateShadows();
     try {
       bridge().webglRestoreContext(this.#id);
@@ -2354,12 +2417,14 @@ class WebGlContextBase {
     this.#dispatch("webglcontextrestored", false);
   }
 
-  #dispatch(type: string, cancelable: boolean): void {
+  #dispatch(type: string, cancelable: boolean): boolean {
     const target = this.#canvas;
-    if (typeof target.dispatchEvent !== "function") return;
+    if (typeof target.dispatchEvent !== "function") return false;
+    const event = new WebGLContextEvent(type, { cancelable });
     try {
-      target.dispatchEvent(new WebGLContextEvent(type, { cancelable }));
+      target.dispatchEvent(event);
     } catch {}
+    return event.defaultPrevented;
   }
 
   // ---- WebGL 1: state ---------------------------------------------------
@@ -2378,7 +2443,7 @@ class WebGlContextBase {
     try {
       bridge().webglAttachShader(this.#id, nameOf(program), nameOf(shader));
     } catch {}
-    if (program instanceof WebGlHandle && shader instanceof WebGlHandle) {
+    if (program instanceof WebGLObject && shader instanceof WebGLObject) {
       let set = this.#attached.get(program);
       if (!set) {
         set = new Set();
@@ -2471,8 +2536,19 @@ class WebGlContextBase {
     this.#b().blendColor(red, green, blue, alpha);
   }
 
+  #blendEquationAllowed(value: number): boolean {
+    if (value === C2.MIN || value === C2.MAX) {
+      return this.#webgl2 || this.#hasExt("ext_blend_minmax");
+    }
+    return isBlendEquation(value);
+  }
+
   blendEquation(mode: number): void {
     const value = mode >>> 0;
+    if ((value === C2.MIN || value === C2.MAX) && !this.#blendEquationAllowed(value)) {
+      this.#setError(C1.INVALID_ENUM);
+      return;
+    }
     const valid = isBlendEquation(value);
     if (valid && value === this.#blendEqRgb && value === this.#blendEqAlpha) return;
     this.#b().blendEquation(mode);
@@ -2485,6 +2561,13 @@ class WebGlContextBase {
   blendEquationSeparate(modeRgb: number, modeAlpha: number): void {
     const rgb = modeRgb >>> 0;
     const alpha = modeAlpha >>> 0;
+    if (
+      ((rgb === C2.MIN || rgb === C2.MAX) && !this.#blendEquationAllowed(rgb)) ||
+      ((alpha === C2.MIN || alpha === C2.MAX) && !this.#blendEquationAllowed(alpha))
+    ) {
+      this.#setError(C1.INVALID_ENUM);
+      return;
+    }
     const valid = isBlendEquation(rgb) && isBlendEquation(alpha);
     if (valid && rgb === this.#blendEqRgb && alpha === this.#blendEqAlpha) return;
     this.#b().blendEquationSeparate(modeRgb, modeAlpha);
@@ -2648,6 +2731,7 @@ class WebGlContextBase {
     if (args.length < 7) {
       throw new TypeError("Failed to execute 'compressedTexImage2D': 7 arguments required");
     }
+    validateCompressedData(this.#webgl2, args, 6, "compressedTexImage2D");
     this.#setError(C1.INVALID_ENUM);
   }
 
@@ -2655,6 +2739,7 @@ class WebGlContextBase {
     if (args.length < 8) {
       throw new TypeError("Failed to execute 'compressedTexSubImage2D': 8 arguments required");
     }
+    validateCompressedData(this.#webgl2, args, 7, "compressedTexSubImage2D");
     this.#setError(C1.INVALID_ENUM);
   }
 
@@ -2798,7 +2883,7 @@ class WebGlContextBase {
     try {
       bridge().webglDetachShader(this.#id, nameOf(program), nameOf(shader));
     } catch {}
-    if (program instanceof WebGlHandle && shader instanceof WebGlHandle) {
+    if (program instanceof WebGLObject && shader instanceof WebGLObject) {
       this.#attached.get(program)?.delete(shader);
     }
   }
@@ -2860,12 +2945,24 @@ class WebGlContextBase {
     this.#flushSized();
   }
 
+  #colorAttachmentAllowed(attachment: number): boolean {
+    const value = attachment >>> 0;
+    if (value >= C2.COLOR_ATTACHMENT1 && value <= C2.COLOR_ATTACHMENT15) {
+      return this.#webgl2 || this.#hasExt("webgl_draw_buffers");
+    }
+    return true;
+  }
+
   framebufferRenderbuffer(
     target: number,
     attachment: number,
     renderbufferTarget: number,
     renderbuffer: unknown,
   ): void {
+    if (!this.#colorAttachmentAllowed(attachment)) {
+      this.#setError(C1.INVALID_ENUM);
+      return;
+    }
     this.#b().framebufferRenderbuffer(target, attachment, renderbufferTarget, nameOf(renderbuffer));
   }
 
@@ -2876,6 +2973,10 @@ class WebGlContextBase {
     texture: unknown,
     level: number,
   ): void {
+    if (!this.#colorAttachmentAllowed(attachment)) {
+      this.#setError(C1.INVALID_ENUM);
+      return;
+    }
     this.#b().framebufferTexture2D(target, attachment, textarget, nameOf(texture), level);
   }
 
@@ -2912,7 +3013,7 @@ class WebGlContextBase {
   }
 
   getAttachedShaders(program: unknown): WebGLShader[] | null {
-    if (!(program instanceof WebGlHandle)) return null;
+    if (!(program instanceof WebGLObject)) return null;
     const set = this.#attached.get(program);
     if (!set) return [];
     const out: WebGLShader[] = [];
@@ -2970,7 +3071,7 @@ class WebGlContextBase {
     pname: number,
   ): number | WebGLTexture | WebGLRenderbuffer | null {
     const name = toInt(pname);
-    const objectName = name === FRAMEBUFFER_ATTACHMENT_OBJECT_NAME;
+    const objectName = name === C1.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME;
     if (!this.#syncReady()) return objectName ? null : 0;
     try {
       const handle =
@@ -2987,7 +3088,7 @@ class WebGlContextBase {
           this.#id,
           toInt(target),
           toInt(attachment),
-          FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+          C1.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
         ) | 0;
       if (type === C1.TEXTURE) return this.#textures.get(handle) ?? null;
       if (type === C1.RENDERBUFFER) return this.#renderbuffers.get(handle) ?? null;
@@ -3025,9 +3126,31 @@ class WebGlContextBase {
     if (name === C1.SHADING_LANGUAGE_VERSION) {
       return this.#webgl2 ? "WebGL GLSL ES 3.00" : "WebGL GLSL ES 1.00";
     }
-    if (name === UNMASKED_VENDOR_WEBGL) return "Kitesurf";
-    if (name === UNMASKED_RENDERER_WEBGL) return "Kitesurf Software WebGL";
+    if (name === C1.GENERATE_MIPMAP_HINT) return this.#mipmapHint;
+    if (name === C2.FRAGMENT_SHADER_DERIVATIVE_HINT) {
+      if (this.#webgl2 || this.#hasExt("oes_standard_derivatives")) return this.#derivativeHint;
+      this.#setError(C1.INVALID_ENUM);
+      return null;
+    }
+    if (name === UNMASKED_VENDOR_WEBGL) {
+      if (!this.#hasExt("webgl_debug_renderer_info")) {
+        this.#setError(C1.INVALID_ENUM);
+        return null;
+      }
+      return "Kitesurf";
+    }
+    if (name === UNMASKED_RENDERER_WEBGL) {
+      if (!this.#hasExt("webgl_debug_renderer_info")) {
+        this.#setError(C1.INVALID_ENUM);
+        return null;
+      }
+      return "Kitesurf Software WebGL";
+    }
     if (name === C2.VERTEX_ARRAY_BINDING) {
+      if (!this.#webgl2 && !this.#hasExt("oes_vertex_array_object")) {
+        this.#setError(C1.INVALID_ENUM);
+        return null;
+      }
       const live = this.#liveBinding(name);
       return live !== undefined ? live : this.#vertexArray;
     }
@@ -3082,6 +3205,13 @@ class WebGlContextBase {
       if (!(program instanceof WebGLProgram)) return null;
       return this.#attached.get(program)?.size ?? 0;
     }
+    if (name === COMPLETION_STATUS_KHR) {
+      if (!this.#hasExt("khr_parallel_shader_compile")) {
+        this.#setError(C1.INVALID_ENUM);
+        return null;
+      }
+      return true;
+    }
     try {
       const value = bridge().webglGetProgramParameter(this.#id, nameOf(program), name) | 0;
       if (name === C1.LINK_STATUS || name === C1.VALIDATE_STATUS || name === C1.DELETE_STATUS) {
@@ -3118,6 +3248,13 @@ class WebGlContextBase {
       if (!(shader instanceof WebGLShader)) return null;
       return this.#shaderTypes.get(shader) ?? 0;
     }
+    if (name === COMPLETION_STATUS_KHR) {
+      if (!this.#hasExt("khr_parallel_shader_compile")) {
+        this.#setError(C1.INVALID_ENUM);
+        return null;
+      }
+      return true;
+    }
     try {
       const value = bridge().webglGetShaderParameter(this.#id, nameOf(shader), name) | 0;
       if (name === C1.COMPILE_STATUS || name === C1.DELETE_STATUS) return !!value;
@@ -3145,7 +3282,7 @@ class WebGlContextBase {
   }
 
   getShaderSource(shader: unknown): string {
-    if (shader instanceof WebGlHandle) {
+    if (shader instanceof WebGLObject) {
       const source = this.#shaderSources.get(shader);
       if (typeof source === "string") return source;
     }
@@ -3179,7 +3316,7 @@ class WebGlContextBase {
     if (typeof handle.webglGetUniform !== "function") return null;
     this.#flushSized();
     try {
-      return handle.webglGetUniform(this.#id, WebGlHandle.nameOf(program), loc);
+      return handle.webglGetUniform(this.#id, WebGLObject.nameOf(program), loc);
     } catch {
       return null;
     }
@@ -3197,6 +3334,12 @@ class WebGlContextBase {
 
   getVertexAttrib(index: number, pname: number): unknown {
     const name = toInt(pname);
+    if (name === C2.VERTEX_ATTRIB_ARRAY_DIVISOR) {
+      if (!this.#webgl2 && !this.#hasExt("angle_instanced_arrays")) {
+        this.#setError(C1.INVALID_ENUM);
+        return null;
+      }
+    }
     const handle = bridge();
     if (typeof handle.webglGetVertexAttrib === "function") {
       this.#flushSized();
@@ -3254,8 +3397,24 @@ class WebGlContextBase {
   }
 
   hint(target: number, mode: number): void {
-    void target;
-    void mode;
+    if (this.#lost) return;
+    const value = toInt(mode);
+    if (value !== C1.FASTEST && value !== C1.NICEST && value !== C1.DONT_CARE) {
+      this.#setError(C1.INVALID_ENUM);
+      return;
+    }
+    const name = toInt(target);
+    if (name === C1.GENERATE_MIPMAP_HINT) {
+      this.#mipmapHint = value;
+      return;
+    }
+    if (name === C2.FRAGMENT_SHADER_DERIVATIVE_HINT) {
+      if (this.#webgl2 || this.#hasExt("oes_standard_derivatives")) {
+        this.#derivativeHint = value;
+        return;
+      }
+    }
+    this.#setError(C1.INVALID_ENUM);
   }
 
   isBuffer(buffer: unknown): boolean {
@@ -3311,7 +3470,7 @@ class WebGlContextBase {
       bridge().webglLinkProgram(this.#id, nameOf(program));
     } catch {}
     if (program instanceof WebGLProgram) {
-      const name = WebGlHandle.nameOf(program);
+      const name = WebGLObject.nameOf(program);
       let linked = false;
       try {
         linked = !!bridge().webglGetProgramParameter(this.#id, name, C1.LINK_STATUS);
@@ -3424,7 +3583,7 @@ class WebGlContextBase {
 
   shaderSource(shader: unknown, source: string): void {
     const text = String(source);
-    if (shader instanceof WebGlHandle) this.#shaderSources.set(shader, text);
+    if (shader instanceof WebGLObject) this.#shaderSources.set(shader, text);
     if (!this.#syncReady()) return;
     try {
       bridge().webglShaderSource(this.#id, nameOf(shader), text);
@@ -5397,6 +5556,7 @@ export function releaseWebGLContext(nodeId: number): void {
 for (const [name, ctor] of [
   ["WebGLRenderingContext", WebGLRenderingContext],
   ["WebGL2RenderingContext", WebGL2RenderingContext],
+  ["WebGLObject", WebGLObject],
   ["WebGLBuffer", WebGLBuffer],
   ["WebGLTexture", WebGLTexture],
   ["WebGLFramebuffer", WebGLFramebuffer],
@@ -5415,6 +5575,30 @@ for (const [name, ctor] of [
 ] as const) {
   ksGlobalByKey[name] = ctor;
   defineTag(ctor, name);
+}
+
+for (const proto of [
+  WebGlContextBase.prototype,
+  WebGLRenderingContext.prototype,
+  WebGL2RenderingContext.prototype,
+  WebGLObject.prototype,
+  WebGLBuffer.prototype,
+  WebGLTexture.prototype,
+  WebGLFramebuffer.prototype,
+  WebGLRenderbuffer.prototype,
+  WebGLProgram.prototype,
+  WebGLShader.prototype,
+  WebGLUniformLocation.prototype,
+  WebGLVertexArrayObject.prototype,
+  WebGLSampler.prototype,
+  WebGLQuery.prototype,
+  WebGLSync.prototype,
+  WebGLTransformFeedback.prototype,
+  WebGLActiveInfo.prototype,
+  WebGLShaderPrecisionFormat.prototype,
+  WebGLContextEvent.prototype,
+]) {
+  makePrototypeEnumerable(proto);
 }
 
 installWebGlConstants(WebGLRenderingContext, WEBGL1_CONSTANTS);
