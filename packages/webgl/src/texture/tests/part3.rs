@@ -938,8 +938,8 @@ pub(super) fn storage_bytes_per_texel_matches_the_decoder() {
             TexFormat::Rgba8Ui,
             0x1908,
             TexDataType::UnsignedByte,
-            16,
-            true,
+            4,
+            false,
         ),
     ];
     let bytes = vec![0u8; 64];
@@ -2551,6 +2551,35 @@ pub(super) fn r32i_and_rgba8ui_texel_fetch_are_exact() {
         ],
         [10, 20, 30, 40]
     );
+}
+
+/// Compact 8-bit integer levels store 4 B/texel and unpack exact signed raw lanes.
+#[test]
+pub(super) fn u8_integer_storage_unpacks_exact_signed_lanes() {
+    let mut signed = Texture::new(TextureTarget::Tex2D);
+    signed
+        .upload_2d_src(
+            0,
+            0,
+            4,
+            1,
+            TexFormat::R8I,
+            0x8D94,
+            TexDataType::Byte,
+            Some(&[0x80, 0xFF, 0x00, 0x7F]),
+            UnpackParams::default(),
+        )
+        .expect("R8I upload");
+    assert_eq!(signed.level_bytes(0, 0), 4 * 4);
+    let level = signed.test_level(0, 0).expect("R8I level");
+    assert!(matches!(&level.data, TexelData::U8(_)));
+    let mut out = [0.0f32; 4 * 4];
+    assert!(signed.copy_level_rgba32f(0, 0, &mut out));
+    for (i, want) in [-128i32, -1, 0, 127].into_iter().enumerate() {
+        let px = &out[i * 4..i * 4 + 4];
+        let got: Vec<u32> = px.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got, vec![want as u32, 0, 0, 1], "R8I texel {i}");
+    }
 }
 
 /// `UNPACK_SKIP_IMAGES` skips whole source images, not rows.

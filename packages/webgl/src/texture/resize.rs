@@ -15,45 +15,52 @@ pub(super) fn blit(
     dst_width: u32,
     src: &TexelData,
     src_width: u32,
+    formats: (TexFormat, TexFormat),
     origin: (u32, u32),
     size: (u32, u32),
 ) {
+    let (dst_format, src_format) = formats;
     let (x0, y0) = origin;
     let (w, h) = size;
     if w == 0 || h == 0 {
         return;
     }
-    // Plain RGBA8-to-RGBA8 copies are row moves; the scalar path handles short buffers.
+    // Plain RGBA8-to-RGBA8 copies are row moves when both sides share an interpretation.
+    let same_u8_kind = dst_format.is_u8_integer() == src_format.is_u8_integer()
+        && (!dst_format.is_u8_integer()
+            || dst_format.is_signed_integer() == src_format.is_signed_integer());
     if let (TexelData::U8(dst_bytes), TexelData::U8(src_bytes)) = (&mut *dst, src) {
-        let dw = dst_width as usize;
-        let sw = src_width as usize;
-        let row_bytes = (w as usize).saturating_mul(4);
-        let src_needed = (h as usize - 1)
-            .checked_mul(sw)
-            .and_then(|v| v.checked_add(w as usize))
-            .and_then(|v| v.checked_mul(4));
-        let dst_needed = (y0 as usize)
-            .checked_add(h as usize - 1)
-            .and_then(|v| v.checked_mul(dw))
-            .and_then(|v| v.checked_add(x0 as usize + w as usize))
-            .and_then(|v| v.checked_mul(4));
-        if src_needed.is_some_and(|n| n <= src_bytes.len())
-            && dst_needed.is_some_and(|n| n <= dst_bytes.len())
-        {
-            for row in 0..h as usize {
-                let src_start = row * sw * 4;
-                let dst_start = ((y0 as usize + row) * dw + x0 as usize) * 4;
-                dst_bytes[dst_start..dst_start + row_bytes]
-                    .copy_from_slice(&src_bytes[src_start..src_start + row_bytes]);
+        if same_u8_kind {
+            let dw = dst_width as usize;
+            let sw = src_width as usize;
+            let row_bytes = (w as usize).saturating_mul(4);
+            let src_needed = (h as usize - 1)
+                .checked_mul(sw)
+                .and_then(|v| v.checked_add(w as usize))
+                .and_then(|v| v.checked_mul(4));
+            let dst_needed = (y0 as usize)
+                .checked_add(h as usize - 1)
+                .and_then(|v| v.checked_mul(dw))
+                .and_then(|v| v.checked_add(x0 as usize + w as usize))
+                .and_then(|v| v.checked_mul(4));
+            if src_needed.is_some_and(|n| n <= src_bytes.len())
+                && dst_needed.is_some_and(|n| n <= dst_bytes.len())
+            {
+                for row in 0..h as usize {
+                    let src_start = row * sw * 4;
+                    let dst_start = ((y0 as usize + row) * dw + x0 as usize) * 4;
+                    dst_bytes[dst_start..dst_start + row_bytes]
+                        .copy_from_slice(&src_bytes[src_start..src_start + row_bytes]);
+                }
+                return;
             }
-            return;
         }
     }
     if let TexelData::F32(dst_floats) = dst {
         let dst_floats = Rc::make_mut(dst_floats);
         for row in 0..h as usize {
             for col in 0..w as usize {
-                let rgba = read_texel(src, row * src_width as usize + col);
+                let rgba = read_texel_fmt(src, src_format, row * src_width as usize + col);
                 let index = (y0 as usize + row) * dst_width as usize + x0 as usize + col;
                 let base = index * 4;
                 if let Some(slot) = dst_floats.get_mut(base..base + 4) {
@@ -65,9 +72,9 @@ pub(super) fn blit(
     }
     for row in 0..h as usize {
         for col in 0..w as usize {
-            let rgba = read_texel(src, row * src_width as usize + col);
+            let rgba = read_texel_fmt(src, src_format, row * src_width as usize + col);
             let index = (y0 as usize + row) * dst_width as usize + x0 as usize + col;
-            write_texel(dst, index, rgba);
+            write_texel_fmt(dst, dst_format, index, rgba);
         }
     }
 }
@@ -80,7 +87,11 @@ pub(super) fn zeroed_mip_target(
     format: TexFormat,
     src: &TexelData,
 ) -> TexelData {
-    if format == TexFormat::R32F || format == TexFormat::Rg32F || format.stores_f16() {
+    if format == TexFormat::R32F
+        || format == TexFormat::Rg32F
+        || format.stores_f16()
+        || format.is_u8_integer()
+    {
         return zeroed_for_format(width, height, depth, format);
     }
     zeroed_texels_depth(width, height, depth, src.stores_float())
@@ -257,7 +268,7 @@ pub(super) fn downsample(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) ->
             if srgb {
                 encode_srgb_avg(&mut avg);
             }
-            write_texel(&mut out, y * dw as usize + x, avg);
+            write_texel_fmt(&mut out, format, y * dw as usize + x, avg);
         }
     }
     pack_decoded(out, format, dw, dh, 1)
@@ -317,7 +328,7 @@ pub(super) fn downsample_layers(src: &MipLevel, dw: u32, dh: u32, format: TexFor
                 if srgb {
                     encode_srgb_avg(&mut avg);
                 }
-                write_texel(&mut out, z * dst_layer + y * dw as usize + x, avg);
+                write_texel_fmt(&mut out, format, z * dst_layer + y * dw as usize + x, avg);
             }
         }
     }
@@ -365,7 +376,7 @@ pub(super) fn downsample_3d(
                 if srgb {
                     encode_srgb_avg(&mut avg);
                 }
-                write_texel(&mut out, z * dst_layer + y * dw as usize + x, avg);
+                write_texel_fmt(&mut out, format, z * dst_layer + y * dw as usize + x, avg);
             }
         }
     }
@@ -650,7 +661,7 @@ mod tests {
                 if srgb {
                     encode_srgb_avg(&mut avg);
                 }
-                write_texel(&mut out, y * dw as usize + x, avg);
+                write_texel_fmt(&mut out, format, y * dw as usize + x, avg);
             }
         }
         pack_decoded(out, format, dw, dh, 1)
@@ -678,7 +689,7 @@ mod tests {
                     for (i, slot) in avg.iter_mut().enumerate() {
                         *slot = (a[i] + b[i] + c[i] + d[i]) * 0.25;
                     }
-                    write_texel(&mut out, z * dst_layer + y * dw as usize + x, avg);
+                    write_texel_fmt(&mut out, format, z * dst_layer + y * dw as usize + x, avg);
                 }
             }
         }

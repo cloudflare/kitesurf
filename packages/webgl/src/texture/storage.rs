@@ -85,7 +85,11 @@ impl Texture {
         let mut out = vec![0.0f32; texels];
         let count = out.len().min(values.len());
         out[..count].copy_from_slice(&values[..count]);
-        let data = TexelData::F32(Rc::new(out));
+        let data = if format.is_u8_integer() {
+            TexelData::U8(pack_lanes_to_u8(&out, format.is_signed_integer()))
+        } else {
+            TexelData::F32(Rc::new(out))
+        };
         let Some(levels) = self.faces.get_mut(face) else {
             return;
         };
@@ -122,15 +126,25 @@ impl Texture {
         if values.len() < count {
             return;
         }
-        let mut flipped = Vec::with_capacity(count);
-        for row in 0..h {
-            let src = (h - 1 - row) * w * 4;
-            flipped.extend_from_slice(&values[src..src + w * 4]);
-        }
+        let data = if format.is_u8_integer() {
+            let signed = format.is_signed_integer();
+            let mut bytes = Vec::with_capacity(count);
+            for row in 0..h {
+                let src = (h - 1 - row) * w * 4;
+                bytes.extend(pack_lanes_to_u8(&values[src..src + w * 4], signed));
+            }
+            TexelData::U8(bytes)
+        } else {
+            let mut flipped = Vec::with_capacity(count);
+            for row in 0..h {
+                let src = (h - 1 - row) * w * 4;
+                flipped.extend_from_slice(&values[src..src + w * 4]);
+            }
+            TexelData::F32(Rc::new(flipped))
+        };
         self.is_float = true;
         self.ensure_faces();
         let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
-        let data = TexelData::F32(Rc::new(flipped));
         let Some(levels) = self.faces.get_mut(face) else {
             return;
         };
@@ -166,12 +180,22 @@ impl Texture {
         if values.len() < count {
             return;
         }
-        let mut flipped = Vec::with_capacity(count);
-        for row in 0..h {
-            let src = (h - 1 - row) * w * 4;
-            flipped.extend_from_slice(&values[src..src + w * 4]);
-        }
-        let plane = TexelData::F32(Rc::new(flipped));
+        let plane = if format.is_u8_integer() {
+            let signed = format.is_signed_integer();
+            let mut bytes = Vec::with_capacity(count);
+            for row in 0..h {
+                let src = (h - 1 - row) * w * 4;
+                bytes.extend(pack_lanes_to_u8(&values[src..src + w * 4], signed));
+            }
+            TexelData::U8(bytes)
+        } else {
+            let mut flipped = Vec::with_capacity(count);
+            for row in 0..h {
+                let src = (h - 1 - row) * w * 4;
+                flipped.extend_from_slice(&values[src..src + w * 4]);
+            }
+            TexelData::F32(Rc::new(flipped))
+        };
         self.is_float = true;
         self.store_layer(level, layer, width, height, format, plane);
     }
@@ -208,12 +232,14 @@ impl Texture {
         };
         dest.ensure_gl_orientation();
         dest.ensure_writable();
+        let format = dest.format;
         for row in 0..height as usize {
             for col in 0..width as usize {
                 let src = (row * width as usize + col) * 4;
                 let index = (y as usize + row) * dst_w as usize + x as usize + col;
-                write_texel(
+                write_texel_fmt(
                     &mut dest.data,
+                    format,
                     index,
                     [
                         values[src],
@@ -260,14 +286,16 @@ impl Texture {
         };
         dest.ensure_gl_orientation();
         dest.ensure_writable();
+        let format = dest.format;
         for row in 0..height as usize {
             for col in 0..width as usize {
                 let src = (row * width as usize + col) * 4;
                 let index = ((z as usize) * dst_h as usize + y as usize + row) * dst_w as usize
                     + x as usize
                     + col;
-                write_texel(
+                write_texel_fmt(
                     &mut dest.data,
+                    format,
                     index,
                     [
                         values[src],
@@ -285,7 +313,7 @@ impl Texture {
     /// normal maps and translucent levels, whose lossless storage sampling depends on.
     pub fn pack_rgb565_diffuse(&mut self) {
         for level in self.faces.iter_mut().flatten() {
-            if level.is_srgb() {
+            if level.is_srgb() || level.format.is_u8_integer() {
                 continue;
             }
             let texels = (level.width as usize)
@@ -523,7 +551,16 @@ impl Texture {
         };
         dest.ensure_gl_orientation();
         dest.ensure_writable();
-        blit(&mut dest.data, dst_w, &src, width, (x, y), (width, height));
+        let dst_format = dest.format;
+        blit(
+            &mut dest.data,
+            dst_w,
+            &src,
+            width,
+            (dst_format, format),
+            (x, y),
+            (width, height),
+        );
         Ok(())
     }
 
@@ -870,7 +907,7 @@ impl Texture {
         }
         let flipped = l.y_flipped();
         if let TexelData::U8(bytes) = &l.data {
-            if bytes.len() >= count {
+            if !l.format.is_u8_integer() && bytes.len() >= count {
                 let dst = &mut out[..count];
                 if flipped {
                     dst.copy_from_slice(&bytes[..count]);
@@ -953,6 +990,43 @@ impl Texture {
                     }
                 }
                 return true;
+            }
+        }
+        if l.format.is_u8_integer() {
+            if let TexelData::U8(data) = &l.data {
+                let pixels = data.as_chunks::<4>().0;
+                let texels = w * h;
+                if pixels.len() >= texels {
+                    let signed = l.format.is_signed_integer();
+                    let decode = |px: [u8; 4]| {
+                        [
+                            u8_int_to_lane(px[0], signed),
+                            u8_int_to_lane(px[1], signed),
+                            u8_int_to_lane(px[2], signed),
+                            u8_int_to_lane(px[3], signed),
+                        ]
+                    };
+                    let src = &pixels[..texels];
+                    let dst = &mut out[..count];
+                    if flipped {
+                        for (dst_row, src_row) in
+                            dst.chunks_exact_mut(w * 4).zip(src.chunks_exact(w))
+                        {
+                            for (dst_px, src_px) in dst_row.chunks_exact_mut(4).zip(src_row) {
+                                dst_px.copy_from_slice(&decode(*src_px));
+                            }
+                        }
+                    } else {
+                        for (dst_row, src_row) in
+                            dst.chunks_exact_mut(w * 4).zip(src.chunks_exact(w).rev())
+                        {
+                            for (dst_px, src_px) in dst_row.chunks_exact_mut(4).zip(src_row) {
+                                dst_px.copy_from_slice(&decode(*src_px));
+                            }
+                        }
+                    }
+                    return true;
+                }
             }
         }
         for row in 0..h {
@@ -1649,7 +1723,15 @@ impl Texture {
         };
         dest.ensure_gl_orientation();
         dest.ensure_writable();
-        blit(&mut dest.data, dst_w, &decoded, w, (x, y), (w, h));
+        blit(
+            &mut dest.data,
+            dst_w,
+            &decoded,
+            w,
+            (internal, internal),
+            (x, y),
+            (w, h),
+        );
         Ok(())
     }
 
@@ -1728,11 +1810,15 @@ impl Texture {
         for image in 0..d as usize {
             for row in 0..h as usize {
                 for col in 0..w as usize {
-                    let rgba = read_texel(&decoded, (image * h as usize + row) * w as usize + col);
+                    let rgba = read_texel_fmt(
+                        &decoded,
+                        internal,
+                        (image * h as usize + row) * w as usize + col,
+                    );
                     let index = ((z as usize + image) * dst_h as usize + y as usize + row) * stride
                         + x as usize
                         + col;
-                    write_texel(&mut l.data, index, rgba);
+                    write_texel_fmt(&mut l.data, internal, index, rgba);
                 }
             }
         }
@@ -2144,15 +2230,17 @@ impl Texture {
                 new_slot.ensure_writable();
                 for index in 0..old_layers {
                     let texel = read_texel_fmt(&old.data, old.format, index);
-                    write_texel(&mut new_slot.data, index, texel);
+                    write_texel_fmt(&mut new_slot.data, format, index, texel);
                 }
             }
             *slot = new_slot;
         }
         slot.ensure_writable();
+        let dst_format = slot.format;
         let base = layer * (w as usize) * (h as usize);
         for i in 0..(w as usize) * (h as usize) {
-            write_texel(&mut slot.data, base + i, read_texel(&plane, i));
+            let texel = read_texel_fmt(&plane, format, i);
+            write_texel_fmt(&mut slot.data, dst_format, base + i, texel);
         }
         let data = core::mem::replace(&mut slot.data, TexelData::U8(Vec::new()));
         slot.data = pack_decoded(data, format, w, h, depth);
@@ -2790,7 +2878,9 @@ impl Texture {
                             return texel_fetch_f32_quad(pixels, w, h, x, y);
                         }
                     }
-                    TexelData::U8(bytes) if count != 0 && !level.y_flipped() => {
+                    TexelData::U8(bytes)
+                        if count != 0 && !level.y_flipped() && !level.format.is_u8_integer() =>
+                    {
                         if let Some(pixels) = bytes.as_chunks::<4>().0.get(..count) {
                             return if level.is_srgb() {
                                 texel_fetch_srgb_u8_quad(pixels, w, h, x, y)

@@ -174,6 +174,9 @@ pub(super) fn uniform_array_layer(layer: &Lane16, qm: u8, depth: u32) -> Option<
 /// One RGBA8 array layer's pixels, sliced out of a level's storage.
 #[inline(always)]
 pub(super) fn array_layer_pixels(level: &MipLevel, layer: usize) -> Option<&[[u8; 4]]> {
+    if level.format.is_u8_integer() {
+        return None;
+    }
     let TexelData::U8(bytes) = &level.data else {
         return None;
     };
@@ -463,7 +466,7 @@ pub(super) fn sample_array_16_fast(
         return false;
     };
     let (w, h, layers) = (level.width, level.height, level.depth.max(1));
-    if w == 0 || h == 0 || layers == 0 || level.is_srgb() {
+    if w == 0 || h == 0 || layers == 0 || level.is_srgb() || level.format.is_u8_integer() {
         return false;
     }
     let TexelData::U8(bytes) = &level.data else {

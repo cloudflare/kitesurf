@@ -320,6 +320,8 @@ pub(super) fn decode_texels(
             TexelData::Rg32F(vec![0.0; texels * 2])
         } else if format.stores_f16() {
             TexelData::F16(vec![0; texels * 4])
+        } else if format.is_u8_integer() {
+            zeroed_for_format(width, height, 1, format)
         } else {
             zeroed_texels(width, height, format.is_float() || format.is_integer())
         }
@@ -370,6 +372,9 @@ pub(super) fn is_integer_client_format(src_format: u32) -> bool {
 
 /// True when decoded texels are stored as `f32` (16 B each) instead of `u8` (4 B each).
 pub(super) fn decode_stores_f32(internal: TexFormat, integer_src: bool, ty: TexDataType) -> bool {
+    if internal.is_u8_integer() {
+        return false;
+    }
     internal.is_float()
         || internal.is_integer()
         || integer_src
@@ -534,6 +539,8 @@ pub(super) fn decode_src_texels(
         TexelData::Rg32F(vec![0.0; texels * 2])
     } else if internal.stores_f16() {
         TexelData::F16(vec![0; texels * 4])
+    } else if internal.is_u8_integer() {
+        zeroed_for_format(width, height, depth, internal)
     } else {
         zeroed_texels_depth(width, height, depth, float_out)
     };
@@ -626,15 +633,11 @@ pub(super) fn decode_src_texels(
                     rgba[2] *= rgba[3];
                 }
                 let index = (image * height as usize + row) * width as usize + col;
-                write_texel(&mut out, index, rgba);
+                write_texel_fmt(&mut out, internal, index, rgba);
             }
         }
     }
     Ok(out)
-}
-
-pub(super) fn read_texel(data: &TexelData, index: usize) -> [f32; 4] {
-    read_texel_fmt(data, TexFormat::Rgba8, index)
 }
 
 /// Reads one texel, expanding a compact payload through `format` so the result matches the
@@ -644,6 +647,15 @@ pub(super) fn read_texel_fmt(data: &TexelData, format: TexFormat, index: usize) 
         TexelData::U8(d) => {
             let base = index * 4;
             match d.get(base..base + 4) {
+                Some(s) if format.is_u8_integer() => {
+                    let signed = format.is_signed_integer();
+                    [
+                        u8_int_to_lane(s[0], signed),
+                        u8_int_to_lane(s[1], signed),
+                        u8_int_to_lane(s[2], signed),
+                        u8_int_to_lane(s[3], signed),
+                    ]
+                }
                 Some(s) => [from_u8(s[0]), from_u8(s[1]), from_u8(s[2]), from_u8(s[3])],
                 None => [0.0; 4],
             }
@@ -750,6 +762,15 @@ pub(super) fn read_level_texel_lane_inline(level: &MipLevel, index: usize) -> La
         TexelData::U8(d) => {
             let base = index * 4;
             match d.get(base..base + 4) {
+                Some(s) if level.format.is_u8_integer() => {
+                    let signed = level.format.is_signed_integer();
+                    Lane4::from_f32s(
+                        u8_int_to_lane(s[0], signed),
+                        u8_int_to_lane(s[1], signed),
+                        u8_int_to_lane(s[2], signed),
+                        u8_int_to_lane(s[3], signed),
+                    )
+                }
                 Some(s) => {
                     Lane4::from_f32s(from_u8(s[0]), from_u8(s[1]), from_u8(s[2]), from_u8(s[3]))
                 }

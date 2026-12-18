@@ -270,6 +270,28 @@ pub(super) fn zeroed_texels(width: u32, height: u32, is_float: bool) -> TexelDat
 /// samplers keep their zero-trap kernels and never pay a per-texel unpack branch.
 pub(super) const PACK_MIN_TEXELS: usize = 262_144;
 
+/// Zeroed U8 storage for an 8-bit integer format; alpha is integer `1` when absent.
+pub(super) fn zeroed_u8_integer(
+    width: u32,
+    height: u32,
+    depth: u32,
+    format: TexFormat,
+) -> TexelData {
+    let texels = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(depth.max(1) as usize);
+    let mut data = vec![0u8; texels.saturating_mul(4)];
+    if matches!(
+        format,
+        TexFormat::R8I | TexFormat::R8Ui | TexFormat::Rg8I | TexFormat::Rg8Ui
+    ) {
+        for px in data.chunks_exact_mut(4) {
+            px[3] = 1;
+        }
+    }
+    TexelData::U8(data)
+}
+
 /// Zeroed payload in the compact variant `format` packs into, matching `pack_decoded`.
 pub(super) fn zeroed_for_format(
     width: u32,
@@ -291,6 +313,9 @@ pub(super) fn zeroed_for_format(
     }
     if format.stores_f16() {
         return TexelData::F16(vec![0u16; texels * 4]);
+    }
+    if format.is_u8_integer() {
+        return zeroed_u8_integer(width, height, depth, format);
     }
     if format.is_float() || format.is_integer() {
         let mut data = vec![0.0f32; texels * 4];
@@ -347,8 +372,9 @@ pub(super) fn set_opaque_alpha(data: &mut TexelData, is_integer: bool) {
     let one = if is_integer { f32::from_bits(1) } else { 1.0 };
     match data {
         TexelData::U8(bytes) => {
+            let alpha = if is_integer { 1 } else { 255 };
             for px in bytes.chunks_exact_mut(4) {
-                px[3] = 255;
+                px[3] = alpha;
             }
         }
         TexelData::F32(rc) => {
@@ -386,6 +412,9 @@ pub(super) fn stored_level_bytes(format: TexFormat, texels: usize) -> usize {
     if format.stores_f16() {
         return texels.saturating_mul(8);
     }
+    if format.is_u8_integer() {
+        return texels.saturating_mul(4);
+    }
     if format.is_float() || format.is_integer() {
         return texels.saturating_mul(16);
     }
@@ -405,6 +434,9 @@ pub(super) fn stored_level_bytes(format: TexFormat, texels: usize) -> usize {
 /// Packs one large opaque diffuse level to RGB565, or `None` when it stays expanded.
 #[inline(never)]
 pub(super) fn pack_rgb565_level(level: &MipLevel) -> Option<Vec<u16>> {
+    if level.format.is_u8_integer() {
+        return None;
+    }
     match &level.data {
         TexelData::U8(d) if all_opaque(d) && !is_likely_normal_map(d) => {
             let mut out = Vec::with_capacity(d.len() / 4);
@@ -670,6 +702,53 @@ pub(super) fn to_u8(v: f32) -> u8 {
 
 pub(super) fn from_u8(b: u8) -> f32 {
     b as f32 * INV_255
+}
+
+/// Unpacks one stored 8-bit integer channel into its raw 32-bit integer lane bits.
+#[inline(always)]
+pub(crate) fn u8_int_to_lane(b: u8, signed: bool) -> f32 {
+    if signed {
+        f32::from_bits((b as i8 as i32) as u32)
+    } else {
+        f32::from_bits(u32::from(b))
+    }
+}
+
+/// Packs one raw 32-bit integer lane into its clamped 8-bit integer channel byte.
+#[inline(always)]
+pub(crate) fn lane_to_u8_int(v: f32, signed: bool) -> u8 {
+    if signed {
+        (v.to_bits() as i32).clamp(-128, 127) as i8 as u8
+    } else {
+        v.to_bits().min(255) as u8
+    }
+}
+
+/// Packs four raw integer lanes per texel into compact 8-bit integer storage bytes.
+pub(super) fn pack_lanes_to_u8(values: &[f32], signed: bool) -> Vec<u8> {
+    values.iter().map(|&v| lane_to_u8_int(v, signed)).collect()
+}
+
+/// Writes one texel through `format`: 8-bit integer levels pack raw bytes, others expand.
+pub(super) fn write_texel_fmt(
+    data: &mut TexelData,
+    format: TexFormat,
+    index: usize,
+    rgba: [f32; 4],
+) {
+    if format.is_u8_integer() {
+        if let TexelData::U8(d) = data {
+            let base = index * 4;
+            if let Some(s) = d.get_mut(base..base + 4) {
+                let signed = format.is_signed_integer();
+                for (slot, v) in s.iter_mut().zip(rgba) {
+                    *slot = lane_to_u8_int(v, signed);
+                }
+            }
+        }
+        return;
+    }
+    write_texel(data, index, rgba);
 }
 
 /// RGB565 pack: five red bits, six green, five blue, rounded to nearest.

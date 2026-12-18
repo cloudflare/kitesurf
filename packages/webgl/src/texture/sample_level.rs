@@ -374,7 +374,13 @@ pub(super) fn sample_cube_face_quad(
 /// Resolves one cube face level to POT RGBA8 pixels when the fast linear kernel applies.
 pub(super) fn cube_pot_level(level: &MipLevel) -> Option<(&[[u8; 4]], u32, u32)> {
     let (w, h) = (level.width, level.height);
-    if w == 0 || h == 0 || !w.is_power_of_two() || !h.is_power_of_two() || level.is_srgb() {
+    if w == 0
+        || h == 0
+        || !w.is_power_of_two()
+        || !h.is_power_of_two()
+        || level.is_srgb()
+        || level.format.is_u8_integer()
+    {
         return None;
     }
     let TexelData::U8(bytes) = &level.data else {
@@ -1033,6 +1039,7 @@ pub(super) fn sample_cube_face_lod_into(
         && low_level.width.is_power_of_two()
         && low_level.height.is_power_of_two()
         && !low_level.is_srgb()
+        && !low_level.format.is_u8_integer()
     {
         0
     } else {
@@ -1565,17 +1572,19 @@ pub(super) fn sample_level_quad(
         return sample_level_float_quad(level, us, vs, filter, wrap_s, wrap_t);
     }
     if let TexelData::U8(bytes) = &level.data {
-        let vs = flip_v_us(level, vs);
-        return sample_level_u8_quad(
-            bytes,
-            level.width,
-            level.height,
-            us,
-            vs,
-            filter,
-            wrap_s,
-            wrap_t,
-        );
+        if !level.format.is_u8_integer() {
+            let vs = flip_v_us(level, vs);
+            return sample_level_u8_quad(
+                bytes,
+                level.width,
+                level.height,
+                us,
+                vs,
+                filter,
+                wrap_s,
+                wrap_t,
+            );
+        }
     }
     // Packed levels keep the batch's TMU kernels per quad, so a batch and its reference
     // agree bit for bit; only sRGB and f32 storage keep the per-texel decode.
@@ -1608,17 +1617,19 @@ pub(super) fn sample_level_lanes(
         return sample_level_float_quad(level, us, vs, filter, wrap_s, wrap_t);
     }
     if let TexelData::U8(bytes) = &level.data {
-        let vs = flip_v_us(level, vs);
-        return sample_level_u8_quad(
-            bytes,
-            level.width,
-            level.height,
-            us,
-            vs,
-            filter,
-            wrap_s,
-            wrap_t,
-        );
+        if !level.format.is_u8_integer() {
+            let vs = flip_v_us(level, vs);
+            return sample_level_u8_quad(
+                bytes,
+                level.width,
+                level.height,
+                us,
+                vs,
+                filter,
+                wrap_s,
+                wrap_t,
+            );
+        }
     }
     let vs_packed = flip_v_us(level, vs);
     if let Some(color) = packed_level_color_usvs(level, &us, &vs_packed, filter, wrap_s, wrap_t) {
@@ -1651,20 +1662,22 @@ pub(super) fn sample_level_lanes_into(
         return;
     }
     if let TexelData::U8(bytes) = &level.data {
-        let vs = flip_v_us(level, vs);
-        sample_level_u8_quad_into(
-            bytes,
-            level.width,
-            level.height,
-            &us,
-            &vs,
-            filter,
-            wrap_s,
-            wrap_t,
-            out,
-            q,
-        );
-        return;
+        if !level.format.is_u8_integer() {
+            let vs = flip_v_us(level, vs);
+            sample_level_u8_quad_into(
+                bytes,
+                level.width,
+                level.height,
+                &us,
+                &vs,
+                filter,
+                wrap_s,
+                wrap_t,
+                out,
+                q,
+            );
+            return;
+        }
     }
     let vs_packed = flip_v_us(level, vs);
     if packed_level_color_into_usvs(level, &us, &vs_packed, filter, wrap_s, wrap_t, out, q) {

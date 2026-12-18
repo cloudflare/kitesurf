@@ -702,7 +702,7 @@ impl PotLevel<'_> {
 #[inline(always)]
 pub(super) fn pot_u8_linear<'a>(level: &'a MipLevel, state: &SamplerState) -> Option<PotLevel<'a>> {
     let (w, h) = (level.width, level.height);
-    if !w.is_power_of_two() || !h.is_power_of_two() {
+    if !w.is_power_of_two() || !h.is_power_of_two() || level.format.is_u8_integer() {
         return None;
     }
     let TexelData::U8(bytes) = &level.data else {
@@ -800,7 +800,11 @@ pub(super) fn npot_u8_linear<'a>(
     state: &SamplerState,
 ) -> Option<NpotLevel<'a>> {
     let (w, h) = (level.width, level.height);
-    if w == 0 || h == 0 || (w.is_power_of_two() && h.is_power_of_two()) {
+    if w == 0
+        || h == 0
+        || (w.is_power_of_two() && h.is_power_of_two())
+        || level.format.is_u8_integer()
+    {
         return None;
     }
     let TexelData::U8(bytes) = &level.data else {

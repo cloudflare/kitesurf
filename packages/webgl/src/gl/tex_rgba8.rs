@@ -883,7 +883,7 @@ mod tests {
     use super::*;
     use crate::gl::{ContextConfig, DEFAULT_MAX_MEMORY_BYTES};
     use crate::shader::ir::GlApi;
-    use crate::texture::{f16_to_f32, TexelData};
+    use crate::texture::{f16_to_f32, u8_int_to_lane, TexelData};
 
     fn context() -> GlContext {
         GlContext::new(ContextConfig {
@@ -914,17 +914,29 @@ mod tests {
             .test_level(0, 0)
             .expect("level 0");
         match &level.data {
-            TexelData::U8(d) => d
-                .chunks_exact(4)
-                .map(|p| {
-                    [
-                        p[0] as f32 / 255.0,
-                        p[1] as f32 / 255.0,
-                        p[2] as f32 / 255.0,
-                        p[3] as f32 / 255.0,
-                    ]
-                })
-                .collect(),
+            TexelData::U8(d) => {
+                let integer = level.format.is_u8_integer();
+                let signed = level.format.is_signed_integer();
+                d.chunks_exact(4)
+                    .map(|p| {
+                        if integer {
+                            [
+                                u8_int_to_lane(p[0], signed),
+                                u8_int_to_lane(p[1], signed),
+                                u8_int_to_lane(p[2], signed),
+                                u8_int_to_lane(p[3], signed),
+                            ]
+                        } else {
+                            [
+                                p[0] as f32 / 255.0,
+                                p[1] as f32 / 255.0,
+                                p[2] as f32 / 255.0,
+                                p[3] as f32 / 255.0,
+                            ]
+                        }
+                    })
+                    .collect()
+            }
             TexelData::F32(d) => d
                 .chunks_exact(4)
                 .map(|c| [c[0], c[1], c[2], c[3]])

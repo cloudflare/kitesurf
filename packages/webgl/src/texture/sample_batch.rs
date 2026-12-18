@@ -1245,6 +1245,7 @@ pub(super) fn sample_2d_16_slow(
     if state.min_filter == FilterMode::Linear
         && state.mag_filter == FilterMode::Linear
         && !level.is_srgb()
+        && !level.format.is_u8_integer()
     {
         if let (TexelData::U8(bytes), Some(ws), Some(wt)) = (
             &level.data,

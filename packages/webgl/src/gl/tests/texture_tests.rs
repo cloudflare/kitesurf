@@ -3348,10 +3348,10 @@ fn compact_formats_store_narrow_texels_and_round_trip_exactly() {
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     let tex = ctx.textures.get(&r8ui).expect("r8ui texture");
     assert_eq!(tex.level_format(0, 0), Some(TexFormat::R8Ui));
-    assert_eq!(tex.level_bytes(0, 0), 4 * 16, "R8UI is 16 B/texel");
+    assert_eq!(tex.level_bytes(0, 0), 4 * 4, "R8UI is 4 B/texel");
     assert!(matches!(
         tex.test_level(0, 0).expect("r8ui level").data,
-        TexelData::F32(_)
+        TexelData::U8(_)
     ));
     let mut out = vec![0.0f32; 4 * 4];
     assert!(tex.copy_level_rgba32f(0, 0, &mut out));
@@ -3375,10 +3375,10 @@ fn compact_formats_store_narrow_texels_and_round_trip_exactly() {
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     let tex = ctx.textures.get(&rgba8ui).expect("rgba8ui texture");
     assert_eq!(tex.level_format(0, 0), Some(TexFormat::Rgba8Ui));
-    assert_eq!(tex.level_bytes(0, 0), 2 * 16, "RGBA8UI is 16 B/texel");
+    assert_eq!(tex.level_bytes(0, 0), 2 * 4, "RGBA8UI is 4 B/texel");
     assert!(matches!(
         tex.test_level(0, 0).expect("rgba8ui level").data,
-        TexelData::F32(_)
+        TexelData::U8(_)
     ));
     let mut out = vec![0.0f32; 2 * 4];
     assert!(tex.copy_level_rgba32f(0, 0, &mut out));

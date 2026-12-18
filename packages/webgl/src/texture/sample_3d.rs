@@ -865,7 +865,7 @@ pub(super) fn sample_3d_batch_fast(
         return false;
     };
     let (lw, lh, ld) = (level.width, level.height, level.depth.max(1));
-    if lw == 0 || lh == 0 || ld == 0 || level.is_srgb() {
+    if lw == 0 || lh == 0 || ld == 0 || level.is_srgb() || level.format.is_u8_integer() {
         return false;
     }
     let TexelData::U8(bytes) = &level.data else {

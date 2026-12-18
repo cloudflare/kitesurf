@@ -264,6 +264,30 @@ impl TexFormat {
                 | Self::Rgba32Ui
         )
     }
+
+    /// True for 8-bit integer formats stored compactly in `TexelData::U8` (4 B/texel).
+    pub fn is_u8_integer(self) -> bool {
+        matches!(
+            self,
+            Self::R8I | Self::R8Ui | Self::Rg8I | Self::Rg8Ui | Self::Rgba8I | Self::Rgba8Ui
+        )
+    }
+
+    /// True for signed integer formats, whose 8-bit lanes sign-extend into 32 bits.
+    pub fn is_signed_integer(self) -> bool {
+        matches!(
+            self,
+            Self::R8I
+                | Self::Rg8I
+                | Self::Rgba8I
+                | Self::R16I
+                | Self::Rg16I
+                | Self::Rgba16I
+                | Self::R32I
+                | Self::Rg32I
+                | Self::Rgba32I
+        )
+    }
 }
 
 /// Element type of the client-side pixel array.
@@ -857,6 +881,8 @@ mod wrap;
 mod tests;
 
 pub(crate) use convert::{f16_to_f32, f32_to_f16};
+#[cfg(test)]
+pub(crate) use convert::u8_int_to_lane;
 pub use bound::{BoundSamplers, CoarseLodSampler, SUPER_QUAD_LOD_BIAS};
 pub use sample_u8_pot::{resolve_fast_2d, Fast2DUnit};
 

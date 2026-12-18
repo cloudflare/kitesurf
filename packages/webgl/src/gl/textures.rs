@@ -1075,7 +1075,7 @@ impl GlContext {
             self.set_error(code);
             return;
         }
-        // The decoded sub-image is transient; charge the decoder's real 16 B/texel rate.
+        // The decoded sub-image is transient; charge the decoder's real per-texel rate.
         let per_texel = Texture::storage_bytes_per_texel(internal, format, dtype);
         let transient = (width as usize)
             .saturating_mul(height as usize)
@@ -1748,8 +1748,8 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        // The decoder allocates 4 B/texel for R32F, 8 B/texel for Rg32F/F16 and 16 B/texel for
-        // remaining float/integer levels.
+        // The decoder allocates 4 B/texel for R32F and 8-bit integers, 8 B/texel for Rg32F/F16
+        // and 16 B/texel for remaining float/integer levels.
         let per_texel = self
             .textures
             .get(&id)
@@ -1758,6 +1758,7 @@ impl GlContext {
                 TexFormat::R32F => 4,
                 TexFormat::Rg32F => 8,
                 f if f.stores_f16() => 8,
+                f if f.is_u8_integer() => 4,
                 f if f.is_float() || f.is_integer() => 16,
                 _ => 4,
             });
@@ -2300,6 +2301,7 @@ impl GlContext {
         let new = match fmt {
             TexFormat::R32F => texels.saturating_mul(4),
             TexFormat::Rg32F => texels.saturating_mul(8),
+            f if f.is_u8_integer() => texels.saturating_mul(4),
             f if f.is_integer() => texels.saturating_mul(if f.stores_f16() { 8 } else { 16 }),
             f if f.stores_f16() => texels.saturating_mul(8),
             _ => Texture::estimate_upload_bytes(width as u32, height as u32, is_float),
@@ -2521,8 +2523,8 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        // The decoder allocates 4 B/texel for R32F, 8 B/texel for Rg32F/F16 and 16 B/texel for
-        // remaining float/integer levels.
+        // The decoder allocates 4 B/texel for R32F and 8-bit integers, 8 B/texel for Rg32F/F16
+        // and 16 B/texel for remaining float/integer levels.
         let per_texel = self
             .textures
             .get(&id)
@@ -2531,6 +2533,7 @@ impl GlContext {
                 TexFormat::R32F => 4,
                 TexFormat::Rg32F => 8,
                 f if f.stores_f16() => 8,
+                f if f.is_u8_integer() => 4,
                 f if f.is_float() || f.is_integer() => 16,
                 _ => 4,
             });

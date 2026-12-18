@@ -1019,7 +1019,7 @@ pub(super) fn texel_fetch_2d_16_other(
 ) {
     if zero_lod {
         if let Some(level) = levels.and_then(|l| l.first()) {
-            if !level.y_flipped() {
+            if !level.y_flipped() && !level.format.is_u8_integer() {
                 if let TexelData::U8(bytes) = &level.data {
                     let w = level.width as usize;
                     let h = level.height as usize;
@@ -1066,10 +1066,12 @@ pub(super) fn texel_fetch_2d_16_fallback(
     out: &mut [Lane16; 4],
 ) {
     if let Some(levels) = levels {
-        if levels
-            .iter()
-            .all(|l| matches!(l.data, TexelData::U8(_)) && !l.is_srgb() && !l.y_flipped())
-            && texel_fetch_2d_16_varying(levels, x, y, lod, qm, out)
+        if levels.iter().all(|l| {
+            matches!(l.data, TexelData::U8(_))
+                && !l.is_srgb()
+                && !l.y_flipped()
+                && !l.format.is_u8_integer()
+        }) && texel_fetch_2d_16_varying(levels, x, y, lod, qm, out)
         {
             return;
         }
@@ -1128,6 +1130,9 @@ pub(super) fn texel_fetch_2d_16_varying(
             let Some(level) = levels.get(idx) else {
                 return false;
             };
+            if level.format.is_u8_integer() {
+                return false;
+            }
             let TexelData::U8(bytes) = &level.data else {
                 return false;
             };
