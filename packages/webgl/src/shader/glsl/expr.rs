@@ -193,7 +193,11 @@ impl Compiler {
             self.reject_sequence_operand(&v)?;
             if self.version == Version::Essl300 {
                 self.sequence_non_const = true;
+                let was_unsigned = self.is_unsigned(&v);
                 v = self.b.copy(&v);
+                if was_unsigned {
+                    self.mark_unsigned(&v);
+                }
             }
         }
         Ok(v)

@@ -180,7 +180,7 @@ impl Compiler {
     fn function(&mut self, ret: Option<Ty>, ret_unsigned: bool) -> Result<(), String> {
         let name = self.toks.expect_ident()?;
         validate_user_ident(&name, self.version, self.ident_limit)?;
-        if crate::shader::builtins::is_builtin_function(&name) {
+        if self.version == Version::Essl300 && crate::shader::builtins::is_builtin_function(&name) {
             return Err(format!(
                 "'{name}' is a builtin function and cannot be redeclared"
             ));
@@ -1880,7 +1880,9 @@ impl Compiler {
             self.toks.expect(&Tok::Semi)?;
         }
         self.toks.expect(&Tok::RBrace)?;
-        if self.function_name_taken(&name) || self.b.lookup_ref(&name).is_some() {
+        if (self.b.in_global_scope() && self.function_name_taken(&name))
+            || self.b.declared_in_innermost_scope(&name)
+        {
             return Err(format!("'{name}' is already declared"));
         }
         if self.version == Version::Essl100 {

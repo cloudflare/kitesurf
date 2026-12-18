@@ -268,7 +268,7 @@ impl Compiler {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version, self.ident_limit)?;
             self.check_redeclare(&name)?;
-            if self.function_name_taken(&name) {
+            if global && self.function_name_taken(&name) {
                 return Err(format!("'{name}' is already a function"));
             }
             let suffix = self.array_suffix()?;

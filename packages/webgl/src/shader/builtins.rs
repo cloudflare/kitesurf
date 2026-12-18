@@ -2021,11 +2021,11 @@ impl Builder {
         Ok(dst)
     }
 
-    /// Clamps a texture LOD bias to the `MAX_TEXTURE_LOD_BIAS` limit (`2.0`).
+    /// Clamps a texture LOD bias to the `MAX_TEXTURE_LOD_BIAS` limit (`16.0`).
     fn clamp_lod_bias(&mut self, bias: &Val) -> Result<Val, String> {
         let bias = self.coerce(bias, &Ty::FLOAT)?;
-        let hi = self.constant(Kind::Float, 2.0);
-        let lo = self.constant(Kind::Float, -2.0);
+        let hi = self.constant(Kind::Float, 16.0);
+        let lo = self.constant(Kind::Float, -16.0);
         let clamped = self.zip(&bias, &hi, |dst, a, b| Op::Min { dst, a, b })?;
         self.zip(&clamped, &lo, |dst, a, b| Op::Max { dst, a, b })
     }

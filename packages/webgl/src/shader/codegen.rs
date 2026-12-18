@@ -698,6 +698,10 @@ impl Builder {
         self.scopes.last().is_some_and(|s| s.contains_key(name))
     }
 
+    pub fn in_global_scope(&self) -> bool {
+        self.scopes.len() <= 1
+    }
+
     /// Opens the scope of an inlined function body; returns the state for `leave_function`.
     pub fn enter_function(&mut self) -> usize {
         self.scopes.push(HashMap::new());

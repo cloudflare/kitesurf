@@ -6296,6 +6296,63 @@ void main() {
 }
 
 #[test]
+fn es3_float_suffixes_es1_builtin_overloads_scoping_and_uint_sequence() {
+    let f = ShaderStage::Fragment;
+    let f_suffix = r#"#version 300 es
+precision mediump float;
+out vec4 fragColor;
+void main() { fragColor = vec4(1.0f, 0.5F, 1e-1f, 1.0); }
+"#;
+    assert!(compile(f_suffix, f, GlApi::WebGl2).is_ok());
+
+    let es1_overload = r#"precision mediump float;
+vec4 abs() { return vec4(0.0, 1.0, 0.0, 1.0); }
+void main() { gl_FragColor = abs(); }
+"#;
+    assert!(compile(es1_overload, f, GlApi::WebGl1).is_ok());
+    let es3_overload = r#"#version 300 es
+precision mediump float;
+out vec4 o;
+float sin(float x) { return x; }
+void main() { o = vec4(sin(1.0)); }
+"#;
+    assert!(compile(es3_overload, f, GlApi::WebGl2).is_err());
+
+    let local_shadow_fn = r#"precision mediump float;
+float sq(float x) { return x * x; }
+void main() { float sq = sq(2.0); gl_FragColor = vec4(sq, 0.0, 0.0, 1.0); }
+"#;
+    assert!(compile(local_shadow_fn, f, GlApi::WebGl1).is_ok());
+
+    let nested_struct = r#"precision mediump float;
+struct S { float u; };
+void main() {
+    S S;
+    {
+        struct S { float a; };
+        S inner;
+        inner.a = 1.0;
+        gl_FragColor = vec4(inner.a, 0.0, 0.0, 1.0);
+    }
+}
+"#;
+    assert!(compile(nested_struct, f, GlApi::WebGl1).is_ok());
+
+    let uint_seq = r#"#version 300 es
+precision mediump float;
+uniform vec4 u_in;
+out vec4 o;
+void main() {
+    uint in1 = uint(u_in.y);
+    uint res = uint(0.0);
+    res = (u_in.x + u_in.z, in1 + in1);
+    o = vec4(float(res), 0.0, 0.0, 1.0);
+}
+"#;
+    assert!(compile(uint_seq, f, GlApi::WebGl2).is_ok());
+}
+
+#[test]
 fn cross_vertex_fast_kernel_matches_vm_on_special_values() {
     let vs = r#"#version 300 es
 in highp vec3 a;

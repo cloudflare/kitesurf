@@ -497,7 +497,8 @@ fn lex_number(s: &str) -> Result<(Tok, usize), String> {
     }
     let text = &s[..i];
     let invalid = || format!("invalid number: {text}");
-    if matches!(bytes.get(i), Some(b'f' | b'F')) {
+    let is_f_suffix = matches!(bytes.get(i), Some(b'f' | b'F'));
+    if is_f_suffix && !is_float {
         return Err(format!("invalid number: {}", &s[..=i]));
     }
     if is_float {
@@ -509,7 +510,7 @@ fn lex_number(s: &str) -> Result<(Tok, usize), String> {
                 None => text.parse::<f32>().map_err(|_| invalid())?,
             }
         };
-        return Ok((Tok::Float(value), i));
+        return Ok((Tok::Float(value), i + usize::from(is_f_suffix)));
     }
     let is_u_suffix = matches!(bytes.get(i), Some(b'u' | b'U'));
     Ok((
@@ -815,12 +816,27 @@ mod tests {
         for text in [".5", "1.5", "16777217.0", "1.2.3", "", "."] {
             assert_eq!(simple_float(text), None, "{text}");
         }
-        for src in ["0.0", "1.0", "1.5", ".5", "1e2", "16777216.0", "16777217.0"] {
+        for src in [
+            "0.0",
+            "1.0",
+            "1.5",
+            ".5",
+            "1e2",
+            "1.0f",
+            "1.5F",
+            "1e2f",
+            "16777216.0",
+            "16777217.0",
+        ] {
             let toks = lex(src).expect("lex");
-            let expected: f32 = src.parse().expect("parse");
+            let expected: f32 = src
+                .strip_suffix(['f', 'F'])
+                .unwrap_or(src)
+                .parse()
+                .expect("parse");
             assert_eq!(toks.toks[0], Tok::Float(expected), "{src}");
         }
-        for src in ["1f", "1F", "1.0f", "1.5F", "1e2f"] {
+        for src in ["1f", "1F"] {
             assert!(lex(src).is_err(), "{src}");
         }
     }
