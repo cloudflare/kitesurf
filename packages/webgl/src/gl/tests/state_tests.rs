@@ -181,13 +181,13 @@ fn same_fbo_overlapping_blit_copies_from_a_snapshot() {
         constants::COLOR_BUFFER_BIT,
         constants::NEAREST,
     );
-    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
     let pixels = ctx.read_pixels(0, 0, 8, 4);
     for row in 0..4 {
         let base = row * 8 * 4;
         for col in 0..8 {
             let px = &pixels[base + col * 4..base + col * 4 + 4];
-            let want: [u8; 4] = if col < 6 {
+            let want: [u8; 4] = if col < 4 {
                 [255, 0, 0, 255]
             } else {
                 [0, 0, 255, 255]
@@ -934,6 +934,7 @@ pub(super) fn half_float_fbo(ctx: &mut GlContext) -> (u32, u32) {
 #[test]
 fn evicted_fbo_clear_skips_full_hydration_and_keeps_scissored_pixels() {
     let mut ctx = context(GlApi::WebGl2);
+    enable_test_extensions(&mut ctx);
     let (_, fbo) = half_float_fbo(&mut ctx);
     assert_eq!(
         ctx.fbo_hydrate_copies, 0,
@@ -993,6 +994,7 @@ fn evicted_fbo_clear_skips_full_hydration_and_keeps_scissored_pixels() {
 #[test]
 fn fbo_refresh_skips_unrelated_edits_and_reloads_external_mutations() {
     let mut ctx = context(GlApi::WebGl2);
+    enable_test_extensions(&mut ctx);
     let (tex, fbo) = half_float_fbo(&mut ctx);
     let blue = solid_program(&mut ctx, 0.0, 0.0, 1.0, 1.0);
     ctx.use_program(blue);
@@ -1487,6 +1489,7 @@ fn clear_write_masks_gate_dirty_planes() {
 #[test]
 fn deferred_shared_depth_frame_copies_depth_once_without_writeback() {
     let mut ctx = context(GlApi::WebGl2);
+    enable_test_extensions(&mut ctx);
     let albedo = fbo_test_texture(&mut ctx, constants::RGBA8, constants::UNSIGNED_BYTE);
     let normal = fbo_test_texture(&mut ctx, constants::RGBA16F, constants::HALF_FLOAT);
     let lit = fbo_test_texture(&mut ctx, constants::RGBA8, constants::UNSIGNED_BYTE);
@@ -1881,6 +1884,7 @@ fn refresh_preserves_dirty_planes_and_hydrates_clean_ones() {
 #[test]
 fn bloom_chain_has_no_redundant_uploads_or_hydration() {
     let mut ctx = context(GlApi::WebGl2);
+    enable_test_extensions(&mut ctx);
     let textures: Vec<u32> = (0..7)
         .map(|_| fbo_test_texture(&mut ctx, constants::RGBA16F, constants::HALF_FLOAT))
         .collect();
@@ -1949,6 +1953,7 @@ fn deferred_spotlights_sized_frame_copies_depth_once_without_eviction() {
     const H: u32 = 480;
     const MIB: usize = 1024 * 1024;
     let mut ctx = make_context(8, 8, GlApi::WebGl2, false, true, 64 * MIB);
+    enable_test_extensions(&mut ctx);
     let albedo = sized_fbo_texture(&mut ctx, constants::RGBA8, constants::UNSIGNED_BYTE, W, H);
     let normal = sized_fbo_texture(&mut ctx, constants::RGBA16F, constants::HALF_FLOAT, W, H);
     let lit = sized_fbo_texture(&mut ctx, constants::RGBA8, constants::UNSIGNED_BYTE, W, H);
@@ -2120,6 +2125,7 @@ fn deferred_spotlights_sized_frame_copies_depth_once_without_eviction() {
 fn bloom_chain_at_scene_sizes_retains_targets_without_hydration() {
     const MIB: usize = 1024 * 1024;
     let mut ctx = make_context(8, 8, GlApi::WebGl2, false, true, 64 * MIB);
+    enable_test_extensions(&mut ctx);
     let sizes = [
         (800u32, 600u32),
         (400, 300),

@@ -8,6 +8,7 @@ use super::prelude::*;
 
 mod basics;
 mod conformance_wave;
+mod conformance_wave2;
 mod drawing;
 mod framebuffer_tests;
 mod renderer_conformance;

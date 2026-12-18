@@ -1190,6 +1190,18 @@ impl Builder {
                 let uv = self.offset_uv(sampler, &args[0], &args[3])?;
                 self.sample_2d_grad(sampler, &uv, &args[1], &args[2])
             }
+            "textureProjLodOffset" => {
+                expect_args!(name, args, 3);
+                let uv = self.projective_uv(&args[0])?;
+                let uv = self.offset_uv(sampler, &uv, &args[2])?;
+                self.sample_2d_lod(sampler, &uv, &args[1])
+            }
+            "textureProjGradOffset" => {
+                expect_args!(name, args, 4);
+                let uv = self.projective_uv(&args[0])?;
+                let uv = self.offset_uv(sampler, &uv, &args[3])?;
+                self.sample_2d_grad(sampler, &uv, &args[1], &args[2])
+            }
             "texelFetch" => {
                 expect_args!(name, args, 2);
                 self.texel_fetch_2d(sampler, &args[0], &args[1])

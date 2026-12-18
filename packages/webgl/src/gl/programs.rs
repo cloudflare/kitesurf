@@ -317,7 +317,7 @@ impl GlContext {
     }
 
     pub fn bind_attrib_location(&mut self, prog: u32, index: u32, name: &str) {
-        if name.starts_with("gl_") {
+        if name.starts_with("gl_") || name.starts_with("webgl_") || name.starts_with("_webgl_") {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
@@ -490,7 +490,7 @@ impl GlContext {
             constants::LINK_STATUS | constants::VALIDATE_STATUS => Some(i32::from(program.linked)),
             constants::DELETE_STATUS => Some(i32::from(program.deleted)),
             constants::ATTACHED_SHADERS => Some(program.attached.len() as i32),
-            constants::ACTIVE_UNIFORMS => Some(self.get_active_uniforms(prog).len() as i32),
+            constants::ACTIVE_UNIFORMS => Some(self.active_uniforms(prog).len() as i32),
             constants::ACTIVE_ATTRIBUTES => Some(self.get_active_attribs(prog).len() as i32),
             constants::TRANSFORM_FEEDBACK_VARYINGS => Some(
                 program
@@ -615,7 +615,7 @@ impl GlContext {
             .collect()
     }
 
-    pub fn get_active_uniforms(&self, prog: u32) -> Vec<(String, u32, u32)> {
+    pub fn active_uniforms(&self, prog: u32) -> Vec<(String, u32, u32)> {
         let Some(compiled) = self.programs.get(&prog).and_then(|p| p.compiled.as_ref()) else {
             return Vec::new();
         };
@@ -649,6 +649,211 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
         }
         name
+    }
+
+    /// `glGetUniformIndices`: indices of active uniforms named by `names`, or `INVALID_INDEX`.
+    pub fn get_uniform_indices(&mut self, prog: u32, names: &[String]) -> Option<Vec<u32>> {
+        let Some(program) = self.programs.get(&prog) else {
+            self.set_error(constants::INVALID_VALUE);
+            return None;
+        };
+        if !program.linked {
+            self.set_error(constants::INVALID_OPERATION);
+            return None;
+        }
+        let Some(compiled) = program.compiled.as_ref() else {
+            self.set_error(constants::INVALID_OPERATION);
+            return None;
+        };
+        let mut indices = Vec::with_capacity(names.len());
+        for name in names {
+            let target = name.as_str();
+            let base = target.strip_suffix("[0]");
+            let found = compiled.uniforms.iter().position(|uniform| {
+                uniform.name == target
+                    || base.is_some_and(|base| {
+                        uniform.name == base && (uniform.array_len > 1 || uniform.is_array)
+                    })
+            });
+            indices.push(found.map_or(constants::INVALID_INDEX, |index| index as u32));
+        }
+        Some(indices)
+    }
+
+    /// `glGetActiveUniformBlockParameter`: reflection state of active block `block_index`.
+    pub fn get_active_uniform_block_parameter(
+        &mut self,
+        prog: u32,
+        block_index: u32,
+        pname: u32,
+    ) -> Option<ParameterValue> {
+        let Some(program) = self.programs.get(&prog) else {
+            self.set_error(constants::INVALID_VALUE);
+            return None;
+        };
+        if !program.linked {
+            self.set_error(constants::INVALID_OPERATION);
+            return None;
+        }
+        let Some(compiled) = program.compiled.as_ref() else {
+            self.set_error(constants::INVALID_OPERATION);
+            return None;
+        };
+        let blocks = link::uniform_blocks(&compiled.uniforms);
+        let Some(block) = blocks.get(block_index as usize) else {
+            self.set_error(constants::INVALID_VALUE);
+            return None;
+        };
+        let binding = program
+            .block_bindings
+            .get(block_index as usize)
+            .copied()
+            .unwrap_or(0);
+        let value = match pname {
+            constants::UNIFORM_BLOCK_BINDING => ParameterValue::Int(if binding == u32::MAX {
+                0
+            } else {
+                binding as i32
+            }),
+            constants::UNIFORM_BLOCK_DATA_SIZE => ParameterValue::Int(block.data_size as i32),
+            constants::UNIFORM_BLOCK_ACTIVE_UNIFORMS => {
+                ParameterValue::Int(block.active_uniform_indices.len() as i32)
+            }
+            constants::UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES => {
+                ParameterValue::Uints(block.active_uniform_indices.clone())
+            }
+            constants::UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER => {
+                ParameterValue::Bool(block.vs_base.is_some())
+            }
+            constants::UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER => {
+                ParameterValue::Bool(block.fs_base.is_some())
+            }
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                return None;
+            }
+        };
+        Some(value)
+    }
+
+    /// `glGetActiveUniforms`: one property per uniform index for a linked program.
+    pub fn get_active_uniforms(
+        &mut self,
+        prog: u32,
+        indices: &[u32],
+        pname: u32,
+    ) -> Option<Vec<i32>> {
+        let Some(program) = self.programs.get(&prog) else {
+            self.set_error(constants::INVALID_VALUE);
+            return None;
+        };
+        if !program.linked {
+            self.set_error(constants::INVALID_OPERATION);
+            return None;
+        }
+        let Some(compiled) = program.compiled.as_ref() else {
+            self.set_error(constants::INVALID_OPERATION);
+            return None;
+        };
+        if indices
+            .iter()
+            .any(|&index| index as usize >= compiled.uniforms.len())
+        {
+            self.set_error(constants::INVALID_VALUE);
+            return None;
+        }
+        let pname_valid = matches!(
+            pname,
+            constants::UNIFORM_TYPE
+                | constants::UNIFORM_SIZE
+                | constants::UNIFORM_BLOCK_INDEX
+                | constants::UNIFORM_OFFSET
+                | constants::UNIFORM_ARRAY_STRIDE
+                | constants::UNIFORM_MATRIX_STRIDE
+                | constants::UNIFORM_IS_ROW_MAJOR
+        );
+        if !pname_valid {
+            self.set_error(constants::INVALID_ENUM);
+            return None;
+        }
+        let blocks = link::uniform_blocks(&compiled.uniforms);
+        let mut values = Vec::with_capacity(indices.len());
+        for &index in indices {
+            let uniform = &compiled.uniforms[index as usize];
+            let block = uniform
+                .block_name
+                .as_deref()
+                .and_then(|name| blocks.iter().position(|block| block.name == name));
+            let offset_in_block = block.and_then(|block_index| {
+                let block = &blocks[block_index];
+                if let Some(stage_offset) = uniform.vs_offset {
+                    block
+                        .vs_base
+                        .map(|base| u32::from(stage_offset).saturating_sub(u32::from(base)) * 4)
+                } else {
+                    uniform.fs_offset.and_then(|stage_offset| {
+                        block
+                            .fs_base
+                            .map(|base| u32::from(stage_offset).saturating_sub(u32::from(base)) * 4)
+                    })
+                }
+            });
+            let value = match pname {
+                constants::UNIFORM_TYPE => uniform.ty.gl_enum() as i32,
+                constants::UNIFORM_SIZE => uniform.array_len.max(1) as i32,
+                constants::UNIFORM_BLOCK_INDEX => block.map_or(-1, |index| index as i32),
+                constants::UNIFORM_OFFSET => offset_in_block.map_or(-1, |offset| offset as i32),
+                constants::UNIFORM_ARRAY_STRIDE => {
+                    if block.is_some() {
+                        i32::from(uniform.array_stride) * 4
+                    } else {
+                        -1
+                    }
+                }
+                constants::UNIFORM_MATRIX_STRIDE => {
+                    if block.is_some() {
+                        uniform.matrix_stride as i32
+                    } else {
+                        -1
+                    }
+                }
+                constants::UNIFORM_IS_ROW_MAJOR => i32::from(uniform.is_row_major),
+                _ => return None,
+            };
+            values.push(value);
+        }
+        Some(values)
+    }
+
+    /// `glGetFragDataLocation`: location of fragment output `name`, or `-1` when inactive.
+    pub fn get_frag_data_location(&mut self, prog: u32, name: &str) -> i32 {
+        if name.starts_with("gl_") {
+            return -1;
+        }
+        let Some(compiled) = self
+            .programs
+            .get(&prog)
+            .and_then(|program| program.compiled.as_ref())
+        else {
+            return -1;
+        };
+        let outputs = &compiled.fs.reflection.color_outputs;
+        if let Some(output) = outputs.iter().find(|output| output.name == name) {
+            return output.location as i32;
+        }
+        let Some((base, index)) = name
+            .strip_suffix(']')
+            .and_then(|rest| rest.rsplit_once('['))
+        else {
+            return -1;
+        };
+        let Ok(index) = index.parse::<u32>() else {
+            return -1;
+        };
+        outputs
+            .iter()
+            .find(|output| output.is_array && output.name == base && index < output.array_len)
+            .map_or(-1, |output| (output.location + index) as i32)
     }
 
     /// `glGetVertexAttrib*`: one property of attribute `index` in the bound vertex array.

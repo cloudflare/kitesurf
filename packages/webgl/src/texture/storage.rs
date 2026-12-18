@@ -2214,10 +2214,27 @@ impl Texture {
             return;
         };
         if slot.width != w || slot.height != h || slot.depth.max(1) < depth {
+            let old = core::mem::replace(slot, MipLevel::empty());
+            let same_image = old.width == w && old.height == h && old.depth.max(1) > 0;
+            let old_layers = if same_image {
+                (old.width as usize)
+                    .saturating_mul(old.height as usize)
+                    .saturating_mul(old.depth.max(1) as usize)
+            } else {
+                0
+            };
             let mut new_slot =
                 MipLevel::new(w, h, depth, format, zeroed_for_format(w, h, depth, format));
             new_slot.gl_internal_format = prev_gl.0;
             new_slot.gl_type = prev_gl.1;
+            if old_layers != 0 {
+                // Existing array layers keep their bytes when a new layer grows the level.
+                new_slot.ensure_writable();
+                for index in 0..old_layers {
+                    let texel = read_texel_fmt(&old.data, old.format, index);
+                    write_texel(&mut new_slot.data, index, texel);
+                }
+            }
             *slot = new_slot;
         }
         slot.ensure_writable();

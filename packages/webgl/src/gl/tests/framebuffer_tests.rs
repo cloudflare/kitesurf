@@ -559,6 +559,7 @@ fn inactive_fbo_targets_are_evicted_before_an_allocation_fails() {
     // Nine 512x512 RGBA16F render targets: 2 MiB of texture plus a 4 MiB RGBA32F
     // shadow each. Binding away keeps at most 32 MiB of inactive shadows.
     let mut ctx = make_context(8, 8, GlApi::WebGl2, false, true, 60 * MIB);
+    ctx.enable_extension("EXT_color_buffer_half_float");
     let colors = [
         [1.0f32, 0.0, 0.0],
         [0.0, 1.0, 0.0],
@@ -2144,7 +2145,7 @@ fn every_advertised_max_pname_is_answered() {
         (constants::MAX_COMBINED_TEXTURE_IMAGE_UNITS, 16),
         (constants::MAX_DRAW_BUFFERS, 4),
         (constants::MAX_COLOR_ATTACHMENTS, 4),
-        (constants::MAX_UNIFORM_BUFFER_BINDINGS, 16),
+        (constants::MAX_UNIFORM_BUFFER_BINDINGS, 24),
     ] {
         assert_eq!(
             ctx.get_parameter(pname),

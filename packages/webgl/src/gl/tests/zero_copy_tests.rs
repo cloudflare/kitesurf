@@ -24,6 +24,7 @@ fn quality_context(quality: GlQuality) -> GlContext {
         max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
     })
     .expect("context");
+    enable_test_extensions(&mut ctx);
     ctx.set_quality(quality);
     ctx.viewport(0, 0, W as i32, H as i32);
     ctx

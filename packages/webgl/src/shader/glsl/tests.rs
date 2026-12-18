@@ -733,13 +733,19 @@ void main(){ fragColor = vec4(light.pos + light.color, 1.0); }
     let fs = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
     assert!(fs.ops.iter().any(|op| matches!(op, Op::ReturnVec4 { .. })));
 
+    // noperspective requires the NV_shader_noperspective_interpolation extension,
+    // which this context does not expose, so it is rejected.
     let vs = r#"#version 300 es
 precision highp float;
 layout(location = 0) in vec2 a_pos;
 noperspective out vec2 v_uv;
 void main(){ v_uv = a_pos; gl_Position = vec4(a_pos, 0.0, 1.0); }
 "#;
-    ok(vs, ShaderStage::Vertex, GlApi::WebGl2);
+    let e = err(vs, ShaderStage::Vertex, GlApi::WebGl2);
+    assert!(
+        e.contains("noperspective") && e.contains("GL_NV_shader_noperspective_interpolation"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -810,23 +816,15 @@ void main(){ a = vec4(1.0); b = vec4(2.0); }
     let e = err(dup, ShaderStage::Fragment, GlApi::WebGl2);
     assert!(e.contains("share location"), "{e}");
 
+    // GLES 3.0 §4.3.8.2: multiple outputs each need an explicit location.
     let gap = r#"#version 300 es
 precision highp float;
 layout(location = 1) out vec4 a;
 out vec4 b;
 void main(){ a = vec4(1.0); b = vec4(2.0); }
 "#;
-    let fs = ok(gap, ShaderStage::Fragment, GlApi::WebGl2);
-    let slots: Vec<u16> = fs
-        .ops
-        .iter()
-        .filter_map(|op| match op {
-            Op::StoreOutput { slot, .. } => Some(*slot),
-            _ => None,
-        })
-        .collect();
-    assert!(slots.contains(&4) && slots.contains(&0), "{slots:?}");
-    assert_eq!(fs.reflection.color_output_count, 2);
+    let e = err(gap, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("explicit layout(location"), "{e}");
 }
 
 /// MapLibre's prelude and body both declare `fragColor`; the second is the same variable.
@@ -869,17 +867,8 @@ out vec4 a;
 out vec4 b;
 void main(){ a = vec4(1.0); b = vec4(0.5); }
 "#;
-    let fs = ok(distinct, ShaderStage::Fragment, GlApi::WebGl2);
-    assert_eq!(fs.reflection.color_output_count, 2);
-    let slots: Vec<u16> = fs
-        .ops
-        .iter()
-        .filter_map(|op| match op {
-            Op::StoreOutput { slot, .. } => Some(*slot),
-            _ => None,
-        })
-        .collect();
-    assert!(slots.contains(&0) && slots.contains(&4), "{slots:?}");
+    let e = err(distinct, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("explicit layout(location"), "{e}");
 
     let explicit = r#"#version 300 es
 precision highp float;
@@ -3592,7 +3581,7 @@ fn depth_range_is_reflected_as_active_uniforms_with_default_values() {
     ctx.attach_shader(prog, fs);
     assert!(ctx.link_program(prog), "{}", ctx.get_program_info_log(prog));
     let names: Vec<String> = ctx
-        .get_active_uniforms(prog)
+        .active_uniforms(prog)
         .into_iter()
         .map(|(name, _, _)| name)
         .collect();
@@ -3899,4 +3888,479 @@ void main(){
         let e = err(src, ShaderStage::Fragment, GlApi::WebGl2);
         assert!(e.contains("cannot convert") || e.contains("mismatched"), "{e}");
     }
+}
+
+#[test]
+fn fragment_output_arrays_write_consecutive_locations_and_reflect() {
+    let src = r#"#version 300 es
+precision highp float;
+layout(location = 1) out highp vec4 out0[3];
+void main(){
+  out0[0] = vec4(1.0, 2.0, 3.0, 4.0);
+  out0[1] = vec4(5.0, 6.0, 7.0, 8.0);
+  out0[2] = vec4(9.0, 10.0, 11.0, 12.0);
+}
+"#;
+    let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+    assert_eq!(raw.reflection.color_output_count, 4);
+    let out = raw
+        .reflection
+        .color_outputs
+        .iter()
+        .find(|out| out.name == "out0")
+        .expect("out0 reflection");
+    assert_eq!(out.location, 1);
+    assert_eq!(out.array_len, 3);
+    assert!(out.is_array);
+    assert_eq!(out.ty, GlType::Vec4);
+
+    let outputs = run_fragment_uniforms(src, GlApi::WebGl2, &[], &NullSampler);
+    // Location 0 is untouched; locations 1..=3 hold the three elements.
+    assert_eq!(outputs[0][0].to_array()[0], 0.0);
+    let expected = [
+        [1.0, 2.0, 3.0, 4.0],
+        [5.0, 6.0, 7.0, 8.0],
+        [9.0, 10.0, 11.0, 12.0],
+    ];
+    for (k, want) in expected.into_iter().enumerate() {
+        for (channel, value) in want.into_iter().enumerate() {
+            assert_eq!(
+                outputs[1 + k][channel].to_array()[0],
+                value,
+                "out0[{k}].{}",
+                ["x", "y", "z", "w"][channel]
+            );
+        }
+    }
+}
+
+#[test]
+fn fragment_output_array_indexing_and_default_location() {
+    let dynamic = r#"#version 300 es
+precision highp float;
+uniform int u_idx;
+out highp vec4 out0[3];
+void main(){
+  int i = u_idx;
+  out0[i] = vec4(7.0, 8.0, 9.0, 10.0);
+}
+"#;
+    let raw = ok(dynamic, ShaderStage::Fragment, GlApi::WebGl2);
+    let out = raw
+        .reflection
+        .color_outputs
+        .iter()
+        .find(|out| out.name == "out0")
+        .expect("out0 reflection");
+    assert_eq!(out.location, 0, "a lone output defaults to location 0");
+    assert_eq!(out.array_len, 3);
+    let idx = raw
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "u_idx")
+        .expect("u_idx")
+        .offset as usize;
+    let mut uniforms = vec![0.0; raw.reflection.uniform_f32_count as usize];
+    uniforms[idx] = 1.0;
+    let outputs = run_fragment_uniforms(dynamic, GlApi::WebGl2, &uniforms, &NullSampler);
+    assert_eq!(outputs[1][0].to_array()[0], 7.0);
+    assert_eq!(outputs[1][3].to_array()[0], 10.0);
+
+    let narrow = r#"#version 300 es
+precision highp float;
+layout(location = 0) out mediump ivec2 out1[2];
+void main(){ out1[0] = ivec2(3, 4); out1[1] = ivec2(5, 6); }
+"#;
+    let outputs = run_fragment_uniforms(narrow, GlApi::WebGl2, &[], &NullSampler);
+    assert_eq!(outputs[0][0].to_array()[0], 3.0);
+    assert_eq!(outputs[0][1].to_array()[0], 4.0);
+    assert_eq!(outputs[0][2].to_array()[0], 0.0, "narrow outputs pad");
+    assert_eq!(outputs[1][0].to_array()[0], 5.0);
+    assert_eq!(outputs[1][1].to_array()[0], 6.0);
+
+    let unsigned = r#"#version 300 es
+precision highp float;
+out highp uvec4 out0[4];
+void main(){ out0[3] = uvec4(1u, 2u, 3u, 4u); }
+"#;
+    let raw = ok(unsigned, ShaderStage::Fragment, GlApi::WebGl2);
+    assert_eq!(raw.reflection.color_output_count, 4);
+    let out = &raw.reflection.color_outputs[0];
+    assert_eq!(out.location, 0);
+    assert_eq!(out.array_len, 4);
+}
+
+#[test]
+fn fragment_output_array_validation_rejects_overlaps_and_oversize() {
+    let oversize = r#"#version 300 es
+precision highp float;
+layout(location = 2) out vec4 out0[3];
+void main(){ out0[0] = vec4(1.0); }
+"#;
+    let e = err(oversize, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("exceeding") || e.contains("location"), "{e}");
+
+    let overlap = r#"#version 300 es
+precision highp float;
+layout(location = 0) out vec4 a[2];
+layout(location = 1) out vec4 b;
+void main(){ a[0] = vec4(1.0); b = vec4(2.0); }
+"#;
+    let e = err(overlap, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("share location"), "{e}");
+
+    let two_unlocated = r#"#version 300 es
+precision highp float;
+out vec4 a;
+out vec4 b;
+void main(){ a = vec4(1.0); b = vec4(2.0); }
+"#;
+    let e = err(two_unlocated, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("explicit layout(location"), "{e}");
+
+    let first_unlocated = r#"#version 300 es
+precision highp float;
+out vec4 a;
+layout(location = 1) out vec4 b;
+void main(){ a = vec4(1.0); b = vec4(2.0); }
+"#;
+    let e = err(first_unlocated, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("explicit layout(location"), "{e}");
+
+    let unsized_array = r#"#version 300 es
+precision highp float;
+out vec4 out0[];
+void main(){ out0[0] = vec4(1.0); }
+"#;
+    let e = err(unsized_array, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("size"), "{e}");
+}
+
+#[test]
+fn uniform_block_instance_arrays_reflect_and_index() {
+    let src = r#"#version 300 es
+precision highp float;
+layout(std140) uniform Block { float a; vec4 b; } inst[2];
+uniform int u_idx;
+out vec4 fragColor;
+void main(){
+  fragColor = vec4(inst[0].a + inst[1].a, inst[0].b.x, inst[u_idx].b.y, 1.0);
+}
+"#;
+    let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+    let a: Vec<_> = raw
+        .reflection
+        .uniforms
+        .iter()
+        .filter(|u| u.name == "Block.a")
+        .collect();
+    let b: Vec<_> = raw
+        .reflection
+        .uniforms
+        .iter()
+        .filter(|u| u.name == "Block.b")
+        .collect();
+    assert_eq!(a.len(), 2, "one active uniform per block instance");
+    assert_eq!(b.len(), 2);
+    assert_eq!(a[0].block_name.as_deref(), Some("Block[0]"));
+    assert_eq!(a[1].block_name.as_deref(), Some("Block[1]"));
+    assert_eq!(b[0].block_name.as_deref(), Some("Block[0]"));
+    assert_eq!(b[1].block_name.as_deref(), Some("Block[1]"));
+    assert_eq!(a[0].offset, 0);
+    assert_eq!(b[0].offset, 4);
+    assert_eq!(a[1].offset, 8, "second instance starts on a vec4 boundary");
+    assert_eq!(b[1].offset, 12);
+    assert_eq!(
+        a[0].block_data_size, 32,
+        "padded std140 block size in bytes"
+    );
+    assert_eq!(a[1].block_data_size, 32);
+    assert!(a[0].is_std140 && a[1].is_std140);
+    assert!(a[0].matrix_stride == 0 && !a[0].is_row_major);
+
+    let idx_offset = raw
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "u_idx")
+        .expect("u_idx")
+        .offset as usize;
+    let mut uniforms = vec![0.0; raw.reflection.uniform_f32_count as usize];
+    uniforms[a[0].offset as usize] = 1.0;
+    uniforms[b[0].offset as usize] = 2.0;
+    uniforms[a[1].offset as usize] = 10.0;
+    uniforms[b[1].offset as usize + 1] = 30.0;
+    uniforms[idx_offset] = 1.0;
+    let outputs = run_fragment_uniforms(src, GlApi::WebGl2, &uniforms, &NullSampler);
+    assert_eq!(outputs[0][0].to_array()[0], 11.0);
+    assert_eq!(outputs[0][1].to_array()[0], 2.0);
+    assert_eq!(outputs[0][2].to_array()[0], 30.0);
+
+    let loop_src = r#"#version 300 es
+precision highp float;
+layout(std140) uniform Block { float a; } inst[3];
+out vec4 fragColor;
+void main(){
+  float sum = 0.0;
+  for (int i = 0; i < 3; i++) sum += inst[i].a;
+  fragColor = vec4(sum, 0.0, 0.0, 1.0);
+}
+"#;
+    let raw = ok(loop_src, ShaderStage::Fragment, GlApi::WebGl2);
+    let mut uniforms = vec![0.0; raw.reflection.uniform_f32_count as usize];
+    for (instance, value) in [1.0f32, 2.0, 4.0].into_iter().enumerate() {
+        let u = raw
+            .reflection
+            .uniforms
+            .iter()
+            .find(|u| u.block_name.as_deref() == Some(&format!("Block[{instance}]")))
+            .expect("block instance");
+        uniforms[u.offset as usize] = value;
+    }
+    assert_eq!(
+        run_fragment_uniforms(loop_src, GlApi::WebGl2, &uniforms, &NullSampler)[0][0].to_array()[0],
+        7.0
+    );
+}
+
+#[test]
+fn std140_matrix_stride_and_row_major_load() {
+    let src = r#"#version 300 es
+precision highp float;
+layout(std140, row_major) uniform B { mat4x3 m; } b;
+out vec4 fragColor;
+void main(){
+  // Row-major: row 1 is (0, 0, 0, 1), so column 3 row 1 is 1 and row 2 is all zero.
+  fragColor = vec4(b.m[0][0], b.m[3][1], b.m[3][2], b.m[3][0]);
+}
+"#;
+    let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+    let u = raw
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "B.m")
+        .expect("B.m");
+    assert_eq!(u.ty, GlType::Mat4x3);
+    assert_eq!(u.matrix_stride, 16);
+    assert!(u.is_row_major);
+    assert_eq!(u.block_data_size, 48, "3 vec4 rows = 48 bytes");
+    let mut uniforms = vec![0.0; raw.reflection.uniform_f32_count as usize];
+    // Row-major storage: row r at r * 4.
+    uniforms[u.offset as usize + 4] = 0.0;
+    uniforms[u.offset as usize + 4 + 3] = 1.0;
+    let outputs = run_fragment_uniforms(src, GlApi::WebGl2, &uniforms, &NullSampler);
+    assert_eq!(outputs[0][0].to_array()[0], 0.0);
+    assert_eq!(outputs[0][1].to_array()[0], 1.0);
+    assert_eq!(outputs[0][2].to_array()[0], 0.0);
+    assert_eq!(outputs[0][3].to_array()[0], 0.0);
+
+    let mixed = r#"#version 300 es
+precision highp float;
+layout(std140) uniform B {
+  mat4x3 m;
+  layout(row_major) mat2 n;
+} b;
+out vec4 fragColor;
+void main(){ fragColor = vec4(b.m[0][0], b.n[1][0], 0.0, 1.0); }
+"#;
+    let raw = ok(mixed, ShaderStage::Fragment, GlApi::WebGl2);
+    let m = raw
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "B.m")
+        .expect("B.m");
+    let n = raw
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "B.n")
+        .expect("B.n");
+    assert_eq!(m.offset, 0);
+    assert_eq!(m.matrix_stride, 16);
+    assert!(!m.is_row_major, "column-major by default");
+    assert_eq!(n.offset, 16, "mat4x3 column-major takes 4 vec4 columns");
+    assert_eq!(n.matrix_stride, 16);
+    assert!(n.is_row_major);
+    assert_eq!(
+        n.block_data_size, 96,
+        "16 + 8 slots rounded to vec4 = 96 bytes"
+    );
+}
+
+#[test]
+fn row_major_matrix_arrays_dynamic_indexing_compiles_and_reads() {
+    let src = r#"#version 300 es
+precision highp float;
+uniform Stuff {
+  layout(row_major) mat4 u_mat[3];
+  layout(row_major) mat4 u_ndx[3];
+} stuff;
+out vec4 fragColor;
+void main(){
+  vec4 row = stuff.u_mat[int(stuff.u_ndx[1][1][3])][2];
+  fragColor = row;
+}
+"#;
+    let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+    let u_mat = raw
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "Stuff.u_mat")
+        .expect("Stuff.u_mat");
+    let u_ndx = raw
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "Stuff.u_ndx")
+        .expect("Stuff.u_ndx");
+    assert_eq!(u_mat.array_len, 3);
+    assert_eq!(u_mat.array_stride, 16, "mat4 array stride in f32 slots");
+    assert_eq!(u_mat.matrix_stride, 16);
+    assert!(u_mat.is_row_major);
+    assert_eq!(u_ndx.offset, u_mat.offset + 48);
+    assert_eq!(u_ndx.block_data_size, 384);
+    let mut uniforms = vec![0.0; raw.reflection.uniform_f32_count as usize];
+    let base = u_mat.offset as usize;
+    let mat_data: [[f32; 16]; 3] = [
+        [
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
+        ],
+        [
+            1.0, 5.0, 9.0, 13.0, 2.0, 6.0, 10.0, 14.0, 3.0, 7.0, 11.0, 15.0, 4.0, 8.0, 12.0, 16.0,
+        ],
+        [
+            2.0, 10.0, 18.0, 22.0, 4.0, 12.0, 20.0, 28.0, 6.0, 14.0, 22.0, 30.0, 8.0, 16.0, 24.0,
+            32.0,
+        ],
+    ];
+    for (i, data) in mat_data.iter().enumerate() {
+        uniforms[base + i * 16..base + (i + 1) * 16].copy_from_slice(data);
+    }
+    // u_ndx[1] row 3 col 1 = 1, selecting u_mat[1].
+    let ndx_base = u_ndx.offset as usize;
+    uniforms[ndx_base + 16 + 3 * 4 + 1] = 1.0;
+    let outputs = run_fragment_uniforms(src, GlApi::WebGl2, &uniforms, &NullSampler);
+    for (channel, want) in [9.0, 10.0, 11.0, 12.0].into_iter().enumerate() {
+        assert_eq!(outputs[0][channel].to_array()[0], want);
+    }
+}
+
+#[test]
+fn misplaced_version_directive_and_backslash_comments() {
+    let newline =
+        "\n#version 300 es\nprecision mediump float;\nout vec4 c;\nvoid main(){ c = vec4(1.0); }\n";
+    let e = err(newline, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("first line"), "{e}");
+
+    let comment = "// leading comment\n#version 300 es\nprecision mediump float;\nout vec4 c;\nvoid main(){ c = vec4(1.0); }\n";
+    let e = err(comment, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("first line"), "{e}");
+
+    let spaced = " \t#version 300 es\nprecision mediump float;\nout vec4 c;\nvoid main(){ c = vec4(1.0); }\n";
+    ok(spaced, ShaderStage::Fragment, GlApi::WebGl2);
+
+    let backslash = r#"// vertex shader that uses backlash character in comments should succeed
+// This is a li\ne wi\th backlash \\ characters \
+in comments
+
+void main()
+{
+    gl_Position = vec4(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+    ok(backslash, ShaderStage::Vertex, GlApi::WebGl1);
+    ok(backslash, ShaderStage::Vertex, GlApi::WebGl2);
+}
+
+#[test]
+fn long_identifiers_respect_the_es3_1024_limit() {
+    let ident = format!("a{}", "1".repeat(1023));
+    assert_eq!(ident.len(), 1024);
+    let ok_src = format!(
+        "#version 300 es\nprecision mediump float;\nuniform float {ident};\nout vec4 fragColor;\nvoid main(){{ fragColor = vec4({ident}, 0.0, 0.0, 1.0); }}\n"
+    );
+    ok(&ok_src, ShaderStage::Fragment, GlApi::WebGl2);
+
+    let too_long = format!("a{}", "1".repeat(1024));
+    assert_eq!(too_long.len(), 1025);
+    let err_src = format!(
+        "#version 300 es\nprecision mediump float;\nuniform float {too_long};\nout vec4 fragColor;\nvoid main(){{ fragColor = vec4({too_long}, 0.0, 0.0, 1.0); }}\n"
+    );
+    let e = err(&err_src, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("1024") || e.contains("longer"), "{e}");
+}
+
+#[test]
+fn texture_offset_arguments_must_be_in_range_constants() {
+    let non_constant = r#"#version 300 es
+precision mediump float;
+uniform sampler2D u_tex;
+uniform vec2 u_uv;
+out vec4 c;
+void main(){ ivec2 offset = ivec2(0); c = textureOffset(u_tex, u_uv, offset); }
+"#;
+    let e = err(non_constant, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("constant"), "{e}");
+
+    let dynamic = r#"#version 300 es
+precision mediump float;
+uniform sampler2D u_tex;
+uniform vec2 u_uv;
+uniform int x;
+out vec4 c;
+void main(){ c = textureOffset(u_tex, u_uv, ivec2(0, x)); }
+"#;
+    let e = err(dynamic, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("constant"), "{e}");
+
+    let below = r#"#version 300 es
+precision mediump float;
+uniform sampler2D u_tex;
+uniform vec2 u_uv;
+out vec4 c;
+void main(){ c = textureOffset(u_tex, u_uv, ivec2(0, -9)); }
+"#;
+    let e = err(below, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("outside") || e.contains("range"), "{e}");
+
+    let above = r#"#version 300 es
+precision mediump float;
+uniform sampler2D u_tex;
+uniform vec2 u_uv;
+out vec4 c;
+void main(){ c = texelFetchOffset(u_tex, ivec2(u_uv), 0, ivec2(8, 0)); }
+"#;
+    let e = err(above, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("outside") || e.contains("range"), "{e}");
+
+    let valid = r#"#version 300 es
+precision mediump float;
+uniform sampler2D u_tex;
+uniform vec2 u_uv;
+uniform float u_lod;
+uniform vec2 u_dx;
+uniform vec2 u_dy;
+out vec4 c;
+void main(){
+  c = textureOffset(u_tex, u_uv, ivec2(-8, 7))
+    + textureLodOffset(u_tex, u_uv, u_lod, ivec2(0, -1))
+    + textureGradOffset(u_tex, u_uv, u_dx, u_dy, ivec2(1, 0))
+    + texelFetchOffset(u_tex, ivec2(1), 0, ivec2(-1, 1));
+}
+"#;
+    ok(valid, ShaderStage::Fragment, GlApi::WebGl2);
+
+    let proj_non_constant = r#"#version 300 es
+precision mediump float;
+uniform sampler2D u_tex;
+uniform vec4 u_uv;
+out vec4 c;
+void main(){ ivec2 offset = ivec2(0); c = textureProjOffset(u_tex, u_uv, offset); }
+"#;
+    let e = err(proj_non_constant, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("constant"), "{e}");
 }

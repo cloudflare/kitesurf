@@ -47,6 +47,8 @@ fn synced_rgba32f(ctx: &mut GlContext, fbo: u32, renderbuffer: u32) -> [f32; 4] 
 #[test]
 fn renderbuffer_storage_keeps_wide_formats_and_quantizes_packed() {
     let mut ctx = context(GlApi::WebGl2);
+    ctx.enable_extension("EXT_color_buffer_float");
+    ctx.enable_extension("WEBGL_render_shared_exponent");
     let renderbuffer = ctx.create_renderbuffer();
     ctx.bind_renderbuffer(constants::RENDERBUFFER, renderbuffer);
     for format in [
@@ -90,8 +92,21 @@ fn renderbuffer_storage_keeps_wide_formats_and_quantizes_packed() {
 
     let clear_wide = |ctx: &mut GlContext, format: u32, color: [f32; 4]| -> [f32; 4] {
         let (fbo, renderbuffer) = renderbuffer_fbo(ctx, format, 1);
-        ctx.clear_color(color[0], color[1], color[2], color[3]);
-        ctx.clear(constants::COLOR_BUFFER_BIT);
+        if format == constants::RGB10_A2UI {
+            ctx.clear_buffer_uiv(
+                constants::COLOR,
+                0,
+                &[
+                    color[0].max(0.0) as u32,
+                    color[1].max(0.0) as u32,
+                    color[2].max(0.0) as u32,
+                    color[3].max(0.0) as u32,
+                ],
+            );
+        } else {
+            ctx.clear_color(color[0], color[1], color[2], color[3]);
+            ctx.clear(constants::COLOR_BUFFER_BIT);
+        }
         assert_eq!(ctx.get_error(), constants::NO_ERROR, "clear {format:#x}");
         synced_rgba32f(ctx, fbo, renderbuffer)
     };
@@ -181,7 +196,7 @@ fn layered_integer_fbo_preserves_integer_texture_format() {
         ctx.check_framebuffer_status(constants::FRAMEBUFFER),
         constants::FRAMEBUFFER_COMPLETE
     );
-    ctx.clear_bufferfv(constants::COLOR, 0, &[-85.0, 0.0, 0.0, 0.0]);
+    ctx.clear_buffer_iv(constants::COLOR, 0, &[-85, 0, 0, 0]);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
     ctx.sync_framebuffer(fbo);

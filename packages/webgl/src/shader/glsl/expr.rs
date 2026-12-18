@@ -4,6 +4,7 @@
 
 use super::decl::sampler_gl_type;
 use super::*;
+use crate::shader::builtins::SamplerShape;
 
 // -- Expressions ---------------------------------------------------------------------------
 
@@ -85,6 +86,8 @@ fn is_es3_texture(name: &str) -> bool {
             | "textureLodOffset"
             | "textureGradOffset"
             | "textureProjOffset"
+            | "textureProjLodOffset"
+            | "textureProjGradOffset"
             | "textureProjGrad"
     )
 }
@@ -145,6 +148,8 @@ fn is_texture_function(name: &str) -> bool {
             | "textureLodOffset"
             | "textureGradOffset"
             | "textureProjOffset"
+            | "textureProjLodOffset"
+            | "textureProjGradOffset"
             | "textureProjGrad"
             | "texture2DProjGradEXT"
     )
@@ -1240,12 +1245,54 @@ impl Compiler {
             args.push(self.assign()?);
         }
         self.toks.expect(&Tok::RParen)?;
+        self.validate_texture_offset(name, kind, &args)?;
         let v = self.b.call_texture(name, slot, kind, &args)?;
         self.recycle_args(args);
         if kind.is_unsigned_int() {
             self.mark_unsigned(&v);
         }
         Ok(v)
+    }
+
+    /// Validates the texel offset argument of the `*Offset` texture builtins: it must be a
+    /// constant `ivec2` (or `ivec3` for 3D) with every component in `[-8, 7]`.
+    fn validate_texture_offset(
+        &self,
+        name: &str,
+        kind: SamplerKind,
+        args: &[Val],
+    ) -> Result<(), String> {
+        let index = match name {
+            "textureOffset" | "textureProjOffset" => 1,
+            "textureLodOffset" | "textureProjLodOffset" | "texelFetchOffset" => 2,
+            "textureGradOffset" | "textureProjGradOffset" => 3,
+            _ => return Ok(()),
+        };
+        let Some(offset) = args.get(index) else {
+            return Ok(());
+        };
+        let dims = if kind.shape() == SamplerShape::Tex3D {
+            3
+        } else {
+            2
+        };
+        if offset.ty != Ty::Vec(Kind::Int, dims) {
+            return Err(format!("{name} offset must be an ivec{dims}"));
+        }
+        for lane in 0..offset.ty.lanes() {
+            let component = self.b.scalar_at(offset.lane(lane));
+            let value = self
+                .b
+                .const_value(&component)
+                .ok_or_else(|| format!("{name} offset must be a constant expression"))?;
+            let value = value as i64;
+            if !(-8..=7).contains(&value) {
+                return Err(format!(
+                    "{name} offset component {value} is outside the valid range [-8, 7]"
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn resolve_sampler(&mut self, name: &str) -> Result<(u8, SamplerKind), String> {

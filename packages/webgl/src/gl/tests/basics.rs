@@ -29,6 +29,15 @@ pub(super) const FS: &str = r#"
         void main() { gl_FragColor = vec4(v_uv, 0.0, 1.0) * u_tint; }
     "#;
 
+/// Enables the float render-target extensions existing rendering tests assume on WebGL 2.
+pub(super) fn enable_test_extensions(ctx: &mut GlContext) {
+    if ctx.api == GlApi::WebGl2 {
+        ctx.enable_extension("EXT_color_buffer_float");
+        ctx.enable_extension("EXT_color_buffer_half_float");
+        ctx.enable_extension("WEBGL_render_shared_exponent");
+    }
+}
+
 pub(super) fn context(api: GlApi) -> GlContext {
     GlContext::new(ContextConfig {
         width: 8,
@@ -499,7 +508,7 @@ fn compiles_links_reflects_and_reports_errors() {
     assert!(attribs
         .iter()
         .any(|(name, size, ty)| name == "a_pos" && *size == 1 && *ty == 0x8B51));
-    let uniforms = ctx.get_active_uniforms(prog);
+    let uniforms = ctx.active_uniforms(prog);
     assert!(uniforms
         .iter()
         .any(|(name, _, ty)| name == "u_tint" && *ty == 0x8B52));
@@ -578,7 +587,7 @@ void main(){
 "#;
     let prog = link(&mut ctx, ARRAY_VS, fs);
 
-    let uniforms = ctx.get_active_uniforms(prog);
+    let uniforms = ctx.active_uniforms(prog);
     let active = |name: &str| uniforms.iter().find(|(n, _, _)| n == name);
     assert_eq!(active("spotLightMap[0]").map(|(_, size, _)| *size), Some(1));
     assert_eq!(
@@ -643,7 +652,7 @@ out vec4 fragColor;
 void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1.0); }
 "#;
     let prog = link(&mut ctx, STRUCT_VS, fs);
-    let uniforms = ctx.get_active_uniforms(prog);
+    let uniforms = ctx.active_uniforms(prog);
     for want in ["spotLights[0].color", "spotLights[0].direction"] {
         assert!(
             uniforms
@@ -1388,14 +1397,14 @@ fn out_of_bounds_vertex_and_index_reads_do_not_panic() {
     ctx.draw_elements(constants::TRIANGLES, 1, constants::UNSIGNED_BYTE, 8);
     assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
 
-    // A valid index into a too-short vertex buffer reads zeros, as WebGL allows.
+    // Drawing vertices beyond the bound attribute buffer is INVALID_OPERATION.
     let long_indices = ctx.create_buffer();
     ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, long_indices);
     ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &[0u8, 1, 100]);
     ctx.draw_elements(constants::TRIANGLES, 3, constants::UNSIGNED_BYTE, 0);
-    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
     ctx.draw_arrays(constants::TRIANGLES, 1000, 3);
-    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
 }
 
 pub(super) fn covering_triangle(ctx: &mut GlContext) {
@@ -1750,9 +1759,10 @@ fn packs_small_instanced_draws_into_full_vertex_batches() {
     let off_buffer = ctx.create_buffer();
     ctx.bind_buffer(constants::ARRAY_BUFFER, off_buffer);
     let mut off = Vec::new();
-    for instance in 0..16u32 {
-        let x = (instance % 4) as f32 * 0.5 - 0.75;
-        let y = (instance / 4) as f32 * 0.5 - 0.75;
+    for instance in 0..256u32 {
+        let cell = instance % 16;
+        let x = (cell % 4) as f32 * 0.5 - 0.75;
+        let y = (cell / 4) as f32 * 0.5 - 0.75;
         off.extend_from_slice(&x.to_le_bytes());
         off.extend_from_slice(&y.to_le_bytes());
     }
@@ -2362,8 +2372,12 @@ fn blits_between_default_and_framebuffers() {
         constants::COLOR_BUFFER_BIT,
         constants::NEAREST,
     );
+    assert_eq!(
+        ctx.get_error(),
+        constants::INVALID_OPERATION,
+        "identical read and draw color images are rejected"
+    );
     assert_eq!(&ctx.read_pixels(0, 0, 8, 8)[0..4], &expected);
-    assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
 
 pub(super) fn uniform_gen(ctx: &GlContext, prog: u32) -> u64 {

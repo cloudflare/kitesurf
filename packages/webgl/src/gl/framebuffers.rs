@@ -1304,13 +1304,7 @@ impl GlContext {
             fbo.target = target;
             // Keep an explicit `drawBuffers`/`readBuffer` mapping; only seed defaults once.
             if !fbo.draw_buffers_explicit {
-                for (index, slot) in fbo.draw_buffers.iter_mut().enumerate() {
-                    *slot = if colors[index].is_some() {
-                        Some(index)
-                    } else {
-                        None
-                    };
-                }
+                fbo.draw_buffers = [Some(0), None, None, None];
             }
             fbo.fbo_dirty_mask = 0;
             fbo.dirty_listed = false;
@@ -1650,7 +1644,7 @@ impl GlContext {
             self.api,
             &self.enabled_extensions,
             gl_ifmt,
-            true,
+            false,
         )
     }
 
@@ -1820,15 +1814,21 @@ impl GlContext {
             return;
         }
         let mut mapping: [Option<usize>; MAX_MRT_OUTPUTS] = core::array::from_fn(|_| None);
+        let mut previous = None;
         for (index, &buffer) in bufs.iter().enumerate() {
             mapping[index] = match buffer {
                 constants::NONE => None,
-                constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT3 => {
+                constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT15 => {
                     let attachment = (buffer - constants::COLOR_ATTACHMENT0) as usize;
                     if attachment >= MAX_MRT_OUTPUTS {
                         self.set_error(constants::INVALID_VALUE);
                         return;
                     }
+                    if previous.is_some_and(|value| attachment <= value) {
+                        self.set_error(constants::INVALID_OPERATION);
+                        return;
+                    }
+                    previous = Some(attachment);
                     Some(attachment)
                 }
                 _ => {
@@ -1847,12 +1847,17 @@ impl GlContext {
         let id = self.bound_read_fbo;
         let mapped = match src {
             constants::NONE => ReadBuffer::None,
-            constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT3 => {
+            constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT15 => {
                 if id == 0 {
                     self.set_error(constants::INVALID_OPERATION);
                     return;
                 }
-                ReadBuffer::Attachment((src - constants::COLOR_ATTACHMENT0) as usize)
+                let attachment = (src - constants::COLOR_ATTACHMENT0) as usize;
+                if attachment >= MAX_MRT_OUTPUTS {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                }
+                ReadBuffer::Attachment(attachment)
             }
             constants::BACK if id == 0 => ReadBuffer::Attachment(0),
             _ => {
@@ -2046,34 +2051,26 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
+        if let Err(code) = format_validation::validate_renderbuffer_internal_format(
+            self.api,
+            &self.enabled_extensions,
+            internal_fmt,
+        ) {
+            self.set_error(code);
+            return;
+        }
+        let Some((is_float, is_depth, is_stencil, bpp)) = renderbuffer_format(internal_fmt) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
         let id = self.bound_renderbuffer;
         if id == 0 {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        let is_depth = matches!(
-            internal_fmt,
-            constants::DEPTH_COMPONENT16
-                | constants::DEPTH_COMPONENT24
-                | constants::DEPTH_COMPONENT32F
-                | constants::DEPTH24_STENCIL8
-                | constants::DEPTH32F_STENCIL8
-        );
-        let is_stencil = matches!(
-            internal_fmt,
-            constants::STENCIL_INDEX8 | constants::DEPTH24_STENCIL8 | constants::DEPTH32F_STENCIL8
-        );
-        let is_float = is_wide_color_internal_format(internal_fmt);
-        let pixels = (width as usize).saturating_mul(height as usize);
-        let bytes = if is_depth {
-            pixels.saturating_mul(4)
-        } else if is_float {
-            pixels.saturating_mul(16)
-        } else if is_stencil {
-            pixels
-        } else {
-            pixels.saturating_mul(4)
-        };
+        let bytes = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(bpp);
         let old = self.renderbuffers.get(&id).map_or(0, |r| r.data.len());
         if !self.fits_after_eviction(old, bytes, None) {
             self.set_error(constants::OUT_OF_MEMORY);
@@ -2123,6 +2120,14 @@ impl GlContext {
         // GLES 3.0 requires `samples <= MAX_SAMPLES`; the renderer advertises four.
         if samples as u32 > MAX_SAMPLES {
             self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if let Err(code) = format_validation::validate_renderbuffer_internal_format(
+            self.api,
+            &self.enabled_extensions,
+            internal_fmt,
+        ) {
+            self.set_error(code);
             return;
         }
         let Some((is_float, is_depth, is_stencil, bpp)) = renderbuffer_format(internal_fmt) else {
@@ -3080,6 +3085,84 @@ impl GlContext {
         }
     }
 
+    /// True when an enabled blit plane reads and writes the same image.
+    fn blit_images_identical(
+        &self,
+        src_id: u32,
+        dst_id: u32,
+        wants_color: bool,
+        wants_depth: bool,
+        wants_stencil: bool,
+    ) -> bool {
+        if src_id == 0 && dst_id == 0 {
+            if wants_color {
+                return true;
+            }
+            if wants_depth && self.default_target.depth.is_some() {
+                return true;
+            }
+            if wants_stencil && self.default_target.stencil.is_some() {
+                return true;
+            }
+            return false;
+        }
+        if wants_color {
+            let src_attachment = if src_id == 0 {
+                None
+            } else {
+                let plane = self.read_plane(src_id);
+                self.framebuffers
+                    .get(&src_id)
+                    .and_then(|fbo| plane.and_then(|p| fbo.colors.get(p).copied().flatten()))
+            };
+            if let Some(src_attachment) = src_attachment {
+                let dst_fbo = if dst_id == 0 {
+                    None
+                } else {
+                    self.framebuffers.get(&dst_id)
+                };
+                let identical = dst_fbo.is_some_and(|fbo| {
+                    fbo.draw_buffers
+                        .iter()
+                        .flatten()
+                        .filter_map(|&att| fbo.colors.get(att).copied().flatten())
+                        .any(|dst_attachment| {
+                            Self::same_attachment_image(src_attachment, dst_attachment)
+                        })
+                });
+                if identical {
+                    return true;
+                }
+            }
+        }
+        if src_id == 0 || dst_id == 0 {
+            return false;
+        }
+        let (Some(src_fbo), Some(dst_fbo)) = (
+            self.framebuffers.get(&src_id),
+            self.framebuffers.get(&dst_id),
+        ) else {
+            return false;
+        };
+        if wants_depth
+            && src_fbo
+                .depth
+                .zip(dst_fbo.depth)
+                .is_some_and(|(a, b)| Self::same_attachment_image(a, b))
+        {
+            return true;
+        }
+        if wants_stencil
+            && src_fbo
+                .stencil
+                .zip(dst_fbo.stencil)
+                .is_some_and(|(a, b)| Self::same_attachment_image(a, b))
+        {
+            return true;
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn blit_framebuffer(
         &mut self,
@@ -3150,6 +3233,12 @@ impl GlContext {
         let dst_id = self.bound_draw_fbo;
         // `readBuffer(NONE)` leaves no color plane to blit from.
         if wants_color && self.read_plane(src_id).is_none() {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if self.api == GlApi::WebGl2
+            && self.blit_images_identical(src_id, dst_id, wants_color, wants_depth, wants_stencil)
+        {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
@@ -3485,9 +3574,8 @@ impl GlContext {
 }
 
 impl GlContext {
-    /// `glReadPixels` for every stored format/type, honoring `PACK_*` state.
-    #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    pub fn read_pixels_typed(
+    /// `glReadPixels` body: validates state and returns packed bytes without reporting errors.
+    fn read_pixels_result(
         &mut self,
         x: i32,
         y: i32,
@@ -3495,36 +3583,28 @@ impl GlContext {
         height: i32,
         format: u32,
         ty: u32,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, u32> {
         if width < 0 || height < 0 {
-            self.set_error(constants::INVALID_VALUE);
-            return Vec::new();
+            return Err(constants::INVALID_VALUE);
         }
         if self.context_lost {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if self.check_framebuffer_status(constants::READ_FRAMEBUFFER)
             != constants::FRAMEBUFFER_COMPLETE
         {
-            self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
-            return Vec::new();
+            return Err(constants::INVALID_FRAMEBUFFER_OPERATION);
         }
         let id = self.bound_read_fbo;
         // An evicted read target is rebuilt from its attachments before the readback.
         self.ensure_fbo_hydrated(id);
         self.sync_framebuffer(id);
         // `readBuffer(NONE)` disables every read, on the default framebuffer too.
-        if self.require_read_plane(id).is_none() {
-            return Vec::new();
+        if self.read_plane(id).is_none() {
+            return Err(constants::INVALID_OPERATION);
         }
         if id == 0 && self.display_capped() {
-            return match self.read_pixels_scaled(x, y, width, height, format, ty) {
-                Ok(bytes) => bytes,
-                Err(code) => {
-                    self.set_error(code);
-                    Vec::new()
-                }
-            };
+            return self.read_pixels_scaled(x, y, width, height, format, ty);
         }
         let attachment = if id == 0 {
             0
@@ -3536,7 +3616,7 @@ impl GlContext {
         } else {
             match self.framebuffers.get(&id) {
                 Some(fbo) => &fbo.target,
-                None => return Vec::new(),
+                None => return Ok(Vec::new()),
             }
         };
         // One readback path caps both the unpacked pixel count and the packed layout before
@@ -3575,64 +3655,229 @@ impl GlContext {
                 None => None,
             }
         };
-        match result {
-            Ok(mut bytes) => {
-                if let Some(gl_ifmt) = read_gl_ifmt {
-                    if attachment_rgba8_needs_adjust(gl_ifmt) {
-                        let align = self.pack_alignment.max(1);
-                        let w = width.max(0) as usize;
-                        let h = height.max(0) as usize;
-                        if format == constants::RGBA && ty == constants::UNSIGNED_BYTE {
-                            let row_texels = if self.pack_row_length > 0 {
-                                self.pack_row_length
-                            } else {
-                                w
-                            };
-                            let stride = (row_texels * 4).div_ceil(align) * align;
-                            for row in 0..h {
-                                let base = (self.pack_skip_rows + row) * stride;
-                                for col in 0..w {
-                                    let at = base + (self.pack_skip_pixels + col) * 4;
-                                    if let Some(px) = bytes.get_mut(at..at + 4) {
-                                        adjust_attachment_pixel_rgba8(px, gl_ifmt);
-                                    }
-                                }
+        let mut bytes = match result {
+            Ok(bytes) => bytes,
+            Err(constants::INVALID_VALUE) => return Err(constants::INVALID_OPERATION),
+            Err(code) => return Err(code),
+        };
+        if let Some(gl_ifmt) = read_gl_ifmt {
+            if attachment_rgba8_needs_adjust(gl_ifmt) {
+                let align = self.pack_alignment.max(1);
+                let w = width.max(0) as usize;
+                let h = height.max(0) as usize;
+                if format == constants::RGBA && ty == constants::UNSIGNED_BYTE {
+                    let row_texels = if self.pack_row_length > 0 {
+                        self.pack_row_length
+                    } else {
+                        w
+                    };
+                    let stride = (row_texels * 4).div_ceil(align) * align;
+                    for row in 0..h {
+                        let base = (self.pack_skip_rows + row) * stride;
+                        for col in 0..w {
+                            let at = base + (self.pack_skip_pixels + col) * 4;
+                            if let Some(px) = bytes.get_mut(at..at + 4) {
+                                adjust_attachment_pixel_rgba8(px, gl_ifmt);
                             }
-                        } else if format == constants::RGBA && ty == constants::FLOAT {
-                            let row_texels = if self.pack_row_length > 0 {
-                                self.pack_row_length
-                            } else {
-                                w
+                        }
+                    }
+                } else if format == constants::RGBA && ty == constants::FLOAT {
+                    let row_texels = if self.pack_row_length > 0 {
+                        self.pack_row_length
+                    } else {
+                        w
+                    };
+                    let stride = (row_texels * 16).div_ceil(align) * align;
+                    for row in 0..h {
+                        let base = (self.pack_skip_rows + row) * stride;
+                        for col in 0..w {
+                            let at = base + (self.pack_skip_pixels + col) * 16;
+                            let Some(px) = bytes.get_mut(at..at + 16) else {
+                                continue;
                             };
-                            let stride = (row_texels * 16).div_ceil(align) * align;
-                            for row in 0..h {
-                                let base = (self.pack_skip_rows + row) * stride;
-                                for col in 0..w {
-                                    let at = base + (self.pack_skip_pixels + col) * 16;
-                                    let Some(px) = bytes.get_mut(at..at + 16) else {
-                                        continue;
-                                    };
-                                    let mut values = [0.0f32; 4];
-                                    for (i, value) in values.iter_mut().enumerate() {
-                                        let b = &px[i * 4..i * 4 + 4];
-                                        *value = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                                    }
-                                    adjust_attachment_pixel_rgba32f(&mut values, gl_ifmt);
-                                    for (i, value) in values.iter().enumerate() {
-                                        px[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
-                                    }
-                                }
+                            let mut values = [0.0f32; 4];
+                            for (i, value) in values.iter_mut().enumerate() {
+                                let b = &px[i * 4..i * 4 + 4];
+                                *value = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                            }
+                            adjust_attachment_pixel_rgba32f(&mut values, gl_ifmt);
+                            for (i, value) in values.iter().enumerate() {
+                                px[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
                             }
                         }
                     }
                 }
-                bytes
             }
+        }
+        Ok(bytes)
+    }
+
+    /// `glReadPixels` for every stored format/type, honoring `PACK_*` state.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    pub fn read_pixels_typed(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+    ) -> Vec<u8> {
+        if self.context_lost {
+            return Vec::new();
+        }
+        if self.bound_pixel_pack_buffer != 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return Vec::new();
+        }
+        match self.read_pixels_result(x, y, width, height, format, ty) {
+            Ok(bytes) => bytes,
             Err(code) => {
                 self.set_error(code);
                 Vec::new()
             }
         }
+    }
+
+    /// `glReadPixels` into a client slice, preserving skipped and padding bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_pixels_into(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+        out: &mut [u8],
+    ) -> usize {
+        if self.context_lost {
+            return 0;
+        }
+        if self.bound_pixel_pack_buffer != 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return 0;
+        }
+        let bytes = match self.read_pixels_result(x, y, width, height, format, ty) {
+            Ok(bytes) => bytes,
+            Err(code) => {
+                self.set_error(code);
+                return 0;
+            }
+        };
+        if width <= 0 || height <= 0 {
+            return 0;
+        }
+        let Some(texel) = Self::read_pixel_texel_bytes(format, ty) else {
+            self.set_error(constants::INVALID_ENUM);
+            return 0;
+        };
+        let layout = match self.pack_layout(width, height, texel) {
+            Ok(layout) => layout,
+            Err(code) => {
+                self.set_error(code);
+                return 0;
+            }
+        };
+        let required = Self::pack_layout_required_bytes(&layout, texel);
+        if out.len() < required {
+            self.set_error(constants::INVALID_OPERATION);
+            return 0;
+        }
+        Self::scatter_packed_read_rows(&bytes, &mut out[..required], &layout, texel);
+        required
+    }
+
+    /// `glReadPixels` into the bound `PIXEL_PACK_BUFFER` at `offset`, preserving skipped bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_pixels_to_pbo(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+        offset: usize,
+    ) {
+        if self.context_lost {
+            return;
+        }
+        let id = self.bound_pixel_pack_buffer;
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let bytes = match self.read_pixels_result(x, y, width, height, format, ty) {
+            Ok(bytes) => bytes,
+            Err(code) => {
+                self.set_error(code);
+                return;
+            }
+        };
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let Some(texel) = Self::read_pixel_texel_bytes(format, ty) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        let layout = match self.pack_layout(width, height, texel) {
+            Ok(layout) => layout,
+            Err(code) => {
+                self.set_error(code);
+                return;
+            }
+        };
+        let Some(buffer) = self.buffers.get(&id) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        };
+        let required = Self::pack_layout_required_bytes(&layout, texel);
+        let end = match offset.checked_add(required) {
+            Some(end) => end,
+            None => {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+        };
+        if end > buffer.data.len() {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if let Some(buffer) = self.buffers.get_mut(&id) {
+            Self::scatter_packed_read_rows(&bytes, &mut buffer.data[offset..end], &layout, texel);
+        }
+        self.bump_buffer_version(id);
+        self.note_buffer_mutation(id, constants::PIXEL_PACK_BUFFER);
+    }
+
+    fn pack_layout_required_bytes(layout: &PackLayout, texel: usize) -> usize {
+        if layout.h == 0 || layout.row_len == 0 {
+            return 0;
+        }
+        let last_row = layout.skip_rows + layout.h - 1;
+        last_row
+            .saturating_mul(layout.stride)
+            .saturating_add(layout.skip_pixels.saturating_mul(texel))
+            .saturating_add(layout.row_len)
+    }
+
+    fn read_pixel_texel_bytes(format: u32, ty: u32) -> Option<usize> {
+        let channels = match format {
+            constants::RED | constants::RED_INTEGER | constants::ALPHA | constants::LUMINANCE => 1,
+            constants::RG | constants::RG_INTEGER | constants::LUMINANCE_ALPHA => 2,
+            constants::RGB | constants::RGB_INTEGER => 3,
+            constants::RGBA | constants::RGBA_INTEGER => 4,
+            _ => return None,
+        };
+        let component = match ty {
+            constants::UNSIGNED_BYTE => 1,
+            constants::HALF_FLOAT | constants::HALF_FLOAT_OES => 2,
+            constants::FLOAT | constants::INT | constants::UNSIGNED_INT => 4,
+            _ => return None,
+        };
+        Some(channels * component)
     }
 
     pub fn read_pixels(&mut self, x: i32, y: i32, width: i32, height: i32) -> Vec<u8> {
@@ -3744,8 +3989,9 @@ impl GlContext {
             return Err(constants::OUT_OF_MEMORY);
         }
         if last_end > total {
-            return Err(constants::INVALID_VALUE);
+            return Err(constants::INVALID_OPERATION);
         }
+        // Keep the packed layout consistent with the target readback.
         Ok(PackLayout {
             h,
             row_len: w * texel,
@@ -3778,6 +4024,29 @@ impl GlContext {
             }
         }
         Ok(out)
+    }
+
+    /// Copies only the packed pixel rows from a readback, leaving skipped/padding bytes untouched.
+    pub(super) fn scatter_packed_read_rows(
+        bytes: &[u8],
+        out: &mut [u8],
+        layout: &PackLayout,
+        texel: usize,
+    ) {
+        if layout.is_tight() {
+            let count = bytes.len().min(out.len());
+            out[..count].copy_from_slice(&bytes[..count]);
+            return;
+        }
+        for row in 0..layout.h {
+            let at = (layout.skip_rows + row) * layout.stride + layout.skip_pixels * texel;
+            let Some(src) = bytes.get(at..at + layout.row_len) else {
+                continue;
+            };
+            if let Some(dst) = out.get_mut(at..at + layout.row_len) {
+                dst.copy_from_slice(src);
+            }
+        }
     }
 
     #[inline(never)]

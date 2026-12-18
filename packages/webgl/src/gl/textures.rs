@@ -580,7 +580,15 @@ impl GlContext {
             constants::UNPACK_PREMULTIPLY_ALPHA_WEBGL => {
                 self.unpack.premultiply_alpha = param != 0;
             }
-            constants::UNPACK_COLORSPACE_CONVERSION_WEBGL => {}
+            constants::UNPACK_COLORSPACE_CONVERSION_WEBGL => {
+                if param != constants::NONE as i32
+                    && param != constants::BROWSER_DEFAULT_WEBGL as i32
+                {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                self.unpack_colorspace = param as u32;
+            }
             _ => self.set_error(constants::INVALID_ENUM),
         }
     }
@@ -2666,6 +2674,12 @@ impl GlContext {
     }
 
     pub fn sampler_parameteri(&mut self, id: u32, pname: u32, param: i32) {
+        if pname == constants::TEXTURE_MAX_ANISOTROPY_EXT
+            && !self.enabled_extensions.ext_texture_filter_anisotropic
+        {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
         let result = {
             let Some(state) = self.samplers.get_mut(&id) else {
                 self.set_error(constants::INVALID_OPERATION);

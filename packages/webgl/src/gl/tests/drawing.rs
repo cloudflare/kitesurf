@@ -1420,6 +1420,7 @@ fn depth_texture_round_trips_rendered_depth_and_samples_in_second_pass() {
 #[test]
 fn float_framebuffer_preserves_hdr_values_above_one() {
     let mut ctx = context(GlApi::WebGl2);
+    ctx.enable_extension("EXT_color_buffer_float");
     let texture = ctx.create_texture();
     ctx.bind_texture(constants::TEXTURE_2D, texture);
     ctx.tex_image_2d(
@@ -1607,6 +1608,7 @@ fn rgba16f_fbo_round_trip_evicts_to_half_storage_and_resamples() {
     use crate::math::Lane4;
 
     let mut ctx = context(GlApi::WebGl2);
+    ctx.enable_extension("EXT_color_buffer_half_float");
     let tex = ctx.create_texture();
     ctx.bind_texture(constants::TEXTURE_2D, tex);
     ctx.tex_image_2d(
@@ -1925,10 +1927,10 @@ void main(){fragColor=vec4(1.0,0.0,0.0,1.0);}
 
     let mrt_fs = r#"#version 300 es
 precision highp float;
-out vec4 c0;
-out vec4 c1;
-out vec4 c2;
-out vec4 c3;
+layout(location = 0) out vec4 c0;
+layout(location = 1) out vec4 c1;
+layout(location = 2) out vec4 c2;
+layout(location = 3) out vec4 c3;
 void main(){
   c0=vec4(1.0,0.0,0.0,1.0);
   c1=vec4(0.0,1.0,0.0,1.0);
@@ -2202,6 +2204,27 @@ fn blit_out_of_range_source_rect_is_clipped() {
     let mut ctx = make_context(4, 4, GlApi::WebGl2, false, true, DEFAULT_MAX_MEMORY_BYTES);
     ctx.clear_color(0.0, 1.0, 0.0, 1.0);
     ctx.clear(constants::COLOR_BUFFER_BIT);
+    let texture = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, texture);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        4,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::DRAW_FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_2d(
+        constants::DRAW_FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        texture,
+        0,
+    );
     // An 8-wide source rect over a 4-wide target used to panic in target.rs.
     ctx.blit_framebuffer(
         0,
@@ -2216,7 +2239,7 @@ fn blit_out_of_range_source_rect_is_clipped() {
         constants::NEAREST,
     );
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
-    assert_eq!(&ctx.framebuffer_rgba8()[0..4], &[0, 255, 0, 255]);
+    assert_eq!(&ctx.read_pixels(0, 0, 1, 1), &[0, 255, 0, 255]);
 }
 
 #[test]
@@ -2243,6 +2266,27 @@ fn blit_huge_rect_does_not_allocate_a_huge_snapshot() {
     let mut ctx = make_context(1, 1, GlApi::WebGl2, false, true, DEFAULT_MAX_MEMORY_BYTES);
     ctx.clear_color(1.0, 0.0, 0.0, 1.0);
     ctx.clear(constants::COLOR_BUFFER_BIT);
+    let texture = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, texture);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::DRAW_FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_2d(
+        constants::DRAW_FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        texture,
+        0,
+    );
     let before = ctx.memory_used_bytes();
     ctx.blit_framebuffer(
         0,

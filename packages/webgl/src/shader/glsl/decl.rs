@@ -236,18 +236,22 @@ impl Compiler {
         let block = self.toks.expect_ident()?;
         validate_user_ident(&block, self.version)?;
         self.toks.expect(&Tok::LBrace)?;
+        let block_row_major = quals.row_major.unwrap_or(false);
         let mut fields = Vec::new();
+        let mut field_row_major = Vec::new();
         while *self.toks.peek() != Tok::RBrace && !self.toks.at_end() {
             let field_quals = self.qualifiers()?;
             let type_name = self.toks.expect_ident()?;
             let ty = self.type_named(&type_name)?;
             let precision = self.resolve_precision(&type_name, &ty, field_quals.precision)?;
+            let row_major = field_quals.row_major.unwrap_or(block_row_major);
             let ty = self.with_array(ty)?;
             loop {
                 let field = self.toks.expect_ident()?;
                 validate_user_ident(&field, self.version)?;
                 let ty = self.with_array(ty.clone())?;
                 fields.push((field, ty, precision));
+                field_row_major.push(row_major);
                 if !self.toks.eat(&Tok::Comma) {
                     break;
                 }
@@ -255,56 +259,130 @@ impl Compiler {
             self.toks.expect(&Tok::Semi)?;
         }
         self.toks.expect(&Tok::RBrace)?;
-        let instance = match self.toks.peek() {
+        let (instance, array_len, is_array) = match self.toks.peek() {
             Tok::Ident(_) => {
                 let name = self.toks.expect_ident()?;
                 validate_user_ident(&name, self.version)?;
-                Some(name)
+                let (len, is_array) = match self.array_suffix()? {
+                    ArraySuffix::None => (1u32, false),
+                    ArraySuffix::Sized(n) => (n, true),
+                    ArraySuffix::Unsized => {
+                        return Err(format!(
+                            "uniform block instance array '{name}' needs a size"
+                        ));
+                    }
+                };
+                (Some(name), len, is_array)
             }
-            _ => None,
+            _ => (None, 1, false),
         };
         self.toks.expect(&Tok::Semi)?;
-        let _ = quals;
         let block_ty = self.b.define_struct(&block, fields)?;
-        // The block starts on a vec4 boundary and every member follows std140 alignment.
-        let base = std140_round_up(u32::from(self.uniform_f32), STD140_STRIDE);
-        let layout = self.std140_layout(&block_ty)?;
-        let end = base
-            .checked_add(layout.size)
+        let layout = self.std140_block_layout(&block_ty, &field_row_major, block_row_major)?;
+        let data_size = layout
+            .size
+            .checked_mul(4)
             .ok_or("uniform block is too large")?;
-        self.uniform_f32 =
-            u16::try_from(end).map_err(|_| "uniform block is too large".to_string())?;
-        match instance {
-            Some(name) => {
-                let value = self.std140_value(&block, &block_ty, base, Some(&block), None)?;
-                self.b.declare(name, value, false);
-            }
-            None => {
-                // Block members are visible unqualified; bind each one to its own uniform range.
-                let fields = self
-                    .b
-                    .struct_def(&block_ty)
-                    .map(|def| def.fields.clone())
-                    .ok_or("unknown uniform block")?;
-                let mut offset = base;
-                for field in fields {
-                    let field_layout = self.std140_layout(&field.ty)?;
-                    offset = std140_round_up(offset, field_layout.align);
-                    let name = format!("{block}.{}", field.name);
-                    let value =
-                        self.std140_value(&name, &field.ty, offset, Some(&block), field.precision)?;
-                    self.b.declare(field.name.clone(), value, false);
-                    offset = offset
-                        .checked_add(field_layout.size)
-                        .ok_or("uniform block is too large")?;
+        if !is_array {
+            // The block starts on a vec4 boundary and every member follows std140 alignment.
+            let base = std140_round_up(u32::from(self.uniform_f32), STD140_STRIDE);
+            let end = base
+                .checked_add(layout.size)
+                .ok_or("uniform block is too large")?;
+            self.uniform_f32 =
+                u16::try_from(end).map_err(|_| "uniform block is too large".to_string())?;
+            match instance {
+                Some(name) => {
+                    let value = self.std140_value(
+                        &block,
+                        &block_ty,
+                        base,
+                        Some(&block),
+                        block_row_major,
+                        None,
+                        Some(&field_row_major),
+                        data_size,
+                    )?;
+                    self.b.declare(name, value, false);
+                }
+                None => {
+                    // Block members are visible unqualified; bind each one to its own range.
+                    let fields = self
+                        .b
+                        .struct_def(&block_ty)
+                        .map(|def| def.fields.clone())
+                        .ok_or("unknown uniform block")?;
+                    let mut offset = base;
+                    for (index, field) in fields.into_iter().enumerate() {
+                        let row_major = field_row_major
+                            .get(index)
+                            .copied()
+                            .unwrap_or(block_row_major);
+                        let field_layout = self.std140_layout(&field.ty, row_major)?;
+                        offset = std140_round_up(offset, field_layout.align);
+                        if self.b.lookup_ref(&field.name).is_some() {
+                            return Err(format!(
+                                "uniform block member '{}' is already declared",
+                                field.name
+                            ));
+                        }
+                        let name = format!("{block}.{}", field.name);
+                        let value = self.std140_value(
+                            &name,
+                            &field.ty,
+                            offset,
+                            Some(&block),
+                            row_major,
+                            field.precision,
+                            None,
+                            data_size,
+                        )?;
+                        self.b.declare(field.name.clone(), value, false);
+                        offset = offset
+                            .checked_add(field_layout.size)
+                            .ok_or("uniform block is too large")?;
+                    }
                 }
             }
+        } else {
+            let instance = instance.ok_or("a uniform block array needs an instance name")?;
+            let stride = std140_round_up(layout.size, STD140_STRIDE);
+            let first_base = std140_round_up(u32::from(self.uniform_f32), STD140_STRIDE);
+            let total = stride
+                .checked_mul(array_len)
+                .ok_or("uniform block is too large")?;
+            let end = first_base
+                .checked_add(total)
+                .ok_or("uniform block is too large")?;
+            self.uniform_f32 =
+                u16::try_from(end).map_err(|_| "uniform block is too large".to_string())?;
+            let mut parts = Vec::with_capacity(array_len as usize);
+            for i in 0..array_len {
+                let base = first_base
+                    .checked_add(i.checked_mul(stride).ok_or("uniform block is too large")?)
+                    .ok_or("uniform block is too large")?;
+                let block_name = format!("{block}[{i}]");
+                parts.push(self.std140_value(
+                    &block,
+                    &block_ty,
+                    base,
+                    Some(&block_name),
+                    block_row_major,
+                    None,
+                    Some(&field_row_major),
+                    data_size,
+                )?);
+            }
+            let value = self
+                .b
+                .join(&Ty::array(block_ty.clone(), array_len), &parts)?;
+            self.b.declare(instance, value, false);
         }
         Ok(())
     }
 
     /// std140 alignment and size of `ty`, in `f32` slots.
-    fn std140_layout(&self, ty: &Ty) -> Result<Std140, String> {
+    fn std140_layout(&self, ty: &Ty, row_major: bool) -> Result<Std140, String> {
         Ok(match ty {
             Ty::Vec(_, n) => Std140 {
                 align: match n {
@@ -314,12 +392,15 @@ impl Compiler {
                 },
                 size: u32::from(*n),
             },
-            Ty::Mat { cols, .. } => Std140 {
-                align: STD140_STRIDE,
-                size: STD140_STRIDE * u32::from(*cols),
-            },
+            Ty::Mat { cols, rows } => {
+                let vectors = if row_major { *rows } else { *cols };
+                Std140 {
+                    align: STD140_STRIDE,
+                    size: STD140_STRIDE * u32::from(vectors),
+                }
+            }
             Ty::Array { elem, len } => {
-                let inner = self.std140_layout(elem)?;
+                let inner = self.std140_layout(elem, row_major)?;
                 let stride = std140_round_up(inner.size, STD140_STRIDE);
                 let size = stride
                     .checked_mul(*len)
@@ -334,7 +415,7 @@ impl Compiler {
                 let mut offset = 0u32;
                 let mut align = 1u32;
                 for field in &def.fields {
-                    let field_layout = self.std140_layout(&field.ty)?;
+                    let field_layout = self.std140_layout(&field.ty, row_major)?;
                     offset = std140_round_up(offset, field_layout.align);
                     offset = offset
                         .checked_add(field_layout.size)
@@ -349,20 +430,55 @@ impl Compiler {
         })
     }
 
+    /// std140 layout of a uniform block's top-level fields, honoring per-field matrix layout.
+    fn std140_block_layout(
+        &self,
+        block_ty: &Ty,
+        field_row_major: &[bool],
+        default_row_major: bool,
+    ) -> Result<Std140, String> {
+        let def = self.b.struct_def(block_ty).ok_or("unknown uniform block")?;
+        let mut offset = 0u32;
+        let mut align = 1u32;
+        for (index, field) in def.fields.iter().enumerate() {
+            let row_major = field_row_major
+                .get(index)
+                .copied()
+                .unwrap_or(default_row_major);
+            let field_layout = self.std140_layout(&field.ty, row_major)?;
+            offset = std140_round_up(offset, field_layout.align);
+            offset = offset
+                .checked_add(field_layout.size)
+                .ok_or("uniform block is too large")?;
+            align = align.max(field_layout.align);
+        }
+        Ok(Std140 {
+            align: align.max(STD140_STRIDE),
+            size: std140_round_up(offset, STD140_STRIDE),
+        })
+    }
+
     /// Loads a std140 block value and records one uniform entry per flattened leaf.
+    #[allow(clippy::too_many_arguments)]
     fn std140_value(
         &mut self,
         name: &str,
         ty: &Ty,
         base: u32,
         block: Option<&str>,
+        row_major: bool,
         precision: Option<Precision>,
+        field_row_major: Option<&[bool]>,
+        data_size: u32,
     ) -> Result<Val, String> {
         if let Some(fields) = self.b.struct_def(ty).map(|def| def.fields.clone()) {
             let mut parts = Vec::with_capacity(fields.len());
             let mut offset = base;
-            for field in fields {
-                let field_layout = self.std140_layout(&field.ty)?;
+            for (index, field) in fields.into_iter().enumerate() {
+                let field_row_major = field_row_major
+                    .and_then(|flags| flags.get(index).copied())
+                    .unwrap_or(row_major);
+                let field_layout = self.std140_layout(&field.ty, field_row_major)?;
                 offset = std140_round_up(offset, field_layout.align);
                 let field_name = format!("{name}.{}", field.name);
                 parts.push(self.std140_value(
@@ -370,7 +486,10 @@ impl Compiler {
                     &field.ty,
                     offset,
                     block,
+                    field_row_major,
                     field.precision,
+                    None,
+                    data_size,
                 )?);
                 offset = offset
                     .checked_add(field_layout.size)
@@ -380,21 +499,25 @@ impl Compiler {
         }
         match ty {
             Ty::Array { elem, len } => {
-                let element_layout = self.std140_layout(elem)?;
+                let element_layout = self.std140_layout(elem, row_major)?;
                 let stride = std140_round_up(element_layout.size, STD140_STRIDE);
                 let mut parts = Vec::with_capacity(*len as usize);
                 let mut offset = base;
                 if self.b.struct_def(elem).is_none() {
                     let stride = u16::try_from(stride)
                         .map_err(|_| "uniform block is too large".to_string())?;
-                    self.record_uniform(name, ty, base, block, stride, precision)?;
+                    self.record_uniform(
+                        name, ty, base, block, stride, precision, row_major, data_size,
+                    )?;
                 }
                 for i in 0..*len {
                     let element = format!("{name}[{i}]");
                     let value = if self.b.struct_def(elem).is_some() {
-                        self.std140_value(&element, elem, offset, block, precision)?
+                        self.std140_value(
+                            &element, elem, offset, block, row_major, precision, None, data_size,
+                        )?
                     } else {
-                        self.std140_scalar(&element, elem, offset)?
+                        self.std140_scalar(&element, elem, offset, row_major)?
                     };
                     parts.push(value);
                     offset = offset
@@ -404,35 +527,60 @@ impl Compiler {
                 self.b.join(ty, &parts)
             }
             Ty::Mat { .. } => {
-                self.record_uniform(name, ty, base, block, 0, precision)?;
-                self.std140_scalar(name, ty, base)
+                self.record_uniform(name, ty, base, block, 0, precision, row_major, data_size)?;
+                self.std140_scalar(name, ty, base, row_major)
             }
             _ => {
-                self.record_uniform(name, ty, base, block, 0, precision)?;
-                self.std140_scalar(name, ty, base)
+                self.record_uniform(name, ty, base, block, 0, precision, false, data_size)?;
+                self.std140_scalar(name, ty, base, false)
             }
         }
     }
 
-    /// Loads one scalar, vector or matrix at std140 offset `base`; matrix columns are strided.
-    fn std140_scalar(&mut self, _name: &str, ty: &Ty, base: u32) -> Result<Val, String> {
+    /// Loads one scalar, vector or matrix at std140 offset `base`; matrix vectors are strided.
+    fn std140_scalar(
+        &mut self,
+        _name: &str,
+        ty: &Ty,
+        base: u32,
+        row_major: bool,
+    ) -> Result<Val, String> {
         let Ty::Mat { cols, rows } = ty else {
             let offset =
                 u16::try_from(base).map_err(|_| "uniform block is too large".to_string())?;
             return Ok(self.b.uniform_value(ty, offset));
         };
-        let mut parts = Vec::with_capacity(u32::from(*cols) as usize);
-        for column in 0..u32::from(*cols) {
-            let offset = base
-                .checked_add(column * STD140_STRIDE)
-                .ok_or("uniform block is too large")?;
-            let offset =
-                u16::try_from(offset).map_err(|_| "uniform block is too large".to_string())?;
-            parts.push(self.b.uniform_value(&Ty::vec(*rows), offset));
+        let columns = u32::from(*cols);
+        let row_count = u32::from(*rows);
+        let mut parts = Vec::with_capacity(columns as usize);
+        if row_major {
+            for column in 0..columns {
+                let mut lanes = Vec::with_capacity(row_count as usize);
+                for row in 0..row_count {
+                    let offset = base
+                        .checked_add(row * STD140_STRIDE)
+                        .and_then(|offset| offset.checked_add(column))
+                        .ok_or("uniform block is too large")?;
+                    let offset = u16::try_from(offset)
+                        .map_err(|_| "uniform block is too large".to_string())?;
+                    lanes.push(self.b.uniform_value(&Ty::FLOAT, offset));
+                }
+                parts.push(self.b.join(&Ty::vec(*rows), &lanes)?);
+            }
+        } else {
+            for column in 0..columns {
+                let offset = base
+                    .checked_add(column * STD140_STRIDE)
+                    .ok_or("uniform block is too large")?;
+                let offset =
+                    u16::try_from(offset).map_err(|_| "uniform block is too large".to_string())?;
+                parts.push(self.b.uniform_value(&Ty::vec(*rows), offset));
+            }
         }
         self.b.join(ty, &parts)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_uniform(
         &mut self,
         name: &str,
@@ -441,12 +589,16 @@ impl Compiler {
         block: Option<&str>,
         array_stride: u16,
         precision: Option<Precision>,
+        row_major: bool,
+        data_size: u32,
     ) -> Result<(), String> {
         let offset = u16::try_from(base).map_err(|_| "uniform block is too large".to_string())?;
         let (elem, array_len, is_array) = match ty {
             Ty::Array { elem, len } => (elem.as_ref(), *len, true),
             _ => (ty, 1, false),
         };
+        let is_matrix = matches!(elem, Ty::Mat { .. });
+        let in_block = block.is_some();
         self.uniforms.push(UniformDesc {
             name: name.to_string(),
             ty: gl_type_of(elem),
@@ -456,7 +608,10 @@ impl Compiler {
             sampler_slot: None,
             block_name: block.map(str::to_string),
             array_stride,
-            is_std140: block.is_some(),
+            matrix_stride: if in_block && is_matrix { 16 } else { 0 },
+            is_row_major: in_block && is_matrix && row_major,
+            block_data_size: if in_block { data_size } else { 0 },
+            is_std140: in_block,
             precision,
         });
         Ok(())
@@ -513,6 +668,9 @@ impl Compiler {
             sampler_slot: None,
             block_name: block.map(str::to_string),
             array_stride: 0,
+            matrix_stride: 0,
+            is_row_major: false,
+            block_data_size: 0,
             is_std140: false,
             precision,
         });
@@ -603,6 +761,9 @@ impl Compiler {
             sampler_slot: Some(slot),
             block_name: None,
             array_stride: 0,
+            matrix_stride: 0,
+            is_row_major: false,
+            block_data_size: 0,
             is_std140: false,
             precision: Some(precision),
         });
@@ -745,6 +906,13 @@ impl Compiler {
         let _ = self.resolve_precision(type_name, ty, quals.precision)?;
         let name = self.toks.expect_ident()?;
         validate_user_ident(&name, self.version)?;
+        let (array_len, is_array) = match self.array_suffix()? {
+            ArraySuffix::None => (1u32, false),
+            ArraySuffix::Sized(n) => (n, true),
+            ArraySuffix::Unsized => {
+                return Err(format!("fragment output array '{name}' needs a size"));
+            }
+        };
         if !matches!(ty, Ty::Vec(Kind::Float | Kind::Int, 1..=4)) {
             return Err(format!(
                 "the fragment output must be a float or integer scalar or vector, found {ty}"
@@ -753,9 +921,9 @@ impl Compiler {
         self.toks.expect(&Tok::Semi)?;
         // MapLibre declares `out vec4 fragColor;` in its prelude and `out highp vec4
         // fragColor;` again in the body: one variable, so reuse its binding and slot.
-        if let Some(&(_, slot)) = self.color_out.iter().find(|(other, _)| *other == name) {
+        if let Some(existing) = self.color_out.iter().find(|other| other.name == name) {
             if let Some(location) = quals.location {
-                if u32::from(slot) / 4 != location {
+                if existing.location != location {
                     return Err(format!(
                         "fragment output '{name}' redeclared at location {location}"
                     ));
@@ -763,37 +931,74 @@ impl Compiler {
             }
             return Ok(());
         }
+        let width = if is_array { array_len } else { 1 };
         let location = match quals.location {
             Some(location) => {
                 if self
                     .color_out
-                    .iter()
-                    .any(|(_, slot)| u32::from(*slot) / 4 == location)
+                    .first()
+                    .is_some_and(|out| !out.explicit_location)
+                    && self.color_out.len() == 1
                 {
-                    return Err(format!("two fragment outputs share location {location}"));
+                    let first = &self.color_out[0];
+                    return Err(format!(
+                        "fragment output '{}' needs an explicit layout(location = ...)",
+                        first.name
+                    ));
+                }
+                if location
+                    .checked_add(width)
+                    .is_none_or(|end| end > MAX_MRT_OUTPUTS as u32)
+                {
+                    return Err(format!(
+                        "fragment output '{name}' at location {location} needs {width} location(s), exceeding {MAX_MRT_OUTPUTS}"
+                    ));
                 }
                 location
             }
-            None => (0..MAX_MRT_OUTPUTS as u32)
-                .find(|&l| {
-                    !self
-                        .color_out
-                        .iter()
-                        .any(|(_, slot)| u32::from(*slot) / 4 == l)
-                })
-                .ok_or("too many fragment outputs")?,
+            None => {
+                // GLES 3.0 §4.3.8.2: a lone output defaults to location 0, but multiple
+                // fragment outputs each need an explicit location.
+                if !self.color_out.is_empty() {
+                    return Err(format!(
+                        "fragment output '{name}' needs an explicit layout(location = ...)"
+                    ));
+                }
+                if width > MAX_MRT_OUTPUTS as u32 {
+                    return Err(format!(
+                        "fragment output '{name}' needs more than {MAX_MRT_OUTPUTS} locations"
+                    ));
+                }
+                0
+            }
         };
-        if location as usize >= MAX_MRT_OUTPUTS {
-            return Err(format!(
-                "fragment output location {location} is out of range"
-            ));
+        let end = location + width;
+        for other in &self.color_out {
+            let other_end = other.location + other.width();
+            if location < other_end && other.location < end {
+                let shared = location.max(other.location);
+                return Err(format!("two fragment outputs share location {shared}"));
+            }
         }
-        let value = self.b.alloc(ty);
+        let full_ty = if is_array {
+            Ty::array(ty.clone(), array_len)
+        } else {
+            ty.clone()
+        };
+        self.check_lanes(&full_ty, || format!("fragment output '{name}'"))?;
+        let value = self.b.alloc(&full_ty);
         if Self::is_unsigned_name(type_name) {
             self.mark_unsigned(&value);
         }
         self.b.declare(name.clone(), value, true);
-        self.color_out.push((name, (location * 4) as u16));
+        self.color_out.push(ColorOutput {
+            name,
+            location,
+            ty: ty.clone(),
+            array_len,
+            is_array,
+            explicit_location: quals.location.is_some(),
+        });
         Ok(())
     }
 
@@ -911,7 +1116,14 @@ impl Compiler {
                             depth: 0,
                         },
                     );
-                    self.color_out.push(("gl_FragColor".into(), 0));
+                    self.color_out.push(ColorOutput {
+                        name: "gl_FragColor".into(),
+                        location: 0,
+                        ty: Ty::vec(4),
+                        array_len: 1,
+                        is_array: false,
+                        explicit_location: true,
+                    });
                 } else {
                     for index in frag_data {
                         let regs = self.b.alloc(&Ty::vec(4));
@@ -999,6 +1211,9 @@ impl Compiler {
                     sampler_slot: None,
                     block_name: None,
                     array_stride: 0,
+                    matrix_stride: 0,
+                    is_row_major: false,
+                    block_data_size: 0,
                     is_std140: false,
                     precision: Some(Precision::Highp),
                 });
@@ -1125,7 +1340,7 @@ impl Compiler {
                 }
                 // `ReturnVec4` writes output slot 0; any other layout stores each slot.
                 let single_zero = match self.color_out.as_slice() {
-                    [(name, 0)] => Some(name.as_str()),
+                    [out] if !out.is_array && out.location == 0 => Some(out.name.as_str()),
                     _ => None,
                 };
                 let broadcast = single_zero == Some("gl_FragColor")
@@ -1148,14 +1363,27 @@ impl Compiler {
                     self.b.return_vec4(&value)?;
                 } else {
                     for i in 0..self.color_out.len() {
-                        let (name, slot) = self.color_out[i].clone();
+                        let out = self.color_out[i].clone();
                         let value = self
                             .b
-                            .lookup_ref(&name)
-                            .ok_or_else(|| format!("missing output '{name}'"))?
+                            .lookup_ref(&out.name)
+                            .ok_or_else(|| format!("missing output '{}'", out.name))?
                             .value();
-                        let value = self.color_output_vec4(&value)?;
-                        self.b.store_output(slot, &value);
+                        if out.is_array {
+                            let elem_lanes = out.ty.lanes();
+                            for k in 0..out.array_len {
+                                let elem = value
+                                    .try_part(out.ty.clone(), k as usize * elem_lanes)
+                                    .ok_or_else(|| {
+                                        format!("output '{}' element {k} is out of range", out.name)
+                                    })?;
+                                let value = self.color_output_vec4(&elem)?;
+                                self.b.store_output(((out.location + k) * 4) as u16, &value);
+                            }
+                        } else {
+                            let value = self.color_output_vec4(&value)?;
+                            self.b.store_output((out.location * 4) as u16, &value);
+                        }
                     }
                 }
                 for (index, regs) in &self.frag_data {
@@ -1303,6 +1531,16 @@ impl Compiler {
                 }
                 7 => q.flat = true,
                 8 => q.invariant = true,
+                9 => {
+                    if let Tok::Ident(word) = self.toks.peek() {
+                        if word.as_bytes() == b"noperspective" {
+                            return Err(
+                                "noperspective needs #extension GL_NV_shader_noperspective_interpolation : enable"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
                 10 => {
                     self.advance();
                     self.layout_qualifier(&mut q)?;
@@ -1324,6 +1562,10 @@ impl Compiler {
         loop {
             if self.toks.eat_ident("std140") {
                 q.std140 = true;
+            } else if self.toks.eat_ident("row_major") {
+                q.row_major = Some(true);
+            } else if self.toks.eat_ident("column_major") {
+                q.row_major = Some(false);
             } else if self.toks.is_ident("packed") || self.toks.is_ident("shared") {
                 let word = self.toks.expect_ident()?;
                 return Err(format!(

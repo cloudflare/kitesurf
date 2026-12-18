@@ -111,6 +111,55 @@ impl GlContext {
         self.bump_ubo_generation();
     }
 
+    /// True when `id` may bind to `target` under the WebGL target restrictions.
+    fn buffer_target_kind_allowed(&mut self, id: u32, target: u32) -> bool {
+        if id == 0 {
+            return true;
+        }
+        let Some(buffer) = self.buffers.get(&id) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return false;
+        };
+        let is_element = target == constants::ELEMENT_ARRAY_BUFFER;
+        let is_copy = matches!(
+            target,
+            constants::COPY_READ_BUFFER | constants::COPY_WRITE_BUFFER
+        );
+        match buffer.bound_kind {
+            Some(BufferTargetKind::Element) if !is_element && !is_copy => {
+                self.set_error(constants::INVALID_OPERATION);
+                false
+            }
+            Some(BufferTargetKind::Other) if is_element => {
+                self.set_error(constants::INVALID_OPERATION);
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// Records the target class a successful binding assigns to `id`.
+    fn record_buffer_target_kind(&mut self, id: u32, target: u32) {
+        if id == 0 {
+            return;
+        }
+        let is_element = target == constants::ELEMENT_ARRAY_BUFFER;
+        let is_copy = matches!(
+            target,
+            constants::COPY_READ_BUFFER | constants::COPY_WRITE_BUFFER
+        );
+        let Some(buffer) = self.buffers.get_mut(&id) else {
+            return;
+        };
+        buffer.bound_kind = if is_element {
+            Some(BufferTargetKind::Element)
+        } else if is_copy {
+            buffer.bound_kind.or(Some(BufferTargetKind::Other))
+        } else {
+            Some(BufferTargetKind::Other)
+        };
+    }
+
     pub fn bind_buffer(&mut self, target: u32, id: u32) {
         if !Self::is_buffer_target(target) {
             self.set_error(constants::INVALID_ENUM);
@@ -120,6 +169,10 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
+        if !self.buffer_target_kind_allowed(id, target) {
+            return;
+        }
+        self.record_buffer_target_kind(id, target);
         match target {
             constants::ARRAY_BUFFER => self.bound_array_buffer = id,
             constants::ELEMENT_ARRAY_BUFFER => {
@@ -367,6 +420,10 @@ impl GlContext {
                     self.set_error(constants::INVALID_OPERATION);
                     return;
                 }
+                if !self.buffer_target_kind_allowed(id, target) {
+                    return;
+                }
+                self.record_buffer_target_kind(id, target);
                 // Resolve the live buffer length at draw time so a later `bufferData` growth is seen.
                 self.ubo_bindings[index as usize] = Some(UboBinding {
                     id,
@@ -388,6 +445,10 @@ impl GlContext {
                     self.set_error(constants::INVALID_OPERATION);
                     return;
                 }
+                if !self.buffer_target_kind_allowed(id, target) {
+                    return;
+                }
+                self.record_buffer_target_kind(id, target);
                 self.bound_transform_feedback_buffer = id;
                 let bound = self.bound_transform_feedback;
                 if let Some(tf) = self.transform_feedbacks.get_mut(&bound) {
@@ -433,6 +494,10 @@ impl GlContext {
                     self.set_error(constants::INVALID_VALUE);
                     return;
                 }
+                if !self.buffer_target_kind_allowed(id, target) {
+                    return;
+                }
+                self.record_buffer_target_kind(id, target);
                 self.ubo_bindings[index as usize] = Some(UboBinding {
                     id,
                     offset,
@@ -472,6 +537,10 @@ impl GlContext {
                     self.set_error(constants::INVALID_VALUE);
                     return;
                 }
+                if !self.buffer_target_kind_allowed(id, target) {
+                    return;
+                }
+                self.record_buffer_target_kind(id, target);
                 self.bound_transform_feedback_buffer = id;
                 let bound = self.bound_transform_feedback;
                 if let Some(tf) = self.transform_feedbacks.get_mut(&bound) {
@@ -659,13 +728,13 @@ impl GlContext {
         }
     }
 
-    pub fn vertex_attrib_4f(&mut self, loc: u32, x: f32, y: f32, z: f32, w: f32) {
+    fn set_generic_attrib(&mut self, loc: u32, value: [f32; 4], class: AttribClass) {
         if loc as usize >= MAX_VERTEX_ATTRIBS {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        let value = [x, y, z, w];
         self.generic_attribs[loc as usize] = value;
+        self.generic_classes[loc as usize] = class;
         // Generic values are context state; keep the legacy per-VAO field readable by
         // `getVertexAttrib` in sync and invalidate resolved-attribute caches.
         for vao in self.vaos.values_mut() {
@@ -674,13 +743,25 @@ impl GlContext {
         }
     }
 
+    pub fn vertex_attrib_4f(&mut self, loc: u32, x: f32, y: f32, z: f32, w: f32) {
+        self.set_generic_attrib(loc, [x, y, z, w], AttribClass::Float);
+    }
+
     /// `glVertexAttribI4i`: the integer generic value is stored as its exact `f32` value.
     pub fn vertex_attrib_i4i(&mut self, loc: u32, x: i32, y: i32, z: i32, w: i32) {
-        self.vertex_attrib_4f(loc, x as f32, y as f32, z as f32, w as f32);
+        self.set_generic_attrib(
+            loc,
+            [x as f32, y as f32, z as f32, w as f32],
+            AttribClass::SignedInt,
+        );
     }
 
     /// `glVertexAttribI4ui`: the unsigned generic value is stored as its exact `f32` value.
     pub fn vertex_attrib_i4ui(&mut self, loc: u32, x: u32, y: u32, z: u32, w: u32) {
-        self.vertex_attrib_4f(loc, x as f32, y as f32, z as f32, w as f32);
+        self.set_generic_attrib(
+            loc,
+            [x as f32, y as f32, z as f32, w as f32],
+            AttribClass::UnsignedInt,
+        );
     }
 }

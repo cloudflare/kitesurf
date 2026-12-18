@@ -221,12 +221,19 @@ impl GlContext {
         if self.raster_discard_enabled() {
             return;
         }
+        let draw_fbo = self.bound_draw_fbo;
+        if mask & constants::COLOR_BUFFER_BIT != 0
+            && draw_fbo != 0
+            && self.has_integer_draw_attachment(draw_fbo)
+        {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         let scissor = if self.is_enabled(constants::SCISSOR_TEST) {
             Some(self.scissor_rect())
         } else {
             None
         };
-        let draw_fbo = self.bound_draw_fbo;
         let skip = self.clear_skip_hydrate_mask(draw_fbo, mask);
         self.ensure_fbo_hydrated_for_clear(draw_fbo, skip);
         if draw_fbo == 0 {
@@ -309,6 +316,174 @@ impl GlContext {
         }
     }
 
+    /// True when any active color draw buffer resolves to an integer attachment.
+    fn has_integer_draw_attachment(&self, draw_fbo: u32) -> bool {
+        let Some(fbo) = self.framebuffers.get(&draw_fbo) else {
+            return false;
+        };
+        fbo.draw_buffers.iter().flatten().any(|&index| {
+            fbo.colors
+                .get(index)
+                .copied()
+                .flatten()
+                .is_some_and(|attachment| {
+                    matches!(
+                        format_validation::gl_internal_format_class(
+                            self.attachment_gl_internal_format(attachment)
+                        ),
+                        format_validation::InternalFormatClass::SignedInt
+                            | format_validation::InternalFormatClass::UnsignedInt
+                    )
+                })
+        })
+    }
+
+    /// Format class of one color draw buffer attachment; `None` when it has no image.
+    fn color_attachment_class(
+        &self,
+        draw_fbo: u32,
+        index: usize,
+    ) -> Option<format_validation::InternalFormatClass> {
+        if draw_fbo == 0 {
+            return (index == 0).then_some(format_validation::InternalFormatClass::FloatOrNorm);
+        }
+        let fbo = self.framebuffers.get(&draw_fbo)?;
+        let attachment = fbo.colors.get(index).copied().flatten()?;
+        Some(format_validation::gl_internal_format_class(
+            self.attachment_gl_internal_format(attachment),
+        ))
+    }
+
+    /// Clears one color draw buffer plane with a validated RGBA value.
+    fn clear_color_draw_buffer(
+        &mut self,
+        draw_fbo: u32,
+        index: usize,
+        rgba: [f32; 4],
+        scissor: Option<Rect>,
+    ) {
+        let mask = self.color_mask;
+        let plane_bit = if index < MAX_MRT_OUTPUTS {
+            1u8 << index
+        } else {
+            0
+        };
+        let skip = self.clear_skip_hydrate_mask(draw_fbo, constants::COLOR_BUFFER_BIT) & plane_bit;
+        self.ensure_fbo_hydrated_for_clear(draw_fbo, skip);
+        if draw_fbo == 0 {
+            self.default_target
+                .clear_color_attachment(index, rgba, mask, scissor);
+            self.dirty = true;
+        } else {
+            let dirty = if let Some(fbo) = self.framebuffers.get(&draw_fbo) {
+                if index < MAX_MRT_OUTPUTS
+                    && mask.iter().any(|&channel| channel)
+                    && fbo.target.colors.get(index).is_some_and(Option::is_some)
+                {
+                    1u8 << index
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            self.release_stale_fbo_shared_tex(draw_fbo, dirty, &[]);
+            if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
+                fbo.target
+                    .clear_color_attachment(index, rgba, mask, scissor);
+            }
+            self.mark_fbo_dirty_mask(draw_fbo, dirty);
+        }
+    }
+
+    /// Shared integer color clear for `clearBufferiv`/`clearBufferuiv`.
+    fn clear_integer_color_buffer(&mut self, drawbuffer: u32, rgba: [f32; 4], signed: bool) {
+        if self.lost() {
+            return;
+        }
+        if self.check_framebuffer_status(constants::DRAW_FRAMEBUFFER)
+            != constants::FRAMEBUFFER_COMPLETE
+        {
+            self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
+            return;
+        }
+        let slot = drawbuffer as usize;
+        if slot >= MAX_MRT_OUTPUTS {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let draw_fbo = self.bound_draw_fbo;
+        let Some(index) = self.draw_buffer_plane(draw_fbo, slot) else {
+            return;
+        };
+        let expected_matches = match self.color_attachment_class(draw_fbo, index) {
+            Some(format_validation::InternalFormatClass::SignedInt) => signed,
+            Some(format_validation::InternalFormatClass::UnsignedInt) => !signed,
+            Some(format_validation::InternalFormatClass::FloatOrNorm) => {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+            None => return,
+        };
+        if !expected_matches {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if self.raster_discard_enabled() {
+            return;
+        }
+        let scissor = if self.is_enabled(constants::SCISSOR_TEST) {
+            Some(self.scissor_rect())
+        } else {
+            None
+        };
+        self.clear_color_draw_buffer(draw_fbo, index, rgba, scissor);
+    }
+
+    /// `glClearBufferiv`: clears an integer color draw buffer with signed values.
+    pub fn clear_buffer_iv(&mut self, buffer: u32, drawbuffer: u32, values: &[i32]) {
+        if buffer != constants::COLOR {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        let Some(rgba) = values.get(..4) else {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        };
+        self.clear_integer_color_buffer(
+            drawbuffer,
+            [
+                rgba[0] as f32,
+                rgba[1] as f32,
+                rgba[2] as f32,
+                rgba[3] as f32,
+            ],
+            true,
+        );
+    }
+
+    /// `glClearBufferuiv`: clears an integer color draw buffer with unsigned values.
+    pub fn clear_buffer_uiv(&mut self, buffer: u32, drawbuffer: u32, values: &[u32]) {
+        if buffer != constants::COLOR {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        let Some(rgba) = values.get(..4) else {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        };
+        self.clear_integer_color_buffer(
+            drawbuffer,
+            [
+                rgba[0] as f32,
+                rgba[1] as f32,
+                rgba[2] as f32,
+                rgba[3] as f32,
+            ],
+            false,
+        );
+    }
+
     /// `glClearBufferfv`: clears one color or depth draw buffer with explicit values.
     pub fn clear_bufferfv(&mut self, buffer: u32, drawbuffer: u32, values: &[f32]) {
         if self.lost() {
@@ -348,42 +523,20 @@ impl GlContext {
                 let Some(index) = self.draw_buffer_plane(draw_fbo, slot) else {
                     return;
                 };
+                if matches!(
+                    self.color_attachment_class(draw_fbo, index),
+                    Some(
+                        format_validation::InternalFormatClass::SignedInt
+                            | format_validation::InternalFormatClass::UnsignedInt
+                    )
+                ) {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                }
                 if self.raster_discard_enabled() {
                     return;
                 }
-                let mask = self.color_mask;
-                let plane_bit = if index < MAX_MRT_OUTPUTS {
-                    1u8 << index
-                } else {
-                    0
-                };
-                let skip =
-                    self.clear_skip_hydrate_mask(draw_fbo, constants::COLOR_BUFFER_BIT) & plane_bit;
-                self.ensure_fbo_hydrated_for_clear(draw_fbo, skip);
-                if draw_fbo == 0 {
-                    self.default_target
-                        .clear_color_attachment(index, rgba, mask, scissor);
-                    self.dirty = true;
-                } else {
-                    let dirty = if let Some(fbo) = self.framebuffers.get(&draw_fbo) {
-                        if index < MAX_MRT_OUTPUTS
-                            && mask.iter().any(|&channel| channel)
-                            && fbo.target.colors.get(index).is_some_and(Option::is_some)
-                        {
-                            1u8 << index
-                        } else {
-                            0
-                        }
-                    } else {
-                        0
-                    };
-                    self.release_stale_fbo_shared_tex(draw_fbo, dirty, &[]);
-                    if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
-                        fbo.target
-                            .clear_color_attachment(index, rgba, mask, scissor);
-                    }
-                    self.mark_fbo_dirty_mask(draw_fbo, dirty);
-                }
+                self.clear_color_draw_buffer(draw_fbo, index, rgba, scissor);
             }
             constants::DEPTH => {
                 let Some(&depth) = values.first() else {
@@ -762,6 +915,32 @@ impl GlContext {
         }
     }
 
+    /// True when an active draw buffer writes an integer color attachment, where blending is
+    /// skipped per GLES 3.0 §4.1.7.
+    fn draw_fbo_blendable(&self, draw_fbo: u32) -> bool {
+        if draw_fbo == 0 {
+            return true;
+        }
+        let Some(fbo) = self.framebuffers.get(&draw_fbo) else {
+            return true;
+        };
+        !fbo.draw_buffers.iter().flatten().any(|&index| {
+            fbo.colors
+                .get(index)
+                .copied()
+                .flatten()
+                .is_some_and(|attachment| {
+                    matches!(
+                        format_validation::gl_internal_format_class(
+                            self.attachment_gl_internal_format(attachment)
+                        ),
+                        format_validation::InternalFormatClass::SignedInt
+                            | format_validation::InternalFormatClass::UnsignedInt
+                    )
+                })
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn draw_state_snapshot(&self) -> DrawState {
         let draw_buffers = if self.bound_draw_fbo == 0 {
@@ -816,7 +995,8 @@ impl GlContext {
                 ..self.stencil_state
             },
             blend: BlendState {
-                enabled: self.cap_is_set(constants::BLEND),
+                enabled: self.cap_is_set(constants::BLEND)
+                    && self.draw_fbo_blendable(self.bound_draw_fbo),
                 ..self.blend_state
             },
             color_mask: self.color_mask,
@@ -842,7 +1022,11 @@ impl GlContext {
                 .framebuffers
                 .get(&self.bound_draw_fbo)
                 .map(|fbo| fbo.draw_buffers);
-            if current == Some(self.draw_state.draw_buffers) {
+            let blend_enabled =
+                self.cap_is_set(constants::BLEND) && self.draw_fbo_blendable(self.bound_draw_fbo);
+            if current == Some(self.draw_state.draw_buffers)
+                && self.draw_state.blend.enabled == blend_enabled
+            {
                 return;
             }
         }
@@ -891,7 +1075,7 @@ impl GlContext {
             ..self.stencil_state
         };
         let blend = BlendState {
-            enabled: caps & CAP_BLEND != 0,
+            enabled: caps & CAP_BLEND != 0 && self.draw_fbo_blendable(self.bound_draw_fbo),
             ..self.blend_state
         };
         let color_mask = self.color_mask;

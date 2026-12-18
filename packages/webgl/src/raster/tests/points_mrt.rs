@@ -726,7 +726,8 @@ pub(super) fn effective_color_outputs_clamps_to_attached_planes() {
 pub(super) fn mrt_draw_writes_every_attached_plane() {
     const VS2: &str = "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
              void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }";
-    let fs = "#version 300 es\nprecision highp float;\nout vec4 a;\nout vec4 b;\n\
+    let fs = "#version 300 es\nprecision highp float;\n\
+             layout(location = 0) out vec4 a;\nlayout(location = 1) out vec4 b;\n\
              void main() { a = vec4(1.0, 0.0, 0.0, 1.0); b = vec4(0.0, 1.0, 0.5, 1.0); }";
     let prog = program2(VS2, fs);
     let verts = [
@@ -756,8 +757,10 @@ pub(super) fn mrt_draw_writes_every_attached_plane() {
     assert_eq!(pixel(&single, 6, 6), [255, 0, 0, 255]);
 
     // A four-output shader is clamped the same way, so output 0 still lands.
-    let fs4 = "#version 300 es\nprecision highp float;\nout vec4 a;\nout vec4 b;\n\
-             out vec4 c;\nout vec4 d;\nvoid main() { a = vec4(1.0, 0.0, 0.0, 1.0);\n\
+    let fs4 = "#version 300 es\nprecision highp float;\n\
+             layout(location = 0) out vec4 a;\nlayout(location = 1) out vec4 b;\n\
+             layout(location = 2) out vec4 c;\nlayout(location = 3) out vec4 d;\n\
+             void main() { a = vec4(1.0, 0.0, 0.0, 1.0);\n\
              b = vec4(0.0); c = vec4(0.0); d = vec4(0.0); }";
     let prog4 = program2(VS2, fs4);
     let mut four = target(8, 8);
@@ -775,7 +778,9 @@ pub(super) fn mrt_float_opaque_zless_and_batched_flush_match_depth() {
              void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }";
     let make_fs = |a: [f32; 4], b: [f32; 4], c: [f32; 4]| {
         format!(
-            "#version 300 es\nprecision highp float;\nout vec4 a;\nout vec4 b;\nout vec4 c;\n\
+            "#version 300 es\nprecision highp float;\n\
+                 layout(location = 0) out vec4 a;\nlayout(location = 1) out vec4 b;\n\
+                 layout(location = 2) out vec4 c;\n\
                  void main() {{ a = vec4({:?}, {:?}, {:?}, {:?}); \
                  b = vec4({:?}, {:?}, {:?}, {:?}); c = vec4({:?}, {:?}, {:?}, {:?}); }}",
             a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3]
@@ -865,7 +870,9 @@ pub(super) fn mrt_float_opaque_zless_and_batched_flush_match_depth() {
 pub(super) fn mrt_mixed_rgba8_and_float_opaque_flush_matches_write_pixel_att() {
     const VS2: &str = "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
              void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }";
-    let fs = "#version 300 es\nprecision highp float;\nout vec4 a;\nout vec4 b;\nout vec4 c;\n\
+    let fs = "#version 300 es\nprecision highp float;\n\
+             layout(location = 0) out vec4 a;\nlayout(location = 1) out vec4 b;\n\
+             layout(location = 2) out vec4 c;\n\
              void main() { a = vec4(0.8, 0.4, 0.2, 0.6); b = vec4(0.25, 0.5, 0.75, 1.0); \
              c = vec4(1.0, 0.0, 0.5, 1.0); }";
     let prog = program2(VS2, fs);
@@ -938,7 +945,8 @@ pub(super) fn mrt_mixed_rgba8_and_float_opaque_flush_matches_write_pixel_att() {
 pub(super) fn mrt_opaque_flush_matches_generic_and_bypasses_negative_controls() {
     const VS2: &str = "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
              void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }";
-    let fs = "#version 300 es\nprecision highp float;\nout vec4 a;\nout vec4 b;\n\
+    let fs = "#version 300 es\nprecision highp float;\n\
+             layout(location = 0) out vec4 a;\nlayout(location = 1) out vec4 b;\n\
              void main() { a = vec4(0.8, 0.4, 0.2, 1.0); b = vec4(0.25, 0.5, 0.75, 1.0); }";
     let prog = program2(VS2, fs);
     let (w, h) = (9u32, 7u32);

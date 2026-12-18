@@ -606,8 +606,8 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
     const FS2: &str = r#"#version 300 es
 precision highp float;
 in vec4 v_color;
-out vec4 a;
-out vec4 b;
+layout(location = 0) out vec4 a;
+layout(location = 1) out vec4 b;
 void main() { a = v_color; b = vec4(1.0 - v_color.r, 0.5, v_color.b, 1.0); }
 "#;
     let (w, h) = (16u32, 16u32);

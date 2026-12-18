@@ -254,10 +254,29 @@ pub struct UniformDesc {
     pub block_name: Option<String>,
     /// std140 element stride in `f32` slots for a block array; `0` means packed `scalar_count()`.
     pub array_stride: u16,
+    /// std140 matrix vector stride in bytes (`16` for std140 matrices, `0` otherwise).
+    pub matrix_stride: u32,
+    /// True when a std140 matrix member is stored row-major.
+    pub is_row_major: bool,
+    /// Padded std140 byte size of the owning uniform block (`0` outside blocks).
+    pub block_data_size: u32,
     /// True for a member of a `std140` uniform block, whose matrix columns are also strided.
     pub is_std140: bool,
     /// Resolved precision; `None` for boolean or struct uniforms.
     pub precision: Option<Precision>,
+}
+
+/// Reflected fragment color output declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FragOutputDesc {
+    pub name: String,
+    /// Base color location; element `k` of an array writes to `location + k`.
+    pub location: u32,
+    pub ty: GlType,
+    /// Array length (`1` for non-arrays).
+    pub array_len: u32,
+    /// True when the declaration wrote `[N]`, even for `N == 1`.
+    pub is_array: bool,
 }
 
 /// Reflected varying (vertex output / fragment input).
@@ -295,6 +314,8 @@ pub struct ShaderReflection {
     pub attributes: Vec<AttribDesc>,
     pub uniforms: Vec<UniformDesc>,
     pub varyings: Vec<VaryingDesc>,
+    /// Fragment color outputs with their base locations and array lengths.
+    pub color_outputs: Vec<FragOutputDesc>,
     /// Total number of `f32` uniform slots referenced by this stage.
     pub uniform_f32_count: u16,
     /// Total sampler slots referenced (`0..=MAX_SAMPLERS`).

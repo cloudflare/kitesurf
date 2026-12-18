@@ -2584,8 +2584,7 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 1.0); }
         );
     }
 
-    const VS_AFFINE_V: &str = r#"
-#version 300 es
+    const VS_AFFINE_V: &str = r#"#version 300 es
 precision highp float;
 in vec2 a_pos;
 in float a_v;
@@ -2593,8 +2592,7 @@ out float v;
 void main() { v = a_v; gl_Position = vec4(a_pos, 0.0, 1.0); }
 "#;
 
-    const FS_AFFINE_V: &str = r#"
-#version 300 es
+    const FS_AFFINE_V: &str = r#"#version 300 es
 precision highp float;
 in float v;
 out vec4 fragColor;
@@ -3163,8 +3161,7 @@ void main() {
         assert_pixels_identical(&fast, &generic);
     }
 
-    const VS_PERSPECTIVE_V: &str = r#"
-#version 300 es
+    const VS_PERSPECTIVE_V: &str = r#"#version 300 es
 precision highp float;
 in vec4 a_clip;
 in vec3 a_v;
@@ -3172,8 +3169,7 @@ out vec3 v;
 void main() { v = a_v; gl_Position = a_clip; }
 "#;
 
-    const FS_PERSPECTIVE_V: &str = r#"
-#version 300 es
+    const FS_PERSPECTIVE_V: &str = r#"#version 300 es
 precision highp float;
 in vec3 v;
 out vec4 fragColor;
@@ -3182,8 +3178,7 @@ void main() {
 }
 "#;
 
-    const VS_FLAT_ID: &str = r#"
-#version 300 es
+    const VS_FLAT_ID: &str = r#"#version 300 es
 precision highp float;
 precision highp int;
 in vec4 a_clip;
@@ -3192,8 +3187,7 @@ flat out int vId;
 void main() { vId = int(a_id + 0.5); gl_Position = a_clip; }
 "#;
 
-    const FS_FLAT_ID: &str = r#"
-#version 300 es
+    const FS_FLAT_ID: &str = r#"#version 300 es
 precision highp float;
 precision highp int;
 flat in int vId;
@@ -3578,8 +3572,7 @@ void main() {
     /// strip cannot run and the VRS toggle stays bit-identical to the per-pixel draw.
     #[test]
     pub(super) fn frag_coord_z_never_enters_covered_vrs_strip() {
-        const FS_FRAG_Z: &str = r#"
-#version 300 es
+        const FS_FRAG_Z: &str = r#"#version 300 es
 precision highp float;
 in vec3 v;
 out vec4 fragColor;

@@ -968,7 +968,10 @@ impl Compiler {
                 return Err("main cannot return a value".into());
             }
             self.store_stage_outputs()?;
-            let single_zero = matches!(self.color_out.as_slice(), [(_, 0)]);
+            let single_zero = matches!(
+                self.color_out.as_slice(),
+                [out] if !out.is_array && out.location == 0
+            );
             let retires =
                 self.stage == ShaderStage::Fragment && single_zero && self.frag_data.is_empty();
             if !retires {

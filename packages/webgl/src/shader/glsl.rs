@@ -17,9 +17,9 @@ mod tests;
 use crate::shader::builtins::SamplerKind;
 use crate::shader::codegen::{Arith, Binding, Builder, Cmp, Kind, Origin, Place, Ty, Val};
 use crate::shader::ir::{
-    builtin_id, frag_out, vert_out, AttribDesc, BitOp, GlApi, GlType, Op, Precision, RawShader,
-    ShaderReflection, ShaderStage, UniformDesc, VaryingDesc, MAX_ATTRIB_SLOTS, MAX_MRT_OUTPUTS,
-    MAX_SAMPLERS, MAX_VARYING_SLOTS,
+    builtin_id, frag_out, vert_out, AttribDesc, BitOp, FragOutputDesc, GlApi, GlType, Op,
+    Precision, RawShader, ShaderReflection, ShaderStage, UniformDesc, VaryingDesc,
+    MAX_ATTRIB_SLOTS, MAX_MRT_OUTPUTS, MAX_SAMPLERS, MAX_VARYING_SLOTS,
 };
 use std::borrow::Cow;
 
@@ -360,6 +360,8 @@ pub(crate) struct Qualifiers {
     pub invariant: bool,
     pub location: Option<u32>,
     pub std140: bool,
+    /// `Some(true)` for `row_major`, `Some(false)` for `column_major`.
+    pub row_major: Option<bool>,
     pub precision: Option<Precision>,
 }
 
@@ -393,6 +395,32 @@ pub(crate) enum ArraySuffix {
     None,
     Sized(u32),
     Unsized,
+}
+
+/// One fragment color output declaration, scalar or array.
+#[derive(Clone)]
+pub(crate) struct ColorOutput {
+    pub name: String,
+    /// Base color attachment location.
+    pub location: u32,
+    /// Element type (scalar or vector); also the type of a non-array output.
+    pub ty: Ty,
+    /// Array length; `1` for a non-array.
+    pub array_len: u32,
+    pub is_array: bool,
+    /// True when the declaration had an explicit `layout(location = ...)`.
+    pub explicit_location: bool,
+}
+
+impl ColorOutput {
+    /// Number of consecutive color locations the declaration occupies.
+    pub(crate) fn width(&self) -> u32 {
+        if self.is_array {
+            self.array_len
+        } else {
+            1
+        }
+    }
 }
 
 /// Builtin identifiers mentioned anywhere in the token stream.
@@ -448,8 +476,8 @@ pub(crate) struct Compiler {
     /// Sampler uniforms: name -> (first texture unit, kind, reflection type, array length).
     pub samplers: Vec<(String, SamplerBinding)>,
     pub uses_discard: bool,
-    /// Fragment color outputs: variable name and first `StoreOutput` slot.
-    pub color_out: Vec<(String, u16)>,
+    /// Fragment color outputs with their locations, types and array lengths.
+    pub color_out: Vec<ColorOutput>,
     /// `gl_FragData[i]` registers for the indices the source writes.
     pub frag_data: Vec<(usize, Val)>,
     /// Vertex varyings to store when `main` finishes: index into `varyings`, scalar slot, type.
@@ -715,10 +743,23 @@ impl Compiler {
 
     fn reflection(&mut self) -> ShaderReflection {
         let varyings = self.active_varyings();
+        let color_outputs = self
+            .color_out
+            .iter()
+            .filter(|out| !out.name.starts_with("gl_"))
+            .map(|out| FragOutputDesc {
+                name: out.name.clone(),
+                location: out.location,
+                ty: gl_type_of(&out.ty),
+                array_len: out.array_len,
+                is_array: out.is_array,
+            })
+            .collect();
         ShaderReflection {
             attributes: std::mem::take(&mut self.attribs),
             uniforms: std::mem::take(&mut self.uniforms),
             varyings,
+            color_outputs,
             uniform_f32_count: self.uniform_f32,
             sampler_count: self.sampler_count,
             uses_discard: self.uses_discard,
@@ -792,7 +833,7 @@ impl Compiler {
         let from_outs = self
             .color_out
             .iter()
-            .map(|(_, slot)| (*slot / 4) as u8 + 1)
+            .map(|out| (out.location + out.width()) as u8)
             .max()
             .unwrap_or(0);
         let from_data = self

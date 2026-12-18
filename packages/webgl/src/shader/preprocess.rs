@@ -42,7 +42,19 @@ pub fn declared_version(src: &str) -> Result<Option<u32>, String> {
     let mut words = rest.split_whitespace();
     match (words.next(), words.next()) {
         (Some("100"), None) => Ok(Some(100)),
-        (Some("300"), Some("es")) => Ok(Some(300)),
+        (Some("300"), Some("es")) => {
+            // GLSL ES 3.00 §3.3: `#version 300 es` must appear on the very first line, with
+            // only optional horizontal whitespace before `#` and no comment or newline first.
+            let first_line = src.split('\n').next().unwrap_or("");
+            let trimmed = first_line.trim_start_matches([' ', '\t']);
+            if !trimmed.starts_with("#version") {
+                return Err(
+                    "line 1: #version 300 es must be on the first line with nothing before it"
+                        .into(),
+                );
+            }
+            Ok(Some(300))
+        }
         _ => Err(format!(
             "line 1: unsupported #version{rest}; use '#version 300 es' or '#version 100'"
         )),
@@ -777,7 +789,25 @@ fn strip_comments(src: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
-            while i < b.len() && b[i] != b'\n' {
+            i += 2;
+            while i < b.len() {
+                if b[i] == b'\n' {
+                    break;
+                }
+                // A backslash immediately before a newline continues the line comment, so the
+                // next line stays part of the comment; keep the newline for line numbers.
+                if b[i] == b'\\' {
+                    if b.get(i + 1) == Some(&b'\n') {
+                        out.push(b'\n');
+                        i += 2;
+                        continue;
+                    }
+                    if b.get(i + 1) == Some(&b'\r') && b.get(i + 2) == Some(&b'\n') {
+                        out.push(b'\n');
+                        i += 3;
+                        continue;
+                    }
+                }
                 i += 1;
             }
         } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {

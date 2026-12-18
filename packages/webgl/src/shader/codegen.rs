@@ -1310,7 +1310,47 @@ impl Builder {
         if matches!(v.ty, Ty::Struct { .. } | Ty::Array { .. }) {
             return Err(err_negate_aggregate(&v.ty));
         }
-        Ok(self.unary(v, |dst, src| Op::Neg { dst, src }))
+        let out = self.unary(v, |dst, src| Op::Neg { dst, src });
+        if let Some(vals) = v
+            .lanes()
+            .iter()
+            .map(|&r| self.const_vals.get(&r).copied())
+            .collect::<Option<Vec<f32>>>()
+        {
+            for (&dst, val) in out.lanes().iter().zip(vals) {
+                self.const_vals.insert(dst, -val);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Records constant results of elementary integer/float arithmetic so later compile-time
+    /// checks (array sizes, texture offsets) see folded expressions.
+    fn record_arith_consts(&mut self, op: Arith, a: &Val, b: &Val, out: &Val) {
+        let values = |v: &Val| {
+            v.lanes()
+                .iter()
+                .map(|&r| self.const_vals.get(&r).copied())
+                .collect::<Option<Vec<f32>>>()
+        };
+        let (Some(av), Some(bv)) = (values(a), values(b)) else {
+            return;
+        };
+        let len = out.lanes().len();
+        let mut vals = Vec::with_capacity(len);
+        for i in 0..len {
+            let (x, y) = (av[i % av.len()], bv[i % bv.len()]);
+            let v = match op {
+                Arith::Add => x + y,
+                Arith::Sub => x - y,
+                Arith::Mul => x * y,
+                _ => return,
+            };
+            vals.push(v);
+        }
+        for (&dst, val) in out.lanes().iter().zip(vals) {
+            self.const_vals.insert(dst, val);
+        }
     }
 
     pub fn arith(&mut self, op: Arith, a: &Val, b: &Val) -> Result<Val, String> {
@@ -1338,6 +1378,7 @@ impl Builder {
         if op == Arith::Div && v.ty.kind() == Kind::Int {
             return Ok(self.unary(&v, |dst, src| Op::Trunc { dst, src }));
         }
+        self.record_arith_consts(op, a, b, &v);
         Ok(v)
     }
 

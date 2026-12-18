@@ -99,7 +99,7 @@ pub(super) const MAX_DRAW_CHUNK_VERTS: usize = 131_072;
 pub(super) const MAX_TOTAL_DRAW_VERTS: usize = 4_000_000;
 
 /// Maximum uniform buffer binding points (`MAX_UNIFORM_BUFFER_BINDINGS`).
-pub const MAX_UBO_BINDINGS: usize = 16;
+pub const MAX_UBO_BINDINGS: usize = 24;
 
 /// `MAX_SAMPLES`, the largest sample count `renderbufferStorageMultisample` accepts.
 pub(super) const MAX_SAMPLES: u32 = 4;
@@ -178,6 +178,8 @@ pub struct EnabledExtensions {
     pub khr_parallel_shader_compile: bool,
     pub ext_depth_clamp: bool,
     pub webgl_multi_draw: bool,
+    pub ext_render_snorm: bool,
+    pub webgl_render_shared_exponent: bool,
 }
 
 #[cfg(test)]
@@ -206,6 +208,8 @@ impl EnabledExtensions {
             khr_parallel_shader_compile: true,
             ext_depth_clamp: true,
             webgl_multi_draw: true,
+            ext_render_snorm: true,
+            webgl_render_shared_exponent: true,
         }
     }
 }
@@ -299,11 +303,29 @@ pub enum ParameterValue {
     Unsupported,
 }
 
+/// Target class a buffer has been bound to; `ELEMENT_ARRAY_BUFFER` is exclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BufferTargetKind {
+    Element,
+    Other,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct BufferObject {
     pub(super) data: Vec<u8>,
     /// Monotonic write generation, so a cache can tell an unchanged VBO from a rewritten one.
     pub(super) version: u64,
+    /// Target class this buffer was first bound to, enforcing the WebGL target restrictions.
+    pub(super) bound_kind: Option<BufferTargetKind>,
+}
+
+/// Shader-input base type class a vertex attribute supplies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum AttribClass {
+    #[default]
+    Float,
+    SignedInt,
+    UnsignedInt,
 }
 
 /// Identity of a decoded element-buffer range, so a repeated `drawElements` skips decoding.
@@ -349,6 +371,20 @@ pub(super) struct VertexAttrib {
 }
 
 impl VertexAttrib {
+    /// Base type class an enabled pointer supplies to the vertex shader.
+    pub(super) fn pointer_class(&self) -> AttribClass {
+        if !self.integer {
+            return AttribClass::Float;
+        }
+        match self.ty {
+            constants::BYTE | constants::SHORT | constants::INT => AttribClass::SignedInt,
+            constants::UNSIGNED_BYTE | constants::UNSIGNED_SHORT | constants::UNSIGNED_INT => {
+                AttribClass::UnsignedInt
+            }
+            _ => AttribClass::Float,
+        }
+    }
+
     pub(super) const DEFAULT: Self = Self {
         enabled: false,
         size: 4,
@@ -672,6 +708,8 @@ pub(super) struct ProgramObject {
     /// Texture target of each `fs_sampler_slots` entry, so a draw reads the matching binding.
     pub(super) fs_sampler_targets: Box<[TextureTarget]>,
     pub(super) block_bindings: Box<[u32]>,
+    /// Padded std140 byte size per active uniform block, indexed like `block_bindings`.
+    pub(super) block_data_sizes: Box<[u32]>,
     /// UBO generation this program's stage uniforms were last copied from.
     pub(super) ubo_sync_generation: u64,
     /// Bumped whenever a stage uniform value changes or the program re-links, so a draw can
@@ -743,6 +781,7 @@ impl ProgramObject {
             vs_sampler_targets: Box::new([]),
             fs_sampler_targets: Box::new([]),
             block_bindings: Box::new([]),
+            block_data_sizes: Box::new([]),
             ubo_sync_generation: 0,
             uniform_gen: 0,
             vs_uniform_gen: 0,
@@ -1071,6 +1110,16 @@ pub(super) fn build_and_commit_program(
     let (fs_sampler_slots, fs_sampler_targets) =
         collect_stage_slots(&locations, &fs_targets, |entry| entry.fs_sampler_slot);
     let block_count = slab.block_count();
+    let mut block_data_sizes = vec![0u32; block_count];
+    for uniform in &compiled.uniforms {
+        let Some(block) = &uniform.block_name else {
+            continue;
+        };
+        let index = slab.block_index(block) as usize;
+        if let Some(slot) = block_data_sizes.get_mut(index) {
+            *slot = uniform.block_data_size;
+        }
+    }
     let (old_total, previous_gen, deleted) = previous_program_state(programs, prog);
     let (pending_tf_varyings, pending_tf_mode) = programs
         .get(&prog)
@@ -1098,7 +1147,8 @@ pub(super) fn build_and_commit_program(
         fs_sampler_slots: fs_sampler_slots.into_boxed_slice(),
         vs_sampler_targets: vs_sampler_targets.into_boxed_slice(),
         fs_sampler_targets: fs_sampler_targets.into_boxed_slice(),
-        block_bindings: vec![u32::MAX; block_count].into_boxed_slice(),
+        block_bindings: vec![0; block_count].into_boxed_slice(),
+        block_data_sizes: block_data_sizes.into_boxed_slice(),
         ubo_sync_generation: 0,
         uniform_gen,
         vs_uniform_gen: uniform_gen,
@@ -1398,6 +1448,9 @@ pub(super) fn is_wide_color_internal_format(internal_fmt: u32) -> bool {
             | constants::RGB32F
             | constants::R11F_G11F_B10F
             | constants::RGB9_E5
+            | constants::R8_SNORM
+            | constants::RG8_SNORM
+            | constants::RGBA8_SNORM
             | constants::RGB10_A2
             | constants::RGB10_A2UI
             | constants::R8I
@@ -1436,10 +1489,14 @@ pub(super) fn renderbuffer_format(internal_fmt: u32) -> Option<(bool, bool, bool
             | constants::DEPTH_COMPONENT32F
             | constants::DEPTH24_STENCIL8
             | constants::DEPTH32F_STENCIL8
+            | constants::DEPTH_STENCIL
     );
     let is_stencil = matches!(
         internal_fmt,
-        constants::STENCIL_INDEX8 | constants::DEPTH24_STENCIL8 | constants::DEPTH32F_STENCIL8
+        constants::STENCIL_INDEX8
+            | constants::DEPTH24_STENCIL8
+            | constants::DEPTH32F_STENCIL8
+            | constants::DEPTH_STENCIL
     );
     let is_wide = is_wide_color_internal_format(internal_fmt);
     let is_color = matches!(
@@ -1668,7 +1725,7 @@ pub(super) fn program_bytes(program: &ProgramObject) -> usize {
         .map_or(0, |_| size_of::<NativeFragKernel>());
     let locations = program.locations.len() * size_of::<UniformLocationEntry>();
     let vs_uniform_mask = program.vs_uniform_mask.len() * size_of::<u64>();
-    let blocks = program.block_bindings.len() * size_of::<u32>();
+    let blocks = (program.block_bindings.len() + program.block_data_sizes.len()) * size_of::<u32>();
     let attached = program.attached.len() * size_of::<u32>();
     let bound = program
         .bound_attribs

@@ -66,6 +66,10 @@ pub struct GlContext {
     pub(super) bound_vao: u32,
     /// Generic vertex attribute values; context state shared across all vertex arrays.
     pub(super) generic_attribs: [[f32; 4]; MAX_VERTEX_ATTRIBS],
+    /// Base type class each generic attribute was last set with (`vertexAttrib*`).
+    pub(super) generic_classes: [AttribClass; MAX_VERTEX_ATTRIBS],
+    /// `UNPACK_COLORSPACE_CONVERSION_WEBGL` selection.
+    pub(super) unpack_colorspace: u32,
     pub(super) bound_read_fbo: u32,
     pub(super) bound_draw_fbo: u32,
     /// `READ_BUFFER` of the default framebuffer, which has no `FramebufferObject`.
@@ -311,6 +315,8 @@ impl GlContext {
             ubo_generation: 1,
             bound_vao: 0,
             generic_attribs: [[0.0, 0.0, 0.0, 1.0]; MAX_VERTEX_ATTRIBS],
+            generic_classes: [AttribClass::Float; MAX_VERTEX_ATTRIBS],
+            unpack_colorspace: constants::BROWSER_DEFAULT_WEBGL,
             bound_read_fbo: 0,
             bound_draw_fbo: 0,
             default_read_buffer: ReadBuffer::Default,
@@ -771,7 +777,9 @@ impl GlContext {
                 }
                 ParameterValue::Int(MAX_MRT_OUTPUTS as i32)
             }
-            constants::MAX_UNIFORM_BUFFER_BINDINGS => ParameterValue::Int(MAX_UBO_BINDINGS as i32),
+            constants::MAX_UNIFORM_BUFFER_BINDINGS | constants::MAX_COMBINED_UNIFORM_BLOCKS => {
+                ParameterValue::Int(MAX_UBO_BINDINGS as i32)
+            }
             constants::MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS
             | constants::MAX_TRANSFORM_FEEDBACK_BUFFERS => {
                 ParameterValue::Int(MAX_TF_SEPARATE_ATTRIBS as i32)
@@ -801,6 +809,50 @@ impl GlContext {
             constants::UNIFORM_BUFFER_BINDING => {
                 ParameterValue::Int(self.bound_uniform_buffer as i32)
             }
+            constants::UNIFORM_BUFFER_START => ParameterValue::Int(0),
+            constants::UNIFORM_BUFFER_SIZE => ParameterValue::Int(
+                self.buffers
+                    .get(&self.bound_uniform_buffer)
+                    .map_or(0, |b| b.data.len().min(i32::MAX as usize) as i32),
+            ),
+            constants::COPY_READ_BUFFER_BINDING => {
+                ParameterValue::Int(self.bound_copy_read_buffer as i32)
+            }
+            constants::COPY_WRITE_BUFFER_BINDING => {
+                ParameterValue::Int(self.bound_copy_write_buffer as i32)
+            }
+            constants::PIXEL_PACK_BUFFER_BINDING => {
+                ParameterValue::Int(self.bound_pixel_pack_buffer as i32)
+            }
+            constants::PIXEL_UNPACK_BUFFER_BINDING => {
+                ParameterValue::Int(self.bound_pixel_unpack_buffer as i32)
+            }
+            constants::SAMPLER_BINDING => {
+                ParameterValue::Int(self.bound_samplers[self.active_unit_index()] as i32)
+            }
+            constants::READ_BUFFER => ParameterValue::Int(self.read_buffer_gl() as i32),
+            constants::DRAW_BUFFER0..=constants::DRAW_BUFFER15 => {
+                let slot = (pname - constants::DRAW_BUFFER0) as usize;
+                let value = if self.bound_draw_fbo == 0 {
+                    if slot == 0 {
+                        constants::BACK
+                    } else {
+                        constants::NONE
+                    }
+                } else {
+                    self.framebuffers
+                        .get(&self.bound_draw_fbo)
+                        .map_or(constants::NONE, |fbo| {
+                            match fbo.draw_buffers.get(slot).copied().flatten() {
+                                Some(attachment) => {
+                                    constants::COLOR_ATTACHMENT0 + attachment as u32
+                                }
+                                None => constants::NONE,
+                            }
+                        })
+                };
+                ParameterValue::Int(value as i32)
+            }
             constants::MAX_3D_TEXTURE_SIZE => {
                 ParameterValue::Int(self.max_allocatable_3d_side() as i32)
             }
@@ -809,10 +861,31 @@ impl GlContext {
             }
             constants::MAX_SAMPLES => ParameterValue::Int(MAX_SAMPLES as i32),
             constants::MAX_UNIFORM_BLOCK_SIZE => ParameterValue::Int(MAX_UNIFORM_BLOCK_SIZE),
-            constants::MAX_COMBINED_UNIFORM_BLOCKS
-            | constants::MAX_VERTEX_UNIFORM_BLOCKS
-            | constants::MAX_FRAGMENT_UNIFORM_BLOCKS => {
+            constants::MAX_VERTEX_UNIFORM_BLOCKS | constants::MAX_FRAGMENT_UNIFORM_BLOCKS => {
                 ParameterValue::Int(MAX_UBO_BINDINGS as i32)
+            }
+            constants::MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS => {
+                let blocks = MAX_UBO_BINDINGS as i32 * MAX_UNIFORM_BLOCK_SIZE / 4;
+                ParameterValue::Int(blocks + MAX_VERTEX_UNIFORM_VECTORS as i32 * 4)
+            }
+            constants::MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS => {
+                let blocks = MAX_UBO_BINDINGS as i32 * MAX_UNIFORM_BLOCK_SIZE / 4;
+                ParameterValue::Int(blocks + MAX_FRAGMENT_UNIFORM_VECTORS as i32 * 4)
+            }
+            constants::MAX_VERTEX_UNIFORM_COMPONENTS => {
+                ParameterValue::Int(MAX_VERTEX_UNIFORM_VECTORS as i32 * 4)
+            }
+            constants::MAX_FRAGMENT_UNIFORM_COMPONENTS => {
+                ParameterValue::Int(MAX_FRAGMENT_UNIFORM_VECTORS as i32 * 4)
+            }
+            constants::MAX_VARYING_COMPONENTS => ParameterValue::Int(MAX_VARYING_SLOTS as i32),
+            constants::MAX_VERTEX_OUTPUT_COMPONENTS => ParameterValue::Int(64),
+            constants::MAX_FRAGMENT_INPUT_COMPONENTS => ParameterValue::Int(64),
+            constants::MAX_PROGRAM_TEXEL_OFFSET => ParameterValue::Int(7),
+            constants::MIN_PROGRAM_TEXEL_OFFSET => ParameterValue::Int(-8),
+            constants::MAX_ELEMENT_INDEX => ParameterValue::Int(0x00FF_FFFF),
+            constants::MAX_SERVER_WAIT_TIMEOUT | constants::MAX_CLIENT_WAIT_TIMEOUT_WEBGL => {
+                ParameterValue::Int(0)
             }
             constants::MAX_ELEMENTS_VERTICES | constants::MAX_ELEMENTS_INDICES => {
                 ParameterValue::Int(MAX_ELEMENTS)
@@ -924,8 +997,22 @@ impl GlContext {
             constants::STENCIL_BACK_WRITEMASK => {
                 ParameterValue::Int(self.stencil_state.back.write_mask as i32)
             }
-            constants::RED_BITS | constants::GREEN_BITS | constants::BLUE_BITS => {
-                ParameterValue::Int(8)
+            constants::RED_BITS
+            | constants::GREEN_BITS
+            | constants::BLUE_BITS
+            | constants::ALPHA_BITS
+            | constants::DEPTH_BITS
+            | constants::STENCIL_BITS => {
+                let bits = self.bound_framebuffer_bits();
+                let value = match pname {
+                    constants::RED_BITS => bits[0],
+                    constants::GREEN_BITS => bits[1],
+                    constants::BLUE_BITS => bits[2],
+                    constants::ALPHA_BITS => bits[3],
+                    constants::DEPTH_BITS => bits[4],
+                    _ => bits[5],
+                };
+                ParameterValue::Int(value)
             }
             constants::SUBPIXEL_BITS => ParameterValue::Int(4),
             constants::UNPACK_FLIP_Y_WEBGL => ParameterValue::Bool(self.unpack.flip_y),
@@ -933,8 +1020,9 @@ impl GlContext {
                 ParameterValue::Bool(self.unpack.premultiply_alpha)
             }
             constants::UNPACK_COLORSPACE_CONVERSION_WEBGL => {
-                ParameterValue::Int(constants::BROWSER_DEFAULT_WEBGL as i32)
+                ParameterValue::Int(self.unpack_colorspace as i32)
             }
+            // `UNPACK_COLORSPACE_CONVERSION_WEBGL` only stores the GL enum.
             constants::COMPRESSED_TEXTURE_FORMATS => ParameterValue::Uints(Vec::new()),
             constants::PACK_ROW_LENGTH if self.api == GlApi::WebGl2 => {
                 ParameterValue::Int(self.pack_row_length as i32)
@@ -966,8 +1054,7 @@ impl GlContext {
                     .get(&self.bound_vao)
                     .map_or(0, |v| v.element_buffer) as i32,
             ),
-            // `VERTEX_ARRAY_BINDING` (0x85B5) is the default VAO id 0 when none is bound.
-            0x85B5 => ParameterValue::Int(self.bound_vao as i32),
+            constants::VERTEX_ARRAY_BINDING => ParameterValue::Int(self.bound_vao as i32),
             constants::RENDERBUFFER_BINDING => ParameterValue::Int(self.bound_renderbuffer as i32),
             constants::ACTIVE_TEXTURE => ParameterValue::Int(self.active_texture as i32),
             constants::TEXTURE_BINDING_2D => {
@@ -1010,25 +1097,86 @@ impl GlContext {
             ),
             constants::RENDERER => ParameterValue::String("kitesurf-webgl".to_string()),
             constants::VENDOR => ParameterValue::String("Cloudflare".to_string()),
-            constants::ALPHA_BITS => ParameterValue::Int(if self.alpha { 8 } else { 0 }),
-            constants::DEPTH_BITS => ParameterValue::Int(if self.default_target.depth.is_some() {
-                24
-            } else {
-                0
-            }),
-            constants::STENCIL_BITS => {
-                ParameterValue::Int(if self.default_target.stencil.is_some() {
-                    8
-                } else {
-                    0
-                })
-            }
             _ => {
                 // An unknown pname is `INVALID_ENUM` in WebGL, so the shim never invents a value.
                 self.set_error(constants::INVALID_ENUM);
                 ParameterValue::Unsupported
             }
         }
+    }
+
+    /// `READ_BUFFER` enum for the bound read framebuffer.
+    fn read_buffer_gl(&self) -> u32 {
+        if self.bound_read_fbo == 0 {
+            return match self.default_read_buffer {
+                ReadBuffer::None => constants::NONE,
+                ReadBuffer::Default | ReadBuffer::Attachment(_) => constants::BACK,
+            };
+        }
+        let selection = self
+            .framebuffers
+            .get(&self.bound_read_fbo)
+            .map_or(ReadBuffer::Default, |fbo| fbo.read_buffer);
+        match selection {
+            ReadBuffer::Default => constants::COLOR_ATTACHMENT0,
+            ReadBuffer::None => constants::NONE,
+            ReadBuffer::Attachment(index) => constants::COLOR_ATTACHMENT0 + index as u32,
+        }
+    }
+
+    /// `[R, G, B, A, depth, stencil]` bits of the bound draw framebuffer.
+    fn bound_framebuffer_bits(&self) -> [i32; 6] {
+        let id = self.bound_draw_fbo;
+        if id == 0 {
+            return [
+                8,
+                8,
+                8,
+                if self.alpha { 8 } else { 0 },
+                if self.default_target.depth.is_some() {
+                    24
+                } else {
+                    0
+                },
+                if self.default_target.stencil.is_some() {
+                    8
+                } else {
+                    0
+                },
+            ];
+        }
+        let Some(fbo) = self.framebuffers.get(&id) else {
+            return [0; 6];
+        };
+        let color = fbo
+            .colors
+            .iter()
+            .flatten()
+            .next()
+            .map(|attachment| {
+                format_validation::gl_internal_format_component_bits(
+                    self.attachment_gl_internal_format(*attachment),
+                )
+            })
+            .unwrap_or([0; 4]);
+        let depth = fbo.depth.map_or(0, |attachment| {
+            format_validation::depth_bits_for_internal_format(
+                self.attachment_gl_internal_format(attachment),
+            )
+        });
+        let stencil = fbo.stencil.map_or(0, |attachment| {
+            format_validation::stencil_bits_for_internal_format(
+                self.attachment_gl_internal_format(attachment),
+            )
+        });
+        [
+            color[0] as i32,
+            color[1] as i32,
+            color[2] as i32,
+            color[3] as i32,
+            depth,
+            stencil,
+        ]
     }
 
     /// True after `force_context_loss` until `restore_context`.
@@ -1075,6 +1223,38 @@ impl GlContext {
             constants::TEXTURE_IMMUTABLE_LEVELS => {
                 ParameterValue::Int(immutable_levels.unwrap_or(0) as i32)
             }
+            constants::TEXTURE_MAX_ANISOTROPY_EXT => {
+                if !self.enabled_extensions.ext_texture_filter_anisotropic {
+                    self.set_error(constants::INVALID_ENUM);
+                    return ParameterValue::Unsupported;
+                }
+                ParameterValue::Float(state.max_anisotropy)
+            }
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                ParameterValue::Unsupported
+            }
+        }
+    }
+
+    /// `glGetSamplerParameter` for one sampler object.
+    pub fn get_sampler_parameter(&mut self, id: u32, pname: u32) -> ParameterValue {
+        let Some(state) = self.samplers.get(&id).copied() else {
+            self.set_error(constants::INVALID_OPERATION);
+            return ParameterValue::Unsupported;
+        };
+        match pname {
+            constants::TEXTURE_WRAP_S => ParameterValue::Int(wrap_gl(state.wrap_s) as i32),
+            constants::TEXTURE_WRAP_T => ParameterValue::Int(wrap_gl(state.wrap_t) as i32),
+            constants::TEXTURE_WRAP_R => ParameterValue::Int(wrap_gl(state.wrap_r) as i32),
+            constants::TEXTURE_MIN_FILTER => ParameterValue::Int(min_filter_gl(&state) as i32),
+            constants::TEXTURE_MAG_FILTER => {
+                ParameterValue::Int(filter_gl(state.mag_filter) as i32)
+            }
+            constants::TEXTURE_MIN_LOD => ParameterValue::Float(state.min_lod),
+            constants::TEXTURE_MAX_LOD => ParameterValue::Float(state.max_lod),
+            constants::TEXTURE_COMPARE_MODE => ParameterValue::Int(state.compare_mode as i32),
+            constants::TEXTURE_COMPARE_FUNC => ParameterValue::Int(state.compare_func as i32),
             constants::TEXTURE_MAX_ANISOTROPY_EXT => {
                 if !self.enabled_extensions.ext_texture_filter_anisotropic {
                     self.set_error(constants::INVALID_ENUM);
@@ -1358,6 +1538,10 @@ impl GlContext {
             exts.ext_depth_clamp = true;
         } else if name.eq_ignore_ascii_case("WEBGL_multi_draw") {
             exts.webgl_multi_draw = true;
+        } else if name.eq_ignore_ascii_case("EXT_render_snorm") {
+            exts.ext_render_snorm = true;
+        } else if name.eq_ignore_ascii_case("WEBGL_render_shared_exponent") {
+            exts.webgl_render_shared_exponent = true;
         }
     }
 

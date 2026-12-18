@@ -2478,8 +2478,10 @@ fn clear_bufferfv_clears_the_draw_buffer_slot() {
         ctx.check_framebuffer_status(constants::FRAMEBUFFER),
         constants::FRAMEBUFFER_COMPLETE
     );
-    // Slot 1 writes COLOR_ATTACHMENT0 once the slots are reordered.
+    // Reordered draw buffers are invalid; ascending slots address their attachments.
     ctx.draw_buffers(&[constants::COLOR_ATTACHMENT1, constants::COLOR_ATTACHMENT0]);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.draw_buffers(&[constants::COLOR_ATTACHMENT0, constants::COLOR_ATTACHMENT1]);
     ctx.clear_bufferfv(constants::COLOR, 1, &[0.0, 1.0, 0.0, 1.0]);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     ctx.sync_framebuffer(fbo);
@@ -2489,7 +2491,19 @@ fn clear_bufferfv_clears_the_draw_buffer_slot() {
         .get(&first)
         .and_then(|tex| tex.copy_rgba8(0, 0))
         .expect("attachment 0");
-    assert_eq!(&attached0[center..center + 4], &[0, 255, 0, 255]);
+    assert_eq!(&attached0[center..center + 4], &[0, 0, 0, 0]);
+    let (_, _, attached1) = ctx
+        .textures
+        .get(&second)
+        .and_then(|tex| tex.copy_rgba8(0, 0))
+        .expect("attachment 1");
+    assert_eq!(&attached1[center..center + 4], &[0, 255, 0, 255]);
+
+    // A `NONE` slot clears nothing and raises no error.
+    ctx.draw_buffers(&[constants::NONE, constants::COLOR_ATTACHMENT1]);
+    ctx.clear_bufferfv(constants::COLOR, 0, &[0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.sync_framebuffer(fbo);
     let (_, _, attached1) = ctx
         .textures
         .get(&second)
@@ -2497,22 +2511,6 @@ fn clear_bufferfv_clears_the_draw_buffer_slot() {
         .expect("attachment 1");
     assert_eq!(
         &attached1[center..center + 4],
-        &[0, 0, 0, 0],
-        "slot 0 was not cleared"
-    );
-
-    // A `NONE` slot clears nothing and raises no error.
-    ctx.draw_buffers(&[constants::NONE, constants::COLOR_ATTACHMENT0]);
-    ctx.clear_bufferfv(constants::COLOR, 0, &[0.0, 0.0, 1.0, 1.0]);
-    assert_eq!(ctx.get_error(), constants::NO_ERROR);
-    ctx.sync_framebuffer(fbo);
-    let (_, _, attached0) = ctx
-        .textures
-        .get(&first)
-        .and_then(|tex| tex.copy_rgba8(0, 0))
-        .expect("attachment 0");
-    assert_eq!(
-        &attached0[center..center + 4],
         &[0, 255, 0, 255],
         "a NONE slot is a no-op"
     );
@@ -2566,7 +2564,19 @@ fn read_buffer_none_rejects_every_read_path() {
         constants::NEAREST,
     );
     assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
-    // A depth-only blit does not touch the color read buffer.
+    // A depth-only blit does not touch the color read buffer; use a distinct destination.
+    let depth_rb = ctx.create_renderbuffer();
+    ctx.bind_renderbuffer(constants::RENDERBUFFER, depth_rb);
+    ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::DEPTH_COMPONENT16, 4, 4);
+    let dst_fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::DRAW_FRAMEBUFFER, dst_fbo);
+    ctx.framebuffer_renderbuffer(
+        constants::DRAW_FRAMEBUFFER,
+        constants::DEPTH_ATTACHMENT,
+        constants::RENDERBUFFER,
+        depth_rb,
+    );
+    ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, 0);
     ctx.blit_framebuffer(
         0,
         0,
@@ -5087,7 +5097,7 @@ fn copy_tex_image_validates_components_and_preserves_integer_values() {
         ctx.check_framebuffer_status(constants::FRAMEBUFFER),
         constants::FRAMEBUFFER_COMPLETE
     );
-    ctx.clear_bufferfv(constants::COLOR, 0, &[-85.0, 0.0, 0.0, 0.0]);
+    ctx.clear_buffer_iv(constants::COLOR, 0, &[-85, 0, 0, 0]);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 
     let int_tex = ctx.create_texture();
@@ -5117,7 +5127,7 @@ fn copy_tex_image_validates_components_and_preserves_integer_values() {
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     ctx.copy_tex_sub_image_2d(constants::TEXTURE_2D, 0, 0, 0, 0, 0, 1, 1);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
-    ctx.clear_bufferfv(constants::COLOR, 0, &[17.0, 0.0, 0.0, 0.0]);
+    ctx.clear_buffer_iv(constants::COLOR, 0, &[17, 0, 0, 0]);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     ctx.copy_tex_sub_image_2d(constants::TEXTURE_2D, 0, 1, 0, 0, 0, 1, 1);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
@@ -5157,7 +5167,7 @@ fn copy_tex_image_validates_components_and_preserves_integer_values() {
         ctx.check_framebuffer_status(constants::FRAMEBUFFER),
         constants::FRAMEBUFFER_COMPLETE
     );
-    ctx.clear_bufferfv(constants::COLOR, 0, &[-85.0, 0.0, 0.0, 0.0]);
+    ctx.clear_buffer_iv(constants::COLOR, 0, &[-85, 0, 0, 0]);
     let copied = ctx.create_texture();
     ctx.bind_texture(constants::TEXTURE_2D, copied);
     ctx.copy_tex_image_2d(constants::TEXTURE_2D, 0, constants::R32I, 0, 0, 1, 1);

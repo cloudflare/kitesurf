@@ -712,12 +712,14 @@ fn is_webgl2_color_renderable(
         | constants::RGBA16UI
         | constants::RGBA32I
         | constants::RGBA32UI => true,
+        constants::R8_SNORM | constants::RG8_SNORM | constants::RGBA8_SNORM => ext.ext_render_snorm,
         constants::R16F | constants::RG16F | constants::RGBA16F => {
             allow_float_render || ext.ext_color_buffer_float || ext.ext_color_buffer_half_float
         }
         constants::R32F | constants::RG32F | constants::RGBA32F | constants::R11F_G11F_B10F => {
             allow_float_render || ext.ext_color_buffer_float
         }
+        constants::RGB9_E5 => ext.webgl_render_shared_exponent,
         _ => false,
     }
 }
@@ -732,6 +734,119 @@ pub(super) fn is_color_renderable_texture_format(
     match api {
         GlApi::WebGl1 => is_webgl1_color_renderable(ext, gl_internal_fmt, allow_float_render),
         GlApi::WebGl2 => is_webgl2_color_renderable(ext, gl_internal_fmt, allow_float_render),
+    }
+}
+
+/// Validates a `renderbufferStorage` internal format against the API and enabled extensions.
+pub(super) fn validate_renderbuffer_internal_format(
+    api: GlApi,
+    ext: &EnabledExtensions,
+    internal_fmt: u32,
+) -> Result<(), u32> {
+    if api == GlApi::WebGl1 {
+        if matches!(
+            internal_fmt,
+            constants::SRGB_EXT | constants::SRGB_ALPHA_EXT
+        ) {
+            return Err(constants::INVALID_ENUM);
+        }
+        if internal_fmt == constants::SRGB8_ALPHA8 {
+            return if ext.ext_srgb {
+                Ok(())
+            } else {
+                Err(constants::INVALID_ENUM)
+            };
+        }
+        if matches!(
+            internal_fmt,
+            constants::R8_SNORM
+                | constants::RG8_SNORM
+                | constants::RGB8_SNORM
+                | constants::RGBA8_SNORM
+        ) {
+            return Err(constants::INVALID_ENUM);
+        }
+        return if renderbuffer_format(internal_fmt).is_some() {
+            Ok(())
+        } else {
+            Err(constants::INVALID_ENUM)
+        };
+    }
+    if matches!(internal_fmt, constants::RGB16F | constants::RGB32F) {
+        return Err(constants::INVALID_ENUM);
+    }
+    let is_supported = match internal_fmt {
+        constants::R16F | constants::RG16F | constants::RGBA16F => {
+            ext.ext_color_buffer_float || ext.ext_color_buffer_half_float
+        }
+        constants::R32F | constants::RG32F | constants::RGBA32F | constants::R11F_G11F_B10F => {
+            ext.ext_color_buffer_float
+        }
+        constants::R8_SNORM | constants::RG8_SNORM | constants::RGBA8_SNORM => ext.ext_render_snorm,
+        constants::RGB9_E5 => ext.webgl_render_shared_exponent,
+        _ => renderbuffer_format(internal_fmt).is_some(),
+    };
+    if is_supported {
+        Ok(())
+    } else {
+        Err(constants::INVALID_ENUM)
+    }
+}
+
+/// Component bit widths `[R, G, B, A]` of one GL internal format.
+pub(super) fn gl_internal_format_component_bits(fmt: u32) -> [u8; 4] {
+    match fmt {
+        constants::ALPHA => [0, 0, 0, 8],
+        constants::LUMINANCE => [8, 0, 0, 0],
+        constants::LUMINANCE_ALPHA => [8, 0, 0, 8],
+        constants::RGB | constants::SRGB8 | constants::SRGB_EXT => [8, 8, 8, 0],
+        constants::RGBA
+        | constants::SRGB8_ALPHA8
+        | constants::SRGB_ALPHA_EXT
+        | constants::RGBA8 => [8, 8, 8, 8],
+        constants::R8 => [8, 0, 0, 0],
+        constants::RG8 => [8, 8, 0, 0],
+        constants::RGB8 => [8, 8, 8, 0],
+        constants::RGB565 => [5, 6, 5, 0],
+        constants::RGBA4 => [4, 4, 4, 4],
+        constants::RGB5_A1 => [5, 5, 5, 1],
+        constants::RGB10_A2 | constants::RGB10_A2UI => [10, 10, 10, 2],
+        constants::R8_SNORM | constants::R8I | constants::R8UI => [8, 0, 0, 0],
+        constants::RG8_SNORM | constants::RG8I | constants::RG8UI => [8, 8, 0, 0],
+        constants::RGB8_SNORM | constants::RGB8I | constants::RGB8UI => [8, 8, 8, 0],
+        constants::RGBA8_SNORM | constants::RGBA8I | constants::RGBA8UI => [8, 8, 8, 8],
+        constants::R16F | constants::R16I | constants::R16UI => [16, 0, 0, 0],
+        constants::RG16F | constants::RG16I | constants::RG16UI => [16, 16, 0, 0],
+        constants::RGB16F | constants::RGB16I | constants::RGB16UI => [16, 16, 16, 0],
+        constants::RGBA16F | constants::RGBA16I | constants::RGBA16UI => [16, 16, 16, 16],
+        constants::R32F | constants::R32I | constants::R32UI => [32, 0, 0, 0],
+        constants::RG32F | constants::RG32I | constants::RG32UI => [32, 32, 0, 0],
+        constants::RGB32F | constants::RGB32I | constants::RGB32UI => [32, 32, 32, 0],
+        constants::RGBA32F | constants::RGBA32I | constants::RGBA32UI => [32, 32, 32, 32],
+        constants::R11F_G11F_B10F => [11, 11, 10, 0],
+        constants::RGB9_E5 => [9, 9, 9, 0],
+        _ => [8, 8, 8, 8],
+    }
+}
+
+/// Depth bits of a depth or depth-stencil attachment internal format.
+pub(super) fn depth_bits_for_internal_format(fmt: u32) -> i32 {
+    match fmt {
+        constants::DEPTH_COMPONENT16 => 16,
+        constants::DEPTH_COMPONENT24 | constants::DEPTH24_STENCIL8 | constants::DEPTH_STENCIL => 24,
+        constants::DEPTH_COMPONENT32F | constants::DEPTH32F_STENCIL8 => 32,
+        _ => 0,
+    }
+}
+
+/// Stencil bits of a stencil or depth-stencil attachment internal format.
+pub(super) fn stencil_bits_for_internal_format(fmt: u32) -> i32 {
+    match fmt {
+        constants::STENCIL_INDEX8
+        | constants::DEPTH24_STENCIL8
+        | constants::DEPTH32F_STENCIL8
+        | constants::DEPTH_STENCIL => 8,
+        _ => 0,
     }
 }
 

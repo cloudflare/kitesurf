@@ -392,6 +392,34 @@ impl GlContext {
         true
     }
 
+    /// True when every active uniform block has a bound buffer covering its data size.
+    fn validate_draw_uniform_blocks(&mut self) -> bool {
+        let valid = {
+            let Some(program) = self.current_program.and_then(|pid| self.programs.get(&pid)) else {
+                return true;
+            };
+            (0..program.block_data_sizes.len()).all(|index| {
+                let data_size = program.block_data_sizes[index] as usize;
+                let point = program.block_bindings.get(index).copied().unwrap_or(0) as usize;
+                let Some(Some(binding)) = self.ubo_bindings.get(point) else {
+                    return false;
+                };
+                let Some(buffer_len) = self.buffers.get(&binding.id).map(|b| b.data.len()) else {
+                    return false;
+                };
+                let available = match binding.size {
+                    Some(size) => size.min(buffer_len.saturating_sub(binding.offset)),
+                    None => buffer_len.saturating_sub(binding.offset),
+                };
+                available >= data_size
+            })
+        };
+        if !valid {
+            self.set_error(constants::INVALID_OPERATION);
+        }
+        valid
+    }
+
     /// Fails with `INVALID_FRAMEBUFFER_OPERATION` when the draw FBO is incomplete.
     pub(super) fn draw_framebuffer_ready(&mut self) -> bool {
         if self.check_framebuffer_status(constants::DRAW_FRAMEBUFFER)
@@ -515,6 +543,9 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return false;
         }
+        if !self.validate_draw_uniform_blocks() {
+            return false;
+        }
         // An evicted target is rebuilt from its attachments before the draw writes to it.
         self.ensure_fbo_hydrated(self.bound_draw_fbo);
         true
@@ -627,6 +658,141 @@ impl GlContext {
         true
     }
 
+    /// Base type class an active shader attribute input requires.
+    fn shader_attrib_class(ty: GlType) -> AttribClass {
+        match ty {
+            GlType::Int | GlType::IVec2 | GlType::IVec3 | GlType::IVec4 => AttribClass::SignedInt,
+            GlType::UInt | GlType::UVec2 | GlType::UVec3 | GlType::UVec4 => {
+                AttribClass::UnsignedInt
+            }
+            _ => AttribClass::Float,
+        }
+    }
+
+    /// Validates enabled attribute bindings and active shader input type classes before a draw.
+    fn validate_draw_attrib_state(&mut self) -> bool {
+        let valid = {
+            let vao = self.vaos.get(&self.bound_vao).unwrap_or(&EMPTY_VAO);
+            let bound = vao
+                .attribs
+                .iter()
+                .filter(|attrib| attrib.enabled)
+                .all(|attrib| attrib.buffer != 0 && self.buffers.contains_key(&attrib.buffer));
+            if !bound {
+                false
+            } else if self.api != GlApi::WebGl2 {
+                true
+            } else if let Some(program) = self
+                .current_program
+                .and_then(|pid| self.programs.get(&pid))
+                .and_then(|program| program.compiled.as_deref())
+            {
+                program.attributes.iter().all(|attrib| {
+                    let expected = Self::shader_attrib_class(attrib.ty);
+                    let cols = attribute_columns(attrib.ty);
+                    (0..cols).all(|col| {
+                        let location = (attrib.location + col as u32) as usize;
+                        let Some(entry) = vao.attribs.get(location) else {
+                            return true;
+                        };
+                        let supplied = if entry.enabled {
+                            entry.pointer_class()
+                        } else {
+                            self.generic_classes[location]
+                        };
+                        supplied == expected
+                    })
+                })
+            } else {
+                true
+            }
+        };
+        if !valid {
+            self.set_error(constants::INVALID_OPERATION);
+        }
+        valid
+    }
+
+    /// Validates active attribute buffers cover the accessed vertex and instance range.
+    fn validate_draw_attrib_bounds(
+        &mut self,
+        vertex_range: Option<(u64, u64)>,
+        base_instance: u32,
+        instance_count: u32,
+    ) -> bool {
+        let valid = {
+            let vao = self.vaos.get(&self.bound_vao).unwrap_or(&EMPTY_VAO);
+            let Some(program) = self
+                .current_program
+                .and_then(|pid| self.programs.get(&pid))
+                .and_then(|program| program.compiled.as_deref())
+            else {
+                return true;
+            };
+            program.attributes.iter().all(|attrib| {
+                let cols = attribute_columns(attrib.ty);
+                (0..cols).all(|col| {
+                    let location = (attrib.location + col as u32) as usize;
+                    let Some(entry) = vao.attribs.get(location).copied() else {
+                        return true;
+                    };
+                    if !entry.enabled {
+                        return true;
+                    }
+                    let Some(buffer) = self.buffers.get(&entry.buffer) else {
+                        return false;
+                    };
+                    let size = entry.size.clamp(1, 4) as u64;
+                    let comp_size = type_size(entry.ty).unwrap_or(4) as u64;
+                    let element_bytes = size.saturating_mul(comp_size);
+                    let stride = if entry.stride > 0 {
+                        entry.stride as u64
+                    } else {
+                        element_bytes
+                    };
+                    let offset = entry.offset as u64;
+                    let required = if entry.divisor == 0 {
+                        let Some((_min_vertex, max_vertex)) = vertex_range else {
+                            return true;
+                        };
+                        max_vertex
+                            .checked_mul(stride)
+                            .and_then(|base| base.checked_add(offset))
+                            .and_then(|base| base.checked_add(element_bytes))
+                    } else {
+                        if instance_count == 0 {
+                            return true;
+                        }
+                        let last_instance =
+                            u64::from(base_instance) + u64::from(instance_count.saturating_sub(1));
+                        let last_element = last_instance / u64::from(entry.divisor.max(1));
+                        last_element
+                            .checked_mul(stride)
+                            .and_then(|base| base.checked_add(offset))
+                            .and_then(|base| base.checked_add(element_bytes))
+                    };
+                    required.is_some_and(|required| required <= buffer.data.len() as u64)
+                })
+            })
+        };
+        if !valid {
+            self.set_error(constants::INVALID_OPERATION);
+        }
+        valid
+    }
+
+    /// Inclusive `min..=max` index range in `index_scratch`, when any index is staged.
+    fn staged_index_range(&self) -> Option<(u64, u64)> {
+        let mut values = self.index_scratch.iter();
+        let first = *values.next()?;
+        let (mut min, mut max) = (first, first);
+        for &value in values {
+            min = min.min(value);
+            max = max.max(value);
+        }
+        Some((u64::from(min), u64::from(max)))
+    }
+
     #[inline(never)]
     pub fn draw_arrays(&mut self, mode: u32, first: i32, count: i32) {
         if !self.draw_framebuffer_ready() {
@@ -643,7 +809,14 @@ impl GlContext {
         if !self.prepare_tf_draw(primitive, count as usize, 1, false) {
             return;
         }
+        if !self.validate_draw_attrib_state() {
+            return;
+        }
         if count == 0 {
+            return;
+        }
+        let range = Some((first as u64, first as u64 + count as u64 - 1));
+        if !self.validate_draw_attrib_bounds(range, 0, 1) {
             return;
         }
         if !self.draw_within_budget(count as usize) {
@@ -677,10 +850,17 @@ impl GlContext {
         if self.element_draw_target(ty, offset).is_none() {
             return;
         }
+        if !self.validate_draw_attrib_state() {
+            return;
+        }
         if count == 0 {
             return;
         }
         if !self.read_indices(ty, offset, count as usize) {
+            return;
+        }
+        let index_range = self.staged_index_range();
+        if !self.validate_draw_attrib_bounds(index_range, 0, 1) {
             return;
         }
         if !self.draw_within_budget(count as usize) {
@@ -714,7 +894,14 @@ impl GlContext {
         if !self.prepare_tf_draw(primitive, count as usize, instance_count as u32, false) {
             return;
         }
+        if !self.validate_draw_attrib_state() {
+            return;
+        }
         if count == 0 || instance_count == 0 {
+            return;
+        }
+        let range = Some((first as u64, first as u64 + count as u64 - 1));
+        if !self.validate_draw_attrib_bounds(range, 0, instance_count as u32) {
             return;
         }
         if !self.webgl1_instanced_divisor_ok() {
@@ -759,6 +946,9 @@ impl GlContext {
         if self.element_draw_target(ty, offset).is_none() {
             return;
         }
+        if !self.validate_draw_attrib_state() {
+            return;
+        }
         if count == 0 || instance_count == 0 {
             return;
         }
@@ -766,6 +956,10 @@ impl GlContext {
             return;
         }
         if !self.read_indices(ty, offset, count as usize) {
+            return;
+        }
+        let index_range = self.staged_index_range();
+        if !self.validate_draw_attrib_bounds(index_range, 0, instance_count as u32) {
             return;
         }
         let vertices = (count as usize).saturating_mul(instance_count as usize);
@@ -802,6 +996,9 @@ impl GlContext {
         if !self.prepare_tf_draw(primitive, count as usize, 1, true) {
             return;
         }
+        if !self.validate_draw_attrib_state() {
+            return;
+        }
         if count == 0 {
             return;
         }
@@ -809,6 +1006,10 @@ impl GlContext {
             return;
         }
         if !self.read_indices(ty, offset, count as usize) {
+            return;
+        }
+        let index_range = self.staged_index_range();
+        if !self.validate_draw_attrib_bounds(index_range, 0, 1) {
             return;
         }
         if self.raster_discard_enabled() {

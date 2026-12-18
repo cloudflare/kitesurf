@@ -134,10 +134,31 @@ pub struct LinkedUniform {
     pub block_name: Option<String>,
     /// std140 element stride in `f32` slots for a block array; `0` means packed.
     pub array_stride: u16,
+    /// std140 matrix vector stride in bytes (`16` for std140 matrices, `0` otherwise).
+    pub matrix_stride: u32,
+    /// True when a std140 matrix member is stored row-major.
+    pub is_row_major: bool,
+    /// Padded std140 byte size of the owning uniform block (`0` outside blocks).
+    pub block_data_size: u32,
     /// True when the uniform is a `std140` uniform-block member.
     pub is_std140: bool,
     /// Resolved precision, compared across stages during linking.
     pub precision: Option<Precision>,
+}
+
+/// One active uniform block of a linked program, including instance-array elements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedUniformBlock {
+    /// Block name (`Block` or `Block[i]` for an instance array element).
+    pub name: String,
+    /// Padded std140 byte size of one block instance.
+    pub data_size: u32,
+    /// Indices into `LinkedProgram::uniforms` of this block's active members.
+    pub active_uniform_indices: Vec<u32>,
+    /// First stage uniform slot of this block when referenced by the vertex stage.
+    pub vs_base: Option<u16>,
+    /// First stage uniform slot of this block when referenced by the fragment stage.
+    pub fs_base: Option<u16>,
 }
 
 /// One vertex attribute with its final location.
@@ -162,6 +183,45 @@ pub struct LinkedProgram {
     pub fs_uniform_f32s: u16,
     /// Bit `i` is set when varying scalar slot `i` uses flat interpolation.
     pub flat_varying_mask: u64,
+}
+
+impl LinkedProgram {
+    /// Active uniform blocks in declaration order, with their std140 sizes and member lists.
+    pub fn uniform_blocks(&self) -> Vec<LinkedUniformBlock> {
+        uniform_blocks(&self.uniforms)
+    }
+}
+
+/// Active uniform blocks for a linked uniform list, in declaration order.
+pub fn uniform_blocks(uniforms: &[LinkedUniform]) -> Vec<LinkedUniformBlock> {
+    let mut blocks: Vec<LinkedUniformBlock> = Vec::new();
+    for (index, uniform) in uniforms.iter().enumerate() {
+        let Some(name) = &uniform.block_name else {
+            continue;
+        };
+        let block_index = match blocks.iter().position(|block| &block.name == name) {
+            Some(index) => index,
+            None => {
+                blocks.push(LinkedUniformBlock {
+                    name: name.clone(),
+                    data_size: uniform.block_data_size,
+                    active_uniform_indices: Vec::new(),
+                    vs_base: None,
+                    fs_base: None,
+                });
+                blocks.len() - 1
+            }
+        };
+        let block = &mut blocks[block_index];
+        block.active_uniform_indices.push(index as u32);
+        if let Some(offset) = uniform.vs_offset {
+            block.vs_base = Some(block.vs_base.map_or(offset, |base| base.min(offset)));
+        }
+        if let Some(offset) = uniform.fs_offset {
+            block.fs_base = Some(block.fs_base.map_or(offset, |base| base.min(offset)));
+        }
+    }
+    blocks
 }
 
 /// Links a vertex and fragment stage.
@@ -691,10 +751,10 @@ fn merge_uniforms(
 ) -> bool {
     out.clear();
     out.reserve(vs.reflection.uniforms.len() + fs.reflection.uniforms.len());
-    let mut by_key: HashMap<&str, usize> =
+    let mut by_key: HashMap<(Option<String>, String), usize> =
         HashMap::with_capacity(vs.reflection.uniforms.len() + fs.reflection.uniforms.len());
     for u in &vs.reflection.uniforms {
-        let key = uniform_key(&u.name);
+        let key = (u.block_name.clone(), uniform_key(&u.name).to_string());
         by_key.entry(key).or_insert(out.len());
         out.push(LinkedUniform {
             name: u.name.clone(),
@@ -707,13 +767,16 @@ fn merge_uniforms(
             fs_sampler: None,
             block_name: u.block_name.clone(),
             array_stride: u.array_stride,
+            matrix_stride: u.matrix_stride,
+            is_row_major: u.is_row_major,
+            block_data_size: u.block_data_size,
             is_std140: u.is_std140,
             precision: u.precision,
         });
     }
     for u in &fs.reflection.uniforms {
-        let key = uniform_key(&u.name);
-        if let Some(&index) = by_key.get(key) {
+        let key = (u.block_name.clone(), uniform_key(&u.name).to_string());
+        if let Some(&index) = by_key.get(&key) {
             let existing = &mut out[index];
             if existing.ty != u.ty || existing.array_len != u.array_len {
                 return set_error_named(
@@ -739,6 +802,13 @@ fn merge_uniforms(
             if existing.array_stride == 0 {
                 existing.array_stride = u.array_stride;
             }
+            if existing.matrix_stride == 0 {
+                existing.matrix_stride = u.matrix_stride;
+            }
+            existing.is_row_major |= u.is_row_major;
+            if existing.block_data_size == 0 {
+                existing.block_data_size = u.block_data_size;
+            }
             existing.is_array |= u.is_array;
             existing.is_std140 |= u.is_std140;
         } else {
@@ -754,6 +824,9 @@ fn merge_uniforms(
                 fs_sampler: u.sampler_slot,
                 block_name: u.block_name.clone(),
                 array_stride: u.array_stride,
+                matrix_stride: u.matrix_stride,
+                is_row_major: u.is_row_major,
+                block_data_size: u.block_data_size,
                 is_std140: u.is_std140,
                 precision: u.precision,
             });
@@ -1103,6 +1176,93 @@ void main(){ fragColor = vec4(u.w[1] + u.m[1][0], 0.0, 0.0, 1.0); }
         assert_eq!(m.ty, GlType::Mat2);
         assert_eq!(m.array_stride, 0);
         assert!(m.is_std140);
+    }
+
+    #[test]
+    fn linked_program_reports_uniform_blocks_and_instance_arrays() {
+        let vs = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+        let fs = r#"#version 300 es
+precision highp float;
+layout(std140, row_major) uniform Block {
+  mat4x3 m;
+  vec4 b[2];
+} blocks[2];
+out vec4 fragColor;
+void main(){
+  fragColor = vec4(blocks[0].m[0][0], blocks[1].b[1].x, 0.0, 1.0);
+}
+"#;
+        let program = link(vs, fs, &[]);
+        let blocks = program.uniform_blocks();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].name, "Block[0]");
+        assert_eq!(blocks[1].name, "Block[1]");
+        assert_eq!(blocks[0].data_size, 80, "20 vec4 slots in bytes");
+        assert_eq!(blocks[1].data_size, 80);
+        assert_eq!(blocks[0].active_uniform_indices.len(), 2);
+        assert_eq!(blocks[1].active_uniform_indices.len(), 2);
+        assert_eq!(blocks[0].vs_base, None);
+        assert_eq!(blocks[0].fs_base, Some(0));
+        assert_eq!(blocks[1].fs_base, Some(20));
+        for block in &blocks {
+            for &index in &block.active_uniform_indices {
+                let uniform = &program.uniforms[index as usize];
+                assert_eq!(uniform.block_name.as_deref(), Some(block.name.as_str()));
+                assert_eq!(uniform.block_data_size, 80);
+                assert!(uniform.is_std140);
+            }
+        }
+        let m = program
+            .uniforms
+            .iter()
+            .find(|u| u.name == "Block.m" && u.block_name.as_deref() == Some("Block[0]"))
+            .expect("Block[0].m");
+        assert_eq!(m.matrix_stride, 16);
+        assert!(m.is_row_major);
+        let b = program
+            .uniforms
+            .iter()
+            .find(|u| u.name == "Block.b" && u.block_name.as_deref() == Some("Block[1]"))
+            .expect("Block[1].b");
+        assert_eq!(b.array_len, 2);
+        assert_eq!(b.array_stride, 4);
+        assert_eq!(b.matrix_stride, 0);
+        assert!(!b.is_row_major);
+    }
+
+    #[test]
+    fn shared_instance_array_blocks_merge_per_instance_across_stages() {
+        let vs = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+layout(std140) uniform Block { float a; } inst[2];
+void main(){ gl_Position = vec4(a_pos + vec2(inst[1].a), 0.0, 1.0); }
+"#;
+        let fs = r#"#version 300 es
+precision highp float;
+layout(std140) uniform Block { float a; } inst[2];
+out vec4 fragColor;
+void main(){ fragColor = vec4(inst[0].a, inst[1].a, 0.0, 1.0); }
+"#;
+        let program = link(vs, fs, &[]);
+        let instances: Vec<_> = program
+            .uniforms
+            .iter()
+            .filter(|u| u.name == "Block.a")
+            .collect();
+        assert_eq!(instances.len(), 2, "one linked uniform per block instance");
+        assert_eq!(instances[0].block_name.as_deref(), Some("Block[0]"));
+        assert_eq!(instances[1].block_name.as_deref(), Some("Block[1]"));
+        assert!(instances[0].vs_offset.is_some() && instances[0].fs_offset.is_some());
+        assert!(instances[1].vs_offset.is_some() && instances[1].fs_offset.is_some());
+        let blocks = program.uniform_blocks();
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0].vs_base.is_some() && blocks[0].fs_base.is_some());
+        assert!(blocks[1].vs_base.is_some() && blocks[1].fs_base.is_some());
     }
 
     #[test]
