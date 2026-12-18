@@ -24,15 +24,22 @@ impl Compiler {
             let start = self.toks.pos;
             let quals = self.qualifiers()?;
             if quals.invariant
+                && !quals.uniform
+                && !quals.varying
+                && !quals.input
+                && !quals.output
+                && !quals.attribute
                 && matches!(self.toks.peek(), Tok::Ident(_))
                 && *self.toks.peek_at(1) == Tok::Semi
             {
-                self.advance();
-                self.advance();
+                let name = self.toks.expect_ident()?;
+                self.toks.expect(&Tok::Semi)?;
+                self.mark_invariant(&name)?;
                 continue;
             }
             if self.toks.is_ident("struct") {
-                self.struct_declaration()?;
+                let (type_name, ty) = self.struct_definition()?;
+                self.qualified_struct_declaration(&type_name, &ty, &quals)?;
                 continue;
             }
             if quals.uniform
@@ -111,6 +118,33 @@ impl Compiler {
             }
         }
         Ok(())
+    }
+
+    /// Dispatches inline variables after a qualified `struct S { ... } v;` definition.
+    fn qualified_struct_declaration(
+        &mut self,
+        type_name: &str,
+        ty: &Ty,
+        quals: &Qualifiers,
+    ) -> Result<(), String> {
+        if quals.uniform {
+            self.uniform_declaration(type_name, ty, quals)
+        } else if quals.attribute || (quals.input && self.stage == ShaderStage::Vertex) {
+            self.require_es1_only_attribute()?;
+            self.attribute_declaration(type_name, ty, quals)
+        } else if (quals.varying && self.stage == ShaderStage::Vertex)
+            || (quals.output && self.stage == ShaderStage::Vertex)
+        {
+            self.varying_out_declaration(type_name, ty, quals)
+        } else if (quals.varying && self.stage == ShaderStage::Fragment)
+            || (quals.input && self.stage == ShaderStage::Fragment)
+        {
+            self.varying_in_declaration(type_name, ty, quals)
+        } else if quals.output && self.stage == ShaderStage::Fragment {
+            self.color_output_declaration(type_name, ty, quals)
+        } else {
+            self.declare_struct_variables(ty, quals.constant)
+        }
     }
 
     fn require_es1_only_attribute(&self) -> Result<(), String> {
@@ -896,6 +930,8 @@ impl Compiler {
                 ty: gl_type_of_unsigned(elem_of(&ty), unsigned),
                 array_len: len,
                 flat: quals.flat,
+                is_invariant: quals.invariant
+                    || (self.global_invariant && self.stage == ShaderStage::Vertex),
                 slot_start: slot,
             });
             let value = self.b.alloc(&ty);
@@ -919,6 +955,12 @@ impl Compiler {
         if self.version == Version::Essl100 && quals.input && self.stage == ShaderStage::Fragment {
             return Err("'in' needs GLSL ES 3.00; use 'varying'".into());
         }
+        if self.version == Version::Essl300
+            && quals.invariant
+            && self.stage == ShaderStage::Fragment
+        {
+            return Err("'invariant' cannot qualify a fragment shader input".into());
+        }
         let _ = self.resolve_precision(type_name, ty, quals.precision)?;
         let unsigned = Self::is_unsigned_name(type_name);
         loop {
@@ -940,6 +982,7 @@ impl Compiler {
                 ty: gl_type_of_unsigned(elem_of(&ty), unsigned),
                 array_len: len,
                 flat: quals.flat,
+                is_invariant: quals.invariant,
                 slot_start: slot,
             });
             let value = self.b.load_input(&ty, slot);
@@ -1493,6 +1536,17 @@ impl Compiler {
     // -- Declarations and qualifiers --------------------------------------------------------
 
     pub(crate) fn struct_declaration(&mut self) -> Result<(), String> {
+        let (_, ty) = self.struct_definition()?;
+        // `struct S { ... } v;` declares a variable inline; a lone `;` ends the definition.
+        let leading_comma = self.toks.eat(&Tok::Comma);
+        if !leading_comma && self.toks.eat(&Tok::Semi) {
+            return Ok(());
+        }
+        self.declare_struct_variables(&ty, false)
+    }
+
+    /// Parses `struct Name { fields }` and defines its type, leaving the cursor after `}`.
+    fn struct_definition(&mut self) -> Result<(String, Ty), String> {
         self.advance();
         let name = self.toks.expect_ident()?;
         validate_user_ident(&name, self.version)?;
@@ -1547,11 +1601,11 @@ impl Compiler {
             }
         }
         let ty = self.b.define_struct(&name, fields)?;
-        // `struct S { ... } v;` declares a variable inline; a lone `;` ends the definition.
-        let leading_comma = self.toks.eat(&Tok::Comma);
-        if !leading_comma && self.toks.eat(&Tok::Semi) {
-            return Ok(());
-        }
+        Ok((name, ty))
+    }
+
+    /// Declares the inline variables after an unqualified `struct { ... }` definition.
+    fn declare_struct_variables(&mut self, ty: &Ty, constant: bool) -> Result<(), String> {
         loop {
             let var = self.toks.expect_ident()?;
             validate_user_ident(&var, self.version)?;
@@ -1561,7 +1615,7 @@ impl Compiler {
             } else {
                 None
             };
-            let (var_ty, _) = self.apply_array(&ty, suffix, init.as_ref())?;
+            let (var_ty, _) = self.apply_array(ty, suffix, init.as_ref())?;
             self.check_lanes(&var_ty, || format!("'{var}'"))?;
             let val = match init {
                 Some(v) => self
@@ -1570,11 +1624,45 @@ impl Compiler {
                     .map_err(|e| format!("initializing '{var}': {e}"))?,
                 None => self.b.zero(&var_ty),
             };
-            self.b.declare(var, val, true);
+            self.b.declare(var, val, !constant);
             if !self.toks.eat(&Tok::Comma) {
                 return self.toks.expect(&Tok::Semi);
             }
         }
+    }
+
+    /// Applies a separate `invariant name;` declaration to a varying or builtin output/input.
+    fn mark_invariant(&mut self, name: &str) -> Result<(), String> {
+        if let Some(varying) = self.varyings.iter_mut().find(|v| v.name == name) {
+            if self.version == Version::Essl300 && self.stage == ShaderStage::Fragment {
+                return Err("'invariant' cannot qualify a fragment shader input".into());
+            }
+            varying.is_invariant = true;
+            return Ok(());
+        }
+        let allowed = match name {
+            "gl_Position" => self.stage == ShaderStage::Vertex,
+            "gl_PointSize" => self.stage == ShaderStage::Vertex,
+            "gl_FragCoord" => self.stage == ShaderStage::Fragment,
+            "gl_PointCoord" => self.stage == ShaderStage::Fragment,
+            "gl_FragColor" | "gl_FragData" => {
+                self.stage == ShaderStage::Fragment && self.version == Version::Essl100
+            }
+            _ => false,
+        };
+        if !allowed {
+            return Err(format!(
+                "'invariant {name};' is not valid in this shader stage or before its declaration"
+            ));
+        }
+        match name {
+            "gl_Position" => self.invariant_builtins |= invariant_builtin::POSITION,
+            "gl_PointSize" => self.invariant_builtins |= invariant_builtin::POINT_SIZE,
+            "gl_FragCoord" => self.invariant_builtins |= invariant_builtin::FRAG_COORD,
+            "gl_PointCoord" => self.invariant_builtins |= invariant_builtin::POINT_COORD,
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(crate) fn qualifiers(&mut self) -> Result<Qualifiers, String> {

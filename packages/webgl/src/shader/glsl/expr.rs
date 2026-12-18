@@ -12,6 +12,8 @@ use crate::shader::builtins::SamplerShape;
 /// texture unit bound to a `sampler2D` / `samplerCube` parameter.
 pub(crate) enum Arg {
     Value(Val),
+    /// A struct/array value that carries samplers, with its canonical sampler path.
+    ValuePath(Val, String),
     Place(Place),
     Sampler(u8),
 }
@@ -19,7 +21,7 @@ pub(crate) enum Arg {
 impl Arg {
     pub(super) fn ty(&self) -> Ty {
         match self {
-            Arg::Value(v) => v.ty.clone(),
+            Arg::Value(v) | Arg::ValuePath(v, _) => v.ty.clone(),
             Arg::Place(p) => p.ty(),
             Arg::Sampler(_) => Ty::INT,
         }
@@ -220,6 +222,9 @@ impl Compiler {
                 let rhs = self.assign()?;
                 match op {
                     AssignOp::Plain => {
+                        if self.type_contains_sampler(&place.ty()) {
+                            return Err("a struct containing a sampler cannot be assigned".into());
+                        }
                         if self.version == Version::Essl100
                             && matches!(place.ty(), Ty::Struct { .. })
                             && self.type_contains_array(&place.ty())
@@ -688,6 +693,12 @@ impl Compiler {
             let rhs = self.relational()?;
             if lhs.ty != rhs.ty {
                 return Err(err_compare_types(&lhs.ty, &rhs.ty));
+            }
+            if self.type_contains_sampler(&lhs.ty) {
+                return Err(format!(
+                    "'==' and '!=' cannot compare a value containing a sampler ({})",
+                    lhs.ty
+                ));
             }
             if self.type_contains_array(&lhs.ty) {
                 return Err(format!("'==' and '!=' cannot compare {}", lhs.ty));
@@ -1301,6 +1312,8 @@ impl Compiler {
     }
 
     fn resolve_sampler(&mut self, name: &str) -> Result<(u8, SamplerKind), String> {
+        let name = self.resolve_sampler_alias(name);
+        let name = name.as_str();
         if let Some((slot, kind, _, _)) = self.find_sampler(name) {
             return Ok((slot, kind));
         }
@@ -1387,6 +1400,15 @@ impl Compiler {
                 continue;
             }
             args.push(match param.qual {
+                ParamQual::In if self.type_contains_sampler(&param.ty) => {
+                    let start = self.toks.pos;
+                    let path = self.consume_sampler_name()?;
+                    let end = self.toks.pos;
+                    self.toks.pos = start;
+                    let value = self.assign()?;
+                    self.toks.pos = end;
+                    Arg::ValuePath(value, path)
+                }
                 ParamQual::In => Arg::Value(self.assign()?),
                 _ => Arg::Place(
                     self.required_place(|| format!("argument {} of '{name}' (out)", i + 1))?,
@@ -1456,6 +1478,7 @@ impl Compiler {
         self.b.begin_inline()?;
         let saved_floor = self.b.enter_function();
         let mut saved_samplers: Vec<(String, Option<SamplerBinding>)> = Vec::new();
+        let mut saved_aliases: Vec<(String, Option<String>)> = Vec::new();
         for (param, arg) in f.params.iter().zip(args) {
             if param.name.is_empty() {
                 continue;
@@ -1472,21 +1495,12 @@ impl Compiler {
                 continue;
             }
             match arg {
-                Arg::Value(v) => {
-                    let v = self
-                        .b
-                        .coerce(&v, &param.ty)
-                        .map_err(|e| format!("argument '{}' of '{}': {e}", param.name, f.name))?;
-                    let mutable = self.may_write(f.body + 1, f.end, &param.name);
-                    let owned = mutable || v.origin == Origin::Fresh;
-                    let binding = self.b.declare(param.name.clone(), v, mutable);
-                    if param.unsigned {
-                        if owned {
-                            self.mark_unsigned(&binding.val);
-                        }
-                    } else if param.ty.kind() == Kind::Int {
-                        self.clear_unsigned(&binding.val);
-                    }
+                Arg::Value(v) => self.bind_in_param(f, param, v)?,
+                Arg::ValuePath(v, path) => {
+                    let target = self.resolve_sampler_alias(&path);
+                    let previous = self.set_sampler_alias(param.name.clone(), target);
+                    saved_aliases.push((param.name.clone(), previous));
+                    self.bind_in_param(f, param, v)?;
                 }
                 Arg::Place(place) => {
                     if place.ty() != param.ty {
@@ -1542,6 +1556,16 @@ impl Compiler {
                 }
             }
         }
+        for (name, previous) in saved_aliases.into_iter().rev() {
+            match previous {
+                Some(target) => {
+                    self.set_sampler_alias(name, target);
+                }
+                None => {
+                    self.remove_sampler_alias(&name);
+                }
+            }
+        }
         body?;
         self.b.check()?;
         match &f.ret {
@@ -1552,6 +1576,25 @@ impl Compiler {
                 .map(Some)
                 .ok_or_else(|| format!("'{}' must return a {ty}", f.name)),
         }
+    }
+
+    /// Binds a by-value call argument to its inlined parameter.
+    fn bind_in_param(&mut self, f: &Function, param: &Param, v: Val) -> Result<(), String> {
+        let v = self
+            .b
+            .coerce(&v, &param.ty)
+            .map_err(|e| format!("argument '{}' of '{}': {e}", param.name, f.name))?;
+        let mutable = self.may_write(f.body + 1, f.end, &param.name);
+        let owned = mutable || v.origin == Origin::Fresh;
+        let binding = self.b.declare(param.name.clone(), v, mutable);
+        if param.unsigned {
+            if owned {
+                self.mark_unsigned(&binding.val);
+            }
+        } else if param.ty.kind() == Kind::Int {
+            self.clear_unsigned(&binding.val);
+        }
+        Ok(())
     }
 
     /// True if the tokens in `from..to` may write the variable `name`.
@@ -1734,7 +1777,7 @@ fn pick_overload_index(overloads: &[Function], args: &[Arg]) -> Option<usize> {
                 .all(|(p, a)| match (p.sampler, a) {
                     (Some(_), Arg::Sampler(_)) => true,
                     (Some(_), _) | (None, Arg::Sampler(_)) => false,
-                    (None, Arg::Value(v)) => v.ty == p.ty,
+                    (None, Arg::Value(v) | Arg::ValuePath(v, _)) => v.ty == p.ty,
                     (None, Arg::Place(place)) => place.ty() == p.ty,
                 })
     };

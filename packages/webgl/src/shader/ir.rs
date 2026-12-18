@@ -28,6 +28,14 @@ pub const MAX_SAMPLERS: usize = 16;
 /// Total fragment output vec4 slots: `MAX_MRT_OUTPUTS` color slots plus one for `gl_FragDepth`.
 pub const MAX_OUTS: usize = MAX_MRT_OUTPUTS + 1;
 
+/// Builtin invariance bits tracked for ESSL 1.00 §4.6.4 link checks.
+pub mod invariant_builtin {
+    pub const POSITION: u8 = 1 << 0;
+    pub const POINT_SIZE: u8 = 1 << 1;
+    pub const FRAG_COORD: u8 = 1 << 2;
+    pub const POINT_COORD: u8 = 1 << 3;
+}
+
 /// Builtin input IDs for `Op::LoadBuiltin`.
 pub mod builtin_id {
     pub const FRAG_COORD_X: u8 = 0;
@@ -288,6 +296,8 @@ pub struct VaryingDesc {
     /// Array length (`1` for non-arrays).
     pub array_len: u32,
     pub flat: bool,
+    /// True when this varying was declared or marked `invariant`.
+    pub is_invariant: bool,
     /// Scalar varying slot index (`0..MAX_VARYING_SLOTS`).
     pub slot_start: u16,
 }
@@ -336,6 +346,8 @@ pub struct ShaderReflection {
     pub writes_frag_depth: bool,
     /// GLSL ES language version the stage was compiled as (`100` or `300`).
     pub glsl_version: u16,
+    /// Builtin invariance bits (`invariant_builtin::*`) declared or pragma-set in this stage.
+    pub invariant_builtins: u8,
 }
 
 /// True when `ops` reads 2x2 quad neighbours: `dFdx`/`dFdy`/`fwidth` and the implicit-LOD

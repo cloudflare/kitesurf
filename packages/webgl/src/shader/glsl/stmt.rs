@@ -154,11 +154,17 @@ impl Compiler {
     }
 
     fn expr_stmt(&mut self) -> Result<(), String> {
+        let constructor = match self.toks.peek() {
+            Tok::Ident(word) if *self.toks.peek_at(1) == Tok::LParen => {
+                self.try_type_named(word)?.is_some()
+            }
+            _ => false,
+        };
         let start = self.toks.pos;
         let v = self.expr()?;
         let assigned =
             (start..self.toks.pos).any(|i| super::expr::is_assignment_op(self.toks.tok(i)));
-        if matches!(v.ty, Ty::Struct { .. } | Ty::Array { .. }) && !assigned {
+        if matches!(v.ty, Ty::Struct { .. } | Ty::Array { .. }) && !assigned && !constructor {
             return Err(format!(
                 "a {} value cannot stand alone as a statement",
                 v.ty

@@ -63,16 +63,24 @@ pub fn declared_version(src: &str) -> Result<Option<u32>, String> {
 
 /// Runs the preprocessor for GLSL ES `version` (100 or 300) and returns plain GLSL text.
 pub fn preprocess(src: &str, version: u32) -> Result<String, String> {
-    preprocess_with_extensions(src, version, ShaderExtensions::all()).map(|(text, _)| text)
+    preprocess_with_extensions(src, version, ShaderExtensions::all()).map(|(text, _, _)| text)
 }
 
-/// Runs the preprocessor with the context's supported extensions and returns the text plus
-/// the per-line active extension timeline.
+/// True when a `#pragma` body is the global `STDGL invariant(all)` declaration.
+pub(crate) fn is_global_invariant_pragma(rest: &str) -> bool {
+    let Ok(toks) = pp_tokens(rest) else {
+        return false;
+    };
+    toks == ["STDGL", "invariant", "(", "all", ")"]
+}
+
+/// Runs the preprocessor with the context's supported extensions and returns the text, the
+/// per-line active extension timeline, and whether `#pragma STDGL invariant(all)` was active.
 pub fn preprocess_with_extensions(
     src: &str,
     version: u32,
     supported: ShaderExtensions,
-) -> Result<(String, ExtensionTimeline), String> {
+) -> Result<(String, ExtensionTimeline, bool), String> {
     let text = strip_comments(src);
     let mut pp = Preprocessor {
         macros: HashMap::new(),
@@ -85,6 +93,7 @@ pub fn preprocess_with_extensions(
         active: ShaderExtensions::default(),
         timeline: ExtensionTimeline::default(),
         seen_tokens: false,
+        global_invariant: false,
     };
     for (name, value) in [
         ("GL_ES", 1i64),
@@ -159,6 +168,8 @@ struct Preprocessor {
     timeline: ExtensionTimeline,
     /// True once any non-preprocessor token line has appeared.
     seen_tokens: bool,
+    /// True after an active `#pragma STDGL invariant(all)`.
+    global_invariant: bool,
 }
 
 /// Expansion counters shared across one line, so a macro DAG bomb fails cleanly.
@@ -167,7 +178,7 @@ struct ExpandStats {
 }
 
 impl Preprocessor {
-    fn run(mut self, text: &str) -> Result<(String, ExtensionTimeline), String> {
+    fn run(mut self, text: &str) -> Result<(String, ExtensionTimeline, bool), String> {
         let lines: Vec<&str> = text.split('\n').collect();
         // A trailing newline produces an empty final entry that must not add another line.
         let count = if text.ends_with('\n') {
@@ -279,7 +290,12 @@ impl Preprocessor {
                 }
                 "error" => return Err(at(format!("#error{rest}"))),
                 "extension" => self.extension(rest, line_no).map_err(at)?,
-                "pragma" | "line" => {}
+                "pragma" => {
+                    if is_global_invariant_pragma(rest) {
+                        self.global_invariant = true;
+                    }
+                }
+                "line" => {}
                 other => return Err(at(format!("unknown directive #{other}"))),
             }
             if name != "version" && !name.is_empty() {
@@ -292,7 +308,7 @@ impl Preprocessor {
         if !conds.is_empty() {
             return Err("unterminated #if".into());
         }
-        Ok((self.out, self.timeline))
+        Ok((self.out, self.timeline, self.global_invariant))
     }
 
     /// Applies one `#extension <name> : <behavior>` directive.

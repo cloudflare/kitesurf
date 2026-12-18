@@ -18,7 +18,8 @@ const MAX_REGS: usize = u16::MAX as usize;
 /// Most unoptimized ops one stage may emit, so a pathological source fails instead of growing.
 pub(crate) const MAX_RAW_OPS: usize = 65_536;
 /// Most calls one stage may inline, so a diamond call graph fails instead of running 2^n bodies.
-pub(crate) const MAX_INLINED_CALLS: usize = 512;
+/// Large generated shaders with nested comparison helpers stay under this bound.
+pub(crate) const MAX_INLINED_CALLS: usize = 2048;
 /// Most scalar registers one array type may span, which keeps every derived size exact.
 pub(crate) const MAX_ARRAY_LANES: usize = u16::MAX as usize;
 

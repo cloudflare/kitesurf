@@ -19,15 +19,17 @@ use crate::shader::codegen::{
     Arith, Binding, Builder, Cmp, Kind, Origin, Place, StructFieldInit, Ty, Val,
 };
 use crate::shader::ir::{
-    builtin_id, frag_out, vert_out, AttribDesc, BitOp, FragOutputDesc, GlApi, GlType, Op,
-    Precision, RawShader, ShaderReflection, ShaderStage, UniformDesc, VaryingDesc,
+    builtin_id, frag_out, invariant_builtin, vert_out, AttribDesc, BitOp, FragOutputDesc, GlApi,
+    GlType, Op, Precision, RawShader, ShaderReflection, ShaderStage, UniformDesc, VaryingDesc,
     MAX_ATTRIB_SLOTS, MAX_MRT_OUTPUTS, MAX_SAMPLERS, MAX_VARYING_SLOTS,
 };
 use std::borrow::Cow;
 
 use crate::shader::extensions::{ExtensionTimeline, ShaderExtensions};
 use crate::shader::lex::{describe, lex_into_stripping_directives, Cursor, Tok, Tokens};
-use crate::shader::preprocess::{declared_version, preprocess_with_extensions};
+use crate::shader::preprocess::{
+    declared_version, is_global_invariant_pragma, preprocess_with_extensions,
+};
 use decl::sampler_name;
 pub(crate) use expr::Arg;
 use ident::validate_user_ident;
@@ -95,9 +97,20 @@ pub fn compile_stage_with_extensions(
     } else {
         100
     };
-    let (text, strip_directives, extensions) = prepare_source(src, number, supported)?;
+    let (text, strip_directives, extensions, global_invariant) =
+        prepare_source(src, number, supported)?;
+    if version == Version::Essl300 && stage == ShaderStage::Fragment && global_invariant {
+        return Err("'#pragma STDGL invariant(all)' is not allowed in a fragment shader".into());
+    }
     let toks = lex_sized(&text, strip_directives)?;
-    let mut c = Compiler::new(Cursor::new(toks), version, stage, supported, extensions);
+    let mut c = Compiler::new(
+        Cursor::new(toks),
+        version,
+        stage,
+        supported,
+        extensions,
+        global_invariant,
+    );
     match c.program() {
         Ok(()) => {
             let reflection = c.reflection();
@@ -152,10 +165,12 @@ fn has_unsigned_literal(s: &str) -> bool {
 
 /// Fast path for sources the preprocessor would only copy: no macros, conditionals or line
 /// continuations, and at most the ignored directives (`#version`, `#extension`, `#pragma`,
-/// `#line`). Returns whether the lexer must skip those directive lines.
-fn fast_source(src: &str) -> Option<bool> {
+/// `#line`). Returns whether the lexer must skip those directive lines and whether the source
+/// sets `#pragma STDGL invariant(all)`.
+fn fast_source(src: &str) -> Option<(bool, bool)> {
     let bytes = src.as_bytes();
     let mut saw_directive = false;
+    let mut global_invariant = false;
     let mut seen_code = false;
     let mut i = 0;
     while i < bytes.len() {
@@ -180,6 +195,9 @@ fn fast_source(src: &str) -> Option<bool> {
             if !ignorable {
                 return None;
             }
+            if name == "pragma" && is_global_invariant_pragma(&directive[name_len..]) {
+                global_invariant = true;
+            }
             if name != "version" && !name.is_empty() {
                 seen_code = true;
             }
@@ -196,38 +214,39 @@ fn fast_source(src: &str) -> Option<bool> {
             i += 1;
         }
     }
-    Some(saw_directive)
+    Some((saw_directive, global_invariant))
 }
 
-/// Returns the text the lexer reads, whether it must skip ignored directive lines, and the
-/// `#extension` timeline: `src` itself when preprocessing would only copy it, otherwise the
-/// preprocessed text.
+/// Returns the text the lexer reads, whether it must skip ignored directive lines, the
+/// `#extension` timeline, and whether `#pragma STDGL invariant(all)` appeared: `src` itself when
+/// preprocessing would only copy it, otherwise the preprocessed text.
 fn prepare_source(
     src: &str,
     number: u32,
     supported: ShaderExtensions,
-) -> Result<(Cow<'_, str>, bool, ExtensionTimeline), String> {
+) -> Result<(Cow<'_, str>, bool, ExtensionTimeline, bool), String> {
     if !src.is_ascii() {
-        let (text, extensions) = preprocess_slow(src, number, supported)?;
-        return Ok((Cow::Owned(text), false, extensions));
+        let (text, extensions, invariant) = preprocess_slow(src, number, supported)?;
+        return Ok((Cow::Owned(text), false, extensions, invariant));
     }
     if src.as_bytes().contains(&b'\\') {
-        let (text, extensions) = preprocess_slow(src, number, supported)?;
-        return Ok((Cow::Owned(text), false, extensions));
+        let (text, extensions, invariant) = preprocess_slow(src, number, supported)?;
+        return Ok((Cow::Owned(text), false, extensions, invariant));
     }
     if number >= 300 && has_unsigned_literal(src) {
-        let (text, extensions) = preprocess_slow(src, number, supported)?;
-        return Ok((Cow::Owned(text), false, extensions));
+        let (text, extensions, invariant) = preprocess_slow(src, number, supported)?;
+        return Ok((Cow::Owned(text), false, extensions, invariant));
     }
     match fast_source(src) {
-        Some(strip_directives) => Ok((
+        Some((strip_directives, invariant)) => Ok((
             Cow::Borrowed(src),
             strip_directives,
             ExtensionTimeline::default(),
+            invariant,
         )),
         None => {
-            let (text, extensions) = preprocess_slow(src, number, supported)?;
-            Ok((Cow::Owned(text), false, extensions))
+            let (text, extensions, invariant) = preprocess_slow(src, number, supported)?;
+            Ok((Cow::Owned(text), false, extensions, invariant))
         }
     }
 }
@@ -240,7 +259,7 @@ fn preprocess_slow(
     src: &str,
     number: u32,
     supported: ShaderExtensions,
-) -> Result<(String, ExtensionTimeline), String> {
+) -> Result<(String, ExtensionTimeline, bool), String> {
     preprocess_with_extensions(src, number, supported)
 }
 
@@ -495,6 +514,12 @@ pub(crate) struct Compiler {
     pub frag_depth: Option<u16>,
     /// True when the fragment stage writes `gl_FragDepth` / `gl_FragDepthEXT`.
     pub writes_frag_depth: bool,
+    /// True when `#pragma STDGL invariant(all)` set every vertex output invariant.
+    pub global_invariant: bool,
+    /// Bitset of builtins marked invariant (`invariant_builtin::*`).
+    pub invariant_builtins: u8,
+    /// Aliases mapping a struct function parameter name to its argument's sampler path.
+    pub sampler_aliases: Vec<(String, String)>,
     /// Bitset of registers that hold a `uint` / `uvec*` value, so `>>` lowers to `BitOp::UShr`.
     pub unsigned: Vec<u64>,
     /// Current statement/expression nesting, capped at `MAX_PARSE_DEPTH`.
@@ -516,7 +541,13 @@ impl Compiler {
         stage: ShaderStage,
         supported: ShaderExtensions,
         extensions: ExtensionTimeline,
+        global_invariant: bool,
     ) -> Self {
+        let invariant_builtins = if global_invariant && stage == ShaderStage::Vertex {
+            invariant_builtin::POSITION | invariant_builtin::POINT_SIZE
+        } else {
+            0
+        };
         Self {
             toks,
             b: Builder::new(),
@@ -548,6 +579,9 @@ impl Compiler {
             frag_coord: false,
             frag_depth: None,
             writes_frag_depth: false,
+            global_invariant,
+            invariant_builtins,
+            sampler_aliases: Vec::new(),
             unsigned: Vec::new(),
             depth: 0,
             unroll_tokens_remaining: UNROLL_TOKEN_BUDGET,
@@ -595,6 +629,19 @@ impl Compiler {
                 def.fields
                     .iter()
                     .any(|field| self.type_contains_array(&field.ty))
+            }),
+            _ => false,
+        }
+    }
+
+    /// True when `ty` is a struct or array that contains a sampler field at any depth.
+    pub(super) fn type_contains_sampler(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Array { elem, .. } => self.type_contains_sampler(elem),
+            Ty::Struct { .. } => self.b.struct_def(ty).is_some_and(|def| {
+                def.fields
+                    .iter()
+                    .any(|field| field.sampler.is_some() || self.type_contains_sampler(&field.ty))
             }),
             _ => false,
         }
@@ -778,6 +825,7 @@ impl Compiler {
             } else {
                 100
             },
+            invariant_builtins: self.invariant_builtins,
         }
     }
 
@@ -890,6 +938,42 @@ impl Compiler {
     pub(super) fn remove_sampler(&mut self, name: &str) -> Option<SamplerBinding> {
         let index = self.samplers.iter().position(|(n, _)| n == name)?;
         Some(self.samplers.remove(index).1)
+    }
+
+    /// Rewrites a sampler path through active struct-parameter aliases.
+    pub(super) fn resolve_sampler_alias(&self, name: &str) -> String {
+        let mut name = name.to_string();
+        for _ in 0..=self.sampler_aliases.len() {
+            let mut changed = false;
+            for (alias, target) in self.sampler_aliases.iter().rev() {
+                if let Some(rest) = name.strip_prefix(alias.as_str()) {
+                    if rest.is_empty() || rest.starts_with('.') || rest.starts_with('[') {
+                        name = format!("{target}{rest}");
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        name
+    }
+
+    /// Binds or replaces alias `name -> target`, returning the previous target.
+    pub(super) fn set_sampler_alias(&mut self, name: String, target: String) -> Option<String> {
+        if let Some((_, existing)) = self.sampler_aliases.iter_mut().find(|(n, _)| *n == name) {
+            return Some(std::mem::replace(existing, target));
+        }
+        self.sampler_aliases.push((name, target));
+        None
+    }
+
+    /// Removes alias `name`, returning its target.
+    pub(super) fn remove_sampler_alias(&mut self, name: &str) -> Option<String> {
+        let index = self.sampler_aliases.iter().position(|(n, _)| n == name)?;
+        Some(self.sampler_aliases.remove(index).1)
     }
 }
 

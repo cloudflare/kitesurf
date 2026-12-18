@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::shader::ir::{
-    vert_out, AttribDesc, GlType, Op, Precision, RawShader, ShaderReflection, ShaderStage,
-    VaryingDesc, MAX_VARYING_SLOTS,
+    invariant_builtin, vert_out, AttribDesc, GlType, Op, Precision, RawShader, ShaderReflection,
+    ShaderStage, VaryingDesc, MAX_VARYING_SLOTS,
 };
 use crate::shader::opt;
 
@@ -79,6 +79,29 @@ fn fail_varying_type(err: &mut String, name: &str, v_ty: GlType, f_ty: GlType) -
         err,
         "varying '{}' is {:?} in the vertex shader but {:?} in the fragment shader",
         name, v_ty, f_ty
+    );
+    false
+}
+
+/// Writes a varying invariance mismatch error to `err` and returns `false`.
+#[inline(never)]
+fn fail_varying_invariance(err: &mut String, name: &str) -> bool {
+    err.clear();
+    let _ = write!(
+        err,
+        "varying '{}' must be invariant in both shaders or neither",
+        name
+    );
+    false
+}
+
+/// Writes a builtin invariant pairing error to `err` and returns `false`.
+#[inline(never)]
+fn fail_builtin_invariance(err: &mut String, fragment: &str, vertex: &str) -> bool {
+    err.clear();
+    let _ = write!(
+        err,
+        "invariant {fragment} requires invariant {vertex} in the vertex shader"
     );
     false
 }
@@ -288,6 +311,9 @@ pub fn link_raw_capturing(
         );
     }
     if ok {
+        ok = link_builtin_invariance(&program.vs, &program.fs, &mut error);
+    }
+    if ok {
         prune_unread_varyings(
             &mut program.vs,
             &mut program.fs,
@@ -485,6 +511,9 @@ fn link_varyings(
         if v.ty != f.ty || v.array_len != f.array_len {
             return fail_varying_type(err, &v.name, v.ty, f.ty);
         }
+        if vs.reflection.glsl_version == 100 && v.is_invariant != f.is_invariant {
+            return fail_varying_invariance(err, &v.name);
+        }
         if next_slot + count > MAX_VARYING_SLOTS as u16 {
             return fail_varying_slots(err);
         }
@@ -572,6 +601,23 @@ fn link_varyings(
     }
     *total = next_slot;
     *flat_mask_out = flat_mask;
+    true
+}
+
+/// ESSL 1.00 requires an invariant fragment builtin input to have an invariant vertex counterpart.
+#[inline(never)]
+fn link_builtin_invariance(vs: &RawShader, fs: &RawShader, err: &mut String) -> bool {
+    if vs.reflection.glsl_version != 100 {
+        return true;
+    }
+    let vb = vs.reflection.invariant_builtins;
+    let fb = fs.reflection.invariant_builtins;
+    if fb & invariant_builtin::FRAG_COORD != 0 && vb & invariant_builtin::POSITION == 0 {
+        return fail_builtin_invariance(err, "gl_FragCoord", "gl_Position");
+    }
+    if fb & invariant_builtin::POINT_COORD != 0 && vb & invariant_builtin::POINT_SIZE == 0 {
+        return fail_builtin_invariance(err, "gl_PointCoord", "gl_PointSize");
+    }
     true
 }
 
@@ -1053,6 +1099,7 @@ void main(){fragColor=vec4(v_uv,0.0,1.0);}
             ty: GlType::Vec4,
             array_len: 1,
             flat: false,
+            is_invariant: false,
             slot_start: 8,
         });
         let program = link_raw(v, f, &[]).expect("link");
