@@ -41,6 +41,7 @@ export interface WebGlDomBridge {
     antialias: boolean,
   ): boolean;
   webglResize(nodeId: number, width: number, height: number): void;
+  webglDrawingBufferStorage?(nodeId: number, format: number, width: number, height: number): void;
   webglExec(nodeId: number, cmds: Uint8Array): number;
   webglPresent(nodeId: number, force: boolean): number;
   webglEndFrame(nodeId: number): void;
@@ -2210,9 +2211,17 @@ class WebGlContextBase {
     this.#drawingBufferFormatValue = format;
     this.#storageWidth = Math.max(1, storageWidth);
     this.#storageHeight = Math.max(1, storageHeight);
-    this.#width = -1;
-    this.#height = -1;
-    this.#ensureSize();
+    this.#width = this.#storageWidth;
+    this.#height = this.#storageHeight;
+    this.#invalidateSizedShadows();
+    try {
+      const handle = bridge();
+      if (typeof handle.webglDrawingBufferStorage === "function") {
+        handle.webglDrawingBufferStorage(this.#id, format, this.#width, this.#height);
+      } else {
+        handle.webglResize(this.#id, this.#width, this.#height);
+      }
+    } catch {}
   }
 
   /** The shared state a WebGL 2 context reaches, because it cannot read this class's #private. */

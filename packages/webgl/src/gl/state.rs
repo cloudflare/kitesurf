@@ -31,6 +31,8 @@ pub struct GlContext {
     pub(super) premultiplied_alpha: bool,
     pub(super) preserve_drawing_buffer: bool,
     pub(super) default_target: Box<RenderTarget>,
+    /// Storage format of the default drawing buffer's color plane.
+    pub(super) default_target_format: ColorFormat,
     pub(super) dirty: bool,
     pub(super) error: u32,
     pub(super) next_id: u32,
@@ -294,6 +296,7 @@ impl GlContext {
             premultiplied_alpha,
             preserve_drawing_buffer,
             default_target,
+            default_target_format: ColorFormat::Rgba8,
             dirty: true,
             error: constants::NO_ERROR,
             next_id: 1,
@@ -626,10 +629,21 @@ impl GlContext {
 
     /// True when resizing the default drawing buffer to `(width, height)` fits the budget.
     pub(super) fn default_target_fits(&self, width: u32, height: u32) -> bool {
+        self.default_target_fits_format(width, height, self.default_target_format)
+    }
+
+    /// True when the default drawing buffer at `(width, height)` with `format` fits the budget.
+    pub(super) fn default_target_fits_format(
+        &self,
+        width: u32,
+        height: u32,
+        format: ColorFormat,
+    ) -> bool {
         let old = self.default_target.byte_size();
-        let new = target_byte_estimate(
+        let new = target_byte_estimate_with_bpp(
             width,
             height,
+            format.bytes_per_pixel(),
             self.default_target.depth.is_some(),
             self.default_target.stencil.is_some(),
         );
@@ -637,6 +651,55 @@ impl GlContext {
             .saturating_sub(old)
             .saturating_add(new)
             <= self.max_memory_bytes
+    }
+
+    /// Reallocates the drawing buffer with a sized internal format, halving large sizes to fit
+    /// the budget as WebGL §2.2 allows instead of raising `OUT_OF_MEMORY`.
+    pub fn set_drawing_buffer_storage(
+        &mut self,
+        gl_format: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), &'static str> {
+        let format = match gl_format {
+            constants::RGBA8 | constants::RGB8 => ColorFormat::Rgba8,
+            constants::SRGB8_ALPHA8 => ColorFormat::Srgb8Alpha8,
+            constants::RGBA16F | constants::RGB16F => ColorFormat::Rgba32F,
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                return Err("unsupported drawingBufferStorage format");
+            }
+        };
+        if width > MAX_TARGET_DIM || height > MAX_TARGET_DIM {
+            self.set_error(constants::INVALID_VALUE);
+            return Err("framebuffer dimensions exceed MAX_TARGET_DIM");
+        }
+        let (logical_width, logical_height) = (width.max(1), height.max(1));
+        let (mut bw, mut bh) = self.backing_dimensions_for(logical_width, logical_height);
+        while (bw > 1 || bh > 1) && !self.default_target_fits_format(bw, bh, format) {
+            bw = (bw / 2).max(1);
+            bh = (bh / 2).max(1);
+        }
+        let has_depth = self.default_target.depth.is_some();
+        let has_stencil = self.default_target.stencil.is_some();
+        let mut target = RenderTarget::with_colors(bw, bh, &[format], has_depth, has_stencil)?;
+        let color = [0.0, 0.0, 0.0, if self.alpha { 0.0 } else { 1.0 }];
+        target.clear_color(color, [true; 4], None);
+        target.clear_depth(1.0, true, None);
+        target.clear_stencil(0, 0xFF, None);
+        if !self.alpha {
+            target.force_opaque_alpha();
+        }
+        let old = self.default_target.byte_size();
+        let new = target.byte_size();
+        *self.default_target = target;
+        self.default_target_format = format;
+        self.logical_width = logical_width;
+        self.logical_height = logical_height;
+        self.adjust_memory(old, new);
+        self.dirty = true;
+        self.draw_state_dirty = true;
+        Ok(())
     }
 
     /// Reallocates the default drawing buffer, keeping the byte counter and alpha invariant.
@@ -660,6 +723,25 @@ impl GlContext {
 
     pub fn framebuffer_rgba8(&self) -> &[u8] {
         self.default_target.primary_rgba8().unwrap_or(&[])
+    }
+
+    /// Straight RGBA8 copy of the default drawing buffer, quantizing a float plane when needed.
+    pub fn copy_framebuffer_rgba8(&self) -> Option<Vec<u8>> {
+        match self.default_target.colors[0].as_ref()? {
+            ColorPlane::Rgba8(px) => Some(px.bytes.clone()),
+            ColorPlane::Rgba32F(floats) => {
+                let mut bytes = Vec::with_capacity(floats.len());
+                for &value in floats.iter() {
+                    let quantized = if value.is_nan() {
+                        0.0
+                    } else {
+                        value.clamp(0.0, 1.0)
+                    };
+                    bytes.push((quantized * 255.0 + 0.5) as u8);
+                }
+                Some(bytes)
+            }
+        }
     }
 
     /// Backing size of the default drawing buffer, matching `framebuffer_rgba8()` length.
@@ -1170,7 +1252,12 @@ impl GlContext {
             return None;
         };
         if id == 0 {
-            return Some((constants::RGBA, constants::UNSIGNED_BYTE));
+            let ty = if self.default_target_format.is_float() {
+                constants::FLOAT
+            } else {
+                constants::UNSIGNED_BYTE
+            };
+            return Some((constants::RGBA, ty));
         }
         let attachment = self
             .framebuffers

@@ -119,14 +119,22 @@ fn straight_framebuffer(ctx: &GlContext) -> Option<(u32, u32, Vec<u8>)> {
     if width == 0 || height == 0 {
         return None;
     }
-    let pixels = ctx.framebuffer_rgba8();
     let expected = (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)?;
-    if pixels.len() != expected {
-        return None;
-    }
-    let mut rgba = pixels.to_vec();
+    let pixels = ctx.framebuffer_rgba8();
+    let mut rgba = if pixels.is_empty() {
+        let copied = ctx.copy_framebuffer_rgba8()?;
+        if copied.len() != expected {
+            return None;
+        }
+        copied
+    } else {
+        if pixels.len() != expected {
+            return None;
+        }
+        pixels.to_vec()
+    };
     if ctx.get_context_attributes().premultiplied_alpha {
         unpremultiply_rgba8_in_place(&mut rgba);
     }
@@ -1202,6 +1210,16 @@ impl DomHandle {
         }
     }
 
+    #[wasm_bindgen(js_name = "webglDrawingBufferStorage")]
+    pub fn webgl_drawing_buffer_storage(&self, node_id: u32, format: u32, width: u32, height: u32) {
+        with_context(self, node_id, |ctx| {
+            let _ = ctx.set_drawing_buffer_storage(format, width, height);
+        });
+        if let Ok(mut registry) = self.webgl.try_borrow_mut() {
+            registry.last_present.remove(&node_id);
+        }
+    }
+
     #[wasm_bindgen(js_name = "webglExec")]
     pub fn webgl_exec(&self, node_id: u32, cmds: &[u8]) -> i32 {
         self.webgl_exec_inner(node_id, cmds)
@@ -1263,10 +1281,18 @@ impl DomHandle {
             if width == 0 || height == 0 {
                 return None;
             }
-            let src = ctx.framebuffer_rgba8();
             let expected = (width as usize)
                 .checked_mul(height as usize)?
                 .checked_mul(4)?;
+            let copied = if ctx.framebuffer_rgba8().is_empty() {
+                Some(ctx.copy_framebuffer_rgba8()?)
+            } else {
+                None
+            };
+            let src = match copied.as_deref() {
+                Some(bytes) => bytes,
+                None => ctx.framebuffer_rgba8(),
+            };
             if src.len() != expected {
                 return None;
             }

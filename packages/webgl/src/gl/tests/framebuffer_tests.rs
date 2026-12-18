@@ -6296,3 +6296,56 @@ fn recreating_color_attachment_keeps_wide_integer_targets_working() {
         }
     }
 }
+
+#[test]
+fn drawing_buffer_storage_srgb8_alpha8_encodes_clear_color() {
+    let mut ctx = context(GlApi::WebGl2);
+    ctx.set_drawing_buffer_storage(constants::SRGB8_ALPHA8, 16, 32)
+        .expect("sized sRGB drawing buffer");
+    ctx.clear_color(0.21586, 0.05127, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let px = ctx.read_pixels(0, 0, 1, 1);
+    assert_eq!(px, vec![128, 64, 0, 255]);
+    let rgba8 = ctx.framebuffer_rgba8();
+    assert_eq!(rgba8.len(), 16 * 32 * 4);
+    assert_eq!(&rgba8[0..4], &[128, 64, 0, 255]);
+}
+
+#[test]
+fn drawing_buffer_storage_rgba16f_reads_floats_and_quantizes_rgba8() {
+    let mut ctx = context(GlApi::WebGl2);
+    ctx.set_drawing_buffer_storage(constants::RGBA16F, 18, 28)
+        .expect("sized float drawing buffer");
+    assert_eq!(ctx.dimensions(), (18, 28));
+    ctx.clear_color(0.25, 0.5, 0.75, 0.125);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let bytes = ctx.read_pixels_typed(0, 0, 1, 1, constants::RGBA, constants::FLOAT);
+    assert_eq!(bytes.len(), 16);
+    let floats: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert_eq!(floats, vec![0.25, 0.5, 0.75, 0.125]);
+    let rgba8 = ctx.copy_framebuffer_rgba8().expect("quantized copy");
+    assert_eq!(rgba8.len(), 18 * 28 * 4);
+    assert_eq!(&rgba8[0..4], &[64, 128, 191, 32]);
+}
+
+#[test]
+fn default_rgba8_drawing_buffer_rejects_float_read_pixels() {
+    let mut ctx = context(GlApi::WebGl2);
+    ctx.clear_color(1.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    let mut out = [0u8; 16];
+    assert_eq!(
+        ctx.read_pixels_into(0, 0, 1, 1, constants::RGBA, constants::FLOAT, &mut out),
+        0
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    assert_eq!(
+        ctx.get_parameter(constants::IMPLEMENTATION_COLOR_READ_TYPE),
+        ParameterValue::Int(constants::UNSIGNED_BYTE as i32)
+    );
+}

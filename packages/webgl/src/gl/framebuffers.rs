@@ -4372,7 +4372,19 @@ impl GlContext {
         ty: u32,
     ) -> bool {
         if fbo_id == 0 {
-            return format == constants::RGBA && ty == constants::UNSIGNED_BYTE;
+            if format != constants::RGBA {
+                return false;
+            }
+            if self.default_target_format.is_float() {
+                return matches!(
+                    ty,
+                    constants::FLOAT
+                        | constants::HALF_FLOAT
+                        | constants::HALF_FLOAT_OES
+                        | constants::UNSIGNED_BYTE
+                );
+            }
+            return ty == constants::UNSIGNED_BYTE;
         }
         let Some(gl_ifmt) = gl_ifmt else {
             return false;

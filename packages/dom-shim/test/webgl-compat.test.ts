@@ -91,6 +91,7 @@ const bridge = vi.hoisted(() => ({
     | undefined,
   presents: 0,
   resizes: [] as number[][],
+  storages: [] as number[][],
   getVertexAttrib: undefined as
     | ((nodeId: number, index: number, pname: number) => unknown)
     | undefined,
@@ -206,6 +207,14 @@ vi.mock("../src/state.js", async (importOriginal) => {
         webglCreate: () => true,
         webglResize: (nodeId: number, width: number, height: number) => {
           bridge.resizes.push([nodeId, width, height]);
+        },
+        webglDrawingBufferStorage: (
+          nodeId: number,
+          format: number,
+          width: number,
+          height: number,
+        ) => {
+          bridge.storages.push([nodeId, format, width, height]);
         },
         webglExec: (_nodeId: number, bytes: Uint8Array) => {
           bridge.execs.push(bytes.slice());
@@ -6370,6 +6379,19 @@ it("reports RGB8 for an alpha:false drawing buffer and gates storage formats", (
   gl2.drawingBufferStorage(constant(gl2, "RGBA8"), 4097, 4);
   expect(gl2.getError()).toBe(invalidValue);
   expect(gl2.drawingBufferFormat).toBe(constant(gl2, "RGBA16F"));
+});
+
+it("forwards drawingBufferStorage format and size to the bridge", () => {
+  const gl = context();
+  gl.getExtension("EXT_color_buffer_float");
+  const format = constant(gl, "RGBA16F");
+  bridge.storages.length = 0;
+  bridge.resizes.length = 0;
+  gl.drawingBufferStorage(format, 16, 32);
+  expect(bridge.storages).toEqual([[1, format, 16, 32]]);
+  expect(bridge.resizes).toEqual([]);
+  expect(gl.drawingBufferWidth).toBe(16);
+  expect(gl.drawingBufferHeight).toBe(32);
 });
 
 it("keeps the bindBuffer cache in step with indexed buffer bindings", () => {

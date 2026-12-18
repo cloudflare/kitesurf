@@ -1570,8 +1570,18 @@ pub(super) fn copy_stencil_plane_into(dst: &mut [u8], src: &[u8], reuse: bool) {
 }
 
 pub(super) fn target_byte_estimate(width: u32, height: u32, depth: bool, stencil: bool) -> usize {
+    target_byte_estimate_with_bpp(width, height, 4, depth, stencil)
+}
+
+pub(super) fn target_byte_estimate_with_bpp(
+    width: u32,
+    height: u32,
+    color_bpp: usize,
+    depth: bool,
+    stencil: bool,
+) -> usize {
     let pixels = (width as usize).saturating_mul(height as usize);
-    let color = pixels.saturating_mul(4);
+    let color = pixels.saturating_mul(color_bpp);
     let depth_bytes = if depth { pixels.saturating_mul(4) } else { 0 };
     let stencil_bytes = if stencil { pixels } else { 0 };
     color
