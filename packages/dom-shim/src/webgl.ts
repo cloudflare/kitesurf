@@ -556,6 +556,18 @@ function isAttribNameValid(name: string, webgl2: boolean): boolean {
   return name.length <= maxLength && /^[A-Za-z0-9_]*$/.test(name);
 }
 
+const UNIFORM_NAME_PATTERN = new RegExp(
+  "^[A-Za-z_][A-Za-z0-9_]*" +
+    "(?:(?:\\.[A-Za-z_][A-Za-z0-9_]*)|(?:\\[[0-9]+\\]))*$",
+);
+
+/** True for a GLSL identifier with struct fields or array subscripts within the name limit. */
+function isUniformNameValid(name: string, webgl2: boolean): boolean {
+  const maxLength = webgl2 ? 1024 : 256;
+  if (name.length > maxLength) return false;
+  return name === "" || UNIFORM_NAME_PATTERN.test(name);
+}
+
 // Rust `MAX_TARGET_DIM` and the canvas surface cap: drawing buffers never exceed this.
 const MAX_DRAWING_BUFFER_DIM = 4096;
 
@@ -747,19 +759,29 @@ const DRAWING_BUFFER_STORAGE_FORMATS: ReadonlySet<number> = new Set([
   C2.RGBA8,
   C2.RGB10_A2,
   C2.SRGB8_ALPHA8,
+]);
+
+const DRAWING_BUFFER_FLOAT_FORMATS: ReadonlySet<number> = new Set([
   C2.RGB16F,
   C2.RGBA16F,
   C2.RGB32F,
   C2.RGBA32F,
 ]);
 
-// GLES 3.0 §6.1.15 sample counts: 4 for non-integer renderable formats, empty for integer ones.
+// GLES 3.0 §6.1.15 sample counts: 4 for non-integer renderable formats; integer and
+// unsized formats report none.
 function renderbufferSampleCounts(
   internalFormat: number,
   floatEnabled: boolean,
   halfFloatEnabled: boolean,
 ): Int32Array | null {
-  if (RENDERBUFFER_INTEGER_FORMATS.has(internalFormat)) return new Int32Array(0);
+  if (
+    internalFormat === C1.RGBA ||
+    internalFormat === C1.RGB ||
+    RENDERBUFFER_INTEGER_FORMATS.has(internalFormat)
+  ) {
+    return new Int32Array(0);
+  }
   if (RENDERBUFFER_SAMPLE_FORMATS.has(internalFormat)) return new Int32Array([4]);
   if (RENDERBUFFER_HALF_FLOAT_FORMATS.has(internalFormat)) {
     return floatEnabled || halfFloatEnabled ? new Int32Array([4]) : null;
@@ -1932,6 +1954,8 @@ class WebGlContextBase {
   #renderbuffers = new Map<number, WebGLRenderbuffer>();
   // Attachments kept per framebuffer so a deleted object's wrapper survives while attached.
   #attachments = new Map<WebGLFramebuffer, Map<number, TrackedAttachment>>();
+  // Deleted objects Rust must keep alive until the last framebuffer detaches them.
+  #pendingDeletes = new Map<WebGLObject, number>();
   #framebuffer: WebGLFramebuffer | null = null;
   #readFramebuffer: WebGLFramebuffer | null = null;
   #defaultDrawBuffer: number = C1.BACK;
@@ -2015,6 +2039,7 @@ class WebGlContextBase {
     this.#id = canvas._id;
     this.#webgl2 = webgl2;
     this.#attrs = attrs;
+    this.#drawingBufferFormatValue = attrs.alpha === false ? C2.RGB8 : C2.RGBA8;
     this.#cmd = new WebGlCmdBuf((bytes) => {
       if (this.#lost) return;
       let rc = 0;
@@ -2090,13 +2115,22 @@ class WebGlContextBase {
     this.#unpackColorSpace = webGLColorSpaceOf(value);
   }
 
-  // WebGL2 sized-format drawing buffer allocation; unsupported sized formats are INVALID_ENUM.
+  // Sized-format drawing buffer allocation; unsupported formats are INVALID_ENUM.
   drawingBufferStorage(sizedFormat: number, width: number, height: number): void {
     const lost = this.#lost;
     const maxSide = this.#maxBackingSide();
     const format = toInt(sizedFormat);
-    if (!DRAWING_BUFFER_STORAGE_FORMATS.has(format)) {
+    const floatFormat = DRAWING_BUFFER_FLOAT_FORMATS.has(format);
+    const allowed =
+      (DRAWING_BUFFER_STORAGE_FORMATS.has(format) &&
+        (format !== C2.SRGB8_ALPHA8 || this.#webgl2 || this.#hasExt("ext_srgb"))) ||
+      (floatFormat && this.#hasExt("ext_color_buffer_float"));
+    if (!allowed) {
       this.#setError(C1.INVALID_ENUM);
+      return;
+    }
+    if (this.#attrs.alpha === false && format !== C2.RGB8) {
+      this.#setError(C1.INVALID_OPERATION);
       return;
     }
     const rawWidth = Number(width);
@@ -2595,15 +2629,44 @@ class WebGlContextBase {
     }
   }
 
-  #destroy(object: unknown, kind: number): void {
-    if (!(object instanceof WebGLObject)) return;
-    if (!this.#live.has(object)) return;
+  #isAttached(object: WebGLObject): boolean {
+    for (const entries of this.#attachments.values()) {
+      for (const record of entries.values()) {
+        if (record.object === object) return true;
+      }
+    }
+    return false;
+  }
+
+  #deleteFromBackend(object: WebGLObject, kind: number): void {
     const name = WebGLObject.nameOf(object);
-    this.#forget(object);
-    if (!this.#syncReady()) return;
+    if (name <= 0) return;
     try {
       bridge().webglDeleteObject(this.#id, kind, name);
     } catch {}
+  }
+
+  // An attached deleted object stays usable by its container until the last detach.
+  #flushPendingDeletes(): void {
+    if (this.#pendingDeletes.size === 0) return;
+    for (const [object, kind] of [...this.#pendingDeletes]) {
+      if (this.#isAttached(object)) continue;
+      this.#pendingDeletes.delete(object);
+      if (!this.#syncReady()) continue;
+      this.#deleteFromBackend(object, kind);
+    }
+  }
+
+  #destroy(object: unknown, kind: number): void {
+    if (!(object instanceof WebGLObject)) return;
+    if (!this.#live.has(object)) return;
+    this.#forget(object);
+    if (!this.#syncReady()) return;
+    if (this.#isAttached(object)) {
+      this.#pendingDeletes.set(object, kind);
+      return;
+    }
+    this.#deleteFromBackend(object, kind);
   }
 
   // Deletes only after Rust accepts; a refused delete leaves the wrapper live.
@@ -3015,6 +3078,7 @@ class WebGlContextBase {
         entries.delete(key);
       }
       if (entries.size === 0) this.#attachments.delete(fbo);
+      this.#flushPendingDeletes();
       return;
     }
     const id = WebGLObject.nameOf(object);
@@ -3031,6 +3095,7 @@ class WebGlContextBase {
     } else {
       map.set(key, record);
     }
+    this.#flushPendingDeletes();
   }
 
   #attachmentRecordFor(target: number, attachment: number): TrackedAttachment | null {
@@ -3513,11 +3578,15 @@ class WebGlContextBase {
 
   getContextAttributes(): Record<string, unknown> | null {
     if (this.#lost) return null;
+    let attrs: Record<string, unknown> | null = null;
     try {
-      const attrs = bridge().webglGetContextAttributes(this.#id);
-      if (attrs) return attrs;
+      attrs = bridge().webglGetContextAttributes(this.#id);
     } catch {}
-    return { ...this.#attrs };
+    const result = attrs ? { ...attrs } : { ...this.#attrs };
+    // WebGL 2 conformance requires the requested antialias value; the software backbuffer
+    // cannot multisample, so WebGL 1 keeps the bridge's actual false value.
+    if (this.#webgl2) result.antialias = this.#attrs.antialias === true;
+    return result;
   }
 
   isContextLost(): boolean {
@@ -3642,6 +3711,13 @@ class WebGlContextBase {
           FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT: 0x8211,
           UNSIGNED_NORMALIZED_EXT: 0x8c17,
         };
+      case "ext_color_buffer_half_float":
+        return {
+          RGBA16F_EXT: 0x881a,
+          RGB16F_EXT: 0x881b,
+          FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT: 0x8211,
+          UNSIGNED_NORMALIZED_EXT: 0x8c17,
+        };
       case "ext_float_blend":
         return empty();
       case "oes_standard_derivatives":
@@ -3664,7 +3740,6 @@ class WebGlContextBase {
       case "ext_shader_texture_lod":
       case "ext_frag_depth":
       case "ext_color_buffer_float":
-      case "ext_color_buffer_half_float":
         return empty();
       default:
         return null;
@@ -3751,6 +3826,7 @@ class WebGlContextBase {
     this.#textures.clear();
     this.#renderbuffers.clear();
     this.#attachments.clear();
+    this.#pendingDeletes.clear();
     this.#textureSlots = new WeakMap<WebGLTexture, number>();
     this.#bufferUsage = new WeakMap<WebGLBuffer, number>();
     this.#bufferKind = new WeakMap<WebGLBuffer, "element" | "other">();
@@ -4360,6 +4436,7 @@ class WebGlContextBase {
     if (owned === this.#framebuffer) this.#framebuffer = null;
     if (owned === this.#readFramebuffer) this.#readFramebuffer = null;
     this.#destroy(owned, KIND_FRAMEBUFFER);
+    this.#flushPendingDeletes();
   }
 
   deleteProgram(program: unknown): void {
@@ -5122,8 +5199,7 @@ class WebGlContextBase {
       return null;
     }
     const text = String(name);
-    const maxLength = this.#webgl2 ? 1024 : 256;
-    if (text.length > maxLength || /[^\x00-\x7f]/.test(text)) {
+    if (!isUniformNameValid(text, this.#webgl2)) {
       this.#setError(C1.INVALID_VALUE);
       return null;
     }
@@ -5239,6 +5315,7 @@ class WebGlContextBase {
   }
 
   isBuffer(buffer: unknown): boolean {
+    void this.#lost;
     if (buffer === null || buffer === undefined) return false;
     if (!(buffer instanceof WebGLBuffer)) {
       throw new TypeError("Failed to execute 'isBuffer': argument is not of type 'WebGLBuffer'.");
@@ -5257,6 +5334,7 @@ class WebGlContextBase {
   }
 
   isFramebuffer(framebuffer: unknown): boolean {
+    void this.#lost;
     if (framebuffer === null || framebuffer === undefined) return false;
     if (!(framebuffer instanceof WebGLFramebuffer)) {
       throw new TypeError(
@@ -5268,6 +5346,7 @@ class WebGlContextBase {
   }
 
   isProgram(program: unknown): boolean {
+    void this.#lost;
     if (program === null || program === undefined) return false;
     if (!(program instanceof WebGLProgram)) {
       throw new TypeError("Failed to execute 'isProgram': argument is not of type 'WebGLProgram'.");
@@ -5278,6 +5357,7 @@ class WebGlContextBase {
   }
 
   isRenderbuffer(renderbuffer: unknown): boolean {
+    void this.#lost;
     if (renderbuffer === null || renderbuffer === undefined) return false;
     if (!(renderbuffer instanceof WebGLRenderbuffer)) {
       throw new TypeError(
@@ -5289,6 +5369,7 @@ class WebGlContextBase {
   }
 
   isShader(shader: unknown): boolean {
+    void this.#lost;
     if (shader === null || shader === undefined) return false;
     if (!(shader instanceof WebGLShader)) {
       throw new TypeError("Failed to execute 'isShader': argument is not of type 'WebGLShader'.");
@@ -5304,6 +5385,7 @@ class WebGlContextBase {
   }
 
   isTexture(texture: unknown): boolean {
+    void this.#lost;
     if (texture === null || texture === undefined) return false;
     if (!(texture instanceof WebGLTexture)) {
       throw new TypeError("Failed to execute 'isTexture': argument is not of type 'WebGLTexture'.");

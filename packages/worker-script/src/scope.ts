@@ -476,6 +476,18 @@ export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]
   ]) {
     defineHandler(type);
   }
+  // idlharness resolves Event through self's own property; workerd exposes it inherited.
+  if (
+    !Object.prototype.hasOwnProperty.call(scope, "Event") &&
+    typeof NativeEvent === "function"
+  ) {
+    Object.defineProperty(scope, "Event", {
+      value: NativeEvent,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  }
   defineValue("ErrorEvent", ErrorEventClass);
   defineValue("MessageEvent", MessageEventClass);
   // workerd has no ImageData. MapLibre's worker serializer tests

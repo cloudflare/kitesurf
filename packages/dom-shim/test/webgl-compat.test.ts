@@ -144,6 +144,7 @@ const bridge = vi.hoisted(() => ({
   beginQueryCalls: [] as number[],
   endQueryCalls: [] as number[],
   queryResult: 0,
+  contextAttributes: undefined as Record<string, unknown> | null | undefined,
   getUniformIndices: undefined as
     | ((nodeId: number, program: number, namesJoined: string) => Uint32Array | null)
     | undefined,
@@ -215,6 +216,7 @@ vi.mock("../src/state.js", async (importOriginal) => {
           bridge.presents += 1;
           return bridge.presentRc;
         },
+        webglGetContextAttributes: () => bridge.contextAttributes ?? null,
         webglEndFrame: () => {
           bridge.endFrames += 1;
         },
@@ -806,6 +808,7 @@ beforeEach(() => {
   bridge.beginQueryCalls.length = 0;
   bridge.endQueryCalls.length = 0;
   bridge.queryResult = 0;
+  bridge.contextAttributes = undefined;
   bridge.getUniformIndices = undefined;
   bridge.getUniformBlockIndex = undefined;
   bridge.getActiveUniformBlockName = undefined;
@@ -5656,11 +5659,17 @@ it("reports internal format sample counts with WebGL 2 format and extension rule
   expect(integerUi?.length).toBe(0);
   expect(gl.getError()).toBe(noError);
 
-  for (const name of ["RGB8_SNORM", "RGB16F", "RGB32F", "RGB9_E5", "SRGB8", "RGB", "RGBA"]) {
+  for (const name of ["RGB8_SNORM", "RGB16F", "RGB32F", "RGB9_E5", "SRGB8"]) {
     expect(
       gl.getInternalformatParameter(renderbuffer, constant(gl, name), samples),
     ).toBeNull();
     expect(gl.getError()).toBe(invalidEnum);
+  }
+  for (const name of ["RGB", "RGBA"]) {
+    const unsized = gl.getInternalformatParameter(renderbuffer, constant(gl, name), samples);
+    expect(unsized).toBeInstanceOf(Int32Array);
+    expect(unsized?.length).toBe(0);
+    expect(gl.getError()).toBe(noError);
   }
 
   // Negative controls for target, pname, and extension-gated float formats.
@@ -6179,4 +6188,182 @@ it("tracks element array and vertex array bindings across VAO switches and delet
   gl.deleteVertexArray(vaoA);
   expect(gl.getParameter(vertexArrayBinding)).toBeNull();
   expect(gl.getParameter(elementArrayBinding)).toBe(defaultBuffer);
+});
+
+it("brand-checks is* methods before the null argument check", () => {
+  const names = [
+    "isBuffer",
+    "isFramebuffer",
+    "isProgram",
+    "isRenderbuffer",
+    "isShader",
+    "isTexture",
+  ] as const;
+  for (const ctor of [WebGLRenderingContext, WebGL2RenderingContext]) {
+    for (const name of names) {
+      const method = Reflect.get(ctor.prototype, name) as (...args: unknown[]) => unknown;
+      expect(() => Reflect.apply(method, null, [null])).toThrow(TypeError);
+      expect(() => Reflect.apply(method, {}, [null])).toThrow(TypeError);
+    }
+  }
+  for (const gl of [webgl1Context(), context()]) {
+    for (const name of names) {
+      const method = Reflect.get(gl, name) as (...args: unknown[]) => unknown;
+      expect(Reflect.apply(method, gl, [null])).toBe(false);
+      expect(Reflect.apply(method, gl, [undefined])).toBe(false);
+    }
+  }
+});
+
+it("exposes the EXT_color_buffer_half_float constants on one cached object", () => {
+  for (const gl of [webgl1Context(), context()]) {
+    const ext = gl.getExtension("EXT_color_buffer_half_float") as Record<string, number> | null;
+    if (!ext) throw new Error("missing EXT_color_buffer_half_float");
+    expect(ext.RGBA16F_EXT).toBe(0x881a);
+    expect(ext.RGB16F_EXT).toBe(0x881b);
+    expect(ext.FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT).toBe(0x8211);
+    expect(ext.UNSIGNED_NORMALIZED_EXT).toBe(0x8c17);
+    expect(gl.getExtension("ext_color_buffer_half_float")).toBe(ext);
+    expect(gl.getError()).toBe(0);
+  }
+  expect(context().getExtension("EXT_not_real")).toBeNull();
+});
+
+it("keeps deleted attached textures alive until the last framebuffer releases them", () => {
+  const gl = context();
+  const framebufferTarget = constant(gl, "FRAMEBUFFER");
+  const color0 = constant(gl, "COLOR_ATTACHMENT0");
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const renderbufferTarget = constant(gl, "RENDERBUFFER");
+  const texture = gl.createTexture();
+  const framebuffer = gl.createFramebuffer();
+  if (!texture || !framebuffer) throw new Error("object creation failed");
+  const textureName = WebGLObject.nameOf(texture);
+  bridge.deleteCalls.length = 0;
+
+  gl.bindFramebuffer(framebufferTarget, framebuffer);
+  gl.framebufferTexture2D(framebufferTarget, color0, texture2d, texture, 0);
+  gl.bindFramebuffer(framebufferTarget, null);
+  gl.deleteTexture(texture);
+  expect(gl.isTexture(texture)).toBe(false);
+  expect(bridge.deleteCalls).toEqual([]);
+
+  // Negative control: an unattached object still reaches the backend immediately.
+  const loose = gl.createTexture();
+  if (!loose) throw new Error("texture creation failed");
+  const looseName = WebGLObject.nameOf(loose);
+  gl.deleteTexture(loose);
+  expect(bridge.deleteCalls).toEqual([[1, 4, looseName]]);
+  bridge.deleteCalls.length = 0;
+
+  // Detaching the deleted attachment releases its deferred backend delete.
+  gl.bindFramebuffer(framebufferTarget, framebuffer);
+  gl.framebufferTexture2D(framebufferTarget, color0, texture2d, null, 0);
+  expect(bridge.deleteCalls).toEqual([[1, 4, textureName]]);
+  gl.bindFramebuffer(framebufferTarget, null);
+
+  // Renderbuffer attachments defer the same way until their framebuffer goes.
+  const renderbuffer = gl.createRenderbuffer();
+  const framebuffer2 = gl.createFramebuffer();
+  if (!renderbuffer || !framebuffer2) throw new Error("object creation failed");
+  const renderbufferName = WebGLObject.nameOf(renderbuffer);
+  const framebuffer2Name = WebGLObject.nameOf(framebuffer2);
+  bridge.deleteCalls.length = 0;
+  gl.bindFramebuffer(framebufferTarget, framebuffer2);
+  gl.framebufferRenderbuffer(framebufferTarget, color0, renderbufferTarget, renderbuffer);
+  gl.bindFramebuffer(framebufferTarget, null);
+  gl.deleteRenderbuffer(renderbuffer);
+  expect(bridge.deleteCalls).toEqual([]);
+  gl.deleteFramebuffer(framebuffer2);
+  expect(bridge.deleteCalls).toEqual([
+    [1, 5, framebuffer2Name],
+    [1, 6, renderbufferName],
+  ]);
+});
+
+it("rejects invalid uniform names and accepts array and struct paths", () => {
+  const gl = webgl1Context();
+  const program = createLinkedProgram(gl);
+  const invalidValue = constant(gl, "INVALID_VALUE");
+  const noError = constant(gl, "NO_ERROR");
+  for (const symbol of ['"', "$", "`", "@", "\\", "'"]) {
+    expect(gl.getUniformLocation(program, `u_value${symbol}`)).toBeNull();
+    expect(gl.getError()).toBe(invalidValue);
+    gl.bindAttribLocation(program, 1, `a_value${symbol}`);
+    expect(gl.getError()).toBe(invalidValue);
+    expect(gl.getAttribLocation(program, `a_value${symbol}`)).toBe(-1);
+    expect(gl.getError()).toBe(invalidValue);
+  }
+  expect(gl.getUniformLocation(program, "u_struct.field")).not.toBeNull();
+  expect(gl.getUniformLocation(program, "u_array[3]")).not.toBeNull();
+  expect(gl.getError()).toBe(noError);
+  expect(gl.getUniformLocation(program, "a".repeat(257))).toBeNull();
+  expect(gl.getError()).toBe(invalidValue);
+});
+
+it("echoes requested antialias on WebGL 2 while WebGL 1 reports the backend value", () => {
+  bridge.contextAttributes = {
+    alpha: true,
+    antialias: false,
+    depth: true,
+    desynchronized: false,
+    failIfMajorPerformanceCaveat: false,
+    powerPreference: "default",
+    premultipliedAlpha: true,
+    preserveDrawingBuffer: false,
+    stencil: false,
+    xrCompatible: false,
+  };
+  const gl2Default = makeWebGLContext({ _id: 11, width: 4, height: 4 }, "webgl2", {});
+  const gl2False = makeWebGLContext(
+    { _id: 12, width: 4, height: 4 },
+    "webgl2",
+    { antialias: false },
+  );
+  const gl1 = makeWebGLContext({ _id: 13, width: 4, height: 4 }, "webgl", { antialias: true });
+  if (!gl2Default || !gl2False || !gl1) throw new Error("context creation failed");
+  expect(gl2Default.getContextAttributes()?.antialias).toBe(true);
+  expect(gl2False.getContextAttributes()?.antialias).toBe(false);
+  expect(gl1.getContextAttributes()?.antialias).toBe(false);
+  expect(gl1.getContextAttributes()?.depth).toBe(true);
+  bridge.contextAttributes = { ...bridge.contextAttributes, antialias: true };
+  expect(gl1.getContextAttributes()?.antialias).toBe(true);
+});
+
+it("reports RGB8 for an alpha:false drawing buffer and gates storage formats", () => {
+  const glAlpha = makeWebGLContext({ _id: 21, width: 4, height: 4 }, "webgl2", { alpha: false });
+  const gl2 = context();
+  const gl1 = webgl1Context();
+  if (!glAlpha) throw new Error("context creation failed");
+  const invalidEnum = constant(gl2, "INVALID_ENUM");
+  const invalidOperation = constant(gl2, "INVALID_OPERATION");
+  const invalidValue = constant(gl2, "INVALID_VALUE");
+  const noError = constant(gl2, "NO_ERROR");
+
+  expect(glAlpha.drawingBufferFormat).toBe(constant(glAlpha, "RGB8"));
+  expect(gl2.drawingBufferFormat).toBe(constant(gl2, "RGBA8"));
+  expect(constant(gl1, "RGB8")).toBe(0x8051);
+
+  gl2.drawingBufferStorage(constant(gl2, "RGBA16F"), 4, 4);
+  expect(gl2.getError()).toBe(invalidEnum);
+  gl2.getExtension("EXT_color_buffer_float");
+  gl2.drawingBufferStorage(constant(gl2, "RGBA16F"), 4, 4);
+  expect(gl2.getError()).toBe(noError);
+  expect(gl2.drawingBufferFormat).toBe(constant(gl2, "RGBA16F"));
+
+  gl1.drawingBufferStorage(0x8c43, 4, 4);
+  expect(gl1.getError()).toBe(invalidEnum);
+  const srgb = gl1.getExtension("EXT_sRGB") as Record<string, number> | null;
+  if (!srgb) throw new Error("missing EXT_sRGB");
+  gl1.drawingBufferStorage(srgb.SRGB8_ALPHA8_EXT, 4, 4);
+  expect(gl1.getError()).toBe(noError);
+  expect(gl1.drawingBufferFormat).toBe(0x8c43);
+
+  glAlpha.drawingBufferStorage(constant(glAlpha, "RGBA8"), 4, 4);
+  expect(glAlpha.getError()).toBe(invalidOperation);
+  expect(glAlpha.drawingBufferFormat).toBe(constant(glAlpha, "RGB8"));
+
+  gl2.drawingBufferStorage(constant(gl2, "RGBA8"), 4097, 4);
+  expect(gl2.getError()).toBe(invalidValue);
+  expect(gl2.drawingBufferFormat).toBe(constant(gl2, "RGBA16F"));
 });
