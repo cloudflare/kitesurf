@@ -2201,6 +2201,7 @@ pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
                 flush_pending_and_bump_epoch();
             }
             crate::js::dom_fastpath::arm_v8_ran();
+            crate::js::webgl_fastpath::arm_v8_ran();
             r
         };
         let post = boa_state();
@@ -2241,6 +2242,7 @@ fn with_v8_flag<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> (R, bool) {
     let r = f();
     flush_dirty_boa_to_v8_if_any();
     crate::js::dom_fastpath::arm_v8_ran();
+    crate::js::webgl_fastpath::arm_v8_ran();
     let ran = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed) != 0;
     BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(saved, Ordering::Relaxed);
     if ran || lease_dirty_pending() {
@@ -7712,19 +7714,23 @@ fn host_trap_get(
         PropertyKey::String(key_js) => {
             // boa→blitz DOM short-circuit: whitelisted reads on branded node proxies answer
             // inside the wasm (dom_fastpath.rs); None falls through to the crossing below.
-            if dom_fastpath::has_brands() {
+            let dom_brands = dom_fastpath::has_brands();
+            let webgl_ctx = crate::js::webgl_fastpath::has_context(handle);
+            if dom_brands || webgl_ctx {
                 let mut ascii_buf = [0u8; 24];
                 if let Some(fast_key) = short_ascii_key(key_js, &mut ascii_buf) {
-                    if let Some(fast) = try_dom_fast_get(handle, fast_key, target, ctx) {
-                        return Ok(fast);
+                    if dom_brands {
+                        if let Some(fast) = try_dom_fast_get(handle, fast_key, target, ctx) {
+                            return Ok(fast);
+                        }
                     }
-                }
-                // The WebGL matcher is a 56-arm name match, so only a bound context pays it.
-                if crate::js::webgl_fastpath::has_context(handle) {
-                    if let Some(fast) =
-                        crate::js::webgl_fastpath::try_fast_get(handle, fast_key, target, ctx)
-                    {
-                        return Ok(fast);
+                    // The WebGL matcher is a 56-arm name match, so only a bound context pays it.
+                    if webgl_ctx {
+                        if let Some(fast) =
+                            crate::js::webgl_fastpath::try_fast_get(handle, fast_key, target, ctx)
+                        {
+                            return Ok(fast);
+                        }
                     }
                 }
             }
@@ -7829,7 +7835,11 @@ fn host_trap_get_named_pure(
     if dom_fastpath::has_brands() || (key.len() == 6 && key == &js_string!("length")) {
         return None;
     }
-    let slot = lease_slot(read_v8_handle_slots(target)?)?;
+    let handle = read_v8_handle_slots(target)?;
+    if crate::js::webgl_fastpath::has_context(handle) {
+        return None;
+    }
+    let slot = lease_slot(handle)?;
     // A matching epoch implies value leases are live: invalidation always bumps it.
     PROP_LEASES.with(|table| {
         table
@@ -7881,7 +7891,11 @@ fn host_trap_read_prop_lease(target: &JsObject, key: &JsString) -> Option<HostPr
         return None;
     }
     let key_id = lookup_boa_key_id(key)?;
-    let slot = lease_slot(read_v8_handle_slots(target)?)?;
+    let handle = read_v8_handle_slots(target)?;
+    if crate::js::webgl_fastpath::has_context(handle) {
+        return None;
+    }
+    let slot = lease_slot(handle)?;
     let epoch = boa_to_v8_epoch();
     if epoch == 0 {
         return None;
@@ -7955,11 +7969,22 @@ fn host_trap_get_named_direct(
     else {
         return Ok(BoaValue::undefined());
     };
-    if dom_fastpath::has_brands() {
+    let dom_brands = dom_fastpath::has_brands();
+    let webgl_ctx = crate::js::webgl_fastpath::has_context(handle);
+    if dom_brands || webgl_ctx {
         let mut ascii_buf = [0u8; 24];
         if let Some(fast_key) = short_ascii_key(key_js, &mut ascii_buf) {
-            if let Some(fast) = try_dom_fast_get(handle, fast_key, target, ctx) {
-                return Ok(fast);
+            if dom_brands {
+                if let Some(fast) = try_dom_fast_get(handle, fast_key, target, ctx) {
+                    return Ok(fast);
+                }
+            }
+            if webgl_ctx {
+                if let Some(fast) =
+                    crate::js::webgl_fastpath::try_fast_get(handle, fast_key, target, ctx)
+                {
+                    return Ok(fast);
+                }
             }
         }
     }
@@ -8707,6 +8732,9 @@ fn host_trap_call_method_eligible(target: &JsObject, key: &PropertyKey, ctx: &mu
     let Some(handle) = read_v8_handle(target, ctx) else {
         return false;
     };
+    if crate::js::webgl_fastpath::has_context(handle) {
+        return false;
+    }
     if !dom_fastpath::has_brands() {
         return true;
     }
@@ -8727,13 +8755,15 @@ fn host_trap_call_method_named_eligible(
     key_js: &JsString,
     ctx: &mut Context,
 ) -> bool {
-    if !dom_fastpath::has_brands() {
-        return read_v8_handle_slots(target).is_some()
-            || read_v8_handle_slow(target, ctx).is_some();
-    }
     let Some(handle) = read_v8_handle(target, ctx) else {
         return false;
     };
+    if crate::js::webgl_fastpath::has_context(handle) {
+        return false;
+    }
+    if !dom_fastpath::has_brands() {
+        return true;
+    }
     let mut ascii_buf = [0u8; 24];
     if let Some(ascii) = short_ascii_key(key_js, &mut ascii_buf) {
         if dom_fastpath::is_fast_key(ascii)
@@ -9669,7 +9699,11 @@ fn host_trap_set_named_pure(
     } else {
         return None;
     };
-    let slot = lease_slot(read_v8_handle_slots(target)?)?;
+    let handle = read_v8_handle_slots(target)?;
+    if crate::js::webgl_fastpath::has_context(handle) {
+        return None;
+    }
+    let slot = lease_slot(handle)?;
     let epoch = boa_to_v8_epoch();
     if epoch == 0 {
         return None;
