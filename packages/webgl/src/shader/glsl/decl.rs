@@ -1973,6 +1973,9 @@ impl Compiler {
         let mut fields = Vec::new();
         while *self.toks.peek() != Tok::RBrace && !self.toks.at_end() {
             let field_quals = self.qualifiers()?;
+            if field_quals.has_non_precision {
+                return Err("struct members may only have a precision qualifier".into());
+            }
             let type_name = self.toks.expect_ident()?;
             let (ty, precision, unsigned, sampler) = if let Some(kind) =
                 sampler_kind(&type_name, self.version)
@@ -2267,6 +2270,9 @@ impl Compiler {
                     return Err("type qualifiers are out of order".into());
                 }
                 last_rank = rank;
+            }
+            if (1..=10).contains(&action) {
+                q.has_non_precision = true;
             }
             if (1..=6).contains(&action)
                 && (q.constant || q.uniform || q.output || q.input || q.varying || q.attribute)

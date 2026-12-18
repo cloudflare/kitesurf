@@ -414,6 +414,7 @@ pub(crate) struct Qualifiers {
     pub varying: bool,
     pub flat: bool,
     pub invariant: bool,
+    pub has_non_precision: bool,
     pub location: Option<u32>,
     /// `Some(true)` for `row_major`, `Some(false)` for `column_major`.
     pub row_major: Option<bool>,

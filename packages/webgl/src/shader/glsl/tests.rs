@@ -5796,6 +5796,28 @@ fn shader_validation_and_builtin_regressions() {
     // unnamed struct uniform (ESSL1) must compile/link
     let vs_unnamed = "uniform struct { float f; vec4 v; } u_struct;\nvoid main(){ gl_Position = u_struct.f * u_struct.v; }\n";
     check_ok!("unnamed_struct_vs", vs_unnamed, v, g1);
+    check_ok!(
+        "struct_member_precision",
+        "precision mediump float;\nstruct S { highp int i; };\nvoid main(){ S s; s.i = 1; gl_FragColor = vec4(float(s.i)); }\n",
+        f, g1,
+    );
+    check_fail!(
+        "struct_member_uniform",
+        "precision mediump float;\nstruct S { uniform int i; } s1;\nvoid main(){}\n",
+        f,
+        g1,
+    );
+    check_fail!(
+        "struct_member_const",
+        "precision mediump float;\nstruct S { const int i; } s1;\nvoid main(){}\n",
+        f,
+        g1,
+    );
+    check_fail!(
+        "struct_member_flat_es3",
+        "#version 300 es\nprecision mediump float;\nstruct S { flat int i; } s1;\nout vec4 c;\nvoid main(){ c = vec4(0.0); }\n",
+        f, g2,
+    );
 
     // ESSL 3.00 texture overloads: cube gradients, projective 3D and offset-bias forms.
     let tex_shaders = [
