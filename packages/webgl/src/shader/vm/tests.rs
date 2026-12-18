@@ -8,8 +8,8 @@ use super::{
 };
 use crate::math::{Lane16, Lane4};
 use crate::shader::ir::{
-    builtin_id, BitOp, BitUnOp, CmpOp, CompiledShader, NullSampler, Op, RawShader,
-    ShaderReflection, ShaderStage, TextureSampler, VecBinOp, VecUnOp, MAX_MRT_OUTPUTS,
+    builtin_id, BitOp, BitUnOp, CmpOp, CompiledShader, IntBinOp, IntUnOp, NullSampler, Op,
+    RawShader, ShaderReflection, ShaderStage, TextureSampler, VecBinOp, VecUnOp, MAX_MRT_OUTPUTS,
 };
 
 mod sample;
@@ -914,6 +914,262 @@ fn boolean_mask_ops_keep_their_raw_bits() {
     let (fast, slow) = bit_op_both(Op::Or { dst: 1, a: 0, b: 4 }, 6.0, 3.0);
     assert_eq!(fast.to_array(), [6.0; 16], "0x40C00000 | 0x40400000");
     assert_eq!(slow.to_array(), [6.0; 16]);
+}
+
+/// Runs one raw integer op on r0/r4 through the wide interpreter, returning r1.
+fn int_slow(op: Op, a: Lane16, b: Lane16) -> Lane16 {
+    let mut regs = [Lane16::zero(); FAST_REG_CAP];
+    regs[0] = a;
+    regs[4] = b;
+    let ctx = Ctx {
+        uniforms: &[],
+        samplers: &NullSampler,
+        builtins: &[],
+        inputs: &[],
+        const_pool: &[],
+        fragment: true,
+        deriv_scale: 1.0,
+    };
+    let mut frag = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+    let mut outs = Outs {
+        vert: None,
+        frag: Some(&mut frag),
+    };
+    let mut masks = LaneMasks::new();
+    let _ = run_slow(
+        SliceRegs(&mut regs),
+        &mut masks,
+        &ctx,
+        &mut outs,
+        &[op],
+        Lane16::all_ones(),
+    );
+    regs[1]
+}
+
+fn int_bin_ref(op: IntBinOp, x: u32, y: u32) -> u32 {
+    let (sx, sy) = (x as i32, y as i32);
+    let mask = |v: bool| if v { u32::MAX } else { 0 };
+    match op {
+        IntBinOp::Add => sx.wrapping_add(sy) as u32,
+        IntBinOp::Sub => sx.wrapping_sub(sy) as u32,
+        IntBinOp::Mul => sx.wrapping_mul(sy) as u32,
+        IntBinOp::DivS => {
+            if sy == 0 {
+                0
+            } else {
+                sx.wrapping_div(sy) as u32
+            }
+        }
+        IntBinOp::DivU => x.checked_div(y).unwrap_or(0),
+        IntBinOp::RemS => {
+            if sy == 0 {
+                0
+            } else {
+                sx.wrapping_rem(sy) as u32
+            }
+        }
+        IntBinOp::RemU => x.checked_rem(y).unwrap_or(0),
+        IntBinOp::MinS => sx.min(sy) as u32,
+        IntBinOp::MaxS => sx.max(sy) as u32,
+        IntBinOp::MinU => x.min(y),
+        IntBinOp::MaxU => x.max(y),
+        IntBinOp::Eq => mask(x == y),
+        IntBinOp::Ne => mask(x != y),
+        IntBinOp::LtS => mask(sx < sy),
+        IntBinOp::LeS => mask(sx <= sy),
+        IntBinOp::GtS => mask(sx > sy),
+        IntBinOp::GeS => mask(sx >= sy),
+        IntBinOp::LtU => mask(x < y),
+        IntBinOp::LeU => mask(x <= y),
+        IntBinOp::GtU => mask(x > y),
+        IntBinOp::GeU => mask(x >= y),
+    }
+}
+
+fn int_un_ref(op: IntUnOp, x: u32) -> u32 {
+    let sx = x as i32;
+    match op {
+        IntUnOp::Neg => sx.wrapping_neg() as u32,
+        IntUnOp::AbsS => sx.wrapping_abs() as u32,
+        IntUnOp::SignS => {
+            if sx > 0 {
+                1
+            } else if sx < 0 {
+                u32::MAX
+            } else {
+                0
+            }
+        }
+        IntUnOp::BitNot => !x,
+        IntUnOp::IntToFloat => (sx as f32).to_bits(),
+        IntUnOp::UintToFloat => (x as f32).to_bits(),
+        IntUnOp::FloatToInt => (f32::from_bits(x) as i32) as u32,
+        IntUnOp::FloatToUint => f32::from_bits(x) as u32,
+        IntUnOp::IntToBool => {
+            if x != 0 {
+                u32::MAX
+            } else {
+                0
+            }
+        }
+        IntUnOp::BoolToInt => u32::from(x != 0),
+    }
+}
+
+#[test]
+fn int_bin_ops_match_raw_scalar_semantics() {
+    let a_bits: [u32; 16] = [
+        0x0000_0000,
+        0x0000_0001,
+        0xffff_ffff,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_fff9,
+        0x0000_0007,
+        0x0000_0006,
+        0x8000_0000,
+        0x7fff_ffff,
+        0x1234_5678,
+        0xdead_beef,
+        0x0000_0003,
+        0xffff_fffd,
+        0x4000_0000,
+        0xc000_0000,
+    ];
+    let b_bits: [u32; 16] = [
+        0x0000_0001,
+        0xffff_ffff,
+        0x0000_0001,
+        0x0000_0001,
+        0xffff_ffff,
+        0x0000_0002,
+        0x0000_0003,
+        0x0000_0002,
+        0x0000_0002,
+        0x8000_0000,
+        0x0000_0000,
+        0x1111_1111,
+        0x0000_0002,
+        0x0000_0002,
+        0x8000_0000,
+        0x4000_0000,
+    ];
+    let a = Lane16::from_array(a_bits.map(f32::from_bits));
+    let b = Lane16::from_array(b_bits.map(f32::from_bits));
+    for op in [
+        IntBinOp::Add,
+        IntBinOp::Sub,
+        IntBinOp::Mul,
+        IntBinOp::DivS,
+        IntBinOp::DivU,
+        IntBinOp::RemS,
+        IntBinOp::RemU,
+        IntBinOp::MinS,
+        IntBinOp::MaxS,
+        IntBinOp::MinU,
+        IntBinOp::MaxU,
+        IntBinOp::Eq,
+        IntBinOp::Ne,
+        IntBinOp::LtS,
+        IntBinOp::LeS,
+        IntBinOp::GtS,
+        IntBinOp::GeS,
+        IntBinOp::LtU,
+        IntBinOp::LeU,
+        IntBinOp::GtU,
+        IntBinOp::GeU,
+    ] {
+        let got = int_slow(
+            Op::IntBin {
+                dst: 1,
+                op,
+                a: 0,
+                b: 4,
+            },
+            a,
+            b,
+        );
+        let want = core::array::from_fn(|i| int_bin_ref(op, a_bits[i], b_bits[i]));
+        assert_eq!(got.to_u32_array(), want, "{op:?}");
+    }
+}
+
+#[test]
+fn int_un_ops_match_raw_scalar_semantics() {
+    let src_bits: [u32; 16] = [
+        0x0000_0000,
+        0x0000_0001,
+        0xffff_ffff,
+        0x7fff_ffff,
+        0x8000_0000,
+        0x0000_0007,
+        0xffff_fff9,
+        0x3fc0_0000,
+        0xc020_0000,
+        0x4f00_0000,
+        0xcf00_0000,
+        0x4f80_0000,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fc0_1234,
+        0xdead_beef,
+    ];
+    let src = Lane16::from_array(src_bits.map(f32::from_bits));
+    for op in [
+        IntUnOp::Neg,
+        IntUnOp::AbsS,
+        IntUnOp::SignS,
+        IntUnOp::BitNot,
+        IntUnOp::IntToFloat,
+        IntUnOp::UintToFloat,
+        IntUnOp::FloatToInt,
+        IntUnOp::FloatToUint,
+        IntUnOp::IntToBool,
+        IntUnOp::BoolToInt,
+    ] {
+        let got = int_slow(Op::IntUn { dst: 1, op, src: 0 }, src, Lane16::zero());
+        let want = core::array::from_fn(|i| int_un_ref(op, src_bits[i]));
+        assert_eq!(got.to_u32_array(), want, "{op:?}");
+    }
+}
+
+#[test]
+fn int_ops_fall_back_to_the_wide_interpreter() {
+    let mut out = Vec::new();
+    assert!(!fast_op::compile(
+        &[Op::IntBin {
+            dst: 1,
+            op: IntBinOp::Add,
+            a: 0,
+            b: 4
+        }],
+        &mut out
+    ));
+    assert!(!fast_op::compile(
+        &[Op::IntUn {
+            dst: 1,
+            op: IntUnOp::Neg,
+            src: 0
+        }],
+        &mut out
+    ));
+    let shader = shader(
+        vec![
+            Op::IntBin {
+                dst: 2,
+                op: IntBinOp::Add,
+                a: 0,
+                b: 1,
+            },
+            Op::StoreOutput { slot: 0, src: 2 },
+        ],
+        4,
+        vec![(0, f32::from_bits(0x7fff_ffff)), (1, f32::from_bits(1))],
+    );
+    let (out, alive) = run_fragment(&shader, &[], Lane16::all_ones());
+    assert_eq!(out[0][0].to_u32_array(), [0x8000_0000; 16]);
+    assert_eq!(bits(alive), bits(Lane16::all_ones()));
 }
 
 #[test]

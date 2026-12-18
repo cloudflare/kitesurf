@@ -292,6 +292,20 @@ pub(super) fn track_constant_op(op: Op, known: &mut RegMap<u32>) {
             },
             _ => valid = false,
         },
+        Op::IntBin { dst, op, a, b } => match (known.get(a), known.get(b)) {
+            (Some(x), Some(y)) => push_result(
+                &mut results,
+                &mut n,
+                &mut valid,
+                dst,
+                eval_int_bin(op, x, y),
+            ),
+            _ => valid = false,
+        },
+        Op::IntUn { dst, op, src } => match known.get(src) {
+            Some(x) => push_result(&mut results, &mut n, &mut valid, dst, eval_int_un(op, x)),
+            None => valid = false,
+        },
         Op::VecMov { count, dst, src } => {
             if !ranges_ok(dst, src, u16::from(count)) {
                 valid = false;
@@ -486,6 +500,12 @@ pub(super) fn fold_setup_value(op: Op, known: &RegMap<u32>) -> Option<(u16, u32)
         Op::Select { dst, cond, t, f } => (dst, Lane4::select(v(cond)?, v(t)?, v(f)?)),
         Op::Pow { dst, a, b } => (dst, v(a)?.pow(v(b)?)),
         Op::Atan2 { dst, y, x } => (dst, v(y)?.atan2(v(x)?)),
+        Op::IntBin { dst, op, a, b } => {
+            return Some((dst, eval_int_bin(op, known.get(a)?, known.get(b)?)));
+        }
+        Op::IntUn { dst, op, src } => {
+            return Some((dst, eval_int_un(op, known.get(src)?)));
+        }
         _ => return None,
     };
     Some((dst, result.to_bits()[0]))

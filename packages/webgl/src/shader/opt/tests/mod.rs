@@ -7,8 +7,8 @@
 use super::*;
 use crate::math::{Lane16, Lane4};
 use crate::shader::ir::{
-    builtin_id, BitOp, CmpOp, CompiledShader, GlApi, NullSampler, Op, RawShader, ShaderReflection,
-    ShaderStage, TrivialFragment, VecBinOp, VecUnOp, MAX_MRT_OUTPUTS,
+    builtin_id, BitOp, CmpOp, CompiledShader, GlApi, IntBinOp, IntUnOp, NullSampler, Op, RawShader,
+    ShaderReflection, ShaderStage, TrivialFragment, VecBinOp, VecUnOp, MAX_MRT_OUTPUTS,
 };
 use crate::shader::vm::{FragmentBuiltins, ShaderVm};
 

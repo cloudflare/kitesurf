@@ -1235,3 +1235,158 @@ void main() { gl_FragColor = v_color; }
     draw(PrimitiveMode::Triangles, &verts, &constant, &st, &mut t);
     assert_eq!(pixel(&t, 7, 0), [255, 0, 0, 255]);
 }
+
+const VS_FLAT_BITS: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+in vec2 a_pos;
+in vec4 a_flat;
+flat out vec4 vFlat;
+void main() { vFlat = a_flat; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+
+const FS_FLAT_BITS: &str = r#"#version 300 es
+precision highp float;
+flat in vec4 vFlat;
+out vec4 fragColor;
+void main() { fragColor = vFlat; }
+"#;
+
+fn flat_bits_vertex(x: f32, y: f32, z: f32, w: f32, bits: [u32; 4]) -> ClipVertex {
+    let mut varyings = [0.0; MAX_VARYING_SLOTS];
+    for (dst, b) in varyings.iter_mut().zip(bits) {
+        *dst = f32::from_bits(b);
+    }
+    ClipVertex {
+        clip: [x, y, z, w],
+        point_size: 1.0,
+        varyings,
+    }
+}
+
+fn render_flat_bits(
+    verts: &[ClipVertex],
+    w: u32,
+    h: u32,
+    vrs: bool,
+    untiled: bool,
+    depth: bool,
+) -> (RenderTarget, Rasterizer) {
+    let prog = compile_and_link(VS_FLAT_BITS, FS_FLAT_BITS, GlApi::WebGl2, &[])
+        .expect("flat bits program links");
+    assert_eq!(prog.flat_varying_mask & 0xF, 0xF);
+    let mut t = RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], depth, false)
+        .expect("rgba32f target");
+    let mut st = state(w, h);
+    if depth {
+        st.depth = DepthState {
+            test_enabled: true,
+            write_mask: true,
+            func: CompareFunc::Lequal,
+            ..DepthState::default()
+        };
+        t.clear_depth(1.0, true, None);
+    }
+    let mut r = Rasterizer::new();
+    r.set_vrs_2x2(vrs);
+    r.set_force_vm(true);
+    r.set_force_untiled(untiled);
+    r.set_front_to_back_sort(false);
+    let mut vm = ShaderVm::new();
+    r.draw_primitives(
+        PrimitiveMode::Triangles,
+        verts,
+        &prog,
+        &[],
+        &NullSampler,
+        &st,
+        &mut t,
+        &mut vm,
+    );
+    (t, r)
+}
+
+fn rgba32f_bits(t: &RenderTarget, w: u32, x: usize, y: usize) -> [u32; 4] {
+    let ColorPlane::Rgba32F(plane) = t.colors[0].as_ref().expect("plane") else {
+        panic!("expected Rgba32F target");
+    };
+    let idx = (y * w as usize + x) * 4;
+    [
+        plane[idx].to_bits(),
+        plane[idx + 1].to_bits(),
+        plane[idx + 2].to_bits(),
+        plane[idx + 3].to_bits(),
+    ]
+}
+
+/// Flat varyings must deliver every 32-bit pattern unchanged, including NaN-like integers,
+/// `-0.0`, and signaling-NaN bits, across tiled, untiled, VRS, depth, rect, and clip paths.
+#[test]
+pub(super) fn flat_varying_transport_preserves_exact_bits() {
+    let bits = [0x7fff_ffffu32, 0x8000_0000, 0xffff_ffff, 0x7f80_0001];
+    let (w, h) = (64u32, 64u32);
+    // Fullscreen triangle; the third vertex is the provoking vertex.
+    let tri = [
+        flat_bits_vertex(-1.0, -1.0, 0.0, 1.0, [0, 0, 0, 0]),
+        flat_bits_vertex(3.0, -1.0, 0.0, 1.0, [0, 0, 0, 0]),
+        flat_bits_vertex(-1.0, 3.0, 0.0, 1.0, bits),
+    ];
+    for (vrs, untiled, depth) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (false, false, true),
+    ] {
+        let (t, _) = render_flat_bits(&tri, w, h, vrs, untiled, depth);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                assert_eq!(
+                    rgba32f_bits(&t, w, x, y),
+                    bits,
+                    "vrs={vrs} untiled={untiled} depth={depth} pixel ({x},{y})"
+                );
+            }
+        }
+    }
+
+    // Two triangles collapsing to one rect must keep NaN-like flat bits equal via bits.
+    let quad = [
+        flat_bits_vertex(-1.0, -1.0, 0.0, 1.0, bits),
+        flat_bits_vertex(1.0, -1.0, 0.0, 1.0, bits),
+        flat_bits_vertex(1.0, 1.0, 0.0, 1.0, bits),
+        flat_bits_vertex(-1.0, -1.0, 0.0, 1.0, bits),
+        flat_bits_vertex(1.0, 1.0, 0.0, 1.0, bits),
+        flat_bits_vertex(-1.0, 1.0, 0.0, 1.0, bits),
+    ];
+    for (vrs, untiled) in [(false, false), (true, false), (false, true)] {
+        let (t, raster) = render_flat_bits(&quad, w, h, vrs, untiled, false);
+        if !vrs {
+            assert_eq!(raster.tris.len(), 1, "rect pair must collapse");
+        }
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                assert_eq!(
+                    rgba32f_bits(&t, w, x, y),
+                    bits,
+                    "rect vrs={vrs} untiled={untiled} pixel ({x},{y})"
+                );
+            }
+        }
+    }
+
+    // A near-clipped triangle takes `emit_clipped_triangle` and `push`; the located pixel
+    // is inside the clipped polygon.
+    let clipped = [
+        flat_bits_vertex(-1.0, -1.0, 0.0, 1.0, [0, 0, 0, 0]),
+        flat_bits_vertex(1.0, -1.0, 0.0, 1.0, [0, 0, 0, 0]),
+        flat_bits_vertex(0.0, 2.0, -3.0, 1.0, bits),
+    ];
+    for untiled in [false, true] {
+        let (t, _) = render_flat_bits(&clipped, w, h, false, untiled, false);
+        assert_eq!(
+            rgba32f_bits(&t, w, 32, 48),
+            bits,
+            "clipped untiled={untiled}"
+        );
+    }
+}

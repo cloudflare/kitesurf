@@ -39,8 +39,10 @@ macro_rules! op_reads {
             | Op::DfDy { src, .. }
             | Op::Fwidth { src, .. }
             | Op::MaskedMov { src, .. }
-            | Op::BitCast { src, .. } => $one!(src),
-            Op::Add { a, b, .. }
+            | Op::BitCast { src, .. }
+            | Op::IntUn { src, .. } => $one!(src),
+            Op::IntBin { a, b, .. }
+            | Op::Add { a, b, .. }
             | Op::Sub { a, b, .. }
             | Op::Mul { a, b, .. }
             | Op::Div { a, b, .. }
@@ -346,6 +348,8 @@ macro_rules! op_writes {
             | Op::FloorMod { dst, .. }
             | Op::Neg { dst, .. }
             | Op::BitBin { dst, .. }
+            | Op::IntBin { dst, .. }
+            | Op::IntUn { dst, .. }
             | Op::BitCast { dst, .. }
             | Op::Dot3 { dst, .. }
             | Op::Lt { dst, .. }

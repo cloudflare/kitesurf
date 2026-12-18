@@ -11,10 +11,12 @@ use core::arch::wasm32::{
     f32x4, f32x4_abs, f32x4_add, f32x4_ceil, f32x4_convert_i32x4, f32x4_convert_u32x4, f32x4_div,
     f32x4_eq, f32x4_extract_lane, f32x4_floor, f32x4_ge, f32x4_gt, f32x4_le, f32x4_lt, f32x4_mul,
     f32x4_ne, f32x4_nearest, f32x4_neg, f32x4_pmax, f32x4_pmin, f32x4_splat, f32x4_sqrt, f32x4_sub,
-    f32x4_trunc, i32x4, i32x4_add, i32x4_all_true, i32x4_bitmask, i32x4_eq, i32x4_extract_lane,
-    i32x4_lt, i32x4_max, i32x4_shl, i32x4_shr, i32x4_shuffle, i32x4_splat, i32x4_sub,
-    i8x16_bitmask, i8x16_shuffle, u16x8_extend_low_u8x16, u32x4_extend_low_u16x8, v128, v128_and,
-    v128_andnot, v128_any_true, v128_not, v128_or, v128_xor,
+    f32x4_trunc, i32x4, i32x4_abs, i32x4_add, i32x4_all_true, i32x4_bitmask, i32x4_eq,
+    i32x4_extract_lane, i32x4_ge, i32x4_gt, i32x4_le, i32x4_lt, i32x4_max, i32x4_min, i32x4_mul,
+    i32x4_ne, i32x4_neg, i32x4_shl, i32x4_shr, i32x4_shuffle, i32x4_splat, i32x4_sub,
+    i32x4_trunc_sat_f32x4, i8x16_bitmask, i8x16_shuffle, u16x8_extend_low_u8x16,
+    u32x4_extend_low_u16x8, u32x4_ge, u32x4_gt, u32x4_le, u32x4_lt, u32x4_max, u32x4_min,
+    u32x4_trunc_sat_f32x4, v128, v128_and, v128_andnot, v128_any_true, v128_not, v128_or, v128_xor,
 };
 
 #[cfg(all(
@@ -22,9 +24,7 @@ use core::arch::wasm32::{
     target_feature = "simd128",
     not(target_feature = "relaxed-simd")
 ))]
-use core::arch::wasm32::{
-    i16x8_narrow_i32x4, i32x4_trunc_sat_f32x4, u8x16_narrow_i16x8, v128_bitselect,
-};
+use core::arch::wasm32::{i16x8_narrow_i32x4, u8x16_narrow_i16x8, v128_bitselect};
 
 #[cfg(all(
     target_arch = "wasm32",
@@ -824,6 +824,233 @@ impl Lane4 {
     pub fn sign_mask(self) -> Self {
         Self(i32x4_lt(self.0, i32x4_splat(0)))
     }
+
+    #[inline(always)]
+    pub fn splat_bits(bits: u32) -> Self {
+        Self(i32x4_splat(bits as i32))
+    }
+
+    #[inline(always)]
+    pub fn splat_i32(v: i32) -> Self {
+        Self::splat_bits(v as u32)
+    }
+
+    #[inline(always)]
+    pub fn splat_u32(v: u32) -> Self {
+        Self::splat_bits(v)
+    }
+
+    #[inline(always)]
+    pub fn to_i32s(self) -> [i32; 4] {
+        self.to_bits().map(|b| b as i32)
+    }
+
+    #[inline(always)]
+    pub fn to_u32s(self) -> [u32; 4] {
+        self.to_bits()
+    }
+
+    #[inline(always)]
+    fn from_words(w: [u32; 4]) -> Self {
+        Self(i32x4(w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32))
+    }
+
+    #[inline(always)]
+    fn map_words2(self, r: Self, f: impl Fn(u32, u32) -> u32) -> Self {
+        let (a, b) = (self.to_u32s(), r.to_u32s());
+        Self::from_words([f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2]), f(a[3], b[3])])
+    }
+
+    #[inline(always)]
+    fn map_words1(self, f: impl Fn(u32) -> u32) -> Self {
+        let a = self.to_u32s();
+        Self::from_words([f(a[0]), f(a[1]), f(a[2]), f(a[3])])
+    }
+
+    #[inline(always)]
+    pub fn i32_add(self, r: Self) -> Self {
+        Self(i32x4_add(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn i32_sub(self, r: Self) -> Self {
+        Self(i32x4_sub(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn i32_mul(self, r: Self) -> Self {
+        Self(i32x4_mul(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn i32_div(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| i32_div_word(a as i32, b as i32) as u32)
+    }
+
+    #[inline(always)]
+    pub fn u32_div(self, r: Self) -> Self {
+        self.map_words2(r, u32_div_word)
+    }
+
+    #[inline(always)]
+    pub fn i32_rem(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| i32_rem_word(a as i32, b as i32) as u32)
+    }
+
+    #[inline(always)]
+    pub fn u32_rem(self, r: Self) -> Self {
+        self.map_words2(r, u32_rem_word)
+    }
+
+    #[inline(always)]
+    pub fn i32_min(self, r: Self) -> Self {
+        Self(i32x4_min(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn i32_max(self, r: Self) -> Self {
+        Self(i32x4_max(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn u32_min(self, r: Self) -> Self {
+        Self(u32x4_min(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn u32_max(self, r: Self) -> Self {
+        Self(u32x4_max(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn i32_eq(self, r: Self) -> Self {
+        Self(i32x4_eq(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn i32_ne(self, r: Self) -> Self {
+        Self(i32x4_ne(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn i32_lt(self, r: Self) -> Self {
+        Self(i32x4_lt(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn i32_le(self, r: Self) -> Self {
+        Self(i32x4_le(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn i32_gt(self, r: Self) -> Self {
+        Self(i32x4_gt(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn i32_ge(self, r: Self) -> Self {
+        Self(i32x4_ge(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn u32_lt(self, r: Self) -> Self {
+        Self(u32x4_lt(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn u32_le(self, r: Self) -> Self {
+        Self(u32x4_le(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn u32_gt(self, r: Self) -> Self {
+        Self(u32x4_gt(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn u32_ge(self, r: Self) -> Self {
+        Self(u32x4_ge(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn bit_and_raw(self, r: Self) -> Self {
+        Self(v128_and(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn bit_or_raw(self, r: Self) -> Self {
+        Self(v128_or(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn bit_xor_raw(self, r: Self) -> Self {
+        Self(v128_xor(self.0, r.0))
+    }
+
+    #[inline(always)]
+    pub fn i32_shl_raw(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| (a as i32).wrapping_shl(b) as u32)
+    }
+
+    #[inline(always)]
+    pub fn i32_shr_raw(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| (a as i32).wrapping_shr(b) as u32)
+    }
+
+    #[inline(always)]
+    pub fn u32_shr_raw(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| a.wrapping_shr(b))
+    }
+
+    #[inline(always)]
+    pub fn i32_neg(self) -> Self {
+        Self(i32x4_neg(self.0))
+    }
+
+    #[inline(always)]
+    pub fn i32_abs(self) -> Self {
+        Self(i32x4_abs(self.0))
+    }
+
+    #[inline(always)]
+    pub fn i32_sign(self) -> Self {
+        self.map_words1(|x| i32_sign_word(x as i32) as u32)
+    }
+
+    #[inline(always)]
+    pub fn bit_not_raw(self) -> Self {
+        Self(v128_not(self.0))
+    }
+
+    #[inline(always)]
+    pub fn i32_to_f32(self) -> Self {
+        Self(f32x4_convert_i32x4(self.0))
+    }
+
+    #[inline(always)]
+    pub fn u32_to_f32(self) -> Self {
+        Self(f32x4_convert_u32x4(self.0))
+    }
+
+    #[inline(always)]
+    pub fn f32_to_i32(self) -> Self {
+        Self(i32x4_trunc_sat_f32x4(self.0))
+    }
+
+    #[inline(always)]
+    pub fn f32_to_u32(self) -> Self {
+        Self(u32x4_trunc_sat_f32x4(self.0))
+    }
+
+    #[inline(always)]
+    pub fn i32_to_bool(self) -> Self {
+        Self(i32x4_ne(self.0, i32x4_splat(0)))
+    }
+
+    #[inline(always)]
+    pub fn bool_to_i32(self) -> Self {
+        Self(v128_and(i32x4_ne(self.0, i32x4_splat(0)), i32x4_splat(1)))
+    }
 }
 
 /// Scalar port of `sin_fast_v128`: same Cody-Waite reduction and Estrin polynomial with fused
@@ -1373,6 +1600,257 @@ impl Lane4 {
     pub fn sign_mask(self) -> Self {
         Self(self.0.map(|b| if (b as i32) < 0 { u32::MAX } else { 0 }))
     }
+
+    #[inline(always)]
+    pub fn splat_bits(bits: u32) -> Self {
+        Self([bits; 4])
+    }
+
+    #[inline(always)]
+    pub fn splat_i32(v: i32) -> Self {
+        Self::splat_bits(v as u32)
+    }
+
+    #[inline(always)]
+    pub fn splat_u32(v: u32) -> Self {
+        Self::splat_bits(v)
+    }
+
+    #[inline(always)]
+    pub fn to_i32s(self) -> [i32; 4] {
+        self.to_bits().map(|b| b as i32)
+    }
+
+    #[inline(always)]
+    pub fn to_u32s(self) -> [u32; 4] {
+        self.to_bits()
+    }
+
+    #[inline(always)]
+    fn map_words2(self, r: Self, f: impl Fn(u32, u32) -> u32) -> Self {
+        Self([
+            f(self.0[0], r.0[0]),
+            f(self.0[1], r.0[1]),
+            f(self.0[2], r.0[2]),
+            f(self.0[3], r.0[3]),
+        ])
+    }
+
+    #[inline(always)]
+    fn map_words1(self, f: impl Fn(u32) -> u32) -> Self {
+        Self([f(self.0[0]), f(self.0[1]), f(self.0[2]), f(self.0[3])])
+    }
+
+    #[inline(always)]
+    pub fn i32_add(self, r: Self) -> Self {
+        self.map_words2(r, u32::wrapping_add)
+    }
+
+    #[inline(always)]
+    pub fn i32_sub(self, r: Self) -> Self {
+        self.map_words2(r, u32::wrapping_sub)
+    }
+
+    #[inline(always)]
+    pub fn i32_mul(self, r: Self) -> Self {
+        self.map_words2(r, u32::wrapping_mul)
+    }
+
+    #[inline(always)]
+    pub fn i32_div(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| i32_div_word(a as i32, b as i32) as u32)
+    }
+
+    #[inline(always)]
+    pub fn u32_div(self, r: Self) -> Self {
+        self.map_words2(r, u32_div_word)
+    }
+
+    #[inline(always)]
+    pub fn i32_rem(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| i32_rem_word(a as i32, b as i32) as u32)
+    }
+
+    #[inline(always)]
+    pub fn u32_rem(self, r: Self) -> Self {
+        self.map_words2(r, u32_rem_word)
+    }
+
+    #[inline(always)]
+    pub fn i32_min(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| if (a as i32) < (b as i32) { a } else { b })
+    }
+
+    #[inline(always)]
+    pub fn i32_max(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| if (a as i32) > (b as i32) { a } else { b })
+    }
+
+    #[inline(always)]
+    pub fn u32_min(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| a.min(b))
+    }
+
+    #[inline(always)]
+    pub fn u32_max(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| a.max(b))
+    }
+
+    #[inline(always)]
+    pub fn i32_eq(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| {
+            if (a as i32) == (b as i32) {
+                u32::MAX
+            } else {
+                0
+            }
+        })
+    }
+
+    #[inline(always)]
+    pub fn i32_ne(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| {
+            if (a as i32) != (b as i32) {
+                u32::MAX
+            } else {
+                0
+            }
+        })
+    }
+
+    #[inline(always)]
+    pub fn i32_lt(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| if (a as i32) < (b as i32) { u32::MAX } else { 0 })
+    }
+
+    #[inline(always)]
+    pub fn i32_le(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| {
+            if (a as i32) <= (b as i32) {
+                u32::MAX
+            } else {
+                0
+            }
+        })
+    }
+
+    #[inline(always)]
+    pub fn i32_gt(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| if (a as i32) > (b as i32) { u32::MAX } else { 0 })
+    }
+
+    #[inline(always)]
+    pub fn i32_ge(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| {
+            if (a as i32) >= (b as i32) {
+                u32::MAX
+            } else {
+                0
+            }
+        })
+    }
+
+    #[inline(always)]
+    pub fn u32_lt(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| if a < b { u32::MAX } else { 0 })
+    }
+
+    #[inline(always)]
+    pub fn u32_le(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| if a <= b { u32::MAX } else { 0 })
+    }
+
+    #[inline(always)]
+    pub fn u32_gt(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| if a > b { u32::MAX } else { 0 })
+    }
+
+    #[inline(always)]
+    pub fn u32_ge(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| if a >= b { u32::MAX } else { 0 })
+    }
+
+    #[inline(always)]
+    pub fn bit_and_raw(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| a & b)
+    }
+
+    #[inline(always)]
+    pub fn bit_or_raw(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| a | b)
+    }
+
+    #[inline(always)]
+    pub fn bit_xor_raw(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| a ^ b)
+    }
+
+    #[inline(always)]
+    pub fn i32_shl_raw(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| (a as i32).wrapping_shl(b) as u32)
+    }
+
+    #[inline(always)]
+    pub fn i32_shr_raw(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| (a as i32).wrapping_shr(b) as u32)
+    }
+
+    #[inline(always)]
+    pub fn u32_shr_raw(self, r: Self) -> Self {
+        self.map_words2(r, |a, b| a.wrapping_shr(b))
+    }
+
+    #[inline(always)]
+    pub fn i32_neg(self) -> Self {
+        self.map_words1(|a| (a as i32).wrapping_neg() as u32)
+    }
+
+    #[inline(always)]
+    pub fn i32_abs(self) -> Self {
+        self.map_words1(|a| (a as i32).wrapping_abs() as u32)
+    }
+
+    #[inline(always)]
+    pub fn i32_sign(self) -> Self {
+        self.map_words1(|x| i32_sign_word(x as i32) as u32)
+    }
+
+    #[inline(always)]
+    pub fn bit_not_raw(self) -> Self {
+        self.map_words1(|a| !a)
+    }
+
+    #[inline(always)]
+    pub fn i32_to_f32(self) -> Self {
+        Self(core::array::from_fn(|i| {
+            (self.0[i] as i32 as f32).to_bits()
+        }))
+    }
+
+    #[inline(always)]
+    pub fn u32_to_f32(self) -> Self {
+        Self(core::array::from_fn(|i| (self.0[i] as f32).to_bits()))
+    }
+
+    #[inline(always)]
+    pub fn f32_to_i32(self) -> Self {
+        Self(self.0.map(|b| (f32::from_bits(b) as i32) as u32))
+    }
+
+    #[inline(always)]
+    pub fn f32_to_u32(self) -> Self {
+        Self(self.0.map(|b| f32::from_bits(b) as u32))
+    }
+
+    #[inline(always)]
+    pub fn i32_to_bool(self) -> Self {
+        self.map_words1(|x| if x != 0 { u32::MAX } else { 0 })
+    }
+
+    #[inline(always)]
+    pub fn bool_to_i32(self) -> Self {
+        self.map_words1(|x| u32::from(x != 0))
+    }
 }
 
 impl Lane4 {
@@ -1552,11 +2030,66 @@ fn int_bits(v: f32) -> i32 {
     }
 }
 
+/// Division by zero yields 0; `i32::MIN / -1` wraps to `i32::MIN` instead of trapping.
+#[inline(always)]
+fn i32_div_word(a: i32, b: i32) -> i32 {
+    if b == 0 {
+        0
+    } else if a == i32::MIN && b == -1 {
+        i32::MIN
+    } else {
+        a / b
+    }
+}
+
+/// Division by zero yields 0 for unsigned division.
+#[inline(always)]
+fn u32_div_word(a: u32, b: u32) -> u32 {
+    a.checked_div(b).unwrap_or(0)
+}
+
+/// Remainder by zero yields 0; `i32::MIN % -1` yields 0 instead of trapping.
+#[inline(always)]
+fn i32_rem_word(a: i32, b: i32) -> i32 {
+    if b == 0 {
+        0
+    } else {
+        a.wrapping_rem(b)
+    }
+}
+
+/// Remainder by zero yields 0 for unsigned remainder.
+#[inline(always)]
+fn u32_rem_word(a: u32, b: u32) -> u32 {
+    a.checked_rem(b).unwrap_or(0)
+}
+
+#[inline(always)]
+fn i32_sign_word(x: i32) -> i32 {
+    if x > 0 {
+        1
+    } else if x < 0 {
+        -1
+    } else {
+        0
+    }
+}
+
 #[allow(clippy::should_implement_trait)]
 impl Lane16 {
     #[inline(always)]
     pub fn splat_f32(v: f32) -> Self {
         Self([Lane4::splat_f32(v); 4])
+    }
+
+    #[inline(always)]
+    pub fn splat_i32(v: i32) -> Self {
+        Self([Lane4::splat_i32(v); 4])
+    }
+
+    #[inline(always)]
+    pub fn splat_u32(v: u32) -> Self {
+        Self([Lane4::splat_u32(v); 4])
     }
 
     #[inline(always)]
@@ -1585,6 +2118,30 @@ impl Lane16 {
         let b = self.0[1].to_f32s();
         let c = self.0[2].to_f32s();
         let d = self.0[3].to_f32s();
+        [
+            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1],
+            d[2], d[3],
+        ]
+    }
+
+    #[inline(always)]
+    pub fn to_i32_array(self) -> [i32; 16] {
+        let a = self.0[0].to_i32s();
+        let b = self.0[1].to_i32s();
+        let c = self.0[2].to_i32s();
+        let d = self.0[3].to_i32s();
+        [
+            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1],
+            d[2], d[3],
+        ]
+    }
+
+    #[inline(always)]
+    pub fn to_u32_array(self) -> [u32; 16] {
+        let a = self.0[0].to_u32s();
+        let b = self.0[1].to_u32s();
+        let c = self.0[2].to_u32s();
+        let d = self.0[3].to_u32s();
         [
             a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1],
             d[2], d[3],
@@ -1713,6 +2270,154 @@ impl Lane16 {
     #[inline(always)]
     pub fn not(self) -> Self {
         self.map1(Lane4::not)
+    }
+    #[inline(always)]
+    pub fn i32_add(self, r: Self) -> Self {
+        self.map2(r, Lane4::i32_add)
+    }
+    #[inline(always)]
+    pub fn i32_sub(self, r: Self) -> Self {
+        self.map2(r, Lane4::i32_sub)
+    }
+    #[inline(always)]
+    pub fn i32_mul(self, r: Self) -> Self {
+        self.map2(r, Lane4::i32_mul)
+    }
+    #[inline(always)]
+    pub fn i32_div(self, r: Self) -> Self {
+        self.map2(r, Lane4::i32_div)
+    }
+    #[inline(always)]
+    pub fn u32_div(self, r: Self) -> Self {
+        self.map2(r, Lane4::u32_div)
+    }
+    #[inline(always)]
+    pub fn i32_rem(self, r: Self) -> Self {
+        self.map2(r, Lane4::i32_rem)
+    }
+    #[inline(always)]
+    pub fn u32_rem(self, r: Self) -> Self {
+        self.map2(r, Lane4::u32_rem)
+    }
+    #[inline(always)]
+    pub fn i32_min(self, r: Self) -> Self {
+        self.map2(r, Lane4::i32_min)
+    }
+    #[inline(always)]
+    pub fn i32_max(self, r: Self) -> Self {
+        self.map2(r, Lane4::i32_max)
+    }
+    #[inline(always)]
+    pub fn u32_min(self, r: Self) -> Self {
+        self.map2(r, Lane4::u32_min)
+    }
+    #[inline(always)]
+    pub fn u32_max(self, r: Self) -> Self {
+        self.map2(r, Lane4::u32_max)
+    }
+    #[inline(always)]
+    pub fn i32_eq(self, r: Self) -> Self {
+        self.map2(r, Lane4::i32_eq)
+    }
+    #[inline(always)]
+    pub fn i32_ne(self, r: Self) -> Self {
+        self.map2(r, Lane4::i32_ne)
+    }
+    #[inline(always)]
+    pub fn i32_lt(self, r: Self) -> Self {
+        self.map2(r, Lane4::i32_lt)
+    }
+    #[inline(always)]
+    pub fn i32_le(self, r: Self) -> Self {
+        self.map2(r, Lane4::i32_le)
+    }
+    #[inline(always)]
+    pub fn i32_gt(self, r: Self) -> Self {
+        self.map2(r, Lane4::i32_gt)
+    }
+    #[inline(always)]
+    pub fn i32_ge(self, r: Self) -> Self {
+        self.map2(r, Lane4::i32_ge)
+    }
+    #[inline(always)]
+    pub fn u32_lt(self, r: Self) -> Self {
+        self.map2(r, Lane4::u32_lt)
+    }
+    #[inline(always)]
+    pub fn u32_le(self, r: Self) -> Self {
+        self.map2(r, Lane4::u32_le)
+    }
+    #[inline(always)]
+    pub fn u32_gt(self, r: Self) -> Self {
+        self.map2(r, Lane4::u32_gt)
+    }
+    #[inline(always)]
+    pub fn u32_ge(self, r: Self) -> Self {
+        self.map2(r, Lane4::u32_ge)
+    }
+    #[inline(always)]
+    pub fn bit_and_raw(self, r: Self) -> Self {
+        self.map2(r, Lane4::bit_and_raw)
+    }
+    #[inline(always)]
+    pub fn bit_or_raw(self, r: Self) -> Self {
+        self.map2(r, Lane4::bit_or_raw)
+    }
+    #[inline(always)]
+    pub fn bit_xor_raw(self, r: Self) -> Self {
+        self.map2(r, Lane4::bit_xor_raw)
+    }
+    #[inline(always)]
+    pub fn i32_shl_raw(self, r: Self) -> Self {
+        self.map2(r, Lane4::i32_shl_raw)
+    }
+    #[inline(always)]
+    pub fn i32_shr_raw(self, r: Self) -> Self {
+        self.map2(r, Lane4::i32_shr_raw)
+    }
+    #[inline(always)]
+    pub fn u32_shr_raw(self, r: Self) -> Self {
+        self.map2(r, Lane4::u32_shr_raw)
+    }
+    #[inline(always)]
+    pub fn i32_neg(self) -> Self {
+        self.map1(Lane4::i32_neg)
+    }
+    #[inline(always)]
+    pub fn i32_abs(self) -> Self {
+        self.map1(Lane4::i32_abs)
+    }
+    #[inline(always)]
+    pub fn i32_sign(self) -> Self {
+        self.map1(Lane4::i32_sign)
+    }
+    #[inline(always)]
+    pub fn bit_not_raw(self) -> Self {
+        self.map1(Lane4::bit_not_raw)
+    }
+    #[inline(always)]
+    pub fn i32_to_f32(self) -> Self {
+        self.map1(Lane4::i32_to_f32)
+    }
+    #[inline(always)]
+    pub fn u32_to_f32(self) -> Self {
+        self.map1(Lane4::u32_to_f32)
+    }
+    #[inline(always)]
+    pub fn f32_to_i32(self) -> Self {
+        self.map1(Lane4::f32_to_i32)
+    }
+    #[inline(always)]
+    pub fn f32_to_u32(self) -> Self {
+        self.map1(Lane4::f32_to_u32)
+    }
+    #[inline(always)]
+    pub fn i32_to_bool(self) -> Self {
+        self.map1(Lane4::i32_to_bool)
+    }
+    #[inline(always)]
+    pub fn bool_to_i32(self) -> Self {
+        self.map1(Lane4::bool_to_i32)
     }
     /// `self * r + c` per quad, fused on `+relaxed-simd`; see `Lane4::mul_add`.
     #[inline(always)]
@@ -2500,5 +3205,155 @@ mod tests {
         let edge = TRIG_FAST_LIMIT + 1.0;
         let s = Lane4::splat_f32(edge).sin().to_f32s()[0];
         assert!((s - edge.sin()).abs() <= 2e-6, "sin({edge}) = {s}");
+    }
+
+    #[test]
+    fn integer_lanes_extract_and_splat_bits_exactly() {
+        let patterns = [0x7fff_ffffu32, 0x8000_0000, 0xffff_ffff, 0x7f80_0001];
+        let v = Lane4::from_bits(patterns);
+        assert_eq!(v.to_u32s(), patterns);
+        assert_eq!(v.to_i32s(), patterns.map(|b| b as i32));
+        assert_eq!(v.to_bits(), patterns);
+        for bits in patterns {
+            assert_eq!(Lane4::splat_bits(bits).to_bits(), [bits; 4]);
+            assert_eq!(Lane4::splat_u32(bits).to_bits(), [bits; 4]);
+            assert_eq!(Lane4::splat_i32(bits as i32).to_bits(), [bits; 4]);
+        }
+        let lanes: [u32; 16] = core::array::from_fn(|i| patterns[i & 3]);
+        let l16 = Lane16(core::array::from_fn(|q| {
+            Lane4::from_bits(core::array::from_fn(|l| lanes[q * 4 + l]))
+        }));
+        assert_eq!(l16.to_u32_array(), lanes);
+        assert_eq!(l16.to_i32_array(), lanes.map(|b| b as i32));
+        assert_eq!(
+            Lane16::splat_u32(0x8000_0000).to_u32_array(),
+            [0x8000_0000; 16]
+        );
+        assert_eq!(Lane16::splat_i32(-1).to_i32_array(), [-1; 16]);
+    }
+
+    #[test]
+    fn integer_lane_binary_ops_match_scalar_wrapping() {
+        let a = Lane4::from_bits([i32::MAX as u32, i32::MIN as u32, 0x1000_0000, 7]);
+        let b = Lane4::from_bits([1, 1, 0x10, 3]);
+        assert_eq!(
+            a.i32_add(b).to_i32s(),
+            [i32::MIN, i32::MIN + 1, 0x1000_0010, 10]
+        );
+        assert_eq!(
+            a.i32_sub(b).to_i32s(),
+            [i32::MAX - 1, i32::MAX, 0x0fff_fff0, 4]
+        );
+        let m = Lane4::from_bits([0x0001_0000, 0xffff_ffff, 0x7fff_ffff, 0]);
+        let n = Lane4::from_bits([0x0001_0000, 2, 2, 5]);
+        assert_eq!(m.i32_mul(n).to_u32s(), [0, 0xffff_fffe, 0xffff_fffe, 0]);
+
+        let a = Lane4::from_bits([(-5i32) as u32, 5, i32::MIN as u32, i32::MAX as u32]);
+        let b = Lane4::from_bits([0, 5, 0, (-1i32) as u32]);
+        assert_eq!(a.i32_min(b).to_i32s(), [-5, 5, i32::MIN, -1]);
+        assert_eq!(a.i32_max(b).to_i32s(), [0, 5, 0, i32::MAX]);
+        let ua = Lane4::from_bits([0x8000_0000, 0, 0xffff_ffff, 7]);
+        let ub = Lane4::from_bits([0x7fff_ffff, 1, 0, 7]);
+        assert_eq!(ua.u32_min(ub).to_u32s(), [0x7fff_ffff, 0, 0, 7]);
+        assert_eq!(ua.u32_max(ub).to_u32s(), [0x8000_0000, 1, 0xffff_ffff, 7]);
+
+        let x = Lane4::from_bits([(-1i32) as u32, 1, i32::MIN as u32, i32::MAX as u32]);
+        let y = Lane4::from_bits([0, 1, 0, (-1i32) as u32]);
+        let mask = |m: Lane4| -> [bool; 4] { m.to_u32s().map(|w| w == u32::MAX) };
+        assert_eq!(mask(x.i32_eq(y)), [false, true, false, false]);
+        assert_eq!(mask(x.i32_ne(y)), [true, false, true, true]);
+        assert_eq!(mask(x.i32_lt(y)), [true, false, true, false]);
+        assert_eq!(mask(x.i32_le(y)), [true, true, true, false]);
+        assert_eq!(mask(x.i32_gt(y)), [false, false, false, true]);
+        assert_eq!(mask(x.i32_ge(y)), [false, true, false, true]);
+        assert_eq!(mask(x.u32_lt(y)), [false, false, false, true]);
+        assert_eq!(mask(x.u32_le(y)), [false, true, false, true]);
+        assert_eq!(mask(x.u32_gt(y)), [true, false, true, false]);
+        assert_eq!(mask(x.u32_ge(y)), [true, true, true, false]);
+
+        let a = Lane4::from_bits([0x0f0f_0f0f, 0x8000_0000, 0xffff_ffff, 0x1234_5678]);
+        let b = Lane4::from_bits([0x00ff_00ff, 0x8000_0001, 0, 0x0000_ffff]);
+        assert_eq!(
+            a.bit_and_raw(b).to_u32s(),
+            [0x000f_000f, 0x8000_0000, 0, 0x5678]
+        );
+        assert_eq!(
+            a.bit_or_raw(b).to_u32s(),
+            [0x0fff_0fff, 0x8000_0001, 0xffff_ffff, 0x1234_ffff]
+        );
+        assert_eq!(
+            a.bit_xor_raw(b).to_u32s(),
+            [0x0ff0_0ff0, 1, 0xffff_ffff, 0x1234_a987]
+        );
+
+        let v = Lane4::from_bits([1, (-8i32) as u32, 0x8000_0000, (-1i32) as u32]);
+        let s = Lane4::from_bits([0, 1, 1, 33]);
+        assert_eq!(
+            v.i32_shl_raw(s).to_bits(),
+            [1, (-16i32) as u32, 0, (-2i32) as u32]
+        );
+        assert_eq!(
+            v.i32_shr_raw(s).to_bits(),
+            [1, (-4i32) as u32, 0xc000_0000, (-1i32) as u32]
+        );
+        let us = Lane4::from_bits([0, 1, 1, 31]);
+        assert_eq!(
+            v.u32_shr_raw(us).to_u32s(),
+            [1, 0x7fff_fffc, 0x4000_0000, 1]
+        );
+
+        let num = Lane4::from_bits([(-7i32) as u32, 7, i32::MIN as u32, 5]);
+        let den = Lane4::from_bits([2, 0, (-1i32) as u32, 0]);
+        assert_eq!(num.i32_div(den).to_i32s(), [-3, 0, i32::MIN, 0]);
+        assert_eq!(num.i32_rem(den).to_i32s(), [-1, 0, 0, 0]);
+        let u_num = Lane4::from_bits([0xffff_ffff, 7, 5, 1]);
+        let u_den = Lane4::from_bits([2, 0, 0, 3]);
+        assert_eq!(u_num.u32_div(u_den).to_u32s(), [0x7fff_ffff, 0, 0, 0]);
+        assert_eq!(u_num.u32_rem(u_den).to_u32s(), [1, 0, 0, 1]);
+    }
+
+    #[test]
+    fn integer_lane_unary_ops_and_conversions_match_scalar() {
+        let v = Lane4::from_bits([i32::MIN as u32, (-5i32) as u32, 0, 5]);
+        assert_eq!(v.i32_neg().to_i32s(), [i32::MIN, 5, 0, -5]);
+        assert_eq!(v.i32_abs().to_i32s(), [i32::MIN, 5, 0, 5]);
+        assert_eq!(v.i32_sign().to_i32s(), [-1, -1, 0, 1]);
+        assert_eq!(
+            v.bit_not_raw().to_u32s(),
+            [i32::MAX as u32, 4, u32::MAX, !5u32]
+        );
+
+        let f = Lane4::from_bits([0, (-1i32) as u32, i32::MAX as u32, i32::MIN as u32]);
+        let want_i: [u32; 4] = [0i32, -1, i32::MAX, i32::MIN].map(|x| (x as f32).to_bits());
+        assert_eq!(f.i32_to_f32().to_bits(), want_i);
+        let u = Lane4::from_bits([0, 1, 0x8000_0000, 0xffff_ffff]);
+        let want_u: [u32; 4] = [0u32, 1, 0x8000_0000, 0xffff_ffff].map(|x| (x as f32).to_bits());
+        assert_eq!(u.u32_to_f32().to_bits(), want_u);
+
+        let f = Lane4::from_f32s(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.9);
+        assert_eq!(f.f32_to_i32().to_i32s(), [0, i32::MAX, i32::MIN, -1]);
+        let g = Lane4::from_f32s(1.9, -0.0, 1e30, -1e30);
+        assert_eq!(g.f32_to_i32().to_i32s(), [1, 0, i32::MAX, i32::MIN]);
+        let h = Lane4::from_f32s(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.5);
+        assert_eq!(h.f32_to_u32().to_u32s(), [0, u32::MAX, 0, 0]);
+        let k = Lane4::from_f32s(1.9, 2.5, 1e30, 0.0);
+        assert_eq!(k.f32_to_u32().to_u32s(), [1, 2, u32::MAX, 0]);
+
+        let m = Lane4::from_bits([0, 1, 0x8000_0000, 0xffff_ffff]);
+        assert_eq!(m.i32_to_bool().to_u32s(), [0, u32::MAX, u32::MAX, u32::MAX]);
+        assert_eq!(m.bool_to_i32().to_u32s(), [0, 1, 1, 1]);
+
+        let a16 = Lane16::splat_i32(1);
+        let b16 = Lane16::splat_i32(2);
+        assert_eq!(a16.i32_add(b16).to_i32_array(), [3; 16]);
+        assert_eq!(a16.i32_lt(b16).to_u32_array(), [u32::MAX; 16]);
+        assert_eq!(b16.i32_sub(a16).to_i32_array(), [1; 16]);
+        assert_eq!(a16.i32_to_bool().to_u32_array(), [u32::MAX; 16]);
+        assert_eq!(Lane16::splat_u32(0).bool_to_i32().to_u32_array(), [0; 16]);
+        assert_eq!(a16.i32_neg().to_i32_array(), [-1; 16]);
+        assert_eq!(a16.i32_mul(b16).to_i32_array(), [2; 16]);
+        assert_eq!(a16.bit_not_raw().to_i32_array(), [!1; 16]);
+        assert_eq!(Lane16::splat_f32(2.0).f32_to_i32().to_i32_array(), [2; 16]);
+        assert_eq!(Lane16::splat_i32(-3).i32_abs().to_i32_array(), [3; 16]);
     }
 }

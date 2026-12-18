@@ -12,7 +12,7 @@ use super::control::{
 use super::dot3::{exec_arg_dot3_general, exec_reduce_dot3};
 use super::fast_op::{self, FastOp};
 use super::sample::{exec_sample_lod_fast, exec_texel_fetch_fast};
-use super::scalar::exec_masked_alu;
+use super::scalar::{exec_int_bin, exec_int_un, exec_masked_alu};
 use super::util::st_set;
 use super::vector::exec_vec_op;
 use super::{Ctx, FastRegs, LaneMasks, Outs, RegFile, SliceRegs, FAST_REG_CAP, MAX_BACK_JUMPS};
@@ -206,6 +206,21 @@ pub(super) fn run_impl<R: RegFile>(
                     fragment,
                     *op,
                 );
+            }
+            Op::IntBin {
+                dst,
+                op: int_op,
+                a,
+                b,
+            } => {
+                exec_int_bin(&mut regs, int_op, dst, a, b);
+            }
+            Op::IntUn {
+                dst,
+                op: int_op,
+                src,
+            } => {
+                exec_int_un(&mut regs, int_op, dst, src);
             }
             Op::Mov { .. }
             | Op::LoadConst { .. }

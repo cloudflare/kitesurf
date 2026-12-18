@@ -349,7 +349,7 @@ pub(super) fn try_collapse_rect_pair(
     let avail1 = min_len(&t1.vary);
     for s in 0..slots {
         if ctx.is_flat(s) {
-            if flat_at(t0.flat, avail0, s) != flat_at(t1.flat, avail1, s) {
+            if flat_at(t0.flat, avail0, s).to_bits() != flat_at(t1.flat, avail1, s).to_bits() {
                 return None;
             }
             continue;

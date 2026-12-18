@@ -580,8 +580,13 @@ impl<'a> Raster<'a> {
             | (u32::from(simd_z) << 3)
             | (u32::from(front) << 5);
         // A covered, untested, affine draw needs no sub-quad edge or weight math: the
-        // varying value is a plane in the super-quad centre coordinates.
-        let direct_affine = covered && !needs_z && !has_pixel_test && tri.inv_inv_w > 0.0;
+        // varying value is a plane in the super-quad centre coordinates. Flat varyings
+        // bypass plane evaluation to keep their exact bits.
+        let direct_affine = covered
+            && !needs_z
+            && !has_pixel_test
+            && tri.inv_inv_w > 0.0
+            && self.ctx.flat_mask == 0;
         #[cfg(test)]
         let direct_affine = direct_affine && !self.force_vrs_generic;
         if direct_affine {
@@ -961,8 +966,6 @@ impl<'a> Raster<'a> {
             .add(Lane4::splat_f32(tri.depth_bias));
         self.batch.vrs_stage_len = 0;
         let flat_mask = self.ctx.flat_mask;
-        let inf = Lane4::splat_f32(f32::INFINITY);
-        let pw_finite = pw1.add(pw2).abs().lt(inf).mask_all();
         if lo == 0 && len == 4 {
             for (i, (v, out)) in src
                 .chunks_exact(3)
@@ -970,14 +973,8 @@ impl<'a> Raster<'a> {
                 .enumerate()
             {
                 let [a, d1, d2] = v else { continue };
-                let flat_ok = pw_finite
-                    && (flat_mask >> i) & 1 != 0
-                    && *d1 == 0.0
-                    && *d2 == 0.0
-                    && a.is_finite()
-                    && !(*a == 0.0 && a.is_sign_negative());
-                out.0[slot] = if flat_ok {
-                    Lane4::splat_f32(*a)
+                out.0[slot] = if (flat_mask >> i) & 1 != 0 {
+                    Lane4::splat_bits(a.to_bits())
                 } else {
                     Lane4::splat_f32(*a)
                         .add(Lane4::splat_f32(*d1).mul(pw1))
@@ -999,14 +996,8 @@ impl<'a> Raster<'a> {
             .enumerate()
         {
             let [a, d1, d2] = v else { continue };
-            let flat_ok = pw_finite
-                && (flat_mask >> i) & 1 != 0
-                && *d1 == 0.0
-                && *d2 == 0.0
-                && a.is_finite()
-                && !(*a == 0.0 && a.is_sign_negative());
-            let val = if flat_ok {
-                Lane4::splat_f32(*a)
+            let val = if (flat_mask >> i) & 1 != 0 {
+                Lane4::splat_bits(a.to_bits())
             } else {
                 Lane4::splat_f32(*a)
                     .add(Lane4::splat_f32(*d1).mul(pw1))
@@ -1027,7 +1018,7 @@ impl<'a> Raster<'a> {
         if lo == 0 && len == 4 {
             for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
                 let [a, _, _] = v else { continue };
-                out.0[slot] = Lane4::splat_f32(*a);
+                out.0[slot] = Lane4::splat_bits(a.to_bits());
             }
             return;
         }
@@ -1039,7 +1030,7 @@ impl<'a> Raster<'a> {
         ]);
         for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
             let [a, _, _] = v else { continue };
-            let val = Lane4::splat_f32(*a);
+            let val = Lane4::splat_bits(a.to_bits());
             out.0[slot] = Lane4::select(keep, val, out.0[slot]);
         }
     }
@@ -1185,11 +1176,29 @@ impl<'a> Raster<'a> {
                 (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w))
             }
         };
-        for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
-            let [a, d1, d2] = v else { continue };
-            out.0[slot] = Lane4::splat_f32(*a)
-                .add(Lane4::splat_f32(*d1).mul(pw1))
-                .add(Lane4::splat_f32(*d2).mul(pw2));
+        let flat_mask = self.ctx.flat_mask;
+        if flat_mask == 0 {
+            for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
+                let [a, d1, d2] = v else { continue };
+                out.0[slot] = Lane4::splat_f32(*a)
+                    .add(Lane4::splat_f32(*d1).mul(pw1))
+                    .add(Lane4::splat_f32(*d2).mul(pw2));
+            }
+        } else {
+            for (i, (v, out)) in src
+                .chunks_exact(3)
+                .zip(self.batch.fs_in.iter_mut())
+                .enumerate()
+            {
+                let [a, d1, d2] = v else { continue };
+                out.0[slot] = if (flat_mask >> i) & 1 != 0 {
+                    Lane4::splat_bits(a.to_bits())
+                } else {
+                    Lane4::splat_f32(*a)
+                        .add(Lane4::splat_f32(*d1).mul(pw1))
+                        .add(Lane4::splat_f32(*d2).mul(pw2))
+                };
+            }
         }
         let zt = tri.z;
         self.batch.depth[slot] = Lane4::splat_f32(zt[0])

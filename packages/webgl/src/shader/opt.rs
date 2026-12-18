@@ -13,8 +13,8 @@ use std::hash::{BuildHasher, Hash, Hasher};
 
 use crate::math::Lane4;
 use crate::shader::ir::{
-    needs_quad_neighbours, BitOp, CmpOp, CompiledShader, Op, RawShader, ShaderStage,
-    TrivialFragment, VecBinOp, VecUnOp, MASK_STACK_DEPTH,
+    needs_quad_neighbours, BitOp, CmpOp, CompiledShader, IntBinOp, IntUnOp, Op, RawShader,
+    ShaderStage, TrivialFragment, VecBinOp, VecUnOp, MASK_STACK_DEPTH,
 };
 
 #[macro_use]

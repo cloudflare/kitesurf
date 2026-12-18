@@ -104,7 +104,9 @@ pub(super) fn uniform_preserving(op: &Op) -> bool {
     span_op_eligible(op)
         || matches!(
             op,
-            Op::Select { .. }
+            Op::IntBin { .. }
+                | Op::IntUn { .. }
+                | Op::Select { .. }
                 | Op::MaskedMov { .. }
                 | Op::MaskedAdd { .. }
                 | Op::MaskedSub { .. }

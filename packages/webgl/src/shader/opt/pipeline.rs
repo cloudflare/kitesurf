@@ -486,6 +486,8 @@ pub(super) fn gate_sources(op: &Op) -> [u16; 2] {
         | Op::Mul { a, b, .. }
         | Op::Div { a, b, .. } => [a, b],
         Op::Step { edge, x, .. } => [edge, x],
+        Op::IntBin { a, b, .. } => [a, b],
+        Op::IntUn { src, .. } => [src, NONE],
         Op::Not { src, .. } | Op::Mov { src, .. } => [src, NONE],
         Op::Select { cond, .. } | Op::VecSelect { cond, .. } => [cond, NONE],
         _ => [NONE, NONE],

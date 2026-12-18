@@ -6,8 +6,8 @@ use super::*;
 
 /// Fills `base + dx*x + dy*y` for an affine triangle's varyings. Near-zero gradients
 /// from f32 cancellation snap to `0.0`, keeping a constant scanline bit-identical across
-/// x. Returns true when every varying depends on at most one axis, so plane rounding
-/// stays compatible with the generic barycentric VRS path's 1-ULP result elsewhere.
+/// x; returns true when every varying depends on at most one axis, and false for flat
+/// draws so exact bit patterns bypass the arithmetic.
 #[inline(always)]
 fn fill_affine_planes(
     edges: &[Edge; 3],
@@ -16,7 +16,11 @@ fn fill_affine_planes(
     base: &mut [f32; MAX_VARYING_SLOTS],
     dx: &mut [f32; MAX_VARYING_SLOTS],
     dy: &mut [f32; MAX_VARYING_SLOTS],
+    flat_mask: u64,
 ) -> bool {
+    if flat_mask != 0 {
+        return false;
+    }
     for (v, ((b, x), y)) in src
         .chunks_exact(3)
         .zip(base.iter_mut().zip(dx.iter_mut()).zip(dy.iter_mut()))
@@ -131,7 +135,7 @@ fn untested_vrs_flat_b(r: &mut Raster<'_>, tri: &PreparedTri, x0: i32, y0: i32, 
 /// Distinct wrappers keep `wasm-opt` from inlining the flat walk into the generic walk.
 const UNTESTED_VRS_FLAT: [UntestedVrsFlatFn; 2] = [untested_vrs_flat_a, untested_vrs_flat_b];
 
-/// True when every used varying slot is a finite flat value stored as `(a, 0, 0)`, so the
+/// True when every used varying slot is a flat value stored as `(a, 0, 0)`, so the
 /// VRS walk can write the constant directly without barycentric weights.
 #[inline(never)]
 fn untested_vrs_flat_only_impl(
@@ -155,8 +159,8 @@ fn untested_vrs_flat_only_impl(
         return false;
     }
     for v in src.chunks_exact(3).take(stride) {
-        let [a, d1, d2] = v else { return false };
-        if !a.is_finite() || *d1 != 0.0 || *d2 != 0.0 || (*a == 0.0 && a.is_sign_negative()) {
+        let [_, d1, d2] = v else { return false };
+        if *d1 != 0.0 || *d2 != 0.0 {
             return false;
         }
     }
@@ -817,7 +821,15 @@ impl<'a> Raster<'a> {
                 affine_dy,
                 ..
             } = &mut *self.batch;
-            fill_affine_planes(&edges, scale, src, affine_base, affine_dx, affine_dy)
+            fill_affine_planes(
+                &edges,
+                scale,
+                src,
+                affine_base,
+                affine_dx,
+                affine_dy,
+                ctx.flat_mask,
+            )
         };
         if !plane_safe {
             return false;
@@ -983,7 +995,15 @@ impl<'a> Raster<'a> {
                 affine_dy,
                 ..
             } = &mut *self.batch;
-            fill_affine_planes(&edges, scale, src, affine_base, affine_dx, affine_dy)
+            fill_affine_planes(
+                &edges,
+                scale,
+                src,
+                affine_base,
+                affine_dx,
+                affine_dy,
+                ctx.flat_mask,
+            )
         };
         if !plane_safe {
             return false;
@@ -1092,7 +1112,15 @@ impl<'a> Raster<'a> {
                 affine_dy,
                 ..
             } = &mut *self.batch;
-            fill_affine_planes(&edges, scale, src, affine_base, affine_dx, affine_dy)
+            fill_affine_planes(
+                &edges,
+                scale,
+                src,
+                affine_base,
+                affine_dx,
+                affine_dy,
+                ctx.flat_mask,
+            )
         };
         if !plane_safe {
             return false;
@@ -1202,28 +1230,14 @@ impl<'a> Raster<'a> {
         let iw0 = iw[0];
         let iw1 = iw[1] - iw[0];
         let iw2 = iw[2] - iw[0];
-        let flat_mask = ctx.flat_mask;
-        let used_mask = if stride == 0 {
-            0
-        } else if stride >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << stride) - 1
-        };
-        let mut flat_direct = 0u64;
-        if flat_mask & used_mask != 0 {
-            for (i, v) in src.chunks_exact(3).enumerate().take(stride) {
-                let [a, d1, d2] = v else { continue };
-                if (flat_mask >> i) & 1 != 0
-                    && *d1 == 0.0
-                    && *d2 == 0.0
-                    && a.is_finite()
-                    && !(*a == 0.0 && a.is_sign_negative())
-                {
-                    flat_direct |= 1u64 << i;
-                }
-            }
-        }
+        let flat_mask = ctx.flat_mask
+            & if stride == 0 {
+                0
+            } else if stride >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << stride) - 1
+            };
         let x0 = tile.x;
         let tile_y = tile.y;
         let y_end = tile_y + TILE_SIZE;
@@ -1305,23 +1319,26 @@ impl<'a> Raster<'a> {
                         (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w))
                     }
                 };
-                let pw_finite = flat_direct != 0
-                    && pw1
-                        .add(pw2)
-                        .abs()
-                        .lt(Lane4::splat_f32(f32::INFINITY))
-                        .mask_all();
                 {
                     let Batch { fs_in, .. } = &mut *self.batch;
-                    for (i, (v, out)) in src.chunks_exact(3).zip(fs_in.iter_mut()).enumerate() {
-                        let [a, d1, d2] = v else { continue };
-                        out.0[slot] = if pw_finite && (flat_direct >> i) & 1 != 0 {
-                            Lane4::splat_f32(*a)
-                        } else {
-                            Lane4::splat_f32(*a)
+                    if flat_mask == 0 {
+                        for (v, out) in src.chunks_exact(3).zip(fs_in.iter_mut()) {
+                            let [a, d1, d2] = v else { continue };
+                            out.0[slot] = Lane4::splat_f32(*a)
                                 .add(Lane4::splat_f32(*d1).mul(pw1))
-                                .add(Lane4::splat_f32(*d2).mul(pw2))
-                        };
+                                .add(Lane4::splat_f32(*d2).mul(pw2));
+                        }
+                    } else {
+                        for (i, (v, out)) in src.chunks_exact(3).zip(fs_in.iter_mut()).enumerate() {
+                            let [a, d1, d2] = v else { continue };
+                            out.0[slot] = if (flat_mask >> i) & 1 != 0 {
+                                Lane4::splat_bits(a.to_bits())
+                            } else {
+                                Lane4::splat_f32(*a)
+                                    .add(Lane4::splat_f32(*d1).mul(pw1))
+                                    .add(Lane4::splat_f32(*d2).mul(pw2))
+                            };
+                        }
                     }
                 }
             }
@@ -1514,7 +1531,15 @@ impl<'a> Raster<'a> {
                         affine_dy,
                         ..
                     } = &mut *self.batch;
-                    fill_affine_planes(&edges, scale, src, affine_base, affine_dx, affine_dy)
+                    fill_affine_planes(
+                        &edges,
+                        scale,
+                        src,
+                        affine_base,
+                        affine_dx,
+                        affine_dy,
+                        ctx.flat_mask,
+                    )
                 };
             }
         }
@@ -1542,6 +1567,7 @@ impl<'a> Raster<'a> {
             return;
         };
         let is_rect = tri.is_rect();
+        let flat_mask = ctx.flat_mask;
         let need_inv_w = self.need_inv_w;
         let zero = self.zless.zero;
         let edges = tri.edges();
@@ -1634,8 +1660,12 @@ impl<'a> Raster<'a> {
                         ..
                     } = &mut *self.batch;
                     for i in 0..stride {
-                        affine_row[i] = Lane4::splat_f32(affine_base[i])
-                            .add(Lane4::splat_f32(affine_dx[i]).mul(pw1));
+                        affine_row[i] = if flat_mask != 0 && (flat_mask >> i) & 1 != 0 {
+                            Lane4::splat_bits(affine_base[i].to_bits())
+                        } else {
+                            Lane4::splat_f32(affine_base[i])
+                                .add(Lane4::splat_f32(affine_dx[i]).mul(pw1))
+                        };
                     }
                 } else {
                     let e0 = self.zless.ey[0].add(zero);
@@ -1649,11 +1679,16 @@ impl<'a> Raster<'a> {
                     };
                     let Batch {
                         affine_row,
+                        affine_base,
                         affine_dy,
                         ..
                     } = &mut *self.batch;
                     for i in 0..stride {
-                        affine_row[i] = Lane4::splat_f32(affine_dy[i]).mul(pw2);
+                        affine_row[i] = if flat_mask != 0 && (flat_mask >> i) & 1 != 0 {
+                            Lane4::splat_bits(affine_base[i].to_bits())
+                        } else {
+                            Lane4::splat_f32(affine_dy[i]).mul(pw2)
+                        };
                     }
                 }
             }
@@ -1761,6 +1796,10 @@ impl<'a> Raster<'a> {
                                     let Some(out) = fs_in.get_mut(i) else {
                                         continue;
                                     };
+                                    if flat_mask != 0 && (flat_mask >> i) & 1 != 0 {
+                                        out.0[slot] = Lane4::splat_bits(affine_base[i].to_bits());
+                                        continue;
+                                    }
                                     let t1 = if w1_y_only {
                                         affine_row[i]
                                     } else {
@@ -1870,28 +1909,14 @@ impl<'a> Raster<'a> {
             [zero; 3]
         };
         let skip_w_scale = const_inv_inv_w.is_some() && tri.inv_w[0] == 1.0;
-        let flat_mask = ctx.flat_mask;
-        let used_mask = if stride == 0 {
-            0
-        } else if stride >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << stride) - 1
-        };
-        let mut flat_direct = 0u64;
-        if flat_mask & used_mask != 0 {
-            for (i, v) in src.chunks_exact(3).enumerate().take(stride) {
-                let [a, d1, d2] = v else { continue };
-                if (flat_mask >> i) & 1 != 0
-                    && *d1 == 0.0
-                    && *d2 == 0.0
-                    && a.is_finite()
-                    && !(*a == 0.0 && a.is_sign_negative())
-                {
-                    flat_direct |= 1u64 << i;
-                }
-            }
-        }
+        let flat_mask = ctx.flat_mask
+            & if stride == 0 {
+                0
+            } else if stride >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << stride) - 1
+            };
         let builtin_mask = ctx.builtin_mask;
         let need_w_builtin = builtin_mask & FRAG_COORD_W_MASK != 0;
         let need_xy_builtin = builtin_mask & FRAG_COORD_XY_MASK != 0;
@@ -1918,7 +1943,6 @@ impl<'a> Raster<'a> {
             while qx < x_end {
                 let mut pw1s = [zero; QUADS_PER_BATCH];
                 let mut pw2s = [zero; QUADS_PER_BATCH];
-                let mut flat_ok_bits = 0u32;
                 {
                     let Batch {
                         qx: bqx,
@@ -1960,15 +1984,6 @@ impl<'a> Raster<'a> {
                             };
                             pw1s[$k] = pw1;
                             pw2s[$k] = pw2;
-                            if flat_direct != 0
-                                && pw1
-                                    .add(pw2)
-                                    .abs()
-                                    .lt(Lane4::splat_f32(f32::INFINITY))
-                                    .mask_all()
-                            {
-                                flat_ok_bits |= 1 << $k;
-                            }
                             bqx[$k] = $qxk;
                             bqy[$k] = qy;
                             bdepth[$k] = if needs_z {
@@ -1995,16 +2010,33 @@ impl<'a> Raster<'a> {
                     fill_quad!(2, qx + 4);
                     fill_quad!(3, qx + 6);
                     if stride != 0 {
-                        let all_flat_ok = flat_ok_bits == 0xF;
-                        for (i, v) in src.chunks_exact(3).enumerate().take(stride) {
-                            let [a, d1, d2] = v else { continue };
-                            let Some(out) = fs_in.get_mut(i) else {
-                                continue;
-                            };
-                            let s0 = Lane4::splat_f32(*a);
-                            if all_flat_ok && (flat_direct >> i) & 1 != 0 {
-                                out.0 = [s0; QUADS_PER_BATCH];
-                            } else {
+                        if flat_mask == 0 {
+                            for (i, v) in src.chunks_exact(3).enumerate().take(stride) {
+                                let [a, d1, d2] = v else { continue };
+                                let Some(out) = fs_in.get_mut(i) else {
+                                    continue;
+                                };
+                                let s0 = Lane4::splat_f32(*a);
+                                let s1 = Lane4::splat_f32(*d1);
+                                let s2 = Lane4::splat_f32(*d2);
+                                out.0 = [
+                                    s0.add(s1.mul(pw1s[0])).add(s2.mul(pw2s[0])),
+                                    s0.add(s1.mul(pw1s[1])).add(s2.mul(pw2s[1])),
+                                    s0.add(s1.mul(pw1s[2])).add(s2.mul(pw2s[2])),
+                                    s0.add(s1.mul(pw1s[3])).add(s2.mul(pw2s[3])),
+                                ];
+                            }
+                        } else {
+                            for (i, v) in src.chunks_exact(3).enumerate().take(stride) {
+                                let [a, d1, d2] = v else { continue };
+                                let Some(out) = fs_in.get_mut(i) else {
+                                    continue;
+                                };
+                                if (flat_mask >> i) & 1 != 0 {
+                                    out.0 = [Lane4::splat_bits(a.to_bits()); QUADS_PER_BATCH];
+                                    continue;
+                                }
+                                let s0 = Lane4::splat_f32(*a);
                                 let s1 = Lane4::splat_f32(*d1);
                                 let s2 = Lane4::splat_f32(*d2);
                                 out.0 = [
@@ -2255,7 +2287,15 @@ impl<'a> Raster<'a> {
                         affine_dy,
                         ..
                     } = &mut *self.batch;
-                    fill_affine_planes(&edges, scale, src, affine_base, affine_dx, affine_dy)
+                    fill_affine_planes(
+                        &edges,
+                        scale,
+                        src,
+                        affine_base,
+                        affine_dx,
+                        affine_dy,
+                        ctx.flat_mask,
+                    )
                 };
             }
         }
@@ -2886,7 +2926,8 @@ void main() {
                 src,
                 &mut base,
                 &mut dx,
-                &mut dy
+                &mut dy,
+                0
             ),
             "rect varyings must stay single-axis for the plane path"
         );
@@ -2957,7 +2998,8 @@ void main() {
                 src,
                 &mut base,
                 &mut dx,
-                &mut dy
+                &mut dy,
+                0
             ),
             "fullscreen varyings must stay single-axis for the plane path"
         );
@@ -2999,7 +3041,8 @@ void main() {
             &[0.5, 1.0, 0.5],
             &mut base,
             &mut dx,
-            &mut dy
+            &mut dy,
+            0
         ));
         // Gradients (1.0, 0.0): y cancels exactly, so the plane path accepts.
         assert!(fill_affine_planes(
@@ -3008,7 +3051,8 @@ void main() {
             &[0.5, 1.0, 1.0],
             &mut base,
             &mut dx,
-            &mut dy
+            &mut dy,
+            0
         ));
 
         const VS_DIAG: &str = r#"

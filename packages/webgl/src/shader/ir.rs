@@ -448,6 +448,49 @@ pub enum VecUnOp {
     Cos,
 }
 
+/// Elementwise 32-bit signed/unsigned integer op over raw lane bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum IntBinOp {
+    Add,
+    Sub,
+    Mul,
+    DivS,
+    DivU,
+    RemS,
+    RemU,
+    MinS,
+    MaxS,
+    MinU,
+    MaxU,
+    Eq,
+    Ne,
+    LtS,
+    LeS,
+    GtS,
+    GeS,
+    LtU,
+    LeU,
+    GtU,
+    GeU,
+}
+
+/// Unary 32-bit integer op, integer/float conversion, or boolean canonicalization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum IntUnOp {
+    Neg,
+    AbsS,
+    SignS,
+    BitNot,
+    IntToFloat,
+    UintToFloat,
+    FloatToInt,
+    FloatToUint,
+    IntToBool,
+    BoolToInt,
+}
+
 /// Bitwise integer op over float-encoded integer lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -606,6 +649,19 @@ pub enum Op {
         dst: u16,
         a: u16,
         b: u16,
+    },
+    /// Raw 32-bit integer binary ALU over lane bit patterns.
+    IntBin {
+        dst: u16,
+        op: IntBinOp,
+        a: u16,
+        b: u16,
+    },
+    /// Raw 32-bit integer unary ALU and float conversion.
+    IntUn {
+        dst: u16,
+        op: IntUnOp,
+        src: u16,
     },
     /// Reinterprets the bits of `src` between `float` and integer lanes.
     BitCast {

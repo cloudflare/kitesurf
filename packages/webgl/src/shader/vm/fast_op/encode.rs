@@ -267,6 +267,8 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
         Op::BitUn { .. } | Op::BitfieldExtract { .. } | Op::BitfieldInsert { .. } => {
             Some(FastOp::new(Tag::Slow, 0, 0, 0, 0, 0, idx))
         }
+        // Raw integer IR ops stay on the wide interpreter until the bitwise switchover.
+        Op::IntBin { .. } | Op::IntUn { .. } => None,
         Op::Mov { dst, src } => rr(Tag::Mov, dst, src, 0, 0, 0, 0),
         Op::LoadConst { dst, idx } => rr(Tag::LoadConst, dst, 0, 0, 0, 0, idx),
         Op::LoadUniformIndexed {

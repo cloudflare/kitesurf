@@ -460,8 +460,10 @@ impl Op {
             | Op::DfDy { src, .. }
             | Op::Fwidth { src, .. }
             | Op::MaskedMov { src, .. }
-            | Op::BitCast { src, .. } => f(src),
-            Op::Add { a, b, .. }
+            | Op::BitCast { src, .. }
+            | Op::IntUn { src, .. } => f(src),
+            Op::IntBin { a, b, .. }
+            | Op::Add { a, b, .. }
             | Op::Sub { a, b, .. }
             | Op::Mul { a, b, .. }
             | Op::Div { a, b, .. }
@@ -818,6 +820,8 @@ impl Op {
             | Op::FloorMod { dst, .. }
             | Op::Neg { dst, .. }
             | Op::BitBin { dst, .. }
+            | Op::IntBin { dst, .. }
+            | Op::IntUn { dst, .. }
             | Op::BitCast { dst, .. }
             | Op::Dot3 { dst, .. }
             | Op::Lt { dst, .. }
@@ -1017,8 +1021,10 @@ impl Op {
             | Op::DfDy { src, .. }
             | Op::Fwidth { src, .. }
             | Op::MaskedMov { src, .. }
-            | Op::BitCast { src, .. } => f.map(src),
-            Op::Add { a, b, .. }
+            | Op::BitCast { src, .. }
+            | Op::IntUn { src, .. } => f.map(src),
+            Op::IntBin { a, b, .. }
+            | Op::Add { a, b, .. }
             | Op::Sub { a, b, .. }
             | Op::Mul { a, b, .. }
             | Op::Div { a, b, .. }
@@ -1501,6 +1507,7 @@ impl Op {
             | Op::Fwidth { dst, src }
             | Op::MaskedMov { dst, src }
             | Op::BitCast { dst, src, .. }
+            | Op::IntUn { dst, src, .. }
             | Op::VecMaskedMov { dst, src, .. } => {
                 *dst = f(*dst);
                 *src = f(*src);
@@ -1514,6 +1521,7 @@ impl Op {
             | Op::Cross3 { dst, a, b }
             | Op::VecBin { dst, a, b, .. }
             | Op::BitBin { dst, a, b, .. }
+            | Op::IntBin { dst, a, b, .. }
             | Op::Lt { dst, a, b }
             | Op::Le { dst, a, b }
             | Op::Gt { dst, a, b }
@@ -1840,6 +1848,8 @@ impl Op {
             | Op::Pow { dst, .. }
             | Op::Atan2 { dst, .. }
             | Op::BitBin { dst, .. }
+            | Op::IntBin { dst, .. }
+            | Op::IntUn { dst, .. }
             | Op::Dot3 { dst, .. } => *dst = to,
             _ => return None,
         }
@@ -1890,6 +1900,8 @@ impl Op {
                 | Op::FloorMod { .. }
                 | Op::Mod { .. }
                 | Op::BitBin { .. }
+                | Op::IntBin { .. }
+                | Op::IntUn { .. }
                 | Op::Add { .. }
                 | Op::Sub { .. }
                 | Op::Mul { .. }

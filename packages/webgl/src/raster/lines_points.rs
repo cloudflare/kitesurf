@@ -232,7 +232,7 @@ impl<'a> Raster<'a> {
             self.batch.front = true;
         }
         for (dst, &value) in self.batch.fs_in.iter_mut().zip(vary) {
-            dst.0[ql] = Lane4::splat_f32(value);
+            dst.0[ql] = Lane4::splat_bits(value.to_bits());
         }
         let lane0 = ql * 4;
         self.batch.qx[ql] = qx;
@@ -518,7 +518,7 @@ impl<'a> Raster<'a> {
         for s in 0..ctx.vary_stride {
             let v = self.batch.line_vary.get(s).copied().unwrap_or(0.0);
             if let Some(dst) = self.batch.fs_in.get_mut(s) {
-                dst.0[ql] = Lane4::select(mask, Lane4::splat_f32(v), dst.0[ql]);
+                dst.0[ql] = Lane4::select(mask, Lane4::splat_bits(v.to_bits()), dst.0[ql]);
             }
         }
         let bit = 1u32 << (ql * 4 + lane);
@@ -590,7 +590,7 @@ impl<'a> Raster<'a> {
                 let stride = ctx.vary_stride;
                 for (s, dst) in self.batch.fs_in.iter_mut().enumerate().take(stride) {
                     let v = self.batch.line_vary.get(s).copied().unwrap_or(0.0);
-                    *dst = Lane16::splat_f32(v);
+                    *dst = Lane16::splat_u32(v.to_bits());
                 }
                 let builtins = FragmentBuiltins {
                     frag_coord_x: Lane16::splat_f32(px as f32 + 0.5),

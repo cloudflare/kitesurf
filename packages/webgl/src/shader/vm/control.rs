@@ -8,7 +8,7 @@ use crate::shader::ir::{Op, MASK_STACK_DEPTH, MAX_OUTS};
 use super::sample::{exec_indexed, exec_sample};
 use super::scalar::{
     bit_cast_lane, exec_binary_transcendental, exec_bit_bin, exec_bit_un, exec_bitfield,
-    exec_sincos, exec_unary_transcendental, unary_parts,
+    exec_int_bin, exec_int_un, exec_sincos, exec_unary_transcendental, unary_parts,
 };
 use super::util::{
     activate, cmp_mask, get_q4, loop_cond_mask, mask_from_nonzero, push_depth, rd_lane4, set_q4,
@@ -122,6 +122,21 @@ pub(super) fn exec_slow_op(
         }
         Op::BitUn { dst, op: bit, src } => {
             exec_bit_un(regs.as_mut_slice(), bit, dst, src);
+        }
+        Op::IntBin {
+            dst,
+            op: int_op,
+            a,
+            b,
+        } => {
+            exec_int_bin(&mut regs, int_op, dst, a, b);
+        }
+        Op::IntUn {
+            dst,
+            op: int_op,
+            src,
+        } => {
+            exec_int_un(&mut regs, int_op, dst, src);
         }
         Op::BitfieldExtract { .. } | Op::BitfieldInsert { .. } => {
             exec_bitfield(regs.as_mut_slice(), op);

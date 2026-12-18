@@ -61,6 +61,8 @@ pub(super) enum CseOp {
     Select,
     TextureSize2D,
     TextureSize3D,
+    IntBin,
+    IntUn,
 }
 
 /// A pure expression's identity for common-subexpression elimination.
@@ -138,6 +140,44 @@ impl CseKey {
         }
     }
 
+    /// Key for a raw integer binary op; the unused `sampler` byte holds its sub-opcode.
+    pub(super) fn int_bin(op: IntBinOp, a: u16, b: u16) -> Self {
+        let commutative = matches!(
+            op,
+            IntBinOp::Add
+                | IntBinOp::Mul
+                | IntBinOp::MinS
+                | IntBinOp::MaxS
+                | IntBinOp::MinU
+                | IntBinOp::MaxU
+                | IntBinOp::Eq
+                | IntBinOp::Ne
+        );
+        let (a, b) = if commutative {
+            (a.min(b), a.max(b))
+        } else {
+            (a, b)
+        };
+        Self {
+            op: CseOp::IntBin,
+            a,
+            b,
+            c: 0,
+            sampler: op as u8,
+        }
+    }
+
+    /// Key for a raw integer unary op; the unused `sampler` byte holds its sub-opcode.
+    pub(super) fn int_un(op: IntUnOp, src: u16) -> Self {
+        Self {
+            op: CseOp::IntUn,
+            a: src,
+            b: 0,
+            c: 0,
+            sampler: op as u8,
+        }
+    }
+
     /// The key of `op` and the register it writes, if `op` is pure and unmasked.
     pub(super) fn of(op: &Op) -> Option<(CseKey, u16)> {
         use CseOp::*;
@@ -197,6 +237,8 @@ impl CseKey {
             Op::TextureSize3D { dst, sampler, lod } => {
                 (CseKey::texture_size(TextureSize3D, sampler, lod), dst)
             }
+            Op::IntBin { dst, op, a, b } => (CseKey::int_bin(op, a, b), dst),
+            Op::IntUn { dst, op, src } => (CseKey::int_un(op, src), dst),
             _ => return None,
         };
         Some((key, dst))

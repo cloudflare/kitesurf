@@ -2794,3 +2794,279 @@ pub(super) fn neg_fusion_absorbs_local_uses_and_rejects_unsafe_cases() {
     super::fuse_neg_uses(&mut varying_mul);
     assert_eq!(varying_mul.ops, before);
 }
+
+fn fold_int_ops(ops: Vec<Op>, consts: Vec<(u16, u32)>) -> (Vec<Op>, Vec<(u16, f32)>) {
+    let consts = consts
+        .into_iter()
+        .map(|(r, bits)| (r, f32::from_bits(bits)))
+        .collect();
+    let mut shader = compiled_shader(ops, 32, consts);
+    super::fold_constants(&mut shader, &mut super::Scratch::default());
+    (shader.ops, shader.const_inits)
+}
+
+fn folded_int_bits(ops: Vec<Op>, consts: Vec<(u16, u32)>) -> u32 {
+    let (out, inits) = fold_int_ops(ops, consts);
+    let [Op::Mov { dst, src }] = out.as_slice() else {
+        panic!("expected folded Move, got {out:?}");
+    };
+    assert_eq!(*dst, 10);
+    inits
+        .iter()
+        .find(|&&(r, _)| r == *src)
+        .unwrap_or_else(|| panic!("missing constant for src {src}"))
+        .1
+        .to_bits()
+}
+
+#[test]
+pub(super) fn folds_int_bin_constants_with_raw_bits() {
+    let cases = [
+        (IntBinOp::Add, 0x7fff_ffff, 1, 0x8000_0000),
+        (IntBinOp::Add, 0x7fff_ffff, 0, 0x7fff_ffff),
+        (IntBinOp::Sub, 0x8000_0000, 1, 0x7fff_ffff),
+        (IntBinOp::Mul, 0x0001_0000, 0x0001_0000, 0),
+        (IntBinOp::DivS, 0xffff_fff9, 2, 0xffff_fffd),
+        (IntBinOp::DivS, 0x8000_0000, 0xffff_ffff, 0x8000_0000),
+        (IntBinOp::DivS, 7, 0, 0),
+        (IntBinOp::DivU, 0xffff_ffff, 2, 0x7fff_ffff),
+        (IntBinOp::DivU, 7, 0, 0),
+        (IntBinOp::RemS, 0xffff_fff9, 2, 0xffff_ffff),
+        (IntBinOp::RemS, 0x8000_0000, 0xffff_ffff, 0),
+        (IntBinOp::RemS, 7, 0, 0),
+        (IntBinOp::RemU, 0xffff_ffff, 10, 5),
+        (IntBinOp::RemU, 7, 0, 0),
+        (IntBinOp::MinS, 0x8000_0000, 0x7fff_ffff, 0x8000_0000),
+        (IntBinOp::MaxS, 0x8000_0000, 0x7fff_ffff, 0x7fff_ffff),
+        (IntBinOp::MinU, 0x8000_0000, 0x7fff_ffff, 0x7fff_ffff),
+        (IntBinOp::MaxU, 0x8000_0000, 0x7fff_ffff, 0x8000_0000),
+        (IntBinOp::Eq, 5, 5, u32::MAX),
+        (IntBinOp::Eq, 5, 6, 0),
+        (IntBinOp::Ne, 5, 6, u32::MAX),
+        (IntBinOp::Ne, 5, 5, 0),
+        (IntBinOp::LtS, 0x8000_0000, 0x7fff_ffff, u32::MAX),
+        (IntBinOp::LtU, 0x8000_0000, 0x7fff_ffff, 0),
+        (IntBinOp::LeS, 5, 5, u32::MAX),
+        (IntBinOp::LeU, 6, 5, 0),
+        (IntBinOp::GtS, 0x7fff_ffff, 0x8000_0000, u32::MAX),
+        (IntBinOp::GtU, 0x8000_0000, 0x7fff_ffff, u32::MAX),
+        (IntBinOp::GeS, 5, 6, 0),
+        (IntBinOp::GeU, 5, 5, u32::MAX),
+    ];
+    for (op, x, y, want) in cases {
+        let bits = folded_int_bits(
+            vec![Op::IntBin {
+                dst: 10,
+                op,
+                a: 1,
+                b: 2,
+            }],
+            vec![(1, x), (2, y)],
+        );
+        assert_eq!(bits, want, "{op:?}({x:#x}, {y:#x})");
+    }
+}
+
+#[test]
+pub(super) fn folds_int_un_constants_with_raw_bits() {
+    let cases = [
+        (IntUnOp::Neg, 0x8000_0000, 0x8000_0000),
+        (IntUnOp::Neg, 0xffff_fffb, 5),
+        (IntUnOp::AbsS, 0x8000_0000, 0x8000_0000),
+        (IntUnOp::AbsS, 0xffff_fffb, 5),
+        (IntUnOp::SignS, 0, 0),
+        (IntUnOp::SignS, 1, 1),
+        (IntUnOp::SignS, 0xffff_ffff, 0xffff_ffff),
+        (IntUnOp::SignS, 0x8000_0000, 0xffff_ffff),
+        (IntUnOp::BitNot, 0x0f0f_0f0f, 0xf0f0_f0f0),
+        (IntUnOp::IntToFloat, 0xffff_fff9, (-7.0f32).to_bits()),
+        (
+            IntUnOp::UintToFloat,
+            0xffff_ffff,
+            (u32::MAX as f32).to_bits(),
+        ),
+        (IntUnOp::FloatToInt, 3.9f32.to_bits(), 3),
+        (IntUnOp::FloatToInt, (-3.9f32).to_bits(), (-3i32) as u32),
+        (IntUnOp::FloatToInt, f32::NAN.to_bits(), 0),
+        (IntUnOp::FloatToUint, 3.9f32.to_bits(), 3),
+        (IntUnOp::FloatToUint, (-1.0f32).to_bits(), 0),
+        (IntUnOp::FloatToUint, 4294967296.0f32.to_bits(), u32::MAX),
+        (IntUnOp::IntToBool, 0, 0),
+        (IntUnOp::IntToBool, 0x8000_0000, u32::MAX),
+        (IntUnOp::BoolToInt, 0, 0),
+        (IntUnOp::BoolToInt, 0x8000_0000, 1),
+    ];
+    for (op, x, want) in cases {
+        let bits = folded_int_bits(
+            vec![Op::IntUn {
+                dst: 10,
+                op,
+                src: 1,
+            }],
+            vec![(1, x)],
+        );
+        assert_eq!(bits, want, "{op:?}({x:#x})");
+    }
+}
+
+#[test]
+pub(super) fn int_ops_leave_non_constant_operands_alone() {
+    let (out, _) = fold_int_ops(
+        vec![
+            Op::IntBin {
+                dst: 10,
+                op: IntBinOp::Add,
+                a: 1,
+                b: 2,
+            },
+            Op::IntUn {
+                dst: 11,
+                op: IntUnOp::Neg,
+                src: 3,
+            },
+        ],
+        vec![(1, 7)],
+    );
+    assert!(matches!(out[0], Op::IntBin { .. }), "{out:?}");
+    assert!(matches!(out[1], Op::IntUn { .. }), "{out:?}");
+}
+
+#[test]
+pub(super) fn cse_distinguishes_int_subops_and_commutes_add() {
+    let mut ops = vec![
+        Op::IntBin {
+            dst: 10,
+            op: IntBinOp::Add,
+            a: 1,
+            b: 2,
+        },
+        Op::IntBin {
+            dst: 11,
+            op: IntBinOp::Add,
+            a: 2,
+            b: 1,
+        },
+        Op::IntBin {
+            dst: 12,
+            op: IntBinOp::Sub,
+            a: 1,
+            b: 2,
+        },
+        Op::IntBin {
+            dst: 13,
+            op: IntBinOp::Sub,
+            a: 2,
+            b: 1,
+        },
+        Op::IntBin {
+            dst: 14,
+            op: IntBinOp::DivS,
+            a: 3,
+            b: 4,
+        },
+        Op::IntBin {
+            dst: 15,
+            op: IntBinOp::DivU,
+            a: 3,
+            b: 4,
+        },
+        Op::IntUn {
+            dst: 16,
+            op: IntUnOp::Neg,
+            src: 5,
+        },
+        Op::IntUn {
+            dst: 17,
+            op: IntUnOp::Neg,
+            src: 5,
+        },
+        Op::IntUn {
+            dst: 18,
+            op: IntUnOp::BitNot,
+            src: 5,
+        },
+    ];
+    let changed = super::eliminate_common_subexprs(&mut ops, 32, &mut super::Scratch::default());
+    assert!(changed);
+    assert_eq!(ops[1], Op::Mov { dst: 11, src: 10 });
+    assert!(
+        matches!(
+            ops[3],
+            Op::IntBin {
+                op: IntBinOp::Sub,
+                dst: 13,
+                ..
+            }
+        ),
+        "{:?}",
+        ops[3]
+    );
+    assert!(
+        matches!(
+            ops[5],
+            Op::IntBin {
+                op: IntBinOp::DivU,
+                dst: 15,
+                ..
+            }
+        ),
+        "{:?}",
+        ops[5]
+    );
+    assert_eq!(ops[7], Op::Mov { dst: 17, src: 16 });
+    assert!(
+        matches!(
+            ops[8],
+            Op::IntUn {
+                op: IntUnOp::BitNot,
+                dst: 18,
+                ..
+            }
+        ),
+        "{:?}",
+        ops[8]
+    );
+}
+
+#[test]
+pub(super) fn int_ops_survive_the_optimizer_with_raw_bits() {
+    let mut body = vec![
+        Op::IntBin {
+            dst: 10,
+            op: IntBinOp::Add,
+            a: 1,
+            b: 5,
+        },
+        Op::IntUn {
+            dst: 11,
+            op: IntUnOp::BitNot,
+            src: 10,
+        },
+        Op::IntBin {
+            dst: 12,
+            op: IntBinOp::DivS,
+            a: 11,
+            b: 6,
+        },
+        Op::Mov { dst: 20, src: 11 },
+        Op::Mov { dst: 21, src: 10 },
+        Op::Mov { dst: 22, src: 12 },
+        Op::Mov { dst: 23, src: 1 },
+    ];
+    body.extend(stores(20));
+    let raw = frag(
+        with_prologue(body),
+        24,
+        vec![(5, f32::from_bits(0x7fff_ffff)), (6, f32::from_bits(3))],
+        Vec::new(),
+    );
+    let optimized = differential(raw, &[], &varyings(), Lane16::all_ones(), None);
+    assert!(
+        optimized
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::IntBin { .. } | Op::IntUn { .. })),
+        "{:?}",
+        optimized.ops
+    );
+}

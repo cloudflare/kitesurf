@@ -210,6 +210,7 @@ impl Op {
             | Op::Fwidth { src, .. }
             | Op::MaskedMov { src, .. }
             | Op::BitCast { src, .. }
+            | Op::IntUn { src, .. }
             | Op::BitUn { src, .. }
             | Op::TextureSize2D { lod: src, .. }
             | Op::TextureSize3D { lod: src, .. }
@@ -228,6 +229,7 @@ impl Op {
             | Op::Mod { a, b, .. }
             | Op::FloorMod { a, b, .. }
             | Op::BitBin { a, b, .. }
+            | Op::IntBin { a, b, .. }
             | Op::Lt { a, b, .. }
             | Op::Le { a, b, .. }
             | Op::Gt { a, b, .. }

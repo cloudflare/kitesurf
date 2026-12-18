@@ -6,6 +6,79 @@
 
 use super::*;
 
+/// Evaluates one raw 32-bit `IntBinOp`, matching the VM's lane semantics.
+pub(super) fn eval_int_bin(op: IntBinOp, x: u32, y: u32) -> u32 {
+    let (sx, sy) = (x as i32, y as i32);
+    match op {
+        IntBinOp::Add => sx.wrapping_add(sy) as u32,
+        IntBinOp::Sub => sx.wrapping_sub(sy) as u32,
+        IntBinOp::Mul => sx.wrapping_mul(sy) as u32,
+        IntBinOp::DivS => {
+            if sy == 0 {
+                0
+            } else {
+                sx.wrapping_div(sy) as u32
+            }
+        }
+        IntBinOp::DivU => x.checked_div(y).unwrap_or(0),
+        IntBinOp::RemS => {
+            if sy == 0 {
+                0
+            } else {
+                sx.wrapping_rem(sy) as u32
+            }
+        }
+        IntBinOp::RemU => x.checked_rem(y).unwrap_or(0),
+        IntBinOp::MinS => sx.min(sy) as u32,
+        IntBinOp::MaxS => sx.max(sy) as u32,
+        IntBinOp::MinU => x.min(y),
+        IntBinOp::MaxU => x.max(y),
+        IntBinOp::Eq => bool_mask(x == y),
+        IntBinOp::Ne => bool_mask(x != y),
+        IntBinOp::LtS => bool_mask(sx < sy),
+        IntBinOp::LeS => bool_mask(sx <= sy),
+        IntBinOp::GtS => bool_mask(sx > sy),
+        IntBinOp::GeS => bool_mask(sx >= sy),
+        IntBinOp::LtU => bool_mask(x < y),
+        IntBinOp::LeU => bool_mask(x <= y),
+        IntBinOp::GtU => bool_mask(x > y),
+        IntBinOp::GeU => bool_mask(x >= y),
+    }
+}
+
+/// Evaluates one raw 32-bit `IntUnOp`, matching the VM's lane semantics.
+pub(super) fn eval_int_un(op: IntUnOp, x: u32) -> u32 {
+    let sx = x as i32;
+    match op {
+        IntUnOp::Neg => sx.wrapping_neg() as u32,
+        IntUnOp::AbsS => sx.wrapping_abs() as u32,
+        IntUnOp::SignS => {
+            if sx > 0 {
+                1
+            } else if sx < 0 {
+                u32::MAX
+            } else {
+                0
+            }
+        }
+        IntUnOp::BitNot => !x,
+        IntUnOp::IntToFloat => (sx as f32).to_bits(),
+        IntUnOp::UintToFloat => (x as f32).to_bits(),
+        IntUnOp::FloatToInt => (f32::from_bits(x) as i32) as u32,
+        IntUnOp::FloatToUint => f32::from_bits(x) as u32,
+        IntUnOp::IntToBool => bool_mask(x != 0),
+        IntUnOp::BoolToInt => u32::from(x != 0),
+    }
+}
+
+fn bool_mask(value: bool) -> u32 {
+    if value {
+        u32::MAX
+    } else {
+        0
+    }
+}
+
 /// Draw-constant tracking for the algebraic fold. Only registers that `ops` never write, plus
 /// the fresh registers folded values are stored in, are treated as constants, so loop induction
 /// variables and conditionally reassigned registers are never folded.
@@ -347,6 +420,16 @@ impl ConstFold {
         self.fold_bits(dst, !self.value(src)?.to_bits())
     }
 
+    pub(super) fn int_bin(&mut self, dst: u16, op: IntBinOp, a: u16, b: u16) -> Option<Op> {
+        let (x, y) = (self.known.get(a)?, self.known.get(b)?);
+        self.fold_bits(dst, eval_int_bin(op, x, y))
+    }
+
+    pub(super) fn int_un(&mut self, dst: u16, op: IntUnOp, src: u16) -> Option<Op> {
+        let x = self.known.get(src)?;
+        self.fold_bits(dst, eval_int_un(op, x))
+    }
+
     /// The three finite constants held at `base..base + 3`.
     pub(super) fn vector3(&self, base: u16) -> Option<[f32; 3]> {
         Some([
@@ -421,6 +504,8 @@ impl ConstFold {
             Op::Eq { dst, a, b } => self.compare(dst, a, b, CmpOp::Eq),
             Op::Ne { dst, a, b } => self.compare(dst, a, b, CmpOp::Ne),
             Op::Step { dst, edge, x } => self.step(dst, edge, x),
+            Op::IntBin { dst, op, a, b } => self.int_bin(dst, op, a, b),
+            Op::IntUn { dst, op, src } => self.int_un(dst, op, src),
             Op::And { dst, a, b } => self.bitwise(dst, a, b, |x, y| x & y),
             Op::Or { dst, a, b } => self.bitwise(dst, a, b, |x, y| x | y),
             Op::Not { dst, src } => self.bit_not(dst, src),

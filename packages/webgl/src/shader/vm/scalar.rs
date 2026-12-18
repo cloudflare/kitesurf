@@ -24,7 +24,7 @@ use core::arch::wasm32::{f32x4_relaxed_max, f32x4_relaxed_min};
     not(target_feature = "relaxed-simd")
 ))]
 use core::arch::wasm32::{f32x4_pmax, f32x4_pmin};
-use crate::shader::ir::{BitCast, BitUnOp, Op};
+use crate::shader::ir::{BitCast, BitUnOp, IntBinOp, IntUnOp, Op};
 
 use super::util::{lane4_from_halves, lane4_halves, mask_from_nonzero, rd_lane4, wr_lane4};
 use super::{rd, wr, RegFile};
@@ -857,6 +857,68 @@ pub(super) fn exec_bit_un(regs: &mut [Lane16], op: BitUnOp, dst: u16, src: u16) 
         let v = rd_lane4(regs, src, q);
         let (lo, hi) = lane4_halves(v);
         wr_lane4(regs, dst, q, bit_un_lane(code, lo, hi));
+    });
+}
+
+/// One quad of a raw 32-bit `IntBinOp` over lane bit patterns.
+fn int_bin_lane4(op: IntBinOp, a: Lane4, b: Lane4) -> Lane4 {
+    match op {
+        IntBinOp::Add => a.i32_add(b),
+        IntBinOp::Sub => a.i32_sub(b),
+        IntBinOp::Mul => a.i32_mul(b),
+        IntBinOp::DivS => a.i32_div(b),
+        IntBinOp::DivU => a.u32_div(b),
+        IntBinOp::RemS => a.i32_rem(b),
+        IntBinOp::RemU => a.u32_rem(b),
+        IntBinOp::MinS => a.i32_min(b),
+        IntBinOp::MaxS => a.i32_max(b),
+        IntBinOp::MinU => a.u32_min(b),
+        IntBinOp::MaxU => a.u32_max(b),
+        IntBinOp::Eq => a.i32_eq(b),
+        IntBinOp::Ne => a.i32_ne(b),
+        IntBinOp::LtS => a.i32_lt(b),
+        IntBinOp::LeS => a.i32_le(b),
+        IntBinOp::GtS => a.i32_gt(b),
+        IntBinOp::GeS => a.i32_ge(b),
+        IntBinOp::LtU => a.u32_lt(b),
+        IntBinOp::LeU => a.u32_le(b),
+        IntBinOp::GtU => a.u32_gt(b),
+        IntBinOp::GeU => a.u32_ge(b),
+    }
+}
+
+/// Raw 32-bit integer ALU over every lane, outlined to keep the dispatch loop small.
+#[inline(never)]
+pub(super) fn exec_int_bin<R: RegFile>(regs: &mut R, op: IntBinOp, dst: u16, a: u16, b: u16) {
+    for_quads!(q, {
+        let av = regs.get_q4(a, q as u8);
+        let bv = regs.get_q4(b, q as u8);
+        regs.set_q4(dst, q as u8, int_bin_lane4(op, av, bv));
+    });
+}
+
+/// One quad of a raw 32-bit `IntUnOp` and its conversions.
+fn int_un_lane4(op: IntUnOp, v: Lane4) -> Lane4 {
+    match op {
+        IntUnOp::Neg => v.i32_neg(),
+        IntUnOp::AbsS => v.i32_abs(),
+        IntUnOp::SignS => v.i32_sign(),
+        IntUnOp::BitNot => v.bit_not_raw(),
+        IntUnOp::IntToFloat => v.i32_to_f32(),
+        IntUnOp::UintToFloat => v.u32_to_f32(),
+        IntUnOp::FloatToInt => v.f32_to_i32(),
+        IntUnOp::FloatToUint => v.f32_to_u32(),
+        IntUnOp::IntToBool => v.i32_to_bool(),
+        IntUnOp::BoolToInt => v.bool_to_i32(),
+    }
+}
+
+/// Raw 32-bit integer unary ALU and conversions over every lane.
+#[inline(never)]
+pub(super) fn exec_int_un<R: RegFile>(regs: &mut R, op: IntUnOp, dst: u16, src: u16) {
+    for_quads!(q, {
+        let v = regs.get_q4(src, q as u8);
+        regs.set_q4(dst, q as u8, int_un_lane4(op, v));
     });
 }
 

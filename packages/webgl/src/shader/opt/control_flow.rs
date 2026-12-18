@@ -285,6 +285,8 @@ pub(super) fn is_convertible_pure(op: Op) -> bool {
             | Op::Ge { .. }
             | Op::Eq { .. }
             | Op::Ne { .. }
+            | Op::IntBin { .. }
+            | Op::IntUn { .. }
             | Op::And { .. }
             | Op::Or { .. }
             | Op::Not { .. }
@@ -1013,6 +1015,8 @@ pub(super) fn tail_alu_dst(op: &mut Op) -> Option<(&mut u16, u16)> {
         | Op::Or { dst, .. }
         | Op::Not { dst, .. }
         | Op::Select { dst, .. }
+        | Op::IntBin { dst, .. }
+        | Op::IntUn { dst, .. }
         | Op::Dot3 { dst, .. } => Some((dst, 1)),
         Op::VecMov { count, dst, .. }
         | Op::VecBin { count, dst, .. }

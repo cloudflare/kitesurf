@@ -892,15 +892,15 @@ impl Binner<'_> {
         };
         let flat_mask = ctx.flat_mask;
         for (s, (((&x0, &x1), &x2), &fv)) in v0.iter().zip(v1).zip(v2).zip(cv).enumerate() {
-            // Flat slots repeat the provoking value, so `(v, 0, 0)` reproduces it exactly.
-            let (a0, b0, c0) = if (flat_mask >> s) & 1 != 0 {
-                (fv, fv, fv)
-            } else {
-                (x0, x1, x2)
-            };
+            // Flat slots repeat the provoking value; write `(v, 0, 0)` directly so NaN and
+            // `-0.0` bit patterns skip the subtraction and keep their exact bits.
             // `admit` already reserved this triple, so the extend cannot grow the arena.
-            self.vary
-                .extend_from_slice(&[a0, (b0 - a0) * iw1, (c0 - a0) * iw2]);
+            if (flat_mask >> s) & 1 != 0 {
+                self.vary.extend_from_slice(&[fv, 0.0, 0.0]);
+            } else {
+                self.vary
+                    .extend_from_slice(&[x0, (x1 - x0) * iw1, (x2 - x0) * iw2]);
+            }
         }
         // Slots past the vertex stride read as 0.0, matching `vert_varying`'s fallback.
         if avail < slots {
@@ -1246,10 +1246,17 @@ impl Binner<'_> {
             (va, vb, vc)
         };
         let (iw1, iw2) = if p.swapped { (iw2, iw1) } else { (iw1, iw2) };
-        for ((&a, &b), &c) in o0.iter().zip(o1).zip(o2) {
-            self.vary.push(a);
-            self.vary.push((b - a) * iw1);
-            self.vary.push((c - a) * iw2);
+        let flat_mask = self.ctx.flat_mask;
+        for (s, ((&a, &b), &c)) in o0.iter().zip(o1).zip(o2).enumerate() {
+            // Flat slots carry the provoking value directly; skip `(b - a)` so NaN and
+            // `-0.0` bit patterns stay exact.
+            if (flat_mask >> s) & 1 != 0 {
+                self.vary.extend_from_slice(&[a, 0.0, 0.0]);
+            } else {
+                self.vary.push(a);
+                self.vary.push((b - a) * iw1);
+                self.vary.push((c - a) * iw2);
+            }
         }
         self.commit(&p, vary_base);
     }
