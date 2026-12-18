@@ -38,6 +38,7 @@ import { cssDomain } from "./css.ts";
 import { accessibilityDomain } from "./accessibility.ts";
 import { sessionOf, stubQueryDom } from "./page-session.ts";
 import { clampViewport } from "./viewport.ts";
+import { setTargetOverride } from "./target-overrides.ts";
 import type { KitesurfAnalytics } from "../observability.ts";
 import type { Tracer } from "../tracing.ts";
 import type { HostClock } from "../eval/host-clock.ts";
@@ -91,6 +92,11 @@ export interface DispatchCtx {
   /** Runs `req` on this connection as if its client had sent it, Browser.close included; the reply
    *  returns here and its events reach the client. Only client messages renew the idle deadline. */
   dispatch: (req: EngineCdpCommandRequest) => Promise<CdpResponse>;
+  // Sends an event to this context's client alone, bypassing the session's routing.
+  emitToClient: EventEmitter;
+  // The contexts of every client connected to the session, this one included while connected.
+  // Announcements that Chrome makes to each client with a matching setting loop over these.
+  peers: () => readonly DispatchCtx[];
 }
 
 // These act on the browser context of a frame session's page, so they skip the OOPIF split
@@ -126,12 +132,12 @@ export async function dispatch(ctx: DispatchCtx, req: CdpRequest): Promise<CdpRe
         sessionId: req.sessionId,
       };
     }
-    if (req.sessionId && req.sessionId === ctx.browser.rendererSessionId) {
+    if (req.sessionId && req.sessionId === ctx.client.memoryTargets.renderer) {
       const result = await runDomain(ctx, req, rendererSession);
       ctx.browser.networkEvents.drain();
       return { id: req.id, result: result ?? {}, sessionId: req.sessionId };
     }
-    if (req.sessionId && req.sessionId === ctx.browser.engineSessionId) {
+    if (req.sessionId && req.sessionId === ctx.client.memoryTargets.engine) {
       const result = await runDomain(ctx, req, engineSession);
       ctx.browser.networkEvents.drain();
       return { id: req.id, result: result ?? {}, sessionId: req.sessionId };
@@ -323,16 +329,14 @@ const emulationDomain = defineDomain("Emulation", {
         return {};
       }
       const vp = clampViewport(width, height);
-      target.viewportWidth = vp.width;
-      target.viewportHeight = vp.height;
-      target.viewportMobile = req.params?.mobile === true;
       const scale = req.params?.deviceScaleFactor;
-      target.deviceScaleFactor = typeof scale === "number" && scale > 0 ? scale : 1;
-      await sessionOf(ctx, target).callIfLive.setViewport({
-        width: target.viewportWidth,
-        height: target.viewportHeight,
-        mobile: target.viewportMobile,
+      setTargetOverride(target, "deviceMetrics", ctx.client.id, {
+        width: vp.width,
+        height: vp.height,
+        mobile: req.params?.mobile === true,
+        scale: typeof scale === "number" && scale > 0 ? scale : 1,
       });
+      await sessionOf(ctx, target).callIfLive.setViewport({ ...vp, mobile: target.viewportMobile });
       return {};
     },
 
@@ -342,22 +346,25 @@ const emulationDomain = defineDomain("Emulation", {
       // client that changes only features, such as Puppeteer's emulateMediaFeatures after an
       // emulateMediaType("print"), must not leave the previous type applied.
       const normalised = req.params?.media === "print" ? "print" : "screen";
-      target.emulatedMedia = normalised;
       // An omitted features list leaves the color-scheme override alone so
       // emulateMediaType and emulateMediaFeatures stay independent of each other.
-      let darkColorScheme = target.emulatedDarkColorScheme;
+      let schemeOverride = target.emulatedDarkColorScheme;
+      let darkColorScheme = schemeOverride;
       if (Array.isArray(req.params?.features)) {
         const schemeFeature = (
           req.params.features as Array<{ name?: unknown; value?: unknown }>
         ).find((feature) => feature?.name === "prefers-color-scheme");
         if (schemeFeature) {
-          darkColorScheme = schemeFeature.value === "dark";
-          target.emulatedDarkColorScheme = darkColorScheme;
+          darkColorScheme = schemeOverride = schemeFeature.value === "dark";
         } else {
           darkColorScheme = ctx.browser.darkColorScheme ?? false;
-          target.emulatedDarkColorScheme = undefined;
+          schemeOverride = undefined;
         }
       }
+      setTargetOverride(target, "emulatedMedia", ctx.client.id, {
+        media: normalised,
+        darkColorScheme: schemeOverride,
+      });
       await sessionOf(ctx, target).callIfLive.setMediaType({
         media: normalised,
         ...(darkColorScheme !== undefined ? { darkColorScheme } : {}),
@@ -365,10 +372,10 @@ const emulationDomain = defineDomain("Emulation", {
       return {};
     },
 
-    "Emulation.setUserAgentOverride": ({ target }, req) => {
+    "Emulation.setUserAgentOverride": ({ ctx, target }, req) => {
       if (!target) return {};
-      target.userAgentOverride =
-        typeof req.params?.userAgent === "string" ? req.params.userAgent : "";
+      const userAgent = typeof req.params?.userAgent === "string" ? req.params.userAgent : "";
+      setTargetOverride(target, "userAgent", ctx.client.id, userAgent);
       return {};
     },
 
