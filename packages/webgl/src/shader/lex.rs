@@ -303,15 +303,21 @@ fn lex_impl(
                 continue;
             }
             if next == b'*' {
+                let start_line = line;
                 i += 2;
+                let mut closed = false;
                 while i < len {
                     let c = bytes[i];
                     if c == b'*' && bytes.get(i + 1) == Some(&b'/') {
                         i += 2;
+                        closed = true;
                         break;
                     }
                     line += u32::from(c == b'\n');
                     i += 1;
+                }
+                if !closed {
+                    return Err(format!("line {start_line}: unterminated block comment"));
                 }
                 continue;
             }

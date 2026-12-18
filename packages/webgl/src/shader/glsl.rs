@@ -27,9 +27,7 @@ use std::borrow::Cow;
 
 use crate::shader::extensions::{ExtensionTimeline, ShaderExtensions};
 use crate::shader::lex::{describe, lex_into_stripping_directives, Cursor, Tok, Tokens};
-use crate::shader::preprocess::{
-    declared_version, is_global_invariant_pragma, preprocess_with_extensions,
-};
+use crate::shader::preprocess::{declared_version, is_global_invariant_pragma, validate_charset};
 use decl::sampler_name;
 pub(crate) use expr::Arg;
 use ident::validate_user_ident;
@@ -97,8 +95,9 @@ pub fn compile_stage_with_extensions(
     } else {
         100
     };
+    let token_limit = if api == GlApi::WebGl2 { 1024 } else { 256 };
     let (text, strip_directives, extensions, global_invariant) =
-        prepare_source(src, number, supported)?;
+        prepare_source(src, number, supported, token_limit)?;
     if version == Version::Essl300 && stage == ShaderStage::Fragment && global_invariant {
         return Err("'#pragma STDGL invariant(all)' is not allowed in a fragment shader".into());
     }
@@ -106,6 +105,7 @@ pub fn compile_stage_with_extensions(
     let mut c = Compiler::new(
         Cursor::new(toks),
         version,
+        token_limit,
         stage,
         supported,
         extensions,
@@ -178,6 +178,9 @@ fn fast_source(src: &str) -> Option<(bool, bool)> {
         while i < bytes.len() && bytes[i] != b'\n' {
             i += 1;
         }
+        if validate_charset(&src[line_start..i]).is_err() {
+            return None;
+        }
         let trimmed = src[line_start..i].trim_start();
         if let Some(stripped) = trimmed.strip_prefix('#') {
             let directive = stripped.trim_start();
@@ -189,7 +192,8 @@ fn fast_source(src: &str) -> Option<(bool, bool)> {
             let ignorable = match name {
                 "version" => !seen_code,
                 "extension" => false,
-                "pragma" | "line" | "" => true,
+                "pragma" | "line" => true,
+                "" => directive[name_len..].trim().is_empty(),
                 _ => false,
             };
             if !ignorable {
@@ -224,17 +228,18 @@ fn prepare_source(
     src: &str,
     number: u32,
     supported: ShaderExtensions,
+    token_limit: usize,
 ) -> Result<(Cow<'_, str>, bool, ExtensionTimeline, bool), String> {
     if !src.is_ascii() {
-        let (text, extensions, invariant) = preprocess_slow(src, number, supported)?;
+        let (text, extensions, invariant) = preprocess_slow(src, number, supported, token_limit)?;
         return Ok((Cow::Owned(text), false, extensions, invariant));
     }
     if src.as_bytes().contains(&b'\\') {
-        let (text, extensions, invariant) = preprocess_slow(src, number, supported)?;
+        let (text, extensions, invariant) = preprocess_slow(src, number, supported, token_limit)?;
         return Ok((Cow::Owned(text), false, extensions, invariant));
     }
     if number >= 300 && has_unsigned_literal(src) {
-        let (text, extensions, invariant) = preprocess_slow(src, number, supported)?;
+        let (text, extensions, invariant) = preprocess_slow(src, number, supported, token_limit)?;
         return Ok((Cow::Owned(text), false, extensions, invariant));
     }
     match fast_source(src) {
@@ -245,7 +250,8 @@ fn prepare_source(
             invariant,
         )),
         None => {
-            let (text, extensions, invariant) = preprocess_slow(src, number, supported)?;
+            let (text, extensions, invariant) =
+                preprocess_slow(src, number, supported, token_limit)?;
             Ok((Cow::Owned(text), false, extensions, invariant))
         }
     }
@@ -259,8 +265,9 @@ fn preprocess_slow(
     src: &str,
     number: u32,
     supported: ShaderExtensions,
+    token_limit: usize,
 ) -> Result<(String, ExtensionTimeline, bool), String> {
-    preprocess_with_extensions(src, number, supported)
+    crate::shader::preprocess::preprocess_with_token_limit(src, number, supported, token_limit)
 }
 
 /// Inlined calls nest at most this deep; GLSL ES has no recursion.
@@ -475,6 +482,8 @@ pub(crate) struct Compiler {
     pub toks: Cursor,
     pub b: Builder,
     pub version: Version,
+    /// Maximum GLSL token length for the compiling WebGL API.
+    pub ident_limit: usize,
     pub stage: ShaderStage,
     /// Extensions the context supports for this compile.
     pub supported: ShaderExtensions,
@@ -532,12 +541,15 @@ pub(crate) struct Compiler {
     pub(super) precisions: Vec<PrecisionDefaults>,
     /// Registers that carry the result of a `void` function call used as an expression.
     pub(super) void_regs: Vec<u16>,
+    /// True when an ESSL 3.00 sequence expression was parsed in the current initializer.
+    pub(super) sequence_non_const: bool,
 }
 
 impl Compiler {
     pub(crate) fn new(
         toks: Cursor,
         version: Version,
+        ident_limit: usize,
         stage: ShaderStage,
         supported: ShaderExtensions,
         extensions: ExtensionTimeline,
@@ -552,6 +564,7 @@ impl Compiler {
             toks,
             b: Builder::new(),
             version,
+            ident_limit,
             stage,
             supported,
             extensions,
@@ -588,6 +601,7 @@ impl Compiler {
             arg_pool: Vec::new(),
             precisions: vec![PrecisionDefaults::for_stage(stage)],
             void_regs: Vec::new(),
+            sequence_non_const: false,
         }
     }
 
@@ -779,8 +793,11 @@ impl Compiler {
     }
 
     fn program(&mut self) -> Result<(), String> {
+        // Built-in limits resolve in global initializers, which `collect` compiles first.
+        let uses = self.scan_builtin_uses()?;
+        self.predeclare_builtin_constants(&uses)?;
         self.collect()?;
-        self.predeclare()?;
+        self.predeclare(uses)?;
         let main = self
             .find_function("main", 0)
             .ok_or("no 'void main()' found")?;
@@ -1187,6 +1204,12 @@ fn err_out_arg_type(name: &str, fname: &str, ty: &Ty, found: &Ty) -> String {
 #[inline(never)]
 fn err_loop_condition(ty: &Ty) -> String {
     format!("loop condition must be a bool, found {ty}")
+}
+
+#[cold]
+#[inline(never)]
+fn err_loop_condition_constant() -> String {
+    "GLSL ES 1.00 loop conditions must compare the loop index against a constant expression".into()
 }
 
 #[cold]

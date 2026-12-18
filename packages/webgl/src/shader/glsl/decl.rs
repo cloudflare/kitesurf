@@ -18,7 +18,7 @@ impl Compiler {
                 continue;
             }
             if self.toks.is_ident("struct") {
-                self.struct_declaration()?;
+                self.struct_declaration(true)?;
                 continue;
             }
             let start = self.toks.pos;
@@ -114,7 +114,7 @@ impl Compiler {
                 self.color_output_declaration(type_name, &ty, &quals)?;
             } else {
                 self.toks.pos = start;
-                self.declaration()?;
+                self.declaration(true)?;
             }
         }
         Ok(())
@@ -143,7 +143,7 @@ impl Compiler {
         } else if quals.output && self.stage == ShaderStage::Fragment {
             self.color_output_declaration(type_name, ty, quals)
         } else {
-            self.declare_struct_variables(ty, quals.constant)
+            self.declare_struct_variables(ty, quals.constant, true)
         }
     }
 
@@ -159,7 +159,7 @@ impl Compiler {
 
     fn function(&mut self, ret: Option<Ty>, ret_unsigned: bool) -> Result<(), String> {
         let name = self.toks.expect_ident()?;
-        validate_user_ident(&name, self.version)?;
+        validate_user_ident(&name, self.version, self.ident_limit)?;
         self.toks.expect(&Tok::LParen)?;
         let mut params = Vec::new();
         if self.toks.is_ident("void") && *self.toks.peek_at(1) == Tok::RParen {
@@ -224,7 +224,7 @@ impl Compiler {
             let name = match self.toks.peek() {
                 Tok::Ident(_) => {
                     let name = self.toks.expect_ident()?;
-                    validate_user_ident(&name, self.version)?;
+                    validate_user_ident(&name, self.version, self.ident_limit)?;
                     name
                 }
                 _ => String::new(),
@@ -268,7 +268,7 @@ impl Compiler {
     fn uniform_block(&mut self, quals: &Qualifiers) -> Result<(), String> {
         self.require_es3("a uniform block")?;
         let block = self.toks.expect_ident()?;
-        validate_user_ident(&block, self.version)?;
+        validate_user_ident(&block, self.version, self.ident_limit)?;
         self.toks.expect(&Tok::LBrace)?;
         let block_row_major = quals.row_major.unwrap_or(false);
         let mut fields = Vec::new();
@@ -283,7 +283,7 @@ impl Compiler {
             let ty = self.with_array(ty)?;
             loop {
                 let field = self.toks.expect_ident()?;
-                validate_user_ident(&field, self.version)?;
+                validate_user_ident(&field, self.version, self.ident_limit)?;
                 let ty = self.with_array(ty.clone())?;
                 fields.push(StructFieldInit {
                     name: field,
@@ -303,7 +303,7 @@ impl Compiler {
         let (instance, array_len, is_array) = match self.toks.peek() {
             Tok::Ident(_) => {
                 let name = self.toks.expect_ident()?;
-                validate_user_ident(&name, self.version)?;
+                validate_user_ident(&name, self.version, self.ident_limit)?;
                 let (len, is_array) = match self.array_suffix()? {
                     ArraySuffix::None => (1u32, false),
                     ArraySuffix::Sized(n) => (n, true),
@@ -762,7 +762,7 @@ impl Compiler {
         let precision = self.resolve_precision(type_name, ty, quals.precision)?;
         loop {
             let name = self.toks.expect_ident()?;
-            validate_user_ident(&name, self.version)?;
+            validate_user_ident(&name, self.version, self.ident_limit)?;
             let array = self.array_suffix()?;
             let is_array = matches!(array, ArraySuffix::Sized(_));
             let (ty, len) = self.apply_array(ty, array, None)?;
@@ -799,7 +799,7 @@ impl Compiler {
         let precision = self.resolve_sampler_precision(type_name, kind, quals.precision)?;
         loop {
             let name = self.toks.expect_ident()?;
-            validate_user_ident(&name, self.version)?;
+            validate_user_ident(&name, self.version, self.ident_limit)?;
             let (len, is_array) = match self.array_suffix()? {
                 ArraySuffix::None => (1, false),
                 ArraySuffix::Sized(n) => (n, true),
@@ -864,7 +864,7 @@ impl Compiler {
         let unsigned = Self::is_unsigned_name(type_name);
         loop {
             let name = self.toks.expect_ident()?;
-            validate_user_ident(&name, self.version)?;
+            validate_user_ident(&name, self.version, self.ident_limit)?;
             if *self.toks.peek() == Tok::LBracket {
                 return Err("attribute arrays are not supported".into());
             }
@@ -912,7 +912,7 @@ impl Compiler {
         let unsigned = Self::is_unsigned_name(type_name);
         loop {
             let name = self.toks.expect_ident()?;
-            validate_user_ident(&name, self.version)?;
+            validate_user_ident(&name, self.version, self.ident_limit)?;
             let array = self.array_suffix()?;
             let (ty, len) = self.apply_array(ty, array, None)?;
             self.check_lanes(&ty, || format!("varying '{name}'"))?;
@@ -965,7 +965,7 @@ impl Compiler {
         let unsigned = Self::is_unsigned_name(type_name);
         loop {
             let name = self.toks.expect_ident()?;
-            validate_user_ident(&name, self.version)?;
+            validate_user_ident(&name, self.version, self.ident_limit)?;
             let array = self.array_suffix()?;
             let (ty, len) = self.apply_array(ty, array, None)?;
             self.check_lanes(&ty, || format!("varying '{name}'"))?;
@@ -1007,7 +1007,7 @@ impl Compiler {
         }
         let _ = self.resolve_precision(type_name, ty, quals.precision)?;
         let name = self.toks.expect_ident()?;
-        validate_user_ident(&name, self.version)?;
+        validate_user_ident(&name, self.version, self.ident_limit)?;
         let (array_len, is_array) = match self.array_suffix()? {
             ArraySuffix::None => (1u32, false),
             ArraySuffix::Sized(n) => (n, true),
@@ -1108,9 +1108,7 @@ impl Compiler {
 
     // -- Builtins ---------------------------------------------------------------------------
 
-    pub(super) fn predeclare(&mut self) -> Result<(), String> {
-        let mut uses = self.scan_builtin_uses()?;
-        self.predeclare_builtin_constants(&uses)?;
+    pub(super) fn predeclare(&mut self, mut uses: BuiltinUses) -> Result<(), String> {
         match self.stage {
             ShaderStage::Vertex => {
                 let pos = self.b.alloc(&Ty::vec(4));
@@ -1241,7 +1239,10 @@ impl Compiler {
     }
 
     /// Declares the ES 3.00 implementation limits and `gl_DepthRange` when the source uses them.
-    fn predeclare_builtin_constants(&mut self, uses: &BuiltinUses) -> Result<(), String> {
+    pub(super) fn predeclare_builtin_constants(
+        &mut self,
+        uses: &BuiltinUses,
+    ) -> Result<(), String> {
         let limits = [
             (
                 "gl_MaxVertexAttribs",
@@ -1348,7 +1349,7 @@ impl Compiler {
     }
 
     /// Collects builtin identifiers, `gl_FragData` indices and the token end in one pass.
-    fn scan_builtin_uses(&self) -> Result<BuiltinUses, String> {
+    pub(super) fn scan_builtin_uses(&self) -> Result<BuiltinUses, String> {
         let mut uses = BuiltinUses::default();
         let mut i = 0;
         loop {
@@ -1535,21 +1536,21 @@ impl Compiler {
 
     // -- Declarations and qualifiers --------------------------------------------------------
 
-    pub(crate) fn struct_declaration(&mut self) -> Result<(), String> {
+    pub(crate) fn struct_declaration(&mut self, global: bool) -> Result<(), String> {
         let (_, ty) = self.struct_definition()?;
         // `struct S { ... } v;` declares a variable inline; a lone `;` ends the definition.
         let leading_comma = self.toks.eat(&Tok::Comma);
         if !leading_comma && self.toks.eat(&Tok::Semi) {
             return Ok(());
         }
-        self.declare_struct_variables(&ty, false)
+        self.declare_struct_variables(&ty, false, global)
     }
 
     /// Parses `struct Name { fields }` and defines its type, leaving the cursor after `}`.
     fn struct_definition(&mut self) -> Result<(String, Ty), String> {
         self.advance();
         let name = self.toks.expect_ident()?;
-        validate_user_ident(&name, self.version)?;
+        validate_user_ident(&name, self.version, self.ident_limit)?;
         self.toks.expect(&Tok::LBrace)?;
         let mut fields = Vec::new();
         while *self.toks.peek() != Tok::RBrace && !self.toks.at_end() {
@@ -1572,7 +1573,7 @@ impl Compiler {
             let ty = self.with_array(ty)?;
             loop {
                 let field = self.toks.expect_ident()?;
-                validate_user_ident(&field, self.version)?;
+                validate_user_ident(&field, self.version, self.ident_limit)?;
                 let ty = self.with_array(ty.clone())?;
                 fields.push(StructFieldInit {
                     name: field,
@@ -1605,16 +1606,30 @@ impl Compiler {
     }
 
     /// Declares the inline variables after an unqualified `struct { ... }` definition.
-    fn declare_struct_variables(&mut self, ty: &Ty, constant: bool) -> Result<(), String> {
+    fn declare_struct_variables(
+        &mut self,
+        ty: &Ty,
+        constant: bool,
+        global: bool,
+    ) -> Result<(), String> {
         loop {
             let var = self.toks.expect_ident()?;
-            validate_user_ident(&var, self.version)?;
+            validate_user_ident(&var, self.version, self.ident_limit)?;
             let suffix = self.array_suffix()?;
+            let saved_sequence = self.sequence_non_const;
+            self.sequence_non_const = false;
             let init = if self.toks.eat(&Tok::Eq) {
+                if global {
+                    self.validate_global_initializer()?;
+                }
                 Some(self.assign()?)
             } else {
                 None
             };
+            let saw_sequence = std::mem::replace(&mut self.sequence_non_const, saved_sequence);
+            if constant && self.version == Version::Essl300 && saw_sequence {
+                return Err(format!("const '{var}' needs a constant expression"));
+            }
             let (var_ty, _) = self.apply_array(ty, suffix, init.as_ref())?;
             self.check_lanes(&var_ty, || format!("'{var}'"))?;
             let val = match init {
@@ -1629,6 +1644,48 @@ impl Compiler {
                 return self.toks.expect(&Tok::Semi);
             }
         }
+    }
+
+    /// Rejects global initializers that perform calls, writes, or read non-constant inputs.
+    pub(super) fn validate_global_initializer(&self) -> Result<(), String> {
+        let start = self.toks.pos;
+        let mut depth = 0i32;
+        let mut end = start;
+        loop {
+            match self.toks.tok(end) {
+                Tok::Eof => break,
+                Tok::Semi | Tok::Comma if depth == 0 => break,
+                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                Tok::RParen | Tok::RBracket | Tok::RBrace => depth = (depth - 1).max(0),
+                _ => {}
+            }
+            end += 1;
+        }
+        let mut i = start;
+        while i < end {
+            if super::expr::is_assignment_op(self.toks.tok(i)) {
+                return Err("a global initializer cannot assign or mutate a value".into());
+            }
+            if let Tok::Ident(name) = self.toks.tok(i) {
+                let name = name.as_str();
+                if *self.toks.tok(i + 1) == Tok::LParen {
+                    if super::expr::is_texture_function(name)
+                        || self.function_overloads(name).is_some()
+                    {
+                        return Err(format!(
+                            "a call to '{name}' is not allowed in a global initializer"
+                        ));
+                    }
+                } else if is_non_const_builtin(name)
+                    || self.attribs.iter().any(|a| a.name == name)
+                    || self.varyings.iter().any(|v| v.name == name)
+                {
+                    return Err(format!("'{name}' is not allowed in a global initializer"));
+                }
+            }
+            i += 1;
+        }
+        Ok(())
     }
 
     /// Applies a separate `invariant name;` declaration to a varying or builtin output/input.
@@ -2068,6 +2125,24 @@ fn elem_of(ty: &Ty) -> &Ty {
         Ty::Array { elem, .. } => elem,
         _ => ty,
     }
+}
+
+/// Built-in stage variables whose values are not available to a global initializer.
+pub(super) fn is_non_const_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "gl_Position"
+            | "gl_PointSize"
+            | "gl_FragCoord"
+            | "gl_FrontFacing"
+            | "gl_PointCoord"
+            | "gl_FragDepth"
+            | "gl_FragDepthEXT"
+            | "gl_VertexID"
+            | "gl_InstanceID"
+            | "gl_FragColor"
+            | "gl_FragData"
+    )
 }
 
 /// A std140 base alignment and size, both in `f32` slots.

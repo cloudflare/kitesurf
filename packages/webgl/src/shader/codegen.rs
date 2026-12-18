@@ -41,7 +41,7 @@ pub enum Ty {
     /// A fixed-size array of `len` elements.
     Array { elem: Box<Ty>, len: u32 },
     /// A struct flattened into `lanes` scalar registers; `id` indexes the builder's table.
-    Struct { id: u16, lanes: u8 },
+    Struct { id: u16, lanes: u16 },
 }
 
 impl Ty {
@@ -778,8 +778,8 @@ impl Builder {
                 sampler: field.sampler,
             });
         }
-        let lanes = u8::try_from(offset)
-            .map_err(|_| format!("struct '{name}' needs {offset} scalars; the limit is 255"))?;
+        let lanes = u16::try_from(offset)
+            .map_err(|_| format!("struct '{name}' needs {offset} scalars; the limit is 65535"))?;
         let id = self.structs.len() as u16;
         self.structs.push(StructDef {
             name: name.to_string(),
@@ -805,7 +805,7 @@ impl Builder {
         let def = self.structs.get(id as usize)?;
         Some(Ty::Struct {
             id,
-            lanes: def.lanes as u8,
+            lanes: u16::try_from(def.lanes).unwrap_or(u16::MAX),
         })
     }
 

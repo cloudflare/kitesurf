@@ -974,13 +974,14 @@ pub(super) fn coalesce_copy_chains_refuses_live_sources_and_clobbered_destinatio
 #[test]
 pub(super) fn if_convert_fires_after_vectorization_on_compiled_glsl() {
     // A raymarch loop whose per-iteration `best` is loop-local, so exited lanes never read it.
-    let vs = "attribute vec2 a_pos; void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }";
-    let fs = r#"
+    let vs = "#version 300 es\nin vec2 a_pos; void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }";
+    let fs = r#"#version 300 es
             precision mediump float;
             uniform vec3 v0;
             uniform vec3 v1;
             uniform vec3 v2;
             uniform float u_n;
+            out vec4 fragColor;
             void main() {
                 vec3 p = vec3(gl_FragCoord.x * 0.1, gl_FragCoord.y * 0.1, 0.0);
                 for (float i = 0.0; i < u_n; i += 1.0) {
@@ -991,10 +992,10 @@ pub(super) fn if_convert_fires_after_vectorization_on_compiled_glsl() {
                     if (v2.x > s) { s = v2.x; best = v2; }
                     p = tmp - best;
                 }
-                gl_FragColor = vec4(p, 1.0);
+                fragColor = vec4(p, 1.0);
             }
         "#;
-    let program = crate::shader::compile_and_link(vs, fs, crate::shader::ir::GlApi::WebGl1, &[])
+    let program = crate::shader::compile_and_link(vs, fs, crate::shader::ir::GlApi::WebGl2, &[])
         .expect("compiles");
     assert!(
         !program
@@ -1721,10 +1722,11 @@ pub(super) fn packs_constant_select_arms_into_contiguous_tuples() {
 pub(super) fn packed_constant_select_arms_match_the_unoptimized_shader() {
     // `if (c) { p.x = 1.0; p.y = 2.0; p.z = 3.0; }` on a loop-local `vec3 p`. The three
     // constants are not consecutive registers, so the selects only coalesce after packing.
-    let vs = "attribute vec2 a_pos; void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }";
-    let fs = r#"
+    let vs = "#version 300 es\nin vec2 a_pos; void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }";
+    let fs = r#"#version 300 es
             precision mediump float;
             uniform float u_n;
+            out vec4 fragColor;
             void main() {
                 float a = 1.0;
                 float d = 0.5;
@@ -1738,19 +1740,19 @@ pub(super) fn packed_constant_select_arms_match_the_unoptimized_shader() {
                     if (s < 8.0) { p.x = a; p.y = b; p.z = c; }
                     v += p + vec3(s, 0.0, 0.0);
                 }
-                gl_FragColor = vec4(v.x, v.y, v.z, d + e);
+                fragColor = vec4(v.x, v.y, v.z, d + e);
             }
         "#;
     let vs_raw = crate::shader::glsl::compile_stage(
         vs,
         ShaderStage::Vertex,
-        crate::shader::ir::GlApi::WebGl1,
+        crate::shader::ir::GlApi::WebGl2,
     )
     .expect("vertex compiles");
     let fs_raw = crate::shader::glsl::compile_stage(
         fs,
         ShaderStage::Fragment,
-        crate::shader::ir::GlApi::WebGl1,
+        crate::shader::ir::GlApi::WebGl2,
     )
     .expect("fragment compiles");
     let linked = crate::shader::link::link_raw(vs_raw, fs_raw, &[]).expect("links");
@@ -1777,10 +1779,11 @@ pub(super) fn packed_constant_select_arms_match_the_unoptimized_shader() {
 pub(super) fn break_gate_loop_conversion_matches_the_unoptimized_shader() {
     // A `keep` flag guards the loop tail, so the tail sits under a nested mask level while the
     // loop-local if converts. Its depth-2 temporaries are only read in their own block.
-    let vs = "attribute vec2 a_pos; void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }";
-    let fs = r#"
+    let vs = "#version 300 es\nin vec2 a_pos; void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }";
+    let fs = r#"#version 300 es
             precision mediump float;
             uniform float u_n;
+            out vec4 fragColor;
             void main() {
                 float acc = 0.0;
                 for (float i = 0.0; i < u_n; i += 1.0) {
@@ -1793,19 +1796,19 @@ pub(super) fn break_gate_loop_conversion_matches_the_unoptimized_shader() {
                         acc += d;
                     }
                 }
-                gl_FragColor = vec4(acc, 0.0, 0.0, 1.0);
+                fragColor = vec4(acc, 0.0, 0.0, 1.0);
             }
         "#;
     let vs_raw = crate::shader::glsl::compile_stage(
         vs,
         ShaderStage::Vertex,
-        crate::shader::ir::GlApi::WebGl1,
+        crate::shader::ir::GlApi::WebGl2,
     )
     .expect("vertex compiles");
     let fs_raw = crate::shader::glsl::compile_stage(
         fs,
         ShaderStage::Fragment,
-        crate::shader::ir::GlApi::WebGl1,
+        crate::shader::ir::GlApi::WebGl2,
     )
     .expect("fragment compiles");
     let linked = crate::shader::link::link_raw(vs_raw, fs_raw, &[]).expect("links");

@@ -124,7 +124,7 @@ fn is_uint_builtin(name: &str) -> bool {
     )
 }
 
-fn is_texture_function(name: &str) -> bool {
+pub(super) fn is_texture_function(name: &str) -> bool {
     matches!(
         name,
         "texture"
@@ -188,9 +188,26 @@ impl Compiler {
     pub(crate) fn expr(&mut self) -> Result<Val, String> {
         let mut v = self.assign()?;
         while self.toks.eat(&Tok::Comma) {
+            self.reject_sequence_operand(&v)?;
             v = self.assign()?;
+            self.reject_sequence_operand(&v)?;
+            if self.version == Version::Essl300 {
+                self.sequence_non_const = true;
+                v = self.b.copy(&v);
+            }
         }
         Ok(v)
+    }
+
+    /// Rejects sequence operands WebGL disallows: void, arrays, and structs with arrays.
+    fn reject_sequence_operand(&self, v: &Val) -> Result<(), String> {
+        if self.is_void_value(v) {
+            return Err("',' cannot operate on void".into());
+        }
+        if self.type_contains_array(&v.ty) {
+            return Err(format!("',' cannot operate on {}", v.ty));
+        }
+        Ok(())
     }
 
     pub(crate) fn assign(&mut self) -> Result<Val, String> {
@@ -407,6 +424,9 @@ impl Compiler {
         if !self.toks.eat(&Tok::Question) {
             return Ok(cond);
         }
+        if self.is_void_value(&cond) {
+            return Err("'?:' cannot operate on void".into());
+        }
         if cond.ty.kind() != Kind::Bool || !cond.ty.is_scalar() {
             return Err(err_ternary_condition(&cond.ty));
         }
@@ -414,18 +434,21 @@ impl Compiler {
             return self.lazy_ternary(cond);
         }
         let t = self.expr()?;
-        self.reject_ternary_aggregate(&t.ty)?;
+        self.reject_ternary_operand(&t)?;
         self.toks.expect(&Tok::Colon)?;
         let f = self.assign()?;
-        self.reject_ternary_aggregate(&f.ty)?;
+        self.reject_ternary_operand(&f)?;
         let v = self.b.select(&cond, &t, &f)?;
         Ok(self.keep_unsigned(v, &[&t, &f]))
     }
 
-    /// Rejects arrays and structs containing arrays as ternary operands.
-    fn reject_ternary_aggregate(&self, ty: &Ty) -> Result<(), String> {
-        if self.type_contains_array(ty) {
-            return Err(format!("'?:' cannot operate on {ty}"));
+    /// Rejects void, arrays, and structs containing arrays as ternary operands.
+    fn reject_ternary_operand(&self, v: &Val) -> Result<(), String> {
+        if self.is_void_value(v) {
+            return Err("'?:' cannot operate on void".into());
+        }
+        if self.type_contains_array(&v.ty) {
+            return Err(format!("'?:' cannot operate on {}", v.ty));
         }
         Ok(())
     }
@@ -517,14 +540,14 @@ impl Compiler {
     fn lazy_ternary(&mut self, cond: Val) -> Result<Val, String> {
         let mut branch = self.b.begin_if(cond.lane(0));
         let t = self.expr()?;
-        self.reject_ternary_aggregate(&t.ty)?;
+        self.reject_ternary_operand(&t)?;
         let dst = self.b.alloc(&t.ty);
         let then_place = self.b.place_of(&dst);
         self.b.store(&then_place, &t)?;
         self.toks.expect(&Tok::Colon)?;
         self.b.begin_else(&mut branch);
         let f = self.assign()?;
-        self.reject_ternary_aggregate(&f.ty)?;
+        self.reject_ternary_operand(&f)?;
         let same_type = f.ty == dst.ty;
         let else_val = if same_type {
             let else_place = self.b.place_of(&dst);
@@ -700,11 +723,74 @@ impl Compiler {
                     lhs.ty
                 ));
             }
-            if self.type_contains_array(&lhs.ty) {
+            if self.version != Version::Essl300 && self.type_contains_array(&lhs.ty) {
                 return Err(format!("'==' and '!=' cannot compare {}", lhs.ty));
             }
-            let lanes = self.b.compare(cmp, &lhs, &rhs)?;
-            lhs = self.reduce(&lanes, cmp == Cmp::Eq)?;
+            lhs = self.compare_values(cmp, &lhs, &rhs)?;
+        }
+    }
+
+    /// Compares two values recursively so boolean fields compare as masks.
+    fn compare_values(&mut self, cmp: Cmp, a: &Val, b: &Val) -> Result<Val, String> {
+        let ty = a.ty.clone();
+        self.compare_typed(cmp, a, b, &ty)
+    }
+
+    fn compare_typed(&mut self, cmp: Cmp, a: &Val, b: &Val, ty: &Ty) -> Result<Val, String> {
+        match ty {
+            Ty::Array { elem, len } => {
+                let elem_ty = elem.as_ref();
+                let mut acc: Option<Val> = None;
+                for i in 0..*len {
+                    let offset = i as usize * elem_ty.lanes();
+                    let ae = a
+                        .try_part(elem_ty.clone(), offset)
+                        .ok_or_else(|| "comparison operand is too small".to_string())?;
+                    let be = b
+                        .try_part(elem_ty.clone(), offset)
+                        .ok_or_else(|| "comparison operand is too small".to_string())?;
+                    let r = self.compare_typed(cmp, &ae, &be, elem_ty)?;
+                    acc = Some(match acc {
+                        Some(prev) => self.combine_equality(prev, r, cmp == Cmp::Eq)?,
+                        None => r,
+                    });
+                }
+                Ok(acc.unwrap_or_else(|| self.b.const_bool(cmp == Cmp::Eq)))
+            }
+            Ty::Struct { .. } => {
+                let fields = self
+                    .b
+                    .struct_def(ty)
+                    .map(|def| def.fields.clone())
+                    .unwrap_or_default();
+                let mut acc: Option<Val> = None;
+                for field in fields {
+                    let ae = a
+                        .try_part(field.ty.clone(), field.offset)
+                        .ok_or_else(|| "comparison operand is too small".to_string())?;
+                    let be = b
+                        .try_part(field.ty.clone(), field.offset)
+                        .ok_or_else(|| "comparison operand is too small".to_string())?;
+                    let r = self.compare_typed(cmp, &ae, &be, &field.ty)?;
+                    acc = Some(match acc {
+                        Some(prev) => self.combine_equality(prev, r, cmp == Cmp::Eq)?,
+                        None => r,
+                    });
+                }
+                Ok(acc.unwrap_or_else(|| self.b.const_bool(cmp == Cmp::Eq)))
+            }
+            _ => {
+                let lanes = self.b.compare(cmp, a, b)?;
+                self.reduce(&lanes, cmp == Cmp::Eq)
+            }
+        }
+    }
+
+    fn combine_equality(&mut self, a: Val, b: Val, all: bool) -> Result<Val, String> {
+        if all {
+            self.b.and(&a, &b)
+        } else {
+            self.b.or(&a, &b)
         }
     }
 

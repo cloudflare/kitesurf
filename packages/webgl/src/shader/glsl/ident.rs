@@ -6,18 +6,17 @@
 
 use super::Version;
 
-/// WebGL 1 caps GLSL ES 1.00 identifiers at 256 characters.
-const MAX_IDENT_LEN_ES1: usize = 256;
-/// GLSL ES 3.00 raises the identifier limit to 1024 characters.
-const MAX_IDENT_LEN_ES3: usize = 1024;
+/// Standard preprocessor macros that keep their leading double underscore.
+pub(super) fn is_builtin_macro(name: &str) -> bool {
+    matches!(name, "__LINE__" | "__FILE__" | "__VERSION__")
+}
 
 /// Rejects a user declaration name that GLSL ES or WebGL reserves.
-pub(super) fn validate_user_ident(name: &str, version: Version) -> Result<(), String> {
-    let limit = if version == Version::Essl300 {
-        MAX_IDENT_LEN_ES3
-    } else {
-        MAX_IDENT_LEN_ES1
-    };
+pub(super) fn validate_user_ident(
+    name: &str,
+    version: Version,
+    limit: usize,
+) -> Result<(), String> {
     if name.len() > limit {
         return Err(format!(
             "identifier '{name}' is longer than {limit} characters"
@@ -26,6 +25,11 @@ pub(super) fn validate_user_ident(name: &str, version: Version) -> Result<(), St
     if name.starts_with("gl_") || name.starts_with("webgl_") || name.starts_with("_webgl") {
         return Err(format!(
             "identifier '{name}' uses a prefix reserved by GLSL or WebGL"
+        ));
+    }
+    if name.starts_with("__") && !is_builtin_macro(name) {
+        return Err(format!(
+            "identifier '{name}' uses a prefix reserved by GLSL"
         ));
     }
     if is_es1_keyword(name)

@@ -81,7 +81,18 @@ pub fn preprocess_with_extensions(
     version: u32,
     supported: ShaderExtensions,
 ) -> Result<(String, ExtensionTimeline, bool), String> {
-    let text = strip_comments(src);
+    let token_limit = if version >= 300 { 1024 } else { 256 };
+    preprocess_with_token_limit(src, version, supported, token_limit)
+}
+
+/// Preprocessing entry point with the WebGL API's maximum GLSL token length.
+pub(crate) fn preprocess_with_token_limit(
+    src: &str,
+    version: u32,
+    supported: ShaderExtensions,
+    token_limit: usize,
+) -> Result<(String, ExtensionTimeline, bool), String> {
+    let text = strip_comments(src)?;
     let mut pp = Preprocessor {
         macros: HashMap::new(),
         out: String::with_capacity(text.len()),
@@ -89,6 +100,7 @@ pub fn preprocess_with_extensions(
         emitted_bytes: 0,
         spent_expansions: 0,
         version,
+        token_limit,
         supported,
         active: ShaderExtensions::default(),
         timeline: ExtensionTimeline::default(),
@@ -161,6 +173,8 @@ struct Preprocessor {
     spent_expansions: usize,
     /// `100` or `300`: `##` pasting is rejected in ES 3.00.
     version: u32,
+    /// WebGL API maximum GLSL token length: 256 in WebGL 1, 1024 in WebGL 2.
+    token_limit: usize,
     /// Extensions the context supports for this compile.
     supported: ShaderExtensions,
     /// Extensions active from the `#extension` directives seen so far.
@@ -216,6 +230,9 @@ impl Preprocessor {
                 }
                 continue;
             };
+            if active {
+                validate_charset(&line).map_err(at)?;
+            }
             let directive = directive.trim_start();
             let name_len = directive
                 .bytes()
@@ -278,7 +295,10 @@ impl Preprocessor {
                     conds.pop().ok_or_else(|| at("#endif without #if".into()))?;
                 }
                 _ if !active => {}
-                "" => {}
+                "" if rest.trim().is_empty() => {}
+                "" => {
+                    return Err(at(format!("invalid preprocessor directive #{directive}")));
+                }
                 "version" => {
                     if seen_code {
                         return Err(at("#version must be the first line".into()));
@@ -370,7 +390,13 @@ impl Preprocessor {
         // Join under the remaining byte budget so one line cannot allocate past the cap.
         let mut text = String::new();
         let mut tokens = 0usize;
+        let limit = self.ident_limit();
         for tok in &out {
+            if is_ident(tok) && tok.len() > limit {
+                return Err(format!(
+                    "identifier '{tok}' is longer than {limit} characters"
+                ));
+            }
             match self.unsigned_literal(tok) {
                 Some(digits) => {
                     for piece in ["uint", "(", digits, ")"] {
@@ -415,6 +441,10 @@ impl Preprocessor {
         (valid && !digits.is_empty()).then_some(body)
     }
 
+    fn ident_limit(&self) -> usize {
+        self.token_limit
+    }
+
     fn define(&mut self, rest: &str) -> Result<(), String> {
         let rest = rest.trim_start();
         let name_len = rest
@@ -424,25 +454,47 @@ impl Preprocessor {
         if name_len == 0 {
             return Err("#define needs a name".into());
         }
-        let name_limit = if self.version >= 300 { 1024 } else { 256 };
+        let name_limit = self.ident_limit();
         if name_len > name_limit {
             return Err(format!("macro name is longer than {name_limit} characters"));
         }
         let (name, after) = rest.split_at(name_len);
+        if name.starts_with("__") && !matches!(name, "__LINE__" | "__FILE__" | "__VERSION__") {
+            return Err(format!("macro name '{name}' is reserved"));
+        }
         // A '(' right after the name (no space) starts a parameter list.
         let (params, body) = match after.strip_prefix('(') {
             Some(list) => {
                 let close = list.find(')').ok_or("unclosed macro parameter list")?;
-                let params = list[..close]
+                let params: Vec<String> = list[..close]
                     .split(',')
                     .map(|p| p.trim().to_string())
                     .filter(|p| !p.is_empty())
                     .collect();
+                for param in &params {
+                    if param.len() > name_limit {
+                        return Err(format!(
+                            "macro parameter name is longer than {name_limit} characters"
+                        ));
+                    }
+                    if param.starts_with("__")
+                        && !matches!(param.as_str(), "__LINE__" | "__FILE__" | "__VERSION__")
+                    {
+                        return Err(format!("macro parameter '{param}' is reserved"));
+                    }
+                }
                 (Some(params), &list[close + 1..])
             }
             None => (None, after),
         };
         let body = pp_tokens(body)?;
+        for tok in &body {
+            if is_ident(tok) && tok.len() > name_limit {
+                return Err(format!(
+                    "identifier '{tok}' is longer than {name_limit} characters"
+                ));
+            }
+        }
         if self.version >= 300 && body.iter().any(|t| t == "##") {
             return Err("token pasting (##) is not available in GLSL ES 3.00".into());
         }
@@ -691,8 +743,53 @@ fn is_ident(s: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Rejects characters outside the GLSL source character set.
+pub(crate) fn validate_charset(text: &str) -> Result<(), String> {
+    for b in text.bytes() {
+        let ok = b.is_ascii_alphanumeric()
+            || b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b'_' | b'.'
+                    | b'+'
+                    | b'-'
+                    | b'/'
+                    | b'*'
+                    | b'%'
+                    | b'<'
+                    | b'>'
+                    | b'['
+                    | b']'
+                    | b'('
+                    | b')'
+                    | b'{'
+                    | b'}'
+                    | b'^'
+                    | b'|'
+                    | b'&'
+                    | b'~'
+                    | b'='
+                    | b'!'
+                    | b':'
+                    | b';'
+                    | b','
+                    | b'?'
+                    | b'#'
+                    | b'\\'
+            );
+        if !ok {
+            return Err(format!(
+                "invalid character '{}' in shader source",
+                char::from(b)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Splits a line into preprocessor tokens; whitespace is dropped and re-inserted on output.
 fn pp_tokens(text: &str) -> Result<Vec<String>, String> {
+    validate_charset(text)?;
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -799,10 +896,11 @@ fn first_code_line(src: &str) -> Option<String> {
 }
 
 /// Replaces comments with spaces, keeping newlines so line numbers stay put.
-fn strip_comments(src: &str) -> String {
+fn strip_comments(src: &str) -> Result<String, String> {
     let b = src.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
+    let mut line = 1u32;
     while i < b.len() {
         if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
             i += 2;
@@ -815,11 +913,13 @@ fn strip_comments(src: &str) -> String {
                 if b[i] == b'\\' {
                     if b.get(i + 1) == Some(&b'\n') {
                         out.push(b'\n');
+                        line += 1;
                         i += 2;
                         continue;
                     }
                     if b.get(i + 1) == Some(&b'\r') && b.get(i + 2) == Some(&b'\n') {
                         out.push(b'\n');
+                        line += 1;
                         i += 3;
                         continue;
                     }
@@ -827,19 +927,36 @@ fn strip_comments(src: &str) -> String {
                 i += 1;
             }
         } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            let start_line = line;
             i += 2;
-            while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+            let mut closed = false;
+            while i < b.len() {
+                if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    closed = true;
+                    i += 2;
+                    break;
+                }
+                if b[i] == b'\n' {
+                    line += 1;
+                }
                 out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
                 i += 1;
             }
-            i = (i + 2).min(b.len());
+            if !closed {
+                return Err(format!("line {start_line}: unterminated block comment"));
+            }
             out.push(b' ');
+            // A comment separates adjacent tokens.
+            continue;
         } else {
+            if b[i] == b'\n' {
+                line += 1;
+            }
             out.push(b[i]);
             i += 1;
         }
     }
-    String::from_utf8(out).unwrap_or_default()
+    Ok(String::from_utf8(out).unwrap_or_default())
 }
 
 /// Precedence climbing over `#if` integer expressions.
@@ -912,7 +1029,7 @@ impl IfExpr<'_> {
         match tok {
             Tok::Int(v) => Ok(v),
             Tok::Float(v) => Ok(v as i64),
-            Tok::Ident(_) => Ok(0),
+            Tok::Ident(name) => Err(format!("undefined identifier '{name}' in #if")),
             Tok::Bang => Ok(i64::from(self.unary()? == 0)),
             Tok::Minus => Ok(self.unary()?.wrapping_neg()),
             Tok::Plus => self.unary(),
@@ -1088,8 +1205,8 @@ mod tests {
         }
         src.push_str(";\n");
         let started = std::time::Instant::now();
-        let e = preprocess(&src, 100).expect_err("the per-token byte cap must bound the Vec");
-        assert!(e.contains("bytes"), "{e}");
+        let e = preprocess(&src, 100).expect_err("the per-token cap must bound the Vec");
+        assert!(e.contains("bytes") || e.contains("longer than"), "{e}");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "must fail fast"
@@ -1106,7 +1223,7 @@ mod tests {
         }
         src.push_str("\n#endif\n");
         let e = preprocess(&src, 100).expect_err("the #if expansion is byte bounded");
-        assert!(e.contains("bytes"), "{e}");
+        assert!(e.contains("bytes") || e.contains("longer than"), "{e}");
     }
 
     #[test]

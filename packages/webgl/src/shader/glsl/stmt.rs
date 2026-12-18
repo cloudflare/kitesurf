@@ -147,8 +147,8 @@ impl Compiler {
                 self.advance();
                 self.precision_declaration()
             }
-            13 => self.struct_declaration(),
-            _ if self.is_declaration_start()? => self.declaration(),
+            13 => self.struct_declaration(false),
+            _ if self.is_declaration_start()? => self.declaration(false),
             _ => self.expr_stmt(),
         }
     }
@@ -187,7 +187,7 @@ impl Compiler {
     }
 
     /// `[const] type name [= init] {, name [= init]};`
-    pub(crate) fn declaration(&mut self) -> Result<(), String> {
+    pub(crate) fn declaration(&mut self, global: bool) -> Result<(), String> {
         let quals = self.qualifiers()?;
         if quals.uniform || quals.input || quals.output || quals.attribute || quals.varying {
             return Err("storage qualifiers are only allowed at global scope".into());
@@ -215,14 +215,23 @@ impl Compiler {
         }
         loop {
             let name = self.toks.expect_ident()?;
-            validate_user_ident(&name, self.version)?;
+            validate_user_ident(&name, self.version, self.ident_limit)?;
             let suffix = self.array_suffix()?;
             let needs_len = matches!(suffix, ArraySuffix::Unsized);
+            let saved_sequence = self.sequence_non_const;
+            self.sequence_non_const = false;
             let init = if self.toks.eat(&Tok::Eq) {
+                if global {
+                    self.validate_global_initializer()?;
+                }
                 Some(self.assign()?)
             } else {
                 None
             };
+            let saw_sequence = std::mem::replace(&mut self.sequence_non_const, saved_sequence);
+            if quals.constant && self.version == Version::Essl300 && saw_sequence {
+                return Err(format!("const '{name}' needs a constant expression"));
+            }
             let (ty, _) = self.apply_array(&base, suffix, init.as_ref())?;
             self.check_lanes(&ty, || format!("'{name}'"))?;
             let val = match init {
@@ -289,13 +298,15 @@ impl Compiler {
         self.advance();
         self.toks.expect(&Tok::LParen)?;
         if let Some(unroll) = self.unroll_plan() {
-            validate_user_ident(&unroll.name, self.version)?;
+            validate_user_ident(&unroll.name, self.version, self.ident_limit)?;
             return self.unrolled(unroll);
         }
         self.b.push_scope();
-        if !self.toks.eat(&Tok::Semi) {
+        let init_start = self.toks.pos;
+        let has_init = !self.toks.eat(&Tok::Semi);
+        if has_init {
             if self.is_declaration_start()? {
-                self.declaration()?;
+                self.declaration(false)?;
             } else {
                 self.expr_stmt()?;
             }
@@ -306,6 +317,17 @@ impl Compiler {
         let close = self.closing_paren(step_at)?;
         let body_at = close + 1;
         let (looping, continues) = self.loop_flags(body_at)?;
+
+        if self.version == Version::Essl100 {
+            let loop_var = has_init
+                .then(|| self.loop_index_name(init_start, cond_at.saturating_sub(1)))
+                .flatten();
+            self.validate_es1_loop_condition(
+                cond_at,
+                step_at.saturating_sub(1),
+                loop_var.as_deref(),
+            )?;
+        }
 
         let top = self.b.loop_top();
         self.toks.pos = cond_at;
@@ -343,6 +365,200 @@ impl Compiler {
         self.b.end_loop(l);
         self.b.pop_scope();
         Ok(())
+    }
+
+    /// Name of the variable a `for` header initializes, for ESSL 1.00 loop checks.
+    fn loop_index_name(&self, from: usize, to: usize) -> Option<String> {
+        let mut i = from;
+        while i < to {
+            if let Tok::Ident(word) = self.toks.tok(i) {
+                if matches!(
+                    word.as_str(),
+                    "const" | "highp" | "mediump" | "lowp" | "in" | "out" | "inout"
+                ) {
+                    i += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if i >= to {
+            return None;
+        }
+        let Tok::Ident(word) = self.toks.tok(i) else {
+            return None;
+        };
+        if i + 1 < to {
+            match self.toks.tok(i + 1) {
+                Tok::Ident(name) => return Some(name.as_str().to_string()),
+                Tok::Eq | Tok::PlusEq | Tok::MinusEq | Tok::StarEq | Tok::SlashEq => {
+                    return Some(word.as_str().to_string());
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Strips parentheses that enclose the whole token range.
+    fn strip_outer_parens(&self, mut start: usize, mut end: usize) -> (usize, usize) {
+        while end > start + 1
+            && matches!(self.toks.tok(start), Tok::LParen)
+            && matches!(self.toks.tok(end - 1), Tok::RParen)
+        {
+            let mut depth = 0i32;
+            let mut closes_at_end = false;
+            for i in start..end {
+                match self.toks.tok(i) {
+                    Tok::LParen => depth += 1,
+                    Tok::RParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            closes_at_end = i == end - 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !closes_at_end {
+                break;
+            }
+            start += 1;
+            end -= 1;
+        }
+        (start, end)
+    }
+
+    /// ESSL 1.00 loop conditions compare the loop index against a constant expression.
+    fn validate_es1_loop_condition(
+        &self,
+        start: usize,
+        end: usize,
+        loop_var: Option<&str>,
+    ) -> Result<(), String> {
+        let (start, end) = self.strip_outer_parens(start, end);
+        if start >= end {
+            return Err(err_loop_condition_constant());
+        }
+        for i in start..end {
+            if super::expr::is_assignment_op(self.toks.tok(i)) {
+                return Err(err_loop_condition_constant());
+            }
+        }
+        let mut depth = 0i32;
+        let mut op = None;
+        for i in start..end {
+            match self.toks.tok(i) {
+                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                Tok::RParen | Tok::RBracket | Tok::RBrace => depth = (depth - 1).max(0),
+                Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge | Tok::EqEq | Tok::NotEq if depth == 0 => {
+                    if op.is_some() {
+                        return Err(err_loop_condition_constant());
+                    }
+                    op = Some(i);
+                }
+                Tok::AndAnd | Tok::OrOr | Tok::XorXor | Tok::Question | Tok::Comma
+                    if depth == 0 =>
+                {
+                    return Err(err_loop_condition_constant());
+                }
+                _ => {}
+            }
+        }
+        let Some(op) = op else {
+            return Err(err_loop_condition_constant());
+        };
+        if op == start || op + 1 >= end {
+            return Err(err_loop_condition_constant());
+        }
+        let lhs = (start, op);
+        let rhs = (op + 1, end);
+        if (self.is_loop_index_side(lhs.0, lhs.1, loop_var) && self.is_const_expr(rhs.0, rhs.1))
+            || (self.is_loop_index_side(rhs.0, rhs.1, loop_var) && self.is_const_expr(lhs.0, lhs.1))
+        {
+            return Ok(());
+        }
+        Err(err_loop_condition_constant())
+    }
+
+    fn is_loop_index_side(&self, start: usize, end: usize, loop_var: Option<&str>) -> bool {
+        let (start, end) = self.strip_outer_parens(start, end);
+        if end != start + 1 {
+            return false;
+        }
+        let Tok::Ident(name) = self.toks.tok(start) else {
+            return false;
+        };
+        match loop_var {
+            Some(want) => name.as_str() == want,
+            None => self.b.lookup_ref(name.as_str()).is_some_and(|b| b.mutable),
+        }
+    }
+
+    fn is_loop_const_ident(&self, name: &str) -> bool {
+        if matches!(name, "true" | "false") {
+            return true;
+        }
+        if super::decl::is_non_const_builtin(name) {
+            return false;
+        }
+        let Some(binding) = self.b.lookup_ref(name) else {
+            return false;
+        };
+        !binding.mutable && self.b.const_value(&binding.val).is_some()
+    }
+
+    fn is_const_expr(&self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        let mut prev_dot = false;
+        for i in start..end {
+            match self.toks.tok(i) {
+                Tok::Ident(name) => {
+                    if *self.toks.tok(i + 1) == Tok::LParen {
+                        return false;
+                    }
+                    if !prev_dot && !self.is_loop_const_ident(name.as_str()) {
+                        return false;
+                    }
+                }
+                Tok::Dot => {}
+                Tok::LParen
+                | Tok::RParen
+                | Tok::LBracket
+                | Tok::RBracket
+                | Tok::Plus
+                | Tok::Minus
+                | Tok::Star
+                | Tok::Slash
+                | Tok::Percent
+                | Tok::Tilde
+                | Tok::Amp
+                | Tok::Pipe
+                | Tok::Caret
+                | Tok::Shl
+                | Tok::Shr
+                | Tok::Bang
+                | Tok::Lt
+                | Tok::Le
+                | Tok::Gt
+                | Tok::Ge
+                | Tok::EqEq
+                | Tok::NotEq
+                | Tok::AndAnd
+                | Tok::OrOr
+                | Tok::XorXor
+                | Tok::Question
+                | Tok::Colon
+                | Tok::Int(_)
+                | Tok::Float(_) => {}
+                _ => return false,
+            }
+            prev_dot = matches!(self.toks.tok(i), Tok::Dot);
+        }
+        true
     }
 
     /// Recognizes `for (T i = A; i <op> B; step)` with literal bounds and a literal step.

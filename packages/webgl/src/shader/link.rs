@@ -11,13 +11,146 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::shader::ir::{
-    invariant_builtin, vert_out, AttribDesc, GlType, Op, Precision, RawShader, ShaderReflection,
-    ShaderStage, VaryingDesc, MAX_VARYING_SLOTS,
+    builtin_id, invariant_builtin, vert_out, AttribDesc, GlType, Op, Precision, RawShader,
+    ShaderReflection, ShaderStage, UniformDesc, VaryingDesc, MAX_VARYING_SLOTS,
 };
 use crate::shader::opt;
 
 /// Maximum vertex attribute locations WebGL guarantees.
 const MAX_ATTRIB_LOCATIONS: u32 = 16;
+
+/// Default-block uniform limits reported by `gl.getParameter`.
+const MAX_VERTEX_UNIFORM_VECTORS: u32 = 256;
+const MAX_FRAGMENT_UNIFORM_VECTORS: u32 = 224;
+const MAX_VARYING_VECTORS: u32 = (MAX_VARYING_SLOTS / 4) as u32;
+
+/// One variable's grid footprint: rows tall and columns wide in the 4-column pack.
+#[derive(Clone, Copy)]
+struct PackVar {
+    rows: u32,
+    cols: u32,
+}
+
+/// GLES Appendix A.7 packing shape: rows tall and columns wide per element.
+fn packing_shape(ty: GlType) -> (u32, u32) {
+    match ty {
+        GlType::Vec2 | GlType::IVec2 | GlType::UVec2 | GlType::BVec2 => (1, 2),
+        GlType::Vec3 | GlType::IVec3 | GlType::UVec3 | GlType::BVec3 => (1, 3),
+        GlType::Vec4 | GlType::IVec4 | GlType::UVec4 | GlType::BVec4 => (1, 4),
+        GlType::Mat2 => (2, 4),
+        GlType::Mat3 | GlType::Mat2x3 | GlType::Mat3x2 => (3, 3),
+        GlType::Mat4 | GlType::Mat2x4 | GlType::Mat3x4 | GlType::Mat4x2 | GlType::Mat4x3 => (4, 4),
+        _ => (1, 1),
+    }
+}
+
+fn uniform_pack_vars(uniforms: &[UniformDesc]) -> Vec<PackVar> {
+    uniforms
+        .iter()
+        .filter(|u| u.block_name.is_none() && !u.is_std140)
+        .map(|u| {
+            let (rows, cols) = packing_shape(u.ty);
+            PackVar {
+                rows: rows.saturating_mul(u.array_len.max(1)),
+                cols,
+            }
+        })
+        .collect()
+}
+
+fn varying_pack_vars(varyings: &[VaryingDesc]) -> Vec<PackVar> {
+    varyings
+        .iter()
+        .map(|v| {
+            let (rows, cols) = packing_shape(v.ty);
+            PackVar {
+                rows: rows.saturating_mul(v.array_len.max(1)),
+                cols,
+            }
+        })
+        .collect()
+}
+
+/// Fits variables into a `max_rows` by 4 grid using the Appendix A.7 packing order.
+fn pack_rows(vars: impl IntoIterator<Item = PackVar>, max_rows: u32) -> bool {
+    let mut vars: Vec<PackVar> = vars.into_iter().collect();
+    vars.sort_unstable_by(|a, b| b.cols.cmp(&a.cols).then(b.rows.cmp(&a.rows)));
+    let max_rows = max_rows as usize;
+    let mut grid = vec![0u8; max_rows];
+    for var in vars {
+        let height = var.rows as usize;
+        let cols = var.cols as usize;
+        if height == 0 {
+            continue;
+        }
+        if height > max_rows || cols == 0 || cols > 4 {
+            return false;
+        }
+        let mut best: Option<(usize, usize, usize)> = None;
+        for start_col in 0..=(4 - cols) {
+            let mask = (((1u16 << cols) - 1) << start_col) as u8;
+            let mut run_start = 0usize;
+            let mut row = 0usize;
+            while row <= max_rows {
+                let free = row < max_rows && (grid[row] & mask) == 0;
+                if free {
+                    row += 1;
+                    continue;
+                }
+                let run = row - run_start;
+                if run >= height && best.is_none_or(|(best_len, ..)| run < best_len) {
+                    best = Some((run, run_start, start_col));
+                }
+                run_start = row + 1;
+                row += 1;
+            }
+        }
+        let Some((_, start_row, start_col)) = best else {
+            return false;
+        };
+        let mask = (((1u16 << cols) - 1) << start_col) as u8;
+        for slot in grid.iter_mut().skip(start_row).take(height) {
+            *slot |= mask;
+        }
+    }
+    true
+}
+
+fn check_packing(vs: &RawShader, fs: &RawShader, err: &mut String) -> bool {
+    if !pack_rows(
+        uniform_pack_vars(&vs.reflection.uniforms),
+        MAX_VERTEX_UNIFORM_VECTORS,
+    ) {
+        err.clear();
+        err.push_str("vertex shader uses too many uniform vectors");
+        return false;
+    }
+    if !pack_rows(
+        uniform_pack_vars(&fs.reflection.uniforms),
+        MAX_FRAGMENT_UNIFORM_VECTORS,
+    ) {
+        err.clear();
+        err.push_str("fragment shader uses too many uniform vectors");
+        return false;
+    }
+    if !pack_rows(
+        varying_pack_vars(&vs.reflection.varyings),
+        MAX_VARYING_VECTORS,
+    ) {
+        err.clear();
+        err.push_str("vertex shader uses too many varying vectors");
+        return false;
+    }
+    if !pack_rows(
+        varying_pack_vars(&fs.reflection.varyings),
+        MAX_VARYING_VECTORS,
+    ) {
+        err.clear();
+        err.push_str("fragment shader uses too many varying vectors");
+        return false;
+    }
+    true
+}
 
 /// Writes `prefix + name + suffix` to `err` and returns `false` for a failed link step.
 #[inline(never)]
@@ -191,6 +324,9 @@ pub struct LinkedAttrib {
     pub ty: GlType,
     pub location: u32,
     pub vs_slot: u16,
+    /// Built-in inputs (`gl_VertexID`, `gl_InstanceID`) count as active attributes but have no
+    /// bindable location and no vertex attribute slot.
+    pub builtin: bool,
 }
 
 /// A linked program: both stages with rewritten slot indices plus merged reflection.
@@ -298,6 +434,9 @@ pub fn link_raw_capturing(
             &mut program.attributes,
             &mut error,
         );
+    }
+    if ok {
+        ok = check_packing(&program.vs, &program.fs, &mut error);
     }
     if ok {
         ok = link_varyings(
@@ -423,7 +562,30 @@ fn link_attributes(
             ty: a.ty,
             location,
             vs_slot: slot,
+            builtin: false,
         });
+    }
+    // Built-in vertex inputs are active attributes without user-visible locations. The
+    // reflection mask is only filled during optimization, so scan the raw stage loads here.
+    let mut builtin_mask = vs.reflection.builtin_mask;
+    for op in &vs.ops {
+        if let Op::LoadBuiltin { id, .. } = *op {
+            builtin_mask |= 1 << id;
+        }
+    }
+    for (name, id) in [
+        ("gl_VertexID", builtin_id::VERTEX_ID),
+        ("gl_InstanceID", builtin_id::INSTANCE_ID),
+    ] {
+        if builtin_mask & (1 << id) != 0 {
+            out.push(LinkedAttrib {
+                name: name.to_string(),
+                ty: GlType::Int,
+                location: 0,
+                vs_slot: 0,
+                builtin: true,
+            });
+        }
     }
     // One pass over a slot map: per-attribute rewrites could alias a later attribute's range.
     for op in &mut vs.ops {
@@ -889,7 +1051,7 @@ fn uniform_key(name: &str) -> &str {
 /// Updates an `AttribDesc` list in place after linking (used by callers that keep reflection).
 pub fn refresh_attrib_locations(attribs: &mut [AttribDesc], linked: &[LinkedAttrib]) {
     for desc in attribs.iter_mut() {
-        if let Some(a) = linked.iter().find(|a| a.name == desc.name) {
+        if let Some(a) = linked.iter().find(|a| !a.builtin && a.name == desc.name) {
             desc.slot_start = a.vs_slot;
             desc.location = Some(a.location);
         }
@@ -934,13 +1096,15 @@ void main(){fragColor=vec4(v_nrm*float(v_id),1.0);}
     fn links_attributes_varyings_and_uniforms() {
         let program = link(VS, FS, &[("a_normal".to_string(), 3)]);
 
-        assert_eq!(program.attributes.len(), 2);
+        assert_eq!(program.attributes.len(), 3);
         assert_eq!(program.attributes[0].name, "a_pos");
         assert_eq!(program.attributes[0].location, 0);
         assert_eq!(program.attributes[0].vs_slot, 0);
         assert_eq!(program.attributes[1].name, "a_normal");
         assert_eq!(program.attributes[1].location, 3);
         assert_eq!(program.attributes[1].vs_slot, 12);
+        assert_eq!(program.attributes[2].name, "gl_VertexID");
+        assert!(program.attributes[2].builtin);
 
         let loads: Vec<u16> = program
             .vs
