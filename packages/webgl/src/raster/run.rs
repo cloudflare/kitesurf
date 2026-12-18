@@ -343,30 +343,29 @@ impl<'a> Raster<'a> {
         let quad_skip_weights = !needs_z && (quad_path_a || quad_trivial);
         // 2x2 VRS covers the opaque, untested-opaque, and fast-blend tile paths whose flush
         // writes packed bytes. A quad-centre sample cannot reproduce discard, `gl_FragCoord`,
-        // or `gl_FragDepth`; explicit screen-space derivatives are corrected by the coarse
-        // packing's half derivative scale instead of disabling the rate reduction.
+        // `gl_FragDepth`, explicit derivatives, or samplers needing exact texels or compare.
         let vrs = ctx.vrs_2x2
             && ctx.color_outputs <= 1
             && ctx.writes_color
             && ctx.fast_color.is_none()
             && ctx.builtin_mask & FRAG_COORD_MASK == 0
+            && !ctx.program.fs.uses_explicit_derivatives()
+            && !ctx.samplers.has_vrs_incompatible_sampler()
             && ((cache.is_some()
                 && !ctx.uses_discard
                 && !ctx.frag_depth
                 && (fast_opaque || opaque_untested || blend_fast != BlendFastKind::None))
                 || (f32_single && (f32_opaque || f32_additive)));
-        // A mipmapped or dual-filter sampler derives its LOD from lane spacing, and an
-        // explicit `dFdx`/`dFdy`/`fwidth` reads it directly, so both pack as 4x4 super-quads
-        // of 2-pixel-spaced centres; every other draw keeps the tight 16-independent-quad
-        // packing with no helper lanes.
+        // A mipmapped or dual-filter sampler derives its LOD from lane spacing, so those draws
+        // pack as 4x4 super-quads of 2-pixel-spaced centres; every other draw keeps the tight
+        // 16-independent-quad packing with no helper lanes.
         let vrs_coarse = vrs
             && cache.is_some()
             && !matches!(
                 ctx.state.depth.func,
                 CompareFunc::Equal | CompareFunc::Greater | CompareFunc::Gequal
             )
-            && (ctx.samplers.any_mip_or_dual_filter()
-                || ctx.program.fs.uses_explicit_derivatives());
+            && ctx.samplers.any_mip_or_dual_filter();
         // Without a depth test no depth write can happen, so the tile cache must not
         // load or store the depth plane for the untested opaque or blend paths.
         if ctx.fast_opaque_untested()

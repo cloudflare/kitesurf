@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use super::builtins::SamplerKind;
 use super::ir::{Op, Precision, RawShader, ShaderReflection, ShaderStage};
 
 /// Register indices are `u16`; the VM allocates 64 bytes per register.
@@ -327,6 +328,20 @@ pub struct StructField {
     pub ty: Ty,
     pub offset: usize,
     pub precision: Option<Precision>,
+    /// True when the field was declared `uint` or `uvec*`.
+    pub unsigned: bool,
+    /// Sampler kind for an opaque field, whose `ty` is a one-lane placeholder.
+    pub sampler: Option<SamplerKind>,
+}
+
+/// Declaration of one struct field, before layout assigns its offset.
+#[derive(Clone, Debug)]
+pub struct StructFieldInit {
+    pub name: String,
+    pub ty: Ty,
+    pub precision: Option<Precision>,
+    pub unsigned: bool,
+    pub sampler: Option<SamplerKind>,
 }
 
 #[derive(Clone, Debug)]
@@ -717,7 +732,7 @@ impl Builder {
     pub fn define_struct(
         &mut self,
         name: &str,
-        fields: Vec<(String, Ty, Option<Precision>)>,
+        fields: Vec<StructFieldInit>,
     ) -> Result<Ty, String> {
         if self
             .struct_scopes
@@ -726,16 +741,40 @@ impl Builder {
         {
             return Err(format!("struct '{name}' is already defined in this scope"));
         }
+        let (ty, id) = self.add_struct(name, fields)?;
+        if let Some(scope) = self.struct_scopes.last_mut() {
+            scope.insert(name.to_string(), id);
+        }
+        Ok(ty)
+    }
+
+    /// Defines an interface block's internal struct type without making its block name
+    /// visible as a user type: block names are not type names in GLSL.
+    pub fn define_interface_block(
+        &mut self,
+        name: &str,
+        fields: Vec<StructFieldInit>,
+    ) -> Result<Ty, String> {
+        self.add_struct(name, fields).map(|(ty, _)| ty)
+    }
+
+    fn add_struct(
+        &mut self,
+        name: &str,
+        fields: Vec<StructFieldInit>,
+    ) -> Result<(Ty, u16), String> {
         let mut offset = 0;
         let mut resolved = Vec::with_capacity(fields.len());
-        for (field, ty, precision) in fields {
+        for field in fields {
             let start = offset;
-            offset += ty.lanes();
+            offset += field.ty.lanes();
             resolved.push(StructField {
-                name: field,
-                ty,
+                name: field.name,
+                ty: field.ty,
                 offset: start,
-                precision,
+                precision: field.precision,
+                unsigned: field.unsigned,
+                sampler: field.sampler,
             });
         }
         let lanes = u8::try_from(offset)
@@ -746,10 +785,7 @@ impl Builder {
             fields: resolved,
             lanes: offset,
         });
-        if let Some(scope) = self.struct_scopes.last_mut() {
-            scope.insert(name.to_string(), id);
-        }
-        Ok(Ty::Struct { id, lanes })
+        Ok((Ty::Struct { id, lanes }, id))
     }
 
     pub fn struct_named(&self, name: &str) -> Option<Ty> {

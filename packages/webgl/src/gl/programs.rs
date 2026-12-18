@@ -491,6 +491,7 @@ impl GlContext {
             constants::DELETE_STATUS => Some(i32::from(program.deleted)),
             constants::ATTACHED_SHADERS => Some(program.attached.len() as i32),
             constants::ACTIVE_UNIFORMS => Some(self.active_uniforms(prog).len() as i32),
+            constants::ACTIVE_UNIFORM_BLOCKS => Some(program.block_data_sizes.len() as i32),
             constants::ACTIVE_ATTRIBUTES => Some(self.get_active_attribs(prog).len() as i32),
             constants::TRANSFORM_FEEDBACK_VARYINGS => Some(
                 program

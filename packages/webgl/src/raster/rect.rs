@@ -45,15 +45,16 @@ pub(super) fn can_collapse_rect(ctx: &DrawCtx<'_>) -> bool {
     {
         return false;
     }
-    // Coarse VRS (mipmapped textures or explicit derivatives) relies on 4x4 super-quad
-    // lane spacing in `vrs_walk`; skip rect collapse only when that packing actually runs.
-    // A `gl_FragCoord` read already disables VRS in `run.rs`, so `fwidth` plus
-    // `gl_FragCoord` keeps the fine rect path.
+    // Coarse VRS (mipmapped textures) relies on 4x4 super-quad lane spacing in `vrs_walk`;
+    // skip rect collapse only when that packing actually runs. Explicit derivatives and
+    // incompatible samplers disable VRS in `run.rs`, so those draws keep the fine rect path.
     let vrs_coarse = ctx.vrs_2x2
         && ctx.color_is_rgba8
         && ctx.fast_color.is_none()
         && (ctx.builtin_mask & FRAG_COORD_MASK) == 0
-        && (ctx.samplers.any_mip_or_dual_filter() || ctx.program.fs.uses_explicit_derivatives());
+        && !ctx.program.fs.uses_explicit_derivatives()
+        && !ctx.samplers.has_vrs_incompatible_sampler()
+        && ctx.samplers.any_mip_or_dual_filter();
     if vrs_coarse {
         return false;
     }
@@ -1161,7 +1162,7 @@ void main() {
     }
 
     #[test]
-    fn fwidth_and_mipmap_without_frag_coord_keep_coarse_vrs() {
+    fn fwidth_disables_vrs_and_mipmap_without_frag_coord_keeps_coarse_vrs() {
         let (w, h) = (64u32, 64u32);
         let tex = sprite_texture(false);
         let mut bound = BoundSamplers::new();
@@ -1170,24 +1171,31 @@ void main() {
         // A 30x30 quad inside one tile is wide enough for the coarse VRS walk.
         let verts = sprite_quad(w, h, [1.0, 1.0, 31.0, 31.0], [0.9, 0.55, 0.3, 0.65]);
 
-        // fwidth without gl_FragCoord keeps coarse VRS instead of collapsing.
+        // fwidth without gl_FragCoord disables VRS, so the quad collapses like the fine path.
         let deriv =
             compile_and_link(SPRITE_VS, SPRITE_FS_NO_COORD, GlApi::WebGl1, &[]).expect("link");
         assert!(deriv.fs.uses_explicit_derivatives());
         assert_eq!(deriv.fs.reflection.builtin_mask & FRAG_COORD_MASK, 0);
-        let (_, deriv_raster) = render_textured(&verts, &deriv, &st, &bound, w, h, true);
+        let (deriv_fast, deriv_raster) = render_textured(&verts, &deriv, &st, &bound, w, h, true);
         assert_eq!(
             deriv_raster.tris.len(),
-            2,
-            "fwidth-only quad must not collapse"
+            1,
+            "fwidth-only quad must collapse once VRS is disabled"
         );
-        assert!(deriv_raster.tris.iter().all(|t| !t.is_rect()));
-        assert!(
-            deriv_raster.vrs_quads_pushed > 0,
-            "fwidth-only draw must keep coarse VRS 2x2"
+        assert!(deriv_raster.tris[0].is_rect());
+        assert_eq!(
+            deriv_raster.vrs_quads_pushed, 0,
+            "fwidth-only draw must disable VRS 2x2"
+        );
+        let (deriv_reference, _) =
+            render_textured(&verts, &deriv, &generic_state(st), &bound, w, h, false);
+        assert_same(
+            &deriv_fast,
+            &deriv_reference,
+            "fwidth-only rect vs two triangles",
         );
 
-        // A mipmapped sampler without gl_FragCoord also keeps coarse VRS.
+        // A mipmapped sampler without gl_FragCoord keeps coarse VRS.
         let mip_tex = sprite_texture(true);
         let mut mip_bound = BoundSamplers::new();
         assert!(mip_bound.bind(0, &mip_tex, linear_sampler(true)));

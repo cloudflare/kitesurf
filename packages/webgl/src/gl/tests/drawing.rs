@@ -2378,7 +2378,7 @@ fn std140_float_array_reads_the_std140_stride() {
     ];
     bind_block(&mut ctx, prog, 2, &data);
     ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-    let off = fs_offset_of(&ctx, prog, "Block.w");
+    let off = fs_offset_of(&ctx, prog, "w");
     let fs = &ctx.programs.get(&prog).expect("program").fs_uniforms;
     assert_eq!(fs[off], 0.25);
     assert_eq!(fs[off + 4], 0.5, "w[1] sits at the std140 stride");
@@ -2400,7 +2400,7 @@ fn std140_vec3_array_reads_padded_elements() {
     let data = [1.0f32, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0, 0.0];
     bind_block(&mut ctx, prog, 2, &data);
     ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-    let off = fs_offset_of(&ctx, prog, "Block.v");
+    let off = fs_offset_of(&ctx, prog, "v");
     let fs = &ctx.programs.get(&prog).expect("program").fs_uniforms;
     assert_eq!(&fs[off..off + 3], &[1.0, 2.0, 3.0]);
     assert_eq!(
@@ -2427,7 +2427,7 @@ fn std140_mat3_reads_padded_columns() {
     ];
     bind_block(&mut ctx, prog, 2, &data);
     ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-    let off = fs_offset_of(&ctx, prog, "Block.m");
+    let off = fs_offset_of(&ctx, prog, "m");
     let fs = &ctx.programs.get(&prog).expect("program").fs_uniforms;
     assert_eq!(&fs[off..off + 3], &[1.0, 2.0, 3.0]);
     assert_eq!(
@@ -2461,7 +2461,7 @@ fn bind_buffer_base_uses_the_live_size_after_growth() {
     covering_triangle(&mut ctx);
     ctx.use_program(prog);
     ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-    let off = fs_offset_of(&ctx, prog, "Block.tint");
+    let off = fs_offset_of(&ctx, prog, "tint");
     let fs = &ctx.programs.get(&prog).expect("program").fs_uniforms;
     assert_eq!(&fs[off..off + 4], &[1.0, 0.0, 0.0, 1.0]);
 }

@@ -149,12 +149,17 @@ pub(super) fn direct_affine_strip_matches_generic_across_varyings_and_vrs() {
         let generic = render_untested(&prog, &generic_state(st), &multi, w, h);
         assert_pixels_close(&fast, &generic, 1);
 
-        // Coarse VRS direct affine path against the generic super-quad path.
-        let vprog = affine_varying_program(n, true);
-        assert!(
-            vprog.fs.uses_explicit_derivatives(),
-            "derivative shader must enable coarse VRS"
-        );
+        // Coarse VRS direct affine path against the generic super-quad path. A mipmapped
+        // sampler selects the coarse packing now that explicit derivatives disable VRS.
+        let vprog = affine_varying_program(n, false);
+        let tex = rgba_texture(64, 64, true);
+        let mut vrs_samplers = BoundSamplers::new();
+        let sampler = SamplerState {
+            mip_filter: MipFilterMode::Linear,
+            ..SamplerState::default()
+        };
+        assert!(vrs_samplers.bind(0, &tex, sampler));
+        assert!(vrs_samplers.any_mip_or_dual_filter());
         let vverts = affine_triangle(n);
         for &(w, h) in &sizes {
             let st = state(w, h);
@@ -167,7 +172,7 @@ pub(super) fn direct_affine_strip_matches_generic_across_varyings_and_vrs() {
                 &vverts,
                 &vprog,
                 &[],
-                &NullSampler,
+                &vrs_samplers,
                 &st,
                 &mut fast,
                 &mut vm,
@@ -187,7 +192,7 @@ pub(super) fn direct_affine_strip_matches_generic_across_varyings_and_vrs() {
                 &vverts,
                 &vprog,
                 &[],
-                &NullSampler,
+                &vrs_samplers,
                 &st,
                 &mut reference,
                 &mut ref_vm,

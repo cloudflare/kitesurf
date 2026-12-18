@@ -1070,11 +1070,18 @@ impl GlContext {
                 ParameterValue::Int(self.texture_binding(TextureTarget::Tex3D) as i32)
             }
             constants::SAMPLES => ParameterValue::Int(0),
-            constants::IMPLEMENTATION_COLOR_READ_FORMAT => {
-                ParameterValue::Int(constants::RGBA as i32)
-            }
-            constants::IMPLEMENTATION_COLOR_READ_TYPE => {
-                ParameterValue::Int(constants::UNSIGNED_BYTE as i32)
+            constants::IMPLEMENTATION_COLOR_READ_FORMAT
+            | constants::IMPLEMENTATION_COLOR_READ_TYPE => {
+                match self.implementation_color_read_pair() {
+                    Some((format, ty)) => ParameterValue::Int(
+                        if pname == constants::IMPLEMENTATION_COLOR_READ_FORMAT {
+                            format as i32
+                        } else {
+                            ty as i32
+                        },
+                    ),
+                    None => ParameterValue::Unsupported,
+                }
             }
             constants::CURRENT_PROGRAM => {
                 ParameterValue::Int(self.current_program.unwrap_or(0) as i32)
@@ -1121,6 +1128,53 @@ impl GlContext {
             ReadBuffer::Default => constants::COLOR_ATTACHMENT0,
             ReadBuffer::None => constants::NONE,
             ReadBuffer::Attachment(index) => constants::COLOR_ATTACHMENT0 + index as u32,
+        }
+    }
+
+    /// `(format, type)` pair `IMPLEMENTATION_COLOR_READ_*` reports for the read framebuffer,
+    /// or `None` with `INVALID_OPERATION` when it is incomplete or has no readable color buffer.
+    fn implementation_color_read_pair(&mut self) -> Option<(u32, u32)> {
+        if self.check_framebuffer_status(constants::READ_FRAMEBUFFER)
+            != constants::FRAMEBUFFER_COMPLETE
+        {
+            self.set_error(constants::INVALID_OPERATION);
+            return None;
+        }
+        let id = self.bound_read_fbo;
+        let Some(plane) = self.read_plane(id) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return None;
+        };
+        if id == 0 {
+            return Some((constants::RGBA, constants::UNSIGNED_BYTE));
+        }
+        let attachment = self
+            .framebuffers
+            .get(&id)
+            .and_then(|fbo| fbo.colors.get(plane).copied().flatten());
+        let Some(attachment) = attachment else {
+            self.set_error(constants::INVALID_OPERATION);
+            return None;
+        };
+        let gl_format = self.attachment_gl_internal_format(attachment);
+        match format_validation::gl_internal_format_class(gl_format) {
+            format_validation::InternalFormatClass::SignedInt => {
+                Some((constants::RGBA_INTEGER, constants::INT))
+            }
+            format_validation::InternalFormatClass::UnsignedInt => {
+                Some((constants::RGBA_INTEGER, constants::UNSIGNED_INT))
+            }
+            format_validation::InternalFormatClass::FloatOrNorm => {
+                let float_readable = format_validation::gl_internal_format_is_float(gl_format)
+                    && (self.enabled_extensions.ext_color_buffer_float
+                        || self.enabled_extensions.ext_color_buffer_half_float
+                        || self.enabled_extensions.oes_texture_float);
+                if float_readable {
+                    Some((constants::RGBA, constants::FLOAT))
+                } else {
+                    Some((constants::RGBA, constants::UNSIGNED_BYTE))
+                }
+            }
         }
     }
 
@@ -1312,11 +1366,33 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return ParameterValue::Unsupported;
         };
+        let allocated = rb.width > 0 && rb.height > 0;
+        let color_bits = if allocated && !rb.is_depth && !rb.is_stencil {
+            format_validation::gl_internal_format_component_bits(rb.internal_fmt)
+        } else {
+            [0; 4]
+        };
+        let depth_bits = if allocated {
+            format_validation::depth_bits_for_internal_format(rb.internal_fmt)
+        } else {
+            0
+        };
+        let stencil_bits = if allocated {
+            format_validation::stencil_bits_for_internal_format(rb.internal_fmt)
+        } else {
+            0
+        };
         match pname {
             constants::RENDERBUFFER_WIDTH => ParameterValue::Int(rb.width as i32),
             constants::RENDERBUFFER_HEIGHT => ParameterValue::Int(rb.height as i32),
             constants::RENDERBUFFER_INTERNAL_FORMAT => ParameterValue::Int(rb.internal_fmt as i32),
             constants::RENDERBUFFER_SAMPLES => ParameterValue::Int(rb.samples as i32),
+            constants::RENDERBUFFER_RED_SIZE => ParameterValue::Int(color_bits[0] as i32),
+            constants::RENDERBUFFER_GREEN_SIZE => ParameterValue::Int(color_bits[1] as i32),
+            constants::RENDERBUFFER_BLUE_SIZE => ParameterValue::Int(color_bits[2] as i32),
+            constants::RENDERBUFFER_ALPHA_SIZE => ParameterValue::Int(color_bits[3] as i32),
+            constants::RENDERBUFFER_DEPTH_SIZE => ParameterValue::Int(depth_bits),
+            constants::RENDERBUFFER_STENCIL_SIZE => ParameterValue::Int(stencil_bits),
             _ => {
                 self.set_error(constants::INVALID_ENUM);
                 ParameterValue::Unsupported

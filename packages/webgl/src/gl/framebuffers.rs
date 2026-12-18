@@ -3808,6 +3808,10 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
+        if self.buffer_is_tf_bound(id) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         let bytes = match self.read_pixels_result(x, y, width, height, format, ty) {
             Ok(bytes) => bytes,
             Err(code) => {

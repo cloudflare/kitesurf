@@ -1473,8 +1473,8 @@ fn feeds_uniform_blocks_into_stage_uniforms() {
     let tint = compiled
         .uniforms
         .iter()
-        .find(|uniform| uniform.name == "Block.tint")
-        .expect("Block.tint");
+        .find(|uniform| uniform.name == "tint")
+        .expect("unnamed block member tint");
     let offset = tint.fs_offset.expect("fs offset") as usize;
     assert_eq!(
         &program.fs_uniforms[offset..offset + 4],

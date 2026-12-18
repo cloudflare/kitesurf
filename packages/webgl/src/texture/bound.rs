@@ -254,6 +254,20 @@ impl<'a> BoundSamplers<'a> {
         })
     }
 
+    /// True when a bound sampler reads exact texels or depth compare values, which a 2x2
+    /// quad-centre sample cannot reconstruct: `NEAREST` filters, shadow compare modes, or
+    /// integer textures.
+    pub fn has_vrs_incompatible_sampler(&self) -> bool {
+        self.units.iter().flatten().any(|(tex, state)| {
+            state.min_filter == FilterMode::Nearest
+                || state.mag_filter == FilterMode::Nearest
+                || state.compare_mode != 0
+                || tex
+                    .level_format(0, state.base_level)
+                    .is_some_and(TexFormat::is_integer)
+        })
+    }
+
     /// The 16-wide implicit-LOD 2D sampler with an extra LOD `bias` on every bound unit.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sample_2d_16_at(
@@ -699,6 +713,10 @@ impl<'a> CoarseLodSampler<'a> {
 impl TextureSampler for CoarseLodSampler<'_> {
     fn any_mip_or_dual_filter(&self) -> bool {
         self.inner.any_mip_or_dual_filter()
+    }
+
+    fn has_vrs_incompatible_sampler(&self) -> bool {
+        self.inner.has_vrs_incompatible_sampler()
     }
 
     fn fast_2d_unit(&self, sampler: u8) -> Option<Fast2DUnit<'_>> {

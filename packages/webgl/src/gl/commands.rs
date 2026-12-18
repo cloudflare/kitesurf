@@ -917,7 +917,7 @@ impl GlContext {
 
     /// True when an active draw buffer writes an integer color attachment, where blending is
     /// skipped per GLES 3.0 §4.1.7.
-    fn draw_fbo_blendable(&self, draw_fbo: u32) -> bool {
+    pub(super) fn draw_fbo_blendable(&self, draw_fbo: u32) -> bool {
         if draw_fbo == 0 {
             return true;
         }

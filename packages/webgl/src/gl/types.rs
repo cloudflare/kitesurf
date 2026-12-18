@@ -565,6 +565,33 @@ pub(super) fn sampler_texture_target(ty: GlType) -> TextureTarget {
     }
 }
 
+/// Texture format family a sampler uniform accepts at draw time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SamplerTypeClass {
+    Float,
+    SignedInt,
+    UnsignedInt,
+    Shadow,
+}
+
+/// Compatibility class of one linked sampler uniform type.
+pub(super) fn sampler_type_class(ty: GlType) -> SamplerTypeClass {
+    match ty {
+        GlType::Sampler2DShadow | GlType::SamplerCubeShadow | GlType::Sampler2DArrayShadow => {
+            SamplerTypeClass::Shadow
+        }
+        GlType::ISampler2D
+        | GlType::ISampler2DArray
+        | GlType::ISampler3D
+        | GlType::ISamplerCube => SamplerTypeClass::SignedInt,
+        GlType::USampler2D
+        | GlType::USampler2DArray
+        | GlType::USampler3D
+        | GlType::USamplerCube => SamplerTypeClass::UnsignedInt,
+        _ => SamplerTypeClass::Float,
+    }
+}
+
 /// True when no draw-level op writes a register that `ShaderVm::init_draw` fills, so its
 /// constants, uniforms and setup results survive every draw until the next `init_draw`.
 #[inline(never)]
@@ -707,6 +734,10 @@ pub(super) struct ProgramObject {
     pub(super) vs_sampler_targets: Box<[TextureTarget]>,
     /// Texture target of each `fs_sampler_slots` entry, so a draw reads the matching binding.
     pub(super) fs_sampler_targets: Box<[TextureTarget]>,
+    /// Sampler type class of each `vs_sampler_slots` entry for draw-time type validation.
+    pub(super) vs_sampler_classes: Box<[SamplerTypeClass]>,
+    /// Sampler type class of each `fs_sampler_slots` entry for draw-time type validation.
+    pub(super) fs_sampler_classes: Box<[SamplerTypeClass]>,
     pub(super) block_bindings: Box<[u32]>,
     /// Padded std140 byte size per active uniform block, indexed like `block_bindings`.
     pub(super) block_data_sizes: Box<[u32]>,
@@ -780,6 +811,8 @@ impl ProgramObject {
             fs_sampler_slots: Box::new([]),
             vs_sampler_targets: Box::new([]),
             fs_sampler_targets: Box::new([]),
+            vs_sampler_classes: Box::new([]),
+            fs_sampler_classes: Box::new([]),
             block_bindings: Box::new([]),
             block_data_sizes: Box::new([]),
             ubo_sync_generation: 0,
@@ -940,6 +973,93 @@ pub(super) fn build_compiled_program(
     }))
 }
 
+/// Clears the vertex output registers a shader may leave unwritten at the start of every batch.
+/// Transform feedback reads unwritten outputs as zero; zeroing the source registers that the
+/// final stores read keeps stale register-file values from earlier draws or lanes.
+#[inline(never)]
+pub(super) fn zero_tf_vertex_outputs(vs: &mut CompiledShader) {
+    let num_regs = vs.num_regs;
+    if num_regs == 0 {
+        return;
+    }
+    let mut pinned = vec![false; num_regs];
+    for &(reg, _) in &vs.const_inits {
+        if let Some(slot) = pinned.get_mut(usize::from(reg)) {
+            *slot = true;
+        }
+    }
+    for &(reg, _) in &vs.uniform_inits {
+        if let Some(slot) = pinned.get_mut(usize::from(reg)) {
+            *slot = true;
+        }
+    }
+    for op in &vs.setup_ops {
+        op.for_each_write(|reg| {
+            if let Some(slot) = pinned.get_mut(usize::from(reg)) {
+                *slot = true;
+            }
+        });
+    }
+    let mut seen = vec![false; num_regs];
+    let mut targets = Vec::new();
+    for op in &vs.ops {
+        let mut mark = |reg: u16| {
+            let index = usize::from(reg);
+            if !pinned[index] && !seen[index] {
+                seen[index] = true;
+                targets.push(reg);
+            }
+        };
+        match *op {
+            Op::StoreOutput { src, .. } => mark(src),
+            Op::VecStoreOutput { src, count, .. } => {
+                for offset in 0..u16::from(count) {
+                    mark(src.wrapping_add(offset));
+                }
+            }
+            _ => {}
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let zero_index = if let Some(index) = vs.const_pool.iter().position(|bits| *bits == 0) {
+        index
+    } else {
+        let index = vs.const_pool.len();
+        vs.const_pool.push(0);
+        index
+    };
+    let Ok(zero_index) = u16::try_from(zero_index) else {
+        return;
+    };
+    let shift = targets.len() as u32;
+    let mut ops = Vec::with_capacity(vs.ops.len() + targets.len());
+    for reg in targets {
+        ops.push(Op::LoadConst {
+            dst: reg,
+            idx: zero_index,
+        });
+    }
+    for mut op in core::mem::take(&mut vs.ops) {
+        match &mut op {
+            Op::Jump { target } | Op::LoopEnd { target } => *target = target.saturating_add(shift),
+            Op::LoopPush { exit, .. } | Op::LoopLt { exit, .. } | Op::LoopLtAnd { exit, .. } => {
+                *exit = exit.saturating_add(shift)
+            }
+            Op::MaskPush { skip, .. }
+            | Op::IfCmp { skip, .. }
+            | Op::MaskElse { skip }
+            | Op::ExitIf { skip, .. }
+            | Op::ExitIfCmp { skip, .. }
+            | Op::EndIfExit { skip, .. } => *skip = skip.saturating_add(shift),
+            _ => {}
+        }
+        ops.push(op);
+    }
+    vs.ops = ops;
+}
+
 /// Links, optimizes and recognizes kernels for both stages in one outlined frame.
 #[inline(never)]
 pub(super) fn build_linked_stages(
@@ -960,6 +1080,9 @@ pub(super) fn build_linked_stages(
         Some(boxed_raw_clone(&linked.fs))
     };
     let mut compiled = build_compiled_program(linked)?;
+    if !tf_layout.varyings.is_empty() {
+        zero_tf_vertex_outputs(&mut compiled.vs);
+    }
     let vs_setup_stable = setup_state_stable(&compiled.vs);
     // Recognize before compaction empties the wide op stream this walks; discard tapes cache.
     let fast_kernel = boxed_fast_kernel(&compiled);
@@ -1105,9 +1228,9 @@ pub(super) fn build_and_commit_program(
     // Each stage keeps its own slot table: a vertex-stage `sampler2DArray` on slot 0 and a
     // fragment-stage `sampler2D` on slot 0 are different units, not one shared slot.
     let (vs_targets, fs_targets) = build_stage_targets(&compiled);
-    let (vs_sampler_slots, vs_sampler_targets) =
+    let (vs_sampler_slots, vs_sampler_targets, vs_sampler_classes) =
         collect_stage_slots(&locations, &vs_targets, |entry| entry.vs_sampler_slot);
-    let (fs_sampler_slots, fs_sampler_targets) =
+    let (fs_sampler_slots, fs_sampler_targets, fs_sampler_classes) =
         collect_stage_slots(&locations, &fs_targets, |entry| entry.fs_sampler_slot);
     let block_count = slab.block_count();
     let mut block_data_sizes = vec![0u32; block_count];
@@ -1147,6 +1270,8 @@ pub(super) fn build_and_commit_program(
         fs_sampler_slots: fs_sampler_slots.into_boxed_slice(),
         vs_sampler_targets: vs_sampler_targets.into_boxed_slice(),
         fs_sampler_targets: fs_sampler_targets.into_boxed_slice(),
+        vs_sampler_classes: vs_sampler_classes.into_boxed_slice(),
+        fs_sampler_classes: fs_sampler_classes.into_boxed_slice(),
         block_bindings: vec![0; block_count].into_boxed_slice(),
         block_data_sizes: block_data_sizes.into_boxed_slice(),
         ubo_sync_generation: 0,
@@ -1775,6 +1900,8 @@ pub(super) fn program_bytes(program: &ProgramObject) -> usize {
         + program.fs_sampler_slots.len()
         + (program.vs_sampler_targets.len() + program.fs_sampler_targets.len())
             * size_of::<TextureTarget>()
+        + (program.vs_sampler_classes.len() + program.fs_sampler_classes.len())
+            * size_of::<SamplerTypeClass>()
         + attached
         + bound
         + tf

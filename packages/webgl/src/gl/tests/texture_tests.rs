@@ -2928,7 +2928,7 @@ fn bind_buffer_range_slices_the_block_offset() {
     covering_triangle(&mut ctx);
     ctx.use_program(prog);
     ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-    let off = fs_offset_of(&ctx, prog, "Block.tint");
+    let off = fs_offset_of(&ctx, prog, "tint");
     let fs = &ctx.programs.get(&prog).expect("program").fs_uniforms;
     assert_eq!(
         &fs[off..off + 4],

@@ -6,6 +6,10 @@ use super::*;
 use crate::shader::ir::FastShadowUnit;
 
 impl TextureSampler for BoundSamplers<'_> {
+    fn has_vrs_incompatible_sampler(&self) -> bool {
+        BoundSamplers::has_vrs_incompatible_sampler(self)
+    }
+
     fn sample_2d_16(
         &self,
         sampler: u8,

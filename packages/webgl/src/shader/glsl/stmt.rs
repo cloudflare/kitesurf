@@ -154,7 +154,16 @@ impl Compiler {
     }
 
     fn expr_stmt(&mut self) -> Result<(), String> {
-        self.expr()?;
+        let start = self.toks.pos;
+        let v = self.expr()?;
+        let assigned =
+            (start..self.toks.pos).any(|i| super::expr::is_assignment_op(self.toks.tok(i)));
+        if matches!(v.ty, Ty::Struct { .. } | Ty::Array { .. }) && !assigned {
+            return Err(format!(
+                "a {} value cannot stand alone as a statement",
+                v.ty
+            ));
+        }
         self.toks.expect(&Tok::Semi)
     }
 

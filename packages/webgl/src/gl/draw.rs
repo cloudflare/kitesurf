@@ -88,6 +88,30 @@ pub(super) fn sampled_texture_complete_range(
     Some((base, src_max))
 }
 
+/// True when a sampler uniform's declared type accepts the bound texture format and compare mode.
+fn sampler_type_compatible(sampler: SamplerTypeClass, tex: &Texture, state: &SamplerState) -> bool {
+    let Some(format) = tex.level_format(0, state.base_level) else {
+        return true;
+    };
+    let is_depth = format.is_depth();
+    let class = format_validation::gl_internal_format_class(
+        format_validation::gl_internal_format_for_tex_format(format),
+    );
+    match sampler {
+        SamplerTypeClass::Float => {
+            class == format_validation::InternalFormatClass::FloatOrNorm
+                && (!is_depth || state.compare_mode == 0)
+        }
+        SamplerTypeClass::Shadow => {
+            is_depth && state.compare_mode == constants::COMPARE_REF_TO_TEXTURE
+        }
+        SamplerTypeClass::SignedInt => class == format_validation::InternalFormatClass::SignedInt,
+        SamplerTypeClass::UnsignedInt => {
+            class == format_validation::InternalFormatClass::UnsignedInt
+        }
+    }
+}
+
 impl GlContext {
     /// Resolves active `(location, slot)` pairs into the draw scratch, splitting per-instance
     /// attributes directly. `None` means an enabled attribute has a missing or deleted buffer.
@@ -455,91 +479,96 @@ impl GlContext {
             return false;
         }
         let mut feedback_loop = false;
-        if self.bound_draw_fbo != 0 {
-            if let Some(pid) = self.current_program {
-                if let Some(program) = self.programs.get(&pid) {
-                    let has_samplers = !program.vs_sampler_slots.is_empty()
-                        || !program.fs_sampler_slots.is_empty();
-                    if has_samplers {
-                        if let Some(fbo) = self.framebuffers.get(&self.bound_draw_fbo) {
-                            let attachment_hit = |tex_id: u32, base: usize, src_max: usize| {
-                                fbo.colors
-                                    .iter()
-                                    .flatten()
-                                    .chain(fbo.depth.iter())
-                                    .chain(fbo.stencil.iter())
-                                    .any(|att| match *att {
-                                        Attachment::Texture { id, level, .. } => {
-                                            id == tex_id && {
-                                                let l = level.max(0) as usize;
-                                                l >= base && l <= src_max
-                                            }
-                                        }
-                                        Attachment::Renderbuffer { .. } => false,
-                                    })
+        let mut incompatible_sampler = false;
+        let fbo = self.framebuffers.get(&self.bound_draw_fbo);
+        if let Some(pid) = self.current_program {
+            if let Some(program) = self.programs.get(&pid) {
+                let has_samplers =
+                    !program.vs_sampler_slots.is_empty() || !program.fs_sampler_slots.is_empty();
+                if has_samplers {
+                    'stages: for (slots, targets, units, classes) in [
+                        (
+                            &program.vs_sampler_slots,
+                            &program.vs_sampler_targets,
+                            &program.vs_sampler_units,
+                            &program.vs_sampler_classes,
+                        ),
+                        (
+                            &program.fs_sampler_slots,
+                            &program.fs_sampler_targets,
+                            &program.fs_sampler_units,
+                            &program.fs_sampler_classes,
+                        ),
+                    ] {
+                        for (index, &slot) in slots.iter().enumerate() {
+                            let Some(&unit_value) = units.get(slot as usize) else {
+                                continue;
                             };
-                            'stages: for (slots, targets, units) in [
-                                (
-                                    &program.vs_sampler_slots,
-                                    &program.vs_sampler_targets,
-                                    &program.vs_sampler_units,
-                                ),
-                                (
-                                    &program.fs_sampler_slots,
-                                    &program.fs_sampler_targets,
-                                    &program.fs_sampler_units,
-                                ),
-                            ] {
-                                for (index, &slot) in slots.iter().enumerate() {
-                                    let Some(&unit_value) = units.get(slot as usize) else {
-                                        continue;
-                                    };
-                                    let unit = unit_value as usize;
-                                    if unit >= MAX_SAMPLERS {
-                                        continue;
-                                    }
-                                    let target =
-                                        targets.get(index).copied().unwrap_or(TextureTarget::Tex2D);
-                                    let tex_id = match target {
-                                        TextureTarget::CubeMap => self.bound_textures_cube[unit],
-                                        TextureTarget::Tex2DArray => {
-                                            self.bound_textures_array[unit]
+                            let unit = unit_value as usize;
+                            if unit >= MAX_SAMPLERS {
+                                continue;
+                            }
+                            let target =
+                                targets.get(index).copied().unwrap_or(TextureTarget::Tex2D);
+                            let tex_id = match target {
+                                TextureTarget::CubeMap => self.bound_textures_cube[unit],
+                                TextureTarget::Tex2DArray => self.bound_textures_array[unit],
+                                TextureTarget::Tex3D => self.bound_textures_3d[unit],
+                                TextureTarget::Tex2D => self.bound_textures[unit],
+                            };
+                            if tex_id == 0 {
+                                continue;
+                            }
+                            let Some(tex) = self.textures.get(&tex_id) else {
+                                continue;
+                            };
+                            let sampler_id = self.bound_samplers[unit];
+                            let state = if sampler_id != 0 {
+                                self.samplers
+                                    .get(&sampler_id)
+                                    .copied()
+                                    .unwrap_or(tex.sampler)
+                            } else {
+                                tex.sampler
+                            };
+                            let class = classes
+                                .get(index)
+                                .copied()
+                                .unwrap_or(SamplerTypeClass::Float);
+                            if !sampler_type_compatible(class, tex, &state) {
+                                incompatible_sampler = true;
+                                break 'stages;
+                            }
+                            let Some(fbo) = fbo else { continue };
+                            let Some((base, src_max)) = sampled_texture_complete_range(tex, &state)
+                            else {
+                                continue;
+                            };
+                            let attachment_hit = fbo
+                                .colors
+                                .iter()
+                                .flatten()
+                                .chain(fbo.depth.iter())
+                                .chain(fbo.stencil.iter())
+                                .any(|att| match *att {
+                                    Attachment::Texture { id, level, .. } => {
+                                        id == tex_id && {
+                                            let l = level.max(0) as usize;
+                                            l >= base && l <= src_max
                                         }
-                                        TextureTarget::Tex3D => self.bound_textures_3d[unit],
-                                        TextureTarget::Tex2D => self.bound_textures[unit],
-                                    };
-                                    if tex_id == 0 {
-                                        continue;
                                     }
-                                    let Some(tex) = self.textures.get(&tex_id) else {
-                                        continue;
-                                    };
-                                    let sampler_id = self.bound_samplers[unit];
-                                    let state = if sampler_id != 0 {
-                                        self.samplers
-                                            .get(&sampler_id)
-                                            .copied()
-                                            .unwrap_or(tex.sampler)
-                                    } else {
-                                        tex.sampler
-                                    };
-                                    let Some((base, src_max)) =
-                                        sampled_texture_complete_range(tex, &state)
-                                    else {
-                                        continue;
-                                    };
-                                    if attachment_hit(tex_id, base, src_max) {
-                                        feedback_loop = true;
-                                        break 'stages;
-                                    }
-                                }
+                                    Attachment::Renderbuffer { .. } => false,
+                                });
+                            if attachment_hit {
+                                feedback_loop = true;
+                                break 'stages;
                             }
                         }
                     }
                 }
             }
         }
-        if feedback_loop {
+        if incompatible_sampler || feedback_loop {
             self.set_error(constants::INVALID_OPERATION);
             return false;
         }
@@ -2380,6 +2409,9 @@ impl GlContext {
             self.sync_fbo_sampler_dependencies(pid);
         }
         self.refresh_draw_state();
+        let vrs_viewport_ok =
+            self.draw_state.viewport.w >= 128 && self.draw_state.viewport.h >= 128;
+        let vrs_fbo_ok = self.draw_fbo_blendable(draw_fbo);
         let draw_height = if draw_fbo == 0 {
             self.default_target.height
         } else {
@@ -2678,8 +2710,13 @@ impl GlContext {
                 },
                 None => (self.clip_verts.flat(), self.clip_verts.stride()),
             };
-            self.rasterizer
-                .set_vrs_2x2(self.quality.vrs_2x2 && target.width >= 128 && target.height >= 128);
+            self.rasterizer.set_vrs_2x2(
+                self.quality.vrs_2x2
+                    && vrs_fbo_ok
+                    && vrs_viewport_ok
+                    && target.width >= 128
+                    && target.height >= 128,
+            );
             self.rasterizer.draw_primitives_cached(
                 primitive,
                 vertices,
@@ -2851,7 +2888,11 @@ impl GlContext {
                     }
                 };
                 self.rasterizer.set_vrs_2x2(
-                    self.quality.vrs_2x2 && target.width >= 128 && target.height >= 128,
+                    self.quality.vrs_2x2
+                        && vrs_fbo_ok
+                        && vrs_viewport_ok
+                        && target.width >= 128
+                        && target.height >= 128,
                 );
                 if indexed_triangles {
                     self.rasterizer.draw_indexed_triangles_with(

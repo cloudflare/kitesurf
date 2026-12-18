@@ -15,7 +15,9 @@ mod stmt;
 mod tests;
 
 use crate::shader::builtins::SamplerKind;
-use crate::shader::codegen::{Arith, Binding, Builder, Cmp, Kind, Origin, Place, Ty, Val};
+use crate::shader::codegen::{
+    Arith, Binding, Builder, Cmp, Kind, Origin, Place, StructFieldInit, Ty, Val,
+};
 use crate::shader::ir::{
     builtin_id, frag_out, vert_out, AttribDesc, BitOp, FragOutputDesc, GlApi, GlType, Op,
     Precision, RawShader, ShaderReflection, ShaderStage, UniformDesc, VaryingDesc,
@@ -405,6 +407,8 @@ pub(crate) struct ColorOutput {
     pub location: u32,
     /// Element type (scalar or vector); also the type of a non-array output.
     pub ty: Ty,
+    /// True when the declaration was `uint` or `uvec*`.
+    pub unsigned: bool,
     /// Array length; `1` for a non-array.
     pub array_len: u32,
     pub is_array: bool,
@@ -750,7 +754,7 @@ impl Compiler {
             .map(|out| FragOutputDesc {
                 name: out.name.clone(),
                 location: out.location,
-                ty: gl_type_of(&out.ty),
+                ty: gl_type_of_unsigned(&out.ty, out.unsigned),
                 array_len: out.array_len,
                 is_array: out.is_array,
             })
@@ -1133,13 +1137,17 @@ pub(crate) fn attribute_locations(ty: &Ty) -> u32 {
     }
 }
 
-/// The reflection type of an internal `Ty`.
-pub(crate) fn gl_type_of(ty: &Ty) -> GlType {
+/// The reflection type of `ty`, reporting unsigned integer types when `unsigned` is set.
+pub(crate) fn gl_type_of_unsigned(ty: &Ty, unsigned: bool) -> GlType {
     match ty {
         Ty::Vec(Kind::Float, 1) => GlType::Float,
         Ty::Vec(Kind::Float, 2) => GlType::Vec2,
         Ty::Vec(Kind::Float, 3) => GlType::Vec3,
         Ty::Vec(Kind::Float, 4) => GlType::Vec4,
+        Ty::Vec(Kind::Int, 1) if unsigned => GlType::UInt,
+        Ty::Vec(Kind::Int, 2) if unsigned => GlType::UVec2,
+        Ty::Vec(Kind::Int, 3) if unsigned => GlType::UVec3,
+        Ty::Vec(Kind::Int, 4) if unsigned => GlType::UVec4,
         Ty::Vec(Kind::Int, 1) => GlType::Int,
         Ty::Vec(Kind::Int, 2) => GlType::IVec2,
         Ty::Vec(Kind::Int, 3) => GlType::IVec3,
@@ -1158,7 +1166,7 @@ pub(crate) fn gl_type_of(ty: &Ty) -> GlType {
         Ty::Mat { cols: 4, rows: 2 } => GlType::Mat4x2,
         Ty::Mat { cols: 4, rows: 3 } => GlType::Mat4x3,
         Ty::Mat { .. } => GlType::Mat4,
-        Ty::Array { elem, .. } => gl_type_of(elem),
+        Ty::Array { elem, .. } => gl_type_of_unsigned(elem, unsigned),
         _ => GlType::Float,
     }
 }

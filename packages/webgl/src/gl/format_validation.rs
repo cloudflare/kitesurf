@@ -135,6 +135,14 @@ pub(super) fn gl_internal_format_class(fmt: u32) -> InternalFormatClass {
     }
 }
 
+/// True when a color internal format stores floating-point components.
+pub(super) fn gl_internal_format_is_float(fmt: u32) -> bool {
+    matches!(
+        format_info(fmt).map(|info| info.class),
+        Some(ColorClass::Float)
+    )
+}
+
 fn is_webgl1_base_or_ext_format(format: u32, ext: &EnabledExtensions) -> bool {
     match format {
         constants::ALPHA

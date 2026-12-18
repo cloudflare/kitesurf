@@ -162,7 +162,7 @@ enum AssignOp {
 }
 
 /// Assignment operators, including the increment and decrement forms.
-fn is_assignment_op(tok: &Tok) -> bool {
+pub(super) fn is_assignment_op(tok: &Tok) -> bool {
     matches!(
         tok,
         Tok::Eq
@@ -1218,28 +1218,8 @@ impl Compiler {
         if self.version != Version::Essl300 && is_es3_texture(name) {
             return Err(err_builtin_needs_es3(name));
         }
-        let mut sampler_buf = [0u8; MAX_STACK_IDENT];
-        let sampler_owned;
-        let sampler_name: &str = match self.toks.peek() {
-            Tok::Ident(s) if s.len() <= MAX_STACK_IDENT => {
-                let len = s.len();
-                sampler_buf[..len].copy_from_slice(s.as_bytes());
-                self.advance();
-                match std::str::from_utf8(&sampler_buf[..len]) {
-                    Ok(word) => word,
-                    Err(_) => unreachable!(),
-                }
-            }
-            Tok::Ident(_) => {
-                sampler_owned = self.toks.expect_ident()?;
-                &sampler_owned
-            }
-            _ => {
-                self.toks.expect_ident()?;
-                unreachable!()
-            }
-        };
-        let (slot, kind) = self.resolve_sampler(sampler_name)?;
+        let sampler_name = self.consume_sampler_name()?;
+        let (slot, kind) = self.resolve_sampler(&sampler_name)?;
         let mut args = self.take_args();
         while self.toks.eat(&Tok::Comma) {
             args.push(self.assign()?);
@@ -1295,23 +1275,53 @@ impl Compiler {
         Ok(())
     }
 
-    fn resolve_sampler(&mut self, name: &str) -> Result<(u8, SamplerKind), String> {
-        let (base, kind, _, len) = self
-            .find_sampler(name)
-            .ok_or_else(|| err_unknown_sampler(name))?;
-        let mut slot = base;
-        if self.toks.eat(&Tok::LBracket) {
-            let index = self.expr()?;
-            self.toks.expect(&Tok::RBracket)?;
-            let i = self
-                .b
-                .const_int(&index)
-                .ok_or("a sampler array index must be constant")?;
-            if i < 0 || i as u32 >= len {
-                return Err(err_sampler_index(i, name));
+    /// Consumes a sampler lvalue path (`u_tex`, `u_tex[1]`, `block.m0`, `block.m[1]`) as its
+    /// canonical name, with every index folded to its constant decimal value.
+    fn consume_sampler_name(&mut self) -> Result<String, String> {
+        let mut name = self.toks.expect_ident()?;
+        loop {
+            if self.toks.eat(&Tok::Dot) {
+                let field = self.toks.expect_ident()?;
+                name.push('.');
+                name.push_str(&field);
+            } else if self.toks.eat(&Tok::LBracket) {
+                let index = self.expr()?;
+                self.toks.expect(&Tok::RBracket)?;
+                let i = self
+                    .b
+                    .const_int(&index)
+                    .ok_or("a sampler array index must be constant")?;
+                name.push('[');
+                name.push_str(&i.to_string());
+                name.push(']');
+            } else {
+                return Ok(name);
             }
-            slot = base + i as u8;
         }
+    }
+
+    fn resolve_sampler(&mut self, name: &str) -> Result<(u8, SamplerKind), String> {
+        if let Some((slot, kind, _, _)) = self.find_sampler(name) {
+            return Ok((slot, kind));
+        }
+        let trailing = name
+            .rfind('[')
+            .filter(|_| name.ends_with(']'))
+            .and_then(|open| name.get(..open).map(|base| (open, base)));
+        let Some((open, base_name)) = trailing else {
+            return Err(err_unknown_sampler(name));
+        };
+        let Some((base, kind, _, len)) = self.find_sampler(base_name) else {
+            return Err(err_unknown_sampler(name));
+        };
+        let i = name
+            .get(open + 1..name.len() - 1)
+            .and_then(|text| text.parse::<i64>().ok())
+            .ok_or_else(|| err_unknown_sampler(name))?;
+        if i < 0 || i as u32 >= len {
+            return Err(err_sampler_index(i, base_name));
+        }
+        let slot = base.checked_add(i as u8).ok_or("too many samplers")?;
         Ok((slot, kind))
     }
 
@@ -1368,7 +1378,7 @@ impl Compiler {
                 self.toks.expect(&Tok::Comma)?;
             }
             if let Some(kind) = param.sampler {
-                let sampler = self.toks.expect_ident()?;
+                let sampler = self.consume_sampler_name()?;
                 let (slot, found) = self.resolve_sampler(&sampler)?;
                 if found != kind {
                     return Err(err_sampler_argument(i + 1, name, kind, found));

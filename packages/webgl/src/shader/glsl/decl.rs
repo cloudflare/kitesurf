@@ -244,13 +244,20 @@ impl Compiler {
             let type_name = self.toks.expect_ident()?;
             let ty = self.type_named(&type_name)?;
             let precision = self.resolve_precision(&type_name, &ty, field_quals.precision)?;
+            let unsigned = Self::is_unsigned_name(&type_name);
             let row_major = field_quals.row_major.unwrap_or(block_row_major);
             let ty = self.with_array(ty)?;
             loop {
                 let field = self.toks.expect_ident()?;
                 validate_user_ident(&field, self.version)?;
                 let ty = self.with_array(ty.clone())?;
-                fields.push((field, ty, precision));
+                fields.push(StructFieldInit {
+                    name: field,
+                    ty,
+                    precision,
+                    unsigned,
+                    sampler: None,
+                });
                 field_row_major.push(row_major);
                 if !self.toks.eat(&Tok::Comma) {
                     break;
@@ -277,7 +284,7 @@ impl Compiler {
             _ => (None, 1, false),
         };
         self.toks.expect(&Tok::Semi)?;
-        let block_ty = self.b.define_struct(&block, fields)?;
+        let block_ty = self.b.define_interface_block(&block, fields)?;
         let layout = self.std140_block_layout(&block_ty, &field_row_major, block_row_major)?;
         let data_size = layout
             .size
@@ -302,6 +309,7 @@ impl Compiler {
                         None,
                         Some(&field_row_major),
                         data_size,
+                        false,
                     )?;
                     self.b.declare(name, value, false);
                 }
@@ -326,7 +334,7 @@ impl Compiler {
                                 field.name
                             ));
                         }
-                        let name = format!("{block}.{}", field.name);
+                        let name = field.name.clone();
                         let value = self.std140_value(
                             &name,
                             &field.ty,
@@ -336,6 +344,7 @@ impl Compiler {
                             field.precision,
                             None,
                             data_size,
+                            field.unsigned,
                         )?;
                         self.b.declare(field.name.clone(), value, false);
                         offset = offset
@@ -371,6 +380,7 @@ impl Compiler {
                     None,
                     Some(&field_row_major),
                     data_size,
+                    false,
                 )?);
             }
             let value = self
@@ -470,6 +480,7 @@ impl Compiler {
         precision: Option<Precision>,
         field_row_major: Option<&[bool]>,
         data_size: u32,
+        unsigned: bool,
     ) -> Result<Val, String> {
         if let Some(fields) = self.b.struct_def(ty).map(|def| def.fields.clone()) {
             let mut parts = Vec::with_capacity(fields.len());
@@ -490,6 +501,7 @@ impl Compiler {
                     field.precision,
                     None,
                     data_size,
+                    field.unsigned,
                 )?);
                 offset = offset
                     .checked_add(field_layout.size)
@@ -507,7 +519,7 @@ impl Compiler {
                     let stride = u16::try_from(stride)
                         .map_err(|_| "uniform block is too large".to_string())?;
                     self.record_uniform(
-                        name, ty, base, block, stride, precision, row_major, data_size,
+                        name, ty, base, block, stride, precision, row_major, data_size, unsigned,
                     )?;
                 }
                 for i in 0..*len {
@@ -515,9 +527,14 @@ impl Compiler {
                     let value = if self.b.struct_def(elem).is_some() {
                         self.std140_value(
                             &element, elem, offset, block, row_major, precision, None, data_size,
+                            false,
                         )?
                     } else {
-                        self.std140_scalar(&element, elem, offset, row_major)?
+                        let value = self.std140_scalar(&element, elem, offset, row_major)?;
+                        if unsigned {
+                            self.mark_unsigned(&value);
+                        }
+                        value
                     };
                     parts.push(value);
                     offset = offset
@@ -527,12 +544,20 @@ impl Compiler {
                 self.b.join(ty, &parts)
             }
             Ty::Mat { .. } => {
-                self.record_uniform(name, ty, base, block, 0, precision, row_major, data_size)?;
+                self.record_uniform(
+                    name, ty, base, block, 0, precision, row_major, data_size, false,
+                )?;
                 self.std140_scalar(name, ty, base, row_major)
             }
             _ => {
-                self.record_uniform(name, ty, base, block, 0, precision, false, data_size)?;
-                self.std140_scalar(name, ty, base, false)
+                self.record_uniform(
+                    name, ty, base, block, 0, precision, false, data_size, unsigned,
+                )?;
+                let value = self.std140_scalar(name, ty, base, false)?;
+                if unsigned {
+                    self.mark_unsigned(&value);
+                }
+                Ok(value)
             }
         }
     }
@@ -591,6 +616,7 @@ impl Compiler {
         precision: Option<Precision>,
         row_major: bool,
         data_size: u32,
+        unsigned: bool,
     ) -> Result<(), String> {
         let offset = u16::try_from(base).map_err(|_| "uniform block is too large".to_string())?;
         let (elem, array_len, is_array) = match ty {
@@ -601,7 +627,7 @@ impl Compiler {
         let in_block = block.is_some();
         self.uniforms.push(UniformDesc {
             name: name.to_string(),
-            ty: gl_type_of(elem),
+            ty: gl_type_of_unsigned(elem, unsigned),
             array_len,
             is_array,
             offset,
@@ -624,16 +650,28 @@ impl Compiler {
         ty: &Ty,
         block: Option<&str>,
         precision: Option<Precision>,
+        unsigned: bool,
     ) -> Result<Val, String> {
         if let Some(fields) = self.b.struct_def(ty).map(|def| def.fields.clone()) {
             let mut parts = Vec::with_capacity(fields.len());
             for field in fields {
                 let field_name = format!("{name}.{}", field.name);
+                if let Some(kind) = field.sampler {
+                    let (len, is_array) = match &field.ty {
+                        Ty::Array { len, .. } => (*len, true),
+                        _ => (1, false),
+                    };
+                    let precision = field.precision.unwrap_or(Precision::Lowp);
+                    self.sampler_uniform(field_name, kind, len, is_array, precision)?;
+                    parts.push(self.b.zero(&field.ty));
+                    continue;
+                }
                 parts.push(self.flatten_uniform_value(
                     field_name,
                     &field.ty,
                     block,
                     field.precision,
+                    field.unsigned,
                 )?);
             }
             return self.b.join(ty, &parts);
@@ -643,7 +681,7 @@ impl Compiler {
                 let mut parts = Vec::with_capacity(*len as usize);
                 for i in 0..*len {
                     let element = format!("{name}[{i}]");
-                    parts.push(self.flatten_uniform_value(element, elem, block, precision)?);
+                    parts.push(self.flatten_uniform_value(element, elem, block, precision, false)?);
                 }
                 return self.b.join(ty, &parts);
             }
@@ -661,7 +699,7 @@ impl Compiler {
             .ok_or("too many uniform scalars")?;
         self.uniforms.push(UniformDesc {
             name,
-            ty: gl_type_of(elem),
+            ty: gl_type_of_unsigned(elem, unsigned),
             array_len: len,
             is_array,
             offset,
@@ -674,7 +712,11 @@ impl Compiler {
             is_std140: false,
             precision,
         });
-        Ok(self.b.uniform_value(ty, offset))
+        let value = self.b.uniform_value(ty, offset);
+        if unsigned {
+            self.mark_unsigned(&value);
+        }
+        Ok(value)
     }
 
     fn uniform_declaration(
@@ -700,9 +742,11 @@ impl Compiler {
                     self.resolve_sampler_precision(type_name, kind, quals.precision)?,
                 )?;
             } else {
-                let value = self.flatten_uniform_value(name.clone(), &ty, None, precision)?;
+                let unsigned = Self::is_unsigned_name(type_name);
+                let value =
+                    self.flatten_uniform_value(name.clone(), &ty, None, precision, unsigned)?;
                 let binding = self.b.declare(name, value, false);
-                if Self::is_unsigned_name(type_name) {
+                if unsigned {
                     self.mark_unsigned(&binding.val);
                 }
             }
@@ -783,6 +827,7 @@ impl Compiler {
             return Err(format!("attribute type '{type_name}' cannot be a struct"));
         }
         let _ = self.resolve_precision(type_name, ty, quals.precision)?;
+        let unsigned = Self::is_unsigned_name(type_name);
         loop {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version)?;
@@ -790,23 +835,29 @@ impl Compiler {
                 return Err("attribute arrays are not supported".into());
             }
             // A matrix attribute consumes one location per column, so later attributes do not
-            // reuse its slots.
+            // reuse its slots. Active attribute count is a link-time limit: shaders declaring
+            // more than MAX_VERTEX_ATTRIBS inputs compile, then fail to link.
             let locations = attribute_locations(ty);
-            if self.attrib_index + locations > MAX_ATTRIB_SLOTS as u32 / 4 {
-                return Err(format!(
-                    "attribute '{name}' needs more than {} locations",
-                    MAX_ATTRIB_SLOTS / 4
-                ));
-            }
-            let slot = (self.attrib_index * 4) as u16;
-            self.attrib_index += locations;
+            let slot = self
+                .attrib_index
+                .checked_mul(4)
+                .and_then(|slot| u16::try_from(slot).ok())
+                .filter(|&slot| u32::from(slot) + ty.lanes() as u32 <= u32::from(u16::MAX))
+                .ok_or("too many vertex attributes")?;
+            self.attrib_index = self
+                .attrib_index
+                .checked_add(locations)
+                .ok_or("too many vertex attributes")?;
             self.attribs.push(AttribDesc {
                 name: name.clone(),
                 location: quals.location,
-                ty: gl_type_of(ty),
+                ty: gl_type_of_unsigned(ty, unsigned),
                 slot_start: slot,
             });
             let value = self.b.load_input(ty, slot);
+            if unsigned {
+                self.mark_unsigned(&value);
+            }
             self.b.declare(name, value, false);
             if !self.toks.eat(&Tok::Comma) {
                 return self.toks.expect(&Tok::Semi);
@@ -824,6 +875,7 @@ impl Compiler {
             return Err("'out' needs GLSL ES 3.00; use 'varying'".into());
         }
         let _ = self.resolve_precision(type_name, ty, quals.precision)?;
+        let unsigned = Self::is_unsigned_name(type_name);
         loop {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version)?;
@@ -841,12 +893,15 @@ impl Compiler {
             self.varyings.push(VaryingDesc {
                 name: name.clone(),
                 location: quals.location,
-                ty: gl_type_of(elem_of(&ty)),
+                ty: gl_type_of_unsigned(elem_of(&ty), unsigned),
                 array_len: len,
                 flat: quals.flat,
                 slot_start: slot,
             });
             let value = self.b.alloc(&ty);
+            if unsigned {
+                self.mark_unsigned(&value);
+            }
             self.b.declare(name, value, true);
             self.varying_out.push((index, slot, ty));
             if !self.toks.eat(&Tok::Comma) {
@@ -865,6 +920,7 @@ impl Compiler {
             return Err("'in' needs GLSL ES 3.00; use 'varying'".into());
         }
         let _ = self.resolve_precision(type_name, ty, quals.precision)?;
+        let unsigned = Self::is_unsigned_name(type_name);
         loop {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version)?;
@@ -881,12 +937,15 @@ impl Compiler {
             self.varyings.push(VaryingDesc {
                 name: name.clone(),
                 location: quals.location,
-                ty: gl_type_of(elem_of(&ty)),
+                ty: gl_type_of_unsigned(elem_of(&ty), unsigned),
                 array_len: len,
                 flat: quals.flat,
                 slot_start: slot,
             });
             let value = self.b.load_input(&ty, slot);
+            if unsigned {
+                self.mark_unsigned(&value);
+            }
             self.b.declare(name, value, false);
             if !self.toks.eat(&Tok::Comma) {
                 return self.toks.expect(&Tok::Semi);
@@ -986,8 +1045,9 @@ impl Compiler {
             ty.clone()
         };
         self.check_lanes(&full_ty, || format!("fragment output '{name}'"))?;
+        let unsigned = Self::is_unsigned_name(type_name);
         let value = self.b.alloc(&full_ty);
-        if Self::is_unsigned_name(type_name) {
+        if unsigned {
             self.mark_unsigned(&value);
         }
         self.b.declare(name.clone(), value, true);
@@ -995,6 +1055,7 @@ impl Compiler {
             name,
             location,
             ty: ty.clone(),
+            unsigned,
             array_len,
             is_array,
             explicit_location: quals.location.is_some(),
@@ -1120,6 +1181,7 @@ impl Compiler {
                         name: "gl_FragColor".into(),
                         location: 0,
                         ty: Ty::vec(4),
+                        unsigned: false,
                         array_len: 1,
                         is_array: false,
                         explicit_location: true,
@@ -1190,9 +1252,27 @@ impl Compiler {
                 None => self.b.define_struct(
                     "gl_DepthRangeParameters",
                     vec![
-                        ("near".to_string(), Ty::FLOAT, Some(Precision::Highp)),
-                        ("far".to_string(), Ty::FLOAT, Some(Precision::Highp)),
-                        ("diff".to_string(), Ty::FLOAT, Some(Precision::Highp)),
+                        StructFieldInit {
+                            name: "near".to_string(),
+                            ty: Ty::FLOAT,
+                            precision: Some(Precision::Highp),
+                            unsigned: false,
+                            sampler: None,
+                        },
+                        StructFieldInit {
+                            name: "far".to_string(),
+                            ty: Ty::FLOAT,
+                            precision: Some(Precision::Highp),
+                            unsigned: false,
+                            sampler: None,
+                        },
+                        StructFieldInit {
+                            name: "diff".to_string(),
+                            ty: Ty::FLOAT,
+                            precision: Some(Precision::Highp),
+                            unsigned: false,
+                            sampler: None,
+                        },
                     ],
                 )?,
             };
@@ -1330,8 +1410,9 @@ impl Compiler {
                 }
             }
             ShaderStage::Fragment => {
+                // A GLSL ES 3.00 fragment shader may declare no outputs; it then stores nothing.
                 if self.color_out.is_empty() && self.frag_data.is_empty() {
-                    return Err("the fragment shader needs an 'out vec4' color output".into());
+                    return Ok(());
                 }
                 // Depth comes first: `ReturnVec4` retires the lanes it writes.
                 if let Some(reg) = self.frag_depth {
@@ -1420,14 +1501,32 @@ impl Compiler {
         while *self.toks.peek() != Tok::RBrace && !self.toks.at_end() {
             let field_quals = self.qualifiers()?;
             let type_name = self.toks.expect_ident()?;
-            let ty = self.type_named(&type_name)?;
-            let precision = self.resolve_precision(&type_name, &ty, field_quals.precision)?;
+            let (ty, precision, unsigned, sampler) = if let Some(kind) =
+                sampler_kind(&type_name, self.version)
+            {
+                if sampler_requires_es3(kind) {
+                    self.require_es3_sampler(&type_name)?;
+                }
+                let precision =
+                    self.resolve_sampler_precision(&type_name, kind, field_quals.precision)?;
+                (Ty::INT, Some(precision), false, Some(kind))
+            } else {
+                let ty = self.type_named(&type_name)?;
+                let precision = self.resolve_precision(&type_name, &ty, field_quals.precision)?;
+                (ty, precision, Self::is_unsigned_name(&type_name), None)
+            };
             let ty = self.with_array(ty)?;
             loop {
                 let field = self.toks.expect_ident()?;
                 validate_user_ident(&field, self.version)?;
                 let ty = self.with_array(ty.clone())?;
-                fields.push((field, ty, precision));
+                fields.push(StructFieldInit {
+                    name: field,
+                    ty,
+                    precision,
+                    unsigned,
+                    sampler,
+                });
                 if !self.toks.eat(&Tok::Comma) {
                     break;
                 }
@@ -1438,7 +1537,7 @@ impl Compiler {
         if self.version == Version::Essl100 {
             let depth = 1 + fields
                 .iter()
-                .map(|(_, ty, _)| self.type_struct_depth(ty))
+                .map(|f| self.type_struct_depth(&f.ty))
                 .max()
                 .unwrap_or(0);
             if depth > 4 {

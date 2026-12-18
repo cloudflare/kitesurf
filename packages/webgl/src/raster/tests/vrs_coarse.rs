@@ -196,11 +196,10 @@ pub(super) fn blend_zless_overlapping_translucent_quads_match_generic() {
     }
 }
 
-/// An explicit `dFdx`/`dFdy` shader takes the 4x4 super-quad packing, whose two-pixel
-/// lane spacing the half derivative scale corrects, so the normal-map shape keeps the
-/// rate reduction instead of falling back to the per-pixel path.
+/// An explicit `dFdx`/`dFdy` shader disables VRS: a quad-centre lane spacing distorts
+/// per-quad derivative values, so the draw takes the per-pixel path.
 #[test]
-pub(super) fn vrs_2x2_activates_on_explicit_derivative_shaders() {
+pub(super) fn vrs_2x2_skips_explicit_derivative_shaders() {
     const FS_DERIV: &str = r#"
 #extension GL_OES_standard_derivatives : enable
 precision highp float;
@@ -226,11 +225,8 @@ void main() {
     let verts = uv_quad();
     let exact = render_with_sampler(&prog, &st, &verts, 64, 64, false, &bound).0;
     let (vrs, pushed) = render_with_sampler(&prog, &st, &verts, 64, 64, true, &bound);
-    assert!(
-        pushed >= 4,
-        "a derivative draw must push whole coarse super-quads"
-    );
-    assert_vrs_parity(&exact, &vrs, 40.0);
+    assert_eq!(pushed, 0, "explicit derivatives must disable VRS");
+    assert_identical(&exact, &vrs);
 }
 
 /// A mipmapped textured program plus its texture: the coarse packing, a VM shader, and

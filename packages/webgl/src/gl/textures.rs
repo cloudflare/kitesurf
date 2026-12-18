@@ -611,6 +611,10 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return None;
         }
+        if self.buffer_is_tf_bound(self.bound_pixel_unpack_buffer) {
+            self.set_error(constants::INVALID_OPERATION);
+            return None;
+        }
         if offset < 0 {
             self.set_error(constants::INVALID_VALUE);
             return None;

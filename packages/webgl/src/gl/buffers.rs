@@ -50,6 +50,27 @@ impl GlContext {
     #[inline(never)]
     pub fn delete_buffer(&mut self, id: u32) {
         self.clip_cache.clear();
+        // A deleted name is inert: only the first delete detaches the buffer from objects
+        // that remain bound; non-bound VAOs and transform feedback objects keep it alive.
+        if id == 0 || self.deferred_deleted_buffers.contains(&id) || !self.buffers.contains_key(&id)
+        {
+            return;
+        }
+        if let Some(vao) = self.vaos.get_mut(&self.bound_vao) {
+            let mut touched = vao.element_buffer == id;
+            if touched {
+                vao.element_buffer = 0;
+            }
+            for attrib in &mut vao.attribs {
+                if attrib.buffer == id {
+                    attrib.buffer = 0;
+                    touched = true;
+                }
+            }
+            if touched {
+                vao.layout_gen = vao.layout_gen.wrapping_add(1);
+            }
+        }
         // Deleting a buffer attached to the bound transform feedback object unbinds it there;
         // an unbound object keeps the buffer alive until it is deleted or unbound.
         let bound = self.bound_transform_feedback;
@@ -64,7 +85,11 @@ impl GlContext {
             .transform_feedbacks
             .values()
             .any(|tf| tf.bindings.iter().any(|binding| binding.buffer == id));
-        if held_by_tf {
+        let held_by_vao = self
+            .vaos
+            .values()
+            .any(|vao| Self::vao_references_buffer(vao, id));
+        if held_by_tf || held_by_vao {
             if !self.deferred_deleted_buffers.contains(&id) {
                 self.deferred_deleted_buffers.push(id);
             }
@@ -93,22 +118,22 @@ impl GlContext {
         if self.bound_transform_feedback_buffer == id {
             self.bound_transform_feedback_buffer = 0;
         }
-        for vao in self.vaos.values_mut() {
-            if vao.element_buffer == id {
-                vao.element_buffer = 0;
-            }
-            for attrib in &mut vao.attribs {
-                if attrib.buffer == id {
-                    attrib.buffer = 0;
-                }
-            }
-        }
         for binding in self.ubo_bindings.iter_mut() {
             if binding.is_some_and(|b| b.id == id) {
                 *binding = None;
             }
         }
         self.bump_ubo_generation();
+    }
+
+    /// True when a vertex array stores `id` as its element buffer or any attribute buffer.
+    fn vao_references_buffer(vao: &VertexArray, id: u32) -> bool {
+        vao.element_buffer == id || vao.attribs.iter().any(|attrib| attrib.buffer == id)
+    }
+
+    /// True when `id` has been deleted but a non-bound object still keeps it alive.
+    fn buffer_name_deleted(&self, id: u32) -> bool {
+        self.deferred_deleted_buffers.contains(&id)
     }
 
     /// True when `id` may bind to `target` under the WebGL target restrictions.
@@ -165,7 +190,7 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
-        if id != 0 && !self.buffers.contains_key(&id) {
+        if id != 0 && (!self.buffers.contains_key(&id) || self.buffer_name_deleted(id)) {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
@@ -176,8 +201,15 @@ impl GlContext {
         match target {
             constants::ARRAY_BUFFER => self.bound_array_buffer = id,
             constants::ELEMENT_ARRAY_BUFFER => {
+                let mut replaced = 0;
                 if let Some(vao) = self.vaos.get_mut(&self.bound_vao) {
-                    vao.element_buffer = id;
+                    if vao.element_buffer != id {
+                        replaced = vao.element_buffer;
+                        vao.element_buffer = id;
+                    }
+                }
+                if replaced != 0 {
+                    self.release_unreferenced_buffer(replaced);
                 }
             }
             constants::UNIFORM_BUFFER => self.bound_uniform_buffer = id,
@@ -412,11 +444,12 @@ impl GlContext {
                     return;
                 }
                 if id == 0 {
+                    self.bound_uniform_buffer = 0;
                     self.ubo_bindings[index as usize] = None;
                     self.bump_ubo_generation();
                     return;
                 }
-                if !self.buffers.contains_key(&id) {
+                if !self.buffers.contains_key(&id) || self.buffer_name_deleted(id) {
                     self.set_error(constants::INVALID_OPERATION);
                     return;
                 }
@@ -424,6 +457,7 @@ impl GlContext {
                     return;
                 }
                 self.record_buffer_target_kind(id, target);
+                self.bound_uniform_buffer = id;
                 // Resolve the live buffer length at draw time so a later `bufferData` growth is seen.
                 self.ubo_bindings[index as usize] = Some(UboBinding {
                     id,
@@ -441,7 +475,7 @@ impl GlContext {
                     self.set_error(constants::INVALID_OPERATION);
                     return;
                 }
-                if id != 0 && !self.buffers.contains_key(&id) {
+                if id != 0 && (!self.buffers.contains_key(&id) || self.buffer_name_deleted(id)) {
                     self.set_error(constants::INVALID_OPERATION);
                     return;
                 }
@@ -482,6 +516,7 @@ impl GlContext {
                     return;
                 }
                 if id == 0 {
+                    self.bound_uniform_buffer = 0;
                     self.ubo_bindings[index as usize] = None;
                     self.bump_ubo_generation();
                     return;
@@ -490,6 +525,10 @@ impl GlContext {
                     self.set_error(constants::INVALID_OPERATION);
                     return;
                 };
+                if self.buffer_name_deleted(id) {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                }
                 if size == 0 || offset.saturating_add(size) > buffer.data.len() {
                     self.set_error(constants::INVALID_VALUE);
                     return;
@@ -498,6 +537,7 @@ impl GlContext {
                     return;
                 }
                 self.record_buffer_target_kind(id, target);
+                self.bound_uniform_buffer = id;
                 self.ubo_bindings[index as usize] = Some(UboBinding {
                     id,
                     offset,
@@ -526,15 +566,8 @@ impl GlContext {
                     self.set_error(constants::INVALID_VALUE);
                     return;
                 }
-                let Some(buffer) = self.buffers.get(&id) else {
+                if !self.buffers.contains_key(&id) || self.buffer_name_deleted(id) {
                     self.set_error(constants::INVALID_OPERATION);
-                    return;
-                };
-                if offset
-                    .checked_add(size)
-                    .is_none_or(|end| end > buffer.data.len())
-                {
-                    self.set_error(constants::INVALID_VALUE);
                     return;
                 }
                 if !self.buffer_target_kind_allowed(id, target) {
@@ -573,8 +606,23 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        if self.vaos.remove(&id).is_some() {
+        if let Some(vao) = self.vaos.remove(&id) {
             self.adjust_memory(size_of::<VertexArray>(), 0);
+            let mut refs = [0u32; MAX_VERTEX_ATTRIBS + 1];
+            let mut count = 0usize;
+            if vao.element_buffer != 0 {
+                refs[count] = vao.element_buffer;
+                count += 1;
+            }
+            for attrib in &vao.attribs {
+                if attrib.buffer != 0 && !refs[..count].contains(&attrib.buffer) {
+                    refs[count] = attrib.buffer;
+                    count += 1;
+                }
+            }
+            for &buffer in &refs[..count] {
+                self.release_unreferenced_buffer(buffer);
+            }
         }
         if self.bound_vao == id {
             self.bound_vao = 0;
@@ -702,8 +750,9 @@ impl GlContext {
             .get(loc as usize)
             .copied()
             .unwrap_or(VertexAttrib::DEFAULT.generic);
-        match self.current_vao_attrib_mut(loc) {
+        let replaced = match self.current_vao_attrib_mut(loc) {
             Some(attrib) => {
+                let old = attrib.buffer;
                 *attrib = VertexAttrib {
                     enabled: attrib.enabled,
                     size,
@@ -716,8 +765,15 @@ impl GlContext {
                     integer: kind == AttribPointer::Integer,
                     generic,
                 };
+                old
             }
-            None => self.set_error(constants::INVALID_VALUE),
+            None => {
+                self.set_error(constants::INVALID_VALUE);
+                return;
+            }
+        };
+        if replaced != 0 && replaced != buffer {
+            self.release_unreferenced_buffer(replaced);
         }
     }
 

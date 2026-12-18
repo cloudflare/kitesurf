@@ -1275,15 +1275,17 @@ pub(super) fn build_locations(
     (locations, StringSlab::build(names, blocks))
 }
 
-/// Collects the distinct slots one stage reads, in location order, with their linked targets.
+/// Collects the distinct slots one stage reads, in location order, with their linked targets
+/// and sampler type classes.
 #[inline(never)]
 pub(super) fn collect_stage_slots(
     locations: &[UniformLocationEntry],
     targets: &[TextureTarget; MAX_SAMPLERS],
     slot_of: impl Fn(&UniformLocationEntry) -> Option<u8>,
-) -> (Vec<u8>, Vec<TextureTarget>) {
+) -> (Vec<u8>, Vec<TextureTarget>, Vec<SamplerTypeClass>) {
     let mut slots: Vec<u8> = Vec::new();
     let mut resolved: Vec<TextureTarget> = Vec::new();
+    let mut classes: Vec<SamplerTypeClass> = Vec::new();
     for entry in locations {
         let Some(slot) = slot_of(entry) else { continue };
         if slots.contains(&slot) {
@@ -1296,6 +1298,7 @@ pub(super) fn collect_stage_slots(
                 .copied()
                 .unwrap_or(TextureTarget::Tex2D),
         );
+        classes.push(sampler_type_class(entry.ty));
     }
-    (slots, resolved)
+    (slots, resolved, classes)
 }

@@ -14,7 +14,8 @@ pub const MAX_TF_SEPARATE_ATTRIBS: usize = 4;
 pub const MAX_TF_INTERLEAVED_COMPONENTS: usize = 64;
 
 /// `MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS`: floats one separate buffer may capture.
-pub const MAX_TF_SEPARATE_COMPONENTS: usize = 4;
+/// Advertised at the interleaved limit so separate buffers cover whole matrices and arrays.
+pub const MAX_TF_SEPARATE_COMPONENTS: usize = MAX_TF_INTERLEAVED_COMPONENTS;
 
 /// GL enum of a varying declared `bool`/`bvec*`, encoded as 0 or 1 into the buffer.
 const GL_BOOL: u32 = 0x8B56;
@@ -725,7 +726,10 @@ impl GlContext {
         let still_referenced = self
             .transform_feedbacks
             .values()
-            .any(|tf| tf.bindings.iter().any(|binding| binding.buffer == id));
+            .any(|tf| tf.bindings.iter().any(|binding| binding.buffer == id))
+            || self.vaos.values().any(|vao| {
+                vao.element_buffer == id || vao.attribs.iter().any(|attrib| attrib.buffer == id)
+            });
         if still_referenced || self.buffer_has_other_binding(id) {
             return;
         }

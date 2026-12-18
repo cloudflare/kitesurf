@@ -1271,6 +1271,12 @@ pub trait TextureSampler {
         false
     }
 
+    /// True when a bound sampler reads exact texels or compare values, which coarse VRS
+    /// quad-centre sampling cannot reproduce.
+    fn has_vrs_incompatible_sampler(&self) -> bool {
+        false
+    }
+
     /// Samples each live quad of a 16-lane batch.
     fn sample_2d_16(
         &self,
