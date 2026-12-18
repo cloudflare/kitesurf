@@ -38,6 +38,7 @@ export interface WebGlDomBridge {
     stencil: boolean,
     premultipliedAlpha: boolean,
     preserveDrawingBuffer: boolean,
+    antialias: boolean,
   ): boolean;
   webglResize(nodeId: number, width: number, height: number): void;
   webglExec(nodeId: number, cmds: Uint8Array): number;
@@ -444,6 +445,9 @@ const MAX_DRAW_BUFFERS = 16;
 const COMPLETION_STATUS_KHR = 0x91b1;
 // clientWaitSync rejects timeouts past MAX_CLIENT_WAIT_TIMEOUT_WEBGL, which is 0 here.
 const MAX_CLIENT_WAIT_TIMEOUT_NANOS = 0;
+// Deferred-deleted textures attached to unbound framebuffers keep Rust storage alive.
+// Once they exceed this budget, the oldest deferred delete releases its attachments.
+const DEFERRED_DELETE_BYTES = 32 * 1024 * 1024;
 
 const SAMPLER_DEFAULTS: readonly (readonly [number, number])[] = [
   [C1.TEXTURE_WRAP_S, C1.REPEAT],
@@ -619,6 +623,18 @@ function textureSlot(target: number): number {
     default:
       return -1;
   }
+}
+
+// Cube faces upload through the cube binding slot rather than a slot of their own.
+function uploadTextureSlot(target: number): number {
+  const value = target >>> 0;
+  if (
+    value >= C1.TEXTURE_CUBE_MAP_POSITIVE_X &&
+    value <= C1.TEXTURE_CUBE_MAP_NEGATIVE_Z
+  ) {
+    return 1;
+  }
+  return textureSlot(value);
 }
 
 // Whether Rust `is_buffer_target` accepts this bind target.
@@ -1896,6 +1912,13 @@ interface WebGlShared {
     object: WebGLTexture | WebGLRenderbuffer | null,
   ): void;
   attachmentRecord(target: number, attachment: number): TrackedAttachment | null;
+  noteTextureAllocation(
+    target: number,
+    width: number,
+    height: number,
+    depth?: number,
+    levels?: number,
+  ): void;
   forget(object: unknown): void;
   createVertexArray(): WebGLVertexArrayObject | null;
   deleteVertexArray(array: unknown): void;
@@ -1985,6 +2008,9 @@ class WebGlContextBase {
   #attachments = new Map<WebGLFramebuffer, Map<number, TrackedAttachment>>();
   // Deleted objects Rust must keep alive until the last framebuffer detaches them.
   #pendingDeletes = new Map<WebGLObject, number>();
+  // Approximate storage bytes of each texture, for the deferred-delete budget.
+  #textureBytes = new WeakMap<WebGLTexture, number>();
+  #pendingDeleteBytes = 0;
   #framebuffer: WebGLFramebuffer | null = null;
   #readFramebuffer: WebGLFramebuffer | null = null;
   #defaultDrawBuffer: number = C1.BACK;
@@ -2418,6 +2444,8 @@ class WebGlContextBase {
       recordAttachment: (target, attachment, kind, object) =>
         self.#recordAttachment(target, attachment, kind, object),
       attachmentRecord: (target, attachment) => self.#attachmentRecordFor(target, attachment),
+      noteTextureAllocation: (target, width, height, depth, levels) =>
+        self.#noteTextureAllocation(target, width, height, depth, levels),
       forget: (object) => self.#forget(object),
       createVertexArray: () => self.#createVertexArray(),
       deleteVertexArray: (array) => self.#deleteVertexArray(array),
@@ -2682,12 +2710,87 @@ class WebGlContextBase {
     } catch {}
   }
 
+  #textureByteCost(object: WebGLObject): number {
+    if (!(object instanceof WebGLTexture)) return 0;
+    return this.#textureBytes.get(object) ?? 0;
+  }
+
+  #estimateTextureBytes(width: number, height: number, depth: number, levels = 1): number {
+    const w = Math.max(0, toInt(width));
+    const h = Math.max(0, toInt(height));
+    const d = Math.max(0, toInt(depth));
+    const count = Math.max(1, toInt(levels));
+    const bytes = w * h * d * 4 * count;
+    return Number.isFinite(bytes) && bytes > 0 ? Math.min(bytes, Number.MAX_SAFE_INTEGER) : 0;
+  }
+
+  // Tracks an upload's estimated storage on the bound texture for the deferred-delete budget.
+  #noteTextureAllocation(
+    target: number,
+    width: number,
+    height: number,
+    depth = 1,
+    levels = 1,
+  ): void {
+    const slot = uploadTextureSlot(target);
+    if (slot < 0) return;
+    const unit = this.#activeUnit();
+    if (unit < 0) return;
+    const id = this.#boundTextures.get(unit * 4 + slot);
+    if (!id) return;
+    const texture = this.#textures.get(id);
+    if (!texture) return;
+    const bytes = this.#estimateTextureBytes(width, height, depth, levels);
+    if (bytes > (this.#textureBytes.get(texture) ?? 0)) {
+      this.#textureBytes.set(texture, bytes);
+    }
+  }
+
+  #removeAttachmentRecords(object: WebGLObject): void {
+    for (const [fbo, entries] of [...this.#attachments]) {
+      let removed = false;
+      for (const [key, record] of [...entries]) {
+        if (record.object !== object) continue;
+        entries.delete(key);
+        removed = true;
+      }
+      if (removed && entries.size === 0) this.#attachments.delete(fbo);
+    }
+  }
+
+  // Releases the oldest deferred texture when deferred attachment storage passes the budget.
+  #trimPendingDeletes(keep: WebGLObject): void {
+    while (this.#pendingDeletes.size > 1 && this.#pendingDeleteBytes > DEFERRED_DELETE_BYTES) {
+      let victim: WebGLObject | null = null;
+      let kind = 0;
+      let cost = 0;
+      for (const [object, objectKind] of this.#pendingDeletes) {
+        if (object === keep) continue;
+        const objectCost = this.#textureByteCost(object);
+        if (objectCost === 0) continue;
+        victim = object;
+        kind = objectKind;
+        cost = objectCost;
+        break;
+      }
+      if (victim === null) return;
+      this.#pendingDeletes.delete(victim);
+      this.#pendingDeleteBytes = Math.max(0, this.#pendingDeleteBytes - cost);
+      this.#removeAttachmentRecords(victim);
+      if (this.#syncReady()) this.#deleteFromBackend(victim, kind);
+    }
+  }
+
   // An attached deleted object stays usable by its container until the last detach.
   #flushPendingDeletes(): void {
     if (this.#pendingDeletes.size === 0) return;
     for (const [object, kind] of [...this.#pendingDeletes]) {
       if (this.#isAttached(object)) continue;
       this.#pendingDeletes.delete(object);
+      this.#pendingDeleteBytes = Math.max(
+        0,
+        this.#pendingDeleteBytes - this.#textureByteCost(object),
+      );
       if (!this.#syncReady()) continue;
       this.#deleteFromBackend(object, kind);
     }
@@ -2699,7 +2802,11 @@ class WebGlContextBase {
     this.#forget(object);
     if (!this.#syncReady()) return;
     if (this.#isAttached(object)) {
-      this.#pendingDeletes.set(object, kind);
+      if (!this.#pendingDeletes.has(object)) {
+        this.#pendingDeletes.set(object, kind);
+        this.#pendingDeleteBytes += this.#textureByteCost(object);
+      }
+      this.#trimPendingDeletes(object);
       return;
     }
     this.#deleteFromBackend(object, kind);
@@ -3877,6 +3984,8 @@ class WebGlContextBase {
     this.#renderbuffers.clear();
     this.#attachments.clear();
     this.#pendingDeletes.clear();
+    this.#pendingDeleteBytes = 0;
+    this.#textureBytes = new WeakMap<WebGLTexture, number>();
     this.#textureSlots = new WeakMap<WebGLTexture, number>();
     this.#bufferUsage = new WeakMap<WebGLBuffer, number>();
     this.#bufferKind = new WeakMap<WebGLBuffer, "element" | "other">();
@@ -4836,7 +4945,18 @@ class WebGlContextBase {
           name,
         ),
       );
-      if (handle === null) return null;
+      if (handle === null) {
+        // WebGL 1 keeps DEPTH_STENCIL_ATTACHMENT independent, so Rust reports an error when
+        // depth and stencil hold other images; the tracked attachment point still answers.
+        if (
+          name === C1.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE &&
+          !this.#webgl2 &&
+          tracked !== null
+        ) {
+          return tracked.kind === "texture" ? C1.TEXTURE : C1.RENDERBUFFER;
+        }
+        return null;
+      }
       if (!objectName) {
         if (
           name === C1.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE &&
@@ -4857,7 +4977,11 @@ class WebGlContextBase {
               C1.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
             ),
           );
-          if (type === C1.NONE) this.#setError(C1.INVALID_ENUM);
+          if (type === C1.NONE) {
+            this.#setError(C1.INVALID_ENUM);
+          } else if (type === null && tracked !== null) {
+            return tracked.object;
+          }
         }
         return deletedTracked !== null ? deletedTracked.object : null;
       }
@@ -5742,6 +5866,7 @@ class WebGlContextBase {
     }
     const format = toInt(args[6]);
     const type = toInt(args[7]);
+    this.#noteTextureAllocation(target, width, height);
     const pboBound = this.#webgl2 && !!this.#uniformBuffers.get(C2.PIXEL_UNPACK_BUFFER);
     if (data === null || data === undefined) {
       if (pboBound) {
@@ -6641,18 +6766,27 @@ class WebGlContextBase {
       return;
     }
     let previous = -1;
+    let invalidOp = false;
     for (const value of list) {
       if (value === C1.NONE) continue;
       if (value >= COLOR_ATTACHMENT0_WEBGL && value < COLOR_ATTACHMENT0_WEBGL + MAX_DRAW_BUFFERS) {
         const attachment = value - COLOR_ATTACHMENT0_WEBGL;
         if (attachment <= previous) {
-          this.#setError(C1.INVALID_OPERATION);
-          return;
+          invalidOp = true;
+        } else {
+          previous = attachment;
         }
-        previous = attachment;
+        continue;
+      }
+      if (value === C1.BACK && this.#webgl2) {
+        invalidOp = true;
         continue;
       }
       this.#setError(C1.INVALID_ENUM);
+      return;
+    }
+    if (invalidOp) {
+      this.#setError(C1.INVALID_OPERATION);
       return;
     }
     this.#b().drawBuffers(list);
@@ -7619,6 +7753,14 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       this.__ksBase.recordError(C1.INVALID_VALUE);
       return;
     }
+    if (args.length >= 9) {
+      this.__ksBase.noteTextureAllocation(
+        toInt(args[0]),
+        toInt(args[3]),
+        toInt(args[4]),
+        toInt(args[5]),
+      );
+    }
     if (args.length === 10 && isTexImageSource(args[9])) {
       this.__ksBase.upload(
         toInt(args[0]),
@@ -7744,6 +7886,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     width: number,
     height: number,
   ): void {
+    this.__ksBase.noteTextureAllocation(target, width, height, 1, levels);
     this.__ksBase.cmd.texStorage2D(target, levels, internalFormat, width, height);
   }
 
@@ -7755,6 +7898,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     height: number,
     depth: number,
   ): void {
+    this.__ksBase.noteTextureAllocation(target, width, height, depth, levels);
     this.__ksBase.cmd.texStorage3D(target, levels, internalFormat, width, height, depth);
   }
 
@@ -8205,6 +8349,7 @@ export function makeWebGLContext(
     return typeof value === "boolean" ? value : fallback;
   };
   const alpha = read("alpha", true);
+  const antialias = read("antialias", true);
   const depth = read("depth", true);
   const stencil = read("stencil", false);
   const premultipliedAlpha = read("premultipliedAlpha", true);
@@ -8224,6 +8369,7 @@ export function makeWebGLContext(
       stencil,
       premultipliedAlpha,
       preserveDrawingBuffer,
+      antialias,
     );
   } catch {
     created = false;
@@ -8231,7 +8377,7 @@ export function makeWebGLContext(
   if (!created) return null;
   const attrs: Record<string, unknown> = {
     alpha,
-    antialias: read("antialias", true),
+    antialias,
     depth,
     desynchronized: read("desynchronized", false),
     failIfMajorPerformanceCaveat: read("failIfMajorPerformanceCaveat", false),

@@ -5625,6 +5625,10 @@ it("validates drawBuffers error codes and default framebuffer state", () => {
   gl2.bindFramebuffer(constant(gl2, "FRAMEBUFFER"), fb2);
   gl2.drawBuffers([none, color1]);
   expect(gl2.getError()).toBe(noError);
+  gl2.drawBuffers([back]);
+  expect(gl2.getError()).toBe(invalidOperation);
+  gl2.drawBuffers([back, 0x9999]);
+  expect(gl2.getError()).toBe(invalidEnum);
 });
 
 it("reports internal format sample counts with WebGL 2 format and extension rules", () => {
@@ -6562,4 +6566,140 @@ it("keeps the read hook publishing without ending the frame and skips end frames
     vi.useRealTimers();
     pending.clear();
   }
+});
+
+it("answers WebGL 1 depth-stencil queries from tracked points when depth and stencil conflict", () => {
+  const gl = webgl1Context();
+  const framebufferTarget = constant(gl, "FRAMEBUFFER");
+  const depthAttachment = constant(gl, "DEPTH_ATTACHMENT");
+  const stencilAttachment = constant(gl, "STENCIL_ATTACHMENT");
+  const depthStencilAttachment = constant(gl, "DEPTH_STENCIL_ATTACHMENT");
+  const renderbufferTarget = constant(gl, "RENDERBUFFER");
+  const objectName = constant(gl, "FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
+  const objectType = constant(gl, "FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
+  const invalidEnum = constant(gl, "INVALID_ENUM");
+  const framebuffer = gl.createFramebuffer();
+  const depth = gl.createRenderbuffer();
+  const stencil = gl.createRenderbuffer();
+  const combined = gl.createRenderbuffer();
+  if (!framebuffer || !depth || !stencil || !combined) throw new Error("object creation failed");
+  gl.bindFramebuffer(framebufferTarget, framebuffer);
+  gl.framebufferRenderbuffer(framebufferTarget, depthAttachment, renderbufferTarget, depth);
+  gl.framebufferRenderbuffer(framebufferTarget, stencilAttachment, renderbufferTarget, stencil);
+  gl.framebufferRenderbuffer(
+    framebufferTarget,
+    depthStencilAttachment,
+    renderbufferTarget,
+    combined,
+  );
+
+  // WebGL 1 keeps DEPTH_STENCIL_ATTACHMENT separate; Rust errors when depth and stencil differ.
+  bridge.getFramebufferAttachmentParameter = (_nodeId, _target, attachment, pname) => {
+    if (attachment === depthStencilAttachment && pname !== objectName) return null;
+    return 0;
+  };
+  expect(
+    gl.getFramebufferAttachmentParameter(framebufferTarget, depthStencilAttachment, objectName),
+  ).toBe(combined);
+  expect(
+    gl.getFramebufferAttachmentParameter(framebufferTarget, depthStencilAttachment, objectType),
+  ).toBe(constant(gl, "RENDERBUFFER"));
+
+  // Negative control: a point the backend reports as NONE stays null even with a tracked record.
+  gl.getError();
+  const emptyFramebuffer = gl.createFramebuffer();
+  if (!emptyFramebuffer) throw new Error("object creation failed");
+  gl.bindFramebuffer(framebufferTarget, emptyFramebuffer);
+  bridge.getFramebufferAttachmentParameter = () => 0;
+  expect(
+    gl.getFramebufferAttachmentParameter(
+      framebufferTarget,
+      constant(gl, "COLOR_ATTACHMENT0"),
+      objectName,
+    ),
+  ).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+});
+
+it("evicts the oldest deferred delete once deaths exceed the deferred storage budget", () => {
+  const gl = context();
+  const makeAttachedTexture = () => {
+    const texture = gl.createTexture();
+    const framebuffer = gl.createFramebuffer();
+    if (!texture || !framebuffer) throw new Error("object creation failed");
+    gl.bindTexture(constant(gl, "TEXTURE_3D"), texture);
+    gl.texImage3D(
+      constant(gl, "TEXTURE_3D"),
+      0,
+      constant(gl, "RGBA8"),
+      1024,
+      1024,
+      8,
+      0,
+      constant(gl, "RGBA"),
+      constant(gl, "UNSIGNED_BYTE"),
+      null,
+    );
+    gl.bindFramebuffer(constant(gl, "FRAMEBUFFER"), framebuffer);
+    gl.framebufferTextureLayer(
+      constant(gl, "FRAMEBUFFER"),
+      constant(gl, "COLOR_ATTACHMENT0"),
+      texture,
+      0,
+      0,
+    );
+    gl.bindFramebuffer(constant(gl, "FRAMEBUFFER"), null);
+    return { texture, framebuffer };
+  };
+  bridge.deleteCalls.length = 0;
+  const first = makeAttachedTexture();
+  const second = makeAttachedTexture();
+  const textureKind = 4;
+  gl.deleteTexture(first.texture);
+  expect(bridge.deleteCalls).toEqual([]);
+  gl.deleteTexture(second.texture);
+  expect(bridge.deleteCalls).toEqual([[1, textureKind, WebGLObject.nameOf(first.texture)]]);
+
+  // Detaching the newest pending texture releases its deferred backend delete.
+  gl.bindFramebuffer(constant(gl, "FRAMEBUFFER"), second.framebuffer);
+  gl.framebufferTextureLayer(
+    constant(gl, "FRAMEBUFFER"),
+    constant(gl, "COLOR_ATTACHMENT0"),
+    null,
+    0,
+    0,
+  );
+  expect(bridge.deleteCalls).toContainEqual([1, textureKind, WebGLObject.nameOf(second.texture)]);
+
+  // Negative control: small pending textures stay attached while under the budget.
+  const smallGl = context();
+  bridge.deleteCalls.length = 0;
+  for (let i = 0; i < 2; i++) {
+    const texture = smallGl.createTexture();
+    const framebuffer = smallGl.createFramebuffer();
+    if (!texture || !framebuffer) throw new Error("object creation failed");
+    smallGl.bindTexture(constant(smallGl, "TEXTURE_2D"), texture);
+    smallGl.texImage2D(
+      constant(smallGl, "TEXTURE_2D"),
+      0,
+      constant(smallGl, "RGBA8"),
+      1,
+      1,
+      0,
+      constant(smallGl, "RGBA"),
+      constant(smallGl, "UNSIGNED_BYTE"),
+      null,
+    );
+    smallGl.bindFramebuffer(constant(smallGl, "FRAMEBUFFER"), framebuffer);
+    smallGl.framebufferTexture2D(
+      constant(smallGl, "FRAMEBUFFER"),
+      constant(smallGl, "COLOR_ATTACHMENT0"),
+      constant(smallGl, "TEXTURE_2D"),
+      texture,
+      0,
+    );
+    smallGl.bindFramebuffer(constant(smallGl, "FRAMEBUFFER"), null);
+    smallGl.deleteTexture(texture);
+  }
+  expect(bridge.deleteCalls).toEqual([]);
 });

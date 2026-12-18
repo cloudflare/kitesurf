@@ -317,10 +317,11 @@ fn would_wipe_preserved(ctx: &GlContext, has_content: bool) -> bool {
     has_content && ctx.get_context_attributes().preserve_drawing_buffer
 }
 
-/// RGBA8 pixels of a `<img>` or `<canvas>` source: document-owned bytes or a
-/// transient decode that dies with the upload.
+/// Pixels of a `<img>` or `<canvas>` source: document-owned bytes, a transient
+/// decode that dies with the upload, or 16-bit RGBA samples kept for wide targets.
 enum DecodedPixels {
     Owned(Vec<u8>),
+    Wide(Vec<u16>),
     Blob(peniko::Blob<u8>),
 }
 
@@ -328,7 +329,15 @@ impl DecodedPixels {
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Owned(bytes) => bytes,
+            Self::Wide(_) => &[],
             Self::Blob(blob) => blob.data(),
+        }
+    }
+
+    fn as_u16(&self) -> Option<&[u16]> {
+        match self {
+            Self::Wide(samples) => Some(samples),
+            Self::Owned(_) | Self::Blob(_) => None,
         }
     }
 }
@@ -375,8 +384,14 @@ fn decode_transient(encoded: &peniko::Blob<u8>) -> Option<(u32, u32, DecodedPixe
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut decoded = image::DynamicImage::from_decoder(decoder).ok()?;
     decoded.apply_orientation(orientation);
-    let rgba = decoded.into_rgba8();
-    let (out_w, out_h) = (rgba.width(), rgba.height());
+    let wide = matches!(
+        &decoded,
+        image::DynamicImage::ImageLuma16(_)
+            | image::DynamicImage::ImageLumaA16(_)
+            | image::DynamicImage::ImageRgb16(_)
+            | image::DynamicImage::ImageRgba16(_)
+    );
+    let (out_w, out_h) = (decoded.width(), decoded.height());
     let swapped = matches!(
         orientation,
         image::metadata::Orientation::Rotate90
@@ -398,6 +413,11 @@ fn decode_transient(encoded: &peniko::Blob<u8>) -> Option<(u32, u32, DecodedPixe
     {
         return None;
     }
+    if wide && out_w <= MAX_CANVAS_DIM && out_h <= MAX_CANVAS_DIM {
+        let rgba = decoded.into_rgba16();
+        return Some((out_w, out_h, DecodedPixels::Wide(rgba.into_raw())));
+    }
+    let rgba = decoded.into_rgba8();
     if out_w > MAX_CANVAS_DIM || out_h > MAX_CANVAS_DIM {
         let scale = (MAX_CANVAS_DIM as f64) / (out_w.max(out_h) as f64);
         let scaled_w = ((out_w as f64) * scale).round().max(1.0) as u32;
@@ -411,6 +431,240 @@ fn decode_transient(encoded: &peniko::Blob<u8>) -> Option<(u32, u32, DecodedPixe
         return Some((scaled_w, scaled_h, DecodedPixels::Owned(resized.into_raw())));
     }
     Some((out_w, out_h, DecodedPixels::Owned(rgba.into_raw())))
+}
+
+#[derive(Clone, Copy)]
+struct UnpackState {
+    alignment: i32,
+    flip_y: bool,
+    premultiply: bool,
+    row_length: i32,
+    skip_pixels: i32,
+    skip_rows: i32,
+    image_height: i32,
+    skip_images: i32,
+}
+
+impl UnpackState {
+    fn tight() -> Self {
+        Self {
+            alignment: 1,
+            flip_y: false,
+            premultiply: false,
+            row_length: 0,
+            skip_pixels: 0,
+            skip_rows: 0,
+            image_height: 0,
+            skip_images: 0,
+        }
+    }
+}
+
+fn unpack_int(ctx: &mut GlContext, pname: u32) -> i32 {
+    match ctx.get_parameter(pname) {
+        ParameterValue::Int(value) => value,
+        ParameterValue::Uint(value) => value as i32,
+        _ => 0,
+    }
+}
+
+fn snapshot_unpack(ctx: &mut GlContext, webgl2: bool) -> UnpackState {
+    let flip_y = matches!(
+        ctx.get_parameter(constants::UNPACK_FLIP_Y_WEBGL),
+        ParameterValue::Bool(true)
+    );
+    let premultiply = matches!(
+        ctx.get_parameter(constants::UNPACK_PREMULTIPLY_ALPHA_WEBGL),
+        ParameterValue::Bool(true)
+    );
+    let alignment = unpack_int(ctx, constants::UNPACK_ALIGNMENT);
+    let (row_length, skip_pixels, skip_rows, image_height, skip_images) = if webgl2 {
+        (
+            unpack_int(ctx, constants::UNPACK_ROW_LENGTH),
+            unpack_int(ctx, constants::UNPACK_SKIP_PIXELS),
+            unpack_int(ctx, constants::UNPACK_SKIP_ROWS),
+            unpack_int(ctx, constants::UNPACK_IMAGE_HEIGHT),
+            unpack_int(ctx, constants::UNPACK_SKIP_IMAGES),
+        )
+    } else {
+        (0, 0, 0, 0, 0)
+    };
+    UnpackState {
+        alignment,
+        flip_y,
+        premultiply,
+        row_length,
+        skip_pixels,
+        skip_rows,
+        image_height,
+        skip_images,
+    }
+}
+
+fn apply_unpack(ctx: &mut GlContext, webgl2: bool, state: UnpackState) {
+    ctx.pixel_storei(constants::UNPACK_ALIGNMENT, state.alignment);
+    ctx.pixel_storei(
+        constants::UNPACK_FLIP_Y_WEBGL,
+        if state.flip_y { 1 } else { 0 },
+    );
+    ctx.pixel_storei(
+        constants::UNPACK_PREMULTIPLY_ALPHA_WEBGL,
+        if state.premultiply { 1 } else { 0 },
+    );
+    if webgl2 {
+        ctx.pixel_storei(constants::UNPACK_ROW_LENGTH, state.row_length);
+        ctx.pixel_storei(constants::UNPACK_SKIP_PIXELS, state.skip_pixels);
+        ctx.pixel_storei(constants::UNPACK_SKIP_ROWS, state.skip_rows);
+        ctx.pixel_storei(constants::UNPACK_IMAGE_HEIGHT, state.image_height);
+        ctx.pixel_storei(constants::UNPACK_SKIP_IMAGES, state.skip_images);
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The unpack descriptor mirrors the WebGL source upload arguments."
+)]
+fn wide_source_pixel(
+    samples: &[u16],
+    src_w: usize,
+    src_h: usize,
+    col: usize,
+    row: usize,
+    slice: usize,
+    height: usize,
+    is_3d: bool,
+    unpack: UnpackState,
+) -> [u16; 4] {
+    let Some(src_x) = (unpack.skip_pixels.max(0) as usize).checked_add(col) else {
+        return [0; 4];
+    };
+    let skip_rows = unpack.skip_rows.max(0) as usize;
+    let logical_y = if is_3d {
+        let img_h = if unpack.image_height > 0 {
+            unpack.image_height as usize
+        } else {
+            height
+        };
+        let Some(slice_index) = (unpack.skip_images.max(0) as usize).checked_add(slice) else {
+            return [0; 4];
+        };
+        let Some(y) = slice_index
+            .checked_mul(img_h)
+            .and_then(|v| v.checked_add(skip_rows))
+            .and_then(|v| v.checked_add(row))
+        else {
+            return [0; 4];
+        };
+        y
+    } else {
+        let Some(y) = skip_rows.checked_add(row) else {
+            return [0; 4];
+        };
+        y
+    };
+    let src_y = if unpack.flip_y {
+        let Some(y) = src_h.checked_sub(1).and_then(|v| v.checked_sub(logical_y)) else {
+            return [0; 4];
+        };
+        y
+    } else {
+        logical_y
+    };
+    if src_x >= src_w || src_y >= src_h {
+        return [0; 4];
+    }
+    let Some(index) = src_y
+        .checked_mul(src_w)
+        .and_then(|v| v.checked_add(src_x))
+        .and_then(|v| v.checked_mul(4))
+    else {
+        return [0; 4];
+    };
+    match samples.get(index..index + 4) {
+        Some(px) => [px[0], px[1], px[2], px[3]],
+        None => [0; 4],
+    }
+}
+
+fn pack_u16_bits(value: u16, bits: u32) -> u32 {
+    let max = (1u32 << bits) - 1;
+    (u32::from(value) * max + 32767) / 65535
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The encoder mirrors the WebGL source upload arguments."
+)]
+fn encode_wide_upload(
+    samples: &[u16],
+    src_w: u32,
+    src_h: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    format: u32,
+    ty: u32,
+    is_3d: bool,
+    unpack: UnpackState,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let texel_bytes = match (format, ty) {
+        (constants::RGBA, constants::UNSIGNED_INT_2_10_10_10_REV) => 4,
+        (constants::RGBA, constants::FLOAT) => 16,
+        _ => return None,
+    };
+    let total = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(depth as usize)?
+        .checked_mul(texel_bytes)?;
+    if total > max_bytes {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total);
+    let (src_w, src_h) = (src_w as usize, src_h as usize);
+    for slice in 0..depth as usize {
+        for row in 0..height as usize {
+            for col in 0..width as usize {
+                let mut px = wide_source_pixel(
+                    samples,
+                    src_w,
+                    src_h,
+                    col,
+                    row,
+                    slice,
+                    height as usize,
+                    is_3d,
+                    unpack,
+                );
+                if unpack.premultiply {
+                    let alpha = u32::from(px[3]);
+                    for channel in &mut px[..3] {
+                        let scaled = (u32::from(*channel) * alpha + 32767) / 65535;
+                        *channel = scaled.min(65535) as u16;
+                    }
+                }
+                if ty == constants::UNSIGNED_INT_2_10_10_10_REV {
+                    let word = pack_u16_bits(px[0], 10)
+                        | (pack_u16_bits(px[1], 10) << 10)
+                        | (pack_u16_bits(px[2], 10) << 20)
+                        | (pack_u16_bits(px[3], 2) << 30);
+                    out.extend_from_slice(&word.to_le_bytes());
+                } else {
+                    for value in px {
+                        out.extend_from_slice(&(f32::from(value) / 65535.0).to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn quantize_rgba16_to_rgba8(samples: &[u16]) -> Vec<u8> {
+    samples
+        .iter()
+        .map(|value| ((u32::from(*value) + 128) / 257).min(255) as u8)
+        .collect()
 }
 
 #[cold]
@@ -847,6 +1101,7 @@ impl DomHandle {
         stencil: bool,
         premult: bool,
         preserve: bool,
+        antialias: bool,
     ) -> bool {
         // A canvas created after layout already knows its box, so frame 1 renders capped.
         let box_size = clampable_display_box(
@@ -911,6 +1166,7 @@ impl DomHandle {
             };
             match GlContext::new(config) {
                 Ok(mut ctx) => {
+                    ctx.set_antialias(antialias);
                     ctx.set_quality(GlQuality::balanced());
                     if let Some((display_width, display_height)) = box_size {
                         ctx.set_display_size(display_width, display_height);
@@ -1297,14 +1553,6 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "webglClearBufferiv")]
     pub fn webgl_clear_bufferiv(&self, node_id: u32, buffer: u32, drawbuffer: i32, values: &[i32]) {
         with_context(self, node_id, |ctx| {
-            if buffer == constants::STENCIL {
-                // The integer color clear has no stencil form, so keep the scalar stencil path.
-                if let Some(&value) = values.first() {
-                    ctx.clear_stencil(value);
-                    ctx.clear(constants::STENCIL_BUFFER_BIT);
-                }
-                return;
-            }
             ctx.clear_buffer_iv(buffer, drawbuffer as u32, values);
         });
     }
@@ -2191,22 +2439,79 @@ impl DomHandle {
         };
         let width = width.unwrap_or(src_w);
         let height = height.unwrap_or(src_h);
+        let wide = data.as_u16();
+        if let Some(samples) = wide {
+            let supported = format == constants::RGBA
+                && matches!(
+                    ty,
+                    constants::UNSIGNED_INT_2_10_10_10_REV | constants::FLOAT
+                );
+            if supported && width >= 0 && height >= 0 && depth >= 0 {
+                let done = with_context(self, node_id, |ctx| {
+                    let webgl2 = ctx.get_context_attributes().api == GlApi::WebGl2;
+                    let state = snapshot_unpack(ctx, webgl2);
+                    let max_bytes = ctx.get_context_attributes().max_memory_bytes;
+                    let Some(bytes) = encode_wide_upload(
+                        samples,
+                        src_w_u32,
+                        src_h_u32,
+                        width as u32,
+                        height as u32,
+                        depth as u32,
+                        format,
+                        ty,
+                        is_3d,
+                        state,
+                        max_bytes,
+                    ) else {
+                        return false;
+                    };
+                    apply_unpack(ctx, webgl2, UnpackState::tight());
+                    match (sub, is_3d) {
+                        (true, true) => ctx.tex_sub_image_3d(
+                            target, level, xoff, yoff, zoff, width, height, depth, format, ty,
+                            &bytes,
+                        ),
+                        (false, true) => ctx.tex_image_3d(
+                            target,
+                            level,
+                            internal_fmt,
+                            width,
+                            height,
+                            depth,
+                            format,
+                            ty,
+                            Some(&bytes),
+                        ),
+                        (true, false) => ctx.tex_sub_image_2d(
+                            target, level, xoff, yoff, width, height, format, ty, &bytes,
+                        ),
+                        (false, false) => ctx.tex_image_2d(
+                            target,
+                            level,
+                            internal_fmt,
+                            width,
+                            height,
+                            format,
+                            ty,
+                            Some(&bytes),
+                        ),
+                    }
+                    apply_unpack(ctx, webgl2, state);
+                    true
+                })
+                .unwrap_or(false);
+                if done {
+                    return true;
+                }
+            }
+        }
+        let fallback = wide.map(quantize_rgba16_to_rgba8);
+        let pixels = fallback.as_deref().unwrap_or_else(|| data.as_slice());
         with_context(self, node_id, |ctx| match (sub, is_3d) {
             (true, true) => ctx.tex_sub_image_3d_from_rgba8(
-                target,
-                level,
-                xoff,
-                yoff,
-                zoff,
-                width,
-                height,
-                depth,
-                format,
-                ty,
-                src_w_u32,
-                src_h_u32,
-                data.as_slice(),
-                false,
+                target, level, xoff, yoff, zoff, width, height, depth, format, ty, src_w_u32,
+                src_h_u32, pixels, false,
             ),
             (false, true) => ctx.tex_image_3d_from_rgba8(
                 target,
@@ -2219,21 +2524,11 @@ impl DomHandle {
                 ty,
                 src_w_u32,
                 src_h_u32,
-                data.as_slice(),
+                pixels,
                 false,
             ),
             (true, false) => ctx.tex_sub_image_2d_from_rgba8(
-                target,
-                level,
-                xoff,
-                yoff,
-                width,
-                height,
-                format,
-                ty,
-                src_w_u32,
-                src_h_u32,
-                data.as_slice(),
+                target, level, xoff, yoff, width, height, format, ty, src_w_u32, src_h_u32, pixels,
                 false,
             ),
             (false, false) => ctx.tex_image_2d_from_rgba8(
@@ -2246,7 +2541,7 @@ impl DomHandle {
                 ty,
                 src_w_u32,
                 src_h_u32,
-                data.as_slice(),
+                pixels,
                 false,
             ),
         })
@@ -2472,9 +2767,9 @@ fn to_js<T: serde::Serialize>(value: &T) -> JsValue {
 #[cfg(test)]
 mod tests {
     use super::{
-        clampable_display_box, decode_transient, decoded_image, parse_html_dim_attr,
-        rasterize_svg_image, rgba_slices_equal, unpremultiply_rgba8_in_place,
-        MIN_DISPLAY_CLAMP_DIM,
+        clampable_display_box, decode_transient, decoded_image, encode_wide_upload,
+        parse_html_dim_attr, quantize_rgba16_to_rgba8, rasterize_svg_image, rgba_slices_equal,
+        unpremultiply_rgba8_in_place, UnpackState, MIN_DISPLAY_CLAMP_DIM,
     };
     use crate::DomHandle;
 
@@ -2559,6 +2854,66 @@ mod tests {
         assert!(plain_rgba[0] > 180 && plain_rgba[2] < 80);
         let right = 8 * 4;
         assert!(plain_rgba[right + 2] > 180 && plain_rgba[right] < 80);
+    }
+
+    #[test]
+    fn decode_transient_preserves_16bit_channels() {
+        let mut raw = Vec::with_capacity(8 * 3);
+        for step in 0u16..8 {
+            raw.extend_from_slice(&[step * 64, 0, 0]);
+        }
+        let buffer = image::ImageBuffer::from_raw(8, 1, raw).expect("rgb16 buffer");
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb16(buffer)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .expect("png encode");
+        let blob = peniko::Blob::new(std::sync::Arc::new(out.into_inner()));
+        let (width, height, decoded) = decode_transient(&blob).expect("decode png16");
+        assert_eq!((width, height), (8, 1));
+        let wide = decoded.as_u16().expect("16-bit pixels stay wide");
+        let reds: Vec<u16> = wide.chunks_exact(4).map(|pixel| pixel[0]).collect();
+        assert_eq!(reds, vec![0, 64, 128, 192, 256, 320, 384, 448]);
+        assert!(wide.chunks_exact(4).all(|pixel| pixel[3] == 65535));
+    }
+
+    #[test]
+    fn encode_wide_upload_keeps_10bit_gradient_values() {
+        let mut samples = Vec::with_capacity(8 * 4);
+        for step in 0u16..8 {
+            samples.extend_from_slice(&[step * 64, 0, 0, 65535]);
+        }
+        let unpack = UnpackState {
+            alignment: 1,
+            flip_y: false,
+            premultiply: false,
+            row_length: 0,
+            skip_pixels: 0,
+            skip_rows: 0,
+            image_height: 0,
+            skip_images: 0,
+        };
+        let bytes = encode_wide_upload(
+            &samples,
+            8,
+            1,
+            8,
+            1,
+            1,
+            kitesurf_webgl::gl::constants::RGBA,
+            kitesurf_webgl::gl::constants::UNSIGNED_INT_2_10_10_10_REV,
+            false,
+            unpack,
+            1 << 20,
+        )
+        .expect("packed upload");
+        assert_eq!(bytes.len(), 8 * 4);
+        let values: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) & 0x3ff)
+            .collect();
+        assert_eq!(values, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        let fallback = quantize_rgba16_to_rgba8(&samples);
+        assert_eq!(&fallback[0..4], &[0, 0, 0, 255]);
     }
 
     #[test]
