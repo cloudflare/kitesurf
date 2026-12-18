@@ -842,6 +842,7 @@ impl Texture {
 mod bound;
 mod convert;
 mod cube_face16;
+mod cube_sample;
 mod fast_level;
 mod sample_3d;
 mod sample_array;
@@ -870,7 +871,7 @@ pub use sample_u8_pot::{resolve_fast_2d, Fast2DUnit};
 
 use bound::*;
 use convert::*;
-use cube_face16::*;
+use cube_sample::*;
 use fast_level::*;
 use sample_3d::*;
 use sample_array::*;

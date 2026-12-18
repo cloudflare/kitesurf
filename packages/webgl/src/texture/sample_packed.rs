@@ -1195,6 +1195,7 @@ pub(super) fn cube_face(rx: f32, ry: f32, rz: f32) -> (usize, f32, f32) {
 }
 
 /// `f32::max` lane-wise: a NaN operand yields the other one, as the scalar projection does.
+#[allow(dead_code)]
 #[inline(always)]
 pub(super) fn max_num(a: Lane4, b: Lane4) -> Lane4 {
     // `Lane4::max` is `pmax` on wasm (`a < b ? b : a`), which returns `a` when `a` is NaN;
@@ -1204,6 +1205,7 @@ pub(super) fn max_num(a: Lane4, b: Lane4) -> Lane4 {
 }
 
 /// [`cube_face`] for four directions at once: `(face, s, t)` per lane, same bits as scalar.
+#[allow(dead_code)]
 #[inline(always)]
 pub(super) fn cube_face_quad(x: Lane4, y: Lane4, z: Lane4) -> (Lane4, Lane4, Lane4) {
     let zero = Lane4::zero();

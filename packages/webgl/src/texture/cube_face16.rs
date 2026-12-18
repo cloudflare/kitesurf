@@ -4,6 +4,8 @@
 
 //! 16-lane cube-map batches: project active quads once, then run the 4-quad POT or F32 kernels.
 
+#![allow(dead_code)]
+
 use super::*;
 
 /// `cube_project_uniform` maps finite major axes to face-local `s`/`t` near `[0, 1]`;

@@ -203,9 +203,6 @@ pub(super) fn sample_cube_16_bound(
     if qm == 0 {
         return;
     }
-    if CUBE_FACE16_BATCH[usize::from(qm & 1)](tex, state, x, y, z, None, qm, out) {
-        return;
-    }
     for q in 0..4 {
         if qm & (1 << q) == 0 {
             continue;
@@ -257,8 +254,9 @@ impl<'a> BoundSamplers<'a> {
     }
 
     /// True when a bound sampler reads exact texels or depth compare values, which a 2x2
-    /// quad-centre sample cannot reconstruct: `NEAREST` filters, shadow compare modes, or
-    /// integer textures.
+    /// quad-centre sample cannot reconstruct: `NEAREST` filters, shadow compare modes,
+    /// integer textures, or array/3D samplers whose implicit LOD reads lane spacing (the
+    /// coarse-VRS 2-pixel bias is only plumbed through the 2D and cube entry points).
     pub fn has_vrs_incompatible_sampler(&self) -> bool {
         self.units.iter().flatten().any(|(tex, state)| {
             state.min_filter == FilterMode::Nearest
@@ -267,6 +265,9 @@ impl<'a> BoundSamplers<'a> {
                 || tex
                     .level_format(0, state.base_level)
                     .is_some_and(TexFormat::is_integer)
+                || (matches!(tex.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D)
+                    && (state.mip_filter != MipFilterMode::None
+                        || state.min_filter != state.mag_filter))
         })
     }
 
@@ -389,10 +390,6 @@ impl<'a> BoundSamplers<'a> {
         if qm == 0 {
             return;
         }
-        if CUBE_FACE16_BATCH[2 + usize::from(qm & 1)](tex, state, x, y, z, Some(lod), qm, out) {
-            swizzle_depth_16(out, tex.depth_red_only(state));
-            return;
-        }
         for q in 0..4 {
             if qm & (1 << q) == 0 {
                 continue;
@@ -502,6 +499,17 @@ impl<'a> BoundSamplers<'a> {
         if qm == 0 {
             return;
         }
+        // An implicit-LOD array sample derives its LOD from the s/t derivatives only; the
+        // layer coordinate selects a layer and never scales the mip footprint.
+        let implicit;
+        let lod = match lod {
+            Some(lod) => Some(lod),
+            None => {
+                let (w, h) = tex.sampled_base_dims(0, state);
+                implicit = implicit_lod_volume(state, (w, h, 1), u, v, None, qm);
+                Some(&implicit)
+            }
+        };
         // One layer for the whole batch is the common CSM/terrain/atlas draw: slice that
         // layer and run the 16-wide kernels on it instead of four scalar lane samples.
         if let Some((levels, _)) = tex.level_window(0, state) {
@@ -600,6 +608,20 @@ impl<'a> BoundSamplers<'a> {
         if qm == 0 {
             return;
         }
+        // An implicit-LOD 3D sample includes the r derivative scaled by the base depth, so
+        // oblique slices minify by the full volume footprint.
+        let implicit;
+        let lod = match lod {
+            Some(lod) => Some(lod),
+            None => {
+                let dims = tex
+                    .level_window(0, state)
+                    .and_then(|(levels, (w, h))| levels.first().map(|l| (w, h, l.depth.max(1))))
+                    .unwrap_or((0, 0, 0));
+                implicit = implicit_lod_volume(state, dims, u, v, Some(w), qm);
+                Some(&implicit)
+            }
+        };
         if sample_3d_batch_fast(tex, state, u, v, w, lod, qm, out) {
             return;
         }

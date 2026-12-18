@@ -2676,3 +2676,404 @@ pub(super) fn texel_fetch_2d_16_flipped_f32_matches_gl_orientation() {
         gl_floats[row].to_bits()
     );
 }
+
+/// 2D trilinear sampling blends the two mip levels at the exact LOD fraction, for both
+/// explicit and implicit (derivative) LODs and the coarse-VRS biased path.
+#[test]
+pub(super) fn cts_trilinear_fraction_blends_adjacent_levels() {
+    let mut tex = Texture::new(TextureTarget::Tex2D);
+    tex.upload_2d(
+        0,
+        0,
+        64,
+        64,
+        TexFormat::Rgba8,
+        TexDataType::UnsignedByte,
+        Some(&[255, 0, 0, 255].repeat(64 * 64)),
+        UnpackParams::default(),
+    )
+    .expect("level0");
+    tex.upload_2d(
+        0,
+        1,
+        32,
+        32,
+        TexFormat::Rgba8,
+        TexDataType::UnsignedByte,
+        Some(&[0, 255, 0, 255].repeat(32 * 32)),
+        UnpackParams::default(),
+    )
+    .expect("level1");
+    let state = SamplerState {
+        min_filter: FilterMode::Linear,
+        mip_filter: MipFilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::Repeat,
+        ..SamplerState::default()
+    };
+    let du = 2.0f32.powf(0.14) / 64.0;
+    let dv = 2.0f32.powf(0.275) / 64.0;
+    let uq = Lane4::from_f32s(0.25, 0.25 + du, 0.25, 0.25 + du);
+    let vq = Lane4::from_f32s(0.25, 0.25, 0.25 + dv, 0.25 + dv);
+    let expected_f = 0.275f32;
+    let explicit = tex.sample_2d_lod(
+        &state,
+        Lane4::splat_f32(0.25),
+        Lane4::splat_f32(0.25),
+        Lane4::splat_f32(expected_f),
+    );
+    let implicit = tex.sample_2d(&state, uq, vq);
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, state));
+    let active = Lane16::all_ones();
+    let mut batch = [Lane16::zero(); 4];
+    bound.sample_2d_16(0, &Lane16([uq; 4]), &Lane16([vq; 4]), &active, &mut batch);
+    for (name, got) in [("explicit", explicit), ("implicit", implicit)] {
+        let r = got[0].to_f32s()[0];
+        let g = got[1].to_f32s()[0];
+        assert!(
+            (r - (1.0 - expected_f)).abs() < 0.01 && (g - expected_f).abs() < 0.01,
+            "{name}: r={r} g={g} expected f={expected_f}"
+        );
+    }
+    let br = batch[0].0[0].to_f32s()[0];
+    let bg = batch[1].0[0].to_f32s()[0];
+    assert!(
+        (br - (1.0 - expected_f)).abs() < 0.01 && (bg - expected_f).abs() < 0.01,
+        "batch: r={br} g={bg} expected f={expected_f}"
+    );
+}
+
+fn cts_grid_level(level: u32, w: u32, h: u32, num_levels: u32) -> Vec<u8> {
+    let step = 0x00ff_ffffu32 / num_levels;
+    let rgb = step * level;
+    let a = [
+        (rgb & 0xff) as u8,
+        ((rgb >> 8) & 0xff) as u8,
+        ((rgb >> 16) & 0xff) as u8,
+        255,
+    ];
+    let b = [
+        ((!rgb) & 0xff) as u8,
+        (((!rgb) >> 8) & 0xff) as u8,
+        (((!rgb) >> 16) & 0xff) as u8,
+        255,
+    ];
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let mx = (x / 4) % 2;
+            let my = (y / 4) % 2;
+            let px = if mx ^ my != 0 { b } else { a };
+            out.extend_from_slice(&px);
+        }
+    }
+    out
+}
+
+fn rep_wrap(c: i32, size: i32) -> i32 {
+    ((c % size) + size) % size
+}
+
+fn ref_linear_level(pixels: &[u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
+    let fi = |x: f32| x - x.floor();
+    let ut = u * w as f32;
+    let vt = v * h as f32;
+    let x0 = (ut - 0.5).floor() as i32;
+    let x1 = x0 + 1;
+    let y0 = (vt - 0.5).floor() as i32;
+    let y1 = y0 + 1;
+    let a = fi(ut - 0.5);
+    let b = fi(vt - 0.5);
+    let px = |x: i32, y: i32| -> [f32; 4] {
+        let ix = rep_wrap(x, w as i32) as usize;
+        let iy = rep_wrap(y, h as i32) as usize;
+        let at = (iy * w as usize + ix) * 4;
+        [
+            pixels[at] as f32 / 255.0,
+            pixels[at + 1] as f32 / 255.0,
+            pixels[at + 2] as f32 / 255.0,
+            pixels[at + 3] as f32 / 255.0,
+        ]
+    };
+    let (p00, p10, p01, p11) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
+    let lerp = |p: f32, q: f32, f: f32| p * (1.0 - f) + q * f;
+    [
+        lerp(lerp(p00[0], p10[0], a), lerp(p01[0], p11[0], a), b),
+        lerp(lerp(p00[1], p10[1], a), lerp(p01[1], p11[1], a), b),
+        lerp(lerp(p00[2], p10[2], a), lerp(p01[2], p11[2], a), b),
+        lerp(lerp(p00[3], p10[3], a), lerp(p01[3], p11[3], a), b),
+    ]
+}
+
+/// CTS grid texture case 2 at LOD 0.275 must match the reference blend, including the
+/// coarse-VRS super-quad lane spacing with its -1 LOD bias. The unbiased control differs.
+#[test]
+pub(super) fn cts_grid_trilinear_matches_reference_on_coarse_vrs() {
+    let num_levels = 7u32;
+    let mut tex = Texture::new(TextureTarget::Tex2D);
+    let mut uploaded = Vec::new();
+    for l in 0..num_levels {
+        let w = (64u32 >> l).max(1);
+        let h = (64u32 >> l).max(1);
+        let bytes = cts_grid_level(l, w, h, num_levels);
+        tex.upload_2d(
+            0,
+            l as usize,
+            w,
+            h,
+            TexFormat::Rgba8,
+            TexDataType::UnsignedByte,
+            Some(&bytes),
+            UnpackParams::default(),
+        )
+        .expect("grid level");
+        uploaded.push((w, h, bytes));
+    }
+    let state = SamplerState {
+        min_filter: FilterMode::Linear,
+        mip_filter: MipFilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::Repeat,
+        ..SamplerState::default()
+    };
+    // Case 2: lodX=0.14, lodY=0.275, offset (-2, -3.7), 64x64 viewport.
+    let lod_x = 2.0f32.powf(0.14);
+    let lod_y = 2.0f32.powf(0.275);
+    let sx = lod_x * 64.0 / 64.0;
+    let sy = lod_y * 64.0 / 64.0;
+    let (ox, oy) = (-2.0f32, -3.7f32);
+    let lod = lod_y.log2(); // 0.275
+    let f = lod - lod.floor();
+    let sample_ref = |u: f32, v: f32| -> [f32; 4] {
+        let t0 = ref_linear_level(&uploaded[0].2, uploaded[0].0, uploaded[0].1, u, v);
+        let t1 = ref_linear_level(&uploaded[1].2, uploaded[1].0, uploaded[1].1, u, v);
+        core::array::from_fn(|c| t0[c] * (1.0 - f) + t1[c] * f)
+    };
+    // Test one GL pixel (px, py) in triangle 0, both explicit and implicit paths.
+    let (px, py) = (10.0f32, 20.0f32);
+    let xf = (px + 0.5) / 64.0;
+    let yf = (py + 0.5) / 64.0;
+    let u = ox + sx * xf;
+    let v = oy + sy * yf;
+    let want = sample_ref(u, v);
+    let got = tex.sample_face_lod(0, u, v, lod, &state);
+    for c in 0..4 {
+        assert!(
+            (got[c] - want[c]).abs() < 0.01,
+            "scalar explicit c{c}: got {} want {}",
+            got[c],
+            want[c]
+        );
+    }
+    let got_lod = tex.sample_2d_lod(
+        &state,
+        Lane4::splat_f32(u),
+        Lane4::splat_f32(v),
+        Lane4::splat_f32(lod),
+    );
+    for c in 0..4 {
+        assert!(
+            (got_lod[c].to_f32s()[0] - want[c]).abs() < 0.01,
+            "quad explicit c{c}: got {} want {}",
+            got_lod[c].to_f32s()[0],
+            want[c]
+        );
+    }
+    // Now implicit coarse VRS: a 4x4 superquad at (sx0, sy0) whose four sub-quad
+    // centres are spaced 2 pixels apart in x and y.
+    let (sx0, sy0) = (0.0f32, 0.0f32);
+    let center_u = |x: f32| ox + sx * (x / 64.0);
+    let center_v = |y: f32| oy + sy * (y / 64.0);
+    let uc = [
+        center_u(sx0 + 1.0),
+        center_u(sx0 + 3.0),
+        center_u(sx0 + 1.0),
+        center_u(sx0 + 3.0),
+    ];
+    let vc = [
+        center_v(sy0 + 1.0),
+        center_v(sy0 + 1.0),
+        center_v(sy0 + 3.0),
+        center_v(sy0 + 3.0),
+    ];
+    let uq = Lane4::from_f32s(uc[0], uc[1], uc[2], uc[3]);
+    let vq = Lane4::from_f32s(vc[0], vc[1], vc[2], vc[3]);
+    let want0 = sample_ref(uc[0], vc[0]);
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, state));
+    bound.set_coarse_lod(true);
+    let mut out = [Lane16::zero(); 4];
+    bound.sample_2d_16(
+        0,
+        &Lane16([uq; 4]),
+        &Lane16([vq; 4]),
+        &Lane16::all_ones(),
+        &mut out,
+    );
+    for c in 0..4 {
+        let g = out[c].0[0].to_f32s()[0];
+        assert!(
+            (g - want0[c]).abs() < 0.01,
+            "coarse implicit c{c}: got {g} want {} (u={} v={})",
+            want0[c],
+            uc[0],
+            vc[0]
+        );
+    }
+    // Negative control: without the coarse bias the LOD is one too high.
+    let mut bound2 = BoundSamplers::new();
+    assert!(bound2.bind(0, &tex, state));
+    let mut out2 = [Lane16::zero(); 4];
+    bound2.sample_2d_16(
+        0,
+        &Lane16([uq; 4]),
+        &Lane16([vq; 4]),
+        &Lane16::all_ones(),
+        &mut out2,
+    );
+    let diff = (0..4).any(|c| (out2[c].0[0].to_f32s()[0] - out[c].0[0].to_f32s()[0]).abs() > 0.01);
+    assert!(diff, "unbiased coarse control should differ");
+}
+
+fn solid_3d(levels: &[(u32, u32, u32, [u8; 4])]) -> Texture {
+    let mut tex = Texture::new(TextureTarget::Tex3D);
+    for (level, &(w, h, d, color)) in levels.iter().enumerate() {
+        tex.upload_3d(
+            level,
+            w,
+            h,
+            d,
+            TexFormat::Rgba8,
+            0x1908,
+            TexDataType::UnsignedByte,
+            Some(&color.repeat((w * h * d) as usize)),
+            UnpackParams::default(),
+        )
+        .expect("3d upload");
+    }
+    tex
+}
+
+fn solid_array(levels: &[(u32, u32, u32, [u8; 4])]) -> Texture {
+    let mut tex = Texture::new(TextureTarget::Tex2DArray);
+    for (level, &(w, h, layers, color)) in levels.iter().enumerate() {
+        tex.upload_3d(
+            level,
+            w,
+            h,
+            layers,
+            TexFormat::Rgba8,
+            0x1908,
+            TexDataType::UnsignedByte,
+            Some(&color.repeat((w * h * layers) as usize)),
+            UnpackParams::default(),
+        )
+        .expect("array upload");
+    }
+    tex
+}
+
+/// `sampler2DArray` implicit LOD must come from the s/t derivatives (never the layer), so
+/// a mip blend at LOD 0.5 returns half level 0 and half level 1, and a flat quad is
+/// magnified to level 0.
+#[test]
+pub(super) fn array_implicit_lod_blends_mips_from_uv_derivatives_only() {
+    let tex = solid_array(&[(4, 4, 2, [255, 0, 0, 255]), (2, 2, 2, [0, 255, 0, 255])]);
+    let state = SamplerState {
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        mip_filter: MipFilterMode::Linear,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::Repeat,
+        ..SamplerState::default()
+    };
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, state));
+    // A sqrt(2) texel step is rho = sqrt(2), so LOD = 0.5.
+    let du = core::f32::consts::SQRT_2 / 4.0;
+    let uq = Lane4::from_f32s(0.25, 0.25 + du, 0.25, 0.25 + du);
+    let vq = Lane4::splat_f32(0.25);
+    // Layer lanes differ by one, proving the layer does not contribute to the LOD.
+    let layer = Lane16([Lane4::from_f32s(0.0, 1.0, 0.0, 1.0); 4]);
+    let (u, v) = (Lane16([uq; 4]), Lane16([vq; 4]));
+    let active = Lane16::all_ones();
+    let mut out = [Lane16::zero(); 4];
+    bound.sample_2d_array_16(0, &u, &v, &layer, &active, &mut out);
+    for lane in 0..4 {
+        let r = out[0].0[0].to_f32s()[lane];
+        let g = out[1].0[0].to_f32s()[lane];
+        assert!((r - 0.5).abs() < 0.01, "array lane {lane} r={r}");
+        assert!((g - 0.5).abs() < 0.01, "array lane {lane} g={g}");
+    }
+    // Negative control: no derivatives magnifies level 0 to pure red.
+    let flat_u = Lane16::splat_f32(0.25);
+    let flat_v = Lane16::splat_f32(0.25);
+    let mut flat = [Lane16::zero(); 4];
+    bound.sample_2d_array_16(0, &flat_u, &flat_v, &Lane16::zero(), &active, &mut flat);
+    assert_eq!(flat[0].0[0].to_f32s()[0], 1.0, "flat array quad is red");
+    assert_eq!(
+        flat[1].0[0].to_f32s()[0],
+        0.0,
+        "flat array quad has no green"
+    );
+}
+
+/// `sampler3D` implicit LOD includes the r derivative scaled by the base depth, so a
+/// depth-only gradient blends mip levels. The 2D-array path must not include it.
+#[test]
+pub(super) fn volume_implicit_lod_includes_depth_derivative() {
+    let tex = solid_3d(&[(4, 4, 4, [255, 0, 0, 255]), (2, 2, 2, [0, 255, 0, 255])]);
+    let state = SamplerState {
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        mip_filter: MipFilterMode::Linear,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::Repeat,
+        wrap_r: WrapMode::Repeat,
+        ..SamplerState::default()
+    };
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, state));
+    // Constant s,t; r steps by sqrt(2)/4 across the vertical lanes, so LOD = 0.5.
+    let dw = core::f32::consts::SQRT_2 / 4.0;
+    let wq = Lane4::from_f32s(0.25, 0.25, 0.25 + dw, 0.25 + dw);
+    let (u, v, w) = (
+        Lane16::splat_f32(0.25),
+        Lane16::splat_f32(0.25),
+        Lane16([wq; 4]),
+    );
+    let active = Lane16::all_ones();
+    let mut out = [Lane16::zero(); 4];
+    bound.sample_3d_16(0, &u, &v, &w, &active, &mut out);
+    for lane in 0..4 {
+        let r = out[0].0[0].to_f32s()[lane];
+        let g = out[1].0[0].to_f32s()[lane];
+        assert!((r - 0.5).abs() < 0.01, "3d lane {lane} r={r}");
+        assert!((g - 0.5).abs() < 0.01, "3d lane {lane} g={g}");
+    }
+    // Negative control: keeping r constant magnifies level 0 to pure red.
+    let flat_w = Lane16::splat_f32(0.25);
+    let mut flat = [Lane16::zero(); 4];
+    bound.sample_3d_16(0, &u, &v, &flat_w, &active, &mut flat);
+    assert_eq!(flat[0].0[0].to_f32s()[0], 1.0, "flat 3d quad is red");
+    assert_eq!(flat[1].0[0].to_f32s()[0], 0.0, "flat 3d quad has no green");
+
+    // The same r-only gradient ignores the depth axis on a 2D array: the layer lanes swap
+    // with no LOD, and the array derives its LOD only from s/t (so the flat quad stays at
+    // level 0 even though its layer coordinate changes between lanes).
+    let array = solid_array(&[(4, 4, 2, [255, 0, 0, 255]), (2, 2, 2, [0, 255, 0, 255])]);
+    let mut ab = BoundSamplers::new();
+    assert!(ab.bind(0, &array, state));
+    let layer = Lane16([Lane4::from_f32s(0.0, 0.0, 1.0, 1.0); 4]);
+    let mut arr = [Lane16::zero(); 4];
+    ab.sample_2d_array_16(0, &u, &v, &layer, &active, &mut arr);
+    assert_eq!(
+        arr[0].0[0].to_f32s()[0],
+        1.0,
+        "layer gradient must not change the array LOD"
+    );
+    assert_eq!(arr[1].0[0].to_f32s()[0], 0.0);
+}

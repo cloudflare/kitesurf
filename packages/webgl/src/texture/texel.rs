@@ -41,8 +41,8 @@ impl SrcFormat {
         match gl {
             0x1903 => Some(Self::Red),
             0x8227 => Some(Self::Rg),
-            0x1907 => Some(Self::Rgb),
-            0x1908 => Some(Self::Rgba),
+            0x1907 | 0x8C40 => Some(Self::Rgb),
+            0x1908 | 0x8C42 => Some(Self::Rgba),
             0x1906 => Some(Self::Alpha),
             0x1909 => Some(Self::Luminance),
             0x190A => Some(Self::LuminanceAlpha),

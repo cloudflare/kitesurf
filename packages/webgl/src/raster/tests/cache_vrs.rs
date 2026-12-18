@@ -1176,12 +1176,14 @@ void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb * 0.75, 1.0); }
 /// parity gate, proving the cube LOD bias on the raster path.
 #[test]
 pub(super) fn vrs_2x2_coarse_lod_matches_the_exact_cubemap_quad() {
+    // Stay inside the +Z face so seamless filtering does not cross the synthetic 0..255
+    // jump between adjacent `rgba_cube` faces on the outer pixel ring.
     const FS: &str = r#"
 precision highp float;
 uniform samplerCube u_cube;
 varying vec2 v_uv;
 void main() {
-    vec3 d = vec3(v_uv * 2.0 - 1.0, 1.0);
+    vec3 d = vec3((v_uv * 2.0 - 1.0) * 0.9, 1.0);
     gl_FragColor = vec4(textureCube(u_cube, d).rgb * 0.75, 1.0);
 }
 "#;

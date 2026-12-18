@@ -4,27 +4,6 @@
 
 use super::*;
 
-/// One lane of `sample_cube_lod`, outlined so the four-lane loop keeps no results in XMMs.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_cube_lod_lane(
-    tex: &Texture,
-    state: &SamplerState,
-    faces: &[usize; 4],
-    ss: &[f32; 4],
-    ts: &[f32; 4],
-    ls: &[f32; 4],
-    out: &mut [[f32; 4]; 4],
-    lane: usize,
-) {
-    let lane = lane & 3;
-    let c = tex.sample_face_lod(faces[lane], ss[lane], ts[lane], ls[lane], state);
-    out[0][lane] = c[0];
-    out[1][lane] = c[1];
-    out[2][lane] = c[2];
-    out[3][lane] = c[3];
-}
-
 /// Samples one image of a level at `(s, t)`, using the level's image stride.
 pub(super) fn sample_layer_level(
     level: &MipLevel,

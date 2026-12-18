@@ -184,6 +184,76 @@ pub(super) fn mip_dim(base: u32, level: u32) -> u32 {
     }
 }
 
+/// Per-quad texel-space `rho_sq` of one volume or array quad: the largest of the four
+/// corner `(du, dv[, dw])` gradient magnitudes, matching `quad_rho_sq_scaled`. `w` is the
+/// third coordinate's quad, or `None` for a 2D-array sample where the layer does not
+/// contribute to the LOD.
+pub(super) fn quad_rho_sq_volume(
+    u: Lane4,
+    v: Lane4,
+    w: Option<Lane4>,
+    width: u32,
+    height: u32,
+    depth: u32,
+) -> f32 {
+    let us = u.to_f32s();
+    let vs = v.to_f32s();
+    let ws = w.map(Lane4::to_f32s);
+    let (sx, sy, sz) = (width as f32, height as f32, depth as f32);
+    let dwx = |top: bool| match &ws {
+        Some(a) if top => (a[1] - a[0]) * sz,
+        Some(a) => (a[3] - a[2]) * sz,
+        None => 0.0,
+    };
+    let dwy = |left: bool| match &ws {
+        Some(a) if left => (a[2] - a[0]) * sz,
+        Some(a) => (a[3] - a[1]) * sz,
+        None => 0.0,
+    };
+    let dux_top = (us[1] - us[0]) * sx;
+    let dux_bot = (us[3] - us[2]) * sx;
+    let dvx_top = (vs[1] - vs[0]) * sy;
+    let dvx_bot = (vs[3] - vs[2]) * sy;
+    let duy_left = (us[2] - us[0]) * sx;
+    let duy_right = (us[3] - us[1]) * sx;
+    let dvy_left = (vs[2] - vs[0]) * sy;
+    let dvy_right = (vs[3] - vs[1]) * sy;
+    let (dwx_top, dwx_bot) = (dwx(true), dwx(false));
+    let (dwy_left, dwy_right) = (dwy(true), dwy(false));
+    let rho_x_top = dux_top * dux_top + dvx_top * dvx_top + dwx_top * dwx_top;
+    let rho_x_bot = dux_bot * dux_bot + dvx_bot * dvx_bot + dwx_bot * dwx_bot;
+    let rho_y_left = duy_left * duy_left + dvy_left * dvy_left + dwy_left * dwy_left;
+    let rho_y_right = duy_right * duy_right + dvy_right * dvy_right + dwy_right * dwy_right;
+    rho_x_top.max(rho_x_bot).max(rho_y_left).max(rho_y_right)
+}
+
+/// Implicit LOD of one quad of a volume or array sample: `0.5 * log2(rho_sq)` with the
+/// sampler's LOD bias and clamps, matching the 2D `sample_2d_mip_16` path. Four lanes of
+/// the returned `Lane16` carry the same quad LOD, one per quad.
+pub(super) fn implicit_lod_volume(
+    state: &SamplerState,
+    dims: (u32, u32, u32),
+    u: &Lane16,
+    v: &Lane16,
+    w: Option<&Lane16>,
+    qm: u8,
+) -> Lane16 {
+    let (width, height, depth) = dims;
+    let lod_for = |q: usize| -> f32 {
+        if qm & (1 << q) == 0 {
+            return 0.0;
+        }
+        let rho_sq = quad_rho_sq_volume(u.0[q], v.0[q], w.map(|w| w.0[q]), width, height, depth);
+        state.clamp_lod(fast_log2_f32(rho_sq) * 0.5 + state.lod_bias)
+    };
+    Lane16([
+        Lane4::splat_f32(lod_for(0)),
+        Lane4::splat_f32(lod_for(1)),
+        Lane4::splat_f32(lod_for(2)),
+        Lane4::splat_f32(lod_for(3)),
+    ])
+}
+
 /// `floor(log2(max_dim)) + 1`: the most mip levels a `max_dim`-sized image may declare.
 pub(super) fn max_mip_levels(max_dim: u32) -> usize {
     if max_dim == 0 {
@@ -1082,5 +1152,27 @@ pub(super) fn f32_to_f16_bits(bits: u32) -> u16 {
         sub as u16
     } else {
         normal as u16
+    }
+}
+
+#[cfg(test)]
+mod volume_lod_tests {
+    use super::*;
+
+    fn quad(u: Lane4, v: Lane4, w: Option<Lane4>) -> f32 {
+        quad_rho_sq_volume(u, v, w, 1, 1, 1)
+    }
+
+    #[test]
+    fn volume_rho_includes_depth_only_when_given() {
+        let flat = Lane4::splat_f32(0.5);
+        let u = Lane4::from_f32s(0.0, 0.25, 0.0, 0.25);
+        let v = flat;
+        let w = Lane4::from_f32s(0.0, 0.0, 0.75, 0.75);
+        // `u` steps by 0.25 texel in x; `w` steps by 0.75 in y.
+        assert_eq!(quad(u, v, None), 0.25 * 0.25);
+        assert_eq!(quad(u, v, Some(w)), 0.75 * 0.75);
+        // Negative control: a 2D-array quad must ignore the layer coordinate.
+        assert_eq!(quad(u, v, None), 0.0625);
     }
 }

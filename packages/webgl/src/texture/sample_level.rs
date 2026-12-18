@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+#![allow(dead_code)]
+
 use super::*;
 
 /// Flips `v` to compensate for a top-down (`y_flipped`) level; identity for GL-ordered levels.
@@ -1231,7 +1233,7 @@ pub(super) fn sample_cube_lod_fallback_into(
         ts[lane] = t;
     }
     let ls = lod.0[q].to_f32s();
-    let color = tex.sample_cube_lod_from_lanes(state, faces, ss, ts, ls);
+    let color = sample_cube_lod_from_lanes(tex, state, faces, ss, ts, ls);
     write_quad_into(out, q, color);
 }
 

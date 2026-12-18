@@ -280,9 +280,10 @@ pub(super) fn cube_explicit_lod(
         ss[lane] = s;
         ts[lane] = t;
     }
-    let s_lane = Lane4::from_f32s(ss[0], ss[1], ss[2], ss[3]);
-    let t_lane = Lane4::from_f32s(ts[0], ts[1], ts[2], ts[3]);
-    let ls = quad_lod(s_lane, t_lane, w, h).to_f32s();
+    let x = Lane4::from_f32s(xs[0], xs[1], xs[2], xs[3]);
+    let y = Lane4::from_f32s(ys[0], ys[1], ys[2], ys[3]);
+    let z = Lane4::from_f32s(zs[0], zs[1], zs[2], zs[3]);
+    let ls = cube_implicit_lod_quad(state, w, h, x, y, z).to_f32s();
     let mut out = [[0.0f32; 4]; 4];
     for lane in 0..4 {
         let c = tex.sample_face_lod(faces[lane], ss[lane], ts[lane], ls[lane], state);
@@ -1010,11 +1011,11 @@ pub(super) fn sample_cube_cross_face_seam_still_samples_both_faces() {
             .upload_2d(
                 face,
                 0,
-                1,
-                1,
+                8,
+                8,
                 TexFormat::Rgba8,
                 TexDataType::UnsignedByte,
-                Some(color),
+                Some(&color.repeat(64)),
                 UnpackParams::default(),
             )
             .expect("solid face");

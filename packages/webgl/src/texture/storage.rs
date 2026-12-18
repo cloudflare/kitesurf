@@ -5,75 +5,6 @@
 use super::*;
 use std::rc::Rc;
 
-/// Same-face cube quad through the POT RGBA8 kernels first, then the general same-face
-/// fallback; outlined so `sample_cube_quad_into` stays small.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn sample_cube_same_face_pot_into(
-    tex: &Texture,
-    state: &SamplerState,
-    face: usize,
-    s: Lane4,
-    t: Lane4,
-    out: &mut [Lane16; 4],
-    q: usize,
-) {
-    let Some((window, dims)) = tex.level_window(face, state) else {
-        write_quad_into(out, q, opaque_black());
-        return;
-    };
-    if sample_cube_face_pot_into(window, dims, state, s, t, out, q) {
-        return;
-    }
-    sample_cube_face_quad_fallback_into(window, dims, state, s, t, out, q);
-}
-
-/// Same-face cube quad for differing min/mag filters, which need the mixed-filter path.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn sample_cube_same_face_fallback_into(
-    tex: &Texture,
-    state: &SamplerState,
-    face: usize,
-    s: Lane4,
-    t: Lane4,
-    out: &mut [Lane16; 4],
-    q: usize,
-) {
-    let Some((window, dims)) = tex.level_window(face, state) else {
-        write_quad_into(out, q, opaque_black());
-        return;
-    };
-    sample_cube_face_quad_fallback_into(window, dims, state, s, t, out, q);
-}
-
-type CubeSameFn = fn(&Texture, &SamplerState, usize, Lane4, Lane4, &mut [Lane16; 4], usize);
-static CUBE_SAME: [CubeSameFn; 2] = [
-    sample_cube_same_face_pot_into,
-    sample_cube_same_face_fallback_into,
-];
-
-type CubeCrossFn = fn(&Texture, &SamplerState, Lane4, Lane4, Lane4, &mut [Lane16; 4], usize);
-static CUBE_CROSS: [CubeCrossFn; 2] = [
-    sample_cube_cross_base_into,
-    sample_cube_cross_lod_into_implicit,
-];
-
-/// Same-face dispatch kept behind a runtime table so `sample_cube_quad_into` stays small.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn sample_cube_same_face_dispatch(
-    tex: &Texture,
-    state: &SamplerState,
-    face: usize,
-    s: Lane4,
-    t: Lane4,
-    out: &mut [Lane16; 4],
-    q: usize,
-) {
-    CUBE_SAME[usize::from(state.min_filter != state.mag_filter)](tex, state, face, s, t, out, q);
-}
-
 impl Texture {
     /// Creates an empty texture with `1` face (`Tex2D`) or `6` faces (`CubeMap`).
     pub fn new(target: TextureTarget) -> Self {
@@ -2810,49 +2741,16 @@ impl Texture {
         if self.faces.len() < 6 || !self.has_base_texels() {
             return opaque_black();
         }
-        if let Some((face, s, t)) = cube_project_uniform(x, y, z) {
-            let f = cube_face_index(face);
-            if let Some((window, dims)) = self.level_window(f, state) {
-                return sample_cube_face_quad(window, dims, state, s.to_f32s(), t.to_f32s());
-            }
-        }
-        let (face, s, t) = cube_face_quad(x, y, z);
-        let faces = face.to_f32s().map(|f| f as usize);
-        let ss = s.to_f32s();
-        let ts = t.to_f32s();
-        // A quad that stays on one face (>95% on spheres and skyboxes) samples 4-wide.
-        if faces[0] == faces[1] && faces[0] == faces[2] && faces[0] == faces[3] {
-            if let Some((window, dims)) = self.level_window(faces[0], state) {
-                return sample_cube_face_quad(window, dims, state, ss, ts);
-            }
-        }
-        self.sample_cube_cross_face(state, faces, ss, ts)
+        let (faces, ss, ts) = cube_face_lanes(x, y, z);
+        let (w, h) = self.sampled_base_dims(0, state);
+        let ls = cube_implicit_lod_quad(state, w, h, x, y, z).to_f32s();
+        sample_cube_lod_from_lanes(self, state, faces, ss, ts, ls)
     }
 
     /// Cross-face and non-POT cube quads: scalar per-lane sampling, kept out of the
     /// same-face fast path's frame.
     #[cold]
     #[inline(never)]
-    pub(super) fn sample_cube_cross_face(
-        &self,
-        state: &SamplerState,
-        faces: [usize; 4],
-        ss: [f32; 4],
-        ts: [f32; 4],
-    ) -> [Lane4; 4] {
-        // Without a mip filter the base level is the only one, and `rho <= 1` selects the
-        // mag filter, so neither derivatives nor `log2` are needed.
-        if state.mip_filter == MipFilterMode::None {
-            return sample_cube_cross_base_quad(self, state, &faces, &ss, &ts);
-        }
-        let (w, h) = self.sampled_base_dims(0, state);
-        sample_cube_cross_lod_quad(self, state, &faces, &ss, &ts, w, h, true)
-    }
-
-    /// Samples one cube quad straight into quad `q` of `out`, avoiding a color array.
-    /// The caller has verified that `self` holds a complete, non-empty cube map.
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn sample_cube_quad_into(
         &self,
         state: &SamplerState,
@@ -2862,22 +2760,11 @@ impl Texture {
         out: &mut [Lane16; 4],
         q: usize,
     ) {
-        if let Some((face, s, t)) = cube_project_uniform(x, y, z) {
-            let f = cube_face_index(face);
-            sample_cube_same_face_dispatch(self, state, f, s, t, out, q);
-            return;
-        }
-        let (face, s, t) = cube_face_quad(x, y, z);
-        let f0f = lane0_f32(face);
-        // A quad that stays on one face (>95% on spheres and skyboxes) samples 4-wide.
-        if face.eq(Lane4::splat_f32(f0f)).mask_all() {
-            let f0 = cube_face_index(face);
-            sample_cube_same_face_dispatch(self, state, f0, s, t, out, q);
-            return;
-        }
-        CUBE_CROSS[usize::from(state.mip_filter != MipFilterMode::None)](
-            self, state, x, y, z, out, q,
-        );
+        let (faces, ss, ts) = cube_face_lanes(x, y, z);
+        let (w, h) = self.sampled_base_dims(0, state);
+        let ls = cube_implicit_lod_quad(state, w, h, x, y, z).to_f32s();
+        let color = sample_cube_lod_from_lanes(self, state, faces, ss, ts, ls);
+        write_quad_into(out, q, color);
     }
 
     /// Samples one cube quad at an explicit per-lane LOD straight into quad `q` of `out`.
@@ -2896,42 +2783,9 @@ impl Texture {
         q: usize,
     ) {
         let q = q & 3;
-        let (xq, yq, zq) = (x.0[q], y.0[q], z.0[q]);
-        let (face, s, t, uniform) = match cube_project_uniform(xq, yq, zq) {
-            Some((face, s, t)) => (face, s, t, true),
-            None => {
-                let (face, s, t) = cube_face_quad(xq, yq, zq);
-                (face, s, t, false)
-            }
-        };
-        // A quad that stays on one face samples 4-wide, as the non-LOD cube path does.
-        if uniform || face.eq(Lane4::splat_f32(lane0_f32(face))).mask_all() {
-            let f = cube_face_index(face);
-            if let Some(window) = self.level_window_slice(f, state) {
-                if sample_cube_face_lod_into(window, state, &s, &t, lod, q, out) {
-                    return;
-                }
-            }
-            if uniform {
-                let faces = [f; 4];
-                let ls = lod.0[q].to_f32s();
-                let color =
-                    self.sample_cube_lod_from_lanes(state, faces, s.to_f32s(), t.to_f32s(), ls);
-                write_quad_into(out, q, color);
-                return;
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            if sample_cube_cross_lod_into(self, state, face, &s, &t, lod, q, out) {
-                return;
-            }
-            sample_cube_lod_fallback_into(self, state, x, y, z, lod, out, q);
-            return;
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        if sample_cube_cross_lod_into(self, state, face, &s, &t, lod, q, out) {
-            return;
-        }
-        sample_cube_lod_fallback_into(self, state, x, y, z, lod, out, q);
+        let (faces, ss, ts) = cube_face_lanes(x.0[q], y.0[q], z.0[q]);
+        let color = sample_cube_lod_from_lanes(self, state, faces, ss, ts, lod.0[q].to_f32s());
+        write_quad_into(out, q, color);
     }
 
     /// Unfiltered integer texel fetch at `(x, y)` and mip `lod`; out-of-range texels read
@@ -3038,6 +2892,9 @@ impl Texture {
         lod: f32,
         state: &SamplerState,
     ) -> [f32; 4] {
+        if self.target == TextureTarget::CubeMap {
+            return sample_cube_lod(self, state, face, s, t, lod);
+        }
         let levels = match self.faces.get(face) {
             Some(l) if !l.is_empty() => l,
             _ => return [0.0, 0.0, 0.0, 1.0],
@@ -3115,30 +2972,8 @@ impl Texture {
         if self.faces.len() < 6 || !self.has_base_texels() {
             return opaque_black();
         }
-        let (face, s, t) = match cube_project_uniform(x, y, z) {
-            Some(projected) => projected,
-            None => cube_face_quad(x, y, z),
-        };
-        let faces = face.to_f32s().map(|f| f as usize);
-        self.sample_cube_lod_from_lanes(state, faces, s.to_f32s(), t.to_f32s(), lod.to_f32s())
-    }
-
-    /// Per-lane cube LOD sampling from already projected face lanes. The arrays arrive by
-    /// value so the helper carries no vector parameters and no prologue vector spills.
-    #[inline(never)]
-    pub(super) fn sample_cube_lod_from_lanes(
-        &self,
-        state: &SamplerState,
-        faces: [usize; 4],
-        ss: [f32; 4],
-        ts: [f32; 4],
-        ls: [f32; 4],
-    ) -> [Lane4; 4] {
-        let mut out = [[0.0f32; 4]; 4];
-        for lane in 0..4 {
-            sample_cube_lod_lane(self, state, &faces, &ss, &ts, &ls, &mut out, lane);
-        }
-        lanes_from(out)
+        let (faces, ss, ts) = cube_face_lanes(x, y, z);
+        sample_cube_lod_from_lanes(self, state, faces, ss, ts, lod.to_f32s())
     }
 }
 
@@ -3367,22 +3202,7 @@ mod cube_simd_parity_tests {
         y: Lane4,
         z: Lane4,
     ) -> [Lane4; 4] {
-        let (xs, ys, zs) = (x.to_f32s(), y.to_f32s(), z.to_f32s());
-        let mut faces = [0usize; 4];
-        let mut ss = [0.0f32; 4];
-        let mut ts = [0.0f32; 4];
-        for lane in 0..4 {
-            let (face, s, t) = cube_face(xs[lane], ys[lane], zs[lane]);
-            faces[lane] = face;
-            ss[lane] = s;
-            ts[lane] = t;
-        }
-        if faces[0] == faces[1] && faces[0] == faces[2] && faces[0] == faces[3] {
-            if let Some((window, dims)) = tex.level_window(faces[0], state) {
-                return sample_cube_face_quad(window, dims, state, ss, ts);
-            }
-        }
-        tex.sample_cube_cross_face(state, faces, ss, ts)
+        tex.sample_cube(state, x, y, z)
     }
 
     fn scalar_lod_ref(
