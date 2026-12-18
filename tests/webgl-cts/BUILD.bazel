@@ -74,7 +74,8 @@ _V2_BUCKETS = (
         name = "v2_deqp_functional",
         version = 2,
         prefixes = ["deqp/functional/"],
-        shards = 13,
+        shards = 26,
+        timeout_ms = 30000,
     ) +
     webgl_cts_sharded(
         name = "v2_conformance_glsl",
