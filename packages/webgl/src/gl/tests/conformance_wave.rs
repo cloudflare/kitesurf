@@ -643,7 +643,7 @@ fn uniform_setters_and_bind_attrib_location_validate_errors() {
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     assert_eq!(ctx.get_uniform(prog, u_f), Some(ParameterValue::Float(2.0)));
     assert_eq!(ctx.get_uniform(prog, u_i), Some(ParameterValue::Int(7)));
-    assert_eq!(ctx.get_uniform(prog, u_u), Some(ParameterValue::Int(9)));
+    assert_eq!(ctx.get_uniform(prog, u_u), Some(ParameterValue::Uint(9)));
 }
 
 #[test]
@@ -1282,7 +1282,7 @@ void main() { c = vec4(1.0); }"#;
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     assert_eq!(
         ctx.get_uniform(p, uvec4_f),
-        Some(ParameterValue::Ints(vec![1, 2, 3, 4]))
+        Some(ParameterValue::Uints(vec![1, 2, 3, 4]))
     );
     ctx.uniform4iv(uvec4_f, &[1, 2, 3, 4]);
     assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);

@@ -120,7 +120,7 @@ pub(super) const MAX_UNIFORM_BLOCK_SIZE: i32 = 16_384;
 pub(super) const UNIFORM_BUFFER_OFFSET_ALIGNMENT: i32 = 256;
 
 /// `MAX_TEXTURE_LOD_BIAS` reported by `getParameter`.
-pub(super) const MAX_TEXTURE_LOD_BIAS: f32 = 2.0;
+pub(super) const MAX_TEXTURE_LOD_BIAS: f32 = 16.0;
 
 /// `MAX_TEXTURE_MAX_ANISOTROPY_EXT` reported by `getParameter`, above the `2.0` floor.
 pub(super) const MAX_ANISOTROPY: f32 = 16.0;
@@ -298,6 +298,7 @@ impl GlQuality {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ParameterValue {
     Int(i32),
+    Uint(u32),
     Ints(Vec<i32>),
     Uints(Vec<u32>),
     Float(f32),

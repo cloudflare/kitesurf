@@ -948,6 +948,16 @@ impl GlContext {
                 ParameterValue::BoolArray(values.iter().map(|&value| value != 0.0).collect())
             });
         }
+        if matches!(
+            entry.ty,
+            GlType::UInt | GlType::UVec2 | GlType::UVec3 | GlType::UVec4
+        ) {
+            return Some(if count == 1 {
+                ParameterValue::Uint(values[0] as i64 as u32)
+            } else {
+                ParameterValue::Uints(values.iter().map(|&value| value as i64 as u32).collect())
+            });
+        }
         if is_integer_type(entry.ty) {
             return Some(if count == 1 {
                 ParameterValue::Int(values[0] as i32)

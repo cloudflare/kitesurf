@@ -2438,6 +2438,7 @@ impl DomHandle {
 fn parameter_to_js(value: ParameterValue) -> JsValue {
     match value {
         ParameterValue::Int(value) => JsValue::from_f64(value as f64),
+        ParameterValue::Uint(value) => JsValue::from_f64(value as f64),
         ParameterValue::Ints(values) => js_sys::Int32Array::from(values.as_slice()).into(),
         ParameterValue::Uints(values) => js_sys::Uint32Array::from(values.as_slice()).into(),
         ParameterValue::Float(value) => JsValue::from_f64(value as f64),
