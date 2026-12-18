@@ -127,7 +127,7 @@ fn client_texel_bytes(format: u32, ty: TexDataType) -> usize {
         | constants::RED
         | constants::RED_INTEGER => 1,
         constants::LUMINANCE_ALPHA | constants::RG | constants::RG_INTEGER => 2,
-        constants::RGB | constants::RGB_INTEGER => 3,
+        constants::RGB | constants::RGB_INTEGER | constants::SRGB_EXT => 3,
         _ => 4,
     };
     let (comp_bytes, packed) = match ty {

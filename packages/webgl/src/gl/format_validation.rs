@@ -822,13 +822,16 @@ pub(super) fn validate_renderbuffer_internal_format(
                 Err(constants::INVALID_ENUM)
             };
         }
-        if matches!(
-            internal_fmt,
-            constants::R8_SNORM
-                | constants::RG8_SNORM
-                | constants::RGB8_SNORM
-                | constants::RGBA8_SNORM
-        ) {
+        // WebGL 1 exposes only the unsized half-float renderbuffer formats through
+        // EXT_color_buffer_half_float; sized ES 3.0 float and integer formats stay invalid.
+        if matches!(internal_fmt, constants::RGBA16F | constants::RGB16F) {
+            return if ext.ext_color_buffer_half_float {
+                Ok(())
+            } else {
+                Err(constants::INVALID_ENUM)
+            };
+        }
+        if is_wide_color_internal_format(internal_fmt) {
             return Err(constants::INVALID_ENUM);
         }
         return if renderbuffer_format(internal_fmt).is_some() {

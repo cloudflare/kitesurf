@@ -3907,3 +3907,444 @@ fn draw_rejects_two_sampler_types_on_one_texture_unit() {
     ctx.draw_arrays(constants::TRIANGLES, 0, 3);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
+
+fn encode_indices(values: &[u32], ty: u32) -> Vec<u8> {
+    match ty {
+        constants::UNSIGNED_BYTE => values.iter().map(|&value| value as u8).collect(),
+        constants::UNSIGNED_SHORT => values
+            .iter()
+            .flat_map(|&value| (value as u16).to_le_bytes())
+            .collect(),
+        _ => values
+            .iter()
+            .flat_map(|&value| value.to_le_bytes())
+            .collect(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tf_indexed_case(
+    ctx: &mut GlContext,
+    prog: u32,
+    vbo: u32,
+    ebo: u32,
+    primitive: u32,
+    begin_mode: u32,
+    ty: u32,
+    values: &[u32],
+    expected: &[f32],
+) {
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    ctx.enable_vertex_attrib_array(0);
+    ctx.vertex_attrib_pointer(0, 1, constants::FLOAT, false, 0, 0);
+    let indices = encode_indices(values, ty);
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, ebo);
+    ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &indices);
+    let out = ctx.create_buffer();
+    ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, out);
+    ctx.buffer_data_zeroed(
+        constants::TRANSFORM_FEEDBACK_BUFFER,
+        expected.len().max(1) * 4 + 64,
+    );
+    let tf = ctx.create_transform_feedback();
+    ctx.bind_transform_feedback(constants::TRANSFORM_FEEDBACK, tf);
+    ctx.bind_buffer_base(constants::TRANSFORM_FEEDBACK_BUFFER, 0, out);
+    ctx.use_program(prog);
+    ctx.enable(constants::RASTERIZER_DISCARD);
+    ctx.begin_transform_feedback(begin_mode);
+    let count = match ty {
+        constants::UNSIGNED_BYTE => indices.len(),
+        constants::UNSIGNED_SHORT => indices.len() / 2,
+        _ => indices.len() / 4,
+    };
+    assert!(ctx.read_indices(ty, 0, count), "read indices");
+    ctx.draw_scratch_indices(
+        PrimitiveMode::from_gl(primitive).expect("primitive"),
+        0,
+        1,
+        false,
+    );
+    assert_eq!(
+        ctx.get_error(),
+        constants::NO_ERROR,
+        "primitive {primitive:#x}"
+    );
+    ctx.end_transform_feedback();
+    ctx.disable(constants::RASTERIZER_DISCARD);
+    ctx.bind_transform_feedback(constants::TRANSFORM_FEEDBACK, 0);
+    let got = read_tf_floats(ctx, out, expected.len());
+    assert_eq!(got, expected, "primitive {primitive:#x}");
+}
+
+fn tf_points_draw(ctx: &mut GlContext, prog: u32, count: i32, read_floats: usize) -> Vec<f32> {
+    let out = ctx.create_buffer();
+    ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, out);
+    ctx.buffer_data_zeroed(constants::TRANSFORM_FEEDBACK_BUFFER, read_floats * 4 + 64);
+    let tf = ctx.create_transform_feedback();
+    ctx.bind_transform_feedback(constants::TRANSFORM_FEEDBACK, tf);
+    ctx.bind_buffer_base(constants::TRANSFORM_FEEDBACK_BUFFER, 0, out);
+    ctx.use_program(prog);
+    ctx.enable(constants::RASTERIZER_DISCARD);
+    ctx.begin_transform_feedback(constants::POINTS);
+    ctx.draw_arrays(constants::POINTS, 0, count);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.end_transform_feedback();
+    ctx.disable(constants::RASTERIZER_DISCARD);
+    ctx.bind_transform_feedback(constants::TRANSFORM_FEEDBACK, 0);
+    read_tf_floats(ctx, out, read_floats)
+}
+
+fn assert_floats_close(got: &[f32], want: &[f32]) {
+    assert_eq!(got.len(), want.len(), "got {got:?} want {want:?}");
+    for (g, w) in got.iter().zip(want) {
+        assert!((g - w).abs() <= 1e-6, "got {got:?} want {want:?}");
+    }
+}
+
+#[test]
+fn webgl2_primitive_restart_resets_each_primitive_mode() {
+    let mut ctx = context(GlApi::WebGl2);
+    let vs = "#version 300 es\nprecision highp float;\n\
+        layout(location = 0) in float a_id;\nout float out_id;\n\
+        void main(){ out_id = a_id; gl_Position = vec4(0.0); }";
+    let prog = tf_program(&mut ctx, vs, &["out_id"], constants::SEPARATE_ATTRIBS);
+    let vbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    let ids: Vec<u8> = (0..10u32)
+        .flat_map(|value| (value as f32).to_le_bytes())
+        .collect();
+    ctx.buffer_data(constants::ARRAY_BUFFER, &ids);
+    let ebo = ctx.create_buffer();
+    let restart = 0xFFu32;
+    let cases: [(&[u32], u32, u32, &[f32]); 7] = [
+        (
+            &[0, restart, 1, restart, restart, 2, restart],
+            constants::POINTS,
+            constants::POINTS,
+            &[0.0, 1.0, 2.0],
+        ),
+        (
+            &[0, restart, 1, 2, restart, 3, 4, 5, restart, 6],
+            constants::LINES,
+            constants::LINES,
+            &[1.0, 2.0, 3.0, 4.0],
+        ),
+        (
+            &[0, restart, 1, 2, restart, 3, 4, 5],
+            constants::LINE_STRIP,
+            constants::LINES,
+            &[1.0, 2.0, 3.0, 4.0, 4.0, 5.0],
+        ),
+        (
+            &[0, 1, restart, 2, 3, 4, restart, 5],
+            constants::LINE_LOOP,
+            constants::LINES,
+            &[0.0, 1.0, 1.0, 0.0, 2.0, 3.0, 3.0, 4.0, 4.0, 2.0],
+        ),
+        (
+            &[0, 1, restart, 2, 3, 4, restart, 5, 6, 7, 0],
+            constants::TRIANGLES,
+            constants::TRIANGLES,
+            &[2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+        ),
+        (
+            &[0, 1, 2, restart, 3, 4, 5, restart, 6, 7],
+            constants::TRIANGLE_STRIP,
+            constants::TRIANGLES,
+            &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+        ),
+        (
+            &[0, 1, 2, restart, 3, 4, 5, restart, 6, 7, 8, 9],
+            constants::TRIANGLE_FAN,
+            constants::TRIANGLES,
+            &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 6.0, 8.0, 9.0],
+        ),
+    ];
+    for (values, primitive, begin_mode, expected) in cases {
+        run_tf_indexed_case(
+            &mut ctx,
+            prog,
+            vbo,
+            ebo,
+            primitive,
+            begin_mode,
+            constants::UNSIGNED_BYTE,
+            values,
+            expected,
+        );
+    }
+}
+
+#[test]
+fn webgl2_primitive_restart_sentinels_match_index_width() {
+    let mut ctx = context(GlApi::WebGl2);
+    let vs = "#version 300 es\nprecision highp float;\n\
+        layout(location = 0) in float a_id;\nout float out_id;\n\
+        void main(){ out_id = a_id; gl_Position = vec4(0.0); }";
+    let prog = tf_program(&mut ctx, vs, &["out_id"], constants::SEPARATE_ATTRIBS);
+    let vbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    let ids: Vec<u8> = (0..4u32)
+        .flat_map(|value| (value as f32).to_le_bytes())
+        .collect();
+    ctx.buffer_data(constants::ARRAY_BUFFER, &ids);
+    let ebo = ctx.create_buffer();
+    for (ty, restart) in [
+        (constants::UNSIGNED_BYTE, 0xFFu32),
+        (constants::UNSIGNED_SHORT, 0xFFFFu32),
+        (constants::UNSIGNED_INT, u32::MAX),
+    ] {
+        run_tf_indexed_case(
+            &mut ctx,
+            prog,
+            vbo,
+            ebo,
+            constants::POINTS,
+            constants::POINTS,
+            ty,
+            &[0, restart, 1, restart, restart, 2, restart],
+            &[0.0, 1.0, 2.0],
+        );
+    }
+    // A restart sentinel beyond the vertex buffer must not fail draw bounds validation.
+    let small = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, small);
+    let ids: Vec<u8> = (0..3u32)
+        .flat_map(|value| (value as f32).to_le_bytes())
+        .collect();
+    ctx.buffer_data(constants::ARRAY_BUFFER, &ids);
+    ctx.enable_vertex_attrib_array(0);
+    ctx.vertex_attrib_pointer(0, 1, constants::FLOAT, false, 0, 0);
+    ctx.use_program(prog);
+    ctx.enable(constants::RASTERIZER_DISCARD);
+    for (ty, restart) in [
+        (constants::UNSIGNED_BYTE, 0xFFu32),
+        (constants::UNSIGNED_SHORT, 0xFFFFu32),
+        (constants::UNSIGNED_INT, u32::MAX),
+    ] {
+        let indices = encode_indices(&[0, restart, 1, restart, 2], ty);
+        ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, ebo);
+        ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &indices);
+        let count = match ty {
+            constants::UNSIGNED_BYTE => indices.len(),
+            constants::UNSIGNED_SHORT => indices.len() / 2,
+            _ => indices.len() / 4,
+        } as i32;
+        ctx.draw_elements(constants::POINTS, count, ty, 0);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR, "type {ty:#x}");
+        ctx.draw_elements_instanced(constants::POINTS, count, ty, 0, 1);
+        assert_eq!(
+            ctx.get_error(),
+            constants::NO_ERROR,
+            "instanced type {ty:#x}"
+        );
+        ctx.draw_range_elements(constants::POINTS, 0, 2, count, ty, 0);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR, "range type {ty:#x}");
+    }
+    // Negative control: a non-sentinel out-of-range unsigned int still fails bounds validation.
+    let indices = encode_indices(&[0, 0xFFFF_FFFE], constants::UNSIGNED_INT);
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, ebo);
+    ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &indices);
+    ctx.draw_elements(constants::POINTS, 2, constants::UNSIGNED_INT, 0);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+}
+
+fn points_program(ctx: &mut GlContext) -> u32 {
+    let (vs, fs) = if ctx.api == GlApi::WebGl2 {
+        (
+            "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
+             void main(){ gl_PointSize = 1.0; gl_Position = vec4(a_pos, 0.0, 1.0); }",
+            "#version 300 es\nprecision mediump float;\nout vec4 fragColor;\n\
+             void main(){ fragColor = vec4(1.0, 0.0, 0.0, 1.0); }",
+        )
+    } else {
+        (
+            "precision highp float;\nattribute vec2 a_pos;\n\
+             void main(){ gl_PointSize = 1.0; gl_Position = vec4(a_pos, 0.0, 1.0); }",
+            "precision mediump float;\n\
+             void main(){ gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }",
+        )
+    };
+    link(ctx, vs, fs)
+}
+
+fn render_indexed_point(ctx: &mut GlContext) -> bool {
+    let prog = points_program(ctx);
+    let vbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    let mut vertices = Vec::new();
+    for _ in 0..256u32 {
+        vertices.extend_from_slice(&0.0f32.to_le_bytes());
+        vertices.extend_from_slice(&0.0f32.to_le_bytes());
+    }
+    ctx.buffer_data(constants::ARRAY_BUFFER, &vertices);
+    let vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(vao);
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    ctx.enable_vertex_attrib_array(0);
+    ctx.vertex_attrib_pointer(0, 2, constants::FLOAT, false, 0, 0);
+    let ebo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, ebo);
+    let indices = vec![0xFFu8; 256];
+    ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &indices);
+    ctx.use_program(prog);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_elements(constants::POINTS, 1, constants::UNSIGNED_BYTE, 255);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.read_pixels(0, 0, 8, 8)
+        .chunks_exact(4)
+        .any(|pixel| pixel[0] != 0)
+}
+
+#[test]
+fn webgl1_does_not_enable_fixed_index_primitive_restart() {
+    let mut webgl1 = context(GlApi::WebGl1);
+    assert!(
+        render_indexed_point(&mut webgl1),
+        "WebGL 1 must draw index 0xFF as a normal vertex"
+    );
+    let mut webgl2 = context(GlApi::WebGl2);
+    assert!(
+        !render_indexed_point(&mut webgl2),
+        "WebGL 2 must treat index 0xFF as a restart sentinel"
+    );
+}
+
+#[test]
+fn packed_2_10_10_10_vertex_attributes_unpack_and_normalize() {
+    let mut ctx = context(GlApi::WebGl2);
+    let vs = "#version 300 es\nprecision highp float;\n\
+        layout(location = 0) in vec4 a_packed;\nout vec4 out_data;\n\
+        void main(){ out_data = a_packed; gl_Position = vec4(0.0); }";
+    let prog = tf_program(&mut ctx, vs, &["out_data"], constants::SEPARATE_ATTRIBS);
+    let words = [0xE000_03FFu32, 0x9FF8_03FFu32];
+    let data: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let vbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    ctx.buffer_data(constants::ARRAY_BUFFER, &data);
+    ctx.enable_vertex_attrib_array(0);
+
+    ctx.vertex_attrib_pointer(0, 4, constants::UNSIGNED_INT_2_10_10_10_REV, false, 0, 0);
+    let got = tf_points_draw(&mut ctx, prog, 2, 8);
+    assert_eq!(
+        got,
+        vec![1023.0, 0.0, 512.0, 3.0, 1023.0, 512.0, 511.0, 2.0],
+        "packed unsigned words must unpack at the tight 4-byte default stride"
+    );
+
+    ctx.vertex_attrib_pointer(0, 4, constants::UNSIGNED_INT_2_10_10_10_REV, true, 0, 0);
+    let got = tf_points_draw(&mut ctx, prog, 2, 8);
+    let want = [
+        1.0f32,
+        0.0,
+        512.0 / 1023.0,
+        1.0,
+        1.0,
+        512.0 / 1023.0,
+        511.0 / 1023.0,
+        2.0 / 3.0,
+    ];
+    assert_floats_close(&got, &want);
+
+    ctx.vertex_attrib_pointer(0, 4, constants::INT_2_10_10_10_REV, false, 0, 0);
+    let got = tf_points_draw(&mut ctx, prog, 2, 8);
+    assert_eq!(
+        got,
+        vec![-1.0, 0.0, -512.0, -1.0, -1.0, -512.0, 511.0, -2.0],
+        "packed signed words must sign-extend all four fields"
+    );
+
+    ctx.vertex_attrib_pointer(0, 4, constants::INT_2_10_10_10_REV, true, 0, 0);
+    let got = tf_points_draw(&mut ctx, prog, 2, 8);
+    let want = [-1.0 / 511.0, 0.0, -1.0, -1.0, -1.0 / 511.0, -1.0, 1.0, -1.0];
+    assert_floats_close(&got, &want);
+
+    // A 4-component packed pointer can feed a vec2 or vec3 shader input; extra lanes drop.
+    let vs2 = "#version 300 es\nprecision highp float;\n\
+        layout(location = 0) in vec2 a_packed;\nout vec2 out_data;\n\
+        void main(){ out_data = a_packed; gl_Position = vec4(0.0); }";
+    let prog2 = tf_program(&mut ctx, vs2, &["out_data"], constants::SEPARATE_ATTRIBS);
+    ctx.vertex_attrib_pointer(0, 4, constants::UNSIGNED_INT_2_10_10_10_REV, false, 0, 0);
+    let got = tf_points_draw(&mut ctx, prog2, 2, 4);
+    assert_eq!(got, vec![1023.0, 0.0, 1023.0, 512.0]);
+
+    let vs3 = "#version 300 es\nprecision highp float;\n\
+        layout(location = 0) in vec3 a_packed;\nout vec3 out_data;\n\
+        void main(){ out_data = a_packed; gl_Position = vec4(0.0); }";
+    let prog3 = tf_program(&mut ctx, vs3, &["out_data"], constants::SEPARATE_ATTRIBS);
+    let got = tf_points_draw(&mut ctx, prog3, 2, 6);
+    assert_eq!(got, vec![1023.0, 0.0, 512.0, 1023.0, 512.0, 511.0]);
+}
+
+#[test]
+fn normalized_uint32_and_int32_attributes_use_f64_conversion() {
+    let mut ctx = context(GlApi::WebGl2);
+    let vs = "#version 300 es\nprecision highp float;\n\
+        layout(location = 0) in float a_v;\nout float out_data;\n\
+        void main(){ out_data = a_v; gl_Position = vec4(0.0); }";
+    let prog = tf_program(&mut ctx, vs, &["out_data"], constants::SEPARATE_ATTRIBS);
+    let vbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    ctx.enable_vertex_attrib_array(0);
+
+    let unsigned = [0x510E_C240u32, u32::MAX, 0, 1];
+    let bytes: Vec<u8> = unsigned
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    ctx.buffer_data(constants::ARRAY_BUFFER, &bytes);
+    ctx.vertex_attrib_pointer(0, 1, constants::UNSIGNED_INT, true, 0, 0);
+    let got = tf_points_draw(&mut ctx, prog, 4, 4);
+    let want: Vec<f32> = unsigned
+        .iter()
+        .map(|&value| (f64::from(value) / f64::from(u32::MAX)) as f32)
+        .collect();
+    assert_ne!(
+        want[0],
+        (unsigned[0] as f32) / (u32::MAX as f32),
+        "test value must separate f64 from lossy f32 division"
+    );
+    assert_eq!(got, want);
+
+    // Negative control: without normalization the raw uint32 values are supplied.
+    ctx.vertex_attrib_pointer(0, 1, constants::UNSIGNED_INT, false, 0, 0);
+    let got = tf_points_draw(&mut ctx, prog, 4, 4);
+    let raw: Vec<f32> = unsigned.iter().map(|&value| value as f32).collect();
+    assert_eq!(got, raw);
+
+    let signed = [i32::MIN, i32::MAX, -1, 0];
+    let bytes: Vec<u8> = signed
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    ctx.buffer_data(constants::ARRAY_BUFFER, &bytes);
+    ctx.vertex_attrib_pointer(0, 1, constants::INT, true, 0, 0);
+    let got = tf_points_draw(&mut ctx, prog, 4, 4);
+    let want: Vec<f32> = signed
+        .iter()
+        .map(|&value| (f64::from(value) / f64::from(i32::MAX)).max(-1.0) as f32)
+        .collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn vertex_id_large_count_sweep_fits_the_per_call_cap() {
+    let mut ctx = context(GlApi::WebGl2);
+    let prog = draw_noop_program(&mut ctx);
+    ctx.use_program(prog);
+    ctx.enable(constants::RASTERIZER_DISCARD);
+    ctx.draw_arrays(constants::POINTS, 0, 2048 * 2048);
+    assert_eq!(
+        ctx.get_error(),
+        constants::NO_ERROR,
+        "a 2048x2048 gl_VertexID point sweep must not hit OUT_OF_MEMORY"
+    );
+    let over = (crate::gl::draw::MAX_DRAW_VERTICES + 1) as i32;
+    ctx.draw_arrays(constants::POINTS, 0, over);
+    assert_eq!(
+        ctx.get_error(),
+        constants::OUT_OF_MEMORY,
+        "a draw past the per-call vertex cap is still refused"
+    );
+}

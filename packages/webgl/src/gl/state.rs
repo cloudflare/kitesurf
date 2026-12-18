@@ -1175,10 +1175,18 @@ impl GlContext {
                 Some((constants::RGBA_INTEGER, constants::UNSIGNED_INT))
             }
             format_validation::InternalFormatClass::FloatOrNorm => {
-                let float_readable = format_validation::gl_internal_format_is_float(gl_format)
+                let is_float_tex = match attachment {
+                    Attachment::Texture {
+                        id, face, level, ..
+                    } => self.attachment_texture_is_float(id, face, level),
+                    Attachment::Renderbuffer { .. } => false,
+                };
+                let float_readable = (format_validation::gl_internal_format_is_float(gl_format)
+                    || is_float_tex)
                     && (self.enabled_extensions.ext_color_buffer_float
                         || self.enabled_extensions.ext_color_buffer_half_float
-                        || self.enabled_extensions.oes_texture_float);
+                        || self.enabled_extensions.oes_texture_float
+                        || self.enabled_extensions.oes_texture_half_float);
                 if float_readable {
                     Some((constants::RGBA, constants::FLOAT))
                 } else {
@@ -1640,7 +1648,13 @@ impl GlContext {
                     format_validation::InternalFormatClass::SignedInt => constants::INT,
                     format_validation::InternalFormatClass::UnsignedInt => constants::UNSIGNED_INT,
                     format_validation::InternalFormatClass::FloatOrNorm => {
-                        if format_validation::gl_internal_format_is_float(gl_ifmt) {
+                        let is_float_tex = match slot {
+                            Attachment::Texture {
+                                id, face, level, ..
+                            } => self.attachment_texture_is_float(id, face, level),
+                            Attachment::Renderbuffer { .. } => false,
+                        };
+                        if format_validation::gl_internal_format_is_float(gl_ifmt) || is_float_tex {
                             constants::FLOAT
                         } else {
                             constants::UNSIGNED_NORMALIZED

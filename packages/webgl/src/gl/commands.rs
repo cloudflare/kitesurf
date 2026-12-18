@@ -448,8 +448,20 @@ impl GlContext {
         self.clear_color_draw_buffer(draw_fbo, index, rgba, scissor);
     }
 
-    /// `glClearBufferiv`: clears an integer color draw buffer with signed values.
+    /// `glClearBufferiv`: clears an integer color or stencil draw buffer with signed values.
     pub fn clear_buffer_iv(&mut self, buffer: u32, drawbuffer: u32, values: &[i32]) {
+        if buffer == constants::STENCIL {
+            if drawbuffer != 0 {
+                self.set_error(constants::INVALID_VALUE);
+                return;
+            }
+            let Some(&value) = values.first() else {
+                self.set_error(constants::INVALID_VALUE);
+                return;
+            };
+            self.clear_stencil_value((value & 0xFF) as u8);
+            return;
+        }
         if buffer != constants::COLOR {
             self.set_error(constants::INVALID_ENUM);
             return;
@@ -468,6 +480,45 @@ impl GlContext {
             ],
             true,
         );
+    }
+
+    /// Clears the bound stencil plane with an integer value from `glClearBufferiv`.
+    fn clear_stencil_value(&mut self, value: u8) {
+        if self.lost() {
+            return;
+        }
+        if self.framebuffer_status_bound(self.bound_draw_fbo) != constants::FRAMEBUFFER_COMPLETE {
+            self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
+            return;
+        }
+        if self.raster_discard_enabled() {
+            return;
+        }
+        let scissor = if self.is_enabled(constants::SCISSOR_TEST) {
+            Some(self.scissor_rect())
+        } else {
+            None
+        };
+        let draw_fbo = self.bound_draw_fbo;
+        let skip = self.clear_skip_hydrate_mask(draw_fbo, constants::STENCIL_BUFFER_BIT);
+        self.ensure_fbo_hydrated_for_clear(draw_fbo, skip);
+        let mask = self.stencil_state.front.write_mask;
+        if draw_fbo == 0 {
+            self.default_target.clear_stencil(value, mask, scissor);
+            self.dirty = true;
+        } else {
+            let dirty = if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
+                fbo.target.clear_stencil(value, mask, scissor);
+                if mask != 0 && fbo.target.stencil.is_some() {
+                    FBO_STENCIL_DIRTY_BIT
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            self.mark_fbo_dirty_mask(draw_fbo, dirty);
+        }
     }
 
     /// `glClearBufferuiv`: clears an integer color draw buffer with unsigned values.
@@ -644,6 +695,11 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        // WebGL 1 keeps SRC_ALPHA_SATURATE a source-only factor without the extension.
+        if self.api == GlApi::WebGl1 && dst == crate::target::BlendFactor::SrcAlphaSaturate {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
         if rejects_constant_color_alpha(src, dst) {
             self.set_error(constants::INVALID_OPERATION);
             return;
@@ -678,6 +734,13 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if self.api == GlApi::WebGl1
+            && (drgb == crate::target::BlendFactor::SrcAlphaSaturate
+                || da == crate::target::BlendFactor::SrcAlphaSaturate)
+        {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
         if rejects_constant_color_alpha(srgb, drgb) {
             self.set_error(constants::INVALID_OPERATION);
             return;

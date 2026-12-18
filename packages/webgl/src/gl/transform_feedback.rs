@@ -347,18 +347,31 @@ pub(super) fn tf_binding_size(binding: &TfBinding, buffer_len: usize) -> Option<
     }
 }
 
-/// Encodes one captured component: floats keep bits, integers become 32-bit values.
+/// The bit pattern of one float-encoded integer lane: finite values wrap through `i64` into 32
+/// bits and non-finite values become 0, matching the shader VM's `int_lane` model.
+fn integer_lane_bits(value: f32) -> u32 {
+    if value.is_finite() {
+        (value as i64) as u32
+    } else {
+        0
+    }
+}
+
+/// Encodes one captured component: floats keep bits, integers become 32-bit values. Integer
+/// lanes arrive already float-encoded by the shader VM, so values above 2^24 were rounded.
 fn encode_varying_component(varying: &TfVaryingInfo, value: f32, out: &mut [u8; 4]) {
     if !varying.is_int {
         *out = value.to_le_bytes();
         return;
     }
     *out = match varying.ty {
-        constants::INT | GL_INT_VEC2 | GL_INT_VEC3 | GL_INT_VEC4 => (value as i32).to_le_bytes(),
+        constants::INT | GL_INT_VEC2 | GL_INT_VEC3 | GL_INT_VEC4 => {
+            (integer_lane_bits(value) as i32).to_le_bytes()
+        }
         constants::UNSIGNED_INT
         | GL_UNSIGNED_INT_VEC2
         | GL_UNSIGNED_INT_VEC3
-        | GL_UNSIGNED_INT_VEC4 => (value as u32).to_le_bytes(),
+        | GL_UNSIGNED_INT_VEC4 => integer_lane_bits(value).to_le_bytes(),
         GL_BOOL | GL_BOOL_VEC2 | GL_BOOL_VEC3 | GL_BOOL_VEC4 => {
             i32::from(value != 0.0).to_le_bytes()
         }

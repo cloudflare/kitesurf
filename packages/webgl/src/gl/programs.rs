@@ -321,7 +321,12 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        if index as usize >= MAX_VERTEX_ATTRIBS || name.len() > MAX_PROGRAM_IDENTIFIER_BYTES {
+        let max_name = if self.api == GlApi::WebGl2 {
+            MAX_PROGRAM_IDENTIFIER_BYTES_GL2
+        } else {
+            MAX_PROGRAM_IDENTIFIER_BYTES
+        };
+        if index as usize >= MAX_VERTEX_ATTRIBS || name.len() > max_name {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
@@ -1003,19 +1008,11 @@ impl GlContext {
                         ) || is_bool_type(ty))
                 }
                 UniformSetter::Uint => {
-                    // The GLSL frontend reflects `uint`/`uvec*` uniforms as `int`/`ivec*`.
                     same_shape
-                        && matches!(
+                        && (matches!(
                             ty,
-                            GlType::UInt
-                                | GlType::UVec2
-                                | GlType::UVec3
-                                | GlType::UVec4
-                                | GlType::Int
-                                | GlType::IVec2
-                                | GlType::IVec3
-                                | GlType::IVec4
-                        )
+                            GlType::UInt | GlType::UVec2 | GlType::UVec3 | GlType::UVec4
+                        ) || is_bool_type(ty))
                 }
                 UniformSetter::Matrix(expected) => ty == expected && same_shape,
             };

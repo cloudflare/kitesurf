@@ -69,8 +69,11 @@ pub(super) const TEXTURE_IMMUTABLE_BIT: u64 = 1 << 32;
 /// Maximum vertex attribute locations (`MAX_VERTEX_ATTRIBS`).
 pub const MAX_VERTEX_ATTRIBS: usize = 16;
 
-/// Maximum identifier length `bindAttribLocation` accepts, per the WebGL name limit.
+/// Maximum identifier length `bindAttribLocation` accepts in WebGL 1.
 pub(super) const MAX_PROGRAM_IDENTIFIER_BYTES: usize = 256;
+
+/// Maximum identifier length `bindAttribLocation` accepts in WebGL 2.
+pub(super) const MAX_PROGRAM_IDENTIFIER_BYTES_GL2: usize = 1024;
 
 /// Transient budget per vertex buffer in one instanced raster pass: 5 MiB of clip vertices.
 pub(super) const MAX_INSTANCED_BATCH_BYTES: usize = 5 * 1024 * 1024;
@@ -282,7 +285,7 @@ impl GlQuality {
     /// Kitesurf's browser defaults: the knobs the lossy study found visually clean.
     pub const fn balanced() -> Self {
         Self {
-            bilinear_mipmaps: true,
+            bilinear_mipmaps: false,
             vrs_2x2: true,
             rgb565_diffuse: true,
             pressure_downscale_bytes: 48 * 1024 * 1024,

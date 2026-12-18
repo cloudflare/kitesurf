@@ -598,11 +598,6 @@ impl GlContext {
                 self.set_error(constants::INVALID_VALUE);
                 return;
             }
-            let depth = tex.level_depth(0, level as usize);
-            if depth > 0 && layer as u32 >= depth {
-                self.set_error(constants::INVALID_VALUE);
-                return;
-            }
             Some(Attachment::Texture {
                 id: tex_id,
                 level,
@@ -769,6 +764,25 @@ impl GlContext {
         }
     }
 
+    /// True when a texture level carries a float or half-float pixel type, including WebGL 1
+    /// unsized formats (for example `RGBA` with `FLOAT`) whose storage format is normalized.
+    pub(super) fn attachment_texture_is_float(&self, id: u32, face: usize, level: i32) -> bool {
+        if level < 0 {
+            return false;
+        }
+        let level = level as usize;
+        self.textures.get(&id).is_some_and(|tex| {
+            tex.level_format(face, level)
+                .is_some_and(TexFormat::is_float)
+                || tex.level_gl_format(face, level).is_some_and(|(_, ty)| {
+                    matches!(
+                        ty,
+                        constants::FLOAT | constants::HALF_FLOAT | constants::HALF_FLOAT_OES
+                    )
+                })
+        })
+    }
+
     /// Storage format of one color attachment: float, sRGB, or normalized 8-bit.
     pub(super) fn attachment_color_format(&self, attachment: &Attachment) -> ColorFormat {
         match *attachment {
@@ -777,13 +791,15 @@ impl GlContext {
             } => {
                 let level = level.max(0) as usize;
                 let gl_ifmt = self.attachment_gl_internal_format(*attachment);
+                let float_level = self.attachment_texture_is_float(id, face, level as i32);
                 match self
                     .textures
                     .get(&id)
                     .and_then(|t| t.level_format(face, level))
                 {
                     Some(fmt)
-                        if fmt.is_float()
+                        if float_level
+                            || fmt.is_float()
                             || fmt.is_integer()
                             || is_wide_color_internal_format(gl_ifmt) =>
                     {
@@ -1107,8 +1123,13 @@ impl GlContext {
     ) {
         let writer = self.dirty_depth_writer(reader_id, depth);
         if writer.is_none() && depth.is_some_and(|a| self.attachment_is_zero(a)) {
-            // A zeroed depth image reads as 0.0, while a fresh target allocates 1.0.
-            depth_buf.fill(0.0);
+            // WebGL initializes depth renderbuffers to 1.0, while zeroed depth textures read 0.0.
+            let initial = if matches!(depth, Some(Attachment::Renderbuffer { .. })) {
+                1.0
+            } else {
+                0.0
+            };
+            depth_buf.fill(initial);
             return;
         }
         #[cfg(test)]
@@ -1748,7 +1769,10 @@ impl GlContext {
     pub(super) fn attachment_texture_complete(&self, attachment: &Attachment) -> bool {
         match *attachment {
             Attachment::Texture {
-                id, level, face, ..
+                id,
+                level,
+                face,
+                layer,
             } => {
                 let Some(tex) = self.textures.get(&id) else {
                     return false;
@@ -1760,6 +1784,13 @@ impl GlContext {
                     return false;
                 }
                 let level = level as usize;
+                // GLES 3.0 §4.4.4: a layered attachment's layer must lie inside the level's depth.
+                if matches!(tex.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D) {
+                    let depth = tex.level_depth(0, level);
+                    if layer >= depth as usize {
+                        return false;
+                    }
+                }
                 if self.texture_is_immutable(id) {
                     let Some(levels) = tex.immutable_levels() else {
                         return false;
@@ -1955,13 +1986,21 @@ impl GlContext {
         }
         let id = self.bound_draw_fbo;
         if id == 0 {
-            for &buffer in bufs {
-                if !matches!(buffer, constants::NONE | constants::BACK) {
+            if bufs.len() != 1 {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+            match bufs[0] {
+                constants::NONE | constants::BACK => return,
+                constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT15 => {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                }
+                _ => {
                     self.set_error(constants::INVALID_ENUM);
                     return;
                 }
             }
-            return;
         }
         let mut mapping: [Option<usize>; MAX_MRT_OUTPUTS] = core::array::from_fn(|_| None);
         let mut previous = None;
@@ -1980,6 +2019,10 @@ impl GlContext {
                     }
                     previous = Some(attachment);
                     Some(attachment)
+                }
+                constants::BACK => {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
                 }
                 _ => {
                     self.set_error(constants::INVALID_ENUM);
@@ -2113,17 +2156,19 @@ impl GlContext {
         }
     }
 
-    /// True for the attachment enums `glInvalidateFramebuffer` accepts.
+    /// True for the attachment enums `glInvalidateFramebuffer` accepts, including the
+    /// default framebuffer's `COLOR`, `DEPTH` and `STENCIL` bit tokens.
     pub(super) fn is_attachment_enum(attachment: u32) -> bool {
         matches!(
             attachment,
             constants::COLOR_ATTACHMENT0
                 ..=constants::COLOR_ATTACHMENT3
-                    | constants::DEPTH
-                    | constants::STENCIL
                     | constants::DEPTH_ATTACHMENT
                     | constants::STENCIL_ATTACHMENT
                     | constants::DEPTH_STENCIL_ATTACHMENT
+                    | constants::COLOR_BUFFER_BIT
+                    | constants::DEPTH_BUFFER_BIT
+                    | constants::STENCIL_BUFFER_BIT
         )
     }
 
@@ -2201,6 +2246,43 @@ impl GlContext {
         self.bound_renderbuffer = id;
     }
 
+    /// Flushes every other attachment of the FBOs using `rb_id` and discards their pending
+    /// writes into `rb_id`, so its re-specified storage never inherits old contents.
+    fn prepare_renderbuffer_restorage(&mut self, rb_id: u32) -> Vec<u32> {
+        let affected = self.framebuffers_using_renderbuffer(rb_id);
+        for &fbo_id in &affected {
+            let rb_mask = self.framebuffers.get(&fbo_id).map_or(0, |fbo| {
+                let mut mask = 0u8;
+                for (index, attachment) in fbo.colors.iter().enumerate() {
+                    if matches!(attachment, Some(Attachment::Renderbuffer { id }) if *id == rb_id) {
+                        mask |= 1u8 << index;
+                    }
+                }
+                if matches!(fbo.depth, Some(Attachment::Renderbuffer { id }) if id == rb_id) {
+                    mask |= FBO_DEPTH_DIRTY_BIT;
+                }
+                if matches!(fbo.stencil, Some(Attachment::Renderbuffer { id }) if id == rb_id) {
+                    mask |= FBO_STENCIL_DIRTY_BIT;
+                }
+                mask
+            });
+            if rb_mask == 0 {
+                continue;
+            }
+            let other_dirty = self
+                .framebuffers
+                .get(&fbo_id)
+                .map_or(0, |fbo| fbo.fbo_dirty_mask & !rb_mask);
+            if other_dirty != 0 {
+                self.sync_fbo_mask(fbo_id, other_dirty);
+            }
+            if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
+                fbo.fbo_dirty_mask &= !rb_mask;
+            }
+        }
+        affected
+    }
+
     pub fn renderbuffer_storage(
         &mut self,
         target_gl: u32,
@@ -2245,6 +2327,7 @@ impl GlContext {
             self.set_error(constants::OUT_OF_MEMORY);
             return;
         }
+        let affected = self.prepare_renderbuffer_restorage(id);
         if let Some(renderbuffer) = self.renderbuffers.get_mut(&id) {
             renderbuffer.width = width as u32;
             renderbuffer.height = height as u32;
@@ -2258,10 +2341,7 @@ impl GlContext {
         }
         self.adjust_memory(old, bytes);
         // A re-specified renderbuffer changes the size of every FBO that attaches it.
-        for fbo_id in self.framebuffers_using_renderbuffer(id) {
-            // Flush pending plane writes first: the refresh re-hydrates every plane from its
-            // attachment, so an unsynced colour texture would otherwise be rebuilt as zero.
-            self.sync_framebuffer(fbo_id);
+        for fbo_id in affected {
             self.refresh_framebuffer(fbo_id);
         }
     }
@@ -2324,6 +2404,7 @@ impl GlContext {
             self.set_error(constants::OUT_OF_MEMORY);
             return;
         }
+        let affected = self.prepare_renderbuffer_restorage(id);
         if let Some(renderbuffer) = self.renderbuffers.get_mut(&id) {
             renderbuffer.width = width as u32;
             renderbuffer.height = height as u32;
@@ -2336,8 +2417,7 @@ impl GlContext {
             renderbuffer.internal_fmt = internal_fmt;
         }
         self.adjust_memory(old, bytes);
-        for fbo_id in self.framebuffers_using_renderbuffer(id) {
-            self.sync_framebuffer(fbo_id);
+        for fbo_id in affected {
             self.refresh_framebuffer(fbo_id);
         }
     }
@@ -3977,6 +4057,7 @@ impl GlContext {
         &self,
         fbo_id: u32,
         gl_ifmt: Option<u32>,
+        float_attachment: bool,
         format: u32,
         ty: u32,
     ) -> bool {
@@ -3993,7 +4074,8 @@ impl GlContext {
                 !format_integer && class == format_validation::InternalFormatClass::FloatOrNorm
             }
             constants::FLOAT | constants::HALF_FLOAT | constants::HALF_FLOAT_OES => {
-                !format_integer && format_validation::gl_internal_format_is_float(gl_ifmt)
+                !format_integer
+                    && (float_attachment || format_validation::gl_internal_format_is_float(gl_ifmt))
             }
             constants::UNSIGNED_INT => {
                 format_integer && class == format_validation::InternalFormatClass::UnsignedInt
@@ -4042,21 +4124,31 @@ impl GlContext {
             return Err(constants::INVALID_OPERATION);
         }
         let attachment = if id == 0 { 0 } else { read_plane.unwrap_or(0) };
-        let read_gl_ifmt = if id == 0 {
+        let read_attachment = if id == 0 {
             None
         } else {
-            match self.plane_attachment(id, attachment) {
-                Some(Attachment::Texture {
-                    id: tex_id,
-                    level,
-                    face,
-                    ..
-                }) => self.attachment_texture_gl_internal_format(tex_id, face, level),
-                Some(Attachment::Renderbuffer { id: rb_id }) => {
-                    self.renderbuffers.get(&rb_id).map(|r| r.internal_fmt)
-                }
-                None => None,
+            self.plane_attachment(id, attachment)
+        };
+        let (read_gl_ifmt, read_is_float) = match read_attachment {
+            Some(Attachment::Texture {
+                id: tex_id,
+                level,
+                face,
+                ..
+            }) => (
+                self.attachment_texture_gl_internal_format(tex_id, face, level),
+                self.attachment_texture_is_float(tex_id, face, level),
+            ),
+            Some(Attachment::Renderbuffer { id: rb_id }) => {
+                let rb = self.renderbuffers.get(&rb_id);
+                (
+                    rb.map(|r| r.internal_fmt),
+                    rb.is_some_and(|r| {
+                        format_validation::gl_internal_format_is_float(r.internal_fmt)
+                    }),
+                )
             }
+            None => (None, false),
         };
         if id != 0
             && self
@@ -4071,7 +4163,7 @@ impl GlContext {
             {
                 return Err(constants::INVALID_ENUM);
             }
-            if !self.read_pixel_pair_supported(id, read_gl_ifmt, format, ty) {
+            if !self.read_pixel_pair_supported(id, read_gl_ifmt, read_is_float, format, ty) {
                 return Err(constants::INVALID_OPERATION);
             }
         }

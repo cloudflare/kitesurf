@@ -1871,7 +1871,7 @@ fn mrt_writes_and_reads_both_attachments_independently() {
         .get(&color1)
         .expect("color1")
         .copy_level_rgba32f(0, 0, &mut floats));
-    assert_eq!(&floats[center..center + 4], &[0.0, 1.0, 128.0 / 255.0, 1.0]);
+    assert_eq!(&floats[center..center + 4], &[0.0, 1.0, 0.5, 1.0]);
 }
 
 #[test]
@@ -2189,21 +2189,21 @@ fn rejects_invalid_depth_viewport_and_blend_factors() {
     ctx.blend_func(constants::ONE, 0x9999);
     assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
     ctx.blend_func(constants::ONE, constants::SRC_ALPHA_SATURATE);
-    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
     ctx.blend_func_separate(
         constants::ONE,
         constants::SRC_ALPHA_SATURATE,
         constants::ONE,
         constants::ZERO,
     );
-    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
     ctx.blend_func_separate(
         constants::ONE,
         constants::ZERO,
         constants::ONE,
         constants::SRC_ALPHA_SATURATE,
     );
-    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
     // `SRC_ALPHA_SATURATE` stays a valid source factor.
     ctx.blend_func(constants::SRC_ALPHA_SATURATE, constants::ZERO);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);

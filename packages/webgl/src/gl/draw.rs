@@ -6,6 +6,23 @@
 
 use super::prelude::*;
 
+/// Per-call vertex cap, leaving room for a full 2048x2048 `gl_VertexID` point sweep
+/// (4,194,304 vertices) while draws stream in chunks within the context budget.
+pub(super) const MAX_DRAW_VERTICES: usize = MAX_TOTAL_DRAW_VERTS * 4;
+
+/// Bytes one attribute element occupies for default-stride and buffer-bounds checks.
+/// A packed `2_10_10_10_REV` element is one 4-byte word regardless of component count.
+fn attrib_element_bytes(ty: u32, size: usize, comp_size: usize) -> usize {
+    if matches!(
+        ty,
+        constants::INT_2_10_10_10_REV | constants::UNSIGNED_INT_2_10_10_10_REV
+    ) {
+        4
+    } else {
+        size.saturating_mul(comp_size)
+    }
+}
+
 /// Complete level range `(base, src_max)` a sampler reads, or `None` when incomplete.
 pub(super) fn sampled_texture_complete_range(
     tex: &Texture,
@@ -142,10 +159,11 @@ impl GlContext {
             };
             let size = attrib.size.clamp(1, 4) as usize;
             let comp_size = type_size(attrib.ty).unwrap_or(4);
+            let element_bytes = attrib_element_bytes(attrib.ty, size, comp_size);
             let stride = if attrib.stride > 0 {
                 attrib.stride as usize
             } else {
-                size * comp_size
+                element_bytes
             };
             let resolved = ResolvedAttrib {
                 slot: slot as usize,
@@ -255,7 +273,7 @@ impl GlContext {
                                 inputs,
                             );
                         } else {
-                            fetch_generic_instance(attrib, data, instances, inputs);
+                            fetch_generic_instance_wide(attrib, data, instances, inputs);
                         }
                     }
                 }
@@ -268,7 +286,7 @@ impl GlContext {
                         if attrib.is_float {
                             fetch_float_instance_halves(attrib, data, first, second, inputs);
                         } else {
-                            fetch_generic_instance(attrib, data, instances, inputs);
+                            fetch_generic_instance_wide(attrib, data, instances, inputs);
                         }
                     }
                 }
@@ -281,7 +299,7 @@ impl GlContext {
                         if attrib.is_float {
                             fetch_float_instance_runs(attrib, data, instances, inputs);
                         } else {
-                            fetch_generic_instance(attrib, data, instances, inputs);
+                            fetch_generic_instance_wide(attrib, data, instances, inputs);
                         }
                     }
                 }
@@ -295,7 +313,7 @@ impl GlContext {
             if attrib.is_float {
                 fetch_float_vertex(attrib, data, indices, runs.sequential, runs.halves, inputs);
             } else {
-                fetch_generic_vertex(attrib, data, indices, inputs);
+                fetch_generic_vertex_wide(attrib, data, indices, inputs);
             }
         }
     }
@@ -652,7 +670,7 @@ impl GlContext {
     pub(super) fn draw_within_budget(&mut self, vertices: usize) -> bool {
         // Chunking prices the compact clip transient against the budget, so only a budget
         // too small for one fixed `ClipVertex`, or a draw past the per-call cap, is refused.
-        if self.max_memory_bytes < size_of::<ClipVertex>() || vertices > MAX_TOTAL_DRAW_VERTS {
+        if self.max_memory_bytes < size_of::<ClipVertex>() || vertices > MAX_DRAW_VERTICES {
             self.set_error(constants::OUT_OF_MEMORY);
             return false;
         }
@@ -910,9 +928,9 @@ impl GlContext {
                     let Some(buffer) = self.buffers.get(&entry.buffer) else {
                         return false;
                     };
-                    let size = entry.size.clamp(1, 4) as u64;
-                    let comp_size = type_size(entry.ty).unwrap_or(4) as u64;
-                    let element_bytes = size.saturating_mul(comp_size);
+                    let size = entry.size.clamp(1, 4) as usize;
+                    let comp_size = type_size(entry.ty).unwrap_or(4);
+                    let element_bytes = attrib_element_bytes(entry.ty, size, comp_size) as u64;
                     let stride = if entry.stride > 0 {
                         entry.stride as u64
                     } else {
@@ -949,12 +967,33 @@ impl GlContext {
         valid
     }
 
+    /// Fixed-index restart sentinel for `ty` in WebGL 2; `None` in WebGL 1.
+    fn restart_index_for(&self, ty: u32) -> Option<u32> {
+        if self.api != GlApi::WebGl2 {
+            return None;
+        }
+        match ty {
+            constants::UNSIGNED_BYTE => Some(u32::from(u8::MAX)),
+            constants::UNSIGNED_SHORT => Some(u32::from(u16::MAX)),
+            constants::UNSIGNED_INT => Some(u32::MAX),
+            _ => None,
+        }
+    }
+
     /// Inclusive `min..=max` index range in `index_scratch`, when any index is staged.
+    /// WebGL 2 fixed-index primitive restart sentinels are excluded from the range.
     fn staged_index_range(&self) -> Option<(u64, u64)> {
-        let mut values = self.index_scratch.iter();
-        let first = *values.next()?;
+        let restart = self
+            .index_scratch_source
+            .and_then(|source| self.restart_index_for(source.ty));
+        let mut values = self
+            .index_scratch
+            .iter()
+            .copied()
+            .filter(|&value| Some(value) != restart);
+        let first = values.next()?;
         let (mut min, mut max) = (first, first);
-        for &value in values {
+        for value in values {
             min = min.min(value);
             max = max.max(value);
         }
@@ -1261,10 +1300,44 @@ impl GlContext {
         sequential: bool,
     ) {
         let indices = std::mem::take(&mut self.index_scratch);
+        let source = self.index_scratch_source;
+        let restart = if sequential {
+            None
+        } else {
+            source.and_then(|source| self.restart_index_for(source.ty))
+        };
+        // Restart indices split the stream into independent primitive runs: each run resets
+        // topology, strip winding parity, and fan/loop anchors.
+        if let Some(restart) = restart {
+            let mut start = 0usize;
+            for pos in 0..=indices.len() {
+                if pos < indices.len() && indices[pos] != restart {
+                    continue;
+                }
+                if start < pos {
+                    let dedup_key = source.map(|source| IndexSlice {
+                        source,
+                        start,
+                        end: pos,
+                    });
+                    self.draw_chunked(
+                        primitive,
+                        &indices[start..pos],
+                        base_instance,
+                        instance_count,
+                        sequential,
+                        dedup_key,
+                    );
+                }
+                start = pos + 1;
+            }
+            self.recycle_index_scratch(indices);
+            return;
+        }
         let dedup_key = if sequential {
             None
         } else {
-            self.index_scratch_source.map(|source| IndexSlice {
+            source.map(|source| IndexSlice {
                 source,
                 start: 0,
                 end: indices.len(),
@@ -1348,9 +1421,14 @@ impl GlContext {
             self.draw_unstreamed(primitive, indices, base_instance, sequential, dedup_key);
             return;
         }
+        let base_start = dedup_key.map_or(0, |key| key.start);
         let mut off = 0;
         while let Some((start, end)) = next_draw_chunk(primitive, indices.len(), chunk, &mut off) {
-            let chunk_key = dedup_key.map(|key| IndexSlice { start, end, ..key });
+            let chunk_key = dedup_key.map(|key| IndexSlice {
+                start: base_start + start,
+                end: base_start + end,
+                ..key
+            });
             self.draw_indices(
                 primitive,
                 &indices[start..end],

@@ -645,3 +645,740 @@ fn uniform_setters_and_bind_attrib_location_validate_errors() {
     assert_eq!(ctx.get_uniform(prog, u_i), Some(ParameterValue::Int(7)));
     assert_eq!(ctx.get_uniform(prog, u_u), Some(ParameterValue::Int(9)));
 }
+
+#[test]
+fn conformance2_transform_feedback_one_output_flow() {
+    let mut ctx = context(GlApi::WebGl2);
+    let in_data: [f32; 12] = [
+        1.0, 2.0, 3.0, 4.0, 2.0, 4.0, 8.0, 16.0, 0.75, 0.5, 0.25, 0.0,
+    ];
+    let in_buffer = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, in_buffer);
+    let input_bytes: Vec<u8> = in_data.iter().flat_map(|v| v.to_le_bytes()).collect();
+    ctx.buffer_data(constants::ARRAY_BUFFER, &input_bytes);
+    let out_add = ctx.create_buffer();
+    ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, out_add);
+    ctx.buffer_data_zeroed(constants::TRANSFORM_FEEDBACK_BUFFER, 48);
+    let vs_src = r#"#version 300 es
+in vec4 in_data;
+out vec4 out_add;
+out vec4 out_mul;
+void main(void) {
+    out_add = in_data + vec4(2.0, 3.0, 4.0, 5.0);
+    out_mul = in_data * vec4(2.0, 3.0, 4.0, 5.0);
+}"#;
+    let fs_src = r#"#version 300 es
+precision mediump float;
+out vec4 out_color;
+void main(void) {
+    out_color = vec4(1.0, 1.0, 1.0, 1.0);
+}"#;
+    let vs = ctx.create_shader(constants::VERTEX_SHADER);
+    ctx.shader_source(vs, vs_src);
+    assert!(ctx.compile_shader(vs));
+    let fs = ctx.create_shader(constants::FRAGMENT_SHADER);
+    ctx.shader_source(fs, fs_src);
+    assert!(ctx.compile_shader(fs));
+    let program = ctx.create_program();
+    ctx.attach_shader(program, vs);
+    ctx.attach_shader(program, fs);
+    ctx.bind_attrib_location(program, 0, "in_data");
+    ctx.transform_feedback_varyings(program, vec!["out_add".into()], constants::SEPARATE_ATTRIBS);
+    assert!(ctx.link_program(program));
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.use_program(program);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.enable_vertex_attrib_array(0);
+    ctx.bind_buffer(constants::ARRAY_BUFFER, in_buffer);
+    ctx.vertex_attrib_pointer(0, 4, constants::FLOAT, false, 16, 0);
+    let tf = ctx.create_transform_feedback();
+    ctx.bind_transform_feedback(constants::TRANSFORM_FEEDBACK, tf);
+    ctx.bind_buffer_base(constants::TRANSFORM_FEEDBACK_BUFFER, 0, out_add);
+    ctx.enable(constants::RASTERIZER_DISCARD);
+    ctx.begin_transform_feedback(constants::POINTS);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.pause_transform_feedback();
+    let program2 = link(&mut ctx, "#version 300 es\nprecision mediump float;\nlayout(location=0) in vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}", "#version 300 es\nprecision mediump float;\nout vec4 c;void main(){c=vec4(1.0);}");
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.use_program(program);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.resume_transform_feedback();
+    ctx.use_program(program2);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    assert_eq!(ctx.current_program, Some(program));
+    assert!(!ctx.delete_transform_feedback(tf));
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.draw_arrays(constants::POINTS, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.end_transform_feedback();
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.disable(constants::RASTERIZER_DISCARD);
+    ctx.bind_buffer_base(constants::TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+    ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, out_add);
+    let mut bytes = vec![0u8; 48];
+    ctx.get_buffer_sub_data(constants::TRANSFORM_FEEDBACK_BUFFER, 0, &mut bytes);
+    let values: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(
+        values,
+        vec![3.0, 5.0, 7.0, 9.0, 4.0, 7.0, 12.0, 21.0, 2.75, 3.5, 4.25, 5.0]
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn unwritten_transform_feedback_outputs_default_to_zero() {
+    let mut ctx = context(GlApi::WebGl2);
+    let expected_add = [
+        3.0, 5.0, 7.0, 9.0, 4.0, 7.0, 12.0, 21.0, 2.75, 3.5, 4.25, 5.0,
+    ];
+    for flag in [1, 0] {
+        let in_data: [f32; 12] = [
+            1.0, 2.0, 3.0, 4.0, 2.0, 4.0, 8.0, 16.0, 0.75, 0.5, 0.25, 0.0,
+        ];
+        let in_buffer = ctx.create_buffer();
+        ctx.bind_buffer(constants::ARRAY_BUFFER, in_buffer);
+        let input_bytes: Vec<u8> = in_data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        ctx.buffer_data(constants::ARRAY_BUFFER, &input_bytes);
+        let out_buffer = ctx.create_buffer();
+        ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, out_buffer);
+        ctx.buffer_data_zeroed(constants::TRANSFORM_FEEDBACK_BUFFER, 48);
+        let vs_src = r#"#version 300 es
+in vec4 in_data;
+uniform int flag;
+out vec4 out_data;
+void main(void) {
+    if (flag > 0) {
+        out_data = in_data + vec4(2.0, 3.0, 4.0, 5.0);
+    }
+}"#;
+        let fs_src = r#"#version 300 es
+precision mediump float;
+out vec4 out_color;
+void main(void) {
+    out_color = vec4(1.0, 1.0, 1.0, 1.0);
+}"#;
+        let vs = ctx.create_shader(constants::VERTEX_SHADER);
+        ctx.shader_source(vs, vs_src);
+        assert!(ctx.compile_shader(vs));
+        let fs = ctx.create_shader(constants::FRAGMENT_SHADER);
+        ctx.shader_source(fs, fs_src);
+        assert!(ctx.compile_shader(fs));
+        let program = ctx.create_program();
+        ctx.attach_shader(program, vs);
+        ctx.attach_shader(program, fs);
+        ctx.bind_attrib_location(program, 0, "in_data");
+        ctx.transform_feedback_varyings(
+            program,
+            vec!["out_data".into()],
+            constants::SEPARATE_ATTRIBS,
+        );
+        assert!(ctx.link_program(program));
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        ctx.use_program(program);
+        let loc = ctx.get_uniform_location(program, "flag");
+        assert!(loc >= 0);
+        ctx.uniform1i(loc, flag);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let tf = ctx.create_transform_feedback();
+        ctx.enable_vertex_attrib_array(0);
+        ctx.bind_buffer(constants::ARRAY_BUFFER, in_buffer);
+        ctx.vertex_attrib_pointer(0, 4, constants::FLOAT, false, 16, 0);
+        ctx.bind_transform_feedback(constants::TRANSFORM_FEEDBACK, tf);
+        ctx.bind_buffer_base(constants::TRANSFORM_FEEDBACK_BUFFER, 0, out_buffer);
+        ctx.enable(constants::RASTERIZER_DISCARD);
+        ctx.begin_transform_feedback(constants::POINTS);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        ctx.draw_arrays(constants::POINTS, 0, 3);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        ctx.end_transform_feedback();
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        ctx.disable(constants::RASTERIZER_DISCARD);
+        ctx.bind_buffer_base(constants::TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+        ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, out_buffer);
+        let mut bytes = vec![0u8; 48];
+        ctx.get_buffer_sub_data(constants::TRANSFORM_FEEDBACK_BUFFER, 0, &mut bytes);
+        let values: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        if flag > 0 {
+            assert_eq!(values, expected_add);
+        } else {
+            assert_eq!(
+                values,
+                vec![0.0; 12],
+                "unwritten output must default to zero"
+            );
+        }
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+}
+
+#[test]
+fn active_uniform_reflection_reports_types_and_sizes() {
+    let types: &[(&str, &str, &str, u32, i32)] = &[
+        ("float", "", "highp", GlType::Float.gl_enum(), 1),
+        ("vec2", "", "highp", GlType::Vec2.gl_enum(), 1),
+        ("vec3", "", "highp", GlType::Vec3.gl_enum(), 1),
+        ("vec4", "", "highp", GlType::Vec4.gl_enum(), 1),
+        ("int", "", "highp", GlType::Int.gl_enum(), 1),
+        ("ivec2", "", "highp", GlType::IVec2.gl_enum(), 1),
+        ("ivec3", "", "highp", GlType::IVec3.gl_enum(), 1),
+        ("ivec4", "", "highp", GlType::IVec4.gl_enum(), 1),
+        ("uint", "", "highp", GlType::UInt.gl_enum(), 1),
+        ("uvec2", "", "highp", GlType::UVec2.gl_enum(), 1),
+        ("uvec3", "", "highp", GlType::UVec3.gl_enum(), 1),
+        ("uvec4", "", "highp", GlType::UVec4.gl_enum(), 1),
+        ("bool", "", "", GlType::Bool.gl_enum(), 1),
+        ("bvec2", "", "", GlType::BVec2.gl_enum(), 1),
+        ("bvec3", "", "", GlType::BVec3.gl_enum(), 1),
+        ("bvec4", "", "", GlType::BVec4.gl_enum(), 1),
+        ("mat2", "", "highp", GlType::Mat2.gl_enum(), 1),
+        ("mat3", "", "highp", GlType::Mat3.gl_enum(), 1),
+        ("mat4", "", "highp", GlType::Mat4.gl_enum(), 1),
+        ("mat2x3", "", "highp", GlType::Mat2x3.gl_enum(), 1),
+        ("mat2x4", "", "highp", GlType::Mat2x4.gl_enum(), 1),
+        ("mat3x2", "", "highp", GlType::Mat3x2.gl_enum(), 1),
+        ("mat3x4", "", "highp", GlType::Mat3x4.gl_enum(), 1),
+        ("mat4x2", "", "highp", GlType::Mat4x2.gl_enum(), 1),
+        ("mat4x3", "", "highp", GlType::Mat4x3.gl_enum(), 1),
+        ("sampler2D", "", "highp", GlType::Sampler2D.gl_enum(), 1),
+        ("sampler3D", "", "highp", GlType::Sampler3D.gl_enum(), 1),
+        ("samplerCube", "", "highp", GlType::SamplerCube.gl_enum(), 1),
+        (
+            "sampler2DShadow",
+            "",
+            "highp",
+            GlType::Sampler2DShadow.gl_enum(),
+            1,
+        ),
+        (
+            "sampler2DArray",
+            "",
+            "highp",
+            GlType::Sampler2DArray.gl_enum(),
+            1,
+        ),
+        (
+            "sampler2DArrayShadow",
+            "",
+            "highp",
+            GlType::Sampler2DArrayShadow.gl_enum(),
+            1,
+        ),
+        (
+            "samplerCubeShadow",
+            "",
+            "highp",
+            GlType::SamplerCubeShadow.gl_enum(),
+            1,
+        ),
+        ("isampler2D", "", "highp", GlType::ISampler2D.gl_enum(), 1),
+        ("isampler3D", "", "highp", GlType::ISampler3D.gl_enum(), 1),
+        (
+            "isamplerCube",
+            "",
+            "highp",
+            GlType::ISamplerCube.gl_enum(),
+            1,
+        ),
+        (
+            "isampler2DArray",
+            "",
+            "highp",
+            GlType::ISampler2DArray.gl_enum(),
+            1,
+        ),
+        ("usampler2D", "", "highp", GlType::USampler2D.gl_enum(), 1),
+        ("usampler3D", "", "highp", GlType::USampler3D.gl_enum(), 1),
+        (
+            "usamplerCube",
+            "",
+            "highp",
+            GlType::USamplerCube.gl_enum(),
+            1,
+        ),
+        (
+            "usampler2DArray",
+            "",
+            "highp",
+            GlType::USampler2DArray.gl_enum(),
+            1,
+        ),
+    ];
+    let mut ctx = context(GlApi::WebGl2);
+    let vs = ctx.create_shader(constants::VERTEX_SHADER);
+    ctx.shader_source(vs, "#version 300 es\nvoid main(){gl_Position=vec4(0.0);}");
+    assert!(ctx.compile_shader(vs));
+    let fs = ctx.create_shader(constants::FRAGMENT_SHADER);
+    let program = ctx.create_program();
+    ctx.attach_shader(program, vs);
+    ctx.attach_shader(program, fs);
+    let getter = |decl: &str| -> &'static str {
+        match decl {
+            "float" | "int" | "uint" | "bool" => {
+                if decl == "float" {
+                    "uniformValue"
+                } else {
+                    "float(uniformValue)"
+                }
+            }
+            "vec2" | "vec3" | "vec4" | "ivec2" | "ivec3" | "ivec4" | "uvec2" | "uvec3"
+            | "uvec4" | "bvec2" | "bvec3" | "bvec4" => {
+                if decl.starts_with('v') {
+                    "uniformValue.x"
+                } else {
+                    "float(uniformValue.x)"
+                }
+            }
+            s if s.starts_with("mat") => "float(uniformValue[0][0])",
+            _ => "float(textureSize(uniformValue,0).r)",
+        }
+    };
+    for &(decl, post, prec, want_type, want_size) in types {
+        let g = getter(decl);
+        let frag = format!("#version 300 es\nuniform {prec} {decl} uniformValue{post};\nlayout(location=0) out mediump vec4 fragColor;\nvoid main(void){{fragColor=vec4({g});}}");
+        ctx.shader_source(fs, &frag);
+        assert!(
+            ctx.compile_shader(fs),
+            "{decl}: {}",
+            ctx.get_shader_info_log(fs)
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR, "{decl} compile");
+        assert!(
+            ctx.link_program(program),
+            "{decl}: {}",
+            ctx.get_program_info_log(program)
+        );
+        let indices = ctx
+            .get_uniform_indices(program, &["uniformValue".into()])
+            .expect("uniform indices");
+        assert_ne!(indices[0], constants::INVALID_INDEX, "{decl}: inactive");
+        assert_eq!(
+            ctx.get_active_uniforms(program, &indices, constants::UNIFORM_TYPE),
+            Some(vec![want_type as i32]),
+            "{decl} type"
+        );
+        assert_eq!(
+            ctx.get_active_uniforms(program, &indices, constants::UNIFORM_SIZE),
+            Some(vec![want_size]),
+            "{decl} size"
+        );
+        assert_eq!(
+            ctx.get_active_uniforms(program, &indices, constants::UNIFORM_IS_ROW_MAJOR),
+            Some(vec![0]),
+            "{decl} row major"
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR, "{decl}");
+    }
+}
+
+#[test]
+fn integer_varyings_capture_exact_lanes_and_array_elements() {
+    let mut ctx = context(GlApi::WebGl2);
+    let vs = r#"#version 300 es
+precision highp float;
+layout(location = 0) in highp ivec2 a_i;
+layout(location = 1) in highp uint a_u;
+flat out highp int v_i;
+flat out highp ivec2 v_arr[3];
+flat out highp uint v_u;
+void main() {
+    v_i = a_i.x;
+    v_arr[0] = ivec2(0);
+    v_arr[1] = a_i;
+    v_arr[2] = ivec2(0);
+    v_u = a_u;
+    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+}"#;
+    let fs = r#"#version 300 es
+precision mediump float;
+out vec4 c;
+void main() { c = vec4(1.0); }"#;
+    let vs_id = ctx.create_shader(constants::VERTEX_SHADER);
+    ctx.shader_source(vs_id, vs);
+    let compiled = ctx.compile_shader(vs_id);
+    let log = ctx.get_shader_info_log(vs_id).to_string();
+    assert!(compiled, "{log}");
+    let fs_id = ctx.create_shader(constants::FRAGMENT_SHADER);
+    ctx.shader_source(fs_id, fs);
+    let compiled = ctx.compile_shader(fs_id);
+    let log = ctx.get_shader_info_log(fs_id).to_string();
+    assert!(compiled, "{log}");
+    let prog = ctx.create_program();
+    ctx.attach_shader(prog, vs_id);
+    ctx.attach_shader(prog, fs_id);
+    ctx.transform_feedback_varyings(
+        prog,
+        vec!["v_i".into(), "v_arr[1]".into(), "v_u".into()],
+        constants::INTERLEAVED_ATTRIBS,
+    );
+    assert!(ctx.link_program(prog));
+    assert_eq!(
+        ctx.get_transform_feedback_varying(prog, 0),
+        Some(("v_i".to_string(), constants::INT, 1))
+    );
+    assert_eq!(
+        ctx.get_transform_feedback_varying(prog, 1),
+        Some(("v_arr[1]".to_string(), GlType::IVec2.gl_enum(), 1))
+    );
+    assert_eq!(
+        ctx.get_transform_feedback_varying(prog, 2),
+        Some(("v_u".to_string(), constants::UNSIGNED_INT, 1))
+    );
+
+    let vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(vao);
+    let int_buffer = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, int_buffer);
+    let ints: [i32; 2] = [-12345, 6789];
+    let int_bytes: Vec<u8> = ints.iter().flat_map(|v| v.to_le_bytes()).collect();
+    ctx.buffer_data(constants::ARRAY_BUFFER, &int_bytes);
+    ctx.vertex_attrib_i_pointer(0, 2, constants::INT, 0, 0);
+    ctx.enable_vertex_attrib_array(0);
+    let uint_buffer = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, uint_buffer);
+    ctx.buffer_data(constants::ARRAY_BUFFER, &42u32.to_le_bytes());
+    ctx.vertex_attrib_i_pointer(1, 1, constants::UNSIGNED_INT, 0, 0);
+    ctx.enable_vertex_attrib_array(1);
+
+    let out = ctx.create_buffer();
+    ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, out);
+    ctx.buffer_data_zeroed(constants::TRANSFORM_FEEDBACK_BUFFER, 16);
+    ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, 0);
+    let tf = ctx.create_transform_feedback();
+    ctx.bind_transform_feedback(constants::TRANSFORM_FEEDBACK, tf);
+    ctx.use_program(prog);
+    ctx.bind_buffer_base(constants::TRANSFORM_FEEDBACK_BUFFER, 0, out);
+    ctx.enable(constants::RASTERIZER_DISCARD);
+    ctx.begin_transform_feedback(constants::POINTS);
+    ctx.draw_arrays(constants::POINTS, 0, 1);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.end_transform_feedback();
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, out);
+    let mut bytes = [0u8; 16];
+    ctx.get_buffer_sub_data(constants::TRANSFORM_FEEDBACK_BUFFER, 0, &mut bytes);
+    let words: Vec<i32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| i32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(words, vec![-12345, -12345, 6789, 42]);
+}
+
+#[test]
+fn transform_feedback_relinks_and_rejects_empty_varyings() {
+    let mut ctx = context(GlApi::WebGl2);
+    let vs_src = r#"#version 300 es
+in vec4 in_data;
+out vec4 out_add;
+out vec4 out_mul;
+void main(void) {
+    out_add = in_data + vec4(2.0, 3.0, 4.0, 5.0);
+    out_mul = in_data * vec4(2.0, 3.0, 4.0, 5.0);
+}"#;
+    let fs_src = r#"#version 300 es
+precision mediump float;
+out vec4 out_color;
+void main(void) { out_color = vec4(1.0, 1.0, 1.0, 1.0); }"#;
+    let mk = |ctx: &mut GlContext, varyings: &[&str], mode: u32| {
+        let vs = ctx.create_shader(constants::VERTEX_SHADER);
+        ctx.shader_source(vs, vs_src);
+        assert!(ctx.compile_shader(vs));
+        let fs = ctx.create_shader(constants::FRAGMENT_SHADER);
+        ctx.shader_source(fs, fs_src);
+        assert!(ctx.compile_shader(fs));
+        let p = ctx.create_program();
+        ctx.attach_shader(p, vs);
+        ctx.attach_shader(p, fs);
+        ctx.bind_attrib_location(p, 0, "in_data");
+        let names: Vec<String> = varyings.iter().map(|s| (*s).to_string()).collect();
+        ctx.transform_feedback_varyings(p, names, mode);
+        assert!(ctx.link_program(p));
+        (p, fs)
+    };
+    let (prog, fs) = mk(
+        &mut ctx,
+        &["out_add", "out_mul"],
+        constants::SEPARATE_ATTRIBS,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_program_parameter(prog, constants::TRANSFORM_FEEDBACK_VARYINGS),
+        Some(2)
+    );
+    assert_eq!(
+        ctx.get_transform_feedback_varying(prog, 0),
+        Some(("out_add".to_string(), GlType::Vec4.gl_enum(), 1))
+    );
+    assert_eq!(
+        ctx.get_transform_feedback_varying(prog, 1),
+        Some(("out_mul".to_string(), GlType::Vec4.gl_enum(), 1))
+    );
+    assert_eq!(ctx.get_transform_feedback_varying(prog, 2), None);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+
+    // Calling transformFeedbackVaryings does not change the linked layout until relink.
+    ctx.transform_feedback_varyings(prog, vec!["out_mul".into()], constants::SEPARATE_ATTRIBS);
+    assert_eq!(
+        ctx.get_program_parameter(prog, constants::TRANSFORM_FEEDBACK_VARYINGS),
+        Some(2)
+    );
+    assert_eq!(
+        ctx.get_transform_feedback_varying(prog, 0),
+        Some(("out_add".to_string(), GlType::Vec4.gl_enum(), 1))
+    );
+    assert!(ctx.link_program(prog));
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_program_parameter(prog, constants::TRANSFORM_FEEDBACK_VARYINGS),
+        Some(1)
+    );
+    assert_eq!(
+        ctx.get_transform_feedback_varying(prog, 0),
+        Some(("out_mul".to_string(), GlType::Vec4.gl_enum(), 1))
+    );
+    assert_eq!(ctx.get_transform_feedback_varying(prog, 1), None);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+
+    // Recompiling the fragment shader and relinking restores two varyings.
+    ctx.shader_source(fs, fs_src);
+    assert!(ctx.compile_shader(fs));
+    ctx.transform_feedback_varyings(
+        prog,
+        vec!["out_add".into(), "out_mul".into()],
+        constants::SEPARATE_ATTRIBS,
+    );
+    assert!(ctx.link_program(prog));
+    assert_eq!(
+        ctx.get_program_parameter(prog, constants::TRANSFORM_FEEDBACK_VARYINGS),
+        Some(2)
+    );
+
+    // A program with no varyings cannot begin transform feedback.
+    let (empty, _) = mk(&mut ctx, &[], constants::SEPARATE_ATTRIBS);
+    let tf = ctx.create_transform_feedback();
+    ctx.bind_transform_feedback(constants::TRANSFORM_FEEDBACK, tf);
+    let buf = ctx.create_buffer();
+    ctx.bind_buffer_base(constants::TRANSFORM_FEEDBACK_BUFFER, 0, buf);
+    ctx.use_program(empty);
+    ctx.begin_transform_feedback(constants::POINTS);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.use_program(0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.end_transform_feedback();
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.delete_transform_feedback(tf);
+    ctx.delete_buffer(buf);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn shader_state_query_transform_feedback_case() {
+    let mut ctx = context(GlApi::WebGl2);
+    let vs_src = "#version 300 es\nout highp vec4 tfOutput2withLongName;\nvoid main (void)\n{\n gl_Position = vec4(0.0);\n tfOutput2withLongName = vec4(0.0);\n}\n";
+    let fs_src = "#version 300 es\nlayout(location = 0) out highp vec4 fragColor;\nvoid main (void)\n{\n fragColor = vec4(0.0);\n}\n";
+    let vs = ctx.create_shader(constants::VERTEX_SHADER);
+    let fs = ctx.create_shader(constants::FRAGMENT_SHADER);
+    let prog = ctx.create_program();
+    assert_eq!(
+        ctx.get_program_parameter(prog, constants::TRANSFORM_FEEDBACK_BUFFER_MODE),
+        Some(constants::INTERLEAVED_ATTRIBS as i32)
+    );
+    ctx.shader_source(vs, vs_src);
+    ctx.shader_source(fs, fs_src);
+    assert!(ctx.compile_shader(vs));
+    assert!(ctx.compile_shader(fs));
+    ctx.attach_shader(prog, vs);
+    ctx.attach_shader(prog, fs);
+    for mode in [constants::SEPARATE_ATTRIBS, constants::INTERLEAVED_ATTRIBS] {
+        ctx.transform_feedback_varyings(
+            prog,
+            vec!["gl_Position".into(), "tfOutput2withLongName".into()],
+            mode,
+        );
+        assert!(ctx.link_program(prog));
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        assert_eq!(
+            ctx.get_program_parameter(prog, constants::TRANSFORM_FEEDBACK_BUFFER_MODE),
+            Some(mode as i32)
+        );
+    }
+    assert_eq!(
+        ctx.get_program_parameter(prog, constants::TRANSFORM_FEEDBACK_VARYINGS),
+        Some(2)
+    );
+    assert_eq!(
+        ctx.get_transform_feedback_varying(prog, 0),
+        Some(("gl_Position".to_string(), GlType::Vec4.gl_enum(), 1))
+    );
+    assert_eq!(
+        ctx.get_transform_feedback_varying(prog, 1),
+        Some((
+            "tfOutput2withLongName".to_string(),
+            GlType::Vec4.gl_enum(),
+            1
+        ))
+    );
+    assert_eq!(ctx.get_transform_feedback_varying(prog, 2), None);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+}
+
+#[test]
+fn uniform_uint_setters_enforce_gles3_type_table() {
+    let mut ctx = context(GlApi::WebGl2);
+    let vs = r#"#version 300 es
+precision highp float;
+in vec4 in_data;
+out vec4 out_data;
+void main() { out_data = in_data; gl_Position = vec4(0.0); }"#;
+    let fs = r#"#version 300 es
+precision highp float;
+uniform vec4 vec4_v;
+uniform ivec4 ivec4_f;
+uniform uvec4 uvec4_f;
+uniform sampler2D sampler_f;
+uniform bool b;
+uniform bvec2 bv;
+out vec4 c;
+void main() { c = vec4(1.0); }"#;
+    let p = link(&mut ctx, vs, fs);
+    ctx.use_program(p);
+    let vec4_v = ctx.get_uniform_location(p, "vec4_v");
+    let ivec4_f = ctx.get_uniform_location(p, "ivec4_f");
+    let uvec4_f = ctx.get_uniform_location(p, "uvec4_f");
+    let sampler_f = ctx.get_uniform_location(p, "sampler_f");
+    let b = ctx.get_uniform_location(p, "b");
+    let bv = ctx.get_uniform_location(p, "bv");
+    assert!([vec4_v, ivec4_f, uvec4_f, sampler_f, b, bv]
+        .iter()
+        .all(|&loc| loc >= 0));
+
+    // `uniform*ui`/`uiv` must reject float/vec and signed int/ivec uniforms.
+    ctx.uniform_1uiv(vec4_v, &[1]);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.uniform_4uiv(vec4_v, &[1, 2, 3, 4]);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.uniform_1uiv(ivec4_f, &[1]);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.uniform_4uiv(ivec4_f, &[1, 2, 3, 4]);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.uniform_1uiv(sampler_f, &[0]);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // Negative controls: uint/uvec uniforms accept uint setters only.
+    ctx.uniform_1uiv(uvec4_f, &[1]);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.uniform_4uiv(uvec4_f, &[1, 2, 3, 4]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_uniform(p, uvec4_f),
+        Some(ParameterValue::Ints(vec![1, 2, 3, 4]))
+    );
+    ctx.uniform4iv(uvec4_f, &[1, 2, 3, 4]);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.uniform4iv(ivec4_f, &[-1, -2, -3, -4]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.uniform1i(sampler_f, 2);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.get_uniform(p, sampler_f), Some(ParameterValue::Int(2)));
+
+    // GLES 3.0 §2.11.4: bool/bvec accept `uniform*ui`/`uiv` with nonzero -> true.
+    ctx.uniform_1uiv(b, &[7]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.get_uniform(p, b), Some(ParameterValue::Bool(true)));
+    ctx.uniform_1uiv(b, &[0]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.get_uniform(p, b), Some(ParameterValue::Bool(false)));
+    ctx.uniform_2uiv(bv, &[5, 0]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_uniform(p, bv),
+        Some(ParameterValue::BoolArray(vec![true, false]))
+    );
+    // Signed and float setters still accept bool/bvec.
+    ctx.uniform2iv(bv, &[0, 9]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_uniform(p, bv),
+        Some(ParameterValue::BoolArray(vec![false, true]))
+    );
+}
+
+#[test]
+fn integer_varying_encoding_matches_the_vm_lane_model() {
+    let mut ctx = context(GlApi::WebGl2);
+    let out = ctx.create_buffer();
+    ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, out);
+    ctx.buffer_data_zeroed(constants::TRANSFORM_FEEDBACK_BUFFER, 12);
+    ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, 0);
+    let layout = TfLayout {
+        mode: TfBufferMode::Interleaved,
+        varyings: vec![
+            TfVaryingInfo {
+                name: "v_u".into(),
+                ty: constants::UNSIGNED_INT,
+                size: 1,
+                clip_float: 5,
+                components: 1,
+                is_int: true,
+            },
+            TfVaryingInfo {
+                name: "v_i".into(),
+                ty: constants::INT,
+                size: 1,
+                clip_float: 6,
+                components: 1,
+                is_int: true,
+            },
+            TfVaryingInfo {
+                name: "v_b".into(),
+                ty: GlType::Bool.gl_enum(),
+                size: 1,
+                clip_float: 7,
+                components: 1,
+                is_int: true,
+            },
+        ],
+        interleaved_floats: 3,
+    };
+    let mut tf = TfObject::default();
+    tf.bindings[0] = TfBinding {
+        buffer: out,
+        offset: 0,
+        size: None,
+    };
+    let clip = [0.0f32, 0.0, 0.0, 0.0, 0.0, -1.0, 2147483648.0, f32::NAN];
+    let written = capture_primitives(
+        &crate::gl::transform_feedback::TfStream {
+            draw_mode: PrimitiveMode::Points,
+            vertex_count: 1,
+            instance_count: 1,
+            clip_verts: &clip,
+            clip_stride: 8,
+        },
+        &layout,
+        &mut tf,
+        &mut ctx.buffers,
+    );
+    assert_eq!(written, 1);
+    ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, out);
+    let mut bytes = [0u8; 12];
+    ctx.get_buffer_sub_data(constants::TRANSFORM_FEEDBACK_BUFFER, 0, &mut bytes);
+    let words: Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(words, vec![u32::MAX, i32::MIN as u32, 1]);
+}

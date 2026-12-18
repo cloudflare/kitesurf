@@ -536,6 +536,96 @@ pub(super) fn shade_batch(
     append_clip_vertices(outputs, batch_len, varying_slots, out, outcodes);
 }
 
+/// Reads one non-float component, normalizing 32-bit integers through f64 so large
+/// magnitudes keep full precision as GLES 3.0 specifies.
+pub(super) fn generic_component_wide(
+    attrib: &ResolvedAttrib,
+    data: &[u8],
+    base: usize,
+    comp: usize,
+) -> f32 {
+    if comp < attrib.size && attrib.normalized {
+        let at = base.saturating_add(comp.saturating_mul(attrib.comp_size));
+        match attrib.ty {
+            constants::UNSIGNED_INT => {
+                return read_u32(data, at)
+                    .map_or(0.0, |value| (value as f64 / u32::MAX as f64) as f32);
+            }
+            constants::INT => {
+                return read_i32(data, at).map_or(0.0, |value| {
+                    (value as f64 / i32::MAX as f64).max(-1.0) as f32
+                });
+            }
+            _ => {}
+        }
+    }
+    generic_component(attrib, data, base, comp)
+}
+
+/// Fills sixteen lanes of a non-float attribute from explicit per-lane byte bases.
+pub(super) fn fetch_generic_bases(
+    attrib: &ResolvedAttrib,
+    data: &[u8],
+    bases: &[usize; 16],
+    inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
+) {
+    let mut components = [[0.0f32; 16]; 4];
+    for (lane, &base) in bases.iter().enumerate() {
+        for (comp, values) in components.iter_mut().enumerate() {
+            if let Some(entry) = values.get_mut(lane) {
+                *entry = generic_component_wide(attrib, data, base, comp);
+            }
+        }
+    }
+    if let Some(quad) = input_quad_mut(inputs, attrib.slot) {
+        quad[0] = Lane16::from_array(components[0]);
+        quad[1] = Lane16::from_array(components[1]);
+        quad[2] = Lane16::from_array(components[2]);
+        quad[3] = Lane16::from_array(components[3]);
+    }
+}
+
+/// True when an attribute needs the f64-normalized 32-bit integer conversion path.
+fn needs_wide_normalization(attrib: &ResolvedAttrib) -> bool {
+    attrib.normalized && matches!(attrib.ty, constants::INT | constants::UNSIGNED_INT)
+}
+
+/// Per-vertex generic attribute fetch using f64 conversion for normalized 32-bit integers.
+#[inline(never)]
+pub(super) fn fetch_generic_vertex_wide(
+    attrib: &ResolvedAttrib,
+    data: &[u8],
+    indices: &[u32; 16],
+    inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
+) {
+    if !needs_wide_normalization(attrib) {
+        fetch_generic_vertex(attrib, data, indices, inputs);
+        return;
+    }
+    let bases = core::array::from_fn(|lane| {
+        (indices[lane] as usize)
+            .saturating_mul(attrib.stride)
+            .saturating_add(attrib.offset)
+    });
+    fetch_generic_bases(attrib, data, &bases, inputs);
+}
+
+/// Per-instance generic attribute fetch using f64 conversion for normalized 32-bit integers.
+#[inline(never)]
+pub(super) fn fetch_generic_instance_wide(
+    attrib: &ResolvedAttrib,
+    data: &[u8],
+    instances: &[u32; 16],
+    inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
+) {
+    if !needs_wide_normalization(attrib) {
+        fetch_generic_instance(attrib, data, instances, inputs);
+        return;
+    }
+    let bases = core::array::from_fn(|lane| instance_base(attrib, instances[lane]));
+    fetch_generic_bases(attrib, data, &bases, inputs);
+}
+
 /// True when some triangle of a compact clip stream shares an outside frustum half-space.
 fn clip_stream_frustum_reject(data: &[f32], stride: usize) -> bool {
     if stride < CLIP_HEADER_FLOATS {
