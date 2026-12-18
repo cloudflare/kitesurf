@@ -569,7 +569,7 @@ impl GlContext {
         compiled
             .attributes
             .iter()
-            .find(|a| a.name == name)
+            .find(|a| !a.builtin && a.name == name)
             .map_or(-1, |a| a.location as i32)
     }
 
@@ -873,8 +873,14 @@ impl GlContext {
             constants::VERTEX_ATTRIB_ARRAY_STRIDE => ParameterValue::Int(attrib.stride),
             constants::VERTEX_ATTRIB_ARRAY_TYPE => ParameterValue::Int(attrib.ty as i32),
             constants::VERTEX_ATTRIB_ARRAY_NORMALIZED => ParameterValue::Bool(attrib.normalized),
-            constants::VERTEX_ATTRIB_ARRAY_INTEGER => ParameterValue::Bool(attrib.integer),
-            constants::VERTEX_ATTRIB_ARRAY_DIVISOR => ParameterValue::Int(attrib.divisor as i32),
+            constants::VERTEX_ATTRIB_ARRAY_INTEGER if self.api == GlApi::WebGl2 => {
+                ParameterValue::Bool(attrib.integer)
+            }
+            constants::VERTEX_ATTRIB_ARRAY_DIVISOR
+                if self.api == GlApi::WebGl2 || self.enabled_extensions.angle_instanced_arrays =>
+            {
+                ParameterValue::Int(attrib.divisor as i32)
+            }
             constants::VERTEX_ATTRIB_ARRAY_BUFFER_BINDING => {
                 ParameterValue::Int(attrib.buffer as i32)
             }

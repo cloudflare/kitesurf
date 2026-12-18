@@ -104,6 +104,7 @@ pub enum CmdOp {
     EndTransformFeedback = 87,
     PauseTransformFeedback = 88,
     ResumeTransformFeedback = 89,
+    SampleCoverage = 90,
 }
 
 impl CmdOp {
@@ -199,6 +200,7 @@ impl CmdOp {
             87 => Self::EndTransformFeedback,
             88 => Self::PauseTransformFeedback,
             89 => Self::ResumeTransformFeedback,
+            90 => Self::SampleCoverage,
             _ => return None,
         })
     }
@@ -1156,6 +1158,13 @@ impl CmdWriter {
     pub fn resume_transform_feedback(&mut self) {
         self.push_op(CmdOp::ResumeTransformFeedback);
     }
+
+    /// Encodes `glSampleCoverage(value, invert)`.
+    pub fn sample_coverage(&mut self, value: f32, invert: bool) {
+        self.push_op(CmdOp::SampleCoverage);
+        self.push_f32(value);
+        self.push_u32(u32::from(invert));
+    }
 }
 
 /// Bounds-checked little-endian reader over one command buffer.
@@ -2077,6 +2086,11 @@ fn decode_program_misc_cmd(
         CmdOp::EndTransformFeedback => ctx.end_transform_feedback(),
         CmdOp::PauseTransformFeedback => ctx.pause_transform_feedback(),
         CmdOp::ResumeTransformFeedback => ctx.resume_transform_feedback(),
+        CmdOp::SampleCoverage => {
+            let value = reader.f32()?;
+            let invert = reader.u32()?;
+            ctx.sample_coverage(value, invert != 0);
+        }
         _ => {}
     }
     Ok(())
@@ -2086,7 +2100,7 @@ fn decode_program_misc_cmd(
 mod tests {
     use super::*;
     use crate::gl::constants;
-    use crate::gl::{ContextConfig, GlContext, DEFAULT_MAX_MEMORY_BYTES};
+    use crate::gl::{ContextConfig, GlContext, ParameterValue, DEFAULT_MAX_MEMORY_BYTES};
     use crate::shader::ir::GlApi;
 
     const VS: &str = "precision highp float;\n\
@@ -2604,6 +2618,54 @@ mod tests {
             panic!("truncated TexImage3D decoded successfully");
         };
         assert!(message.contains("unexpected end of buffer"), "{message}");
+    }
+
+    #[test]
+    fn sample_coverage_command_sets_value_and_invert_state() {
+        let mut ctx = context();
+        let mut writer = CmdWriter::new();
+        writer.sample_coverage(0.25, true);
+        assert_eq!(
+            execute_commands(&mut ctx, writer.as_bytes()).expect("sample coverage"),
+            1
+        );
+        assert_eq!(
+            ctx.get_parameter(constants::SAMPLE_COVERAGE_VALUE),
+            ParameterValue::Float(0.25)
+        );
+        assert_eq!(
+            ctx.get_parameter(constants::SAMPLE_COVERAGE_INVERT),
+            ParameterValue::Bool(true)
+        );
+
+        // Negative controls: a truncated command leaves state untouched, and Rust clamps values.
+        let mut writer = CmdWriter::new();
+        writer.sample_coverage(2.5, false);
+        let bytes = writer.as_bytes().to_vec();
+        let Err(message) = execute_commands(&mut ctx, &bytes[..bytes.len() - 1]) else {
+            panic!("truncated sample coverage decoded successfully");
+        };
+        assert!(message.contains("unexpected end of buffer"), "{message}");
+        assert_eq!(
+            ctx.get_parameter(constants::SAMPLE_COVERAGE_VALUE),
+            ParameterValue::Float(0.25)
+        );
+        assert_eq!(
+            ctx.get_parameter(constants::SAMPLE_COVERAGE_INVERT),
+            ParameterValue::Bool(true)
+        );
+        assert_eq!(
+            execute_commands(&mut ctx, &bytes).expect("clamped sample coverage"),
+            1
+        );
+        assert_eq!(
+            ctx.get_parameter(constants::SAMPLE_COVERAGE_VALUE),
+            ParameterValue::Float(1.0)
+        );
+        assert_eq!(
+            ctx.get_parameter(constants::SAMPLE_COVERAGE_INVERT),
+            ParameterValue::Bool(false)
+        );
     }
 
     #[test]

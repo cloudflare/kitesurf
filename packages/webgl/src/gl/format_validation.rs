@@ -143,6 +143,63 @@ pub(super) fn gl_internal_format_is_float(fmt: u32) -> bool {
     )
 }
 
+/// True when a color internal format stores sRGB-encoded components.
+pub(super) fn gl_internal_format_is_srgb(fmt: u32) -> bool {
+    matches!(
+        format_info(fmt).map(|info| info.class),
+        Some(ColorClass::Srgb)
+    )
+}
+
+/// True for the client format enums `glReadPixels` accepts in WebGL 1 and 2.
+pub(super) fn is_valid_read_pixel_format(format: u32) -> bool {
+    matches!(
+        format,
+        constants::ALPHA
+            | constants::RED
+            | constants::RG
+            | constants::RGB
+            | constants::RGBA
+            | constants::RED_INTEGER
+            | constants::RG_INTEGER
+            | constants::RGB_INTEGER
+            | constants::RGBA_INTEGER
+    )
+}
+
+/// True when a `glReadPixels` format selects integer channels.
+pub(super) fn read_pixel_format_is_integer(format: u32) -> bool {
+    matches!(
+        format,
+        constants::RED_INTEGER
+            | constants::RG_INTEGER
+            | constants::RGB_INTEGER
+            | constants::RGBA_INTEGER
+    )
+}
+
+/// True for the client type enums `glReadPixels` accepts as valid GL enums.
+pub(super) fn is_valid_read_pixel_type(ty: u32) -> bool {
+    matches!(
+        ty,
+        constants::UNSIGNED_BYTE
+            | constants::BYTE
+            | constants::UNSIGNED_SHORT
+            | constants::SHORT
+            | constants::UNSIGNED_INT
+            | constants::INT
+            | constants::HALF_FLOAT
+            | constants::HALF_FLOAT_OES
+            | constants::FLOAT
+            | constants::UNSIGNED_SHORT_5_6_5
+            | constants::UNSIGNED_SHORT_4_4_4_4
+            | constants::UNSIGNED_SHORT_5_5_5_1
+            | constants::UNSIGNED_INT_2_10_10_10_REV
+            | constants::UNSIGNED_INT_10F_11F_11F_REV
+            | constants::UNSIGNED_INT_5_9_9_9_REV
+    )
+}
+
 fn is_webgl1_base_or_ext_format(format: u32, ext: &EnabledExtensions) -> bool {
     match format {
         constants::ALPHA
@@ -833,6 +890,14 @@ pub(super) fn gl_internal_format_component_bits(fmt: u32) -> [u8; 4] {
         constants::RGBA32F | constants::RGBA32I | constants::RGBA32UI => [32, 32, 32, 32],
         constants::R11F_G11F_B10F => [11, 11, 10, 0],
         constants::RGB9_E5 => [9, 9, 9, 0],
+        constants::DEPTH_COMPONENT
+        | constants::DEPTH_COMPONENT16
+        | constants::DEPTH_COMPONENT24
+        | constants::DEPTH_COMPONENT32F
+        | constants::DEPTH_STENCIL
+        | constants::DEPTH24_STENCIL8
+        | constants::DEPTH32F_STENCIL8
+        | constants::STENCIL_INDEX8 => [0, 0, 0, 0],
         _ => [8, 8, 8, 8],
     }
 }
@@ -841,7 +906,10 @@ pub(super) fn gl_internal_format_component_bits(fmt: u32) -> [u8; 4] {
 pub(super) fn depth_bits_for_internal_format(fmt: u32) -> i32 {
     match fmt {
         constants::DEPTH_COMPONENT16 => 16,
-        constants::DEPTH_COMPONENT24 | constants::DEPTH24_STENCIL8 | constants::DEPTH_STENCIL => 24,
+        constants::DEPTH_COMPONENT
+        | constants::DEPTH_COMPONENT24
+        | constants::DEPTH24_STENCIL8
+        | constants::DEPTH_STENCIL => 24,
         constants::DEPTH_COMPONENT32F | constants::DEPTH32F_STENCIL8 => 32,
         _ => 0,
     }

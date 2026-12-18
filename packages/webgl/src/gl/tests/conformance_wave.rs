@@ -517,7 +517,7 @@ fn draw_elements_validates_before_zero_count_and_oom() {
     ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, element_buffer);
     ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &[0u8, 1, 2, 3, 4, 5]);
     ctx.draw_elements(constants::TRIANGLES, 0, constants::UNSIGNED_BYTE, 0);
-    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
     ctx.draw_elements(constants::TRIANGLES, i32::MAX, constants::UNSIGNED_SHORT, 0);
     assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
     ctx.draw_elements(constants::TRIANGLES, 1, constants::UNSIGNED_SHORT, 1);
@@ -535,7 +535,7 @@ fn draw_elements_validates_before_zero_count_and_oom() {
     assert_eq!(webgl1.get_error(), constants::INVALID_ENUM);
     webgl1.enable_extension("OES_element_index_uint");
     webgl1.draw_elements(constants::TRIANGLES, 0, constants::UNSIGNED_INT, 0);
-    assert_eq!(webgl1.get_error(), constants::NO_ERROR);
+    assert_eq!(webgl1.get_error(), constants::INVALID_OPERATION);
 }
 
 #[test]

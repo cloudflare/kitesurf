@@ -131,9 +131,8 @@ fn blit_exact_2x_matches_fixed_point_reference() {
         let src_bytes = src.primary_rgba8().unwrap();
         let dst_bytes = actual.primary_rgba8().unwrap();
         let texel = |x: i32, y: i32| -> [u8; 4] {
-            if x < 0 || y < 0 || x >= sw as i32 || y >= sh as i32 {
-                return [0; 4];
-            }
+            let x = x.clamp(0, sw as i32 - 1);
+            let y = y.clamp(0, sh as i32 - 1);
             let at = (y as usize * sw as usize + x as usize) * 4;
             let px = &src_bytes[at..at + 4];
             [px[0], px[1], px[2], px[3]]

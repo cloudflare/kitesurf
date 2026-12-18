@@ -5627,3 +5627,250 @@ fn copy_tex_image_and_sub_image_masks_float_channels() {
         );
     }
 }
+
+#[test]
+fn tex_parameterf_rounds_integer_pnames_to_nearest_integer() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+
+    // GLES 3.0 rounds float parameters to the nearest integer for integer pnames.
+    ctx.tex_parameterf(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL, 1.6);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL),
+        ParameterValue::Int(2)
+    );
+    ctx.tex_parameterf(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL, 1.4);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL),
+        ParameterValue::Int(1)
+    );
+    ctx.tex_parameterf(constants::TEXTURE_2D, constants::TEXTURE_MAX_LEVEL, 7.6);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MAX_LEVEL),
+        ParameterValue::Int(8)
+    );
+    ctx.tex_parameterf(constants::TEXTURE_2D, constants::TEXTURE_MAX_LEVEL, 6.4);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MAX_LEVEL),
+        ParameterValue::Int(6)
+    );
+
+    // `-0.1` rounds to 0 and succeeds, while `-0.6` rounds to -1 and is rejected.
+    ctx.tex_parameterf(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL, 4.0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.tex_parameterf(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL, -0.1);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL),
+        ParameterValue::Int(0)
+    );
+    ctx.tex_parameterf(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL, 4.0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.tex_parameterf(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL, -0.6);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL),
+        ParameterValue::Int(4)
+    );
+    ctx.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_MAX_LEVEL, -1);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MAX_LEVEL),
+        ParameterValue::Int(6)
+    );
+
+    // Negative controls: LOD parameters keep their fractional values, and enum pnames round.
+    ctx.tex_parameterf(constants::TEXTURE_2D, constants::TEXTURE_MIN_LOD, -2.75);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MIN_LOD),
+        ParameterValue::Float(-2.75)
+    );
+    ctx.tex_parameterf(constants::TEXTURE_2D, constants::TEXTURE_MAX_LOD, 3.25);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MAX_LOD),
+        ParameterValue::Float(3.25)
+    );
+    ctx.tex_parameterf(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_WRAP_S,
+        constants::CLAMP_TO_EDGE as f32,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_WRAP_S),
+        ParameterValue::Int(constants::CLAMP_TO_EDGE as i32)
+    );
+    ctx.tex_parameterf(constants::TEXTURE_2D, constants::TEXTURE_WRAP_S, 0.25);
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_WRAP_S),
+        ParameterValue::Int(constants::CLAMP_TO_EDGE as i32)
+    );
+}
+
+#[test]
+fn unsized_depth_attachments_report_depth_and_stencil_bits() {
+    let mut ctx = context(GlApi::WebGl1);
+    ctx.enable_extension("WEBGL_depth_texture");
+
+    // Negative control: a color-only FBO reports no depth or stencil bits.
+    let color_fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, color_fbo);
+    let color = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, color);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        color,
+        0,
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::DEPTH_BITS),
+        ParameterValue::Int(0)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::STENCIL_BITS),
+        ParameterValue::Int(0)
+    );
+
+    // Unsized `DEPTH_COMPONENT` reports at least 16 depth bits and no stencil bits.
+    let depth = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, depth);
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAG_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::DEPTH_COMPONENT,
+        2,
+        2,
+        constants::DEPTH_COMPONENT,
+        constants::UNSIGNED_SHORT,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::DEPTH_ATTACHMENT,
+        constants::TEXTURE_2D,
+        depth,
+        0,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::DEPTH_BITS),
+        ParameterValue::Int(24)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::STENCIL_BITS),
+        ParameterValue::Int(0)
+    );
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_ATTACHMENT,
+            constants::FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE,
+        ),
+        ParameterValue::Int(24)
+    );
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_ATTACHMENT,
+            constants::FRAMEBUFFER_ATTACHMENT_RED_SIZE,
+        ),
+        ParameterValue::Int(0)
+    );
+
+    // Unsized `DEPTH_STENCIL` reports 24 depth bits and 8 stencil bits.
+    let depth_stencil = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, depth_stencil);
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAG_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::DEPTH_STENCIL,
+        2,
+        2,
+        constants::DEPTH_STENCIL,
+        constants::UNSIGNED_INT_24_8,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let depth_stencil_fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, depth_stencil_fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::DEPTH_STENCIL_ATTACHMENT,
+        constants::TEXTURE_2D,
+        depth_stencil,
+        0,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::DEPTH_BITS),
+        ParameterValue::Int(24)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::STENCIL_BITS),
+        ParameterValue::Int(8)
+    );
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_STENCIL_ATTACHMENT,
+            constants::FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE,
+        ),
+        ParameterValue::Int(24)
+    );
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_STENCIL_ATTACHMENT,
+            constants::FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE,
+        ),
+        ParameterValue::Int(8)
+    );
+}

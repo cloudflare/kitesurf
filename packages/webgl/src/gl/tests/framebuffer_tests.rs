@@ -3295,3 +3295,676 @@ fn immutable_tex_draw_feedback_clamps_base_and_max_level() {
     ctx.draw_arrays(constants::TRIANGLES, 0, 3);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
+
+fn attach_test_renderbuffer(
+    ctx: &mut GlContext,
+    attachment: u32,
+    format: u32,
+    width: i32,
+    height: i32,
+) -> u32 {
+    let renderbuffer = ctx.create_renderbuffer();
+    ctx.bind_renderbuffer(constants::RENDERBUFFER, renderbuffer);
+    ctx.renderbuffer_storage(constants::RENDERBUFFER, format, width, height);
+    ctx.framebuffer_renderbuffer(
+        constants::FRAMEBUFFER,
+        attachment,
+        constants::RENDERBUFFER,
+        renderbuffer,
+    );
+    renderbuffer
+}
+
+fn test_texture_2d(ctx: &mut GlContext, internal: u32, format: u32, ty: u32, size: i32) -> u32 {
+    let texture = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, texture);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        internal,
+        size,
+        size,
+        format,
+        ty,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR, "upload {internal:#x}");
+    texture
+}
+
+#[test]
+fn blit_skips_out_of_bounds_sources_and_clamps_linear_edges() {
+    let mut ctx = context(GlApi::WebGl2);
+    let src = test_texture_2d(
+        &mut ctx,
+        constants::RGBA8,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        1,
+    );
+    // Replace the 1x1 upload with a 3x1 strip whose channels identify each texel.
+    ctx.bind_texture(constants::TEXTURE_2D, src);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        3,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&[10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255]),
+    );
+    let src_fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, src_fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        src,
+        0,
+    );
+    let dst = test_texture_2d(
+        &mut ctx,
+        constants::RGBA8,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        1,
+    );
+    ctx.bind_texture(constants::TEXTURE_2D, dst);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        4,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    let dst_fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, dst_fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        dst,
+        0,
+    );
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, src_fbo);
+    ctx.bind_framebuffer(constants::DRAW_FRAMEBUFFER, dst_fbo);
+    ctx.blit_framebuffer(
+        -1,
+        0,
+        2,
+        1,
+        0,
+        0,
+        3,
+        1,
+        constants::COLOR_BUFFER_BIT,
+        constants::NEAREST,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, dst_fbo);
+    let nearest = ctx.read_pixels(0, 0, 4, 1);
+    assert_eq!(&nearest[0..4], &[0, 0, 0, 255], "left edge untouched");
+    assert_eq!(&nearest[4..8], &[10, 20, 30, 255]);
+    assert_eq!(&nearest[8..12], &[40, 50, 60, 255]);
+    assert_eq!(&nearest[12..16], &[0, 0, 0, 255], "right edge untouched");
+
+    // Exact 2x LINEAR upscale clamps taps to the window's first and last texels.
+    let edge_src = test_texture_2d(
+        &mut ctx,
+        constants::RGBA8,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        1,
+    );
+    ctx.bind_texture(constants::TEXTURE_2D, edge_src);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        2,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&[40, 0, 0, 255, 200, 0, 0, 255]),
+    );
+    let edge_src_fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, edge_src_fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        edge_src,
+        0,
+    );
+    let edge_dst = test_texture_2d(
+        &mut ctx,
+        constants::RGBA8,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        1,
+    );
+    ctx.bind_texture(constants::TEXTURE_2D, edge_dst);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        4,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    let edge_dst_fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, edge_dst_fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        edge_dst,
+        0,
+    );
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, edge_src_fbo);
+    ctx.bind_framebuffer(constants::DRAW_FRAMEBUFFER, edge_dst_fbo);
+    ctx.blit_framebuffer(
+        0,
+        0,
+        2,
+        1,
+        0,
+        0,
+        4,
+        1,
+        constants::COLOR_BUFFER_BIT,
+        constants::LINEAR,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, edge_dst_fbo);
+    let linear = ctx.read_pixels(0, 0, 4, 1);
+    let reds: Vec<u8> = linear.chunks_exact(4).map(|px| px[0]).collect();
+    assert_eq!(reds, vec![40, 80, 160, 200], "clamped 2x edges");
+    assert!(linear.chunks_exact(4).all(|px| px[3] == 255));
+}
+
+#[test]
+fn renderbuffer_default_and_depth_stencil_attachment_completeness() {
+    let mut ctx = context(GlApi::WebGl2);
+    let rb = ctx.create_renderbuffer();
+    ctx.bind_renderbuffer(constants::RENDERBUFFER, rb);
+    assert_eq!(
+        ctx.get_renderbuffer_parameter(
+            constants::RENDERBUFFER,
+            constants::RENDERBUFFER_INTERNAL_FORMAT
+        ),
+        ParameterValue::Int(constants::RGBA4 as i32)
+    );
+    assert_eq!(
+        ctx.get_renderbuffer_parameter(constants::RENDERBUFFER, constants::RENDERBUFFER_WIDTH),
+        ParameterValue::Int(0)
+    );
+
+    for format in [
+        constants::DEPTH_COMPONENT16,
+        constants::DEPTH_COMPONENT24,
+        constants::DEPTH_COMPONENT32F,
+    ] {
+        let fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        attach_test_renderbuffer(
+            &mut ctx,
+            constants::COLOR_ATTACHMENT0,
+            constants::RGBA8,
+            4,
+            4,
+        );
+        attach_test_renderbuffer(&mut ctx, constants::STENCIL_ATTACHMENT, format, 4, 4);
+        assert_eq!(
+            ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+            constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
+            "depth-only renderbuffer {format:#x} must not back stencil"
+        );
+    }
+
+    // Pure-stencil renderbuffers cannot back depth, and depth-stencil ones cover both.
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    attach_test_renderbuffer(
+        &mut ctx,
+        constants::COLOR_ATTACHMENT0,
+        constants::RGBA8,
+        4,
+        4,
+    );
+    attach_test_renderbuffer(
+        &mut ctx,
+        constants::DEPTH_ATTACHMENT,
+        constants::STENCIL_INDEX8,
+        4,
+        4,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+    );
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    attach_test_renderbuffer(
+        &mut ctx,
+        constants::COLOR_ATTACHMENT0,
+        constants::RGBA8,
+        4,
+        4,
+    );
+    let depth_stencil = attach_test_renderbuffer(
+        &mut ctx,
+        constants::DEPTH_ATTACHMENT,
+        constants::DEPTH24_STENCIL8,
+        4,
+        4,
+    );
+    ctx.framebuffer_renderbuffer(
+        constants::FRAMEBUFFER,
+        constants::STENCIL_ATTACHMENT,
+        constants::RENDERBUFFER,
+        depth_stencil,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+
+    // Mixed sample counts are an incomplete multisample framebuffer.
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    let ms_rb = ctx.create_renderbuffer();
+    ctx.bind_renderbuffer(constants::RENDERBUFFER, ms_rb);
+    ctx.renderbuffer_storage_multisample(constants::RENDERBUFFER, 4, constants::RGBA8, 4, 4);
+    ctx.framebuffer_renderbuffer(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::RENDERBUFFER,
+        ms_rb,
+    );
+    attach_test_renderbuffer(
+        &mut ctx,
+        constants::DEPTH_ATTACHMENT,
+        constants::DEPTH_COMPONENT16,
+        4,
+        4,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_INCOMPLETE_MULTISAMPLE
+    );
+
+    // Texture attachment point rules reject non-renderable color and depth textures.
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    let snorm = test_texture_2d(
+        &mut ctx,
+        constants::RGB8_SNORM,
+        constants::RGB,
+        constants::BYTE,
+        4,
+    );
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        snorm,
+        0,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+    );
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    let color_float = test_texture_2d(
+        &mut ctx,
+        constants::RGBA32F,
+        constants::RGBA,
+        constants::FLOAT,
+        4,
+    );
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::DEPTH_ATTACHMENT,
+        constants::TEXTURE_2D,
+        color_float,
+        0,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+    );
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    let depth_only = test_texture_2d(
+        &mut ctx,
+        constants::DEPTH_COMPONENT24,
+        constants::DEPTH_COMPONENT,
+        constants::UNSIGNED_INT,
+        4,
+    );
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::STENCIL_ATTACHMENT,
+        constants::TEXTURE_2D,
+        depth_only,
+        0,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+    );
+
+    // Detaching with a wildly high level is legal; the attachment becomes empty.
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        depth_only,
+        1000,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        0,
+        1000,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE
+        ),
+        ParameterValue::Int(constants::NONE as i32)
+    );
+}
+
+#[test]
+fn read_pixels_validates_pairs_and_preserves_untouched_bytes() {
+    let mut ctx = context(GlApi::WebGl2);
+    ctx.clear_color(1.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    let mut out = [9u8; 12];
+    let written = ctx.read_pixels_into(
+        -1,
+        0,
+        3,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        &mut out,
+    );
+    assert_eq!(written, 12);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(&out[0..4], &[9; 4], "out-of-bounds pixel untouched");
+    assert_eq!(&out[4..12], &[255, 0, 0, 255, 255, 0, 0, 255]);
+
+    let pbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::PIXEL_PACK_BUFFER, pbo);
+    ctx.buffer_data(constants::PIXEL_PACK_BUFFER, &[9u8; 12]);
+    ctx.read_pixels_to_pbo(-1, 0, 3, 1, constants::RGBA, constants::UNSIGNED_BYTE, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let data = &ctx.buffers.get(&pbo).expect("pbo").data;
+    assert_eq!(&data[0..4], &[9; 4], "out-of-bounds PBO pixel untouched");
+    assert_eq!(&data[4..12], &[255, 0, 0, 255, 255, 0, 0, 255]);
+    ctx.bind_buffer(constants::PIXEL_PACK_BUFFER, 0);
+
+    // PACK_SKIP_PIXELS + width beyond PACK_ROW_LENGTH is an invalid pack layout.
+    ctx.pixel_storei(constants::PACK_SKIP_PIXELS, 1);
+    let mut small = [0u8; 16];
+    assert_eq!(
+        ctx.read_pixels_into(
+            0,
+            0,
+            3,
+            1,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            &mut small
+        ),
+        0
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.pixel_storei(constants::PACK_SKIP_PIXELS, 0);
+
+    // Invalid enums are INVALID_ENUM; valid enums in unsupported pairs are INVALID_OPERATION.
+    assert_eq!(
+        ctx.read_pixels_into(
+            0,
+            0,
+            1,
+            1,
+            constants::LUMINANCE,
+            constants::UNSIGNED_BYTE,
+            &mut small
+        ),
+        0
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    assert_eq!(
+        ctx.read_pixels_into(
+            0,
+            0,
+            1,
+            1,
+            constants::RGBA,
+            constants::UNSIGNED_INT_24_8,
+            &mut small
+        ),
+        0
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    assert_eq!(
+        ctx.read_pixels_into(
+            0,
+            0,
+            1,
+            1,
+            constants::RGBA,
+            constants::UNSIGNED_SHORT_4_4_4_4,
+            &mut small
+        ),
+        0
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // FBO attachment compatibility: packed 2_10_10_10 read from RGB10_A2, FLOAT rejected.
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    attach_test_renderbuffer(
+        &mut ctx,
+        constants::COLOR_ATTACHMENT0,
+        constants::RGB10_A2,
+        4,
+        4,
+    );
+    ctx.clear_color(0.7, 0.0, 0.5, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let mut packed = [0u8; 4];
+    assert_eq!(
+        ctx.read_pixels_into(
+            0,
+            0,
+            1,
+            1,
+            constants::RGBA,
+            constants::UNSIGNED_INT_2_10_10_10_REV,
+            &mut packed
+        ),
+        4
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let word = u32::from_le_bytes(packed);
+    let red = word & 0x3ff;
+    let blue = (word >> 20) & 0x3ff;
+    let alpha = word >> 30;
+    assert!(red.abs_diff(716) <= 2, "red {red}");
+    assert!(blue.abs_diff(512) <= 2, "blue {blue}");
+    assert_eq!(alpha, 3);
+
+    let mut float_out = [0u8; 16];
+    assert_eq!(
+        ctx.read_pixels_into(
+            0,
+            0,
+            1,
+            1,
+            constants::RGBA,
+            constants::FLOAT,
+            &mut float_out
+        ),
+        0
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+}
+
+#[test]
+fn blit_rejects_multisampled_draws_and_validates_multisampled_reads() {
+    let mut ctx = context(GlApi::WebGl2);
+    let source = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, source);
+    attach_test_renderbuffer(
+        &mut ctx,
+        constants::COLOR_ATTACHMENT0,
+        constants::RGBA8,
+        4,
+        4,
+    );
+    let ms_source = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, ms_source);
+    let ms_rb = ctx.create_renderbuffer();
+    ctx.bind_renderbuffer(constants::RENDERBUFFER, ms_rb);
+    ctx.renderbuffer_storage_multisample(constants::RENDERBUFFER, 4, constants::RGBA8, 4, 4);
+    ctx.framebuffer_renderbuffer(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::RENDERBUFFER,
+        ms_rb,
+    );
+    let destination = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, destination);
+    attach_test_renderbuffer(
+        &mut ctx,
+        constants::COLOR_ATTACHMENT0,
+        constants::RGBA8,
+        8,
+        8,
+    );
+
+    ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, source);
+    ctx.bind_framebuffer(constants::DRAW_FRAMEBUFFER, ms_source);
+    ctx.blit_framebuffer(
+        0,
+        0,
+        4,
+        4,
+        0,
+        0,
+        4,
+        4,
+        constants::COLOR_BUFFER_BIT,
+        constants::NEAREST,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, ms_source);
+    ctx.bind_framebuffer(constants::DRAW_FRAMEBUFFER, destination);
+    ctx.blit_framebuffer(
+        0,
+        0,
+        4,
+        4,
+        0,
+        0,
+        4,
+        4,
+        constants::COLOR_BUFFER_BIT,
+        constants::NEAREST,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.blit_framebuffer(
+        0,
+        0,
+        4,
+        4,
+        1,
+        0,
+        5,
+        4,
+        constants::COLOR_BUFFER_BIT,
+        constants::NEAREST,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.blit_framebuffer(
+        0,
+        0,
+        4,
+        4,
+        0,
+        0,
+        8,
+        8,
+        constants::COLOR_BUFFER_BIT,
+        constants::NEAREST,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    let srgb_destination = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, srgb_destination);
+    attach_test_renderbuffer(
+        &mut ctx,
+        constants::COLOR_ATTACHMENT0,
+        constants::SRGB8_ALPHA8,
+        4,
+        4,
+    );
+    ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, ms_source);
+    ctx.bind_framebuffer(constants::DRAW_FRAMEBUFFER, srgb_destination);
+    ctx.blit_framebuffer(
+        0,
+        0,
+        4,
+        4,
+        0,
+        0,
+        4,
+        4,
+        constants::COLOR_BUFFER_BIT,
+        constants::NEAREST,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // readPixels on a multisampled read framebuffer is INVALID_OPERATION.
+    ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, ms_source);
+    let mut pixel = [0u8; 4];
+    assert_eq!(
+        ctx.read_pixels_into(
+            0,
+            0,
+            1,
+            1,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            &mut pixel
+        ),
+        0
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+}

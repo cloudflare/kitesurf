@@ -2952,7 +2952,7 @@ fn read_buffer_missing_images_invalidate_and_framebuffer_parameter_rules() {
         constants::STENCIL,
         constants::FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE,
     );
-    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
 
     ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
     assert_eq!(
@@ -3187,4 +3187,723 @@ fn framebuffer_texture_layer_boundaries_and_multisample_depth_stencil() {
         1,
     );
     assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+}
+
+const FRAMEBUFFER_DEFAULT: u32 = 0x8218;
+
+#[test]
+fn sample_coverage_clamps_and_reports_both_queries() {
+    let mut ctx = context(GlApi::WebGl2);
+    assert_eq!(
+        ctx.get_parameter(constants::SAMPLE_COVERAGE_VALUE),
+        ParameterValue::Float(1.0)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::SAMPLE_COVERAGE_INVERT),
+        ParameterValue::Bool(false)
+    );
+
+    ctx.sample_coverage(0.375, true);
+    assert_eq!(
+        ctx.get_parameter(constants::SAMPLE_COVERAGE_VALUE),
+        ParameterValue::Float(0.375)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::SAMPLE_COVERAGE_INVERT),
+        ParameterValue::Bool(true)
+    );
+
+    for (input, expected) in [(-1.0, 0.0), (-0.5, 0.0), (1.45, 1.0), (3.5, 1.0)] {
+        ctx.sample_coverage(input, false);
+        assert_eq!(
+            ctx.get_parameter(constants::SAMPLE_COVERAGE_VALUE),
+            ParameterValue::Float(expected),
+            "input {input}"
+        );
+    }
+    ctx.sample_coverage(f32::NAN, true);
+    assert_eq!(
+        ctx.get_parameter(constants::SAMPLE_COVERAGE_VALUE),
+        ParameterValue::Float(0.0)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::SAMPLE_COVERAGE_INVERT),
+        ParameterValue::Bool(true)
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn default_framebuffer_attachments_report_default_type_and_sizes() {
+    let mut ctx = raw_context(GlApi::WebGl2, true, true);
+    for (attachment, components, depth, stencil) in [
+        (constants::BACK, [8, 8, 8, 8], 0, 0),
+        (constants::DEPTH, [0, 0, 0, 0], 24, 0),
+        (constants::STENCIL, [0, 0, 0, 0], 0, 8),
+    ] {
+        assert_eq!(
+            ctx.get_framebuffer_attachment_parameter(
+                constants::FRAMEBUFFER,
+                attachment,
+                constants::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE
+            ),
+            ParameterValue::Int(FRAMEBUFFER_DEFAULT as i32),
+            "attachment {attachment:#x}"
+        );
+        assert_eq!(
+            ctx.get_framebuffer_attachment_parameter(
+                constants::FRAMEBUFFER,
+                attachment,
+                constants::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING
+            ),
+            ParameterValue::Int(constants::LINEAR as i32)
+        );
+        assert_eq!(
+            ctx.get_framebuffer_attachment_parameter(
+                constants::FRAMEBUFFER,
+                attachment,
+                constants::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE
+            ),
+            ParameterValue::Int(constants::UNSIGNED_NORMALIZED as i32)
+        );
+        let sizes = [
+            constants::FRAMEBUFFER_ATTACHMENT_RED_SIZE,
+            constants::FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,
+            constants::FRAMEBUFFER_ATTACHMENT_BLUE_SIZE,
+            constants::FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE,
+            constants::FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE,
+            constants::FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE,
+        ];
+        let expected = [
+            components[0],
+            components[1],
+            components[2],
+            components[3],
+            depth,
+            stencil,
+        ];
+        for (pname, want) in sizes.iter().zip(expected) {
+            assert_eq!(
+                ctx.get_framebuffer_attachment_parameter(
+                    constants::FRAMEBUFFER,
+                    attachment,
+                    *pname
+                ),
+                ParameterValue::Int(want),
+                "attachment {attachment:#x} pname {pname:#x}"
+            );
+        }
+    }
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::BACK,
+            constants::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME
+        ),
+        ParameterValue::Unsupported
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+
+    // Without a stencil buffer the default STENCIL attachment is NONE and not queryable.
+    let mut no_stencil = raw_context(GlApi::WebGl2, true, false);
+    assert_eq!(
+        no_stencil.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::STENCIL,
+            constants::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE
+        ),
+        ParameterValue::Int(constants::NONE as i32)
+    );
+    assert_eq!(
+        no_stencil.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::STENCIL,
+            constants::FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE
+        ),
+        ParameterValue::Unsupported
+    );
+    assert_eq!(no_stencil.get_error(), constants::INVALID_OPERATION);
+}
+
+#[test]
+fn fbo_attachment_negative_queries_follow_object_types() {
+    let mut ctx = raw_context(GlApi::WebGl2, true, false);
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    let rb_depth = attach_renderbuffer(
+        &mut ctx,
+        constants::DEPTH_ATTACHMENT,
+        constants::DEPTH_COMPONENT16,
+    );
+    let rb_stencil = attach_renderbuffer(
+        &mut ctx,
+        constants::STENCIL_ATTACHMENT,
+        constants::STENCIL_INDEX8,
+    );
+
+    // Renderbuffer object types reject texture pnames with INVALID_ENUM.
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_ATTACHMENT,
+            constants::FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL
+        ),
+        ParameterValue::Unsupported
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+
+    // Different depth and stencil objects make the combined attachment invalid.
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_STENCIL_ATTACHMENT,
+            constants::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME
+        ),
+        ParameterValue::Unsupported
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    let _ = (rb_depth, rb_stencil);
+
+    // An unattached color point reports NONE and an empty object name.
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE
+        ),
+        ParameterValue::Int(constants::NONE as i32)
+    );
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME
+        ),
+        ParameterValue::Int(0)
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE
+        ),
+        ParameterValue::Unsupported
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // A combined depth-stencil attachment has no single component type.
+    ctx.framebuffer_renderbuffer(
+        constants::FRAMEBUFFER,
+        constants::STENCIL_ATTACHMENT,
+        constants::RENDERBUFFER,
+        rb_depth,
+    );
+    ctx.framebuffer_renderbuffer(
+        constants::FRAMEBUFFER,
+        constants::DEPTH_ATTACHMENT,
+        constants::RENDERBUFFER,
+        rb_depth,
+    );
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_STENCIL_ATTACHMENT,
+            constants::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME
+        ),
+        ParameterValue::Int(rb_depth as i32)
+    );
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_STENCIL_ATTACHMENT,
+            constants::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE
+        ),
+        ParameterValue::Unsupported
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+}
+
+#[test]
+fn state_queries_meet_limits_and_blend_destination_accepts_saturate() {
+    let mut ctx = context(GlApi::WebGl2);
+    let cube = match ctx.get_parameter(constants::MAX_CUBE_MAP_TEXTURE_SIZE) {
+        ParameterValue::Int(value) => value,
+        other => panic!("unexpected cube size {other:?}"),
+    };
+    assert!(cube >= 2048, "cube limit {cube} meets the WebGL 2 floor");
+    assert!((cube as u32).is_power_of_two());
+
+    ctx.blend_func(constants::ONE, constants::SRC_ALPHA_SATURATE);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_parameter(constants::BLEND_DST_RGB),
+        ParameterValue::Int(constants::SRC_ALPHA_SATURATE as i32)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::BLEND_DST_ALPHA),
+        ParameterValue::Int(constants::SRC_ALPHA_SATURATE as i32)
+    );
+    ctx.blend_func_separate(
+        constants::ZERO,
+        constants::SRC_ALPHA_SATURATE,
+        constants::SRC_ALPHA_SATURATE,
+        constants::ZERO,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_parameter(constants::BLEND_DST_RGB),
+        ParameterValue::Int(constants::SRC_ALPHA_SATURATE as i32)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::BLEND_SRC_ALPHA),
+        ParameterValue::Int(constants::SRC_ALPHA_SATURATE as i32)
+    );
+    ctx.blend_equation_separate(constants::MIN, constants::MAX);
+    assert_eq!(
+        ctx.get_parameter(constants::BLEND_EQUATION_RGB),
+        ParameterValue::Int(constants::MIN as i32)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::BLEND_EQUATION_ALPHA),
+        ParameterValue::Int(constants::MAX as i32)
+    );
+}
+
+#[test]
+fn texture_parameter_defaults_and_integer_levels_report_back() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    for (pname, want) in [
+        (constants::TEXTURE_BASE_LEVEL, ParameterValue::Int(0)),
+        (constants::TEXTURE_MAX_LEVEL, ParameterValue::Int(1000)),
+        (constants::TEXTURE_MIN_LOD, ParameterValue::Float(-1000.0)),
+        (constants::TEXTURE_MAX_LOD, ParameterValue::Float(1000.0)),
+        (
+            constants::TEXTURE_COMPARE_MODE,
+            ParameterValue::Int(constants::NONE as i32),
+        ),
+        (
+            constants::TEXTURE_COMPARE_FUNC,
+            ParameterValue::Int(constants::LEQUAL as i32),
+        ),
+        (
+            constants::TEXTURE_IMMUTABLE_FORMAT,
+            ParameterValue::Bool(false),
+        ),
+        (constants::TEXTURE_IMMUTABLE_LEVELS, ParameterValue::Int(0)),
+        (
+            constants::TEXTURE_WRAP_R,
+            ParameterValue::Int(constants::REPEAT as i32),
+        ),
+    ] {
+        assert_eq!(
+            ctx.get_tex_parameter(constants::TEXTURE_2D, pname),
+            want,
+            "pname {pname:#x}"
+        );
+    }
+    ctx.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL, 3);
+    ctx.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_MAX_LEVEL, 7);
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_COMPARE_MODE,
+        constants::COMPARE_REF_TO_TEXTURE as i32,
+    );
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL),
+        ParameterValue::Int(3)
+    );
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MAX_LEVEL),
+        ParameterValue::Int(7)
+    );
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_COMPARE_MODE),
+        ParameterValue::Int(constants::COMPARE_REF_TO_TEXTURE as i32)
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn vertex_attrib_i_pointer_limits_types_and_offsets() {
+    let mut ctx = context(GlApi::WebGl2);
+    let buffer = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, buffer);
+    for ty in [
+        constants::FLOAT,
+        constants::HALF_FLOAT,
+        constants::INT_2_10_10_10_REV,
+        constants::UNSIGNED_INT_2_10_10_10_REV,
+        0,
+    ] {
+        ctx.vertex_attrib_i_pointer(0, 1, ty, 0, 0);
+        assert_eq!(
+            ctx.get_error(),
+            constants::INVALID_ENUM,
+            "type {ty:#x} must be rejected by vertexAttribIPointer"
+        );
+    }
+    for ty in [
+        constants::BYTE,
+        constants::UNSIGNED_BYTE,
+        constants::SHORT,
+        constants::UNSIGNED_SHORT,
+        constants::INT,
+        constants::UNSIGNED_INT,
+    ] {
+        ctx.vertex_attrib_i_pointer(0, 2, ty, 0, 0);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR, "type {ty:#x}");
+    }
+    // Negative control: vertexAttribPointer still accepts FLOAT.
+    ctx.vertex_attrib_pointer(0, 2, constants::FLOAT, false, 0, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // A wrapped negative JS offset arrives larger than any addressable buffer.
+    let wrapped = DEFAULT_MAX_MEMORY_BYTES + 4;
+    ctx.vertex_attrib_pointer(0, 2, constants::FLOAT, false, 0, wrapped);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+
+    let webgl1 = context(GlApi::WebGl1);
+    let mut webgl1 = webgl1;
+    assert_eq!(
+        webgl1.get_vertex_attrib(0, constants::VERTEX_ATTRIB_ARRAY_INTEGER),
+        None
+    );
+    assert_eq!(webgl1.get_error(), constants::INVALID_ENUM);
+    let mut webgl2 = context(GlApi::WebGl2);
+    assert_eq!(
+        webgl2.get_vertex_attrib(0, constants::VERTEX_ATTRIB_ARRAY_INTEGER),
+        Some(ParameterValue::Bool(false))
+    );
+    assert_eq!(webgl2.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn draws_without_a_linked_program_report_invalid_operation() {
+    let mut ctx = context(GlApi::WebGl2);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.draw_elements(constants::POINTS, 0, constants::UNSIGNED_BYTE, 0);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.draw_arrays_instanced(constants::POINTS, 0, 1, 1);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.draw_elements_instanced(constants::POINTS, 0, constants::UNSIGNED_BYTE, 0, 1);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.draw_range_elements(constants::POINTS, 0, 1, 0, constants::UNSIGNED_BYTE, 0);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    let element = ctx.create_buffer();
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, element);
+    ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &[0u8, 1, 2]);
+    ctx.draw_elements(constants::POINTS, 0, constants::UNSIGNED_BYTE, 0);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    let vs = "#version 300 es\nprecision highp float;\n\
+        in vec2 a_pos;\nvoid main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }";
+    let fs = "#version 300 es\nprecision highp float;\nout vec4 color;\n\
+        void main(){ color = vec4(1.0, 0.0, 0.0, 1.0); }";
+    let program = link(&mut ctx, vs, fs);
+    ctx.use_program(program);
+    ctx.draw_range_elements(constants::TRIANGLES, 0, 1, 0, constants::FLOAT, 0);
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    ctx.draw_range_elements(0x9999, 0, 1, 0, constants::UNSIGNED_BYTE, 0);
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    ctx.draw_range_elements(constants::TRIANGLES, 1, 0, 0, constants::UNSIGNED_BYTE, 0);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    ctx.draw_range_elements(constants::TRIANGLES, 0, 1, -1, constants::UNSIGNED_BYTE, 0);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    ctx.draw_range_elements(constants::TRIANGLES, 0, 1, 0, constants::UNSIGNED_BYTE, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn builtin_vertex_inputs_count_as_active_attribs_without_locations() {
+    let mut ctx = context(GlApi::WebGl2);
+    let vs = "#version 300 es\n\
+        void main(){ gl_Position = vec4(float(gl_VertexID) * 0.1, 0.0, 0.0, 1.0); }";
+    let fs = "#version 300 es\nprecision highp float;\nout vec4 color;\n\
+        void main(){ color = vec4(0.0, 1.0, 0.0, 1.0); }";
+    let program = link(&mut ctx, vs, fs);
+    assert_eq!(
+        ctx.get_program_parameter(program, constants::ACTIVE_ATTRIBUTES),
+        Some(1)
+    );
+    let attribs = ctx.get_active_attribs(program);
+    assert_eq!(
+        attribs,
+        vec![("gl_VertexID".to_string(), 1, constants::INT)]
+    );
+    assert_eq!(ctx.get_attrib_location(program, "gl_VertexID"), -1);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // The built-in takes no vertex attribute slot, so an empty VAO still draws.
+    ctx.use_program(program);
+    ctx.draw_arrays(constants::POINTS, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    let vs_both = "#version 300 es\n\
+        void main(){ gl_Position = vec4(float(gl_VertexID + gl_InstanceID), 0.0, 0.0, 1.0); }";
+    let both = link(&mut ctx, vs_both, fs);
+    assert_eq!(
+        ctx.get_program_parameter(both, constants::ACTIVE_ATTRIBUTES),
+        Some(2)
+    );
+    assert_eq!(
+        ctx.get_active_attribs(both)
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect::<Vec<_>>(),
+        vec!["gl_VertexID".to_string(), "gl_InstanceID".to_string()]
+    );
+    assert_eq!(ctx.get_attrib_location(both, "gl_InstanceID"), -1);
+}
+
+#[test]
+fn buffer_and_vertex_array_binding_queries_start_and_end_empty() {
+    let mut ctx = context(GlApi::WebGl2);
+    let buffer = ctx.create_buffer();
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, buffer);
+    assert_eq!(
+        ctx.get_parameter(constants::ELEMENT_ARRAY_BUFFER_BINDING),
+        ParameterValue::Int(buffer as i32)
+    );
+    ctx.delete_buffer(buffer);
+    assert_eq!(
+        ctx.get_parameter(constants::ELEMENT_ARRAY_BUFFER_BINDING),
+        ParameterValue::Int(0)
+    );
+
+    let vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(vao);
+    assert_eq!(
+        ctx.get_parameter(constants::VERTEX_ARRAY_BINDING),
+        ParameterValue::Int(vao as i32)
+    );
+    ctx.delete_vertex_array(vao);
+    assert_eq!(
+        ctx.get_parameter(constants::VERTEX_ARRAY_BINDING),
+        ParameterValue::Int(0)
+    );
+}
+
+#[test]
+fn blend_constant_color_scales_source_channels() {
+    for api in [GlApi::WebGl1, GlApi::WebGl2] {
+        let mut ctx = raw_context(api, false, false);
+        ctx.viewport(0, 0, 1, 1);
+        let (vs, fs, internal) = if api == GlApi::WebGl1 {
+            (
+                "void main(){ gl_PointSize = 1.0; gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }",
+                "precision mediump float;\nuniform vec4 uColor;\n\
+                    void main(){ gl_FragColor = uColor; }",
+                constants::RGBA,
+            )
+        } else {
+            (
+                "#version 300 es\nprecision highp float;\n\
+                    void main(){ gl_PointSize = 1.0; gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }",
+                "#version 300 es\nprecision mediump float;\nuniform vec4 uColor;\n\
+                    out vec4 fragColor;\nvoid main(){ fragColor = uColor; }",
+                constants::RGBA8,
+            )
+        };
+        let prog = link(&mut ctx, vs, fs);
+        ctx.use_program(prog);
+        let loc = ctx.get_uniform_location(prog, "uColor");
+        ctx.uniform4fv(loc, &[1.0 / 255.0, 2.0 / 255.0, 3.0 / 255.0, 4.0 / 255.0]);
+        let tex = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, tex);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            internal,
+            1,
+            1,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            None,
+        );
+        let fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::TEXTURE_2D,
+            tex,
+            0,
+        );
+        ctx.enable(constants::BLEND);
+        ctx.blend_func(constants::CONSTANT_COLOR, constants::ZERO);
+        ctx.blend_color(10.0, 1.0, 1.0, 1.0);
+        ctx.draw_arrays(constants::POINTS, 0, 1);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        assert_eq!(ctx.read_pixels(0, 0, 1, 1), vec![1, 2, 3, 4], "{api:?}");
+        let mut out = [0u8; 4];
+        assert_eq!(
+            ctx.read_pixels_into(
+                0,
+                0,
+                1,
+                1,
+                constants::RGBA,
+                constants::UNSIGNED_BYTE,
+                &mut out
+            ),
+            4
+        );
+        assert_eq!(out, [1, 2, 3, 4], "{api:?}");
+    }
+}
+
+fn draw_noop_program(ctx: &mut GlContext) -> u32 {
+    let (vs, fs) = if ctx.api == GlApi::WebGl2 {
+        (
+            "#version 300 es\nprecision highp float;\nvoid main(){ gl_Position = vec4(0.0); }",
+            "#version 300 es\nprecision mediump float;\nout vec4 fragColor;\n\
+                void main(){ fragColor = vec4(0.0); }",
+        )
+    } else {
+        (
+            "precision highp float;\nvoid main(){ gl_Position = vec4(0.0); }",
+            "precision mediump float;\nvoid main(){ gl_FragColor = vec4(0.0); }",
+        )
+    };
+    link(ctx, vs, fs)
+}
+
+#[test]
+fn draw_rejects_mismatched_front_back_stencil_settings() {
+    let mut ctx = raw_context(GlApi::WebGl2, false, true);
+    let prog = draw_noop_program(&mut ctx);
+    ctx.use_program(prog);
+    ctx.enable(constants::STENCIL_TEST);
+
+    // Masks equal after the 8-bit mask and the draw with count == 0 still validate.
+    ctx.stencil_mask_separate(constants::FRONT, 1);
+    ctx.stencil_mask_separate(constants::BACK, 0x101);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    ctx.stencil_mask_separate(constants::BACK, 0x102);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 0);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.stencil_mask(0xFF);
+
+    // Reference values and value masks must match across faces as well.
+    ctx.stencil_func_separate(constants::FRONT, constants::ALWAYS, 1, 0xFF);
+    ctx.stencil_func_separate(constants::BACK, constants::ALWAYS, 2, 0xFF);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    ctx.stencil_func_separate(constants::FRONT, constants::ALWAYS, 1, 0x0F);
+    ctx.stencil_func_separate(constants::BACK, constants::ALWAYS, 1, 0xF0);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // Negative control: differing comparison functions with equal ref and masks are legal.
+    ctx.stencil_func_separate(constants::FRONT, constants::ALWAYS, 1, 0xFF);
+    ctx.stencil_func_separate(constants::BACK, constants::NEVER, 1, 0xFF);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // A disabled stencil test ignores the mismatch until it is enabled again.
+    ctx.stencil_func_separate(constants::BACK, constants::ALWAYS, 2, 0xFF);
+    ctx.disable(constants::STENCIL_TEST);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.enable(constants::STENCIL_TEST);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 0);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.stencil_func(constants::ALWAYS, 1, 0xFF);
+
+    // A default framebuffer without stencil storage never reports the mismatch.
+    let mut plain = raw_context(GlApi::WebGl2, false, false);
+    let plain_prog = draw_noop_program(&mut plain);
+    plain.use_program(plain_prog);
+    plain.enable(constants::STENCIL_TEST);
+    plain.stencil_mask_separate(constants::FRONT, 1);
+    plain.stencil_mask_separate(constants::BACK, 2);
+    plain.draw_arrays(constants::TRIANGLES, 0, 0);
+    assert_eq!(plain.get_error(), constants::NO_ERROR);
+
+    // The same rule follows the bound FBO's stencil attachment.
+    let fbo = plain.create_framebuffer();
+    plain.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    attach_renderbuffer(&mut plain, constants::COLOR_ATTACHMENT0, constants::RGBA8);
+    assert_eq!(
+        plain.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    plain.draw_arrays(constants::TRIANGLES, 0, 0);
+    assert_eq!(plain.get_error(), constants::NO_ERROR);
+    attach_renderbuffer(
+        &mut plain,
+        constants::DEPTH_STENCIL_ATTACHMENT,
+        constants::DEPTH24_STENCIL8,
+    );
+    assert_eq!(
+        plain.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    plain.draw_arrays(constants::TRIANGLES, 0, 0);
+    assert_eq!(plain.get_error(), constants::INVALID_OPERATION);
+    plain.framebuffer_renderbuffer(
+        constants::FRAMEBUFFER,
+        constants::DEPTH_STENCIL_ATTACHMENT,
+        constants::RENDERBUFFER,
+        0,
+    );
+    plain.draw_arrays(constants::TRIANGLES, 0, 0);
+    assert_eq!(plain.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn draw_rejects_two_sampler_types_on_one_texture_unit() {
+    let mut ctx = raw_context(GlApi::WebGl2, false, false);
+    let vs = "#version 300 es\nprecision highp float;\nvoid main(){ gl_Position = vec4(0.0); }";
+    let fs = "#version 300 es\nprecision highp float;\n\
+        uniform sampler2D tex2d;\nuniform samplerCube texCube;\nout vec4 fragColor;\n\
+        void main(){ fragColor = texture(tex2d, vec2(0.0)) +\n\
+            texture(texCube, vec3(0.0, 1.0, 0.0)); }";
+    let prog = link(&mut ctx, vs, fs);
+    ctx.use_program(prog);
+    let tex2d_loc = ctx.get_uniform_location(prog, "tex2d");
+    let cube_loc = ctx.get_uniform_location(prog, "texCube");
+
+    ctx.active_texture(constants::TEXTURE1);
+    let tex2d = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex2d);
+    let cube = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_CUBE_MAP, cube);
+    ctx.uniform1i(tex2d_loc, 1);
+    ctx.uniform1i(cube_loc, 1);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 0);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // The conflict rejects even when a texture unit has no bound textures.
+    ctx.uniform1i(tex2d_loc, 2);
+    ctx.uniform1i(cube_loc, 2);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // Negative control: distinct units for distinct sampler types are valid.
+    ctx.uniform1i(tex2d_loc, 0);
+    ctx.uniform1i(cube_loc, 1);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // Negative control: two sampler2D uniforms on one unit are valid.
+    let same_fs = "#version 300 es\nprecision highp float;\n\
+        uniform sampler2D a;\nuniform sampler2D b;\nout vec4 fragColor;\n\
+        void main(){ fragColor = texture(a, vec2(0.0)) + texture(b, vec2(0.0)); }";
+    let same = link(&mut ctx, vs, same_fs);
+    ctx.use_program(same);
+    let a_loc = ctx.get_uniform_location(same, "a");
+    let b_loc = ctx.get_uniform_location(same, "b");
+    ctx.uniform1i(a_loc, 0);
+    ctx.uniform1i(b_loc, 0);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }

@@ -444,6 +444,40 @@ impl GlContext {
         valid
     }
 
+    /// Fails with `INVALID_OPERATION` when no linked program is current.
+    fn draw_program_ready(&mut self) -> bool {
+        let ready = self
+            .current_program
+            .and_then(|pid| self.programs.get(&pid))
+            .is_some_and(|program| program.linked && program.compiled.is_some());
+        if !ready {
+            self.set_error(constants::INVALID_OPERATION);
+        }
+        ready
+    }
+
+    /// WebGL §6.12 / §5.14.3: with the stencil test enabled on a stencil-capable draw target,
+    /// the front and back reference values, value masks, and write masks must match.
+    fn validate_draw_stencil_settings(&mut self) -> bool {
+        let has_stencil = if self.bound_draw_fbo == 0 {
+            self.default_target.stencil.is_some()
+        } else {
+            self.framebuffers
+                .get(&self.bound_draw_fbo)
+                .is_some_and(|fbo| fbo.stencil.is_some())
+        };
+        let front = self.stencil_state.front;
+        let back = self.stencil_state.back;
+        let mismatch = front.ref_val != back.ref_val
+            || front.read_mask != back.read_mask
+            || front.write_mask != back.write_mask;
+        if self.cap_bits & CAP_STENCIL_TEST != 0 && has_stencil && mismatch {
+            self.set_error(constants::INVALID_OPERATION);
+            return false;
+        }
+        true
+    }
+
     /// Fails with `INVALID_FRAMEBUFFER_OPERATION` when the draw FBO is incomplete.
     pub(super) fn draw_framebuffer_ready(&mut self) -> bool {
         let discard = self.raster_discard_enabled();
@@ -469,11 +503,24 @@ impl GlContext {
                                 None => &default_buffers,
                             }
                         };
+                        let fbo_colors = if self.bound_draw_fbo == 0 {
+                            None
+                        } else {
+                            self.framebuffers
+                                .get(&self.bound_draw_fbo)
+                                .map(|fbo| fbo.colors)
+                        };
                         self.color_mask.iter().any(|m| *m)
-                            && buffers
-                                .iter()
-                                .enumerate()
-                                .any(|(i, slot)| slot.is_some() && i >= outputs)
+                            && buffers.iter().enumerate().any(|(i, slot)| {
+                                let Some(att) = *slot else {
+                                    return false;
+                                };
+                                let has_image = match fbo_colors {
+                                    None => true,
+                                    Some(colors) => colors.get(att).and_then(|c| *c).is_some(),
+                                };
+                                has_image && i >= outputs
+                            })
                     })
             });
             if missing_outputs {
@@ -484,14 +531,20 @@ impl GlContext {
                 return false;
             }
         }
+        if !self.validate_draw_stencil_settings() {
+            return false;
+        }
         let mut feedback_loop = false;
         let mut incompatible_sampler = false;
+        let mut conflicting_sampler = false;
         let fbo = self.framebuffers.get(&self.bound_draw_fbo);
         if let Some(pid) = self.current_program {
             if let Some(program) = self.programs.get(&pid) {
                 let has_samplers =
                     !program.vs_sampler_slots.is_empty() || !program.fs_sampler_slots.is_empty();
                 if has_samplers {
+                    let mut unit_types: [Option<(TextureTarget, SamplerTypeClass)>;
+                        MAX_TEXTURE_UNITS] = [None; MAX_TEXTURE_UNITS];
                     'stages: for (slots, targets, units, classes) in [
                         (
                             &program.vs_sampler_slots,
@@ -516,6 +569,19 @@ impl GlContext {
                             }
                             let target =
                                 targets.get(index).copied().unwrap_or(TextureTarget::Tex2D);
+                            let class = classes
+                                .get(index)
+                                .copied()
+                                .unwrap_or(SamplerTypeClass::Float);
+                            let sampler_type = (target, class);
+                            match unit_types[unit] {
+                                Some(existing) if existing != sampler_type => {
+                                    conflicting_sampler = true;
+                                    break 'stages;
+                                }
+                                Some(_) => {}
+                                None => unit_types[unit] = Some(sampler_type),
+                            }
                             let tex_id = match target {
                                 TextureTarget::CubeMap => self.bound_textures_cube[unit],
                                 TextureTarget::Tex2DArray => self.bound_textures_array[unit],
@@ -537,10 +603,6 @@ impl GlContext {
                             } else {
                                 tex.sampler
                             };
-                            let class = classes
-                                .get(index)
-                                .copied()
-                                .unwrap_or(SamplerTypeClass::Float);
                             if !sampler_type_compatible(class, tex, &state) {
                                 incompatible_sampler = true;
                                 break 'stages;
@@ -574,7 +636,7 @@ impl GlContext {
                 }
             }
         }
-        if incompatible_sampler || feedback_loop {
+        if incompatible_sampler || feedback_loop || conflicting_sampler {
             self.set_error(constants::INVALID_OPERATION);
             return false;
         }
@@ -672,6 +734,9 @@ impl GlContext {
         let vao = self.vaos.get(&self.bound_vao).unwrap_or(&EMPTY_VAO);
         let mut any_enabled = false;
         for attrib in &compiled.attributes {
+            if attrib.builtin {
+                continue;
+            }
             let cols = attribute_columns(attrib.ty);
             for col in 0..cols {
                 let location = attrib.location + col as u32;
@@ -785,6 +850,9 @@ impl GlContext {
                 .and_then(|program| program.compiled.as_deref())
             {
                 program.attributes.iter().all(|attrib| {
+                    if attrib.builtin {
+                        return true;
+                    }
                     let expected = Self::shader_attrib_class(attrib.ty);
                     let cols = attribute_columns(attrib.ty);
                     (0..cols).all(|col| {
@@ -827,6 +895,9 @@ impl GlContext {
                 return true;
             };
             program.attributes.iter().all(|attrib| {
+                if attrib.builtin {
+                    return true;
+                }
                 let cols = attribute_columns(attrib.ty);
                 (0..cols).all(|col| {
                     let location = (attrib.location + col as u32) as usize;
@@ -903,6 +974,9 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if !self.draw_program_ready() {
+            return;
+        }
         if !self.prepare_tf_draw(primitive, count as usize, 1, false) {
             return;
         }
@@ -947,6 +1021,9 @@ impl GlContext {
         if self.element_draw_target(ty, offset).is_none() {
             return;
         }
+        if !self.draw_program_ready() {
+            return;
+        }
         if !self.validate_draw_attrib_state() {
             return;
         }
@@ -988,6 +1065,9 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if !self.draw_program_ready() {
+            return;
+        }
         if !self.prepare_tf_draw(primitive, count as usize, instance_count as u32, false) {
             return;
         }
@@ -1043,6 +1123,9 @@ impl GlContext {
         if self.element_draw_target(ty, offset).is_none() {
             return;
         }
+        if !self.draw_program_ready() {
+            return;
+        }
         if !self.validate_draw_attrib_state() {
             return;
         }
@@ -1091,6 +1174,12 @@ impl GlContext {
             return;
         };
         if !self.prepare_tf_draw(primitive, count as usize, 1, true) {
+            return;
+        }
+        if self.element_draw_target(ty, offset).is_none() {
+            return;
+        }
+        if !self.draw_program_ready() {
             return;
         }
         if !self.validate_draw_attrib_state() {
@@ -2634,6 +2723,9 @@ impl GlContext {
                 // A `divisor > 0` attribute holds the same value for every vertex of one instance,
                 // so its slots fold once per instance instead of once per vertex lane.
                 for attrib in &compiled.attributes {
+                    if attrib.builtin {
+                        continue;
+                    }
                     let cols = attribute_columns(attrib.ty);
                     let rows = attrib.ty.scalar_count().checked_div(cols).unwrap_or(0);
                     let base_slot = attrib.location * 4;

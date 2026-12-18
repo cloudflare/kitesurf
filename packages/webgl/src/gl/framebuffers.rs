@@ -420,13 +420,15 @@ impl GlContext {
                 return;
             }
         };
-        if self.api == GlApi::WebGl1 && level != 0 {
-            self.set_error(constants::INVALID_VALUE);
-            return;
-        }
-        if level >= self.max_texture_levels(expected_target) {
-            self.set_error(constants::INVALID_VALUE);
-            return;
+        if tex_id != 0 {
+            if self.api == GlApi::WebGl1 && level != 0 {
+                self.set_error(constants::INVALID_VALUE);
+                return;
+            }
+            if level >= self.max_texture_levels(expected_target) {
+                self.set_error(constants::INVALID_VALUE);
+                return;
+            }
         }
         if tex_id != 0 {
             let Some(tex) = self.textures.get(&tex_id) else {
@@ -818,7 +820,28 @@ impl GlContext {
         }
     }
 
-    /// True when a depth attachment carries float depth storage or a depth renderbuffer.
+    /// Multisample count of one attachment image; textures are always single-sample.
+    pub(super) fn attachment_samples(&self, attachment: &Attachment) -> u32 {
+        match *attachment {
+            Attachment::Texture { .. } => 0,
+            Attachment::Renderbuffer { id } => self
+                .renderbuffers
+                .get(&id)
+                .map_or(0, |renderbuffer| renderbuffer.samples),
+        }
+    }
+
+    /// Color attachment bound to `plane` of `fbo_id`, or `None` for the default framebuffer.
+    pub(super) fn plane_attachment(&self, fbo_id: u32, plane: usize) -> Option<Attachment> {
+        if fbo_id == 0 {
+            return None;
+        }
+        self.framebuffers
+            .get(&fbo_id)
+            .and_then(|fbo| fbo.colors.get(plane).copied().flatten())
+    }
+
+    /// True when a depth attachment stores depth data in a depth or depth-stencil format.
     pub(super) fn depth_attachment_valid(&self, attachment: &Attachment) -> bool {
         match *attachment {
             Attachment::Texture {
@@ -827,7 +850,7 @@ impl GlContext {
                 let level = level.max(0) as usize;
                 self.textures
                     .get(&id)
-                    .is_some_and(|t| t.level_is_float(face, level) == Some(true))
+                    .is_some_and(|t| t.level_format(face, level).is_some_and(TexFormat::is_depth))
             }
             Attachment::Renderbuffer { id } => {
                 self.renderbuffers.get(&id).is_some_and(|r| r.is_depth)
@@ -835,19 +858,20 @@ impl GlContext {
         }
     }
 
-    /// True when a stencil attachment is a depth-stencil renderbuffer or a depth texture.
+    /// True when a stencil attachment stores stencil data in a stencil or depth-stencil format.
     pub(super) fn stencil_attachment_valid(&self, attachment: &Attachment) -> bool {
         match *attachment {
             Attachment::Texture {
                 id, level, face, ..
-            } => self
-                .textures
-                .get(&id)
-                .is_some_and(|t| t.has_level(face, level.max(0) as usize)),
-            Attachment::Renderbuffer { id } => self
-                .renderbuffers
-                .get(&id)
-                .is_some_and(|r| r.is_stencil || r.is_depth),
+            } => {
+                let level = level.max(0) as usize;
+                self.textures.get(&id).is_some_and(|t| {
+                    t.level_format(face, level) == Some(TexFormat::Depth24Stencil8)
+                })
+            }
+            Attachment::Renderbuffer { id } => {
+                self.renderbuffers.get(&id).is_some_and(|r| r.is_stencil)
+            }
         }
     }
 
@@ -1696,16 +1720,21 @@ impl GlContext {
             .map(format_validation::gl_internal_format_for_tex_format)
     }
 
-    /// True when a color texture attachment format can serve as a render target.
+    /// True when an attachment format can serve as a color render target.
     fn color_attachment_renderable(&self, attachment: &Attachment) -> bool {
-        let Attachment::Texture {
-            id, level, face, ..
-        } = *attachment
-        else {
-            return true;
-        };
-        let Some(gl_ifmt) = self.attachment_texture_gl_internal_format(id, face, level) else {
-            return true;
+        let gl_ifmt = match *attachment {
+            Attachment::Texture {
+                id, level, face, ..
+            } => match self.attachment_texture_gl_internal_format(id, face, level) {
+                Some(gl_ifmt) => gl_ifmt,
+                None => return true,
+            },
+            Attachment::Renderbuffer { id } => {
+                let Some(renderbuffer) = self.renderbuffers.get(&id) else {
+                    return true;
+                };
+                return !renderbuffer.is_depth && !renderbuffer.is_stencil;
+            }
         };
         format_validation::is_color_renderable_texture_format(
             self.api,
@@ -1866,6 +1895,25 @@ impl GlContext {
         if attached == 0 {
             return constants::FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
         }
+        // Every attached image must agree on sample count; textures count as single-sample.
+        let mut samples: Option<u32> = None;
+        for attachment in fbo
+            .colors
+            .iter()
+            .flatten()
+            .copied()
+            .chain(fbo.depth)
+            .chain(fbo.stencil)
+        {
+            let count = self.attachment_samples(&attachment);
+            match samples {
+                None => samples = Some(count),
+                Some(existing) if existing != count => {
+                    return constants::FRAMEBUFFER_INCOMPLETE_MULTISAMPLE;
+                }
+                Some(_) => {}
+            }
+        }
         // ES 3.0 §4.4.2: one image may not back two attachment points; depth and stencil
         // may share one only when they name the same image.
         let mut images: [Option<Attachment>; MAX_MRT_OUTPUTS] = [None; MAX_MRT_OUTPUTS];
@@ -2003,9 +2051,7 @@ impl GlContext {
         if fbo_id == 0 {
             return true;
         }
-        self.framebuffers
-            .get(&fbo_id)
-            .and_then(|fbo| fbo.colors.get(plane).copied().flatten())
+        self.plane_attachment(fbo_id, plane)
             .is_some_and(|attachment| self.attachment_exists(&attachment))
     }
 
@@ -2097,7 +2143,7 @@ impl GlContext {
                 is_stencil: false,
                 zeroed: true,
                 samples: 0,
-                internal_fmt: constants::RGBA8,
+                internal_fmt: constants::RGBA4,
                 ever_bound: false,
             },
         );
@@ -3298,6 +3344,82 @@ impl GlContext {
         false
     }
 
+    /// Sample count of the attachment bound to one color draw buffer slot.
+    fn draw_buffer_samples(
+        &self,
+        fbo_id: u32,
+        draw_buffers: &[Option<usize>; MAX_MRT_OUTPUTS],
+    ) -> u32 {
+        if fbo_id == 0 {
+            return 0;
+        }
+        draw_buffers
+            .iter()
+            .flatten()
+            .filter_map(|&slot| self.plane_attachment(fbo_id, slot))
+            .map(|attachment| self.attachment_samples(&attachment))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// True when a multisampled read color image matches every draw color target.
+    fn blit_resolve_color_formats_match(
+        &self,
+        src_id: u32,
+        src_attachment: Option<Attachment>,
+        dst_id: u32,
+        dst_draw_buffers: &[Option<usize>; MAX_MRT_OUTPUTS],
+    ) -> bool {
+        if src_id == 0 {
+            return false;
+        }
+        let Some(src_attachment) = src_attachment else {
+            return false;
+        };
+        let src_ifmt = self.attachment_gl_internal_format(src_attachment);
+        if dst_id == 0 {
+            let expected_alpha = if self.alpha { 8u8 } else { 0u8 };
+            return format_validation::gl_internal_format_component_bits(src_ifmt)
+                == [8, 8, 8, expected_alpha]
+                && !format_validation::gl_internal_format_is_srgb(src_ifmt)
+                && format_validation::gl_internal_format_class(src_ifmt)
+                    == format_validation::InternalFormatClass::FloatOrNorm;
+        }
+        let Some(fbo) = self.framebuffers.get(&dst_id) else {
+            return false;
+        };
+        let mut matched = false;
+        for &slot in dst_draw_buffers.iter().flatten() {
+            let Some(attachment) = fbo.colors.get(slot).copied().flatten() else {
+                continue;
+            };
+            matched = true;
+            if self.attachment_gl_internal_format(attachment) != src_ifmt {
+                return false;
+            }
+        }
+        matched
+    }
+
+    /// True when a multisampled read depth or stencil image matches the draw plane format.
+    fn blit_resolve_plane_format_matches(
+        &self,
+        src: Option<Attachment>,
+        dst_id: u32,
+        dst: Option<Attachment>,
+        default_present: bool,
+    ) -> bool {
+        let Some(src) = src else {
+            return false;
+        };
+        if dst_id == 0 {
+            return default_present;
+        }
+        dst.is_some_and(|dst| {
+            self.attachment_gl_internal_format(dst) == self.attachment_gl_internal_format(src)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn blit_framebuffer(
         &mut self,
@@ -3454,6 +3576,92 @@ impl GlContext {
                 .get(&dst_id)
                 .map_or([None; MAX_MRT_OUTPUTS], |fbo| fbo.draw_buffers)
         };
+        // Multisampled draw targets reject every blit; a multisampled read source may only
+        // resolve identical-sized rectangles into a matching single-sample draw format.
+        let rects_identical =
+            src_x0 == dst_x0 && src_y0 == dst_y0 && src_x1 == dst_x1 && src_y1 == dst_y1;
+        let src_color_attachment = if src_id == 0 {
+            None
+        } else {
+            self.plane_attachment(src_id, src_attachment)
+        };
+        let dst_color_samples = self.draw_buffer_samples(dst_id, &dst_attachments);
+        let src_depth_attachment = if src_id == 0 {
+            None
+        } else {
+            self.framebuffers.get(&src_id).and_then(|fbo| fbo.depth)
+        };
+        let dst_depth_attachment = if dst_id == 0 {
+            None
+        } else {
+            self.framebuffers.get(&dst_id).and_then(|fbo| fbo.depth)
+        };
+        let src_stencil_attachment = if src_id == 0 {
+            None
+        } else {
+            self.framebuffers.get(&src_id).and_then(|fbo| fbo.stencil)
+        };
+        let dst_stencil_attachment = if dst_id == 0 {
+            None
+        } else {
+            self.framebuffers.get(&dst_id).and_then(|fbo| fbo.stencil)
+        };
+        let src_color_samples =
+            src_color_attachment.map_or(0, |attachment| self.attachment_samples(&attachment));
+        let src_depth_samples =
+            src_depth_attachment.map_or(0, |attachment| self.attachment_samples(&attachment));
+        let src_stencil_samples =
+            src_stencil_attachment.map_or(0, |attachment| self.attachment_samples(&attachment));
+        let dst_depth_samples =
+            dst_depth_attachment.map_or(0, |attachment| self.attachment_samples(&attachment));
+        let dst_stencil_samples =
+            dst_stencil_attachment.map_or(0, |attachment| self.attachment_samples(&attachment));
+        if wants_color && dst_color_samples > 0
+            || wants_depth && dst_depth_samples > 0
+            || wants_stencil && dst_stencil_samples > 0
+        {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if wants_color
+            && src_color_samples > 0
+            && (!rects_identical
+                || !self.blit_resolve_color_formats_match(
+                    src_id,
+                    src_color_attachment,
+                    dst_id,
+                    &dst_attachments,
+                ))
+        {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if wants_depth
+            && src_depth_samples > 0
+            && (!rects_identical
+                || !self.blit_resolve_plane_format_matches(
+                    src_depth_attachment,
+                    dst_id,
+                    dst_depth_attachment,
+                    self.default_target.depth.is_some(),
+                ))
+        {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if wants_stencil
+            && src_stencil_samples > 0
+            && (!rects_identical
+                || !self.blit_resolve_plane_format_matches(
+                    src_stencil_attachment,
+                    dst_id,
+                    dst_stencil_attachment,
+                    self.default_target.stencil.is_some(),
+                ))
+        {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         if wants_color {
             let read_attachment = if src_id == 0 {
                 None
@@ -3764,7 +3972,44 @@ impl GlContext {
 }
 
 impl GlContext {
+    /// Strict browser `glReadPixels` format/type pair compatibility for the read target.
+    fn read_pixel_pair_supported(
+        &self,
+        fbo_id: u32,
+        gl_ifmt: Option<u32>,
+        format: u32,
+        ty: u32,
+    ) -> bool {
+        if fbo_id == 0 {
+            return format == constants::RGBA && ty == constants::UNSIGNED_BYTE;
+        }
+        let Some(gl_ifmt) = gl_ifmt else {
+            return false;
+        };
+        let format_integer = format_validation::read_pixel_format_is_integer(format);
+        let class = format_validation::gl_internal_format_class(gl_ifmt);
+        match ty {
+            constants::UNSIGNED_BYTE => {
+                !format_integer && class == format_validation::InternalFormatClass::FloatOrNorm
+            }
+            constants::FLOAT | constants::HALF_FLOAT | constants::HALF_FLOAT_OES => {
+                !format_integer && format_validation::gl_internal_format_is_float(gl_ifmt)
+            }
+            constants::UNSIGNED_INT => {
+                format_integer && class == format_validation::InternalFormatClass::UnsignedInt
+            }
+            constants::INT => {
+                format_integer && class == format_validation::InternalFormatClass::SignedInt
+            }
+            constants::UNSIGNED_INT_2_10_10_10_REV => {
+                !format_integer && format == constants::RGBA && gl_ifmt == constants::RGB10_A2
+            }
+            _ => false,
+        }
+    }
+
     /// `glReadPixels` body: validates state and returns packed bytes without reporting errors.
+    #[allow(clippy::too_many_arguments)]
     fn read_pixels_result(
         &mut self,
         x: i32,
@@ -3773,6 +4018,7 @@ impl GlContext {
         height: i32,
         format: u32,
         ty: u32,
+        strict_pair: bool,
     ) -> Result<Vec<u8>, u32> {
         if width < 0 || height < 0 {
             return Err(constants::INVALID_VALUE);
@@ -3795,10 +4041,43 @@ impl GlContext {
         {
             return Err(constants::INVALID_OPERATION);
         }
+        let attachment = if id == 0 { 0 } else { read_plane.unwrap_or(0) };
+        let read_gl_ifmt = if id == 0 {
+            None
+        } else {
+            match self.plane_attachment(id, attachment) {
+                Some(Attachment::Texture {
+                    id: tex_id,
+                    level,
+                    face,
+                    ..
+                }) => self.attachment_texture_gl_internal_format(tex_id, face, level),
+                Some(Attachment::Renderbuffer { id: rb_id }) => {
+                    self.renderbuffers.get(&rb_id).map(|r| r.internal_fmt)
+                }
+                None => None,
+            }
+        };
+        if id != 0
+            && self
+                .plane_attachment(id, attachment)
+                .is_some_and(|attachment| self.attachment_samples(&attachment) > 0)
+        {
+            return Err(constants::INVALID_OPERATION);
+        }
+        if strict_pair {
+            if !format_validation::is_valid_read_pixel_format(format)
+                || !format_validation::is_valid_read_pixel_type(ty)
+            {
+                return Err(constants::INVALID_ENUM);
+            }
+            if !self.read_pixel_pair_supported(id, read_gl_ifmt, format, ty) {
+                return Err(constants::INVALID_OPERATION);
+            }
+        }
         if id == 0 && self.display_capped() {
             return self.read_pixels_scaled(x, y, width, height, format, ty);
         }
-        let attachment = if id == 0 { 0 } else { read_plane.unwrap_or(0) };
         let target = if id == 0 {
             &self.default_target
         } else {
@@ -3823,26 +4102,6 @@ impl GlContext {
             self.pack_skip_rows as u32,
             self.max_memory_bytes,
         );
-        let read_gl_ifmt = if id == 0 {
-            None
-        } else {
-            match self
-                .framebuffers
-                .get(&id)
-                .and_then(|fbo| fbo.colors.get(attachment).copied().flatten())
-            {
-                Some(Attachment::Texture {
-                    id: tex_id,
-                    level,
-                    face,
-                    ..
-                }) => self.attachment_texture_gl_internal_format(tex_id, face, level),
-                Some(Attachment::Renderbuffer { id: rb_id }) => {
-                    self.renderbuffers.get(&rb_id).map(|r| r.internal_fmt)
-                }
-                None => None,
-            }
-        };
         let mut bytes = match result {
             Ok(bytes) => bytes,
             Err(constants::INVALID_VALUE) => return Err(constants::INVALID_OPERATION),
@@ -3918,7 +4177,7 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return Vec::new();
         }
-        match self.read_pixels_result(x, y, width, height, format, ty) {
+        match self.read_pixels_result(x, y, width, height, format, ty, false) {
             Ok(bytes) => bytes,
             Err(code) => {
                 self.set_error(code);
@@ -3946,7 +4205,7 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return 0;
         }
-        let bytes = match self.read_pixels_result(x, y, width, height, format, ty) {
+        let bytes = match self.read_pixels_result(x, y, width, height, format, ty, true) {
             Ok(bytes) => bytes,
             Err(code) => {
                 self.set_error(code);
@@ -3972,7 +4231,17 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return 0;
         }
-        Self::scatter_packed_read_rows(&bytes, &mut out[..required], &layout, texel);
+        let (plane_w, plane_h) = self.read_framebuffer_dims(self.bound_read_fbo);
+        Self::scatter_packed_read_rows(
+            &bytes,
+            &mut out[..required],
+            &layout,
+            texel,
+            x,
+            y,
+            plane_w,
+            plane_h,
+        );
         required
     }
 
@@ -4000,7 +4269,7 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        let bytes = match self.read_pixels_result(x, y, width, height, format, ty) {
+        let bytes = match self.read_pixels_result(x, y, width, height, format, ty, true) {
             Ok(bytes) => bytes,
             Err(code) => {
                 self.set_error(code);
@@ -4037,8 +4306,18 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
+        let (plane_w, plane_h) = self.read_framebuffer_dims(self.bound_read_fbo);
         if let Some(buffer) = self.buffers.get_mut(&id) {
-            Self::scatter_packed_read_rows(&bytes, &mut buffer.data[offset..end], &layout, texel);
+            Self::scatter_packed_read_rows(
+                &bytes,
+                &mut buffer.data[offset..end],
+                &layout,
+                texel,
+                x,
+                y,
+                plane_w,
+                plane_h,
+            );
         }
         self.bump_buffer_version(id);
         self.note_buffer_mutation(id, constants::PIXEL_PACK_BUFFER);
@@ -4057,19 +4336,32 @@ impl GlContext {
 
     fn read_pixel_texel_bytes(format: u32, ty: u32) -> Option<usize> {
         let channels = match format {
-            constants::RED | constants::RED_INTEGER | constants::ALPHA | constants::LUMINANCE => 1,
-            constants::RG | constants::RG_INTEGER | constants::LUMINANCE_ALPHA => 2,
+            constants::RED | constants::RED_INTEGER | constants::ALPHA => 1,
+            constants::RG | constants::RG_INTEGER => 2,
             constants::RGB | constants::RGB_INTEGER => 3,
             constants::RGBA | constants::RGBA_INTEGER => 4,
             _ => return None,
         };
-        let component = match ty {
-            constants::UNSIGNED_BYTE => 1,
-            constants::HALF_FLOAT | constants::HALF_FLOAT_OES => 2,
-            constants::FLOAT | constants::INT | constants::UNSIGNED_INT => 4,
+        let (component, packed) = match ty {
+            constants::UNSIGNED_BYTE | constants::BYTE => (1, false),
+            constants::HALF_FLOAT
+            | constants::HALF_FLOAT_OES
+            | constants::UNSIGNED_SHORT
+            | constants::SHORT => (2, false),
+            constants::FLOAT | constants::INT | constants::UNSIGNED_INT => (4, false),
+            constants::UNSIGNED_SHORT_5_6_5
+            | constants::UNSIGNED_SHORT_4_4_4_4
+            | constants::UNSIGNED_SHORT_5_5_5_1 => (2, true),
+            constants::UNSIGNED_INT_2_10_10_10_REV
+            | constants::UNSIGNED_INT_10F_11F_11F_REV
+            | constants::UNSIGNED_INT_5_9_9_9_REV => (4, true),
             _ => return None,
         };
-        Some(channels * component)
+        Some(if packed {
+            component
+        } else {
+            channels * component
+        })
     }
 
     pub fn read_pixels(&mut self, x: i32, y: i32, width: i32, height: i32) -> Vec<u8> {
@@ -4153,6 +4445,9 @@ impl GlContext {
         } else {
             w as u64
         };
+        if (self.pack_skip_pixels as u64).saturating_add(w as u64) > row_texels {
+            return Err(constants::INVALID_OPERATION);
+        }
         let row_bytes = row_texels
             .checked_mul(texel as u64)
             .ok_or(constants::OUT_OF_MEMORY)?;
@@ -4218,24 +4513,53 @@ impl GlContext {
         Ok(out)
     }
 
-    /// Copies only the packed pixel rows from a readback, leaving skipped/padding bytes untouched.
+    /// Copies only in-bounds packed pixels from a readback, leaving skipped, padding, and
+    /// out-of-framebuffer bytes untouched.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn scatter_packed_read_rows(
         bytes: &[u8],
         out: &mut [u8],
         layout: &PackLayout,
         texel: usize,
+        x: i32,
+        y: i32,
+        plane_w: u32,
+        plane_h: u32,
     ) {
-        if layout.is_tight() {
+        let texel = texel.max(1);
+        let width = layout.row_len / texel;
+        let px = i64::from(x);
+        let py = i64::from(y);
+        let pw = i64::from(plane_w);
+        let ph = i64::from(plane_h);
+        let col_start = (-px).clamp(0, width as i64);
+        let col_end = (pw - px).clamp(0, width as i64);
+        if layout.is_tight()
+            && col_start == 0
+            && col_end == width as i64
+            && py >= 0
+            && py + layout.h as i64 <= ph
+        {
             let count = bytes.len().min(out.len());
             out[..count].copy_from_slice(&bytes[..count]);
             return;
         }
+        if col_end <= col_start {
+            return;
+        }
+        let copy_bytes = (col_end - col_start) as usize * texel;
+        let col_offset = col_start as usize * texel;
         for row in 0..layout.h {
-            let at = (layout.skip_rows + row) * layout.stride + layout.skip_pixels * texel;
-            let Some(src) = bytes.get(at..at + layout.row_len) else {
+            let gl_row = py + row as i64;
+            if !(0..ph).contains(&gl_row) {
+                continue;
+            }
+            let at =
+                (layout.skip_rows + row) * layout.stride + layout.skip_pixels * texel + col_offset;
+            let Some(src) = bytes.get(at..at + copy_bytes) else {
                 continue;
             };
-            if let Some(dst) = out.get_mut(at..at + layout.row_len) {
+            if let Some(dst) = out.get_mut(at..at + copy_bytes) {
                 dst.copy_from_slice(src);
             }
         }

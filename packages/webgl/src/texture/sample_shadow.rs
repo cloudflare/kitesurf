@@ -186,6 +186,50 @@ fn array_shadow_layer(l: f32, layers: u32) -> usize {
     }
 }
 
+/// Per-lane `dfdx` and `dfdy` of one 2x2 quad varying, laid out like [`Lane4::dfdx`].
+#[inline(always)]
+fn quad_direction_derivatives(c: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+    let dx = [c[1] - c[0], c[1] - c[0], c[3] - c[2], c[3] - c[2]];
+    let dy = [c[0] - c[2], c[1] - c[3], c[0] - c[2], c[1] - c[3]];
+    (dx, dy)
+}
+
+/// Implicit mip LOD for one cube lane, projecting the quad's direction derivatives onto
+/// the lane's own face tangent plane, as `tcu` `computeCubeLodFromDerivates` does.
+/// Face-local `s`/`t` jump across a cube edge, so differentiating them picks a wrong mip.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn cube_shadow_lane_lod(
+    state: &SamplerState,
+    face: usize,
+    coord: [f32; 3],
+    ddx: [f32; 3],
+    ddy: [f32; 3],
+    w: u32,
+    h: u32,
+) -> f32 {
+    // Face axes order matches `cube_face`: X faces use (x, z, y), Y (y, x, z), Z (z, x, y).
+    let (ma_i, s_i, t_i) = match face {
+        0 | 1 => (0usize, 2usize, 1usize),
+        2 | 3 => (1, 0, 2),
+        _ => (2, 0, 1),
+    };
+    let ma = coord[ma_i].abs();
+    let rho = if ma == 0.0 || !ma.is_finite() {
+        0.0
+    } else {
+        let ma2 = ma * ma;
+        let (sc, tc) = (coord[s_i], coord[t_i]);
+        let (madx, mady) = (ddx[ma_i].abs(), ddy[ma_i].abs());
+        let dudx = (w as f32) * 0.5 * (ddx[s_i] * ma - sc * madx) / ma2;
+        let dvdx = (h as f32) * 0.5 * (ddx[t_i] * ma - tc * madx) / ma2;
+        let dudy = (w as f32) * 0.5 * (ddy[s_i] * ma - sc * mady) / ma2;
+        let dvdy = (h as f32) * 0.5 * (ddy[t_i] * ma - tc * mady) / ma2;
+        (dudx * dudx + dvdx * dvdx).max(dudy * dudy + dvdy * dvdy)
+    };
+    state.clamp_lod(fast_log2_f32(rho) * 0.5 + state.lod_bias)
+}
+
 /// `samplerCubeShadow`: projects each active direction to its cube face and compares depth.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -217,31 +261,33 @@ pub(super) fn sample_cube_shadow_16_impl(
             ss[lane] = s;
             ts[lane] = t;
         }
-        let first = (mask.trailing_zeros() as usize) & 3;
-        let lod = if state.mip_filter != MipFilterMode::None {
-            tex.level_window(faces[first], state)
-                .and_then(|(window, (w, h))| {
-                    (w != 0 && h != 0 && window.len() > 1).then(|| {
-                        let s_lane = Lane4::from_f32s(ss[0], ss[1], ss[2], ss[3]);
-                        let t_lane = Lane4::from_f32s(ts[0], ts[1], ts[2], ts[3]);
-                        state.implicit_lod(s_lane, t_lane, w, h)
-                    })
-                })
-        } else {
-            None
-        };
+        let mip = state.mip_filter != MipFilterMode::None;
+        let (x_dx, x_dy) = quad_direction_derivatives(xs);
+        let (y_dx, y_dy) = quad_direction_derivatives(ys);
+        let (z_dx, z_dy) = quad_direction_derivatives(zs);
         let mut vals = [0.0f32; 4];
         for lane in 0..4 {
             if mask & (1 << lane) == 0 {
                 continue;
             }
-            let Some((window, _)) = tex.level_window(faces[lane], state) else {
+            let Some((window, (w, h))) = tex.level_window(faces[lane], state) else {
                 continue;
             };
             let (u_bits, v_bits, ref_bits) =
                 (ss[lane].to_bits(), ts[lane].to_bits(), rs[lane].to_bits());
+            let lod = (mip && window.len() > 1 && w != 0 && h != 0).then(|| {
+                cube_shadow_lane_lod(
+                    state,
+                    faces[lane],
+                    [xs[lane], ys[lane], zs[lane]],
+                    [x_dx[lane], y_dx[lane], z_dx[lane]],
+                    [x_dy[lane], y_dy[lane], z_dy[lane]],
+                    w,
+                    h,
+                )
+            });
             vals[lane] = match lod {
-                Some(lod) if window.len() > 1 => {
+                Some(lod) => {
                     let plan = ShadowMipPlan::new(state, lod, window.len() - 1);
                     let Some(level) = window.get(plan.lo) else {
                         continue;
@@ -279,7 +325,7 @@ pub(super) fn sample_cube_shadow_16_impl(
                     }
                     value
                 }
-                _ => {
+                None => {
                     let Some(level) = window.first() else {
                         continue;
                     };
@@ -1857,6 +1903,142 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Six cube depth levels: level 0 fails LEQUAL at ref 0.5, level 1 passes, and the
+    /// coarser levels fail again so a wrong mip selection changes the compare result.
+    fn cube_shadow_mip_texture() -> Texture {
+        let mut tex = Texture::new(TextureTarget::CubeMap);
+        let depths = [0.2f32, 0.8, 0.2, 0.2, 0.2, 0.2];
+        let mut size = 32u32;
+        for (level, &depth) in depths.iter().enumerate() {
+            for face in 0..6 {
+                let pixels = vec![depth; (size * size) as usize];
+                tex.upload_depth_f32(face, level, size, size, &pixels)
+                    .expect("cube depth upload");
+            }
+            size = (size / 2).max(1);
+        }
+        tex
+    }
+
+    fn cube_shadow_mip_state(min_filter: FilterMode, mip_filter: MipFilterMode) -> SamplerState {
+        SamplerState {
+            min_filter,
+            mag_filter: FilterMode::Linear,
+            mip_filter,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::Repeat,
+            compare_mode: 0x884E,
+            compare_func: 0x0203,
+            ..SamplerState::default()
+        }
+    }
+
+    fn sample_cube_shadow_quad(
+        tex: &Texture,
+        state: SamplerState,
+        x: [f32; 4],
+        y: [f32; 4],
+        z: [f32; 4],
+    ) -> [f32; 4] {
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, tex, state));
+        let quad = |c: [f32; 4]| Lane16([Lane4::from_f32s(c[0], c[1], c[2], c[3]); 4]);
+        let out = bound
+            .sample_cube_shadow_16(
+                0,
+                &quad(x),
+                &quad(y),
+                &quad(z),
+                &Lane16::splat_f32(0.5),
+                &Lane16::all_ones(),
+            )
+            .to_array();
+        [out[0], out[1], out[2], out[3]]
+    }
+
+    fn assert_close_lanes(got: [f32; 4], want: [f32; 4], ctx: &str) {
+        for lane in 0..4 {
+            assert!(
+                (got[lane] - want[lane]).abs() < 1e-4,
+                "{ctx} lane {lane}: got {}, want {}",
+                got[lane],
+                want[lane]
+            );
+        }
+    }
+
+    /// A cube-shadow quad straddling the +X/+Z edge takes each lane's own face-tangent
+    /// LOD; face-local s/t jump across the edge and used to spike every lane to mip 5.
+    #[test]
+    fn cube_shadow_cross_face_mip_lod_uses_each_lane_face_tangent() {
+        assert_eq!(cube_face(1.0, 0.0, 0.94).0, 0, "lane lands on +X");
+        assert_eq!(cube_face(1.0, 0.0, 1.06).0, 4, "lane lands on +Z");
+        let tex = cube_shadow_mip_texture();
+        let x = [1.0f32; 4];
+        let y = [0.0f32; 4];
+        let z = [0.94f32, 1.06, 0.94, 1.06];
+        let px_lod = (32.0f32 * 0.5 * 0.12).log2();
+        let pz_lod = (32.0f32 * 0.5 * 0.12 / (1.06f32 * 1.06)).log2();
+        for (min_filter, mip_filter, want) in [
+            (
+                FilterMode::Nearest,
+                MipFilterMode::Nearest,
+                [1.0f32, 1.0, 1.0, 1.0],
+            ),
+            (
+                FilterMode::Linear,
+                MipFilterMode::Nearest,
+                [1.0f32, 1.0, 1.0, 1.0],
+            ),
+            (
+                FilterMode::Nearest,
+                MipFilterMode::Linear,
+                [px_lod, pz_lod, px_lod, pz_lod],
+            ),
+        ] {
+            let state = cube_shadow_mip_state(min_filter, mip_filter);
+            let got = sample_cube_shadow_quad(&tex, state, x, y, z);
+            assert_close_lanes(
+                got,
+                want,
+                &format!("cross-face {min_filter:?} {mip_filter:?}"),
+            );
+        }
+    }
+
+    /// Negative control: an interior single-face quad keeps its exact mip and compare
+    /// result, and a magnified quad stays on level 0.
+    #[test]
+    fn cube_shadow_single_face_mip_lod_matches_expected_level() {
+        let tex = cube_shadow_mip_texture();
+        let x = [1.0f32; 4];
+        let y = [0.0f32; 4];
+        // All lanes stay on +X; the same pixel step as the cross-face +X lane.
+        let z = [0.86f32, 0.98, 0.86, 0.98];
+        let lod = (32.0f32 * 0.5 * 0.12).log2();
+        let cases = [
+            (FilterMode::Nearest, MipFilterMode::Nearest, [1.0f32; 4]),
+            (FilterMode::Linear, MipFilterMode::Nearest, [1.0f32; 4]),
+            (FilterMode::Nearest, MipFilterMode::Linear, [lod; 4]),
+        ];
+        for (min_filter, mip_filter, want) in cases {
+            let state = cube_shadow_mip_state(min_filter, mip_filter);
+            let got = sample_cube_shadow_quad(&tex, state, x, y, z);
+            assert_close_lanes(
+                got,
+                want,
+                &format!("interior {min_filter:?} {mip_filter:?}"),
+            );
+        }
+        // A magnified quad has LOD < 0, stays at level 0 (depth 0.2), and fails ref 0.5.
+        let narrow = [0.90f32, 0.93, 0.90, 0.93];
+        for mip_filter in [MipFilterMode::Nearest, MipFilterMode::Linear] {
+            let state = cube_shadow_mip_state(FilterMode::Nearest, mip_filter);
+            let got = sample_cube_shadow_quad(&tex, state, x, y, narrow);
+            assert_close_lanes(got, [0.0f32; 4], &format!("magnified {mip_filter:?}"));
         }
     }
 }

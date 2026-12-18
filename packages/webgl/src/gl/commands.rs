@@ -172,6 +172,18 @@ impl GlContext {
         self.clear_stencil_value = s;
     }
 
+    /// `glSampleCoverage`: coverage multisampling is not modelled, but the clamped value and
+    /// invert flag remain observable through `getParameter`.
+    pub fn sample_coverage(&mut self, value: f32, invert: bool) {
+        let value = if value.is_nan() {
+            0.0
+        } else {
+            value.clamp(0.0, 1.0)
+        };
+        self.sample_coverage_value = value;
+        self.sample_coverage_invert = invert;
+    }
+
     /// Planes a pending unscissored clear overwrites completely, so hydration can skip them.
     pub(super) fn clear_skip_hydrate_mask(&self, fbo_id: u32, mask: u32) -> u8 {
         if fbo_id == 0 || self.cap_is_set(constants::SCISSOR_TEST) {
@@ -625,10 +637,6 @@ impl GlContext {
     }
 
     pub fn blend_func(&mut self, sfactor: u32, dfactor: u32) {
-        if dfactor == constants::SRC_ALPHA_SATURATE {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        }
         let (Some(src), Some(dst)) = (
             crate::target::BlendFactor::from_gl(sfactor),
             crate::target::BlendFactor::from_gl(dfactor),
@@ -661,10 +669,6 @@ impl GlContext {
         src_alpha: u32,
         dst_alpha: u32,
     ) {
-        if dst_rgb == constants::SRC_ALPHA_SATURATE || dst_alpha == constants::SRC_ALPHA_SATURATE {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        }
         let (Some(srgb), Some(drgb), Some(sa), Some(da)) = (
             crate::target::BlendFactor::from_gl(src_rgb),
             crate::target::BlendFactor::from_gl(dst_rgb),
@@ -753,7 +757,7 @@ impl GlContext {
         let before = self.stencil_state;
         for face in [&mut self.stencil_state.front, &mut self.stencil_state.back] {
             face.func = compare;
-            face.ref_val = (ref_val & 0xFF) as u8;
+            face.ref_val = ref_val.clamp(0, 255) as u8;
             face.read_mask = (mask & 0xFF) as u8;
         }
         if self.stencil_state != before {
@@ -775,12 +779,12 @@ impl GlContext {
         let before = self.stencil_state;
         if faces[0] {
             self.stencil_state.front.func = compare;
-            self.stencil_state.front.ref_val = (ref_val & 0xFF) as u8;
+            self.stencil_state.front.ref_val = ref_val.clamp(0, 255) as u8;
             self.stencil_state.front.read_mask = (mask & 0xFF) as u8;
         }
         if faces[1] {
             self.stencil_state.back.func = compare;
-            self.stencil_state.back.ref_val = (ref_val & 0xFF) as u8;
+            self.stencil_state.back.ref_val = ref_val.clamp(0, 255) as u8;
             self.stencil_state.back.read_mask = (mask & 0xFF) as u8;
         }
         if self.stencil_state != before {

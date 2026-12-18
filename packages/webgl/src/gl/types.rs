@@ -1101,6 +1101,9 @@ pub(super) fn filter_active_attributes(vs: &RawShader, attributes: &mut Vec<link
         }
     }
     attributes.retain(|attrib| {
+        if attrib.builtin {
+            return true;
+        }
         let start = attrib.vs_slot;
         let count = attrib.ty.scalar_count() as u16;
         (0..count).any(|offset| {

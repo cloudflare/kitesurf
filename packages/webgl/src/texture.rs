@@ -374,6 +374,9 @@ pub struct SamplerState {
     pub compare_func: u32,
     /// `EXT_texture_filter_anisotropic` level, clamped to the advertised capability.
     pub max_anisotropy: f32,
+    /// WebGL 2 samples depth textures as `(D, 0, 0, 1)`; WebGL 1 `WEBGL_depth_texture`
+    /// keeps the legacy `(D, D, D, 1)` luminance expansion.
+    pub depth_red_only: bool,
 }
 
 impl Default for SamplerState {
@@ -393,6 +396,7 @@ impl Default for SamplerState {
             compare_mode: 0,
             compare_func: 0x0203,
             max_anisotropy: 1.0,
+            depth_red_only: false,
         }
     }
 }
@@ -609,6 +613,13 @@ impl MipLevel {
         Self::new(0, 0, 1, TexFormat::Rgba8, TexelData::U8(Vec::new()))
     }
 
+    /// True when this level uses a floating-point depth internal format
+    /// (`DEPTH_COMPONENT32F` or `DEPTH32F_STENCIL8`), which shadow compares do not clamp.
+    #[inline(always)]
+    pub(crate) fn is_float_depth(&self) -> bool {
+        matches!(self.gl_internal_format, 0x8CAC | 0x8CAD)
+    }
+
     /// True when rows are stored top-down (row 0 = top).
     #[inline(always)]
     pub(crate) fn y_flipped(&self) -> bool {
@@ -758,6 +769,36 @@ impl MipLevel {
     }
 }
 
+/// Zeroes the green and blue channels of a sampled depth texture for the WebGL 2
+/// `(D, 0, 0, 1)` swizzle; leaves alpha untouched so out-of-range fetches stay `(0, 0, 0, 0)`.
+#[inline(always)]
+pub(super) fn swizzle_depth_lanes(c: &mut [Lane4; 4], red_only: bool) {
+    if red_only {
+        c[1] = Lane4::zero();
+        c[2] = Lane4::zero();
+    }
+}
+
+/// `[f32; 4]` sibling of [`swizzle_depth_lanes`].
+#[inline(always)]
+pub(super) fn swizzle_depth_f32(c: [f32; 4], red_only: bool) -> [f32; 4] {
+    if red_only {
+        [c[0], 0.0, 0.0, c[3]]
+    } else {
+        c
+    }
+}
+
+/// Zeroes the green and blue channel rows of 16-lane sampled output for the WebGL 2
+/// depth swizzle.
+#[inline(always)]
+pub(super) fn swizzle_depth_16(out: &mut [Lane16; 4], red_only: bool) {
+    if red_only {
+        out[1] = Lane16::zero();
+        out[2] = Lane16::zero();
+    }
+}
+
 /// Texture dimensionality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureTarget {
@@ -778,6 +819,24 @@ pub struct Texture {
     faces: Vec<Vec<MipLevel>>,
     /// Level count fixed by `allocate_storage` (`texStorage2D`), or `None` when mutable.
     immutable_levels: Option<usize>,
+}
+
+impl Texture {
+    /// True when this texture's levels hold a depth format, including levels promoted to
+    /// `F32` storage that keep their depth format tag.
+    #[inline(always)]
+    pub(super) fn is_depth_texture(&self) -> bool {
+        self.faces
+            .iter()
+            .find_map(|levels| levels.first())
+            .is_some_and(|level| level.format.is_depth())
+    }
+
+    /// True when sampling this texture must apply the WebGL 2 `(D, 0, 0, 1)` swizzle.
+    #[inline(always)]
+    pub(super) fn depth_red_only(&self, state: &SamplerState) -> bool {
+        state.depth_red_only && self.is_depth_texture()
+    }
 }
 
 mod bound;

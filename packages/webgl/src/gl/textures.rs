@@ -454,6 +454,15 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
+        // GLES 3.0 rejects negative base and max mip levels with `INVALID_VALUE`.
+        if matches!(
+            pname,
+            constants::TEXTURE_BASE_LEVEL | constants::TEXTURE_MAX_LEVEL
+        ) && param < 0
+        {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
         let result = {
             let Some(tex) = self.textures.get_mut(&id) else {
                 self.set_error(constants::INVALID_OPERATION);
@@ -466,7 +475,8 @@ impl GlContext {
         }
     }
 
-    /// `glTexParameterf`; float LOD and anisotropy parameters keep their fractional value.
+    /// `glTexParameterf`; float LOD and anisotropy parameters keep their fractional value,
+    /// while integer pnames round to the nearest integer per GLES 3.0 §3.8.7.
     pub fn tex_parameterf(&mut self, target_gl: u32, pname: u32, param: f32) {
         if !Self::is_texture_target(target_gl) {
             self.set_error(constants::INVALID_ENUM);
@@ -506,7 +516,7 @@ impl GlContext {
             }
             return;
         }
-        self.tex_parameteri(target_gl, pname, param as i32);
+        self.tex_parameteri(target_gl, pname, param.round() as i32);
     }
 
     pub fn pixel_storei(&mut self, pname: u32, param: i32) {

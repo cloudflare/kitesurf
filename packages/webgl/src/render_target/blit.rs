@@ -61,6 +61,162 @@ use core::arch::wasm32::{
     u16x8_shr, u64x2, u64x2_extract_lane, u8x16_narrow_i16x8, v128,
 };
 
+/// Source window and coordinate mapping for one blit, clipped to the read buffer.
+#[derive(Clone, Copy)]
+pub(super) struct BlitMapping {
+    src_w: u32,
+    src_h: u32,
+    src_x0: f32,
+    src_y0: f32,
+    src_sw: f32,
+    src_sh: f32,
+    dst_x0: f32,
+    dst_y0: f32,
+    dst_dw: f32,
+    dst_dh: f32,
+    clip_x0: i32,
+    clip_x1: i32,
+    clip_y0: i32,
+    clip_y1: i32,
+    col_min: i32,
+    col_max: i32,
+    row_min: i32,
+    row_max: i32,
+}
+
+impl BlitMapping {
+    /// Builds the clipped source sampling window, or `None` when either rect is empty.
+    pub(super) fn new(
+        src_dims: (u32, u32),
+        src_gl_rect: [i32; 4],
+        dst_gl_rect: [i32; 4],
+    ) -> Option<Self> {
+        if dst_gl_rect[2] == 0 || dst_gl_rect[3] == 0 {
+            return None;
+        }
+        let x0 = i64::from(src_gl_rect[0]);
+        let y0 = i64::from(src_gl_rect[1]);
+        let sw = i64::from(src_gl_rect[2]);
+        let sh = i64::from(src_gl_rect[3]);
+        let (nx0, nx1) = (x0.min(x0 + sw), x0.max(x0 + sw));
+        let (ny0, ny1) = (y0.min(y0 + sh), y0.max(y0 + sh));
+        let clip_x0 = nx0.max(0);
+        let clip_x1 = nx1.min(i64::from(src_dims.0));
+        let clip_y0 = ny0.max(0);
+        let clip_y1 = ny1.min(i64::from(src_dims.1));
+        if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
+            return None;
+        }
+        let clip_x0 = clip_x0 as i32;
+        let clip_x1 = clip_x1 as i32;
+        let clip_y0 = clip_y0 as i32;
+        let clip_y1 = clip_y1 as i32;
+        let src_h = src_dims.1 as i32;
+        Some(Self {
+            src_w: src_dims.0,
+            src_h: src_dims.1,
+            src_x0: src_gl_rect[0] as f32,
+            src_y0: src_gl_rect[1] as f32,
+            src_sw: src_gl_rect[2] as f32,
+            src_sh: src_gl_rect[3] as f32,
+            dst_x0: dst_gl_rect[0] as f32,
+            dst_y0: dst_gl_rect[1] as f32,
+            dst_dw: dst_gl_rect[2] as f32,
+            dst_dh: dst_gl_rect[3] as f32,
+            clip_x0,
+            clip_x1,
+            clip_y0,
+            clip_y1,
+            col_min: clip_x0,
+            col_max: clip_x1 - 1,
+            row_min: src_h - clip_y1,
+            row_max: src_h - clip_y0 - 1,
+        })
+    }
+
+    /// Source GL x coordinate for one destination pixel center.
+    #[inline(always)]
+    fn source_gl_x(&self, gl_x: f32) -> f32 {
+        self.src_x0 + ((gl_x - self.dst_x0) / self.dst_dw) * self.src_sw
+    }
+
+    /// Source GL y coordinate (bottom-up) for one destination pixel center.
+    #[inline(always)]
+    fn source_gl_y(&self, gl_y: f32) -> f32 {
+        self.src_y0 + ((gl_y - self.dst_y0) / self.dst_dh) * self.src_sh
+    }
+
+    #[inline(always)]
+    fn contains_x(&self, sx: f32) -> bool {
+        sx >= self.clip_x0 as f32 && sx < self.clip_x1 as f32
+    }
+
+    #[inline(always)]
+    fn contains_y(&self, sy: f32) -> bool {
+        sy >= self.clip_y0 as f32 && sy < self.clip_y1 as f32
+    }
+
+    /// Top-down column and row of the NEAREST source texel for a valid source coordinate.
+    #[inline(always)]
+    fn nearest_texel(&self, sx: f32, sy: f32) -> (usize, usize) {
+        let col = sx.floor() as usize;
+        let gl_row = sy.floor() as i32;
+        let row = (self.src_h as i32 - 1 - gl_row) as usize;
+        (col, row)
+    }
+
+    /// Clamped bilinear tap indices and weights for a valid source coordinate.
+    #[inline(always)]
+    fn bilinear_indices(&self, sx: f32, sy: f32) -> (usize, usize, f32, usize, usize, f32) {
+        let cx = sx - 0.5;
+        let x0f = cx.floor();
+        let fx = (cx - x0f).clamp(0.0, 1.0);
+        let raw_x0 = x0f as i32;
+        let x0 = raw_x0.clamp(self.col_min, self.col_max) as usize;
+        let x1 = (raw_x0 + 1).clamp(self.col_min, self.col_max) as usize;
+        let td_y = self.src_h as f32 - sy;
+        let cy = td_y - 0.5;
+        let y0f = cy.floor();
+        let fy = (cy - y0f).clamp(0.0, 1.0);
+        let raw_y0 = y0f as i32;
+        let y0 = raw_y0.clamp(self.row_min, self.row_max) as usize;
+        let y1 = (raw_y0 + 1).clamp(self.row_min, self.row_max) as usize;
+        (x0, x1, fx, y0, y1, fy)
+    }
+
+    fn sample_nearest(&self, plane: &ColorPlane, sx: f32, sy: f32) -> [f32; 4] {
+        let (col, row) = self.nearest_texel(sx, sy);
+        plane.read_rgba(row * self.src_w as usize + col)
+    }
+
+    fn sample_bilinear(&self, plane: &ColorPlane, sx: f32, sy: f32) -> [f32; 4] {
+        let (x0, x1, fx, y0, y1, fy) = self.bilinear_indices(sx, sy);
+        let width = self.src_w as usize;
+        let c00 = plane.read_rgba(y0 * width + x0);
+        let c10 = plane.read_rgba(y0 * width + x1);
+        let c01 = plane.read_rgba(y1 * width + x0);
+        let c11 = plane.read_rgba(y1 * width + x1);
+        let top = [
+            c00[0] + (c10[0] - c00[0]) * fx,
+            c00[1] + (c10[1] - c00[1]) * fx,
+            c00[2] + (c10[2] - c00[2]) * fx,
+            c00[3] + (c10[3] - c00[3]) * fx,
+        ];
+        let bottom = [
+            c01[0] + (c11[0] - c01[0]) * fx,
+            c01[1] + (c11[1] - c01[1]) * fx,
+            c01[2] + (c11[2] - c01[2]) * fx,
+            c01[3] + (c11[3] - c01[3]) * fx,
+        ];
+        [
+            top[0] + (bottom[0] - top[0]) * fy,
+            top[1] + (bottom[1] - top[1]) * fy,
+            top[2] + (bottom[2] - top[2]) * fy,
+            top[3] + (bottom[3] - top[3]) * fy,
+        ]
+    }
+}
+
 impl RenderTarget {
     /// Copies/scales `src` into this target, honoring flips, filtering and scissor.
     #[allow(clippy::too_many_arguments)]
@@ -74,9 +230,6 @@ impl RenderTarget {
         linear: bool,
         gl_scissor: Option<Rect>,
     ) {
-        if dst_gl_rect[2] == 0 || dst_gl_rect[3] == 0 {
-            return;
-        }
         let Some(src_plane) = src.colors.get(src_att).and_then(Option::as_ref) else {
             return;
         };
@@ -85,17 +238,16 @@ impl RenderTarget {
         if region.is_empty() {
             return;
         }
+        let src_dims = (src.width, src.height);
+        let dst_dims = (self.width, self.height);
+        let Some(mapping) = BlitMapping::new(src_dims, src_gl_rect, dst_gl_rect) else {
+            return;
+        };
         self.clean.invalidate_color0();
         self.mark_frame_dirty(region);
-        let dst_width = self.width;
-        let dst_height = self.height;
-        let src_width = src.width;
-        let src_height = src.height;
         let Some(Some(dst_plane)) = self.colors.get_mut(dst_att).map(Option::as_mut) else {
             return;
         };
-        let src_dims = (src_width, src_height);
-        let dst_dims = (dst_width, dst_height);
         // Equal-size rects sample exact texel centres, flipped or not, so row kernels apply.
         let same_size = src_gl_rect[2] != 0
             && src_gl_rect[3] != 0
@@ -110,6 +262,7 @@ impl RenderTarget {
             dst_gl_rect,
             region,
             linear,
+            mapping,
         };
         if !linear || same_size {
             let kind: usize = match (args.src, &*args.dst) {
@@ -165,6 +318,10 @@ impl RenderTarget {
         let Some(region) = blit_region(width, height, dst_gl_rect, scissor) else {
             return;
         };
+        let Some(mapping) = BlitMapping::new((src.width, src.height), src_gl_rect, dst_gl_rect)
+        else {
+            return;
+        };
         self.materialize_depth();
         self.clean.invalidate_depth();
         self.invalidate_hiz();
@@ -179,6 +336,7 @@ impl RenderTarget {
             src_gl_rect,
             dst_gl_rect,
             region,
+            &mapping,
         );
     }
 
@@ -198,6 +356,10 @@ impl RenderTarget {
         let Some(region) = blit_region(width, height, dst_gl_rect, scissor) else {
             return;
         };
+        let Some(mapping) = BlitMapping::new((src.width, src.height), src_gl_rect, dst_gl_rect)
+        else {
+            return;
+        };
         self.materialize_stencil();
         self.clean.invalidate_stencil();
         let Some(dst_stencil) = self.stencil.as_mut() else {
@@ -211,6 +373,7 @@ impl RenderTarget {
             src_gl_rect,
             dst_gl_rect,
             region,
+            &mapping,
         );
     }
 }
@@ -225,6 +388,7 @@ struct BlitArgs<'a> {
     dst_gl_rect: [i32; 4],
     region: Rect,
     linear: bool,
+    mapping: BlitMapping,
 }
 
 /// Blit-kernel dispatch: runtime-indexed tables keep wasm-opt's single-caller inliner from
@@ -336,8 +500,8 @@ fn blit_kernel_rgba8_linear_2x(args: &mut BlitArgs<'_>) -> bool {
 }
 
 fn blit_kernel_scaled_rgba8_linear(args: &mut BlitArgs<'_>) -> bool {
+    let mapping = args.mapping;
     let (src_dims, dst_dims) = (args.src_dims, args.dst_dims);
-    let (src_gl_rect, dst_gl_rect) = (args.src_gl_rect, args.dst_gl_rect);
     let region = args.region;
     let (ColorPlane::Rgba8(src), ColorPlane::Rgba8(dst)) = (args.src, &mut *args.dst) else {
         return false;
@@ -350,16 +514,15 @@ fn blit_kernel_scaled_rgba8_linear(args: &mut BlitArgs<'_>) -> bool {
         &mut dst.bytes,
         src_dims,
         dst_dims,
-        src_gl_rect,
-        dst_gl_rect,
         region,
+        &mapping,
     );
     true
 }
 
 fn blit_kernel_scaled_rgba8_nearest(args: &mut BlitArgs<'_>) -> bool {
+    let mapping = args.mapping;
     let (src_dims, dst_dims) = (args.src_dims, args.dst_dims);
-    let (src_gl_rect, dst_gl_rect) = (args.src_gl_rect, args.dst_gl_rect);
     let region = args.region;
     let (ColorPlane::Rgba8(src), ColorPlane::Rgba8(dst)) = (args.src, &mut *args.dst) else {
         return false;
@@ -374,10 +537,9 @@ fn blit_kernel_scaled_rgba8_nearest(args: &mut BlitArgs<'_>) -> bool {
         &mut dst.bytes,
         src_dims,
         dst_dims,
-        src_gl_rect,
-        dst_gl_rect,
         region,
         lut,
+        &mapping,
     );
     true
 }
@@ -386,8 +548,8 @@ fn blit_kernel_scaled_rgba8_linear_srgb(args: &mut BlitArgs<'_>) -> bool {
     if !args.linear {
         return false;
     }
+    let mapping = args.mapping;
     let (src_dims, dst_dims) = (args.src_dims, args.dst_dims);
-    let (src_gl_rect, dst_gl_rect) = (args.src_gl_rect, args.dst_gl_rect);
     let region = args.region;
     let (ColorPlane::Rgba8(src), ColorPlane::Rgba8(dst)) = (args.src, &mut *args.dst) else {
         return false;
@@ -400,29 +562,19 @@ fn blit_kernel_scaled_rgba8_linear_srgb(args: &mut BlitArgs<'_>) -> bool {
         &mut dst.bytes,
         src_dims,
         dst_dims,
-        src_gl_rect,
-        dst_gl_rect,
         region,
         src.srgb,
         dst.srgb,
+        &mapping,
     );
     true
 }
 
 fn blit_kernel_generic(args: &mut BlitArgs<'_>) -> bool {
-    let (src_dims, dst_dims) = (args.src_dims, args.dst_dims);
-    let (src_gl_rect, dst_gl_rect) = (args.src_gl_rect, args.dst_gl_rect);
+    let mapping = args.mapping;
+    let dst_dims = args.dst_dims;
     let (region, linear, src) = (args.region, args.linear, args.src);
-    blit_color_from_generic(
-        src,
-        &mut *args.dst,
-        src_dims,
-        dst_dims,
-        src_gl_rect,
-        dst_gl_rect,
-        region,
-        linear,
-    );
+    blit_color_from_generic(src, &mut *args.dst, dst_dims, region, linear, &mapping);
     true
 }
 
@@ -828,36 +980,29 @@ fn blit_1to1_rgba8(
 fn blit_color_from_generic(
     src_plane: &ColorPlane,
     dst_plane: &mut ColorPlane,
-    src_dims: (u32, u32),
     dst_dims: (u32, u32),
-    src_gl_rect: [i32; 4],
-    dst_gl_rect: [i32; 4],
     region: Rect,
     linear: bool,
+    mapping: &BlitMapping,
 ) {
-    let (src_width, src_height) = src_dims;
     let (dst_width, dst_height) = dst_dims;
-    let sx = src_gl_rect[0] as f32;
-    let sy = src_gl_rect[1] as f32;
-    let sw = src_gl_rect[2] as f32;
-    let sh = src_gl_rect[3] as f32;
-    let dx = dst_gl_rect[0] as f32;
-    let dy = dst_gl_rect[1] as f32;
-    let dw = dst_gl_rect[2] as f32;
-    let dh = dst_gl_rect[3] as f32;
     let row_stride = dst_width as usize;
     for py in region.y..region.y + region.h {
         let gl_y = dst_height as f32 - py as f32 - 0.5;
-        let v = (gl_y - dy) / dh;
-        let src_td_y = src_height as f32 - (sy + v * sh);
+        let sy = mapping.source_gl_y(gl_y);
+        if !mapping.contains_y(sy) {
+            continue;
+        }
         for px in region.x..region.x + region.w {
             let gl_x = px as f32 + 0.5;
-            let u = (gl_x - dx) / dw;
-            let src_td_x = sx + u * sw;
+            let sx = mapping.source_gl_x(gl_x);
+            if !mapping.contains_x(sx) {
+                continue;
+            }
             let rgba = if linear {
-                sample_bilinear(src_plane, src_width, src_height, src_td_x, src_td_y)
+                mapping.sample_bilinear(src_plane, sx, sy)
             } else {
-                sample_nearest(src_plane, src_width, src_height, src_td_x, src_td_y)
+                mapping.sample_nearest(src_plane, sx, sy)
             };
             let idx = py as usize * row_stride + px as usize;
             dst_plane.write_rgba(idx, rgba, [true; 4]);
@@ -865,36 +1010,37 @@ fn blit_color_from_generic(
     }
 }
 
-/// One destination column's linear source tap: left texel, right weight in `0..=256`.
+/// One destination column's linear source tap: left/right texel, right weight in `0..=256`.
 #[derive(Clone, Copy)]
 struct LinearTap {
-    x0: i32,
+    x0: usize,
+    x1: usize,
     wx1: u16,
     interior: bool,
+    valid: bool,
 }
 
 /// Exact per-column linear source tap matching `sample_bilinear`, quantized to `0..=256`.
-fn blit_linear_x_taps(
-    region_x: i32,
-    width: i32,
-    src_w: i32,
-    sx: f32,
-    dx: f32,
-    sw: f32,
-    dw: f32,
-) -> Vec<LinearTap> {
+fn blit_linear_x_taps(region_x: i32, width: i32, mapping: &BlitMapping) -> Vec<LinearTap> {
+    let (col_min, col_max) = (mapping.col_min, mapping.col_max);
     (0..width)
         .map(|i| {
             let gl_x = (region_x + i) as f32 + 0.5;
-            let cx = sx + ((gl_x - dx) / dw) * sw - 0.5;
+            let sx = mapping.source_gl_x(gl_x);
+            let valid = mapping.contains_x(sx);
+            let cx = sx - 0.5;
             let x0f = cx.floor();
-            let x0 = x0f as i32;
             let fx = (cx - x0f).clamp(0.0, 1.0);
             let wx1 = (fx * 256.0 + 0.5) as u16;
+            let raw_x0 = x0f as i32;
+            let x0 = raw_x0.clamp(col_min, col_max) as usize;
+            let x1 = (raw_x0 + 1).clamp(col_min, col_max) as usize;
             LinearTap {
                 x0,
+                x1,
                 wx1,
-                interior: x0 >= 0 && x0 + 1 < src_w,
+                interior: raw_x0 >= col_min && raw_x0 < col_max,
+                valid,
             }
         })
         .collect()
@@ -908,22 +1054,16 @@ struct NearestTap {
 }
 
 /// Exact per-column source texel matching `sample_nearest`.
-fn blit_nearest_x_taps(
-    region_x: i32,
-    width: i32,
-    src_w: i32,
-    sx: f32,
-    dx: f32,
-    sw: f32,
-    dw: f32,
-) -> Vec<NearestTap> {
+fn blit_nearest_x_taps(region_x: i32, width: i32, mapping: &BlitMapping) -> Vec<NearestTap> {
+    let src_w = mapping.src_w as i32;
     (0..width)
         .map(|i| {
             let gl_x = (region_x + i) as f32 + 0.5;
-            let xi = (sx + ((gl_x - dx) / dw) * sw).floor() as i32;
-            let valid = xi >= 0 && xi < src_w;
+            let sx = mapping.source_gl_x(gl_x);
+            let valid = mapping.contains_x(sx);
+            let xi = sx.floor() as i32;
             NearestTap {
-                off: xi.max(0) as usize * 4,
+                off: (xi.clamp(0, src_w - 1) as usize) * 4,
                 valid,
             }
         })
@@ -937,16 +1077,6 @@ fn rgba8_row(bytes: &[u8], width: i32, height: i32, y: i64, stride_bytes: usize)
     }
     let start = y as usize * stride_bytes;
     bytes.get(start..start + stride_bytes)
-}
-
-/// One source texel with `sample_texel`'s transparent-black out-of-bounds result.
-#[inline(always)]
-fn rgba8_texel(row: Option<&[u8]>, x: i64, width: i64) -> [u8; 4] {
-    if x < 0 || x >= width {
-        return [0; 4];
-    }
-    let Some(row) = row else { return [0; 4] };
-    rgba8_pixel_at(row, x as usize * 4)
 }
 
 /// One 4-byte texel at a byte offset, or transparent black when the slice is short.
@@ -992,32 +1122,23 @@ fn blend_fixed_rgba8(
     out
 }
 
-/// One scalar linear output pixel, using `rgba8_texel`'s transparent-black edges.
+/// One scalar linear output pixel, with tap indices already clamped to the source window.
 #[cold]
 #[inline(never)]
-fn blit_linear_pixel(
-    row0: Option<&[u8]>,
-    row1: Option<&[u8]>,
-    tap: LinearTap,
-    wy1: u16,
-    src_w_i: i64,
-) -> [u8; 4] {
+fn blit_linear_pixel(row0: &[u8], row1: &[u8], tap: LinearTap, wy1: u16) -> [u8; 4] {
+    let at0 = tap.x0 * 4;
+    let at1 = tap.x1 * 4;
     if tap.interior {
-        if let (Some(r0), Some(r1)) = (row0, row1) {
-            let at = tap.x0 as usize * 4;
-            let c00 = rgba8_pixel_at(r0, at);
-            let c10 = rgba8_pixel_at(r0, at + 4);
-            let c01 = rgba8_pixel_at(r1, at);
-            let c11 = rgba8_pixel_at(r1, at + 4);
-            return blend_fixed_rgba8(c00, c10, c01, c11, tap.wx1, wy1);
-        }
+        let c00 = rgba8_pixel_at(row0, at0);
+        let c10 = rgba8_pixel_at(row0, at1);
+        let c01 = rgba8_pixel_at(row1, at0);
+        let c11 = rgba8_pixel_at(row1, at1);
+        return blend_fixed_rgba8(c00, c10, c01, c11, tap.wx1, wy1);
     }
-    let x0 = i64::from(tap.x0);
-    let x1 = x0 + 1;
-    let c00 = rgba8_texel(row0, x0, src_w_i);
-    let c10 = rgba8_texel(row0, x1, src_w_i);
-    let c01 = rgba8_texel(row1, x0, src_w_i);
-    let c11 = rgba8_texel(row1, x1, src_w_i);
+    let c00 = rgba8_pixel_at(row0, at0);
+    let c10 = rgba8_pixel_at(row0, at1);
+    let c01 = rgba8_pixel_at(row1, at0);
+    let c11 = rgba8_pixel_at(row1, at1);
     blend_fixed_rgba8(c00, c10, c01, c11, tap.wx1, wy1)
 }
 
@@ -1148,16 +1269,6 @@ fn linear_2x_v_pixel(top: [u8; 4], bot: [u8; 4], wy1: u32) -> [u8; 4] {
     out
 }
 
-/// Edge-row vertical tap for the exact 2x path: weight 192 with a black neighbour.
-#[inline(always)]
-fn linear_2x_single_pixel(horiz: [u8; 4]) -> [u8; 4] {
-    let mut out = [0u8; 4];
-    for ch in 0..4 {
-        out[ch] = ((u32::from(horiz[ch]) * 192 + 128) >> 8) as u8;
-    }
-    out
-}
-
 /// Horizontal blend of two destination pixels in one u16x8 step for exact 2x.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
@@ -1211,15 +1322,6 @@ fn linear_2x_h_u16x8(prev: u32, cur: u32, next: u32, wx0: v128, wx1: v128, round
 #[inline(always)]
 fn linear_2x_v_u64(top: v128, bot: v128, wy0: v128, wy1: v128, round: v128) -> u64 {
     let sum = i16x8_add(i16x8_add(i16x8_mul(top, wy0), i16x8_mul(bot, wy1)), round);
-    let vert = u16x8_shr(sum, 8);
-    u64x2_extract_lane::<0>(u8x16_narrow_i16x8(vert, vert))
-}
-
-/// Edge-row vertical tap in u16x8: weight 192 with a black neighbour.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn linear_2x_single_u64(top: v128, w192: v128, round: v128) -> u64 {
-    let sum = i16x8_add(i16x8_mul(top, w192), round);
     let vert = u16x8_shr(sum, 8);
     u64x2_extract_lane::<0>(u8x16_narrow_i16x8(vert, vert))
 }
@@ -1310,24 +1412,18 @@ fn linear_2x_row_h_edges(row: &[u8], src_w: usize, out: &mut [u8; 16]) {
             let v = u64x2(u64::from_le_bytes(*left), u64::from_le_bytes(*right));
             let l = u16x8_extend_low_u8x16(v);
             let r = u16x8_extend_high_u8x16(v);
-            let zero = i16x8_splat(0);
             let round = i16x8_splat(128);
             let w192 = i16x8_splat(192);
             let w64 = i16x8_splat(64);
             let t0_dup = i16x8_shuffle::<0, 1, 2, 3, 0, 1, 2, 3>(l, l);
-            let t1_hi = i16x8_shuffle::<0, 1, 2, 3, 12, 13, 14, 15>(zero, l);
             let left_pair = u16x8_shr(
-                i16x8_add(
-                    i16x8_add(i16x8_mul(t0_dup, w192), i16x8_mul(t1_hi, w64)),
-                    round,
-                ),
+                i16x8_add(i16x8_add(i16x8_mul(t0_dup, w192), i16x8_mul(l, w64)), round),
                 8,
             );
             let last_dup = i16x8_shuffle::<4, 5, 6, 7, 4, 5, 6, 7>(r, r);
-            let prev_lo = i16x8_shuffle::<0, 1, 2, 3, 8, 9, 10, 11>(r, zero);
             let right_pair = u16x8_shr(
                 i16x8_add(
-                    i16x8_add(i16x8_mul(last_dup, w192), i16x8_mul(prev_lo, w64)),
+                    i16x8_add(i16x8_mul(last_dup, w192), i16x8_mul(r, w64)),
                     round,
                 ),
                 8,
@@ -1344,22 +1440,21 @@ fn linear_2x_row_h_edges(row: &[u8], src_w: usize, out: &mut [u8; 16]) {
 #[inline(never)]
 fn linear_2x_row_h_edges_slow(row: &[u8], src_w: usize, out: &mut [u8; 16]) {
     if src_w == 1 {
-        let p = linear_2x_single_pixel(linear_2x_row_texel(row, 0));
+        let p = linear_2x_row_texel(row, 0);
         *out = [
             p[0], p[1], p[2], p[3], p[0], p[1], p[2], p[3], p[0], p[1], p[2], p[3], p[0], p[1],
             p[2], p[3],
         ];
         return;
     }
-    let black = [0u8; 4];
     let first = linear_2x_row_texel(row, 0);
     let second = linear_2x_row_texel(row, 1);
     let before_last = linear_2x_row_texel(row, src_w - 2);
     let last = linear_2x_row_texel(row, src_w - 1);
-    let p0 = linear_2x_h_pixel(black, first, 192);
+    let p0 = first;
     let p1 = linear_2x_h_pixel(first, second, 64);
     let p2 = linear_2x_h_pixel(before_last, last, 192);
-    let p3 = linear_2x_h_pixel(last, black, 64);
+    let p3 = last;
     *out = [
         p0[0], p0[1], p0[2], p0[3], p1[0], p1[1], p1[2], p1[3], p2[0], p2[1], p2[2], p2[3], p3[0],
         p3[1], p3[2], p3[3],
@@ -1385,43 +1480,18 @@ fn linear_2x_store_edge_words(dst: &mut [u8], left: u64, right: u64) {
     }
 }
 
-/// Horizontal and edge-row vertical blend of one source row for exact 2x.
+/// Horizontal filter of one source row for the clamped top or bottom destination row.
 fn linear_2x_row_single(row: &[u8], dst_row: &mut [u8], src_w: usize) {
     let mut edges = [0u8; 16];
     linear_2x_row_h_edges(row, src_w, &mut edges);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let (lo_word, hi_word) = linear_2x_edge_words(&edges);
-        let v = u64x2(lo_word, hi_word);
-        let lo = u16x8_extend_low_u8x16(v);
-        let hi = u16x8_extend_high_u8x16(v);
-        let round = i16x8_splat(128);
-        let w192 = i16x8_splat(192);
-        let vlo = u16x8_shr(i16x8_add(i16x8_mul(lo, w192), round), 8);
-        let vhi = u16x8_shr(i16x8_add(i16x8_mul(hi, w192), round), 8);
-        let bytes = u8x16_narrow_i16x8(vlo, vhi);
-        linear_2x_store_edge_words(
-            dst_row,
-            u64x2_extract_lane::<0>(bytes),
-            u64x2_extract_lane::<1>(bytes),
-        );
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let mut out = [0u8; 16];
-        for (slot, &value) in out.iter_mut().zip(edges.iter()) {
-            *slot = ((u32::from(value) * 192 + 128) >> 8) as u8;
-        }
-        let (lo_word, hi_word) = linear_2x_edge_words(&out);
-        linear_2x_store_edge_words(dst_row, lo_word, hi_word);
-    }
+    let (lo_word, hi_word) = linear_2x_edge_words(&edges);
+    linear_2x_store_edge_words(dst_row, lo_word, hi_word);
     let interior = src_w.saturating_sub(2);
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         let wx1 = u64x2(0x00c0_00c0_00c0_00c0, 0x0040_0040_0040_0040);
         let wx0 = i16x8_sub(i16x8_splat(256), wx1);
         let round = i16x8_splat(128);
-        let w192 = i16x8_splat(192);
         let pairs = interior / 2;
         if pairs > 0 {
             let (src_chunks, _) = row.as_chunks::<8>();
@@ -1439,19 +1509,16 @@ fn linear_2x_row_single(row: &[u8], dst_row: &mut [u8], src_w: usize) {
             for (pair, out) in src_windows.zip(dst_slice.iter_mut()) {
                 let v = u64x2(u64::from_le_bytes(pair[0]), u64::from_le_bytes(pair[1]));
                 let (h0, h1) = linear_2x_h4_row(v, wx0, wx1, round);
-                let v0 = u16x8_shr(i16x8_add(i16x8_mul(h0, w192), round), 8);
-                let v1 = u16x8_shr(i16x8_add(i16x8_mul(h1, w192), round), 8);
-                linear_2x_store16(out, u8x16_narrow_i16x8(v0, v1));
+                linear_2x_store16(out, u8x16_narrow_i16x8(h0, h1));
             }
         }
         if interior & 1 != 0 {
             let mut h_bytes = [0u8; 16];
             linear_2x_odd_h_pair(row, src_w, &mut h_bytes);
-            let (h_lo, h_hi) = linear_2x_edge_words(&h_bytes);
-            let h = u64x2(h_lo, h_hi);
+            let (h_lo, _) = linear_2x_edge_words(&h_bytes);
             let at = 8 + 16 * pairs;
             if let Some(slot) = dst_row.get_mut(at..at + 8) {
-                slot.copy_from_slice(&linear_2x_single_u64(h, w192, round).to_le_bytes());
+                slot.copy_from_slice(&h_lo.to_le_bytes());
             }
         }
     }
@@ -1463,8 +1530,8 @@ fn linear_2x_row_single(row: &[u8], dst_row: &mut [u8], src_w: usize) {
             let (interior_chunks, _) = dst_row[8..].as_chunks_mut::<8>();
             for (i, out) in interior_chunks.iter_mut().take(interior).enumerate() {
                 let next = linear_2x_row_texel(row, i + 2);
-                let even = linear_2x_single_pixel(linear_2x_h_pixel(prev, cur, 192));
-                let odd = linear_2x_single_pixel(linear_2x_h_pixel(cur, next, 64));
+                let even = linear_2x_h_pixel(prev, cur, 192);
+                let odd = linear_2x_h_pixel(cur, next, 64);
                 *out = [
                     even[0], even[1], even[2], even[3], odd[0], odd[1], odd[2], odd[3],
                 ];
@@ -1752,71 +1819,74 @@ fn blit_scaled_rgba8_linear(
     dst: &mut [u8],
     src_dims: (u32, u32),
     dst_dims: (u32, u32),
-    src_gl_rect: [i32; 4],
-    dst_gl_rect: [i32; 4],
     region: Rect,
+    mapping: &BlitMapping,
 ) {
     let (src_w, src_h) = (src_dims.0 as i32, src_dims.1 as i32);
     let (dst_w, dst_h) = (dst_dims.0 as i32, dst_dims.1 as i32);
-    let (sx, sy, sw, sh) = (
-        src_gl_rect[0] as f32,
-        src_gl_rect[1] as f32,
-        src_gl_rect[2] as f32,
-        src_gl_rect[3] as f32,
-    );
-    let (dx, dy, dw, dh) = (
-        dst_gl_rect[0] as f32,
-        dst_gl_rect[1] as f32,
-        dst_gl_rect[2] as f32,
-        dst_gl_rect[3] as f32,
-    );
-    let x_taps = blit_linear_x_taps(region.x, region.w, src_w, sx, dx, sw, dw);
+    let x_taps = blit_linear_x_taps(region.x, region.w, mapping);
     let src_stride = src_w as usize * 4;
     let dst_stride = dst_w as usize * 4;
-    let src_w_i = i64::from(src_w);
     let row_bytes = region.w as usize * 4;
     let (tap_pairs, tail_tap) = x_taps.as_chunks::<2>();
     for py in region.y..region.y + region.h {
         let gl_y = dst_h as f32 - py as f32 - 0.5;
-        let cy = src_h as f32 - (sy + ((gl_y - dy) / dh) * sh) - 0.5;
+        let sy = mapping.source_gl_y(gl_y);
+        if !mapping.contains_y(sy) {
+            continue;
+        }
+        let td_y = src_h as f32 - sy;
+        let cy = td_y - 0.5;
         let y0f = cy.floor();
         let fy = (cy - y0f).clamp(0.0, 1.0);
         let wy1 = (fy * 256.0 + 0.5) as u16;
-        let y0 = y0f as i64;
-        let row0 = rgba8_row(src, src_w, src_h, y0, src_stride);
-        let row1 = rgba8_row(src, src_w, src_h, y0.saturating_add(1), src_stride);
+        let raw_y0 = y0f as i64;
+        let y0 = raw_y0.clamp(mapping.row_min as i64, mapping.row_max as i64);
+        let y1 = (raw_y0 + 1).clamp(mapping.row_min as i64, mapping.row_max as i64);
+        let Some(row0) = rgba8_row(src, src_w, src_h, y0, src_stride) else {
+            continue;
+        };
+        let Some(row1) = rgba8_row(src, src_w, src_h, y1, src_stride) else {
+            continue;
+        };
         let dst_start = py as usize * dst_stride + region.x as usize * 4;
         let Some(dst_row) = dst.get_mut(dst_start..dst_start + row_bytes) else {
             continue;
         };
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        let rows = row0.zip(row1);
         let (dst_pairs, tail) = dst_row.as_chunks_mut::<8>();
         for (out, pair) in dst_pairs.iter_mut().zip(tap_pairs.iter()) {
             let [ta, tb] = *pair;
+            if !ta.valid && !tb.valid {
+                continue;
+            }
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            if ta.interior & tb.interior {
-                if let Some((r0, r1)) = rows {
-                    let (off_a, off_b) = (ta.x0 as usize * 4, tb.x0 as usize * 4);
-                    if let (Some(a0), Some(b0), Some(a1), Some(b1)) = (
-                        rgba8_pair_word(r0, off_a),
-                        rgba8_pair_word(r0, off_b),
-                        rgba8_pair_word(r1, off_a),
-                        rgba8_pair_word(r1, off_b),
-                    ) {
-                        let word = blend_pair_rgba8(a0, b0, a1, b1, ta.wx1, tb.wx1, wy1);
-                        *out = word.to_le_bytes();
-                        continue;
-                    }
+            if ta.valid && tb.valid && ta.interior && tb.interior {
+                let (off_a, off_b) = (ta.x0 * 4, tb.x0 * 4);
+                if let (Some(a0), Some(b0), Some(a1), Some(b1)) = (
+                    rgba8_pair_word(row0, off_a),
+                    rgba8_pair_word(row0, off_b),
+                    rgba8_pair_word(row1, off_a),
+                    rgba8_pair_word(row1, off_b),
+                ) {
+                    let word = blend_pair_rgba8(a0, b0, a1, b1, ta.wx1, tb.wx1, wy1);
+                    *out = word.to_le_bytes();
+                    continue;
                 }
             }
-            let pa = blit_linear_pixel(row0, row1, ta, wy1, src_w_i);
-            let pb = blit_linear_pixel(row0, row1, tb, wy1, src_w_i);
-            *out = [pa[0], pa[1], pa[2], pa[3], pb[0], pb[1], pb[2], pb[3]];
+            if ta.valid {
+                let pa = blit_linear_pixel(row0, row1, ta, wy1);
+                out[..4].copy_from_slice(&pa);
+            }
+            if tb.valid {
+                let pb = blit_linear_pixel(row0, row1, tb, wy1);
+                out[4..].copy_from_slice(&pb);
+            }
         }
         let (tail_slots, _) = tail.as_chunks_mut::<4>();
         if let (Some(tap), Some(slot)) = (tail_tap.first(), tail_slots.first_mut()) {
-            *slot = blit_linear_pixel(row0, row1, *tap, wy1, src_w_i);
+            if tap.valid {
+                *slot = blit_linear_pixel(row0, row1, *tap, wy1);
+            }
         }
     }
 }
@@ -1829,67 +1899,53 @@ fn blit_scaled_rgba8_nearest(
     dst: &mut [u8],
     src_dims: (u32, u32),
     dst_dims: (u32, u32),
-    src_gl_rect: [i32; 4],
-    dst_gl_rect: [i32; 4],
     region: Rect,
     lut: Option<&[u8; 256]>,
+    mapping: &BlitMapping,
 ) {
     let (src_w, src_h) = (src_dims.0 as i32, src_dims.1 as i32);
     let (dst_w, dst_h) = (dst_dims.0 as i32, dst_dims.1 as i32);
-    let (sx, sy, sw, sh) = (
-        src_gl_rect[0] as f32,
-        src_gl_rect[1] as f32,
-        src_gl_rect[2] as f32,
-        src_gl_rect[3] as f32,
-    );
-    let (dx, dy, dw, dh) = (
-        dst_gl_rect[0] as f32,
-        dst_gl_rect[1] as f32,
-        dst_gl_rect[2] as f32,
-        dst_gl_rect[3] as f32,
-    );
-    let x_taps = blit_nearest_x_taps(region.x, region.w, src_w, sx, dx, sw, dw);
+    let x_taps = blit_nearest_x_taps(region.x, region.w, mapping);
     let src_stride = src_w as usize * 4;
     let dst_stride = dst_w as usize * 4;
     let row_bytes = region.w as usize * 4;
     let (tap_pairs, tail_tap) = x_taps.as_chunks::<2>();
     for py in region.y..region.y + region.h {
         let gl_y = dst_h as f32 - py as f32 - 0.5;
-        let ty = (src_h as f32 - (sy + ((gl_y - dy) / dh) * sh)).floor() as i64;
-        let row = rgba8_row(src, src_w, src_h, ty, src_stride);
-        let dst_start = py as usize * dst_stride + region.x as usize * 4;
-        let Some(dst_row) = dst.get_mut(dst_start..dst_start + row_bytes) else {
+        let sy = mapping.source_gl_y(gl_y);
+        if !mapping.contains_y(sy) {
+            continue;
+        }
+        let gl_row = sy.floor() as i64;
+        let ty = i64::from(src_h) - 1 - gl_row;
+        let Some(row) = rgba8_row(src, src_w, src_h, ty, src_stride) else {
             continue;
         };
-        let Some(row) = row else {
-            dst_row.fill(0);
+        let dst_start = py as usize * dst_stride + region.x as usize * 4;
+        let Some(dst_row) = dst.get_mut(dst_start..dst_start + row_bytes) else {
             continue;
         };
         let (dst_pairs, tail) = dst_row.as_chunks_mut::<8>();
         for (out, pair) in dst_pairs.iter_mut().zip(tap_pairs.iter()) {
             let [ta, tb] = *pair;
-            let a = if ta.valid {
-                rgba8_pixel_at(row, ta.off)
-            } else {
-                [0; 4]
-            };
-            let b = if tb.valid {
-                rgba8_pixel_at(row, tb.off)
-            } else {
-                [0; 4]
-            };
-            let a = convert_nearest_pixel(a, lut);
-            let b = convert_nearest_pixel(b, lut);
-            *out = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
+            if !ta.valid && !tb.valid {
+                continue;
+            }
+            if ta.valid {
+                let a = convert_nearest_pixel(rgba8_pixel_at(row, ta.off), lut);
+                out[..4].copy_from_slice(&a);
+            }
+            if tb.valid {
+                let b = convert_nearest_pixel(rgba8_pixel_at(row, tb.off), lut);
+                out[4..].copy_from_slice(&b);
+            }
         }
         let (tail_slots, _) = tail.as_chunks_mut::<4>();
         if let (Some(tap), Some(slot)) = (tail_tap.first(), tail_slots.first_mut()) {
-            let px = if tap.valid {
-                rgba8_pixel_at(row, tap.off)
-            } else {
-                [0; 4]
-            };
-            *slot = convert_nearest_pixel(px, lut);
+            if tap.valid {
+                let px = rgba8_pixel_at(row, tap.off);
+                *slot = convert_nearest_pixel(px, lut);
+            }
         }
     }
 }
@@ -1908,11 +1964,13 @@ fn convert_nearest_pixel(px: [u8; 4], lut: Option<&[u8; 256]>) -> [u8; 4] {
     ]
 }
 
-/// One destination column's float bilinear tap, matching `sample_bilinear` exactly.
+/// One destination column's float bilinear tap, clamped to the source window.
 #[derive(Clone, Copy)]
 struct LinearFloatTap {
-    x0: i64,
+    x0: usize,
+    x1: usize,
     fx: f32,
+    valid: bool,
 }
 
 /// Decodes one RGBA8 texel to linear float lanes, honoring sRGB RGB.
@@ -1955,18 +2013,6 @@ fn encode_rgba8_linear(rgba: [f32; 4], srgb: bool) -> [u8; 4] {
     }
 }
 
-/// One decoded linear RGBA texel at (`x`, `y`) for the linear-space sRGB blit.
-#[inline(always)]
-fn sample_rgba8_linear_texel(row: Option<&[u8]>, x: i64, width: i64, srgb: bool) -> [f32; 4] {
-    if x < 0 || x >= width {
-        return [0.0; 4];
-    }
-    let Some(row) = row else {
-        return [0.0; 4];
-    };
-    decode_rgba8_linear(rgba8_pixel_at(row, x as usize * 4), srgb)
-}
-
 /// Bilinear RGBA8 blit with linear-space filtering for sRGB planes.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1975,65 +2021,66 @@ fn blit_scaled_rgba8_linear_srgb(
     dst: &mut [u8],
     src_dims: (u32, u32),
     dst_dims: (u32, u32),
-    src_gl_rect: [i32; 4],
-    dst_gl_rect: [i32; 4],
     region: Rect,
     src_srgb: bool,
     dst_srgb: bool,
+    mapping: &BlitMapping,
 ) {
     let (src_w, src_h) = (src_dims.0 as i32, src_dims.1 as i32);
     let (dst_w, dst_h) = (dst_dims.0 as i32, dst_dims.1 as i32);
-    let (sx, sy, sw, sh) = (
-        src_gl_rect[0] as f32,
-        src_gl_rect[1] as f32,
-        src_gl_rect[2] as f32,
-        src_gl_rect[3] as f32,
-    );
-    let (dx, dy, dw, dh) = (
-        dst_gl_rect[0] as f32,
-        dst_gl_rect[1] as f32,
-        dst_gl_rect[2] as f32,
-        dst_gl_rect[3] as f32,
-    );
+    let (col_min, col_max) = (mapping.col_min, mapping.col_max);
     let x_taps: Vec<LinearFloatTap> = (region.x..region.x + region.w)
         .map(|px| {
             let gl_x = px as f32 + 0.5;
-            let u = (gl_x - dx) / dw;
-            let src_td_x = sx + u * sw;
-            let cx = src_td_x - 0.5;
+            let sx = mapping.source_gl_x(gl_x);
+            let valid = mapping.contains_x(sx);
+            let cx = sx - 0.5;
             let x0f = cx.floor();
+            let fx = (cx - x0f).clamp(0.0, 1.0);
+            let raw_x0 = x0f as i32;
             LinearFloatTap {
-                x0: x0f as i64,
-                fx: cx - x0f,
+                x0: raw_x0.clamp(col_min, col_max) as usize,
+                x1: (raw_x0 + 1).clamp(col_min, col_max) as usize,
+                fx,
+                valid,
             }
         })
         .collect();
     let src_stride = src_w as usize * 4;
     let dst_stride = dst_w as usize * 4;
     let row_bytes = region.w as usize * 4;
-    let src_w_i = i64::from(src_w);
     for py in region.y..region.y + region.h {
         let gl_y = dst_h as f32 - py as f32 - 0.5;
-        let v = (gl_y - dy) / dh;
-        let src_td_y = src_h as f32 - (sy + v * sh);
+        let sy = mapping.source_gl_y(gl_y);
+        if !mapping.contains_y(sy) {
+            continue;
+        }
+        let src_td_y = src_h as f32 - sy;
         let cy = src_td_y - 0.5;
         let y0f = cy.floor();
-        let fy = cy - y0f;
-        let y0 = y0f as i64;
-        let row0 = rgba8_row(src, src_w, src_h, y0, src_stride);
-        let row1 = rgba8_row(src, src_w, src_h, y0.saturating_add(1), src_stride);
+        let fy = (cy - y0f).clamp(0.0, 1.0);
+        let raw_y0 = y0f as i32;
+        let y0 = raw_y0.clamp(mapping.row_min, mapping.row_max) as i64;
+        let y1 = (raw_y0 + 1).clamp(mapping.row_min, mapping.row_max) as i64;
+        let Some(row0) = rgba8_row(src, src_w, src_h, y0, src_stride) else {
+            continue;
+        };
+        let Some(row1) = rgba8_row(src, src_w, src_h, y1, src_stride) else {
+            continue;
+        };
         let dst_start = py as usize * dst_stride + region.x as usize * 4;
         let Some(dst_row) = dst.get_mut(dst_start..dst_start + row_bytes) else {
             continue;
         };
         let (dst_px, _) = dst_row.as_chunks_mut::<4>();
         for (out, tap) in dst_px.iter_mut().zip(x_taps.iter()) {
-            let x0 = tap.x0;
-            let x1 = x0 + 1;
-            let c00 = sample_rgba8_linear_texel(row0, x0, src_w_i, src_srgb);
-            let c10 = sample_rgba8_linear_texel(row0, x1, src_w_i, src_srgb);
-            let c01 = sample_rgba8_linear_texel(row1, x0, src_w_i, src_srgb);
-            let c11 = sample_rgba8_linear_texel(row1, x1, src_w_i, src_srgb);
+            if !tap.valid {
+                continue;
+            }
+            let c00 = decode_rgba8_linear(rgba8_pixel_at(row0, tap.x0 * 4), src_srgb);
+            let c10 = decode_rgba8_linear(rgba8_pixel_at(row0, tap.x1 * 4), src_srgb);
+            let c01 = decode_rgba8_linear(rgba8_pixel_at(row1, tap.x0 * 4), src_srgb);
+            let c11 = decode_rgba8_linear(rgba8_pixel_at(row1, tap.x1 * 4), src_srgb);
             let fx = tap.fx;
             let top = [
                 c00[0] + (c10[0] - c00[0]) * fx,
@@ -2079,120 +2126,34 @@ fn blit_scalar_plane<T: Copy>(
     src_dims: (u32, u32),
     dst: &mut [T],
     dst_dims: (u32, u32),
-    src_gl_rect: [i32; 4],
-    dst_gl_rect: [i32; 4],
+    _src_gl_rect: [i32; 4],
+    _dst_gl_rect: [i32; 4],
     region: Rect,
+    mapping: &BlitMapping,
 ) {
-    let (sw, sh) = (src_gl_rect[2], src_gl_rect[3]);
-    let (dw, dh) = (dst_gl_rect[2], dst_gl_rect[3]);
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src_dims.0 == 0 || src_dims.1 == 0 {
-        return;
-    }
-    let sx = src_gl_rect[0] as f32;
-    let sy = src_gl_rect[1] as f32;
-    let dx = dst_gl_rect[0] as f32;
-    let dy = dst_gl_rect[1] as f32;
-    let (sw_f, sh_f) = (sw as f32, sh as f32);
-    let (dw_f, dh_f) = (dw as f32, dh as f32);
-    let max_x = src_dims.0 as f32 - 1.0;
-    let max_y = src_dims.1 as f32 - 1.0;
     let src_stride = src_dims.0 as usize;
     let dst_stride = dst_dims.0 as usize;
     for py in region.y..region.y + region.h {
         let gl_y = dst_dims.1 as f32 - py as f32 - 0.5;
-        let src_td_y = src_dims.1 as f32 - (sy + (gl_y - dy) / dh_f * sh_f);
-        let fy = src_td_y.floor();
-        if !fy.is_finite() {
+        let sy = mapping.source_gl_y(gl_y);
+        if !mapping.contains_y(sy) {
             continue;
         }
-        let ty = if fy < 0.0 {
-            0.0
-        } else if fy > max_y {
-            max_y
-        } else {
-            fy
-        } as usize;
-        let row_base = ty * src_stride;
         for px in region.x..region.x + region.w {
             let gl_x = px as f32 + 0.5;
-            let src_td_x = sx + (gl_x - dx) / dw_f * sw_f;
-            let fx = src_td_x.floor();
-            if !fx.is_finite() {
+            let sx = mapping.source_gl_x(gl_x);
+            if !mapping.contains_x(sx) {
                 continue;
             }
-            let tx = if fx < 0.0 {
-                0.0
-            } else if fx > max_x {
-                max_x
-            } else {
-                fx
-            } as usize;
+            let (col, row) = mapping.nearest_texel(sx, sy);
             let dst_at = py as usize * dst_stride + px as usize;
-            let (Some(&texel), Some(slot)) = (src.get(row_base + tx), dst.get_mut(dst_at)) else {
+            let (Some(&texel), Some(slot)) = (src.get(row * src_stride + col), dst.get_mut(dst_at))
+            else {
                 continue;
             };
             *slot = texel;
         }
     }
-}
-
-#[inline(always)]
-fn sample_texel(plane: &ColorPlane, width: u32, height: u32, x: i64, y: i64) -> [f32; 4] {
-    if !(0..width as i64).contains(&x) || !(0..height as i64).contains(&y) {
-        return [0.0; 4];
-    }
-    plane.read_rgba(y as usize * width as usize + x as usize)
-}
-
-#[inline(always)]
-pub(super) fn sample_nearest(
-    plane: &ColorPlane,
-    width: u32,
-    height: u32,
-    x: f32,
-    y: f32,
-) -> [f32; 4] {
-    sample_texel(plane, width, height, x.floor() as i64, y.floor() as i64)
-}
-
-#[inline(always)]
-pub(super) fn sample_bilinear(
-    plane: &ColorPlane,
-    width: u32,
-    height: u32,
-    x: f32,
-    y: f32,
-) -> [f32; 4] {
-    let cx = x - 0.5;
-    let cy = y - 0.5;
-    let x0f = cx.floor();
-    let y0f = cy.floor();
-    let fx = cx - x0f;
-    let fy = cy - y0f;
-    let x0 = x0f as i64;
-    let y0 = y0f as i64;
-    let c00 = sample_texel(plane, width, height, x0, y0);
-    let c10 = sample_texel(plane, width, height, x0 + 1, y0);
-    let c01 = sample_texel(plane, width, height, x0, y0 + 1);
-    let c11 = sample_texel(plane, width, height, x0 + 1, y0 + 1);
-    let top = [
-        c00[0] + (c10[0] - c00[0]) * fx,
-        c00[1] + (c10[1] - c00[1]) * fx,
-        c00[2] + (c10[2] - c00[2]) * fx,
-        c00[3] + (c10[3] - c00[3]) * fx,
-    ];
-    let bottom = [
-        c01[0] + (c11[0] - c01[0]) * fx,
-        c01[1] + (c11[1] - c01[1]) * fx,
-        c01[2] + (c11[2] - c01[2]) * fx,
-        c01[3] + (c11[3] - c01[3]) * fx,
-    ];
-    [
-        top[0] + (bottom[0] - top[0]) * fy,
-        top[1] + (bottom[1] - top[1]) * fy,
-        top[2] + (bottom[2] - top[2]) * fy,
-        top[3] + (bottom[3] - top[3]) * fy,
-    ]
 }
 
 #[cfg(test)]
@@ -2262,9 +2223,8 @@ mod tests {
         y: i64,
         srgb: bool,
     ) -> [f32; 4] {
-        if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
-            return [0.0; 4];
-        }
+        let x = x.clamp(0, i64::from(width) - 1);
+        let y = y.clamp(0, i64::from(height) - 1);
         let at = (y as usize * width as usize + x as usize) * 4;
         let Some(px) = src.get(at..at + 4) else {
             return [0.0; 4];
@@ -2347,21 +2307,28 @@ mod tests {
         );
         for py in region.y..region.y + region.h {
             let gl_y = dst_h as f32 - py as f32 - 0.5;
-            let v = (gl_y - dy) / dh;
-            let src_td_y = src_h as f32 - (sy + v * sh);
+            let src_gl_y = sy + ((gl_y - dy) / dh) * sh;
+            if src_gl_y < 0.0 || src_gl_y >= src_h as f32 {
+                continue;
+            }
+            let src_td_y = src_h as f32 - src_gl_y;
             for px in region.x..region.x + region.w {
                 let gl_x = px as f32 + 0.5;
-                let u = (gl_x - dx) / dw;
-                let src_td_x = sx + u * sw;
+                let src_gl_x = sx + ((gl_x - dx) / dw) * sw;
+                if src_gl_x < 0.0 || src_gl_x >= src_w as f32 {
+                    continue;
+                }
+                let src_td_x = src_gl_x;
                 let rgba = if linear {
                     reference_bilinear_rgba8(src, src_w, src_h, src_td_x, src_td_y, src_srgb)
                 } else {
+                    let gl_row = src_gl_y.floor() as i64;
                     reference_texel_rgba8(
                         src,
                         src_w,
                         src_h,
-                        src_td_x.floor() as i64,
-                        src_td_y.floor() as i64,
+                        src_gl_x.floor() as i64,
+                        i64::from(src_h) - 1 - gl_row,
                         src_srgb,
                     )
                 };
@@ -2375,9 +2342,8 @@ mod tests {
     }
 
     fn reference_texel_f32(src: &[f32], width: u32, height: u32, x: i64, y: i64) -> [f32; 4] {
-        if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
-            return [0.0; 4];
-        }
+        let x = x.clamp(0, i64::from(width) - 1);
+        let y = y.clamp(0, i64::from(height) - 1);
         let at = (y as usize * width as usize + x as usize) * 4;
         let Some(px) = src.get(at..at + 4) else {
             return [0.0; 4];
@@ -2452,21 +2418,28 @@ mod tests {
         );
         for py in region.y..region.y + region.h {
             let gl_y = dst_h as f32 - py as f32 - 0.5;
-            let v = (gl_y - dy) / dh;
-            let src_td_y = src_h as f32 - (sy + v * sh);
+            let src_gl_y = sy + ((gl_y - dy) / dh) * sh;
+            if src_gl_y < 0.0 || src_gl_y >= src_h as f32 {
+                continue;
+            }
+            let src_td_y = src_h as f32 - src_gl_y;
             for px in region.x..region.x + region.w {
                 let gl_x = px as f32 + 0.5;
-                let u = (gl_x - dx) / dw;
-                let src_td_x = sx + u * sw;
+                let src_gl_x = sx + ((gl_x - dx) / dw) * sw;
+                if src_gl_x < 0.0 || src_gl_x >= src_w as f32 {
+                    continue;
+                }
+                let src_td_x = src_gl_x;
                 let rgba = if linear {
                     reference_bilinear_f32(src, src_w, src_h, src_td_x, src_td_y)
                 } else {
+                    let gl_row = src_gl_y.floor() as i64;
                     reference_texel_f32(
                         src,
                         src_w,
                         src_h,
-                        src_td_x.floor() as i64,
-                        src_td_y.floor() as i64,
+                        src_gl_x.floor() as i64,
+                        i64::from(src_h) - 1 - gl_row,
                     )
                 };
                 let idx = (py as usize * dst_w as usize + px as usize) * 4;

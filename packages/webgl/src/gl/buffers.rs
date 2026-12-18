@@ -734,6 +734,20 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
+        if kind == AttribPointer::Integer
+            && !matches!(
+                ty,
+                constants::BYTE
+                    | constants::UNSIGNED_BYTE
+                    | constants::SHORT
+                    | constants::UNSIGNED_SHORT
+                    | constants::INT
+                    | constants::UNSIGNED_INT
+            )
+        {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
         let Some(component_size) = type_size(ty) else {
             self.set_error(constants::INVALID_ENUM);
             return;
@@ -762,6 +776,12 @@ impl GlContext {
         }
         if self.bound_array_buffer == 0 && offset != 0 {
             self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        // An offset past the context budget can never address a live buffer; catching it also
+        // rejects a negative JS offset that wrapped into a positive u32 before reaching here.
+        if offset > self.max_memory_bytes {
+            self.set_error(constants::INVALID_VALUE);
             return;
         }
         // WebGL spec §6.14: offset and stride must be multiples of the component size.

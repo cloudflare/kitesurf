@@ -3,7 +3,6 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
-use super::blit::{sample_bilinear, sample_nearest};
 use super::clear::{fill_plane_f32, fill_rgba8_pattern, fill_rgba8_rect, PATTERN_COPY_MIN_BYTES};
 use super::plane::to_u8;
 use super::readback::{
@@ -72,7 +71,7 @@ fn fill(plane: &mut ColorPlane, colors: &[[f32; 4]]) {
     }
 }
 
-/// Test-only copy of the per-pixel blit loop the 1:1 row copy replaces.
+/// Reference implementation of the clipped, clamped blit sampling contract.
 fn blit_reference(
     dst: &mut RenderTarget,
     src: &RenderTarget,
@@ -86,7 +85,23 @@ fn blit_reference(
     if region.is_empty() {
         return;
     }
-    let src_plane = src.colors[0].as_ref().unwrap();
+    let sx_i = i64::from(src_gl_rect[0]);
+    let sy_i = i64::from(src_gl_rect[1]);
+    let sw_i = i64::from(src_gl_rect[2]);
+    let sh_i = i64::from(src_gl_rect[3]);
+    let (nx0, nx1) = (sx_i.min(sx_i + sw_i), sx_i.max(sx_i + sw_i));
+    let (ny0, ny1) = (sy_i.min(sy_i + sh_i), sy_i.max(sy_i + sh_i));
+    let clip_x0 = nx0.max(0);
+    let clip_x1 = nx1.min(i64::from(src.width));
+    let clip_y0 = ny0.max(0);
+    let clip_y1 = ny1.min(i64::from(src.height));
+    if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
+        return;
+    }
+    let col_min = clip_x0;
+    let col_max = clip_x1 - 1;
+    let row_min = i64::from(src.height) - clip_y1;
+    let row_max = i64::from(src.height) - clip_y0 - 1;
     let (sx, sy, sw, sh) = (
         src_gl_rect[0] as f32,
         src_gl_rect[1] as f32,
@@ -100,19 +115,64 @@ fn blit_reference(
         dst_gl_rect[3] as f32,
     );
     let (dst_width, dst_height) = (dst.width, dst.height);
+    let src_width = src.width;
+    let src_height = src.height;
+    let src_plane = src.colors[0].as_ref().unwrap();
     let dst_plane = dst.colors[0].as_mut().unwrap();
     for py in region.y..region.y + region.h {
         let gl_y = dst_height as f32 - py as f32 - 0.5;
-        let v = (gl_y - dy) / dh;
-        let src_td_y = src.height as f32 - (sy + v * sh);
+        let src_gl_y = sy + ((gl_y - dy) / dh) * sh;
+        if src_gl_y < clip_y0 as f32 || src_gl_y >= clip_y1 as f32 {
+            continue;
+        }
+        let td_y = src_height as f32 - src_gl_y;
+        let cy = td_y - 0.5;
+        let y0f = cy.floor();
+        let fy = cy - y0f;
+        let y0 = (y0f as i64).clamp(row_min, row_max);
+        let y1 = (y0f as i64 + 1).clamp(row_min, row_max);
         for px in region.x..region.x + region.w {
             let gl_x = px as f32 + 0.5;
-            let u = (gl_x - dx) / dw;
-            let src_td_x = sx + u * sw;
+            let src_gl_x = sx + ((gl_x - dx) / dw) * sw;
+            if src_gl_x < clip_x0 as f32 || src_gl_x >= clip_x1 as f32 {
+                continue;
+            }
             let rgba = if linear {
-                sample_bilinear(src_plane, src.width, src.height, src_td_x, src_td_y)
+                let cx = src_gl_x - 0.5;
+                let x0f = cx.floor();
+                let fx = cx - x0f;
+                let x0 = (x0f as i64).clamp(col_min, col_max);
+                let x1 = (x0f as i64 + 1).clamp(col_min, col_max);
+                let sample = |x: i64, y: i64| -> [f32; 4] {
+                    src_plane.read_rgba(y as usize * src_width as usize + x as usize)
+                };
+                let c00 = sample(x0, y0);
+                let c10 = sample(x1, y0);
+                let c01 = sample(x0, y1);
+                let c11 = sample(x1, y1);
+                let top = [
+                    c00[0] + (c10[0] - c00[0]) * fx,
+                    c00[1] + (c10[1] - c00[1]) * fx,
+                    c00[2] + (c10[2] - c00[2]) * fx,
+                    c00[3] + (c10[3] - c00[3]) * fx,
+                ];
+                let bottom = [
+                    c01[0] + (c11[0] - c01[0]) * fx,
+                    c01[1] + (c11[1] - c01[1]) * fx,
+                    c01[2] + (c11[2] - c01[2]) * fx,
+                    c01[3] + (c11[3] - c01[3]) * fx,
+                ];
+                [
+                    top[0] + (bottom[0] - top[0]) * fy,
+                    top[1] + (bottom[1] - top[1]) * fy,
+                    top[2] + (bottom[2] - top[2]) * fy,
+                    top[3] + (bottom[3] - top[3]) * fy,
+                ]
             } else {
-                sample_nearest(src_plane, src.width, src.height, src_td_x, src_td_y)
+                let col = src_gl_x.floor() as i64;
+                let gl_row = src_gl_y.floor() as i64;
+                let row = i64::from(src_height) - 1 - gl_row;
+                src_plane.read_rgba(row as usize * src_width as usize + col as usize)
             };
             dst_plane.write_rgba(
                 py as usize * dst_width as usize + px as usize,

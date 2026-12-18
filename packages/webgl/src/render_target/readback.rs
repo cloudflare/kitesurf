@@ -18,6 +18,7 @@ pub const INVALID_OPERATION: u32 = 0x0502;
 pub const OUT_OF_MEMORY: u32 = 0x0505;
 
 /// Client pixel formats `read_pixels_typed` accepts.
+pub(super) const GL_ALPHA: u32 = 0x1906;
 pub(super) const GL_RED: u32 = 0x1903;
 pub(super) const GL_RG: u32 = 0x8227;
 pub(super) const GL_RGB: u32 = 0x1907;
@@ -34,6 +35,7 @@ pub(super) const GL_HALF_FLOAT: u32 = 0x140B;
 pub(super) const GL_HALF_FLOAT_OES: u32 = 0x8D61;
 pub(super) const GL_UNSIGNED_INT: u32 = 0x1405;
 pub(super) const GL_INT: u32 = 0x1404;
+pub(super) const GL_UNSIGNED_INT_2_10_10_10_REV: u32 = 0x8368;
 
 /// Rounds `value` up to the next multiple of `alignment` (at least 1).
 fn align_up(value: usize, alignment: usize) -> usize {
@@ -250,7 +252,7 @@ impl RenderTarget {
         if w == 0 || h == 0 {
             return Ok(Vec::new());
         }
-        let pixel_bytes = channels * kind.component_bytes();
+        let pixel_bytes = kind.pixel_bytes(channels);
         let budget = max_bytes as u64;
         // The texel count is checked on its own: a tiny PACK_ROW_LENGTH would otherwise make
         // the packed size look affordable while the loop still walks `w * h` texels.
@@ -265,6 +267,9 @@ impl RenderTarget {
         } else {
             w
         });
+        if u64::from(pack_skip_pixels) + u64::from(w) > row_texels {
+            return Err(INVALID_VALUE);
+        }
         let row_bytes = row_texels * pixel_bytes as u64;
         let stride = align_up_u64(row_bytes, align);
         let rows = u64::from(pack_skip_rows) + u64::from(h);
@@ -357,6 +362,7 @@ impl RenderTarget {
 /// Channel count and integer class of a `glReadPixels` format enum.
 fn read_format(format: u32) -> Option<(usize, bool)> {
     Some(match format {
+        GL_ALPHA => (1, false),
         GL_RED => (1, false),
         GL_RG => (2, false),
         GL_RGB => (3, false),
@@ -377,6 +383,7 @@ enum ReadKind {
     HalfFloat,
     Uint,
     Int,
+    Packed2_10_10_10Rev,
 }
 
 impl ReadKind {
@@ -387,6 +394,7 @@ impl ReadKind {
             GL_HALF_FLOAT | GL_HALF_FLOAT_OES => Self::HalfFloat,
             GL_UNSIGNED_INT => Self::Uint,
             GL_INT => Self::Int,
+            GL_UNSIGNED_INT_2_10_10_10_REV => Self::Packed2_10_10_10Rev,
             _ => return None,
         })
     }
@@ -395,7 +403,14 @@ impl ReadKind {
         match self {
             Self::UnitByte => 1,
             Self::HalfFloat => 2,
-            Self::Float | Self::Uint | Self::Int => 4,
+            Self::Float | Self::Uint | Self::Int | Self::Packed2_10_10_10Rev => 4,
+        }
+    }
+
+    fn pixel_bytes(self, channels: usize) -> usize {
+        match self {
+            Self::Packed2_10_10_10Rev => 4,
+            _ => channels * self.component_bytes(),
         }
     }
 
@@ -541,6 +556,19 @@ fn write_texel(
     channels: usize,
     slot: &mut [u8],
 ) {
+    if kind == ReadKind::Packed2_10_10_10Rev {
+        let rgba = plane.read_rgba(idx);
+        let r = (rgba[0].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
+        let g = (rgba[1].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
+        let b = (rgba[2].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
+        let a = (rgba[3].clamp(0.0, 1.0) * 3.0 + 0.5) as u32;
+        let word = r.min(1023) | (g.min(1023) << 10) | (b.min(1023) << 20) | (a.min(3) << 30);
+        let bytes = word.to_le_bytes();
+        if let Some(dst) = slot.get_mut(..4) {
+            dst.copy_from_slice(&bytes);
+        }
+        return;
+    }
     let comp = kind.component_bytes();
     // GLES 3.0 §4.3.2: an sRGB plane returns its stored bytes for integer and
     // normalized-fixed destinations, and only decodes to linear for float reads.
@@ -598,6 +626,7 @@ fn encode_component(kind: ReadKind, value: f32, stored: Option<u8>, float_plane:
             let int = stored.map_or_else(|| stored_int(value, float_plane), i64::from);
             (int.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_le_bytes()
         }
+        ReadKind::Packed2_10_10_10Rev => [0, 0, 0, 0],
     }
 }
 

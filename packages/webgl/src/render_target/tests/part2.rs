@@ -839,7 +839,7 @@ fn blit_depth_scales_nearest_neighbour() {
     let src = seeded_depth(4, 4);
     let mut dst = sentinel_depth(2, 2);
     dst.blit_depth_from(&src, [0, 0, 4, 4], [0, 0, 2, 2], None);
-    assert_eq!(dst.depth.as_ref().unwrap(), &[5.0, 7.0, 13.0, 15.0]);
+    assert_eq!(dst.depth.as_ref().unwrap(), &[1.0, 3.0, 9.0, 11.0]);
     // A depthless target is left alone rather than trapping.
     let mut plain = RenderTarget::new(2, 2, false, false).expect("target");
     plain.blit_depth_from(&src, [0, 0, 4, 4], [0, 0, 2, 2], None);
@@ -873,14 +873,15 @@ fn blit_depth_clamps_oob_rects_and_scissor() {
         [99.0, 99.0, 12.0, 13.0]
     );
 
-    // A source rect past the plane clamps to its edge texels instead of reading OOB.
+    // Source pixels outside the read buffer leave destination pixels untouched.
     let mut clamped = sentinel_depth(4, 4);
     clamped.blit_depth_from(&src, [0, 0, 8, 8], [0, 0, 4, 4], None);
     let depth = clamped.depth.as_ref().unwrap();
     assert_eq!(
-        [depth[0], depth[3], depth[12], depth[15]],
-        [1.0, 3.0, 13.0, 15.0]
+        &depth[8..16],
+        &[1.0, 3.0, 99.0, 99.0, 9.0, 11.0, 99.0, 99.0]
     );
+    assert!(depth[0..8].iter().all(|&d| d == 99.0));
 
     // A GL scissor keeps the top-down rows 2..4 and columns 0..2 only.
     let mut scissored = sentinel_depth(4, 4);

@@ -2186,22 +2186,24 @@ fn rejects_invalid_depth_viewport_and_blend_factors() {
     ctx.viewport(0, 0, 1, 1);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 
+    ctx.blend_func(constants::ONE, 0x9999);
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
     ctx.blend_func(constants::ONE, constants::SRC_ALPHA_SATURATE);
-    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
     ctx.blend_func_separate(
         constants::ONE,
         constants::SRC_ALPHA_SATURATE,
         constants::ONE,
         constants::ZERO,
     );
-    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
     ctx.blend_func_separate(
         constants::ONE,
         constants::ZERO,
         constants::ONE,
         constants::SRC_ALPHA_SATURATE,
     );
-    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
     // `SRC_ALPHA_SATURATE` stays a valid source factor.
     ctx.blend_func(constants::SRC_ALPHA_SATURATE, constants::ZERO);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
@@ -2964,7 +2966,7 @@ fn advertised_limits_are_pow2_and_report_alignments() {
     );
     assert_eq!(
         ctx.get_parameter(constants::MAX_CUBE_MAP_TEXTURE_SIZE),
-        ParameterValue::Int(512)
+        ParameterValue::Int(2048)
     );
     assert_eq!(
         ctx.get_parameter(constants::MAX_VIEWPORT_DIMS),
