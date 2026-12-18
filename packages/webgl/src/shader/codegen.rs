@@ -2169,7 +2169,7 @@ impl Builder {
         };
         let (cols, rows) = (cols as usize, rows as usize);
         let lanes: Vec<u16> = (0..cols * rows)
-            .map(|i| m.lane((i % rows) * cols + i / rows))
+            .map(|i| m.lane((i % cols) * rows + i / cols))
             .collect();
         Ok(Val::owned(
             Ty::mat(rows as u8, cols as u8),
