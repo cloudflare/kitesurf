@@ -41,6 +41,9 @@ const MAX_DECODE_DIM: u32 = 8192;
 /// Decoded pixel cap before RGBA expansion: 4096² px = 64 MiB RGBA.
 const MAX_DECODE_PIXELS: u64 = 4096 * 4096;
 
+/// Display boxes smaller than this are CSS preview thumbnails, not framebuffer targets.
+const MIN_DISPLAY_CLAMP_DIM: u32 = 256;
+
 /// One software WebGL context per `<canvas>` node, released with the canvas.
 #[derive(Default)]
 pub(crate) struct WebGlRegistry {
@@ -251,6 +254,13 @@ fn display_box(handle: &DomHandle, internal_id: NodeId) -> Option<(u32, u32)> {
     let width = (size.width * scale).round() as u32;
     let height = (size.height * scale).round() as u32;
     (width > 0 && height > 0).then_some((width, height))
+}
+
+/// Drops display boxes too small to cap the drawing buffer without crushing a thumbnail.
+fn clampable_display_box(box_size: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    box_size.filter(|&(width, height)| {
+        width >= MIN_DISPLAY_CLAMP_DIM && height >= MIN_DISPLAY_CLAMP_DIM
+    })
 }
 
 /// Resizing wipes the drawing buffer, so never clamp a preserved buffer that holds a frame.
@@ -794,9 +804,10 @@ impl DomHandle {
         preserve: bool,
     ) -> bool {
         // A canvas created after layout already knows its box, so frame 1 renders capped.
-        let box_size = self
-            .resolve_node_id(node_id)
-            .and_then(|internal_id| display_box(self, internal_id));
+        let box_size = clampable_display_box(
+            self.resolve_node_id(node_id)
+                .and_then(|internal_id| display_box(self, internal_id)),
+        );
         let Ok(mut registry) = self.webgl.try_borrow_mut() else {
             return false;
         };
@@ -885,7 +896,7 @@ impl DomHandle {
         let Some(internal_id) = self.resolve_node_id(node_id) else {
             return -1;
         };
-        let box_size = display_box(self, internal_id);
+        let box_size = clampable_display_box(display_box(self, internal_id));
         let mut registry = match self.webgl.try_borrow_mut() {
             Ok(registry) => registry,
             Err(_) => return -2,
@@ -2144,8 +2155,9 @@ fn to_js<T: serde::Serialize>(value: &T) -> JsValue {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_transient, decoded_image, parse_html_dim_attr, rasterize_svg_image,
-        rgba_slices_equal, unpremultiply_rgba8_in_place,
+        clampable_display_box, decode_transient, decoded_image, parse_html_dim_attr,
+        rasterize_svg_image, rgba_slices_equal, unpremultiply_rgba8_in_place,
+        MIN_DISPLAY_CLAMP_DIM,
     };
     use crate::DomHandle;
 
@@ -2187,6 +2199,18 @@ mod tests {
             }
         }
         pixels
+    }
+
+    #[test]
+    fn display_clamp_skips_thumbnail_boxes() {
+        // A 500x500 canvas with a 16x16 CSS box keeps its 500x500 backing store.
+        assert_eq!(clampable_display_box(Some((16, 16))), None);
+        let large = Some((800, 600));
+        assert_eq!(clampable_display_box(large), large);
+        let edge = Some((MIN_DISPLAY_CLAMP_DIM, MIN_DISPLAY_CLAMP_DIM));
+        assert_eq!(clampable_display_box(edge), edge);
+        let narrow = Some((800, MIN_DISPLAY_CLAMP_DIM - 1));
+        assert_eq!(clampable_display_box(narrow), None);
     }
 
     #[test]

@@ -48,13 +48,37 @@ fn decode_image_bytes_inner(bytes: &[u8]) -> Option<Vec<u8>> {
     limits.max_image_height = Some(height);
     limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
     reader.limits(limits);
-    let decoded = reader.decode().ok()?;
-    if decoded.width() != width || decoded.height() != height {
+    use image::ImageDecoder as _;
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut decoded = image::DynamicImage::from_decoder(decoder).ok()?;
+    decoded.apply_orientation(orientation);
+    let rgba = decoded.into_rgba8();
+    let (out_w, out_h) = (rgba.width(), rgba.height());
+    let swapped = matches!(
+        orientation,
+        image::metadata::Orientation::Rotate90
+            | image::metadata::Orientation::Rotate270
+            | image::metadata::Orientation::Rotate90FlipH
+            | image::metadata::Orientation::Rotate270FlipH
+    );
+    let expected = if swapped {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    if (out_w, out_h) != expected
+        || out_w > MAX_DECODE_DIM
+        || out_h > MAX_DECODE_DIM
+        || u64::from(out_w) * u64::from(out_h) > MAX_DECODE_PIXELS
+    {
         return None;
     }
-    let mut raw = decoded.into_rgba8().into_raw();
-    raw.extend_from_slice(&width.to_le_bytes());
-    raw.extend_from_slice(&height.to_le_bytes());
+    let mut raw = rgba.into_raw();
+    raw.extend_from_slice(&out_w.to_le_bytes());
+    raw.extend_from_slice(&out_h.to_le_bytes());
     Some(raw)
 }
 
@@ -396,5 +420,76 @@ impl DomHandle {
             )
         }))
         .unwrap_or_else(|_| "{\"width\":0}".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_image_bytes_inner;
+
+    fn jpeg_with_exif_orientation(width: u16, height: u16, rgba: &[u8], tag: u8) -> Vec<u8> {
+        let mut jpeg = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 100);
+        encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
+        encoder
+            .encode(rgba, width, height, jpeg_encoder::ColorType::Rgba)
+            .expect("jpeg encode");
+        let mut exif = Vec::new();
+        exif.extend_from_slice(b"Exif\0\0");
+        exif.extend_from_slice(b"MM\0*");
+        exif.extend_from_slice(&8u32.to_be_bytes());
+        exif.extend_from_slice(&1u16.to_be_bytes());
+        exif.extend_from_slice(&0x0112u16.to_be_bytes());
+        exif.extend_from_slice(&3u16.to_be_bytes());
+        exif.extend_from_slice(&1u32.to_be_bytes());
+        exif.extend_from_slice(&[0, tag, 0, 0]);
+        exif.extend_from_slice(&0u32.to_be_bytes());
+        let mut out = Vec::with_capacity(jpeg.len() + exif.len() + 4);
+        out.extend_from_slice(&jpeg[..2]);
+        out.extend_from_slice(&[0xff, 0xe1]);
+        out.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&exif);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    fn red_blue_split_pixels(width: u32, height: u32) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..height {
+            for x in 0..width {
+                if x < width / 2 {
+                    pixels.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    pixels.extend_from_slice(&[0, 0, 255, 255]);
+                }
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn decode_image_bytes_applies_exif_orientation() {
+        let pixels = red_blue_split_pixels(16, 8);
+        let oriented = jpeg_with_exif_orientation(16, 8, &pixels, 6);
+        let raw = decode_image_bytes_inner(&oriented).expect("oriented decode");
+        assert_eq!(raw.len(), 8 * 16 * 4 + 8);
+        let trailer = &raw[raw.len() - 8..];
+        assert_eq!(&trailer[..4], &8u32.to_le_bytes());
+        assert_eq!(&trailer[4..], &16u32.to_le_bytes());
+        assert!(
+            raw[0] > 180 && raw[2] < 80,
+            "top-left should be red: {raw:?}"
+        );
+        let bottom = 8 * 8 * 4;
+        assert!(
+            raw[bottom + 2] > 180 && raw[bottom] < 80,
+            "bottom-left should be blue: {raw:?}"
+        );
+
+        let plain = jpeg_with_exif_orientation(16, 8, &pixels, 1);
+        let raw = decode_image_bytes_inner(&plain).expect("plain decode");
+        let trailer = &raw[raw.len() - 8..];
+        assert_eq!(&trailer[..4], &16u32.to_le_bytes());
+        assert_eq!(&trailer[4..], &8u32.to_le_bytes());
     }
 }

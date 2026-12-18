@@ -12,8 +12,9 @@ const C2 = WEBGL2_CONSTANTS;
 // OES_texture_half_float's type enum, absent from the core constant tables.
 const HALF_FLOAT_OES = 0x8d61;
 
-const UNSIGNED_BYTE_VIEWS: readonly string[] = ["Uint8Array"];
-const UNSIGNED_BYTE_WEBGL2_VIEWS: readonly string[] = ["Uint8Array", "Uint8ClampedArray"];
+// Khronos CTS accepts Uint8ClampedArray for UNSIGNED_BYTE in both WebGL 1 and WebGL 2.
+const UNSIGNED_BYTE_VIEWS: readonly string[] = ["Uint8Array", "Uint8ClampedArray"];
+const UNSIGNED_BYTE_WEBGL2_VIEWS: readonly string[] = UNSIGNED_BYTE_VIEWS;
 const HALF_FLOAT_VIEWS: readonly string[] = ["Uint16Array", "Float16Array"];
 
 // Accepted view names per GL type; FLOAT_32_UNSIGNED_INT_24_8_REV admits no view.

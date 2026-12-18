@@ -48,6 +48,7 @@ const matchingCases: readonly ViewCase[] = [
 const mismatchCases: readonly ViewCase[] = [
   { name: "UNSIGNED_BYTE/Int8Array", glType: C1.UNSIGNED_BYTE, view: new Int8Array(4) },
   { name: "UNSIGNED_BYTE/Uint16Array", glType: C1.UNSIGNED_BYTE, view: new Uint16Array(4) },
+  { name: "UNSIGNED_BYTE/Float32Array", glType: C1.UNSIGNED_BYTE, view: new Float32Array(4) },
   { name: "BYTE/Uint8Array", glType: C1.BYTE, view: new Uint8Array(4) },
   { name: "BYTE/Int16Array", glType: C1.BYTE, view: new Int16Array(4) },
   { name: "UNSIGNED_SHORT/Uint8Array", glType: C1.UNSIGNED_SHORT, view: new Uint8Array(4) },
@@ -160,11 +161,21 @@ describe("viewMatchesGlType", () => {
     });
   }
 
-  it("accepts Uint8ClampedArray for UNSIGNED_BYTE only in WebGL 2", () => {
+  it("accepts Uint8ClampedArray for UNSIGNED_BYTE in WebGL 1 and WebGL 2", () => {
     const view = new Uint8ClampedArray(4);
     expect(viewMatchesGlType(view, C1.UNSIGNED_BYTE, true)).toBe(true);
-    expect(viewMatchesGlType(view, C1.UNSIGNED_BYTE, false)).toBe(false);
+    expect(viewMatchesGlType(view, C1.UNSIGNED_BYTE, false)).toBe(true);
     expect(viewMatchesGlType(view, C1.BYTE, true)).toBe(false);
+    expect(viewMatchesGlType(view, C1.BYTE, false)).toBe(false);
+    for (const rejected of [
+      new Float32Array(4),
+      new Int8Array(4),
+      new Uint16Array(4),
+      new DataView(new ArrayBuffer(16)),
+    ]) {
+      expect(viewMatchesGlType(rejected, C1.UNSIGNED_BYTE, false)).toBe(false);
+      expect(viewMatchesGlType(rejected, C1.UNSIGNED_BYTE, true)).toBe(false);
+    }
   });
 
   it("accepts Float16Array for HALF_FLOAT and HALF_FLOAT_OES when available", () => {
