@@ -71,7 +71,7 @@ const MIN_CLIP_W: f32 = 1e-6;
 /// f32 rounding in `lerp_vertex` cannot push a clipped vertex back behind it.
 const EYE_CLIP_W: f32 = 2e-6;
 /// Largest `gl_PointSize` the aliased point size range advertises, in pixels.
-const MAX_POINT_SIZE: f32 = 64.0;
+const MAX_POINT_SIZE: f32 = 1024.0;
 /// Widest supported line, matching the nine-entry dedupe window in `segment`.
 const MAX_LINE_WIDTH_PX: i32 = 9;
 /// Per-draw cap on shaded point quads and line fragments: 4M quads is 16M pixels,

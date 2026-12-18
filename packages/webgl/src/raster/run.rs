@@ -4,6 +4,115 @@
 
 use super::*;
 
+/// True when a fast-op tag encodes a comparison, selection, mask, or control-flow step whose
+/// result can change abruptly across a 2x2 quad, so quad-centre sampling could move a branch
+/// boundary relative to the per-pixel path.
+fn fast_op_breaks_vrs(tag: u8) -> bool {
+    use crate::shader::vm::fast_op::Tag;
+    matches!(
+        tag,
+        Tag::Lt
+            | Tag::Le
+            | Tag::Gt
+            | Tag::Ge
+            | Tag::Eq
+            | Tag::Ne
+            | Tag::Step
+            | Tag::And
+            | Tag::Or
+            | Tag::Not
+            | Tag::Select
+            | Tag::VecSelect
+            | Tag::MaskedMov
+            | Tag::MaskedAdd
+            | Tag::MaskedSub
+            | Tag::MaskedMul
+            | Tag::MaskedMulAdd
+            | Tag::MaskedClearIf
+            | Tag::Jump
+            | Tag::LoopPush
+            | Tag::LoopLt
+            | Tag::LoopLtAnd
+            | Tag::LoopEnd
+            | Tag::MaskPush
+            | Tag::IfCmp
+            | Tag::MaskElse
+            | Tag::MaskPop
+            | Tag::ExitIf
+            | Tag::ExitIfCmp
+            | Tag::EndIfExit
+            | Tag::Discard
+            | Tag::IfCmpMov
+            | Tag::MaskElseAdd
+            | Tag::EndIfExitMul
+            | Tag::GtGt
+            | Tag::OrMaskedClearIf
+            | Tag::MaskPopMaskedAdd
+            | Tag::MaskPopIfCmp
+            | Tag::MaskPopMaskedAddLoopEnd
+            | Tag::MaskElseAddPop
+            | Tag::MaskedMov2
+            | Tag::MaskPushMov
+            | Tag::MaskPushMov2
+            | Tag::DivLt
+            | Tag::MulMulAddExitVecBin2
+            | Tag::MaskedAddMaskPopMaskedAddLoopEnd
+            | Tag::SubMulMaskedAddChain
+            | Tag::Floor
+            | Tag::Fract
+            | Tag::Smoothstep
+            | Tag::MulFract
+    )
+}
+
+/// True when the fragment program has no comparison, selection, mask, or control-flow step
+/// that a 2x2 quad-centre sample could shift differently from per-pixel shading.
+fn fragment_vrs_eligible(program: &crate::shader::CompiledProgram) -> bool {
+    let fs = &program.fs;
+    if let Some(ops) = fs.fast_ops.as_deref() {
+        return !ops.iter().any(|op| fast_op_breaks_vrs(op.tag()));
+    }
+    !fs.ops.iter().any(|op| {
+        matches!(
+            op,
+            crate::shader::ir::Op::Lt { .. }
+                | crate::shader::ir::Op::Le { .. }
+                | crate::shader::ir::Op::Gt { .. }
+                | crate::shader::ir::Op::Ge { .. }
+                | crate::shader::ir::Op::Eq { .. }
+                | crate::shader::ir::Op::Ne { .. }
+                | crate::shader::ir::Op::Step { .. }
+                | crate::shader::ir::Op::Smoothstep { .. }
+                | crate::shader::ir::Op::And { .. }
+                | crate::shader::ir::Op::Or { .. }
+                | crate::shader::ir::Op::Not { .. }
+                | crate::shader::ir::Op::Select { .. }
+                | crate::shader::ir::Op::VecSelect { .. }
+                | crate::shader::ir::Op::MaskedMov { .. }
+                | crate::shader::ir::Op::MaskedClearIf { .. }
+                | crate::shader::ir::Op::MaskedAdd { .. }
+                | crate::shader::ir::Op::MaskedSub { .. }
+                | crate::shader::ir::Op::MaskedMul { .. }
+                | crate::shader::ir::Op::MaskedMulAdd { .. }
+                | crate::shader::ir::Op::Jump { .. }
+                | crate::shader::ir::Op::LoopPush { .. }
+                | crate::shader::ir::Op::LoopLt { .. }
+                | crate::shader::ir::Op::LoopLtAnd { .. }
+                | crate::shader::ir::Op::LoopEnd { .. }
+                | crate::shader::ir::Op::MaskPush { .. }
+                | crate::shader::ir::Op::IfCmp { .. }
+                | crate::shader::ir::Op::MaskElse { .. }
+                | crate::shader::ir::Op::MaskPop
+                | crate::shader::ir::Op::ExitIf { .. }
+                | crate::shader::ir::Op::ExitIfCmp { .. }
+                | crate::shader::ir::Op::EndIfExit { .. }
+                | crate::shader::ir::Op::Discard
+                | crate::shader::ir::Op::Floor { .. }
+                | crate::shader::ir::Op::Fract { .. }
+        )
+    })
+}
+
 /// Draw-invariant tile-path flags, evaluated once per draw by `Raster::run` so the
 /// per-tile dispatch never re-reads the draw state or recomputes them for every tile.
 #[derive(Clone, Copy)]
@@ -351,6 +460,7 @@ impl<'a> Raster<'a> {
             && ctx.builtin_mask & FRAG_COORD_MASK == 0
             && !ctx.program.fs.uses_explicit_derivatives()
             && !ctx.samplers.has_vrs_incompatible_sampler()
+            && fragment_vrs_eligible(ctx.program)
             && ((cache.is_some()
                 && !ctx.uses_discard
                 && !ctx.frag_depth

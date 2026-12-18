@@ -243,8 +243,8 @@ void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }
     assert_eq!(pixel(&t, 6, 6), [0, 0, 0, 0]);
 }
 
-/// `gl_PointSize` clamps to the advertised aliased range `[1, 64]`, so a huge size
-/// cannot index past the viewport and a zero size still covers one pixel.
+/// `gl_PointSize` clamps to the advertised aliased range `[1, 1024]`, so a huge size
+/// cannot exceed the reported maximum and a zero size still covers one pixel.
 #[test]
 pub(super) fn point_size_clamps_to_the_aliased_range() {
     let prog = red();
@@ -257,19 +257,27 @@ pub(super) fn point_size_clamps_to_the_aliased_range() {
         p
     };
 
-    // A huge size clamps to 64 px: a 64x64 box centered at (64, 64), not the target.
+    // A huge size clamps to 1024 px, which covers this whole 128x128 target.
     let mut t = target(128, 128);
     draw(PrimitiveMode::Points, &[point(1e6)], &prog, &st, &mut t);
-    assert_eq!(pixel(&t, 64, 64), drawn);
-    assert_eq!(pixel(&t, 32, 32), drawn);
-    assert_eq!(pixel(&t, 95, 95), drawn);
-    assert_eq!(
-        pixel(&t, 31, 31),
-        clear,
-        "clamped point escaped its 64 px box"
-    );
-    assert_eq!(pixel(&t, 96, 96), clear);
-    assert_eq!(pixel(&t, 0, 0), clear);
+    for y in [0usize, 64, 127] {
+        for x in [0usize, 64, 127] {
+            assert_eq!(pixel(&t, x, y), drawn, "clamped point at ({x}, {y})");
+        }
+    }
+
+    // Negative control: sizes above the old 64 px cap keep their exact box (14..114).
+    let mut t = target(128, 128);
+    draw(PrimitiveMode::Points, &[point(100.0)], &prog, &st, &mut t);
+    for y in [14usize, 64, 113] {
+        for x in [14usize, 64, 113] {
+            assert_eq!(pixel(&t, x, y), drawn, "100px point at ({x}, {y})");
+        }
+    }
+    assert_eq!(pixel(&t, 13, 64), clear);
+    assert_eq!(pixel(&t, 114, 64), clear);
+    assert_eq!(pixel(&t, 64, 13), clear);
+    assert_eq!(pixel(&t, 64, 114), clear);
 
     // Sizes at or below zero clamp up to the one-pixel minimum.
     for size in [0.0, -3.0] {
@@ -293,6 +301,27 @@ pub(super) fn point_size_clamps_to_the_aliased_range() {
     }
     assert_eq!(pixel(&t, 62, 62), clear);
     assert_eq!(pixel(&t, 65, 65), clear);
+}
+
+/// A sprite wider than the cached point-coordinate columns must still compute each
+/// column's `gl_PointCoord.x` instead of reusing a wrapped cached lane.
+#[test]
+pub(super) fn large_point_coord_matches_per_pixel_reference() {
+    let prog = program(
+        VS_BASIC,
+        "precision highp float;\nvoid main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }",
+    );
+    let st = state(128, 128);
+    let mut p = vertex(0.0, 0.0, 0.0, 1.0);
+    p.point_size = 100.0;
+    let mut actual = target(128, 128);
+    let mut expected = target(128, 128);
+    draw(PrimitiveMode::Points, &[p], &prog, &st, &mut actual);
+    reference_points(&[p], &st, &mut expected, PointShader::Coord);
+    assert_same_target(&actual, &expected, "large pointcoord");
+    assert_eq!(pixel(&actual, 14, 14)[0], 1);
+    assert_eq!(pixel(&actual, 78, 64)[0], 164);
+    assert_eq!(pixel(&actual, 113, 113)[0], 254);
 }
 
 /// Points past `z = w` are clipped like triangles and lines, not splatted at depth 1.0.

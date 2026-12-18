@@ -5,8 +5,10 @@
 use super::*;
 
 /// Scratch slot in the idle `Batch::affine_row` for one point row's `gl_PointCoord.y`;
-/// quad columns use slots `0..32` and the row lane uses slot `32`.
+/// cached quad columns use slots `0..32` and the row lane uses slot `32`.
 const POINT_ROW_PC_Y_SLOT: usize = 32;
+/// Point columns whose `gl_PointCoord.x` lane fits in the cached affine scratch slots.
+const POINT_PC_CACHED_COLS: usize = 32;
 
 impl<'a> Raster<'a> {
     /// Packs point sprites into 2x2 quads so up to 16 pixels share one `vm.run` batch.
@@ -102,16 +104,17 @@ impl<'a> Raster<'a> {
             let width = (x1 - x0) as usize;
             let odd_width = width & 1 != 0;
             let cols = width.div_ceil(2);
+            let size_lane = Lane4::splat_f32(size);
             // Reuse the idle triangle affine scratch for each quad column's `gl_PointCoord.x`
-            // lane, and divide all four lanes with one exact `f32x4.div` per column.
-            if point_mask != 0 {
-                let size_lane = Lane4::splat_f32(size);
+            // lane, and divide all four lanes with one exact `f32x4.div` per column. Sprites
+            // wider than the cached slots compute their column lane at queue time instead.
+            let cache_pc_x = point_mask != 0 && cols <= POINT_PC_CACHED_COLS;
+            if cache_pc_x {
                 for col in 0..cols {
                     let qx = x0 + (col as i32) * 2;
                     let u0 = qx as f32 + 0.5 - left;
                     let u1 = (qx + 1) as f32 + 0.5 - left;
-                    self.batch.affine_row[col & 31] =
-                        Lane4::from_f32s(u0, u1, u0, u1).div(size_lane);
+                    self.batch.affine_row[col] = Lane4::from_f32s(u0, u1, u0, u1).div(size_lane);
                 }
             }
             let mut qy = y0;
@@ -119,13 +122,17 @@ impl<'a> Raster<'a> {
                 let row_full = qy + 1 < y1;
                 let cov_full: u32 = if row_full { 0xF } else { 0x3 };
                 let cov_partial: u32 = if row_full { 0x5 } else { 0x1 };
-                if point_mask != 0 {
-                    let size_lane = Lane4::splat_f32(size);
+                let pc_y = if point_mask != 0 {
                     let v0 = qy as f32 + 0.5 - top;
                     let v1 = (qy + 1) as f32 + 0.5 - top;
-                    self.batch.affine_row[POINT_ROW_PC_Y_SLOT] =
-                        Lane4::from_f32s(v0, v0, v1, v1).div(size_lane);
-                }
+                    let lane = Lane4::from_f32s(v0, v0, v1, v1).div(size_lane);
+                    if cache_pc_x {
+                        self.batch.affine_row[POINT_ROW_PC_Y_SLOT] = lane;
+                    }
+                    lane
+                } else {
+                    Lane4::zero()
+                };
                 for col in 0..cols {
                     let qx = x0 + (col as i32) * 2;
                     let cov = if odd_width && col + 1 == cols {
@@ -156,8 +163,20 @@ impl<'a> Raster<'a> {
                             break 'rows;
                         }
                         budget_left -= 1;
+                        let pc_x = if point_mask != 0 {
+                            if cache_pc_x {
+                                self.batch.affine_row[col]
+                            } else {
+                                let u0 = qx as f32 + 0.5 - left;
+                                let u1 = (qx + 1) as f32 + 0.5 - left;
+                                Lane4::from_f32s(u0, u1, u0, u1).div(size_lane)
+                            }
+                        } else {
+                            Lane4::zero()
+                        };
                         self.queue_point_quad(
-                            qx, qy, cov, ok, z, inv_w, height, vary, col, frag_flags, point_mask,
+                            qx, qy, cov, ok, z, inv_w, height, vary, frag_flags, point_mask, pc_x,
+                            pc_y,
                         );
                         if self.batch.quads == QUADS_PER_BATCH {
                             self.flush();
@@ -202,9 +221,10 @@ impl<'a> Raster<'a> {
         inv_w: f32,
         height: f32,
         vary: &[f32],
-        col: usize,
         frag_flags: u32,
         point_mask: u16,
+        pc_x: Lane4,
+        pc_y: Lane4,
     ) {
         let quads = self.batch.quads;
         let ql = quads & QUAD_MASK;
@@ -240,8 +260,8 @@ impl<'a> Raster<'a> {
             }
         }
         if point_mask != 0 {
-            self.batch.pc_x[ql] = self.batch.affine_row[col & 31];
-            self.batch.pc_y[ql] = self.batch.affine_row[POINT_ROW_PC_Y_SLOT];
+            self.batch.pc_x[ql] = pc_x;
+            self.batch.pc_y[ql] = pc_y;
         }
         self.batch.cov |= cov_bits << lane0;
         self.batch.early_ok |= ok_bits << lane0;

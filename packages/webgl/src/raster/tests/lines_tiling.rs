@@ -796,9 +796,9 @@ pub(super) fn point_and_line_draws_truncate_at_the_quad_budget() {
         v.point_size = size;
         v
     };
-    // 4096 max-size points is the 121k x 64x64 CPU-bomb shape; the cap is lowered
-    // here so the test proves truncation without shading millions of quads.
-    let points: Vec<ClipVertex> = (0..4096).map(|_| point(MAX_POINT_SIZE)).collect();
+    // 4096 64x64 points is the CPU-bomb shape; the cap is lowered here so the test
+    // proves truncation without shading millions of quads.
+    let points: Vec<ClipVertex> = (0..4096).map(|_| point(64.0)).collect();
     let mut raster = Rasterizer::new();
     raster.set_max_point_line_quads(32);
     let mut vm = ShaderVm::new();
