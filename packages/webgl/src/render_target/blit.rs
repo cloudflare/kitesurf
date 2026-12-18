@@ -217,6 +217,88 @@ impl BlitMapping {
     }
 }
 
+/// Source sampling window and coordinate mapping for one MSAA resolve.
+#[derive(Clone, Copy)]
+struct ResolveMap {
+    src_x0: f32,
+    src_y0: f32,
+    src_sw: f32,
+    src_sh: f32,
+    dst_x0: f32,
+    dst_y0: f32,
+    dst_dw: f32,
+    dst_dh: f32,
+    dst_h: f32,
+    src_w: u32,
+    src_h_px: u32,
+    clip_x0: f32,
+    clip_x1: f32,
+    clip_y0: f32,
+    clip_y1: f32,
+}
+
+impl ResolveMap {
+    /// Builds the clipped source sampling window, or `None` when either rect is empty.
+    fn new(
+        src_dims: (u32, u32),
+        src_gl_rect: [i32; 4],
+        dst_gl_rect: [i32; 4],
+        dst_height: u32,
+    ) -> Option<Self> {
+        if src_gl_rect[2] == 0 || src_gl_rect[3] == 0 || dst_gl_rect[2] == 0 || dst_gl_rect[3] == 0
+        {
+            return None;
+        }
+        let sx0 = i64::from(src_gl_rect[0]);
+        let sy0 = i64::from(src_gl_rect[1]);
+        let sx1 = sx0 + i64::from(src_gl_rect[2]);
+        let sy1 = sy0 + i64::from(src_gl_rect[3]);
+        let clip_x0 = sx0.min(sx1).clamp(0, i64::from(src_dims.0));
+        let clip_x1 = sx0.max(sx1).clamp(0, i64::from(src_dims.0));
+        let clip_y0 = sy0.min(sy1).clamp(0, i64::from(src_dims.1));
+        let clip_y1 = sy0.max(sy1).clamp(0, i64::from(src_dims.1));
+        if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
+            return None;
+        }
+        Some(Self {
+            src_x0: src_gl_rect[0] as f32,
+            src_y0: src_gl_rect[1] as f32,
+            src_sw: src_gl_rect[2] as f32,
+            src_sh: src_gl_rect[3] as f32,
+            dst_x0: dst_gl_rect[0] as f32,
+            dst_y0: dst_gl_rect[1] as f32,
+            dst_dw: dst_gl_rect[2] as f32,
+            dst_dh: dst_gl_rect[3] as f32,
+            dst_h: dst_height as f32,
+            src_w: src_dims.0,
+            src_h_px: src_dims.1,
+            clip_x0: clip_x0 as f32,
+            clip_x1: clip_x1 as f32,
+            clip_y0: clip_y0 as f32,
+            clip_y1: clip_y1 as f32,
+        })
+    }
+
+    /// Source top-down `(col, row)` for one destination pixel, or `None` when clipped.
+    #[inline(always)]
+    fn source_pixel(&self, px: i32, py: i32) -> Option<(usize, usize)> {
+        let gl_x = px as f32 + 0.5;
+        let gl_y = self.dst_h - py as f32 - 0.5;
+        let sx = self.src_x0 + ((gl_x - self.dst_x0) / self.dst_dw) * self.src_sw;
+        let sy = self.src_y0 + ((gl_y - self.dst_y0) / self.dst_dh) * self.src_sh;
+        if !(sx >= self.clip_x0 && sx < self.clip_x1 && sy >= self.clip_y0 && sy < self.clip_y1) {
+            return None;
+        }
+        let col = sx.floor() as i64;
+        let gl_row = sy.floor() as i64;
+        let row = i64::from(self.src_h_px) - 1 - gl_row;
+        if col < 0 || col >= i64::from(self.src_w) || row < 0 || row >= i64::from(self.src_h_px) {
+            return None;
+        }
+        Some((col as usize, row as usize))
+    }
+}
+
 impl RenderTarget {
     /// Copies/scales `src` into this target, honoring flips, filtering and scissor.
     #[allow(clippy::too_many_arguments)]
@@ -300,6 +382,261 @@ impl RenderTarget {
             _ => 4,
         };
         COLOR_BLIT_FALLBACK[general](&mut args);
+    }
+
+    /// Resolves color samples from `slices` into this target's `dst_att`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_color_from(
+        &mut self,
+        slices: &[&RenderTarget],
+        src_att: usize,
+        dst_att: usize,
+        src_gl_rect: [i32; 4],
+        dst_gl_rect: [i32; 4],
+        gl_scissor: Option<Rect>,
+        force_opaque_alpha: bool,
+        is_integer: bool,
+    ) {
+        let Some(src0) = slices.first() else {
+            return;
+        };
+        if slices.len() == 1 || is_integer {
+            self.blit_color_from(
+                src0,
+                src_att,
+                dst_att,
+                src_gl_rect,
+                dst_gl_rect,
+                false,
+                gl_scissor,
+            );
+            if force_opaque_alpha {
+                let scissor = self.gl_scissor_to_topdown(gl_scissor);
+                let region =
+                    dst_topdown_region(self.width, self.height, dst_gl_rect).intersect(scissor);
+                self.force_opaque_alpha_rect(region);
+            }
+            return;
+        }
+        if src0.colors.get(src_att).and_then(Option::as_ref).is_none() {
+            return;
+        }
+        let scissor = self.gl_scissor_to_topdown(gl_scissor);
+        let dst_region =
+            dst_topdown_region(self.width, self.height, dst_gl_rect).intersect(scissor);
+        if dst_region.is_empty() {
+            return;
+        }
+        let Some(mapping) = ResolveMap::new(
+            (src0.width, src0.height),
+            src_gl_rect,
+            dst_gl_rect,
+            self.height,
+        ) else {
+            return;
+        };
+        let Some(dst_plane_meta) = self.colors.get(dst_att).and_then(Option::as_ref) else {
+            return;
+        };
+        let dst_is_rgba8 = matches!(dst_plane_meta, ColorPlane::Rgba8(_));
+        let dst_srgb = matches!(dst_plane_meta, ColorPlane::Rgba8(px) if px.srgb);
+        let dst_is_f32 = matches!(dst_plane_meta, ColorPlane::Rgba32F(_));
+        let same_dims = slices
+            .iter()
+            .all(|s| s.width == src0.width && s.height == src0.height);
+        let all_rgba8 = dst_is_rgba8
+            && same_dims
+            && slices.iter().all(|s| {
+                matches!(
+                    s.colors.get(src_att).and_then(Option::as_ref),
+                    Some(ColorPlane::Rgba8(px)) if px.srgb == dst_srgb
+                )
+            });
+        let all_f32 = dst_is_f32
+            && same_dims
+            && slices.iter().all(|s| {
+                matches!(
+                    s.colors.get(src_att).and_then(Option::as_ref),
+                    Some(ColorPlane::Rgba32F(_))
+                )
+            });
+        self.clean.invalidate_color0();
+        self.mark_frame_dirty(dst_region);
+        let dst_stride = self.width as usize;
+        let src_stride = src0.width as usize;
+        let Some(Some(dst_plane)) = self.colors.get_mut(dst_att).map(Option::as_mut) else {
+            return;
+        };
+        if all_rgba8 {
+            let ColorPlane::Rgba8(dst) = dst_plane else {
+                return;
+            };
+            let mut src_bytes: Vec<&[u8]> = Vec::with_capacity(slices.len());
+            for slice in slices {
+                if let Some(ColorPlane::Rgba8(px)) =
+                    slice.colors.get(src_att).and_then(Option::as_ref)
+                {
+                    src_bytes.push(px.as_bytes());
+                }
+            }
+            for py in dst_region.y..dst_region.y + dst_region.h {
+                for px in dst_region.x..dst_region.x + dst_region.w {
+                    let Some((col, row)) = mapping.source_pixel(px, py) else {
+                        continue;
+                    };
+                    let src_at = (row * src_stride + col) * 4;
+                    let dst_at = (py as usize * dst_stride + px as usize) * 4;
+                    if dst_srgb {
+                        let mut sum_lin = [0.0f32; 3];
+                        let mut sum_a = 0u32;
+                        let mut count = 0u32;
+                        for bytes in &src_bytes {
+                            let Some(p) = bytes.get(src_at..src_at + 4) else {
+                                continue;
+                            };
+                            sum_lin[0] += srgb_to_linear_u8(p[0]);
+                            sum_lin[1] += srgb_to_linear_u8(p[1]);
+                            sum_lin[2] += srgb_to_linear_u8(p[2]);
+                            sum_a += u32::from(p[3]);
+                            count += 1;
+                        }
+                        if count == 0 {
+                            continue;
+                        }
+                        let n_f = count as f32;
+                        let out = [
+                            linear_to_srgb_u8(sum_lin[0] / n_f),
+                            linear_to_srgb_u8(sum_lin[1] / n_f),
+                            linear_to_srgb_u8(sum_lin[2] / n_f),
+                            if force_opaque_alpha {
+                                255
+                            } else {
+                                ((sum_a + count / 2) / count) as u8
+                            },
+                        ];
+                        if let Some(slot) = dst.bytes.get_mut(dst_at..dst_at + 4) {
+                            slot.copy_from_slice(&out);
+                        }
+                    } else {
+                        let mut sums = [0u32; 4];
+                        let mut count = 0u32;
+                        for bytes in &src_bytes {
+                            let Some(p) = bytes.get(src_at..src_at + 4) else {
+                                continue;
+                            };
+                            for (c, slot) in sums.iter_mut().enumerate() {
+                                *slot += u32::from(p[c]);
+                            }
+                            count += 1;
+                        }
+                        if count == 0 {
+                            continue;
+                        }
+                        let half = count / 2;
+                        let out = [
+                            ((sums[0] + half) / count) as u8,
+                            ((sums[1] + half) / count) as u8,
+                            ((sums[2] + half) / count) as u8,
+                            if force_opaque_alpha {
+                                255
+                            } else {
+                                ((sums[3] + half) / count) as u8
+                            },
+                        ];
+                        if let Some(slot) = dst.bytes.get_mut(dst_at..dst_at + 4) {
+                            slot.copy_from_slice(&out);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if all_f32 {
+            let ColorPlane::Rgba32F(dst) = dst_plane else {
+                return;
+            };
+            let mut src_floats: Vec<&[f32]> = Vec::with_capacity(slices.len());
+            for slice in slices {
+                if let Some(plane) = slice.colors.get(src_att).and_then(Option::as_ref) {
+                    if let Some(floats) = plane.as_f32_slice() {
+                        src_floats.push(floats);
+                    }
+                }
+            }
+            let dst_floats = Rc::make_mut(dst);
+            for py in dst_region.y..dst_region.y + dst_region.h {
+                for px in dst_region.x..dst_region.x + dst_region.w {
+                    let Some((col, row)) = mapping.source_pixel(px, py) else {
+                        continue;
+                    };
+                    let src_at = (row * src_stride + col) * 4;
+                    let dst_at = (py as usize * dst_stride + px as usize) * 4;
+                    let mut sums = [0.0f32; 4];
+                    let mut count = 0u32;
+                    for floats in &src_floats {
+                        let Some(p) = floats.get(src_at..src_at + 4) else {
+                            continue;
+                        };
+                        for (c, slot) in sums.iter_mut().enumerate() {
+                            *slot += p[c];
+                        }
+                        count += 1;
+                    }
+                    if count == 0 {
+                        continue;
+                    }
+                    let n_f = count as f32;
+                    let alpha = if force_opaque_alpha {
+                        1.0
+                    } else {
+                        sums[3] / n_f
+                    };
+                    if let Some(slot) = dst_floats.get_mut(dst_at..dst_at + 4) {
+                        slot[0] = sums[0] / n_f;
+                        slot[1] = sums[1] / n_f;
+                        slot[2] = sums[2] / n_f;
+                        slot[3] = alpha;
+                    }
+                }
+            }
+            return;
+        }
+        for py in dst_region.y..dst_region.y + dst_region.h {
+            for px in dst_region.x..dst_region.x + dst_region.w {
+                let Some((col, row)) = mapping.source_pixel(px, py) else {
+                    continue;
+                };
+                let dst_idx = py as usize * dst_stride + px as usize;
+                let mut sum = [0.0f32; 4];
+                let mut count = 0u32;
+                for slice in slices {
+                    let Some(plane) = slice.colors.get(src_att).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    let idx = row * slice.width as usize + col;
+                    let rgba = plane.read_rgba(idx);
+                    for (c, slot) in sum.iter_mut().enumerate() {
+                        *slot += rgba[c];
+                    }
+                    count += 1;
+                }
+                if count == 0 {
+                    continue;
+                }
+                let n_f = count as f32;
+                let avg = [
+                    sum[0] / n_f,
+                    sum[1] / n_f,
+                    sum[2] / n_f,
+                    if force_opaque_alpha {
+                        1.0
+                    } else {
+                        sum[3] / n_f
+                    },
+                ];
+                dst_plane.write_rgba(dst_idx, avg, [true; 4]);
+            }
+        }
     }
 
     /// Copies the depth plane from `src` through both GL rects, nearest-sampled and scissored.

@@ -570,6 +570,8 @@ impl Binner<'_> {
         let vp_y = vp.y as f32;
         let vp_w = vp.w as f32;
         let vp_h = vp.h as f32;
+        let off_x = state.sample_offset[0];
+        let off_y = state.sample_offset[1];
         let height = self.ctx.height;
         let range = state.depth.range_far - state.depth.range_near;
         let near = state.depth.range_near;
@@ -598,8 +600,8 @@ impl Binner<'_> {
                 let nx = x * inv_w;
                 let ny = y * inv_w;
                 let nz = z * inv_w;
-                let sx = vp_x + (nx * 0.5 + 0.5) * vp_w;
-                let sy = height - (vp_y + (ny * 0.5 + 0.5) * vp_h);
+                let sx = vp_x + (nx * 0.5 + 0.5) * vp_w - off_x;
+                let sy = height - (vp_y + (ny * 0.5 + 0.5) * vp_h) - off_y;
                 let sz = (nz * 0.5 + 0.5) * range + near;
                 (sx, sy, sz, inv_w)
             } else {

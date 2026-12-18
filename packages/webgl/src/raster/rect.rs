@@ -42,6 +42,7 @@ pub(super) fn can_collapse_rect(ctx: &DrawCtx<'_>) -> bool {
         || state.depth.test_enabled
         || ctx.frag_depth
         || ctx.uses_discard
+        || state.sample_offset != [0.0, 0.0]
     {
         return false;
     }

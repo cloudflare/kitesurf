@@ -529,7 +529,7 @@ impl<'a> Raster<'a> {
         } = &mut *self.batch;
         // A shader with no builtin load never reads the table, so the cached zero copy is free.
         let table: &FragmentBuiltins = if mask != 0 { builtins } else { zero_builtins };
-        self.vm.exec_fragment(
+        let alive = self.vm.exec_fragment(
             &ctx.program.fs,
             ctx.fs_uniforms,
             samplers,
@@ -537,7 +537,11 @@ impl<'a> Raster<'a> {
             fs_in.as_slice(),
             mask16(cov),
             &mut outs[..],
-        )
+        );
+        if let Some(thresh) = ctx.state.alpha_to_coverage_threshold {
+            return alive.and(outs[0][3].ge(Lane16::splat_f32(thresh)));
+        }
+        alive
     }
 
     /// Clears the queued quads while keeping the reusable batch buffers.

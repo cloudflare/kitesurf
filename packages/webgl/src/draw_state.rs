@@ -157,6 +157,10 @@ pub struct DrawState {
     /// `alpha: false` drawing buffer: every written pixel stores an opaque alpha, with no
     /// post-draw pass over the plane and no read-modify-write of untouched pixels.
     pub force_opaque_alpha: bool,
+    /// Subpixel sample offset `(dx, dy)` in screen pixels (top-down).
+    pub sample_offset: [f32; 2],
+    /// When `Some(t)`, fragments whose color-output-0 alpha is not `>= t` are discarded.
+    pub alpha_to_coverage_threshold: Option<f32>,
 }
 
 impl Default for DrawState {
@@ -181,6 +185,8 @@ impl Default for DrawState {
             line_width: 1.0,
             draw_buffers: [Some(0), None, None, None],
             force_opaque_alpha: false,
+            sample_offset: [0.0, 0.0],
+            alpha_to_coverage_threshold: None,
         }
     }
 }

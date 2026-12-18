@@ -982,6 +982,22 @@ impl GlContext {
         }
     }
 
+    /// Maximum sample count across one FBO's attached color, depth, and stencil images.
+    pub(super) fn fbo_attachment_samples(&self, id: u32) -> u32 {
+        let Some(fbo) = self.framebuffers.get(&id) else {
+            return 0;
+        };
+        fbo.colors
+            .iter()
+            .flatten()
+            .copied()
+            .chain(fbo.depth)
+            .chain(fbo.stencil)
+            .map(|attachment| self.attachment_samples(&attachment))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Color attachment bound to `plane` of `fbo_id`, or `None` for the default framebuffer.
     pub(super) fn plane_attachment(&self, fbo_id: u32, plane: usize) -> Option<Attachment> {
         if fbo_id == 0 {
@@ -1431,26 +1447,29 @@ impl GlContext {
         let colors = fbo.colors;
         let depth = fbo.depth;
         let stencil = fbo.stencil;
+        let fbo_samples = self.fbo_attachment_samples(id);
         // Estimate the exact target size before allocating so an oversized FBO fails cleanly.
         let pixels = (width as usize).saturating_mul(height as usize);
-        let mut new = 0usize;
+        let mut single = 0usize;
         for format in &formats[..plane_count] {
-            new = new.saturating_add(Texture::estimate_upload_bytes(
+            single = single.saturating_add(Texture::estimate_upload_bytes(
                 width,
                 height,
                 format.is_float(),
             ));
         }
         if has_depth {
-            new = new.saturating_add(pixels.saturating_mul(4));
+            single = single.saturating_add(pixels.saturating_mul(4));
         }
         if has_stencil {
-            new = new.saturating_add(pixels);
+            single = single.saturating_add(pixels);
         }
-        let old = fbo.target.byte_size();
+        let new = single.saturating_mul(fbo_samples.max(1) as usize);
+        let old = fbo.target_byte_size();
         if !self.fits_after_eviction(old, new, Some(id)) {
             if let Some(fbo) = self.framebuffers.get_mut(&id) {
                 fbo.target = empty_target();
+                fbo.msaa_slices.clear();
                 fbo.attachments_stale = false;
             }
             self.adjust_memory(old, 0);
@@ -1467,6 +1486,10 @@ impl GlContext {
                 has_stencil,
             )
         });
+        let stale_slices = self
+            .framebuffers
+            .get(&id)
+            .is_some_and(|fbo| fbo.attachments_stale && !fbo.msaa_slices.is_empty());
         let old_dirty = if reuse {
             self.framebuffers
                 .get(&id)
@@ -1567,9 +1590,72 @@ impl GlContext {
         type InvalidateClean = fn(&mut RenderTarget);
         let invalidate: InvalidateClean = core::hint::black_box(RenderTarget::invalidate_all_clean);
         invalidate(&mut target);
-        let new_bytes = target.byte_size();
+        let extra_slices = fbo_samples.saturating_sub(1) as usize;
+        let reuse_slices = extra_slices > 0
+            && reuse
+            && !stale_slices
+            && self.framebuffers.get(&id).is_some_and(|fbo| {
+                fbo.msaa_slices.len() == extra_slices
+                    && fbo.msaa_slices.iter().all(|slice| {
+                        Self::target_matches_shape(
+                            slice,
+                            width,
+                            height,
+                            &formats,
+                            plane_count,
+                            has_depth,
+                            has_stencil,
+                        )
+                    })
+            });
+        let mut new_slices = Vec::new();
+        if extra_slices > 0 && !reuse_slices {
+            for _ in 0..extra_slices {
+                let Ok(mut slice) = RenderTarget::with_colors(
+                    width,
+                    height,
+                    &formats[..plane_count],
+                    has_depth,
+                    has_stencil,
+                ) else {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                };
+                for (dst, src) in slice.colors.iter_mut().zip(target.colors.iter()) {
+                    if let (Some(dst), Some(src)) = (dst.as_mut(), src.as_ref()) {
+                        copy_color_plane_into(dst, src, false);
+                    }
+                }
+                if let (Some(dst), Some(src)) =
+                    (slice.depth.as_deref_mut(), target.depth.as_deref())
+                {
+                    copy_depth_plane_into(dst, src, false);
+                }
+                if let (Some(dst), Some(src)) = (slice.stencil.as_mut(), target.stencil.as_deref())
+                {
+                    copy_stencil_plane_into(dst, src, false);
+                }
+                slice.invalidate_all_clean();
+                new_slices.push(slice);
+            }
+        }
+        let slice_bytes = if extra_slices == 0 {
+            0
+        } else if reuse_slices {
+            self.framebuffers.get(&id).map_or(0, |fbo| {
+                fbo.msaa_slices.iter().map(RenderTarget::byte_size).sum()
+            })
+        } else {
+            new_slices.iter().map(RenderTarget::byte_size).sum()
+        };
+        let new_bytes = target.byte_size().saturating_add(slice_bytes);
         if let Some(fbo) = self.framebuffers.get_mut(&id) {
             fbo.target = target;
+            if extra_slices == 0 {
+                fbo.msaa_slices.clear();
+            } else if !reuse_slices {
+                fbo.msaa_slices = new_slices;
+            }
             // Keep an explicit `drawBuffers`/`readBuffer` mapping; only seed defaults once.
             if !fbo.draw_buffers_explicit {
                 fbo.draw_buffers = [Some(0), None, None, None];
@@ -1638,7 +1724,7 @@ impl GlContext {
                 **id != self.bound_draw_fbo
                     && **id != self.bound_read_fbo
                     && Some(**id) != protect_fbo
-                    && fbo.target.byte_size() > 0
+                    && fbo.target_byte_size() > 0
             })
             .map(|(id, _)| *id)
             .collect();
@@ -1654,12 +1740,13 @@ impl GlContext {
             let old = self
                 .framebuffers
                 .get(&id)
-                .map_or(0, |fbo| fbo.target.byte_size());
+                .map_or(0, |fbo| fbo.target_byte_size());
             if old == 0 {
                 continue;
             }
             if let Some(fbo) = self.framebuffers.get_mut(&id) {
                 fbo.target = empty_target();
+                fbo.msaa_slices.clear();
                 fbo.target_evicted = true;
                 fbo.attachments_stale = false;
             }
@@ -1677,7 +1764,7 @@ impl GlContext {
             .framebuffers
             .iter()
             .filter_map(|(id, fbo)| {
-                let bytes = fbo.target.byte_size();
+                let bytes = fbo.target_byte_size();
                 if *id != self.bound_draw_fbo && *id != self.bound_read_fbo && bytes > 0 {
                     Some((*id, bytes, fbo.last_use))
                 } else {
@@ -1705,12 +1792,13 @@ impl GlContext {
             let old = self
                 .framebuffers
                 .get(&id)
-                .map_or(0, |fbo| fbo.target.byte_size());
+                .map_or(0, |fbo| fbo.target_byte_size());
             if old == 0 {
                 continue;
             }
             if let Some(fbo) = self.framebuffers.get_mut(&id) {
                 fbo.target = empty_target();
+                fbo.msaa_slices.clear();
                 fbo.target_evicted = true;
                 fbo.attachments_stale = false;
             }
@@ -1729,15 +1817,17 @@ impl GlContext {
         let old = self
             .framebuffers
             .get(&id)
-            .map_or(0, |fbo| fbo.target.byte_size());
+            .map_or(0, |fbo| fbo.target_byte_size());
         if let Some(fbo) = self.framebuffers.get_mut(&id) {
             fbo.fbo_dirty_mask = 0;
             fbo.dirty_listed = false;
             fbo.attachments_stale = false;
             if old == 0 {
+                fbo.msaa_slices.clear();
                 return;
             }
             fbo.target = empty_target();
+            fbo.msaa_slices.clear();
             fbo.target_evicted = false;
         }
         if old != 0 {
@@ -2555,6 +2645,15 @@ impl GlContext {
                 .map_or(0, |fbo| fbo.fbo_dirty_mask & !rb_mask);
             if other_dirty != 0 {
                 self.sync_fbo_mask(fbo_id, other_dirty);
+            }
+            let old_slices = self.framebuffers.get(&fbo_id).map_or(0, |fbo| {
+                fbo.msaa_slices.iter().map(RenderTarget::byte_size).sum()
+            });
+            if old_slices != 0 {
+                if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
+                    fbo.msaa_slices.clear();
+                }
+                self.adjust_memory(old_slices, 0);
             }
             if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
                 fbo.fbo_dirty_mask &= !rb_mask;
@@ -4052,6 +4151,7 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
+        let mut read_is_integer = false;
         if wants_color {
             let read_attachment = if src_id == 0 {
                 None
@@ -4068,7 +4168,7 @@ impl GlContext {
                     )
                 },
             );
-            let read_is_integer = matches!(
+            read_is_integer = matches!(
                 read_class,
                 format_validation::InternalFormatClass::SignedInt
                     | format_validation::InternalFormatClass::UnsignedInt
@@ -4101,9 +4201,17 @@ impl GlContext {
         if src_id == 0 || dst_id == 0 {
             self.default_target.materialize_all();
         }
+        if src_id == 0 && !self.default_msaa_slices.is_empty() {
+            for slice in &mut self.default_msaa_slices {
+                slice.materialize_all();
+            }
+        }
         if src_id != 0 {
             if let Some(fbo) = self.framebuffers.get_mut(&src_id) {
                 fbo.target.materialize_all();
+                for slice in &mut fbo.msaa_slices {
+                    slice.materialize_all();
+                }
             }
             if wants_color {
                 if let Some(bit) = (src_attachment < MAX_MRT_OUTPUTS)
@@ -4178,37 +4286,53 @@ impl GlContext {
                             );
                         }
                     }
+                    let depth_src: &RenderTarget = if self.default_msaa_slices.is_empty() {
+                        &self.default_target
+                    } else {
+                        &self.default_msaa_slices[0]
+                    };
                     if wants_depth {
-                        fbo.target.blit_depth_from(
-                            &self.default_target,
-                            src_rect,
-                            dst_rect,
-                            scissor,
-                        );
+                        fbo.target
+                            .blit_depth_from(depth_src, src_rect, dst_rect, scissor);
                     }
                     if wants_stencil {
-                        fbo.target.blit_stencil_from(
-                            &self.default_target,
-                            src_rect,
-                            dst_rect,
-                            scissor,
-                        );
+                        fbo.target
+                            .blit_stencil_from(depth_src, src_rect, dst_rect, scissor);
                     }
                 }
             }
             (src, 0) => {
                 if let Some(fbo) = self.framebuffers.get(&src) {
                     if wants_color {
-                        for &dst_att in dst_attachments.iter().flatten() {
-                            self.default_target.blit_color_from(
-                                &fbo.target,
-                                src_attachment,
-                                dst_att,
-                                src_rect,
-                                dst_rect,
-                                linear,
-                                scissor,
-                            );
+                        if src_color_samples > 0 {
+                            let mut slices: Vec<&RenderTarget> =
+                                Vec::with_capacity(1 + fbo.msaa_slices.len());
+                            slices.push(&fbo.target);
+                            slices.extend(fbo.msaa_slices.iter());
+                            for &dst_att in dst_attachments.iter().flatten() {
+                                self.default_target.resolve_color_from(
+                                    &slices,
+                                    src_attachment,
+                                    dst_att,
+                                    src_rect,
+                                    dst_rect,
+                                    scissor,
+                                    dst_id == 0 && !self.alpha,
+                                    read_is_integer,
+                                );
+                            }
+                        } else {
+                            for &dst_att in dst_attachments.iter().flatten() {
+                                self.default_target.blit_color_from(
+                                    &fbo.target,
+                                    src_attachment,
+                                    dst_att,
+                                    src_rect,
+                                    dst_rect,
+                                    linear,
+                                    scissor,
+                                );
+                            }
                         }
                     }
                     if wants_depth {
@@ -4234,16 +4358,35 @@ impl GlContext {
                 if let Some(mut fbo) = self.framebuffers.remove(&dst) {
                     if let Some(source) = self.framebuffers.get(&src) {
                         if wants_color {
-                            for &dst_att in dst_attachments.iter().flatten() {
-                                fbo.target.blit_color_from(
-                                    &source.target,
-                                    src_attachment,
-                                    dst_att,
-                                    src_rect,
-                                    dst_rect,
-                                    linear,
-                                    scissor,
-                                );
+                            if src_color_samples > 0 {
+                                let mut slices: Vec<&RenderTarget> =
+                                    Vec::with_capacity(1 + source.msaa_slices.len());
+                                slices.push(&source.target);
+                                slices.extend(source.msaa_slices.iter());
+                                for &dst_att in dst_attachments.iter().flatten() {
+                                    fbo.target.resolve_color_from(
+                                        &slices,
+                                        src_attachment,
+                                        dst_att,
+                                        src_rect,
+                                        dst_rect,
+                                        scissor,
+                                        false,
+                                        read_is_integer,
+                                    );
+                                }
+                            } else {
+                                for &dst_att in dst_attachments.iter().flatten() {
+                                    fbo.target.blit_color_from(
+                                        &source.target,
+                                        src_attachment,
+                                        dst_att,
+                                        src_rect,
+                                        dst_rect,
+                                        linear,
+                                        scissor,
+                                    );
+                                }
                             }
                         }
                         if wants_depth {
@@ -4341,19 +4484,21 @@ impl GlContext {
             if gl_ifmt == 0 {
                 continue;
             }
-            let Some(Some(plane)) = fbo.target.colors.get_mut(index) else {
-                continue;
-            };
-            match plane {
-                ColorPlane::Rgba8(bytes) => {
-                    for px in bytes.bytes.chunks_exact_mut(4) {
-                        adjust_attachment_pixel_rgba8(px, gl_ifmt);
+            for target in core::iter::once(&mut fbo.target).chain(fbo.msaa_slices.iter_mut()) {
+                let Some(Some(plane)) = target.colors.get_mut(index) else {
+                    continue;
+                };
+                match plane {
+                    ColorPlane::Rgba8(bytes) => {
+                        for px in bytes.bytes.chunks_exact_mut(4) {
+                            adjust_attachment_pixel_rgba8(px, gl_ifmt);
+                        }
                     }
-                }
-                ColorPlane::Rgba32F(values) => {
-                    let floats = Rc::make_mut(values);
-                    for px in floats.chunks_exact_mut(4) {
-                        adjust_attachment_pixel_rgba32f(px, gl_ifmt);
+                    ColorPlane::Rgba32F(values) => {
+                        let floats = Rc::make_mut(values);
+                        for px in floats.chunks_exact_mut(4) {
+                            adjust_attachment_pixel_rgba32f(px, gl_ifmt);
+                        }
                     }
                 }
             }

@@ -67,8 +67,8 @@ impl<'a> Raster<'a> {
             let nx = pos_clip[0] * inv_w;
             let ny = pos_clip[1] * inv_w;
             let nz = pos_clip[2] * inv_w;
-            let sx = vp_x + (nx * 0.5 + 0.5) * vp_w;
-            let sy_top = height - (vp_y + (ny * 0.5 + 0.5) * vp_h);
+            let sx = vp_x + (nx * 0.5 + 0.5) * vp_w - state.sample_offset[0];
+            let sy_top = height - (vp_y + (ny * 0.5 + 0.5) * vp_h) - state.sample_offset[1];
             let depth = (nz * 0.5 + 0.5) * range + range_near;
             let size = vert_point_size(v);
             if !size.is_finite() {
@@ -624,6 +624,12 @@ impl<'a> Raster<'a> {
                 );
                 if ctx.uses_discard && alive_bitmask(1, alive) == 0 {
                     return;
+                }
+                if let Some(thresh) = ctx.state.alpha_to_coverage_threshold {
+                    let alpha = self.batch.outs[0][3].to_array()[0];
+                    if alpha.is_nan() || alpha < thresh {
+                        return;
+                    }
                 }
                 for (o, color) in colors.iter_mut().enumerate().take(ctx.color_outputs) {
                     *color = core::array::from_fn(|c| self.batch.outs[o][c].to_array()[0]);

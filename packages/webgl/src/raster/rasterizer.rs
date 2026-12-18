@@ -705,6 +705,8 @@ impl Rasterizer {
         let force_vm = self.force_vm;
         #[cfg(not(test))]
         let force_vm = false;
+        let a2c = state.alpha_to_coverage_threshold.is_some();
+        let uses_discard = program.fs.reflection.uses_discard || a2c;
         let force_opaque_alpha = state.force_opaque_alpha;
         let has_depth = target.depth.is_some();
         let has_stencil = target.stencil.is_some();
@@ -733,7 +735,7 @@ impl Rasterizer {
             && state.draw_buffers[0] == Some(0);
         let fast_color = if !force_vm
             && writes_color
-            && !program.fs.reflection.uses_discard
+            && !uses_discard
             && !frag_depth
             && state.draw_buffers[1..].iter().all(Option::is_none)
             && !single_f32
@@ -748,7 +750,7 @@ impl Rasterizer {
         let has_pixel_test = (needs_depth || stencil_on) && !frag_depth;
         // The kernel runs on cached targets and single `Rgba32F` targets; stencil draws keep
         // the VM so their fail/zfail side effects stay on the existing paths.
-        if frag_depth || stencil_on || force_vm {
+        if frag_depth || stencil_on || force_vm || a2c {
             self.native_kernel = None;
         }
         let opaque_direct_color = !needs_depth
@@ -766,7 +768,7 @@ impl Rasterizer {
             height: target.height as f32,
             vary_stride,
             flat_mask: program.flat_varying_mask,
-            uses_discard: program.fs.reflection.uses_discard,
+            uses_discard,
             fast_color,
             fast_rgba: None,
             fast_packed: None,
@@ -783,7 +785,7 @@ impl Rasterizer {
             force_opaque_alpha,
             line_batching: self.line_batching,
             frag_depth,
-            vrs_2x2: self.vrs_2x2,
+            vrs_2x2: self.vrs_2x2 && !a2c,
         };
         ctx.fast_rgba = match fast_color {
             Some(TrivialFragment::ConstantColor(bits)) => Some(bits.map(f32::from_bits)),
@@ -813,7 +815,7 @@ impl Rasterizer {
         // cached discard flush tests the interpolated depth instead of the shader output.
         let frag_depth_cache = frag_depth
             && writes_color
-            && !program.fs.reflection.uses_discard
+            && !uses_discard
             && state.depth.test_enabled
             && state.depth.write_mask
             && color_is_rgba8
@@ -951,7 +953,7 @@ impl Rasterizer {
                 if self.tris.is_empty() {
                     return;
                 }
-                if !frag_depth && !stencil_on && !force_vm && preset_kernel.is_none() {
+                if !frag_depth && !stencil_on && !force_vm && !a2c && preset_kernel.is_none() {
                     self.recognize_native_kernel(program, writes_color);
                 }
                 if self.tris.len() <= 2
@@ -990,7 +992,7 @@ impl Rasterizer {
                 if self.last_draw_oom {
                     return;
                 }
-                let kernel = if frag_depth || stencil_on || force_vm {
+                let kernel = if frag_depth || stencil_on || force_vm || a2c {
                     None
                 } else {
                     // The link-time kernel assumes color is written, so a masked draw only
@@ -1087,6 +1089,7 @@ impl Rasterizer {
             || state.blend.enabled
             || state.stencil.enabled
             || program.fs.reflection.uses_discard
+            || state.alpha_to_coverage_threshold.is_some()
             || self.tris.len() < 8
         {
             self.sort_active = false;

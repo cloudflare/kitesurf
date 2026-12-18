@@ -4,6 +4,7 @@
 
 //! Context construction, lifecycle, limits, and fixed-function queries.
 
+use super::msaa;
 use super::prelude::*;
 
 /// WebGL 2 default-framebuffer attachment object type (0x8218), absent from the constants table.
@@ -63,6 +64,8 @@ pub struct GlContext {
     pub(super) default_target: Box<RenderTarget>,
     /// Storage format of the default drawing buffer's color plane.
     pub(super) default_target_format: ColorFormat,
+    /// Multisample slices for an antialiased default drawing buffer; empty otherwise.
+    pub(super) default_msaa_slices: Vec<RenderTarget>,
     pub(super) dirty: bool,
     pub(super) error: u32,
     pub(super) next_id: u32,
@@ -327,6 +330,7 @@ impl GlContext {
             preserve_drawing_buffer,
             default_target,
             default_target_format: ColorFormat::Rgba8,
+            default_msaa_slices: Vec::new(),
             dirty: true,
             error: constants::NO_ERROR,
             next_id: 1,
@@ -669,18 +673,118 @@ impl GlContext {
         height: u32,
         format: ColorFormat,
     ) -> bool {
-        let old = self.default_target.byte_size();
-        let new = target_byte_estimate_with_bpp(
+        let old = self.default_target.byte_size().saturating_add(
+            self.default_msaa_slices
+                .iter()
+                .map(RenderTarget::byte_size)
+                .sum(),
+        );
+        let mut new = target_byte_estimate_with_bpp(
             width,
             height,
             format.bytes_per_pixel(),
             self.default_target.depth.is_some(),
             self.default_target.stencil.is_some(),
         );
+        if self.antialias
+            && width > 0
+            && height > 0
+            && (width as usize).saturating_mul(height as usize) <= msaa::DEFAULT_MSAA_MAX_PIXELS
+        {
+            new = new.saturating_mul(1 + MAX_SAMPLES as usize);
+        }
         self.memory_used_bytes()
             .saturating_sub(old)
             .saturating_add(new)
             <= self.max_memory_bytes
+    }
+
+    /// True while the default drawing buffer is small enough to hold four MSAA slices.
+    pub(super) fn default_msaa_active(&self) -> bool {
+        self.antialias
+            && self.default_target.width > 0
+            && self.default_target.height > 0
+            && (self.default_target.width as usize)
+                .saturating_mul(self.default_target.height as usize)
+                <= msaa::DEFAULT_MSAA_MAX_PIXELS
+    }
+
+    /// Builds, clears, or drops the default drawing buffer's MSAA slices to match its state.
+    pub(super) fn sync_default_msaa_slices(&mut self, clear_to_default: bool) {
+        let old: usize = self
+            .default_msaa_slices
+            .iter()
+            .map(RenderTarget::byte_size)
+            .sum();
+        if self.default_msaa_active() {
+            let width = self.default_target.width;
+            let height = self.default_target.height;
+            let format = self.default_target_format;
+            let has_depth = self.default_target.depth.is_some();
+            let has_stencil = self.default_target.stencil.is_some();
+            let matches = self.default_msaa_slices.len() == MAX_SAMPLES as usize
+                && self.default_msaa_slices.iter().all(|slice| {
+                    slice.width == width
+                        && slice.height == height
+                        && slice.depth.is_some() == has_depth
+                        && slice.stencil.is_some() == has_stencil
+                        && slice.colors[0].as_ref().map(ColorPlane::format) == Some(format)
+                        && slice.colors[1..].iter().all(Option::is_none)
+                });
+            let color = if self.alpha {
+                [0.0, 0.0, 0.0, 0.0]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            };
+            if matches {
+                if clear_to_default {
+                    for slice in &mut self.default_msaa_slices {
+                        slice.clear_color(color, [true; 4], None);
+                        slice.clear_depth(1.0, true, None);
+                        slice.clear_stencil(0, 0xFF, None);
+                    }
+                }
+            } else {
+                let mut slices = Vec::with_capacity(MAX_SAMPLES as usize);
+                for _ in 0..MAX_SAMPLES {
+                    let Ok(mut slice) =
+                        RenderTarget::with_colors(width, height, &[format], has_depth, has_stencil)
+                    else {
+                        self.default_msaa_slices.clear();
+                        self.adjust_memory(old, 0);
+                        return;
+                    };
+                    slice.clear_color(color, [true; 4], None);
+                    slice.clear_depth(1.0, true, None);
+                    slice.clear_stencil(0, 0xFF, None);
+                    slices.push(slice);
+                }
+                self.default_msaa_slices = slices;
+            }
+        } else {
+            self.default_msaa_slices.clear();
+        }
+        let new: usize = self
+            .default_msaa_slices
+            .iter()
+            .map(RenderTarget::byte_size)
+            .sum();
+        self.adjust_memory(old, new);
+    }
+
+    /// Resolves the default drawing buffer's MSAA slices into its color attachment 0.
+    pub(super) fn resolve_default_msaa(&mut self) {
+        if self.default_msaa_slices.is_empty() {
+            return;
+        }
+        let (width, height) = (self.default_target.width, self.default_target.height);
+        for slice in &mut self.default_msaa_slices {
+            slice.materialize_all();
+        }
+        let slices: Vec<&RenderTarget> = self.default_msaa_slices.iter().collect();
+        let rect = [0, 0, width as i32, height as i32];
+        self.default_target
+            .resolve_color_from(&slices, 0, 0, rect, rect, None, !self.alpha, false);
     }
 
     /// Reallocates the drawing buffer with a sized internal format, halving large sizes to fit
@@ -727,6 +831,7 @@ impl GlContext {
         self.logical_width = logical_width;
         self.logical_height = logical_height;
         self.adjust_memory(old, new);
+        self.sync_default_msaa_slices(true);
         self.dirty = true;
         self.draw_state_dirty = true;
         Ok(())
@@ -746,6 +851,7 @@ impl GlContext {
         }
         let resized = self.default_target.byte_size();
         self.adjust_memory(old, resized);
+        self.sync_default_msaa_slices(true);
         self.dirty = true;
         self.draw_state_dirty = true;
         Ok(())
@@ -791,9 +897,12 @@ impl GlContext {
         self.rasterizer.set_vrs_2x2(quality.vrs_2x2);
     }
 
-    /// Records the requested `antialias` context attribute, used by blit validation.
+    /// Records the requested `antialias` context attribute and syncs default MSAA slices.
     pub fn set_antialias(&mut self, antialias: bool) {
-        self.antialias = antialias;
+        if self.antialias != antialias {
+            self.antialias = antialias;
+            self.sync_default_msaa_slices(true);
+        }
     }
 
     /// The active quality knobs.
@@ -1329,24 +1438,17 @@ impl GlContext {
         }
     }
 
-    /// Sample count of the bound draw framebuffer's attachments; the default is single-sample.
-    fn bound_draw_samples(&self) -> i32 {
+    /// Sample count of the bound draw framebuffer's attachments.
+    pub(super) fn bound_draw_samples(&self) -> i32 {
         let id = self.bound_draw_fbo;
         if id == 0 {
-            return 0;
+            return if self.default_msaa_active() {
+                MAX_SAMPLES as i32
+            } else {
+                0
+            };
         }
-        let Some(fbo) = self.framebuffers.get(&id) else {
-            return 0;
-        };
-        fbo.colors
-            .iter()
-            .flatten()
-            .copied()
-            .chain(fbo.depth)
-            .chain(fbo.stencil)
-            .map(|attachment| self.attachment_samples(&attachment))
-            .max()
-            .unwrap_or(0) as i32
+        self.fbo_attachment_samples(id) as i32
     }
 
     /// `[R, G, B, A, depth, stencil]` bits of the bound draw framebuffer.
@@ -2056,6 +2158,7 @@ impl GlContext {
         self.default_target.clear_color(color, [true; 4], None);
         self.default_target.clear_depth(1.0, true, None);
         self.default_target.clear_stencil(0, 0xFF, None);
+        self.sync_default_msaa_slices(true);
         // The buffer is now blank, so a tick that draws nothing composites nothing.
         self.dirty = false;
     }

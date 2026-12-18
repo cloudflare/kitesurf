@@ -1457,6 +1457,8 @@ pub(super) struct FramebufferObject {
     pub(super) depth: Option<Attachment>,
     pub(super) stencil: Option<Attachment>,
     pub(super) target: RenderTarget,
+    /// Extra multisample slices when the attachments are multisampled; empty otherwise.
+    pub(super) msaa_slices: Vec<RenderTarget>,
     pub(super) draw_buffers: [Option<usize>; MAX_MRT_OUTPUTS],
     pub(super) read_buffer: ReadBuffer,
     /// True once the caller set `drawBuffers`, so a refresh keeps the mapping.
@@ -1474,6 +1476,13 @@ pub(super) struct FramebufferObject {
 }
 
 impl FramebufferObject {
+    /// Bytes retained by the shadow target and every extra multisample slice.
+    pub(super) fn target_byte_size(&self) -> usize {
+        self.target
+            .byte_size()
+            .saturating_add(self.msaa_slices.iter().map(RenderTarget::byte_size).sum())
+    }
+
     pub(super) fn new() -> Self {
         let mut draw_buffers: [Option<usize>; MAX_MRT_OUTPUTS] = core::array::from_fn(|_| None);
         draw_buffers[0] = Some(0);
@@ -1482,6 +1491,7 @@ impl FramebufferObject {
             depth: None,
             stencil: None,
             target: empty_target(),
+            msaa_slices: Vec::new(),
             draw_buffers,
             read_buffer: ReadBuffer::Default,
             draw_buffers_explicit: false,
@@ -1916,7 +1926,7 @@ pub(super) fn renderbuffer_bytes(renderbuffer: &RenderbufferObject) -> usize {
 
 /// Retained bytes of one framebuffer entry: the object itself plus its shadow target.
 pub(super) fn framebuffer_bytes(framebuffer: &FramebufferObject) -> usize {
-    size_of::<FramebufferObject>() + framebuffer.target.byte_size()
+    size_of::<FramebufferObject>() + framebuffer.target_byte_size()
 }
 
 /// Object plus its two boxed sampler-unit tables, charged when a program is created.

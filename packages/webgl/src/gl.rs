@@ -13,6 +13,7 @@ mod compressed_textures;
 mod draw;
 mod format_validation;
 mod framebuffers;
+mod msaa;
 mod prelude;
 mod program_slab;
 mod programs;

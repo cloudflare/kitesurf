@@ -56,6 +56,11 @@ pub(super) fn context(api: GlApi) -> GlContext {
 /// Test-only scan of the object graph, used to prove the O(1) counter stays exact.
 pub(super) fn scan_memory(ctx: &GlContext) -> usize {
     let mut total = ctx.default_target.byte_size();
+    total += ctx
+        .default_msaa_slices
+        .iter()
+        .map(RenderTarget::byte_size)
+        .sum::<usize>();
     total += ctx.buffers.values().map(buffer_bytes).sum::<usize>();
     total += ctx.textures.values().map(texture_bytes).sum::<usize>();
     total += ctx.texture_zero_levels.len() * TEXTURE_ZERO_ENTRY_BYTES;

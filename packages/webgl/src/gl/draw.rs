@@ -4,6 +4,7 @@
 
 //! Attribute resolution, draw entry points, dedup, and clip-cache keys.
 
+use super::msaa;
 use super::prelude::*;
 
 /// Per-call vertex cap, leaving room for a full 2048x2048 `gl_VertexID` point sweep
@@ -2696,6 +2697,20 @@ impl GlContext {
             self.sync_fbo_sampler_dependencies(pid);
         }
         self.refresh_draw_state();
+        let msaa_samples = if draw_fbo == 0 {
+            self.default_msaa_slices.len() as u32
+        } else {
+            self.bound_draw_samples().max(0) as u32
+        };
+        let coverage_enabled = self.is_enabled(constants::SAMPLE_COVERAGE);
+        let a2c_enabled = self.is_enabled(constants::SAMPLE_ALPHA_TO_COVERAGE);
+        let cov_mask = msaa::sample_coverage_mask(
+            msaa_samples,
+            coverage_enabled,
+            self.sample_coverage_value,
+            self.sample_coverage_invert,
+        );
+        let offsets = msaa::sample_offsets(msaa_samples);
         let vrs_viewport_ok =
             self.draw_state.viewport.w >= 128 && self.draw_state.viewport.h >= 128;
         // 2x2 VRS targets the presented default framebuffer; offscreen FBOs can be read back
@@ -2991,19 +3006,13 @@ impl GlContext {
             };
         let mut draw_oom = false;
         let is_default = draw_fbo == 0;
-        let state = &self.draw_state;
+        let base_state = self.draw_state;
+        let state = &base_state;
+        let mut need_default_resolve = false;
         let mut tf_staged_clip: Vec<f32> = Vec::new();
         let mut tf_staged_groups: Vec<(usize, usize, usize, usize)> = Vec::new();
         if cache_hit {
             // A clip-cache hit replays one static instance from the stored stream.
-            let target: &mut RenderTarget = if is_default {
-                &mut self.default_target
-            } else {
-                match self.framebuffers.get_mut(&draw_fbo) {
-                    Some(fbo) => &mut fbo.target,
-                    None => return,
-                }
-            };
             let (vertices, stride) = match cached_stream {
                 Some((index, stream)) => match self.clip_cache.entries.get(index) {
                     Some(entry) => {
@@ -3019,40 +3028,102 @@ impl GlContext {
                 },
                 None => (self.clip_verts.flat(), self.clip_verts.stride()),
             };
-            let vrs_rgba8_ok = target
-                .colors
-                .iter()
-                .flatten()
-                .all(|plane| plane.as_f32_slice().is_none());
-            self.rasterizer.set_vrs_2x2(
-                self.quality.vrs_2x2
-                    && vrs_rgba8_ok
-                    && vrs_fbo_ok
-                    && vrs_viewport_ok
-                    && target.width >= 128
-                    && target.height >= 128,
-            );
-            self.rasterizer.draw_primitives_cached(
-                primitive,
-                vertices,
-                stride,
-                draw_program,
-                &program.fs_uniforms,
-                fs_sampler_set,
-                state,
-                target,
-                &mut self.fs_vm,
-                draw_kernel,
-            );
-            if self.rasterizer.last_draw_oom() {
-                draw_oom = true;
-            }
-            let passed_samples = target.samples_passed;
-            if passed_samples && self.occlusion_query_active {
-                self.samples_passed_counter = 1;
-            }
-            if is_default {
-                self.dirty = true;
+            if msaa_samples == 0 {
+                let target: &mut RenderTarget = if is_default {
+                    &mut self.default_target
+                } else {
+                    match self.framebuffers.get_mut(&draw_fbo) {
+                        Some(fbo) => &mut fbo.target,
+                        None => return,
+                    }
+                };
+                let vrs_rgba8_ok = target
+                    .colors
+                    .iter()
+                    .flatten()
+                    .all(|plane| plane.as_f32_slice().is_none());
+                self.rasterizer.set_vrs_2x2(
+                    self.quality.vrs_2x2
+                        && vrs_rgba8_ok
+                        && vrs_fbo_ok
+                        && vrs_viewport_ok
+                        && target.width >= 128
+                        && target.height >= 128,
+                );
+                self.rasterizer.draw_primitives_cached(
+                    primitive,
+                    vertices,
+                    stride,
+                    draw_program,
+                    &program.fs_uniforms,
+                    fs_sampler_set,
+                    state,
+                    target,
+                    &mut self.fs_vm,
+                    draw_kernel,
+                );
+                if self.rasterizer.last_draw_oom() {
+                    draw_oom = true;
+                }
+                let passed_samples = target.samples_passed;
+                if passed_samples && self.occlusion_query_active {
+                    self.samples_passed_counter = 1;
+                }
+                if is_default {
+                    self.dirty = true;
+                }
+            } else {
+                for s in 0..msaa_samples as usize {
+                    if (cov_mask >> s) & 1 == 0 {
+                        continue;
+                    }
+                    let mut slice_state = base_state;
+                    slice_state.sample_offset = offsets.get(s).copied().unwrap_or([0.0, 0.0]);
+                    slice_state.alpha_to_coverage_threshold =
+                        a2c_enabled.then(|| msaa::alpha_to_coverage_threshold(msaa_samples, s));
+                    let target: &mut RenderTarget = if is_default {
+                        let Some(target) = self.default_msaa_slices.get_mut(s) else {
+                            continue;
+                        };
+                        target
+                    } else {
+                        let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) else {
+                            break;
+                        };
+                        if s == 0 {
+                            &mut fbo.target
+                        } else {
+                            let Some(target) = fbo.msaa_slices.get_mut(s - 1) else {
+                                continue;
+                            };
+                            target
+                        }
+                    };
+                    self.rasterizer.set_vrs_2x2(false);
+                    self.rasterizer.draw_primitives_cached(
+                        primitive,
+                        vertices,
+                        stride,
+                        draw_program,
+                        &program.fs_uniforms,
+                        fs_sampler_set,
+                        &slice_state,
+                        target,
+                        &mut self.fs_vm,
+                        draw_kernel,
+                    );
+                    if self.rasterizer.last_draw_oom() {
+                        draw_oom = true;
+                    }
+                    let passed_samples = target.samples_passed;
+                    if passed_samples && self.occlusion_query_active {
+                        self.samples_passed_counter = 1;
+                    }
+                }
+                if is_default {
+                    need_default_resolve = true;
+                    self.dirty = true;
+                }
             }
         } else {
             let indexed_triangles = dedup.is_some() && primitive == PrimitiveMode::Triangles;
@@ -3194,69 +3265,145 @@ impl GlContext {
                     // only pay for before the rasterizer dropped it anyway.
                     Self::reject_triangle_verts(&mut self.clip_verts, state, draw_height);
                 }
-                let target: &mut RenderTarget = if is_default {
-                    &mut self.default_target
-                } else {
-                    match self.framebuffers.get_mut(&draw_fbo) {
-                        Some(fbo) => &mut fbo.target,
-                        None => return,
+                if msaa_samples == 0 {
+                    let target: &mut RenderTarget = if is_default {
+                        &mut self.default_target
+                    } else {
+                        match self.framebuffers.get_mut(&draw_fbo) {
+                            Some(fbo) => &mut fbo.target,
+                            None => return,
+                        }
+                    };
+                    let vrs_rgba8_ok = target
+                        .colors
+                        .iter()
+                        .flatten()
+                        .all(|plane| plane.as_f32_slice().is_none());
+                    self.rasterizer.set_vrs_2x2(
+                        self.quality.vrs_2x2
+                            && vrs_rgba8_ok
+                            && vrs_fbo_ok
+                            && vrs_viewport_ok
+                            && target.width >= 128
+                            && target.height >= 128,
+                    );
+                    if indexed_triangles {
+                        self.rasterizer.draw_indexed_triangles_with(
+                            self.unique_verts.flat(),
+                            self.unique_verts.stride(),
+                            &self.dedup_remapped,
+                            self.used_verts.len(),
+                            group as usize,
+                            draw_program,
+                            &program.fs_uniforms,
+                            fs_sampler_set,
+                            state,
+                            target,
+                            &mut self.fs_vm,
+                            draw_kernel,
+                        );
+                    } else {
+                        let (vertices, stride) = (self.clip_verts.flat(), self.clip_verts.stride());
+                        self.rasterizer.draw_primitives_cached(
+                            primitive,
+                            vertices,
+                            stride,
+                            draw_program,
+                            &program.fs_uniforms,
+                            fs_sampler_set,
+                            state,
+                            target,
+                            &mut self.fs_vm,
+                            draw_kernel,
+                        );
                     }
-                };
-                let vrs_rgba8_ok = target
-                    .colors
-                    .iter()
-                    .flatten()
-                    .all(|plane| plane.as_f32_slice().is_none());
-                self.rasterizer.set_vrs_2x2(
-                    self.quality.vrs_2x2
-                        && vrs_rgba8_ok
-                        && vrs_fbo_ok
-                        && vrs_viewport_ok
-                        && target.width >= 128
-                        && target.height >= 128,
-                );
-                if indexed_triangles {
-                    self.rasterizer.draw_indexed_triangles_with(
-                        self.unique_verts.flat(),
-                        self.unique_verts.stride(),
-                        &self.dedup_remapped,
-                        self.used_verts.len(),
-                        group as usize,
-                        draw_program,
-                        &program.fs_uniforms,
-                        fs_sampler_set,
-                        state,
-                        target,
-                        &mut self.fs_vm,
-                        draw_kernel,
-                    );
+                    if self.rasterizer.last_draw_oom() {
+                        draw_oom = true;
+                    }
+                    let passed_samples = target.samples_passed;
+                    if passed_samples && self.occlusion_query_active {
+                        self.samples_passed_counter = 1;
+                    }
+                    if is_default {
+                        self.dirty = true;
+                    }
                 } else {
-                    let (vertices, stride) = (self.clip_verts.flat(), self.clip_verts.stride());
-                    self.rasterizer.draw_primitives_cached(
-                        primitive,
-                        vertices,
-                        stride,
-                        draw_program,
-                        &program.fs_uniforms,
-                        fs_sampler_set,
-                        state,
-                        target,
-                        &mut self.fs_vm,
-                        draw_kernel,
-                    );
-                }
-                if self.rasterizer.last_draw_oom() {
-                    draw_oom = true;
-                }
-                let passed_samples = target.samples_passed;
-                if passed_samples && self.occlusion_query_active {
-                    self.samples_passed_counter = 1;
-                }
-                if is_default {
-                    self.dirty = true;
+                    for s in 0..msaa_samples as usize {
+                        if (cov_mask >> s) & 1 == 0 {
+                            continue;
+                        }
+                        let mut slice_state = base_state;
+                        slice_state.sample_offset = offsets.get(s).copied().unwrap_or([0.0, 0.0]);
+                        slice_state.alpha_to_coverage_threshold =
+                            a2c_enabled.then(|| msaa::alpha_to_coverage_threshold(msaa_samples, s));
+                        let target: &mut RenderTarget = if is_default {
+                            let Some(target) = self.default_msaa_slices.get_mut(s) else {
+                                continue;
+                            };
+                            target
+                        } else {
+                            let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) else {
+                                break;
+                            };
+                            if s == 0 {
+                                &mut fbo.target
+                            } else {
+                                let Some(target) = fbo.msaa_slices.get_mut(s - 1) else {
+                                    continue;
+                                };
+                                target
+                            }
+                        };
+                        self.rasterizer.set_vrs_2x2(false);
+                        if indexed_triangles {
+                            self.rasterizer.draw_indexed_triangles_with(
+                                self.unique_verts.flat(),
+                                self.unique_verts.stride(),
+                                &self.dedup_remapped,
+                                self.used_verts.len(),
+                                group as usize,
+                                draw_program,
+                                &program.fs_uniforms,
+                                fs_sampler_set,
+                                &slice_state,
+                                target,
+                                &mut self.fs_vm,
+                                draw_kernel,
+                            );
+                        } else {
+                            let (vertices, stride) =
+                                (self.clip_verts.flat(), self.clip_verts.stride());
+                            self.rasterizer.draw_primitives_cached(
+                                primitive,
+                                vertices,
+                                stride,
+                                draw_program,
+                                &program.fs_uniforms,
+                                fs_sampler_set,
+                                &slice_state,
+                                target,
+                                &mut self.fs_vm,
+                                draw_kernel,
+                            );
+                        }
+                        if self.rasterizer.last_draw_oom() {
+                            draw_oom = true;
+                        }
+                        let passed_samples = target.samples_passed;
+                        if passed_samples && self.occlusion_query_active {
+                            self.samples_passed_counter = 1;
+                        }
+                    }
+                    if is_default {
+                        need_default_resolve = true;
+                        self.dirty = true;
+                    }
                 }
                 done += group;
             }
+        }
+        if need_default_resolve {
+            self.resolve_default_msaa();
         }
         if tf_capture {
             let bound = self.bound_transform_feedback;
