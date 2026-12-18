@@ -25,8 +25,20 @@ struct Unroll {
 
 impl Compiler {
     pub(crate) fn block(&mut self) -> Result<(), String> {
+        self.block_scoped(true)
+    }
+
+    /// A braced block that shares the enclosing scope, as a `for`/`while` body or a function
+    /// body does with its loop declarations and parameters.
+    pub(super) fn shared_block(&mut self) -> Result<(), String> {
+        self.block_scoped(false)
+    }
+
+    fn block_scoped(&mut self, new_scope: bool) -> Result<(), String> {
         self.toks.expect(&Tok::LBrace)?;
-        self.b.push_scope();
+        if new_scope {
+            self.b.push_scope();
+        }
         self.push_precision_scope();
         let mut gates = Vec::new();
         while *self.toks.peek() != Tok::RBrace && !self.toks.at_end() {
@@ -42,7 +54,9 @@ impl Compiler {
         }
         self.toks.expect(&Tok::RBrace)?;
         self.pop_precision_scope();
-        self.b.pop_scope();
+        if new_scope {
+            self.b.pop_scope();
+        }
         Ok(())
     }
 
@@ -161,10 +175,17 @@ impl Compiler {
             _ => false,
         };
         let start = self.toks.pos;
+        let call = matches!(self.toks.tok(start), Tok::Ident(name)
+            if *self.toks.tok(start + 1) == Tok::LParen
+                && self.function_overloads(name).is_some());
         let v = self.expr()?;
         let assigned =
             (start..self.toks.pos).any(|i| super::expr::is_assignment_op(self.toks.tok(i)));
-        if matches!(v.ty, Ty::Struct { .. } | Ty::Array { .. }) && !assigned && !constructor {
+        if matches!(v.ty, Ty::Struct { .. } | Ty::Array { .. })
+            && !assigned
+            && !constructor
+            && !call
+        {
             return Err(format!(
                 "a {} value cannot stand alone as a statement",
                 v.ty
@@ -180,10 +201,36 @@ impl Compiler {
         if Self::is_qualifier(word.as_bytes(), self.version) {
             return Ok(true);
         }
-        Ok(
-            matches!(self.toks.peek_at(1), Tok::Ident(_) | Tok::Semi | Tok::Comma)
-                && self.try_type_named(word)?.is_some(),
-        )
+        if self.try_type_named(word)?.is_none() {
+            return Ok(false);
+        }
+        if matches!(self.toks.peek_at(1), Tok::Ident(_) | Tok::Semi | Tok::Comma) {
+            return Ok(true);
+        }
+        if *self.toks.peek_at(1) == Tok::LBracket {
+            let mut i = self.toks.pos + 1;
+            let mut depth = 0i32;
+            loop {
+                match self.toks.tok(i) {
+                    Tok::LBracket => depth += 1,
+                    Tok::RBracket => {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    Tok::Eof => return Ok(false),
+                    _ => {}
+                }
+                i += 1;
+            }
+            return Ok(matches!(
+                self.toks.tok(i),
+                Tok::Ident(_) | Tok::Semi | Tok::Comma
+            ));
+        }
+        Ok(false)
     }
 
     /// `[const] type name [= init] {, name [= init]};`
@@ -212,6 +259,7 @@ impl Compiler {
             }
             _ => return self.toks.expect_ident().map(|_| ()),
         };
+        let type_suffix = self.type_array_suffix()?;
         let leading_comma = self.toks.eat(&Tok::Comma);
         if !leading_comma && self.toks.eat(&Tok::Semi) {
             return Ok(());
@@ -219,8 +267,13 @@ impl Compiler {
         loop {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version, self.ident_limit)?;
+            self.check_redeclare(&name)?;
+            if self.function_name_taken(&name) {
+                return Err(format!("'{name}' is already a function"));
+            }
             let suffix = self.array_suffix()?;
-            let needs_len = matches!(suffix, ArraySuffix::Unsized);
+            let needs_len = matches!(suffix, ArraySuffix::Unsized)
+                || matches!(type_suffix, ArraySuffix::Unsized);
             let saved_sequence = self.sequence_non_const;
             self.sequence_non_const = false;
             let mut init_start = self.toks.pos;
@@ -243,8 +296,12 @@ impl Compiler {
                     self.validate_const_initializer(init_start, init_end, &name)?;
                 }
             }
-            let (ty, _) = self.apply_array(&base, suffix, init.as_ref())?;
+            let (ty, _, _) =
+                self.declarator_type(&base, type_suffix, suffix, init.as_ref(), &name)?;
             self.check_lanes(&ty, || format!("'{name}'"))?;
+            if let Some(v) = &init {
+                self.check_int_signedness(v, unsigned, &format!("'{name}'"))?;
+            }
             let val = match init {
                 Some(v) => self
                     .b
@@ -277,10 +334,62 @@ impl Compiler {
     }
 
     fn condition(&mut self) -> Result<u16, String> {
-        self.toks.expect(&Tok::LParen)?;
-        let c = self.expr()?;
-        self.toks.expect(&Tok::RParen)?;
+        let c = self.paren_condition()?;
         self.b.truth(&c)
+    }
+
+    fn paren_condition(&mut self) -> Result<Val, String> {
+        self.toks.expect(&Tok::LParen)?;
+        let c = self.condition_value()?;
+        self.toks.expect(&Tok::RParen)?;
+        Ok(c)
+    }
+
+    /// A condition expression, or an ESSL 3.00 `bool name = init` condition declaration
+    /// bound in the current scope.
+    fn condition_value(&mut self) -> Result<Val, String> {
+        if self.version == Version::Essl300 && self.is_declaration_start()? {
+            return self.condition_declaration();
+        }
+        let c = self.expr()?;
+        if c.ty.kind() != Kind::Bool || !c.ty.is_scalar() {
+            return Err(err_loop_condition(&c.ty));
+        }
+        Ok(c)
+    }
+
+    fn condition_declaration(&mut self) -> Result<Val, String> {
+        let quals = self.qualifiers()?;
+        if quals.uniform || quals.input || quals.output || quals.attribute || quals.varying {
+            return Err("storage qualifiers are not allowed in a condition".into());
+        }
+        let type_name = self.toks.expect_ident()?;
+        let base = self.type_named(&type_name)?;
+        let _ = self.resolve_precision(&type_name, &base, quals.precision)?;
+        let type_suffix = self.type_array_suffix()?;
+        let name = self.toks.expect_ident()?;
+        validate_user_ident(&name, self.version, self.ident_limit)?;
+        self.check_redeclare(&name)?;
+        let name_suffix = self.array_suffix()?;
+        let (ty, _, _) = self.declarator_type(&base, type_suffix, name_suffix, None, &name)?;
+        if ty.kind() != Kind::Bool || !ty.is_scalar() {
+            return Err(err_loop_condition(&ty));
+        }
+        self.toks.expect(&Tok::Eq)?;
+        let value = self.assign()?;
+        if value.ty.kind() != Kind::Bool || !value.ty.is_scalar() {
+            return Err(err_loop_condition(&value.ty));
+        }
+        let binding = self.b.declare(name, value, !quals.constant);
+        Ok(binding.value())
+    }
+
+    fn loop_body(&mut self) -> Result<(), String> {
+        if *self.toks.peek() == Tok::LBrace {
+            self.shared_block()
+        } else {
+            self.stmt()
+        }
     }
 
     fn if_stmt(&mut self) -> Result<(), String> {
@@ -342,11 +451,18 @@ impl Compiler {
 
         let top = self.b.loop_top();
         self.toks.pos = cond_at;
+        let cond_gate = looping.map(|f| {
+            let flag = self.b.flag_val(f).lane(0);
+            self.b.begin_if(flag)
+        });
         let cond = if *self.toks.peek() == Tok::Semi {
             None
         } else {
-            Some(self.expr()?)
+            Some(self.condition_value()?)
         };
+        if let Some(gate) = cond_gate {
+            self.b.end_if(gate);
+        }
         let l = self.begin_loop(top, cond, looping)?;
         let iterating = continues.then(|| self.b.new_flag(true));
         self.loops.push(LoopFrame { looping, iterating });
@@ -357,7 +473,7 @@ impl Compiler {
             self.b.rearm_flag(flag);
         }
         self.toks.pos = body_at;
-        self.scoped_stmt()?;
+        self.loop_body()?;
         self.pop_loop();
         if step_at < close {
             let after_body = self.toks.pos;
@@ -710,10 +826,16 @@ impl Compiler {
         self.advance();
         let close = self.closing_paren(self.toks.pos + 1)?;
         let (looping, continues) = self.loop_flags(close + 1)?;
+        self.b.push_scope();
         let top = self.b.loop_top();
-        self.toks.expect(&Tok::LParen)?;
-        let cond = self.expr()?;
-        self.toks.expect(&Tok::RParen)?;
+        let cond_gate = looping.map(|f| {
+            let flag = self.b.flag_val(f).lane(0);
+            self.b.begin_if(flag)
+        });
+        let cond = self.paren_condition()?;
+        if let Some(gate) = cond_gate {
+            self.b.end_if(gate);
+        }
         let l = self.begin_loop(top, Some(cond), looping)?;
         let iterating = continues.then(|| self.b.new_flag(true));
         self.loops.push(LoopFrame { looping, iterating });
@@ -721,9 +843,10 @@ impl Compiler {
         if let Some(flag) = iterating {
             self.b.rearm_flag(flag);
         }
-        self.scoped_stmt()?;
+        self.loop_body()?;
         self.pop_loop();
         self.b.end_loop(l);
+        self.b.pop_scope();
         Ok(())
     }
 
@@ -731,6 +854,7 @@ impl Compiler {
     fn do_stmt(&mut self) -> Result<(), String> {
         self.advance();
         let (looping, continues) = self.loop_flags(self.toks.pos)?;
+        self.b.push_scope();
         let go = self.b.new_flag(true);
         let top = self.b.loop_top();
         let go_val = self.b.flag_val(go);
@@ -741,18 +865,26 @@ impl Compiler {
         if let Some(flag) = iterating {
             self.b.rearm_flag(flag);
         }
-        self.scoped_stmt()?;
+        self.loop_body()?;
         self.pop_loop();
         if !self.toks.eat_ident("while") {
             return Err("expected 'while' after the do body".into());
         }
-        let cond = self.condition()?;
-        let cond_val = self.b.flag_val(cond);
+        let cond_gate = looping.map(|f| {
+            let flag = self.b.flag_val(f).lane(0);
+            self.b.begin_if(flag)
+        });
+        let cond = self.paren_condition()?;
+        let cond_val = cond;
         let go_val = self.b.flag_val(go);
         let place = self.b.place_of(&go_val);
         self.b.store(&place, &cond_val)?;
+        if let Some(gate) = cond_gate {
+            self.b.end_if(gate);
+        }
         self.toks.expect(&Tok::Semi)?;
         self.b.end_loop(l);
+        self.b.pop_scope();
         Ok(())
     }
 
@@ -764,7 +896,7 @@ impl Compiler {
         self.toks.expect(&Tok::LParen)?;
         let scrutinee = self.expr()?;
         self.toks.expect(&Tok::RParen)?;
-        if scrutinee.ty.kind() == Kind::Bool || !scrutinee.ty.is_scalar() {
+        if scrutinee.ty.kind() != Kind::Int || !scrutinee.ty.is_scalar() {
             return Err(format!(
                 "switch needs a scalar integer, found {}",
                 scrutinee.ty
@@ -859,6 +991,11 @@ impl Compiler {
         }
         if labels.is_empty() && open + 1 < close {
             return Err("statements are not allowed before the first case label".into());
+        }
+        if let Some(last) = labels.last() {
+            if last.body_start == close {
+                return Err("a switch label must be followed by a statement".into());
+            }
         }
         Ok(labels)
     }
@@ -1269,9 +1406,15 @@ impl Compiler {
             .ok_or("missing call frame")?
             .ret_ty
             .clone();
+        let ret_unsigned = self.frames.last().is_some_and(|f| f.ret_unsigned);
         let value = match (value, &ret_ty) {
             (Some(v), Some(ty)) => {
                 let name = self.frames.last().map_or("", |f| f.name.as_str());
+                if ty.kind() == Kind::Int && self.is_unsigned(&v) != ret_unsigned {
+                    return Err(format!(
+                        "returning from '{name}' mixes signed and unsigned integer types"
+                    ));
+                }
                 Some(
                     self.b
                         .coerce(&v, ty)

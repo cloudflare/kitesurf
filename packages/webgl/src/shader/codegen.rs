@@ -260,12 +260,24 @@ impl Binding {
     }
 }
 
-/// An assignable location: registers of a variable, optionally narrowed to one element or
-/// column chosen at run time by `index`.
+/// One step of a `Place` path relative to the selected value before it.
+#[derive(Clone)]
+enum PlaceStep {
+    /// Static lane slice of the current value.
+    Part { offset: usize, ty: Ty },
+    /// Element or column selected at run time by a scalar index.
+    Index(Val),
+    /// Component picks of the current vector value.
+    Swizzle { picks: Vec<usize>, ty: Ty },
+}
+
+/// An assignable location: a value's registers plus a path of static slices and dynamic
+/// element indices applied to it.
 #[derive(Clone)]
 pub struct Place {
-    target: Val,
-    index: Option<Val>,
+    root: Val,
+    steps: Vec<PlaceStep>,
+    ty: Ty,
     /// The mask depth of the variable's declaration.
     depth: usize,
 }
@@ -273,20 +285,20 @@ pub struct Place {
 impl Place {
     /// The place as a mutable binding, for an `out` parameter; `None` if dynamically indexed.
     pub fn as_binding(&self) -> Option<Binding> {
-        self.index.is_none().then_some(Binding {
-            val: self.target.clone(),
+        self.steps.is_empty().then_some(Binding {
+            val: self.root.clone(),
             mutable: true,
             depth: self.depth,
         })
     }
 
     pub fn ty(&self) -> Ty {
-        match (&self.index, &self.target.ty) {
-            (None, ty) => ty.clone(),
-            (Some(_), ty) => element_shape(ty)
-                .map(|(_, e)| e)
-                .unwrap_or_else(|_| ty.clone()),
-        }
+        self.ty.clone()
+    }
+
+    /// The first registers the path starts from, used for signedness checks.
+    pub fn root(&self) -> &Val {
+        &self.root
     }
 }
 
@@ -555,7 +567,22 @@ impl Builder {
 
     pub fn const_bool(&mut self, b: bool) -> Val {
         let reg = self.const_bits(if b { u32::MAX } else { 0 });
+        self.const_vals.insert(reg, if b { 1.0 } else { 0.0 });
         Val::new(Ty::BOOL, Origin::Fixed, &[reg])
+    }
+
+    /// Compile-time values of each lane, when all are known constants.
+    pub(crate) fn const_lanes(&self, v: &Val) -> Option<Vec<f32>> {
+        v.lanes()
+            .iter()
+            .map(|&r| self.const_vals.get(&r).copied())
+            .collect()
+    }
+
+    pub(crate) fn record_const_lanes(&mut self, v: &Val, values: &[f32]) {
+        for (&r, &value) in v.lanes().iter().zip(values) {
+            self.const_vals.insert(r, value);
+        }
     }
 
     /// The value of a scalar constant, as known at compile time.
@@ -885,7 +912,7 @@ impl Builder {
     /// Explicit conversion between kinds, as in `float(b)`, `int(x)` or `bool(i)`.
     pub fn convert(&mut self, v: &Val, kind: Kind) -> Val {
         let ty = v.ty.with_kind(kind);
-        match (v.ty.kind(), kind) {
+        let out = match (v.ty.kind(), kind) {
             (Kind::Float, Kind::Float) | (Kind::Int, Kind::Int) | (Kind::Bool, Kind::Bool) => {
                 v.clone()
             }
@@ -909,7 +936,27 @@ impl Builder {
                     b: zero,
                 })
             }
+        };
+        if let Some(values) = self.const_lanes(v) {
+            if out.lanes() != v.lanes() || out.lanes().iter().zip(v.lanes()).any(|(a, b)| a != b) {
+                let converted: Vec<f32> = values
+                    .iter()
+                    .map(|&x| match kind {
+                        Kind::Float => x,
+                        Kind::Int => x.trunc(),
+                        Kind::Bool => {
+                            if x != 0.0 {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        }
+                    })
+                    .collect();
+                self.record_const_lanes(&out, &converted);
+            }
         }
+        out
     }
 
     /// A type constructor: `vec3(x)`, `vec4(v.xy, 0.0, 1.0)`, `mat2(c, -s, s, c)`,
@@ -1125,9 +1172,11 @@ impl Builder {
         if !binding.mutable {
             return Err(err_read_only(name));
         }
+        let root = binding.value();
         Ok(Place {
-            target: binding.value(),
-            index: None,
+            ty: root.ty.clone(),
+            root,
+            steps: Vec::new(),
             depth: binding.depth,
         })
     }
@@ -1136,106 +1185,200 @@ impl Builder {
     /// Stores to it keep inactive lanes inside any branch or loop.
     pub fn place_of(&self, v: &Val) -> Place {
         Place {
-            target: v.clone(),
-            index: None,
+            root: v.clone(),
+            steps: Vec::new(),
+            ty: v.ty.clone(),
             depth: 0,
         }
     }
 
     pub fn place_swizzle(&self, place: &Place, selector: &str) -> Result<Place, String> {
-        if place.index.is_some() {
-            return Err(err_dynamic_swizzle_target());
+        if place.steps.is_empty() {
+            let target = self.swizzle(&place.root, selector)?;
+            let lanes = target.lanes();
+            if (1..lanes.len()).any(|i| lanes[..i].contains(&lanes[i])) {
+                return Err(err_repeated_swizzle(selector));
+            }
+            return Ok(Place {
+                ty: target.ty.clone(),
+                root: target,
+                steps: Vec::new(),
+                depth: place.depth,
+            });
         }
-        let target = self.swizzle(&place.target, selector)?;
-        let lanes = target.lanes();
-        if (1..lanes.len()).any(|i| lanes[..i].contains(&lanes[i])) {
+        let Ty::Vec(kind, n) = place.ty else {
+            return Err(err_cannot_swizzle(&place.ty));
+        };
+        let picks = swizzle_indices(selector, n)?;
+        if (1..picks.len()).any(|i| picks[..i].contains(&picks[i])) {
             return Err(err_repeated_swizzle(selector));
         }
+        let ty = Ty::Vec(kind, picks.len() as u8);
+        let mut steps = place.steps.clone();
+        steps.push(PlaceStep::Swizzle {
+            picks,
+            ty: ty.clone(),
+        });
         Ok(Place {
-            target,
-            index: None,
+            root: place.root.clone(),
+            steps,
+            ty,
             depth: place.depth,
         })
     }
 
     pub fn place_field(&self, place: &Place, name: &str) -> Result<Place, String> {
-        if place.index.is_some() {
-            return Err(err_dynamic_field_target());
+        if place.steps.is_empty() {
+            let (ty, offset) = self.field_of(&place.root.ty, name)?;
+            let target = place
+                .root
+                .try_part(ty.clone(), offset)
+                .ok_or_else(|| err_field_outside(name, &place.root.ty))?;
+            return Ok(Place {
+                ty,
+                root: target,
+                steps: Vec::new(),
+                depth: place.depth,
+            });
         }
-        let (ty, offset) = self.field_of(&place.target.ty, name)?;
-        let target = place
-            .target
-            .try_part(ty, offset)
-            .ok_or_else(|| err_field_outside(name, &place.target.ty))?;
+        let (ty, offset) = self.field_of(&place.ty, name)?;
+        let mut steps = place.steps.clone();
+        steps.push(PlaceStep::Part {
+            offset,
+            ty: ty.clone(),
+        });
         Ok(Place {
-            target,
-            index: None,
+            root: place.root.clone(),
+            steps,
+            ty,
             depth: place.depth,
         })
     }
 
     pub fn place_index(&mut self, place: &Place, index: &Val) -> Result<Place, String> {
-        if place.index.is_some() {
-            return Err(err_dynamic_index_target());
-        }
-        let (count, elem) = element_shape(&place.target.ty)?;
+        let (count, elem) = element_shape(&place.ty)?;
         match self.const_value(index) {
             Some(i) if (i as usize) < count => {
-                let n = elem.lanes();
-                let target = place
-                    .target
-                    .try_part(elem, i as usize * n)
-                    .ok_or_else(|| err_index_out_of_range(i, &place.target.ty))?;
+                let offset = i as usize * elem.lanes();
+                if place.steps.is_empty() {
+                    let target = place
+                        .root
+                        .try_part(elem.clone(), offset)
+                        .ok_or_else(|| err_index_out_of_range(i, &place.root.ty))?;
+                    return Ok(Place {
+                        ty: target.ty.clone(),
+                        root: target,
+                        steps: Vec::new(),
+                        depth: place.depth,
+                    });
+                }
+                let mut steps = place.steps.clone();
+                steps.push(PlaceStep::Part {
+                    offset,
+                    ty: elem.clone(),
+                });
                 Ok(Place {
-                    target,
-                    index: None,
+                    root: place.root.clone(),
+                    steps,
+                    ty: elem,
                     depth: place.depth,
                 })
             }
-            Some(i) => Err(err_index_out_of_range(i, &place.target.ty)),
-            None => Ok(Place {
-                target: place.target.clone(),
-                index: Some(index.clone()),
-                depth: place.depth,
-            }),
+            Some(i) => Err(err_index_out_of_range(i, &place.ty)),
+            None => {
+                let mut steps = place.steps.clone();
+                steps.push(PlaceStep::Index(index.clone()));
+                Ok(Place {
+                    root: place.root.clone(),
+                    steps,
+                    ty: elem,
+                    depth: place.depth,
+                })
+            }
         }
     }
 
     pub fn load(&mut self, place: &Place) -> Result<Val, String> {
-        match &place.index {
-            None => Ok(Val {
-                origin: Origin::Var,
-                ..place.target.clone()
-            }),
-            Some(index) => self.index(&place.target, index),
+        let base = Val {
+            origin: Origin::Var,
+            ..place.root.clone()
+        };
+        self.load_steps(&base, &place.steps)
+    }
+
+    fn load_steps(&mut self, base: &Val, steps: &[PlaceStep]) -> Result<Val, String> {
+        let mut cur = base.clone();
+        for step in steps {
+            cur = match step {
+                PlaceStep::Part { offset, ty } => cur
+                    .try_part(ty.clone(), *offset)
+                    .ok_or_else(|| err_index_out_of_range(*offset, &cur.ty))?,
+                PlaceStep::Index(index) => self.index(&cur, index)?,
+                PlaceStep::Swizzle { picks, ty } => {
+                    let lanes: Vec<u16> = picks.iter().map(|&i| cur.lane(i)).collect();
+                    Val::owned(ty.clone(), cur.origin.shared(), lanes)
+                }
+            };
         }
+        Ok(cur)
     }
 
     /// `place = rhs`, keeping inactive lanes when masked.
     pub fn store(&mut self, place: &Place, rhs: &Val) -> Result<(), String> {
         let rhs = self.coerce(rhs, &place.ty())?;
-        let Some(index) = place.index.as_ref() else {
-            self.assign_lanes(place.target.lanes(), &rhs, place.depth);
+        self.store_steps(&place.root, &place.steps, &rhs, place.depth)
+    }
+
+    fn store_steps(
+        &mut self,
+        base: &Val,
+        steps: &[PlaceStep],
+        rhs: &Val,
+        depth: usize,
+    ) -> Result<(), String> {
+        let Some((step, rest)) = steps.split_first() else {
+            self.assign_lanes(base.lanes(), rhs, depth);
             return Ok(());
         };
-        let (count, elem) = element_shape(&place.target.ty)?;
-        for k in 0..count {
-            let old = place
-                .target
-                .try_part(elem.clone(), k * elem.lanes())
-                .ok_or_else(|| err_index_out_of_range(k, &place.target.ty))?;
-            let is_k = self.is_index(index, k)?;
-            let new = self.select(&is_k, &rhs, &old)?;
-            self.assign_lanes(old.lanes(), &new, place.depth);
+        match step {
+            PlaceStep::Part { offset, ty } => {
+                let sub = base
+                    .try_part(ty.clone(), *offset)
+                    .ok_or_else(|| err_index_out_of_range(*offset, &base.ty))?;
+                self.store_steps(&sub, rest, rhs, depth)
+            }
+            PlaceStep::Swizzle { picks, .. } => {
+                for (k, &pick) in picks.iter().enumerate() {
+                    let dst = base.lane(pick);
+                    let src = rhs.lane(k);
+                    if src != dst {
+                        let mov = self.mov(dst, src, depth);
+                        self.push(mov);
+                    }
+                }
+                Ok(())
+            }
+            PlaceStep::Index(index) => {
+                let (count, elem) = element_shape(&base.ty)?;
+                for k in 0..count {
+                    let elem_val = base
+                        .try_part(elem.clone(), k * elem.lanes())
+                        .ok_or_else(|| err_index_out_of_range(k, &base.ty))?;
+                    let old = self.load_steps(&elem_val, rest)?;
+                    let is_k = self.is_index(index, k)?;
+                    let new = self.select(&is_k, rhs, &old)?;
+                    self.store_steps(&elem_val, rest, &new, depth)?;
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// `place op= rhs`. Componentwise forms emit each lane's op right before its store, so the
     /// optimizer can fuse the pair into one masked op.
     pub fn compound_assign(&mut self, place: &Place, op: Arith, rhs: &Val) -> Result<(), String> {
         let current = self.load(place)?;
-        let componentwise = place.index.is_none()
+        let componentwise = place.steps.is_empty()
             && current.ty.kind() != Kind::Bool
             && !(op == Arith::Div && current.ty.kind() == Kind::Int)
             && !(op == Arith::Mul
@@ -1345,29 +1488,17 @@ impl Builder {
             return Err(err_negate_aggregate(&v.ty));
         }
         let out = self.unary(v, |dst, src| Op::Neg { dst, src });
-        if let Some(vals) = v
-            .lanes()
-            .iter()
-            .map(|&r| self.const_vals.get(&r).copied())
-            .collect::<Option<Vec<f32>>>()
-        {
-            for (&dst, val) in out.lanes().iter().zip(vals) {
-                self.const_vals.insert(dst, -val);
-            }
+        if let Some(vals) = self.const_lanes(v) {
+            let negated: Vec<f32> = vals.iter().map(|&val| -val).collect();
+            self.record_const_lanes(&out, &negated);
         }
         Ok(out)
     }
 
     /// Records constant results of elementary integer/float arithmetic so later compile-time
     /// checks (array sizes, texture offsets) see folded expressions.
-    fn record_arith_consts(&mut self, op: Arith, a: &Val, b: &Val, out: &Val) {
-        let values = |v: &Val| {
-            v.lanes()
-                .iter()
-                .map(|&r| self.const_vals.get(&r).copied())
-                .collect::<Option<Vec<f32>>>()
-        };
-        let (Some(av), Some(bv)) = (values(a), values(b)) else {
+    fn record_arith_consts(&mut self, op: Arith, a: &Val, b: &Val, out: &Val, int_kind: bool) {
+        let (Some(av), Some(bv)) = (self.const_lanes(a), self.const_lanes(b)) else {
             return;
         };
         let len = out.lanes().len();
@@ -1378,13 +1509,30 @@ impl Builder {
                 Arith::Add => x + y,
                 Arith::Sub => x - y,
                 Arith::Mul => x * y,
-                _ => return,
+                Arith::Div => {
+                    if y == 0.0 {
+                        return;
+                    }
+                    if int_kind {
+                        (x / y).trunc()
+                    } else {
+                        x / y
+                    }
+                }
+                Arith::Rem => {
+                    if y == 0.0 {
+                        return;
+                    }
+                    if int_kind {
+                        x - (x / y).trunc() * y
+                    } else {
+                        x % y
+                    }
+                }
             };
             vals.push(v);
         }
-        for (&dst, val) in out.lanes().iter().zip(vals) {
-            self.const_vals.insert(dst, val);
-        }
+        self.record_const_lanes(out, &vals);
     }
 
     pub fn arith(&mut self, op: Arith, a: &Val, b: &Val) -> Result<Val, String> {
@@ -1408,11 +1556,14 @@ impl Builder {
                 _ => {}
             }
         }
+        let int_kind = a.ty.kind() == Kind::Int;
         let v = self.zip(a, b, arith_op(op))?;
         if op == Arith::Div && v.ty.kind() == Kind::Int {
-            return Ok(self.unary(&v, |dst, src| Op::Trunc { dst, src }));
+            let q = self.unary(&v, |dst, src| Op::Trunc { dst, src });
+            self.record_arith_consts(op, a, b, &q, int_kind);
+            return Ok(q);
         }
-        self.record_arith_consts(op, a, b, &v);
+        self.record_arith_consts(op, a, b, &v, int_kind);
         Ok(v)
     }
 
@@ -1441,31 +1592,74 @@ impl Builder {
             Cmp::Ne => |dst, a, b| Op::Ne { dst, a, b },
         };
         let (a, b, ty) = self.unify(a, b)?;
-        Ok(self.emit_lanes(&ty.with_kind(Kind::Bool), |dst, l| {
+        let out = self.emit_lanes(&ty.with_kind(Kind::Bool), |dst, l| {
             op(dst, a.lane(l), b.lane(l))
-        }))
+        });
+        if let (Some(av), Some(bv)) = (self.const_lanes(&a), self.const_lanes(&b)) {
+            let mut vals = Vec::with_capacity(out.lanes().len());
+            for i in 0..out.lanes().len() {
+                let (x, y) = (av[i % av.len()], bv[i % bv.len()]);
+                let holds = match cmp {
+                    Cmp::Lt => x < y,
+                    Cmp::Le => x <= y,
+                    Cmp::Gt => x > y,
+                    Cmp::Ge => x >= y,
+                    Cmp::Eq => x == y,
+                    Cmp::Ne => x != y,
+                };
+                vals.push(if holds { 1.0 } else { 0.0 });
+            }
+            self.record_const_lanes(&out, &vals);
+        }
+        Ok(out)
     }
 
     pub fn and(&mut self, a: &Val, b: &Val) -> Result<Val, String> {
-        self.logic(a, b, |dst, a, b| Op::And { dst, a, b })
+        self.logic(a, b, true, |dst, a, b| Op::And { dst, a, b })
     }
 
     pub fn or(&mut self, a: &Val, b: &Val) -> Result<Val, String> {
-        self.logic(a, b, |dst, a, b| Op::Or { dst, a, b })
+        self.logic(a, b, false, |dst, a, b| Op::Or { dst, a, b })
     }
 
-    fn logic(&mut self, a: &Val, b: &Val, op: fn(u16, u16, u16) -> Op) -> Result<Val, String> {
+    fn logic(
+        &mut self,
+        a: &Val,
+        b: &Val,
+        is_and: bool,
+        op: fn(u16, u16, u16) -> Op,
+    ) -> Result<Val, String> {
         if a.ty.kind() != Kind::Bool || b.ty.kind() != Kind::Bool {
             return Err(err_logic_bools(&a.ty, &b.ty));
         }
-        self.zip(a, b, op)
+        let (a, b, ty) = self.unify(a, b)?;
+        let out = self.emit_lanes(&ty, |dst, l| op(dst, a.lane(l), b.lane(l)));
+        if let (Some(av), Some(bv)) = (self.const_lanes(&a), self.const_lanes(&b)) {
+            let mut vals = Vec::with_capacity(out.lanes().len());
+            for i in 0..out.lanes().len() {
+                let x = av[i % av.len()] != 0.0;
+                let y = bv[i % bv.len()] != 0.0;
+                let value = if is_and { x && y } else { x || y };
+                vals.push(if value { 1.0 } else { 0.0 });
+            }
+            self.record_const_lanes(&out, &vals);
+        }
+        Ok(out)
     }
 
     pub fn not(&mut self, v: &Val) -> Result<Val, String> {
         if v.ty.kind() != Kind::Bool {
             return Err(err_not_bool(&v.ty));
         }
-        Ok(self.unary(v, |dst, src| Op::Not { dst, src }))
+        let out = self.unary(v, |dst, src| Op::Not { dst, src });
+        if let Some(values) = self.const_lanes(v) {
+            let vals: Vec<f32> = values
+                .iter()
+                .map(|&x| if x != 0.0 { 0.0 } else { 1.0 })
+                .collect();
+            self.record_const_lanes(&out, &vals);
+        }
+        Ok(out)
     }
 
     /// `cond ? t : f` per component; a scalar condition applies to every component.
@@ -1478,12 +1672,30 @@ impl Builder {
             return Err(err_condition_match(&cond.ty, &ty));
         }
         let cond = self.broadcast(cond, &ty);
-        Ok(self.emit_lanes(&ty, |dst, l| Op::Select {
+        let out = self.emit_lanes(&ty, |dst, l| Op::Select {
             dst,
             cond: cond.lane(l),
             t: t.lane(l),
             f: f.lane(l),
-        }))
+        });
+        if let (Some(cv), Some(tv), Some(fv)) = (
+            self.const_lanes(&cond),
+            self.const_lanes(&t),
+            self.const_lanes(&f),
+        ) {
+            let mut vals = Vec::with_capacity(out.lanes().len());
+            for i in 0..out.lanes().len() {
+                let c = cv[i % cv.len()];
+                let value = if c != 0.0 {
+                    tv[i % tv.len()]
+                } else {
+                    fv[i % fv.len()]
+                };
+                vals.push(value);
+            }
+            self.record_const_lanes(&out, &vals);
+        }
+        Ok(out)
     }
 
     /// A scalar bool condition as a lane mask; GLSL ES requires a `bool`, not a number.
@@ -1507,7 +1719,32 @@ impl Builder {
         if a.ty.kind() != Kind::Int || b.ty.kind() != Kind::Int {
             return Err(err_bitwise_ints(&a.ty, &b.ty));
         }
-        self.zip(a, b, |dst, a, b| Op::BitBin { op, dst, a, b })
+        let (a_unified, b_unified, ty) = self.unify(a, b)?;
+        let out = self.emit_lanes(&ty, |dst, l| Op::BitBin {
+            op,
+            dst,
+            a: a_unified.lane(l),
+            b: b_unified.lane(l),
+        });
+        if let (Some(av), Some(bv)) = (self.const_lanes(a), self.const_lanes(b)) {
+            let mut vals = Vec::with_capacity(out.lanes().len());
+            for i in 0..out.lanes().len() {
+                let x = av[i % av.len()] as i32;
+                let y = bv[i % bv.len()] as i32;
+                let value = match op {
+                    crate::shader::ir::BitOp::And => x & y,
+                    crate::shader::ir::BitOp::Or => x | y,
+                    crate::shader::ir::BitOp::Xor => x ^ y,
+                    crate::shader::ir::BitOp::Shl => x.wrapping_shl((y & 31) as u32),
+                    crate::shader::ir::BitOp::Shr | crate::shader::ir::BitOp::UShr => {
+                        x.wrapping_shr((y & 31) as u32)
+                    }
+                };
+                vals.push(value as f32);
+            }
+            self.record_const_lanes(&out, &vals);
+        }
+        Ok(out)
     }
 
     // -- Vector and matrix math -------------------------------------------------------------
@@ -1885,24 +2122,6 @@ fn err_index_out_of_range(i: impl fmt::Display, ty: &Ty) -> String {
 #[inline(never)]
 fn err_read_only(name: &str) -> String {
     format!("cannot assign to '{name}': it is read-only")
-}
-
-#[cold]
-#[inline(never)]
-fn err_dynamic_swizzle_target() -> String {
-    "cannot swizzle a dynamically indexed assignment target".into()
-}
-
-#[cold]
-#[inline(never)]
-fn err_dynamic_field_target() -> String {
-    "cannot select a field of a dynamically indexed assignment target".into()
-}
-
-#[cold]
-#[inline(never)]
-fn err_dynamic_index_target() -> String {
-    "only the last index of an assignment target may be dynamic".into()
 }
 
 #[cold]

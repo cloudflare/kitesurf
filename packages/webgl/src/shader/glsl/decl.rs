@@ -74,6 +74,7 @@ impl Compiler {
                 }
                 _ => return self.toks.expect_ident().map(|_| ()),
             };
+            let type_suffix = self.type_array_suffix()?;
             if let Some(kind) = sampler_kind(type_name, self.version) {
                 if !quals.uniform {
                     return Err(format!("'{type_name}' can only be a uniform"));
@@ -81,44 +82,56 @@ impl Compiler {
                 if sampler_requires_es3(kind) {
                     self.require_es3_sampler(type_name)?;
                 }
-                self.sampler_uniform_declaration(type_name, kind, &quals)?;
+                self.sampler_uniform_declaration(type_name, kind, type_suffix, &quals)?;
                 continue;
             }
-            let ty = if type_name == "void" {
+            let base_ty = if type_name == "void" {
                 None
             } else {
                 Some(self.type_named(type_name)?)
             };
             if matches!(self.toks.peek(), Tok::Ident(_)) && *self.toks.peek_at(1) == Tok::LParen {
-                match &ty {
+                let ty = match base_ty {
                     None => {
+                        if type_suffix != ArraySuffix::None {
+                            return Err("a return type cannot be an array of void".into());
+                        }
                         if quals.precision.is_some() {
                             return Err("a precision qualifier cannot be used on 'void'".into());
                         }
+                        None
                     }
                     Some(ret) => {
-                        let _ = self.resolve_precision(type_name, ret, quals.precision)?;
+                        let _ = self.resolve_precision(type_name, &ret, quals.precision)?;
+                        let (ret, _, _) = self.declarator_type(
+                            &ret,
+                            type_suffix,
+                            ArraySuffix::None,
+                            None,
+                            "function",
+                        )?;
+                        Some(ret)
                     }
-                }
+                };
                 self.function(ty, Self::is_unsigned_name(type_name))?;
                 continue;
             }
-            let ty = ty.ok_or("variables cannot be void")?;
+            let ty = base_ty.ok_or("variables cannot be void")?;
             if quals.uniform {
-                self.uniform_declaration(type_name, &ty, &quals)?;
+                self.uniform_declaration(type_name, type_suffix, &ty, &quals)?;
             } else if quals.attribute || (quals.input && self.stage == ShaderStage::Vertex) {
                 self.require_es1_only_attribute()?;
-                self.attribute_declaration(type_name, &ty, &quals)?;
+                self.attribute_declaration(type_name, type_suffix, &ty, &quals)?;
             } else if (quals.varying && self.stage == ShaderStage::Vertex)
                 || (quals.output && self.stage == ShaderStage::Vertex)
             {
-                self.varying_out_declaration(type_name, &ty, &quals)?;
+                self.varying_out_declaration(type_name, type_suffix, &ty, &quals)?;
             } else if (quals.varying && self.stage == ShaderStage::Fragment)
                 || (quals.input && self.stage == ShaderStage::Fragment)
             {
-                self.varying_in_declaration(type_name, &ty, &quals)?;
+                self.varying_in_declaration(type_name, type_suffix, &ty, &quals)?;
             } else if quals.output && self.stage == ShaderStage::Fragment {
-                self.color_output_declaration(type_name, &ty, &quals)?;
+                self.color_output_declaration(type_name, type_suffix, &ty, &quals)?;
             } else {
                 self.toks.pos = start;
                 self.declaration(true)?;
@@ -135,20 +148,20 @@ impl Compiler {
         quals: &Qualifiers,
     ) -> Result<(), String> {
         if quals.uniform {
-            self.uniform_declaration(type_name, ty, quals)
+            self.uniform_declaration(type_name, ArraySuffix::None, ty, quals)
         } else if quals.attribute || (quals.input && self.stage == ShaderStage::Vertex) {
             self.require_es1_only_attribute()?;
-            self.attribute_declaration(type_name, ty, quals)
+            self.attribute_declaration(type_name, ArraySuffix::None, ty, quals)
         } else if (quals.varying && self.stage == ShaderStage::Vertex)
             || (quals.output && self.stage == ShaderStage::Vertex)
         {
-            self.varying_out_declaration(type_name, ty, quals)
+            self.varying_out_declaration(type_name, ArraySuffix::None, ty, quals)
         } else if (quals.varying && self.stage == ShaderStage::Fragment)
             || (quals.input && self.stage == ShaderStage::Fragment)
         {
-            self.varying_in_declaration(type_name, ty, quals)
+            self.varying_in_declaration(type_name, ArraySuffix::None, ty, quals)
         } else if quals.output && self.stage == ShaderStage::Fragment {
-            self.color_output_declaration(type_name, ty, quals)
+            self.color_output_declaration(type_name, ArraySuffix::None, ty, quals)
         } else {
             self.declare_struct_variables(ty, quals.constant, true)
         }
@@ -167,6 +180,14 @@ impl Compiler {
     fn function(&mut self, ret: Option<Ty>, ret_unsigned: bool) -> Result<(), String> {
         let name = self.toks.expect_ident()?;
         validate_user_ident(&name, self.version, self.ident_limit)?;
+        if crate::shader::builtins::is_builtin_function(&name) {
+            return Err(format!(
+                "'{name}' is a builtin function and cannot be redeclared"
+            ));
+        }
+        if !self.function_name_taken(&name) {
+            self.function_names.push(name.clone());
+        }
         self.toks.expect(&Tok::LParen)?;
         let mut params = Vec::new();
         if self.toks.is_ident("void") && *self.toks.peek_at(1) == Tok::RParen {
@@ -175,14 +196,39 @@ impl Compiler {
         while *self.toks.peek() != Tok::RParen && !self.toks.at_end() {
             let mut qual = ParamQual::In;
             let mut precision = None;
+            let mut seen_const = false;
+            let mut seen_storage = false;
+            let mut seen_precision = false;
             loop {
                 match self.toks.peek() {
-                    Tok::Ident(q) if q == "out" => qual = ParamQual::Out,
-                    Tok::Ident(q) if q == "inout" => qual = ParamQual::InOut,
-                    Tok::Ident(q) if q == "in" || q == "const" => {}
-                    Tok::Ident(q) if q == "highp" => precision = Some(Precision::Highp),
-                    Tok::Ident(q) if q == "mediump" => precision = Some(Precision::Mediump),
-                    Tok::Ident(q) if q == "lowp" => precision = Some(Precision::Lowp),
+                    Tok::Ident(q) if q == "const" => {
+                        if seen_const || seen_storage || seen_precision {
+                            return Err("parameter qualifiers are out of order".into());
+                        }
+                        seen_const = true;
+                    }
+                    Tok::Ident(q) if q == "in" || q == "out" || q == "inout" => {
+                        if seen_storage || seen_precision {
+                            return Err("parameter qualifiers are out of order".into());
+                        }
+                        seen_storage = true;
+                        qual = match q.as_bytes() {
+                            b"out" => ParamQual::Out,
+                            b"inout" => ParamQual::InOut,
+                            _ => ParamQual::In,
+                        };
+                    }
+                    Tok::Ident(q) if q == "highp" || q == "mediump" || q == "lowp" => {
+                        if seen_precision {
+                            return Err("parameter qualifiers are out of order".into());
+                        }
+                        seen_precision = true;
+                        precision = Some(match q.as_bytes() {
+                            b"highp" => Precision::Highp,
+                            b"mediump" => Precision::Mediump,
+                            _ => Precision::Lowp,
+                        });
+                    }
                     _ => break,
                 }
                 self.advance();
@@ -205,6 +251,7 @@ impl Compiler {
                 }
                 _ => return self.toks.expect_ident().map(|_| ()),
             };
+            let type_suffix = self.type_array_suffix()?;
             let sampler = sampler_kind(type_name, self.version);
             if let Some(kind) = sampler {
                 if sampler_requires_es3(kind) {
@@ -217,17 +264,16 @@ impl Compiler {
                     "a '{type_name}' parameter cannot be 'out' or 'inout'"
                 ));
             }
-            if sampler.is_some() && *self.toks.peek() == Tok::LBracket {
+            if sampler.is_some() && type_suffix != ArraySuffix::None {
                 return Err(format!("a '{type_name}' parameter cannot be an array"));
             }
-            let ty = if sampler.is_some() {
+            let base_ty = if sampler.is_some() {
                 Ty::INT
             } else {
                 let ty = self.type_named(type_name)?;
                 let _ = self.resolve_precision(type_name, &ty, precision)?;
                 ty
             };
-            let ty = self.with_array(ty)?;
             let name = match self.toks.peek() {
                 Tok::Ident(_) => {
                     let name = self.toks.expect_ident()?;
@@ -236,7 +282,22 @@ impl Compiler {
                 }
                 _ => String::new(),
             };
-            let ty = self.with_array(ty)?;
+            let name_suffix = if sampler.is_some() {
+                if *self.toks.peek() == Tok::LBracket {
+                    return Err(format!("a '{type_name}' parameter cannot be an array"));
+                }
+                ArraySuffix::None
+            } else {
+                self.array_suffix()?
+            };
+            if sampler.is_some() && type_suffix != ArraySuffix::None {
+                return Err(format!("a '{type_name}' parameter cannot be an array"));
+            }
+            let (ty, _, _) = if sampler.is_some() {
+                (base_ty, 1, false)
+            } else {
+                self.declarator_type(&base_ty, type_suffix, name_suffix, None, &name)?
+            };
             let unsigned = Self::is_unsigned_name(type_name);
             params.push(Param {
                 name,
@@ -265,8 +326,20 @@ impl Compiler {
             end,
         };
         if let Some((_, overloads)) = self.functions.iter_mut().find(|(n, _)| *n == key) {
+            let duplicate = overloads.iter().any(|old| {
+                old.params.len() == f.params.len()
+                    && old.params.iter().zip(&f.params).all(|(a, b)| {
+                        a.ty == b.ty && a.sampler == b.sampler && a.unsigned == b.unsigned
+                    })
+            });
+            if duplicate {
+                return Err(format!("redefinition of function '{}'", f.name));
+            }
             overloads.push(f);
         } else {
+            if self.b.lookup_ref(&key).is_some() || self.b.struct_named(&key).is_some() {
+                return Err(format!("'{key}' is already declared"));
+            }
             self.functions.push((key, vec![f]));
         }
         Ok(())
@@ -276,22 +349,34 @@ impl Compiler {
         self.require_es3("a uniform block")?;
         let block = self.toks.expect_ident()?;
         validate_user_ident(&block, self.version, self.ident_limit)?;
+        if self.uniform_block_names.iter().any(|name| name == &block) {
+            return Err(format!("uniform block '{block}' is already declared"));
+        }
         self.toks.expect(&Tok::LBrace)?;
         let block_row_major = quals.row_major.unwrap_or(false);
         let mut fields = Vec::new();
         let mut field_row_major = Vec::new();
+        let mut field_names = std::collections::HashSet::new();
         while *self.toks.peek() != Tok::RBrace && !self.toks.at_end() {
             let field_quals = self.qualifiers()?;
+            if field_quals.invariant {
+                return Err("'invariant' cannot qualify a uniform block member".into());
+            }
             let type_name = self.toks.expect_ident()?;
             let ty = self.type_named(&type_name)?;
             let precision = self.resolve_precision(&type_name, &ty, field_quals.precision)?;
             let unsigned = Self::is_unsigned_name(&type_name);
             let row_major = field_quals.row_major.unwrap_or(block_row_major);
-            let ty = self.with_array(ty)?;
+            let type_suffix = self.type_array_suffix()?;
             loop {
                 let field = self.toks.expect_ident()?;
                 validate_user_ident(&field, self.version, self.ident_limit)?;
-                let ty = self.with_array(ty.clone())?;
+                if !field_names.insert(field.clone()) {
+                    return Err(format!("duplicate uniform block member '{field}'"));
+                }
+                let name_suffix = self.array_suffix()?;
+                let (ty, _, _) =
+                    self.declarator_type(&ty, type_suffix, name_suffix, None, &field)?;
                 fields.push(StructFieldInit {
                     name: field,
                     ty,
@@ -311,6 +396,7 @@ impl Compiler {
             Tok::Ident(_) => {
                 let name = self.toks.expect_ident()?;
                 validate_user_ident(&name, self.version, self.ident_limit)?;
+                self.check_redeclare(&name)?;
                 let (len, is_array) = match self.array_suffix()? {
                     ArraySuffix::None => (1u32, false),
                     ArraySuffix::Sized(n) => (n, true),
@@ -325,7 +411,22 @@ impl Compiler {
             _ => (None, 1, false),
         };
         self.toks.expect(&Tok::Semi)?;
+        if instance.is_none() {
+            for field in &fields {
+                self.check_redeclare(&field.name)?;
+            }
+        }
+        self.uniform_block_names.push(block.clone());
         let block_ty = self.b.define_interface_block(&block, fields)?;
+        let signature = self.uniform_block_signature(
+            &block_ty,
+            block_row_major,
+            quals.std140,
+            is_array,
+            array_len,
+            &field_row_major,
+        );
+        self.uniform_blocks.push((block.clone(), signature));
         let layout = self.std140_block_layout(&block_ty, &field_row_major, block_row_major)?;
         let data_size = layout
             .size
@@ -430,6 +531,45 @@ impl Compiler {
             self.b.declare(instance, value, false);
         }
         Ok(())
+    }
+
+    /// Canonical block member and layout signature compared between shader stages.
+    fn uniform_block_signature(
+        &self,
+        block_ty: &Ty,
+        block_row_major: bool,
+        std140: bool,
+        is_array: bool,
+        array_len: u32,
+        field_row_major: &[bool],
+    ) -> String {
+        let mut sig = String::from(if std140 { "std140" } else { "default" });
+        sig.push(if block_row_major { 'R' } else { 'C' });
+        if is_array {
+            sig.push_str(&format!("[{array_len}]"));
+        }
+        sig.push('{');
+        if let Some(def) = self.b.struct_def(block_ty) {
+            for (index, field) in def.fields.iter().enumerate() {
+                sig.push_str(&field.name);
+                sig.push(':');
+                if field.unsigned && field.ty.kind() == Kind::Int {
+                    sig.push('u');
+                }
+                sig.push_str(&self.type_signature(&field.ty, true));
+                sig.push(':');
+                sig.push_str(precision_tag(field.precision));
+                sig.push(':');
+                let row_major = field_row_major
+                    .get(index)
+                    .copied()
+                    .unwrap_or(block_row_major);
+                sig.push(if row_major { 'R' } else { 'C' });
+                sig.push(';');
+            }
+        }
+        sig.push('}');
+        sig
     }
 
     /// std140 alignment and size of `ty`, in `f32` slots.
@@ -763,6 +903,7 @@ impl Compiler {
     fn uniform_declaration(
         &mut self,
         type_name: &str,
+        type_suffix: ArraySuffix,
         ty: &Ty,
         quals: &Qualifiers,
     ) -> Result<(), String> {
@@ -770,11 +911,24 @@ impl Compiler {
         loop {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version, self.ident_limit)?;
-            let array = self.array_suffix()?;
-            let is_array = matches!(array, ArraySuffix::Sized(_));
-            let (ty, len) = self.apply_array(ty, array, None)?;
-            self.check_lanes(&ty, || format!("uniform '{name}'"))?;
+            self.check_redeclare(&name)?;
+            let name_suffix = self.array_suffix()?;
             if let Some(kind) = sampler_kind(type_name, self.version) {
+                if type_suffix != ArraySuffix::None && name_suffix != ArraySuffix::None {
+                    return Err(format!("'{name}': arrays of arrays are not supported"));
+                }
+                let suffix = if type_suffix != ArraySuffix::None {
+                    type_suffix
+                } else {
+                    name_suffix
+                };
+                let (len, is_array) = match suffix {
+                    ArraySuffix::None => (1, false),
+                    ArraySuffix::Sized(n) => (n, true),
+                    ArraySuffix::Unsized => {
+                        return Err(format!("sampler array '{name}' needs a size"))
+                    }
+                };
                 self.sampler_uniform(
                     name,
                     kind,
@@ -783,6 +937,9 @@ impl Compiler {
                     self.resolve_sampler_precision(type_name, kind, quals.precision)?,
                 )?;
             } else {
+                let (ty, _len, _is_array) =
+                    self.declarator_type(ty, type_suffix, name_suffix, None, &name)?;
+                self.check_lanes(&ty, || format!("uniform '{name}'"))?;
                 if let Some(sig) = self.struct_type_signature(&ty, true) {
                     self.uniform_structs.push((name.clone(), sig));
                 }
@@ -804,13 +961,24 @@ impl Compiler {
         &mut self,
         type_name: &str,
         kind: SamplerKind,
+        type_suffix: ArraySuffix,
         quals: &Qualifiers,
     ) -> Result<(), String> {
         let precision = self.resolve_sampler_precision(type_name, kind, quals.precision)?;
         loop {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version, self.ident_limit)?;
-            let (len, is_array) = match self.array_suffix()? {
+            self.check_redeclare(&name)?;
+            let name_suffix = self.array_suffix()?;
+            if type_suffix != ArraySuffix::None && name_suffix != ArraySuffix::None {
+                return Err(format!("'{name}': arrays of arrays are not supported"));
+            }
+            let suffix = if type_suffix != ArraySuffix::None {
+                type_suffix
+            } else {
+                name_suffix
+            };
+            let (len, is_array) = match suffix {
                 ArraySuffix::None => (1, false),
                 ArraySuffix::Sized(n) => (n, true),
                 ArraySuffix::Unsized => return Err(format!("sampler array '{name}' needs a size")),
@@ -861,6 +1029,7 @@ impl Compiler {
     fn attribute_declaration(
         &mut self,
         type_name: &str,
+        type_suffix: ArraySuffix,
         ty: &Ty,
         quals: &Qualifiers,
     ) -> Result<(), String> {
@@ -870,11 +1039,15 @@ impl Compiler {
         if self.b.struct_def(ty).is_some() {
             return Err(format!("attribute type '{type_name}' cannot be a struct"));
         }
+        if type_suffix != ArraySuffix::None {
+            return Err("attribute arrays are not supported".into());
+        }
         let _ = self.resolve_precision(type_name, ty, quals.precision)?;
         let unsigned = Self::is_unsigned_name(type_name);
         loop {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version, self.ident_limit)?;
+            self.check_redeclare(&name)?;
             if *self.toks.peek() == Tok::LBracket {
                 return Err("attribute arrays are not supported".into());
             }
@@ -918,7 +1091,7 @@ impl Compiler {
         let elem = elem_of(ty);
         match self.version {
             Version::Essl100 => {
-                if matches!(elem, Ty::Vec(Kind::Int | Kind::Bool, _)) {
+                if matches!(elem, Ty::Vec(Kind::Int | Kind::Bool, _) | Ty::Struct { .. }) {
                     return Err(format!(
                         "a GLSL ES 1.00 varying {direction} must be floating-point, found {ty}"
                     ));
@@ -933,9 +1106,16 @@ impl Compiler {
                         "an integer varying {direction} must be qualified 'flat'"
                     ));
                 }
-                Ty::Struct { .. } if self.type_contains_array(elem) => {
+                Ty::Struct { .. }
+                    if matches!(ty, Ty::Array { .. }) || self.type_contains_array(elem) =>
+                {
                     return Err(format!(
-                        "a struct varying {direction} cannot contain an array"
+                        "a struct varying {direction} cannot be an array or contain one"
+                    ));
+                }
+                Ty::Struct { .. } if self.struct_has_nested_struct(elem) => {
+                    return Err(format!(
+                        "a struct varying {direction} cannot contain a nested struct"
                     ));
                 }
                 _ => {}
@@ -947,6 +1127,7 @@ impl Compiler {
     fn varying_out_declaration(
         &mut self,
         type_name: &str,
+        type_suffix: ArraySuffix,
         ty: &Ty,
         quals: &Qualifiers,
     ) -> Result<(), String> {
@@ -958,8 +1139,9 @@ impl Compiler {
         loop {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version, self.ident_limit)?;
+            self.check_redeclare(&name)?;
             let array = self.array_suffix()?;
-            let (ty, len) = self.apply_array(ty, array, None)?;
+            let (ty, len, _) = self.declarator_type(ty, type_suffix, array, None, &name)?;
             self.check_lanes(&ty, || format!("varying '{name}'"))?;
             self.validate_varying_type(&ty, quals, "output")?;
             let struct_sig = self.struct_type_signature(&ty, false);
@@ -998,6 +1180,7 @@ impl Compiler {
     fn varying_in_declaration(
         &mut self,
         type_name: &str,
+        type_suffix: ArraySuffix,
         ty: &Ty,
         quals: &Qualifiers,
     ) -> Result<(), String> {
@@ -1015,8 +1198,9 @@ impl Compiler {
         loop {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version, self.ident_limit)?;
+            self.check_redeclare(&name)?;
             let array = self.array_suffix()?;
-            let (ty, len) = self.apply_array(ty, array, None)?;
+            let (ty, len, _) = self.declarator_type(ty, type_suffix, array, None, &name)?;
             self.check_lanes(&ty, || format!("varying '{name}'"))?;
             self.validate_varying_type(&ty, quals, "input")?;
             let struct_sig = self.struct_type_signature(&ty, false);
@@ -1052,6 +1236,7 @@ impl Compiler {
     fn color_output_declaration(
         &mut self,
         type_name: &str,
+        type_suffix: ArraySuffix,
         ty: &Ty,
         quals: &Qualifiers,
     ) -> Result<(), String> {
@@ -1061,7 +1246,16 @@ impl Compiler {
         let _ = self.resolve_precision(type_name, ty, quals.precision)?;
         let name = self.toks.expect_ident()?;
         validate_user_ident(&name, self.version, self.ident_limit)?;
-        let (array_len, is_array) = match self.array_suffix()? {
+        let name_suffix = self.array_suffix()?;
+        if type_suffix != ArraySuffix::None && name_suffix != ArraySuffix::None {
+            return Err(format!("'{name}': arrays of arrays are not supported"));
+        }
+        let suffix = if type_suffix != ArraySuffix::None {
+            type_suffix
+        } else {
+            name_suffix
+        };
+        let (array_len, is_array) = match suffix {
             ArraySuffix::None => (1u32, false),
             ArraySuffix::Sized(n) => (n, true),
             ArraySuffix::Unsized => {
@@ -1323,7 +1517,7 @@ impl Compiler {
             ),
             (
                 "gl_MaxDrawBuffers",
-                if self.version == Version::Essl100 && !self.supported.ext_draw_buffers {
+                if self.api == GlApi::WebGl1 && !self.supported.ext_draw_buffers {
                     1.0
                 } else {
                     MAX_MRT_OUTPUTS as f32
@@ -1665,11 +1859,13 @@ impl Compiler {
                 let precision = self.resolve_precision(&type_name, &ty, field_quals.precision)?;
                 (ty, precision, Self::is_unsigned_name(&type_name), None)
             };
-            let ty = self.with_array(ty)?;
+            let type_suffix = self.type_array_suffix()?;
             loop {
                 let field = self.toks.expect_ident()?;
                 validate_user_ident(&field, self.version, self.ident_limit)?;
-                let ty = self.with_array(ty.clone())?;
+                let name_suffix = self.array_suffix()?;
+                let (ty, _, _) =
+                    self.declarator_type(&ty, type_suffix, name_suffix, None, &field)?;
                 fields.push(StructFieldInit {
                     name: field,
                     ty,
@@ -1684,6 +1880,9 @@ impl Compiler {
             self.toks.expect(&Tok::Semi)?;
         }
         self.toks.expect(&Tok::RBrace)?;
+        if self.function_name_taken(&name) || self.b.lookup_ref(&name).is_some() {
+            return Err(format!("'{name}' is already declared"));
+        }
         if self.version == Version::Essl100 {
             let depth = 1 + fields
                 .iter()
@@ -1710,6 +1909,7 @@ impl Compiler {
         loop {
             let var = self.toks.expect_ident()?;
             validate_user_ident(&var, self.version, self.ident_limit)?;
+            self.check_redeclare(&var)?;
             let suffix = self.array_suffix()?;
             let saved_sequence = self.sequence_non_const;
             self.sequence_non_const = false;
@@ -2220,12 +2420,75 @@ impl Compiler {
         })
     }
 
-    pub(crate) fn with_array(&mut self, base: Ty) -> Result<Ty, String> {
-        match self.array_suffix()? {
-            ArraySuffix::None => Ok(base),
-            ArraySuffix::Sized(n) => Ok(Ty::array(base, n)),
-            ArraySuffix::Unsized => Err("array size is required here".into()),
+    /// An ESSL 3.00 array suffix on a type specifier (`float[3] x`), absent otherwise.
+    pub(super) fn type_array_suffix(&mut self) -> Result<ArraySuffix, String> {
+        if *self.toks.peek() != Tok::LBracket {
+            return Ok(ArraySuffix::None);
         }
+        self.require_es3("type-specifier array syntax")?;
+        self.array_suffix()
+    }
+
+    /// Combines a type-specifier array with a declarator suffix, rejecting arrays of arrays.
+    pub(super) fn declarator_type(
+        &mut self,
+        base: &Ty,
+        type_suffix: ArraySuffix,
+        name_suffix: ArraySuffix,
+        value: Option<&Val>,
+        name: &str,
+    ) -> Result<(Ty, u32, bool), String> {
+        if type_suffix != ArraySuffix::None && name_suffix != ArraySuffix::None {
+            return Err(format!("'{name}': arrays of arrays are not supported"));
+        }
+        let suffix = if type_suffix != ArraySuffix::None {
+            type_suffix
+        } else {
+            name_suffix
+        };
+        let is_array = suffix != ArraySuffix::None;
+        let (ty, len) = self.apply_array(base, suffix, value)?;
+        Ok((ty, len, is_array))
+    }
+
+    pub(crate) fn check_redeclare(&self, name: &str) -> Result<(), String> {
+        if self.b.declared_in_innermost_scope(name) {
+            return Err(format!("redeclaration of '{name}'"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn function_name_taken(&self, name: &str) -> bool {
+        self.function_names.iter().any(|existing| existing == name)
+    }
+
+    /// Rejects an integer initializer whose signedness differs from its declared type.
+    pub(super) fn check_int_signedness(
+        &self,
+        v: &Val,
+        expect_unsigned: bool,
+        what: &str,
+    ) -> Result<(), String> {
+        if v.ty.kind() == Kind::Int && self.is_unsigned(v) != expect_unsigned {
+            let expected = if expect_unsigned {
+                "unsigned"
+            } else {
+                "signed"
+            };
+            return Err(format!(
+                "{what} cannot initialize an {expected} integer type"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn struct_has_nested_struct(&self, ty: &Ty) -> bool {
+        let Some(def) = self.b.struct_def(elem_of(ty)) else {
+            return false;
+        };
+        def.fields
+            .iter()
+            .any(|field| matches!(elem_of(&field.ty), Ty::Struct { .. }))
     }
 
     pub(crate) fn array_suffix(&mut self) -> Result<ArraySuffix, String> {

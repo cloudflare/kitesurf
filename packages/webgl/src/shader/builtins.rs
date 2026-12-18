@@ -537,10 +537,121 @@ impl Builder {
 
     #[inline(never)]
     fn lower_builtin(&mut self, name: &str, args: &[Val], unsigned: bool) -> Result<Val, String> {
-        if keeps_int_builtin(name) || args.iter().all(|v| v.ty.kind() != Kind::Int) {
-            return self.lower_builtin_dispatch(name, args, unsigned);
+        let out = if keeps_int_builtin(name) || args.iter().all(|v| v.ty.kind() != Kind::Int) {
+            self.lower_builtin_dispatch(name, args, unsigned)?
+        } else {
+            self.lower_builtin_converted(name, args, unsigned)?
+        };
+        self.fold_builtin_const(name, args, &out);
+        Ok(out)
+    }
+
+    fn fold_unary_const(&mut self, arg: &Val, out: &Val, f: fn(f32) -> f32) {
+        let Some(values) = self.const_lanes(arg) else {
+            return;
+        };
+        if values.is_empty() {
+            return;
         }
-        self.lower_builtin_converted(name, args, unsigned)
+        let len = out.lanes().len();
+        let mut result = Vec::with_capacity(len);
+        for i in 0..len {
+            result.push(f(values[i % values.len()]));
+        }
+        self.record_const_lanes(out, &result);
+    }
+
+    fn fold_binary_const(&mut self, a: &Val, b: &Val, out: &Val, f: fn(f32, f32) -> f32) {
+        let (Some(av), Some(bv)) = (self.const_lanes(a), self.const_lanes(b)) else {
+            return;
+        };
+        if av.is_empty() || bv.is_empty() {
+            return;
+        }
+        let len = out.lanes().len();
+        let mut result = Vec::with_capacity(len);
+        for i in 0..len {
+            result.push(f(av[i % av.len()], bv[i % bv.len()]));
+        }
+        self.record_const_lanes(out, &result);
+    }
+
+    /// Records constant values of common pure builtins so constant expressions keep folding.
+    fn fold_builtin_const(&mut self, name: &str, args: &[Val], out: &Val) {
+        match name {
+            "radians" => self.fold_unary_const(&args[0], out, f32::to_radians),
+            "degrees" => self.fold_unary_const(&args[0], out, f32::to_degrees),
+            "sin" => self.fold_unary_const(&args[0], out, f32::sin),
+            "cos" => self.fold_unary_const(&args[0], out, f32::cos),
+            "tan" => self.fold_unary_const(&args[0], out, f32::tan),
+            "sqrt" => self.fold_unary_const(&args[0], out, f32::sqrt),
+            "exp" => self.fold_unary_const(&args[0], out, f32::exp),
+            "exp2" => self.fold_unary_const(&args[0], out, f32::exp2),
+            "log" => self.fold_unary_const(&args[0], out, f32::ln),
+            "log2" => self.fold_unary_const(&args[0], out, f32::log2),
+            "abs" => self.fold_unary_const(&args[0], out, f32::abs),
+            "sign" => self.fold_unary_const(&args[0], out, |x| {
+                if x > 0.0 {
+                    1.0
+                } else if x < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                }
+            }),
+            "floor" => self.fold_unary_const(&args[0], out, f32::floor),
+            "ceil" => self.fold_unary_const(&args[0], out, f32::ceil),
+            "trunc" => self.fold_unary_const(&args[0], out, f32::trunc),
+            "round" | "roundEven" => self.fold_unary_const(&args[0], out, f32::round),
+            "fract" => self.fold_unary_const(&args[0], out, |x| x - x.floor()),
+            "inversesqrt" => self.fold_unary_const(&args[0], out, |x| 1.0 / x.sqrt()),
+            "min" => self.fold_binary_const(&args[0], &args[1], out, f32::min),
+            "max" => self.fold_binary_const(&args[0], &args[1], out, f32::max),
+            "clamp" => {
+                let (Some(av), Some(lo), Some(hi)) = (
+                    self.const_lanes(&args[0]),
+                    self.const_lanes(&args[1]),
+                    self.const_lanes(&args[2]),
+                ) else {
+                    return;
+                };
+                if av.is_empty() || lo.is_empty() || hi.is_empty() {
+                    return;
+                }
+                let len = out.lanes().len();
+                let mut result = Vec::with_capacity(len);
+                for i in 0..len {
+                    let x = av[i % av.len()];
+                    let lo = lo[i % lo.len()];
+                    let hi = hi[i % hi.len()];
+                    result.push(x.max(lo).min(hi));
+                }
+                self.record_const_lanes(out, &result);
+            }
+            "length" => {
+                if let Some(values) = self.const_lanes(&args[0]) {
+                    let sum: f32 = values.iter().map(|x| x * x).sum();
+                    self.record_const_lanes(out, &[sum.sqrt()]);
+                }
+            }
+            "dot" => {
+                if let (Some(av), Some(bv)) =
+                    (self.const_lanes(&args[0]), self.const_lanes(&args[1]))
+                {
+                    let sum: f32 = av.iter().zip(&bv).map(|(a, b)| a * b).sum();
+                    self.record_const_lanes(out, &[sum]);
+                }
+            }
+            "distance" => {
+                if let (Some(av), Some(bv)) =
+                    (self.const_lanes(&args[0]), self.const_lanes(&args[1]))
+                {
+                    let sum: f32 = av.iter().zip(&bv).map(|(a, b)| (a - b) * (a - b)).sum();
+                    self.record_const_lanes(out, &[sum.sqrt()]);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Converts integer arguments to float for numeric builtins that do not keep them.
@@ -1089,8 +1200,9 @@ impl Builder {
         sampler: u8,
         kind: SamplerKind,
         args: &[Val],
+        fragment: bool,
     ) -> Result<Val, String> {
-        self.call_texture_impl(name, sampler, kind, args)
+        self.call_texture_impl(name, sampler, kind, args, fragment)
     }
 
     #[inline(never)]
@@ -1100,13 +1212,14 @@ impl Builder {
         sampler: u8,
         kind: SamplerKind,
         args: &[Val],
+        fragment: bool,
     ) -> Result<Val, String> {
         if name == "textureSize" {
             expect_args!(name, args, 1);
             return self.texture_size(sampler, kind, &args[0]);
         }
         if kind.is_shadow() {
-            return self.call_shadow(name, sampler, kind, args);
+            return self.call_shadow(name, sampler, kind, args, fragment);
         }
         self.call_texture_sample(name, sampler, kind, args)
     }
@@ -1185,9 +1298,10 @@ impl Builder {
                 [uv, offset, bias] => {
                     let uv = self.coerce(uv, &Ty::vec(2))?;
                     let lod = self.implicit_lod_2d(sampler, &uv)?;
-                    let lod = self.arith(Arith::Add, &lod, bias)?;
+                    let bias = self.clamp_lod_bias(bias)?;
+                    let lod = self.arith(Arith::Add, &lod, &bias)?;
                     let uv = self.offset_uv(sampler, &uv, offset, Some(&lod))?;
-                    self.sample_2d_bias(sampler, &uv, bias)
+                    self.sample_2d_bias(sampler, &uv, &bias)
                 }
                 _ => Err(err_texture_arity(name, args.len())),
             },
@@ -1201,9 +1315,10 @@ impl Builder {
                 [p, offset, bias] => {
                     let uv = self.projective_uv(p)?;
                     let lod = self.implicit_lod_2d(sampler, &uv)?;
-                    let lod = self.arith(Arith::Add, &lod, bias)?;
+                    let bias = self.clamp_lod_bias(bias)?;
+                    let lod = self.arith(Arith::Add, &lod, &bias)?;
                     let uv = self.offset_uv(sampler, &uv, offset, Some(&lod))?;
-                    self.sample_2d_bias(sampler, &uv, bias)
+                    self.sample_2d_bias(sampler, &uv, &bias)
                 }
                 _ => Err(err_texture_arity(name, args.len())),
             },
@@ -1310,9 +1425,10 @@ impl Builder {
                     let uvl = self.coerce(uvl, &Ty::vec(3))?;
                     let uv = self.swizzle(&uvl, "xy")?;
                     let lod = self.implicit_lod_2d(sampler, &uv)?;
-                    let lod = self.arith(Arith::Add, &lod, bias)?;
+                    let bias = self.clamp_lod_bias(bias)?;
+                    let lod = self.arith(Arith::Add, &lod, &bias)?;
                     let uvl = self.offset_uvl(sampler, &uvl, offset, Some(&lod))?;
-                    self.sample_2d_array_bias(sampler, &uvl, bias)
+                    self.sample_2d_array_bias(sampler, &uvl, &bias)
                 }
                 _ => Err(err_texture_arity(name, args.len())),
             },
@@ -1398,9 +1514,10 @@ impl Builder {
                 [uvw, offset, bias] => {
                     let uvw = self.coerce(uvw, &Ty::vec(3))?;
                     let lod = self.implicit_lod_3d(sampler, &uvw)?;
-                    let lod = self.arith(Arith::Add, &lod, bias)?;
+                    let bias = self.clamp_lod_bias(bias)?;
+                    let lod = self.arith(Arith::Add, &lod, &bias)?;
                     let uvw = self.offset_uvw(sampler, &uvw, offset, Some(&lod))?;
-                    self.sample_3d_bias(sampler, &uvw, bias)
+                    self.sample_3d_bias(sampler, &uvw, &bias)
                 }
                 _ => Err(err_texture_arity(name, args.len())),
             },
@@ -1428,9 +1545,10 @@ impl Builder {
                 [p, offset, bias] => {
                     let uvw = self.projective_uv3(p)?;
                     let lod = self.implicit_lod_3d(sampler, &uvw)?;
-                    let lod = self.arith(Arith::Add, &lod, bias)?;
+                    let bias = self.clamp_lod_bias(bias)?;
+                    let lod = self.arith(Arith::Add, &lod, &bias)?;
                     let uvw = self.offset_uvw(sampler, &uvw, offset, Some(&lod))?;
-                    self.sample_3d_bias(sampler, &uvw, bias)
+                    self.sample_3d_bias(sampler, &uvw, &bias)
                 }
                 _ => Err(err_texture_arity(name, args.len())),
             },
@@ -1471,6 +1589,7 @@ impl Builder {
         sampler: u8,
         kind: SamplerKind,
         args: &[Val],
+        fragment: bool,
     ) -> Result<Val, String> {
         match (kind, name) {
             (SamplerKind::Shadow2D, "texture" | "texture2D") => match args {
@@ -1503,7 +1622,16 @@ impl Builder {
                 self.sample_2d_shadow(sampler, &p)
             }
             (SamplerKind::Shadow2D, "textureOffset") => match args {
-                [p, offset] | [p, offset, _] => {
+                [p, offset] => {
+                    let p = self.coerce(p, &Ty::vec(3))?;
+                    let uv = self.swizzle(&p, "xy")?;
+                    let lod = fragment
+                        .then(|| self.implicit_lod_2d(sampler, &uv))
+                        .transpose()?;
+                    let p = self.offset_p3(sampler, &p, offset, lod.as_ref())?;
+                    self.sample_2d_shadow(sampler, &p)
+                }
+                [p, offset, _] => {
                     let p = self.offset_p3(sampler, p, offset, None)?;
                     self.sample_2d_shadow(sampler, &p)
                 }
@@ -1516,11 +1644,23 @@ impl Builder {
             }
             (SamplerKind::Shadow2D, "textureGradOffset") => {
                 expect_args!(name, args, 4);
-                let p = self.offset_p3(sampler, &args[0], &args[3], None)?;
+                let gx = self.coerce(&args[1], &Ty::vec(2))?;
+                let gy = self.coerce(&args[2], &Ty::vec(2))?;
+                let lod = self.grad_lod_2d(sampler, &gx, &gy)?;
+                let p = self.offset_p3(sampler, &args[0], &args[3], Some(&lod))?;
                 self.sample_2d_shadow(sampler, &p)
             }
             (SamplerKind::Shadow2D, "textureProjOffset") => match args {
-                [p, offset] | [p, offset, _] => {
+                [p, offset] => {
+                    let p = self.projective_p3(p)?;
+                    let uv = self.swizzle(&p, "xy")?;
+                    let lod = fragment
+                        .then(|| self.implicit_lod_2d(sampler, &uv))
+                        .transpose()?;
+                    let p = self.offset_p3(sampler, &p, offset, lod.as_ref())?;
+                    self.sample_2d_shadow(sampler, &p)
+                }
+                [p, offset, _] => {
                     let p = self.projective_p3(p)?;
                     let p = self.offset_p3(sampler, &p, offset, None)?;
                     self.sample_2d_shadow(sampler, &p)
@@ -1536,17 +1676,16 @@ impl Builder {
             (SamplerKind::Shadow2D, "textureProjGradOffset") => {
                 expect_args!(name, args, 4);
                 let p = self.projective_p3(&args[0])?;
-                let p = self.offset_p3(sampler, &p, &args[3], None)?;
+                let gx = self.coerce(&args[1], &Ty::vec(2))?;
+                let gy = self.coerce(&args[2], &Ty::vec(2))?;
+                let lod = self.grad_lod_2d(sampler, &gx, &gy)?;
+                let p = self.offset_p3(sampler, &p, &args[3], Some(&lod))?;
                 self.sample_2d_shadow(sampler, &p)
             }
             (SamplerKind::ShadowCube, "texture") => match args {
                 [p] | [p, _] => self.sample_cube_shadow(sampler, p),
                 _ => Err(err_exact_arg_count(name, 1, args.len())),
             },
-            (SamplerKind::ShadowCube, "textureLod") => {
-                expect_args!(name, args, 2);
-                self.sample_cube_shadow(sampler, &args[0])
-            }
             (SamplerKind::ShadowCube, "textureGrad") => {
                 expect_args!(name, args, 3);
                 self.sample_cube_shadow(sampler, &args[0])
@@ -1882,13 +2021,22 @@ impl Builder {
         Ok(dst)
     }
 
+    /// Clamps a texture LOD bias to the `MAX_TEXTURE_LOD_BIAS` limit (`2.0`).
+    fn clamp_lod_bias(&mut self, bias: &Val) -> Result<Val, String> {
+        let bias = self.coerce(bias, &Ty::FLOAT)?;
+        let hi = self.constant(Kind::Float, 2.0);
+        let lo = self.constant(Kind::Float, -2.0);
+        let clamped = self.zip(&bias, &hi, |dst, a, b| Op::Min { dst, a, b })?;
+        self.zip(&clamped, &lo, |dst, a, b| Op::Max { dst, a, b })
+    }
+
     /// `texture(sampler2D, uv, bias)`: implicit derivatives plus a bias, as an explicit LOD.
     pub fn sample_2d_bias(&mut self, sampler: u8, uv: &Val, bias: &Val) -> Result<Val, String> {
         let uv = self.coerce(uv, &Ty::vec(2))?;
         let (w, h) = self.sampler_dims(sampler)?;
         let (du_dx, dv_dx, du_dy, dv_dy) = self.uv_gradients(uv.lane(0), uv.lane(1));
         let lod = self.grad_lod(w, h, du_dx, dv_dx, du_dy, dv_dy)?;
-        let bias = self.coerce(bias, &Ty::FLOAT)?;
+        let bias = self.clamp_lod_bias(bias)?;
         let lod = self.arith(Arith::Add, &lod, &bias)?;
         self.sample_2d_lod(sampler, &uv, &lod)
     }
@@ -2055,7 +2203,7 @@ impl Builder {
         let gx = self.vector_gradient(&dir, false)?;
         let gy = self.vector_gradient(&dir, true)?;
         let lod = self.grad_lod_cube(sampler, &dir, &gx, &gy)?;
-        let bias = self.coerce(bias, &Ty::FLOAT)?;
+        let bias = self.clamp_lod_bias(bias)?;
         let lod = self.arith(Arith::Add, &lod, &bias)?;
         self.sample_cube_lod(sampler, &dir, &lod)
     }
@@ -2064,7 +2212,7 @@ impl Builder {
         let uvl = self.coerce(uvl, &Ty::vec(3))?;
         let uv = self.swizzle(&uvl, "xy")?;
         let lod = self.implicit_lod_2d(sampler, &uv)?;
-        let bias = self.coerce(bias, &Ty::FLOAT)?;
+        let bias = self.clamp_lod_bias(bias)?;
         let lod = self.arith(Arith::Add, &lod, &bias)?;
         self.sample_2d_array_lod(sampler, &uvl, &lod)
     }
@@ -2072,7 +2220,7 @@ impl Builder {
     fn sample_3d_bias(&mut self, sampler: u8, uvw: &Val, bias: &Val) -> Result<Val, String> {
         let uvw = self.coerce(uvw, &Ty::vec(3))?;
         let lod = self.implicit_lod_3d(sampler, &uvw)?;
-        let bias = self.coerce(bias, &Ty::FLOAT)?;
+        let bias = self.clamp_lod_bias(bias)?;
         let lod = self.arith(Arith::Add, &lod, &bias)?;
         self.sample_3d_lod(sampler, &uvw, &lod)
     }
@@ -2451,8 +2599,8 @@ impl Builder {
                 emit_un(self, LowUn::Neg, nc, c);
                 let out = alloc_lanes(self, 4);
                 emit_bin(self, LowBin::Div, out, d, det + 2);
-                emit_bin(self, LowBin::Div, out + 1, nb, det + 2);
-                emit_bin(self, LowBin::Div, out + 2, nc, det + 2);
+                emit_bin(self, LowBin::Div, out + 1, nc, det + 2);
+                emit_bin(self, LowBin::Div, out + 2, nb, det + 2);
                 emit_bin(self, LowBin::Div, out + 3, a, det + 2);
                 mat2_result(self, out)
             }
@@ -3457,6 +3605,37 @@ fn builtin_arity(name: &str) -> Option<std::ops::RangeInclusive<usize>> {
     })
 }
 
+/// True for builtin function names a shader may not redeclare.
+pub(crate) fn is_builtin_function(name: &str) -> bool {
+    builtin_arity(name).is_some()
+        || matches!(
+            name,
+            "texture"
+                | "textureLod"
+                | "textureGrad"
+                | "textureProj"
+                | "textureProjLod"
+                | "textureProjGrad"
+                | "textureOffset"
+                | "textureLodOffset"
+                | "textureGradOffset"
+                | "textureProjOffset"
+                | "textureProjLodOffset"
+                | "textureProjGradOffset"
+                | "textureSize"
+                | "texelFetch"
+                | "texelFetchOffset"
+                | "texture2D"
+                | "texture2DProj"
+                | "texture2DLod"
+                | "texture2DProjLod"
+                | "textureCube"
+                | "textureCubeLod"
+                | "modf"
+                | "frexp"
+        )
+}
+
 fn fmt_arity(r: &std::ops::RangeInclusive<usize>) -> String {
     if r.start() == r.end() {
         r.start().to_string()
@@ -3593,7 +3772,7 @@ void main(){
 precision highp float;
 out vec4 fragColor;
 void main(){
-  int p = packHalf2x16(vec2(65504.0, 0.0));
+  uint p = packHalf2x16(vec2(65504.0, 0.0));
   fragColor = vec4(float(p), float(p & 0xFFFF), unpackHalf2x16(p).x, unpackHalf2x16(p).y);
 }
 "#,
@@ -3621,7 +3800,7 @@ void main(){
 precision highp float;
 out vec4 fragColor;
 void main(){
-  int p = packHalf2x16(vec2(0.0, -1.0));
+  uint p = packHalf2x16(vec2(0.0, -1.0));
   fragColor = vec4(float(p & 0xFFFF), float((p >> 16) & 0xFFFF),
                    unpackHalf2x16(p).x, unpackHalf2x16(p).y);
 }
@@ -3642,7 +3821,7 @@ void main(){
 precision highp float;
 out vec4 fragColor;
 void main(){
-  int p = packHalf2x16(vec2(0.5, -2.0));
+  uint p = packHalf2x16(vec2(0.5, -2.0));
   fragColor = vec4(float(p & 0xFFFF), float((p >> 16) & 0xFFFF),
                    unpackHalf2x16(p).x, unpackHalf2x16(p).y);
 }

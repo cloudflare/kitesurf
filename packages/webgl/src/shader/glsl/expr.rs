@@ -219,7 +219,7 @@ impl Compiler {
 
     fn assign_inner(&mut self) -> Result<Val, String> {
         let start = self.toks.pos;
-        if let Some(place) = self.place_path(true)? {
+        if let Some(place) = self.place_path(true, false)? {
             let op = match self.toks.peek() {
                 Tok::Eq => Some(AssignOp::Plain),
                 Tok::PlusEq => Some(AssignOp::Arith(Arith::Add)),
@@ -263,6 +263,11 @@ impl Compiler {
                                     .into(),
                             );
                         }
+                        if place.ty().kind() == Kind::Int
+                            && self.is_unsigned(place.root()) != self.is_unsigned(&rhs)
+                        {
+                            return Err("assignment mixes signed and unsigned integer types".into());
+                        }
                         self.b.store(&place, &rhs)?
                     }
                     AssignOp::Arith(Arith::Rem) => {
@@ -286,20 +291,33 @@ impl Compiler {
         self.ternary()
     }
 
-    /// True when the identifier at `pos` is followed by a `.field` / `.swizzle` / constant-index
-    /// path ending at an assignment or `++`/`--`, or by a `[` that `place_path` must parse in full.
-    fn place_maybe_written(&self) -> bool {
+    /// True when the path from the identifier at `pos` ends at an assignment or `++`/`--`.
+    /// Bracket expressions are skipped without evaluating them, so plain reads are never parsed
+    /// as speculative assignment targets and their index expressions have no side effects.
+    fn place_maybe_written(&self, allow_incdec: bool) -> bool {
         let mut i = self.toks.pos + 1;
         loop {
             match self.toks.tok(i) {
                 Tok::Dot if matches!(self.toks.tok(i + 1), Tok::Ident(_)) => i += 2,
-                Tok::LBracket
-                    if matches!(self.toks.tok(i + 1), Tok::Int(n) if (0..=i64::from(MAX_ARRAY_LEN)).contains(n))
-                        && *self.toks.tok(i + 2) == Tok::RBracket =>
-                {
-                    i += 3;
+                Tok::LBracket => {
+                    let mut depth = 0i32;
+                    loop {
+                        match self.toks.tok(i) {
+                            Tok::LBracket => depth += 1,
+                            Tok::RBracket => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    i += 1;
+                                    break;
+                                }
+                            }
+                            Tok::Eof => return false,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
                 }
-                Tok::Dot | Tok::LBracket => return true,
+                Tok::PlusPlus | Tok::MinusMinus => return allow_incdec,
                 t => return is_assignment_op(t),
             }
         }
@@ -307,7 +325,11 @@ impl Compiler {
 
     /// Parses `name(.field | .swizzle | [index])*` if `name` is a mutable variable.
     /// With `target_only`, a path no assignment follows is rejected before building a place.
-    fn place_path(&mut self, target_only: bool) -> Result<Option<Place>, String> {
+    fn place_path(
+        &mut self,
+        target_only: bool,
+        allow_incdec: bool,
+    ) -> Result<Option<Place>, String> {
         let start = self.toks.pos;
         let Tok::Ident(name) = self.toks.peek() else {
             return Ok(None);
@@ -318,7 +340,7 @@ impl Compiler {
         if name == "gl_FragData" {
             return self.frag_data_place();
         }
-        if target_only && !self.place_maybe_written() {
+        if target_only && !self.place_maybe_written(allow_incdec) {
             return Ok(None);
         }
         let Some(binding) = self.b.lookup_ref(name) else {
@@ -949,14 +971,14 @@ impl Compiler {
 
     fn required_place(&mut self, what: impl FnOnce() -> String) -> Result<Place, String> {
         let path = self
-            .place_path(false)?
+            .place_path(false, true)?
             .ok_or_else(|| err_needs_writable(&what()))?;
         Ok(path)
     }
 
     fn postfix(&mut self) -> Result<Val, String> {
         let start = self.toks.pos;
-        let mut v = match self.place_path(true)? {
+        let mut v = match self.place_path(true, true)? {
             Some(place) if matches!(self.toks.peek(), Tok::PlusPlus | Tok::MinusMinus) => {
                 let up = *self.toks.peek() == Tok::PlusPlus;
                 self.advance();
@@ -1083,6 +1105,7 @@ impl Compiler {
 
     #[inline(never)]
     fn array_constructor(&mut self, name: &str) -> Result<Val, String> {
+        self.require_es3("array constructors")?;
         let base = self.type_named(name)?;
         self.toks.expect(&Tok::LBracket)?;
         let len = if self.toks.eat(&Tok::RBracket) {
@@ -1111,7 +1134,18 @@ impl Compiler {
             return Err(err_array_size(len));
         }
         let ty = Ty::array(base, len);
-        let result = self.b.construct(&ty, &args);
+        let result = match self.b.construct(&ty, &args) {
+            Ok(v) => {
+                if Self::is_unsigned_name(name) {
+                    Ok(self.unsigned_result(v))
+                } else if Self::is_signed_int_name(name) {
+                    self.signed_result(v, &args)
+                } else {
+                    Ok(v)
+                }
+            }
+            Err(e) => Err(e),
+        };
         self.recycle_args(args);
         result
     }
@@ -1357,7 +1391,9 @@ impl Compiler {
             }
         }
         self.validate_texture_offset(name, kind, &args)?;
-        let v = self.b.call_texture(name, slot, kind, &args)?;
+        let v =
+            self.b
+                .call_texture(name, slot, kind, &args, self.stage == ShaderStage::Fragment)?;
         self.recycle_args(args);
         if kind.is_unsigned_int() {
             self.mark_unsigned(&v);
@@ -1612,6 +1648,7 @@ impl Compiler {
         let saved_floor = self.b.enter_function();
         let mut saved_samplers: Vec<(String, Option<SamplerBinding>)> = Vec::new();
         let mut saved_aliases: Vec<(String, Option<String>)> = Vec::new();
+        let mut out_places: Vec<(Val, Place)> = Vec::new();
         for (param, arg) in f.params.iter().zip(args) {
             if param.name.is_empty() {
                 continue;
@@ -1644,10 +1681,18 @@ impl Compiler {
                             &place.ty(),
                         ));
                     }
-                    let binding = place
-                        .as_binding()
-                        .ok_or("an out argument cannot be dynamically indexed")?;
-                    self.b.bind(param.name.clone(), binding);
+                    if let Some(binding) = place.as_binding() {
+                        self.b.bind(param.name.clone(), binding);
+                    } else {
+                        let temp = self.b.alloc(&param.ty);
+                        if param.qual != ParamQual::Out {
+                            let initial = self.b.load(&place)?;
+                            let temp_place = self.b.place_of(&temp);
+                            self.b.store(&temp_place, &initial)?;
+                        }
+                        let binding = self.b.declare(param.name.clone(), temp, true);
+                        out_places.push((binding.val.clone(), place));
+                    }
                 }
                 Arg::Sampler(_) => {}
             }
@@ -1666,6 +1711,7 @@ impl Compiler {
             name: f.name.clone(),
             body: f.body,
             ret_ty: f.ret.clone(),
+            ret_unsigned: f.ret_unsigned,
             result: None,
             slot,
             running,
@@ -1674,7 +1720,7 @@ impl Compiler {
         });
         let (saved_pos, saved_cleared) = (self.toks.pos, self.cleared.len());
         self.toks.pos = f.body;
-        let body = self.block();
+        let body = self.shared_block();
         self.toks.pos = saved_pos;
         self.cleared.truncate(saved_cleared);
         let frame = self.frames.pop().ok_or("missing call frame")?;
@@ -1700,6 +1746,9 @@ impl Compiler {
             }
         }
         body?;
+        for (value, place) in out_places {
+            self.b.store(&place, &value)?;
+        }
         self.b.check()?;
         match &f.ret {
             None => Ok(None),
@@ -1717,6 +1766,12 @@ impl Compiler {
             .b
             .coerce(&v, &param.ty)
             .map_err(|e| format!("argument '{}' of '{}': {e}", param.name, f.name))?;
+        if param.ty.kind() == Kind::Int && self.is_unsigned(&v) != param.unsigned {
+            return Err(format!(
+                "argument '{}' of '{}' mixes signed and unsigned integer types",
+                param.name, f.name
+            ));
+        }
         let mutable = self.may_write(f.body + 1, f.end, &param.name);
         let owned = mutable || v.origin == Origin::Fresh;
         let binding = self.b.declare(param.name.clone(), v, mutable);

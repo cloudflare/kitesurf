@@ -322,6 +322,15 @@ pub enum TrivialFragment {
     },
 }
 
+/// Optional per-stage struct and uniform-block signatures checked during program linking.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkSignatures {
+    /// Top-level struct uniform names paired with their canonical struct type signatures.
+    pub uniform_structs: Vec<(String, String)>,
+    /// Uniform block names paired with member and layout signatures for linking.
+    pub uniform_blocks: Vec<(String, String)>,
+}
+
 /// Reflection info emitted alongside a compiled shader.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShaderReflection {
@@ -330,8 +339,8 @@ pub struct ShaderReflection {
     pub varyings: Vec<VaryingDesc>,
     /// Fragment color outputs with their base locations and array lengths.
     pub color_outputs: Vec<FragOutputDesc>,
-    /// Top-level struct uniform names paired with their canonical struct type signatures.
-    pub uniform_structs: Vec<(String, String)>,
+    /// Boxed link-only struct and uniform-block signatures; `None` when empty or compacted.
+    pub link_sigs: Option<Box<LinkSignatures>>,
     /// Total number of `f32` uniform slots referenced by this stage.
     pub uniform_f32_count: u16,
     /// Total sampler slots referenced (`0..=MAX_SAMPLERS`).
@@ -1218,9 +1227,11 @@ impl CompiledShader {
         self.setup_ops.shrink_to_fit();
         self.const_inits.shrink_to_fit();
         self.uniform_inits.shrink_to_fit();
+        self.const_pool.shrink_to_fit();
         self.reflection.attributes = Vec::new();
         self.reflection.varyings = Vec::new();
         self.reflection.uniforms = Vec::new();
+        self.reflection.link_sigs = None;
     }
 
     /// Allocated bytes of the compiled op streams and initializers, at their real capacities.

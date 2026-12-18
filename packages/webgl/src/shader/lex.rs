@@ -4,8 +4,8 @@
 
 //! Shader lexer and token cursor.
 //! Covers the GLSL ES 1.00 and 3.00 token sets, including hex integers, float exponents,
-//! `u`/`f` suffixes, and the ES 3.00 bitwise and shift operators. Comments are skipped here
-//! so the preprocessor can hand the lexer plain text.
+//! `u` suffixes, and the ES 3.00 bitwise and shift operators. Comments are skipped here so the
+//! preprocessor can hand the lexer plain text.
 
 /// Identifiers up to this length are stored inline in the token, so lexing allocates nothing
 /// for the short names most shaders use and `Tok` stays 24 bytes.
@@ -434,7 +434,7 @@ fn lex_impl(
 }
 
 /// Lexes the number at the start of `s`: decimal, `0x` hex or `0[0-7]+` octal integers, and
-/// floats with an optional exponent. Strips the suffixes `f`/`F` and `u`/`U`.
+/// floats with an optional exponent. Strips the `u`/`U` suffix; `f`/`F` is rejected by ES 3.00.
 fn lex_number(s: &str) -> Result<(Tok, usize), String> {
     let bytes = s.as_bytes();
     if bytes.len() >= 2 && bytes[0] == b'0' && (bytes[1] | 0x20) == b'x' {
@@ -497,8 +497,10 @@ fn lex_number(s: &str) -> Result<(Tok, usize), String> {
     }
     let text = &s[..i];
     let invalid = || format!("invalid number: {text}");
-    let is_f_suffix = matches!(bytes.get(i), Some(b'f' | b'F'));
-    if is_f_suffix || is_float {
+    if matches!(bytes.get(i), Some(b'f' | b'F')) {
+        return Err(format!("invalid number: {}", &s[..=i]));
+    }
+    if is_float {
         let value = if has_exponent {
             text.parse::<f32>().map_err(|_| invalid())?
         } else {
@@ -507,7 +509,7 @@ fn lex_number(s: &str) -> Result<(Tok, usize), String> {
                 None => text.parse::<f32>().map_err(|_| invalid())?,
             }
         };
-        return Ok((Tok::Float(value), i + usize::from(is_f_suffix)));
+        return Ok((Tok::Float(value), i));
     }
     let is_u_suffix = matches!(bytes.get(i), Some(b'u' | b'U'));
     Ok((
@@ -813,23 +815,13 @@ mod tests {
         for text in [".5", "1.5", "16777217.0", "1.2.3", "", "."] {
             assert_eq!(simple_float(text), None, "{text}");
         }
-        for src in [
-            "0.0",
-            "1.0",
-            "1.5",
-            ".5",
-            "1e2",
-            "1.0f",
-            "16777216.0",
-            "16777217.0",
-        ] {
+        for src in ["0.0", "1.0", "1.5", ".5", "1e2", "16777216.0", "16777217.0"] {
             let toks = lex(src).expect("lex");
-            let expected: f32 = src
-                .strip_suffix(['f', 'F'])
-                .unwrap_or(src)
-                .parse()
-                .expect("parse");
+            let expected: f32 = src.parse().expect("parse");
             assert_eq!(toks.toks[0], Tok::Float(expected), "{src}");
+        }
+        for src in ["1f", "1F", "1.0f", "1.5F", "1e2f"] {
+            assert!(lex(src).is_err(), "{src}");
         }
     }
 

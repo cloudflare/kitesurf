@@ -51,6 +51,11 @@ pub(super) fn constant_poly(coefs: &mut CoefPool, bias: f32) -> Poly {
     Poly::empty(coefs.constant(bias))
 }
 
+/// A uniform-init value, marked as value-dependent so its zero stays distinct from a literal.
+pub(super) fn uniform_constant_poly(coefs: &mut CoefPool, bias: f32) -> Poly {
+    Poly::empty(coefs.uniform_constant(bias))
+}
+
 /// One value in the evaluator's arena. Values are immutable once pushed, so a register
 /// assignment is a cheap index copy and shared subexpressions cost nothing to duplicate.
 #[derive(Clone, Debug)]
@@ -691,12 +696,21 @@ fn poly_mul(coefs: &mut CoefPool, arena: &mut Vec<Term>, a: &Poly, b: &Poly) -> 
     let bias = coefs.mul(a.bias, b.bias)?;
     let mut out = [Term { a: 0, b: 0, k: 0 }; MAX_TERMS];
     let mut len = 0usize;
+    // When both operands carry attribute terms, a zero bias is an artifact of the polynomial
+    // split, not an op the VM multiplies: keeping `0 * attr` turns infinite inputs into NaN.
+    let drop_zero_bias = !a.is_terms_empty() && !b.is_terms_empty();
     for term in a.terms(arena) {
         let k = coefs.mul(term.k, b.bias)?;
+        if drop_zero_bias && coefs.is_structural_zero(k) {
+            continue;
+        }
         merge(coefs, &mut out, &mut len, Term { k, ..*term })?;
     }
     for term in b.terms(arena) {
         let k = coefs.mul(term.k, a.bias)?;
+        if drop_zero_bias && coefs.is_structural_zero(k) {
+            continue;
+        }
         merge(coefs, &mut out, &mut len, Term { k, ..*term })?;
     }
     for left in a.terms(arena) {

@@ -384,7 +384,7 @@ impl Preprocessor {
         let mut out = Vec::with_capacity(toks.len());
         let mut stats = ExpandStats { expansions: 0 };
         let mut emitted = self.emitted_bytes;
-        self.expand(&toks, &mut out, &mut Vec::new(), &mut stats, &mut emitted)?;
+        self.expand(&toks, &mut out, &[], &mut stats, &mut emitted)?;
         self.emitted_bytes = emitted;
         self.spent_expansions = self.spent_expansions.saturating_add(stats.expansions);
         // Join under the remaining byte budget so one line cannot allocate past the cap.
@@ -506,37 +506,77 @@ impl Preprocessor {
         &self,
         toks: &[String],
         out: &mut Vec<String>,
-        active: &mut Vec<String>,
+        hide: &[String],
         stats: &mut ExpandStats,
         emitted: &mut usize,
     ) -> Result<(), String> {
-        if active.len() >= MAX_MACRO_DEPTH {
+        if hide.len() >= MAX_MACRO_DEPTH {
             return Err(format!(
                 "macro expansion nests deeper than {MAX_MACRO_DEPTH}"
             ));
         }
+        struct StreamTok {
+            tok: String,
+            hide: Vec<String>,
+        }
+        let mut stream: Vec<StreamTok> = toks
+            .iter()
+            .map(|t| StreamTok {
+                tok: t.clone(),
+                hide: hide.to_vec(),
+            })
+            .collect();
         let mut i = 0;
-        while i < toks.len() {
-            let tok = &toks[i];
-            i += 1;
-            if !is_ident(tok) {
-                push_token(out, tok, emitted)?;
+        while i < stream.len() {
+            let tok = stream[i].tok.clone();
+            if !is_ident(&tok) {
+                push_token(out, &tok, emitted)?;
+                i += 1;
                 continue;
             }
-            let Some(m) = self.macros.get(tok).filter(|_| !active.contains(tok)) else {
-                push_token(out, tok, emitted)?;
+            let token_hide = stream[i].hide.clone();
+            let Some(m) = self.macros.get(&tok).filter(|_| !token_hide.contains(&tok)) else {
+                push_token(out, &tok, emitted)?;
+                i += 1;
                 continue;
             };
-            let body = match &m.params {
-                None => m.body.clone(),
+            let (body, next) = match &m.params {
+                None => (m.body.clone(), i + 1),
                 Some(params) => {
-                    if toks.get(i).map(String::as_str) != Some("(") {
-                        push_token(out, tok, emitted)?;
+                    if stream.get(i + 1).map(|t| t.tok.as_str()) != Some("(") {
+                        push_token(out, &tok, emitted)?;
+                        i += 1;
                         continue;
                     }
-                    let (args, next) = macro_args(toks, i)
-                        .ok_or_else(|| format!("macro call {tok}(...) must fit on one line"))?;
-                    i = next;
+                    let mut args: Vec<Vec<String>> = vec![Vec::new()];
+                    let mut depth = 0i32;
+                    let mut j = i + 2;
+                    let close = loop {
+                        let Some(t) = stream.get(j) else {
+                            return Err(format!("macro call {tok}(...) must fit on one line"));
+                        };
+                        match t.tok.as_str() {
+                            "(" => {
+                                depth += 1;
+                                args.last_mut()
+                                    .ok_or_else(|| format!("macro {tok} argument missing"))?
+                                    .push(t.tok.clone());
+                            }
+                            ")" if depth == 0 => break j,
+                            ")" => {
+                                depth -= 1;
+                                args.last_mut()
+                                    .ok_or_else(|| format!("macro {tok} argument missing"))?
+                                    .push(t.tok.clone());
+                            }
+                            "," if depth == 0 => args.push(Vec::new()),
+                            other => args
+                                .last_mut()
+                                .ok_or_else(|| format!("macro {tok} argument missing"))?
+                                .push(other.to_string()),
+                        }
+                        j += 1;
+                    };
                     let empty_call = params.is_empty() && args.len() == 1 && args[0].is_empty();
                     if args.len() != params.len() && !empty_call {
                         return Err(format!(
@@ -550,10 +590,10 @@ impl Preprocessor {
                     let mut expanded = Vec::with_capacity(args.len());
                     for arg in &args {
                         let mut e = Vec::new();
-                        self.expand(arg, &mut e, active, stats, emitted)?;
+                        self.expand(arg, &mut e, &token_hide, stats, emitted)?;
                         expanded.push(e);
                     }
-                    substitute(&m.body, params, &expanded)
+                    (substitute(&m.body, params, &expanded), close + 1)
                 }
             };
             stats.expansions += 1;
@@ -562,9 +602,23 @@ impl Preprocessor {
                     "more than {MAX_MACRO_EXPANSIONS} macro expansions on one line"
                 ));
             }
-            active.push(tok.clone());
-            self.expand(&body, out, active, stats, emitted)?;
-            active.pop();
+            let mut next_hide = token_hide;
+            next_hide.push(tok);
+            if next_hide.len() >= MAX_MACRO_DEPTH {
+                return Err(format!(
+                    "macro expansion nests deeper than {MAX_MACRO_DEPTH}"
+                ));
+            }
+            let replacement: Vec<StreamTok> = body
+                .into_iter()
+                .map(|t| StreamTok {
+                    tok: t,
+                    hide: next_hide.clone(),
+                })
+                .collect();
+            stream.splice(i..next, replacement);
+            // Rescan the replacement together with the remaining tokens so a function-like
+            // macro invocation split across an expansion boundary still finds its `)`.
         }
         Ok(())
     }
@@ -593,13 +647,7 @@ impl Preprocessor {
         let mut expanded = Vec::new();
         let mut stats = ExpandStats { expansions: 0 };
         let mut emitted = self.emitted_bytes;
-        self.expand(
-            &resolved,
-            &mut expanded,
-            &mut Vec::new(),
-            &mut stats,
-            &mut emitted,
-        )?;
+        self.expand(&resolved, &mut expanded, &[], &mut stats, &mut emitted)?;
         self.emitted_bytes = emitted;
         self.spent_expansions = self.spent_expansions.saturating_add(stats.expansions);
         if self.spent_expansions > MAX_MACRO_EXPANSIONS {
@@ -714,27 +762,6 @@ fn push_out(
     text.push_str(piece);
     *tokens += 1;
     Ok(())
-}
-
-/// Splits `f(a, (b, c))` into arguments, starting at the `(` at `open`. Returns the arguments
-/// and the index after `)`, or `None` when the line ends first.
-fn macro_args(toks: &[String], open: usize) -> Option<(Vec<Vec<String>>, usize)> {
-    let mut args = vec![Vec::new()];
-    let mut depth = 0;
-    for (i, t) in toks.iter().enumerate().skip(open + 1) {
-        match t.as_str() {
-            "(" => depth += 1,
-            ")" if depth == 0 => return Some((args, i + 1)),
-            ")" => depth -= 1,
-            "," if depth == 0 => {
-                args.push(Vec::new());
-                continue;
-            }
-            _ => {}
-        }
-        args.last_mut()?.push(t.clone());
-    }
-    None
 }
 
 fn is_ident(s: &str) -> bool {

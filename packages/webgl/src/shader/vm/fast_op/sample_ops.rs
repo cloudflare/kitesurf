@@ -421,7 +421,7 @@ pub(super) fn sample_cube_lod_fast(
     merge_sampled_window(&mut regs[..], dst_i, active, &out);
 }
 
-/// `TextureSize2D` direct path: uniform splats of the sampled texture size into `dst..dst+2`.
+/// `TextureSize2D` direct path, per lane when the LOD differs across the batch.
 #[inline(never)]
 pub(super) fn texture_size_2d_fast(
     regs: &mut [Lane16; FAST_REG_CAP],
@@ -430,11 +430,29 @@ pub(super) fn texture_size_2d_fast(
     sampler: u8,
     lod: u8,
 ) {
-    let lod_i = regs[usize::from(lod)].0[0].to_f32s()[0] as i32;
-    let (w, h) = ctx.samplers.texture_size_2d(sampler, lod_i);
+    let lod_vals = regs[usize::from(lod)].to_array();
+    let first = lod_vals[0] as i32;
+    let (w, h) = ctx.samplers.texture_size_2d(sampler, first);
     let dst_i = usize::from(dst);
-    regs[dst_i] = Lane16::splat_f32(w);
-    regs[dst_i + 1] = Lane16::splat_f32(h);
+    if lod_vals.iter().all(|&v| v as i32 == first) {
+        regs[dst_i] = Lane16::splat_f32(w);
+        regs[dst_i + 1] = Lane16::splat_f32(h);
+        return;
+    }
+    let mut ws = [0.0f32; 16];
+    let mut hs = [0.0f32; 16];
+    for (i, &value) in lod_vals.iter().enumerate() {
+        let level = value as i32;
+        let (wi, hi) = if level == first {
+            (w, h)
+        } else {
+            ctx.samplers.texture_size_2d(sampler, level)
+        };
+        ws[i] = wi;
+        hs[i] = hi;
+    }
+    regs[dst_i] = Lane16::from_array(ws);
+    regs[dst_i + 1] = Lane16::from_array(hs);
 }
 
 /// `Sample2DLod`, `TexelFetch2D`, `SampleCubeLod` and `TextureSize2D`: direct sampler calls

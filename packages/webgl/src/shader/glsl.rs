@@ -20,8 +20,8 @@ use crate::shader::codegen::{
 };
 use crate::shader::ir::{
     builtin_id, frag_out, invariant_builtin, vert_out, AttribDesc, BitOp, FragOutputDesc, GlApi,
-    GlType, Op, Precision, RawShader, ShaderReflection, ShaderStage, UniformDesc, VaryingDesc,
-    MAX_ATTRIB_SLOTS, MAX_MRT_OUTPUTS, MAX_SAMPLERS, MAX_VARYING_SLOTS,
+    GlType, LinkSignatures, Op, Precision, RawShader, ShaderReflection, ShaderStage, UniformDesc,
+    VaryingDesc, MAX_ATTRIB_SLOTS, MAX_MRT_OUTPUTS, MAX_SAMPLERS, MAX_VARYING_SLOTS,
 };
 use std::borrow::Cow;
 
@@ -105,6 +105,7 @@ pub fn compile_stage_with_extensions(
     let mut c = Compiler::new(
         Cursor::new(toks),
         version,
+        api,
         token_limit,
         stage,
         supported,
@@ -327,6 +328,8 @@ pub(crate) struct Frame {
     /// `Function::body` of the inlined overload: overloads share a name but not a body.
     pub body: usize,
     pub ret_ty: Option<Ty>,
+    /// True when the declared return type is `uint` / `uvec*`.
+    pub ret_unsigned: bool,
     /// The return value: one register set when the body has a single closing `return`,
     /// otherwise a slot every `return` stores into.
     pub result: Option<Val>,
@@ -418,7 +421,18 @@ impl PrecisionDefaults {
     }
 }
 
+/// Canonical precision tag for cross-stage type signatures.
+fn precision_tag(precision: Option<Precision>) -> &'static str {
+    match precision {
+        Some(Precision::Lowp) => "low",
+        Some(Precision::Mediump) => "med",
+        Some(Precision::Highp) => "high",
+        None => "none",
+    }
+}
+
 /// The suffix on a declarator: no array, a sized array, or `[]` (length from the initializer).
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArraySuffix {
     None,
     Sized(u32),
@@ -487,6 +501,8 @@ pub(crate) struct Compiler {
     pub toks: Cursor,
     pub b: Builder,
     pub version: Version,
+    /// WebGL API version the shader compiles for.
+    pub api: GlApi,
     /// Maximum GLSL token length for the compiling WebGL API.
     pub ident_limit: usize,
     pub stage: ShaderStage,
@@ -497,6 +513,8 @@ pub(crate) struct Compiler {
     /// True when `gl_FragColor` broadcasts to every active draw buffer.
     pub broadcast_frag_color: bool,
     pub functions: Vec<(String, Vec<Function>)>,
+    /// Every function name seen, including prototypes, for name-conflict checks.
+    pub function_names: Vec<String>,
     pub frames: Vec<Frame>,
     pub loops: Vec<LoopFrame>,
     /// Loops and switches in lexical order, for `break` target resolution.
@@ -509,6 +527,10 @@ pub(crate) struct Compiler {
     pub uniforms: Vec<UniformDesc>,
     /// Top-level struct uniform names paired with canonical signatures for linking.
     pub uniform_structs: Vec<(String, String)>,
+    /// Uniform block names paired with member and layout signatures for linking.
+    pub uniform_blocks: Vec<(String, String)>,
+    /// Declared uniform block names, which cannot repeat in one shader.
+    pub uniform_block_names: Vec<String>,
     pub varyings: Vec<VaryingDesc>,
     pub uniform_f32: u16,
     pub sampler_count: u8,
@@ -557,9 +579,11 @@ pub(crate) struct Compiler {
 }
 
 impl Compiler {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         toks: Cursor,
         version: Version,
+        api: GlApi,
         ident_limit: usize,
         stage: ShaderStage,
         supported: ShaderExtensions,
@@ -575,12 +599,14 @@ impl Compiler {
             toks,
             b: Builder::new(),
             version,
+            api,
             ident_limit,
             stage,
             supported,
             extensions,
             broadcast_frag_color: false,
             functions: Vec::new(),
+            function_names: Vec::new(),
             frames: Vec::new(),
             loops: Vec::new(),
             break_stack: Vec::new(),
@@ -589,6 +615,8 @@ impl Compiler {
             attribs: Vec::new(),
             uniforms: Vec::with_capacity(8),
             uniform_structs: Vec::new(),
+            uniform_blocks: Vec::new(),
+            uniform_block_names: Vec::new(),
             varyings: Vec::new(),
             uniform_f32: 0,
             sampler_count: 0,
@@ -750,7 +778,7 @@ impl Compiler {
         matches!(base, Ty::Struct { .. }).then(|| self.type_signature(ty, include_precision))
     }
 
-    fn type_signature(&self, ty: &Ty, include_precision: bool) -> String {
+    pub(super) fn type_signature(&self, ty: &Ty, include_precision: bool) -> String {
         match ty {
             Ty::Vec(kind, n) => {
                 let base = match kind {
@@ -783,12 +811,7 @@ impl Compiler {
                     sig.push_str(&self.type_signature(&field.ty, include_precision));
                     if include_precision {
                         sig.push(':');
-                        sig.push_str(match field.precision {
-                            Some(Precision::Lowp) => "low",
-                            Some(Precision::Mediump) => "med",
-                            Some(Precision::Highp) => "high",
-                            None => "none",
-                        });
+                        sig.push_str(precision_tag(field.precision));
                     }
                     sig.push(';');
                 }
@@ -894,10 +917,18 @@ impl Compiler {
                 is_array: out.is_array,
             })
             .collect();
+        let uniform_structs = std::mem::take(&mut self.uniform_structs);
+        let uniform_blocks = std::mem::take(&mut self.uniform_blocks);
+        let link_sigs = (!uniform_structs.is_empty() || !uniform_blocks.is_empty()).then(|| {
+            Box::new(LinkSignatures {
+                uniform_structs,
+                uniform_blocks,
+            })
+        });
         ShaderReflection {
             attributes: std::mem::take(&mut self.attribs),
             uniforms: std::mem::take(&mut self.uniforms),
-            uniform_structs: std::mem::take(&mut self.uniform_structs),
+            link_sigs,
             varyings,
             color_outputs,
             uniform_f32_count: self.uniform_f32,

@@ -972,13 +972,28 @@ fn merge_uniforms(
 ) -> bool {
     out.clear();
     out.reserve(vs.reflection.uniforms.len() + fs.reflection.uniforms.len());
-    for (root, sig) in &vs.reflection.uniform_structs {
-        match fs
-            .reflection
-            .uniform_structs
-            .iter()
-            .find(|(n, _)| n == root)
-        {
+    let vs_structs = vs
+        .reflection
+        .link_sigs
+        .as_deref()
+        .map_or(&[][..], |s| s.uniform_structs.as_slice());
+    let fs_structs = fs
+        .reflection
+        .link_sigs
+        .as_deref()
+        .map_or(&[][..], |s| s.uniform_structs.as_slice());
+    let vs_blocks = vs
+        .reflection
+        .link_sigs
+        .as_deref()
+        .map_or(&[][..], |s| s.uniform_blocks.as_slice());
+    let fs_blocks = fs
+        .reflection
+        .link_sigs
+        .as_deref()
+        .map_or(&[][..], |s| s.uniform_blocks.as_slice());
+    for (root, sig) in vs_structs {
+        match fs_structs.iter().find(|(n, _)| n == root) {
             Some((_, other)) if other != sig => {
                 return set_error_named(
                     err,
@@ -1003,13 +1018,8 @@ fn merge_uniforms(
             _ => {}
         }
     }
-    for (root, sig) in &fs.reflection.uniform_structs {
-        if let Some((_, other)) = vs
-            .reflection
-            .uniform_structs
-            .iter()
-            .find(|(n, _)| n == root)
-        {
+    for (root, sig) in fs_structs {
+        if let Some((_, other)) = vs_structs.iter().find(|(n, _)| n == root) {
             if other != sig {
                 return set_error_named(
                     err,
@@ -1030,6 +1040,18 @@ fn merge_uniforms(
                 root,
                 "' has different types in the two stages",
             );
+        }
+    }
+    for (name, sig) in vs_blocks {
+        if let Some((_, other)) = fs_blocks.iter().find(|(n, _)| n == name) {
+            if other != sig {
+                return set_error_named(
+                    err,
+                    "uniform block '",
+                    name,
+                    "' has different members or layout in the two stages",
+                );
+            }
         }
     }
     let mut by_key: HashMap<(Option<String>, String), usize> =

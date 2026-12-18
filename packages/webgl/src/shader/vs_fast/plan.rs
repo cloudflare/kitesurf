@@ -7,7 +7,9 @@ use core::mem::size_of;
 use crate::math::{Lane16, Lane4};
 use crate::shader::ir::{CompiledShader, Op, MAX_ATTRIB_SLOTS};
 
-use super::eval::{constant_poly, Eval, FeatureDef, FeatureKind, Poly, Term, Value};
+use super::eval::{
+    constant_poly, uniform_constant_poly, Eval, FeatureDef, FeatureKind, Poly, Term, Value,
+};
 use super::{
     AFFINE_INLINE_TERMS, MAX_COEF_TERMS, MAX_EXPR_NODES, MAX_FEATURES, MAX_OPS, MAX_TERMS, NO_SLOT,
 };
@@ -42,6 +44,8 @@ struct Coef {
     terms: [CoefTerm; MAX_COEF_TERMS],
     len: u8,
     expr: CoefExpr,
+    /// True when a bound uniform participates, so a zero value is not a structural zero.
+    varies: bool,
 }
 
 /// `f32` equality by bits: `+0 == -0`, and NaN is never equal to anything.
@@ -61,7 +65,10 @@ impl PartialEq for Coef {
         if self.expr != CoefExpr::Affine {
             return true;
         }
-        f32_bits_eq(self.bias, other.bias) && self.len == other.len && self.terms() == other.terms()
+        self.varies == other.varies
+            && f32_bits_eq(self.bias, other.bias)
+            && self.len == other.len
+            && self.terms() == other.terms()
     }
 }
 
@@ -72,7 +79,13 @@ impl Coef {
         terms: [CoefTerm { slot: 0, k: 0.0 }; MAX_COEF_TERMS],
         len: 0,
         expr: CoefExpr::Affine,
+        varies: false,
     };
+
+    /// True for a zero that no uniform can change, so dropping its term keeps the plan shape.
+    fn is_structural_zero(&self) -> bool {
+        self.expr == CoefExpr::Affine && !self.varies && self.len == 0 && self.bias == 0.0
+    }
 
     fn terms(&self) -> &[CoefTerm] {
         let len = usize::from(self.len).min(MAX_COEF_TERMS);
@@ -90,6 +103,7 @@ impl Coef {
     /// Negates `other` into this zeroed coefficient, keeping its active term count.
     fn neg_into(&mut self, other: &Self) {
         self.expr = CoefExpr::Affine;
+        self.varies = other.varies;
         self.bias = -other.bias;
         self.len = other.len;
         for (dst, term) in self.terms.iter_mut().zip(other.terms()) {
@@ -120,6 +134,7 @@ impl Coef {
     /// scalars is refused.
     fn add_into(&mut self, a: &Self, b: &Self) -> bool {
         self.bias = a.bias + b.bias;
+        self.varies = a.varies || b.varies;
         self.len = 0;
         for term in a.terms().iter().chain(b.terms()) {
             let existing = self.terms().iter().position(|slot| slot.slot == term.slot);
@@ -155,6 +170,7 @@ impl Coef {
             return false;
         };
         self.terms = form.terms;
+        self.varies = a.varies || b.varies;
         let scale = other.bias;
         self.bias = form.bias * scale;
         self.len = form.len;
@@ -195,6 +211,7 @@ fn coef_hash(coef: &Coef) -> u64 {
     match coef.expr {
         CoefExpr::Affine => {
             hash = hash_word(hash, 0);
+            hash = hash_word(hash, u32::from(coef.varies));
             hash = hash_word(hash, hash_bits(coef.bias));
             hash = hash_word(hash, u32::from(coef.len));
             for term in coef.terms() {
@@ -341,6 +358,23 @@ impl CoefPool {
         self.intern_candidate(coef)
     }
 
+    /// One uniform-init scalar, kept distinct from a literal with the same current value.
+    #[inline(never)]
+    pub(super) fn uniform_constant(&mut self, bias: f32) -> u32 {
+        let mut coef = Coef::ZERO;
+        coef.bias = bias;
+        coef.varies = true;
+        self.intern_candidate(coef)
+    }
+
+    /// Interns a folded constant that depends on a uniform when `varies` is set.
+    fn folded_constant(&mut self, bias: f32, varies: bool) -> u32 {
+        let mut coef = Coef::ZERO;
+        coef.bias = bias;
+        coef.varies = varies;
+        self.intern_candidate(coef)
+    }
+
     /// One per-instance attribute scalar, read as a coefficient.
     #[inline(never)]
     pub(super) fn symbol(&mut self, slot: u16) -> u32 {
@@ -348,6 +382,11 @@ impl CoefPool {
         coef.terms[0] = CoefTerm { slot, k: 1.0 };
         coef.len = 1;
         self.intern_candidate(coef)
+    }
+
+    /// True when `index` is a zero invariant of every uniform value.
+    pub(super) fn is_structural_zero(&self, index: u32) -> bool {
+        self.get(index).is_structural_zero()
     }
 
     /// The folded value of a uniform-only coefficient.
@@ -403,7 +442,7 @@ impl CoefPool {
     pub(super) fn div(&mut self, a: u32, b: u32) -> Option<u32> {
         let (ca, cb) = (*self.get(a), *self.get(b));
         if ca.is_constant() && cb.is_constant() {
-            return Some(self.constant(ca.bias / cb.bias));
+            return Some(self.folded_constant(ca.bias / cb.bias, ca.varies || cb.varies));
         }
         if cb.is_constant() && cb.bias == 1.0 {
             return Some(a);
@@ -415,7 +454,8 @@ impl CoefPool {
     pub(super) fn mul_add(&mut self, a: u32, b: u32, c: u32) -> Option<u32> {
         let (ca, cb, cc) = (*self.get(a), *self.get(b), *self.get(c));
         if ca.is_constant() && cb.is_constant() && cc.is_constant() {
-            return Some(self.constant(scalar_mul_add(ca.bias, cb.bias, cc.bias)));
+            let varies = ca.varies || cb.varies || cc.varies;
+            return Some(self.folded_constant(scalar_mul_add(ca.bias, cb.bias, cc.bias), varies));
         }
         self.expr(CoefExpr::MulAdd { a, b, c })
     }
@@ -424,7 +464,7 @@ impl CoefPool {
     pub(super) fn sqrt(&mut self, a: u32) -> Option<u32> {
         let ca = *self.get(a);
         if ca.is_constant() {
-            return Some(self.constant(scalar_sqrt(ca.bias)));
+            return Some(self.folded_constant(scalar_sqrt(ca.bias), ca.varies));
         }
         self.expr(CoefExpr::Sqrt { a })
     }
@@ -634,7 +674,7 @@ impl VsFastKernel {
         }
         for &(reg, slot) in self.uniform_inits.iter() {
             let bias = uniforms.get(slot as usize).copied().unwrap_or(0.0);
-            let idx = eval.push(Value::Poly(constant_poly(coefs, bias)));
+            let idx = eval.push(Value::Poly(uniform_constant_poly(coefs, bias)));
             eval.set(reg, idx);
         }
         eval.run(&self.setup_ops, stores, coefs)?;

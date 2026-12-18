@@ -242,12 +242,30 @@ pub(super) fn exec_sample(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, o
 
 #[inline(never)]
 fn exec_texture_size_2d(regs: &mut [Lane16], ctx: &Ctx<'_>, dst: u16, sampler: u8, lod: u16) {
-    let lod_i = regs
+    let lod_vals = regs
         .get(usize::from(lod))
-        .map_or(0.0, |r| r.0[0].to_f32s()[0]) as i32;
-    let (w, h) = ctx.samplers.texture_size_2d(sampler, lod_i);
-    wr(regs, dst, Lane16::splat_f32(w));
-    wr(regs, dst.wrapping_add(1), Lane16::splat_f32(h));
+        .map_or([0.0; 16], |r| r.to_array());
+    let first = lod_vals[0] as i32;
+    let (w, h) = ctx.samplers.texture_size_2d(sampler, first);
+    if lod_vals.iter().all(|&v| v as i32 == first) {
+        wr(regs, dst, Lane16::splat_f32(w));
+        wr(regs, dst.wrapping_add(1), Lane16::splat_f32(h));
+        return;
+    }
+    let mut ws = [0.0f32; 16];
+    let mut hs = [0.0f32; 16];
+    for (i, &value) in lod_vals.iter().enumerate() {
+        let level = value as i32;
+        let (wi, hi) = if level == first {
+            (w, h)
+        } else {
+            ctx.samplers.texture_size_2d(sampler, level)
+        };
+        ws[i] = wi;
+        hs[i] = hi;
+    }
+    wr(regs, dst, Lane16::from_array(ws));
+    wr(regs, dst.wrapping_add(1), Lane16::from_array(hs));
 }
 
 /// Cold texture forms (cube, array, 3D and shadow): one shared output array and borrowed
@@ -433,13 +451,34 @@ fn exec_sample_cold(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, op: Op)
             write_batch_ref(regs, dst, active, &out);
         }
         Op::TextureSize3D { dst, sampler, lod } => {
-            let lod_i = regs
+            let lod_vals = regs
                 .get(usize::from(lod))
-                .map_or(0.0, |r| r.0[0].to_f32s()[0]) as i32;
-            let (w, h, d) = ctx.samplers.texture_size_3d(sampler as usize, lod_i);
-            wr(regs, dst, Lane16::splat_f32(w as f32));
-            wr(regs, dst.wrapping_add(1), Lane16::splat_f32(h as f32));
-            wr(regs, dst.wrapping_add(2), Lane16::splat_f32(d as f32));
+                .map_or([0.0; 16], |r| r.to_array());
+            let first = lod_vals[0] as i32;
+            let (w, h, d) = ctx.samplers.texture_size_3d(sampler as usize, first);
+            if lod_vals.iter().all(|&v| v as i32 == first) {
+                wr(regs, dst, Lane16::splat_f32(w as f32));
+                wr(regs, dst.wrapping_add(1), Lane16::splat_f32(h as f32));
+                wr(regs, dst.wrapping_add(2), Lane16::splat_f32(d as f32));
+                return;
+            }
+            let mut ws = [0.0f32; 16];
+            let mut hs = [0.0f32; 16];
+            let mut ds = [0.0f32; 16];
+            for (i, &value) in lod_vals.iter().enumerate() {
+                let level = value as i32;
+                let (wi, hi, di) = if level == first {
+                    (w, h, d)
+                } else {
+                    ctx.samplers.texture_size_3d(sampler as usize, level)
+                };
+                ws[i] = wi as f32;
+                hs[i] = hi as f32;
+                ds[i] = di as f32;
+            }
+            wr(regs, dst, Lane16::from_array(ws));
+            wr(regs, dst.wrapping_add(1), Lane16::from_array(hs));
+            wr(regs, dst.wrapping_add(2), Lane16::from_array(ds));
         }
         _ => {}
     }
