@@ -107,8 +107,12 @@ const bridge = vi.hoisted(() => ({
   onExec: undefined as ((bytes: Uint8Array) => void) | undefined,
   error: 0,
   getProgramParameter: undefined as
-    | ((nodeId: number, program: number, pname: number) => number)
+    | ((nodeId: number, program: number, pname: number) => number | null | undefined)
     | undefined,
+  getShaderParameter: undefined as
+    | ((nodeId: number, shader: number, pname: number) => number | null | undefined)
+    | undefined,
+  getParameter: undefined as ((nodeId: number, pname: number) => unknown) | undefined,
   getTexParameter: undefined as
     | ((nodeId: number, target: number, pname: number) => number)
     | undefined,
@@ -271,7 +275,10 @@ vi.mock("../src/state.js", async (importOriginal) => {
           bridge.endQueryCalls.push(target);
         },
         webglGetQueryResult: () => bridge.queryResult,
-        webglGetParameter: (_nodeId: number, pname: number) => bridge.bindings.get(pname) ?? 0,
+        webglGetParameter: (nodeId: number, pname: number) =>
+          bridge.getParameter
+            ? bridge.getParameter(nodeId, pname)
+            : (bridge.bindings.get(pname) ?? 0),
         get webglGetFramebufferAttachmentParameter() {
           if (bridge.getFramebufferAttachmentParameter) {
             return bridge.getFramebufferAttachmentParameter;
@@ -442,7 +449,10 @@ vi.mock("../src/state.js", async (importOriginal) => {
         },
         webglGetAttribLocation: (nodeId: number, program: number, name: string) =>
           bridge.getAttribLocation ? bridge.getAttribLocation(nodeId, program, name) : 0,
-        webglGetShaderParameter: () => 0,
+        webglGetShaderParameter: (nodeId: number, shader: number, pname: number) =>
+          bridge.getShaderParameter
+            ? bridge.getShaderParameter(nodeId, shader, pname)
+            : 0,
         get webglGetProgramParameter() {
           return bridge.getProgramParameter ?? (() => 0);
         },
@@ -741,6 +751,8 @@ beforeEach(() => {
   bridge.onExec = undefined;
   bridge.error = 0;
   bridge.getProgramParameter = undefined;
+  bridge.getShaderParameter = undefined;
+  bridge.getParameter = undefined;
   bridge.getTexParameter = undefined;
   bridge.getBufferParameter = undefined;
   bridge.getRenderbufferParameter = undefined;
@@ -4355,6 +4367,290 @@ it("defers query result availability until a later task", () => {
     vi.clearAllTimers();
     vi.useRealTimers();
   }
+});
+
+it("isolates active queries per target and rejects occlusion overlap", () => {
+  vi.useFakeTimers();
+  try {
+    const gl = context();
+    const other = context();
+    const tf = constant(gl, "TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN");
+    const any = constant(gl, "ANY_SAMPLES_PASSED");
+    const anyConservative = constant(gl, "ANY_SAMPLES_PASSED_CONSERVATIVE");
+    const current = constant(gl, "CURRENT_QUERY");
+    const available = constant(gl, "QUERY_RESULT_AVAILABLE");
+    const result = constant(gl, "QUERY_RESULT");
+    const invalidEnum = constant(gl, "INVALID_ENUM");
+    const invalidOperation = constant(gl, "INVALID_OPERATION");
+    const noError = constant(gl, "NO_ERROR");
+
+    const q1 = gl.createQuery();
+    const q2 = gl.createQuery();
+    if (!q1 || !q2) throw new Error("createQuery failed");
+
+    // A fresh query is not a query object until beginQuery binds it.
+    expect(gl.isQuery(q1)).toBe(false);
+    expect(gl.getQueryParameter(q1, available)).toBeNull();
+    expect(gl.getError()).toBe(invalidOperation);
+
+    gl.beginQuery(any, q1);
+    expect(gl.getError()).toBe(noError);
+    expect(gl.isQuery(q1)).toBe(true);
+    expect(gl.getQuery(any, current)).toBe(q1);
+    // Negative control: the query is active only on its exact target.
+    expect(gl.getQuery(anyConservative, current)).toBeNull();
+    expect(gl.getQuery(tf, current)).toBeNull();
+
+    gl.beginQuery(anyConservative, q2);
+    expect(gl.getError()).toBe(invalidOperation);
+    expect(gl.getQuery(anyConservative, current)).toBeNull();
+
+    // Unrelated transform feedback queries may overlap with occlusion queries.
+    gl.beginQuery(tf, q2);
+    expect(gl.getError()).toBe(noError);
+    expect(gl.getQuery(tf, current)).toBe(q2);
+
+    gl.endQuery(tf);
+    expect(gl.getError()).toBe(noError);
+    gl.endQuery(any);
+    expect(gl.getError()).toBe(noError);
+    gl.endQuery(any);
+    expect(gl.getError()).toBe(invalidOperation);
+    gl.endQuery(0);
+    expect(gl.getError()).toBe(invalidEnum);
+    vi.advanceTimersByTime(1);
+
+    // q1 stays bound to ANY_SAMPLES_PASSED and cannot move to another target.
+    gl.beginQuery(tf, q1);
+    expect(gl.getError()).toBe(invalidOperation);
+    expect(gl.getQuery(tf, current)).toBeNull();
+    gl.beginQuery(any, q1);
+    expect(gl.getError()).toBe(noError);
+    gl.endQuery(any);
+    expect(gl.getError()).toBe(noError);
+    vi.advanceTimersByTime(1);
+
+    expect(gl.getQueryParameter(q1, result)).toBe(false);
+    expect(gl.getQueryParameter(q1, -1)).toBeNull();
+    expect(gl.getError()).toBe(invalidEnum);
+    expect(gl.getQuery(any, -1)).toBeNull();
+    expect(gl.getError()).toBe(invalidEnum);
+    expect(gl.getQuery(0, current)).toBeNull();
+    expect(gl.getError()).toBe(invalidEnum);
+
+    // Deleting an active query clears its target slot immediately.
+    gl.beginQuery(any, q1);
+    gl.deleteQuery(q1);
+    expect(gl.getError()).toBe(noError);
+    expect(gl.getQuery(any, current)).toBeNull();
+    expect(gl.isQuery(q1)).toBe(false);
+    gl.beginQuery(any, q1);
+    expect(gl.getError()).toBe(invalidOperation);
+    expect(gl.getQueryParameter(q1, available)).toBeNull();
+    expect(gl.getError()).toBe(invalidOperation);
+
+    // Foreign queries and active queries reject getQueryParameter.
+    const foreign = other.createQuery();
+    if (!foreign) throw new Error("foreign createQuery failed");
+    gl.beginQuery(any, foreign);
+    expect(gl.getError()).toBe(invalidOperation);
+    expect(gl.getQueryParameter(foreign, available)).toBeNull();
+    expect(gl.getError()).toBe(invalidOperation);
+
+    // Conservative occlusion blocks ANY_SAMPLES_PASSED in the other direction too.
+    const q3 = gl.createQuery();
+    const q4 = gl.createQuery();
+    if (!q3 || !q4) throw new Error("createQuery failed");
+    gl.beginQuery(anyConservative, q3);
+    expect(gl.getError()).toBe(noError);
+    expect(gl.getQueryParameter(q3, available)).toBeNull();
+    expect(gl.getError()).toBe(invalidOperation);
+    gl.beginQuery(any, q4);
+    expect(gl.getError()).toBe(invalidOperation);
+    expect(gl.getQuery(any, current)).toBeNull();
+    gl.endQuery(anyConservative);
+    expect(gl.getError()).toBe(noError);
+
+    expect(() => gl.beginQuery(any, null as unknown as WebGLQuery)).toThrow(TypeError);
+    expect(() => gl.getQueryParameter(null as unknown as WebGLQuery, available)).toThrow(
+      TypeError,
+    );
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+});
+
+it("fences syncs, defers signaling, and maps sync state", () => {
+  vi.useFakeTimers();
+  try {
+    const gl = context();
+    const other = context();
+    const noError = constant(gl, "NO_ERROR");
+    const invalidEnum = constant(gl, "INVALID_ENUM");
+    const invalidValue = constant(gl, "INVALID_VALUE");
+    const invalidOperation = constant(gl, "INVALID_OPERATION");
+    const gpuCommandsComplete = constant(gl, "SYNC_GPU_COMMANDS_COMPLETE");
+    const unsignaled = constant(gl, "UNSIGNALED");
+    const signaled = constant(gl, "SIGNALED");
+    const alreadySignaled = constant(gl, "ALREADY_SIGNALED");
+    const timeoutExpired = constant(gl, "TIMEOUT_EXPIRED");
+    const waitFailed = constant(gl, "WAIT_FAILED");
+    const timeoutIgnored = constant(gl, "TIMEOUT_IGNORED");
+
+    expect(gl.getParameter(constant(gl, "MAX_CLIENT_WAIT_TIMEOUT_WEBGL"))).toBe(0);
+    expect(gl.getError()).toBe(noError);
+
+    expect(gl.fenceSync(0, 0)).toBeNull();
+    expect(gl.getError()).toBe(invalidEnum);
+    expect(gl.fenceSync(gpuCommandsComplete, 1)).toBeNull();
+    expect(gl.getError()).toBe(invalidValue);
+
+    const sync = gl.fenceSync(gpuCommandsComplete, 0);
+    if (!sync) throw new Error("fenceSync failed");
+    expect(gl.getError()).toBe(noError);
+    expect(gl.isSync(sync)).toBe(true);
+    expect(gl.isSync(null)).toBe(false);
+    expect(gl.isSync(undefined)).toBe(false);
+    expect(() => gl.isSync({})).toThrow(TypeError);
+    expect(gl.getSyncParameter(sync, constant(gl, "OBJECT_TYPE"))).toBe(constant(gl, "SYNC_FENCE"));
+    expect(gl.getSyncParameter(sync, constant(gl, "SYNC_CONDITION"))).toBe(gpuCommandsComplete);
+    expect(gl.getSyncParameter(sync, constant(gl, "SYNC_FLAGS"))).toBe(0);
+
+    // Not signaled in the creating turn, matching sync-webgl-specific.html.
+    expect(gl.getSyncParameter(sync, constant(gl, "SYNC_STATUS"))).toBe(unsignaled);
+    expect(gl.clientWaitSync(sync, 0, 0)).toBe(timeoutExpired);
+    expect(gl.getError()).toBe(noError);
+
+    // Negative control: timeout and flag validation.
+    expect(gl.clientWaitSync(sync, 0, 1)).toBe(waitFailed);
+    expect(gl.getError()).toBe(invalidOperation);
+    expect(gl.clientWaitSync(sync, 0, -1)).toBe(waitFailed);
+    expect(gl.getError()).toBe(invalidValue);
+    expect(gl.clientWaitSync(sync, 4, 0)).toBe(waitFailed);
+    expect(gl.getError()).toBe(invalidValue);
+
+    expect(() => gl.clientWaitSync(null, 0, 0)).toThrow(TypeError);
+    expect(() => gl.waitSync(null, 0, timeoutIgnored)).toThrow(TypeError);
+    expect(() => gl.getSyncParameter(null, constant(gl, "OBJECT_TYPE"))).toThrow(TypeError);
+
+    vi.advanceTimersByTime(1);
+    expect(gl.getSyncParameter(sync, constant(gl, "SYNC_STATUS"))).toBe(signaled);
+    expect(gl.clientWaitSync(sync, 0, 0)).toBe(alreadySignaled);
+    expect(gl.clientWaitSync(sync, constant(gl, "SYNC_FLUSH_COMMANDS_BIT"), 0)).toBe(
+      alreadySignaled,
+    );
+
+    gl.waitSync(sync, 0, timeoutIgnored);
+    expect(gl.getError()).toBe(noError);
+    gl.waitSync(sync, 0x10, timeoutIgnored);
+    expect(gl.getError()).toBe(invalidValue);
+    gl.waitSync(sync, 0, 0);
+    expect(gl.getError()).toBe(invalidValue);
+
+    expect(gl.getSyncParameter(sync, -1)).toBeNull();
+    expect(gl.getError()).toBe(invalidEnum);
+    const foreign = other.fenceSync(gpuCommandsComplete, 0);
+    if (!foreign) throw new Error("foreign fenceSync failed");
+    expect(gl.isSync(foreign)).toBe(false);
+    expect(gl.clientWaitSync(foreign, 0, 0)).toBe(waitFailed);
+    expect(gl.getError()).toBe(invalidOperation);
+    expect(gl.getSyncParameter(foreign, constant(gl, "OBJECT_TYPE"))).toBeNull();
+    expect(gl.getError()).toBe(invalidOperation);
+    gl.waitSync(foreign, 0, timeoutIgnored);
+    expect(gl.getError()).toBe(invalidOperation);
+    gl.deleteSync(foreign);
+    expect(gl.getError()).toBe(invalidOperation);
+
+    // deleteSync lifecycle: null/undefined are quiet, repeat delete is quiet.
+    gl.deleteSync(null);
+    gl.deleteSync(undefined);
+    expect(gl.getError()).toBe(noError);
+    expect(() => gl.deleteSync({})).toThrow(TypeError);
+    gl.deleteSync(sync);
+    expect(gl.isSync(sync)).toBe(false);
+    expect(gl.clientWaitSync(sync, 0, 0)).toBe(waitFailed);
+    expect(gl.getError()).toBe(invalidOperation);
+    gl.deleteSync(sync);
+    expect(gl.getError()).toBe(noError);
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+});
+
+it("returns WAIT_FAILED and null from sync calls on a lost context", () => {
+  vi.useFakeTimers();
+  try {
+    const gl = context();
+    const gpuCommandsComplete = constant(gl, "SYNC_GPU_COMMANDS_COMPLETE");
+    const sync = gl.fenceSync(gpuCommandsComplete, 0);
+    if (!sync) throw new Error("fenceSync failed");
+    gl.forceContextLoss();
+    expect(gl.isContextLost()).toBe(true);
+    expect(gl.fenceSync(gpuCommandsComplete, 0)).toBeNull();
+    expect(gl.clientWaitSync(sync, 0, 0)).toBe(constant(gl, "WAIT_FAILED"));
+    gl.waitSync(sync, 0, constant(gl, "TIMEOUT_IGNORED"));
+    expect(gl.getSyncParameter(sync, constant(gl, "OBJECT_TYPE"))).toBeNull();
+    expect(gl.isSync(sync)).toBe(false);
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+});
+
+it("maps missing program and shader parameter replies to null", () => {
+  const gl = context();
+  const noError = constant(gl, "NO_ERROR");
+  const invalidEnum = constant(gl, "INVALID_ENUM");
+  const invalidOperation = constant(gl, "INVALID_OPERATION");
+  const linkStatus = constant(gl, "LINK_STATUS");
+  const activeUniforms = constant(gl, "ACTIVE_UNIFORMS");
+  const compileStatus = constant(gl, "COMPILE_STATUS");
+  const vertexShader = constant(gl, "VERTEX_SHADER");
+  const program = gl.createProgram();
+  const shader = gl.createShader(vertexShader);
+  if (!program || !shader) throw new Error("object creation failed");
+
+  // Rust Option<i32> None arrives as null/undefined and must stay null, not 0.
+  bridge.getProgramParameter = () => null;
+  expect(gl.getProgramParameter(program, linkStatus)).toBeNull();
+  expect(gl.getProgramParameter(program, activeUniforms)).toBeNull();
+  bridge.getProgramParameter = () => undefined;
+  expect(gl.getProgramParameter(program, linkStatus)).toBeNull();
+  // Negative control: present values still map to booleans and integers.
+  bridge.getProgramParameter = (_nodeId, _program, pname) => (pname === linkStatus ? 1 : 4);
+  expect(gl.getProgramParameter(program, linkStatus)).toBe(true);
+  expect(gl.getProgramParameter(program, activeUniforms)).toBe(4);
+
+  bridge.getShaderParameter = () => null;
+  expect(gl.getShaderParameter(shader, compileStatus)).toBeNull();
+  bridge.getShaderParameter = () => undefined;
+  expect(gl.getShaderParameter(shader, compileStatus)).toBeNull();
+  bridge.getShaderParameter = () => 1;
+  expect(gl.getShaderParameter(shader, compileStatus)).toBe(true);
+  // Invalid pname is still rejected before the bridge.
+  expect(gl.getShaderParameter(shader, linkStatus)).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+
+  // Unsupported IMPLEMENTATION_COLOR_READ_* replies map to null with the GL error intact.
+  const readFormat = constant(gl, "IMPLEMENTATION_COLOR_READ_FORMAT");
+  const readType = constant(gl, "IMPLEMENTATION_COLOR_READ_TYPE");
+  bridge.getParameter = (_nodeId, pname) => {
+    if (pname === readFormat || pname === readType) {
+      bridge.error = invalidOperation;
+      return null;
+    }
+    return 0x1234;
+  };
+  expect(gl.getParameter(readFormat)).toBeNull();
+  expect(gl.getError()).toBe(invalidOperation);
+  expect(gl.getParameter(readType)).toBeNull();
+  expect(gl.getError()).toBe(invalidOperation);
+  // Negative control: a supported reply passes through unchanged.
+  bridge.getParameter = () => 0x8892;
+  expect(gl.getParameter(readFormat)).toBe(0x8892);
+  expect(gl.getError()).toBe(noError);
 });
 
 it("exposes the complete WebGL 2 constants and omits removed enums", () => {

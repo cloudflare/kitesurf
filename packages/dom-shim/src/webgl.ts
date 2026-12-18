@@ -125,10 +125,18 @@ export interface WebGlDomBridge {
   webglGetVertexAttrib?(nodeId: number, index: number, pname: number): unknown;
   webglGetVertexAttribOffset?(nodeId: number, index: number, pname: number): number;
   webglGetUniform?(nodeId: number, program: number, location: number): unknown;
-  webglGetShaderParameter(nodeId: number, shader: number, pname: number): number;
+  webglGetShaderParameter(
+    nodeId: number,
+    shader: number,
+    pname: number,
+  ): number | null | undefined;
   webglGetShaderInfoLog(nodeId: number, shader: number): string;
   webglGetShaderSource(nodeId: number, shader: number): string;
-  webglGetProgramParameter(nodeId: number, program: number, pname: number): number;
+  webglGetProgramParameter(
+    nodeId: number,
+    program: number,
+    pname: number,
+  ): number | null | undefined;
   webglGetProgramInfoLog(nodeId: number, program: number): string;
   webglGetUniformLocation(nodeId: number, program: number, name: string): number;
   webglGetAttribLocation(nodeId: number, program: number, name: string): number;
@@ -434,6 +442,8 @@ const MAX_COLOR_ATTACHMENTS_WEBGL = 0x8cdf;
 const MAX_DRAW_BUFFERS_WEBGL = 0x8824;
 const MAX_DRAW_BUFFERS = 16;
 const COMPLETION_STATUS_KHR = 0x91b1;
+// clientWaitSync rejects timeouts past MAX_CLIENT_WAIT_TIMEOUT_WEBGL, which is 0 here.
+const MAX_CLIENT_WAIT_TIMEOUT_NANOS = 0;
 
 const SAMPLER_DEFAULTS: readonly (readonly [number, number])[] = [
   [C1.TEXTURE_WRAP_S, C1.REPEAT],
@@ -1638,6 +1648,11 @@ interface QueryState {
   result: number;
 }
 
+interface SyncState {
+  signaled: boolean;
+  deleted: boolean;
+}
+
 // The state and primitives both context interfaces share. WebGL 2 is a separate class, which
 // cannot read this class's #private fields, so it reaches them through this record.
 interface WebGlShared {
@@ -1677,6 +1692,12 @@ interface WebGlShared {
   deleteQuery(query: WebGLQuery): void;
   getQuery(target: number, pname: number): WebGLQuery | null;
   isQueryLive(query: WebGLQuery): boolean;
+  fenceSync(condition: number, flags: number): WebGLSync | null;
+  deleteSync(sync: WebGLSync): void;
+  isSync(sync: WebGLSync): boolean;
+  clientWaitSync(sync: WebGLSync, flags: number, timeout: number): number;
+  waitSync(sync: WebGLSync, flags: number, timeout: number): void;
+  getSyncParameter(sync: WebGLSync, pname: number): unknown;
   attrib(index: number): AttribState | null;
   forget(object: unknown): void;
   createVertexArray(): WebGLVertexArrayObject | null;
@@ -1769,7 +1790,9 @@ class WebGlContextBase {
   #vertexArray: WebGLVertexArrayObject | null = null;
   #transformFeedback: WebGLTransformFeedback | null = null;
   #activeQueries = new Map<number, WebGLQuery>();
+  #queryTarget = new WeakMap<WebGLQuery, number>();
   #queryStates = new WeakMap<WebGLQuery, QueryState>();
+  #syncState = new WeakMap<WebGLSync, SyncState>();
   #samplers = new Map<number, WebGLSampler | null>();
   #samplerState = new WeakMap<WebGLSampler, Map<number, number>>();
   #uniformBuffers = new Map<number, WebGLBuffer | null>();
@@ -2127,7 +2150,14 @@ class WebGlContextBase {
       queryParameter: (query, pname) => self.#queryParameter(query, pname),
       deleteQuery: (query) => self.#deleteQuery(query),
       getQuery: (target, pname) => self.#getQuery(target, pname),
-      isQueryLive: (query) => self.#live.has(query) && !self.#deleted.has(query),
+      isQueryLive: (query) =>
+        self.#live.has(query) && !self.#deleted.has(query) && self.#queryTarget.has(query),
+      fenceSync: (condition, flags) => self.#fenceSync(condition, flags),
+      deleteSync: (sync) => self.#deleteSync(sync),
+      isSync: (sync) => self.#isSync(sync),
+      clientWaitSync: (sync, flags, timeout) => self.#clientWaitSync(sync, flags, timeout),
+      waitSync: (sync, flags, timeout) => self.#waitSync(sync, flags, timeout),
+      getSyncParameter: (sync, pname) => self.#getSyncParameter(sync, pname),
       attrib: (index) => self.#attrib(index),
       forget: (object) => self.#forget(object),
       createVertexArray: () => self.#createVertexArray(),
@@ -2450,6 +2480,17 @@ class WebGlContextBase {
     );
   }
 
+  // ANY_SAMPLES_PASSED and ANY_SAMPLES_PASSED_CONSERVATIVE share one active occlusion slot.
+  #occlusionConflict(target: number): boolean {
+    if (target === C2.ANY_SAMPLES_PASSED) {
+      return this.#activeQueries.has(C2.ANY_SAMPLES_PASSED_CONSERVATIVE);
+    }
+    if (target === C2.ANY_SAMPLES_PASSED_CONSERVATIVE) {
+      return this.#activeQueries.has(C2.ANY_SAMPLES_PASSED);
+    }
+    return false;
+  }
+
   #beginQuery(target: number, query: WebGLQuery): void {
     if (!this.#validQueryTarget(target)) {
       this.#setError(C1.INVALID_ENUM);
@@ -2459,7 +2500,12 @@ class WebGlContextBase {
       this.#setError(C1.INVALID_OPERATION);
       return;
     }
-    if (this.#activeQueries.has(target)) {
+    const boundTarget = this.#queryTarget.get(query);
+    if (boundTarget !== undefined && boundTarget !== target) {
+      this.#setError(C1.INVALID_OPERATION);
+      return;
+    }
+    if (this.#activeQueries.has(target) || this.#occlusionConflict(target)) {
       this.#setError(C1.INVALID_OPERATION);
       return;
     }
@@ -2472,6 +2518,7 @@ class WebGlContextBase {
     try {
       bridge().webglBeginQuery?.(this.#id, target);
     } catch {}
+    this.#queryTarget.set(query, target);
     this.#activeQueries.set(target, query);
     this.#queryStates.set(query, { target, active: true, available: false, result: 0 });
   }
@@ -2511,33 +2558,29 @@ class WebGlContextBase {
   }
 
   #queryParameter(query: WebGLQuery, pname: number): unknown {
-    if (!this.#live.has(query)) {
+    if (!this.#live.has(query) || this.#deleted.has(query)) {
       this.#setError(C1.INVALID_OPERATION);
       return null;
     }
     const state = this.#queryStates.get(query);
-    if (!state) {
-      this.#setError(C1.INVALID_OPERATION);
-      return null;
-    }
-    if (state.active) {
+    if (!state || state.active) {
       this.#setError(C1.INVALID_OPERATION);
       return null;
     }
     const name = pname >>> 0;
-    if (name === C2.QUERY_RESULT_AVAILABLE) return state.available;
-    if (name === C2.QUERY_RESULT) {
-      if (!state.available) {
-        this.#setError(C1.INVALID_OPERATION);
-        return null;
-      }
-      if (state.target === C2.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
-        return state.result >>> 0;
-      }
-      return state.result !== 0;
+    if (name !== C2.QUERY_RESULT_AVAILABLE && name !== C2.QUERY_RESULT) {
+      this.#setError(C1.INVALID_ENUM);
+      return null;
     }
-    this.#setError(C1.INVALID_ENUM);
-    return null;
+    if (name === C2.QUERY_RESULT_AVAILABLE) return state.available;
+    if (!state.available) {
+      this.#setError(C1.INVALID_OPERATION);
+      return null;
+    }
+    if (state.target === C2.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
+      return state.result >>> 0;
+    }
+    return state.result !== 0;
   }
 
   #deleteQuery(query: WebGLQuery): void {
@@ -2545,9 +2588,16 @@ class WebGlContextBase {
       if (!this.#deleted.has(query)) this.#setError(C1.INVALID_OPERATION);
       return;
     }
-    if (this.#queryStates.get(query)?.active) {
-      this.#deleted.add(query);
-      return;
+    const state = this.#queryStates.get(query);
+    if (state?.active) {
+      const target = this.#queryTarget.get(query) ?? state.target;
+      if (this.#activeQueries.get(target) === query) this.#activeQueries.delete(target);
+      state.active = false;
+      if (this.#syncReady()) {
+        try {
+          bridge().webglEndQuery?.(this.#id, target);
+        } catch {}
+      }
     }
     this.#forget(query);
   }
@@ -2558,6 +2608,93 @@ class WebGlContextBase {
       return null;
     }
     return this.#activeQueries.get(target) ?? null;
+  }
+
+  #fenceSync(condition: number, flags: number): WebGLSync | null {
+    if (this.#lost) return null;
+    if (toInt(condition) !== C2.SYNC_GPU_COMMANDS_COMPLETE) {
+      this.#setError(C1.INVALID_ENUM);
+      return null;
+    }
+    if (toInt(flags) !== 0) {
+      this.#setError(C1.INVALID_VALUE);
+      return null;
+    }
+    const sync = this.#register(new WebGLSync(CTOR));
+    const state: SyncState = { signaled: false, deleted: false };
+    this.#syncState.set(sync, state);
+    // A fence cannot signal during the JS turn that created it.
+    try {
+      setTimeout(() => {
+        state.signaled = true;
+      }, 0);
+    } catch {}
+    return sync;
+  }
+
+  #deleteSync(sync: WebGLSync): void {
+    if (!this.#live.has(sync)) return;
+    const state = this.#syncState.get(sync);
+    if (state) state.deleted = true;
+    this.#forget(sync);
+  }
+
+  #isSync(sync: WebGLSync): boolean {
+    if (this.isContextLost()) return false;
+    const state = this.#syncState.get(sync);
+    return state !== undefined && !state.deleted && this.#live.has(sync);
+  }
+
+  #clientWaitSync(sync: WebGLSync, flags: number, timeout: number): number {
+    if (this.#lost) return C2.WAIT_FAILED;
+    if (!this.#live.has(sync)) {
+      this.#setError(C1.INVALID_OPERATION);
+      return C2.WAIT_FAILED;
+    }
+    const bits = toInt(flags) >>> 0;
+    if ((bits & ~C2.SYNC_FLUSH_COMMANDS_BIT) !== 0) {
+      this.#setError(C1.INVALID_VALUE);
+      return C2.WAIT_FAILED;
+    }
+    const ns = Number(timeout);
+    if (ns < 0) {
+      this.#setError(C1.INVALID_VALUE);
+      return C2.WAIT_FAILED;
+    }
+    if (ns > MAX_CLIENT_WAIT_TIMEOUT_NANOS) {
+      this.#setError(C1.INVALID_OPERATION);
+      return C2.WAIT_FAILED;
+    }
+    if (bits & C2.SYNC_FLUSH_COMMANDS_BIT) this.#flush();
+    const state = this.#syncState.get(sync);
+    return state?.signaled ? C2.ALREADY_SIGNALED : C2.TIMEOUT_EXPIRED;
+  }
+
+  #waitSync(sync: WebGLSync, flags: number, timeout: number): void {
+    if (this.#lost) return;
+    if (!this.#live.has(sync)) {
+      this.#setError(C1.INVALID_OPERATION);
+      return;
+    }
+    if (toInt(flags) !== 0 || Number(timeout) !== C2.TIMEOUT_IGNORED) {
+      this.#setError(C1.INVALID_VALUE);
+    }
+  }
+
+  #getSyncParameter(sync: WebGLSync, pname: number): unknown {
+    if (this.#lost) return null;
+    if (!this.#live.has(sync)) {
+      this.#setError(C1.INVALID_OPERATION);
+      return null;
+    }
+    const state = this.#syncState.get(sync);
+    const name = toInt(pname);
+    if (name === C2.OBJECT_TYPE) return C2.SYNC_FENCE;
+    if (name === C2.SYNC_STATUS) return state?.signaled ? C2.SIGNALED : C2.UNSIGNALED;
+    if (name === C2.SYNC_CONDITION) return C2.SYNC_GPU_COMMANDS_COMPLETE;
+    if (name === C2.SYNC_FLAGS) return 0;
+    this.#setError(C1.INVALID_ENUM);
+    return null;
   }
 
   // The live integer state Rust holds, which the fast path may have updated without V8.
@@ -3316,7 +3453,9 @@ class WebGlContextBase {
     this.#samplers.clear();
     this.#uniformBuffers.clear();
     this.#activeQueries = new Map();
+    this.#queryTarget = new WeakMap();
     this.#queryStates = new WeakMap();
+    this.#syncState = new WeakMap();
     this.#attribs = [];
     this.#arrayBuffer = null;
     this.#currentProgram = null;
@@ -4346,6 +4485,7 @@ class WebGlContextBase {
       return live !== undefined ? live : this.#vertexArray;
     }
     if (this.#webgl2) {
+      if (name === C2.MAX_CLIENT_WAIT_TIMEOUT_WEBGL) return MAX_CLIENT_WAIT_TIMEOUT_NANOS;
       if (name === C2.DRAW_FRAMEBUFFER_BINDING) return this.#framebuffer;
       if (name === C2.READ_FRAMEBUFFER_BINDING) return this.#readFramebuffer;
       if (name === C2.TEXTURE_BINDING_3D) return this.#binding(name);
@@ -4374,6 +4514,17 @@ class WebGlContextBase {
       }
       if (name === C2.TRANSFORM_FEEDBACK_BUFFER_BINDING) {
         return this.#uniformBuffers.get(C2.TRANSFORM_FEEDBACK_BUFFER) ?? null;
+      }
+    }
+    if (
+      name === C2.IMPLEMENTATION_COLOR_READ_FORMAT ||
+      name === C2.IMPLEMENTATION_COLOR_READ_TYPE
+    ) {
+      try {
+        const value = bridge().webglGetParameter(this.#id, name);
+        return value === null || value === undefined ? null : value;
+      } catch {
+        return null;
       }
     }
     try {
@@ -4427,8 +4578,10 @@ class WebGlContextBase {
     }
     if (name === C1.DELETE_STATUS && this.#deletedPrograms.has(ownedProgram)) return true;
     try {
-      const value =
-        bridge().webglGetProgramParameter(this.#id, WebGLObject.nameOf(ownedProgram), name) | 0;
+      const value = optionalBridgeInt(
+        bridge().webglGetProgramParameter(this.#id, WebGLObject.nameOf(ownedProgram), name),
+      );
+      if (value === null) return null;
       if (name === C1.LINK_STATUS || name === C1.VALIDATE_STATUS || name === C1.DELETE_STATUS) {
         return !!value;
       }
@@ -4482,8 +4635,10 @@ class WebGlContextBase {
     }
     if (name === C1.DELETE_STATUS && this.#deletedShaders.has(ownedShader)) return true;
     try {
-      const value =
-        bridge().webglGetShaderParameter(this.#id, WebGLObject.nameOf(ownedShader), name) | 0;
+      const value = optionalBridgeInt(
+        bridge().webglGetShaderParameter(this.#id, WebGLObject.nameOf(ownedShader), name),
+      );
+      if (value === null) return null;
       if (name === C1.COMPILE_STATUS || name === C1.DELETE_STATUS) return !!value;
       return value;
     } catch {
@@ -6174,10 +6329,8 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   clientWaitSync(sync: unknown, flags: number, timeout: number): number {
-    void sync;
-    void flags;
-    void timeout;
-    return C2.ALREADY_SIGNALED;
+    const owned = webGlObjectArg(sync, WebGLSync, "clientWaitSync");
+    return this.__ksBase.clientWaitSync(owned, toInt(flags), Number(timeout));
   }
 
   compressedTexImage3D(...args: unknown[]): void {
@@ -6273,7 +6426,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
 
   deleteSync(sync: unknown): void {
     const owned = this.__ksBase.deleteTarget(sync, WebGLSync, "deleteSync");
-    if (owned !== null) this.__ksBase.forget(owned);
+    if (owned !== null) this.__ksBase.deleteSync(owned);
   }
 
   deleteTransformFeedback(transformFeedback: unknown): void {
@@ -6343,9 +6496,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   fenceSync(condition: number, flags: number): WebGLSync | null {
-    void condition;
-    void flags;
-    return this.__ksBase.register(new WebGLSync(CTOR));
+    return this.__ksBase.fenceSync(toInt(condition), toInt(flags));
   }
 
   framebufferTextureLayer(
@@ -6612,13 +6763,8 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   getSyncParameter(sync: unknown, pname: number): unknown {
-    void sync;
-    const name = toInt(pname);
-    if (name === C2.OBJECT_TYPE) return C2.SYNC_FENCE;
-    if (name === C2.SYNC_STATUS) return C2.SIGNALED;
-    if (name === C2.SYNC_CONDITION) return C2.SYNC_GPU_COMMANDS_COMPLETE;
-    if (name === C2.SYNC_FLAGS) return 0;
-    return null;
+    const owned = webGlObjectArg(sync, WebGLSync, "getSyncParameter");
+    return this.__ksBase.getSyncParameter(owned, toInt(pname));
   }
 
   getTransformFeedbackVarying(program: unknown, index: number): WebGLActiveInfo | null {
@@ -6721,8 +6867,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     if (!(sync instanceof WebGLSync)) {
       throw new TypeError("Failed to execute 'isSync': argument is not of type 'WebGLSync'.");
     }
-    if (this.isContextLost()) return false;
-    return this.__ksBase.live.has(sync);
+    return this.__ksBase.isSync(sync);
   }
 
   isTransformFeedback(transformFeedback: unknown): boolean {
@@ -7378,9 +7523,8 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   waitSync(sync: unknown, flags: number, timeout: number): void {
-    void sync;
-    void flags;
-    void timeout;
+    const owned = webGlObjectArg(sync, WebGLSync, "waitSync");
+    this.__ksBase.waitSync(owned, toInt(flags), Number(timeout));
   }
 }
 

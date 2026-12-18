@@ -1406,11 +1406,8 @@ impl DomHandle {
     }
 
     #[wasm_bindgen(js_name = "webglGetShaderParameter")]
-    pub fn webgl_get_shader_parameter(&self, node_id: u32, shader: u32, pname: u32) -> i32 {
-        with_context(self, node_id, |ctx| {
-            ctx.get_shader_parameter(shader, pname).unwrap_or(0)
-        })
-        .unwrap_or(0)
+    pub fn webgl_get_shader_parameter(&self, node_id: u32, shader: u32, pname: u32) -> Option<i32> {
+        with_context(self, node_id, |ctx| ctx.get_shader_parameter(shader, pname)).flatten()
     }
 
     #[wasm_bindgen(js_name = "webglGetShaderInfoLog")]
@@ -1429,11 +1426,16 @@ impl DomHandle {
     }
 
     #[wasm_bindgen(js_name = "webglGetProgramParameter")]
-    pub fn webgl_get_program_parameter(&self, node_id: u32, program: u32, pname: u32) -> i32 {
+    pub fn webgl_get_program_parameter(
+        &self,
+        node_id: u32,
+        program: u32,
+        pname: u32,
+    ) -> Option<i32> {
         with_context(self, node_id, |ctx| {
-            ctx.get_program_parameter(program, pname).unwrap_or(0)
+            ctx.get_program_parameter(program, pname)
         })
-        .unwrap_or(0)
+        .flatten()
     }
 
     #[wasm_bindgen(js_name = "webglGetProgramInfoLog")]
