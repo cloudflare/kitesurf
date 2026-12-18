@@ -377,6 +377,9 @@ impl<'a> Raster<'a> {
         ) else {
             return false;
         };
+        let off = ctx.state.sample_offset;
+        let p0 = [p0[0] - off[0], p0[1] - off[1]];
+        let p1 = [p1[0] - off[0], p1[1] - off[1]];
         let clip = ctx.clip;
         let Some((q0, q1, t0, t1)) = clip_screen_segment(
             p0,

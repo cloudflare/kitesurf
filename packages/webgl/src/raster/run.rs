@@ -803,7 +803,9 @@ impl<'a> Raster<'a> {
                     || rect_covers_tile(tri, tile, clip, width, height)
             })
         };
-        let skip_load = mode.has(TileMode::COLOR_ONLY)
+        let sample_shifted = self.ctx.state.sample_offset != [0.0, 0.0];
+        let skip_load = !sample_shifted
+            && mode.has(TileMode::COLOR_ONLY)
             && ((mode.has(TileMode::OPAQUE_UNTESTED)
                 && bin.len() == 1
                 && bin.first().is_some_and(|&t| covers_tile(t)))
@@ -814,7 +816,17 @@ impl<'a> Raster<'a> {
             // The full-tile overwrite writes every row, so no color load is needed.
             cache.loaded_color = u32::MAX;
         }
-        if mode.has(TileMode::VRS_COARSE) {
+        if sample_shifted {
+            // Multisample draws evaluate coverage and depth at the sample offset and
+            // varyings at pixel center, so route through the generic walker.
+            for &t in bin {
+                let Some(tri) = tris.get(t as usize) else {
+                    continue;
+                };
+                self.tile_tri_generic(tri, tile);
+            }
+            self.flush();
+        } else if mode.has(TileMode::VRS_COARSE) {
             // Coarse packing only pays when a triangle spans whole super-quads, so the
             // tile switches to the per-quad fast paths for the narrow ones. The mode
             // switch flushes once per transition, never once per triangle.

@@ -570,8 +570,6 @@ impl Binner<'_> {
         let vp_y = vp.y as f32;
         let vp_w = vp.w as f32;
         let vp_h = vp.h as f32;
-        let off_x = state.sample_offset[0];
-        let off_y = state.sample_offset[1];
         let height = self.ctx.height;
         let range = state.depth.range_far - state.depth.range_near;
         let near = state.depth.range_near;
@@ -600,8 +598,8 @@ impl Binner<'_> {
                 let nx = x * inv_w;
                 let ny = y * inv_w;
                 let nz = z * inv_w;
-                let sx = vp_x + (nx * 0.5 + 0.5) * vp_w - off_x;
-                let sy = height - (vp_y + (ny * 0.5 + 0.5) * vp_h) - off_y;
+                let sx = vp_x + (nx * 0.5 + 0.5) * vp_w;
+                let sy = height - (vp_y + (ny * 0.5 + 0.5) * vp_h);
                 let sz = (nz * 0.5 + 0.5) * range + near;
                 (sx, sy, sz, inv_w)
             } else {
@@ -1132,10 +1130,11 @@ impl Binner<'_> {
         // Culling and clipping happen first, then the winding swap keeps the varyings
         // in the same vertex order as the normalized positions.
         let (b, c) = if swapped { (c, b) } else { (b, c) };
-        let min_x = a[0].min(b[0]).min(c[0]);
-        let max_x = a[0].max(b[0]).max(c[0]);
-        let min_y = a[1].min(b[1]).min(c[1]);
-        let max_y = a[1].max(b[1]).max(c[1]);
+        let [ox, oy] = self.ctx.state.sample_offset;
+        let min_x = a[0].min(b[0]).min(c[0]) - ox;
+        let max_x = a[0].max(b[0]).max(c[0]) - ox;
+        let min_y = a[1].min(b[1]).min(c[1]) - oy;
+        let max_y = a[1].max(b[1]).max(c[1]) - oy;
         if !(min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite()) {
             return None;
         }
@@ -1192,7 +1191,12 @@ impl Binner<'_> {
         let (x1, y1) = (p.tri.max[0], p.tri.max[1]);
         let mut tri = p.tri;
         tri.vary_base = vary_base;
-        let pos = if tri.is_rect() { None } else { Some(tri.pos) };
+        let sample_shifted = self.ctx.state.sample_offset != [0.0, 0.0];
+        let pos = if tri.is_rect() || sample_shifted {
+            None
+        } else {
+            Some(tri.pos)
+        };
         self.tris.push(tri);
         let (tx0, tx1) = ((x0 - clip.x) / TILE_SIZE, (x1 - 1 - clip.x) / TILE_SIZE);
         let (ty0, ty1) = ((y0 - clip.y) / TILE_SIZE, (y1 - 1 - clip.y) / TILE_SIZE);

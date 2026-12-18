@@ -1020,16 +1020,17 @@ impl<'a> Raster<'a> {
         let zc = self.zless.zc;
         let bias = tri.depth_bias;
         let two = self.zless.two;
+        let [ox, oy] = ctx.state.sample_offset;
         let x_start = x0 & !1;
         let x_int0 = (x0 + 1) & !1;
         let x_int1 = x1 - 1;
         let mut qy = y0 & !1;
         while qy < y1 {
             let ys = Lane4::from_f32s(
-                qy as f32 + 0.5,
-                qy as f32 + 0.5,
-                qy as f32 + 1.5,
-                qy as f32 + 1.5,
+                qy as f32 + 0.5 + oy,
+                qy as f32 + 0.5 + oy,
+                qy as f32 + 1.5 + oy,
+                qy as f32 + 1.5 + oy,
             );
             let ey = [
                 eb[0].mul(ys).add(ec[0]),
@@ -1039,10 +1040,10 @@ impl<'a> Raster<'a> {
             let row_interior = qy >= y0 && qy + 1 < y1;
             let mut qx = x_start;
             let mut xs = Lane4::from_f32s(
-                x_start as f32 + 0.5,
-                x_start as f32 + 1.5,
-                x_start as f32 + 0.5,
-                x_start as f32 + 1.5,
+                x_start as f32 + 0.5 + ox,
+                x_start as f32 + 1.5 + ox,
+                x_start as f32 + 0.5 + ox,
+                x_start as f32 + 1.5 + ox,
             );
             while qx < x1 {
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
@@ -1280,7 +1281,32 @@ impl<'a> Raster<'a> {
             self.batch.front = tri.front_facing;
         }
         let rows = quad_row_mask(qy, self.tile.y, ok_bits);
-        self.queue_fine_quad_inline(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, rows, src);
+        let (vw1, vw2) = if self.ctx.state.sample_offset != [0.0, 0.0] && !self.quad_skip_weights {
+            // GLES 3.0.5 section 3.6.3 evaluates non-centroid varyings at pixel center so
+            // all covered samples of a pixel share identical fragment shader inputs.
+            let xc = Lane4::from_f32s(
+                qx as f32 + 0.5,
+                qx as f32 + 1.5,
+                qx as f32 + 0.5,
+                qx as f32 + 1.5,
+            );
+            let yc = Lane4::from_f32s(
+                qy as f32 + 0.5,
+                qy as f32 + 0.5,
+                qy as f32 + 1.5,
+                qy as f32 + 1.5,
+            );
+            let e2_c = xc
+                .mul(self.zless.ea[2])
+                .add(self.zless.eb[2].mul(yc).add(self.zless.ec[2]));
+            let e0_c = xc
+                .mul(self.zless.ea[0])
+                .add(self.zless.eb[0].mul(yc).add(self.zless.ec[0]));
+            (e2_c.mul(self.zless.inv_area), e0_c.mul(self.zless.inv_area))
+        } else {
+            (w1, w2)
+        };
+        self.queue_fine_quad_inline(tri, qx, qy, cov_bits, ok_bits, vw1, vw2, z, rows, src);
     }
 
     /// Inline form of `queue_fine_quad` for walks that call it every passing quad, so the

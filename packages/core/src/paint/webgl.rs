@@ -2005,7 +2005,7 @@ impl DomHandle {
                 alpha: config.alpha,
                 depth: config.depth,
                 stencil: config.stencil,
-                antialias: false,
+                antialias: ctx.antialias_active(),
                 premultiplied_alpha: config.premultiplied_alpha,
                 preserve_drawing_buffer: config.preserve_drawing_buffer,
                 fail_if_major_performance_caveat: false,

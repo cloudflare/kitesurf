@@ -733,7 +733,9 @@ impl Rasterizer {
             && writes_color
             && color_outputs == 1
             && state.draw_buffers[0] == Some(0);
+        let sample_shifted = state.sample_offset != [0.0, 0.0];
         let fast_color = if !force_vm
+            && !sample_shifted
             && writes_color
             && !uses_discard
             && !frag_depth

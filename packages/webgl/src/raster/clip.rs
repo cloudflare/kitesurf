@@ -111,8 +111,8 @@ pub(super) fn project_clip(
     let nx = clip[0] * inv_w;
     let ny = clip[1] * inv_w;
     let nz = clip[2] * inv_w;
-    let sx = vp.x as f32 + (nx * 0.5 + 0.5) * vp.w as f32 - state.sample_offset[0];
-    let sy_top = height - (vp.y as f32 + (ny * 0.5 + 0.5) * vp.h as f32) - state.sample_offset[1];
+    let sx = vp.x as f32 + (nx * 0.5 + 0.5) * vp.w as f32;
+    let sy_top = height - (vp.y as f32 + (ny * 0.5 + 0.5) * vp.h as f32);
     let range = state.depth.range_far - state.depth.range_near;
     let sz = (nz * 0.5 + 0.5) * range + state.depth.range_near;
     Some(([sx, sy_top], sz, inv_w))

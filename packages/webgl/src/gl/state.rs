@@ -967,6 +967,11 @@ impl GlContext {
         side.max(512.min(MAX_TEXTURE_DIM))
     }
 
+    /// True when the default drawing buffer uses multisampled antialiasing.
+    pub fn antialias_active(&self) -> bool {
+        self.default_msaa_active()
+    }
+
     /// The stored context attributes, so the shim never keeps a second copy.
     pub fn get_context_attributes(&self) -> ContextConfig {
         ContextConfig {
