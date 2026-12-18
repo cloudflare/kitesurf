@@ -104,6 +104,8 @@ fn is_supported_format(format: u32) -> bool {
             | constants::RG_INTEGER
             | constants::RGB_INTEGER
             | constants::RGBA_INTEGER
+            | constants::SRGB_EXT
+            | constants::SRGB_ALPHA_EXT
     )
 }
 
@@ -113,8 +115,8 @@ fn selected_channels(format: u32, px: [u8; 4]) -> ([u8; 4], usize) {
     match format {
         constants::RED | constants::RED_INTEGER | constants::LUMINANCE => ([r, 0, 0, 0], 1),
         constants::RG | constants::RG_INTEGER => ([r, g, 0, 0], 2),
-        constants::RGB | constants::RGB_INTEGER => ([r, g, b, 0], 3),
-        constants::RGBA | constants::RGBA_INTEGER => ([r, g, b, a], 4),
+        constants::RGB | constants::RGB_INTEGER | constants::SRGB_EXT => ([r, g, b, 0], 3),
+        constants::RGBA | constants::RGBA_INTEGER | constants::SRGB_ALPHA_EXT => ([r, g, b, a], 4),
         constants::ALPHA => ([a, 0, 0, 0], 1),
         constants::LUMINANCE_ALPHA => ([r, a, 0, 0], 2),
         _ => ([0; 4], 0),

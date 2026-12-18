@@ -3359,7 +3359,7 @@ fn fbo_attachment_negative_queries_follow_object_types() {
             constants::DEPTH_STENCIL_ATTACHMENT,
             constants::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME
         ),
-        ParameterValue::Unsupported
+        ParameterValue::Int(0)
     );
     assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
     let _ = (rb_depth, rb_stencil);
@@ -4326,6 +4326,175 @@ fn normalized_uint32_and_int32_attributes_use_f64_conversion() {
         .map(|&value| (f64::from(value) / f64::from(i32::MAX)).max(-1.0) as f32)
         .collect();
     assert_eq!(got, want);
+}
+
+#[test]
+fn discard_reference_and_test_match_under_balanced_vrs() {
+    use crate::shader::ir::GlApi;
+    let vs = "precision highp float;\nattribute vec2 a_pos;\nattribute vec4 a_color;\n\
+        varying vec4 color;\nvoid main(){ color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }";
+    let test_fs = "precision mediump float;\nvarying vec4 color;\nvoid main (void)\n{\n\
+        bool toDiscard = false;\n\
+        if(color.r > 0.75) toDiscard = true;\n\
+        else if(color.g > 0.75) toDiscard = true;\n\
+        else if(color.b > 0.75) toDiscard = true;\n\
+        if (toDiscard) discard;\n\
+        gl_FragColor = color;\n}";
+    let ref_fs = "precision mediump float;\nvarying vec4 color;\nvoid main (void)\n{\n\
+        if(color.r > 0.75 || color.g > 0.75 || color.b > 0.75)\n\
+        gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0);\n\
+        else\n        gl_FragColor = color;\n}";
+    let corner = |x: f32, y: f32| {
+        let r = 0.5 - 0.25 * (x + y);
+        let g = (x + 1.0) * 0.5;
+        let b = (y + 1.0) * 0.5;
+        [x, y, r, g, b]
+    };
+    let corners = [
+        corner(-1.0, -1.0),
+        corner(1.0, -1.0),
+        corner(-1.0, 1.0),
+        corner(1.0, 1.0),
+    ];
+    let mut results = Vec::new();
+    for fs in [ref_fs, test_fs] {
+        let mut ctx = GlContext::new(ContextConfig {
+            width: 128,
+            height: 128,
+            api: GlApi::WebGl1,
+            depth: true,
+            stencil: false,
+            alpha: true,
+            premultiplied_alpha: false,
+            preserve_drawing_buffer: false,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+        })
+        .expect("ctx");
+        ctx.set_quality(GlQuality::balanced());
+        let prog = link(&mut ctx, vs, fs);
+        ctx.use_program(prog);
+        let vao = ctx.create_vertex_array();
+        ctx.bind_vertex_array(vao);
+        let vbo = ctx.create_buffer();
+        ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+        let mut bytes = Vec::new();
+        for v in corners {
+            for value in v {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        ctx.buffer_data(constants::ARRAY_BUFFER, &bytes);
+        ctx.vertex_attrib_pointer(0, 2, constants::FLOAT, false, 20, 0);
+        ctx.enable_vertex_attrib_array(0);
+        ctx.vertex_attrib_pointer(1, 3, constants::FLOAT, false, 20, 8);
+        ctx.enable_vertex_attrib_array(1);
+        ctx.clear_color(0.0, 0.0, 0.0, 0.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLE_STRIP, 0, 4);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        results.push(ctx.read_pixels(0, 0, 128, 128));
+    }
+    let mut biggest = 0i32;
+    let mut covered = 0usize;
+    for (a, b) in results[0].chunks_exact(4).zip(results[1].chunks_exact(4)) {
+        if a[3] != 0 {
+            covered += 1;
+        }
+        for channel in 0..4 {
+            biggest = biggest.max((i32::from(a[channel]) - i32::from(b[channel])).abs());
+        }
+    }
+    assert!(
+        covered > 1000,
+        "threshold square produced no covered pixels"
+    );
+    assert!(
+        results[0].chunks_exact(4).any(|p| p[3] == 0),
+        "square must cross the discard threshold"
+    );
+    assert!(
+        biggest <= 1,
+        "balanced-quad sampling shifted a shader branch beyond rounding: {biggest}"
+    );
+}
+
+#[test]
+fn webgl1_draw_buffers_missing_outputs_and_broadcast_are_checked() {
+    let mut ctx = context(GlApi::WebGl1);
+    ctx.enable_extension("WEBGL_draw_buffers");
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    let mut attachments = Vec::new();
+    for i in 0..4u32 {
+        attachments.push(attach_renderbuffer(
+            &mut ctx,
+            constants::COLOR_ATTACHMENT0 + i,
+            constants::RGBA8,
+        ));
+    }
+    ctx.draw_buffers(&[
+        constants::COLOR_ATTACHMENT0,
+        constants::COLOR_ATTACHMENT1,
+        constants::COLOR_ATTACHMENT2,
+        constants::COLOR_ATTACHMENT3,
+    ]);
+    covering_triangle(&mut ctx);
+    let vs = "precision highp float;\nattribute vec2 a_pos;\n\
+        void main(){gl_Position=vec4(a_pos,0.0,1.0);}";
+    let no_write = "#extension GL_EXT_draw_buffers : require\nvoid main(){}";
+    let red = "precision mediump float;\nvoid main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);}";
+    let red_ext = "#extension GL_EXT_draw_buffers : require\nprecision mediump float;\n\
+        void main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);}";
+    let uniform_ext = "#extension GL_EXT_draw_buffers : require\nprecision mediump float;\n\
+        uniform vec4 u;\nvoid main(){gl_FragColor=u;}";
+    let draw = |ctx: &mut GlContext, fs: &str, mask: [bool; 4]| -> (u32, Vec<Vec<u8>>) {
+        let prog = link(ctx, vs, fs);
+        ctx.use_program(prog);
+        ctx.color_mask(mask[0], mask[1], mask[2], mask[3]);
+        ctx.clear_color(0.0, 1.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        let err = ctx.get_error();
+        ctx.color_mask(true, true, true, true);
+        let mut pixels = Vec::new();
+        for i in 0..4u32 {
+            ctx.read_buffer(constants::COLOR_ATTACHMENT0 + i);
+            pixels.push(ctx.read_pixels(1, 1, 1, 1));
+        }
+        (err, pixels)
+    };
+
+    let (err, pixels) = draw(&mut ctx, no_write, [true; 4]);
+    assert_eq!(err, constants::INVALID_OPERATION, "no-write shader");
+    assert!(pixels.iter().all(|p| p == &[0, 255, 0, 255]));
+
+    let (err, _) = draw(&mut ctx, red, [true; 4]);
+    assert_eq!(
+        err,
+        constants::INVALID_OPERATION,
+        "un-broadcast gl_FragColor leaves buffers 1..3 missing"
+    );
+    let (err, _) = draw(&mut ctx, red, [false; 4]);
+    assert_eq!(err, constants::NO_ERROR, "full color mask disables outputs");
+    let (err, _) = draw(&mut ctx, red, [false, true, false, false]);
+    assert_eq!(
+        err,
+        constants::INVALID_OPERATION,
+        "partial color mask still validates missing outputs"
+    );
+
+    let (err, pixels) = draw(&mut ctx, red_ext, [true; 4]);
+    assert_eq!(err, constants::NO_ERROR, "broadcast with extension");
+    assert!(
+        pixels.iter().all(|p| p == &[255, 0, 0, 255]),
+        "gl_FragColor must broadcast to every active draw buffer: {pixels:?}"
+    );
+    let (err, pixels) = draw(&mut ctx, uniform_ext, [true; 4]);
+    assert_eq!(err, constants::NO_ERROR, "uniform-backed broadcast");
+    assert!(
+        pixels.iter().all(|p| p == &[0, 0, 0, 0]),
+        "default-zero uniform broadcasts as transparent black: {pixels:?}"
+    );
 }
 
 #[test]

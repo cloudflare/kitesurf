@@ -258,7 +258,7 @@ impl GlContext {
             let stencil_value = (self.clear_stencil_value & 0xFF) as u8;
             let stencil_mask = self.stencil_state.front.write_mask;
             let target = &mut self.default_target;
-            if mask & constants::COLOR_BUFFER_BIT != 0 {
+            if mask & constants::COLOR_BUFFER_BIT != 0 && self.default_draw_buffer.is_some() {
                 target.clear_color(color, color_mask, scissor);
             }
             if mask & constants::DEPTH_BUFFER_BIT != 0 {
@@ -1003,7 +1003,7 @@ impl GlContext {
     #[cfg(test)]
     pub(super) fn draw_state_snapshot(&self) -> DrawState {
         let draw_buffers = if self.bound_draw_fbo == 0 {
-            [Some(0), None, None, None]
+            [self.default_draw_buffer, None, None, None]
         } else {
             self.framebuffers
                 .get(&self.bound_draw_fbo)
@@ -1165,7 +1165,7 @@ impl GlContext {
             Some(buffers) => state.draw_buffers = buffers,
             None => {
                 state.draw_buffers = [None; 4];
-                state.draw_buffers[0] = Some(0);
+                state.draw_buffers[0] = self.default_draw_buffer;
             }
         }
         state.force_opaque_alpha = force_opaque_alpha;

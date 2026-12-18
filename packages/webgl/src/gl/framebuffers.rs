@@ -503,22 +503,134 @@ impl GlContext {
         } else {
             self.sync_framebuffer(fbo_id);
         }
-        if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
-            if let Some(index) = color_index {
+        if let Some(index) = color_index {
+            if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
                 fbo.colors[index] = attachment_value;
-            } else {
-                if is_depth {
-                    fbo.depth = attachment_value;
-                }
-                if is_stencil {
-                    fbo.stencil = attachment_value;
-                }
             }
+        } else {
+            self.update_depth_stencil_attachment(
+                fbo_id,
+                attachment,
+                attachment_value,
+                is_depth,
+                is_stencil,
+            );
         }
         if unchanged && self.framebuffer_target_usable(fbo_id) {
             return;
         }
         self.refresh_after_attachment_change(fbo_id);
+    }
+
+    /// True when `attachment` names a combined depth-stencil image.
+    fn is_combined_depth_stencil_attachment(&self, attachment: &Attachment) -> bool {
+        match *attachment {
+            Attachment::Texture {
+                id, level, face, ..
+            } => self.textures.get(&id).is_some_and(|t| {
+                t.level_format(face, level.max(0) as usize) == Some(TexFormat::Depth24Stencil8)
+            }),
+            Attachment::Renderbuffer { id } => self
+                .renderbuffers
+                .get(&id)
+                .is_some_and(|r| r.is_depth && r.is_stencil),
+        }
+    }
+
+    /// Stores a depth/stencil attachment change. WebGL 1 treats `DEPTH_STENCIL_ATTACHMENT`
+    /// as an independent point, so a conflicting depth or stencil point stays conflicting
+    /// until it is detached; WebGL 2 aliases it to both points.
+    fn update_depth_stencil_attachment(
+        &mut self,
+        fbo_id: u32,
+        attachment: u32,
+        value: Option<Attachment>,
+        is_depth: bool,
+        is_stencil: bool,
+    ) {
+        let Some((old_depth, old_stencil)) = self
+            .framebuffers
+            .get(&fbo_id)
+            .map(|fbo| (fbo.depth, fbo.stencil))
+        else {
+            return;
+        };
+        let mut depth = old_depth;
+        let mut stencil = old_stencil;
+        if self.api == GlApi::WebGl1 {
+            if attachment == constants::DEPTH_STENCIL_ATTACHMENT {
+                match value {
+                    Some(x) => {
+                        if (depth.is_none() && stencil.is_none()) || depth == stencil {
+                            depth = Some(x);
+                            stencil = Some(x);
+                        } else if depth.is_none() {
+                            depth = Some(x);
+                        } else if stencil.is_none() {
+                            stencil = Some(x);
+                        }
+                    }
+                    None => match (depth, stencil) {
+                        (Some(d), Some(s)) if d == s => {
+                            depth = None;
+                            stencil = None;
+                        }
+                        (Some(d), Some(s)) => {
+                            let d_combined = self.is_combined_depth_stencil_attachment(&d);
+                            let s_combined = self.is_combined_depth_stencil_attachment(&s);
+                            if d_combined && !s_combined {
+                                depth = None;
+                            } else {
+                                stencil = None;
+                            }
+                        }
+                        (Some(d), None) => {
+                            if self.is_combined_depth_stencil_attachment(&d) {
+                                depth = None;
+                            }
+                        }
+                        (None, Some(s)) => {
+                            if self.is_combined_depth_stencil_attachment(&s) {
+                                stencil = None;
+                            }
+                        }
+                        (None, None) => {}
+                    },
+                }
+            } else {
+                if is_depth {
+                    depth = value;
+                }
+                if is_stencil {
+                    stencil = value;
+                }
+                if is_depth && depth.is_none() {
+                    if let Some(s) = stencil {
+                        if self.is_combined_depth_stencil_attachment(&s) {
+                            depth = Some(s);
+                        }
+                    }
+                }
+                if is_stencil && stencil.is_none() {
+                    if let Some(d) = depth {
+                        if self.is_combined_depth_stencil_attachment(&d) {
+                            stencil = Some(d);
+                        }
+                    }
+                }
+            }
+        } else {
+            if is_depth {
+                depth = value;
+            }
+            if is_stencil {
+                stencil = value;
+            }
+        }
+        if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
+            fbo.depth = depth;
+            fbo.stencil = stencil;
+        }
     }
 
     /// `glFramebufferTextureLayer`: attaches one image of a 2D-array or 3D texture.
@@ -616,17 +728,18 @@ impl GlContext {
                 }
             });
         self.sync_framebuffer(fbo_id);
-        if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
-            if let Some(index) = color_index {
+        if let Some(index) = color_index {
+            if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
                 fbo.colors[index] = attachment_value;
-            } else {
-                if is_depth {
-                    fbo.depth = attachment_value;
-                }
-                if is_stencil {
-                    fbo.stencil = attachment_value;
-                }
             }
+        } else {
+            self.update_depth_stencil_attachment(
+                fbo_id,
+                attachment,
+                attachment_value,
+                is_depth,
+                is_stencil,
+            );
         }
         if unchanged && self.framebuffer_target_usable(fbo_id) {
             return;
@@ -705,17 +818,18 @@ impl GlContext {
                 }
             });
         self.sync_framebuffer(fbo_id);
-        if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
-            if let Some(index) = color_index {
+        if let Some(index) = color_index {
+            if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
                 fbo.colors[index] = attachment_value;
-            } else {
-                if is_depth {
-                    fbo.depth = attachment_value;
-                }
-                if is_stencil {
-                    fbo.stencil = attachment_value;
-                }
             }
+        } else {
+            self.update_depth_stencil_attachment(
+                fbo_id,
+                attachment,
+                attachment_value,
+                is_depth,
+                is_stencil,
+            );
         }
         if unchanged && self.framebuffer_target_usable(fbo_id) {
             return;
@@ -1011,11 +1125,13 @@ impl GlContext {
         width: u32,
         height: u32,
     ) {
+        let gl_ifmt = self.attachment_gl_internal_format(attachment);
         let writer = self.dirty_color_writer(reader_id, attachment);
         if writer.is_none() && self.attachment_is_zero(attachment) {
             if reuse {
                 zero_color_plane(plane);
             }
+            Self::adjust_color_plane_for_attachment(plane, gl_ifmt);
             return;
         }
         #[cfg(test)]
@@ -1111,6 +1227,26 @@ impl GlContext {
         if reuse && !hydrated {
             zero_color_plane(plane);
         }
+        Self::adjust_color_plane_for_attachment(plane, gl_ifmt);
+    }
+
+    /// Applies attachment channel masking and quantization to one hydrated color plane.
+    fn adjust_color_plane_for_attachment(plane: &mut ColorPlane, gl_ifmt: u32) {
+        if !attachment_rgba8_needs_adjust(gl_ifmt) {
+            return;
+        }
+        match plane {
+            ColorPlane::Rgba8(buf) => {
+                for px in buf.bytes.chunks_exact_mut(4) {
+                    adjust_attachment_pixel_rgba8(px, gl_ifmt);
+                }
+            }
+            ColorPlane::Rgba32F(values) => {
+                for px in Rc::make_mut(values).chunks_exact_mut(4) {
+                    adjust_attachment_pixel_rgba32f(px, gl_ifmt);
+                }
+            }
+        }
     }
 
     /// Hydrates one depth plane from a dirty writer target or its attachment.
@@ -1172,7 +1308,8 @@ impl GlContext {
                 }
                 Some(Attachment::Renderbuffer { id: rb_id }) => {
                     if let Some(rb) = self.renderbuffers.get(&rb_id) {
-                        let count = depth_buf.len().min(rb.data.len() / 4);
+                        let pixels = (rb.width as usize).saturating_mul(rb.height as usize);
+                        let count = depth_buf.len().min(pixels);
                         for (slot, bytes) in depth_buf
                             .iter_mut()
                             .take(count)
@@ -1231,8 +1368,11 @@ impl GlContext {
                 self.fbo_hydrate_copies += 1;
             }
             if let Some(rb) = self.renderbuffers.get(&rb_id) {
-                let count = stencil_buf.len().min(rb.data.len());
-                stencil_buf[..count].copy_from_slice(&rb.data[..count]);
+                let pixels = (rb.width as usize).saturating_mul(rb.height as usize);
+                let offset = Self::renderbuffer_stencil_offset(rb);
+                let available = rb.data.len().saturating_sub(offset);
+                let count = stencil_buf.len().min(pixels).min(available);
+                stencil_buf[..count].copy_from_slice(&rb.data[offset..offset + count]);
                 if reuse && count < stencil_buf.len() {
                     stencil_buf[count..].fill(0);
                 }
@@ -1280,9 +1420,9 @@ impl GlContext {
         }
         let old = fbo.target.byte_size();
         if !self.fits_after_eviction(old, new, Some(id)) {
-            self.set_error(constants::OUT_OF_MEMORY);
             if let Some(fbo) = self.framebuffers.get_mut(&id) {
                 fbo.target = empty_target();
+                fbo.attachments_stale = false;
             }
             self.adjust_memory(old, 0);
             return;
@@ -1678,6 +1818,35 @@ impl GlContext {
         })
     }
 
+    /// Mirrors a WebGL 1 combined depth-stencil point back into a cleared depth or stencil slot.
+    fn restore_webgl1_depth_stencil(&mut self, id: u32) {
+        if self.api != GlApi::WebGl1 {
+            return;
+        }
+        let Some((depth, stencil)) = self
+            .framebuffers
+            .get(&id)
+            .map(|fbo| (fbo.depth, fbo.stencil))
+        else {
+            return;
+        };
+        let restore_depth = depth.is_none()
+            && stencil.is_some_and(|s| self.is_combined_depth_stencil_attachment(&s));
+        let restore_stencil = stencil.is_none()
+            && depth.is_some_and(|d| self.is_combined_depth_stencil_attachment(&d));
+        if !restore_depth && !restore_stencil {
+            return;
+        }
+        if let Some(fbo) = self.framebuffers.get_mut(&id) {
+            if restore_depth {
+                fbo.depth = stencil;
+            }
+            if restore_stencil {
+                fbo.stencil = depth;
+            }
+        }
+    }
+
     /// Rebuilds an FBO target, or drops it when an inactive FBO became incomplete.
     pub(super) fn refresh_after_attachment_change(&mut self, id: u32) {
         if id != self.bound_draw_fbo
@@ -1693,7 +1862,13 @@ impl GlContext {
             }
             return;
         }
+        // A shadow target that cannot fit the budget leaves the FBO logically complete;
+        // readbacks then read the attachment directly instead of failing the attach call.
+        let before = self.error;
         self.refresh_framebuffer(id);
+        if before == constants::NO_ERROR && self.error == constants::OUT_OF_MEMORY {
+            self.error = constants::NO_ERROR;
+        }
     }
 
     /// True when `used - old + new` fits the budget, retrying once after evicting inactive
@@ -1865,6 +2040,36 @@ impl GlContext {
         let Some(fbo) = self.framebuffers.get(&id) else {
             return constants::FRAMEBUFFER_COMPLETE;
         };
+        // WebGL 1 keeps DEPTH_STENCIL_ATTACHMENT independent: a combined image only works
+        // there, and a depth or stencil point holding a different image conflicts with it.
+        if self.api == GlApi::WebGl1 {
+            if let Some(depth) = fbo.depth {
+                if self.is_combined_depth_stencil_attachment(&depth)
+                    && !fbo
+                        .stencil
+                        .is_some_and(|s| Self::same_attachment_image(depth, s))
+                {
+                    return if fbo.stencil.is_some() {
+                        constants::FRAMEBUFFER_UNSUPPORTED
+                    } else {
+                        constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+                    };
+                }
+            }
+            if let Some(stencil) = fbo.stencil {
+                if self.is_combined_depth_stencil_attachment(&stencil)
+                    && !fbo
+                        .depth
+                        .is_some_and(|d| Self::same_attachment_image(stencil, d))
+                {
+                    return if fbo.depth.is_some() {
+                        constants::FRAMEBUFFER_UNSUPPORTED
+                    } else {
+                        constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+                    };
+                }
+            }
+        }
         let mut expected: Option<(u32, u32)> = None;
         let mut attached = 0usize;
         for attachment in fbo.colors.iter().flatten() {
@@ -1991,7 +2196,16 @@ impl GlContext {
                 return;
             }
             match bufs[0] {
-                constants::NONE | constants::BACK => return,
+                constants::NONE => {
+                    self.default_draw_buffer = None;
+                    self.draw_state_dirty = true;
+                    return;
+                }
+                constants::BACK => {
+                    self.default_draw_buffer = Some(0);
+                    self.draw_state_dirty = true;
+                    return;
+                }
                 constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT15 => {
                     self.set_error(constants::INVALID_OPERATION);
                     return;
@@ -2113,20 +2327,39 @@ impl GlContext {
     pub(super) fn draw_buffer_plane(&self, fbo_id: u32, slot: usize) -> Option<usize> {
         if fbo_id == 0 {
             // The default framebuffer has one draw buffer; every later slot stays `NONE`.
-            return (slot == 0).then_some(0);
+            return if slot == 0 {
+                self.default_draw_buffer
+            } else {
+                None
+            };
         }
         self.framebuffers
             .get(&fbo_id)
             .and_then(|fbo| fbo.draw_buffers.get(slot).copied().flatten())
     }
 
+    /// Byte offset of a renderbuffer's stencil plane inside `data`; depth-stencil
+    /// renderbuffers append one stencil byte per texel after their f32 depth plane.
+    fn renderbuffer_stencil_offset(rb: &RenderbufferObject) -> usize {
+        if rb.is_depth && rb.is_stencil {
+            (rb.width as usize)
+                .saturating_mul(rb.height as usize)
+                .saturating_mul(4)
+        } else {
+            0
+        }
+    }
+
     /// `glInvalidateFramebuffer`: validated no-op; contents become undefined per spec.
     pub fn invalidate_framebuffer(&mut self, target_gl: u32, attachments: &[u32]) {
-        if self.fbo_for_target(target_gl).is_none() {
+        let Some(fbo_id) = self.fbo_for_target(target_gl) else {
             self.set_error(constants::INVALID_ENUM);
             return;
-        }
-        if !attachments.iter().all(|&a| Self::is_attachment_enum(a)) {
+        };
+        if !attachments
+            .iter()
+            .all(|&a| Self::is_invalidate_attachment_enum(fbo_id == 0, a))
+        {
             self.set_error(constants::INVALID_ENUM);
         }
     }
@@ -2141,24 +2374,33 @@ impl GlContext {
         width: i32,
         height: i32,
     ) {
-        if self.fbo_for_target(target_gl).is_none() {
+        let Some(fbo_id) = self.fbo_for_target(target_gl) else {
             self.set_error(constants::INVALID_ENUM);
             return;
-        }
+        };
         if width < 0 || height < 0 {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
         // `x`/`y` are accepted unvalidated: they do not affect the no-op outcome.
         let _ = (x, y);
-        if !attachments.iter().all(|&a| Self::is_attachment_enum(a)) {
+        if !attachments
+            .iter()
+            .all(|&a| Self::is_invalidate_attachment_enum(fbo_id == 0, a))
+        {
             self.set_error(constants::INVALID_ENUM);
         }
     }
 
-    /// True for the attachment enums `glInvalidateFramebuffer` accepts, including the
-    /// default framebuffer's `COLOR`, `DEPTH` and `STENCIL` bit tokens.
-    pub(super) fn is_attachment_enum(attachment: u32) -> bool {
+    /// True for the attachment enums `glInvalidateFramebuffer` accepts on one target:
+    /// `COLOR`/`DEPTH`/`STENCIL` for the default framebuffer, attachment points otherwise.
+    pub(super) fn is_invalidate_attachment_enum(default_fbo: bool, attachment: u32) -> bool {
+        if default_fbo {
+            return matches!(
+                attachment,
+                constants::COLOR | constants::DEPTH | constants::STENCIL
+            );
+        }
         matches!(
             attachment,
             constants::COLOR_ATTACHMENT0
@@ -2166,9 +2408,6 @@ impl GlContext {
                     | constants::DEPTH_ATTACHMENT
                     | constants::STENCIL_ATTACHMENT
                     | constants::DEPTH_STENCIL_ATTACHMENT
-                    | constants::COLOR_BUFFER_BIT
-                    | constants::DEPTH_BUFFER_BIT
-                    | constants::STENCIL_BUFFER_BIT
         )
     }
 
@@ -2227,6 +2466,7 @@ impl GlContext {
             }
         }
         for fbo_id in affected {
+            self.restore_webgl1_depth_stencil(fbo_id);
             self.refresh_after_attachment_change(fbo_id);
         }
     }
@@ -2319,9 +2559,9 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        let bytes = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(bpp);
+        let pixels = (width as usize).saturating_mul(height as usize);
+        let stencil_extra = usize::from(is_depth && is_stencil).saturating_mul(pixels);
+        let bytes = pixels.saturating_mul(bpp).saturating_add(stencil_extra);
         let old = self.renderbuffers.get(&id).map_or(0, |r| r.data.len());
         if !self.fits_after_eviction(old, bytes, None) {
             self.set_error(constants::OUT_OF_MEMORY);
@@ -2396,9 +2636,9 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        let bytes = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(bpp);
+        let pixels = (width as usize).saturating_mul(height as usize);
+        let stencil_extra = usize::from(is_depth && is_stencil).saturating_mul(pixels);
+        let bytes = pixels.saturating_mul(bpp).saturating_add(stencil_extra);
         let old = self.renderbuffers.get(&id).map_or(0, |r| r.data.len());
         if !self.fits_after_eviction(old, bytes, None) {
             self.set_error(constants::OUT_OF_MEMORY);
@@ -2484,6 +2724,7 @@ impl GlContext {
         if id == 0 || mask == 0 {
             return;
         }
+        self.adjust_fbo_color_attachments(id, mask);
         let mut add = false;
         if let Some(fbo) = self.framebuffers.get_mut(&id) {
             fbo.fbo_dirty_mask |= mask;
@@ -2782,12 +3023,19 @@ impl GlContext {
                 {
                     written[MAX_MRT_OUTPUTS + 1] = Some(Attachment::Renderbuffer { id: rb_id });
                     if let Some(rb) = self.renderbuffers.get_mut(&rb_id) {
-                        // Depth-stencil renderbuffers keep depth in `data`; stencil is not stored.
-                        if !rb.is_depth {
-                            let count = stencil_buf.len().min(rb.data.len());
-                            rb.data[..count].copy_from_slice(&stencil_buf[..count]);
-                            rb.zeroed = false;
+                        let pixels = (rb.width as usize).saturating_mul(rb.height as usize);
+                        let offset = Self::renderbuffer_stencil_offset(rb);
+                        if rb.zeroed && offset != 0 {
+                            // WebGL initializes depth renderbuffers to 1.0 before any depth write.
+                            let one = 1.0f32.to_le_bytes();
+                            for bytes in rb.data[..offset].chunks_exact_mut(4) {
+                                bytes.copy_from_slice(&one);
+                            }
                         }
+                        let available = rb.data.len().saturating_sub(offset);
+                        let count = stencil_buf.len().min(pixels).min(available);
+                        rb.data[offset..offset + count].copy_from_slice(&stencil_buf[..count]);
+                        rb.zeroed = false;
                     }
                 }
             }
@@ -3059,7 +3307,8 @@ impl GlContext {
             }
             Some(Attachment::Renderbuffer { id: rb_id }) => {
                 if let Some(rb) = renderbuffers.get_mut(&rb_id) {
-                    let count = depth_buf.len().min(rb.data.len() / 4);
+                    let pixels = (rb.width as usize).saturating_mul(rb.height as usize);
+                    let count = depth_buf.len().min(pixels);
                     for (bytes, value) in rb
                         .data
                         .chunks_exact_mut(4)
@@ -4090,6 +4339,26 @@ impl GlContext {
         }
     }
 
+    /// Builds an uncharged one-plane target holding one attachment, for readbacks when the
+    /// FBO's retained shadow does not fit the memory budget.
+    fn read_target_for_attachment(
+        &mut self,
+        fbo_id: u32,
+        attachment: Attachment,
+    ) -> Option<RenderTarget> {
+        let (width, height) = self.attachment_dims(&attachment)?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let format = self.attachment_color_format(&attachment);
+        let mut target =
+            RenderTarget::with_colors(width, height, core::slice::from_ref(&format), false, false)
+                .ok()?;
+        let plane = target.colors.first_mut().and_then(Option::as_mut)?;
+        self.hydrate_color_plane(fbo_id, attachment, plane, false, width, height);
+        Some(target)
+    }
+
     /// `glReadPixels` body: validates state and returns packed bytes without reporting errors.
     #[allow(clippy::too_many_arguments)]
     fn read_pixels_result(
@@ -4170,7 +4439,21 @@ impl GlContext {
         if id == 0 && self.display_capped() {
             return self.read_pixels_scaled(x, y, width, height, format, ty);
         }
-        let target = if id == 0 {
+        // An FBO whose shadow could not fit the budget is read straight from its attachment.
+        let mut direct_target: Option<RenderTarget> = None;
+        if id != 0
+            && self
+                .framebuffers
+                .get(&id)
+                .is_none_or(|fbo| fbo.target.byte_size() == 0)
+        {
+            if let Some(attachment) = self.plane_attachment(id, attachment) {
+                direct_target = self.read_target_for_attachment(id, attachment);
+            }
+        }
+        let target = if let Some(target) = direct_target.as_ref() {
+            target
+        } else if id == 0 {
             &self.default_target
         } else {
             match self.framebuffers.get(&id) {

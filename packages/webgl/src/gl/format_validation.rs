@@ -151,6 +151,20 @@ pub(super) fn gl_internal_format_is_srgb(fmt: u32) -> bool {
     )
 }
 
+/// `FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE` value for one internal format.
+pub(super) fn gl_internal_format_component_type(fmt: u32) -> Option<u32> {
+    const SIGNED_NORMALIZED: u32 = 0x8F9C;
+    let class = format_info(fmt)?.class;
+    Some(match class {
+        ColorClass::Normalized | ColorClass::Srgb => constants::UNSIGNED_NORMALIZED,
+        ColorClass::SignedNormalized => SIGNED_NORMALIZED,
+        ColorClass::Float => constants::FLOAT,
+        ColorClass::SignedInteger => constants::INT,
+        ColorClass::UnsignedInteger => constants::UNSIGNED_INT,
+        ColorClass::Depth | ColorClass::DepthStencil => constants::UNSIGNED_NORMALIZED,
+    })
+}
+
 /// True for the client format enums `glReadPixels` accepts in WebGL 1 and 2.
 pub(super) fn is_valid_read_pixel_format(format: u32) -> bool {
     matches!(
@@ -822,10 +836,18 @@ pub(super) fn validate_renderbuffer_internal_format(
                 Err(constants::INVALID_ENUM)
             };
         }
-        // WebGL 1 exposes only the unsized half-float renderbuffer formats through
-        // EXT_color_buffer_half_float; sized ES 3.0 float and integer formats stay invalid.
+        // WebGL 1 exposes the half-float renderbuffer formats through
+        // EXT_color_buffer_half_float and RGBA32F through WEBGL_color_buffer_float;
+        // sized ES 3.0 integer and signed-normalized formats stay invalid.
         if matches!(internal_fmt, constants::RGBA16F | constants::RGB16F) {
-            return if ext.ext_color_buffer_half_float {
+            return if ext.ext_color_buffer_half_float || ext.ext_color_buffer_float {
+                Ok(())
+            } else {
+                Err(constants::INVALID_ENUM)
+            };
+        }
+        if matches!(internal_fmt, constants::RGBA32F | constants::RGB32F) {
+            return if ext.ext_color_buffer_float {
                 Ok(())
             } else {
                 Err(constants::INVALID_ENUM)

@@ -1893,6 +1893,7 @@ impl GlContext {
             .map_or(0, |(gl_ifmt, _)| gl_ifmt);
         let invalid_format = base_format.is_integer()
             || base_format.is_depth()
+            || (self.api == GlApi::WebGl1 && base_format.is_srgb())
             || (self.api == GlApi::WebGl2 && base_format == TexFormat::Srgb8)
             || matches!(
                 base_gl_ifmt,

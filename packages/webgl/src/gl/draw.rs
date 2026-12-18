@@ -511,8 +511,17 @@ impl GlContext {
                     .get(&pid)
                     .and_then(|program| program.compiled.as_ref())
                     .is_some_and(|compiled| {
-                        let outputs = compiled.fs.reflection.color_output_count as usize;
-                        let default_buffers = [Some(0), None, None, None];
+                        let declared = compiled.fs.reflection.color_output_count as usize;
+                        // A shader that writes no color still gets the auto-declared
+                        // `gl_FragColor`, which broadcasts to every active draw buffer. Treat
+                        // that unused output as the one implicit location 0, not full MRT.
+                        let outputs =
+                            if declared > 1 && !Self::fragment_writes_any_value(&compiled.fs) {
+                                1
+                            } else {
+                                declared
+                            };
+                        let default_buffers = [self.default_draw_buffer, None, None, None];
                         let buffers = if self.bound_draw_fbo == 0 {
                             &default_buffers
                         } else {
@@ -785,6 +794,31 @@ impl GlContext {
             }
             _ => AttribClass::Float,
         }
+    }
+
+    /// True when the fragment shader produces any value at all. A shader whose body only
+    /// stores and returns the never-written auto-declared `gl_FragColor` has no real output.
+    fn fragment_writes_any_value(fs: &crate::shader::ir::CompiledShader) -> bool {
+        if !fs.const_inits.is_empty() || !fs.uniform_inits.is_empty() {
+            return true;
+        }
+        use crate::shader::ir::Op;
+        use crate::shader::vm::fast_op::Tag;
+        let is_output_only = |op: &Op| {
+            matches!(
+                op,
+                Op::StoreOutput { .. } | Op::VecStoreOutput { .. } | Op::ReturnVec4 { .. }
+            )
+        };
+        if let Some(ops) = fs.fast_ops.as_deref() {
+            return ops.iter().any(|op| {
+                !matches!(
+                    op.tag(),
+                    Tag::StoreOutput | Tag::VecStoreOutput | Tag::ReturnVec4
+                )
+            });
+        }
+        fs.ops.iter().any(|op| !is_output_only(op))
     }
 
     /// Fragment output base type of the active shader at draw-buffer `location`.

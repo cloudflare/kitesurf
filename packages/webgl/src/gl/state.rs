@@ -75,6 +75,8 @@ pub struct GlContext {
     pub(super) unpack_colorspace: u32,
     pub(super) bound_read_fbo: u32,
     pub(super) bound_draw_fbo: u32,
+    /// `DRAW_BUFFER0` of the default framebuffer (`Some(0)` = `BACK`, `None` = `NONE`).
+    pub(super) default_draw_buffer: Option<usize>,
     /// `READ_BUFFER` of the default framebuffer, which has no `FramebufferObject`.
     pub(super) default_read_buffer: ReadBuffer,
     pub(super) bound_renderbuffer: u32,
@@ -326,6 +328,7 @@ impl GlContext {
             unpack_colorspace: constants::BROWSER_DEFAULT_WEBGL,
             bound_read_fbo: 0,
             bound_draw_fbo: 0,
+            default_draw_buffer: Some(0),
             default_read_buffer: ReadBuffer::Default,
             bound_renderbuffer: 0,
             bound_textures: [0; MAX_TEXTURE_UNITS],
@@ -846,7 +849,7 @@ impl GlContext {
             constants::DRAW_BUFFER0..=constants::DRAW_BUFFER15 => {
                 let slot = (pname - constants::DRAW_BUFFER0) as usize;
                 let value = if self.bound_draw_fbo == 0 {
-                    if slot == 0 {
+                    if slot == 0 && self.default_draw_buffer.is_some() {
                         constants::BACK
                     } else {
                         constants::NONE
@@ -968,7 +971,9 @@ impl GlContext {
             }
             constants::SAMPLE_COVERAGE_VALUE => ParameterValue::Float(self.sample_coverage_value),
             constants::SAMPLE_COVERAGE_INVERT => ParameterValue::Bool(self.sample_coverage_invert),
-            constants::SAMPLE_BUFFERS => ParameterValue::Int(0),
+            constants::SAMPLE_BUFFERS => {
+                ParameterValue::Int(i32::from(self.bound_draw_samples() > 0))
+            }
             constants::STENCIL_FUNC => {
                 ParameterValue::Int(self.stencil_state.front.func.to_gl() as i32)
             }
@@ -1081,7 +1086,7 @@ impl GlContext {
             constants::TEXTURE_BINDING_3D => {
                 ParameterValue::Int(self.texture_binding(TextureTarget::Tex3D) as i32)
             }
-            constants::SAMPLES => ParameterValue::Int(0),
+            constants::SAMPLES => ParameterValue::Int(self.bound_draw_samples()),
             constants::IMPLEMENTATION_COLOR_READ_FORMAT
             | constants::IMPLEMENTATION_COLOR_READ_TYPE => {
                 match self.implementation_color_read_pair() {
@@ -1194,6 +1199,26 @@ impl GlContext {
                 }
             }
         }
+    }
+
+    /// Sample count of the bound draw framebuffer's attachments; the default is single-sample.
+    fn bound_draw_samples(&self) -> i32 {
+        let id = self.bound_draw_fbo;
+        if id == 0 {
+            return 0;
+        }
+        let Some(fbo) = self.framebuffers.get(&id) else {
+            return 0;
+        };
+        fbo.colors
+            .iter()
+            .flatten()
+            .copied()
+            .chain(fbo.depth)
+            .chain(fbo.stencil)
+            .map(|attachment| self.attachment_samples(&attachment))
+            .max()
+            .unwrap_or(0) as i32
     }
 
     /// `[R, G, B, A, depth, stencil]` bits of the bound draw framebuffer.
@@ -1439,6 +1464,8 @@ impl GlContext {
             if pname == constants::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE
                 && !self.enabled_extensions.ext_color_buffer_half_float
                 && !self.enabled_extensions.ext_color_buffer_float
+                && !self.enabled_extensions.oes_texture_float
+                && !self.enabled_extensions.oes_texture_half_float
             {
                 self.set_error(constants::INVALID_ENUM);
                 return ParameterValue::Unsupported;
@@ -1534,14 +1561,21 @@ impl GlContext {
             return ParameterValue::Unsupported;
         };
         let combined_depth_stencil = attachment == constants::DEPTH_STENCIL_ATTACHMENT;
-        let depth_stencil_mismatch = combined_depth_stencil
-            && matches!(
-                (fbo.depth, fbo.stencil),
-                (Some(depth), Some(stencil)) if !Self::same_attachment_object(depth, stencil)
-            );
-        if depth_stencil_mismatch {
-            self.set_error(constants::INVALID_OPERATION);
-            return ParameterValue::Unsupported;
+        if combined_depth_stencil {
+            match (fbo.depth, fbo.stencil) {
+                (None, None) => {}
+                (Some(depth), Some(stencil)) if Self::same_attachment_object(depth, stencil) => {}
+                _ => {
+                    // WebGL 2 aliases DEPTH_STENCIL_ATTACHMENT to both points; they must
+                    // name the same attached object or the query is INVALID_OPERATION.
+                    self.set_error(constants::INVALID_OPERATION);
+                    return if pname == constants::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME {
+                        ParameterValue::Int(0)
+                    } else {
+                        ParameterValue::Unsupported
+                    };
+                }
+            }
         }
         let slot = match attachment {
             constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT3 => {
@@ -1561,7 +1595,18 @@ impl GlContext {
             }
         };
         let Some(slot) = slot else {
-            // An unattached point reports NONE and no object name; other queries are invalid.
+            // An unattached point reports NONE; WebGL 2 also answers OBJECT_NAME with null.
+            if self.api == GlApi::WebGl1 {
+                return match pname {
+                    constants::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE => {
+                        ParameterValue::Int(constants::NONE as i32)
+                    }
+                    _ => {
+                        self.set_error(constants::INVALID_ENUM);
+                        ParameterValue::Unsupported
+                    }
+                };
+            }
             return match pname {
                 constants::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE => {
                     ParameterValue::Int(constants::NONE as i32)
@@ -1644,22 +1689,25 @@ impl GlContext {
                     return ParameterValue::Unsupported;
                 }
                 let gl_ifmt = self.attachment_gl_internal_format(slot);
-                let ty = match format_validation::gl_internal_format_class(gl_ifmt) {
-                    format_validation::InternalFormatClass::SignedInt => constants::INT,
-                    format_validation::InternalFormatClass::UnsignedInt => constants::UNSIGNED_INT,
-                    format_validation::InternalFormatClass::FloatOrNorm => {
-                        let is_float_tex = match slot {
-                            Attachment::Texture {
-                                id, face, level, ..
-                            } => self.attachment_texture_is_float(id, face, level),
-                            Attachment::Renderbuffer { .. } => false,
-                        };
-                        if format_validation::gl_internal_format_is_float(gl_ifmt) || is_float_tex {
-                            constants::FLOAT
-                        } else {
-                            constants::UNSIGNED_NORMALIZED
-                        }
-                    }
+                let is_float_tex = match slot {
+                    Attachment::Texture {
+                        id, face, level, ..
+                    } => self.attachment_texture_is_float(id, face, level),
+                    Attachment::Renderbuffer { .. } => false,
+                };
+                let unsized_format = matches!(
+                    gl_ifmt,
+                    constants::ALPHA
+                        | constants::LUMINANCE
+                        | constants::LUMINANCE_ALPHA
+                        | constants::RGB
+                        | constants::RGBA
+                );
+                let ty = if unsized_format && is_float_tex {
+                    constants::FLOAT
+                } else {
+                    format_validation::gl_internal_format_component_type(gl_ifmt)
+                        .unwrap_or(constants::NONE)
                 };
                 ParameterValue::Int(ty as i32)
             }
