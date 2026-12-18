@@ -536,6 +536,12 @@ function validateSamplerParam(
 
 const toInt = (value: unknown): number => Number(value) | 0;
 
+// WebIDL long long conversion for offsets: keeps the full safe integer range.
+const toIndex = (value: unknown): number => {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.trunc(n) : 0;
+};
+
 /** True for an ArrayBuffer, SharedArrayBuffer, or ArrayBufferView source. */
 function isBufferSourceData(
   value: unknown,
@@ -553,14 +559,8 @@ function isAttribNameValid(name: string, webgl2: boolean): boolean {
 // Rust `MAX_TARGET_DIM` and the canvas surface cap: drawing buffers never exceed this.
 const MAX_DRAWING_BUFFER_DIM = 4096;
 
-// WebIDL `long long` conversion for a PBO offset: NaN and infinities become zero.
-function toPboOffset(value: unknown): number {
-  const n = Number(value);
-  return Number.isFinite(n) ? Math.trunc(n) : 0;
-}
-
 // Rust `MAX_SAMPLERS`: valid ACTIVE_TEXTURE units are TEXTURE0..TEXTURE0 + MAX_SAMPLERS.
-const MAX_SAMPLERS = 16;
+const MAX_SAMPLERS = 32;
 
 // Shadow-state sentinel: NaN never equals a valid argument, so an invalidated shadow re-emits.
 const SHADOW_UNKNOWN = Number.NaN;
@@ -1155,12 +1155,12 @@ function copyBoaPayload(
 
 /** The element offset a Boa copy takes; WebGL counts `srcOffset` in elements of the view. */
 function boaElemOffset(srcOffset?: number): number {
-  return Math.max(0, toInt(srcOffset));
+  return Math.max(0, toIndex(srcOffset));
 }
 
 /** The element count a Boa copy takes; -1 runs to the end of the view. */
 function boaElemCount(srcLength?: number): number {
-  return srcLength === undefined ? -1 : Math.max(0, toInt(srcLength));
+  return srcLength === undefined ? -1 : Math.max(0, toIndex(srcLength));
 }
 
 // One scratch for the bridge calls that take a typed array: the bytes are copied once, then
@@ -1296,11 +1296,11 @@ function copyUints(list: ArrayLike<number>, offset: number, length: number): Uin
 function floatView(values: unknown, srcOffset?: number, srcLength?: number): Float32Array {
   const list = values as ArrayLike<number> | null | undefined;
   if (!list || typeof list.length !== "number") return EMPTY_FLOAT32;
-  const offset = Math.max(0, toInt(srcOffset));
+  const offset = Math.max(0, toIndex(srcOffset));
   const length =
     srcLength === undefined
       ? Math.max(0, list.length - offset)
-      : Math.min(Math.max(0, toInt(srcLength)), Math.max(0, list.length - offset));
+      : Math.min(Math.max(0, toIndex(srcLength)), Math.max(0, list.length - offset));
   if (list instanceof Float32Array && offset === 0 && length === list.length) return list;
   const direct = unwrappedView(values, 4, "Float32Array", Float32Array);
   if (direct) return direct.subarray(offset, offset + length);
@@ -1310,11 +1310,11 @@ function floatView(values: unknown, srcOffset?: number, srcLength?: number): Flo
 function intView(values: unknown, srcOffset?: number, srcLength?: number): Int32Array {
   const list = values as ArrayLike<number> | null | undefined;
   if (!list || typeof list.length !== "number") return EMPTY_INT32;
-  const offset = Math.max(0, toInt(srcOffset));
+  const offset = Math.max(0, toIndex(srcOffset));
   const length =
     srcLength === undefined
       ? Math.max(0, list.length - offset)
-      : Math.min(Math.max(0, toInt(srcLength)), Math.max(0, list.length - offset));
+      : Math.min(Math.max(0, toIndex(srcLength)), Math.max(0, list.length - offset));
   if (list instanceof Int32Array && offset === 0 && length === list.length) return list;
   const direct = unwrappedView(values, 4, "Int32Array", Int32Array);
   if (direct) return direct.subarray(offset, offset + length);
@@ -1324,11 +1324,11 @@ function intView(values: unknown, srcOffset?: number, srcLength?: number): Int32
 function uintView(values: unknown, srcOffset?: number, srcLength?: number): Uint32Array {
   const list = values as ArrayLike<number> | null | undefined;
   if (!list || typeof list.length !== "number") return EMPTY_UINT32;
-  const offset = Math.max(0, toInt(srcOffset));
+  const offset = Math.max(0, toIndex(srcOffset));
   const length =
     srcLength === undefined
       ? Math.max(0, list.length - offset)
-      : Math.min(Math.max(0, toInt(srcLength)), Math.max(0, list.length - offset));
+      : Math.min(Math.max(0, toIndex(srcLength)), Math.max(0, list.length - offset));
   if (list instanceof Uint32Array && offset === 0 && length === list.length) return list;
   const direct = unwrappedView(values, 4, "Uint32Array", Uint32Array);
   if (direct) return direct.subarray(offset, offset + length);
@@ -1361,8 +1361,8 @@ function validateSourceRange(
   if (srcOffset === undefined && srcLength === undefined) return true;
   const extent = sourceExtent(data);
   if (!extent) return true;
-  const offset = srcOffset === undefined ? 0 : toInt(srcOffset);
-  const length = srcLength === undefined ? extent.elements - offset : toInt(srcLength);
+  const offset = srcOffset === undefined ? 0 : toIndex(srcOffset);
+  const length = srcLength === undefined ? extent.elements - offset : toIndex(srcLength);
   return (
     offset >= 0 &&
     length >= 0 &&
@@ -1397,10 +1397,10 @@ function uniformArrayRange(
   if (total === null) {
     throw new TypeError("Failed to execute 'uniform*': data is not of type 'Float32List'.");
   }
-  const offset = srcOffset === undefined ? 0 : toInt(srcOffset);
-  const length = srcLength === undefined || toInt(srcLength) === 0
+  const offset = srcOffset === undefined ? 0 : toIndex(srcOffset);
+  const length = srcLength === undefined || toIndex(srcLength) === 0
     ? total - offset
-    : toInt(srcLength);
+    : toIndex(srcLength);
   if (offset < 0 || length < 0 || offset > total || offset + length > total) return null;
   if (length === 0 || length % components !== 0) return null;
   return { offset, length };
@@ -1409,33 +1409,51 @@ function uniformArrayRange(
 /** The bytes of a buffer or pixel argument, or null for `null` and for unusable values. */
 function bytesOf(data: unknown, srcOffset?: number, srcLength?: number): Uint8Array | null {
   if (data === null || data === undefined) return null;
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (data instanceof ArrayBuffer) {
+    const offset = srcOffset === undefined ? 0 : toIndex(srcOffset);
+    const start = offset < 0 ? data.byteLength : Math.min(offset, data.byteLength);
+    const available = Math.max(0, data.byteLength - start);
+    const wanted =
+      srcLength === undefined
+        ? available
+        : Math.min(available, Math.max(0, toIndex(srcLength)));
+    return new Uint8Array(data, start, wanted);
+  }
   if (typeof SharedArrayBuffer !== "undefined" && data instanceof SharedArrayBuffer) {
-    return new Uint8Array(data);
+    const offset = srcOffset === undefined ? 0 : toIndex(srcOffset);
+    const start = offset < 0 ? data.byteLength : Math.min(offset, data.byteLength);
+    const available = Math.max(0, data.byteLength - start);
+    const wanted =
+      srcLength === undefined
+        ? available
+        : Math.min(available, Math.max(0, toIndex(srcLength)));
+    return new Uint8Array(data, start, wanted);
   }
   if (ArrayBuffer.isView(data)) {
     const view = data;
     const per = elementBytesOf(view);
-    const offset = (srcOffset === undefined ? 0 : toInt(srcOffset) >>> 0) * per;
+    const rawOffset = srcOffset === undefined ? 0 : toIndex(srcOffset);
+    const offset = rawOffset < 0 ? view.byteLength : rawOffset * per;
     const safeOffset = Math.min(offset, view.byteLength);
     const available = Math.max(0, view.byteLength - safeOffset);
     const wanted =
       srcLength === undefined
         ? available
-        : Math.min(available, Math.max(0, toInt(srcLength)) * per);
+        : Math.min(available, Math.max(0, toIndex(srcLength)) * per);
     return new Uint8Array(view.buffer, view.byteOffset + safeOffset, wanted);
   }
   if (typeof data === "object" && data !== null) {
     const raw = unwrapBuffer(data);
     if (raw) {
       const per = Number(Reflect.get(data, "BYTES_PER_ELEMENT")) || 1;
-      const offset = (srcOffset === undefined ? 0 : toInt(srcOffset) >>> 0) * per;
+      const rawOffset = srcOffset === undefined ? 0 : toIndex(srcOffset);
+      const offset = rawOffset < 0 ? raw.byteLength : rawOffset * per;
       const safeOffset = Math.min(offset, raw.byteLength);
       const available = Math.max(0, raw.byteLength - safeOffset);
       const wanted =
         srcLength === undefined
           ? available
-          : Math.min(available, Math.max(0, toInt(srcLength)) * per);
+          : Math.min(available, Math.max(0, toIndex(srcLength)) * per);
       return raw.subarray(safeOffset, safeOffset + wanted);
     }
   }
@@ -1786,6 +1804,7 @@ class WebGlContextBase {
   #renderbuffers = new Map<number, WebGLRenderbuffer>();
   #framebuffer: WebGLFramebuffer | null = null;
   #readFramebuffer: WebGLFramebuffer | null = null;
+  #defaultDrawBuffer: number = C1.BACK;
   #renderbuffer: WebGLRenderbuffer | null = null;
   #vertexArray: WebGLVertexArrayObject | null = null;
   #transformFeedback: WebGLTransformFeedback | null = null;
@@ -2577,10 +2596,7 @@ class WebGlContextBase {
       this.#setError(C1.INVALID_OPERATION);
       return null;
     }
-    if (state.target === C2.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
-      return state.result >>> 0;
-    }
-    return state.result !== 0;
+    return state.result >>> 0;
   }
 
   #deleteQuery(query: WebGLQuery): void {
@@ -3461,6 +3477,7 @@ class WebGlContextBase {
     this.#currentProgram = null;
     this.#framebuffer = null;
     this.#readFramebuffer = null;
+    this.#defaultDrawBuffer = C1.BACK;
     this.#renderbuffer = null;
     this.#vertexArray = null;
     this.#transformFeedback = null;
@@ -3804,10 +3821,10 @@ class WebGlContextBase {
       (srcOffset !== undefined || srcLength !== undefined)
         ? new Uint8Array(
             data,
-            srcOffset === undefined ? 0 : toInt(srcOffset),
+            srcOffset === undefined ? 0 : toIndex(srcOffset),
             srcLength === undefined
-              ? data.byteLength - (srcOffset === undefined ? 0 : toInt(srcOffset))
-              : toInt(srcLength),
+              ? data.byteLength - (srcOffset === undefined ? 0 : toIndex(srcOffset))
+              : toIndex(srcLength),
           )
         : bytesOf(data, srcOffset, srcLength);
     if (!bytes) {
@@ -3826,7 +3843,7 @@ class WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    const at = toInt(offset);
+    const at = toIndex(offset);
     if (at < 0) {
       this.#setError(C1.INVALID_VALUE);
       return;
@@ -3858,10 +3875,10 @@ class WebGlContextBase {
       (srcOffset !== undefined || srcLength !== undefined)
         ? new Uint8Array(
             data,
-            srcOffset === undefined ? 0 : toInt(srcOffset),
+            srcOffset === undefined ? 0 : toIndex(srcOffset),
             srcLength === undefined
-              ? data.byteLength - (srcOffset === undefined ? 0 : toInt(srcOffset))
-              : toInt(srcLength),
+              ? data.byteLength - (srcOffset === undefined ? 0 : toIndex(srcOffset))
+              : toIndex(srcLength),
           )
         : bytesOf(data, srcOffset, srcLength);
     if (!bytes) return;
@@ -4433,6 +4450,14 @@ class WebGlContextBase {
     if (name === C1.ELEMENT_ARRAY_BUFFER_BINDING) return this.#binding(name);
     if (name === C1.FRAMEBUFFER_BINDING) return this.#framebuffer;
     if (name === C1.RENDERBUFFER_BINDING) return this.#renderbuffer;
+    if (
+      name >= DRAW_BUFFER0_WEBGL &&
+      name < DRAW_BUFFER0_WEBGL + MAX_DRAW_BUFFERS &&
+      this.#framebuffer === null &&
+      (this.#webgl2 || this.#hasExt("webgl_draw_buffers"))
+    ) {
+      return name === DRAW_BUFFER0_WEBGL ? this.#defaultDrawBuffer : C1.NONE;
+    }
     if (name === C1.TEXTURE_BINDING_2D) return this.#binding(name);
     if (name === C1.TEXTURE_BINDING_CUBE_MAP) return this.#binding(name);
     if (name === C1.VENDOR) return "Kitesurf";
@@ -4593,9 +4618,19 @@ class WebGlContextBase {
 
   getRenderbufferParameter(target: number, pname: number): number | null {
     if (!this.#syncReady()) return null;
+    const targetName = toInt(target);
+    const name = toInt(pname);
+    if (targetName !== C1.RENDERBUFFER) {
+      this.#setError(C1.INVALID_ENUM);
+      return null;
+    }
+    if (!this.#webgl2 && name === C2.RENDERBUFFER_SAMPLES) {
+      this.#setError(C1.INVALID_ENUM);
+      return null;
+    }
     try {
       return optionalBridgeInt(
-        bridge().webglGetRenderbufferParameter(this.#id, toInt(target), toInt(pname)),
+        bridge().webglGetRenderbufferParameter(this.#id, targetName, name),
       );
     } catch {
       return null;
@@ -4679,9 +4714,18 @@ class WebGlContextBase {
 
   getTexParameter(target: number, pname: number): number | boolean | null {
     if (!this.#syncReady()) return null;
+    const targetName = toInt(target);
+    if (
+      !this.#webgl2 &&
+      targetName !== C1.TEXTURE_2D &&
+      targetName !== C1.TEXTURE_CUBE_MAP
+    ) {
+      this.#setError(C1.INVALID_ENUM);
+      return null;
+    }
     const name = toInt(pname);
     try {
-      const raw = bridge().webglGetTexParameter(this.#id, toInt(target), name);
+      const raw = bridge().webglGetTexParameter(this.#id, targetName, name);
       if (Number.isNaN(raw)) return null;
       if (name === C2.TEXTURE_IMMUTABLE_FORMAT) return raw !== 0;
       return raw;
@@ -5032,13 +5076,19 @@ class WebGlContextBase {
       return;
     }
     if (pixels === null || typeof pixels !== "object") return;
+    const destinationOffset = toIndex(dstOffset);
     const view = ArrayBuffer.isView(pixels) ? pixels : null;
     let target: Uint8Array;
     let raw: Uint8Array | null = null;
     let start = 0;
     if (view !== null) {
       const per = elementBytesOf(view);
-      start = Math.max(0, toInt(dstOffset)) * per;
+      const totalElements = Math.floor(view.byteLength / per);
+      if (destinationOffset < 0 || destinationOffset > totalElements) {
+        this.#setError(C1.INVALID_VALUE);
+        return;
+      }
+      start = destinationOffset * per;
       target =
         start < view.byteLength
           ? new Uint8Array(view.buffer, view.byteOffset + start, view.byteLength - start)
@@ -5064,8 +5114,16 @@ class WebGlContextBase {
         const per = Number(Reflect.get(pixels, "BYTES_PER_ELEMENT")) || 1;
         const byteLength = Number(Reflect.get(pixels, "byteLength"));
         if (!Number.isFinite(byteLength) || byteLength <= 0) return;
-        const offset = Math.max(0, toInt(dstOffset)) * per;
-        if (offset >= byteLength) return;
+        const totalElements = Math.floor(byteLength / per);
+        if (destinationOffset < 0 || destinationOffset > totalElements) {
+          this.#setError(C1.INVALID_VALUE);
+          return;
+        }
+        const offset = destinationOffset * per;
+        if (offset >= byteLength) {
+          this.#setError(C1.INVALID_OPERATION);
+          return;
+        }
         try {
           bridge().webglWriteBuffer?.(
             pixels,
@@ -5076,7 +5134,12 @@ class WebGlContextBase {
         return;
       }
       const per = Math.max(1, Number(Reflect.get(pixels, "BYTES_PER_ELEMENT")) || 1);
-      start = Math.max(0, toInt(dstOffset)) * per;
+      const totalElements = Math.floor(raw.byteLength / per);
+      if (destinationOffset < 0 || destinationOffset > totalElements) {
+        this.#setError(C1.INVALID_VALUE);
+        return;
+      }
+      start = destinationOffset * per;
       target = start < raw.byteLength ? raw.subarray(start) : EMPTY_UINT8;
     }
     let written = 0;
@@ -5198,7 +5261,7 @@ class WebGlContextBase {
       return;
     }
     const data = args[8];
-    const srcOffset = args.length >= 10 ? toInt(args[9]) : undefined;
+    const srcOffset = args.length >= 10 ? toIndex(args[9]) : undefined;
     const target = toInt(args[0]);
     const level = toInt(args[1]);
     const internalFormat = toInt(args[2]);
@@ -5238,7 +5301,7 @@ class WebGlContextBase {
         1,
         format,
         type,
-        toPboOffset(data),
+        toIndex(data),
       );
       return;
     }
@@ -5289,7 +5352,7 @@ class WebGlContextBase {
       1,
       format,
       type,
-      toPboOffset(data),
+      toIndex(data),
     );
   }
 
@@ -5318,7 +5381,7 @@ class WebGlContextBase {
       return;
     }
     const data = args[8];
-    const srcOffset = args.length >= 10 ? toInt(args[9]) : undefined;
+    const srcOffset = args.length >= 10 ? toIndex(args[9]) : undefined;
     const target = toInt(args[0]);
     const level = toInt(args[1]);
     const x = toInt(args[2]);
@@ -5351,7 +5414,7 @@ class WebGlContextBase {
         1,
         format,
         type,
-        toPboOffset(data),
+        toIndex(data),
       );
       return;
     }
@@ -5392,7 +5455,7 @@ class WebGlContextBase {
       1,
       format,
       type,
-      toPboOffset(data),
+      toIndex(data),
     );
   }
 
@@ -5460,11 +5523,11 @@ class WebGlContextBase {
       this.#b().uniformFloatsFrom(op, loc, transpose, EMPTY_FLOAT32, 0, 0);
       return;
     }
-    const offset = Math.max(0, toInt(srcOffset));
+    const offset = Math.max(0, toIndex(srcOffset));
     const length =
       srcLength === undefined
         ? Math.max(0, list.length - offset)
-        : Math.min(Math.max(0, toInt(srcLength)), Math.max(0, list.length - offset));
+        : Math.min(Math.max(0, toIndex(srcLength)), Math.max(0, list.length - offset));
     const direct = unwrappedView(data, 4, "Float32Array", Float32Array);
     this.#b().uniformFloatsFrom(op, loc, transpose, direct ?? list, offset, length);
   }
@@ -5494,11 +5557,11 @@ class WebGlContextBase {
       this.#b().uniformIntsFrom(op, loc, EMPTY_INT32, 0, 0);
       return;
     }
-    const offset = Math.max(0, toInt(srcOffset));
+    const offset = Math.max(0, toIndex(srcOffset));
     const length =
       srcLength === undefined
         ? Math.max(0, list.length - offset)
-        : Math.min(Math.max(0, toInt(srcLength)), Math.max(0, list.length - offset));
+        : Math.min(Math.max(0, toIndex(srcLength)), Math.max(0, list.length - offset));
     const direct = unwrappedView(data, 4, "Int32Array", Int32Array);
     this.#b().uniformIntsFrom(op, loc, direct ?? list, offset, length);
   }
@@ -6065,7 +6128,48 @@ class WebGlContextBase {
   }
 
   #drawBuffers(buffers: ArrayLike<number>): void {
-    this.#b().drawBuffers(Array.from(buffers, (value) => toInt(value) >>> 0));
+    const list = Array.from(buffers, (value) => toInt(value) >>> 0);
+    if (this.#framebuffer === null) {
+      if (list.length !== 1) {
+        this.#setError(C1.INVALID_OPERATION);
+        return;
+      }
+      const value = list[0];
+      if (value !== C1.NONE && value !== C1.BACK) {
+        const colorAttachment =
+          value >= COLOR_ATTACHMENT0_WEBGL &&
+          value < COLOR_ATTACHMENT0_WEBGL + MAX_DRAW_BUFFERS;
+        this.#setError(colorAttachment ? C1.INVALID_OPERATION : C1.INVALID_ENUM);
+        return;
+      }
+      this.#defaultDrawBuffer = value;
+      this.#b().drawBuffers(list);
+      return;
+    }
+    if (list.length === 0) {
+      this.#b().drawBuffers([C1.NONE]);
+      return;
+    }
+    if (list.length > MAX_DRAW_BUFFERS) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
+    let previous = -1;
+    for (const value of list) {
+      if (value === C1.NONE) continue;
+      if (value >= COLOR_ATTACHMENT0_WEBGL && value < COLOR_ATTACHMENT0_WEBGL + MAX_DRAW_BUFFERS) {
+        const attachment = value - COLOR_ATTACHMENT0_WEBGL;
+        if (attachment <= previous) {
+          this.#setError(C1.INVALID_OPERATION);
+          return;
+        }
+        previous = attachment;
+        continue;
+      }
+      this.#setError(C1.INVALID_ENUM);
+      return;
+    }
+    this.#b().drawBuffers(list);
   }
 
   // The canvas width or height was assigned; WebGL resets the drawing buffer even when unchanged.
@@ -6261,9 +6365,26 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     mask: number,
     filter: number,
   ): void {
+    const sx0 = Number(srcX0);
+    const sy0 = Number(srcY0);
+    const sx1 = Number(srcX1);
+    const sy1 = Number(srcY1);
+    const dx0 = Number(dstX0);
+    const dy0 = Number(dstY0);
+    const dx1 = Number(dstX1);
+    const dy1 = Number(dstY1);
+    if (
+      Math.abs(sx1 - sx0) > 0x7fffffff ||
+      Math.abs(sy1 - sy0) > 0x7fffffff ||
+      Math.abs(dx1 - dx0) > 0x7fffffff ||
+      Math.abs(dy1 - dy0) > 0x7fffffff
+    ) {
+      this.__ksBase.recordError(C1.INVALID_VALUE);
+      return;
+    }
     this.__ksBase.ensureSize();
     const cmd = this.__ksBase.cmd;
-    cmd.blitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+    cmd.blitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
     this.__ksBase.markDrawn();
   }
 
@@ -6588,7 +6709,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       this.__ksBase.recordError(C1.INVALID_ENUM);
       return;
     }
-    const srcOffset = toInt(srcByteOffset);
+    const srcOffset = toIndex(srcByteOffset);
     if (srcOffset < 0) {
       this.__ksBase.recordError(C1.INVALID_VALUE);
       return;
@@ -6621,15 +6742,15 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       return;
     }
     const totalElements = Math.floor(byteLength / per);
-    const offsetElements = dstOffset === undefined ? 0 : toInt(dstOffset);
+    const offsetElements = dstOffset === undefined ? 0 : toIndex(dstOffset);
     if (offsetElements < 0 || offsetElements > totalElements) {
       this.__ksBase.recordError(C1.INVALID_VALUE);
       return;
     }
     const requested =
-      length === undefined || toInt(length) === 0
+      length === undefined || toIndex(length) === 0
         ? totalElements - offsetElements
-        : toInt(length);
+        : toIndex(length);
     if (requested < 0 || offsetElements + requested > totalElements) {
       this.__ksBase.recordError(C1.INVALID_VALUE);
       return;
@@ -7013,7 +7134,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     }
     if (args.length >= 10) {
       const data = args[9];
-      const srcOffset = args.length >= 11 ? toInt(args[10]) : undefined;
+      const srcOffset = args.length >= 11 ? toIndex(args[10]) : undefined;
       const pboBound = !!this.__ksBase.uniformBuffers.get(C2.PIXEL_UNPACK_BUFFER);
       if (data === null || data === undefined) {
         if (pboBound) {
@@ -7070,7 +7191,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
         toInt(args[5]),
         toInt(args[7]),
         toInt(args[8]),
-        toPboOffset(data),
+        toIndex(data),
       );
       return;
     }
@@ -7139,7 +7260,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       this.__ksBase.recordError(pboBound ? C1.INVALID_OPERATION : C1.INVALID_VALUE);
       return;
     }
-    const bytes = bytesOf(source, args.length >= 12 ? toInt(args[11]) : undefined);
+    const bytes = bytesOf(source, args.length >= 12 ? toIndex(args[11]) : undefined);
     if (bytes) {
       if (pboBound) {
         this.__ksBase.recordError(C1.INVALID_OPERATION);
@@ -7200,7 +7321,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       toInt(args[7]),
       toInt(args[8]),
       toInt(args[9]),
-      toPboOffset(source),
+      toIndex(source),
     );
   }
 

@@ -1131,6 +1131,10 @@ it("runs the WebGL 1 vertex array and instancing extensions", () => {
   expect(bridge.execs).toHaveLength(1);
   expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.DRAW_ARRAYS_INSTANCED);
 
+  const framebuffer = gl1.createFramebuffer();
+  if (!framebuffer) throw new Error("framebuffer creation failed");
+  gl1.bindFramebuffer(constant(gl1, "FRAMEBUFFER"), framebuffer);
+  gl1.flush();
   bridge.execs.length = 0;
   drawBuffersExt.drawBuffersWEBGL([0x8ce0]);
   gl1.flush();
@@ -4357,7 +4361,9 @@ it("defers query result availability until a later task", () => {
     expect(gl.getQueryParameter(samples, available)).toBe(false);
     vi.advanceTimersByTime(1);
     expect(gl.getQueryParameter(samples, available)).toBe(true);
-    expect(gl.getQueryParameter(samples, result)).toBe(true);
+    const occlusionResult = gl.getQueryParameter(samples, result);
+    expect(occlusionResult).toBe(1);
+    expect(typeof occlusionResult).toBe("number");
 
     gl.deleteQuery(query);
     expect(gl.isQuery(query)).toBe(false);
@@ -4430,7 +4436,7 @@ it("isolates active queries per target and rejects occlusion overlap", () => {
     expect(gl.getError()).toBe(noError);
     vi.advanceTimersByTime(1);
 
-    expect(gl.getQueryParameter(q1, result)).toBe(false);
+    expect(gl.getQueryParameter(q1, result)).toBe(0);
     expect(gl.getQueryParameter(q1, -1)).toBeNull();
     expect(gl.getError()).toBe(invalidEnum);
     expect(gl.getQuery(any, -1)).toBeNull();
@@ -5350,4 +5356,229 @@ it("dispatches readPixels to a PBO offset or a client destination", () => {
   gl2.readPixels(0, 0, 2, 2, 6408, 5121, tiny);
   expect(gl2.getError()).toBe(invalidOperation);
   expect([...tiny]).toEqual([7, 7, 7, 7]);
+});
+
+it("keeps 64-bit offsets when writing getBufferSubData into a view", () => {
+  const run = (byteLength: number, offset: number): void => {
+    const proxy = { BYTES_PER_ELEMENT: 1, byteLength, length: byteLength };
+    bridge.unwrap = (value) => (value === proxy ? new Uint8Array(8) : undefined);
+    bridge.bufferSubData = new Uint8Array([1, 2, 3, 4]);
+    const written: number[] = [];
+    bridge.write = (value, byteOffset, data) => {
+      if (value !== proxy) return false;
+      written.push(byteOffset);
+      expect([...data]).toEqual([1, 2, 3, 4]);
+      return true;
+    };
+    const ctx = context();
+    const buffer = ctx.createBuffer();
+    if (!buffer) throw new Error("buffer creation failed");
+    ctx.bindBuffer(34962, buffer);
+    ctx.bufferData(34962, new Uint8Array(8), 0x88e4);
+    ctx.getBufferSubData(34962, 0, proxy, offset, 4);
+    expect(ctx.getError()).toBe(constant(ctx, "NO_ERROR"));
+    expect(written).toEqual([offset]);
+  };
+
+  run(4294901760, 4294901756);
+  run(17179869184, 17179869180);
+});
+
+it("slices texture views by their full 64-bit srcOffset without 32-bit wrap", () => {
+  const rgba = 0x1908;
+  const unsignedByte = 0x1401;
+  const texture2d = 0x0de1;
+  const wrapped = encode((ctx) => {
+    ctx.texImage2D(
+      texture2d,
+      0,
+      rgba,
+      1,
+      1,
+      0,
+      rgba,
+      unsignedByte,
+      new Uint8Array(8),
+      2 ** 32 + 2,
+    );
+  });
+  const wrappedView = new DataView(wrapped.buffer, wrapped.byteOffset, wrapped.byteLength);
+  expect(wrappedView.getUint32(30, true)).toBe(0);
+
+  const contiguous = encode((ctx) => {
+    ctx.texImage2D(texture2d, 0, rgba, 1, 1, 0, rgba, unsignedByte, new Uint8Array(8), 2);
+  });
+  const contiguousView = new DataView(
+    contiguous.buffer,
+    contiguous.byteOffset,
+    contiguous.byteLength,
+  );
+  expect(contiguousView.getUint32(30, true)).toBe(6);
+});
+
+it("reads pixels into a view with a byteOffset and dstOffset", () => {
+  const gl = context();
+  const invalidOperation = constant(gl, "INVALID_OPERATION");
+  const invalidValue = constant(gl, "INVALID_VALUE");
+  const noError = constant(gl, "NO_ERROR");
+  const backing = new Uint8Array(12).fill(0xff);
+  const view = new Uint8Array(backing.buffer, 4, 6);
+  const targets: Uint8Array[] = [];
+  bridge.readPixels = new Uint8Array([10, 20, 30, 40]);
+  bridge.readPixelsInto = (_nodeId, _x, _y, _w, _h, _f, _t, target) => {
+    targets.push(target.slice());
+    if (target.length < 4) {
+      bridge.error = invalidOperation;
+      return 0;
+    }
+    target.set(bridge.readPixels, 0);
+    return 4;
+  };
+
+  gl.readPixels(0, 0, 1, 1, 6408, 5121, view, 2);
+  expect(gl.getError()).toBe(noError);
+  expect(targets[0]?.byteLength).toBe(4);
+  expect([...backing]).toEqual([255, 255, 255, 255, 255, 255, 10, 20, 30, 40, 255, 255]);
+
+  gl.readPixels(0, 0, 1, 1, 6408, 5121, view, -1);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.readPixels(0, 0, 1, 1, 6408, 5121, view, 7);
+  expect(gl.getError()).toBe(invalidValue);
+  expect(targets).toHaveLength(1);
+
+  gl.readPixels(0, 0, 1, 1, 6408, 5121, view, 6);
+  expect(gl.getError()).toBe(invalidOperation);
+  expect(targets[1]?.byteLength).toBe(0);
+});
+
+it("rejects blitFramebuffer regions that overflow a 32-bit signed difference", () => {
+  const gl = context();
+  const invalidValue = constant(gl, "INVALID_VALUE");
+  const noError = constant(gl, "NO_ERROR");
+  const mask = constant(gl, "COLOR_BUFFER_BIT");
+  const filter = constant(gl, "NEAREST");
+  const max = 0x7fffffff;
+
+  for (const args of [
+    [0, 0, max, max, 0, 0, 8, 8],
+    [0, 0, 8, 8, 0, 0, max, max],
+    [-1, -1, max - 1, max - 1, 0, 0, 8, 8],
+    [-1, -1, max - 1, max - 1, -1, -1, max - 1, max - 1],
+  ]) {
+    gl.blitFramebuffer(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], mask, filter);
+    expect(gl.getError()).toBe(noError);
+  }
+  expect(bridge.execs).toHaveLength(4);
+
+  for (const args of [
+    [-1, -1, max, max, 0, 0, 8, 8],
+    [max, max, -1, -1, 0, 0, 8, 8],
+    [0, 0, 8, 8, -1, -1, max, max],
+    [0, 0, 8, 8, max, max, -1, -1],
+    [-1, -1, max, max, -1, -1, max, max],
+    [-max - 1, -max - 1, max, max, -max - 1, -max - 1, max, max],
+  ]) {
+    gl.blitFramebuffer(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], mask, filter);
+    expect(gl.getError()).toBe(invalidValue);
+  }
+  expect(bridge.execs).toHaveLength(4);
+});
+
+it("rejects WebGL 2-only parameter queries in WebGL 1", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const invalidEnum = constant(gl1, "INVALID_ENUM");
+  const noError = constant(gl1, "NO_ERROR");
+  const renderbuffer = constant(gl1, "RENDERBUFFER");
+  const rbWidth = constant(gl1, "RENDERBUFFER_WIDTH");
+  const rbSamples = 0x8cab;
+  const texture2d = constant(gl1, "TEXTURE_2D");
+  const texture3d = 0x806f;
+  const texture2dArray = 0x8c1a;
+  const magFilter = constant(gl1, "TEXTURE_MAG_FILTER");
+
+  let renderbufferCalls = 0;
+  bridge.getRenderbufferParameter = () => {
+    renderbufferCalls += 1;
+    return 4;
+  };
+  expect(gl1.getRenderbufferParameter(renderbuffer, rbSamples)).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(renderbufferCalls).toBe(0);
+  expect(gl1.getRenderbufferParameter(renderbuffer, rbWidth)).toBe(4);
+  expect(gl1.getError()).toBe(noError);
+  expect(gl2.getRenderbufferParameter(renderbuffer, constant(gl2, "RENDERBUFFER_SAMPLES"))).toBe(4);
+  expect(gl2.getError()).toBe(noError);
+
+  const texture = gl1.createTexture();
+  if (!texture) throw new Error("texture creation failed");
+  gl1.bindTexture(texture2d, texture);
+  let texCalls = 0;
+  bridge.getTexParameter = () => {
+    texCalls += 1;
+    return 1;
+  };
+  expect(gl1.getTexParameter(texture3d, magFilter)).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(gl1.getTexParameter(texture2dArray, magFilter)).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(texCalls).toBe(0);
+  expect(gl1.getTexParameter(texture2d, magFilter)).toBe(1);
+  expect(gl1.getError()).toBe(noError);
+  expect(gl2.getTexParameter(texture3d, magFilter)).toBe(1);
+  expect(gl2.getError()).toBe(noError);
+});
+
+it("validates drawBuffers error codes and default framebuffer state", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const invalidEnum = constant(gl1, "INVALID_ENUM");
+  const invalidOperation = constant(gl1, "INVALID_OPERATION");
+  const noError = constant(gl1, "NO_ERROR");
+  const none = constant(gl1, "NONE");
+  const back = constant(gl1, "BACK");
+  const color0 = 0x8ce0;
+  const color1 = 0x8ce1;
+  const drawBuffer0 = 0x8825;
+  const ext = extension<DrawBuffersExtension>(gl1, "WEBGL_draw_buffers");
+
+  ext.drawBuffersWEBGL([]);
+  expect(gl1.getError()).toBe(invalidOperation);
+  ext.drawBuffersWEBGL([none, none]);
+  expect(gl1.getError()).toBe(invalidOperation);
+  ext.drawBuffersWEBGL([color0]);
+  expect(gl1.getError()).toBe(invalidOperation);
+  ext.drawBuffersWEBGL([1]);
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(gl1.getParameter(drawBuffer0)).toBe(back);
+  ext.drawBuffersWEBGL([none]);
+  expect(gl1.getError()).toBe(noError);
+  expect(gl1.getParameter(drawBuffer0)).toBe(none);
+  ext.drawBuffersWEBGL([back]);
+  expect(gl1.getError()).toBe(noError);
+  expect(gl1.getParameter(drawBuffer0)).toBe(back);
+
+  const fb = gl1.createFramebuffer();
+  if (!fb) throw new Error("framebuffer creation failed");
+  gl1.bindFramebuffer(constant(gl1, "FRAMEBUFFER"), fb);
+  ext.drawBuffersWEBGL([none, color1]);
+  expect(gl1.getError()).toBe(noError);
+  ext.drawBuffersWEBGL([color1, color0]);
+  expect(gl1.getError()).toBe(invalidOperation);
+  ext.drawBuffersWEBGL([back]);
+  expect(gl1.getError()).toBe(invalidEnum);
+  bridge.execs.length = 0;
+  ext.drawBuffersWEBGL([]);
+  expect(gl1.getError()).toBe(noError);
+  expect(bridge.execs).toHaveLength(1);
+
+  gl2.drawBuffers([]);
+  expect(gl2.getError()).toBe(invalidOperation);
+  gl2.drawBuffers([none, none]);
+  expect(gl2.getError()).toBe(invalidOperation);
+  const fb2 = gl2.createFramebuffer();
+  if (!fb2) throw new Error("framebuffer creation failed");
+  gl2.bindFramebuffer(constant(gl2, "FRAMEBUFFER"), fb2);
+  gl2.drawBuffers([none, color1]);
+  expect(gl2.getError()).toBe(noError);
 });
