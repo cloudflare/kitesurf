@@ -49,7 +49,7 @@ fn webgl1_npot_render_target_is_complete_and_draws() {
     ctx.tex_image_2d(
         constants::TEXTURE_2D,
         0,
-        constants::RGBA8,
+        constants::RGBA,
         3,
         3,
         constants::RGBA,
@@ -504,7 +504,7 @@ fn webgl1_npot_generate_mipmap_is_invalid_operation() {
     ctx.tex_image_2d(
         constants::TEXTURE_2D,
         0,
-        constants::RGBA8,
+        constants::RGBA,
         3,
         3,
         constants::RGBA,
@@ -519,7 +519,7 @@ fn webgl1_npot_generate_mipmap_is_invalid_operation() {
     ctx.tex_image_2d(
         constants::TEXTURE_2D,
         0,
-        constants::RGBA8,
+        constants::RGBA,
         4,
         4,
         constants::RGBA,
@@ -1450,18 +1450,25 @@ fn level_only_texture_attachment_uses_the_level_dims_without_counter_drift() {
     let baseline = ctx.memory_used_bytes();
     let tex = ctx.create_texture();
     ctx.bind_texture(constants::TEXTURE_2D, tex);
-    // Level 1 is the only level ever defined, so `base_dims()` stays (0, 0).
-    ctx.tex_image_2d(
-        constants::TEXTURE_2D,
-        1,
-        constants::RGBA8,
-        31,
-        31,
-        constants::RGBA,
-        constants::UNSIGNED_BYTE,
-        None,
+    // Mutable mip completeness requires the full chain for a level-1 attachment.
+    for level in 0..6 {
+        let dim = (62u32 >> level).max(1);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            level,
+            constants::RGBA8,
+            dim as i32,
+            dim as i32,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            None,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+    assert_eq!(
+        ctx.textures.get(&tex).expect("texture").base_dims(),
+        (62, 62)
     );
-    assert_eq!(ctx.textures.get(&tex).expect("texture").base_dims(), (0, 0));
     let uploaded = ctx.memory_used_bytes();
     let fbo = ctx.create_framebuffer();
     ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
@@ -2822,4 +2829,390 @@ fn force_context_loss_stops_draws_until_restored() {
     ctx.clear(constants::COLOR_BUFFER_BIT);
     assert_eq!(&ctx.framebuffer_rgba8()[0..3], &[255, 0, 0]);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn framebuffer_rejects_non_renderable_and_incomplete_mip_attachments() {
+    let mut ctx = context(GlApi::WebGl2);
+    for internal in [
+        constants::ALPHA,
+        constants::LUMINANCE,
+        constants::LUMINANCE_ALPHA,
+    ] {
+        let tex = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, tex);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            internal,
+            2,
+            2,
+            internal,
+            constants::UNSIGNED_BYTE,
+            None,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::TEXTURE_2D,
+            tex,
+            0,
+        );
+        assert_eq!(
+            ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+            constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
+            "format {internal:#x} must not be color-renderable"
+        );
+    }
+
+    // Mutable textures need the full chain up to q when attaching a non-base level.
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        4,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        1,
+        constants::RGBA8,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        tex,
+        1,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+    );
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        2,
+        constants::RGBA8,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    // Negative control: the base level alone is complete.
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        tex,
+        0,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+
+    let mismatch = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, mismatch);
+    for (level, dim) in [(0, 4), (1, 2), (2, 2)] {
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            level,
+            constants::RGBA8,
+            dim,
+            dim,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            None,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+    let bad_fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, bad_fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        mismatch,
+        1,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+    );
+
+    // Immutable storage only requires the attached level to exist.
+    let immutable = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, immutable);
+    ctx.tex_storage_2d(constants::TEXTURE_2D, 1, constants::RGBA8, 4, 4);
+    let imm_fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, imm_fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        immutable,
+        0,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        immutable,
+        1,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+    );
+    let two_levels = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, two_levels);
+    ctx.tex_storage_2d(constants::TEXTURE_2D, 2, constants::RGBA8, 4, 4);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        two_levels,
+        1,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+}
+
+#[test]
+fn color_attachment_formats_mask_alpha_and_quantize_packed_targets() {
+    let mut ctx = context(GlApi::WebGl2);
+    let render = |ctx: &mut GlContext, internal: u32, format: u32, ty: u32, clear: [f32; 4]| {
+        let tex = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, tex);
+        ctx.tex_image_2d(constants::TEXTURE_2D, 0, internal, 1, 1, format, ty, None);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::TEXTURE_2D,
+            tex,
+            0,
+        );
+        assert_eq!(
+            ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+            constants::FRAMEBUFFER_COMPLETE
+        );
+        ctx.clear_color(clear[0], clear[1], clear[2], clear[3]);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let read = ctx.read_pixels(0, 0, 1, 1);
+        ctx.sync_framebuffer(fbo);
+        let (_, _, synced) = ctx
+            .textures
+            .get(&tex)
+            .and_then(|texture| texture.copy_rgba8(0, 0))
+            .expect("synced attachment");
+        (read, synced)
+    };
+
+    let (read, synced) = render(
+        &mut ctx,
+        constants::RGB8,
+        constants::RGB,
+        constants::UNSIGNED_BYTE,
+        [0.25, 0.5, 0.75, 0.0],
+    );
+    assert_eq!(read[3], 255, "RGB8 readPixels alpha must be opaque");
+    assert_eq!(&synced[..4], &[64, 128, 191, 255]);
+
+    let (read, synced) = render(
+        &mut ctx,
+        constants::RGB565,
+        constants::RGB,
+        constants::UNSIGNED_SHORT_5_6_5,
+        [0.25, 0.5, 0.75, 0.0],
+    );
+    assert_eq!(read, vec![66, 130, 189, 255]);
+    assert_eq!(&synced[..4], &[66, 130, 189, 255]);
+
+    let (read, synced) = render(
+        &mut ctx,
+        constants::RGBA4,
+        constants::RGBA,
+        constants::UNSIGNED_SHORT_4_4_4_4,
+        [0.25, 0.5, 0.75, 0.5],
+    );
+    assert_eq!(read, vec![68, 136, 187, 136]);
+    assert_eq!(&synced[..4], &[68, 136, 187, 136]);
+
+    let (read, synced) = render(
+        &mut ctx,
+        constants::RGB5_A1,
+        constants::RGBA,
+        constants::UNSIGNED_SHORT_5_5_5_1,
+        [0.25, 0.5, 0.75, 0.5],
+    );
+    assert_eq!(read, vec![66, 132, 189, 255]);
+    assert_eq!(&synced[..4], &[66, 132, 189, 255]);
+}
+
+#[test]
+fn draw_feedback_loop_uses_complete_texture_sampled_mip_range() {
+    let mut ctx = context(GlApi::WebGl2);
+    let prog = link(
+        &mut ctx,
+        ES3_VS_UV,
+        "#version 300 es\nprecision highp float;\nin vec2 v_uv;\n\
+         uniform sampler2D u_tex;\nout vec4 fragColor;\n\
+         void main(){fragColor=texture(u_tex, v_uv);}",
+    );
+    ctx.use_program(prog);
+    ctx.uniform1i(ctx.get_uniform_location(prog, "u_tex"), 0);
+    covering_triangle(&mut ctx);
+    ctx.viewport(0, 0, 4, 4);
+
+    // Complete texture attached to the draw FBO and sampled at its base level.
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        4,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::LINEAR as i32,
+    );
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        tex,
+        0,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // Negative control: incomplete texture attached to the draw FBO is never a feedback loop.
+    let incomplete = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, incomplete);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        4,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    let inc_fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, inc_fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        incomplete,
+        0,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // Negative control: the attached mip is outside the sampled range.
+    let immutable = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, immutable);
+    ctx.tex_storage_2d(constants::TEXTURE_2D, 2, constants::RGBA8, 4, 4);
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::LINEAR as i32,
+    );
+    ctx.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_MAX_LEVEL, 0);
+    let imm_fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, imm_fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        immutable,
+        1,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::LINEAR_MIPMAP_LINEAR as i32,
+    );
+    ctx.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_MAX_LEVEL, 1);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // Incomplete FBO takes precedence over the feedback-loop error.
+    let luminance = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, luminance);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::LUMINANCE,
+        4,
+        4,
+        constants::LUMINANCE,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    let lum_fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, lum_fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        luminance,
+        0,
+    );
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::INVALID_FRAMEBUFFER_OPERATION);
 }

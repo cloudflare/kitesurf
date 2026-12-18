@@ -313,6 +313,8 @@ pub(super) fn sample_f16_plain_handles_subnormals_without_bailing() {
         format: TexFormat::Rgba16F,
         data: TexelData::F16(vec![0; 4]),
         y_flipped: false,
+        gl_internal_format: 0,
+        gl_type: 0,
     };
     for p in (1..0x0400u16).chain(0x8001..=0x83ff) {
         {
@@ -972,6 +974,8 @@ pub(super) fn sample_f16_zero_fraction_matches_scalar_for_every_half_pattern() {
         format: TexFormat::Rgba16F,
         data: TexelData::F16(vec![0; 16]),
         y_flipped: false,
+        gl_internal_format: 0,
+        gl_type: 0,
     };
     let mut out = [Lane16::zero(); 4];
     let check = |level: &MipLevel, out: &mut [Lane16; 4]| {
@@ -1176,6 +1180,8 @@ pub(super) fn packed_and_reference(
         format: reference_format,
         data: decoded.clone(),
         y_flipped: false,
+        gl_internal_format: 0,
+        gl_type: 0,
     };
     let packed = pack_decoded(decoded, format, width, height, 1);
     assert!(
@@ -1190,6 +1196,8 @@ pub(super) fn packed_and_reference(
             format,
             data: packed,
             y_flipped: false,
+            gl_internal_format: 0,
+            gl_type: 0,
         },
         reference,
     )
@@ -2591,6 +2599,8 @@ pub(super) fn texel_fetch_2d_16_flipped_f32_matches_gl_orientation() {
         format: TexFormat::Rgba32F,
         data: TexelData::F32(Rc::new(gl_floats.clone())),
         y_flipped: false,
+        gl_internal_format: 0,
+        gl_type: 0,
     });
     let row = (w * 4) as usize;
     let mut flipped_floats = Vec::with_capacity(gl_floats.len());

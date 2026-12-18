@@ -220,10 +220,36 @@ pub(super) fn zeroed_for_format(
         return TexelData::Rg32F(vec![0.0; texels * 2]);
     }
     if format.stores_f16() {
-        return TexelData::F16(vec![0; texels * 4]);
+        let mut data = vec![0u16; texels * 4];
+        if matches!(
+            format,
+            TexFormat::R8I | TexFormat::R8Ui | TexFormat::Rg8I | TexFormat::Rg8Ui
+        ) {
+            let one = f32_to_f16(1.0);
+            for px in data.chunks_exact_mut(4) {
+                px[3] = one;
+            }
+        }
+        return TexelData::F16(data);
     }
     if format.is_float() || format.is_integer() {
-        return TexelData::F32(Rc::new(vec![0.0; texels * 4]));
+        let mut data = vec![0.0f32; texels * 4];
+        if matches!(
+            format,
+            TexFormat::R16I
+                | TexFormat::R16Ui
+                | TexFormat::Rg16I
+                | TexFormat::Rg16Ui
+                | TexFormat::R32I
+                | TexFormat::R32Ui
+                | TexFormat::Rg32I
+                | TexFormat::Rg32Ui
+        ) {
+            for px in data.chunks_exact_mut(4) {
+                px[3] = 1.0;
+            }
+        }
+        return TexelData::F32(Rc::new(data));
     }
     if texels >= PACK_MIN_TEXELS {
         match format {
@@ -239,7 +265,45 @@ pub(super) fn zeroed_for_format(
             _ => {}
         }
     }
-    TexelData::U8(vec![0; texels * 4])
+    let mut data = vec![0u8; texels * 4];
+    if matches!(
+        format,
+        TexFormat::R8 | TexFormat::Rg8 | TexFormat::Rgb8 | TexFormat::Srgb8 | TexFormat::Luminance8
+    ) {
+        for px in data.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
+    TexelData::U8(data)
+}
+
+/// Forces the alpha channel of expanded texel storage to one.
+pub(super) fn set_opaque_alpha(data: &mut TexelData) {
+    match data {
+        TexelData::U8(bytes) => {
+            for px in bytes.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+        TexelData::F32(rc) => {
+            for px in Rc::make_mut(rc).chunks_exact_mut(4) {
+                px[3] = 1.0;
+            }
+        }
+        TexelData::F16(halves) => {
+            let one = f32_to_f16(1.0);
+            for px in halves.chunks_exact_mut(4) {
+                px[3] = one;
+            }
+        }
+        TexelData::Depth(_)
+        | TexelData::R32F(_)
+        | TexelData::Rg32F(_)
+        | TexelData::R8(_)
+        | TexelData::Rg8(_)
+        | TexelData::Rgb8(_)
+        | TexelData::Rgb565(_) => {}
+    }
 }
 
 /// Stored bytes one level of `format` holds, matching `zeroed_for_format` and `pack_decoded`.

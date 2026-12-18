@@ -1703,6 +1703,8 @@ pub(super) fn sample_2d_shadow_16_truncated_sources_match_scalar() {
             format,
             data,
             y_flipped: false,
+            gl_internal_format: 0,
+            gl_type: 0,
         });
         let state = SamplerState {
             min_filter: FilterMode::Linear,
@@ -2346,6 +2348,8 @@ pub(super) fn texel_fetch_2d_rgba32f_bit_exact_with_out_of_bounds_and_partial_ma
         format: TexFormat::Rgba32F,
         data: TexelData::F32(Rc::new(floats.clone())),
         y_flipped: false,
+        gl_internal_format: 0,
+        gl_type: 0,
     });
     let mut bound = BoundSamplers::new();
     assert!(bound.bind(0, &tex, SamplerState::default()));

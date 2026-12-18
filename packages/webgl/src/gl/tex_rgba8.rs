@@ -471,6 +471,27 @@ fn tight_unpack() -> UnpackParams {
 }
 
 impl GlContext {
+    /// GL format recorded on the bound 2D/cube destination level, if any.
+    fn destination_level_gl_format_2d(&self, target_gl: u32, level: i32) -> Option<(u32, u32)> {
+        if level < 0 {
+            return None;
+        }
+        let (face, _) = self.resolve_face(target_gl)?;
+        let id = self.bound_texture_for(target_gl);
+        self.textures
+            .get(&id)?
+            .level_gl_format(face, level as usize)
+    }
+
+    /// GL format recorded on the bound 3D/array destination level, if any.
+    fn destination_level_gl_format_3d(&self, target_gl: u32, level: i32) -> Option<(u32, u32)> {
+        if level < 0 {
+            return None;
+        }
+        let id = self.bound_texture_for(target_gl);
+        self.textures.get(&id)?.level_gl_format(0, level as usize)
+    }
+
     /// Uploads a top-down RGBA8 image source into a 2D texture level.
     #[allow(clippy::too_many_arguments)]
     pub fn tex_image_2d_from_rgba8(
@@ -500,6 +521,16 @@ impl GlContext {
         };
         if !is_supported_format(format) {
             self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        if let Err(code) = format_validation::validate_dom_tex_image_format(
+            self.api,
+            &self.enabled_extensions,
+            internal_fmt,
+            format,
+            ty,
+        ) {
+            self.set_error(code);
             return;
         }
         if let Some(needed) = plain_2d_copy_len(
@@ -601,6 +632,20 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
+        if let Some((lvl_ifmt, lvl_ty)) = self.destination_level_gl_format_2d(target_gl, level) {
+            if let Err(code) = format_validation::validate_level_upload_format(
+                self.api,
+                &self.enabled_extensions,
+                lvl_ifmt,
+                lvl_ty,
+                format,
+                ty,
+                true,
+            ) {
+                self.set_error(code);
+                return;
+            }
+        }
         if let Some(needed) = plain_2d_copy_len(
             width,
             height,
@@ -692,6 +737,16 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
+        if let Err(code) = format_validation::validate_dom_tex_image_format(
+            self.api,
+            &self.enabled_extensions,
+            internal_fmt,
+            format,
+            ty,
+        ) {
+            self.set_error(code);
+            return;
+        }
         if depth == 0 {
             return;
         }
@@ -769,6 +824,20 @@ impl GlContext {
         if !is_supported_format(format) {
             self.set_error(constants::INVALID_ENUM);
             return;
+        }
+        if let Some((lvl_ifmt, lvl_ty)) = self.destination_level_gl_format_3d(target_gl, level) {
+            if let Err(code) = format_validation::validate_level_upload_format(
+                self.api,
+                &self.enabled_extensions,
+                lvl_ifmt,
+                lvl_ty,
+                format,
+                ty,
+                true,
+            ) {
+                self.set_error(code);
+                return;
+            }
         }
         if depth == 0 {
             return;
@@ -897,7 +966,7 @@ mod tests {
         ctx.tex_image_2d_from_rgba8(
             constants::TEXTURE_2D,
             0,
-            constants::RGBA8,
+            constants::RGB8,
             1,
             1,
             constants::RGB,
@@ -1171,18 +1240,15 @@ mod tests {
     fn r8_snorm_signs_the_byte_component() {
         let mut ctx = context();
         let id = bind_2d(&mut ctx);
-        ctx.tex_image_2d_from_rgba8(
+        ctx.tex_image_2d(
             constants::TEXTURE_2D,
             0,
-            0x8F94,
+            constants::R8_SNORM,
             2,
             1,
             constants::RED,
             constants::BYTE,
-            2,
-            1,
-            &[255, 0, 0, 255, 0, 0, 0, 255],
-            false,
+            Some(&[127, 0]),
         );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         let pixels = stored(&ctx, id);
@@ -1223,7 +1289,7 @@ mod tests {
         ctx.tex_image_2d_from_rgba8(
             constants::TEXTURE_2D,
             0,
-            constants::RGBA8,
+            constants::RGB8,
             2,
             1,
             constants::RGB,
@@ -1407,6 +1473,23 @@ mod tests {
         assert_close(pixels[4], [1.0, 0.0, 0.0, 1.0], 1e-6);
         assert_close(pixels[5], [0.0, 1.0, 0.0, 1.0], 1e-6);
 
+        let rgb = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, rgb);
+        let rgb_initial = [9, 19, 29, 9, 9, 19, 29, 9].to_vec();
+        ctx.tex_image_2d_from_rgba8(
+            constants::TEXTURE_2D,
+            0,
+            constants::RGB8,
+            2,
+            1,
+            constants::RGB,
+            constants::UNSIGNED_BYTE,
+            2,
+            1,
+            &rgb_initial,
+            false,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
         let rgb_source = [0, 0, 255, 0];
         ctx.tex_sub_image_2d_from_rgba8(
             constants::TEXTURE_2D,
@@ -1423,7 +1506,7 @@ mod tests {
             false,
         );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
-        assert_close(stored(&ctx, id)[0], [0.0, 0.0, 1.0, 1.0], 1e-6);
+        assert_close(stored(&ctx, rgb)[0], [0.0, 0.0, 1.0, 1.0], 1e-6);
     }
 
     #[test]

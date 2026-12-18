@@ -50,6 +50,124 @@ const UPLOAD_FLIPPED_LAYER: [UploadFlippedFn; 2] = [
     Texture::upload_layer_rgba16f_flipped,
 ];
 
+/// True when an attachment's RGBA8 plane needs alpha forcing or bit quantization.
+fn attachment_rgba8_needs_adjust(gl_ifmt: u32) -> bool {
+    gl_ifmt != 0
+        && (!format_validation::gl_internal_format_has_alpha(gl_ifmt)
+            || matches!(
+                gl_ifmt,
+                constants::RGB565 | constants::RGBA4 | constants::RGB5_A1
+            ))
+}
+
+/// Rounds an 8-bit normalized value into a `bits`-wide field and bit-replicates back.
+fn quantize_expand_u8(value: u8, bits: u32) -> u8 {
+    let max = (1u32 << bits) - 1;
+    let q = ((u32::from(value) * max + 127) / 255).min(max);
+    if bits == 1 {
+        return if q == 0 { 0 } else { 255 };
+    }
+    let shift = 8 - bits;
+    let low_shift = (2 * bits).saturating_sub(8);
+    ((q << shift) | (q >> low_shift)) as u8
+}
+
+/// Forces alpha to opaque and quantizes packed formats on one RGBA8 attachment pixel.
+fn adjust_attachment_pixel_rgba8(px: &mut [u8], gl_ifmt: u32) {
+    match gl_ifmt {
+        constants::RGB565 => {
+            px[0] = quantize_expand_u8(px[0], 5);
+            px[1] = quantize_expand_u8(px[1], 6);
+            px[2] = quantize_expand_u8(px[2], 5);
+            px[3] = 255;
+        }
+        constants::RGBA4 => {
+            for slot in px.iter_mut() {
+                *slot = quantize_expand_u8(*slot, 4);
+            }
+        }
+        constants::RGB5_A1 => {
+            px[0] = quantize_expand_u8(px[0], 5);
+            px[1] = quantize_expand_u8(px[1], 5);
+            px[2] = quantize_expand_u8(px[2], 5);
+            px[3] = quantize_expand_u8(px[3], 1);
+        }
+        _ => {
+            if !format_validation::gl_internal_format_has_alpha(gl_ifmt) {
+                px[3] = 255;
+            }
+        }
+    }
+}
+
+/// Quantizes one normalized f32 channel into a `bits`-wide field.
+fn quantize_f32(value: f32, bits: u32) -> f32 {
+    let max = ((1u32 << bits) - 1) as f32;
+    (value.clamp(0.0, 1.0) * max).round() / max
+}
+
+/// Forces alpha and quantizes packed formats on one RGBA f32 attachment pixel.
+fn adjust_attachment_pixel_rgba32f(px: &mut [f32], gl_ifmt: u32) {
+    match gl_ifmt {
+        constants::RGB565 => {
+            px[0] = quantize_f32(px[0], 5);
+            px[1] = quantize_f32(px[1], 6);
+            px[2] = quantize_f32(px[2], 5);
+            px[3] = 1.0;
+        }
+        constants::RGBA4 => {
+            for slot in px.iter_mut() {
+                *slot = quantize_f32(*slot, 4);
+            }
+        }
+        constants::RGB5_A1 => {
+            px[0] = quantize_f32(px[0], 5);
+            px[1] = quantize_f32(px[1], 5);
+            px[2] = quantize_f32(px[2], 5);
+            px[3] = quantize_f32(px[3], 1);
+        }
+        constants::R8I
+        | constants::R8UI
+        | constants::R16I
+        | constants::R16UI
+        | constants::R32I
+        | constants::R32UI => {
+            px[1] = 0.0;
+            px[2] = 0.0;
+            px[3] = 1.0;
+        }
+        constants::RG8I
+        | constants::RG8UI
+        | constants::RG16I
+        | constants::RG16UI
+        | constants::RG32I
+        | constants::RG32UI => {
+            px[2] = 0.0;
+            px[3] = 1.0;
+        }
+        constants::RGB8I
+        | constants::RGB8UI
+        | constants::RGB16I
+        | constants::RGB16UI
+        | constants::RGB32I
+        | constants::RGB32UI => {
+            px[3] = 1.0;
+        }
+        constants::RGB10_A2UI
+        | constants::RGBA8I
+        | constants::RGBA8UI
+        | constants::RGBA16I
+        | constants::RGBA16UI
+        | constants::RGBA32I
+        | constants::RGBA32UI => {}
+        _ => {
+            if !format_validation::gl_internal_format_has_alpha(gl_ifmt) {
+                px[3] = 1.0;
+            }
+        }
+    }
+}
+
 impl GlContext {
     pub(super) fn fbo_for_target(&self, target_gl: u32) -> Option<u32> {
         match target_gl {
@@ -464,7 +582,7 @@ impl GlContext {
                     .get(&id)
                     .and_then(|t| t.level_format(face, level))
                 {
-                    Some(fmt) if fmt.is_float() => ColorFormat::Rgba32F,
+                    Some(fmt) if fmt.is_float() || fmt.is_integer() => ColorFormat::Rgba32F,
                     Some(fmt) if fmt.is_srgb() => ColorFormat::Srgb8Alpha8,
                     _ => ColorFormat::Rgba8,
                 }
@@ -1340,13 +1458,112 @@ impl GlContext {
             <= self.max_memory_bytes
     }
 
-    /// Attachment completeness: the object exists and a cubemap face is cube-complete.
+    /// Exact GL internal format of a texture attachment level, falling back to `TexFormat`.
+    pub(super) fn attachment_texture_gl_internal_format(
+        &self,
+        id: u32,
+        face: usize,
+        level: i32,
+    ) -> Option<u32> {
+        if level < 0 {
+            return None;
+        }
+        let tex = self.textures.get(&id)?;
+        let level = level as usize;
+        let gl_ifmt = tex
+            .level_gl_format(face, level)
+            .map_or(0, |(gl_fmt, _)| gl_fmt);
+        if gl_ifmt != 0 {
+            return Some(gl_ifmt);
+        }
+        tex.level_format(face, level)
+            .map(format_validation::gl_internal_format_for_tex_format)
+    }
+
+    /// True when a color texture attachment format can serve as a render target.
+    fn color_attachment_renderable(&self, attachment: &Attachment) -> bool {
+        let Attachment::Texture {
+            id, level, face, ..
+        } = *attachment
+        else {
+            return true;
+        };
+        let Some(gl_ifmt) = self.attachment_texture_gl_internal_format(id, face, level) else {
+            return true;
+        };
+        format_validation::is_color_renderable_texture_format(
+            self.api,
+            &self.enabled_extensions,
+            gl_ifmt,
+            true,
+        )
+    }
+
+    /// Attachment completeness: object exists, cube faces match, and the level is complete.
     pub(super) fn attachment_texture_complete(&self, attachment: &Attachment) -> bool {
         match *attachment {
-            Attachment::Texture { id, .. } => match self.textures.get(&id) {
-                Some(tex) => tex.target != TextureTarget::CubeMap || tex.is_cube_complete(),
-                None => false,
-            },
+            Attachment::Texture {
+                id, level, face, ..
+            } => {
+                let Some(tex) = self.textures.get(&id) else {
+                    return false;
+                };
+                if tex.target == TextureTarget::CubeMap && !tex.is_cube_complete() {
+                    return false;
+                }
+                if level < 0 {
+                    return false;
+                }
+                let level = level as usize;
+                if self.texture_is_immutable(id) {
+                    let Some(levels) = tex.immutable_levels() else {
+                        return false;
+                    };
+                    if level >= levels {
+                        return false;
+                    }
+                    return tex
+                        .level_dims(face, level)
+                        .is_some_and(|(w, h)| w > 0 && h > 0);
+                }
+                let base = tex.sampler.base_level;
+                let max_l = tex.sampler.max_level;
+                if level < base || level > max_l {
+                    return false;
+                }
+                let Some((bw, bh)) = tex.level_dims(face, base) else {
+                    return false;
+                };
+                if bw == 0 || bh == 0 {
+                    return false;
+                }
+                let bd = if tex.target == TextureTarget::Tex3D {
+                    tex.level_depth(face, base).max(1)
+                } else {
+                    1
+                };
+                let max_dim = bw.max(bh).max(bd);
+                let p = (max_dim.ilog2() as usize) + base;
+                let q = p.min(max_l);
+                if level > q {
+                    return false;
+                }
+                if level != base {
+                    let base_format = tex.level_format(face, base);
+                    let base_gl_format = tex.level_gl_format(face, base);
+                    for l in base..=q {
+                        let shift = (l - base) as u32;
+                        let expected = ((bw >> shift).max(1), (bh >> shift).max(1));
+                        if tex.level_dims(face, l) != Some(expected)
+                            || tex.level_format(face, l) != base_format
+                            || tex.level_gl_format(face, l) != base_gl_format
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
             Attachment::Renderbuffer { .. } => true,
         }
     }
@@ -1374,6 +1591,9 @@ impl GlContext {
             attached += 1;
             if !self.attachment_exists(attachment) || !self.attachment_texture_complete(attachment)
             {
+                return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+            }
+            if !self.color_attachment_renderable(attachment) {
                 return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
             }
             match self.attachment_dims(attachment) {
@@ -1699,6 +1919,24 @@ impl GlContext {
                     | constants::RG32F
                     | constants::RGB16F
                     | constants::RGB32F
+                    | constants::R8I
+                    | constants::R8UI
+                    | constants::R16I
+                    | constants::R16UI
+                    | constants::R32I
+                    | constants::R32UI
+                    | constants::RG8I
+                    | constants::RG8UI
+                    | constants::RG16I
+                    | constants::RG16UI
+                    | constants::RG32I
+                    | constants::RG32UI
+                    | constants::RGBA8I
+                    | constants::RGBA8UI
+                    | constants::RGBA16I
+                    | constants::RGBA16UI
+                    | constants::RGBA32I
+                    | constants::RGBA32UI
             );
         let pixels = (width as usize).saturating_mul(height as usize);
         let bytes = if is_depth {
@@ -2220,14 +2458,33 @@ impl GlContext {
                     );
                 let texels = (width as usize).saturating_mul(height as usize);
                 let format = texture.level_format(face, level);
+                let gl_ifmt = texture.level_gl_format(face, level).map_or(0, |(f, _)| f);
+                let gl_ifmt = if gl_ifmt != 0 {
+                    gl_ifmt
+                } else {
+                    format
+                        .map(format_validation::gl_internal_format_for_tex_format)
+                        .unwrap_or(0)
+                };
+                let reused_bytes;
+                let pixels: &[u8] = if attachment_rgba8_needs_adjust(gl_ifmt) {
+                    let mut copy = buf.bytes.clone();
+                    for px in copy.chunks_exact_mut(4) {
+                        adjust_attachment_pixel_rgba8(px, gl_ifmt);
+                    }
+                    reused_bytes = copy;
+                    &reused_bytes
+                } else {
+                    &buf.bytes
+                };
                 let reuse = !layered
                     && (format == Some(TexFormat::Rgba8) || format.is_some_and(TexFormat::is_srgb))
                     && texture.level_bytes(face, level) == texels.saturating_mul(4);
                 let old_bytes = if reuse { 0 } else { texture.byte_size() };
                 if layered {
-                    texture.upload_layer_rgba8_flipped(level, layer, width, height, buf);
+                    texture.upload_layer_rgba8_flipped(level, layer, width, height, pixels);
                 } else {
-                    texture.upload_2d_flipped(face, level, width, height, buf);
+                    texture.upload_2d_flipped(face, level, width, height, pixels);
                 }
                 if !reuse {
                     let new_bytes = texture.byte_size();
@@ -2257,8 +2514,35 @@ impl GlContext {
                     );
                 let format = texture.level_format(face, level);
                 let is_f16 = format == Some(TexFormat::Rgba16F);
+                let gl_ifmt = texture.level_gl_format(face, level).map_or(0, |(f, _)| f);
+                let gl_ifmt = if gl_ifmt != 0 {
+                    gl_ifmt
+                } else {
+                    format
+                        .map(format_validation::gl_internal_format_for_tex_format)
+                        .unwrap_or(0)
+                };
+                let adjusted: Option<Vec<f32>> = if attachment_rgba8_needs_adjust(gl_ifmt) {
+                    let mut copy = buf.as_slice().to_vec();
+                    for px in copy.chunks_exact_mut(4) {
+                        adjust_attachment_pixel_rgba32f(px, gl_ifmt);
+                    }
+                    Some(copy)
+                } else {
+                    None
+                };
+                let floats = adjusted.as_deref().unwrap_or(buf.as_slice());
+                if let Some(fmt) = format.filter(|f| f.is_integer()) {
+                    if !layered {
+                        let old_bytes = texture.byte_size();
+                        texture.upload_integer_flipped(face, level, width, height, fmt, floats);
+                        let new_bytes = texture.byte_size();
+                        replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+                        return;
+                    }
+                }
                 let texels = (width as usize).saturating_mul(height as usize);
-                if y_flip_store && !layered {
+                if y_flip_store && !layered && adjusted.is_none() {
                     if let Some(fmt) =
                         format.filter(|f| *f == TexFormat::Rgba16F || *f == TexFormat::Rgba32F)
                     {
@@ -2285,16 +2569,9 @@ impl GlContext {
                 let old_bytes = if reuse { 0 } else { texture.byte_size() };
                 let flipped = usize::from(is_f16);
                 if layered {
-                    UPLOAD_FLIPPED_LAYER[flipped](
-                        texture,
-                        level,
-                        layer,
-                        width,
-                        height,
-                        buf.as_slice(),
-                    );
+                    UPLOAD_FLIPPED_LAYER[flipped](texture, level, layer, width, height, floats);
                 } else {
-                    UPLOAD_FLIPPED_2D[flipped](texture, face, level, width, height, buf.as_slice());
+                    UPLOAD_FLIPPED_2D[flipped](texture, face, level, width, height, floats);
                 }
                 if !reuse {
                     let new_bytes = texture.byte_size();
@@ -2303,16 +2580,38 @@ impl GlContext {
             }
             (Attachment::Renderbuffer { id: rb_id }, ColorPlane::Rgba8(buf)) => {
                 if let Some(rb) = renderbuffers.get_mut(&rb_id) {
-                    let count = buf.len().min(rb.data.len());
-                    rb.data[..count].copy_from_slice(&buf[..count]);
+                    let count = buf.bytes.len().min(rb.data.len());
+                    if attachment_rgba8_needs_adjust(rb.internal_fmt) {
+                        let mut adjusted = buf.bytes[..count].to_vec();
+                        for px in adjusted.chunks_exact_mut(4) {
+                            adjust_attachment_pixel_rgba8(px, rb.internal_fmt);
+                        }
+                        rb.data[..count].copy_from_slice(&adjusted);
+                    } else {
+                        rb.data[..count].copy_from_slice(&buf.bytes[..count]);
+                    }
                     rb.zeroed = false;
                 }
             }
             (Attachment::Renderbuffer { id: rb_id }, ColorPlane::Rgba32F(buf)) => {
                 if let Some(rb) = renderbuffers.get_mut(&rb_id) {
                     let count = buf.len().min(rb.data.len() / 4);
-                    for (bytes, value) in rb.data.chunks_exact_mut(4).take(count).zip(buf.iter()) {
-                        bytes.copy_from_slice(&value.to_le_bytes());
+                    if attachment_rgba8_needs_adjust(rb.internal_fmt) {
+                        let mut adjusted = buf.as_slice().to_vec();
+                        for px in adjusted.chunks_exact_mut(4) {
+                            adjust_attachment_pixel_rgba32f(px, rb.internal_fmt);
+                        }
+                        for (bytes, value) in
+                            rb.data.chunks_exact_mut(4).take(count).zip(adjusted.iter())
+                        {
+                            bytes.copy_from_slice(&value.to_le_bytes());
+                        }
+                    } else {
+                        for (bytes, value) in
+                            rb.data.chunks_exact_mut(4).take(count).zip(buf.iter())
+                        {
+                            bytes.copy_from_slice(&value.to_le_bytes());
+                        }
                     }
                     rb.zeroed = false;
                 }
@@ -2970,8 +3269,79 @@ impl GlContext {
             self.pack_skip_rows as u32,
             self.max_memory_bytes,
         );
+        let read_gl_ifmt = if id == 0 {
+            None
+        } else {
+            match self
+                .framebuffers
+                .get(&id)
+                .and_then(|fbo| fbo.colors.get(attachment).copied().flatten())
+            {
+                Some(Attachment::Texture {
+                    id: tex_id,
+                    level,
+                    face,
+                    ..
+                }) => self.attachment_texture_gl_internal_format(tex_id, face, level),
+                Some(Attachment::Renderbuffer { id: rb_id }) => {
+                    self.renderbuffers.get(&rb_id).map(|r| r.internal_fmt)
+                }
+                None => None,
+            }
+        };
         match result {
-            Ok(bytes) => bytes,
+            Ok(mut bytes) => {
+                if let Some(gl_ifmt) = read_gl_ifmt {
+                    if attachment_rgba8_needs_adjust(gl_ifmt) {
+                        let align = self.pack_alignment.max(1);
+                        let w = width.max(0) as usize;
+                        let h = height.max(0) as usize;
+                        if format == constants::RGBA && ty == constants::UNSIGNED_BYTE {
+                            let row_texels = if self.pack_row_length > 0 {
+                                self.pack_row_length
+                            } else {
+                                w
+                            };
+                            let stride = (row_texels * 4).div_ceil(align) * align;
+                            for row in 0..h {
+                                let base = (self.pack_skip_rows + row) * stride;
+                                for col in 0..w {
+                                    let at = base + (self.pack_skip_pixels + col) * 4;
+                                    if let Some(px) = bytes.get_mut(at..at + 4) {
+                                        adjust_attachment_pixel_rgba8(px, gl_ifmt);
+                                    }
+                                }
+                            }
+                        } else if format == constants::RGBA && ty == constants::FLOAT {
+                            let row_texels = if self.pack_row_length > 0 {
+                                self.pack_row_length
+                            } else {
+                                w
+                            };
+                            let stride = (row_texels * 16).div_ceil(align) * align;
+                            for row in 0..h {
+                                let base = (self.pack_skip_rows + row) * stride;
+                                for col in 0..w {
+                                    let at = base + (self.pack_skip_pixels + col) * 16;
+                                    let Some(px) = bytes.get_mut(at..at + 16) else {
+                                        continue;
+                                    };
+                                    let mut values = [0.0f32; 4];
+                                    for (i, value) in values.iter_mut().enumerate() {
+                                        let b = &px[i * 4..i * 4 + 4];
+                                        *value = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                                    }
+                                    adjust_attachment_pixel_rgba32f(&mut values, gl_ifmt);
+                                    for (i, value) in values.iter().enumerate() {
+                                        px[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                bytes
+            }
             Err(code) => {
                 self.set_error(code);
                 Vec::new()

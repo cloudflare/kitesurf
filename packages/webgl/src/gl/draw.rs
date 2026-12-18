@@ -6,6 +6,75 @@
 
 use super::prelude::*;
 
+/// Complete level range `(base, src_max)` a sampler reads, or `None` when incomplete.
+fn sampled_texture_complete_range(tex: &Texture, state: &SamplerState) -> Option<(usize, usize)> {
+    let base = state.base_level;
+    let max_l = state.max_level;
+    if base > max_l {
+        return None;
+    }
+    let (w, h) = tex.level_dims(0, base)?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let faces = match tex.target {
+        TextureTarget::CubeMap => 6usize,
+        TextureTarget::Tex2D | TextureTarget::Tex2DArray | TextureTarget::Tex3D => 1usize,
+    };
+    if tex.target == TextureTarget::CubeMap {
+        if w != h {
+            return None;
+        }
+        for face in 1..faces {
+            match tex.level_dims(face, base) {
+                Some((fw, fh)) if fw == w && fh == h => {}
+                _ => return None,
+            }
+        }
+    }
+    let mip_filtered = state.mip_filter != MipFilterMode::None;
+    let last_required = if mip_filtered {
+        let p = match tex.immutable_levels() {
+            Some(levels) if levels > 0 => levels - 1,
+            _ => {
+                let depth = if tex.target == TextureTarget::Tex3D {
+                    tex.level_depth(0, base).max(1)
+                } else {
+                    1
+                };
+                base + w.max(h).max(depth).ilog2() as usize
+            }
+        };
+        p.min(max_l)
+    } else {
+        base
+    };
+    if last_required < base {
+        return None;
+    }
+    if mip_filtered {
+        let base_format = tex.level_format(0, base);
+        let base_gl_format = tex.level_gl_format(0, base);
+        for face in 0..faces {
+            let (mut lw, mut lh) = (w, h);
+            for l in base..=last_required {
+                if l > base {
+                    lw = (lw / 2).max(1);
+                    lh = (lh / 2).max(1);
+                }
+                if tex.level_dims(face, l) != Some((lw, lh))
+                    || tex.level_format(face, l) != base_format
+                    || tex.level_gl_format(face, l) != base_gl_format
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    let src_max = if mip_filtered { last_required } else { base };
+    Some((base, src_max))
+}
+
 impl GlContext {
     /// Resolves active `(location, slot)` pairs into the draw scratch, splitting per-instance
     /// attributes directly. `None` means an enabled attribute has a missing or deleted buffer.
@@ -293,6 +362,95 @@ impl GlContext {
             != constants::FRAMEBUFFER_COMPLETE
         {
             self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
+            return false;
+        }
+        let mut feedback_loop = false;
+        if self.bound_draw_fbo != 0 {
+            if let Some(pid) = self.current_program {
+                if let Some(program) = self.programs.get(&pid) {
+                    let has_samplers = !program.vs_sampler_slots.is_empty()
+                        || !program.fs_sampler_slots.is_empty();
+                    if has_samplers {
+                        if let Some(fbo) = self.framebuffers.get(&self.bound_draw_fbo) {
+                            let attachment_hit = |tex_id: u32, base: usize, src_max: usize| {
+                                fbo.colors
+                                    .iter()
+                                    .flatten()
+                                    .chain(fbo.depth.iter())
+                                    .chain(fbo.stencil.iter())
+                                    .any(|att| match *att {
+                                        Attachment::Texture { id, level, .. } => {
+                                            id == tex_id && {
+                                                let l = level.max(0) as usize;
+                                                l >= base && l <= src_max
+                                            }
+                                        }
+                                        Attachment::Renderbuffer { .. } => false,
+                                    })
+                            };
+                            'stages: for (slots, targets, units) in [
+                                (
+                                    &program.vs_sampler_slots,
+                                    &program.vs_sampler_targets,
+                                    &program.vs_sampler_units,
+                                ),
+                                (
+                                    &program.fs_sampler_slots,
+                                    &program.fs_sampler_targets,
+                                    &program.fs_sampler_units,
+                                ),
+                            ] {
+                                for (index, &slot) in slots.iter().enumerate() {
+                                    let Some(&unit_value) = units.get(slot as usize) else {
+                                        continue;
+                                    };
+                                    let unit = unit_value as usize;
+                                    if unit >= MAX_SAMPLERS {
+                                        continue;
+                                    }
+                                    let target =
+                                        targets.get(index).copied().unwrap_or(TextureTarget::Tex2D);
+                                    let tex_id = match target {
+                                        TextureTarget::CubeMap => self.bound_textures_cube[unit],
+                                        TextureTarget::Tex2DArray => {
+                                            self.bound_textures_array[unit]
+                                        }
+                                        TextureTarget::Tex3D => self.bound_textures_3d[unit],
+                                        TextureTarget::Tex2D => self.bound_textures[unit],
+                                    };
+                                    if tex_id == 0 {
+                                        continue;
+                                    }
+                                    let Some(tex) = self.textures.get(&tex_id) else {
+                                        continue;
+                                    };
+                                    let sampler_id = self.bound_samplers[unit];
+                                    let state = if sampler_id != 0 {
+                                        self.samplers
+                                            .get(&sampler_id)
+                                            .copied()
+                                            .unwrap_or(tex.sampler)
+                                    } else {
+                                        tex.sampler
+                                    };
+                                    let Some((base, src_max)) =
+                                        sampled_texture_complete_range(tex, &state)
+                                    else {
+                                        continue;
+                                    };
+                                    if attachment_hit(tex_id, base, src_max) {
+                                        feedback_loop = true;
+                                        break 'stages;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if feedback_loop {
+            self.set_error(constants::INVALID_OPERATION);
             return false;
         }
         // An evicted target is rebuilt from its attachments before the draw writes to it.

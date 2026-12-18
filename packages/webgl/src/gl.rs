@@ -10,6 +10,7 @@ mod attrib;
 mod buffers;
 mod commands;
 mod draw;
+mod format_validation;
 mod framebuffers;
 mod prelude;
 mod program_slab;

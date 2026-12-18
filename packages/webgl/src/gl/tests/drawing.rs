@@ -1684,12 +1684,13 @@ fn rgba16f_fbo_round_trip_evicts_to_half_storage_and_resamples() {
 #[test]
 fn mrt_writes_and_reads_both_attachments_independently() {
     let mut ctx = context(GlApi::WebGl1);
+    ctx.enable_extension("OES_texture_float");
     let color0 = ctx.create_texture();
     ctx.bind_texture(constants::TEXTURE_2D, color0);
     ctx.tex_image_2d(
         constants::TEXTURE_2D,
         0,
-        constants::RGBA8,
+        constants::RGBA,
         8,
         8,
         constants::RGBA,
@@ -1701,7 +1702,7 @@ fn mrt_writes_and_reads_both_attachments_independently() {
     ctx.tex_image_2d(
         constants::TEXTURE_2D,
         0,
-        constants::RGBA32F,
+        constants::RGBA,
         8,
         8,
         constants::RGBA,
@@ -1761,7 +1762,7 @@ fn mrt_writes_and_reads_both_attachments_independently() {
         .get(&color1)
         .expect("color1")
         .copy_level_rgba32f(0, 0, &mut floats));
-    assert_eq!(&floats[center..center + 4], &[0.0, 1.0, 0.5, 1.0]);
+    assert_eq!(&floats[center..center + 4], &[0.0, 1.0, 128.0 / 255.0, 1.0]);
 }
 
 /// The default framebuffer advertises one color buffer, so extra MRT outputs are dropped
@@ -2000,7 +2001,7 @@ fn budget_rejects_oversized_uploads_and_resize_without_mutating() {
     ctx.tex_image_2d(
         constants::TEXTURE_2D,
         0,
-        constants::RGBA8,
+        constants::RGBA,
         16,
         16,
         constants::RGBA,
@@ -2014,7 +2015,7 @@ fn budget_rejects_oversized_uploads_and_resize_without_mutating() {
     ctx.tex_image_2d(
         constants::TEXTURE_2D,
         0,
-        constants::RGBA8,
+        constants::RGBA,
         8,
         8,
         constants::RGBA,
@@ -2374,7 +2375,7 @@ fn sub_image_survives_a_partial_draw() {
     ctx.tex_image_2d(
         constants::TEXTURE_2D,
         0,
-        constants::RGBA8,
+        constants::RGBA,
         8,
         8,
         constants::RGBA,
@@ -2676,7 +2677,7 @@ fn advertised_texture_size_is_allocatable() {
     ctx.tex_image_2d(
         constants::TEXTURE_2D,
         0,
-        constants::RGBA8,
+        constants::RGBA,
         n as i32,
         n as i32,
         constants::RGBA,

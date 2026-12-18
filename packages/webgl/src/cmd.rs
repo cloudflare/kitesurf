@@ -2134,7 +2134,7 @@ mod tests {
         writer.tex_image_2d(
             constants::TEXTURE_2D,
             0,
-            constants::RGBA8,
+            constants::RGBA,
             1,
             1,
             constants::RGBA,

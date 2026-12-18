@@ -53,6 +53,59 @@ fn mask_copied_rgba8(bytes: &mut [u8], fmt: TexFormat) {
     }
 }
 
+/// Channel count encoded by an integer GL internal format.
+fn integer_gl_channel_count(gl_ifmt: u32, fallback: TexFormat) -> usize {
+    match gl_ifmt {
+        constants::R8I
+        | constants::R8UI
+        | constants::R16I
+        | constants::R16UI
+        | constants::R32I
+        | constants::R32UI => 1,
+        constants::RG8I
+        | constants::RG8UI
+        | constants::RG16I
+        | constants::RG16UI
+        | constants::RG32I
+        | constants::RG32UI => 2,
+        constants::RGB8I
+        | constants::RGB8UI
+        | constants::RGB16I
+        | constants::RGB16UI
+        | constants::RGB32I
+        | constants::RGB32UI => 3,
+        constants::RGB10_A2UI
+        | constants::RGBA8I
+        | constants::RGBA8UI
+        | constants::RGBA16I
+        | constants::RGBA16UI
+        | constants::RGBA32I
+        | constants::RGBA32UI => 4,
+        _ => fallback.channels().min(4),
+    }
+}
+
+/// Masks raw integer f32 channels to the destination's channel layout.
+fn mask_copied_rgba32f(values: &mut [f32], channels: usize) {
+    for px in values.chunks_exact_mut(4) {
+        match channels {
+            1 => {
+                px[1] = 0.0;
+                px[2] = 0.0;
+                px[3] = 1.0;
+            }
+            2 => {
+                px[2] = 0.0;
+                px[3] = 1.0;
+            }
+            3 => {
+                px[3] = 1.0;
+            }
+            _ => {}
+        }
+    }
+}
+
 impl GlContext {
     pub(super) fn active_unit_index(&self) -> usize {
         (self.active_texture.saturating_sub(constants::TEXTURE0) as usize).min(MAX_SAMPLERS - 1)
@@ -624,6 +677,16 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
+        if let Err(code) = format_validation::validate_tex_image_format(
+            self.api,
+            &self.enabled_extensions,
+            internal_fmt,
+            format,
+            ty,
+        ) {
+            self.set_error(code);
+            return;
+        }
         let id = self.bound_texture_for(target_gl);
         if id == 0 || self.texture_is_immutable(id) {
             self.set_error(constants::INVALID_OPERATION);
@@ -707,6 +770,12 @@ impl GlContext {
         if let Err(code) = uploaded {
             self.set_error(code);
             return;
+        }
+        if let Some(tex) = self.textures.get_mut(&id) {
+            tex.set_level_gl_format(face, level as usize, internal_fmt, ty);
+            if data.is_none() && !format_validation::gl_internal_format_has_alpha(internal_fmt) {
+                tex.set_level_opaque_alpha(face, level as usize);
+            }
         }
         // Repack large opaque diffuse levels after the upload so the retained-byte delta
         // charges the 2 B/texel copy, not the pre-pack estimate.
@@ -803,18 +872,39 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        let Some(target) = self.textures.get(&id) else {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
+        let (internal, lvl_ifmt, lvl_ty) = {
+            let Some(target) = self.textures.get(&id) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            if target.target != expected {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+            let (lvl_ifmt, lvl_ty) = target
+                .level_gl_format(face, level as usize)
+                .unwrap_or((0, 0));
+            (
+                target
+                    .level_format(face, level as usize)
+                    .unwrap_or(TexFormat::Rgba8),
+                lvl_ifmt,
+                lvl_ty,
+            )
         };
-        if target.target != expected {
-            self.set_error(constants::INVALID_OPERATION);
+        if let Err(code) = format_validation::validate_level_upload_format(
+            self.api,
+            &self.enabled_extensions,
+            lvl_ifmt,
+            lvl_ty,
+            format,
+            ty,
+            false,
+        ) {
+            self.set_error(code);
             return;
         }
         // The decoded sub-image is transient; charge the decoder's real 16 B/texel rate.
-        let internal = target
-            .level_format(face, level as usize)
-            .unwrap_or(TexFormat::Rgba8);
         let per_texel = Texture::storage_bytes_per_texel(internal, format, dtype);
         let transient = (width as usize)
             .saturating_mul(height as usize)
@@ -944,19 +1034,27 @@ impl GlContext {
                 return;
             }
         };
+        if !format_validation::is_valid_tex_storage_internal_format(internal_fmt) {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
         // Validate the level count before any loop over it, so a huge value cannot spin.
         let (width, height) = (width as u32, height as u32);
         if width > max_size || height > max_size {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        let max_levels = max_mip_levels(width.max(height));
-        if levels as usize > max_levels {
+        let id = self.bound_texture_for(target_gl);
+        if id == 0 {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        let id = self.bound_texture_for(target_gl);
-        if id == 0 || self.texture_is_immutable(id) {
+        if self.texture_is_immutable(id) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let max_levels = max_mip_levels(width.max(height));
+        if levels as usize > max_levels {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
@@ -1006,6 +1104,17 @@ impl GlContext {
         if let Err(code) = allocated {
             self.set_error(code);
             return;
+        }
+        let opaque = !format_validation::gl_internal_format_has_alpha(internal_fmt);
+        if let Some(tex) = self.textures.get_mut(&id) {
+            for face in 0..faces {
+                for level in 0..levels as usize {
+                    tex.set_level_gl_format(face, level, internal_fmt, 0);
+                    if opaque {
+                        tex.set_level_opaque_alpha(face, level);
+                    }
+                }
+            }
         }
         let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
         self.adjust_memory(old, new_total);
@@ -1089,6 +1198,16 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
+        if let Err(code) = format_validation::validate_tex_image_format(
+            self.api,
+            &self.enabled_extensions,
+            internal_fmt,
+            format,
+            ty,
+        ) {
+            self.set_error(code);
+            return;
+        }
         let fmt = internal_tex_format(internal_fmt, format);
         let dtype = match TexDataType::from_gl(ty) {
             Some(dtype) => dtype,
@@ -1127,6 +1246,12 @@ impl GlContext {
         if let Err(code) = uploaded {
             self.set_error(code);
             return;
+        }
+        if let Some(tex) = self.textures.get_mut(&id) {
+            tex.set_level_gl_format(0, level as usize, internal_fmt, ty);
+            if data.is_none() && !format_validation::gl_internal_format_has_alpha(internal_fmt) {
+                tex.set_level_opaque_alpha(0, level as usize);
+            }
         }
         let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
         self.adjust_memory(old_total, new_total);
@@ -1168,12 +1293,30 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        let Some(tex) = self.textures.get(&id) else {
-            return;
+        let (internal, lvl_ifmt, lvl_ty) = {
+            let Some(tex) = self.textures.get(&id) else {
+                return;
+            };
+            let (lvl_ifmt, lvl_ty) = tex.level_gl_format(0, level as usize).unwrap_or((0, 0));
+            (
+                tex.level_format(0, level as usize)
+                    .unwrap_or(TexFormat::Rgba8),
+                lvl_ifmt,
+                lvl_ty,
+            )
         };
-        let internal = tex
-            .level_format(0, level as usize)
-            .unwrap_or(TexFormat::Rgba8);
+        if let Err(code) = format_validation::validate_level_upload_format(
+            self.api,
+            &self.enabled_extensions,
+            lvl_ifmt,
+            lvl_ty,
+            format,
+            ty,
+            false,
+        ) {
+            self.set_error(code);
+            return;
+        }
         let per_texel = Texture::storage_bytes_per_texel(internal, format, dtype);
         let transient = Self::volume_bytes(width as u32, height as u32, depth as u32, per_texel);
         if transient > self.max_memory_bytes {
@@ -1254,6 +1397,10 @@ impl GlContext {
             }
         };
         let is_array = target == TextureTarget::Tex2DArray;
+        if !format_validation::is_valid_tex_storage_internal_format(internal_fmt) {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
         let max_size = if is_array {
             self.max_allocatable_side()
         } else {
@@ -1318,6 +1465,15 @@ impl GlContext {
             self.set_error(code);
             return;
         }
+        let opaque = !format_validation::gl_internal_format_has_alpha(internal_fmt);
+        if let Some(tex) = self.textures.get_mut(&id) {
+            for level in 0..levels as usize {
+                tex.set_level_gl_format(0, level, internal_fmt, 0);
+                if opaque {
+                    tex.set_level_opaque_alpha(0, level);
+                }
+            }
+        }
         let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
         self.adjust_memory(old, new_total);
         self.set_texture_zero_levels(id, levels as usize, true);
@@ -1349,6 +1505,7 @@ impl GlContext {
         let Some(id) = self.volume_target(target_gl) else {
             return;
         };
+        let level_index = level as usize;
         for fbo_id in self.framebuffers_using_texture(id) {
             self.sync_framebuffer(fbo_id);
         }
@@ -1362,7 +1519,10 @@ impl GlContext {
         let Some(read_plane) = self.require_read_plane(read_id) else {
             return;
         };
-        let level_index = level as usize;
+        if self.read_fbo_has_texture_attachment(id, level_index, zoffset as usize, true) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         let (dst_w, dst_h, dst_d) = {
             let Some(tex) = self.textures.get(&id) else {
                 self.set_error(constants::INVALID_OPERATION);
@@ -1430,16 +1590,40 @@ impl GlContext {
         let clip_h = (sy1 - sy0) as i32;
         let dst_x = (xoffset as i64 + (sx0 - x as i64)) as u32;
         let dst_y = (yoffset as i64 + (sy0 - y as i64)) as u32;
-        let mut bytes =
-            self.read_attachment_rgba8(read_id, read_plane, sx0 as i32, sy0 as i32, clip_w, clip_h);
-        if let Some(dst_fmt) = self
-            .textures
-            .get(&id)
-            .and_then(|t| t.level_format(0, level_index))
-        {
-            mask_copied_rgba8(&mut bytes, dst_fmt);
-        }
-        let written = {
+        let (dst_fmt, dst_gl_ifmt) = {
+            let tex = self.textures.get(&id);
+            (
+                tex.and_then(|t| t.level_format(0, level_index)),
+                tex.and_then(|t| t.level_gl_format(0, level_index))
+                    .map_or(0, |(gl_fmt, _)| gl_fmt),
+            )
+        };
+        let written = if dst_fmt.is_some_and(TexFormat::is_integer) {
+            let mut floats = self.read_attachment_rgba32f(
+                read_id, read_plane, sx0 as i32, sy0 as i32, clip_w, clip_h,
+            );
+            mask_copied_rgba32f(
+                &mut floats,
+                integer_gl_channel_count(dst_gl_ifmt, dst_fmt.unwrap_or(TexFormat::Rgba8)),
+            );
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
+            tex.sub_image_integer_3d(
+                level_index,
+                dst_x,
+                dst_y,
+                zoffset as u32,
+                clip_w as u32,
+                clip_h as u32,
+                &floats,
+            )
+        } else {
+            let mut bytes = self
+                .read_attachment_rgba8(read_id, read_plane, sx0 as i32, sy0 as i32, clip_w, clip_h);
+            if let Some(dst_fmt) = dst_fmt {
+                mask_copied_rgba8(&mut bytes, dst_fmt);
+            }
             let Some(tex) = self.textures.get_mut(&id) else {
                 return;
             };
@@ -1501,9 +1685,23 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         };
+        let base_gl_ifmt = tex
+            .level_gl_format(0, base)
+            .map_or(0, |(gl_ifmt, _)| gl_ifmt);
         let invalid_format = base_format.is_integer()
             || base_format.is_depth()
-            || (self.api == GlApi::WebGl2 && base_format == TexFormat::Srgb8);
+            || (self.api == GlApi::WebGl2 && base_format == TexFormat::Srgb8)
+            || matches!(
+                base_gl_ifmt,
+                constants::RGB16F
+                    | constants::RGB32F
+                    | constants::RGB9_E5
+                    | constants::SRGB8
+                    | constants::R8_SNORM
+                    | constants::RG8_SNORM
+                    | constants::RGB8_SNORM
+                    | constants::RGBA8_SNORM
+            );
         if invalid_format {
             self.set_error(constants::INVALID_OPERATION);
             return;
@@ -1718,6 +1916,87 @@ impl GlContext {
         }
     }
 
+    /// Default framebuffer color internal format for `copyTex*` format validation.
+    fn default_color_read_internal_format(&self) -> u32 {
+        match (self.api, self.alpha) {
+            (GlApi::WebGl1, true) => constants::RGBA,
+            (GlApi::WebGl1, false) => constants::RGB,
+            (_, true) => constants::RGBA8,
+            (_, false) => constants::RGB8,
+        }
+    }
+
+    /// GL internal format of the read framebuffer's selected color attachment.
+    pub(super) fn read_fbo_color_gl_internal_format(
+        &self,
+        read_id: u32,
+        read_plane: usize,
+    ) -> Option<u32> {
+        if read_id == 0 {
+            return Some(self.default_color_read_internal_format());
+        }
+        let fbo = self.framebuffers.get(&read_id)?;
+        match fbo.colors.get(read_plane).copied().flatten() {
+            Some(Attachment::Texture {
+                id, face, level, ..
+            }) => {
+                let tex = self.textures.get(&id)?;
+                let level = level.max(0) as usize;
+                let gl_ifmt = tex.level_gl_format(face, level).map_or(0, |(fmt, _)| fmt);
+                if gl_ifmt != 0 {
+                    return Some(gl_ifmt);
+                }
+                Some(
+                    tex.level_format(face, level)
+                        .map(format_validation::gl_internal_format_for_tex_format)
+                        .unwrap_or_else(|| self.default_color_read_internal_format()),
+                )
+            }
+            Some(Attachment::Renderbuffer { id }) => {
+                self.renderbuffers.get(&id).map(|r| r.internal_fmt)
+            }
+            None => Some(self.default_color_read_internal_format()),
+        }
+    }
+
+    /// True when `tex_id`/`level` is attached to the active read framebuffer color plane.
+    pub(super) fn read_fbo_has_texture_attachment(
+        &self,
+        tex_id: u32,
+        level: usize,
+        face_or_layer: usize,
+        layered: bool,
+    ) -> bool {
+        if self.bound_read_fbo == 0 {
+            return false;
+        }
+        let Some(plane) = self.read_plane(self.bound_read_fbo) else {
+            return false;
+        };
+        let Some(Attachment::Texture {
+            id,
+            level: att_level,
+            face,
+            layer,
+        }) = self
+            .framebuffers
+            .get(&self.bound_read_fbo)
+            .and_then(|fbo| fbo.colors.get(plane).copied().flatten())
+        else {
+            return false;
+        };
+        if id != tex_id || att_level.max(0) as usize != level {
+            return false;
+        }
+        let target = self.textures.get(&tex_id).map(|t| t.target);
+        match target {
+            Some(TextureTarget::CubeMap) => face == face_or_layer,
+            Some(TextureTarget::Tex3D | TextureTarget::Tex2DArray) => layer == face_or_layer,
+            Some(TextureTarget::Tex2D) if layered => layer == face_or_layer,
+            _ => true,
+        }
+    }
+
     /// `glCopyTexImage2D`: reads the read framebuffer into a texture level.
     #[allow(clippy::too_many_arguments)]
     pub fn copy_tex_image_2d(
@@ -1770,6 +2049,18 @@ impl GlContext {
         let Some(read_plane) = self.require_read_plane(read_id) else {
             return;
         };
+        if let Some(src_ifmt) = self.read_fbo_color_gl_internal_format(read_id, read_plane) {
+            if let Err(code) =
+                format_validation::validate_copy_tex_image_format(self.api, src_ifmt, internal_fmt)
+            {
+                self.set_error(code);
+                return;
+            }
+        }
+        if self.read_fbo_has_texture_attachment(id, level as usize, face, false) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         // Flush pending draws into this texture before its level is replaced.
         for fbo_id in self.framebuffers_using_texture(id) {
             self.sync_framebuffer(fbo_id);
@@ -1786,6 +2077,7 @@ impl GlContext {
         let new = match fmt {
             TexFormat::R32F => texels.saturating_mul(4),
             TexFormat::Rg32F => texels.saturating_mul(8),
+            f if f.is_integer() => texels.saturating_mul(if f.stores_f16() { 8 } else { 16 }),
             f if f.stores_f16() => texels.saturating_mul(8),
             _ => Texture::estimate_upload_bytes(width as u32, height as u32, is_float),
         };
@@ -1799,7 +2091,21 @@ impl GlContext {
         // `read_attachment_*` needs the evicted read target back before it reads pixels.
         self.ensure_fbo_hydrated(read_id);
         self.sync_framebuffer(read_id);
-        if fmt == TexFormat::Rgba16F {
+        if fmt.is_integer() {
+            let mut floats = self.read_attachment_rgba32f(read_id, read_plane, x, y, width, height);
+            let channels = integer_gl_channel_count(internal_fmt, fmt);
+            mask_copied_rgba32f(&mut floats, channels);
+            if let Some(tex) = self.textures.get_mut(&id) {
+                tex.upload_integer_2d(
+                    face,
+                    level as usize,
+                    width as u32,
+                    height as u32,
+                    fmt,
+                    &floats,
+                );
+            }
+        } else if fmt == TexFormat::Rgba16F {
             let floats = self.read_attachment_rgba32f(read_id, read_plane, x, y, width, height);
             let mut halves = vec![0u8; floats.len().saturating_mul(2)];
             f32_to_f16_slice(&floats, &mut halves);
@@ -1878,6 +2184,9 @@ impl GlContext {
                 }
             }
         }
+        if let Some(tex) = self.textures.get_mut(&id) {
+            tex.set_level_gl_format(face, level as usize, internal_fmt, constants::UNSIGNED_BYTE);
+        }
         let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
         self.adjust_memory(old_total, new_total);
         self.set_texture_level_zero(id, level as usize, false);
@@ -1923,6 +2232,7 @@ impl GlContext {
                 return;
             }
         }
+        let level_index = level as usize;
         // Flush pending draws into this texture before patching its level.
         for fbo_id in self.framebuffers_using_texture(id) {
             self.sync_framebuffer(fbo_id);
@@ -1937,7 +2247,10 @@ impl GlContext {
         let Some(read_plane) = self.require_read_plane(read_id) else {
             return;
         };
-        let level_index = level as usize;
+        if self.read_fbo_has_texture_attachment(id, level_index, face, false) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         let (dst_w, dst_h) = {
             let Some(tex) = self.textures.get(&id) else {
                 self.set_error(constants::INVALID_OPERATION);
@@ -2006,37 +2319,53 @@ impl GlContext {
         let clip_h = (sy1 - sy0) as i32;
         let dst_x = (xoffset as i64 + (sx0 - x as i64)) as u32;
         let dst_y = (yoffset as i64 + (sy0 - y as i64)) as u32;
-        let mut bytes =
-            self.read_attachment_rgba8(read_id, read_plane, sx0 as i32, sy0 as i32, clip_w, clip_h);
-        if let Some(dst_fmt) = self
-            .textures
-            .get(&id)
-            .and_then(|t| t.level_format(face, level_index))
-        {
-            mask_copied_rgba8(&mut bytes, dst_fmt);
-        }
         let clip_w_u = clip_w as u32;
         let clip_h_u = clip_h as u32;
-        let needed = (clip_w_u as usize)
-            .saturating_mul(clip_h_u as usize)
-            .saturating_mul(4);
-        let replace_storage = dst_x == 0
-            && dst_y == 0
-            && clip_w > 0
-            && clip_h > 0
-            && bytes.len() == needed
-            && !self.texture_is_immutable(id)
-            && self.textures.get(&id).is_some_and(|tex| {
-                tex.target == TextureTarget::Tex2D
-                    && face == 0
-                    && level_index == 0
-                    && tex.mip_count() == 1
-                    && !tex.is_float
-                    && tex.level_dims(face, level_index) == Some((clip_w_u, clip_h_u))
-                    && tex.level_format(face, level_index) == Some(TexFormat::Rgba8)
-                    && tex.level_bytes(face, level_index) == needed
-            });
-        let written = {
+        let (dst_fmt, dst_gl_ifmt) = {
+            let tex = self.textures.get(&id);
+            (
+                tex.and_then(|t| t.level_format(face, level_index)),
+                tex.and_then(|t| t.level_gl_format(face, level_index))
+                    .map_or(0, |(gl_fmt, _)| gl_fmt),
+            )
+        };
+        let written = if dst_fmt.is_some_and(TexFormat::is_integer) {
+            let mut floats = self.read_attachment_rgba32f(
+                read_id, read_plane, sx0 as i32, sy0 as i32, clip_w, clip_h,
+            );
+            mask_copied_rgba32f(
+                &mut floats,
+                integer_gl_channel_count(dst_gl_ifmt, dst_fmt.unwrap_or(TexFormat::Rgba8)),
+            );
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
+            tex.sub_image_integer_2d(face, level_index, dst_x, dst_y, clip_w_u, clip_h_u, &floats)
+        } else {
+            let mut bytes = self
+                .read_attachment_rgba8(read_id, read_plane, sx0 as i32, sy0 as i32, clip_w, clip_h);
+            if let Some(dst_fmt) = dst_fmt {
+                mask_copied_rgba8(&mut bytes, dst_fmt);
+            }
+            let needed = (clip_w_u as usize)
+                .saturating_mul(clip_h_u as usize)
+                .saturating_mul(4);
+            let replace_storage = dst_x == 0
+                && dst_y == 0
+                && clip_w > 0
+                && clip_h > 0
+                && bytes.len() == needed
+                && !self.texture_is_immutable(id)
+                && self.textures.get(&id).is_some_and(|tex| {
+                    tex.target == TextureTarget::Tex2D
+                        && face == 0
+                        && level_index == 0
+                        && tex.mip_count() == 1
+                        && !tex.is_float
+                        && tex.level_dims(face, level_index) == Some((clip_w_u, clip_h_u))
+                        && tex.level_format(face, level_index) == Some(TexFormat::Rgba8)
+                        && tex.level_bytes(face, level_index) == needed
+                });
             let Some(tex) = self.textures.get_mut(&id) else {
                 return;
             };

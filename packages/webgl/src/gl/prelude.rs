@@ -6,6 +6,7 @@
 
 pub(super) use super::attrib::*;
 pub(super) use super::constants;
+pub(super) use super::format_validation;
 pub(super) use super::state::*;
 pub(super) use super::types::*;
 pub(super) use super::vertex::*;

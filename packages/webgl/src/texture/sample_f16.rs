@@ -887,6 +887,8 @@ mod plain_tests {
             format: TexFormat::Rgba16F,
             data: TexelData::F16(data),
             y_flipped: false,
+            gl_internal_format: 0,
+            gl_type: 0,
         }
     }
 

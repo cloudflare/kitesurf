@@ -573,6 +573,9 @@ pub struct MipLevel {
     pub depth: u32,
     /// Internal format this level was uploaded with, which selects sRGB and integer decoding.
     pub format: TexFormat,
+    /// Exact GL internal format and client type this level was created with; `0` when unset.
+    pub gl_internal_format: u32,
+    pub gl_type: u32,
     pub data: TexelData,
     /// True when rows are stored top-down (`RenderTarget` plane order, row 0 = top) instead of
     /// GL bottom-up. Only `balanced` FBO sync sets this on 2D attachments; samplers flip `v`
@@ -594,6 +597,8 @@ impl MipLevel {
             height,
             depth,
             format,
+            gl_internal_format: 0,
+            gl_type: 0,
             data,
             y_flipped: false,
         }
