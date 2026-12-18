@@ -10,8 +10,11 @@ impl Compiler {
     /// Records functions, structs, globals, uniforms and stage inputs/outputs.
     pub(super) fn collect(&mut self) -> Result<(), String> {
         while !self.toks.at_end() {
+            if self.toks.eat(&Tok::Semi) {
+                continue;
+            }
             if self.toks.eat_ident("precision") {
-                self.skip_to_semi();
+                self.precision_declaration()?;
                 continue;
             }
             if self.toks.is_ident("struct") {
@@ -64,7 +67,7 @@ impl Compiler {
                 if sampler_requires_es3(kind) {
                     self.require_es3_sampler(type_name)?;
                 }
-                self.sampler_uniform_declaration(kind)?;
+                self.sampler_uniform_declaration(type_name, kind, &quals)?;
                 continue;
             }
             let ty = if type_name == "void" {
@@ -73,6 +76,16 @@ impl Compiler {
                 Some(self.type_named(type_name)?)
             };
             if matches!(self.toks.peek(), Tok::Ident(_)) && *self.toks.peek_at(1) == Tok::LParen {
+                match &ty {
+                    None => {
+                        if quals.precision.is_some() {
+                            return Err("a precision qualifier cannot be used on 'void'".into());
+                        }
+                    }
+                    Some(ret) => {
+                        let _ = self.resolve_precision(type_name, ret, quals.precision)?;
+                    }
+                }
                 self.function(ty, Self::is_unsigned_name(type_name))?;
                 continue;
             }
@@ -120,15 +133,15 @@ impl Compiler {
         }
         while *self.toks.peek() != Tok::RParen && !self.toks.at_end() {
             let mut qual = ParamQual::In;
+            let mut precision = None;
             loop {
                 match self.toks.peek() {
                     Tok::Ident(q) if q == "out" => qual = ParamQual::Out,
                     Tok::Ident(q) if q == "inout" => qual = ParamQual::InOut,
-                    Tok::Ident(q)
-                        if matches!(
-                            q.as_bytes(),
-                            b"in" | b"const" | b"highp" | b"mediump" | b"lowp"
-                        ) => {}
+                    Tok::Ident(q) if q == "in" || q == "const" => {}
+                    Tok::Ident(q) if q == "highp" => precision = Some(Precision::Highp),
+                    Tok::Ident(q) if q == "mediump" => precision = Some(Precision::Mediump),
+                    Tok::Ident(q) if q == "lowp" => precision = Some(Precision::Lowp),
                     _ => break,
                 }
                 self.advance();
@@ -156,6 +169,7 @@ impl Compiler {
                 if sampler_requires_es3(kind) {
                     self.require_es3_sampler(type_name)?;
                 }
+                let _ = self.resolve_sampler_precision(type_name, kind, precision)?;
             }
             if sampler.is_some() && qual != ParamQual::In {
                 return Err(format!(
@@ -168,7 +182,9 @@ impl Compiler {
             let ty = if sampler.is_some() {
                 Ty::INT
             } else {
-                self.type_named(type_name)?
+                let ty = self.type_named(type_name)?;
+                let _ = self.resolve_precision(type_name, &ty, precision)?;
+                ty
             };
             let ty = self.with_array(ty)?;
             let name = match self.toks.peek() {
@@ -222,15 +238,16 @@ impl Compiler {
         self.toks.expect(&Tok::LBrace)?;
         let mut fields = Vec::new();
         while *self.toks.peek() != Tok::RBrace && !self.toks.at_end() {
-            let _ = self.qualifiers()?;
+            let field_quals = self.qualifiers()?;
             let type_name = self.toks.expect_ident()?;
             let ty = self.type_named(&type_name)?;
+            let precision = self.resolve_precision(&type_name, &ty, field_quals.precision)?;
             let ty = self.with_array(ty)?;
             loop {
                 let field = self.toks.expect_ident()?;
                 validate_user_ident(&field, self.version)?;
                 let ty = self.with_array(ty.clone())?;
-                fields.push((field, ty));
+                fields.push((field, ty, precision));
                 if !self.toks.eat(&Tok::Comma) {
                     break;
                 }
@@ -259,7 +276,7 @@ impl Compiler {
             u16::try_from(end).map_err(|_| "uniform block is too large".to_string())?;
         match instance {
             Some(name) => {
-                let value = self.std140_value(&block, &block_ty, base, Some(&block))?;
+                let value = self.std140_value(&block, &block_ty, base, Some(&block), None)?;
                 self.b.declare(name, value, false);
             }
             None => {
@@ -274,7 +291,8 @@ impl Compiler {
                     let field_layout = self.std140_layout(&field.ty)?;
                     offset = std140_round_up(offset, field_layout.align);
                     let name = format!("{block}.{}", field.name);
-                    let value = self.std140_value(&name, &field.ty, offset, Some(&block))?;
+                    let value =
+                        self.std140_value(&name, &field.ty, offset, Some(&block), field.precision)?;
                     self.b.declare(field.name.clone(), value, false);
                     offset = offset
                         .checked_add(field_layout.size)
@@ -338,6 +356,7 @@ impl Compiler {
         ty: &Ty,
         base: u32,
         block: Option<&str>,
+        precision: Option<Precision>,
     ) -> Result<Val, String> {
         if let Some(fields) = self.b.struct_def(ty).map(|def| def.fields.clone()) {
             let mut parts = Vec::with_capacity(fields.len());
@@ -346,7 +365,13 @@ impl Compiler {
                 let field_layout = self.std140_layout(&field.ty)?;
                 offset = std140_round_up(offset, field_layout.align);
                 let field_name = format!("{name}.{}", field.name);
-                parts.push(self.std140_value(&field_name, &field.ty, offset, block)?);
+                parts.push(self.std140_value(
+                    &field_name,
+                    &field.ty,
+                    offset,
+                    block,
+                    field.precision,
+                )?);
                 offset = offset
                     .checked_add(field_layout.size)
                     .ok_or("uniform block is too large")?;
@@ -362,12 +387,12 @@ impl Compiler {
                 if self.b.struct_def(elem).is_none() {
                     let stride = u16::try_from(stride)
                         .map_err(|_| "uniform block is too large".to_string())?;
-                    self.record_uniform(name, ty, base, block, stride)?;
+                    self.record_uniform(name, ty, base, block, stride, precision)?;
                 }
                 for i in 0..*len {
                     let element = format!("{name}[{i}]");
                     let value = if self.b.struct_def(elem).is_some() {
-                        self.std140_value(&element, elem, offset, block)?
+                        self.std140_value(&element, elem, offset, block, precision)?
                     } else {
                         self.std140_scalar(&element, elem, offset)?
                     };
@@ -379,11 +404,11 @@ impl Compiler {
                 self.b.join(ty, &parts)
             }
             Ty::Mat { .. } => {
-                self.record_uniform(name, ty, base, block, 0)?;
+                self.record_uniform(name, ty, base, block, 0, precision)?;
                 self.std140_scalar(name, ty, base)
             }
             _ => {
-                self.record_uniform(name, ty, base, block, 0)?;
+                self.record_uniform(name, ty, base, block, 0, precision)?;
                 self.std140_scalar(name, ty, base)
             }
         }
@@ -415,6 +440,7 @@ impl Compiler {
         base: u32,
         block: Option<&str>,
         array_stride: u16,
+        precision: Option<Precision>,
     ) -> Result<(), String> {
         let offset = u16::try_from(base).map_err(|_| "uniform block is too large".to_string())?;
         let (elem, array_len, is_array) = match ty {
@@ -431,6 +457,7 @@ impl Compiler {
             block_name: block.map(str::to_string),
             array_stride,
             is_std140: block.is_some(),
+            precision,
         });
         Ok(())
     }
@@ -441,12 +468,18 @@ impl Compiler {
         name: String,
         ty: &Ty,
         block: Option<&str>,
+        precision: Option<Precision>,
     ) -> Result<Val, String> {
         if let Some(fields) = self.b.struct_def(ty).map(|def| def.fields.clone()) {
             let mut parts = Vec::with_capacity(fields.len());
             for field in fields {
                 let field_name = format!("{name}.{}", field.name);
-                parts.push(self.flatten_uniform_value(field_name, &field.ty, block)?);
+                parts.push(self.flatten_uniform_value(
+                    field_name,
+                    &field.ty,
+                    block,
+                    field.precision,
+                )?);
             }
             return self.b.join(ty, &parts);
         }
@@ -455,7 +488,7 @@ impl Compiler {
                 let mut parts = Vec::with_capacity(*len as usize);
                 for i in 0..*len {
                     let element = format!("{name}[{i}]");
-                    parts.push(self.flatten_uniform_value(element, elem, block)?);
+                    parts.push(self.flatten_uniform_value(element, elem, block, precision)?);
                 }
                 return self.b.join(ty, &parts);
             }
@@ -481,6 +514,7 @@ impl Compiler {
             block_name: block.map(str::to_string),
             array_stride: 0,
             is_std140: false,
+            precision,
         });
         Ok(self.b.uniform_value(ty, offset))
     }
@@ -491,6 +525,7 @@ impl Compiler {
         ty: &Ty,
         quals: &Qualifiers,
     ) -> Result<(), String> {
+        let precision = self.resolve_precision(type_name, ty, quals.precision)?;
         loop {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version)?;
@@ -499,10 +534,15 @@ impl Compiler {
             let (ty, len) = self.apply_array(ty, array, None)?;
             self.check_lanes(&ty, || format!("uniform '{name}'"))?;
             if let Some(kind) = sampler_kind(type_name, self.version) {
-                self.sampler_uniform(name, kind, len, is_array)?;
+                self.sampler_uniform(
+                    name,
+                    kind,
+                    len,
+                    is_array,
+                    self.resolve_sampler_precision(type_name, kind, quals.precision)?,
+                )?;
             } else {
-                let _ = quals;
-                let value = self.flatten_uniform_value(name.clone(), &ty, None)?;
+                let value = self.flatten_uniform_value(name.clone(), &ty, None, precision)?;
                 let binding = self.b.declare(name, value, false);
                 if Self::is_unsigned_name(type_name) {
                     self.mark_unsigned(&binding.val);
@@ -514,7 +554,13 @@ impl Compiler {
         }
     }
 
-    fn sampler_uniform_declaration(&mut self, kind: SamplerKind) -> Result<(), String> {
+    fn sampler_uniform_declaration(
+        &mut self,
+        type_name: &str,
+        kind: SamplerKind,
+        quals: &Qualifiers,
+    ) -> Result<(), String> {
+        let precision = self.resolve_sampler_precision(type_name, kind, quals.precision)?;
         loop {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version)?;
@@ -523,7 +569,7 @@ impl Compiler {
                 ArraySuffix::Sized(n) => (n, true),
                 ArraySuffix::Unsized => return Err(format!("sampler array '{name}' needs a size")),
             };
-            self.sampler_uniform(name, kind, len, is_array)?;
+            self.sampler_uniform(name, kind, len, is_array, precision)?;
             if !self.toks.eat(&Tok::Comma) {
                 return self.toks.expect(&Tok::Semi);
             }
@@ -536,6 +582,7 @@ impl Compiler {
         kind: SamplerKind,
         len: u32,
         is_array: bool,
+        precision: Precision,
     ) -> Result<(), String> {
         let slot = self.sampler_count;
         let count =
@@ -557,6 +604,7 @@ impl Compiler {
             block_name: None,
             array_stride: 0,
             is_std140: false,
+            precision: Some(precision),
         });
         Ok(())
     }
@@ -567,10 +615,13 @@ impl Compiler {
         ty: &Ty,
         quals: &Qualifiers,
     ) -> Result<(), String> {
-        let _ = type_name;
         if self.stage != ShaderStage::Vertex {
             return Err("attributes are only allowed in vertex shaders".into());
         }
+        if self.b.struct_def(ty).is_some() {
+            return Err(format!("attribute type '{type_name}' cannot be a struct"));
+        }
+        let _ = self.resolve_precision(type_name, ty, quals.precision)?;
         loop {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version)?;
@@ -608,10 +659,10 @@ impl Compiler {
         ty: &Ty,
         quals: &Qualifiers,
     ) -> Result<(), String> {
-        let _ = type_name;
         if self.version == Version::Essl100 && quals.output {
             return Err("'out' needs GLSL ES 3.00; use 'varying'".into());
         }
+        let _ = self.resolve_precision(type_name, ty, quals.precision)?;
         loop {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version)?;
@@ -649,10 +700,10 @@ impl Compiler {
         ty: &Ty,
         quals: &Qualifiers,
     ) -> Result<(), String> {
-        let _ = type_name;
         if self.version == Version::Essl100 && quals.input && self.stage == ShaderStage::Fragment {
             return Err("'in' needs GLSL ES 3.00; use 'varying'".into());
         }
+        let _ = self.resolve_precision(type_name, ty, quals.precision)?;
         loop {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version)?;
@@ -691,6 +742,7 @@ impl Compiler {
         if self.version == Version::Essl100 {
             return Err("'out' needs GLSL ES 3.00; write gl_FragColor".into());
         }
+        let _ = self.resolve_precision(type_name, ty, quals.precision)?;
         let name = self.toks.expect_ident()?;
         validate_user_ident(&name, self.version)?;
         if !matches!(ty, Ty::Vec(Kind::Float | Kind::Int, 1..=4)) {
@@ -926,16 +978,31 @@ impl Compiler {
                 None => self.b.define_struct(
                     "gl_DepthRangeParameters",
                     vec![
-                        ("near".to_string(), Ty::FLOAT),
-                        ("far".to_string(), Ty::FLOAT),
-                        ("diff".to_string(), Ty::FLOAT),
+                        ("near".to_string(), Ty::FLOAT, Some(Precision::Highp)),
+                        ("far".to_string(), Ty::FLOAT, Some(Precision::Highp)),
+                        ("diff".to_string(), Ty::FLOAT, Some(Precision::Highp)),
                     ],
                 )?,
             };
-            // glDepthRange defaults to (0, 1); `diff` is `far - near`.
-            let near = self.b.const_f32(0.0);
-            let far = self.b.const_f32(1.0);
-            let diff = self.b.const_f32(1.0);
+            let base = self.uniform_f32;
+            self.uniform_f32 = base.checked_add(3).ok_or("too many uniform scalars")?;
+            let near = self.b.uniform_value(&Ty::FLOAT, base);
+            let far = self.b.uniform_value(&Ty::FLOAT, base + 1);
+            let diff = self.b.uniform_value(&Ty::FLOAT, base + 2);
+            for (index, field) in ["near", "far", "diff"].into_iter().enumerate() {
+                self.uniforms.push(UniformDesc {
+                    name: format!("gl_DepthRange.{field}"),
+                    ty: GlType::Float,
+                    array_len: 1,
+                    is_array: false,
+                    offset: base + index as u16,
+                    sampler_slot: None,
+                    block_name: None,
+                    array_stride: 0,
+                    is_std140: false,
+                    precision: Some(Precision::Highp),
+                });
+            }
             let value = self.b.join(&ty, &[near, far, diff])?;
             self.b.declare("gl_DepthRange".to_string(), value, false);
         }
@@ -966,9 +1033,13 @@ impl Compiler {
                         uses.frag_depth = true;
                     }
                     b"gl_FragDepthEXT" => {
-                        if self.version == Version::Essl100
-                            && !self.active_extensions(self.toks.line_at(i)).ext_frag_depth
-                        {
+                        if self.version == Version::Essl300 {
+                            return Err(
+                                "gl_FragDepthEXT is not available in GLSL ES 3.00; use gl_FragDepth"
+                                    .into(),
+                            );
+                        }
+                        if !self.active_extensions(self.toks.line_at(i)).ext_frag_depth {
                             return Err(
                                 "gl_FragDepthEXT needs #extension GL_EXT_frag_depth : enable"
                                     .into(),
@@ -1119,15 +1190,16 @@ impl Compiler {
         self.toks.expect(&Tok::LBrace)?;
         let mut fields = Vec::new();
         while *self.toks.peek() != Tok::RBrace && !self.toks.at_end() {
-            let _ = self.qualifiers()?;
+            let field_quals = self.qualifiers()?;
             let type_name = self.toks.expect_ident()?;
             let ty = self.type_named(&type_name)?;
+            let precision = self.resolve_precision(&type_name, &ty, field_quals.precision)?;
             let ty = self.with_array(ty)?;
             loop {
                 let field = self.toks.expect_ident()?;
                 validate_user_ident(&field, self.version)?;
                 let ty = self.with_array(ty.clone())?;
-                fields.push((field, ty));
+                fields.push((field, ty, precision));
                 if !self.toks.eat(&Tok::Comma) {
                     break;
                 }
@@ -1135,9 +1207,22 @@ impl Compiler {
             self.toks.expect(&Tok::Semi)?;
         }
         self.toks.expect(&Tok::RBrace)?;
+        if self.version == Version::Essl100 {
+            let depth = 1 + fields
+                .iter()
+                .map(|(_, ty, _)| self.type_struct_depth(ty))
+                .max()
+                .unwrap_or(0);
+            if depth > 4 {
+                return Err(format!(
+                    "struct '{name}' nesting depth {depth} exceeds the maximum of 4"
+                ));
+            }
+        }
         let ty = self.b.define_struct(&name, fields)?;
         // `struct S { ... } v;` declares a variable inline; a lone `;` ends the definition.
-        if self.toks.eat(&Tok::Semi) {
+        let leading_comma = self.toks.eat(&Tok::Comma);
+        if !leading_comma && self.toks.eat(&Tok::Semi) {
             return Ok(());
         }
         loop {
@@ -1178,7 +1263,7 @@ impl Compiler {
                     b"attribute" => 6,
                     b"flat" if self.version == Version::Essl300 => 7,
                     b"invariant" => 8,
-                    b"highp" | b"mediump" | b"lowp" => 9,
+                    b"highp" | b"mediump" | b"lowp" => 11,
                     b"smooth" | b"noperspective" | b"centroid" | b"precise"
                         if self.version == Version::Essl300 =>
                     {
@@ -1192,8 +1277,18 @@ impl Compiler {
             match action {
                 1 => q.constant = true,
                 2 => q.uniform = true,
-                3 => q.output = true,
-                4 => q.input = true,
+                3 => {
+                    if self.version == Version::Essl100 {
+                        return Err("'out' needs GLSL ES 3.00".into());
+                    }
+                    q.output = true;
+                }
+                4 => {
+                    if self.version == Version::Essl100 {
+                        return Err("'in' needs GLSL ES 3.00".into());
+                    }
+                    q.input = true;
+                }
                 5 => {
                     if self.version == Version::Essl300 {
                         return Err(err_varying_es3());
@@ -1213,6 +1308,11 @@ impl Compiler {
                     self.layout_qualifier(&mut q)?;
                     continue;
                 }
+                11 => {
+                    if let Some(precision) = self.peek_precision() {
+                        q.precision = Some(precision);
+                    }
+                }
                 _ => {}
             }
             self.advance();
@@ -1224,6 +1324,11 @@ impl Compiler {
         loop {
             if self.toks.eat_ident("std140") {
                 q.std140 = true;
+            } else if self.toks.is_ident("packed") || self.toks.is_ident("shared") {
+                let word = self.toks.expect_ident()?;
+                return Err(format!(
+                    "uniform block layout '{word}' is not allowed in WebGL"
+                ));
             } else if self.toks.eat_ident("location") {
                 self.toks.expect(&Tok::Eq)?;
                 let v = self.expr()?;
@@ -1246,6 +1351,116 @@ impl Compiler {
             }
         }
         self.toks.expect(&Tok::RParen)
+    }
+
+    /// Reads a precision qualifier at the cursor without consuming it.
+    fn peek_precision(&self) -> Option<Precision> {
+        let Tok::Ident(word) = self.toks.peek() else {
+            return None;
+        };
+        match word.as_bytes() {
+            b"lowp" => Some(Precision::Lowp),
+            b"mediump" => Some(Precision::Mediump),
+            b"highp" => Some(Precision::Highp),
+            _ => None,
+        }
+    }
+
+    /// Parses `precision <qualifier> <type>;` after the `precision` keyword.
+    pub(super) fn precision_declaration(&mut self) -> Result<(), String> {
+        let Some(precision) = self.peek_precision() else {
+            return Err("expected lowp, mediump or highp after 'precision'".into());
+        };
+        self.advance();
+        let type_name = self.toks.expect_ident()?;
+        match type_name.as_str() {
+            "float" => self.current_precision_mut().float = Some(precision),
+            "int" => self.current_precision_mut().int = Some(precision),
+            _ => {
+                let Some(kind) = sampler_kind(&type_name, self.version) else {
+                    return Err(format!(
+                        "invalid type '{type_name}' in a precision declaration"
+                    ));
+                };
+                if sampler_requires_es3(kind) {
+                    self.require_es3_sampler(&type_name)?;
+                }
+                self.current_precision_mut().samplers[kind as usize] = Some(precision);
+            }
+        }
+        self.toks.expect(&Tok::Semi)
+    }
+
+    /// Resolves the precision of a non-sampler declaration, enforcing bool/struct and
+    /// default-precision rules.
+    pub(super) fn resolve_precision(
+        &self,
+        type_name: &str,
+        ty: &Ty,
+        explicit: Option<Precision>,
+    ) -> Result<Option<Precision>, String> {
+        let mut elem = ty;
+        while let Ty::Array { elem: inner, .. } = elem {
+            elem = inner;
+        }
+        if matches!(elem, Ty::Struct { .. }) {
+            if explicit.is_some() {
+                return Err(format!(
+                    "a precision qualifier cannot be used on struct type '{type_name}'"
+                ));
+            }
+            return Ok(None);
+        }
+        if matches!(elem, Ty::Vec(Kind::Bool, _)) {
+            if explicit.is_some() {
+                return Err(format!(
+                    "a precision qualifier cannot be used on bool type '{type_name}'"
+                ));
+            }
+            return Ok(None);
+        }
+        let defaults = self.current_precision();
+        match elem {
+            Ty::Vec(Kind::Float, _) | Ty::Mat { .. } => explicit
+                .or(defaults.float)
+                .map(Some)
+                .ok_or_else(|| format!("no default precision for '{type_name}' in this scope")),
+            Ty::Vec(Kind::Int, _) => explicit
+                .or(defaults.int)
+                .map(Some)
+                .ok_or_else(|| format!("no default precision for '{type_name}' in this scope")),
+            Ty::Array { .. } | Ty::Struct { .. } | Ty::Vec(Kind::Bool, _) => unreachable!(),
+        }
+    }
+
+    /// Resolves the precision of a sampler declaration from its qualifier or default.
+    fn resolve_sampler_precision(
+        &self,
+        type_name: &str,
+        kind: SamplerKind,
+        explicit: Option<Precision>,
+    ) -> Result<Precision, String> {
+        explicit
+            .or(self.current_precision().samplers[kind as usize])
+            .ok_or_else(|| format!("sampler type '{type_name}' needs a precision qualifier"))
+    }
+
+    /// Number of nested struct levels in `ty`; a non-struct type has depth 0.
+    fn type_struct_depth(&self, ty: &Ty) -> u16 {
+        let mut elem = ty;
+        while let Ty::Array { elem: inner, .. } = elem {
+            elem = inner;
+        }
+        let Some(def) = self.b.struct_def(elem) else {
+            return 0;
+        };
+        let inner = def
+            .fields
+            .iter()
+            .map(|field| self.type_struct_depth(&field.ty))
+            .max()
+            .unwrap_or(0);
+        1 + inner
     }
 
     pub(crate) fn is_qualifier(word: &[u8], version: Version) -> bool {

@@ -2435,6 +2435,51 @@ impl Texture {
         self.is_complete_with_sampler(&self.sampler, webgl2)
     }
 
+    /// True when linear filtering of `sampler`'s base level is allowed by the API and the
+    /// enabled float-linear extensions for that level's format.
+    pub fn linear_filter_complete(
+        &self,
+        sampler: &SamplerState,
+        api: GlApi,
+        oes_texture_float_linear: bool,
+        oes_texture_half_float_linear: bool,
+    ) -> bool {
+        let Some(first) = self.faces.first().and_then(|f| f.get(sampler.base_level)) else {
+            return false;
+        };
+        if first.width == 0 || first.height == 0 {
+            return false;
+        }
+        // Depth textures have their own filtering rules (WebGL 2 depth textures are linear
+        // filterable) and never require OES_texture_float_linear.
+        if first.format.is_depth() {
+            return true;
+        }
+        let (gl_ifmt, gl_ty) = (first.gl_internal_format, first.gl_type);
+        let is_float32 = matches!(
+            first.format,
+            TexFormat::Rgba32F | TexFormat::R32F | TexFormat::Rg32F
+        ) || matches!(
+            gl_ifmt,
+            crate::gl::constants::RGBA32F
+                | crate::gl::constants::RGB32F
+                | crate::gl::constants::RG32F
+                | crate::gl::constants::R32F
+        ) || (api == GlApi::WebGl1 && gl_ty == crate::gl::constants::FLOAT);
+        if is_float32 {
+            return oes_texture_float_linear;
+        }
+        let is_half = first.format == TexFormat::Rgba16F
+            || matches!(
+                gl_ty,
+                crate::gl::constants::HALF_FLOAT | crate::gl::constants::HALF_FLOAT_OES
+            );
+        if is_half && api == GlApi::WebGl1 {
+            return oes_texture_half_float_linear;
+        }
+        true
+    }
+
     /// `is_complete` judged with `sampler`, which is the bound sampler object when one is set.
     pub fn is_complete_with_sampler(&self, sampler: &SamplerState, webgl2: bool) -> bool {
         let faces = self.expected_faces();

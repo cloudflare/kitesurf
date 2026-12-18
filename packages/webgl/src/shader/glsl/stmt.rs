@@ -27,6 +27,7 @@ impl Compiler {
     pub(crate) fn block(&mut self) -> Result<(), String> {
         self.toks.expect(&Tok::LBrace)?;
         self.b.push_scope();
+        self.push_precision_scope();
         let mut gates = Vec::new();
         while *self.toks.peek() != Tok::RBrace && !self.toks.at_end() {
             let mark = self.cleared.len();
@@ -40,6 +41,7 @@ impl Compiler {
             self.b.end_if(gate);
         }
         self.toks.expect(&Tok::RBrace)?;
+        self.pop_precision_scope();
         self.b.pop_scope();
         Ok(())
     }
@@ -119,8 +121,14 @@ impl Compiler {
             }
             3 => self.if_stmt(),
             4 => self.for_stmt(),
-            5 => self.while_stmt(),
-            6 => self.do_stmt(),
+            5 => {
+                self.require_es3("a while loop")?;
+                self.while_stmt()
+            }
+            6 => {
+                self.require_es3("a do-while loop")?;
+                self.do_stmt()
+            }
             7 => self.switch_stmt(),
             8 => self.return_stmt(),
             9 => self.loop_exit(true),
@@ -136,8 +144,8 @@ impl Compiler {
                 Ok(())
             }
             12 => {
-                self.skip_to_semi();
-                Ok(())
+                self.advance();
+                self.precision_declaration()
             }
             13 => self.struct_declaration(),
             _ if self.is_declaration_start()? => self.declaration(),
@@ -157,7 +165,10 @@ impl Compiler {
         if Self::is_qualifier(word.as_bytes(), self.version) {
             return Ok(true);
         }
-        Ok(matches!(self.toks.peek_at(1), Tok::Ident(_)) && self.try_type_named(word)?.is_some())
+        Ok(
+            matches!(self.toks.peek_at(1), Tok::Ident(_) | Tok::Semi | Tok::Comma)
+                && self.try_type_named(word)?.is_some(),
+        )
     }
 
     /// `[const] type name [= init] {, name [= init]};`
@@ -177,11 +188,16 @@ impl Compiler {
                         return Err(e);
                     }
                 };
+                let _ = self.resolve_precision(type_name, &base, quals.precision)?;
                 self.advance();
                 (base, unsigned, signed_int)
             }
             _ => return self.toks.expect_ident().map(|_| ()),
         };
+        let leading_comma = self.toks.eat(&Tok::Comma);
+        if !leading_comma && self.toks.eat(&Tok::Semi) {
+            return Ok(());
+        }
         loop {
             let name = self.toks.expect_ident()?;
             validate_user_ident(&name, self.version)?;
@@ -247,7 +263,9 @@ impl Compiler {
 
     fn scoped_stmt(&mut self) -> Result<(), String> {
         self.b.push_scope();
+        self.push_precision_scope();
         let r = self.stmt();
+        self.pop_precision_scope();
         self.b.pop_scope();
         r
     }
@@ -513,6 +531,7 @@ impl Compiler {
         self.toks.pos = open;
         self.toks.expect(&Tok::LBrace)?;
         self.b.push_scope();
+        self.push_precision_scope();
         let result = if let Some(groups) = self.clean_switch_groups(&labels, close) {
             self.clean_switch(&labels, &scrutinee, groups, close)
         } else {
@@ -526,6 +545,7 @@ impl Compiler {
             self.cleared.retain(|&f| f != broken);
             r
         };
+        self.pop_precision_scope();
         self.b.pop_scope();
         result?;
         self.toks.pos = close + 1;

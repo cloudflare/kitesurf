@@ -145,7 +145,7 @@ fn live_draw_reads_array_and_3d_bindings_not_the_2d_slot() {
         "#version 300 es\nprecision highp float;\nin vec2 a_pos;\nout vec2 v_uv;\n\
              void main(){v_uv=a_pos*0.5+0.5;gl_Position=vec4(a_pos,0.0,1.0);}",
         "#version 300 es\nprecision highp float;\nin vec2 v_uv;\n\
-             uniform sampler2DArray u_arr;\nuniform float u_layer;\nout vec4 fragColor;\n\
+             uniform highp sampler2DArray u_arr;\nuniform float u_layer;\nout vec4 fragColor;\n\
              void main(){fragColor=texture(u_arr,vec3(v_uv,u_layer));}",
     );
     ctx.use_program(array_prog);
@@ -176,7 +176,7 @@ fn live_draw_reads_array_and_3d_bindings_not_the_2d_slot() {
         "#version 300 es\nprecision highp float;\nin vec2 a_pos;\nout vec2 v_uv;\n\
              void main(){v_uv=a_pos*0.5+0.5;gl_Position=vec4(a_pos,0.0,1.0);}",
         "#version 300 es\nprecision highp float;\nin vec2 v_uv;\n\
-             uniform sampler3D u_vol;\nuniform float u_z;\nout vec4 fragColor;\n\
+             uniform highp sampler3D u_vol;\nuniform float u_z;\nout vec4 fragColor;\n\
              void main(){fragColor=texture(u_vol,vec3(v_uv,u_z));}",
     );
     ctx.use_program(vol_prog);
@@ -260,7 +260,7 @@ fn vertex_and_fragment_samplers_on_slot_zero_do_not_collide() {
     let prog = link(
         &mut ctx,
         "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
-             uniform sampler2DArray u_vsTex;\nout vec4 v_vs;\n\
+             uniform highp sampler2DArray u_vsTex;\nout vec4 v_vs;\n\
              void main(){v_vs=texture(u_vsTex,vec3(0.5,0.5,0.0));\
              gl_Position=vec4(a_pos,0.0,1.0);}",
         "#version 300 es\nprecision highp float;\nin vec4 v_vs;\n\
@@ -1868,14 +1868,14 @@ fn display_box_cap_resizes_the_backing_buffer_and_keeps_logical_state() {
     ctx.set_display_size(0, 600);
     assert_eq!(ctx.dimensions(), (1024, 1024));
 
-    // `resize` re-applies the cap while keeping the viewport in logical coordinates.
+    // `resize` re-applies the cap while preserving the logical viewport.
     ctx.set_display_size(800, 600);
     ctx.resize(1200, 900).expect("resize");
     assert_eq!(ctx.dimensions(), (800, 600));
     assert_eq!(ctx.logical_dimensions(), (1200, 900));
     assert_eq!(
         ctx.get_parameter(constants::VIEWPORT),
-        ParameterValue::Ints(vec![0, 0, 1200, 900])
+        ParameterValue::Ints(vec![0, 0, 1024, 1024])
     );
 
     // Negative control: the exact quality never caps, so the box is a no-op.

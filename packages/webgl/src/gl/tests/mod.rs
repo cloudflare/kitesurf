@@ -10,6 +10,7 @@ mod basics;
 mod conformance_wave;
 mod drawing;
 mod framebuffer_tests;
+mod renderer_conformance;
 mod state_tests;
 mod texture_tests;
 mod zero_copy_tests;

@@ -449,6 +449,7 @@ pub(super) fn resolve_for_test<'a>(
     let mut data_slices: [&'a [u8]; MAX_VERTEX_ATTRIBS] = [&[]; MAX_VERTEX_ATTRIBS];
     let (vertex_count, instance_count) = GlContext::resolve_active_attribs(
         &ctx.buffers,
+        &ctx.generic_attribs,
         vao,
         active,
         &mut per_vertex,

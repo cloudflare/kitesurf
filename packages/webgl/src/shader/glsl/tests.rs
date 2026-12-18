@@ -973,10 +973,27 @@ void main(){
                    float(gl_MaxVertexAttribs + gl_MaxDrawBuffers), 0.0, 1.0);
 }
 "#;
+    let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+    let names: Vec<&str> = raw
+        .reflection
+        .uniforms
+        .iter()
+        .map(|uniform| uniform.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "gl_DepthRange.near",
+            "gl_DepthRange.far",
+            "gl_DepthRange.diff"
+        ]
+    );
     let (outputs, alive) = run_fragment(src, GlApi::WebGl2, &[], &NullSampler);
     assert!(alive.all_true());
-    assert!((outputs[0][0].to_array()[0] - 2.0).abs() < 1e-6);
+    assert!((outputs[0][0].to_array()[0] - 0.0).abs() < 1e-6);
     assert!((outputs[0][1].to_array()[0] - 20.0).abs() < 1e-6);
+    let outputs = run_fragment_uniforms(src, GlApi::WebGl2, &[0.0, 1.0, 1.0], &NullSampler);
+    assert!((outputs[0][0].to_array()[0] - 2.0).abs() < 1e-6);
 }
 
 #[test]
@@ -2075,7 +2092,7 @@ void main() {
     let cube = ok(
         r#"#version 300 es
 precision highp float;
-uniform samplerCubeShadow u_shadow;
+uniform highp samplerCubeShadow u_shadow;
 out vec4 fragColor;
 void main() { fragColor = vec4(texture(u_shadow, vec4(0.0, 0.0, 1.0, 0.5))); }
 "#,
@@ -2091,7 +2108,7 @@ void main() { fragColor = vec4(texture(u_shadow, vec4(0.0, 0.0, 1.0, 0.5))); }
     let array = ok(
         r#"#version 300 es
 precision highp float;
-uniform sampler2DArrayShadow u_shadow;
+uniform highp sampler2DArrayShadow u_shadow;
 out vec4 fragColor;
 void main() { fragColor = vec4(texture(u_shadow, vec4(0.5, 0.5, 1.0, 0.5))); }
 "#,
@@ -3068,16 +3085,20 @@ fn reserved_and_invalid_identifiers_are_rejected_in_essl100() {
         "gl_foo",
         "webgl_foo",
         "_webgl_foo",
-        "foo__bar",
         "input",
         "output",
-        "__foo",
     ] {
         let src = format!(
             "precision highp float;\nfloat {name};\nvoid main() {{ gl_FragColor = vec4(1.0); }}\n"
         );
         let e = err(&src, ShaderStage::Fragment, GlApi::WebGl1);
         assert!(e.contains("reserved"), "{name}: {e}");
+    }
+    for name in ["foo__bar", "__foo", "g__Foo"] {
+        let src = format!(
+            "precision highp float;\nfloat {name} = 1.0;\nvoid main() {{ gl_FragColor = vec4({name}); }}\n"
+        );
+        ok(&src, ShaderStage::Fragment, GlApi::WebGl1);
     }
     let long = "a".repeat(257);
     let src = format!(
@@ -3095,7 +3116,7 @@ fn reserved_and_invalid_identifiers_are_rejected_in_essl100() {
     ok(&ok_src, ShaderStage::Fragment, GlApi::WebGl1);
     for bad in [
         "precision highp float;\nvoid gl_fn(){}\nvoid main(){ gl_FragColor = vec4(1.0); }",
-        "precision highp float;\nvoid f(float __param){}\nvoid main(){ gl_FragColor = vec4(1.0); }",
+        "precision highp float;\nvoid f(float _webgl_param){}\nvoid main(){ gl_FragColor = vec4(1.0); }",
         "precision highp float;\nstruct S { float webgl_field; };\nvoid main(){ gl_FragColor = vec4(1.0); }",
         "precision highp float;\nvoid main(){ float input = 1.0; gl_FragColor = vec4(input); }",
     ] {
@@ -3315,7 +3336,7 @@ fn integer_and_narrow_fragment_color_outputs_compile_and_pad() {
     let ivec_src = r#"#version 300 es
 precision highp float;
 precision highp int;
-uniform isampler2D u_tex;
+uniform highp isampler2D u_tex;
 in vec2 v_uv;
 out ivec4 out_color;
 void main() { out_color = texture(u_tex, v_uv); }
@@ -3324,7 +3345,7 @@ void main() { out_color = texture(u_tex, v_uv); }
     let uvec_src = r#"#version 300 es
 precision highp float;
 precision highp int;
-uniform usampler2D u_tex;
+uniform highp usampler2D u_tex;
 in vec2 v_uv;
 out uvec4 out_color;
 void main() { out_color = texture(u_tex, v_uv); }
@@ -3351,5 +3372,531 @@ void main() { out_r = 0.25; }
         let src = format!("#version 300 es\nprecision highp float;\n{decl}\nvoid main() {{}}\n");
         let e = err(&src, ShaderStage::Fragment, GlApi::WebGl2);
         assert!(e.contains("fragment output"), "{e}");
+    }
+}
+
+// -- Conformance wave: precision, gl_DepthRange, language gates, structs ---------------------
+
+#[test]
+fn precision_defaults_depend_on_stage_and_version() {
+    let frag_vs_default = "precision highp float;\nattribute vec4 p;\nuniform int u_count;\nvoid main(){ gl_Position = p; }\n";
+    ok(frag_vs_default, ShaderStage::Vertex, GlApi::WebGl1);
+
+    let no_precision = "uniform vec4 u_color;\nvoid main(){ gl_FragColor = u_color; }\n";
+    let e = err(no_precision, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("precision"), "{e}");
+    ok(
+        &format!("precision mediump float;\n{no_precision}"),
+        ShaderStage::Fragment,
+        GlApi::WebGl1,
+    );
+
+    // Fragment int defaults to mediump and vertex int defaults to highp.
+    ok(
+        "precision mediump float;\nuniform int u_i;\nvoid main(){ gl_FragColor = vec4(float(u_i)); }\n",
+        ShaderStage::Fragment,
+        GlApi::WebGl1,
+    );
+    ok(
+        "precision highp float;\nuniform int u_i;\nvoid main(){ gl_Position = vec4(float(u_i)); }\n",
+        ShaderStage::Vertex,
+        GlApi::WebGl1,
+    );
+
+    // ES 3.00 samplers other than 2D and cube have no default precision.
+    for stage in [ShaderStage::Vertex, ShaderStage::Fragment] {
+        for sampler in [
+            "sampler3D",
+            "sampler2DArray",
+            "sampler2DShadow",
+            "isampler2D",
+        ] {
+            let body = if stage == ShaderStage::Vertex {
+                "void main(){ gl_Position = vec4(0.0); }"
+            } else {
+                "out vec4 c; void main(){ c = vec4(0.0); }"
+            };
+            let src = format!(
+                "#version 300 es\nprecision highp float;\nuniform {sampler} u_s;\n{body}\n"
+            );
+            let e = err(&src, stage, GlApi::WebGl2);
+            assert!(e.contains("precision"), "{sampler}: {e}");
+            let with_precision = src.replace("uniform ", "uniform highp ");
+            ok(&with_precision, stage, GlApi::WebGl2);
+            let with_default = src.replace("uniform ", "precision highp sampler3D;\nuniform ");
+            if sampler == "sampler3D" {
+                ok(&with_default, stage, GlApi::WebGl2);
+            }
+        }
+        let sampler2d = format!(
+            "#version 300 es\nprecision highp float;\nuniform sampler2D u_s;\n{}\n",
+            if stage == ShaderStage::Vertex {
+                "void main(){ gl_Position = vec4(0.0); }"
+            } else {
+                "out vec4 c; void main(){ c = vec4(0.0); }"
+            }
+        );
+        ok(&sampler2d, stage, GlApi::WebGl2);
+    }
+
+    // ESSL 1.00 fragment float has no default; explicit precision works.
+    let explicit = "void main(){ mediump vec4 c = vec4(1.0); gl_FragColor = c; }\n";
+    ok(explicit, ShaderStage::Fragment, GlApi::WebGl1);
+    let implicit = "void main(){ vec4 c = vec4(1.0); gl_FragColor = c; }\n";
+    let e = err(implicit, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("precision"), "{e}");
+}
+
+#[test]
+fn precision_declarations_scope_and_validate_types() {
+    let block_scoped = r#"void main(){
+  {
+    precision mediump float;
+    vec4 c = vec4(1.0);
+    gl_FragColor = c;
+  }
+}
+"#;
+    ok(block_scoped, ShaderStage::Fragment, GlApi::WebGl1);
+    let leaked = r#"void main(){
+  {
+    precision mediump float;
+  }
+  vec4 c = vec4(1.0);
+  gl_FragColor = c;
+}
+"#;
+    let e = err(leaked, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("precision"), "{e}");
+
+    for bad in [
+        "precision mediump void;",
+        "precision mediump bool;",
+        "precision mediump vec2;",
+        "precision mediump bvec2;",
+        "precision mediump ivec2;",
+        "precision mediump mat2;",
+        "precision mediump uint;",
+    ] {
+        let src = format!("#version 300 es\nprecision highp float;\n{bad}\nout vec4 c;\nvoid main(){{ c = vec4(0.0); }}\n");
+        let e = err(&src, ShaderStage::Fragment, GlApi::WebGl2);
+        assert!(e.contains("precision") || e.contains("type"), "{bad}: {e}");
+    }
+    for bad in [
+        "precision mediump void;",
+        "precision mediump vec2;",
+        "precision mediump mat2;",
+        "precision mediump bool;",
+    ] {
+        let src =
+            format!("{bad}\nprecision highp float;\nvoid main(){{ gl_FragColor = vec4(1.0); }}\n");
+        err(&src, ShaderStage::Fragment, GlApi::WebGl1);
+    }
+    let e = err(
+        "precision mediump sampler3D;\nprecision highp float;\nvoid main(){ gl_FragColor = vec4(1.0); }\n",
+        ShaderStage::Fragment,
+        GlApi::WebGl1,
+    );
+    assert!(e.contains("GLSL ES 3.00"), "{e}");
+    ok(
+        "precision mediump sampler2D;\nprecision highp float;\nuniform sampler2D s;\nvoid main(){ gl_FragColor = vec4(1.0); }\n",
+        ShaderStage::Fragment,
+        GlApi::WebGl1,
+    );
+}
+
+#[test]
+fn explicit_precision_is_rejected_on_booleans_and_structs() {
+    for stage in [ShaderStage::Vertex, ShaderStage::Fragment] {
+        for ty in ["bool", "bvec2", "bvec3", "bvec4"] {
+            let body = format!("mediump {ty} v;\nvoid main(){{}}\n");
+            let src = if stage == ShaderStage::Vertex {
+                body
+            } else {
+                format!("precision mediump float;\n{body}")
+            };
+            let e = err(&src, stage, GlApi::WebGl1);
+            assert!(e.contains("precision") || e.contains("bool"), "{ty}: {e}");
+        }
+        let struct_var =
+            "precision mediump float;\nstruct S { float f; };\nvoid main(){ mediump S s; }\n";
+        let e = err(struct_var, stage, GlApi::WebGl1);
+        assert!(e.contains("precision") || e.contains("struct"), "{e}");
+        let struct_field =
+            "precision mediump float;\nstruct S { mediump bool b; };\nvoid main(){}\n";
+        err(struct_field, stage, GlApi::WebGl1);
+    }
+    let param = "precision mediump float;\nvoid f(float x) {}\nvoid main(){ f(1.0); gl_FragColor = vec4(1.0); }\n";
+    ok(param, ShaderStage::Fragment, GlApi::WebGl1);
+    let no_default = "void f(vec4 x) {}\nvoid main(){ f(vec4(1.0)); gl_FragColor = vec4(1.0); }\n";
+    let e = err(no_default, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("precision"), "{e}");
+    let no_precision_return =
+        "vec4 f() { return vec4(1.0); }\nvoid main(){ gl_FragColor = f(); }\n";
+    let e = err(no_precision_return, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("precision"), "{e}");
+    let bool_param = "precision mediump float;\nvoid f(mediump bool b) {}\nvoid main(){}\n";
+    let e = err(bool_param, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("precision") || e.contains("bool"), "{e}");
+}
+
+#[test]
+fn precision_mismatch_on_shared_uniforms_is_a_link_error() {
+    let link = |vs: &str, fs: &str| {
+        let v = ok(vs, ShaderStage::Vertex, GlApi::WebGl1);
+        let f = ok(fs, ShaderStage::Fragment, GlApi::WebGl1);
+        crate::shader::link::link_raw(v, f, &[])
+    };
+    let vs_float = "precision highp float;\nuniform vec4 foo;\nvoid main(){ gl_Position = foo; }\n";
+    let fs_medium =
+        "precision mediump float;\nuniform vec4 foo;\nvoid main(){ gl_FragColor = foo; }\n";
+    let e = link(vs_float, fs_medium).expect_err("float uniform precision must match");
+    assert!(e.contains("precision"), "{e}");
+    let fs_high = "precision highp float;\nuniform vec4 foo;\nvoid main(){ gl_FragColor = foo; }\n";
+    link(vs_float, fs_high).expect("matching float precision links");
+
+    let vs_int = "precision highp float;\nuniform int foo;\nvoid main(){ gl_Position = vec4(float(foo)); }\n";
+    let fs_int = "precision mediump float;\nuniform int foo;\nvoid main(){ gl_FragColor = vec4(float(foo)); }\n";
+    let e = link(vs_int, fs_int).expect_err("int uniform default precision must match");
+    assert!(e.contains("precision"), "{e}");
+
+    let vs_struct = "precision highp float;\nstruct foo { vec4 bar; };\nuniform foo baz;\nvoid main(){ gl_Position = baz.bar; }\n";
+    let fs_struct = "precision mediump float;\nstruct foo { vec4 bar; };\nuniform foo baz;\nvoid main(){ gl_FragColor = baz.bar; }\n";
+    let e = link(vs_struct, fs_struct).expect_err("struct field precision must match");
+    assert!(e.contains("precision"), "{e}");
+
+    let vs_bool = "precision highp float;\nuniform bool flag;\nvoid main(){ if (flag) gl_Position = vec4(0.0); }\n";
+    let fs_bool = "precision mediump float;\nuniform bool flag;\nvoid main(){ if (flag) gl_FragColor = vec4(0.0); }\n";
+    link(vs_bool, fs_bool).expect("bool uniforms have no precision to mismatch");
+}
+
+#[test]
+fn depth_range_is_reflected_as_active_uniforms_with_default_values() {
+    use crate::gl::{constants, ContextConfig, GlContext, ParameterValue};
+    let mut ctx = GlContext::new(ContextConfig {
+        api: GlApi::WebGl1,
+        ..ContextConfig::default()
+    })
+    .expect("context");
+    let vs = ctx.create_shader(constants::VERTEX_SHADER);
+    ctx.shader_source(vs, "attribute vec4 p;\nvoid main(){ gl_Position = p; }\n");
+    assert!(ctx.compile_shader(vs), "{}", ctx.get_shader_info_log(vs));
+    let fs = ctx.create_shader(constants::FRAGMENT_SHADER);
+    ctx.shader_source(
+        fs,
+        "precision mediump float;\nvoid main(){ gl_FragColor = vec4(gl_DepthRange.near, gl_DepthRange.far, gl_DepthRange.diff, 1.0); }\n",
+    );
+    assert!(ctx.compile_shader(fs), "{}", ctx.get_shader_info_log(fs));
+    let prog = ctx.create_program();
+    ctx.attach_shader(prog, vs);
+    ctx.attach_shader(prog, fs);
+    assert!(ctx.link_program(prog), "{}", ctx.get_program_info_log(prog));
+    let names: Vec<String> = ctx
+        .get_active_uniforms(prog)
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect();
+    for field in [
+        "gl_DepthRange.near",
+        "gl_DepthRange.far",
+        "gl_DepthRange.diff",
+    ] {
+        assert!(names.iter().any(|name| name == field), "{field}: {names:?}");
+        assert!(ctx.get_uniform_location(prog, field) >= 0, "{field}");
+    }
+    let near = ctx.get_uniform_location(prog, "gl_DepthRange.near");
+    let far = ctx.get_uniform_location(prog, "gl_DepthRange.far");
+    let diff = ctx.get_uniform_location(prog, "gl_DepthRange.diff");
+    assert_eq!(
+        ctx.get_uniform(prog, near),
+        Some(ParameterValue::Float(0.0))
+    );
+    assert_eq!(ctx.get_uniform(prog, far), Some(ParameterValue::Float(1.0)));
+    assert_eq!(
+        ctx.get_uniform(prog, diff),
+        Some(ParameterValue::Float(1.0))
+    );
+    ctx.depth_range(0.25, 0.75);
+    ctx.use_program(prog);
+    assert_eq!(
+        ctx.get_uniform(prog, near),
+        Some(ParameterValue::Float(0.25))
+    );
+    assert_eq!(
+        ctx.get_uniform(prog, far),
+        Some(ParameterValue::Float(0.75))
+    );
+    assert_eq!(
+        ctx.get_uniform(prog, diff),
+        Some(ParameterValue::Float(0.5))
+    );
+}
+
+#[test]
+fn essl100_rejects_while_do_in_out_and_attribute_structs() {
+    for src in [
+        "precision mediump float;\nvoid main(){ int k = 0; while (k < 5) { k++; } gl_FragColor = vec4(float(k)); }\n",
+        "precision mediump float;\nvoid main(){ int k = 0; do { k++; } while (k < 5); gl_FragColor = vec4(float(k)); }\n",
+    ] {
+        let e = err(src, ShaderStage::Fragment, GlApi::WebGl1);
+        assert!(e.contains("GLSL ES 3.00"), "{e}");
+    }
+    for src in [
+        "void main(){ int k = 0; while (k < 5) { k++; } gl_FragColor = vec4(float(k)); }\n",
+        "void main(){ int k = 0; do { k++; } while (k < 5); gl_FragColor = vec4(float(k)); }\n",
+    ] {
+        let e = err(src, ShaderStage::Fragment, GlApi::WebGl1);
+        assert!(e.contains("precision") || e.contains("GLSL ES 3.00"), "{e}");
+    }
+    let while_es3 = "#version 300 es\nprecision highp float;\nout vec4 c;\nvoid main(){ int k = 0; while (k < 5) { k++; } c = vec4(float(k)); }\n";
+    ok(while_es3, ShaderStage::Fragment, GlApi::WebGl2);
+    for (src, stage, api) in [
+        (
+            "precision highp float;\nin vec4 p;\nvoid main(){ gl_Position = p; }\n",
+            ShaderStage::Vertex,
+            GlApi::WebGl1,
+        ),
+        (
+            "precision mediump float;\nout vec4 c;\nvoid main(){ c = vec4(1.0); }\n",
+            ShaderStage::Fragment,
+            GlApi::WebGl1,
+        ),
+    ] {
+        let e = err(src, stage, api);
+        assert!(e.contains("GLSL ES 3.00"), "{e}");
+    }
+    let struct_attr = "struct UserType { attribute vec4 position; };\nattribute UserType userAttr;\nvoid main(){ gl_Position = userAttr.position; }\n";
+    let e = err(struct_attr, ShaderStage::Vertex, GlApi::WebGl1);
+    assert!(e.contains("struct") || e.contains("attribute"), "{e}");
+}
+
+#[test]
+fn essl300_rejects_frag_depth_ext_and_disallowed_block_layouts() {
+    let e = err(
+        "#version 300 es\nprecision mediump float;\nout vec4 c;\nvoid main(){ c = vec4(1.0); gl_FragDepthEXT = 0.5; }\n",
+        ShaderStage::Fragment,
+        GlApi::WebGl2,
+    );
+    assert!(e.contains("gl_FragDepthEXT"), "{e}");
+    for word in ["packed", "shared"] {
+        let src = format!(
+            "#version 300 es\nprecision mediump float;\nlayout({word}) uniform foo {{ vec4 bar; }};\nout vec4 c;\nvoid main(){{ c = bar; }}\n"
+        );
+        let e = err(&src, ShaderStage::Fragment, GlApi::WebGl2);
+        assert!(e.contains(word), "{e}");
+    }
+    for header in [
+        "layout(std140) uniform foo",
+        "layout(std140, row_major) uniform foo",
+        "uniform foo",
+    ] {
+        let src = format!(
+            "#version 300 es\nprecision mediump float;\n{header} {{ vec4 bar; }};\nout vec4 c;\nvoid main(){{ c = bar; }}\n"
+        );
+        ok(&src, ShaderStage::Fragment, GlApi::WebGl2);
+    }
+}
+
+#[test]
+fn empty_declarations_cover_global_block_and_switch_forms() {
+    let global_empty =
+        ";\n;\nprecision highp float;\n;;\nvoid main(){ gl_FragColor = vec4(1.0); }\n";
+    ok(global_empty, ShaderStage::Fragment, GlApi::WebGl1);
+    let block_empty =
+        "precision highp float;\nvoid main(){ float; float, a = 0.0; gl_FragColor = vec4(a); }\n";
+    ok(block_empty, ShaderStage::Fragment, GlApi::WebGl1);
+    let struct_inline = "precision highp float;\nstruct S { float member; }, a;\nvoid main(){ a.member = 0.0; gl_FragColor = vec4(a.member); }\n";
+    ok(struct_inline, ShaderStage::Fragment, GlApi::WebGl1);
+    for src in [
+        "precision highp float;\nstruct S { float; float a; };\nvoid main(){ gl_FragColor = vec4(1.0); }\n",
+        "precision highp float;\nstruct S { float, a; float b; };\nvoid main(){ gl_FragColor = vec4(1.0); }\n",
+    ] {
+        let e = err(src, ShaderStage::Fragment, GlApi::WebGl1);
+        assert!(e.contains("identifier") || e.contains("expected"), "{e}");
+    }
+    let switch_empty = "#version 300 es\nprecision highp float;\nout vec4 c;\nuniform int u;\nvoid main(){ switch (u) { case 0: int; } c = vec4(1.0); }\n";
+    ok(switch_empty, ShaderStage::Fragment, GlApi::WebGl2);
+    let switch_empty_block = "#version 300 es\nprecision highp float;\nout vec4 c;\nuniform int u;\nvoid main(){ switch (u) { case 0: {} } c = vec4(1.0); }\n";
+    ok(switch_empty_block, ShaderStage::Fragment, GlApi::WebGl2);
+    let switch_nested_case = "#version 300 es\nprecision highp float;\nout vec4 c;\nuniform int u;\nvoid main(){ switch (u) { case 1: { case 0: c = vec4(1.0); } } }\n";
+    let e = err(switch_nested_case, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("case") || e.contains("identifier"), "{e}");
+}
+
+#[test]
+fn cross_version_shader_pairs_fail_to_link() {
+    let es3_vs =
+        "#version 300 es\nprecision mediump float;\nin vec4 p;\nvoid main(){ gl_Position = p; }\n";
+    let es1_fs = "precision mediump float;\nvoid main(){ gl_FragColor = vec4(1.0); }\n";
+    let es1_vs = "precision mediump float;\nattribute vec4 p;\nvoid main(){ gl_Position = p; }\n";
+    let es3_fs =
+        "#version 300 es\nprecision mediump float;\nout vec4 c;\nvoid main(){ c = vec4(1.0); }\n";
+    let v3 = ok(es3_vs, ShaderStage::Vertex, GlApi::WebGl2);
+    let f1 = ok(es1_fs, ShaderStage::Fragment, GlApi::WebGl2);
+    let e = crate::shader::link::link_raw(v3, f1, &[]).expect_err("ES3 vertex + ES1 fragment");
+    assert!(e.contains("version"), "{e}");
+    let v1 = ok(es1_vs, ShaderStage::Vertex, GlApi::WebGl2);
+    let f3 = ok(es3_fs, ShaderStage::Fragment, GlApi::WebGl2);
+    let e = crate::shader::link::link_raw(v1, f3, &[]).expect_err("ES1 vertex + ES3 fragment");
+    assert!(e.contains("version"), "{e}");
+    let v3 = ok(es3_vs, ShaderStage::Vertex, GlApi::WebGl2);
+    let f3 = ok(es3_fs, ShaderStage::Fragment, GlApi::WebGl2);
+    crate::shader::link::link_raw(v3, f3, &[]).expect("same version links");
+}
+
+#[test]
+fn struct_scoping_and_nesting_depth_are_enforced() {
+    let vs = |body: &str| format!("precision highp float;\nattribute vec4 a_position;\n{body}");
+    let two_scopes = r#"
+void main() {
+  gl_Position = a_position;
+  {
+    struct T { int v1; };
+    T x;
+    gl_Position.x += float(x.v1);
+  }
+  {
+    struct T { float v2; };
+    T x;
+    gl_Position.x += x.v2;
+  }
+}
+"#;
+    ok(&vs(two_scopes), ShaderStage::Vertex, GlApi::WebGl1);
+    let outer_then_inner = r#"
+void main() {
+  struct T { int v1; };
+  T x;
+  gl_Position = a_position + vec4(float(x.v1));
+  {
+    struct T { float v2; };
+    T y;
+    gl_Position.x += y.v2;
+  }
+}
+"#;
+    ok(&vs(outer_then_inner), ShaderStage::Vertex, GlApi::WebGl1);
+    let duplicate = r#"
+void main() {
+  struct T { int v1; };
+  T x;
+  gl_Position = a_position + vec4(float(x.v1));
+  struct T { float v2; };
+  T y;
+  gl_Position.x += y.v2;
+}
+"#;
+    let e = err(&vs(duplicate), ShaderStage::Vertex, GlApi::WebGl1);
+    assert!(e.contains("already defined"), "{e}");
+    let masked = r#"
+struct T { float f; };
+void main() {
+  T a;
+  gl_Position = a_position;
+  struct T { float q; };
+  gl_Position.x += a.f;
+  T b;
+  gl_Position.y += b.q;
+}
+"#;
+    ok(&vs(masked), ShaderStage::Vertex, GlApi::WebGl1);
+
+    let nest = |n: usize| -> String {
+        let mut src = String::from("precision highp float;\nstruct S0 { vec4 f; };\n");
+        for i in 1..=n {
+            src.push_str(&format!("struct S{i} {{ S{} inner; }};\n", i - 1));
+        }
+        let access = ".inner".repeat(n);
+        src.push_str(&format!(
+            "uniform S{n} u;\nvoid main(){{ gl_Position = u{access}.f; }}\n"
+        ));
+        src
+    };
+    let four = nest(3);
+    ok(&four, ShaderStage::Vertex, GlApi::WebGl1);
+    let five = nest(4);
+    let e = err(&five, ShaderStage::Vertex, GlApi::WebGl1);
+    assert!(e.contains("nesting") || e.contains("exceeds"), "{e}");
+}
+
+#[test]
+fn struct_arrays_reject_unary_equality_assignment_and_ternary() {
+    for op in ["+", "-", "!", "~", "++", "--"] {
+        let src = format!(
+            "precision mediump float;\nstruct S {{ float t; }};\nvoid main(){{ S a; a.t = 1.0; S b = {op}a; gl_FragColor = vec4(b.t); }}\n"
+        );
+        let e = err(&src, ShaderStage::Fragment, GlApi::WebGl1);
+        assert!(!e.is_empty(), "{op}");
+    }
+    let ok_struct_ops = "precision mediump float;\nstruct S { float t; };\nvoid main(){ S a; a.t = 1.0; S b = a; gl_FragColor = vec4(b.t); }\n";
+    ok(ok_struct_ops, ShaderStage::Fragment, GlApi::WebGl1);
+
+    let array_struct_eq = "precision mediump float;\nstruct S { float f[3]; };\nvoid main(){ S a; S b; if (a == b) { gl_FragColor = vec4(1.0); } }\n";
+    let e = err(array_struct_eq, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("compar") || e.contains("cannot"), "{e}");
+    let nested_array_eq = "precision mediump float;\nstruct S { float f[3]; };\nstruct T { S s; };\nvoid main(){ T a; T b; if (a != b) { gl_FragColor = vec4(1.0); } }\n";
+    err(nested_array_eq, ShaderStage::Fragment, GlApi::WebGl1);
+    let plain_struct_eq = "precision mediump float;\nstruct S { vec3 v; };\nvoid main(){ S a; S b; if (a == b) { gl_FragColor = vec4(1.0); } }\n";
+    ok(plain_struct_eq, ShaderStage::Fragment, GlApi::WebGl1);
+
+    let assign_array_struct = "precision mediump float;\nstruct S { float f[3]; };\nvoid main(){ S a; S b; a.f[0] = 0.0; b.f[0] = 1.0; a = b; gl_FragColor = vec4(a.f[0]); }\n";
+    let e = err(assign_array_struct, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("struct") || e.contains("array"), "{e}");
+    let assign_es3 = "#version 300 es\nprecision highp float;\nstruct S { float f[3]; };\nout vec4 c;\nvoid main(){ S a; S b; a.f[0] = 0.0; b.f[0] = 1.0; a = b; c = vec4(a.f[0]); }\n";
+    ok(assign_es3, ShaderStage::Fragment, GlApi::WebGl2);
+
+    let ternary_array = "precision mediump float;\nvoid main(){ float a[3]; float b[3]; float c[3] = true ? a : b; gl_FragColor = vec4(c[0]); }\n";
+    let e = err(ternary_array, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("?:") || e.contains("cannot"), "{e}");
+    let ternary_struct_array = "precision mediump float;\nstruct S { bool a[3]; };\nvoid main(){ S b; S c; S d = true ? b : c; gl_FragColor = vec4(1.0); }\n";
+    err(ternary_struct_array, ShaderStage::Fragment, GlApi::WebGl1);
+    let ternary_plain = "precision mediump float;\nvoid main(){ vec2 a = vec2(1.0); vec2 b = vec2(2.0); vec2 c = true ? a : b; gl_FragColor = vec4(c, 0.0, 1.0); }\n";
+    ok(ternary_plain, ShaderStage::Fragment, GlApi::WebGl1);
+}
+
+#[test]
+fn constructors_and_matrix_compound_assignment_follow_spec_rules() {
+    let void_ctor = "precision mediump float;\nvoid foo() {}\nvoid main(){ gl_FragColor = vec4(0.0, foo(), 0.0, 0.0); }\n";
+    let e = err(void_ctor, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("void") || e.contains("constructor"), "{e}");
+    let void_stmt = "precision mediump float;\nvoid foo() {}\nvoid main(){ foo(); gl_FragColor = vec4(1.0); }\n";
+    ok(void_stmt, ShaderStage::Fragment, GlApi::WebGl1);
+
+    let sampler_ctor = "precision mediump float;\nuniform sampler2D s;\nvoid main(){ gl_FragColor = vec4(0.0, s, 0.0, 0.0); }\n";
+    let e = err(sampler_ctor, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("unknown") || e.contains("sampler"), "{e}");
+
+    let matrix_args = "precision mediump float;\nvoid main(){ mat2 m = mat2(1.0, mat2(1.0)); gl_FragColor = vec4(m[0].x); }\n";
+    let e = err(matrix_args, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("matrix") || e.contains("constructor"), "{e}");
+    let single_matrix = "precision mediump float;\nvoid main(){ mat3 m3 = mat3(1.0); mat2 m2 = mat2(m3); gl_FragColor = vec4(m2[0].x); }\n";
+    ok(single_matrix, ShaderStage::Fragment, GlApi::WebGl1);
+    let diag = "precision mediump float;\nvoid main(){ mat2 m = mat2(2.0); gl_FragColor = vec4(m[0].x); }\n";
+    ok(diag, ShaderStage::Fragment, GlApi::WebGl1);
+
+    let bad_compound = "#version 300 es\nprecision highp float;\nout vec4 c;\nvoid main(){ mat2x3 m = mat2x3(1.0); m *= m; c = vec4(m[0].x); }\n";
+    let e = err(bad_compound, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("multiply") || e.contains("mismatched"), "{e}");
+    let good_compounds = r#"#version 300 es
+precision highp float;
+out vec4 c;
+void main(){
+  mat2x3 m = mat2x3(1.0);
+  m *= mat2(1.0);
+  m *= 2.0;
+  m += m;
+  vec3 v = vec3(1.0);
+  v *= mat3(1.0);
+  v *= 2.0;
+  c = vec4(v, m[0].x);
+}
+"#;
+    ok(good_compounds, ShaderStage::Fragment, GlApi::WebGl2);
+    for src in [
+        "#version 300 es\nprecision highp float;\nout vec4 c;\nvoid main(){ float a = 1.0; vec2 b = vec2(1.0); a += b; c = vec4(a); }\n",
+        "#version 300 es\nprecision highp float;\nout vec4 c;\nvoid main(){ vec2 a = vec2(1.0); vec3 b = vec3(1.0); a += b; c = vec4(a, 0.0, 1.0); }\n",
+    ] {
+        let e = err(src, ShaderStage::Fragment, GlApi::WebGl2);
+        assert!(e.contains("cannot convert") || e.contains("mismatched"), "{e}");
     }
 }

@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use super::ir::{Op, RawShader, ShaderReflection, ShaderStage};
+use super::ir::{Op, Precision, RawShader, ShaderReflection, ShaderStage};
 
 /// Register indices are `u16`; the VM allocates 64 bytes per register.
 const MAX_REGS: usize = u16::MAX as usize;
@@ -326,6 +326,7 @@ pub struct StructField {
     pub name: String,
     pub ty: Ty,
     pub offset: usize,
+    pub precision: Option<Precision>,
 }
 
 #[derive(Clone, Debug)]
@@ -356,6 +357,8 @@ pub struct Builder {
     uniform_regs: HashMap<u16, u16>,
     uniform_inits: Vec<(u16, u16)>,
     scopes: Vec<HashMap<String, Binding>>,
+    /// Lexical struct names per scope; values index `structs`.
+    struct_scopes: Vec<HashMap<String, u16>>,
     /// Lookups skip the scopes below this one, except the global scope 0, so an inlined
     /// function body sees only globals and its own names.
     scope_floor: usize,
@@ -381,6 +384,7 @@ impl Builder {
             uniform_regs: HashMap::new(),
             uniform_inits: Vec::with_capacity(8),
             scopes: vec![HashMap::new()],
+            struct_scopes: vec![HashMap::new()],
             scope_floor: 0,
             mask_depth: 0,
             structs: Vec::new(),
@@ -639,10 +643,12 @@ impl Builder {
 
     pub fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
+        self.struct_scopes.push(HashMap::new());
     }
 
     pub fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.struct_scopes.pop();
     }
 
     pub fn declared_in_innermost_scope(&self, name: &str) -> bool {
@@ -652,11 +658,13 @@ impl Builder {
     /// Opens the scope of an inlined function body; returns the state for `leave_function`.
     pub fn enter_function(&mut self) -> usize {
         self.scopes.push(HashMap::new());
+        self.struct_scopes.push(HashMap::new());
         std::mem::replace(&mut self.scope_floor, self.scopes.len() - 1)
     }
 
     pub fn leave_function(&mut self, saved_floor: usize) {
         self.scopes.truncate(self.scope_floor);
+        self.struct_scopes.truncate(self.scope_floor);
         self.scope_floor = saved_floor;
     }
 
@@ -706,16 +714,28 @@ impl Builder {
 
     // -- Structs ----------------------------------------------------------------------------
 
-    pub fn define_struct(&mut self, name: &str, fields: Vec<(String, Ty)>) -> Result<Ty, String> {
+    pub fn define_struct(
+        &mut self,
+        name: &str,
+        fields: Vec<(String, Ty, Option<Precision>)>,
+    ) -> Result<Ty, String> {
+        if self
+            .struct_scopes
+            .last()
+            .is_some_and(|scope| scope.contains_key(name))
+        {
+            return Err(format!("struct '{name}' is already defined in this scope"));
+        }
         let mut offset = 0;
         let mut resolved = Vec::with_capacity(fields.len());
-        for (field, ty) in fields {
+        for (field, ty, precision) in fields {
             let start = offset;
             offset += ty.lanes();
             resolved.push(StructField {
                 name: field,
                 ty,
                 offset: start,
+                precision,
             });
         }
         let lanes = u8::try_from(offset)
@@ -726,18 +746,30 @@ impl Builder {
             fields: resolved,
             lanes: offset,
         });
+        if let Some(scope) = self.struct_scopes.last_mut() {
+            scope.insert(name.to_string(), id);
+        }
         Ok(Ty::Struct { id, lanes })
     }
 
     pub fn struct_named(&self, name: &str) -> Option<Ty> {
-        self.structs
+        let visible = self
+            .struct_scopes
+            .get(self.scope_floor..)
+            .unwrap_or(&[])
             .iter()
-            .enumerate()
-            .find(|(_, d)| d.name == name)
-            .map(|(id, d)| Ty::Struct {
-                id: id as u16,
-                lanes: d.lanes as u8,
-            })
+            .rev();
+        let global = (self.scope_floor > 0)
+            .then(|| self.struct_scopes.first())
+            .flatten();
+        let id = visible
+            .chain(global)
+            .find_map(|scope| scope.get(name).copied())?;
+        let def = self.structs.get(id as usize)?;
+        Some(Ty::Struct {
+            id,
+            lanes: def.lanes as u8,
+        })
     }
 
     pub fn struct_def(&self, ty: &Ty) -> Option<&StructDef> {
@@ -850,6 +882,12 @@ impl Builder {
             Ty::Struct { .. } => return self.construct_struct(ty, args),
             Ty::Array { elem, len } => return self.construct_array(elem, *len, args),
             _ => {}
+        }
+        if matches!(ty, Ty::Mat { .. })
+            && args.len() > 1
+            && args.iter().any(|arg| matches!(arg.ty, Ty::Mat { .. }))
+        {
+            return Err(err_matrix_ctor_matrix_arg(ty));
         }
         let kind = ty.kind();
         if let [arg] = args {
@@ -1269,6 +1307,9 @@ impl Builder {
         if v.ty.kind() == Kind::Bool {
             return Err(err_negate_bool());
         }
+        if matches!(v.ty, Ty::Struct { .. } | Ty::Array { .. }) {
+            return Err(err_negate_aggregate(&v.ty));
+        }
         Ok(self.unary(v, |dst, src| Op::Neg { dst, src }))
     }
 
@@ -1278,8 +1319,11 @@ impl Builder {
         }
         if op == Arith::Mul {
             match (&a.ty, &b.ty) {
-                (Ty::Mat { cols: n, rows: m }, Ty::Mat { cols: n2, rows: m2 }) if n == m2 => {
-                    return self.mat_mul(a, b, *n, *m, *n2);
+                (Ty::Mat { cols: n, rows: m }, Ty::Mat { cols: n2, rows: m2 }) => {
+                    if n == m2 {
+                        return self.mat_mul(a, b, *n, *m, *n2);
+                    }
+                    return Err(err_matrix_mul(&a.ty, &b.ty));
                 }
                 (Ty::Mat { cols: n, rows: m }, Ty::Vec(_, k)) if k == n => {
                     return Ok(self.mat_vec(a, b, *n, *m))
@@ -1796,6 +1840,24 @@ fn err_repeated_swizzle(selector: &str) -> String {
 #[inline(never)]
 fn err_negate_bool() -> String {
     "cannot negate a bool".into()
+}
+
+#[cold]
+#[inline(never)]
+fn err_negate_aggregate(ty: &Ty) -> String {
+    format!("cannot negate {ty}")
+}
+
+#[cold]
+#[inline(never)]
+fn err_matrix_mul(a: &Ty, b: &Ty) -> String {
+    format!("cannot multiply {a} by {b}")
+}
+
+#[cold]
+#[inline(never)]
+fn err_matrix_ctor_matrix_arg(ty: &Ty) -> String {
+    format!("{ty} constructor can take a matrix only as its single argument")
 }
 
 #[cold]

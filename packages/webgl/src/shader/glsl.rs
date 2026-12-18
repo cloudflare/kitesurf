@@ -17,7 +17,7 @@ mod tests;
 use crate::shader::builtins::SamplerKind;
 use crate::shader::codegen::{Arith, Binding, Builder, Cmp, Kind, Origin, Place, Ty, Val};
 use crate::shader::ir::{
-    builtin_id, frag_out, vert_out, AttribDesc, BitOp, GlApi, GlType, Op, RawShader,
+    builtin_id, frag_out, vert_out, AttribDesc, BitOp, GlApi, GlType, Op, Precision, RawShader,
     ShaderReflection, ShaderStage, UniformDesc, VaryingDesc, MAX_ATTRIB_SLOTS, MAX_MRT_OUTPUTS,
     MAX_SAMPLERS, MAX_VARYING_SLOTS,
 };
@@ -360,6 +360,32 @@ pub(crate) struct Qualifiers {
     pub invariant: bool,
     pub location: Option<u32>,
     pub std140: bool,
+    pub precision: Option<Precision>,
+}
+
+/// Default precision qualifiers in the current scope, copied on each nested block.
+#[derive(Clone, Copy)]
+pub(crate) struct PrecisionDefaults {
+    pub(super) float: Option<Precision>,
+    pub(super) int: Option<Precision>,
+    pub(super) samplers: [Option<Precision>; 16],
+}
+
+impl PrecisionDefaults {
+    fn for_stage(stage: ShaderStage) -> Self {
+        let (float, int) = match stage {
+            ShaderStage::Vertex => (Some(Precision::Highp), Some(Precision::Highp)),
+            ShaderStage::Fragment => (None, Some(Precision::Mediump)),
+        };
+        let mut samplers = [None; 16];
+        samplers[SamplerKind::Tex2D as usize] = Some(Precision::Lowp);
+        samplers[SamplerKind::Cube as usize] = Some(Precision::Lowp);
+        Self {
+            float,
+            int,
+            samplers,
+        }
+    }
 }
 
 /// The suffix on a declarator: no array, a sized array, or `[]` (length from the initializer).
@@ -445,6 +471,10 @@ pub(crate) struct Compiler {
     pub unroll_tokens_remaining: usize,
     /// Reusable call-argument buffers, one per nested call depth.
     pub(super) arg_pool: Vec<Vec<Val>>,
+    /// Default precision stack; one entry for the global scope, pushed on each block.
+    pub(super) precisions: Vec<PrecisionDefaults>,
+    /// Registers that carry the result of a `void` function call used as an expression.
+    pub(super) void_regs: Vec<u16>,
 }
 
 impl Compiler {
@@ -490,6 +520,51 @@ impl Compiler {
             depth: 0,
             unroll_tokens_remaining: UNROLL_TOKEN_BUDGET,
             arg_pool: Vec::new(),
+            precisions: vec![PrecisionDefaults::for_stage(stage)],
+            void_regs: Vec::new(),
+        }
+    }
+
+    pub(super) fn push_precision_scope(&mut self) {
+        let next = *self
+            .precisions
+            .last()
+            .expect("a compiler always has a global precision scope");
+        self.precisions.push(next);
+    }
+
+    pub(super) fn pop_precision_scope(&mut self) {
+        if self.precisions.len() > 1 {
+            self.precisions.pop();
+        }
+    }
+
+    pub(super) fn current_precision(&self) -> &PrecisionDefaults {
+        self.precisions
+            .last()
+            .expect("a compiler always has a global precision scope")
+    }
+
+    pub(super) fn current_precision_mut(&mut self) -> &mut PrecisionDefaults {
+        self.precisions
+            .last_mut()
+            .expect("a compiler always has a global precision scope")
+    }
+
+    pub(super) fn is_void_value(&self, v: &Val) -> bool {
+        v.lanes().iter().any(|lane| self.void_regs.contains(lane))
+    }
+
+    /// True when `ty` is an array or a struct containing an array field, recursively.
+    pub(super) fn type_contains_array(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Array { .. } => true,
+            Ty::Struct { .. } => self.b.struct_def(ty).is_some_and(|def| {
+                def.fields
+                    .iter()
+                    .any(|field| self.type_contains_array(&field.ty))
+            }),
+            _ => false,
         }
     }
 
@@ -653,6 +728,11 @@ impl Compiler {
             // Recomputed from `ops` by `optimize_and_verify` and `RawShader::unoptimized`.
             needs_quad_neighbours: false,
             writes_frag_depth: self.writes_frag_depth,
+            glsl_version: if self.version == Version::Essl300 {
+                300
+            } else {
+                100
+            },
         }
     }
 

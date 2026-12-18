@@ -28,11 +28,6 @@ pub(super) fn validate_user_ident(name: &str, version: Version) -> Result<(), St
             "identifier '{name}' uses a prefix reserved by GLSL or WebGL"
         ));
     }
-    if name.contains("__") {
-        return Err(format!(
-            "identifier '{name}' is reserved: names may not contain two consecutive underscores"
-        ));
-    }
     if is_es1_keyword(name)
         || is_es1_reserved(name)
         || (version == Version::Essl300 && (is_es3_keyword(name) || is_es3_reserved(name)))

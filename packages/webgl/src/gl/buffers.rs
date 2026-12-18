@@ -385,7 +385,11 @@ impl GlContext {
             return 0;
         }
         let id = self.alloc_id();
-        self.vaos.insert(id, VertexArray::default());
+        let mut vao = VertexArray::default();
+        for (attrib, generic) in vao.attribs.iter_mut().zip(self.generic_attribs.iter()) {
+            attrib.generic = *generic;
+        }
+        self.vaos.insert(id, vao);
         id
     }
 
@@ -518,6 +522,11 @@ impl GlContext {
             return;
         }
         let buffer = self.bound_array_buffer;
+        let generic = self
+            .generic_attribs
+            .get(loc as usize)
+            .copied()
+            .unwrap_or(VertexAttrib::DEFAULT.generic);
         match self.current_vao_attrib_mut(loc) {
             Some(attrib) => {
                 *attrib = VertexAttrib {
@@ -530,7 +539,7 @@ impl GlContext {
                     divisor: attrib.divisor,
                     buffer,
                     integer: kind == AttribPointer::Integer,
-                    generic: attrib.generic,
+                    generic,
                 };
             }
             None => self.set_error(constants::INVALID_VALUE),
@@ -545,9 +554,17 @@ impl GlContext {
     }
 
     pub fn vertex_attrib_4f(&mut self, loc: u32, x: f32, y: f32, z: f32, w: f32) {
-        match self.current_vao_attrib_mut(loc) {
-            Some(attrib) => attrib.generic = [x, y, z, w],
-            None => self.set_error(constants::INVALID_VALUE),
+        if loc as usize >= MAX_VERTEX_ATTRIBS {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let value = [x, y, z, w];
+        self.generic_attribs[loc as usize] = value;
+        // Generic values are context state; keep the legacy per-VAO field readable by
+        // `getVertexAttrib` in sync and invalidate resolved-attribute caches.
+        for vao in self.vaos.values_mut() {
+            vao.attribs[loc as usize].generic = value;
+            vao.layout_gen = vao.layout_gen.wrapping_add(1);
         }
     }
 

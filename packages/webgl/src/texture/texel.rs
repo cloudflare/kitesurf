@@ -996,10 +996,21 @@ pub(super) fn lerp_lane4_splat(a: Lane4, b: Lane4, f: Lane4) -> Lane4 {
     a.add(b.sub(a).mul(f))
 }
 
+/// Clamps a fetched float depth to `[0, 1]` before a shadow compare; NaN stays NaN.
+#[inline(always)]
+pub(super) fn clamp_depth_for_compare(depth: f32) -> f32 {
+    if depth.is_nan() {
+        depth
+    } else {
+        depth.clamp(0.0, 1.0)
+    }
+}
+
 /// Outlined texel compare on bit-encoded inputs.
 #[inline(never)]
 pub(super) fn compare_depth_bits(func: u32, depth_bits: u32, ref_bits: u32) -> u32 {
-    (compare_pass(func, f32::from_bits(depth_bits), f32::from_bits(ref_bits)) != 0.0) as u32
+    let depth = clamp_depth_for_compare(f32::from_bits(depth_bits));
+    (compare_pass(func, depth, f32::from_bits(ref_bits)) != 0.0) as u32
 }
 
 /// Outlined 2x2 shadow PCF blend on bit-encoded inputs.

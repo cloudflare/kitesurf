@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::shader::ir::{
-    vert_out, AttribDesc, GlType, Op, RawShader, ShaderReflection, ShaderStage, VaryingDesc,
-    MAX_VARYING_SLOTS,
+    vert_out, AttribDesc, GlType, Op, Precision, RawShader, ShaderReflection, ShaderStage,
+    VaryingDesc, MAX_VARYING_SLOTS,
 };
 use crate::shader::opt;
 
@@ -136,6 +136,8 @@ pub struct LinkedUniform {
     pub array_stride: u16,
     /// True when the uniform is a `std140` uniform-block member.
     pub is_std140: bool,
+    /// Resolved precision, compared across stages during linking.
+    pub precision: Option<Precision>,
 }
 
 /// One vertex attribute with its final location.
@@ -201,6 +203,9 @@ pub fn link_raw_capturing(
         ok = false;
     } else if program.fs.stage != ShaderStage::Fragment {
         error.push_str("the second stage must be a fragment shader");
+        ok = false;
+    } else if program.vs.reflection.glsl_version != program.fs.reflection.glsl_version {
+        error.push_str("vertex and fragment shaders use different GLSL ES versions");
         ok = false;
     }
     if ok {
@@ -665,6 +670,7 @@ fn merge_uniforms(
             block_name: u.block_name.clone(),
             array_stride: u.array_stride,
             is_std140: u.is_std140,
+            precision: u.precision,
         });
     }
     for u in &fs.reflection.uniforms {
@@ -677,6 +683,14 @@ fn merge_uniforms(
                     "uniform '",
                     &u.name,
                     "' has different types in the two stages",
+                );
+            }
+            if existing.precision != u.precision {
+                return set_error_named(
+                    err,
+                    "uniform '",
+                    &u.name,
+                    "' has different precision in the two stages",
                 );
             }
             existing.fs_offset = Some(u.offset);
@@ -703,6 +717,7 @@ fn merge_uniforms(
                 block_name: u.block_name.clone(),
                 array_stride: u.array_stride,
                 is_std140: u.is_std140,
+                precision: u.precision,
             });
         }
     }

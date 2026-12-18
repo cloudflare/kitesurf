@@ -93,6 +93,7 @@ impl GlContext {
     /// attributes directly. `None` means an enabled attribute has a missing or deleted buffer.
     pub(super) fn resolve_active_attribs<'a>(
         buffers: &'a IdMap<BufferObject>,
+        generic_attribs: &[[f32; 4]; MAX_VERTEX_ATTRIBS],
         vao: &VertexArray,
         active: &[(u32, u32)],
         per_vertex: &mut [ResolvedAttrib],
@@ -125,7 +126,10 @@ impl GlContext {
             let resolved = ResolvedAttrib {
                 slot: slot as usize,
                 enabled: attrib.enabled,
-                generic: attrib.generic,
+                generic: generic_attribs
+                    .get(loc)
+                    .copied()
+                    .unwrap_or(VertexAttrib::DEFAULT.generic),
                 data_index: total as u8,
                 size,
                 comp_size,
@@ -1735,7 +1739,7 @@ impl GlContext {
         }
         // The synced stage uniforms already include every UBO the VS reads.
         key.write_f32s(&program.vs_uniforms);
-        for attrib in &vao.attribs {
+        for (loc, attrib) in vao.attribs.iter().enumerate() {
             if attrib.enabled {
                 key.write_u64(1);
                 let size_ty = (attrib.size as u32 as u64) | ((attrib.ty as u64) << 32);
@@ -1757,10 +1761,13 @@ impl GlContext {
                 key.write_u64(version);
             } else {
                 key.write_u64(0);
-                let lo = attrib.generic[0].to_bits() as u64
-                    | ((attrib.generic[1].to_bits() as u64) << 32);
-                let hi = attrib.generic[2].to_bits() as u64
-                    | ((attrib.generic[3].to_bits() as u64) << 32);
+                let generic = self
+                    .generic_attribs
+                    .get(loc)
+                    .copied()
+                    .unwrap_or(VertexAttrib::DEFAULT.generic);
+                let lo = generic[0].to_bits() as u64 | ((generic[1].to_bits() as u64) << 32);
+                let hi = generic[2].to_bits() as u64 | ((generic[3].to_bits() as u64) << 32);
                 key.write_u64(lo);
                 key.write_u64(hi);
             }
@@ -1915,6 +1922,9 @@ impl GlContext {
             bound_sampler: &self.bound_samplers,
             nearest_mips: self.quality.bilinear_mipmaps,
             webgl2: self.api == GlApi::WebGl2,
+            api: self.api,
+            oes_texture_float_linear: self.enabled_extensions.oes_texture_float_linear,
+            oes_texture_half_float_linear: self.enabled_extensions.oes_texture_half_float_linear,
         };
         let mut mask = 0u8;
         for (slots, targets, units) in [
@@ -1987,6 +1997,9 @@ impl GlContext {
             bound_sampler: &self.bound_samplers,
             nearest_mips: self.quality.bilinear_mipmaps,
             webgl2: self.api == GlApi::WebGl2,
+            api: self.api,
+            oes_texture_float_linear: self.enabled_extensions.oes_texture_float_linear,
+            oes_texture_half_float_linear: self.enabled_extensions.oes_texture_half_float_linear,
         };
         let mut count = 0usize;
         for (slots, targets, units) in [
@@ -2218,6 +2231,9 @@ impl GlContext {
             bound_sampler: &self.bound_samplers,
             nearest_mips: self.quality.bilinear_mipmaps,
             webgl2: self.api == GlApi::WebGl2,
+            api: self.api,
+            oes_texture_float_linear: self.enabled_extensions.oes_texture_float_linear,
+            oes_texture_half_float_linear: self.enabled_extensions.oes_texture_half_float_linear,
         };
         let fs_storage;
         let fs_sampler_set: &BoundSamplers<'_> = if program.fs_sampler_slots.is_empty() {
@@ -2340,6 +2356,7 @@ impl GlContext {
         } else {
             let Some(counts) = Self::resolve_active_attribs(
                 &self.buffers,
+                &self.generic_attribs,
                 vao,
                 &self.active_locs,
                 self.per_vertex_attribs.as_mut(),

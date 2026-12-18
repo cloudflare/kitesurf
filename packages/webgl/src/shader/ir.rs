@@ -229,6 +229,14 @@ pub struct AttribDesc {
     pub slot_start: u16,
 }
 
+/// A GLSL precision qualifier. Booleans and structs have no precision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Precision {
+    Lowp,
+    Mediump,
+    Highp,
+}
+
 /// Reflected uniform declaration (including flattened struct fields and uniform arrays).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UniformDesc {
@@ -248,6 +256,8 @@ pub struct UniformDesc {
     pub array_stride: u16,
     /// True for a member of a `std140` uniform block, whose matrix columns are also strided.
     pub is_std140: bool,
+    /// Resolved precision; `None` for boolean or struct uniforms.
+    pub precision: Option<Precision>,
 }
 
 /// Reflected varying (vertex output / fragment input).
@@ -303,6 +313,8 @@ pub struct ShaderReflection {
     pub needs_quad_neighbours: bool,
     /// True when the fragment shader writes `gl_FragDepth` / `gl_FragDepthEXT`.
     pub writes_frag_depth: bool,
+    /// GLSL ES language version the stage was compiled as (`100` or `300`).
+    pub glsl_version: u16,
 }
 
 /// True when `ops` reads 2x2 quad neighbours: `dFdx`/`dFdy`/`fwidth` and the implicit-LOD

@@ -6,6 +6,33 @@
 
 use super::prelude::*;
 
+/// True for `CONSTANT_COLOR` or `ONE_MINUS_CONSTANT_COLOR`.
+fn is_constant_color(factor: crate::target::BlendFactor) -> bool {
+    matches!(
+        factor,
+        crate::target::BlendFactor::ConstantColor
+            | crate::target::BlendFactor::OneMinusConstantColor
+    )
+}
+
+/// True for `CONSTANT_ALPHA` or `ONE_MINUS_CONSTANT_ALPHA`.
+fn is_constant_alpha(factor: crate::target::BlendFactor) -> bool {
+    matches!(
+        factor,
+        crate::target::BlendFactor::ConstantAlpha
+            | crate::target::BlendFactor::OneMinusConstantAlpha
+    )
+}
+
+/// WebGL §6.13 rejects mixing constant color and constant alpha in the RGB blend pair.
+fn rejects_constant_color_alpha(
+    src: crate::target::BlendFactor,
+    dst: crate::target::BlendFactor,
+) -> bool {
+    (is_constant_color(src) && is_constant_alpha(dst))
+        || (is_constant_alpha(src) && is_constant_color(dst))
+}
+
 impl GlContext {
     pub(super) fn cap_bit_for(api: GlApi, cap: u32) -> Option<u16> {
         let bit = match cap {
@@ -124,6 +151,7 @@ impl GlContext {
         if self.depth_range != next {
             self.depth_range = next;
             self.draw_state_dirty = true;
+            self.sync_builtin_uniforms();
         }
     }
 
@@ -446,6 +474,10 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if rejects_constant_color_alpha(src, dst) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         let blend = &mut self.blend_state;
         if blend.src_rgb != src
             || blend.dst_rgb != dst
@@ -480,6 +512,10 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
+        if rejects_constant_color_alpha(srgb, drgb) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         let blend = &mut self.blend_state;
         if blend.src_rgb != srgb
             || blend.dst_rgb != drgb
@@ -1089,15 +1125,39 @@ mod tests {
         assert!(ctx.draw_state.force_opaque_alpha);
         assert_eq!(ctx.draw_state.draw_buffers, [Some(0), None, None, None]);
 
-        // Resize resets the viewport and scissor boxes; a display cap rescales them.
+        // Resize preserves the logical viewport and scissor boxes; a display cap rescales them.
         ctx.resize(4, 4).expect("resize");
         expect_change(&mut ctx, "resize");
-        assert_eq!(ctx.draw_state.viewport.w, 4);
+        assert_eq!(
+            ctx.get_parameter(constants::VIEWPORT),
+            ParameterValue::Ints(vec![1, 2, 4, 4])
+        );
+        assert_eq!(
+            ctx.get_parameter(constants::SCISSOR_BOX),
+            ParameterValue::Ints(vec![0, 1, 2, 3])
+        );
+        assert_eq!(
+            ctx.draw_state.viewport,
+            Rect {
+                x: 1,
+                y: 2,
+                w: 4,
+                h: 4
+            }
+        );
         ctx.set_quality(GlQuality::balanced());
         ctx.resize(8, 8).expect("resize");
         refresh_checked(&mut ctx);
         ctx.set_display_size(4, 4);
         expect_change(&mut ctx, "display cap");
-        assert_eq!(ctx.draw_state.viewport.w, 4);
+        assert_eq!(
+            ctx.draw_state.viewport,
+            Rect {
+                x: 0,
+                y: 1,
+                w: 2,
+                h: 2
+            }
+        );
     }
 }

@@ -5,7 +5,7 @@
 //! Textures, mipmaps, wrap/filter modes, and cube-map sampling.
 
 use crate::math::{Lane16, Lane4};
-use crate::shader::ir::{TextureSampler, MAX_SAMPLERS};
+use crate::shader::ir::{GlApi, TextureSampler, MAX_SAMPLERS};
 use std::rc::Rc;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]

@@ -214,7 +214,18 @@ impl Compiler {
                 self.advance();
                 let rhs = self.assign()?;
                 match op {
-                    AssignOp::Plain => self.b.store(&place, &rhs)?,
+                    AssignOp::Plain => {
+                        if self.version == Version::Essl100
+                            && matches!(place.ty(), Ty::Struct { .. })
+                            && self.type_contains_array(&place.ty())
+                        {
+                            return Err(
+                                "a struct containing an array cannot be assigned in GLSL ES 1.00"
+                                    .into(),
+                            );
+                        }
+                        self.b.store(&place, &rhs)?
+                    }
                     AssignOp::Arith(Arith::Rem) => {
                         let current = self.b.load(&place)?;
                         let v = self.remainder(&current, &rhs)?;
@@ -393,10 +404,20 @@ impl Compiler {
             return self.lazy_ternary(cond);
         }
         let t = self.expr()?;
+        self.reject_ternary_aggregate(&t.ty)?;
         self.toks.expect(&Tok::Colon)?;
         let f = self.assign()?;
+        self.reject_ternary_aggregate(&f.ty)?;
         let v = self.b.select(&cond, &t, &f)?;
         Ok(self.keep_unsigned(v, &[&t, &f]))
+    }
+
+    /// Rejects arrays and structs containing arrays as ternary operands.
+    fn reject_ternary_aggregate(&self, ty: &Ty) -> Result<(), String> {
+        if self.type_contains_array(ty) {
+            return Err(format!("'?:' cannot operate on {ty}"));
+        }
+        Ok(())
     }
 
     /// True when either arm of the ternary at the cursor calls a user function, samples a
@@ -486,12 +507,14 @@ impl Compiler {
     fn lazy_ternary(&mut self, cond: Val) -> Result<Val, String> {
         let mut branch = self.b.begin_if(cond.lane(0));
         let t = self.expr()?;
+        self.reject_ternary_aggregate(&t.ty)?;
         let dst = self.b.alloc(&t.ty);
         let then_place = self.b.place_of(&dst);
         self.b.store(&then_place, &t)?;
         self.toks.expect(&Tok::Colon)?;
         self.b.begin_else(&mut branch);
         let f = self.assign()?;
+        self.reject_ternary_aggregate(&f.ty)?;
         let same_type = f.ty == dst.ty;
         let else_val = if same_type {
             let else_place = self.b.place_of(&dst);
@@ -661,6 +684,9 @@ impl Compiler {
             if lhs.ty != rhs.ty {
                 return Err(err_compare_types(&lhs.ty, &rhs.ty));
             }
+            if self.type_contains_array(&lhs.ty) {
+                return Err(format!("'==' and '!=' cannot compare {}", lhs.ty));
+            }
             let lanes = self.b.compare(cmp, &lhs, &rhs)?;
             lhs = self.reduce(&lanes, cmp == Cmp::Eq)?;
         }
@@ -788,7 +814,12 @@ impl Compiler {
             }
             2 => {
                 self.advance();
-                self.unary()
+                let v = self.unary()?;
+                if matches!(v.ty, Ty::Struct { .. } | Ty::Array { .. }) || v.ty.kind() == Kind::Bool
+                {
+                    return Err(format!("unary '+' cannot be applied to {}", v.ty));
+                }
+                Ok(v)
             }
             3 => {
                 self.advance();
@@ -952,6 +983,10 @@ impl Compiler {
         };
         self.toks.expect(&Tok::LParen)?;
         let args = self.value_args()?;
+        if args.iter().any(|arg| self.is_void_value(arg)) {
+            self.recycle_args(args);
+            return Err("a void function call cannot be used as a constructor argument".into());
+        }
         let len = len.unwrap_or(args.len() as u32);
         if len == 0 || len > MAX_ARRAY_LEN {
             self.recycle_args(args);
@@ -1004,6 +1039,10 @@ impl Compiler {
     fn call(&mut self, name: &str, line: u32) -> Result<Val, String> {
         if let Some(ty) = self.try_type_named(name)? {
             let args = self.value_args()?;
+            if args.iter().any(|arg| self.is_void_value(arg)) {
+                self.recycle_args(args);
+                return Err("a void function call cannot be used as a constructor argument".into());
+            }
             let v = match self.b.construct(&ty, &args) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1314,8 +1353,14 @@ impl Compiler {
                 .ok_or_else(|| err_no_overload_arity(name, count))?
         };
         let result = self.inline(&f, args)?;
-        // A void call used as a value is caught by its consumer's type check.
-        let v = result.unwrap_or_else(|| self.b.const_bool(false));
+        let v = match result {
+            Some(v) => v,
+            None => {
+                let v = self.b.alloc(&Ty::BOOL);
+                self.void_regs.push(v.lane(0));
+                v
+            }
+        };
         if f.ret_unsigned {
             self.mark_fresh_unsigned(&v);
         } else if f.ret.is_some_and(|ty| ty.kind() == Kind::Int) {

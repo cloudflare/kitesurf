@@ -71,6 +71,9 @@ pub(super) struct SamplerSources<'a> {
     pub(super) bound_sampler: &'a [u32; MAX_SAMPLERS],
     pub(super) nearest_mips: bool,
     pub(super) webgl2: bool,
+    pub(super) api: GlApi,
+    pub(super) oes_texture_float_linear: bool,
+    pub(super) oes_texture_half_float_linear: bool,
 }
 
 impl<'a> SamplerSources<'a> {
@@ -117,6 +120,11 @@ impl<'a> SamplerSources<'a> {
             } else {
                 texture.sampler
             };
+            // A sampler uses linear filtering for mag LINEAR or min LINEAR/NEAREST_MIPMAP_LINEAR/
+            // LINEAR_MIPMAP_NEAREST/LINEAR_MIPMAP_LINEAR.
+            let linear_filtering = effective.mag_filter == FilterMode::Linear
+                || effective.min_filter == FilterMode::Linear
+                || effective.mip_filter == MipFilterMode::Linear;
             // `balanced` lowers the sampler copy only: the stored state still reports the
             // spec-exact `LINEAR_MIPMAP_LINEAR` from `getTexParameter`, and a `LINEAR`
             // mip blend becomes a nearest-mip tap (4 taps instead of 8).
@@ -125,6 +133,16 @@ impl<'a> SamplerSources<'a> {
             }
             // An incomplete texture samples `(0, 0, 0, 1)`, so leave its unit unbound.
             if !texture.is_complete_with_sampler(&effective, self.webgl2) {
+                continue;
+            }
+            if linear_filtering
+                && !texture.linear_filter_complete(
+                    &effective,
+                    self.api,
+                    self.oes_texture_float_linear,
+                    self.oes_texture_half_float_linear,
+                )
+            {
                 continue;
             }
             out.bind(slot, texture, effective);

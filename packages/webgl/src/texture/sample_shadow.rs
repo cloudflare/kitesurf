@@ -9,6 +9,9 @@ use crate::shader::ir::FastShadowUnit;
 /// the comparison is `D_ref op D_t`, so `ref_z` is the left operand and the
 /// stored depth the right one (`LEQUAL` is lit when `ref_z <= depth`).
 pub(super) fn compare_pass(func: u32, depth: f32, ref_z: f32) -> f32 {
+    if depth.is_nan() {
+        return 0.0;
+    }
     let pass = match func {
         0x0200 => false,
         0x0201 => ref_z < depth,
@@ -26,10 +29,11 @@ pub(super) fn compare_pass(func: u32, depth: f32, ref_z: f32) -> f32 {
     }
 }
 
-/// Evaluates one shadow-comparison sample on `level` at `layer_offset` texels.
+/// Evaluates one shadow-comparison sample on `level` at `layer_offset` texels with an
+/// explicit filter, so mip selection can apply the mag or min filter per level.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn sample_shadow_level(
+fn sample_shadow_level_with_linear(
     level: &MipLevel,
     w: u32,
     h: u32,
@@ -37,6 +41,7 @@ fn sample_shadow_level(
     state: &SamplerState,
     wrap_s: WrapMode,
     wrap_t: WrapMode,
+    linear: bool,
     u_bits: u32,
     v_bits: u32,
     ref_bits: u32,
@@ -56,7 +61,6 @@ fn sample_shadow_level(
         0x0203
     };
     let depth_at = |x: usize, y: usize| read_depth_bits(level, layer_offset + y * w as usize + x);
-    let linear = state.min_filter == FilterMode::Linear || state.mag_filter == FilterMode::Linear;
     if linear {
         let (x0, x1, fx_bits) = wrap_coord_bits(u_bits, w, wrap_s);
         let (y0, y1, fy_bits) = wrap_coord_bits(v_bits, h, wrap_t);
@@ -70,6 +74,71 @@ fn sample_shadow_level(
         let yi = wrap_nearest_bits(v_bits, h, wrap_t);
         compare_depth_bits(func, depth_at(xi, yi), ref_bits) as f32
     }
+}
+
+/// Evaluates one single-level shadow-comparison sample, using the legacy linear rule when
+/// either filter is linear.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_shadow_level(
+    level: &MipLevel,
+    w: u32,
+    h: u32,
+    layer_offset: usize,
+    state: &SamplerState,
+    wrap_s: WrapMode,
+    wrap_t: WrapMode,
+    u_bits: u32,
+    v_bits: u32,
+    ref_bits: u32,
+) -> f32 {
+    let linear = state.min_filter == FilterMode::Linear || state.mag_filter == FilterMode::Linear;
+    sample_shadow_level_with_linear(
+        level,
+        w,
+        h,
+        layer_offset,
+        state,
+        wrap_s,
+        wrap_t,
+        linear,
+        u_bits,
+        v_bits,
+        ref_bits,
+    )
+}
+
+/// Per-quad mip plan for an implicit-LOD shadow lookup.
+#[derive(Clone, Copy)]
+struct ShadowMipPlan {
+    lo: usize,
+    hi: usize,
+    frac: f32,
+    linear: bool,
+}
+
+impl ShadowMipPlan {
+    fn new(state: &SamplerState, lod: f32, max: usize) -> Self {
+        let mag = !lod.is_finite() || lod <= 0.0;
+        let linear = if mag {
+            state.mag_filter == FilterMode::Linear
+        } else {
+            state.min_filter == FilterMode::Linear
+        };
+        let (lo, hi, frac) = mip_levels(lod, state.mip_filter, max);
+        Self {
+            lo,
+            hi,
+            frac,
+            linear,
+        }
+    }
+}
+
+/// True when `state` samples a multi-level mip chain for this shadow texture window.
+#[inline(always)]
+fn shadow_mip_active(state: &SamplerState, window: &[MipLevel]) -> bool {
+    state.mip_filter != MipFilterMode::None && window.len() > 1
 }
 
 /// `sampler2DShadow`: one lane's comparison, with 2x2 PCF when the filter is `LINEAR`.
@@ -101,6 +170,17 @@ pub(super) fn sample_shadow_lane(
     )
 }
 
+/// Selects a prepared layer index for one `sampler2DArrayShadow` lane.
+#[inline(always)]
+fn array_shadow_layer(l: f32, layers: u32) -> usize {
+    let max_layer = (layers.max(1) - 1) as f32;
+    if l.is_finite() {
+        (l + 0.5).floor().clamp(0.0, max_layer) as usize
+    } else {
+        0
+    }
+}
+
 /// `samplerCubeShadow`: projects each active direction to its cube face and compares depth.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -123,30 +203,95 @@ pub(super) fn sample_cube_shadow_16_impl(
         let ys = y.0[q].to_f32s();
         let zs = z.0[q].to_f32s();
         let rs = ref_z.0[q].to_f32s();
+        let mut faces = [0usize; 4];
+        let mut ss = [0.5f32; 4];
+        let mut ts = [0.5f32; 4];
+        for lane in 0..4 {
+            let (face, s, t) = cube_face(xs[lane], ys[lane], zs[lane]);
+            faces[lane] = face;
+            ss[lane] = s;
+            ts[lane] = t;
+        }
+        let first = (mask.trailing_zeros() as usize) & 3;
+        let lod = if state.mip_filter != MipFilterMode::None {
+            tex.level_window(faces[first], state)
+                .and_then(|(window, (w, h))| {
+                    (w != 0 && h != 0 && window.len() > 1).then(|| {
+                        let s_lane = Lane4::from_f32s(ss[0], ss[1], ss[2], ss[3]);
+                        let t_lane = Lane4::from_f32s(ts[0], ts[1], ts[2], ts[3]);
+                        state.implicit_lod(s_lane, t_lane, w, h)
+                    })
+                })
+        } else {
+            None
+        };
         let mut vals = [0.0f32; 4];
         for lane in 0..4 {
             if mask & (1 << lane) == 0 {
                 continue;
             }
-            let (face, u, v) = cube_face(xs[lane], ys[lane], zs[lane]);
-            let Some((window, (w, h))) = tex.level_window(face, state) else {
+            let Some((window, _)) = tex.level_window(faces[lane], state) else {
                 continue;
             };
-            let Some(level) = window.first() else {
-                continue;
+            let (u_bits, v_bits, ref_bits) =
+                (ss[lane].to_bits(), ts[lane].to_bits(), rs[lane].to_bits());
+            vals[lane] = match lod {
+                Some(lod) if window.len() > 1 => {
+                    let plan = ShadowMipPlan::new(state, lod, window.len() - 1);
+                    let Some(level) = window.get(plan.lo) else {
+                        continue;
+                    };
+                    let mut value = sample_shadow_level_with_linear(
+                        level,
+                        level.width,
+                        level.height,
+                        0,
+                        state,
+                        WrapMode::ClampToEdge,
+                        WrapMode::ClampToEdge,
+                        plan.linear,
+                        u_bits,
+                        v_bits,
+                        ref_bits,
+                    );
+                    if plan.hi != plan.lo {
+                        if let Some(high) = window.get(plan.hi) {
+                            let high_value = sample_shadow_level_with_linear(
+                                high,
+                                high.width,
+                                high.height,
+                                0,
+                                state,
+                                WrapMode::ClampToEdge,
+                                WrapMode::ClampToEdge,
+                                plan.linear,
+                                u_bits,
+                                v_bits,
+                                ref_bits,
+                            );
+                            value += (high_value - value) * plan.frac;
+                        }
+                    }
+                    value
+                }
+                _ => {
+                    let Some(level) = window.first() else {
+                        continue;
+                    };
+                    sample_shadow_level(
+                        level,
+                        level.width,
+                        level.height,
+                        0,
+                        state,
+                        WrapMode::ClampToEdge,
+                        WrapMode::ClampToEdge,
+                        u_bits,
+                        v_bits,
+                        ref_bits,
+                    )
+                }
             };
-            vals[lane] = sample_shadow_level(
-                level,
-                w,
-                h,
-                0,
-                state,
-                WrapMode::ClampToEdge,
-                WrapMode::ClampToEdge,
-                u.to_bits(),
-                v.to_bits(),
-                rs[lane].to_bits(),
-            );
         }
         *dst = Lane4::from_f32s(vals[0], vals[1], vals[2], vals[3]);
     }
@@ -168,12 +313,11 @@ pub(super) fn sample_2d_array_shadow_16_impl(
     let Some((window, (w, h))) = tex.level_window(0, state) else {
         return Lane16([Lane4::zero(); 4]);
     };
-    let Some(level) = window.first() else {
+    if w == 0 || h == 0 || window.is_empty() {
         return Lane16([Lane4::zero(); 4]);
-    };
-    let layers = level.depth.max(1);
-    let layer_stride = (w as usize).saturating_mul(h as usize);
-    let max_layer = (layers - 1) as f32;
+    }
+    let mip = shadow_mip_active(state, window);
+    let max = window.len() - 1;
     let mut out = [Lane4::zero(); 4];
     for (q, dst) in out.iter_mut().enumerate() {
         let mask = active.0[q].bitmask();
@@ -184,29 +328,80 @@ pub(super) fn sample_2d_array_shadow_16_impl(
         let vs = v.0[q].to_f32s();
         let ls = layer.0[q].to_f32s();
         let rs = ref_z.0[q].to_f32s();
+        let plan = mip.then(|| {
+            let lod = state.implicit_lod(u.0[q], v.0[q], w, h);
+            ShadowMipPlan::new(state, lod, max)
+        });
         let mut vals = [0.0f32; 4];
         for lane in 0..4 {
             if mask & (1 << lane) == 0 {
                 continue;
             }
-            let l = ls[lane];
-            let layer_idx = if l.is_finite() {
-                (l + 0.5).floor().clamp(0.0, max_layer) as usize
-            } else {
-                0
+            let (u_bits, v_bits, ref_bits) =
+                (us[lane].to_bits(), vs[lane].to_bits(), rs[lane].to_bits());
+            vals[lane] = match plan {
+                Some(plan) => {
+                    let Some(level) = window.get(plan.lo) else {
+                        continue;
+                    };
+                    let layer_idx = array_shadow_layer(ls[lane], level.depth);
+                    let layer_stride = (level.width as usize).saturating_mul(level.height as usize);
+                    let mut value = sample_shadow_level_with_linear(
+                        level,
+                        level.width,
+                        level.height,
+                        layer_idx.saturating_mul(layer_stride),
+                        state,
+                        state.wrap_s,
+                        state.wrap_t,
+                        plan.linear,
+                        u_bits,
+                        v_bits,
+                        ref_bits,
+                    );
+                    if plan.hi != plan.lo {
+                        if let Some(high) = window.get(plan.hi) {
+                            let high_layer = array_shadow_layer(ls[lane], high.depth);
+                            let high_stride =
+                                (high.width as usize).saturating_mul(high.height as usize);
+                            let high_value = sample_shadow_level_with_linear(
+                                high,
+                                high.width,
+                                high.height,
+                                high_layer.saturating_mul(high_stride),
+                                state,
+                                state.wrap_s,
+                                state.wrap_t,
+                                plan.linear,
+                                u_bits,
+                                v_bits,
+                                ref_bits,
+                            );
+                            value += (high_value - value) * plan.frac;
+                        }
+                    }
+                    value
+                }
+                None => {
+                    let Some(level) = window.first() else {
+                        continue;
+                    };
+                    let layer_idx = array_shadow_layer(ls[lane], level.depth);
+                    let layer_stride = (w as usize).saturating_mul(h as usize);
+                    sample_shadow_level(
+                        level,
+                        w,
+                        h,
+                        layer_idx.saturating_mul(layer_stride),
+                        state,
+                        state.wrap_s,
+                        state.wrap_t,
+                        u_bits,
+                        v_bits,
+                        ref_bits,
+                    )
+                }
             };
-            vals[lane] = sample_shadow_level(
-                level,
-                w,
-                h,
-                layer_idx.saturating_mul(layer_stride),
-                state,
-                state.wrap_s,
-                state.wrap_t,
-                us[lane].to_bits(),
-                vs[lane].to_bits(),
-                rs[lane].to_bits(),
-            );
         }
         *dst = Lane4::from_f32s(vals[0], vals[1], vals[2], vals[3]);
     }
@@ -223,11 +418,19 @@ pub(super) fn clamp_ref_lane(z: Lane4) -> Lane4 {
     Lane4::select(finite, clamped, zero)
 }
 
+/// Clamps four fetched float depths to `[0, 1]` before a shadow compare; NaN stays NaN.
+#[inline(always)]
+pub(super) fn clamp_depth_lane(depth: Lane4) -> Lane4 {
+    depth.max(Lane4::zero()).min(Lane4::splat_f32(1.0))
+}
+
 /// `compare_pass` over four lanes as 1.0/0.0 values, keeping `D_ref op D_t`.
 #[inline(always)]
 pub(super) fn shadow_compare_lane(func: u32, depth: Lane4, ref_z: Lane4) -> Lane4 {
+    let depth = clamp_depth_lane(depth);
     let zero = Lane4::zero();
     let one = Lane4::splat_f32(1.0);
+    let ordered = depth.eq(depth);
     let mask = match func {
         0x0200 => return zero,
         0x0201 => depth.gt(ref_z),
@@ -236,9 +439,9 @@ pub(super) fn shadow_compare_lane(func: u32, depth: Lane4, ref_z: Lane4) -> Lane
         0x0204 => depth.lt(ref_z),
         0x0205 => depth.ne(ref_z),
         0x0206 => depth.le(ref_z),
-        _ => return one,
+        _ => return Lane4::select(ordered, one, zero),
     };
-    Lane4::select(mask, one, zero)
+    Lane4::select(mask.and(ordered), one, zero)
 }
 
 /// Stored depth source of a shadow level, matching `read_depth_bits` per texel.
@@ -549,12 +752,14 @@ pub(super) fn sample_shadow_4quads<S: ShadowDepthSource>(
 /// branchless inside the quad loop.
 #[inline(always)]
 pub(super) fn shadow_compare_clamped_mask(lequal_mask: Lane4, depth: Lane4, refs: Lane4) -> Lane4 {
+    let depth = clamp_depth_lane(depth);
     depth.gt(refs).or(depth.eq(refs).and(lequal_mask))
 }
 
 /// `D_t op D_ref` compare for one quad, keeping a single predicted branch on the compare func.
 #[inline(always)]
 pub(super) fn shadow_compare_clamped(func: u32, depth: Lane4, refs: Lane4) -> Lane4 {
+    let depth = clamp_depth_lane(depth);
     let mask = if func == 0x0203 {
         depth.ge(refs)
     } else {
@@ -759,6 +964,9 @@ pub(super) fn resolve_fast_shadow<'a>(
         return None;
     }
     let (window, dims) = tex.level_window(0, state)?;
+    if shadow_mip_active(state, window) {
+        return None;
+    }
     let level = window.first()?;
     let (w, h) = dims;
     if w == 0 || h == 0 {
@@ -1024,6 +1232,167 @@ pub(super) type ShadowFastFn =
 pub(super) const SHADOW_FAST: [ShadowFastFn; 2] =
     [sample_shadow_depth_clamp_16, sample_2d_shadow_16_fast];
 
+/// Batched shadow comparison of one mip level with an explicit linear/nearest filter.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_2d_shadow_level_16(
+    state: &SamplerState,
+    level: &MipLevel,
+    linear: bool,
+    u: &Lane16,
+    v: &Lane16,
+    ref_z: &Lane16,
+    active: &Lane16,
+) -> Option<Lane16> {
+    let mut level_state = *state;
+    let filter = if linear {
+        FilterMode::Linear
+    } else {
+        FilterMode::Nearest
+    };
+    level_state.min_filter = filter;
+    level_state.mag_filter = filter;
+    let flipped;
+    let v_fast = if level.y_flipped() {
+        flipped = Lane16::splat_f32(1.0).sub(*v);
+        &flipped
+    } else {
+        v
+    };
+    let clamp = state.wrap_s == WrapMode::ClampToEdge && state.wrap_t == WrapMode::ClampToEdge;
+    let idx = usize::from(!clamp);
+    if let Some(result) = SHADOW_FAST[idx](&level_state, level, u, v_fast, ref_z, active) {
+        return Some(result);
+    }
+    SHADOW_FAST[idx ^ 1](&level_state, level, u, v_fast, ref_z, active)
+}
+
+/// Implicit-LOD `sampler2DShadow` batch over the sampler's reachable mip window.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_2d_shadow_mip_16(
+    window: &[MipLevel],
+    state: &SamplerState,
+    w: u32,
+    h: u32,
+    u: &Lane16,
+    v: &Lane16,
+    ref_z: &Lane16,
+    active: &Lane16,
+) -> Lane16 {
+    let max = window.len() - 1;
+    let mut plans = [ShadowMipPlan {
+        lo: 0,
+        hi: 0,
+        frac: 0.0,
+        linear: false,
+    }; 4];
+    let mut common: Option<(usize, usize, bool)> = None;
+    let mut uniform = true;
+    let mut any_active = false;
+    for (q, slot) in plans.iter_mut().enumerate() {
+        if active.0[q].bitmask() == 0 {
+            continue;
+        }
+        any_active = true;
+        let lod = state.implicit_lod(u.0[q], v.0[q], w, h);
+        let plan = ShadowMipPlan::new(state, lod, max);
+        *slot = plan;
+        let key = (plan.lo, plan.hi, plan.linear);
+        match common {
+            None => common = Some(key),
+            Some(previous) if previous == key => {}
+            _ => uniform = false,
+        }
+    }
+    if !any_active {
+        return Lane16([Lane4::zero(); 4]);
+    }
+    if uniform {
+        if let Some((lo, hi, linear)) = common {
+            let low = window.get(lo).and_then(|level| {
+                sample_2d_shadow_level_16(state, level, linear, u, v, ref_z, active)
+            });
+            let high = if hi == lo {
+                low
+            } else {
+                window.get(hi).and_then(|level| {
+                    sample_2d_shadow_level_16(state, level, linear, u, v, ref_z, active)
+                })
+            };
+            if let (Some(mut low), Some(high)) = (low, high) {
+                if hi != lo {
+                    for (q, plan) in plans.iter().enumerate() {
+                        if active.0[q].bitmask() != 0 && plan.hi != plan.lo {
+                            let a = low.0[q];
+                            let b = high.0[q];
+                            let f = Lane4::splat_f32(plan.frac);
+                            low.0[q] = a.add(b.sub(a).mul(f));
+                        }
+                    }
+                }
+                return low;
+            }
+        }
+    }
+    let mut out = [Lane4::zero(); 4];
+    for (q, dst) in out.iter_mut().enumerate() {
+        let mask = active.0[q].bitmask();
+        if mask == 0 {
+            continue;
+        }
+        let plan = plans[q];
+        let us = u.0[q].to_f32s();
+        let vs = v.0[q].to_f32s();
+        let rs = ref_z.0[q].to_f32s();
+        let mut vals = [0.0f32; 4];
+        for lane in 0..4 {
+            if mask & (1 << lane) == 0 {
+                continue;
+            }
+            let Some(level) = window.get(plan.lo) else {
+                continue;
+            };
+            let (u_bits, v_bits, ref_bits) =
+                (us[lane].to_bits(), vs[lane].to_bits(), rs[lane].to_bits());
+            let mut value = sample_shadow_level_with_linear(
+                level,
+                level.width,
+                level.height,
+                0,
+                state,
+                state.wrap_s,
+                state.wrap_t,
+                plan.linear,
+                u_bits,
+                v_bits,
+                ref_bits,
+            );
+            if plan.hi != plan.lo {
+                if let Some(high) = window.get(plan.hi) {
+                    let high_value = sample_shadow_level_with_linear(
+                        high,
+                        high.width,
+                        high.height,
+                        0,
+                        state,
+                        state.wrap_s,
+                        state.wrap_t,
+                        plan.linear,
+                        u_bits,
+                        v_bits,
+                        ref_bits,
+                    );
+                    value += (high_value - value) * plan.frac;
+                }
+            }
+            vals[lane] = value;
+        }
+        *dst = Lane4::from_f32s(vals[0], vals[1], vals[2], vals[3]);
+    }
+    Lane16(out)
+}
+
 /// The four quads of `sample_2d_shadow_16`, outlined so the caller is a thin wrapper.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1040,6 +1409,9 @@ pub(super) fn sample_2d_shadow_16_impl(
     };
     if w == 0 || h == 0 {
         return Lane16([Lane4::zero(); 4]);
+    }
+    if shadow_mip_active(state, window) {
+        return sample_2d_shadow_mip_16(window, state, w, h, u, v, ref_z, active);
     }
     let Some(level) = window.first() else {
         return Lane16([Lane4::zero(); 4]);

@@ -52,6 +52,8 @@ pub struct GlContext {
     /// Bumped by every change that can alter a program's uniform-block inputs.
     pub(super) ubo_generation: u64,
     pub(super) bound_vao: u32,
+    /// Generic vertex attribute values; context state shared across all vertex arrays.
+    pub(super) generic_attribs: [[f32; 4]; MAX_VERTEX_ATTRIBS],
     pub(super) bound_read_fbo: u32,
     pub(super) bound_draw_fbo: u32,
     /// `READ_BUFFER` of the default framebuffer, which has no `FramebufferObject`.
@@ -284,6 +286,7 @@ impl GlContext {
             ubo_bindings: vec![None; MAX_UBO_BINDINGS].into_boxed_slice(),
             ubo_generation: 1,
             bound_vao: 0,
+            generic_attribs: [[0.0, 0.0, 0.0, 1.0]; MAX_VERTEX_ATTRIBS],
             bound_read_fbo: 0,
             bound_draw_fbo: 0,
             default_read_buffer: ReadBuffer::Default,
@@ -533,8 +536,7 @@ impl GlContext {
         self.clip_cache.clear();
         self.logical_width = width;
         self.logical_height = height;
-        self.viewport = [0, 0, width as i32, height as i32];
-        self.scissor_box = [0, 0, width as i32, height as i32];
+        // Spec §2.2: resizing the drawing buffer preserves viewport and scissor boxes.
         self.draw_state_dirty = true;
         Ok(())
     }
@@ -1239,6 +1241,7 @@ impl GlContext {
     pub fn restore_context(&mut self) {
         self.context_lost = false;
         self.error = constants::NO_ERROR;
+        self.enabled_extensions = EnabledExtensions::default();
         self.dirty = true;
     }
 

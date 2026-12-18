@@ -15,6 +15,39 @@ enum UniformSetter {
     Matrix(GlType),
 }
 
+/// Writes the built-in `gl_DepthRange` uniform slots from a depth range.
+fn write_depth_range_uniforms(program: &mut ProgramObject, near: f32, far: f32) {
+    let offsets = {
+        let Some(compiled) = program.compiled.as_ref() else {
+            return;
+        };
+        let mut offsets = [(None, None); 3];
+        for uniform in &compiled.uniforms {
+            let index = match uniform.name.as_str() {
+                "gl_DepthRange.near" => 0,
+                "gl_DepthRange.far" => 1,
+                "gl_DepthRange.diff" => 2,
+                _ => continue,
+            };
+            offsets[index] = (uniform.vs_offset, uniform.fs_offset);
+        }
+        offsets
+    };
+    let values = [near, far, far - near];
+    for (index, &(vs_offset, fs_offset)) in offsets.iter().enumerate() {
+        if let Some(offset) = vs_offset {
+            if let Some(slot) = program.vs_uniforms.get_mut(usize::from(offset)) {
+                *slot = values[index];
+            }
+        }
+        if let Some(offset) = fs_offset {
+            if let Some(slot) = program.fs_uniforms.get_mut(usize::from(offset)) {
+                *slot = values[index];
+            }
+        }
+    }
+}
+
 impl GlContext {
     /// Shader-level extensions derived from the context's enabled extensions.
     pub(super) fn shader_extensions(&self) -> ShaderExtensions {
@@ -411,6 +444,9 @@ impl GlContext {
         ) {
             Ok((old_total, actual)) => {
                 self.adjust_memory(old_total, actual);
+                if let Some(program) = self.programs.get_mut(&prog) {
+                    write_depth_range_uniforms(program, self.depth_range[0], self.depth_range[1]);
+                }
                 self.program_link_gen = self.program_link_gen.wrapping_add(1).max(1);
                 self.clip_cache.clear();
                 true
@@ -468,12 +504,24 @@ impl GlContext {
             }
             Some(program) if program.linked => {
                 self.current_program = Some(prog);
+                self.sync_builtin_uniforms();
                 if let Some(old) = previous.filter(|old| *old != prog) {
                     self.reap_if_deleted(old);
                 }
             }
             Some(_) => self.set_error(constants::INVALID_OPERATION),
             None => self.set_error(constants::INVALID_OPERATION),
+        }
+    }
+
+    /// Refreshes built-in uniforms that depend on pipeline state on the current program.
+    pub(super) fn sync_builtin_uniforms(&mut self) {
+        let [near, far] = self.depth_range;
+        let Some(pid) = self.current_program else {
+            return;
+        };
+        if let Some(program) = self.programs.get_mut(&pid) {
+            write_depth_range_uniforms(program, near, far);
         }
     }
 
@@ -599,7 +647,9 @@ impl GlContext {
             constants::VERTEX_ATTRIB_ARRAY_BUFFER_BINDING => {
                 ParameterValue::Int(attrib.buffer as i32)
             }
-            constants::CURRENT_VERTEX_ATTRIB => ParameterValue::Floats(attrib.generic.to_vec()),
+            constants::CURRENT_VERTEX_ATTRIB => {
+                ParameterValue::Floats(self.generic_attribs[index as usize].to_vec())
+            }
             _ => {
                 self.set_error(constants::INVALID_ENUM);
                 return None;
