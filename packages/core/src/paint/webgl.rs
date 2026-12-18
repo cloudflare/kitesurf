@@ -313,19 +313,49 @@ fn decode_transient(encoded: &peniko::Blob<u8>) -> Option<(u32, u32, DecodedPixe
     limits.max_image_height = Some(height);
     limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
     reader.limits(limits);
-    let rgba = reader.decode().ok()?.into_rgba8();
-    if rgba.width() != width || rgba.height() != height {
+    use image::ImageDecoder as _;
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut decoded = image::DynamicImage::from_decoder(decoder).ok()?;
+    decoded.apply_orientation(orientation);
+    let rgba = decoded.into_rgba8();
+    let (out_w, out_h) = (rgba.width(), rgba.height());
+    let swapped = matches!(
+        orientation,
+        image::metadata::Orientation::Rotate90
+            | image::metadata::Orientation::Rotate270
+            | image::metadata::Orientation::Rotate90FlipH
+            | image::metadata::Orientation::Rotate270FlipH
+    );
+    let expected = if swapped {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    if (out_w, out_h) != expected {
         return None;
     }
-    if width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
-        let scale = (MAX_CANVAS_DIM as f64) / (width.max(height) as f64);
-        let out_w = ((width as f64) * scale).round().max(1.0) as u32;
-        let out_h = ((height as f64) * scale).round().max(1.0) as u32;
-        let resized =
-            image::imageops::resize(&rgba, out_w, out_h, image::imageops::FilterType::Triangle);
-        return Some((out_w, out_h, DecodedPixels::Owned(resized.into_raw())));
+    if out_w > MAX_DECODE_DIM
+        || out_h > MAX_DECODE_DIM
+        || u64::from(out_w) * u64::from(out_h) > MAX_DECODE_PIXELS
+    {
+        return None;
     }
-    Some((width, height, DecodedPixels::Owned(rgba.into_raw())))
+    if out_w > MAX_CANVAS_DIM || out_h > MAX_CANVAS_DIM {
+        let scale = (MAX_CANVAS_DIM as f64) / (out_w.max(out_h) as f64);
+        let scaled_w = ((out_w as f64) * scale).round().max(1.0) as u32;
+        let scaled_h = ((out_h as f64) * scale).round().max(1.0) as u32;
+        let resized = image::imageops::resize(
+            &rgba,
+            scaled_w,
+            scaled_h,
+            image::imageops::FilterType::Triangle,
+        );
+        return Some((scaled_w, scaled_h, DecodedPixels::Owned(resized.into_raw())));
+    }
+    Some((out_w, out_h, DecodedPixels::Owned(rgba.into_raw())))
 }
 
 #[cold]
@@ -1823,9 +1853,6 @@ impl DomHandle {
             return false;
         };
         if !source_origin_clean(self, src_node_id, internal_id) {
-            if let Ok(mut registry) = self.webgl.try_borrow_mut() {
-                registry.tainted.insert(node_id);
-            }
             return false;
         }
         let Some((src_w_u32, src_h_u32, data)) = decoded_image(self, src_node_id, internal_id)
@@ -2117,10 +2144,81 @@ fn to_js<T: serde::Serialize>(value: &T) -> JsValue {
 #[cfg(test)]
 mod tests {
     use super::{
-        decoded_image, parse_html_dim_attr, rasterize_svg_image, rgba_slices_equal,
-        unpremultiply_rgba8_in_place,
+        decode_transient, decoded_image, parse_html_dim_attr, rasterize_svg_image,
+        rgba_slices_equal, unpremultiply_rgba8_in_place,
     };
     use crate::DomHandle;
+
+    fn jpeg_with_exif_orientation(width: u16, height: u16, rgba: &[u8], tag: u8) -> Vec<u8> {
+        let mut jpeg = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 100);
+        encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
+        encoder
+            .encode(rgba, width, height, jpeg_encoder::ColorType::Rgba)
+            .expect("jpeg encode");
+        let mut exif = Vec::new();
+        exif.extend_from_slice(b"Exif\0\0");
+        exif.extend_from_slice(b"MM\0*");
+        exif.extend_from_slice(&8u32.to_be_bytes());
+        exif.extend_from_slice(&1u16.to_be_bytes());
+        exif.extend_from_slice(&0x0112u16.to_be_bytes());
+        exif.extend_from_slice(&3u16.to_be_bytes());
+        exif.extend_from_slice(&1u32.to_be_bytes());
+        exif.extend_from_slice(&[0, tag, 0, 0]);
+        exif.extend_from_slice(&0u32.to_be_bytes());
+        let mut out = Vec::with_capacity(jpeg.len() + exif.len() + 4);
+        out.extend_from_slice(&jpeg[..2]);
+        out.extend_from_slice(&[0xff, 0xe1]);
+        out.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&exif);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    fn red_blue_split_pixels(width: u32, height: u32) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..height {
+            for x in 0..width {
+                if x < width / 2 {
+                    pixels.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    pixels.extend_from_slice(&[0, 0, 255, 255]);
+                }
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn decode_transient_applies_exif_orientation() {
+        let pixels = red_blue_split_pixels(16, 8);
+        let oriented = peniko::Blob::new(std::sync::Arc::new(jpeg_with_exif_orientation(
+            16, 8, &pixels, 6,
+        )));
+        let (w, h, decoded) = decode_transient(&oriented).expect("oriented decode");
+        assert_eq!((w, h), (8, 16));
+        let rgba = decoded.as_slice();
+        assert_eq!(rgba.len(), 8 * 16 * 4);
+        assert!(
+            rgba[0] > 180 && rgba[2] < 80,
+            "top-left should be red: {rgba:?}"
+        );
+        let bottom = 8 * 8 * 4;
+        assert!(
+            rgba[bottom + 2] > 180 && rgba[bottom] < 80,
+            "bottom-left should be blue: {rgba:?}"
+        );
+
+        let plain = peniko::Blob::new(std::sync::Arc::new(jpeg_with_exif_orientation(
+            16, 8, &pixels, 1,
+        )));
+        let (pw, ph, plain_decoded) = decode_transient(&plain).expect("plain decode");
+        assert_eq!((pw, ph), (16, 8));
+        let plain_rgba = plain_decoded.as_slice();
+        assert!(plain_rgba[0] > 180 && plain_rgba[2] < 80);
+        let right = 8 * 4;
+        assert!(plain_rgba[right + 2] > 180 && plain_rgba[right] < 80);
+    }
 
     #[test]
     fn rasterize_svg_image_attr_size_overrides_natural_size() {

@@ -63,6 +63,9 @@ const bridge = vi.hoisted(() => ({
   uploadDomImageRectCalls: [] as unknown[][],
   uploadRgba8Calls: [] as unknown[][],
   canvasPixels: new Uint8Array(0),
+  canvasSource: undefined as { kind: "canvas" | "img"; src: string } | null | undefined,
+  canvasOriginClean: true,
+  taintedIds: [] as number[],
   enableExtensionCalls: [] as [number, string][],
   clearedCanvasIds: [] as number[],
   canvasFlushes: 0,
@@ -141,7 +144,11 @@ vi.mock("../src/state.js", async (importOriginal) => {
           bridge.clearedCanvasIds.push(nodeId);
         },
         canvasGetImageData: () => bridge.canvasPixels,
-        canvasIsOriginClean: () => true,
+        canvasSourceInfo: () => bridge.canvasSource ?? null,
+        canvasIsOriginClean: () => bridge.canvasOriginClean,
+        webglMarkTainted: (nodeId: number) => {
+          bridge.taintedIds.push(nodeId);
+        },
         canvasApplyOps: () => 1,
         canvasFlush: () => {
           bridge.canvasFlushes += 1;
@@ -526,6 +533,9 @@ beforeEach(() => {
   bridge.uploadDomImageRectCalls.length = 0;
   bridge.uploadRgba8Calls.length = 0;
   bridge.canvasPixels = new Uint8Array(0);
+  bridge.canvasSource = undefined;
+  bridge.canvasOriginClean = true;
+  bridge.taintedIds.length = 0;
   bridge.enableExtensionCalls.length = 0;
   bridge.clearedCanvasIds.length = 0;
   bridge.canvasFlushes = 0;
@@ -2861,4 +2871,128 @@ it("routes WebGL 2 numeric PBO offsets to webglTexPbo and rejects buffer or null
   gl.texSubImage3D(texture3d, 0, 0, 0, 0, 1, 1, 1, rgba, unsignedByte, null);
   expect(gl.getError()).toBe(invalidValue);
   expect(calls).toHaveLength(5);
+});
+
+it("rejects mismatched typed arrays and DataView for texture uploads", () => {
+  const gl = context();
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const texture3d = constant(gl, "TEXTURE_3D");
+  const rgba = constant(gl, "RGBA");
+  const rgba8 = constant(gl, "RGBA8");
+  const unsignedByte = constant(gl, "UNSIGNED_BYTE");
+  const float = constant(gl, "FLOAT");
+  const invalidOperation = constant(gl, "INVALID_OPERATION");
+  const invalidValue = constant(gl, "INVALID_VALUE");
+  const noError = constant(gl, "NO_ERROR");
+  const u8 = new Uint8Array(256);
+  const u16 = new Uint16Array(128);
+  const dv = new DataView(new ArrayBuffer(256));
+
+  gl.texImage2D(texture2d, 0, rgba8, 4, 4, 0, rgba, unsignedByte, u16);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texImage2D(texture2d, 0, rgba8, 4, 4, 0, rgba, float, u8);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texImage2D(texture2d, 0, rgba8, 4, 4, 0, rgba, unsignedByte, dv);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texImage2D(texture2d, 0, rgba8, 4, 4, 0, rgba, unsignedByte, u8);
+  expect(gl.getError()).toBe(noError);
+
+  gl.texSubImage2D(texture2d, 0, 0, 0, 4, 4, rgba, unsignedByte, u16);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texSubImage2D(texture2d, 0, 0, 0, 4, 4, rgba, float, u8);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texSubImage2D(texture2d, 0, 0, 0, 4, 4, rgba, unsignedByte, dv);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texSubImage2D(texture2d, 0, 0, 0, 4, 4, rgba, unsignedByte, u8);
+  expect(gl.getError()).toBe(noError);
+
+  gl.texImage3D(texture3d, 0, rgba8, 4, 4, 4, 0, rgba, unsignedByte, u16);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texImage3D(texture3d, 0, rgba8, 4, 4, 4, 0, rgba, float, u8);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texImage3D(texture3d, 0, rgba8, 4, 4, 4, 0, rgba, unsignedByte, dv);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texImage3D(texture3d, 0, rgba8, 4, 4, 4, 0, rgba, unsignedByte, u8);
+  expect(gl.getError()).toBe(noError);
+
+  gl.texSubImage3D(texture3d, 0, 0, 0, 0, 4, 4, 4, rgba, unsignedByte, u16);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texSubImage3D(texture3d, 0, 0, 0, 0, 4, 4, 4, rgba, float, u8);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texSubImage3D(texture3d, 0, 0, 0, 0, 4, 4, 4, rgba, unsignedByte, dv);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texSubImage3D(texture3d, 0, 0, 0, 0, 4, 4, 4, rgba, unsignedByte, u8);
+  expect(gl.getError()).toBe(noError);
+
+  gl.texImage2D(texture2d, 0, rgba8, 4, 4, 1, rgba, unsignedByte, u16);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.texImage3D(texture3d, 0, rgba8, 4, 4, 4, 1, rgba, unsignedByte, u16);
+  expect(gl.getError()).toBe(invalidValue);
+});
+
+it("validates copyTexImage2D border", () => {
+  const gl = context();
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const rgba = constant(gl, "RGBA");
+  const invalidValue = constant(gl, "INVALID_VALUE");
+  const noError = constant(gl, "NO_ERROR");
+
+  gl.copyTexImage2D(texture2d, 0, rgba, 0, 0, 1, 1, 1);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.copyTexImage2D(texture2d, 0, rgba, 0, 0, 1, 1, 0);
+  expect(gl.getError()).toBe(noError);
+});
+
+it("rejects cross-origin texture sources without tainting the WebGL canvas", () => {
+  const gl = context();
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const rgba = constant(gl, "RGBA");
+  const unsignedByte = constant(gl, "UNSIGNED_BYTE");
+  const noError = constant(gl, "NO_ERROR");
+  const errorName = (run: () => void): string => {
+    try {
+      run();
+    } catch (error) {
+      return String(Reflect.get(Object(error), "name"));
+    }
+    return "no throw";
+  };
+
+  bridge.canvasSource = { kind: "canvas", src: "" };
+  bridge.canvasOriginClean = false;
+  expect(
+    errorName(() => {
+      gl.texImage2D(texture2d, 0, rgba, rgba, unsignedByte, { _id: 70, width: 1, height: 1 });
+    }),
+  ).toBe("SecurityError");
+
+  bridge.canvasSource = { kind: "img", src: "https://cross.example/x.png" };
+  bridge.canvasOriginClean = true;
+  expect(
+    errorName(() => {
+      gl.texSubImage2D(texture2d, 0, 0, 0, rgba, unsignedByte, {
+        _id: 71,
+        width: 1,
+        height: 1,
+      });
+    }),
+  ).toBe("SecurityError");
+
+  const bitmap = {
+    width: 2,
+    height: 2,
+    originClean: false,
+    close() {},
+    get [Symbol.toStringTag](): string {
+      return "ImageBitmap";
+    },
+  };
+  expect(
+    errorName(() => {
+      gl.texImage2D(texture2d, 0, rgba, rgba, unsignedByte, bitmap);
+    }),
+  ).toBe("SecurityError");
+
+  expect(bridge.taintedIds).toEqual([]);
+  expect(gl.getError()).toBe(noError);
 });

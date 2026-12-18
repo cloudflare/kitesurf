@@ -15,6 +15,7 @@ import { ksInternals } from "./internals.js";
 import { KsEvent } from "./events/event.js";
 import { WEBGL1_CONSTANTS, WEBGL2_CONSTANTS, installWebGlConstants } from "./webgl-constants.js";
 import { WEBGL_BOA_COPY_KIND, WEBGL_CMD_OP, WebGlCmdBuf } from "./webgl-cmd.js";
+import { viewMatchesGlType } from "./webgl-format-check.js";
 import {
   flushCanvasSource,
   isImageBitmapOriginClean,
@@ -1826,12 +1827,6 @@ class WebGlContextBase {
     flushCanvasSource(target);
   }
 
-  #markTainted(): void {
-    try {
-      bridge().webglMarkTainted?.(this.#id);
-    } catch {}
-  }
-
   // Rejects an <img> or <canvas> source whose pixels are not origin-clean before upload.
   #checkSourceOriginClean(id: number): void {
     const handle = bridge();
@@ -1850,13 +1845,11 @@ class WebGlContextBase {
         clean = true;
       }
       if (!clean) {
-        this.#markTainted();
         throw securityError();
       }
       return;
     }
     if (info.kind === "img" && !isImageOriginClean(id, info.src)) {
-      this.#markTainted();
       throw securityError();
     }
   }
@@ -1933,7 +1926,6 @@ class WebGlContextBase {
     }
     if (isImageBitmap(source)) {
       if (!isImageBitmapOriginClean(source)) {
-        this.#markTainted();
         throw securityError();
       }
       const pixels = bitmapPixels(source);
@@ -2677,6 +2669,11 @@ class WebGlContextBase {
     height: number,
     border: number,
   ): void {
+    const borderValue = toInt(border);
+    if (borderValue !== 0) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
     if (!this.#syncReady()) return;
     try {
       bridge().webglCopyTexImage2D(
@@ -2688,7 +2685,7 @@ class WebGlContextBase {
         toInt(y),
         toInt(width),
         toInt(height),
-        toInt(border),
+        borderValue,
       );
     } catch {}
     this.#markDrawn();
@@ -3527,6 +3524,10 @@ class WebGlContextBase {
       );
       return;
     }
+    if (ArrayBuffer.isView(data) && !viewMatchesGlType(data, type, this.#webgl2)) {
+      this.#setError(C1.INVALID_OPERATION);
+      return;
+    }
     if (
       this.#texImage2DBoa(
         target,
@@ -3634,6 +3635,10 @@ class WebGlContextBase {
         type,
         toPboOffset(data),
       );
+      return;
+    }
+    if (ArrayBuffer.isView(data) && !viewMatchesGlType(data, type, this.#webgl2)) {
+      this.#setError(C1.INVALID_OPERATION);
       return;
     }
     if (
@@ -4874,6 +4879,10 @@ export class WebGL2RenderingContext extends WebGlContextBase {
           this.__ksBase.recordError(C1.INVALID_OPERATION);
           return;
         }
+        if (ArrayBuffer.isView(data) && !viewMatchesGlType(data, toInt(args[8]), true)) {
+          this.__ksBase.recordError(C1.INVALID_OPERATION);
+          return;
+        }
         cmd.texImage3D(
           toInt(args[0]),
           toInt(args[1]),
@@ -4973,6 +4982,10 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     const bytes = bytesOf(source, args.length >= 12 ? toInt(args[11]) : undefined);
     if (bytes) {
       if (pboBound) {
+        this.__ksBase.recordError(C1.INVALID_OPERATION);
+        return;
+      }
+      if (ArrayBuffer.isView(source) && !viewMatchesGlType(source, toInt(args[9]), true)) {
         this.__ksBase.recordError(C1.INVALID_OPERATION);
         return;
       }
