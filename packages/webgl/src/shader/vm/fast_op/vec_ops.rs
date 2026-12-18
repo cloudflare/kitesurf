@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use super::super::scalar::{exec_int_bin, exec_int_un};
 use super::super::{
     bit_bin_lanes, exec_binary_transcendental, exec_rare_math, exec_sincos,
     exec_unary_transcendental, exec_vec_op, exec_vec_un_math, mask_from_nonzero, Ctx, FastRegs,
@@ -11,7 +12,7 @@ use super::chains::exec_vec_op_slow;
 use super::math_ops::dot3;
 use super::{FastOp, Tag};
 use crate::math::Lane16;
-use crate::shader::ir::{Op, VecBinOp, VecUnOp};
+use crate::shader::ir::{IntBinOp, IntUnOp, Op, VecBinOp, VecUnOp};
 
 /// Rebuilds the wide vector op for the packed forms that share `exec_vec_op`: the `StepR`/`DivR`
 /// elementwise forms, the masked `fmadd` scalar, and the fallback when a count exceeds four.
@@ -154,6 +155,51 @@ pub(super) fn exec_vec_masked_fmadd_s_fast(
     );
 }
 
+/// A packed `IntBinOp` byte back to its opcode.
+#[inline(always)]
+pub(super) fn int_bin_from(v: u8) -> IntBinOp {
+    match v {
+        0 => IntBinOp::Add,
+        1 => IntBinOp::Sub,
+        2 => IntBinOp::Mul,
+        3 => IntBinOp::DivS,
+        4 => IntBinOp::DivU,
+        5 => IntBinOp::RemS,
+        6 => IntBinOp::RemU,
+        7 => IntBinOp::MinS,
+        8 => IntBinOp::MaxS,
+        9 => IntBinOp::MinU,
+        10 => IntBinOp::MaxU,
+        11 => IntBinOp::Eq,
+        12 => IntBinOp::Ne,
+        13 => IntBinOp::LtS,
+        14 => IntBinOp::LeS,
+        15 => IntBinOp::GtS,
+        16 => IntBinOp::GeS,
+        17 => IntBinOp::LtU,
+        18 => IntBinOp::LeU,
+        19 => IntBinOp::GtU,
+        _ => IntBinOp::GeU,
+    }
+}
+
+/// A packed `IntUnOp` byte back to its opcode.
+#[inline(always)]
+pub(super) fn int_un_from(v: u8) -> IntUnOp {
+    match v {
+        0 => IntUnOp::Neg,
+        1 => IntUnOp::AbsS,
+        2 => IntUnOp::SignS,
+        3 => IntUnOp::BitNot,
+        4 => IntUnOp::IntToFloat,
+        5 => IntUnOp::UintToFloat,
+        6 => IntUnOp::FloatToInt,
+        7 => IntUnOp::FloatToUint,
+        8 => IntUnOp::IntToBool,
+        _ => IntUnOp::BoolToInt,
+    }
+}
+
 /// A packed `VecBinOp` byte back to its opcode.
 #[inline(always)]
 pub(super) fn bin_from(v: u16) -> VecBinOp {
@@ -253,13 +299,35 @@ pub(super) fn exec_transcendental_fast(
     }
 }
 
-/// Integer bitwise ALU over the fixed register file: one SIMD `i32x4` pass per quad, kept
-/// outlined so `run` carries no bitwise conversion or shift body.
+/// Integer bitwise ALU over raw 32-bit lane words on the fixed register file, kept outlined
+/// so `run` carries no bitwise or shift body.
 #[inline(never)]
 pub(super) fn exec_bitwise_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     let mut regs = FastRegs(regs);
-    let v = bit_bin_lanes(op.d(), regs.rd(op.rb()), regs.rd(op.rc()));
+    let a = regs.rd(op.rb());
+    let b = regs.rd(op.rc());
+    let v = match op.d() {
+        0 => a.bit_and_raw(b),
+        1 => a.bit_or_raw(b),
+        2 => a.bit_xor_raw(b),
+        3 => a.i32_shl_raw(b),
+        4 => a.i32_shr_raw(b),
+        5 => a.u32_shr_raw(b),
+        other => bit_bin_lanes(other, a, b),
+    };
     regs.wr(op.ra(), v);
+}
+
+/// Raw 32-bit integer ALU and conversions on the fixed register file, outlined so `run` carries
+/// no integer or conversion body.
+#[inline(never)]
+pub(super) fn exec_int_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
+    let mut regs = FastRegs(regs);
+    if op.tag() == Tag::IntBin {
+        exec_int_bin(&mut regs, int_bin_from(op.d()), op.ra(), op.rb(), op.rc());
+    } else {
+        exec_int_un(&mut regs, int_un_from(op.c()), op.ra(), op.rb());
+    }
 }
 
 /// Rare math. Kept outlined so `run` carries no rare body.

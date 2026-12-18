@@ -154,6 +154,8 @@ impl Tag {
     pub(crate) const SampleCubeLod: u8 = 138;
     pub(crate) const TextureSize2D: u8 = 139;
     pub(crate) const LoopEscapeChain: u8 = 140;
+    pub(crate) const IntBin: u8 = 141;
+    pub(crate) const IntUn: u8 = 142;
 }
 
 /// One packed instruction in a single `u64`: tag, five operand bytes, and a 16-bit immediate.

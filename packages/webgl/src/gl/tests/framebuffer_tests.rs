@@ -5019,7 +5019,7 @@ fn layered_3d_attachment_completeness_and_zero_readback() {
     // A 1024x1024x8 integer array whose attachment shadow alone overflows the budget
     // stays complete and reads zero texels from its attachment.
     {
-        let mut big = make_context(2, 2, GlApi::WebGl2, false, true, 80 * 1024 * 1024);
+        let mut big = make_context(2, 2, GlApi::WebGl2, false, true, 136 * 1024 * 1024);
         let tex = big.create_texture();
         big.bind_texture(constants::TEXTURE_2D_ARRAY, tex);
         big.tex_image_3d(

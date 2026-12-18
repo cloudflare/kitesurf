@@ -611,6 +611,9 @@ fn write_texel(
 
 /// Encodes one read component; `stored` is the raw byte of an sRGB plane component.
 fn encode_component(kind: ReadKind, value: f32, stored: Option<u8>, float_plane: bool) -> [u8; 4] {
+    if float_plane && matches!(kind, ReadKind::Uint | ReadKind::Int) {
+        return value.to_bits().to_le_bytes();
+    }
     match kind {
         ReadKind::UnitByte => [stored.unwrap_or_else(|| to_u8(value)), 0, 0, 0],
         ReadKind::Float => value.to_le_bytes(),

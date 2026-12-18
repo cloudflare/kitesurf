@@ -86,15 +86,14 @@ pub(super) fn push_depth(sp: &mut usize) {
     }
 }
 
-/// GLSL `clamp(floor(v), 0, len - 1)` as a register offset index.
+/// GLSL `clamp(idx, 0, len - 1)` as a register offset index.
 #[inline(always)]
-pub(super) fn index_clamp(v: f32, len: u16) -> usize {
-    if len == 0 {
-        return 0;
+pub(super) fn index_clamp(idx: i32, len: u16) -> usize {
+    if len == 0 || idx <= 0 {
+        0
+    } else {
+        (idx as usize).min(usize::from(len - 1))
     }
-    let hi = f32::from(len - 1);
-    let k = v.floor().clamp(0.0, hi);
-    k as usize
 }
 
 /// Canonical all-ones/zero lane mask from a truthy boolean lane: nonzero lanes become all-ones.

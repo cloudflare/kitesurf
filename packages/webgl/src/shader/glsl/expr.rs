@@ -279,7 +279,10 @@ impl Compiler {
                         let v = self.remainder(&current, &rhs)?;
                         self.b.store(&place, &v)?;
                     }
-                    AssignOp::Arith(op) => self.b.compound_assign(&place, op, &rhs)?,
+                    AssignOp::Arith(op) => {
+                        let unsigned = self.is_unsigned(place.root()) || self.is_unsigned(&rhs);
+                        self.b.compound_assign(&place, op, &rhs, unsigned)?;
+                    }
                     AssignOp::Bit(op) => {
                         let current = self.b.load(&place)?;
                         let v = self.bitwise_typed(op, &current, &rhs)?;
@@ -492,9 +495,19 @@ impl Compiler {
     }
 
     fn step(&mut self, place: &Place, up: bool) -> Result<(), String> {
-        let one = self.b.constant(place.ty().kind(), 1.0);
-        self.b
-            .compound_assign(place, if up { Arith::Add } else { Arith::Sub }, &one)
+        let kind = place.ty().kind();
+        let one = if kind == Kind::Int {
+            self.b.const_i32(1)
+        } else {
+            self.b.constant(kind, 1.0)
+        };
+        let unsigned = self.is_unsigned(place.root());
+        self.b.compound_assign(
+            place,
+            if up { Arith::Add } else { Arith::Sub },
+            &one,
+            unsigned,
+        )
     }
 
     fn ternary(&mut self) -> Result<Val, String> {
@@ -858,7 +871,8 @@ impl Compiler {
                 Ok(acc.unwrap_or_else(|| self.b.const_bool(cmp == Cmp::Eq)))
             }
             _ => {
-                let lanes = self.b.compare(cmp, a, b)?;
+                let unsigned = self.is_unsigned(a) || self.is_unsigned(b);
+                let lanes = self.b.compare_int(cmp, a, b, unsigned)?;
                 self.reduce(&lanes, cmp == Cmp::Eq)
             }
         }
@@ -904,7 +918,8 @@ impl Compiler {
             if !lhs.ty.is_scalar() || !rhs.ty.is_scalar() {
                 return Err(err_relational_scalars());
             }
-            lhs = self.b.compare(cmp, &lhs, &rhs)?;
+            let unsigned = self.is_unsigned(&lhs) || self.is_unsigned(&rhs);
+            lhs = self.b.compare_int(cmp, &lhs, &rhs, unsigned)?;
         }
     }
 
@@ -933,7 +948,8 @@ impl Compiler {
             };
             self.advance();
             let rhs = self.multiplicative()?;
-            let v = self.b.arith(op, &lhs, &rhs)?;
+            let unsigned = self.is_unsigned(&lhs) || self.is_unsigned(&rhs);
+            let v = self.b.arith_int(op, &lhs, &rhs, unsigned)?;
             lhs = self.keep_unsigned(v, &[&lhs, &rhs]);
         }
     }
@@ -954,7 +970,8 @@ impl Compiler {
             };
             self.advance();
             let rhs = self.unary()?;
-            let v = self.b.arith(op, &lhs, &rhs)?;
+            let unsigned = self.is_unsigned(&lhs) || self.is_unsigned(&rhs);
+            let v = self.b.arith_int(op, &lhs, &rhs, unsigned)?;
             lhs = self.keep_unsigned(v, &[&lhs, &rhs]);
         }
     }
@@ -964,7 +981,8 @@ impl Compiler {
         if a.ty.kind() != Kind::Int || b.ty.kind() != Kind::Int {
             return Err(err_remainder_ints());
         }
-        let v = self.b.arith(Arith::Rem, a, b)?;
+        let unsigned = self.is_unsigned(a) || self.is_unsigned(b);
+        let v = self.b.arith_int(Arith::Rem, a, b, unsigned)?;
         Ok(self.keep_unsigned(v, &[a, b]))
     }
 
@@ -1010,7 +1028,7 @@ impl Compiler {
                 self.advance();
                 self.require_es3("the '~' operator")?;
                 let v = self.unary()?;
-                let ones = self.b.constant(Kind::Int, -1.0);
+                let ones = self.b.const_i32(-1);
                 self.bitwise_typed(BitOp::Xor, &v, &ones)
             }
             5 | 6 => {
@@ -1056,7 +1074,7 @@ impl Compiler {
                         let Ty::Array { len, .. } = v.ty else {
                             return Err(err_length_needs_array());
                         };
-                        return Ok(self.b.constant(Kind::Int, len as f32));
+                        return Ok(self.b.const_i32(len as i32));
                     }
                     let sel = match self.toks.peek() {
                         Tok::Ident(s) => s.as_str(),
@@ -1155,12 +1173,12 @@ impl Compiler {
         if let Tok::Int(n) = self.toks.peek() {
             let n = *n;
             self.advance();
-            let v = self.b.constant(Kind::Int, n as f32);
             // The lexer drops a `u` suffix; a hex/octal literal past `i32::MAX` is unsigned.
             if n > i64::from(i32::MAX) {
-                self.mark_unsigned(&v);
+                let v = self.b.const_u32(n as u32);
+                return Ok(self.unsigned_result(v));
             }
-            return Ok(v);
+            return Ok(self.b.const_i32(n as i32));
         }
         if let Tok::Float(n) = self.toks.peek() {
             let n = *n;
@@ -1212,9 +1230,14 @@ impl Compiler {
             return Err(err_array_size(len));
         }
         let ty = Ty::array(base, len);
-        let result = match self.b.construct(&ty, &args) {
+        let arg_unsigned: Vec<bool> = args.iter().map(|a| self.is_unsigned(a)).collect();
+        let dst_unsigned = Self::is_unsigned_name(name);
+        let result = match self
+            .b
+            .construct_typed(&ty, &args, &arg_unsigned, dst_unsigned)
+        {
             Ok(v) => {
-                if Self::is_unsigned_name(name) {
+                if dst_unsigned {
                     Ok(self.unsigned_result(v))
                 } else if Self::is_signed_int_name(name) {
                     self.signed_result(v, &args)
@@ -1239,30 +1262,13 @@ impl Compiler {
         v
     }
 
-    /// An `int` / `ivec*` constructor result. GLSL wraps a `uint` modulo 2^32, so a bit pattern
-    /// at or above 2^31 becomes the negative `i32` it denotes instead of a large positive float.
+    /// An `int` / `ivec*` constructor result: raw bits stay two's-complement signed.
     fn signed_result(&mut self, v: Val, args: &[Val]) -> Result<Val, String> {
-        let v = if v.ty.kind() == Kind::Int && args.iter().any(|a| self.is_unsigned(a)) {
-            self.wrap_to_signed(&v)?
-        } else {
-            v
-        };
+        let unsigned = v.ty.kind() == Kind::Int
+            && (args.iter().any(|a| self.is_unsigned(a)) || self.is_unsigned(&v));
+        let v = if unsigned { self.b.copy(&v) } else { v };
         self.clear_unsigned(&v);
         Ok(v)
-    }
-
-    /// `x >= 2^31 ? x - 2^32 : x` per component, into fresh registers.
-    fn wrap_to_signed(&mut self, v: &Val) -> Result<Val, String> {
-        let half = self.b.constant(Kind::Int, 2147483648.0);
-        let span = self.b.constant(Kind::Int, 4294967296.0);
-        let mut parts = Vec::with_capacity(v.ty.lanes());
-        for l in 0..v.ty.lanes() {
-            let x = self.b.scalar_at(v.lane(l)).retyped(Ty::Vec(v.ty.kind(), 1));
-            let negative = self.b.compare(Cmp::Ge, &x, &half)?;
-            let wrapped = self.b.arith(Arith::Sub, &x, &span)?;
-            parts.push(self.b.select(&negative, &wrapped, &x)?);
-        }
-        self.b.join(&v.ty, &parts)
     }
 
     /// After `name(`: a constructor, user function or builtin call.
@@ -1273,14 +1279,19 @@ impl Compiler {
                 self.recycle_args(args);
                 return Err("a void function call cannot be used as a constructor argument".into());
             }
-            let v = match self.b.construct(&ty, &args) {
+            let arg_unsigned: Vec<bool> = args.iter().map(|a| self.is_unsigned(a)).collect();
+            let dst_unsigned = Self::is_unsigned_name(name);
+            let v = match self
+                .b
+                .construct_typed(&ty, &args, &arg_unsigned, dst_unsigned)
+            {
                 Ok(v) => v,
                 Err(e) => {
                     self.recycle_args(args);
                     return Err(e);
                 }
             };
-            let result = if Self::is_unsigned_name(name) {
+            let result = if dst_unsigned {
                 Ok(self.unsigned_result(v))
             } else if Self::is_signed_int_name(name) {
                 self.signed_result(v, &args)
@@ -1394,7 +1405,8 @@ impl Compiler {
         let neg = self.b.neg(&e)?;
         let scale = self.b.unary(&neg, |dst, src| Op::Exp2 { dst, src });
         let sig = self.b.arith(Arith::Mul, &x, &scale)?;
-        self.b.store(&place, &e.retyped(place.ty()))?;
+        let e_int = self.b.convert(&e, Kind::Int);
+        self.b.store(&place, &e_int)?;
         Ok(sig)
     }
 
@@ -1505,12 +1517,11 @@ impl Compiler {
             return Err(format!("{name} offset must be an ivec{dims}"));
         }
         for lane in 0..offset.ty.lanes() {
-            let component = self.b.scalar_at(offset.lane(lane));
+            let component = Val::new(Ty::INT, Origin::Fixed, &[offset.lane(lane)]);
             let value = self
                 .b
-                .const_value(&component)
+                .const_int(&component)
                 .ok_or_else(|| format!("{name} offset must be a constant expression"))?;
-            let value = value as i64;
             if !(-8..=7).contains(&value) {
                 return Err(format!(
                     "{name} offset component {value} is outside the valid range [-8, 7]"

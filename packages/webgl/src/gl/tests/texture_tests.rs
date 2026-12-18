@@ -3348,19 +3348,16 @@ fn compact_formats_store_narrow_texels_and_round_trip_exactly() {
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     let tex = ctx.textures.get(&r8ui).expect("r8ui texture");
     assert_eq!(tex.level_format(0, 0), Some(TexFormat::R8Ui));
-    assert_eq!(tex.level_bytes(0, 0), 4 * 8, "R8UI is 8 B/texel");
+    assert_eq!(tex.level_bytes(0, 0), 4 * 16, "R8UI is 16 B/texel");
     assert!(matches!(
         tex.test_level(0, 0).expect("r8ui level").data,
-        TexelData::F16(_)
+        TexelData::F32(_)
     ));
     let mut out = vec![0.0f32; 4 * 4];
     assert!(tex.copy_level_rgba32f(0, 0, &mut out));
-    for (i, value) in [0.0f32, 7.0, 128.0, 255.0].into_iter().enumerate() {
-        assert_eq!(
-            &out[i * 4..i * 4 + 4],
-            &[value, 0.0, 0.0, 1.0],
-            "R8UI texel {i}"
-        );
+    for (i, value) in [0u32, 7, 128, 255].into_iter().enumerate() {
+        let got: Vec<u32> = out[i * 4..i * 4 + 4].iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got, vec![value, 0, 0, 1], "R8UI texel {i}");
     }
 
     let rgba8ui = ctx.create_texture();
@@ -3378,14 +3375,15 @@ fn compact_formats_store_narrow_texels_and_round_trip_exactly() {
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
     let tex = ctx.textures.get(&rgba8ui).expect("rgba8ui texture");
     assert_eq!(tex.level_format(0, 0), Some(TexFormat::Rgba8Ui));
-    assert_eq!(tex.level_bytes(0, 0), 2 * 8, "RGBA8UI is 8 B/texel");
+    assert_eq!(tex.level_bytes(0, 0), 2 * 16, "RGBA8UI is 16 B/texel");
     assert!(matches!(
         tex.test_level(0, 0).expect("rgba8ui level").data,
-        TexelData::F16(_)
+        TexelData::F32(_)
     ));
     let mut out = vec![0.0f32; 2 * 4];
     assert!(tex.copy_level_rgba32f(0, 0, &mut out));
-    assert_eq!(out, vec![10.0, 20.0, 30.0, 40.0, 255.0, 0.0, 128.0, 1.0]);
+    let got: Vec<u32> = out.iter().map(|v| v.to_bits()).collect();
+    assert_eq!(got, vec![10, 20, 30, 40, 255, 0, 128, 1]);
 
     for internal in [constants::R11F_G11F_B10F, constants::RGB9_E5] {
         let tex_id = ctx.create_texture();
@@ -5126,7 +5124,10 @@ fn copy_tex_image_validates_components_and_preserves_integer_values() {
         .get(&int_tex)
         .expect("integer texture")
         .copy_level_rgba32f(0, 0, &mut floats));
-    assert_eq!(floats, vec![-85.0, 0.0, 0.0, 1.0]);
+    assert_eq!(
+        floats.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        vec![(-85i32) as u32, 0, 0, 1]
+    );
 
     let sub_tex = ctx.create_texture();
     ctx.bind_texture(constants::TEXTURE_2D, sub_tex);
@@ -5153,8 +5154,14 @@ fn copy_tex_image_validates_components_and_preserves_integer_values() {
         .get(&sub_tex)
         .expect("sub integer texture")
         .copy_level_rgba32f(0, 0, &mut values));
-    assert_eq!(&values[0..4], &[-85.0, 0.0, 0.0, 1.0]);
-    assert_eq!(&values[4..8], &[17.0, 0.0, 0.0, 1.0]);
+    assert_eq!(
+        values[0..4].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        vec![(-85i32) as u32, 0, 0, 1]
+    );
+    assert_eq!(
+        values[4..8].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        vec![17, 0, 0, 1]
+    );
 
     // The same integer readback works with an R32I texture as the read source.
     let source = ctx.create_texture();
@@ -5194,7 +5201,13 @@ fn copy_tex_image_validates_components_and_preserves_integer_values() {
         .get(&copied)
         .expect("copied integer texture")
         .copy_level_rgba32f(0, 0, &mut copied_values));
-    assert_eq!(copied_values, vec![-85.0, 0.0, 0.0, 1.0]);
+    assert_eq!(
+        copied_values
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        vec![(-85i32) as u32, 0, 0, 1]
+    );
 }
 
 #[test]

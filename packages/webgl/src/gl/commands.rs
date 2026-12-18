@@ -473,10 +473,10 @@ impl GlContext {
         self.clear_integer_color_buffer(
             drawbuffer,
             [
-                rgba[0] as f32,
-                rgba[1] as f32,
-                rgba[2] as f32,
-                rgba[3] as f32,
+                f32::from_bits(rgba[0] as u32),
+                f32::from_bits(rgba[1] as u32),
+                f32::from_bits(rgba[2] as u32),
+                f32::from_bits(rgba[3] as u32),
             ],
             true,
         );
@@ -534,10 +534,10 @@ impl GlContext {
         self.clear_integer_color_buffer(
             drawbuffer,
             [
-                rgba[0] as f32,
-                rgba[1] as f32,
-                rgba[2] as f32,
-                rgba[3] as f32,
+                f32::from_bits(rgba[0]),
+                f32::from_bits(rgba[1]),
+                f32::from_bits(rgba[2]),
+                f32::from_bits(rgba[3]),
             ],
             false,
         );

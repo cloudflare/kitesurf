@@ -449,8 +449,8 @@ pub(super) fn build_vertex_builtins(
 ) -> VertexBuiltins {
     if active {
         VertexBuiltins {
-            vertex_id: Lane16::from_array(lane_indices.map(|index| index as f32)),
-            instance_id: Lane16::from_array(lane_instances.map(|instance| instance as f32)),
+            vertex_id: Lane16::from_array(lane_indices.map(f32::from_bits)),
+            instance_id: Lane16::from_array(lane_instances.map(f32::from_bits)),
         }
     } else {
         VertexBuiltins {

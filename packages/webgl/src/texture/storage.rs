@@ -59,7 +59,8 @@ impl Texture {
     /// Forces alpha to opaque on one level, for formats without an alpha channel.
     pub fn set_level_opaque_alpha(&mut self, face: usize, level: usize) {
         if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
-            set_opaque_alpha(&mut l.data);
+            let is_integer = l.format.is_integer();
+            set_opaque_alpha(&mut l.data, is_integer);
         }
     }
 
@@ -81,18 +82,10 @@ impl Texture {
         let texels = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(4);
-        let data = if format.stores_f16() {
-            let mut out = vec![0u16; texels];
-            for (slot, &value) in out.iter_mut().zip(values.iter()) {
-                *slot = f32_to_f16(value);
-            }
-            TexelData::F16(out)
-        } else {
-            let mut out = vec![0.0f32; texels];
-            let count = out.len().min(values.len());
-            out[..count].copy_from_slice(&values[..count]);
-            TexelData::F32(Rc::new(out))
-        };
+        let mut out = vec![0.0f32; texels];
+        let count = out.len().min(values.len());
+        out[..count].copy_from_slice(&values[..count]);
+        let data = TexelData::F32(Rc::new(out));
         let Some(levels) = self.faces.get_mut(face) else {
             return;
         };
@@ -137,11 +130,7 @@ impl Texture {
         self.is_float = true;
         self.ensure_faces();
         let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
-        let data = if format.stores_f16() {
-            TexelData::F16(flipped.iter().map(|&v| f32_to_f16(v)).collect())
-        } else {
-            TexelData::F32(Rc::new(flipped))
-        };
+        let data = TexelData::F32(Rc::new(flipped));
         let Some(levels) = self.faces.get_mut(face) else {
             return;
         };
@@ -182,11 +171,7 @@ impl Texture {
             let src = (h - 1 - row) * w * 4;
             flipped.extend_from_slice(&values[src..src + w * 4]);
         }
-        let plane = if format.stores_f16() {
-            TexelData::F16(flipped.iter().map(|&v| f32_to_f16(v)).collect())
-        } else {
-            TexelData::F32(Rc::new(flipped))
-        };
+        let plane = TexelData::F32(Rc::new(flipped));
         self.is_float = true;
         self.store_layer(level, layer, width, height, format, plane);
     }
@@ -2785,13 +2770,14 @@ impl Texture {
     }
 
     /// Unfiltered integer texel fetch at `(x, y)` and mip `lod`; out-of-range texels read
-    /// `[0, 0, 0, 0]` per ES 3.0 §8.9.2, matching the batched 16-lane fetch.
+    /// `[0, 0, 0, 0]` per ES 3.0 §8.9.2, matching the batched 16-lane fetch. Coordinates
+    /// and level selectors arrive as raw 32-bit integer lane bits.
     pub fn texel_fetch_2d(&self, x: Lane4, y: Lane4, lod: Lane4) -> [Lane4; 4] {
         let levels = match self.faces.first() {
             Some(l) if !l.is_empty() => l,
             _ => return opaque_black(),
         };
-        if lod.eq(Lane4::zero()).mask_all() {
+        if lod.to_u32s().iter().all(|&v| v == 0) {
             if let Some(level) = levels.first() {
                 let w = level.width as usize;
                 let h = level.height as usize;
@@ -2817,20 +2803,20 @@ impl Texture {
                 }
             }
         }
-        let xs = x.to_f32s();
-        let ys = y.to_f32s();
-        let ls = lod.to_f32s();
+        let xs = x.to_i32s();
+        let ys = y.to_i32s();
+        let ls = lod.to_i32s();
         let mut px = [Lane4::zero(); 4];
         for lane in 0..4 {
-            let idx = if ls[lane].is_finite() {
-                (round_nonneg(ls[lane]) as usize).min(levels.len() - 1)
-            } else {
+            let idx = if ls[lane] < 0 {
                 0
+            } else {
+                (ls[lane] as usize).min(levels.len() - 1)
             };
             let Some(level) = levels.get(idx) else {
                 continue;
             };
-            let (xi, yi) = (xs[lane] as i64, ys[lane] as i64);
+            let (xi, yi) = (i64::from(xs[lane]), i64::from(ys[lane]));
             if xi < 0 || yi < 0 || xi >= level.width as i64 || yi >= level.height as i64 {
                 continue;
             }

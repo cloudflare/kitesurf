@@ -290,33 +290,28 @@ pub(super) fn zeroed_for_format(
         return TexelData::Rg32F(vec![0.0; texels * 2]);
     }
     if format.stores_f16() {
-        let mut data = vec![0u16; texels * 4];
-        if matches!(
-            format,
-            TexFormat::R8I | TexFormat::R8Ui | TexFormat::Rg8I | TexFormat::Rg8Ui
-        ) {
-            let one = f32_to_f16(1.0);
-            for px in data.chunks_exact_mut(4) {
-                px[3] = one;
-            }
-        }
-        return TexelData::F16(data);
+        return TexelData::F16(vec![0u16; texels * 4]);
     }
     if format.is_float() || format.is_integer() {
         let mut data = vec![0.0f32; texels * 4];
         if matches!(
             format,
-            TexFormat::R16I
+            TexFormat::R8I
+                | TexFormat::R8Ui
+                | TexFormat::R16I
                 | TexFormat::R16Ui
-                | TexFormat::Rg16I
-                | TexFormat::Rg16Ui
                 | TexFormat::R32I
                 | TexFormat::R32Ui
+                | TexFormat::Rg8I
+                | TexFormat::Rg8Ui
+                | TexFormat::Rg16I
+                | TexFormat::Rg16Ui
                 | TexFormat::Rg32I
                 | TexFormat::Rg32Ui
         ) {
+            let one = f32::from_bits(1);
             for px in data.chunks_exact_mut(4) {
-                px[3] = 1.0;
+                px[3] = one;
             }
         }
         return TexelData::F32(Rc::new(data));
@@ -348,7 +343,8 @@ pub(super) fn zeroed_for_format(
 }
 
 /// Forces the alpha channel of expanded texel storage to one.
-pub(super) fn set_opaque_alpha(data: &mut TexelData) {
+pub(super) fn set_opaque_alpha(data: &mut TexelData, is_integer: bool) {
+    let one = if is_integer { f32::from_bits(1) } else { 1.0 };
     match data {
         TexelData::U8(bytes) => {
             for px in bytes.chunks_exact_mut(4) {
@@ -357,11 +353,11 @@ pub(super) fn set_opaque_alpha(data: &mut TexelData) {
         }
         TexelData::F32(rc) => {
             for px in Rc::make_mut(rc).chunks_exact_mut(4) {
-                px[3] = 1.0;
+                px[3] = one;
             }
         }
         TexelData::F16(halves) => {
-            let one = f32_to_f16(1.0);
+            let one = f32_to_f16(one);
             for px in halves.chunks_exact_mut(4) {
                 px[3] = one;
             }

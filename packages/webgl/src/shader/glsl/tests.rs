@@ -8,8 +8,8 @@ use super::*;
 use crate::math::{Lane16, Lane4};
 use crate::shader::preprocess::preprocess_with_extensions;
 use crate::shader::ir::{
-    frag_out, needs_quad_neighbours, BitUnOp, CompiledShader, NullSampler, Op, TextureSampler,
-    MAX_MRT_OUTPUTS,
+    frag_out, needs_quad_neighbours, BitOp, BitUnOp, CompiledShader, IntBinOp, NullSampler, Op,
+    TextureSampler, MAX_MRT_OUTPUTS,
 };
 use crate::shader::codegen::MAX_RAW_OPS;
 use crate::shader::opt::optimize_and_verify;
@@ -507,7 +507,7 @@ struct RecordingSampler {
     slots: RefCell<Vec<u8>>,
     lods: RefCell<Vec<[f32; 4]>>,
     us: RefCell<Vec<[f32; 4]>>,
-    fetches: RefCell<Vec<[f32; 4]>>,
+    fetches: RefCell<Vec<[i32; 4]>>,
 }
 
 impl RecordingSampler {
@@ -543,7 +543,7 @@ impl TextureSampler for RecordingSampler {
     }
 
     fn texel_fetch_2d(&self, _sampler: u8, x: Lane4, _y: Lane4, _lod: Lane4) -> [Lane4; 4] {
-        self.fetches.borrow_mut().push(x.to_f32s());
+        self.fetches.borrow_mut().push(x.to_i32s());
         Self::color()
     }
 
@@ -1005,6 +1005,45 @@ void main(){
     assert!(y.abs() < 1e-6, "{y}");
 }
 
+/// Converts numeric test uniform values into raw VM lane bits for integer/bool types.
+fn raw_uniform_slots(shader: &CompiledShader, values: &[f32]) -> Vec<f32> {
+    let mut out = values.to_vec();
+    for uniform in &shader.reflection.uniforms {
+        let ty = uniform.ty;
+        let convert: fn(f32) -> f32 = match ty {
+            GlType::Int | GlType::IVec2 | GlType::IVec3 | GlType::IVec4 => {
+                |v: f32| f32::from_bits((v as i32) as u32)
+            }
+            GlType::UInt | GlType::UVec2 | GlType::UVec3 | GlType::UVec4 => {
+                |v: f32| f32::from_bits(v as u32)
+            }
+            GlType::Bool | GlType::BVec2 | GlType::BVec3 | GlType::BVec4 => |v: f32| {
+                if v != 0.0 {
+                    f32::from_bits(u32::MAX)
+                } else {
+                    0.0
+                }
+            },
+            _ => continue,
+        };
+        let lanes = ty.scalar_count();
+        let stride = if uniform.array_stride != 0 {
+            uniform.array_stride as usize
+        } else {
+            lanes
+        };
+        for i in 0..uniform.array_len as usize {
+            let base = uniform.offset as usize + i * stride;
+            for lane in 0..lanes {
+                if let Some(slot) = out.get_mut(base + lane) {
+                    *slot = convert(*slot);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Compiles, optimizes and runs a fragment shader with `uniforms` bound.
 fn run_fragment_uniforms(
     src: &str,
@@ -1014,12 +1053,13 @@ fn run_fragment_uniforms(
 ) -> [[Lane16; 4]; MAX_MRT_OUTPUTS] {
     let raw = ok(src, ShaderStage::Fragment, api);
     let shader: CompiledShader = optimize_and_verify(raw).expect("optimizer accepts the shader");
+    let uniforms = raw_uniform_slots(&shader, uniforms);
     let mut vm = ShaderVm::new();
-    vm.init_draw(&shader, uniforms, samplers);
+    vm.init_draw(&shader, &uniforms, samplers);
     let mut outputs = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
     let alive = vm.exec_fragment(
         &shader,
-        uniforms,
+        &uniforms,
         samplers,
         &fragment_builtins(),
         &[],
@@ -1717,7 +1757,7 @@ void main(){ fragColor = texelFetchOffset(u_tex, ivec2(1, 1), 0, ivec2(2, 0)); }
     let (_, alive) = run_fragment(fetch_src, GlApi::WebGl2, &inputs, &samplers);
     assert!(alive.all_true());
     let fetches = samplers.fetches.borrow();
-    assert!((fetches[0][0] - 3.0).abs() < 1e-6, "{fetches:?}");
+    assert_eq!(fetches[0][0], 3, "{fetches:?}");
     drop(fetches);
 
     let proj_src = r#"#version 300 es
@@ -2207,16 +2247,18 @@ void main() {
         .collect();
     assert_eq!(
         extract,
-        [false],
-        "a uint operand extracts without sign extension"
+        [false, true, true, true, true],
+        "uint bitfieldExtract is unsigned and unpackSnorm4x8 extracts four signed lanes"
     );
     assert!(fs
         .ops
         .iter()
         .any(|op| matches!(op, Op::BitfieldInsert { .. })));
     assert!(
-        fs.ops.iter().any(|op| matches!(op, Op::FloorMod { .. })),
-        "packSnorm4x8 wraps digits"
+        fs.ops
+            .iter()
+            .any(|op| matches!(op, Op::BitBin { op: BitOp::Shl, .. })),
+        "packSnorm4x8 shifts digits into place"
     );
 
     // Negative control: a signed operand sign-extends.
@@ -2452,7 +2494,15 @@ void main() {
     let eq = raw
         .ops
         .iter()
-        .filter(|op| matches!(op, Op::Eq { .. }))
+        .filter(|op| {
+            matches!(
+                op,
+                Op::IntBin {
+                    op: IntBinOp::Eq,
+                    ..
+                }
+            )
+        })
         .count();
     assert_eq!(eq, 3, "one comparison per distinct case value");
     let masks = raw
@@ -2469,7 +2519,10 @@ void main() {
         raw.ops
     );
     let compiled = optimize_and_verify(raw).expect("optimizer accepts the shader");
-    assert!(compiled.ops.iter().any(|op| matches!(op, Op::IfCmp { .. })));
+    assert!(compiled
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::MaskPush { .. } | Op::IfCmp { .. })));
     assert!(!compiled
         .ops
         .iter()
@@ -2664,7 +2717,13 @@ void main() {
     assert_eq!(
         raw.ops
             .iter()
-            .filter(|op| matches!(op, Op::Eq { .. }))
+            .filter(|op| matches!(
+                op,
+                Op::IntBin {
+                    op: IntBinOp::Eq,
+                    ..
+                }
+            ))
             .count(),
         2
     );
@@ -2718,7 +2777,13 @@ void main() {
     assert_eq!(
         raw.ops
             .iter()
-            .filter(|op| matches!(op, Op::Eq { .. }))
+            .filter(|op| matches!(
+                op,
+                Op::IntBin {
+                    op: IntBinOp::Eq,
+                    ..
+                }
+            ))
             .count(),
         1
     );
@@ -3983,11 +4048,12 @@ layout(location = 0) out mediump ivec2 out1[2];
 void main(){ out1[0] = ivec2(3, 4); out1[1] = ivec2(5, 6); }
 "#;
     let outputs = run_fragment_uniforms(narrow, GlApi::WebGl2, &[], &NullSampler);
-    assert_eq!(outputs[0][0].to_array()[0], 3.0);
-    assert_eq!(outputs[0][1].to_array()[0], 4.0);
-    assert_eq!(outputs[0][2].to_array()[0], 0.0, "narrow outputs pad");
-    assert_eq!(outputs[1][0].to_array()[0], 5.0);
-    assert_eq!(outputs[1][1].to_array()[0], 6.0);
+    let bits = |slot: usize, channel: usize| outputs[slot][channel].to_array()[0].to_bits();
+    assert_eq!(bits(0, 0), 3);
+    assert_eq!(bits(0, 1), 4);
+    assert_eq!(bits(0, 2), 0, "narrow outputs pad");
+    assert_eq!(bits(1, 0), 5);
+    assert_eq!(bits(1, 1), 6);
 
     let unsigned = r#"#version 300 es
 precision highp float;
@@ -6503,8 +6569,8 @@ void main() {{
         );
         let raw = ok(&src, ShaderStage::Fragment, GlApi::WebGl2);
         let mut shader = optimize_and_verify(raw).expect("opt");
+        let uniforms = raw_uniform_slots(&shader, &[1.0f32, 0.0, 2.0]);
         shader.compact_for_program();
-        let uniforms = [1.0f32, 0.0, 2.0];
         for cov in [1u32, 2, 3, 5, 8, 0xf, 0x3, 0x6] {
             let active = Lane16::from_array(core::array::from_fn(|i| {
                 f32::from_bits(if cov & (1 << i) != 0 { u32::MAX } else { 0 })

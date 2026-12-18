@@ -118,7 +118,7 @@ fn renderbuffer_storage_keeps_wide_formats_and_quantizes_packed() {
     assert!((rgb10_a2[3] - 2.0f32 / 3.0).abs() < 1e-6);
 
     let rgb10_a2ui = clear_wide(&mut ctx, constants::RGB10_A2UI, [-1.0, 500.25, 2000.0, 5.0]);
-    assert_eq!(rgb10_a2ui, [0.0, 500.0, 1023.0, 3.0]);
+    assert_eq!(rgb10_a2ui.map(f32::to_bits), [0, 500, 1023, 3]);
 
     let r11f = clear_wide(
         &mut ctx,
@@ -206,7 +206,10 @@ fn layered_integer_fbo_preserves_integer_texture_format() {
     assert_eq!(stored.level_depth(0, 0), 2);
     let mut layer1 = vec![0.0f32; 2 * 2 * 4];
     assert!(stored.copy_layer_rgba32f_flipped(0, 1, &mut layer1));
-    assert_eq!(&layer1[0..4], &[-85.0, 0.0, 0.0, 1.0]);
+    assert_eq!(
+        layer1[0..4].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        vec![(-85i32) as u32, 0, 0, 1]
+    );
     let mut layer0 = vec![9.0f32; 2 * 2 * 4];
     assert!(stored.copy_layer_rgba32f_flipped(0, 0, &mut layer0));
     assert_eq!(layer0, initial_layer0, "layer 0 was rewritten");
@@ -1357,7 +1360,16 @@ fn integer_varying_encoding_matches_the_vm_lane_model() {
         offset: 0,
         size: None,
     };
-    let clip = [0.0f32, 0.0, 0.0, 0.0, 0.0, -1.0, 2147483648.0, f32::NAN];
+    let clip = [
+        0.0f32,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        f32::from_bits((-1i32) as u32),
+        f32::from_bits(i32::MIN as u32),
+        f32::from_bits(u32::MAX),
+    ];
     let written = capture_primitives(
         &crate::gl::transform_feedback::TfStream {
             draw_mode: PrimitiveMode::Points,

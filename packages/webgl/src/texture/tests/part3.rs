@@ -332,30 +332,20 @@ pub(super) fn texel_fetch_2d_16_batches_in_bounds_and_zeroes_out_of_bounds() {
     let tex = gradient(8, 8);
     let mut bound = BoundSamplers::new();
     assert!(bound.bind(0, &tex, SamplerState::default()));
-    let xs = [
-        [-1.0f32, 0.0, 3.0, 7.0],
-        [1.5, 7.0, 8.0, 2.0],
-        [0.0, 4.0, 6.0, 1.0],
-        [3.0, 5.0, 7.0, 9.0],
-    ];
-    let ys = [
-        [0.0f32, 2.0, 8.0, 7.0],
-        [1.0, 3.0, 0.0, 5.0],
-        [0.0, 7.0, 7.0, 1.0],
-        [2.0, 4.0, 6.0, 8.0],
-    ];
-    let x = lanes16(&xs);
-    let y = lanes16(&ys);
+    let xs = [[-1, 0, 3, 7], [1, 7, 8, 2], [0, 4, 6, 1], [3, 5, 7, 9]];
+    let ys = [[0, 2, 8, 7], [1, 3, 0, 5], [0, 7, 7, 1], [2, 4, 6, 8]];
+    let x = lanes16_i32(&xs);
+    let y = lanes16_i32(&ys);
     let active = Lane16::all_ones();
     let mut out = [Lane16::zero(); 4];
     bound.texel_fetch_2d_16(0, &x, &y, &Lane16::zero(), &active, &mut out);
     for q in 0..4 {
         for l in 0..4 {
             let (ix, iy) = (xs[q][l], ys[q][l]);
-            let in_bounds = (0.0..8.0).contains(&ix) && (0.0..8.0).contains(&iy);
+            let in_bounds = (0..8).contains(&ix) && (0..8).contains(&iy);
             let want = if in_bounds {
-                let x4 = Lane4::splat_f32(ix);
-                let y4 = Lane4::splat_f32(iy);
+                let x4 = Lane4::splat_i32(ix);
+                let y4 = Lane4::splat_i32(iy);
                 tex.texel_fetch_2d(x4, y4, Lane4::zero())[0].to_f32s()[0]
             } else {
                 0.0
@@ -364,8 +354,7 @@ pub(super) fn texel_fetch_2d_16_batches_in_bounds_and_zeroes_out_of_bounds() {
         }
     }
     // The out-of-range lane is `[0, 0, 0, 0]`, not the clamped edge texel.
-    let out_of_range =
-        tex.texel_fetch_2d(Lane4::splat_f32(-1.0), Lane4::splat_f32(8.0), Lane4::zero());
+    let out_of_range = tex.texel_fetch_2d(Lane4::splat_i32(-1), Lane4::splat_i32(8), Lane4::zero());
     assert_eq!(out[1].0[0].to_f32s()[0], 0.0);
     for channel in out_of_range {
         assert_eq!(
@@ -395,10 +384,10 @@ pub(super) fn texel_fetch_2d_16_batches_in_bounds_and_zeroes_out_of_bounds() {
     let chain = upload_u8_chain(&[8, 4, 2]);
     let mut bound = BoundSamplers::new();
     assert!(bound.bind(0, &chain, SamplerState::default()));
-    let lod = lanes16(&[[0.0f32, 1.0, 2.0, 0.0]; 4]);
-    let xs = [[0.0f32, 1.0, 1.0, 7.0]; 4];
-    let ys = [[0.0f32, 1.0, 0.0, 7.0]; 4];
-    let (x, y) = (lanes16(&xs), lanes16(&ys));
+    let lod = lanes16_i32(&[[0, 1, 2, 0]; 4]);
+    let xs = [[0, 1, 1, 7]; 4];
+    let ys = [[0, 1, 0, 7]; 4];
+    let (x, y) = (lanes16_i32(&xs), lanes16_i32(&ys));
     let mut out = [Lane16::zero(); 4];
     bound.texel_fetch_2d_16(0, &x, &y, &lod, &Lane16::all_ones(), &mut out);
     for q in 0..4 {
@@ -412,9 +401,9 @@ pub(super) fn texel_fetch_2d_16_batches_in_bounds_and_zeroes_out_of_bounds() {
         }
     }
     // A varying LOD that lands out of range on its level is `[0, 0, 0, 0]` as well.
-    let lod2 = lanes16(&[[2.0f32; 4]; 4]);
-    let xo = lanes16(&[[0.0f32, 5.0, 1.0, 2.0]; 4]);
-    let yo = lanes16(&[[0.0f32; 4]; 4]);
+    let lod2 = lanes16_i32(&[[2; 4]; 4]);
+    let xo = lanes16_i32(&[[0, 5, 1, 2]; 4]);
+    let yo = lanes16_i32(&[[0; 4]; 4]);
     let mut out = [Lane16::splat_f32(7.0); 4];
     bound.texel_fetch_2d_16(0, &xo, &yo, &lod2, &Lane16::all_ones(), &mut out);
     assert_eq!(
@@ -773,7 +762,7 @@ pub(super) fn srgb8_alpha8_decodes_with_the_lut() {
     let second = sample_2d_at(&tex, &state, 0.75, 0.5);
     assert_eq!(second[0], 1.0);
 
-    let fetch = tex.texel_fetch_2d(Lane4::splat_f32(0.0), Lane4::splat_f32(0.0), Lane4::zero());
+    let fetch = tex.texel_fetch_2d(Lane4::splat_i32(0), Lane4::splat_i32(0), Lane4::zero());
     assert!((fetch[0].to_f32s()[0] - 0.215_860_5).abs() < 1e-6);
 }
 
@@ -949,7 +938,7 @@ pub(super) fn storage_bytes_per_texel_matches_the_decoder() {
             TexFormat::Rgba8Ui,
             0x1908,
             TexDataType::UnsignedByte,
-            8,
+            16,
             true,
         ),
     ];
@@ -2291,26 +2280,16 @@ pub(super) fn texel_fetch_2d_16_batches_float_levels() {
     .expect("float upload");
     let mut bound = BoundSamplers::new();
     assert!(bound.bind(0, &tex, SamplerState::default()));
-    let xs = [
-        [-1.0f32, 0.0, 2.0, 3.0],
-        [1.0, 2.0, 0.0, 1.0],
-        [0.0, 2.0, 1.0, 3.0],
-        [1.0, 0.0, 2.0, 1.0],
-    ];
-    let ys = [
-        [0.0f32, 1.0, 0.0, 1.0],
-        [1.0, 0.0, 2.0, 1.0],
-        [0.0, 1.0, 0.0, 1.0],
-        [2.0, 0.0, 1.0, 1.0],
-    ];
-    let x = lanes16(&xs);
-    let y = lanes16(&ys);
+    let xs = [[-1, 0, 2, 3], [1, 2, 0, 1], [0, 2, 1, 3], [1, 0, 2, 1]];
+    let ys = [[0, 1, 0, 1], [1, 0, 2, 1], [0, 1, 0, 1], [2, 0, 1, 1]];
+    let x = lanes16_i32(&xs);
+    let y = lanes16_i32(&ys);
     let mut out = [Lane16::zero(); 4];
     bound.texel_fetch_2d_16(0, &x, &y, &Lane16::zero(), &Lane16::all_ones(), &mut out);
     for q in 0..4 {
         for lane in 0..4 {
             let (ix, iy) = (xs[q][lane], ys[q][lane]);
-            let want = if (0.0..3.0).contains(&ix) && (0.0..2.0).contains(&iy) {
+            let want = if (0..3).contains(&ix) && (0..2).contains(&iy) {
                 let index = iy as usize * 3 + ix as usize;
                 index as f32 * 4.0 + 0.5
             } else {
@@ -2353,19 +2332,9 @@ pub(super) fn texel_fetch_2d_rgba32f_bit_exact_with_out_of_bounds_and_partial_ma
     });
     let mut bound = BoundSamplers::new();
     assert!(bound.bind(0, &tex, SamplerState::default()));
-    let xs = [
-        [-1.0f32, 0.0, 2.0, 3.0],
-        [1.0, 2.0, 0.0, 1.0],
-        [0.0, 2.0, 1.0, 3.0],
-        [1.0, 0.0, 2.0, 1.0],
-    ];
-    let ys = [
-        [0.0f32, 1.0, 0.0, 1.0],
-        [1.0, 0.0, 2.0, 1.0],
-        [0.0, 1.0, 0.0, 1.0],
-        [2.0, 0.0, 1.0, 1.0],
-    ];
-    let (x, y) = (lanes16(&xs), lanes16(&ys));
+    let xs = [[-1, 0, 2, 3], [1, 2, 0, 1], [0, 2, 1, 3], [1, 0, 2, 1]];
+    let ys = [[0, 1, 0, 1], [1, 0, 2, 1], [0, 1, 0, 1], [2, 0, 1, 1]];
+    let (x, y) = (lanes16_i32(&xs), lanes16_i32(&ys));
     let active = Lane16::from_array(core::array::from_fn(|i| {
         if i < 4 || (8..12).contains(&i) {
             1.0
@@ -2376,8 +2345,8 @@ pub(super) fn texel_fetch_2d_rgba32f_bit_exact_with_out_of_bounds_and_partial_ma
     .gt(Lane16::zero());
     let mut out = [Lane16::splat_f32(7.0); 4];
     bound.texel_fetch_2d_16(0, &x, &y, &Lane16::zero(), &active, &mut out);
-    let expected = |ix: f32, iy: f32, c: usize| -> f32 {
-        if (0.0..3.0).contains(&ix) && (0.0..2.0).contains(&iy) {
+    let expected = |ix: i32, iy: i32, c: usize| -> f32 {
+        if (0..3).contains(&ix) && (0..2).contains(&iy) {
             floats[(iy as usize * 3 + ix as usize) * 4 + c]
         } else {
             0.0
@@ -2401,8 +2370,8 @@ pub(super) fn texel_fetch_2d_rgba32f_bit_exact_with_out_of_bounds_and_partial_ma
         }
     }
     for q in 0..4 {
-        let xq = Lane4::from_f32s(xs[q][0], xs[q][1], xs[q][2], xs[q][3]);
-        let yq = Lane4::from_f32s(ys[q][0], ys[q][1], ys[q][2], ys[q][3]);
+        let xq = Lane4::from_bits(xs[q].map(|v| v as u32));
+        let yq = Lane4::from_bits(ys[q].map(|v| v as u32));
         let got = tex.texel_fetch_2d(xq, yq, Lane4::zero());
         for (c, got_c) in got.iter().enumerate() {
             for lane in 0..4 {
@@ -2533,7 +2502,7 @@ pub(super) fn depth24_stencil8_upload_decodes_depth() {
     assert!(TexFormat::Depth24Stencil8.is_depth());
 }
 
-/// Integer formats keep raw values and out-of-range fetches read zero.
+/// Integer formats keep raw 32-bit lanes and out-of-range fetches read zero.
 #[test]
 pub(super) fn r32i_and_rgba8ui_texel_fetch_are_exact() {
     let mut signed = Texture::new(TextureTarget::Tex2D);
@@ -2552,11 +2521,11 @@ pub(super) fn r32i_and_rgba8ui_texel_fetch_are_exact() {
         .expect("R32I upload");
     assert!(TexFormat::R32I.is_integer());
     let fetch = signed.texel_fetch_2d(Lane4::zero(), Lane4::zero(), Lane4::zero());
-    assert_eq!(fetch[0].to_f32s()[0], -7.0);
-    assert_eq!(fetch[1].to_f32s()[0], 0.0);
-    assert_eq!(fetch[3].to_f32s()[0], 1.0);
-    let oob = signed.texel_fetch_2d(Lane4::splat_f32(4.0), Lane4::zero(), Lane4::zero());
-    assert_eq!(oob[0].to_f32s()[0], 0.0);
+    assert_eq!(fetch[0].to_f32s()[0].to_bits(), (-7i32) as u32);
+    assert_eq!(fetch[1].to_f32s()[0].to_bits(), 0);
+    assert_eq!(fetch[3].to_f32s()[0].to_bits(), 1);
+    let oob = signed.texel_fetch_2d(Lane4::splat_i32(4), Lane4::zero(), Lane4::zero());
+    assert_eq!(oob[0].to_f32s()[0].to_bits(), 0);
 
     let mut unsigned = Texture::new(TextureTarget::Tex2D);
     unsigned
@@ -2575,12 +2544,12 @@ pub(super) fn r32i_and_rgba8ui_texel_fetch_are_exact() {
     let fetch = unsigned.texel_fetch_2d(Lane4::zero(), Lane4::zero(), Lane4::zero());
     assert_eq!(
         [
-            fetch[0].to_f32s()[0],
-            fetch[1].to_f32s()[0],
-            fetch[2].to_f32s()[0],
-            fetch[3].to_f32s()[0],
+            fetch[0].to_f32s()[0].to_bits(),
+            fetch[1].to_f32s()[0].to_bits(),
+            fetch[2].to_f32s()[0].to_bits(),
+            fetch[3].to_f32s()[0].to_bits(),
         ],
-        [10.0, 20.0, 30.0, 40.0]
+        [10, 20, 30, 40]
     );
 }
 
@@ -2635,45 +2604,35 @@ pub(super) fn layer_flipped_upload_and_copy_round_trip() {
     assert!(!tex.copy_layer_rgba8_flipped(0, 2, &mut back));
 }
 
-/// `texelFetch` batches share loads for row/column reductions and stay bit-exact for NaN,
-/// infinities, negative fractions and out-of-range lanes on both U8 and F32 levels.
+/// `texelFetch` batches share loads for row/column reductions and stay bit-exact for
+/// extreme, negative and out-of-range integer lanes on both U8 and F32 levels.
 #[test]
-pub(super) fn texel_fetch_2d_16_shares_row_loads_and_matches_nan_and_inf_lanes() {
+pub(super) fn texel_fetch_2d_16_shares_row_loads_and_matches_extreme_lanes() {
     let mut f32_tex = Texture::new(TextureTarget::Tex2D);
     push_float_level(&mut f32_tex, 8, 8);
     let u8_tex = gradient(8, 8);
-    // A uniform quad, a shared row pair, a shared texel, and the edge coordinate forms.
+    // A uniform quad, a shared row pair, a shared texel, and extreme out-of-range lanes.
     let xs = [
-        [3.0f32, 3.0, 3.0, 3.0],
-        [2.0, 2.0, 5.0, 5.0],
-        [0.0, -1.0, -1.0, 0.0],
-        [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5],
+        [3, 3, 3, 3],
+        [2, 2, 5, 5],
+        [0, -1, -1, 0],
+        [i32::MIN, i32::MAX, -1, 8],
     ];
-    let ys = [
-        [4.0f32, 4.0, 4.0, 4.0],
-        [1.0, 1.0, 6.0, 6.0],
-        [0.0, -1.0, -1.0, 0.0],
-        [0.0, 0.0, 0.0, 0.0],
-    ];
-    // Huge, fractional and edge coordinates, plus another in-range row share.
+    let ys = [[4, 4, 4, 4], [1, 1, 6, 6], [0, -1, -1, 0], [0, 0, 0, 0]];
+    // Huge and edge lanes, plus another in-range row share.
     let xs2 = [
-        [7.0f32, 7.0, 7.0, 7.0],
-        [1.5, 1.5, 6.999, -0.0],
-        [8.0, 0.0, 3.0, 7.0],
-        [3.0e9, -3.0e9, f32::MAX, f32::MIN],
+        [7, 7, 7, 7],
+        [1, 1, 6, 0],
+        [8, 0, 3, 7],
+        [i32::MAX, i32::MIN, i32::MAX - 1, i32::MIN + 1],
     ];
-    let ys2 = [
-        [7.0f32, 7.0, 7.0, 7.0],
-        [2.5, 2.5, 6.999, -0.0],
-        [0.0, 8.0, 0.0, 8.0],
-        [0.0, 0.0, 0.0, 0.0],
-    ];
+    let ys2 = [[7, 7, 7, 7], [2, 2, 6, 0], [0, 8, 0, 8], [0, 0, 0, 0]];
     let zero = Lane16::zero();
     for tex in [&u8_tex, &f32_tex] {
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, tex, SamplerState::default()));
         for (xs, ys) in [(&xs, &ys), (&xs2, &ys2)] {
-            let (x, y) = (lanes16(xs), lanes16(ys));
+            let (x, y) = (lanes16_i32(xs), lanes16_i32(ys));
             let mut out = [Lane16::splat_f32(9.0); 4];
             bound.texel_fetch_2d_16(0, &x, &y, &zero, &Lane16::all_ones(), &mut out);
             for q in 0..4 {
@@ -2685,8 +2644,8 @@ pub(super) fn texel_fetch_2d_16_shares_row_loads_and_matches_nan_and_inf_lanes()
         }
         // Negative control: an out-of-range lane sharing texel 0 with an in-range lane
         // is still zeroed by the mask, so a shared load cannot leak its neighbour.
-        let x = lanes16(&[[0.0f32, -1.0, -1.0, 0.0]; 4]);
-        let y = lanes16(&[[0.0f32, -1.0, -1.0, 0.0]; 4]);
+        let x = lanes16_i32(&[[0, -1, -1, 0]; 4]);
+        let y = lanes16_i32(&[[0, -1, -1, 0]; 4]);
         let mut out = [Lane16::zero(); 4];
         bound.texel_fetch_2d_16(0, &x, &y, &zero, &Lane16::all_ones(), &mut out);
         let want = tex.texel_fetch_2d(x.0[0], y.0[0], Lane4::zero());

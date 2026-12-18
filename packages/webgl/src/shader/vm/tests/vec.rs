@@ -565,8 +565,8 @@ fn mask_else_and_exit_if_match_lane_semantics() {
 #[test]
 fn indexed_loads_match_across_fast_and_slow_paths() {
     // The `LoadUniformIndexed`/`LoadRegIndexed` fast tags must reproduce the wide
-    // `exec_indexed` gather bit for bit for uniform, divergent, out-of-range, negative,
-    // fractional and NaN indices, at both a unit and a strided array stride.
+    // `exec_indexed` gather bit for bit for uniform, divergent, out-of-range, negative and
+    // extreme raw i32 indices, at both a unit and a strided array stride.
     let uniforms: Vec<f32> = (0..48).map(|i| i as f32 * 0.25 - 3.0).collect();
     let mut ops = vec![Op::LoadInput { dst: 0, slot: 0 }];
     for k in 0..8u16 {
@@ -620,38 +620,26 @@ fn indexed_loads_match_across_fast_and_slow_paths() {
     let inputs: Vec<Lane16> = core::iter::once(lanes(|_| 0.0))
         .chain((0..8).map(|r: i32| lanes(move |i| (i as i32 + r * 5) as f32 * 0.5 - 2.0)))
         .collect();
-    let patterns: [[f32; 16]; 8] = [
-        [3.0; 16],
-        core::array::from_fn(|i| (i % 5) as f32),
-        [1000.0; 16],
-        [-7.0; 16],
-        [2.75; 16],
-        [f32::NAN; 16],
-        [f32::INFINITY; 16],
-        core::array::from_fn(|i| {
-            [
-                f32::NAN,
-                -3.5,
-                0.0,
-                2.9,
-                6.0,
-                f32::INFINITY,
-                1.5,
-                -0.0,
-                3.0,
-                3.0,
-                3.0,
-                3.0,
-                3.0,
-                3.0,
-                3.0,
-                3.0,
-            ][i]
-        }),
+    let patterns: [[i32; 16]; 8] = [
+        [3; 16],
+        core::array::from_fn(|i| (i % 5) as i32),
+        [1000; 16],
+        [-7; 16],
+        [0; 16],
+        [i32::MIN; 16],
+        [i32::MAX; 16],
+        core::array::from_fn(|i| [i32::MIN, -3, 0, 2, 6, 4, 1, -1, 3, 3, 3, 3, 3, 3, 3, 3][i]),
     ];
+    let clamp = |idx: i32, len: u16| -> usize {
+        if len == 0 || idx <= 0 {
+            0
+        } else {
+            (idx as usize).min(usize::from(len - 1))
+        }
+    };
     for pattern in patterns {
         let mut case = inputs.clone();
-        case[0] = Lane16::from_array(pattern);
+        case[0] = Lane16::from_array(pattern.map(|n| f32::from_bits(n as u32)));
         let fast_shader = shader(ops.clone(), 32, Vec::new());
         let slow_shader = shader(ops.clone(), 300, Vec::new());
         let mut fast = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
@@ -678,12 +666,93 @@ fn indexed_loads_match_across_fast_and_slow_paths() {
             Lane16::all_ones(),
             &mut slow,
         );
+        for (lane, &idx) in pattern.iter().enumerate() {
+            let unit = clamp(idx, 8);
+            let strided = clamp(idx, 4);
+            let want = [
+                uniforms[unit].to_bits(),
+                inputs[1 + unit].to_array()[lane].to_bits(),
+                uniforms[2 + strided * 2].to_bits(),
+                inputs[1 + strided * 2].to_array()[lane].to_bits(),
+            ];
+            let got = [
+                out_slot(&fast, 0).to_u32_array()[lane],
+                out_slot(&fast, 1).to_u32_array()[lane],
+                out_slot(&fast, 2).to_u32_array()[lane],
+                out_slot(&fast, 3).to_u32_array()[lane],
+            ];
+            assert_eq!(got, want, "fast lane {lane} idx {idx}");
+        }
         for slot in 0..4usize {
             assert_eq!(
                 bits(out_slot(&fast, slot)),
                 bits(out_slot(&slow, slot)),
                 "slot {slot}"
             );
+        }
+    }
+}
+
+#[test]
+fn store_reg_indexed_preserves_raw_bits_and_clamps_indices() {
+    // Each source lane writes only its lane position at `base + clamp(idx) * stride`, so raw
+    // words (NaN payloads, sign bits) round-trip and negative/huge indices clamp.
+    let idx_bits: [i32; 16] = [0, 1, 2, 3, -1, 4, 7, 100, 0, 1, 2, 3, i32::MIN, 2, 1, 0];
+    let src_bits: [u32; 16] = [
+        0xDEAD_BEEF,
+        0x7FC0_1234,
+        0x8000_0000,
+        0x3F80_0000,
+        0x0000_0000,
+        0xFFFF_FFFF,
+        0x7F80_0000,
+        0xFF80_0000,
+        0x0000_0001,
+        0x7FFF_FFFF,
+        0x4000_0000,
+        0xC000_0000,
+        0x1234_5678,
+        0x9ABC_DEF0,
+        0xA5A5_5A5A,
+        0x5A5A_A5A5,
+    ];
+    let initial: [Lane16; FAST_REG_CAP] = core::array::from_fn(|r| {
+        if r == 0 {
+            Lane16::from_array(idx_bits.map(|n| f32::from_bits(n as u32)))
+        } else if r == 1 {
+            Lane16::from_array(src_bits.map(f32::from_bits))
+        } else if (10..15).contains(&r) {
+            Lane16::splat_f32((r as f32) * 10.0)
+        } else {
+            Lane16::zero()
+        }
+    });
+    let mask = lanes(|i| i as f32).lt(Lane16::splat_f32(10.0));
+    for active in [Lane16::all_ones(), mask] {
+        let op = Op::StoreRegIndexed {
+            base: 10,
+            idx: 0,
+            stride: 1,
+            len: 4,
+            src: 1,
+        };
+        let (fast, slow) = run_both(op, &initial, active);
+        let active_bits = bits(active);
+        let mut want = initial;
+        for (lane, &idx) in idx_bits.iter().enumerate() {
+            if active_bits[lane] == 0 {
+                continue;
+            }
+            let k = if idx <= 0 { 0 } else { (idx as usize).min(3) };
+            let off = 10 + k;
+            let (q, l) = (lane / 4, lane % 4);
+            let mut words = want[off].0[q].to_bits();
+            words[l] = src_bits[lane];
+            want[off].0[q] = Lane4::from_bits(words);
+        }
+        for r in 0..FAST_REG_CAP {
+            assert_eq!(bits(fast[r]), bits(slow[r]), "{op:?} reg {r}");
+            assert_eq!(bits(fast[r]), bits(want[r]), "{op:?} reg {r}");
         }
     }
 }

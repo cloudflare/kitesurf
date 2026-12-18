@@ -8,7 +8,7 @@ use super::{
 };
 use crate::math::{Lane16, Lane4};
 use crate::shader::ir::{
-    builtin_id, BitOp, BitUnOp, CmpOp, CompiledShader, IntBinOp, IntUnOp, NullSampler, Op,
+    builtin_id, BitCast, BitOp, BitUnOp, CmpOp, CompiledShader, IntBinOp, IntUnOp, NullSampler, Op,
     RawShader, ShaderReflection, ShaderStage, TextureSampler, VecBinOp, VecUnOp, MAX_MRT_OUTPUTS,
 };
 
@@ -711,18 +711,17 @@ pub(super) fn arg_reference(
 }
 
 #[test]
-fn integer_bitwise_ops_convert_lanes_to_i32() {
-    // 6 & 3 = 2, 6 | 3 = 7, 6 ^ 3 = 5, and `~5` (5 ^ -1) = -6. The raw f32 bit patterns
-    // would give 3, 6, 0 and a wrong `~`, so both interpreters must round-trip through `i32`.
+fn integer_bitwise_ops_use_raw_i32_words() {
+    // 6 & 3 = 2, 6 | 3 = 7, 6 ^ 3 = 5, and `~5` (5 ^ -1) = -6 over raw two's-complement
+    // words; the inputs and results are lane bit patterns, not numeric f32 values.
     let cases = [
-        (BitOp::And, 6.0, 3.0, 2.0),
-        (BitOp::Or, 6.0, 3.0, 7.0),
-        (BitOp::Xor, 6.0, 3.0, 5.0),
-        (BitOp::Xor, 5.0, -1.0, -6.0),
-        // Negative control: the shift ops already used `int_binop` and must not change.
-        (BitOp::Shl, 1.0, 4.0, 16.0),
-        (BitOp::Shr, 32.0, 2.0, 8.0),
-        (BitOp::Shr, -16.0, 2.0, -4.0),
+        (BitOp::And, 6i32, 3i32, 2i32),
+        (BitOp::Or, 6, 3, 7),
+        (BitOp::Xor, 6, 3, 5),
+        (BitOp::Xor, 5, -1, -6),
+        (BitOp::Shl, 1, 4, 16),
+        (BitOp::Shr, 32, 2, 8),
+        (BitOp::Shr, -16, 2, -4),
     ];
     for (bit, a, b, want) in cases {
         let op = Op::BitBin {
@@ -731,25 +730,63 @@ fn integer_bitwise_ops_convert_lanes_to_i32() {
             a: 0,
             b: 4,
         };
-        let (fast, slow) = bit_op_both(op, a, b);
-        assert_eq!(fast.to_array(), [want; 16], "{op:?} on FastRegs");
-        assert_eq!(slow.to_array(), [want; 16], "{op:?} on SliceRegs");
+        let (fast, slow) = bit_op_both(op, f32::from_bits(a as u32), f32::from_bits(b as u32));
+        assert_eq!(fast.to_i32_array(), [want; 16], "{op:?} on FastRegs");
+        assert_eq!(slow.to_i32_array(), [want; 16], "{op:?} on SliceRegs");
     }
+    // Negative control: float bit patterns are words, so 6.0 & 3.0 keeps 0x4040_0000.
+    let op = Op::BitBin {
+        op: BitOp::And,
+        dst: 1,
+        a: 0,
+        b: 4,
+    };
+    let (fast, slow) = bit_op_both(op, 6.0, 3.0);
+    assert_eq!(fast.to_u32_array(), [0x4040_0000; 16], "{op:?} on FastRegs");
+    assert_eq!(
+        slow.to_u32_array(),
+        [0x4040_0000; 16],
+        "{op:?} on SliceRegs"
+    );
 }
 
 #[test]
 fn unsigned_right_shift_is_logical() {
     // 0xBC00_0000u >> 24u is 0x00BC, not the 0xFFFF_FFBC an arithmetic shift produces.
-    let packed = 0xBC00_0000u32 as f32;
     let cases = [
-        (BitOp::UShr, packed, 24.0, 0xBC as f32),
-        (BitOp::UShr, packed, 16.0, 0xBC00u32 as f32),
+        (
+            BitOp::UShr,
+            f32::from_bits(0xBC00_0000),
+            f32::from_bits(24),
+            0xBC,
+        ),
+        (
+            BitOp::UShr,
+            f32::from_bits(0xBC00_0000),
+            f32::from_bits(16),
+            0xBC00,
+        ),
         // The count masks to five bits: `33 & 31` shifts by one.
-        (BitOp::UShr, 256.0, 33.0, 128.0),
-        (BitOp::UShr, -16.0, 2.0, 0x3FFF_FFFCu32 as f32),
+        (BitOp::UShr, f32::from_bits(256), f32::from_bits(33), 128),
+        (
+            BitOp::UShr,
+            f32::from_bits((-16i32) as u32),
+            f32::from_bits(2),
+            0x3FFF_FFFC,
+        ),
         // Negative controls: `Shr` stays arithmetic and sign-extends.
-        (BitOp::Shr, packed, 24.0, -68.0),
-        (BitOp::Shr, -16.0, 2.0, -4.0),
+        (
+            BitOp::Shr,
+            f32::from_bits(0xBC00_0000),
+            f32::from_bits(24),
+            (-68i32) as u32,
+        ),
+        (
+            BitOp::Shr,
+            f32::from_bits((-16i32) as u32),
+            f32::from_bits(2),
+            (-4i32) as u32,
+        ),
     ];
     for (bit, a, b, want) in cases {
         let op = Op::BitBin {
@@ -759,27 +796,51 @@ fn unsigned_right_shift_is_logical() {
             b: 4,
         };
         let (fast, slow) = bit_op_both(op, a, b);
-        assert_eq!(fast.to_array(), [want; 16], "{op:?} on FastRegs");
-        assert_eq!(slow.to_array(), [want; 16], "{op:?} on SliceRegs");
+        assert_eq!(fast.to_u32_array(), [want; 16], "{op:?} on FastRegs");
+        assert_eq!(slow.to_u32_array(), [want; 16], "{op:?} on SliceRegs");
     }
 }
 
 #[test]
-fn integer_bitwise_ops_keep_unsigned_high_bits() {
-    // `packHalf2x16(vec2(0.0, -1.0))` is 0xBC00_0000 as a float. Casting through `i32`
-    // saturates it to 0x7FFF_FFFF, so `& 0xFFFF` would return 0xFFFF instead of 0.
-    let hi = 0x8000_0000u32 as f32;
-    let packed = 0xBC00_0000u32 as f32;
+fn integer_bitwise_ops_keep_raw_high_bits() {
+    // High-bit words stay intact: `packHalf2x16(vec2(0.0, -1.0))` is the raw word 0xBC00_0000.
+    let packed = 0xBC00_0000u32;
+    let hi = 0x8000_0000u32;
     let cases = [
-        (BitOp::And, packed, 65535.0, 0.0),
-        (BitOp::And, hi, 65535.0, 0.0),
-        (BitOp::And, hi, hi, i32::MIN as f32),
-        (BitOp::Xor, packed, packed, 0.0),
-        (BitOp::Xor, hi, -1.0, i32::MAX as f32),
-        (BitOp::Shr, packed, 16.0, -17408.0),
-        // Non-finite lanes convert to 0 instead of a saturated bit pattern.
-        (BitOp::And, f32::NAN, 65535.0, 0.0),
-        (BitOp::And, f32::INFINITY, 65535.0, 0.0),
+        (BitOp::And, f32::from_bits(packed), f32::from_bits(65535), 0),
+        (BitOp::And, f32::from_bits(hi), f32::from_bits(65535), 0),
+        (BitOp::And, f32::from_bits(hi), f32::from_bits(hi), hi),
+        (
+            BitOp::Xor,
+            f32::from_bits(packed),
+            f32::from_bits(packed),
+            0,
+        ),
+        (
+            BitOp::Xor,
+            f32::from_bits(hi),
+            f32::from_bits(u32::MAX),
+            0x7FFF_FFFF,
+        ),
+        (
+            BitOp::Shr,
+            f32::from_bits(packed),
+            f32::from_bits(16),
+            (-17408i32) as u32,
+        ),
+        // Non-finite float patterns are raw words too, not converted to zero.
+        (
+            BitOp::And,
+            f32::NAN,
+            f32::from_bits(0x7FFF_FFFF),
+            0x7FC0_0000,
+        ),
+        (
+            BitOp::And,
+            f32::INFINITY,
+            f32::from_bits(0x7FFF_FFFF),
+            0x7F80_0000,
+        ),
     ];
     for (bit, a, b, want) in cases {
         let op = Op::BitBin {
@@ -789,103 +850,93 @@ fn integer_bitwise_ops_keep_unsigned_high_bits() {
             b: 4,
         };
         let (fast, slow) = bit_op_both(op, a, b);
-        assert_eq!(fast.to_array(), [want; 16], "{op:?} on FastRegs");
-        assert_eq!(slow.to_array(), [want; 16], "{op:?} on SliceRegs");
+        assert_eq!(fast.to_u32_array(), [want; 16], "{op:?} on FastRegs");
+        assert_eq!(slow.to_u32_array(), [want; 16], "{op:?} on SliceRegs");
     }
 }
 
-/// Scalar `int_bits` model for the float-encoded integer lanes in `int_binop`.
-fn bit_ref(op: BitOp, a: f32, b: f32) -> f32 {
-    let int_bits = |v: f32| if v.is_finite() { (v as i64) as i32 } else { 0 };
-    let (p, q) = (int_bits(a), int_bits(b));
-    let r = match op {
-        BitOp::And => p & q,
-        BitOp::Or => p | q,
-        BitOp::Xor => p ^ q,
-        BitOp::Shl => p << (q & 31),
-        BitOp::Shr => p >> (q & 31),
-        BitOp::UShr => ((p as u32) >> ((q as u32) & 31)) as i32,
-    };
-    r as f32
+/// Scalar raw-word model for the `BitOp` lanes.
+fn bit_ref(op: BitOp, a: u32, b: u32) -> u32 {
+    match op {
+        BitOp::And => a & b,
+        BitOp::Or => a | b,
+        BitOp::Xor => a ^ b,
+        BitOp::Shl => (a as i32).wrapping_shl(b) as u32,
+        BitOp::Shr => (a as i32).wrapping_shr(b) as u32,
+        BitOp::UShr => a.wrapping_shr(b),
+    }
 }
 
-fn check_bit_lanes(bit: BitOp, a: [f32; 16], b: [f32; 16]) {
+fn check_bit_lanes(bit: BitOp, a: [u32; 16], b: [u32; 16]) {
     let op = Op::BitBin {
         op: bit,
         dst: 1,
         a: 0,
         b: 4,
     };
-    let (fast, slow) = bit_op_lanes_both(op, a, b);
-    let want: [f32; 16] = core::array::from_fn(|i| bit_ref(bit, a[i], b[i]));
-    let want = want.map(f32::to_bits);
-    assert_eq!(bits(fast), want, "{bit:?} on FastRegs");
-    assert_eq!(bits(slow), want, "{bit:?} on SliceRegs");
+    let (fast, slow) = bit_op_lanes_both(op, a.map(f32::from_bits), b.map(f32::from_bits));
+    let want: [u32; 16] = core::array::from_fn(|i| bit_ref(bit, a[i], b[i]));
+    assert_eq!(fast.to_u32_array(), want, "{bit:?} on FastRegs");
+    assert_eq!(slow.to_u32_array(), want, "{bit:?} on SliceRegs");
 }
 
 #[test]
 fn bitwise_simd_matches_scalar_across_lanes_and_shifts() {
-    let a = [
-        6.0,
-        -1.0,
-        0.0,
-        -16.0,
-        0xBC00_0000u32 as f32,
-        2147483648.0,
-        -2147483648.0,
-        3154116608.0,
-        -0.5,
-        0.5,
-        1e9,
-        -1e9,
-        f32::NAN,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        4294967296.0,
+    let a: [u32; 16] = [
+        6,
+        u32::MAX,
+        0,
+        (-16i32) as u32,
+        0xBC00_0000,
+        0x8000_0000,
+        0x7FFF_FFFF,
+        0xDEAD_BEEF,
+        0xBF00_0000,
+        0x3F00_0000,
+        0x3B9A_CA00,
+        0xC465_3600,
+        0x7FC0_0000,
+        0x7F80_0000,
+        0xFF80_0000,
+        0x0000_0001,
     ];
-    let b_mixed = [
-        3.0, 2.0, 1.0, 2.0, 24.0, 16.0, 0.0, 24.0, 1.0, 3.0, 7.0, 11.0, 1.0, 1.0, 1.0, 1.0,
-    ];
+    let b_mixed: [u32; 16] = [3, 2, 1, 2, 24, 16, 0, 24, 1, 3, 7, 11, 1, 1, 1, 1];
     for bit in [BitOp::And, BitOp::Or, BitOp::Xor] {
         check_bit_lanes(bit, a, b_mixed);
     }
-    // BitNot lowers to `x ^ -1`; check it against the same scalar model.
-    check_bit_lanes(BitOp::Xor, a, [-1.0; 16]);
+    // BitNot lowers to `x ^ -1`; check it against the same raw-word model.
+    check_bit_lanes(BitOp::Xor, a, [u32::MAX; 16]);
     // Uniform shifts cover 0/1/31/32, and `per_quad` gives each quad one uniform count.
     for bit in [BitOp::Shl, BitOp::Shr, BitOp::UShr] {
-        for amount in [0.0, 1.0, 31.0, 32.0, -1.0, 33.0] {
+        for amount in [0, 1, 31, 32, (-1i32) as u32, 33] {
             check_bit_lanes(bit, a, [amount; 16]);
         }
         check_bit_lanes(bit, a, b_mixed);
-        let per_quad = [
-            0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 31.0, 31.0, 31.0, 31.0, 32.0, 32.0, 32.0, 32.0,
-        ];
+        let per_quad = [0, 0, 0, 0, 1, 1, 1, 1, 31, 31, 31, 31, 32, 32, 32, 32];
         check_bit_lanes(bit, a, per_quad);
-        // Varying counts within one quad take the per-lane scalar shift path.
-        let varying = [
-            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 31.0, 32.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0,
-        ];
+        // Varying counts within one quad exercise per-lane shifts.
+        let varying = [0, 1, 2, 3, 4, 5, 31, 32, 7, 8, 9, 10, 11, 12, 13, 14];
         check_bit_lanes(bit, a, varying);
     }
-    // Exceptional shift counts in the right operand also fall back to the scalar model.
-    let safe_a = [6.0; 16];
+    // Exceptional shift counts in the right operand stay raw words too.
+    let safe_a = [6u32; 16];
     let bad_b = [
-        1.0,
-        1.0,
-        1.0,
-        1.0,
-        1.0,
-        1.0,
-        1.0,
-        1.0,
-        1.0,
-        1.0,
-        1.0,
-        1.0,
-        f32::NAN,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        4294967296.0,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        0x7FC0_0000,
+        0x7F80_0000,
+        0xFF80_0000,
+        0x1234_5678,
     ];
     check_bit_lanes(BitOp::Xor, safe_a, bad_b);
     check_bit_lanes(BitOp::Shl, safe_a, bad_b);
@@ -895,13 +946,47 @@ fn bitwise_simd_matches_scalar_across_lanes_and_shifts() {
 fn bitwise_conversion_matches_scalar_across_exponents() {
     let mut state = 0x1234_5678u32;
     for _ in 0..64 {
-        let mut vals = [0.0f32; 16];
+        let mut vals = [0u32; 16];
         for v in &mut vals {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            *v = f32::from_bits(state);
+            *v = state;
         }
-        check_bit_lanes(BitOp::Xor, vals, [0.0; 16]);
-        check_bit_lanes(BitOp::And, vals, [0x7FFF_FFFFu32 as f32; 16]);
+        check_bit_lanes(BitOp::Xor, vals, [0; 16]);
+        check_bit_lanes(BitOp::And, vals, [0x7FFF_FFFF; 16]);
+    }
+}
+
+#[test]
+fn bit_cast_is_raw_identity() {
+    let edge_bits: [u32; 16] = [
+        0x7FC0_1234,
+        0xFFC0_5678,
+        0x0000_0001,
+        0x8000_0000,
+        0x7F80_0000,
+        0xFF80_0000,
+        0xFFFF_FFFF,
+        0x0000_0000,
+        0x3F80_0000,
+        0xBF80_0000,
+        0x7F7F_FFFF,
+        0xDEAD_BEEF,
+        0x8000_0001,
+        0x0000_00FF,
+        0x7FA0_0000,
+        0xFFA0_0000,
+    ];
+    let mut initial = [Lane16::zero(); FAST_REG_CAP];
+    initial[0] = Lane16::from_array(edge_bits.map(f32::from_bits));
+    for kind in [BitCast::FloatToInt, BitCast::FloatToUint, BitCast::ToFloat] {
+        let op = Op::BitCast {
+            dst: 1,
+            src: 0,
+            kind,
+        };
+        let (fast, slow) = run_both(op, &initial, Lane16::all_ones());
+        assert_eq!(fast[1].to_u32_array(), edge_bits, "{kind:?} on FastRegs");
+        assert_eq!(slow[1].to_u32_array(), edge_bits, "{kind:?} on SliceRegs");
     }
 }
 
@@ -1135,9 +1220,9 @@ fn int_un_ops_match_raw_scalar_semantics() {
 }
 
 #[test]
-fn int_ops_fall_back_to_the_wide_interpreter() {
+fn int_ops_lower_to_fast_op_and_match_the_wide_interpreter() {
     let mut out = Vec::new();
-    assert!(!fast_op::compile(
+    assert!(fast_op::compile(
         &[Op::IntBin {
             dst: 1,
             op: IntBinOp::Add,
@@ -1146,7 +1231,7 @@ fn int_ops_fall_back_to_the_wide_interpreter() {
         }],
         &mut out
     ));
-    assert!(!fast_op::compile(
+    assert!(fast_op::compile(
         &[Op::IntUn {
             dst: 1,
             op: IntUnOp::Neg,
@@ -1162,13 +1247,20 @@ fn int_ops_fall_back_to_the_wide_interpreter() {
                 a: 0,
                 b: 1,
             },
+            Op::IntUn {
+                dst: 3,
+                op: IntUnOp::Neg,
+                src: 2,
+            },
             Op::StoreOutput { slot: 0, src: 2 },
+            Op::StoreOutput { slot: 1, src: 3 },
         ],
         4,
         vec![(0, f32::from_bits(0x7fff_ffff)), (1, f32::from_bits(1))],
     );
     let (out, alive) = run_fragment(&shader, &[], Lane16::all_ones());
     assert_eq!(out[0][0].to_u32_array(), [0x8000_0000; 16]);
+    assert_eq!(out[0][1].to_u32_array(), [0x8000_0000; 16]);
     assert_eq!(bits(alive), bits(Lane16::all_ones()));
 }
 

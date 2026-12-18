@@ -136,6 +136,7 @@ impl GlContext {
     pub(super) fn resolve_active_attribs<'a>(
         buffers: &'a IdMap<BufferObject>,
         generic_attribs: &[[f32; 4]; MAX_VERTEX_ATTRIBS],
+        generic_classes: &[AttribClass; MAX_VERTEX_ATTRIBS],
         vao: &VertexArray,
         active: &[(u32, u32)],
         integer_slots: u64,
@@ -167,13 +168,27 @@ impl GlContext {
             } else {
                 element_bytes
             };
+            let integer_input = (slot as usize) < 64 && integer_slots & (1u64 << slot) != 0;
+            let mut generic = generic_attribs
+                .get(loc)
+                .copied()
+                .unwrap_or(VertexAttrib::DEFAULT.generic);
+            // An untouched float-class generic supplies integer `[0, 0, 0, 1]` lanes.
+            if !attrib.enabled
+                && integer_input
+                && generic_classes.get(loc) == Some(&AttribClass::Float)
+            {
+                generic = [
+                    f32::from_bits(0),
+                    f32::from_bits(0),
+                    f32::from_bits(0),
+                    f32::from_bits(1),
+                ];
+            }
             let resolved = ResolvedAttrib {
                 slot: slot as usize,
                 enabled: attrib.enabled,
-                generic: generic_attribs
-                    .get(loc)
-                    .copied()
-                    .unwrap_or(VertexAttrib::DEFAULT.generic),
+                generic,
                 data_index: total as u8,
                 size,
                 comp_size,
@@ -182,8 +197,8 @@ impl GlContext {
                 ty: attrib.ty,
                 normalized: attrib.normalized,
                 divisor: attrib.divisor,
-                is_float: attrib.ty == constants::FLOAT,
-                integer_input: (slot as usize) < 64 && integer_slots & (1u64 << slot) != 0,
+                is_float: attrib.ty == constants::FLOAT && !integer_input,
+                integer_input,
             };
             if let Some(entry) = data_slices.get_mut(total) {
                 *entry = data;
@@ -2937,6 +2952,7 @@ impl GlContext {
             let Some(counts) = Self::resolve_active_attribs(
                 &self.buffers,
                 &self.generic_attribs,
+                &self.generic_classes,
                 vao,
                 &self.active_locs,
                 integer_slots,

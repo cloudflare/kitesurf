@@ -850,20 +850,30 @@ impl GlContext {
         self.set_generic_attrib(loc, [x, y, z, w], AttribClass::Float);
     }
 
-    /// `glVertexAttribI4i`: the integer generic value is stored as its exact `f32` value.
+    /// `glVertexAttribI4i`: the integer generic value is stored as raw 32-bit lane bits.
     pub fn vertex_attrib_i4i(&mut self, loc: u32, x: i32, y: i32, z: i32, w: i32) {
         self.set_generic_attrib(
             loc,
-            [x as f32, y as f32, z as f32, w as f32],
+            [
+                f32::from_bits(x as u32),
+                f32::from_bits(y as u32),
+                f32::from_bits(z as u32),
+                f32::from_bits(w as u32),
+            ],
             AttribClass::SignedInt,
         );
     }
 
-    /// `glVertexAttribI4ui`: the unsigned generic value is stored as its exact `f32` value.
+    /// `glVertexAttribI4ui`: the unsigned generic value is stored as raw 32-bit lane bits.
     pub fn vertex_attrib_i4ui(&mut self, loc: u32, x: u32, y: u32, z: u32, w: u32) {
         self.set_generic_attrib(
             loc,
-            [x as f32, y as f32, z as f32, w as f32],
+            [
+                f32::from_bits(x),
+                f32::from_bits(y),
+                f32::from_bits(z),
+                f32::from_bits(w),
+            ],
             AttribClass::UnsignedInt,
         );
     }

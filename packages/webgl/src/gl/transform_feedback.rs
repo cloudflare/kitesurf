@@ -347,18 +347,9 @@ pub(super) fn tf_binding_size(binding: &TfBinding, buffer_len: usize) -> Option<
     }
 }
 
-/// The bit pattern of one integer lane: whole finite values wrap through `i64` into 32 bits and
-/// non-finite values become 0, matching the shader VM's `int_lane` model. Integer attributes
-/// past f32's 24-bit precision arrive as their raw bit pattern instead.
+/// Raw 32-bit integer lane bits, as produced by the shader VM's integer lane model.
 fn integer_lane_bits(value: f32) -> u32 {
-    if !value.is_finite() {
-        return 0;
-    }
-    if value.fract() == 0.0 && value.abs() <= 4_294_967_296.0 {
-        (value as i64) as u32
-    } else {
-        value.to_bits()
-    }
+    value.to_bits()
 }
 
 /// Encodes one captured component: floats keep bits, integers become 32-bit values.
@@ -376,7 +367,7 @@ fn encode_varying_component(varying: &TfVaryingInfo, value: f32, out: &mut [u8; 
         | GL_UNSIGNED_INT_VEC3
         | GL_UNSIGNED_INT_VEC4 => integer_lane_bits(value).to_le_bytes(),
         GL_BOOL | GL_BOOL_VEC2 | GL_BOOL_VEC3 | GL_BOOL_VEC4 => {
-            i32::from(value != 0.0).to_le_bytes()
+            i32::from(value.to_bits() != 0).to_le_bytes()
         }
         _ => value.to_le_bytes(),
     };

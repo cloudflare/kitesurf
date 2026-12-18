@@ -96,21 +96,24 @@ fn float_gl_channel_count(gl_ifmt: u32, fallback: TexFormat) -> usize {
     }
 }
 
-/// Masks raw integer f32 channels to the destination's channel layout.
-fn mask_copied_rgba32f(values: &mut [f32], channels: usize) {
+/// Masks copied f32 channels to the destination's channel layout; integer lanes keep
+/// `f32::from_bits(1)` for opaque alpha and zero bits for absent channels.
+fn mask_copied_rgba32f(values: &mut [f32], channels: usize, integer: bool) {
+    let zero = if integer { f32::from_bits(0) } else { 0.0 };
+    let one = if integer { f32::from_bits(1) } else { 1.0 };
     for px in values.chunks_exact_mut(4) {
         match channels {
             1 => {
-                px[1] = 0.0;
-                px[2] = 0.0;
-                px[3] = 1.0;
+                px[1] = zero;
+                px[2] = zero;
+                px[3] = one;
             }
             2 => {
-                px[2] = 0.0;
-                px[3] = 1.0;
+                px[2] = zero;
+                px[3] = one;
             }
             3 => {
-                px[3] = 1.0;
+                px[3] = one;
             }
             _ => {}
         }
@@ -1808,6 +1811,7 @@ impl GlContext {
             mask_copied_rgba32f(
                 &mut floats,
                 integer_gl_channel_count(dst_gl_ifmt, dst_fmt.unwrap_or(TexFormat::Rgba8)),
+                true,
             );
             let Some(tex) = self.textures.get_mut(&id) else {
                 return;
@@ -2313,7 +2317,7 @@ impl GlContext {
         if fmt.is_integer() {
             let mut floats = self.read_attachment_rgba32f(read_id, read_plane, x, y, width, height);
             let channels = integer_gl_channel_count(internal_fmt, fmt);
-            mask_copied_rgba32f(&mut floats, channels);
+            mask_copied_rgba32f(&mut floats, channels, true);
             if let Some(tex) = self.textures.get_mut(&id) {
                 tex.upload_integer_2d(
                     face,
@@ -2326,7 +2330,11 @@ impl GlContext {
             }
         } else if fmt == TexFormat::Rgba16F {
             let mut floats = self.read_attachment_rgba32f(read_id, read_plane, x, y, width, height);
-            mask_copied_rgba32f(&mut floats, float_gl_channel_count(internal_fmt, fmt));
+            mask_copied_rgba32f(
+                &mut floats,
+                float_gl_channel_count(internal_fmt, fmt),
+                false,
+            );
             let mut halves = vec![0u8; floats.len().saturating_mul(2)];
             f32_to_f16_slice(&floats, &mut halves);
             if let Some(tex) = self.textures.get_mut(&id) {
@@ -2374,7 +2382,11 @@ impl GlContext {
             }
         } else if is_float {
             let mut floats = self.read_attachment_rgba32f(read_id, read_plane, x, y, width, height);
-            mask_copied_rgba32f(&mut floats, float_gl_channel_count(internal_fmt, fmt));
+            mask_copied_rgba32f(
+                &mut floats,
+                float_gl_channel_count(internal_fmt, fmt),
+                false,
+            );
             if let Some(tex) = self.textures.get_mut(&id) {
                 if tex
                     .upload_rgba32f(face, level as usize, width as u32, height as u32, &floats)
@@ -2577,6 +2589,7 @@ impl GlContext {
             mask_copied_rgba32f(
                 &mut floats,
                 integer_gl_channel_count(dst_gl_ifmt, dst_fmt.unwrap_or(TexFormat::Rgba8)),
+                true,
             );
             let Some(tex) = self.textures.get_mut(&id) else {
                 return;
@@ -2589,6 +2602,7 @@ impl GlContext {
             mask_copied_rgba32f(
                 &mut floats,
                 float_gl_channel_count(dst_gl_ifmt, dst_fmt.unwrap_or(TexFormat::Rgba8)),
+                false,
             );
             let Some(tex) = self.textures.get_mut(&id) else {
                 return;

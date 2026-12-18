@@ -389,7 +389,8 @@ pub(crate) struct SwitchFrame {
 pub(crate) struct CaseLabel {
     pub label_pos: usize,
     pub body_start: usize,
-    pub value: Option<Val>,
+    /// Constant case value as an `i64`; `None` for `default`.
+    pub value: Option<i64>,
 }
 
 /// One group of a `switch` whose bodies cannot fall through, for lowering as an `if`/`else`

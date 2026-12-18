@@ -1637,7 +1637,7 @@ pub(super) fn large_rgb8_level_packs_through_mips_and_samples_like_u8() {
             );
         }
     }
-    let fetch = tex.texel_fetch_2d(Lane4::splat_f32(3.0), Lane4::splat_f32(5.0), Lane4::zero());
+    let fetch = tex.texel_fetch_2d(Lane4::splat_i32(3), Lane4::splat_i32(5), Lane4::zero());
     let want = fetch_texel(&reference.faces[0][0], 3, 5);
     for c in 0..4 {
         assert_eq!(
@@ -2151,26 +2151,21 @@ pub(super) fn srgb_mip_and_lod_batches_match_per_quad_reference() {
 pub(super) fn texel_fetch_2d_16_srgb_matches_per_quad_reference() {
     let mut tex = srgb_gradient(5, 3, TexFormat::Srgb8Alpha8);
     tex.generate_mipmaps();
-    let xs: [[f32; 4]; 4] = [
-        [0.0, 4.0, -1.0, 2.9],
-        [5.0, 1.5, 2.0, 0.0],
-        [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3.0],
-        [2.0, 2.0, 2.0, 2.0],
+    let xs: [[i32; 4]; 4] = [
+        [0, 4, -1, 2],
+        [5, 1, 2, 0],
+        [i32::MAX, i32::MIN, -1, 3],
+        [2, 2, 2, 2],
     ];
-    let ys: [[f32; 4]; 4] = [
-        [0.0, 2.0, 1.0, 1.0],
-        [0.0, 1.0, 3.0, 2.0],
-        [0.0, 0.0, 0.0, 2.0],
-        [0.0, 1.0, 2.0, 0.0],
-    ];
-    let (x, y) = (lanes16(&xs), lanes16(&ys));
+    let ys: [[i32; 4]; 4] = [[0, 2, 1, 1], [0, 1, 3, 2], [0, 0, 0, 2], [0, 1, 2, 0]];
+    let (x, y) = (lanes16_i32(&xs), lanes16_i32(&ys));
     let active = Lane16([
         Lane4::all_ones(),
         Lane4::from_f32s(1.0, 0.0, 1.0, 0.0),
         Lane4::all_ones(),
         Lane4::from_f32s(0.0, 1.0, 0.0, 1.0),
     ]);
-    for lod in [Lane16::zero(), Lane16::splat_f32(1.0)] {
+    for lod in [Lane16::zero(), Lane16::splat_i32(1)] {
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, SamplerState::default()));
         let mut out = [Lane16::splat_f32(9.0); 4];
@@ -2186,7 +2181,7 @@ pub(super) fn texel_fetch_2d_16_srgb_matches_per_quad_reference() {
                     out[c].0[q].to_bits(),
                     want[c].to_bits(),
                     "lod {:?} q{q} c{c}",
-                    lod.0[q].to_f32s()
+                    lod.0[q].to_i32s()
                 );
             }
         }
@@ -2614,19 +2609,9 @@ pub(super) fn texel_fetch_2d_16_flipped_f32_matches_gl_orientation() {
     let mut flipped_tex = Texture::new(TextureTarget::Tex2D);
     flipped_tex.faces[0].push(flipped_level);
 
-    let xs = [
-        [-1.0f32, 0.0, 2.0, 3.0],
-        [1.0, 2.0, 0.0, 1.0],
-        [0.0, 2.0, 1.0, 3.0],
-        [1.0, 0.0, 2.0, 1.0],
-    ];
-    let ys = [
-        [0.0f32, 1.0, 0.0, 1.0],
-        [1.0, 0.0, 2.0, 1.0],
-        [0.0, 1.0, 0.0, 1.0],
-        [2.0, 0.0, 1.0, 1.0],
-    ];
-    let (x, y) = (lanes16(&xs), lanes16(&ys));
+    let xs = [[-1, 0, 2, 3], [1, 2, 0, 1], [0, 2, 1, 3], [1, 0, 2, 1]];
+    let ys = [[0, 1, 0, 1], [1, 0, 2, 1], [0, 1, 0, 1], [2, 0, 1, 1]];
+    let (x, y) = (lanes16_i32(&xs), lanes16_i32(&ys));
     let zero = Lane16::zero();
     let active = Lane16::all_ones();
     let mut gl_bound = BoundSamplers::new();
@@ -2640,7 +2625,7 @@ pub(super) fn texel_fetch_2d_16_flipped_f32_matches_gl_orientation() {
     for q in 0..4 {
         for l in 0..4 {
             let (ix, iy) = (xs[q][l], ys[q][l]);
-            let want = if (0.0..w as f32).contains(&ix) && (0.0..h as f32).contains(&iy) {
+            let want = if (0..w as i32).contains(&ix) && (0..h as i32).contains(&iy) {
                 let i = (iy as usize * w as usize + ix as usize) * 4;
                 [
                     gl_floats[i],

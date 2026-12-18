@@ -174,45 +174,72 @@ fn quantize_r11f_g11f_b10f(px: &mut [f32]) {
     px[3] = 1.0;
 }
 
-/// Clamps and truncates one integer attachment pixel, zeroing absent channels and alpha.
+/// Clamps one integer attachment pixel's raw 32-bit lanes, masking absent channels and alpha.
 fn adjust_integer_attachment_rgba32f(px: &mut [f32], gl_ifmt: u32) -> bool {
-    let (min, max, channels) = match gl_ifmt {
-        constants::R8I => (-128.0, 127.0, 1),
-        constants::R8UI => (0.0, 255.0, 1),
-        constants::R16I => (-32768.0, 32767.0, 1),
-        constants::R16UI => (0.0, 65535.0, 1),
-        constants::R32I | constants::R32UI => (f32::MIN, f32::MAX, 1),
-        constants::RG8I => (-128.0, 127.0, 2),
-        constants::RG8UI => (0.0, 255.0, 2),
-        constants::RG16I => (-32768.0, 32767.0, 2),
-        constants::RG16UI => (0.0, 65535.0, 2),
-        constants::RG32I | constants::RG32UI => (f32::MIN, f32::MAX, 2),
-        constants::RGB8I => (-128.0, 127.0, 3),
-        constants::RGB8UI => (0.0, 255.0, 3),
-        constants::RGB16I => (-32768.0, 32767.0, 3),
-        constants::RGB16UI => (0.0, 65535.0, 3),
-        constants::RGB32I | constants::RGB32UI => (f32::MIN, f32::MAX, 3),
-        constants::RGBA8I => (-128.0, 127.0, 4),
-        constants::RGBA8UI => (0.0, 255.0, 4),
-        constants::RGBA16I => (-32768.0, 32767.0, 4),
-        constants::RGBA16UI => (0.0, 65535.0, 4),
-        constants::RGBA32I | constants::RGBA32UI => (f32::MIN, f32::MAX, 4),
+    let channels = match gl_ifmt {
+        constants::R8I
+        | constants::R8UI
+        | constants::R16I
+        | constants::R16UI
+        | constants::R32I
+        | constants::R32UI => 1,
+        constants::RG8I
+        | constants::RG8UI
+        | constants::RG16I
+        | constants::RG16UI
+        | constants::RG32I
+        | constants::RG32UI => 2,
+        constants::RGB8I
+        | constants::RGB8UI
+        | constants::RGB16I
+        | constants::RGB16UI
+        | constants::RGB32I
+        | constants::RGB32UI => 3,
+        constants::RGB10_A2UI
+        | constants::RGBA8I
+        | constants::RGBA8UI
+        | constants::RGBA16I
+        | constants::RGBA16UI
+        | constants::RGBA32I
+        | constants::RGBA32UI => 4,
         _ => return false,
     };
     for slot in px.iter_mut().take(channels) {
-        *slot = slot.trunc().clamp(min, max);
+        let bits = slot.to_bits();
+        let clamped = match gl_ifmt {
+            constants::R8I | constants::RG8I | constants::RGB8I | constants::RGBA8I => {
+                (bits as i32).clamp(-128, 127) as u32
+            }
+            constants::R8UI | constants::RG8UI | constants::RGB8UI | constants::RGBA8UI => {
+                bits.min(255)
+            }
+            constants::R16I | constants::RG16I | constants::RGB16I | constants::RGBA16I => {
+                (bits as i32).clamp(-32768, 32767) as u32
+            }
+            constants::R16UI | constants::RG16UI | constants::RGB16UI | constants::RGBA16UI => {
+                bits.min(65535)
+            }
+            _ => bits,
+        };
+        *slot = f32::from_bits(clamped);
+    }
+    if gl_ifmt == constants::RGB10_A2UI {
+        for slot in px.iter_mut().take(3) {
+            *slot = f32::from_bits(slot.to_bits().min(1023));
+        }
+        px[3] = f32::from_bits(px[3].to_bits().min(3));
     }
     match channels {
         1 => {
-            px[1] = 0.0;
-            px[2] = 0.0;
-            px[3] = 1.0;
+            px[1] = f32::from_bits(0);
+            px[2] = f32::from_bits(0);
+            px[3] = f32::from_bits(1);
         }
         2 => {
-            px[2] = 0.0;
-            px[3] = 1.0;
+            px[2] = f32::from_bits(0);
+            px[3] = f32::from_bits(1);
         }
-        3 => px[3] = 1.0,
+        3 => px[3] = f32::from_bits(1),
         _ => {}
     }
     true
@@ -265,12 +292,6 @@ fn adjust_attachment_pixel_rgba32f(px: &mut [f32], gl_ifmt: u32) {
                 *slot = quantize_f32(*slot, 10);
             }
             px[3] = quantize_f32(px[3], 2);
-        }
-        constants::RGB10_A2UI => {
-            for slot in px.iter_mut().take(3) {
-                *slot = slot.trunc().clamp(0.0, 1023.0);
-            }
-            px[3] = px[3].trunc().clamp(0.0, 3.0);
         }
         constants::RGB565 => {
             px[0] = quantize_f32(px[0], 5);
@@ -4568,6 +4589,41 @@ impl GlContext {
                             }
                         }
                     }
+                } else if format_validation::read_pixel_format_is_integer(format)
+                    && matches!(ty, constants::INT | constants::UNSIGNED_INT)
+                {
+                    let channels = match format {
+                        constants::RED_INTEGER => 1,
+                        constants::RG_INTEGER => 2,
+                        constants::RGB_INTEGER => 3,
+                        _ => 4,
+                    };
+                    let pixel_bytes = channels * 4;
+                    let row_texels = if self.pack_row_length > 0 {
+                        self.pack_row_length
+                    } else {
+                        w
+                    };
+                    let stride = (row_texels * pixel_bytes).div_ceil(align) * align;
+                    for row in 0..h {
+                        let base = (self.pack_skip_rows + row) * stride;
+                        for col in 0..w {
+                            let at = base + (self.pack_skip_pixels + col) * pixel_bytes;
+                            let Some(px) = bytes.get_mut(at..at + pixel_bytes) else {
+                                continue;
+                            };
+                            let mut values = [0.0f32; 4];
+                            for (i, value) in values.iter_mut().take(channels).enumerate() {
+                                let b = &px[i * 4..i * 4 + 4];
+                                *value =
+                                    f32::from_bits(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                            }
+                            adjust_attachment_pixel_rgba32f(&mut values, gl_ifmt);
+                            for (i, value) in values.iter().take(channels).enumerate() {
+                                px[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -5110,7 +5166,7 @@ impl GlContext {
                 let base = copy.byte + i * 4;
                 let value = read_ubo_lane(buffer.data.get(base..base + 4), copy.lane_kind);
                 if let Some(slot) = uniforms.get_mut(copy.dst + i) {
-                    if *slot != value {
+                    if slot.to_bits() != value.to_bits() {
                         *slot = value;
                         changed = true;
                     }

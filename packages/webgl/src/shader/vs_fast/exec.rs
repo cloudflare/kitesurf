@@ -348,6 +348,12 @@ impl VsFastPlan {
         value.max(Lane16::splat_f32(lo)).min(Lane16::splat_f32(hi))
     }
 
+    /// Applies the saturating float-to-int conversion to one feature lane batch.
+    #[inline(never)]
+    fn apply_feature_float_to_int(_kind: FeatureKind, value: Lane16) -> Lane16 {
+        value.f32_to_i32()
+    }
+
     /// Evaluates feature rows, then the affine rows and long rows that read them.
     #[inline(never)]
     fn exec_feature_rows(
@@ -357,11 +363,12 @@ impl VsFastPlan {
         last_coef: usize,
     ) {
         type ApplyFeature = fn(FeatureKind, Lane16) -> Lane16;
-        const APPLY: [ApplyFeature; 4] = [
+        const APPLY: [ApplyFeature; 5] = [
             VsFastPlan::apply_feature_sin,
             VsFastPlan::apply_feature_cos,
             VsFastPlan::apply_feature_trunc,
             VsFastPlan::apply_feature_clamp,
+            VsFastPlan::apply_feature_float_to_int,
         ];
         let mut feature_values = [Lane16::zero(); MAX_FEATURES];
         for (index, feature) in self.features.iter().enumerate() {
@@ -374,6 +381,7 @@ impl VsFastPlan {
                 FeatureKind::Cos => 1,
                 FeatureKind::Trunc => 2,
                 FeatureKind::Clamp { .. } => 3,
+                FeatureKind::FloatToInt => 4,
             };
             feature_values[index] = APPLY[tag](feature.kind, value);
         }
@@ -381,6 +389,11 @@ impl VsFastPlan {
             let value = self.eval_feature_row(row, inputs, &feature_values, last_coef);
             if let Some(out) = outputs.get_mut(usize::from(row.out_slot)) {
                 *out = value;
+            }
+        }
+        for &(out_slot, feat_idx) in &self.raw_feature_stores {
+            if let Some(out) = outputs.get_mut(usize::from(out_slot)) {
+                *out = feature_values[usize::from(feat_idx) & (MAX_FEATURES - 1)];
             }
         }
     }

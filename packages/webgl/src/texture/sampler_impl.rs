@@ -89,7 +89,8 @@ impl BoundSamplers<'_> {
             }
             return;
         };
-        let zero_lod = (0..4).all(|q| qm & (1 << q) == 0 || lod.0[q].eq(Lane4::zero()).mask_all());
+        let zero_lod =
+            (0..4).all(|q| qm & (1 << q) == 0 || lod.0[q].to_u32s().iter().all(|&v| v == 0));
         // `texelFetch` indexes the stored levels directly, so this mirrors
         // `Texture::texel_fetch_2d` and hoists level 0 for all 16 lanes.
         let levels = tex

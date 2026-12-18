@@ -5,10 +5,10 @@
 use super::super::FAST_REG_CAP;
 use super::encode::span_tag_supported;
 use super::math_ops::dot3_1;
-use super::vec_ops::{bin_from, un_from};
+use super::vec_ops::{bin_from, int_bin_from, int_un_from, un_from};
 use super::{FastOp, Tag};
 use crate::math::{Lane16, Lane4};
-use crate::shader::ir::{VecBinOp, VecUnOp};
+use crate::shader::ir::{IntBinOp, IntUnOp, VecBinOp, VecUnOp};
 
 /// One `VecBinOp` over one scalar lane, matching `vm::bin_apply` for the uniform-span path.
 #[inline(always)]
@@ -164,6 +164,66 @@ fn span_cmp(tag: u8, a: f32, b: f32) -> f32 {
         _ => a != b,
     };
     cmp1(cond)
+}
+
+/// One quad of a raw 32-bit `IntBinOp`, matching the VM's `exec_int_bin` lanes.
+fn int_bin_lane4(op: IntBinOp, a: Lane4, b: Lane4) -> Lane4 {
+    match op {
+        IntBinOp::Add => a.i32_add(b),
+        IntBinOp::Sub => a.i32_sub(b),
+        IntBinOp::Mul => a.i32_mul(b),
+        IntBinOp::DivS => a.i32_div(b),
+        IntBinOp::DivU => a.u32_div(b),
+        IntBinOp::RemS => a.i32_rem(b),
+        IntBinOp::RemU => a.u32_rem(b),
+        IntBinOp::MinS => a.i32_min(b),
+        IntBinOp::MaxS => a.i32_max(b),
+        IntBinOp::MinU => a.u32_min(b),
+        IntBinOp::MaxU => a.u32_max(b),
+        IntBinOp::Eq => a.i32_eq(b),
+        IntBinOp::Ne => a.i32_ne(b),
+        IntBinOp::LtS => a.i32_lt(b),
+        IntBinOp::LeS => a.i32_le(b),
+        IntBinOp::GtS => a.i32_gt(b),
+        IntBinOp::GeS => a.i32_ge(b),
+        IntBinOp::LtU => a.u32_lt(b),
+        IntBinOp::LeU => a.u32_le(b),
+        IntBinOp::GtU => a.u32_gt(b),
+        IntBinOp::GeU => a.u32_ge(b),
+    }
+}
+
+/// One quad of a raw 32-bit `IntUnOp` and its conversions, matching `exec_int_un`.
+fn int_un_lane4(op: IntUnOp, v: Lane4) -> Lane4 {
+    match op {
+        IntUnOp::Neg => v.i32_neg(),
+        IntUnOp::AbsS => v.i32_abs(),
+        IntUnOp::SignS => v.i32_sign(),
+        IntUnOp::BitNot => v.bit_not_raw(),
+        IntUnOp::IntToFloat => v.i32_to_f32(),
+        IntUnOp::UintToFloat => v.u32_to_f32(),
+        IntUnOp::FloatToInt => v.f32_to_i32(),
+        IntUnOp::FloatToUint => v.f32_to_u32(),
+        IntUnOp::IntToBool => v.i32_to_bool(),
+        IntUnOp::BoolToInt => v.bool_to_i32(),
+    }
+}
+
+/// Raw 32-bit integer op on quad 0 of the uniform span, using the same `Lane4` methods as the
+/// VM's `exec_int_bin` and `exec_int_un`.
+#[inline(never)]
+fn exec_int_span(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
+    let dst = usize::from(op.a());
+    if op.tag() == Tag::IntBin {
+        let a = usize::from(op.b());
+        let b = usize::from(op.c());
+        let v = int_bin_lane4(int_bin_from(op.d()), regs[a].0[0], regs[b].0[0]);
+        regs[dst].0[0] = v;
+    } else {
+        let src = usize::from(op.b());
+        let v = int_un_lane4(int_un_from(op.c()), regs[src].0[0]);
+        regs[dst].0[0] = v;
+    }
 }
 
 #[inline(always)]
@@ -349,7 +409,7 @@ fn span_splat_written(span: &[FastOp], regs: &mut [Lane16; FAST_REG_CAP]) {
     macro_rules! splat {
         ($r:expr) => {{
             let r = usize::from(($r) as u8);
-            let s = Lane4::splat_f32(regs[r].0[0].to_f32s()[0]);
+            let s = Lane4::splat_bits(regs[r].0[0].to_u32s()[0]);
             regs[r] = Lane16([s; 4]);
         }};
     }
@@ -467,6 +527,7 @@ pub(super) fn exec_uniform_span(
                 let v = fract1(get!(op.rb()));
                 put!(op.ra(), v);
             }
+            Tag::IntBin | Tag::IntUn => exec_int_span(regs, *op),
             Tag::Dot3
             | Tag::VecMov
             | Tag::VecBin

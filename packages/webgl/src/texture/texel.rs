@@ -82,16 +82,23 @@ impl SrcFormat {
     }
 
     /// GLES 3.0 §3.8.3 channel expansion for a source with fewer than four components.
+    /// Integer layouts expand missing channels and alpha as raw integer lane bits.
     pub(super) fn expand(self, c: [f32; 4]) -> [f32; 4] {
+        let zero = f32::from_bits(0);
+        let one = f32::from_bits(1);
         match self {
-            Self::Red | Self::RedInteger => [c[0], 0.0, 0.0, 1.0],
-            Self::Rg | Self::RgInteger => [c[0], c[1], 0.0, 1.0],
-            Self::Rgb | Self::RgbInteger => [c[0], c[1], c[2], 1.0],
-            Self::Rgba | Self::RgbaInteger => c,
+            Self::Red => [c[0], 0.0, 0.0, 1.0],
+            Self::Rg => [c[0], c[1], 0.0, 1.0],
+            Self::Rgb => [c[0], c[1], c[2], 1.0],
+            Self::Rgba => c,
             Self::Alpha => [0.0, 0.0, 0.0, c[0]],
             Self::Luminance => [c[0], c[0], c[0], 1.0],
             Self::LuminanceAlpha => [c[0], c[0], c[0], c[1]],
             Self::Depth | Self::DepthStencil => [c[0], c[0], c[0], 1.0],
+            Self::RedInteger => [c[0], zero, zero, one],
+            Self::RgInteger => [c[0], c[1], zero, one],
+            Self::RgbInteger => [c[0], c[1], c[2], one],
+            Self::RgbaInteger => c,
         }
     }
 }
@@ -187,7 +194,12 @@ pub(super) fn read_packed_rgba(
             let b = (v >> 20) & 0x3ff;
             let a = (v >> 30) & 0x3;
             if integer {
-                [r as f32, g as f32, b as f32, a as f32]
+                [
+                    f32::from_bits(r),
+                    f32::from_bits(g),
+                    f32::from_bits(b),
+                    f32::from_bits(a),
+                ]
             } else {
                 [
                     r as f32 / 1023.0,
@@ -251,7 +263,8 @@ pub(super) fn read_component(
     }
 }
 
-/// Reads one component without normalization, for `isampler`/`usampler` and depth stencil.
+/// Reads one integer component as a raw 32-bit two's-complement lane for
+/// `isampler`/`usampler` storage.
 pub(super) fn read_component_raw(
     bytes: Option<&[u8]>,
     offset: usize,
@@ -259,15 +272,20 @@ pub(super) fn read_component_raw(
     ty: TexDataType,
 ) -> f32 {
     let Some(bytes) = bytes else {
-        return 0.0;
+        return f32::from_bits(0);
     };
     match (ty, comp_bytes) {
-        (TexDataType::UnsignedByte, 1) => bytes.get(offset).copied().unwrap_or(0) as f32,
-        (TexDataType::Byte, 1) => bytes.get(offset).copied().unwrap_or(0) as i8 as f32,
-        (TexDataType::UnsignedShort, 2) => read_u16(bytes, offset) as f32,
-        (TexDataType::Short, 2) => read_u16(bytes, offset) as i16 as f32,
-        (TexDataType::UnsignedInt, 4) => read_u32(bytes, offset) as f32,
-        (TexDataType::Int, 4) => read_u32(bytes, offset) as i32 as f32,
+        (TexDataType::UnsignedByte, 1) => {
+            f32::from_bits(u32::from(bytes.get(offset).copied().unwrap_or(0)))
+        }
+        (TexDataType::Byte, 1) => {
+            f32::from_bits(bytes.get(offset).copied().unwrap_or(0) as i8 as i32 as u32)
+        }
+        (TexDataType::UnsignedShort, 2) => f32::from_bits(u32::from(read_u16(bytes, offset))),
+        (TexDataType::Short, 2) => f32::from_bits(read_u16(bytes, offset) as i16 as i32 as u32),
+        (TexDataType::UnsignedInt, 4) | (TexDataType::Int, 4) => {
+            f32::from_bits(read_u32(bytes, offset))
+        }
         (TexDataType::HalfFloat, 2) => f16_to_f32(read_u16(bytes, offset)),
         _ => f32::from_bits(read_u32(bytes, offset)),
     }
@@ -303,7 +321,7 @@ pub(super) fn decode_texels(
         } else if format.stores_f16() {
             TexelData::F16(vec![0; texels * 4])
         } else {
-            zeroed_texels(width, height, format.is_float())
+            zeroed_texels(width, height, format.is_float() || format.is_integer())
         }
     })
 }
@@ -312,36 +330,33 @@ impl SrcFormat {
     /// The client-side channel layout implied by an internal format, for legacy uploads.
     pub(super) fn from_internal(format: TexFormat) -> Self {
         match format {
-            TexFormat::Rgba8
-            | TexFormat::Rgba16F
-            | TexFormat::Rgba32F
-            | TexFormat::Srgb8Alpha8
-            | TexFormat::Rgba8I
+            TexFormat::Rgba8 | TexFormat::Rgba16F | TexFormat::Rgba32F | TexFormat::Srgb8Alpha8 => {
+                Self::Rgba
+            }
+            TexFormat::Rgba8I
             | TexFormat::Rgba8Ui
             | TexFormat::Rgba16I
             | TexFormat::Rgba16Ui
             | TexFormat::Rgba32I
-            | TexFormat::Rgba32Ui => Self::Rgba,
+            | TexFormat::Rgba32Ui => Self::RgbaInteger,
             TexFormat::Rgb8 | TexFormat::Srgb8 => Self::Rgb,
             TexFormat::Alpha8 => Self::Alpha,
             TexFormat::Luminance8 => Self::Luminance,
             TexFormat::LuminanceAlpha8 => Self::LuminanceAlpha,
-            TexFormat::R8
-            | TexFormat::R32F
-            | TexFormat::R8I
+            TexFormat::R8 | TexFormat::R32F => Self::Red,
+            TexFormat::R8I
             | TexFormat::R8Ui
             | TexFormat::R16I
             | TexFormat::R16Ui
             | TexFormat::R32I
-            | TexFormat::R32Ui => Self::Red,
-            TexFormat::Rg8
-            | TexFormat::Rg32F
-            | TexFormat::Rg8I
+            | TexFormat::R32Ui => Self::RedInteger,
+            TexFormat::Rg8 | TexFormat::Rg32F => Self::Rg,
+            TexFormat::Rg8I
             | TexFormat::Rg8Ui
             | TexFormat::Rg16I
             | TexFormat::Rg16Ui
             | TexFormat::Rg32I
-            | TexFormat::Rg32Ui => Self::Rg,
+            | TexFormat::Rg32Ui => Self::RgInteger,
             TexFormat::Depth32F => Self::Depth,
             TexFormat::Depth24Stencil8 => Self::DepthStencil,
         }

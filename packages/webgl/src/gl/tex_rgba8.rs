@@ -1235,7 +1235,7 @@ mod tests {
             false,
         );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
-        assert_eq!(stored(&ctx, id)[0], [10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(stored(&ctx, id)[0].map(f32::to_bits), [10, 20, 30, 40]);
     }
 
     #[test]
@@ -1350,8 +1350,8 @@ mod tests {
         );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         let ui_pixels = stored(&ctx, ui);
-        assert_eq!(ui_pixels[0], [128.0, 64.0, 32.0, 128.0]);
-        assert_eq!(ui_pixels[1], [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(ui_pixels[0].map(f32::to_bits), [128, 64, 32, 128]);
+        assert_eq!(ui_pixels[1].map(f32::to_bits), [0, 0, 0, 0]);
 
         ctx.pixel_storei(constants::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
         let unpremult = ctx.create_texture();
@@ -1371,8 +1371,8 @@ mod tests {
         );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         let raw_pixels = stored(&ctx, unpremult);
-        assert_eq!(raw_pixels[0], [255.0, 128.0, 64.0, 128.0]);
-        assert_eq!(raw_pixels[1], [255.0, 0.0, 0.0, 0.0]);
+        assert_eq!(raw_pixels[0].map(f32::to_bits), [255, 128, 64, 128]);
+        assert_eq!(raw_pixels[1].map(f32::to_bits), [255, 0, 0, 0]);
     }
 
     #[test]

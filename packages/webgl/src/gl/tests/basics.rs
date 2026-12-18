@@ -459,6 +459,7 @@ pub(super) fn resolve_for_test<'a>(
     let (vertex_count, instance_count) = GlContext::resolve_active_attribs(
         &ctx.buffers,
         &ctx.generic_attribs,
+        &ctx.generic_classes,
         vao,
         active,
         0,

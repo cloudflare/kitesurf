@@ -1403,7 +1403,7 @@ pub(super) fn rgba16f_subimage_mipmaps_sample_and_fetch() {
         ..SamplerState::default()
     };
     assert_eq!(sample_2d_at(&tex, &linear, 0.5, 0.5), [1.75, 0.0, 0.0, 1.0]);
-    let fetch = tex.texel_fetch_2d(Lane4::splat_f32(1.0), Lane4::splat_f32(0.0), Lane4::zero());
+    let fetch = tex.texel_fetch_2d(Lane4::splat_i32(1), Lane4::splat_i32(0), Lane4::zero());
     assert_eq!(lane0(fetch), [1.0, 0.0, 0.0, 1.0]);
 
     let mut mips = Texture::new(TextureTarget::Tex2D);

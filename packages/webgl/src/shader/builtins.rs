@@ -7,8 +7,8 @@
 //! the shared `Builder`. Texture sampling is split out (`call_texture`) because the sampler
 //! binding is a compile-time constant the frontend resolves before calling.
 
-use super::codegen::{Arith, Builder, Cmp, Kind, Origin, Ty, Val};
-use super::ir::{BitCast, BitUnOp, Op};
+use super::codegen::{int_bin_bits, int_un_bits, Arith, Builder, Cmp, Kind, Origin, Ty, Val};
+use super::ir::{BitCast, BitOp, BitUnOp, IntBinOp, IntUnOp, Op};
 
 /// The sampler kind a texture builtin was called with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,24 +119,13 @@ fn const_lane(b: &mut Builder, v: f32) -> u16 {
     b.const_f32(v).lane(0)
 }
 
-/// Returns the register holding the constant with bit pattern `bits`.
-#[inline(never)]
-fn const_lane_bits(b: &mut Builder, bits: u32) -> u16 {
-    b.const_f32(f32::from_bits(bits)).lane(0)
-}
-
 #[derive(Clone, Copy)]
 enum LowBin {
     Add,
     Sub,
     Mul,
     Div,
-    FloorMod,
-    Max,
-    Min,
     Lt,
-    Ge,
-    And,
     Dot3,
     Cross3,
 }
@@ -148,12 +137,7 @@ fn emit_bin(b: &mut Builder, op: LowBin, dst: u16, a: u16, c: u16) {
         LowBin::Sub => Op::Sub { dst, a, b: c },
         LowBin::Mul => Op::Mul { dst, a, b: c },
         LowBin::Div => Op::Div { dst, a, b: c },
-        LowBin::FloorMod => Op::FloorMod { dst, a, b: c },
-        LowBin::Max => Op::Max { dst, a, b: c },
-        LowBin::Min => Op::Min { dst, a, b: c },
         LowBin::Lt => Op::Lt { dst, a, b: c },
-        LowBin::Ge => Op::Ge { dst, a, b: c },
-        LowBin::And => Op::And { dst, a, b: c },
         LowBin::Dot3 => Op::Dot3 { dst, a, b: c },
         LowBin::Cross3 => Op::Cross3 { dst, a, b: c },
     };
@@ -233,15 +217,6 @@ fn coerce_vec_n(v: &Val, n: u8) -> u8 {
     }
 }
 
-#[inline(always)]
-fn vec_lane(v: &Val, lanes: u8, i: usize) -> u16 {
-    if lanes == 1 {
-        v.lane(0)
-    } else {
-        v.lane(i)
-    }
-}
-
 #[cold]
 #[inline(never)]
 fn err_exact_arg_result(name: &str, count: usize, found: usize) -> Result<Val, String> {
@@ -271,9 +246,7 @@ fn err_convert_vec4(from: &Ty) -> Result<Val, String> {
 #[derive(Clone, Copy)]
 enum LowUn {
     Mov,
-    Round,
     Sqrt,
-    Floor,
     Neg,
 }
 
@@ -281,9 +254,7 @@ enum LowUn {
 fn emit_un(b: &mut Builder, op: LowUn, dst: u16, src: u16) {
     let op = match op {
         LowUn::Mov => Op::Mov { dst, src },
-        LowUn::Round => Op::Round { dst, src },
         LowUn::Sqrt => Op::Sqrt { dst, src },
-        LowUn::Floor => Op::Floor { dst, src },
         LowUn::Neg => Op::Neg { dst, src },
     };
     b.emit(op);
@@ -302,44 +273,6 @@ fn emit_muladd(b: &mut Builder, dst: u16, a: u16, c: u16, acc: u16) {
 #[inline(never)]
 fn emit_select(b: &mut Builder, dst: u16, cond: u16, t: u16, f: u16) {
     b.emit(Op::Select { dst, cond, t, f });
-}
-
-#[inline(never)]
-fn scaled_int_lane(b: &mut Builder, reg: u16, scale: u32, lo: u32, hi: u32) -> u16 {
-    let lo_r = const_lane_bits(b, lo);
-    let hi_r = const_lane_bits(b, hi);
-    let r0 = alloc_lanes(b, 1);
-    emit_bin(b, LowBin::Max, r0, reg, lo_r);
-    let r1 = alloc_lanes(b, 1);
-    emit_bin(b, LowBin::Min, r1, r0, hi_r);
-    let scale_r = const_lane_bits(b, scale);
-    let r2 = alloc_lanes(b, 1);
-    emit_bin(b, LowBin::Mul, r2, r1, scale_r);
-    let r3 = alloc_lanes(b, 1);
-    emit_un(b, LowUn::Round, r3, r2);
-    r3
-}
-
-#[inline(never)]
-fn int_result(b: &mut Builder, reg: u16) -> Result<Val, String> {
-    Ok(fresh_scalar(b, reg).retyped(Ty::INT))
-}
-
-#[inline(never)]
-fn join2_result(b: &mut Builder, r0: u16, r1: u16) -> Result<Val, String> {
-    let parts = [fresh_scalar(b, r0), fresh_scalar(b, r1)];
-    b.join(&Ty::vec(2), &parts)
-}
-
-#[inline(never)]
-fn join4_result(b: &mut Builder, r0: u16, r1: u16, r2: u16, r3: u16) -> Result<Val, String> {
-    let parts = [
-        fresh_scalar(b, r0),
-        fresh_scalar(b, r1),
-        fresh_scalar(b, r2),
-        fresh_scalar(b, r3),
-    ];
-    b.join(&Ty::vec(4), &parts)
 }
 
 #[inline(always)]
@@ -542,7 +475,7 @@ impl Builder {
         } else {
             self.lower_builtin_converted(name, args, unsigned)?
         };
-        self.fold_builtin_const(name, args, &out);
+        self.fold_builtin_const(name, args, &out, unsigned);
         Ok(out)
     }
 
@@ -576,8 +509,34 @@ impl Builder {
         self.record_const_lanes(out, &result);
     }
 
+    fn fold_int_unary_bits(&mut self, arg: &Val, out: &Val, f: impl Fn(u32) -> u32) {
+        let Some(bits) = self.const_bits_lanes(arg) else {
+            return;
+        };
+        if bits.is_empty() {
+            return;
+        }
+        let result: Vec<u32> = (0..out.lanes().len())
+            .map(|i| f(bits[i % bits.len()]))
+            .collect();
+        self.record_const_bits(out, &result);
+    }
+
+    fn fold_int_binary_bits(&mut self, a: &Val, b: &Val, out: &Val, f: impl Fn(u32, u32) -> u32) {
+        let (Some(av), Some(bv)) = (self.const_bits_lanes(a), self.const_bits_lanes(b)) else {
+            return;
+        };
+        if av.is_empty() || bv.is_empty() {
+            return;
+        }
+        let result: Vec<u32> = (0..out.lanes().len())
+            .map(|i| f(av[i % av.len()], bv[i % bv.len()]))
+            .collect();
+        self.record_const_bits(out, &result);
+    }
+
     /// Records constant values of common pure builtins so constant expressions keep folding.
-    fn fold_builtin_const(&mut self, name: &str, args: &[Val], out: &Val) {
+    fn fold_builtin_const(&mut self, name: &str, args: &[Val], out: &Val, unsigned: bool) {
         match name {
             "radians" => self.fold_unary_const(&args[0], out, f32::to_radians),
             "degrees" => self.fold_unary_const(&args[0], out, f32::to_degrees),
@@ -589,7 +548,13 @@ impl Builder {
             "exp2" => self.fold_unary_const(&args[0], out, f32::exp2),
             "log" => self.fold_unary_const(&args[0], out, f32::ln),
             "log2" => self.fold_unary_const(&args[0], out, f32::log2),
+            "abs" if args[0].ty.kind() == Kind::Int => {
+                self.fold_int_unary_bits(&args[0], out, |b| int_un_bits(IntUnOp::AbsS, b));
+            }
             "abs" => self.fold_unary_const(&args[0], out, f32::abs),
+            "sign" if args[0].ty.kind() == Kind::Int => {
+                self.fold_int_unary_bits(&args[0], out, |b| int_un_bits(IntUnOp::SignS, b));
+            }
             "sign" => self.fold_unary_const(&args[0], out, |x| {
                 if x > 0.0 {
                     1.0
@@ -605,8 +570,56 @@ impl Builder {
             "round" | "roundEven" => self.fold_unary_const(&args[0], out, f32::round),
             "fract" => self.fold_unary_const(&args[0], out, |x| x - x.floor()),
             "inversesqrt" => self.fold_unary_const(&args[0], out, |x| 1.0 / x.sqrt()),
+            "min" if args[0].ty.kind() == Kind::Int => {
+                let op = if unsigned {
+                    IntBinOp::MinU
+                } else {
+                    IntBinOp::MinS
+                };
+                self.fold_int_binary_bits(&args[0], &args[1], out, |x, y| int_bin_bits(op, x, y));
+            }
             "min" => self.fold_binary_const(&args[0], &args[1], out, f32::min),
+            "max" if args[0].ty.kind() == Kind::Int => {
+                let op = if unsigned {
+                    IntBinOp::MaxU
+                } else {
+                    IntBinOp::MaxS
+                };
+                self.fold_int_binary_bits(&args[0], &args[1], out, |x, y| int_bin_bits(op, x, y));
+            }
             "max" => self.fold_binary_const(&args[0], &args[1], out, f32::max),
+            "clamp" if args[0].ty.kind() == Kind::Int => {
+                let min_op = if unsigned {
+                    IntBinOp::MinU
+                } else {
+                    IntBinOp::MinS
+                };
+                let max_op = if unsigned {
+                    IntBinOp::MaxU
+                } else {
+                    IntBinOp::MaxS
+                };
+                let (Some(av), Some(lo), Some(hi)) = (
+                    self.const_bits_lanes(&args[0]),
+                    self.const_bits_lanes(&args[1]),
+                    self.const_bits_lanes(&args[2]),
+                ) else {
+                    return;
+                };
+                if av.is_empty() || lo.is_empty() || hi.is_empty() {
+                    return;
+                }
+                let len = out.lanes().len();
+                let mut result = Vec::with_capacity(len);
+                for i in 0..len {
+                    let x = av[i % av.len()];
+                    let lo = lo[i % lo.len()];
+                    let hi = hi[i % hi.len()];
+                    let capped = int_bin_bits(min_op, x, hi);
+                    result.push(int_bin_bits(max_op, capped, lo));
+                }
+                self.record_const_bits(out, &result);
+            }
             "clamp" => {
                 let (Some(av), Some(lo), Some(hi)) = (
                     self.const_lanes(&args[0]),
@@ -627,6 +640,11 @@ impl Builder {
                     result.push(x.max(lo).min(hi));
                 }
                 self.record_const_lanes(out, &result);
+            }
+            "floatBitsToInt" | "floatBitsToUint" | "intBitsToFloat" | "uintBitsToFloat" => {
+                if let Some(bits) = self.const_bits_lanes(&args[0]) {
+                    self.record_const_bits(out, &bits);
+                }
             }
             "length" => {
                 if let Some(values) = self.const_lanes(&args[0]) {
@@ -668,7 +686,7 @@ impl Builder {
                 if v.ty.kind() != Kind::Int {
                     v.clone()
                 } else {
-                    self.convert(v, Kind::Float)
+                    self.convert_typed(v, Kind::Float, unsigned, false)
                 }
             })
             .collect();
@@ -696,26 +714,16 @@ impl Builder {
             "asinh" => Ok(half_eval(self, &a[0], ASINH_STEPS)),
             "acosh" => Ok(half_eval(self, &a[0], ACOSH_STEPS)),
             "atanh" => Ok(half_eval(self, &a[0], ATANH_STEPS)),
-            "packUnorm2x16" => self.pack_2x16(
-                &a[0],
-                65535.0f32.to_bits(),
-                0.0f32.to_bits(),
-                1.0f32.to_bits(),
-            ),
-            "packSnorm2x16" => self.pack_2x16(
-                &a[0],
-                32767.0f32.to_bits(),
-                (-1.0f32).to_bits(),
-                1.0f32.to_bits(),
-            ),
+            "packUnorm2x16" => self.pack_2x16(&a[0], 65535.0, 0.0, 1.0, false),
+            "packSnorm2x16" => self.pack_2x16(&a[0], 32767.0, -1.0, 1.0, true),
             "packHalf2x16" => self.pack_half2x16(&a[0]),
-            "packUnorm4x8" => self.pack_4x8(&a[0]),
-            "packSnorm4x8" => self.pack_4x8_snorm(&a[0]),
-            "unpackUnorm2x16" => self.unpack_2x16(&a[0], 65535.0f32.to_bits(), false),
-            "unpackSnorm2x16" => self.unpack_2x16(&a[0], 32767.0f32.to_bits(), true),
+            "packUnorm4x8" => self.pack_4x8(&a[0], 255.0, 0.0, 1.0, false),
+            "packSnorm4x8" => self.pack_4x8(&a[0], 127.0, -1.0, 1.0, true),
+            "unpackUnorm2x16" => self.unpack_2x16(&a[0], 65535.0, false),
+            "unpackSnorm2x16" => self.unpack_2x16(&a[0], 32767.0, true),
             "unpackHalf2x16" => self.unpack_half2x16(&a[0]),
-            "unpackUnorm4x8" => self.unpack_4x8(&a[0]),
-            "unpackSnorm4x8" => self.unpack_4x8_snorm(&a[0]),
+            "unpackUnorm4x8" => self.unpack_4x8(&a[0], 255.0, false),
+            "unpackSnorm4x8" => self.unpack_4x8(&a[0], 127.0, true),
             "bitCount" => self.bit_un(name, &a[0], BitUnOp::BitCount),
             "findLSB" => self.bit_un(name, &a[0], BitUnOp::FindLsb),
             "findMSB" => {
@@ -741,17 +749,96 @@ impl Builder {
             "log2" => builtin_unary(self, &a[0], |dst, src| Op::Log2 { dst, src }),
             "sqrt" => builtin_unary(self, &a[0], |dst, src| Op::Sqrt { dst, src }),
             "inversesqrt" => builtin_unary(self, &a[0], |dst, src| Op::Rsqrt { dst, src }),
-            "abs" => builtin_unary(self, &a[0], |dst, src| Op::Abs { dst, src }),
-            "sign" => builtin_unary(self, &a[0], |dst, src| Op::Sign { dst, src }),
+            "abs" => {
+                if a[0].ty.kind() == Kind::Int {
+                    builtin_unary(self, &a[0], |dst, src| Op::IntUn {
+                        dst,
+                        op: IntUnOp::AbsS,
+                        src,
+                    })
+                } else {
+                    builtin_unary(self, &a[0], |dst, src| Op::Abs { dst, src })
+                }
+            }
+            "sign" => {
+                if a[0].ty.kind() == Kind::Int {
+                    builtin_unary(self, &a[0], |dst, src| Op::IntUn {
+                        dst,
+                        op: IntUnOp::SignS,
+                        src,
+                    })
+                } else {
+                    builtin_unary(self, &a[0], |dst, src| Op::Sign { dst, src })
+                }
+            }
             "floor" => builtin_unary(self, &a[0], |dst, src| Op::Floor { dst, src }),
             "trunc" => builtin_unary(self, &a[0], |dst, src| Op::Trunc { dst, src }),
             "round" | "roundEven" => builtin_unary(self, &a[0], |dst, src| Op::Round { dst, src }),
             "ceil" => builtin_unary(self, &a[0], |dst, src| Op::Ceil { dst, src }),
             "fract" => builtin_unary(self, &a[0], |dst, src| Op::Fract { dst, src }),
             "mod" => builtin_zip(self, &a[0], &a[1], |dst, a, b| Op::FloorMod { dst, a, b }),
-            "min" => builtin_zip(self, &a[0], &a[1], |dst, a, b| Op::Min { dst, a, b }),
-            "max" => builtin_zip(self, &a[0], &a[1], |dst, a, b| Op::Max { dst, a, b }),
-            "clamp" => Ok(eval_program3(self, &a[0], &a[1], &a[2], CLAMP_STEPS)),
+            "min" => {
+                if a[0].ty.kind() == Kind::Int {
+                    let op = if unsigned {
+                        IntBinOp::MinU
+                    } else {
+                        IntBinOp::MinS
+                    };
+                    self.zip(&a[0], &a[1], |dst, x, y| Op::IntBin {
+                        dst,
+                        op,
+                        a: x,
+                        b: y,
+                    })
+                } else {
+                    builtin_zip(self, &a[0], &a[1], |dst, a, b| Op::Min { dst, a, b })
+                }
+            }
+            "max" => {
+                if a[0].ty.kind() == Kind::Int {
+                    let op = if unsigned {
+                        IntBinOp::MaxU
+                    } else {
+                        IntBinOp::MaxS
+                    };
+                    self.zip(&a[0], &a[1], |dst, x, y| Op::IntBin {
+                        dst,
+                        op,
+                        a: x,
+                        b: y,
+                    })
+                } else {
+                    builtin_zip(self, &a[0], &a[1], |dst, a, b| Op::Max { dst, a, b })
+                }
+            }
+            "clamp" => {
+                if a[0].ty.kind() == Kind::Int {
+                    let min_op = if unsigned {
+                        IntBinOp::MinU
+                    } else {
+                        IntBinOp::MinS
+                    };
+                    let max_op = if unsigned {
+                        IntBinOp::MaxU
+                    } else {
+                        IntBinOp::MaxS
+                    };
+                    let capped = self.zip(&a[0], &a[2], |dst, x, y| Op::IntBin {
+                        dst,
+                        op: min_op,
+                        a: x,
+                        b: y,
+                    })?;
+                    self.zip(&capped, &a[1], |dst, x, y| Op::IntBin {
+                        dst,
+                        op: max_op,
+                        a: x,
+                        b: y,
+                    })
+                } else {
+                    Ok(eval_program3(self, &a[0], &a[1], &a[2], CLAMP_STEPS))
+                }
+            }
             "mix" if a[2].ty.kind() == Kind::Bool => builtin_select(self, &a[2], &a[1], &a[0]),
             "mix" => Ok(eval_program3(self, &a[0], &a[1], &a[2], MIX_STEPS)),
             "step" => Ok(eval_program2(self, &a[0], &a[1], STEP_STEPS)),
@@ -785,12 +872,12 @@ impl Builder {
             "transpose" => self.transpose(&a[0]),
             "determinant" => self.determinant(&a[0]),
             "inverse" => self.inverse(&a[0]),
-            "lessThan" => builtin_compare(self, Cmp::Lt, &a[0], &a[1]),
-            "lessThanEqual" => builtin_compare(self, Cmp::Le, &a[0], &a[1]),
-            "greaterThan" => builtin_compare(self, Cmp::Gt, &a[0], &a[1]),
-            "greaterThanEqual" => builtin_compare(self, Cmp::Ge, &a[0], &a[1]),
-            "equal" => builtin_compare(self, Cmp::Eq, &a[0], &a[1]),
-            "notEqual" => builtin_compare(self, Cmp::Ne, &a[0], &a[1]),
+            "lessThan" => self.compare_int(Cmp::Lt, &a[0], &a[1], unsigned),
+            "lessThanEqual" => self.compare_int(Cmp::Le, &a[0], &a[1], unsigned),
+            "greaterThan" => self.compare_int(Cmp::Gt, &a[0], &a[1], unsigned),
+            "greaterThanEqual" => self.compare_int(Cmp::Ge, &a[0], &a[1], unsigned),
+            "equal" => self.compare_int(Cmp::Eq, &a[0], &a[1], unsigned),
+            "notEqual" => self.compare_int(Cmp::Ne, &a[0], &a[1], unsigned),
             "any" | "all" => self.reduce_bool(&a[0], name == "all"),
             "not" => self.not(&a[0]),
             "dFdx" => builtin_unary(self, &a[0], |dst, src| Op::DfDx { dst, src }),
@@ -823,275 +910,155 @@ impl Builder {
         Ok(dst)
     }
 
-    /// `packUnorm2x16` / `packSnorm2x16` / `packHalf2x16`: two clamped, scaled components.
-    fn pack_2x16(&mut self, v: &Val, scale: u32, lo: u32, hi: u32) -> Result<Val, String> {
+    /// Clamps `x` into `[-1.0, 1.0]` with `Max` then `Min`.
+    fn clamp_snorm(&mut self, x: &Val) -> Result<Val, String> {
+        let lo = self.const_f32(-1.0);
+        let hi = self.const_f32(1.0);
+        let clamped = self.zip(x, &lo, |dst, a, b| Op::Max { dst, a, b })?;
+        self.zip(&clamped, &hi, |dst, a, b| Op::Min { dst, a, b })
+    }
+
+    /// One clamped, scaled, rounded component converted to integer bits.
+    fn pack_component(
+        &mut self,
+        x: &Val,
+        scale: f32,
+        lo: f32,
+        hi: f32,
+        signed: bool,
+        mask: Option<u32>,
+    ) -> Result<Val, String> {
+        let lo_r = self.const_f32(lo);
+        let hi_r = self.const_f32(hi);
+        let clamped = self.zip(x, &lo_r, |dst, a, b| Op::Max { dst, a, b })?;
+        let clamped = self.zip(&clamped, &hi_r, |dst, a, b| Op::Min { dst, a, b })?;
+        let scale_r = self.const_f32(scale);
+        let scaled = self.arith(Arith::Mul, &clamped, &scale_r)?;
+        let rounded = self.unary(&scaled, |dst, src| Op::Round { dst, src });
+        let int_val = self.convert_typed(&rounded, Kind::Int, false, !signed);
+        if let Some(mask) = mask {
+            let mask_r = self.const_u32(mask);
+            return self.bitwise(BitOp::And, &int_val, &mask_r);
+        }
+        Ok(int_val)
+    }
+
+    /// `packUnorm2x16` / `packSnorm2x16`: two clamped, scaled 16-bit components.
+    fn pack_2x16(
+        &mut self,
+        v: &Val,
+        scale: f32,
+        lo: f32,
+        hi: f32,
+        signed: bool,
+    ) -> Result<Val, String> {
         let lanes = coerce_vec_n(v, 2);
         if lanes == 0 {
             return err_convert_vec2(&v.ty);
         }
-        let base = const_lane(self, 65536.0);
-        // Signed values wrap into `0..65536` so each digit is non-negative, as two's complement.
-        let low = scaled_int_lane(self, vec_lane(v, lanes, 0), scale, lo, hi);
-        let low_mod = alloc_lanes(self, 1);
-        emit_bin(self, LowBin::FloorMod, low_mod, low, base);
-        let high = scaled_int_lane(self, vec_lane(v, lanes, 1), scale, lo, hi);
-        let high_mod = alloc_lanes(self, 1);
-        emit_bin(self, LowBin::FloorMod, high_mod, high, base);
-        let high_mul = alloc_lanes(self, 1);
-        emit_bin(self, LowBin::Mul, high_mul, high_mod, base);
-        let packed = alloc_lanes(self, 1);
-        emit_bin(self, LowBin::Add, packed, low_mod, high_mul);
-        int_result(self, packed)
+        let mask = signed.then_some(0xffff);
+        let x = v.part(Ty::FLOAT, 0);
+        let y = v.part(Ty::FLOAT, if lanes == 1 { 0 } else { 1 });
+        let low = self.pack_component(&x, scale, lo, hi, signed, mask)?;
+        let high = self.pack_component(&y, scale, lo, hi, signed, mask)?;
+        let shift = self.const_u32(16);
+        let shifted = self.bitwise(BitOp::Shl, &high, &shift)?;
+        self.bitwise(BitOp::Or, &low, &shifted)
     }
 
-    /// `packUnorm4x8`: four clamped components in base-256 digits.
-    fn pack_4x8(&mut self, v: &Val) -> Result<Val, String> {
+    /// `packUnorm4x8` / `packSnorm4x8`: four clamped, scaled 8-bit components.
+    fn pack_4x8(
+        &mut self,
+        v: &Val,
+        scale: f32,
+        lo: f32,
+        hi: f32,
+        signed: bool,
+    ) -> Result<Val, String> {
         let lanes = coerce_vec_n(v, 4);
         if lanes == 0 {
             return err_convert_vec4(&v.ty);
         }
-        let mut acc = 0u16;
-        let mut shift = 1.0f32;
-        for i in 0..4 {
-            let component = scaled_int_lane(
-                self,
-                vec_lane(v, lanes, i),
-                255.0f32.to_bits(),
-                0.0f32.to_bits(),
-                1.0f32.to_bits(),
-            );
-            let factor = const_lane(self, shift);
-            let term = alloc_lanes(self, 1);
-            emit_bin(self, LowBin::Mul, term, component, factor);
-            acc = if i == 0 {
-                term
+        let mask = signed.then_some(0xff);
+        let mut acc: Option<Val> = None;
+        for i in 0..4usize {
+            let x = v.part(Ty::FLOAT, if lanes == 1 { 0 } else { i });
+            let part = self.pack_component(&x, scale, lo, hi, signed, mask)?;
+            let term = if i == 0 {
+                part
             } else {
-                let next = alloc_lanes(self, 1);
-                emit_bin(self, LowBin::Add, next, acc, term);
-                next
+                let shift = self.const_u32((8 * i) as u32);
+                self.bitwise(BitOp::Shl, &part, &shift)?
             };
-            shift *= 256.0;
+            let next = match acc.take() {
+                Some(prev) => self.bitwise(BitOp::Or, &prev, &term)?,
+                None => term,
+            };
+            acc = Some(next);
         }
-        int_result(self, acc)
+        Ok(acc.expect("four components"))
     }
 
-    /// `unpackUnorm2x16` / `unpackSnorm2x16` / `unpackHalf2x16`.
-    fn unpack_2x16(&mut self, u: &Val, scale: u32, signed: bool) -> Result<Val, String> {
-        let n = u.ty.lanes() as u8;
-        let mut rest_val = None;
-        let mut rest_base = 0u16;
-        if u.ty.kind() == Kind::Bool {
-            let one = const_lane(self, 1.0);
-            let base = alloc_lanes(self, n);
-            emit_bin_src(self, LowBin::And, base, Some(u), 0, n, None, one, 1, n);
-            rest_base = base;
+    /// `unpackUnorm2x16` / `unpackSnorm2x16`.
+    fn unpack_2x16(&mut self, u: &Val, scale: f32, signed: bool) -> Result<Val, String> {
+        let u = u.part(Ty::INT, 0);
+        let divisor = self.const_f32(scale);
+        let (lo, hi) = if signed {
+            let bits = self.const_i32(16);
+            let lo_off = self.const_i32(0);
+            let hi_off = self.const_i32(16);
+            let lo_field = self.bitfield_extract(&u, &lo_off, &bits, true)?;
+            let hi_field = self.bitfield_extract(&u, &hi_off, &bits, true)?;
+            let lo_f = self.convert_typed(&lo_field, Kind::Float, false, false);
+            let hi_f = self.convert_typed(&hi_field, Kind::Float, false, false);
+            let lo = self.arith(Arith::Div, &lo_f, &divisor)?;
+            let hi = self.arith(Arith::Div, &hi_f, &divisor)?;
+            let lo = self.clamp_snorm(&lo)?;
+            let hi = self.clamp_snorm(&hi)?;
+            (lo, hi)
         } else {
-            rest_val = Some(u);
-        }
-        let base = const_lane(self, 65536.0);
-        let mut p0 = 0u16;
-        let mut p1 = 0u16;
-        for iter in 0..2 {
-            let digit = alloc_lanes(self, n);
-            emit_bin_src(
-                self,
-                LowBin::FloorMod,
-                digit,
-                rest_val,
-                rest_base,
-                n,
-                None,
-                base,
-                1,
-                n,
-            );
-            let mut digit_base = digit;
-            if signed {
-                let half = const_lane(self, 32768.0);
-                let negative = alloc_lanes(self, n);
-                emit_bin_src(
-                    self,
-                    LowBin::Sub,
-                    negative,
-                    None,
-                    digit_base,
-                    n,
-                    None,
-                    base,
-                    1,
-                    n,
-                );
-                let is_negative = alloc_lanes(self, n);
-                emit_bin_src(
-                    self,
-                    LowBin::Ge,
-                    is_negative,
-                    None,
-                    digit_base,
-                    n,
-                    None,
-                    half,
-                    1,
-                    n,
-                );
-                let selected = alloc_lanes(self, n);
-                emit_select_lanes(
-                    self,
-                    selected,
-                    is_negative,
-                    n,
-                    negative,
-                    n,
-                    digit_base,
-                    n,
-                    n,
-                );
-                digit_base = selected;
-            }
-            let divisor = const_lane_bits(self, scale);
-            let part = alloc_lanes(self, n);
-            emit_bin_src(
-                self,
-                LowBin::Div,
-                part,
-                None,
-                digit_base,
-                n,
-                None,
-                divisor,
-                1,
-                n,
-            );
-            let next = alloc_lanes(self, n);
-            emit_bin_src(
-                self,
-                LowBin::Div,
-                next,
-                rest_val,
-                rest_base,
-                n,
-                None,
-                base,
-                1,
-                n,
-            );
-            let rest = alloc_lanes(self, n);
-            emit_un_lanes(self, LowUn::Floor, rest, next, n);
-            rest_base = rest;
-            rest_val = None;
-            if iter == 0 {
-                p0 = part;
-            } else {
-                p1 = part;
-            }
-        }
-        let (r0, r1) = if n >= 2 { (p0, p0 + 1) } else { (p0, p1) };
-        join2_result(self, r0, r1)
-    }
-
-    /// `unpackUnorm4x8`.
-    fn unpack_4x8(&mut self, u: &Val) -> Result<Val, String> {
-        let n = u.ty.lanes() as u8;
-        let mut rest_val = None;
-        let mut rest_base = 0u16;
-        if u.ty.kind() == Kind::Bool {
-            let one = const_lane(self, 1.0);
-            let base = alloc_lanes(self, n);
-            emit_bin_src(self, LowBin::And, base, Some(u), 0, n, None, one, 1, n);
-            rest_base = base;
-        } else {
-            rest_val = Some(u);
-        }
-        let base = const_lane(self, 256.0);
-        let (mut p0, mut p1, mut p2, mut p3) = (0u16, 0u16, 0u16, 0u16);
-        for iter in 0..4 {
-            let digit = alloc_lanes(self, n);
-            emit_bin_src(
-                self,
-                LowBin::FloorMod,
-                digit,
-                rest_val,
-                rest_base,
-                n,
-                None,
-                base,
-                1,
-                n,
-            );
-            let divisor = const_lane(self, 255.0);
-            let part = alloc_lanes(self, n);
-            emit_bin_src(self, LowBin::Div, part, None, digit, n, None, divisor, 1, n);
-            let next = alloc_lanes(self, n);
-            emit_bin_src(
-                self,
-                LowBin::Div,
-                next,
-                rest_val,
-                rest_base,
-                n,
-                None,
-                base,
-                1,
-                n,
-            );
-            let rest = alloc_lanes(self, n);
-            emit_un_lanes(self, LowUn::Floor, rest, next, n);
-            rest_base = rest;
-            rest_val = None;
-            match iter {
-                0 => p0 = part,
-                1 => p1 = part,
-                2 => p2 = part,
-                _ => p3 = part,
-            }
-        }
-        let (r0, r1, r2, r3) = match n {
-            1 => (p0, p1, p2, p3),
-            2 => (p0, p0 + 1, p1, p1 + 1),
-            3 => (p0, p0 + 1, p0 + 2, p1),
-            _ => (p0, p0 + 1, p0 + 2, p0 + 3),
+            let mask = self.const_u32(0xffff);
+            let shift = self.const_u32(16);
+            let lo_bits = self.bitwise(BitOp::And, &u, &mask)?;
+            let hi_bits = self.bitwise(BitOp::UShr, &u, &shift)?;
+            let lo_f = self.convert_typed(&lo_bits, Kind::Float, true, false);
+            let hi_f = self.convert_typed(&hi_bits, Kind::Float, true, false);
+            let lo = self.arith(Arith::Div, &lo_f, &divisor)?;
+            let hi = self.arith(Arith::Div, &hi_f, &divisor)?;
+            (lo, hi)
         };
-        join4_result(self, r0, r1, r2, r3)
+        self.join(&Ty::vec(2), &[lo, hi])
     }
 
-    /// `packSnorm4x8`: four signed components in two's-complement base-256 digits.
-    fn pack_4x8_snorm(&mut self, v: &Val) -> Result<Val, String> {
-        let lanes = coerce_vec_n(v, 4);
-        if lanes == 0 {
-            return err_convert_vec4(&v.ty);
+    /// `unpackUnorm4x8` / `unpackSnorm4x8`.
+    fn unpack_4x8(&mut self, u: &Val, scale: f32, signed: bool) -> Result<Val, String> {
+        let u = u.part(Ty::INT, 0);
+        let divisor = self.const_f32(scale);
+        let mut parts: Vec<Val> = Vec::with_capacity(4);
+        if signed {
+            let bits = self.const_i32(8);
+            for i in 0..4usize {
+                let offset = self.const_i32((8 * i) as i32);
+                let field = self.bitfield_extract(&u, &offset, &bits, true)?;
+                let value = self.convert_typed(&field, Kind::Float, false, false);
+                let part = self.arith(Arith::Div, &value, &divisor)?;
+                parts.push(self.clamp_snorm(&part)?);
+            }
+        } else {
+            let mask = self.const_u32(0xff);
+            for i in 0..4usize {
+                let shifted = if i == 0 {
+                    u.clone()
+                } else {
+                    let shift = self.const_u32((8 * i) as u32);
+                    self.bitwise(BitOp::UShr, &u, &shift)?
+                };
+                let bits = self.bitwise(BitOp::And, &shifted, &mask)?;
+                let value = self.convert_typed(&bits, Kind::Float, true, false);
+                parts.push(self.arith(Arith::Div, &value, &divisor)?);
+            }
         }
-        let base = const_lane(self, 256.0);
-        let mut acc = 0u16;
-        let mut shift = 1.0f32;
-        for i in 0..4 {
-            let component = scaled_int_lane(
-                self,
-                vec_lane(v, lanes, i),
-                127.0f32.to_bits(),
-                (-1.0f32).to_bits(),
-                1.0f32.to_bits(),
-            );
-            let digit = alloc_lanes(self, 1);
-            emit_bin(self, LowBin::FloorMod, digit, component, base);
-            let factor = const_lane(self, shift);
-            let term = alloc_lanes(self, 1);
-            emit_bin(self, LowBin::Mul, term, digit, factor);
-            acc = if i == 0 {
-                term
-            } else {
-                let next = alloc_lanes(self, 1);
-                emit_bin(self, LowBin::Add, next, acc, term);
-                next
-            };
-            shift *= 256.0;
-        }
-        int_result(self, acc)
-    }
-
-    /// `unpackSnorm4x8`: each base-256 digit sign-extends, divides by 127 and clamps to [-1, 1].
-    #[inline(never)]
-    fn unpack_4x8_snorm(&mut self, u: &Val) -> Result<Val, String> {
-        Ok(unpack_4x8_snorm_steps(self, u))
+        self.join(&Ty::vec(4), &parts)
     }
 
     // -- Integer bit intrinsics ---------------------------------------------------------------
@@ -1168,13 +1135,31 @@ impl Builder {
     /// `packHalf2x16`: the low half encodes `v.x`, the high half `v.y`, in binary16.
     #[inline(never)]
     fn pack_half2x16(&mut self, v: &Val) -> Result<Val, String> {
-        pack_half2x16_steps(self, v)
+        let v = self.coerce(v, &Ty::vec(2))?;
+        let x = v.part(Ty::FLOAT, 0);
+        let y = v.part(Ty::FLOAT, 1);
+        let lo_f = self.half_encode(&x)?;
+        let hi_f = self.half_encode(&y)?;
+        let lo = self.convert_typed(&lo_f, Kind::Int, false, true);
+        let hi = self.convert_typed(&hi_f, Kind::Int, false, true);
+        let shift = self.const_u32(16);
+        let shifted = self.bitwise(BitOp::Shl, &hi, &shift)?;
+        self.bitwise(BitOp::Or, &lo, &shifted)
     }
 
     /// `unpackHalf2x16`: the low 16 bits decode to `x`, the high 16 bits to `y`.
     #[inline(never)]
     fn unpack_half2x16(&mut self, u: &Val) -> Result<Val, String> {
-        Ok(half_eval(self, u, UNPACK_HALF2X16_STEPS))
+        let u = u.part(Ty::INT, 0);
+        let mask = self.const_u32(0xffff);
+        let shift = self.const_u32(16);
+        let lo_bits = self.bitwise(BitOp::And, &u, &mask)?;
+        let hi_bits = self.bitwise(BitOp::UShr, &u, &shift)?;
+        let lo_f = self.convert_typed(&lo_bits, Kind::Float, true, false);
+        let hi_f = self.convert_typed(&hi_bits, Kind::Float, true, false);
+        let lo = self.half_decode(&lo_f)?;
+        let hi = self.half_decode(&hi_f)?;
+        self.join(&Ty::vec(2), &[lo, hi])
     }
 
     /// The integer value of `x`'s binary16 bit pattern: sign bit, exponent bias 15, 10-bit
@@ -1847,11 +1832,11 @@ impl Builder {
     fn shift_xy(&mut self, v: &Val, offset: &Val) -> Result<Val, String> {
         let mut parts = Vec::with_capacity(3);
         for l in 0..2 {
-            let c = self.scalar_at(v.lane(l));
-            let o = self.scalar_at(offset.lane(l));
+            let c = Val::new(Ty::INT, Origin::Fixed, &[v.lane(l)]);
+            let o = Val::new(Ty::INT, Origin::Fixed, &[offset.lane(l)]);
             parts.push(self.arith(Arith::Add, &c, &o)?);
         }
-        parts.push(self.scalar_at(v.lane(2)));
+        parts.push(Val::new(Ty::INT, Origin::Fixed, &[v.lane(2)]));
         self.join(&Ty::Vec(Kind::Int, 3), &parts)
     }
 
@@ -2061,7 +2046,8 @@ impl Builder {
     fn sampler_dims(&mut self, sampler: u8) -> Result<(u16, u16), String> {
         let lod = self.constant(Kind::Int, 0.0);
         let size = self.texture_size_2d(sampler, &lod)?;
-        Ok((size.lane(0), size.lane(1)))
+        let dims = self.convert(&size, Kind::Float);
+        Ok((dims.lane(0), dims.lane(1)))
     }
 
     /// `(du/dx, dv/dx, du/dy, dv/dy)` of a 2D coordinate at the current fragment quad.
@@ -2787,13 +2773,8 @@ enum HalfStep {
     Binary(HalfBin, u8, u8),
     Select(u8, u8, u8),
     ConvertFloat(u8),
-    Copy(u8),
-    JoinTail(u8),
     Dot(u8, u8),
     Length(u8),
-    Lane(u8, u8),
-    HalfEncode(u8),
-    HalfDecode(u8),
 }
 
 /// `half_encode` as a table: constants, then operands by result slot (`0` is the input).
@@ -2860,73 +2841,6 @@ const HALF_DECODE_STEPS: &[HalfStep] = &[
     HalfStep::Select(20, 21, 18),
     HalfStep::Unary(HalfUn::Neg, 22),
     HalfStep::Select(3, 23, 22),
-];
-
-/// `unpackSnorm4x8` as a table: four sign-extended base-256 digits joined at the end.
-const UNPACK_4X8_SNORM_STEPS: &[HalfStep] = &[
-    HalfStep::ConvertFloat(0),
-    HalfStep::Const(256.0),
-    HalfStep::Binary(HalfBin::FloorMod, 1, 2),
-    HalfStep::Const(128.0),
-    HalfStep::Const(256.0),
-    HalfStep::Binary(HalfBin::Sub, 3, 5),
-    HalfStep::Binary(HalfBin::Ge, 3, 4),
-    HalfStep::Select(7, 6, 3),
-    HalfStep::Const(127.0),
-    HalfStep::Binary(HalfBin::Div, 8, 9),
-    HalfStep::Const(-1.0),
-    HalfStep::Const(1.0),
-    HalfStep::Binary(HalfBin::Max, 10, 11),
-    HalfStep::Binary(HalfBin::Min, 13, 12),
-    HalfStep::Binary(HalfBin::Div, 1, 2),
-    HalfStep::Unary(HalfUn::Floor, 15),
-    HalfStep::Binary(HalfBin::FloorMod, 16, 2),
-    HalfStep::Const(128.0),
-    HalfStep::Const(256.0),
-    HalfStep::Binary(HalfBin::Sub, 17, 19),
-    HalfStep::Binary(HalfBin::Ge, 17, 18),
-    HalfStep::Select(21, 20, 17),
-    HalfStep::Const(127.0),
-    HalfStep::Binary(HalfBin::Div, 22, 23),
-    HalfStep::Const(-1.0),
-    HalfStep::Const(1.0),
-    HalfStep::Binary(HalfBin::Max, 24, 25),
-    HalfStep::Binary(HalfBin::Min, 27, 26),
-    HalfStep::Binary(HalfBin::Div, 16, 2),
-    HalfStep::Unary(HalfUn::Floor, 29),
-    HalfStep::Binary(HalfBin::FloorMod, 30, 2),
-    HalfStep::Const(128.0),
-    HalfStep::Const(256.0),
-    HalfStep::Binary(HalfBin::Sub, 31, 33),
-    HalfStep::Binary(HalfBin::Ge, 31, 32),
-    HalfStep::Select(35, 34, 31),
-    HalfStep::Const(127.0),
-    HalfStep::Binary(HalfBin::Div, 36, 37),
-    HalfStep::Const(-1.0),
-    HalfStep::Const(1.0),
-    HalfStep::Binary(HalfBin::Max, 38, 39),
-    HalfStep::Binary(HalfBin::Min, 41, 40),
-    HalfStep::Binary(HalfBin::Div, 30, 2),
-    HalfStep::Unary(HalfUn::Floor, 43),
-    HalfStep::Binary(HalfBin::FloorMod, 44, 2),
-    HalfStep::Const(128.0),
-    HalfStep::Const(256.0),
-    HalfStep::Binary(HalfBin::Sub, 45, 47),
-    HalfStep::Binary(HalfBin::Ge, 45, 46),
-    HalfStep::Select(49, 48, 45),
-    HalfStep::Const(127.0),
-    HalfStep::Binary(HalfBin::Div, 50, 51),
-    HalfStep::Const(-1.0),
-    HalfStep::Const(1.0),
-    HalfStep::Binary(HalfBin::Max, 52, 53),
-    HalfStep::Binary(HalfBin::Min, 55, 54),
-    HalfStep::Binary(HalfBin::Div, 44, 2),
-    HalfStep::Unary(HalfUn::Floor, 57),
-    HalfStep::Copy(14),
-    HalfStep::Copy(28),
-    HalfStep::Copy(42),
-    HalfStep::Copy(56),
-    HalfStep::JoinTail(4),
 ];
 
 /// `grad_lod` inputs are `w, h, du_dx, dv_dx, du_dy, dv_dy`.
@@ -3025,29 +2939,6 @@ const FACEFORWARD_STEPS: &[HalfStep] = &[
     HalfStep::Binary(HalfBin::Lt, 3, 4),
     HalfStep::Unary(HalfUn::Neg, 0),
     HalfStep::Select(5, 0, 6),
-];
-
-const PACK_HALF2X16_STEPS: &[HalfStep] = &[
-    HalfStep::Lane(0, 0),
-    HalfStep::HalfEncode(1),
-    HalfStep::Lane(0, 1),
-    HalfStep::HalfEncode(3),
-    HalfStep::Const(65536.0),
-    HalfStep::Binary(HalfBin::Mul, 4, 5),
-    HalfStep::Binary(HalfBin::Add, 2, 6),
-];
-
-const UNPACK_HALF2X16_STEPS: &[HalfStep] = &[
-    HalfStep::ConvertFloat(0),
-    HalfStep::Const(65536.0),
-    HalfStep::Binary(HalfBin::FloorMod, 1, 2),
-    HalfStep::Binary(HalfBin::Div, 1, 2),
-    HalfStep::Unary(HalfUn::Floor, 4),
-    HalfStep::HalfDecode(3),
-    HalfStep::HalfDecode(5),
-    HalfStep::Copy(6),
-    HalfStep::Copy(7),
-    HalfStep::JoinTail(2),
 ];
 
 /// `smoothstep(e0, e1, x)` inputs in slot order; the fused scalar form stays separate.
@@ -3164,41 +3055,6 @@ fn half_push_convert(b: &mut Builder, slots: &mut Vec<Val>, src: u8) {
 }
 
 #[inline(never)]
-fn half_push_copy(slots: &mut Vec<Val>, src: u8) {
-    let v = slots[src as usize].clone();
-    slots.push(v);
-}
-
-static VEC2: Ty = Ty::vec(2);
-static VEC4: Ty = Ty::vec(4);
-
-#[inline(never)]
-fn half_push_join_tail(b: &mut Builder, slots: &mut Vec<Val>, n: u8) {
-    let len = slots.len();
-    let ty = if n == 2 { &VEC2 } else { &VEC4 };
-    let v = b.join(ty, &slots[len - n as usize..]).unwrap();
-    slots.push(v);
-}
-
-#[inline(never)]
-fn half_push_lane(b: &mut Builder, slots: &mut Vec<Val>, src: u8, lane: u8) {
-    let v = b.scalar_at(slots[src as usize].lane(lane as usize));
-    slots.push(v);
-}
-
-#[inline(never)]
-fn half_push_encode(b: &mut Builder, slots: &mut Vec<Val>, src: u8) {
-    let v = b.half_encode(&slots[src as usize]).unwrap();
-    slots.push(v);
-}
-
-#[inline(never)]
-fn half_push_decode(b: &mut Builder, slots: &mut Vec<Val>, src: u8) {
-    let v = b.half_decode(&slots[src as usize]).unwrap();
-    slots.push(v);
-}
-
-#[inline(never)]
 fn half_push_dot(b: &mut Builder, slots: &mut Vec<Val>, a: u8, c: u8) {
     let v = b.dot(&slots[a as usize], &slots[c as usize]).unwrap();
     slots.push(v);
@@ -3237,13 +3093,8 @@ fn eval_half_steps(b: &mut Builder, slots: &mut Vec<Val>, steps: &[HalfStep]) {
             },
             HalfStep::Select(cond, t, f) => half_push_select(b, slots, cond, t, f),
             HalfStep::ConvertFloat(src) => half_push_convert(b, slots, src),
-            HalfStep::Copy(src) => half_push_copy(slots, src),
-            HalfStep::JoinTail(n) => half_push_join_tail(b, slots, n),
             HalfStep::Dot(a, c) => half_push_dot(b, slots, a, c),
             HalfStep::Length(src) => half_push_length(b, slots, src),
-            HalfStep::Lane(src, lane) => half_push_lane(b, slots, src, lane),
-            HalfStep::HalfEncode(src) => half_push_encode(b, slots, src),
-            HalfStep::HalfDecode(src) => half_push_decode(b, slots, src),
         }
     }
 }
@@ -3276,14 +3127,6 @@ fn eval_program3(b: &mut Builder, a: &Val, c: &Val, d: &Val, steps: &[HalfStep])
 }
 
 #[inline(never)]
-fn unpack_4x8_snorm_steps(b: &mut Builder, u: &Val) -> Val {
-    let mut slots: Vec<Val> = Vec::with_capacity(UNPACK_4X8_SNORM_STEPS.len() + 1);
-    slots.push(u.clone());
-    eval_half_steps(b, &mut slots, UNPACK_4X8_SNORM_STEPS);
-    slots.pop().expect("unpackSnorm4x8 steps")
-}
-
-#[inline(never)]
 fn grad_lod_steps(
     b: &mut Builder,
     w: u16,
@@ -3313,6 +3156,22 @@ fn keeps_int_builtin(name: &str) -> bool {
             | "min"
             | "max"
             | "clamp"
+            | "equal"
+            | "notEqual"
+            | "lessThan"
+            | "lessThanEqual"
+            | "greaterThan"
+            | "greaterThanEqual"
+            | "mix"
+            | "floatBitsToInt"
+            | "floatBitsToUint"
+            | "intBitsToFloat"
+            | "uintBitsToFloat"
+            | "unpackUnorm2x16"
+            | "unpackSnorm2x16"
+            | "unpackHalf2x16"
+            | "unpackUnorm4x8"
+            | "unpackSnorm4x8"
             | "bitCount"
             | "findLSB"
             | "findMSB"
@@ -3348,14 +3207,6 @@ fn builtin_select(b: &mut Builder, cond: &Val, t: &Val, f: &Val) -> Result<Val, 
 #[inline(never)]
 fn builtin_dot(b: &mut Builder, a: &Val, c: &Val) -> Result<Val, String> {
     b.dot(a, c)
-}
-
-#[inline(never)]
-fn pack_half2x16_steps(b: &mut Builder, v: &Val) -> Result<Val, String> {
-    let mut slots: Vec<Val> = Vec::with_capacity(PACK_HALF2X16_STEPS.len() + 1);
-    slots.push(b.coerce(v, &VEC2)?);
-    eval_half_steps(b, &mut slots, PACK_HALF2X16_STEPS);
-    Ok(slots.pop().expect("packHalf2x16 steps").retyped(Ty::INT))
 }
 
 #[inline(never)]
@@ -3743,7 +3594,6 @@ void main(){
         );
         assert_eq!(lane(&outputs, 3), -1.0, "intBitsToFloat(-1082130432)");
 
-        // A non-finite integer lane decodes to +0.0 instead of a saturated bit pattern.
         let specials = r#"#version 300 es
 precision highp float;
 out vec4 fragColor;
@@ -3753,7 +3603,11 @@ void main(){
 }
 "#;
         let outputs = run_fragment(specials);
-        assert_eq!(lane(&outputs, 0), 0.0, "a non-finite integer lane is 0");
+        assert_eq!(
+            lane(&outputs, 0).to_bits(),
+            0x7fff_ffff,
+            "int(+inf) saturates before the bit cast"
+        );
         assert_eq!(
             lane(&outputs, 1),
             2139095040.0,

@@ -2414,6 +2414,18 @@ pub(super) fn lanes16(quads: &[[f32; 4]]) -> Lane16 {
     }))
 }
 
+/// Packs one 4-lane integer quad per batch slot as raw 32-bit integer lane bits.
+pub(super) fn lanes16_i32(quads: &[[i32; 4]]) -> Lane16 {
+    Lane16(core::array::from_fn(|q| {
+        Lane4::from_bits([
+            quads[q][0] as u32,
+            quads[q][1] as u32,
+            quads[q][2] as u32,
+            quads[q][3] as u32,
+        ])
+    }))
+}
+
 /// Compares one 16-wide batch with the per-quad 4-wide sampler, bit for bit.
 pub(super) fn assert_batch_matches_quads(
     batch: &[Lane16; 4],

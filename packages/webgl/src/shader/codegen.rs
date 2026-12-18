@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::fmt;
 
 use super::builtins::SamplerKind;
-use super::ir::{Op, Precision, RawShader, ShaderReflection, ShaderStage};
+use super::ir::{
+    BitOp, BitUnOp, IntBinOp, IntUnOp, Op, Precision, RawShader, ShaderReflection, ShaderStage,
+};
 
 /// Register indices are `u16`; the VM allocates 64 bytes per register.
 const MAX_REGS: usize = u16::MAX as usize;
@@ -185,7 +187,7 @@ pub struct Val {
 }
 
 impl Val {
-    fn new(ty: Ty, origin: Origin, lanes: &[u16]) -> Val {
+    pub(crate) fn new(ty: Ty, origin: Origin, lanes: &[u16]) -> Val {
         Val {
             ty,
             origin,
@@ -381,9 +383,10 @@ pub struct Builder {
     aborted: Option<String>,
     /// Calls inlined so far, capped by `MAX_INLINED_CALLS`.
     inlined_calls: usize,
-    /// Deduplicated constants (f32 bits -> register), loaded once per strip.
+    /// Deduplicated constants (register bits -> register), loaded once per strip.
     const_pool: HashMap<u32, u16>,
-    const_vals: HashMap<u16, f32>,
+    /// Exact 32-bit register pattern of each constant lane; the value's kind interprets it.
+    const_vals: HashMap<u16, u32>,
     const_inits: Vec<(u16, f32)>,
     /// Deduplicated uniforms (uniform index -> register), loaded once per strip.
     uniform_pool: HashMap<u16, u16>,
@@ -557,7 +560,7 @@ impl Builder {
         let reg = self.alloc_reg();
         let val = f32::from_bits(bits);
         self.const_pool.insert(bits, reg);
-        self.const_vals.insert(reg, val);
+        self.const_vals.insert(reg, bits);
         self.const_inits.push((reg, val));
         reg
     }
@@ -566,29 +569,82 @@ impl Builder {
         self.constant(Kind::Float, v)
     }
 
+    pub fn const_i32(&mut self, n: i32) -> Val {
+        let reg = self.const_bits(n as u32);
+        Val::new(Ty::INT, Origin::Fixed, &[reg])
+    }
+
+    pub fn const_u32(&mut self, n: u32) -> Val {
+        let reg = self.const_bits(n);
+        Val::new(Ty::INT, Origin::Fixed, &[reg])
+    }
+
     pub fn constant(&mut self, kind: Kind, v: f32) -> Val {
-        let reg = self.const_bits(v.to_bits());
+        let reg = match kind {
+            Kind::Float => self.const_bits(v.to_bits()),
+            Kind::Int => self.const_bits((v as i32) as u32),
+            Kind::Bool => return self.const_bool(v != 0.0),
+        };
         Val::new(Ty::Vec(kind, 1), Origin::Fixed, &[reg])
     }
 
     pub fn const_bool(&mut self, b: bool) -> Val {
         let reg = self.const_bits(if b { u32::MAX } else { 0 });
-        self.const_vals.insert(reg, if b { 1.0 } else { 0.0 });
         Val::new(Ty::BOOL, Origin::Fixed, &[reg])
     }
 
-    /// Compile-time values of each lane, when all are known constants.
-    pub(crate) fn const_lanes(&self, v: &Val) -> Option<Vec<f32>> {
+    /// Raw 32-bit pattern of each lane, when all are known constants.
+    pub(crate) fn const_bits_lanes(&self, v: &Val) -> Option<Vec<u32>> {
         v.lanes()
             .iter()
             .map(|&r| self.const_vals.get(&r).copied())
             .collect()
     }
 
-    pub(crate) fn record_const_lanes(&mut self, v: &Val, values: &[f32]) {
-        for (&r, &value) in v.lanes().iter().zip(values) {
-            self.const_vals.insert(r, value);
+    pub(crate) fn record_const_bits(&mut self, v: &Val, values: &[u32]) {
+        for (&r, &bits) in v.lanes().iter().zip(values) {
+            self.const_vals.insert(r, bits);
         }
+    }
+
+    /// Compile-time values of each lane, interpreted by the value's kind.
+    pub(crate) fn const_lanes(&self, v: &Val) -> Option<Vec<f32>> {
+        let bits = self.const_bits_lanes(v)?;
+        let kind = v.ty.kind();
+        Some(
+            bits.into_iter()
+                .map(|b| match kind {
+                    Kind::Float => f32::from_bits(b),
+                    Kind::Int => (b as i32) as f32,
+                    Kind::Bool => {
+                        if b != 0 {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn record_const_lanes(&mut self, v: &Val, values: &[f32]) {
+        let kind = v.ty.kind();
+        let bits: Vec<u32> = values
+            .iter()
+            .map(|&x| match kind {
+                Kind::Float => x.to_bits(),
+                Kind::Int => (x as i32) as u32,
+                Kind::Bool => {
+                    if x != 0.0 {
+                        u32::MAX
+                    } else {
+                        0
+                    }
+                }
+            })
+            .collect();
+        self.record_const_bits(v, &bits);
     }
 
     /// The value of a scalar constant, as known at compile time.
@@ -596,12 +652,39 @@ impl Builder {
         if !v.ty.is_scalar() {
             return None;
         }
-        self.const_vals.get(&v.lane(0)).copied()
+        let bits = *self.const_vals.get(&v.lane(0))?;
+        Some(match v.ty.kind() {
+            Kind::Float => f32::from_bits(bits),
+            Kind::Int => (bits as i32) as f32,
+            Kind::Bool => {
+                if bits != 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        })
     }
 
     /// The integer value of a scalar constant, if it is one.
     pub fn const_int(&self, v: &Val) -> Option<i64> {
-        self.const_value(v).map(|f| f as i64)
+        if !v.ty.is_scalar() {
+            return None;
+        }
+        let bits = *self.const_vals.get(&v.lane(0))?;
+        Some(match v.ty.kind() {
+            Kind::Int => i64::from(bits as i32),
+            Kind::Float => f32::from_bits(bits) as i64,
+            Kind::Bool => i64::from(bits != 0),
+        })
+    }
+
+    /// The integer value of a scalar constant, unsigned when `unsigned` is set.
+    pub fn const_int_typed(&self, v: &Val, unsigned: bool) -> Option<i64> {
+        if unsigned && v.ty.is_scalar() && v.ty.kind() == Kind::Int {
+            return self.const_vals.get(&v.lane(0)).map(|&bits| i64::from(bits));
+        }
+        self.const_int(v)
     }
 
     pub fn uniform(&mut self, idx: u16) -> Val {
@@ -962,16 +1045,46 @@ impl Builder {
 
     /// Explicit conversion between kinds, as in `float(b)`, `int(x)` or `bool(i)`.
     pub fn convert(&mut self, v: &Val, kind: Kind) -> Val {
+        self.convert_typed(v, kind, false, false)
+    }
+
+    /// Explicit conversion, with signedness of the source and target integer types.
+    pub fn convert_typed(
+        &mut self,
+        v: &Val,
+        kind: Kind,
+        from_unsigned: bool,
+        to_unsigned: bool,
+    ) -> Val {
         let ty = v.ty.with_kind(kind);
-        let out = match (v.ty.kind(), kind) {
+        let from_kind = v.ty.kind();
+        let out = match (from_kind, kind) {
             (Kind::Float, Kind::Float) | (Kind::Int, Kind::Int) | (Kind::Bool, Kind::Bool) => {
                 v.clone()
             }
-            (Kind::Int, Kind::Float) => v.clone().retyped(ty),
-            (Kind::Float, Kind::Int) => {
-                self.unary(v, |dst, src| Op::Trunc { dst, src }).retyped(ty)
-            }
-            (Kind::Bool, _) => {
+            (Kind::Int, Kind::Float) => self
+                .unary(v, |dst, src| Op::IntUn {
+                    dst,
+                    op: if from_unsigned {
+                        IntUnOp::UintToFloat
+                    } else {
+                        IntUnOp::IntToFloat
+                    },
+                    src,
+                })
+                .retyped(ty),
+            (Kind::Float, Kind::Int) => self
+                .unary(v, |dst, src| Op::IntUn {
+                    dst,
+                    op: if to_unsigned {
+                        IntUnOp::FloatToUint
+                    } else {
+                        IntUnOp::FloatToInt
+                    },
+                    src,
+                })
+                .retyped(ty),
+            (Kind::Bool, Kind::Float) => {
                 let one = self.const_f32(1.0).lane(0);
                 self.emit_lanes(&ty, |dst, l| Op::And {
                     dst,
@@ -979,7 +1092,14 @@ impl Builder {
                     b: one,
                 })
             }
-            (_, Kind::Bool) => {
+            (Kind::Bool, Kind::Int) => self
+                .unary(v, |dst, src| Op::IntUn {
+                    dst,
+                    op: IntUnOp::BoolToInt,
+                    src,
+                })
+                .retyped(ty),
+            (Kind::Float, Kind::Bool) => {
                 let zero = self.const_f32(0.0).lane(0);
                 self.emit_lanes(&ty, |dst, l| Op::Ne {
                     dst,
@@ -987,24 +1107,55 @@ impl Builder {
                     b: zero,
                 })
             }
+            (Kind::Int, Kind::Bool) => self
+                .unary(v, |dst, src| Op::IntUn {
+                    dst,
+                    op: IntUnOp::IntToBool,
+                    src,
+                })
+                .retyped(ty),
         };
-        if let Some(values) = self.const_lanes(v) {
-            if out.lanes() != v.lanes() || out.lanes().iter().zip(v.lanes()).any(|(a, b)| a != b) {
-                let converted: Vec<f32> = values
-                    .iter()
-                    .map(|&x| match kind {
-                        Kind::Float => x,
-                        Kind::Int => x.trunc(),
-                        Kind::Bool => {
-                            if x != 0.0 {
-                                1.0
-                            } else {
-                                0.0
-                            }
+        if let Some(bits) = self.const_bits_lanes(v) {
+            let converted: Vec<u32> = bits
+                .into_iter()
+                .map(|b| match (from_kind, kind) {
+                    (Kind::Int, Kind::Float) => int_un_bits(
+                        if from_unsigned {
+                            IntUnOp::UintToFloat
+                        } else {
+                            IntUnOp::IntToFloat
+                        },
+                        b,
+                    ),
+                    (Kind::Float, Kind::Int) => int_un_bits(
+                        if to_unsigned {
+                            IntUnOp::FloatToUint
+                        } else {
+                            IntUnOp::FloatToInt
+                        },
+                        b,
+                    ),
+                    (Kind::Bool, Kind::Float) => {
+                        if b != 0 {
+                            1.0f32.to_bits()
+                        } else {
+                            0
                         }
-                    })
-                    .collect();
-                self.record_const_lanes(&out, &converted);
+                    }
+                    (Kind::Bool, Kind::Int) => int_un_bits(IntUnOp::BoolToInt, b),
+                    (Kind::Float, Kind::Bool) => {
+                        if f32::from_bits(b) != 0.0 {
+                            u32::MAX
+                        } else {
+                            0
+                        }
+                    }
+                    (Kind::Int, Kind::Bool) => int_un_bits(IntUnOp::IntToBool, b),
+                    _ => b,
+                })
+                .collect();
+            if out.lanes() != v.lanes() || out.lanes().iter().zip(v.lanes()).any(|(a, b)| a != b) {
+                self.record_const_bits(&out, &converted);
             }
         }
         out
@@ -1013,6 +1164,17 @@ impl Builder {
     /// A type constructor: `vec3(x)`, `vec4(v.xy, 0.0, 1.0)`, `mat2(c, -s, s, c)`,
     /// `mat3(1.0)` (diagonal), `mat3(m4)` (upper-left block), `Light(a, b)` or `float[3](...)`.
     pub fn construct(&mut self, ty: &Ty, args: &[Val]) -> Result<Val, String> {
+        self.construct_typed(ty, args, &[], false)
+    }
+
+    /// A type constructor with argument and result integer signedness tags.
+    pub fn construct_typed(
+        &mut self,
+        ty: &Ty,
+        args: &[Val],
+        arg_unsigned: &[bool],
+        dst_unsigned: bool,
+    ) -> Result<Val, String> {
         match ty {
             Ty::Struct { .. } => return self.construct_struct(ty, args),
             Ty::Array { elem, len } => return self.construct_array(elem, *len, args),
@@ -1031,7 +1193,10 @@ impl Builder {
                     return Ok(self.resize_matrix(arg, *cols, *rows));
                 }
                 (Ty::Mat { cols, rows }, from) if from.is_scalar() => {
-                    let s = self.convert(arg, Kind::Float).lane(0);
+                    let from_unsigned = arg_unsigned.first().copied().unwrap_or(false);
+                    let s = self
+                        .convert_typed(arg, Kind::Float, from_unsigned, false)
+                        .lane(0);
                     let zero = self.const_f32(0.0).lane(0);
                     let mut lanes = Vec::with_capacity((*cols as usize) * (*rows as usize));
                     for c in 0..*cols {
@@ -1042,7 +1207,8 @@ impl Builder {
                     return Ok(Val::owned(ty.clone(), arg.origin.shared(), lanes));
                 }
                 (Ty::Vec(..), from) if from.is_scalar() => {
-                    let v = self.convert(arg, kind);
+                    let from_unsigned = arg_unsigned.first().copied().unwrap_or(false);
+                    let v = self.convert_typed(arg, kind, from_unsigned, dst_unsigned);
                     return Ok(self.broadcast(&v, ty));
                 }
                 _ => {}
@@ -1053,12 +1219,13 @@ impl Builder {
         }
         let mut parts = Vec::with_capacity(args.len());
         let mut lanes = 0;
-        for arg in args {
+        for (index, arg) in args.iter().enumerate() {
             if lanes >= ty.lanes() {
                 return Err(err_too_many_ctor_args(ty));
             }
             lanes += arg.ty.lanes();
-            parts.push(self.convert(arg, kind));
+            let from_unsigned = arg_unsigned.get(index).copied().unwrap_or(false);
+            parts.push(self.convert_typed(arg, kind, from_unsigned, dst_unsigned));
         }
         if lanes < ty.lanes() {
             return Err(err_not_enough_ctor_data(ty));
@@ -1145,11 +1312,11 @@ impl Builder {
     /// are a contiguous run, otherwise one compare and select per candidate element.
     pub fn index(&mut self, v: &Val, index: &Val) -> Result<Val, String> {
         let (count, elem) = element_shape(&v.ty)?;
-        if let Some(i) = self.const_value(index) {
-            let i = i as usize;
-            if i >= count {
+        if let Some(i) = self.const_int(index) {
+            if i < 0 || i as usize >= count {
                 return Err(err_index_out_of_range(i, &v.ty));
             }
+            let i = i as usize;
             let n = elem.lanes();
             return v
                 .try_part(elem, i * n)
@@ -1213,7 +1380,7 @@ impl Builder {
     }
 
     fn is_index(&mut self, index: &Val, k: usize) -> Result<Val, String> {
-        let k = self.constant(Kind::Int, k as f32);
+        let k = self.const_i32(k as i32);
         self.compare(Cmp::Eq, index, &k)
     }
 
@@ -1308,8 +1475,8 @@ impl Builder {
 
     pub fn place_index(&mut self, place: &Place, index: &Val) -> Result<Place, String> {
         let (count, elem) = element_shape(&place.ty)?;
-        match self.const_value(index) {
-            Some(i) if (i as usize) < count => {
+        match self.const_int(index) {
+            Some(i) if i >= 0 && (i as usize) < count => {
                 let offset = i as usize * elem.lanes();
                 if place.steps.is_empty() {
                     let target = place
@@ -1427,18 +1594,24 @@ impl Builder {
 
     /// `place op= rhs`. Componentwise forms emit each lane's op right before its store, so the
     /// optimizer can fuse the pair into one masked op.
-    pub fn compound_assign(&mut self, place: &Place, op: Arith, rhs: &Val) -> Result<(), String> {
+    pub fn compound_assign(
+        &mut self,
+        place: &Place,
+        op: Arith,
+        rhs: &Val,
+        unsigned: bool,
+    ) -> Result<(), String> {
         let current = self.load(place)?;
         let componentwise = place.steps.is_empty()
             && current.ty.kind() != Kind::Bool
-            && !(op == Arith::Div && current.ty.kind() == Kind::Int)
+            && current.ty.kind() != Kind::Int
             && !(op == Arith::Mul
                 && matches!(
                     (&current.ty, &rhs.ty),
                     (Ty::Mat { .. }, _) | (_, Ty::Mat { .. })
                 ));
         if !componentwise {
-            let value = self.arith(op, &current, rhs)?;
+            let value = self.arith_int(op, &current, rhs, unsigned)?;
             return self.store(place, &value);
         }
         let rhs = if matches!(current.ty, Ty::Mat { .. }) && rhs.ty == Ty::FLOAT {
@@ -1538,6 +1711,21 @@ impl Builder {
         if matches!(v.ty, Ty::Struct { .. } | Ty::Array { .. }) {
             return Err(err_negate_aggregate(&v.ty));
         }
+        if v.ty.kind() == Kind::Int {
+            let out = self.unary(v, |dst, src| Op::IntUn {
+                dst,
+                op: IntUnOp::Neg,
+                src,
+            });
+            if let Some(bits) = self.const_bits_lanes(v) {
+                let negated: Vec<u32> = bits
+                    .iter()
+                    .map(|&b| (b as i32).wrapping_neg() as u32)
+                    .collect();
+                self.record_const_bits(&out, &negated);
+            }
+            return Ok(out);
+        }
         let out = self.unary(v, |dst, src| Op::Neg { dst, src });
         if let Some(vals) = self.const_lanes(v) {
             let negated: Vec<f32> = vals.iter().map(|&val| -val).collect();
@@ -1587,6 +1775,17 @@ impl Builder {
     }
 
     pub fn arith(&mut self, op: Arith, a: &Val, b: &Val) -> Result<Val, String> {
+        self.arith_int(op, a, b, false)
+    }
+
+    /// Elementwise arithmetic; integer operands use raw two's-complement lanes.
+    pub fn arith_int(
+        &mut self,
+        op: Arith,
+        a: &Val,
+        b: &Val,
+        unsigned: bool,
+    ) -> Result<Val, String> {
         if a.ty.kind() == Kind::Bool || b.ty.kind() == Kind::Bool {
             return Err(err_arith_numbers(&a.ty, &b.ty));
         }
@@ -1607,19 +1806,64 @@ impl Builder {
                 _ => {}
             }
         }
-        let int_kind = a.ty.kind() == Kind::Int;
-        let v = self.zip(a, b, arith_op(op))?;
-        if op == Arith::Div && v.ty.kind() == Kind::Int {
-            let q = self.unary(&v, |dst, src| Op::Trunc { dst, src });
-            self.record_arith_consts(op, a, b, &q, int_kind);
-            return Ok(q);
+        if a.ty.kind() == Kind::Int && b.ty.kind() == Kind::Int {
+            let (a, b, ty) = self.unify(a, b)?;
+            let int_op = match op {
+                Arith::Add => IntBinOp::Add,
+                Arith::Sub => IntBinOp::Sub,
+                Arith::Mul => IntBinOp::Mul,
+                Arith::Div => {
+                    if unsigned {
+                        IntBinOp::DivU
+                    } else {
+                        IntBinOp::DivS
+                    }
+                }
+                Arith::Rem => {
+                    if unsigned {
+                        IntBinOp::RemU
+                    } else {
+                        IntBinOp::RemS
+                    }
+                }
+            };
+            let out = self.emit_lanes(&ty, |dst, l| Op::IntBin {
+                dst,
+                op: int_op,
+                a: a.lane(l),
+                b: b.lane(l),
+            });
+            if let (Some(av), Some(bv)) = (self.const_bits_lanes(&a), self.const_bits_lanes(&b)) {
+                if !av.is_empty() && !bv.is_empty() {
+                    let mut vals = Vec::with_capacity(out.lanes().len());
+                    for i in 0..out.lanes().len() {
+                        let x = av[i % av.len()];
+                        let y = bv[i % bv.len()];
+                        vals.push(int_bin_bits(int_op, x, y));
+                    }
+                    self.record_const_bits(&out, &vals);
+                }
+            }
+            return Ok(out);
         }
-        self.record_arith_consts(op, a, b, &v, int_kind);
+        let v = self.zip(a, b, arith_op(op))?;
+        self.record_arith_consts(op, a, b, &v, false);
         Ok(v)
     }
 
     /// Componentwise comparison; the result is a boolean of the operands' shape.
     pub fn compare(&mut self, cmp: Cmp, a: &Val, b: &Val) -> Result<Val, String> {
+        self.compare_int(cmp, a, b, false)
+    }
+
+    /// Componentwise comparison with unsigned ordering for integer operands.
+    pub fn compare_int(
+        &mut self,
+        cmp: Cmp,
+        a: &Val,
+        b: &Val,
+        unsigned: bool,
+    ) -> Result<Val, String> {
         if a.ty.kind() == Kind::Bool && b.ty.kind() == Kind::Bool {
             // Masks of `true` are NaN bit patterns, so float equality cannot compare them.
             return match cmp {
@@ -1633,6 +1877,59 @@ impl Builder {
                 }
                 _ => Err(err_bools_unordered()),
             };
+        }
+        if a.ty.kind() == Kind::Int && b.ty.kind() == Kind::Int {
+            let (a, b, ty) = self.unify(a, b)?;
+            let int_op = match cmp {
+                Cmp::Eq => IntBinOp::Eq,
+                Cmp::Ne => IntBinOp::Ne,
+                Cmp::Lt => {
+                    if unsigned {
+                        IntBinOp::LtU
+                    } else {
+                        IntBinOp::LtS
+                    }
+                }
+                Cmp::Le => {
+                    if unsigned {
+                        IntBinOp::LeU
+                    } else {
+                        IntBinOp::LeS
+                    }
+                }
+                Cmp::Gt => {
+                    if unsigned {
+                        IntBinOp::GtU
+                    } else {
+                        IntBinOp::GtS
+                    }
+                }
+                Cmp::Ge => {
+                    if unsigned {
+                        IntBinOp::GeU
+                    } else {
+                        IntBinOp::GeS
+                    }
+                }
+            };
+            let out = self.emit_lanes(&ty.with_kind(Kind::Bool), |dst, l| Op::IntBin {
+                dst,
+                op: int_op,
+                a: a.lane(l),
+                b: b.lane(l),
+            });
+            if let (Some(av), Some(bv)) = (self.const_bits_lanes(&a), self.const_bits_lanes(&b)) {
+                if !av.is_empty() && !bv.is_empty() {
+                    let mut vals = Vec::with_capacity(out.lanes().len());
+                    for i in 0..out.lanes().len() {
+                        let x = av[i % av.len()];
+                        let y = bv[i % bv.len()];
+                        vals.push(int_bin_bits(int_op, x, y));
+                    }
+                    self.record_const_bits(&out, &vals);
+                }
+            }
+            return Ok(out);
         }
         let op: fn(u16, u16, u16) -> Op = match cmp {
             Cmp::Lt => |dst, a, b| Op::Lt { dst, a, b },
@@ -1730,21 +2027,21 @@ impl Builder {
             f: f.lane(l),
         });
         if let (Some(cv), Some(tv), Some(fv)) = (
-            self.const_lanes(&cond),
-            self.const_lanes(&t),
-            self.const_lanes(&f),
+            self.const_bits_lanes(&cond),
+            self.const_bits_lanes(&t),
+            self.const_bits_lanes(&f),
         ) {
             let mut vals = Vec::with_capacity(out.lanes().len());
             for i in 0..out.lanes().len() {
                 let c = cv[i % cv.len()];
-                let value = if c != 0.0 {
+                let value = if c != 0 {
                     tv[i % tv.len()]
                 } else {
                     fv[i % fv.len()]
                 };
                 vals.push(value);
             }
-            self.record_const_lanes(&out, &vals);
+            self.record_const_bits(&out, &vals);
         }
         Ok(out)
     }
@@ -1760,13 +2057,8 @@ impl Builder {
         Ok(v.lane(0))
     }
 
-    /// A bitwise integer op over float-encoded integer lanes.
-    pub fn bitwise(
-        &mut self,
-        op: crate::shader::ir::BitOp,
-        a: &Val,
-        b: &Val,
-    ) -> Result<Val, String> {
+    /// A bitwise integer op over raw 32-bit integer lanes.
+    pub fn bitwise(&mut self, op: BitOp, a: &Val, b: &Val) -> Result<Val, String> {
         if a.ty.kind() != Kind::Int || b.ty.kind() != Kind::Int {
             return Err(err_bitwise_ints(&a.ty, &b.ty));
         }
@@ -1777,23 +2069,19 @@ impl Builder {
             a: a_unified.lane(l),
             b: b_unified.lane(l),
         });
-        if let (Some(av), Some(bv)) = (self.const_lanes(a), self.const_lanes(b)) {
-            let mut vals = Vec::with_capacity(out.lanes().len());
-            for i in 0..out.lanes().len() {
-                let x = av[i % av.len()] as i32;
-                let y = bv[i % bv.len()] as i32;
-                let value = match op {
-                    crate::shader::ir::BitOp::And => x & y,
-                    crate::shader::ir::BitOp::Or => x | y,
-                    crate::shader::ir::BitOp::Xor => x ^ y,
-                    crate::shader::ir::BitOp::Shl => x.wrapping_shl((y & 31) as u32),
-                    crate::shader::ir::BitOp::Shr | crate::shader::ir::BitOp::UShr => {
-                        x.wrapping_shr((y & 31) as u32)
-                    }
-                };
-                vals.push(value as f32);
+        if let (Some(av), Some(bv)) = (
+            self.const_bits_lanes(&a_unified),
+            self.const_bits_lanes(&b_unified),
+        ) {
+            if !av.is_empty() && !bv.is_empty() {
+                let mut vals = Vec::with_capacity(out.lanes().len());
+                for i in 0..out.lanes().len() {
+                    let x = av[i % av.len()];
+                    let y = bv[i % bv.len()];
+                    vals.push(bit_bin_bits(op, x, y));
+                }
+                self.record_const_bits(&out, &vals);
             }
-            self.record_const_lanes(&out, &vals);
         }
         Ok(out)
     }
@@ -1980,6 +2268,117 @@ impl Builder {
     /// Retires the active lanes as discarded.
     pub fn discard(&mut self) {
         self.push(Op::Discard);
+    }
+}
+
+/// Evaluates one raw 32-bit `IntBinOp` exactly as the VM lanes do.
+pub(crate) fn int_bin_bits(op: IntBinOp, x: u32, y: u32) -> u32 {
+    let (sx, sy) = (x as i32, y as i32);
+    match op {
+        IntBinOp::Add => sx.wrapping_add(sy) as u32,
+        IntBinOp::Sub => sx.wrapping_sub(sy) as u32,
+        IntBinOp::Mul => sx.wrapping_mul(sy) as u32,
+        IntBinOp::DivS => {
+            if sy == 0 {
+                0
+            } else if sx == i32::MIN && sy == -1 {
+                i32::MIN as u32
+            } else {
+                sx.wrapping_div(sy) as u32
+            }
+        }
+        IntBinOp::DivU => x.checked_div(y).unwrap_or(0),
+        IntBinOp::RemS => {
+            if sy == 0 {
+                0
+            } else {
+                sx.wrapping_rem(sy) as u32
+            }
+        }
+        IntBinOp::RemU => x.checked_rem(y).unwrap_or(0),
+        IntBinOp::MinS => sx.min(sy) as u32,
+        IntBinOp::MaxS => sx.max(sy) as u32,
+        IntBinOp::MinU => x.min(y),
+        IntBinOp::MaxU => x.max(y),
+        IntBinOp::Eq => u32::from(x == y).wrapping_neg(),
+        IntBinOp::Ne => u32::from(x != y).wrapping_neg(),
+        IntBinOp::LtS => u32::from(sx < sy).wrapping_neg(),
+        IntBinOp::LeS => u32::from(sx <= sy).wrapping_neg(),
+        IntBinOp::GtS => u32::from(sx > sy).wrapping_neg(),
+        IntBinOp::GeS => u32::from(sx >= sy).wrapping_neg(),
+        IntBinOp::LtU => u32::from(x < y).wrapping_neg(),
+        IntBinOp::LeU => u32::from(x <= y).wrapping_neg(),
+        IntBinOp::GtU => u32::from(x > y).wrapping_neg(),
+        IntBinOp::GeU => u32::from(x >= y).wrapping_neg(),
+    }
+}
+
+/// Evaluates one raw 32-bit `IntUnOp` exactly as the VM lanes do.
+pub(crate) fn int_un_bits(op: IntUnOp, x: u32) -> u32 {
+    let sx = x as i32;
+    match op {
+        IntUnOp::Neg => sx.wrapping_neg() as u32,
+        IntUnOp::AbsS => sx.wrapping_abs() as u32,
+        IntUnOp::SignS => {
+            if sx > 0 {
+                1
+            } else if sx < 0 {
+                u32::MAX
+            } else {
+                0
+            }
+        }
+        IntUnOp::BitNot => !x,
+        IntUnOp::IntToFloat => (sx as f32).to_bits(),
+        IntUnOp::UintToFloat => (x as f32).to_bits(),
+        IntUnOp::FloatToInt => (f32::from_bits(x) as i32) as u32,
+        IntUnOp::FloatToUint => f32::from_bits(x) as u32,
+        IntUnOp::IntToBool => u32::from(x != 0).wrapping_neg(),
+        IntUnOp::BoolToInt => u32::from(x != 0),
+    }
+}
+
+/// Evaluates one raw 32-bit `BitOp` exactly as the VM lanes do.
+pub(crate) fn bit_bin_bits(op: BitOp, x: u32, y: u32) -> u32 {
+    match op {
+        BitOp::And => x & y,
+        BitOp::Or => x | y,
+        BitOp::Xor => x ^ y,
+        BitOp::Shl => x.wrapping_shl(y),
+        BitOp::Shr => (x as i32).wrapping_shr(y) as u32,
+        BitOp::UShr => x.wrapping_shr(y),
+    }
+}
+
+/// Evaluates one raw 32-bit `BitUnOp` exactly as the VM lanes do.
+pub(crate) fn bit_un_bits(op: BitUnOp, x: u32) -> u32 {
+    let sx = x as i32;
+    match op {
+        BitUnOp::BitCount => x.count_ones(),
+        BitUnOp::FindLsb => {
+            if x == 0 {
+                u32::MAX
+            } else {
+                x.trailing_zeros()
+            }
+        }
+        BitUnOp::FindMsb => {
+            if sx == 0 {
+                u32::MAX
+            } else if sx > 0 {
+                (31 - sx.leading_zeros() as i32) as u32
+            } else {
+                (31 - (!sx as u32).leading_zeros() as i32) as u32
+            }
+        }
+        BitUnOp::FindMsbU => {
+            if x == 0 {
+                u32::MAX
+            } else {
+                31 - x.leading_zeros()
+            }
+        }
+        BitUnOp::BitfieldReverse => x.reverse_bits(),
     }
 }
 

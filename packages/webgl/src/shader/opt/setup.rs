@@ -148,7 +148,7 @@ pub(super) fn track_constant_op(op: Op, known: &mut RegMap<u32>) {
     let mut n = 0usize;
     let mut valid = true;
     match op {
-        Op::Mov { dst, src } => match known.get(src) {
+        Op::Mov { dst, src } | Op::BitCast { dst, src, .. } => match known.get(src) {
             Some(v) => push_result(&mut results, &mut n, &mut valid, dst, v),
             None => valid = false,
         },
@@ -304,6 +304,20 @@ pub(super) fn track_constant_op(op: Op, known: &mut RegMap<u32>) {
         },
         Op::IntUn { dst, op, src } => match known.get(src) {
             Some(x) => push_result(&mut results, &mut n, &mut valid, dst, eval_int_un(op, x)),
+            None => valid = false,
+        },
+        Op::BitBin { dst, op, a, b } => match (known.get(a), known.get(b)) {
+            (Some(x), Some(y)) => push_result(
+                &mut results,
+                &mut n,
+                &mut valid,
+                dst,
+                eval_bit_bin(op, x, y),
+            ),
+            _ => valid = false,
+        },
+        Op::BitUn { dst, op, src } => match known.get(src) {
+            Some(x) => push_result(&mut results, &mut n, &mut valid, dst, eval_bit_un(op, x)),
             None => valid = false,
         },
         Op::VecMov { count, dst, src } => {
@@ -505,6 +519,13 @@ pub(super) fn fold_setup_value(op: Op, known: &RegMap<u32>) -> Option<(u16, u32)
         }
         Op::IntUn { dst, op, src } => {
             return Some((dst, eval_int_un(op, known.get(src)?)));
+        }
+        Op::BitCast { dst, src, .. } => return Some((dst, known.get(src)?)),
+        Op::BitBin { dst, op, a, b } => {
+            return Some((dst, eval_bit_bin(op, known.get(a)?, known.get(b)?)));
+        }
+        Op::BitUn { dst, op, src } => {
+            return Some((dst, eval_bit_un(op, known.get(src)?)));
         }
         _ => return None,
     };

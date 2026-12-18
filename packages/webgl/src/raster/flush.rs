@@ -70,7 +70,12 @@ impl<'a> Raster<'a> {
                 let s = varying_slot as usize;
                 let base = tri.vary_base;
                 let ch: [[f32; 4]; 4] = core::array::from_fn(|c| {
-                    interp_varying(self.vary, base, s + c, pw1, pw2).to_f32s()
+                    let slot = s + c;
+                    if ctx.flat_mask != 0 && slot < 64 && (ctx.flat_mask >> slot) & 1 != 0 {
+                        [vary_triple(self.vary, base, slot).0; 4]
+                    } else {
+                        interp_varying(self.vary, base, slot, pw1, pw2).to_f32s()
+                    }
                 });
                 for i in 0..4 {
                     if ok_bits & (1 << i) == 0 {

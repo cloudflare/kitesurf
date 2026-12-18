@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use crate::math::Lane16;
-use crate::shader::ir::{Op, VecBinOp, VecUnOp, MAX_ATTRIB_SLOTS};
+use crate::shader::ir::{IntUnOp, Op, VecBinOp, VecUnOp, MAX_ATTRIB_SLOTS};
 
 use super::plan::{normalize3_uniform, CoefPool};
 use super::{FEATURE_BIT, MAX_BILINEAR_TERMS, MAX_FEATURES, MAX_TERMS, NO_SLOT};
@@ -64,6 +64,8 @@ pub(super) enum Value {
     Poly(Poly),
     /// One component of `normalize(vec3)`; `src` holds the three source values.
     Norm { src: [u32; 3], comp: u8 },
+    /// Raw 32-bit feature output, indexed into the plan's feature array.
+    RawFeature(u16),
 }
 
 /// Nonlinear per-vertex operation a plan evaluates once per batch over an affine feature input.
@@ -73,6 +75,7 @@ pub(super) enum FeatureKind {
     Cos,
     Trunc,
     Clamp { lo: f32, hi: f32 },
+    FloatToInt,
 }
 
 /// Symbolic recipe of one nonlinear feature: its affine input and the op applied to it.
@@ -118,7 +121,7 @@ impl Eval<'_> {
     fn poly(&self, reg: u16) -> Option<&Poly> {
         match self.value(reg)? {
             Value::Poly(poly) => Some(poly),
-            Value::Norm { .. } => None,
+            Value::Norm { .. } | Value::RawFeature(_) => None,
         }
     }
 
@@ -158,6 +161,19 @@ impl Eval<'_> {
             terms_start,
             terms_len: 1,
         })))
+    }
+
+    /// Pushes one raw nonlinear feature over an affine polynomial and returns its raw value.
+    fn raw_feature(&mut self, kind: FeatureKind, poly: Poly) -> Option<u32> {
+        let index = self.features.len();
+        if index >= MAX_FEATURES {
+            return None;
+        }
+        if !poly.terms(self.terms).iter().all(|term| term.b == NO_SLOT) {
+            return None;
+        }
+        self.features.push(FeatureDef { kind, poly });
+        Some(self.push(Value::RawFeature(index as u16)))
     }
 
     pub(super) fn run(
@@ -267,6 +283,15 @@ impl Eval<'_> {
                 }
                 let idx = self.feature(FeatureKind::Clamp { lo, hi }, poly, coefs)?;
                 self.set(dst, idx);
+            }
+            Op::IntUn {
+                dst,
+                op: IntUnOp::FloatToInt,
+                src,
+            } => {
+                let poly = *self.poly(src)?;
+                let index = self.raw_feature(FeatureKind::FloatToInt, poly)?;
+                self.set(dst, index);
             }
             Op::Div { dst, a, b } => {
                 let (pa, pb) = (*self.poly(a)?, *self.poly(b)?);

@@ -508,6 +508,8 @@ pub struct VsFastScratch {
     feature_defs: Vec<FeatureDef>,
     /// Reusable compiled feature rows a plan build fills.
     features: Vec<Feature>,
+    /// Raw feature outputs stored directly into output slots, reused across rebuilds.
+    raw_feature_stores: Vec<(u16, u16)>,
 }
 
 /// Keeps the larger-capacity buffer, so alternating programs never drop a warmed allocation.
@@ -535,6 +537,7 @@ impl VsFastScratch {
             adopt_buffer(&mut self.bind_values, plan.bind_values);
             adopt_buffer(&mut self.bind_scalars, plan.bind_scalars);
             adopt_buffer(&mut self.features, plan.features);
+            adopt_buffer(&mut self.raw_feature_stores, plan.raw_feature_stores);
         }
     }
 }
@@ -701,6 +704,8 @@ pub struct VsFastPlan {
     pub(super) norm_groups: Vec<NormGroup>,
     /// Nonlinear features evaluated before the affine rows that read their slots.
     pub(super) features: Vec<Feature>,
+    /// Raw feature outputs stored directly into output slots after the feature rows.
+    pub(super) raw_feature_stores: Vec<(u16, u16)>,
     /// All terms of each long row, indexed by `AffineRow::terms_start`.
     pub(super) affine_terms: Vec<AffineTerm>,
     /// True when every step compiled into rows and norm groups, so `exec_16` skips the switch.
@@ -1353,6 +1358,7 @@ impl VsFastPlan {
             affine_long_rows,
             norm_groups,
             features,
+            raw_feature_stores,
             affine_terms,
             inst_slots,
             bind_coefs,
@@ -1372,6 +1378,7 @@ impl VsFastPlan {
         affine_long_rows.clear();
         norm_groups.clear();
         features.clear();
+        raw_feature_stores.clear();
         affine_terms.clear();
         inst_slots.clear();
         bind_coefs.clear();
@@ -1429,6 +1436,11 @@ impl VsFastPlan {
                     }
                     *comp
                 }
+                Value::RawFeature(feat) => {
+                    raw_feature_stores.push((slot, *feat));
+                    written |= 1u128 << slot;
+                    continue;
+                }
             };
             steps.push(Step::Store {
                 slot,
@@ -1470,6 +1482,7 @@ impl VsFastPlan {
             affine_long_rows: core::mem::take(affine_long_rows),
             norm_groups: core::mem::take(norm_groups),
             features: core::mem::take(features),
+            raw_feature_stores: core::mem::take(raw_feature_stores),
             affine_terms: core::mem::take(affine_terms),
             pure_affine,
             bind_coefs: core::mem::take(bind_coefs),
@@ -1701,6 +1714,7 @@ impl VsFastPlan {
                 steps.push(Step::Norm { dst: reg, src: reg });
                 Some(())
             }
+            Value::RawFeature(_) => None,
         }
     }
 

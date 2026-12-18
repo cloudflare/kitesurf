@@ -26,7 +26,7 @@ use super::sample_ops::{
     exec_zero_fast, sample_cube_lod_fast, texture_size_2d_fast,
 };
 use super::vec_ops::{
-    exec_bitwise_fast, exec_cold_math_pair, exec_dot3_fast, exec_math_fast,
+    exec_bitwise_fast, exec_cold_math_pair, exec_dot3_fast, exec_int_fast, exec_math_fast,
     exec_mul_add_mul_add_fast, exec_sqrt_mul_mul_add_fast, exec_sub_mul_add_cold,
     exec_transcendental_fast, exec_vec_bin_fast, exec_vec_bin_s_fast, exec_vec_bin_s_mul_add_fast,
     exec_vec_bin_s_mul_mul_fast, exec_vec_bin_s_mul_sub_fast, exec_vec_fmadd_fast,
@@ -365,6 +365,7 @@ pub(super) fn exec_cold_fast(
             texture_size_2d_fast(regs, ctx, op.a(), op.b(), op.c());
         }
         Tag::BitBin => exec_bitwise_fast(regs, op),
+        Tag::IntBin | Tag::IntUn => exec_int_fast(regs, op),
         Tag::RareMath | Tag::Mod | Tag::FloorMod | Tag::Trunc => {
             exec_math_fast(regs, ctx, slow_ops, op)
         }

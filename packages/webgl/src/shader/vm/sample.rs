@@ -53,12 +53,12 @@ fn write_batch_ref(regs: &mut [Lane16], dst: u16, active: &Lane16, out: &[Lane16
 }
 
 #[inline(always)]
-fn indexed_offset(base: u16, stride: u8, len: u16, idx: f32) -> usize {
+fn indexed_offset(base: u16, stride: u8, len: u16, idx: i32) -> usize {
     base as usize + index_clamp(idx, len) * usize::from(stride)
 }
 
 #[inline(always)]
-fn uniform_indexed(ctx: &Ctx<'_>, base: u16, stride: u8, len: u16, idx: f32) -> f32 {
+fn uniform_indexed(ctx: &Ctx<'_>, base: u16, stride: u8, len: u16, idx: i32) -> f32 {
     let off = indexed_offset(base, stride, len, idx);
     ctx.uniforms.get(off).copied().unwrap_or(0.0)
 }
@@ -69,12 +69,12 @@ fn reg_indexed(
     base: u16,
     stride: u8,
     len: u16,
-    idx: f32,
+    idx: i32,
     q: usize,
     k: usize,
-) -> f32 {
+) -> u32 {
     let off = indexed_offset(base, stride, len, idx);
-    regs.get(off).map_or(0.0, |r| r.0[q].to_f32s()[k])
+    regs.get(off).map_or(0, |r| r.0[q].to_bits()[k])
 }
 
 #[inline(always)]
@@ -84,8 +84,8 @@ fn store_reg_lane(
     base: u16,
     stride: u8,
     len: u16,
-    idx: f32,
-    value: f32,
+    idx: i32,
+    value: u32,
     mask: u32,
     q: usize,
     k: usize,
@@ -95,9 +95,9 @@ fn store_reg_lane(
     }
     let off = indexed_offset(base, stride, len, idx);
     if let Some(reg) = regs.get_mut(off) {
-        let mut lanes = reg.0[q].to_f32s();
+        let mut lanes = reg.0[q].to_bits();
         lanes[k] = value;
-        reg.0[q] = Lane4::from_f32s(lanes[0], lanes[1], lanes[2], lanes[3]);
+        reg.0[q] = Lane4::from_bits(lanes);
     }
 }
 
@@ -114,7 +114,7 @@ pub(super) fn exec_indexed(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, 
             len,
         } => {
             for_quads!(q, {
-                let idxs = rd_lane4(regs, idx, q).to_f32s();
+                let idxs = rd_lane4(regs, idx, q).to_i32s();
                 let v = Lane4::from_f32s(
                     uniform_indexed(ctx, base, stride, len, idxs[0]),
                     uniform_indexed(ctx, base, stride, len, idxs[1]),
@@ -132,13 +132,13 @@ pub(super) fn exec_indexed(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, 
             len,
         } => {
             for_quads!(q, {
-                let idxs = rd_lane4(regs, idx, q).to_f32s();
-                let v = Lane4::from_f32s(
+                let idxs = rd_lane4(regs, idx, q).to_i32s();
+                let v = Lane4::from_bits([
                     reg_indexed(regs, base, stride, len, idxs[0], q, 0),
                     reg_indexed(regs, base, stride, len, idxs[1], q, 1),
                     reg_indexed(regs, base, stride, len, idxs[2], q, 2),
                     reg_indexed(regs, base, stride, len, idxs[3], q, 3),
-                );
+                ]);
                 wr_lane4(regs, dst, q, v);
             });
         }
@@ -150,8 +150,8 @@ pub(super) fn exec_indexed(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, 
             src,
         } => {
             for_quads!(q, {
-                let idxs = rd_lane4(regs, idx, q).to_f32s();
-                let values = rd_lane4(regs, src, q).to_f32s();
+                let idxs = rd_lane4(regs, idx, q).to_i32s();
+                let values = rd_lane4(regs, src, q).to_bits();
                 let mask = active.0[q].to_bits();
                 store_reg_lane(regs, base, stride, len, idxs[0], values[0], mask[0], q, 0);
                 store_reg_lane(regs, base, stride, len, idxs[1], values[1], mask[1], q, 1);
@@ -244,18 +244,17 @@ pub(super) fn exec_sample(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, o
 fn exec_texture_size_2d(regs: &mut [Lane16], ctx: &Ctx<'_>, dst: u16, sampler: u8, lod: u16) {
     let lod_vals = regs
         .get(usize::from(lod))
-        .map_or([0.0; 16], |r| r.to_array());
-    let first = lod_vals[0] as i32;
+        .map_or([0i32; 16], |r| r.to_i32_array());
+    let first = lod_vals[0];
     let (w, h) = ctx.samplers.texture_size_2d(sampler, first);
-    if lod_vals.iter().all(|&v| v as i32 == first) {
-        wr(regs, dst, Lane16::splat_f32(w));
-        wr(regs, dst.wrapping_add(1), Lane16::splat_f32(h));
+    if lod_vals.iter().all(|&v| v == first) {
+        wr(regs, dst, Lane16::splat_i32(w as i32));
+        wr(regs, dst.wrapping_add(1), Lane16::splat_i32(h as i32));
         return;
     }
     let mut ws = [0.0f32; 16];
     let mut hs = [0.0f32; 16];
-    for (i, &value) in lod_vals.iter().enumerate() {
-        let level = value as i32;
+    for (i, &level) in lod_vals.iter().enumerate() {
         let (wi, hi) = if level == first {
             (w, h)
         } else {
@@ -264,8 +263,9 @@ fn exec_texture_size_2d(regs: &mut [Lane16], ctx: &Ctx<'_>, dst: u16, sampler: u
         ws[i] = wi;
         hs[i] = hi;
     }
-    wr(regs, dst, Lane16::from_array(ws));
-    wr(regs, dst.wrapping_add(1), Lane16::from_array(hs));
+    let to_lane = |xs: [f32; 16]| Lane16::from_array(xs.map(|x| f32::from_bits((x as i32) as u32)));
+    wr(regs, dst, to_lane(ws));
+    wr(regs, dst.wrapping_add(1), to_lane(hs));
 }
 
 /// Cold texture forms (cube, array, 3D and shadow): one shared output array and borrowed
@@ -453,32 +453,32 @@ fn exec_sample_cold(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, op: Op)
         Op::TextureSize3D { dst, sampler, lod } => {
             let lod_vals = regs
                 .get(usize::from(lod))
-                .map_or([0.0; 16], |r| r.to_array());
-            let first = lod_vals[0] as i32;
+                .map_or([0i32; 16], |r| r.to_i32_array());
+            let first = lod_vals[0];
             let (w, h, d) = ctx.samplers.texture_size_3d(sampler as usize, first);
-            if lod_vals.iter().all(|&v| v as i32 == first) {
-                wr(regs, dst, Lane16::splat_f32(w as f32));
-                wr(regs, dst.wrapping_add(1), Lane16::splat_f32(h as f32));
-                wr(regs, dst.wrapping_add(2), Lane16::splat_f32(d as f32));
+            if lod_vals.iter().all(|&v| v == first) {
+                wr(regs, dst, Lane16::splat_i32(w as i32));
+                wr(regs, dst.wrapping_add(1), Lane16::splat_i32(h as i32));
+                wr(regs, dst.wrapping_add(2), Lane16::splat_i32(d as i32));
                 return;
             }
-            let mut ws = [0.0f32; 16];
-            let mut hs = [0.0f32; 16];
-            let mut ds = [0.0f32; 16];
-            for (i, &value) in lod_vals.iter().enumerate() {
-                let level = value as i32;
+            let mut ws = [0u32; 16];
+            let mut hs = [0u32; 16];
+            let mut ds = [0u32; 16];
+            for (i, &level) in lod_vals.iter().enumerate() {
                 let (wi, hi, di) = if level == first {
                     (w, h, d)
                 } else {
                     ctx.samplers.texture_size_3d(sampler as usize, level)
                 };
-                ws[i] = wi as f32;
-                hs[i] = hi as f32;
-                ds[i] = di as f32;
+                ws[i] = wi;
+                hs[i] = hi;
+                ds[i] = di;
             }
-            wr(regs, dst, Lane16::from_array(ws));
-            wr(regs, dst.wrapping_add(1), Lane16::from_array(hs));
-            wr(regs, dst.wrapping_add(2), Lane16::from_array(ds));
+            let to_lane = |xs: [u32; 16]| Lane16::from_array(xs.map(f32::from_bits));
+            wr(regs, dst, to_lane(ws));
+            wr(regs, dst.wrapping_add(1), to_lane(hs));
+            wr(regs, dst.wrapping_add(2), to_lane(ds));
         }
         _ => {}
     }

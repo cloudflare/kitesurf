@@ -227,16 +227,7 @@ impl TexFormat {
 
     /// True for formats stored as four half-float channels (8 B/texel).
     pub fn stores_f16(self) -> bool {
-        matches!(
-            self,
-            Self::Rgba16F
-                | Self::R8I
-                | Self::R8Ui
-                | Self::Rg8I
-                | Self::Rg8Ui
-                | Self::Rgba8I
-                | Self::Rgba8Ui
-        )
+        matches!(self, Self::Rgba16F)
     }
 
     /// True for depth/stencil storage, which repeats depth across `rgb` and sets `a = 1`.

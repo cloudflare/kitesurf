@@ -88,8 +88,7 @@ pub(super) fn read_ubo_lane(bytes: Option<&[u8]>, kind: UboLaneKind) -> f32 {
     let word = [bytes[0], bytes[1], bytes[2], bytes[3]];
     match kind {
         UboLaneKind::Float => f32::from_le_bytes(word),
-        UboLaneKind::Int => i32::from_le_bytes(word) as f32,
-        UboLaneKind::Uint => (u32::from_le_bytes(word) as i32) as f32,
+        UboLaneKind::Int | UboLaneKind::Uint => f32::from_bits(u32::from_le_bytes(word)),
         UboLaneKind::Bool => bool_lane(if u32::from_le_bytes(word) != 0 {
             1.0
         } else {
@@ -215,6 +214,23 @@ pub(super) fn read_attrib_component(
     normalized: bool,
     exact_integer: bool,
 ) -> f32 {
+    if exact_integer {
+        return match ty {
+            constants::BYTE => {
+                f32::from_bits(data.get(base).map_or(0, |&b| (b as i8 as i32) as u32))
+            }
+            constants::UNSIGNED_BYTE => f32::from_bits(data.get(base).map_or(0, |&b| u32::from(b))),
+            constants::SHORT => {
+                f32::from_bits(read_i16(data, base).map_or(0, |v| (v as i32) as u32))
+            }
+            constants::UNSIGNED_SHORT => f32::from_bits(read_u16(data, base).map_or(0, u32::from)),
+            constants::INT => f32::from_bits(read_i32(data, base).map_or(0, |v| v as u32)),
+            constants::UNSIGNED_INT => f32::from_bits(read_u32(data, base).unwrap_or(0)),
+            constants::HALF_FLOAT => read_u16(data, base).map_or(0.0, f16_to_f32),
+            constants::FLOAT => read_f32(data.get(base..base.saturating_add(4))),
+            _ => 0.0,
+        };
+    }
     match ty {
         constants::BYTE => data.get(base).map_or(0.0, |&byte| {
             let value = byte as i8;
@@ -245,24 +261,8 @@ pub(super) fn read_attrib_component(
                 value as f32
             }
         }),
-        constants::INT => read_i32(data, base).map_or(0.0, |value| {
-            let numeric = value as f32;
-            if !exact_integer || (numeric as f64) == f64::from(value) {
-                numeric
-            } else {
-                // Keep the exact 32-bit lane for values past f32's integer precision.
-                f32::from_bits(value as u32)
-            }
-        }),
-        constants::UNSIGNED_INT => read_u32(data, base).map_or(0.0, |value| {
-            let numeric = value as f32;
-            if !exact_integer || (numeric as f64) == f64::from(value) {
-                numeric
-            } else {
-                // Keep the exact 32-bit lane for values past f32's integer precision.
-                f32::from_bits(value)
-            }
-        }),
+        constants::INT => read_i32(data, base).map_or(0.0, |value| value as f32),
+        constants::UNSIGNED_INT => read_u32(data, base).map_or(0.0, |value| value as f32),
         constants::HALF_FLOAT => read_u16(data, base).map_or(0.0, f16_to_f32),
         constants::FLOAT => read_f32(data.get(base..base.saturating_add(4))),
         _ => 0.0,
@@ -1650,6 +1650,12 @@ pub(super) fn generic_component(
             attrib.normalized,
             attrib.integer_input,
         )
+    } else if attrib.integer_input {
+        if comp == 3 {
+            f32::from_bits(1)
+        } else {
+            f32::from_bits(0)
+        }
     } else if comp == 3 {
         1.0
     } else {

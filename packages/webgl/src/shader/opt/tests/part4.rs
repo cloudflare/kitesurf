@@ -1141,10 +1141,16 @@ void main() {
         depth
             .ops
             .iter()
-            .filter(|op| matches!(op, Op::Trunc { .. }))
+            .filter(|op| matches!(
+                op,
+                Op::IntUn {
+                    op: IntUnOp::FloatToInt,
+                    ..
+                }
+            ))
             .count(),
         8,
-        "each bone keeps only the mod/div truncations: {:?}",
+        "each bone keeps only the two int() conversions: {:?}",
         depth.ops
     );
     assert!(
@@ -1207,10 +1213,16 @@ void main() {
         character
             .ops
             .iter()
-            .filter(|op| matches!(op, Op::Trunc { .. }))
+            .filter(|op| matches!(
+                op,
+                Op::IntUn {
+                    op: IntUnOp::FloatToInt,
+                    ..
+                }
+            ))
             .count(),
         8,
-        "each bone keeps only the mod/div truncations: {:?}",
+        "each bone keeps only the two int() conversions: {:?}",
         character.ops
     );
 
@@ -2220,7 +2232,7 @@ pub(super) fn folds_abs_of_a_non_negative_bit_mask_and_keeps_signed_masks() {
             },
             Op::Abs { dst: 11, src: 10 },
         ],
-        vec![(5, 2_147_483_648.0)],
+        vec![(5, f32::from_bits(0x8000_0000))],
     );
     assert!(matches!(out[1], Op::Abs { dst: 11, src: 10 }), "{out:?}");
 }

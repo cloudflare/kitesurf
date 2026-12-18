@@ -94,6 +94,8 @@ pub(super) fn span_op_eligible(op: &Op) -> bool {
             | Op::Ge { .. }
             | Op::Eq { .. }
             | Op::Ne { .. }
+            | Op::IntBin { .. }
+            | Op::IntUn { .. }
     )
 }
 
@@ -407,9 +409,11 @@ pub(super) fn emit_uniform_spans(shader: &mut CompiledShader, scratch: &mut Scra
             continue;
         };
         let exit = (exit as usize).min(len);
+        // An unfused `LoopPush` evaluates its condition before `h`, so its `LoopEnd` jumps to
+        // `target <= h`; any inner loop starts after `h` and jumps to `target > h`.
         let Some(end) = (h + 1..exit)
             .rev()
-            .find(|&j| matches!(shader.ops[j], Op::LoopEnd { target } if target as usize == h))
+            .find(|&j| matches!(shader.ops[j], Op::LoopEnd { target } if target as usize <= h))
         else {
             continue;
         };

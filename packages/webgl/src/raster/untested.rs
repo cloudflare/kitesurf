@@ -3470,13 +3470,15 @@ void main() {
     }
 
     fn flat_id_verts(w: u32, h: u32) -> Vec<ClipVertex> {
+        let id7 = f32::from_bits(7);
+        let id300 = f32::from_bits(300);
         vec![
-            screen_vertex(w, h, 10.0, 8.0, 1.0, [7.0, 0.0, 0.0, 0.0]),
-            screen_vertex(w, h, 44.0, 12.0, 1.6, [7.0, 0.0, 0.0, 0.0]),
-            screen_vertex(w, h, 16.0, 40.0, 1.3, [7.0, 0.0, 0.0, 0.0]),
-            screen_vertex(w, h, 24.0, 16.0, 1.2, [300.0, 0.0, 0.0, 0.0]),
-            screen_vertex(w, h, 58.0, 22.0, 1.8, [300.0, 0.0, 0.0, 0.0]),
-            screen_vertex(w, h, 30.0, 50.0, 1.4, [300.0, 0.0, 0.0, 0.0]),
+            screen_vertex(w, h, 10.0, 8.0, 1.0, [id7, 0.0, 0.0, 0.0]),
+            screen_vertex(w, h, 44.0, 12.0, 1.6, [id7, 0.0, 0.0, 0.0]),
+            screen_vertex(w, h, 16.0, 40.0, 1.3, [id7, 0.0, 0.0, 0.0]),
+            screen_vertex(w, h, 24.0, 16.0, 1.2, [id300, 0.0, 0.0, 0.0]),
+            screen_vertex(w, h, 58.0, 22.0, 1.8, [id300, 0.0, 0.0, 0.0]),
+            screen_vertex(w, h, 30.0, 50.0, 1.4, [id300, 0.0, 0.0, 0.0]),
             screen_vertex(w, h, 4.0, 30.0, 1.1, [70000.0, 0.0, 0.0, 0.0]),
             screen_vertex(w, h, 40.0, 44.0, 1.5, [70000.0, 0.0, 0.0, 0.0]),
             screen_vertex(w, h, 8.0, 58.0, 1.25, [70000.0, 0.0, 0.0, 0.0]),

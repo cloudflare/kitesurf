@@ -857,16 +857,15 @@ pub(super) fn fetch_u8_lane(pixels: &[[u8; 4]], index: usize) -> Lane4 {
     Lane4::from_u8x4(pixels.get(index).copied().unwrap_or([0; 4]))
 }
 
-/// Four integer texel indices and the in-bounds lane mask for one quad: the scalar
-/// `texelFetch` cast is `as i64` with `0..size` compares, and two unsigned compares over the
-/// truncated lanes reproduce it inside `0..size` (`size <= MAX_TEXTURE_DIM`), keeping NaN at
-/// index 0 and negatives and `+-inf` out of range.
+/// Four integer texel indices and the in-bounds lane mask for one quad. Coordinates are
+/// raw 32-bit integer lanes, so two unsigned compares (`ix < w`, `iy < h`) treat negative
+/// lanes as huge and reject them, and an out-of-range lane gathers texel 0 and is masked off.
 #[inline(always)]
 pub(super) fn fetch_indices(x: Lane4, y: Lane4, w: usize, h: usize) -> ([usize; 4], Lane4) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        let ix = crate::math::trunc_i32_bounded_v128(fetch_coord(x).0);
-        let iy = crate::math::trunc_i32_bounded_v128(fetch_coord(y).0);
+        let ix = x.0;
+        let iy = y.0;
         let inb = v128_and(
             u32x4_lt(ix, u32x4_splat(w as u32)),
             u32x4_lt(iy, u32x4_splat(h as u32)),
@@ -877,38 +876,18 @@ pub(super) fn fetch_indices(x: Lane4, y: Lane4, w: usize, h: usize) -> ([usize; 
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        let xs = x.to_f32s();
-        let ys = y.to_f32s();
+        let xs = x.to_i32s();
+        let ys = y.to_i32s();
         let mut idx = [0usize; 4];
         let mut mask = [0u32; 4];
         for l in 0..4 {
-            let (ix, iy) = (xs[l] as i64, ys[l] as i64);
+            let (ix, iy) = (i64::from(xs[l]), i64::from(ys[l]));
             if ix >= 0 && ix < w as i64 && iy >= 0 && iy < h as i64 {
                 idx[l] = iy as usize * w + ix as usize;
                 mask[l] = u32::MAX;
             }
         }
         (idx, Lane4(mask))
-    }
-}
-
-/// One `texelFetch` coordinate made safe for the bounded trunc: NaN becomes 0 (the scalar
-/// `as i64` cast maps it there too) and everything else clamps to `-1..=MAX_TEXTURE_DIM`.
-/// Both ends are still outside `0..size`, so an out-of-range lane stays out of range. Without
-/// `+relaxed-simd` the saturating trunc already handles every one of those lanes.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn fetch_coord(c: Lane4) -> Lane4 {
-    #[cfg(target_feature = "relaxed-simd")]
-    {
-        let not_nan = Lane4::select(c.ne(c), Lane4::zero(), c);
-        not_nan
-            .max(Lane4::splat_f32(-1.0))
-            .min(Lane4::splat_f32(MAX_TEXTURE_DIM as f32))
-    }
-    #[cfg(not(target_feature = "relaxed-simd"))]
-    {
-        c
     }
 }
 
@@ -1136,15 +1115,15 @@ pub(super) fn texel_fetch_2d_16_varying(
         if qm & (1 << q) == 0 {
             continue;
         }
-        let ls = lod.0[q].to_f32s();
-        let xs = x.0[q].to_f32s();
-        let ys = y.0[q].to_f32s();
+        let ls = lod.0[q].to_i32s();
+        let xs = x.0[q].to_i32s();
+        let ys = y.0[q].to_i32s();
         let mut px = [Lane4::zero(); 4];
         for l in 0..4 {
-            let idx = if ls[l].is_finite() {
-                (round_nonneg(ls[l]) as usize).min(max)
-            } else {
+            let idx = if ls[l] < 0 {
                 0
+            } else {
+                (ls[l] as usize).min(max)
             };
             let Some(level) = levels.get(idx) else {
                 return false;
@@ -1153,8 +1132,8 @@ pub(super) fn texel_fetch_2d_16_varying(
                 return false;
             };
             let (w, h) = (level.width as usize, level.height as usize);
-            let ix = xs[l] as i64;
-            let iy = ys[l] as i64;
+            let ix = i64::from(xs[l]);
+            let iy = i64::from(ys[l]);
             if ix >= 0 && ix < w as i64 && iy >= 0 && iy < h as i64 {
                 px[l] = fetch_u8_lane(bytes.as_chunks::<4>().0, iy as usize * w + ix as usize);
             }

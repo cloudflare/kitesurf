@@ -121,17 +121,16 @@ pub(super) fn exec_sample_2d_fast(
     merge_sampled_window(&mut regs[..], dst_i, active, &out);
 }
 
-/// A uniform index register when every lane equals lane 0. NaN never matches, so it falls
-/// through to the per-lane gather, which maps NaN to index 0 exactly as `exec_indexed` does.
+/// A uniform index register when every lane's raw `i32` word equals lane 0's.
 #[inline(always)]
-fn uniform_index(idx: Lane16) -> Option<f32> {
-    let i0 = idx.0[0].to_f32s()[0];
-    let s = Lane4::splat_f32(i0);
+fn uniform_index(idx: Lane16) -> Option<i32> {
+    let i0 = idx.0[0].to_i32s()[0];
+    let s = Lane4::splat_i32(i0);
     let same = idx.0[0]
-        .eq(s)
-        .and(idx.0[1].eq(s))
-        .and(idx.0[2].eq(s))
-        .and(idx.0[3].eq(s));
+        .i32_eq(s)
+        .and(idx.0[1].i32_eq(s))
+        .and(idx.0[2].i32_eq(s))
+        .and(idx.0[3].i32_eq(s));
     same.mask_all().then_some(i0)
 }
 
@@ -165,10 +164,10 @@ pub(super) fn exec_load_uniform_indexed(
         regs.wr(u16::from(dst), Lane16::splat_f32(val));
         return;
     }
-    let idxs = idx.to_array();
+    let idxs = idx.to_i32_array();
     let mut out = [0.0f32; 16];
-    for (l, lane) in idxs.iter().enumerate() {
-        let k = index_clamp(*lane, len);
+    for (l, &lane) in idxs.iter().enumerate() {
+        let k = index_clamp(lane, len);
         out[l] = uniforms
             .get(usize::from(base) + k * usize::from(stride))
             .copied()
@@ -197,14 +196,14 @@ pub(super) fn exec_load_reg_indexed(
         regs.wr(u16::from(dst), val);
         return;
     }
-    let idxs = idx.to_array();
-    let mut out = [0.0f32; 16];
-    for (l, lane) in idxs.iter().enumerate() {
-        let k = index_clamp(*lane, len);
+    let idxs = idx.to_i32_array();
+    let mut out = [0u32; 16];
+    for (l, &lane) in idxs.iter().enumerate() {
+        let k = index_clamp(lane, len);
         let off = usize::from(base) + k * usize::from(stride);
-        out[l] = regs.0.get(off).map_or(0.0, |r| r.0[l / 4].to_f32s()[l % 4]);
+        out[l] = regs.0.get(off).map_or(0, |r| r.0[l / 4].to_bits()[l % 4]);
     }
-    regs.wr(u16::from(dst), Lane16::from_array(out));
+    regs.wr(u16::from(dst), Lane16::from_array(out.map(f32::from_bits)));
 }
 
 /// Copies `count` contiguous inputs into `dst..`; one call per packed load keeps the dispatch
@@ -430,19 +429,18 @@ pub(super) fn texture_size_2d_fast(
     sampler: u8,
     lod: u8,
 ) {
-    let lod_vals = regs[usize::from(lod)].to_array();
-    let first = lod_vals[0] as i32;
+    let lod_vals = regs[usize::from(lod)].to_i32_array();
+    let first = lod_vals[0];
     let (w, h) = ctx.samplers.texture_size_2d(sampler, first);
     let dst_i = usize::from(dst);
-    if lod_vals.iter().all(|&v| v as i32 == first) {
-        regs[dst_i] = Lane16::splat_f32(w);
-        regs[dst_i + 1] = Lane16::splat_f32(h);
+    if lod_vals.iter().all(|&v| v == first) {
+        regs[dst_i] = Lane16::splat_i32(w as i32);
+        regs[dst_i + 1] = Lane16::splat_i32(h as i32);
         return;
     }
     let mut ws = [0.0f32; 16];
     let mut hs = [0.0f32; 16];
-    for (i, &value) in lod_vals.iter().enumerate() {
-        let level = value as i32;
+    for (i, &level) in lod_vals.iter().enumerate() {
         let (wi, hi) = if level == first {
             (w, h)
         } else {
@@ -451,8 +449,9 @@ pub(super) fn texture_size_2d_fast(
         ws[i] = wi;
         hs[i] = hi;
     }
-    regs[dst_i] = Lane16::from_array(ws);
-    regs[dst_i + 1] = Lane16::from_array(hs);
+    let to_lane = |xs: [f32; 16]| Lane16::from_array(xs.map(|x| f32::from_bits((x as i32) as u32)));
+    regs[dst_i] = to_lane(ws);
+    regs[dst_i + 1] = to_lane(hs);
 }
 
 /// `Sample2DLod`, `TexelFetch2D`, `SampleCubeLod` and `TextureSize2D`: direct sampler calls

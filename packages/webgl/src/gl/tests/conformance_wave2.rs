@@ -756,11 +756,11 @@ fn clear_buffer_type_mismatches_follow_attachment_classes() {
 
     ctx.sync_framebuffer(fbo);
     let int_data = &ctx.renderbuffers.get(&color1).expect("int rb").data;
-    let first = f32::from_le_bytes([int_data[0], int_data[1], int_data[2], int_data[3]]);
-    assert_eq!(first, -1.0);
+    let first = u32::from_le_bytes([int_data[0], int_data[1], int_data[2], int_data[3]]);
+    assert_eq!(first, (-1i32) as u32);
     let uint_data = &ctx.renderbuffers.get(&color2).expect("uint rb").data;
-    let first = f32::from_le_bytes([uint_data[0], uint_data[1], uint_data[2], uint_data[3]]);
-    assert_eq!(first, 1.0);
+    let first = u32::from_le_bytes([uint_data[0], uint_data[1], uint_data[2], uint_data[3]]);
+    assert_eq!(first, 1);
 
     // Negative control: an all-normalized FBO accepts clearBufferfv and clear.
     let normalized = ctx.create_framebuffer();
@@ -2136,11 +2136,11 @@ fn ubo_member_lanes_decode_by_declared_type_and_std140_stride_holds() {
     let b_at = uniform_offset(&ctx, prog, "b");
     let f_at = uniform_offset(&ctx, prog, "f");
     let slots = &ctx.programs.get(&prog).expect("program").fs_uniforms;
-    assert_eq!(slots[i_at], 7.0, "int lane decodes as its numeric value");
+    assert_eq!(slots[i_at].to_bits(), 7, "int lane keeps its raw bits");
     assert_eq!(
-        slots[u_at],
-        (0x8000_0000u32 as i32) as f32,
-        "uint keeps the signed register encoding"
+        slots[u_at].to_bits(),
+        0x8000_0000,
+        "uint keeps the raw register bits"
     );
     assert_eq!(
         slots[b_at].to_bits(),
@@ -2149,16 +2149,16 @@ fn ubo_member_lanes_decode_by_declared_type_and_std140_stride_holds() {
     );
     assert_eq!(slots[f_at], 0.25, "float lane decodes as f32 bits");
 
-    // Negative control: raw float bits in an int member do not decode as a float.
+    // Negative control: raw float bits in an int member keep their bit pattern.
     data[0..4].copy_from_slice(&1.5f32.to_le_bytes());
     data[8..12].copy_from_slice(&0u32.to_le_bytes());
     ctx.buffer_data(constants::UNIFORM_BUFFER, &data);
     ctx.sync_uniform_blocks(prog);
     let slots = &ctx.programs.get(&prog).expect("program").fs_uniforms;
     assert_eq!(
-        slots[i_at],
-        (1.5f32.to_bits() as i32) as f32,
-        "int lane must not read float bits as f32"
+        slots[i_at].to_bits(),
+        1.5f32.to_bits(),
+        "int lane must not reinterpret float bits as a number"
     );
     assert_eq!(slots[b_at], 0.0, "zero bool lane decodes to zero");
 
@@ -4531,5 +4531,183 @@ fn vertex_id_large_count_sweep_fits_the_per_call_cap() {
         ctx.get_error(),
         constants::OUT_OF_MEMORY,
         "a draw past the per-call vertex cap is still refused"
+    );
+}
+
+#[test]
+fn native_32bit_integer_pipeline_preserves_full_word_bits() {
+    let mut ctx = context(GlApi::WebGl2);
+
+    // 1. Flat varying transport, bitcasts, 32-bit unsigned ops, texelFetch and RGBA32UI readback.
+    let vs = r#"#version 300 es
+precision highp float;
+precision highp int;
+in vec2 a_pos;
+in uvec4 a_bits;
+flat out uvec4 v_bits;
+void main() {
+    v_bits = a_bits;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}"#;
+    let fs = r#"#version 300 es
+precision highp float;
+precision highp int;
+uniform highp usampler2D u_tex;
+uniform uint u_add;
+flat in uvec4 v_bits;
+out uvec4 fragColor;
+void main() {
+    uvec4 fetched = texelFetch(u_tex, ivec2(0, 0), 0);
+    uint cast_rt = floatBitsToUint(uintBitsToFloat(v_bits.z));
+    uint half_bits = packHalf2x16(vec2(1.5, -2.0));
+    uint div_u = (0x80000000u + u_add) / 2u;
+    fragColor = uvec4(v_bits.x + fetched.x, cast_rt, half_bits, div_u ^ v_bits.w);
+}"#;
+    let prog = link(&mut ctx, vs, fs);
+    ctx.use_program(prog);
+
+    let src_tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, src_tex);
+    let mut tex_bytes = Vec::with_capacity(16);
+    for w in [0x0000_0001u32, 0x8000_0000, 0xffff_ffff, 0x1234_5678] {
+        tex_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA32UI,
+        1,
+        1,
+        constants::RGBA_INTEGER,
+        constants::UNSIGNED_INT,
+        Some(&tex_bytes),
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAG_FILTER,
+        constants::NEAREST as i32,
+    );
+    let u_tex = ctx.get_uniform_location(prog, "u_tex");
+    let u_add = ctx.get_uniform_location(prog, "u_add");
+    ctx.uniform1i(u_tex, 0);
+    ctx.uniform_1uiv(u_add, &[4]);
+    assert_eq!(ctx.get_uniform(prog, u_add), Some(ParameterValue::Uint(4)));
+
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    let rb = attach_renderbuffer(&mut ctx, constants::COLOR_ATTACHMENT0, constants::RGBA32UI);
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    ctx.clear_buffer_uiv(constants::COLOR, 0, &[0, 0, 0, 0]);
+
+    covering_triangle(&mut ctx);
+    let loc_bits = ctx.get_attrib_location(prog, "a_bits") as u32;
+    ctx.disable_vertex_attrib_array(loc_bits);
+    ctx.vertex_attrib_i4ui(loc_bits, 0x7fff_ffff, 0xffff_ffff, 0x7fc0_1234, 0xdead_beef);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    let read = ctx.read_pixels_typed(0, 0, 1, 1, constants::RGBA_INTEGER, constants::UNSIGNED_INT);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let words: Vec<u32> = read
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    // 0x7fffffff + 1 wraps to 0x80000000; 1.5 -> 0x3e00 and -2.0 -> 0xc000 in f16.
+    assert_eq!(
+        words,
+        vec![
+            0x8000_0000u32,
+            0x7fc0_1234u32,
+            0xc000_3e00u32,
+            0x4000_0002u32 ^ 0xdead_beefu32,
+        ]
+    );
+    let _ = rb;
+
+    // 2. Transform feedback captures full 32-bit signed and unsigned integers without rounding.
+    let tf_vs = r#"#version 300 es
+precision highp float;
+precision highp int;
+in ivec2 a_i;
+in uvec2 a_u;
+flat out ivec2 v_i;
+flat out uvec2 v_u;
+void main() {
+    v_i = ivec2(a_i.x + 1, -a_i.y);
+    v_u = uvec2(a_u.x ^ 0xffff0000u, bitfieldExtract(a_u.y, 4, 24));
+    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+}"#;
+    let tf_fs = r#"#version 300 es
+precision highp float;
+out vec4 c;
+void main() { c = vec4(1.0); }"#;
+    let vs_id = ctx.create_shader(constants::VERTEX_SHADER);
+    ctx.shader_source(vs_id, tf_vs);
+    assert!(
+        ctx.compile_shader(vs_id),
+        "{}",
+        ctx.get_shader_info_log(vs_id)
+    );
+    let fs_id = ctx.create_shader(constants::FRAGMENT_SHADER);
+    ctx.shader_source(fs_id, tf_fs);
+    assert!(
+        ctx.compile_shader(fs_id),
+        "{}",
+        ctx.get_shader_info_log(fs_id)
+    );
+    let tf_prog = ctx.create_program();
+    ctx.attach_shader(tf_prog, vs_id);
+    ctx.attach_shader(tf_prog, fs_id);
+    ctx.transform_feedback_varyings(
+        tf_prog,
+        vec!["v_i".to_string(), "v_u".to_string()],
+        constants::INTERLEAVED_ATTRIBS,
+    );
+    assert!(
+        ctx.link_program(tf_prog),
+        "{}",
+        ctx.get_program_info_log(tf_prog)
+    );
+    ctx.use_program(tf_prog);
+    let loc_i = ctx.get_attrib_location(tf_prog, "a_i") as u32;
+    let loc_u = ctx.get_attrib_location(tf_prog, "a_u") as u32;
+    ctx.disable_vertex_attrib_array(loc_i);
+    ctx.disable_vertex_attrib_array(loc_u);
+    ctx.vertex_attrib_i4i(loc_i, i32::MAX, i32::MIN, 0, 0);
+    ctx.vertex_attrib_i4ui(loc_u, 0x1234_5678, 0xfedc_ba98, 0, 0);
+
+    let tf_buf = ctx.create_buffer();
+    ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, tf_buf);
+    ctx.buffer_data(constants::TRANSFORM_FEEDBACK_BUFFER, &[0u8; 16]);
+    ctx.bind_buffer_base(constants::TRANSFORM_FEEDBACK_BUFFER, 0, tf_buf);
+    ctx.enable(constants::RASTERIZER_DISCARD);
+    ctx.begin_transform_feedback(constants::POINTS);
+    ctx.draw_arrays(constants::POINTS, 0, 1);
+    ctx.end_transform_feedback();
+    ctx.disable(constants::RASTERIZER_DISCARD);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    let mut out_bytes = [0u8; 16];
+    ctx.get_buffer_sub_data(constants::TRANSFORM_FEEDBACK_BUFFER, 0, &mut out_bytes);
+    let tf_words: Vec<u32> = out_bytes
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    assert_eq!(
+        tf_words,
+        vec![
+            0x8000_0000u32,
+            0x8000_0000u32,
+            0x1234_5678u32 ^ 0xffff_0000u32,
+            (0xfedc_ba98u32 >> 4) & 0x00ff_ffffu32,
+        ]
     );
 }

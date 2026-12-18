@@ -1701,7 +1701,7 @@ fn rgba16f_uploads_subimages_mipmaps_and_samples() {
     let sample = texture.sample_2d(&state, Lane4::splat_f32(0.5), Lane4::splat_f32(0.5));
     assert_eq!(sample[0].to_f32s()[0], 1.75);
     assert_eq!(sample[3].to_f32s()[0], 1.0);
-    let fetch = texture.texel_fetch_2d(Lane4::splat_f32(1.0), Lane4::splat_f32(0.0), Lane4::zero());
+    let fetch = texture.texel_fetch_2d(Lane4::splat_i32(1), Lane4::splat_i32(0), Lane4::zero());
     assert_eq!(fetch[0].to_f32s()[0], 1.0);
     assert_eq!(fetch[3].to_f32s()[0], 1.0);
 }

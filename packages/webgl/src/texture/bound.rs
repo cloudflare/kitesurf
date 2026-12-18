@@ -650,26 +650,28 @@ impl<'a> BoundSamplers<'a> {
             if qm & (1 << q) == 0 {
                 continue;
             }
-            let xs = x.0[q].to_f32s();
-            let ys = y.0[q].to_f32s();
-            let ls = layer.0[q].to_f32s();
-            let lods = lod.0[q].to_f32s();
+            let xs = x.0[q].to_i32s();
+            let ys = y.0[q].to_i32s();
+            let ls = layer.0[q].to_i32s();
+            let lods = lod.0[q].to_i32s();
             let lanes = core::array::from_fn(|l| {
                 let level = levels.and_then(|levels| {
-                    let idx = if lods[l].is_finite() {
-                        (round_nonneg(lods[l]) as usize).min(levels.len() - 1)
-                    } else {
+                    let idx = if lods[l] < 0 {
                         0
+                    } else {
+                        (lods[l] as usize).min(levels.len() - 1)
                     };
                     levels.get(idx)
                 });
-                let layer_idx = if ls[l].is_finite() {
-                    round_nonneg(ls[l]) as i64 as usize
-                } else {
+                let layer_idx = if ls[l] < 0 {
                     usize::MAX
+                } else {
+                    ls[l] as usize
                 };
                 let c = match level {
-                    Some(level) => fetch_layer_texel(level, layer_idx, xs[l] as i64, ys[l] as i64),
+                    Some(level) => {
+                        fetch_layer_texel(level, layer_idx, i64::from(xs[l]), i64::from(ys[l]))
+                    }
                     None => [0.0; 4],
                 };
                 Lane4::from_f32s(c[0], c[1], c[2], c[3])
@@ -701,21 +703,23 @@ impl<'a> BoundSamplers<'a> {
             if qm & (1 << q) == 0 {
                 continue;
             }
-            let xs = x.0[q].to_f32s();
-            let ys = y.0[q].to_f32s();
-            let zs = z.0[q].to_f32s();
-            let lods = lod.0[q].to_f32s();
+            let xs = x.0[q].to_i32s();
+            let ys = y.0[q].to_i32s();
+            let zs = z.0[q].to_i32s();
+            let lods = lod.0[q].to_i32s();
             let lanes = core::array::from_fn(|l| {
                 let level = levels.and_then(|levels| {
-                    let idx = if lods[l].is_finite() {
-                        (round_nonneg(lods[l]) as usize).min(levels.len() - 1)
-                    } else {
+                    let idx = if lods[l] < 0 {
                         0
+                    } else {
+                        (lods[l] as usize).min(levels.len() - 1)
                     };
                     levels.get(idx)
                 });
                 let c = match level {
-                    Some(level) => fetch_3d_texel(level, xs[l] as i64, ys[l] as i64, zs[l] as i64),
+                    Some(level) => {
+                        fetch_3d_texel(level, i64::from(xs[l]), i64::from(ys[l]), i64::from(zs[l]))
+                    }
                     None => [0.0; 4],
                 };
                 Lane4::from_f32s(c[0], c[1], c[2], c[3])

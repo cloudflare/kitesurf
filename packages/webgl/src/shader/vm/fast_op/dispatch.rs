@@ -26,7 +26,7 @@ use super::sample_ops::{
 };
 use super::span_ops::exec_uniform_span;
 use super::vec_ops::{
-    exec_bitwise_fast, exec_cold_math_pair, exec_dot3_fast, exec_math_fast,
+    exec_bitwise_fast, exec_cold_math_pair, exec_dot3_fast, exec_int_fast, exec_math_fast,
     exec_mul_add_mul_add_fast, exec_sqrt_mul_mul_add_fast, exec_sub_mul_add_cold,
     exec_transcendental_fast, exec_vec_bin_fast, exec_vec_bin_s_fast, exec_vec_bin_s_mul_add_fast,
     exec_vec_bin_s_mul_mul_fast, exec_vec_bin_s_mul_sub_fast, exec_vec_clamp_s_cold,
@@ -867,6 +867,9 @@ pub(in crate::shader::vm) fn run(
             }
             Tag::BitBin => {
                 exec_bitwise_fast(&mut *regs.0, op);
+            }
+            Tag::IntBin | Tag::IntUn => {
+                exec_int_fast(&mut *regs.0, op);
             }
             Tag::LoadRegIndexed => {
                 exec_load_reg_indexed(&mut *regs.0, op.a(), op.b(), op.imm(), op.c(), op.d());

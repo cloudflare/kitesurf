@@ -16,7 +16,7 @@ pub(super) const UNROLL_TOKEN_BUDGET: usize = 16_384;
 struct Unroll {
     name: String,
     kind: Kind,
-    /// Trip values as `f32` bits, inline so unrolling allocates no `Vec`.
+    /// Trip values as raw bits: `f32` bits or two's-complement `i32` bits.
     values: [u32; MAX_UNROLL],
     count: usize,
     /// Token index of the body statement.
@@ -725,31 +725,40 @@ impl Compiler {
             return None;
         };
         let is_name = |i: usize| matches!(tok(i), Tok::Ident(s) if s == name);
-        let literal = |i: usize| -> Option<(f32, usize)> {
-            let (sign, i) = if *tok(i) == Tok::Minus {
-                (-1.0, i + 1)
+        let literal = |i: usize| -> Option<(i64, f32, usize)> {
+            let (neg, i) = if *tok(i) == Tok::Minus {
+                (true, i + 1)
             } else {
-                (1.0, i)
+                (false, i)
             };
-            let v = match (tok(i), kind) {
-                (Tok::Int(n), Kind::Int) => *n as f32,
-                (Tok::Float(f), Kind::Float) => *f,
+            let (int_v, float_v) = match (tok(i), kind) {
+                (Tok::Int(n), Kind::Int) => (*n, 0.0f32),
+                (Tok::Float(f), Kind::Float) => (0i64, *f),
                 (Tok::Ident(ident), _) => {
                     let binding = self.b.lookup_ref_at(ident, i)?;
                     if binding.mutable || binding.val.ty != Ty::Vec(kind, 1) {
                         return None;
                     }
-                    self.b.const_value(&binding.val)?
+                    match kind {
+                        Kind::Int => (self.b.const_int(&binding.val)?, 0.0f32),
+                        Kind::Float => (0i64, self.b.const_value(&binding.val)?),
+                        Kind::Bool => return None,
+                    }
                 }
                 _ => return None,
             };
-            Some((sign * v, i + 1))
+            let (int_v, float_v) = if neg {
+                (int_v.wrapping_neg(), -float_v)
+            } else {
+                (int_v, float_v)
+            };
+            Some((int_v, float_v, i + 1))
         };
 
         if *tok(at + 2) != Tok::Eq {
             return None;
         }
-        let (start, i) = literal(at + 3)?;
+        let (start_i, start_f, i) = literal(at + 3)?;
         if *tok(i) != Tok::Semi || !is_name(i + 1) {
             return None;
         }
@@ -761,46 +770,78 @@ impl Compiler {
             Tok::NotEq => 5,
             _ => return None,
         };
-        let (limit, i) = literal(i + 3)?;
+        let (limit_i, limit_f, i) = literal(i + 3)?;
         if *tok(i) != Tok::Semi {
             return None;
         }
-        let (step, close) = match (tok(i + 1), tok(i + 2)) {
-            (Tok::Ident(_), Tok::PlusPlus) if is_name(i + 1) => (1.0, i + 3),
-            (Tok::Ident(_), Tok::MinusMinus) if is_name(i + 1) => (-1.0, i + 3),
-            (Tok::PlusPlus, Tok::Ident(_)) if is_name(i + 2) => (1.0, i + 3),
-            (Tok::MinusMinus, Tok::Ident(_)) if is_name(i + 2) => (-1.0, i + 3),
+        let (step_i, step_f, close) = match (tok(i + 1), tok(i + 2)) {
+            (Tok::Ident(_), Tok::PlusPlus) if is_name(i + 1) => (1i64, 1.0f32, i + 3),
+            (Tok::Ident(_), Tok::MinusMinus) if is_name(i + 1) => (-1i64, -1.0f32, i + 3),
+            (Tok::PlusPlus, Tok::Ident(_)) if is_name(i + 2) => (1i64, 1.0f32, i + 3),
+            (Tok::MinusMinus, Tok::Ident(_)) if is_name(i + 2) => (-1i64, -1.0f32, i + 3),
             (Tok::Ident(_), op @ (Tok::PlusEq | Tok::MinusEq)) if is_name(i + 1) => {
-                let (v, close) = literal(i + 3)?;
-                (if *op == Tok::PlusEq { v } else { -v }, close)
+                let (v_i, v_f, close) = literal(i + 3)?;
+                if *op == Tok::PlusEq {
+                    (v_i, v_f, close)
+                } else {
+                    (v_i.wrapping_neg(), -v_f, close)
+                }
             }
             _ => return None,
         };
-        if *tok(close) != Tok::RParen || step == 0.0 {
+        let zero_step = if kind == Kind::Int {
+            step_i == 0
+        } else {
+            step_f == 0.0
+        };
+        if *tok(close) != Tok::RParen || zero_step {
             return None;
         }
 
         let mut values = [0u32; MAX_UNROLL];
         let mut count = 0usize;
-        let mut v = start;
-        loop {
-            let enter = match cmp {
-                1 => v < limit,
-                2 => v <= limit,
-                3 => v > limit,
-                4 => v >= limit,
-                5 => v != limit,
-                _ => return None,
-            };
-            if !enter {
-                break;
+        if kind == Kind::Int {
+            let mut v = start_i;
+            loop {
+                let enter = match cmp {
+                    1 => v < limit_i,
+                    2 => v <= limit_i,
+                    3 => v > limit_i,
+                    4 => v >= limit_i,
+                    5 => v != limit_i,
+                    _ => return None,
+                };
+                if !enter {
+                    break;
+                }
+                if count == MAX_UNROLL {
+                    return None;
+                }
+                values[count] = (v as i32) as u32;
+                count += 1;
+                v = v.wrapping_add(step_i);
             }
-            if count == MAX_UNROLL {
-                return None;
+        } else {
+            let mut v = start_f;
+            loop {
+                let enter = match cmp {
+                    1 => v < limit_f,
+                    2 => v <= limit_f,
+                    3 => v > limit_f,
+                    4 => v >= limit_f,
+                    5 => v != limit_f,
+                    _ => return None,
+                };
+                if !enter {
+                    break;
+                }
+                if count == MAX_UNROLL {
+                    return None;
+                }
+                values[count] = v.to_bits();
+                count += 1;
+                v += step_f;
             }
-            values[count] = v.to_bits();
-            count += 1;
-            v += step;
         }
 
         let body = close + 1;
@@ -860,7 +901,6 @@ impl Compiler {
         }
         let mut result = Ok(());
         for i in 0..unroll.count {
-            let v = f32::from_bits(unroll.values[i]);
             self.toks.pos = unroll.body;
             let gate = if i > 0 {
                 looping.map(|flag| self.b.begin_if(self.b.flag_val(flag).lane(0)))
@@ -872,7 +912,12 @@ impl Compiler {
                 self.cleared.retain(|&f| f != flag);
             }
             self.b.push_scope();
-            let c = self.b.constant(unroll.kind, v);
+            let c = if unroll.kind == Kind::Int {
+                self.b.const_i32(unroll.values[i] as i32)
+            } else {
+                self.b
+                    .constant(unroll.kind, f32::from_bits(unroll.values[i]))
+            };
             let name = if i + 1 == unroll.count {
                 std::mem::take(&mut unroll.name)
             } else {
@@ -980,8 +1025,9 @@ impl Compiler {
             return Err("expected '{' after 'switch (...)'".into());
         }
         let close = self.skip_balanced_toks(&Tok::LBrace, &Tok::RBrace)?;
+        let unsigned = self.is_unsigned(&scrutinee);
         self.toks.pos = open + 1;
-        let labels = self.scan_cases(open, close)?;
+        let labels = self.scan_cases(open, close, unsigned)?;
         self.toks.pos = open;
         self.toks.expect(&Tok::LBrace)?;
         self.b.push_scope();
@@ -1007,7 +1053,12 @@ impl Compiler {
     }
 
     /// Records every `case` / `default` label.
-    fn scan_cases(&mut self, open: usize, close: usize) -> Result<Vec<CaseLabel>, String> {
+    fn scan_cases(
+        &mut self,
+        open: usize,
+        close: usize,
+        unsigned: bool,
+    ) -> Result<Vec<CaseLabel>, String> {
         let mut labels = Vec::new();
         let mut seen_values = std::collections::HashSet::new();
         let mut saw_default = false;
@@ -1042,13 +1093,13 @@ impl Compiler {
                     if !value.ty.is_scalar() || value.ty.kind() != Kind::Int {
                         return Err("case label must be a constant integer expression".into());
                     }
-                    let Some(constant) = self.b.const_int(&value) else {
+                    let Some(constant) = self.b.const_int_typed(&value, unsigned) else {
                         return Err("case label must be a constant integer expression".into());
                     };
                     if !seen_values.insert(constant) {
                         return Err(format!("duplicate case label {constant} in switch"));
                     }
-                    Some(value)
+                    Some(constant)
                 };
                 self.toks.expect(&Tok::Colon)?;
                 let body_start = self.toks.pos;
@@ -1192,8 +1243,9 @@ impl Compiler {
     ) -> Result<Val, String> {
         let mut cond: Option<Val> = None;
         for label in labels.get(group.labels.clone()).unwrap_or(&[]) {
-            let Some(value) = &label.value else { continue };
-            let hit = self.b.compare(Cmp::Eq, scrutinee, value)?;
+            let Some(value) = label.value else { continue };
+            let k = self.b.const_i32(value as i32);
+            let hit = self.b.compare(Cmp::Eq, scrutinee, &k)?;
             cond = Some(match cond {
                 Some(previous) => self.b.or(&previous, &hit)?,
                 None => hit,
@@ -1234,8 +1286,11 @@ impl Compiler {
         }
         let hits: Vec<Option<Val>> = labels
             .iter()
-            .map(|label| match &label.value {
-                Some(value) => self.b.compare(Cmp::Eq, scrutinee, value).map(Some),
+            .map(|label| match label.value {
+                Some(value) => {
+                    let k = self.b.const_i32(value as i32);
+                    self.b.compare(Cmp::Eq, scrutinee, &k).map(Some)
+                }
                 None => Ok(None),
             })
             .collect::<Result<_, _>>()?;

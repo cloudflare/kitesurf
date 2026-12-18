@@ -890,7 +890,13 @@ impl GlContext {
                 ParameterValue::Int(attrib.buffer as i32)
             }
             constants::CURRENT_VERTEX_ATTRIB => {
-                ParameterValue::Floats(self.generic_attribs[index as usize].to_vec())
+                let raw = self.generic_attribs[index as usize];
+                let values = match self.generic_classes[index as usize] {
+                    AttribClass::Float => raw,
+                    AttribClass::SignedInt => raw.map(|v| v.to_bits() as i32 as f32),
+                    AttribClass::UnsignedInt => raw.map(|v| v.to_bits() as f32),
+                };
+                ParameterValue::Floats(values.to_vec())
             }
             _ => {
                 self.set_error(constants::INVALID_ENUM);
@@ -953,16 +959,16 @@ impl GlContext {
             GlType::UInt | GlType::UVec2 | GlType::UVec3 | GlType::UVec4
         ) {
             return Some(if count == 1 {
-                ParameterValue::Uint(values[0] as i64 as u32)
+                ParameterValue::Uint(values[0].to_bits())
             } else {
-                ParameterValue::Uints(values.iter().map(|&value| value as i64 as u32).collect())
+                ParameterValue::Uints(values.iter().map(|&value| value.to_bits()).collect())
             });
         }
         if is_integer_type(entry.ty) {
             return Some(if count == 1 {
-                ParameterValue::Int(values[0] as i32)
+                ParameterValue::Int(values[0].to_bits() as i32)
             } else {
-                ParameterValue::Ints(values.iter().map(|&value| value as i32).collect())
+                ParameterValue::Ints(values.iter().map(|&value| value.to_bits() as i32).collect())
             });
         }
         Some(if count == 1 {
@@ -1065,7 +1071,7 @@ impl GlContext {
                 let slot = off as usize + i;
                 let reads = program.vs_reads_slot(slot);
                 if let Some(current) = program.vs_uniforms.get_mut(slot) {
-                    if *current != value {
+                    if current.to_bits() != value.to_bits() {
                         *current = value;
                         changed = true;
                         vs_changed |= reads;
@@ -1074,7 +1080,7 @@ impl GlContext {
             }
             if let Some(off) = fs_offset {
                 if let Some(slot) = program.fs_uniforms.get_mut(off as usize + i) {
-                    if *slot != value {
+                    if slot.to_bits() != value.to_bits() {
                         *slot = value;
                         changed = true;
                     }
@@ -1115,14 +1121,14 @@ impl GlContext {
         let Some(pid) = self.current_program else {
             return;
         };
-        let sampler = {
+        let (sampler, is_bool) = {
             let Some(program) = self.programs.get(&pid) else {
                 return;
             };
             let Some(entry) = program.locations.get(location as usize) else {
                 return;
             };
-            if entry.is_sampler {
+            let sampler = if entry.is_sampler {
                 Some((
                     entry.vs_sampler_slot,
                     entry.fs_sampler_slot,
@@ -1130,7 +1136,8 @@ impl GlContext {
                 ))
             } else {
                 None
-            }
+            };
+            (sampler, is_bool_type(entry.ty))
         };
         if let Some((vs_slot, fs_slot, remaining)) = sampler {
             for &value in values.iter().take(remaining) {
@@ -1158,15 +1165,26 @@ impl GlContext {
             }
             return;
         }
+        let encode = |value: i32| -> f32 {
+            if is_bool {
+                if value != 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                f32::from_bits(value as u32)
+            }
+        };
         if values.len() <= 16 {
             let mut floats = [0.0f32; 16];
             for (slot, &value) in floats.iter_mut().zip(values) {
-                *slot = value as f32;
+                *slot = encode(value);
             }
             self.commit_uniform_f32(location, &floats[..values.len()]);
             return;
         }
-        let floats: Vec<f32> = values.iter().map(|&v| v as f32).collect();
+        let floats: Vec<f32> = values.iter().map(|&v| encode(v)).collect();
         self.commit_uniform_f32(location, &floats);
     }
 
@@ -1358,15 +1376,31 @@ impl GlContext {
         if !self.validate_uniform_write(location, UniformSetter::Uint, components, values.len()) {
             return;
         }
+        let is_bool = self
+            .current_program
+            .and_then(|pid| self.programs.get(&pid))
+            .and_then(|program| program.locations.get(location as usize))
+            .is_some_and(|entry| is_bool_type(entry.ty));
+        let encode = |value: u32| -> f32 {
+            if is_bool {
+                if value != 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                f32::from_bits(value)
+            }
+        };
         if values.len() <= 16 {
             let mut floats = [0.0f32; 16];
             for (slot, &value) in floats.iter_mut().zip(values) {
-                *slot = (value as i32) as f32;
+                *slot = encode(value);
             }
             self.commit_uniform_f32(location, &floats[..values.len()]);
             return;
         }
-        let floats: Vec<f32> = values.iter().map(|&v| (v as i32) as f32).collect();
+        let floats: Vec<f32> = values.iter().map(|&v| encode(v)).collect();
         self.commit_uniform_f32(location, &floats);
     }
 }

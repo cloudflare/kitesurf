@@ -1336,31 +1336,35 @@ fn run_program(
 #[test]
 fn bit_intrinsics_follow_gles_edges() {
     // findLSB(0) = -1, findMSB(0) = -1, findMSB(-1) = -1, bitCount and bitfieldReverse are
-    // over the 32-bit two's-complement pattern, and an out-of-range bitfield is safe.
-    let un_cases = [
-        (BitUnOp::FindLsb, 0.0, -1.0),
-        (BitUnOp::FindLsb, 12.0, 2.0),
-        (BitUnOp::FindMsb, 0.0, -1.0),
-        (BitUnOp::FindMsb, -1.0, -1.0),
-        (BitUnOp::FindMsb, -2.0, 0.0),
-        (BitUnOp::FindMsb, 1.0, 0.0),
-        (BitUnOp::FindMsb, 1024.0, 10.0),
+    // over the raw 32-bit two's-complement pattern, and an out-of-range bitfield is safe.
+    let un_cases: [(BitUnOp, i32, i32); 15] = [
+        (BitUnOp::FindLsb, 0, -1),
+        (BitUnOp::FindLsb, 12, 2),
+        (BitUnOp::FindMsb, 0, -1),
+        (BitUnOp::FindMsb, -1, -1),
+        (BitUnOp::FindMsb, -2, 0),
+        (BitUnOp::FindMsb, 1, 0),
+        (BitUnOp::FindMsb, 1024, 10),
         // `0xFFFFFFFFu` is the `-1` bit pattern: unsigned form reports 31, signed form -1.
-        (BitUnOp::FindMsbU, 0.0, -1.0),
-        (BitUnOp::FindMsbU, -1.0, 31.0),
-        (BitUnOp::FindMsbU, -2.0, 31.0),
-        (BitUnOp::FindMsbU, 1.0, 0.0),
-        (BitUnOp::FindMsbU, 1024.0, 10.0),
-        (BitUnOp::BitCount, 255.0, 8.0),
-        (BitUnOp::BitCount, -1.0, 32.0),
-        (BitUnOp::BitfieldReverse, 1.0, i32::MIN as f32),
+        (BitUnOp::FindMsbU, 0, -1),
+        (BitUnOp::FindMsbU, -1, 31),
+        (BitUnOp::FindMsbU, -2, 31),
+        (BitUnOp::FindMsbU, 1, 0),
+        (BitUnOp::FindMsbU, 1024, 10),
+        (BitUnOp::BitCount, 255, 8),
+        (BitUnOp::BitCount, -1, 32),
+        (BitUnOp::BitfieldReverse, 1, i32::MIN),
     ];
     for (op, src, want) in un_cases {
         let (fast, slow) = bit_un_both(op, src);
-        assert_eq!(fast.to_array(), [want; 16], "{op:?}({src}) on FastRegs");
-        assert_eq!(slow.to_array(), [want; 16], "{op:?}({src}) on SliceRegs");
+        assert_eq!(fast.to_i32_array(), [want; 16], "{op:?}({src}) on FastRegs");
+        assert_eq!(
+            slow.to_i32_array(),
+            [want; 16],
+            "{op:?}({src}) on SliceRegs"
+        );
     }
-    let field_cases = [
+    let field_cases: [(Op, i32, u32); 4] = [
         (
             Op::BitfieldExtract {
                 dst: 1,
@@ -1369,8 +1373,8 @@ fn bit_intrinsics_follow_gles_edges() {
                 bits: 8,
                 signed: false,
             },
-            0x1234 as f32,
-            0x23 as f32,
+            0x1234,
+            0x23,
         ),
         (
             Op::BitfieldExtract {
@@ -1380,8 +1384,8 @@ fn bit_intrinsics_follow_gles_edges() {
                 bits: 4,
                 signed: true,
             },
-            0xF8 as f32,
-            -8.0,
+            0xF8,
+            (-8i32) as u32,
         ),
         (
             Op::BitfieldExtract {
@@ -1391,8 +1395,8 @@ fn bit_intrinsics_follow_gles_edges() {
                 bits: 4,
                 signed: false,
             },
-            0xF0 as f32,
-            0.0,
+            0xF0,
+            0,
         ),
         (
             Op::BitfieldExtract {
@@ -1402,14 +1406,14 @@ fn bit_intrinsics_follow_gles_edges() {
                 bits: 0,
                 signed: false,
             },
-            0xF0 as f32,
-            0.0,
+            0xF0,
+            0,
         ),
     ];
     for (op, value, want) in field_cases {
-        let (fast, slow) = bitfield_both(op, value, 0.0);
-        assert_eq!(fast.to_array(), [want; 16], "{op:?} on FastRegs");
-        assert_eq!(slow.to_array(), [want; 16], "{op:?} on SliceRegs");
+        let (fast, slow) = bitfield_both(op, value, 0);
+        assert_eq!(fast.to_u32_array(), [want; 16], "{op:?} on FastRegs");
+        assert_eq!(slow.to_u32_array(), [want; 16], "{op:?} on SliceRegs");
     }
     let insert = Op::BitfieldInsert {
         dst: 1,
@@ -1418,26 +1422,22 @@ fn bit_intrinsics_follow_gles_edges() {
         offset: 0,
         bits: 4,
     };
-    let (fast, slow) = bitfield_both(insert, 0xF0 as f32, 0x0F as f32);
-    assert_eq!(
-        fast.to_array(),
-        [0xFFu32 as f32; 16],
-        "{insert:?} on FastRegs"
-    );
-    assert_eq!(
-        slow.to_array(),
-        [0xFFu32 as f32; 16],
-        "{insert:?} on SliceRegs"
-    );
+    let (fast, slow) = bitfield_both(insert, 0xF0, 0x0F);
+    assert_eq!(fast.to_u32_array(), [0xFF; 16], "{insert:?} on FastRegs");
+    assert_eq!(slow.to_u32_array(), [0xFF; 16], "{insert:?} on SliceRegs");
 }
 
-fn bit_un_both(op: BitUnOp, src: f32) -> (Lane16, Lane16) {
-    bit_op_both(Op::BitUn { dst: 1, op, src: 0 }, src, 0.0)
+fn bit_un_both(op: BitUnOp, src: i32) -> (Lane16, Lane16) {
+    bit_op_both(
+        Op::BitUn { dst: 1, op, src: 0 },
+        f32::from_bits(src as u32),
+        0.0,
+    )
 }
 
 /// Runs `bitfieldExtract`/`bitfieldInsert` on both interpreters, with the scalar offset and
 /// bits taken from the template op's literal fields.
-fn bitfield_both(template: Op, value: f32, insert: f32) -> (Lane16, Lane16) {
+fn bitfield_both(template: Op, value: i32, insert: i32) -> (Lane16, Lane16) {
     let (offset, bits) = match template {
         Op::BitfieldExtract { offset, bits, .. } | Op::BitfieldInsert { offset, bits, .. } => {
             (offset, bits)
@@ -1466,10 +1466,10 @@ fn bitfield_both(template: Op, value: f32, insert: f32) -> (Lane16, Lane16) {
         other => other,
     };
     let mut fast_regs = [Lane16::zero(); FAST_REG_CAP];
-    fast_regs[0] = Lane16::splat_f32(value);
-    fast_regs[4] = Lane16::splat_f32(offset as f32);
-    fast_regs[5] = Lane16::splat_f32(bits as f32);
-    fast_regs[6] = Lane16::splat_f32(insert);
+    fast_regs[0] = Lane16::splat_i32(value);
+    fast_regs[4] = Lane16::splat_i32(offset as i32);
+    fast_regs[5] = Lane16::splat_i32(bits as i32);
+    fast_regs[6] = Lane16::splat_i32(insert);
     let mut slow_regs = fast_regs;
     let mut fast_frag = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
     let mut slow_frag = fast_frag;
