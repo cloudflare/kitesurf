@@ -502,7 +502,12 @@ fn is_es3_format_type_pair(internal_fmt: u32, format: u32, ty: u32) -> bool {
 }
 
 fn validate_webgl2_tex_image_format(internal_fmt: u32, format: u32, ty: u32) -> Result<(), u32> {
-    if !is_es3_internal_format(internal_fmt) || !is_es3_format(format) || !is_es3_type(ty) {
+    // GLES 3.0 §3.8.3: texImage* reports INVALID_VALUE for an unaccepted `internalformat`,
+    // while an unaccepted `format` or `type` reports INVALID_ENUM.
+    if !is_es3_internal_format(internal_fmt) {
+        return Err(constants::INVALID_VALUE);
+    }
+    if !is_es3_format(format) || !is_es3_type(ty) {
         return Err(constants::INVALID_ENUM);
     }
     if !is_es3_format_type_pair(internal_fmt, format, ty) {
@@ -1618,7 +1623,7 @@ mod tests {
                     constants::RGBA,
                     constants::UNSIGNED_BYTE
                 ),
-                Err(constants::INVALID_ENUM),
+                Err(constants::INVALID_VALUE),
                 "internal {internal:#x}"
             );
         }

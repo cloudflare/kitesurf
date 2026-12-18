@@ -106,6 +106,98 @@ fn mask_copied_rgba32f(values: &mut [f32], channels: usize) {
     }
 }
 
+/// Client bytes one texel occupies for a `format`/`ty` pair, matching the decoder's layout.
+fn client_texel_bytes(format: u32, ty: TexDataType) -> usize {
+    let comps = match format {
+        constants::ALPHA
+        | constants::LUMINANCE
+        | constants::DEPTH_COMPONENT
+        | constants::DEPTH_STENCIL
+        | constants::RED
+        | constants::RED_INTEGER => 1,
+        constants::LUMINANCE_ALPHA | constants::RG | constants::RG_INTEGER => 2,
+        constants::RGB | constants::RGB_INTEGER => 3,
+        _ => 4,
+    };
+    let (comp_bytes, packed) = match ty {
+        TexDataType::UnsignedByte | TexDataType::Byte => (1usize, false),
+        TexDataType::UnsignedShort | TexDataType::Short | TexDataType::HalfFloat => (2, false),
+        TexDataType::Float
+        | TexDataType::UnsignedInt
+        | TexDataType::Int
+        | TexDataType::UnsignedInt248 => (4, false),
+        TexDataType::UnsignedShort565
+        | TexDataType::UnsignedShort4444
+        | TexDataType::UnsignedShort5551 => (2, true),
+        TexDataType::UnsignedInt2101010Rev
+        | TexDataType::UnsignedInt10F11F11FRev
+        | TexDataType::UnsignedInt5999Rev => (4, true),
+        TexDataType::Float32UnsignedInt248Rev => (8, true),
+    };
+    if format == constants::DEPTH_STENCIL && ty == TexDataType::UnsignedInt248 {
+        return 4;
+    }
+    if packed {
+        comp_bytes
+    } else {
+        comps * comp_bytes
+    }
+}
+
+/// Client bytes needed for a full upload, or `None` when unpack skip or row bounds overflow.
+fn required_unpack_bytes(
+    width: u32,
+    height: u32,
+    depth: u32,
+    format: u32,
+    ty: TexDataType,
+    unpack: &UnpackParams,
+    is_3d: bool,
+) -> Option<usize> {
+    let texel_bytes = client_texel_bytes(format, ty);
+    let row_texels = if unpack.row_length > 0 {
+        unpack.row_length
+    } else {
+        width as usize
+    };
+    let row_bytes = row_texels.saturating_mul(texel_bytes);
+    let alignment = unpack.alignment.max(1);
+    let stride = row_bytes.div_ceil(alignment) * alignment;
+    let (image_height, skip_images) = if is_3d {
+        (unpack.image_height as usize, unpack.skip_images as usize)
+    } else {
+        (0, 0)
+    };
+    let effective_row_len = if unpack.row_length > 0 {
+        unpack.row_length
+    } else {
+        width as usize
+    };
+    if unpack.skip_pixels.saturating_add(width as usize) > effective_row_len {
+        return None;
+    }
+    let image_rows = if image_height > 0 {
+        image_height
+    } else {
+        height as usize
+    };
+    if is_3d && unpack.skip_rows.saturating_add(height as usize) > image_rows {
+        return None;
+    }
+    let image_stride = stride.saturating_mul(image_rows);
+    let last_image = skip_images.saturating_add(depth as usize).saturating_sub(1);
+    let last_row = unpack
+        .skip_rows
+        .saturating_add((height as usize).saturating_sub(1));
+    Some(
+        last_image
+            .saturating_mul(image_stride)
+            .saturating_add(last_row.saturating_mul(stride))
+            .saturating_add(unpack.skip_pixels.saturating_mul(texel_bytes))
+            .saturating_add((width as usize).saturating_mul(texel_bytes)),
+    )
+}
+
 impl GlContext {
     pub(super) fn active_unit_index(&self) -> usize {
         (self.active_texture.saturating_sub(constants::TEXTURE0) as usize).min(MAX_SAMPLERS - 1)
@@ -724,6 +816,26 @@ impl GlContext {
                 return;
             }
         };
+        if let Some(bytes) = data {
+            if width > 0 && height > 0 {
+                let Some(required) = required_unpack_bytes(
+                    width as u32,
+                    height as u32,
+                    1,
+                    format,
+                    dtype,
+                    &self.unpack,
+                    false,
+                ) else {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                };
+                if bytes.len() < required {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                }
+            }
+        }
         // `balanced` trades a giant upload for a smaller one under pressure instead of
         // failing; the box-downsampled buffer replaces `data` and its dimensions.
         let downscaled = self.pressure_downscale(
@@ -1182,6 +1294,13 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
+        if self.api == GlApi::WebGl2
+            && data.is_some()
+            && (self.unpack.flip_y || self.unpack.premultiply_alpha)
+        {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         if level < 0 || width < 0 || height < 0 || depth < 0 {
             self.set_error(constants::INVALID_VALUE);
             return;
@@ -1222,6 +1341,20 @@ impl GlContext {
             }
         };
         let (w, h, d) = (width as u32, height as u32, depth as u32);
+        if let Some(bytes) = data {
+            if w > 0 && h > 0 && d > 0 {
+                let Some(required) =
+                    required_unpack_bytes(w, h, d, format, dtype, &self.unpack, true)
+                else {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                };
+                if bytes.len() < required {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                }
+            }
+        }
         let Some(tex) = self.textures.get(&id) else {
             return;
         };
@@ -1279,6 +1412,10 @@ impl GlContext {
             return;
         }
         if self.api == GlApi::WebGl2 && self.bound_pixel_unpack_buffer != 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if self.api == GlApi::WebGl2 && (self.unpack.flip_y || self.unpack.premultiply_alpha) {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
@@ -1519,6 +1656,18 @@ impl GlContext {
         let Some(read_plane) = self.require_read_plane(read_id) else {
             return;
         };
+        if let Some(dst_gl_ifmt) = self.destination_level_gl_internal_format(id, 0, level_index) {
+            if let Some(src_ifmt) = self.read_fbo_color_gl_internal_format(read_id, read_plane) {
+                if let Err(code) = format_validation::validate_copy_tex_image_format(
+                    self.api,
+                    src_ifmt,
+                    dst_gl_ifmt,
+                ) {
+                    self.set_error(code);
+                    return;
+                }
+            }
+        }
         if self.read_fbo_has_texture_attachment(id, level_index, zoffset as usize, true) {
             self.set_error(constants::INVALID_OPERATION);
             return;
@@ -1926,6 +2075,23 @@ impl GlContext {
         }
     }
 
+    /// GL internal format of a destination texture level, falling back to its stored format.
+    fn destination_level_gl_internal_format(
+        &self,
+        id: u32,
+        face: usize,
+        level_index: usize,
+    ) -> Option<u32> {
+        let tex = self.textures.get(&id)?;
+        if let Some((gl_fmt, _)) = tex.level_gl_format(face, level_index) {
+            if gl_fmt != 0 {
+                return Some(gl_fmt);
+            }
+        }
+        tex.level_format(face, level_index)
+            .map(format_validation::gl_internal_format_for_tex_format)
+    }
+
     /// GL internal format of the read framebuffer's selected color attachment.
     pub(super) fn read_fbo_color_gl_internal_format(
         &self,
@@ -2247,6 +2413,19 @@ impl GlContext {
         let Some(read_plane) = self.require_read_plane(read_id) else {
             return;
         };
+        if let Some(dst_gl_ifmt) = self.destination_level_gl_internal_format(id, face, level_index)
+        {
+            if let Some(src_ifmt) = self.read_fbo_color_gl_internal_format(read_id, read_plane) {
+                if let Err(code) = format_validation::validate_copy_tex_image_format(
+                    self.api,
+                    src_ifmt,
+                    dst_gl_ifmt,
+                ) {
+                    self.set_error(code);
+                    return;
+                }
+            }
+        }
         if self.read_fbo_has_texture_attachment(id, level_index, face, false) {
             self.set_error(constants::INVALID_OPERATION);
             return;

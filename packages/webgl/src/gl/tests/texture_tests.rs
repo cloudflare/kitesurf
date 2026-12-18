@@ -3911,6 +3911,302 @@ fn max_3d_texture_size_meets_webgl2_minimum_and_uploads_256x256x2() {
 }
 
 #[test]
+fn max_3d_texture_size_allows_257x257x1_upload() {
+    let mut ctx = context(GlApi::WebGl2);
+    let ParameterValue::Int(max) = ctx.get_parameter(constants::MAX_3D_TEXTURE_SIZE) else {
+        panic!("MAX_3D_TEXTURE_SIZE must be an integer");
+    };
+    assert!(max >= 512, "MAX_3D_TEXTURE_SIZE must be >= 512, got {max}");
+
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, tex);
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        257,
+        257,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let texture = ctx.textures.get(&tex).expect("3d texture");
+    assert_eq!(texture.level_dims(0, 0), Some((257, 257)));
+    assert_eq!(texture.level_depth(0, 0), 1);
+
+    // Negative control: one pixel past the advertised limit is still INVALID_VALUE.
+    let over = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, over);
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        max + 1,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+}
+
+#[test]
+fn tex_image_3d_short_buffer_returns_invalid_operation_before_oom() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, tex);
+    let short = vec![0u8; 256 * 256 * 4];
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        256,
+        256,
+        256,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&short),
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // Negative control: null data still hits the OOM budget for the same oversized volume.
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        256,
+        256,
+        256,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
+
+    // Negative control: a buffer covering the smaller non-OOM upload succeeds.
+    let enough = vec![0u8; 256 * 256 * 4 * 4];
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        256,
+        256,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&enough),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn tex_image_3d_client_array_rejects_flip_y_and_premultiply_alpha_while_dom_allows() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, tex);
+    let pixels = [200u8, 100, 50, 128];
+
+    ctx.pixel_storei(constants::UNPACK_FLIP_Y_WEBGL, 1);
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        1,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&pixels),
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.pixel_storei(constants::UNPACK_FLIP_Y_WEBGL, 0);
+
+    ctx.pixel_storei(constants::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        1,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&pixels),
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.tex_sub_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        &pixels,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // DOM uploads honor flip_y and premultiply_alpha through the tight unpack path.
+    ctx.pixel_storei(constants::UNPACK_FLIP_Y_WEBGL, 1);
+    ctx.tex_image_3d_from_rgba8(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        1,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        1,
+        1,
+        &pixels,
+        false,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.tex_sub_image_3d_from_rgba8(
+        constants::TEXTURE_3D,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        1,
+        1,
+        &pixels,
+        false,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.pixel_storei(constants::UNPACK_FLIP_Y_WEBGL, 0);
+    ctx.pixel_storei(constants::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+}
+
+#[test]
+fn webgl2_tex_image_invalid_internalformat_returns_invalid_value() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    for internal in [
+        0x822a,
+        constants::RED,
+        constants::RG,
+        constants::DEPTH_COMPONENT,
+        constants::DEPTH_STENCIL,
+    ] {
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            internal,
+            2,
+            2,
+            constants::RED,
+            constants::UNSIGNED_SHORT,
+            None,
+        );
+        assert_eq!(
+            ctx.get_error(),
+            constants::INVALID_VALUE,
+            "internalformat {internal:#x}"
+        );
+    }
+    let vol = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, vol);
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RED,
+        2,
+        2,
+        2,
+        constants::RED,
+        constants::UNSIGNED_SHORT,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+
+    // Negative controls: a valid combination succeeds and a bad `format` stays INVALID_ENUM.
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        2,
+        2,
+        constants::RG8,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+}
+
+#[test]
+fn copy_tex_sub_image_2d_rejects_rgb565_to_rgba_and_allows_rgba_to_rgba() {
+    let mut ctx = context(GlApi::WebGl2);
+    let rb = ctx.create_renderbuffer();
+    ctx.bind_renderbuffer(constants::RENDERBUFFER, rb);
+    ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::RGB565, 2, 2);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let read_fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, read_fbo);
+    ctx.framebuffer_renderbuffer(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::RENDERBUFFER,
+        rb,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.copy_tex_sub_image_2d(constants::TEXTURE_2D, 0, 0, 0, 0, 0, 2, 2);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // Negative control: an RGBA8 read target copies into an RGBA8 destination.
+    ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::RGBA8, 2, 2);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    ctx.copy_tex_sub_image_2d(constants::TEXTURE_2D, 0, 0, 0, 0, 0, 2, 2);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+#[test]
 fn pbo_tex_image_and_sub_image_2d_and_3d_upload_and_validate_errors() {
     let mut ctx = context(GlApi::WebGl2);
     let pbo = ctx.create_buffer();
@@ -4404,7 +4700,7 @@ fn tex_image_sub_image_and_storage_validate_formats() {
         constants::UNSIGNED_BYTE,
         None,
     );
-    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
     ctx.tex_sub_image_2d(
         constants::TEXTURE_2D,
         0,

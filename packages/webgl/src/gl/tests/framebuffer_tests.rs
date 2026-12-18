@@ -3216,3 +3216,79 @@ fn draw_feedback_loop_uses_complete_texture_sampled_mip_range() {
     ctx.draw_arrays(constants::TRIANGLES, 0, 3);
     assert_eq!(ctx.get_error(), constants::INVALID_FRAMEBUFFER_OPERATION);
 }
+
+#[test]
+fn immutable_tex_draw_feedback_clamps_base_and_max_level() {
+    let mut ctx = context(GlApi::WebGl2);
+    let prog = link(
+        &mut ctx,
+        ES3_VS_UV,
+        "#version 300 es\nprecision highp float;\nin vec2 v_uv;\n\
+         uniform sampler2D u_tex;\nout vec4 fragColor;\n\
+         void main(){fragColor=texture(u_tex, v_uv);}",
+    );
+    ctx.use_program(prog);
+    ctx.uniform1i(ctx.get_uniform_location(prog, "u_tex"), 0);
+    covering_triangle(&mut ctx);
+    ctx.viewport(0, 0, 4, 4);
+
+    // Immutable levels=3 clamps [:3, :2] to [2, 2], so attaching level 2 feeds back.
+    let immutable = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, immutable);
+    ctx.tex_storage_2d(constants::TEXTURE_2D, 3, constants::RGBA8, 4, 4);
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::LINEAR as i32,
+    );
+    ctx.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL, 3);
+    ctx.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_MAX_LEVEL, 2);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        immutable,
+        2,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // Mutable textures keep the raw range, so base 3 > max 2 stays incomplete and is skipped.
+    let mutable = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, mutable);
+    for (level, size) in [(0, 4), (1, 2), (2, 1)] {
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            level,
+            constants::RGBA8,
+            size,
+            size,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            None,
+        );
+    }
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::LINEAR as i32,
+    );
+    ctx.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_BASE_LEVEL, 3);
+    ctx.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_MAX_LEVEL, 2);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let texture = ctx.textures.get(&mutable).expect("mutable texture");
+    assert_eq!(
+        super::super::draw::sampled_texture_complete_range(texture, &texture.sampler),
+        None
+    );
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}

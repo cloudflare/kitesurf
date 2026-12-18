@@ -7,9 +7,22 @@
 use super::prelude::*;
 
 /// Complete level range `(base, src_max)` a sampler reads, or `None` when incomplete.
-fn sampled_texture_complete_range(tex: &Texture, state: &SamplerState) -> Option<(usize, usize)> {
-    let base = state.base_level;
-    let max_l = state.max_level;
+pub(super) fn sampled_texture_complete_range(
+    tex: &Texture,
+    state: &SamplerState,
+) -> Option<(usize, usize)> {
+    // TEXTURE_BASE_LEVEL/TEXTURE_MAX_LEVEL are texture state, so a bound sampler object only
+    // contributes filter modes. Immutable textures clamp the range to their fixed level count.
+    let raw_base = tex.sampler.base_level;
+    let raw_max = tex.sampler.max_level;
+    let (base, max_l) = match tex.immutable_levels() {
+        Some(levels) if levels > 0 => {
+            let last = levels - 1;
+            let base = raw_base.min(last);
+            (base, raw_max.max(base).min(last))
+        }
+        _ => (raw_base, raw_max),
+    };
     if base > max_l {
         return None;
     }
