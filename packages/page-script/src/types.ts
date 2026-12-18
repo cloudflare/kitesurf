@@ -174,6 +174,7 @@ export interface PageScriptGlobals extends DomShimGlobals {
   // `gl instanceof WebGL2RenderingContext` and `WebGLRenderingContext.RGBA` are real.
   WebGLRenderingContext?: BuildDocumentResult["WebGLRenderingContext"];
   WebGL2RenderingContext?: BuildDocumentResult["WebGL2RenderingContext"];
+  WebGLObject?: BuildDocumentResult["WebGLObject"];
   WebGLBuffer?: BuildDocumentResult["WebGLBuffer"];
   WebGLTexture?: BuildDocumentResult["WebGLTexture"];
   WebGLFramebuffer?: BuildDocumentResult["WebGLFramebuffer"];

@@ -11,6 +11,7 @@ import type {
 } from "@kitesurf/jsrpc-types/dedicated-worker";
 import { installMessageChannel } from "@kitesurf/page-script/message-channel";
 import { holdsSharedMemory } from "@kitesurf/page-script/shared-memory";
+import { installWebGlIdl } from "./webgl-idl.ts";
 
 type Listener = (this: unknown, ...args: unknown[]) => unknown;
 
@@ -485,6 +486,7 @@ export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]
   Object.setPrototypeOf(dedicatedWorkerGlobalScope.prototype, workerGlobalScope.prototype);
   defineValue("WorkerGlobalScope", workerGlobalScope);
   defineValue("DedicatedWorkerGlobalScope", dedicatedWorkerGlobalScope);
+  installWebGlIdl(scope, NativeEvent);
   installWorkerClock(params.timeOrigin);
   installUncaughtReporting();
   installMessageChannel(scope, () => MessageEventClass);

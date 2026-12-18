@@ -673,6 +673,103 @@ function attribTypeBytes(type: number, webgl2: boolean): number {
   }
 }
 
+// The integer types `vertexAttribIPointer` accepts; packed and float types are INVALID_ENUM.
+function isIntegerAttribType(type: number): boolean {
+  return (
+    type === C1.BYTE ||
+    type === C1.UNSIGNED_BYTE ||
+    type === C1.SHORT ||
+    type === C1.UNSIGNED_SHORT ||
+    type === C1.INT ||
+    type === C1.UNSIGNED_INT
+  );
+}
+
+const RENDERBUFFER_SAMPLE_FORMATS: ReadonlySet<number> = new Set([
+  C2.R8,
+  C2.RG8,
+  C2.RGB8,
+  C2.RGBA8,
+  C2.RGB565,
+  C2.RGBA4,
+  C2.RGB5_A1,
+  C2.RGB10_A2,
+  C2.SRGB8_ALPHA8,
+  C2.DEPTH_COMPONENT16,
+  C2.DEPTH_COMPONENT24,
+  C2.DEPTH_COMPONENT32F,
+  C2.DEPTH24_STENCIL8,
+  C2.DEPTH32F_STENCIL8,
+  C2.STENCIL_INDEX8,
+]);
+
+const RENDERBUFFER_INTEGER_FORMATS: ReadonlySet<number> = new Set([
+  C2.R8I,
+  C2.R8UI,
+  C2.R16I,
+  C2.R16UI,
+  C2.R32I,
+  C2.R32UI,
+  C2.RG8I,
+  C2.RG8UI,
+  C2.RG16I,
+  C2.RG16UI,
+  C2.RG32I,
+  C2.RG32UI,
+  C2.RGBA8I,
+  C2.RGBA8UI,
+  C2.RGBA16I,
+  C2.RGBA16UI,
+  C2.RGBA32I,
+  C2.RGBA32UI,
+  C2.RGB10_A2UI,
+]);
+
+const RENDERBUFFER_HALF_FLOAT_FORMATS: ReadonlySet<number> = new Set([
+  C2.R16F,
+  C2.RG16F,
+  C2.RGBA16F,
+]);
+
+const RENDERBUFFER_FLOAT_FORMATS: ReadonlySet<number> = new Set([
+  C2.R32F,
+  C2.RG32F,
+  C2.RGBA32F,
+  C2.R11F_G11F_B10F,
+]);
+
+const DRAWING_BUFFER_STORAGE_FORMATS: ReadonlySet<number> = new Set([
+  C2.R8,
+  C2.RGBA4,
+  C2.RGB5_A1,
+  C2.RGB565,
+  C2.RGB8,
+  C2.RGBA8,
+  C2.RGB10_A2,
+  C2.SRGB8_ALPHA8,
+  C2.RGB16F,
+  C2.RGBA16F,
+  C2.RGB32F,
+  C2.RGBA32F,
+]);
+
+// GLES 3.0 §6.1.15 sample counts: 4 for non-integer renderable formats, empty for integer ones.
+function renderbufferSampleCounts(
+  internalFormat: number,
+  floatEnabled: boolean,
+  halfFloatEnabled: boolean,
+): Int32Array | null {
+  if (RENDERBUFFER_INTEGER_FORMATS.has(internalFormat)) return new Int32Array(0);
+  if (RENDERBUFFER_SAMPLE_FORMATS.has(internalFormat)) return new Int32Array([4]);
+  if (RENDERBUFFER_HALF_FLOAT_FORMATS.has(internalFormat)) {
+    return floatEnabled || halfFloatEnabled ? new Int32Array([4]) : null;
+  }
+  if (RENDERBUFFER_FLOAT_FORMATS.has(internalFormat)) {
+    return floatEnabled ? new Int32Array([4]) : null;
+  }
+  return null;
+}
+
 type WebGLColorSpace = "srgb" | "display-p3";
 
 function webGLColorSpaceOf(value: unknown): WebGLColorSpace {
@@ -1019,6 +1116,9 @@ function elementBytesOf(view: ArrayBufferView): number {
   return typeof per === "number" && per > 0 ? per : 1;
 }
 
+type GenericAttribKind = "f32" | "i32" | "u32";
+type GenericAttribValue = Float32Array | Int32Array | Uint32Array;
+
 type AttribState = {
   enabled: boolean;
   size: number;
@@ -1029,7 +1129,8 @@ type AttribState = {
   integer: boolean;
   divisor: number;
   buffer: WebGLBuffer | null;
-  value: [number, number, number, number];
+  genericKind: GenericAttribKind;
+  value: GenericAttribValue;
 };
 
 function newAttrib(): AttribState {
@@ -1043,9 +1144,30 @@ function newAttrib(): AttribState {
     integer: false,
     divisor: 0,
     buffer: null,
-    value: [0, 0, 0, 1],
+    genericKind: "f32",
+    value: new Float32Array([0, 0, 0, 1]),
   };
 }
+
+function copyGenericAttrib(attrib: AttribState): GenericAttribValue {
+  if (attrib.genericKind === "i32") return new Int32Array(attrib.value);
+  if (attrib.genericKind === "u32") return new Uint32Array(attrib.value);
+  return new Float32Array(attrib.value);
+}
+
+function hasAttribComponents(values: unknown, count: number): boolean {
+  if (values === null || values === undefined) return false;
+  const length = Number(Reflect.get(Object(values), "length"));
+  return Number.isFinite(length) && length >= count;
+}
+
+type FramebufferAttachmentKind = "texture" | "renderbuffer";
+
+type TrackedAttachment = {
+  kind: FramebufferAttachmentKind;
+  object: WebGLTexture | WebGLRenderbuffer;
+  id: number;
+};
 
 // `CURRENT_VERTEX_ATTRIB` comes back as a typed array from Rust; accept an array-like too so an
 // older bridge that serializes a plain list still yields the WebGL return type.
@@ -1645,7 +1767,6 @@ const WEBGL1_ONLY_EXTENSIONS = new Set([
   "ext_frag_depth",
   "ext_srgb",
   "ext_blend_minmax",
-  "ext_color_buffer_half_float",
   "webgl_depth_texture",
   "webgl_color_buffer_float",
 ]);
@@ -1717,6 +1838,13 @@ interface WebGlShared {
   waitSync(sync: WebGLSync, flags: number, timeout: number): void;
   getSyncParameter(sync: WebGLSync, pname: number): unknown;
   attrib(index: number): AttribState | null;
+  recordAttachment(
+    target: number,
+    attachment: number,
+    kind: FramebufferAttachmentKind,
+    object: WebGLTexture | WebGLRenderbuffer | null,
+  ): void;
+  attachmentRecord(target: number, attachment: number): TrackedAttachment | null;
   forget(object: unknown): void;
   createVertexArray(): WebGLVertexArrayObject | null;
   deleteVertexArray(array: unknown): void;
@@ -1802,6 +1930,8 @@ class WebGlContextBase {
   // Texture and renderbuffer GL names overlap, so each kind keeps its own handle index.
   #textures = new Map<number, WebGLTexture>();
   #renderbuffers = new Map<number, WebGLRenderbuffer>();
+  // Attachments kept per framebuffer so a deleted object's wrapper survives while attached.
+  #attachments = new Map<WebGLFramebuffer, Map<number, TrackedAttachment>>();
   #framebuffer: WebGLFramebuffer | null = null;
   #readFramebuffer: WebGLFramebuffer | null = null;
   #defaultDrawBuffer: number = C1.BACK;
@@ -1868,6 +1998,9 @@ class WebGlContextBase {
   #unpackColorspaceConversion: number = C1.BROWSER_DEFAULT_WEBGL;
   #drawingBufferColorSpace: WebGLColorSpace = "srgb";
   #unpackColorSpace: WebGLColorSpace = "srgb";
+  #drawingBufferFormatValue: number = C2.RGBA8;
+  #storageWidth: number | null = null;
+  #storageHeight: number | null = null;
   #pushNow: () => void;
   #shared: WebGlShared | null = null;
 
@@ -1938,7 +2071,7 @@ class WebGlContextBase {
   }
 
   get drawingBufferFormat(): number {
-    return C2.RGBA8;
+    return this.#drawingBufferFormatValue;
   }
 
   get drawingBufferColorSpace(): WebGLColorSpace {
@@ -1955,6 +2088,42 @@ class WebGlContextBase {
 
   set unpackColorSpace(value: string) {
     this.#unpackColorSpace = webGLColorSpaceOf(value);
+  }
+
+  // WebGL2 sized-format drawing buffer allocation; unsupported sized formats are INVALID_ENUM.
+  drawingBufferStorage(sizedFormat: number, width: number, height: number): void {
+    const lost = this.#lost;
+    const maxSide = this.#maxBackingSide();
+    const format = toInt(sizedFormat);
+    if (!DRAWING_BUFFER_STORAGE_FORMATS.has(format)) {
+      this.#setError(C1.INVALID_ENUM);
+      return;
+    }
+    const rawWidth = Number(width);
+    const rawHeight = Number(height);
+    if (
+      !Number.isFinite(rawWidth) ||
+      !Number.isFinite(rawHeight) ||
+      rawWidth < 0 ||
+      rawHeight < 0
+    ) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
+    const storageWidth = Math.trunc(rawWidth);
+    const storageHeight = Math.trunc(rawHeight);
+    if (storageWidth > maxSide || storageHeight > maxSide) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
+    if (lost) return;
+    this.#flush();
+    this.#drawingBufferFormatValue = format;
+    this.#storageWidth = Math.max(1, storageWidth);
+    this.#storageHeight = Math.max(1, storageHeight);
+    this.#width = -1;
+    this.#height = -1;
+    this.#ensureSize();
   }
 
   /** The shared state a WebGL 2 context reaches, because it cannot read this class's #private. */
@@ -1980,8 +2149,10 @@ class WebGlContextBase {
 
   #ensureSize(): void {
     const maxSide = this.#maxBackingSide();
-    const width = Math.min(maxSide, canvasAxisDimension(this.#canvas.width, 300));
-    const height = Math.min(maxSide, canvasAxisDimension(this.#canvas.height, 150));
+    const width =
+      this.#storageWidth ?? Math.min(maxSide, canvasAxisDimension(this.#canvas.width, 300));
+    const height =
+      this.#storageHeight ?? Math.min(maxSide, canvasAxisDimension(this.#canvas.height, 150));
     if (width === this.#width && height === this.#height) return;
     this.#width = width;
     this.#height = height;
@@ -2178,6 +2349,9 @@ class WebGlContextBase {
       waitSync: (sync, flags, timeout) => self.#waitSync(sync, flags, timeout),
       getSyncParameter: (sync, pname) => self.#getSyncParameter(sync, pname),
       attrib: (index) => self.#attrib(index),
+      recordAttachment: (target, attachment, kind, object) =>
+        self.#recordAttachment(target, attachment, kind, object),
+      attachmentRecord: (target, attachment) => self.#attachmentRecordFor(target, attachment),
       forget: (object) => self.#forget(object),
       createVertexArray: () => self.#createVertexArray(),
       deleteVertexArray: (array) => self.#deleteVertexArray(array),
@@ -2355,6 +2529,39 @@ class WebGlContextBase {
       return null;
     }
     return owned;
+  }
+
+  // Shared getActiveAttrib/getActiveUniform lookup; out-of-range indices and unlinked or deleted
+  // programs report INVALID_VALUE per GLES 3.0 §2.11.4.
+  #activeInfo(
+    program: unknown,
+    index: number,
+    method: "getActiveAttrib" | "getActiveUniform",
+  ): WebGLActiveInfo | null {
+    const ownedProgram = webGlObjectArg(program, WebGLProgram, method);
+    if (!this.#syncReady()) return null;
+    if (!this.#requireOwned(ownedProgram)) return null;
+    if (!this.#live.has(ownedProgram) || !this.#linkedPrograms.has(ownedProgram)) {
+      this.#setError(C1.INVALID_VALUE);
+      return null;
+    }
+    const at = toInt(index);
+    if (at < 0) {
+      this.#setError(C1.INVALID_VALUE);
+      return null;
+    }
+    const handle = bridge();
+    try {
+      const info =
+        method === "getActiveAttrib"
+          ? handle.webglGetActiveAttrib(this.#id, WebGLObject.nameOf(ownedProgram), at)
+          : handle.webglGetActiveUniform(this.#id, WebGLObject.nameOf(ownedProgram), at);
+      if (info) return new WebGLActiveInfo(CTOR, info.name, info.size, info.type);
+    } catch {
+      return null;
+    }
+    this.#setError(C1.INVALID_VALUE);
+    return null;
   }
 
   // The object a nullable `delete*` call owns, or null for null, undefined, and repeat deletes.
@@ -2722,10 +2929,21 @@ class WebGlContextBase {
     }
   }
 
+  // The wrapper Rust's live handle names, without checking whether it is still live.
+  #bindingObject(pname: number): WebGLObject | null {
+    return this.#handlesById.get(this.#glParameter(pname)) ?? null;
+  }
+
   // The wrapper bound to a handle parameter, read back from Rust's live GL name.
   #binding(pname: number): WebGLObject | null {
-    const object = this.#handlesById.get(this.#glParameter(pname)) ?? null;
+    const object = this.#bindingObject(pname);
     return object !== null && this.#live.has(object) ? object : null;
+  }
+
+  // Inactive VAOs keep deleted buffers bound; Rust still reports their name until the VAO goes.
+  #elementArrayBufferBinding(): WebGLBuffer | null {
+    const object = this.#bindingObject(C1.ELEMENT_ARRAY_BUFFER_BINDING);
+    return object instanceof WebGLBuffer ? object : null;
   }
 
   // Live Rust binding when the bridge reports a numeric handle id, or undefined for stubs.
@@ -2762,6 +2980,87 @@ class WebGlContextBase {
     if (at < 0 || at >= MAX_VERTEX_ATTRIBS) return null;
     while (this.#attribs.length <= at) this.#attribs.push(newAttrib());
     return this.#attribs[at];
+  }
+
+  #boundFramebufferFor(target: number): WebGLFramebuffer | null | undefined {
+    const t = toInt(target);
+    if (t === C1.FRAMEBUFFER) return this.#framebuffer;
+    if (t === C2.DRAW_FRAMEBUFFER) return this.#webgl2 ? this.#framebuffer : undefined;
+    if (t === C2.READ_FRAMEBUFFER) return this.#webgl2 ? this.#readFramebuffer : undefined;
+    return undefined;
+  }
+
+  #recordAttachment(
+    target: number,
+    attachment: number,
+    kind: FramebufferAttachmentKind,
+    object: WebGLTexture | WebGLRenderbuffer | null,
+  ): void {
+    const fbo = this.#boundFramebufferFor(target);
+    if (!(fbo instanceof WebGLFramebuffer)) return;
+    const key = toInt(attachment) >>> 0;
+    const known =
+      (key >= C1.COLOR_ATTACHMENT0 && key <= C2.COLOR_ATTACHMENT15) ||
+      key === C1.DEPTH_ATTACHMENT ||
+      key === C1.STENCIL_ATTACHMENT ||
+      key === C2.DEPTH_STENCIL_ATTACHMENT;
+    if (!known) return;
+    const entries = this.#attachments.get(fbo);
+    if (object === null) {
+      if (!entries) return;
+      if (key === C2.DEPTH_STENCIL_ATTACHMENT) {
+        entries.delete(C1.DEPTH_ATTACHMENT);
+        entries.delete(C1.STENCIL_ATTACHMENT);
+      } else {
+        entries.delete(key);
+      }
+      if (entries.size === 0) this.#attachments.delete(fbo);
+      return;
+    }
+    const id = WebGLObject.nameOf(object);
+    if (id <= 0) return;
+    const record: TrackedAttachment = { kind, object, id };
+    let map = entries;
+    if (!map) {
+      map = new Map();
+      this.#attachments.set(fbo, map);
+    }
+    if (key === C2.DEPTH_STENCIL_ATTACHMENT) {
+      map.set(C1.DEPTH_ATTACHMENT, record);
+      map.set(C1.STENCIL_ATTACHMENT, record);
+    } else {
+      map.set(key, record);
+    }
+  }
+
+  #attachmentRecordFor(target: number, attachment: number): TrackedAttachment | null {
+    const fbo = this.#boundFramebufferFor(target);
+    if (!(fbo instanceof WebGLFramebuffer)) return null;
+    const entries = this.#attachments.get(fbo);
+    if (!entries) return null;
+    const key = toInt(attachment) >>> 0;
+    if (key === C2.DEPTH_STENCIL_ATTACHMENT) {
+      const depth = entries.get(C1.DEPTH_ATTACHMENT);
+      const stencil = entries.get(C1.STENCIL_ATTACHMENT);
+      if (depth && stencil && depth.kind === stencil.kind && depth.id === stencil.id) {
+        return depth;
+      }
+      return null;
+    }
+    return entries.get(key) ?? null;
+  }
+
+  // Deleting an object detaches it only from the framebuffer bound at delete time.
+  #detachFromBoundFramebuffers(object: WebGLObject): void {
+    for (const fbo of [this.#framebuffer, this.#readFramebuffer]) {
+      if (!(fbo instanceof WebGLFramebuffer)) continue;
+      const entries = this.#attachments.get(fbo);
+      if (!entries) continue;
+      for (const [key, record] of entries) {
+        if (record.object === object) entries.delete(key);
+      }
+      if (entries.size === 0) this.#attachments.delete(fbo);
+    }
   }
 
   #validBufferUsage(usage: number): boolean {
@@ -3451,6 +3750,7 @@ class WebGlContextBase {
     this.#handlesById.clear();
     this.#textures.clear();
     this.#renderbuffers.clear();
+    this.#attachments.clear();
     this.#textureSlots = new WeakMap<WebGLTexture, number>();
     this.#bufferUsage = new WeakMap<WebGLBuffer, number>();
     this.#bufferKind = new WeakMap<WebGLBuffer, "element" | "other">();
@@ -4056,6 +4356,7 @@ class WebGlContextBase {
   deleteFramebuffer(framebuffer: unknown): void {
     const owned = this.#deleteTarget(framebuffer, WebGLFramebuffer, "deleteFramebuffer");
     if (owned === null) return;
+    this.#attachments.delete(owned);
     if (owned === this.#framebuffer) this.#framebuffer = null;
     if (owned === this.#readFramebuffer) this.#readFramebuffer = null;
     this.#destroy(owned, KIND_FRAMEBUFFER);
@@ -4079,6 +4380,7 @@ class WebGlContextBase {
   deleteRenderbuffer(renderbuffer: unknown): void {
     const owned = this.#deleteTarget(renderbuffer, WebGLRenderbuffer, "deleteRenderbuffer");
     if (owned === null) return;
+    this.#detachFromBoundFramebuffers(owned);
     if (owned === this.#renderbuffer) this.#renderbuffer = null;
     this.#destroy(owned, KIND_RENDERBUFFER);
   }
@@ -4098,6 +4400,7 @@ class WebGlContextBase {
   deleteTexture(texture: unknown): void {
     const owned = this.#deleteTarget(texture, WebGLTexture, "deleteTexture");
     if (owned === null) return;
+    this.#detachFromBoundFramebuffers(owned);
     this.#boundTextures.clear();
     this.#destroy(owned, KIND_TEXTURE);
   }
@@ -4231,6 +4534,9 @@ class WebGlContextBase {
       this.#setError(C1.INVALID_ENUM);
       return;
     }
+    if (toInt(renderbufferTarget) === C1.RENDERBUFFER) {
+      this.#recordAttachment(target, attachment, "renderbuffer", value);
+    }
     this.#b().framebufferRenderbuffer(target, attachment, renderbufferTarget, nameOf(value));
   }
 
@@ -4250,6 +4556,7 @@ class WebGlContextBase {
       this.#setError(C1.INVALID_ENUM);
       return;
     }
+    this.#recordAttachment(target, attachment, "texture", value);
     this.#b().framebufferTexture2D(target, attachment, textarget, nameOf(value), level);
   }
 
@@ -4266,35 +4573,11 @@ class WebGlContextBase {
   }
 
   getActiveAttrib(program: unknown, index: number): WebGLActiveInfo | null {
-    const ownedProgram = webGlObjectArg(program, WebGLProgram, "getActiveAttrib");
-    if (!this.#syncReady()) return null;
-    if (!this.#requireOwned(ownedProgram)) return null;
-    try {
-      const info = bridge().webglGetActiveAttrib(
-        this.#id,
-        WebGLObject.nameOf(ownedProgram),
-        toInt(index),
-      );
-      return info ? new WebGLActiveInfo(CTOR, info.name, info.size, info.type) : null;
-    } catch {
-      return null;
-    }
+    return this.#activeInfo(program, index, "getActiveAttrib");
   }
 
   getActiveUniform(program: unknown, index: number): WebGLActiveInfo | null {
-    const ownedProgram = webGlObjectArg(program, WebGLProgram, "getActiveUniform");
-    if (!this.#syncReady()) return null;
-    if (!this.#requireOwned(ownedProgram)) return null;
-    try {
-      const info = bridge().webglGetActiveUniform(
-        this.#id,
-        WebGLObject.nameOf(ownedProgram),
-        toInt(index),
-      );
-      return info ? new WebGLActiveInfo(CTOR, info.name, info.size, info.type) : null;
-    } catch {
-      return null;
-    }
+    return this.#activeInfo(program, index, "getActiveUniform");
   }
 
   getAttachedShaders(program: unknown): WebGLShader[] | null {
@@ -4414,6 +4697,9 @@ class WebGlContextBase {
       this.#setError(C1.INVALID_ENUM);
       return null;
     }
+    const tracked = this.#attachmentRecordFor(targetName, attachment);
+    const deletedTracked =
+      tracked !== null && this.#deleted.has(tracked.object) ? tracked : null;
     try {
       const handle = optionalBridgeInt(
         bridge().webglGetFramebufferAttachmentParameter(
@@ -4424,8 +4710,17 @@ class WebGlContextBase {
         ),
       );
       if (handle === null) return null;
-      if (!objectName) return handle;
-      if (handle === 0) return null;
+      if (!objectName) {
+        if (
+          name === C1.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE &&
+          handle === C1.NONE &&
+          deletedTracked !== null
+        ) {
+          return deletedTracked.kind === "texture" ? C1.TEXTURE : C1.RENDERBUFFER;
+        }
+        return handle;
+      }
+      if (handle === 0) return deletedTracked !== null ? deletedTracked.object : null;
       const type = optionalBridgeInt(
         bridge().webglGetFramebufferAttachmentParameter(
           this.#id,
@@ -4434,9 +4729,31 @@ class WebGlContextBase {
           C1.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
         ),
       );
-      if (type === C1.TEXTURE) return this.#textures.get(handle) ?? null;
-      if (type === C1.RENDERBUFFER) return this.#renderbuffers.get(handle) ?? null;
-      return null;
+      if (type === C1.TEXTURE) {
+        const texture = this.#textures.get(handle);
+        if (texture !== undefined) return texture;
+        if (
+          deletedTracked !== null &&
+          deletedTracked.kind === "texture" &&
+          deletedTracked.id === handle
+        ) {
+          return deletedTracked.object;
+        }
+        return null;
+      }
+      if (type === C1.RENDERBUFFER) {
+        const renderbuffer = this.#renderbuffers.get(handle);
+        if (renderbuffer !== undefined) return renderbuffer;
+        if (
+          deletedTracked !== null &&
+          deletedTracked.kind === "renderbuffer" &&
+          deletedTracked.id === handle
+        ) {
+          return deletedTracked.object;
+        }
+        return null;
+      }
+      return deletedTracked !== null && type === null ? deletedTracked.object : null;
     } catch {
       return null;
     }
@@ -4447,7 +4764,7 @@ class WebGlContextBase {
     const name = toInt(pname);
     if (name === C1.CURRENT_PROGRAM) return this.#binding(name);
     if (name === C1.ARRAY_BUFFER_BINDING) return this.#binding(name);
-    if (name === C1.ELEMENT_ARRAY_BUFFER_BINDING) return this.#binding(name);
+    if (name === C1.ELEMENT_ARRAY_BUFFER_BINDING) return this.#elementArrayBufferBinding();
     if (name === C1.FRAMEBUFFER_BINDING) return this.#framebuffer;
     if (name === C1.RENDERBUFFER_BINDING) return this.#renderbuffer;
     if (
@@ -4850,7 +5167,12 @@ class WebGlContextBase {
           const bound = this.#handlesById.get(id);
           return bound instanceof WebGLBuffer ? bound : null;
         }
-        if (name === C1.CURRENT_VERTEX_ATTRIB) return floatArrayOf(raw);
+        if (name === C1.CURRENT_VERTEX_ATTRIB) {
+          const attrib = this.#attrib(index);
+          if (attrib && attrib.genericKind !== "f32") return copyGenericAttrib(attrib);
+          const source = raw ?? (attrib ? attrib.value : null);
+          return new Float32Array(floatArrayOf(source));
+        }
         return raw;
       } catch {}
     }
@@ -4872,7 +5194,7 @@ class WebGlContextBase {
       case C1.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING:
         return attrib.buffer;
       case C1.CURRENT_VERTEX_ATTRIB:
-        return new Float32Array(attrib.value);
+        return copyGenericAttrib(attrib);
       case C2.VERTEX_ATTRIB_ARRAY_DIVISOR:
         return attrib.divisor;
       case C2.VERTEX_ATTRIB_ARRAY_INTEGER:
@@ -5171,9 +5493,7 @@ class WebGlContextBase {
   }
 
   sampleCoverage(value: number, invert: unknown): void {
-    // Coverage multisampling is not modelled: the rasterizer has no sample mask to configure.
-    void value;
-    void invert;
+    this.#b().sampleCoverage(Number(value), Boolean(invert));
   }
 
   scissor(x: number, y: number, width: number, height: number): void {
@@ -5942,7 +6262,11 @@ class WebGlContextBase {
   }
 
   vertexAttrib1fv(index: number, values: ArrayLike<number>): void {
-    this.vertexAttrib4f(index, values?.[0] ?? 0, 0, 0, 1);
+    if (!hasAttribComponents(values, 1)) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
+    this.vertexAttrib4f(index, values[0], 0, 0, 1);
   }
 
   vertexAttrib2f(index: number, x: number, y: number): void {
@@ -5950,7 +6274,11 @@ class WebGlContextBase {
   }
 
   vertexAttrib2fv(index: number, values: ArrayLike<number>): void {
-    this.vertexAttrib4f(index, values?.[0] ?? 0, values?.[1] ?? 0, 0, 1);
+    if (!hasAttribComponents(values, 2)) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
+    this.vertexAttrib4f(index, values[0], values[1], 0, 1);
   }
 
   vertexAttrib3f(index: number, x: number, y: number, z: number): void {
@@ -5958,23 +6286,32 @@ class WebGlContextBase {
   }
 
   vertexAttrib3fv(index: number, values: ArrayLike<number>): void {
-    this.vertexAttrib4f(index, values?.[0] ?? 0, values?.[1] ?? 0, values?.[2] ?? 0, 1);
+    if (!hasAttribComponents(values, 3)) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
+    this.vertexAttrib4f(index, values[0], values[1], values[2], 1);
   }
 
   vertexAttrib4f(index: number, x: number, y: number, z: number, w: number): void {
+    const nx = Number(x);
+    const ny = Number(y);
+    const nz = Number(z);
+    const nw = Number(w);
     const attrib = this.#attrib(index);
-    if (attrib) attrib.value = [Number(x), Number(y), Number(z), Number(w)];
-    this.#b().vertexAttrib4f(index, Number(x), Number(y), Number(z), Number(w));
+    if (attrib) {
+      attrib.genericKind = "f32";
+      attrib.value = new Float32Array([nx, ny, nz, nw]);
+    }
+    this.#b().vertexAttrib4f(index, nx, ny, nz, nw);
   }
 
   vertexAttrib4fv(index: number, values: ArrayLike<number>): void {
-    this.vertexAttrib4f(
-      index,
-      values?.[0] ?? 0,
-      values?.[1] ?? 0,
-      values?.[2] ?? 0,
-      values?.[3] ?? 1,
-    );
+    if (!hasAttribComponents(values, 4)) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
+    this.vertexAttrib4f(index, values[0], values[1], values[2], values[3]);
   }
 
   vertexAttribPointer(
@@ -6244,15 +6581,17 @@ class WebGlContextBase {
 
 /** The WebGL 1 context interface. WebGL 2-only methods are absent, as in a browser. */
 export class WebGLRenderingContext extends WebGlContextBase {
-  constructor(token: symbol, canvas: WebGLCanvasHost, attrs: Record<string, unknown>) {
-    super(token, canvas, attrs, false);
+  constructor() {
+    if (CTOR) throw new TypeError("Illegal constructor");
+    super(CTOR, null as never, {}, false);
   }
 }
 
 /** The WebGL 2 context interface: the shared methods plus the WebGL 2-only ones below. */
 export class WebGL2RenderingContext extends WebGlContextBase {
-  constructor(token: symbol, canvas: WebGLCanvasHost, attrs: Record<string, unknown>) {
-    super(token, canvas, attrs, true);
+  constructor() {
+    if (CTOR) throw new TypeError("Illegal constructor");
+    super(CTOR, null as never, {}, true);
   }
 
   // ---- WebGL 2 ----------------------------------------------------------
@@ -6632,17 +6971,24 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       this.__ksBase.recordError(C1.INVALID_OPERATION);
       return;
     }
+    this.__ksBase.recordAttachment(target, attachment, "texture", value);
     this.__ksBase.cmd.framebufferTextureLayer(target, attachment, nameOf(value), level, layer);
   }
 
   getActiveUniformBlockName(program: unknown, index: number): string | null {
+    const owned = webGlObjectArg(program, WebGLProgram, "getActiveUniformBlockName");
     if (!this.__ksBase.syncReady()) return null;
+    if (!this.__ksBase.live.has(owned)) {
+      this.__ksBase.recordError(C1.INVALID_OPERATION);
+      return null;
+    }
     try {
-      return bridge().webglGetActiveUniformBlockName(
+      const name = bridge().webglGetActiveUniformBlockName(
         this.__ksBase.id,
-        nameOf(program),
+        WebGLObject.nameOf(owned),
         toInt(index),
       );
+      return name === "" ? null : name;
     } catch {
       return null;
     }
@@ -6847,11 +7193,26 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     return typeof raw === "number" ? raw : null;
   }
 
-  getInternalformatParameter(target: number, internalFormat: number, pname: number): unknown {
-    void target;
-    void internalFormat;
-    if (toInt(pname) === C2.SAMPLES) return new Int32Array([0]);
-    return null;
+  getInternalformatParameter(
+    target: number,
+    internalFormat: number,
+    pname: number,
+  ): Int32Array | null {
+    if (!this.__ksBase.syncReady()) return null;
+    if (toInt(target) !== C1.RENDERBUFFER || toInt(pname) !== C2.SAMPLES) {
+      this.__ksBase.recordError(C1.INVALID_ENUM);
+      return null;
+    }
+    const counts = renderbufferSampleCounts(
+      toInt(internalFormat) >>> 0,
+      this.__ksBase.hasExt("ext_color_buffer_float"),
+      this.__ksBase.hasExt("ext_color_buffer_half_float"),
+    );
+    if (counts === null) {
+      this.__ksBase.recordError(C1.INVALID_ENUM);
+      return null;
+    }
+    return counts;
   }
 
   getQuery(target: number, pname: number): WebGLQuery | null {
@@ -6909,10 +7270,19 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   getUniformBlockIndex(program: unknown, name: string): number {
+    const owned = webGlObjectArg(program, WebGLProgram, "getUniformBlockIndex");
     if (!this.__ksBase.syncReady()) return C2.INVALID_INDEX;
+    if (!this.__ksBase.live.has(owned)) {
+      this.__ksBase.recordError(C1.INVALID_OPERATION);
+      return C2.INVALID_INDEX;
+    }
     try {
       return (
-        bridge().webglGetUniformBlockIndex(this.__ksBase.id, nameOf(program), String(name)) | 0
+        bridge().webglGetUniformBlockIndex(
+          this.__ksBase.id,
+          WebGLObject.nameOf(owned),
+          String(name),
+        ) >>> 0
       );
     } catch {
       return C2.INVALID_INDEX;
@@ -6960,8 +7330,10 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   ): void {
     void x;
     void y;
-    void width;
-    void height;
+    if (toInt(width) < 0 || toInt(height) < 0) {
+      this.__ksBase.recordError(C1.INVALID_VALUE);
+      return;
+    }
     this.invalidateFramebuffer(target, attachments);
   }
 
@@ -7349,7 +7721,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   uniform1ui(location: unknown, x: number): void {
     const values = uintScratchViews[1];
     values[0] = toInt(x) >>> 0;
-    this.#uniformUints(location, 1, values);
+    uniformUints(this.__ksBase, location, 1, values);
   }
 
   uniform1uiv(
@@ -7358,7 +7730,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    this.#uniformUints(location, 1, data, srcOffset, srcLength);
+    uniformUints(this.__ksBase, location, 1, data, srcOffset, srcLength);
   }
 
   uniform2ui(location: unknown, x: number, y: number): void {
@@ -7367,7 +7739,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     const values = uintScratchViews[2];
     values[0] = vx;
     values[1] = vy;
-    this.#uniformUints(location, 2, values);
+    uniformUints(this.__ksBase, location, 2, values);
   }
 
   uniform2uiv(
@@ -7376,7 +7748,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    this.#uniformUints(location, 2, data, srcOffset, srcLength);
+    uniformUints(this.__ksBase, location, 2, data, srcOffset, srcLength);
   }
 
   uniform3ui(location: unknown, x: number, y: number, z: number): void {
@@ -7387,7 +7759,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     values[0] = vx;
     values[1] = vy;
     values[2] = vz;
-    this.#uniformUints(location, 3, values);
+    uniformUints(this.__ksBase, location, 3, values);
   }
 
   uniform3uiv(
@@ -7396,7 +7768,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    this.#uniformUints(location, 3, data, srcOffset, srcLength);
+    uniformUints(this.__ksBase, location, 3, data, srcOffset, srcLength);
   }
 
   uniform4ui(location: unknown, x: number, y: number, z: number, w: number): void {
@@ -7409,7 +7781,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     values[1] = vy;
     values[2] = vz;
     values[3] = vw;
-    this.#uniformUints(location, 4, values);
+    uniformUints(this.__ksBase, location, 4, values);
   }
 
   uniform4uiv(
@@ -7418,50 +7790,20 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    this.#uniformUints(location, 4, data, srcOffset, srcLength);
-  }
-
-  // The uint vectors bypass the command buffer, so the Boa argument is copied into the scratch
-  // first and only `uintView` runs when that copy rejects the value.
-  #uniformUints(
-    location: unknown,
-    components: number,
-    data: unknown,
-    srcOffset?: number,
-    srcLength?: number,
-  ): void {
-    if (!this.__ksBase.syncReady()) return;
-    const loc = this.__ksBase.validateUniformLocation(location);
-    if (loc === null) return;
-    if (loc >= 0) {
-      const range = uniformArrayRange(data, srcOffset, srcLength, components);
-      if (!range) {
-        this.__ksBase.recordError(C1.INVALID_VALUE);
-        return;
-      }
-      srcOffset = range.offset;
-      srcLength = range.length;
-    }
-    const copied = isBoaArgument(data)
-      ? copyBoaBytes(
-          data,
-          WEBGL_BOA_COPY_KIND.UINT32,
-          boaElemOffset(srcOffset),
-          boaElemCount(srcLength),
-        )
-      : -1;
-    const values =
-      copied >= 0
-        ? new Uint32Array(boaScratch.buffer, 0, copied >>> 2)
-        : uintView(data, srcOffset, srcLength);
-    try {
-      bridge().webglUniformUiv(this.__ksBase.id, loc, components, values);
-    } catch {}
-    releaseBoaScratch();
+    uniformUints(this.__ksBase, location, 4, data, srcOffset, srcLength);
   }
 
   uniformBlockBinding(program: unknown, blockIndex: number, binding: number): void {
-    this.__ksBase.cmd.uniformBlockBinding(nameOf(program), blockIndex, binding);
+    const owned = webGlObjectArg(program, WebGLProgram, "uniformBlockBinding");
+    if (!this.__ksBase.live.has(owned)) {
+      this.__ksBase.recordError(C1.INVALID_OPERATION);
+      return;
+    }
+    this.__ksBase.cmd.uniformBlockBinding(
+      WebGLObject.nameOf(owned),
+      toInt(blockIndex),
+      toInt(binding),
+    );
   }
 
   uniformMatrix2x3fv(
@@ -7471,7 +7813,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    this.#nonSquare(location, 2, 3, transpose, data, srcOffset, srcLength);
+    nonSquareMatrix(this.__ksBase, location, 2, 3, transpose, data, srcOffset, srcLength);
   }
 
   uniformMatrix2x4fv(
@@ -7481,7 +7823,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    this.#nonSquare(location, 2, 4, transpose, data, srcOffset, srcLength);
+    nonSquareMatrix(this.__ksBase, location, 2, 4, transpose, data, srcOffset, srcLength);
   }
 
   uniformMatrix3x2fv(
@@ -7491,7 +7833,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    this.#nonSquare(location, 3, 2, transpose, data, srcOffset, srcLength);
+    nonSquareMatrix(this.__ksBase, location, 3, 2, transpose, data, srcOffset, srcLength);
   }
 
   uniformMatrix3x4fv(
@@ -7501,7 +7843,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    this.#nonSquare(location, 3, 4, transpose, data, srcOffset, srcLength);
+    nonSquareMatrix(this.__ksBase, location, 3, 4, transpose, data, srcOffset, srcLength);
   }
 
   uniformMatrix4x2fv(
@@ -7511,7 +7853,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    this.#nonSquare(location, 4, 2, transpose, data, srcOffset, srcLength);
+    nonSquareMatrix(this.__ksBase, location, 4, 2, transpose, data, srcOffset, srcLength);
   }
 
   uniformMatrix4x3fv(
@@ -7521,46 +7863,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    this.#nonSquare(location, 4, 3, transpose, data, srcOffset, srcLength);
-  }
-
-  #nonSquare(
-    location: unknown,
-    cols: number,
-    rows: number,
-    transpose: unknown,
-    data: ArrayLike<number>,
-    srcOffset?: number,
-    srcLength?: number,
-  ): void {
-    if (!this.__ksBase.syncReady()) return;
-    const loc = this.__ksBase.validateUniformLocation(location);
-    if (loc === null) return;
-    if (loc >= 0) {
-      const range = uniformArrayRange(data, srcOffset, srcLength, cols * rows);
-      if (!range) {
-        this.__ksBase.recordError(C1.INVALID_VALUE);
-        return;
-      }
-      srcOffset = range.offset;
-      srcLength = range.length;
-    }
-    const copied = isBoaArgument(data)
-      ? copyBoaBytes(
-          data,
-          WEBGL_BOA_COPY_KIND.FLOAT32,
-          boaElemOffset(srcOffset),
-          boaElemCount(srcLength),
-        )
-      : -1;
-    const values =
-      copied >= 0
-        ? new Float32Array(boaScratch.buffer, 0, copied >>> 2)
-        : floatView(data, srcOffset, srcLength);
-    try {
-      bridge().webglUniformMatrixNonSq(this.__ksBase.id, loc, cols, rows, !!transpose, values);
-    } catch {}
-    releaseBoaScratch();
+    nonSquareMatrix(this.__ksBase, location, 4, 3, transpose, data, srcOffset, srcLength);
   }
 
   vertexAttribDivisor(index: number, divisor: number): void {
@@ -7568,60 +7871,27 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   vertexAttribI4i(index: number, x: number, y: number, z: number, w: number): void {
-    this.vertexAttribI4(index, false, x, y, z, w);
+    writeVertexAttribI4(this.__ksBase, index, false, x, y, z, w);
   }
 
   vertexAttribI4iv(index: number, values: ArrayLike<number>): void {
-    this.vertexAttribI4(
-      index,
-      false,
-      values?.[0] ?? 0,
-      values?.[1] ?? 0,
-      values?.[2] ?? 0,
-      values?.[3] ?? 1,
-    );
+    if (!hasAttribComponents(values, 4)) {
+      this.__ksBase.recordError(C1.INVALID_VALUE);
+      return;
+    }
+    writeVertexAttribI4(this.__ksBase, index, false, values[0], values[1], values[2], values[3]);
   }
 
   vertexAttribI4ui(index: number, x: number, y: number, z: number, w: number): void {
-    this.vertexAttribI4(index, true, x, y, z, w);
+    writeVertexAttribI4(this.__ksBase, index, true, x, y, z, w);
   }
 
   vertexAttribI4uiv(index: number, values: ArrayLike<number>): void {
-    this.vertexAttribI4(
-      index,
-      true,
-      values?.[0] ?? 0,
-      values?.[1] ?? 0,
-      values?.[2] ?? 0,
-      values?.[3] ?? 1,
-    );
-  }
-
-  vertexAttribI4(
-    index: number,
-    unsigned: boolean,
-    x: number,
-    y: number,
-    z: number,
-    w: number,
-  ): void {
-    const attrib = this.__ksBase.attrib(index);
-    if (attrib) {
-      attrib.integer = true;
-      attrib.value = [Number(x), Number(y), Number(z), Number(w)];
+    if (!hasAttribComponents(values, 4)) {
+      this.__ksBase.recordError(C1.INVALID_VALUE);
+      return;
     }
-    if (!this.__ksBase.syncReady()) return;
-    try {
-      bridge().webglVertexAttribI4(
-        this.__ksBase.id,
-        toInt(index),
-        unsigned,
-        toInt(x),
-        toInt(y),
-        toInt(z),
-        toInt(w),
-      );
-    } catch {}
+    writeVertexAttribI4(this.__ksBase, index, true, values[0], values[1], values[2], values[3]);
   }
 
   vertexAttribIPointer(
@@ -7631,22 +7901,138 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     stride: number,
     offset: number,
   ): void {
+    const ty = toInt(type);
+    if (!isIntegerAttribType(ty)) {
+      this.__ksBase.recordError(C1.INVALID_ENUM);
+      return;
+    }
     const attrib = this.__ksBase.attrib(index);
     if (attrib) {
       attrib.integer = true;
       attrib.size = toInt(size);
-      attrib.type = toInt(type);
+      attrib.type = ty;
       attrib.stride = toInt(stride);
       attrib.offset = Math.max(0, toInt(offset));
       attrib.buffer = this.__ksBase.attribBuffer();
     }
-    this.__ksBase.cmd.vertexAttribIPointer(index, size, type, stride, Math.max(0, toInt(offset)));
+    this.__ksBase.cmd.vertexAttribIPointer(index, size, ty, stride, Math.max(0, toInt(offset)));
   }
 
   waitSync(sync: unknown, flags: number, timeout: number): void {
     const owned = webGlObjectArg(sync, WebGLSync, "waitSync");
     this.__ksBase.waitSync(owned, toInt(flags), Number(timeout));
   }
+}
+
+// The uint vectors bypass the command buffer, so the Boa argument is copied into the scratch
+// first and only `uintView` runs when that copy rejects the value.
+function uniformUints(
+  base: WebGlShared,
+  location: unknown,
+  components: number,
+  data: unknown,
+  srcOffset?: number,
+  srcLength?: number,
+): void {
+  if (!base.syncReady()) return;
+  const loc = base.validateUniformLocation(location);
+  if (loc === null) return;
+  if (loc >= 0) {
+    const range = uniformArrayRange(data, srcOffset, srcLength, components);
+    if (!range) {
+      base.recordError(C1.INVALID_VALUE);
+      return;
+    }
+    srcOffset = range.offset;
+    srcLength = range.length;
+  }
+  const copied = isBoaArgument(data)
+    ? copyBoaBytes(
+        data,
+        WEBGL_BOA_COPY_KIND.UINT32,
+        boaElemOffset(srcOffset),
+        boaElemCount(srcLength),
+      )
+    : -1;
+  const values =
+    copied >= 0
+      ? new Uint32Array(boaScratch.buffer, 0, copied >>> 2)
+      : uintView(data, srcOffset, srcLength);
+  try {
+    bridge().webglUniformUiv(base.id, loc, components, values);
+  } catch {}
+  releaseBoaScratch();
+}
+
+function nonSquareMatrix(
+  base: WebGlShared,
+  location: unknown,
+  cols: number,
+  rows: number,
+  transpose: unknown,
+  data: ArrayLike<number>,
+  srcOffset?: number,
+  srcLength?: number,
+): void {
+  if (!base.syncReady()) return;
+  const loc = base.validateUniformLocation(location);
+  if (loc === null) return;
+  if (loc >= 0) {
+    const range = uniformArrayRange(data, srcOffset, srcLength, cols * rows);
+    if (!range) {
+      base.recordError(C1.INVALID_VALUE);
+      return;
+    }
+    srcOffset = range.offset;
+    srcLength = range.length;
+  }
+  const copied = isBoaArgument(data)
+    ? copyBoaBytes(
+        data,
+        WEBGL_BOA_COPY_KIND.FLOAT32,
+        boaElemOffset(srcOffset),
+        boaElemCount(srcLength),
+      )
+    : -1;
+  const values =
+    copied >= 0
+      ? new Float32Array(boaScratch.buffer, 0, copied >>> 2)
+      : floatView(data, srcOffset, srcLength);
+  try {
+    bridge().webglUniformMatrixNonSq(base.id, loc, cols, rows, !!transpose, values);
+  } catch {}
+  releaseBoaScratch();
+}
+
+function writeVertexAttribI4(
+  base: WebGlShared,
+  index: number,
+  unsigned: boolean,
+  x: number,
+  y: number,
+  z: number,
+  w: number,
+): void {
+  const attrib = base.attrib(index);
+  if (attrib) {
+    attrib.integer = true;
+    attrib.genericKind = unsigned ? "u32" : "i32";
+    attrib.value = unsigned
+      ? new Uint32Array([Number(x), Number(y), Number(z), Number(w)])
+      : new Int32Array([Number(x), Number(y), Number(z), Number(w)]);
+  }
+  if (!base.syncReady()) return;
+  try {
+    bridge().webglVertexAttribI4(
+      base.id,
+      toInt(index),
+      unsigned,
+      toInt(x),
+      toInt(y),
+      toInt(z),
+      toInt(w),
+    );
+  } catch {}
 }
 
 export type WebGlContext = WebGLRenderingContext | WebGL2RenderingContext;
@@ -7705,9 +8091,11 @@ export function makeWebGLContext(
     stencil,
     xrCompatible: read("xrCompatible", false),
   };
-  return webgl2
-    ? new WebGL2RenderingContext(CTOR, canvas, attrs)
-    : new WebGLRenderingContext(CTOR, canvas, attrs);
+  return Reflect.construct(
+    WebGlContextBase,
+    [CTOR, canvas, attrs, webgl2],
+    webgl2 ? WebGL2RenderingContext : WebGLRenderingContext,
+  ) as WebGLRenderingContext | WebGL2RenderingContext;
 }
 
 /** Releases a canvas's context when its wrapper is finalized. */
@@ -7719,6 +8107,69 @@ export function releaseWebGLContext(nodeId: number): void {
 
 adoptBasePrototype(WebGLRenderingContext.prototype, WebGlContextBase.prototype);
 adoptBasePrototype(WebGL2RenderingContext.prototype, WebGlContextBase.prototype);
+
+// These two interfaces do not inherit from another interface, so WebIDL makes their interface
+// objects inherit directly from Function.prototype instead of the shared implementation class.
+Object.setPrototypeOf(WebGLRenderingContext, Function.prototype);
+Object.setPrototypeOf(WebGL2RenderingContext, Function.prototype);
+
+// WebIDL operation length is the minimum required argument count across an identifier's overloads.
+const WEBGL_OPERATION_LENGTHS: readonly (readonly [string, number])[] = [
+  ["bufferData", 3],
+  ["bufferSubData", 3],
+  ["compressedTexImage2D", 7],
+  ["compressedTexSubImage2D", 8],
+  ["drawingBufferStorage", 3],
+  ["texImage2D", 6],
+  ["texSubImage2D", 7],
+  ["uniform1fv", 2],
+  ["uniform1iv", 2],
+  ["uniform2fv", 2],
+  ["uniform2iv", 2],
+  ["uniform3fv", 2],
+  ["uniform3iv", 2],
+  ["uniform4fv", 2],
+  ["uniform4iv", 2],
+  ["uniformMatrix2fv", 3],
+  ["uniformMatrix3fv", 3],
+  ["uniformMatrix4fv", 3],
+];
+
+const WEBGL2_ONLY_OPERATION_LENGTHS: readonly (readonly [string, number])[] = [
+  ["clearBufferfv", 3],
+  ["clearBufferiv", 3],
+  ["clearBufferuiv", 3],
+  ["compressedTexImage3D", 8],
+  ["compressedTexSubImage3D", 10],
+  ["getBufferSubData", 3],
+  ["texImage3D", 10],
+  ["texSubImage3D", 11],
+  ["uniform1uiv", 2],
+  ["uniform2uiv", 2],
+  ["uniform3uiv", 2],
+  ["uniform4uiv", 2],
+  ["uniformMatrix2x3fv", 3],
+  ["uniformMatrix2x4fv", 3],
+  ["uniformMatrix3x2fv", 3],
+  ["uniformMatrix3x4fv", 3],
+  ["uniformMatrix4x2fv", 3],
+  ["uniformMatrix4x3fv", 3],
+];
+
+function defineOperationLengths(
+  proto: object,
+  operations: readonly (readonly [string, number])[],
+): void {
+  for (const [name, length] of operations) {
+    const desc = Object.getOwnPropertyDescriptor(proto, name);
+    if (!desc || typeof desc.value !== "function") continue;
+    Object.defineProperty(desc.value, "length", { value: length, configurable: true });
+  }
+}
+
+defineOperationLengths(WebGLRenderingContext.prototype, WEBGL_OPERATION_LENGTHS);
+defineOperationLengths(WebGL2RenderingContext.prototype, WEBGL_OPERATION_LENGTHS);
+defineOperationLengths(WebGL2RenderingContext.prototype, WEBGL2_ONLY_OPERATION_LENGTHS);
 
 for (const [name, ctor] of [
   ["WebGLRenderingContext", WebGLRenderingContext],
@@ -7742,6 +8193,14 @@ for (const [name, ctor] of [
 ] as const) {
   ksGlobalByKey[name] = ctor;
   defineTag(ctor, name);
+  // WebIDL interface objects report the minimum required constructor argument count: only
+  // WebGLContextEvent has a constructor, with type required and eventInit optional.
+  Object.defineProperty(ctor, "length", {
+    value: name === "WebGLContextEvent" ? 1 : 0,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
 }
 
 for (const proto of [

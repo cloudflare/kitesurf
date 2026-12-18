@@ -105,6 +105,7 @@ const bridge = vi.hoisted(() => ({
   endFrames: 0,
   attachment: { name: 0, type: 0 },
   onExec: undefined as ((bytes: Uint8Array) => void) | undefined,
+  onDelete: undefined as ((kind: number, id: number) => void) | undefined,
   error: 0,
   getProgramParameter: undefined as
     | ((nodeId: number, program: number, pname: number) => number | null | undefined)
@@ -146,8 +147,28 @@ const bridge = vi.hoisted(() => ({
   getUniformIndices: undefined as
     | ((nodeId: number, program: number, namesJoined: string) => Uint32Array | null)
     | undefined,
+  getUniformBlockIndex: undefined as
+    | ((nodeId: number, program: number, name: string) => number)
+    | undefined,
+  getActiveUniformBlockName: undefined as
+    | ((nodeId: number, program: number, index: number) => string)
+    | undefined,
   getActiveUniformBlockParameter: undefined as
     | ((nodeId: number, program: number, blockIndex: number, pname: number) => unknown)
+    | undefined,
+  getActiveUniform: undefined as
+    | ((
+        nodeId: number,
+        program: number,
+        index: number,
+      ) => { name: string; size: number; type: number } | null)
+    | undefined,
+  getActiveAttrib: undefined as
+    | ((
+        nodeId: number,
+        program: number,
+        index: number,
+      ) => { name: string; size: number; type: number } | null)
     | undefined,
   getActiveUniforms: undefined as
     | ((
@@ -248,6 +269,7 @@ vi.mock("../src/state.js", async (importOriginal) => {
         },
         webglDeleteObject: (nodeId: number, kind: number, id: number) => {
           bridge.deleteCalls.push([nodeId, kind, id]);
+          bridge.onDelete?.(kind, id);
           return bridge.deleteResult;
         },
         webglTransformFeedbackVaryings: (
@@ -346,6 +368,14 @@ vi.mock("../src/state.js", async (importOriginal) => {
           bridge.getUniformIndices
             ? bridge.getUniformIndices(nodeId, program, namesJoined)
             : new Uint32Array(0),
+        webglGetUniformBlockIndex: (nodeId: number, program: number, name: string) =>
+          bridge.getUniformBlockIndex
+            ? bridge.getUniformBlockIndex(nodeId, program, name)
+            : 0xffffffff,
+        webglGetActiveUniformBlockName: (nodeId: number, program: number, index: number) =>
+          bridge.getActiveUniformBlockName
+            ? bridge.getActiveUniformBlockName(nodeId, program, index)
+            : "",
         webglGetActiveUniformBlockParameter: (
           nodeId: number,
           program: number,
@@ -355,6 +385,10 @@ vi.mock("../src/state.js", async (importOriginal) => {
           bridge.getActiveUniformBlockParameter
             ? bridge.getActiveUniformBlockParameter(nodeId, program, blockIndex, pname)
             : null,
+        webglGetActiveUniform: (nodeId: number, program: number, index: number) =>
+          bridge.getActiveUniform ? bridge.getActiveUniform(nodeId, program, index) : null,
+        webglGetActiveAttrib: (nodeId: number, program: number, index: number) =>
+          bridge.getActiveAttrib ? bridge.getActiveAttrib(nodeId, program, index) : null,
         webglGetActiveUniforms: (
           nodeId: number,
           program: number,
@@ -480,6 +514,7 @@ import { elementAttributes } from "../src/element/element.js";
 import { InternalElementCtorToken } from "../src/element/html-element.js";
 import { KsEvent, KsProgressEvent } from "../src/events/event.js";
 import { KsFile } from "../src/file-input.js";
+import { buildDocument } from "../src/index.js";
 import { getInternalState } from "../src/internal-state.js";
 import { canvas2dCache } from "../src/registries.js";
 import { installWindow, type ShimWindow } from "../src/window.js";
@@ -495,6 +530,7 @@ import {
 import {
   makeWebGLContext,
   WebGL2RenderingContext,
+  WebGLBuffer,
   WebGLContextEvent,
   WebGLObject,
   WebGLProgram,
@@ -749,6 +785,7 @@ beforeEach(() => {
   bridge.endFrames = 0;
   bridge.attachment = { name: 0, type: 0 };
   bridge.onExec = undefined;
+  bridge.onDelete = undefined;
   bridge.error = 0;
   bridge.getProgramParameter = undefined;
   bridge.getShaderParameter = undefined;
@@ -770,7 +807,11 @@ beforeEach(() => {
   bridge.endQueryCalls.length = 0;
   bridge.queryResult = 0;
   bridge.getUniformIndices = undefined;
+  bridge.getUniformBlockIndex = undefined;
+  bridge.getActiveUniformBlockName = undefined;
   bridge.getActiveUniformBlockParameter = undefined;
+  bridge.getActiveUniform = undefined;
+  bridge.getActiveAttrib = undefined;
   bridge.getActiveUniforms = undefined;
   bridge.getFragDataLocation = undefined;
   bridge.readPixelsInto = undefined;
@@ -5581,4 +5622,561 @@ it("validates drawBuffers error codes and default framebuffer state", () => {
   gl2.bindFramebuffer(constant(gl2, "FRAMEBUFFER"), fb2);
   gl2.drawBuffers([none, color1]);
   expect(gl2.getError()).toBe(noError);
+});
+
+it("reports internal format sample counts with WebGL 2 format and extension rules", () => {
+  const gl = context();
+  const renderbuffer = constant(gl, "RENDERBUFFER");
+  const samples = constant(gl, "SAMPLES");
+  const invalidEnum = constant(gl, "INVALID_ENUM");
+  const noError = constant(gl, "NO_ERROR");
+
+  expect(gl.getInternalformatParameter(renderbuffer, constant(gl, "RGBA8"), samples)).toEqual(
+    new Int32Array([4]),
+  );
+  expect(gl.getInternalformatParameter(renderbuffer, constant(gl, "R8"), samples)).toEqual(
+    new Int32Array([4]),
+  );
+  expect(gl.getInternalformatParameter(renderbuffer, constant(gl, "RGB565"), samples)).toEqual(
+    new Int32Array([4]),
+  );
+  expect(
+    gl.getInternalformatParameter(renderbuffer, constant(gl, "SRGB8_ALPHA8"), samples),
+  ).toEqual(new Int32Array([4]));
+  expect(
+    gl.getInternalformatParameter(renderbuffer, constant(gl, "DEPTH24_STENCIL8"), samples),
+  ).toEqual(new Int32Array([4]));
+  expect(gl.getError()).toBe(noError);
+
+  const integer = gl.getInternalformatParameter(renderbuffer, constant(gl, "R32I"), samples);
+  expect(integer).toBeInstanceOf(Int32Array);
+  expect(integer?.length).toBe(0);
+  const integerUi = gl.getInternalformatParameter(renderbuffer, constant(gl, "RGB10_A2UI"), samples);
+  expect(integerUi).toBeInstanceOf(Int32Array);
+  expect(integerUi?.length).toBe(0);
+  expect(gl.getError()).toBe(noError);
+
+  for (const name of ["RGB8_SNORM", "RGB16F", "RGB32F", "RGB9_E5", "SRGB8", "RGB", "RGBA"]) {
+    expect(
+      gl.getInternalformatParameter(renderbuffer, constant(gl, name), samples),
+    ).toBeNull();
+    expect(gl.getError()).toBe(invalidEnum);
+  }
+
+  // Negative controls for target, pname, and extension-gated float formats.
+  expect(gl.getInternalformatParameter(constant(gl, "TEXTURE_2D"), constant(gl, "RGBA8"), samples)).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+  expect(gl.getInternalformatParameter(renderbuffer, constant(gl, "RGBA8"), -1)).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+  expect(gl.getInternalformatParameter(renderbuffer, constant(gl, "R16F"), samples)).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+  expect(gl.getInternalformatParameter(renderbuffer, constant(gl, "R32F"), samples)).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+
+  gl.getExtension("EXT_color_buffer_half_float");
+  expect(gl.getInternalformatParameter(renderbuffer, constant(gl, "R16F"), samples)).toEqual(
+    new Int32Array([4]),
+  );
+  expect(gl.getInternalformatParameter(renderbuffer, constant(gl, "RGBA16F"), samples)).toEqual(
+    new Int32Array([4]),
+  );
+  expect(gl.getInternalformatParameter(renderbuffer, constant(gl, "R32F"), samples)).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+
+  gl.getExtension("EXT_color_buffer_float");
+  expect(gl.getInternalformatParameter(renderbuffer, constant(gl, "R32F"), samples)).toEqual(
+    new Int32Array([4]),
+  );
+  expect(
+    gl.getInternalformatParameter(renderbuffer, constant(gl, "R11F_G11F_B10F"), samples),
+  ).toEqual(new Int32Array([4]));
+  expect(gl.getError()).toBe(noError);
+});
+
+it("tracks generic vertex attribute types and preserves exact integer bits", () => {
+  const ctx = context();
+  const current = constant(ctx, "CURRENT_VERTEX_ATTRIB");
+  const invalidValue = constant(ctx, "INVALID_VALUE");
+  const noError = constant(ctx, "NO_ERROR");
+
+  ctx.vertexAttrib1f(1, 5);
+  expect(ctx.getVertexAttrib(1, current)).toEqual(new Float32Array([5, 0, 0, 1]));
+  ctx.vertexAttrib2fv(2, [1, -2]);
+  expect(ctx.getVertexAttrib(2, current)).toEqual(new Float32Array([1, -2, 0, 1]));
+  ctx.vertexAttrib3fv(3, new Float32Array([1, -2, 3]));
+  expect(ctx.getVertexAttrib(3, current)).toEqual(new Float32Array([1, -2, 3, 1]));
+  ctx.vertexAttrib4f(4, 1, 2, 3, 4);
+  expect(ctx.getVertexAttrib(4, current)).toEqual(new Float32Array([1, 2, 3, 4]));
+
+  // Rust reports CURRENT_VERTEX_ATTRIB as f32; integer writes must not round through it.
+  bridge.getVertexAttrib = (_nodeId, _index, pname) =>
+    pname === current ? new Float32Array([2147483648, -1, 1, 2]) : null;
+  ctx.vertexAttribI4i(5, 0x7fffffff, -1, 1, 2);
+  const signed = ctx.getVertexAttrib(5, current);
+  expect(signed).toBeInstanceOf(Int32Array);
+  expect(signed).toEqual(new Int32Array([2147483647, -1, 1, 2]));
+  ctx.vertexAttribI4ui(6, 0, 1, 0xffffffff, 0x80000000);
+  const unsigned = ctx.getVertexAttrib(6, current);
+  expect(unsigned).toBeInstanceOf(Uint32Array);
+  expect(unsigned).toEqual(new Uint32Array([0, 1, 0xffffffff, 0x80000000]));
+  ctx.vertexAttribI4iv(7, new Int32Array([-2147483648, 3, -4, 5]));
+  expect(ctx.getVertexAttrib(7, current)).toEqual(new Int32Array([-2147483648, 3, -4, 5]));
+  ctx.vertexAttribI4uiv(8, new Uint32Array([1, 0xffffffff, 3, 4]));
+  expect(ctx.getVertexAttrib(8, current)).toEqual(new Uint32Array([1, 0xffffffff, 3, 4]));
+  bridge.getVertexAttrib = undefined;
+
+  ctx.vertexAttrib2fv(9, [1]);
+  expect(ctx.getError()).toBe(invalidValue);
+  ctx.vertexAttrib4fv(9, [1, 2, 3]);
+  expect(ctx.getError()).toBe(invalidValue);
+  ctx.vertexAttribI4iv(9, [1, 2, 3]);
+  expect(ctx.getError()).toBe(invalidValue);
+  ctx.vertexAttribI4uiv(9, new Uint32Array([1, 2, 3]));
+  expect(ctx.getError()).toBe(invalidValue);
+
+  // Negative control: a full vector updates the shadow and leaves no error.
+  ctx.vertexAttrib4fv(9, [1, 2, 3, 4]);
+  expect(ctx.getError()).toBe(noError);
+  expect(ctx.getVertexAttrib(9, current)).toEqual(new Float32Array([1, 2, 3, 4]));
+});
+
+it("rejects non-integer vertexAttribIPointer types", () => {
+  const gl = context();
+  const invalidEnum = constant(gl, "INVALID_ENUM");
+  const noError = constant(gl, "NO_ERROR");
+
+  gl.vertexAttribIPointer(0, 1, constant(gl, "FLOAT"), 0, 0);
+  expect(gl.getError()).toBe(invalidEnum);
+  gl.vertexAttribIPointer(0, 4, constant(gl, "INT_2_10_10_10_REV"), 0, 0);
+  expect(gl.getError()).toBe(invalidEnum);
+  gl.vertexAttribIPointer(0, 4, constant(gl, "UNSIGNED_INT_2_10_10_10_REV"), 0, 0);
+  expect(gl.getError()).toBe(invalidEnum);
+  gl.vertexAttribIPointer(0, 1, constant(gl, "UNSIGNED_INT"), 0, 0);
+  expect(gl.getError()).toBe(noError);
+});
+
+it("validates invalidateSubFramebuffer dimensions before forwarding", () => {
+  const gl = context();
+  const readFramebuffer = constant(gl, "READ_FRAMEBUFFER");
+  const color0 = constant(gl, "COLOR_ATTACHMENT0");
+  const invalidValue = constant(gl, "INVALID_VALUE");
+  const noError = constant(gl, "NO_ERROR");
+
+  gl.invalidateSubFramebuffer(readFramebuffer, [color0], 0, 0, -1, 1);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.invalidateSubFramebuffer(readFramebuffer, [color0], 0, 0, 1, -1);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.invalidateSubFramebuffer(readFramebuffer, [color0], -5, -5, 10, 10);
+  expect(gl.getError()).toBe(noError);
+});
+
+it("validates uniform block program ownership, argument types, and unsigned indices", () => {
+  const gl = context();
+  const other = makeWebGLContext({ _id: 7, width: 4, height: 4 }, "webgl2", {});
+  if (!(other instanceof WebGL2RenderingContext)) throw new Error("context creation failed");
+  const invalidOperation = constant(gl, "INVALID_OPERATION");
+  const noError = constant(gl, "NO_ERROR");
+  const invalidIndex = constant(gl, "INVALID_INDEX");
+  const valid = createLinkedProgram(gl);
+  const foreign = createLinkedProgram(other);
+  const deleted = createLinkedProgram(gl);
+  gl.deleteProgram(deleted);
+
+  expect(() => gl.getUniformBlockIndex(null, "Block")).toThrow(TypeError);
+  expect(() => gl.getActiveUniformBlockName(null, 0)).toThrow(TypeError);
+  expect(() => gl.uniformBlockBinding(null, 0, 0)).toThrow(TypeError);
+  expect(gl.getError()).toBe(noError);
+
+  let indexCalls = 0;
+  let nameCalls = 0;
+  bridge.getUniformBlockIndex = () => {
+    indexCalls += 1;
+    return 0;
+  };
+  bridge.getActiveUniformBlockName = () => {
+    nameCalls += 1;
+    return "Block";
+  };
+
+  expect(gl.getUniformBlockIndex(foreign, "Block")).toBe(invalidIndex);
+  expect(gl.getError()).toBe(invalidOperation);
+  expect(gl.getActiveUniformBlockName(foreign, 0)).toBeNull();
+  expect(gl.getError()).toBe(invalidOperation);
+  expect(gl.getUniformBlockIndex(deleted, "Block")).toBe(invalidIndex);
+  expect(gl.getError()).toBe(invalidOperation);
+  expect(gl.getActiveUniformBlockName(deleted, 0)).toBeNull();
+  expect(gl.getError()).toBe(invalidOperation);
+  expect(indexCalls).toBe(0);
+  expect(nameCalls).toBe(0);
+
+  gl.flush();
+  bridge.execs.length = 0;
+  gl.uniformBlockBinding(foreign, 0, 0);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.uniformBlockBinding(deleted, 0, 0);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.flush();
+  expect(bridge.execs.length).toBe(0);
+
+  bridge.getUniformBlockIndex = () => {
+    indexCalls += 1;
+    return -1;
+  };
+  expect(gl.getUniformBlockIndex(valid, "Block")).toBe(invalidIndex);
+  expect(gl.getError()).toBe(noError);
+  bridge.getUniformBlockIndex = () => {
+    indexCalls += 1;
+    return 2;
+  };
+  expect(gl.getUniformBlockIndex(valid, "Block")).toBe(2);
+  expect(gl.getError()).toBe(noError);
+  expect(indexCalls).toBe(2);
+
+  bridge.getActiveUniformBlockName = () => {
+    nameCalls += 1;
+    return "";
+  };
+  expect(gl.getActiveUniformBlockName(valid, 0)).toBeNull();
+  expect(gl.getError()).toBe(noError);
+  bridge.getActiveUniformBlockName = () => {
+    nameCalls += 1;
+    return "Transform";
+  };
+  expect(gl.getActiveUniformBlockName(valid, 0)).toBe("Transform");
+  expect(gl.getError()).toBe(noError);
+  expect(nameCalls).toBe(2);
+
+  bridge.execs.length = 0;
+  gl.uniformBlockBinding(valid, 1, 2);
+  gl.flush();
+  expect(gl.getError()).toBe(noError);
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.UNIFORM_BLOCK_BINDING);
+});
+
+it("keeps deleted framebuffer attachments named until detached", () => {
+  const ctx = context();
+  const framebufferTarget = constant(ctx, "FRAMEBUFFER");
+  const color0 = constant(ctx, "COLOR_ATTACHMENT0");
+  const texture2d = constant(ctx, "TEXTURE_2D");
+  const objectName = constant(ctx, "FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
+  const objectType = constant(ctx, "FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
+  const textureKind = constant(ctx, "TEXTURE");
+  const renderbufferKind = constant(ctx, "RENDERBUFFER");
+  const none = constant(ctx, "NONE");
+
+  const texture = ctx.createTexture();
+  const framebuffer = ctx.createFramebuffer();
+  if (!texture || !framebuffer) throw new Error("object creation failed");
+  const textureName = WebGLObject.nameOf(texture);
+
+  // Rust reports the attachment as cleared after deletion; the shim remembers the wrapper.
+  bridge.attachment = { name: 0, type: 0 };
+  ctx.bindFramebuffer(framebufferTarget, framebuffer);
+  ctx.framebufferTexture2D(framebufferTarget, color0, texture2d, texture, 0);
+  ctx.bindFramebuffer(framebufferTarget, null);
+  ctx.deleteTexture(texture);
+  expect(ctx.isTexture(texture)).toBe(false);
+  ctx.bindFramebuffer(framebufferTarget, framebuffer);
+  expect(ctx.getFramebufferAttachmentParameter(framebufferTarget, color0, objectName)).toBe(
+    texture,
+  );
+  expect(ctx.getFramebufferAttachmentParameter(framebufferTarget, color0, objectType)).toBe(
+    textureKind,
+  );
+
+  // A backend that keeps the name still needs the removed wrapper mapped back.
+  bridge.attachment = { name: textureName, type: textureKind };
+  expect(ctx.getFramebufferAttachmentParameter(framebufferTarget, color0, objectName)).toBe(
+    texture,
+  );
+
+  bridge.attachment = { name: 0, type: 0 };
+  ctx.framebufferTexture2D(framebufferTarget, color0, texture2d, null, 0);
+  expect(ctx.getFramebufferAttachmentParameter(framebufferTarget, color0, objectName)).toBeNull();
+  expect(ctx.getFramebufferAttachmentParameter(framebufferTarget, color0, objectType)).toBe(none);
+
+  // Deleting while the framebuffer is bound detaches it immediately.
+  const boundTexture = ctx.createTexture();
+  if (!boundTexture) throw new Error("object creation failed");
+  ctx.framebufferTexture2D(framebufferTarget, color0, texture2d, boundTexture, 0);
+  ctx.deleteTexture(boundTexture);
+  expect(ctx.getFramebufferAttachmentParameter(framebufferTarget, color0, objectName)).toBeNull();
+  expect(ctx.getFramebufferAttachmentParameter(framebufferTarget, color0, objectType)).toBe(none);
+
+  // Renderbuffer attachments follow the same rule.
+  const renderbuffer = ctx.createRenderbuffer();
+  if (!renderbuffer) throw new Error("object creation failed");
+  ctx.framebufferRenderbuffer(framebufferTarget, color0, renderbufferKind, renderbuffer);
+  ctx.bindFramebuffer(framebufferTarget, null);
+  ctx.deleteRenderbuffer(renderbuffer);
+  expect(ctx.isRenderbuffer(renderbuffer)).toBe(false);
+  ctx.bindFramebuffer(framebufferTarget, framebuffer);
+  expect(ctx.getFramebufferAttachmentParameter(framebufferTarget, color0, objectName)).toBe(
+    renderbuffer,
+  );
+  expect(ctx.getFramebufferAttachmentParameter(framebufferTarget, color0, objectType)).toBe(
+    renderbufferKind,
+  );
+
+  // Default framebuffer queries pass straight through to the backend.
+  ctx.bindFramebuffer(framebufferTarget, null);
+  bridge.attachment = { name: 0, type: constant(ctx, "FRAMEBUFFER_DEFAULT") };
+  expect(
+    ctx.getFramebufferAttachmentParameter(
+      framebufferTarget,
+      constant(ctx, "BACK"),
+      objectType,
+    ),
+  ).toBe(constant(ctx, "FRAMEBUFFER_DEFAULT"));
+});
+
+it("keeps getBufferSubData bound to the recreated copy-write buffer", () => {
+  const gl = context();
+  const copyRead = constant(gl, "COPY_READ_BUFFER");
+  const copyWrite = constant(gl, "COPY_WRITE_BUFFER");
+  const staticDraw = constant(gl, "STATIC_DRAW");
+  const streamRead = constant(gl, "STREAM_READ");
+  const invalidOperation = constant(gl, "INVALID_OPERATION");
+  const noError = constant(gl, "NO_ERROR");
+  const source = gl.createBuffer();
+  const destination = gl.createBuffer();
+  if (!source || !destination) throw new Error("buffer creation failed");
+  const out = new Uint8Array(8);
+
+  gl.bindBuffer(copyRead, source);
+  gl.bufferData(copyRead, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), staticDraw);
+  gl.bindBuffer(copyWrite, destination);
+  gl.bufferData(copyWrite, 8, streamRead);
+  gl.copyBufferSubData(copyRead, copyWrite, 0, 0, 8);
+  bridge.bufferSubData = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  gl.getBufferSubData(copyWrite, 0, out);
+  expect(gl.getError()).toBe(noError);
+  expect([...out]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+
+  gl.deleteBuffer(destination);
+  bridge.bufferSubData = new Uint8Array(0);
+  gl.getBufferSubData(copyWrite, 0, out);
+  expect(gl.getError()).toBe(invalidOperation);
+
+  const recreated = gl.createBuffer();
+  if (!recreated) throw new Error("buffer creation failed");
+  gl.bindBuffer(copyWrite, recreated);
+  gl.bufferData(copyWrite, 8, streamRead);
+  bridge.bufferSubData = new Uint8Array(8);
+  out.fill(9);
+  gl.getBufferSubData(copyWrite, 0, out);
+  expect(gl.getError()).toBe(noError);
+  expect([...out]).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+});
+
+it("matches WPT idlharness WebGL prototypes, constants, and operation lengths", () => {
+  expect(Object.getPrototypeOf(WebGLRenderingContext)).toBe(Function.prototype);
+  expect(Object.getPrototypeOf(WebGL2RenderingContext)).toBe(Function.prototype);
+  expect(Reflect.get(WebGLRenderingContext, "RGBA8")).toBe(0x8058);
+  expect(Reflect.get(WebGLRenderingContext.prototype, "RGBA8")).toBe(0x8058);
+  expect(WebGLRenderingContext.length).toBe(0);
+  expect(WebGL2RenderingContext.length).toBe(0);
+  expect(WebGLContextEvent.length).toBe(1);
+  expect(WebGLBuffer.prototype instanceof WebGLObject).toBe(true);
+
+  const expected: [string, number][] = [
+    ["bufferData", 3],
+    ["compressedTexImage2D", 7],
+    ["compressedTexSubImage2D", 8],
+    ["drawingBufferStorage", 3],
+    ["texImage2D", 6],
+    ["texSubImage2D", 7],
+  ];
+  for (const [name, length] of expected) {
+    expect(Reflect.get(WebGLRenderingContext.prototype, name)).toHaveProperty("length", length);
+    expect(Reflect.get(WebGL2RenderingContext.prototype, name)).toHaveProperty("length", length);
+  }
+  const webgl2Expected: [string, number][] = [
+    ["compressedTexImage3D", 8],
+    ["compressedTexSubImage3D", 10],
+    ["texImage3D", 10],
+    ["texSubImage3D", 11],
+  ];
+  for (const [name, length] of webgl2Expected) {
+    expect(Reflect.get(WebGL2RenderingContext.prototype, name)).toHaveProperty("length", length);
+  }
+});
+
+it("exports WebGLObject from buildDocument", () => {
+  // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- partial DomHandle fixture.
+  const dom = { documentNodeId: () => 0 } as unknown as Parameters<typeof buildDocument>[0];
+  const built = buildDocument(dom, {
+    pageUrl: "https://example.test/webgl",
+    initialCookieString: "",
+  });
+  expect(built.WebGLObject).toBe(WebGLObject);
+});
+
+it("encodes sampleCoverage and reads coverage state from the bridge", () => {
+  const encoded = encode((ctx) => ctx.sampleCoverage(0.25, true));
+  expect(encoded).toHaveLength(9);
+  expect(encoded[0]).toBe(WEBGL_CMD_OP.SAMPLE_COVERAGE);
+  const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+  expect(view.getFloat32(1, true)).toBe(0.25);
+  expect(view.getUint32(5, true)).toBe(1);
+
+  // Negative control: falsy invert values encode zero.
+  expect(encode((ctx) => ctx.sampleCoverage(0, 0))).toEqual(
+    Uint8Array.from([WEBGL_CMD_OP.SAMPLE_COVERAGE, 0, 0, 0, 0, 0, 0, 0, 0]),
+  );
+
+  const gl = context();
+  const valuePname = constant(gl, "SAMPLE_COVERAGE_VALUE");
+  const invertPname = constant(gl, "SAMPLE_COVERAGE_INVERT");
+  bridge.getParameter = (_nodeId, pname) => (pname === valuePname ? 0.5 : pname === invertPname);
+  expect(gl.getParameter(valuePname)).toBe(0.5);
+  expect(gl.getParameter(invertPname)).toBe(true);
+  bridge.getParameter = (_nodeId, pname) => (pname === valuePname ? 0 : false);
+  expect(gl.getParameter(valuePname)).toBe(0);
+  expect(gl.getParameter(invertPname)).toBe(false);
+});
+
+it("validates active uniform and attribute queries and program state", () => {
+  const gl = context();
+  const unlinked = gl.createProgram();
+  const program = createLinkedProgram(gl);
+  const deleted = createLinkedProgram(gl);
+  const foreign = createLinkedProgram(webgl1Context());
+  if (!unlinked) throw new Error("program creation failed");
+  const invalidValue = constant(gl, "INVALID_VALUE");
+  const invalidOperation = constant(gl, "INVALID_OPERATION");
+  const noError = constant(gl, "NO_ERROR");
+
+  const uniformType = constant(gl, "FLOAT_VEC4");
+  const uniformCalls: number[] = [];
+  bridge.getActiveUniform = (_nodeId, _program, index) => {
+    uniformCalls.push(index);
+    return index === 0 ? { name: "u_color", size: 1, type: uniformType } : null;
+  };
+  const uniform = gl.getActiveUniform(program, 0);
+  expect(uniform?.name).toBe("u_color");
+  expect(uniform?.size).toBe(1);
+  expect(uniform?.type).toBe(uniformType);
+  expect(gl.getError()).toBe(noError);
+  expect(uniformCalls).toEqual([0]);
+
+  expect(gl.getActiveUniform(program, 1)).toBeNull();
+  expect(gl.getError()).toBe(invalidValue);
+  expect(gl.getActiveUniform(program, -1)).toBeNull();
+  expect(gl.getError()).toBe(invalidValue);
+  expect(gl.getActiveUniform(unlinked, 0)).toBeNull();
+  expect(gl.getError()).toBe(invalidValue);
+  expect(gl.getActiveUniform(foreign, 0)).toBeNull();
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.deleteProgram(deleted);
+  expect(gl.getActiveUniform(deleted, 0)).toBeNull();
+  expect(gl.getError()).toBe(invalidValue);
+  expect(() => gl.getActiveUniform(null, 0)).toThrow(TypeError);
+  expect(gl.getError()).toBe(noError);
+  expect(uniformCalls).toEqual([0, 1]);
+
+  const attribType = constant(gl, "FLOAT_VEC2");
+  const attribCalls: number[] = [];
+  bridge.getActiveAttrib = (_nodeId, _program, index) => {
+    attribCalls.push(index);
+    return index === 0 ? { name: "a_pos", size: 1, type: attribType } : null;
+  };
+  const attrib = gl.getActiveAttrib(program, 0);
+  expect(attrib?.name).toBe("a_pos");
+  expect(attrib?.type).toBe(attribType);
+  expect(gl.getError()).toBe(noError);
+
+  expect(gl.getActiveAttrib(program, 1)).toBeNull();
+  expect(gl.getError()).toBe(invalidValue);
+  expect(gl.getActiveAttrib(program, -1)).toBeNull();
+  expect(gl.getError()).toBe(invalidValue);
+  expect(gl.getActiveAttrib(unlinked, 0)).toBeNull();
+  expect(gl.getError()).toBe(invalidValue);
+  expect(gl.getActiveAttrib(foreign, 0)).toBeNull();
+  expect(gl.getError()).toBe(invalidOperation);
+  expect(gl.getActiveAttrib(deleted, 0)).toBeNull();
+  expect(gl.getError()).toBe(invalidValue);
+  expect(() => gl.getActiveAttrib(null, 0)).toThrow(TypeError);
+  expect(gl.getError()).toBe(noError);
+  expect(attribCalls).toEqual([0, 1]);
+});
+
+it("tracks element array and vertex array bindings across VAO switches and deletes", () => {
+  const gl = context();
+  const elementArrayBuffer = constant(gl, "ELEMENT_ARRAY_BUFFER");
+  const elementArrayBinding = constant(gl, "ELEMENT_ARRAY_BUFFER_BINDING");
+  const vertexArrayBinding = constant(gl, "VERTEX_ARRAY_BINDING");
+  const defaultBuffer = gl.createBuffer();
+  const vaoA = gl.createVertexArray();
+  const bufferA = gl.createBuffer();
+  const vaoB = gl.createVertexArray();
+  const bufferB = gl.createBuffer();
+  if (!defaultBuffer || !vaoA || !bufferA || !vaoB || !bufferB) {
+    throw new Error("object creation failed");
+  }
+
+  const KIND_BUFFER = 1;
+  const KIND_VERTEX_ARRAY = 7;
+  let boundVao = 0;
+  const elementByVao = new Map<number, number>();
+
+  bridge.getParameter = (_nodeId, pname) => {
+    if (pname === vertexArrayBinding) return boundVao;
+    if (pname === elementArrayBinding) return elementByVao.get(boundVao) ?? 0;
+    return 0;
+  };
+  bridge.onExec = (bytes) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    for (let at = 0; at < bytes.length; ) {
+      const op = bytes[at];
+      if (op === WEBGL_CMD_OP.BIND_VERTEX_ARRAY) {
+        boundVao = view.getUint32(at + 1, true);
+        at += 5;
+      } else if (op === WEBGL_CMD_OP.BIND_BUFFER) {
+        const target = view.getUint32(at + 1, true);
+        const id = view.getUint32(at + 5, true);
+        if (target === elementArrayBuffer) elementByVao.set(boundVao, id);
+        at += 9;
+      } else {
+        throw new Error(`unexpected opcode ${op}`);
+      }
+    }
+  };
+  bridge.onDelete = (kind, id) => {
+    if (kind === KIND_BUFFER && (elementByVao.get(boundVao) ?? 0) === id) {
+      elementByVao.set(boundVao, 0);
+    }
+    if (kind === KIND_VERTEX_ARRAY && boundVao === id) boundVao = 0;
+  };
+
+  gl.bindVertexArray(vaoA);
+  gl.bindBuffer(elementArrayBuffer, bufferA);
+  expect(gl.getParameter(elementArrayBinding)).toBe(bufferA);
+  gl.bindVertexArray(vaoB);
+  expect(gl.getParameter(elementArrayBinding)).toBeNull();
+  gl.bindBuffer(elementArrayBuffer, bufferB);
+  expect(gl.getParameter(elementArrayBinding)).toBe(bufferB);
+  gl.bindVertexArray(vaoA);
+  expect(gl.getParameter(elementArrayBinding)).toBe(bufferA);
+
+  // Deleting clears the binding in the active VAO but not in the inactive one.
+  gl.deleteBuffer(bufferA);
+  expect(gl.getParameter(elementArrayBinding)).toBeNull();
+  gl.deleteBuffer(bufferB);
+  expect(gl.getParameter(elementArrayBinding)).toBeNull();
+  gl.bindVertexArray(vaoB);
+  expect(gl.getParameter(elementArrayBinding)).toBe(bufferB);
+  expect(gl.isBuffer(bufferB)).toBe(false);
+
+  // Deleting the bound VAO restores the default VAO and its element buffer binding.
+  gl.bindVertexArray(null);
+  gl.bindBuffer(elementArrayBuffer, defaultBuffer);
+  expect(gl.getParameter(elementArrayBinding)).toBe(defaultBuffer);
+  gl.bindVertexArray(vaoA);
+  expect(gl.getParameter(vertexArrayBinding)).toBe(vaoA);
+  expect(gl.getParameter(elementArrayBinding)).toBeNull();
+  gl.deleteVertexArray(vaoA);
+  expect(gl.getParameter(vertexArrayBinding)).toBeNull();
+  expect(gl.getParameter(elementArrayBinding)).toBe(defaultBuffer);
 });

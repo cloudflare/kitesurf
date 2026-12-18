@@ -2227,6 +2227,7 @@ export function installGlobals(
     if (built.WebGLRenderingContext) ksGlobal.WebGLRenderingContext = built.WebGLRenderingContext;
     if (built.WebGL2RenderingContext)
       ksGlobal.WebGL2RenderingContext = built.WebGL2RenderingContext;
+    if (built.WebGLObject) ksGlobal.WebGLObject = built.WebGLObject;
     if (built.WebGLBuffer) ksGlobal.WebGLBuffer = built.WebGLBuffer;
     if (built.WebGLTexture) ksGlobal.WebGLTexture = built.WebGLTexture;
     if (built.WebGLFramebuffer) ksGlobal.WebGLFramebuffer = built.WebGLFramebuffer;
@@ -5727,6 +5728,7 @@ export function installGlobals(
       "EventTarget",
       "WebGLRenderingContext",
       "WebGL2RenderingContext",
+      "WebGLObject",
       "WebGLBuffer",
       "WebGLTexture",
       "WebGLFramebuffer",

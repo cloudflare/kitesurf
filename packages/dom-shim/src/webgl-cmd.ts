@@ -98,6 +98,7 @@ export const WEBGL_CMD_OP = {
   END_TRANSFORM_FEEDBACK: 87,
   PAUSE_TRANSFORM_FEEDBACK: 88,
   RESUME_TRANSFORM_FEEDBACK: 89,
+  SAMPLE_COVERAGE: 90,
 } as const;
 
 /** Flush threshold: a batch never grows past this, so one frame's commands stay bounded. */
@@ -1344,5 +1345,11 @@ export class WebGlCmdBuf {
 
   resumeTransformFeedback(): void {
     this.#op(WEBGL_CMD_OP.RESUME_TRANSFORM_FEEDBACK);
+  }
+
+  sampleCoverage(value: number, invert: boolean): void {
+    this.#op(WEBGL_CMD_OP.SAMPLE_COVERAGE);
+    this.#f32(value);
+    this.#u32(invert ? 1 : 0);
   }
 }
