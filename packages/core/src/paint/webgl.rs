@@ -953,7 +953,7 @@ fn decoded_image(
         el.name.local.eq_ignore_ascii_case(&local_name!("img"))
             || el.name.local.eq_ignore_ascii_case(&local_name!("canvas"))
     };
-    let (is_canvas, detached, canvas_dims) = {
+    let (is_canvas, canvas_dims) = {
         let doc = handle.doc.try_borrow().ok()?;
         let node = doc.get_node(internal_id)?;
         let element = node.element_data().filter(is_source)?;
@@ -971,7 +971,7 @@ fn decoded_image(
                     .unwrap_or(150),
             )
         });
-        (is_canvas, node.parent_id().is_none(), canvas_dims)
+        (is_canvas, canvas_dims)
     };
     // A <canvas> source may have no presented image yet, so read its live
     // backing store instead. The borrow drops before the caller takes webgl.
@@ -1035,26 +1035,9 @@ fn decoded_image(
         }
         image.data.clone()
     };
-    // A detached <img> is only ever a texture source, so decode it for this
-    // upload alone instead of retaining a second RGBA copy in the document.
-    if detached {
-        return decode_transient(&encoded);
-    }
-    {
-        let mut doc = handle.doc.try_borrow_mut().ok()?;
-        doc.kitesurf_materialize_node_image(internal_id, MAX_CANVAS_DIM);
-    }
-    let doc = handle.doc.try_borrow().ok()?;
-    let node = doc.get_node(internal_id)?;
-    let image = node.element_data().filter(is_source)?.raster_image_data()?;
-    if image.encoded {
-        return None;
-    }
-    Some((
-        image.width,
-        image.height,
-        DecodedPixels::Blob(image.data.clone()),
-    ))
+    // Decode encoded <img> bytes directly so EXIF orientation and 16-bit channels
+    // are preserved without materializing a second copy into the document.
+    decode_transient(&encoded)
 }
 
 /// A `getActiveUniform`/`getActiveAttrib` entry.

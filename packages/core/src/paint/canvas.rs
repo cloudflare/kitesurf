@@ -22,12 +22,12 @@ const MAX_DECODE_DIM: u32 = 4096;
 /// Decoded pixel cap (4096 × 2048 = 32 MiB RGBA8) that fits the isolate budget.
 const MAX_DECODE_PIXELS: u64 = 4096 * 2048;
 
-// Decodes encoded image bytes into `[rgba8..., width_le, height_le]` for the
-// page shim. Header dimensions are checked before decoding so a decode bomb
-// allocates no pixels; the 8-byte trailer avoids a second full-size Vec.
+// Decodes encoded image bytes into oriented RGBA8 pixels, clamping to `max_dim`
+// when larger than the caller's canvas limit. Header dimensions are checked
+// before decoding so a decode bomb allocates no pixels.
 #[cold]
 #[inline(never)]
-fn decode_image_bytes_inner(bytes: &[u8]) -> Option<Vec<u8>> {
+fn decode_oriented_rgba(bytes: &[u8], max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -76,7 +76,27 @@ fn decode_image_bytes_inner(bytes: &[u8]) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let mut raw = rgba.into_raw();
+    if out_w > max_dim || out_h > max_dim {
+        let scale = (max_dim as f64) / (out_w.max(out_h) as f64);
+        let scaled_w = ((out_w as f64) * scale).round().max(1.0) as u32;
+        let scaled_h = ((out_h as f64) * scale).round().max(1.0) as u32;
+        let resized = image::imageops::resize(
+            &rgba,
+            scaled_w,
+            scaled_h,
+            image::imageops::FilterType::Triangle,
+        );
+        return Some((scaled_w, scaled_h, resized.into_raw()));
+    }
+    Some((out_w, out_h, rgba.into_raw()))
+}
+
+// Decodes encoded image bytes into `[rgba8..., width_le, height_le]` for the
+// page shim; the 8-byte trailer avoids a second full-size Vec.
+#[cold]
+#[inline(never)]
+fn decode_image_bytes_inner(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (out_w, out_h, mut raw) = decode_oriented_rgba(bytes, MAX_DECODE_DIM)?;
     raw.extend_from_slice(&out_w.to_le_bytes());
     raw.extend_from_slice(&out_h.to_le_bytes());
     Some(raw)
@@ -199,34 +219,31 @@ impl DomHandle {
         };
         let mut resolve = |id: u32| -> Option<ResolvedImage> {
             let internal_id = node_handles.borrow().resolve(id)?;
-            {
-                let needs_decode = {
-                    let doc = doc_cell.try_borrow().ok()?;
-                    doc.get_node(internal_id)
-                        .and_then(|n| n.element_data())
-                        .filter(is_img)
-                        .and_then(|el| el.raster_image_data())
-                        .is_some_and(|img| img.encoded)
-                };
-                if needs_decode {
-                    let mut doc = doc_cell.try_borrow_mut().ok()?;
-                    doc.kitesurf_materialize_node_image(
-                        internal_id,
-                        crate::paint::canvas2d::MAX_CANVAS_DIM,
-                    );
+            let encoded = {
+                let doc = doc_cell.try_borrow().ok()?;
+                let node = doc.get_node(internal_id)?;
+                let el = node.element_data().filter(is_img_or_canvas)?;
+                let img = el.raster_image_data()?;
+                if !img.encoded {
+                    return Some(ResolvedImage {
+                        width: img.width,
+                        height: img.height,
+                        rgba: img.data.clone(),
+                    });
                 }
-            }
-            let doc = doc_cell.try_borrow().ok()?;
-            let node = doc.get_node(internal_id)?;
-            let el = node.element_data().filter(is_img_or_canvas)?;
-            let img = el.raster_image_data()?;
-            if img.encoded {
-                return None;
-            }
+                if !is_img(&el) {
+                    return None;
+                }
+                img.data.clone()
+            };
+            // Decode encoded <img> bytes with EXIF orientation applied instead of
+            // materializing unoriented pixels into the document.
+            let (width, height, raw) =
+                decode_oriented_rgba(encoded.data(), crate::paint::canvas2d::MAX_CANVAS_DIM)?;
             Some(ResolvedImage {
-                width: img.width,
-                height: img.height,
-                rgba: img.data.clone(),
+                width,
+                height,
+                rgba: peniko::Blob::new(Arc::new(raw)),
             })
         };
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
