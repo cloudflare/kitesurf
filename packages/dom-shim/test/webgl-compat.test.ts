@@ -126,6 +126,9 @@ const bridge = vi.hoisted(() => ({
   getUniformLocation: undefined as
     | ((nodeId: number, program: number, name: string) => number)
     | undefined,
+  getAttribLocation: undefined as
+    | ((nodeId: number, program: number, name: string) => number)
+    | undefined,
   uniformLocationCalls: [] as [number, number, string][],
   deleteResult: undefined as boolean | undefined,
   transformFeedbackVaryings: [] as { program: number; varyings: string[]; mode: number }[],
@@ -136,6 +139,36 @@ const bridge = vi.hoisted(() => ({
   beginQueryCalls: [] as number[],
   endQueryCalls: [] as number[],
   queryResult: 0,
+  getUniformIndices: undefined as
+    | ((nodeId: number, program: number, namesJoined: string) => Uint32Array | null)
+    | undefined,
+  getActiveUniformBlockParameter: undefined as
+    | ((nodeId: number, program: number, blockIndex: number, pname: number) => unknown)
+    | undefined,
+  getActiveUniforms: undefined as
+    | ((
+        nodeId: number,
+        program: number,
+        indices: Uint32Array,
+        pname: number,
+      ) => Array<number | boolean> | null)
+    | undefined,
+  getFragDataLocation: undefined as
+    | ((nodeId: number, program: number, name: string) => number)
+    | undefined,
+  readPixelsInto: undefined as
+    | ((
+        nodeId: number,
+        x: number,
+        y: number,
+        width: number,
+        height: number,
+        format: number,
+        type: number,
+        dst: Uint8Array,
+      ) => number)
+    | undefined,
+  readPixelsToPboCalls: [] as number[][],
 }));
 
 vi.mock("../src/state.js", async (importOriginal) => {
@@ -273,6 +306,61 @@ vi.mock("../src/state.js", async (importOriginal) => {
           return code;
         },
         webglReadPixels: () => bridge.readPixels.slice(),
+        webglReadPixelsInto: (
+          nodeId: number,
+          x: number,
+          y: number,
+          width: number,
+          height: number,
+          format: number,
+          type: number,
+          dst: Uint8Array,
+        ) => {
+          if (bridge.readPixelsInto) {
+            return bridge.readPixelsInto(nodeId, x, y, width, height, format, type, dst);
+          }
+          const n = Math.min(bridge.readPixels.length, dst.length);
+          dst.set(bridge.readPixels.subarray(0, n));
+          return n;
+        },
+        webglReadPixelsToPbo: (
+          nodeId: number,
+          x: number,
+          y: number,
+          width: number,
+          height: number,
+          format: number,
+          type: number,
+          offset: number,
+        ) => {
+          bridge.readPixelsToPboCalls.push([nodeId, x, y, width, height, format, type, offset]);
+        },
+        webglGetUniformIndices: (nodeId: number, program: number, namesJoined: string) =>
+          bridge.getUniformIndices
+            ? bridge.getUniformIndices(nodeId, program, namesJoined)
+            : new Uint32Array(0),
+        webglGetActiveUniformBlockParameter: (
+          nodeId: number,
+          program: number,
+          blockIndex: number,
+          pname: number,
+        ) =>
+          bridge.getActiveUniformBlockParameter
+            ? bridge.getActiveUniformBlockParameter(nodeId, program, blockIndex, pname)
+            : null,
+        webglGetActiveUniforms: (
+          nodeId: number,
+          program: number,
+          indices: Uint32Array,
+          pname: number,
+        ) =>
+          bridge.getActiveUniforms
+            ? bridge.getActiveUniforms(nodeId, program, indices, pname)
+            : null,
+        webglGetFragDataLocation: (nodeId: number, program: number, name: string) =>
+          bridge.getFragDataLocation
+            ? bridge.getFragDataLocation(nodeId, program, name)
+            : -1,
         webglGetBufferSubData: (
           _nodeId: number,
           _target: number,
@@ -352,6 +440,8 @@ vi.mock("../src/state.js", async (importOriginal) => {
           bridge.bufferParameterCalls.push([nodeId, target, pname]);
           return bridge.getBufferParameter ? bridge.getBufferParameter(nodeId, target, pname) : 0;
         },
+        webglGetAttribLocation: (nodeId: number, program: number, name: string) =>
+          bridge.getAttribLocation ? bridge.getAttribLocation(nodeId, program, name) : 0,
         webglGetShaderParameter: () => 0,
         get webglGetProgramParameter() {
           return bridge.getProgramParameter ?? (() => 0);
@@ -421,7 +511,7 @@ class BoaBuffer implements ArrayLike<number> {
 }
 
 function unwrapTo(store: Uint8Array, proxy: BoaBuffer): void {
-  bridge.unwrap = (value) => (value === proxy ? store : undefined);
+  bridge.unwrap = (value) => (value === proxy ? store.slice() : undefined);
 }
 
 function writeTo(store: Uint8Array, proxy: BoaBuffer): void {
@@ -659,6 +749,7 @@ beforeEach(() => {
   bridge.deleteCalls.length = 0;
   bridge.getUniformLocation = undefined;
   bridge.uniformLocationCalls.length = 0;
+  bridge.getAttribLocation = undefined;
   bridge.deleteResult = undefined;
   bridge.transformFeedbackVaryings.length = 0;
   bridge.transformFeedbackVaryingInfo = undefined;
@@ -666,6 +757,12 @@ beforeEach(() => {
   bridge.beginQueryCalls.length = 0;
   bridge.endQueryCalls.length = 0;
   bridge.queryResult = 0;
+  bridge.getUniformIndices = undefined;
+  bridge.getActiveUniformBlockParameter = undefined;
+  bridge.getActiveUniforms = undefined;
+  bridge.getFragDataLocation = undefined;
+  bridge.readPixelsInto = undefined;
+  bridge.readPixelsToPboCalls.length = 0;
   boaStores.length = 0;
   boaTraps = 0;
   copyCalls = 0;
@@ -903,6 +1000,10 @@ it("writes getBufferSubData bytes into a Boa proxy's backing store", () => {
   writeTo(store, proxy);
   bridge.bufferSubData = new Uint8Array([5, 6, 7]);
   const ctx = context();
+  const buffer = ctx.createBuffer();
+  if (!buffer) throw new Error("buffer creation failed");
+  ctx.bindBuffer(34962, buffer);
+  ctx.bufferData(34962, new Uint8Array(8), 0x88e4);
 
   ctx.getBufferSubData(34962, 0, proxy, 2, 3);
 
@@ -1079,19 +1180,22 @@ it("copies a framebuffer region into a 3D texture through the bridge", () => {
   expect(bridge.copyTexSubImage3D).toEqual([[0x806f, 1, 2, 3, 4, 5, 6, 7, 8]]);
 });
 
-it("reports default-block uniform values instead of null", () => {
+it("forwards uniform block reflection queries to the bridge", () => {
   const gl2 = context();
+  const program = createLinkedProgram(gl2);
   const offset = constant(gl2, "UNIFORM_OFFSET");
   const blockIndex = constant(gl2, "UNIFORM_BLOCK_INDEX");
   const arrayStride = constant(gl2, "UNIFORM_ARRAY_STRIDE");
   const matrixStride = constant(gl2, "UNIFORM_MATRIX_STRIDE");
   const rowMajor = constant(gl2, "UNIFORM_IS_ROW_MAJOR");
 
-  expect(gl2.getActiveUniforms(null, [0, 1], offset)).toEqual([-1, -1]);
-  expect(gl2.getActiveUniforms(null, [0, 1], blockIndex)).toEqual([-1, -1]);
-  expect(gl2.getActiveUniforms(null, [0, 1], arrayStride)).toEqual([-1, -1]);
-  expect(gl2.getActiveUniforms(null, [0, 1], matrixStride)).toEqual([-1, -1]);
-  expect(gl2.getActiveUniforms(null, [0, 1], rowMajor)).toEqual([false, false]);
+  bridge.getActiveUniforms = (_nodeId, _program, indices, pname) =>
+    Array.from(indices, () => (pname === rowMajor ? false : -1));
+  expect(gl2.getActiveUniforms(program, [0, 1], offset)).toEqual([-1, -1]);
+  expect(gl2.getActiveUniforms(program, [0, 1], blockIndex)).toEqual([-1, -1]);
+  expect(gl2.getActiveUniforms(program, [0, 1], arrayStride)).toEqual([-1, -1]);
+  expect(gl2.getActiveUniforms(program, [0, 1], matrixStride)).toEqual([-1, -1]);
+  expect(gl2.getActiveUniforms(program, [0, 1], rowMajor)).toEqual([false, false]);
 
   const activeUniforms = constant(gl2, "UNIFORM_BLOCK_ACTIVE_UNIFORMS");
   const dataSize = constant(gl2, "UNIFORM_BLOCK_DATA_SIZE");
@@ -1100,12 +1204,19 @@ it("reports default-block uniform values instead of null", () => {
   const vertexShader = constant(gl2, "UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER");
   const fragmentShader = constant(gl2, "UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER");
 
-  expect(gl2.getActiveUniformBlockParameter(null, 0, activeUniforms)).toBe(0);
-  expect(gl2.getActiveUniformBlockParameter(null, 0, dataSize)).toBe(0);
-  expect(gl2.getActiveUniformBlockParameter(null, 0, binding)).toBe(0);
-  expect(gl2.getActiveUniformBlockParameter(null, 0, indices)).toEqual(new Uint32Array(0));
-  expect(gl2.getActiveUniformBlockParameter(null, 0, vertexShader)).toBe(true);
-  expect(gl2.getActiveUniformBlockParameter(null, 0, fragmentShader)).toBe(true);
+  const expected = new Map<number, unknown>([
+    [activeUniforms, 0],
+    [dataSize, 0],
+    [binding, 0],
+    [indices, new Uint32Array(0)],
+    [vertexShader, true],
+    [fragmentShader, true],
+  ]);
+  bridge.getActiveUniformBlockParameter = (_nodeId, _program, _index, pname) =>
+    expected.get(pname) ?? null;
+  for (const [pname, value] of expected) {
+    expect(gl2.getActiveUniformBlockParameter(program, 0, pname)).toEqual(value);
+  }
 });
 
 it("registers a live context with the Boa fast path and answers its callbacks", () => {
@@ -4244,4 +4355,703 @@ it("defers query result availability until a later task", () => {
     vi.clearAllTimers();
     vi.useRealTimers();
   }
+});
+
+it("exposes the complete WebGL 2 constants and omits removed enums", () => {
+  const gl2 = context();
+  const gl1 = webgl1Context();
+  const expected: [string, number][] = [
+    ["SAMPLER_2D_SHADOW", 0x8b62],
+    ["FRAMEBUFFER_DEFAULT", 0x8218],
+    ["UNSIGNED_NORMALIZED", 0x8c17],
+    ["MAX_COLOR_ATTACHMENTS", 0x8cdf],
+    ["SAMPLER_2D_ARRAY_SHADOW", 0x8dc4],
+    ["SAMPLER_CUBE_SHADOW", 0x8dc5],
+    ["INT_SAMPLER_2D", 0x8dca],
+    ["UNSIGNED_INT_SAMPLER_2D", 0x8dd2],
+  ];
+  for (const [name, value] of expected) {
+    expect(Reflect.get(WebGL2RenderingContext, name)).toBe(value);
+    expect(Reflect.get(gl2, name)).toBe(value);
+    expect(Reflect.get(WebGLRenderingContext, name)).toBeUndefined();
+    expect(Reflect.get(gl1, name)).toBeUndefined();
+  }
+  for (const name of [
+    "INFO_LOG_LENGTH",
+    "UNIFORM_NAME_LENGTH",
+    "STENCIL_INDEX1",
+    "STENCIL_INDEX4",
+    "STENCIL_INDEX16",
+    "MAX_TRANSFORM_FEEDBACK_BUFFERS",
+  ]) {
+    expect(Reflect.get(WebGL2RenderingContext, name)).toBeUndefined();
+    expect(name in gl2).toBe(false);
+  }
+});
+
+it("hides OES_texture_half_float_linear from WebGL 2 only", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  expect(gl1.getSupportedExtensions()).toContain("OES_texture_half_float_linear");
+  expect(gl1.getExtension("OES_texture_half_float_linear")).not.toBeNull();
+  expect(gl2.getSupportedExtensions()).not.toContain("OES_texture_half_float_linear");
+  expect(gl2.getExtension("OES_texture_half_float_linear")).toBeNull();
+  expect(gl2.getExtension("oes_texture_half_float_linear")).toBeNull();
+  expect(gl2.getExtension("OES_texture_float_linear")).not.toBeNull();
+});
+
+it("gives both context prototypes the plain Object prototype chain", () => {
+  expect(Object.getPrototypeOf(WebGLRenderingContext.prototype)).toBe(Object.prototype);
+  expect(Object.getPrototypeOf(WebGL2RenderingContext.prototype)).toBe(Object.prototype);
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  expect(gl1).toBeInstanceOf(WebGLRenderingContext);
+  expect(gl1).not.toBeInstanceOf(WebGL2RenderingContext);
+  expect(gl2).toBeInstanceOf(WebGL2RenderingContext);
+  expect(gl2).not.toBeInstanceOf(WebGLRenderingContext);
+  expect(typeof gl2.drawArrays).toBe("function");
+  expect(typeof gl2.getSamplerParameter).toBe("function");
+  expect("getSamplerParameter" in gl1).toBe(false);
+});
+
+it("clears every buffer binding when a buffer is deleted", () => {
+  const gl = context();
+  const arrayBuffer = constant(gl, "ARRAY_BUFFER");
+  const uniformBuffer = constant(gl, "UNIFORM_BUFFER");
+  const copyRead = constant(gl, "COPY_READ_BUFFER");
+  const copyWrite = constant(gl, "COPY_WRITE_BUFFER");
+  const pixelPack = constant(gl, "PIXEL_PACK_BUFFER");
+  const pixelUnpack = constant(gl, "PIXEL_UNPACK_BUFFER");
+  const tfBuffer = constant(gl, "TRANSFORM_FEEDBACK_BUFFER");
+  const bufferBinding = constant(gl, "VERTEX_ATTRIB_ARRAY_BUFFER_BINDING");
+  const invalidOperation = constant(gl, "INVALID_OPERATION");
+  const buffer = gl.createBuffer();
+  if (!buffer) throw new Error("buffer creation failed");
+  gl.bindBuffer(arrayBuffer, buffer);
+  gl.bindBuffer(uniformBuffer, buffer);
+  gl.bindBuffer(copyRead, buffer);
+  gl.bindBuffer(copyWrite, buffer);
+  gl.bindBuffer(pixelPack, buffer);
+  gl.bindBuffer(pixelUnpack, buffer);
+  gl.bindBuffer(tfBuffer, buffer);
+  gl.vertexAttribPointer(0, 1, constant(gl, "FLOAT"), false, 0, 0);
+  expect(gl.getVertexAttrib(0, bufferBinding)).toBe(buffer);
+
+  gl.deleteBuffer(buffer);
+
+  expect(gl.isBuffer(buffer)).toBe(false);
+  expect(gl.getVertexAttrib(0, bufferBinding)).toBeNull();
+  expect(gl.getParameter(constant(gl, "ARRAY_BUFFER_BINDING"))).toBeNull();
+  expect(gl.getParameter(constant(gl, "UNIFORM_BUFFER_BINDING"))).toBeNull();
+  expect(gl.getParameter(constant(gl, "COPY_READ_BUFFER_BINDING"))).toBeNull();
+  expect(gl.getParameter(constant(gl, "COPY_WRITE_BUFFER_BINDING"))).toBeNull();
+  expect(gl.getParameter(constant(gl, "PIXEL_PACK_BUFFER_BINDING"))).toBeNull();
+  expect(gl.getParameter(constant(gl, "PIXEL_UNPACK_BUFFER_BINDING"))).toBeNull();
+  expect(gl.getParameter(constant(gl, "TRANSFORM_FEEDBACK_BUFFER_BINDING"))).toBeNull();
+  gl.bindBuffer(uniformBuffer, buffer);
+  expect(gl.getError()).toBe(invalidOperation);
+
+  const element = gl.createBuffer();
+  if (!element) throw new Error("buffer creation failed");
+  gl.bindBuffer(constant(gl, "ELEMENT_ARRAY_BUFFER"), element);
+  gl.deleteBuffer(element);
+  expect(gl.getParameter(constant(gl, "ELEMENT_ARRAY_BUFFER_BINDING"))).toBeNull();
+  expect(gl.isBuffer(element)).toBe(false);
+});
+
+it("keeps deleted attached shaders and the current deleted program alive until released", () => {
+  const gl = context();
+  const vertexShader = gl.createShader(constant(gl, "VERTEX_SHADER"));
+  const fragmentShader = gl.createShader(constant(gl, "FRAGMENT_SHADER"));
+  const program = gl.createProgram();
+  if (!vertexShader || !fragmentShader || !program) throw new Error("creation failed");
+  gl.attachShader(program, vertexShader);
+  gl.attachShader(program, fragmentShader);
+  gl.deleteShader(vertexShader);
+  expect(gl.isShader(vertexShader)).toBe(true);
+  expect(gl.getShaderParameter(vertexShader, constant(gl, "DELETE_STATUS"))).toBe(true);
+  gl.detachShader(program, vertexShader);
+  expect(gl.isShader(vertexShader)).toBe(false);
+
+  const unattached = gl.createShader(constant(gl, "VERTEX_SHADER"));
+  if (!unattached) throw new Error("shader creation failed");
+  gl.deleteShader(unattached);
+  expect(gl.isShader(unattached)).toBe(false);
+
+  gl.deleteShader(fragmentShader);
+  expect(gl.isShader(fragmentShader)).toBe(true);
+  const linkStatus = constant(gl, "LINK_STATUS");
+  bridge.getProgramParameter = (_nodeId, _programName, pname) =>
+    pname === linkStatus ? 1 : 0;
+  gl.linkProgram(program);
+  gl.useProgram(program);
+  gl.deleteProgram(program);
+  expect(gl.isProgram(program)).toBe(true);
+  expect(gl.getProgramParameter(program, constant(gl, "DELETE_STATUS"))).toBe(true);
+  gl.useProgram(null);
+  expect(gl.isProgram(program)).toBe(false);
+  expect(gl.isShader(fragmentShader)).toBe(false);
+
+  const other = gl.createProgram();
+  if (!other) throw new Error("program creation failed");
+  gl.deleteProgram(other);
+  expect(gl.isProgram(other)).toBe(false);
+  expect(gl.getProgramParameter(other, constant(gl, "DELETE_STATUS"))).toBe(true);
+});
+
+it("tracks sampler parameters and validates sampler arguments", () => {
+  const gl = context();
+  const other = context();
+  const sampler = gl.createSampler();
+  if (!sampler) throw new Error("sampler creation failed");
+  const noError = constant(gl, "NO_ERROR");
+  const invalidEnum = constant(gl, "INVALID_ENUM");
+  const invalidValue = constant(gl, "INVALID_VALUE");
+  const invalidOperation = constant(gl, "INVALID_OPERATION");
+
+  expect(gl.getSamplerParameter(sampler, constant(gl, "TEXTURE_WRAP_S"))).toBe(
+    constant(gl, "REPEAT"),
+  );
+  expect(gl.getSamplerParameter(sampler, constant(gl, "TEXTURE_WRAP_T"))).toBe(
+    constant(gl, "REPEAT"),
+  );
+  expect(gl.getSamplerParameter(sampler, constant(gl, "TEXTURE_WRAP_R"))).toBe(
+    constant(gl, "REPEAT"),
+  );
+  expect(gl.getSamplerParameter(sampler, constant(gl, "TEXTURE_MIN_FILTER"))).toBe(
+    constant(gl, "NEAREST_MIPMAP_LINEAR"),
+  );
+  expect(gl.getSamplerParameter(sampler, constant(gl, "TEXTURE_MAG_FILTER"))).toBe(
+    constant(gl, "LINEAR"),
+  );
+  expect(gl.getSamplerParameter(sampler, constant(gl, "TEXTURE_COMPARE_MODE"))).toBe(
+    constant(gl, "NONE"),
+  );
+  expect(gl.getSamplerParameter(sampler, constant(gl, "TEXTURE_COMPARE_FUNC"))).toBe(
+    constant(gl, "LEQUAL"),
+  );
+  expect(gl.getSamplerParameter(sampler, constant(gl, "TEXTURE_MIN_LOD"))).toBe(-1000);
+  expect(gl.getSamplerParameter(sampler, constant(gl, "TEXTURE_MAX_LOD"))).toBe(1000);
+  expect(gl.getError()).toBe(noError);
+
+  const aniso = 0x84fe;
+  expect(gl.getSamplerParameter(sampler, aniso)).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+  gl.samplerParameterf(sampler, aniso, 1);
+  expect(gl.getError()).toBe(invalidEnum);
+  gl.getExtension("EXT_texture_filter_anisotropic");
+  expect(gl.getSamplerParameter(sampler, aniso)).toBe(1);
+  gl.samplerParameterf(sampler, aniso, 1.5);
+  expect(gl.getError()).toBe(noError);
+  expect(gl.getSamplerParameter(sampler, aniso)).toBe(1.5);
+  gl.samplerParameterf(sampler, aniso, 0.5);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.samplerParameterf(sampler, aniso, 100);
+  expect(gl.getError()).toBe(noError);
+  expect(gl.getSamplerParameter(sampler, aniso)).toBe(16);
+
+  gl.samplerParameteri(sampler, constant(gl, "TEXTURE_MAG_FILTER"), constant(gl, "NEAREST"));
+  expect(gl.getError()).toBe(noError);
+  expect(gl.getSamplerParameter(sampler, constant(gl, "TEXTURE_MAG_FILTER"))).toBe(
+    constant(gl, "NEAREST"),
+  );
+  gl.samplerParameteri(
+    sampler,
+    constant(gl, "TEXTURE_MAG_FILTER"),
+    constant(gl, "LINEAR_MIPMAP_NEAREST"),
+  );
+  expect(gl.getError()).toBe(invalidEnum);
+  const immutableFormat = constant(gl, "TEXTURE_IMMUTABLE_FORMAT");
+  expect(gl.getSamplerParameter(sampler, immutableFormat)).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+  gl.samplerParameterf(sampler, immutableFormat, 1);
+  expect(gl.getError()).toBe(invalidEnum);
+
+  expect(() => gl.samplerParameteri(null, constant(gl, "TEXTURE_MAG_FILTER"), 1)).toThrow(
+    TypeError,
+  );
+  expect(() => gl.samplerParameterf(undefined, constant(gl, "TEXTURE_MAX_LOD"), 1)).toThrow(
+    TypeError,
+  );
+  expect(() => gl.getSamplerParameter(null, constant(gl, "TEXTURE_MAX_LOD"))).toThrow(TypeError);
+
+  const foreign = other.createSampler();
+  if (!foreign) throw new Error("sampler creation failed");
+  gl.samplerParameteri(foreign, constant(gl, "TEXTURE_MAG_FILTER"), constant(gl, "NEAREST"));
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.deleteSampler(sampler);
+  expect(gl.getSamplerParameter(sampler, constant(gl, "TEXTURE_WRAP_S"))).toBeNull();
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.samplerParameterf(sampler, constant(gl, "TEXTURE_MAX_LOD"), 1);
+  expect(gl.getError()).toBe(invalidOperation);
+});
+
+it("rejects removed shader and program parameter enums", () => {
+  const gl = webgl1Context();
+  const shader = gl.createShader(constant(gl, "VERTEX_SHADER"));
+  const program = gl.createProgram();
+  if (!shader || !program) throw new Error("creation failed");
+  const invalidEnum = constant(gl, "INVALID_ENUM");
+  const noError = constant(gl, "NO_ERROR");
+  expect(gl.getShaderParameter(shader, 0x8b84)).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+  expect(gl.getShaderParameter(shader, 0x8b88)).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+  expect(gl.getProgramParameter(program, 0x8b84)).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+  expect(gl.getProgramParameter(program, 0x8b8a)).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+  expect(gl.getProgramParameter(program, 0x8b87)).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+  expect(gl.getShaderParameter(shader, constant(gl, "SHADER_TYPE"))).toBe(
+    constant(gl, "VERTEX_SHADER"),
+  );
+  expect(gl.getError()).toBe(noError);
+  expect(gl.getProgramParameter(program, constant(gl, "ATTACHED_SHADERS"))).toBe(0);
+  expect(gl.getError()).toBe(noError);
+});
+
+it("rejects WebGL 1-only texture parameter targets and framebuffer attachment queries", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const invalidEnum = constant(gl1, "INVALID_ENUM");
+  const noError = constant(gl1, "NO_ERROR");
+  const texture2d = constant(gl1, "TEXTURE_2D");
+  const texture3d = constant(gl2, "TEXTURE_3D");
+  const textureArray = constant(gl2, "TEXTURE_2D_ARRAY");
+  const magFilter = constant(gl1, "TEXTURE_MAG_FILTER");
+  const nearest = constant(gl1, "NEAREST");
+
+  gl1.texParameteri(texture3d, magFilter, nearest);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.texParameterf(textureArray, magFilter, nearest);
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(0);
+  gl1.texParameteri(texture2d, magFilter, nearest);
+  expect(gl1.getError()).toBe(noError);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(1);
+  gl2.texParameteri(texture3d, magFilter, nearest);
+  expect(gl2.getError()).toBe(noError);
+
+  const framebuffer = constant(gl1, "FRAMEBUFFER");
+  const attachmentType = constant(gl1, "FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE");
+  const color0 = constant(gl1, "COLOR_ATTACHMENT0");
+  const color1 = 0x8ce1;
+  const readFramebuffer = constant(gl2, "READ_FRAMEBUFFER");
+  const drawFramebuffer = constant(gl2, "DRAW_FRAMEBUFFER");
+  expect(
+    gl1.getFramebufferAttachmentParameter(readFramebuffer, color0, attachmentType),
+  ).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(
+    gl1.getFramebufferAttachmentParameter(drawFramebuffer, color0, attachmentType),
+  ).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  expect(gl1.getFramebufferAttachmentParameter(framebuffer, color1, attachmentType)).toBeNull();
+  expect(gl1.getError()).toBe(invalidEnum);
+  gl1.getExtension("WEBGL_draw_buffers");
+  gl1.getFramebufferAttachmentParameter(framebuffer, color1, attachmentType);
+  expect(gl1.getError()).toBe(noError);
+  gl2.getFramebufferAttachmentParameter(readFramebuffer, color1, attachmentType);
+  expect(gl2.getError()).toBe(noError);
+});
+
+it("validates and stores UNPACK_COLORSPACE_CONVERSION_WEBGL", () => {
+  const gl = webgl1Context();
+  const pname = constant(gl, "UNPACK_COLORSPACE_CONVERSION_WEBGL");
+  const browserDefault = constant(gl, "BROWSER_DEFAULT_WEBGL");
+  const none = constant(gl, "NONE");
+  expect(gl.getParameter(pname)).toBe(browserDefault);
+  gl.pixelStorei(pname, none);
+  expect(gl.getError()).toBe(constant(gl, "NO_ERROR"));
+  expect(gl.getParameter(pname)).toBe(none);
+  gl.pixelStorei(pname, 0x1234);
+  expect(gl.getError()).toBe(constant(gl, "INVALID_VALUE"));
+  expect(gl.getParameter(pname)).toBe(none);
+  gl.pixelStorei(pname, browserDefault);
+  expect(gl.getError()).toBe(constant(gl, "NO_ERROR"));
+  expect(gl.getParameter(pname)).toBe(browserDefault);
+});
+
+it("validates attrib locations and bindAttribLocation reserved names", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const invalidValue = constant(gl1, "INVALID_VALUE");
+  const invalidOperation = constant(gl1, "INVALID_OPERATION");
+  const noError = constant(gl1, "NO_ERROR");
+  const valid = createLinkedProgram(gl1);
+  const unlinked = gl1.createProgram();
+  const deleted = createLinkedProgram(gl1);
+  const foreign = createLinkedProgram(gl2);
+  const valid2 = createLinkedProgram(gl2);
+  if (!unlinked) throw new Error("program creation failed");
+  gl1.deleteProgram(deleted);
+  bridge.getAttribLocation = (_nodeId, _program, name) =>
+    name === "vPosition" || name.length === 1024 ? 2 : -1;
+  expect(gl1.getAttribLocation(valid, "vPosition")).toBe(2);
+  expect(gl1.getError()).toBe(noError);
+  expect(gl1.getAttribLocation(valid, "missing")).toBe(-1);
+  expect(gl1.getError()).toBe(noError);
+  expect(gl1.getAttribLocation(valid, "a".repeat(257))).toBe(-1);
+  expect(gl1.getError()).toBe(invalidValue);
+  expect(gl1.getAttribLocation(valid, "a\u00e0")).toBe(-1);
+  expect(gl1.getError()).toBe(invalidValue);
+  expect(gl1.getAttribLocation(valid, "a$b")).toBe(-1);
+  expect(gl1.getError()).toBe(invalidValue);
+  expect(gl1.getAttribLocation(deleted, "vPosition")).toBe(-1);
+  expect(gl1.getError()).toBe(invalidValue);
+  expect(gl1.getAttribLocation(foreign, "vPosition")).toBe(-1);
+  expect(gl1.getError()).toBe(invalidOperation);
+  expect(gl1.getAttribLocation(unlinked, "vPosition")).toBe(-1);
+  expect(gl1.getError()).toBe(invalidOperation);
+  expect(gl2.getAttribLocation(valid2, "a".repeat(1024))).toBe(2);
+  expect(gl2.getError()).toBe(noError);
+  expect(gl2.getAttribLocation(valid2, "a".repeat(1025))).toBe(-1);
+  expect(gl2.getError()).toBe(invalidValue);
+
+  const program = gl1.createProgram();
+  if (!program) throw new Error("program creation failed");
+  for (const name of ["gl_a", "webgl_a", "_webgl_a"]) {
+    gl1.bindAttribLocation(program, 0, name);
+    expect(gl1.getError()).toBe(invalidOperation);
+  }
+  gl1.bindAttribLocation(program, 0, "a".repeat(257));
+  expect(gl1.getError()).toBe(invalidValue);
+  gl1.bindAttribLocation(program, 0, "a$b");
+  expect(gl1.getError()).toBe(invalidValue);
+  gl1.bindAttribLocation(program, 0, "a".repeat(256));
+  expect(gl1.getError()).toBe(noError);
+  const program2 = gl2.createProgram();
+  if (!program2) throw new Error("program creation failed");
+  gl2.bindAttribLocation(program2, 0, "a".repeat(1024));
+  expect(gl2.getError()).toBe(noError);
+  gl2.bindAttribLocation(program2, 0, "a".repeat(1025));
+  expect(gl2.getError()).toBe(invalidValue);
+});
+
+it("validates buffer sub-ranges and getBufferSubData arguments", () => {
+  const gl = context();
+  const arrayBuffer = constant(gl, "ARRAY_BUFFER");
+  const staticDraw = constant(gl, "STATIC_DRAW");
+  const invalidValue = constant(gl, "INVALID_VALUE");
+  const invalidOperation = constant(gl, "INVALID_OPERATION");
+  const noError = constant(gl, "NO_ERROR");
+  const buffer = gl.createBuffer();
+  if (!buffer) throw new Error("buffer creation failed");
+  gl.bindBuffer(arrayBuffer, buffer);
+  const source = new Float32Array(4);
+  gl.bufferData(arrayBuffer, source, staticDraw);
+  gl.bufferData(arrayBuffer, new Uint8Array(16), staticDraw);
+
+  gl.bufferData(arrayBuffer, source, staticDraw, 5);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.bufferData(arrayBuffer, source, staticDraw, 0, 5);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.bufferSubData(arrayBuffer, -1, source);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.bufferSubData(arrayBuffer, 0, source, 5);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.bufferSubData(arrayBuffer, 0, source, 0, 5);
+  expect(gl.getError()).toBe(invalidValue);
+  expect(() => gl.bufferSubData(arrayBuffer, 0, 42)).toThrow(TypeError);
+  expect(() => gl.bufferSubData(arrayBuffer, 0, null)).toThrow(TypeError);
+  expect(() => gl.bufferSubData(arrayBuffer, 0, [1, 2])).toThrow(TypeError);
+  expect(gl.getError()).toBe(noError);
+  gl.bufferData(arrayBuffer, source, staticDraw, 2);
+  expect(gl.getError()).toBe(noError);
+  gl.bufferSubData(arrayBuffer, 0, source, 2);
+  expect(gl.getError()).toBe(noError);
+
+  expect(() => gl.getBufferSubData(arrayBuffer, 0, new ArrayBuffer(4))).toThrow(TypeError);
+  expect(() => gl.getBufferSubData(arrayBuffer, 0, null)).toThrow(TypeError);
+  expect(gl.getError()).toBe(noError);
+  const dst = new Float32Array(4);
+  gl.getBufferSubData(arrayBuffer, -1, dst);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.getBufferSubData(arrayBuffer, 0, dst, 5);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.getBufferSubData(arrayBuffer, 0, dst, 3, 2);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.getBufferSubData(arrayBuffer, 0, new Float32Array(5));
+  expect(gl.getError()).toBe(invalidValue);
+  gl.getBufferSubData(arrayBuffer, 1, dst);
+  expect(gl.getError()).toBe(invalidValue);
+  const ok = new Uint8Array(8);
+  bridge.bufferSubData = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  bridge.bufferSubDataLengths.length = 0;
+  gl.getBufferSubData(arrayBuffer, 0, ok);
+  expect(gl.getError()).toBe(noError);
+  expect(bridge.bufferSubDataLengths).toEqual([8]);
+  expect([...ok]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+  gl.bindBuffer(arrayBuffer, null);
+  gl.getBufferSubData(arrayBuffer, 0, ok);
+  expect(gl.getError()).toBe(invalidOperation);
+});
+
+it("validates uniform array lengths and sub-ranges for real locations", () => {
+  const gl2 = context();
+  const gl1 = webgl1Context();
+  const invalidValue = constant(gl2, "INVALID_VALUE");
+  const noError = constant(gl2, "NO_ERROR");
+  const program = createLinkedProgram(gl2);
+  const location = gl2.getUniformLocation(program, "u");
+  if (!location) throw new Error("uniform setup failed");
+  gl2.useProgram(program);
+  gl2.flush();
+  bridge.execs.length = 0;
+
+  gl2.uniform1fv(location, new Float32Array(0));
+  expect(gl2.getError()).toBe(invalidValue);
+  gl2.uniform2fv(location, new Float32Array(3));
+  expect(gl2.getError()).toBe(invalidValue);
+  gl2.uniform2fv(location, new Float32Array(4), 5);
+  expect(gl2.getError()).toBe(invalidValue);
+  gl2.uniform2fv(location, new Float32Array(4), 1, 4);
+  expect(gl2.getError()).toBe(invalidValue);
+  gl2.uniform1fv(location, new Float32Array(4), 4);
+  expect(gl2.getError()).toBe(invalidValue);
+  gl2.uniformMatrix4fv(location, false, new Float32Array(15));
+  expect(gl2.getError()).toBe(invalidValue);
+  gl2.uniformMatrix2x3fv(location, false, new Float32Array(11), 0, 11);
+  expect(gl2.getError()).toBe(invalidValue);
+  gl2.flush();
+  expect(bridge.execs).toHaveLength(0);
+
+  gl2.uniform2fv(location, new Float32Array(4), 1, 2);
+  expect(gl2.getError()).toBe(noError);
+  gl2.flush();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.UNIFORM2FV);
+  bridge.execs.length = 0;
+  gl2.uniformMatrix4fv(location, false, new Float32Array(16));
+  expect(gl2.getError()).toBe(noError);
+  gl2.flush();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.UNIFORM_MATRIX4FV);
+  bridge.execs.length = 0;
+  gl2.uniformMatrix2x3fv(location, false, new Float32Array(12), 0, 12);
+  expect(gl2.getError()).toBe(noError);
+  gl2.flush();
+  gl2.uniform1fv(null, new Float32Array(0));
+  expect(gl2.getError()).toBe(noError);
+
+  const program1 = createLinkedProgram(gl1);
+  const location1 = gl1.getUniformLocation(program1, "u");
+  if (!location1) throw new Error("uniform setup failed");
+  gl1.useProgram(program1);
+  gl1.flush();
+  bridge.execs.length = 0;
+  gl1.uniformMatrix4fv(location1, false, new Float32Array(15));
+  expect(gl1.getError()).toBe(invalidValue);
+  gl1.uniform2fv(location1, new Float32Array(3));
+  expect(gl1.getError()).toBe(invalidValue);
+  gl1.uniform2fv(location1, new Float32Array(4), 2);
+  expect(gl1.getError()).toBe(noError);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(1);
+});
+
+it("rejects mixing element and other buffer target kinds without corrupting shadows", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const arrayBuffer = constant(gl1, "ARRAY_BUFFER");
+  const elementBuffer = constant(gl1, "ELEMENT_ARRAY_BUFFER");
+  const invalidOperation = constant(gl1, "INVALID_OPERATION");
+  const noError = constant(gl1, "NO_ERROR");
+  const buffer = gl1.createBuffer();
+  const element = gl1.createBuffer();
+  if (!buffer || !element) throw new Error("buffer creation failed");
+  gl1.bindBuffer(arrayBuffer, buffer);
+  expect(gl1.getError()).toBe(noError);
+  gl1.bindBuffer(elementBuffer, buffer);
+  expect(gl1.getError()).toBe(invalidOperation);
+  gl1.bindBuffer(elementBuffer, element);
+  expect(gl1.getError()).toBe(noError);
+  gl1.bindBuffer(arrayBuffer, element);
+  expect(gl1.getError()).toBe(invalidOperation);
+
+  const copyBuffer = gl2.createBuffer();
+  const element2 = gl2.createBuffer();
+  const element3 = gl2.createBuffer();
+  const uniformBuffer = gl2.createBuffer();
+  const array2 = gl2.createBuffer();
+  if (!copyBuffer || !element2 || !element3 || !uniformBuffer || !array2) {
+    throw new Error("buffer creation failed");
+  }
+  gl2.bindBuffer(constant(gl2, "COPY_READ_BUFFER"), copyBuffer);
+  expect(gl2.getError()).toBe(noError);
+  gl2.bindBuffer(constant(gl2, "ELEMENT_ARRAY_BUFFER"), copyBuffer);
+  expect(gl2.getError()).toBe(invalidOperation);
+  gl2.bindBuffer(constant(gl2, "ELEMENT_ARRAY_BUFFER"), element2);
+  expect(gl2.getError()).toBe(noError);
+  gl2.bindBuffer(constant(gl2, "COPY_READ_BUFFER"), element2);
+  expect(gl2.getError()).toBe(noError);
+  gl2.bindBuffer(constant(gl2, "ELEMENT_ARRAY_BUFFER"), element3);
+  expect(gl2.getError()).toBe(noError);
+  gl2.bindBufferBase(constant(gl2, "UNIFORM_BUFFER"), 0, element3);
+  expect(gl2.getError()).toBe(invalidOperation);
+  gl2.bindBuffer(constant(gl2, "UNIFORM_BUFFER"), uniformBuffer);
+  expect(gl2.getError()).toBe(noError);
+  gl2.bindBuffer(constant(gl2, "ELEMENT_ARRAY_BUFFER"), uniformBuffer);
+  expect(gl2.getError()).toBe(invalidOperation);
+  gl2.bindBuffer(constant(gl2, "ARRAY_BUFFER"), array2);
+  gl2.vertexAttribPointer(0, 1, constant(gl2, "FLOAT"), false, 0, 0);
+  expect(gl2.getVertexAttrib(0, constant(gl2, "VERTEX_ATTRIB_ARRAY_BUFFER_BINDING"))).toBe(
+    array2,
+  );
+});
+
+it("rejects invalid createShader types", () => {
+  const gl = webgl1Context();
+  const invalidEnum = constant(gl, "INVALID_ENUM");
+  expect(gl.createShader(0)).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+  expect(gl.createShader(constant(gl, "TRIANGLES"))).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+  expect(gl.createShader(0xdead)).toBeNull();
+  expect(gl.getError()).toBe(invalidEnum);
+  expect(gl.createShader(constant(gl, "VERTEX_SHADER"))).not.toBeNull();
+  expect(gl.getError()).toBe(constant(gl, "NO_ERROR"));
+});
+
+it("wires uniform block reflection and fragment output queries to the bridge", () => {
+  const gl2 = context();
+  const program = createLinkedProgram(gl2);
+  const unlinked = gl2.createProgram();
+  const foreign = createLinkedProgram(webgl1Context());
+  if (!unlinked) throw new Error("program creation failed");
+  const invalidOperation = constant(gl2, "INVALID_OPERATION");
+
+  expect(() => gl2.getUniformIndices(null, ["u"])).toThrow(TypeError);
+  expect(() => gl2.getActiveUniformBlockParameter(null, 0, 0)).toThrow(TypeError);
+  expect(() => gl2.getActiveUniforms(null, [0], 0)).toThrow(TypeError);
+  expect(() => gl2.getFragDataLocation(null, "outColor")).toThrow(TypeError);
+
+  expect(gl2.getUniformIndices(unlinked, ["u"])).toBeNull();
+  expect(gl2.getError()).toBe(invalidOperation);
+  expect(gl2.getActiveUniformBlockParameter(foreign, 0, 0)).toBeNull();
+  expect(gl2.getError()).toBe(invalidOperation);
+  expect(gl2.getActiveUniforms(unlinked, [0], 0)).toBeNull();
+  expect(gl2.getError()).toBe(invalidOperation);
+  expect(gl2.getFragDataLocation(unlinked, "outColor")).toBe(-1);
+  expect(gl2.getError()).toBe(invalidOperation);
+
+  const joined: string[] = [];
+  bridge.getUniformIndices = (_nodeId, _program, namesJoined) => {
+    joined.push(namesJoined);
+    return new Uint32Array([2, 0xffffffff]);
+  };
+  expect(gl2.getUniformIndices(program, ["u,a", "u_b"])).toEqual(
+    new Uint32Array([2, 0xffffffff]),
+  );
+  expect(joined).toEqual(["u,a\u0000u_b"]);
+  expect(gl2.getUniformIndices(program, [])).toEqual(new Uint32Array(0));
+
+  const blockCalls: [number, number][] = [];
+  bridge.getActiveUniformBlockParameter = (_nodeId, _program, blockIndex, pname) => {
+    blockCalls.push([blockIndex, pname]);
+    if (pname === constant(gl2, "UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES")) {
+      return new Uint32Array([1, 3]);
+    }
+    if (
+      pname === constant(gl2, "UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER") ||
+      pname === constant(gl2, "UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER")
+    ) {
+      return pname === constant(gl2, "UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER");
+    }
+    return 16;
+  };
+  const activeUniforms = constant(gl2, "UNIFORM_BLOCK_ACTIVE_UNIFORMS");
+  const indicesPname = constant(gl2, "UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES");
+  const fragmentShader = constant(gl2, "UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER");
+  expect(gl2.getActiveUniformBlockParameter(program, 2, activeUniforms)).toBe(16);
+  expect(gl2.getActiveUniformBlockParameter(program, 2, indicesPname)).toEqual(
+    new Uint32Array([1, 3]),
+  );
+  expect(gl2.getActiveUniformBlockParameter(program, 2, fragmentShader)).toBe(true);
+  expect(blockCalls).toHaveLength(3);
+
+  const seenIndices: Uint32Array[] = [];
+  bridge.getActiveUniforms = (_nodeId, _program, indices, pname) => {
+    seenIndices.push(indices);
+    return pname === constant(gl2, "UNIFORM_IS_ROW_MAJOR") ? [true, false] : [16, -1];
+  };
+  const rowMajor = constant(gl2, "UNIFORM_IS_ROW_MAJOR");
+  const offset = constant(gl2, "UNIFORM_OFFSET");
+  expect(gl2.getActiveUniforms(program, [4, 9], rowMajor)).toEqual([true, false]);
+  if (seenIndices.length !== 1) throw new Error("uniform indices were not passed");
+  expect([...seenIndices[0]]).toEqual([4, 9]);
+  expect(gl2.getActiveUniforms(program, [4, 9], offset)).toEqual([16, -1]);
+
+  const names: string[] = [];
+  bridge.getFragDataLocation = (_nodeId, _program, name) => {
+    names.push(name);
+    return name === "outColor" ? 2 : -1;
+  };
+  expect(gl2.getFragDataLocation(program, "outColor")).toBe(2);
+  expect(gl2.getFragDataLocation(program, "gl_FragColor")).toBe(-1);
+  expect(names).toEqual(["outColor", "gl_FragColor"]);
+});
+
+it("dispatches readPixels to a PBO offset or a client destination", () => {
+  const gl2 = context();
+  const pack = constant(gl2, "PIXEL_PACK_BUFFER");
+  const invalidOperation = constant(gl2, "INVALID_OPERATION");
+  const invalidValue = constant(gl2, "INVALID_VALUE");
+  const noError = constant(gl2, "NO_ERROR");
+  const buffer = gl2.createBuffer();
+  if (!buffer) throw new Error("buffer creation failed");
+
+  gl2.readPixels(0, 0, 1, 1, 6408, 5121, 0);
+  expect(gl2.getError()).toBe(invalidOperation);
+  expect(bridge.readPixelsToPboCalls).toEqual([]);
+
+  gl2.bindBuffer(pack, buffer);
+  gl2.readPixels(1, 2, 3, 4, 6408, 5121, 16);
+  expect(gl2.getError()).toBe(noError);
+  expect(bridge.readPixelsToPboCalls).toEqual([[1, 1, 2, 3, 4, 6408, 5121, 16]]);
+
+  gl2.readPixels(0, 0, 1, 1, 6408, 5121, new Uint8Array(4));
+  expect(gl2.getError()).toBe(invalidOperation);
+  gl2.readPixels(0, 0, 1, 1, 6408, 5121, -1);
+  expect(gl2.getError()).toBe(invalidValue);
+  gl2.readPixels(0, 0, 1, 1, 6408, 5121, Number.NaN);
+  expect(gl2.getError()).toBe(invalidValue);
+  expect(bridge.readPixelsToPboCalls).toHaveLength(1);
+
+  gl2.bindBuffer(pack, null);
+  const dst = new Uint8Array([9, 9, 9, 9, 9, 9, 9, 9]);
+  const seenTargets: Uint8Array[] = [];
+  bridge.readPixelsInto = (_nodeId, _x, _y, _w, _h, _f, _t, target) => {
+    seenTargets.push(target.slice());
+    target.set([5, 6], 0);
+    return 2;
+  };
+  gl2.readPixels(0, 0, 1, 1, 6408, 5121, dst, 2);
+  expect(gl2.getError()).toBe(noError);
+  if (seenTargets.length !== 1) throw new Error("readPixels destination was not passed");
+  expect([...seenTargets[0]]).toEqual([9, 9, 9, 9, 9, 9]);
+  expect([...dst]).toEqual([9, 9, 5, 6, 9, 9, 9, 9]);
+
+  const words = new Uint32Array(3);
+  bridge.readPixelsInto = (_nodeId, _x, _y, _w, _h, _f, _t, target) => {
+    expect(target.byteLength).toBe(8);
+    target.set([1, 2, 3, 4], 0);
+    return 4;
+  };
+  gl2.readPixels(0, 0, 1, 1, 6408, 5121, words, 1);
+  expect(words[0]).toBe(0);
+  expect([...new Uint8Array(words.buffer, 4, 4)]).toEqual([1, 2, 3, 4]);
+
+  const tiny = new Uint8Array([7, 7, 7, 7]);
+  bridge.readPixelsInto = (_nodeId, _x, _y, _w, _h, _f, _t, target) => {
+    expect(target.byteLength).toBe(4);
+    bridge.error = invalidOperation;
+    return 0;
+  };
+  gl2.readPixels(0, 0, 2, 2, 6408, 5121, tiny);
+  expect(gl2.getError()).toBe(invalidOperation);
+  expect([...tiny]).toEqual([7, 7, 7, 7]);
 });

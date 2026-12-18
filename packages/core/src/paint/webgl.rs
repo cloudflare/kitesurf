@@ -1195,18 +1195,14 @@ impl DomHandle {
     pub fn webgl_clear_bufferiv(&self, node_id: u32, buffer: u32, drawbuffer: i32, values: &[i32]) {
         with_context(self, node_id, |ctx| {
             if buffer == constants::STENCIL {
-                // No integer color plane exists, so only the stencil clear has a faithful path.
+                // The integer color clear has no stencil form, so keep the scalar stencil path.
                 if let Some(&value) = values.first() {
                     ctx.clear_stencil(value);
                     ctx.clear(constants::STENCIL_BUFFER_BIT);
                 }
                 return;
             }
-            let mut floats = [0.0f32; 4];
-            for (slot, &value) in floats.iter_mut().zip(values) {
-                *slot = value as f32;
-            }
-            ctx.clear_bufferfv(buffer, drawbuffer as u32, &floats[..values.len().min(4)]);
+            ctx.clear_buffer_iv(buffer, drawbuffer as u32, values);
         });
     }
 
@@ -1219,11 +1215,7 @@ impl DomHandle {
         values: &[u32],
     ) {
         with_context(self, node_id, |ctx| {
-            let mut floats = [0.0f32; 4];
-            for (slot, &value) in floats.iter_mut().zip(values) {
-                *slot = value as f32;
-            }
-            ctx.clear_bufferfv(buffer, drawbuffer as u32, &floats[..values.len().min(4)]);
+            ctx.clear_buffer_uiv(buffer, drawbuffer as u32, values);
         });
     }
 
@@ -1462,12 +1454,18 @@ impl DomHandle {
         with_context(self, node_id, |ctx| ctx.get_attrib_location(program, name)).unwrap_or(-1)
     }
 
+    #[wasm_bindgen(js_name = "webglGetFragDataLocation")]
+    pub fn webgl_get_frag_data_location(&self, node_id: u32, program: u32, name: &str) -> i32 {
+        with_context(self, node_id, |ctx| {
+            ctx.get_frag_data_location(program, name)
+        })
+        .unwrap_or(-1)
+    }
+
     #[wasm_bindgen(js_name = "webglGetActiveUniform")]
     pub fn webgl_get_active_uniform(&self, node_id: u32, program: u32, index: u32) -> JsValue {
         let info = with_context(self, node_id, |ctx| {
-            ctx.get_active_uniforms(program)
-                .into_iter()
-                .nth(index as usize)
+            ctx.active_uniforms(program).into_iter().nth(index as usize)
         });
         match info {
             Some(Some((name, size, ty))) => to_js(&ActiveInfo {
@@ -1516,6 +1514,65 @@ impl DomHandle {
                 .unwrap_or_default()
         })
         .unwrap_or_default()
+    }
+
+    #[wasm_bindgen(js_name = "webglGetUniformIndices")]
+    pub fn webgl_get_uniform_indices(
+        &self,
+        node_id: u32,
+        program: u32,
+        names_joined: &str,
+    ) -> JsValue {
+        let names: Vec<String> = names_joined.split('\0').map(str::to_string).collect();
+        match with_context(self, node_id, |ctx| {
+            ctx.get_uniform_indices(program, &names)
+        }) {
+            Some(Some(indices)) => js_sys::Uint32Array::from(indices.as_slice()).into(),
+            _ => JsValue::NULL,
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglGetActiveUniformBlockParameter")]
+    pub fn webgl_get_active_uniform_block_parameter(
+        &self,
+        node_id: u32,
+        program: u32,
+        block_index: u32,
+        pname: u32,
+    ) -> JsValue {
+        match with_context(self, node_id, |ctx| {
+            ctx.get_active_uniform_block_parameter(program, block_index, pname)
+        }) {
+            Some(Some(value)) => parameter_to_js(value),
+            _ => JsValue::NULL,
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglGetActiveUniforms")]
+    pub fn webgl_get_active_uniforms(
+        &self,
+        node_id: u32,
+        program: u32,
+        indices: &[u32],
+        pname: u32,
+    ) -> JsValue {
+        let values = with_context(self, node_id, |ctx| {
+            ctx.get_active_uniforms(program, indices, pname)
+        });
+        let Some(Some(values)) = values else {
+            return JsValue::NULL;
+        };
+        let array = js_sys::Array::new();
+        if pname == constants::UNIFORM_IS_ROW_MAJOR {
+            for value in values {
+                array.push(&JsValue::from_bool(value != 0));
+            }
+        } else {
+            for value in values {
+                array.push(&JsValue::from_f64(value as f64));
+            }
+        }
+        array.into()
     }
 
     #[wasm_bindgen(js_name = "webglCheckFramebufferStatus")]
@@ -1694,6 +1751,66 @@ impl DomHandle {
             ctx.read_pixels_typed(x, y, w, h, format, ty)
         })
         .unwrap_or_default()
+    }
+
+    #[wasm_bindgen(js_name = "webglReadPixelsInto")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The wasm ABI exposes the readback rectangle as flat arguments."
+    )]
+    pub fn webgl_read_pixels_into(
+        &self,
+        node_id: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        format: u32,
+        ty: u32,
+        dst: &js_sys::Uint8Array,
+    ) -> u32 {
+        if let Ok(registry) = self.webgl.try_borrow() {
+            if registry.tainted.contains(&node_id) {
+                return 0;
+            }
+        }
+        let available = (dst.length() as usize).min(WEBGL_MAX_MEMORY_BYTES);
+        let mut bytes = dst.subarray(0, available as u32).to_vec();
+        let written = with_context(self, node_id, |ctx| {
+            ctx.read_pixels_into(x, y, w, h, format, ty, &mut bytes)
+        })
+        .unwrap_or(0);
+        if written > 0 {
+            let copied = written.min(bytes.len());
+            dst.subarray(0, copied as u32).copy_from(&bytes[..copied]);
+        }
+        written as u32
+    }
+
+    #[wasm_bindgen(js_name = "webglReadPixelsToPbo")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The wasm ABI exposes the readback rectangle as flat arguments."
+    )]
+    pub fn webgl_read_pixels_to_pbo(
+        &self,
+        node_id: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        format: u32,
+        ty: u32,
+        offset: u32,
+    ) {
+        if let Ok(registry) = self.webgl.try_borrow() {
+            if registry.tainted.contains(&node_id) {
+                return;
+            }
+        }
+        with_context(self, node_id, |ctx| {
+            ctx.read_pixels_to_pbo(x, y, w, h, format, ty, offset as usize);
+        });
     }
 
     #[wasm_bindgen(js_name = "webglMarkTainted")]
