@@ -5369,10 +5369,10 @@ fn uniform_and_varying_packing_limits_follow_appendix_a7() {
     let vs_base = "attribute vec4 a_position;\nvoid main(){ gl_Position = a_position; }\n";
     let fs_base = "precision mediump float;\nvoid main(){ gl_FragColor = vec4(1.0); }\n";
     let vs_vec4_array = |n: usize| {
-        format!("attribute vec4 a_position;\nuniform vec4 u[{n}];\nvoid main(){{ gl_Position = a_position + u[{}]; }}\n", n - 1)
+        format!("attribute vec4 a_position;\nuniform vec4 u[{n}];\nvoid main(){{ gl_Position = a_position + u[0]; }}\n")
     };
     let fs_vec4_array = |n: usize| {
-        format!("precision mediump float;\nuniform vec4 u[{n}];\nvoid main(){{ gl_FragColor = u[{}]; }}\n", n - 1)
+        format!("precision mediump float;\nuniform vec4 u[{n}];\nvoid main(){{ gl_FragColor = u[0]; }}\n")
     };
     assert!(link_es1(&vs_vec4_array(256), fs_base).is_ok());
     let e = link_es1(&vs_vec4_array(257), fs_base).expect_err("257 vertex uniform vectors");

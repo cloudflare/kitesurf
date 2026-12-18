@@ -87,29 +87,6 @@ impl Op {
         )
     }
 
-    /// Sampler unit an op reads, if it performs a texture lookup or size query.
-    pub(crate) fn sampler_slot(&self) -> Option<u8> {
-        match *self {
-            Op::Sample2D { sampler, .. }
-            | Op::Sample2DLod { sampler, .. }
-            | Op::SampleCube { sampler, .. }
-            | Op::TexelFetch2D { sampler, .. }
-            | Op::TextureSize2D { sampler, .. }
-            | Op::SampleCubeLod { sampler, .. }
-            | Op::Sample2DShadow { sampler, .. }
-            | Op::SampleCubeShadow { sampler, .. }
-            | Op::Sample2DArrayShadow { sampler, .. }
-            | Op::Sample2DArray { sampler, .. }
-            | Op::Sample2DArrayLod { sampler, .. }
-            | Op::Sample3D { sampler, .. }
-            | Op::Sample3DLod { sampler, .. }
-            | Op::TexelFetch2DArray { sampler, .. }
-            | Op::TexelFetch3D { sampler, .. }
-            | Op::TextureSize3D { sampler, .. } => Some(sampler),
-            _ => None,
-        }
-    }
-
     /// Ops that must survive dead-op elimination even when their writes are unread.
     pub(super) fn is_root(&self) -> bool {
         matches!(
@@ -445,7 +422,8 @@ impl Op {
         )
     }
 
-    pub(crate) fn for_each_read(&self, mut f: impl FnMut(u16)) {
+    #[allow(dead_code)]
+    pub(super) fn for_each_read(&self, mut f: impl FnMut(u16)) {
         self.visit_reads(&mut f);
     }
 
