@@ -2456,8 +2456,9 @@ const ATANH_STEPS: &[HalfStep] = &[
 const ATAN_STEPS: &[HalfStep] = &[HalfStep::Const(1.0), HalfStep::Binary(HalfBin::Atan2, 0, 1)];
 
 const LDEXP_STEPS: &[HalfStep] = &[
-    HalfStep::Unary(HalfUn::Exp2, 1),
-    HalfStep::Binary(HalfBin::Mul, 0, 2),
+    HalfStep::ConvertFloat(1),
+    HalfStep::Unary(HalfUn::Exp2, 2),
+    HalfStep::Binary(HalfBin::Mul, 0, 3),
 ];
 
 const CLAMP_STEPS: &[HalfStep] = &[

@@ -774,16 +774,12 @@ impl Builder {
         Val::owned(ty.clone(), v.origin.shared(), vec![v.lane(0); ty.lanes()])
     }
 
-    /// The common type of two operands: equal shapes, or a scalar broadcast to the other's
-    /// shape. Mixed int and float operands are treated as float.
+    /// The common type of two operands: equal kinds and equal shapes, or a scalar broadcast to
+    /// the other's shape. GLSL ES has no implicit conversion between kinds.
     fn unify(&self, a: &Val, b: &Val) -> Result<(Val, Val, Ty), String> {
-        let kind = match (a.ty.kind(), b.ty.kind()) {
-            (x, y) if x == y => x,
-            (Kind::Bool, _) | (_, Kind::Bool) => {
-                return Err(err_mismatched_operands(&a.ty, &b.ty));
-            }
-            _ => Kind::Float,
-        };
+        if a.ty.kind() != b.ty.kind() {
+            return Err(err_mismatched_operands(&a.ty, &b.ty));
+        }
         let shape = if a.ty.same_shape(&b.ty) || b.ty.is_scalar() {
             a.ty.clone()
         } else if a.ty.is_scalar() {
@@ -791,17 +787,26 @@ impl Builder {
         } else {
             return Err(err_mismatched_operands(&a.ty, &b.ty));
         };
-        let ty = shape.with_kind(kind);
+        let ty = shape.with_kind(a.ty.kind());
         Ok((self.broadcast(a, &ty), self.broadcast(b, &ty), ty))
     }
 
-    /// Implicit conversion: a scalar to a vector of its kind, and int to float.
+    /// Requires `v` to already have type `ty`: GLSL ES has no implicit conversion in
+    /// initializers, assignments, returns or call arguments.
     pub fn coerce(&self, v: &Val, ty: &Ty) -> Result<Val, String> {
-        if v.ty.same_shape(ty) && v.ty.kind() == ty.kind() {
-            return Ok(v.clone().retyped(ty.clone()));
+        if v.ty == *ty {
+            return Ok(v.clone());
         }
-        let kind_ok =
-            v.ty.kind() == ty.kind() || (v.ty.kind() == Kind::Int && ty.kind() == Kind::Float);
+        Err(err_cannot_convert(&v.ty, ty))
+    }
+
+    /// `v` in `ty` for compound assignments and builtins that accept a scalar applied
+    /// componentwise to a vector.
+    fn coerce_broadcast(&self, v: &Val, ty: &Ty) -> Result<Val, String> {
+        if v.ty == *ty {
+            return Ok(v.clone());
+        }
+        let kind_ok = v.ty.kind() == ty.kind();
         if kind_ok && (v.ty.same_shape(ty) || (v.ty.is_scalar() && matches!(ty, Ty::Vec(..)))) {
             return Ok(self.broadcast(v, ty));
         }
@@ -874,7 +879,7 @@ impl Builder {
             }
         }
         if args.is_empty() {
-            return Ok(self.zero(ty));
+            return Err(err_ctor_no_args(ty));
         }
         let mut parts = Vec::with_capacity(args.len());
         let mut lanes = 0;
@@ -1170,7 +1175,11 @@ impl Builder {
             let value = self.arith(op, &current, rhs)?;
             return self.store(place, &value);
         }
-        let rhs = self.coerce(rhs, &current.ty)?;
+        let rhs = if matches!(current.ty, Ty::Mat { .. }) && rhs.ty == Ty::FLOAT {
+            self.broadcast(rhs, &current.ty)
+        } else {
+            self.coerce_broadcast(rhs, &current.ty)?
+        };
         for l in 0..current.ty.lanes() {
             let dst = current.lane(l);
             let tmp = self.alloc_reg();
@@ -1358,12 +1367,15 @@ impl Builder {
         }))
     }
 
-    /// A scalar condition as a lane mask; a number is true when nonzero.
-    pub fn truth(&mut self, v: &Val) -> Result<u16, String> {
+    /// A scalar bool condition as a lane mask; GLSL ES requires a `bool`, not a number.
+    pub fn truth(&self, v: &Val) -> Result<u16, String> {
         if !v.ty.is_scalar() {
             return Err(err_condition_scalar(&v.ty));
         }
-        Ok(self.convert(v, Kind::Bool).lane(0))
+        if v.ty.kind() != Kind::Bool {
+            return Err(err_condition_bool(&v.ty));
+        }
+        Ok(v.lane(0))
     }
 
     /// A bitwise integer op over float-encoded integer lanes.
@@ -1694,6 +1706,12 @@ fn err_too_many_ctor_args(ty: &Ty) -> String {
 #[inline(never)]
 fn err_not_enough_ctor_data(ty: &Ty) -> String {
     format!("not enough data for {ty} constructor")
+}
+
+#[cold]
+#[inline(never)]
+fn err_ctor_no_args(ty: &Ty) -> String {
+    format!("{ty} constructor requires at least one argument")
 }
 
 #[cold]

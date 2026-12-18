@@ -300,6 +300,10 @@ impl Preprocessor {
         if name_len == 0 {
             return Err("#define needs a name".into());
         }
+        let name_limit = if self.version >= 300 { 1024 } else { 256 };
+        if name_len > name_limit {
+            return Err(format!("macro name is longer than {name_limit} characters"));
+        }
         let (name, after) = rest.split_at(name_len);
         // A '(' right after the name (no space) starts a parameter list.
         let (params, body) = match after.strip_prefix('(') {

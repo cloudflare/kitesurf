@@ -57,7 +57,7 @@ impl Compiler {
                 }
                 _ => return self.toks.expect_ident().map(|_| ()),
             };
-            if let Some(kind) = sampler_kind(type_name) {
+            if let Some(kind) = sampler_kind(type_name, self.version) {
                 if !quals.uniform {
                     return Err(format!("'{type_name}' can only be a uniform"));
                 }
@@ -112,6 +112,7 @@ impl Compiler {
 
     fn function(&mut self, ret: Option<Ty>, ret_unsigned: bool) -> Result<(), String> {
         let name = self.toks.expect_ident()?;
+        validate_user_ident(&name, self.version)?;
         self.toks.expect(&Tok::LParen)?;
         let mut params = Vec::new();
         if self.toks.is_ident("void") && *self.toks.peek_at(1) == Tok::RParen {
@@ -150,7 +151,7 @@ impl Compiler {
                 }
                 _ => return self.toks.expect_ident().map(|_| ()),
             };
-            let sampler = sampler_kind(type_name);
+            let sampler = sampler_kind(type_name, self.version);
             if let Some(kind) = sampler {
                 if sampler_requires_es3(kind) {
                     self.require_es3_sampler(type_name)?;
@@ -171,7 +172,11 @@ impl Compiler {
             };
             let ty = self.with_array(ty)?;
             let name = match self.toks.peek() {
-                Tok::Ident(_) => self.toks.expect_ident()?,
+                Tok::Ident(_) => {
+                    let name = self.toks.expect_ident()?;
+                    validate_user_ident(&name, self.version)?;
+                    name
+                }
                 _ => String::new(),
             };
             let ty = self.with_array(ty)?;
@@ -213,6 +218,7 @@ impl Compiler {
     fn uniform_block(&mut self, quals: &Qualifiers) -> Result<(), String> {
         self.require_es3("a uniform block")?;
         let block = self.toks.expect_ident()?;
+        validate_user_ident(&block, self.version)?;
         self.toks.expect(&Tok::LBrace)?;
         let mut fields = Vec::new();
         while *self.toks.peek() != Tok::RBrace && !self.toks.at_end() {
@@ -222,6 +228,7 @@ impl Compiler {
             let ty = self.with_array(ty)?;
             loop {
                 let field = self.toks.expect_ident()?;
+                validate_user_ident(&field, self.version)?;
                 let ty = self.with_array(ty.clone())?;
                 fields.push((field, ty));
                 if !self.toks.eat(&Tok::Comma) {
@@ -232,7 +239,11 @@ impl Compiler {
         }
         self.toks.expect(&Tok::RBrace)?;
         let instance = match self.toks.peek() {
-            Tok::Ident(_) => Some(self.toks.expect_ident()?),
+            Tok::Ident(_) => {
+                let name = self.toks.expect_ident()?;
+                validate_user_ident(&name, self.version)?;
+                Some(name)
+            }
             _ => None,
         };
         self.toks.expect(&Tok::Semi)?;
@@ -482,11 +493,12 @@ impl Compiler {
     ) -> Result<(), String> {
         loop {
             let name = self.toks.expect_ident()?;
+            validate_user_ident(&name, self.version)?;
             let array = self.array_suffix()?;
             let is_array = matches!(array, ArraySuffix::Sized(_));
             let (ty, len) = self.apply_array(ty, array, None)?;
             self.check_lanes(&ty, || format!("uniform '{name}'"))?;
-            if let Some(kind) = sampler_kind(type_name) {
+            if let Some(kind) = sampler_kind(type_name, self.version) {
                 self.sampler_uniform(name, kind, len, is_array)?;
             } else {
                 let _ = quals;
@@ -505,6 +517,7 @@ impl Compiler {
     fn sampler_uniform_declaration(&mut self, kind: SamplerKind) -> Result<(), String> {
         loop {
             let name = self.toks.expect_ident()?;
+            validate_user_ident(&name, self.version)?;
             let (len, is_array) = match self.array_suffix()? {
                 ArraySuffix::None => (1, false),
                 ArraySuffix::Sized(n) => (n, true),
@@ -560,6 +573,7 @@ impl Compiler {
         }
         loop {
             let name = self.toks.expect_ident()?;
+            validate_user_ident(&name, self.version)?;
             if *self.toks.peek() == Tok::LBracket {
                 return Err("attribute arrays are not supported".into());
             }
@@ -600,6 +614,7 @@ impl Compiler {
         }
         loop {
             let name = self.toks.expect_ident()?;
+            validate_user_ident(&name, self.version)?;
             let array = self.array_suffix()?;
             let (ty, len) = self.apply_array(ty, array, None)?;
             self.check_lanes(&ty, || format!("varying '{name}'"))?;
@@ -640,6 +655,7 @@ impl Compiler {
         }
         loop {
             let name = self.toks.expect_ident()?;
+            validate_user_ident(&name, self.version)?;
             let array = self.array_suffix()?;
             let (ty, len) = self.apply_array(ty, array, None)?;
             self.check_lanes(&ty, || format!("varying '{name}'"))?;
@@ -672,13 +688,15 @@ impl Compiler {
         ty: &Ty,
         quals: &Qualifiers,
     ) -> Result<(), String> {
-        let _ = type_name;
         if self.version == Version::Essl100 {
             return Err("'out' needs GLSL ES 3.00; write gl_FragColor".into());
         }
         let name = self.toks.expect_ident()?;
-        if *ty != Ty::vec(4) {
-            return Err(format!("the fragment output must be a vec4, found {ty}"));
+        validate_user_ident(&name, self.version)?;
+        if !matches!(ty, Ty::Vec(Kind::Float | Kind::Int, 1..=4)) {
+            return Err(format!(
+                "the fragment output must be a float or integer scalar or vector, found {ty}"
+            ));
         }
         self.toks.expect(&Tok::Semi)?;
         // MapLibre declares `out vec4 fragColor;` in its prelude and `out highp vec4
@@ -718,7 +736,10 @@ impl Compiler {
                 "fragment output location {location} is out of range"
             ));
         }
-        let value = self.b.alloc(&Ty::vec(4));
+        let value = self.b.alloc(ty);
+        if Self::is_unsigned_name(type_name) {
+            self.mark_unsigned(&value);
+        }
         self.b.declare(name.clone(), value, true);
         self.color_out.push((name, (location * 4) as u16));
         Ok(())
@@ -1012,15 +1033,18 @@ impl Compiler {
                         .lookup_ref(name)
                         .ok_or_else(|| format!("missing output '{name}'"))?
                         .value();
+                    let value = self.color_output_vec4(&value)?;
                     self.b.return_vec4(&value)?;
                 } else {
-                    for (name, slot) in &self.color_out {
+                    for i in 0..self.color_out.len() {
+                        let (name, slot) = self.color_out[i].clone();
                         let value = self
                             .b
-                            .lookup_ref(name)
+                            .lookup_ref(&name)
                             .ok_or_else(|| format!("missing output '{name}'"))?
                             .value();
-                        self.b.store_output(*slot, &value);
+                        let value = self.color_output_vec4(&value)?;
+                        self.b.store_output(slot, &value);
                     }
                 }
                 for (index, regs) in &self.frag_data {
@@ -1031,11 +1055,27 @@ impl Compiler {
         Ok(())
     }
 
+    /// Pads a fragment color output of 1..=4 lanes with zeros to the four lanes that
+    /// `ReturnVec4` and `StoreOutput` write.
+    fn color_output_vec4(&mut self, value: &Val) -> Result<Val, String> {
+        if matches!(value.ty, Ty::Vec(_, 4)) {
+            return Ok(value.clone().retyped(Ty::vec(4)));
+        }
+        let zero = self.b.const_f32(0.0);
+        let mut parts = Vec::with_capacity(4);
+        parts.push(value.clone());
+        for _ in value.ty.lanes()..4 {
+            parts.push(zero.clone());
+        }
+        self.b.join(&Ty::vec(4), &parts)
+    }
+
     // -- Declarations and qualifiers --------------------------------------------------------
 
     pub(crate) fn struct_declaration(&mut self) -> Result<(), String> {
         self.advance();
         let name = self.toks.expect_ident()?;
+        validate_user_ident(&name, self.version)?;
         self.toks.expect(&Tok::LBrace)?;
         let mut fields = Vec::new();
         while *self.toks.peek() != Tok::RBrace && !self.toks.at_end() {
@@ -1045,6 +1085,7 @@ impl Compiler {
             let ty = self.with_array(ty)?;
             loop {
                 let field = self.toks.expect_ident()?;
+                validate_user_ident(&field, self.version)?;
                 let ty = self.with_array(ty.clone())?;
                 fields.push((field, ty));
                 if !self.toks.eat(&Tok::Comma) {
@@ -1061,6 +1102,7 @@ impl Compiler {
         }
         loop {
             let var = self.toks.expect_ident()?;
+            validate_user_ident(&var, self.version)?;
             let suffix = self.array_suffix()?;
             let init = if self.toks.eat(&Tok::Eq) {
                 Some(self.assign()?)
@@ -1094,11 +1136,15 @@ impl Compiler {
                     b"in" => 4,
                     b"varying" => 5,
                     b"attribute" => 6,
-                    b"flat" => 7,
+                    b"flat" if self.version == Version::Essl300 => 7,
                     b"invariant" => 8,
-                    b"highp" | b"mediump" | b"lowp" | b"smooth" | b"noperspective"
-                    | b"centroid" | b"precise" => 9,
-                    b"layout" => 10,
+                    b"highp" | b"mediump" | b"lowp" => 9,
+                    b"smooth" | b"noperspective" | b"centroid" | b"precise"
+                        if self.version == Version::Essl300 =>
+                    {
+                        9
+                    }
+                    b"layout" if self.version == Version::Essl300 => 10,
                     _ => return Ok(q),
                 },
                 _ => return Ok(q),
@@ -1162,26 +1208,15 @@ impl Compiler {
         self.toks.expect(&Tok::RParen)
     }
 
-    pub(crate) fn is_qualifier(word: &[u8]) -> bool {
-        matches!(
-            word,
-            b"const"
-                | b"highp"
-                | b"mediump"
-                | b"lowp"
-                | b"uniform"
-                | b"in"
-                | b"out"
-                | b"varying"
-                | b"attribute"
-                | b"flat"
-                | b"smooth"
-                | b"noperspective"
-                | b"centroid"
-                | b"invariant"
-                | b"precise"
-                | b"layout"
-        )
+    pub(crate) fn is_qualifier(word: &[u8], version: Version) -> bool {
+        match word {
+            b"const" | b"highp" | b"mediump" | b"lowp" | b"uniform" | b"in" | b"out"
+            | b"varying" | b"attribute" | b"invariant" => true,
+            b"flat" | b"smooth" | b"noperspective" | b"centroid" | b"precise" | b"layout" => {
+                version == Version::Essl300
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn type_named(&self, name: &str) -> Result<Ty, String> {
@@ -1193,33 +1228,34 @@ impl Compiler {
         if let Some(ty) = self.b.struct_named(name) {
             return Ok(Some(ty));
         }
+        // GLSL ES 1.00 does not reserve the ES 3.00 type names, so they are ordinary identifiers.
         let es3 = |ty: Ty| {
             if self.version == Version::Essl300 {
                 Ok(Some(ty))
             } else {
-                Err(err_type_needs_es3(name))
+                Ok(None)
             }
         };
-        Ok(Some(match name {
-            "float" => Ty::FLOAT,
-            "int" => Ty::INT,
-            "bool" => Ty::BOOL,
+        Ok(match name {
+            "float" => Some(Ty::FLOAT),
+            "int" => Some(Ty::INT),
+            "bool" => Some(Ty::BOOL),
             "uint" => return es3(Ty::INT),
-            "vec2" => Ty::vec(2),
-            "vec3" => Ty::vec(3),
-            "vec4" => Ty::vec(4),
-            "ivec2" => Ty::Vec(Kind::Int, 2),
-            "ivec3" => Ty::Vec(Kind::Int, 3),
-            "ivec4" => Ty::Vec(Kind::Int, 4),
-            "bvec2" => Ty::Vec(Kind::Bool, 2),
-            "bvec3" => Ty::Vec(Kind::Bool, 3),
-            "bvec4" => Ty::Vec(Kind::Bool, 4),
+            "vec2" => Some(Ty::vec(2)),
+            "vec3" => Some(Ty::vec(3)),
+            "vec4" => Some(Ty::vec(4)),
+            "ivec2" => Some(Ty::Vec(Kind::Int, 2)),
+            "ivec3" => Some(Ty::Vec(Kind::Int, 3)),
+            "ivec4" => Some(Ty::Vec(Kind::Int, 4)),
+            "bvec2" => Some(Ty::Vec(Kind::Bool, 2)),
+            "bvec3" => Some(Ty::Vec(Kind::Bool, 3)),
+            "bvec4" => Some(Ty::Vec(Kind::Bool, 4)),
             "uvec2" => return es3(Ty::Vec(Kind::Int, 2)),
             "uvec3" => return es3(Ty::Vec(Kind::Int, 3)),
             "uvec4" => return es3(Ty::Vec(Kind::Int, 4)),
-            "mat2" => Ty::mat(2, 2),
-            "mat3" => Ty::mat(3, 3),
-            "mat4" => Ty::mat(4, 4),
+            "mat2" => Some(Ty::mat(2, 2)),
+            "mat3" => Some(Ty::mat(3, 3)),
+            "mat4" => Some(Ty::mat(4, 4)),
             "mat2x2" => return es3(Ty::mat(2, 2)),
             "mat3x3" => return es3(Ty::mat(3, 3)),
             "mat4x4" => return es3(Ty::mat(4, 4)),
@@ -1229,11 +1265,14 @@ impl Compiler {
             "mat3x4" => return es3(Ty::mat(3, 4)),
             "mat4x2" => return es3(Ty::mat(4, 2)),
             "mat4x3" => return es3(Ty::mat(4, 3)),
-            "sampler2D"
-            | "samplerCube"
-            | "sampler3D"
-            | "sampler2DArray"
-            | "sampler2DShadow"
+            "sampler2D" | "samplerCube" => {
+                return Err(format!("sampler '{name}' can only be a uniform"));
+            }
+            "sampler3D" | "sampler2DShadow" if self.version == Version::Essl300 => {
+                return Err(format!("sampler '{name}' can only be a uniform"));
+            }
+            "sampler3D" | "sampler2DShadow" => return Err(err_type_needs_es3(name)),
+            "sampler2DArray"
             | "samplerCubeShadow"
             | "sampler2DArrayShadow"
             | "isampler2D"
@@ -1243,11 +1282,13 @@ impl Compiler {
             | "isampler3D"
             | "usampler3D"
             | "isamplerCube"
-            | "usamplerCube" => {
+            | "usamplerCube"
+                if self.version == Version::Essl300 =>
+            {
                 return Err(format!("sampler '{name}' can only be a uniform"));
             }
             _ => return Ok(None),
-        }))
+        })
     }
 
     pub(crate) fn with_array(&mut self, base: Ty) -> Result<Ty, String> {
@@ -1356,23 +1397,28 @@ fn std140_round_up(value: u32, align: u32) -> u32 {
     value.div_ceil(align) * align
 }
 
-fn sampler_kind(type_name: &str) -> Option<SamplerKind> {
+/// Sampler types a shader source names; ES 3.00-only names are identifiers in ES 1.00 except
+/// `sampler3D` and `sampler2DShadow`, which are ES 1.00 reserved words reported as needing ES 3.00.
+fn sampler_kind(type_name: &str, version: Version) -> Option<SamplerKind> {
     match type_name {
         "sampler2D" => Some(SamplerKind::Tex2D),
         "samplerCube" => Some(SamplerKind::Cube),
         "sampler3D" => Some(SamplerKind::Tex3D),
-        "sampler2DArray" => Some(SamplerKind::Tex2DArray),
         "sampler2DShadow" => Some(SamplerKind::Shadow2D),
-        "samplerCubeShadow" => Some(SamplerKind::ShadowCube),
-        "sampler2DArrayShadow" => Some(SamplerKind::Shadow2DArray),
-        "isampler2D" => Some(SamplerKind::ITex2D),
-        "usampler2D" => Some(SamplerKind::UTex2D),
-        "isampler3D" => Some(SamplerKind::ITex3D),
-        "usampler3D" => Some(SamplerKind::UTex3D),
-        "isampler2DArray" => Some(SamplerKind::ITex2DArray),
-        "usampler2DArray" => Some(SamplerKind::UTex2DArray),
-        "isamplerCube" => Some(SamplerKind::ICube),
-        "usamplerCube" => Some(SamplerKind::UCube),
+        _ if version == Version::Essl300 => match type_name {
+            "sampler2DArray" => Some(SamplerKind::Tex2DArray),
+            "samplerCubeShadow" => Some(SamplerKind::ShadowCube),
+            "sampler2DArrayShadow" => Some(SamplerKind::Shadow2DArray),
+            "isampler2D" => Some(SamplerKind::ITex2D),
+            "usampler2D" => Some(SamplerKind::UTex2D),
+            "isampler3D" => Some(SamplerKind::ITex3D),
+            "usampler3D" => Some(SamplerKind::UTex3D),
+            "isampler2DArray" => Some(SamplerKind::ITex2DArray),
+            "usampler2DArray" => Some(SamplerKind::UTex2DArray),
+            "isamplerCube" => Some(SamplerKind::ICube),
+            "usamplerCube" => Some(SamplerKind::UCube),
+            _ => None,
+        },
         _ => None,
     }
 }

@@ -9,6 +9,7 @@
 
 mod decl;
 mod expr;
+mod ident;
 mod stmt;
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,7 @@ use crate::shader::lex::{describe, lex_into_stripping_directives, Cursor, Tok, T
 use crate::shader::preprocess::{declared_version, preprocess};
 use decl::sampler_name;
 pub(crate) use expr::Arg;
+use ident::validate_user_ident;
 use stmt::UNROLL_TOKEN_BUDGET;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -785,6 +787,12 @@ fn err_ternary_condition(ty: &Ty) -> String {
 #[inline(never)]
 fn err_compare_types(a: &Ty, b: &Ty) -> String {
     format!("cannot compare {a} with {b}")
+}
+
+#[cold]
+#[inline(never)]
+fn err_logical_scalar(ty: &Ty) -> String {
+    format!("logical operators need scalar bools, found {ty}")
 }
 
 #[cold]

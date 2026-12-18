@@ -154,7 +154,7 @@ impl Compiler {
         let Tok::Ident(word) = self.toks.peek() else {
             return Ok(false);
         };
-        if Self::is_qualifier(word.as_bytes()) {
+        if Self::is_qualifier(word.as_bytes(), self.version) {
             return Ok(true);
         }
         Ok(matches!(self.toks.peek_at(1), Tok::Ident(_)) && self.try_type_named(word)?.is_some())
@@ -184,6 +184,7 @@ impl Compiler {
         };
         loop {
             let name = self.toks.expect_ident()?;
+            validate_user_ident(&name, self.version)?;
             let suffix = self.array_suffix()?;
             let needs_len = matches!(suffix, ArraySuffix::Unsized);
             let init = if self.toks.eat(&Tok::Eq) {
@@ -255,6 +256,7 @@ impl Compiler {
         self.advance();
         self.toks.expect(&Tok::LParen)?;
         if let Some(unroll) = self.unroll_plan() {
+            validate_user_ident(&unroll.name, self.version)?;
             return self.unrolled(unroll);
         }
         self.b.push_scope();
@@ -799,7 +801,7 @@ impl Compiler {
         looping: Option<u16>,
     ) -> Result<crate::shader::codegen::Loop, String> {
         let cond = match (cond, looping) {
-            (Some(c), _) if c.ty.kind() != Kind::Bool => {
+            (Some(c), _) if c.ty != Ty::BOOL => {
                 return Err(err_loop_condition(&c.ty));
             }
             (Some(c), Some(f)) => {

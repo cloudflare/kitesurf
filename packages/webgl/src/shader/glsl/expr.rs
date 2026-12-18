@@ -487,8 +487,7 @@ impl Compiler {
     fn logical_or(&mut self) -> Result<Val, String> {
         let mut lhs = self.logical_xor()?;
         while self.toks.eat(&Tok::OrOr) {
-            let rhs = self.logical_xor()?;
-            lhs = self.b.or(&lhs, &rhs)?;
+            lhs = self.logical_operand(lhs, true, Self::logical_xor)?;
         }
         Ok(lhs)
     }
@@ -497,6 +496,12 @@ impl Compiler {
         let mut lhs = self.logical_and()?;
         while self.toks.eat(&Tok::XorXor) {
             let rhs = self.logical_and()?;
+            if lhs.ty != Ty::BOOL {
+                return Err(err_logical_scalar(&lhs.ty));
+            }
+            if rhs.ty != Ty::BOOL {
+                return Err(err_logical_scalar(&rhs.ty));
+            }
             lhs = self.b.compare(Cmp::Ne, &lhs, &rhs)?;
         }
         Ok(lhs)
@@ -505,10 +510,83 @@ impl Compiler {
     fn logical_and(&mut self) -> Result<Val, String> {
         let mut lhs = self.bit_or()?;
         while self.toks.eat(&Tok::AndAnd) {
-            let rhs = self.bit_or()?;
-            lhs = self.b.and(&lhs, &rhs)?;
+            lhs = self.logical_operand(lhs, false, Self::bit_or)?;
         }
         Ok(lhs)
+    }
+
+    /// One `&&` or `||` operand. `&&` evaluates its right operand only when the left is true,
+    /// and `||` only when the left is false, so a right operand with side effects runs in a
+    /// branch. Pure right operands stay branchless.
+    fn logical_operand<F>(&mut self, lhs: Val, is_or: bool, parse_rhs: F) -> Result<Val, String>
+    where
+        F: FnOnce(&mut Self) -> Result<Val, String>,
+    {
+        if lhs.ty != Ty::BOOL {
+            return Err(err_logical_scalar(&lhs.ty));
+        }
+        let rhs_start = self.toks.pos;
+        let rhs_end = self.logical_operand_end(rhs_start);
+        if !self.arm_has_work(rhs_start, rhs_end) {
+            let rhs = parse_rhs(self)?;
+            if rhs.ty != Ty::BOOL {
+                return Err(err_logical_scalar(&rhs.ty));
+            }
+            return if is_or {
+                self.b.or(&lhs, &rhs)
+            } else {
+                self.b.and(&lhs, &rhs)
+            };
+        }
+        let temp = self.b.alloc(&Ty::BOOL);
+        let place = self.b.place_of(&temp);
+        let initial = self.b.const_bool(is_or);
+        self.b.store(&place, &initial)?;
+        let cond = if is_or {
+            self.b.not(&lhs)?.lane(0)
+        } else {
+            lhs.lane(0)
+        };
+        let branch = self.b.begin_if(cond);
+        let rhs = parse_rhs(self)?;
+        if rhs.ty != Ty::BOOL {
+            return Err(err_logical_scalar(&rhs.ty));
+        }
+        self.b.store(&place, &rhs)?;
+        self.b.end_if(branch);
+        self.b.load(&place)
+    }
+
+    /// Index just past the logical operand starting at `from`: the first `&&`, `||`, `^^`,
+    /// `?`, `:`, `,`, `;` or closing bracket outside nested parentheses or brackets.
+    fn logical_operand_end(&self, from: usize) -> usize {
+        let mut depth = 0i32;
+        let mut i = from;
+        loop {
+            match self.toks.tok(i) {
+                Tok::Eof => return i,
+                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                Tok::RParen | Tok::RBracket | Tok::RBrace => {
+                    if depth == 0 {
+                        return i;
+                    }
+                    depth -= 1;
+                }
+                Tok::AndAnd
+                | Tok::OrOr
+                | Tok::XorXor
+                | Tok::Question
+                | Tok::Colon
+                | Tok::Comma
+                | Tok::Semi
+                    if depth == 0 =>
+                {
+                    return i;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
     }
 
     fn bit_or(&mut self) -> Result<Val, String> {
@@ -552,7 +630,7 @@ impl Compiler {
             };
             self.advance();
             let rhs = self.relational()?;
-            if lhs.ty != rhs.ty && !(lhs.ty.is_scalar() && rhs.ty.is_scalar()) {
+            if lhs.ty != rhs.ty {
                 return Err(err_compare_types(&lhs.ty, &rhs.ty));
             }
             let lanes = self.b.compare(cmp, &lhs, &rhs)?;
@@ -885,7 +963,7 @@ impl Compiler {
         let span = self.b.constant(Kind::Int, 4294967296.0);
         let mut parts = Vec::with_capacity(v.ty.lanes());
         for l in 0..v.ty.lanes() {
-            let x = self.b.scalar_at(v.lane(l));
+            let x = self.b.scalar_at(v.lane(l)).retyped(Ty::Vec(v.ty.kind(), 1));
             let negative = self.b.compare(Cmp::Ge, &x, &half)?;
             let wrapped = self.b.arith(Arith::Sub, &x, &span)?;
             parts.push(self.b.select(&negative, &wrapped, &x)?);
@@ -1494,7 +1572,7 @@ const SPECIAL_CALLS: [SpecialCallFn; 6] = [
 ];
 
 fn pick_overload_index(overloads: &[Function], args: &[Arg]) -> Option<usize> {
-    let fits = |f: &Function, exact: bool| {
+    let fits = |f: &Function| {
         f.params.len() == args.len()
             && f.params
                 .iter()
@@ -1502,35 +1580,9 @@ fn pick_overload_index(overloads: &[Function], args: &[Arg]) -> Option<usize> {
                 .all(|(p, a)| match (p.sampler, a) {
                     (Some(_), Arg::Sampler(_)) => true,
                     (Some(_), _) | (None, Arg::Sampler(_)) => false,
-                    (None, Arg::Value(v)) if !exact => coercible(&v.ty, &p.ty),
                     (None, Arg::Value(v)) => v.ty == p.ty,
                     (None, Arg::Place(place)) => place.ty() == p.ty,
                 })
     };
-    overloads
-        .iter()
-        .position(|f| fits(f, true))
-        .or_else(|| overloads.iter().position(|f| fits(f, false)))
-}
-
-/// Whether `Builder::coerce` would accept `from` as `to`, without building a value.
-fn coercible(from: &Ty, to: &Ty) -> bool {
-    if same_shape(from, to) && from.kind() == to.kind() {
-        return true;
-    }
-    let kind_ok =
-        from.kind() == to.kind() || (from.kind() == Kind::Int && to.kind() == Kind::Float);
-    kind_ok && (same_shape(from, to) || (from.is_scalar() && matches!(to, Ty::Vec(..))))
-}
-
-fn same_shape(a: &Ty, b: &Ty) -> bool {
-    match (a, b) {
-        (Ty::Vec(_, x), Ty::Vec(_, y)) => x == y,
-        (Ty::Mat { cols: c1, rows: r1 }, Ty::Mat { cols: c2, rows: r2 }) => c1 == c2 && r1 == r2,
-        (Ty::Array { elem: e1, len: l1 }, Ty::Array { elem: e2, len: l2 }) => {
-            l1 == l2 && same_shape(e1, e2)
-        }
-        (Ty::Struct { id: i1, .. }, Ty::Struct { id: i2, .. }) => i1 == i2,
-        _ => false,
-    }
+    overloads.iter().position(fits)
 }
