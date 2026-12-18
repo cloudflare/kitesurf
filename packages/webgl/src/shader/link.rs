@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 
 use crate::shader::ir::{
     builtin_id, invariant_builtin, vert_out, AttribDesc, GlType, Op, Precision, RawShader,
-    ShaderReflection, ShaderStage, UniformDesc, VaryingDesc, MAX_VARYING_SLOTS,
+    ShaderReflection, ShaderStage, VaryingDesc, MAX_VARYING_SLOTS,
 };
 use crate::shader::opt;
 
@@ -44,16 +44,95 @@ fn packing_shape(ty: GlType) -> (u32, u32) {
     }
 }
 
-fn uniform_pack_vars(uniforms: &[UniformDesc]) -> Vec<PackVar> {
-    uniforms
+fn uniform_pack_vars(stage: &RawShader, active_lens: &[u32]) -> Vec<PackVar> {
+    stage
+        .reflection
+        .uniforms
         .iter()
-        .filter(|u| u.block_name.is_none() && !u.is_std140)
-        .map(|u| {
+        .enumerate()
+        .filter(|(_, u)| u.block_name.is_none() && !u.is_std140)
+        .map(|(i, u)| {
             let (rows, cols) = packing_shape(u.ty);
+            let elements = if u.is_array && u.array_len > 1 {
+                active_lens.get(i).copied().unwrap_or(u.array_len)
+            } else {
+                u.array_len.max(1)
+            };
             PackVar {
-                rows: rows.saturating_mul(u.array_len.max(1)),
+                rows: rows.saturating_mul(elements),
                 cols,
             }
+        })
+        .collect()
+}
+
+/// Per-uniform active array lengths: trailing elements no op can read are truncated.
+fn active_uniform_array_lens(stage: &RawShader) -> Vec<u32> {
+    let mut read_regs = vec![false; usize::from(stage.num_regs)];
+    for op in &stage.ops {
+        op.for_each_read(|r| {
+            if let Some(slot) = read_regs.get_mut(usize::from(r)) {
+                *slot = true;
+            }
+        });
+    }
+    let mut sampler_slots = [false; 256];
+    for op in &stage.ops {
+        if let Some(slot) = op.sampler_slot() {
+            sampler_slots[usize::from(slot)] = true;
+        }
+    }
+    let indexed: Vec<(u16, u8, u16)> = stage
+        .ops
+        .iter()
+        .filter_map(|op| match *op {
+            Op::LoadUniformIndexed {
+                base, stride, len, ..
+            } => Some((base, stride, len)),
+            _ => None,
+        })
+        .collect();
+    stage
+        .reflection
+        .uniforms
+        .iter()
+        .map(|u| {
+            if u.block_name.is_some() || u.is_std140 || !u.is_array || u.array_len <= 1 {
+                return u.array_len;
+            }
+            if u.ty.is_sampler() {
+                let base = u32::from(u.sampler_slot.unwrap_or(0));
+                let mut active = 0;
+                for k in 0..u.array_len {
+                    let slot = base.saturating_add(k);
+                    if sampler_slots.get(slot as usize).copied().unwrap_or(false) {
+                        active = k + 1;
+                    }
+                }
+                return active;
+            }
+            let elem_scalars = (u.ty.scalar_count() as u32).max(1);
+            let start = u32::from(u.offset);
+            let end = start.saturating_add(elem_scalars.saturating_mul(u.array_len));
+            let mut max_idx: Option<u32> = None;
+            for &(reg, slot) in &stage.uniform_inits {
+                if read_regs.get(usize::from(reg)).copied().unwrap_or(false)
+                    && (start..end).contains(&u32::from(slot))
+                {
+                    let idx = (u32::from(slot) - start) / elem_scalars;
+                    max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
+                }
+            }
+            for &(base, stride, len) in &indexed {
+                let base = u32::from(base);
+                if (start..end).contains(&base) && len > 0 {
+                    let hi =
+                        base.saturating_add(u32::from(len - 1).saturating_mul(u32::from(stride)));
+                    let idx = ((hi - start) / elem_scalars).min(u.array_len - 1);
+                    max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
+                }
+            }
+            max_idx.map_or(0, |m| (m + 1).min(u.array_len))
         })
         .collect()
 }
@@ -118,8 +197,10 @@ fn pack_rows(vars: impl IntoIterator<Item = PackVar>, max_rows: u32) -> bool {
 }
 
 fn check_packing(vs: &RawShader, fs: &RawShader, err: &mut String) -> bool {
+    let vs_active = active_uniform_array_lens(vs);
+    let fs_active = active_uniform_array_lens(fs);
     if !pack_rows(
-        uniform_pack_vars(&vs.reflection.uniforms),
+        uniform_pack_vars(vs, &vs_active),
         MAX_VERTEX_UNIFORM_VECTORS,
     ) {
         err.clear();
@@ -127,7 +208,7 @@ fn check_packing(vs: &RawShader, fs: &RawShader, err: &mut String) -> bool {
         return false;
     }
     if !pack_rows(
-        uniform_pack_vars(&fs.reflection.uniforms),
+        uniform_pack_vars(fs, &fs_active),
         MAX_FRAGMENT_UNIFORM_VECTORS,
     ) {
         err.clear();
@@ -462,7 +543,16 @@ pub fn link_raw_capturing(
             &mut program.flat_varying_mask,
             transform_feedback_varyings,
         );
-        ok = merge_uniforms(&program.vs, &program.fs, &mut program.uniforms, &mut error);
+        let vs_active = active_uniform_array_lens(&program.vs);
+        let fs_active = active_uniform_array_lens(&program.fs);
+        ok = merge_uniforms(
+            &program.vs,
+            &program.fs,
+            &vs_active,
+            &fs_active,
+            &mut program.uniforms,
+            &mut error,
+        );
     }
     if !ok {
         return Err(core::mem::take(&mut *error));
@@ -989,11 +1079,15 @@ fn same_varying_key(v: &VaryingDesc, f: &VaryingDesc) -> bool {
 fn merge_uniforms(
     vs: &RawShader,
     fs: &RawShader,
+    vs_active: &[u32],
+    fs_active: &[u32],
     out: &mut Vec<LinkedUniform>,
     err: &mut String,
 ) -> bool {
     out.clear();
     out.reserve(vs.reflection.uniforms.len() + fs.reflection.uniforms.len());
+    let mut merged_active: Vec<u32> =
+        Vec::with_capacity(vs.reflection.uniforms.len() + fs.reflection.uniforms.len());
     let vs_structs = vs
         .reflection
         .link_sigs
@@ -1078,7 +1172,7 @@ fn merge_uniforms(
     }
     let mut by_key: HashMap<(Option<String>, String), usize> =
         HashMap::with_capacity(vs.reflection.uniforms.len() + fs.reflection.uniforms.len());
-    for u in &vs.reflection.uniforms {
+    for (i, u) in vs.reflection.uniforms.iter().enumerate() {
         let key = (u.block_name.clone(), uniform_key(&u.name).to_string());
         by_key.entry(key).or_insert(out.len());
         out.push(LinkedUniform {
@@ -1098,9 +1192,19 @@ fn merge_uniforms(
             is_std140: u.is_std140,
             precision: u.precision,
         });
+        merged_active.push(if u.is_array && u.block_name.is_none() && !u.is_std140 {
+            vs_active.get(i).copied().unwrap_or(u.array_len)
+        } else {
+            u.array_len
+        });
     }
-    for u in &fs.reflection.uniforms {
+    for (i, u) in fs.reflection.uniforms.iter().enumerate() {
         let key = (u.block_name.clone(), uniform_key(&u.name).to_string());
+        let active = if u.is_array && u.block_name.is_none() && !u.is_std140 {
+            fs_active.get(i).copied().unwrap_or(u.array_len)
+        } else {
+            u.array_len
+        };
         if let Some(&index) = by_key.get(&key) {
             let existing = &mut out[index];
             if existing.ty != u.ty || existing.array_len != u.array_len {
@@ -1136,6 +1240,7 @@ fn merge_uniforms(
             }
             existing.is_array |= u.is_array;
             existing.is_std140 |= u.is_std140;
+            merged_active[index] = merged_active[index].max(active);
         } else {
             by_key.insert(key, out.len());
             out.push(LinkedUniform {
@@ -1155,8 +1260,20 @@ fn merge_uniforms(
                 is_std140: u.is_std140,
                 precision: u.precision,
             });
+            merged_active.push(active);
         }
     }
+    let mut kept = Vec::with_capacity(out.len());
+    for (mut u, active) in out.drain(..).zip(merged_active) {
+        if u.is_array && u.block_name.is_none() && !u.is_std140 {
+            if active == 0 {
+                continue;
+            }
+            u.array_len = active;
+        }
+        kept.push(u);
+    }
+    *out = kept;
     true
 }
 
@@ -1178,6 +1295,7 @@ pub fn refresh_attrib_locations(attribs: &mut [AttribDesc], linked: &[LinkedAttr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gl::{constants, ContextConfig, GlContext, DEFAULT_MAX_MEMORY_BYTES};
     use crate::math::Lane16;
     use crate::shader::glsl::compile_stage;
     use crate::shader::ir::{GlApi, NullSampler, MAX_MRT_OUTPUTS, MAX_VARYING_SLOTS};
@@ -1871,5 +1989,134 @@ void main(){ fragColor = vec4(1.0); }
             .all(|op| !matches!(op, Op::LoadInput { .. })));
         let ops = optimized_vertex(&program).op_count();
         assert!(ops <= 8, "a depth-only vertex shader keeps {ops} ops");
+    }
+
+    fn link_in_context(vs_src: &str, fs_src: &str) -> (GlContext, u32) {
+        let mut ctx = GlContext::new(ContextConfig {
+            width: 8,
+            height: 8,
+            api: GlApi::WebGl2,
+            depth: false,
+            stencil: false,
+            alpha: true,
+            premultiplied_alpha: false,
+            preserve_drawing_buffer: false,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+        })
+        .expect("context");
+        let vs = ctx.create_shader(constants::VERTEX_SHADER);
+        ctx.shader_source(vs, vs_src);
+        assert!(ctx.compile_shader(vs));
+        let fs = ctx.create_shader(constants::FRAGMENT_SHADER);
+        ctx.shader_source(fs, fs_src);
+        assert!(ctx.compile_shader(fs));
+        let program = ctx.create_program();
+        ctx.attach_shader(program, vs);
+        ctx.attach_shader(program, fs);
+        assert!(
+            ctx.link_program(program),
+            "{}",
+            ctx.get_program_info_log(program)
+        );
+        (ctx, program)
+    }
+
+    #[test]
+    fn unused_trailing_uniform_array_elements_are_truncated() {
+        let vs = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+        let fs = format!(
+            r#"#version 300 es
+precision highp float;
+uniform vec4 colora[{}];
+out vec4 fragColor;
+void main(){{ fragColor = colora[5]; }}
+"#,
+            MAX_FRAGMENT_UNIFORM_VECTORS * 2
+        );
+        let program = link(vs, &fs, &[]);
+        let colora = program
+            .uniforms
+            .iter()
+            .find(|u| u.name == "colora")
+            .expect("colora");
+        assert_eq!(colora.array_len, 6);
+
+        let (ctx, prog) = link_in_context(vs, &fs);
+        for index in 0..=5 {
+            assert!(
+                ctx.get_uniform_location(prog, &format!("colora[{index}]")) >= 0,
+                "colora[{index}] must resolve"
+            );
+        }
+        assert_eq!(ctx.get_uniform_location(prog, "colora[6]"), -1);
+    }
+
+    #[test]
+    fn dynamically_indexed_uniform_array_keeps_declared_length() {
+        let vs = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+        let fs = format!(
+            r#"#version 300 es
+precision highp float;
+uniform vec4 colora[{}];
+uniform int idx;
+out vec4 fragColor;
+void main(){{ fragColor = colora[idx]; }}
+"#,
+            MAX_FRAGMENT_UNIFORM_VECTORS * 2
+        );
+        let v = compile_stage(vs, ShaderStage::Vertex, GlApi::WebGl2).expect("vertex");
+        let f = compile_stage(&fs, ShaderStage::Fragment, GlApi::WebGl2).expect("fragment");
+        let err = link_raw(v, f, &[]).expect_err("dynamic indexing uses the whole array");
+        assert!(err.contains("too many uniform vectors"), "{err}");
+    }
+
+    #[test]
+    fn uniform_array_declared_lengths_must_match_across_stages() {
+        let vs = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+uniform vec4 a[4];
+void main(){ gl_Position = vec4(a_pos + a[1].xy, 0.0, 1.0); }
+"#;
+        let fs = r#"#version 300 es
+precision highp float;
+uniform vec4 a[6];
+out vec4 fragColor;
+void main(){ fragColor = a[1]; }
+"#;
+        let v = compile_stage(vs, ShaderStage::Vertex, GlApi::WebGl2).expect("vertex");
+        let f = compile_stage(fs, ShaderStage::Fragment, GlApi::WebGl2).expect("fragment");
+        let err = link_raw(v, f, &[]).expect_err("declared array lengths differ");
+        assert!(err.contains("'a'") && err.contains("different"), "{err}");
+    }
+
+    #[test]
+    fn std140_member_array_keeps_declared_length() {
+        let vs = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+        let fs = r#"#version 300 es
+precision highp float;
+layout(std140) uniform U { float w[4]; } u;
+out vec4 fragColor;
+void main(){ fragColor = vec4(u.w[1], 0.0, 0.0, 1.0); }
+"#;
+        let program = link(vs, fs, &[]);
+        let w = program
+            .uniforms
+            .iter()
+            .find(|u| u.name == "U.w")
+            .expect("U.w");
+        assert_eq!(w.array_len, 4);
     }
 }

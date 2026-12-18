@@ -17,7 +17,7 @@ pub(super) const VS: &str = r#"
         void main() {
             v_uv = a_pos.xy;
             vec4 p = u_mvp * vec4(a_pos + u_light.pos * 0.0, 1.0);
-            p.x += u_weights[0] * 0.0;
+            p.x += (u_weights[0] + u_weights[3]) * 0.0;
             gl_Position = p;
         }
     "#;

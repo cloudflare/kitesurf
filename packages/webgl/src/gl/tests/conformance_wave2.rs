@@ -2626,7 +2626,7 @@ fn matrix_transpose_and_oversized_uniform_arrays_follow_webgl2() {
         uniform mat2 m2;\nuniform mat2x3 m23;\nuniform float arr[3];\n\
         uniform vec2 varr[3];\nuniform mat2 marr[2];\nuniform vec2 single;\n\
         out vec4 c;\n\
-        void main(){ c = vec4(m2[0][0], m23[0][0], arr[0] + varr[0].x + marr[0][0][0], single.x); }";
+        void main(){ c = vec4(m2[0][0], m23[0][0], arr[2] + varr[2].x + marr[1][0][0], single.x); }";
     let prog = link(&mut ctx, vs, fs);
     ctx.use_program(prog);
     let m2 = ctx.get_uniform_location(prog, "m2");
