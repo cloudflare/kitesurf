@@ -560,6 +560,74 @@ fn non_affine_and_control_flow_stages_are_rejected() {
     );
 }
 
+const INT_VARYING_FS: &str = r#"#version 300 es
+        precision mediump float;
+        flat in int v_out;
+        out vec4 fragColor;
+        void main() { fragColor = vec4(float(v_out), 0.0, 0.0, 1.0); }
+    "#;
+
+#[test]
+fn integer_attribute_or_uniform_stages_stay_on_the_vm() {
+    let attrib_vs = r#"#version 300 es
+        precision highp float;
+        in highp int a_in;
+        flat out highp int v_out;
+        void main() {
+            v_out = a_in;
+            gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+        }
+    "#;
+    let prog = compile_and_link(
+        attrib_vs,
+        INT_VARYING_FS,
+        GlApi::WebGl2,
+        &[("a_in".to_string(), 0)],
+    )
+    .expect("int attribute compile");
+    assert!(
+        VsFastKernel::detect(&prog.vs).is_none(),
+        "an integer attribute must stay on the VM"
+    );
+
+    let uniform_vs = r#"#version 300 es
+        precision highp float;
+        uniform int u_k;
+        flat out highp int v_out;
+        void main() {
+            v_out = u_k;
+            gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+        }
+    "#;
+    let prog = compile_and_link(uniform_vs, INT_VARYING_FS, GlApi::WebGl2, &[])
+        .expect("int uniform compile");
+    assert!(
+        VsFastKernel::detect(&prog.vs).is_none(),
+        "an integer uniform must stay on the VM"
+    );
+
+    let constant_vs = r#"#version 300 es
+        precision highp float;
+        in vec3 a_pos;
+        flat out int v_out;
+        void main() {
+            v_out = 1;
+            gl_Position = vec4(a_pos, 1.0);
+        }
+    "#;
+    let prog = compile_and_link(
+        constant_vs,
+        INT_VARYING_FS,
+        GlApi::WebGl2,
+        &[("a_pos".to_string(), 0)],
+    )
+    .expect("constant int varying compile");
+    assert!(
+        VsFastKernel::detect(&prog.vs).is_none(),
+        "a float-evaluated integer varying must stay on the VM"
+    );
+}
+
 #[test]
 fn attribute_free_stage_is_a_constant_position() {
     const VS: &str = r#"

@@ -5,7 +5,7 @@
 use core::mem::size_of;
 
 use crate::math::{Lane16, Lane4};
-use crate::shader::ir::{CompiledShader, Op, MAX_ATTRIB_SLOTS};
+use crate::shader::ir::{vert_out, CompiledShader, GlType, Op, MAX_ATTRIB_SLOTS};
 
 use super::eval::{
     constant_poly, uniform_constant_poly, Eval, FeatureDef, FeatureKind, Poly, Term, Value,
@@ -542,6 +542,46 @@ impl VsFastScratch {
     }
 }
 
+/// True for scalar, vector and matrix float reflection types; integer, boolean and sampler
+/// types are rejected by the fast path.
+fn is_float_gl_type(ty: GlType) -> bool {
+    matches!(
+        ty,
+        GlType::Float
+            | GlType::Vec2
+            | GlType::Vec3
+            | GlType::Vec4
+            | GlType::Mat2
+            | GlType::Mat3
+            | GlType::Mat4
+            | GlType::Mat2x3
+            | GlType::Mat2x4
+            | GlType::Mat3x2
+            | GlType::Mat3x4
+            | GlType::Mat4x2
+            | GlType::Mat4x3
+    )
+}
+
+/// True for integer and boolean reflection types whose values are raw 32-bit words.
+fn is_int_or_bool_gl_type(ty: GlType) -> bool {
+    matches!(
+        ty,
+        GlType::Int
+            | GlType::IVec2
+            | GlType::IVec3
+            | GlType::IVec4
+            | GlType::UInt
+            | GlType::UVec2
+            | GlType::UVec3
+            | GlType::UVec4
+            | GlType::Bool
+            | GlType::BVec2
+            | GlType::BVec3
+            | GlType::BVec4
+    )
+}
+
 /// A vertex stage recognized as an affine match, before its uniforms are folded in.
 #[derive(Clone, Debug)]
 pub struct VsFastKernel {
@@ -564,6 +604,38 @@ impl VsFastKernel {
         if vs.reflection.builtin_mask != 0 {
             return None;
         }
+        // Only float inputs survive float `mul_add`: it canonicalizes NaN and subnormal
+        // patterns and drops the sign of zero, all of which integer inputs can carry.
+        if vs
+            .reflection
+            .attributes
+            .iter()
+            .any(|a| !is_float_gl_type(a.ty))
+        {
+            return None;
+        }
+        if vs
+            .reflection
+            .uniforms
+            .iter()
+            .any(|u| is_int_or_bool_gl_type(u.ty))
+        {
+            return None;
+        }
+        let mut int_output_mask = 0u128;
+        for varying in &vs.reflection.varyings {
+            if !is_int_or_bool_gl_type(varying.ty) {
+                continue;
+            }
+            let start = usize::from(vert_out::VARYING_BASE) + usize::from(varying.slot_start);
+            let end = start.checked_add(usize::from(varying.scalar_count))?;
+            if end > 128 {
+                return None;
+            }
+            for slot in start..end {
+                int_output_mask |= 1u128 << slot;
+            }
+        }
         let kernel = Self {
             ops: vs.ops.as_slice().into(),
             setup_ops: vs.setup_ops.as_slice().into(),
@@ -575,7 +647,7 @@ impl VsFastKernel {
         // Validate with every uniform read as zero. Term structure never depends on a value,
         // because a term is kept even when its coefficient is zero, so this is the same walk
         // `prepare` repeats against the real values.
-        if kernel.evaluate(&[], 0).is_some() {
+        if kernel.evaluate(&[], 0, int_output_mask).is_some() {
             return Some(kernel);
         }
         // An instanced stage only folds once its `divisor > 0` attributes read as instance
@@ -587,7 +659,7 @@ impl VsFastKernel {
             let mask = (0..span)
                 .filter(|offset| start + offset < MAX_ATTRIB_SLOTS)
                 .fold(0u64, |mask, offset| mask | 1u64 << (start + offset));
-            if kernel.evaluate(&[], mask).is_some() {
+            if kernel.evaluate(&[], mask, int_output_mask).is_some() {
                 return Some(kernel);
             }
         }
@@ -633,9 +705,14 @@ impl VsFastKernel {
     }
 
     /// Runs the whole stage symbolically: `setup_ops`, then the body, collecting its stores.
-    fn evaluate(&self, uniforms: &[f32], inst_attr_mask: u64) -> Option<()> {
+    fn evaluate(&self, uniforms: &[f32], inst_attr_mask: u64, int_output_mask: u128) -> Option<()> {
         let mut scratch = VsFastScratch::default();
-        self.evaluate_into(uniforms, inst_attr_mask, &mut scratch)
+        self.evaluate_into(uniforms, inst_attr_mask, &mut scratch)?;
+        Self::validate_int_outputs(
+            scratch.arena.as_slice(),
+            scratch.stores.as_slice(),
+            int_output_mask,
+        )
     }
 
     /// Runs the whole stage symbolically into caller-owned buffers, clearing them first.
@@ -681,7 +758,31 @@ impl VsFastKernel {
             eval.set(reg, idx);
         }
         eval.run(&self.setup_ops, stores, coefs)?;
-        eval.run(&self.ops, stores, coefs)?;
+        eval.run(&self.ops, stores, coefs)
+    }
+
+    /// Rejects a store whose float-evaluated value would land in an integer or boolean
+    /// varying, where the raw 32-bit pattern could lose sign or NaN bits.
+    fn validate_int_outputs(
+        arena: &[Value],
+        stores: &[(u16, u32)],
+        int_output_mask: u128,
+    ) -> Option<()> {
+        for (index, &(slot, value)) in stores.iter().enumerate() {
+            if usize::from(slot) >= 128 || (int_output_mask >> slot) & 1 == 0 {
+                continue;
+            }
+            // A later store to the same slot overwrites this one, matching `build_into`.
+            if stores
+                .get(index + 1..)
+                .is_some_and(|later| later.iter().any(|&(later_slot, _)| later_slot == slot))
+            {
+                continue;
+            }
+            if !matches!(arena.get(value as usize)?, Value::RawFeature(_)) {
+                return None;
+            }
+        }
         Some(())
     }
 }

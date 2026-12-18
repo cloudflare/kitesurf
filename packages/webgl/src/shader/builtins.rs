@@ -1155,10 +1155,8 @@ impl Builder {
         let shift = self.const_u32(16);
         let lo_bits = self.bitwise(BitOp::And, &u, &mask)?;
         let hi_bits = self.bitwise(BitOp::UShr, &u, &shift)?;
-        let lo_f = self.convert_typed(&lo_bits, Kind::Float, true, false);
-        let hi_f = self.convert_typed(&hi_bits, Kind::Float, true, false);
-        let lo = self.half_decode(&lo_f)?;
-        let hi = self.half_decode(&hi_f)?;
+        let lo = self.half_decode(&lo_bits)?;
+        let hi = self.half_decode(&hi_bits)?;
         self.join(&Ty::vec(2), &[lo, hi])
     }
 
@@ -1169,10 +1167,42 @@ impl Builder {
         Ok(half_eval(self, x, HALF_STEPS))
     }
 
-    /// The `f32` value of the integer binary16 bit pattern `h`; `exp == 31` decodes to infinity.
+    /// Decodes the integer binary16 bit pattern `h` to an `f32` with exact integer bit math.
     #[inline(never)]
     fn half_decode(&mut self, h: &Val) -> Result<Val, String> {
-        Ok(half_eval(self, h, HALF_DECODE_STEPS))
+        let sign_mask = self.const_u32(0x8000);
+        let sign_shifted = self.bitwise(BitOp::And, h, &sign_mask)?;
+        let c16 = self.const_u32(16);
+        let sign = self.bitwise(BitOp::Shl, &sign_shifted, &c16)?;
+        let c10 = self.const_u32(10);
+        let exp_shifted = self.bitwise(BitOp::UShr, h, &c10)?;
+        let exp_mask = self.const_u32(0x1f);
+        let exp = self.bitwise(BitOp::And, &exp_shifted, &exp_mask)?;
+        let mant_mask = self.const_u32(0x3ff);
+        let mant = self.bitwise(BitOp::And, h, &mant_mask)?;
+        let c13 = self.const_u32(13);
+        let mant_hi = self.bitwise(BitOp::Shl, &mant, &c13)?;
+        let bias = self.const_u32(112);
+        let c23 = self.const_u32(23);
+        let exp_biased = self.arith_int(Arith::Add, &exp, &bias, true)?;
+        let exp_norm = self.bitwise(BitOp::Shl, &exp_biased, &c23)?;
+        let norm_sign = self.bitwise(BitOp::Or, &sign, &exp_norm)?;
+        let norm_bits = self.bitwise(BitOp::Or, &norm_sign, &mant_hi)?;
+        let inf_exp = self.const_u32(0x7f80_0000);
+        let inf_sign = self.bitwise(BitOp::Or, &sign, &inf_exp)?;
+        let inf_bits = self.bitwise(BitOp::Or, &inf_sign, &mant_hi)?;
+        let mant_f = self.convert_typed(&mant, Kind::Float, true, false);
+        let scale = self.constant(Kind::Float, f32::from_bits(0x3380_0000));
+        let sub_f = self.arith(Arith::Mul, &mant_f, &scale)?;
+        let sub_u = self.bit_cast(&sub_f, BitCast::FloatToUint)?;
+        let sub_bits = self.bitwise(BitOp::Or, &sign, &sub_u)?;
+        let zero = self.const_u32(0);
+        let c31 = self.const_u32(31);
+        let is_zero = self.compare_int(Cmp::Eq, &exp, &zero, true)?;
+        let is_inf = self.compare_int(Cmp::Eq, &exp, &c31, true)?;
+        let non_zero = self.select(&is_inf, &inf_bits, &norm_bits)?;
+        let res_bits = self.select(&is_zero, &sub_bits, &non_zero)?;
+        self.bit_cast(&res_bits, BitCast::ToFloat)
     }
 
     // -- Texture sampling -------------------------------------------------------------------
@@ -2755,7 +2785,6 @@ enum HalfBin {
     Ge,
     Eq,
     Or,
-    FloorMod,
     Atan2,
 }
 
@@ -2763,7 +2792,6 @@ enum HalfBin {
 enum HalfZip {
     Max,
     Min,
-    FloorMod,
 }
 
 #[derive(Clone, Copy)]
@@ -2813,34 +2841,6 @@ const HALF_STEPS: &[HalfStep] = &[
     HalfStep::Const(31744.0),
     HalfStep::Binary(HalfBin::Min, 31, 32),
     HalfStep::Binary(HalfBin::Add, 33, 9),
-];
-
-/// `half_decode` as a table over the input in slot 0.
-const HALF_DECODE_STEPS: &[HalfStep] = &[
-    HalfStep::Const(1.0),
-    HalfStep::Const(32768.0),
-    HalfStep::Binary(HalfBin::Ge, 0, 2),
-    HalfStep::Binary(HalfBin::FloorMod, 0, 2),
-    HalfStep::Const(1024.0),
-    HalfStep::Binary(HalfBin::Div, 4, 5),
-    HalfStep::Unary(HalfUn::Floor, 6),
-    HalfStep::Binary(HalfBin::FloorMod, 4, 5),
-    HalfStep::Binary(HalfBin::Div, 8, 5),
-    HalfStep::Const(15.0),
-    HalfStep::Binary(HalfBin::Sub, 7, 10),
-    HalfStep::Unary(HalfUn::Exp2, 11),
-    HalfStep::Binary(HalfBin::Add, 1, 9),
-    HalfStep::Binary(HalfBin::Mul, 13, 12),
-    HalfStep::Const(6.103_515_6e-5),
-    HalfStep::Binary(HalfBin::Mul, 9, 15),
-    HalfStep::Binary(HalfBin::Lt, 7, 1),
-    HalfStep::Select(17, 16, 14),
-    HalfStep::Const(31.0),
-    HalfStep::Binary(HalfBin::Ge, 7, 19),
-    HalfStep::Const(f32::INFINITY),
-    HalfStep::Select(20, 21, 18),
-    HalfStep::Unary(HalfUn::Neg, 22),
-    HalfStep::Select(3, 23, 22),
 ];
 
 /// `grad_lod` inputs are `w, h, du_dx, dv_dx, du_dy, dv_dy`.
@@ -2975,7 +2975,6 @@ fn half_zip_op(op: HalfZip) -> fn(u16, u16, u16) -> Op {
     match op {
         HalfZip::Max => |dst, a, b| Op::Max { dst, a, b },
         HalfZip::Min => |dst, a, b| Op::Min { dst, a, b },
-        HalfZip::FloorMod => |dst, a, b| Op::FloorMod { dst, a, b },
     }
 }
 
@@ -3080,9 +3079,6 @@ fn eval_half_steps(b: &mut Builder, slots: &mut Vec<Val>, steps: &[HalfStep]) {
                 HalfBin::Add => half_push_arith(b, slots, Arith::Add, a, c),
                 HalfBin::Max => half_push_zip_fn(b, slots, half_zip_op(HalfZip::Max), a, c),
                 HalfBin::Min => half_push_zip_fn(b, slots, half_zip_op(HalfZip::Min), a, c),
-                HalfBin::FloorMod => {
-                    half_push_zip_fn(b, slots, half_zip_op(HalfZip::FloorMod), a, c)
-                }
                 HalfBin::Atan2 => {
                     half_push_zip_fn(b, slots, |dst, y, x| Op::Atan2 { dst, y, x }, a, c)
                 }
@@ -3765,6 +3761,57 @@ void main(){
             "0x0001 is the smallest subnormal"
         );
         assert_eq!(lane(&outputs, 2), 0.0, "0x8000 decodes to negative zero");
+    }
+
+    #[test]
+    fn unpack_half2x16_is_bit_exact_across_half_classes() {
+        let cases = [
+            (0x3c00u16, 1.0f32),
+            (0x3555, 1365.0 / 4096.0),
+            (0xbc00, -1.0),
+            (0x7bff, 65504.0),
+            (0x0400, 2f32.powi(-14)),
+            (0x0001, 2f32.powi(-24)),
+            (0x03ff, 1023.0 / 16_777_216.0),
+            (0x8001, -2f32.powi(-24)),
+            (0x0000, 0.0),
+            (0x8000, -0.0),
+            (0x7c00, f32::INFINITY),
+            (0xfc00, f32::NEG_INFINITY),
+        ];
+        for chunk in cases.chunks(4) {
+            let source = format!(
+                r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){{
+  fragColor = vec4(unpackHalf2x16(0x{:04X}).x, unpackHalf2x16(0x{:04X}).x,
+                   unpackHalf2x16(0x{:04X}).x, unpackHalf2x16(0x{:04X}).x);
+}}
+"#,
+                chunk[0].0, chunk[1].0, chunk[2].0, chunk[3].0
+            );
+            let outputs = run_fragment(&source);
+            for (index, &(half, want)) in chunk.iter().enumerate() {
+                assert_eq!(
+                    lane(&outputs, index).to_bits(),
+                    want.to_bits(),
+                    "half {half:#06x} must decode bit-exactly"
+                );
+            }
+        }
+
+        let outputs = run_fragment(
+            r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  fragColor = vec4(unpackHalf2x16(0x7C01).x, unpackHalf2x16(0x7E00).x, 0.0, 0.0);
+}
+"#,
+        );
+        assert!(lane(&outputs, 0).is_nan(), "0x7C01 decodes to NaN");
+        assert!(lane(&outputs, 1).is_nan(), "0x7E00 decodes to NaN");
     }
 
     #[test]
