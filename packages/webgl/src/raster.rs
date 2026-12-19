@@ -94,11 +94,11 @@ const VRS_QUADS: usize = LANES_PER_BATCH;
 /// on a quad grid starting one pixel before an odd tile origin.
 const AFFINE_COLS: usize = 18;
 /// Clipped box span one axis needs before 4x4 super-quad packing beats the per-quad walk.
-/// Tight 2x2 VRS already handles varying-UV mipmapped draws, so coarse VRS now serves computed-UV
-/// and cubemap draws where a 12x8 tile clip saves ~2x fragment lanes over per-quad fallback.
-const VRS_COARSE_SPAN: i32 = 12;
-/// Clipped box span both axes need before the coarse walk is considered at all: two super-quads.
-const VRS_COARSE_MIN: i32 = 8;
+/// Tight 2x2 VRS handles varying-UV mipmapped draws; coarse VRS serves computed-UV and cubemap
+/// draws, where an 8x4 tile clip (including 4..7px tile-edge overhangs) beats per-quad fallback.
+const VRS_COARSE_SPAN: i32 = 8;
+/// Clipped box span both axes need before the coarse walk is considered at all: one super-quad.
+const VRS_COARSE_MIN: i32 = 4;
 /// `builtin_id::*` bits that read `gl_FragCoord`, which a quad-centre sample cannot reproduce.
 const FRAG_COORD_MASK: u16 = (1 << builtin_id::FRAG_COORD_X)
     | (1 << builtin_id::FRAG_COORD_Y)
