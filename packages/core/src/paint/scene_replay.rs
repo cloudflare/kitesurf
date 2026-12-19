@@ -2909,7 +2909,11 @@ struct FullViewportImageProbe {
     w: f32,
     h: f32,
     clip_depth: u32,
+    post_depth: u32,
+    draw_ops: u32,
+    image_draw_op: u32,
     image_hash: Option<u64>,
+    overlay_bbox: Option<[f32; 4]>,
     bail: bool,
 }
 
@@ -2930,20 +2934,105 @@ impl FullViewportImageProbe {
             && rect[2] + tx >= self.w
             && rect[3] + ty >= self.h
     }
+
+    fn expand_point(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            self.bail = true;
+            return;
+        }
+        self.overlay_bbox = Some(match self.overlay_bbox {
+            Some([x0, y0, x1, y1]) => [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+            None => [x, y, x, y],
+        });
+    }
+
+    fn expand_rect(&mut self, t: DecodedTransform, r: [f32; 4], pad: f32) {
+        let [a, b, c, d, e, f] = t.0;
+        let corners = [
+            (r[0] - pad, r[1] - pad),
+            (r[2] + pad, r[1] - pad),
+            (r[0] - pad, r[3] + pad),
+            (r[2] + pad, r[3] + pad),
+        ];
+        for (x, y) in corners {
+            self.expand_point(a * x + c * y + e, b * x + d * y + f);
+        }
+    }
+
+    fn expand_path(&mut self, t: DecodedTransform, els: &[DecodedPathEl], pad: f32) {
+        let mut r = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let mut any = false;
+        let mut add = |x: f32, y: f32| {
+            any = true;
+            r[0] = r[0].min(x);
+            r[1] = r[1].min(y);
+            r[2] = r[2].max(x);
+            r[3] = r[3].max(y);
+        };
+        for el in els {
+            match *el {
+                DecodedPathEl::Move { x, y } | DecodedPathEl::Line { x, y } => add(x, y),
+                DecodedPathEl::Quad { cx, cy, x, y } => {
+                    add(cx, cy);
+                    add(x, y);
+                }
+                DecodedPathEl::Curve {
+                    c1x,
+                    c1y,
+                    c2x,
+                    c2y,
+                    x,
+                    y,
+                } => {
+                    add(c1x, c1y);
+                    add(c2x, c2y);
+                    add(x, y);
+                }
+                DecodedPathEl::Close => {}
+            }
+        }
+        if any {
+            self.expand_rect(t, r, pad);
+        }
+    }
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl SceneVisitor for FullViewportImageProbe {
-    fn on_push_layer(&mut self, _: u8, _: u8, _: f32, _: DecodedTransform, _: &[DecodedPathEl]) {
-        self.bail = true;
+    fn on_push_layer(
+        &mut self,
+        blend_mix: u8,
+        blend_compose: u8,
+        _: f32,
+        _: DecodedTransform,
+        _: &[DecodedPathEl],
+    ) {
+        if self.image_hash.is_some() && blend_mix == 0 && blend_compose == 3 {
+            self.post_depth += 1;
+        } else {
+            self.bail = true;
+        }
     }
 
     fn on_push_clip_layer(&mut self, _: DecodedTransform, _: &[DecodedPathEl]) {
-        self.bail = true;
+        if self.image_hash.is_some() {
+            self.post_depth += 1;
+        } else {
+            self.bail = true;
+        }
     }
 
     fn on_push_clip_rect(&mut self, transform: DecodedTransform, rect: [f32; 4]) {
         if self.bail {
+            return;
+        }
+        if self.image_hash.is_some() {
+            self.post_depth += 1;
             return;
         }
         let Some((tx, ty)) = Self::pure_translation(transform) else {
@@ -2970,7 +3059,9 @@ impl SceneVisitor for FullViewportImageProbe {
     }
 
     fn on_pop_layer(&mut self) {
-        if self.clip_depth > 0 {
+        if self.post_depth > 0 {
+            self.post_depth -= 1;
+        } else if self.clip_depth > 0 {
             self.clip_depth -= 1;
         } else {
             self.bail = true;
@@ -2980,12 +3071,17 @@ impl SceneVisitor for FullViewportImageProbe {
     fn on_fill(
         &mut self,
         _: DecodedFillRule,
-        _: DecodedTransform,
+        transform: DecodedTransform,
         _: Option<DecodedTransform>,
         _: DecodedPaint,
-        _: &[DecodedPathEl],
+        path: &[DecodedPathEl],
     ) {
-        self.bail = true;
+        self.draw_ops += 1;
+        if self.image_hash.is_some() {
+            self.expand_path(transform, path, 0.0);
+        } else {
+            self.bail = true;
+        }
     }
 
     fn on_fill_rect(
@@ -2996,11 +3092,12 @@ impl SceneVisitor for FullViewportImageProbe {
         paint: DecodedPaint,
         rect: [f32; 4],
     ) {
+        self.draw_ops += 1;
         if self.bail {
             return;
         }
         if self.image_hash.is_some() {
-            self.bail = true;
+            self.expand_rect(transform, rect, 0.0);
             return;
         }
         match paint {
@@ -3022,6 +3119,7 @@ impl SceneVisitor for FullViewportImageProbe {
                 };
                 if tx + bx == 0.0 && ty + by == 0.0 && self.covers_viewport(rect, tx, ty) {
                     self.image_hash = Some(content_hash);
+                    self.image_draw_op = self.draw_ops;
                 } else {
                     self.bail = true;
                 }
@@ -3032,46 +3130,88 @@ impl SceneVisitor for FullViewportImageProbe {
 
     fn on_stroke(
         &mut self,
-        _: f32,
+        width: f32,
         _: f32,
         _: DecodedCap,
         _: DecodedJoin,
         _: f32,
         _: &[f32],
-        _: DecodedTransform,
+        transform: DecodedTransform,
         _: Option<DecodedTransform>,
         _: DecodedPaint,
-        _: &[DecodedPathEl],
+        path: &[DecodedPathEl],
     ) {
-        self.bail = true;
+        self.draw_ops += 1;
+        if self.image_hash.is_some() {
+            self.expand_path(transform, path, width.abs() + 2.0);
+        } else {
+            self.bail = true;
+        }
     }
 
     fn on_glyph_run(
         &mut self,
         _: u32,
-        _: f32,
+        font_size: f32,
         _: &[i16],
-        _: DecodedTransform,
+        transform: DecodedTransform,
         _: DecodedPaint,
-        _: &[(u32, f32, f32)],
+        glyphs: &[(u32, f32, f32)],
     ) {
-        self.bail = true;
+        self.draw_ops += 1;
+        if self.image_hash.is_none() {
+            self.bail = true;
+            return;
+        }
+        if glyphs.is_empty() {
+            return;
+        }
+        let mut r = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for &(_, gx, gy) in glyphs {
+            r[0] = r[0].min(gx);
+            r[1] = r[1].min(gy);
+            r[2] = r[2].max(gx);
+            r[3] = r[3].max(gy);
+        }
+        self.expand_rect(transform, r, font_size.abs() * 2.0 + 4.0);
     }
 
     fn on_text_run(
         &mut self,
         _: u32,
-        _: f32,
+        font_size: f32,
         _: &[i16],
-        _: DecodedTransform,
+        transform: DecodedTransform,
         _: (u8, u8, u8, u8),
-        _: i16,
-        _: i16,
-        _: &[u8],
+        start_x_q3: i16,
+        start_y_q3: i16,
+        text_utf8: &[u8],
         _: &[(u16, i8)],
         _: u8,
     ) {
-        self.bail = true;
+        self.draw_ops += 1;
+        if self.image_hash.is_none() {
+            self.bail = true;
+            return;
+        }
+        let sx = f32::from(start_x_q3) / 8.0;
+        let sy = f32::from(start_y_q3) / 8.0;
+        let span = (text_utf8.len() as f32) * font_size.abs() + font_size.abs() * 2.0;
+        self.expand_rect(
+            transform,
+            [
+                sx,
+                sy - font_size.abs() * 1.5,
+                sx + span,
+                sy + font_size.abs(),
+            ],
+            4.0,
+        );
     }
 
     fn on_box_shadow(&mut self, _: DecodedTransform, _: &scene_decode::DecodedBoxShadow) {
@@ -3079,7 +3219,262 @@ impl SceneVisitor for FullViewportImageProbe {
     }
 }
 
-/// Bypasses vello_cpu when a scene only paints a 1:1 full-viewport opaque image.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn shift_transform(t: DecodedTransform, dx: f32, dy: f32) -> DecodedTransform {
+    DecodedTransform([t.0[0], t.0[1], t.0[2], t.0[3], t.0[4] + dx, t.0[5] + dy])
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+struct OverlayFilterVisitor<'a, 'b, S: PaintScene> {
+    inner: ReplayVisitor<'a, 'b, S>,
+    skip_until_draw_op: u32,
+    draw_ops: u32,
+    post_depth: u32,
+    dx: f32,
+    dy: f32,
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+impl<'a, 'b, S: PaintScene> OverlayFilterVisitor<'a, 'b, S> {
+    #[inline]
+    fn active(&self) -> bool {
+        self.draw_ops >= self.skip_until_draw_op
+    }
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+impl<'a, 'b, S: PaintScene> SceneVisitor for OverlayFilterVisitor<'a, 'b, S> {
+    fn on_push_layer(
+        &mut self,
+        blend_mix: u8,
+        blend_compose: u8,
+        alpha: f32,
+        transform: DecodedTransform,
+        clip_path: &[DecodedPathEl],
+    ) {
+        if self.active() {
+            self.post_depth += 1;
+            self.inner.on_push_layer(
+                blend_mix,
+                blend_compose,
+                alpha,
+                shift_transform(transform, self.dx, self.dy),
+                clip_path,
+            );
+        }
+    }
+
+    fn on_push_clip_layer(&mut self, transform: DecodedTransform, clip_path: &[DecodedPathEl]) {
+        if self.active() {
+            self.post_depth += 1;
+            self.inner
+                .on_push_clip_layer(shift_transform(transform, self.dx, self.dy), clip_path);
+        }
+    }
+
+    fn on_push_clip_rect(&mut self, transform: DecodedTransform, rect: [f32; 4]) {
+        if self.active() {
+            self.post_depth += 1;
+            self.inner
+                .on_push_clip_rect(shift_transform(transform, self.dx, self.dy), rect);
+        }
+    }
+
+    fn on_push_mask_layer(
+        &mut self,
+        mode: DecodedMaskMode,
+        transform: DecodedTransform,
+        clip_path: &[DecodedPathEl],
+    ) {
+        if self.active() {
+            self.post_depth += 1;
+            self.inner.on_push_mask_layer(
+                mode,
+                shift_transform(transform, self.dx, self.dy),
+                clip_path,
+            );
+        }
+    }
+
+    fn on_aliased(&mut self) {
+        if self.active() {
+            self.inner.on_aliased();
+        }
+    }
+
+    fn on_rect_clip(&mut self) {
+        if self.active() {
+            self.inner.on_rect_clip();
+        }
+    }
+
+    fn on_pop_layer(&mut self) {
+        if self.post_depth > 0 {
+            self.post_depth -= 1;
+            self.inner.on_pop_layer();
+        }
+    }
+
+    fn on_fill_rect(
+        &mut self,
+        fill_rule: DecodedFillRule,
+        transform: DecodedTransform,
+        brush_transform: Option<DecodedTransform>,
+        paint: DecodedPaint,
+        rect: [f32; 4],
+    ) {
+        self.draw_ops += 1;
+        if self.draw_ops > self.skip_until_draw_op {
+            self.inner.on_fill_rect(
+                fill_rule,
+                shift_transform(transform, self.dx, self.dy),
+                brush_transform,
+                paint,
+                rect,
+            );
+        }
+    }
+
+    fn on_fill(
+        &mut self,
+        fill_rule: DecodedFillRule,
+        transform: DecodedTransform,
+        brush_transform: Option<DecodedTransform>,
+        paint: DecodedPaint,
+        path: &[DecodedPathEl],
+    ) {
+        self.draw_ops += 1;
+        if self.draw_ops > self.skip_until_draw_op {
+            self.inner.on_fill(
+                fill_rule,
+                shift_transform(transform, self.dx, self.dy),
+                brush_transform,
+                paint,
+                path,
+            );
+        }
+    }
+
+    fn on_stroke(
+        &mut self,
+        width: f32,
+        miter_limit: f32,
+        cap: DecodedCap,
+        join: DecodedJoin,
+        dash_offset: f32,
+        dash_pattern: &[f32],
+        transform: DecodedTransform,
+        brush_transform: Option<DecodedTransform>,
+        paint: DecodedPaint,
+        path: &[DecodedPathEl],
+    ) {
+        self.draw_ops += 1;
+        if self.draw_ops > self.skip_until_draw_op {
+            self.inner.on_stroke(
+                width,
+                miter_limit,
+                cap,
+                join,
+                dash_offset,
+                dash_pattern,
+                shift_transform(transform, self.dx, self.dy),
+                brush_transform,
+                paint,
+                path,
+            );
+        }
+    }
+
+    fn on_glyph_run(
+        &mut self,
+        font_id: u32,
+        font_size: f32,
+        normalized_coords: &[i16],
+        transform: DecodedTransform,
+        paint: DecodedPaint,
+        glyphs: &[(u32, f32, f32)],
+    ) {
+        self.draw_ops += 1;
+        if self.draw_ops > self.skip_until_draw_op {
+            self.inner.on_glyph_run(
+                font_id,
+                font_size,
+                normalized_coords,
+                shift_transform(transform, self.dx, self.dy),
+                paint,
+                glyphs,
+            );
+        }
+    }
+
+    fn on_text_run(
+        &mut self,
+        font_id: u32,
+        font_size: f32,
+        normalized_coords: &[i16],
+        transform: DecodedTransform,
+        rgba: (u8, u8, u8, u8),
+        start_x_q3: i16,
+        start_y_q3: i16,
+        text_utf8: &[u8],
+        kerns: &[(u16, i8)],
+        flags: u8,
+    ) {
+        self.draw_ops += 1;
+        if self.draw_ops > self.skip_until_draw_op {
+            self.inner.on_text_run(
+                font_id,
+                font_size,
+                normalized_coords,
+                shift_transform(transform, self.dx, self.dy),
+                rgba,
+                start_x_q3,
+                start_y_q3,
+                text_utf8,
+                kerns,
+                flags,
+            );
+        }
+    }
+}
+
+/// Source-over blends premultiplied RGBA `src` (from vello_cpu) onto opaque RGBA `dst`.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn composite_rgba_over_opaque(
+    dst: &mut [u8],
+    dst_w: u32,
+    src: &[u8],
+    ox: u32,
+    oy: u32,
+    sw: u32,
+    sh: u32,
+) {
+    let dst_stride = dst_w as usize * 4;
+    let src_stride = sw as usize * 4;
+    for row in 0..sh as usize {
+        let s_row = &src[row * src_stride..(row + 1) * src_stride];
+        let d_off = (oy as usize + row) * dst_stride + ox as usize * 4;
+        let d_row = &mut dst[d_off..d_off + src_stride];
+        for (spx, dpx) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
+            let sa = spx[3];
+            if sa == 0 {
+                continue;
+            }
+            if sa == 255 {
+                dpx.copy_from_slice(spx);
+                continue;
+            }
+            let inv = 255 - u16::from(sa);
+            dpx[0] = spx[0].saturating_add(((u16::from(dpx[0]) * inv + 127) / 255) as u8);
+            dpx[1] = spx[1].saturating_add(((u16::from(dpx[1]) * inv + 127) / 255) as u8);
+            dpx[2] = spx[2].saturating_add(((u16::from(dpx[2]) * inv + 127) / 255) as u8);
+            dpx[3] = 255;
+        }
+    }
+}
+
+/// Bypasses full-screen vello_cpu when a scene paints a 1:1 full-viewport opaque image,
+/// optionally compositing a small source-over overlay (e.g. a HUD) on top.
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn try_fast_full_viewport_image(
     scene_bytes: &[u8],
@@ -3097,14 +3492,36 @@ fn try_fast_full_viewport_image(
         w: w as f32,
         h: h as f32,
         clip_depth: 0,
+        post_depth: 0,
+        draw_ops: 0,
+        image_draw_op: 0,
         image_hash: None,
+        overlay_bbox: None,
         bail: false,
     };
     scene_decode::decode(scene_bytes, &mut probe).ok()?;
-    if probe.bail || probe.clip_depth != 0 {
+    if probe.bail || probe.clip_depth != 0 || probe.post_depth != 0 {
         return None;
     }
     let hash = probe.image_hash?;
+    let overlay_rect = if let Some([x0, y0, x1, y1]) = probe.overlay_bbox {
+        let ox0 = (x0.floor() as i32 - 2).clamp(0, w as i32) as u32;
+        let oy0 = (y0.floor() as i32 - 2).clamp(0, h as i32) as u32;
+        let ox1 = (x1.ceil() as i32 + 2).clamp(0, w as i32) as u32;
+        let oy1 = (y1.ceil() as i32 + 2).clamp(0, h as i32) as u32;
+        if ox1 > ox0 && oy1 > oy0 {
+            let ow = ox1 - ox0;
+            let oh = oy1 - oy0;
+            if (ow as u64) * (oh as u64) * 4 > (w as u64) * (h as u64) {
+                return None;
+            }
+            Some((ox0, oy0, ow, oh))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let resources = scene_decode::parse_resources_borrowed(scene_bytes, header).ok()?;
     let ctx = ReplayContext::new(store, &resources, inline_cache);
     if ctx.image_brush_transform(hash).is_some() {
@@ -3119,12 +3536,68 @@ fn try_fast_full_viewport_image(
     if rgba.len() != expected || !copy_if_all_opaque(rgba, buffer) {
         return None;
     }
-    Some(ReplayStats {
-        missing_fonts: 0,
-        missing_images: 0,
-        text_runs: 0,
+    let Some((ox0, oy0, ow, oh)) = overlay_rect else {
+        return Some(ReplayStats {
+            missing_fonts: 0,
+            missing_images: 0,
+            text_runs: 0,
+            opaque: true,
+        });
+    };
+    let mut overlay_buf = vec![0u8; (ow as usize) * (oh as usize) * 4];
+    let mut renderer = anyrender_vello_cpu::VelloCpuImageRenderer::new(ow, oh);
+    let mut stats = ReplayStats {
         opaque: true,
-    })
+        ..Default::default()
+    };
+    let mut decode_ok = true;
+    renderer.render(
+        |scene| {
+            let mut vis = OverlayFilterVisitor {
+                inner: ReplayVisitor {
+                    scene,
+                    ctx: &ctx,
+                    missing_fonts: 0,
+                    missing_images: 0,
+                    text_runs: 0,
+                    clip_needs_layer: Vec::new(),
+                    default_clip_needs_layer: false,
+                    next_clip: 0,
+                    open_clip_paths: Vec::new(),
+                    glyph_text_pending: false,
+                    aliased: false,
+                    rect_clip: false,
+                    has_filter: false,
+                    pending_filter: None,
+                    pending_backdrop_filter: None,
+                    path_buf: BezPath::with_capacity(64),
+                    pattern_depth: 0,
+                    gradient_cache: None,
+                    pattern_cache: None,
+                    retained_bytes: 0,
+                    pattern_resource_fingerprint: None,
+                    cull_rect: Some(kurbo::Rect::new(0.0, 0.0, f64::from(ow), f64::from(oh))),
+                },
+                skip_until_draw_op: probe.image_draw_op,
+                draw_ops: 0,
+                post_depth: 0,
+                dx: -(ox0 as f32),
+                dy: -(oy0 as f32),
+            };
+            if scene_decode::decode(scene_bytes, &mut vis).is_err() {
+                decode_ok = false;
+            }
+            stats.missing_fonts = vis.inner.missing_fonts;
+            stats.missing_images = vis.inner.missing_images;
+            stats.text_runs = vis.inner.text_runs;
+        },
+        &mut overlay_buf,
+    );
+    if !decode_ok {
+        return None;
+    }
+    composite_rgba_over_opaque(buffer, w, &overlay_buf, ox0, oy0, ow, oh);
+    Some(stats)
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -7486,7 +7959,10 @@ mod tests {
         assert_eq!(out[3], 255, "translucent image must composite over white");
         assert!(out[1] > 100, "white background must bleed through green");
 
-        let opaque_pixels = vec![255u8; (w * h * 4) as usize];
+        let opaque_pixels = vec![200u8; (w * h * 4) as usize]
+            .chunks_exact(4)
+            .flat_map(|_| [100u8, 150, 200, 255])
+            .collect::<Vec<_>>();
         let opaque_img = peniko::ImageData {
             data: peniko::Blob::from(opaque_pixels),
             format: peniko::ImageFormat::Rgba8,
@@ -7498,6 +7974,64 @@ mod tests {
             image: opaque_img,
             sampler: peniko::ImageSampler::default(),
         };
+        let (bw, bh) = (24u32, 24u32);
+        let mut big_pixels = Vec::with_capacity((bw * bh * 4) as usize);
+        for y in 0..bh {
+            for x in 0..bw {
+                big_pixels.extend_from_slice(&[(x * 7) as u8, (y * 7) as u8, 160, 255]);
+            }
+        }
+        let big_img = peniko::ImageData {
+            data: peniko::Blob::from(big_pixels),
+            format: peniko::ImageFormat::Rgba8,
+            alpha_type: peniko::ImageAlphaType::Alpha,
+            width: bw,
+            height: bh,
+        };
+        let big_brush = peniko::ImageBrush {
+            image: big_img,
+            sampler: peniko::ImageSampler::default(),
+        };
+        let mut rec_small = RecordingScene::for_replay();
+        rec_small.set_viewport(bw, bh, 0, 0);
+        rec_small.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            big_brush.as_ref(),
+            None,
+            &Rect::new(0.0, 0.0, bw as f64, bh as f64),
+            AntiAliasing::Enabled,
+        );
+        rec_small.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(240, 20, 40, 128),
+            None,
+            &Rect::new(2.0, 2.0, 6.0, 6.0),
+            AntiAliasing::Enabled,
+        );
+        let scene_small = rec_small.finish_framed();
+        let mut slot_small = None;
+        let (out_small, _, _, _) =
+            replay_to_rgba_with(&scene_small, &store, &mut slot_small, Vec::new()).unwrap();
+        assert!(
+            slot_small.is_none(),
+            "small overlay must bypass full-screen vello_cpu"
+        );
+        let mut ref_buf = vec![0u8; (bw * bh * 4) as usize];
+        anyrender_vello_cpu::VelloCpuImageRenderer::new(bw, bh).render(
+            |s| {
+                replay_into(&scene_small, &store, s).unwrap();
+            },
+            &mut ref_buf,
+        );
+        for (idx, (&a, &b)) in out_small.iter().zip(ref_buf.iter()).enumerate() {
+            assert!(
+                a.abs_diff(b) <= 1,
+                "small overlay pixel mismatch at byte {idx}: fast={a} vello={b}"
+            );
+        }
+
         let mut rec2 = RecordingScene::for_replay();
         rec2.set_viewport(w, h, 0, 0);
         rec2.fill(
@@ -7513,13 +8047,16 @@ mod tests {
             Affine::IDENTITY,
             Color::BLACK,
             None,
-            &Rect::new(0.0, 0.0, 2.0, 2.0),
+            &Rect::new(0.0, 0.0, 6.0, 6.0),
             AntiAliasing::Enabled,
         );
         let scene2 = rec2.finish_framed();
         let mut slot2 = None;
         let (out2, _, _, _) = replay_to_rgba_with(&scene2, &store, &mut slot2, Vec::new()).unwrap();
-        assert!(slot2.is_some(), "overlaid rect must fall back to vello");
+        assert!(
+            slot2.is_some(),
+            "large overlay (>25%) must fall back to vello"
+        );
         assert_eq!(&out2[0..4], &[0, 0, 0, 255], "overlay rect must paint");
     }
 }
