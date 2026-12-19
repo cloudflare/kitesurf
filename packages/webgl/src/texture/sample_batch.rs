@@ -479,10 +479,17 @@ pub(super) fn sample_2d_lod_16_fast_uniform(
     else {
         return false;
     };
-    // One 16-wide low tap, then a per-quad high tap and blend straight into `out`;
-    // same kernels and unfused `a + (b - a) * f`, with no 256-byte scratch array.
+    // Sample both levels with the 16-wide kernel, then blend with unfused `a + (b - a) * f`.
     fast_level_quads(&low, filter, u, v, qm, out);
-    blend_lod_quads_over_out(&high, filter, u, v, lod, qm, low_level, state, max_f, out);
+    let mut high_out = [Lane16::zero(); 4];
+    fast_level_quads(&high, filter, u, v, qm, &mut high_out);
+    for q in 0..4 {
+        if qm & (1 << q) == 0 {
+            continue;
+        }
+        let f = lod_quad_frac(lod.0[q], low_level, state, max_f);
+        write_lerp_into(out, q, quad_color(out, q), quad_color(&high_out, q), f);
+    }
     true
 }
 

@@ -216,48 +216,6 @@ pub(super) fn fast_level_color_into_at(
     level.color_into(filter, u.0[q], v.0[q], out, q);
 }
 
-/// Blends the high level into quad `q` over the low color already stored in `out[q]`.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn blend_quad_over_out(
-    high: &FastLevel<'_>,
-    filter: FilterMode,
-    u: &Lane16,
-    v: &Lane16,
-    q: usize,
-    f: Lane4,
-    out: &mut [Lane16; 4],
-) {
-    let q = q & 3;
-    let a = quad_color(out, q);
-    fast_level_color_into(high, filter, u.0[q], v.0[q], out, q);
-    write_lerp_into(out, q, a, quad_color(out, q), f);
-}
-
-/// Blends the high level into every active quad of an explicit-LOD batch.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn blend_lod_quads_over_out(
-    high: &FastLevel<'_>,
-    filter: FilterMode,
-    u: &Lane16,
-    v: &Lane16,
-    lod: &Lane16,
-    qm: u8,
-    low_level: usize,
-    state: &SamplerState,
-    max_f: f32,
-    out: &mut [Lane16; 4],
-) {
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let f = lod_quad_frac(lod.0[q], low_level, state, max_f);
-        blend_quad_over_out(high, filter, u, v, q, f, out);
-    }
-}
-
 /// Samples both levels of one `Lane4` quad and blends them straight into `out`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
