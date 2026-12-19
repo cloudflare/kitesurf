@@ -11,8 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::shader::ir::{
-    builtin_id, invariant_builtin, vert_out, AttribDesc, GlType, Op, Precision, RawShader,
-    ShaderReflection, ShaderStage, UniformDesc, VaryingDesc, MAX_VARYING_SLOTS,
+    builtin_id, invariant_builtin, vert_out, AttribDesc, CompiledShader, GlType, Op, Precision,
+    RawShader, ShaderReflection, ShaderStage, TrivialFragment, UniformDesc, VaryingDesc,
+    MAX_VARYING_SLOTS,
 };
 use crate::shader::opt;
 
@@ -968,6 +969,144 @@ fn prune_unread_varyings(
     *flat_varying_mask = flat;
 }
 
+/// Compacts scalar varying slots after fragment optimization so slots eliminated by constant
+/// folding or unused vector components are neither written by the vertex shader nor interpolated.
+/// Callers must skip this when transform feedback captures varyings or specialization keeps raw IR.
+#[inline(never)]
+pub(crate) fn compact_live_varying_slots(
+    vs: &mut RawShader,
+    fs: &mut CompiledShader,
+    total_varying_slots: &mut u16,
+    flat_varying_mask: &mut u64,
+) {
+    let total = usize::from(*total_varying_slots);
+    if total == 0 || total > MAX_VARYING_SLOTS || fs.fast_ops.is_some() {
+        return;
+    }
+    let mut used_mask = 0u64;
+    for op in fs.setup_ops.iter().chain(fs.ops.iter()) {
+        match *op {
+            Op::LoadInput { slot, .. } => {
+                used_mask |= slot_range_mask(slot, 1);
+            }
+            Op::VecLoadInput { slot, count, .. } => {
+                used_mask |= slot_range_mask(slot, u16::from(count));
+            }
+            _ => {}
+        }
+    }
+    let all_mask = slot_range_mask(0, *total_varying_slots);
+    if (used_mask & all_mask) == all_mask {
+        return;
+    }
+
+    let mut slot_map = [None; MAX_VARYING_SLOTS];
+    let mut next: u16 = 0;
+    let mut new_flat: u64 = 0;
+    for (old, entry) in slot_map.iter_mut().enumerate().take(total) {
+        if used_mask & (1u64 << old) == 0 {
+            continue;
+        }
+        *entry = Some(next);
+        if *flat_varying_mask & (1u64 << old) != 0 {
+            new_flat |= 1u64 << next;
+        }
+        next += 1;
+    }
+
+    // Reject if a pre-packed `VecStoreOutput` straddles dropped and kept slots, since splitting it
+    // would shift op indices. Normal raw vertex IR only emits scalar `StoreOutput`.
+    for op in &vs.ops {
+        if let Op::VecStoreOutput { slot, count, .. } = *op {
+            if slot < vert_out::VARYING_BASE {
+                continue;
+            }
+            let base = usize::from(slot - vert_out::VARYING_BASE);
+            let len = usize::from(count);
+            let mut kept_count = 0usize;
+            for k in 0..len {
+                if slot_map.get(base + k).copied().flatten().is_some() {
+                    kept_count += 1;
+                }
+            }
+            if kept_count != 0 && kept_count != len {
+                return;
+            }
+        }
+    }
+
+    for op in &mut vs.ops {
+        *op = match *op {
+            Op::StoreOutput { slot, src } if slot >= vert_out::VARYING_BASE => {
+                let old = usize::from(slot - vert_out::VARYING_BASE);
+                match slot_map.get(old).copied().flatten() {
+                    Some(mapped) => Op::StoreOutput {
+                        slot: vert_out::VARYING_BASE + mapped,
+                        src,
+                    },
+                    None => Op::Mov { dst: src, src },
+                }
+            }
+            Op::VecStoreOutput { src, slot, count } if slot >= vert_out::VARYING_BASE => {
+                let old = usize::from(slot - vert_out::VARYING_BASE);
+                match slot_map.get(old).copied().flatten() {
+                    Some(mapped) => Op::VecStoreOutput {
+                        src,
+                        slot: vert_out::VARYING_BASE + mapped,
+                        count,
+                    },
+                    None => Op::Mov { dst: src, src },
+                }
+            }
+            other => other,
+        };
+    }
+
+    // Order-preserving compaction over `used_mask` keeps every `VecLoadInput` range contiguous.
+    for op in fs.setup_ops.iter_mut().chain(fs.ops.iter_mut()) {
+        match op {
+            Op::LoadInput { slot, .. } | Op::VecLoadInput { slot, .. } => {
+                if let Some(mapped) = slot_map.get(usize::from(*slot)).copied().flatten() {
+                    *slot = mapped;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some((u, v)) = fs.reflection.vrs_uv_slots {
+        fs.reflection.vrs_uv_slots = slot_map
+            .get(usize::from(u))
+            .copied()
+            .flatten()
+            .zip(slot_map.get(usize::from(v)).copied().flatten());
+    }
+    if let Some(trivial) = fs.reflection.trivial.as_mut() {
+        match trivial {
+            TrivialFragment::VaryingColor { varying_slot } => {
+                if let Some(mapped) = slot_map.get(usize::from(*varying_slot)).copied().flatten() {
+                    *varying_slot = mapped;
+                }
+            }
+            TrivialFragment::Sampled2D {
+                uv_varying_slot, ..
+            } => {
+                if let Some(mapped) = slot_map
+                    .get(usize::from(*uv_varying_slot))
+                    .copied()
+                    .flatten()
+                {
+                    *uv_varying_slot = mapped;
+                }
+            }
+            TrivialFragment::ConstantColor(_) | TrivialFragment::UniformColor { .. } => {}
+        }
+    }
+
+    *total_varying_slots = next;
+    *flat_varying_mask = new_flat;
+}
+
 /// True when a transform feedback varying name captures `varying`, array element or whole array.
 fn varying_captured(captured: &[String], varying: &str) -> bool {
     let base = varying.split('[').next().unwrap_or(varying);
@@ -1871,5 +2010,144 @@ void main(){ fragColor = vec4(1.0); }
             .all(|op| !matches!(op, Op::LoadInput { .. })));
         let ops = optimized_vertex(&program).op_count();
         assert!(ops <= 8, "a depth-only vertex shader keeps {ops} ops");
+    }
+
+    #[test]
+    fn compact_live_varying_slots_drops_folded_varyings_and_unused_components() {
+        let vs = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+out vec4 v_pos;
+out vec2 v_uv;
+flat out vec3 v_flat;
+out vec3 v_folded_out;
+void main() {
+  v_pos = vec4(a_pos, 0.25, 0.5);
+  v_uv = a_pos * 0.5 + 0.5;
+  v_flat = vec3(0.1, 0.2, 0.3);
+  v_folded_out = normalize(vec3(sin(a_pos.x), cos(a_pos.y), 1.0));
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"#;
+        let fs = r#"#version 300 es
+precision highp float;
+in vec4 v_pos;
+in vec2 v_uv;
+flat in vec3 v_flat;
+in vec3 v_folded_out;
+uniform sampler2D u_tex;
+out vec4 fragColor;
+void main() {
+  vec4 t = texture(u_tex, v_uv);
+  float dead = 0.0;
+  float fog = v_pos.z / v_pos.w;
+  fragColor = vec4(t.rgb + v_flat.y + fog + dot(v_folded_out, vec3(dead)), 1.0);
+}
+"#;
+        let mut linked = link(vs, fs, &[]);
+        // Before FS optimization, all 4 varyings (12 slots) appear live.
+        assert_eq!(linked.total_varying_slots, 12);
+        let mut opt_fs = opt::optimize_and_verify(linked.fs.clone()).expect("fragment");
+        assert_eq!(opt_fs.reflection.vrs_uv_slots, Some((4, 5)));
+
+        compact_live_varying_slots(
+            &mut linked.vs,
+            &mut opt_fs,
+            &mut linked.total_varying_slots,
+            &mut linked.flat_varying_mask,
+        );
+
+        // Only v_pos.zw (2) + v_uv (2) + v_flat.y (1) survive; unused slots die.
+        assert_eq!(linked.total_varying_slots, 5);
+        assert_eq!(opt_fs.reflection.vrs_uv_slots, Some((2, 3)));
+        assert_eq!(linked.flat_varying_mask, 1u64 << 4);
+
+        let opt_vs = opt::optimize_and_verify(linked.vs).expect("vertex");
+        assert!(
+            !opt_vs
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::Sin { .. } | Op::Cos { .. } | Op::Norm3 { .. })),
+            "vertex math feeding folded-away varying must die: {:?}",
+            opt_vs.ops
+        );
+
+        // Run compacted VS into compacted FS and confirm the surviving slots line up.
+        let mut vm = ShaderVm::new();
+        vm.init_draw(&opt_vs, &[], &NullSampler);
+        let mut inputs = vec![Lane16::zero(); 8];
+        inputs[0] = Lane16::splat_f32(0.0);
+        inputs[1] = Lane16::splat_f32(0.0);
+        let mut out = vec![Lane16::zero(); vert_out::VARYING_BASE as usize + 5];
+        let builtins = VertexBuiltins {
+            vertex_id: Lane16::zero(),
+            instance_id: Lane16::zero(),
+        };
+        vm.exec_vertex(&opt_vs, &[], &NullSampler, &builtins, &inputs, &mut out);
+        vm.init_draw(&opt_fs, &[], &NullSampler);
+        let mut color = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+        let alive = vm.exec_fragment(
+            &opt_fs,
+            &[],
+            &NullSampler,
+            &FragmentBuiltins {
+                frag_coord_x: Lane16::splat_f32(0.5),
+                frag_coord_y: Lane16::splat_f32(0.5),
+                frag_coord_z: Lane16::splat_f32(0.5),
+                frag_coord_w: Lane16::splat_f32(1.0),
+                front_facing: Lane16::all_ones(),
+                point_coord_x: Lane16::zero(),
+                point_coord_y: Lane16::zero(),
+            },
+            &out[vert_out::VARYING_BASE as usize..],
+            Lane16::all_ones(),
+            &mut color,
+        );
+        assert!(alive.all_true());
+        // NullSampler returns (0,0,0,1), v_flat.y = 0.2, fog = 0.25 / 0.5 = 0.5 -> rgb = 0.7.
+        let r = color[0][0].to_array()[0];
+        assert!((r - 0.7).abs() < 1e-5, "expected 0.7, got {r}");
+    }
+
+    #[test]
+    fn compact_live_varying_slots_remaps_trivial_fragment_slots() {
+        let vs = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+out vec4 v_folded;
+out vec4 v_color;
+void main() {
+  v_folded = vec4(a_pos, 0.0, 1.0);
+  v_color = vec4(0.2, 0.4, 0.6, 0.8);
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"#;
+        let fs = r#"#version 300 es
+precision highp float;
+in vec4 v_folded;
+in vec4 v_color;
+out vec4 fragColor;
+void main() {
+  fragColor = v_color + v_folded * 0.0;
+}
+"#;
+        let mut linked = link(vs, fs, &[]);
+        assert_eq!(linked.total_varying_slots, 8);
+        let mut opt_fs = opt::optimize_and_verify(linked.fs.clone()).expect("fragment");
+        assert_eq!(
+            opt_fs.reflection.trivial,
+            Some(TrivialFragment::VaryingColor { varying_slot: 4 })
+        );
+        compact_live_varying_slots(
+            &mut linked.vs,
+            &mut opt_fs,
+            &mut linked.total_varying_slots,
+            &mut linked.flat_varying_mask,
+        );
+        assert_eq!(linked.total_varying_slots, 4);
+        assert_eq!(
+            opt_fs.reflection.trivial,
+            Some(TrivialFragment::VaryingColor { varying_slot: 0 })
+        );
     }
 }

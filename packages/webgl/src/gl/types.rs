@@ -982,21 +982,32 @@ pub(super) fn boxed_raw_clone(raw: &RawShader) -> Box<RawShader> {
 #[inline(never)]
 pub(super) fn build_compiled_program(
     linked: Box<LinkedProgram>,
+    compact_varyings: bool,
 ) -> Result<Box<CompiledProgram>, String> {
     let LinkedProgram {
-        vs,
+        mut vs,
         fs,
         attributes,
         uniforms,
         varyings,
-        total_varying_slots,
+        mut total_varying_slots,
         vs_uniform_f32s,
         fs_uniform_f32s,
-        flat_varying_mask,
+        mut flat_varying_mask,
     } = *linked;
+    let mut fs = opt::optimize_and_verify(fs)?;
+    if compact_varyings {
+        link::compact_live_varying_slots(
+            &mut vs,
+            &mut fs,
+            &mut total_varying_slots,
+            &mut flat_varying_mask,
+        );
+    }
+    let vs = opt::optimize_and_verify(vs)?;
     Ok(Box::new(CompiledProgram {
-        vs: opt::optimize_and_verify(vs)?,
-        fs: opt::optimize_and_verify(fs)?,
+        vs,
+        fs,
         attributes,
         uniforms,
         varyings,
@@ -1153,7 +1164,8 @@ pub(super) fn build_linked_stages(
     } else {
         Some(boxed_raw_clone(&linked.fs))
     };
-    let mut compiled = build_compiled_program(linked)?;
+    let compact_varyings = tf_layout.varyings.is_empty() && fs_spec_source.is_none();
+    let mut compiled = build_compiled_program(linked, compact_varyings)?;
     if !tf_layout.varyings.is_empty() {
         zero_tf_vertex_outputs(&mut compiled.vs);
     }
