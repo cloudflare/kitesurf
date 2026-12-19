@@ -11,11 +11,20 @@ pub(super) enum GatherKind {
     Npot,
 }
 
+/// Compile-time gather selection, so specialized callers fold the POT/NPOT arm.
+#[inline(always)]
+pub(super) fn gather_kind<const POT: bool>() -> GatherKind {
+    if POT {
+        GatherKind::Pot
+    } else {
+        GatherKind::Npot
+    }
+}
+
 /// Resolves `levels[idx]` into `out` for the 4-quad kernels; false when the level does not
 /// fit. Outlined so the divergent arm keeps no inlined dispatch in its frame.
 #[inline(never)]
-pub(super) fn fast_level_at_into<'a>(
-    kind: GatherKind,
+pub(super) fn fast_level_at_into<'a, const POT: bool>(
     levels: &'a [MipLevel],
     idx: usize,
     state: &SamplerState,
@@ -24,7 +33,7 @@ pub(super) fn fast_level_at_into<'a>(
     let Some(level) = levels.get(idx) else {
         return false;
     };
-    match fast_level(kind, level, state) {
+    match fast_level(gather_kind::<POT>(), level, state) {
         Some(level) => {
             *out = Some(level);
             true
@@ -277,11 +286,10 @@ pub(super) fn sample_2d_lod_16_divergent_blend(
     blend_quad_two_levels(low, high, filter, u, v, q, f, out);
 }
 
-/// Samples one resolved level of `kind` for every active quad with `filter`.
+/// Samples one resolved level of `POT` gather for every active quad with `filter`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_fast_level_4quads(
-    kind: GatherKind,
+pub(super) fn sample_fast_level_4quads<const POT: bool>(
     level: &MipLevel,
     state: &SamplerState,
     filter: FilterMode,
@@ -290,7 +298,7 @@ pub(super) fn sample_fast_level_4quads(
     qm: u8,
     out: &mut [Lane16; 4],
 ) -> bool {
-    let Some(level) = fast_level(kind, level, state) else {
+    let Some(level) = fast_level(gather_kind::<POT>(), level, state) else {
         return false;
     };
     level.quads(filter, u, v, qm, out);
