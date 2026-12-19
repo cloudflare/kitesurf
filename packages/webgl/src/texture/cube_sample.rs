@@ -251,6 +251,62 @@ fn read_cube_level_taps(level: &MipLevel, indices: [usize; 4]) -> [[f32; 4]; 4] 
     indices.map(|index| read_level_srgb_texel(level, index))
 }
 
+/// Blends the four interior taps of a non-sRGB cube level in one 4-channel SIMD pass;
+/// `None` for sRGB, integer or compact storage and short buffers.
+#[inline(always)]
+fn blend_cube_interior(
+    level: &MipLevel,
+    row0: usize,
+    row1: usize,
+    x0u: usize,
+    w: usize,
+    a: f32,
+    b: f32,
+) -> Option<[f32; 4]> {
+    if level.is_srgb() {
+        return None;
+    }
+    let i00 = row0 * w + x0u;
+    let i10 = i00 + 1;
+    let i01 = row1 * w + x0u;
+    let i11 = i01 + 1;
+    let max_idx = i00.max(i10).max(i01).max(i11);
+    let a4 = Lane4::splat_f32(a);
+    let b4 = Lane4::splat_f32(b);
+    let blend = |c00: Lane4, c10: Lane4, c01: Lane4, c11: Lane4| {
+        let top = c00.add(c10.sub(c00).mul(a4));
+        let bot = c01.add(c11.sub(c01).mul(a4));
+        top.add(bot.sub(top).mul(b4))
+    };
+    match &level.data {
+        TexelData::U8(bytes) if !level.format.is_u8_integer() => {
+            let pixels = bytes.as_chunks::<4>().0;
+            if max_idx >= pixels.len() {
+                return None;
+            }
+            let out = blend(
+                Lane4::from_u8x4(pixels[i00]),
+                Lane4::from_u8x4(pixels[i10]),
+                Lane4::from_u8x4(pixels[i01]),
+                Lane4::from_u8x4(pixels[i11]),
+            );
+            Some(out.mul(Lane4::splat_f32(INV_255)).to_f32s())
+        }
+        TexelData::F32(data) => {
+            let pixels = data.as_chunks::<4>().0;
+            if max_idx >= pixels.len() {
+                return None;
+            }
+            let load = |index: usize| {
+                let p = pixels[index];
+                Lane4::from_f32s(p[0], p[1], p[2], p[3])
+            };
+            Some(blend(load(i00), load(i10), load(i01), load(i11)).to_f32s())
+        }
+        _ => None,
+    }
+}
+
 /// Samples one mip level of one cube face with `filter`, across face seams for `LINEAR`.
 pub(super) fn sample_cube_level_lod(
     tex: &Texture,
@@ -296,6 +352,9 @@ pub(super) fn sample_cube_level_lod(
                     (y0u, y1u)
                 };
                 let w = size as usize;
+                if let Some(out) = blend_cube_interior(level_ref, row0, row1, x0u, w, a, b) {
+                    return out;
+                }
                 let indices = [
                     row0 * w + x0u,
                     row0 * w + x1u,
@@ -383,17 +442,22 @@ pub(super) fn sample_cube_lod(
             let lo = base + (lod.floor() as usize).min(last);
             let hi = (lo + 1).min(max);
             let a = sample_cube_level_lod(tex, lo, face, s, t, state.min_filter);
-            if hi == lo {
+            let frac = lod - (lo - base) as f32;
+            if hi == lo || frac == 0.0 {
                 return a;
             }
             let b = sample_cube_level_lod(tex, hi, face, s, t, state.min_filter);
-            lerp4(a, b, lod - (lo - base) as f32)
+            lerp4(a, b, frac)
         }
     }
 }
 
 /// Projects one quad's four directions to `(faces, s, t)` arrays.
 pub(super) fn cube_face_lanes(x: Lane4, y: Lane4, z: Lane4) -> ([usize; 4], [f32; 4], [f32; 4]) {
+    if let Some((face_lane, s, t)) = cube_project_uniform(x, y, z) {
+        let face = cube_face_index(face_lane);
+        return ([face; 4], s.to_f32s(), t.to_f32s());
+    }
     let xs = x.to_f32s();
     let ys = y.to_f32s();
     let zs = z.to_f32s();
@@ -631,6 +695,189 @@ mod tests {
                     || (got[lane].is_nan() && want[lane].is_nan());
                 assert!(ok, "mixed NaN lane {lane}: {} vs {}", got[lane], want[lane]);
             }
+        }
+    }
+
+    fn assert_cube_face_lanes_match_scalar(x: Lane4, y: Lane4, z: Lane4, ctx: &str) {
+        let xs = x.to_f32s();
+        let ys = y.to_f32s();
+        let zs = z.to_f32s();
+        let (faces, ss, ts) = cube_face_lanes(x, y, z);
+        for lane in 0..4 {
+            let (want_face, want_s, want_t) = cube_face(xs[lane], ys[lane], zs[lane]);
+            assert_eq!(faces[lane], want_face, "{ctx} lane {lane} face");
+            assert!(
+                (ss[lane] - want_s).abs() <= 1e-5 || (ss[lane].is_nan() && want_s.is_nan()),
+                "{ctx} lane {lane} s: {} vs {want_s}",
+                ss[lane]
+            );
+            assert!(
+                (ts[lane] - want_t).abs() <= 1e-5 || (ts[lane].is_nan() && want_t.is_nan()),
+                "{ctx} lane {lane} t: {} vs {want_t}",
+                ts[lane]
+            );
+        }
+    }
+
+    #[test]
+    fn cube_face_lanes_uniform_fast_path_matches_scalar_and_falls_back() {
+        let a = [-0.25, 0.125, 0.5, -0.5];
+        let b = [-0.5, 0.25, -0.125, 0.375];
+        for face in 0..6 {
+            let (x, y, z) = face_lanes(face, a, b);
+            assert!(cube_project_uniform(x, y, z).is_some(), "face {face}");
+            assert_cube_face_lanes_match_scalar(x, y, z, &format!("face {face}"));
+            let scale = Lane4::splat_f32(3.7);
+            let (sx, sy, sz) = (x.mul(scale), y.mul(scale), z.mul(scale));
+            assert!(cube_project_uniform(sx, sy, sz).is_some(), "scaled {face}");
+            assert_cube_face_lanes_match_scalar(sx, sy, sz, &format!("scaled face {face}"));
+        }
+        let mixed = (
+            Lane4::from_f32s(1.0, -1.0, 0.2, 0.2),
+            Lane4::from_f32s(0.2, 0.2, 1.0, -1.0),
+            Lane4::from_f32s(0.1, 0.1, 0.1, 0.1),
+        );
+        assert!(cube_project_uniform(mixed.0, mixed.1, mixed.2).is_none());
+        assert_cube_face_lanes_match_scalar(mixed.0, mixed.1, mixed.2, "mixed faces");
+        let zero = Lane4::zero();
+        assert!(cube_project_uniform(zero, zero, zero).is_none());
+        assert_cube_face_lanes_match_scalar(zero, zero, zero, "zero");
+        let nan = Lane4::from_f32s(f32::NAN, 0.0, 1.0, -1.0);
+        assert!(cube_project_uniform(nan, nan, nan).is_none());
+        assert_cube_face_lanes_match_scalar(nan, nan, nan, "NaN");
+        let ties = [
+            [1.0f32, 1.0, 0.5],
+            [1.0, 0.5, 1.0],
+            [0.5, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ];
+        let (tx, ty, tz) = (
+            Lane4::from_f32s(ties[0][0], ties[1][0], ties[2][0], ties[3][0]),
+            Lane4::from_f32s(ties[0][1], ties[1][1], ties[2][1], ties[3][1]),
+            Lane4::from_f32s(ties[0][2], ties[1][2], ties[2][2], ties[3][2]),
+        );
+        assert_cube_face_lanes_match_scalar(tx, ty, tz, "ties");
+    }
+
+    fn gradient_u8_face(size: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity((size * size * 4) as usize);
+        for y in 0..size {
+            for x in 0..size {
+                bytes.extend_from_slice(&[
+                    (x * 29 + y * 7 + 11) as u8,
+                    (x * 13 + y * 31 + 5) as u8,
+                    (x * 17 + y * 23 + 3) as u8,
+                    (200 + (x + y) % 41) as u8,
+                ]);
+            }
+        }
+        bytes
+    }
+
+    fn gradient_f32_face(size: u32) -> Vec<f32> {
+        let mut vals = Vec::with_capacity((size * size * 4) as usize);
+        for y in 0..size {
+            for x in 0..size {
+                vals.extend_from_slice(&[
+                    (x as f32 * 0.03 + y as f32 * 0.011) - 0.2,
+                    (x as f32 * 0.017 - y as f32 * 0.025) + 0.4,
+                    ((x * y) as f32) * 0.001 - 0.5,
+                    (x as f32 + y as f32) * 0.02 + 0.1,
+                ]);
+            }
+        }
+        vals
+    }
+
+    #[test]
+    fn interior_linear_cube_level_blend_matches_bilinear_weights() {
+        let size = 8u32;
+        let (s, t) = (0.34375f32, 0.484375f32);
+        let mut u8_tex = Texture::new(TextureTarget::CubeMap);
+        u8_tex
+            .upload_2d(
+                0,
+                0,
+                size,
+                size,
+                TexFormat::Rgba8,
+                TexDataType::UnsignedByte,
+                Some(&gradient_u8_face(size)),
+                UnpackParams::default(),
+            )
+            .expect("u8 cube upload");
+        let mut f32_tex = Texture::new(TextureTarget::CubeMap);
+        f32_tex
+            .upload_rgba32f(0, 0, size, size, &gradient_f32_face(size))
+            .expect("f32 cube upload");
+        let xf = s * size as f32 - 0.5;
+        let yf = t * size as f32 - 0.5;
+        let (x0f, y0f) = (xf.floor(), yf.floor());
+        let (a, b) = (xf - x0f, yf - y0f);
+        let (x0u, y0u) = (x0f as usize, y0f as usize);
+        assert!(x0f >= 0.0 && x0f < (size - 1) as f32);
+        assert!(y0f >= 0.0 && y0f < (size - 1) as f32);
+        let w00 = (1.0 - a) * (1.0 - b);
+        let w10 = a * (1.0 - b);
+        let w01 = (1.0 - a) * b;
+        let w11 = a * b;
+        let row_index = |level: &MipLevel| {
+            if level.y_flipped() {
+                (size as usize - 1 - y0u, size as usize - 2 - y0u)
+            } else {
+                (y0u, y0u + 1)
+            }
+        };
+        let col_index = |row: usize, col: usize| row * size as usize + col;
+        let u8_level = &u8_tex.faces[0][0];
+        let (row0, row1) = row_index(u8_level);
+        assert!(blend_cube_interior(u8_level, row0, row1, x0u, size as usize, a, b).is_some());
+        let got = sample_cube_level_lod(&u8_tex, 0, 0, s, t, FilterMode::Linear);
+        let TexelData::U8(bytes) = &u8_level.data else {
+            panic!("u8 storage");
+        };
+        let pixels = bytes.as_chunks::<4>().0;
+        let corners = [
+            pixels[col_index(row0, x0u)],
+            pixels[col_index(row0, x0u + 1)],
+            pixels[col_index(row1, x0u)],
+            pixels[col_index(row1, x0u + 1)],
+        ];
+        for ch in 0..4 {
+            let want = from_u8(corners[0][ch]) * w00
+                + from_u8(corners[1][ch]) * w10
+                + from_u8(corners[2][ch]) * w01
+                + from_u8(corners[3][ch]) * w11;
+            assert!(
+                (got[ch] - want).abs() <= 1e-5,
+                "u8 ch{ch}: {} vs {want}",
+                got[ch]
+            );
+        }
+        let f32_level = &f32_tex.faces[0][0];
+        let (row0, row1) = row_index(f32_level);
+        assert!(blend_cube_interior(f32_level, row0, row1, x0u, size as usize, a, b).is_some());
+        let got = sample_cube_level_lod(&f32_tex, 0, 0, s, t, FilterMode::Linear);
+        let TexelData::F32(data) = &f32_level.data else {
+            panic!("f32 storage");
+        };
+        let pixels = data.as_chunks::<4>().0;
+        let corners = [
+            pixels[col_index(row0, x0u)],
+            pixels[col_index(row0, x0u + 1)],
+            pixels[col_index(row1, x0u)],
+            pixels[col_index(row1, x0u + 1)],
+        ];
+        for ch in 0..4 {
+            let want = corners[0][ch] * w00
+                + corners[1][ch] * w10
+                + corners[2][ch] * w01
+                + corners[3][ch] * w11;
+            assert!(
+                (got[ch] - want).abs() <= 1e-5,
+                "f32 ch{ch}: {} vs {want}",
+                got[ch]
+            );
         }
     }
 }

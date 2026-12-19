@@ -233,7 +233,7 @@ fn frac_zero_for_active(frac: &[Lane4; 4], qm: u8) -> bool {
 
 /// Samples `lo` and `hi` for every active quad in two 4-quad calls and blends with the
 /// per-quad `frac`; checks both levels before writing `out` so a fallback leaves no partial
-/// writes.
+/// writes. An all-zero `frac` only samples `lo`, skipping an ineligible `hi` like 1x1 mips.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn sample_cube_two_levels_4quads(
@@ -252,17 +252,24 @@ fn sample_cube_two_levels_4quads(
     let Some(low) = window.get(lo) else {
         return false;
     };
+    if frac_zero_for_active(frac, qm) {
+        return sample_cube_single_level_4quads(
+            low,
+            state,
+            filter,
+            s,
+            t,
+            qm,
+            _allow_flipped_f32,
+            out,
+        );
+    }
     let Some(high) = window.get(hi) else {
         return false;
     };
-    let frac_zero = frac_zero_for_active(frac, qm);
     let low_pot = cube_pot_level_fast(low, filter, s, t, qm);
     let high_pot = cube_pot_level_fast(high, filter, s, t, qm);
     if let (Some((lp, lw, lh)), Some((hp, hw, hh))) = (low_pot, high_pot) {
-        if frac_zero {
-            sample_cube_pot_level_pixels(lp, lw, lh, low.y_flipped(), filter, s, t, qm, out);
-            return true;
-        }
         let mut high_out = [Lane16::zero(); 4];
         sample_cube_pot_level_pixels(lp, lw, lh, low.y_flipped(), filter, s, t, qm, out);
         sample_cube_pot_level_pixels(
@@ -952,6 +959,74 @@ mod tests {
                 "{kind:?} shared-level per-quad frac batch must take the fast path"
             );
         }
+    }
+
+    #[test]
+    fn cube_integer_lod_four_skips_one_by_one_high_level() {
+        let textures = [
+            (FormatKind::U8, make_cube(FormatKind::U8, 32, 6)),
+            (FormatKind::F32, make_cube(FormatKind::F32, 32, 6)),
+        ];
+        let state = SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::Linear,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::Repeat,
+            ..SamplerState::default()
+        };
+        let quads = interior_quads(0);
+        let (x16, y16, z16) = batch_lanes(&quads);
+        let lod = Lane16::splat_f32(4.0);
+        let active = Lane16::all_ones();
+        for (kind, tex) in &textures {
+            let tol = batch_tolerance(*kind, &state);
+            let mut fast = [Lane16::zero(); 4];
+            assert!(
+                cube_face16_lod(tex, &state, &x16, &y16, &z16, Some(&lod), 0xF, &mut fast),
+                "{kind:?} integer LOD 4.0 batch must take the fast path"
+            );
+            let mut bound = BoundSamplers::new();
+            assert!(bound.bind(0, tex, state));
+            let mut got = [Lane16::zero(); 4];
+            bound.sample_cube_lod_16(0, &x16, &y16, &z16, &lod, &active, &mut got);
+            assert_batch_close(&got, &fast, tol, &format!("{kind:?} integer LOD 4.0"));
+            for q in 0..4 {
+                let scalar = tex.sample_cube_lod(
+                    &state,
+                    x16.0[q],
+                    y16.0[q],
+                    z16.0[q],
+                    Lane4::splat_f32(4.0),
+                );
+                for c in 0..4 {
+                    let (g, w) = (got[c].0[q].to_f32s(), scalar[c].to_f32s());
+                    for lane in 0..4 {
+                        assert!(
+                            (g[lane] - w[lane]).abs() <= tol,
+                            "{kind:?} q{q} c{c} l{lane}: {} vs {}",
+                            g[lane],
+                            w[lane]
+                        );
+                    }
+                }
+            }
+        }
+        // Negative control: a face edge needs seamless taps, so the batch falls back.
+        let edge = ([1.0f32; 4], [1.0f32; 4], [1.0f32; 4]);
+        let (ex, ey, ez) = batch_lanes(&[edge; 4]);
+        let tex = &textures[0].1;
+        let mut out = [Lane16::zero(); 4];
+        assert!(
+            !cube_face16_lod(tex, &state, &ex, &ey, &ez, Some(&lod), 0xF, &mut out),
+            "edge integer LOD 4.0 batch must fall back"
+        );
+        assert_zero_out(&out, "rejected edge LOD leaves out clean");
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, tex, state));
+        bound.sample_cube_lod_16(0, &ex, &ey, &ez, &lod, &active, &mut out);
+        let want = per_quad_lod(tex, &state, &ex, &ey, &ez, &lod, 0xF);
+        assert_batch_close(&out, &want, 0.0, "edge integer LOD 4.0 matches scalar");
     }
 
     #[test]
