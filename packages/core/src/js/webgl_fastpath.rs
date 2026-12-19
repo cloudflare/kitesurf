@@ -86,6 +86,8 @@ const OP_VERTEX_ATTRIB_POINTER: u8 = 53;
 const OP_VERTEX_ATTRIB_DIVISOR: u8 = 54;
 const OP_VERTEX_ATTRIB_I_POINTER: u8 = 55;
 const OP_COUNT: usize = 56;
+// `Brand.shadowed` packs one bit per op.
+const _: () = assert!(OP_COUNT <= 64);
 
 // Indexed by op code; `op_for_key` below must keep the same order.
 const OP_NAMES: [&str; OP_COUNT] = [
@@ -273,9 +275,14 @@ fn weak_new(value: &JsValue) -> Option<JsValue> {
 }
 
 fn weak_deref(weak: &JsValue) -> Option<JsValue> {
-    let deref = js_sys::Reflect::get(weak, &JsValue::from_str("deref")).ok()?;
-    let deref: Function = deref.dyn_into().ok()?;
-    let value: JsValue = deref.call0(weak).ok()?;
+    let value = with_v8_typed_meta(|meta| match meta.weak_deref.as_ref() {
+        Some(deref) => deref.call0(weak).ok(),
+        None => {
+            let deref = js_sys::Reflect::get(weak, &JsValue::from_str("deref")).ok()?;
+            let deref: Function = deref.dyn_into().ok()?;
+            deref.call0(weak).ok()
+        }
+    })?;
     (!value.is_undefined() && !value.is_null()).then_some(value)
 }
 
@@ -311,11 +318,16 @@ struct Binding {
     contexts: Vec<CtxBind>,
 }
 
+// Upper bounds on own-key inspection and cached handle verdicts.
+const MAX_BRAND_OWN_KEYS: u32 = 128;
+const MAX_CTX_CACHE_ENTRIES: usize = 4096;
+
 #[derive(Clone, Copy)]
 struct Brand {
     node: i32,
     epoch: u64,
     webgl2: bool,
+    shadowed: u64,
 }
 
 thread_local! {
@@ -348,6 +360,15 @@ struct V8TypedMeta {
     buffer_key: JsValue,
     byte_offset_key: JsValue,
     byte_length_key: JsValue,
+    weak_deref: Option<Function>,
+}
+
+fn find_weak_deref() -> Option<Function> {
+    let global: JsValue = js_sys::global().into();
+    let ctor = js_sys::Reflect::get(&global, &JsValue::from_str("WeakRef")).ok()?;
+    let proto = js_sys::Reflect::get(&ctor, &JsValue::from_str("prototype")).ok()?;
+    let deref = js_sys::Reflect::get(&proto, &JsValue::from_str("deref")).ok()?;
+    deref.dyn_into::<Function>().ok()
 }
 
 impl V8TypedMeta {
@@ -377,6 +398,7 @@ impl V8TypedMeta {
             buffer_key: JsValue::from_str("buffer"),
             byte_offset_key: JsValue::from_str("byteOffset"),
             byte_length_key: JsValue::from_str("byteLength"),
+            weak_deref: find_weak_deref(),
         }
     }
 }
@@ -494,7 +516,10 @@ pub(crate) fn evict_handle(handle: u64) {
 }
 
 pub(crate) fn arm_v8_ran() {
-    V8_EPOCH.with(|epoch| epoch.set(epoch.get() + 1));
+    V8_EPOCH.with(|epoch| {
+        let next = epoch.get().wrapping_add(1);
+        epoch.set(if next == 0 { 1 } else { next });
+    });
 }
 
 fn callback<T>(node_id: u32, pick: impl FnOnce(&CtxBind) -> T) -> Option<T> {
@@ -513,13 +538,43 @@ fn callback<T>(node_id: u32, pick: impl FnOnce(&CtxBind) -> T) -> Option<T> {
     })
 }
 
-// A verdict keyed by V8 pin handle. Negative verdicts never change, positive ones
-// re-check once per epoch so a page-added own property cannot shadow a method.
+// Bitmask of whitelisted method names shadowed by own properties on `v8`. Too many keys or
+// a failed key scan fail closed for this epoch instead of disabling the context forever.
+fn shadowed_mask_for_names<'a>(names: impl IntoIterator<Item = &'a str>) -> u64 {
+    let mut mask = 0u64;
+    for name in names {
+        if let Some(op) = op_for_key(name) {
+            mask |= 1u64 << op;
+        }
+    }
+    mask
+}
+
+fn own_shadowed_mask(v8: &JsValue, ctx: &mut Context) -> u64 {
+    let keys = match with_v8_quiet(ctx, || js_sys::Reflect::own_keys(v8)) {
+        Ok(keys) => keys,
+        Err(_) => return u64::MAX,
+    };
+    if keys.length() > MAX_BRAND_OWN_KEYS {
+        return u64::MAX;
+    }
+    let mut mask = 0u64;
+    for index in 0..keys.length() {
+        if let Some(name) = keys.get(index).as_string() {
+            mask |= shadowed_mask_for_names(std::iter::once(name.as_str()));
+        }
+    }
+    mask
+}
+
+// A verdict keyed by V8 pin handle. Negative verdicts never change, positive ones re-check
+// once per epoch so page-added own properties shadow only the methods they replace.
 fn brand(handle: u64, epoch: u64, ctx: &mut Context) -> Brand {
     let miss = Brand {
         node: -1,
         epoch,
         webgl2: false,
+        shadowed: u64::MAX,
     };
     let v8 = get_v8(handle);
     if !v8.is_object() {
@@ -539,11 +594,7 @@ fn brand(handle: u64, epoch: u64, ctx: &mut Context) -> Brand {
     if node < 0 {
         return miss;
     }
-    // An own property on the context would shadow a whitelisted method.
-    let own = with_v8_quiet(ctx, || js_sys::Reflect::own_keys(&v8));
-    if own.is_ok_and(|keys| keys.length() != 0) {
-        return miss;
-    }
+    let shadowed = own_shadowed_mask(&v8, ctx);
     let webgl2 = with_v8_quiet(ctx, || {
         js_sys::Reflect::has(&v8, &JsValue::from_str("uniform1ui")).unwrap_or(false)
     });
@@ -551,6 +602,7 @@ fn brand(handle: u64, epoch: u64, ctx: &mut Context) -> Brand {
         node,
         epoch,
         webgl2,
+        shadowed,
     }
 }
 
@@ -568,8 +620,8 @@ fn brand_for(handle: u64, ctx: &mut Context) -> Option<Brand> {
     (verdict.node >= 0).then_some(verdict)
 }
 
-/// Gate for `op_for_key`'s 56-arm match: a page with no bound context pays one borrow, and a
-/// DOM node on a WebGL page one identity compare per context, so neither reaches the match.
+/// Gate for `op_for_key`'s 56-arm match: a page with no bound context pays one borrow, and
+/// each bridged handle's verdict is cached, so a DOM node repeats no V8 identity checks.
 pub(crate) fn has_context(v8_id: u64) -> bool {
     let bound = BINDING.with(|b| {
         b.borrow()
@@ -579,16 +631,44 @@ pub(crate) fn has_context(v8_id: u64) -> bool {
     if !bound {
         return false;
     }
+    if let Some(brand) = CTX_BY_HANDLE.with(|m| m.borrow().get(&v8_id).copied()) {
+        return brand.node >= 0;
+    }
     let v8 = get_v8(v8_id);
-    v8.is_object()
-        && BINDING.with(|b| {
-            b.borrow().as_ref().is_some_and(|binding| {
+    let node = if v8.is_object() {
+        BINDING.with(|b| {
+            b.borrow().as_ref().and_then(|binding| {
                 binding
                     .contexts
                     .iter()
-                    .any(|ctx| ctx.gl().is_some_and(|gl| gl == v8))
+                    .find(|ctx| ctx.gl().is_some_and(|gl| gl == v8))
+                    .map(|ctx| ctx.node_id)
             })
         })
+    } else {
+        None
+    };
+    let node = node.map_or(-1, |id| id as i32);
+    // Epoch 0 marks a context-only verdict, so `brand_for` still fills `webgl2` and
+    // `shadowed` on the first property read because live epochs start at 1.
+    CTX_BY_HANDLE.with(|m| {
+        let Ok(mut map) = m.try_borrow_mut() else {
+            return;
+        };
+        if map.len() >= MAX_CTX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(
+            v8_id,
+            Brand {
+                node,
+                epoch: 0,
+                webgl2: false,
+                shadowed: u64::MAX,
+            },
+        );
+    });
+    node >= 0
 }
 
 // One non-generic catch_unwind so hot GL code never inlines into an unwind region.
@@ -683,7 +763,12 @@ fn slow_method_call(
     }
     let method = method_name(op);
     let out = with_v8(ctx, || {
-        let member = js_sys::Reflect::get(&holder, &JsValue::from_str(method)).ok()?;
+        // Read from the prototype so a saved fast method never recurses into an own wrapper.
+        let proto: JsValue = js_sys::Object::get_prototype_of(&holder).into();
+        if !proto.is_object() {
+            return None;
+        }
+        let member = js_sys::Reflect::get(&proto, &JsValue::from_str(method)).ok()?;
         let function: &Function = member.dyn_ref::<Function>()?;
         let list = js_sys::Array::new();
         list.push_many(&marshalled);
@@ -738,6 +823,9 @@ pub(crate) fn try_fast_get(
     let op = op_for_key(key)?;
     let brand = brand_for(handle, ctx)?;
     if !brand.webgl2 && is_webgl2_op(op) {
+        return None;
+    }
+    if (brand.shadowed & (1u64 << op)) != 0 {
         return None;
     }
     let node_id = brand.node as u32;

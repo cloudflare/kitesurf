@@ -2186,6 +2186,8 @@ class WebGlContextBase {
   #storageWidth: number | null = null;
   #storageHeight: number | null = null;
   #pushNow: () => void;
+  #fastFlush: () => void;
+  #fastMarkDrawn: () => void;
   #shared: WebGlShared | null = null;
 
   constructor(
@@ -2222,19 +2224,20 @@ class WebGlContextBase {
       if (!this.#drawn) return;
       this.#present();
     };
-    // The Boa fast path runs whitelisted calls against the wasm context directly. Flush first
-    // so V8's queued bytes keep their order, and resize there too because the fast path never
-    // reads canvas.width itself. Fast-path calls bypass V8's shadow state, so drop it here.
+    // The Boa fast path runs whitelisted calls directly in wasm, flushing V8's queued bytes
+    // and resizing first. Keep the closures on `this` so Rust's WeakRefs outlive minor GCs.
+    this.#fastFlush = () => {
+      this.#invalidateStateShadows();
+      this.#ensureSize();
+      this.#flush();
+    };
+    this.#fastMarkDrawn = () => this.#markDrawn();
     try {
       bridge().webglBindFastPath?.(
         this,
         this.#id,
-        () => {
-          this.#invalidateStateShadows();
-          this.#ensureSize();
-          this.#flush();
-        },
-        () => this.#markDrawn(),
+        this.#fastFlush,
+        this.#fastMarkDrawn,
         extractHandle,
       );
     } catch {}
