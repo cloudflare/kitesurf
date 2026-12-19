@@ -17,7 +17,8 @@ use wasm_bindgen::prelude::*;
 
 use crate::paint::canvas2d::MAX_CANVAS_DIM;
 use crate::paint::scene_record::{
-    clear_presented_hash, copy_rgba_with_hash, image_hash_u64, remember_presented_hash,
+    clear_presented_hash, copy_rgba_with_hash, copy_unpremul_rgba_with_hash,
+    remember_presented_hash,
 };
 use crate::DomHandle;
 
@@ -1285,10 +1286,7 @@ impl DomHandle {
             let attrs = ctx.get_context_attributes();
             let needs_unpremul = attrs.premultiplied_alpha && attrs.alpha;
             let (pixels, hash) = if needs_unpremul {
-                let mut rgba = src.to_vec();
-                unpremultiply_rgba8_in_place(&mut rgba);
-                let hash = image_hash_u64(&rgba);
-                (rgba, hash)
+                copy_unpremul_rgba_with_hash(src)
             } else {
                 copy_rgba_with_hash(src)
             };

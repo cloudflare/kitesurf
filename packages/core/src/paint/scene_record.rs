@@ -2827,6 +2827,162 @@ pub(crate) fn copy_rgba_with_hash(bytes: &[u8]) -> (Vec<u8>, u64) {
     (out, h ^ (bytes.len() as u64))
 }
 
+#[inline]
+fn unpremul_pixel(px: &mut [u8; 4]) {
+    let a = px[3];
+    if a != 0 && a != 255 {
+        let a32 = u32::from(a);
+        for c in &mut px[..3] {
+            *c = ((u32::from(*c) * 255 + a32 / 2) / a32).min(255) as u8;
+        }
+    }
+}
+
+fn unpremul_slice(slice: &mut [u8]) {
+    let (pixels, _) = slice.as_chunks_mut::<4>();
+    for px in pixels {
+        unpremul_pixel(px);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn unpremul_block_32(block: &[u8; 32]) -> [u8; 32] {
+    let mut out = *block;
+    unpremul_slice(&mut out);
+    out
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline]
+fn word_is_opaque_or_transparent(word: u64) -> bool {
+    let a0 = (word >> 24) as u8;
+    let a1 = (word >> 56) as u8;
+    (a0 == 0 || a0 == 255) && (a1 == 0 || a1 == 255)
+}
+
+/// Copies RGBA bytes, unpremultiplies them, and hashes the result in one pass.
+#[inline(never)]
+pub(crate) fn copy_unpremul_rgba_with_hash(bytes: &[u8]) -> (Vec<u8>, u64) {
+    const SEED: u64 = 0xcbf29ce484222325;
+    const K: u64 = 0x100000001b3;
+    let step = |h: u64, w: u64| (h.rotate_left(5) ^ w).wrapping_mul(K);
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let dst = out.as_mut_ptr();
+    let mut lanes = [SEED, SEED ^ 1, SEED ^ 2, SEED ^ 3];
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    let mut off = blocks.len() * 32;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{
+            i32x4_all_true, i32x4_eq, i64x2_extract_lane, u32x4_splat, v128, v128_and, v128_load,
+            v128_or, v128_store,
+        };
+        let a_mask = u32x4_splat(0xFF00_0000);
+        let zero = u32x4_splat(0);
+        let mut at = 0usize;
+        for block in blocks {
+            // SAFETY: `block` is exactly 32 bytes; unaligned loads are valid.
+            let mut v0: v128 = unsafe { v128_load(block.as_ptr().cast()) };
+            // SAFETY: `block.as_ptr().add(16)` points at 16 readable bytes.
+            let mut v1: v128 = unsafe { v128_load(block.as_ptr().add(16).cast()) };
+            let a0 = v128_and(v0, a_mask);
+            let a1 = v128_and(v1, a_mask);
+            let ok0 = v128_or(i32x4_eq(a0, zero), i32x4_eq(a0, a_mask));
+            let ok1 = v128_or(i32x4_eq(a1, zero), i32x4_eq(a1, a_mask));
+            if !i32x4_all_true(v128_and(ok0, ok1)) {
+                let fixed = unpremul_block_32(block);
+                // SAFETY: `fixed` is 32 bytes; unaligned loads are valid.
+                unsafe {
+                    v0 = v128_load(fixed.as_ptr().cast());
+                    v1 = v128_load(fixed.as_ptr().add(16).cast());
+                }
+            }
+            let w0 = i64x2_extract_lane::<0>(v0) as u64;
+            let w1 = i64x2_extract_lane::<1>(v0) as u64;
+            let w2 = i64x2_extract_lane::<0>(v1) as u64;
+            let w3 = i64x2_extract_lane::<1>(v1) as u64;
+            lanes[0] = step(lanes[0], w0);
+            lanes[1] = step(lanes[1], w1);
+            lanes[2] = step(lanes[2], w2);
+            lanes[3] = step(lanes[3], w3);
+            // SAFETY: `at + 32 <= bytes.len() == out.capacity()`, and `dst` is writable.
+            unsafe {
+                v128_store(dst.add(at + 16).cast(), v1);
+                v128_store(dst.add(at).cast(), v0);
+            }
+            at += 32;
+        }
+        let _ = at;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut at = 0usize;
+        for block in blocks {
+            let ws = block.as_chunks::<8>().0;
+            let raw = [
+                u64::from_le_bytes(ws[0]),
+                u64::from_le_bytes(ws[1]),
+                u64::from_le_bytes(ws[2]),
+                u64::from_le_bytes(ws[3]),
+            ];
+            let words = if raw.iter().all(|&w| word_is_opaque_or_transparent(w)) {
+                raw
+            } else {
+                let fixed = unpremul_block_32(block);
+                let fs = fixed.as_chunks::<8>().0;
+                [
+                    u64::from_le_bytes(fs[0]),
+                    u64::from_le_bytes(fs[1]),
+                    u64::from_le_bytes(fs[2]),
+                    u64::from_le_bytes(fs[3]),
+                ]
+            };
+            lanes[0] = step(lanes[0], words[0]);
+            lanes[1] = step(lanes[1], words[1]);
+            lanes[2] = step(lanes[2], words[2]);
+            lanes[3] = step(lanes[3], words[3]);
+            // SAFETY: `at + 32 <= bytes.len() == out.capacity()`, and `dst` is writable.
+            unsafe {
+                core::ptr::write_unaligned(dst.add(at + 8).cast::<u64>(), words[1].to_le());
+                core::ptr::write_unaligned(dst.add(at).cast::<u64>(), words[0].to_le());
+                core::ptr::write_unaligned(dst.add(at + 24).cast::<u64>(), words[3].to_le());
+                core::ptr::write_unaligned(dst.add(at + 16).cast::<u64>(), words[2].to_le());
+            }
+            at += 32;
+        }
+    }
+    let mut tmp = [0u8; 32];
+    let tail_len = tail.len();
+    tmp[..tail_len].copy_from_slice(tail);
+    unpremul_slice(&mut tmp[..tail_len]);
+    let tail = &tmp[..tail_len];
+    let mut h = lanes[1..].iter().fold(lanes[0], |h, &l| step(h, l));
+    let (words, rem) = tail.as_chunks::<8>();
+    for w in words {
+        let word = u64::from_le_bytes(*w);
+        h = step(h, word);
+        // SAFETY: `off + 8 <= bytes.len() == out.capacity()`, and `dst` is writable.
+        unsafe {
+            core::ptr::write_unaligned(dst.add(off).cast::<u64>(), word.to_le());
+        }
+        off += 8;
+    }
+    for &b in rem {
+        h = (h ^ b as u64).wrapping_mul(K);
+        // SAFETY: `off < bytes.len() == out.capacity()`, and `dst` is writable.
+        unsafe {
+            dst.add(off).write(b);
+        }
+        off += 1;
+    }
+    // SAFETY: the loops above initialized every byte in `0..bytes.len()`.
+    unsafe {
+        out.set_len(bytes.len());
+    }
+    (out, h ^ (bytes.len() as u64))
+}
+
 type PresentedHashEntry = (usize, usize, u64, Arc<Vec<u8>>);
 
 thread_local! {
@@ -2949,6 +3105,60 @@ mod tests {
             let (copied, hash) = copy_rgba_with_hash(&bytes);
             assert_eq!(copied, bytes, "len {len}");
             assert_eq!(hash, image_hash_u64(&bytes), "len {len}");
+        }
+    }
+
+    #[test]
+    fn copy_unpremul_rgba_with_hash_matches_reference_and_hash() {
+        fn reference_unpremul(bytes: &[u8]) -> Vec<u8> {
+            let mut out = bytes.to_vec();
+            for px in out.chunks_exact_mut(4) {
+                let a = px[3];
+                if a == 0 || a == 255 {
+                    continue;
+                }
+                let a32 = u32::from(a);
+                for c in &mut px[..3] {
+                    *c = ((u32::from(*c) * 255 + a32 / 2) / a32).min(255) as u8;
+                }
+            }
+            out
+        }
+        fn opaque(_: usize) -> u8 {
+            255
+        }
+        fn transparent(_: usize) -> u8 {
+            0
+        }
+        fn mixed_alpha(i: usize) -> u8 {
+            [255u8, 0, 128, 1, 254, 63, 192][i % 7]
+        }
+        fn all_alphas(i: usize) -> u8 {
+            (i % 256) as u8
+        }
+        fn build(len: usize, alpha: fn(usize) -> u8) -> Vec<u8> {
+            (0..len)
+                .map(|i| match i % 4 {
+                    3 => alpha(i / 4),
+                    c => ((i * 37 + c * 53 + 11) % 256) as u8,
+                })
+                .collect()
+        }
+        let mut cases = vec![Vec::new()];
+        for len in [4usize, 32, 36, 128, 140] {
+            cases.push(build(len, opaque));
+            cases.push(build(len, transparent));
+            cases.push(build(len, mixed_alpha));
+        }
+        for len in [1usize, 3, 5, 31, 33, 37, 141] {
+            cases.push(build(len, mixed_alpha));
+        }
+        cases.push(build(256 * 4 + 4, all_alphas));
+        for bytes in cases {
+            let expected = reference_unpremul(&bytes);
+            let (copied, hash) = copy_unpremul_rgba_with_hash(&bytes);
+            assert_eq!(copied, expected, "len {}", bytes.len());
+            assert_eq!(hash, image_hash_u64(&expected), "len {}", bytes.len());
         }
     }
 
