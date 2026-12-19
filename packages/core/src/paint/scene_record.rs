@@ -2286,18 +2286,6 @@ pub(crate) const QOI_HEADER_BYTES: usize = 14;
 pub(crate) const QOI_END_MARKER_BYTES: usize = 8;
 const QOI_MAX_RUN: u8 = 62;
 
-const QOI_CHUNK_BYTES: usize = 512;
-
-struct QoiScratch {
-    buf: [u8; QOI_CHUNK_BYTES],
-    index: [u32; 64],
-}
-
-#[inline(never)]
-fn flush_chunk(out: &mut Vec<u8>, chunk: &[u8]) {
-    out.extend_from_slice(chunk);
-}
-
 // Counts consecutive pixels equal to `prev_u32` after the caller matched the first one.
 // The SIMD path checks 64-byte blocks in 16-byte chunks and stops at the first mismatch.
 // Returns `matched << 1 | has_mismatch`, the slice after the stopping pixel, and its value.
@@ -2306,13 +2294,13 @@ fn qoi_run_scan(mut rem: &[u8], prev_u32: u32) -> (usize, &[u8], u32) {
     let mut matched = 1usize;
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        use core::arch::wasm32::{i32x4_bitmask, i32x4_eq, i32x4_splat, u64x2};
+        use core::arch::wasm32::{i32x4_bitmask, i32x4_eq, i32x4_splat, v128, v128_load};
         let prev_v = i32x4_splat(prev_u32 as i32);
         while let Some((chunk, tail)) = rem.split_first_chunk::<64>() {
             let px = chunk.as_chunks::<4>().0;
             for base in [0usize, 4, 8, 12] {
-                let ws = chunk[base * 4..(base + 4) * 4].as_chunks::<8>().0;
-                let v = u64x2(u64::from_le_bytes(ws[0]), u64::from_le_bytes(ws[1]));
+                // SAFETY: chunk is 64 bytes and base <= 12, so base * 4 + 16 <= 64.
+                let v: v128 = unsafe { v128_load(chunk.as_ptr().add(base * 4).cast()) };
                 let mask = i32x4_bitmask(i32x4_eq(v, prev_v));
                 if mask != 0b1111 {
                     let k = (mask.trailing_ones() as usize) & 3;
@@ -2351,63 +2339,36 @@ fn qoi_run_scan(mut rem: &[u8], prev_u32: u32) -> (usize, &[u8], u32) {
 }
 
 #[inline(always)]
-fn flush_qoi_chunk_if_full(fill: &mut usize, out: &mut Vec<u8>, buf: &[u8; QOI_CHUNK_BYTES]) {
-    if *fill >= QOI_CHUNK_BYTES {
-        if let Some(slice) = buf.get(..*fill) {
-            flush_chunk(out, slice);
-        }
-        *fill = 0;
-    }
-}
-
-#[inline(always)]
-fn write_qoi_buf_byte(buf: &mut [u8; QOI_CHUNK_BYTES], fill: &mut usize, byte: u8) {
-    if let Some(cell) = buf.get_mut(*fill) {
-        *cell = byte;
-    }
-    *fill += 1;
-}
-
-#[inline(always)]
-fn write_qoi_run(rem: usize, fill: &mut usize, out: &mut Vec<u8>, buf: &mut [u8; QOI_CHUNK_BYTES]) {
+fn write_qoi_run_ptr(base: *mut u8, written: usize, rem: usize, limit: usize) -> Option<usize> {
     let max_run = QOI_MAX_RUN as usize;
-    let mut rem = rem;
-    while rem >= max_run {
-        flush_qoi_chunk_if_full(fill, out, buf);
-        let full = (rem / max_run).min(QOI_CHUNK_BYTES - *fill);
-        if let Some(slice) = buf.get_mut(*fill..*fill + full) {
-            slice.fill(QOI_OP_RUN | (QOI_MAX_RUN - 1));
+    let full = rem / max_run;
+    let tail = rem % max_run;
+    let run_bytes = full + usize::from(tail > 0);
+    if written > limit || run_bytes > limit - written {
+        return None;
+    }
+    // SAFETY: full + (tail > 0) == run_bytes <= limit - written, so every store stays
+    // inside the limit + 8 bytes reserved at base.
+    unsafe {
+        core::ptr::write_bytes(base.add(written), QOI_OP_RUN | (QOI_MAX_RUN - 1), full);
+        if tail > 0 {
+            *base.add(written + full) = QOI_OP_RUN | (tail as u8 - 1);
         }
-        *fill += full;
-        rem -= full * max_run;
     }
-    if rem > 0 {
-        flush_qoi_chunk_if_full(fill, out, buf);
-        write_qoi_buf_byte(buf, fill, QOI_OP_RUN | (rem as u8 - 1));
-    }
+    Some(written + run_bytes)
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn encode_qoi_pixel(
+    base: *mut u8,
+    written: usize,
+    limit: usize,
     px_u32: u32,
     prev_u32: u32,
-    mut fill: usize,
-    out: &mut Vec<u8>,
-    start: usize,
-    limit: usize,
-    buf: &mut [u8; QOI_CHUNK_BYTES],
     index: &mut [u32; 64],
 ) -> Option<usize> {
-    // Abort on noise: the caller ships the pixels raw instead of paying for the scan.
-    if fill > QOI_CHUNK_BYTES - 8 {
-        if out.len() - start + fill > limit {
-            return None;
-        }
-        if let Some(slice) = buf.get(..fill) {
-            flush_chunk(out, slice);
-        }
-        fill = 0;
+    if written > limit {
+        return None;
     }
     let r = px_u32 as u8;
     let g = (px_u32 >> 8) as u8;
@@ -2417,45 +2378,54 @@ fn encode_qoi_pixel(
         + ((px_u32 >> 16) & 0xff) * 7
         + (px_u32 >> 24) * 11) as usize
         & 63;
-    let at = fill;
     if index[slot] == px_u32 {
-        buf[at] = slot as u8;
-        fill = at + 1;
-    } else {
-        index[slot] = px_u32;
-        if (px_u32 ^ prev_u32) < 0x0100_0000 {
-            // Deltas wrap like the reference encoder, so 255 -> 0 costs one byte, not four.
-            let dr = r.wrapping_sub(prev_u32 as u8);
-            let dg = g.wrapping_sub((prev_u32 >> 8) as u8);
-            let db = b.wrapping_sub((prev_u32 >> 16) as u8);
-            let dr2 = dr.wrapping_add(2);
-            let dg2 = dg.wrapping_add(2);
-            let db2 = db.wrapping_add(2);
-            if (dr2 | dg2 | db2) < 4 {
-                // Each field fits in 2 bits, so addition packs the same byte as OR.
-                buf[at] = QOI_OP_DIFF + (dr2 << 4) + (dg2 << 2) + db2;
-                fill = at + 1;
-            } else {
-                let vg = dg.wrapping_add(32);
-                let dr_dg = dr.wrapping_sub(dg).wrapping_add(8);
-                let db_dg = db.wrapping_sub(dg).wrapping_add(8);
-                if vg < 64 && (dr_dg | db_dg) < 16 {
-                    let word = (QOI_OP_LUMA | vg) as u16 | (((dr_dg << 4) | db_dg) as u16) << 8;
-                    buf[at..at + 2].copy_from_slice(&word.to_le_bytes());
-                    fill = at + 2;
-                } else {
-                    let word = (QOI_OP_RGB as u32) | (px_u32 << 8);
-                    buf[at..at + 4].copy_from_slice(&word.to_le_bytes());
-                    fill = at + 4;
-                }
-            }
-        } else {
-            let word = (QOI_OP_RGBA as u64) | ((px_u32 as u64) << 8);
-            buf[at..at + 8].copy_from_slice(&word.to_le_bytes());
-            fill = at + 5;
+        // SAFETY: written <= limit and base reserves limit + 8 bytes, so 1 byte fits.
+        unsafe {
+            *base.add(written) = slot as u8;
         }
+        return Some(written + 1);
     }
-    Some(fill)
+    index[slot] = px_u32;
+    if (px_u32 ^ prev_u32) >= 0x0100_0000 {
+        // SAFETY: written <= limit and base reserves limit + 8 bytes, so 5 bytes fit.
+        unsafe {
+            *base.add(written) = QOI_OP_RGBA;
+            core::ptr::write_unaligned(base.add(written + 1).cast::<u32>(), px_u32.to_le());
+        }
+        return Some(written + 5);
+    }
+    // Deltas wrap like the reference encoder, so 255 -> 0 costs one byte, not four.
+    let dr = r.wrapping_sub(prev_u32 as u8);
+    let dg = g.wrapping_sub((prev_u32 >> 8) as u8);
+    let db = b.wrapping_sub((prev_u32 >> 16) as u8);
+    let dr2 = dr.wrapping_add(2);
+    let dg2 = dg.wrapping_add(2);
+    let db2 = db.wrapping_add(2);
+    if (dr2 | dg2 | db2) < 4 {
+        // Each field fits in 2 bits, so addition packs the same byte as OR.
+        // SAFETY: written <= limit and base reserves limit + 8 bytes, so 1 byte fits.
+        unsafe {
+            *base.add(written) = QOI_OP_DIFF + (dr2 << 4) + (dg2 << 2) + db2;
+        }
+        return Some(written + 1);
+    }
+    let vg = dg.wrapping_add(32);
+    let dr_dg = dr.wrapping_sub(dg).wrapping_add(8);
+    let db_dg = db.wrapping_sub(dg).wrapping_add(8);
+    if vg < 64 && (dr_dg | db_dg) < 16 {
+        let word = (QOI_OP_LUMA | vg) as u16 | (((dr_dg << 4) | db_dg) as u16) << 8;
+        // SAFETY: written <= limit and base reserves limit + 8 bytes, so 2 bytes fit.
+        unsafe {
+            core::ptr::write_unaligned(base.add(written).cast::<u16>(), word.to_le());
+        }
+        return Some(written + 2);
+    }
+    let word = (QOI_OP_RGB as u32) | (px_u32 << 8);
+    // SAFETY: written <= limit and base reserves limit + 8 bytes, so 4 bytes fit.
+    unsafe {
+        core::ptr::write_unaligned(base.add(written).cast::<u32>(), word.to_le());
+    }
+    Some(written + 4)
 }
 
 /// Appends QOI bytes for RGBA8 pixels to `out`, or leaves it untouched and returns false.
@@ -2486,18 +2456,21 @@ pub(crate) fn encode_qoi_rgba_into(
         return false;
     }
     let start = out.len();
-    let mut scratch = QoiScratch {
-        buf: [0u8; QOI_CHUNK_BYTES],
-        index: [0u32; 64],
-    };
-    let buf = &mut scratch.buf;
-    let index = &mut scratch.index;
-    buf[0..4].copy_from_slice(b"qoif");
-    buf[4..8].copy_from_slice(&width.to_be_bytes());
-    buf[8..12].copy_from_slice(&height.to_be_bytes());
-    buf[12] = 4;
-    buf[13] = 0;
-    let mut fill = QOI_HEADER_BYTES;
+    out.reserve(limit + QOI_END_MARKER_BYTES);
+    let mut index = [0u32; 64];
+    // SAFETY: reserve guarantees capacity - start >= limit + 8, so start is in bounds.
+    let base = unsafe { out.as_mut_ptr().add(start) };
+    let mut header = [0u8; QOI_HEADER_BYTES];
+    header[0..4].copy_from_slice(b"qoif");
+    header[4..8].copy_from_slice(&width.to_be_bytes());
+    header[8..12].copy_from_slice(&height.to_be_bytes());
+    header[12] = 4;
+    header[13] = 0;
+    // SAFETY: base has limit + 8 >= QOI_HEADER_BYTES reserved bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(header.as_ptr(), base, QOI_HEADER_BYTES);
+    }
+    let mut written = QOI_HEADER_BYTES;
     let mut prev_u32 = u32::from_le_bytes([0, 0, 0, 255]);
     let mut rest = rgba;
     let Some((px, tail)) = rest.split_first_chunk::<4>() else {
@@ -2507,8 +2480,7 @@ pub(crate) fn encode_qoi_rgba_into(
     let mut current = u32::from_le_bytes(*px);
     loop {
         if current == prev_u32 {
-            // Duplicate pairs are common, so resolve a single repeat without SIMD setup
-            // or the chunked run loop; fill is below QOI_CHUNK_BYTES here.
+            // Duplicate pairs are common, so resolve a single repeat without SIMD setup.
             let mut scan = rest;
             let mut matched_bonus = 0usize;
             let next_pixel = rest
@@ -2517,7 +2489,14 @@ pub(crate) fn encode_qoi_rgba_into(
             match next_pixel {
                 Some((value, tail)) if value != prev_u32 => {
                     rest = tail;
-                    write_qoi_buf_byte(buf, &mut fill, QOI_OP_RUN);
+                    if written >= limit {
+                        return false;
+                    }
+                    // SAFETY: written < limit and base reserves limit + 8 bytes, so 1 byte fits.
+                    unsafe {
+                        *base.add(written) = QOI_OP_RUN;
+                    }
+                    written += 1;
                     current = value;
                 }
                 next => {
@@ -2527,7 +2506,12 @@ pub(crate) fn encode_qoi_rgba_into(
                     }
                     let (n, next_rest, value) = qoi_run_scan(scan, prev_u32);
                     rest = next_rest;
-                    write_qoi_run((n + matched_bonus) >> 1, &mut fill, out, buf);
+                    let Some(next_written) =
+                        write_qoi_run_ptr(base, written, (n + matched_bonus) >> 1, limit)
+                    else {
+                        return false;
+                    };
+                    written = next_written;
                     if n & 1 == 0 {
                         break;
                     }
@@ -2535,13 +2519,12 @@ pub(crate) fn encode_qoi_rgba_into(
                 }
             }
         }
-        let Some(next_fill) =
-            encode_qoi_pixel(current, prev_u32, fill, out, start, limit, buf, index)
+        let Some(next_written) =
+            encode_qoi_pixel(base, written, limit, current, prev_u32, &mut index)
         else {
-            out.truncate(start);
             return false;
         };
-        fill = next_fill;
+        written = next_written;
         prev_u32 = current;
         let Some((px, tail)) = rest.split_first_chunk::<4>() else {
             break;
@@ -2549,22 +2532,22 @@ pub(crate) fn encode_qoi_rgba_into(
         rest = tail;
         current = u32::from_le_bytes(*px);
     }
-    if out.len() - start + fill > limit {
-        out.truncate(start);
+    if written > limit {
         return false;
     }
-    if fill > QOI_CHUNK_BYTES - 8 {
-        if let Some(slice) = buf.get(..fill) {
-            flush_chunk(out, slice);
-        }
-        fill = 0;
+    // SAFETY: written <= limit and base reserves limit + 8 bytes, so 8 bytes fit.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            [0u8, 0, 0, 0, 0, 0, 0, 1].as_ptr(),
+            base.add(written),
+            QOI_END_MARKER_BYTES,
+        );
     }
-    if let Some(slice) = buf.get_mut(fill..fill + 8) {
-        slice.copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
-    }
-    fill += 8;
-    if let Some(slice) = buf.get(..fill) {
-        flush_chunk(out, slice);
+    written += QOI_END_MARKER_BYTES;
+    // SAFETY: written <= limit + 8 fits capacity, and header, op, and marker writes
+    // initialized every byte in start..start + written.
+    unsafe {
+        out.set_len(start + written);
     }
     true
 }
@@ -3759,7 +3742,7 @@ mod tests {
             let qoi = assert_qoi_reference_parity(&pixels, w, 1, &format!("chunk prefix {prefix}"))
                 .expect("boundary pattern should encode");
             if prefix >= 200 {
-                assert!(qoi.len() > QOI_CHUNK_BYTES, "expected staging flush");
+                assert!(qoi.len() > 512, "expected long output");
             }
         }
     }
@@ -3773,6 +3756,57 @@ mod tests {
         assert!(!encode_qoi_rgba_into(&mixed, 64, 64, &mut out));
         assert_eq!(out, vec![9u8, 8, 7]);
         assert!(reference_qoi_rgba(&mixed, 64, 64).is_none());
+    }
+
+    #[test]
+    fn qoi_limit_boundary_accepts_exact_and_rejects_one_over() {
+        // 8 DIFF pixels (1 B) and 1 RGBA pixel (5 B): 14 + 13 = 27 == limit (9 * 3).
+        let mut exact = Vec::with_capacity(9 * 4);
+        for r in 1..=8u8 {
+            exact.extend_from_slice(&[r, 0, 0, 255]);
+        }
+        exact.extend_from_slice(&[8, 0, 0, 128]);
+        let expected = reference_qoi_rgba(&exact, 9, 1).expect("exact limit is accepted");
+        assert_eq!(expected.len(), 27 + QOI_END_MARKER_BYTES);
+        let mut out = vec![9u8, 8, 7];
+        assert!(encode_qoi_rgba_into(&exact, 9, 1, &mut out));
+        assert_eq!(&out[..3], &[9, 8, 7]);
+        assert_eq!(&out[3..], expected.as_slice());
+
+        // 7 DIFF (1 B), 1 LUMA (2 B), and 1 RGBA (5 B): 14 + 14 = 28 == limit + 1.
+        let mut over = Vec::with_capacity(9 * 4);
+        for r in 1..=7u8 {
+            over.extend_from_slice(&[r, 0, 0, 255]);
+        }
+        over.extend_from_slice(&[8, 8, 0, 255]);
+        over.extend_from_slice(&[8, 8, 0, 128]);
+        assert!(reference_qoi_rgba(&over, 9, 1).is_none());
+        let mut rejected = vec![9u8, 8, 7];
+        assert!(!encode_qoi_rgba_into(&over, 9, 1, &mut rejected));
+        assert_eq!(rejected.as_slice(), &[9, 8, 7]);
+    }
+
+    #[test]
+    fn qoi_long_run_past_limit_rejects_without_touching_out() {
+        // 11918 RGB pixels (4 B) plus the first run pixel leave limit - written == 64;
+        // the remaining 3999 run pixels need 65 run bytes, so the run exceeds by one.
+        let prefix_len = 11918usize;
+        let run_len = 4000usize;
+        let mut pixels = Vec::with_capacity((prefix_len + run_len) * 4);
+        for i in 1..=prefix_len {
+            pixels.extend_from_slice(&[
+                i as u8,
+                (i >> 8) as u8,
+                if i & 1 == 0 { 0 } else { 128 },
+                255,
+            ]);
+        }
+        pixels.extend_from_slice(&[40, 50, 60, 255].repeat(run_len));
+        let w = (prefix_len + run_len) as u32;
+        assert!(reference_qoi_rgba(&pixels, w, 1).is_none());
+        let mut out = vec![9u8, 8, 7];
+        assert!(!encode_qoi_rgba_into(&pixels, w, 1, &mut out));
+        assert_eq!(out.as_slice(), &[9, 8, 7]);
     }
 
     #[test]
