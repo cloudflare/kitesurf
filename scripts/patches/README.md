@@ -14,8 +14,9 @@ logical change is reviewable on its own.
 The Boa crates carry curated, conflict-free series for their upstream baseline
 plus the general core and bridge optimizations. The non-engine crates
 (`boa_ast`, `boa_gc`, `boa_interner`, `boa_parser` and `boa_string`) are three
-logical patches each, with `boa_gc` adding a fourth for slab class and all-live
-scan work. `boa_engine` keeps main's `0001..0069` baseline, adds 12 curated
+logical patches each, with `boa_gc` adding patches for expanded slab classes,
+all-live scan skipping and 32-bit metadata-packed cells. `boa_engine` keeps
+main's `0001..0069` baseline, adds 12 curated
 subsystem patches (`0070..0081`) covering the host crossing hooks, plans,
 compiler, VM, objects, numerics and builtins, and then keeps later
 optimizations as independent logical commits.

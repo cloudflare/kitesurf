@@ -1,0 +1,1954 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 18:37:12 +0000
+Subject: [PATCH] function: slim arrow environments, call cache and simple
+ property plans
+
+Arm call cache entries on third sighting with sweep-epoch weak validation, add a compact two-binding arrow environment, fuse adjacent constant arithmetic in simple property plans, drop redundant reloads, pass environment names directly, cache pristine Math.imul guards, and streamline constructor prototype checks.
+---
+ src/builtins/function/mod.rs                  |  56 +-
+ src/builtins/function/tests.rs                |  40 ++
+ src/environments/runtime/declarative/arrow.rs | 369 ++++++++++++
+ src/environments/runtime/declarative/mod.rs   |  50 +-
+ src/environments/runtime/declarative/tests.rs |  55 ++
+ src/environments/runtime/mod.rs               |  21 +-
+ src/vm/call_cache.rs                          | 199 +++++--
+ src/vm/simple_prop.rs                         | 561 +++++++++++++++---
+ 8 files changed, 1210 insertions(+), 141 deletions(-)
+ create mode 100644 src/environments/runtime/declarative/arrow.rs
+
+diff --git a/src/builtins/function/mod.rs b/src/builtins/function/mod.rs
+index bbbab42..2fe348f 100644
+--- a/src/builtins/function/mod.rs
++++ b/src/builtins/function/mod.rs
+@@ -2102,7 +2102,7 @@ fn arm_call_cache(
+     let register_count = setup.code.body().register_count;
+     let epoch = boa_gc::sweep_epoch();
+     context.vm.call_cache.arm(
+-        callee_addr,
++        function_object,
+         realm_addr,
+         epoch,
+         &setup.code,
+@@ -2138,12 +2138,12 @@ pub(crate) fn try_cached_call(
+     argument_count: usize,
+     callee_addr: usize,
+ ) -> Option<OrdinaryCall> {
+-    let this = context.vm.stack.callee_and_this(callee_index)?.1;
+-    let this_is_object = this.is_object();
+-    let this_is_null_or_undefined = this.is_null_or_undefined();
+     let realm_addr = context.vm.realm.addr() as usize;
+     let epoch = boa_gc::sweep_epoch();
+     let cached = context.vm.call_cache.get(callee_addr, realm_addr, epoch)?;
++    let this = context.vm.stack.callee_and_this(callee_index)?.1;
++    let this_is_object = this.is_object();
++    let this_is_null_or_undefined = this.is_null_or_undefined();
+     if context.runtime_limits_exceeded() {
+         return None;
+     }
+@@ -2287,14 +2287,14 @@ fn try_cached_function_call(
+     argument_count: usize,
+     context: &mut InternalMethodCallContext<'_>,
+ ) -> Option<OrdinaryCall> {
+-    let (this_is_object, this_is_null_or_undefined) = {
+-        let this_val = context.vm.stack.calling_convention_get_this(argument_count);
+-        (this_val.is_object(), this_val.is_null_or_undefined())
+-    };
+     let callee_addr = function_object.data_addr();
+     let realm_addr = context.realm().addr() as usize;
+     let epoch = boa_gc::sweep_epoch();
+     let cached = context.vm.call_cache.get(callee_addr, realm_addr, epoch)?;
++    let (this_is_object, this_is_null_or_undefined) = {
++        let this_val = context.vm.stack.calling_convention_get_this(argument_count);
++        (this_val.is_object(), this_val.is_null_or_undefined())
++    };
+     if context.runtime_limits_exceeded() {
+         return None;
+     }
+@@ -3051,6 +3051,14 @@ mod simple_construct {
+
+     #[inline(never)]
+     fn validate_construct_proto_hops(prototype: &JsObject, entry: &ConstructShapeEntry) -> bool {
++        fn shape_matches(hop: &JsObject, entry: &ConstructShapeEntry, index: usize) -> bool {
++            let Ok(borrowed) = hop.try_borrow() else {
++                return false;
++            };
++            let shape = borrowed.shape();
++            shape.to_addr_usize() == entry.hop_addrs[index]
++                && shape.unique_version() == entry.hop_versions[index]
++        }
+         fn check_hop(hop: &JsObject, entry: &ConstructShapeEntry, index: usize) -> bool {
+             let Ok(borrowed) = hop.try_borrow() else {
+                 return false;
+@@ -3069,10 +3077,26 @@ mod simple_construct {
+                 next.is_some_and(|next| check_hop(next, entry, next_index))
+             })
+         }
+-        if entry.hop_count == 0 {
+-            return true;
++        match usize::from(entry.hop_count) {
++            0 => true,
++            1 => shape_matches(prototype, entry, 0),
++            // The common class prototype chain is prototype -> Object.prototype.
++            2 => {
++                let Ok(borrowed) = prototype.try_borrow() else {
++                    return false;
++                };
++                let shape = borrowed.shape();
++                if shape.to_addr_usize() != entry.hop_addrs[0]
++                    || shape.unique_version() != entry.hop_versions[0]
++                {
++                    return false;
++                }
++                shape.with_prototype(|next| {
++                    next.is_some_and(|next| shape_matches(next, entry, 1))
++                })
++            }
++            _ => check_hop(prototype, entry, 0),
+         }
+-        check_hop(prototype, entry, 0)
+     }
+
+     /// Looks up the constructor's own `"prototype"` object and its cached instance shape.
+@@ -3101,12 +3125,10 @@ mod simple_construct {
+         let Some(entry) = plan.shape_entry(proto_addr, epoch) else {
+             return ShapeLookup::Miss;
+         };
+-        if !prototype.is_ordinary() || !has_ordinary_construct_proto_methods(prototype) {
+-            return if entry.shape.is_none() && entry.hop_count == 0 {
+-                ShapeLookup::Hit(None)
+-            } else {
+-                ShapeLookup::Miss
+-            };
++        // A prototype's class and vtable are fixed, so an entry with no hops and no shape
++        // records a rejected prototype and needs no repeat of the ordinary-method checks.
++        if entry.hop_count == 0 && entry.shape.is_none() {
++            return ShapeLookup::Hit(None);
+         }
+         if !validate_construct_proto_hops(prototype, entry) {
+             return ShapeLookup::Miss;
+diff --git a/src/builtins/function/tests.rs b/src/builtins/function/tests.rs
+index 6159034..6c478a0 100644
+--- a/src/builtins/function/tests.rs
++++ b/src/builtins/function/tests.rs
+@@ -1159,3 +1159,43 @@ fn instanceof_fast_path_and_negative_controls() {
+         JsValue::new(0),
+     )]);
+ }
++
++#[test]
++fn arguments_aliasing_and_bound_proxy_call_negative_controls() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++        (function () {
++            function mapped(a, b) {
++                a = 5;
++                arguments[1] = 9;
++                delete arguments[0];
++                a = 11;
++                return [a, b, arguments[0], arguments[1]].join(":");
++            }
++            function strict(a, b) {
++                "use strict";
++                a = 5;
++                arguments[1] = 9;
++                return [a, b, arguments[0], arguments[1]].join(":");
++            }
++            if (mapped(1, 2) !== "11:9::9") return 1;
++            if (strict(1, 2) !== "5:2:1:9") return 2;
++            function add(a, b) { return this.x + a + b; }
++            const bound = add.bind({ x: 10 }, 1);
++            if (bound(2) !== 13) return 3;
++            const proxy = new Proxy(add, {
++                apply(target, thisArg, args) { return target.apply(thisArg, args) + 100; },
++            });
++            if (proxy.call({ x: 3 }, 4, 5) !== 112) return 4;
++            function C(a, b) { this.a = a; this.b = b; }
++            const first = new C(1, 2);
++            C.prototype = { marker: 3 };
++            const second = new C(4, 5);
++            if (first instanceof C) return 5;
++            if (!(second instanceof C) || second.marker !== 3) return 6;
++            return 0;
++        })()
++        "#,
++        JsValue::new(0),
++    )]);
++}
+diff --git a/src/environments/runtime/declarative/arrow.rs b/src/environments/runtime/declarative/arrow.rs
+new file mode 100644
+index 0000000..44cc3fe
+--- /dev/null
++++ b/src/environments/runtime/declarative/arrow.rs
+@@ -0,0 +1,369 @@
++use boa_ast::scope::Scope;
++use boa_gc::{Finalize, GcRefCell, Trace};
++use std::cell::Cell;
++
++use crate::{JsObject, JsValue};
++
++use super::{
++    FunctionBindingSlot, binding_already_borrowed, binding_index_out_of_bounds,
++};
++
++/// Bindings of a two-binding arrow environment; the inline variant avoids a binding slice
++/// allocation for the common `(obs) => { let idx = 0; ... }` closure shape.
++#[derive(Debug, Trace, Finalize)]
++enum SmallArrowBindings {
++    Two([Option<JsValue>; 2]),
++    Heap(Box<[FunctionBindingSlot]>),
++}
++
++/// A lexical-`this` function environment with two inline bindings.
++///
++/// Arrows never own a `this` binding, so omitting the status cell keeps the two bindings
++/// inside the same 40-byte GC layout as a single-binding [`super::SmallFunctionEnvironment`].
++#[derive(Trace, Finalize)]
++pub(crate) struct SmallArrowEnvironment {
++    function_object: JsObject,
++    #[unsafe_ignore_trace]
++    scope: Scope,
++    bindings: GcRefCell<SmallArrowBindings>,
++    #[unsafe_ignore_trace]
++    has_deleted_bindings: Cell<bool>,
++}
++
++// A two-binding arrow environment must stay within the same 40-byte full variant.
++#[cfg(target_pointer_width = "32")]
++const _: () = assert!(size_of::<SmallArrowEnvironment>() <= 40);
++
++impl std::fmt::Debug for SmallArrowEnvironment {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("SmallArrowEnvironment")
++            .field("function_object", &self.function_object)
++            .field("scope", &self.scope)
++            .field("bindings", &self.bindings)
++            .finish()
++    }
++}
++
++impl SmallArrowEnvironment {
++    /// Creates an arrow environment with two uninitialized bindings.
++    pub(crate) fn new(scope: Scope, function_object: JsObject) -> Self {
++        Self {
++            function_object,
++            scope,
++            bindings: GcRefCell::new(SmallArrowBindings::Two([None, None])),
++            has_deleted_bindings: Cell::new(false),
++        }
++    }
++
++    #[inline(always)]
++    pub(crate) const fn compile(&self) -> &Scope {
++        &self.scope
++    }
++
++    #[inline(always)]
++    pub(crate) const fn function_object(&self) -> &JsObject {
++        &self.function_object
++    }
++
++    #[inline(always)]
++    pub(crate) fn get(&self, index: u32) -> Option<JsValue> {
++        if index >= 2 {
++            return self.get_heap(index);
++        }
++        let borrow = self.bindings.borrow();
++        match &*borrow {
++            SmallArrowBindings::Two(slots) => slots[index as usize].clone(),
++            SmallArrowBindings::Heap(slots) => match slots.get(index as usize) {
++                Some(slot) => slot.value(),
++                None => {
++                    drop(borrow);
++                    binding_index_out_of_bounds();
++                }
++            },
++        }
++    }
++
++    #[inline(never)]
++    fn get_heap(&self, index: u32) -> Option<JsValue> {
++        let borrow = self.bindings.borrow();
++        match &*borrow {
++            SmallArrowBindings::Two(_) => {
++                drop(borrow);
++                binding_index_out_of_bounds();
++            }
++            SmallArrowBindings::Heap(slots) => match slots.get(index as usize) {
++                Some(slot) => slot.value(),
++                None => {
++                    drop(borrow);
++                    binding_index_out_of_bounds();
++                }
++            },
++        }
++    }
++
++    #[inline(always)]
++    pub(crate) fn set_if_initialized(&self, index: u32, value: JsValue) -> bool {
++        let Ok(mut bindings) = self.bindings.try_borrow_mut() else {
++            drop(value);
++            return false;
++        };
++        match &mut *bindings {
++            SmallArrowBindings::Two(slots) => {
++                let Some(slot) = slots.get_mut(index as usize) else {
++                    drop(bindings);
++                    drop(value);
++                    return false;
++                };
++                let Some(current) = slot else {
++                    drop(value);
++                    return false;
++                };
++                let old = std::mem::replace(current, value);
++                drop(bindings);
++                drop(old);
++                true
++            }
++            SmallArrowBindings::Heap(slots) => {
++                let Some(
++                    FunctionBindingSlot::Initialized(current)
++                    | FunctionBindingSlot::DeletableInitialized(current),
++                ) = slots.get_mut(index as usize)
++                else {
++                    drop(value);
++                    return false;
++                };
++                let old = std::mem::replace(current, value);
++                drop(bindings);
++                drop(old);
++                true
++            }
++        }
++    }
++
++    #[inline(always)]
++    pub(crate) fn is_initialized(&self, index: u32) -> bool {
++        let borrow = self.bindings.borrow();
++        match &*borrow {
++            SmallArrowBindings::Two(slots) => match slots.get(index as usize) {
++                Some(slot) => slot.is_some(),
++                None => {
++                    drop(borrow);
++                    binding_index_out_of_bounds();
++                }
++            },
++            SmallArrowBindings::Heap(slots) => match slots.get(index as usize) {
++                Some(slot) => slot.is_initialized(),
++                None => {
++                    drop(borrow);
++                    binding_index_out_of_bounds();
++                }
++            },
++        }
++    }
++
++    #[inline(always)]
++    pub(crate) fn set_if_uninitialized(&self, index: u32, value: JsValue) {
++        let mut borrow = match self.bindings.try_borrow_mut() {
++            Ok(borrow) => borrow,
++            Err(_) => {
++                drop(value);
++                binding_already_borrowed();
++            }
++        };
++        match &mut *borrow {
++            SmallArrowBindings::Two(slots) => {
++                let Some(slot) = slots.get_mut(index as usize) else {
++                    drop(borrow);
++                    drop(value);
++                    binding_index_out_of_bounds();
++                };
++                if slot.is_none() {
++                    *slot = Some(value);
++                } else {
++                    drop(value);
++                }
++            }
++            SmallArrowBindings::Heap(slots) => {
++                let Some(slot) = slots.get_mut(index as usize) else {
++                    drop(borrow);
++                    drop(value);
++                    binding_index_out_of_bounds();
++                };
++                match slot {
++                    FunctionBindingSlot::Uninitialized => {
++                        *slot = FunctionBindingSlot::Initialized(value);
++                    }
++                    FunctionBindingSlot::DeletableUninitialized => {
++                        *slot = FunctionBindingSlot::DeletableInitialized(value);
++                    }
++                    FunctionBindingSlot::Deleted => {
++                        *slot = FunctionBindingSlot::DeletedInitialized(value);
++                    }
++                    FunctionBindingSlot::Initialized(_)
++                    | FunctionBindingSlot::DeletableInitialized(_)
++                    | FunctionBindingSlot::DeletedInitialized(_) => drop(value),
++                }
++            }
++        }
++    }
++
++    #[inline(always)]
++    pub(crate) fn set(&self, index: u32, value: JsValue) {
++        let mut borrow = match self.bindings.try_borrow_mut() {
++            Ok(borrow) => borrow,
++            Err(_) => {
++                drop(value);
++                binding_already_borrowed();
++            }
++        };
++        match &mut *borrow {
++            SmallArrowBindings::Two(slots) => {
++                let Some(slot) = slots.get_mut(index as usize) else {
++                    drop(borrow);
++                    drop(value);
++                    binding_index_out_of_bounds();
++                };
++                let old = std::mem::replace(slot, Some(value));
++                drop(borrow);
++                drop(old);
++            }
++            SmallArrowBindings::Heap(slots) => {
++                let Some(slot) = slots.get_mut(index as usize) else {
++                    drop(borrow);
++                    drop(value);
++                    binding_index_out_of_bounds();
++                };
++                let next = match slot {
++                    FunctionBindingSlot::Uninitialized | FunctionBindingSlot::Initialized(_) => {
++                        FunctionBindingSlot::Initialized(value)
++                    }
++                    FunctionBindingSlot::DeletableUninitialized
++                    | FunctionBindingSlot::DeletableInitialized(_) => {
++                        FunctionBindingSlot::DeletableInitialized(value)
++                    }
++                    FunctionBindingSlot::Deleted | FunctionBindingSlot::DeletedInitialized(_) => {
++                        FunctionBindingSlot::DeletedInitialized(value)
++                    }
++                };
++                let old = std::mem::replace(slot, next);
++                drop(borrow);
++                drop(old);
++            }
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    pub(crate) fn extend_from_compile(&self) {
++        let compile_bindings_len = self.scope.num_bindings() as usize;
++        let mut bindings = self.bindings.borrow_mut();
++        let current_len = match &*bindings {
++            SmallArrowBindings::Two(_) => 2,
++            SmallArrowBindings::Heap(slots) => slots.len(),
++        };
++        if compile_bindings_len <= current_len {
++            return;
++        }
++        let grown = match &mut *bindings {
++            SmallArrowBindings::Two(slots) => {
++                let mut grown = Vec::with_capacity(compile_bindings_len);
++                for slot in std::mem::take(slots) {
++                    grown.push(match slot {
++                        Some(value) => FunctionBindingSlot::Initialized(value),
++                        None => FunctionBindingSlot::Uninitialized,
++                    });
++                }
++                grown.resize(
++                    compile_bindings_len,
++                    FunctionBindingSlot::DeletableUninitialized,
++                );
++                grown.into_boxed_slice()
++            }
++            SmallArrowBindings::Heap(slots) => {
++                let old = std::mem::take(slots);
++                let mut grown = Vec::from(old);
++                grown.resize(
++                    compile_bindings_len,
++                    FunctionBindingSlot::DeletableUninitialized,
++                );
++                grown.into_boxed_slice()
++            }
++        };
++        *bindings = SmallArrowBindings::Heap(grown);
++    }
++
++    #[inline(always)]
++    pub(crate) fn is_deleted_binding(&self, index: u32) -> bool {
++        if !self.has_deleted_bindings.get() {
++            return false;
++        }
++        self.is_deleted_binding_slow(index)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn is_deleted_binding_slow(&self, index: u32) -> bool {
++        match &*self.bindings.borrow() {
++            SmallArrowBindings::Two(_) => false,
++            SmallArrowBindings::Heap(slots) => matches!(
++                slots.get(index as usize),
++                Some(slot) if slot.is_deleted()
++            ),
++        }
++    }
++
++    pub(crate) fn restore_deleted_binding(&self, index: u32) {
++        if !self.has_deleted_bindings.get() {
++            return;
++        }
++        let mut bindings = self.bindings.borrow_mut();
++        let SmallArrowBindings::Heap(slots) = &mut *bindings else {
++            return;
++        };
++        let Some(slot) = slots.get_mut(index as usize) else {
++            return;
++        };
++        match slot {
++            FunctionBindingSlot::Deleted => *slot = FunctionBindingSlot::DeletableUninitialized,
++            FunctionBindingSlot::DeletedInitialized(value) => {
++                let value = std::mem::replace(value, JsValue::undefined());
++                *slot = FunctionBindingSlot::DeletableInitialized(value);
++            }
++            _ => return,
++        }
++        let any_deleted = slots.iter().any(FunctionBindingSlot::is_deleted);
++        drop(bindings);
++        if !any_deleted {
++            self.has_deleted_bindings.set(false);
++        }
++    }
++
++    #[track_caller]
++    pub(crate) fn delete_binding(&self, index: u32) -> bool {
++        let mut bindings = self.bindings.borrow_mut();
++        let SmallArrowBindings::Heap(slots) = &mut *bindings else {
++            return false;
++        };
++        let Some(slot) = slots.get_mut(index as usize) else {
++            return false;
++        };
++        let mut removed = None;
++        let deleted = match slot {
++            FunctionBindingSlot::Deleted | FunctionBindingSlot::DeletedInitialized(_) => true,
++            FunctionBindingSlot::Uninitialized | FunctionBindingSlot::Initialized(_) => false,
++            FunctionBindingSlot::DeletableUninitialized => {
++                *slot = FunctionBindingSlot::Deleted;
++                self.has_deleted_bindings.set(true);
++                true
++            }
++            FunctionBindingSlot::DeletableInitialized(_) => {
++                removed = Some(std::mem::replace(slot, FunctionBindingSlot::Deleted));
++                self.has_deleted_bindings.set(true);
++                true
++            }
++        };
++        drop(bindings);
++        drop(removed);
++        deleted
++    }
++}
+diff --git a/src/environments/runtime/declarative/mod.rs b/src/environments/runtime/declarative/mod.rs
+index 967be16..8f28750 100644
+--- a/src/environments/runtime/declarative/mod.rs
++++ b/src/environments/runtime/declarative/mod.rs
+@@ -1,7 +1,9 @@
++mod arrow;
+ mod function;
+ mod global;
+ mod module;
+
++pub(crate) use arrow::SmallArrowEnvironment;
+ pub(crate) use function::{FunctionEnvironment, FunctionSlots, ThisBindingStatus};
+ pub(crate) use global::GlobalEnvironment;
+ pub(crate) use module::ModuleEnvironment;
+@@ -736,6 +738,7 @@ impl SmallFunctionEnvironment {
+ pub(crate) enum FunctionEnvironmentRef<'a> {
+     Full(&'a FunctionEnvironment),
+     Small(&'a SmallFunctionEnvironment),
++    SmallArrow(&'a SmallArrowEnvironment),
+ }
+
+ impl<'a> FunctionEnvironmentRef<'a> {
+@@ -744,6 +747,7 @@ impl<'a> FunctionEnvironmentRef<'a> {
+         match self {
+             Self::Full(env) => env.compile(),
+             Self::Small(env) => env.compile(),
++            Self::SmallArrow(env) => env.compile(),
+         }
+     }
+
+@@ -755,6 +759,10 @@ impl<'a> FunctionEnvironmentRef<'a> {
+                 function_object: &env.function_object,
+                 new_target: None,
+             },
++            Self::SmallArrow(env) => FunctionSlotsRef::Small {
++                function_object: env.function_object(),
++                new_target: None,
++            },
+         }
+     }
+
+@@ -763,6 +771,7 @@ impl<'a> FunctionEnvironmentRef<'a> {
+         match self {
+             Self::Full(env) => env.is_deleted_binding(index),
+             Self::Small(env) => env.is_deleted_binding(index),
++            Self::SmallArrow(env) => env.is_deleted_binding(index),
+         }
+     }
+
+@@ -770,6 +779,7 @@ impl<'a> FunctionEnvironmentRef<'a> {
+         match self {
+             Self::Full(env) => env.extend_from_compile(),
+             Self::Small(env) => env.extend_from_compile(),
++            Self::SmallArrow(env) => env.extend_from_compile(),
+         }
+     }
+
+@@ -777,6 +787,7 @@ impl<'a> FunctionEnvironmentRef<'a> {
+         match self {
+             Self::Full(env) => env.bind_this_value(value),
+             Self::Small(env) => env.bind_this_value(value),
++            Self::SmallArrow(_) => unreachable!("arrow environment has no this binding"),
+         }
+     }
+
+@@ -784,6 +795,7 @@ impl<'a> FunctionEnvironmentRef<'a> {
+         match self {
+             Self::Full(env) => env.has_super_binding(),
+             Self::Small(env) => env.has_super_binding(),
++            Self::SmallArrow(_) => false,
+         }
+     }
+ }
+@@ -910,7 +922,9 @@ impl DeclarativeEnvironment {
+     pub(crate) fn is_function(&self) -> bool {
+         matches!(
+             self.kind(),
+-            DeclarativeEnvironmentKind::Function(_) | DeclarativeEnvironmentKind::SmallFunction(_)
++            DeclarativeEnvironmentKind::Function(_)
++                | DeclarativeEnvironmentKind::SmallFunction(_)
++                | DeclarativeEnvironmentKind::SmallArrow(_)
+         )
+     }
+
+@@ -942,6 +956,13 @@ impl DeclarativeEnvironment {
+                     inner.get(index)
+                 }
+             }
++            DeclarativeEnvironmentKind::SmallArrow(inner) => {
++                if self.is_deleted_binding(index) {
++                    None
++                } else {
++                    inner.get(index)
++                }
++            }
+             DeclarativeEnvironmentKind::Lexical(inner) => inner.get(index),
+             DeclarativeEnvironmentKind::Global(_)
+             | DeclarativeEnvironmentKind::Module(_)
+@@ -957,6 +978,7 @@ impl DeclarativeEnvironment {
+             DeclarativeEnvironmentKind::SmallFunction(inner) => {
+                 inner.set_if_initialized(index, value)
+             }
++            DeclarativeEnvironmentKind::SmallArrow(inner) => inner.set_if_initialized(index, value),
+             DeclarativeEnvironmentKind::Lexical(inner) => inner.set_if_initialized(index, value),
+             _ => false,
+         }
+@@ -969,6 +991,7 @@ impl DeclarativeEnvironment {
+         match &self.kind {
+             DeclarativeEnvironmentKind::Function(inner) => inner.is_initialized(index),
+             DeclarativeEnvironmentKind::SmallFunction(inner) => inner.is_initialized(index),
++            DeclarativeEnvironmentKind::SmallArrow(inner) => inner.is_initialized(index),
+             DeclarativeEnvironmentKind::Lexical(inner) => inner.is_initialized(index),
+             _ => self.is_initialized_cold(index),
+         }
+@@ -988,6 +1011,9 @@ impl DeclarativeEnvironment {
+             DeclarativeEnvironmentKind::SmallFunction(inner) => {
+                 inner.set_if_uninitialized(index, value)
+             }
++            DeclarativeEnvironmentKind::SmallArrow(inner) => {
++                inner.set_if_uninitialized(index, value)
++            }
+             DeclarativeEnvironmentKind::Lexical(inner) => inner.set_if_uninitialized(index, value),
+             _ => self.set_if_uninitialized_cold(index, value),
+         }
+@@ -1090,6 +1116,8 @@ pub(crate) enum DeclarativeEnvironmentKind {
+     Function(FunctionEnvironment),
+     /// A lexical-`this` function environment with one inline binding.
+     SmallFunction(SmallFunctionEnvironment),
++    /// A lexical-`this` function environment with two inline bindings.
++    SmallArrow(SmallArrowEnvironment),
+     /// Only stores lexical bindings.
+     Lexical(LexicalEnvironment),
+     /// Stores lexical bindings, global var bindings and the global this.
+@@ -1107,6 +1135,7 @@ impl DeclarativeEnvironmentKind {
+         match &self {
+             Self::Function(fun) => Some(FunctionEnvironmentRef::Full(fun)),
+             Self::SmallFunction(fun) => Some(FunctionEnvironmentRef::Small(fun)),
++            Self::SmallArrow(fun) => Some(FunctionEnvironmentRef::SmallArrow(fun)),
+             _ => None,
+         }
+     }
+@@ -1157,6 +1186,7 @@ impl DeclarativeEnvironmentKind {
+         match self {
+             Self::Function(inner) => inner.get(index),
+             Self::SmallFunction(inner) => inner.get(index),
++            Self::SmallArrow(inner) => inner.get(index),
+             Self::Lexical(inner) => inner.get(index),
+             Self::Global(_) | Self::Module(_) | Self::Object(_) => self.cold_get(index),
+         }
+@@ -1169,7 +1199,10 @@ impl DeclarativeEnvironmentKind {
+             Self::Global(inner) => inner.get(index),
+             Self::Module(inner) => inner.get(index),
+             Self::Object(_) => None,
+-            Self::Function(_) | Self::SmallFunction(_) | Self::Lexical(_) => unreachable!(),
++            Self::Function(_)
++            | Self::SmallFunction(_)
++            | Self::SmallArrow(_)
++            | Self::Lexical(_) => unreachable!(),
+         }
+     }
+
+@@ -1183,6 +1216,7 @@ impl DeclarativeEnvironmentKind {
+         match self {
+             Self::Function(inner) => inner.set(index, value),
+             Self::SmallFunction(inner) => inner.set(index, value),
++            Self::SmallArrow(inner) => inner.set(index, value),
+             Self::Lexical(inner) => inner.set(index, value),
+             Self::Global(_) | Self::Module(_) | Self::Object(_) => self.cold_set(index, value),
+         }
+@@ -1195,7 +1229,10 @@ impl DeclarativeEnvironmentKind {
+             Self::Global(inner) => inner.set(index, value),
+             Self::Module(inner) => inner.set(index, value),
+             Self::Object(_) => drop(value),
+-            Self::Function(_) | Self::SmallFunction(_) | Self::Lexical(_) => unreachable!(),
++            Self::Function(_)
++            | Self::SmallFunction(_)
++            | Self::SmallArrow(_)
++            | Self::Lexical(_) => unreachable!(),
+         }
+     }
+
+@@ -1205,6 +1242,7 @@ impl DeclarativeEnvironmentKind {
+         match self {
+             Self::Function(inner) => inner.delete_binding(index),
+             Self::SmallFunction(inner) => inner.delete_binding(index),
++            Self::SmallArrow(inner) => inner.delete_binding(index),
+             Self::Lexical(_) | Self::Global(_) | Self::Module(_) | Self::Object(_) => false,
+         }
+     }
+@@ -1214,6 +1252,7 @@ impl DeclarativeEnvironmentKind {
+         match self {
+             Self::Function(inner) => inner.is_deleted_binding(index),
+             Self::SmallFunction(inner) => inner.is_deleted_binding(index),
++            Self::SmallArrow(inner) => inner.is_deleted_binding(index),
+             Self::Lexical(_) | Self::Global(_) | Self::Module(_) | Self::Object(_) => false,
+         }
+     }
+@@ -1223,6 +1262,7 @@ impl DeclarativeEnvironmentKind {
+         match self {
+             Self::Function(inner) => inner.restore_deleted_binding(index),
+             Self::SmallFunction(inner) => inner.restore_deleted_binding(index),
++            Self::SmallArrow(inner) => inner.restore_deleted_binding(index),
+             _ => {}
+         }
+     }
+@@ -1237,7 +1277,7 @@ impl DeclarativeEnvironmentKind {
+     /// [spec]: https://tc39.es/ecma262/#sec-function-environment-records-getthisbinding
+     pub(crate) fn get_this_binding(&self) -> JsResult<Option<JsValue>> {
+         match self {
+-            Self::Lexical(_) | Self::Global(_) | Self::Object(_) => Ok(None),
++            Self::Lexical(_) | Self::Global(_) | Self::Object(_) | Self::SmallArrow(_) => Ok(None),
+             Self::Function(f) => f.get_this_binding(),
+             Self::SmallFunction(f) => f.get_this_binding(),
+             Self::Module(_) => Ok(Some(JsValue::undefined())),
+@@ -1254,7 +1294,7 @@ impl DeclarativeEnvironmentKind {
+     /// [spec]: https://tc39.es/ecma262/#sec-function-environment-records-hasthisbinding
+     pub(crate) fn has_this_binding(&self) -> bool {
+         match self {
+-            Self::Lexical(_) | Self::Object(_) => false,
++            Self::Lexical(_) | Self::Object(_) | Self::SmallArrow(_) => false,
+             Self::Function(f) => f.has_this_binding(),
+             Self::SmallFunction(f) => f.has_this_binding(),
+             Self::Global(_) | Self::Module(_) => true,
+diff --git a/src/environments/runtime/declarative/tests.rs b/src/environments/runtime/declarative/tests.rs
+index bfdc750..241ff12 100644
+--- a/src/environments/runtime/declarative/tests.rs
++++ b/src/environments/runtime/declarative/tests.rs
+@@ -461,3 +461,58 @@ fn private_name_descriptions_cover_direct_eval() {
+         5,
+     )]);
+ }
++
++#[test]
++fn two_binding_arrow_environment_shared_upvars_eval_and_this() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (function() {
++                const obj = {
++                    tag: 5,
++                    run() {
++                        const make = () => {
++                            let a = 1;
++                            let b = 2;
++                            const add = (d) => { a += d; b += d; return a + ":" + b; };
++                            const read = () => a + this.tag;
++                            return [add, read];
++                        };
++                        const [add, read] = make();
++                        if (add(4) !== "5:6" || read() !== 10) return 1;
++
++                        const evalArrow = () => {
++                            let x = 1;
++                            let y = 2;
++                            const readXY = () => x + y;
++                            eval("var added = 3;");
++                            const total = readXY() + added;
++                            if (!delete added) return 2;
++                            try { added; return 3; } catch (e) {
++                                if (!(e instanceof ReferenceError)) return 4;
++                            }
++                            return total;
++                        };
++                        if (evalArrow() !== 6) return 5;
++
++                        let tdz = false;
++                        try { (() => { const v = v + 1; })(); } catch (e) {
++                            tdz = e instanceof ReferenceError;
++                        }
++                        if (!tdz) return 6;
++                        const addWith = (d) => {
++                            let a = 1;
++                            let b = 2;
++                            const f = () => a + b;
++                            return f() + d;
++                        };
++                        let withResult = 0;
++                        with ({ extra: 4 }) { withResult = addWith(extra); }
++                        return addWith(1) === 4 && withResult === 7;
++                    }
++                };
++                return obj.run();
++            })()
++        "#},
++        true,
++    )]);
++}
+diff --git a/src/environments/runtime/mod.rs b/src/environments/runtime/mod.rs
+index 30aa405..952e7cf 100644
+--- a/src/environments/runtime/mod.rs
++++ b/src/environments/runtime/mod.rs
+@@ -12,7 +12,7 @@ use self::declarative::ModuleEnvironment;
+ pub(crate) use self::{
+     declarative::{
+         DeclarativeEnvironment, DeclarativeEnvironmentKind, FunctionEnvironment, FunctionSlots,
+-        LexicalEnvironment, SmallFunctionEnvironment, ThisBindingStatus,
++        LexicalEnvironment, SmallArrowEnvironment, SmallFunctionEnvironment, ThisBindingStatus,
+     },
+     private::PrivateEnvironment,
+ };
+@@ -367,7 +367,15 @@ impl EnvironmentStack {
+         let (poisoned, with) = self.compute_poisoned_with(global);
+         let parent = self.tip.take();
+         let num_bindings = scope.num_bindings_non_local();
+-        let kind = if new_target.is_none() && num_bindings == 1 {
++        let kind = if new_target.is_none()
++            && num_bindings == 2
++            && matches!(&this, ThisBindingStatus::Lexical)
++        {
++            DeclarativeEnvironmentKind::SmallArrow(SmallArrowEnvironment::new(
++                scope,
++                function_object,
++            ))
++        } else if new_target.is_none() && num_bindings == 1 {
+             DeclarativeEnvironmentKind::SmallFunction(SmallFunctionEnvironment::new(
+                 scope,
+                 this,
+@@ -466,6 +474,7 @@ impl EnvironmentStack {
+         match env.kind() {
+             DeclarativeEnvironmentKind::Function(inner) => inner.set(binding_index, value),
+             DeclarativeEnvironmentKind::SmallFunction(inner) => inner.set(binding_index, value),
++            DeclarativeEnvironmentKind::SmallArrow(inner) => inner.set(binding_index, value),
+             DeclarativeEnvironmentKind::Lexical(inner) => inner.set(binding_index, value),
+             DeclarativeEnvironmentKind::Object(_) => environment_not_declarative(),
+             DeclarativeEnvironmentKind::Global(_) | DeclarativeEnvironmentKind::Module(_) => {
+@@ -500,6 +509,9 @@ impl EnvironmentStack {
+             DeclarativeEnvironmentKind::SmallFunction(inner) => {
+                 inner.set_if_uninitialized(binding_index, value);
+             }
++            DeclarativeEnvironmentKind::SmallArrow(inner) => {
++                inner.set_if_uninitialized(binding_index, value);
++            }
+             DeclarativeEnvironmentKind::Lexical(inner) => {
+                 inner.set_if_uninitialized(binding_index, value);
+             }
+@@ -801,6 +813,9 @@ impl Context {
+                     DeclarativeEnvironmentKind::SmallFunction(inner) => {
+                         Ok(inner.is_initialized(binding))
+                     }
++                    DeclarativeEnvironmentKind::SmallArrow(inner) => {
++                        Ok(inner.is_initialized(binding))
++                    }
+                     DeclarativeEnvironmentKind::Lexical(inner) => Ok(inner.is_initialized(binding)),
+                     DeclarativeEnvironmentKind::Object(obj) => {
+                         let key = locator.name().clone();
+@@ -829,6 +844,7 @@ impl Context {
+         match env.kind() {
+             DeclarativeEnvironmentKind::Function(inner) => Some(inner.is_initialized(binding)),
+             DeclarativeEnvironmentKind::SmallFunction(inner) => Some(inner.is_initialized(binding)),
++            DeclarativeEnvironmentKind::SmallArrow(inner) => Some(inner.is_initialized(binding)),
+             DeclarativeEnvironmentKind::Lexical(inner) => Some(inner.is_initialized(binding)),
+             DeclarativeEnvironmentKind::Object(_) => None,
+             DeclarativeEnvironmentKind::Global(_) | DeclarativeEnvironmentKind::Module(_) => {
+@@ -970,6 +986,7 @@ impl Context {
+                 match decl.kind() {
+                     DeclarativeEnvironmentKind::Function(inner) => inner.set(binding, value),
+                     DeclarativeEnvironmentKind::SmallFunction(inner) => inner.set(binding, value),
++                    DeclarativeEnvironmentKind::SmallArrow(inner) => inner.set(binding, value),
+                     DeclarativeEnvironmentKind::Lexical(inner) => inner.set(binding, value),
+                     DeclarativeEnvironmentKind::Object(obj) => {
+                         let object = obj.clone();
+diff --git a/src/vm/call_cache.rs b/src/vm/call_cache.rs
+index cc71f0e..d07381b 100644
+--- a/src/vm/call_cache.rs
++++ b/src/vm/call_cache.rs
+@@ -7,6 +7,7 @@ use super::{ActiveRunnable, CodeBlock};
+ use crate::{
+     environments::{EnvironmentStack, WeakEnvironmentStack},
+     module::WeakModule,
++    object::{JsObject, WeakJsObject},
+     script::WeakScript,
+ };
+ use boa_gc::{Gc, WeakGc};
+@@ -28,9 +29,8 @@ pub(crate) fn test_reset() {
+
+ const CALL_CACHE_SETS: usize = 128;
+
+-/// Recent callees seen only once, hashed by address. A callee arms
+-/// the cache on its second sight, so one-shot closures allocate no weak
+-/// handles and cannot evict hot entries.
++/// Recent callees not yet hot, hashed by address. A callee arms the cache on its third
++/// sight, so one- and two-shot closures allocate no weak handles and cannot evict hot entries.
+ const SEEN_CALLEE_SLOTS: usize = 64;
+
+ const CALL_LEXICAL: u8 = 1 << 0;
+@@ -64,6 +64,7 @@ impl WeakActiveRunnable {
+ #[derive(Debug)]
+ struct CallCacheEntry {
+     callee_addr: usize,
++    callee: Option<WeakJsObject>,
+     realm_addr: usize,
+     epoch: u32,
+     code: Option<WeakGc<CodeBlock>>,
+@@ -76,6 +77,7 @@ struct CallCacheEntry {
+ impl CallCacheEntry {
+     const EMPTY: Self = Self {
+         callee_addr: 0,
++        callee: None,
+         realm_addr: 0,
+         epoch: 0,
+         code: None,
+@@ -145,20 +147,35 @@ impl CallCacheSet {
+         }
+     }
+
++    /// Finds a matching entry and revalidates it after a sweep epoch change.
++    ///
++    /// A live callee proves its cached handles still belong to the same object even when the
++    /// sweep epoch moved on. Only an address that lost its callee needs a fresh arm, so hot
++    /// entries survive collections instead of reallocating weak handles after every sweep.
+     #[inline]
+-    fn find(&self, callee_addr: usize, realm_addr: usize, epoch: u32) -> Option<&CallCacheEntry> {
+-        let matches = |entry: &CallCacheEntry| {
+-            entry.callee_addr == callee_addr
+-                && entry.realm_addr == realm_addr
+-                && entry.epoch == epoch
+-        };
+-        let first = &self.entries[0];
+-        if matches(first) {
+-            return Some(first);
+-        }
+-        let second = &self.entries[1];
+-        if matches(second) {
+-            return Some(second);
++    fn find_mut(
++        &mut self,
++        callee_addr: usize,
++        realm_addr: usize,
++        epoch: u32,
++    ) -> Option<&mut CallCacheEntry> {
++        for entry in &mut self.entries {
++            if entry.callee_addr != callee_addr || entry.realm_addr != realm_addr {
++                continue;
++            }
++            if entry.epoch != epoch {
++                let still_same = entry
++                    .callee
++                    .as_ref()
++                    .and_then(WeakJsObject::upgrade)
++                    .is_some_and(|object| object.data_addr() == callee_addr);
++                if !still_same {
++                    *entry = CallCacheEntry::EMPTY;
++                    continue;
++                }
++                entry.epoch = epoch;
++            }
++            return Some(entry);
+         }
+         None
+     }
+@@ -169,6 +186,7 @@ impl CallCacheSet {
+ pub(crate) struct CallCache {
+     sets: Option<Box<[CallCacheSet; CALL_CACHE_SETS]>>,
+     seen: [usize; SEEN_CALLEE_SLOTS],
++    seen_sightings: [u8; SEEN_CALLEE_SLOTS],
+ }
+
+ impl CallCache {
+@@ -176,20 +194,27 @@ impl CallCache {
+         Self {
+             sets: None,
+             seen: [0; SEEN_CALLEE_SLOTS],
++            seen_sightings: [0; SEEN_CALLEE_SLOTS],
+         }
+     }
+
+-    /// Returns whether `callee_addr` was already seen, recording it on a first sight.
++    /// Returns whether `callee_addr` is hot, counting sightings up to the arming threshold.
+     #[inline]
+     pub(crate) fn note_callee(&mut self, callee_addr: usize) -> bool {
+         if callee_addr == 0 {
+             return false;
+         }
+-        let slot = &mut self.seen[seen_index(callee_addr)];
+-        if *slot == callee_addr {
+-            return true;
++        let index = seen_index(callee_addr);
++        if self.seen[index] == callee_addr {
++            let sightings = self.seen_sightings[index];
++            if sightings >= 2 {
++                return true;
++            }
++            self.seen_sightings[index] = sightings + 1;
++            return false;
+         }
+-        *slot = callee_addr;
++        self.seen[index] = callee_addr;
++        self.seen_sightings[index] = 1;
+         false
+     }
+
+@@ -199,16 +224,17 @@ impl CallCache {
+         self.sets.is_some()
+     }
+
+-    /// Restores the entry for `callee_addr` when it was armed under the same epoch and realm.
++    /// Restores the entry for `callee_addr` for its realm.
+     #[inline]
+     pub(crate) fn get(
+-        &self,
++        &mut self,
+         callee_addr: usize,
+         realm_addr: usize,
+         epoch: u32,
+     ) -> Option<CachedCall> {
+-        let set = &self.sets.as_ref()?[slot_index(callee_addr)];
+-        let entry = set.find(callee_addr, realm_addr, epoch)?;
++        let slot = slot_index(callee_addr);
++        let set = self.sets.as_mut()?.get_mut(slot)?;
++        let entry = set.find_mut(callee_addr, realm_addr, epoch)?;
+         let code = entry.code.as_ref()?.upgrade()?;
+         let environments = entry.environments.upgrade()?;
+         let script_or_module = match &entry.script_or_module {
+@@ -231,7 +257,7 @@ impl CallCache {
+     #[inline]
+     pub(crate) fn arm(
+         &mut self,
+-        callee_addr: usize,
++        callee: &JsObject,
+         realm_addr: usize,
+         epoch: u32,
+         code: &Gc<CodeBlock>,
+@@ -242,6 +268,7 @@ impl CallCache {
+         is_sloppy: bool,
+         has_function_scope: bool,
+     ) {
++        let callee_addr = callee.data_addr();
+         let sets = self.sets.get_or_insert_with(|| {
+             (0..CALL_CACHE_SETS)
+                 .map(|_| CallCacheSet::new())
+@@ -281,6 +308,7 @@ impl CallCache {
+         }
+         set.entries[index] = CallCacheEntry {
+             callee_addr,
++            callee: Some(callee.downgrade()),
+             realm_addr,
+             epoch,
+             code: Some(WeakGc::new(code)),
+@@ -295,32 +323,53 @@ impl CallCache {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use crate::JsString;
++    use crate::{JsString, builtins::OrdinaryObject};
++
++    fn make_object(context: &crate::Context) -> JsObject {
++        JsObject::from_proto_and_data_with_shared_shape(
++            context.root_shape(),
++            None,
++            OrdinaryObject,
++        )
++        .upcast()
++    }
+
+     #[test]
+-    fn note_callee_arms_on_second_sighting_only() {
++    fn note_callee_arms_on_third_sighting_only() {
+         let mut cache = CallCache::new();
+         assert!(!cache.note_callee(0));
+         assert!(!cache.note_callee(0x1234));
++        assert!(!cache.note_callee(0x1234));
+         assert!(cache.note_callee(0x1234));
+         assert!(!cache.note_callee(0x5678));
++        assert!(!cache.note_callee(0x5678));
+         assert!(cache.note_callee(0x5678));
+         assert!(cache.note_callee(0x1234));
+     }
+
+     #[test]
+-    fn collisions_replace_entries_without_crossing_epoch_or_realm() {
++    fn collisions_replace_entries_without_crossing_realm() {
++        let context = crate::Context::default();
+         let mut cache = CallCache::new();
+         let code = Gc::new(CodeBlock::new(JsString::from("cache"), 0, false));
+         let environments = EnvironmentStack::new();
+-        let addresses: Vec<_> = (1..100_000)
+-            .filter(|&address| slot_index(address) == slot_index(1))
+-            .take(3)
+-            .collect();
+-        assert_eq!(addresses.len(), 3);
+-        let arm = |cache: &mut CallCache, address, realm, epoch| {
++        let mut buckets: std::collections::HashMap<usize, Vec<JsObject>> =
++            std::collections::HashMap::new();
++        let mut chosen = None;
++        for _ in 0..4096 {
++            let object = make_object(&context);
++            let bucket = buckets.entry(slot_index(object.data_addr())).or_default();
++            bucket.push(object);
++            if bucket.len() == 3 {
++                chosen = Some(std::mem::take(bucket));
++                break;
++            }
++        }
++        let objects = chosen.expect("three objects collide in one call cache set");
++        let addresses: Vec<_> = objects.iter().map(JsObject::data_addr).collect();
++        let arm = |cache: &mut CallCache, object: &JsObject, realm, epoch| {
+             cache.arm(
+-                address,
++                object,
+                 realm,
+                 epoch,
+                 &code,
+@@ -332,29 +381,31 @@ mod tests {
+                 false,
+             );
+         };
+-        arm(&mut cache, addresses[0], 10, 20);
+-        arm(&mut cache, addresses[1], 10, 20);
++        arm(&mut cache, &objects[0], 10, 20);
++        arm(&mut cache, &objects[1], 10, 20);
+         assert!(cache.get(addresses[0], 10, 20).is_some());
+         assert!(cache.get(addresses[1], 10, 20).is_some());
+         assert!(cache.get(addresses[0], 11, 20).is_none());
+-        assert!(cache.get(addresses[0], 10, 21).is_none());
+-        arm(&mut cache, addresses[2], 10, 20);
++        arm(&mut cache, &objects[2], 10, 20);
+         assert!(cache.get(addresses[2], 10, 20).is_some());
+         assert!(cache.get(addresses[0], 10, 20).is_none());
+         assert!(cache.get(addresses[1], 10, 20).is_some());
+-        arm(&mut cache, addresses[0], 11, 21);
++        arm(&mut cache, &objects[0], 11, 21);
+         assert!(cache.get(addresses[0], 11, 21).is_some());
+         assert!(cache.get(addresses[0], 10, 20).is_none());
+     }
+
+     #[test]
+     fn collection_invalidates_cached_weak_handles() {
++        let context = crate::Context::default();
+         let mut cache = CallCache::new();
+         let environments = EnvironmentStack::new();
+         let epoch = boa_gc::sweep_epoch();
+         let code = Gc::new(CodeBlock::new(JsString::from("collected"), 0, false));
++        let callee = make_object(&context);
++        let address = callee.data_addr();
+         cache.arm(
+-            5,
++            &callee,
+             7,
+             epoch,
+             &code,
+@@ -365,16 +416,19 @@ mod tests {
+             false,
+             false,
+         );
+-        assert!(cache.get(5, 7, epoch).is_some());
++        assert!(cache.get(address, 7, epoch).is_some());
+         drop(code);
++        drop(callee);
+         boa_gc::force_collect();
+         let next = boa_gc::sweep_epoch();
+         assert_ne!(next, epoch);
+-        assert!(cache.get(5, 7, epoch).is_none());
+-        assert!(cache.get(5, 7, next).is_none());
++        assert!(cache.get(address, 7, epoch).is_none());
++        assert!(cache.get(address, 7, next).is_none());
+         let fresh = Gc::new(CodeBlock::new(JsString::from("fresh"), 0, false));
++        let fresh_callee = make_object(&context);
++        let fresh_address = fresh_callee.data_addr();
+         cache.arm(
+-            5,
++            &fresh_callee,
+             7,
+             next,
+             &fresh,
+@@ -385,7 +439,58 @@ mod tests {
+             false,
+             false,
+         );
+-        let cached = cache.get(5, 7, next).expect("fresh entry");
++        let cached = cache.get(fresh_address, 7, next).expect("fresh entry");
+         assert_eq!(cached.register_count, 1);
+     }
++
++    #[test]
++    fn live_callee_revalidates_across_sweep_epochs_but_dead_callee_does_not() {
++        let context = crate::Context::default();
++        let mut cache = CallCache::new();
++        let environments = EnvironmentStack::new();
++        let epoch = boa_gc::sweep_epoch();
++        let code = Gc::new(CodeBlock::new(JsString::from("live"), 0, false));
++        let callee = make_object(&context);
++        let address = callee.data_addr();
++        cache.arm(
++            &callee,
++            9,
++            epoch,
++            &code,
++            &environments,
++            &None,
++            3,
++            false,
++            false,
++            false,
++        );
++
++        boa_gc::bump_sweep_epoch();
++        let next = boa_gc::sweep_epoch();
++        assert_ne!(next, epoch);
++        let cached = cache.get(address, 9, next).expect("live callee revalidates");
++        assert_eq!(cached.register_count, 3);
++
++        let dead_code = Gc::new(CodeBlock::new(JsString::from("dead"), 0, false));
++        let dead_callee = make_object(&context);
++        let dead_address = dead_callee.data_addr();
++        let epoch = boa_gc::sweep_epoch();
++        cache.arm(
++            &dead_callee,
++            9,
++            epoch,
++            &dead_code,
++            &environments,
++            &None,
++            4,
++            false,
++            false,
++            false,
++        );
++        drop(dead_callee);
++        boa_gc::force_collect();
++        let next = boa_gc::sweep_epoch();
++        assert_ne!(next, epoch);
++        assert!(cache.get(dead_address, 9, next).is_none());
++    }
+ }
+diff --git a/src/vm/simple_prop.rs b/src/vm/simple_prop.rs
+index 98d79fd..9fe0a99 100644
+--- a/src/vm/simple_prop.rs
++++ b/src/vm/simple_prop.rs
+@@ -17,8 +17,8 @@ use crate::object::{ErasedObject, JsObject, RefMut};
+ use crate::property::PropertyKey;
+ use crate::realm::Realm;
+ use crate::string::StaticJsStrings;
+-use crate::{JsResult, JsSymbol};
+-use boa_ast::scope::{BindingLocator, BindingLocatorScope};
++use crate::JsSymbol;
++use boa_ast::scope::BindingLocatorScope;
+ use std::cell::{Cell, RefCell};
+
+ const MAX_REGISTERS: usize = 16;
+@@ -69,6 +69,15 @@ const OP_NUM_NEQ: u8 = 18;
+ const OP_USHR: u8 = 19;
+ const OP_IMUL: u8 = 20;
+ const OP_SET_NAME: u8 = 21;
++// Arithmetic with an immediate from `constants` stored in `step.b`.
++const OP_ADD_IMM: u8 = 22;
++const OP_SUB_IMM: u8 = 23;
++const OP_RSUB_IMM: u8 = 24;
++const OP_MUL_IMM: u8 = 25;
++const OP_BIT_AND_IMM: u8 = 26;
++const OP_BIT_OR_IMM: u8 = 27;
++const OP_BIT_XOR_IMM: u8 = 28;
++const OP_USHR_IMM: u8 = 29;
+
+ // Stages of `Math.imul`'s receiver, method and two pushed arguments in the bytecode.
+ const MATH_PUSHED_GLOBAL: u8 = 1;
+@@ -144,6 +153,185 @@ struct SimpleCacheEntry {
+ thread_local! {
+     static SIMPLE_CACHE: RefCell<[Option<SimpleCacheEntry>; SIMPLE_CACHE_SLOTS]> =
+         const { RefCell::new([const { None }; SIMPLE_CACHE_SLOTS]) };
++    static MATH_LAZY_INDEX: Cell<usize> = const { Cell::new(usize::MAX) };
++}
++
++#[derive(Clone, Copy)]
++struct MathGuard {
++    realm_addr: usize,
++    epoch: u32,
++    global_addr: usize,
++    global_shape_addr: usize,
++    global_shape_ver: u32,
++    math_slot: u32,
++    math_addr: usize,
++    math_shape_addr: usize,
++    math_shape_ver: u32,
++    imul_slot: u32,
++    imul_addr: usize,
++}
++
++const EMPTY_MATH_GUARD: MathGuard = MathGuard {
++    realm_addr: 0,
++    epoch: 0,
++    global_addr: 0,
++    global_shape_addr: 0,
++    global_shape_ver: 0,
++    math_slot: 0,
++    math_addr: 0,
++    math_shape_addr: 0,
++    math_shape_ver: 0,
++    imul_slot: 0,
++    imul_addr: 0,
++};
++
++thread_local! {
++    static MATH_GUARD: Cell<MathGuard> = const { Cell::new(EMPTY_MATH_GUARD) };
++}
++
++#[inline]
++fn math_guard_hit(realm: &Realm, guard: &MathGuard, realm_addr: usize) -> bool {
++    if guard.realm_addr != realm_addr || guard.epoch != boa_gc::sweep_epoch() {
++        return false;
++    }
++    let global = realm.global_object();
++    if global.data_addr() != guard.global_addr {
++        return false;
++    }
++    {
++        let Ok(global_obj) = global.try_borrow() else {
++            return false;
++        };
++        let shape = global_obj.shape();
++        if shape.to_addr_usize() != guard.global_shape_addr
++            || shape.unique_version() != guard.global_shape_ver
++        {
++            return false;
++        }
++        let Some(value) = global_obj.properties().storage.get(guard.math_slot as usize) else {
++            return false;
++        };
++        if value.with_object(JsObject::data_addr) != Some(guard.math_addr) {
++            return false;
++        }
++    }
++    let intrinsic = realm.intrinsics().objects().math();
++    if intrinsic.data_addr() != guard.math_addr {
++        return false;
++    }
++    let Ok(math) = intrinsic.try_borrow() else {
++        return false;
++    };
++    let shape = math.shape();
++    if shape.to_addr_usize() != guard.math_shape_addr
++        || shape.unique_version() != guard.math_shape_ver
++    {
++        return false;
++    }
++    let Some(value) = math.properties().storage.get(guard.imul_slot as usize) else {
++        return false;
++    };
++    value.with_object(JsObject::data_addr) == Some(guard.imul_addr)
++}
++
++#[cold]
++#[inline(never)]
++fn build_math_guard(realm: &Realm, realm_addr: usize, epoch: u32) -> Option<MathGuard> {
++    let intrinsic = realm.intrinsics().objects().math();
++    let math_addr = intrinsic.data_addr();
++    let global = realm.global_object();
++    let (global_shape_addr, global_shape_ver, math_slot) = {
++        let global_obj = global.try_borrow().ok()?;
++        let shape = global_obj.shape();
++        let slot = shape.lookup(&PropertyKey::from(StaticJsStrings::MATH))?;
++        if slot.attributes.is_accessor_descriptor() {
++            return None;
++        }
++        let value = global_obj.properties().storage.get(slot.index as usize)?;
++        if value.with_object(JsObject::data_addr) != Some(math_addr) {
++            return None;
++        }
++        (shape.to_addr_usize(), shape.unique_version(), slot.index)
++    };
++    let key = PropertyKey::from(crate::js_string!("imul"));
++    let (math_shape_addr, math_shape_ver, imul_slot, imul_addr) = {
++        let math = intrinsic.try_borrow().ok()?;
++        let shape = math.shape();
++        let slot = shape.lookup(&key)?;
++        if slot.attributes.is_accessor_descriptor() {
++            return None;
++        }
++        let value = math.properties().storage.get(slot.index as usize)?;
++        let object = value.as_object()?;
++        (
++            shape.to_addr_usize(),
++            shape.unique_version(),
++            slot.index,
++            object.data_addr(),
++        )
++    };
++    Some(MathGuard {
++        realm_addr,
++        epoch,
++        global_addr: global.data_addr(),
++        global_shape_addr,
++        global_shape_ver,
++        math_slot,
++        math_addr,
++        math_shape_addr,
++        math_shape_ver,
++        imul_slot,
++        imul_addr,
++    })
++}
++
++/// Repeats the uninitialized-Math-group fast path of `math_imul_pristine` with the lazy
++/// global index cached, and otherwise reuses a validated shape/value guard for the realm.
++#[inline]
++fn math_imul_pristine_fast(realm: &Realm) -> bool {
++    let poisoned = realm.environment().poisoned();
++    if poisoned && realm.scope().get_binding(&StaticJsStrings::MATH).is_some() {
++        return false;
++    }
++    if !poisoned
++        && !realm.is_group_initialized(crate::context::intrinsics::LazyGroup::Math)
++        && let Some(data) = realm
++            .global_object()
++            .downcast_ref::<crate::realm::GlobalObjectData>()
++        && data.has_unresolved()
++    {
++        let index = MATH_LAZY_INDEX.with(|cached| {
++            let mut index = cached.get();
++            if index == usize::MAX {
++                index = crate::builtins::lazy_global_entry(&PropertyKey::from(
++                    StaticJsStrings::MATH,
++                ))
++                .map_or(usize::MAX, |(entry, _)| entry);
++                cached.set(index);
++            }
++            index
++        });
++        if index != usize::MAX && data.is_unresolved(index) {
++            return true;
++        }
++    }
++    let realm_addr = std::ptr::from_ref(realm) as usize;
++    let guard = MATH_GUARD.with(Cell::get);
++    if !poisoned && math_guard_hit(realm, &guard, realm_addr) {
++        return true;
++    }
++    if !math_imul_pristine(realm) {
++        if guard.realm_addr == realm_addr {
++            MATH_GUARD.with(|cached| cached.set(EMPTY_MATH_GUARD));
++        }
++        return false;
++    }
++    if !poisoned
++        && let Some(entry) = build_math_guard(realm, realm_addr, boa_gc::sweep_epoch())
++    {
++        MATH_GUARD.with(|cached| cached.set(entry));
++    }
++    true
+ }
+
+ #[cfg(test)]
+@@ -350,50 +538,6 @@ fn cached_prop_slot(
+     (!write || writable).then_some(slot.index)
+ }
+
+-#[inline(never)]
+-fn binding_live_fn() -> fn(&mut Context, &BindingLocator) -> JsResult<Option<JsValue>> {
+-    Context::get_binding_live
+-}
+-
+-#[inline(never)]
+-fn binding_deleted_fn() -> fn(&Context, &BindingLocator) -> bool {
+-    Context::is_deleted_binding
+-}
+-
+-#[inline(never)]
+-fn resolve_names(
+-    plan: &SimplePropPlan,
+-    envs: &EnvironmentStack,
+-    context: &mut Context,
+-    names: &mut [i32; MAX_NAMES],
+-) -> Option<()> {
+-    {
+-        let global = context.realm().environment();
+-        let tip = envs.current_declarative_ref(global)?;
+-        if tip.with() || tip.poisoned() {
+-            return None;
+-        }
+-    }
+-    let get_binding_live = binding_live_fn();
+-    let is_deleted = binding_deleted_fn();
+-    for (index, slot) in names[..usize::from(plan.name_count)].iter_mut().enumerate() {
+-        let pair = NAME_CONST_BASE + 2 * index;
+-        let env_index = plan.constants[pair] as u32;
+-        let binding_index = plan.constants[pair + 1] as u32;
+-        let locator =
+-            BindingLocator::ks_from_parts(JsString::default(), env_index + 2, binding_index, 0);
+-        let saved = std::mem::replace(&mut context.vm.frame_mut().environments, envs.clone());
+-        let value = if is_deleted(context, &locator) {
+-            None
+-        } else {
+-            get_binding_live(context, &locator).ok().flatten()
+-        };
+-        context.vm.frame_mut().environments = saved;
+-        *slot = value?.as_integer32()?;
+-    }
+-    Some(())
+-}
+-
+ /// Reads the captured integer bindings of `plan` directly from the closure's environment
+ /// chain, rejecting `with`, `eval`-poisoned and deleted bindings.
+ #[inline(never)]
+@@ -1575,6 +1719,7 @@ pub(super) fn build_simple_prop_plan(code: &CodeBlock) -> Option<Box<SimplePropP
+     {
+         return None;
+     }
++    fuse_plan_constants(&mut plan);
+     let kinds = plan.kinds;
+     let mut used = 1u32 << (usize::from(plan.return_reg) & REG_MASK);
+     for index in 0..usize::from(plan.step_count) {
+@@ -1593,7 +1738,18 @@ pub(super) fn build_simple_prop_plan(code: &CodeBlock) -> Option<Box<SimplePropP
+                 used |= 1 << (usize::from(step.a) & REG_MASK);
+                 used |= 1 << (usize::from(step.b) & REG_MASK);
+             }
+-            OP_INC | OP_MOVE | OP_STR_EQ | OP_STR_NEQ => {
++            OP_ADD_IMM
++            | OP_SUB_IMM
++            | OP_RSUB_IMM
++            | OP_MUL_IMM
++            | OP_BIT_AND_IMM
++            | OP_BIT_OR_IMM
++            | OP_BIT_XOR_IMM
++            | OP_USHR_IMM
++            | OP_INC
++            | OP_MOVE
++            | OP_STR_EQ
++            | OP_STR_NEQ => {
+                 used |= 1 << (usize::from(step.a) & REG_MASK);
+             }
+             OP_SET | OP_SET_NAME => {
+@@ -1653,9 +1809,181 @@ pub(super) fn build_simple_prop_plan(code: &CodeBlock) -> Option<Box<SimplePropP
+     plan.property_read_mask = property_read_mask;
+     plan.property_write_mask = property_write_mask;
+     plan.cached_props = cached_props;
++    if cached_props {
++        drop_redundant_reloads(&mut plan);
++    }
+     Some(plan)
+ }
+
++/// Drops a property reload immediately after writing the same property into the same register.
++fn drop_redundant_reloads(plan: &mut SimplePropPlan) {
++    let count = usize::from(plan.step_count);
++    let mut kept = 0usize;
++    let mut previous = None;
++    for index in 0..count {
++        let step = plan.steps[index];
++        let redundant = previous.is_some_and(|prior: Step| {
++            prior.op == OP_SET
++                && step.op == OP_GET
++                && step.b & (NAME_MASK as u8) == prior.dst & (NAME_MASK as u8)
++                && step.dst & (REG_MASK as u8) == prior.b & (REG_MASK as u8)
++        });
++        if redundant {
++            continue;
++        }
++        plan.steps[kept] = step;
++        kept += 1;
++        previous = Some(step);
++    }
++    plan.step_count = kept as u8;
++}
++
++#[inline]
++fn step_reads_register(step: Step, reg: u8) -> bool {
++    match step.op {
++        OP_ADD
++        | OP_SUB
++        | OP_MUL
++        | OP_BIT_AND
++        | OP_BIT_OR
++        | OP_BIT_XOR
++        | OP_USHR
++        | OP_IMUL
++        | OP_NUM_EQ
++        | OP_NUM_NEQ => {
++            step.a & (REG_MASK as u8) == reg || step.b & (REG_MASK as u8) == reg
++        }
++        OP_ADD_IMM
++        | OP_SUB_IMM
++        | OP_RSUB_IMM
++        | OP_MUL_IMM
++        | OP_BIT_AND_IMM
++        | OP_BIT_OR_IMM
++        | OP_BIT_XOR_IMM
++        | OP_USHR_IMM
++        | OP_INC
++        | OP_MOVE
++        | OP_STR_EQ
++        | OP_STR_NEQ => step.a & (REG_MASK as u8) == reg,
++        OP_SET | OP_SET_NAME => step.b & (REG_MASK as u8) == reg,
++        _ => false,
++    }
++}
++
++#[inline]
++fn step_writes_register(step: Step, reg: u8) -> bool {
++    match step.op {
++        OP_LOAD_ARG
++        | OP_CONST
++        | OP_ADD
++        | OP_SUB
++        | OP_MUL
++        | OP_BIT_AND
++        | OP_BIT_OR
++        | OP_BIT_XOR
++        | OP_USHR
++        | OP_IMUL
++        | OP_NUM_EQ
++        | OP_NUM_NEQ
++        | OP_ADD_IMM
++        | OP_SUB_IMM
++        | OP_RSUB_IMM
++        | OP_MUL_IMM
++        | OP_BIT_AND_IMM
++        | OP_BIT_OR_IMM
++        | OP_BIT_XOR_IMM
++        | OP_USHR_IMM
++        | OP_INC
++        | OP_MOVE
++        | OP_GET_LEN
++        | OP_GET_NAME
++        | OP_GET
++        | OP_GET_SLOT
++        | OP_STR_EQ
++        | OP_STR_NEQ => step.dst & (REG_MASK as u8) == reg,
++        _ => false,
++    }
++}
++
++#[inline]
++fn fuse_arithmetic_constant(next: Step, const_reg: u8, const_index: u8) -> Option<Step> {
++    let lhs = next.a & (REG_MASK as u8);
++    let rhs = next.b & (REG_MASK as u8);
++    let lhs_const = lhs == const_reg;
++    let rhs_const = rhs == const_reg;
++    if lhs_const == rhs_const {
++        return None;
++    }
++    let (op, reg) = match next.op {
++        OP_ADD => (OP_ADD_IMM, if lhs_const { rhs } else { lhs }),
++        OP_SUB if rhs_const => (OP_SUB_IMM, lhs),
++        OP_SUB => (OP_RSUB_IMM, rhs),
++        OP_MUL => (OP_MUL_IMM, if lhs_const { rhs } else { lhs }),
++        OP_BIT_AND => (OP_BIT_AND_IMM, if lhs_const { rhs } else { lhs }),
++        OP_BIT_OR => (OP_BIT_OR_IMM, if lhs_const { rhs } else { lhs }),
++        OP_BIT_XOR => (OP_BIT_XOR_IMM, if lhs_const { rhs } else { lhs }),
++        OP_USHR if rhs_const => (OP_USHR_IMM, lhs),
++        _ => return None,
++    };
++    Some(Step {
++        op,
++        dst: next.dst,
++        a: reg,
++        b: const_index,
++    })
++}
++
++/// Folds an adjacent constant load into the arithmetic step that consumes it, skipping the
++/// rewrite when the constant register is still live afterwards.
++fn fuse_plan_constants(plan: &mut SimplePropPlan) {
++    let count = usize::from(plan.step_count);
++    let mut out = [Step {
++        op: 0,
++        dst: 0,
++        a: 0,
++        b: 0,
++    }; MAX_STEPS];
++    let mut kept = 0usize;
++    let mut index = 0usize;
++    while index < count {
++        let step = plan.steps[index];
++        if step.op == OP_CONST && index + 1 < count {
++            let next = plan.steps[index + 1];
++            let const_reg = step.dst & (REG_MASK as u8);
++            if let Some(fused) = fuse_arithmetic_constant(next, const_reg, step.a) {
++                let result_reg = next.dst & (REG_MASK as u8);
++                let mut used_later = false;
++                let mut overwritten_later = false;
++                for later in &plan.steps[index + 2..count] {
++                    if step_reads_register(*later, const_reg) {
++                        used_later = true;
++                        break;
++                    }
++                    if step_writes_register(*later, const_reg) {
++                        overwritten_later = true;
++                        break;
++                    }
++                }
++                let live_to_return = !plan.returns_undefined
++                    && (plan.return_reg & (REG_MASK as u8)) == const_reg
++                    && !overwritten_later
++                    && result_reg != const_reg;
++                if !used_later && !live_to_return {
++                    out[kept] = fused;
++                    kept += 1;
++                    index += 2;
++                    continue;
++                }
++            }
++        }
++        out[kept] = step;
++        kept += 1;
++        index += 1;
++    }
++    plan.steps = out;
++    plan.step_count = kept as u8;
++}
++
+ struct Exec {
+     regs: [i32; MAX_REGISTERS],
+     slots: [u32; MAX_WRITES],
+@@ -1663,6 +1991,17 @@ struct Exec {
+     len: usize,
+ }
+
++/// Wraps a borrowed receiver so the cached plan loop hoists the presence check out of
++/// every property step while the slow path still receives an `Option`.
++struct DirectObject<'a>(&'a mut ErasedObject);
++
++impl<'a> DirectObject<'a> {
++    #[inline(always)]
++    fn as_deref_mut(&mut self) -> Option<&mut ErasedObject> {
++        Some(&mut *self.0)
++    }
++}
++
+ impl Exec {
+     #[inline]
+     fn written(&self, slot: u32) -> Option<i32> {
+@@ -1749,6 +2088,40 @@ macro_rules! plan_steps {
+                     let rhs = $exec.regs[usize::from(step.b) & REG_MASK];
+                     $exec.regs[dst] = lhs.wrapping_mul(rhs);
+                 }
++                OP_ADD_IMM
++                | OP_SUB_IMM
++                | OP_RSUB_IMM
++                | OP_MUL_IMM
++                | OP_BIT_AND_IMM
++                | OP_BIT_OR_IMM
++                | OP_BIT_XOR_IMM
++                | OP_USHR_IMM => {
++                    let lhs = $exec.regs[usize::from(step.a) & REG_MASK];
++                    let immediate =
++                        $plan.constants[usize::from(step.b) & CONST_MASK] as i32;
++                    $exec.regs[dst] = match step.op {
++                        OP_ADD_IMM => lhs.checked_add(immediate)?,
++                        OP_SUB_IMM => lhs.checked_sub(immediate)?,
++                        OP_RSUB_IMM => immediate.checked_sub(lhs)?,
++                        OP_MUL_IMM => {
++                            let value = lhs.checked_mul(immediate)?;
++                            if value == 0 && (lhs < 0 || immediate < 0) {
++                                return None;
++                            }
++                            value
++                        }
++                        OP_BIT_AND_IMM => lhs & immediate,
++                        OP_BIT_OR_IMM => lhs | immediate,
++                        OP_BIT_XOR_IMM => lhs ^ immediate,
++                        _ => {
++                            let shifted = (lhs as u32) >> ((immediate as u32) & 31);
++                            if shifted > i32::MAX as u32 {
++                                return None;
++                            }
++                            shifted as i32
++                        }
++                    };
++                }
+                 OP_INC => {
+                     $exec.regs[dst] =
+                         $exec.regs[usize::from(step.a) & REG_MASK].checked_add(1)?;
+@@ -1847,15 +2220,6 @@ macro_rules! plan_steps {
+                             true,
+                         )?
+                     };
+-                    if object
+-                        .properties()
+-                        .storage
+-                        .get(slot as usize)?
+-                        .as_integer32()
+-                        .is_none()
+-                    {
+-                        return None;
+-                    }
+                     let value = $exec.regs[usize::from(step.b) & REG_MASK];
+                     $exec.record(slot, value);
+                 }
+@@ -1890,11 +2254,32 @@ fn run_plan(
+     names: &mut [i32],
+     exec: &mut Exec,
+ ) -> Option<i32> {
++    if guard.is_none() {
++        if plan.object_source == NO_SOURCE
++            && plan.property_read_mask == 0
++            && plan.property_write_mask == 0
++        {
++            let mut object: Option<&mut ErasedObject> = None;
++            let cache_slots = &plan.shape_cache.slots[0];
++            let cache_way = Some(0usize);
++            return plan_steps!(
++                true,
++                code,
++                plan,
++                object,
++                cache_slots,
++                cache_way,
++                args,
++                names,
++                exec
++            );
++        }
++        return run_plan_steps_slow(code, plan, guard, args, names, exec, None);
++    }
+     let cache_way = guard
+         .as_deref()
+         .map(|guard| shape_cache_way(plan, guard));
+     let ready = plan.cached_props
+-        && guard.is_some()
+         && cache_way.is_some_and(|way| {
+             let way = way & 1;
+             let cache = &plan.shape_cache;
+@@ -1909,7 +2294,7 @@ fn run_plan(
+     let way = cache_way? & 1;
+     let cache_slots = &plan.shape_cache.slots[way];
+     let cache_way = Some(way);
+-    let mut object = Some(&mut **guard);
++    let mut object = DirectObject(&mut **guard);
+     plan_steps!(
+         true,
+         code,
+@@ -2358,7 +2743,7 @@ fn execute_simple_prop(
+     plan: &SimplePropPlan,
+     argc: usize,
+ ) -> bool {
+-    if plan.uses_math && !math_imul_pristine(&vm.realm) {
++    if plan.uses_math && !math_imul_pristine_fast(&vm.realm) {
+         return false;
+     }
+     if plan.name_count != 0 {
+@@ -2566,21 +2951,17 @@ pub(crate) fn try_call_simple_plan(
+             return None;
+         }
+         let names_slice: &mut [i32] = if entry.plan.name_count != 0 {
+-            if entry.plan.name_write_mask != 0 {
+-                read_names_env(
+-                    &entry.plan,
+-                    &function.environments,
+-                    context.realm().environment(),
+-                    &mut names,
+-                )?;
+-            } else {
+-                resolve_names(&entry.plan, &function.environments, context, &mut names)?;
+-            }
++            read_names_env(
++                &entry.plan,
++                &function.environments,
++                context.realm().environment(),
++                &mut names,
++            )?;
+             &mut names
+         } else {
+             &mut []
+         };
+-        if entry.plan.uses_math && !math_imul_pristine(context.realm()) {
++        if entry.plan.uses_math && !math_imul_pristine_fast(context.realm()) {
+             return None;
+         }
+         let helper = entry.plan.helper;
+@@ -3675,4 +4056,44 @@ mod tests {
+         )]);
+         assert!(test_hits() > 0);
+     }
++
++    #[test]
++    fn fused_constants_reload_and_non_int_store_match_bytecode() {
++        test_reset();
++        run_test_actions([TestAction::assert_eq(
++            r#"
++            (function () {
++              function stay(p) {
++                p.value = (p.value + p.a) & 0xffff;
++                return p.value;
++              }
++              function scale(p) {
++                p.value = (p.value * 3 + p.a) & 0xffff;
++                p.a = (p.a + p.b) & 0xffff;
++                return p.value + p.a;
++              }
++              function sub(p) {
++                p.a = (33 - p.b) & 0xffff;
++                p.b = (p.b - 7) & 0xff;
++                return p.a + p.b;
++              }
++              function assign(p, v) {
++                p.value = v;
++                return p.value;
++              }
++              const o = { value: 65535, a: 2, b: 10 };
++              if (stay(o) !== 1 || o.value !== 1) return 1;
++              const o2 = { value: 3, a: 2, b: 10 };
++              if (scale(o2) !== 23 || o2.a !== 12 || o2.b !== 10) return 2;
++              const o3 = { a: 0, b: 20 };
++              if (sub(o3) !== 26 || o3.a !== 13 || o3.b !== 13) return 3;
++              const s = { value: "text", a: 1, b: 2 };
++              if (assign(s, 17) !== 17 || s.value !== 17) return 4;
++              return 0;
++            })()
++            "#,
++            JsValue::new(0),
++        )]);
++        assert!(test_hits() > 0);
++    }
+ }
