@@ -616,8 +616,8 @@ pub(crate) fn decode_qoi_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) ->
     }
     let px_count = px_u64 as usize;
     let out_len = px_count * 4;
-    let mut out = vec![0u8; out_len];
-    let mut dst = out.as_chunks_mut::<4>().0;
+    let mut out: Vec<u8> = Vec::with_capacity(out_len);
+    let mut dst = out.spare_capacity_mut()[..out_len].as_chunks_mut::<4>().0;
     let mut index = [0u32; 64];
     let mut px = 0xff00_0000u32;
     let mut body = body;
@@ -625,6 +625,7 @@ pub(crate) fn decode_qoi_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) ->
         let (&b1, tail) = body.split_first()?;
         body = tail;
         let mut count = 1usize;
+        let mut is_run = false;
         match b1 {
             QOI_OP_RGB => {
                 let (rgb, tail) = body.split_first_chunk::<3>()?;
@@ -666,23 +667,35 @@ pub(crate) fn decode_qoi_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) ->
                         .wrapping_add((b2 & 0x0f).wrapping_sub(8));
                     px = (px & 0xff00_0000) | r as u32 | (g as u32) << 8 | (b as u32) << 16;
                 }
-                _ => count = (b1 & QOI_PAYLOAD_MASK) as usize + 1,
+                _ => {
+                    count = (b1 & QOI_PAYLOAD_MASK) as usize + 1;
+                    is_run = true;
+                }
             },
         }
-        let r = px & 0xff;
-        let g = (px >> 8) & 0xff;
-        let b = (px >> 16) & 0xff;
-        let a = px >> 24;
-        index[((r * 3 + g * 5 + b * 7 + a * 11) as usize) & 63] = px;
+        // Only the very first pixel can introduce `px` on a run; later runs repeat an indexed px.
+        if !is_run || dst.len() == px_count {
+            let r = px & 0xff;
+            let g = (px >> 8) & 0xff;
+            let b = (px >> 16) & 0xff;
+            let a = px >> 24;
+            index[((r * 3 + g * 5 + b * 7 + a * 11) as usize) & 63] = px;
+        }
+        let bytes = px.to_le_bytes();
+        let uninit_px = [
+            core::mem::MaybeUninit::new(bytes[0]),
+            core::mem::MaybeUninit::new(bytes[1]),
+            core::mem::MaybeUninit::new(bytes[2]),
+            core::mem::MaybeUninit::new(bytes[3]),
+        ];
         if count == 1 {
             let (slot, tail) = dst.split_first_mut()?;
-            *slot = px.to_le_bytes();
+            *slot = uninit_px;
             dst = tail;
         } else {
             let take = count.min(dst.len());
             let (head, tail) = dst.split_at_mut_checked(take)?;
             dst = tail;
-            let bytes = px.to_le_bytes();
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             {
                 use core::arch::wasm32::{i32x4_splat, v128_store};
@@ -699,15 +712,19 @@ pub(crate) fn decode_qoi_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) ->
                     unsafe { v128_store(ptr.add(i * 16).cast(), v) };
                     i += 1;
                 }
-                rest.fill(bytes);
+                rest.fill(uninit_px);
             }
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
             {
                 for slot in head {
-                    *slot = bytes;
+                    *slot = uninit_px;
                 }
             }
         }
+    }
+    // SAFETY: the loop runs until `dst` is empty, initializing every byte in `0..out_len`.
+    unsafe {
+        out.set_len(out_len);
     }
     Some(out)
 }
