@@ -251,6 +251,37 @@ describe("pumpAnimationFrames cadence", () => {
       nowSpy.mockRestore();
     }
   });
+
+  it("lets an external driver start the next frame immediately after an overrun frame", () => {
+    cadenceClock += 100_000;
+    let now = cadenceClock;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    let secondFired = false;
+    let firstId = 0;
+    let secondId = 0;
+    try {
+      pageTasks.beginRafDriverTurn(16);
+      firstId = rafGlobal.requestAnimationFrame(() => {
+        now += 40;
+        secondId = rafGlobal.requestAnimationFrame(() => {
+          secondFired = true;
+        });
+      });
+      now += 16;
+      expect(pageTasks.pumpAnimationFrames()).toBe(1);
+      expect(secondFired).toBe(false);
+
+      // Next driver turn runs immediately without sleeping another 16ms after an overrun frame.
+      pageTasks.beginRafDriverTurn(16);
+      expect(pageTasks.pumpAnimationFrames()).toBe(1);
+      expect(secondFired).toBe(true);
+    } finally {
+      pageTasks.endRafDriverTurn();
+      if (firstId) rafGlobal.cancelAnimationFrame(firstId);
+      if (secondId) rafGlobal.cancelAnimationFrame(secondId);
+      nowSpy.mockRestore();
+    }
+  });
 });
 
 describe("pumpDuePageTasks driver turns", () => {

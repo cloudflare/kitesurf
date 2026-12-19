@@ -186,7 +186,9 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
     const nextFromStart = pumpStartedAt + RAF_FRAME_MS - RAF_FRAME_SLACK_MS;
     const nextSelfFrame = pumpStartedAt + RAF_FRAME_MS;
     const frameEndedAt = Date.now();
-    rafBatchDueAt = frameEndedAt < nextFromStart ? nextFromStart : frameEndedAt + RAF_FRAME_MS;
+    // External drivers already yield and pace between turns, so an overrun frame becomes due
+    // immediately instead of adding a full extra frame of idle sleep after finishing late.
+    rafBatchDueAt = frameEndedAt < nextFromStart ? nextFromStart : frameEndedAt;
     // Keep jitter slack for external frame drivers only; self-driven rAF stays on 16ms cadence
     // when ahead of budget and starts a frame late when already overdue.
     if (rafQueue.size > 0) {
