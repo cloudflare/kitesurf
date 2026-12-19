@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 21:49:56 +0000
+Subject: [PATCH] numeric: drop slow SmallScalarPlan VM fallback on
+ straight-plan misses
+
+Stop routing failed straight-plan calls through try_call_small_scalar_plan_vm, which hashed code_content_key and ran a secondary SmallStep loop on every call (~18% of raytrace wasm32 CPU time).
+---
+ src/vm/numeric.rs | 21 ---------------------
+ 1 file changed, 21 deletions(-)
+
+diff --git a/src/vm/numeric.rs b/src/vm/numeric.rs
+index 3ae47ec..88cfb1e 100644
+--- a/src/vm/numeric.rs
++++ b/src/vm/numeric.rs
+@@ -13746,9 +13746,6 @@ pub(super) fn run_straight_numeric(
+         && let Some(shared) = shared_straight_lookup(content)
+     {
+         let Some(plan) = shared else {
+-            if super::small_scalar::try_call_small_scalar_plan_vm(vm, function, argc) {
+-                return true;
+-            }
+             let flags = code.flags.get();
+             code.flags.set(
+                 (flags & !CodeBlockFlags::STRAIGHT_NUMERIC) | CodeBlockFlags::INDEX_OR_REJECTED,
+@@ -13763,9 +13760,6 @@ pub(super) fn run_straight_numeric(
+         if let Some(content) = content {
+             shared_straight_store(content, None);
+         }
+-        if super::small_scalar::try_call_small_scalar_plan_vm(vm, function, argc) {
+-            return true;
+-        }
+         let flags = code.flags.get();
+         code.flags.set(
+             (flags & !CodeBlockFlags::STRAIGHT_NUMERIC) | CodeBlockFlags::INDEX_OR_REJECTED,
+@@ -13801,14 +13795,6 @@ pub(super) fn probe_and_run_straight_numeric(
+         && let Some(shared) = shared_straight_lookup(content)
+     {
+         let Some(plan) = shared else {
+-            if super::small_scalar::try_call_small_scalar_plan_vm(vm, function, argc) {
+-                let flags = code.flags.get();
+-                code.flags.set(
+-                    flags | CodeBlockFlags::STRAIGHT_NUMERIC
+-                        | CodeBlockFlags::INDEX_OR_REJECTED,
+-                );
+-                return true;
+-            }
+             let flags = code.flags.get();
+             code.flags.set(flags | CodeBlockFlags::INDEX_OR_REJECTED);
+             return false;
+@@ -13826,13 +13812,6 @@ pub(super) fn probe_and_run_straight_numeric(
+         if let Some(content) = content {
+             shared_straight_store(content, None);
+         }
+-        if super::small_scalar::try_call_small_scalar_plan_vm(vm, function, argc) {
+-            let flags = code.flags.get();
+-            code.flags.set(
+-                flags | CodeBlockFlags::STRAIGHT_NUMERIC | CodeBlockFlags::INDEX_OR_REJECTED,
+-            );
+-            return true;
+-        }
+         let flags = code.flags.get();
+         code.flags.set(flags | CodeBlockFlags::INDEX_OR_REJECTED);
+         return false;

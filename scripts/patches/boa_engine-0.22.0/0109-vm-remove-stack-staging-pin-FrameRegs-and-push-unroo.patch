@@ -1,0 +1,2557 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 21:49:02 +0000
+Subject: [PATCH] vm: remove stack staging, pin FrameRegs and push unrooted
+ property bits
+
+Remove StackSlots staging/Compat bridge by migrating numeric/small-scalar/simple-prop/float-leaf writes to direct unrooted setters, pin FrameRegs inside run_loop with audited refresh points, copy/push unrooted bits directly on property/indexed/argument loads, add inline append_undefined fast path, and split CallCache epoch revalidation cold.
+---
+ src/vm/call_cache.rs   |  39 +-
+ src/vm/float_leaf.rs   |   5 +-
+ src/vm/mod.rs          | 885 +++++++++++++++++++----------------------
+ src/vm/numeric.rs      |  47 +--
+ src/vm/simple_prop.rs  |   4 +-
+ src/vm/small_scalar.rs |   2 +-
+ 6 files changed, 458 insertions(+), 524 deletions(-)
+
+diff --git a/src/vm/call_cache.rs b/src/vm/call_cache.rs
+index d07381b..ee3298b 100644
+--- a/src/vm/call_cache.rs
++++ b/src/vm/call_cache.rs
+@@ -160,27 +160,38 @@ impl CallCacheSet {
+         epoch: u32,
+     ) -> Option<&mut CallCacheEntry> {
+         for entry in &mut self.entries {
+-            if entry.callee_addr != callee_addr || entry.realm_addr != realm_addr {
+-                continue;
+-            }
+-            if entry.epoch != epoch {
+-                let still_same = entry
+-                    .callee
+-                    .as_ref()
+-                    .and_then(WeakJsObject::upgrade)
+-                    .is_some_and(|object| object.data_addr() == callee_addr);
+-                if !still_same {
+-                    *entry = CallCacheEntry::EMPTY;
+-                    continue;
++            if entry.callee_addr == callee_addr && entry.realm_addr == realm_addr {
++                if entry.epoch == epoch {
++                    return Some(entry);
+                 }
+-                entry.epoch = epoch;
++                return revalidate_entry(entry, callee_addr, epoch);
+             }
+-            return Some(entry);
+         }
+         None
+     }
+ }
+
++/// Revalidates a cache entry after a sweep epoch change, clearing it if its callee died.
++#[cold]
++#[inline(never)]
++fn revalidate_entry(
++    entry: &mut CallCacheEntry,
++    callee_addr: usize,
++    epoch: u32,
++) -> Option<&mut CallCacheEntry> {
++    let still_same = entry
++        .callee
++        .as_ref()
++        .and_then(WeakJsObject::upgrade)
++        .is_some_and(|object| object.data_addr() == callee_addr);
++    if !still_same {
++        *entry = CallCacheEntry::EMPTY;
++        return None;
++    }
++    entry.epoch = epoch;
++    Some(entry)
++}
++
+ /// A bounded two-way table of monomorphic callee entries.
+ #[derive(Debug)]
+ pub(crate) struct CallCache {
+diff --git a/src/vm/float_leaf.rs b/src/vm/float_leaf.rs
+index 367c47b..d5f551c 100644
+--- a/src/vm/float_leaf.rs
++++ b/src/vm/float_leaf.rs
+@@ -1550,8 +1550,7 @@ fn construct_direct_fields(
+                     .cloned()
+                     .unwrap_or_else(JsValue::undefined),
+                 DirectField::MoveArg(index) => stack
+-                    .get_mut(args_base + usize::from(index))
+-                    .map(std::mem::take)
++                    .take_slot(args_base + usize::from(index))
+                     .unwrap_or_else(JsValue::undefined),
+                 DirectField::Int(value) => JsValue::from(value),
+                 DirectField::Float(value) => JsValue::from(value),
+@@ -1796,7 +1795,7 @@ fn try_construct_ready(
+         let object = construct_object(plan, code, this_function_object, function, fp, context)?;
+         {
+             let stack = &mut context.vm.stack.stack;
+-            stack[fp] = JsValue::from(object);
++            stack.set_slot_unchecked(fp, JsValue::from(object));
+             stack.truncate(fp + 1);
+         }
+         context.vm.set_return_value(JsValue::undefined());
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index 8ac55bf..5676598 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -600,6 +600,91 @@ const _: () = {
+     assert!(align_of::<StackSlot>() == align_of::<JsValue>());
+ };
+
++/// Turns unrooted bits cloned from a live value into an owned value.
++#[inline(always)]
++fn owned_from_unrooted_bits(bits: u64) -> JsValue {
++    // SAFETY: bits were cloned into an unrooted slot and now move into an owned value.
++    unsafe { JsValue::from_unrooted_bits_owned(bits) }
++}
++
++/// A raw pointer to the current frame's first register slot.
++///
++/// Bytecode operands stay inside `body.register_count`, and the frame's slots are allocated
++/// contiguously at `rp`. Any operation that can grow or reallocate the stack must refresh it.
++#[derive(Clone, Copy)]
++struct FrameRegs(*mut StackSlot);
++
++impl FrameRegs {
++    #[inline(always)]
++    fn new(stack: &mut StackSlots, rp: usize) -> Self {
++        Self(stack.regs_ptr(rp))
++    }
++
++    #[inline(always)]
++    fn refresh(&mut self, stack: &mut StackSlots, rp: usize) {
++        self.0 = stack.regs_ptr(rp);
++    }
++
++    #[inline(always)]
++    fn get(&self, index: usize) -> &JsValue {
++        // SAFETY: bytecode register operands stay inside the frame's allocated slots.
++        unsafe { (&*self.0.add(index)).as_value() }
++    }
++
++    #[inline(always)]
++    fn set(&mut self, index: usize, value: JsValue) {
++        let bits = value.into_unrooted_bits();
++        self.set_bits(index, bits);
++    }
++
++    #[inline(always)]
++    fn set_bits(&mut self, index: usize, bits: u64) {
++        // SAFETY: bytecode register operands stay inside the frame's allocated slots.
++        let slot = unsafe { &mut *self.0.add(index) };
++        let old = slot.bits();
++        slot.set_bits(bits);
++        // SAFETY: old bits are an unrooted stack value being replaced.
++        unsafe { JsValue::drop_unrooted_bits(old) };
++    }
++
++    #[inline(always)]
++    fn set_primitive(&mut self, index: usize, value: JsValue) {
++        debug_assert!(!value.is_heap(), "primitive store received a heap value");
++        let bits = value.raw_bits();
++        std::mem::forget(value);
++        // SAFETY: bytecode register operands stay inside the frame's allocated slots.
++        let slot = unsafe { &mut *self.0.add(index) };
++        let old = slot.bits();
++        slot.set_bits(bits);
++        // SAFETY: old bits are an unrooted stack value being replaced.
++        unsafe { JsValue::drop_unrooted_bits(old) };
++    }
++
++    #[inline(always)]
++    fn take(&mut self, index: usize) -> JsValue {
++        // SAFETY: bytecode register operands stay inside the frame's allocated slots.
++        let slot = unsafe { &mut *self.0.add(index) };
++        let bits = slot.bits();
++        slot.set_bits(undefined_bits());
++        // SAFETY: bits move out of an unrooted slot into an owned value.
++        unsafe { JsValue::from_unrooted_bits_owned(bits) }
++    }
++
++    #[inline(always)]
++    fn copy(&mut self, src: usize, dst: usize) {
++        if src == dst {
++            return;
++        }
++        let bits = self.get(src).clone_to_unrooted_bits();
++        // SAFETY: bytecode register operands stay inside the frame's allocated slots.
++        let slot = unsafe { &mut *self.0.add(dst) };
++        let old = slot.bits();
++        slot.set_bits(bits);
++        // SAFETY: old bits are an unrooted stack value being replaced.
++        unsafe { JsValue::drop_unrooted_bits(old) };
++    }
++}
++
+ #[inline(always)]
+ fn undefined_bits() -> u64 {
+     JsValue::undefined().raw_bits()
+@@ -626,19 +711,11 @@ struct StackRoot {
+     ptr: *const StackSlot,
+     len: usize,
+     handle: Option<RootHandle>,
+-    stage: JsValue,
+-}
+-
+-#[derive(Clone, Copy, Debug)]
+-enum Compat {
+-    Range(u32, u32),
+-    Stage(u32),
+ }
+
+ #[derive(Debug)]
+ pub(crate) struct StackSlots {
+     slots: Vec<StackSlot>,
+-    rooted: Option<Compat>,
+     root: Box<StackRoot>,
+ }
+
+@@ -647,7 +724,6 @@ impl Drop for StackSlots {
+         if let Some(handle) = self.root.handle.take() {
+             boa_gc::unregister_root_tracer(handle);
+         }
+-        self.ensure_clean();
+         for slot in &self.slots {
+             let value = slot.as_value();
+             if value.is_non_object_heap() {
+@@ -668,7 +744,6 @@ impl StackSlots {
+             ptr: slots.as_ptr(),
+             len: slots.len(),
+             handle: None,
+-            stage: JsValue::undefined(),
+         });
+         // SAFETY: `root` is boxed, so its address stays stable until this value drops.
+         let handle = unsafe {
+@@ -676,11 +751,7 @@ impl StackSlots {
+         };
+         let mut root = root;
+         root.handle = Some(handle);
+-        Self {
+-            slots,
+-            rooted: None,
+-            root,
+-        }
++        Self { slots, root }
+     }
+
+     #[inline(always)]
+@@ -694,41 +765,6 @@ impl StackSlots {
+         self.root.len = self.slots.len();
+     }
+
+-    #[inline(always)]
+-    fn flush_stage(&mut self, index: usize) {
+-        let value = std::mem::replace(&mut self.root.stage, JsValue::undefined());
+-        let bits = value.into_unrooted_bits();
+-        debug_assert!(index < self.slots.len());
+-        let slot = &mut self.slots[index];
+-        let old = slot.bits();
+-        slot.set_bits(bits);
+-        // SAFETY: old bits are the replaced unrooted slot value.
+-        unsafe { JsValue::drop_unrooted_bits(old) };
+-    }
+-
+-    #[inline(always)]
+-    fn normalize_rooted(&mut self) {
+-        let Some(compat) = self.rooted.take() else {
+-            return;
+-        };
+-        match compat {
+-            Compat::Range(start, end) => self.dec_rooted_range(start, end),
+-            Compat::Stage(index) => self.flush_stage(index as usize),
+-        }
+-    }
+-
+-    #[inline(never)]
+-    fn dec_rooted_range(&mut self, start: u32, end: u32) {
+-        let end = (end as usize).min(self.slots.len());
+-        for index in start as usize..end {
+-            let value = self.slots[index].as_value();
+-            if value.is_object() {
+-                // SAFETY: a rooted slot carries one extra owned root on its object.
+-                unsafe { value.dec_object_root() };
+-            }
+-        }
+-    }
+-
+     fn clone_unrooted(&self) -> Self {
+         let slots = self
+             .slots
+@@ -739,20 +775,12 @@ impl StackSlots {
+     }
+
+     fn take_empty_slots(&mut self) -> Vec<StackSlot> {
+-        self.ensure_clean();
+         debug_assert!(self.slots.is_empty());
+         let slots = std::mem::take(&mut self.slots);
+         self.sync_root();
+         slots
+     }
+
+-    #[inline(always)]
+-    fn ensure_clean(&mut self) {
+-        if self.rooted.is_some() {
+-            self.normalize_rooted();
+-        }
+-    }
+-
+     #[inline(always)]
+     fn as_slice(&self) -> &[JsValue] {
+         // SAFETY: StackSlot is a transparent ManuallyDrop<JsValue> with the same
+@@ -770,6 +798,13 @@ impl StackSlots {
+         self.slots.capacity()
+     }
+
++    #[inline(always)]
++    fn regs_ptr(&mut self, rp: usize) -> *mut StackSlot {
++        debug_assert!(rp <= self.slots.len());
++        // SAFETY: `rp` is at most the live slot count, so the pointer stays in bounds.
++        unsafe { self.slots.as_mut_ptr().add(rp) }
++    }
++
+     #[inline(always)]
+     pub(crate) unsafe fn get_unchecked(&self, index: usize) -> &JsValue {
+         // SAFETY: the caller guarantees index is within the live slots.
+@@ -812,6 +847,11 @@ impl StackSlots {
+     pub(crate) fn push_two_values(&mut self, first: JsValue, second: JsValue) {
+         let first_bits = first.into_unrooted_bits();
+         let second_bits = second.into_unrooted_bits();
++        self.push_two_bits(first_bits, second_bits);
++    }
++
++    #[inline(always)]
++    fn push_two_bits(&mut self, first_bits: u64, second_bits: u64) {
+         let len = self.slots.len();
+         if self.slots.capacity() - len >= 2 {
+             // SAFETY: two spare slots exist; writes initialize both before set_len.
+@@ -828,16 +868,6 @@ impl StackSlots {
+         }
+     }
+
+-    #[inline(always)]
+-    pub(crate) fn push_from_register(&mut self, index: usize) {
+-        let bits = {
+-            // SAFETY: the caller guarantees the register index is live.
+-            let value = unsafe { self.slots.get_unchecked(index).as_value() };
+-            value.clone_to_unrooted_bits()
+-        };
+-        self.push_bits(bits);
+-    }
+-
+     #[inline(always)]
+     pub(crate) fn set_primitive_unchecked(&mut self, index: usize, value: JsValue) {
+         debug_assert!(!value.is_heap(), "primitive store received a heap value");
+@@ -900,25 +930,6 @@ impl StackSlots {
+         unsafe { JsValue::drop_unrooted_bits(old) };
+     }
+
+-    #[inline(always)]
+-    pub(crate) fn copy_slot(&mut self, src: usize, dst: usize) {
+-        debug_assert!(src < self.slots.len() && dst < self.slots.len());
+-        if src == dst {
+-            return;
+-        }
+-        let bits = {
+-            // SAFETY: caller's register operands stay inside the frame.
+-            let value = unsafe { self.slots.get_unchecked(src).as_value() };
+-            value.clone_to_unrooted_bits()
+-        };
+-        // SAFETY: caller's register operands stay inside the frame.
+-        let slot = unsafe { self.slots.get_unchecked_mut(dst) };
+-        let old = slot.bits();
+-        slot.set_bits(bits);
+-        // SAFETY: old bits are an unrooted stack value being replaced.
+-        unsafe { JsValue::drop_unrooted_bits(old) };
+-    }
+-
+     #[inline(always)]
+     pub(crate) fn take_slot(&mut self, index: usize) -> Option<JsValue> {
+         let slot = self.slots.get_mut(index)?;
+@@ -1010,7 +1021,6 @@ impl StackSlots {
+
+     #[inline(always)]
+     pub(crate) fn truncate(&mut self, new_len: usize) {
+-        self.ensure_clean();
+         let old_len = self.slots.len();
+         if new_len >= old_len {
+             return;
+@@ -1032,14 +1042,34 @@ impl StackSlots {
+         self.truncate(0);
+     }
+
++    #[inline(always)]
+     pub(crate) fn append_undefined(&mut self, count: usize) {
+         if count == 0 {
+             return;
+         }
++        let len = self.slots.len();
++        let bits = undefined_bits();
++        if len <= self.slots.capacity() && count <= self.slots.capacity() - len {
++            // SAFETY: capacity has room; the writes initialize slots before set_len.
++            unsafe {
++                let ptr = self.slots.as_mut_ptr();
++                for offset in 0..count {
++                    ptr.add(len + offset).write(StackSlot::from_bits(bits));
++                }
++                self.slots.set_len(len + count);
++            }
++            self.root.len = len + count;
++            return;
++        }
++        self.append_undefined_grow(count, bits);
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn append_undefined_grow(&mut self, count: usize, bits: u64) {
+         self.slots.reserve(count);
+         self.sync_root();
+         let len = self.slots.len();
+-        let bits = undefined_bits();
+         // SAFETY: reserve created `count` spare slots; writes init each one.
+         unsafe {
+             let ptr = self.slots.as_mut_ptr();
+@@ -1075,7 +1105,6 @@ impl StackSlots {
+     }
+
+     fn split_off_slots(&mut self, index: usize) -> Vec<StackSlot> {
+-        self.ensure_clean();
+         assert!(index <= self.slots.len(), "split index out of bounds");
+         let tail = self.slots.split_off(index);
+         self.sync_root_len();
+@@ -1122,7 +1151,6 @@ impl StackSlots {
+     }
+
+     fn split_off_owned(&mut self, index: usize) -> Vec<JsValue> {
+-        self.ensure_clean();
+         let len = self.slots.len();
+         assert!(index <= len, "split index out of bounds");
+         let mut out = Vec::with_capacity(len - index);
+@@ -1138,7 +1166,6 @@ impl StackSlots {
+
+     pub(crate) fn drain<R: std::ops::RangeBounds<usize>>(&mut self, range: R) -> StackDrain<'_> {
+         use std::ops::Bound;
+-        self.ensure_clean();
+         let len = self.slots.len();
+         let start = match range.start_bound() {
+             Bound::Included(&n) => n,
+@@ -1159,28 +1186,6 @@ impl StackSlots {
+             old_len: len,
+         }
+     }
+-
+-    #[inline(always)]
+-    fn mark_slot_mutated(&mut self, index: usize) {
+-        let value = self.slots[index].as_value();
+-        if value.is_object() {
+-            // SAFETY: the tag check above guards the root increment.
+-            unsafe { value.inc_object_root() };
+-        }
+-        self.rooted = Some(Compat::Range(index as u32, index as u32 + 1));
+-    }
+-
+-    #[inline(always)]
+-    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut JsValue> {
+-        self.ensure_clean();
+-        if index >= self.slots.len() {
+-            return None;
+-        }
+-        self.mark_slot_mutated(index);
+-        let slot = &mut self.slots[index];
+-        // SAFETY: StackSlot is transparent over ManuallyDrop<JsValue>.
+-        Some(unsafe { &mut *std::ptr::from_mut(slot).cast::<JsValue>() })
+-    }
+ }
+
+ impl std::ops::Deref for StackSlots {
+@@ -1219,36 +1224,6 @@ impl std::ops::Index<std::ops::Range<usize>> for StackSlots {
+     }
+ }
+
+-impl std::ops::IndexMut<usize> for StackSlots {
+-    #[inline(always)]
+-    fn index_mut(&mut self, index: usize) -> &mut JsValue {
+-        self.ensure_clean();
+-        assert!(index < self.slots.len(), "stack index out of bounds");
+-        self.rooted = Some(Compat::Stage(index as u32));
+-        &mut self.root.stage
+-    }
+-}
+-
+-impl std::ops::IndexMut<std::ops::RangeFrom<usize>> for StackSlots {
+-    #[inline]
+-    fn index_mut(&mut self, range: std::ops::RangeFrom<usize>) -> &mut [JsValue] {
+-        self.ensure_clean();
+-        let len = self.slots.len();
+-        assert!(range.start <= len, "range start index out of bounds");
+-        for index in range.start..len {
+-            let value = self.slots[index].as_value();
+-            if value.is_object() {
+-                // SAFETY: the tag check above guards the root increment.
+-                unsafe { value.inc_object_root() };
+-            }
+-        }
+-        self.rooted = Some(Compat::Range(range.start as u32, len as u32));
+-        let ptr = self.slots.as_mut_ptr().cast::<JsValue>();
+-        // SAFETY: slots are contiguous JsValue-compatible storage and bounds hold.
+-        unsafe { std::slice::from_raw_parts_mut(ptr.add(range.start), len - range.start) }
+-    }
+-}
+-
+ pub(crate) struct StackDrain<'a> {
+     stack: &'a mut StackSlots,
+     start: usize,
+@@ -2530,17 +2505,14 @@ fn compare_binary(opcode: Opcode, lhs: &JsValue, rhs: &JsValue) -> Option<bool>
+ fn numeric_binary_arm(
+     context: &mut Context,
+     rp: usize,
++    mut regs: FrameRegs,
+     raw: &[u8],
+     next: usize,
+     opcode: Opcode,
+ ) -> Option<usize> {
+     let ((dst, lhs, rhs), next_pc) =
+         <(RegisterOperand, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-    let value = num_binary(
+-        opcode,
+-        context.register_at(rp, lhs.into()),
+-        context.register_at(rp, rhs.into()),
+-    );
++    let value = num_binary(opcode, regs.get(lhs.into()), regs.get(rhs.into()));
+     if let Some(value) = value {
+         let next_after = if let Some(&byte) = raw.get(next_pc)
+             && (byte == Opcode::JumpIfFalse as u8 || byte == Opcode::JumpIfTrue as u8)
+@@ -2550,7 +2522,7 @@ fn numeric_binary_arm(
+         } else {
+             next_pc
+         };
+-        context.set_register_primitive_at(rp, dst.into(), value);
++        regs.set_primitive(dst.into(), value);
+         return Some(next_after);
+     }
+     if opcode == Opcode::Add && add_strings_at(context, rp, lhs, rhs, dst) {
+@@ -2563,19 +2535,14 @@ fn numeric_binary_arm(
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(always)]
+ fn comparison_arm(
+-    context: &mut Context,
+-    rp: usize,
++    mut regs: FrameRegs,
+     raw: &[u8],
+     next: usize,
+     opcode: Opcode,
+ ) -> Option<usize> {
+     let ((dst, lhs, rhs), next_pc) =
+         <(RegisterOperand, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-    let truthy = compare_binary(
+-        opcode,
+-        context.register_at(rp, lhs.into()),
+-        context.register_at(rp, rhs.into()),
+-    )?;
++    let truthy = compare_binary(opcode, regs.get(lhs.into()), regs.get(rhs.into()))?;
+     let next_after = if let Some(&byte) = raw.get(next_pc)
+         && (byte == Opcode::JumpIfFalse as u8 || byte == Opcode::JumpIfTrue as u8)
+     {
+@@ -2583,7 +2550,7 @@ fn comparison_arm(
+     } else {
+         next_pc
+     };
+-    context.set_register_primitive_at(rp, dst.into(), JsValue::from(truthy));
++    regs.set_primitive(dst.into(), JsValue::from(truthy));
+     Some(next_after)
+ }
+
+@@ -2591,16 +2558,15 @@ fn comparison_arm(
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(always)]
+ fn shift_arm(
+-    context: &mut Context,
+-    rp: usize,
++    mut regs: FrameRegs,
+     raw: &[u8],
+     next: usize,
+     opcode: Opcode,
+ ) -> Option<usize> {
+     let ((dst, lhs, rhs), next_pc) =
+         <(RegisterOperand, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-    let x = context.register_at(rp, lhs.into());
+-    let y = context.register_at(rp, rhs.into());
++    let x = regs.get(lhs.into());
++    let y = regs.get(rhs.into());
+     let value = match opcode {
+         Opcode::ShiftLeft => x.shl_fast(y),
+         Opcode::ShiftRight => x.shr_fast(y),
+@@ -2614,7 +2580,7 @@ fn shift_arm(
+     } else {
+         next_pc
+     };
+-    context.set_register_primitive_at(rp, dst.into(), value);
++    regs.set_primitive(dst.into(), value);
+     Some(next_after)
+ }
+
+@@ -2622,15 +2588,14 @@ fn shift_arm(
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(always)]
+ fn inc_dec_arm(
+-    context: &mut Context,
+-    rp: usize,
++    mut regs: FrameRegs,
+     raw: &[u8],
+     next: usize,
+     increment: bool,
+ ) -> Option<usize> {
+     let ((dst, src), next_pc) =
+         <(RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-    let value = context.register_at(rp, src.into());
++    let value = regs.get(src.into());
+     let result = if let Some(value) = value.as_integer32() {
+         let next = if increment {
+             value.checked_add(1)
+@@ -2644,7 +2609,7 @@ fn inc_dec_arm(
+         })
+     };
+     let value = result?;
+-    context.set_register_primitive_at(rp, dst.into(), value);
++    regs.set_primitive(dst.into(), value);
+     if raw.get(next_pc) == Some(&(Opcode::Jump as u8)) {
+         let (address, _) = <Address as SafeDecode>::safe_decode(raw, next_pc + 1);
+         return Some(u32::from(address) as usize);
+@@ -2656,16 +2621,15 @@ fn inc_dec_arm(
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(always)]
+ fn relational_jump_arm(
+-    context: &Context,
+-    rp: usize,
++    regs: FrameRegs,
+     raw: &[u8],
+     next: usize,
+     opcode: Opcode,
+ ) -> Option<usize> {
+     let ((address, lhs, rhs), next_pc) =
+         <(Address, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-    let lhs = context.register_at(rp, lhs.into());
+-    let rhs = context.register_at(rp, rhs.into());
++    let lhs = regs.get(lhs.into());
++    let rhs = regs.get(rhs.into());
+     let result = match opcode {
+         Opcode::JumpIfNotLessThan => lhs.lt_fast(rhs),
+         Opcode::JumpIfNotLessThanOrEqual => lhs.le_fast(rhs),
+@@ -5064,9 +5028,9 @@ fn append_dense_array_element(object: &JsObject, index: u32, value: &JsValue) ->
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[cfg_attr(debug_assertions, inline(never))]
+ #[cfg_attr(not(debug_assertions), inline(always))]
+-fn store_float(context: &mut Context, rp: usize, raw: &[u8], next: usize) -> usize {
++fn store_float(mut regs: FrameRegs, raw: &[u8], next: usize) -> usize {
+     let ((dst, n), next_pc) = <(RegisterOperand, f32) as SafeDecode>::safe_decode(raw, next);
+-    context.set_register_primitive_at(rp, dst.into(), JsValue::from(n));
++    regs.set_primitive(dst.into(), JsValue::from(n));
+     next_pc
+ }
+
+@@ -5074,9 +5038,9 @@ fn store_float(context: &mut Context, rp: usize, raw: &[u8], next: usize) -> usi
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[cfg_attr(debug_assertions, inline(never))]
+ #[cfg_attr(not(debug_assertions), inline(always))]
+-fn store_double(context: &mut Context, rp: usize, raw: &[u8], next: usize) -> usize {
++fn store_double(mut regs: FrameRegs, raw: &[u8], next: usize) -> usize {
+     let ((dst, n), next_pc) = <(RegisterOperand, f64) as SafeDecode>::safe_decode(raw, next);
+-    context.set_register_primitive_at(rp, dst.into(), JsValue::from(n));
++    regs.set_primitive(dst.into(), JsValue::from(n));
+     next_pc
+ }
+
+@@ -5427,19 +5391,6 @@ fn set_property_by_value_proxy_miss(
+     }
+ }
+
+-#[cfg(not(any(feature = "fuzz", feature = "trace")))]
+-#[inline]
+-fn push_one(context: &mut Context, value: JsValue) {
+-    context.vm.stack.stack.push(value);
+-}
+-
+-/// Pushes two values with one capacity check, as a method call's receiver and callee do.
+-#[cfg(not(any(feature = "fuzz", feature = "trace")))]
+-#[inline(always)]
+-fn push_two(context: &mut Context, first: JsValue, second: JsValue) {
+-    context.vm.stack.stack.push_two_values(first, second);
+-}
+-
+ /// Appends `count` `undefined` register slots.
+ #[inline]
+ fn append_undefined(stack: &mut StackSlots, count: usize) {
+@@ -5452,7 +5403,7 @@ fn append_undefined(stack: &mut StackSlots, count: usize) {
+ #[inline(never)]
+ fn finish_get_property_result(
+     context: &mut Context,
+-    rp: usize,
++    mut regs: FrameRegs,
+     raw: &[u8],
+     next_pc: usize,
+     value: RegisterOperand,
+@@ -5461,9 +5412,10 @@ fn finish_get_property_result(
+ ) -> usize {
+     let (src, after) = <RegisterOperand as SafeDecode>::safe_decode(raw, next_pc + 1);
+     if u32::from(src) == u32::from(dst) {
+-        let pushed = result.clone();
+-        context.set_register_at(rp, dst.into(), result);
+-        push_one(context, pushed);
++        let stack_bits = result.clone_to_unrooted_bits();
++        let slot_bits = result.into_unrooted_bits();
++        regs.set_bits(dst.into(), slot_bits);
++        context.vm.stack.stack.push_bits(stack_bits);
+         return after;
+     }
+     if u32::from(src) == u32::from(value)
+@@ -5472,14 +5424,15 @@ fn finish_get_property_result(
+     {
+         let (src2, after2) = <RegisterOperand as SafeDecode>::safe_decode(raw, after + 1);
+         if u32::from(src2) == u32::from(dst) {
+-            let method = result.clone();
+-            let this = context.register_at(rp, value.into()).clone();
+-            context.set_register_at(rp, dst.into(), result);
+-            push_two(context, this, method);
++            let method_bits = result.clone_to_unrooted_bits();
++            let this_bits = regs.get(value.into()).clone_to_unrooted_bits();
++            let slot_bits = result.into_unrooted_bits();
++            regs.set_bits(dst.into(), slot_bits);
++            context.vm.stack.stack.push_two_bits(this_bits, method_bits);
+             return after2;
+         }
+     }
+-    context.set_register_at(rp, dst.into(), result);
++    regs.set(dst.into(), result);
+     next_pc
+ }
+
+@@ -5489,7 +5442,7 @@ fn finish_get_property_result(
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn get_property_by_name_fast(
+     context: &mut Context,
+-    rp: usize,
++    mut regs: FrameRegs,
+     raw: &[u8],
+     next: usize,
+     code: &CodeBlock,
+@@ -5497,7 +5450,7 @@ fn get_property_by_name_fast(
+ ) -> usize {
+     let ((dst, value, ic_index), next_pc) =
+         <(RegisterOperand, RegisterOperand, IndexOperand) as SafeDecode>::safe_decode(raw, next);
+-    let base = context.register_at(rp, value.into());
++    let base = regs.get(value.into());
+     let cached = base
+         .with_object(|object| {
+             let ic = body.ic.get()?.get(usize::from(ic_index))?;
+@@ -5518,7 +5471,7 @@ fn get_property_by_name_fast(
+                                 .properties()
+                                 .storage
+                                 .get(slot.index as usize)
+-                                .cloned()
++                                .map(JsValue::clone_to_unrooted_bits)
+                         })
+                     })
+                 })
+@@ -5527,28 +5480,36 @@ fn get_property_by_name_fast(
+                     .properties()
+                     .storage
+                     .get(slot.index as usize)
+-                    .cloned()
++                    .map(JsValue::clone_to_unrooted_bits)
+             }
+         })
+         .flatten();
+-    let Some(result) = cached else {
++    let Some(bits) = cached else {
+         if base.is_string()
+             && let Some(result) = get_property_by_name_string(context, base, ic_index, code)
+         {
+             if raw.get(next_pc) == Some(&(Opcode::PushFromRegister as u8)) {
+                 return finish_get_property_result(
+-                    context, rp, raw, next_pc, value, dst, result,
++                    context, regs, raw, next_pc, value, dst, result,
+                 );
+             }
+-            context.set_register_at(rp, dst.into(), result);
++            regs.set(dst.into(), result);
+             return next_pc;
+         }
+         return NO_BYTECODE_END;
+     };
+     if raw.get(next_pc) == Some(&(Opcode::PushFromRegister as u8)) {
+-        return finish_get_property_result(context, rp, raw, next_pc, value, dst, result);
++        return finish_get_property_result(
++            context,
++            regs,
++            raw,
++            next_pc,
++            value,
++            dst,
++            owned_from_unrooted_bits(bits),
++        );
+     }
+-    context.set_register_at(rp, dst.into(), result);
++    regs.set_bits(dst.into(), bits);
+     next_pc
+ }
+
+@@ -5557,7 +5518,7 @@ fn get_property_by_name_fast(
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn get_this_property_by_name_fast(
+     context: &mut Context,
+-    rp: usize,
++    mut regs: FrameRegs,
+     fp: usize,
+     has_this_cached: bool,
+     dst: RegisterOperand,
+@@ -5569,9 +5530,9 @@ fn get_this_property_by_name_fast(
+     if !has_this_cached {
+         return NO_BYTECODE_END;
+     }
+-    let Some(this) = context.vm.stack.stack.get(fp) else {
+-        return NO_BYTECODE_END;
+-    };
++    debug_assert!(fp < context.vm.stack.stack.len());
++    // SAFETY: a frame's `fp` always addresses its live `this` slot.
++    let this = unsafe { context.vm.stack.stack.get_unchecked(fp) };
+     let cached = this
+         .with_object(|object| {
+             let ic = body.ic.get()?.get(usize::from(ic_index))?;
+@@ -5589,7 +5550,7 @@ fn get_this_property_by_name_fast(
+                                 .properties()
+                                 .storage
+                                 .get(slot.index as usize)
+-                                .cloned()
++                                .map(JsValue::clone_to_unrooted_bits)
+                         })
+                     })
+                 })
+@@ -5598,17 +5559,25 @@ fn get_this_property_by_name_fast(
+                     .properties()
+                     .storage
+                     .get(slot.index as usize)
+-                    .cloned()
++                    .map(JsValue::clone_to_unrooted_bits)
+             }
+         })
+         .flatten();
+-    let Some(result) = cached else {
++    let Some(bits) = cached else {
+         return NO_BYTECODE_END;
+     };
+     if raw.get(next_pc) == Some(&(Opcode::PushFromRegister as u8)) {
+-        return finish_get_property_result(context, rp, raw, next_pc, dst, dst, result);
++        return finish_get_property_result(
++            context,
++            regs,
++            raw,
++            next_pc,
++            dst,
++            dst,
++            owned_from_unrooted_bits(bits),
++        );
+     }
+-    context.set_register_at(rp, dst.into(), result);
++    regs.set_bits(dst.into(), bits);
+     next_pc
+ }
+
+@@ -5633,7 +5602,7 @@ fn run_property_miss(
+ #[allow(clippy::too_many_arguments)]
+ fn get_this_property_by_name_miss(
+     context: &mut Context,
+-    rp: usize,
++    regs: FrameRegs,
+     fp: usize,
+     has_this_cached: bool,
+     pc: usize,
+@@ -5661,9 +5630,10 @@ fn get_this_property_by_name_miss(
+             // SAFETY: as in `get_property_by_name_miss`.
+             let raw = unsafe { &*bytes };
+             let next_pc = if raw.get(next_pc) == Some(&(Opcode::PushFromRegister as u8)) {
+-                finish_get_property_result(context, rp, raw, next_pc, dst, dst, result)
++                finish_get_property_result(context, regs, raw, next_pc, dst, dst, result)
+             } else {
+-                context.set_register_at(rp, dst.into(), result);
++                let mut regs = regs;
++                regs.set(dst.into(), result);
+                 next_pc
+             };
+             return ControlFlow::Continue(next_pc);
+@@ -5676,13 +5646,12 @@ fn get_this_property_by_name_miss(
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn get_property_by_name_bool_fast(
+-    context: &Context,
+-    rp: usize,
++    regs: FrameRegs,
+     object: RegisterOperand,
+     ic_index: IndexOperand,
+     body: &CodeBody,
+ ) -> Option<bool> {
+-    let base = context.register_at(rp, object.into());
++    let base = regs.get(object.into());
+     base.with_object(|object| {
+         let ic = body.ic.get()?.get(usize::from(ic_index))?;
+         let object_borrowed = object.try_borrow().ok()?;
+@@ -5760,7 +5729,7 @@ fn get_property_by_name_bool_proxy_miss(
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn set_this_property_by_name_fast(
+     context: &mut Context,
+-    rp: usize,
++    regs: FrameRegs,
+     fp: usize,
+     has_this_cached: bool,
+     value: RegisterOperand,
+@@ -5771,9 +5740,9 @@ fn set_this_property_by_name_fast(
+     if !has_this_cached {
+         return NO_BYTECODE_END;
+     }
+-    let Some(base) = context.vm.stack.stack.get(fp) else {
+-        return NO_BYTECODE_END;
+-    };
++    debug_assert!(fp < context.vm.stack.stack.len());
++    // SAFETY: a frame's `fp` always addresses its live `this` slot.
++    let base = unsafe { context.vm.stack.stack.get_unchecked(fp) };
+     let stored = base
+         .with_object(|object| {
+             let Some(ic) = body.ic.get().and_then(|caches| caches.get(usize::from(ic_index)))
+@@ -5793,10 +5762,10 @@ fn set_this_property_by_name_fast(
+                         )
+                 })
+             else {
+-                let value = context.register_at(rp, value.into());
++                let value = regs.get(value.into());
+                 return apply_set_transition(object, &mut *object_borrowed, ic, value);
+             };
+-            let value = context.register_at(rp, value.into()).clone();
++            let value = regs.get(value.into()).clone();
+             let Some(slot) = object_borrowed
+                 .properties_mut()
+                 .storage
+@@ -5878,25 +5847,24 @@ fn get_string_index_fast(base: &JsValue, index: usize) -> Option<JsValue> {
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(never)]
+ fn get_property_by_value_slow_fast(
+-    context: &mut Context,
+-    rp: usize,
++    mut regs: FrameRegs,
+     dst: RegisterOperand,
+     object: RegisterOperand,
+     key: RegisterOperand,
+ ) -> bool {
+     let element = {
+-        let base = context.register_at(rp, object.into());
+-        let key_value = context.register_at(rp, key.into());
++        let base = regs.get(object.into());
++        let key_value = regs.get(key.into());
+         if let Some(index) = key_value.as_integer32() {
+             if index < 0 {
+                 None
+             } else if base.is_string() {
+-                get_string_index_fast(base, index as usize)
++                get_string_index_fast(base, index as usize).map(JsValue::into_unrooted_bits)
+             } else {
+                 base.with_object(|object| {
+                     if !has_ordinary_get_own_property(object) {
+                         let value = get_typed_array_element_fast(object, index as usize);
+-                        (!value.is_undefined()).then_some(value)
++                        (!value.is_undefined()).then(|| value.into_unrooted_bits())
+                     } else {
+                         None
+                     }
+@@ -5906,6 +5874,7 @@ fn get_property_by_value_slow_fast(
+         } else if key_value.is_string() {
+             base.with_object(|object| get_own_string_property(object, key_value))
+                 .flatten()
++                .map(JsValue::into_unrooted_bits)
+         } else {
+             None
+         }
+@@ -5913,7 +5882,7 @@ fn get_property_by_value_slow_fast(
+     let Some(element) = element else {
+         return false;
+     };
+-    context.set_register_at(rp, dst.into(), element);
++    regs.set_bits(dst.into(), element);
+     true
+ }
+
+@@ -5921,18 +5890,19 @@ fn get_property_by_value_slow_fast(
+ #[inline(never)]
+ fn instance_of_fast(
+     context: &mut Context,
+-    rp: usize,
++    regs: FrameRegs,
+     dst: RegisterOperand,
+     lhs: RegisterOperand,
+     rhs: RegisterOperand,
+ ) -> Option<bool> {
+     let result = crate::builtins::function::plain_instance(
+-        context.register_at(rp, lhs.into()),
+-        context.register_at(rp, rhs.into()),
++        regs.get(lhs.into()),
++        regs.get(rhs.into()),
+         context,
+     );
+     if let Some(crate::builtins::function::InstanceCheck::Result(value)) = result {
+-        context.set_register_at(rp, dst.into(), JsValue::from(value));
++        let mut regs = regs;
++        regs.set(dst.into(), JsValue::from(value));
+         Some(value)
+     } else {
+         None
+@@ -5963,11 +5933,11 @@ fn case_equal(lhs: &JsValue, rhs: &JsValue) -> bool {
+ #[inline(never)]
+ fn put_lexical_value_fast(
+     context: &mut Context,
+-    rp: usize,
++    regs: FrameRegs,
+     src: RegisterOperand,
+     index: IndexOperand,
+ ) {
+-    let value = context.register_at(rp, src.into()).clone();
++    let value = regs.get(src.into()).clone();
+     let (scope, binding_index) = {
+         let binding = &context.vm.frame().code_block.body().bindings[usize::from(index)];
+         (binding.scope(), binding.binding_index())
+@@ -5992,15 +5962,14 @@ fn put_lexical_value_fast(
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(never)]
+ fn get_length_property_fast(
+-    context: &mut Context,
+-    rp: usize,
++    mut regs: FrameRegs,
+     raw: &[u8],
+     next: usize,
+ ) -> usize {
+     let ((dst, value, _), next_pc) =
+         <(RegisterOperand, RegisterOperand, IndexOperand) as SafeDecode>::safe_decode(raw, next);
+     let length = {
+-        let base = context.register_at(rp, value.into());
++        let base = regs.get(value.into());
+         if let Some(length) = base
+             .with_object(|object| {
+                 if object.is_array() {
+@@ -6038,7 +6007,7 @@ fn get_length_property_fast(
+         (byte == Opcode::JumpIfFalse as u8 || byte == Opcode::JumpIfTrue as u8)
+             .then(|| (byte, length.to_boolean()))
+     });
+-    context.set_register_at(rp, dst.into(), length);
++    regs.set(dst.into(), length);
+     if let Some((byte, truthy)) = jump {
+         fused_conditional_jump(raw, next_pc, dst, truthy == (byte == Opcode::JumpIfTrue as u8))
+     } else {
+@@ -6048,7 +6017,7 @@ fn get_length_property_fast(
+
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(never)]
+-fn jump_table_fast(context: &Context, rp: usize, bytes: &[u8], next: usize) -> usize {
++fn jump_table_fast(regs: FrameRegs, bytes: &[u8], next: usize) -> usize {
+     let (index, pos) = <u32 as Argument>::decode(bytes, next);
+     let (len, start) = <u32 as Argument>::decode(bytes, pos);
+     let Some(end) = (len as usize)
+@@ -6060,7 +6029,7 @@ fn jump_table_fast(context: &Context, rp: usize, bytes: &[u8], next: usize) -> u
+     if end > bytes.len() {
+         return NO_BYTECODE_END;
+     }
+-    let Some(offset) = context.register_at(rp, index as usize).as_i32() else {
++    let Some(offset) = regs.get(index as usize).as_i32() else {
+         return end;
+     };
+     let offset = offset as usize;
+@@ -6091,7 +6060,7 @@ fn rest_parameter_fast(context: &mut Context, bytes: &[u8], next: usize) {
+ #[inline(never)]
+ fn private_field_fast(
+     context: &mut Context,
+-    rp: usize,
++    mut regs: FrameRegs,
+     bytes: &[u8],
+     next: usize,
+     is_set: bool,
+@@ -6104,18 +6073,18 @@ fn private_field_fast(
+         return NO_BYTECODE_END;
+     };
+     if is_set {
+-        let object = context.register_at(rp, object.into());
+-        let value = context.register_at(rp, value.into());
++        let object = regs.get(object.into());
++        let value = regs.get(value.into());
+         if object.with_object(|obj| obj.private_field_set_fast(&name, value)) == Some(true) {
+             return next_pc;
+         }
+     } else {
+-        let result = context
+-            .register_at(rp, object.into())
++        let result = regs
++            .get(object.into())
+             .with_object(|obj| obj.private_field_get_fast(&name))
+             .flatten();
+         if let Some(result) = result {
+-            context.set_register_at(rp, value.into(), result);
++            regs.set(value.into(), result);
+             return next_pc;
+         }
+     }
+@@ -6126,8 +6095,7 @@ fn private_field_fast(
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn get_property_by_value_fast(
+-    context: &mut Context,
+-    rp: usize,
++    mut regs: FrameRegs,
+     raw: &[u8],
+     next: usize,
+ ) -> usize {
+@@ -6138,16 +6106,19 @@ fn get_property_by_value_fast(
+         RegisterOperand,
+     ) as SafeDecode>::safe_decode(raw, next);
+     let element = {
+-        let base = context.register_at(rp, object.into());
+-        let key = context.register_at(rp, key.into());
++        let base = regs.get(object.into());
++        let key = regs.get(key.into());
+         let element = if let Some(index) = key.as_integer32().filter(|&index| index >= 0) {
+             base.with_object(|object| {
+                 if has_ordinary_get_own_property(object) {
+                     let borrowed = object.try_borrow().ok()?;
+-                    borrowed.properties().get_indexed_data(index as u32)
++                    borrowed
++                        .properties()
++                        .get_indexed_data(index as u32)
++                        .map(JsValue::into_unrooted_bits)
+                 } else {
+                     let value = get_typed_array_element_fast(object, index as usize);
+-                    (!value.is_undefined()).then_some(value)
++                    (!value.is_undefined()).then(|| value.into_unrooted_bits())
+                 }
+             })
+             .flatten()
+@@ -6157,10 +6128,10 @@ fn get_property_by_value_fast(
+         element
+     };
+     if let Some(element) = element {
+-        context.set_register_at(rp, dst.into(), element);
++        regs.set_bits(dst.into(), element);
+         return next_pc;
+     }
+-    if get_property_by_value_slow_fast(context, rp, dst, object, key) {
++    if get_property_by_value_slow_fast(regs, dst, object, key) {
+         return next_pc;
+     }
+     NO_BYTECODE_END
+@@ -6170,8 +6141,7 @@ fn get_property_by_value_fast(
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn set_property_by_value_fast(
+-    context: &mut Context,
+-    rp: usize,
++    regs: FrameRegs,
+     raw: &[u8],
+     next: usize,
+ ) -> usize {
+@@ -6184,13 +6154,13 @@ fn set_property_by_value_fast(
+     if u32::from(receiver) != u32::from(object) {
+         return NO_BYTECODE_END;
+     }
+-    let base = context.register_at(rp, object.into());
+-    let key_value = context.register_at(rp, key.into());
++    let base = regs.get(object.into());
++    let key_value = regs.get(key.into());
+     if let Some(index) = key_value.as_integer32() {
+         if index < 0 {
+             return NO_BYTECODE_END;
+         }
+-        let value = context.register_at(rp, value.into());
++        let value = regs.get(value.into());
+         let stored = base
+             .with_object(|base_object| {
+                 if !has_ordinary_get_own_property(base_object) {
+@@ -6206,7 +6176,7 @@ fn set_property_by_value_fast(
+             .unwrap_or(false);
+         return if stored { next_pc } else { NO_BYTECODE_END };
+     }
+-    let value = context.register_at(rp, value.into());
++    let value = regs.get(value.into());
+     let stored = base
+         .with_object(|base_object| {
+             set_property_by_value_str_fast(base_object, key_value, value)
+@@ -6532,7 +6502,8 @@ fn finish_return(context: &mut Context, fp: usize, result: JsValue, code: &CodeB
+         let frame = context.vm.frame();
+         let pc = frame.pc as usize;
+         let rp = frame.rp as usize;
+-        let bytes = frame.code_block.bytecode.bytes();
++        // SAFETY: the caller frame is running and pins its expanded bytecode.
++        let bytes = unsafe { frame.code_block.bytecode.executable() };
+         let action = match bytes.get(pc).copied() {
+             Some(byte) if byte == Opcode::PopIntoRegister as u8 => {
+                 let (dst, next) = <RegisterOperand as SafeDecode>::safe_decode(bytes, pc + 1);
+@@ -6849,17 +6820,14 @@ fn run_loop_finished() -> CompletionRecord {
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn push_from_register_fast(
+     context: &mut Context,
+-    rp: usize,
++    regs: FrameRegs,
+     raw: &[u8],
+     next: usize,
+ ) -> usize {
+     let (mut src, mut pc) = <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+     loop {
+-        context
+-            .vm
+-            .stack
+-            .stack
+-            .push_from_register(rp + usize::from(src));
++        let bits = regs.get(usize::from(src)).clone_to_unrooted_bits();
++        context.vm.stack.stack.push_bits(bits);
+         if raw.get(pc) != Some(&(Opcode::PushFromRegister as u8)) {
+             return pc;
+         }
+@@ -6954,9 +6922,9 @@ fn run_outlined_opcode(
+ /// Out-of-line `GetIterator` fast path so `IteratorRecord` stays off `run_loop`'s stack.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(never)]
+-fn fast_get_iterator(context: &mut Context, rp: usize, raw: &[u8], next: usize) -> usize {
++fn fast_get_iterator(context: &mut Context, regs: FrameRegs, raw: &[u8], next: usize) -> usize {
+     let (src, next_pc) = <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+-    let value = context.register_at(rp, src.into()).clone();
++    let value = regs.get(src.into()).clone();
+     if let Some(iterator) = crate::builtins::iterable::fast_sync_iterator(&value, context) {
+         context.vm.frame_mut().iterators.push(iterator);
+         return next_pc;
+@@ -6967,7 +6935,12 @@ fn fast_get_iterator(context: &mut Context, rp: usize, raw: &[u8], next: usize)
+ /// Out-of-line `IteratorReturn` fast path so iterator cleanup stays off `run_loop`'s stack.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(never)]
+-fn fast_iterator_return(context: &mut Context, rp: usize, raw: &[u8], next: usize) -> usize {
++fn fast_iterator_return(
++    context: &mut Context,
++    mut regs: FrameRegs,
++    raw: &[u8],
++    next: usize,
++) -> usize {
+     let ((_value, called), next_pc) =
+         <(RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+     let fast = match context.vm.frame().iterators.last() {
+@@ -6978,7 +6951,7 @@ fn fast_iterator_return(context: &mut Context, rp: usize, raw: &[u8], next: usiz
+     };
+     if fast {
+         context.vm.frame_mut().iterators.pop();
+-        context.set_register_at(rp, called.into(), false.into());
++        regs.set(called.into(), false.into());
+         return next_pc;
+     }
+     NO_BYTECODE_END
+@@ -7033,7 +7006,7 @@ fn this_proto_slot(
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn this_fast(
+     context: &mut Context,
+-    rp: usize,
++    mut regs: FrameRegs,
+     fp: usize,
+     has_this_cached: bool,
+     raw: &[u8],
+@@ -7044,9 +7017,9 @@ fn this_fast(
+     if !has_this_cached {
+         return NO_BYTECODE_END;
+     }
+-    let Some(this) = context.vm.stack.stack.get(fp) else {
+-        return NO_BYTECODE_END;
+-    };
++    debug_assert!(fp < context.vm.stack.stack.len());
++    // SAFETY: a frame's `fp` always addresses its live `this` slot.
++    let this = unsafe { context.vm.stack.stack.get_unchecked(fp) };
+     if raw.get(next_pc) == Some(&(Opcode::GetPropertyByName as u8)) {
+         let ((out, base, site), prop_end) =
+             <(RegisterOperand, RegisterOperand, IndexOperand) as SafeDecode>::safe_decode(
+@@ -7068,7 +7041,7 @@ fn this_fast(
+                                 .properties()
+                                 .storage
+                                 .get(slot.index as usize)
+-                                .cloned();
++                                .map(JsValue::clone_to_unrooted_bits);
+                         }
+                         return shape.with_prototype(|prototype| {
+                             prototype.and_then(|prototype| {
+@@ -7077,33 +7050,37 @@ fn this_fast(
+                                         .properties()
+                                         .storage
+                                         .get(slot.index as usize)
+-                                        .cloned()
++                                        .map(JsValue::clone_to_unrooted_bits)
+                                 })
+                             })
+                         });
+                     }
+-                    this_proto_slot(obj, shape, ic, None)
++                    this_proto_slot(obj, shape, ic, None).map(JsValue::into_unrooted_bits)
+                 })
+                 .flatten();
+-            if let Some(value) = value {
++            if let Some(bits) = value {
+                 if usize::from(out) == usize::from(dst) {
+-                    context.set_register_at(rp, dst.into(), value);
++                    regs.set_bits(dst.into(), bits);
+                     return prop_end;
+                 }
+-                let this_val = this.clone();
+-                context.set_register_at(rp, dst.into(), this_val);
++                regs.set_bits(dst.into(), this.clone_to_unrooted_bits());
+                 if raw.get(prop_end) == Some(&(Opcode::PushFromRegister as u8)) {
+                     return finish_get_property_result(
+-                        context, rp, raw, prop_end, dst, out, value,
++                        context,
++                        regs,
++                        raw,
++                        prop_end,
++                        dst,
++                        out,
++                        owned_from_unrooted_bits(bits),
+                     );
+                 }
+-                context.set_register_at(rp, out.into(), value);
++                regs.set_bits(out.into(), bits);
+                 return prop_end;
+             }
+         }
+     }
+-    let this_val = this.clone();
+-    context.set_register_at(rp, dst.into(), this_val);
++    regs.set_bits(dst.into(), this.clone_to_unrooted_bits());
+     next_pc
+ }
+
+@@ -7113,7 +7090,7 @@ fn this_fast(
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn get_name_global_fast(
+     context: &mut Context,
+-    rp: usize,
++    mut regs: FrameRegs,
+     raw: &[u8],
+     next: usize,
+     body: &CodeBody,
+@@ -7156,9 +7133,9 @@ fn get_name_global_fast(
+     let Some(value) = object.properties().storage.get(slot.index as usize) else {
+         return NO_BYTECODE_END;
+     };
+-    let value = value.clone();
++    let bits = value.clone_to_unrooted_bits();
+     drop(object);
+-    context.set_register_at(rp, dst.into(), value);
++    regs.set_bits(dst.into(), bits);
+     next_pc
+ }
+
+@@ -7167,8 +7144,7 @@ fn get_name_global_fast(
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(never)]
+ fn store_literal_fast(
+-    context: &mut Context,
+-    rp: usize,
++    mut regs: FrameRegs,
+     raw: &[u8],
+     next: usize,
+     body: &CodeBody,
+@@ -7181,7 +7157,7 @@ fn store_literal_fast(
+             _ => return NO_BYTECODE_END,
+         }
+     };
+-    context.set_register_at(rp, dst.into(), value);
++    regs.set(dst.into(), value);
+     next_pc
+ }
+
+@@ -7191,7 +7167,7 @@ fn store_literal_fast(
+ #[inline(never)]
+ fn set_name_fast(
+     context: &mut Context,
+-    rp: usize,
++    regs: FrameRegs,
+     raw: &[u8],
+     next: usize,
+     body: &CodeBody,
+@@ -7229,7 +7205,7 @@ fn set_name_fast(
+     if env.kind().as_module().is_some() || env.is_deleted_binding(binding) {
+         return NO_BYTECODE_END;
+     }
+-    let value = context.register_at(rp, value.into()).clone();
++    let value = regs.get(value.into()).clone();
+     if !env.set_if_initialized(binding, value) {
+         return NO_BYTECODE_END;
+     }
+@@ -7550,38 +7526,6 @@ impl Context {
+         self.vm.stack.stack.set_slot_unchecked(rp + index, value);
+     }
+
+-    /// Writes a primitive register result with [`Self::register_at`]'s safety invariant.
+-    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+-    #[cfg_attr(debug_assertions, inline(never))]
+-    #[cfg_attr(not(debug_assertions), inline(always))]
+-    fn set_register_primitive_at(&mut self, rp: usize, index: usize, value: JsValue) {
+-        debug_assert!(
+-            rp + index < self.vm.stack.stack.len(),
+-            "register index out of bounds: rp {rp}, index {index}, stack len {}",
+-            self.vm.stack.stack.len()
+-        );
+-        self.vm
+-            .stack
+-            .stack
+-            .set_primitive_unchecked(rp + index, value);
+-    }
+-
+-    /// Moves a register value out relative to a cached register base, leaving `undefined`.
+-    ///
+-    /// Used when the frame is about to pop and the source register is dead, so the value
+-    /// needs no refcount bump and its old slot no longer needs a drop.
+-    #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+-    #[cfg_attr(debug_assertions, inline(never))]
+-    #[cfg_attr(not(debug_assertions), inline(always))]
+-    fn take_register_at(&mut self, rp: usize, index: usize) -> JsValue {
+-        debug_assert!(
+-            rp + index < self.vm.stack.stack.len(),
+-            "register index out of bounds: rp {rp}, index {index}, stack len {}",
+-            self.vm.stack.stack.len()
+-        );
+-        self.vm.stack.stack.take_slot_unchecked(rp + index)
+-    }
+-
+     // A cached insert only adds a new default data slot. Stop before
+     // duplicate keys, indices or any uncached transition.
+     #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+@@ -8281,7 +8225,6 @@ impl Context {
+                     if let Some(pc) = numeric::run(&mut self.vm, start, rp) {
+                         self.vm.frame_mut().pc = pc as u32;
+                     }
+-                    self.vm.stack.stack.ensure_clean();
+                     if self.vm.frame().loop_iteration_count == before {
+                         backoff = Some((id, start, 32));
+                     } else {
+@@ -8340,6 +8283,7 @@ impl Context {
+                 // non-empty box, so a forced swap round leaves it alone as well.
+                 let bytes: &[u8] = unsafe { frame.code_block.bytecode.executable() };
+                 let bytes: *const [u8] = bytes;
++                let mut regs = FrameRegs::new(&mut self.vm.stack.stack, rp);
+
+                 'inner: loop {
+                     // SAFETY: the frame keeps its code block alive and pinned, and the bytes are
+@@ -8369,7 +8313,7 @@ impl Context {
+                     'fast: {
+                     match opcode {
+                         Opcode::JumpTable => {
+-                            let end = jump_table_fast(self, rp, raw, next);
++                            let end = jump_table_fast(regs, raw, next);
+                             if end != NO_BYTECODE_END {
+                                 pc = end;
+                                 continue 'inner;
+@@ -8385,7 +8329,11 @@ impl Context {
+                         }
+                         Opcode::GetPrivateField | Opcode::SetPrivateField => {
+                             let end = private_field_fast(
+-                                self, rp, raw, next, opcode == Opcode::SetPrivateField,
++                                self,
++                                regs,
++                                raw,
++                                next,
++                                opcode == Opcode::SetPrivateField,
+                             );
+                             if end != NO_BYTECODE_END {
+                                 pc = end;
+@@ -8395,7 +8343,7 @@ impl Context {
+                         Opcode::InstanceOf => {
+                             let ((dst, lhs, rhs), next_pc) =
+                                 <(RegisterOperand, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-                            if let Some(truthy) = instance_of_fast(self, rp, dst, lhs, rhs) {
++                            if let Some(truthy) = instance_of_fast(self, regs, dst, lhs, rhs) {
+                                 pc = if let Some(&byte) = raw.get(next_pc)
+                                     && (byte == Opcode::JumpIfFalse as u8
+                                         || byte == Opcode::JumpIfTrue as u8)
+@@ -8415,15 +8363,15 @@ impl Context {
+                         Opcode::PutLexicalValue => {
+                             let ((src, index), next_pc) =
+                                 <(RegisterOperand, IndexOperand) as SafeDecode>::safe_decode(raw, next);
+-                            put_lexical_value_fast(self, rp, src, index);
++                            put_lexical_value_fast(self, regs, src, index);
+                             pc = next_pc;
+                             continue 'inner;
+                         }
+                         Opcode::Case => {
+                             let ((address, value, condition), next_pc) =
+                                 <(Address, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-                            let value = self.register_at(rp, value.into());
+-                            let condition = self.register_at(rp, condition.into());
++                            let value = regs.get(value.into());
++                            let condition = regs.get(condition.into());
+                             let equal = if let (Some(lhs), Some(rhs)) =
+                                 (value.as_integer32(), condition.as_integer32())
+                             {
+@@ -8440,7 +8388,7 @@ impl Context {
+                         }
+                         Opcode::ValueNotNullOrUndefined => {
+                             let (src, next_pc) = <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+-                            if !self.register_at(rp, src.into()).is_null_or_undefined() {
++                            if !regs.get(src.into()).is_null_or_undefined() {
+                                 pc = next_pc;
+                                 continue 'inner;
+                             }
+@@ -8467,13 +8415,9 @@ impl Context {
+                             }
+                         }
+                         Opcode::JumpIfNotLessThan => {
+-                            let Some(next_pc) = relational_jump_arm(
+-                                self,
+-                                rp,
+-                                raw,
+-                                next,
+-                                Opcode::JumpIfNotLessThan,
+-                            ) else {
++                            let Some(next_pc) =
++                                relational_jump_arm(regs, raw, next, Opcode::JumpIfNotLessThan)
++                            else {
+                                 break 'fast;
+                             };
+                             pc = next_pc;
+@@ -8481,8 +8425,7 @@ impl Context {
+                         }
+                         Opcode::JumpIfNotLessThanOrEqual => {
+                             let Some(next_pc) = relational_jump_arm(
+-                                self,
+-                                rp,
++                                regs,
+                                 raw,
+                                 next,
+                                 Opcode::JumpIfNotLessThanOrEqual,
+@@ -8493,13 +8436,9 @@ impl Context {
+                             continue 'inner;
+                         }
+                         Opcode::JumpIfNotGreaterThan => {
+-                            let Some(next_pc) = relational_jump_arm(
+-                                self,
+-                                rp,
+-                                raw,
+-                                next,
+-                                Opcode::JumpIfNotGreaterThan,
+-                            ) else {
++                            let Some(next_pc) =
++                                relational_jump_arm(regs, raw, next, Opcode::JumpIfNotGreaterThan)
++                            else {
+                                 break 'fast;
+                             };
+                             pc = next_pc;
+@@ -8507,8 +8446,7 @@ impl Context {
+                         }
+                         Opcode::JumpIfNotGreaterThanOrEqual => {
+                             let Some(next_pc) = relational_jump_arm(
+-                                self,
+-                                rp,
++                                regs,
+                                 raw,
+                                 next,
+                                 Opcode::JumpIfNotGreaterThanOrEqual,
+@@ -8526,8 +8464,8 @@ impl Context {
+                             ) as SafeDecode>::safe_decode(
+                                 raw, next
+                             );
+-                            let lhs = self.register_at(rp, lhs.into());
+-                            let rhs = self.register_at(rp, rhs.into());
++                            let lhs = regs.get(lhs.into());
++                            let rhs = regs.get(rhs.into());
+                             let equal = if let (Some(lhs), Some(rhs)) =
+                                 (lhs.as_integer32(), rhs.as_integer32())
+                             {
+@@ -8559,50 +8497,46 @@ impl Context {
+                                         && raw.get(next_pc + 1)
+                                             == Some(&(Opcode::Return as u8)))
+                             } {
+-                                let result = self.take_register_at(rp, src.into());
++                                let result = regs.take(src.into());
+                                 finish_return(self, fp, result, code);
+                                 continue 'frame;
+                             }
+                             self.vm
+-                                .set_return_value(self.register_at(rp, src.into()).clone());
++                                .set_return_value(regs.get(src.into()).clone());
+                             pc = next_pc;
+                             continue 'inner;
+                         }
+                         Opcode::StoreInt32 => {
+                             let ((dst, n), next_pc) =
+                                 <(RegisterOperand, i32) as SafeDecode>::safe_decode(raw, next);
+-                            self.set_register_primitive_at(rp, dst.into(), JsValue::from(n));
++                            regs.set_primitive(dst.into(), JsValue::from(n));
+                             pc = next_pc;
+                             continue 'inner;
+                         }
+                         Opcode::StoreInt16 => {
+                             let ((dst, n), next_pc) =
+                                 <(RegisterOperand, i16) as SafeDecode>::safe_decode(raw, next);
+-                            self.set_register_primitive_at(rp, dst.into(), JsValue::from(i32::from(n)));
++                            regs.set_primitive(dst.into(), JsValue::from(i32::from(n)));
+                             pc = next_pc;
+                             continue 'inner;
+                         }
+                         Opcode::StoreFloat => {
+-                            pc = store_float(self, rp, raw, next);
++                            pc = store_float(regs, raw, next);
+                             continue 'inner;
+                         }
+                         Opcode::StoreDouble => {
+-                            pc = store_double(self, rp, raw, next);
++                            pc = store_double(regs, raw, next);
+                             continue 'inner;
+                         }
+                         Opcode::ShiftLeft => {
+-                            let Some(next_pc) =
+-                                shift_arm(self, rp, raw, next, Opcode::ShiftLeft)
+-                            else {
++                            let Some(next_pc) = shift_arm(regs, raw, next, Opcode::ShiftLeft) else {
+                                 break 'fast;
+                             };
+                             pc = next_pc;
+                             continue 'inner;
+                         }
+                         Opcode::ShiftRight => {
+-                            let Some(next_pc) =
+-                                shift_arm(self, rp, raw, next, Opcode::ShiftRight)
+-                            else {
++                            let Some(next_pc) = shift_arm(regs, raw, next, Opcode::ShiftRight) else {
+                                 break 'fast;
+                             };
+                             pc = next_pc;
+@@ -8610,7 +8544,7 @@ impl Context {
+                         }
+                         Opcode::UnsignedShiftRight => {
+                             let Some(next_pc) =
+-                                shift_arm(self, rp, raw, next, Opcode::UnsignedShiftRight)
++                                shift_arm(regs, raw, next, Opcode::UnsignedShiftRight)
+                             else {
+                                 break 'fast;
+                             };
+@@ -8625,8 +8559,8 @@ impl Context {
+                             ) as SafeDecode>::safe_decode(
+                                 raw, next
+                             );
+-                            let x = self.register_at(rp, lhs.into());
+-                            let y = self.register_at(rp, rhs.into());
++                            let x = regs.get(lhs.into());
++                            let y = regs.get(rhs.into());
+                             let value = if x.is_null_or_undefined() || y.is_null_or_undefined() {
+                                 let other = if x.is_null_or_undefined() { y } else { x };
+                                 let equal = other.is_null_or_undefined();
+@@ -8661,7 +8595,7 @@ impl Context {
+                                 } else {
+                                     next_pc
+                                 };
+-                                self.set_register_primitive_at(rp, dst.into(), value);
++                                regs.set_primitive(dst.into(), value);
+                                 pc = next_after;
+                                 continue 'inner;
+                             }
+@@ -8673,15 +8607,13 @@ impl Context {
+                                 );
+                             pc = next_pc;
+                             if u32::from(dst) != u32::from(src) {
+-                                self.vm
+-                                    .stack
+-                                    .stack
+-                                    .copy_slot(rp + usize::from(src), rp + usize::from(dst));
++                                regs.copy(usize::from(src), usize::from(dst));
+                             }
+                             continue 'inner;
+                         }
+                         Opcode::PushFromRegister => {
+-                            pc = push_from_register_fast(self, rp, raw, next);
++                            pc = push_from_register_fast(self, regs, raw, next);
++                            regs.refresh(&mut self.vm.stack.stack, rp);
+                             match raw.get(pc) {
+                                 Some(&byte)
+                                     if byte == Opcode::Call as u8 || byte == Opcode::New as u8 =>
+@@ -8702,6 +8634,7 @@ impl Context {
+                                                 "a depth-preserving native call must keep the \
+                                                  frame's code block and `rp`"
+                                             );
++                                            regs.refresh(&mut self.vm.stack.stack, rp);
+                                             pc = next_pc;
+                                             continue 'inner;
+                                         }
+@@ -8714,7 +8647,7 @@ impl Context {
+                             }
+                         }
+                         Opcode::GetNameGlobal => {
+-                            pc = get_name_global_fast(self, rp, raw, next, body);
++                            pc = get_name_global_fast(self, regs, raw, next, body);
+                             if pc != NO_BYTECODE_END {
+                                 continue 'inner;
+                             }
+@@ -8723,7 +8656,7 @@ impl Context {
+                         Opcode::This => {
+                             pc = this_fast(
+                                 self,
+-                                rp,
++                                regs,
+                                 fp,
+                                 flags.contains(CallFrameFlags::THIS_VALUE_CACHED),
+                                 raw,
+@@ -8731,19 +8664,20 @@ impl Context {
+                                 body,
+                             );
+                             if pc != NO_BYTECODE_END {
++                                regs.refresh(&mut self.vm.stack.stack, rp);
+                                 continue 'inner;
+                             }
+                             pc = next - 1;
+                         }
+                         Opcode::StoreLiteral => {
+-                            pc = store_literal_fast(self, rp, raw, next, body);
++                            pc = store_literal_fast(regs, raw, next, body);
+                             if pc != NO_BYTECODE_END {
+                                 continue 'inner;
+                             }
+                             pc = next - 1;
+                         }
+                         Opcode::SetName => {
+-                            pc = set_name_fast(self, rp, raw, next, body);
++                            pc = set_name_fast(self, regs, raw, next, body);
+                             if pc != NO_BYTECODE_END {
+                                 continue 'inner;
+                             }
+@@ -8768,7 +8702,7 @@ impl Context {
+                                 raw, next
+                             );
+                             if {
+-                                let base = self.register_at(rp, object.into());
++                                let base = regs.get(object.into());
+                                 base.with_object(|object| {
+                                     let Some(ic) = body
+                                         .ic
+@@ -8794,7 +8728,7 @@ impl Context {
+                                                 )
+                                         })
+                                     else {
+-                                        let value = self.register_at(rp, value.into());
++                                        let value = regs.get(value.into());
+                                         return apply_set_transition(
+                                             object,
+                                             &mut *object_borrowed,
+@@ -8802,7 +8736,7 @@ impl Context {
+                                             value,
+                                         );
+                                     };
+-                                    let value = self.register_at(rp, value.into()).clone();
++                                    let value = regs.get(value.into()).clone();
+                                     let Some(slot) = object_borrowed
+                                         .properties_mut()
+                                         .storage
+@@ -8829,6 +8763,7 @@ impl Context {
+                                 self, pc, bytes, opcode, code, value, object, ic_index, next_pc,
+                             )?;
+                             if next_pc != NO_BYTECODE_END {
++                                regs.refresh(&mut self.vm.stack.stack, rp);
+                                 pc = next_pc;
+                                 continue 'inner;
+                             }
+@@ -8843,7 +8778,7 @@ impl Context {
+                                 flags.contains(CallFrameFlags::THIS_VALUE_CACHED);
+                             let end = set_this_property_by_name_fast(
+                                 self,
+-                                rp,
++                                regs,
+                                 fp,
+                                 has_this_cached,
+                                 value,
+@@ -8869,20 +8804,21 @@ impl Context {
+                                 code,
+                             )?;
+                             if end != NO_BYTECODE_END {
++                                regs.refresh(&mut self.vm.stack.stack, rp);
+                                 pc = end;
+                                 continue 'inner;
+                             }
+                             continue 'frame;
+                         }
+                         Opcode::GetIterator => {
+-                            let end = fast_get_iterator(self, rp, raw, next);
++                            let end = fast_get_iterator(self, regs, raw, next);
+                             if end != NO_BYTECODE_END {
+                                 pc = end;
+                                 continue 'inner;
+                             }
+                         }
+                         Opcode::IteratorReturn => {
+-                            let end = fast_iterator_return(self, rp, raw, next);
++                            let end = fast_iterator_return(self, regs, raw, next);
+                             if end != NO_BYTECODE_END {
+                                 pc = end;
+                                 continue 'inner;
+@@ -8925,7 +8861,7 @@ impl Context {
+                             } else {
+                                 break 'fast;
+                             };
+-                            self.set_register_at(rp, dst.into(), value);
++                            regs.set(dst.into(), value);
+                             pc = next_pc;
+                             continue 'inner;
+                         }
+@@ -8961,8 +8897,8 @@ impl Context {
+                             let (dst, next_pc) =
+                                 <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+                             pc = next_pc;
+-                            let value = self.vm.get_return_value();
+-                            self.set_register_at(rp, dst.into(), value);
++                            let bits = self.vm.return_value.clone_to_unrooted_bits();
++                            regs.set_bits(dst.into(), bits);
+                             continue 'inner;
+                         }
+                         // Every non-lexical function call caches `this` in the frame's stack
+@@ -8978,7 +8914,7 @@ impl Context {
+                         Opcode::JumpIfFalse => {
+                             let ((address, cond), next_pc) =
+                                 <(Address, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-                            let truthy = self.register_at(rp, cond.into()).to_boolean();
++                            let truthy = regs.get(cond.into()).to_boolean();
+                             pc = if truthy {
+                                 next_pc
+                             } else {
+@@ -8989,7 +8925,7 @@ impl Context {
+                         Opcode::JumpIfTrue => {
+                             let ((address, cond), next_pc) =
+                                 <(Address, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-                            let truthy = self.register_at(rp, cond.into()).to_boolean();
++                            let truthy = regs.get(cond.into()).to_boolean();
+                             pc = if truthy {
+                                 u32::from(address) as usize
+                             } else {
+@@ -9004,7 +8940,7 @@ impl Context {
+                         Opcode::LogicalAnd => {
+                             let ((address, value), next_pc) =
+                                 <(Address, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-                            let falsy = !self.register_at(rp, value.into()).to_boolean();
++                            let falsy = !regs.get(value.into()).to_boolean();
+                             pc = if falsy {
+                                 u32::from(address) as usize
+                             } else {
+@@ -9015,7 +8951,7 @@ impl Context {
+                         Opcode::LogicalOr => {
+                             let ((address, value), next_pc) =
+                                 <(Address, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-                            let truthy = self.register_at(rp, value.into()).to_boolean();
++                            let truthy = regs.get(value.into()).to_boolean();
+                             pc = if truthy {
+                                 u32::from(address) as usize
+                             } else {
+@@ -9026,8 +8962,7 @@ impl Context {
+                         Opcode::Coalesce => {
+                             let ((address, value), next_pc) =
+                                 <(Address, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-                            let defined =
+-                                !self.register_at(rp, value.into()).is_null_or_undefined();
++                            let defined = !regs.get(value.into()).is_null_or_undefined();
+                             pc = if defined {
+                                 u32::from(address) as usize
+                             } else {
+@@ -9039,7 +8974,7 @@ impl Context {
+                             let (dst, next_pc) =
+                                 <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+                             let value = JsValue::from(i32::from(opcode == Opcode::StoreOne));
+-                            self.set_register_primitive_at(rp, dst.into(), value);
++                            regs.set_primitive(dst.into(), value);
+                             pc = next_pc;
+                             continue 'inner;
+                         }
+@@ -9047,21 +8982,21 @@ impl Context {
+                             let (dst, next_pc) =
+                                 <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+                             let value = JsValue::from(opcode == Opcode::StoreTrue);
+-                            self.set_register_primitive_at(rp, dst.into(), value);
++                            regs.set_primitive(dst.into(), value);
+                             pc = next_pc;
+                             continue 'inner;
+                         }
+                         Opcode::StoreNull => {
+                             let (dst, next_pc) =
+                                 <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+-                            self.set_register_primitive_at(rp, dst.into(), JsValue::null());
++                            regs.set_primitive(dst.into(), JsValue::null());
+                             pc = next_pc;
+                             continue 'inner;
+                         }
+                         Opcode::StoreUndefined => {
+                             let (dst, next_pc) =
+                                 <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+-                            self.set_register_primitive_at(rp, dst.into(), JsValue::undefined());
++                            regs.set_primitive(dst.into(), JsValue::undefined());
+                             pc = next_pc;
+                             continue 'inner;
+                         }
+@@ -9075,14 +9010,14 @@ impl Context {
+                                 Opcode::StorePositiveInfinity => JsValue::positive_infinity(),
+                                 _ => JsValue::negative_infinity(),
+                             };
+-                            self.set_register_primitive_at(rp, dst.into(), value);
++                            regs.set_primitive(dst.into(), value);
+                             pc = next_pc;
+                             continue 'inner;
+                         }
+                         Opcode::StoreInt8 => {
+                             let ((dst, n), next_pc) =
+                                 <(RegisterOperand, i8) as SafeDecode>::safe_decode(raw, next);
+-                            self.set_register_primitive_at(rp, dst.into(), JsValue::from(i32::from(n)));
++                            regs.set_primitive(dst.into(), JsValue::from(i32::from(n)));
+                             pc = next_pc;
+                             continue 'inner;
+                         }
+@@ -9100,17 +9035,20 @@ impl Context {
+                             pc = next_pc;
+                             let index = usize::from(index);
+                             let start = fp + CallFrame::FUNCTION_PROLOGUE as usize;
+-                            let value = if index < argument_count {
+-                                self.vm
+-                                    .stack
+-                                    .stack
+-                                    .get(start + index)
+-                                    .cloned()
+-                                    .unwrap_or_default()
++                            let bits = if index < argument_count {
++                                debug_assert!(start + index < self.vm.stack.stack.len());
++                                // SAFETY: live arguments sit inside the frame's stack slots.
++                                unsafe {
++                                    self.vm
++                                        .stack
++                                        .stack
++                                        .get_unchecked(start + index)
++                                        .clone_to_unrooted_bits()
++                                }
+                             } else {
+-                                JsValue::undefined()
++                                undefined_bits()
+                             };
+-                            self.set_register_at(rp, dst.into(), value);
++                            regs.set_bits(dst.into(), bits);
+                             continue 'inner;
+                         }
+                         // Closure creation for arrows and methods, without the handler-table
+@@ -9123,7 +9061,7 @@ impl Context {
+                             let block = code.constant_function(usize::from(index));
+                             let function =
+                                 crate::vm::opcode::create_function_for_code(block, self);
+-                            self.set_register_at(rp, dst.into(), function.into());
++                            regs.set(dst.into(), function.into());
+                             pc = next_pc;
+                             continue 'inner;
+                         }
+@@ -9132,7 +9070,7 @@ impl Context {
+                         // handler, which produces the same result through the full operation.
+                         Opcode::Add => {
+                             let Some(next_pc) =
+-                                numeric_binary_arm(self, rp, raw, next, Opcode::Add)
++                                numeric_binary_arm(self, rp, regs, raw, next, Opcode::Add)
+                             else {
+                                 break 'fast;
+                             };
+@@ -9141,7 +9079,7 @@ impl Context {
+                         }
+                         Opcode::Sub => {
+                             let Some(next_pc) =
+-                                numeric_binary_arm(self, rp, raw, next, Opcode::Sub)
++                                numeric_binary_arm(self, rp, regs, raw, next, Opcode::Sub)
+                             else {
+                                 break 'fast;
+                             };
+@@ -9150,7 +9088,7 @@ impl Context {
+                         }
+                         Opcode::Mul => {
+                             let Some(next_pc) =
+-                                numeric_binary_arm(self, rp, raw, next, Opcode::Mul)
++                                numeric_binary_arm(self, rp, regs, raw, next, Opcode::Mul)
+                             else {
+                                 break 'fast;
+                             };
+@@ -9159,7 +9097,7 @@ impl Context {
+                         }
+                         Opcode::Div => {
+                             let Some(next_pc) =
+-                                numeric_binary_arm(self, rp, raw, next, Opcode::Div)
++                                numeric_binary_arm(self, rp, regs, raw, next, Opcode::Div)
+                             else {
+                                 break 'fast;
+                             };
+@@ -9168,7 +9106,7 @@ impl Context {
+                         }
+                         Opcode::Mod => {
+                             let Some(next_pc) =
+-                                numeric_binary_arm(self, rp, raw, next, Opcode::Mod)
++                                numeric_binary_arm(self, rp, regs, raw, next, Opcode::Mod)
+                             else {
+                                 break 'fast;
+                             };
+@@ -9177,7 +9115,7 @@ impl Context {
+                         }
+                         Opcode::BitAnd => {
+                             let Some(next_pc) =
+-                                numeric_binary_arm(self, rp, raw, next, Opcode::BitAnd)
++                                numeric_binary_arm(self, rp, regs, raw, next, Opcode::BitAnd)
+                             else {
+                                 break 'fast;
+                             };
+@@ -9186,7 +9124,7 @@ impl Context {
+                         }
+                         Opcode::BitOr => {
+                             let Some(next_pc) =
+-                                numeric_binary_arm(self, rp, raw, next, Opcode::BitOr)
++                                numeric_binary_arm(self, rp, regs, raw, next, Opcode::BitOr)
+                             else {
+                                 break 'fast;
+                             };
+@@ -9195,7 +9133,7 @@ impl Context {
+                         }
+                         Opcode::BitXor => {
+                             let Some(next_pc) =
+-                                numeric_binary_arm(self, rp, raw, next, Opcode::BitXor)
++                                numeric_binary_arm(self, rp, regs, raw, next, Opcode::BitXor)
+                             else {
+                                 break 'fast;
+                             };
+@@ -9206,7 +9144,7 @@ impl Context {
+                         // conditional jump tests it without converting through `JsValue`.
+                         Opcode::LessThan => {
+                             let Some(next_pc) =
+-                                comparison_arm(self, rp, raw, next, Opcode::LessThan)
++                                comparison_arm(regs, raw, next, Opcode::LessThan)
+                             else {
+                                 break 'fast;
+                             };
+@@ -9215,7 +9153,7 @@ impl Context {
+                         }
+                         Opcode::GreaterThan => {
+                             let Some(next_pc) =
+-                                comparison_arm(self, rp, raw, next, Opcode::GreaterThan)
++                                comparison_arm(regs, raw, next, Opcode::GreaterThan)
+                             else {
+                                 break 'fast;
+                             };
+@@ -9224,7 +9162,7 @@ impl Context {
+                         }
+                         Opcode::LessThanOrEq => {
+                             let Some(next_pc) =
+-                                comparison_arm(self, rp, raw, next, Opcode::LessThanOrEq)
++                                comparison_arm(regs, raw, next, Opcode::LessThanOrEq)
+                             else {
+                                 break 'fast;
+                             };
+@@ -9233,7 +9171,7 @@ impl Context {
+                         }
+                         Opcode::GreaterThanOrEq => {
+                             let Some(next_pc) =
+-                                comparison_arm(self, rp, raw, next, Opcode::GreaterThanOrEq)
++                                comparison_arm(regs, raw, next, Opcode::GreaterThanOrEq)
+                             else {
+                                 break 'fast;
+                             };
+@@ -9241,8 +9179,7 @@ impl Context {
+                             continue 'inner;
+                         }
+                         Opcode::StrictEq => {
+-                            let Some(next_pc) =
+-                                comparison_arm(self, rp, raw, next, Opcode::StrictEq)
++                            let Some(next_pc) = comparison_arm(regs, raw, next, Opcode::StrictEq)
+                             else {
+                                 break 'fast;
+                             };
+@@ -9251,7 +9188,7 @@ impl Context {
+                         }
+                         Opcode::StrictNotEq => {
+                             let Some(next_pc) =
+-                                comparison_arm(self, rp, raw, next, Opcode::StrictNotEq)
++                                comparison_arm(regs, raw, next, Opcode::StrictNotEq)
+                             else {
+                                 break 'fast;
+                             };
+@@ -9266,18 +9203,7 @@ impl Context {
+                             ) as SafeDecode>::safe_decode(
+                                 raw, next
+                             );
+-                            let value = {
+-                                let vm = &mut self.vm;
+-                                match (
+-                                    vm.stack.stack.get(rp + usize::from(lhs)),
+-                                    vm.stack.stack.get(rp + usize::from(rhs)),
+-                                ) {
+-                                    (Some(lhs), Some(rhs)) => {
+-                                        in_fast(rhs, lhs)
+-                                    }
+-                                    _ => None,
+-                                }
+-                            };
++                            let value = in_fast(regs.get(rhs.into()), regs.get(lhs.into()));
+                             if let Some(value) = value {
+                                 let next_after = if let Some(&byte) = raw.get(next_pc)
+                                     && (byte == Opcode::JumpIfFalse as u8
+@@ -9292,7 +9218,7 @@ impl Context {
+                                 } else {
+                                     next_pc
+                                 };
+-                                self.set_register_primitive_at(rp, dst.into(), JsValue::from(value));
++                                regs.set_primitive(dst.into(), JsValue::from(value));
+                                 pc = next_after;
+                                 continue 'inner;
+                             }
+@@ -9305,10 +9231,10 @@ impl Context {
+                             ) as SafeDecode>::safe_decode(
+                                 raw, next
+                             );
+-                            let lhs = self.register_at(rp, lhs.into());
+-                            let rhs = self.register_at(rp, rhs.into());
++                            let lhs = regs.get(lhs.into());
++                            let rhs = regs.get(rhs.into());
+                             if let Some(value) = lhs.pow_fast(rhs) {
+-                                self.set_register_at(rp, dst.into(), value);
++                                regs.set(dst.into(), value);
+                                 pc = next_pc;
+                                 continue 'inner;
+                             }
+@@ -9318,11 +9244,10 @@ impl Context {
+                         Opcode::Pos => {
+                             let (value, next_pc) =
+                                 <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+-                            let current = self.register_at(rp, value.into());
++                            let current = regs.get(value.into());
+                             if current.is_number() {
+                                 if let Some(integer) = current.as_integer32() {
+-                                    self.set_register_primitive_at(
+-                                        rp,
++                                    regs.set_primitive(
+                                         value.into(),
+                                         JsValue::from(f64::from(integer)),
+                                     );
+@@ -9332,14 +9257,14 @@ impl Context {
+                             }
+                         }
+                         Opcode::Inc => {
+-                            let Some(next_pc) = inc_dec_arm(self, rp, raw, next, true) else {
++                            let Some(next_pc) = inc_dec_arm(regs, raw, next, true) else {
+                                 break 'fast;
+                             };
+                             pc = next_pc;
+                             continue 'inner;
+                         }
+                         Opcode::Dec => {
+-                            let Some(next_pc) = inc_dec_arm(self, rp, raw, next, false) else {
++                            let Some(next_pc) = inc_dec_arm(regs, raw, next, false) else {
+                                 break 'fast;
+                             };
+                             pc = next_pc;
+@@ -9354,7 +9279,7 @@ impl Context {
+                             let (src, next_pc) =
+                                 <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+                             let negated = {
+-                                let value = self.register_at(rp, src.into());
++                                let value = regs.get(src.into());
+                                 if let Some(integer) = value.as_integer32() {
+                                     Some(if integer == 0 {
+                                         JsValue::from(-0.0)
+@@ -9368,7 +9293,7 @@ impl Context {
+                                 }
+                             };
+                             if let Some(negated) = negated {
+-                                self.set_register_at(rp, src.into(), negated);
++                                regs.set(src.into(), negated);
+                                 pc = next_pc;
+                                 continue 'inner;
+                             }
+@@ -9378,8 +9303,9 @@ impl Context {
+                         // keeps the borrow guards out of the dispatch loop.
+                         Opcode::GetPropertyByName => {
+                             let next_pc =
+-                                get_property_by_name_fast(self, rp, raw, next, code, body);
++                                get_property_by_name_fast(self, regs, raw, next, code, body);
+                             if next_pc != NO_BYTECODE_END {
++                                regs.refresh(&mut self.vm.stack.stack, rp);
+                                 pc = next_pc;
+                                 continue 'inner;
+                             }
+@@ -9389,6 +9315,7 @@ impl Context {
+                             let next_pc =
+                                 get_property_by_name_miss(self, rp, pc, bytes, opcode, code)?;
+                             if next_pc != NO_BYTECODE_END {
++                                regs.refresh(&mut self.vm.stack.stack, rp);
+                                 pc = next_pc;
+                                 continue 'inner;
+                             }
+@@ -9401,7 +9328,7 @@ impl Context {
+                                 );
+                             let end = get_this_property_by_name_fast(
+                                 self,
+-                                rp,
++                                regs,
+                                 fp,
+                                 flags.contains(CallFrameFlags::THIS_VALUE_CACHED),
+                                 dst,
+@@ -9411,12 +9338,13 @@ impl Context {
+                                 body,
+                             );
+                             if end != NO_BYTECODE_END {
++                                regs.refresh(&mut self.vm.stack.stack, rp);
+                                 pc = end;
+                                 continue 'inner;
+                             }
+                             let end = get_this_property_by_name_miss(
+                                 self,
+-                                rp,
++                                regs,
+                                 fp,
+                                 flags.contains(CallFrameFlags::THIS_VALUE_CACHED),
+                                 pc,
+@@ -9428,6 +9356,7 @@ impl Context {
+                                 next_pc,
+                             )?;
+                             if end != NO_BYTECODE_END {
++                                regs.refresh(&mut self.vm.stack.stack, rp);
+                                 pc = end;
+                                 continue 'inner;
+                             }
+@@ -9439,7 +9368,7 @@ impl Context {
+                                     raw, next,
+                                 );
+                             if let Some(truthy) =
+-                                get_property_by_name_bool_fast(self, rp, object, ic_index, body)
++                                get_property_by_name_bool_fast(regs, object, ic_index, body)
+                             {
+                                 pc = if truthy
+                                     == matches!(opcode, Opcode::GetPropertyByNameJumpIfTrue)
+@@ -9462,6 +9391,7 @@ impl Context {
+                             ) {
+                                 let end = flow?;
+                                 if end != NO_BYTECODE_END {
++                                    regs.refresh(&mut self.vm.stack.stack, rp);
+                                     pc = end;
+                                     continue 'inner;
+                                 }
+@@ -9469,6 +9399,7 @@ impl Context {
+                             }
+                             let end = run_property_miss(self, pc, bytes, opcode, next_pc)?;
+                             if end != NO_BYTECODE_END {
++                                regs.refresh(&mut self.vm.stack.stack, rp);
+                                 pc = end;
+                                 continue 'inner;
+                             }
+@@ -9478,7 +9409,7 @@ impl Context {
+                         // `GetLengthProperty` runs for `.length`. Every other base falls
+                         // through, where the handler walks the base class and the cache.
+                         Opcode::GetLengthProperty => {
+-                            pc = get_length_property_fast(self, rp, raw, next);
++                            pc = get_length_property_fast(regs, raw, next);
+                             if pc != NO_BYTECODE_END {
+                                 continue 'inner;
+                             }
+@@ -9490,13 +9421,14 @@ impl Context {
+                         // stores the property key back, and the integer fast path's key
+                         // register already holds that index.
+                         Opcode::GetPropertyByValue | Opcode::GetPropertyByValuePush => {
+-                            let next_pc = get_property_by_value_fast(self, rp, raw, next);
++                            let next_pc = get_property_by_value_fast(regs, raw, next);
+                             if next_pc != NO_BYTECODE_END {
+                                 pc = next_pc;
+                                 continue 'inner;
+                             }
+                             let next_pc = get_property_by_value_miss(self, pc, bytes, opcode)?;
+                             if next_pc != NO_BYTECODE_END {
++                                regs.refresh(&mut self.vm.stack.stack, rp);
+                                 pc = next_pc;
+                                 continue 'inner;
+                             }
+@@ -9505,13 +9437,14 @@ impl Context {
+                         // An indexed super store writes to the receiver, not the base.
+                         // A hole or a non-default descriptor still needs the full [[Set]].
+                         Opcode::SetPropertyByValue => {
+-                            let next_pc = set_property_by_value_fast(self, rp, raw, next);
++                            let next_pc = set_property_by_value_fast(regs, raw, next);
+                             if next_pc != NO_BYTECODE_END {
+                                 pc = next_pc;
+                                 continue 'inner;
+                             }
+                             let next_pc = set_property_by_value_miss(self, pc, bytes, opcode)?;
+                             if next_pc != NO_BYTECODE_END {
++                                regs.refresh(&mut self.vm.stack.stack, rp);
+                                 pc = next_pc;
+                                 continue 'inner;
+                             }
+@@ -9527,8 +9460,8 @@ impl Context {
+                                     raw, next,
+                                 );
+                             if {
+-                                let base = self.register_at(rp, array.into());
+-                                let value = self.register_at(rp, value.into());
++                                let base = regs.get(array.into());
++                                let value = regs.get(value.into());
+                                 push_value_to_array_fast(base, value)
+                             } {
+                                 pc = next_pc;
+@@ -9538,8 +9471,8 @@ impl Context {
+                         Opcode::LogicalNot => {
+                             let (value, next_pc) =
+                                 <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+-                            let truthy = self.register_at(rp, value.into()).to_boolean();
+-                            self.set_register_at(rp, value.into(), (!truthy).into());
++                            let truthy = regs.get(value.into()).to_boolean();
++                            regs.set(value.into(), (!truthy).into());
+                             pc = if let Some(&byte) = raw.get(next_pc)
+                                 && (byte == Opcode::JumpIfFalse as u8
+                                     || byte == Opcode::JumpIfTrue as u8)
+@@ -9558,7 +9491,7 @@ impl Context {
+                         Opcode::BitNot => {
+                             let (value, next_pc) =
+                                 <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+-                            let current = self.register_at(rp, value.into());
++                            let current = regs.get(value.into());
+                             let bits = if let Some(integer) = current.as_integer32() {
+                                 Some(!integer)
+                             } else {
+@@ -9567,7 +9500,7 @@ impl Context {
+                                 })
+                             };
+                             if let Some(integer) = bits {
+-                                self.set_register_at(rp, value.into(), JsValue::from(integer));
++                                regs.set(value.into(), JsValue::from(integer));
+                                 pc = next_pc;
+                                 continue 'inner;
+                             }
+@@ -9575,8 +9508,8 @@ impl Context {
+                         Opcode::TypeOf => {
+                             let (value, next_pc) =
+                                 <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+-                            if let Some(kind) = typeof_fast(self.register_at(rp, value.into())) {
+-                                self.set_register_at(rp, value.into(), kind);
++                            if let Some(kind) = typeof_fast(regs.get(value.into())) {
++                                regs.set(value.into(), kind);
+                                 pc = next_pc;
+                                 continue 'inner;
+                             }
+@@ -9584,7 +9517,7 @@ impl Context {
+                         Opcode::JumpIfNotUndefined => {
+                             let ((address, value), next_pc) =
+                                 <(Address, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-                            let undefined = self.register_at(rp, value.into()).is_undefined();
++                            let undefined = regs.get(value.into()).is_undefined();
+                             pc = if undefined {
+                                 next_pc
+                             } else {
+@@ -9595,9 +9528,7 @@ impl Context {
+                         Opcode::JumpIfNullOrUndefined => {
+                             let ((address, value), next_pc) =
+                                 <(Address, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
+-                            let null_or_undefined = self
+-                                .register_at(rp, value.into())
+-                                .is_null_or_undefined();
++                            let null_or_undefined = regs.get(value.into()).is_null_or_undefined();
+                             pc = if null_or_undefined {
+                                 u32::from(address) as usize
+                             } else {
+@@ -9620,7 +9551,7 @@ impl Context {
+                             if let Some(value) =
+                                 declarative_binding_in(&self.vm, binding_index, body)
+                             {
+-                                self.set_register_at(rp, dst.into(), value);
++                                regs.set(dst.into(), value);
+                                 pc = next_pc;
+                                 continue 'inner;
+                             }
+@@ -9653,6 +9584,7 @@ impl Context {
+                                         "a depth-preserving native call must keep the frame's \
+                                          code block and `rp`"
+                                     );
++                                    regs.refresh(&mut self.vm.stack.stack, rp);
+                                     pc = next_pc;
+                                     continue 'inner;
+                                 }
+@@ -9675,12 +9607,13 @@ impl Context {
+                                 && frame.rp as usize == rp
+                             {
+                                 pc = frame.pc as usize;
++                                regs.refresh(&mut self.vm.stack.stack, rp);
+                                 continue 'inner;
+                             }
+                             continue 'frame;
+                         }
+-                        // The frame pop of `handle_return`, inlined for the case that leaves
+-                        // this frame; `exit_early` ends the run with the value instead.
++                        // The frame pop of `handle_return`, inlined for same-realm ordinary
++                        // returns; `exit_early` ends the run and other frames take the slow path.
+                         Opcode::Return => {
+                             if !flags.contains(CallFrameFlags::EXIT_EARLY) {
+                                 let result = self.vm.take_return_value();
+diff --git a/src/vm/numeric.rs b/src/vm/numeric.rs
+index c021d54..3ae47ec 100644
+--- a/src/vm/numeric.rs
++++ b/src/vm/numeric.rs
+@@ -7592,15 +7592,10 @@ fn exec_steps_i32_body<S: NumericArraySlot>(
+     })
+ }
+
+-#[cold]
+-#[inline(never)]
+-fn store_array_slot(slot: &mut JsValue, arrays: &[JsObject], a: u8) {
+-    *slot = arrays[usize::from(a)].clone().into();
+-}
+-
+ #[inline(never)]
+ fn commit_steps(
+-    stack: &mut [JsValue],
++    stack: &mut super::StackSlots,
++    rp: usize,
+     r: &[f64; VALUE_SLOTS],
+     arrays: &[JsObject],
+     steps: &[Step],
+@@ -7642,9 +7637,9 @@ fn commit_steps(
+         written |= bit;
+         let i = usize::from(s.dst);
+         if s.op == Op::ArrayRef {
+-            store_array_slot(&mut stack[i], arrays, s.a);
++            stack.set_slot_unchecked(rp + i, arrays[usize::from(s.a)].clone().into());
+         } else {
+-            store_boxed_number(&mut stack[i], r[i]);
++            stack.set_primitive_unchecked(rp + i, box_number(r[i]));
+         }
+         if written == all {
+             break;
+@@ -7663,20 +7658,21 @@ fn commit_nested(
+     count: u64,
+ ) {
+     vm.frame_mut().loop_iteration_count = count + iterations;
+-    let stack = &mut vm.stack.stack[rp..];
++    let len = vm.stack.stack.len();
++    let stack = &mut vm.stack.stack;
+     for (i, &kind) in writes.iter().enumerate() {
+         if kind == 0 {
+             continue;
+         }
+-        let Some(slot) = stack.get_mut(i) else {
++        if rp + i >= len {
+             break;
+-        };
++        }
+         if kind >= 2 {
+             if let Some(array) = arrays.get(usize::from(kind - 2)) {
+-                *slot = array.clone().into();
++                stack.set_slot_unchecked(rp + i, array.clone().into());
+             }
+         } else {
+-            store_boxed_number(slot, r[i]);
++            stack.set_primitive_unchecked(rp + i, box_number(r[i]));
+         }
+     }
+ }
+@@ -7726,7 +7722,7 @@ fn commit(
+     two_d: bool,
+ ) {
+     vm.frame_mut().loop_iteration_count = count + iterations;
+-    let stack = &mut vm.stack.stack[rp..];
++    let stack = &mut vm.stack.stack;
+     // A second iteration proves the whole body ran once, so every numeric
+     // register's final value is already in `r`; array refs can hold object
+     // values at a mid-body side exit, so those plans keep the step walk.
+@@ -7736,22 +7732,22 @@ fn commit(
+             while mask != 0 {
+                 let i = mask.trailing_zeros() as usize;
+                 mask &= mask - 1;
+-                stack[i] = JsValue::from(r[i] as i32);
++                stack.set_primitive_unchecked(rp + i, JsValue::from(r[i] as i32));
+             }
+         } else {
+             while mask != 0 {
+                 let i = mask.trailing_zeros() as usize;
+                 mask &= mask - 1;
+-                store_boxed_number(&mut stack[i], r[i]);
++                stack.set_primitive_unchecked(rp + i, box_number(r[i]));
+             }
+         }
+         return;
+     }
+     if two_d && all_valid {
+-        commit_steps(stack, r, arrays, steps, false, steps.len(), all);
++        commit_steps(stack, rp, r, arrays, steps, false, steps.len(), all);
+         return;
+     }
+-    commit_steps(stack, r, arrays, steps, all_valid, prefix, all);
++    commit_steps(stack, rp, r, arrays, steps, all_valid, prefix, all);
+ }
+
+ // Only accept a single straight-line body and its back edge. Charge
+@@ -12274,7 +12270,7 @@ pub(super) fn try_fast_math_call(callee: &JsObject, context: &mut Context) -> bo
+     let value = fast_math_result(op, number);
+     let stack = &mut context.vm.stack.stack;
+     let keep = stack.len() - 3;
+-    stack[keep] = value;
++    stack.set_slot_unchecked(keep, value);
+     stack.truncate(keep + 1);
+     true
+ }
+@@ -13657,12 +13653,7 @@ fn execute_straight(
+             RETURN_UNDEFINED => JsValue::undefined(),
+             RETURN_ARRAY => {
+                 let arg_index = fp + 2 + usize::from(plan.return_slot);
+-                let Some(value) = vm
+-                    .stack
+-                    .stack
+-                    .get_mut(arg_index)
+-                    .map(|slot| std::mem::replace(slot, JsValue::undefined()))
+-                else {
++                let Some(value) = vm.stack.stack.take_slot(arg_index) else {
+                     return false;
+                 };
+                 value
+@@ -13670,7 +13661,7 @@ fn execute_straight(
+             _ => return false,
+         };
+         let stack = &mut vm.stack.stack;
+-        stack[fp] = value;
++        stack.set_slot_unchecked(fp, value);
+         stack.truncate(fp + 1);
+         vm.set_return_value(JsValue::undefined());
+         #[cfg(test)]
+@@ -13712,7 +13703,7 @@ fn execute_straight(
+         return false;
+     };
+     let stack = &mut vm.stack.stack;
+-    stack[fp] = value;
++    stack.set_slot_unchecked(fp, value);
+     stack.truncate(fp + 1);
+     vm.set_return_value(JsValue::undefined());
+     #[cfg(test)]
+diff --git a/src/vm/simple_prop.rs b/src/vm/simple_prop.rs
+index 9016987..283bee4 100644
+--- a/src/vm/simple_prop.rs
++++ b/src/vm/simple_prop.rs
+@@ -3011,7 +3011,7 @@ fn execute_simple_prop(
+         return false;
+     };
+     let stack = &mut vm.stack.stack;
+-    stack[fp] = value;
++    stack.set_slot_unchecked(fp, value);
+     stack.truncate(fp + 1);
+     vm.set_return_value(JsValue::undefined());
+     true
+@@ -3062,7 +3062,7 @@ fn execute_named_simple_prop(
+         value
+     };
+     let stack = &mut vm.stack.stack;
+-    stack[fp] = value;
++    stack.set_slot_unchecked(fp, value);
+     stack.truncate(fp + 1);
+     vm.set_return_value(JsValue::undefined());
+     true
+diff --git a/src/vm/small_scalar.rs b/src/vm/small_scalar.rs
+index 8a25db5..4a77da3 100644
+--- a/src/vm/small_scalar.rs
++++ b/src/vm/small_scalar.rs
+@@ -2272,7 +2272,7 @@ pub(super) fn try_call_small_scalar_plan_vm(
+         return false;
+     };
+     let stack = &mut vm.stack.stack;
+-    stack[fp] = value;
++    stack.set_slot_unchecked(fp, value);
+     stack.truncate(fp + 1);
+     vm.set_return_value(JsValue::undefined());
+     true
