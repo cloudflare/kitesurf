@@ -51,7 +51,11 @@ pub(super) fn cube_face_analytic_rho_sq_quad(
     let dma_y = ma.dfdy();
     let inv_ma2 = Lane4::splat_f32(0.5).div(ma.mul(ma));
     let su = inv_ma2.mul(Lane4::splat_f32(width as f32));
-    let tv = inv_ma2.mul(Lane4::splat_f32(height as f32));
+    let tv = if width == height {
+        su
+    } else {
+        inv_ma2.mul(Lane4::splat_f32(height as f32))
+    };
     let dudx = su.mul(dsc_x.mul(ma).sub(sc.mul(dma_x)));
     let dvdx = tv.mul(dtc_x.mul(ma).sub(tc.mul(dma_x)));
     let dudy = su.mul(dsc_y.mul(ma).sub(sc.mul(dma_y)));

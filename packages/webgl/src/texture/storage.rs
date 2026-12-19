@@ -3010,11 +3010,26 @@ impl Texture {
             return sample_level_lanes(first, u, v, filter, state.wrap_s, state.wrap_t);
         }
         if m0 || m1 || m2 || m3 {
-            return self.sample_lanes_lod(u.to_f32s(), v.to_f32s(), lod.to_f32s(), state);
+            if state.min_filter != state.mag_filter || state.mip_filter == MipFilterMode::Linear {
+                return self.sample_lanes_lod(u.to_f32s(), v.to_f32s(), lod.to_f32s(), state);
+            }
+            if state.mip_filter == MipFilterMode::None {
+                return sample_level_lanes(
+                    first,
+                    u,
+                    v,
+                    state.min_filter,
+                    state.wrap_s,
+                    state.wrap_t,
+                );
+            }
         }
         let max_level = window.len().saturating_sub(1);
         let max_f = max_level as f32;
-        let (c0, c1, c2, c3) = (l0.min(max_f), l1.min(max_f), l2.min(max_f), l3.min(max_f));
+        let c0 = if m0 { 0.0 } else { l0.min(max_f) };
+        let c1 = if m1 { 0.0 } else { l1.min(max_f) };
+        let c2 = if m2 { 0.0 } else { l2.min(max_f) };
+        let c3 = if m3 { 0.0 } else { l3.min(max_f) };
         match state.mip_filter {
             MipFilterMode::None => {
                 sample_level_lanes(first, u, v, state.min_filter, state.wrap_s, state.wrap_t)

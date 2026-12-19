@@ -42,24 +42,43 @@ impl BoundSamplers<'_> {
                     }
                 }
             }
-            if !levels.iter().any(|l| l.is_srgb()) {
-                // A mip chain keeps its base level's POT-ness, and a POT level never
-                // resolves as NPOT (or the reverse), so the arm is picked once, not tried
-                // twice: the failed arm used to redo the whole rho and level analysis.
-                let pot = levels
-                    .first()
-                    .is_some_and(|l| l.width.is_power_of_two() && l.height.is_power_of_two());
-                let sampled = if pot {
-                    sample_2d_lod_pot_16(levels, state, u, v, lod, qm, out)
+            // A mip chain keeps its base level's POT-ness, and a POT level never
+            // resolves as NPOT (or the reverse), so the arm is picked once, not tried
+            // twice: the failed arm used to redo the whole rho and level analysis.
+            let pot = levels
+                .first()
+                .is_some_and(|l| l.width.is_power_of_two() && l.height.is_power_of_two());
+            let srgb = levels.iter().any(|l| l.is_srgb());
+            let sample = |qmask: u8, out: &mut [Lane16; 4]| -> bool {
+                if srgb {
+                    sample_2d_lod_srgb_16(levels, state, u, v, lod, qmask, out)
+                } else if pot {
+                    sample_2d_lod_pot_16(levels, state, u, v, lod, qmask, out)
                 } else {
-                    sample_2d_lod_npot_16(levels, state, u, v, lod, qm, out)
-                };
-                if sampled {
-                    return;
+                    sample_2d_lod_npot_16(levels, state, u, v, lod, qmask, out)
                 }
-            } else if sample_2d_lod_srgb_16(levels, state, u, v, lod, qm, out) {
+            };
+            if sample(qm, out) {
                 return;
             }
+            // Retry each active quad alone so one straddling quad only falls back for itself.
+            let mut fallback_qm = qm;
+            if (qm & (qm - 1)) != 0 {
+                fallback_qm = 0;
+                for q in 0..4 {
+                    let bit = 1u8 << q;
+                    if qm & bit == 0 {
+                        continue;
+                    }
+                    if !sample(bit, out) {
+                        fallback_qm |= bit;
+                    }
+                }
+            }
+            if fallback_qm != 0 {
+                sample_2d_lod_16_quads(tex, state, u, v, lod, out, fallback_qm);
+            }
+            return;
         }
         // A quad whose lanes floor to different levels keeps the per-lane sampler.
         sample_2d_lod_16_quads(tex, state, u, v, lod, out, qm);
@@ -189,7 +208,23 @@ impl TextureSampler for BoundSamplers<'_> {
         let zero = Lane4::zero();
         let wf = Lane4::splat_f32(w as f32);
         let hf = Lane4::splat_f32(h as f32);
-        let mag_rho_sq = Lane4::splat_f32(state.mag_rho_sq());
+        let mag_rho_sq = state.mag_rho_sq();
+        // Nearest mips with matching filters also route sub-half-level lanes to level 0.
+        let level0_rho_sq_f = if state.mip_filter == MipFilterMode::Nearest
+            && state.min_filter == state.mag_filter
+            && state.max_lod >= 0.0
+            && state.lod_bias < ZERO_RHO_LEVEL0_MAX_BIAS
+        {
+            let t = mag_rho_sq * LEVEL0_RHO_SQ_MARGIN;
+            if t.is_finite() {
+                t
+            } else {
+                mag_rho_sq
+            }
+        } else {
+            mag_rho_sq
+        };
+        let level0_rho_sq = Lane4::splat_f32(level0_rho_sq_f);
         let mut magnified = true;
         let mut rho_sq = [zero; 4];
         for (q, slot) in rho_sq.iter_mut().enumerate() {
@@ -203,7 +238,7 @@ impl TextureSampler for BoundSamplers<'_> {
             let r = ux.mul(ux).add(vx.mul(vx)).max(uy.mul(uy).add(vy.mul(vy)));
             let valid = r.sub(r).eq(zero).and(r.ge(zero));
             let r = Lane4::select(valid, r, zero);
-            magnified &= r.le(mag_rho_sq).mask_all();
+            magnified &= r.le(level0_rho_sq).mask_all();
             *slot = r;
         }
         if state.base_level == 0 && state.min_lod <= 0.0 && magnified {

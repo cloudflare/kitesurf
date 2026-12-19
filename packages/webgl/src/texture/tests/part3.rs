@@ -2695,3 +2695,486 @@ pub(super) fn texel_fetch_2d_16_shares_row_loads_and_matches_extreme_lanes() {
         );
     }
 }
+
+/// Per-quad scalar `textureGrad` reference: gradient LOD then the scalar explicit-LOD sample.
+#[allow(clippy::too_many_arguments)]
+fn scalar_2d_grad_quad(
+    bound: &BoundSamplers<'_>,
+    tex: &Texture,
+    state: &SamplerState,
+    u: Lane4,
+    v: Lane4,
+    du_dx: Lane4,
+    dv_dx: Lane4,
+    du_dy: Lane4,
+    dv_dy: Lane4,
+) -> [Lane4; 4] {
+    let (w, h) = tex.sampled_base_dims(0, state);
+    let wf = Lane4::splat_f32(w as f32);
+    let hf = Lane4::splat_f32(h as f32);
+    let zero = Lane4::zero();
+    let ux = du_dx.mul(wf);
+    let vx = dv_dx.mul(hf);
+    let uy = du_dy.mul(wf);
+    let vy = dv_dy.mul(hf);
+    let r = ux.mul(ux).add(vx.mul(vx)).max(uy.mul(uy).add(vy.mul(vy)));
+    let valid = r.sub(r).eq(zero).and(r.ge(zero));
+    let r = Lane4::select(valid, r, zero);
+    let lod = r
+        .max(Lane4::splat_f32(f32::MIN_POSITIVE))
+        .log2()
+        .mul(Lane4::splat_f32(0.5))
+        .add(Lane4::splat_f32(state.lod_bias));
+    bound.sample_2d_lod(0, u, v, lod)
+}
+
+/// Per-quad scalar cube implicit sample: analytic LOD through the per-lane reference.
+fn scalar_cube_implicit_quad(
+    tex: &Texture,
+    state: &SamplerState,
+    x: Lane4,
+    y: Lane4,
+    z: Lane4,
+) -> [Lane4; 4] {
+    let (w, h) = tex.sampled_base_dims(0, state);
+    let (faces, ss, ts) = cube_face_lanes(x, y, z);
+    let ls = if state.mip_filter == MipFilterMode::None && state.min_filter == state.mag_filter {
+        [0.0; 4]
+    } else {
+        cube_implicit_lod_quad(state, w, h, x, y, z).to_f32s()
+    };
+    sample_cube_lod_from_lanes(tex, state, faces, ss, ts, ls)
+}
+
+/// Nearest-mip 2D batches keep mixed `lod == 0` lanes on level 0 when both filters are
+/// Nearest, retry divergent multi-quad batches per quad, and stay bit-exact with scalar.
+#[test]
+pub(super) fn nearest_lod_zero_straddle_and_quad_retry_match_scalar() {
+    let tex = upload_u8_chain(&[8, 4, 2]);
+    let active = Lane16::all_ones();
+    let us = [
+        [0.13f32, 0.37, 0.61, 0.89],
+        [0.07, 0.29, 0.53, 0.81],
+        [0.17, 0.41, 0.73, 0.97],
+        [0.23, 0.47, 0.71, 0.83],
+    ];
+    let vs = [
+        [0.21f32, 0.43, 0.67, 0.93],
+        [0.11, 0.31, 0.59, 0.87],
+        [0.19, 0.39, 0.69, 0.91],
+        [0.27, 0.49, 0.77, 0.95],
+    ];
+    let (u, v) = (lanes16(&us), lanes16(&vs));
+    let straddle = Lane4::from_f32s(-0.25, 0.1, 0.35, -0.05);
+    let straddle16 = Lane16([straddle; 4]);
+    let nearest = SamplerState {
+        min_filter: FilterMode::Nearest,
+        mag_filter: FilterMode::Nearest,
+        mip_filter: MipFilterMode::Nearest,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::ClampToEdge,
+        ..SamplerState::default()
+    };
+    let (levels, _) = tex.level_window(0, &nearest).expect("mip window");
+    let max = levels.len() - 1;
+    assert_eq!(
+        lod_quad_plan(straddle, MipFilterMode::Nearest, &nearest, max),
+        Some((false, 0, 0))
+    );
+    assert_eq!(
+        lod_quad_plan(straddle, MipFilterMode::None, &nearest, max),
+        Some((false, 0, 0))
+    );
+    let mut tmp = [Lane16::zero(); 4];
+    assert!(sample_2d_lod_pot_16(
+        levels,
+        &nearest,
+        &u,
+        &v,
+        &straddle16,
+        0xF,
+        &mut tmp
+    ));
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, nearest));
+    let mut batch = [Lane16::zero(); 4];
+    bound.sample_2d_lod_16(0, &u, &v, &straddle16, &active, &mut batch);
+    assert_batch_matches_quads(
+        &batch,
+        &active,
+        |q| bound.sample_2d_lod(0, u.0[q], v.0[q], straddle16.0[q]),
+        "nearest straddle lod 0",
+    );
+    let none_state = SamplerState {
+        mip_filter: MipFilterMode::None,
+        ..nearest
+    };
+    let mut none_bound = BoundSamplers::new();
+    assert!(none_bound.bind(0, &tex, none_state));
+    let mut batch = [Lane16::zero(); 4];
+    none_bound.sample_2d_lod_16(0, &u, &v, &straddle16, &active, &mut batch);
+    assert_batch_matches_quads(
+        &batch,
+        &active,
+        |q| none_bound.sample_2d_lod(0, u.0[q], v.0[q], straddle16.0[q]),
+        "nearest mip-none straddle lod 0",
+    );
+    // Matching Linear filters also plan level 0 on `lod == 0` straddles for non-Linear mips.
+    let linear = SamplerState {
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        mip_filter: MipFilterMode::Nearest,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::ClampToEdge,
+        ..SamplerState::default()
+    };
+    let (linear_levels, _) = tex.level_window(0, &linear).expect("mip window");
+    let linear_max = linear_levels.len() - 1;
+    assert_eq!(
+        lod_quad_plan(straddle, MipFilterMode::Nearest, &linear, linear_max),
+        Some((false, 0, 0))
+    );
+    assert_eq!(
+        lod_quad_plan(straddle, MipFilterMode::None, &linear, linear_max),
+        Some((false, 0, 0))
+    );
+    assert_eq!(
+        lod_quad_plan(straddle, MipFilterMode::Linear, &linear, linear_max),
+        None
+    );
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, linear));
+    let lod = Lane16([
+        Lane4::splat_f32(0.2),
+        Lane4::splat_f32(1.2),
+        Lane4::splat_f32(2.2),
+        Lane4::from_f32s(0.2, 1.8, 0.2, 1.8),
+    ]);
+    assert!(!sample_2d_lod_pot_16(
+        linear_levels,
+        &linear,
+        &u,
+        &v,
+        &lod,
+        0xF,
+        &mut tmp
+    ));
+    for q in 0..4 {
+        let bit = 1u8 << q;
+        let fast = sample_2d_lod_pot_16(linear_levels, &linear, &u, &v, &lod, bit, &mut tmp);
+        assert_eq!(fast, q != 3, "quad {q} single-quad fast-path eligibility");
+    }
+    let mut batch = [Lane16::zero(); 4];
+    bound.sample_2d_lod_16(0, &u, &v, &lod, &active, &mut batch);
+    assert_batch_matches_quads(
+        &batch,
+        &active,
+        |q| bound.sample_2d_lod(0, u.0[q], v.0[q], lod.0[q]),
+        "nearest multi-quad retry",
+    );
+    let partial = Lane16([
+        Lane4::all_ones(),
+        Lane4::zero(),
+        Lane4::all_ones(),
+        Lane4::zero(),
+    ]);
+    let mut batch = [Lane16::zero(); 4];
+    bound.sample_2d_lod_16(0, &u, &v, &lod, &partial, &mut batch);
+    assert_batch_matches_quads(
+        &batch,
+        &partial,
+        |q| bound.sample_2d_lod(0, u.0[q], v.0[q], lod.0[q]),
+        "partial retry",
+    );
+    let mut batch = [Lane16::zero(); 4];
+    bound.sample_2d_lod_16(0, &u, &v, &straddle16, &active, &mut batch);
+    assert_batch_matches_quads(
+        &batch,
+        &active,
+        |q| bound.sample_2d_lod(0, u.0[q], v.0[q], straddle16.0[q]),
+        "linear straddle stays scalar",
+    );
+}
+
+/// Nearest-mip gradient batches with matching filters fold a quad straddling `lod == 0`
+/// into level 0 and stay bit-exact with the per-quad scalar gradient reference.
+#[test]
+pub(super) fn nearest_grad_lod_zero_straddle_matches_scalar() {
+    let tex = upload_u8_chain(&[8, 4, 2]);
+    let active = Lane16::all_ones();
+    let us = [
+        [0.13f32, 0.37, 0.61, 0.89],
+        [0.07, 0.29, 0.53, 0.81],
+        [0.17, 0.41, 0.73, 0.97],
+        [0.23, 0.47, 0.71, 0.83],
+    ];
+    let vs = [
+        [0.21f32, 0.43, 0.67, 0.93],
+        [0.11, 0.31, 0.59, 0.87],
+        [0.19, 0.39, 0.69, 0.91],
+        [0.27, 0.49, 0.77, 0.95],
+    ];
+    let (u, v) = (lanes16(&us), lanes16(&vs));
+    // Target LODs `[-0.25, 0.1, 0.35, -0.05]` straddle 0 while all stay under 0.5.
+    let target = [-0.25f32, 0.1, 0.35, -0.05];
+    let grad = target.map(|lod| 2.0f32.powf(lod) / 8.0);
+    let du_dx = lanes16(&[grad; 4]);
+    let zero = Lane16::zero();
+    let (w, _) = tex.sampled_base_dims(0, &SamplerState::default());
+    let scaled = du_dx.0[0].mul(Lane4::splat_f32(w as f32));
+    let r = scaled.mul(scaled).max(Lane4::splat_f32(f32::MIN_POSITIVE));
+    let lods = r.log2().mul(Lane4::splat_f32(0.5)).to_f32s();
+    assert!(
+        lods.iter().any(|&v| v <= 0.0) && lods.iter().any(|&v| v > 0.0 && v < 0.5),
+        "{lods:?}"
+    );
+    for (min_filter, mag_filter) in [
+        (FilterMode::Nearest, FilterMode::Nearest),
+        (FilterMode::Linear, FilterMode::Linear),
+        (FilterMode::Nearest, FilterMode::Linear),
+        (FilterMode::Linear, FilterMode::Nearest),
+    ] {
+        let state = SamplerState {
+            min_filter,
+            mag_filter,
+            mip_filter: MipFilterMode::Nearest,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::ClampToEdge,
+            ..SamplerState::default()
+        };
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, state));
+        let mut batch = [Lane16::zero(); 4];
+        bound.sample_2d_grad_16(0, &u, &v, &du_dx, &zero, &zero, &zero, &active, &mut batch);
+        assert_batch_matches_quads(
+            &batch,
+            &active,
+            |q| {
+                scalar_2d_grad_quad(
+                    &bound, &tex, &state, u.0[q], v.0[q], du_dx.0[q], zero.0[q], zero.0[q],
+                    zero.0[q],
+                )
+            },
+            &format!("grad straddle {min_filter:?}/{mag_filter:?}"),
+        );
+    }
+}
+
+/// Negative control: differing min/mag filters keep mixed `lod == 0` quads on the
+/// per-lane path and match scalar filter selection bit for bit.
+#[test]
+pub(super) fn mixed_filter_lod_zero_straddle_matches_scalar() {
+    let tex = upload_u8_chain(&[8, 4, 2]);
+    let active = Lane16::all_ones();
+    let us = [
+        [0.13f32, 0.37, 0.61, 0.89],
+        [0.07, 0.29, 0.53, 0.81],
+        [0.17, 0.41, 0.73, 0.97],
+        [0.23, 0.47, 0.71, 0.83],
+    ];
+    let vs = [
+        [0.21f32, 0.43, 0.67, 0.93],
+        [0.11, 0.31, 0.59, 0.87],
+        [0.19, 0.39, 0.69, 0.91],
+        [0.27, 0.49, 0.77, 0.95],
+    ];
+    let (u, v) = (lanes16(&us), lanes16(&vs));
+    let straddle = Lane16([Lane4::from_f32s(-0.25, 0.1, 0.35, -0.05); 4]);
+    for (min_filter, mag_filter) in [
+        (FilterMode::Nearest, FilterMode::Linear),
+        (FilterMode::Linear, FilterMode::Nearest),
+    ] {
+        for mip in [MipFilterMode::Nearest, MipFilterMode::None] {
+            let state = SamplerState {
+                min_filter,
+                mag_filter,
+                mip_filter: mip,
+                wrap_s: WrapMode::Repeat,
+                wrap_t: WrapMode::ClampToEdge,
+                ..SamplerState::default()
+            };
+            let (levels, _) = tex.level_window(0, &state).expect("mip window");
+            let max = levels.len() - 1;
+            assert_eq!(lod_quad_plan(straddle.0[0], mip, &state, max), None);
+            let mut bound = BoundSamplers::new();
+            assert!(bound.bind(0, &tex, state));
+            let mut batch = [Lane16::zero(); 4];
+            bound.sample_2d_lod_16(0, &u, &v, &straddle, &active, &mut batch);
+            assert_batch_matches_quads(
+                &batch,
+                &active,
+                |q| bound.sample_2d_lod(0, u.0[q], v.0[q], straddle.0[q]),
+                &format!("mixed filter {min_filter:?}/{mag_filter:?} {mip:?}"),
+            );
+        }
+    }
+    let equal_linear = SamplerState {
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        mip_filter: MipFilterMode::Linear,
+        ..SamplerState::default()
+    };
+    let max = tex
+        .level_window(0, &equal_linear)
+        .expect("mip window")
+        .0
+        .len()
+        - 1;
+    assert_eq!(
+        lod_quad_plan(straddle.0[0], MipFilterMode::Linear, &equal_linear, max),
+        None
+    );
+}
+
+/// Nearest-mip cube implicit batches take level 0 for sub-half-level and `lod == 0`
+/// straddling quads with matching filters and stay bit-exact with scalar `sample_cube`.
+#[test]
+pub(super) fn cube_nearest_implicit_sub_half_lod_matches_scalar() {
+    let tex = mipmapped_cube(8);
+    let state = SamplerState {
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        mip_filter: MipFilterMode::Nearest,
+        wrap_s: WrapMode::ClampToEdge,
+        wrap_t: WrapMode::ClampToEdge,
+        ..SamplerState::default()
+    };
+    let active = Lane16::all_ones();
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, state));
+    // +X face interior: dx step 0.3 gives rho_sq = (8 / 2 * 0.3)^2 = 1.44, lod ~= 0.263.
+    let (ux, uy, uz) = face_quad(0, 0.0, 0.1, 0.3, 0.0);
+    let (x, y, z) = (lanes16(&[ux; 4]), lanes16(&[uy; 4]), lanes16(&[uz; 4]));
+    let lods = cube_implicit_lod_quad(&state, 8, 8, x.0[0], y.0[0], z.0[0]).to_f32s();
+    assert!(lods.iter().all(|&v| v > 0.0 && v < 0.45), "{lods:?}");
+    let mut batch = [Lane16::zero(); 4];
+    bound.sample_cube_16(0, &x, &y, &z, &active, &mut batch);
+    assert_batch_matches_quads(
+        &batch,
+        &active,
+        |q| bound.sample_cube(0, x.0[q], y.0[q], z.0[q]),
+        "cube sub-half implicit",
+    );
+    for q in 0..4 {
+        let want = scalar_cube_implicit_quad(&tex, &state, x.0[q], y.0[q], z.0[q]);
+        for c in 0..4 {
+            let (g, w) = (batch[c].0[q].to_f32s(), want[c].to_f32s());
+            for l in 0..4 {
+                assert_close(g[l], w[l], FIXED_STEP, &format!("sub-half q{q} c{c} l{l}"));
+            }
+        }
+    }
+    // Two lanes stay positive under 0.5 and two magnify below lod 0 on the same quad.
+    let bx = [1.0f32; 4];
+    let by = [0.0f32, 0.3, 0.0, 0.1];
+    let bz = [0.1f32; 4];
+    let (bx, by, bz) = (lanes16(&[bx; 4]), lanes16(&[by; 4]), lanes16(&[bz; 4]));
+    let slods = cube_implicit_lod_quad(&state, 8, 8, bx.0[0], by.0[0], bz.0[0]).to_f32s();
+    assert!(
+        slods.iter().any(|&v| v <= 0.0) && slods.iter().any(|&v| v > 0.0 && v < 0.5),
+        "{slods:?}"
+    );
+    let mut batch = [Lane16::zero(); 4];
+    bound.sample_cube_16(0, &bx, &by, &bz, &active, &mut batch);
+    assert_batch_matches_quads(
+        &batch,
+        &active,
+        |q| bound.sample_cube(0, bx.0[q], by.0[q], bz.0[q]),
+        "cube straddle implicit",
+    );
+    for q in 0..4 {
+        let want = scalar_cube_implicit_quad(&tex, &state, bx.0[q], by.0[q], bz.0[q]);
+        for c in 0..4 {
+            let (g, w) = (batch[c].0[q].to_f32s(), want[c].to_f32s());
+            for l in 0..4 {
+                assert_close(g[l], w[l], FIXED_STEP, &format!("straddle q{q} c{c} l{l}"));
+            }
+        }
+    }
+    let mut tmp = [Lane16::zero(); 4];
+    assert!(
+        super::super::cube_face16::CUBE_FACE16_BATCH[1](
+            &tex, &state, &bx, &by, &bz, None, 0x1, &mut tmp
+        ),
+        "straddling single quad must take the implicit batch fast path"
+    );
+}
+
+/// Nearest-mip cube explicit-LOD batches accept a mixed `lod == 0` quad when both
+/// filters match, and keep differing filters on the scalar per-lane path.
+#[test]
+pub(super) fn cube_nearest_lod_zero_straddle_matches_scalar() {
+    let tex = mipmapped_cube(8);
+    let active = Lane16::all_ones();
+    let (ux, uy, uz) = face_quad(0, 0.0, 0.1, 0.3, 0.0);
+    let (x, y, z) = (lanes16(&[ux; 4]), lanes16(&[uy; 4]), lanes16(&[uz; 4]));
+    let lod = Lane16([
+        Lane4::from_f32s(-0.25, 0.1, 0.35, -0.05),
+        Lane4::from_f32s(-0.4, 0.2, 0.45, f32::NAN),
+        Lane4::splat_f32(1.2),
+        Lane4::from_f32s(0.2, 1.8, 0.2, 1.8),
+    ]);
+    let state = SamplerState {
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        mip_filter: MipFilterMode::Nearest,
+        wrap_s: WrapMode::ClampToEdge,
+        wrap_t: WrapMode::ClampToEdge,
+        ..SamplerState::default()
+    };
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, state));
+    let mut batch = [Lane16::zero(); 4];
+    bound.sample_cube_lod_16(0, &x, &y, &z, &lod, &active, &mut batch);
+    assert_batch_matches_quads(
+        &batch,
+        &active,
+        |q| tex.sample_cube_lod(&state, x.0[q], y.0[q], z.0[q], lod.0[q]),
+        "cube nearest lod straddle",
+    );
+    let lod0 = Lane16([lod.0[0], Lane4::zero(), Lane4::zero(), Lane4::zero()]);
+    let mut tmp = [Lane16::zero(); 4];
+    assert!(
+        super::super::cube_face16::CUBE_FACE16_BATCH[3](
+            &tex,
+            &state,
+            &x,
+            &y,
+            &z,
+            Some(&lod0),
+            0x1,
+            &mut tmp
+        ),
+        "mixed lod == 0 cube quad must take the explicit-LOD fast path"
+    );
+    // Negative control: differing min/mag filters keep the mixed quad per-lane.
+    let mixed_state = SamplerState {
+        min_filter: FilterMode::Nearest,
+        mag_filter: FilterMode::Linear,
+        ..state
+    };
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, mixed_state));
+    let mut batch = [Lane16::zero(); 4];
+    bound.sample_cube_lod_16(0, &x, &y, &z, &lod, &active, &mut batch);
+    assert_batch_matches_quads(
+        &batch,
+        &active,
+        |q| tex.sample_cube_lod(&mixed_state, x.0[q], y.0[q], z.0[q], lod.0[q]),
+        "cube nearest lod mixed filters",
+    );
+    let mut tmp = [Lane16::zero(); 4];
+    assert!(
+        !super::super::cube_face16::CUBE_FACE16_BATCH[3](
+            &tex,
+            &mixed_state,
+            &x,
+            &y,
+            &z,
+            Some(&lod0),
+            0x1,
+            &mut tmp
+        ),
+        "differing filters must reject the mixed cube LOD quad"
+    );
+}

@@ -751,6 +751,11 @@ pub(super) fn mip_filter(mag_bits: u8, q: usize, state: &SamplerState) -> Filter
     }
 }
 
+/// Factor below `2 * mag_rho_sq` that keeps `log2` polynomial error under level `0.5`.
+pub(super) const LEVEL0_RHO_SQ_MARGIN: f32 = 1.999;
+/// Largest bias where a zero-rho `-63 + bias` analytic LOD still rounds to level 0.
+pub(super) const ZERO_RHO_LEVEL0_MAX_BIAS: f32 = 63.5;
+
 /// Per-quad explicit-LOD plan: `(mag, lo, hi)`; `None` when lanes straddle a level.
 /// The state pointer is opaque to the caller so the LOD clamp bounds stay inside this
 /// leaf instead of occupying spill slots in [`lod_plan_4quads`]'s loop.
@@ -770,13 +775,21 @@ pub(super) fn lod_quad_plan(
     let mag = |l: f32| !l.is_finite() || l <= 0.0;
     let (m0, m1, m2, m3) = (mag(l0), mag(l1), mag(l2), mag(l3));
     if m0 || m1 || m2 || m3 {
-        // A quad that straddles `lod == 0` samples level 0 with both filters per lane.
-        if !(m0 && m1 && m2 && m3) {
+        if m0 && m1 && m2 && m3 {
+            return Some((true, 0, 0));
+        }
+        // Mixed lanes keep level 0 with one filter when min/mag match and mips are not Linear.
+        if state.min_filter != state.mag_filter || mip == MipFilterMode::Linear {
             return None;
         }
-        return Some((true, 0, 0));
+        if mip == MipFilterMode::None {
+            return Some((false, 0, 0));
+        }
     }
-    let (c0, c1, c2, c3) = (l0.min(max_f), l1.min(max_f), l2.min(max_f), l3.min(max_f));
+    let c0 = if m0 { 0.0 } else { l0.min(max_f) };
+    let c1 = if m1 { 0.0 } else { l1.min(max_f) };
+    let c2 = if m2 { 0.0 } else { l2.min(max_f) };
+    let c3 = if m3 { 0.0 } else { l3.min(max_f) };
     match mip {
         MipFilterMode::None => Some((false, 0, 0)),
         MipFilterMode::Nearest => {

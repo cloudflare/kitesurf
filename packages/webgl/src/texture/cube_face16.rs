@@ -390,7 +390,23 @@ fn cube_face16_implicit(
         let filter = state.min_filter;
         return sample_cube_single_level_4quads(first, state, filter, &s16, &t16, qm, false, out);
     }
-    let mag_rho_sq = Lane4::splat_f32(state.mag_rho_sq());
+    let mag_rho_sq = state.mag_rho_sq();
+    // Nearest mips with matching filters also route sub-half-level lanes to level 0.
+    let level0_rho_sq_f = if state.mip_filter == MipFilterMode::Nearest
+        && state.min_filter == state.mag_filter
+        && state.max_lod >= 0.0
+        && state.lod_bias < ZERO_RHO_LEVEL0_MAX_BIAS
+    {
+        let t = mag_rho_sq * LEVEL0_RHO_SQ_MARGIN;
+        if t.is_finite() {
+            t
+        } else {
+            mag_rho_sq
+        }
+    } else {
+        mag_rho_sq
+    };
+    let level0_rho_sq = Lane4::splat_f32(level0_rho_sq_f);
     let mut magnified = state.min_lod <= 0.0;
     let mut rho_sq = [Lane4::zero(); 4];
     for (q, slot) in rho_sq.iter_mut().enumerate() {
@@ -398,7 +414,7 @@ fn cube_face16_implicit(
             continue;
         }
         let r = cube_face_analytic_rho_sq_quad(face, w, h, x.0[q], y.0[q], z.0[q]);
-        magnified &= r.le(mag_rho_sq).mask_all();
+        magnified &= r.le(level0_rho_sq).mask_all();
         *slot = r;
     }
     if magnified {
@@ -518,7 +534,11 @@ fn cube_lod_plan(lod: &Lane4, state: &SamplerState, max: usize, frac: &mut Lane4
     let clamped0 = Lane4::select(finite, clamped0, zero);
     let mag = clamped0.le(zero);
     let mag_all = mag.mask_all();
-    if mag.mask_any() && !mag_all {
+    // Mixed magnitude only splits filters under a linear mip filter or differing filters.
+    if mag.mask_any()
+        && !mag_all
+        && (state.min_filter != state.mag_filter || state.mip_filter == MipFilterMode::Linear)
+    {
         return u32::MAX;
     }
     let clamped = clamped0.min(Lane4::splat_f32(max as f32));
