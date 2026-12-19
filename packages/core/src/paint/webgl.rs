@@ -45,6 +45,8 @@ const MAX_DECODE_PIXELS: u64 = 4096 * 4096;
 /// Display boxes smaller than this are CSS preview thumbnails, not framebuffer targets.
 const MIN_DISPLAY_CLAMP_DIM: u32 = 256;
 
+pub(crate) type LastPresentEntry = (u32, u32, u64, Weak<Vec<u8>>);
+
 /// One software WebGL context per `<canvas>` node, released with the canvas.
 #[derive(Default)]
 pub(crate) struct WebGlRegistry {
@@ -55,7 +57,7 @@ pub(crate) struct WebGlRegistry {
     pub(crate) drawn_notified: HashSet<u32>,
     /// Size, content hash and a weak reference to each context's last published frame, so an
     /// unchanged frame is compared in place and not copied out or pushed again.
-    pub(crate) last_present: HashMap<u32, (u32, u32, u64, Weak<Vec<u8>>)>,
+    pub(crate) last_present: HashMap<u32, LastPresentEntry>,
     /// Contexts tainted by a cross-origin source, refused for readback and export.
     pub(crate) tainted: HashSet<u32>,
 }
@@ -150,10 +152,8 @@ fn with_context<R>(
     f: impl FnOnce(&mut GlContext) -> R,
 ) -> Option<R> {
     let mut registry = handle.webgl.try_borrow_mut().ok()?;
-    let result = match registry.contexts.get_mut(&node_id) {
-        Some(ctx) => panic::catch_unwind(panic::AssertUnwindSafe(|| f(&mut **ctx))),
-        None => return None,
-    };
+    let ctx = registry.contexts.get_mut(&node_id)?;
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| f(ctx)));
     match result {
         Ok(value) => Some(value),
         Err(_) => {
@@ -231,7 +231,7 @@ fn webgl_tex_image_2d_boa_impl(
     let Some(ctx) = registry.contexts.get_mut(&node_id) else {
         return -1;
     };
-    let ctx: &mut GlContext = &mut **ctx;
+    let ctx: &mut GlContext = ctx;
     let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         crate::js::boa_bridge::boa_with_buffer_bytes(value, elem_offset as usize, |bytes| {
             ctx.tex_image_2d(
@@ -285,7 +285,7 @@ fn webgl_tex_sub_image_2d_boa_impl(
     let Some(ctx) = registry.contexts.get_mut(&node_id) else {
         return -1;
     };
-    let ctx: &mut GlContext = &mut **ctx;
+    let ctx: &mut GlContext = ctx;
     let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         crate::js::boa_bridge::boa_with_buffer_bytes(value, elem_offset as usize, |bytes| {
             ctx.tex_sub_image_2d(target, level, x, y, width, height, format, ty, bytes);
@@ -599,6 +599,28 @@ fn pack_u16_bits(value: u16, bits: u32) -> u32 {
     (u32::from(value) * max + 32767) / 65535
 }
 
+#[inline(always)]
+fn write_wide_source_pixel(out: &mut Vec<u8>, mut px: [u16; 4], ty: u32, unpack: UnpackState) {
+    if unpack.premultiply {
+        let alpha = u32::from(px[3]);
+        for channel in &mut px[..3] {
+            let scaled = (u32::from(*channel) * alpha + 32767) / 65535;
+            *channel = scaled.min(65535) as u16;
+        }
+    }
+    if ty == constants::UNSIGNED_INT_2_10_10_10_REV {
+        let word = pack_u16_bits(px[0], 10)
+            | (pack_u16_bits(px[1], 10) << 10)
+            | (pack_u16_bits(px[2], 10) << 20)
+            | (pack_u16_bits(px[3], 2) << 30);
+        out.extend_from_slice(&word.to_le_bytes());
+    } else {
+        for value in px {
+            out.extend_from_slice(&(f32::from(value) / 65535.0).to_le_bytes());
+        }
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "The encoder mirrors the WebGL source upload arguments."
@@ -633,7 +655,7 @@ fn encode_wide_upload(
     for slice in 0..depth as usize {
         for row in 0..height as usize {
             for col in 0..width as usize {
-                let mut px = wide_source_pixel(
+                let px = wide_source_pixel(
                     samples,
                     src_w,
                     src_h,
@@ -644,24 +666,7 @@ fn encode_wide_upload(
                     is_3d,
                     unpack,
                 );
-                if unpack.premultiply {
-                    let alpha = u32::from(px[3]);
-                    for channel in &mut px[..3] {
-                        let scaled = (u32::from(*channel) * alpha + 32767) / 65535;
-                        *channel = scaled.min(65535) as u16;
-                    }
-                }
-                if ty == constants::UNSIGNED_INT_2_10_10_10_REV {
-                    let word = pack_u16_bits(px[0], 10)
-                        | (pack_u16_bits(px[1], 10) << 10)
-                        | (pack_u16_bits(px[2], 10) << 20)
-                        | (pack_u16_bits(px[3], 2) << 30);
-                    out.extend_from_slice(&word.to_le_bytes());
-                } else {
-                    for value in px {
-                        out.extend_from_slice(&(f32::from(value) / 65535.0).to_le_bytes());
-                    }
-                }
+                write_wide_source_pixel(&mut out, px, ty, unpack);
             }
         }
     }
@@ -741,7 +746,7 @@ fn attr_value<'a>(element: &'a ElementData, name: &LocalName) -> Option<&'a str>
 
 fn parse_html_dim_attr(raw: &str) -> Option<u32> {
     let digits: &str = raw
-        .trim_start_matches(|c: char| matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' '))
+        .trim_start_matches(['\t', '\n', '\x0c', '\r', ' '])
         .split(|c: char| !c.is_ascii_digit())
         .next()?;
     if digits.is_empty() {
@@ -870,37 +875,35 @@ fn img_origin_clean(handle: &DomHandle, internal_id: NodeId) -> bool {
     if let Some(srcset) = attr_value(element, &local_name!("srcset")) {
         visit_srcset(srcset, &mut visit);
     }
-    if let Some(parent_id) = node.parent_id() {
-        let parent_picture = doc
-            .get_node(parent_id)
+    let parent_picture = node.parent_id().filter(|&parent_id| {
+        doc.get_node(parent_id)
             .and_then(|parent| parent.element_data())
             .is_some_and(|parent| {
                 parent
                     .name
                     .local
                     .eq_ignore_ascii_case(&local_name!("picture"))
-            });
-        if parent_picture {
-            if let Some(parent_node) = doc.get_node(parent_id) {
-                for child in parent_node.children() {
-                    if child == internal_id {
-                        break;
-                    }
-                    let Some(child_element) =
-                        doc.get_node(child).and_then(|node| node.element_data())
-                    else {
-                        continue;
-                    };
-                    if !child_element
-                        .name
-                        .local
-                        .eq_ignore_ascii_case(&local_name!("source"))
-                    {
-                        continue;
-                    }
-                    if let Some(srcset) = attr_value(child_element, &local_name!("srcset")) {
-                        visit_srcset(srcset, &mut visit);
-                    }
+            })
+    });
+    if let Some(parent_id) = parent_picture {
+        if let Some(parent_node) = doc.get_node(parent_id) {
+            for child in parent_node.children() {
+                if child == internal_id {
+                    break;
+                }
+                let Some(child_element) = doc.get_node(child).and_then(|node| node.element_data())
+                else {
+                    continue;
+                };
+                if !child_element
+                    .name
+                    .local
+                    .eq_ignore_ascii_case(&local_name!("source"))
+                {
+                    continue;
+                }
+                if let Some(srcset) = attr_value(child_element, &local_name!("srcset")) {
+                    visit_srcset(srcset, &mut visit);
                 }
             }
         }
@@ -1215,7 +1218,7 @@ impl DomHandle {
         };
         let result = match registry.contexts.get_mut(&node_id) {
             Some(ctx) => {
-                let ctx: &mut GlContext = &mut **ctx;
+                let ctx: &mut GlContext = ctx;
                 panic::catch_unwind(panic::AssertUnwindSafe(|| execute_commands(ctx, cmds)))
             }
             None => return -1,
@@ -1253,7 +1256,7 @@ impl DomHandle {
         let Some(ctx) = registry.contexts.get_mut(&node_id) else {
             return -1;
         };
-        let ctx: &mut GlContext = &mut **ctx;
+        let ctx: &mut GlContext = ctx;
         // Keep one catch_unwind in `webgl_present` so wasm32 CFGStackify never sees two regions.
         let rendered = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let dirty = ctx.take_dirty();
@@ -1317,7 +1320,7 @@ impl DomHandle {
             if let Some((display_width, display_height)) = box_size {
                 let has_content = registry.last_present.contains_key(&node_id);
                 if let Some(ctx) = registry.contexts.get_mut(&node_id) {
-                    if !would_wipe_preserved(&**ctx, has_content) {
+                    if !would_wipe_preserved(ctx, has_content) {
                         ctx.set_display_size(display_width, display_height);
                     }
                 }
@@ -1349,7 +1352,7 @@ impl DomHandle {
             if let Ok(mut registry) = self.webgl.try_borrow_mut() {
                 let has_content = registry.last_present.contains_key(&node_id);
                 if let Some(ctx) = registry.contexts.get_mut(&node_id) {
-                    if !would_wipe_preserved(&**ctx, has_content) {
+                    if !would_wipe_preserved(ctx, has_content) {
                         ctx.set_display_size(display_width, display_height);
                     }
                 }
@@ -1626,6 +1629,7 @@ impl DomHandle {
     }
 
     #[wasm_bindgen(js_name = "webglVertexAttribI4")]
+    #[allow(clippy::too_many_arguments)]
     pub fn webgl_vertex_attrib_i4(
         &self,
         node_id: u32,
@@ -1646,6 +1650,7 @@ impl DomHandle {
     }
 
     #[wasm_bindgen(js_name = "webglDrawRangeElements")]
+    #[allow(clippy::too_many_arguments)]
     pub fn webgl_draw_range_elements(
         &self,
         node_id: u32,
@@ -2094,6 +2099,7 @@ impl DomHandle {
     }
 
     #[wasm_bindgen(js_name = "webglReadPixels")]
+    #[allow(clippy::too_many_arguments)]
     pub fn webgl_read_pixels(
         &self,
         node_id: u32,

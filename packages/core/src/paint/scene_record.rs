@@ -2351,6 +2351,44 @@ fn qoi_run_scan(mut rem: &[u8], prev_u32: u32) -> (usize, &[u8], u32) {
 }
 
 #[inline(always)]
+fn flush_qoi_chunk_if_full(fill: &mut usize, out: &mut Vec<u8>, buf: &[u8; QOI_CHUNK_BYTES]) {
+    if *fill >= QOI_CHUNK_BYTES {
+        if let Some(slice) = buf.get(..*fill) {
+            flush_chunk(out, slice);
+        }
+        *fill = 0;
+    }
+}
+
+#[inline(always)]
+fn write_qoi_buf_byte(buf: &mut [u8; QOI_CHUNK_BYTES], fill: &mut usize, byte: u8) {
+    if let Some(cell) = buf.get_mut(*fill) {
+        *cell = byte;
+    }
+    *fill += 1;
+}
+
+#[inline(always)]
+fn write_qoi_run(rem: usize, fill: &mut usize, out: &mut Vec<u8>, buf: &mut [u8; QOI_CHUNK_BYTES]) {
+    let max_run = QOI_MAX_RUN as usize;
+    let mut rem = rem;
+    while rem >= max_run {
+        flush_qoi_chunk_if_full(fill, out, buf);
+        let full = (rem / max_run).min(QOI_CHUNK_BYTES - *fill);
+        if let Some(slice) = buf.get_mut(*fill..*fill + full) {
+            slice.fill(QOI_OP_RUN | (QOI_MAX_RUN - 1));
+        }
+        *fill += full;
+        rem -= full * max_run;
+    }
+    if rem > 0 {
+        flush_qoi_chunk_if_full(fill, out, buf);
+        write_qoi_buf_byte(buf, fill, QOI_OP_RUN | (rem as u8 - 1));
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn encode_qoi_pixel(
     px_u32: u32,
     prev_u32: u32,
@@ -2461,7 +2499,6 @@ pub(crate) fn encode_qoi_rgba_into(
     buf[13] = 0;
     let mut fill = QOI_HEADER_BYTES;
     let mut prev_u32 = u32::from_le_bytes([0, 0, 0, 255]);
-    let max_run = QOI_MAX_RUN as usize;
     let mut rest = rgba;
     let Some((px, tail)) = rest.split_first_chunk::<4>() else {
         return false;
@@ -2472,58 +2509,30 @@ pub(crate) fn encode_qoi_rgba_into(
         if current == prev_u32 {
             // Duplicate pairs are common, so resolve a single repeat without SIMD setup
             // or the chunked run loop; fill is below QOI_CHUNK_BYTES here.
-            let mut continue_run = true;
             let mut scan = rest;
             let mut matched_bonus = 0usize;
-            if let Some((px, tail)) = rest.split_first_chunk::<4>() {
-                let value = u32::from_le_bytes(*px);
-                if value != prev_u32 {
+            let next_pixel = rest
+                .split_first_chunk::<4>()
+                .map(|(px, tail)| (u32::from_le_bytes(*px), tail));
+            match next_pixel {
+                Some((value, tail)) if value != prev_u32 => {
                     rest = tail;
-                    if let Some(cell) = buf.get_mut(fill) {
-                        *cell = QOI_OP_RUN;
-                    }
-                    fill += 1;
+                    write_qoi_buf_byte(buf, &mut fill, QOI_OP_RUN);
                     current = value;
-                    continue_run = false;
-                } else {
-                    scan = tail;
-                    matched_bonus = 2;
                 }
-            }
-            if continue_run {
-                let (n, next, value) = qoi_run_scan(scan, prev_u32);
-                rest = next;
-                let mut rem = (n + matched_bonus) >> 1;
-                while rem >= max_run {
-                    if fill >= QOI_CHUNK_BYTES {
-                        if let Some(slice) = buf.get(..fill) {
-                            flush_chunk(out, slice);
-                        }
-                        fill = 0;
+                next => {
+                    if let Some((_, tail)) = next {
+                        scan = tail;
+                        matched_bonus = 2;
                     }
-                    let full = (rem / max_run).min(QOI_CHUNK_BYTES - fill);
-                    if let Some(slice) = buf.get_mut(fill..fill + full) {
-                        slice.fill(QOI_OP_RUN | (QOI_MAX_RUN - 1));
+                    let (n, next_rest, value) = qoi_run_scan(scan, prev_u32);
+                    rest = next_rest;
+                    write_qoi_run((n + matched_bonus) >> 1, &mut fill, out, buf);
+                    if n & 1 == 0 {
+                        break;
                     }
-                    fill += full;
-                    rem -= full * max_run;
+                    current = value;
                 }
-                if rem > 0 {
-                    if fill >= QOI_CHUNK_BYTES {
-                        if let Some(slice) = buf.get(..fill) {
-                            flush_chunk(out, slice);
-                        }
-                        fill = 0;
-                    }
-                    if let Some(cell) = buf.get_mut(fill) {
-                        *cell = QOI_OP_RUN | (rem as u8 - 1);
-                    }
-                    fill += 1;
-                }
-                if n & 1 == 0 {
-                    break;
-                }
-                current = value;
             }
         }
         let Some(next_fill) =
@@ -2818,9 +2827,11 @@ pub(crate) fn copy_rgba_with_hash(bytes: &[u8]) -> (Vec<u8>, u64) {
     (out, h ^ (bytes.len() as u64))
 }
 
+type PresentedHashEntry = (usize, usize, u64, Arc<Vec<u8>>);
+
 thread_local! {
     // Keeps the presented frame's Arc alive so its address cannot be reused while cached.
-    static PRESENTED_HASH: std::cell::RefCell<Option<(usize, usize, u64, Arc<Vec<u8>>)>> =
+    static PRESENTED_HASH: std::cell::RefCell<Option<PresentedHashEntry>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -3083,6 +3094,44 @@ mod tests {
         assert_eq!(decoded, rgba, "{w}x{h} must round-trip bit-exactly");
     }
 
+    fn write_reference_qoi_delta(out: &mut Vec<u8>, pos: &mut usize, px_u32: u32, prev: u32) {
+        let r = px_u32 as u8;
+        let g = (px_u32 >> 8) as u8;
+        let b = (px_u32 >> 16) as u8;
+        let a = (px_u32 >> 24) as u8;
+        let pr = prev as u8;
+        let pg = (prev >> 8) as u8;
+        let pb = (prev >> 16) as u8;
+        let pa = (prev >> 24) as u8;
+        if a != pa {
+            out.extend_from_slice(&[QOI_OP_RGBA, r, g, b, a]);
+            *pos += 5;
+            return;
+        }
+        let dr = r.wrapping_sub(pr);
+        let dg = g.wrapping_sub(pg);
+        let db = b.wrapping_sub(pb);
+        let dr2 = dr.wrapping_add(2);
+        let dg2 = dg.wrapping_add(2);
+        let db2 = db.wrapping_add(2);
+        if (dr2 | dg2 | db2) < 4 {
+            out.push(QOI_OP_DIFF | (dr2 << 4) | (dg2 << 2) | db2);
+            *pos += 1;
+            return;
+        }
+        let vg = dg.wrapping_add(32);
+        let dr_dg = dr.wrapping_sub(dg).wrapping_add(8);
+        let db_dg = db.wrapping_sub(dg).wrapping_add(8);
+        if vg < 64 && (dr_dg | db_dg) < 16 {
+            out.push(QOI_OP_LUMA | vg);
+            out.push((dr_dg << 4) | db_dg);
+            *pos += 2;
+        } else {
+            out.extend_from_slice(&[QOI_OP_RGB, r, g, b]);
+            *pos += 4;
+        }
+    }
+
     fn reference_qoi_rgba(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
         if width == 0 || height == 0 {
             return None;
@@ -3120,10 +3169,6 @@ mod tests {
                 }
                 continue;
             }
-            let r = px_u32 as u8;
-            let g = (px_u32 >> 8) as u8;
-            let b = (px_u32 >> 16) as u8;
-            let a = (px_u32 >> 24) as u8;
             let slot = ((px_u32 & 0xff) * 3
                 + ((px_u32 >> 8) & 0xff) * 5
                 + ((px_u32 >> 16) & 0xff) * 7
@@ -3139,37 +3184,7 @@ mod tests {
                 pos += 1;
             } else {
                 index[slot] = px_u32;
-                let pr = prev as u8;
-                let pg = (prev >> 8) as u8;
-                let pb = (prev >> 16) as u8;
-                let pa = (prev >> 24) as u8;
-                if a == pa {
-                    let dr = r.wrapping_sub(pr);
-                    let dg = g.wrapping_sub(pg);
-                    let db = b.wrapping_sub(pb);
-                    let dr2 = dr.wrapping_add(2);
-                    let dg2 = dg.wrapping_add(2);
-                    let db2 = db.wrapping_add(2);
-                    if (dr2 | dg2 | db2) < 4 {
-                        out.push(QOI_OP_DIFF | (dr2 << 4) | (dg2 << 2) | db2);
-                        pos += 1;
-                    } else {
-                        let vg = dg.wrapping_add(32);
-                        let dr_dg = dr.wrapping_sub(dg).wrapping_add(8);
-                        let db_dg = db.wrapping_sub(dg).wrapping_add(8);
-                        if vg < 64 && (dr_dg | db_dg) < 16 {
-                            out.push(QOI_OP_LUMA | vg);
-                            out.push((dr_dg << 4) | db_dg);
-                            pos += 2;
-                        } else {
-                            out.extend_from_slice(&[QOI_OP_RGB, r, g, b]);
-                            pos += 4;
-                        }
-                    }
-                } else {
-                    out.extend_from_slice(&[QOI_OP_RGBA, r, g, b, a]);
-                    pos += 5;
-                }
+                write_reference_qoi_delta(&mut out, &mut pos, px_u32, prev);
             }
             prev = px_u32;
         }

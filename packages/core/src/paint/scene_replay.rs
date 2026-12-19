@@ -35,10 +35,9 @@ use crate::paint::scene_decode::{
     DecodedMaskMode, DecodedPaint, DecodedPathEl, DecodedTransform, SceneVisitor,
 };
 use crate::paint::scene_record::{
-    font_data_key, FONT_DATA_REF_ASSET, FONT_DATA_REF_BLOB, IMAGE_FORMAT_QOI,
-    IMAGE_REF_HINT_BYTES, QOI_END_MARKER_BYTES, QOI_HEADER_BYTES, QOI_OP_DIFF, QOI_OP_LUMA,
-    QOI_OP_RGB, QOI_OP_RGBA, QOI_PAYLOAD_MASK, QOI_TAG_MASK, RBI_RESOURCE_KIND_FONT_DATA,
-    RBI_RESOURCE_KIND_IMAGE,
+    font_data_key, FONT_DATA_REF_ASSET, FONT_DATA_REF_BLOB, IMAGE_FORMAT_QOI, IMAGE_REF_HINT_BYTES,
+    QOI_END_MARKER_BYTES, QOI_HEADER_BYTES, QOI_OP_DIFF, QOI_OP_LUMA, QOI_OP_RGB, QOI_OP_RGBA,
+    QOI_PAYLOAD_MASK, QOI_TAG_MASK, RBI_RESOURCE_KIND_FONT_DATA, RBI_RESOURCE_KIND_IMAGE,
 };
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use crate::paint::scene_record::{fx_hash_u64, MAX_PATTERN_DEPTH};
@@ -623,16 +622,12 @@ pub(crate) fn decode_qoi_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) ->
     let mut px = 0xff00_0000u32;
     let mut body = body;
     while !dst.is_empty() {
-        let Some((&b1, tail)) = body.split_first() else {
-            return None;
-        };
+        let (&b1, tail) = body.split_first()?;
         body = tail;
         let mut count = 1usize;
         match b1 {
             QOI_OP_RGB => {
-                let Some((rgb, tail)) = body.split_first_chunk::<3>() else {
-                    return None;
-                };
+                let (rgb, tail) = body.split_first_chunk::<3>()?;
                 body = tail;
                 px = (px & 0xff00_0000)
                     | rgb[0] as u32
@@ -643,9 +638,7 @@ pub(crate) fn decode_qoi_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) ->
                 if channels != 4 {
                     return None;
                 }
-                let Some((rgba, tail)) = body.split_first_chunk::<4>() else {
-                    return None;
-                };
+                let (rgba, tail) = body.split_first_chunk::<4>()?;
                 body = tail;
                 px = u32::from_le_bytes(*rgba);
             }
@@ -662,9 +655,7 @@ pub(crate) fn decode_qoi_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) ->
                 }
                 QOI_OP_LUMA => {
                     let dg = (b1 & QOI_PAYLOAD_MASK).wrapping_sub(32);
-                    let Some((&b2, tail)) = body.split_first() else {
-                        return None;
-                    };
+                    let (&b2, tail) = body.split_first()?;
                     body = tail;
                     let r = (px as u8)
                         .wrapping_add(dg)
@@ -684,25 +675,19 @@ pub(crate) fn decode_qoi_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) ->
         let a = px >> 24;
         index[((r * 3 + g * 5 + b * 7 + a * 11) as usize) & 63] = px;
         if count == 1 {
-            let Some((slot, tail)) = dst.split_first_mut() else {
-                return None;
-            };
+            let (slot, tail) = dst.split_first_mut()?;
             *slot = px.to_le_bytes();
             dst = tail;
         } else {
             let take = count.min(dst.len());
-            let Some((head, tail)) = dst.split_at_mut_checked(take) else {
-                return None;
-            };
+            let (head, tail) = dst.split_at_mut_checked(take)?;
             dst = tail;
             let bytes = px.to_le_bytes();
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             {
                 use core::arch::wasm32::{i32x4_splat, v128_store};
                 let chunks = take / 4;
-                let Some((bulk, rest)) = head.split_at_mut_checked(chunks * 4) else {
-                    return None;
-                };
+                let (bulk, rest) = head.split_at_mut_checked(chunks * 4)?;
                 let ptr = bulk.as_mut_ptr().cast::<u8>();
                 let slot = px;
                 let mut i = 0usize;
@@ -714,15 +699,7 @@ pub(crate) fn decode_qoi_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) ->
                     unsafe { v128_store(ptr.add(i * 16).cast(), v) };
                     i += 1;
                 }
-                if let Some((a, rest)) = rest.split_first_mut() {
-                    *a = bytes;
-                    if let Some((b, rest)) = rest.split_first_mut() {
-                        *b = bytes;
-                        if let Some((c, _)) = rest.split_first_mut() {
-                            *c = bytes;
-                        }
-                    }
-                }
+                rest.fill(bytes);
             }
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
             {
