@@ -774,6 +774,21 @@ pub(super) fn tape_sample2d(
         sample_2d_16_with(unit, samplers, sampler, u, v, active, out);
         return;
     }
+    // Input varyings stay borrowed instead of copying both 16-lane operands through the
+    // cold path, which is the common shape for a shader that samples one varying UV pair.
+    if a_src >> 6 == SRC_INPUT && b_src >> 6 == SRC_INPUT {
+        let ui = usize::from(a_src & 63);
+        let vi = usize::from(b_src & 63);
+        if let (Some(u), Some(v)) = (inputs.get(ui), inputs.get(vi)) {
+            if let Some(out) = regs
+                .get_mut(dst..dst + 4)
+                .and_then(|window| <&mut [Lane16; 4]>::try_from(window).ok())
+            {
+                sample_2d_16_with(unit, samplers, sampler, u, v, active, out);
+                return;
+            }
+        }
+    }
     tape_sample2d_slow(
         regs, dst, a_src, b_src, sampler, inputs, uniforms, consts, samplers, active, unit,
     );
