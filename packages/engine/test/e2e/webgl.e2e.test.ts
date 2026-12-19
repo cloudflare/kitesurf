@@ -70,8 +70,12 @@ void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }`,
     const error = gl.getError();
 
     canvas.width = canvas.width;
+    const sameSizePixel = new Uint8Array(4);
+    gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, sameSizePixel);
+
+    canvas.width = 48;
     const resetPixel = new Uint8Array(4);
-    gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, resetPixel);
+    gl.readPixels(24, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, resetPixel);
     const resetError = gl.getError();
 
     return {
@@ -81,6 +85,7 @@ void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }`,
       omitsCreateVertexArray: typeof Reflect.get(gl, "createVertexArray") === "undefined",
       pixel: Array.from(pixel),
       error,
+      sameSizePixel: Array.from(sameSizePixel),
       resetPixel: Array.from(resetPixel),
       resetError,
     };
@@ -91,6 +96,7 @@ void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }`,
   expect(out.omitsCreateVertexArray).toBe(true);
   expect(out.pixel).toEqual([255, 0, 0, 255]);
   expect(out.error).toBe(0);
+  expect(out.sameSizePixel).toEqual([255, 0, 0, 255]);
   expect(out.resetPixel).toEqual([0, 0, 0, 0]);
   expect(out.resetError).toBe(0);
 }, 120_000);
@@ -189,8 +195,8 @@ void main() {
       2,
       0,
       gl.DEPTH_COMPONENT,
-      gl.UNSIGNED_SHORT,
-      new Uint16Array([0x8000, 0x8000, 0x8000, 0x8000]),
+      gl.UNSIGNED_INT,
+      new Uint32Array([0x80000000, 0x80000000, 0x80000000, 0x80000000]),
     );
 
     const halfLoc = gl.getUniformLocation(program, "u_half");
@@ -199,15 +205,18 @@ void main() {
     gl.uniform1i(halfLoc, 0);
     gl.uniform1i(shadowLoc, 1);
 
-    // A zeroed vec4 at offset 0, then gain 1.0 at offset 16; the block reads the slice.
+    // A zeroed prefix followed by gain 1.0 at the required UBO alignment; the block reads the slice.
+    const uboAlign = Number(gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT));
+    const uboData = new Float32Array((uboAlign + 16) / 4);
+    uboData.set([1, 1, 1, 1], uboAlign / 4);
     const ubo = gl.createBuffer();
     if (!ubo) throw new Error("createBuffer failed");
     gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);
-    gl.bufferData(gl.UNIFORM_BUFFER, new Float32Array([0, 0, 0, 0, 1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.bufferData(gl.UNIFORM_BUFFER, uboData, gl.STATIC_DRAW);
     const blockIndex = gl.getUniformBlockIndex(program, "Scene");
     if (blockIndex < 0) throw new Error("missing Scene uniform block");
     gl.uniformBlockBinding(program, blockIndex, 0);
-    gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, ubo, 16, 16);
+    gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, ubo, uboAlign, 16);
 
     const buffer = gl.createBuffer();
     if (!buffer) throw new Error("createBuffer failed");
