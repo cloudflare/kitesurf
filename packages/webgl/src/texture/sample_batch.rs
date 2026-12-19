@@ -740,17 +740,11 @@ pub(super) fn sample_2d_lod_16_quads(
     }
 }
 
-/// Four-lane `log2` over the same scalar port `fast_log2_f32` the per-quad LOD uses, so the
+/// Four-lane `log2` over the same clamped degree-8 polynomial the per-quad LOD uses, so the
 /// batch and the reference agree bit for bit on every target.
 #[inline(always)]
 pub(super) fn quad_log2(x: Lane4) -> Lane4 {
-    let v = x.to_f32s();
-    Lane4::from_f32s(
-        fast_log2_f32(v[0]),
-        fast_log2_f32(v[1]),
-        fast_log2_f32(v[2]),
-        fast_log2_f32(v[3]),
-    )
+    fast_log2_lane4(x)
 }
 
 /// Lane `q` of a `Lane4` as a scalar, with `q` masked into range.

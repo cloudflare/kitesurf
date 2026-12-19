@@ -98,29 +98,76 @@ pub(super) fn quad_lod(u: Lane4, v: Lane4, width: u32, height: u32) -> Lane4 {
         .mul(Lane4::splat_f32(0.5))
 }
 
-/// Scalar port of the `Lane4::log2` polynomial (exponent extraction plus the same atanh
-/// series) so `quad_lod_uniform` matches the vector lanes on positive finite rho without
-/// a libm `log2f` call. It does not reproduce `Lane4::log2`'s IEEE results for zero,
-/// negative, infinite or NaN input; callers pass a finite rho, and zero clamps to -126.
+/// Scalar port of the `LOG2_C` degree-8 minimax with separate multiply and add so it
+/// matches [`fast_log2_lane4`] bit for bit. Zero, negatives, denormals and NaN clamp to
+/// `MIN_POSITIVE` (-126); it has no `Lane4::log2` IEEE fixups.
 #[inline(always)]
 pub(super) fn fast_log2_f32(x: f32) -> f32 {
+    const BIAS_BITS: i32 = 0x3f35_04f3;
     // Positive floats sort by bit pattern, so the integer max clamps zero, negatives and
-    // denormals to `MIN_POSITIVE`; this scalar copy has no `Lane4::log2` IEEE fixups.
+    // denormals to `MIN_POSITIVE`.
     let bits = x.max(f32::MIN_POSITIVE).to_bits();
     let bits = bits.max(f32::MIN_POSITIVE.to_bits());
-    let mut e = (bits >> 23) as i32 as f32 - 127.0;
-    let mut m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
-    // Keep the mantissa in `[sqrt(0.5), sqrt(2)]` so the atanh series converges fast.
-    let big = (m > core::f32::consts::SQRT_2) as u32 as f32;
-    m *= 1.0 - 0.5 * big;
-    e += big;
-    let t = (m - 1.0) / (m + 1.0);
-    let t2 = t * t;
-    let mut p = 1.0 / 7.0;
-    p = p * t2 + 1.0 / 5.0;
-    p = p * t2 + 1.0 / 3.0;
-    p = p * t2 + 1.0;
-    e + (2.0 * t) * p * core::f32::consts::LOG2_E
+    let u = bits as i32 - BIAS_BITS;
+    let e = (u >> 23) as f32;
+    let m = f32::from_bits(((u & 0x007f_ffff) + BIAS_BITS) as u32);
+    let f = m - 1.0;
+    let f2 = f * f;
+    let f4 = f2 * f2;
+    let p01 = crate::math::LOG2_C[1] * f + crate::math::LOG2_C[0];
+    let p23 = crate::math::LOG2_C[3] * f + crate::math::LOG2_C[2];
+    let p45 = crate::math::LOG2_C[5] * f + crate::math::LOG2_C[4];
+    let p67 = crate::math::LOG2_C[7] * f + crate::math::LOG2_C[6];
+    let p47 = f2 * p67 + p45;
+    let p03 = f2 * p23 + p01;
+    let p = f4 * (f4 * crate::math::LOG2_C[8] + p47) + p03;
+    f * p + e
+}
+
+/// Four-lane clamped positive log2 matching [`fast_log2_f32`] bit for bit. The wasm SIMD
+/// path uses plain multiply and add in the same order as the scalar port.
+#[inline(always)]
+pub(super) fn fast_log2_lane4(x: Lane4) -> Lane4 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{
+            f32x4_add, f32x4_convert_i32x4, f32x4_mul, f32x4_pmax, f32x4_splat, f32x4_sub,
+            i32x4_add, i32x4_shr, i32x4_splat, i32x4_sub, v128_and,
+        };
+        const BIAS_BITS: i32 = 0x3f35_04f3;
+        // `pmax(MIN, x)` keeps MIN on NaN, matching Rust `x.max(MIN_POSITIVE)`.
+        let clamped = f32x4_pmax(f32x4_splat(f32::MIN_POSITIVE), x.0);
+        let u = i32x4_sub(clamped, i32x4_splat(BIAS_BITS));
+        let e = f32x4_convert_i32x4(i32x4_shr(u, 23));
+        let m = i32x4_add(
+            v128_and(u, i32x4_splat(0x007f_ffff)),
+            i32x4_splat(BIAS_BITS),
+        );
+        let f = f32x4_sub(m, f32x4_splat(1.0));
+        let f2 = f32x4_mul(f, f);
+        let f4 = f32x4_mul(f2, f2);
+        let lin = |a: f32, b, c: f32| f32x4_add(f32x4_mul(f32x4_splat(a), b), f32x4_splat(c));
+        let c = &crate::math::LOG2_C;
+        let p01 = lin(c[1], f, c[0]);
+        let p23 = lin(c[3], f, c[2]);
+        let p45 = lin(c[5], f, c[4]);
+        let p67 = lin(c[7], f, c[6]);
+        let p47 = f32x4_add(f32x4_mul(f2, p67), p45);
+        let p03 = f32x4_add(f32x4_mul(f2, p23), p01);
+        let p4 = f32x4_add(f32x4_mul(f4, f32x4_splat(c[8])), p47);
+        let p = f32x4_add(f32x4_mul(f4, p4), p03);
+        Lane4(f32x4_add(f32x4_mul(f, p), e))
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let v = x.to_f32s();
+        Lane4::from_f32s(
+            fast_log2_f32(v[0]),
+            fast_log2_f32(v[1]),
+            fast_log2_f32(v[2]),
+            fast_log2_f32(v[3]),
+        )
+    }
 }
 
 /// The two texel-space `rho` terms of one 2x2 quad, as `quad_lod_uniform` reduces them.
