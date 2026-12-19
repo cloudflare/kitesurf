@@ -12,21 +12,70 @@ use super::*;
 /// direction is the same table.
 const FACE_SWAP: [usize; 6] = [1, 0, 3, 2, 5, 4];
 
-/// Per-lane face projection terms: `(sc, tc, ma)` as linear functions of `(rx, ry, rz)`.
+/// Projects one direction onto face-local `(sc, tc, ma)` for `face`, with no zero terms.
 /// Face order matches `cube_face`: `+X, -X, +Y, -Y, +Z, -Z`.
-fn face_axes(face: usize) -> ([f32; 3], [f32; 3], [f32; 3]) {
+fn face_project(face: usize, rx: f32, ry: f32, rz: f32) -> (f32, f32, f32) {
     match face {
-        0 => ([0.0, 0.0, -1.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
-        1 => ([0.0, 0.0, 1.0], [0.0, -1.0, 0.0], [-1.0, 0.0, 0.0]),
-        2 => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
-        3 => ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0]),
-        4 => ([1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]),
-        _ => ([-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]),
+        0 => (-rz, -ry, rx),
+        1 => (rz, -ry, -rx),
+        2 => (rx, rz, ry),
+        3 => (rx, -rz, -ry),
+        4 => (rx, -ry, rz),
+        _ => (-rx, -ry, -rz),
     }
 }
 
-fn dot3(a: [f32; 3], x: f32, y: f32, z: f32) -> f32 {
-    a[0] * x + a[1] * y + a[2] * z
+/// Analytic cube LOD of a same-face quad directly in `Lane4` (`GLES 3.0 §8.14.1`
+/// derivative form), adding the sampler bias and clamping to `[min_lod, max_lod]`.
+pub(super) fn cube_face_analytic_lod_quad(
+    state: &SamplerState,
+    face: usize,
+    width: u32,
+    height: u32,
+    x: Lane4,
+    y: Lane4,
+    z: Lane4,
+) -> Lane4 {
+    let (sc, tc, ma) = match face {
+        0 => (z.neg(), y.neg(), x),
+        1 => (z, y.neg(), x.neg()),
+        2 => (x, z, y),
+        3 => (x, z.neg(), y.neg()),
+        4 => (x, y.neg(), z),
+        _ => (x.neg(), y.neg(), z.neg()),
+    };
+    let dsc_x = sc.dfdx();
+    let dtc_x = tc.dfdx();
+    let dma_x = ma.dfdx();
+    let dsc_y = sc.dfdy();
+    let dtc_y = tc.dfdy();
+    let dma_y = ma.dfdy();
+    let inv_ma2 = Lane4::splat_f32(0.5).div(ma.mul(ma));
+    let su = inv_ma2.mul(Lane4::splat_f32(width as f32));
+    let tv = inv_ma2.mul(Lane4::splat_f32(height as f32));
+    let dudx = su.mul(dsc_x.mul(ma).sub(sc.mul(dma_x)));
+    let dvdx = tv.mul(dtc_x.mul(ma).sub(tc.mul(dma_x)));
+    let dudy = su.mul(dsc_y.mul(ma).sub(sc.mul(dma_y)));
+    let dvdy = tv.mul(dtc_y.mul(ma).sub(tc.mul(dma_y)));
+    let rho_x = dudx.mul(dudx).add(dvdx.mul(dvdx));
+    let rho_y = dudy.mul(dudy).add(dvdy.mul(dvdy));
+    let rho_sq = max_num(rho_x, rho_y);
+    let zero = Lane4::zero();
+    let finite = |v: Lane4| v.sub(v).eq(zero);
+    let valid = ma
+        .ne(zero)
+        .and(finite(ma))
+        .and(finite(sc))
+        .and(finite(tc))
+        .and(finite(rho_sq))
+        .and(rho_sq.ge(zero));
+    let rho_sq = Lane4::select(valid, rho_sq, zero).max(Lane4::splat_f32(f32::MIN_POSITIVE));
+    let lod = rho_sq
+        .log2()
+        .mul(Lane4::splat_f32(0.5))
+        .add(Lane4::splat_f32(state.lod_bias));
+    lod.max(Lane4::splat_f32(state.min_lod))
+        .min(Lane4::splat_f32(state.max_lod))
 }
 
 /// Analytic cube LOD of one quad: project the direction gradient onto the selected face
@@ -41,6 +90,11 @@ pub(super) fn cube_implicit_lod_quad(
     y: Lane4,
     z: Lane4,
 ) -> Lane4 {
+    let (face_lane, _, _) = cube_face_quad(x, y, z);
+    let face0 = cube_face_index(face_lane);
+    if face_lane.eq(Lane4::splat_f32(face0 as f32)).mask_all() {
+        return cube_face_analytic_lod_quad(state, face0, width, height, x, y, z);
+    }
     let xs = x.to_f32s();
     let ys = y.to_f32s();
     let zs = z.to_f32s();
@@ -50,23 +104,17 @@ pub(super) fn cube_implicit_lod_quad(
     let dxdy = x.dfdy().to_f32s();
     let dydy = y.dfdy().to_f32s();
     let dzdy = z.dfdy().to_f32s();
+    let faces = face_lane.to_f32s();
     let (fx, fy) = (width as f32, height as f32);
     let mut lods = [0.0f32; 4];
     for l in 0..4 {
         let (rx, ry, rz) = (xs[l], ys[l], zs[l]);
-        let (face, _, _) = cube_face(rx, ry, rz);
-        let (sc_c, tc_c, ma_c) = face_axes(face);
-        let sc = dot3(sc_c, rx, ry, rz);
-        let tc = dot3(tc_c, rx, ry, rz);
-        let ma = dot3(ma_c, rx, ry, rz);
+        let face = faces[l] as usize;
+        let (sc, tc, ma) = face_project(face, rx, ry, rz);
         let finite = ma != 0.0 && ma.is_finite() && sc.is_finite() && tc.is_finite();
         let rho_sq = if finite {
-            let dsc_x = dot3(sc_c, dxdx[l], dydx[l], dzdx[l]);
-            let dtc_x = dot3(tc_c, dxdx[l], dydx[l], dzdx[l]);
-            let dma_x = dot3(ma_c, dxdx[l], dydx[l], dzdx[l]);
-            let dsc_y = dot3(sc_c, dxdy[l], dydy[l], dzdy[l]);
-            let dtc_y = dot3(tc_c, dxdy[l], dydy[l], dzdy[l]);
-            let dma_y = dot3(ma_c, dxdy[l], dydy[l], dzdy[l]);
+            let (dsc_x, dtc_x, dma_x) = face_project(face, dxdx[l], dydx[l], dzdx[l]);
+            let (dsc_y, dtc_y, dma_y) = face_project(face, dxdy[l], dydy[l], dzdy[l]);
             let inv_ma2 = 0.5 / (ma * ma);
             let (su, tv) = (inv_ma2 * fx, inv_ma2 * fy);
             let dudx = su * (dsc_x * ma - sc * dma_x);
@@ -144,7 +192,63 @@ fn fetch_face_texel(tex: &Texture, level: usize, face: usize, x: i32, y: i32) ->
     let x = x.clamp(0, w - 1) as usize;
     let y = y.clamp(0, h - 1);
     let sy = if level.y_flipped() { h - 1 - y } else { y } as usize;
-    read_level_srgb_texel(level, sy * w as usize + x)
+    read_cube_level_texel(level, sy * w as usize + x)
+}
+
+/// Reads one texel of a non-sRGB `U8` or `F32` cube level directly, falling back to
+/// `read_level_srgb_texel` for sRGB, integer and compact formats.
+#[inline(always)]
+fn read_cube_level_texel(level: &MipLevel, index: usize) -> [f32; 4] {
+    if !level.is_srgb() {
+        match &level.data {
+            TexelData::U8(bytes) if !level.format.is_u8_integer() => {
+                let base = index * 4;
+                return match bytes.get(base..base + 4) {
+                    Some(s) => [from_u8(s[0]), from_u8(s[1]), from_u8(s[2]), from_u8(s[3])],
+                    None => [0.0; 4],
+                };
+            }
+            TexelData::F32(data) => {
+                let base = index * 4;
+                return match data.get(base..base + 4) {
+                    Some(s) => [s[0], s[1], s[2], s[3]],
+                    None => [0.0; 4],
+                };
+            }
+            _ => {}
+        }
+    }
+    read_level_srgb_texel(level, index)
+}
+
+/// Reads four cube-level texels, dispatching the storage format once for the whole quad.
+#[inline(always)]
+fn read_cube_level_taps(level: &MipLevel, indices: [usize; 4]) -> [[f32; 4]; 4] {
+    if !level.is_srgb() {
+        let mut out = [[0.0f32; 4]; 4];
+        match &level.data {
+            TexelData::U8(bytes) if !level.format.is_u8_integer() => {
+                for (slot, index) in out.iter_mut().zip(indices) {
+                    let base = index * 4;
+                    if let Some(s) = bytes.get(base..base + 4) {
+                        *slot = [from_u8(s[0]), from_u8(s[1]), from_u8(s[2]), from_u8(s[3])];
+                    }
+                }
+                return out;
+            }
+            TexelData::F32(data) => {
+                for (slot, index) in out.iter_mut().zip(indices) {
+                    let base = index * 4;
+                    if let Some(s) = data.get(base..base + 4) {
+                        *slot = [s[0], s[1], s[2], s[3]];
+                    }
+                }
+                return out;
+            }
+            _ => {}
+        }
+    }
+    indices.map(|index| read_level_srgb_texel(level, index))
 }
 
 /// Samples one mip level of one cube face with `filter`, across face seams for `LINEAR`.
@@ -166,12 +270,14 @@ pub(super) fn sample_cube_level_lod(
     }
     let su = s * size as f32;
     let tv = t * height as f32;
+    let flipped = level_ref.y_flipped();
     match filter {
         FilterMode::Nearest => {
             // Cube NEAREST clamps to the selected face edge regardless of wrap state.
             let x = (su.floor() as i64).clamp(0, size as i64 - 1) as i32;
             let y = (tv.floor() as i64).clamp(0, height as i64 - 1) as i32;
-            fetch_face_texel(tex, level, face, x, y)
+            let sy = if flipped { height - 1 - y } else { y } as usize;
+            read_cube_level_texel(level_ref, sy * size as usize + x as usize)
         }
         FilterMode::Linear => {
             let xf = su - 0.5;
@@ -181,31 +287,50 @@ pub(super) fn sample_cube_level_lod(
             let b = yf - y0f;
             let x0 = x0f as i32;
             let y0 = y0f as i32;
-            let taps = [(x0, y0), (x0 + 1, y0), (x0, y0 + 1), (x0 + 1, y0 + 1)];
-            let mut colors = [[0.0f32; 4]; 4];
-            let mut missing = None;
-            for (i, (x, y)) in taps.into_iter().enumerate() {
-                match remap_cube_tap(face, x, y, size) {
-                    Some((f, sx, sy)) => {
-                        colors[i] = fetch_face_texel(tex, level, f, sx, sy);
+            let colors = if x0 >= 0 && x0 < size - 1 && y0 >= 0 && y0 < height - 1 {
+                let (x0u, x1u) = (x0 as usize, x0 as usize + 1);
+                let (y0u, y1u) = (y0 as usize, y0 as usize + 1);
+                let (row0, row1) = if flipped {
+                    (height as usize - 1 - y0u, height as usize - 1 - y1u)
+                } else {
+                    (y0u, y1u)
+                };
+                let w = size as usize;
+                let indices = [
+                    row0 * w + x0u,
+                    row0 * w + x1u,
+                    row1 * w + x0u,
+                    row1 * w + x1u,
+                ];
+                read_cube_level_taps(level_ref, indices)
+            } else {
+                let taps = [(x0, y0), (x0 + 1, y0), (x0, y0 + 1), (x0 + 1, y0 + 1)];
+                let mut colors = [[0.0f32; 4]; 4];
+                let mut missing = None;
+                for (i, (x, y)) in taps.into_iter().enumerate() {
+                    match remap_cube_tap(face, x, y, size) {
+                        Some((f, sx, sy)) => {
+                            colors[i] = fetch_face_texel(tex, level, f, sx, sy);
+                        }
+                        None => missing = Some(i),
                     }
-                    None => missing = Some(i),
                 }
-            }
-            if let Some(missing) = missing {
-                let mut sum = [0.0f32; 4];
-                for (i, c) in colors.iter().enumerate() {
-                    if i == missing {
-                        continue;
+                if let Some(missing) = missing {
+                    let mut sum = [0.0f32; 4];
+                    for (i, c) in colors.iter().enumerate() {
+                        if i == missing {
+                            continue;
+                        }
+                        for ch in 0..4 {
+                            sum[ch] += c[ch];
+                        }
                     }
                     for ch in 0..4 {
-                        sum[ch] += c[ch];
+                        colors[missing][ch] = sum[ch] / 3.0;
                     }
                 }
-                for ch in 0..4 {
-                    colors[missing][ch] = sum[ch] / 3.0;
-                }
-            }
+                colors
+            };
             let (c00, c10, c01, c11) = (colors[0], colors[1], colors[2], colors[3]);
             let w00 = (1.0 - a) * (1.0 - b);
             let w10 = a * (1.0 - b);
@@ -423,5 +548,89 @@ mod tests {
         let spread = lod.iter().cloned().fold(f32::MIN, f32::max)
             - lod.iter().cloned().fold(f32::MAX, f32::min);
         assert!(spread < 4.0, "seam LOD spread {lod:?}");
+    }
+
+    fn face_lanes(face: usize, a: [f32; 4], b: [f32; 4]) -> (Lane4, Lane4, Lane4) {
+        let mut xs = [0.0f32; 4];
+        let mut ys = [0.0f32; 4];
+        let mut zs = [0.0f32; 4];
+        for lane in 0..4 {
+            let (x, y, z) = match face {
+                0 => (1.0, a[lane], b[lane]),
+                1 => (-1.0, a[lane], b[lane]),
+                2 => (a[lane], 1.0, b[lane]),
+                3 => (a[lane], -1.0, b[lane]),
+                4 => (a[lane], b[lane], 1.0),
+                _ => (a[lane], b[lane], -1.0),
+            };
+            xs[lane] = x;
+            ys[lane] = y;
+            zs[lane] = z;
+        }
+        (
+            Lane4::from_f32s(xs[0], xs[1], xs[2], xs[3]),
+            Lane4::from_f32s(ys[0], ys[1], ys[2], ys[3]),
+            Lane4::from_f32s(zs[0], zs[1], zs[2], zs[3]),
+        )
+    }
+
+    #[test]
+    fn analytic_face_lod_matches_quad_lod_across_faces_and_degenerate_inputs() {
+        let states = [
+            SamplerState::default(),
+            SamplerState {
+                min_lod: -5.0,
+                max_lod: 5.0,
+                lod_bias: -1.0,
+                mip_filter: MipFilterMode::Linear,
+                ..SamplerState::default()
+            },
+        ];
+        let a = [-0.25, 0.125, 0.5, -0.5];
+        let b = [-0.5, 0.25, -0.125, 0.375];
+        for state in states {
+            for face in 0..6 {
+                let (x, y, z) = face_lanes(face, a, b);
+                let got = cube_face_analytic_lod_quad(&state, face, 8, 4, x, y, z);
+                let want = cube_implicit_lod_quad(&state, 8, 4, x, y, z);
+                assert_eq!(got.to_bits(), want.to_bits(), "face {face} state {state:?}");
+            }
+            let zero = Lane4::zero();
+            let zero_lod = cube_implicit_lod_quad(&state, 8, 8, zero, zero, zero);
+            for face in 0..6 {
+                let got = cube_face_analytic_lod_quad(&state, face, 8, 8, zero, zero, zero);
+                assert_eq!(got.to_bits(), zero_lod.to_bits(), "zero face {face}");
+            }
+            // A face whose major axis is zero has ma == 0 and must collapse to the
+            // same zero-rho LOD as the all-zero direction.
+            for face in 0..6 {
+                let mut dir = [0.5f32, 0.25, -0.75];
+                dir[face / 2] = 0.0;
+                let (x, y, z) = (
+                    Lane4::splat_f32(dir[0]),
+                    Lane4::splat_f32(dir[1]),
+                    Lane4::splat_f32(dir[2]),
+                );
+                let got = cube_face_analytic_lod_quad(&state, face, 8, 8, x, y, z);
+                assert_eq!(got.to_bits(), zero_lod.to_bits(), "ma==0 face {face}");
+            }
+            let nan = Lane4::splat_f32(f32::NAN);
+            let nan_lod = cube_implicit_lod_quad(&state, 8, 8, nan, nan, nan);
+            for face in 0..6 {
+                let got = cube_face_analytic_lod_quad(&state, face, 8, 8, nan, nan, nan);
+                assert_eq!(got.to_bits(), nan_lod.to_bits(), "NaN face {face}");
+            }
+            let (mut x, y, z) = face_lanes(0, a, b);
+            let mut xs = x.to_f32s();
+            xs[2] = f32::NAN;
+            x = Lane4::from_f32s(xs[0], xs[1], xs[2], xs[3]);
+            let got = cube_face_analytic_lod_quad(&state, 0, 8, 8, x, y, z).to_f32s();
+            let want = cube_implicit_lod_quad(&state, 8, 8, x, y, z).to_f32s();
+            for lane in 0..4 {
+                let ok = (got[lane] - want[lane]).abs() <= 1e-4
+                    || (got[lane].is_nan() && want[lane].is_nan());
+                assert!(ok, "mixed NaN lane {lane}: {} vs {}", got[lane], want[lane]);
+            }
+        }
     }
 }

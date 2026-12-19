@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use super::cube_face16::CUBE_FACE16_BATCH;
 use super::*;
 
 /// Up to `MAX_SAMPLERS` bound textures and their sampler state.
@@ -203,6 +204,9 @@ pub(super) fn sample_cube_16_bound(
     if qm == 0 {
         return;
     }
+    if CUBE_FACE16_BATCH[usize::from(qm & 1)](tex, state, x, y, z, None, qm, out) {
+        return;
+    }
     for q in 0..4 {
         if qm & (1 << q) == 0 {
             continue;
@@ -388,6 +392,10 @@ impl<'a> BoundSamplers<'a> {
             return;
         }
         if qm == 0 {
+            return;
+        }
+        if CUBE_FACE16_BATCH[2 + usize::from(qm & 1)](tex, state, x, y, z, Some(lod), qm, out) {
+            swizzle_depth_16(out, tex.depth_red_only(state));
             return;
         }
         for q in 0..4 {

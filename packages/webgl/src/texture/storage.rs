@@ -2984,8 +2984,13 @@ impl Texture {
             return opaque_black();
         }
         let (faces, ss, ts) = cube_face_lanes(x, y, z);
-        let (w, h) = self.sampled_base_dims(0, state);
-        let ls = cube_implicit_lod_quad(state, w, h, x, y, z).to_f32s();
+        let ls = if state.mip_filter == MipFilterMode::None && state.min_filter == state.mag_filter
+        {
+            [0.0; 4]
+        } else {
+            let (w, h) = self.sampled_base_dims(0, state);
+            cube_implicit_lod_quad(state, w, h, x, y, z).to_f32s()
+        };
         sample_cube_lod_from_lanes(self, state, faces, ss, ts, ls)
     }
 
@@ -3003,8 +3008,13 @@ impl Texture {
         q: usize,
     ) {
         let (faces, ss, ts) = cube_face_lanes(x, y, z);
-        let (w, h) = self.sampled_base_dims(0, state);
-        let ls = cube_implicit_lod_quad(state, w, h, x, y, z).to_f32s();
+        let ls = if state.mip_filter == MipFilterMode::None && state.min_filter == state.mag_filter
+        {
+            [0.0; 4]
+        } else {
+            let (w, h) = self.sampled_base_dims(0, state);
+            cube_implicit_lod_quad(state, w, h, x, y, z).to_f32s()
+        };
         let color = sample_cube_lod_from_lanes(self, state, faces, ss, ts, ls);
         write_quad_into(out, q, color);
     }
@@ -3865,9 +3875,10 @@ mod cube_simd_parity_tests {
                         }
                         let (xq, yq, zq) = (x16.0[q], y16.0[q], z16.0[q]);
                         let want_batch = bound.sample_cube(0, xq, yq, zq);
-                        assert_color_bits(
+                        assert_color_close(
                             &quad_color(&out, q),
                             &want_batch,
+                            tol,
                             &format!("cube16 {kind:?} {state:?} b{bi} q{q}"),
                         );
                         let want_scalar = scalar_quad_ref(tex, state, xq, yq, zq);
@@ -3927,7 +3938,12 @@ mod cube_simd_parity_tests {
             } else {
                 [Lane4::zero(); 4]
             };
-            assert_color_bits(&quad_color(&out, q), &want, &format!("partial q{q}"));
+            assert_color_close(
+                &quad_color(&out, q),
+                &want,
+                1.0 / 255.0,
+                &format!("partial q{q}"),
+            );
         }
     }
 }

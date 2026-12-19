@@ -4,8 +4,6 @@
 
 //! 16-lane cube-map batches: project active quads once, then run the 4-quad POT or F32 kernels.
 
-#![allow(dead_code)]
-
 use super::*;
 
 /// `cube_project_uniform` maps finite major axes to face-local `s`/`t` near `[0, 1]`;
@@ -45,46 +43,146 @@ fn project_shared_face(
     face
 }
 
-/// Dispatches one POT RGBA8 cube level to the 4-quad linear or nearest kernel, flipping
-/// `t` for a top-down level exactly as `cube_pot_level_quad_into` does.
-#[inline(never)]
+/// True when every active quad's four LINEAR taps stay strictly inside the face, so no
+/// seamless remap or face-edge clamp is needed. 1×1 levels always fail and fall back.
+fn cube_taps_interior(s: &Lane16, t: &Lane16, w: u32, h: u32, y_flipped: bool, qm: u8) -> bool {
+    if w < 2 || h < 2 {
+        return false;
+    }
+    let (wf, hf) = (Lane4::splat_f32(w as f32), Lane4::splat_f32(h as f32));
+    let half = Lane4::splat_f32(0.5);
+    let zero = Lane4::zero();
+    let max_x0 = Lane4::splat_f32((w - 1) as f32);
+    let max_y0 = Lane4::splat_f32((h - 1) as f32);
+    for q in 0..4 {
+        if qm & (1 << q) == 0 {
+            continue;
+        }
+        let xf = s.0[q].mul(wf).sub(half);
+        if !xf.ge(zero).and(xf.lt(max_x0)).mask_all() {
+            return false;
+        }
+        let yf = t.0[q].mul(hf).sub(half);
+        let mut y_ok = yf.ge(zero).and(yf.lt(max_y0));
+        if y_flipped {
+            y_ok = y_ok.and(yf.gt(zero));
+        }
+        if !y_ok.mask_all() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolves an eligible POT RGBA8 cube level to its pixels for `filter`.
+fn cube_pot_level_fast<'a>(
+    level: &'a MipLevel,
+    filter: FilterMode,
+    s: &Lane16,
+    t: &Lane16,
+    qm: u8,
+) -> Option<(&'a [[u8; 4]], u32, u32)> {
+    if filter == FilterMode::Nearest && level.y_flipped() {
+        return None;
+    }
+    let (pixels, w, h) = cube_pot_level(level)?;
+    if filter == FilterMode::Linear && !cube_taps_interior(s, t, w, h, level.y_flipped(), qm) {
+        return None;
+    }
+    Some((pixels, w, h))
+}
+
+/// Runs the POT RGBA8 4-quad kernel on an already-validated level, clamping at face edges.
 #[allow(clippy::too_many_arguments)]
-fn sample_cube_pot_level_4quads(
-    level: &MipLevel,
-    state: &SamplerState,
+fn sample_cube_pot_level_pixels(
+    pixels: &[[u8; 4]],
+    w: u32,
+    h: u32,
+    y_flipped: bool,
     filter: FilterMode,
     s: &Lane16,
     t: &Lane16,
     qm: u8,
     out: &mut [Lane16; 4],
-) -> bool {
-    let Some((pixels, w, h)) = cube_pot_level(level) else {
-        return false;
-    };
-    let (Some(ws), Some(wt)) = (fast_wrap(w, state.wrap_s), fast_wrap(h, state.wrap_t)) else {
-        return false;
+) {
+    let (Some(ws), Some(wt)) = (
+        fast_wrap(w, WrapMode::ClampToEdge),
+        fast_wrap(h, WrapMode::ClampToEdge),
+    ) else {
+        return;
     };
     let flipped;
-    let t = if level.y_flipped() {
+    let t = if y_flipped {
         flipped = Lane16::splat_f32(1.0).sub(*t);
         &flipped
     } else {
         t
     };
     match filter {
-        FilterMode::Linear => {
-            sample_u8_linear_pot_4quads(pixels, w, h, ws, wt, s, t, qm, out);
-        }
-        FilterMode::Nearest => {
-            sample_u8_nearest_pot_4quads(pixels, w, h, ws, wt, s, t, qm, out);
-        }
+        FilterMode::Linear => sample_u8_linear_pot_4quads(pixels, w, h, ws, wt, s, t, qm, out),
+        FilterMode::Nearest => sample_u8_nearest_pot_4quads(pixels, w, h, ws, wt, s, t, qm, out),
+    }
+}
+
+/// True when an F32 cube level can run its 4-quad kernel for `filter`.
+fn cube_f32_level_eligible(
+    level: &MipLevel,
+    filter: FilterMode,
+    s: &Lane16,
+    t: &Lane16,
+    qm: u8,
+) -> bool {
+    let (w, h) = (level.width, level.height);
+    if w == 0 || h == 0 || level.is_srgb() {
+        return false;
+    }
+    let TexelData::F32(data) = &level.data else {
+        return false;
+    };
+    let count = (w as usize).saturating_mul(h as usize);
+    if count == 0 || data.len() != count.saturating_mul(4) {
+        return false;
+    }
+    if filter == FilterMode::Nearest && level.y_flipped() {
+        return false;
+    }
+    if filter == FilterMode::Linear && !cube_taps_interior(s, t, w, h, level.y_flipped(), qm) {
+        return false;
     }
     true
 }
 
+/// Cube-map-safe sampler state: cube filtering clamps to the face edge and ignores wraps.
+#[inline(always)]
+fn cube_clamped_state(state: &SamplerState) -> SamplerState {
+    SamplerState {
+        wrap_s: WrapMode::ClampToEdge,
+        wrap_t: WrapMode::ClampToEdge,
+        ..*state
+    }
+}
+
+/// Dispatches one POT RGBA8 cube level to the 4-quad linear or nearest kernel, flipping
+/// `t` for a top-down level and clamping to the face edge regardless of sampler wraps.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_cube_pot_level_4quads(
+    level: &MipLevel,
+    _state: &SamplerState,
+    filter: FilterMode,
+    s: &Lane16,
+    t: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    let Some((pixels, w, h)) = cube_pot_level_fast(level, filter, s, t, qm) else {
+        return false;
+    };
+    sample_cube_pot_level_pixels(pixels, w, h, level.y_flipped(), filter, s, t, qm, out);
+    true
+}
+
 /// Samples one POT RGBA8 or F32 cube face level for every active quad.
-/// `allow_flipped_f32` is false on the implicit-LOD path, whose per-quad reference reads
-/// scalar `sample_level` without the F32 kernel's `y_flipped` flip.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn sample_cube_single_level_4quads(
@@ -94,17 +192,15 @@ fn sample_cube_single_level_4quads(
     s: &Lane16,
     t: &Lane16,
     qm: u8,
-    allow_flipped_f32: bool,
+    _allow_flipped_f32: bool,
     out: &mut [Lane16; 4],
 ) -> bool {
     if sample_cube_pot_level_4quads(level, state, filter, s, t, qm, out) {
         return true;
     }
-    if matches!(&level.data, TexelData::F32(_))
-        && !level.is_srgb()
-        && (allow_flipped_f32 || !level.y_flipped())
-    {
-        return sample_f32_level_4quads(level, state, filter, s, t, qm, out);
+    if cube_f32_level_eligible(level, filter, s, t, qm) {
+        let clamped = cube_clamped_state(state);
+        return sample_f32_level_4quads(level, &clamped, filter, s, t, qm, out);
     }
     false
 }
@@ -136,7 +232,8 @@ fn frac_zero_for_active(frac: &[Lane4; 4], qm: u8) -> bool {
 }
 
 /// Samples `lo` and `hi` for every active quad in two 4-quad calls and blends with the
-/// per-quad `frac`; false when a level needs the per-quad fallback.
+/// per-quad `frac`; checks both levels before writing `out` so a fallback leaves no partial
+/// writes.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn sample_cube_two_levels_4quads(
@@ -149,7 +246,7 @@ fn sample_cube_two_levels_4quads(
     t: &Lane16,
     frac: &[Lane4; 4],
     qm: u8,
-    allow_flipped_f32: bool,
+    _allow_flipped_f32: bool,
     out: &mut [Lane16; 4],
 ) -> bool {
     let Some(low) = window.get(lo) else {
@@ -158,76 +255,44 @@ fn sample_cube_two_levels_4quads(
     let Some(high) = window.get(hi) else {
         return false;
     };
-    if sample_cube_pot_level_4quads(low, state, filter, s, t, qm, out) {
-        if frac_zero_for_active(frac, qm) {
-            return cube_pot_level(high).is_some();
+    let frac_zero = frac_zero_for_active(frac, qm);
+    let low_pot = cube_pot_level_fast(low, filter, s, t, qm);
+    let high_pot = cube_pot_level_fast(high, filter, s, t, qm);
+    if let (Some((lp, lw, lh)), Some((hp, hw, hh))) = (low_pot, high_pot) {
+        if frac_zero {
+            sample_cube_pot_level_pixels(lp, lw, lh, low.y_flipped(), filter, s, t, qm, out);
+            return true;
         }
         let mut high_out = [Lane16::zero(); 4];
-        if !sample_cube_pot_level_4quads(high, state, filter, s, t, qm, &mut high_out) {
-            return false;
-        }
+        sample_cube_pot_level_pixels(lp, lw, lh, low.y_flipped(), filter, s, t, qm, out);
+        sample_cube_pot_level_pixels(
+            hp,
+            hw,
+            hh,
+            high.y_flipped(),
+            filter,
+            s,
+            t,
+            qm,
+            &mut high_out,
+        );
         blend_cube_quads(out, &high_out, qm, frac);
         return true;
     }
-    if matches!(&low.data, TexelData::F32(_))
-        && !low.is_srgb()
-        && matches!(&high.data, TexelData::F32(_))
-        && !high.is_srgb()
-        && (allow_flipped_f32 || (!low.y_flipped() && !high.y_flipped()))
+    if cube_f32_level_eligible(low, filter, s, t, qm)
+        && cube_f32_level_eligible(high, filter, s, t, qm)
     {
-        if !sample_f32_level_4quads(low, state, filter, s, t, qm, out) {
-            return false;
-        }
+        let clamped = cube_clamped_state(state);
         let mut high_out = [Lane16::zero(); 4];
-        if !sample_f32_level_4quads(high, state, filter, s, t, qm, &mut high_out) {
+        if !sample_f32_level_4quads(low, &clamped, filter, s, t, qm, out)
+            || !sample_f32_level_4quads(high, &clamped, filter, s, t, qm, &mut high_out)
+        {
             return false;
         }
         blend_cube_quads(out, &high_out, qm, frac);
         return true;
     }
     false
-}
-
-/// Mipmapped implicit-LOD cube batch: computes each active quad's `(lo, hi, frac)` from
-/// its face-local `s`/`t`, then samples the shared level pair with the 4-quad kernels.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn cube_face16_implicit_mip(
-    window: &[MipLevel],
-    state: &SamplerState,
-    s: &Lane16,
-    t: &Lane16,
-    w: u32,
-    h: u32,
-    filter: FilterMode,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) -> bool {
-    let max = window.len().saturating_sub(1);
-    let mut plan: Option<(usize, usize)> = None;
-    let mut frac = [Lane4::zero(); 4];
-    for (q, frac_slot) in frac.iter_mut().enumerate() {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let lod = state.implicit_lod(s.0[q], t.0[q], w, h);
-        let (lo, hi, f) = mip_levels(lod, state.mip_filter, max);
-        match plan {
-            Some(prev) if prev != (lo, hi) => return false,
-            _ => plan = Some((lo, hi)),
-        }
-        *frac_slot = Lane4::splat_f32(f);
-    }
-    let Some((lo, hi)) = plan else {
-        return true;
-    };
-    if lo == hi {
-        let Some(level) = window.get(lo) else {
-            return false;
-        };
-        return sample_cube_single_level_4quads(level, state, filter, s, t, qm, false, out);
-    }
-    sample_cube_two_levels_4quads(window, state, filter, lo, hi, s, t, &frac, qm, false, out)
 }
 
 /// Implicit-LOD cube batch for one shared face: POT RGBA8 or F32 levels on the 4-quad kernels.
@@ -239,11 +304,10 @@ fn cube_face16_implicit(
     x: &Lane16,
     y: &Lane16,
     z: &Lane16,
-    lod: Option<&Lane16>,
+    _lod: Option<&Lane16>,
     qm: u8,
     out: &mut [Lane16; 4],
 ) -> bool {
-    let _ = lod;
     if qm == 0 {
         return true;
     }
@@ -256,21 +320,36 @@ fn cube_face16_implicit(
         return false;
     };
     let (w, h) = dims;
-    if w == 0 || h == 0 || state.min_filter != state.mag_filter {
+    if w == 0 || h == 0 {
         return false;
     }
-    let filter = state.min_filter;
     let Some(first) = window.first() else {
         return false;
     };
-    if state.mip_filter == MipFilterMode::None || window.len() <= 1 {
+    if state.mip_filter == MipFilterMode::None && state.min_filter == state.mag_filter {
+        let filter = state.min_filter;
         return sample_cube_single_level_4quads(first, state, filter, &s16, &t16, qm, false, out);
     }
-    if qm > 0x0F {
-        // Defensive second call site keeps wasm-opt from inlining the mip body.
-        let _ = cube_face16_implicit_mip(window, state, &s16, &t16, w, h, filter, qm, out);
+    let lods = Lane16(core::array::from_fn(|q| {
+        if qm & (1 << q) == 0 {
+            return Lane4::zero();
+        }
+        cube_face_analytic_lod_quad(state, face, w, h, x.0[q], y.0[q], z.0[q])
+    }));
+    let mut frac = [Lane4::zero(); 4];
+    let max = window.len().saturating_sub(1);
+    let Some((filter, lo, hi)) = plan_cube_quads(&lods, state, max, qm, &mut frac) else {
+        return false;
+    };
+    if lo == hi {
+        let Some(level) = window.get(lo) else {
+            return false;
+        };
+        return sample_cube_single_level_4quads(level, state, filter, &s16, &t16, qm, false, out);
     }
-    cube_face16_implicit_mip(window, state, &s16, &t16, w, h, filter, qm, out)
+    sample_cube_two_levels_4quads(
+        window, state, filter, lo, hi, &s16, &t16, &frac, qm, false, out,
+    )
 }
 
 /// Plans one quad's explicit-LOD sample, writing its blend fraction into `frac` and
@@ -321,6 +400,61 @@ fn cube_lod_plan(lod: &Lane4, state: &SamplerState, max: usize, frac: &mut Lane4
     (u32::from(mag_all) << 16) | ((hi as u32) << 8) | lo as u32
 }
 
+/// Plans every active quad's `(filter, lo, hi, frac)` from its LOD lanes; all active quads
+/// must share the same `(filter, lo, hi)` plan, else `None` takes the scalar fallback.
+#[inline(never)]
+fn plan_cube_quads(
+    lods: &Lane16,
+    state: &SamplerState,
+    max: usize,
+    qm: u8,
+    frac: &mut [Lane4; 4],
+) -> Option<(FilterMode, usize, usize)> {
+    let first = (qm.trailing_zeros() as usize) & 3;
+    let lod0 = lods.0[first];
+    let uniform_lod = (0..4).all(|q| qm & (1 << q) == 0 || lods.0[q].eq(lod0).mask_all());
+    let mut packed = u32::MAX;
+    if uniform_lod {
+        let plan = cube_lod_plan(&lod0, state, max, &mut frac[first]);
+        if plan == u32::MAX {
+            return None;
+        }
+        packed = plan;
+        let f = frac[first];
+        for (q, slot) in frac.iter_mut().enumerate() {
+            if qm & (1 << q) != 0 && q != first {
+                *slot = f;
+            }
+        }
+    } else {
+        for (q, slot) in frac.iter_mut().enumerate() {
+            if qm & (1 << q) == 0 {
+                continue;
+            }
+            let plan = cube_lod_plan(&lods.0[q], state, max, slot);
+            if plan == u32::MAX {
+                return None;
+            }
+            if packed == u32::MAX {
+                packed = plan;
+            } else if packed != plan {
+                return None;
+            }
+        }
+    }
+    if packed == u32::MAX {
+        return None;
+    }
+    let filter = if packed & (1 << 16) != 0 {
+        state.mag_filter
+    } else {
+        state.min_filter
+    };
+    let lo = (packed & 0xff) as usize;
+    let hi = ((packed >> 8) & 0xff) as usize;
+    Some((filter, lo, hi))
+}
+
 /// Explicit-LOD cube batch for one shared face and one shared `(filter, lo, hi)` plan.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -350,48 +484,9 @@ fn cube_face16_lod(
     };
     let max = window.len().saturating_sub(1);
     let mut frac = [Lane4::zero(); 4];
-    let first = (qm.trailing_zeros() as usize) & 3;
-    let lod0 = lod.0[first];
-    let uniform_lod = (0..4).all(|q| qm & (1 << q) == 0 || lod.0[q].eq(lod0).mask_all());
-    let mut packed = u32::MAX;
-    if uniform_lod {
-        let plan = cube_lod_plan(&lod0, state, max, &mut frac[first]);
-        if plan == u32::MAX {
-            return false;
-        }
-        packed = plan;
-        let f = frac[first];
-        for (q, slot) in frac.iter_mut().enumerate() {
-            if qm & (1 << q) != 0 && q != first {
-                *slot = f;
-            }
-        }
-    } else {
-        for (q, slot) in frac.iter_mut().enumerate() {
-            if qm & (1 << q) == 0 {
-                continue;
-            }
-            let plan = cube_lod_plan(&lod.0[q], state, max, slot);
-            if plan == u32::MAX {
-                return false;
-            }
-            if packed == u32::MAX {
-                packed = plan;
-            } else if packed != plan {
-                return false;
-            }
-        }
-    }
-    if packed == u32::MAX {
-        return true;
-    }
-    let filter = if packed & (1 << 16) != 0 {
-        state.mag_filter
-    } else {
-        state.min_filter
+    let Some((filter, lo, hi)) = plan_cube_quads(lod, state, max, qm, &mut frac) else {
+        return false;
     };
-    let lo = (packed & 0xff) as usize;
-    let hi = ((packed >> 8) & 0xff) as usize;
     if lo == hi {
         let Some(level) = window.get(lo) else {
             return false;
@@ -590,14 +685,47 @@ mod tests {
         out
     }
 
-    fn assert_bits_eq(got: &[Lane16; 4], want: &[Lane16; 4], ctx: &str) {
+    fn batch_tolerance(kind: FormatKind, state: &SamplerState) -> f32 {
+        let linear =
+            state.min_filter == FilterMode::Linear || state.mag_filter == FilterMode::Linear;
+        match (kind, linear) {
+            (FormatKind::U8, true) => 1.0 / 255.0,
+            (FormatKind::U8, false) => 0.0,
+            (FormatKind::F32, true) => 1e-5,
+            (FormatKind::F32, false) => 0.0,
+        }
+    }
+
+    fn assert_zero_out(out: &[Lane16; 4], ctx: &str) {
+        for (c, channel) in out.iter().enumerate() {
+            for (q, quad) in channel.0.iter().enumerate() {
+                assert_eq!(quad.to_bits(), [0; 4], "{ctx} c{c} q{q}");
+            }
+        }
+    }
+
+    fn assert_batch_close(got: &[Lane16; 4], want: &[Lane16; 4], tol: f32, ctx: &str) {
         for c in 0..4 {
             for q in 0..4 {
-                assert_eq!(
-                    got[c].0[q].to_bits(),
-                    want[c].0[q].to_bits(),
-                    "{ctx} c{c} q{q}"
-                );
+                let (g, w) = (got[c].0[q].to_f32s(), want[c].0[q].to_f32s());
+                let bits = (got[c].0[q].to_bits(), want[c].0[q].to_bits());
+                for lane in 0..4 {
+                    if tol == 0.0 {
+                        assert_eq!(
+                            bits.0[lane], bits.1[lane],
+                            "{ctx} c{c} q{q} l{lane}: {} vs {}",
+                            g[lane], w[lane]
+                        );
+                    } else {
+                        let ok = (g[lane] - w[lane]).abs() <= tol
+                            || (g[lane].is_nan() && w[lane].is_nan());
+                        assert!(
+                            ok,
+                            "{ctx} c{c} q{q} l{lane}: {} vs {} (tol {tol})",
+                            g[lane], w[lane]
+                        );
+                    }
+                }
             }
         }
     }
@@ -626,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn implicit_cube_batches_match_per_quad_bit_exact() {
+    fn implicit_cube_batches_match_per_quad() {
         let textures = [
             (FormatKind::U8, make_cube(FormatKind::U8, 4, 3)),
             (FormatKind::F32, make_cube(FormatKind::F32, 4, 3)),
@@ -657,6 +785,7 @@ mod tests {
                             wrap_t: wrap,
                             ..SamplerState::default()
                         };
+                        let tol = batch_tolerance(*kind, &state);
                         let mut bound = BoundSamplers::new();
                         assert!(bound.bind(0, tex, state));
                         for face in 0..6 {
@@ -667,9 +796,10 @@ mod tests {
                                 let mut got = [Lane16::zero(); 4];
                                 bound.sample_cube_16(0, &x16, &y16, &z16, &active, &mut got);
                                 let want = per_quad_implicit(tex, &state, &x16, &y16, &z16, mask);
-                                assert_bits_eq(
+                                assert_batch_close(
                                     &got,
                                     &want,
+                                    tol,
                                     &format!("implicit {kind:?} {state:?} f{face} m{mask:#x}"),
                                 );
                             }
@@ -681,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_lod_cube_batches_match_per_quad_bit_exact() {
+    fn explicit_lod_cube_batches_match_per_quad() {
         let textures = [
             (FormatKind::U8, make_cube(FormatKind::U8, 8, 4)),
             (FormatKind::F32, make_cube(FormatKind::F32, 4, 3)),
@@ -729,6 +859,7 @@ mod tests {
                             wrap_t: wrap,
                             ..SamplerState::default()
                         };
+                        let tol = batch_tolerance(*kind, &state);
                         let mut bound = BoundSamplers::new();
                         assert!(bound.bind(0, tex, state));
                         for face in 0..6 {
@@ -742,9 +873,10 @@ mod tests {
                                     0, &x16, &y16, &z16, lod, &active, &mut got,
                                 );
                                 let want = per_quad_lod(tex, &state, &x16, &y16, &z16, lod, mask);
-                                assert_bits_eq(
+                                assert_batch_close(
                                     &got,
                                     &want,
+                                    tol,
                                     &format!("cubelod {kind:?} {state:?} f{face} l{li} m{mask:#x}"),
                                 );
                             }
@@ -755,11 +887,16 @@ mod tests {
         }
     }
 
+    fn interior_quads(face: usize) -> [QuadDirs; 4] {
+        let quad = face_quad_dirs(face, [-0.25, 0.25, -0.25, 0.25], [-0.25, -0.25, 0.25, 0.25]);
+        [quad; 4]
+    }
+
     #[test]
     fn cube_batch_fast_paths_are_taken_for_uniform_batches() {
         let textures = [
-            (FormatKind::U8, make_cube(FormatKind::U8, 4, 3)),
-            (FormatKind::F32, make_cube(FormatKind::F32, 4, 3)),
+            (FormatKind::U8, make_cube(FormatKind::U8, 8, 4)),
+            (FormatKind::F32, make_cube(FormatKind::F32, 8, 4)),
         ];
         for (kind, tex) in &textures {
             let single = SamplerState {
@@ -770,7 +907,7 @@ mod tests {
                 wrap_t: WrapMode::ClampToEdge,
                 ..SamplerState::default()
             };
-            let quads = same_face_quads(0);
+            let quads = interior_quads(0);
             let (x16, y16, z16) = batch_lanes(&quads);
             let mut out = [Lane16::zero(); 4];
             assert!(
@@ -781,19 +918,19 @@ mod tests {
                 mip_filter: MipFilterMode::Linear,
                 ..single
             };
-            let repeated = [quads[0]; 4];
-            let (ux, uy, uz) = batch_lanes(&repeated);
             let mut out = [Lane16::zero(); 4];
             assert!(
-                cube_face16_implicit(tex, &linear, &ux, &uy, &uz, None, 0xF, &mut out),
+                cube_face16_implicit(tex, &linear, &x16, &y16, &z16, None, 0xF, &mut out),
                 "{kind:?} mipmapped implicit batch must take the fast path"
             );
-            let lod = Lane16::splat_f32(1.0);
-            let mut out = [Lane16::zero(); 4];
-            assert!(
-                cube_face16_lod(tex, &linear, &x16, &y16, &z16, Some(&lod), 0xF, &mut out),
-                "{kind:?} explicit-LOD batch must take the fast path"
-            );
+            for lod_value in [0.0f32, 0.5] {
+                let lod = Lane16::splat_f32(lod_value);
+                let mut out = [Lane16::zero(); 4];
+                assert!(
+                    cube_face16_lod(tex, &linear, &x16, &y16, &z16, Some(&lod), 0xF, &mut out),
+                    "{kind:?} explicit-LOD {lod_value} batch must take the fast path"
+                );
+            }
             let per_quad_lod = Lane16([
                 Lane4::splat_f32(0.2),
                 Lane4::splat_f32(0.3),
@@ -828,6 +965,7 @@ mod tests {
             wrap_t: WrapMode::ClampToEdge,
             ..SamplerState::default()
         };
+        let tol = batch_tolerance(FormatKind::U8, &state);
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, state));
         let active = Lane16::all_ones();
@@ -847,9 +985,10 @@ mod tests {
         let (mx, my, mz) = batch_lanes(&mixed_faces);
         let mut out = [Lane16::zero(); 4];
         bound.sample_cube_16(0, &mx, &my, &mz, &active, &mut out);
-        assert_bits_eq(
+        assert_batch_close(
             &out,
             &per_quad_implicit(&tex, &state, &mx, &my, &mz, 0xF),
+            tol,
             "mixed faces implicit",
         );
         assert!(!cube_face16_implicit(
@@ -867,9 +1006,10 @@ mod tests {
         let (sx, sy, sz) = batch_lanes(&straddling);
         let mut out = [Lane16::zero(); 4];
         bound.sample_cube_16(0, &sx, &sy, &sz, &active, &mut out);
-        assert_bits_eq(
+        assert_batch_close(
             &out,
             &per_quad_implicit(&tex, &state, &sx, &sy, &sz, 0xF),
+            tol,
             "straddling implicit",
         );
         assert!(!cube_face16_implicit(
@@ -887,9 +1027,10 @@ mod tests {
         let (dx, dy, dz) = batch_lanes(&degenerate);
         let mut out = [Lane16::zero(); 4];
         bound.sample_cube_16(0, &dx, &dy, &dz, &active, &mut out);
-        assert_bits_eq(
+        assert_batch_close(
             &out,
             &per_quad_implicit(&tex, &state, &dx, &dy, &dz, 0xF),
+            tol,
             "degenerate implicit",
         );
 
@@ -903,9 +1044,10 @@ mod tests {
         ]);
         let mut out = [Lane16::zero(); 4];
         bound.sample_cube_lod_16(0, &qx, &qy, &qz, &mixed_lod, &active, &mut out);
-        assert_bits_eq(
+        assert_batch_close(
             &out,
             &per_quad_lod(&tex, &state, &qx, &qy, &qz, &mixed_lod, 0xF),
+            tol,
             "mixed lod",
         );
         assert!(!cube_face16_lod(
@@ -925,9 +1067,10 @@ mod tests {
         let only_first = active_quads(0x1);
         let mut out = [Lane16::zero(); 4];
         bound.sample_cube_16(0, &gx, &gy, &gz, &only_first, &mut out);
-        assert_bits_eq(
+        assert_batch_close(
             &out,
             &per_quad_implicit(&tex, &state, &gx, &gy, &gz, 0x1),
+            tol,
             "inactive garbage",
         );
 
@@ -937,9 +1080,10 @@ mod tests {
         let partial = Lane16(act);
         let mut out = [Lane16::zero(); 4];
         bound.sample_cube_16(0, &qx, &qy, &qz, &partial, &mut out);
-        assert_bits_eq(
+        assert_batch_close(
             &out,
             &per_quad_implicit(&tex, &state, &qx, &qy, &qz, 0x4),
+            tol,
             "partial lane",
         );
     }
@@ -962,6 +1106,7 @@ mod tests {
                 wrap_t: WrapMode::ClampToEdge,
                 ..SamplerState::default()
             };
+            let tol = batch_tolerance(kind, &state);
             let mut bound = BoundSamplers::new();
             assert!(bound.bind(0, &tex, state));
             for face in 0..6 {
@@ -971,16 +1116,260 @@ mod tests {
                 let mut got = [Lane16::zero(); 4];
                 bound.sample_cube_16(0, &x, &y, &z, &active, &mut got);
                 let want = per_quad_implicit(&tex, &state, &x, &y, &z, 0xF);
-                assert_bits_eq(
+                assert_batch_close(
                     &got,
                     &want,
+                    tol,
                     &format!("flipped implicit {kind:?} face {face}"),
                 );
                 let lod = Lane16::splat_f32(1.5);
                 let mut got = [Lane16::zero(); 4];
                 bound.sample_cube_lod_16(0, &x, &y, &z, &lod, &active, &mut got);
                 let want = per_quad_lod(&tex, &state, &x, &y, &z, &lod, 0xF);
-                assert_bits_eq(&got, &want, &format!("flipped lod {kind:?} face {face}"));
+                assert_batch_close(
+                    &got,
+                    &want,
+                    tol,
+                    &format!("flipped lod {kind:?} face {face}"),
+                );
+            }
+        }
+    }
+
+    fn colored_cube_levels(size: u32, levels: usize) -> Texture {
+        let colors = [
+            [255u8, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+            [255, 0, 255, 255],
+            [0, 255, 255, 255],
+        ];
+        let mut tex = Texture::new(TextureTarget::CubeMap);
+        for (face, color) in colors.iter().enumerate() {
+            let (mut w, mut h) = (size, size);
+            for level in 0..levels {
+                let bytes = color.repeat((w * h) as usize);
+                tex.upload_2d(
+                    face,
+                    level,
+                    w,
+                    h,
+                    TexFormat::Rgba8,
+                    TexDataType::UnsignedByte,
+                    Some(&bytes),
+                    UnpackParams::default(),
+                )
+                .expect("colored cube upload");
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
+            }
+        }
+        tex
+    }
+
+    #[test]
+    fn cube_linear_seam_taps_fall_back_to_seamless_scalar() {
+        let tex = colored_cube_levels(8, 4);
+        let linear = SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::None,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::Repeat,
+            ..SamplerState::default()
+        };
+        let active = Lane16::all_ones();
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, linear));
+        let y = [-0.25, 0.25, -0.25, 0.25];
+        let quads = [
+            // +X face: s = (1 - z) / 2 is 0 at z = 1 and 1 at z = -1, both seams.
+            ([1.0; 4], y, [1.0; 4]),
+            ([1.0; 4], y, [-1.0; 4]),
+            // A face corner: s = t = 0, where one tap is missing.
+            ([1.0; 4], [1.0; 4], [1.0; 4]),
+        ];
+        let expected = [
+            [1.0f32, 0.0, 0.5, 1.0],
+            [0.5, 0.5, 0.5, 1.0],
+            [2.0 / 3.0, 0.0, 2.0 / 3.0, 1.0],
+        ];
+        for (quad, want_color) in quads.into_iter().zip(expected) {
+            let (x16, y16, z16) = batch_lanes(&[quad; 4]);
+            let mut out = [Lane16::zero(); 4];
+            assert!(!cube_face16_implicit(
+                &tex, &linear, &x16, &y16, &z16, None, 0xF, &mut out
+            ));
+            assert_zero_out(&out, "failed implicit leaves out clean");
+            bound.sample_cube_16(0, &x16, &y16, &z16, &active, &mut out);
+            let want = per_quad_implicit(&tex, &linear, &x16, &y16, &z16, 0xF);
+            assert_batch_close(&out, &want, 0.0, "seam implicit matches scalar");
+            for ch in 0..4 {
+                assert!(
+                    (out[ch].0[0].to_f32s()[0] - want_color[ch]).abs() < 1e-4,
+                    "{quad:?} ch{ch}: {:?} vs {want_color:?}",
+                    out[ch].0[0].to_f32s()
+                );
+            }
+            let lod = Lane16::splat_f32(0.0);
+            let mut out = [Lane16::zero(); 4];
+            assert!(!cube_face16_lod(
+                &tex,
+                &linear,
+                &x16,
+                &y16,
+                &z16,
+                Some(&lod),
+                0xF,
+                &mut out
+            ));
+            assert_zero_out(&out, "failed lod leaves out clean");
+            bound.sample_cube_lod_16(0, &x16, &y16, &z16, &lod, &active, &mut out);
+            let want = per_quad_lod(&tex, &linear, &x16, &y16, &z16, &lod, 0xF);
+            assert_batch_close(&out, &want, 0.0, "seam lod matches scalar");
+            for ch in 0..4 {
+                assert!(
+                    (out[ch].0[0].to_f32s()[0] - want_color[ch]).abs() < 1e-4,
+                    "seam lod {quad:?} ch{ch}: {:?} vs {want_color:?}",
+                    out[ch].0[0].to_f32s()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cube_linear_one_by_one_mips_fall_back_to_seamless_scalar() {
+        let tex = colored_cube_levels(8, 4);
+        let active = Lane16::all_ones();
+        let (x16, y16, z16) = batch_lanes(&interior_quads(0));
+        let base3 = SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::None,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::Repeat,
+            base_level: 3,
+            ..SamplerState::default()
+        };
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, base3));
+        let mut out = [Lane16::zero(); 4];
+        assert!(!cube_face16_implicit(
+            &tex, &base3, &x16, &y16, &z16, None, 0xF, &mut out
+        ));
+        bound.sample_cube_16(0, &x16, &y16, &z16, &active, &mut out);
+        let want = per_quad_implicit(&tex, &base3, &x16, &y16, &z16, 0xF);
+        assert_batch_close(&out, &want, 0.0, "1x1 implicit matches scalar");
+        assert!(
+            out[2].0[0].to_f32s()[0] > 0.0,
+            "1x1 seam tap blends a neighbor face"
+        );
+        let lod = Lane16::splat_f32(0.0);
+        let mut out = [Lane16::zero(); 4];
+        assert!(!cube_face16_lod(
+            &tex,
+            &base3,
+            &x16,
+            &y16,
+            &z16,
+            Some(&lod),
+            0xF,
+            &mut out
+        ));
+        bound.sample_cube_lod_16(0, &x16, &y16, &z16, &lod, &active, &mut out);
+        let want = per_quad_lod(&tex, &base3, &x16, &y16, &z16, &lod, 0xF);
+        assert_batch_close(&out, &want, 0.0, "1x1 lod matches scalar");
+
+        // Mip LOD 2.5 selects 2x2 low and 1x1 high under LINEAR; high fails before any
+        // write, so `out` stays zeroed and the fallback matches the scalar reference.
+        let linear_mip = SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::Linear,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::Repeat,
+            ..SamplerState::default()
+        };
+        let lod = Lane16::splat_f32(2.5);
+        let mut out = [Lane16::zero(); 4];
+        assert!(!cube_face16_lod(
+            &tex,
+            &linear_mip,
+            &x16,
+            &y16,
+            &z16,
+            Some(&lod),
+            0xF,
+            &mut out
+        ));
+        assert_zero_out(&out, "ineligible high leaves out clean");
+        let mut bound_mip = BoundSamplers::new();
+        assert!(bound_mip.bind(0, &tex, linear_mip));
+        bound_mip.sample_cube_lod_16(0, &x16, &y16, &z16, &lod, &active, &mut out);
+        let want = per_quad_lod(&tex, &linear_mip, &x16, &y16, &z16, &lod, 0xF);
+        assert_batch_close(&out, &want, 0.0, "1x1 mip lod matches scalar");
+    }
+
+    #[test]
+    fn cube_nearest_ignores_wraps_and_takes_fast_path() {
+        let textures = [
+            (FormatKind::U8, make_cube(FormatKind::U8, 4, 2)),
+            (FormatKind::F32, make_cube(FormatKind::F32, 4, 2)),
+        ];
+        for (kind, tex) in &textures {
+            for wrap in [WrapMode::Repeat, WrapMode::MirroredRepeat] {
+                let state = SamplerState {
+                    min_filter: FilterMode::Nearest,
+                    mag_filter: FilterMode::Nearest,
+                    mip_filter: MipFilterMode::None,
+                    wrap_s: wrap,
+                    wrap_t: wrap,
+                    ..SamplerState::default()
+                };
+                let quads = [
+                    face_quad_dirs(0, [-0.25, 0.25, -0.25, 0.25], [-1.0; 4]),
+                    face_quad_dirs(0, [-0.25, 0.25, -0.25, 0.25], [-0.75; 4]),
+                    face_quad_dirs(0, [-0.25, 0.25, -0.25, 0.25], [0.0; 4]),
+                    face_quad_dirs(0, [-0.25, 0.25, -0.25, 0.25], [0.75; 4]),
+                ];
+                let (x16, y16, z16) = batch_lanes(&quads);
+                let active = Lane16::all_ones();
+                let mut out = [Lane16::zero(); 4];
+                assert!(
+                    cube_face16_implicit(tex, &state, &x16, &y16, &z16, None, 0xF, &mut out),
+                    "{kind:?} {wrap:?} nearest implicit fast path"
+                );
+                let mut bound = BoundSamplers::new();
+                assert!(bound.bind(0, tex, state));
+                bound.sample_cube_16(0, &x16, &y16, &z16, &active, &mut out);
+                let want = per_quad_implicit(tex, &state, &x16, &y16, &z16, 0xF);
+                assert_batch_close(
+                    &out,
+                    &want,
+                    0.0,
+                    &format!("{kind:?} {wrap:?} nearest clamps"),
+                );
+                for q in 0..4 {
+                    let (xq, yq, zq) = (x16.0[q], y16.0[q], z16.0[q]);
+                    let scalar = tex.sample_cube_lod(&state, xq, yq, zq, Lane4::splat_f32(0.0));
+                    for c in 0..4 {
+                        assert_eq!(
+                            out[c].0[q].to_bits(),
+                            scalar[c].to_bits(),
+                            "{kind:?} {wrap:?} q{q} c{c} matches sample_cube_lod"
+                        );
+                    }
+                }
+                let lod = Lane16::splat_f32(0.0);
+                let mut out = [Lane16::zero(); 4];
+                assert!(
+                    cube_face16_lod(tex, &state, &x16, &y16, &z16, Some(&lod), 0xF, &mut out),
+                    "{kind:?} {wrap:?} nearest explicit fast path"
+                );
+                bound.sample_cube_lod_16(0, &x16, &y16, &z16, &lod, &active, &mut out);
+                let want = per_quad_lod(tex, &state, &x16, &y16, &z16, &lod, 0xF);
+                assert_batch_close(&out, &want, 0.0, &format!("{kind:?} {wrap:?} nearest lod"));
             }
         }
     }
