@@ -3442,7 +3442,8 @@ class WebGlContextBase {
 
   #isCurrentProgram(program: WebGLProgram): boolean {
     if (this.#currentProgram === program) return true;
-    if (this.#program === SHADOW_UNKNOWN) {
+    // `SHADOW_UNKNOWN` is `NaN`, so `===` would never trigger the live-binding fallback.
+    if (Number.isNaN(this.#program)) {
       return this.#binding(C1.CURRENT_PROGRAM) === program;
     }
     return false;
