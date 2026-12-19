@@ -918,7 +918,7 @@ mod tests;
 pub(crate) use convert::{f16_to_f32, f32_to_f16};
 #[cfg(test)]
 pub(crate) use convert::u8_int_to_lane;
-pub use bound::{BoundSamplers, CoarseLodSampler, SUPER_QUAD_LOD_BIAS};
+pub use bound::{BoundSamplers, CoarseLodSampler, Grad2DLodSampler, SUPER_QUAD_LOD_BIAS};
 pub use self::compressed::{CompressedBlocks, CompressedFormat};
 pub use sample_u8_pot::{resolve_fast_2d, Fast2DUnit};
 

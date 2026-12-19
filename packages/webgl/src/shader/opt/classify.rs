@@ -214,6 +214,115 @@ pub fn classify_trivial(shader: &mut CompiledShader) {
     }
 }
 
+/// Records the varying UV slot pair when every implicit-LOD sample is one `Sample2D` on
+/// those slots, with no control flow, derivatives, or other implicit-LOD sampler ops.
+#[inline(never)]
+pub(super) fn classify_vrs_uv_slots(shader: &mut CompiledShader) {
+    shader.reflection.vrs_uv_slots = None;
+    if shader.stage != ShaderStage::Fragment {
+        return;
+    }
+    let mut reg_input: Vec<Option<u16>> = vec![None; shader.num_regs];
+    let mut uv: Option<(u16, u16)> = None;
+    for op in &shader.ops {
+        match *op {
+            Op::LoadInput { dst, slot } => {
+                if let Some(entry) = reg_input.get_mut(dst as usize) {
+                    *entry = Some(slot);
+                }
+            }
+            Op::VecLoadInput { dst, slot, count } => {
+                for c in 0..u16::from(count) {
+                    let at = dst.wrapping_add(c) as usize;
+                    if let Some(entry) = reg_input.get_mut(at) {
+                        *entry = Some(slot.wrapping_add(c));
+                    }
+                }
+            }
+            Op::Mov { dst, src } => {
+                let value = reg_input.get(src as usize).copied().flatten();
+                if let Some(entry) = reg_input.get_mut(dst as usize) {
+                    *entry = value;
+                }
+            }
+            Op::VecMov { dst, src, count } => {
+                let count = usize::from(count);
+                if count > 4 {
+                    return;
+                }
+                let mut values = [None; 4];
+                for (c, slot) in values.iter_mut().enumerate().take(count) {
+                    let at = (src as usize).wrapping_add(c);
+                    *slot = reg_input.get(at).copied().flatten();
+                }
+                for (c, &value) in values.iter().enumerate().take(count) {
+                    let at = (dst as usize).wrapping_add(c);
+                    if let Some(entry) = reg_input.get_mut(at) {
+                        *entry = value;
+                    }
+                }
+            }
+            Op::Sample2D { dst, u, v, .. } => {
+                let Some(su) = reg_input.get(u as usize).copied().flatten() else {
+                    return;
+                };
+                let Some(sv) = reg_input.get(v as usize).copied().flatten() else {
+                    return;
+                };
+                match uv {
+                    None => uv = Some((su, sv)),
+                    Some(prev) if prev != (su, sv) => return,
+                    Some(_) => {}
+                }
+                for c in 0..4u16 {
+                    let at = dst.wrapping_add(c) as usize;
+                    if let Some(entry) = reg_input.get_mut(at) {
+                        *entry = None;
+                    }
+                }
+            }
+            Op::SampleCube { .. }
+            | Op::Sample2DArray { .. }
+            | Op::Sample3D { .. }
+            | Op::Sample2DShadow { .. }
+            | Op::SampleCubeShadow { .. }
+            | Op::Sample2DArrayShadow { .. }
+            | Op::DfDx { .. }
+            | Op::DfDy { .. }
+            | Op::Fwidth { .. }
+            | Op::Jump { .. }
+            | Op::LoopPush { .. }
+            | Op::LoopLt { .. }
+            | Op::LoopLtAnd { .. }
+            | Op::LoopEnd { .. }
+            | Op::MaskPush { .. }
+            | Op::IfCmp { .. }
+            | Op::MaskElse { .. }
+            | Op::MaskPop
+            | Op::ExitIf { .. }
+            | Op::ExitIfCmp { .. }
+            | Op::EndIfExit { .. }
+            | Op::StoreRegIndexed { .. } => return,
+            _ => op.for_each_write(|r| {
+                if let Some(entry) = reg_input.get_mut(r as usize) {
+                    *entry = None;
+                }
+            }),
+        }
+    }
+    if let Some((u, v)) = uv {
+        let is_flat = |slot: u16| {
+            shader.reflection.varyings.iter().any(|desc| {
+                desc.flat && slot >= desc.slot_start && slot - desc.slot_start < desc.scalar_count
+            })
+        };
+        if is_flat(u) || is_flat(v) {
+            return;
+        }
+    }
+    shader.reflection.vrs_uv_slots = uv;
+}
+
 /// Recognizes `texture2D(sampler, uv)` written to all four channels from one `Sample2D`.
 pub(super) fn classify_sampled(
     shader: &mut CompiledShader,

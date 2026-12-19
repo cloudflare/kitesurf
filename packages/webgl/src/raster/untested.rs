@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use super::vrs_walk::write_vrs_uv_grad_slot;
 use super::*;
 
 /// Fills `base + dx*x + dy*y` for an affine triangle's varyings. Near-zero gradients
@@ -1142,6 +1143,19 @@ impl<'a> Raster<'a> {
         ];
         let x_origin = u64::from(x_start as u32);
         let tile_y = tile.y;
+        if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
+            let (u, v) = (u_slot as usize, v_slot as usize);
+            let (ux, uy, vx, vy) = (
+                self.batch.affine_dx[u],
+                self.batch.affine_dy[u],
+                self.batch.affine_dx[v],
+                self.batch.affine_dy[v],
+            );
+            self.batch.vrs_du_dx = Lane16::splat_f32(ux);
+            self.batch.vrs_du_dy = Lane16::splat_f32(uy);
+            self.batch.vrs_dv_dx = Lane16::splat_f32(vx);
+            self.batch.vrs_dv_dy = Lane16::splat_f32(vy);
+        }
         let mut qy = y0 & !1;
         while qy < y1 {
             let y_c = qy as f32 + 1.0;
@@ -1297,15 +1311,15 @@ impl<'a> Raster<'a> {
                     let inf = Lane4::splat_f32(f32::INFINITY);
                     if bc1.add(bc2).abs().lt(inf).mask_all() {
                         let s = Lane4::splat_f32(inv_inv_w_const);
-                        Some((bc1.mul(s), bc2.mul(s)))
+                        Some((bc1.mul(s), bc2.mul(s), s))
                     } else {
                         None
                     }
                 } else {
                     None
                 };
-                let (pw1, pw2) = match fast {
-                    Some(pair) => pair,
+                let (pw1, pw2, inv_inv_w) = match fast {
+                    Some(triple) => triple,
                     None => {
                         let raw_inv_w = Lane4::splat_f32(iw0)
                             .add(bc1.mul(Lane4::splat_f32(iw1)))
@@ -1316,7 +1330,7 @@ impl<'a> Raster<'a> {
                             raw_inv_w,
                         );
                         let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w);
-                        (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w))
+                        (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w), inv_inv_w)
                     }
                 };
                 {
@@ -1340,6 +1354,11 @@ impl<'a> Raster<'a> {
                             };
                         }
                     }
+                }
+                if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
+                    write_vrs_uv_grad_slot(
+                        self.batch, tri, src, u_slot, v_slot, slot, pw1, pw2, inv_inv_w, None,
+                    );
                 }
             }
             {
@@ -1447,9 +1466,20 @@ impl<'a> Raster<'a> {
             affine_base,
             affine_dx,
             affine_dy,
+            vrs_du_dx,
+            vrs_du_dy,
+            vrs_dv_dx,
+            vrs_dv_dy,
             ..
         } = &mut *self.batch;
         if lo == 0 && len == 4 {
+            if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
+                let (u, v) = (u_slot as usize, v_slot as usize);
+                vrs_du_dx.0[slot] = Lane4::splat_f32(affine_dx[u]);
+                vrs_du_dy.0[slot] = Lane4::splat_f32(affine_dy[u]);
+                vrs_dv_dx.0[slot] = Lane4::splat_f32(affine_dx[v]);
+                vrs_dv_dy.0[slot] = Lane4::splat_f32(affine_dy[v]);
+            }
             for (((out, &base), &dx), &dy) in fs_in
                 .iter_mut()
                 .zip(affine_base.iter())
@@ -1466,6 +1496,17 @@ impl<'a> Raster<'a> {
             lo <= 2 && hi > 2,
             lo <= 3 && hi > 3,
         ]);
+        if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
+            let (u, v) = (u_slot as usize, v_slot as usize);
+            let ux = Lane4::splat_f32(affine_dx[u]);
+            let uy = Lane4::splat_f32(affine_dy[u]);
+            let vx = Lane4::splat_f32(affine_dx[v]);
+            let vy = Lane4::splat_f32(affine_dy[v]);
+            vrs_du_dx.0[slot] = Lane4::select(keep, ux, vrs_du_dx.0[slot]);
+            vrs_du_dy.0[slot] = Lane4::select(keep, uy, vrs_du_dy.0[slot]);
+            vrs_dv_dx.0[slot] = Lane4::select(keep, vx, vrs_dv_dx.0[slot]);
+            vrs_dv_dy.0[slot] = Lane4::select(keep, vy, vrs_dv_dy.0[slot]);
+        }
         for (((out, &base), &dx), &dy) in fs_in
             .iter_mut()
             .zip(affine_base.iter())

@@ -153,6 +153,63 @@ fn pick_cov_lane(w1: Lane4, w2: Lane4, bits: u32) -> (f32, f32) {
     (pick_lane_f32(w1, idx), pick_lane_f32(w2, idx))
 }
 
+/// Writes one varying UV pair's analytic screen-space gradients for `slot`, merging with the
+/// previous lanes through `keep` when the slot is partially staged.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_vrs_uv_grad_slot(
+    batch: &mut Batch,
+    tri: &PreparedTri,
+    src: &[f32],
+    u_slot: u16,
+    v_slot: u16,
+    slot: usize,
+    pw1: Lane4,
+    pw2: Lane4,
+    inv_inv_w: Lane4,
+    keep: Option<Lane4>,
+) {
+    let edges = tri.edges();
+    let inv_area = tri.inv_area;
+    let dw1_dx = edges[2].a * inv_area;
+    let dw1_dy = edges[2].b * inv_area;
+    let dw2_dx = edges[0].a * inv_area;
+    let dw2_dy = edges[0].b * inv_area;
+    let iw = tri.inv_w;
+    let diw_dx = Lane4::splat_f32((iw[1] - iw[0]) * dw1_dx + (iw[2] - iw[0]) * dw2_dx);
+    let diw_dy = Lane4::splat_f32((iw[1] - iw[0]) * dw1_dy + (iw[2] - iw[0]) * dw2_dy);
+    let grad = |s: u16| -> Option<(Lane4, Lane4)> {
+        let base = usize::from(s) * 3;
+        let Some(&[_, d1, d2]) = src.get(base..base + 3) else {
+            return None;
+        };
+        let delta = Lane4::splat_f32(d1)
+            .mul(pw1)
+            .add(Lane4::splat_f32(d2).mul(pw2));
+        let dn_dx = Lane4::splat_f32(d1 * dw1_dx + d2 * dw2_dx);
+        let dn_dy = Lane4::splat_f32(d1 * dw1_dy + d2 * dw2_dy);
+        let dx = inv_inv_w.mul(dn_dx.sub(delta.mul(diw_dx)));
+        let dy = inv_inv_w.mul(dn_dy.sub(delta.mul(diw_dy)));
+        Some((dx, dy))
+    };
+    let Some((u_dx, u_dy)) = grad(u_slot) else {
+        return;
+    };
+    let Some((v_dx, v_dy)) = grad(v_slot) else {
+        return;
+    };
+    let (mut u_dx, mut u_dy, mut v_dx, mut v_dy) = (u_dx, u_dy, v_dx, v_dy);
+    if let Some(mask) = keep {
+        u_dx = Lane4::select(mask, u_dx, batch.vrs_du_dx.0[slot]);
+        u_dy = Lane4::select(mask, u_dy, batch.vrs_du_dy.0[slot]);
+        v_dx = Lane4::select(mask, v_dx, batch.vrs_dv_dx.0[slot]);
+        v_dy = Lane4::select(mask, v_dy, batch.vrs_dv_dy.0[slot]);
+    }
+    batch.vrs_du_dx.0[slot] = u_dx;
+    batch.vrs_du_dy.0[slot] = u_dy;
+    batch.vrs_dv_dx.0[slot] = v_dx;
+    batch.vrs_dv_dy.0[slot] = v_dy;
+}
+
 impl<'a> Raster<'a> {
     /// Covered interior super-quad with depth and SIMD early-Z: every sub-quad is inside the
     /// triangle box, so coverage is fixed and the four sub-quads share two row edge terms.
@@ -862,15 +919,15 @@ impl<'a> Raster<'a> {
             let inf = Lane4::splat_f32(f32::INFINITY);
             if bc1.add(bc2).abs().lt(inf).mask_all() {
                 let inv_inv_w = Lane4::splat_f32(inv_inv_w_const);
-                Some((bc1.mul(inv_inv_w), bc2.mul(inv_inv_w)))
+                Some((bc1.mul(inv_inv_w), bc2.mul(inv_inv_w), inv_inv_w))
             } else {
                 None
             }
         } else {
             None
         };
-        let (pw1, pw2) = match fast {
-            Some(pair) => pair,
+        let (pw1, pw2, inv_inv_w) = match fast {
+            Some(triple) => triple,
             None => {
                 let iw = tri.inv_w;
                 let raw_inv_w = Lane4::splat_f32(iw[0])
@@ -884,7 +941,7 @@ impl<'a> Raster<'a> {
                     raw_inv_w,
                 );
                 let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w);
-                (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w))
+                (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w), inv_inv_w)
             }
         };
         let zt = tri.z;
@@ -894,6 +951,11 @@ impl<'a> Raster<'a> {
             .add(Lane4::splat_f32(tri.depth_bias));
         self.batch.vrs_stage_len = 0;
         if lo == 0 && len == 4 {
+            if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
+                write_vrs_uv_grad_slot(
+                    self.batch, tri, src, u_slot, v_slot, slot, pw1, pw2, inv_inv_w, None,
+                );
+            }
             for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
                 let [a, d1, d2] = v else { continue };
                 out.0[slot] = Lane4::splat_f32(*a)
@@ -909,6 +971,20 @@ impl<'a> Raster<'a> {
             lo <= 2 && hi > 2,
             lo <= 3 && hi > 3,
         ]);
+        if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
+            write_vrs_uv_grad_slot(
+                self.batch,
+                tri,
+                src,
+                u_slot,
+                v_slot,
+                slot,
+                pw1,
+                pw2,
+                inv_inv_w,
+                Some(keep),
+            );
+        }
         for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
             let [a, d1, d2] = v else { continue };
             let val = Lane4::splat_f32(*a)
@@ -936,15 +1012,15 @@ impl<'a> Raster<'a> {
             let inf = Lane4::splat_f32(f32::INFINITY);
             if bc1.add(bc2).abs().lt(inf).mask_all() {
                 let inv_inv_w = Lane4::splat_f32(inv_inv_w_const);
-                Some((bc1.mul(inv_inv_w), bc2.mul(inv_inv_w)))
+                Some((bc1.mul(inv_inv_w), bc2.mul(inv_inv_w), inv_inv_w))
             } else {
                 None
             }
         } else {
             None
         };
-        let (pw1, pw2) = match fast {
-            Some(pair) => pair,
+        let (pw1, pw2, inv_inv_w) = match fast {
+            Some(triple) => triple,
             None => {
                 let iw = tri.inv_w;
                 let raw_inv_w = Lane4::splat_f32(iw[0])
@@ -956,7 +1032,7 @@ impl<'a> Raster<'a> {
                     raw_inv_w,
                 );
                 let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w);
-                (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w))
+                (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w), inv_inv_w)
             }
         };
         let zt = tri.z;
@@ -967,6 +1043,11 @@ impl<'a> Raster<'a> {
         self.batch.vrs_stage_len = 0;
         let flat_mask = self.ctx.flat_mask;
         if lo == 0 && len == 4 {
+            if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
+                write_vrs_uv_grad_slot(
+                    self.batch, tri, src, u_slot, v_slot, slot, pw1, pw2, inv_inv_w, None,
+                );
+            }
             for (i, (v, out)) in src
                 .chunks_exact(3)
                 .zip(self.batch.fs_in.iter_mut())
@@ -990,6 +1071,20 @@ impl<'a> Raster<'a> {
             lo <= 2 && hi > 2,
             lo <= 3 && hi > 3,
         ]);
+        if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
+            write_vrs_uv_grad_slot(
+                self.batch,
+                tri,
+                src,
+                u_slot,
+                v_slot,
+                slot,
+                pw1,
+                pw2,
+                inv_inv_w,
+                Some(keep),
+            );
+        }
         for (i, (v, out)) in src
             .chunks_exact(3)
             .zip(self.batch.fs_in.iter_mut())
@@ -1016,6 +1111,13 @@ impl<'a> Raster<'a> {
         let lo = start & 3;
         let hi = lo + len;
         if lo == 0 && len == 4 {
+            if self.vrs_uv_slots.is_some() {
+                let zero = Lane4::zero();
+                self.batch.vrs_du_dx.0[slot] = zero;
+                self.batch.vrs_du_dy.0[slot] = zero;
+                self.batch.vrs_dv_dx.0[slot] = zero;
+                self.batch.vrs_dv_dy.0[slot] = zero;
+            }
             for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
                 let [a, _, _] = v else { continue };
                 out.0[slot] = Lane4::splat_bits(a.to_bits());
@@ -1028,6 +1130,18 @@ impl<'a> Raster<'a> {
             lo <= 2 && hi > 2,
             lo <= 3 && hi > 3,
         ]);
+        if self.vrs_uv_slots.is_some() {
+            let zero = Lane4::zero();
+            let b = &mut *self.batch;
+            let du_dx = b.vrs_du_dx.0[slot];
+            let du_dy = b.vrs_du_dy.0[slot];
+            let dv_dx = b.vrs_dv_dx.0[slot];
+            let dv_dy = b.vrs_dv_dy.0[slot];
+            b.vrs_du_dx.0[slot] = Lane4::select(keep, zero, du_dx);
+            b.vrs_du_dy.0[slot] = Lane4::select(keep, zero, du_dy);
+            b.vrs_dv_dx.0[slot] = Lane4::select(keep, zero, dv_dx);
+            b.vrs_dv_dy.0[slot] = Lane4::select(keep, zero, dv_dy);
+        }
         for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
             let [a, _, _] = v else { continue };
             let val = Lane4::splat_bits(a.to_bits());

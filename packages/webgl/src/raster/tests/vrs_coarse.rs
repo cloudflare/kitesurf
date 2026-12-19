@@ -236,7 +236,10 @@ pub(super) fn vrs_coarse_scene(w: u32, h: u32) -> (CompiledProgram, Texture, Dra
 precision highp float;
 uniform sampler2D u_tex;
 varying vec2 v_uv;
-void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb * 0.75, 1.0); }
+void main() {
+    vec2 uv = v_uv + vec2(v_uv.y * 0.01, 0.0);
+    gl_FragColor = vec4(texture2D(u_tex, uv).rgb * 0.75, 1.0);
+}
 "#;
     let prog = program(VS_UV, FS_TEX);
     assert!(prog.fs.reflection.trivial.is_none(), "must use the VM path");
@@ -450,6 +453,191 @@ pub(super) fn vrs_coarse_mixes_small_and_large_triangles_in_one_tile() {
         "the large triangles must still take the coarse walk"
     );
     assert_vrs_parity(&exact, &vrs, 34.0);
+}
+
+/// Axis-aligned `size`-pixel quad at screen `(x0, y0)` with per-corner clip `w` and UVs, as
+/// two triangles in `[TL, TR, BR, BL]` corner order.
+#[allow(clippy::too_many_arguments)]
+fn uv_span_quad(
+    x0: f32,
+    y0: f32,
+    size: f32,
+    w: u32,
+    h: u32,
+    ws: [f32; 4],
+    uv: [(f32, f32); 4],
+) -> [ClipVertex; 6] {
+    let corners = [
+        (x0, y0),
+        (x0 + size, y0),
+        (x0 + size, y0 + size),
+        (x0, y0 + size),
+    ];
+    let vert = |i: usize| {
+        let (sx, sy) = corners[i];
+        let wc = ws[i];
+        varying(
+            clip_sx(sx, w) * wc,
+            clip_sy(sy, h) * wc,
+            0.0,
+            wc,
+            &[uv[i].0, uv[i].1],
+        )
+    };
+    let (tl, tr, br, bl) = (vert(0), vert(1), vert(2), vert(3));
+    [tl, tr, br, tl, br, bl]
+}
+
+/// Renders one triangle draw and returns the target plus VRS quad and sub-quad counts.
+#[allow(clippy::too_many_arguments)]
+fn render_tight_vrs(
+    prog: &CompiledProgram,
+    st: &DrawState,
+    verts: &[ClipVertex],
+    w: u32,
+    h: u32,
+    vrs: bool,
+    samplers: &dyn TextureSampler,
+) -> (RenderTarget, usize, usize) {
+    let mut t = target(w, h);
+    let mut raster = Rasterizer::new();
+    raster.set_vrs_2x2(vrs);
+    let mut vm = ShaderVm::new();
+    raster.draw_primitives(
+        PrimitiveMode::Triangles,
+        verts,
+        prog,
+        &[],
+        samplers,
+        st,
+        &mut t,
+        &mut vm,
+    );
+    (t, raster.vrs_quads_pushed, raster.vrs_sub_quads)
+}
+
+/// A mipmapped `texture2D(u_tex, v_uv)` shader on one varying UV pair keeps tight 2x2 VRS
+/// (no coarse sub-quads) on small and large perspective and affine triangles.
+#[test]
+pub(super) fn vrs_varying_uv_uses_tight_vrs_and_matches_exact_mips() {
+    const FS_TIGHT: &str = r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb * 0.75, 1.0); }
+"#;
+    let prog = program(VS_UV, FS_TIGHT);
+    assert_eq!(prog.fs.reflection.vrs_uv_slots, Some((0, 1)));
+    assert!(prog.fs.reflection.trivial.is_none(), "must use the VM path");
+    let tex = rgba_texture(128, 128, true);
+    let bound = coarse_samplers(&tex);
+    let (w, h) = (32u32, 32u32);
+    let uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    let cases = [
+        ("small affine", 8.0, 8.0, 6.0, [1.0, 1.0, 1.0, 1.0]),
+        ("large affine", 0.0, 0.0, 32.0, [1.0, 1.0, 1.0, 1.0]),
+        ("small perspective", 8.0, 8.0, 6.0, [1.0, 2.0, 3.0, 1.5]),
+        ("large perspective", 0.0, 0.0, 32.0, [1.0, 2.0, 3.0, 1.5]),
+    ];
+    for (name, x0, y0, size, ws) in cases {
+        let verts = uv_span_quad(x0, y0, size, w, h, ws, uv);
+        for depth_tested in [true, false] {
+            let mut st = state(w, h);
+            if depth_tested {
+                st.depth = depth_state();
+            }
+            let (exact, exact_pushed, exact_sub) =
+                render_tight_vrs(&prog, &st, &verts, w, h, false, &bound);
+            assert_eq!(
+                exact_pushed, 0,
+                "{name} depth_tested={depth_tested}: exact path pushed VRS quads"
+            );
+            assert_eq!(
+                exact_sub, 0,
+                "{name} depth_tested={depth_tested}: exact sub-quads"
+            );
+            let (vrs, pushed, sub) = render_tight_vrs(&prog, &st, &verts, w, h, true, &bound);
+            assert!(
+                pushed > 0,
+                "{name} depth_tested={depth_tested}: no VRS quads pushed"
+            );
+            assert_eq!(
+                sub, 0,
+                "{name} depth_tested={depth_tested}: coarse VRS ran instead of tight VRS"
+            );
+            assert_vrs_parity(&exact, &vrs, 34.0);
+        }
+    }
+}
+
+/// Negative control: a computed UV, two distinct varying UVs, a cube lookup, and a flat UV
+/// varying all decline the analytic gradient path.
+#[test]
+pub(super) fn vrs_uv_slots_rejects_computed_multi_uv_and_cube() {
+    const FS_COMPUTED: &str = r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv * 2.0).rgb, 1.0); }
+"#;
+    assert_eq!(program(VS_UV, FS_COMPUTED).fs.reflection.vrs_uv_slots, None);
+
+    const VS_TWO: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec2 a_uv;
+varying vec2 v_uv0;
+varying vec2 v_uv1;
+void main() {
+    v_uv0 = a_uv;
+    v_uv1 = a_uv * 0.5;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"#;
+    const FS_TWO: &str = r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec2 v_uv0;
+varying vec2 v_uv1;
+void main() {
+    vec3 a = texture2D(u_tex, v_uv0).rgb;
+    vec3 b = texture2D(u_tex, v_uv1).rgb;
+    gl_FragColor = vec4(a + b, 1.0);
+}
+"#;
+    assert_eq!(program(VS_TWO, FS_TWO).fs.reflection.vrs_uv_slots, None);
+
+    const VS_CUBE: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec3 a_dir;
+varying vec3 v_dir;
+void main() { v_dir = a_dir; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+    const FS_CUBE: &str = r#"
+precision highp float;
+uniform samplerCube u_cube;
+varying vec3 v_dir;
+void main() { gl_FragColor = textureCube(u_cube, v_dir); }
+"#;
+    assert_eq!(program(VS_CUBE, FS_CUBE).fs.reflection.vrs_uv_slots, None);
+
+    const VS_FLAT: &str = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+in vec2 a_uv;
+flat out vec2 v_uv;
+void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+    const FS_FLAT: &str = r#"#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+flat in vec2 v_uv;
+out vec4 fragColor;
+void main() { fragColor = texture(u_tex, v_uv); }
+"#;
+    let flat = compile_and_link(VS_FLAT, FS_FLAT, GlApi::WebGl2, &[]).expect("flat links");
+    assert_eq!(flat.fs.reflection.vrs_uv_slots, None);
 }
 
 /// Throughput probe for the mipmapped textured + `SRC_ALPHA` blend shape: exact versus

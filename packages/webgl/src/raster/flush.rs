@@ -443,18 +443,35 @@ impl<'a> Raster<'a> {
         if let Some(kernel) = self.native_kernel {
             if !matches!(kernel, NativeFragKernel::DepthOnly) && !kernel.uses_discard() {
                 let ctx = self.ctx;
-                let coarse =
-                    (self.vrs && self.vrs_coarse).then(|| CoarseLodSampler::new(ctx.samplers));
-                let samplers: &dyn TextureSampler = match &coarse {
-                    Some(coarse) => coarse,
-                    None => ctx.samplers,
-                };
+                let use_grad = self.vrs && self.vrs_uv_slots.is_some();
+                let use_coarse = self.vrs && self.vrs_coarse;
                 let Batch {
                     fs_in,
                     outs,
                     tape_regs,
+                    vrs_du_dx,
+                    vrs_du_dy,
+                    vrs_dv_dx,
+                    vrs_dv_dy,
                     ..
                 } = &mut *self.batch;
+                let grad = if use_grad {
+                    Some(Grad2DLodSampler::new(
+                        ctx.samplers,
+                        vrs_du_dx,
+                        vrs_du_dy,
+                        vrs_dv_dx,
+                        vrs_dv_dy,
+                    ))
+                } else {
+                    None
+                };
+                let coarse = use_coarse.then(|| CoarseLodSampler::new(ctx.samplers));
+                let samplers: &dyn TextureSampler = match (&grad, &coarse) {
+                    (Some(grad), _) => grad,
+                    (None, Some(coarse)) => coarse,
+                    (None, None) => ctx.samplers,
+                };
                 if kernel.eval_color(
                     fs_in.as_slice(),
                     ctx.fs_uniforms,
@@ -479,13 +496,9 @@ impl<'a> Raster<'a> {
         let ctx = self.ctx;
         // A coarse VRS batch packs 4x4 super-quad centres, so implicit LOD needs the -1 bias
         // and an explicit derivative must halve its two-pixel lane difference.
-        let coarse = (self.vrs && self.vrs_coarse).then(|| CoarseLodSampler::new(ctx.samplers));
-        self.vm
-            .set_deriv_scale(if coarse.is_some() { 0.5 } else { 1.0 });
-        let samplers: &dyn TextureSampler = match &coarse {
-            Some(coarse) => coarse,
-            None => ctx.samplers,
-        };
+        let use_grad = self.vrs && self.vrs_uv_slots.is_some();
+        let use_coarse = self.vrs && self.vrs_coarse;
+        self.vm.set_deriv_scale(if use_coarse { 0.5 } else { 1.0 });
         let mask = ctx.builtin_mask;
         if mask != 0 {
             if mask & (1 << builtin_id::FRAG_COORD_X) != 0 {
@@ -515,18 +528,39 @@ impl<'a> Raster<'a> {
                 self.batch.builtins.point_coord_y = Lane16(self.batch.pc_y);
             }
         }
-        if !self.vm_ready {
-            self.vm
-                .init_draw(&ctx.program.fs, ctx.fs_uniforms, samplers);
-            self.vm_ready = true;
-        }
         let Batch {
             fs_in,
             outs,
             builtins,
             zero_builtins,
+            vrs_du_dx,
+            vrs_du_dy,
+            vrs_dv_dx,
+            vrs_dv_dy,
             ..
         } = &mut *self.batch;
+        let grad = if use_grad {
+            Some(Grad2DLodSampler::new(
+                ctx.samplers,
+                vrs_du_dx,
+                vrs_du_dy,
+                vrs_dv_dx,
+                vrs_dv_dy,
+            ))
+        } else {
+            None
+        };
+        let coarse = use_coarse.then(|| CoarseLodSampler::new(ctx.samplers));
+        let samplers: &dyn TextureSampler = match (&grad, &coarse) {
+            (Some(grad), _) => grad,
+            (None, Some(coarse)) => coarse,
+            (None, None) => ctx.samplers,
+        };
+        if !self.vm_ready {
+            self.vm
+                .init_draw(&ctx.program.fs, ctx.fs_uniforms, samplers);
+            self.vm_ready = true;
+        }
         // A shader with no builtin load never reads the table, so the cached zero copy is free.
         let table: &FragmentBuiltins = if mask != 0 { builtins } else { zero_builtins };
         let alive = self.vm.exec_fragment(

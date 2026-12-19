@@ -606,11 +606,24 @@ impl<'a> Raster<'a> {
                 && !ctx.frag_depth
                 && (fast_opaque || opaque_untested || blend_fast != BlendFastKind::None))
                 || (f32_single && (f32_opaque || f32_additive)));
-        // A mipmapped or dual-filter sampler derives its LOD from lane spacing, so those draws
-        // pack as 4x4 super-quads of 2-pixel-spaced centres; every other draw keeps the tight
-        // 16-independent-quad packing with no helper lanes.
+        // A mipmapped draw whose `Sample2D` calls all read one varying UV pair computes analytic
+        // per-lane LOD and stays on tight 2x2 VRS; any other mipmapped or dual-filter draw packs
+        // as 4x4 super-quads of 2-pixel-spaced centres.
+        let vrs_uv_slots = if vrs && cache.is_some() && ctx.samplers.any_mip_or_dual_filter() {
+            ctx.program.fs.reflection.vrs_uv_slots.filter(|&(u, v)| {
+                let (us, vs) = (usize::from(u), usize::from(v));
+                us < ctx.vary_stride
+                    && vs < ctx.vary_stride
+                    && us < 64
+                    && vs < 64
+                    && (ctx.flat_mask & ((1u64 << us) | (1u64 << vs))) == 0
+            })
+        } else {
+            None
+        };
         let vrs_coarse = vrs
             && cache.is_some()
+            && vrs_uv_slots.is_none()
             && !matches!(
                 ctx.state.depth.func,
                 CompareFunc::Equal | CompareFunc::Greater | CompareFunc::Gequal
@@ -668,6 +681,7 @@ impl<'a> Raster<'a> {
             line_batch,
             vrs,
             vrs_coarse,
+            vrs_uv_slots,
             #[cfg(test)]
             store_rows_written: 0,
             #[cfg(test)]

@@ -24,7 +24,7 @@ use crate::target::{
     blend_rgba, stencil_test, stencil_write, BlendEquation, BlendFactor, BlendState, ColorFormat,
     ColorPlane, CompareFunc, Rect, RenderTarget, StencilFace, StencilOp,
 };
-use crate::texture::{CoarseLodSampler, Fast2DUnit};
+use crate::texture::{CoarseLodSampler, Fast2DUnit, Grad2DLodSampler};
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
@@ -328,6 +328,11 @@ struct Batch {
     /// Flat VRS quad index of the first staged lane and how many lanes are staged.
     vrs_stage_start: usize,
     vrs_stage_len: usize,
+    /// Per-lane analytic screen-space UV gradients for tight 2x2 VRS mipmap LOD.
+    vrs_du_dx: Lane16,
+    vrs_du_dy: Lane16,
+    vrs_dv_dx: Lane16,
+    vrs_dv_dy: Lane16,
     fs_in: Vec<Lane16>,
     /// Fragment outputs: `MAX_MRT_OUTPUTS` color vec4s plus the depth vec4 at index 4.
     outs: [[Lane16; 4]; MAX_OUTS],
@@ -591,6 +596,8 @@ struct Raster<'a> {
     /// True when VRS packs 4x4 super-quads whose lanes are 2 pixels apart, so implicit-LOD
     /// samplers apply the coarse bias.
     vrs_coarse: bool,
+    /// Varying UV slot pair for analytic gradient LOD under tight 2x2 VRS, when eligible.
+    vrs_uv_slots: Option<(u16, u16)>,
     /// Test-only: plane rows this draw stored, proving the dirty-row elision.
     #[cfg(test)]
     store_rows_written: usize,

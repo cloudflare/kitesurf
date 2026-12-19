@@ -145,6 +145,85 @@ impl TextureSampler for BoundSamplers<'_> {
         self.sample_2d_16_at(sampler, u, v, active, out, 0.0);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn sample_2d_grad_16(
+        &self,
+        sampler: u8,
+        u: &Lane16,
+        v: &Lane16,
+        du_dx: &Lane16,
+        du_dy: &Lane16,
+        dv_dx: &Lane16,
+        dv_dy: &Lane16,
+        active: &Lane16,
+        out: &mut [Lane16; 4],
+    ) {
+        let qm = active_mask_clear(active, out);
+        if qm == 0 {
+            return;
+        }
+        let Some((tex, state)) = self.get(sampler) else {
+            let black = opaque_black();
+            for q in 0..4 {
+                if qm & (1 << q) != 0 {
+                    write_quad_into(out, q, black);
+                }
+            }
+            return;
+        };
+        if state.mip_filter == MipFilterMode::None && state.min_filter == state.mag_filter {
+            sample_2d_16_bound(tex, state, u, v, active, out);
+            swizzle_depth_16(out, tex.depth_red_only(state));
+            return;
+        }
+        let (w, h) = tex.sampled_base_dims(0, state);
+        if w == 0 || h == 0 {
+            let black = opaque_black();
+            for q in 0..4 {
+                if qm & (1 << q) != 0 {
+                    write_quad_into(out, q, black);
+                }
+            }
+            return;
+        }
+        let zero = Lane4::zero();
+        let wf = Lane4::splat_f32(w as f32);
+        let hf = Lane4::splat_f32(h as f32);
+        let mag_rho_sq = Lane4::splat_f32(state.mag_rho_sq());
+        let mut magnified = true;
+        let mut rho_sq = [zero; 4];
+        for (q, slot) in rho_sq.iter_mut().enumerate() {
+            if qm & (1 << q) == 0 {
+                continue;
+            }
+            let ux = du_dx.0[q].mul(wf);
+            let vx = dv_dx.0[q].mul(hf);
+            let uy = du_dy.0[q].mul(wf);
+            let vy = dv_dy.0[q].mul(hf);
+            let r = ux.mul(ux).add(vx.mul(vx)).max(uy.mul(uy).add(vy.mul(vy)));
+            let valid = r.sub(r).eq(zero).and(r.ge(zero));
+            let r = Lane4::select(valid, r, zero);
+            magnified &= r.le(mag_rho_sq).mask_all();
+            *slot = r;
+        }
+        if state.base_level == 0 && state.min_lod <= 0.0 && magnified {
+            self.sample_2d_lod_16_raw(sampler, u, v, &Lane16::zero(), active, out);
+            self.swizzle_depth_unit(sampler, out);
+            return;
+        }
+        let min_pos = Lane4::splat_f32(f32::MIN_POSITIVE);
+        let half = Lane4::splat_f32(0.5);
+        let bias = Lane4::splat_f32(state.lod_bias);
+        for (q, slot) in rho_sq.iter_mut().enumerate() {
+            if qm & (1 << q) != 0 {
+                *slot = slot.max(min_pos).log2().mul(half).add(bias);
+            }
+        }
+        let lod = Lane16(rho_sq);
+        self.sample_2d_lod_16_raw(sampler, u, v, &lod, active, out);
+        self.swizzle_depth_unit(sampler, out);
+    }
+
     fn fast_2d_unit(&self, sampler: u8) -> Option<Fast2DUnit<'_>> {
         let (tex, state) = self.get(sampler)?;
         resolve_fast_2d(tex, state)

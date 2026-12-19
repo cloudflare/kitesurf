@@ -1075,6 +1075,7 @@ impl Compiler {
                 100
             },
             invariant_builtins: self.invariant_builtins,
+            vrs_uv_slots: None,
         }
     }
 

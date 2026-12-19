@@ -457,6 +457,7 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     let loaded = loaded_builtin_mask(&shader.setup_ops) | loaded_builtin_mask(&shader.ops);
     shader.reflection.builtin_mask |= loaded;
     classify_trivial(&mut shader);
+    classify_vrs_uv_slots(&mut shader);
     // Stage transfers are packed last: `link` and `classify_trivial` read the scalar forms, and
     // allocation must see the registers before they are folded into one range.
     pack_stage_transfers(&mut shader);
