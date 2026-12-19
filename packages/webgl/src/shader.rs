@@ -146,6 +146,7 @@ mod integration_tests {
         .expect("upload");
         let mut samplers = BoundSamplers {
             units: [None; ir::MAX_SAMPLERS],
+            plans: [None; ir::MAX_SAMPLERS],
         };
         samplers.units[0] = Some((&tex, tex.sampler));
         let mut fs_uniforms = vec![0.0f32; prog.fs_uniform_f32s as usize];

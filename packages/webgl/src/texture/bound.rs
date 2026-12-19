@@ -5,10 +5,43 @@
 use super::cube_face16::CUBE_FACE16_BATCH;
 use super::*;
 
+/// Unit-level 2D sampler dispatch metadata resolved once at bind time.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sampler2DPlan<'a> {
+    pub(super) levels: &'a [MipLevel],
+    pub(super) dims: (u32, u32),
+    pub(super) single: bool,
+    pub(super) min_mag_equal: bool,
+    pub(super) pot: bool,
+    pub(super) srgb: bool,
+    pub(super) kind: Option<GatherKind>,
+}
+
+impl<'a> Sampler2DPlan<'a> {
+    pub(super) fn resolve(tex: &'a Texture, state: &SamplerState) -> Option<Self> {
+        let (levels, dims) = tex.level_window(0, state)?;
+        let (w, h) = dims;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let first = levels.first()?;
+        Some(Self {
+            levels,
+            dims,
+            single: state.mip_filter == MipFilterMode::None || levels.len() <= 1,
+            min_mag_equal: state.min_filter == state.mag_filter,
+            pot: first.width.is_power_of_two() && first.height.is_power_of_two(),
+            srgb: levels.iter().any(|level| level.is_srgb()),
+            kind: any_fast_level(first, state).map(|level| level.kind()),
+        })
+    }
+}
+
 /// Up to `MAX_SAMPLERS` bound textures and their sampler state.
 #[derive(Debug)]
 pub struct BoundSamplers<'a> {
     pub units: [Option<(&'a Texture, SamplerState)>; MAX_SAMPLERS],
+    pub(crate) plans: [Option<Sampler2DPlan<'a>>; MAX_SAMPLERS],
 }
 
 /// Implicit-LOD offset for a 4x4 super-quad: its four lane centres are 2 pixels apart, so
@@ -58,15 +91,27 @@ pub(super) fn sample_2d_16_bound(
     active: &Lane16,
     out: &mut [Lane16; 4],
 ) {
-    let Some((levels, dims)) = tex.level_window(0, state) else {
+    let Some(plan) = Sampler2DPlan::resolve(tex, state) else {
         fill_missing(active, out);
         return;
     };
-    let (w, h) = dims;
-    if w == 0 || h == 0 {
-        fill_missing(active, out);
-        return;
-    }
+    sample_2d_16_bound_plan(tex, state, &plan, u, v, active, out);
+}
+
+/// Pre-resolved 16-wide implicit-LOD 2D sampler body.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sample_2d_16_bound_plan(
+    _tex: &Texture,
+    state: &SamplerState,
+    plan: &Sampler2DPlan<'_>,
+    u: &Lane16,
+    v: &Lane16,
+    active: &Lane16,
+    out: &mut [Lane16; 4],
+) {
+    let levels = plan.levels;
+    let (w, h) = plan.dims;
     let Some(level) = levels.first() else {
         fill_missing(active, out);
         return;
@@ -82,63 +127,25 @@ pub(super) fn sample_2d_16_bound(
         clear_inactive_mask(qm, out);
         qm
     };
-    // Without a mip filter, or with one level, only the base level is reachable.
-    let single = state.mip_filter == MipFilterMode::None || levels.len() <= 1;
     // One level and matching filters take the widest kernel; any mip-filtered batch on a
     // level with a kernel goes to the batched mip sampler, which picks the level per quad.
-    if single && state.min_filter == state.mag_filter {
+    if plan.single && plan.min_mag_equal {
         let filter = state.min_filter;
-        if !level.is_srgb() {
-            if let Some(pot) = pot_u8_linear(level, state) {
+        if let Some(kind) = plan.kind {
+            if let Some(fast) = fast_level(kind, level, state) {
                 let v_flipped;
-                let v = if level.y_flipped() {
+                let v = if matches!(fast, FastLevel::Pot(_)) && level.y_flipped() {
                     v_flipped = Lane16::splat_f32(1.0).sub(*v);
                     &v_flipped
                 } else {
                     v
                 };
-                match filter {
-                    FilterMode::Linear => sample_u8_linear_pot_4quads(
-                        pot.pixels, pot.w, pot.h, pot.ws, pot.wt, u, v, qm, out,
-                    ),
-                    FilterMode::Nearest => sample_u8_nearest_pot_4quads(
-                        pot.pixels, pot.w, pot.h, pot.ws, pot.wt, u, v, qm, out,
-                    ),
-                }
+                fast.quads(filter, u, v, qm, out);
                 return;
             }
-            if let Some(npot) = npot_u8_linear(level, state) {
-                match filter {
-                    FilterMode::Linear => sample_u8_linear_npot_4quads(
-                        npot.pixels,
-                        npot.w,
-                        npot.h,
-                        npot.ws,
-                        npot.wt,
-                        u,
-                        v,
-                        qm,
-                        out,
-                    ),
-                    FilterMode::Nearest => sample_u8_nearest_npot_4quads(
-                        npot.pixels,
-                        npot.w,
-                        npot.h,
-                        npot.ws,
-                        npot.wt,
-                        u,
-                        v,
-                        qm,
-                        out,
-                    ),
-                }
-                return;
-            }
-            if let Some(packed) = packed_level(level, state.wrap_s, state.wrap_t) {
-                packed.quads(filter, u, v, qm, out);
-                return;
-            }
-        } else if sample_srgb_u8_level_4quads(level, state, filter, u, v, qm, out) {
+        } else if level.is_srgb()
+            && sample_srgb_u8_level_4quads(level, state, filter, u, v, qm, out)
+        {
             return;
         }
         // HDR colour and depth shadow maps are F32/F16 storage: one reachable level takes
@@ -152,31 +159,36 @@ pub(super) fn sample_2d_16_bound(
         sample_2d_16_slow(state, levels, u, v, active, out);
         return;
     }
-    if !single && level.is_srgb() && sample_2d_mip_srgb_16(levels, state, (w, h), u, v, qm, out) {
+    if !plan.single
+        && level.is_srgb()
+        && sample_2d_mip_srgb_16(levels, state, (w, h), u, v, qm, out)
+    {
         return;
     }
-    let fast = if single {
-        None
-    } else {
-        any_fast_level(level, state)
-    };
-    if let Some(fast) = fast {
-        match fast.kind() {
-            GatherKind::Pot => sample_2d_mip_pot_16(levels, state, (w, h), u, v, qm, active, out),
-            GatherKind::Npot => sample_2d_mip_npot_16(levels, state, (w, h), u, v, qm, active, out),
+    if !plan.single {
+        if let Some(kind) = plan.kind {
+            match kind {
+                GatherKind::Pot => {
+                    sample_2d_mip_pot_16(levels, state, (w, h), u, v, qm, active, out)
+                }
+                GatherKind::Npot => {
+                    sample_2d_mip_npot_16(levels, state, (w, h), u, v, qm, active, out)
+                }
+            }
+            return;
         }
-        return;
     }
     sample_2d_16_slow(state, levels, u, v, active, out);
 }
 
-/// Coarse-LOD biased variant of [`sample_2d_16_bound`], outlined so the hot path keeps
+/// Coarse-LOD biased variant of [`sample_2d_16_bound_plan`], outlined so the hot path keeps
 /// no biased `SamplerState` in its frame.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sample_2d_16_biased(
     tex: &Texture,
     state: &SamplerState,
+    plan: &Sampler2DPlan<'_>,
     bias: f32,
     u: &Lane16,
     v: &Lane16,
@@ -184,7 +196,7 @@ pub(super) fn sample_2d_16_biased(
     out: &mut [Lane16; 4],
 ) {
     let biased = with_lod_bias(state, bias);
-    sample_2d_16_bound(tex, &biased, u, v, active, out);
+    sample_2d_16_bound_plan(tex, &biased, plan, u, v, active, out);
     swizzle_depth_16(out, tex.depth_red_only(&biased));
 }
 
@@ -242,6 +254,7 @@ impl<'a> BoundSamplers<'a> {
     pub fn new() -> Self {
         Self {
             units: [None; MAX_SAMPLERS],
+            plans: [None; MAX_SAMPLERS],
         }
     }
 
@@ -295,12 +308,21 @@ impl<'a> BoundSamplers<'a> {
             fill_missing(active, out);
             return;
         };
-        if bias == 0.0 {
+        let plan = self
+            .plan(sampler)
+            .copied()
+            .or_else(|| Sampler2DPlan::resolve(tex, state));
+        let Some(plan) = plan else {
             sample_2d_16_bound(tex, state, u, v, active, out);
+            swizzle_depth_16(out, tex.depth_red_only(state));
+            return;
+        };
+        if bias == 0.0 {
+            sample_2d_16_bound_plan(tex, state, &plan, u, v, active, out);
+            swizzle_depth_16(out, tex.depth_red_only(state));
         } else {
-            sample_2d_16_biased(tex, state, bias, u, v, active, out);
+            sample_2d_16_biased(tex, state, &plan, bias, u, v, active, out);
         }
-        swizzle_depth_16(out, tex.depth_red_only(state));
     }
 
     /// The 16-wide implicit-LOD cube sampler with an extra LOD `bias` on every bound unit.
@@ -351,13 +373,25 @@ impl<'a> BoundSamplers<'a> {
 
     /// Binds `tex` to `unit`; returns false when `unit` is out of range.
     pub fn bind(&mut self, unit: u8, tex: &'a Texture, state: SamplerState) -> bool {
-        match self.units.get_mut(unit as usize) {
+        let idx = unit as usize;
+        match self.units.get_mut(idx) {
             Some(slot) => {
                 *slot = Some((tex, state));
+                if let Some(plan) = self.plans.get_mut(idx) {
+                    *plan = Sampler2DPlan::resolve(tex, &state);
+                }
                 true
             }
             None => false,
         }
+    }
+
+    pub(super) fn plan(&self, unit: u8) -> Option<&Sampler2DPlan<'a>> {
+        self.plan_slot(unit as usize)
+    }
+
+    pub(super) fn plan_slot(&self, unit: usize) -> Option<&Sampler2DPlan<'a>> {
+        self.plans.get(unit).and_then(|plan| plan.as_ref())
     }
 
     pub(super) fn get(&self, unit: u8) -> Option<(&'a Texture, &SamplerState)> {

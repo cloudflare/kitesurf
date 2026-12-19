@@ -9,6 +9,7 @@ use super::prelude::*;
 /// Empty sampler set for a vertex stage that declares no samplers, so a draw builds none.
 pub(super) const NO_SAMPLERS: BoundSamplers<'static> = BoundSamplers {
     units: [None; MAX_SAMPLERS],
+    plans: [None; MAX_SAMPLERS],
 };
 
 /// Runtime-indexed uniform-block sync dispatch, keeping `sync_uniform_blocks` outlined.

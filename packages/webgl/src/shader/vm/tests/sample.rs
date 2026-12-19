@@ -490,6 +490,7 @@ fn partial_sample_lod_16_matches_scalar_texture_reference_with_nan_inactive_lane
     for state in states {
         let samplers = BoundSamplers {
             units: [Some((&tex, state)); crate::shader::ir::MAX_SAMPLERS],
+            plans: [None; crate::shader::ir::MAX_SAMPLERS],
         };
         let op = Op::Sample2DLod {
             dst: 0,

@@ -100,59 +100,78 @@ impl BoundSamplers<'_> {
             }
             return;
         };
-        if let Some((levels, _)) = tex.level_window(0, state) {
-            // A single-level F32/F16 texture (shadow map, HDR target) has one reachable level
-            // for every LOD; with matching filters it takes the 16-wide float kernel.
-            if levels.len() <= 1 && state.min_filter == state.mag_filter {
-                if let Some(level) = levels.first() {
-                    if sample_f32_level_4quads(level, state, state.mag_filter, u, v, qm, out)
-                        || sample_depth_level_4quads(level, state, state.mag_filter, u, v, qm, out)
-                        || sample_f16_level_4quads(level, state, state.mag_filter, u, v, qm, out)
-                    {
-                        return;
-                    }
+        let plan = self
+            .plan(sampler)
+            .copied()
+            .or_else(|| Sampler2DPlan::resolve(tex, state));
+        let Some(plan) = plan else {
+            // A quad whose lanes floor to different levels keeps the per-lane sampler.
+            sample_2d_lod_16_quads(tex, state, u, v, lod, out, qm);
+            return;
+        };
+        self.sample_2d_lod_16_resolved(tex, state, &plan, qm, u, v, lod, out);
+    }
+
+    /// Resolved body of [`Self::sample_2d_lod_16_raw`] on a cached unit plan.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_2d_lod_16_resolved(
+        &self,
+        tex: &Texture,
+        state: &SamplerState,
+        plan: &Sampler2DPlan<'_>,
+        qm: u8,
+        u: &Lane16,
+        v: &Lane16,
+        lod: &Lane16,
+        out: &mut [Lane16; 4],
+    ) {
+        let levels = plan.levels;
+        // A single-level F32/F16 texture (shadow map, HDR target) has one reachable level
+        // for every LOD; with matching filters it takes the 16-wide float kernel.
+        if levels.len() <= 1 && plan.min_mag_equal {
+            if let Some(level) = levels.first() {
+                if sample_f32_level_4quads(level, state, state.mag_filter, u, v, qm, out)
+                    || sample_depth_level_4quads(level, state, state.mag_filter, u, v, qm, out)
+                    || sample_f16_level_4quads(level, state, state.mag_filter, u, v, qm, out)
+                {
+                    return;
                 }
             }
-            // A mip chain keeps its base level's POT-ness, and a POT level never
-            // resolves as NPOT (or the reverse), so the arm is picked once, not tried
-            // twice: the failed arm used to redo the whole rho and level analysis.
-            let pot = levels
-                .first()
-                .is_some_and(|l| l.width.is_power_of_two() && l.height.is_power_of_two());
-            let srgb = levels.iter().any(|l| l.is_srgb());
-            let sample = |qmask: u8, out: &mut [Lane16; 4]| -> bool {
-                if srgb {
-                    sample_2d_lod_srgb_16(levels, state, u, v, lod, qmask, out)
-                } else if pot {
-                    sample_2d_lod_pot_16(levels, state, u, v, lod, qmask, out)
-                } else {
-                    sample_2d_lod_npot_16(levels, state, u, v, lod, qmask, out)
-                }
-            };
-            if sample(qm, out) {
-                return;
+        }
+        // A mip chain keeps its base level's POT-ness, and a POT level never
+        // resolves as NPOT (or the reverse), so the arm is picked once, not tried
+        // twice: the failed arm used to redo the whole rho and level analysis.
+        let srgb = plan.srgb;
+        let pot = plan.pot;
+        let sample = |qmask: u8, out: &mut [Lane16; 4]| -> bool {
+            if srgb {
+                sample_2d_lod_srgb_16(levels, state, u, v, lod, qmask, out)
+            } else if pot {
+                sample_2d_lod_pot_16(levels, state, u, v, lod, qmask, out)
+            } else {
+                sample_2d_lod_npot_16(levels, state, u, v, lod, qmask, out)
             }
-            // Retry each active quad alone so one straddling quad only falls back for itself.
-            let mut fallback_qm = qm;
-            if (qm & (qm - 1)) != 0 {
-                fallback_qm = 0;
-                for q in 0..4 {
-                    let bit = 1u8 << q;
-                    if qm & bit == 0 {
-                        continue;
-                    }
-                    if !sample(bit, out) {
-                        fallback_qm |= bit;
-                    }
-                }
-            }
-            if fallback_qm != 0 {
-                sample_2d_lod_16_quads(tex, state, u, v, lod, out, fallback_qm);
-            }
+        };
+        if sample(qm, out) {
             return;
         }
-        // A quad whose lanes floor to different levels keeps the per-lane sampler.
-        sample_2d_lod_16_quads(tex, state, u, v, lod, out, qm);
+        // Retry each active quad alone so one straddling quad only falls back for itself.
+        let mut fallback_qm = qm;
+        if (qm & (qm - 1)) != 0 {
+            fallback_qm = 0;
+            for q in 0..4 {
+                let bit = 1u8 << q;
+                if qm & bit == 0 {
+                    continue;
+                }
+                if !sample(bit, out) {
+                    fallback_qm |= bit;
+                }
+            }
+        }
+        if fallback_qm != 0 {
+            sample_2d_lod_16_quads(tex, state, u, v, lod, out, fallback_qm);
+        }
     }
 
     /// Body of [`TextureSampler::texel_fetch_2d_16`] before the WebGL 2 depth swizzle.
@@ -261,12 +280,19 @@ impl TextureSampler for BoundSamplers<'_> {
             }
             return;
         };
+        let plan = self
+            .plan(sampler)
+            .copied()
+            .or_else(|| Sampler2DPlan::resolve(tex, state));
         if state.mip_filter == MipFilterMode::None && state.min_filter == state.mag_filter {
-            sample_2d_16_bound(tex, state, u, v, active, out);
+            match &plan {
+                Some(plan) => sample_2d_16_bound_plan(tex, state, plan, u, v, active, out),
+                None => fill_missing(active, out),
+            }
             swizzle_depth_16(out, tex.depth_red_only(state));
             return;
         }
-        let (w, h) = tex.sampled_base_dims(0, state);
+        let (w, h) = plan.as_ref().map_or((0, 0), |plan| plan.dims);
         if w == 0 || h == 0 {
             let black = opaque_black();
             for q in 0..4 {
@@ -313,11 +339,17 @@ impl TextureSampler for BoundSamplers<'_> {
             *slot = r;
         }
         if state.base_level == 0 && state.min_lod <= 0.0 && magnified {
-            self.sample_2d_lod_16_raw(sampler, u, v, &Lane16::zero(), active, out);
+            match &plan {
+                Some(plan) => {
+                    self.sample_2d_lod_16_resolved(tex, state, plan, qm, u, v, &Lane16::zero(), out)
+                }
+                None => sample_2d_lod_16_quads(tex, state, u, v, &Lane16::zero(), out, qm),
+            }
             self.swizzle_depth_unit(sampler, out);
             return;
         }
-        if let Some((levels, _)) = tex.level_window(0, state) {
+        if let Some(plan) = &plan {
+            let levels = plan.levels;
             let max = levels.len().saturating_sub(1);
             if let Some(exp_offset) = nearest_mip_exp_offset(state, max) {
                 let mut lvls = [[0u8; 4]; 4];
@@ -392,7 +424,10 @@ impl TextureSampler for BoundSamplers<'_> {
             }
         }
         let lod = Lane16(rho_sq);
-        self.sample_2d_lod_16_raw(sampler, u, v, &lod, active, out);
+        match &plan {
+            Some(plan) => self.sample_2d_lod_16_resolved(tex, state, plan, qm, u, v, &lod, out),
+            None => sample_2d_lod_16_quads(tex, state, u, v, &lod, out, qm),
+        }
         self.swizzle_depth_unit(sampler, out);
     }
 

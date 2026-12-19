@@ -5,7 +5,7 @@
 use super::*;
 
 /// Which gather a 4-quad kernel uses: POT shift/mask, or row-major NPOT.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GatherKind {
     Pot,
     Npot,
