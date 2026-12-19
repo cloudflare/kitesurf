@@ -2400,9 +2400,9 @@ class WebGlContextBase {
     this.#currentProgram = null;
     this.#vaoId = SHADOW_UNKNOWN;
     this.#arrayBuffer = null;
-    this.#boundTextures.clear();
-    this.#boundBuffers.clear();
-    this.#pixelStore.clear();
+    if (this.#boundTextures.size > 0) this.#boundTextures.clear();
+    if (this.#boundBuffers.size > 0) this.#boundBuffers.clear();
+    if (this.#pixelStore.size > 0) this.#pixelStore.clear();
   }
 
   #activeUnit(): number {

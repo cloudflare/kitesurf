@@ -289,6 +289,7 @@ fn weak_deref(weak: &JsValue) -> Option<JsValue> {
 // One live context's callbacks, each held weakly; the registry link is shared.
 struct CtxBind {
     node_id: u32,
+    webgl2: bool,
     gl: JsValue,
     flush: JsValue,
     mark_drawn: JsValue,
@@ -419,6 +420,7 @@ pub(crate) fn bind(
     mark_drawn: Function,
     extract_handle: Function,
 ) {
+    let webgl2 = js_sys::Reflect::has(&gl, &JsValue::from_str("uniform1ui")).unwrap_or(false);
     let (Some(gl), Some(flush), Some(mark_drawn), Some(extract_handle)) = (
         weak_new(&gl),
         weak_new(flush.as_ref()),
@@ -447,6 +449,7 @@ pub(crate) fn bind(
         binding.contexts.retain(|ctx| ctx.node_id != node_id);
         binding.contexts.push(CtxBind {
             node_id,
+            webgl2,
             gl,
             flush,
             mark_drawn,
@@ -555,11 +558,15 @@ fn own_shadowed_mask(v8: &JsValue, ctx: &mut Context) -> u64 {
         Ok(keys) => keys,
         Err(_) => return u64::MAX,
     };
-    if keys.length() > MAX_BRAND_OWN_KEYS {
+    let len = keys.length();
+    if len == 0 {
+        return 0;
+    }
+    if len > MAX_BRAND_OWN_KEYS {
         return u64::MAX;
     }
     let mut mask = 0u64;
-    for index in 0..keys.length() {
+    for index in 0..len {
         if let Some(name) = keys.get(index).as_string() {
             mask |= shadowed_mask_for_names(std::iter::once(name.as_str()));
         }
@@ -580,24 +587,19 @@ fn brand(handle: u64, epoch: u64, ctx: &mut Context) -> Brand {
     if !v8.is_object() {
         return miss;
     }
-    let node = BINDING.with(|b| {
+    let found = BINDING.with(|b| {
         let b = b.borrow();
-        let Some(binding) = b.as_ref() else {
-            return -1;
-        };
+        let binding = b.as_ref()?;
         binding
             .contexts
             .iter()
             .find(|ctx| ctx.gl().is_some_and(|gl| gl == v8))
-            .map_or(-1, |ctx| ctx.node_id as i32)
+            .map(|ctx| (ctx.node_id as i32, ctx.webgl2))
     });
-    if node < 0 {
+    let Some((node, webgl2)) = found else {
         return miss;
-    }
+    };
     let shadowed = own_shadowed_mask(&v8, ctx);
-    let webgl2 = with_v8_quiet(ctx, || {
-        js_sys::Reflect::has(&v8, &JsValue::from_str("uniform1ui")).unwrap_or(false)
-    });
     Brand {
         node,
         epoch,
@@ -1145,9 +1147,12 @@ fn collect_v8_typed_slice<T: Copy>(
     true
 }
 
-fn is_plain_v8_view(v8: &JsValue, expected_proto: &JsValue, length_key: &JsValue) -> bool {
-    js_sys::ArrayBuffer::is_view(v8)
-        && JsValue::from(js_sys::Object::get_prototype_of(v8)) == *expected_proto
+fn is_plain_v8_view_after_is_view(
+    v8: &JsValue,
+    expected_proto: &JsValue,
+    length_key: &JsValue,
+) -> bool {
+    JsValue::from(js_sys::Object::get_prototype_of(v8)) == *expected_proto
         && !js_sys::Object::has_own(v8.unchecked_ref::<js_sys::Object>(), length_key)
 }
 
@@ -1162,9 +1167,12 @@ fn collect_v8_floats(
         return false;
     };
     let v8 = get_v8(handle);
+    if !js_sys::ArrayBuffer::is_view(&v8) {
+        return false;
+    }
     with_v8_quiet(ctx, || {
         with_v8_typed_meta(|meta| {
-            if !is_plain_v8_view(&v8, &meta.f32_proto, &meta.length_key) {
+            if !is_plain_v8_view_after_is_view(&v8, &meta.f32_proto, &meta.length_key) {
                 return false;
             }
             let Some(array) = v8.dyn_ref::<js_sys::Float32Array>() else {
@@ -1194,9 +1202,12 @@ fn collect_v8_ints(
         return false;
     };
     let v8 = get_v8(handle);
+    if !js_sys::ArrayBuffer::is_view(&v8) {
+        return false;
+    }
     with_v8_quiet(ctx, || {
         with_v8_typed_meta(|meta| {
-            if !is_plain_v8_view(&v8, &meta.i32_proto, &meta.length_key) {
+            if !is_plain_v8_view_after_is_view(&v8, &meta.i32_proto, &meta.length_key) {
                 return false;
             }
             let Some(array) = v8.dyn_ref::<js_sys::Int32Array>() else {
@@ -1226,9 +1237,12 @@ fn collect_v8_uints(
         return false;
     };
     let v8 = get_v8(handle);
+    if !js_sys::ArrayBuffer::is_view(&v8) {
+        return false;
+    }
     with_v8_quiet(ctx, || {
         with_v8_typed_meta(|meta| {
-            if !is_plain_v8_view(&v8, &meta.u32_proto, &meta.length_key) {
+            if !is_plain_v8_view_after_is_view(&v8, &meta.u32_proto, &meta.length_key) {
                 return false;
             }
             let Some(array) = v8.dyn_ref::<js_sys::Uint32Array>() else {
