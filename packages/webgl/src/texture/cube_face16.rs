@@ -92,6 +92,102 @@ fn cube_pot_level_fast<'a>(
     Some((pixels, w, h))
 }
 
+/// A cube level resolved to its 4-quad kernel.
+enum CubeFastLevel<'a> {
+    PotU8 {
+        pixels: &'a [[u8; 4]],
+        w: u32,
+        h: u32,
+        y_flipped: bool,
+    },
+    Packed {
+        level: PackedLevel<'a>,
+        y_flipped: bool,
+    },
+    F32(&'a MipLevel),
+}
+
+/// Resolves an eligible cube level to its 4-quad kernel: POT RGBA8, then packed Rgb8/Rgb565,
+/// then F32.
+fn cube_fast_level<'a>(
+    level: &'a MipLevel,
+    filter: FilterMode,
+    s: &Lane16,
+    t: &Lane16,
+    qm: u8,
+) -> Option<CubeFastLevel<'a>> {
+    if let Some((pixels, w, h)) = cube_pot_level_fast(level, filter, s, t, qm) {
+        return Some(CubeFastLevel::PotU8 {
+            pixels,
+            w,
+            h,
+            y_flipped: level.y_flipped(),
+        });
+    }
+    if matches!(&level.data, TexelData::Rgb8(_) | TexelData::Rgb565(_)) {
+        if filter == FilterMode::Nearest && level.y_flipped() {
+            return None;
+        }
+        if level.format.is_u8_integer() {
+            return None;
+        }
+        let packed = packed_level(level, WrapMode::ClampToEdge, WrapMode::ClampToEdge)?;
+        if filter == FilterMode::Linear
+            && !cube_taps_interior(s, t, level.width, level.height, level.y_flipped(), qm)
+        {
+            return None;
+        }
+        return Some(CubeFastLevel::Packed {
+            level: packed,
+            y_flipped: level.y_flipped(),
+        });
+    }
+    if cube_f32_level_eligible(level, filter, s, t, qm) {
+        return Some(CubeFastLevel::F32(level));
+    }
+    None
+}
+
+/// Runs the 4-quad kernel for an already-resolved cube level.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_cube_fast_level(
+    fast: CubeFastLevel<'_>,
+    state: &SamplerState,
+    filter: FilterMode,
+    s: &Lane16,
+    t: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    match fast {
+        CubeFastLevel::PotU8 {
+            pixels,
+            w,
+            h,
+            y_flipped,
+        } => {
+            sample_cube_pot_level_pixels(pixels, w, h, y_flipped, filter, s, t, qm, out);
+            true
+        }
+        CubeFastLevel::Packed { level, y_flipped } => {
+            let flipped;
+            let t = if y_flipped {
+                flipped = Lane16::splat_f32(1.0).sub(*t);
+                &flipped
+            } else {
+                t
+            };
+            level.quads(filter, s, t, qm, out);
+            true
+        }
+        CubeFastLevel::F32(level) => {
+            let clamped = cube_clamped_state(state);
+            sample_f32_level_4quads(level, &clamped, filter, s, t, qm, out)
+        }
+    }
+}
+
 /// Runs the POT RGBA8 4-quad kernel on an already-validated level, clamping at face edges.
 #[allow(clippy::too_many_arguments)]
 fn sample_cube_pot_level_pixels(
@@ -162,27 +258,7 @@ fn cube_clamped_state(state: &SamplerState) -> SamplerState {
     }
 }
 
-/// Dispatches one POT RGBA8 cube level to the 4-quad linear or nearest kernel, flipping
-/// `t` for a top-down level and clamping to the face edge regardless of sampler wraps.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn sample_cube_pot_level_4quads(
-    level: &MipLevel,
-    _state: &SamplerState,
-    filter: FilterMode,
-    s: &Lane16,
-    t: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) -> bool {
-    let Some((pixels, w, h)) = cube_pot_level_fast(level, filter, s, t, qm) else {
-        return false;
-    };
-    sample_cube_pot_level_pixels(pixels, w, h, level.y_flipped(), filter, s, t, qm, out);
-    true
-}
-
-/// Samples one POT RGBA8 or F32 cube face level for every active quad.
+/// Samples one POT RGBA8, packed Rgb8/Rgb565, or F32 cube face level for every active quad.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn sample_cube_single_level_4quads(
@@ -195,14 +271,10 @@ fn sample_cube_single_level_4quads(
     _allow_flipped_f32: bool,
     out: &mut [Lane16; 4],
 ) -> bool {
-    if sample_cube_pot_level_4quads(level, state, filter, s, t, qm, out) {
-        return true;
-    }
-    if cube_f32_level_eligible(level, filter, s, t, qm) {
-        let clamped = cube_clamped_state(state);
-        return sample_f32_level_4quads(level, &clamped, filter, s, t, qm, out);
-    }
-    false
+    let Some(fast) = cube_fast_level(level, filter, s, t, qm) else {
+        return false;
+    };
+    sample_cube_fast_level(fast, state, filter, s, t, qm, out)
 }
 
 /// Blends `high` over the low sample already in `out` with each quad's `a + (b - a) * f`,
@@ -267,42 +339,23 @@ fn sample_cube_two_levels_4quads(
     let Some(high) = window.get(hi) else {
         return false;
     };
-    let low_pot = cube_pot_level_fast(low, filter, s, t, qm);
-    let high_pot = cube_pot_level_fast(high, filter, s, t, qm);
-    if let (Some((lp, lw, lh)), Some((hp, hw, hh))) = (low_pot, high_pot) {
-        let mut high_out = [Lane16::zero(); 4];
-        sample_cube_pot_level_pixels(lp, lw, lh, low.y_flipped(), filter, s, t, qm, out);
-        sample_cube_pot_level_pixels(
-            hp,
-            hw,
-            hh,
-            high.y_flipped(),
-            filter,
-            s,
-            t,
-            qm,
-            &mut high_out,
-        );
-        blend_cube_quads(out, &high_out, qm, frac);
-        return true;
-    }
-    if cube_f32_level_eligible(low, filter, s, t, qm)
-        && cube_f32_level_eligible(high, filter, s, t, qm)
+    let Some(low_fast) = cube_fast_level(low, filter, s, t, qm) else {
+        return false;
+    };
+    let Some(high_fast) = cube_fast_level(high, filter, s, t, qm) else {
+        return false;
+    };
+    let mut high_out = [Lane16::zero(); 4];
+    if !sample_cube_fast_level(low_fast, state, filter, s, t, qm, out)
+        || !sample_cube_fast_level(high_fast, state, filter, s, t, qm, &mut high_out)
     {
-        let clamped = cube_clamped_state(state);
-        let mut high_out = [Lane16::zero(); 4];
-        if !sample_f32_level_4quads(low, &clamped, filter, s, t, qm, out)
-            || !sample_f32_level_4quads(high, &clamped, filter, s, t, qm, &mut high_out)
-        {
-            return false;
-        }
-        blend_cube_quads(out, &high_out, qm, frac);
-        return true;
+        return false;
     }
-    false
+    blend_cube_quads(out, &high_out, qm, frac);
+    true
 }
 
-/// Implicit-LOD cube batch for one shared face: POT RGBA8 or F32 levels on the 4-quad kernels.
+/// Implicit-LOD cube batch for one shared face on the POT, packed, or F32 4-quad kernels.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn cube_face16_implicit(
@@ -534,6 +587,8 @@ mod tests {
     enum FormatKind {
         U8,
         F32,
+        Rgb8,
+        Rgb565,
     }
 
     type QuadDirs = ([f32; 4], [f32; 4], [f32; 4]);
@@ -593,6 +648,53 @@ mod tests {
                         }
                         tex.upload_rgba32f(face, level, w, h, &vals)
                             .expect("f32 cube upload");
+                    }
+                    FormatKind::Rgb8 | FormatKind::Rgb565 => {
+                        let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+                        for y in 0..h {
+                            for x in 0..w {
+                                let base =
+                                    (x * 37 + y * 53 + face as u32 * 29 + level as u32 * 17) as u8;
+                                bytes.extend_from_slice(&[
+                                    base,
+                                    base.wrapping_mul(3),
+                                    base.wrapping_add(91),
+                                    255,
+                                ]);
+                            }
+                        }
+                        tex.upload_2d(
+                            face,
+                            level,
+                            w,
+                            h,
+                            TexFormat::Rgba8,
+                            TexDataType::UnsignedByte,
+                            Some(&bytes),
+                            UnpackParams::default(),
+                        )
+                        .expect("packed cube upload");
+                        let lvl = &mut tex.faces[face][level];
+                        let data = {
+                            let TexelData::U8(u8s) = &lvl.data else {
+                                panic!("packed cube upload should start as U8");
+                            };
+                            if matches!(kind, FormatKind::Rgb565) {
+                                TexelData::Rgb565(
+                                    u8s.chunks_exact(4)
+                                        .map(|px| pack565(px[0], px[1], px[2]))
+                                        .collect(),
+                                )
+                            } else {
+                                let mut rgb = Vec::with_capacity(u8s.len() / 4 * 3 + 1);
+                                for px in u8s.chunks_exact(4) {
+                                    rgb.extend_from_slice(&px[..3]);
+                                }
+                                rgb.push(0);
+                                TexelData::Rgb8(rgb)
+                            }
+                        };
+                        lvl.data = data;
                     }
                 }
                 w = (w / 2).max(1);
@@ -696,8 +798,8 @@ mod tests {
         let linear =
             state.min_filter == FilterMode::Linear || state.mag_filter == FilterMode::Linear;
         match (kind, linear) {
-            (FormatKind::U8, true) => 1.0 / 255.0,
-            (FormatKind::U8, false) => 0.0,
+            (FormatKind::U8 | FormatKind::Rgb8 | FormatKind::Rgb565, true) => 1.0 / 255.0,
+            (FormatKind::U8 | FormatKind::Rgb8 | FormatKind::Rgb565, false) => 0.0,
             (FormatKind::F32, true) => 1e-5,
             (FormatKind::F32, false) => 0.0,
         }
@@ -740,9 +842,9 @@ mod tests {
     fn flip_level(level: &mut MipLevel) {
         let w = level.width as usize;
         let h = level.height as usize;
-        let row = w * 4;
         match &mut level.data {
             TexelData::U8(data) => {
+                let row = w * 4;
                 for r in 0..h / 2 {
                     let (lo, hi) = data.split_at_mut((h - 1 - r) * row);
                     lo[r * row..(r + 1) * row].swap_with_slice(&mut hi[..row]);
@@ -750,12 +852,27 @@ mod tests {
             }
             TexelData::F32(data) => {
                 let data = std::rc::Rc::make_mut(data);
+                let row = w * 4;
                 for r in 0..h / 2 {
                     let (lo, hi) = data.split_at_mut((h - 1 - r) * row);
                     lo[r * row..(r + 1) * row].swap_with_slice(&mut hi[..row]);
                 }
             }
-            _ => panic!("flip_level needs U8 or F32 storage"),
+            TexelData::Rgb8(data) => {
+                let row = w * 3;
+                for r in 0..h / 2 {
+                    let (lo, hi) = data.split_at_mut((h - 1 - r) * row);
+                    lo[r * row..(r + 1) * row].swap_with_slice(&mut hi[..row]);
+                }
+            }
+            TexelData::Rgb565(data) => {
+                let row = w;
+                for r in 0..h / 2 {
+                    let (lo, hi) = data.split_at_mut((h - 1 - r) * row);
+                    lo[r * row..(r + 1) * row].swap_with_slice(&mut hi[..row]);
+                }
+            }
+            _ => panic!("flip_level needs U8, F32, Rgb8, or Rgb565 storage"),
         }
         level.set_y_flipped(true);
     }
@@ -1445,6 +1562,284 @@ mod tests {
                 bound.sample_cube_lod_16(0, &x16, &y16, &z16, &lod, &active, &mut out);
                 let want = per_quad_lod(tex, &state, &x16, &y16, &z16, &lod, 0xF);
                 assert_batch_close(&out, &want, 0.0, &format!("{kind:?} {wrap:?} nearest lod"));
+            }
+        }
+    }
+
+    fn pack_rgb565_levels(tex: &mut Texture) {
+        for face in &mut tex.faces {
+            for level in face {
+                let data = {
+                    let TexelData::U8(u8s) = &level.data else {
+                        continue;
+                    };
+                    TexelData::Rgb565(
+                        u8s.chunks_exact(4)
+                            .map(|px| pack565(px[0], px[1], px[2]))
+                            .collect(),
+                    )
+                };
+                level.data = data;
+            }
+        }
+    }
+
+    fn packed_trilinear_cube() -> Texture {
+        let size = 512u32;
+        let mut tex = Texture::new(TextureTarget::CubeMap);
+        for face in 0..6usize {
+            for level in 0..2usize {
+                let edge = size >> level;
+                let mut bytes = Vec::with_capacity((edge * edge * 4) as usize);
+                for y in 0..edge {
+                    for x in 0..edge {
+                        let r = (x * 7 + y * 3 + face as u32 * 29) as u8;
+                        let g = (y * 5 + x * 2 + level as u32 * 17) as u8;
+                        let b = (x + y * 2 + face as u32 * 11) as u8;
+                        bytes.extend_from_slice(&[r, g, b, 255]);
+                    }
+                }
+                tex.upload_2d(
+                    face,
+                    level,
+                    edge,
+                    edge,
+                    TexFormat::Rgba8,
+                    TexDataType::UnsignedByte,
+                    Some(&bytes),
+                    UnpackParams::default(),
+                )
+                .expect("mixed cube upload");
+            }
+        }
+        tex.pack_rgb565_diffuse();
+        for face in &tex.faces {
+            assert!(
+                matches!(face[0].data, TexelData::Rgb565(_)),
+                "level 0 packs to Rgb565"
+            );
+            assert!(matches!(face[1].data, TexelData::U8(_)), "level 1 stays U8");
+        }
+        tex
+    }
+
+    #[test]
+    fn packed_single_level_cube_batches_take_fast_path_and_match_per_quad() {
+        for kind in [FormatKind::Rgb565, FormatKind::Rgb8] {
+            let tex = make_cube(kind, 8, 1);
+            for filter in [FilterMode::Linear, FilterMode::Nearest] {
+                let state = SamplerState {
+                    min_filter: filter,
+                    mag_filter: filter,
+                    mip_filter: MipFilterMode::None,
+                    wrap_s: WrapMode::Repeat,
+                    wrap_t: WrapMode::MirroredRepeat,
+                    ..SamplerState::default()
+                };
+                for face in 0..6usize {
+                    let quads = if filter == FilterMode::Linear {
+                        interior_quads(face)
+                    } else {
+                        same_face_quads(face)
+                    };
+                    let (x16, y16, z16) = batch_lanes(&quads);
+                    let tol = batch_tolerance(kind, &state);
+                    let mut fast = [Lane16::zero(); 4];
+                    assert!(
+                        cube_face16_implicit(&tex, &state, &x16, &y16, &z16, None, 0xF, &mut fast),
+                        "{kind:?} {filter:?} implicit fast path face {face}"
+                    );
+                    let want = per_quad_implicit(&tex, &state, &x16, &y16, &z16, 0xF);
+                    assert_batch_close(
+                        &fast,
+                        &want,
+                        tol,
+                        &format!("{kind:?} {filter:?} implicit face {face}"),
+                    );
+                    let lod = Lane16::splat_f32(0.0);
+                    let mut fast_lod = [Lane16::zero(); 4];
+                    assert!(
+                        cube_face16_lod(
+                            &tex,
+                            &state,
+                            &x16,
+                            &y16,
+                            &z16,
+                            Some(&lod),
+                            0xF,
+                            &mut fast_lod
+                        ),
+                        "{kind:?} {filter:?} explicit lod fast path face {face}"
+                    );
+                    let want_lod = per_quad_lod(&tex, &state, &x16, &y16, &z16, &lod, 0xF);
+                    assert_batch_close(
+                        &fast_lod,
+                        &want_lod,
+                        tol,
+                        &format!("{kind:?} {filter:?} explicit lod face {face}"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_rgb565_u8_trilinear_cube_batches_take_fast_path_and_match_per_quad() {
+        let tex = packed_trilinear_cube();
+        let state = SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::Linear,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::Repeat,
+            ..SamplerState::default()
+        };
+        let d = core::f32::consts::SQRT_2 / 512.0;
+        let quad = face_quad_dirs(0, [d, d, -d, -d], [-d, d, -d, d]);
+        let (x16, y16, z16) = batch_lanes(&[quad; 4]);
+        let lod = cube_implicit_lod_quad(&state, 512, 512, x16.0[0], y16.0[0], z16.0[0]);
+        assert!(
+            lod.to_f32s().iter().all(|&v| v > 0.0 && v < 1.0),
+            "implicit mixed batch must blend levels 0 and 1: {:?}",
+            lod.to_f32s()
+        );
+        let mut fast = [Lane16::zero(); 4];
+        assert!(
+            cube_face16_implicit(&tex, &state, &x16, &y16, &z16, None, 0xF, &mut fast),
+            "mixed Rgb565+U8 implicit fast path"
+        );
+        let want = per_quad_implicit(&tex, &state, &x16, &y16, &z16, 0xF);
+        assert_batch_close(&fast, &want, 1.0 / 255.0, "mixed Rgb565+U8 implicit");
+        let lod16 = Lane16([
+            Lane4::splat_f32(0.125),
+            Lane4::splat_f32(0.375),
+            Lane4::splat_f32(0.625),
+            Lane4::splat_f32(0.875),
+        ]);
+        let mut fast_lod = [Lane16::zero(); 4];
+        assert!(
+            cube_face16_lod(
+                &tex,
+                &state,
+                &x16,
+                &y16,
+                &z16,
+                Some(&lod16),
+                0xF,
+                &mut fast_lod
+            ),
+            "mixed Rgb565+U8 explicit lod fast path"
+        );
+        let want_lod = per_quad_lod(&tex, &state, &x16, &y16, &z16, &lod16, 0xF);
+        assert_batch_close(
+            &fast_lod,
+            &want_lod,
+            1.0 / 255.0,
+            "mixed Rgb565+U8 explicit lod",
+        );
+    }
+
+    #[test]
+    fn y_flipped_rgb565_linear_matches_scalar_and_nearest_falls_back() {
+        let mut tex = make_cube(FormatKind::Rgb565, 8, 2);
+        flip_level(&mut tex.faces[0][0]);
+        let quads = interior_quads(0);
+        let (x16, y16, z16) = batch_lanes(&quads);
+        let linear = SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::None,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::ClampToEdge,
+            ..SamplerState::default()
+        };
+        let mut fast = [Lane16::zero(); 4];
+        assert!(
+            cube_face16_implicit(&tex, &linear, &x16, &y16, &z16, None, 0xF, &mut fast),
+            "y_flipped Rgb565 linear level must take the fast path"
+        );
+        let want = per_quad_implicit(&tex, &linear, &x16, &y16, &z16, 0xF);
+        assert_batch_close(&fast, &want, 1.0 / 255.0, "y_flipped Rgb565 linear");
+        let nearest = SamplerState {
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            ..linear
+        };
+        let mut out = [Lane16::zero(); 4];
+        assert!(
+            !cube_face16_implicit(&tex, &nearest, &x16, &y16, &z16, None, 0xF, &mut out),
+            "y_flipped Rgb565 nearest level must fall back"
+        );
+        assert_zero_out(&out, "rejected y_flipped nearest leaves out clean");
+        let lod = Lane16::splat_f32(0.0);
+        let mut out = [Lane16::zero(); 4];
+        assert!(
+            !cube_face16_lod(&tex, &nearest, &x16, &y16, &z16, Some(&lod), 0xF, &mut out),
+            "y_flipped Rgb565 nearest explicit lod must fall back"
+        );
+        assert_zero_out(&out, "rejected y_flipped nearest lod leaves out clean");
+    }
+
+    #[test]
+    fn rgb565_face_seam_linear_taps_fall_back_to_seamless_scalar() {
+        let mut tex = colored_cube_levels(8, 4);
+        pack_rgb565_levels(&mut tex);
+        let linear = SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::None,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::Repeat,
+            ..SamplerState::default()
+        };
+        let active = Lane16::all_ones();
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, linear));
+        let y = [-0.25, 0.25, -0.25, 0.25];
+        let quads = [
+            ([1.0; 4], y, [1.0; 4]),
+            ([1.0; 4], y, [-1.0; 4]),
+            ([1.0; 4], [1.0; 4], [1.0; 4]),
+        ];
+        let expected = [
+            [1.0f32, 0.0, 0.5, 1.0],
+            [0.5, 0.5, 0.5, 1.0],
+            [2.0 / 3.0, 0.0, 2.0 / 3.0, 1.0],
+        ];
+        for (quad, want_color) in quads.into_iter().zip(expected) {
+            let (x16, y16, z16) = batch_lanes(&[quad; 4]);
+            let mut out = [Lane16::zero(); 4];
+            assert!(
+                !cube_face16_implicit(&tex, &linear, &x16, &y16, &z16, None, 0xF, &mut out),
+                "Rgb565 seam implicit must fall back"
+            );
+            assert_zero_out(&out, "rejected Rgb565 seam implicit leaves out clean");
+            bound.sample_cube_16(0, &x16, &y16, &z16, &active, &mut out);
+            let want = per_quad_implicit(&tex, &linear, &x16, &y16, &z16, 0xF);
+            assert_batch_close(&out, &want, 0.0, "Rgb565 seam implicit matches scalar");
+            for ch in 0..4 {
+                assert!(
+                    (out[ch].0[0].to_f32s()[0] - want_color[ch]).abs() < 1e-4,
+                    "{quad:?} ch{ch}: {:?} vs {want_color:?}",
+                    out[ch].0[0].to_f32s()
+                );
+            }
+            let lod = Lane16::splat_f32(0.0);
+            let mut out = [Lane16::zero(); 4];
+            assert!(
+                !cube_face16_lod(&tex, &linear, &x16, &y16, &z16, Some(&lod), 0xF, &mut out),
+                "Rgb565 seam explicit lod must fall back"
+            );
+            assert_zero_out(&out, "rejected Rgb565 seam lod leaves out clean");
+            bound.sample_cube_lod_16(0, &x16, &y16, &z16, &lod, &active, &mut out);
+            let want = per_quad_lod(&tex, &linear, &x16, &y16, &z16, &lod, 0xF);
+            assert_batch_close(&out, &want, 0.0, "Rgb565 seam explicit lod matches scalar");
+            for ch in 0..4 {
+                assert!(
+                    (out[ch].0[0].to_f32s()[0] - want_color[ch]).abs() < 1e-4,
+                    "lod {quad:?} ch{ch}: {:?} vs {want_color:?}",
+                    out[ch].0[0].to_f32s()
+                );
             }
         }
     }
