@@ -788,7 +788,7 @@ impl Lane4 {
 
     /// Positive-finite `log2` without the IEEE tail; `pow` applies its own edge cases.
     #[inline(always)]
-    fn log2_pos_fast(self) -> Self {
+    pub(crate) fn log2_pos_fast(self) -> Self {
         Self(log2_pos_fast_v128(self.0))
     }
 
@@ -1547,7 +1547,7 @@ impl Lane4 {
 
     /// Positive-finite `log2` without the IEEE tail; `pow` applies its own edge cases.
     #[inline(always)]
-    fn log2_pos_fast(self) -> Self {
+    pub(crate) fn log2_pos_fast(self) -> Self {
         self.map1(|x| {
             if x.is_nan() || x == f32::INFINITY {
                 x

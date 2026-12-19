@@ -345,7 +345,7 @@ impl TextureSampler for BoundSamplers<'_> {
                 }
                 None => sample_2d_lod_16_quads(tex, state, u, v, &Lane16::zero(), out, qm),
             }
-            self.swizzle_depth_unit(sampler, out);
+            swizzle_depth_16(out, tex.depth_red_only(state));
             return;
         }
         if let Some(plan) = &plan {
@@ -406,7 +406,7 @@ impl TextureSampler for BoundSamplers<'_> {
                 let mut lod = [Lane4::zero(); 4];
                 for (q, slot) in lod.iter_mut().enumerate() {
                     if fallback_qm & (1 << q) != 0 {
-                        *slot = rho_sq[q].max(min_pos).log2().mul(half).add(bias);
+                        *slot = rho_sq[q].max(min_pos).log2_pos_fast().mul(half).add(bias);
                     }
                 }
                 let lod = Lane16(lod);
@@ -420,7 +420,7 @@ impl TextureSampler for BoundSamplers<'_> {
         let bias = Lane4::splat_f32(state.lod_bias);
         for (q, slot) in rho_sq.iter_mut().enumerate() {
             if qm & (1 << q) != 0 {
-                *slot = slot.max(min_pos).log2().mul(half).add(bias);
+                *slot = slot.max(min_pos).log2_pos_fast().mul(half).add(bias);
             }
         }
         let lod = Lane16(rho_sq);
@@ -428,7 +428,7 @@ impl TextureSampler for BoundSamplers<'_> {
             Some(plan) => self.sample_2d_lod_16_resolved(tex, state, plan, qm, u, v, &lod, out),
             None => sample_2d_lod_16_quads(tex, state, u, v, &lod, out, qm),
         }
-        self.swizzle_depth_unit(sampler, out);
+        swizzle_depth_16(out, tex.depth_red_only(state));
     }
 
     fn fast_2d_unit(&self, sampler: u8) -> Option<Fast2DUnit<'_>> {

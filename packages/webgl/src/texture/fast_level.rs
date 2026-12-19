@@ -266,15 +266,14 @@ pub(super) fn sample_2d_lod_16_divergent_blend(
     filter: FilterMode,
     u: &Lane16,
     v: &Lane16,
-    lod: &Lane16,
+    clamped_lod: Lane4,
     q: usize,
     low_level: usize,
-    state: &SamplerState,
-    max: usize,
+    max_f: f32,
     out: &mut [Lane16; 4],
 ) {
     let q = q & 3;
-    let f = lod_quad_frac(lod.0[q], low_level, state, max as f32);
+    let f = lod_quad_frac_clamped(clamped_lod, low_level, max_f);
     blend_quad_two_levels(low, high, filter, u, v, q, f, out);
 }
 

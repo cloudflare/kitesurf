@@ -458,7 +458,7 @@ pub(super) fn sample_2d_lod_16_fast_uniform(
     state: &SamplerState,
     u: &Lane16,
     v: &Lane16,
-    lod: &Lane16,
+    clamped_lod: &[Lane4; 4],
     qm: u8,
     filter: FilterMode,
     low_level: usize,
@@ -483,11 +483,11 @@ pub(super) fn sample_2d_lod_16_fast_uniform(
     fast_level_quads(&low, filter, u, v, qm, out);
     let mut high_out = [Lane16::zero(); 4];
     fast_level_quads(&high, filter, u, v, qm, &mut high_out);
-    for q in 0..4 {
+    for (q, &clamped) in clamped_lod.iter().enumerate() {
         if qm & (1 << q) == 0 {
             continue;
         }
-        let f = lod_quad_frac(lod.0[q], low_level, state, max_f);
+        let f = lod_quad_frac_clamped(clamped, low_level, max_f);
         write_lerp_into(out, q, quad_color(out, q), quad_color(&high_out, q), f);
     }
     true
@@ -517,16 +517,19 @@ pub(super) fn sample_2d_lod_16_fast(
         };
         return sample_fast_level_4quads(kind, level, state, state.mag_filter, u, v, qm, out);
     }
+    let clamped: [Lane4; 4] = core::array::from_fn(|q| clamp_lod_lane4(lod.0[q], state));
     // A uniform positive integer LOD is one level in every mip mode, so it needs no blend.
     if state.mip_filter != MipFilterMode::None {
-        if let Some(idx) = uniform_integer_lod(lod, qm, state, max) {
+        if let Some(idx) = uniform_integer_lod_clamped(&clamped, qm, max) {
             let Some(level) = levels.get(idx) else {
                 return false;
             };
             return sample_fast_level_4quads(kind, level, state, state.min_filter, u, v, qm, out);
         }
     }
-    let Some((lo, hi, mag_bits)) = lod_plan_4quads(lod, state.mip_filter, state, max, qm) else {
+    let Some((lo, hi, mag_bits)) =
+        lod_plan_4quads_clamped(&clamped, state.mip_filter, state, max, qm)
+    else {
         return false;
     };
     let first = (qm.trailing_zeros() as usize) & 3;
@@ -576,7 +579,7 @@ pub(super) fn sample_2d_lod_16_fast(
     );
     if !uniform {
         return sample_2d_lod_16_fast_divergent(
-            kind, levels, state, u, v, lod, qm, lo, hi, mag_bits, max, out,
+            kind, levels, state, u, v, &clamped, qm, lo, hi, mag_bits, max, out,
         );
     }
     sample_2d_lod_16_fast_uniform(
@@ -585,7 +588,7 @@ pub(super) fn sample_2d_lod_16_fast(
         state,
         u,
         v,
-        lod,
+        &clamped,
         qm,
         only_filter,
         low_level,
@@ -605,7 +608,7 @@ pub(super) fn sample_2d_lod_16_fast_divergent(
     state: &SamplerState,
     u: &Lane16,
     v: &Lane16,
-    lod: &Lane16,
+    clamped_lod: &[Lane4; 4],
     qm: u8,
     lo: u32,
     hi: u32,
@@ -647,7 +650,7 @@ pub(super) fn sample_2d_lod_16_fast_divergent(
         if key.1 != key.2 && !fast_level_at_into(kind, levels, key.2, state, &mut high) {
             return false;
         }
-        for q in 0..4 {
+        for (q, &clamped) in clamped_lod.iter().enumerate() {
             if group & (1 << q) == 0 {
                 continue;
             }
@@ -655,7 +658,7 @@ pub(super) fn sample_2d_lod_16_fast_divergent(
                 None => fast_level_color_into_at(low, key.0, u, v, out, q),
                 Some(high) => {
                     sample_2d_lod_16_divergent_blend(
-                        low, high, key.0, u, v, lod, q, key.1, state, max, out,
+                        low, high, key.0, u, v, clamped, q, key.1, max as f32, out,
                     );
                 }
             }
@@ -854,63 +857,49 @@ pub(super) const LEVEL0_RHO_SQ_MARGIN: f32 = 1.999;
 /// Largest bias where a zero-rho `-63 + bias` analytic LOD still rounds to level 0.
 pub(super) const ZERO_RHO_LEVEL0_MAX_BIAS: f32 = 63.5;
 
+/// Pre-clamped quad LODs with the same lane clamp as [`SamplerState::clamp_lod`].
+#[inline(always)]
+pub(super) fn clamp_lod_lane4(lod: Lane4, state: &SamplerState) -> Lane4 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let finite = lod.sub(lod).eq(Lane4::zero());
+        // Rust `f32::max`/`min` match wasm `f32x4.max`/`min` on finite lanes, not pmin/pmax.
+        let min = Lane4(core::arch::wasm32::f32x4_splat(state.min_lod));
+        let max = Lane4(core::arch::wasm32::f32x4_splat(state.max_lod));
+        let clamped = Lane4(core::arch::wasm32::f32x4_min(
+            core::arch::wasm32::f32x4_max(lod.0, min.0),
+            max.0,
+        ));
+        Lane4::select(finite, clamped, lod)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let v = lod.to_f32s();
+        Lane4::from_f32s(
+            state.clamp_lod(v[0]),
+            state.clamp_lod(v[1]),
+            state.clamp_lod(v[2]),
+            state.clamp_lod(v[3]),
+        )
+    }
+}
+
 /// Per-quad explicit-LOD plan: `(mag, lo, hi)`; `None` when lanes straddle a level.
-/// The state pointer is opaque to the caller so the LOD clamp bounds stay inside this
-/// leaf instead of occupying spill slots in [`lod_plan_4quads`]'s loop.
-#[inline(never)]
+#[cfg(test)]
 pub(super) fn lod_quad_plan(
     lod: Lane4,
     mip: MipFilterMode,
     state: &SamplerState,
     max: usize,
 ) -> Option<(bool, u8, u8)> {
-    let state = core::hint::black_box(state);
-    let max_f = max as f32;
-    let l0 = state.clamp_lod(lane_f32(lod, 0));
-    let l1 = state.clamp_lod(lane_f32(lod, 1));
-    let l2 = state.clamp_lod(lane_f32(lod, 2));
-    let l3 = state.clamp_lod(lane_f32(lod, 3));
-    let mag = |l: f32| !l.is_finite() || l <= 0.0;
-    let (m0, m1, m2, m3) = (mag(l0), mag(l1), mag(l2), mag(l3));
-    if m0 || m1 || m2 || m3 {
-        if m0 && m1 && m2 && m3 {
-            return Some((true, 0, 0));
-        }
-        // Mixed lanes keep level 0 with one filter when min/mag match and mips are not Linear.
-        if state.min_filter != state.mag_filter || mip == MipFilterMode::Linear {
-            return None;
-        }
-        if mip == MipFilterMode::None {
-            return Some((false, 0, 0));
-        }
-    }
-    let c0 = if m0 { 0.0 } else { l0.min(max_f) };
-    let c1 = if m1 { 0.0 } else { l1.min(max_f) };
-    let c2 = if m2 { 0.0 } else { l2.min(max_f) };
-    let c3 = if m3 { 0.0 } else { l3.min(max_f) };
-    match mip {
-        MipFilterMode::None => Some((false, 0, 0)),
-        MipFilterMode::Nearest => {
-            let i0 = (round_nonneg(c0) as usize).min(max);
-            let i1 = (round_nonneg(c1) as usize).min(max);
-            let i2 = (round_nonneg(c2) as usize).min(max);
-            let i3 = (round_nonneg(c3) as usize).min(max);
-            if i0 != i1 || i0 != i2 || i0 != i3 {
-                return None;
-            }
-            Some((false, i0 as u8, i0 as u8))
-        }
-        MipFilterMode::Linear => {
-            let i0 = (c0.floor() as usize).min(max);
-            let i1 = (c1.floor() as usize).min(max);
-            let i2 = (c2.floor() as usize).min(max);
-            let i3 = (c3.floor() as usize).min(max);
-            if i0 != i1 || i0 != i2 || i0 != i3 {
-                return None;
-            }
-            Some((false, i0 as u8, (i0 + 1).min(max) as u8))
-        }
-    }
+    let clamped = [
+        clamp_lod_lane4(lod, state),
+        Lane4::zero(),
+        Lane4::zero(),
+        Lane4::zero(),
+    ];
+    let (lo, hi, mag_bits) = lod_plan_4quads_clamped(&clamped, mip, state, max, 1)?;
+    Some((mag_bits & 1 != 0, lo as u8, hi as u8))
 }
 
 /// Plans all four quads' explicit-LOD `(lo, hi, mag_bits)`; `None` when a quad straddles.
@@ -923,35 +912,93 @@ pub(super) fn lod_plan_4quads(
     max: usize,
     qm: u8,
 ) -> Option<(u32, u32, u8)> {
+    let clamped: [Lane4; 4] = core::array::from_fn(|q| clamp_lod_lane4(lod.0[q], state));
+    lod_plan_4quads_clamped(&clamped, mip, state, max, qm)
+}
+
+/// Plans pre-clamped explicit-LOD quads as `(lo, hi, mag_bits)`; `None` when one straddles.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lod_plan_4quads_clamped(
+    clamped: &[Lane4; 4],
+    mip: MipFilterMode,
+    state: &SamplerState,
+    max: usize,
+    qm: u8,
+) -> Option<(u32, u32, u8)> {
+    let zero = Lane4::zero();
+    let one = Lane4::splat_f32(1.0);
+    let half = Lane4::splat_f32(0.5);
+    let max_lane = Lane4::splat_f32(max as f32);
     let mut lo = 0u32;
     let mut hi = 0u32;
     let mut mag_bits = 0u8;
-    for q in 0..4 {
+    for (q, &lv) in clamped.iter().enumerate() {
         if qm & (1 << q) == 0 {
             continue;
         }
-        let (mag, l, h) = lod_quad_plan(lod.0[q], mip, state, max)?;
-        if mag {
+        let mag_mask = lv.sub(lv).eq(zero).not().or(lv.le(zero));
+        let mags = mag_mask.bitmask() as u8 & 0xF;
+        if mags == 0xF {
             mag_bits |= 1 << q;
             continue;
         }
+        if mags != 0 {
+            if state.min_filter != state.mag_filter || mip == MipFilterMode::Linear {
+                return None;
+            }
+            if mip == MipFilterMode::None {
+                continue;
+            }
+        }
+        if mip == MipFilterMode::None {
+            continue;
+        }
+        let c = Lane4::select(mag_mask, zero, lv.min(max_lane));
         let shift = (q & 3) * 8;
-        lo |= (l as u32) << shift;
-        hi |= (h as u32) << shift;
+        match mip {
+            MipFilterMode::Nearest => {
+                let t = c.trunc();
+                let bump = c.sub(t).ge(half);
+                let idx = t.add(Lane4::select(bump, one, zero)).min(max_lane);
+                let iv = idx.to_f32s();
+                if iv[0] != iv[1] || iv[0] != iv[2] || iv[0] != iv[3] {
+                    return None;
+                }
+                let i = (iv[0] as usize).min(max) as u32;
+                lo |= i << shift;
+                hi |= i << shift;
+            }
+            MipFilterMode::Linear => {
+                let f = c.floor();
+                let fv = f.to_f32s();
+                if fv[0] != fv[1] || fv[0] != fv[2] || fv[0] != fv[3] {
+                    return None;
+                }
+                let low = (fv[0] as usize).min(max);
+                let high = (low + 1).min(max);
+                lo |= (low as u32) << shift;
+                hi |= (high as u32) << shift;
+            }
+            MipFilterMode::None => continue,
+        }
     }
     Some((lo, hi, mag_bits))
 }
 
 /// Per-lane fraction of an explicit-LOD quad between `low` and the next level.
+#[inline(always)]
+pub(super) fn lod_quad_frac_clamped(clamped: Lane4, low: usize, max_f: f32) -> Lane4 {
+    clamped
+        .min(Lane4::splat_f32(max_f))
+        .sub(Lane4::splat_f32(low as f32))
+}
+
+/// Per-lane fraction of an explicit-LOD quad between `low` and the next level.
 #[inline(never)]
 pub(super) fn lod_quad_frac(lod: Lane4, low: usize, state: &SamplerState, max_f: f32) -> Lane4 {
-    let state = core::hint::black_box(state);
-    let c0 = state.clamp_lod(lane_f32(lod, 0)).min(max_f);
-    let c1 = state.clamp_lod(lane_f32(lod, 1)).min(max_f);
-    let c2 = state.clamp_lod(lane_f32(lod, 2)).min(max_f);
-    let c3 = state.clamp_lod(lane_f32(lod, 3)).min(max_f);
-    let low_f = low as f32;
-    Lane4::from_f32s(c0 - low_f, c1 - low_f, c2 - low_f, c3 - low_f)
+    let clamped = clamp_lod_lane4(lod, state);
+    lod_quad_frac_clamped(clamped, low, max_f)
 }
 
 /// `(lo, hi, frac)` per quad for one batch LOD vector, matching `mip_levels` lane for lane.
@@ -989,18 +1036,17 @@ pub(super) fn lod_le_zero(lod: &Lane16, qm: u8) -> bool {
 
 /// The one positive integer LOD every active lane clamps to, for the uniform-level bypass.
 #[inline(always)]
-pub(super) fn uniform_integer_lod(
-    lod: &Lane16,
+pub(super) fn uniform_integer_lod_clamped(
+    clamped: &[Lane4; 4],
     qm: u8,
-    state: &SamplerState,
     max: usize,
 ) -> Option<usize> {
     let mut level: Option<usize> = None;
-    for q in 0..4 {
+    for (q, &lod) in clamped.iter().enumerate() {
         if qm & (1 << q) == 0 {
             continue;
         }
-        let l = lod.0[q].to_f32s().map(|v| state.clamp_lod(v));
+        let l = lod.to_f32s();
         let first = l[0];
         // A positive integer selects one level in every mip mode: `Nearest` rounds to it and
         // `Linear` blends it with the next at weight 0.
@@ -1017,6 +1063,18 @@ pub(super) fn uniform_integer_lod(
         }
     }
     level
+}
+
+/// The one positive integer LOD every active lane clamps to, for the uniform-level bypass.
+#[inline(always)]
+pub(super) fn uniform_integer_lod(
+    lod: &Lane16,
+    qm: u8,
+    state: &SamplerState,
+    max: usize,
+) -> Option<usize> {
+    let clamped: [Lane4; 4] = core::array::from_fn(|q| clamp_lod_lane4(lod.0[q], state));
+    uniform_integer_lod_clamped(&clamped, qm, max)
 }
 
 /// One quad's trilinear POT linear sample written into `out[q]`; false when a level
