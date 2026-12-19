@@ -7,9 +7,10 @@
 //! cannot reproduce falls back to the generic bridge.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::panic;
 use std::rc::Weak;
+
+use rustc_hash::FxHashMap;
 
 use boa_engine::{
     builtins::typed_array::TypedArrayKind,
@@ -331,15 +332,35 @@ struct Brand {
     shadowed: u64,
 }
 
+const NO_BRAND: Brand = Brand {
+    node: -1,
+    epoch: 0,
+    webgl2: false,
+    shadowed: u64::MAX,
+};
+
+struct PrimaryFastFns {
+    node_id: u32,
+    ops: [Option<WeakJsObject>; OP_COUNT],
+}
+
 thread_local! {
     static BINDING: RefCell<Option<Binding>> = const { RefCell::new(None) };
     // Advanced whenever V8 code may have run, mirroring dom_fastpath's hook.
     static V8_EPOCH: Cell<u64> = const { Cell::new(1) };
-    static CTX_BY_HANDLE: RefCell<HashMap<u64, Brand>> = RefCell::new(HashMap::new());
-    static HANDLE_INFO_BY_V8: RefCell<HashMap<u64, (u8, i32)>> = RefCell::new(HashMap::new());
-    static LAST_FLUSH_EPOCH: RefCell<HashMap<u32, u64>> = RefCell::new(HashMap::new());
+    static CTX_BY_HANDLE: RefCell<FxHashMap<u64, Brand>> = RefCell::new(FxHashMap::default());
+    // One-slot mirror of CTX_BY_HANDLE for the hot handle's verdict.
+    static LAST_BRAND: Cell<(u64, Brand)> = const { Cell::new((u64::MAX, NO_BRAND)) };
+    static HANDLE_INFO_BY_V8: RefCell<FxHashMap<u64, (u8, i32)>> =
+        RefCell::new(FxHashMap::default());
+    static LAST_FLUSH_EPOCH: RefCell<FxHashMap<u32, u64>> = RefCell::new(FxHashMap::default());
+    // Mirrors LAST_FLUSH_EPOCH's hot node so a flush check skips the map borrow.
+    static LAST_FLUSH_FAST: Cell<(u32, u64)> = const { Cell::new((u32::MAX, 0)) };
     // Weak because each method holds its receiver, so a strong entry would pin the context.
-    static FASTFN_CACHE: RefCell<HashMap<(u32, u8), WeakJsObject>> = RefCell::new(HashMap::new());
+    static FASTFN_CACHE: RefCell<FxHashMap<(u32, u8), WeakJsObject>> =
+        RefCell::new(FxHashMap::default());
+    // Primary context's fast methods sit in a flat array, avoiding map hashing.
+    static FASTFN_PRIMARY: RefCell<Option<PrimaryFastFns>> = const { RefCell::new(None) };
     static FLOAT_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static INT_SCRATCH: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
     static UINT_SCRATCH: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
@@ -471,10 +492,28 @@ pub(crate) fn bind(
             map.remove(&node_id);
         }
     });
+    LAST_FLUSH_FAST.with(|c| {
+        if c.get().0 == node_id {
+            c.set((u32::MAX, 0));
+        }
+    });
+    LAST_BRAND.with(|c| c.set((u64::MAX, NO_BRAND)));
     FASTFN_CACHE.with(|m| {
         if let Ok(mut map) = m.try_borrow_mut() {
             map.retain(|(node, _), _| *node != node_id);
         }
+    });
+    FASTFN_PRIMARY.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return;
+        };
+        if slot
+            .as_ref()
+            .is_some_and(|primary| primary.node_id == node_id)
+        {
+            *slot = None;
+        }
+        drop(slot);
     });
     arm_v8_ran();
 }
@@ -502,16 +541,39 @@ pub(crate) fn release(node_id: u32) {
             map.remove(&node_id);
         }
     });
+    LAST_FLUSH_FAST.with(|c| {
+        if c.get().0 == node_id {
+            c.set((u32::MAX, 0));
+        }
+    });
+    LAST_BRAND.with(|c| c.set((u64::MAX, NO_BRAND)));
     FASTFN_CACHE.with(|m| {
         if let Ok(mut map) = m.try_borrow_mut() {
             map.retain(|(node, _), _| *node != node_id);
         }
+    });
+    FASTFN_PRIMARY.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return;
+        };
+        if slot
+            .as_ref()
+            .is_some_and(|primary| primary.node_id == node_id)
+        {
+            *slot = None;
+        }
+        drop(slot);
     });
 }
 
 pub(crate) fn evict_handle(handle: u64) {
     CTX_BY_HANDLE.with(|m| {
         m.borrow_mut().remove(&handle);
+    });
+    LAST_BRAND.with(|c| {
+        if c.get().0 == handle {
+            c.set((u64::MAX, NO_BRAND));
+        }
     });
     HANDLE_INFO_BY_V8.with(|m| {
         m.borrow_mut().remove(&handle);
@@ -610,15 +672,21 @@ fn brand(handle: u64, epoch: u64, ctx: &mut Context) -> Brand {
 
 fn brand_for(handle: u64, ctx: &mut Context) -> Option<Brand> {
     let epoch = V8_EPOCH.with(Cell::get);
-    if let Some(brand) = CTX_BY_HANDLE.with(|m| m.borrow().get(&handle).copied()) {
-        if brand.node < 0 || brand.epoch == epoch {
-            return (brand.node >= 0).then_some(brand);
+    let (last_handle, last) = LAST_BRAND.with(Cell::get);
+    if last_handle == handle && (last.node < 0 || last.epoch == epoch) {
+        return (last.node >= 0).then_some(last);
+    }
+    if let Some(cached) = CTX_BY_HANDLE.with(|m| m.borrow().get(&handle).copied()) {
+        if cached.node < 0 || cached.epoch == epoch {
+            LAST_BRAND.with(|c| c.set((handle, cached)));
+            return (cached.node >= 0).then_some(cached);
         }
     }
     let verdict = brand(handle, epoch, ctx);
     CTX_BY_HANDLE.with(|m| {
         m.borrow_mut().insert(handle, verdict);
     });
+    LAST_BRAND.with(|c| c.set((handle, verdict)));
     (verdict.node >= 0).then_some(verdict)
 }
 
@@ -633,8 +701,12 @@ pub(crate) fn has_context(v8_id: u64) -> bool {
     if !bound {
         return false;
     }
-    if let Some(brand) = CTX_BY_HANDLE.with(|m| m.borrow().get(&v8_id).copied()) {
-        return brand.node >= 0;
+    let (last_handle, last) = LAST_BRAND.with(Cell::get);
+    if last_handle == v8_id {
+        return last.node >= 0;
+    }
+    if let Some(cached) = CTX_BY_HANDLE.with(|m| m.borrow().get(&v8_id).copied()) {
+        return cached.node >= 0;
     }
     let v8 = get_v8(v8_id);
     let node = if v8.is_object() {
@@ -653,23 +725,26 @@ pub(crate) fn has_context(v8_id: u64) -> bool {
     let node = node.map_or(-1, |id| id as i32);
     // Epoch 0 marks a context-only verdict, so `brand_for` still fills `webgl2` and
     // `shadowed` on the first property read because live epochs start at 1.
-    CTX_BY_HANDLE.with(|m| {
+    let verdict = Brand {
+        node,
+        epoch: 0,
+        webgl2: false,
+        shadowed: u64::MAX,
+    };
+    let inserted = CTX_BY_HANDLE.with(|m| {
         let Ok(mut map) = m.try_borrow_mut() else {
-            return;
+            return false;
         };
         if map.len() >= MAX_CTX_CACHE_ENTRIES {
             map.clear();
         }
-        map.insert(
-            v8_id,
-            Brand {
-                node,
-                epoch: 0,
-                webgl2: false,
-                shadowed: u64::MAX,
-            },
-        );
+        map.insert(v8_id, verdict);
+        drop(map);
+        true
     });
+    if inserted {
+        LAST_BRAND.with(|c| c.set((v8_id, verdict)));
+    }
     node >= 0
 }
 
@@ -704,7 +779,11 @@ fn run_gl_fast(node_id: u32, mut f: impl FnMut(&mut GlContext)) -> Option<()> {
 
 fn ensure_flushed(node_id: u32, ctx: &mut Context) -> bool {
     let epoch = V8_EPOCH.with(Cell::get);
+    if LAST_FLUSH_FAST.with(Cell::get) == (node_id, epoch) {
+        return true;
+    }
     if LAST_FLUSH_EPOCH.with(|m| m.borrow().get(&node_id).copied()) == Some(epoch) {
+        LAST_FLUSH_FAST.with(|c| c.set((node_id, epoch)));
         return true;
     }
     let Some(flush) = callback(node_id, |binding| binding.flush()).flatten() else {
@@ -717,6 +796,7 @@ fn ensure_flushed(node_id: u32, ctx: &mut Context) -> bool {
     LAST_FLUSH_EPOCH.with(|m| {
         m.borrow_mut().insert(node_id, after);
     });
+    LAST_FLUSH_FAST.with(|c| c.set((node_id, after)));
     true
 }
 
@@ -831,6 +911,45 @@ pub(crate) fn try_fast_get(
         return None;
     }
     let node_id = brand.node as u32;
+    let op_index = usize::from(op);
+    if op_index < OP_COUNT {
+        let primary = FASTFN_PRIMARY.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(PrimaryFastFns {
+                    node_id,
+                    ops: std::array::from_fn(|_| None),
+                });
+            }
+            let hit = match slot.as_ref() {
+                Some(entry) if entry.node_id == node_id => {
+                    Some(entry.ops[op_index].as_ref().and_then(WeakJsObject::upgrade))
+                }
+                _ => None,
+            };
+            drop(slot);
+            hit
+        });
+        if let Some(cached) = primary {
+            let function = match cached {
+                Some(function) => function,
+                None => {
+                    let function = make_gl_method(node_id, handle, op, receiver, ctx);
+                    FASTFN_PRIMARY.with(|cell| {
+                        let mut slot = cell.borrow_mut();
+                        if let Some(entry) = slot.as_mut() {
+                            if entry.node_id == node_id {
+                                entry.ops[op_index] = Some(function.downgrade());
+                            }
+                        }
+                        drop(slot);
+                    });
+                    function
+                }
+            };
+            return Some(BoaValue::from(function));
+        }
+    }
     let cached = FASTFN_CACHE.with(|m| {
         m.borrow()
             .get(&(node_id, op))
@@ -944,6 +1063,9 @@ fn fast_location(node_id: u32, args: &[BoaValue], index: usize, ctx: &mut Contex
 
 // JavaScript ToInt32/ToUint32, which the shim applies with `| 0` and `>>> 0`.
 fn to_int32(value: f64) -> i32 {
+    if (-2_147_483_648.0..4_294_967_296.0).contains(&value) {
+        return (value as i64) as i32;
+    }
     if !value.is_finite() {
         return 0;
     }
@@ -1261,6 +1383,45 @@ fn collect_v8_uints(
     })
 }
 
+// Copies a small Boa Float32Array straight into a stack buffer, skipping scratch borrows.
+fn collect_boa_f32_inline(
+    value: Option<&BoaValue>,
+    ctx: &mut Context,
+    offset: usize,
+    length: Option<usize>,
+    out: &mut [f32; 16],
+) -> Option<usize> {
+    let obj = value.and_then(BoaValue::as_object)?;
+    let byte_offset = {
+        let ta = obj.downcast_ref::<boa_engine::builtins::typed_array::TypedArray>()?;
+        if ta.kind() != TypedArrayKind::Float32 {
+            return None;
+        }
+        usize::try_from(ta.byte_offset()).ok()?
+    };
+    let array = JsTypedArray::from_object(obj.clone()).ok()?;
+    let buffer = array.buffer(ctx).ok()?;
+    let buffer = JsArrayBuffer::from_object(buffer.as_object()?.clone()).ok()?;
+    let bytes = buffer.data()?;
+    let byte_length = {
+        let ta = obj.downcast_ref::<boa_engine::builtins::typed_array::TypedArray>()?;
+        usize::try_from(ta.byte_length(bytes.len())).ok()?
+    };
+    let end = byte_offset.checked_add(byte_length)?;
+    let slice = bytes.get(byte_offset..end)?;
+    let elements = slice.len() / 4;
+    let start = offset.min(elements);
+    let take = length.map_or(elements - start, |want| want.min(elements - start));
+    if take > out.len() {
+        return None;
+    }
+    let window = slice.get(start * 4..(start + take) * 4)?;
+    for (slot, chunk) in out[..take].iter_mut().zip(window.chunks_exact(4)) {
+        *slot = f32::from_le_bytes(<[u8; 4]>::try_from(chunk).ok()?);
+    }
+    Some(take)
+}
+
 fn collect_floats(
     value: Option<&BoaValue>,
     ctx: &mut Context,
@@ -1410,6 +1571,15 @@ fn uniform_floats(node_id: u32, comps: u8, args: &[BoaValue], ctx: &mut Context)
     };
     let offset = src_offset_arg(args, 2)?;
     let length = src_length_arg(args, 3)?;
+    let mut inline = [0.0f32; 16];
+    if let Some(n) = collect_boa_f32_inline(args.get(1), ctx, offset, length, &mut inline) {
+        return run_gl_fast(node_id, |gl| match comps {
+            1 => gl.uniform1fv(loc, &inline[..n]),
+            2 => gl.uniform2fv(loc, &inline[..n]),
+            3 => gl.uniform3fv(loc, &inline[..n]),
+            _ => gl.uniform4fv(loc, &inline[..n]),
+        });
+    }
     FLOAT_SCRATCH.with(|scratch| {
         let mut values = scratch.try_borrow_mut().ok()?;
         values.clear();
@@ -1489,6 +1659,14 @@ fn uniform_matrix(node_id: u32, dim: u8, args: &[BoaValue], ctx: &mut Context) -
     let transpose = bool_at(args, 1);
     let offset = src_offset_arg(args, 3)?;
     let length = src_length_arg(args, 4)?;
+    let mut inline = [0.0f32; 16];
+    if let Some(n) = collect_boa_f32_inline(args.get(2), ctx, offset, length, &mut inline) {
+        return run_gl_fast(node_id, |gl| match dim {
+            2 => gl.uniform_matrix2fv(loc, transpose, &inline[..n]),
+            3 => gl.uniform_matrix3fv(loc, transpose, &inline[..n]),
+            _ => gl.uniform_matrix4fv(loc, transpose, &inline[..n]),
+        });
+    }
     FLOAT_SCRATCH.with(|scratch| {
         let mut values = scratch.try_borrow_mut().ok()?;
         values.clear();
