@@ -5,7 +5,10 @@
 use super::*;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use core::arch::wasm32::{i32x4_shuffle, i64x2_extract_lane};
+use core::arch::wasm32::{
+    i16x8_add, i16x8_mul, i16x8_shuffle, i16x8_splat, i16x8_sub, i32x4_shuffle, i64x2_extract_lane,
+    u16x8_min, u32x4_all_true, u32x4_ge, v128_and, v128_any_true,
+};
 
 /// Intersects the covered and early-Z bytes of one packed VRS quad mask.
 #[inline(always)]
@@ -411,6 +414,89 @@ fn split_row_pair<T>(rows: &mut [T], r0: usize, r1: usize) -> (&mut T, &mut T) {
         let (head, tail) = rows.split_at_mut(r0);
         (&mut tail[0], &mut head[r1])
     }
+}
+
+/// Loads one 16-byte color chunk at `off` in a tile row.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn load_color_chunk(row: &[u8; 128], off: usize) -> v128 {
+    let lo = u64::from_le_bytes(row[off..off + 8].try_into().unwrap());
+    let hi = u64::from_le_bytes(row[off + 8..off + 16].try_into().unwrap());
+    u64x2(lo, hi)
+}
+
+/// Blends two RGBA8 pixels in `src` against two row destinations (`dst0`, `dst1`), computing
+/// source-side blend factors once for both rows of a 2x2 VRS strip.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn blend_fixed_pair_u16_both<const KIND: u8>(src: v128, dst0: v128, dst1: v128) -> (v128, v128) {
+    let a = i16x8_shuffle::<3, 3, 3, 3, 7, 7, 7, 7>(src, src);
+    if KIND <= FIXED_SRC_ALPHA_ONE_ALPHA {
+        let inv = i16x8_sub(i16x8_splat(255), a);
+        let s = if KIND == FIXED_SRC_ALPHA_ONE_ALPHA {
+            fixed_alpha_lanes(src, 255)
+        } else {
+            src
+        };
+        let sa = i16x8_mul(s, a);
+        (
+            fp_div255_v128(i16x8_add(sa, i16x8_mul(dst0, inv))),
+            fp_div255_v128(i16x8_add(sa, i16x8_mul(dst1, inv))),
+        )
+    } else if KIND == FIXED_PREMULT {
+        let inv = i16x8_sub(i16x8_splat(255), a);
+        let max = i16x8_splat(255);
+        let d0 = fp_div255_v128(i16x8_mul(dst0, inv));
+        let d1 = fp_div255_v128(i16x8_mul(dst1, inv));
+        (
+            u16x8_min(i16x8_add(src, d0), max),
+            u16x8_min(i16x8_add(src, d1), max),
+        )
+    } else {
+        let s = if KIND == FIXED_SRC_ALPHA_ONE_ALPHA_ONE {
+            fixed_alpha_lanes(src, 255)
+        } else if KIND == FIXED_SRC_ALPHA_ONE_KEEP {
+            fixed_alpha_lanes(src, 0)
+        } else {
+            src
+        };
+        let term = fp_div255_v128(i16x8_mul(s, a));
+        let max = i16x8_splat(255);
+        (
+            u16x8_min(i16x8_add(term, dst0), max),
+            u16x8_min(i16x8_add(term, dst1), max),
+        )
+    }
+}
+
+/// Blends four contiguous RGBA8 pixels (`src4`) onto two tile rows at byte offset `off`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn blend_fixed_vrs_chunk_rows<const KIND: u8>(
+    row0: &mut [u8; 128],
+    row1: &mut [u8; 128],
+    off: usize,
+    src4: v128,
+    alpha_or_v: v128,
+) {
+    let s_lo = u16x8_extend_low_u8x16(src4);
+    let s_hi = u16x8_extend_high_u8x16(src4);
+    let d0 = load_color_chunk(row0, off);
+    let d1 = load_color_chunk(row1, off);
+    let (r0_lo, r1_lo) = blend_fixed_pair_u16_both::<KIND>(
+        s_lo,
+        u16x8_extend_low_u8x16(d0),
+        u16x8_extend_low_u8x16(d1),
+    );
+    let (r0_hi, r1_hi) = blend_fixed_pair_u16_both::<KIND>(
+        s_hi,
+        u16x8_extend_high_u8x16(d0),
+        u16x8_extend_high_u8x16(d1),
+    );
+    let out0 = v128_or(u8x16_narrow_i16x8(r0_lo, r0_hi), alpha_or_v);
+    let out1 = v128_or(u8x16_narrow_i16x8(r1_lo, r1_hi), alpha_or_v);
+    store_color_chunk(row0, off, out0);
+    store_color_chunk(row1, off, out1);
 }
 
 /// Stores one 16-byte color chunk at `off` in a tile row.
@@ -1381,7 +1467,7 @@ fn flush_vrs_blend_row<const FIXED: u8, const COARSE: bool>(
         }
     }
     for s in 0..QUADS_PER_BATCH {
-        let (slot_fixed, lo, hi) = if has_fixed {
+        let (slot_fixed, words_v, lo, hi) = if has_fixed {
             let r4 = batch.outs[0][0].0[s];
             let g4 = batch.outs[0][1].0[s];
             let b4 = batch.outs[0][2].0[s];
@@ -1390,15 +1476,52 @@ fn flush_vrs_blend_row<const FIXED: u8, const COARSE: bool>(
                 let words = pack_slot_words(r4, g4, b4, a4);
                 (
                     true,
+                    words,
                     i64x2_extract_lane::<0>(words) as u64,
                     i64x2_extract_lane::<1>(words) as u64,
                 )
             } else {
-                (false, 0u64, 0u64)
+                (false, i32x4_splat(0), 0u64, 0u64)
             }
         } else {
-            (false, 0u64, 0u64)
+            (false, i32x4_splat(0), 0u64, 0u64)
         };
+        if !COARSE && has_fixed && slot_fixed {
+            let alpha_mask = i32x4_splat(0xFF00_0000u32 as i32);
+            if alpha_or == 0 {
+                let any_visible = if FIXED == FIXED_PREMULT {
+                    v128_any_true(words_v)
+                } else {
+                    v128_any_true(v128_and(words_v, alpha_mask))
+                };
+                if !any_visible {
+                    continue;
+                }
+            }
+            let src01 = i32x4_shuffle::<0, 0, 1, 1>(words_v, words_v);
+            let src23 = i32x4_shuffle::<2, 2, 3, 3>(words_v, words_v);
+            let alpha_or_v = i32x4_splat(alpha_or as i32);
+            let r1 = (ly + 1) & (TILE_SIZE as usize - 1);
+            let (color_rows, _) = cache.color.as_flattened_mut().as_chunks_mut::<128>();
+            let (crow0, crow1) = split_row_pair(color_rows, ly, r1);
+            let off = s * 32;
+            let overwrite = matches!(
+                FIXED,
+                FIXED_SRC_ALPHA | FIXED_SRC_ALPHA_ONE_ALPHA | FIXED_PREMULT
+            );
+            if overwrite && u32x4_all_true(u32x4_ge(words_v, alpha_mask)) {
+                let o01 = v128_or(src01, alpha_or_v);
+                let o23 = v128_or(src23, alpha_or_v);
+                store_color_chunk(crow0, off, o01);
+                store_color_chunk(crow0, off + 16, o23);
+                store_color_chunk(crow1, off, o01);
+                store_color_chunk(crow1, off + 16, o23);
+            } else {
+                blend_fixed_vrs_chunk_rows::<FIXED>(crow0, crow1, off, src01, alpha_or_v);
+                blend_fixed_vrs_chunk_rows::<FIXED>(crow0, crow1, off + 16, src23, alpha_or_v);
+            }
+            continue;
+        }
         for lane in 0..4usize {
             let (ox, oy) = if COARSE {
                 (s * 4 + (lane & 1) * 2, (lane >> 1) * 2)
