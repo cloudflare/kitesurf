@@ -390,15 +390,53 @@ fn cube_face16_implicit(
         let filter = state.min_filter;
         return sample_cube_single_level_4quads(first, state, filter, &s16, &t16, qm, false, out);
     }
+    let mag_rho_sq = Lane4::splat_f32(state.mag_rho_sq());
+    let mut magnified = state.min_lod <= 0.0;
+    let mut rho_sq = [Lane4::zero(); 4];
+    for (q, slot) in rho_sq.iter_mut().enumerate() {
+        if qm & (1 << q) == 0 {
+            continue;
+        }
+        let r = cube_face_analytic_rho_sq_quad(face, w, h, x.0[q], y.0[q], z.0[q]);
+        magnified &= r.le(mag_rho_sq).mask_all();
+        *slot = r;
+    }
+    if magnified {
+        return sample_cube_single_level_4quads(
+            first,
+            state,
+            state.mag_filter,
+            &s16,
+            &t16,
+            qm,
+            false,
+            out,
+        );
+    }
+    let min_pos = Lane4::splat_f32(f32::MIN_POSITIVE);
+    let half = Lane4::splat_f32(0.5);
+    let bias = Lane4::splat_f32(state.lod_bias);
+    let min_lod = Lane4::splat_f32(state.min_lod);
+    let max_lod = Lane4::splat_f32(state.max_lod);
     let lods = Lane16(core::array::from_fn(|q| {
         if qm & (1 << q) == 0 {
             return Lane4::zero();
         }
-        cube_face_analytic_lod_quad(state, face, w, h, x.0[q], y.0[q], z.0[q])
+        rho_sq[q]
+            .max(min_pos)
+            .log2()
+            .mul(half)
+            .add(bias)
+            .max(min_lod)
+            .min(max_lod)
     }));
     let mut frac = [Lane4::zero(); 4];
     let max = window.len().saturating_sub(1);
     let Some((filter, lo, hi)) = plan_cube_quads(&lods, state, max, qm, &mut frac) else {
+        if (qm & (qm - 1)) != 0 {
+            sample_cube_divergent_quads(tex, window, state, x, y, z, &s16, &t16, &lods, qm, out);
+            return true;
+        }
         return false;
     };
     if lo == hi {
@@ -410,6 +448,57 @@ fn cube_face16_implicit(
     sample_cube_two_levels_4quads(
         window, state, filter, lo, hi, &s16, &t16, &frac, qm, false, out,
     )
+}
+
+/// Samples a shared-face batch whose active quads diverge in mip plan without re-projecting
+/// or recomputing LOD; quads that straddle a mip boundary fall back to scalar per-lane sampling.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_cube_divergent_quads(
+    tex: &Texture,
+    window: &[MipLevel],
+    state: &SamplerState,
+    x: &Lane16,
+    y: &Lane16,
+    z: &Lane16,
+    s16: &Lane16,
+    t16: &Lane16,
+    lods: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) {
+    let max = window.len().saturating_sub(1);
+    let mut frac = [Lane4::zero(); 4];
+    for q in 0..4 {
+        let bit = 1u8 << q;
+        if qm & bit == 0 {
+            continue;
+        }
+        let plan = cube_lod_plan(&lods.0[q], state, max, &mut frac[q]);
+        if plan != u32::MAX {
+            let filter = if plan & (1 << 16) != 0 {
+                state.mag_filter
+            } else {
+                state.min_filter
+            };
+            let lo = (plan & 0xff) as usize;
+            let hi = ((plan >> 8) & 0xff) as usize;
+            let ok = if lo == hi {
+                window.get(lo).is_some_and(|level| {
+                    sample_cube_single_level_4quads(level, state, filter, s16, t16, bit, false, out)
+                })
+            } else {
+                sample_cube_two_levels_4quads(
+                    window, state, filter, lo, hi, s16, t16, &frac, bit, false, out,
+                )
+            };
+            if ok {
+                continue;
+            }
+        }
+        tex.sample_cube_quad_into(state, x.0[q], y.0[q], z.0[q], out, q);
+    }
 }
 
 /// Plans one quad's explicit-LOD sample, writing its blend fraction into `frac` and

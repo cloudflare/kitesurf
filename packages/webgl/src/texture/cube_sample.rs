@@ -25,10 +25,9 @@ fn face_project(face: usize, rx: f32, ry: f32, rz: f32) -> (f32, f32, f32) {
     }
 }
 
-/// Analytic cube LOD of a same-face quad directly in `Lane4` (`GLES 3.0 §8.14.1`
-/// derivative form), adding the sampler bias and clamping to `[min_lod, max_lod]`.
-pub(super) fn cube_face_analytic_lod_quad(
-    state: &SamplerState,
+/// Analytic squared texel footprint `rho^2` of a same-face cube quad (`GLES 3.0 §8.14.1`
+/// derivative form), sanitized to `0.0` for non-finite or zero-major-axis lanes.
+pub(super) fn cube_face_analytic_rho_sq_quad(
     face: usize,
     width: u32,
     height: u32,
@@ -69,7 +68,22 @@ pub(super) fn cube_face_analytic_lod_quad(
         .and(finite(tc))
         .and(finite(rho_sq))
         .and(rho_sq.ge(zero));
-    let rho_sq = Lane4::select(valid, rho_sq, zero).max(Lane4::splat_f32(f32::MIN_POSITIVE));
+    Lane4::select(valid, rho_sq, zero)
+}
+
+/// Analytic cube LOD of a same-face quad directly in `Lane4` (`GLES 3.0 §8.14.1`
+/// derivative form), adding the sampler bias and clamping to `[min_lod, max_lod]`.
+pub(super) fn cube_face_analytic_lod_quad(
+    state: &SamplerState,
+    face: usize,
+    width: u32,
+    height: u32,
+    x: Lane4,
+    y: Lane4,
+    z: Lane4,
+) -> Lane4 {
+    let rho_sq = cube_face_analytic_rho_sq_quad(face, width, height, x, y, z)
+        .max(Lane4::splat_f32(f32::MIN_POSITIVE));
     let lod = rho_sq
         .log2()
         .mul(Lane4::splat_f32(0.5))
