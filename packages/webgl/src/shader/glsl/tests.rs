@@ -2195,6 +2195,37 @@ void main() {
 }
 
 #[test]
+fn texture_size_on_unsigned_sampler_returns_signed_ivec() {
+    ok(
+        r#"#version 300 es
+precision highp float;
+uniform highp usampler2D u_mask;
+out vec4 fragColor;
+void main() {
+  ivec2 sz = textureSize(u_mask, 0);
+  fragColor = vec4(float(sz.x), float(sz.y), 0.0, 1.0);
+}
+"#,
+        ShaderStage::Fragment,
+        GlApi::WebGl2,
+    );
+    let e = err(
+        r#"#version 300 es
+precision highp float;
+uniform highp usampler2D u_mask;
+out vec4 fragColor;
+void main() {
+  uvec2 sz = textureSize(u_mask, 0);
+  fragColor = vec4(float(sz.x), 0.0, 0.0, 1.0);
+}
+"#,
+        ShaderStage::Fragment,
+        GlApi::WebGl2,
+    );
+    assert!(e.contains("unsigned"), "{e}");
+}
+
+#[test]
 fn bit_intrinsics_lower_to_bit_ops() {
     let fs = ok(
         r#"#version 300 es

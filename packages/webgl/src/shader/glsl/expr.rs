@@ -1485,7 +1485,7 @@ impl Compiler {
             self.b
                 .call_texture(name, slot, kind, &args, self.stage == ShaderStage::Fragment)?;
         self.recycle_args(args);
-        if kind.is_unsigned_int() {
+        if kind.is_unsigned_int() && name != "textureSize" {
             self.mark_unsigned(&v);
         }
         Ok(v)
