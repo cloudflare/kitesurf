@@ -598,6 +598,20 @@ pub(crate) fn qoi_header_matches(bytes: &[u8], w: u32, h: u32) -> bool {
 /// Every read is bounds-checked, so truncated or corrupt streams return `None` without panicking.
 #[inline(never)]
 pub(crate) fn decode_qoi_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    decode_qoi_rgba_into(bytes, expected_w, expected_h, &mut out)?;
+    Some(out)
+}
+
+/// Decodes a QOI payload directly into `out`, reusing its allocation, and returns whether every
+/// decoded pixel is fully opaque (`alpha == 255`). Returns `None` on invalid or corrupt streams.
+#[inline(never)]
+fn decode_qoi_rgba_into(
+    bytes: &[u8],
+    expected_w: u32,
+    expected_h: u32,
+    out: &mut Vec<u8>,
+) -> Option<bool> {
     let (header, rest) = bytes.split_first_chunk::<QOI_HEADER_BYTES>()?;
     let (body, marker) = rest.split_last_chunk::<QOI_END_MARKER_BYTES>()?;
     if !header.starts_with(b"qoif")
@@ -616,10 +630,12 @@ pub(crate) fn decode_qoi_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) ->
     }
     let px_count = px_u64 as usize;
     let out_len = px_count * 4;
-    let mut out: Vec<u8> = Vec::with_capacity(out_len);
+    out.clear();
+    out.reserve(out_len);
     let mut dst = out.spare_capacity_mut()[..out_len].as_chunks_mut::<4>().0;
     let mut index = [0u32; 64];
     let mut px = 0xff00_0000u32;
+    let mut all_opaque = true;
     let mut body = body;
     while !dst.is_empty() {
         let (&b1, tail) = body.split_first()?;
@@ -642,9 +658,13 @@ pub(crate) fn decode_qoi_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) ->
                 let (rgba, tail) = body.split_first_chunk::<4>()?;
                 body = tail;
                 px = u32::from_le_bytes(*rgba);
+                all_opaque &= (px >> 24) == 0xff;
             }
             _ => match b1 & QOI_TAG_MASK {
-                0 => px = index[((b1 & QOI_PAYLOAD_MASK) as usize) & 63],
+                0 => {
+                    px = index[((b1 & QOI_PAYLOAD_MASK) as usize) & 63];
+                    all_opaque &= (px >> 24) == 0xff;
+                }
                 QOI_OP_DIFF => {
                     let dr = ((b1 >> 4) & 0x03).wrapping_sub(2);
                     let dg = ((b1 >> 2) & 0x03).wrapping_sub(2);
@@ -726,7 +746,7 @@ pub(crate) fn decode_qoi_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) ->
     unsafe {
         out.set_len(out_len);
     }
-    Some(out)
+    Some(all_opaque)
 }
 
 /// Decodes the heavyweight encoded formats off the QOI/raw dispatch path so their
@@ -1092,10 +1112,14 @@ fn decode_inline_image_entries<'a>(
 fn decode_inline_images_borrowed(
     resources: &scene_decode::BorrowedResources<'_>,
     cache: Option<&mut InlineImageCache>,
+    skip_hash: Option<u64>,
 ) -> (HashMap<u64, ImageData>, HashMap<u64, Color>) {
     let mut keys: Vec<u64> = resources.by_hash.keys().copied().collect();
     keys.sort_unstable();
     let entries = keys.into_iter().filter_map(|hash| {
+        if skip_hash == Some(hash) {
+            return None;
+        }
         let res = resources.by_hash.get(&hash)?;
         if res.kind != ResourceKind::Image || res.data.is_empty() {
             return None;
@@ -1183,7 +1207,17 @@ impl<'a> ReplayContext<'a> {
         resources: &scene_decode::BorrowedResources<'_>,
         inline_cache: Option<&mut InlineImageCache>,
     ) -> Self {
-        let (inline_images, inline_solid) = decode_inline_images_borrowed(resources, inline_cache);
+        Self::new_skipping_image(store, resources, inline_cache, None)
+    }
+
+    fn new_skipping_image(
+        store: &'a ResourceStore,
+        resources: &scene_decode::BorrowedResources<'_>,
+        inline_cache: Option<&mut InlineImageCache>,
+        skip_hash: Option<u64>,
+    ) -> Self {
+        let (inline_images, inline_solid) =
+            decode_inline_images_borrowed(resources, inline_cache, skip_hash);
         let mut fonts_by_id = HashMap::new();
         for (font_id, meta) in &resources.font_meta {
             fonts_by_id.insert(
@@ -2914,6 +2948,7 @@ struct FullViewportImageProbe {
     image_draw_op: u32,
     image_hash: Option<u64>,
     overlay_bbox: Option<[f32; 4]>,
+    overlay_uses_image: bool,
     bail: bool,
 }
 
@@ -3073,11 +3108,14 @@ impl SceneVisitor for FullViewportImageProbe {
         _: DecodedFillRule,
         transform: DecodedTransform,
         _: Option<DecodedTransform>,
-        _: DecodedPaint,
+        paint: DecodedPaint,
         path: &[DecodedPathEl],
     ) {
         self.draw_ops += 1;
         if self.image_hash.is_some() {
+            if matches!(paint, DecodedPaint::Image { .. }) {
+                self.overlay_uses_image = true;
+            }
             self.expand_path(transform, path, 0.0);
         } else {
             self.bail = true;
@@ -3097,6 +3135,9 @@ impl SceneVisitor for FullViewportImageProbe {
             return;
         }
         if self.image_hash.is_some() {
+            if matches!(paint, DecodedPaint::Image { .. }) {
+                self.overlay_uses_image = true;
+            }
             self.expand_rect(transform, rect, 0.0);
             return;
         }
@@ -3138,11 +3179,14 @@ impl SceneVisitor for FullViewportImageProbe {
         _: &[f32],
         transform: DecodedTransform,
         _: Option<DecodedTransform>,
-        _: DecodedPaint,
+        paint: DecodedPaint,
         path: &[DecodedPathEl],
     ) {
         self.draw_ops += 1;
         if self.image_hash.is_some() {
+            if matches!(paint, DecodedPaint::Image { .. }) {
+                self.overlay_uses_image = true;
+            }
             self.expand_path(transform, path, width.abs() + 2.0);
         } else {
             self.bail = true;
@@ -3155,13 +3199,16 @@ impl SceneVisitor for FullViewportImageProbe {
         font_size: f32,
         _: &[i16],
         transform: DecodedTransform,
-        _: DecodedPaint,
+        paint: DecodedPaint,
         glyphs: &[(u32, f32, f32)],
     ) {
         self.draw_ops += 1;
         if self.image_hash.is_none() {
             self.bail = true;
             return;
+        }
+        if matches!(paint, DecodedPaint::Image { .. }) {
+            self.overlay_uses_image = true;
         }
         if glyphs.is_empty() {
             return;
@@ -3507,6 +3554,7 @@ fn try_fast_full_viewport_image(
         image_draw_op: 0,
         image_hash: None,
         overlay_bbox: None,
+        overlay_uses_image: false,
         bail: false,
     };
     scene_decode::decode(scene_bytes, &mut probe).ok()?;
@@ -3533,18 +3581,57 @@ fn try_fast_full_viewport_image(
         None
     };
     let resources = scene_decode::parse_resources_borrowed(scene_bytes, header).ok()?;
-    let ctx = ReplayContext::new(store, &resources, inline_cache);
-    if ctx.image_brush_transform(hash).is_some() {
-        return None;
-    }
-    let img = ctx.image(hash)?;
-    if img.width != w || img.height != h {
-        return None;
-    }
-    let rgba = img.data.data();
     let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-    if rgba.len() != expected || !copy_if_all_opaque(rgba, buffer) {
-        return None;
+    let mut decoded_direct = false;
+    if let Some(res) = resources.by_hash.get(&hash) {
+        if res.kind == ResourceKind::Image
+            && !res.data.is_empty()
+            && res.width == w
+            && res.height == h
+        {
+            if res.format == IMAGE_FORMAT_QOI {
+                if decode_qoi_rgba_into(res.data, w, h, buffer) != Some(true) {
+                    return None;
+                }
+                decoded_direct = true;
+            } else if res.format == 0 {
+                if res.data.len() != expected || !copy_if_all_opaque(res.data, buffer) {
+                    return None;
+                }
+                decoded_direct = true;
+            }
+        }
+    }
+    if decoded_direct && overlay_rect.is_none() {
+        return Some(ReplayStats {
+            missing_fonts: 0,
+            missing_images: 0,
+            text_runs: 0,
+            opaque: true,
+        });
+    }
+    let ctx = ReplayContext::new_skipping_image(
+        store,
+        &resources,
+        inline_cache,
+        if decoded_direct && !probe.overlay_uses_image {
+            Some(hash)
+        } else {
+            None
+        },
+    );
+    if !decoded_direct {
+        if ctx.image_brush_transform(hash).is_some() {
+            return None;
+        }
+        let img = ctx.image(hash)?;
+        if img.width != w || img.height != h {
+            return None;
+        }
+        let rgba = img.data.data();
+        if rgba.len() != expected || !copy_if_all_opaque(rgba, buffer) {
+            return None;
+        }
     }
     let Some((ox0, oy0, ow, oh)) = overlay_rect else {
         return Some(ReplayStats {
@@ -8107,5 +8194,50 @@ mod tests {
             "large overlay (>25%) must fall back to vello"
         );
         assert_eq!(&out2[0..4], &[0, 0, 0, 255], "overlay rect must paint");
+    }
+
+    #[test]
+    fn decode_qoi_rgba_into_tracks_opacity_and_reuses_buffer() {
+        let (w, h) = (16u32, 16u32);
+        let mut opaque_rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                opaque_rgba.extend_from_slice(&[(x * 2) as u8, (y * 2) as u8, 90, 255]);
+            }
+        }
+        let mut qoi_opaque = Vec::new();
+        assert!(crate::paint::scene_record::encode_qoi_rgba_into(
+            &opaque_rgba,
+            w,
+            h,
+            &mut qoi_opaque
+        ));
+        let mut buf = Vec::with_capacity(opaque_rgba.len() + 64);
+        let cap_before = buf.capacity();
+        assert_eq!(
+            decode_qoi_rgba_into(&qoi_opaque, w, h, &mut buf),
+            Some(true)
+        );
+        assert_eq!(buf, opaque_rgba);
+        assert_eq!(
+            buf.capacity(),
+            cap_before,
+            "should reuse existing allocation"
+        );
+
+        let mut alpha_rgba = opaque_rgba.clone();
+        alpha_rgba[(5 * w as usize + 7) * 4 + 3] = 128;
+        let mut qoi_alpha = Vec::new();
+        assert!(crate::paint::scene_record::encode_qoi_rgba_into(
+            &alpha_rgba,
+            w,
+            h,
+            &mut qoi_alpha
+        ));
+        assert_eq!(
+            decode_qoi_rgba_into(&qoi_alpha, w, h, &mut buf),
+            Some(false)
+        );
+        assert_eq!(buf, alpha_rgba);
     }
 }

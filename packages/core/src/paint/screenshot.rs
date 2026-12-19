@@ -423,9 +423,16 @@ impl JpegRowCache {
             opaque,
             scratch,
         )?;
-        let (_, band_rows) = split_jpeg_rows(&band)?;
+        let (band_header_len, band_rows) = split_jpeg_rows(&band)?;
         if band_rows.len() != r1 - r0 {
             return Err(format!("jpeg band split: {} segments", band_rows.len()));
+        }
+        if r0 == 0 && r1 == self.rows.len() {
+            self.jpeg = band;
+            self.header_len = band_header_len;
+            self.rows = band_rows;
+            self.hashes.clear();
+            return Ok(self.jpeg.clone());
         }
         let segment = |i: usize| -> &[u8] {
             if (r0..r1).contains(&i) {
