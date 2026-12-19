@@ -110,6 +110,7 @@ enum Capture {
 #[derive(Default)]
 struct ScriptAttrs {
     type_: Option<String>,
+    language: Option<String>,
     src: Option<String>,
     cross_origin: Option<String>,
     integrity: Option<String>,
@@ -128,6 +129,12 @@ impl ScriptAttrs {
             match name {
                 "type" if attrs.type_.is_none() => {
                     attrs.type_ = Some(value.trim().to_ascii_lowercase());
+                }
+                "language" if attrs.language.is_none() => {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        attrs.language = Some(trimmed.to_ascii_lowercase());
+                    }
                 }
                 "src" if attrs.src.is_none() => attrs.src = Some(value.trim().to_string()),
                 "crossorigin" if attrs.cross_origin.is_none() => {
@@ -935,14 +942,11 @@ impl ScanState {
             return;
         }
         if !raw_type.is_empty() {
-            if raw_type != "module" && !is_js_mime_type(&raw_type) {
+            if raw_type != "module" && !is_js_mime_type(raw_type) {
                 return;
             }
-        } else if let Some(lang) = attr(&attrs, "language")
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            if !is_js_mime_type(&format!("text/{}", lang.to_ascii_lowercase())) {
+        } else if let Some(lang) = attrs.language.as_deref() {
+            if !is_js_mime_type(&format!("text/{lang}")) {
                 return;
             }
         }
