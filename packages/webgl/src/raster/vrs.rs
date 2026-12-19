@@ -1256,6 +1256,161 @@ fn flush_vrs_opaque_general(
     )
 }
 
+/// Packs one in-unit quad source into its RGBA8 word.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn blend_lane_word_unit(src: Lane4) -> u32 {
+    let packed = pack_u8_lanes_unit(src);
+    let bytes = i8x16_shuffle::<0, 4, 8, 12, 0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0>(packed, packed);
+    i32x4_extract_lane::<0>(bytes) as u32
+}
+
+/// Validates and commits a full-mask contiguous VRS blend row; `None` falls back to the
+/// general per-quad loop.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn flush_vrs_blend_row<const FIXED: u8, const COARSE: bool>(
+    cache: &mut TileCache,
+    batch: &Batch,
+    tile_x: i32,
+    tile_y: i32,
+    n: usize,
+    write_depth: bool,
+    track: bool,
+    alpha_or: u32,
+    kind: BlendFastKind,
+    hiz_written: &mut [u64; 16],
+    hiz_written_z: &mut [f32; 16],
+) -> Option<bool> {
+    if n != VRS_QUADS {
+        return None;
+    }
+    let pos = &batch.vrs_pos;
+    let mask = &batch.vrs_mask;
+    let [x0, y0] = unpack_vrs_origin(pos[0]);
+    let (lx, ly) = if COARSE {
+        let lx = x0.wrapping_sub(tile_x);
+        let ly = y0.wrapping_sub(tile_y);
+        if lx < 0 || lx > TILE_SIZE - 16 || ly < 0 || ly > TILE_SIZE - 4 {
+            return None;
+        }
+        if write_depth && track && ((lx & 1) != 0 || matches!(ly & 7, 5 | 7)) {
+            return None;
+        }
+        (lx as usize, ly as usize)
+    } else {
+        let ly = y0.wrapping_sub(tile_y);
+        if x0 != tile_x || (ly as u32) >= TILE_SIZE as u32 {
+            return None;
+        }
+        let ly = ly as usize;
+        if write_depth && track && (ly & 7) == 7 {
+            return None;
+        }
+        (0usize, ly)
+    };
+    if !vrs_row_valid(pos, mask, x0, y0, COARSE) {
+        return None;
+    }
+    let has_fixed = FIXED != 0xFF;
+    let base = ly * TILE_STRIDE + lx;
+    let mut tainted = false;
+    for s in 0..QUADS_PER_BATCH {
+        let q = s * 4;
+        let (slot_fixed, lo, hi) = if has_fixed {
+            let r4 = batch.outs[0][0].0[s];
+            let g4 = batch.outs[0][1].0[s];
+            let b4 = batch.outs[0][2].0[s];
+            let a4 = batch.outs[0][3].0[s];
+            if slot_lanes_in_unit(r4, g4, b4, a4) {
+                let words = pack_slot_words(r4, g4, b4, a4);
+                (
+                    true,
+                    i64x2_extract_lane::<0>(words) as u64,
+                    i64x2_extract_lane::<1>(words) as u64,
+                )
+            } else {
+                (false, 0u64, 0u64)
+            }
+        } else {
+            (false, 0u64, 0u64)
+        };
+        for lane in 0..4usize {
+            let qq = q + lane;
+            let (ox, oy) = if COARSE {
+                (s * 4 + (lane & 1) * 2, (lane >> 1) * 2)
+            } else {
+                (s * 8 + lane * 2, 0)
+            };
+            let at0 = base + ox + oy * TILE_STRIDE;
+            let at1 = at0 + 1;
+            let at2 = if COARSE {
+                at0 + TILE_STRIDE
+            } else {
+                (at0 + TILE_STRIDE) & TILE_MASK
+            };
+            let at3 = at2 + 1;
+            let px0 = x0.wrapping_add(ox as i32);
+            let py0 = y0.wrapping_add(oy as i32);
+            if write_depth {
+                tainted |= vrs_depth_quad(
+                    cache,
+                    batch.vrs_depth[qq],
+                    0xF,
+                    at0,
+                    at1,
+                    at2,
+                    at3,
+                    px0,
+                    py0,
+                    tile_x,
+                    tile_y,
+                    track,
+                    hiz_written,
+                    hiz_written_z,
+                );
+            }
+            if has_fixed {
+                let mut use_word = slot_fixed;
+                let mut word = 0u32;
+                let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0, 0.0, 0.0);
+                if slot_fixed {
+                    let pick = 0u64.wrapping_sub(u64::from((lane >> 1) as u32));
+                    let pair = lo ^ ((lo ^ hi) & pick);
+                    word = (pair >> ((lane & 1) << 5)) as u32;
+                } else {
+                    r = lane_of(batch.outs[0][0].0[s], lane);
+                    g = lane_of(batch.outs[0][1].0[s], lane);
+                    b = lane_of(batch.outs[0][2].0[s], lane);
+                    a = lane_of(batch.outs[0][3].0[s], lane);
+                    let src = Lane4::from_f32s(r, g, b, a);
+                    if channels_in_unit(src) {
+                        word = blend_lane_word_unit(src);
+                        use_word = true;
+                    }
+                }
+                if use_word {
+                    blend_fixed_vrs_quad_word::<FIXED>(cache, at0, at2, alpha_or, word, 0xF);
+                    continue;
+                }
+                blend_fast_vrs_quad_float(
+                    cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, 0xF,
+                );
+            } else {
+                let r = lane_of(batch.outs[0][0].0[s], lane);
+                let g = lane_of(batch.outs[0][1].0[s], lane);
+                let b = lane_of(batch.outs[0][2].0[s], lane);
+                let a = lane_of(batch.outs[0][3].0[s], lane);
+                blend_fast_vrs_quad_float(
+                    cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, 0xF,
+                );
+            }
+        }
+    }
+    Some(tainted)
+}
+
 /// Fast-blend VRS commit specialized on one fixed-point family.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
@@ -1275,6 +1430,41 @@ fn flush_vrs_blend_impl<const FIXED: u8>(
 ) -> bool {
     let n = n.min(VRS_QUADS);
     let has_fixed = FIXED != 0xFF;
+    let code = vrs_opaque_layout_code(batch, n);
+    if code != 0 {
+        let row = if code == 1 {
+            flush_vrs_blend_row::<FIXED, false>(
+                cache,
+                batch,
+                tile_x,
+                tile_y,
+                n,
+                write_depth,
+                track,
+                alpha_or,
+                kind,
+                hiz_written,
+                hiz_written_z,
+            )
+        } else {
+            flush_vrs_blend_row::<FIXED, true>(
+                cache,
+                batch,
+                tile_x,
+                tile_y,
+                n,
+                write_depth,
+                track,
+                alpha_or,
+                kind,
+                hiz_written,
+                hiz_written_z,
+            )
+        };
+        if let Some(tainted) = row {
+            return tainted;
+        }
+    }
     let mut tainted = false;
     let mut slot_fixed = false;
     let (mut lo, mut hi) = (0u64, 0u64);
@@ -2884,6 +3074,658 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    fn blend_row_batch(
+        tile_x: i32,
+        tile_y: i32,
+        lx: i32,
+        ly: i32,
+        coarse: bool,
+        vary_channels: bool,
+    ) -> Box<Batch> {
+        let mut batch = test_batch();
+        let x0 = tile_x + lx;
+        let y0 = tile_y + ly;
+        for q in 0..VRS_QUADS {
+            let slot = q >> 2;
+            let lane = q & 3;
+            let (qx, qy) = if coarse {
+                let qx = x0 + (slot * 4 + (lane & 1) * 2) as i32;
+                let qy = y0 + ((lane >> 1) * 2) as i32;
+                (qx, qy)
+            } else {
+                (x0 + (q * 2) as i32, y0)
+            };
+            let base = 0.05 + q as f32 * 0.04;
+            let z = match q {
+                3 => [f32::NAN, 0.25, 0.5, 0.75],
+                7 => [0.2, f32::INFINITY, 0.5, 0.75],
+                11 => [0.2, 0.3, f32::NEG_INFINITY, 0.75],
+                14 => [-1.0, 2.0, 0.0, 0.5],
+                _ => [base, base + 0.01, base + 0.02, base + 0.03],
+            };
+            let rgba = match q {
+                1 => [0.0, 0.0, 0.0, 0.0],
+                2 => [1.0, 1.0, 1.0, 1.0],
+                5 if vary_channels => [1.5, 0.25, 0.5, 0.75],
+                9 if vary_channels => [-0.25, 0.5, 0.75, 0.25],
+                _ => [q as f32 / 16.0, 0.25, 1.0 - q as f32 / 16.0, 0.5],
+            };
+            set_quad(&mut batch, q, qx, qy, 0xF, 0xF, z, rgba);
+        }
+        batch.vrs_quads = VRS_QUADS;
+        batch
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    fn swap_quads(batch: &mut Batch, qa: usize, qb: usize) {
+        let pos = batch.vrs_pos[qa];
+        batch.vrs_pos[qa] = batch.vrs_pos[qb];
+        batch.vrs_pos[qb] = pos;
+        let mask = batch.vrs_mask[qa];
+        batch.vrs_mask[qa] = batch.vrs_mask[qb];
+        batch.vrs_mask[qb] = mask;
+        let depth = batch.vrs_depth[qa];
+        batch.vrs_depth[qa] = batch.vrs_depth[qb];
+        batch.vrs_depth[qb] = depth;
+        let sa = (qa >> 2) & QUAD_MASK;
+        let la = qa & 3;
+        let sb = (qb >> 2) & QUAD_MASK;
+        let lb = qb & 3;
+        if sa == sb {
+            for channel in &mut batch.outs[0] {
+                let mut v = channel.0[sa].to_f32s();
+                let tmp = v[la];
+                v[la] = v[lb];
+                v[lb] = tmp;
+                channel.0[sa] = Lane4::from_f32s(v[0], v[1], v[2], v[3]);
+            }
+            return;
+        }
+        for channel in &mut batch.outs[0] {
+            let mut va = channel.0[sa].to_f32s();
+            let mut vb = channel.0[sb].to_f32s();
+            let tmp = va[la];
+            va[la] = vb[lb];
+            vb[lb] = tmp;
+            channel.0[sa] = Lane4::from_f32s(va[0], va[1], va[2], va[3]);
+            channel.0[sb] = Lane4::from_f32s(vb[0], vb[1], vb[2], vb[3]);
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[allow(clippy::too_many_arguments)]
+    fn blend_row_reference<const FIXED: u8>(
+        cache: &mut TileCache,
+        batch: &Batch,
+        tile_x: i32,
+        tile_y: i32,
+        n: usize,
+        write_depth: bool,
+        track: bool,
+        alpha_or: u32,
+        kind: BlendFastKind,
+        hiz_written: &mut [u64; 16],
+        hiz_written_z: &mut [f32; 16],
+    ) -> bool {
+        if FIXED == 0xFF {
+            reference_blend_flush(
+                cache,
+                batch,
+                tile_x,
+                tile_y,
+                n,
+                write_depth,
+                track,
+                alpha_or,
+                kind,
+                hiz_written,
+                hiz_written_z,
+            )
+        } else {
+            reference_fixed_blend_flush(
+                cache,
+                batch,
+                tile_x,
+                tile_y,
+                n,
+                write_depth,
+                track,
+                alpha_or,
+                kind,
+                hiz_written,
+                hiz_written_z,
+            )
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[allow(clippy::too_many_arguments)]
+    fn check_blend_row_fast<const FIXED: u8, const COARSE: bool>(
+        kind: BlendFastKind,
+        tile_x: i32,
+        tile_y: i32,
+        lx: i32,
+        ly: i32,
+        vary_channels: bool,
+    ) {
+        let fast_batch = blend_row_batch(tile_x, tile_y, lx, ly, COARSE, vary_channels);
+        let mut general_batch = blend_row_batch(tile_x, tile_y, lx, ly, COARSE, vary_channels);
+        swap_quads(&mut general_batch, 1, 2);
+        let layout = if COARSE { 2 } else { 1 };
+        assert_eq!(
+            vrs_opaque_layout_code(&fast_batch, VRS_QUADS),
+            layout,
+            "fast batch layout"
+        );
+        assert_eq!(
+            vrs_opaque_layout_code(&general_batch, VRS_QUADS),
+            0,
+            "general batch layout"
+        );
+        let start_hw = [0x0101_0101_0101_0101u64; 16];
+        let start_hz = core::array::from_fn(|i| 0.15 + i as f32 * 0.01);
+        for alpha_or in [0u32, 0xFF00_0000] {
+            for (write_depth, track) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let label = format!(
+                    "FIXED={FIXED} COARSE={COARSE} kind={kind:?} lx={lx} ly={ly} \
+                     vary={vary_channels} alpha={alpha_or:#x} depth={write_depth} track={track}"
+                );
+                let mut fast_cache = init_cache();
+                let mut fast_hw = start_hw;
+                let mut fast_hz = start_hz;
+                let fast_row = flush_vrs_blend_row::<FIXED, COARSE>(
+                    &mut fast_cache,
+                    &fast_batch,
+                    tile_x,
+                    tile_y,
+                    VRS_QUADS,
+                    write_depth,
+                    track,
+                    alpha_or,
+                    kind,
+                    &mut fast_hw,
+                    &mut fast_hz,
+                );
+                let fast_tainted = fast_row.unwrap_or_else(|| panic!("{label}: fast declined"));
+                let mut general_cache = init_cache();
+                let mut general_hw = start_hw;
+                let mut general_hz = start_hz;
+                let general_tainted = flush_vrs_blend(
+                    &mut general_cache,
+                    &general_batch,
+                    tile_x,
+                    tile_y,
+                    VRS_QUADS,
+                    write_depth,
+                    track,
+                    alpha_or,
+                    kind,
+                    &mut general_hw,
+                    &mut general_hz,
+                );
+                assert_same_state(
+                    &fast_cache,
+                    &general_cache,
+                    &fast_hw,
+                    &general_hw,
+                    &fast_hz,
+                    &general_hz,
+                    fast_tainted,
+                    general_tainted,
+                    &label,
+                );
+                if !vary_channels || FIXED == 0xFF {
+                    let mut ref_cache = init_cache();
+                    let mut ref_hw = start_hw;
+                    let mut ref_hz = start_hz;
+                    let ref_tainted = blend_row_reference::<FIXED>(
+                        &mut ref_cache,
+                        &fast_batch,
+                        tile_x,
+                        tile_y,
+                        VRS_QUADS,
+                        write_depth,
+                        track,
+                        alpha_or,
+                        kind,
+                        &mut ref_hw,
+                        &mut ref_hz,
+                    );
+                    assert_same_state(
+                        &fast_cache,
+                        &ref_cache,
+                        &fast_hw,
+                        &ref_hw,
+                        &fast_hz,
+                        &ref_hz,
+                        fast_tainted,
+                        ref_tainted,
+                        &format!("{label} reference"),
+                    );
+                }
+                let mut dispatch_cache = init_cache();
+                let mut dispatch_hw = start_hw;
+                let mut dispatch_hz = start_hz;
+                let dispatch_tainted = flush_vrs_blend(
+                    &mut dispatch_cache,
+                    &fast_batch,
+                    tile_x,
+                    tile_y,
+                    VRS_QUADS,
+                    write_depth,
+                    track,
+                    alpha_or,
+                    kind,
+                    &mut dispatch_hw,
+                    &mut dispatch_hz,
+                );
+                assert_same_state(
+                    &dispatch_cache,
+                    &general_cache,
+                    &dispatch_hw,
+                    &general_hw,
+                    &dispatch_hz,
+                    &general_hz,
+                    dispatch_tainted,
+                    general_tainted,
+                    &format!("{label} dispatch"),
+                );
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[allow(clippy::too_many_arguments)]
+    fn check_blend_row_negative<const FIXED: u8, const COARSE: bool>(
+        kind: BlendFastKind,
+        tile_x: i32,
+        tile_y: i32,
+        lx: i32,
+        ly: i32,
+    ) {
+        let layout = if COARSE { 2 } else { 1 };
+        let start_hw = [0x0505_0505_0505_0505u64; 16];
+        let start_hz = core::array::from_fn(|i| 0.2 + i as f32 * 0.005);
+        let fast_batch = blend_row_batch(tile_x, tile_y, lx, ly, COARSE, true);
+        let mut swapped_batch = blend_row_batch(tile_x, tile_y, lx, ly, COARSE, true);
+        swap_quads(&mut swapped_batch, 1, 2);
+        assert_eq!(
+            vrs_opaque_layout_code(&swapped_batch, VRS_QUADS),
+            0,
+            "swapped layout"
+        );
+        let mut probe_cache = init_cache();
+        let mut probe_hw = start_hw;
+        let mut probe_hz = start_hz;
+        let swapped_probe = flush_vrs_blend_row::<FIXED, COARSE>(
+            &mut probe_cache,
+            &swapped_batch,
+            tile_x,
+            tile_y,
+            VRS_QUADS,
+            true,
+            true,
+            0,
+            kind,
+            &mut probe_hw,
+            &mut probe_hz,
+        );
+        assert!(
+            swapped_probe.is_none(),
+            "FIXED={FIXED} COARSE={COARSE}: swapped batch must fall back"
+        );
+        for (write_depth, track) in [(false, false), (true, true)] {
+            let mut fast_cache = init_cache();
+            let mut fast_hw = start_hw;
+            let mut fast_hz = start_hz;
+            let fast_tainted = flush_vrs_blend(
+                &mut fast_cache,
+                &fast_batch,
+                tile_x,
+                tile_y,
+                VRS_QUADS,
+                write_depth,
+                track,
+                0,
+                kind,
+                &mut fast_hw,
+                &mut fast_hz,
+            );
+            let mut general_cache = init_cache();
+            let mut general_hw = start_hw;
+            let mut general_hz = start_hz;
+            let general_tainted = flush_vrs_blend(
+                &mut general_cache,
+                &swapped_batch,
+                tile_x,
+                tile_y,
+                VRS_QUADS,
+                write_depth,
+                track,
+                0,
+                kind,
+                &mut general_hw,
+                &mut general_hz,
+            );
+            let label =
+                format!("FIXED={FIXED} COARSE={COARSE} swapped depth={write_depth} track={track}");
+            assert_same_state(
+                &fast_cache,
+                &general_cache,
+                &fast_hw,
+                &general_hw,
+                &fast_hz,
+                &general_hz,
+                fast_tainted,
+                general_tainted,
+                &label,
+            );
+        }
+        let mut partial_batch = blend_row_batch(tile_x, tile_y, lx, ly, COARSE, false);
+        partial_batch.vrs_mask[6] = 0x0F05;
+        assert_eq!(
+            vrs_opaque_layout_code(&partial_batch, VRS_QUADS),
+            layout,
+            "partial mask layout"
+        );
+        for alpha_or in [0u32, 0xFF00_0000] {
+            for (write_depth, track) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let label = format!(
+                    "FIXED={FIXED} COARSE={COARSE} partial alpha={alpha_or:#x} \
+                     depth={write_depth} track={track}"
+                );
+                let mut probe_cache = init_cache();
+                let mut probe_hw = start_hw;
+                let mut probe_hz = start_hz;
+                let partial_probe = flush_vrs_blend_row::<FIXED, COARSE>(
+                    &mut probe_cache,
+                    &partial_batch,
+                    tile_x,
+                    tile_y,
+                    VRS_QUADS,
+                    write_depth,
+                    track,
+                    alpha_or,
+                    kind,
+                    &mut probe_hw,
+                    &mut probe_hz,
+                );
+                assert!(partial_probe.is_none(), "{label}: fast declined");
+                let mut got = init_cache();
+                let mut got_hw = start_hw;
+                let mut got_hz = start_hz;
+                let got_tainted = flush_vrs_blend(
+                    &mut got,
+                    &partial_batch,
+                    tile_x,
+                    tile_y,
+                    VRS_QUADS,
+                    write_depth,
+                    track,
+                    alpha_or,
+                    kind,
+                    &mut got_hw,
+                    &mut got_hz,
+                );
+                let mut want = init_cache();
+                let mut want_hw = start_hw;
+                let mut want_hz = start_hz;
+                let want_tainted = blend_row_reference::<FIXED>(
+                    &mut want,
+                    &partial_batch,
+                    tile_x,
+                    tile_y,
+                    VRS_QUADS,
+                    write_depth,
+                    track,
+                    alpha_or,
+                    kind,
+                    &mut want_hw,
+                    &mut want_hz,
+                );
+                assert_same_state(
+                    &got,
+                    &want,
+                    &got_hw,
+                    &want_hw,
+                    &got_hz,
+                    &want_hz,
+                    got_tainted,
+                    want_tainted,
+                    &label,
+                );
+            }
+        }
+        let n = 12usize;
+        let short_batch = blend_row_batch(tile_x, tile_y, lx, ly, COARSE, false);
+        assert_eq!(
+            vrs_opaque_layout_code(&short_batch, n),
+            0,
+            "short batch layout"
+        );
+        for (write_depth, track) in [(false, false), (true, false), (true, true)] {
+            let mut probe_cache = init_cache();
+            let mut probe_hw = start_hw;
+            let mut probe_hz = start_hz;
+            let short_probe = flush_vrs_blend_row::<FIXED, COARSE>(
+                &mut probe_cache,
+                &short_batch,
+                tile_x,
+                tile_y,
+                n,
+                write_depth,
+                track,
+                0,
+                kind,
+                &mut probe_hw,
+                &mut probe_hz,
+            );
+            assert!(
+                short_probe.is_none(),
+                "FIXED={FIXED} COARSE={COARSE} n={n}: fast declined"
+            );
+            let mut got = init_cache();
+            let mut got_hw = start_hw;
+            let mut got_hz = start_hz;
+            let got_tainted = flush_vrs_blend(
+                &mut got,
+                &short_batch,
+                tile_x,
+                tile_y,
+                n,
+                write_depth,
+                track,
+                0,
+                kind,
+                &mut got_hw,
+                &mut got_hz,
+            );
+            let mut want = init_cache();
+            let mut want_hw = start_hw;
+            let mut want_hz = start_hz;
+            let want_tainted = blend_row_reference::<FIXED>(
+                &mut want,
+                &short_batch,
+                tile_x,
+                tile_y,
+                n,
+                write_depth,
+                track,
+                0,
+                kind,
+                &mut want_hw,
+                &mut want_hz,
+            );
+            let label =
+                format!("FIXED={FIXED} COARSE={COARSE} n={n} depth={write_depth} track={track}");
+            assert_same_state(
+                &got,
+                &want,
+                &got_hw,
+                &want_hw,
+                &got_hz,
+                &want_hz,
+                got_tainted,
+                want_tainted,
+                &label,
+            );
+        }
+        let (guard_lx, guard_ly) = if COARSE { (1, 4) } else { (0, 31) };
+        let guard_batch = blend_row_batch(tile_x, tile_y, guard_lx, guard_ly, COARSE, false);
+        let mut probe_cache = init_cache();
+        let mut probe_hw = start_hw;
+        let mut probe_hz = start_hz;
+        let guard_probe = flush_vrs_blend_row::<FIXED, COARSE>(
+            &mut probe_cache,
+            &guard_batch,
+            tile_x,
+            tile_y,
+            VRS_QUADS,
+            true,
+            true,
+            0,
+            kind,
+            &mut probe_hw,
+            &mut probe_hz,
+        );
+        assert!(
+            guard_probe.is_none(),
+            "FIXED={FIXED} COARSE={COARSE}: tracking guard must fall back"
+        );
+        let mut fast_cache = init_cache();
+        let mut fast_hw = start_hw;
+        let mut fast_hz = start_hz;
+        let guard_row = flush_vrs_blend_row::<FIXED, COARSE>(
+            &mut fast_cache,
+            &guard_batch,
+            tile_x,
+            tile_y,
+            VRS_QUADS,
+            true,
+            false,
+            0,
+            kind,
+            &mut fast_hw,
+            &mut fast_hz,
+        );
+        let guard_label = format!("FIXED={FIXED} COARSE={COARSE} guard depth");
+        let fast_tainted = guard_row.unwrap_or_else(|| panic!("{guard_label}: fast declined"));
+        let mut want_cache = init_cache();
+        let mut want_hw = start_hw;
+        let mut want_hz = start_hz;
+        let want_tainted = blend_row_reference::<FIXED>(
+            &mut want_cache,
+            &guard_batch,
+            tile_x,
+            tile_y,
+            VRS_QUADS,
+            true,
+            false,
+            0,
+            kind,
+            &mut want_hw,
+            &mut want_hz,
+        );
+        assert_same_state(
+            &fast_cache,
+            &want_cache,
+            &fast_hw,
+            &want_hw,
+            &fast_hz,
+            &want_hz,
+            fast_tainted,
+            want_tainted,
+            &guard_label,
+        );
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[test]
+    fn blend_row_fast_path_matches_general_for_fine_and_coarse() {
+        for (tile_x, tile_y, lx, ly) in [(3, 5, 0, 0), (3, 5, 0, 30)] {
+            for vary_channels in [false, true] {
+                check_blend_row_fast::<FIXED_SRC_ALPHA, false>(
+                    BlendFastKind::SrcAlpha { alpha_one: false },
+                    tile_x,
+                    tile_y,
+                    lx,
+                    ly,
+                    vary_channels,
+                );
+                check_blend_row_fast::<FIXED_PREMULT, false>(
+                    BlendFastKind::Premult,
+                    tile_x,
+                    tile_y,
+                    lx,
+                    ly,
+                    vary_channels,
+                );
+                check_blend_row_fast::<0xFF, false>(
+                    BlendFastKind::OneOne,
+                    tile_x,
+                    tile_y,
+                    lx,
+                    ly,
+                    vary_channels,
+                );
+            }
+        }
+        for (tile_x, tile_y, lx, ly) in [(7, 9, 0, 0), (7, 9, 16, 28)] {
+            for vary_channels in [false, true] {
+                check_blend_row_fast::<FIXED_SRC_ALPHA, true>(
+                    BlendFastKind::SrcAlpha { alpha_one: false },
+                    tile_x,
+                    tile_y,
+                    lx,
+                    ly,
+                    vary_channels,
+                );
+                check_blend_row_fast::<FIXED_PREMULT, true>(
+                    BlendFastKind::Premult,
+                    tile_x,
+                    tile_y,
+                    lx,
+                    ly,
+                    vary_channels,
+                );
+                check_blend_row_fast::<0xFF, true>(
+                    BlendFastKind::OneOne,
+                    tile_x,
+                    tile_y,
+                    lx,
+                    ly,
+                    vary_channels,
+                );
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[test]
+    fn blend_row_fast_path_declines_invalid_batches() {
+        check_blend_row_negative::<FIXED_SRC_ALPHA, false>(
+            BlendFastKind::SrcAlpha { alpha_one: false },
+            3,
+            5,
+            0,
+            0,
+        );
+        check_blend_row_negative::<FIXED_PREMULT, false>(BlendFastKind::Premult, 3, 5, 0, 0);
+        check_blend_row_negative::<0xFF, false>(BlendFastKind::OneOne, 3, 5, 0, 0);
+        check_blend_row_negative::<FIXED_SRC_ALPHA, true>(
+            BlendFastKind::SrcAlpha { alpha_one: false },
+            7,
+            9,
+            0,
+            0,
+        );
+        check_blend_row_negative::<FIXED_PREMULT, true>(BlendFastKind::Premult, 7, 9, 0, 0);
+        check_blend_row_negative::<0xFF, true>(BlendFastKind::OneOne, 7, 9, 0, 0);
     }
 
     fn varying_program() -> CompiledProgram {
