@@ -12,11 +12,13 @@ materialised tree reads like the crate's local history and each
 logical change is reviewable on its own.
 
 The Boa crates carry curated, conflict-free series for their upstream baseline
-plus the general core and bridge optimizations. The five non-engine crates
+plus the general core and bridge optimizations. The non-engine crates
 (`boa_ast`, `boa_gc`, `boa_interner`, `boa_parser` and `boa_string`) are three
-logical patches each; `boa_engine` keeps main's `0001..0069` baseline and adds
-12 curated subsystem patches (`0070..0081`) covering the host crossing hooks,
-plans, compiler, VM, objects, numerics and builtins.
+logical patches each, with `boa_gc` adding a fourth for slab class and all-live
+scan work. `boa_engine` keeps main's `0001..0069` baseline, adds 12 curated
+subsystem patches (`0070..0081`) covering the host crossing hooks, plans,
+compiler, VM, objects, numerics and builtins, and then keeps later
+optimizations as independent logical commits.
 
 Each patch carries its real author. Only the materialiser's own
 `vendor-base` commit and the committer field use the synthetic vendor

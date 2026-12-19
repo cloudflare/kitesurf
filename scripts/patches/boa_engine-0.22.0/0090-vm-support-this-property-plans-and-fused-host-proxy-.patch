@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 15:47:36 +0000
+Subject: [PATCH] vm: support this-property plans and fused host-proxy branches
+
+Teach SmallScalarPlan to compile GetThisPropertyByName and
+SetThisPropertyByName (synthetic this register for exported plans) so
+method plans export and stay cached. Route fused
+GetPropertyByNameJumpIfFalse/True misses through HostProxyTraps named
+direct lookup so host proxy access keeps the fast path.
+---
+ src/vm/mod.rs          | 54 ++++++++++++++++++++++++++++++++++++++++++
+ src/vm/small_scalar.rs | 34 ++++++++++++++++++++++++++
+ 2 files changed, 88 insertions(+)
+
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index 1b1ffc7..78d7b37 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -4527,6 +4527,43 @@ fn get_property_by_name_bool_fast(
+     .flatten()
+ }
+
++/// Host-proxy named-direct fast path for `GetPropertyByNameJumpIfFalse/True` misses.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn get_property_by_name_bool_proxy_miss(
++    context: &mut Context,
++    rp: usize,
++    object: RegisterOperand,
++    ic_index: IndexOperand,
++    code: &CodeBlock,
++    address: Address,
++    next_pc: usize,
++    jump_on_true: bool,
++) -> Option<ControlFlow<CompletionRecord, usize>> {
++    let base = context.register_at(rp, object.into()).clone();
++    let proxy_object = base.as_object().filter(|o| o.is::<Proxy>())?.clone();
++    let ic = &code.ic()[usize::from(ic_index)];
++    let host_key_id = ic.host_key_id();
++    let result = crate::builtins::proxy::try_host_proxy_get_named_direct(
++        &proxy_object,
++        &ic.name,
++        host_key_id,
++        context,
++    )?;
++    Some(match result {
++        Ok(value) => {
++            let truthy = value.to_boolean();
++            let target = if truthy == jump_on_true {
++                u32::from(address) as usize
++            } else {
++                next_pc
++            };
++            ControlFlow::Continue(target)
++        }
++        Err(err) => handle_miss_error(context, err),
++    })
++}
++
+ /// The cached `this.<name> = value` store of `SetThisPropertyByName`.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[cfg_attr(not(debug_assertions), inline(always))]
+@@ -8077,6 +8114,23 @@ impl Context {
+                                 };
+                                 continue 'inner;
+                             }
++                            if let Some(flow) = get_property_by_name_bool_proxy_miss(
++                                self,
++                                rp,
++                                object,
++                                ic_index,
++                                code,
++                                address,
++                                next_pc,
++                                matches!(opcode, Opcode::GetPropertyByNameJumpIfTrue),
++                            ) {
++                                let end = flow?;
++                                if end != NO_BYTECODE_END {
++                                    pc = end;
++                                    continue 'inner;
++                                }
++                                continue 'frame;
++                            }
+                             let end = run_property_miss(self, pc, bytes, opcode, next_pc)?;
+                             if end != NO_BYTECODE_END {
+                                 pc = end;
+diff --git a/src/vm/small_scalar.rs b/src/vm/small_scalar.rs
+index 8be5304..af6b8e4 100644
+--- a/src/vm/small_scalar.rs
++++ b/src/vm/small_scalar.rs
+@@ -532,6 +532,17 @@ fn build_small_scalar_plan(code: &CodeBlock) -> Option<Box<SmallScalarPlan>> {
+                 kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
+                 plan.push(SOP_GET_PROP, dst, ic as u8, value)?;
+             }
++            Opcode::GetThisPropertyByName => {
++                let (dst, ic) = read_u32s2(bytes, &mut pc)?;
++                uses_this = true;
++                let dst = reg_byte(dst);
++                let ic = ic as usize;
++                if ic >= body.ic_names.len() || ic > u8::MAX as usize {
++                    return None;
++                }
++                kinds[usize::from(dst)] = SMALL_KIND_NORMAL;
++                plan.push(SOP_GET_THIS_PROP, dst, ic as u8, 0)?;
++            }
+             Opcode::SetPropertyByNameWithThis => {
+                 let (value, receiver, object, ic) = read_u32s4(bytes, &mut pc)?;
+                 uses_this = true;
+@@ -551,6 +562,29 @@ fn build_small_scalar_plan(code: &CodeBlock) -> Option<Box<SmallScalarPlan>> {
+                 }
+                 plan.push(SOP_SET_PROP, object, ic as u8, value)?;
+             }
++            Opcode::SetThisPropertyByName => {
++                let (value, ic) = read_u32s2(bytes, &mut pc)?;
++                uses_this = true;
++                let value = reg_byte(value);
++                let ic = ic as usize;
++                if ic >= body.ic_names.len() || ic > u8::MAX as usize {
++                    return None;
++                }
++                if kinds[usize::from(value)] != SMALL_KIND_NORMAL {
++                    return None;
++                }
++                let reserved = body.register_count as usize;
++                if reserved >= MAX_SMALL_REGISTERS {
++                    return None;
++                }
++                let this_reg = reserved as u8;
++                if plan.step_count as usize + 2 > MAX_SMALL_STEPS {
++                    return None;
++                }
++                kinds[reserved] = SMALL_KIND_NORMAL;
++                plan.push(SOP_LOAD_THIS, this_reg, 0, 0)?;
++                plan.push(SOP_SET_PROP, this_reg, ic as u8, value)?;
++            }
+             Opcode::StoreZero | Opcode::StoreOne => {
+                 let dst = reg_byte(read_u32(bytes, &mut pc)?);
+                 kinds[usize::from(dst)] = SMALL_KIND_NORMAL;

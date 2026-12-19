@@ -1,0 +1,1278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 17:20:46 +0000
+Subject: [PATCH] vm: streamline ordinary calls, call cache and environment
+ seams
+
+Classify ordinary/native calls via vtable in invoke_at, gate CallCache on
+second sightings, precompute callee addresses, write returns directly into
+pop targets, cache per-frame CodeBody through fast property/name/this
+paths, add environment seam helpers, and extend this-property and named
+string-property fast paths.
+---
+ src/builtins/function/mod.rs                |  19 +-
+ src/builtins/function/tests.rs              | 156 ++++++
+ src/environments/runtime/declarative/mod.rs |  25 +
+ src/environments/runtime/mod.rs             |  14 +
+ src/vm/call_cache.rs                        |  43 +-
+ src/vm/mod.rs                               | 515 ++++++++++++--------
+ 6 files changed, 567 insertions(+), 205 deletions(-)
+
+diff --git a/src/builtins/function/mod.rs b/src/builtins/function/mod.rs
+index 9bf5f59..bbbab42 100644
+--- a/src/builtins/function/mod.rs
++++ b/src/builtins/function/mod.rs
+@@ -2095,6 +2095,9 @@ fn arm_call_cache(
+     context: &mut Context,
+ ) {
+     let callee_addr = function_object.data_addr();
++    if !context.vm.call_cache.note_callee(callee_addr) {
++        return;
++    }
+     let realm_addr = context.realm().addr() as usize;
+     let register_count = setup.code.body().register_count;
+     let epoch = boa_gc::sweep_epoch();
+@@ -2129,16 +2132,15 @@ fn call_cacheable(flags: CodeBlockFlags) -> bool {
+ /// Invokes a call through the epoch-guarded monomorphic cache, or returns `None` to fall back.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline]
+-fn try_cached_call(
++pub(crate) fn try_cached_call(
+     context: &mut Context,
+     callee_index: usize,
+     argument_count: usize,
++    callee_addr: usize,
+ ) -> Option<OrdinaryCall> {
+-    let (callee_addr, this_is_object, this_is_null_or_undefined) = {
+-        let (callee, this) = context.vm.stack.callee_and_this(callee_index)?;
+-        let callee_addr = callee.with_object(JsObject::data_addr)?;
+-        (callee_addr, this.is_object(), this.is_null_or_undefined())
+-    };
++    let this = context.vm.stack.callee_and_this(callee_index)?.1;
++    let this_is_object = this.is_object();
++    let this_is_null_or_undefined = this.is_null_or_undefined();
+     let realm_addr = context.vm.realm.addr() as usize;
+     let epoch = boa_gc::sweep_epoch();
+     let cached = context.vm.call_cache.get(callee_addr, realm_addr, epoch)?;
+@@ -2199,11 +2201,6 @@ pub(crate) fn try_ordinary_call(
+     callee_index: usize,
+     argument_count: usize,
+ ) -> Option<OrdinaryCall> {
+-    if context.vm.call_cache.is_armed()
+-        && let Some(result) = try_cached_call(context, callee_index, argument_count)
+-    {
+-        return Some(result);
+-    }
+     let callee_value = context.vm.stack.take_value_at(callee_index)?;
+     let outcome = callee_value
+         .with_object(|callee| {
+diff --git a/src/builtins/function/tests.rs b/src/builtins/function/tests.rs
+index d70e3f5..6159034 100644
+--- a/src/builtins/function/tests.rs
++++ b/src/builtins/function/tests.rs
+@@ -957,6 +957,162 @@ fn class_extras_cover_fields_and_private_methods_for_plain_functions_too() {
+     )]);
+ }
+
++#[test]
++fn call_property_and_scope_fast_paths_preserve_semantics() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++        (function () {
++            // Dynamic scope, eval poisoning and TDZ fallback.
++            let outer = "outer";
++            eval("outer = 'eval'");
++            if (outer !== "eval") return 1;
++            function evalScope() {
++                var x = 1;
++                eval("var y = 41");
++                return eval("x + y");
++            }
++            if (evalScope() !== 42) return 2;
++            const holder = { outer: "with", inner: "with2" };
++            with (holder) {
++                if (outer !== "with") return 3;
++                var seen = inner;
++                outer = "changed";
++            }
++            if (holder.outer !== "changed" || outer !== "eval" || seen !== "with2") return 4;
++            function capturedWith() {
++                let x = 1;
++                const obj = { x: 9 };
++                let f;
++                with (obj) { f = () => x; }
++                x = 2;
++                return f();
++            }
++            if (capturedWith() !== 9) return 5;
++            function tdz() {
++                try { return z; } catch (e) { return e instanceof ReferenceError; }
++                let z = 1;
++            }
++            if (tdz() !== true) return 6;
++
++            // Accessors, strict writes, indexes and shape invalidation.
++            function strictWrites() {
++                "use strict";
++                let reads = 0;
++                const proto = { get x() { reads++; return this._x; }, set x(v) { this._x = v; } };
++                const obj = Object.create(proto);
++                obj._x = 3;
++                if (obj.x !== 3 || reads !== 1) return 1;
++                obj.x = 8;
++                if (obj._x !== 8 || obj.x !== 8 || reads !== 2) return 2;
++                const key = "x";
++                if (obj[key] !== 8) return 3;
++                obj[key] = 9;
++                if (obj._x !== 9 || obj.x !== 9) return 4;
++                const mut = { get p() { this.q = 7; delete this.p; return 1; }, q: 0 };
++                if (mut.p !== 1 || mut.q !== 7 || mut.p !== undefined) return 5;
++                const target = Object.create({ tagged: 1 });
++                Object.defineProperty(target, "ro", { value: 4, writable: false, configurable: true });
++                let threw = false;
++                try { target.ro = 5; } catch (e) { threw = e instanceof TypeError; }
++                if (!threw || target.ro !== 4) return 6;
++                const frozen = Object.freeze({ k: 1 });
++                threw = false;
++                try { frozen.k = 2; } catch (e) { threw = e instanceof TypeError; }
++                if (!threw || frozen.k !== 1) return 7;
++                const arr = [1, 2];
++                arr[0] = 5;
++                arr["1"] = 6;
++                if (arr[0] !== 5 || arr[1] !== 6) return 8;
++                const dyn = { a: 1, b: 2 };
++                const dk = "a";
++                if (dyn[dk] !== 1 || !(dk in dyn)) return 9;
++                delete dyn[dk];
++                if (dyn[dk] !== undefined || dk in dyn) return 10;
++                dyn[dk] = 5;
++                if (dyn[dk] !== 5 || !(dk in dyn)) return 11;
++                return 0;
++            }
++            const strictCode = strictWrites();
++            if (strictCode !== 0) return 10 + strictCode;
++
++            // Prototype mutation invalidates cached loads and calls.
++            function A() { this.a = 1; this.b = 2; }
++            A.prototype.m = function () { return this.a + this.b; };
++            const a = new A();
++            if (a.m() !== 3) return 21;
++            Object.setPrototypeOf(a, { m() { return 99; } });
++            if (a.m() !== 99) return 22;
++            const p2 = { tagged: 1 };
++            const child = Object.create(p2);
++            if (child.tagged !== 1) return 23;
++            p2.tagged = 2;
++            if (child.tagged !== 2) return 24;
++            if ("abc".charCodeAt(1) !== 98) return 25;
++            const original = String.prototype.charCodeAt;
++            String.prototype.charCodeAt = function () { return 77; };
++            if ("abc".charCodeAt(1) !== 77) return 26;
++            String.prototype.charCodeAt = original;
++            if ("abc".charCodeAt(1) !== 98) return 27;
++
++            // Proxy call/construct/get/set fallbacks and bound targets.
++            const log = [];
++            const target = function (x, y) { return this.base + x + y; };
++            target.prototype = { marker: 1 };
++            const proxy = new Proxy(target, {
++                get(t, k, r) { log.push("get:" + String(k)); return Reflect.get(t, k, r); },
++                set(t, k, v, r) { log.push("set:" + String(k)); return Reflect.set(t, k, v, r); },
++                apply(t, thisArg, args) { log.push("apply:" + args.length); return Reflect.apply(t, thisArg, args); },
++                construct(t, args, nt) { log.push("construct"); return Reflect.construct(t, args, nt); },
++            });
++            if (proxy.call({ base: 1 }, 2, 3) !== 6) return 31;
++            if (!Number.isNaN(proxy(4, 5))) return 32;
++            if (new proxy(1, 2).marker !== 1) return 33;
++            const trap = new Proxy({}, { get(t, k) { return k === "a" ? 7 : t[k]; }, set(t, k, v) { t[k] = v; return true; } });
++            if (trap.a !== 7 || trap["b"] !== undefined) return 34;
++            trap["b"] = 4;
++            if (trap["b"] !== 4) return 35;
++            if (!log.includes("apply:2") || !log.includes("construct")) return 36;
++            if (target.bind({ base: 10 }, 1)(2) !== 13) return 37;
++
++            // Call `this`, arguments, constructors and repeated call sites.
++            function sloppyThis() { return this === globalThis; }
++            function strictThis() { "use strict"; return this; }
++            if (!sloppyThis()) return 41;
++            if (strictThis() !== undefined) return 42;
++            if (strictThis.call(3) !== 3) return 43;
++            const callable = function () { return typeof this; };
++            if (callable.call(null) !== "object") return 44;
++            const receiver = { v: 4, m(x, y) { return this.v + x + y; } };
++            if (receiver.m(1, 2) !== 7) return 45;
++            if (receiver.m.call({ v: 10 }, 1, 2) !== 13) return 46;
++            if (receiver.m.apply({ v: 20 }, [1, 2]) !== 23) return 47;
++            const arrow = () => this;
++            if (arrow() !== globalThis) return 48;
++            function argsMap(x, y) { arguments[0] = 9; return x + ":" + y + ":" + arguments.length; }
++            if (argsMap(1, 2) !== "9:2:2") return 49;
++            function Ctor(v) { this.v = v; return { other: v }; }
++            if (new Ctor(3).other !== 3) return 50;
++            function Ctor2(v) { this.v = v; return 5; }
++            if (new Ctor2(3).v !== 3) return 51;
++            class Base { constructor(v) { this.v = v; } }
++            class Derived extends Base { constructor(v) { super(v * 2); } }
++            if (new Derived(4).v !== 8) return 52;
++            function Rest(a, ...r) { return a + r.length + r[0]; }
++            if (Rest(1, 2, 3) !== 5) return 53;
++            function f1(x) { return x + 1; }
++            function f2(x) { return x + 2; }
++            let sum = 0;
++            for (let i = 0; i < 20; i++) sum += (i & 1 ? f1 : f2)(i);
++            let expected = 0;
++            for (let i = 0; i < 20; i++) expected += i + (i & 1 ? 1 : 2);
++            if (sum !== expected) return 54;
++            return 0;
++        })()
++        "#},
++        JsValue::new(0),
++    )]);
++}
++
+ #[test]
+ fn instanceof_fast_path_and_negative_controls() {
+     run_test_actions([TestAction::assert_eq(
+diff --git a/src/environments/runtime/declarative/mod.rs b/src/environments/runtime/declarative/mod.rs
+index a6e03cf..967be16 100644
+--- a/src/environments/runtime/declarative/mod.rs
++++ b/src/environments/runtime/declarative/mod.rs
+@@ -924,6 +924,31 @@ impl DeclarativeEnvironment {
+         self.kind.get(index)
+     }
+
++    /// Reads a live binding, rejecting deleted, module and global environments in one match.
++    #[inline(always)]
++    pub(crate) fn get_declarative_live(&self, index: u32) -> Option<JsValue> {
++        match &self.kind {
++            DeclarativeEnvironmentKind::Function(inner) => {
++                if self.is_deleted_binding(index) {
++                    None
++                } else {
++                    inner.get(index)
++                }
++            }
++            DeclarativeEnvironmentKind::SmallFunction(inner) => {
++                if self.is_deleted_binding(index) {
++                    None
++                } else {
++                    inner.get(index)
++                }
++            }
++            DeclarativeEnvironmentKind::Lexical(inner) => inner.get(index),
++            DeclarativeEnvironmentKind::Global(_)
++            | DeclarativeEnvironmentKind::Module(_)
++            | DeclarativeEnvironmentKind::Object(_) => None,
++        }
++    }
++
+     /// Attempts to update an initialized direct binding without cloning its old value.
+     #[inline(always)]
+     pub(crate) fn set_if_initialized(&self, index: u32, value: JsValue) -> bool {
+diff --git a/src/environments/runtime/mod.rs b/src/environments/runtime/mod.rs
+index 8db2b8f..30aa405 100644
+--- a/src/environments/runtime/mod.rs
++++ b/src/environments/runtime/mod.rs
+@@ -224,6 +224,20 @@ impl EnvironmentStack {
+         Some(environment_view(self.get_raw(index)?))
+     }
+
++    /// The tip environment when it is declarative, without wrapping it.
++    #[inline(always)]
++    pub(crate) fn tip_declarative(&self) -> Option<&Gc<DeclarativeEnvironment>> {
++        let env = self.tip.as_ref()?;
++        (!env.is_object()).then_some(env)
++    }
++
++    /// The chain node at `index` when it is a declarative environment.
++    #[inline(always)]
++    pub(crate) fn declarative_at(&self, index: usize) -> Option<&Gc<DeclarativeEnvironment>> {
++        let env = self.get_raw(index)?;
++        (!env.is_object()).then_some(env)
++    }
++
+     /// Iterate from tip (most recent) toward root (oldest).
+     /// Yields `(Environment, absolute_index)`.
+     fn iter_from_tip(&self) -> EnvironmentChainIter<'_> {
+diff --git a/src/vm/call_cache.rs b/src/vm/call_cache.rs
+index 57190f1..cc71f0e 100644
+--- a/src/vm/call_cache.rs
++++ b/src/vm/call_cache.rs
+@@ -28,6 +28,11 @@ pub(crate) fn test_reset() {
+
+ const CALL_CACHE_SETS: usize = 128;
+
++/// Recent callees seen only once, hashed by address. A callee arms
++/// the cache on its second sight, so one-shot closures allocate no weak
++/// handles and cannot evict hot entries.
++const SEEN_CALLEE_SLOTS: usize = 64;
++
+ const CALL_LEXICAL: u8 = 1 << 0;
+ const CALL_SLOPPY: u8 = 1 << 1;
+ const CALL_HAS_FUNCTION_SCOPE: u8 = 1 << 2;
+@@ -119,6 +124,13 @@ fn slot_index(callee_addr: usize) -> usize {
+     (mixed >> (usize::BITS - CALL_CACHE_SETS.trailing_zeros())) as usize
+ }
+
++#[inline]
++fn seen_index(callee_addr: usize) -> usize {
++    const { assert!(SEEN_CALLEE_SLOTS.is_power_of_two()) };
++    let mixed = callee_addr.wrapping_mul(CALL_HASH);
++    (mixed >> (usize::BITS - SEEN_CALLEE_SLOTS.trailing_zeros())) as usize
++}
++
+ #[derive(Debug)]
+ struct CallCacheSet {
+     entries: [CallCacheEntry; 2],
+@@ -156,11 +168,29 @@ impl CallCacheSet {
+ #[derive(Debug)]
+ pub(crate) struct CallCache {
+     sets: Option<Box<[CallCacheSet; CALL_CACHE_SETS]>>,
++    seen: [usize; SEEN_CALLEE_SLOTS],
+ }
+
+ impl CallCache {
+     pub(crate) fn new() -> Self {
+-        Self { sets: None }
++        Self {
++            sets: None,
++            seen: [0; SEEN_CALLEE_SLOTS],
++        }
++    }
++
++    /// Returns whether `callee_addr` was already seen, recording it on a first sight.
++    #[inline]
++    pub(crate) fn note_callee(&mut self, callee_addr: usize) -> bool {
++        if callee_addr == 0 {
++            return false;
++        }
++        let slot = &mut self.seen[seen_index(callee_addr)];
++        if *slot == callee_addr {
++            return true;
++        }
++        *slot = callee_addr;
++        false
+     }
+
+     /// Whether any callee has been cached; false lets simple-only programs skip lookups.
+@@ -267,6 +297,17 @@ mod tests {
+     use super::*;
+     use crate::JsString;
+
++    #[test]
++    fn note_callee_arms_on_second_sighting_only() {
++        let mut cache = CallCache::new();
++        assert!(!cache.note_callee(0));
++        assert!(!cache.note_callee(0x1234));
++        assert!(cache.note_callee(0x1234));
++        assert!(!cache.note_callee(0x5678));
++        assert!(cache.note_callee(0x5678));
++        assert!(cache.note_callee(0x1234));
++    }
++
+     #[test]
+     fn collisions_replace_entries_without_crossing_epoch_or_realm() {
+         let mut cache = CallCache::new();
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index 78d7b37..e2b0e8b 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -1676,11 +1676,15 @@ fn int_binary(opcode: Opcode, lhs: i32, rhs: i32) -> Option<JsValue> {
+ #[cfg_attr(debug_assertions, inline(never))]
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn num_binary(opcode: Opcode, lhs: &JsValue, rhs: &JsValue) -> Option<JsValue> {
+-    if let (Some(lhs_integer), Some(rhs_integer)) = (lhs.as_integer32(), rhs.as_integer32()) {
+-        if let Some(value) = int_binary(opcode, lhs_integer, rhs_integer) {
+-            return Some(value);
++    if let Some(lhs_integer) = lhs.as_integer32() {
++        if let Some(rhs_integer) = rhs.as_integer32() {
++            if let Some(value) = int_binary(opcode, lhs_integer, rhs_integer) {
++                return Some(value);
++            }
++            return float_binary(opcode, f64::from(lhs_integer), f64::from(rhs_integer));
+         }
+-        return float_binary(opcode, f64::from(lhs_integer), f64::from(rhs_integer));
++        let rhs = rhs.as_number()?;
++        return float_binary(opcode, f64::from(lhs_integer), rhs);
+     }
+
+     let (lhs, rhs) = (lhs.as_number()?, rhs.as_number()?);
+@@ -1725,17 +1729,19 @@ fn float_binary(opcode: Opcode, lhs: f64, rhs: f64) -> Option<JsValue> {
+ #[cfg_attr(debug_assertions, inline(never))]
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn compare_binary(opcode: Opcode, lhs: &JsValue, rhs: &JsValue) -> Option<bool> {
+-    if let (Some(lhs), Some(rhs)) = (lhs.as_integer32(), rhs.as_integer32()) {
+-        let value = match opcode {
+-            Opcode::LessThan => lhs < rhs,
+-            Opcode::GreaterThan => lhs > rhs,
+-            Opcode::LessThanOrEq => lhs <= rhs,
+-            Opcode::GreaterThanOrEq => lhs >= rhs,
+-            Opcode::StrictEq => lhs == rhs,
+-            Opcode::StrictNotEq => lhs != rhs,
+-            _ => return None,
+-        };
+-        return Some(value);
++    if let Some(lhs) = lhs.as_integer32() {
++        if let Some(rhs) = rhs.as_integer32() {
++            let value = match opcode {
++                Opcode::LessThan => lhs < rhs,
++                Opcode::GreaterThan => lhs > rhs,
++                Opcode::LessThanOrEq => lhs <= rhs,
++                Opcode::GreaterThanOrEq => lhs >= rhs,
++                Opcode::StrictEq => lhs == rhs,
++                Opcode::StrictNotEq => lhs != rhs,
++                _ => return None,
++            };
++            return Some(value);
++        }
+     }
+
+     if matches!(opcode, Opcode::StrictEq | Opcode::StrictNotEq) {
+@@ -1782,19 +1788,20 @@ fn compare_binary(opcode: Opcode, lhs: &JsValue, rhs: &JsValue) -> Option<bool>
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn declarative_binding(vm: &Vm, binding_index: IndexOperand) -> Option<JsValue> {
+     let frame = vm.frame();
+-    declarative_binding_in_frame(frame, binding_index, &frame.code_block)
++    let body = frame.code_block.body();
++    declarative_binding_in_frame(frame, body, binding_index)
+ }
+
+-/// [`declarative_binding`] with the running frame's code block already loaded.
++/// [`declarative_binding`] with the running frame's code body already loaded.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[cfg_attr(debug_assertions, inline(never))]
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn declarative_binding_in(
+     vm: &Vm,
+     binding_index: IndexOperand,
+-    code: &CodeBlock,
++    body: &CodeBody,
+ ) -> Option<JsValue> {
+-    declarative_binding_in_frame(vm.frame(), binding_index, code)
++    declarative_binding_in_frame(vm.frame(), body, binding_index)
+ }
+
+ /// The shared body of [`declarative_binding`] and [`declarative_binding_in`].
+@@ -1803,35 +1810,25 @@ fn declarative_binding_in(
+ #[cfg_attr(not(debug_assertions), inline(always))]
+ fn declarative_binding_in_frame(
+     frame: &CallFrame,
++    body: &CodeBody,
+     binding_index: IndexOperand,
+-    code: &CodeBlock,
+ ) -> Option<JsValue> {
+-    let body = code.resident_body()?;
+     let locator = body.bindings.get(usize::from(binding_index))?;
+     let BindingLocatorScope::Stack(env_index) = locator.scope() else {
+         return None;
+     };
+     let env_index = usize::try_from(env_index).ok()?;
+     let tip_index = frame.environments.len().checked_sub(1)?;
+-    let Some(Environment::Declarative(tip)) = frame.environments.get(tip_index) else {
+-        return None;
+-    };
++    let tip = frame.environments.tip_declarative()?;
+     if tip.with() || tip.poisoned() {
+         return None;
+     }
+     let env = if env_index == tip_index {
+         tip
+     } else {
+-        let Some(Environment::Declarative(env)) = frame.environments.get(env_index) else {
+-            return None;
+-        };
+-        env
++        frame.environments.declarative_at(env_index)?
+     };
+-    let binding = locator.binding_index();
+-    if env.kind().as_module().is_some() || env.is_deleted_binding(binding) {
+-        return None;
+-    }
+-    env.get(binding)
++    env.get_declarative_live(locator.binding_index())
+ }
+
+ /// Runs a `Proxy`'s `[[Call]]` from `run_loop` without the `CallValue::Pending` wrapper.
+@@ -2766,53 +2763,101 @@ fn invoke_at(
+             // The handler sets `pc` to the next instruction before running its operation;
+             // `handle_error` locates a throw from it.
+             context.vm.frame_mut().pc = next_pc as u32;
+-            let (is_native, fast) = context.vm.stack.stack[callee_index]
++            // Classify by the vtable `[[Call]]` slot: an ordinary JS callee needs no
++            // borrow or native downcast, and a native callee borrows once.
++            const ORDINARY: u8 = 1;
++            const NATIVE: u8 = 2;
++            let (kind, callee_addr) = context.vm.stack.stack[callee_index]
+                 .with_object(|callee| {
+-                    let Some(native) = callee.downcast_ref::<NativeFunctionObject>() else {
+-                        return (false, crate::native_function::FastNativeKind::None);
+-                    };
+-                    let fast = if native.constructor.is_none()
+-                        && native.realm.as_ref().is_none_or(|realm| realm == context.realm())
+-                    {
+-                        native.fast
++                    let call = callee.vtable().__call__;
++                    if std::ptr::fn_addr_eq(
++                        call,
++                        crate::builtins::function::function_call
++                            as fn(
++                                &JsObject,
++                                usize,
++                                &mut InternalMethodCallContext<'_>,
++                            ) -> JsResult<CallValue>,
++                    ) {
++                        (ORDINARY, callee.data_addr())
++                    } else if std::ptr::fn_addr_eq(
++                        call,
++                        crate::native_function::native_function_call
++                            as fn(
++                                &JsObject,
++                                usize,
++                                &mut InternalMethodCallContext<'_>,
++                            ) -> JsResult<CallValue>,
++                    ) {
++                        (NATIVE, 0)
+                     } else {
+-                        crate::native_function::FastNativeKind::None
+-                    };
+-                    (true, fast)
+-                })
+-                .unwrap_or((false, crate::native_function::FastNativeKind::None));
+-            if is_native
+-                && fast != crate::native_function::FastNativeKind::None
+-                && crate::native_function::try_native_function_call_fast(
+-                    fast,
+-                    argument_count,
+-                    context,
+-                )
+-            {
+-                return ControlFlow::Continue(pop_call_result_if_next(context, raw, next_pc));
+-            }
+-            if !is_native && let Some(result) = crate::builtins::function::try_ordinary_call(
+-                context,
+-                callee_index,
+-                argument_count,
+-            ) {
+-                return ControlFlow::Continue(match result {
+-                    crate::builtins::function::OrdinaryCall::Ready => NO_BYTECODE_END,
+-                    crate::builtins::function::OrdinaryCall::Complete => {
+-                        pop_call_result_if_next(context, raw, next_pc)
++                        (0, 0)
+                     }
+-                });
+-            }
+-            let Some(callee) = context
+-                .vm
+-                .stack
+-                .stack
+-                .get(callee_index)
+-                .and_then(JsValue::as_object)
+-            else {
+-                return run_invoke_slow(context, pc, bytes, Opcode::Call);
+-            };
+-            if is_native {
++                })
++                .unwrap_or((0, 0));
++            if kind == ORDINARY {
++                let cached = if context.vm.call_cache.is_armed() {
++                    crate::builtins::function::try_cached_call(
++                        context,
++                        callee_index,
++                        argument_count,
++                        callee_addr,
++                    )
++                } else {
++                    None
++                };
++                if let Some(result) = cached.or_else(|| {
++                    crate::builtins::function::try_ordinary_call(
++                        context,
++                        callee_index,
++                        argument_count,
++                    )
++                }) {
++                    return ControlFlow::Continue(match result {
++                        crate::builtins::function::OrdinaryCall::Ready => NO_BYTECODE_END,
++                        crate::builtins::function::OrdinaryCall::Complete => {
++                            pop_call_result_if_next(context, raw, next_pc)
++                        }
++                    });
++                }
++                // A slow ordinary call: the handler owns its errors and this path.
++                match run_call_slow(context, pc, bytes, Opcode::Call) {
++                    ControlFlow::Continue(()) => ControlFlow::Continue(NO_BYTECODE_END),
++                    ControlFlow::Break(completion) => ControlFlow::Break(completion),
++                }
++            } else if kind == NATIVE {
++                let fast = context.vm.stack.stack[callee_index]
++                    .with_object(|callee| {
++                        let native = callee
++                            .downcast_ref::<NativeFunctionObject>()
++                            .expect("native vtable must hold a native function object");
++                        if native.constructor.is_none()
++                            && native.realm.as_ref().is_none_or(|realm| realm == context.realm())
++                        {
++                            native.fast
++                        } else {
++                            crate::native_function::FastNativeKind::None
++                        }
++                    })
++                    .unwrap_or(crate::native_function::FastNativeKind::None);
++                if fast != crate::native_function::FastNativeKind::None
++                    && crate::native_function::try_native_function_call_fast(
++                        fast,
++                        argument_count,
++                        context,
++                    )
++                {
++                    return ControlFlow::Continue(pop_call_result_if_next(context, raw, next_pc));
++                }
++                let Some(callee) = context
++                    .vm
++                    .stack
++                    .stack
++                    .get(callee_index)
++                    .and_then(JsValue::as_object)
++                else {
++                    return run_invoke_slow(context, pc, bytes, Opcode::Call);
++                };
+                 if argument_count == 1 && numeric::try_fast_math_call(&callee, context) {
+                     drop(callee);
+                     return ControlFlow::Continue(pop_call_result_if_next(context, raw, next_pc));
+@@ -2829,26 +2874,41 @@ fn invoke_at(
+                 {
+                     return ControlFlow::Continue(pop_call_result_if_next(context, raw, next_pc));
+                 }
+-                return finish_invoke_result(context, result);
+-            }
+-            if callee.is::<Proxy>() {
+-                let frame_depth = context.vm.frames.len();
+-                if let Some(result) = invoke_host_proxy_call(context, &callee, argument_count) {
+-                    drop(callee);
+-                    return match result {
+-                        Ok(()) if context.vm.frames.len() == frame_depth => {
+-                            ControlFlow::Continue(pop_call_result_if_next(context, raw, next_pc))
+-                        }
+-                        Ok(()) => finish_invoke_result(context, Ok(CallValue::Complete)),
+-                        Err(err) => finish_invoke_result(context, Err(err)),
+-                    };
++                finish_invoke_result(context, result)
++            } else {
++                let Some(callee) = context
++                    .vm
++                    .stack
++                    .stack
++                    .get(callee_index)
++                    .and_then(JsValue::as_object)
++                else {
++                    return run_invoke_slow(context, pc, bytes, Opcode::Call);
++                };
++                if callee.is::<Proxy>() {
++                    let frame_depth = context.vm.frames.len();
++                    if let Some(result) =
++                        invoke_host_proxy_call(context, &callee, argument_count)
++                    {
++                        drop(callee);
++                        return match result {
++                            Ok(()) if context.vm.frames.len() == frame_depth => {
++                                ControlFlow::Continue(pop_call_result_if_next(
++                                    context, raw, next_pc,
++                                ))
++                            }
++                            Ok(()) => finish_invoke_result(context, Ok(CallValue::Complete)),
++                            Err(err) => finish_invoke_result(context, Err(err)),
++                        };
++                    }
++                }
++                drop(callee);
++                // A slow ordinary call, `Proxy` or non-callable callee: the handler owns its
++                // errors.
++                match run_call_slow(context, pc, bytes, Opcode::Call) {
++                    ControlFlow::Continue(()) => ControlFlow::Continue(NO_BYTECODE_END),
++                    ControlFlow::Break(completion) => ControlFlow::Break(completion),
+                 }
+-            }
+-            drop(callee);
+-            // A slow ordinary call, `Proxy` or non-callable callee: the handler owns its errors.
+-            match run_call_slow(context, pc, bytes, Opcode::Call) {
+-                ControlFlow::Continue(()) => ControlFlow::Continue(NO_BYTECODE_END),
+-                ControlFlow::Break(completion) => ControlFlow::Break(completion),
+             }
+         }
+         Opcode::New => {
+@@ -2862,6 +2922,18 @@ fn invoke_at(
+             else {
+                 return run_invoke_slow(context, pc, bytes, Opcode::New);
+             };
++            if !std::ptr::fn_addr_eq(
++                callee.vtable().__construct__,
++                crate::builtins::function::function_construct
++                    as fn(
++                        &JsObject,
++                        usize,
++                        &mut InternalMethodCallContext<'_>,
++                    ) -> JsResult<CallValue>,
++            ) {
++                drop(callee);
++                return run_opcode_handler(context, pc, bytes, Opcode::New);
++            }
+             let result = crate::builtins::function::try_function_construct(
+                 &callee,
+                 argument_count,
+@@ -3480,7 +3552,7 @@ fn match_fused_host_call(
+             Opcode::GetName => {
+                 let ((dst, binding), next) =
+                     <(Reg, Index) as SafeDecode>::safe_decode(raw, pc + 1);
+-                let value = declarative_binding_in(&context.vm, binding, code)?;
++                let value = declarative_binding_in(&context.vm, binding, code.body())?;
+                 temp_set(&mut temps, u32::from(dst), value)?;
+                 pc = next;
+             }
+@@ -3606,9 +3678,6 @@ fn get_property_by_name_string(
+             .prototype_ref();
+         let proto_borrowed = string_proto.borrow();
+         let shape = proto_borrowed.shape();
+-        if !shape.is_shared() {
+-            return None;
+-        }
+         let slot = match ic.get_slot(shape) {
+             Some(slot) => slot,
+             None => {
+@@ -4381,13 +4450,14 @@ fn get_property_by_name_fast(
+     raw: &[u8],
+     next: usize,
+     code: &CodeBlock,
++    body: &CodeBody,
+ ) -> usize {
+     let ((dst, value, ic_index), next_pc) =
+         <(RegisterOperand, RegisterOperand, IndexOperand) as SafeDecode>::safe_decode(raw, next);
+     let base = context.register_at(rp, value.into());
+     let cached = base
+         .with_object(|object| {
+-            let ic = code.initialized_ic(ic_index.into())?;
++            let ic = body.ic.get()?.get(usize::from(ic_index))?;
+             let object_borrowed = object.try_borrow().ok()?;
+             let shape = object_borrowed.shape();
+             let slot = ic.get_slot(shape)?;
+@@ -4450,7 +4520,8 @@ fn get_this_property_by_name_fast(
+     dst: RegisterOperand,
+     ic_index: IndexOperand,
+     next_pc: usize,
+-    code: &CodeBlock,
++    raw: &[u8],
++    body: &CodeBody,
+ ) -> usize {
+     if !has_this_cached {
+         return NO_BYTECODE_END;
+@@ -4460,24 +4531,40 @@ fn get_this_property_by_name_fast(
+     };
+     let cached = this
+         .with_object(|object| {
+-            let ic = code.initialized_ic(ic_index.into())?;
++            let ic = body.ic.get()?.get(usize::from(ic_index))?;
+             let object_borrowed = object.try_borrow().ok()?;
+-            let slot = ic.get_slot(object_borrowed.shape())?;
+-            if slot.attributes.intersects(
+-                SlotAttributes::GET | SlotAttributes::SET | SlotAttributes::PROTOTYPE,
+-            ) {
++            let shape = object_borrowed.shape();
++            let slot = ic.get_slot(shape)?;
++            if slot.attributes.intersects(SlotAttributes::GET | SlotAttributes::SET) {
+                 return None;
+             }
+-            object_borrowed
+-                .properties()
+-                .storage
+-                .get(slot.index as usize)
+-                .cloned()
++            if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
++                shape.with_prototype(|prototype| {
++                    prototype.and_then(|prototype| {
++                        prototype.try_borrow().ok().and_then(|borrowed| {
++                            borrowed
++                                .properties()
++                                .storage
++                                .get(slot.index as usize)
++                                .cloned()
++                        })
++                    })
++                })
++            } else {
++                object_borrowed
++                    .properties()
++                    .storage
++                    .get(slot.index as usize)
++                    .cloned()
++            }
+         })
+         .flatten();
+     let Some(result) = cached else {
+         return NO_BYTECODE_END;
+     };
++    if raw.get(next_pc) == Some(&(Opcode::PushFromRegister as u8)) {
++        return finish_get_property_result(context, rp, raw, next_pc, dst, dst, result);
++    }
+     context.set_register_at(rp, dst.into(), result);
+     next_pc
+ }
+@@ -4504,11 +4591,11 @@ fn get_property_by_name_bool_fast(
+     rp: usize,
+     object: RegisterOperand,
+     ic_index: IndexOperand,
+-    code: &CodeBlock,
++    body: &CodeBody,
+ ) -> Option<bool> {
+     let base = context.register_at(rp, object.into());
+     base.with_object(|object| {
+-        let ic = code.initialized_ic(ic_index.into())?;
++        let ic = body.ic.get()?.get(usize::from(ic_index))?;
+         let object_borrowed = object.try_borrow().ok()?;
+         let slot = ic.get_slot(object_borrowed.shape())?;
+         if slot.attributes.intersects(
+@@ -4575,7 +4662,7 @@ fn set_this_property_by_name_fast(
+     value: RegisterOperand,
+     ic_index: IndexOperand,
+     next_pc: usize,
+-    code: &CodeBlock,
++    body: &CodeBody,
+ ) -> usize {
+     if !has_this_cached {
+         return NO_BYTECODE_END;
+@@ -4585,7 +4672,8 @@ fn set_this_property_by_name_fast(
+     };
+     let stored = base
+         .with_object(|object| {
+-            let Some(ic) = code.initialized_ic(ic_index.into()) else {
++            let Some(ic) = body.ic.get().and_then(|caches| caches.get(usize::from(ic_index)))
++            else {
+                 return false;
+             };
+             let Ok(mut object_borrowed) = object.try_borrow_mut() else {
+@@ -4695,8 +4783,13 @@ fn get_property_by_value_slow_fast(
+     key: RegisterOperand,
+ ) -> bool {
+     let element = {
+-        let base = context.register_at(rp, object.into());
+-        let key_value = context.register_at(rp, key.into());
++        let vm = &mut context.vm;
++        let Some(base) = vm.stack.stack.get(rp + usize::from(object)) else {
++            return false;
++        };
++        let Some(key_value) = vm.stack.stack.get(rp + usize::from(key)) else {
++            return false;
++        };
+         if let Some(index) = key_value.as_integer32() {
+             if index < 0 {
+                 None
+@@ -4994,13 +5087,20 @@ fn set_property_by_value_fast(
+     if u32::from(receiver) != u32::from(object) {
+         return NO_BYTECODE_END;
+     }
+-    let base = context.register_at(rp, object.into());
+-    let key = context.register_at(rp, key.into());
+-    if let Some(index) = key.as_integer32() {
++    let vm = &mut context.vm;
++    let Some(base) = vm.stack.stack.get(rp + usize::from(object)) else {
++        return NO_BYTECODE_END;
++    };
++    let Some(key_value) = vm.stack.stack.get(rp + usize::from(key)) else {
++        return NO_BYTECODE_END;
++    };
++    if let Some(index) = key_value.as_integer32() {
+         if index < 0 {
+             return NO_BYTECODE_END;
+         }
+-        let value = context.register_at(rp, value.into());
++        let Some(value) = vm.stack.stack.get(rp + usize::from(value)) else {
++            return NO_BYTECODE_END;
++        };
+         let stored = base
+             .with_object(|base_object| {
+                 if !has_ordinary_get_own_property(base_object) {
+@@ -5016,9 +5116,13 @@ fn set_property_by_value_fast(
+             .unwrap_or(false);
+         return if stored { next_pc } else { NO_BYTECODE_END };
+     }
+-    let value = context.register_at(rp, value.into());
++    let Some(value) = vm.stack.stack.get(rp + usize::from(value)) else {
++        return NO_BYTECODE_END;
++    };
+     let stored = base
+-        .with_object(|base_object| set_property_by_value_str_fast(base_object, key, value))
++        .with_object(|base_object| {
++            set_property_by_value_str_fast(base_object, key_value, value)
++        })
+         .unwrap_or(false);
+     if stored { next_pc } else { NO_BYTECODE_END }
+ }
+@@ -5283,18 +5387,11 @@ fn finish_return_push_slow(vm: &mut Vm, result: JsValue) {
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[inline(always)]
+ fn pop_call_result_if_next(context: &mut Context, raw: &[u8], next_pc: usize) -> usize {
+-    match raw.get(next_pc) {
+-        Some(&byte)
+-            if byte == Opcode::PopIntoRegister as u8 || byte == Opcode::Pop as u8 =>
+-        {
+-            pop_call_result_at(context, raw, next_pc)
+-        }
+-        _ => next_pc,
+-    }
++    pop_call_result_at(context, raw, next_pc)
+ }
+
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+-#[inline(never)]
++#[inline(always)]
+ fn pop_call_result_at(context: &mut Context, raw: &[u8], pc: usize) -> usize {
+     let Some(&byte) = raw.get(pc) else {
+         return pc;
+@@ -5309,7 +5406,7 @@ fn pop_call_result_at(context: &mut Context, raw: &[u8], pc: usize) -> usize {
+         context.set_register_at(rp, dst.into(), value);
+         return next;
+     }
+-    if context.vm.stack.stack.pop().is_none() {
++    if byte != Opcode::Pop as u8 || context.vm.stack.stack.pop().is_none() {
+         return pc;
+     }
+     context.vm.frame_mut().pc = (pc + 1) as u32;
+@@ -5323,16 +5420,16 @@ fn pop_call_result_at(context: &mut Context, raw: &[u8], pc: usize) -> usize {
+ #[inline(never)]
+ fn finish_return(context: &mut Context, fp: usize, result: JsValue, code: &CodeBlock) {
+     let vm = &mut context.vm;
+-    let Some(slot) = vm.stack.stack.get_mut(fp) else {
++    if vm.stack.stack.len() <= fp {
+         finish_return_push_slow(vm, result);
+         return;
+-    };
+-    let old = std::mem::replace(slot, result);
+-    drop_value(old);
++    }
+     if !vm.return_value.is_undefined() {
+         reset_return_value(&mut vm.return_value);
+     }
+-    vm.stack.stack.truncate(fp + 1);
++    // Drop the callee's `this`, function, arguments and registers together. The result
++    // goes straight into the caller's pop target instead of through an extra stack slot.
++    vm.stack.stack.truncate(fp);
+     code.bytecode.unpin();
+     leave_top_frame_realm(vm);
+     let len = vm.frames.len();
+@@ -5352,19 +5449,18 @@ fn finish_return(context: &mut Context, fp: usize, result: JsValue, code: &CodeB
+             _ => None,
+         }
+     };
+-    let Some((dst, next)) = action else {
+-        return;
+-    };
+-    let Some(value) = context.vm.stack.stack.pop() else {
+-        return;
+-    };
+-    if let Some(dst) = dst {
+-        let rp = context.vm.frame().rp as usize;
+-        context.set_register_at(rp, dst.into(), value);
+-    } else {
+-        drop(value);
++    match action {
++        Some((Some(dst), next)) => {
++            let rp = context.vm.frame().rp as usize;
++            context.vm.frame_mut().pc = next as u32;
++            context.set_register_at(rp, dst.into(), result);
++        }
++        Some((None, next)) => {
++            context.vm.frame_mut().pc = next as u32;
++            drop_value(result);
++        }
++        None => context.vm.stack.push(result),
+     }
+-    context.vm.frame_mut().pc = next as u32;
+ }
+
+ /// The `Proxy` `[[Set]]` arm of `SetPropertyByName`, out of line so `run_loop` keeps only the
+@@ -5855,7 +5951,7 @@ fn this_fast(
+     has_this_cached: bool,
+     raw: &[u8],
+     next: usize,
+-    code: &CodeBlock,
++    body: &CodeBody,
+ ) -> usize {
+     let (dst, next_pc) = <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+     if !has_this_cached {
+@@ -5864,43 +5960,64 @@ fn this_fast(
+     let Some(this) = context.vm.stack.stack.get(fp) else {
+         return NO_BYTECODE_END;
+     };
+-    let mut end = next_pc;
+-    let mut value = None;
+     if raw.get(next_pc) == Some(&(Opcode::GetPropertyByName as u8)) {
+         let ((out, base, site), prop_end) =
+             <(RegisterOperand, RegisterOperand, IndexOperand) as SafeDecode>::safe_decode(
+                 raw,
+                 next_pc + 1,
+             );
+-        if usize::from(out) == usize::from(dst) && usize::from(base) == usize::from(dst) {
+-            value = this
++        if usize::from(base) == usize::from(dst) {
++            let value = this
+                 .with_object(|obj| {
+                     let object = obj.try_borrow().ok()?;
+-                    let ic = code.initialized_ic(site.into())?;
++                    let ic = body.ic.get()?.get(usize::from(site))?;
+                     let shape = object.shape();
+                     if let Some(slot) = ic.get_slot(shape) {
+-                        if !slot.attributes.intersects(
+-                            SlotAttributes::PROTOTYPE | SlotAttributes::GET | SlotAttributes::SET,
+-                        ) {
++                        if slot.attributes.intersects(SlotAttributes::GET | SlotAttributes::SET) {
++                            return None;
++                        }
++                        if !slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+                             return object
+                                 .properties()
+                                 .storage
+                                 .get(slot.index as usize)
+                                 .cloned();
+                         }
+-                        return this_proto_slot(obj, shape, ic, Some(slot));
++                        return shape.with_prototype(|prototype| {
++                            prototype.and_then(|prototype| {
++                                prototype.try_borrow().ok().and_then(|borrowed| {
++                                    borrowed
++                                        .properties()
++                                        .storage
++                                        .get(slot.index as usize)
++                                        .cloned()
++                                })
++                            })
++                        });
+                     }
+                     this_proto_slot(obj, shape, ic, None)
+                 })
+                 .flatten();
+-            if value.is_some() {
+-                end = prop_end;
++            if let Some(value) = value {
++                if usize::from(out) == usize::from(dst) {
++                    context.set_register_at(rp, dst.into(), value);
++                    return prop_end;
++                }
++                let this_val = this.clone();
++                context.set_register_at(rp, dst.into(), this_val);
++                if raw.get(prop_end) == Some(&(Opcode::PushFromRegister as u8)) {
++                    return finish_get_property_result(
++                        context, rp, raw, prop_end, dst, out, value,
++                    );
++                }
++                context.set_register_at(rp, out.into(), value);
++                return prop_end;
+             }
+         }
+     }
+-    let value = value.unwrap_or_else(|| this.clone());
+-    context.set_register_at(rp, dst.into(), value);
+-    end
++    let this_val = this.clone();
++    context.set_register_at(rp, dst.into(), this_val);
++    next_pc
+ }
+
+ /// The `GetNameGlobal` arm of `run_loop`: a global binding read through the initialized inline
+@@ -5912,13 +6029,10 @@ fn get_name_global_fast(
+     rp: usize,
+     raw: &[u8],
+     next: usize,
+-    code: &CodeBlock,
++    body: &CodeBody,
+ ) -> usize {
+     let ((dst, binding, ic), next_pc) =
+         <(RegisterOperand, IndexOperand, IndexOperand) as SafeDecode>::safe_decode(raw, next);
+-    let Some(body) = code.resident_body() else {
+-        return NO_BYTECODE_END;
+-    };
+     let binding_is_global = body
+         .bindings
+         .get(usize::from(binding))
+@@ -5970,11 +6084,10 @@ fn store_literal_fast(
+     rp: usize,
+     raw: &[u8],
+     next: usize,
+-    code: &CodeBlock,
++    body: &CodeBody,
+ ) -> usize {
+     let ((dst, index), next_pc) = <(RegisterOperand, IndexOperand)>::decode(raw, next);
+     let value = {
+-        let body = code.body();
+         match body.constants.get(usize::from(index)) {
+             Some(Constant::BigInt(v)) => JsValue::from(v.clone()),
+             Some(Constant::String(v)) => JsValue::from(v.clone()),
+@@ -5994,14 +6107,11 @@ fn set_name_fast(
+     rp: usize,
+     raw: &[u8],
+     next: usize,
+-    code: &CodeBlock,
++    body: &CodeBody,
+ ) -> usize {
+     let ((value, binding_index), next_pc) =
+         <(RegisterOperand, IndexOperand) as SafeDecode>::safe_decode(raw, next);
+-    let Some(locator) = code
+-        .resident_body()
+-        .and_then(|body| body.bindings.get(usize::from(binding_index)))
+-    else {
++    let Some(locator) = body.bindings.get(usize::from(binding_index)) else {
+         return NO_BYTECODE_END;
+     };
+     let BindingLocatorScope::Stack(env_index) = locator.scope() else {
+@@ -6014,7 +6124,7 @@ fn set_name_fast(
+     let Some(tip_index) = frame.environments.len().checked_sub(1) else {
+         return NO_BYTECODE_END;
+     };
+-    let Some(Environment::Declarative(tip)) = frame.environments.get(tip_index) else {
++    let Some(tip) = frame.environments.tip_declarative() else {
+         return NO_BYTECODE_END;
+     };
+     if tip.with() || tip.poisoned() {
+@@ -6023,7 +6133,7 @@ fn set_name_fast(
+     let env = if env_index == tip_index {
+         tip
+     } else {
+-        let Some(Environment::Declarative(env)) = frame.environments.get(env_index) else {
++        let Some(env) = frame.environments.declarative_at(env_index) else {
+             return NO_BYTECODE_END;
+         };
+         env
+@@ -6052,7 +6162,8 @@ fn get_name_and_locator_fast(
+ ) -> usize {
+     let ((dst, binding_index), next_pc) =
+         <(RegisterOperand, IndexOperand) as SafeDecode>::safe_decode(raw, next);
+-    let Some(value) = declarative_binding_in(&context.vm, binding_index, code) else {
++    let body = code.body();
++    let Some(value) = declarative_binding_in(&context.vm, binding_index, body) else {
+         return NO_BYTECODE_END;
+     };
+     if !push_binding_locator(context, binding_index, code) {
+@@ -7129,6 +7240,8 @@ impl Context {
+                 // SAFETY: the frame owns `code_block` and is pinned until the next frame
+                 // reload; the native call below asserts a depth-preserving call keeps it.
+                 let code: &CodeBlock = unsafe { &*frame_code_block };
++                // A running block keeps its body resident; fetch it once per frame reload.
++                let body: &CodeBody = code.body();
+                 // SAFETY: only `expand` writes the box, and only while it is empty: this slice
+                 // is dead before the cold path below calls it, and the running frame pins a
+                 // non-empty box, so a forced swap round leaves it alone as well.
+@@ -7464,7 +7577,7 @@ impl Context {
+                             }
+                         }
+                         Opcode::GetNameGlobal => {
+-                            pc = get_name_global_fast(self, rp, raw, next, code);
++                            pc = get_name_global_fast(self, rp, raw, next, body);
+                             if pc != NO_BYTECODE_END {
+                                 continue 'inner;
+                             }
+@@ -7478,7 +7591,7 @@ impl Context {
+                                 flags.contains(CallFrameFlags::THIS_VALUE_CACHED),
+                                 raw,
+                                 next,
+-                                code,
++                                body,
+                             );
+                             if pc != NO_BYTECODE_END {
+                                 continue 'inner;
+@@ -7486,14 +7599,14 @@ impl Context {
+                             pc = next - 1;
+                         }
+                         Opcode::StoreLiteral => {
+-                            pc = store_literal_fast(self, rp, raw, next, code);
++                            pc = store_literal_fast(self, rp, raw, next, body);
+                             if pc != NO_BYTECODE_END {
+                                 continue 'inner;
+                             }
+                             pc = next - 1;
+                         }
+                         Opcode::SetName => {
+-                            pc = set_name_fast(self, rp, raw, next, code);
++                            pc = set_name_fast(self, rp, raw, next, body);
+                             if pc != NO_BYTECODE_END {
+                                 continue 'inner;
+                             }
+@@ -7520,7 +7633,11 @@ impl Context {
+                             if {
+                                 let base = self.register_at(rp, object.into());
+                                 base.with_object(|object| {
+-                                    let Some(ic) = code.initialized_ic(ic_index.into()) else {
++                                    let Some(ic) = body
++                                        .ic
++                                        .get()
++                                        .and_then(|caches| caches.get(usize::from(ic_index)))
++                                    else {
+                                         return false;
+                                     };
+                                     // One mutable borrow answers the shape check and replaces
+@@ -7595,7 +7712,7 @@ impl Context {
+                                 value,
+                                 ic_index,
+                                 next_pc,
+-                                code,
++                                body,
+                             );
+                             if end != NO_BYTECODE_END {
+                                 pc = end;
+@@ -7935,9 +8052,19 @@ impl Context {
+                             ) as SafeDecode>::safe_decode(
+                                 raw, next
+                             );
+-                            let lhs = self.register_at(rp, lhs.into());
+-                            let rhs = self.register_at(rp, rhs.into());
+-                            if let Some(value) = in_fast(rhs, lhs) {
++                            let value = {
++                                let vm = &mut self.vm;
++                                match (
++                                    vm.stack.stack.get(rp + usize::from(lhs)),
++                                    vm.stack.stack.get(rp + usize::from(rhs)),
++                                ) {
++                                    (Some(lhs), Some(rhs)) => {
++                                        in_fast(rhs, lhs)
++                                    }
++                                    _ => None,
++                                }
++                            };
++                            if let Some(value) = value {
+                                 let next_after = if let Some(&byte) = raw.get(next_pc)
+                                     && (byte == Opcode::JumpIfFalse as u8
+                                         || byte == Opcode::JumpIfTrue as u8)
+@@ -8055,7 +8182,8 @@ impl Context {
+                         // data property reachable without running a getter: the cache-hit helper
+                         // keeps the borrow guards out of the dispatch loop.
+                         Opcode::GetPropertyByName => {
+-                            let next_pc = get_property_by_name_fast(self, rp, raw, next, code);
++                            let next_pc =
++                                get_property_by_name_fast(self, rp, raw, next, code, body);
+                             if next_pc != NO_BYTECODE_END {
+                                 pc = next_pc;
+                                 continue 'inner;
+@@ -8084,7 +8212,8 @@ impl Context {
+                                 dst,
+                                 ic_index,
+                                 next_pc,
+-                                code,
++                                raw,
++                                body,
+                             );
+                             if end != NO_BYTECODE_END {
+                                 pc = end;
+@@ -8103,7 +8232,7 @@ impl Context {
+                                     raw, next,
+                                 );
+                             if let Some(truthy) =
+-                                get_property_by_name_bool_fast(self, rp, object, ic_index, code)
++                                get_property_by_name_bool_fast(self, rp, object, ic_index, body)
+                             {
+                                 pc = if truthy
+                                     == matches!(opcode, Opcode::GetPropertyByNameJumpIfTrue)
+@@ -8282,7 +8411,7 @@ impl Context {
+                                     raw, next,
+                                 );
+                             if let Some(value) =
+-                                declarative_binding_in(&self.vm, binding_index, code)
++                                declarative_binding_in(&self.vm, binding_index, body)
+                             {
+                                 self.set_register_at(rp, dst.into(), value);
+                                 pc = next_pc;
