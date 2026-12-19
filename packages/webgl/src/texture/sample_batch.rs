@@ -65,32 +65,42 @@ pub(super) fn active_mask_clear(active: &Lane16, out: &mut [Lane16; 4]) -> u8 {
     qm
 }
 
-/// True when nearest-mip implicit sampling can use the exponent identity instead of `log2`.
+/// Returns `126 - 2 * lod_bias` when nearest-mip implicit sampling can use the exponent
+/// identity instead of `log2`; `None` keeps the general path.
 #[inline(always)]
-pub(super) fn nearest_mip_fast_eligible(state: &SamplerState, max: usize) -> bool {
-    state.mip_filter == MipFilterMode::Nearest
+pub(super) fn nearest_mip_exp_offset(state: &SamplerState, max: usize) -> Option<i32> {
+    let bias = state.lod_bias;
+    if state.mip_filter == MipFilterMode::Nearest
         && state.min_filter == state.mag_filter
-        && state.lod_bias == 0.0
         && state.min_lod <= 0.0
         && state.max_lod >= max as f32
+        && bias.is_finite()
+        && bias == bias.trunc()
+        && bias.abs() <= 32.0
+    {
+        Some(126 - 2 * (bias as i32))
+    } else {
+        None
+    }
 }
 
-/// Exact `round_nonneg(0.5 * log2(rho_sq)).min(max)` from the IEEE-754 exponent field.
+/// Exact `round_nonneg(0.5 * log2(rho_sq) + bias).min(max)` from the exponent field, where
+/// `exp_offset` is `126 - 2 * bias` for an integer `bias`.
 #[inline(always)]
-pub(super) fn nearest_mip_level_from_rho_sq(rho_sq: f32, max: usize) -> usize {
+pub(super) fn nearest_mip_level_from_rho_sq(rho_sq: f32, exp_offset: i32, max: usize) -> usize {
     let bits = rho_sq.max(f32::MIN_POSITIVE).to_bits();
-    ((((bits >> 23).saturating_sub(126)) >> 1).min(max as u32)) as usize
+    ((((bits >> 23) as i32 - exp_offset).max(0) as u32 >> 1).min(max as u32)) as usize
 }
 
 /// Four-lane [`nearest_mip_level_from_rho_sq`], matching the scalar helper on every `f32`.
 #[inline(always)]
-pub(super) fn nearest_mip_levels_lane4(rho_sq: Lane4, max: usize) -> [u8; 4] {
+pub(super) fn nearest_mip_levels_lane4(rho_sq: Lane4, exp_offset: i32, max: usize) -> [u8; 4] {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         // `f32x4.pmax` returns its first operand on NaN; bound first keeps NaN at level 0.
         let clamped = Lane4::splat_f32(f32::MIN_POSITIVE).max(rho_sq);
         let exp = u32x4_shr(clamped.0, 23);
-        let shifted = i32x4_max(i32x4_sub(exp, i32x4_splat(126)), i32x4_splat(0));
+        let shifted = i32x4_max(i32x4_sub(exp, i32x4_splat(exp_offset)), i32x4_splat(0));
         let level = i32x4_min(u32x4_shr(shifted, 1), i32x4_splat(max.min(255) as i32));
         let l = Lane4(level).to_u32s();
         [l[0] as u8, l[1] as u8, l[2] as u8, l[3] as u8]
@@ -99,10 +109,10 @@ pub(super) fn nearest_mip_levels_lane4(rho_sq: Lane4, max: usize) -> [u8; 4] {
     {
         let v = rho_sq.to_f32s();
         [
-            nearest_mip_level_from_rho_sq(v[0], max) as u8,
-            nearest_mip_level_from_rho_sq(v[1], max) as u8,
-            nearest_mip_level_from_rho_sq(v[2], max) as u8,
-            nearest_mip_level_from_rho_sq(v[3], max) as u8,
+            nearest_mip_level_from_rho_sq(v[0], exp_offset, max) as u8,
+            nearest_mip_level_from_rho_sq(v[1], exp_offset, max) as u8,
+            nearest_mip_level_from_rho_sq(v[2], exp_offset, max) as u8,
+            nearest_mip_level_from_rho_sq(v[3], exp_offset, max) as u8,
         ]
     }
 }
@@ -356,24 +366,24 @@ pub(super) fn sample_2d_mip_16(
         }
         return;
     }
-    if nearest_mip_fast_eligible(state, max) {
+    if let Some(exp_offset) = nearest_mip_exp_offset(state, max) {
         let l0 = if qm & 1 != 0 {
-            nearest_mip_level_from_rho_sq(r0, max)
+            nearest_mip_level_from_rho_sq(r0, exp_offset, max)
         } else {
             0
         };
         let l1 = if qm & 2 != 0 {
-            nearest_mip_level_from_rho_sq(r1, max)
+            nearest_mip_level_from_rho_sq(r1, exp_offset, max)
         } else {
             0
         };
         let l2 = if qm & 4 != 0 {
-            nearest_mip_level_from_rho_sq(r2, max)
+            nearest_mip_level_from_rho_sq(r2, exp_offset, max)
         } else {
             0
         };
         let l3 = if qm & 8 != 0 {
-            nearest_mip_level_from_rho_sq(r3, max)
+            nearest_mip_level_from_rho_sq(r3, exp_offset, max)
         } else {
             0
         };

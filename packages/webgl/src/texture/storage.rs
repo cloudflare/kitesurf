@@ -2943,10 +2943,10 @@ impl Texture {
         if window.len() <= 1 {
             return sample_single_level_quad(&window[0], us, vs, state, w, h);
         }
-        if nearest_mip_fast_eligible(state, window.len() - 1) {
+        if let Some(exp_offset) = nearest_mip_exp_offset(state, window.len() - 1) {
             let rho_sq =
                 quad_rho_sq_scaled(u, v, Lane4::splat_f32(w as f32), Lane4::splat_f32(h as f32));
-            let idx = nearest_mip_level_from_rho_sq(rho_sq, window.len() - 1);
+            let idx = nearest_mip_level_from_rho_sq(rho_sq, exp_offset, window.len() - 1);
             return sample_level_quad(
                 &window[idx],
                 us,

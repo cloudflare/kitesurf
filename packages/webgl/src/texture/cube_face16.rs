@@ -49,6 +49,28 @@ fn cube_taps_interior(s: &Lane16, t: &Lane16, w: u32, h: u32, y_flipped: bool, q
     if w < 2 || h < 2 {
         return false;
     }
+    if w.is_power_of_two() && h.is_power_of_two() {
+        // POT scaling and the half-texel offset are exact, so compare `s`/`t` directly.
+        let lo_s = Lane4::splat_f32(0.5 / w as f32);
+        let hi_s = Lane4::splat_f32(1.0 - 0.5 / w as f32);
+        let lo_t = Lane4::splat_f32(0.5 / h as f32);
+        let hi_t = Lane4::splat_f32(1.0 - 0.5 / h as f32);
+        for q in 0..4 {
+            if qm & (1 << q) == 0 {
+                continue;
+            }
+            let sq = s.0[q];
+            if !sq.ge(lo_s).and(sq.lt(hi_s)).mask_all() {
+                return false;
+            }
+            let tq = t.0[q];
+            let lo_ok = if y_flipped { tq.gt(lo_t) } else { tq.ge(lo_t) };
+            if !lo_ok.and(tq.lt(hi_t)).mask_all() {
+                return false;
+            }
+        }
+        return true;
+    }
     let (wf, hf) = (Lane4::splat_f32(w as f32), Lane4::splat_f32(h as f32));
     let half = Lane4::splat_f32(0.5);
     let zero = Lane4::zero();
@@ -430,11 +452,11 @@ fn cube_face16_implicit(
         );
     }
     let max = window.len().saturating_sub(1);
-    if nearest_mip_fast_eligible(state, max) {
+    if let Some(exp_offset) = nearest_mip_exp_offset(state, max) {
         let mut lvls = [[0u8; 4]; 4];
         for q in 0..4 {
             if qm & (1 << q) != 0 {
-                lvls[q] = nearest_mip_levels_lane4(rho_sq[q], max);
+                lvls[q] = nearest_mip_levels_lane4(rho_sq[q], exp_offset, max);
             }
         }
         let first = (qm.trailing_zeros() as usize) & 3;

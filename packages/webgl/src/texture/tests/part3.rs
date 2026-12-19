@@ -3179,7 +3179,7 @@ pub(super) fn cube_nearest_lod_zero_straddle_matches_scalar() {
     );
 }
 
-/// The exponent-field nearest-mip helpers match `round_nonneg(0.5 * log2(rho_sq))`.
+/// The exponent-field nearest-mip helpers match `round_nonneg(0.5 * log2(rho_sq) + bias)`.
 #[test]
 pub(super) fn nearest_mip_level_helpers_follow_ieee_exponent_identity() {
     let cases = [
@@ -3198,30 +3198,132 @@ pub(super) fn nearest_mip_level_helpers_follow_ieee_exponent_identity() {
     ];
     for (rho_sq, want) in cases {
         assert_eq!(
-            nearest_mip_level_from_rho_sq(rho_sq, 7),
+            nearest_mip_level_from_rho_sq(rho_sq, 126, 7),
             want,
             "scalar rho_sq={rho_sq:?}"
         );
         assert_eq!(
-            nearest_mip_levels_lane4(Lane4::splat_f32(rho_sq), 7),
+            nearest_mip_levels_lane4(Lane4::splat_f32(rho_sq), 126, 7),
             [want as u8; 4],
             "lane4 rho_sq={rho_sq:?}"
         );
     }
+    // Integer biases shift the exponent offset: -1 -> 128, +1 -> 124.
+    let biased = [
+        (
+            f32::from_bits(0x40FF_FFFF),
+            128,
+            0usize,
+            "7.9999995 bias -1 L0",
+        ),
+        (8.0, 128, 1, "8.0 bias -1 L1"),
+        (f32::from_bits(0x41FF_FFFF), 128, 1, "31.999998 bias -1 L1"),
+        (32.0, 128, 2, "32.0 bias -1 L2"),
+        (0.25, 124, 0, "0.25 bias +1 L0"),
+        (0.5, 124, 1, "0.5 bias +1 L1"),
+    ];
+    for (rho_sq, exp_offset, want, label) in biased {
+        assert_eq!(
+            nearest_mip_level_from_rho_sq(rho_sq, exp_offset, 7),
+            want,
+            "{label} scalar"
+        );
+        assert_eq!(
+            nearest_mip_levels_lane4(Lane4::splat_f32(rho_sq), exp_offset, 7),
+            [want as u8; 4],
+            "{label} lane4"
+        );
+    }
     let mixed = Lane4::from_f32s(1.0, 2.0, 8.0, 32.0);
-    assert_eq!(nearest_mip_levels_lane4(mixed, 7), [0, 1, 2, 3]);
+    assert_eq!(nearest_mip_levels_lane4(mixed, 126, 7), [0, 1, 2, 3]);
     // Infinite rho clamps to the last level, exactly like the scalar exponent clamp.
-    assert_eq!(nearest_mip_level_from_rho_sq(f32::INFINITY, 7), 7);
+    assert_eq!(nearest_mip_level_from_rho_sq(f32::INFINITY, 126, 7), 7);
     assert_eq!(
-        nearest_mip_levels_lane4(Lane4::splat_f32(f32::INFINITY), 7),
+        nearest_mip_levels_lane4(Lane4::splat_f32(f32::INFINITY), 126, 7),
         [7; 4]
     );
-    assert_eq!(nearest_mip_level_from_rho_sq(f32::INFINITY, 0), 0);
+    assert_eq!(nearest_mip_level_from_rho_sq(f32::INFINITY, 126, 0), 0);
     assert_eq!(
-        nearest_mip_levels_lane4(Lane4::splat_f32(f32::from_bits(0x41FF_FFFF)), 1),
+        nearest_mip_levels_lane4(Lane4::splat_f32(f32::from_bits(0x41FF_FFFF)), 126, 1),
         [1; 4]
     );
-    assert_eq!(nearest_mip_level_from_rho_sq(f32::NEG_INFINITY, 5), 0);
+    assert_eq!(nearest_mip_level_from_rho_sq(f32::NEG_INFINITY, 126, 5), 0);
+    // Infinite rho at the most negative bias saturates at 32 before the `max` clamp.
+    assert_eq!(nearest_mip_level_from_rho_sq(f32::INFINITY, 190, 7), 7);
+}
+
+/// `nearest_mip_exp_offset` accepts integer biases in `[-32, 32]` and rejects the rest.
+#[test]
+pub(super) fn nearest_mip_exp_offset_covers_integer_biases_and_negative_controls() {
+    let base = SamplerState {
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        mip_filter: MipFilterMode::Nearest,
+        ..SamplerState::default()
+    };
+    for (bias, want) in [
+        (-32.0f32, Some(190)),
+        (-1.0, Some(128)),
+        (-0.0, Some(126)),
+        (0.0, Some(126)),
+        (1.0, Some(124)),
+        (32.0, Some(62)),
+    ] {
+        let state = SamplerState {
+            lod_bias: bias,
+            ..base
+        };
+        assert_eq!(nearest_mip_exp_offset(&state, 2), want, "bias={bias:?}");
+    }
+    let controls = [
+        ("fractional negative", -0.5f32),
+        ("fractional positive", 0.5),
+        ("above range", 33.0),
+        ("below range", -33.0),
+        ("NaN", f32::NAN),
+        ("infinite", f32::INFINITY),
+    ];
+    for (label, bias) in controls {
+        let state = SamplerState {
+            lod_bias: bias,
+            ..base
+        };
+        assert_eq!(nearest_mip_exp_offset(&state, 2), None, "{label}");
+    }
+    let ineligible = [
+        (
+            "mixed filters",
+            SamplerState {
+                mag_filter: FilterMode::Nearest,
+                ..base
+            },
+        ),
+        (
+            "linear mip",
+            SamplerState {
+                mip_filter: MipFilterMode::Linear,
+                ..base
+            },
+        ),
+        (
+            "min_lod",
+            SamplerState {
+                min_lod: 0.5,
+                ..base
+            },
+        ),
+        (
+            "max_lod",
+            SamplerState {
+                max_lod: 1.0,
+                ..base
+            },
+        ),
+    ];
+    for (label, state) in ineligible {
+        assert_eq!(nearest_mip_exp_offset(&state, 2), None, "{label}");
+    }
+    assert_eq!(nearest_mip_exp_offset(&base, 2), Some(126));
 }
 
 /// Nearest-mip implicit 2D batches select levels by exponent identity and match scalar.
@@ -3259,9 +3361,16 @@ pub(super) fn nearest_implicit_2d_batch_matches_scalar_and_keeps_log2_controls()
     // Negative controls: each one keeps the sampler on the old log2 path and matches scalar.
     let controls = [
         (
-            "lod_bias",
+            "fractional lod_bias",
             SamplerState {
-                lod_bias: -1.0,
+                lod_bias: -0.5,
+                ..fast
+            },
+        ),
+        (
+            "large lod_bias",
+            SamplerState {
+                lod_bias: 33.0,
                 ..fast
             },
         ),
@@ -3297,12 +3406,81 @@ pub(super) fn nearest_implicit_2d_batch_matches_scalar_and_keeps_log2_controls()
     ];
     let (u, v) = batch_for([0.125, 0.25, 0.5, 0.25]);
     for (label, state) in controls {
-        assert!(!nearest_mip_fast_eligible(&state, 2), "{label}");
+        assert!(nearest_mip_exp_offset(&state, 2).is_none(), "{label}");
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, state));
         let mut got = [Lane16::zero(); 4];
         bound.sample_2d_16(0, &u, &v, &active, &mut got);
         assert_batch_matches_quads(&got, &active, |q| bound.sample_2d(0, u.0[q], v.0[q]), label);
+    }
+    // Integer biased fast path: exact exponent boundaries for coarse VRS (-1) and (+1).
+    let biased_cases = [
+        (
+            "bias -1 7.9999995 L0",
+            -1.0f32,
+            0x3E7F_FFFFu32,
+            0x3E80_0000u32,
+            0x40FF_FFFFu32,
+            0usize,
+        ),
+        (
+            "bias -1 8.0 L1",
+            -1.0,
+            0x3E80_0000,
+            0x3E80_0000,
+            0x4100_0000,
+            1,
+        ),
+        (
+            "bias -1 31.999998 L1",
+            -1.0,
+            0x3EFF_FFFF,
+            0x3F00_0000,
+            0x41FF_FFFF,
+            1,
+        ),
+        (
+            "bias -1 32.0 L2",
+            -1.0,
+            0x3F00_0000,
+            0x3F00_0000,
+            0x4200_0000,
+            2,
+        ),
+        ("bias +1 0.25 L0", 1.0, 0x3D80_0000, 0, 0x3E80_0000, 0),
+        (
+            "bias +1 0.5 L1",
+            1.0,
+            0x3D80_0000,
+            0x3D80_0000,
+            0x3F00_0000,
+            1,
+        ),
+    ];
+    for (label, bias, su_bits, sv_bits, rho_bits, want) in biased_cases {
+        let (su, sv) = (f32::from_bits(su_bits), f32::from_bits(sv_bits));
+        let state = SamplerState {
+            lod_bias: bias,
+            ..fast
+        };
+        let exp_offset = nearest_mip_exp_offset(&state, 2).expect("integer bias");
+        assert_eq!(exp_offset, 126 - 2 * (bias as i32), "{label}");
+        let uq = Lane4::from_f32s(0.0, su, 0.0, su);
+        let vq = Lane4::from_f32s(0.0, sv, 0.0, sv);
+        let rho = quad_rho_sq(uq, vq, 8, 8);
+        assert_eq!(rho.to_bits(), rho_bits, "{label} rho");
+        assert_eq!(
+            nearest_mip_level_from_rho_sq(rho, exp_offset, 2),
+            want,
+            "{label} level"
+        );
+        let u16 = Lane16([uq; 4]);
+        let v16 = Lane16([vq; 4]);
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, fast));
+        let mut got = [Lane16::zero(); 4];
+        bound.sample_2d_16_biased(0, &u16, &v16, &active, &mut got, bias);
+        assert_batch_matches_quads(&got, &active, |_| tex.sample_2d(&state, uq, vq), label);
     }
 }
 
@@ -3361,9 +3539,16 @@ pub(super) fn nearest_grad_16_batch_matches_scalar_and_keeps_log2_controls() {
     check("straddle", fast, &straddle);
     let controls = [
         (
-            "lod_bias",
+            "fractional lod_bias",
             SamplerState {
-                lod_bias: -1.0,
+                lod_bias: -0.5,
+                ..fast
+            },
+        ),
+        (
+            "large lod_bias",
+            SamplerState {
+                lod_bias: 33.0,
                 ..fast
             },
         ),
@@ -3398,9 +3583,86 @@ pub(super) fn nearest_grad_16_batch_matches_scalar_and_keeps_log2_controls() {
         ),
     ];
     for (label, state) in controls {
-        assert!(!nearest_mip_fast_eligible(&state, 2), "{label}");
+        assert!(nearest_mip_exp_offset(&state, 2).is_none(), "{label}");
         check(label, state, &straddle);
     }
+    let state_minus = SamplerState {
+        lod_bias: -1.0,
+        ..fast
+    };
+    let state_plus = SamplerState {
+        lod_bias: 1.0,
+        ..fast
+    };
+    assert_eq!(nearest_mip_exp_offset(&state_minus, 2), Some(128));
+    assert_eq!(nearest_mip_exp_offset(&state_plus, 2), Some(124));
+    let grad_with = |label: &str, state: SamplerState, du_dx: &Lane16, dv_dx: &Lane16| {
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, state));
+        let mut got = [Lane16::zero(); 4];
+        bound.sample_2d_grad_16(0, &u, &v, du_dx, &zero, dv_dx, &zero, &active, &mut got);
+        assert_batch_matches_quads(
+            &got,
+            &active,
+            |q| {
+                scalar_2d_grad_quad(
+                    &bound, &tex, &state, u.0[q], v.0[q], du_dx.0[q], dv_dx.0[q], zero.0[q],
+                    zero.0[q],
+                )
+            },
+            label,
+        );
+    };
+    let steps = |su: f32, sv: f32| (lanes16(&[[su; 4]; 4]), lanes16(&[[sv; 4]; 4]));
+    let (ddx, dvx) = steps(0.25, 0.25);
+    grad_with("bias -1 L1", state_minus, &ddx, &dvx);
+    let (ddx, dvx) = steps(0.5, 0.5);
+    grad_with("bias -1 L2", state_minus, &ddx, &dvx);
+    let (ddx, dvx) = steps(0.0625, 0.0);
+    grad_with("bias +1 L0", state_plus, &ddx, &dvx);
+    let (ddx, dvx) = steps(0.0625, 0.0625);
+    grad_with("bias +1 L1", state_plus, &ddx, &dvx);
+    // Exact exponent boundaries select the expected level; the scalar log2 reference
+    // rounds these half-integer LODs up, so compare against explicit level sampling.
+    let check_level = |label: &str, state: SamplerState, su: f32, sv: f32, want: usize| {
+        let rho = quad_rho_sq(
+            Lane4::from_f32s(0.0, su, 0.0, su),
+            Lane4::from_f32s(0.0, sv, 0.0, sv),
+            8,
+            8,
+        );
+        let exp_offset = nearest_mip_exp_offset(&state, 2).expect("integer bias");
+        assert_eq!(
+            nearest_mip_level_from_rho_sq(rho, exp_offset, 2),
+            want,
+            "{label} rho={rho:?}"
+        );
+        let (ddx, dvx) = steps(su, sv);
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, state));
+        let mut got = [Lane16::zero(); 4];
+        bound.sample_2d_grad_16(0, &u, &v, &ddx, &zero, &dvx, &zero, &active, &mut got);
+        let lod = Lane4::splat_f32(want as f32);
+        assert_batch_matches_quads(
+            &got,
+            &active,
+            |q| bound.sample_2d_lod(0, u.0[q], v.0[q], lod),
+            label,
+        );
+    };
+    let b = f32::from_bits;
+    check_level(
+        "bias -1 7.9999995 L0",
+        state_minus,
+        b(0x3E7F_FFFF),
+        b(0x3E80_0000),
+        0,
+    );
+    check_level("bias -1 8.0 L1", state_minus, 0.25, 0.25, 1);
+    check_level("bias -1 31.999998 L1", state_minus, b(0x3EFF_FFFF), 0.5, 1);
+    check_level("bias -1 32.0 L2", state_minus, 0.5, 0.5, 2);
+    check_level("bias +1 0.25 L0", state_plus, 0.0625, 0.0, 0);
+    check_level("bias +1 0.5 L1", state_plus, 0.0625, 0.0625, 1);
 }
 
 /// Nearest-mip implicit cube batches select levels by exponent identity and match scalar.
@@ -3453,9 +3715,16 @@ pub(super) fn nearest_implicit_cube_batch_matches_scalar_and_keeps_log2_controls
     check("straddle", fast, &straddle);
     let controls = [
         (
-            "lod_bias",
+            "fractional lod_bias",
             SamplerState {
-                lod_bias: -1.0,
+                lod_bias: -0.5,
+                ..fast
+            },
+        ),
+        (
+            "large lod_bias",
+            SamplerState {
+                lod_bias: 33.0,
                 ..fast
             },
         ),
@@ -3490,8 +3759,95 @@ pub(super) fn nearest_implicit_cube_batch_matches_scalar_and_keeps_log2_controls
         ),
     ];
     for (label, state) in controls {
-        assert!(!nearest_mip_fast_eligible(&state, 2), "{label}");
+        assert!(nearest_mip_exp_offset(&state, 2).is_none(), "{label}");
         check(label, state, &mixed);
         check(label, state, &straddle);
+    }
+    // Integer biased fast path: exact exponent boundaries for coarse VRS (-1) and (+1).
+    let biased_quad = |sy: f32, sz: f32| {
+        let x = [1.0f32; 4];
+        let y = [0.0f32, sy, 0.0, sy];
+        let z = [0.0f32, sz, 0.0, sz];
+        (x, y, z)
+    };
+    let lane4 = |a: [f32; 4]| Lane4::from_f32s(a[0], a[1], a[2], a[3]);
+    let biased_cases = [
+        (
+            "cube bias -1 7.9999995 L0",
+            -1.0f32,
+            0x3E80_0000u32,
+            0x3E7F_FFFFu32,
+            0x40FF_FFFFu32,
+            0usize,
+        ),
+        (
+            "cube bias -1 8.0 L1",
+            -1.0,
+            0x3E80_0000,
+            0x3E80_0000,
+            0x4100_0000,
+            1,
+        ),
+        (
+            "cube bias -1 31.999998 L1",
+            -1.0,
+            0x3F00_0000,
+            0x3EFF_FFFF,
+            0x41FF_FFFF,
+            1,
+        ),
+        (
+            "cube bias -1 32.0 L2",
+            -1.0,
+            0x3F00_0000,
+            0x3F00_0000,
+            0x4200_0000,
+            2,
+        ),
+        ("cube bias +1 0.25 L0", 1.0, 0, 0x3D80_0000, 0x3E80_0000, 0),
+        (
+            "cube bias +1 0.5 L1",
+            1.0,
+            0x3D80_0000,
+            0x3D80_0000,
+            0x3F00_0000,
+            1,
+        ),
+    ];
+    for (label, bias, sy_bits, sz_bits, rho_bits, want) in biased_cases {
+        let (sy, sz) = (f32::from_bits(sy_bits), f32::from_bits(sz_bits));
+        let state = SamplerState {
+            lod_bias: bias,
+            ..fast
+        };
+        let exp_offset = nearest_mip_exp_offset(&state, 2).expect("integer bias");
+        assert_eq!(exp_offset, 126 - 2 * (bias as i32), "{label}");
+        let quad = biased_quad(sy, sz);
+        let rho =
+            cube_face_analytic_rho_sq_quad(0, 16, 16, lane4(quad.0), lane4(quad.1), lane4(quad.2));
+        assert_eq!(rho.to_bits(), [rho_bits; 4], "{label} rho");
+        assert_eq!(
+            nearest_mip_level_from_rho_sq(f32::from_bits(rho_bits), exp_offset, 2),
+            want,
+            "{label} level"
+        );
+        let (x, y, z) = pack([quad; 4]);
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, fast));
+        let mut got = [Lane16::zero(); 4];
+        bound.sample_cube_16_biased(0, &x, &y, &z, &active, &mut got, bias);
+        assert_batch_matches_quads(
+            &got,
+            &active,
+            |q| tex.sample_cube(&state, x.0[q], y.0[q], z.0[q]),
+            label,
+        );
+        let lod = Lane4::splat_f32(want as f32);
+        assert_batch_matches_quads(
+            &got,
+            &active,
+            |q| tex.sample_cube_lod(&state, x.0[q], y.0[q], z.0[q], lod),
+            label,
+        );
     }
 }

@@ -319,11 +319,11 @@ impl TextureSampler for BoundSamplers<'_> {
         }
         if let Some((levels, _)) = tex.level_window(0, state) {
             let max = levels.len().saturating_sub(1);
-            if nearest_mip_fast_eligible(state, max) {
+            if let Some(exp_offset) = nearest_mip_exp_offset(state, max) {
                 let mut lvls = [[0u8; 4]; 4];
                 for q in 0..4 {
                     if qm & (1 << q) != 0 {
-                        lvls[q] = nearest_mip_levels_lane4(rho_sq[q], max);
+                        lvls[q] = nearest_mip_levels_lane4(rho_sq[q], exp_offset, max);
                     }
                 }
                 let first = (qm.trailing_zeros() as usize) & 3;
