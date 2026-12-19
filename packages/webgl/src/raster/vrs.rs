@@ -936,6 +936,40 @@ fn blend_fixed_vrs_quad_word<const KIND: u8>(
     word: u32,
     qm: u32,
 ) {
+    // Alpha-zero sources blend to exactly dst (PREMULT needs all-zero RGB) when not forcing alpha.
+    let transparent = if KIND == FIXED_PREMULT {
+        word == 0
+    } else {
+        word < 0x0100_0000
+    };
+    if alpha_or == 0 && transparent {
+        return;
+    }
+    // Opaque overwrite families blend to exactly src at alpha 255; additive families keep dst.
+    let overwrite = matches!(
+        KIND,
+        FIXED_SRC_ALPHA | FIXED_SRC_ALPHA_ONE_ALPHA | FIXED_PREMULT
+    );
+    if overwrite && word >= 0xFF00_0000 {
+        let out_word = word | alpha_or;
+        if qm == 0xF && at0 != TILE_MASK && at2 != TILE_MASK {
+            let pair = (u64::from(out_word) | (u64::from(out_word) << 32)).to_le_bytes();
+            let color = cache.color.as_flattened_mut();
+            let b0 = at0 * 4;
+            let b2 = at2 * 4;
+            color[b0..b0 + 8].copy_from_slice(&pair);
+            color[b2..b2 + 8].copy_from_slice(&pair);
+            return;
+        }
+        let mut bits = qm;
+        while bits != 0 {
+            let li = (bits.trailing_zeros() as usize) & 3;
+            bits &= bits - 1;
+            let at = ((if li & 2 == 0 { at0 } else { at2 }) + (li & 1)) & TILE_MASK;
+            cache.color[at] = out_word.to_le_bytes();
+        }
+        return;
+    }
     let src = u16x8_extend_low_u8x16(u64x2(u64::from(word) | (u64::from(word) << 32), 0));
     if qm == 0xF && at0 != TILE_MASK && at2 != TILE_MASK {
         let color = cache.color.as_flattened_mut();
@@ -2716,8 +2750,14 @@ mod tests {
     #[test]
     fn blend_fixed_vrs_quad_word_matches_scalar_for_all_masks_and_edges() {
         fn check<const KIND: u8>(fixed: BlendFixedKind) {
-            let src = [0x40u8, 0x80, 0xC0, 0x40];
-            let word = u32::from_le_bytes(src);
+            let words = [
+                [0x40u8, 0x80, 0xC0, 0x40],
+                [0x12, 0x34, 0x56, 0xFF],
+                [0xFF, 0xFF, 0xFF, 0xFF],
+                [0x12, 0x34, 0x56, 0x00],
+                [0xFF, 0xFF, 0xFF, 0x00],
+                [0x00, 0x00, 0x00, 0x00],
+            ];
             let positions = [
                 (4usize, 4usize),
                 (0, 0),
@@ -2726,27 +2766,35 @@ mod tests {
                 (30, 31),
                 (31, 31),
             ];
-            for &(px, py) in &positions {
-                let at0 = (py * TILE_STRIDE + px) & TILE_MASK;
-                let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
-                let ats = [at0, (at0 + 1) & TILE_MASK, at2, (at2 + 1) & TILE_MASK];
-                for qm in 0..=0xFu32 {
-                    for alpha_or in [0u32, 0xFF00_0000] {
-                        let mut got = init_cache();
-                        let before = got.color;
-                        let depth_before = got.depth;
-                        blend_fixed_vrs_quad_word::<KIND>(&mut got, at0, at2, alpha_or, word, qm);
-                        let mut expected = before;
-                        for (i, &at) in ats.iter().enumerate() {
-                            if qm & (1 << i) != 0 {
-                                let out = blend_fixed_pixel(fixed, src, before[at]);
-                                expected[at] = (u32::from_le_bytes(out) | alpha_or).to_le_bytes();
+            for src in words {
+                let word = u32::from_le_bytes(src);
+                for &(px, py) in &positions {
+                    let at0 = (py * TILE_STRIDE + px) & TILE_MASK;
+                    let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
+                    let ats = [at0, (at0 + 1) & TILE_MASK, at2, (at2 + 1) & TILE_MASK];
+                    for qm in 0..=0xFu32 {
+                        for alpha_or in [0u32, 0xFF00_0000] {
+                            let mut got = init_cache();
+                            let before = got.color;
+                            let depth_before = got.depth;
+                            blend_fixed_vrs_quad_word::<KIND>(
+                                &mut got, at0, at2, alpha_or, word, qm,
+                            );
+                            let mut expected = before;
+                            for (i, &at) in ats.iter().enumerate() {
+                                if qm & (1 << i) != 0 {
+                                    let out = blend_fixed_pixel(fixed, src, before[at]);
+                                    expected[at] =
+                                        (u32::from_le_bytes(out) | alpha_or).to_le_bytes();
+                                }
                             }
+                            let label = format!(
+                                "kind={KIND} word={word:#010x} pos=({px},{py}) mask={qm:#x} \
+                                 alpha={alpha_or:#x}"
+                            );
+                            assert_eq!(got.color, expected, "{label}: color");
+                            assert_eq!(got.depth, depth_before, "{label}: depth");
                         }
-                        let label =
-                            format!("kind={KIND} pos=({px},{py}) mask={qm:#x} alpha={alpha_or:#x}");
-                        assert_eq!(got.color, expected, "{label}: color");
-                        assert_eq!(got.depth, depth_before, "{label}: depth");
                     }
                 }
             }
