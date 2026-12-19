@@ -1316,8 +1316,71 @@ fn flush_vrs_blend_row<const FIXED: u8, const COARSE: bool>(
     let has_fixed = FIXED != 0xFF;
     let base = ly * TILE_STRIDE + lx;
     let mut tainted = false;
+    if write_depth {
+        let TileCache { depth, .. } = cache;
+        let (depth_rows, _) = depth.as_chunks_mut::<32>();
+        if COARSE {
+            let Some(drows) = depth_rows.get_mut(ly..ly + 4) else {
+                return None;
+            };
+            let [drow0, drow1, drow2, drow3] = drows else {
+                return None;
+            };
+            for s in 0..QUADS_PER_BATCH {
+                let q = s * 4;
+                let (z0, nf0) = sanitize_depth_lane_checked(batch.vrs_depth[q]);
+                let (z1, nf1) = sanitize_depth_lane_checked(batch.vrs_depth[q + 1]);
+                let (z2, nf2) = sanitize_depth_lane_checked(batch.vrs_depth[q + 2]);
+                let (z3, nf3) = sanitize_depth_lane_checked(batch.vrs_depth[q + 3]);
+                let (top01, bot01) = depth_quad_row_pair(z0, z1);
+                let (top23, bot23) = depth_quad_row_pair(z2, z3);
+                let x = lx + s * 4;
+                store_depth_chunk(drow0, x, top01);
+                store_depth_chunk(drow1, x, bot01);
+                store_depth_chunk(drow2, x, top23);
+                store_depth_chunk(drow3, x, bot23);
+                if track {
+                    tainted |= hiz_note_quad_fast(hiz_written, hiz_written_z, x, ly, z0, nf0);
+                    tainted |= hiz_note_quad_fast(hiz_written, hiz_written_z, x + 2, ly, z1, nf1);
+                    tainted |= hiz_note_quad_fast(hiz_written, hiz_written_z, x, ly + 2, z2, nf2);
+                    tainted |=
+                        hiz_note_quad_fast(hiz_written, hiz_written_z, x + 2, ly + 2, z3, nf3);
+                }
+            }
+        } else {
+            let r1 = (ly + 1) & (TILE_SIZE as usize - 1);
+            let (drow0, drow1) = split_row_pair(depth_rows, ly, r1);
+            for s in 0..QUADS_PER_BATCH {
+                let q = s * 4;
+                let (z0, f0) = sanitize_depth_lane_finite(batch.vrs_depth[q]);
+                let (z1, f1) = sanitize_depth_lane_finite(batch.vrs_depth[q + 1]);
+                let (z2, f2) = sanitize_depth_lane_finite(batch.vrs_depth[q + 2]);
+                let (z3, f3) = sanitize_depth_lane_finite(batch.vrs_depth[q + 3]);
+                let (top01, bot01) = depth_quad_row_pair(z0, z1);
+                let (top23, bot23) = depth_quad_row_pair(z2, z3);
+                let doff = s * 8;
+                store_depth_chunk(drow0, doff, top01);
+                store_depth_chunk(drow0, doff + 4, top23);
+                store_depth_chunk(drow1, doff, bot01);
+                store_depth_chunk(drow1, doff + 4, bot23);
+                if track {
+                    let all_finite = f0.and(f1).and(f2).and(f3);
+                    let b = (((ly >> 3) << 2) | s) & 15;
+                    hiz_written[b] |= 0xFFFFu64 << ((ly & 7) * 8);
+                    if !all_finite.mask_all() {
+                        hiz_written_z[b] = f32::INFINITY;
+                        tainted = true;
+                    } else {
+                        let zmax = lane4_max(z0.max(z1).max(z2).max(z3));
+                        if zmax > hiz_written_z[b] {
+                            hiz_written_z[b] = zmax;
+                        }
+                    }
+                }
+            }
+        }
+    }
     for s in 0..QUADS_PER_BATCH {
-        let q = s * 4;
         let (slot_fixed, lo, hi) = if has_fixed {
             let r4 = batch.outs[0][0].0[s];
             let g4 = batch.outs[0][1].0[s];
@@ -1337,7 +1400,6 @@ fn flush_vrs_blend_row<const FIXED: u8, const COARSE: bool>(
             (false, 0u64, 0u64)
         };
         for lane in 0..4usize {
-            let qq = q + lane;
             let (ox, oy) = if COARSE {
                 (s * 4 + (lane & 1) * 2, (lane >> 1) * 2)
             } else {
@@ -1351,26 +1413,6 @@ fn flush_vrs_blend_row<const FIXED: u8, const COARSE: bool>(
                 (at0 + TILE_STRIDE) & TILE_MASK
             };
             let at3 = at2 + 1;
-            let px0 = x0.wrapping_add(ox as i32);
-            let py0 = y0.wrapping_add(oy as i32);
-            if write_depth {
-                tainted |= vrs_depth_quad(
-                    cache,
-                    batch.vrs_depth[qq],
-                    0xF,
-                    at0,
-                    at1,
-                    at2,
-                    at3,
-                    px0,
-                    py0,
-                    tile_x,
-                    tile_y,
-                    track,
-                    hiz_written,
-                    hiz_written_z,
-                );
-            }
             if has_fixed {
                 let mut use_word = slot_fixed;
                 let mut word = 0u32;
