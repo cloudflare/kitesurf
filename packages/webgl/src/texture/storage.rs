@@ -1466,6 +1466,88 @@ impl Texture {
         let _ = self.store_f16_level(face, level, width, height, half);
     }
 
+    /// Uploads a top-down RGBA16F plane under one gl channel mask, storing plane row
+    /// `r` as level row `h - 1 - r`.
+    pub fn upload_rgba16f_flipped_masked(
+        &mut self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+        rgba: &[f32],
+        channels: u8,
+    ) {
+        let (w, h) = (width as usize, height as usize);
+        let count = w * h * 4;
+        if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || rgba.len() < count {
+            return;
+        }
+        let can_reuse = self
+            .faces
+            .get(face)
+            .and_then(|l| l.get(level))
+            .is_some_and(|l| {
+                l.width == width
+                    && l.height == height
+                    && l.depth.max(1) == 1
+                    && l.format == TexFormat::Rgba16F
+                    && matches!(&l.data, TexelData::F16(dst) if dst.len() == count)
+            });
+        type UploadF16MaskedFn = fn(&mut Texture, usize, usize, u32, u32, usize, usize, &[f32], u8);
+        static UPLOAD_F16_MASKED: [UploadF16MaskedFn; 2] = [
+            Texture::upload_rgba16f_flipped_masked_alloc,
+            Texture::upload_rgba16f_flipped_masked_reuse,
+        ];
+        UPLOAD_F16_MASKED[usize::from(can_reuse)](
+            self, face, level, width, height, w, h, rgba, channels,
+        );
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn upload_rgba16f_flipped_masked_reuse(
+        &mut self,
+        face: usize,
+        level: usize,
+        _width: u32,
+        _height: u32,
+        w: usize,
+        h: usize,
+        rgba: &[f32],
+        channels: u8,
+    ) {
+        if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
+            if let TexelData::F16(dst) = &mut l.data {
+                if dst.len() == w * h * 4 {
+                    encode_f16_flipped_masked(dst, rgba, w, h, channels);
+                    l.set_y_flipped(false);
+                    self.is_float = true;
+                }
+            }
+        }
+    }
+
+    /// Cold first-upload path for [`upload_rgba16f_flipped_masked`], kept out of the reuse path.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn upload_rgba16f_flipped_masked_alloc(
+        &mut self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+        w: usize,
+        h: usize,
+        rgba: &[f32],
+        channels: u8,
+    ) {
+        let count = w * h * 4;
+        let mut half = vec![0u16; count];
+        encode_f16_flipped_masked(&mut half, rgba, w, h, channels);
+        let _ = self.store_f16_level(face, level, width, height, half);
+    }
+
     /// Uploads a top-down depth plane, storing plane row `r` as level row `h - 1 - r`.
     pub fn upload_depth_f32_flipped(
         &mut self,
@@ -2265,6 +2347,25 @@ impl Texture {
                     .map(|v| f32_to_f16(*v)),
             );
         }
+        self.store_layer(level, layer, w, h, TexFormat::Rgba16F, TexelData::F16(half));
+    }
+
+    /// Uploads a top-down RGBA16F plane into one array layer under one gl channel mask.
+    pub fn upload_layer_rgba16f_flipped_masked(
+        &mut self,
+        level: usize,
+        layer: usize,
+        w: u32,
+        h: u32,
+        rgba: &[f32],
+        channels: u8,
+    ) {
+        let count = (w as usize) * (h as usize) * 4;
+        if w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM || rgba.len() < count {
+            return;
+        }
+        let mut half = vec![0u16; count];
+        encode_f16_flipped_masked(&mut half, rgba, w as usize, h as usize, channels);
         self.store_layer(level, layer, w, h, TexFormat::Rgba16F, TexelData::F16(half));
     }
 

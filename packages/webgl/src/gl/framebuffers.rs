@@ -3511,6 +3511,46 @@ impl GlContext {
                         .map(format_validation::gl_internal_format_for_tex_format)
                         .unwrap_or(0)
                 };
+                let masked_f16_channels = if is_f16 {
+                    match gl_ifmt {
+                        constants::R16F => 1u8,
+                        constants::RG16F => 2,
+                        constants::RGB16F => 3,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                if masked_f16_channels != 0 {
+                    let texels = (width as usize).saturating_mul(height as usize);
+                    let reuse =
+                        !layered && texture.level_bytes(face, level) == texels.saturating_mul(8);
+                    let old_bytes = if reuse { 0 } else { texture.byte_size() };
+                    if layered {
+                        texture.upload_layer_rgba16f_flipped_masked(
+                            level,
+                            layer,
+                            width,
+                            height,
+                            buf.as_slice(),
+                            masked_f16_channels,
+                        );
+                    } else {
+                        texture.upload_rgba16f_flipped_masked(
+                            face,
+                            level,
+                            width,
+                            height,
+                            buf.as_slice(),
+                            masked_f16_channels,
+                        );
+                    }
+                    if !reuse {
+                        let new_bytes = texture.byte_size();
+                        replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+                    }
+                    return;
+                }
                 let adjusted: Option<Vec<f32>> = if attachment_rgba8_needs_adjust(gl_ifmt) {
                     let mut copy = buf.as_slice().to_vec();
                     adjust_rgba32f_slice(&mut copy, gl_ifmt);

@@ -833,6 +833,32 @@ pub(super) fn encode_f16_flipped(dst: &mut [u16], rgba: &[f32], w: usize, h: usi
     }
 }
 
+/// Encodes one top-down RGBA plane into a bottom-up F16 level in place, masking channels
+/// past `channels` to zero and alpha to one like `adjust_rgba32f_slice` for R/RG/RGB16F.
+#[inline(never)]
+pub(super) fn encode_f16_flipped_masked(
+    dst: &mut [u16],
+    rgba: &[f32],
+    w: usize,
+    h: usize,
+    channels: u8,
+) {
+    let row_floats = w * 4;
+    if row_floats == 0 || h == 0 {
+        return;
+    }
+    let count = row_floats * h;
+    let src = &rgba[..count];
+    let dst = &mut dst[..count];
+    for (dst_row, src_row) in dst
+        .chunks_exact_mut(row_floats)
+        .zip(src.chunks_exact(row_floats).rev())
+    {
+        encode_f16_row(dst_row, src_row);
+        mask_f16_row(dst_row, channels);
+    }
+}
+
 /// Cold fallback for a row block with a subnormal, overflow, infinity or NaN lane.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[cold]
@@ -905,6 +931,49 @@ pub(super) fn encode_f16_row(dst: &mut [u16], src: &[f32]) {
             let h4 = f32_to_f16_x4([in_chunk[0], in_chunk[1], in_chunk[2], in_chunk[3]]);
             out_chunk.copy_from_slice(&h4);
         }
+    }
+}
+
+/// Clears half channels at or past `channels` to zero and sets alpha to one, matching
+/// `adjust_rgba32f_slice` plus `encode_f16_flipped`; active NaNs fold to `0x7e00`.
+pub(super) fn mask_f16_row(dst: &mut [u16], channels: u8) {
+    const F16_ONE: u16 = 0x3c00;
+    match channels {
+        1 => {
+            for px in dst.chunks_exact_mut(4) {
+                px[0] = canonical_f16_nan(px[0]);
+                px[1] = 0;
+                px[2] = 0;
+                px[3] = F16_ONE;
+            }
+        }
+        2 => {
+            for px in dst.chunks_exact_mut(4) {
+                px[0] = canonical_f16_nan(px[0]);
+                px[1] = canonical_f16_nan(px[1]);
+                px[2] = 0;
+                px[3] = F16_ONE;
+            }
+        }
+        3 => {
+            for px in dst.chunks_exact_mut(4) {
+                px[0] = canonical_f16_nan(px[0]);
+                px[1] = canonical_f16_nan(px[1]);
+                px[2] = canonical_f16_nan(px[2]);
+                px[3] = F16_ONE;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Maps any NaN half to the `0x7e00` `f32_to_f16(f16_to_f32(h))` yields; others pass through.
+#[inline(always)]
+fn canonical_f16_nan(h: u16) -> u16 {
+    if h & 0x7fff > 0x7c00 {
+        0x7e00
+    } else {
+        h
     }
 }
 
@@ -1256,5 +1325,71 @@ mod volume_lod_tests {
         assert_eq!(quad(u, v, Some(w)), 0.75 * 0.75);
         // Negative control: a 2D-array quad must ignore the layer coordinate.
         assert_eq!(quad(u, v, None), 0.0625);
+    }
+}
+
+#[cfg(test)]
+mod f16_masked_tests {
+    use super::*;
+
+    fn reference_masked(rgba: &[f32], w: usize, h: usize, channels: u8) -> Vec<u16> {
+        let mut adjusted = rgba.to_vec();
+        for px in adjusted.chunks_exact_mut(4) {
+            for (c, slot) in px.iter_mut().enumerate() {
+                *slot = if (c as u8) < channels {
+                    f16_to_f32(f32_to_f16(*slot))
+                } else if c == 3 {
+                    1.0
+                } else {
+                    0.0
+                };
+            }
+        }
+        let mut dst = vec![0u16; w * h * 4];
+        encode_f16_flipped(&mut dst, &adjusted, w, h);
+        dst
+    }
+
+    #[test]
+    fn masked_encode_matches_adjust_then_encode_bit_exact() {
+        let specials = [
+            0.0,
+            -0.0,
+            1.0,
+            f32::from_bits(0x3f00_0000),
+            -2.5,
+            f32::from_bits(1),
+            f32::from_bits(0x3380_0000),
+            f32::from_bits(0xb380_0000),
+            f32::from_bits(0x3880_0000),
+            f32::from_bits(0x477f_f000),
+            65504.0,
+            -65504.0,
+            1.0e6,
+            -1.0e6,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+            f32::from_bits(0x7fc0_1234),
+            f32::from_bits(0xffc0_1234),
+            f32::from_bits(0x7f80_0001),
+            f32::from_bits(0xff80_0001),
+        ];
+        for channels in [1u8, 2, 3] {
+            for w in [1usize, 2, 3, 4, 7, 8, 9] {
+                let h = 3;
+                let mut rgba = Vec::with_capacity(w * h * 4);
+                for p in 0..w * h {
+                    for c in 0..4 {
+                        rgba.push(specials[(p + c * 5) % specials.len()]);
+                    }
+                }
+                let mut got = vec![0u16; w * h * 4];
+                encode_f16_flipped_masked(&mut got, &rgba, w, h, channels);
+                let want = reference_masked(&rgba, w, h, channels);
+                assert_eq!(got, want, "channels={} w={}", channels, w);
+            }
+        }
     }
 }
