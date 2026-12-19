@@ -1,0 +1,1575 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 14:58:59 +0000
+Subject: [PATCH] object: lazily enumerate keys and cache shape removal/orphan
+ fast paths
+
+Use lazy shared-shape cursor snapshots and deferred visited keys in for-in,
+track shape enumerable flags for empty/prototype shortcuts, cache delete
+removal transitions, avoid duplicate transition lookups, add default-data
+defineProperty fast path, compact Object.entries buffers, and route shared
+shape string lookups directly to the string table.
+---
+ src/builtins/object/for_in_iterator.rs        | 304 ++++++++++++++----
+ src/builtins/object/mod.rs                    |  61 +++-
+ src/builtins/object/tests.rs                  |  97 ++++++
+ src/object/property_map.rs                    | 185 +++++++++--
+ src/object/shape/mod.rs                       |  29 ++
+ src/object/shape/property_table.rs            |  32 ++
+ .../shape/shared_shape/forward_transition.rs  |  74 ++++-
+ src/object/shape/shared_shape/mod.rs          |  78 +++--
+ src/object/shape/shared_shape/tests.rs        |  62 ++++
+ src/object/shape/unique_shape.rs              |  46 ++-
+ 10 files changed, 835 insertions(+), 133 deletions(-)
+
+diff --git a/src/builtins/object/for_in_iterator.rs b/src/builtins/object/for_in_iterator.rs
+index 8852c7b..cb7aba7 100644
+--- a/src/builtins/object/for_in_iterator.rs
++++ b/src/builtins/object/for_in_iterator.rs
+@@ -32,18 +32,91 @@ const VISITED_LINEAR_LIMIT: usize = 16;
+ enum VisitedKeys {
+     List(Vec<JsString>),
+     Set(Box<FxHashSet<JsString>>),
++    /// Kitesurf: an unchanged shared-shape snapshot whose keys are all visited when processed.
++    Snapshot { shape: Shape, count: u32 },
++}
++
++/// Whether `key` is one of the first `count` keys of a shared-shape snapshot.
++#[inline]
++fn snapshot_has_key(shape: &Shape, count: u32, key: &JsString) -> bool {
++    let Some(shared) = shape.as_shared() else {
++        return false;
++    };
++    let table = shared.property_table().inner().borrow();
++    if table.get_string_within(key, count).is_some() {
++        return true;
++    }
++    let could_be_index = matches!(
++        key.as_str().get(0),
++        Some(unit) if (u16::from(b'0')..=u16::from(b'9')).contains(&unit)
++    );
++    if could_be_index {
++        let index_key = PropertyKey::from(key.clone_ref());
++        if matches!(index_key, PropertyKey::Index(_)) {
++            return table.get_within(&index_key, count).is_some();
++        }
++    }
++    false
++}
++
++/// The first `limit` non-symbol keys of a shared-shape snapshot as strings.
++fn snapshot_keys(shape: &Shape, limit: usize) -> Vec<JsString> {
++    let Some(shared) = shape.as_shared() else {
++        return Vec::new();
++    };
++    let table = shared.property_table().inner().borrow();
++    let end = limit.min(table.keys.len());
++    let mut keys = Vec::with_capacity(end);
++    for (key, _) in &table.keys[..end] {
++        match key {
++            PropertyKey::String(string) => keys.push(string.clone_ref()),
++            PropertyKey::Index(index) => keys.push(index.get().into()),
++            PropertyKey::Symbol(_) => {}
++        }
++    }
++    keys
+ }
+
+ impl VisitedKeys {
++    /// Whether this set is still the deferred shared-shape snapshot.
++    #[inline]
++    fn is_snapshot(&self) -> bool {
++        matches!(self, Self::Snapshot { .. })
++    }
++
++    /// Replaces the deferred snapshot with the list of its first `limit` keys.
++    #[inline(never)]
++    fn materialize_before(&mut self, limit: usize) {
++        let Self::Snapshot { shape, count } = self else {
++            return;
++        };
++        let keys = snapshot_keys(shape, limit.min(*count as usize));
++        *self = Self::List(keys);
++    }
++
++    /// Replaces the deferred snapshot with a list of all its keys.
++    #[inline(never)]
++    fn materialize_all(&mut self) {
++        let Self::Snapshot { shape, count } = self else {
++            return;
++        };
++        let keys = snapshot_keys(shape, *count as usize);
++        *self = Self::List(keys);
++    }
++
+     /// Records a key that cannot be yielded; a duplicate is harmless, since the list is only
+     /// searched and the promotion deduplicates.
+     #[inline]
+     fn push(&mut self, key: JsString) {
++        if self.is_snapshot() {
++            self.materialize_all();
++        }
+         match self {
+             Self::List(keys) => keys.push(key),
+             Self::Set(keys) => {
+                 keys.insert(key);
+             }
++            Self::Snapshot { .. } => {}
+         }
+     }
+
+@@ -59,6 +132,17 @@ impl VisitedKeys {
+     #[inline]
+     fn insert(&mut self, key: JsString) -> bool {
+         match self {
++            Self::Snapshot { shape, count } => {
++                if snapshot_has_key(shape, *count, &key) {
++                    return false;
++                }
++                self.materialize_all();
++                if let Self::List(keys) = self {
++                    keys.push(key);
++                    return true;
++                }
++                true
++            }
+             Self::List(keys) => {
+                 if keys.contains(&key) {
+                     return false;
+@@ -82,6 +166,7 @@ impl VisitedKeys {
+         match self {
+             Self::List(keys) => keys.contains(key),
+             Self::Set(keys) => keys.contains(key),
++            Self::Snapshot { shape, count } => snapshot_has_key(shape, *count, key),
+         }
+     }
+ }
+@@ -136,6 +221,9 @@ pub(crate) struct ForInIterator {
+     /// Kitesurf: dense indexed keys snapshot as a range instead of queued entries.
+     dense_next: u32,
+     dense_end: u32,
++    /// Kitesurf: shared-shape table cursor for a lazy key snapshot.
++    shared_next: u32,
++    shared_end: u32,
+     /// Shape whose table keys in `remaining_keys` carry a cached enumerability.
+     queued_shape: Option<Shape>,
+     /// Mutation counter of `queued_shape` when the cached enumerability was recorded.
+@@ -185,6 +273,8 @@ fn collect_for_in_own_keys(
+     remaining_keys: &mut Vec<QueuedForInKey>,
+     dense_next: &mut u32,
+     dense_end: &mut u32,
++    shared_next: &mut u32,
++    shared_end: &mut u32,
+     queued_shape: &mut Option<Shape>,
+     queued_shape_version: &mut u32,
+     object_was_visited: &mut bool,
+@@ -196,6 +286,8 @@ fn collect_for_in_own_keys(
+             remaining_keys,
+             dense_next,
+             dense_end,
++            shared_next,
++            shared_end,
+             queued_shape,
+             queued_shape_version,
+             object,
+@@ -205,6 +297,8 @@ fn collect_for_in_own_keys(
+     }
+     *dense_next = 0;
+     *dense_end = 0;
++    *shared_next = 0;
++    *shared_end = 0;
+     *queued_shape = None;
+     *queued_shape_version = 0;
+     let keys = object.__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
+@@ -224,6 +318,8 @@ fn collect_ordinary_for_in_own_keys(
+     remaining_keys: &mut Vec<QueuedForInKey>,
+     dense_next: &mut u32,
+     dense_end: &mut u32,
++    shared_next: &mut u32,
++    shared_end: &mut u32,
+     queued_shape: &mut Option<Shape>,
+     queued_shape_version: &mut u32,
+     object: &JsObject,
+@@ -232,6 +328,8 @@ fn collect_ordinary_for_in_own_keys(
+     let properties = borrowed.properties();
+     *queued_shape = None;
+     *queued_shape_version = 0;
++    *shared_next = 0;
++    *shared_end = 0;
+     let shared_count = properties
+         .shape
+         .as_shared()
+@@ -251,22 +349,8 @@ fn collect_ordinary_for_in_own_keys(
+         if shared_count != 0 {
+             *queued_shape = Some(properties.shape.clone());
+             *queued_shape_version = 0;
+-            remaining_keys.reserve(shared_count);
+-            let table = shared.property_table().inner().borrow();
+-            for (key, slot) in table.keys[..shared_count].iter().rev() {
+-                match key {
+-                    PropertyKey::String(string) => {
+-                        remaining_keys.push((
+-                            ForInKey::String(string.clone_ref()),
+-                            Some(slot.attributes.contains(SlotAttributes::ENUMERABLE)),
+-                        ));
+-                    }
+-                    PropertyKey::Index(index) => {
+-                        remaining_keys.push((ForInKey::Index(index.get()), None));
+-                    }
+-                    PropertyKey::Symbol(_) => {}
+-                }
+-            }
++            let table_len = shared.property_table().inner().borrow().keys.len();
++            *shared_end = shared_count.min(table_len) as u32;
+         }
+     } else if let Some(unique) = properties.shape.as_unique() {
+         let table = unique.property_table().borrow();
+@@ -306,6 +390,28 @@ fn push_sparse_for_in_indexes(remaining: &mut Vec<QueuedForInKey>, mut indexes:
+     }
+ }
+
++/// Kitesurf: defer visited-key recording for an indexed-free shared-shape first object.
++#[inline]
++fn start_deferred_visited(
++    visited_keys: &mut VisitedKeys,
++    check_visited: bool,
++    remaining_keys: &[QueuedForInKey],
++    dense_end: u32,
++    shared_end: u32,
++    queued_shape: &Option<Shape>,
++) {
++    if check_visited || dense_end != 0 || !remaining_keys.is_empty() || shared_end == 0 {
++        return;
++    }
++    let Some(shape) = queued_shape.as_ref().filter(|shape| shape.is_shared()) else {
++        return;
++    };
++    *visited_keys = VisitedKeys::Snapshot {
++        shape: shape.clone(),
++        count: shared_end,
++    };
++}
++
+ /// Kitesurf: whether a prototype chain has no enumerable own property to visit.
+ /// Only ordinary objects are proven empty; anything else falls back to collecting keys so
+ /// exotic traps keep their semantics.
+@@ -322,27 +428,7 @@ pub(crate) fn for_in_chain_has_no_enumerable_property(object: &JsObject) -> bool
+             if !properties.indexed_properties.is_empty() {
+                 return false;
+             }
+-            if let Some(shared) = properties.shape.as_shared() {
+-                let count = shared.property_count() as usize;
+-                if count != 0 {
+-                    let table = shared.property_table().inner().borrow();
+-                    if table.keys[..count]
+-                        .iter()
+-                        .any(|(_, slot)| slot.attributes.contains(SlotAttributes::ENUMERABLE))
+-                    {
+-                        return false;
+-                    }
+-                }
+-            } else if let Some(unique) = properties.shape.as_unique() {
+-                let table = unique.property_table().borrow();
+-                if table
+-                    .keys
+-                    .iter()
+-                    .any(|(_, slot)| slot.attributes.contains(SlotAttributes::ENUMERABLE))
+-                {
+-                    return false;
+-                }
+-            } else {
++            if properties.shape.has_enumerable_property() {
+                 return false;
+             }
+             borrowed.prototype()
+@@ -390,10 +476,21 @@ fn ordinary_property_enumerable(object: &JsObject, key: &PropertyKey) -> Option<
+
+ /// Kitesurf: record a non-enumerable key that shadows a prototype property.
+ #[inline(never)]
+-fn for_in_record_shadow_key(visited_keys: &mut VisitedKeys, key: ForInKey) {
++fn for_in_record_shadow_key(visited_keys: &mut VisitedKeys, key: ForInKey, defer: bool) {
++    if defer && visited_keys.is_snapshot() {
++        return;
++    }
+     visited_keys.push(key.into_js_string());
+ }
+
++/// Kitesurf: materialize processed snapshot keys when the first object's shape changed.
++#[inline(never)]
++fn materialize_processed_snapshot(visited_keys: &mut VisitedKeys, shared_next: u32) {
++    if visited_keys.is_snapshot() {
++        visited_keys.materialize_before(shared_next.saturating_sub(1) as usize);
++    }
++}
++
+ /// Kitesurf: record an enumerable key, returning `false` for a duplicate.
+ #[inline(never)]
+ fn for_in_accept_visited_key(
+@@ -409,19 +506,52 @@ fn for_in_accept_visited_key(
+     }
+ }
+
+-/// Kitesurf: next key from the dense index range, then the queued keys.
++/// Kitesurf: next key from dense indexes, queued keys, then the shared-shape table cursor.
+ #[inline]
+ fn pop_for_in_key(
+     dense_next: &mut u32,
+     dense_end: u32,
+     remaining_keys: &mut Vec<QueuedForInKey>,
++    shared_next: &mut u32,
++    shared_end: u32,
++    queued_shape: &Option<Shape>,
+ ) -> Option<QueuedForInKey> {
+     if *dense_next < dense_end {
+         let index = *dense_next;
+         *dense_next += 1;
+         return Some((ForInKey::Index(index), None));
+     }
+-    remaining_keys.pop()
++    if let Some(entry) = remaining_keys.pop() {
++        return Some(entry);
++    }
++    if *shared_next >= shared_end {
++        return None;
++    }
++    let Some(shared) = queued_shape.as_ref().and_then(Shape::as_shared) else {
++        *shared_next = shared_end;
++        return None;
++    };
++    let table = shared.property_table().inner().borrow();
++    let end = (shared_end as usize).min(table.keys.len());
++    while (*shared_next as usize) < end {
++        let index = *shared_next as usize;
++        *shared_next += 1;
++        let (key, slot) = &table.keys[index];
++        match key {
++            PropertyKey::String(string) => {
++                return Some((
++                    ForInKey::String(string.clone_ref()),
++                    Some(slot.attributes.contains(SlotAttributes::ENUMERABLE)),
++                ));
++            }
++            PropertyKey::Index(index) => {
++                return Some((ForInKey::Index(index.get()), None));
++            }
++            PropertyKey::Symbol(_) => {}
++        }
++    }
++    *shared_next = shared_end;
++    None
+ }
+
+ /// Kitesurf: cached own-property enumerability while the object's shape is unchanged.
+@@ -471,6 +601,8 @@ impl ForInIterator {
+             remaining_keys: Vec::new(),
+             dense_next: 0,
+             dense_end: 0,
++            shared_next: 0,
++            shared_end: 0,
+             queued_shape: None,
+             queued_shape_version: 0,
+             object_was_visited: false,
+@@ -534,6 +666,8 @@ impl ForInIterator {
+             remaining_keys,
+             dense_next,
+             dense_end,
++            shared_next,
++            shared_end,
+             queued_shape,
+             queued_shape_version,
+             object_was_visited,
+@@ -562,37 +696,59 @@ impl ForInIterator {
+                         remaining_keys,
+                         dense_next,
+                         dense_end,
++                        shared_next,
++                        shared_end,
+                         queued_shape,
+                         queued_shape_version,
+                         current,
+                     );
++                    start_deferred_visited(
++                        visited_keys,
++                        *check_visited,
++                        remaining_keys,
++                        *dense_end,
++                        *shared_end,
++                        queued_shape,
++                    );
+                     if !*check_visited {
+                         visited_keys.reserve(
+-                            remaining_keys.len() + (*dense_end - *dense_next) as usize,
++                            remaining_keys.len()
++                                + (*dense_end - *dense_next) as usize
++                                + (*shared_end - *shared_next) as usize,
+                         );
+                     }
+                     *object_was_visited = true;
+                 } else if !*ordinary_current {
+                     return Err(None);
+                 }
+-                while let Some((key, cached)) =
+-                    pop_for_in_key(dense_next, *dense_end, remaining_keys)
+-                {
+-                    let enumerable = cached_property_enumerable(
++                while let Some((key, cached)) = pop_for_in_key(
++                    dense_next,
++                    *dense_end,
++                    remaining_keys,
++                    shared_next,
++                    *shared_end,
++                    queued_shape,
++                ) {
++                    let enumerable = match cached_property_enumerable(
+                         current,
+                         queued_shape,
+                         *queued_shape_version,
+                         cached,
+-                    )
+-                    .or_else(|| {
+-                        let property_key = key.to_property_key();
+-                        ordinary_property_enumerable(current, &property_key)
+-                    });
++                    ) {
++                        Some(enumerable) => Some(enumerable),
++                        None => {
++                            if !*check_visited {
++                                materialize_processed_snapshot(visited_keys, *shared_next);
++                            }
++                            let property_key = key.to_property_key();
++                            ordinary_property_enumerable(current, &property_key)
++                        }
++                    };
+                     let Some(enumerable) = enumerable else {
+                         continue;
+                     };
+                     if !enumerable {
+-                        for_in_record_shadow_key(visited_keys, key);
++                        for_in_record_shadow_key(visited_keys, key, !*check_visited);
+                         continue;
+                     }
+                     let key_string = key.into_js_string();
+@@ -604,7 +760,7 @@ impl ForInIterator {
+                         ) {
+                             continue;
+                         }
+-                    } else {
++                    } else if !visited_keys.is_snapshot() {
+                         visited_keys.push(key_string.clone_ref());
+                     }
+                     return Ok(JsValue::from(key_string));
+@@ -648,6 +804,8 @@ impl ForInIterator {
+             remaining_keys,
+             dense_next,
+             dense_end,
++            shared_next,
++            shared_end,
+             queued_shape,
+             queued_shape_version,
+             object_was_visited,
+@@ -677,6 +835,8 @@ impl ForInIterator {
+                     remaining_keys.clear();
+                     *dense_next = 0;
+                     *dense_end = 0;
++                    *shared_next = 0;
++                    *shared_end = 0;
+                     *queued_shape = None;
+                     *queued_shape_version = 0;
+                     remaining_keys.extend(
+@@ -701,15 +861,32 @@ impl ForInIterator {
+                         remaining_keys,
+                         dense_next,
+                         dense_end,
++                        shared_next,
++                        shared_end,
+                         queued_shape,
+                         queued_shape_version,
+                         object_was_visited,
+                         &current,
+                         context,
+                     )?;
++                    start_deferred_visited(
++                        visited_keys,
++                        *check_visited,
++                        remaining_keys,
++                        *dense_end,
++                        *shared_end,
++                        queued_shape,
++                    );
+                 }
+             }
+-            while let Some((key, cached)) = pop_for_in_key(dense_next, *dense_end, remaining_keys) {
++            while let Some((key, cached)) = pop_for_in_key(
++                dense_next,
++                *dense_end,
++                remaining_keys,
++                shared_next,
++                *shared_end,
++                queued_shape,
++            ) {
+                 if *prevalidated {
+                     let valid = match *prevalidated_epoch {
+                         Some(expected) => {
+@@ -754,6 +931,9 @@ impl ForInIterator {
+                     ) {
+                         Some(enumerable) => Some(enumerable),
+                         None => {
++                            if !*check_visited {
++                                materialize_processed_snapshot(visited_keys, *shared_next);
++                            }
+                             let property_key = key.to_property_key();
+                             ordinary_property_enumerable(&current, &property_key)
+                         }
+@@ -767,16 +947,20 @@ impl ForInIterator {
+                 };
+                 if !enumerable {
+                     // Not yielded, but it still shadows a same-named property further up the chain.
+-                    for_in_record_shadow_key(visited_keys, key);
++                    for_in_record_shadow_key(visited_keys, key, !*check_visited);
+                     continue;
+                 }
+                 let key_string = key.into_js_string();
+-                if !for_in_accept_visited_key(
+-                    visited_keys,
+-                    *check_visited,
+-                    key_string.clone_ref(),
+-                ) {
+-                    continue;
++                if *check_visited {
++                    if !for_in_accept_visited_key(
++                        visited_keys,
++                        true,
++                        key_string.clone_ref(),
++                    ) {
++                        continue;
++                    }
++                } else if !visited_keys.is_snapshot() {
++                    visited_keys.push(key_string.clone_ref());
+                 }
+                 return Ok(Some(JsValue::from(key_string)));
+             }
+diff --git a/src/builtins/object/mod.rs b/src/builtins/object/mod.rs
+index 39b5a96..c4852ab 100644
+--- a/src/builtins/object/mod.rs
++++ b/src/builtins/object/mod.rs
+@@ -32,7 +32,8 @@ use crate::{
+     js_error, js_string,
+     native_function::NativeFunction,
+     object::{
+-        FunctionObjectBuilder, IndexedProperties, IntegrityLevel, JsFunction, JsObject, PropertyMap,
++        DefaultDataDefine, FunctionObjectBuilder, IndexedProperties, IntegrityLevel, JsFunction,
++        JsObject, PropertyMap,
+         internal_methods::{
+             InternalMethodPropertyContext, ORDINARY_INTERNAL_METHODS, dense_length,
+             get_prototype_from_constructor, has_ordinary_get_own_property,
+@@ -1174,7 +1175,15 @@ fn has_ordinary_integrity_methods(object: &JsObject) -> bool {
+         )
+ }
+
+-/// Kitesurf: insert an absent named data property from a validated fast descriptor.
++/// Whether a descriptor defines a writable, enumerable and configurable data property.
++#[inline]
++fn descriptor_is_default_data(desc: &PropertyDescriptor) -> bool {
++    desc.writable() == Some(true)
++        && desc.enumerable() == Some(true)
++        && desc.configurable() == Some(true)
++}
++
++/// Insert an absent named data property from a validated fast descriptor.
+ #[inline(never)]
+ fn define_absent_data_property(
+     properties: &mut PropertyMap,
+@@ -1289,6 +1298,31 @@ fn try_define_ordinary_data_property(
+         return false;
+     };
+     let properties = borrowed.properties_mut();
++    if descriptor_is_default_data(desc) {
++        let value = desc.value().cloned().unwrap_or_default();
++        match properties.define_default_data_property(key, &value) {
++            DefaultDataDefine::Inserted => return true,
++            DefaultDataDefine::NotExtensible => return false,
++            DefaultDataDefine::Existing(slot) => {
++                if slot.attributes.is_accessor_descriptor() {
++                    return false;
++                }
++                let default_attributes = SlotAttributes::WRITABLE
++                    | SlotAttributes::ENUMERABLE
++                    | SlotAttributes::CONFIGURABLE;
++                if slot.attributes == default_attributes {
++                    if let Some(value) = desc.value() {
++                        let Some(storage) = properties.storage.get_mut(slot.index as usize) else {
++                            return false;
++                        };
++                        *storage = value.clone();
++                    }
++                    return true;
++                }
++                return update_existing_data_property(properties, key, slot, desc);
++            }
++        }
++    }
+     let Some(slot) = properties.shape.lookup(key) else {
+         if !properties.extensible() {
+             return false;
+@@ -2420,6 +2454,9 @@ impl OrdinaryObject {
+         if !properties.indexed_properties.is_empty() {
+             return None;
+         }
++        if !properties.shape.has_enumerable_property() {
++            return Some(Vec::new());
++        }
+
+         let mut result = Vec::new();
+         if let Some(shared) = properties.shape.as_shared() {
+@@ -2481,6 +2518,9 @@ impl OrdinaryObject {
+                 .filter(|descriptor| descriptor.enumerable() == Some(true))
+                 .count(),
+         };
++        if indexed_len == 0 && !properties.shape.has_enumerable_property() {
++            return Some(ThinVec::new());
++        }
+         let named_len = if let Some(shared) = properties.shape.as_shared() {
+             let count = shared.property_count() as usize;
+             if count <= OWN_STRING_RESERVE_LIMIT {
+@@ -2523,16 +2563,15 @@ impl OrdinaryObject {
+         if kind != OwnStringKind::KeyAndValue {
+             return Some(collector.out);
+         }
+-        let template = context.intrinsics().templates().array();
+-        let mut entries = ThinVec::with_capacity(collector.out.len() / 2);
+-        let mut values = collector.out.into_iter();
+-        while let (Some(key), Some(value)) = (values.next(), values.next()) {
+-            let mut pair = ThinVec::with_capacity(2);
+-            pair.push(key);
+-            pair.push(value);
+-            entries.push(create_dense_array_with(template, pair).into());
++        let pair_count = collector.out.len() / 2;
++        let mut out = collector.out;
++        for index in 0..pair_count {
++            let key = std::mem::replace(&mut out[index * 2], JsValue::undefined());
++            let value = std::mem::replace(&mut out[index * 2 + 1], JsValue::undefined());
++            out[index] = Array::create_array_from_pair(key, value, context).into();
+         }
+-        Some(entries)
++        out.truncate(pair_count);
++        Some(out)
+     }
+
+     /// Copies the own enumerable properties of `from` onto `to` when that equals `[[Set]]`.
+diff --git a/src/builtins/object/tests.rs b/src/builtins/object/tests.rs
+index 5a03bd6..1d3ec25 100644
+--- a/src/builtins/object/tests.rs
++++ b/src/builtins/object/tests.rs
+@@ -1939,3 +1939,100 @@ fn large_dictionary_enumeration_matches_proxy_after_mutations() {
+         })()
+     "#})]);
+ }
++
++#[test]
++fn for_in_lazy_shared_snapshot_preserves_index_order_and_mid_loop_mutations() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const sym = Symbol("s");
++            const object = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9 };
++            object[sym] = 10;
++            object[3] = 30;
++            object[1] = 10;
++            const keys = [];
++            for (const key in object) {
++                keys.push(key);
++                if (key === "a") {
++                    delete object.d;
++                    object.added = 11;
++                    Object.defineProperty(object, "g", { enumerable: false });
++                    Object.defineProperty(object, "b", { enumerable: true });
++                }
++            }
++            return keys.join(",") === "1,3,a,b,c,e,f,h,i";
++        })()
++    "#})]);
++}
++
++#[test]
++fn define_property_default_descriptor_matches_generic_semantics() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const object = {};
++            const attrs = { value: 1, enumerable: true, writable: true, configurable: true };
++            Object.defineProperty(object, "x", attrs);
++            Object.defineProperty(object, "x", { ...attrs, value: 2 });
++            if (object.x !== 2) return "update";
++            const desc = Object.getOwnPropertyDescriptor(object, "x");
++            if (desc.value !== 2 || !desc.writable || !desc.enumerable
++                || !desc.configurable) return "attrs";
++
++            Object.defineProperty(object, "fixed", { value: 3 });
++            let threw = false;
++            try {
++                Object.defineProperty(object, "fixed", {
++                    value: 4, enumerable: true, writable: true, configurable: true
++                });
++            } catch (error) {
++                threw = error instanceof TypeError;
++            }
++            if (!threw || object.fixed !== 3) return "non-configurable";
++
++            Object.preventExtensions(object);
++            let blocked = false;
++            try {
++                Object.defineProperty(object, "absent", {
++                    value: 5, enumerable: true, writable: true, configurable: true
++                });
++            } catch (error) {
++                blocked = error instanceof TypeError;
++            }
++            if (!blocked || "absent" in object) return "non-extensible";
++            Object.defineProperty(object, "x", {
++                value: 6, enumerable: true, writable: true, configurable: true
++            });
++            if (object.x !== 6) return "extensible-update";
++            return "ok";
++        })() === "ok"
++    "#})]);
++}
++
++#[test]
++fn empty_enumerable_shape_shortcuts_do_not_hide_enumerable_keys() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const hidden = {};
++            Object.defineProperty(hidden, "hidden", {
++                value: 1, enumerable: false, configurable: true
++            });
++            if (Object.keys(hidden).length !== 0) return "keys";
++            if (Object.values(hidden).length !== 0) return "values";
++            if (Object.entries(hidden).length !== 0) return "entries";
++
++            // Negative control: the same shape path still reports enumerable keys.
++            const visible = {};
++            Object.defineProperty(visible, "hidden", {
++                value: 1, enumerable: false, configurable: true
++            });
++            Object.defineProperty(visible, "shown", {
++                value: 2, enumerable: true, configurable: true
++            });
++            if (Object.keys(visible).join(",") !== "shown") return "visible-keys";
++            if (Object.values(visible).join(",") !== "2") return "visible-values";
++            const entries = Object.entries(visible);
++            if (entries.length !== 1 || entries[0][0] !== "shown"
++                || entries[0][1] !== 2) return "visible-entries";
++            return "ok";
++        })() === "ok"
++    "#})]);
++}
+diff --git a/src/object/property_map.rs b/src/object/property_map.rs
+index 271df2a..c464e13 100644
+--- a/src/object/property_map.rs
++++ b/src/object/property_map.rs
+@@ -65,6 +65,16 @@ unsafe impl Trace for IndexedProperties {
+     }}
+ }
+
++/// Result of defining a default data property on a [`PropertyMap`].
++pub(crate) enum DefaultDataDefine {
++    /// The key was absent and was inserted with the new value.
++    Inserted,
++    /// The key already exists at this slot; the caller validates and updates it.
++    Existing(Slot),
++    /// The key is absent and the map is not extensible.
++    NotExtensible,
++}
++
+ /// Result of an own-property lookup that avoids building a [`PropertyDescriptor`].
+ ///
+ /// Dense and `SparseElement` storage holds only default data attributes, named accessors
+@@ -1385,10 +1395,17 @@ impl PropertyMap {
+         out_slot: &mut Slot,
+         use_cached_data: bool,
+     ) -> u32 {
+-        let shape = if use_cached_data
+-            && let Some(shape) = self.shape.try_insert_data_transition(key)
+-        {
+-            shape
++        let shape = if use_cached_data {
++            match self.shape.try_insert_data_transition(key) {
++                Some(shape) => shape,
++                None => {
++                    let transition_key = TransitionKey {
++                        property_key: key.clone(),
++                        attributes,
++                    };
++                    self.shape.insert_data_transition_after_miss(transition_key)
++                }
++            }
+         } else {
+             let transition_key = TransitionKey {
+                 property_key: key.clone(),
+@@ -1496,28 +1513,74 @@ impl PropertyMap {
+             return self.insert_new_indexed_data(index.get(), value);
+         }
+
+-        // A repeated object literal reaches the same insert transition from the same shared
+-        // shape, so reuse it instead of scanning the shape's property table (and comparing
+-        // the key's string) to prove the key is absent.
+-        if let Some(shape) = self.shape.try_insert_data_transition(key) {
+-            self.replace_shape(shape);
+-            // Same storage a data property inserted through `insert_with_slot` gets: a new slot
+-            // at the end, two reserved up front for the objects built a property at a time.
+-            if self.storage.capacity() == 0 {
+-                Self::reserve_initial_storage(&mut self.storage);
+-            }
+-            let value = value.clone();
+-            if self.storage.len() < self.storage.capacity() {
+-                self.storage.push(value);
+-            } else {
+-                push_grown_transition_storage(&mut self.storage, value);
+-            }
++        if self.apply_default_data_transition(key, value) {
+             return true;
+         }
+
+         self.insert_new_data_slow(key, value)
+     }
+
++    /// Applies a cached default-data transition and pushes `value` at the new slot.
++    ///
++    /// A repeated object literal reaches the same insert transition from the same shared
++    /// shape, so reuse it instead of scanning the shape's property table (and comparing
++    /// the key's string) to prove the key is absent.
++    #[inline]
++    fn apply_default_data_transition(&mut self, key: &PropertyKey, value: &JsValue) -> bool {
++        let Some(shape) = self.shape.try_insert_data_transition(key) else {
++            return false;
++        };
++        self.replace_shape(shape);
++        // Same storage a data property inserted through `insert_with_slot` gets: a new slot
++        // at the end, two reserved up front for the objects built a property at a time.
++        if self.storage.capacity() == 0 {
++            Self::reserve_initial_storage(&mut self.storage);
++        }
++        let value = value.clone();
++        if self.storage.len() < self.storage.capacity() {
++            self.storage.push(value);
++        } else {
++            push_grown_transition_storage(&mut self.storage, value);
++        }
++        true
++    }
++
++    /// Defines a default data property, reusing a cached transition or returning the existing
++    /// slot for the caller to validate and update.
++    #[inline]
++    pub(crate) fn define_default_data_property(
++        &mut self,
++        key: &PropertyKey,
++        value: &JsValue,
++    ) -> DefaultDataDefine {
++        if self.extensible() && self.apply_default_data_transition(key, value) {
++            return DefaultDataDefine::Inserted;
++        }
++        if let Some(slot) = self.shape.lookup(key) {
++            return DefaultDataDefine::Existing(slot);
++        }
++        if !self.extensible() {
++            return DefaultDataDefine::NotExtensible;
++        }
++        self.insert_default_data_absent(key, value);
++        DefaultDataDefine::Inserted
++    }
++
++    /// Inserts a default data property under a named key already known to be absent.
++    fn insert_default_data_absent(&mut self, key: &PropertyKey, value: &JsValue) {
++        let attributes =
++            SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
++        let transition_key = TransitionKey {
++            property_key: key.clone(),
++            attributes,
++        };
++        self.replace_shape(self.shape.insert_data_transition_after_miss(transition_key));
++        if self.storage.capacity() == 0 {
++            Self::reserve_initial_storage(&mut self.storage);
++        }
++        push_storage_value(&mut self.storage, value);
++    }
++
+     /// Applies a cached add-property transition from `from_addr` to `to_shape`, pushing `value`
+     /// at `slot_index` only when the map still holds the pre-transition shape and that many
+     /// storage slots. Returns the value unchanged otherwise.
+@@ -1615,20 +1678,7 @@ impl PropertyMap {
+             return false;
+         }
+
+-        let attributes =
+-            SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
+-        let transition_key = TransitionKey {
+-            property_key: key.clone(),
+-            attributes,
+-        };
+-        self.replace_shape(self.shape.insert_property_transition(transition_key));
+-
+-        // Same storage a data property inserted through `insert_with_slot` gets: a new slot at
+-        // the end, two reserved up front for the objects built a property at a time.
+-        if self.storage.capacity() == 0 {
+-            Self::reserve_initial_storage(&mut self.storage);
+-        }
+-        push_storage_value(&mut self.storage, value);
++        self.insert_default_data_absent(key, value);
+         true
+     }
+
+@@ -3268,4 +3318,71 @@ mod tests {
+             "an unreachable mixed PropertyMap must not keep object handles alive"
+         );
+     }
++
++    #[test]
++    fn define_default_data_property_reuses_transitions_and_reports_existing() {
++        let root = RootShape::default();
++        let key = PropertyKey::from(js_string!("x"));
++        let mut first = PropertyMap::from_prototype_with_shared_shape(&root, None);
++        assert!(matches!(
++            first.define_default_data_property(&key, &JsValue::from(1)),
++            DefaultDataDefine::Inserted
++        ));
++        assert_eq!(first.storage, vec![JsValue::from(1)]);
++
++        let mut second = PropertyMap::from_prototype_with_shared_shape(&root, None);
++        assert!(matches!(
++            second.define_default_data_property(&key, &JsValue::from(2)),
++            DefaultDataDefine::Inserted
++        ));
++        assert_eq!(
++            second.shape.to_addr_usize(),
++            first.shape.to_addr_usize(),
++            "a cached default data transition is reused"
++        );
++        assert_eq!(second.storage, vec![JsValue::from(2)]);
++
++        // An existing key reports its slot and leaves the value for the caller.
++        match second.define_default_data_property(&key, &JsValue::from(3)) {
++            DefaultDataDefine::Existing(slot) => {
++                assert_eq!(slot.index, 0);
++                assert_eq!(
++                    slot.attributes,
++                    SlotAttributes::WRITABLE
++                        | SlotAttributes::ENUMERABLE
++                        | SlotAttributes::CONFIGURABLE
++                );
++            }
++            _ => panic!("existing key should report its slot"),
++        }
++        assert_eq!(second.storage, vec![JsValue::from(2)]);
++
++        // Non-extensible maps reject missing keys but still report existing ones.
++        second.set_extensible(false);
++        assert!(matches!(
++            second.define_default_data_property(&key, &JsValue::from(4)),
++            DefaultDataDefine::Existing(_)
++        ));
++        let missing = PropertyKey::from(js_string!("missing"));
++        assert!(matches!(
++            second.define_default_data_property(&missing, &JsValue::from(4)),
++            DefaultDataDefine::NotExtensible
++        ));
++        assert!(!second.contains_key(&missing));
++
++        let accessor = PropertyKey::from(js_string!("accessor"));
++        let getter = JsObject::with_null_proto();
++        second.insert(
++            &accessor,
++            PropertyDescriptor::builder()
++                .get(getter)
++                .enumerable(true)
++                .configurable(true)
++                .build(),
++        );
++        assert!(matches!(
++            second.define_default_data_property(&accessor, &JsValue::from(5)),
++            DefaultDataDefine::Existing(slot) if slot.attributes.is_accessor_descriptor()
++        ));
++    }
+ }
+diff --git a/src/object/shape/mod.rs b/src/object/shape/mod.rs
+index ec72234..faab665 100644
+--- a/src/object/shape/mod.rs
++++ b/src/object/shape/mod.rs
+@@ -168,6 +168,35 @@ impl Shape {
+         }
+     }
+
++    /// Insert a data property transition after [`Self::try_insert_data_transition`] missed.
++    ///
++    /// The caller already proved the key absent and looked up the transition, so a shared
++    /// shape skips repeating the lookup; a unique shape edits its table in place.
++    #[inline]
++    pub(crate) fn insert_data_transition_after_miss(&self, key: TransitionKey) -> Self {
++        match &self.inner {
++            Inner::Shared(shape, _) => {
++                let shape = shape.insert_property_transition_uncached(key);
++                if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
++                    return shape.to_unique().into();
++                }
++                shape.into()
++            }
++            Inner::Unique(shape) => shape.insert_property_transition(key).into(),
++        }
++    }
++
++    /// Whether the shape may own an enumerable property.
++    ///
++    /// `false` proves that no own property of the shape is enumerable.
++    #[inline]
++    pub(crate) fn has_enumerable_property(&self) -> bool {
++        match &self.inner {
++            Inner::Shared(shape, _) => shape.has_enumerable_property(),
++            Inner::Unique(shape) => shape.has_enumerable_property(),
++        }
++    }
++
+     /// Reuse a cached insert transition for a writable, enumerable, configurable data property.
+     #[inline]
+     pub(crate) fn try_insert_data_transition(&self, key: &PropertyKey) -> Option<Self> {
+diff --git a/src/object/shape/property_table.rs b/src/object/shape/property_table.rs
+index 5f46580..b2f0788 100644
+--- a/src/object/shape/property_table.rs
++++ b/src/object/shape/property_table.rs
+@@ -1458,6 +1458,7 @@ mod tests {
+             });
+         }
+         let unique = shared.to_unique();
++        assert!(unique.has_enumerable_property());
+         for (i, name) in NAMES.iter().take(12).enumerate() {
+             assert_eq!(
+                 unique.lookup(&key(name)).map(|slot| slot.index),
+@@ -1477,4 +1478,35 @@ mod tests {
+         assert_eq!(unique.lookup(&key("b")).map(|slot| slot.index), Some(1));
+         assert!(unique.lookup(&key("c")).is_none());
+     }
++
++    #[test]
++    fn unique_shape_enumerable_flag_tracks_non_enumerable_inserts_and_changes() {
++        let hidden = SlotAttributes::CONFIGURABLE;
++        let mut shape = UniqueShape::new(None, PropertyTableInner::default());
++        assert!(!shape.has_enumerable_property());
++        shape = shape.insert_property_transition(TransitionKey {
++            property_key: key("hidden"),
++            attributes: hidden,
++        });
++        assert!(!shape.has_enumerable_property());
++        shape = shape.insert_property_transition(TransitionKey {
++            property_key: key("shown"),
++            attributes: DATA,
++        });
++        assert!(shape.has_enumerable_property());
++
++        let clean = UniqueShape::new(None, PropertyTableInner::default())
++            .insert_property_transition(TransitionKey {
++                property_key: key("x"),
++                attributes: hidden,
++            });
++        assert!(!clean.has_enumerable_property());
++        let changed = clean
++            .change_attributes_transition(&TransitionKey {
++                property_key: key("x"),
++                attributes: DATA,
++            })
++            .shape;
++        assert!(changed.has_enumerable_property());
++    }
+ }
+diff --git a/src/object/shape/shared_shape/forward_transition.rs b/src/object/shape/shared_shape/forward_transition.rs
+index 629d54c..5f5b1af 100644
+--- a/src/object/shape/shared_shape/forward_transition.rs
++++ b/src/object/shape/shared_shape/forward_transition.rs
+@@ -14,9 +14,11 @@ use crate::{
+
+ use super::{Inner as SharedShapeInner, SlotAttributes, TransitionKey};
+
+-/// Discriminant tags for the two halves of the shared transition map hash.
++/// Discriminant tags for the halves of the shared transition map hash.
+ const PROPERTY_STORE_TAG: u32 = 0;
+ const PROTOTYPE_STORE_TAG: u32 = 1;
++/// Unused cache bit marking a stored removal transition.
++const REMOVE_ATTRIBUTES: SlotAttributes = SlotAttributes::NOT_CACHEABLE;
+
+ /// Hashes one property transition key into `state`.
+ #[inline]
+@@ -75,6 +77,13 @@ impl StoreKey {
+         prototype.hash(&mut hasher);
+         hasher.finish()
+     }
++
++    /// The hash a removal transition would compute for a borrowed key.
++    fn remove_hash(key: &PropertyKey) -> u64 {
++        let mut hasher = FxBuildHasher.build_hasher();
++        hash_property_transition(key, REMOVE_ATTRIBUTES, &mut hasher);
++        hasher.finish()
++    }
+ }
+
+ impl StoreKey {
+@@ -89,6 +98,18 @@ impl StoreKey {
+         }
+     }
+
++    /// Returns `true` when this key is the removal transition for `key`.
++    #[inline]
++    fn is_remove(&self, key: &PropertyKey) -> bool {
++        match self {
++            Self::Property(transition_key) => {
++                transition_key.attributes == REMOVE_ATTRIBUTES
++                    && &transition_key.property_key == key
++            }
++            Self::Prototype(_) => false,
++        }
++    }
++
+     /// Returns `true` when this key is the prototype transition for `prototype`.
+     #[inline]
+     fn is_prototype(&self, prototype: &JsPrototype) -> bool {
+@@ -244,6 +265,34 @@ impl PropertyTransitions {
+             .map(|(_, value)| value)
+     }
+
++    /// The removal transition for `key`, if one was recorded.
++    fn get_remove_ref(&self, key: &PropertyKey) -> Option<&WeakGc<SharedShapeInner>> {
++        match self {
++            Self::Empty => None,
++            Self::Single(transition_key, value) => {
++                transition_key.is_remove(key).then_some(value)
++            }
++            Self::Small(entries) => entries
++                .iter()
++                .find(|(transition_key, _)| transition_key.is_remove(key))
++                .map(|(_, value)| value),
++            Self::Map(map) => Self::get_map_remove(map, key),
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn get_map_remove<'a>(
++        map: &'a TransitionMap,
++        key: &PropertyKey,
++    ) -> Option<&'a WeakGc<SharedShapeInner>> {
++        let hash = StoreKey::remove_hash(key);
++        map.map
++            .raw_entry()
++            .from_hash(hash, |stored| stored.is_remove(key))
++            .map(|(_, value)| value)
++    }
++
+     /// The prototype transition for `prototype`, if one was recorded.
+     fn get_prototype_ref(&self, prototype: &JsPrototype) -> Option<&WeakGc<SharedShapeInner>> {
+         match self {
+@@ -401,6 +450,17 @@ impl ForwardTransition {
+             .insert(StoreKey::Prototype(key), new_weak_transition(value));
+     }
+
++    /// Insert a property removal transition.
++    pub(super) fn insert_remove(&self, key: PropertyKey, value: &Gc<SharedShapeInner>) {
++        let key = TransitionKey {
++            property_key: key,
++            attributes: REMOVE_ATTRIBUTES,
++        };
++        self.transitions
++            .borrow_mut()
++            .insert(StoreKey::Property(key), new_weak_transition(value));
++    }
++
+     /// Look up a live property transition, returning its upgraded target.
+     #[inline]
+     pub(super) fn lookup_property_live(
+@@ -462,6 +522,18 @@ impl ForwardTransition {
+         }
+     }
+
++    /// Look up a property removal transition, upgrading its weak target in place.
++    pub(super) fn lookup_remove(&self, key: &PropertyKey) -> PropertyTransitionLookup {
++        let transitions = self.transitions.borrow();
++        let Some(weak) = transitions.get_remove_ref(key) else {
++            return PropertyTransitionLookup::Missing;
++        };
++        match weak.upgrade() {
++            Some(inner) => PropertyTransitionLookup::Live(inner),
++            None => PropertyTransitionLookup::Dead,
++        }
++    }
++
+     /// Prunes the [`WeakGc`]s that have been garbage collected.
+     pub(super) fn prune_transitions(&self) {
+         self.transitions.borrow_mut().prune();
+diff --git a/src/object/shape/shared_shape/mod.rs b/src/object/shape/shared_shape/mod.rs
+index 2fe3648..9e2f43b 100644
+--- a/src/object/shape/shared_shape/mod.rs
++++ b/src/object/shape/shared_shape/mod.rs
+@@ -14,7 +14,7 @@ use self::forward_transition::{ForwardTransition, PropertyTransitionLookup};
+
+ use super::{
+     ChangeTransition, ChangeTransitionAction, Shape, Slot, UniqueShape,
+-    property_table::{LINEAR_LOOKUP_LIMIT, PropertyTable, find_string_slot},
++    property_table::{LINEAR_LOOKUP_LIMIT, PropertyTable},
+     slot::SlotAttributes,
+ };
+
+@@ -45,23 +45,38 @@ bitflags! {
+     pub struct ShapeFlags: u8 {
+         /// Represents the transition type of a [`SharedShape`].
+         const TRANSITION_TYPE = 0b0000_0011;
++        /// Set while the shape may own an enumerable property (conservative, never cleared).
++        const HAS_ENUMERABLE = 0b0000_0100;
+     }
+ }
+
+ impl ShapeFlags {
+     // NOTE: Remove type bits and set the new ones.
+-    fn insert_property_transition_from(previous: Self) -> Self {
+-        previous.difference(Self::TRANSITION_TYPE)
+-            | Self::from_bits_retain(INSERT_PROPERTY_TRANSITION_TYPE)
++    fn insert_property_transition_from(previous: Self, attributes: SlotAttributes) -> Self {
++        Self::with_enumerable(
++            previous.difference(Self::TRANSITION_TYPE)
++                | Self::from_bits_retain(INSERT_PROPERTY_TRANSITION_TYPE),
++            attributes,
++        )
+     }
+-    fn configure_property_transition_from(previous: Self) -> Self {
+-        previous.difference(Self::TRANSITION_TYPE)
+-            | Self::from_bits_retain(CONFIGURE_PROPERTY_TRANSITION_TYPE)
++    fn configure_property_transition_from(previous: Self, attributes: SlotAttributes) -> Self {
++        Self::with_enumerable(
++            previous.difference(Self::TRANSITION_TYPE)
++                | Self::from_bits_retain(CONFIGURE_PROPERTY_TRANSITION_TYPE),
++            attributes,
++        )
+     }
+     fn prototype_transition_from(previous: Self) -> Self {
+         previous.difference(Self::TRANSITION_TYPE)
+             | Self::from_bits_retain(PROTOTYPE_TRANSITION_TYPE)
+     }
++    fn with_enumerable(flags: Self, attributes: SlotAttributes) -> Self {
++        if attributes.contains(SlotAttributes::ENUMERABLE) {
++            flags | Self::HAS_ENUMERABLE
++        } else {
++            flags
++        }
++    }
+
+     const fn is_insert_transition_type(self) -> bool {
+         self.intersection(Self::TRANSITION_TYPE).bits() == INSERT_PROPERTY_TRANSITION_TYPE
+@@ -157,6 +172,14 @@ impl SharedShape {
+     fn flags(&self) -> ShapeFlags {
+         self.inner.flags
+     }
++    /// Whether the shape may own an enumerable property.
++    ///
++    /// `false` proves that none of the shape's properties is enumerable; `true` may be stale
++    /// after an attribute change, so callers that need exactness still scan.
++    #[inline]
++    pub(crate) fn has_enumerable_property(&self) -> bool {
++        self.flags().contains(ShapeFlags::HAS_ENUMERABLE)
++    }
+     /// Getter for the [`ForwardTransition`] field.
+     #[inline]
+     fn forward_transitions(&self) -> &ForwardTransition {
+@@ -256,7 +279,7 @@ impl SharedShape {
+     /// Builds and records the transition for a shape that has none cached for this key.
+     #[cold]
+     #[inline(never)]
+-    fn insert_property_transition_uncached(&self, key: TransitionKey) -> Self {
++    pub(crate) fn insert_property_transition_uncached(&self, key: TransitionKey) -> Self {
+         let property_table = self.property_table().add_property_deep_clone_if_needed(
+             key.property_key.clone(),
+             key.attributes,
+@@ -269,7 +292,7 @@ impl SharedShape {
+             property_count: self.property_count() + 1,
+             previous: Some(self.clone()),
+             transition_count: self.transition_count() + 1,
+-            flags: ShapeFlags::insert_property_transition_from(self.flags()),
++            flags: ShapeFlags::insert_property_transition_from(self.flags(), key.attributes),
+         };
+         let new_shape = Self::new(new_inner_shape);
+
+@@ -394,7 +417,7 @@ impl SharedShape {
+             property_count: self.property_count(),
+             previous: Some(self.clone()),
+             transition_count: self.transition_count() + 1,
+-            flags: ShapeFlags::configure_property_transition_from(self.flags()),
++            flags: ShapeFlags::configure_property_transition_from(self.flags(), key.attributes),
+         };
+         let shape = Self::new(inner_shape);
+
+@@ -483,7 +506,15 @@ impl SharedShape {
+     }
+
+     pub(crate) fn remove_property_transition(&self, key: &PropertyKey) -> Self {
+-        self.rebuild_property(key, None)
++        match self.forward_transitions().lookup_remove(key) {
++            PropertyTransitionLookup::Live(inner) => return Self { inner },
++            PropertyTransitionLookup::Dead => self.forward_transitions().prune_transitions(),
++            PropertyTransitionLookup::Missing => {}
++        }
++        let shape = self.rebuild_property(key, None);
++        self.forward_transitions()
++            .insert_remove(key.clone(), &shape.inner);
++        shape
+     }
+
+     /// Do a property lookup, returns [`None`] if property not found.
+@@ -493,37 +524,35 @@ impl SharedShape {
+         if property_count == 0 {
+             return None;
+         }
+-        // Small shapes scan linearly; that path stays inline so callers can inline this.
++        if let PropertyKey::String(query) = key {
++            let property_table_inner = self.property_table().inner().borrow();
++            return property_table_inner.get_string_within(query, property_count);
++        }
+         if property_count as usize <= LINEAR_LOOKUP_LIMIT {
+-            self.lookup_linear(key, property_count)
++            self.lookup_linear_non_string(key, property_count)
+         } else {
+-            self.lookup_large(key, property_count)
++            self.lookup_large_non_string(key, property_count)
+         }
+     }
+
+     #[inline]
+-    fn lookup_linear(&self, key: &PropertyKey, property_count: u32) -> Option<Slot> {
++    fn lookup_linear_non_string(&self, key: &PropertyKey, property_count: u32) -> Option<Slot> {
+         let property_table_inner = self.property_table().inner().borrow();
+         // Only the first `property_count` keys belong to this shape; a child shape sharing the
+         // table may have grown it past the linear limit.
+         let keys = &property_table_inner.keys;
+         let limit = (property_count as usize).min(keys.len());
+         match key {
+-            PropertyKey::String(query) => find_string_slot(&keys[..limit], query),
++            PropertyKey::String(_) => None,
+             PropertyKey::Symbol(query) => lookup_symbol_keys(keys, limit, query),
+             PropertyKey::Index(query) => lookup_index_keys(keys, limit, query),
+         }
+     }
+
+     #[inline(always)]
+-    fn lookup_large(&self, key: &PropertyKey, property_count: u32) -> Option<Slot> {
++    fn lookup_large_non_string(&self, key: &PropertyKey, property_count: u32) -> Option<Slot> {
+         let property_table_inner = self.property_table().inner().borrow();
+-        match key {
+-            PropertyKey::String(query) => {
+-                property_table_inner.get_string_within(query, property_count)
+-            }
+-            _ => property_table_inner.get_within(key, property_count),
+-        }
++        property_table_inner.get_within(key, property_count)
+     }
+
+     /// Looks up the `"length"` property without constructing an owned [`PropertyKey`].
+@@ -560,12 +589,13 @@ impl SharedShape {
+
+     /// Returns a new [`UniqueShape`] with the properties of the [`SharedShape`].
+     pub(crate) fn to_unique(&self) -> UniqueShape {
+-        UniqueShape::new(
++        UniqueShape::with_enumerable_flag(
+             self.prototype(),
+             self.property_table()
+                 .inner()
+                 .borrow()
+                 .clone_count(self.property_count()),
++            self.has_enumerable_property(),
+         )
+     }
+
+diff --git a/src/object/shape/shared_shape/tests.rs b/src/object/shape/shared_shape/tests.rs
+index a543071..f52782a 100644
+--- a/src/object/shape/shared_shape/tests.rs
++++ b/src/object/shape/shared_shape/tests.rs
+@@ -224,3 +224,65 @@ fn collected_transition_target_is_not_reused() {
+     );
+     assert_ne!(rebuilt.to_addr_usize(), 0);
+ }
++
++#[test]
++fn removal_transition_is_reused_and_keeps_key_order() {
++    let data = SlotAttributes::WRITABLE
++        | SlotAttributes::ENUMERABLE
++        | SlotAttributes::CONFIGURABLE;
++    let hidden = SlotAttributes::CONFIGURABLE;
++    let mut shape = SharedShape::root();
++    for name in ["a", "b", "c"] {
++        shape = shape.insert_property_transition(TransitionKey {
++            property_key: PropertyKey::from(JsString::from(name)),
++            attributes: data,
++        });
++    }
++    let b = PropertyKey::from(JsString::from("b"));
++    let c = PropertyKey::from(JsString::from("c"));
++    let removed_b = shape.remove_property_transition(&b);
++    let again = shape.remove_property_transition(&b);
++    assert_eq!(removed_b.to_addr_usize(), again.to_addr_usize());
++    assert!(removed_b.lookup(&b).is_none());
++    assert_eq!(
++        removed_b.keys(),
++        vec![PropertyKey::from(JsString::from("a")), c.clone()]
++    );
++
++    // Negative control: removing a different key, or removing after the first
++    // removal, must not reuse the same shape.
++    let removed_c = shape.remove_property_transition(&c);
++    assert_ne!(removed_c.to_addr_usize(), removed_b.to_addr_usize());
++    assert_ne!(
++        removed_b.remove_property_transition(&c).to_addr_usize(),
++        removed_c.to_addr_usize()
++    );
++
++    // Re-adding the removed key takes the next slot on the shortened shape.
++    let re_added = removed_b.insert_property_transition(TransitionKey {
++        property_key: b.clone(),
++        attributes: data,
++    });
++    assert_eq!(
++        re_added.lookup(&b).map(|slot| slot.index),
++        Some(2),
++        "the re-added property takes the next slot"
++    );
++
++    let mut tail = SharedShape::root().insert_property_transition(TransitionKey {
++        property_key: PropertyKey::from(JsString::from("first")),
++        attributes: hidden,
++    });
++    assert!(!tail.has_enumerable_property());
++    tail = tail.insert_property_transition(TransitionKey {
++        property_key: PropertyKey::from(JsString::from("shown")),
++        attributes: data,
++    });
++    assert!(tail.has_enumerable_property());
++    let without_shown =
++        tail.remove_property_transition(&PropertyKey::from(JsString::from("shown")));
++    assert!(
++        !without_shown.has_enumerable_property(),
++        "removing the only enumerable property clears the exact flag"
++    );
++}
+diff --git a/src/object/shape/unique_shape.rs b/src/object/shape/unique_shape.rs
+index f3028f8..9566b92 100644
+--- a/src/object/shape/unique_shape.rs
++++ b/src/object/shape/unique_shape.rs
+@@ -32,6 +32,9 @@ struct Inner {
+     // SAFETY: This is safe because nothing in this field needs tracing.
+     #[unsafe_ignore_trace]
+     version: Cell<u32>,
++
++    /// Set while this shape may own an enumerable property, never cleared on removal.
++    has_enumerable: Cell<bool>,
+ }
+
+ impl Default for Inner {
+@@ -40,6 +43,7 @@ impl Default for Inner {
+             property_table: RefCell::default(),
+             prototype: GcRefCell::default(),
+             version: Cell::new(1),
++            has_enumerable: Cell::new(false),
+         }
+     }
+ }
+@@ -58,15 +62,35 @@ pub(crate) struct UniqueShape {
+ impl UniqueShape {
+     /// Create a new [`UniqueShape`].
+     pub(crate) fn new(prototype: JsPrototype, property_table: PropertyTableInner) -> Self {
++        let has_enumerable = property_table
++            .keys
++            .iter()
++            .any(|(_, slot)| slot.attributes.contains(SlotAttributes::ENUMERABLE));
++        Self::with_enumerable_flag(prototype, property_table, has_enumerable)
++    }
++
++    /// Create a new [`UniqueShape`] with a known enumerable flag.
++    pub(crate) fn with_enumerable_flag(
++        prototype: JsPrototype,
++        property_table: PropertyTableInner,
++        has_enumerable: bool,
++    ) -> Self {
+         Self {
+             inner: Gc::new(Inner {
+                 property_table: RefCell::new(property_table),
+                 prototype: GcRefCell::new(prototype),
+                 version: Cell::new(1),
++                has_enumerable: Cell::new(has_enumerable),
+             }),
+         }
+     }
+
++    /// Whether this shape may own an enumerable property.
++    #[inline]
++    pub(crate) fn has_enumerable_property(&self) -> bool {
++        self.inner.has_enumerable.get()
++    }
++
+     /// Bumps the mutation counter, so a recorded `(address, version)` pair stops matching.
+     ///
+     /// The counter never wraps to `0`, which an inline cache reads as "shared shape".
+@@ -94,6 +118,11 @@ impl UniqueShape {
+         property_table: PropertyTableInner,
+         prototype: JsPrototype,
+     ) {
++        let has_enumerable = property_table
++            .keys
++            .iter()
++            .any(|(_, slot)| slot.attributes.contains(SlotAttributes::ENUMERABLE));
++        self.inner.has_enumerable.set(has_enumerable);
+         *self.inner.property_table.borrow_mut() = property_table;
+         *self.inner.prototype.borrow_mut() = prototype;
+         self.bump_version();
+@@ -111,8 +140,12 @@ impl UniqueShape {
+
+     /// Inserts a new property into the [`UniqueShape`].
+     pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
++        let enumerable = key.attributes.contains(SlotAttributes::ENUMERABLE);
+         let mut property_table = self.property_table().borrow_mut();
+         property_table.insert(key.property_key, key.attributes);
++        if enumerable {
++            self.inner.has_enumerable.set(true);
++        }
+         self.bump_version();
+         self.clone()
+     }
+@@ -156,7 +189,7 @@ impl UniqueShape {
+         // The new shape has its own address, and this one is left empty, so both its address
+         // and its version have to stop matching a recorded hop.
+         self.bump_version();
+-        Self::new(prototype, property_table)
++        Self::with_enumerable_flag(prototype, property_table, self.has_enumerable_property())
+     }
+
+     /// Does a property lookup on the [`UniqueShape`] returning the [`Slot`] where it's
+@@ -198,6 +231,9 @@ impl UniqueShape {
+         let index = index as usize;
+         let slot = property_table.keys[index].1;
+         let width_matches = slot.attributes.width_match(key.attributes);
++        if key.attributes.contains(SlotAttributes::ENUMERABLE) {
++            self.inner.has_enumerable.set(true);
++        }
+
+         // If property does not change type, there is no need to shift.
+         if width_matches {
+@@ -257,7 +293,11 @@ impl UniqueShape {
+
+         let prototype = self.inner.prototype.borrow_mut().take();
+         self.bump_version();
+-        let shape = Self::new(prototype, property_table);
++        let shape = Self::with_enumerable_flag(
++            prototype,
++            property_table,
++            self.has_enumerable_property(),
++        );
+
+         ChangeTransition {
+             shape: shape.into(),
+@@ -275,7 +315,7 @@ impl UniqueShape {
+         // to invalidate any pointers to this shape i.e inline caches.
+         let property_table = std::mem::take(&mut *property_table);
+         self.bump_version();
+-        Self::new(prototype, property_table)
++        Self::with_enumerable_flag(prototype, property_table, self.has_enumerable_property())
+     }
+
+     /// Gets all keys first strings then symbols in creation order.

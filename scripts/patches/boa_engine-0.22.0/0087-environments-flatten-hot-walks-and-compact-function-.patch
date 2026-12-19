@@ -1,0 +1,623 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 14:29:43 +0000
+Subject: [PATCH] environments: flatten hot walks and compact
+ function/arguments objects
+
+Walk declarative parent links directly for this/environment lookup, unroll
+common EnvironmentStack depths, fuse declarative kind dispatch in binding
+operations, compact MappedArguments and OrdinaryFunction class storage, and
+add focused environment/arguments/class regression tests.
+---
+ src/builtins/function/arguments.rs            |   8 +-
+ src/builtins/function/mod.rs                  |  62 ++++++--
+ src/builtins/function/tests.rs                |  47 ++++++
+ .../runtime/declarative/function.rs           |   4 +-
+ src/environments/runtime/declarative/mod.rs   |   8 +-
+ src/environments/runtime/declarative/tests.rs |  64 ++++++++
+ src/environments/runtime/mod.rs               | 139 ++++++++++++------
+ 7 files changed, 264 insertions(+), 68 deletions(-)
+
+diff --git a/src/builtins/function/arguments.rs b/src/builtins/function/arguments.rs
+index 4fb16db..5fd479c 100644
+--- a/src/builtins/function/arguments.rs
++++ b/src/builtins/function/arguments.rs
+@@ -82,10 +82,14 @@ impl UnmappedArguments {
+ #[derive(Debug, Clone, Trace, Finalize)]
+ pub(crate) struct MappedArguments {
+     #[unsafe_ignore_trace]
+-    binding_indices: Vec<Option<u32>>,
++    binding_indices: ThinVec<Option<u32>>,
+     environment: Gc<DeclarativeEnvironment>,
+ }
+
++// A mapped arguments object with a parameter map stays in the 64-byte Gc slab class.
++#[cfg(target_pointer_width = "32")]
++const _: () = assert!(size_of::<MappedArguments>() <= 8);
++
+ impl JsData for MappedArguments {
+     fn internal_methods(&self) -> &'static InternalObjectMethods {
+         // Without parameter aliases every exotic operation delegates
+@@ -291,7 +295,7 @@ impl MappedArguments {
+             template.create_with_indexed_properties(OrdinaryArguments, storage, indexed)
+         } else {
+             let map = MappedArguments {
+-                binding_indices: binding_indices[..range].to_vec(),
++                binding_indices: binding_indices[..range].iter().copied().collect(),
+                 environment: env.expect("mapped arguments require an environment").clone(),
+             };
+             template.create_with_indexed_properties(map, storage, indexed)
+diff --git a/src/builtins/function/mod.rs b/src/builtins/function/mod.rs
+index cf3db46..9bf5f59 100644
+--- a/src/builtins/function/mod.rs
++++ b/src/builtins/function/mod.rs
+@@ -164,6 +164,13 @@ unsafe impl Trace for ClassFieldDefinition {
+     }}
+ }
+
++/// The class-only slots of an [`OrdinaryFunction`], allocated on first use.
++#[derive(Debug, Trace, Finalize)]
++struct ClassExtras {
++    fields: ThinVec<ClassFieldDefinition>,
++    private_methods: ThinVec<(PrivateName, PrivateElement)>,
++}
++
+ /// Boa representation of a JavaScript Function Object.
+ ///
+ /// `FunctionBody` is specific to this interpreter, it will either be Rust code or JavaScript code
+@@ -187,11 +194,8 @@ pub struct OrdinaryFunction {
+     /// The [`Realm`] the function is defined in.
+     pub(crate) realm: Realm,
+
+-    /// The `[[Fields]]` internal slot.
+-    fields: ThinVec<ClassFieldDefinition>,
+-
+-    /// The `[[PrivateMethods]]` internal slot.
+-    private_methods: ThinVec<(PrivateName, PrivateElement)>,
++    /// The `[[Fields]]` and `[[PrivateMethods]]` internal slots, present only for classes.
++    class_extras: Option<Box<ClassExtras>>,
+ }
+
+ impl JsData for OrdinaryFunction {
+@@ -215,6 +219,10 @@ impl JsData for OrdinaryFunction {
+     }
+ }
+
++// On wasm32 the class-only slots stay one pointer on ordinary functions.
++#[cfg(target_pointer_width = "32")]
++const _: () = assert!(size_of::<OrdinaryFunction>() <= 36);
++
+ impl OrdinaryFunction {
+     #[inline]
+     pub(crate) fn new(
+@@ -229,8 +237,7 @@ impl OrdinaryFunction {
+             home_object: None,
+             script_or_module,
+             realm,
+-            fields: ThinVec::default(),
+-            private_methods: ThinVec::default(),
++            class_extras: None,
+         }
+     }
+
+@@ -266,8 +273,26 @@ impl OrdinaryFunction {
+     }
+
+     /// Returns the values of the `[[Fields]]` internal slot.
++    #[inline]
+     pub(crate) fn get_fields(&self) -> &[ClassFieldDefinition] {
+-        &self.fields
++        self.class_extras
++            .as_deref()
++            .map_or(&[], |extras| extras.fields.as_slice())
++    }
++
++    /// Returns whether this function has any class fields or private methods.
++    #[inline(always)]
++    pub(crate) fn has_class_elements(&self) -> bool {
++        self.class_extras.is_some()
++    }
++
++    fn class_extras_mut(&mut self) -> &mut ClassExtras {
++        self.class_extras.get_or_insert_with(|| {
++            Box::new(ClassExtras {
++                fields: ThinVec::new(),
++                private_methods: ThinVec::new(),
++            })
++        })
+     }
+
+     /// Pushes a value to the `[[Fields]]` internal slot if present.
+@@ -277,23 +302,31 @@ impl OrdinaryFunction {
+         value: JsFunction,
+         function_name: Option<PropertyKey>,
+     ) {
+-        self.fields
++        self.class_extras_mut()
++            .fields
+             .push(ClassFieldDefinition::Public(key, value, function_name));
+     }
+
+     /// Pushes a private value to the `[[Fields]]` internal slot if present.
+     pub(crate) fn push_field_private(&mut self, name: PrivateName, value: JsFunction) {
+-        self.fields.push(ClassFieldDefinition::Private(name, value));
++        self.class_extras_mut()
++            .fields
++            .push(ClassFieldDefinition::Private(name, value));
+     }
+
+     /// Returns the values of the `[[PrivateMethods]]` internal slot.
++    #[inline]
+     pub(crate) fn get_private_methods(&self) -> &[(PrivateName, PrivateElement)] {
+-        &self.private_methods
++        self.class_extras
++            .as_deref()
++            .map_or(&[], |extras| extras.private_methods.as_slice())
+     }
+
+     /// Pushes a private method to the `[[PrivateMethods]]` internal slot if present.
+     pub(crate) fn push_private_method(&mut self, name: PrivateName, method: PrivateElement) {
+-        self.private_methods.push((name, method));
++        self.class_extras_mut()
++            .private_methods
++            .push((name, method));
+     }
+
+     /// Gets the `Realm` from where this function originates.
+@@ -3329,7 +3362,7 @@ mod simple_construct {
+         context: &mut Context,
+     ) -> bool {
+         let code = &function.code;
+-        if !function.get_fields().is_empty() || !function.get_private_methods().is_empty() {
++        if function.has_class_elements() {
+             code.set_simple_construct_state(2);
+             return false;
+         }
+@@ -3423,8 +3456,7 @@ fn function_construct_borrowed(
+     let code_flags = function.code.flags.get();
+     // 9. Perform ? InitializeInstanceElements(thisArgument, F) only matters when the
+     //    constructor actually has fields or private methods to install.
+-    let has_instance_elements =
+-        !function.get_fields().is_empty() | !function.get_private_methods().is_empty();
++    let has_instance_elements = function.has_class_elements();
+
+     // The common constructor: a base function with no class elements and no named function
+     // expression binding. It only creates the instance, pushes the frame and installs `this`.
+diff --git a/src/builtins/function/tests.rs b/src/builtins/function/tests.rs
+index 4f131f9..d70e3f5 100644
+--- a/src/builtins/function/tests.rs
++++ b/src/builtins/function/tests.rs
+@@ -910,6 +910,53 @@ fn ordinary_arguments_marker_keeps_brand_and_mapping_semantics() {
+     )]);
+ }
+
++#[test]
++fn mapped_arguments_compact_storage_preserves_mapping_and_delete() {
++    run_test_actions([TestAction::assert_eq(
++        r#"
++        (function () {
++            function mapped(a, b, c) {
++                arguments[1] = 9;
++                const mappedValue = b;
++                delete arguments[2];
++                arguments[2] = 12;
++                return [a, mappedValue, arguments.length, 2 in arguments, arguments[2], c].join(":");
++            }
++            function duplicate(a, a) { arguments[1] = 4; return a; }
++            function strict(a) { "use strict"; arguments[0] = 5; return a + ":" + arguments[0]; }
++            return mapped(1, 2, 3) === "1:9:3:true:12:3"
++                && duplicate(1, 2) === 4
++                && strict(1) === "1:5";
++        })()
++        "#,
++        true,
++    )]);
++}
++
++#[test]
++fn class_extras_cover_fields_and_private_methods_for_plain_functions_too() {
++    run_test_actions([TestAction::assert_eq(
++        r#"
++        (function () {
++            class Base {
++                constructor(v) { this.v = v; }
++            }
++            class Derived extends Base {
++                field = 2;
++                #secret = 3;
++                #method() { return this.#secret + 1; }
++                read() { return this.v + this.field + this.#method(); }
++                static peek(o) { return o.#secret; }
++            }
++            function plain(x) { return x + 1; }
++            const value = new Derived(4);
++            return value.read() === 10 && Derived.peek(value) === 3 && plain(2) === 3;
++        })()
++        "#,
++        true,
++    )]);
++}
++
+ #[test]
+ fn instanceof_fast_path_and_negative_controls() {
+     run_test_actions([TestAction::assert_eq(
+diff --git a/src/environments/runtime/declarative/function.rs b/src/environments/runtime/declarative/function.rs
+index 81e1d24..ba1ae02 100644
+--- a/src/environments/runtime/declarative/function.rs
++++ b/src/environments/runtime/declarative/function.rs
+@@ -132,7 +132,7 @@ impl FunctionEnvironment {
+     /// Returns whether the binding at `index` holds a value without cloning it.
+     /// Panics if the binding index is out of range.
+     #[inline(always)]
+-    pub(super) fn is_initialized(&self, index: u32) -> bool {
++    pub(crate) fn is_initialized(&self, index: u32) -> bool {
+         let borrow = self.bindings.borrow();
+         match borrow.get(index as usize) {
+             Some(slot) => slot.is_initialized(),
+@@ -145,7 +145,7 @@ impl FunctionEnvironment {
+
+     /// Sets the binding only when it is uninitialized or deleted.
+     #[inline(always)]
+-    pub(super) fn set_if_uninitialized(&self, index: u32, value: JsValue) {
++    pub(crate) fn set_if_uninitialized(&self, index: u32, value: JsValue) {
+         let mut borrow = match self.bindings.try_borrow_mut() {
+             Ok(borrow) => borrow,
+             Err(_) => {
+diff --git a/src/environments/runtime/declarative/mod.rs b/src/environments/runtime/declarative/mod.rs
+index 06d5b56..a6e03cf 100644
+--- a/src/environments/runtime/declarative/mod.rs
++++ b/src/environments/runtime/declarative/mod.rs
+@@ -104,7 +104,7 @@ impl LexicalEnvironment {
+     /// Returns whether the binding at `index` holds a value without cloning it.
+     /// Panics if the binding index is out of range.
+     #[inline(always)]
+-    fn is_initialized(&self, index: u32) -> bool {
++    pub(crate) fn is_initialized(&self, index: u32) -> bool {
+         let borrow = self.bindings.borrow();
+         let result = match &*borrow {
+             LexicalBindings::Empty => None,
+@@ -133,7 +133,7 @@ impl LexicalEnvironment {
+
+     /// Sets the binding only when it is uninitialized.
+     #[inline(always)]
+-    fn set_if_uninitialized(&self, index: u32, value: JsValue) {
++    pub(crate) fn set_if_uninitialized(&self, index: u32, value: JsValue) {
+         let mut borrow = match self.bindings.try_borrow_mut() {
+             Ok(borrow) => borrow,
+             Err(_) => {
+@@ -440,7 +440,7 @@ impl SmallFunctionEnvironment {
+     /// Returns whether the binding at `index` holds a value without cloning it.
+     /// Panics if the binding index is out of range.
+     #[inline(always)]
+-    fn is_initialized(&self, index: u32) -> bool {
++    pub(crate) fn is_initialized(&self, index: u32) -> bool {
+         let borrow = self.bindings.borrow();
+         let result = match &*borrow {
+             SmallFunctionBindings::One(slots) => (index == 0).then(|| slots[0].is_some()),
+@@ -459,7 +459,7 @@ impl SmallFunctionEnvironment {
+
+     /// Sets the binding only when it is uninitialized or deleted.
+     #[inline(always)]
+-    fn set_if_uninitialized(&self, index: u32, value: JsValue) {
++    pub(crate) fn set_if_uninitialized(&self, index: u32, value: JsValue) {
+         let mut borrow = match self.bindings.try_borrow_mut() {
+             Ok(borrow) => borrow,
+             Err(_) => {
+diff --git a/src/environments/runtime/declarative/tests.rs b/src/environments/runtime/declarative/tests.rs
+index e328349..bfdc750 100644
+--- a/src/environments/runtime/declarative/tests.rs
++++ b/src/environments/runtime/declarative/tests.rs
+@@ -382,6 +382,70 @@ fn nested_class_private_environment_pops_without_leaking() {
+     )]);
+ }
+
++#[test]
++fn this_binding_skips_object_environments_in_arrow_closures() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (function() {
++                const holder = {
++                    value: 7,
++                    make() {
++                        with ({ value: 99 }) {
++                            const arrow = () => this.value;
++                            return arrow();
++                        }
++                    },
++                };
++                const other = { value: 5, make() { with ({}) { return (() => this.value)(); } } };
++                return holder.make() === 7 && other.make() === 5;
++            })()
++        "#},
++        true,
++    )]);
++}
++
++#[test]
++fn eval_var_in_with_poisons_the_function_scope_across_object_environments() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (function() {
++                function probe() {
++                    var kept = 1;
++                    with ({ outer: 5 }) {
++                        eval("var added = 2;");
++                        return kept + added + outer;
++                    }
++                }
++                return probe() === 8 && typeof added === "undefined";
++            })()
++        "#},
++        true,
++    )]);
++}
++
++#[test]
++fn binding_dispatch_preserves_global_object_and_tdz_semantics() {
++    run_test_actions([TestAction::assert_eq(
++        indoc! {r#"
++            (function() {
++                let tdz = false;
++                try { (() => { const x = x + 1; })(); } catch (e) {
++                    tdz = e instanceof ReferenceError;
++                }
++                function one(a) { return (() => a)(); }
++                function two(a, b) { return (() => a + b)(); }
++                var globalName = 4;
++                const object = { value: 10 };
++                with (object) { value = object.value + 1; }
++                const globalOk = (() => { globalName = 6; return globalName; })() === 6;
++                return tdz && one(3) === 3 && two(2, 3) === 5
++                    && object.value === 11 && globalOk;
++            })()
++        "#},
++        true,
++    )]);
++}
++
+ #[test]
+ fn private_name_descriptions_cover_direct_eval() {
+     run_test_actions([TestAction::assert_eq(
+diff --git a/src/environments/runtime/mod.rs b/src/environments/runtime/mod.rs
+index 94033e2..8db2b8f 100644
+--- a/src/environments/runtime/mod.rs
++++ b/src/environments/runtime/mod.rs
+@@ -160,12 +160,12 @@ impl EnvironmentStack {
+
+     /// Gets the next outer function environment.
+     pub(crate) fn outer_function_environment(&self) -> Option<(Gc<DeclarativeEnvironment>, Scope)> {
+-        for (env, _) in self.iter_from_tip() {
+-            if let Some(decl) = env.as_declarative()
+-                && let Some(function_env) = decl.kind().as_function()
+-            {
++        let mut current = self.tip.as_ref();
++        while let Some(decl) = current {
++            if let Some(function_env) = decl.kind().as_function() {
+                 return Some((decl.clone(), function_env.compile().clone()));
+             }
++            current = decl.parent();
+         }
+         None
+     }
+@@ -203,6 +203,8 @@ impl EnvironmentStack {
+             0 => Some(current),
+             1 => current.parent(),
+             2 => current.parent()?.parent(),
++            3 => current.parent()?.parent()?.parent(),
++            4 => current.parent()?.parent()?.parent()?.parent(),
+             steps => {
+                 let mut current = current;
+                 for _ in 0..steps {
+@@ -264,10 +266,12 @@ impl EnvironmentStack {
+         &'a self,
+         global: &'a Gc<DeclarativeEnvironment>,
+     ) -> &'a DeclarativeEnvironmentKind {
+-        for (env, _) in self.iter_from_tip() {
+-            if let Some(decl) = env.as_declarative().filter(|decl| decl.has_this_binding()) {
++        let mut current = self.tip.as_ref();
++        while let Some(decl) = current {
++            if decl.has_this_binding() {
+                 return decl.kind();
+             }
++            current = decl.parent();
+         }
+
+         global.kind()
+@@ -283,12 +287,12 @@ impl EnvironmentStack {
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-function-environment-records-getthisbinding
+     pub(crate) fn get_this_binding(&self) -> JsResult<Option<JsValue>> {
+-        for (env, _) in self.iter_from_tip() {
+-            if let Environment::Declarative(decl) = env
+-                && let Some(this) = decl.get_this_binding()?
+-            {
++        let mut current = self.tip.as_ref();
++        while let Some(decl) = current {
++            if let Some(this) = decl.get_this_binding()? {
+                 return Ok(Some(this));
+             }
++            current = decl.parent();
+         }
+
+         Ok(None)
+@@ -413,13 +417,15 @@ impl EnvironmentStack {
+     /// Mark that there may be added bindings from the current environment to the next function
+     /// environment.
+     pub(crate) fn poison_until_last_function(&mut self, global: &Gc<DeclarativeEnvironment>) {
+-        for (env, _) in self.iter_from_tip() {
+-            if let Some(decl) = env.as_declarative() {
+-                decl.poison();
+-                if decl.is_function() {
++        let mut current = self.tip.as_ref();
++        while let Some(env) = current {
++            if !env.is_object() {
++                env.poison();
++                if env.is_function() {
+                     return;
+                 }
+             }
++            current = env.parent();
+         }
+         global.poison();
+     }
+@@ -438,12 +444,20 @@ impl EnvironmentStack {
+     ) {
+         let env = match environment {
+             BindingLocatorScope::Stack(index) => match self.get_raw(index as usize) {
+-                Some(env) if !env.is_object() => env,
+-                _ => environment_not_declarative(),
++                Some(env) => env,
++                None => environment_not_declarative(),
+             },
+             BindingLocatorScope::GlobalObject | BindingLocatorScope::GlobalDeclarative => global,
+         };
+-        env.set(binding_index, value);
++        match env.kind() {
++            DeclarativeEnvironmentKind::Function(inner) => inner.set(binding_index, value),
++            DeclarativeEnvironmentKind::SmallFunction(inner) => inner.set(binding_index, value),
++            DeclarativeEnvironmentKind::Lexical(inner) => inner.set(binding_index, value),
++            DeclarativeEnvironmentKind::Object(_) => environment_not_declarative(),
++            DeclarativeEnvironmentKind::Global(_) | DeclarativeEnvironmentKind::Module(_) => {
++                env.set(binding_index, value);
++            }
++        }
+     }
+
+     /// Set the value of a binding if it is uninitialized.
+@@ -460,12 +474,26 @@ impl EnvironmentStack {
+     ) {
+         let env = match environment {
+             BindingLocatorScope::Stack(index) => match self.get_raw(index as usize) {
+-                Some(env) if !env.is_object() => env,
+-                _ => environment_not_declarative(),
++                Some(env) => env,
++                None => environment_not_declarative(),
+             },
+             BindingLocatorScope::GlobalObject | BindingLocatorScope::GlobalDeclarative => global,
+         };
+-        env.set_if_uninitialized(binding_index, value);
++        match env.kind() {
++            DeclarativeEnvironmentKind::Function(inner) => {
++                inner.set_if_uninitialized(binding_index, value);
++            }
++            DeclarativeEnvironmentKind::SmallFunction(inner) => {
++                inner.set_if_uninitialized(binding_index, value);
++            }
++            DeclarativeEnvironmentKind::Lexical(inner) => {
++                inner.set_if_uninitialized(binding_index, value);
++            }
++            DeclarativeEnvironmentKind::Object(_) => environment_not_declarative(),
++            DeclarativeEnvironmentKind::Global(_) | DeclarativeEnvironmentKind::Module(_) => {
++                env.set_if_uninitialized(binding_index, value);
++            }
++        }
+     }
+
+     /// Push a private environment to the private environment stack.
+@@ -518,8 +546,14 @@ impl EnvironmentStack {
+
+     /// Indicate if the current environment stack has an object environment.
+     pub(crate) fn has_object_environment(&self) -> bool {
+-        self.iter_from_tip()
+-            .any(|(env, _)| matches!(env, Environment::Object(_)))
++        let mut current = self.tip.as_ref();
++        while let Some(env) = current {
++            if env.is_object() {
++                return true;
++            }
++            current = env.parent();
++        }
++        false
+     }
+
+     /// Create an `EnvironmentStack` snapshot suitable for storing in a closure.
+@@ -747,12 +781,20 @@ impl Context {
+                 let Some(env) = self.vm.frame().environments.get_raw(index as usize) else {
+                     environment_index_out_of_range();
+                 };
+-                if let Some(obj) = env.as_object() {
+-                    let key = locator.name().clone();
+-                    let obj = obj.clone();
+-                    self.object_has_property(obj, key)
+-                } else {
+-                    Ok(env.is_initialized(locator.binding_index()))
++                let binding = locator.binding_index();
++                match env.kind() {
++                    DeclarativeEnvironmentKind::Function(inner) => Ok(inner.is_initialized(binding)),
++                    DeclarativeEnvironmentKind::SmallFunction(inner) => {
++                        Ok(inner.is_initialized(binding))
++                    }
++                    DeclarativeEnvironmentKind::Lexical(inner) => Ok(inner.is_initialized(binding)),
++                    DeclarativeEnvironmentKind::Object(obj) => {
++                        let key = locator.name().clone();
++                        let obj = obj.clone();
++                        self.object_has_property(obj, key)
++                    }
++                    DeclarativeEnvironmentKind::Global(_)
++                    | DeclarativeEnvironmentKind::Module(_) => Ok(env.is_initialized(binding)),
+                 }
+             }
+         }
+@@ -770,10 +812,15 @@ impl Context {
+     #[inline(always)]
+     pub(crate) fn stack_declarative_is_initialized(&self, index: u32, binding: u32) -> Option<bool> {
+         let env = self.vm.frame().environments.get_raw(index as usize)?;
+-        if env.is_object() {
+-            return None;
++        match env.kind() {
++            DeclarativeEnvironmentKind::Function(inner) => Some(inner.is_initialized(binding)),
++            DeclarativeEnvironmentKind::SmallFunction(inner) => Some(inner.is_initialized(binding)),
++            DeclarativeEnvironmentKind::Lexical(inner) => Some(inner.is_initialized(binding)),
++            DeclarativeEnvironmentKind::Object(_) => None,
++            DeclarativeEnvironmentKind::Global(_) | DeclarativeEnvironmentKind::Module(_) => {
++                Some(env.is_initialized(binding))
++            }
+         }
+-        Some(env.is_initialized(binding))
+     }
+
+     #[inline]
+@@ -848,15 +895,11 @@ impl Context {
+         let Some(env) = self.vm.frame().environments.get_raw(index as usize) else {
+             return self.get_binding_live_cold(locator);
+         };
+-        let fast = match env.kind() {
+-            DeclarativeEnvironmentKind::Function(inner) => Some(inner.get(binding)),
+-            DeclarativeEnvironmentKind::SmallFunction(inner) => Some(inner.get(binding)),
+-            DeclarativeEnvironmentKind::Lexical(inner) => Some(inner.get(binding)),
+-            _ => None,
+-        };
+-        match fast {
+-            Some(value) => Ok(value),
+-            None => self.get_binding_live_cold(locator),
++        match env.kind() {
++            DeclarativeEnvironmentKind::Function(inner) => Ok(inner.get(binding)),
++            DeclarativeEnvironmentKind::SmallFunction(inner) => Ok(inner.get(binding)),
++            DeclarativeEnvironmentKind::Lexical(inner) => Ok(inner.get(binding)),
++            _ => self.get_binding_live_cold(locator),
+         }
+     }
+
+@@ -909,11 +952,17 @@ impl Context {
+                 let Some(decl) = self.vm.frame().environments.get_raw(index as usize) else {
+                     environment_index_out_of_range();
+                 };
+-                if let Some(obj) = decl.as_object() {
+-                    let object = obj.clone();
+-                    self.set_object_binding(object, locator, value, strict)?;
+-                } else {
+-                    decl.set(locator.binding_index(), value);
++                let binding = locator.binding_index();
++                match decl.kind() {
++                    DeclarativeEnvironmentKind::Function(inner) => inner.set(binding, value),
++                    DeclarativeEnvironmentKind::SmallFunction(inner) => inner.set(binding, value),
++                    DeclarativeEnvironmentKind::Lexical(inner) => inner.set(binding, value),
++                    DeclarativeEnvironmentKind::Object(obj) => {
++                        let object = obj.clone();
++                        self.set_object_binding(object, locator, value, strict)?;
++                    }
++                    DeclarativeEnvironmentKind::Global(_)
++                    | DeclarativeEnvironmentKind::Module(_) => decl.set(binding, value),
+                 }
+             }
+             BindingLocatorScope::GlobalDeclarative => {

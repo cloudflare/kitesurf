@@ -1,0 +1,880 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 14:22:41 +0000
+Subject: [PATCH] builtins: cache JSON stringify shapes and streamline
+ array/regexp paths
+
+Cache validated object/array shape plans and prequoted keys for repeated
+JSON.stringify inputs, remove duplicate comparator validation and temporary
+copies in Array.sort paths, and use range-only matching for non-global
+literal RegExp replacements.
+---
+ src/builtins/array/mod.rs            | 260 +++++++++++----------------
+ src/builtins/array/sort_plan.rs      |   7 +-
+ src/builtins/json/mod.rs             |  59 +++++-
+ src/builtins/json/stringify_cache.rs | 221 +++++++++++++++++++++++
+ src/builtins/json/tests.rs           | 109 +++++++++++
+ src/builtins/regexp/mod.rs           |   8 +-
+ 6 files changed, 493 insertions(+), 171 deletions(-)
+ create mode 100644 src/builtins/json/stringify_cache.rs
+
+diff --git a/src/builtins/array/mod.rs b/src/builtins/array/mod.rs
+index 8bcf230..2e1b0b7 100644
+--- a/src/builtins/array/mod.rs
++++ b/src/builtins/array/mod.rs
+@@ -2429,62 +2429,33 @@ fn sort_dense_default(array: &JsObject, len: usize) -> JsResult<Option<JsValue>>
+ /// or `b - a`; `None` keeps the caller on the snapshot path.
+ #[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
+ #[inline(never)]
+-fn sort_dense_numeric_i32(
+-    array: &JsObject,
+-    len: usize,
+-    comparefn: &JsObject,
+-    descending: bool,
+-    context: &mut Context,
+-) -> JsResult<Option<JsValue>> {
+-    let pair = {
+-        let borrowed = array.borrow();
+-        if !borrowed.extensible() {
+-            return Ok(None);
+-        }
+-        let properties = borrowed.properties();
+-        let Some((_, length)) = writable_own_length(properties) else {
+-            return Ok(None);
+-        };
+-        if length as usize != len {
+-            return Ok(None);
+-        }
+-        let IndexedProperties::DenseI32(elements) = &*properties.indexed_properties else {
+-            return Ok(None);
+-        };
+-        if len < 2 || elements.len() != len {
+-            return Ok(None);
+-        }
+-        (JsValue::from(elements[0]), JsValue::from(elements[1]))
++fn sort_dense_numeric_i32(array: &JsObject, len: usize, descending: bool) -> Option<JsValue> {
++    let mut borrowed = array.borrow_mut();
++    if !borrowed.extensible() {
++        return None;
++    }
++    let properties = borrowed.properties_mut();
++    let Some((_, length)) = writable_own_length(properties) else {
++        return None;
+     };
+-    // The generic path calls the comparator once before its numeric fast path skips it.
+-    let _ = compare_array_elements(&pair.0, &pair.1, Some(comparefn), context)?;
++    if length as usize != len {
++        return None;
++    }
++    let IndexedProperties::DenseI32(elements) = &mut *properties.indexed_properties else {
++        return None;
++    };
++    if len < 2 || elements.len() != len {
++        return None;
++    }
++    if descending {
++        elements.sort_unstable_by(|a, b| b.cmp(a));
++    } else {
++        elements.sort_unstable_by(|a, b| a.cmp(b));
++    }
+     #[cfg(test)]
+     NUMERIC_SORT_HITS.with(|hits| hits.set(hits.get() | if descending { 2 } else { 1 }));
+-    {
+-        let mut borrowed = array.borrow_mut();
+-        if !borrowed.extensible() {
+-            return Ok(None);
+-        }
+-        let properties = borrowed.properties_mut();
+-        let Some((_, length)) = writable_own_length(properties) else {
+-            return Ok(None);
+-        };
+-        if length as usize != len {
+-            return Ok(None);
+-        }
+-        let IndexedProperties::DenseI32(elements) = &mut *properties.indexed_properties else {
+-            return Ok(None);
+-        };
+-        if elements.len() != len {
+-            return Ok(None);
+-        }
+-        if descending {
+-            elements.sort_unstable_by(|a, b| b.cmp(a));
+-        } else {
+-            elements.sort_unstable_by(|a, b| a.cmp(b));
+-        }
+-    }
+-    Ok(Some(array.clone().into()))
++    drop(borrowed);
++    Some(array.clone().into())
+ }
+
+ /// Kitesurf: recognizes `return a < b ? -1 : a > b ? 1 : 0` from bytecode.
+@@ -2582,57 +2553,30 @@ fn string_comparator(cmp: &JsObject) -> bool {
+ /// Kitesurf: sort a dense all-string array in place for a proven string comparator.
+ #[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
+ #[inline(never)]
+-fn sort_dense_strings(
+-    array: &JsObject,
+-    len: usize,
+-    comparefn: &JsObject,
+-    context: &mut Context,
+-) -> JsResult<Option<JsValue>> {
+-    let pair = {
+-        let borrowed = array.borrow();
+-        if !borrowed.extensible() {
+-            return Ok(None);
+-        }
+-        let properties = borrowed.properties();
+-        let Some((_, length)) = writable_own_length(properties) else {
+-            return Ok(None);
+-        };
+-        if length as usize != len {
+-            return Ok(None);
+-        }
+-        let IndexedProperties::DenseElement(elements) = &*properties.indexed_properties else {
+-            return Ok(None);
+-        };
+-        if len < 2 || elements.len() != len || !elements.iter().all(JsValue::is_string) {
+-            return Ok(None);
+-        }
+-        (elements[0].clone(), elements[1].clone())
++fn sort_dense_strings(array: &JsObject, len: usize) -> Option<JsValue> {
++    let mut borrowed = array.borrow_mut();
++    if !borrowed.extensible() {
++        return None;
++    }
++    let properties = borrowed.properties_mut();
++    let Some((_, length)) = writable_own_length(properties) else {
++        return None;
+     };
+-    let _ = compare_array_elements(&pair.0, &pair.1, Some(comparefn), context)?;
+-    {
+-        let mut borrowed = array.borrow_mut();
+-        if !borrowed.extensible() {
+-            return Ok(None);
+-        }
+-        let properties = borrowed.properties_mut();
+-        let Some((_, length)) = writable_own_length(properties) else {
+-            return Ok(None);
+-        };
+-        if length as usize != len {
+-            return Ok(None);
+-        }
+-        let IndexedProperties::DenseElement(elements) = &mut *properties.indexed_properties else {
+-            return Ok(None);
+-        };
+-        if elements.len() != len || !elements.iter().all(JsValue::is_string) {
+-            return Ok(None);
+-        }
+-        sort_compact(elements, |a, b| {
+-            a.with_string(|x| b.with_string(|y| x.cmp(y)).unwrap_or(Ordering::Equal))
+-                .unwrap_or(Ordering::Equal)
+-        });
++    if length as usize != len {
++        return None;
+     }
+-    Ok(Some(array.clone().into()))
++    let IndexedProperties::DenseElement(elements) = &mut *properties.indexed_properties else {
++        return None;
++    };
++    if len < 2 || elements.len() != len || !elements.iter().all(JsValue::is_string) {
++        return None;
++    }
++    sort_compact(elements, |a, b| {
++        a.with_string(|x| b.with_string(|y| x.cmp(y)).unwrap_or(Ordering::Equal))
++            .unwrap_or(Ordering::Equal)
++    });
++    drop(borrowed);
++    Some(array.clone().into())
+ }
+
+ /// Kitesurf: recognizes `return a - b` and `return b - a`, including arrow bodies.
+@@ -2698,41 +2642,32 @@ fn sort_numeric_comparator(cmp: &JsObject) -> Option<bool> {
+     }
+ }
+
+-/// Kitesurf: extract property keys and run the comparator once on the first pair.
++/// Kitesurf: extract property keys for a proven property comparator plan.
+ #[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
+ #[inline(never)]
+ fn sort_dense_property_keys(
+     array: &JsObject,
+     len: usize,
+     plan: &sort_plan::SortPlan,
+-    comparefn: &JsObject,
+-    context: &mut Context,
+-) -> JsResult<Option<Vec<sort_plan::StageKey>>> {
+-    let (keys, first, second) = {
+-        let borrowed = array.borrow();
+-        if !borrowed.extensible() {
+-            return Ok(None);
+-        }
+-        let properties = borrowed.properties();
+-        let Some((_, length)) = writable_own_length(properties) else {
+-            return Ok(None);
+-        };
+-        if length as usize != len {
+-            return Ok(None);
+-        }
+-        let IndexedProperties::DenseElement(elements) = &*properties.indexed_properties else {
+-            return Ok(None);
+-        };
+-        if len < 2 || elements.len() != len {
+-            return Ok(None);
+-        }
+-        let Some(keys) = plan.extract(elements) else {
+-            return Ok(None);
+-        };
+-        (keys, elements[0].clone(), elements[1].clone())
++) -> Option<Vec<sort_plan::StageKey>> {
++    let borrowed = array.borrow();
++    if !borrowed.extensible() {
++        return None;
++    }
++    let properties = borrowed.properties();
++    let Some((_, length)) = writable_own_length(properties) else {
++        return None;
+     };
+-    let _ = compare_array_elements(&first, &second, Some(comparefn), context)?;
+-    Ok(Some(keys))
++    if length as usize != len {
++        return None;
++    }
++    let IndexedProperties::DenseElement(elements) = &*properties.indexed_properties else {
++        return None;
++    };
++    if len < 2 || elements.len() != len {
++        return None;
++    }
++    plan.extract(elements)
+ }
+
+ /// Kitesurf: write the property-sorted entries back into the dense array.
+@@ -2761,14 +2696,36 @@ fn sort_dense_property_write(
+     if elements.len() != len || keys.len() != len {
+         return false;
+     }
+-    let mut values: Vec<JsValue> = elements.iter_mut().map(std::mem::take).collect();
+     let order = sort_plan::sort_keyed_indices(&keys, plan);
+-    for (slot, index) in elements.iter_mut().zip(order) {
+-        *slot = std::mem::take(&mut values[index as usize]);
+-    }
++    apply_dense_order(elements, order);
+     true
+ }
+
++/// Kitesurf: permute `items` so new `i` receives the old `order[i]` in place.
++fn apply_dense_order<T: Default>(items: &mut [T], mut order: Vec<u32>) {
++    for start in 0..items.len() {
++        let first = order[start];
++        if first == u32::MAX || first as usize == start {
++            continue;
++        }
++        let carry = std::mem::take(&mut items[start]);
++        let mut pos = start;
++        let mut src = first as usize;
++        loop {
++            order[pos] = u32::MAX;
++            if src == start {
++                items[pos] = carry;
++                break;
++            }
++            let next = order[src] as usize;
++            items[pos] = std::mem::take(&mut items[src]);
++            pos = src;
++            src = next;
++        }
++        order[pos] = u32::MAX;
++    }
++}
++
+ /// Kitesurf: sort a dense array of objects by a proven property comparator's extracted keys.
+ #[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
+ #[inline(never)]
+@@ -2776,45 +2733,36 @@ fn sort_dense_property(
+     array: &JsObject,
+     len: usize,
+     plan: &sort_plan::SortPlan,
+-    comparefn: &JsObject,
+-    context: &mut Context,
+-) -> JsResult<Option<JsValue>> {
+-    let Some(keys) = sort_dense_property_keys(array, len, plan, comparefn, context)? else {
+-        return Ok(None);
+-    };
++) -> Option<JsValue> {
++    let keys = sort_dense_property_keys(array, len, plan)?;
+     if !sort_dense_property_write(array, len, plan, keys) {
+-        return Ok(None);
++        return None;
+     }
+     #[cfg(test)]
+     PROPERTY_SORT_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
+-    Ok(Some(array.clone().into()))
++    Some(array.clone().into())
+ }
+
+ /// Kitesurf: dispatch `sort`'s proven-pure comparators before the snapshot path.
+ #[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
+ #[inline(never)]
+-fn sort_dense_proven(
+-    array: &JsObject,
+-    len: usize,
+-    comparefn: &JsObject,
+-    context: &mut Context,
+-) -> JsResult<Option<JsValue>> {
++fn sort_dense_proven(array: &JsObject, len: usize, comparefn: &JsObject) -> Option<JsValue> {
+     if let Some(descending) = sort_numeric_comparator(comparefn)
+-        && let Some(result) = sort_dense_numeric_i32(array, len, comparefn, descending, context)?
++        && let Some(result) = sort_dense_numeric_i32(array, len, descending)
+     {
+-        return Ok(Some(result));
++        return Some(result);
+     }
+     if string_comparator(comparefn)
+-        && let Some(result) = sort_dense_strings(array, len, comparefn, context)?
++        && let Some(result) = sort_dense_strings(array, len)
+     {
+-        return Ok(Some(result));
++        return Some(result);
+     }
+     if let Some(plan) = sort_plan::SortPlan::from_comparator(comparefn)
+-        && let Some(result) = sort_dense_property(array, len, &plan, comparefn, context)?
++        && let Some(result) = sort_dense_property(array, len, &plan)
+     {
+-        return Ok(Some(result));
++        return Some(result);
+     }
+-    Ok(None)
++    None
+ }
+
+ /// Kitesurf: sort a dense array with a comparator, then write the snapshot back in one borrow.
+@@ -2826,7 +2774,7 @@ fn sort_dense_compare(
+     context: &mut Context,
+ ) -> JsResult<Option<JsValue>> {
+     #[cfg(not(any(feature = "fuzz", feature = "trace", feature = "native-backtrace")))]
+-    if let Some(result) = sort_dense_proven(array, len, comparefn, context)? {
++    if let Some(result) = sort_dense_proven(array, len, comparefn) {
+         return Ok(Some(result));
+     }
+     let mut sorted = {
+diff --git a/src/builtins/array/sort_plan.rs b/src/builtins/array/sort_plan.rs
+index ff820f1..c016025 100644
+--- a/src/builtins/array/sort_plan.rs
++++ b/src/builtins/array/sort_plan.rs
+@@ -746,12 +746,7 @@ fn read_data_prop(object: &JsObject, key: &PropertyKey) -> Option<JsValue> {
+ pub(super) fn sort_keyed_indices(keys: &[StageKey], plan: &SortPlan) -> Vec<u32> {
+     let mut order: Vec<u32> = (0..keys.len() as u32).collect();
+     super::sort_compact(&mut order, |&x, &y| {
+-        let ordering = plan.compare(&keys[x as usize], &keys[y as usize]);
+-        if ordering == Ordering::Equal {
+-            x.cmp(&y)
+-        } else {
+-            ordering
+-        }
++        plan.compare(&keys[x as usize], &keys[y as usize])
+     });
+     order
+ }
+diff --git a/src/builtins/json/mod.rs b/src/builtins/json/mod.rs
+index 129f39f..49fe35b 100644
+--- a/src/builtins/json/mod.rs
++++ b/src/builtins/json/mod.rs
+@@ -59,9 +59,12 @@ const fn to_hex_digit(val: u16) -> u16 {
+     }
+ }
+
++mod stringify_cache;
+ #[cfg(test)]
+ mod tests;
+
++use stringify_cache::{FastProtos, StringifyCache};
++
+ /// Maximum number of distinct object keys one `JSON.parse` call keeps in its key cache.
+ ///
+ /// The cache lets repeated keys (an array of records with the same shape) share one `JsString`;
+@@ -3989,11 +3992,25 @@ struct FastJsonProtos {
+     array_proto_addr: usize,
+     array_template_shape_addr: Option<usize>,
+     array_proto_ok: bool,
++    cache: StringifyCache,
+ }
+
+ impl FastJsonProtos {
+     #[inline(never)]
+-    fn new(context: &Context) -> Option<Self> {
++    fn new(context: &mut Context) -> Option<Self> {
++        let cache = StringifyCache::for_context(context);
++        if let Some(data) = cache.protos(context) {
++            return Self::from_data(data, cache);
++        }
++        let data = Self::compute(context);
++        cache.remember_protos(context, data);
++        Self::from_data(data, cache)
++    }
++
++    /// Rebuilds the prototype state when the cached shapes changed.
++    #[cold]
++    #[inline(never)]
++    fn compute(context: &Context) -> Option<FastProtos> {
+         let to_json = PropertyKey::String(js_string!("toJSON"));
+         let intrinsics = context.intrinsics();
+         let object_proto = intrinsics.constructors().object().prototype_ref();
+@@ -4009,13 +4026,24 @@ impl FastJsonProtos {
+             .prototype_ref()
+             .is_some_and(|prototype| json_object_addr(prototype) == array_proto_addr)
+             .then(|| array_template.to_addr_usize());
+-        Some(Self {
++        Some(FastProtos {
+             object_proto_addr: json_object_addr(object_proto),
+             array_proto_addr,
+             array_template_shape_addr,
+             array_proto_ok,
+         })
+     }
++
++    fn from_data(data: Option<FastProtos>, cache: StringifyCache) -> Option<Self> {
++        let data = data?;
++        Some(Self {
++            object_proto_addr: data.object_proto_addr,
++            array_proto_addr: data.array_proto_addr,
++            array_template_shape_addr: data.array_template_shape_addr,
++            array_proto_ok: data.array_proto_ok,
++            cache,
++        })
++    }
+ }
+
+ /// Result of one fast direct-buffer value write.
+@@ -4130,6 +4158,27 @@ fn write_fast_json_object(
+     if !prototype_ok {
+         return false;
+     }
++    if let Some(plan) = protos.cache.plan_for(shared) {
++        out.push(b'{');
++        let mut partial = 0usize;
++        for key in plan.keys() {
++            let Some(stored) = properties.storage.get(key.slot as usize) else {
++                return false;
++            };
++            let mark = out.len();
++            if partial > 0 {
++                out.push(b',');
++            }
++            out.extend_from_slice(plan.text(*key));
++            match write_fast_json_value(out, ancestors, protos, stored) {
++                FastJsonWrite::Written => partial += 1,
++                FastJsonWrite::Omitted => out.truncate(mark),
++                FastJsonWrite::Unsupported => return false,
++            }
++        }
++        out.push(b'}');
++        return true;
++    }
+     let table = shared.property_table().inner().borrow();
+     let count = (shared.property_count() as usize).min(table.keys.len());
+     let keys = &table.keys[..count];
+@@ -4303,7 +4352,7 @@ fn try_fast_stringify_primitive(value: &JsValue) -> Option<JsValue> {
+ /// Direct-buffer compact `JSON.stringify` for a root value without a replacer.
+ /// Returns `None` before running any user code when the canonical path is needed.
+ #[inline(never)]
+-fn try_fast_stringify_compact(value: &JsValue, context: &Context) -> Option<JsValue> {
++fn try_fast_stringify_compact(value: &JsValue, context: &mut Context) -> Option<JsValue> {
+     if !value.is_object() {
+         return try_fast_stringify_primitive(value);
+     }
+@@ -4338,7 +4387,7 @@ fn try_fast_stringify_compact(value: &JsValue, context: &Context) -> Option<JsVa
+ fn try_fast_compact_json_object(
+     state: &mut StateRecord,
+     value: &JsObject,
+-    context: &Context,
++    context: &mut Context,
+ ) -> Option<()> {
+     if !value.is_ordinary() {
+         return None;
+@@ -4365,7 +4414,7 @@ fn try_fast_compact_json_object(
+ fn try_fast_compact_json_array(
+     state: &mut StateRecord,
+     value: &JsObject,
+-    context: &Context,
++    context: &mut Context,
+ ) -> Option<()> {
+     if !value.is_array() {
+         return None;
+diff --git a/src/builtins/json/stringify_cache.rs b/src/builtins/json/stringify_cache.rs
+new file mode 100644
+index 0000000..d780281
+--- /dev/null
++++ b/src/builtins/json/stringify_cache.rs
+@@ -0,0 +1,221 @@
++//! Kitesurf: caches validated prototype state and per-shape key quoting for compact `JSON.stringify`.
++
++use std::cell::RefCell;
++use std::rc::Rc;
++
++use crate::{
++    Context, JsObject,
++    object::shape::{Shape, SharedShape, slot::SlotAttributes},
++    property::PropertyKey,
++    string::JsStrVariant,
++};
++
++use super::{has_json_latin1_special, json_object_addr, push_quoted_latin1_into};
++
++/// Maximum shape plans a context keeps; repeated parses of a few shapes stay cached.
++const MAX_PLANS: usize = 16;
++
++/// Maximum own properties and quoted key bytes a cached plan holds.
++const MAX_PLAN_KEYS: usize = 256;
++const MAX_PLAN_BYTES: usize = 4096;
++
++/// One quoted object key (including its quotes and colon) and its storage slot.
++#[derive(Clone, Copy)]
++pub(super) struct PlanKey {
++    pub(super) slot: u32,
++    start: u16,
++    end: u16,
++}
++
++/// Quoted keys of one shared shape in insertion order.
++pub(super) struct ShapePlan {
++    keys: Box<[PlanKey]>,
++    bytes: Box<[u8]>,
++}
++
++impl ShapePlan {
++    pub(super) fn keys(&self) -> &[PlanKey] {
++        &self.keys
++    }
++
++    pub(super) fn text(&self, key: PlanKey) -> &[u8] {
++        &self.bytes[usize::from(key.start)..usize::from(key.end)]
++    }
++}
++
++struct PlanEntry {
++    shape: SharedShape,
++    plan: Option<Rc<ShapePlan>>,
++}
++
++/// Prototype state validated once per compact stringify session.
++#[derive(Clone, Copy)]
++pub(super) struct FastProtos {
++    pub(super) object_proto_addr: usize,
++    pub(super) array_proto_addr: usize,
++    pub(super) array_template_shape_addr: Option<usize>,
++    pub(super) array_proto_ok: bool,
++}
++
++struct ProtosEntry {
++    object_proto_addr: usize,
++    array_proto_addr: usize,
++    object_shape: Shape,
++    object_version: u32,
++    array_shape: Shape,
++    array_version: u32,
++    data: Option<FastProtos>,
++}
++
++#[derive(Default)]
++struct StringifyCacheState {
++    plans: Vec<PlanEntry>,
++    protos: Option<ProtosEntry>,
++}
++
++/// Context-scoped cache reused by `JSON.stringify` fast paths.
++#[derive(Clone, Default)]
++pub(super) struct StringifyCache {
++    inner: Rc<RefCell<StringifyCacheState>>,
++}
++
++impl StringifyCache {
++    pub(super) fn for_context(context: &mut Context) -> Self {
++        if let Some(cache) = context.get_data::<Self>() {
++            return cache.clone();
++        }
++        let cache = Self::default();
++        let handle = cache.clone();
++        context.insert_data(cache);
++        handle
++    }
++
++    /// Returns a plan when the shape's keys were already validated and quoted.
++    pub(super) fn plan_for(&self, shape: &SharedShape) -> Option<Rc<ShapePlan>> {
++        {
++            let state = self.inner.borrow();
++            if let Some(entry) = state
++                .plans
++                .iter()
++                .find(|entry| entry.shape.to_addr_usize() == shape.to_addr_usize())
++            {
++                return entry.plan.clone();
++            }
++        }
++        let plan = build_plan(shape).map(Rc::new);
++        let mut state = self.inner.borrow_mut();
++        if state.plans.len() >= MAX_PLANS {
++            state.plans.remove(0);
++        }
++        state.plans.push(PlanEntry {
++            shape: shape.clone(),
++            plan: plan.clone(),
++        });
++        plan
++    }
++
++    /// Returns the cached prototype validation while both intrinsic prototypes keep their shape.
++    pub(super) fn protos(&self, context: &Context) -> Option<Option<FastProtos>> {
++        let intrinsics = context.intrinsics();
++        let object_proto = intrinsics.constructors().object().prototype_ref();
++        let array_proto = intrinsics.constructors().array().prototype_ref();
++        let object_proto_addr = json_object_addr(object_proto);
++        let array_proto_addr = json_object_addr(array_proto);
++        let state = self.inner.borrow();
++        let entry = state.protos.as_ref()?;
++        if entry.object_proto_addr != object_proto_addr || entry.array_proto_addr != array_proto_addr
++        {
++            return None;
++        }
++        if !shape_matches(object_proto, &entry.object_shape, entry.object_version)
++            || !shape_matches(array_proto, &entry.array_shape, entry.array_version)
++        {
++            return None;
++        }
++        Some(entry.data)
++    }
++
++    /// Records validated prototype state together with the shapes that proved it.
++    pub(super) fn remember_protos(&self, context: &Context, data: Option<FastProtos>) {
++        let intrinsics = context.intrinsics();
++        let object_proto = intrinsics.constructors().object().prototype_ref();
++        let array_proto = intrinsics.constructors().array().prototype_ref();
++        let (object_shape, object_version) = snapshot_shape(object_proto);
++        let (array_shape, array_version) = snapshot_shape(array_proto);
++        self.inner.borrow_mut().protos = Some(ProtosEntry {
++            object_proto_addr: json_object_addr(object_proto),
++            array_proto_addr: json_object_addr(array_proto),
++            object_shape,
++            object_version,
++            array_shape,
++            array_version,
++            data,
++        });
++    }
++}
++
++/// Snapshots a shape handle and its in-place mutation version to reject stale cache hits.
++fn snapshot_shape(object: &JsObject) -> (Shape, u32) {
++    let borrowed = object.borrow();
++    let shape = &borrowed.properties().shape;
++    (shape.clone(), shape.unique_version())
++}
++
++/// Whether `object` still has the snapshot's own property set, attributes and prototype.
++fn shape_matches(object: &JsObject, expected: &Shape, version: u32) -> bool {
++    let borrowed = object.borrow();
++    let shape = &borrowed.properties().shape;
++    shape.to_addr_usize() == expected.to_addr_usize() && shape.unique_version() == version
++}
++
++/// Copies and quotes the enumerable own string keys of `shape` once.
++fn build_plan(shape: &SharedShape) -> Option<ShapePlan> {
++    let count = shape.property_count() as usize;
++    if count > MAX_PLAN_KEYS {
++        return None;
++    }
++    let table = shape.property_table().inner().borrow();
++    let mut keys = Vec::with_capacity(count.min(table.keys.len()));
++    let mut bytes = Vec::new();
++    for index in 0..count {
++        let (key, slot) = table.keys.get(index)?;
++        let PropertyKey::String(name) = key else {
++            return None;
++        };
++        let JsStrVariant::Latin1(name_bytes) = name.as_str().variant() else {
++            return None;
++        };
++        if name_bytes == b"toJSON" {
++            return None;
++        }
++        if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
++            continue;
++        }
++        if slot.attributes.is_accessor_descriptor() {
++            return None;
++        }
++        if name_bytes.first().is_some_and(u8::is_ascii_digit) {
++            return None;
++        }
++        let start = bytes.len();
++        bytes.push(b'"');
++        if has_json_latin1_special(name_bytes) {
++            push_quoted_latin1_into(&mut bytes, name_bytes);
++        } else {
++            bytes.extend_from_slice(name_bytes);
++        }
++        bytes.extend_from_slice(b"\":"); // closing quote and colon
++        if bytes.len() > MAX_PLAN_BYTES {
++            return None;
++        }
++        keys.push(PlanKey {
++            slot: slot.index,
++            start: start as u16,
++            end: bytes.len() as u16,
++        });
++    }
++    Some(ShapePlan {
++        keys: keys.into_boxed_slice(),
++        bytes: bytes.into_boxed_slice(),
++    })
++}
+diff --git a/src/builtins/json/tests.rs b/src/builtins/json/tests.rs
+index e220aa5..61e1168 100644
+--- a/src/builtins/json/tests.rs
++++ b/src/builtins/json/tests.rs
+@@ -3,6 +3,115 @@ use indoc::indoc;
+
+ use crate::{JsNativeErrorKind, JsValue, TestAction, js_string, run_test_actions};
+
++#[test]
++fn json_stringify_shape_plans_track_values_and_attributes() {
++    run_test_actions([
++        TestAction::run(
++            r#"var shapePlanObject = { a: 1, b: "x" };
++               var firstPlanText = JSON.stringify(shapePlanObject);
++               shapePlanObject.a = 2; shapePlanObject.b = "y";"#,
++        ),
++        TestAction::assert_eq("firstPlanText", js_string!(r#"{"a":1,"b":"x"}"#)),
++        TestAction::assert_eq(
++            "JSON.stringify(shapePlanObject)",
++            js_string!(r#"{"a":2,"b":"y"}"#),
++        ),
++        TestAction::run(
++            "Object.defineProperty(shapePlanObject, 'a', { enumerable: false });",
++        ),
++        TestAction::assert_eq(
++            "JSON.stringify(shapePlanObject)",
++            js_string!(r#"{"b":"y"}"#),
++        ),
++        TestAction::run(
++            "Object.defineProperty(shapePlanObject, 'a', { enumerable: true });",
++        ),
++        TestAction::assert_eq(
++            "JSON.stringify(shapePlanObject)",
++            js_string!(r#"{"a":2,"b":"y"}"#),
++        ),
++    ]);
++}
++
++#[test]
++fn json_stringify_shape_plans_quote_keys_and_skip_non_enumerable() {
++    run_test_actions([
++        TestAction::assert_eq(
++            r#"(function () {
++                const escaped = { 'a"b': 1, '\\': 2, '\n': 3, '\u00e9': 4 };
++                const nonEnumerable = { a: 1 };
++                Object.defineProperty(nonEnumerable, 'b', { value: 2, enumerable: false });
++                const ownToJSON = { a: 1, toJSON() { return 5; } };
++                const indexed = { '0': 1, a: 2 };
++                return JSON.stringify(escaped) + '|' + JSON.stringify(nonEnumerable) +
++                    '|' + JSON.stringify(nonEnumerable) + '|' + JSON.stringify(ownToJSON) +
++                    '|' + JSON.stringify(indexed);
++            })()"#,
++            js_string!(
++                r#"{"a\"b":1,"\\":2,"\n":3,"é":4}|{"a":1}|{"a":1}|5|{"0":1,"a":2}"#
++            ),
++        ),
++    ]);
++}
++
++#[test]
++fn json_stringify_cached_prototypes_recheck_to_json_changes() {
++    run_test_actions([
++        TestAction::run(
++            "var shapeProtoObject = { x: 1 }; var shapeProtoArray = [1, 2];
++             var warmedObject = JSON.stringify(shapeProtoObject);
++             var warmedArray = JSON.stringify(shapeProtoArray);",
++        ),
++        TestAction::run("Object.prototype.toJSON = function () { return 'proto'; };"),
++        TestAction::assert_eq(
++            "JSON.stringify(shapeProtoObject)",
++            js_string!(r#""proto""#),
++        ),
++        TestAction::assert_eq(
++            "JSON.stringify(shapeProtoArray)",
++            js_string!(r#""proto""#),
++        ),
++        TestAction::run("delete Object.prototype.toJSON;"),
++        TestAction::assert_eq(
++            "JSON.stringify(shapeProtoObject)",
++            js_string!(r#"{"x":1}"#),
++        ),
++        TestAction::assert_eq(
++            "JSON.stringify(shapeProtoArray)",
++            js_string!("[1,2]"),
++        ),
++        TestAction::run(
++            "Array.prototype.toJSON = function () { return 7; };
++             var arrayToJSON = JSON.stringify(shapeProtoArray);",
++        ),
++        TestAction::assert_eq("arrayToJSON", js_string!("7")),
++        TestAction::run("delete Array.prototype.toJSON;"),
++        TestAction::assert_eq(
++            "JSON.stringify(shapeProtoArray)",
++            js_string!("[1,2]"),
++        ),
++        TestAction::assert_eq("warmedObject", js_string!(r#"{"x":1}"#)),
++        TestAction::assert_eq("warmedArray", js_string!("[1,2]")),
++    ]);
++}
++
++#[test]
++fn json_stringify_large_shapes_fall_back_to_the_general_path() {
++    run_test_actions([
++        TestAction::run(
++            "var largeShape = {};
++             for (var largeIndex = 0; largeIndex < 300; largeIndex++) {
++                 largeShape['k' + largeIndex] = largeIndex;
++             }
++             var largeText = JSON.stringify(largeShape);
++             var largeParsed = JSON.parse(largeText);",
++        ),
++        TestAction::assert_eq("largeParsed.k0", 0),
++        TestAction::assert_eq("largeParsed.k299", 299),
++        TestAction::assert_eq("Object.keys(largeParsed).length", 300),
++    ]);
++}
++
+ #[test]
+ fn json_sanity() {
+     run_test_actions([
+diff --git a/src/builtins/regexp/mod.rs b/src/builtins/regexp/mod.rs
+index 8c97290..23e27af 100644
+--- a/src/builtins/regexp/mod.rs
++++ b/src/builtins/regexp/mod.rs
+@@ -4664,7 +4664,7 @@ fn replace_literal_single(
+     }
+
+     // 13.c. Let r be matcher(input, inputIndex).
+-    let Some(match_value) = run_matcher(matcher, source, last_index as usize, match_unicode) else {
++    let Some(range) = run_matcher_range(matcher, source, last_index as usize, match_unicode) else {
+         if sticky {
+             set_last_index(object, 0, context)?;
+         }
+@@ -4672,13 +4672,13 @@ fn replace_literal_single(
+     };
+
+     // NOTE: regress currently doesn't support the sticky flag so we have to emulate it.
+-    if sticky && match_value.start() != last_index as usize {
++    if sticky && range.start != last_index as usize {
+         set_last_index(object, 0, context)?;
+         return Ok(Some(source.clone_ref().into()));
+     }
+
+-    let position = match_value.start();
+-    let end = match_value.end();
++    let position = range.start;
++    let end = range.end;
+     // 16.a. Perform ? Set(R, "lastIndex", 𝔽(e), true).
+     if sticky {
+         set_last_index(object, end as u64, context)?;

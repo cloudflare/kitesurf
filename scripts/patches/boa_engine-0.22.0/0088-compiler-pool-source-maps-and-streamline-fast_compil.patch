@@ -1,0 +1,628 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 14:38:19 +0000
+Subject: [PATCH] compiler: pool source maps and streamline fast_compile
+ emission
+
+Encode source maps once into pooled scratch, read property IC names
+directly from SymStrings, push params straight into the arena, skip
+rehash/reprobe on intern-cache misses, use the whitespace class table in
+the lexer, and remember fast-compiled codeblock roots for body swap.
+---
+ src/fast_compile/arena.rs         |   9 ---
+ src/fast_compile/emit.rs          |  29 ++++---
+ src/fast_compile/lexer.rs         |  66 +++++++++-------
+ src/fast_compile/parser.rs        |  24 +++---
+ src/fast_compile/tests/general.rs |  47 +++++++++++
+ src/script.rs                     |   1 +
+ src/vm/source_info/mod.rs         | 124 +++++++++---------------------
+ src/vm/source_info/tests.rs       |  48 ++++++++++++
+ 8 files changed, 196 insertions(+), 152 deletions(-)
+
+diff --git a/src/fast_compile/arena.rs b/src/fast_compile/arena.rs
+index 3cc0c2f..fa0a816 100644
+--- a/src/fast_compile/arena.rs
++++ b/src/fast_compile/arena.rs
+@@ -832,15 +832,6 @@ impl Arena {
+         (start, len)
+     }
+
+-    /// Appends a temporary id list to `params`, returning `(start, len)`.
+-    pub fn push_params(&mut self, ids: Vec<u32>) -> (u32, u32) {
+-        let start = self.params.len() as u32;
+-        let len = ids.len() as u32;
+-        self.params.extend_from_slice(&ids);
+-        self.return_scratch(ids);
+-        (start, len)
+-    }
+-
+     /// Appends a temporary id list to `decls`, returning `(start, len)`.
+     pub fn push_decl_list(&mut self, list: Vec<Decl>) -> (u32, u32) {
+         let start = self.decls.len() as u32;
+diff --git a/src/fast_compile/emit.rs b/src/fast_compile/emit.rs
+index 4812d8c..bd4167f 100644
+--- a/src/fast_compile/emit.rs
++++ b/src/fast_compile/emit.rs
+@@ -939,13 +939,19 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                 position: None,
+             },
+         );
++        let EmitScratch {
++            map_entries,
++            map_data,
++            map_points,
++            ..
++        } = &mut *self.scratch;
+         let entries = MapEntries {
+-            entries: map_entries,
++            entries: map_entries.as_slice(),
+             end_entry,
+             pos: 0,
+             last_position: None,
+         };
+-        SourceMap::ks_from_entries(entries, path)
++        SourceMap::ks_from_entries_into(entries, path, map_data, map_points)
+     }
+
+     #[inline]
+@@ -1188,11 +1194,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+     #[inline]
+     fn push_property_ic(&mut self, ident: Sym) -> IndexOperand {
+         let ic_index = self.ic.len() as u32;
+-        let name_index = self.get_or_insert_name(ident);
+-        let name = match &self.constants[name_index as usize] {
+-            Constant::String(name) => name.clone_ref(),
+-            _ => unreachable!(),
+-        };
++        let name = self.name_js(ident);
+         self.ic.push(name);
+         ic_index.into()
+     }
+@@ -1200,11 +1202,8 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+     /// Reserve an inline-cache slot for `ident` and report whether it is `length`.
+     fn push_property_ic_named(&mut self, ident: Sym) -> (IndexOperand, bool) {
+         let ic_index = self.ic.len() as u32;
+-        let name_index = self.get_or_insert_name(ident);
+-        let (is_length, name) = match &self.constants[name_index as usize] {
+-            Constant::String(s) => (s == &StaticJsStrings::LENGTH, s.clone_ref()),
+-            _ => unreachable!(),
+-        };
++        let name = self.name_js(ident);
++        let is_length = name == StaticJsStrings::LENGTH;
+         self.ic.push(name);
+         (ic_index.into(), is_length)
+     }
+@@ -3072,6 +3071,8 @@ struct EmitScratch {
+     strings_map: Vec<(Sym, u32)>,
+     map_entries: Vec<MapEntry>,
+     map_stack: Vec<u32>,
++    map_data: Vec<u8>,
++    map_points: Vec<[u32; 4]>,
+     map_sorted: bool,
+     loops: Vec<LoopJumps>,
+     finally_frames: Vec<FinallyFrame>,
+@@ -3099,6 +3100,8 @@ impl Default for EmitScratch {
+             strings_map: Vec::new(),
+             map_entries: Vec::new(),
+             map_stack: Vec::new(),
++            map_data: Vec::new(),
++            map_points: Vec::new(),
+             map_sorted: true,
+             loops: Vec::new(),
+             finally_frames: Vec::new(),
+@@ -3146,6 +3149,8 @@ impl EmitScratch {
+         clear_vec(&mut self.strings_map);
+         clear_vec(&mut self.map_entries);
+         clear_vec(&mut self.map_stack);
++        clear_vec(&mut self.map_data);
++        clear_vec(&mut self.map_points);
+         self.map_sorted = true;
+         clear_vec(&mut self.loops);
+         clear_vec(&mut self.finally_frames);
+diff --git a/src/fast_compile/lexer.rs b/src/fast_compile/lexer.rs
+index 9365d0f..e85432c 100644
+--- a/src/fast_compile/lexer.rs
++++ b/src/fast_compile/lexer.rs
+@@ -12,7 +12,7 @@ use num_traits::ToPrimitive;
+
+ use super::arena::{Arena, Pos, pos_pack};
+
+-const CACHE_MIN_SLOTS: usize = 16;
++const CACHE_MIN_SLOTS: usize = 128;
+ const CACHE_MAX_ACTIVE_SLOTS: usize = 1 << 15;
+ const CACHE_RETAIN_MAX_BYTES: usize = 64 * 1024;
+ const CACHE_LOAD_NUM: usize = 3;
+@@ -163,7 +163,7 @@ impl<'a> InternCache<'a> {
+             }
+             epoch = 1;
+         }
+-        let target = (src.len() / 128).clamp(CACHE_MIN_SLOTS, CACHE_MAX_ACTIVE_SLOTS);
++        let target = (src.len() / 96).clamp(CACHE_MIN_SLOTS, CACHE_MAX_ACTIVE_SLOTS);
+         let target = target.next_power_of_two();
+         let slots = if pool.slots.len() < target {
+             vec![CacheSlot::default(); target]
+@@ -173,30 +173,43 @@ impl<'a> InternCache<'a> {
+         Self { src, slots, epoch, len: 0 }
+     }
+
++    /// Returns the cached symbol, or the empty slot a miss may fill without probing again.
+     #[inline]
+-    pub(super) fn lookup(&self, start: usize, end: usize) -> Option<boa_interner::Sym> {
++    pub(super) fn lookup(&self, start: usize, end: usize) -> Result<boa_interner::Sym, usize> {
+         let bytes = &self.src[start..end];
+         let mask = self.slots.len() - 1;
+         let mut index = hash_id(bytes) & mask;
+         loop {
+-            let slot = self.slots[index];
++            let slot = &self.slots[index];
+             if slot.epoch != self.epoch {
+-                return None;
++                return Err(index);
+             }
+             if eq_bytes(&self.src[slot.start as usize..slot.end as usize], bytes) {
+-                return slot.sym;
++                return slot.sym.ok_or(index);
+             }
+             index = (index + 1) & mask;
+         }
+     }
+
+-    pub(super) fn insert(&mut self, start: usize, end: usize, sym: boa_interner::Sym) {
++    pub(super) fn insert(&mut self, slot: usize, start: usize, end: usize, sym: boa_interner::Sym) {
+         if self.len * CACHE_LOAD_DEN >= self.slots.len() * CACHE_LOAD_NUM {
+             if self.slots.len() >= CACHE_MAX_ACTIVE_SLOTS {
+                 return;
+             }
+             self.grow();
++            self.insert_by_hash(start, end, sym);
++            return;
+         }
++        self.slots[slot] = CacheSlot {
++            epoch: self.epoch,
++            start: start as u32,
++            end: end as u32,
++            sym: Some(sym),
++        };
++        self.len += 1;
++    }
++
++    fn insert_by_hash(&mut self, start: usize, end: usize, sym: boa_interner::Sym) {
+         let mask = self.slots.len() - 1;
+         let mut index = hash_id(&self.src[start..end]) & mask;
+         loop {
+@@ -656,15 +669,11 @@ impl<'a> Lexer<'a> {
+                 break;
+             }
+             let b = src[pos];
+-            if CLASS[b as usize] & WS != 0 {
+-                if b == b'\n' {
+-                    pos += 1;
+-                    line = line.saturating_add(1);
+-                    col = 1;
+-                    newline = true;
+-                } else if b == b'\r' {
++            let class = CLASS[b as usize];
++            if class & WS != 0 {
++                if class & NEWLINE != 0 {
+                     pos += 1;
+-                    if pos < len && src[pos] == b'\n' {
++                    if b == b'\r' && pos < len && src[pos] == b'\n' {
+                         pos += 1;
+                     }
+                     line = line.saturating_add(1);
+@@ -673,13 +682,8 @@ impl<'a> Lexer<'a> {
+                 } else {
+                     let start = pos;
+                     pos += 1;
+-                    while pos < len {
+-                        let c = src[pos];
+-                        if c == b' ' || c == b'\t' || c == 0x0b || c == 0x0c {
+-                            pos += 1;
+-                        } else {
+-                            break;
+-                        }
++                    while pos < len && CLASS[src[pos] as usize] & SPACE != 0 {
++                        pos += 1;
+                     }
+                     col = col.saturating_add((pos - start) as u32);
+                 }
+@@ -759,13 +763,15 @@ impl<'a> Lexer<'a> {
+     ) -> Result<u32, ()> {
+         let src: &'a [u8] = self.src;
+         let bytes = &src[start..end];
+-        if let Some(sym) = cache.lookup(start, end) {
+-            return Ok(arena.add_sym(sym));
++        match cache.lookup(start, end) {
++            Ok(sym) => Ok(arena.add_sym(sym)),
++            Err(slot) => {
++                let s = std::str::from_utf8(bytes).map_err(|_| ())?;
++                let sym = interner.get_or_intern(s);
++                cache.insert(slot, start, end, sym);
++                Ok(arena.add_sym(sym))
++            }
+         }
+-        let s = std::str::from_utf8(bytes).map_err(|_| ())?;
+-        let sym = interner.get_or_intern(s);
+-        cache.insert(start, end, sym);
+-        Ok(arena.add_sym(sym))
+     }
+
+     fn scan_number(
+@@ -1507,6 +1513,10 @@ mod tests {
+             (&b"//abc"[..], false, 5, 1, 6),
+             (&b"//abc\r\n x"[..], true, 8, 2, 2),
+             (&b"//abc\n//def\rx"[..], true, 12, 3, 1),
++            (&b" \t \n x"[..], true, 5, 2, 2),
++            (&b" \r\n\tx"[..], true, 4, 2, 2),
++            (&b"\x0b\x0c x"[..], false, 3, 1, 4),
++            (&b"\rx"[..], true, 1, 2, 1),
+         ] {
+             let mut lexer = Lexer::new(source);
+             assert_eq!(lexer.skip_trivia(), Ok(newline));
+diff --git a/src/fast_compile/parser.rs b/src/fast_compile/parser.rs
+index 794dcd5..dee88c9 100644
+--- a/src/fast_compile/parser.rs
++++ b/src/fast_compile/parser.rs
+@@ -1150,7 +1150,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+
+         // params
+         self.expect(tk::LPAREN)?;
+-        let mut params: Vec<u32> = self.arena.take_scratch();
++        let params_start = self.arena.params.len() as u32;
+         let mut has_rest = false;
+         loop {
+             if self.cur.kind == tk::RPAREN {
+@@ -1162,26 +1162,22 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 self.advance()?;
+             }
+             if self.cur.kind != tk::IDENT {
+-                self.arena.return_scratch(params);
+                 self.restore_ctx(saved);
+                 return Err(());
+             }
+             let param_sym = self.cur.value;
+             if self.is_forbidden_name(param_sym) {
+-                self.arena.return_scratch(params);
+                 self.restore_ctx(saved);
+                 return Err(());
+             }
+             self.advance()?;
+             if self.cur.kind == tk::ASSIGN || self.cur.kind == tk::DOTDOTDOT {
+-                self.arena.return_scratch(params);
+                 self.restore_ctx(saved);
+                 return Err(());
+             }
+             match self.declare_binding(fn_scope, param_sym, bkind::PARAM, 0) {
+-                Ok(id) => params.push(id),
++                Ok(id) => self.arena.params.push(id),
+                 Err(()) => {
+-                    self.arena.return_scratch(params);
+                     self.restore_ctx(saved);
+                     return Err(());
+                 }
+@@ -1194,11 +1190,10 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 self.advance()?;
+                 break;
+             }
+-            self.arena.return_scratch(params);
+             self.restore_ctx(saved);
+             return Err(());
+         }
+-        let (params_start, params_len) = self.arena.push_params(params);
++        let params_len = self.arena.params.len() as u32 - params_start;
+
+         // body
+         let body_scope = self.new_scope(fn_scope, function, skind::BLOCK)?;
+@@ -1720,9 +1715,9 @@ impl<'a, 'i> Parser<'a, 'i> {
+                         return Err(());
+                     }
+                 };
+-                let mut params = self.arena.take_scratch();
+-                params.push(binding);
+-                let (params_start, params_len) = self.arena.push_params(params);
++                let params_start = self.arena.params.len() as u32;
++                self.arena.params.push(binding);
++                let params_len = 1u32;
+                 let body_scope = self.new_scope(fn_scope, function, skind::BLOCK)?;
+                 self.scope = body_scope;
+                 let ar = self.cur;
+@@ -1775,7 +1770,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+             self.in_function = true;
+             self.loop_depth = 0;
+             self.iterator_depth = 0;
+-            let mut params = self.arena.take_scratch();
++            let params_start = self.arena.params.len() as u32;
+             let parse_res: Result<(), ()> = (|| {
+                 loop {
+                     if self.cur.kind == tk::RPAREN {
+@@ -1790,7 +1785,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+                     }
+                     self.advance()?;
+                     let b = self.declare_binding(fn_scope, t.value, bkind::PARAM, 0)?;
+-                    params.push(b);
++                    self.arena.params.push(b);
+                     if self.cur.kind == tk::COMMA {
+                         self.advance()?;
+                         continue;
+@@ -1801,11 +1796,10 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 Ok(())
+             })();
+             if parse_res.is_err() {
+-                self.arena.return_scratch(params);
+                 self.restore_ctx(saved);
+                 return Err(());
+             }
+-            let (params_start, params_len) = self.arena.push_params(params);
++            let params_len = self.arena.params.len() as u32 - params_start;
+             let body_scope = self.new_scope(fn_scope, function, skind::BLOCK)?;
+             self.scope = body_scope;
+             if self.cur.kind != tk::ARROW || self.cur.newline_before() {
+diff --git a/src/fast_compile/tests/general.rs b/src/fast_compile/tests/general.rs
+index 3790163..6e37da8 100644
+--- a/src/fast_compile/tests/general.rs
++++ b/src/fast_compile/tests/general.rs
+@@ -221,6 +221,53 @@ fn arrow_raw_lookahead_edge_cases_match_canonical() {
+     );
+ }
+
++#[test]
++fn parameter_lists_and_property_caches_match_canonical() {
++    for (source, expected) in [
++        (
++            "(function(){function f(a,b,c,d,e,f,g,h){return a+b+c+d+e+f+g+h}return f(1,2,3,4,5,6,7,8)})()",
++            "36",
++        ),
++        ("(function(){const f=(a,b)=>a*b;const g=x=>x+1;return f(3,4)+g(5)})()", "18"),
++        ("(function(){function s(a,...r){return a+r.length+r[0]}return s(1,2,3)})()", "5"),
++        (
++            "(function(){const o={x:1,length:7,next(){return this.x+this.length}};const p={length:3};return [o.next(),o.x,o.length,p.length,[1,2,3].length].join(',')})()",
++            "8,1,7,3,3",
++        ),
++    ] {
++        assert_parity(source, expected, true);
++    }
++
++    let mut source = String::from("(function(){const o={");
++    for i in 0..120 {
++        if i != 0 {
++            source.push(',');
++        }
++        source.push_str(&format!("p{i}:\"v{i}\""));
++    }
++    source.push_str("};return [");
++    for i in 0..120 {
++        if i != 0 {
++            source.push(',');
++        }
++        source.push_str(&format!("o.p{i}"));
++    }
++    source.push_str("].join(',');})()");
++    let expected: Vec<String> = (0..120).map(|i| format!("v{i}")).collect();
++    assert_parity(&source, &expected.join(","), true);
++
++    let mut context = Context::default();
++    assert!(
++        super::super::try_compile(
++            b"(function(a=1){return a})()",
++            None,
++            &mut context,
++        )
++        .is_none(),
++        "default parameters still fall back"
++    );
++}
++
+ #[test]
+ fn duplicate_scope_declarations_still_fall_back() {
+     for source in [
+diff --git a/src/script.rs b/src/script.rs
+index 4201660..a3b61fc 100644
+--- a/src/script.rs
++++ b/src/script.rs
+@@ -186,6 +186,7 @@ impl Script {
+         path: Option<&Path>,
+         realm: Realm,
+     ) -> Self {
++        crate::ks_swap::remember_root(&codeblock, false);
+         Self {
+             inner: Gc::new(Inner {
+                 realm,
+diff --git a/src/vm/source_info/mod.rs b/src/vm/source_info/mod.rs
+index 2b58010..8bdb13e 100644
+--- a/src/vm/source_info/mod.rs
++++ b/src/vm/source_info/mod.rs
+@@ -315,102 +315,50 @@ impl SourceMap {
+         Self { data: MapData::Heap(buf.into_boxed_slice()), path }
+     }
+
+-    /// Kitesurf: encodes `entries` straight into the map's single allocation. The
+-    /// iterator is replayed once to size the heap form, so no scratch copy is made.
+-    pub(crate) fn ks_from_entries<I>(entries: I, path: SourcePath) -> Self
++    /// Kitesurf: encodes `entries` into the caller's scratch buffers, then copies the
++    /// map's single allocation from them so buffers are reused across compiled blocks.
++    pub(crate) fn ks_from_entries_into<I>(
++        entries: I,
++        path: SourcePath,
++        data: &mut Vec<u8>,
++        checkpoints: &mut Vec<[u32; 4]>,
++    ) -> Self
+     where
+-        I: Iterator<Item = Entry> + Clone,
++        I: Iterator<Item = Entry>,
+     {
+-        let mut count = 0usize;
+-        let mut first_pc = 0u32;
+-        let mut pc = 0u32;
+-        let mut line = 0u32;
+-        let mut column = 0u32;
+-        let mut data_len = 0usize;
+-        {
+-            let mut put = |value: u32| data_len += varint_len(value);
+-            for entry in entries.clone() {
+-                if count % CHECKPOINT_EVERY == 0 {
+-                    if count == 0 {
+-                        first_pc = entry.pc;
+-                    }
+-                    pc = entry.pc;
+-                }
+-                encode_entry(entry, &mut pc, &mut line, &mut column, &mut put);
+-                count += 1;
+-            }
+-        }
+-        if count == 0 {
+-            return Self { data: MapData::Empty, path };
+-        }
+-        if count <= CHECKPOINT_EVERY && varint_len(first_pc) + data_len + 1 <= INLINE_MAP_BYTES {
+-            let mut bytes = [0u8; INLINE_MAP_BYTES];
+-            let mut pos = 0;
+-            write_varint_slice(&mut bytes, &mut pos, first_pc)
+-                .expect("inline map has room for the first pc");
+-            let data_start = pos;
+-            let mut pc = first_pc;
+-            let mut line = 0u32;
+-            let mut column = 0u32;
+-            for entry in entries {
+-                encode_entry(entry, &mut pc, &mut line, &mut column, |value| {
+-                    write_varint_slice(&mut bytes, &mut pos, value)
+-                        .expect("inline map bytes are sized to fit");
+-                });
+-            }
+-            debug_assert_eq!(pos - data_start, data_len);
+-            bytes[INLINE_MAP_BYTES - 1] = (pos - data_start) as u8;
+-            return Self { data: MapData::Inline(bytes), path };
+-        }
+-        let checkpoint_count = count.div_ceil(CHECKPOINT_EVERY);
+-        let header = HEADER_BYTES + checkpoint_count * CHECKPOINT_BYTES;
+-        let mut buf = Vec::with_capacity(header + data_len);
+-        buf.extend_from_slice(&(checkpoint_count as u32).to_le_bytes());
+-        buf.resize(header, 0);
++        data.clear();
++        checkpoints.clear();
+         let mut pc = 0u32;
+         let mut line = 0u32;
+         let mut column = 0u32;
+-        for (index, entry) in entries.enumerate() {
+-            if index % CHECKPOINT_EVERY == 0 {
+-                let at = HEADER_BYTES + (index / CHECKPOINT_EVERY) * CHECKPOINT_BYTES;
+-                let offset = (buf.len() - header) as u32;
+-                buf[at..at + 4].copy_from_slice(&entry.pc.to_le_bytes());
+-                buf[at + 4..at + 8].copy_from_slice(&offset.to_le_bytes());
+-                buf[at + 8..at + 12].copy_from_slice(&line.to_le_bytes());
+-                buf[at + 12..at + 16].copy_from_slice(&column.to_le_bytes());
++        let mut count = 0usize;
++        for entry in entries {
++            if count % CHECKPOINT_EVERY == 0 {
++                checkpoints.push([entry.pc, data.len() as u32, line, column]);
+                 pc = entry.pc;
+             }
+-            encode_entry(entry, &mut pc, &mut line, &mut column, |value| {
+-                write_varint(&mut buf, value);
+-            });
+-        }
+-        debug_assert_eq!(buf.len(), header + data_len);
+-        Self { data: MapData::Heap(buf.into_boxed_slice()), path }
+-    }
+-}
+-
+-/// Encodes one entry's deltas through `put`, advancing the decoder state.
+-#[inline]
+-fn encode_entry(
+-    entry: Entry,
+-    pc: &mut u32,
+-    line: &mut u32,
+-    column: &mut u32,
+-    mut put: impl FnMut(u32),
+-) {
+-    put(entry.pc - *pc);
+-    *pc = entry.pc;
+-    match entry.position {
+-        None => put(0),
+-        Some(position) => {
+-            let line_delta = zigzag(i64::from(position.line_number()) - i64::from(*line)) + 1;
+-            put(line_delta);
+-            put(zigzag(
+-                i64::from(position.column_number()) - i64::from(*column),
+-            ));
+-            *line = position.line_number();
+-            *column = position.column_number();
++            write_varint(data, entry.pc - pc);
++            pc = entry.pc;
++            match entry.position {
++                None => write_varint(data, 0),
++                Some(position) => {
++                    let next_line = position.line_number();
++                    let next_column = position.column_number();
++                    write_varint(
++                        data,
++                        zigzag(i64::from(next_line) - i64::from(line)) + 1,
++                    );
++                    write_varint(
++                        data,
++                        zigzag(i64::from(next_column) - i64::from(column)),
++                    );
++                    line = next_line;
++                    column = next_column;
++                }
++            }
++            count += 1;
+         }
++        Self::ks_from_parts_slice(data, checkpoints, path)
+     }
+ }
+
+diff --git a/src/vm/source_info/tests.rs b/src/vm/source_info/tests.rs
+index d93ed27..8135839 100644
+--- a/src/vm/source_info/tests.rs
++++ b/src/vm/source_info/tests.rs
+@@ -207,3 +207,51 @@ fn compact_map_matches_find_entry() {
+         assert_eq!(map.find(u32::MAX), find_entry(&entries, u32::MAX));
+     }
+ }
++
++#[test]
++fn entries_into_matches_new_and_reuses_scratch() {
++    use super::{SourceMap, SourcePath};
++
++    let mut seed = 0x2545_f491_u32;
++    let mut rand = move |n: u32| {
++        seed ^= seed << 13;
++        seed ^= seed >> 17;
++        seed ^= seed << 5;
++        seed % n
++    };
++
++    for len in [0usize, 1, 2, 31, 32, 33, 65, 200] {
++        let mut pc = rand(4);
++        let (mut line, mut col) = (1 + rand(50), 1 + rand(100_000));
++        let entries: Vec<Entry> = (0..len)
++            .map(|_| {
++                pc += 1 + rand(40);
++                let position = if rand(7) == 0 {
++                    None
++                } else {
++                    line = (line as i64 + i64::from(rand(9)) - 4).max(1) as u32;
++                    col = (col as i64 + i64::from(rand(4001)) - 2000).max(1) as u32;
++                    Some((line, col).into())
++                };
++                Entry { pc, position }
++            })
++            .collect();
++        let expected = SourceMap::new(entries.clone().into_boxed_slice(), SourcePath::None);
++        let mut data = Vec::new();
++        let mut points = Vec::new();
++        for _ in 0..2 {
++            let actual = SourceMap::ks_from_entries_into(
++                entries.clone().into_iter(),
++                SourcePath::None,
++                &mut data,
++                &mut points,
++            );
++            assert_eq!(actual.entries(), expected.entries(), "len {len}");
++            assert_eq!(actual.ks_heap_bytes(), expected.ks_heap_bytes(), "len {len}");
++            let max = entries.last().map_or(10, |e| e.pc + 10);
++            for probe in (0..max).step_by(if len > 64 { 7 } else { 1 }) {
++                assert_eq!(actual.find(probe), expected.find(probe), "len {len} pc {probe}");
++            }
++        }
++    }
++}

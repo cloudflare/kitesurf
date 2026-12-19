@@ -1,0 +1,1128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 14:22:19 +0000
+Subject: [PATCH] builtins: speed up collection drains and generator iteration
+
+Add single-borrow Map/Set/Array iterator drains for spread, destructuring
+and call spread, a pristine-generator for-of fast setup, direct
+swap-remove for trailing Map/Set deletes, single-probe getOrInsert, inline
+short UTF-16 Map/Set keys, and fix the exhausted iterator lock release.
+---
+ src/builtins/array/array_iterator.rs | 167 ++++++++++----
+ src/builtins/iterable/mod.rs         | 315 ++++++++++++++++++++-------
+ src/builtins/iterable/tests.rs       |  62 ++++++
+ src/builtins/map/map_iterator.rs     |  53 ++++-
+ src/builtins/map/mod.rs              |  49 +----
+ src/builtins/map/ordered_map.rs      |  90 +++++++-
+ src/builtins/map/tests.rs            |  15 ++
+ src/builtins/set/ordered_set.rs      |   2 +-
+ src/builtins/set/set_iterator.rs     |  52 ++++-
+ src/builtins/set/tests.rs            |  15 ++
+ 10 files changed, 624 insertions(+), 196 deletions(-)
+
+diff --git a/src/builtins/array/array_iterator.rs b/src/builtins/array/array_iterator.rs
+index 4ec65cd..421aa7c 100644
+--- a/src/builtins/array/array_iterator.rs
++++ b/src/builtins/array/array_iterator.rs
+@@ -143,44 +143,76 @@ impl ArrayIterator {
+     /// Kitesurf: copy the remaining dense/typed prefix into `out` without per-step bookkeeping.
+     #[inline(never)]
+     pub(crate) fn drain_direct_values(&mut self, out: &mut ThinVec<JsValue>) -> bool {
+-        if self.done || !matches!(self.kind, PropertyNameKind::Value) {
++        if self.done {
+             return false;
+         }
+         let Ok(start) = usize::try_from(self.next_index) else {
+             return false;
+         };
+-        let added = if self.array.is_array() {
+-            let Ok(source) = self.array.try_borrow() else {
+-                return false;
+-            };
+-            let properties = source.properties();
+-            match &*properties.indexed_properties {
+-                IndexedProperties::DenseI32(elements) if start < elements.len() => {
+-                    out.extend(elements[start..].iter().copied().map(JsValue::from));
+-                    elements.len() - start
+-                }
+-                IndexedProperties::DenseF64(elements) if start < elements.len() => {
+-                    out.extend(elements[start..].iter().copied().map(JsValue::from));
+-                    elements.len() - start
+-                }
+-                IndexedProperties::DenseElement(elements) if start < elements.len() => {
+-                    out.extend(elements[start..].iter().cloned());
+-                    elements.len() - start
++        let added = match self.kind {
++            PropertyNameKind::Value => {
++                if self.array.is_array() {
++                    let Ok(source) = self.array.try_borrow() else {
++                        return false;
++                    };
++                    let properties = source.properties();
++                    match &*properties.indexed_properties {
++                        IndexedProperties::DenseI32(elements) if start < elements.len() => {
++                            out.extend(elements[start..].iter().copied().map(JsValue::from));
++                            elements.len() - start
++                        }
++                        IndexedProperties::DenseF64(elements) if start < elements.len() => {
++                            out.extend(elements[start..].iter().copied().map(JsValue::from));
++                            elements.len() - start
++                        }
++                        IndexedProperties::DenseElement(elements) if start < elements.len() => {
++                            out.extend(elements[start..].iter().cloned());
++                            elements.len() - start
++                        }
++                        _ => 0,
++                    }
++                } else if let Some(typed) = self.array.downcast_ref::<TypedArray>() {
++                    let mut count = 0usize;
++                    while let Some(index) = start.checked_add(count) {
++                        let Some(value) = typed.fast_get_index(index) else {
++                            break;
++                        };
++                        out.push(value);
++                        count += 1;
++                    }
++                    count
++                } else {
++                    0
+                 }
+-                _ => 0,
+             }
+-        } else if let Some(typed) = self.array.downcast_ref::<TypedArray>() {
+-            let mut count = 0usize;
+-            while let Some(index) = start.checked_add(count) {
+-                let Some(value) = typed.fast_get_index(index) else {
+-                    break;
+-                };
+-                out.push(value);
+-                count += 1;
++            PropertyNameKind::Key => {
++                if self.array.is_array() {
++                    let Ok(source) = self.array.try_borrow() else {
++                        return false;
++                    };
++                    let count = Self::dense_tail_len(&source.properties().indexed_properties, start);
++                    if count != 0 {
++                        out.reserve(count);
++                        for offset in 0..count {
++                            out.push(JsValue::from((start + offset) as u64));
++                        }
++                    }
++                    count
++                } else if let Some(typed) = self.array.downcast_ref::<TypedArray>() {
++                    let mut count = 0usize;
++                    while let Some(index) = start.checked_add(count) {
++                        if typed.fast_get_index(index).is_none() {
++                            break;
++                        }
++                        out.push(JsValue::from(index as u64));
++                        count += 1;
++                    }
++                    count
++                } else {
++                    0
++                }
+             }
+-            count
+-        } else {
+-            0
++            PropertyNameKind::KeyAndValue => 0,
+         };
+         if added == 0 {
+             return false;
+@@ -192,27 +224,74 @@ impl ArrayIterator {
+     /// Kitesurf: append the remaining dense/typed prefix straight into `target`'s dense storage.
+     #[inline(never)]
+     pub(crate) fn drain_direct_into_array(&mut self, target: &JsObject) -> bool {
+-        if self.done || !matches!(self.kind, PropertyNameKind::Value) {
++        if self.done {
+             return false;
+         }
+         let Ok(start) = usize::try_from(self.next_index) else {
+             return false;
+         };
+-        let appended = if self.array.is_array() {
+-            if JsObject::equals(&self.array, target) {
+-                return false;
++        match self.kind {
++            PropertyNameKind::Value => {
++                let appended = if self.array.is_array() {
++                    if JsObject::equals(&self.array, target) {
++                        return false;
++                    }
++                    append_dense_source(&self.array, start, target)
++                } else if let Some(typed) = self.array.downcast_ref::<TypedArray>() {
++                    append_typed_source(&*typed, start, target)
++                } else {
++                    0
++                };
++                if appended == 0 {
++                    return false;
++                }
++                self.next_index += appended as u64;
++                true
+             }
+-            append_dense_source(&self.array, start, target)
+-        } else if let Some(typed) = self.array.downcast_ref::<TypedArray>() {
+-            append_typed_source(&*typed, start, target)
+-        } else {
+-            0
+-        };
+-        if appended == 0 {
+-            return false;
++            PropertyNameKind::Key => {
++                if JsObject::equals(&self.array, target) {
++                    return false;
++                }
++                let count = if self.array.is_array() {
++                    let Ok(source) = self.array.try_borrow() else {
++                        return false;
++                    };
++                    Self::dense_tail_len(&source.properties().indexed_properties, start)
++                } else if let Some(typed) = self.array.downcast_ref::<TypedArray>() {
++                    let mut count = 0usize;
++                    while let Some(index) = start.checked_add(count) {
++                        if typed.fast_get_index(index).is_none() {
++                            break;
++                        }
++                        count += 1;
++                    }
++                    count
++                } else {
++                    0
++                };
++                if count == 0 {
++                    return false;
++                }
++                let mut next = start as u64;
++                let mut consumed = 0usize;
++                let added = crate::builtins::iterable::drain_into_dense_array(
++                    target,
++                    |limit, sink| {
++                        let take = count.min(limit);
++                        for _ in 0..take {
++                            sink(JsValue::from(next));
++                            next += 1;
++                        }
++                        consumed = take;
++                    },
++                );
++                if added {
++                    self.next_index += consumed as u64;
++                }
++                added
++            }
++            PropertyNameKind::KeyAndValue => false,
+         }
+-        self.next_index += appended as u64;
+-        true
+     }
+
+     fn new(array: JsObject, kind: PropertyNameKind) -> Self {
+diff --git a/src/builtins/iterable/mod.rs b/src/builtins/iterable/mod.rs
+index 296b8d5..f2ac140 100644
+--- a/src/builtins/iterable/mod.rs
++++ b/src/builtins/iterable/mod.rs
+@@ -17,7 +17,7 @@ use crate::{
+     native_function::{
+         CoroutineBranch, CoroutineState, NativeFunctionObject, NativeFunctionPointer,
+     },
+-    object::JsObject,
++    object::{JsObject, internal_methods::dense_length},
+     property::{PropertyKey, PropertyNameKind},
+     realm::Realm,
+     symbol::JsSymbol,
+@@ -729,14 +729,7 @@ fn fast_array_iterator(value: &JsValue, context: &mut Context) -> Option<Iterato
+
+ /// Kitesurf: `GetIterator` for a dense array with an unmodified intrinsic iterator.
+ #[inline(never)]
+-fn fast_dense_array_iterator(
+-    value: &JsValue,
+-    context: &mut Context,
+-) -> Option<IteratorRecord> {
+-    let object = value.as_object()?;
+-    if !object.is_array() {
+-        return None;
+-    }
++fn fast_dense_array_object(object: JsObject, context: &mut Context) -> Option<IteratorRecord> {
+     let array_proto = context.intrinsics().constructors().array().prototype();
+     let key = PropertyKey::Symbol(JsSymbol::iterator());
+     {
+@@ -760,76 +753,80 @@ fn fast_dense_array_iterator(
+     fast_array_record(object, context)
+ }
+
+-/// Kitesurf: `GetIterator` for an unmodified `Map` or `Set` object.
++/// Kitesurf: `GetIterator` for an unmodified `Map` object.
+ #[inline(never)]
+-fn fast_collection_iterator(value: &JsValue, context: &mut Context) -> Option<IteratorRecord> {
+-    let object = value.as_object()?;
++fn fast_collection_map_object(
++    object: JsObject,
++    context: &mut Context,
++) -> Option<IteratorRecord> {
+     let key = PropertyKey::Symbol(JsSymbol::iterator());
+-    if object.is::<OrderedMap<JsValue>>() {
+-        let map_proto = context.intrinsics().constructors().map().prototype();
++    let map_proto = context.intrinsics().constructors().map().prototype();
++    {
++        let borrowed = object.try_borrow().ok()?;
++        if !borrowed
++            .prototype()
++            .is_some_and(|prototype| JsObject::equals(&prototype, &map_proto))
++            || borrowed.properties().shape.lookup(&key).is_some()
+         {
+-            let borrowed = object.try_borrow().ok()?;
+-            if !borrowed
+-                .prototype()
+-                .is_some_and(|prototype| JsObject::equals(&prototype, &map_proto))
+-                || borrowed.properties().shape.lookup(&key).is_some()
+-            {
+-                return None;
+-            }
++            return None;
+         }
++    }
++    {
++        let borrowed = map_proto.try_borrow().ok()?;
++        let method = borrowed.properties().get_value_ref(&key)?;
++        if !method
++            .with_object(|function| is_same_realm_fn_ptr(function, Map::entries, context))
++            .unwrap_or(false)
+         {
+-            let borrowed = map_proto.try_borrow().ok()?;
+-            let method = borrowed.properties().get_value_ref(&key)?;
+-            if !method
+-                .with_object(|function| is_same_realm_fn_ptr(function, Map::entries, context))
+-                .unwrap_or(false)
+-            {
+-                return None;
+-            }
++            return None;
+         }
+-        let map = object.downcast::<OrderedMap<JsValue>>().ok()?;
+-        let prototype = context.intrinsics().objects().iterator_prototypes().map();
+-        let next = intrinsic_next_method_value(&prototype, MapIterator::next, context)?;
+-        let iterator =
+-            MapIterator::create_map_iterator_object(map, PropertyNameKind::KeyAndValue, context);
+-        return Some(IteratorRecord::new_typed(iterator, next, FAST_NEXT_MAP, true));
+     }
+-    if object.is::<OrderedSet>() {
+-        let set_proto = context.intrinsics().constructors().set().prototype();
++    let map = object.downcast::<OrderedMap<JsValue>>().ok()?;
++    let prototype = context.intrinsics().objects().iterator_prototypes().map();
++    let next = intrinsic_next_method_value(&prototype, MapIterator::next, context)?;
++    let iterator =
++        MapIterator::create_map_iterator_object(map, PropertyNameKind::KeyAndValue, context);
++    Some(IteratorRecord::new_typed(iterator, next, FAST_NEXT_MAP, true))
++}
++
++/// Kitesurf: `GetIterator` for an unmodified `Set` object.
++#[inline(never)]
++fn fast_collection_set_object(
++    object: JsObject,
++    context: &mut Context,
++) -> Option<IteratorRecord> {
++    let key = PropertyKey::Symbol(JsSymbol::iterator());
++    let set_proto = context.intrinsics().constructors().set().prototype();
++    {
++        let borrowed = object.try_borrow().ok()?;
++        if !borrowed
++            .prototype()
++            .is_some_and(|prototype| JsObject::equals(&prototype, &set_proto))
++            || borrowed.properties().shape.lookup(&key).is_some()
+         {
+-            let borrowed = object.try_borrow().ok()?;
+-            if !borrowed
+-                .prototype()
+-                .is_some_and(|prototype| JsObject::equals(&prototype, &set_proto))
+-                || borrowed.properties().shape.lookup(&key).is_some()
+-            {
+-                return None;
+-            }
++            return None;
+         }
++    }
++    {
++        let borrowed = set_proto.try_borrow().ok()?;
++        let method = borrowed.properties().get_value_ref(&key)?;
++        if !method
++            .with_object(|function| is_same_realm_fn_ptr(function, Set::values, context))
++            .unwrap_or(false)
+         {
+-            let borrowed = set_proto.try_borrow().ok()?;
+-            let method = borrowed.properties().get_value_ref(&key)?;
+-            if !method
+-                .with_object(|function| is_same_realm_fn_ptr(function, Set::values, context))
+-                .unwrap_or(false)
+-            {
+-                return None;
+-            }
++            return None;
+         }
+-        let set = object.downcast::<OrderedSet>().ok()?;
+-        let prototype = context.intrinsics().objects().iterator_prototypes().set();
+-        let next = intrinsic_next_method_value(&prototype, SetIterator::next, context)?;
+-        let iterator =
+-            SetIterator::create_set_iterator_object(set, PropertyNameKind::Value, context);
+-        return Some(IteratorRecord::new_typed(iterator, next, FAST_NEXT_SET, false));
+     }
+-    None
++    let set = object.downcast::<OrderedSet>().ok()?;
++    let prototype = context.intrinsics().objects().iterator_prototypes().set();
++    let next = intrinsic_next_method_value(&prototype, SetIterator::next, context)?;
++    let iterator = SetIterator::create_set_iterator_object(set, PropertyNameKind::Value, context);
++    Some(IteratorRecord::new_typed(iterator, next, FAST_NEXT_SET, false))
+ }
+
+ /// Kitesurf: `GetIterator` for an unmodified builtin iterator object.
+ #[inline(never)]
+-fn fast_iterator_iterator(value: &JsValue, context: &mut Context) -> Option<IteratorRecord> {
+-    let object = value.as_object()?;
++fn fast_iterator_object(object: JsObject, context: &mut Context) -> Option<IteratorRecord> {
+     let (prototype, next_fn, fast_kind) = if object.is::<ArrayIterator>() {
+         let prototype = context.intrinsics().objects().iterator_prototypes().array();
+         (prototype, ArrayIterator::next as NativeFunctionPointer, FAST_NEXT_ARRAY)
+@@ -893,16 +890,95 @@ fn fast_iterator_iterator(value: &JsValue, context: &mut Context) -> Option<Iter
+     Some(IteratorRecord::new_typed(object, next, fast_kind, pair_step))
+ }
+
++/// Kitesurf: `GetIterator` for an unmodified generator object.
++#[inline(never)]
++fn fast_generator_iterator_object(
++    object: JsObject,
++    context: &mut Context,
++) -> Option<IteratorRecord> {
++    let generator_proto = context.intrinsics().objects().generator();
++    let iterator_proto = context.intrinsics().constructors().iterator().prototype();
++    let sym = PropertyKey::Symbol(JsSymbol::iterator());
++    let next_key = PropertyKey::from(js_string!("next"));
++    let mut prototype = {
++        let borrowed = object.try_borrow().ok()?;
++        let properties = borrowed.properties();
++        if properties.shape.lookup(&sym).is_some()
++            || properties.shape.lookup(&next_key).is_some()
++        {
++            return None;
++        }
++        borrowed.prototype()?
++    };
++    let mut hops = 0;
++    while !JsObject::equals(&prototype, &generator_proto) {
++        if hops >= 4 {
++            return None;
++        }
++        let next = {
++            let borrowed = prototype.try_borrow().ok()?;
++            let properties = borrowed.properties();
++            if properties.shape.lookup(&sym).is_some()
++                || properties.shape.lookup(&next_key).is_some()
++            {
++                return None;
++            }
++            borrowed.prototype()
++        };
++        let Some(next) = next else {
++            return None;
++        };
++        prototype = next;
++        hops += 1;
++    }
++    {
++        let borrowed = generator_proto.try_borrow().ok()?;
++        if borrowed.properties().shape.lookup(&sym).is_some()
++            || !borrowed
++                .prototype()
++                .is_some_and(|parent| JsObject::equals(&parent, &iterator_proto))
++        {
++            return None;
++        }
++        let next = borrowed.properties().get_value_ref(&next_key)?;
++        if !next
++            .with_object(|function| is_same_realm_fn_ptr(function, Generator::next, context))
++            .unwrap_or(false)
++        {
++            return None;
++        }
++    }
++    {
++        let borrowed = iterator_proto.try_borrow().ok()?;
++        let method = borrowed.properties().get_value_ref(&sym)?;
++        if !method
++            .with_object(|function| is_same_realm_fn_ptr(function, Iterator::identity, context))
++            .unwrap_or(false)
++        {
++            return None;
++        }
++    }
++    let next = intrinsic_next_method_value(&generator_proto, Generator::next, context)?;
++    Some(IteratorRecord::new_typed(object, next, FAST_NEXT_GENERATOR, false))
++}
++
+ /// Kitesurf: try the fast `GetIterator` paths for builtin values.
+ #[inline(never)]
+ pub(crate) fn fast_sync_iterator(value: &JsValue, context: &mut Context) -> Option<IteratorRecord> {
+-    if let Some(record) = fast_dense_array_iterator(value, context) {
+-        return Some(record);
++    let object = value.as_object()?;
++    if object.is_array() {
++        return fast_dense_array_object(object, context);
+     }
+-    if let Some(record) = fast_collection_iterator(value, context) {
+-        return Some(record);
++    if object.is::<OrderedMap<JsValue>>() {
++        return fast_collection_map_object(object, context);
+     }
+-    fast_iterator_iterator(value, context)
++    if object.is::<OrderedSet>() {
++        return fast_collection_set_object(object, context);
++    }
++    if object.is::<Generator>() {
++        return fast_generator_iterator_object(object, context);
++    }
++    fast_iterator_object(object, context)
+ }
+
+ /// Kitesurf: build the intrinsic `StringIterator` directly for a pristine string primitive.
+@@ -1052,6 +1128,47 @@ pub struct IteratorRecord {
+     last_result: IteratorResult,
+ }
+
++/// Kitesurf: append one drained pass of generated values to a fresh dense array.
++pub(crate) fn drain_into_dense_array(
++    target: &JsObject,
++    mut drain: impl FnOnce(usize, &mut dyn FnMut(JsValue)),
++) -> bool {
++    let Ok(mut borrowed) = target.try_borrow_mut() else {
++        return false;
++    };
++    let Some(len) = borrowed
++        .properties()
++        .storage
++        .first()
++        .and_then(JsValue::as_i32)
++    else {
++        return false;
++    };
++    if len < 0 {
++        return false;
++    }
++    let properties = borrowed.properties_mut();
++    if dense_length(&properties.indexed_properties) != Some(len as usize) {
++        return false;
++    }
++    let max_count = usize::try_from(i64::from(i32::MAX) - i64::from(len)).unwrap_or(usize::MAX);
++    let mut count = 0usize;
++    let mut sink = |value: JsValue| {
++        if count < max_count {
++            let pushed = properties.indexed_properties.push_dense(&value);
++            debug_assert!(pushed);
++            if pushed {
++                count += 1;
++            }
++        }
++    };
++    drain(max_count, &mut sink);
++    if count != 0 {
++        properties.storage[0] = JsValue::new(len + count as i32);
++    }
++    count != 0
++}
++
+ impl IteratorRecord {
+     /// Creates a new `IteratorRecord` with the given iterator object, next method and `done` flag.
+     #[inline]
+@@ -1185,26 +1302,60 @@ impl IteratorRecord {
+         false
+     }
+
+-    /// Kitesurf: copy a direct dense/typed prefix of a built-in array iterator into `out`.
++    /// Kitesurf: copy direct single values from a builtin iterator into `out`.
+     pub(crate) fn drain_direct_values(&mut self, out: &mut ThinVec<JsValue>) -> bool {
+-        if self.fast_kind != FAST_NEXT_ARRAY {
+-            return false;
++        match self.fast_kind {
++            FAST_NEXT_ARRAY => {
++                let Some(mut iterator) = self.iterator.downcast_mut::<ArrayIterator>() else {
++                    return false;
++                };
++                iterator.drain_direct_values(out)
++            }
++            FAST_NEXT_SET => {
++                let Some(mut iterator) = self.iterator.downcast_mut::<SetIterator>() else {
++                    return false;
++                };
++                let mut push = |value| out.push(value);
++                iterator.drain_values_into(usize::MAX, &mut push)
++            }
++            FAST_NEXT_MAP if !self.pair_step => {
++                let Some(mut iterator) = self.iterator.downcast_mut::<MapIterator>() else {
++                    return false;
++                };
++                let mut push = |value| out.push(value);
++                iterator.drain_values_into(usize::MAX, &mut push)
++            }
++            _ => false,
+         }
+-        let Some(mut iterator) = self.iterator.downcast_mut::<ArrayIterator>() else {
+-            return false;
+-        };
+-        iterator.drain_direct_values(out)
+     }
+
+-    /// Kitesurf: append a direct dense/typed prefix of a built-in array iterator to `array`.
++    /// Kitesurf: append direct single values from a builtin iterator to a dense array.
+     pub(crate) fn drain_direct_into_array(&mut self, array: &JsObject) -> bool {
+-        if self.fast_kind != FAST_NEXT_ARRAY {
+-            return false;
++        match self.fast_kind {
++            FAST_NEXT_ARRAY => {
++                let Some(mut iterator) = self.iterator.downcast_mut::<ArrayIterator>() else {
++                    return false;
++                };
++                iterator.drain_direct_into_array(array)
++            }
++            FAST_NEXT_SET => {
++                let Some(mut iterator) = self.iterator.downcast_mut::<SetIterator>() else {
++                    return false;
++                };
++                drain_into_dense_array(array, |limit, sink| {
++                    iterator.drain_values_into(limit, sink);
++                })
++            }
++            FAST_NEXT_MAP if !self.pair_step => {
++                let Some(mut iterator) = self.iterator.downcast_mut::<MapIterator>() else {
++                    return false;
++                };
++                drain_into_dense_array(array, |limit, sink| {
++                    iterator.drain_values_into(limit, sink);
++                })
++            }
++            _ => false,
+         }
+-        let Some(mut iterator) = self.iterator.downcast_mut::<ArrayIterator>() else {
+-            return false;
+-        };
+-        iterator.drain_direct_into_array(array)
+     }
+
+     // User-provided result objects can run a getter on every read.
+diff --git a/src/builtins/iterable/tests.rs b/src/builtins/iterable/tests.rs
+index bd2e8ee..e039c4d 100644
+--- a/src/builtins/iterable/tests.rs
++++ b/src/builtins/iterable/tests.rs
+@@ -1271,6 +1271,68 @@ fn for_in_fast_path_defers_to_proxies_and_primitives() {
+     "#})]);
+ }
+
++#[test]
++fn collection_drains_skip_tombstones_and_keep_order() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const set = new Set([1, 2, 3]);
++            set.delete(2);
++            const spreadSet = [...set];
++            const map = new Map([["x", 1], ["y", 2], ["z", 3]]);
++            map.delete("y");
++            const keys = [...map.keys()];
++            const values = [...map.values()];
++            const params = Math.max(...new Set([4, 9, 5]));
++            return spreadSet.join(",") === "1,3" &&
++                keys.join(",") === "x,z" &&
++                values.join(",") === "1,3" &&
++                params === 9;
++        })()
++    "#})]);
++}
++
++#[test]
++fn generator_iteration_uses_fast_setup_and_respects_overrides() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            function* gen() { yield 1; yield 2; return 3; }
++            const out = [];
++            for (const value of gen()) out.push(value);
++            const spread = [...gen()];
++            const from = Array.from(gen());
++            if (out.join(",") !== "1,2" || spread.join(",") !== "1,2" ||
++                from.join(",") !== "1,2") return false;
++
++            const gf = function* () { yield 1; yield 2; };
++            const g = gf();
++            const proto = Object.getPrototypeOf(g);
++            const originalNext = proto.next;
++            let nextCalls = 0;
++            proto.next = function () {
++                nextCalls++;
++                return originalNext.call(this);
++            };
++            const seen = [];
++            for (const value of g) seen.push(value);
++            delete proto.next;
++            if (seen.join(",") !== "1,2" || nextCalls !== 3) return false;
++
++            const gf2 = function* () { yield 4; };
++            const genProto = Object.getPrototypeOf(gf2.prototype);
++            const originalSymbol = genProto[Symbol.iterator];
++            let symbolCalls = 0;
++            genProto[Symbol.iterator] = function () {
++                symbolCalls++;
++                return this;
++            };
++            const seen2 = [];
++            for (const value of gf2()) seen2.push(value);
++            genProto[Symbol.iterator] = originalSymbol;
++            return seen2.join(",") === "4" && symbolCalls === 1;
++        })()
++    "#})]);
++}
++
+ #[test]
+ fn builtin_iterator_fast_paths_respect_prototype_overrides() {
+     run_test_actions([TestAction::assert(indoc! {r#"
+diff --git a/src/builtins/map/map_iterator.rs b/src/builtins/map/map_iterator.rs
+index bcba8a6..cab73d5 100644
+--- a/src/builtins/map/map_iterator.rs
++++ b/src/builtins/map/map_iterator.rs
+@@ -107,9 +107,7 @@ impl MapIterator {
+                 })
+         };
+         if value.is_none() {
+-            if let Some(lock) = iterated_map.take() {
+-                lock.release();
+-            }
++            drop(iterated_map.take());
+         }
+         value
+     }
+@@ -137,14 +135,53 @@ impl MapIterator {
+                 .map(|(key, value)| (key.clone(), value.clone()))
+         };
+         let Some((key, value)) = pair else {
+-            if let Some(lock) = iterated_map.take() {
+-                lock.release();
+-            }
++            drop(iterated_map.take());
+             return None;
+         };
+         Some(Array::create_array_from_pair(key, value, context).into())
+     }
+
++    /// Kitesurf: drain up to `limit` single values into `sink` and release a spent map lock.
++    pub(crate) fn drain_values_into(
++        &mut self,
++        limit: usize,
++        sink: &mut dyn FnMut(JsValue),
++    ) -> bool {
++        let Self {
++            iterated_map,
++            cursor,
++            iteration_kind,
++        } = self;
++        if matches!(*iteration_kind, PropertyNameKind::KeyAndValue) {
++            return false;
++        }
++        let key_only = matches!(*iteration_kind, PropertyNameKind::Key);
++        let mut exhausted = false;
++        let added = {
++            let Some(lock) = iterated_map.as_ref() else {
++                return false;
++            };
++            let Ok(entries) = lock.0.try_borrow() else {
++                return false;
++            };
++            let data = entries.data();
++            let mut added = false;
++            for _ in 0..limit {
++                let Some((key, value)) = data.next_entry(&mut *cursor) else {
++                    exhausted = true;
++                    break;
++                };
++                sink(if key_only { key.clone() } else { value.clone() });
++                added = true;
++            }
++            added
++        };
++        if exhausted {
++            drop(iterated_map.take());
++        }
++        added
++    }
++
+     /// Abstract operation `CreateMapIterator( map, kind )`
+     ///
+     /// Creates a new iterator over the given map.
+@@ -236,9 +273,7 @@ impl MapIterator {
+             })
+         };
+         let Some(entry) = entry else {
+-            if let Some(lock) = map_iterator.iterated_map.take() {
+-                lock.release();
+-            }
++            drop(map_iterator.iterated_map.take());
+             return Ok(None);
+         };
+         let item = match entry {
+diff --git a/src/builtins/map/mod.rs b/src/builtins/map/mod.rs
+index 4fc73c5..204e7c2 100644
+--- a/src/builtins/map/mod.rs
++++ b/src/builtins/map/mod.rs
+@@ -478,39 +478,11 @@ fn map_group_by_call(
+         .map_err(Box::new)
+ }
+
+-/// Kitesurf: append one value to a `Map.groupBy` group bucket.
+-#[inline(never)]
+-fn map_group_by_push(bucket: &mut Vec<JsValue>, value: JsValue) {
+-    bucket.push(value);
+-}
+-
+-/// Kitesurf: look up one `Map.groupBy` group bucket.
+-#[inline(never)]
+-fn map_group_by_bucket<'a>(
+-    groups: &'a mut MapGroupByGroups,
+-    key: &JsValue,
+-) -> Option<&'a mut Vec<JsValue>> {
+-    groups.get_mut(key)
+-}
+-
+-/// Kitesurf: insert one `Map.groupBy` group bucket.
+-#[inline(never)]
+-fn map_group_by_insert(groups: &mut MapGroupByGroups, key: JsValue, bucket: Vec<JsValue>) {
+-    groups.insert(key, bucket);
+-}
+-
+-/// Kitesurf: insert one `Map.groupBy` item into its group.
++/// Kitesurf: insert one `Map.groupBy` item into its group with one bucket probe.
+ #[inline(never)]
+ fn map_group_by_add(groups: &mut MapGroupByGroups, key: JsValue, value: JsValue) {
+     let key = canonicalize_keyed_collection_key(key);
+-    match map_group_by_bucket(groups, &key) {
+-        Some(bucket) => map_group_by_push(bucket, value),
+-        None => {
+-            let mut bucket = Vec::new();
+-            map_group_by_push(&mut bucket, value);
+-            map_group_by_insert(groups, key, bucket);
+-        }
+-    }
++    groups.entry(key).or_default().push(value);
+ }
+
+ /// Kitesurf: run one `Map.groupBy` iteration.
+@@ -997,21 +969,10 @@ impl Map {
+         match this
+             .with_object(|obj| {
+                 let mut map = obj.downcast_mut::<OrderedMap<JsValue>>()?;
+-
+-                // 4. For each Record { [[Key]], [[Value]] } p of M.[[MapData]], do
+-                if let Some(existing) = map.get(key) {
+-                    // a. If p.[[Key]] is not empty and SameValue(p.[[Key]], key) is true, return p.[[Value]].
+-                    return Some(existing.clone());
+-                }
+-
+-                // 3. Set key to CanonicalizeKeyedCollectionKey(key).
+-                // 5. Let p be the Record { [[Key]]: key, [[Value]]: value }.
+-                // 6. Append p to M.[[MapData]].
++                // 3. CanonicalizeKeyedCollectionKey treats -0 and +0 alike for lookup.
+                 let key = canonicalize_keyed_collection_key_ref(key);
+-                map.insert_borrowed(key, value.clone());
+-
+-                // 7. Return value.
+-                Some(value.clone())
++                // 4-7. Single probe returns the existing value or inserts and returns `value`.
++                Some(map.get_or_insert_borrowed(key, value))
+             })
+             .flatten()
+         {
+diff --git a/src/builtins/map/ordered_map.rs b/src/builtins/map/ordered_map.rs
+index 76985b9..57ca7c1 100644
+--- a/src/builtins/map/ordered_map.rs
++++ b/src/builtins/map/ordered_map.rs
+@@ -126,7 +126,7 @@ fn hash_key<H: Hasher>(key: &JsValue, state: &mut H) {
+         state.write_u32(integer as u32);
+         return;
+     }
+-    match key.with_string(short_latin1_word) {
++    match key.with_string(short_string_word) {
+         Some(Some(word)) => {
+             state.write_u64(word);
+             return;
+@@ -153,9 +153,9 @@ fn hash_key<H: Hasher>(key: &JsValue, state: &mut H) {
+     hash_key_rest(key, state);
+ }
+
+-/// Kitesurf: packs a Latin1 string of up to three code units into `hash_string`'s short word.
++/// Kitesurf: packs a string of up to three code units into `hash_string`'s short word.
+ #[inline(always)]
+-fn short_latin1_word(string: &JsString) -> Option<u64> {
++fn short_string_word(string: &JsString) -> Option<u64> {
+     match string.variant() {
+         JsStrVariant::Latin1(bytes) => match bytes {
+             [] => Some(0),
+@@ -169,7 +169,18 @@ fn short_latin1_word(string: &JsString) -> Option<u64> {
+             ),
+             _ => None,
+         },
+-        JsStrVariant::Utf16(_) => None,
++        JsStrVariant::Utf16(units) => match units {
++            [] => Some(0),
++            [a] => Some((1u64 << 48) | u64::from(*a)),
++            [a, b] => Some((2u64 << 48) | u64::from(*a) | (u64::from(*b) << 16)),
++            [a, b, c] => Some(
++                (3u64 << 48)
++                    | u64::from(*a)
++                    | (u64::from(*b) << 16)
++                    | (u64::from(*c) << 32),
++            ),
++            _ => None,
++        },
+     }
+ }
+
+@@ -194,8 +205,8 @@ fn same_value_zero(a: &JsValue, b: &JsValue) -> bool {
+             None => b.as_number().is_some_and(|y| f64::from(x) == y),
+         };
+     }
+-    if a.is_string() {
+-        return a.with_string(|x| b.with_string(|y| x == y)).flatten() == Some(true);
++    if let Some(result) = a.with_string(|x| b.with_string(|y| x == y)) {
++        return result == Some(true);
+     }
+     if let Some(x) = a.as_number() {
+         return b
+@@ -441,6 +452,23 @@ impl<V> OrderedMap<V> {
+         }
+     }
+
++    /// Kitesurf: return the stored value or insert `value` with one hash probe.
++    pub(crate) fn get_or_insert_borrowed(&mut self, key: &JsValue, value: &V) -> V
++    where
++        V: Clone,
++    {
++        self.maybe_compact();
++        let key_ref = MapKeyRef(key);
++        let hash = self.map.hasher().hash_one(&key_ref);
++        match self.map.raw_entry_mut_v1().from_key_hashed_nocheck(hash, &key_ref) {
++            RawEntryMut::Occupied(entry) => entry.get().clone(),
++            RawEntryMut::Vacant(entry) => {
++                entry.insert_hashed_nocheck(hash, MapKey::Key(key.clone()), value.clone());
++                value.clone()
++            }
++        }
++    }
++
+     /// Inserts an owned key, moving it into the table when it is new.
+     pub(crate) fn insert_owned(&mut self, key: JsValue, value: V) {
+         self.maybe_compact();
+@@ -607,7 +635,7 @@ impl<V: Default> OrderedMap<V> {
+     #[inline(never)]
+     fn remove_tombstone(&mut self, key: &JsValue) -> Option<V> {
+         let index = self.map.get_index_of(&MapKeyRef(key))?;
+-        if self.lock == 0 && self.map.len() == 1 {
++        if index + 1 == self.map.len() {
+             return self.map.swap_remove_index(index).map(|(_, value)| value);
+         }
+         self.map
+@@ -760,6 +788,54 @@ mod tests {
+         assert_eq!(map.len(), 6);
+     }
+
++    /// Short UTF-16 keys hash and compare like Latin1 keys across the 3/4-unit boundary.
++    #[test]
++    fn short_utf16_keys_match_latin1_keys() {
++        use crate::{JsString, JsValue};
++        use boa_string::JsStr;
++
++        for text in ["", "a", "ab", "abc", "abcd"] {
++            let latin1 = JsString::from(text);
++            let units: Vec<u16> = text.encode_utf16().collect();
++            let utf16 = JsString::from(JsStr::utf16(&units));
++            let mut map = OrderedMap::new();
++            assert!(map.insert(JsValue::new(latin1), 1).is_none());
++            assert_eq!(map.get(&JsValue::new(utf16.clone())), Some(&1));
++            assert!(map.contains_key(&JsValue::new(utf16)));
++        }
++    }
++
++    /// `getOrInsert` returns an existing value or inserts the default with one probe.
++    #[test]
++    fn get_or_insert_uses_existing_entry_or_inserts_once() {
++        let mut map = OrderedMap::new();
++        let key = JsValue::new(crate::JsString::from("k"));
++        assert_eq!(map.get_or_insert_borrowed(&key, &7), 7);
++        assert_eq!(map.get_or_insert_borrowed(&key, &9), 7);
++        assert_eq!(map.len(), 1);
++        assert_eq!(map.get(&key), Some(&7));
++    }
++
++    /// Removing the trailing entry drops it without a placeholder even while locked.
++    #[test]
++    fn trailing_removal_under_lock_keeps_live_cursor() {
++        let mut map = OrderedMap::new();
++        for index in 0..4 {
++            map.insert(JsValue::new(index), index);
++        }
++        map.lock();
++        assert_eq!(map.remove(&JsValue::new(3)), Some(3));
++        assert_eq!(map.full_len(), 3);
++        assert_eq!(map.len(), 3);
++        let keys = map
++            .iter()
++            .map(|(key, _)| key.as_number().expect("number key"))
++            .collect::<Vec<_>>();
++        assert_eq!(keys, [0.0, 1.0, 2.0]);
++        map.unlock();
++        assert_eq!(map.full_len(), 3);
++    }
++
+     /// Short Latin1 and UTF-16 strings hash and compare alike, including packed lengths.
+     #[test]
+     fn short_strings_share_key_hashes_and_owned_inserts_update() {
+diff --git a/src/builtins/map/tests.rs b/src/builtins/map/tests.rs
+index 79a0571..bedea23 100644
+--- a/src/builtins/map/tests.rs
++++ b/src/builtins/map/tests.rs
+@@ -660,6 +660,21 @@ fn for_each_observes_live_additions_and_deletions() {
+     ]);
+ }
+
++#[test]
++fn delete_trailing_entry_during_iteration_preserves_live_values() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const map = new Map([["a", 1], ["b", 2], ["c", 3]]);
++            const seen = [];
++            for (const [k, v] of map) {
++                seen.push(k + v);
++                if (k === "a") map.delete("c");
++            }
++            return seen.join(",") === "a1,b2" && map.size === 2;
++        })()
++    "#})]);
++}
++
+ #[test]
+ fn fast_map_methods_preserve_results_errors_and_arguments() {
+     run_test_actions([TestAction::assert(indoc! {r#"
+diff --git a/src/builtins/set/ordered_set.rs b/src/builtins/set/ordered_set.rs
+index f94c2a1..ef93749 100644
+--- a/src/builtins/set/ordered_set.rs
++++ b/src/builtins/set/ordered_set.rs
+@@ -161,7 +161,7 @@ impl OrderedSet {
+         let Some(index) = self.inner.get_index_of(&MapKeyRef(value)) else {
+             return false;
+         };
+-        if self.lock == 0 && self.inner.len() == 1 {
++        if index + 1 == self.inner.len() {
+             return self.inner.swap_remove_index(index).is_some();
+         }
+         self.inner.insert(MapKey::Empty(self.empty_count), ());
+diff --git a/src/builtins/set/set_iterator.rs b/src/builtins/set/set_iterator.rs
+index f4cd57f..1fc946b 100644
+--- a/src/builtins/set/set_iterator.rs
++++ b/src/builtins/set/set_iterator.rs
+@@ -98,9 +98,7 @@ impl SetIterator {
+             entries.data().next_entry(cursor).cloned()
+         };
+         if value.is_none() {
+-            if let Some(lock) = iterated_set.take() {
+-                lock.release();
+-            }
++            drop(iterated_set.take());
+         }
+         value
+     }
+@@ -125,14 +123,52 @@ impl SetIterator {
+             entries.data().next_entry(cursor).cloned()
+         };
+         let Some(element) = element else {
+-            if let Some(lock) = iterated_set.take() {
+-                lock.release();
+-            }
++            drop(iterated_set.take());
+             return None;
+         };
+         Some(Array::create_array_from_pair(element.clone(), element, context).into())
+     }
+
++    /// Kitesurf: drain up to `limit` values into `sink` and release a spent set lock.
++    pub(crate) fn drain_values_into(
++        &mut self,
++        limit: usize,
++        sink: &mut dyn FnMut(JsValue),
++    ) -> bool {
++        let Self {
++            iterated_set,
++            cursor,
++            iteration_kind,
++        } = self;
++        if matches!(*iteration_kind, PropertyNameKind::KeyAndValue) {
++            return false;
++        }
++        let mut exhausted = false;
++        let added = {
++            let Some(lock) = iterated_set.as_ref() else {
++                return false;
++            };
++            let Ok(entries) = lock.0.try_borrow() else {
++                return false;
++            };
++            let data = entries.data();
++            let mut added = false;
++            for _ in 0..limit {
++                let Some(value) = data.next_entry(&mut *cursor) else {
++                    exhausted = true;
++                    break;
++                };
++                sink(value.clone());
++                added = true;
++            }
++            added
++        };
++        if exhausted {
++            drop(iterated_set.take());
++        }
++        added
++    }
++
+     /// Abstract operation `CreateSetIterator( set, kind )`
+     ///
+     /// Creates a new iterator over the given set.
+@@ -227,9 +263,7 @@ impl SetIterator {
+             })
+         };
+         let Some(element) = element else {
+-            if let Some(lock) = set_iterator.iterated_set.take() {
+-                lock.release();
+-            }
++            drop(set_iterator.iterated_set.take());
+             return Ok(None);
+         };
+         let item = match element {
+diff --git a/src/builtins/set/tests.rs b/src/builtins/set/tests.rs
+index 9ae9951..62ae31b 100644
+--- a/src/builtins/set/tests.rs
++++ b/src/builtins/set/tests.rs
+@@ -724,6 +724,21 @@ fn for_each_observes_live_additions_and_deletions() {
+     ]);
+ }
+
++#[test]
++fn delete_trailing_entry_during_iteration_preserves_live_values() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const set = new Set([1, 2, 3]);
++            const seen = [];
++            for (const value of set) {
++                seen.push(value);
++                if (value === 1) set.delete(3);
++            }
++            return seen.join(",") === "1,2" && set.size === 2;
++        })()
++    "#})]);
++}
++
+ #[test]
+ fn fast_set_methods_preserve_results_errors_and_arguments() {
+     run_test_actions([TestAction::assert(indoc! {r#"
