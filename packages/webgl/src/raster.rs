@@ -93,11 +93,10 @@ const VRS_QUADS: usize = LANES_PER_BATCH;
 /// Maximum quad columns one tile can touch for the affine strip column scratch: 32 pixels
 /// on a quad grid starting one pixel before an odd tile origin.
 const AFFINE_COLS: usize = 18;
-/// Clipped box span one axis needs before the 4x4 super-quad packing beats the per-quad walk.
-/// A 4x4 super-quad pushes four lanes for sixteen pixels, so it only amortizes when the
-/// triangle fills most of a tile across. Measured on the occluded Aquarium frame, spans of 6,
-/// 8 and 12 were 1.2-1.3x slower than exact; three quarters of a tile is 1.1x faster.
-const VRS_COARSE_SPAN: i32 = TILE_SIZE * 3 / 4;
+/// Clipped box span one axis needs before 4x4 super-quad packing beats the per-quad walk.
+/// Tight 2x2 VRS already handles varying-UV mipmapped draws, so coarse VRS now serves computed-UV
+/// and cubemap draws where a 12x8 tile clip saves ~2x fragment lanes over per-quad fallback.
+const VRS_COARSE_SPAN: i32 = 12;
 /// Clipped box span both axes need before the coarse walk is considered at all: two super-quads.
 const VRS_COARSE_MIN: i32 = 8;
 /// `builtin_id::*` bits that read `gl_FragCoord`, which a quad-centre sample cannot reproduce.
