@@ -1,0 +1,784 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 17:59:17 +0000
+Subject: [PATCH] string: cache match substrings and streamline regexp replace
+ and symbols
+
+Stream global functional RegExp.replace without collecting match vectors,
+cache bounded short Latin-1 match substrings, bypass generic symbol method
+lookup for pristine RegExp symbol methods, and map short ASCII case strings
+in one pass.
+---
+ src/builtins/json/tests.rs   |  36 ++++
+ src/builtins/regexp/mod.rs   | 405 ++++++++++++++++++++++++++++++++++-
+ src/builtins/regexp/tests.rs | 150 +++++++++++++
+ src/builtins/string/mod.rs   |  36 ++++
+ src/builtins/string/tests.rs |  20 ++
+ 5 files changed, 644 insertions(+), 3 deletions(-)
+
+diff --git a/src/builtins/json/tests.rs b/src/builtins/json/tests.rs
+index 61e1168..78e629e 100644
+--- a/src/builtins/json/tests.rs
++++ b/src/builtins/json/tests.rs
+@@ -1214,3 +1214,39 @@ fn json_fast_paths_preserve_number_unicode_and_hook_parity() {
+         ),
+     ]);
+ }
++
++#[test]
++fn json_string_cache_eviction_roundtrip_and_hook_controls() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const obj = {};
++            for (let i = 0; i < 120; i++) obj["k" + i.toString(36)] = "v" + i.toString(36);
++            const text = JSON.stringify(obj);
++            if (JSON.stringify(JSON.parse(text)) !== text) return false;
++
++            const parsed = JSON.parse('{"\\ud83d\\ude00":"ok"}');
++            if (parsed["\uD83D\uDE00"] !== "ok") return false;
++            if (JSON.stringify(parsed) !== '{"\uD83D\uDE00":"ok"}') return false;
++            if (JSON.stringify("\uD800") !== '"\\ud800"') return false;
++
++            let getCalls = 0, toJsonCalls = 0;
++            const holder = {};
++            Object.defineProperty(holder, "a", {
++                enumerable: true,
++                get() { getCalls++; return { toJSON() { toJsonCalls++; return [1, 2]; } }; },
++            });
++            if (JSON.stringify(holder) !== '{"a":[1,2]}' || getCalls !== 1 || toJsonCalls !== 1)
++                return false;
++
++            const original = Object.prototype.toJSON;
++            try {
++                Object.prototype.toJSON = function (k) { return "p:" + k; };
++                if (JSON.stringify({ a: 1 }) !== '"p:"') return false;
++            } finally {
++                if (original === undefined) delete Object.prototype.toJSON;
++                else Object.prototype.toJSON = original;
++            }
++            return JSON.stringify({ a: 1 }) === '{"a":1}';
++        })()
++    "#})]);
++}
+diff --git a/src/builtins/regexp/mod.rs b/src/builtins/regexp/mod.rs
+index 23e27af..0d81562 100644
+--- a/src/builtins/regexp/mod.rs
++++ b/src/builtins/regexp/mod.rs
+@@ -70,7 +70,86 @@ static BYTE_STATIC_STRINGS: [StaticString; 256] = {
+     strings
+ };
+
+-/// Kitesurf: one match or capture substring, reusing the static single-char strings.
++/// Kitesurf: bounded direct-mapped cache of short Latin-1 match substrings.
++const MATCH_SUBSTRING_CACHE_MAX_LEN: usize = 16;
++const MATCH_SUBSTRING_CACHE_SLOTS: usize = 256;
++
++/// Kitesurf: one cached short Latin-1 substring with its bytes and hash.
++struct CachedSubstring {
++    hash: u32,
++    len: u8,
++    bytes: [u8; MATCH_SUBSTRING_CACHE_MAX_LEN],
++    value: JsString,
++}
++
++/// Kitesurf: direct-mapped cache of short match substrings reused across matches.
++struct MatchSubstringCache {
++    slots: Vec<Option<CachedSubstring>>,
++}
++
++impl MatchSubstringCache {
++    fn new() -> Self {
++        Self {
++            slots: (0..MATCH_SUBSTRING_CACHE_SLOTS).map(|_| None).collect(),
++        }
++    }
++
++    #[inline]
++    fn intern(&mut self, bytes: &[u8]) -> JsString {
++        let hash = match_substring_hash(bytes);
++        let slot = hash as usize & (MATCH_SUBSTRING_CACHE_SLOTS - 1);
++        if let Some(entry) = &self.slots[slot]
++            && entry.hash == hash
++            && usize::from(entry.len) == bytes.len()
++            && &entry.bytes[..bytes.len()] == bytes
++        {
++            return entry.value.clone_ref();
++        }
++        let mut stored = [0u8; MATCH_SUBSTRING_CACHE_MAX_LEN];
++        stored[..bytes.len()].copy_from_slice(bytes);
++        let value = JsString::from(JsStr::latin1(bytes));
++        self.slots[slot] = Some(CachedSubstring {
++            hash,
++            len: bytes.len() as u8,
++            bytes: stored,
++            value: value.clone_ref(),
++        });
++        value
++    }
++}
++
++thread_local! {
++    static MATCH_SUBSTRING_CACHE: RefCell<Option<MatchSubstringCache>> =
++        const { RefCell::new(None) };
++}
++
++/// Kitesurf: cheap hash for short match substrings: mostly one or two word loads.
++#[inline]
++fn match_substring_hash(bytes: &[u8]) -> u32 {
++    let mut hash = 0x811c_9dc5u32 ^ (bytes.len() as u32);
++    let (chunks, rest) = bytes.as_chunks::<4>();
++    for chunk in chunks {
++        hash = (hash ^ u32::from_le_bytes(*chunk)).wrapping_mul(0x0100_0193);
++    }
++    for &byte in rest {
++        hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
++    }
++    hash ^ (hash >> 16)
++}
++
++/// Kitesurf: returns a shared `JsString` for a short Latin-1 match substring.
++fn cached_match_substring(bytes: &[u8]) -> JsString {
++    if bytes.len() > MATCH_SUBSTRING_CACHE_MAX_LEN {
++        return JsString::from(JsStr::latin1(bytes));
++    }
++    MATCH_SUBSTRING_CACHE.with(|cell| {
++        let mut slot = cell.borrow_mut();
++        slot.get_or_insert_with(MatchSubstringCache::new)
++            .intern(bytes)
++    })
++}
++
++/// Kitesurf: one match or capture substring, reusing static and cached short strings.
+ fn match_substring(source: &JsString, start: usize, end: usize) -> JsString {
+     if start == end {
+         return JsString::default();
+@@ -92,6 +171,12 @@ fn match_substring(source: &JsString, start: usize, end: usize) -> JsString {
+     if start == 0 && end == source.len() {
+         return source.clone_ref();
+     }
++    if let JsStrVariant::Latin1(bytes) = source.as_str().variant()
++        && let Some(slice) = bytes.get(start..end)
++        && slice.len() <= MATCH_SUBSTRING_CACHE_MAX_LEN
++    {
++        return cached_match_substring(slice);
++    }
+     source.slice(start, end)
+ }
+
+@@ -603,6 +688,42 @@ impl FastBackref {
+         }
+         Some(Self { class, sep })
+     }
++
++    /// Kitesurf: whether every class run in `bytes` fits the fast scanner's bound.
++    fn runs_within_bound_bytes(&self, bytes: &[u8]) -> bool {
++        let bits = &self.class.bits;
++        let negated = self.class.negated;
++        let mut run = 0usize;
++        for &byte in bytes {
++            let member =
++                (bits[usize::from(byte >> 3) & 0x1F] & (1 << (byte & 7)) != 0) != negated;
++            if member {
++                run += 1;
++                if run > FAST_BACKREF_RUN_MAX {
++                    return false;
++                }
++            } else {
++                run = 0;
++            }
++        }
++        true
++    }
++
++    /// Kitesurf: whether every class run in `units` fits the fast scanner's bound.
++    fn runs_within_bound_units(&self, units: &[u16]) -> bool {
++        let mut run = 0usize;
++        for &unit in units {
++            if self.class.matches(unit) {
++                run += 1;
++                if run > FAST_BACKREF_RUN_MAX {
++                    return false;
++                }
++            } else {
++                run = 0;
++            }
++        }
++        true
++    }
+ }
+
+ /// Kitesurf: longest class run the backreference fast path scans before deferring.
+@@ -4860,10 +4981,29 @@ fn replace_fn_fast(
+     }
+ }
+
++/// Kitesurf: whether the fast path can match without a mid-loop regress fallback.
++fn global_fn_fast_streamable(fast: &FastPath, subject: &MatchInput<'_>) -> bool {
++    if fast.requires_ascii() && !matches!(subject, MatchInput::Ascii(_)) {
++        return false;
++    }
++    match fast {
++        FastPath::Literal(_) | FastPath::Line(_) | FastPath::Class(_) | FastPath::Capture(_) => {
++            true
++        }
++        FastPath::Backref(backref) => match subject.byte_slice() {
++            Some(bytes) => backref.runs_within_bound_bytes(bytes),
++            None => subject
++                .unit_slice()
++                .is_some_and(|units| backref.runs_within_bound_units(units)),
++        },
++        FastPath::General(_) | FastPath::None => false,
++    }
++}
++
+ /// Kitesurf: the global functional-replace fast path.
+ ///
+-/// All matches are collected before any callback runs, matching `RegExp.prototype[@@replace]`
+-/// and keeping callback re-entrancy from changing the collected results.
++/// Fallback-free fast paths stream matches and callbacks without collecting, matching the
++/// callback-visible `lastIndex` of the spec's collect loop. Other fast paths collect first.
+ #[inline(never)]
+ fn replace_global_fn_fast(
+     object: &JsObject,
+@@ -4880,6 +5020,78 @@ fn replace_global_fn_fast(
+     let match_unicode =
+         flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
+     let full_unicode = flags.contains(RegExpFlags::UNICODE);
++    let subject = MatchInput::new(source, match_unicode, matcher.needs_ascii_probe());
++    if !global_fn_fast_streamable(matcher.fast, &subject) {
++        return replace_global_fn_fast_collect(object, matcher, flags, source, callable, context);
++    }
++
++    // The exec loop finishes with a pristine global `lastIndex` of 0 before callbacks run.
++    set_dense_last_index(object, 0);
++
++    let length = source.len() as u64;
++    let mut pos = 0u64;
++    let mut next_source_position = 0usize;
++    let mut buffer: Option<ReplacementSink<'_>> = None;
++    loop {
++        if pos > length {
++            break;
++        }
++        let Some(match_value) = subject.find(matcher, pos as usize) else {
++            break;
++        };
++        let start = match_value.start();
++        let end = match_value.end();
++        // NOTE: regress currently doesn't support the sticky flag so we emulate it.
++        if sticky && start as u64 != pos {
++            break;
++        }
++        let replacement = call_replacer(
++            source,
++            start,
++            end,
++            &match_value,
++            None,
++            callable,
++            context,
++        )?;
++        if start >= next_source_position {
++            let sink = buffer.get_or_insert_with(|| ReplacementSink::for_source(source));
++            sink.push_source(next_source_position, start);
++            sink.push_replacement_any(&replacement);
++            next_source_position = end;
++        }
++        pos = if start == end {
++            advance_string_index(source, end as u64, full_unicode)
++        } else {
++            end as u64
++        };
++    }
++    let Some(mut buffer) = buffer else {
++        return Ok(Some(source.clone_ref().into()));
++    };
++    if next_source_position < source.len() {
++        buffer.push_source(next_source_position, source.len());
++    }
++    Ok(Some(buffer.into_js_string().into()))
++}
++
++/// Kitesurf: collecting global functional replace for paths that may fall back to regress.
++///
++/// All matches are collected before any callback runs, matching `RegExp.prototype[@@replace]`
++/// and keeping callback re-entrancy from changing the collected results.
++#[inline(never)]
++fn replace_global_fn_fast_collect(
++    object: &JsObject,
++    matcher: Matcher<'_>,
++    flags: RegExpFlags,
++    source: &JsString,
++    callable: &JsObject,
++    context: &mut Context,
++) -> JsResult<Option<JsValue>> {
++    let sticky = flags.contains(RegExpFlags::STICKY);
++    let match_unicode =
++        flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
++    let full_unicode = flags.contains(RegExpFlags::UNICODE);
+
+     // 9.b. Perform ? Set(rx, "lastIndex", +0𝔽, true).
+     set_dense_last_index(object, 0);
+@@ -4964,6 +5176,71 @@ fn replace_global_fn_fast_ranges(
+     let match_unicode =
+         flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
+     let full_unicode = flags.contains(RegExpFlags::UNICODE);
++    let subject = MatchInput::new(source, match_unicode, matcher.needs_ascii_probe());
++    if !global_fn_fast_streamable(matcher.fast, &subject) {
++        return replace_global_fn_fast_ranges_collect(
++            object, matcher, flags, source, callable, context,
++        );
++    }
++
++    // The exec loop finishes with a pristine global `lastIndex` of 0 before callbacks run.
++    set_dense_last_index(object, 0);
++
++    let length = source.len() as u64;
++    let mut pos = 0u64;
++    let mut next_source_position = 0usize;
++    let mut buffer: Option<ReplacementSink<'_>> = None;
++    loop {
++        if pos > length {
++            break;
++        }
++        let Some(range) = subject.find_range(matcher, pos as usize) else {
++            break;
++        };
++        // NOTE: regress currently doesn't support the sticky flag so we emulate it.
++        if sticky && range.start as u64 != pos {
++            break;
++        }
++        let start = range.start;
++        let end = range.end;
++        let match_value = MatchValue::Literal(Range { start, end });
++        let replacement =
++            call_replacer(source, start, end, &match_value, None, callable, context)?;
++        if start >= next_source_position {
++            let sink = buffer.get_or_insert_with(|| ReplacementSink::for_source(source));
++            sink.push_source(next_source_position, start);
++            sink.push_replacement_any(&replacement);
++            next_source_position = end;
++        }
++        pos = if start == end {
++            advance_string_index(source, end as u64, full_unicode)
++        } else {
++            end as u64
++        };
++    }
++    let Some(mut buffer) = buffer else {
++        return Ok(Some(source.clone_ref().into()));
++    };
++    if next_source_position < source.len() {
++        buffer.push_source(next_source_position, source.len());
++    }
++    Ok(Some(buffer.into_js_string().into()))
++}
++
++/// Kitesurf: collecting global functional replace for capture-less patterns that may fall back.
++#[inline(never)]
++fn replace_global_fn_fast_ranges_collect(
++    object: &JsObject,
++    matcher: Matcher<'_>,
++    flags: RegExpFlags,
++    source: &JsString,
++    callable: &JsObject,
++    context: &mut Context,
++) -> JsResult<Option<JsValue>> {
++    let sticky = flags.contains(RegExpFlags::STICKY);
++    let match_unicode =
++        flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
++    let full_unicode = flags.contains(RegExpFlags::UNICODE);
+
+     // 9.b. Perform ? Set(rx, "lastIndex", +0𝔽, true).
+     set_dense_last_index(object, 0);
+@@ -5280,6 +5557,128 @@ fn has_regexp_template_shape(rx: &JsObject, context: &Context) -> bool {
+             .to_addr_usize()
+ }
+
++/// Kitesurf: the builtin `RegExp.prototype` symbol method a pristine receiver may call.
++#[derive(Clone, Copy)]
++pub(crate) enum RegExpSymbolMethod {
++    Match,
++    Replace,
++    Search,
++    Split,
++}
++
++impl RegExpSymbolMethod {
++    fn symbol(self) -> JsSymbol {
++        match self {
++            Self::Match => JsSymbol::r#match(),
++            Self::Replace => JsSymbol::replace(),
++            Self::Search => JsSymbol::search(),
++            Self::Split => JsSymbol::split(),
++        }
++    }
++
++    fn is_builtin(self, function: &crate::native_function::NativeFunction) -> bool {
++        match self {
++            Self::Match => function.is_fn_ptr(RegExp::r#match),
++            Self::Replace => function.is_fn_ptr(RegExp::replace),
++            Self::Search => function.is_fn_ptr(RegExp::search),
++            Self::Split => function.is_fn_ptr(RegExp::split),
++        }
++    }
++}
++
++/// Kitesurf: whether `receiver` is a pristine `RegExp` whose prototype keeps `method` builtin.
++fn has_pristine_symbol_method(
++    receiver: &JsValue,
++    method: RegExpSymbolMethod,
++    context: &Context,
++) -> bool {
++    let Some(object) = receiver.as_object() else {
++        return false;
++    };
++    if object.downcast_ref::<RegExp>().is_none() || !has_regexp_template_shape(&object, context) {
++        return false;
++    }
++    let prototype = context.intrinsics().constructors().regexp().prototype_ref();
++    let borrowed = prototype.borrow();
++    let properties = borrowed.properties();
++    let key = PropertyKey::from(method.symbol());
++    let Some(slot) = properties.shape.lookup(&key) else {
++        return false;
++    };
++    if slot.attributes.is_accessor_descriptor() {
++        return false;
++    }
++    let Some(function) = properties
++        .storage
++        .get(slot.index as usize)
++        .and_then(JsValue::as_object)
++    else {
++        return false;
++    };
++    let Some(native) = function.downcast_ref::<NativeFunctionObject>() else {
++        return false;
++    };
++    native
++        .realm
++        .as_ref()
++        .is_none_or(|realm| realm == context.realm())
++        && method.is_builtin(&native.f)
++}
++
++impl RegExp {
++    /// Kitesurf: invokes the builtin `RegExp.prototype[@@replace]` for a pristine `RegExp`.
++    pub(crate) fn try_pristine_replace(
++        receiver: &JsValue,
++        string: &JsValue,
++        replace_value: &JsValue,
++        context: &mut Context,
++    ) -> JsResult<Option<JsValue>> {
++        if !has_pristine_symbol_method(receiver, RegExpSymbolMethod::Replace, context) {
++            return Ok(None);
++        }
++        let args = [string.clone(), replace_value.clone()];
++        Self::replace(receiver, &args, context).map(Some)
++    }
++
++    /// Kitesurf: invokes the builtin `RegExp.prototype[@@split]` for a pristine `RegExp`.
++    pub(crate) fn try_pristine_split(
++        receiver: &JsValue,
++        string: &JsValue,
++        limit: &JsValue,
++        context: &mut Context,
++    ) -> JsResult<Option<JsValue>> {
++        if !has_pristine_symbol_method(receiver, RegExpSymbolMethod::Split, context) {
++            return Ok(None);
++        }
++        let args = [string.clone(), limit.clone()];
++        Self::split(receiver, &args, context).map(Some)
++    }
++
++    /// Kitesurf: invokes the builtin `RegExp.prototype[@@match]` for a pristine `RegExp`.
++    pub(crate) fn try_pristine_match(
++        receiver: &JsValue,
++        string: &JsValue,
++        context: &mut Context,
++    ) -> JsResult<Option<JsValue>> {
++        if !has_pristine_symbol_method(receiver, RegExpSymbolMethod::Match, context) {
++            return Ok(None);
++        }
++        Self::r#match(receiver, std::slice::from_ref(string), context).map(Some)
++    }
++
++    /// Kitesurf: invokes the builtin `RegExp.prototype[@@search]` for a pristine `RegExp`.
++    pub(crate) fn try_pristine_search(
++        receiver: &JsValue,
++        string: &JsValue,
++        context: &mut Context,
++    ) -> JsResult<Option<JsValue>> {
++        if !has_pristine_symbol_method(receiver, RegExpSymbolMethod::Search, context) {
++            return Ok(None);
++        }
++        Self::search(receiver, std::slice::from_ref(string), context).map(Some)
++    }
++}
++
+ /// Kitesurf: `ToLength` of a plain number without any observable conversion.
+ #[inline]
+ fn number_to_length(variant: JsVariant) -> Option<u64> {
+diff --git a/src/builtins/regexp/tests.rs b/src/builtins/regexp/tests.rs
+index 7b79d16..d591888 100644
+--- a/src/builtins/regexp/tests.rs
++++ b/src/builtins/regexp/tests.rs
+@@ -1195,4 +1195,154 @@ fn invalid_patterns_throw_syntax_error_and_string_match() {
+     ]);
+ }
+
++#[test]
++fn streaming_functional_replace_preserves_last_index_and_callbacks() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const re = /(\w+)-\1/g;
++            const seen = [];
++            const out = "aa-aa bb-cc dd-dd".replace(re, function (whole, w, offset) {
++                seen.push([whole, w, offset, re.lastIndex]);
++                re.lastIndex = 99;
++                return w.toUpperCase();
++            });
++            if (out !== "AA bb-cc DD") return false;
++            if (JSON.stringify(seen) !== JSON.stringify([["aa-aa","aa",0,0],["dd-dd","dd",12,99]]))
++                return false;
++            if (re.lastIndex !== 99) return false;
++
++            const a = "x".repeat(70);
++            const r2 = /(\w+)-\1/g;
++            const calls = [];
++            const out2 = (a + "-" + a).replace(r2, function (m, c, off) {
++                calls.push([m.length, c.length, off, r2.lastIndex]);
++                r2.lastIndex = 5;
++                return "z";
++            });
++            if (out2 !== "z" || calls.length !== 1 || calls[0][0] !== 141 ||
++                calls[0][1] !== 70 || calls[0][2] !== 0 || calls[0][3] !== 0 ||
++                r2.lastIndex !== 5)
++                return false;
++
++            const r3 = /\d+/g;
++            const seen3 = [];
++            const out3 = "a1 b22 c333".replace(r3, function (m, off) {
++                seen3.push([m, off, r3.lastIndex]);
++                r3.lastIndex = 7;
++                return "[" + m + "]";
++            });
++            if (out3 !== "a[1] b[22] c[333]" || r3.lastIndex !== 7) return false;
++            if (JSON.stringify(seen3) !== JSON.stringify([["1",1,0],["22",4,7],["333",8,7]]))
++                return false;
++
++            const r4 = /\d+/gy;
++            const out4 = "12ab34".replace(r4, function (m) { return "X" + m; });
++            if (out4 !== "X12ab34" || r4.lastIndex !== 0) return false;
++
++            const r5 = /[a-z]+/gi;
++            const out5 = "CAF\u00c9 x".replace(r5, function (m) { return "(" + m + ")"; });
++            if (out5 !== "(CAF)\u00c9 (x)" || r5.lastIndex !== 0) return false;
++
++            const r6 = /(?<d>\d+)-(?<w>[a-z]+)/g;
++            const out6 = "12-ab 34-cd".replace(r6, function (m, d, w) { return w + d; });
++            return out6 === "ab12 cd34";
++        })()
++    "#})]);
++}
++
++#[test]
++fn pristine_symbol_fast_paths_respect_overrides() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const re = /[a-z]+/g;
++            if ("ab cd ef".replace(re, function (m) { return m.toUpperCase(); }) !== "AB CD EF")
++                return false;
++            if (re.lastIndex !== 0) return false;
++
++            let calls = 0;
++            const r = /a/g;
++            r[Symbol.replace] = function (s, rep) { calls++; return "own:" + s + ":" + rep; };
++            if ("aa".replace(r, "x") !== "own:aa:x" || calls !== 1) return false;
++
++            const origReplace = RegExp.prototype[Symbol.replace];
++            try {
++                RegExp.prototype[Symbol.replace] = function (s, rep) {
++                    calls++;
++                    return "proto:" + s + ":" + rep;
++                };
++                if ("bb".replace(/b/g, "y") !== "proto:bb:y" || calls !== 2) return false;
++            } finally {
++                RegExp.prototype[Symbol.replace] = origReplace;
++            }
++            if ("bb".replace(/b/g, "y") !== "yy") return false;
++
++            const rm = /a/;
++            rm[Symbol.match] = function (s) { return "ownmatch:" + s; };
++            if ("abc".match(rm) !== "ownmatch:abc") return false;
++
++            const desc = Object.getOwnPropertyDescriptor(RegExp.prototype, Symbol.search);
++            let getters = 0;
++            try {
++                Object.defineProperty(RegExp.prototype, Symbol.search, {
++                    configurable: true,
++                    get() { getters++; return function () { return 42; }; },
++                });
++                if ("abc".search(/a/) !== 42 || getters !== 1) return false;
++            } finally {
++                Object.defineProperty(RegExp.prototype, Symbol.search, desc);
++            }
++            if ("abc".search(/b/) !== 1) return false;
++
++            const origSplit = RegExp.prototype[Symbol.split];
++            try {
++                RegExp.prototype[Symbol.split] = function () { return ["custom"]; };
++                const parts = "-".split(/-/);
++                if (parts.length !== 1 || parts[0] !== "custom") return false;
++            } finally {
++                RegExp.prototype[Symbol.split] = origSplit;
++            }
++            return "a,b".split(/,/).length === 2;
++        })()
++    "#})]);
++}
++
++#[test]
++fn short_match_substring_cache_matches_ground_truth() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            const parts = [];
++            for (let i = 0; i < 400; i++) parts.push("k" + i.toString(36) + "_" + i);
++            const text = parts.join(" ");
++            const tokens = text.match(/[a-z0-9_]+/g);
++            if (tokens === null || tokens.length !== parts.length) return false;
++            for (let i = 0; i < parts.length; i++) if (tokens[i] !== parts[i]) return false;
++            if (JSON.stringify(text.match(/[a-z0-9_]+/g)) !== JSON.stringify(parts)) return false;
++
++            const lens = [];
++            for (let n = 1; n <= 20; n++) lens.push("x".repeat(n));
++            const joined = lens.join("|");
++            if (JSON.stringify(joined.match(/(x+)/g)) !== JSON.stringify(lens)) return false;
++            const replaced = joined.replace(/(x+)/g, function (m) { return "[" + m + "]"; });
++            if (replaced !== lens.map(function (x) { return "[" + x + "]"; }).join("|"))
++                return false;
++
++            const u = "caf\u00e9 na\u00efve \u65e5\u672c\u8a9e \uD83D\uDE00 \u043f\u0440\u0438\u0432\u0435\u0442 ok";
++            const words = u.match(/[^\s]+/g);
++            if (words.length !== 6 || words[0] !== "caf\u00e9" ||
++                words[2] !== "\u65e5\u672c\u8a9e" || words[3] !== "\uD83D\uDE00" ||
++                words[5] !== "ok")
++                return false;
++
++            const lone = "a\uD800b";
++            if (lone.replace(/[a-z]/g, function (m) { return "(" + m + ")"; }) !== "(a)\uD800(b)")
++                return false;
++            const loneWords = "a\uD800b \uDC00c".match(/[^\s]+/g);
++            if (JSON.stringify(loneWords) !== JSON.stringify(["a\uD800b", "\uDC00c"])) return false;
++
++            const cells = " a, b ,c,  d , e ".split(/\s*,\s*/);
++            return JSON.stringify(cells) === JSON.stringify([" a", "b", "c", "d", "e "]);
++        })()
++    "#})]);
++}
++
+
+diff --git a/src/builtins/string/mod.rs b/src/builtins/string/mod.rs
+index ed9acbd..982af5e 100644
+--- a/src/builtins/string/mod.rs
++++ b/src/builtins/string/mod.rs
+@@ -1771,6 +1771,9 @@ impl String {
+         // 2. If regexp is an Object, then
+         let regexp = args.get_or_undefined(0);
+         if regexp.is_object() {
++            if let Some(result) = RegExp::try_pristine_match(regexp, o, context)? {
++                return Ok(result);
++            }
+             // a. Let matcher be ? GetMethod(regexp, @@match).
+             let matcher = regexp.get_method(JsSymbol::r#match(), context)?;
+             // b. If matcher is not undefined, then
+@@ -2210,6 +2213,9 @@ impl String {
+
+         // 2. If separator is an Object, then
+         if separator.is_object() {
++            if let Some(result) = RegExp::try_pristine_split(separator, this, limit, context)? {
++                return Ok(result);
++            }
+             // a. Let splitter be ? GetMethod(separator, @@split).
+             let splitter = separator.get_method(JsSymbol::split(), context)?;
+             // b. If splitter is not undefined, then
+@@ -2501,6 +2507,9 @@ impl String {
+         // 2. If regexp is an Object, then
+         let regexp = args.get_or_undefined(0);
+         if regexp.is_object() {
++            if let Some(result) = RegExp::try_pristine_search(regexp, o, context)? {
++                return Ok(result);
++            }
+             // a. Let searcher be ? GetMethod(regexp, @@search).
+             let searcher = regexp.get_method(JsSymbol::search(), context)?;
+             // b. If searcher is not undefined, then
+@@ -3182,6 +3191,11 @@ fn replace_symbol_replace(
+ ) -> JsResult<Option<JsValue>> {
+     // 2. If searchValue is an Object, then
+     if search_value.is_object() {
++        if let Some(result) =
++            RegExp::try_pristine_replace(search_value, o, replace_value, context)?
++        {
++            return Ok(Some(result));
++        }
+         // a. Let replacer be ? GetMethod(searchValue, @@replace).
+         let replacer = search_value.get_method(JsSymbol::replace(), context)?;
+
+@@ -3840,6 +3854,28 @@ fn case_string<const UPPER: bool>(string: &JsString) -> JsString {
+     let js_str = string.as_str();
+     match js_str.variant() {
+         crate::string::JsStrVariant::Latin1(bytes) => {
++            if bytes.len() <= 32 {
++                let mut mapped = [0u8; 32];
++                let mut non_ascii = 0u8;
++                let mut needs_change = false;
++                for (slot, &b) in mapped.iter_mut().zip(bytes) {
++                    non_ascii |= b;
++                    let out = if UPPER {
++                        b.to_ascii_uppercase()
++                    } else {
++                        b.to_ascii_lowercase()
++                    };
++                    needs_change |= out != b;
++                    *slot = out;
++                }
++                if non_ascii > 0x7F {
++                    return case_string_unicode::<UPPER>(string);
++                }
++                if !needs_change {
++                    return string.clone_ref();
++                }
++                return JsString::from(crate::string::JsStr::latin1(&mapped[..bytes.len()]));
++            }
+             let mut non_ascii = 0u8;
+             let mut needs_change = false;
+             for &b in bytes {
+diff --git a/src/builtins/string/tests.rs b/src/builtins/string/tests.rs
+index 0e3d470..08abffb 100644
+--- a/src/builtins/string/tests.rs
++++ b/src/builtins/string/tests.rs
+@@ -1630,3 +1630,23 @@ fn slice_substring_split_edge_controls() {
+         "#}),
+     ]);
+ }
++
++#[test]
++fn case_mapping_ascii_fast_path_boundaries_and_unicode() {
++    run_test_actions([TestAction::assert(indoc! {r#"
++        (() => {
++            for (let n = 0; n <= 40; n++) {
++                const lower = "a".repeat(n), upper = "A".repeat(n);
++                if (lower.toUpperCase() !== upper) return false;
++                if (upper.toLowerCase() !== lower) return false;
++                if (("x" + lower).toUpperCase() !== "X" + upper) return false;
++                if ((lower + "Z").toLowerCase() !== lower + "z") return false;
++            }
++            if ("\u00e9a".toUpperCase() !== "\u00c9A") return false;
++            if ("\u00c9A".toLowerCase() !== "\u00e9a") return false;
++            if ("\uD800a".toUpperCase() !== "\uD800A") return false;
++            if ("a\uD83D\uDE00b".toUpperCase() !== "A\uD83D\uDE00B") return false;
++            return "\u0131".toUpperCase() === "I";
++        })()
++    "#})]);
++}
