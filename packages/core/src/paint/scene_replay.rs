@@ -3473,9 +3473,18 @@ fn composite_rgba_over_opaque(
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+pub(crate) struct OverlayCache {
+    w: u32,
+    h: u32,
+    renderer: anyrender_vello_cpu::VelloCpuImageRenderer,
+    buf: Vec<u8>,
+}
+
 /// Bypasses full-screen vello_cpu when a scene paints a 1:1 full-viewport opaque image,
 /// optionally compositing a small source-over overlay (e.g. a HUD) on top.
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[allow(clippy::too_many_arguments)]
 fn try_fast_full_viewport_image(
     scene_bytes: &[u8],
     header: &scene_decode::SceneHeader,
@@ -3483,6 +3492,7 @@ fn try_fast_full_viewport_image(
     h: u32,
     store: &ResourceStore,
     inline_cache: Option<&mut InlineImageCache>,
+    overlay_cache: Option<&mut Option<OverlayCache>>,
     buffer: &mut Vec<u8>,
 ) -> Option<ReplayStats> {
     if w == 0 || h == 0 {
@@ -3544,14 +3554,28 @@ fn try_fast_full_viewport_image(
             opaque: true,
         });
     };
-    let mut overlay_buf = vec![0u8; (ow as usize) * (oh as usize) * 4];
-    let mut renderer = anyrender_vello_cpu::VelloCpuImageRenderer::new(ow, oh);
+    let overlay_len = (ow as usize) * (oh as usize) * 4;
+    let mut local_cache: Option<OverlayCache> = None;
+    let cache_slot = overlay_cache.unwrap_or(&mut local_cache);
+    let cached_overlay = match cache_slot {
+        Some(c) if c.w == ow && c.h == oh => {
+            c.renderer.reset();
+            c.buf.resize(overlay_len, 0);
+            c
+        }
+        slot => slot.insert(OverlayCache {
+            w: ow,
+            h: oh,
+            renderer: anyrender_vello_cpu::VelloCpuImageRenderer::new(ow, oh),
+            buf: vec![0u8; overlay_len],
+        }),
+    };
     let mut stats = ReplayStats {
         opaque: true,
         ..Default::default()
     };
     let mut decode_ok = true;
-    renderer.render(
+    cached_overlay.renderer.render(
         |scene| {
             let mut vis = OverlayFilterVisitor {
                 inner: ReplayVisitor {
@@ -3591,12 +3615,12 @@ fn try_fast_full_viewport_image(
             stats.missing_images = vis.inner.missing_images;
             stats.text_runs = vis.inner.text_runs;
         },
-        &mut overlay_buf,
+        &mut cached_overlay.buf,
     );
     if !decode_ok {
         return None;
     }
-    composite_rgba_over_opaque(buffer, w, &overlay_buf, ox0, oy0, ow, oh);
+    composite_rgba_over_opaque(buffer, w, &cached_overlay.buf, ox0, oy0, ow, oh);
     Some(stats)
 }
 
@@ -3605,6 +3629,17 @@ pub(crate) fn replay_to_rgba_with(
     scene_bytes: &[u8],
     store: &ResourceStore,
     slot: &mut Option<CachedRenderer>,
+    buffer: Vec<u8>,
+) -> Result<(Vec<u8>, u32, u32, ReplayStats), String> {
+    replay_to_rgba_with_overlay(scene_bytes, store, slot, None, buffer)
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn replay_to_rgba_with_overlay(
+    scene_bytes: &[u8],
+    store: &ResourceStore,
+    slot: &mut Option<CachedRenderer>,
+    overlay_cache: Option<&mut Option<OverlayCache>>,
     mut buffer: Vec<u8>,
 ) -> Result<(Vec<u8>, u32, u32, ReplayStats), String> {
     use anyrender_vello_cpu::{ImageCacheConfig, VelloCpuImageRenderer};
@@ -3613,9 +3648,16 @@ pub(crate) fn replay_to_rgba_with(
     let (w, h) = raster_dimensions(&header);
 
     let inline_cache = slot.as_mut().map(|c| &mut c.inline_cache);
-    if let Some(stats) =
-        try_fast_full_viewport_image(scene_bytes, &header, w, h, store, inline_cache, &mut buffer)
-    {
+    if let Some(stats) = try_fast_full_viewport_image(
+        scene_bytes,
+        &header,
+        w,
+        h,
+        store,
+        inline_cache,
+        overlay_cache,
+        &mut buffer,
+    ) {
         return Ok((buffer, w, h, stats));
     }
 
@@ -4050,6 +4092,7 @@ pub struct SceneRasterizer {
     retained: RefCell<Option<RetainedFrame>>,
     scratch: RefCell<Vec<u8>>,
     renderer: RefCell<Option<CachedRenderer>>,
+    overlay_renderer: RefCell<Option<OverlayCache>>,
 }
 
 // Manual RefUnwindSafe is valid in single-threaded Wasm: unwinding drops
@@ -4503,7 +4546,13 @@ impl SceneRasterizer {
             let (mut buffer, w, h, stats) = {
                 let _sp = tracing::info_span!("wasm.rasterize.replay").entered();
                 let buffer = std::mem::take(&mut *self.scratch.borrow_mut());
-                replay_to_rgba_with(scene, &store, &mut self.renderer.borrow_mut(), buffer)?
+                replay_to_rgba_with_overlay(
+                    scene,
+                    &store,
+                    &mut self.renderer.borrow_mut(),
+                    Some(&mut self.overlay_renderer.borrow_mut()),
+                    buffer,
+                )?
             };
             drop(store);
             *self.last_stats.borrow_mut() = stats;
