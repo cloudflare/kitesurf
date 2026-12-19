@@ -6287,7 +6287,10 @@ it("matches WPT idlharness WebGL prototypes, constants, and operation lengths", 
 
 it("exports WebGLObject from buildDocument", () => {
   // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- partial DomHandle fixture.
-  const dom = { documentNodeId: () => 0 } as unknown as Parameters<typeof buildDocument>[0];
+  const dom = {
+    documentNodeId: () => 0,
+    startupScan: () => ({ namedIds: [], shadowTemplates: [] }),
+  } as unknown as Parameters<typeof buildDocument>[0];
   const built = buildDocument(dom, {
     pageUrl: "https://example.test/webgl",
     initialCookieString: "",
