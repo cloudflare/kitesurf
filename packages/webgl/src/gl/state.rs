@@ -40,6 +40,14 @@ fn compressed_texture_formats(ext: &EnabledExtensions) -> Vec<u32> {
     formats
 }
 
+/// Cached index range, restart presence, and sequentiality of the staged decoded indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) struct IndexScratchMeta {
+    pub(super) range: Option<(u64, u64)>,
+    pub(super) has_restart: bool,
+    pub(super) sequential: bool,
+}
+
 /// Complete WebGL 1 & WebGL 2 context: objects, bindings, fixed-function state, and draws.
 pub struct GlContext {
     pub(super) api: GlApi,
@@ -204,6 +212,8 @@ pub struct GlContext {
     pub(super) index_scratch: Vec<u32>,
     /// Source identity of the decoded indices in `index_scratch`, when it came from `read_indices`.
     pub(super) index_scratch_source: Option<IndexSource>,
+    /// Cached index properties valid whenever `index_scratch_source` is `Some`.
+    pub(super) index_scratch_meta: IndexScratchMeta,
     /// Reused 16-lane attribute inputs, so no draw builds them on stack.
     pub(super) attrib_inputs: Box<[Lane16]>,
     /// Reused resolved per-vertex and per-instance attribute tables.
@@ -432,6 +442,7 @@ impl GlContext {
             resolved_attribs_counts: (0, 0),
             index_scratch: Vec::new(),
             index_scratch_source: None,
+            index_scratch_meta: IndexScratchMeta::default(),
             attrib_inputs: vec![Lane16::zero(); MAX_ATTRIB_SLOTS].into_boxed_slice(),
             per_vertex_attribs: vec![ResolvedAttrib::default(); MAX_VERTEX_ATTRIBS]
                 .into_boxed_slice(),

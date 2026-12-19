@@ -370,6 +370,36 @@ impl GlContext {
         Some((id, size))
     }
 
+    /// Computes an index slice's range, restart sentinel presence, and sequentiality in one pass.
+    fn compute_index_scratch_meta(indices: &[u32], restart: Option<u32>) -> IndexScratchMeta {
+        let first = indices.first().copied().unwrap_or(0);
+        let mut sequential = !indices.is_empty()
+            && u32::try_from(indices.len())
+                .ok()
+                .and_then(|len| first.checked_add(len))
+                .is_some();
+        let mut range: Option<(u64, u64)> = None;
+        let mut has_restart = false;
+        for (position, &value) in indices.iter().enumerate() {
+            if Some(value) == restart {
+                has_restart = true;
+                sequential = false;
+            } else {
+                let wide = u64::from(value);
+                range = Some(match range {
+                    Some((min, max)) => (min.min(wide), max.max(wide)),
+                    None => (wide, wide),
+                });
+                sequential &= value == first.wrapping_add(position as u32);
+            }
+        }
+        IndexScratchMeta {
+            range,
+            has_restart,
+            sequential,
+        }
+    }
+
     /// Reads `count` element indices into the shared scratch, reusing its capacity and skipping
     /// the decode when the same element-buffer range is still staged.
     pub(super) fn read_indices(&mut self, ty: u32, offset: usize, count: usize) -> bool {
@@ -446,10 +476,19 @@ impl GlContext {
         self.recycle_index_scratch(out);
         if !decoded {
             self.index_scratch_source = None;
+            self.index_scratch_meta = IndexScratchMeta::default();
             self.set_error(constants::INVALID_OPERATION);
             return false;
         }
-        self.index_scratch_source = (self.index_scratch.len() == count).then_some(source);
+        if self.index_scratch.len() == count {
+            let restart = self.restart_index_for(ty);
+            let meta = Self::compute_index_scratch_meta(&self.index_scratch, restart);
+            self.index_scratch_meta = meta;
+            self.index_scratch_source = Some(source);
+        } else {
+            self.index_scratch_source = None;
+            self.index_scratch_meta = IndexScratchMeta::default();
+        }
         true
     }
 
@@ -1036,14 +1075,10 @@ impl GlContext {
     /// Inclusive `min..=max` index range in `index_scratch`, when any index is staged.
     /// WebGL 2 fixed-index primitive restart sentinels are excluded from the range.
     fn staged_index_range(&self) -> Option<(u64, u64)> {
-        let restart = self
-            .index_scratch_source
-            .and_then(|source| self.restart_index_for(source.ty));
-        let mut values = self
-            .index_scratch
-            .iter()
-            .copied()
-            .filter(|&value| Some(value) != restart);
+        if self.index_scratch_source.is_some() {
+            return self.index_scratch_meta.range;
+        }
+        let mut values = self.index_scratch.iter().copied();
         let first = values.next()?;
         let (mut min, mut max) = (first, first);
         for value in values {
@@ -1299,6 +1334,7 @@ impl GlContext {
     /// Fills `index_scratch` with `count` indices starting at `base`.
     pub(super) fn fill_index_scratch(&mut self, base: u32, count: usize) {
         self.index_scratch_source = None;
+        self.index_scratch_meta = IndexScratchMeta::default();
         self.index_scratch.clear();
         self.index_scratch.reserve(count);
         for i in 0..count {
@@ -1354,11 +1390,14 @@ impl GlContext {
     ) {
         let indices = std::mem::take(&mut self.index_scratch);
         let source = self.index_scratch_source;
-        let restart = if sequential {
+        let meta = self.index_scratch_meta;
+        let has_cached_meta = source.is_some();
+        let restart = if sequential || (has_cached_meta && !meta.has_restart) {
             None
         } else {
             source.and_then(|source| self.restart_index_for(source.ty))
         };
+        let is_sequential = sequential || (has_cached_meta && meta.sequential);
         // Restart indices split the stream into independent primitive runs: each run resets
         // topology, strip winding parity, and fan/loop anchors.
         if let Some(restart) = restart {
@@ -1387,7 +1426,7 @@ impl GlContext {
             self.recycle_index_scratch(indices);
             return;
         }
-        let dedup_key = if sequential {
+        let dedup_key = if is_sequential {
             None
         } else {
             source.map(|source| IndexSlice {
@@ -1401,7 +1440,7 @@ impl GlContext {
             &indices,
             base_instance,
             instance_count,
-            sequential,
+            is_sequential,
             dedup_key,
         );
         self.recycle_index_scratch(indices);
@@ -1499,6 +1538,7 @@ impl GlContext {
             self.index_scratch = indices;
         } else {
             self.index_scratch_source = None;
+            self.index_scratch_meta = IndexScratchMeta::default();
         }
     }
 

@@ -700,6 +700,239 @@ fn repeated_element_draw_reuses_decoded_indices() {
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
 
+/// Sequential indexed draws cache exact metadata, reuse the decode, and match `drawArrays`.
+#[test]
+fn sequential_indexed_draw_caches_meta_and_matches_draw_arrays() {
+    let mut ctx = context(GlApi::WebGl2);
+    let prog = solid_program(&mut ctx, 1.0, 0.0, 0.0, 1.0);
+    ctx.use_program(prog);
+    covering_triangle(&mut ctx);
+    let ebo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, ebo);
+    upload_short_indices(&mut ctx, &[0, 1, 2]);
+    ctx.viewport(0, 0, 8, 8);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_elements(constants::TRIANGLES, 3, constants::UNSIGNED_SHORT, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let meta = IndexScratchMeta {
+        range: Some((0, 2)),
+        has_restart: false,
+        sequential: true,
+    };
+    assert_eq!(ctx.index_scratch_meta, meta);
+    assert_eq!(ctx.index_decodes, 1);
+    let indexed = ctx.read_pixels(0, 0, 8, 8);
+    assert_eq!(&indexed[(4 * 8 + 4) * 4..][..4], &[255, 0, 0, 255]);
+
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_elements(constants::TRIANGLES, 3, constants::UNSIGNED_SHORT, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.index_decodes, 1, "repeat draw hits the staged cache");
+    assert_eq!(ctx.index_scratch_meta, meta);
+    assert_eq!(ctx.read_pixels(0, 0, 8, 8), indexed);
+
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.read_pixels(0, 0, 8, 8), indexed, "matches drawArrays");
+    assert_eq!(ctx.index_scratch_meta, IndexScratchMeta::default());
+}
+
+/// Non-sequential indexed draws cache metadata while keeping the dense dedup cache.
+#[test]
+fn non_sequential_indexed_draw_keeps_dedup_cache_and_meta() {
+    let mut ctx = make_context(8, 8, GlApi::WebGl2, true, true, 1_000_000);
+    let prog = solid_program(&mut ctx, 1.0, 0.0, 0.0, 1.0);
+    ctx.use_program(prog);
+    let vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(vao);
+    let vbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    let verts = [
+        [-1.0f32, -1.0, 0.0, 1.0],
+        [1.0, -1.0, 0.0, 1.0],
+        [1.0, 1.0, 0.0, 1.0],
+        [-1.0, 1.0, 0.0, 1.0],
+    ];
+    upload_clip_verts(&mut ctx, &verts);
+    ctx.vertex_attrib_pointer(0, 4, constants::FLOAT, false, 16, 0);
+    ctx.enable_vertex_attrib_array(0);
+    let ebo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, ebo);
+    let indices: Vec<u32> = (0..36).map(|i| (i % 4) as u32).collect();
+    upload_short_indices(&mut ctx, &indices);
+    ctx.viewport(0, 0, 8, 8);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_elements(constants::TRIANGLES, 36, constants::UNSIGNED_SHORT, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let meta = IndexScratchMeta {
+        range: Some((0, 3)),
+        has_restart: false,
+        sequential: false,
+    };
+    assert_eq!(ctx.index_scratch_meta, meta);
+    assert!(ctx.dedup_cache_valid, "dense dedup input must be cached");
+    assert!(ctx.dedup_cache_key.is_some());
+    let first_gen = ctx.dedup_gen;
+    let first_matches = ctx.index_matches;
+    assert_eq!(center_pixel(&mut ctx), [255, 0, 0, 255]);
+
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_elements(constants::TRIANGLES, 36, constants::UNSIGNED_SHORT, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.index_decodes, 1, "repeat draw hits the staged cache");
+    assert_eq!(ctx.index_scratch_meta, meta);
+    assert_eq!(ctx.dedup_gen, first_gen, "dedup remap is reused");
+    assert_eq!(
+        ctx.index_matches, first_matches,
+        "keyed repeat skips the index compare"
+    );
+    assert_eq!(center_pixel(&mut ctx), [255, 0, 0, 255]);
+}
+
+/// A WebGL 2 restart sentinel is recorded in the metadata and keeps restart splitting.
+#[test]
+fn webgl2_restart_sentinel_marks_meta_and_splits_runs() {
+    let mut ctx = make_context(8, 8, GlApi::WebGl2, true, true, 1_000_000);
+    let prog = solid_program(&mut ctx, 1.0, 0.0, 0.0, 1.0);
+    ctx.use_program(prog);
+    let vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(vao);
+    let vbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    let verts = [
+        [-1.0f32, -1.0, 0.0, 1.0],
+        [1.0, -1.0, 0.0, 1.0],
+        [1.0, 1.0, 0.0, 1.0],
+        [-1.0, 1.0, 0.0, 1.0],
+    ];
+    upload_clip_verts(&mut ctx, &verts);
+    ctx.vertex_attrib_pointer(0, 4, constants::FLOAT, false, 16, 0);
+    ctx.enable_vertex_attrib_array(0);
+    ctx.viewport(0, 0, 8, 8);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+
+    // Reference: draw the two runs as separate element draws with no sentinel.
+    let first_ebo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, first_ebo);
+    upload_short_indices(&mut ctx, &[0, 1, 2]);
+    let second_ebo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, second_ebo);
+    upload_short_indices(&mut ctx, &[0, 2, 3]);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, first_ebo);
+    ctx.draw_elements(constants::TRIANGLES, 3, constants::UNSIGNED_SHORT, 0);
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, second_ebo);
+    ctx.draw_elements(constants::TRIANGLES, 3, constants::UNSIGNED_SHORT, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let reference = ctx.read_pixels(0, 0, 8, 8);
+    assert!(reference[(2 * 8 + 1) * 4] > 200, "first run paints");
+    assert!(reference[(5 * 8 + 6) * 4] > 200, "second run paints");
+
+    // One draw with a restart sentinel between the runs must paint the same pixels.
+    let restart_ebo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, restart_ebo);
+    upload_short_indices(&mut ctx, &[0, 1, 2, 0xFFFF, 0, 2, 3]);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_elements(constants::TRIANGLES, 7, constants::UNSIGNED_SHORT, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.index_scratch_meta,
+        IndexScratchMeta {
+            range: Some((0, 3)),
+            has_restart: true,
+            sequential: false,
+        }
+    );
+    assert_eq!(
+        ctx.read_pixels(0, 0, 8, 8),
+        reference,
+        "runs split on sentinel"
+    );
+}
+
+/// Element buffer writes invalidate the staged source and recompute the cached metadata.
+#[test]
+fn element_buffer_write_recomputes_scratch_meta() {
+    let mut ctx = make_context(8, 8, GlApi::WebGl2, true, true, 1_000_000);
+    let prog = solid_program(&mut ctx, 1.0, 0.0, 0.0, 1.0);
+    ctx.use_program(prog);
+    let vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(vao);
+    let vbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    let verts = [
+        [-1.0f32, -1.0, 0.0, 1.0],
+        [1.0, -1.0, 0.0, 1.0],
+        [1.0, 1.0, 0.0, 1.0],
+        [-1.0, 1.0, 0.0, 1.0],
+    ];
+    upload_clip_verts(&mut ctx, &verts);
+    ctx.vertex_attrib_pointer(0, 4, constants::FLOAT, false, 16, 0);
+    ctx.enable_vertex_attrib_array(0);
+    let ebo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, ebo);
+    upload_short_indices(&mut ctx, &[0, 1, 2]);
+    ctx.viewport(0, 0, 8, 8);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_elements(constants::TRIANGLES, 3, constants::UNSIGNED_SHORT, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.index_decodes, 1);
+    let first_source = ctx.index_scratch_source.expect("staged source");
+    assert_eq!(
+        ctx.index_scratch_meta,
+        IndexScratchMeta {
+            range: Some((0, 2)),
+            has_restart: false,
+            sequential: true,
+        }
+    );
+    let encode = |indices: &[u32]| -> Vec<u8> {
+        indices
+            .iter()
+            .flat_map(|index| (*index as u16).to_le_bytes())
+            .collect()
+    };
+
+    ctx.buffer_sub_data(constants::ELEMENT_ARRAY_BUFFER, 0, &encode(&[0, 1, 3]));
+    ctx.draw_elements(constants::TRIANGLES, 3, constants::UNSIGNED_SHORT, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.index_decodes, 2,
+        "subdata invalidates the staged decode"
+    );
+    assert_ne!(ctx.index_scratch_source, Some(first_source));
+    assert_eq!(
+        ctx.index_scratch_meta,
+        IndexScratchMeta {
+            range: Some((0, 3)),
+            has_restart: false,
+            sequential: false,
+        }
+    );
+
+    let second_source = ctx.index_scratch_source.expect("recomputed source");
+    ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &encode(&[0, 2, 1]));
+    ctx.draw_elements(constants::TRIANGLES, 3, constants::UNSIGNED_SHORT, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.index_decodes, 3,
+        "buffer_data invalidates the staged decode"
+    );
+    assert_ne!(ctx.index_scratch_source, Some(second_source));
+    assert_eq!(
+        ctx.index_scratch_meta,
+        IndexScratchMeta {
+            range: Some((0, 2)),
+            has_restart: false,
+            sequential: false,
+        }
+    );
+}
+
 /// A cached attribute layout refreshes buffer slices and rebuilds after pointer changes.
 #[test]
 fn cached_attribute_layout_refreshes_slices_and_rebuilds_on_pointer_change() {
