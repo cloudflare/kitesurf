@@ -143,6 +143,61 @@ fn adjust_attachment_pixel_rgba8(px: &mut [u8], gl_ifmt: u32) {
     }
 }
 
+/// Applies attachment masking and packed quantization to every RGBA8 pixel in a slice.
+#[inline(never)]
+fn adjust_rgba8_slice(values: &mut [u8], gl_ifmt: u32) {
+    match gl_ifmt {
+        constants::R8 => {
+            for px in values.chunks_exact_mut(4) {
+                px[1] = 0;
+                px[2] = 0;
+                px[3] = 255;
+            }
+        }
+        constants::RG8 => {
+            for px in values.chunks_exact_mut(4) {
+                px[2] = 0;
+                px[3] = 255;
+            }
+        }
+        constants::RGB8 | constants::RGB | constants::SRGB8 | constants::SRGB_EXT => {
+            for px in values.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+        constants::RGB565 => {
+            for px in values.chunks_exact_mut(4) {
+                px[0] = quantize_expand_u8(px[0], 5);
+                px[1] = quantize_expand_u8(px[1], 6);
+                px[2] = quantize_expand_u8(px[2], 5);
+                px[3] = 255;
+            }
+        }
+        constants::RGBA4 => {
+            for px in values.chunks_exact_mut(4) {
+                for slot in px.iter_mut() {
+                    *slot = quantize_expand_u8(*slot, 4);
+                }
+            }
+        }
+        constants::RGB5_A1 => {
+            for px in values.chunks_exact_mut(4) {
+                px[0] = quantize_expand_u8(px[0], 5);
+                px[1] = quantize_expand_u8(px[1], 5);
+                px[2] = quantize_expand_u8(px[2], 5);
+                px[3] = quantize_expand_u8(px[3], 1);
+            }
+        }
+        _ => {
+            if !format_validation::gl_internal_format_has_alpha(gl_ifmt) {
+                for px in values.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+        }
+    }
+}
+
 /// Quantizes one normalized f32 channel into a `bits`-wide field.
 fn quantize_f32(value: f32, bits: u32) -> f32 {
     let max = ((1u32 << bits) - 1) as f32;
@@ -313,6 +368,171 @@ fn adjust_attachment_pixel_rgba32f(px: &mut [f32], gl_ifmt: u32) {
         _ => {
             if !format_validation::gl_internal_format_has_alpha(gl_ifmt) {
                 px[3] = 1.0;
+            }
+        }
+    }
+}
+
+/// Integer channel clamp rules for [`adjust_rgba32f_slice`], fixed per call.
+const INT_CLAMP_RAW: u8 = 0;
+const INT_CLAMP_I8: u8 = 1;
+const INT_CLAMP_U8: u8 = 2;
+const INT_CLAMP_I16: u8 = 3;
+const INT_CLAMP_U16: u8 = 4;
+
+/// Clamps each present integer lane and fills absent channels; `CHANNELS` and the clamp rule
+/// are compile-time constants, so the pixel loop has no format dispatch.
+#[inline(always)]
+fn adjust_integer_slice<const CHANNELS: usize, const CLAMP: u8>(values: &mut [f32]) {
+    for px in values.chunks_exact_mut(4) {
+        for slot in px.iter_mut().take(CHANNELS) {
+            let bits = slot.to_bits();
+            let clamped = match CLAMP {
+                INT_CLAMP_I8 => (bits as i32).clamp(-128, 127) as u32,
+                INT_CLAMP_U8 => bits.min(255),
+                INT_CLAMP_I16 => (bits as i32).clamp(-32768, 32767) as u32,
+                INT_CLAMP_U16 => bits.min(65535),
+                _ => bits,
+            };
+            *slot = f32::from_bits(clamped);
+        }
+        if CHANNELS < 3 {
+            px[2] = f32::from_bits(0);
+        }
+        if CHANNELS < 2 {
+            px[1] = f32::from_bits(0);
+        }
+        if CHANNELS < 4 {
+            px[3] = f32::from_bits(1);
+        }
+    }
+}
+
+/// Applies attachment masking and quantization to every RGBA32F pixel, dispatching once.
+#[inline(never)]
+fn adjust_rgba32f_slice(values: &mut [f32], gl_ifmt: u32) {
+    match gl_ifmt {
+        constants::R8I => adjust_integer_slice::<1, INT_CLAMP_I8>(values),
+        constants::RG8I => adjust_integer_slice::<2, INT_CLAMP_I8>(values),
+        constants::RGB8I => adjust_integer_slice::<3, INT_CLAMP_I8>(values),
+        constants::RGBA8I => adjust_integer_slice::<4, INT_CLAMP_I8>(values),
+        constants::R8UI => adjust_integer_slice::<1, INT_CLAMP_U8>(values),
+        constants::RG8UI => adjust_integer_slice::<2, INT_CLAMP_U8>(values),
+        constants::RGB8UI => adjust_integer_slice::<3, INT_CLAMP_U8>(values),
+        constants::RGBA8UI => adjust_integer_slice::<4, INT_CLAMP_U8>(values),
+        constants::R16I => adjust_integer_slice::<1, INT_CLAMP_I16>(values),
+        constants::RG16I => adjust_integer_slice::<2, INT_CLAMP_I16>(values),
+        constants::RGB16I => adjust_integer_slice::<3, INT_CLAMP_I16>(values),
+        constants::RGBA16I => adjust_integer_slice::<4, INT_CLAMP_I16>(values),
+        constants::R16UI => adjust_integer_slice::<1, INT_CLAMP_U16>(values),
+        constants::RG16UI => adjust_integer_slice::<2, INT_CLAMP_U16>(values),
+        constants::RGB16UI => adjust_integer_slice::<3, INT_CLAMP_U16>(values),
+        constants::RGBA16UI => adjust_integer_slice::<4, INT_CLAMP_U16>(values),
+        constants::R32I | constants::R32UI => adjust_integer_slice::<1, INT_CLAMP_RAW>(values),
+        constants::RG32I | constants::RG32UI => adjust_integer_slice::<2, INT_CLAMP_RAW>(values),
+        constants::RGB32I | constants::RGB32UI => adjust_integer_slice::<3, INT_CLAMP_RAW>(values),
+        constants::RGBA32I | constants::RGBA32UI => {
+            adjust_integer_slice::<4, INT_CLAMP_RAW>(values)
+        }
+        constants::RGB10_A2UI => {
+            for px in values.chunks_exact_mut(4) {
+                for slot in px.iter_mut().take(3) {
+                    *slot = f32::from_bits(slot.to_bits().min(1023));
+                }
+                px[3] = f32::from_bits(px[3].to_bits().min(3));
+            }
+        }
+        constants::R16F => {
+            for px in values.chunks_exact_mut(4) {
+                px[0] = f16_to_f32(crate::texture::f32_to_f16(px[0]));
+                px[1] = 0.0;
+                px[2] = 0.0;
+                px[3] = 1.0;
+            }
+        }
+        constants::R32F => {
+            for px in values.chunks_exact_mut(4) {
+                px[1] = 0.0;
+                px[2] = 0.0;
+                px[3] = 1.0;
+            }
+        }
+        constants::RG16F => {
+            for px in values.chunks_exact_mut(4) {
+                px[0] = f16_to_f32(crate::texture::f32_to_f16(px[0]));
+                px[1] = f16_to_f32(crate::texture::f32_to_f16(px[1]));
+                px[2] = 0.0;
+                px[3] = 1.0;
+            }
+        }
+        constants::RG32F => {
+            for px in values.chunks_exact_mut(4) {
+                px[2] = 0.0;
+                px[3] = 1.0;
+            }
+        }
+        constants::RGB16F => {
+            for px in values.chunks_exact_mut(4) {
+                for slot in px.iter_mut().take(3) {
+                    *slot = f16_to_f32(crate::texture::f32_to_f16(*slot));
+                }
+                px[3] = 1.0;
+            }
+        }
+        constants::RGB32F => {
+            for px in values.chunks_exact_mut(4) {
+                px[3] = 1.0;
+            }
+        }
+        constants::R11F_G11F_B10F => {
+            for px in values.chunks_exact_mut(4) {
+                quantize_r11f_g11f_b10f(px);
+            }
+        }
+        constants::RGB9_E5 => {
+            for px in values.chunks_exact_mut(4) {
+                for slot in px.iter_mut().take(3) {
+                    *slot = if slot.is_nan() { 0.0 } else { slot.max(0.0) };
+                }
+                px[3] = 1.0;
+            }
+        }
+        constants::RGB10_A2 => {
+            for px in values.chunks_exact_mut(4) {
+                for slot in px.iter_mut().take(3) {
+                    *slot = quantize_f32(*slot, 10);
+                }
+                px[3] = quantize_f32(px[3], 2);
+            }
+        }
+        constants::RGB565 => {
+            for px in values.chunks_exact_mut(4) {
+                px[0] = quantize_f32(px[0], 5);
+                px[1] = quantize_f32(px[1], 6);
+                px[2] = quantize_f32(px[2], 5);
+                px[3] = 1.0;
+            }
+        }
+        constants::RGBA4 => {
+            for px in values.chunks_exact_mut(4) {
+                for slot in px.iter_mut() {
+                    *slot = quantize_f32(*slot, 4);
+                }
+            }
+        }
+        constants::RGB5_A1 => {
+            for px in values.chunks_exact_mut(4) {
+                px[0] = quantize_f32(px[0], 5);
+                px[1] = quantize_f32(px[1], 5);
+                px[2] = quantize_f32(px[2], 5);
+                px[3] = quantize_f32(px[3], 1);
+            }
+        }
+        _ => {
+            if !format_validation::gl_internal_format_has_alpha(gl_ifmt) {
+                for px in values.chunks_exact_mut(4) {
+                    px[3] = 1.0;
+                }
             }
         }
     }
@@ -1273,15 +1493,9 @@ impl GlContext {
             return;
         }
         match plane {
-            ColorPlane::Rgba8(buf) => {
-                for px in buf.bytes.chunks_exact_mut(4) {
-                    adjust_attachment_pixel_rgba8(px, gl_ifmt);
-                }
-            }
+            ColorPlane::Rgba8(buf) => adjust_rgba8_slice(&mut buf.bytes, gl_ifmt),
             ColorPlane::Rgba32F(values) => {
-                for px in Rc::make_mut(values).chunks_exact_mut(4) {
-                    adjust_attachment_pixel_rgba32f(px, gl_ifmt);
-                }
+                adjust_rgba32f_slice(Rc::make_mut(values).as_mut_slice(), gl_ifmt)
             }
         }
     }
@@ -3246,9 +3460,7 @@ impl GlContext {
                 let reused_bytes;
                 let pixels: &[u8] = if attachment_rgba8_needs_adjust(gl_ifmt) {
                     let mut copy = buf.bytes.clone();
-                    for px in copy.chunks_exact_mut(4) {
-                        adjust_attachment_pixel_rgba8(px, gl_ifmt);
-                    }
+                    adjust_rgba8_slice(&mut copy, gl_ifmt);
                     reused_bytes = copy;
                     &reused_bytes
                 } else {
@@ -3301,9 +3513,7 @@ impl GlContext {
                 };
                 let adjusted: Option<Vec<f32>> = if attachment_rgba8_needs_adjust(gl_ifmt) {
                     let mut copy = buf.as_slice().to_vec();
-                    for px in copy.chunks_exact_mut(4) {
-                        adjust_attachment_pixel_rgba32f(px, gl_ifmt);
-                    }
+                    adjust_rgba32f_slice(&mut copy, gl_ifmt);
                     Some(copy)
                 } else {
                     None
@@ -3363,9 +3573,7 @@ impl GlContext {
                     let count = buf.bytes.len().min(rb.data.len());
                     if attachment_rgba8_needs_adjust(rb.internal_fmt) {
                         let mut adjusted = buf.bytes[..count].to_vec();
-                        for px in adjusted.chunks_exact_mut(4) {
-                            adjust_attachment_pixel_rgba8(px, rb.internal_fmt);
-                        }
+                        adjust_rgba8_slice(&mut adjusted, rb.internal_fmt);
                         rb.data[..count].copy_from_slice(&adjusted);
                     } else {
                         rb.data[..count].copy_from_slice(&buf.bytes[..count]);
@@ -3378,9 +3586,7 @@ impl GlContext {
                     let count = buf.len().min(rb.data.len() / 4);
                     if attachment_rgba8_needs_adjust(rb.internal_fmt) {
                         let mut adjusted = buf.as_slice().to_vec();
-                        for px in adjusted.chunks_exact_mut(4) {
-                            adjust_attachment_pixel_rgba32f(px, rb.internal_fmt);
-                        }
+                        adjust_rgba32f_slice(&mut adjusted, rb.internal_fmt);
                         for (bytes, value) in
                             rb.data.chunks_exact_mut(4).take(count).zip(adjusted.iter())
                         {
@@ -4489,16 +4695,9 @@ impl GlContext {
                     continue;
                 };
                 match plane {
-                    ColorPlane::Rgba8(bytes) => {
-                        for px in bytes.bytes.chunks_exact_mut(4) {
-                            adjust_attachment_pixel_rgba8(px, gl_ifmt);
-                        }
-                    }
+                    ColorPlane::Rgba8(bytes) => adjust_rgba8_slice(&mut bytes.bytes, gl_ifmt),
                     ColorPlane::Rgba32F(values) => {
-                        let floats = Rc::make_mut(values);
-                        for px in floats.chunks_exact_mut(4) {
-                            adjust_attachment_pixel_rgba32f(px, gl_ifmt);
-                        }
+                        adjust_rgba32f_slice(Rc::make_mut(values).as_mut_slice(), gl_ifmt);
                     }
                 }
             }
