@@ -1,0 +1,351 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 20:24:49 +0000
+Subject: [PATCH] object: direct shape/indexed trace helpers and lean
+ ordinary_has_property
+
+Skip shared integer literal cache in indexed-storage trace/finalize helpers and check shape/indexed presence directly in ordinary_has_property without building OwnPropertyLookup or cloning values.
+---
+ src/object/internal_methods/mod.rs |  29 ++--
+ src/object/property_map.rs         | 205 ++++++++++++++++-------------
+ src/object/shape/mod.rs            |  31 +++++
+ 3 files changed, 168 insertions(+), 97 deletions(-)
+
+diff --git a/src/object/internal_methods/mod.rs b/src/object/internal_methods/mod.rs
+index fbaf5e7..e01fc63 100644
+--- a/src/object/internal_methods/mod.rs
++++ b/src/object/internal_methods/mod.rs
+@@ -869,17 +869,28 @@ pub(crate) fn ordinary_has_property(
+     context: &mut InternalMethodPropertyContext<'_>,
+ ) -> JsResult<bool> {
+     if has_ordinary_get_own_property(obj) {
+-        match own_property_lookup(obj, key, context) {
+-            OwnPropertyLookup::Data(_)
+-            | OwnPropertyLookup::Accessor(_)
+-            | OwnPropertyLookup::Descriptor => return Ok(true),
+-            OwnPropertyLookup::Missing => {
+-                let parent = obj.__get_prototype_of__(context)?;
+-                context.slot().set_not_cacheable_if_already_prototype();
+-                context.slot().attributes |= SlotAttributes::PROTOTYPE;
+-                return parent.map_or(Ok(false), |obj| obj.__has_property__(key, context));
++        lazy_object::ensure_initialized(obj, context);
++        let present = {
++            let borrowed = obj.borrow();
++            let properties = borrowed.properties();
++            match key {
++                PropertyKey::Index(_) => properties.contains_key(key),
++                _ => match properties.shape.lookup(key) {
++                    Some(slot) => {
++                        PropertyMap::fill_slot(slot, context.slot());
++                        true
++                    }
++                    None => false,
++                },
+             }
++        };
++        if present {
++            return Ok(true);
+         }
++        let parent = obj.__get_prototype_of__(context)?;
++        context.slot().set_not_cacheable_if_already_prototype();
++        context.slot().attributes |= SlotAttributes::PROTOTYPE;
++        return parent.map_or(Ok(false), |obj| obj.__has_property__(key, context));
+     }
+     // 1. Assert: IsPropertyKey(P) is true.
+     // 2. Let hasOwn be ? O.[[GetOwnProperty]](P).
+diff --git a/src/object/property_map.rs b/src/object/property_map.rs
+index 551e198..036979a 100644
+--- a/src/object/property_map.rs
++++ b/src/object/property_map.rs
+@@ -787,21 +787,9 @@ impl Finalize for PropertyMap {}
+ // storage is skipped without a trace call.
+ #[inline]
+ unsafe fn trace_shape(shape: &Shape, tracer: &mut boa_gc::Tracer) {
+-    if let Some(shared) = shape.as_shared() {
+-        // SAFETY: the implementor must ensure that `trace` is correctly implemented.
+-        unsafe {
+-            shared.trace_inner(tracer);
+-        }
+-    } else if let Some(unique) = shape.as_unique() {
+-        // SAFETY: the implementor must ensure that `trace` is correctly implemented.
+-        unsafe {
+-            unique.trace_inner(tracer);
+-        }
+-    } else {
+-        // SAFETY: the implementor must ensure that `trace` is correctly implemented.
+-        unsafe {
+-            Trace::trace(shape, tracer);
+-        }
++    // SAFETY: the caller upholds the map's `Trace` contract.
++    unsafe {
++        shape.trace_gc(tracer);
+     }
+ }
+
+@@ -866,21 +854,9 @@ unsafe fn trace_value_non_roots(value: &JsValue) {
+
+ #[inline]
+ unsafe fn trace_shape_non_roots(shape: &Shape) {
+-    if let Some(shared) = shape.as_shared() {
+-        // SAFETY: the implementor must ensure that `trace_non_roots` is correct.
+-        unsafe {
+-            shared.trace_non_roots_inner();
+-        }
+-    } else if let Some(unique) = shape.as_unique() {
+-        // SAFETY: the implementor must ensure that `trace_non_roots` is correct.
+-        unsafe {
+-            unique.trace_non_roots_inner();
+-        }
+-    } else {
+-        // SAFETY: the implementor must ensure that `trace_non_roots` is correct.
+-        unsafe {
+-            Trace::trace_non_roots(shape);
+-        }
++    // SAFETY: the caller upholds the map's `Trace` contract.
++    unsafe {
++        shape.trace_non_roots_gc();
+     }
+ }
+
+@@ -922,12 +898,113 @@ unsafe fn trace_sparse_non_roots(indexed: &IndexedProperties) {
+
+ #[inline]
+ fn finalize_shape(shape: &Shape) {
+-    if let Some(shared) = shape.as_shared() {
+-        shared.finalize_inner();
+-    } else if let Some(unique) = shape.as_unique() {
+-        unique.finalize_inner();
+-    } else {
+-        Trace::run_finalizer(shape);
++    shape.finalize_gc();
++}
++
++/// Traces the indexed storage, skipping the shared integer literal cache.
++#[inline]
++unsafe fn trace_indexed(indexed: &IndexedStorage, tracer: &mut boa_gc::Tracer) {
++    match indexed {
++        IndexedStorage::Owned(properties) => {
++            // SAFETY: the caller upholds the map's `Trace` contract.
++            unsafe {
++                trace_indexed_properties(properties, tracer);
++            }
++        }
++        IndexedStorage::FrozenOwned(properties) => {
++            // SAFETY: the caller upholds the map's `Trace` contract.
++            unsafe {
++                trace_indexed_properties(properties, tracer);
++            }
++        }
++        IndexedStorage::Literal(_) | IndexedStorage::FrozenLiteral(_) => {}
++    }
++}
++
++#[inline]
++unsafe fn trace_indexed_properties(properties: &IndexedProperties, tracer: &mut boa_gc::Tracer) {
++    match properties {
++        IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => {}
++        IndexedProperties::DenseElement(elements) => {
++            if !elements.is_empty() {
++                // SAFETY: the caller upholds the map's `Trace` contract.
++                unsafe {
++                    trace_values(elements, tracer);
++                }
++            }
++        }
++        _ => {
++            // SAFETY: the caller upholds the map's `Trace` contract.
++            unsafe {
++                trace_sparse(properties, tracer);
++            }
++        }
++    }
++}
++
++/// Counts handles in indexed storage; integer literal storage holds only numbers.
++#[inline]
++unsafe fn trace_indexed_non_roots(indexed: &IndexedStorage) {
++    match indexed {
++        IndexedStorage::Owned(properties) => {
++            // SAFETY: the caller upholds the map's `Trace` contract.
++            unsafe {
++                trace_indexed_properties_non_roots(properties);
++            }
++        }
++        IndexedStorage::FrozenOwned(properties) => {
++            // SAFETY: the caller upholds the map's `Trace` contract.
++            unsafe {
++                trace_indexed_properties_non_roots(properties);
++            }
++        }
++        IndexedStorage::Literal(_) | IndexedStorage::FrozenLiteral(_) => {}
++    }
++}
++
++#[inline]
++unsafe fn trace_indexed_properties_non_roots(properties: &IndexedProperties) {
++    match properties {
++        IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => {}
++        IndexedProperties::DenseElement(elements) => {
++            if !elements.is_empty() {
++                // SAFETY: the caller upholds the map's `Trace` contract.
++                unsafe {
++                    trace_values_non_roots(elements);
++                }
++            }
++        }
++        _ => {
++            // SAFETY: the caller upholds the map's `Trace` contract.
++            unsafe {
++                trace_sparse_non_roots(properties);
++            }
++        }
++    }
++}
++
++/// Finalizes indexed storage; integer literal storage holds only numbers.
++#[inline]
++fn finalize_indexed(indexed: &IndexedStorage) {
++    match indexed {
++        IndexedStorage::Owned(properties) => finalize_indexed_properties(properties),
++        IndexedStorage::FrozenOwned(properties) => finalize_indexed_properties(properties),
++        IndexedStorage::Literal(_) | IndexedStorage::FrozenLiteral(_) => {}
++    }
++}
++
++#[inline]
++fn finalize_indexed_properties(properties: &IndexedProperties) {
++    match properties {
++        IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => {}
++        IndexedProperties::DenseElement(elements) => {
++            if !elements.is_empty() {
++                for value in elements {
++                    finalize_value(value);
++                }
++            }
++        }
++        _ => finalize_sparse(properties),
+     }
+ }
+
+@@ -942,27 +1019,8 @@ unsafe impl Trace for PropertyMap {
+         // SAFETY: the implementor must ensure that `trace` is correctly implemented.
+         unsafe {
+             trace_shape(&self.shape, tracer);
+-        }
+-        // SAFETY: the implementor must ensure that `trace` is correctly implemented.
+-        unsafe {
+             trace_values(&self.storage, tracer);
+-        }
+-        match &*self.indexed_properties {
+-            IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => {}
+-            IndexedProperties::DenseElement(elements) => {
+-                if !elements.is_empty() {
+-                    // SAFETY: the implementor must ensure that `trace` is correctly implemented.
+-                    unsafe {
+-                        trace_values(elements, tracer);
+-                    }
+-                }
+-            }
+-            _ => {
+-                // SAFETY: the implementor must ensure that `trace` is correctly implemented.
+-                unsafe {
+-                    trace_sparse(&self.indexed_properties, tracer);
+-                }
+-            }
++            trace_indexed(&self.indexed_properties, tracer);
+         }
+     }
+
+@@ -971,29 +1029,10 @@ unsafe impl Trace for PropertyMap {
+         // SAFETY: the implementor must ensure that `trace_non_roots` is correct.
+         unsafe {
+             trace_shape_non_roots(&self.shape);
+-        }
+-        if !self.storage.is_empty() {
+-            // SAFETY: the implementor must ensure that `trace_non_roots` is correctly implemented.
+-            unsafe {
++            if !self.storage.is_empty() {
+                 trace_values_non_roots(&self.storage);
+             }
+-        }
+-        match &*self.indexed_properties {
+-            IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => {}
+-            IndexedProperties::DenseElement(elements) => {
+-                if !elements.is_empty() {
+-                    // SAFETY: `trace_non_roots` is implemented correctly for the map.
+-                    unsafe {
+-                        trace_values_non_roots(elements);
+-                    }
+-                }
+-            }
+-            _ => {
+-                // SAFETY: `trace_non_roots` is implemented correctly for the map.
+-                unsafe {
+-                    trace_sparse_non_roots(&self.indexed_properties);
+-                }
+-            }
++            trace_indexed_non_roots(&self.indexed_properties);
+         }
+     }
+
+@@ -1006,17 +1045,7 @@ unsafe impl Trace for PropertyMap {
+                 finalize_value(value);
+             }
+         }
+-        match &*self.indexed_properties {
+-            IndexedProperties::DenseI32(_) | IndexedProperties::DenseF64(_) => {}
+-            IndexedProperties::DenseElement(elements) => {
+-                if !elements.is_empty() {
+-                    for value in elements {
+-                        finalize_value(value);
+-                    }
+-                }
+-            }
+-            _ => finalize_sparse(&self.indexed_properties),
+-        }
++        finalize_indexed(&self.indexed_properties);
+     }
+ }
+
+diff --git a/src/object/shape/mod.rs b/src/object/shape/mod.rs
+index faab665..5fb05cb 100644
+--- a/src/object/shape/mod.rs
++++ b/src/object/shape/mod.rs
+@@ -265,6 +265,37 @@ impl Shape {
+         }
+     }
+
++    /// Traces the shape's inner handle directly, skipping the derived outer trace.
++    #[inline]
++    pub(crate) unsafe fn trace_gc(&self, tracer: &mut boa_gc::Tracer) {
++        match &self.inner {
++            // SAFETY: the caller upholds the `Trace` contract for this shape.
++            Inner::Shared(shape, _) => unsafe { shape.trace_inner(tracer) },
++            // SAFETY: the caller upholds the `Trace` contract for this shape.
++            Inner::Unique(shape) => unsafe { shape.trace_inner(tracer) },
++        }
++    }
++
++    /// Counts heap handles held by the shape directly, skipping the outer enum trace.
++    #[inline]
++    pub(crate) unsafe fn trace_non_roots_gc(&self) {
++        match &self.inner {
++            // SAFETY: the caller upholds the `Trace` contract for this shape.
++            Inner::Shared(shape, _) => unsafe { shape.trace_non_roots_inner() },
++            // SAFETY: the caller upholds the `Trace` contract for this shape.
++            Inner::Unique(shape) => unsafe { shape.trace_non_roots_inner() },
++        }
++    }
++
++    /// Finalizes the shape's inner handle directly, skipping the outer enum finalizer.
++    #[inline]
++    pub(crate) fn finalize_gc(&self) {
++        match &self.inner {
++            Inner::Shared(shape, _) => shape.finalize_inner(),
++            Inner::Unique(shape) => shape.finalize_inner(),
++        }
++    }
++
+     /// Get the [`JsPrototype`] of the [`Shape`].
+     #[must_use]
+     pub fn prototype(&self) -> JsPrototype {

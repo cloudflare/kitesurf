@@ -1,0 +1,288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 20:24:49 +0000
+Subject: [PATCH] gc: partition slab free lists per chunk during trim
+
+Partition slab free lists per chunk in a single pass during trim so removed chunks drop without slot walks, and add partial_chunk_free_list_survives_trim test.
+---
+ src/internals/slab.rs | 154 ++++++++++++++++++++++++++++--------------
+ src/test/slab.rs      |  55 +++++++++++++++
+ 2 files changed, 158 insertions(+), 51 deletions(-)
+
+diff --git a/src/internals/slab.rs b/src/internals/slab.rs
+index 759c9cd..6fac3eb 100644
+--- a/src/internals/slab.rs
++++ b/src/internals/slab.rs
+@@ -57,6 +57,9 @@ struct SlabChunk {
+     // Free-slot count and trim remap recorded by the last trim walk.
+     free_count: u32,
+     remap: u32,
++    // Per-chunk free list built while partitioning the global list for trim.
++    free_head: Option<NonNull<u8>>,
++    free_tail: Option<NonNull<u8>>,
+ }
+
+ impl Drop for SlabChunk {
+@@ -157,6 +160,8 @@ impl SlabClass {
+             layout,
+             free_count: 0,
+             remap: u32::MAX,
++            free_head: None,
++            free_tail: None,
+         };
+         // Keep chunks sorted by address so trim can binary search a slot's chunk.
+         let sorted_after_last = self
+@@ -195,44 +200,121 @@ impl SlabClass {
+     #[inline(never)]
+     fn trim_empty_chunks_slow(&mut self) {
+         let chunk_bytes = usize::from(self.slot_size) * SLOTS_PER_CHUNK;
+-        let active_index = self.count_free_slots(chunk_bytes);
++        let (active_index, active_tail) = self.partition_free_list(chunk_bytes);
+         let kept = self.plan_trim(active_index);
+-        if kept as usize == self.chunks.len() {
+-            return;
++        // Rebuild the global list from kept chunks only; removed chunks' lists
++        // die with their memory without a per-slot walk.
++        let mut head: Option<NonNull<u8>> = None;
++        let mut kept_free = 0usize;
++        for chunk in &mut self.chunks {
++            if chunk.remap == u32::MAX {
++                continue;
++            }
++            kept_free += chunk.free_count as usize;
++            if let (Some(chunk_head), Some(chunk_tail)) =
++                (chunk.free_head.take(), chunk.free_tail.take())
++            {
++                // SAFETY: `chunk_tail` is the last slot of this kept chunk's list;
++                // writing its link at offset 0 splices the list onto `head`.
++                unsafe {
++                    chunk_tail
++                        .as_ptr()
++                        .cast::<Option<NonNull<u8>>>()
++                        .write(head);
++                }
++                head = Some(chunk_head);
++            }
++        }
++        if let Some(index) = active_index {
++            let active_kept = self
++                .chunks
++                .get(index)
++                .is_some_and(|chunk| chunk.remap != u32::MAX);
++            if active_kept {
++                kept_free = kept_free.saturating_sub(active_tail);
++            }
++        }
++        self.free_head = head;
++        self.free_count = kept_free;
++        if kept as usize != self.chunks.len() {
++            // `plan_trim` always keeps the active chunk, so its bump cursor stays
++            // valid while the other chunks are dropped.
++            self.chunks.retain(|chunk| chunk.remap != u32::MAX);
++        }
++    }
++
++    /// Prepends a segment of per-chunk slots onto that chunk's existing free list.
++    #[inline]
++    fn splice_chunk_free_list(
++        chunk: &mut SlabChunk,
++        count: u32,
++        head: Option<NonNull<u8>>,
++        tail: Option<NonNull<u8>>,
++    ) {
++        chunk.free_count += count;
++        if let Some(tail) = tail {
++            // SAFETY: `tail` is the last slot of the segment, so its offset 0 link
++            // is free to point at the chunk's earlier list.
++            unsafe {
++                tail.as_ptr()
++                    .cast::<Option<NonNull<u8>>>()
++                    .write(chunk.free_head);
++            }
++            if chunk.free_head.is_none() {
++                chunk.free_tail = Some(tail);
++            }
++            chunk.free_head = head;
+         }
+-        self.rebuild_free_list();
+-        // `plan_trim` always keeps the active chunk, so its bump cursor stays
+-        // valid while the other chunks are dropped.
+-        self.chunks.retain(|chunk| chunk.remap != u32::MAX);
+     }
+
+-    /// Counts free slots per chunk and records each free slot's chunk index for
+-    /// the rebuild walk, returning the active chunk's sorted index.
++    /// Splits the intrusive free list into per-chunk lists and counts each
++    /// chunk's slots, returning the active chunk's index and bump-tail count.
+     #[inline(never)]
+-    fn count_free_slots(&mut self, chunk_bytes: usize) -> Option<usize> {
++    fn partition_free_list(&mut self, chunk_bytes: usize) -> (Option<usize>, usize) {
+         for chunk in &mut self.chunks {
+             chunk.free_count = 0;
+             chunk.remap = u32::MAX;
++            chunk.free_head = None;
++            chunk.free_tail = None;
+         }
+         let mut cache = usize::MAX;
+-        let mut cursor = self.free_head;
++        let mut cache_base = 0usize;
++        let mut head: Option<NonNull<u8>> = None;
++        let mut tail: Option<NonNull<u8>> = None;
++        let mut count = 0u32;
++        let mut cursor = self.free_head.take();
+         while let Some(ptr) = cursor {
+             // SAFETY: freed slots store the next free slot at offset 0.
+             let next = unsafe { ptr.as_ptr().cast::<Option<NonNull<u8>>>().read() };
+-            let index = self.chunk_index_of(ptr.as_ptr(), chunk_bytes, &mut cache);
+-            self.chunks[index].free_count += 1;
+-            // SAFETY: every class fits the chunk index at this offset, and
+-            // only the trim walk reads it.
++            let addr = ptr.as_ptr() as usize;
++            if addr.wrapping_sub(cache_base) >= chunk_bytes {
++                if count > 0 {
++                    Self::splice_chunk_free_list(&mut self.chunks[cache], count, head, tail);
++                }
++                let index = self.chunk_index_of(ptr.as_ptr(), chunk_bytes, &mut cache);
++                cache = index;
++                cache_base = self.chunks[index].base.as_ptr() as usize;
++                head = None;
++                tail = None;
++                count = 0;
++            }
++            if tail.is_none() {
++                tail = Some(ptr);
++            }
++            // Prepend to the chunk list; the first visited slot stays the tail.
++            // SAFETY: offset 0 of a freed slot holds its intrusive free link.
+             unsafe {
+-                ptr.as_ptr()
+-                    .add(size_of::<usize>())
+-                    .cast::<u32>()
+-                    .write(index as u32);
++                ptr.as_ptr().cast::<Option<NonNull<u8>>>().write(head);
+             }
++            head = Some(ptr);
++            count += 1;
+             cursor = next;
+         }
++        if count > 0 {
++            Self::splice_chunk_free_list(&mut self.chunks[cache], count, head, tail);
++        }
+         if self.bump_end.is_null() {
+-            return None;
++            return (None, 0);
+         }
+         // SAFETY: `bump_end` is always `base + chunk_bytes` of the active chunk.
+         let base = unsafe { self.bump_end.sub(chunk_bytes) };
+@@ -241,7 +323,7 @@ impl SlabClass {
+         let tail = (self.bump_end as usize - self.bump_ptr as usize)
+             / usize::from(self.slot_size);
+         self.chunks[index].free_count += tail as u32;
+-        Some(index)
++        (Some(index), tail)
+     }
+
+     /// Assigns each kept chunk its post-trim index and returns the kept count.
+@@ -272,36 +354,6 @@ impl SlabClass {
+         kept
+     }
+
+-    /// Drops free slots of chunks marked for removal from the intrusive list.
+-    #[inline(never)]
+-    fn rebuild_free_list(&mut self) {
+-        let mut head = None;
+-        let mut kept_free = 0usize;
+-        let mut cursor = self.free_head;
+-        while let Some(ptr) = cursor {
+-            // SAFETY: freed slots store the next link at offset 0 and the chunk
+-            // index counted by `count_free_slots` at the second word.
+-            let next = unsafe { ptr.as_ptr().cast::<Option<NonNull<u8>>>().read() };
+-            let old = unsafe {
+-                ptr.as_ptr()
+-                    .add(size_of::<usize>())
+-                    .cast::<u32>()
+-                    .read() as usize
+-            };
+-            if self.chunks[old].remap != u32::MAX {
+-                // SAFETY: kept slot is wide enough for the intrusive free-list link.
+-                unsafe {
+-                    ptr.as_ptr().cast::<Option<NonNull<u8>>>().write(head);
+-                }
+-                head = Some(ptr);
+-                kept_free += 1;
+-            }
+-            cursor = next;
+-        }
+-        self.free_head = head;
+-        self.free_count = kept_free;
+-    }
+-
+     #[inline]
+     fn chunk_index_of(&self, ptr: *mut u8, chunk_bytes: usize, cache: &mut usize) -> usize {
+         let addr = ptr as usize;
+diff --git a/src/test/slab.rs b/src/test/slab.rs
+index 6a4d359..d284908 100644
+--- a/src/test/slab.rs
++++ b/src/test/slab.rs
+@@ -567,6 +567,61 @@ fn large_free_region_is_trimmed_below_the_density_trigger() {
+     });
+ }
+
++#[test]
++fn partial_chunk_free_list_survives_trim() {
++    run_test(|| {
++        assert_ne!(class_of::<SlabSlot<64>>(), NO_SLAB);
++        let mut survivors = Vec::new();
++        let mut garbage = Vec::new();
++        for index in 0..24_000_u64 {
++            let gc = Gc::new(SlabSlot::<64> {
++                value: index,
++                pad: [0; 64],
++            });
++            if index % 2 == 0 {
++                garbage.push(gc);
++            } else {
++                survivors.push(gc);
++            }
++        }
++        let before = chunks_for::<SlabSlot<64>>();
++        drop(garbage);
++        force_collect();
++        assert_eq!(chunks_for::<SlabSlot<64>>(), before);
++
++        let fresh: Vec<_> = (0..12_000_u64)
++            .map(|index| {
++                Gc::new(SlabSlot::<64> {
++                    value: 100_000 + index,
++                    pad: [0; 64],
++                })
++            })
++            .collect();
++        assert_eq!(
++            chunks_for::<SlabSlot<64>>(),
++            before,
++            "trim must keep every free slot of partially live chunks"
++        );
++        assert!(
++            survivors
++                .iter()
++                .enumerate()
++                .all(|(index, gc)| gc.value == (2 * index + 1) as u64)
++        );
++        assert!(
++            fresh
++                .iter()
++                .enumerate()
++                .all(|(index, gc)| gc.value == 100_000 + index as u64)
++        );
++
++        drop(fresh);
++        drop(survivors);
++        force_collect();
++        assert_eq!(chunks_for::<SlabSlot<64>>(), 4);
++    });
++}
++
+ #[test]
+ fn repeated_alloc_collect_cycles_reuse_freelist_slots() {
+     run_test(|| {

@@ -1,0 +1,1143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 20:33:32 +0000
+Subject: [PATCH] vm: add emit peepholes, direct data-property fast paths and
+ fast return drop
+
+Add direct local/operand reuse and control-flow peepholes in fast_compile/emit.rs, direct ordinary data-property get/set fast paths with IC arming in vm/mod.rs, and drop_stack_slots in finish_return.
+---
+ src/fast_compile/emit.rs | 544 ++++++++++++++++++++++++---------------
+ src/vm/mod.rs            | 330 +++++++++++++++++++-----
+ 2 files changed, 609 insertions(+), 265 deletions(-)
+
+diff --git a/src/fast_compile/emit.rs b/src/fast_compile/emit.rs
+index 8ab4edf..397cb44 100644
+--- a/src/fast_compile/emit.rs
++++ b/src/fast_compile/emit.rs
+@@ -1792,24 +1792,10 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         let key_node = self.arena.exprs[key_expr as usize];
+         let key_pos = key_node.pos();
+         self.with_pos(key_pos, |this| {
+-            let reuse = match this.arena.exprs[key_expr as usize].tag {
+-                etag::IDENT
+-                | etag::INT
+-                | etag::NUM
+-                | etag::STR
+-                | etag::TRUE
+-                | etag::FALSE
+-                | etag::NULL => true,
+-                etag::UPDATE => {
+-                    let u = this.arena.exprs[key_expr as usize];
+-                    let t = this.arena.exprs[u.x[0] as usize];
+-                    if t.tag == etag::IDENT
+-                        && this.arena.exprs[target as usize].tag == etag::IDENT
+-                    {
+-                        this.sym(t.x[0]) != this.sym(this.arena.exprs[target as usize].x[0])
+-                    } else {
+-                        false
+-                    }
++            let reuse = match this.arena.exprs[target as usize].tag {
++                etag::IDENT => {
++                    let target_sym = this.sym(this.arena.exprs[target as usize].x[0]);
++                    !this.expr_may_write_ident(key_expr, target_sym, 32)
+                 }
+                 _ => false,
+             };
+@@ -2059,55 +2045,60 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                 return;
+             }
+             if tn.tag == etag::MEMBER {
+-                let object = this.alloc();
+-                this.emit_expr(tn.x[0], &object);
+-                let sym = this.sym(tn.x[1]);
+-                this.emit_get_property_by_name(dst, None, &object, sym);
+-                let value = this.alloc();
+-                if increment {
+-                    this.bytecode.emit_inc(value.variable(), dst.variable());
+-                } else {
+-                    this.bytecode.emit_dec(value.variable(), dst.variable());
+-                }
+-                this.emit_set_property_by_name(&value, None, &object, sym);
+-                if !post && dst.index() != value.index() {
+-                    this.bytecode
+-                        .emit_move(dst.variable(), value.variable());
+-                }
+-                this.dealloc(object);
+-                this.dealloc(value);
++                this.compile_read_register(tn.x[0], true, |this2, object| {
++                    let sym = this2.sym(tn.x[1]);
++                    this2.emit_get_property_by_name(dst, None, object, sym);
++                    let value = this2.alloc();
++                    if increment {
++                        this2.bytecode.emit_inc(value.variable(), dst.variable());
++                    } else {
++                        this2.bytecode.emit_dec(value.variable(), dst.variable());
++                    }
++                    this2.emit_set_property_by_name(&value, None, object, sym);
++                    if !post && dst.index() != value.index() {
++                        this2.bytecode
++                            .emit_move(dst.variable(), value.variable());
++                    }
++                    this2.dealloc(value);
++                });
+                 return;
+             }
+             if tn.tag == etag::INDEX {
+-                let object = this.alloc();
+-                this.emit_expr(tn.x[0], &object);
+-                let key = this.alloc();
+-                this.emit_expr(tn.x[1], &key);
+-                this.bytecode.emit_get_property_by_value_push(
+-                    dst.variable(),
+-                    key.variable(),
+-                    object.variable(),
+-                    object.variable(),
+-                );
+-                let value = this.alloc();
+-                if increment {
+-                    this.bytecode.emit_inc(value.variable(), dst.variable());
+-                } else {
+-                    this.bytecode.emit_dec(value.variable(), dst.variable());
+-                }
+-                this.bytecode.emit_set_property_by_value(
+-                    value.variable(),
+-                    key.variable(),
+-                    object.variable(),
+-                    object.variable(),
+-                );
+-                if !post && dst.index() != value.index() {
+-                    this.bytecode
+-                        .emit_move(dst.variable(), value.variable());
+-                }
+-                this.dealloc(key);
+-                this.dealloc(object);
+-                this.dealloc(value);
++                let key_expr = tn.x[1];
++                let reuse = match this.arena.exprs[tn.x[0] as usize].tag {
++                    etag::IDENT => {
++                        let target_sym = this.sym(this.arena.exprs[tn.x[0] as usize].x[0]);
++                        !this.expr_may_write_ident(key_expr, target_sym, 32)
++                    }
++                    _ => false,
++                };
++                this.compile_read_register(tn.x[0], reuse, |this2, object| {
++                    this2.compile_read_register(key_expr, true, |this3, key| {
++                        this3.bytecode.emit_get_property_by_value_push(
++                            dst.variable(),
++                            key.variable(),
++                            object.variable(),
++                            object.variable(),
++                        );
++                        let value = this3.alloc();
++                        if increment {
++                            this3.bytecode.emit_inc(value.variable(), dst.variable());
++                        } else {
++                            this3.bytecode.emit_dec(value.variable(), dst.variable());
++                        }
++                        this3.bytecode.emit_set_property_by_value(
++                            value.variable(),
++                            key.variable(),
++                            object.variable(),
++                            object.variable(),
++                        );
++                        if !post && dst.index() != value.index() {
++                            this3.bytecode
++                                .emit_move(dst.variable(), value.variable());
++                        }
++                        this3.dealloc(value);
++                    });
++                });
+             }
+         });
+     }
+@@ -2149,11 +2140,24 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         self.with_pos(n.pos(), |this| {
+             if op == assignop::ASSIGN {
+                 this.emit_simple_assign(lhs, rhs, None);
+-            } else {
+-                let tmp = this.alloc();
+-                this.emit_compound_assign(lhs, rhs, op, &tmp);
+-                this.dealloc(tmp);
++                return;
+             }
++            let ln = this.arena.exprs[lhs as usize];
++            if ln.tag == etag::IDENT {
++                let bid = ln.x[1];
++                if bid != NONE
++                    && !this.has_locator(bid)
++                    && !this.arena.bindings[bid as usize].is_immutable()
++                    && this.arena.bindings[bid as usize].reg != NONE
++                {
++                    let local = Register::persistent(this.arena.bindings[bid as usize].reg);
++                    this.emit_compound_assign(lhs, rhs, op, &local);
++                    return;
++                }
++            }
++            let tmp = this.alloc();
++            this.emit_compound_assign(lhs, rhs, op, &tmp);
++            this.dealloc(tmp);
+         });
+     }
+
+@@ -2403,25 +2407,23 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                             self.patch_jump(next);
+                         }
+                         _ => {
+-                            let rhs_reg = self.alloc();
+-                            self.emit_expr(rhs, &rhs_reg);
+-                            let r = rhs_reg.variable();
+-                            match op {
+-                                assignop::ADD => self.bytecode.emit_add(l, l, r),
+-                                assignop::SUB => self.bytecode.emit_sub(l, l, r),
+-                                assignop::MUL => self.bytecode.emit_mul(l, l, r),
+-                                assignop::DIV => self.bytecode.emit_div(l, l, r),
+-                                assignop::MOD => self.bytecode.emit_mod(l, l, r),
+-                                assignop::EXP => self.bytecode.emit_pow(l, l, r),
+-                                assignop::BIT_AND => self.bytecode.emit_bit_and(l, l, r),
+-                                assignop::BIT_OR => self.bytecode.emit_bit_or(l, l, r),
+-                                assignop::BIT_XOR => self.bytecode.emit_bit_xor(l, l, r),
+-                                assignop::SHL => self.bytecode.emit_shift_left(l, l, r),
+-                                assignop::SHR => self.bytecode.emit_shift_right(l, l, r),
+-                                assignop::USHR => self.bytecode.emit_unsigned_shift_right(l, l, r),
+-                                _ => {}
+-                            }
+-                            self.dealloc(rhs_reg);
++                            self.compile_expr_operand(rhs, |this, r| {
++                                match op {
++                                    assignop::ADD => this.bytecode.emit_add(l, l, r),
++                                    assignop::SUB => this.bytecode.emit_sub(l, l, r),
++                                    assignop::MUL => this.bytecode.emit_mul(l, l, r),
++                                    assignop::DIV => this.bytecode.emit_div(l, l, r),
++                                    assignop::MOD => this.bytecode.emit_mod(l, l, r),
++                                    assignop::EXP => this.bytecode.emit_pow(l, l, r),
++                                    assignop::BIT_AND => this.bytecode.emit_bit_and(l, l, r),
++                                    assignop::BIT_OR => this.bytecode.emit_bit_or(l, l, r),
++                                    assignop::BIT_XOR => this.bytecode.emit_bit_xor(l, l, r),
++                                    assignop::SHL => this.bytecode.emit_shift_left(l, l, r),
++                                    assignop::SHR => this.bytecode.emit_shift_right(l, l, r),
++                                    assignop::USHR => this.bytecode.emit_unsigned_shift_right(l, l, r),
++                                    _ => {}
++                                }
++                            });
+                         }
+                     }
+                     if dst.index() != local.index() {
+@@ -2469,44 +2471,66 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                 }
+             }
+             etag::MEMBER => {
+-                let object = self.alloc();
+-                self.emit_expr(ln.x[0], &object);
+-                let sym = self.sym(ln.x[1]);
+-                self.emit_get_property_by_name(dst, None, &object, sym);
+-                let early_exit = self.emit_compound_assign_rhs(dst, rhs, op);
+-                self.emit_set_property_by_name(dst, None, &object, sym);
+-                self.dealloc(object);
+-                if let Some(early) = early_exit {
+-                    let skip = self.jump();
+-                    self.patch_jump(early);
+-                    self.patch_jump(skip);
+-                }
++                let target = ln.x[0];
++                let reuse = match self.arena.exprs[target as usize].tag {
++                    etag::IDENT => {
++                        let target_sym = self.sym(self.arena.exprs[target as usize].x[0]);
++                        !self.expr_may_write_ident(rhs, target_sym, 32)
++                    }
++                    _ => false,
++                };
++                self.compile_read_register(target, reuse, |this, object| {
++                    let sym = this.sym(ln.x[1]);
++                    this.emit_get_property_by_name(dst, None, object, sym);
++                    let early_exit = this.emit_compound_assign_rhs(dst, rhs, op);
++                    this.emit_set_property_by_name(dst, None, object, sym);
++                    if let Some(early) = early_exit {
++                        let skip = this.jump();
++                        this.patch_jump(early);
++                        this.patch_jump(skip);
++                    }
++                });
+             }
+             etag::INDEX => {
+-                let object = self.alloc();
+-                self.emit_expr(ln.x[0], &object);
+-                let key = self.alloc();
+-                self.emit_expr(ln.x[1], &key);
+-                self.bytecode.emit_get_property_by_value_push(
+-                    dst.variable(),
+-                    key.variable(),
+-                    object.variable(),
+-                    object.variable(),
+-                );
+-                let early_exit = self.emit_compound_assign_rhs(dst, rhs, op);
+-                self.bytecode.emit_set_property_by_value(
+-                    dst.variable(),
+-                    key.variable(),
+-                    object.variable(),
+-                    object.variable(),
+-                );
+-                self.dealloc(key);
+-                self.dealloc(object);
+-                if let Some(early) = early_exit {
+-                    let skip = self.jump();
+-                    self.patch_jump(early);
+-                    self.patch_jump(skip);
+-                }
++                let target = ln.x[0];
++                let key_expr = ln.x[1];
++                let reuse = match self.arena.exprs[target as usize].tag {
++                    etag::IDENT => {
++                        let target_sym = self.sym(self.arena.exprs[target as usize].x[0]);
++                        !self.expr_may_write_ident(rhs, target_sym, 32)
++                            && !self.expr_may_write_ident(key_expr, target_sym, 32)
++                    }
++                    _ => false,
++                };
++                let key_reuse = match self.arena.exprs[key_expr as usize].tag {
++                    etag::IDENT => {
++                        let key_sym = self.sym(self.arena.exprs[key_expr as usize].x[0]);
++                        !self.expr_may_write_ident(rhs, key_sym, 32)
++                    }
++                    _ => false,
++                };
++                self.compile_read_register(target, reuse, |this, object| {
++                    this.compile_read_register(key_expr, key_reuse, |this2, key| {
++                        this2.bytecode.emit_get_property_by_value_push(
++                            dst.variable(),
++                            key.variable(),
++                            object.variable(),
++                            object.variable(),
++                        );
++                        let early_exit = this2.emit_compound_assign_rhs(dst, rhs, op);
++                        this2.bytecode.emit_set_property_by_value(
++                            dst.variable(),
++                            key.variable(),
++                            object.variable(),
++                            object.variable(),
++                        );
++                        if let Some(early) = early_exit {
++                            let skip = this2.jump();
++                            this2.patch_jump(early);
++                            this2.patch_jump(skip);
++                        }
++                    });
++                });
+             }
+             _ => {}
+         }
+@@ -2529,26 +2553,24 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                 Some(next)
+             }
+             _ => {
+-                let rhs_reg = self.alloc();
+-                self.emit_expr(rhs, &rhs_reg);
+                 let d = dst.variable();
+-                let r = rhs_reg.variable();
+-                match op {
+-                    assignop::ADD => self.bytecode.emit_add(d, d, r),
+-                    assignop::SUB => self.bytecode.emit_sub(d, d, r),
+-                    assignop::MUL => self.bytecode.emit_mul(d, d, r),
+-                    assignop::DIV => self.bytecode.emit_div(d, d, r),
+-                    assignop::MOD => self.bytecode.emit_mod(d, d, r),
+-                    assignop::EXP => self.bytecode.emit_pow(d, d, r),
+-                    assignop::BIT_AND => self.bytecode.emit_bit_and(d, d, r),
+-                    assignop::BIT_OR => self.bytecode.emit_bit_or(d, d, r),
+-                    assignop::BIT_XOR => self.bytecode.emit_bit_xor(d, d, r),
+-                    assignop::SHL => self.bytecode.emit_shift_left(d, d, r),
+-                    assignop::SHR => self.bytecode.emit_shift_right(d, d, r),
+-                    assignop::USHR => self.bytecode.emit_unsigned_shift_right(d, d, r),
+-                    _ => {}
+-                }
+-                self.dealloc(rhs_reg);
++                self.compile_expr_operand(rhs, |this, r| {
++                    match op {
++                        assignop::ADD => this.bytecode.emit_add(d, d, r),
++                        assignop::SUB => this.bytecode.emit_sub(d, d, r),
++                        assignop::MUL => this.bytecode.emit_mul(d, d, r),
++                        assignop::DIV => this.bytecode.emit_div(d, d, r),
++                        assignop::MOD => this.bytecode.emit_mod(d, d, r),
++                        assignop::EXP => this.bytecode.emit_pow(d, d, r),
++                        assignop::BIT_AND => this.bytecode.emit_bit_and(d, d, r),
++                        assignop::BIT_OR => this.bytecode.emit_bit_or(d, d, r),
++                        assignop::BIT_XOR => this.bytecode.emit_bit_xor(d, d, r),
++                        assignop::SHL => this.bytecode.emit_shift_left(d, d, r),
++                        assignop::SHR => this.bytecode.emit_shift_right(d, d, r),
++                        assignop::USHR => this.bytecode.emit_unsigned_shift_right(d, d, r),
++                        _ => {}
++                    }
++                });
+                 None
+             }
+         }
+@@ -2573,11 +2595,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         {
+             return label;
+         }
+-        let value = self.alloc();
+-        self.emit_expr(cond, &value);
+-        let label = self.jump_if_false(&value);
+-        self.dealloc(value);
+-        label
++        self.compile_expr_operand(cond, |this, value| this.jump_if_false_operand(value))
+     }
+
+     /// Emits a fused property read and conditional branch for `obj.name` and `!obj.name`.
+@@ -2600,24 +2618,24 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         if self.name_is_length(sym) {
+             return None;
+         }
+-        let object = self.alloc();
+-        self.emit_expr(target, &object);
+-        let ic_index = self.push_property_ic(sym);
+-        let at = self.next_loc();
+-        if jump_on_true {
+-            self.bytecode.emit_get_property_by_name_jump_if_true(
+-                DUMMY,
+-                object.variable(),
+-                ic_index,
+-            );
+-        } else {
+-            self.bytecode.emit_get_property_by_name_jump_if_false(
+-                DUMMY,
+-                object.variable(),
+-                ic_index,
+-            );
+-        }
+-        self.dealloc(object);
++        let at = self.compile_expr_operand(target, |this, object| {
++            let ic_index = this.push_property_ic(sym);
++            let at = this.next_loc();
++            if jump_on_true {
++                this.bytecode.emit_get_property_by_name_jump_if_true(
++                    DUMMY,
++                    object,
++                    ic_index,
++                );
++            } else {
++                this.bytecode.emit_get_property_by_name_jump_if_false(
++                    DUMMY,
++                    object,
++                    ic_index,
++                );
++            }
++            at
++        });
+         Some(at)
+     }
+
+@@ -2954,13 +2972,40 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                             self.dealloc(dst);
+                         }
+                     } else {
+-                        let this_reg = self.alloc();
+-                        let dst = self.alloc();
+-                        self.compile_access_preserve_this(callee, &this_reg, &dst);
+-                        self.push_from_register(&this_reg);
+-                        self.push_from_register(&dst);
+-                        self.dealloc(this_reg);
+-                        self.dealloc(dst);
++                        let target = c.x[0];
++                        let key_expr = c.x[1];
++                        let reuse = match self.arena.exprs[target as usize].tag {
++                            etag::IDENT => {
++                                let target_sym =
++                                    self.sym(self.arena.exprs[target as usize].x[0]);
++                                !self.expr_may_write_ident(key_expr, target_sym, 32)
++                            }
++                            _ => false,
++                        };
++                        if reuse
++                            && let Some(receiver) = self.lookup_local_operand(target)
++                        {
++                            let dst = self.alloc();
++                            self.compile_index_operand(key_expr, |this, key| {
++                                this.bytecode.emit_get_property_by_value(
++                                    dst.variable(),
++                                    key,
++                                    receiver.variable(),
++                                    receiver.variable(),
++                                );
++                            });
++                            self.push_from_register(&receiver);
++                            self.push_from_register(&dst);
++                            self.dealloc(dst);
++                        } else {
++                            let this_reg = self.alloc();
++                            let dst = self.alloc();
++                            self.compile_access_preserve_this(callee, &this_reg, &dst);
++                            self.push_from_register(&this_reg);
++                            self.push_from_register(&dst);
++                            self.dealloc(this_reg);
++                            self.dealloc(dst);
++                        }
+                     }
+                 }
+                 etag::IDENT => {
+@@ -2973,11 +3018,11 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                 }
+             }
+         } else {
+-            let value = self.alloc();
+-            self.emit_expr(callee, &value);
+-            self.push_from_register(&CallFrame::undefined_register());
+-            self.push_from_register(&value);
+-            self.dealloc(value);
++            self.compile_expr_operand(callee, |this, value| {
++                this.bytecode
++                    .emit_push_from_register(CallFrame::undefined_register().variable());
++                this.bytecode.emit_push_from_register(value);
++            });
+         }
+         self.with_pos(n.pos(), |this| {
+             if has_spread {
+@@ -3050,15 +3095,14 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+             }
+             etag::INDEX => {
+                 self.emit_expr(n.x[0], this);
+-                let key = self.alloc();
+-                self.emit_expr(n.x[1], &key);
+-                self.bytecode.emit_get_property_by_value(
+-                    dst.variable(),
+-                    key.variable(),
+-                    this.variable(),
+-                    this.variable(),
+-                );
+-                self.dealloc(key);
++                self.compile_index_operand(n.x[1], |this2, key| {
++                    this2.bytecode.emit_get_property_by_value(
++                        dst.variable(),
++                        key,
++                        this.variable(),
++                        this.variable(),
++                    );
++                });
+             }
+             _ => {}
+         }
+@@ -3544,12 +3588,18 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+             stag::IF => {
+                 let jump_false = self.compile_condition_and_branch(n.x[0], None);
+                 self.emit_stmt(n.x[1], use_expr, true);
+-                let jump_end = self.jump();
+-                self.patch_jump(jump_false);
+-                if n.x[2] != NONE {
+-                    self.emit_stmt(n.x[2], use_expr, true);
++                let keep_jump = n.x[2] != NONE
++                    || self.arena.stmts[n.x[1] as usize].tag == stag::RETURN;
++                if keep_jump {
++                    let jump_end = self.jump();
++                    self.patch_jump(jump_false);
++                    if n.x[2] != NONE {
++                        self.emit_stmt(n.x[2], use_expr, true);
++                    }
++                    self.patch_jump(jump_end);
++                } else {
++                    self.patch_jump(jump_false);
+                 }
+-                self.patch_jump(jump_end);
+             }
+             stag::WHILE => {
+                 let cond = n.x[0];
+@@ -3563,10 +3613,13 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                 let inherited = self.loops.last().is_some_and(|l| l.use_expr);
+                 let jumps = self.make_loop_jumps(start, use_expr || inherited);
+                 self.loops.push(jumps);
+-                let exit = self.compile_condition_and_branch(cond, hoisted);
++                let exit = (self.arena.exprs[cond as usize].tag != etag::TRUE)
++                    .then(|| self.compile_condition_and_branch(cond, hoisted));
+                 self.emit_stmt(body, use_expr, true);
+                 self.bytecode.emit_jump(start);
+-                self.patch_jump(exit);
++                if let Some(exit) = exit {
++                    self.patch_jump(exit);
++                }
+                 self.pop_loop();
+                 if let Some(reg) = hoisted_reg {
+                     self.dealloc(reg);
+@@ -4066,7 +4119,9 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         let inherited = self.loops.last().is_some_and(|l| l.use_expr);
+         let jumps = self.make_loop_jumps(start, use_expr || inherited);
+         self.loops.push(jumps);
+-        let exit = if data.cond != NONE {
++        let exit = if data.cond != NONE
++            && self.arena.exprs[data.cond as usize].tag != etag::TRUE
++        {
+             Some(self.compile_condition_and_branch(data.cond, hoisted))
+         } else {
+             None
+@@ -4816,10 +4871,12 @@ fn compile_function(
+                 let local = !e.has_locator(cur);
+                 if local {
+                     let reg = e.alloc_local_binding(cur);
+-                    e.bytecode.emit_move(
+-                        reg.variable(),
+-                        CallFrame::undefined_register().variable(),
+-                    );
++                    if b.kind != bkind::FUNC {
++                        e.bytecode.emit_move(
++                            reg.variable(),
++                            CallFrame::undefined_register().variable(),
++                        );
++                    }
+                 } else {
+                     let bk = e.bk_for_binding(cur);
+                     let undef = CallFrame::undefined_register();
+@@ -4845,15 +4902,17 @@ fn compile_function(
+             let bid = cur;
+             let fnid = b.extra;
+             let code_index = e.compile_function_codeblock(fnid);
+-            let dst = e.alloc();
+-            e.emit_get_function(&dst, code_index);
+             let local = !e.has_locator(bid);
+             if local {
+-                let _ = e.alloc_local_binding(bid);
++                let reg = e.alloc_local_binding(bid);
++                e.emit_get_function(&reg, code_index);
++            } else {
++                let dst = e.alloc();
++                e.emit_get_function(&dst, code_index);
++                let bk = e.bk_for_binding(bid);
++                e.emit_binding_access(BindingAccess::DefInitVar, bk, &dst);
++                e.dealloc(dst);
+             }
+-            let bk = e.bk_for_binding(bid);
+-            e.emit_binding_access(BindingAccess::DefInitVar, bk, &dst);
+-            e.dealloc(dst);
+             cur = next;
+         }
+     }
+@@ -5018,3 +5077,80 @@ pub fn compile_script(
+     recycle_emitter_scratch(scratch);
+     out
+ }
++
++#[cfg(all(test, not(ks_boa_counts)))]
++mod tests {
++    use crate::{Context, Source};
++
++    fn assert_fast_parity(source: &str, expected: &str) {
++        let mut compile = Context::default();
++        assert!(
++            super::super::try_compile(source.as_bytes(), None, &mut compile).is_some(),
++            "{source}"
++        );
++        let mut fast = Context::default();
++        let actual = fast
++            .eval_bytes(source.as_bytes(), None)
++            .unwrap()
++            .to_string(&mut fast)
++            .unwrap()
++            .to_std_string_escaped();
++        let mut canonical = Context::default();
++        let reference = canonical
++            .eval(Source::from_bytes(source))
++            .unwrap()
++            .to_string(&mut canonical)
++            .unwrap()
++            .to_std_string_escaped();
++        assert_eq!(actual, expected, "{source}");
++        assert_eq!(reference, expected, "{source}");
++    }
++
++    #[test]
++    fn peephole_evaluation_orders_still_match_canonical() {
++        for (source, expected) in [
++            (
++                "(function(){let o={a:1},p={a:10},x=o,i='a';x[i]+=(x=p,4);return [o.a,p.a,x.a,x===p].join(',');})()",
++                "5,10,10,true",
++            ),
++            (
++                "(function(){let o={a:1,b:2},k='a';o[k]+=(k='b',10);return [o.a,o.b,k].join(',');})()",
++                "11,2,b",
++            ),
++            (
++                "(function(){let o={a:1};let r=o.a++;let s=++o.a;return [r,s,o.a].join(',');})()",
++                "1,3,3",
++            ),
++            (
++                "(function(){let n=0;let o={get a(){n++;return 2;},set a(v){n+=v;}};let x=o;x.a++;return n;})()",
++                "4",
++            ),
++            (
++                "(function(){function A(){this.v=1;}function B(){this.v=2;}let C=A;let obj=new C((C=B,0));return [obj.v,C===B].join(',');})()",
++                "1,true",
++            ),
++            (
++                "(function(){let o={a:1},p={a:2},x=o;x.a+=(x=p,3);return [o.a,p.a,x===p].join(',');})()",
++                "4,2,true",
++            ),
++            (
++                "(function(){let o={a:1},k='a';let x=o;x[k]++ + x[k]++;return [o.a,x.a].join(',');})()",
++                "3,3",
++            ),
++            (
++                "(function(){let n=0,i=0;while(true){if(++i>=4)break;n+=i;}return n;})()",
++                "6",
++            ),
++            (
++                "(function(){let i=0,n=0;while(i<3){n+=i;i++;}return n;})()",
++                "3",
++            ),
++            (
++                "(function(){function f(x){if(x)return 1;return 2;}return [f(1),f(0),typeof f].join(',');})()",
++                "1,2,function",
++            ),
++        ] {
++            assert_fast_parity(source, expected);
++        }
++    }
++}
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index d9e7769..cdd3a4a 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -3873,26 +3873,6 @@ fn get_property_by_name_string(
+     .flatten()
+ }
+
+-/// The 2-3 hop prototype data property arm of [`get_property_by_name_miss`], kept out of the
+-/// miss wrapper's frame.
+-#[cfg(not(any(feature = "fuzz", feature = "trace")))]
+-#[cold]
+-#[inline(never)]
+-fn get_property_by_name_proto(
+-    base: &JsValue,
+-    ic_index: IndexOperand,
+-    code: &CodeBlock,
+-) -> Option<JsValue> {
+-    let object = base.as_object()?;
+-    if let Some(ic) = code.initialized_ic(ic_index.into())
+-        && ic.proto_hops.get() != 0
+-    {
+-        get_proto_slot_for_object(ic, &object)
+-    } else {
+-        None
+-    }
+-}
+-
+ /// The `Proxy` `[[Get]]` arm of [`get_property_by_name_miss`], including the key construction
+ /// and throw handling, out of line so the miss wrapper keeps no proxy temporaries.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+@@ -3991,6 +3971,141 @@ fn get_property_by_name_proxy_miss(
+     }
+ }
+
++/// Reads an own or inherited ordinary data property without building a `PropertyKey`, arming
++/// `ic` for later cache hits when the shape chain allows it.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn get_data_property_cached(object: &JsObject, ic: &InlineCache) -> Option<JsValue> {
++    if !object.is_ordinary() || !has_ordinary_get_own_property(object) {
++        return None;
++    }
++    let object_borrowed = object.try_borrow().ok()?;
++    let properties = object_borrowed.properties();
++    if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(object)
++        && properties.storage.is_empty()
++    {
++        return None;
++    }
++    if let Some(slot) = lookup_shape_string(&properties.shape, &ic.name) {
++        let attributes = slot.attributes;
++        if attributes.intersects(
++            SlotAttributes::GET
++                | SlotAttributes::SET
++                | SlotAttributes::PROTOTYPE
++                | SlotAttributes::NOT_CACHEABLE,
++        ) {
++            return None;
++        }
++        let value = properties.storage.get(slot.index as usize)?.clone();
++        ic.set(
++            &properties.shape,
++            Slot {
++                index: slot.index,
++                attributes: attributes | SlotAttributes::FOUND,
++            },
++        );
++        return Some(value);
++    }
++    let mut prototype = properties.shape.with_prototype(|prototype| prototype.cloned());
++    let mut hops = 1usize;
++    while let Some(current) = prototype {
++        if hops > 3
++            || !current.is_ordinary()
++            || !has_ordinary_get_own_property(&current)
++        {
++            return None;
++        }
++        let borrowed = current.try_borrow().ok()?;
++        let properties = borrowed.properties();
++        if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(&current)
++            && properties.storage.is_empty()
++        {
++            return None;
++        }
++        if let Some(slot) = lookup_shape_string(&properties.shape, &ic.name) {
++            let attributes = slot.attributes;
++            if attributes.intersects(
++                SlotAttributes::GET
++                    | SlotAttributes::SET
++                    | SlotAttributes::NOT_CACHEABLE,
++            ) {
++                return None;
++            }
++            let value = properties.storage.get(slot.index as usize)?.clone();
++            if hops == 1 {
++                ic.set(
++                    object_borrowed.shape(),
++                    Slot {
++                        index: slot.index,
++                        attributes: attributes | SlotAttributes::FOUND | SlotAttributes::PROTOTYPE,
++                    },
++                );
++            } else {
++                let key = PropertyKey::from(ic.name.clone());
++                ic.try_cache_proto_chain(object, &key);
++            }
++            return Some(value);
++        }
++        prototype = properties.shape.with_prototype(|prototype| prototype.cloned());
++        hops += 1;
++    }
++    None
++}
++
++/// Writes an existing own writable data property of an ordinary object without building a
++/// `PropertyKey`, arming `ic` for later cache hits.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++fn set_own_data_property_cached(object: &JsObject, ic: &InlineCache, value: &JsValue) -> bool {
++    if !object.is_ordinary() || !has_ordinary_get_own_property(object) {
++        return false;
++    }
++    let Ok(mut object_borrowed) = object.try_borrow_mut() else {
++        return false;
++    };
++    let (old, slot) = {
++        let properties = object_borrowed.properties_mut();
++        if crate::object::internal_methods::lazy_object::is_lazy_object_prototype(object)
++            && properties.storage.is_empty()
++        {
++            return false;
++        }
++        let Some(slot) = lookup_shape_string(&properties.shape, &ic.name) else {
++            return false;
++        };
++        let attributes = slot.attributes;
++        if !attributes.contains(SlotAttributes::WRITABLE)
++            || attributes.intersects(
++                SlotAttributes::GET
++                    | SlotAttributes::SET
++                    | SlotAttributes::PROTOTYPE
++                    | SlotAttributes::NOT_CACHEABLE,
++            )
++        {
++            return false;
++        }
++        let Some(storage) = properties.storage.get_mut(slot.index as usize) else {
++            return false;
++        };
++        let old = std::mem::replace(storage, value.clone());
++        (
++            old,
++            Slot {
++                index: slot.index,
++                attributes: attributes | SlotAttributes::FOUND,
++            },
++        )
++    };
++    ic.set(object_borrowed.shape(), slot);
++    drop(object_borrowed);
++    if old.is_heap() {
++        drop_heap_value(old);
++    } else {
++        std::mem::forget(old);
++    }
++    true
++}
++
+ /// The miss half of `run_loop`'s `GetPropertyByName`: a 2-3 hop prototype data property, a
+ /// `Proxy`'s `[[Get]]` and the handler-table fallback, all out of line. Every branch here is
+ /// fallible or cold, so keeping it in the loop would add its temporaries and unwind pads to the
+@@ -3999,6 +4114,7 @@ fn get_property_by_name_proxy_miss(
+ #[inline(never)]
+ fn get_property_by_name_miss(
+     context: &mut Context,
++    rp: usize,
+     pc: usize,
+     bytes: *const [u8],
+     opcode: Opcode,
+@@ -4012,12 +4128,33 @@ fn get_property_by_name_miss(
+     // The handler sets `pc` to the next instruction before running its operation, and
+     // `handle_error` locates a throw from there.
+     context.vm.frame_mut().pc = next_pc as u32;
+-    let base = context.vm.get_register(value.into()).clone();
+-
+-    if let Some(result) = get_property_by_name_proto(&base, ic_index, code) {
+-        context.vm.set_register(dst.into(), result);
++    if let Some(result) = context
++        .vm
++        .get_register(value.into())
++        .with_object(|object| {
++            let ic = code.initialized_ic(ic_index.into())?;
++            (ic.proto_hops.get() != 0)
++                .then(|| get_proto_slot_for_object(ic, object))
++                .flatten()
++        })
++        .flatten()
++    {
++        context.set_register_at(rp, dst.into(), result);
+         return ControlFlow::Continue(next_pc);
+     }
++    let own = context
++        .vm
++        .get_register(value.into())
++        .with_object(|object| {
++            let ic = &code.ic()[usize::from(ic_index)];
++            get_data_property_cached(object, ic)
++        })
++        .flatten();
++    if let Some(result) = own {
++        context.set_register_at(rp, dst.into(), result);
++        return ControlFlow::Continue(next_pc);
++    }
++    let base = context.vm.get_register(value.into()).clone();
+
+     if let Some(object) = base.as_object().filter(|object| object.is::<Proxy>()) {
+         return get_property_by_name_proxy_miss(
+@@ -4767,6 +4904,52 @@ fn run_property_miss(
+     run_opcode_handler(context, pc, bytes, opcode)
+ }
+
++/// The miss half of `GetThisPropertyByName`: an own ordinary data property is read and cached
++/// directly, while accessors, exotic objects and inherited slots fall through to the handler.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(never)]
++#[allow(clippy::too_many_arguments)]
++fn get_this_property_by_name_miss(
++    context: &mut Context,
++    rp: usize,
++    fp: usize,
++    has_this_cached: bool,
++    pc: usize,
++    bytes: *const [u8],
++    opcode: Opcode,
++    code: &CodeBlock,
++    dst: RegisterOperand,
++    ic_index: IndexOperand,
++    next_pc: usize,
++) -> ControlFlow<CompletionRecord, usize> {
++    if has_this_cached {
++        let own = context
++            .vm
++            .stack
++            .stack
++            .get(fp)
++            .and_then(|base| {
++                base.with_object(|object| {
++                    let ic = &code.ic()[usize::from(ic_index)];
++                    get_data_property_cached(object, ic)
++                })
++                .flatten()
++            });
++        if let Some(result) = own {
++            // SAFETY: as in `get_property_by_name_miss`.
++            let raw = unsafe { &*bytes };
++            let next_pc = if raw.get(next_pc) == Some(&(Opcode::PushFromRegister as u8)) {
++                finish_get_property_result(context, rp, raw, next_pc, dst, dst, result)
++            } else {
++                context.set_register_at(rp, dst.into(), result);
++                next_pc
++            };
++            return ControlFlow::Continue(next_pc);
++        }
++    }
++    run_property_miss(context, pc, bytes, opcode, next_pc)
++}
++
+ /// The boolean IC hit of `GetPropertyByNameJumpIfFalse` and `GetPropertyByNameJumpIfTrue`.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+ #[cfg_attr(not(debug_assertions), inline(always))]
+@@ -4811,6 +4994,21 @@ fn get_property_by_name_bool_proxy_miss(
+     next_pc: usize,
+     jump_on_true: bool,
+ ) -> Option<ControlFlow<CompletionRecord, usize>> {
++    let own = context
++        .register_at(rp, object.into())
++        .with_object(|object| {
++            let ic = &code.ic()[usize::from(ic_index)];
++            get_data_property_cached(object, ic).map(|value| value.to_boolean())
++        })
++        .flatten();
++    if let Some(truthy) = own {
++        let target = if truthy == jump_on_true {
++            u32::from(address) as usize
++        } else {
++            next_pc
++        };
++        return Some(ControlFlow::Continue(target));
++    }
+     let base = context.register_at(rp, object.into()).clone();
+     let proxy_object = base.as_object().filter(|o| o.is::<Proxy>())?.clone();
+     let ic = &code.ic()[usize::from(ic_index)];
+@@ -4917,25 +5115,23 @@ fn set_this_property_by_name_miss(
+ ) -> ControlFlow<CompletionRecord, usize> {
+     context.vm.frame_mut().pc = next_pc as u32;
+     if has_this_cached {
+-        let transitioned = context
++        let stored = context
+             .vm
+             .stack
+             .stack
+             .get(fp)
+             .is_some_and(|base| {
+                 base.with_object(|object| {
+-                    let Some(ic) = code.initialized_ic(ic_index.into()) else {
+-                        return false;
+-                    };
+-                    set_property_by_name_transition(
+-                        object,
+-                        ic,
+-                        context.register_at(rp, value.into()),
+-                    )
++                    let ic = &code.ic()[usize::from(ic_index)];
++                    let value = context.register_at(rp, value.into());
++                    if set_own_data_property_cached(object, ic, value) {
++                        return true;
++                    }
++                    set_property_by_name_transition(object, ic, value)
+                 })
+                 .unwrap_or(false)
+             });
+-        if transitioned {
++        if stored {
+             return ControlFlow::Continue(next_pc);
+         }
+     }
+@@ -4967,13 +5163,8 @@ fn get_property_by_value_slow_fast(
+     key: RegisterOperand,
+ ) -> bool {
+     let element = {
+-        let vm = &mut context.vm;
+-        let Some(base) = vm.stack.stack.get(rp + usize::from(object)) else {
+-            return false;
+-        };
+-        let Some(key_value) = vm.stack.stack.get(rp + usize::from(key)) else {
+-            return false;
+-        };
++        let base = context.register_at(rp, object.into());
++        let key_value = context.register_at(rp, key.into());
+         if let Some(index) = key_value.as_integer32() {
+             if index < 0 {
+                 None
+@@ -5271,20 +5462,13 @@ fn set_property_by_value_fast(
+     if u32::from(receiver) != u32::from(object) {
+         return NO_BYTECODE_END;
+     }
+-    let vm = &mut context.vm;
+-    let Some(base) = vm.stack.stack.get(rp + usize::from(object)) else {
+-        return NO_BYTECODE_END;
+-    };
+-    let Some(key_value) = vm.stack.stack.get(rp + usize::from(key)) else {
+-        return NO_BYTECODE_END;
+-    };
++    let base = context.register_at(rp, object.into());
++    let key_value = context.register_at(rp, key.into());
+     if let Some(index) = key_value.as_integer32() {
+         if index < 0 {
+             return NO_BYTECODE_END;
+         }
+-        let Some(value) = vm.stack.stack.get(rp + usize::from(value)) else {
+-            return NO_BYTECODE_END;
+-        };
++        let value = context.register_at(rp, value.into());
+         let stored = base
+             .with_object(|base_object| {
+                 if !has_ordinary_get_own_property(base_object) {
+@@ -5300,9 +5484,7 @@ fn set_property_by_value_fast(
+             .unwrap_or(false);
+         return if stored { next_pc } else { NO_BYTECODE_END };
+     }
+-    let Some(value) = vm.stack.stack.get(rp + usize::from(value)) else {
+-        return NO_BYTECODE_END;
+-    };
++    let value = context.register_at(rp, value.into());
+     let stored = base
+         .with_object(|base_object| {
+             set_property_by_value_str_fast(base_object, key_value, value)
+@@ -5528,6 +5710,18 @@ fn run_call_slow(
+     run_call_result(context, result)
+ }
+
++/// Truncates the value stack, dropping the slots above `len` with the inline primitive check
++/// instead of the out-of-line per-slot drop glue `Vec::truncate` calls.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(always)]
++fn drop_stack_slots(stack: &mut Vec<JsValue>, len: usize) {
++    if len < stack.len() {
++        for value in stack.drain(len..) {
++            drop_value(value);
++        }
++    }
++}
++
+ /// Truncates the value stack, dropping the slots above `len`. Out of line so the return
+ /// paths stay small enough for TurboFan to inline them into the dispatch loop.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+@@ -5613,7 +5807,7 @@ fn finish_return(context: &mut Context, fp: usize, result: JsValue, code: &CodeB
+     }
+     // Drop the callee's `this`, function, arguments and registers together. The result
+     // goes straight into the caller's pop target instead of through an extra stack slot.
+-    vm.stack.stack.truncate(fp);
++    drop_stack_slots(&mut vm.stack.stack, fp);
+     code.bytecode.unpin();
+     leave_top_frame_realm(vm);
+     let len = vm.frames.len();
+@@ -5754,10 +5948,12 @@ fn set_property_by_name_transition_fast(
+ ) -> bool {
+     let base = context.register_at(rp, object.into());
+     base.with_object(|object| {
+-        let Some(ic) = code.initialized_ic(ic_index.into()) else {
+-            return false;
+-        };
+-        set_property_by_name_transition(object, ic, context.register_at(rp, value.into()))
++        let ic = &code.ic()[usize::from(ic_index)];
++        let value = context.register_at(rp, value.into());
++        if set_own_data_property_cached(object, ic, value) {
++            return true;
++        }
++        set_property_by_name_transition(object, ic, value)
+     })
+     .unwrap_or(false)
+ }
+@@ -8473,7 +8669,7 @@ impl Context {
+                             // line: each of them is fallible or cold, and its temporaries and
+                             // unwind pads would otherwise live in this loop.
+                             let next_pc =
+-                                get_property_by_name_miss(self, pc, bytes, opcode, code)?;
++                                get_property_by_name_miss(self, rp, pc, bytes, opcode, code)?;
+                             if next_pc != NO_BYTECODE_END {
+                                 pc = next_pc;
+                                 continue 'inner;
+@@ -8500,7 +8696,19 @@ impl Context {
+                                 pc = end;
+                                 continue 'inner;
+                             }
+-                            let end = run_property_miss(self, pc, bytes, opcode, next_pc)?;
++                            let end = get_this_property_by_name_miss(
++                                self,
++                                rp,
++                                fp,
++                                flags.contains(CallFrameFlags::THIS_VALUE_CACHED),
++                                pc,
++                                bytes,
++                                opcode,
++                                code,
++                                dst,
++                                ic_index,
++                                next_pc,
++                            )?;
+                             if end != NO_BYTECODE_END {
+                                 pc = end;
+                                 continue 'inner;
