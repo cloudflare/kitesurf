@@ -844,6 +844,7 @@ impl DomHandle {
             omit_background,
             client_wire,
             false,
+            false,
         )
     }
 
@@ -864,6 +865,7 @@ impl DomHandle {
             omit_background,
             client_wire,
             true,
+            false,
         )
     }
 
@@ -887,6 +889,7 @@ impl DomHandle {
             omit_background,
             client_wire,
             true,
+            !client_wire,
         );
         let len = scene.len() as u32;
         *self.staged_scene.borrow_mut() = scene;
@@ -900,6 +903,7 @@ impl DomHandle {
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    #[allow(clippy::too_many_arguments)]
     fn render_scene_inner(
         &self,
         scroll: (i32, i32),
@@ -908,6 +912,7 @@ impl DomHandle {
         omit_background: bool,
         client_wire: bool,
         raw_images: bool,
+        use_quad2x2: bool,
     ) -> Vec<u8> {
         use anyrender::PaintScene as _;
         let (scroll_x, scroll_y) = scroll;
@@ -970,6 +975,7 @@ impl DomHandle {
             };
             scene.set_viewport(w, h, sx, sy);
             scene.raw_images = raw_images;
+            scene.use_quad2x2 = use_quad2x2;
             scene.set_render_region(render_top_y, render_h);
             fn harvest_glyphs(
                 scene: &mut RecordingScene,
@@ -1225,8 +1231,11 @@ impl DomHandle {
         let have_fnt = unpack_u64_set(have_fonts);
         let mut image_hashes: Vec<u8> = Vec::new();
         for (hash, res) in &resources.by_hash {
-            if !matches!(res.format, 0 | crate::paint::scene_record::IMAGE_FORMAT_QOI)
-                && !have_img.contains(hash)
+            if !matches!(
+                res.format,
+                0 | crate::paint::scene_record::IMAGE_FORMAT_QOI
+                    | crate::paint::scene_record::IMAGE_FORMAT_QUAD2X2
+            ) && !have_img.contains(hash)
             {
                 image_hashes.extend_from_slice(&hash.to_le_bytes());
             }
