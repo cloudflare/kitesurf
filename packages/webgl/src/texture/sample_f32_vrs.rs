@@ -91,6 +91,54 @@ fn f32_texel_row(row: &[[f32; 4]], index: usize) -> Lane4 {
     Lane4::from_f32s(px[0], px[1], px[2], px[3])
 }
 
+/// Bilinear blend of one lane from two pre-sliced rows, matching scalar `lerp4` bit for bit.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn f32_bilerp_row_lane(
+    row0: &[[f32; 4]],
+    row1: &[[f32; 4]],
+    ia: usize,
+    ib: usize,
+    fx: Lane4,
+    fy: Lane4,
+) -> Lane4 {
+    let c00 = f32_texel_row(row0, ia);
+    let c10 = f32_texel_row(row0, ib);
+    let top = c00.add(c10.sub(c00).mul(fx));
+    let c01 = f32_texel_row(row1, ia);
+    let c11 = f32_texel_row(row1, ib);
+    let bot = c01.add(c11.sub(c01).mul(fx));
+    top.add(bot.sub(top).mul(fy))
+}
+
+/// Row-major tap offsets from two row-start taps and two column taps: two multiplies, four adds.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn f32_row_taps_2x2(x: &QuadAxis, y: &QuadAxis, w_row: RowWidth) -> (Tap4, Tap4, Tap4, Tap4) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let r0 = i32x4_mul(y.0, w_row);
+        let r1 = i32x4_mul(y.1, w_row);
+        (
+            i32x4_add(r0, x.0),
+            i32x4_add(r0, x.1),
+            i32x4_add(r1, x.0),
+            i32x4_add(r1, x.1),
+        )
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let r0: [usize; 4] = core::array::from_fn(|l| y.0[l] * w_row);
+        let r1: [usize; 4] = core::array::from_fn(|l| y.1[l] * w_row);
+        (
+            core::array::from_fn(|l| r0[l] + x.0[l]),
+            core::array::from_fn(|l| r0[l] + x.1[l]),
+            core::array::from_fn(|l| r1[l] + x.0[l]),
+            core::array::from_fn(|l| r1[l] + x.1[l]),
+        )
+    }
+}
+
 /// Bilinear blend of one pixel's four RGBA texels, matching scalar `lerp4` bit for bit.
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
@@ -170,20 +218,128 @@ pub(super) fn sample_f32_linear_vrs_row_4quads(
             return false;
         };
         let (xa, xb) = (tap_array(x0), tap_array(x1));
-        let fxs = fx.to_f32s();
-        let mut lanes = [Lane4::zero(); 4];
-        for l in 0..4 {
-            let ia = xa[l].min(max_x);
-            let ib = xb[l].min(max_x);
-            let c00 = f32_texel_row(row0, ia);
-            let c10 = f32_texel_row(row0, ib);
-            let fx_l = Lane4::splat_f32(fxs[l]);
-            let top = c00.add(c10.sub(c00).mul(fx_l));
-            let c01 = f32_texel_row(row1, ia);
-            let c11 = f32_texel_row(row1, ib);
-            let bot = c01.add(c11.sub(c01).mul(fx_l));
-            lanes[l] = top.add(bot.sub(top).mul(fy_splat));
+        let lanes = [
+            f32_bilerp_row_lane(
+                row0,
+                row1,
+                xa[0].min(max_x),
+                xb[0].min(max_x),
+                splat_lane4(fx, 0),
+                fy_splat,
+            ),
+            f32_bilerp_row_lane(
+                row0,
+                row1,
+                xa[1].min(max_x),
+                xb[1].min(max_x),
+                splat_lane4(fx, 1),
+                fy_splat,
+            ),
+            f32_bilerp_row_lane(
+                row0,
+                row1,
+                xa[2].min(max_x),
+                xb[2].min(max_x),
+                splat_lane4(fx, 2),
+                fy_splat,
+            ),
+            f32_bilerp_row_lane(
+                row0,
+                row1,
+                xa[3].min(max_x),
+                xb[3].min(max_x),
+                splat_lane4(fx, 3),
+                fy_splat,
+            ),
+        ];
+        write_quad_into(out, q, Lane4::transpose4(lanes));
+    }
+    true
+}
+
+/// Two-row strip F32 batch: every quad shares one `[top, top, bottom, bottom]` V vector, so
+/// its four row slices resolve once and the lane blends need no per-pixel row math or clamps.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sample_f32_linear_rows_4quads(
+    pixels: &[[f32; 4]],
+    w: usize,
+    x_bound: i32,
+    y_bound: i32,
+    x_repeat: bool,
+    y_repeat: bool,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    if pixels.is_empty() {
+        return false;
+    }
+    let last = pixels.len() - 1;
+    let max_x = (x_bound.max(0) as usize).min(last);
+    let row_len = max_x + 1;
+    let max_row = last - max_x;
+    let Some((y0, y1, fy)) = f32_plain_axis_taps(v.0[0], y_bound, y_repeat) else {
+        return false;
+    };
+    let top_r0 = (tap_lane::<0>(y0) * w).min(max_row);
+    let top_r1 = (tap_lane::<0>(y1) * w).min(max_row);
+    let bot_r0 = (tap_lane::<2>(y0) * w).min(max_row);
+    let bot_r1 = (tap_lane::<2>(y1) * w).min(max_row);
+    let (Some(top_row0), Some(top_row1), Some(bot_row0), Some(bot_row1)) = (
+        pixels.get(top_r0..top_r0 + row_len),
+        pixels.get(top_r1..top_r1 + row_len),
+        pixels.get(bot_r0..bot_r0 + row_len),
+        pixels.get(bot_r1..bot_r1 + row_len),
+    ) else {
+        return false;
+    };
+    let top_fy = splat_lane4(fy, 0);
+    let bot_fy = splat_lane4(fy, 2);
+    for q in 0..4 {
+        if qm & (1 << q) == 0 {
+            continue;
         }
+        let Some((x0, x1, fx)) = f32_plain_axis_taps(u.0[q], x_bound, x_repeat) else {
+            return false;
+        };
+        let (xa, xb) = (tap_array(x0), tap_array(x1));
+        let lanes = [
+            f32_bilerp_row_lane(
+                top_row0,
+                top_row1,
+                xa[0].min(max_x),
+                xb[0].min(max_x),
+                splat_lane4(fx, 0),
+                top_fy,
+            ),
+            f32_bilerp_row_lane(
+                top_row0,
+                top_row1,
+                xa[1].min(max_x),
+                xb[1].min(max_x),
+                splat_lane4(fx, 1),
+                top_fy,
+            ),
+            f32_bilerp_row_lane(
+                bot_row0,
+                bot_row1,
+                xa[2].min(max_x),
+                xb[2].min(max_x),
+                splat_lane4(fx, 2),
+                bot_fy,
+            ),
+            f32_bilerp_row_lane(
+                bot_row0,
+                bot_row1,
+                xa[3].min(max_x),
+                xb[3].min(max_x),
+                splat_lane4(fx, 3),
+                bot_fy,
+            ),
+        ];
         write_quad_into(out, q, Lane4::transpose4(lanes));
     }
     true
@@ -218,30 +374,55 @@ pub(super) fn sample_f32_linear_general_4quads(
         else {
             return false;
         };
-        let p00 = row_offset_taps_w(x.0, y.0, w_row);
-        let p10 = row_offset_taps_w(x.1, y.0, w_row);
-        let p01 = row_offset_taps_w(x.0, y.1, w_row);
-        let p11 = row_offset_taps_w(x.1, y.1, w_row);
+        let (p00, p10, p01, p11) = f32_row_taps_2x2(&x, &y, w_row);
         let (a, b, c, d) = (
             tap_array(p00),
             tap_array(p10),
             tap_array(p01),
             tap_array(p11),
         );
-        let (fxs, fys) = (x.2.to_f32s(), y.2.to_f32s());
-        let mut lanes = [Lane4::zero(); 4];
-        for l in 0..4 {
-            lanes[l] = f32_bilerp_lane(
+        let lanes = [
+            f32_bilerp_lane(
                 pixels,
-                a[l],
-                b[l],
-                c[l],
-                d[l],
-                Lane4::splat_f32(fxs[l]),
-                Lane4::splat_f32(fys[l]),
+                a[0],
+                b[0],
+                c[0],
+                d[0],
+                splat_lane4(x.2, 0),
+                splat_lane4(y.2, 0),
                 last,
-            );
-        }
+            ),
+            f32_bilerp_lane(
+                pixels,
+                a[1],
+                b[1],
+                c[1],
+                d[1],
+                splat_lane4(x.2, 1),
+                splat_lane4(y.2, 1),
+                last,
+            ),
+            f32_bilerp_lane(
+                pixels,
+                a[2],
+                b[2],
+                c[2],
+                d[2],
+                splat_lane4(x.2, 2),
+                splat_lane4(y.2, 2),
+                last,
+            ),
+            f32_bilerp_lane(
+                pixels,
+                a[3],
+                b[3],
+                c[3],
+                d[3],
+                splat_lane4(x.2, 3),
+                splat_lane4(y.2, 3),
+                last,
+            ),
+        ];
         write_quad_into(out, q, Lane4::transpose4(lanes));
     }
     true
@@ -253,8 +434,9 @@ pub(super) type F32LinearPlainFn =
     fn(&[[f32; 4]], usize, i32, i32, bool, bool, &Lane16, &Lane16, u8, &mut [Lane16; 4]) -> bool;
 
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-pub(super) const F32_LINEAR_PLAIN: [F32LinearPlainFn; 2] = [
+pub(super) const F32_LINEAR_PLAIN: [F32LinearPlainFn; 3] = [
     sample_f32_linear_vrs_row_4quads,
+    sample_f32_linear_rows_4quads,
     sample_f32_linear_general_4quads,
 ];
 
@@ -281,7 +463,13 @@ pub(super) fn sample_f32_linear_plain_4quads(
     if count == 0 || pixels.len() != count {
         return false;
     }
-    let idx = usize::from(!v_quads_constant(v, qm));
+    let idx = if v_quads_constant(v, qm) {
+        0
+    } else if v_rows_uniform(v) {
+        1
+    } else {
+        2
+    };
     F32_LINEAR_PLAIN[idx](
         pixels, w, x_bound, y_bound, x_repeat, y_repeat, u, v, qm, out,
     )
@@ -330,6 +518,17 @@ mod tests {
         Lane16(core::array::from_fn(|q| {
             Lane4::from_f32s(rows[q][0], rows[q][1], rows[q][2], rows[q][3])
         }))
+    }
+
+    fn f32_pixels(level: &MipLevel) -> &[[f32; 4]] {
+        let TexelData::F32(data) = &level.data else {
+            panic!("ramp level is F32");
+        };
+        data.as_chunks::<4>().0
+    }
+
+    fn flipped_lanes(v: &Lane16) -> Lane16 {
+        Lane16(core::array::from_fn(|q| Lane4::splat_f32(1.0).sub(v.0[q])))
     }
 
     /// Checks one batch against scalar `sample_level`, lane for lane and bit for bit.
@@ -772,6 +971,145 @@ mod tests {
                                 &got,
                                 "vrs row dims",
                             );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The two-row strip kernel and the optimized general kernel match scalar `sample_level`
+    /// bit for bit across wraps, POT sizes, partial masks and y-flipped levels; non-uniform
+    /// V vectors stay on the general path as a negative control.
+    #[test]
+    fn f32_rows_strip_and_general_paths_match_scalar_bit_for_bit() {
+        let u = quad_lanes([
+            [0.02, 0.03, 0.04, 0.05],
+            [0.5, 0.25, 0.75, 0.125],
+            [0.97, 0.98, 0.99, 1.0],
+            [0.33, 0.66, 0.01, 0.5],
+        ]);
+        let strip_vs = [
+            quad_lanes([[0.25, 0.25, 0.75, 0.75]; 4]),
+            quad_lanes([[0.0, 0.0, 1.0, 1.0]; 4]),
+            quad_lanes([[0.875, 0.875, 0.125, 0.125]; 4]),
+        ];
+        let general_vs = [
+            quad_lanes([
+                [0.25, 0.25, 0.75, 0.75],
+                [0.25, 0.25, 0.75, 0.75],
+                [0.25, 0.25, 0.75, 0.75],
+                [0.2, 0.2, 0.8, 0.8],
+            ]),
+            quad_lanes([
+                [0.05, 0.15, 0.35, 0.65],
+                [0.9, 0.4, 0.1, 0.7],
+                [0.2, 0.8, 0.3, 0.6],
+                [0.45, 0.55, 0.65, 0.75],
+            ]),
+        ];
+        for &(w, h) in &[(4u32, 4u32), (8, 4), (4, 8), (16, 16)] {
+            let level = ramp_level(w, h);
+            let flipped = flipped_level(&level);
+            for wrap in [WrapMode::ClampToEdge, WrapMode::Repeat] {
+                let state = states(wrap);
+                let repeat = wrap == WrapMode::Repeat;
+                for qm in [0xFu8, 0xC] {
+                    for v in &strip_vs {
+                        assert!(v_rows_uniform(v) && !v_quads_constant(v, qm));
+                        for (src_level, is_flipped) in [(&level, false), (&flipped, true)] {
+                            let kernel_v = if is_flipped { flipped_lanes(v) } else { *v };
+                            let mut got = [Lane16::zero(); 4];
+                            assert!(sample_f32_level_4quads(
+                                src_level,
+                                &state,
+                                FilterMode::Linear,
+                                &u,
+                                v,
+                                qm,
+                                &mut got
+                            ));
+                            assert_batch_matches_scalar(
+                                src_level,
+                                &state,
+                                FilterMode::Linear,
+                                &u,
+                                &kernel_v,
+                                qm,
+                                &got,
+                                "rows-strip",
+                            );
+                            let mut direct = [Lane16::zero(); 4];
+                            assert!(sample_f32_linear_rows_4quads(
+                                f32_pixels(src_level),
+                                w as usize,
+                                (w - 1) as i32,
+                                (h - 1) as i32,
+                                repeat,
+                                repeat,
+                                &u,
+                                &kernel_v,
+                                qm,
+                                &mut direct,
+                            ));
+                            for c in 0..4 {
+                                for q in 0..4 {
+                                    assert_eq!(
+                                        direct[c].0[q].to_bits(),
+                                        got[c].0[q].to_bits(),
+                                        "rows direct {w}x{h} q{q} c{c}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for v in &general_vs {
+                        assert!(!v_rows_uniform(v) && !v_quads_constant(v, qm));
+                        for (src_level, is_flipped) in [(&level, false), (&flipped, true)] {
+                            let kernel_v = if is_flipped { flipped_lanes(v) } else { *v };
+                            let mut got = [Lane16::zero(); 4];
+                            assert!(sample_f32_level_4quads(
+                                src_level,
+                                &state,
+                                FilterMode::Linear,
+                                &u,
+                                v,
+                                qm,
+                                &mut got
+                            ));
+                            assert_batch_matches_scalar(
+                                src_level,
+                                &state,
+                                FilterMode::Linear,
+                                &u,
+                                &kernel_v,
+                                qm,
+                                &got,
+                                "general",
+                            );
+                            let mut direct = [Lane16::zero(); 4];
+                            let pixels = f32_pixels(src_level);
+                            assert!(sample_f32_linear_general_4quads(
+                                pixels,
+                                w as usize,
+                                (w - 1) as i32,
+                                (h - 1) as i32,
+                                repeat,
+                                repeat,
+                                &u,
+                                &kernel_v,
+                                qm,
+                                &mut direct,
+                            ));
+                            for c in 0..4 {
+                                for q in 0..4 {
+                                    assert_eq!(
+                                        direct[c].0[q].to_bits(),
+                                        got[c].0[q].to_bits(),
+                                        "general direct {w}x{h} q{q} c{c}"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
