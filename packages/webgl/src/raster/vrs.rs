@@ -1228,14 +1228,11 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
             continue;
         }
         let word = slot_word(lo, hi, lane);
-        let px = word.to_le_bytes();
         let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
         let lx = px0 - tile_x;
         let ly = py0 - tile_y;
         let at0 = (ly as usize * TILE_STRIDE + lx as usize) & TILE_MASK;
-        let at1 = (at0 + 1) & TILE_MASK;
         let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
-        let at3 = (at2 + 1) & TILE_MASK;
         let (zl, non_finite) = if WRITE_DEPTH {
             if TRACK {
                 sanitize_depth_lane_checked(batch.vrs_depth[q])
@@ -1245,6 +1242,51 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
         } else {
             (Lane4::zero(), 0u32)
         };
+        if m == 0xF
+            && (lx as u32) < (TILE_SIZE - 1) as u32
+            && (ly as u32) < (TILE_SIZE - 1) as u32
+            && ((lx | ly) & 1) == 0
+        {
+            let dup = u64::from(word) | (u64::from(word) << 32);
+            let bytes = dup.to_le_bytes();
+            let (color_pairs, _) = color.as_flattened_mut().as_chunks_mut::<8>();
+            let p0 = (at0 >> 1) & 511;
+            let p2 = (at2 >> 1) & 511;
+            color_pairs[p0] = bytes;
+            color_pairs[p2] = bytes;
+            if WRITE_DEPTH {
+                let zs = zl.to_f32s();
+                let (depth_pairs, _) = depth.as_chunks_mut::<2>();
+                depth_pairs[p0] = [zs[0], zs[1]];
+                depth_pairs[p2] = [zs[2], zs[3]];
+                if TRACK {
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    {
+                        tainted |= hiz_note_quad_fast(
+                            hiz_written,
+                            hiz_written_z,
+                            lx as usize,
+                            ly as usize,
+                            zl,
+                            non_finite,
+                        );
+                    }
+                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                    {
+                        tainted |= note_block_quad_sanitized(
+                            hiz_written,
+                            hiz_written_z,
+                            lx,
+                            ly,
+                            zl,
+                            non_finite,
+                            0xF,
+                        );
+                    }
+                }
+            }
+            continue;
+        }
         if m == 0xF && at0 != TILE_MASK && at2 != TILE_MASK {
             let dup = u64::from(word) | (u64::from(word) << 32);
             let bytes = dup.to_le_bytes();
@@ -1261,6 +1303,9 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
                 depth[at2 + 1] = zs[3];
             }
         } else if m == 0xF {
+            let px = word.to_le_bytes();
+            let at1 = (at0 + 1) & TILE_MASK;
+            let at3 = (at2 + 1) & TILE_MASK;
             color[at0] = px;
             color[at1] = px;
             color[at2] = px;
@@ -1273,6 +1318,7 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
                 depth[at3] = zs[3];
             }
         } else if WRITE_DEPTH {
+            let px = word.to_le_bytes();
             let zs = zl.to_f32s();
             let mut bits = m;
             while bits != 0 {
@@ -1288,6 +1334,7 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
                 color[at] = px;
             }
         } else {
+            let px = word.to_le_bytes();
             let mut bits = m;
             while bits != 0 {
                 let li = bits.trailing_zeros() as usize;
