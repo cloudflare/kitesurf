@@ -1,0 +1,522 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 18:30:52 +0000
+Subject: [PATCH] string: optimize UTF-16 equality, search, narrowing and
+ number parsing
+
+Packed OR reduction and direct UTF-16 sequence allocation, packed UTF-16 and cross-encoding equality, SWAR UTF-16 find, allocation-free ASCII numeric parsing, exact PartialEq<str>, and integral f64 conversion fast path.
+---
+ src/lib.rs   |  45 +++++++++--
+ src/str.rs   | 211 ++++++++++++++++++++++++++++++++-------------------
+ src/tests.rs | 135 ++++++++++++++++++++++++++++++++
+ 3 files changed, 307 insertions(+), 84 deletions(-)
+
+diff --git a/src/lib.rs b/src/lib.rs
+index c9a1546..4dda88f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1160,7 +1160,22 @@ macro_rules! impl_from_float_for_js_string {
+
+ impl_from_uint_for_js_string!(u8, u16, u32, u64, u128, usize);
+ impl_from_int_for_js_string!(i8, i16, i32, i64, i128, isize);
+-impl_from_float_for_js_string!(f32, f64);
++impl_from_float_for_js_string!(f32);
++
++impl From<f64> for JsString {
++    #[inline]
++    #[allow(clippy::float_cmp)]
++    fn from(value: f64) -> Self {
++        // Exact i32 values format as decimal digits instead of going through ryu.
++        let integer = value as i32;
++        if value == 0.0 || f64::from(integer).to_bits() == value.to_bits() {
++            return JsString::from(integer);
++        }
++        JsString::from_slice_skip_interning(JsStr::latin1(
++            ryu_js::Buffer::new().format(value).as_bytes(),
++        ))
++    }
++}
+
+ /// Maps `source` through a stack buffer for short inputs and 64-byte chunks otherwise.
+ fn extend_latin1_mapped<T: Copy>(
+@@ -1196,9 +1211,18 @@ impl From<&[u16]> for JsString {
+     #[inline]
+     #[allow(clippy::cast_lossless)]
+     fn from(s: &[u16]) -> Self {
+-        // OR-reduce first: all-Latin1 code units narrow to one byte each instead of widening.
+-        let mut or = 0u16;
+-        for &unit in s {
++        // OR-reduce four lanes at a time: all-Latin1 units narrow to bytes instead of widening.
++        let (chunks, remainder) = s.as_chunks::<4>();
++        let mut or64 = 0u64;
++        for chunk in chunks {
++            or64 |= u64::from(chunk[0])
++                | (u64::from(chunk[1]) << 16)
++                | (u64::from(chunk[2]) << 32)
++                | (u64::from(chunk[3]) << 48);
++        }
++        let folded = or64 | (or64 >> 32) | (or64 >> 16) | (or64 >> 48);
++        let mut or = folded as u16;
++        for &unit in remainder {
+             or |= unit;
+         }
+         if or <= 0x7F {
+@@ -1212,9 +1236,7 @@ impl From<&[u16]> for JsString {
+             return builder.build_latin1();
+         }
+         // No static string has a code unit above 0xFF, so skip the static lookup.
+-        let mut builder = Utf16JsStringBuilder::with_capacity(s.len());
+-        builder.extend_from_slice(s);
+-        builder.build()
++        Self::from_slice_skip_interning(JsStr::utf16(s))
+     }
+ }
+
+@@ -1381,6 +1403,15 @@ impl JsString {
+             let rhs = latin1_sequence_bytes(other.ptr);
+             return lhs.is_empty() || str::latin1_eq_same_len(lhs, rhs);
+         }
++        if lhs_kind == JsStringKind::Utf16Sequence && rhs_kind == JsStringKind::Utf16Sequence {
++            let JsStrVariant::Utf16(lhs) = seq_as_str::<Utf16>(self.ptr).variant() else {
++                unreachable!("Utf16Sequence stores UTF-16 code units");
++            };
++            let JsStrVariant::Utf16(rhs) = seq_as_str::<Utf16>(other.ptr).variant() else {
++                unreachable!("Utf16Sequence stores UTF-16 code units");
++            };
++            return str::utf16_eq_same_len(lhs, rhs);
++        }
+         let lhs_latin1 = matches!(
+             lhs_kind,
+             JsStringKind::Latin1Sequence | JsStringKind::Static
+diff --git a/src/str.rs b/src/str.rs
+index 433311f..e1840fc 100644
+--- a/src/str.rs
++++ b/src/str.rs
+@@ -313,10 +313,7 @@ impl<'a> JsStr<'a> {
+                 let last_start = hay.len() - m;
+                 let mut offset = from_index;
+                 while offset <= last_start {
+-                    let pos = offset
+-                        + hay[offset..=last_start]
+-                            .iter()
+-                            .position(|&unit| unit == first)?;
++                    let pos = offset + find_u16(&hay[offset..=last_start], first)?;
+                     if hay[pos + 1..pos + m]
+                         .iter()
+                         .copied()
+@@ -334,10 +331,7 @@ impl<'a> JsStr<'a> {
+                 let last_start = hay.len() - m;
+                 let mut offset = from_index;
+                 while offset <= last_start {
+-                    let pos = offset
+-                        + hay[offset..=last_start]
+-                            .iter()
+-                            .position(|&unit| unit == first)?;
++                    let pos = offset + find_u16(&hay[offset..=last_start], first)?;
+                     if hay[pos + 1..pos + m] == needle[1..] {
+                         return Some(pos);
+                     }
+@@ -415,6 +409,13 @@ impl<'a> JsStr<'a> {
+     #[inline]
+     #[must_use]
+     pub fn to_number(&self) -> f64 {
++        // Numeric text is ASCII; avoid allocating a `String` for ASCII Latin-1 input.
++        if let JsStrVariant::Latin1(bytes) = self.variant()
++            && is_ascii_bytes(bytes)
++            && let Ok(string) = std::str::from_utf8(bytes)
++        {
++            return parse_numeric_text(string);
++        }
+         // 1. Let text be ! StringToCodePoints(str).
+         // 2. Let literal be ParseText(text, StringNumericLiteral).
+         let Ok(string) = self.to_std_string() else {
+@@ -422,51 +423,7 @@ impl<'a> JsStr<'a> {
+             return f64::NAN;
+         };
+         // 4. Return StringNumericValue of literal.
+-        let string = string.trim_matches(is_trimmable_whitespace);
+-        match string {
+-            "" => return 0.0,
+-            "-Infinity" => return f64::NEG_INFINITY,
+-            "Infinity" | "+Infinity" => return f64::INFINITY,
+-            _ => {}
+-        }
+-
+-        let mut s = string.bytes();
+-        let base = match (s.next(), s.next()) {
+-            (Some(b'0'), Some(b'b' | b'B')) => Some(2),
+-            (Some(b'0'), Some(b'o' | b'O')) => Some(8),
+-            (Some(b'0'), Some(b'x' | b'X')) => Some(16),
+-            // Make sure that no further variants of "infinity" are parsed.
+-            (Some(b'i' | b'I'), _) => {
+-                return f64::NAN;
+-            }
+-            _ => None,
+-        };
+-
+-        // Parse numbers that begin with `0b`, `0o` and `0x`.
+-        if let Some(base) = base {
+-            let string = &string[2..];
+-            if string.is_empty() {
+-                return f64::NAN;
+-            }
+-
+-            // Fast path
+-            if let Ok(value) = u32::from_str_radix(string, base) {
+-                return f64::from(value);
+-            }
+-
+-            // Slow path
+-            let mut value: f64 = 0.0;
+-            for c in s {
+-                if let Some(digit) = char::from(c).to_digit(base) {
+-                    value = value.mul_add(f64::from(base), f64::from(digit));
+-                } else {
+-                    return f64::NAN;
+-                }
+-            }
+-            return value;
+-        }
+-
+-        fast_float2::parse(string).unwrap_or(f64::NAN)
++        parse_numeric_text(&string)
+     }
+
+     /// Gets an iterator of all the Unicode codepoints of a [`JsStr`].
+@@ -482,7 +439,7 @@ impl<'a> JsStr<'a> {
+     pub fn contains(&self, element: u8) -> bool {
+         match self.variant() {
+             JsStrVariant::Latin1(v) => v.contains(&element),
+-            JsStrVariant::Utf16(v) => v.contains(&u16::from(element)),
++            JsStrVariant::Utf16(v) => find_u16(v, u16::from(element)).is_some(),
+         }
+     }
+
+@@ -526,6 +483,55 @@ impl<'a> JsStr<'a> {
+     }
+ }
+
++/// Implements `StringToNumber` for an already decoded string.
++fn parse_numeric_text(string: &str) -> f64 {
++    let string = string.trim_matches(is_trimmable_whitespace);
++    match string {
++        "" => return 0.0,
++        "-Infinity" => return f64::NEG_INFINITY,
++        "Infinity" | "+Infinity" => return f64::INFINITY,
++        _ => {}
++    }
++
++    let mut s = string.bytes();
++    let base = match (s.next(), s.next()) {
++        (Some(b'0'), Some(b'b' | b'B')) => Some(2),
++        (Some(b'0'), Some(b'o' | b'O')) => Some(8),
++        (Some(b'0'), Some(b'x' | b'X')) => Some(16),
++        // Make sure that no further variants of "infinity" are parsed.
++        (Some(b'i' | b'I'), _) => {
++            return f64::NAN;
++        }
++        _ => None,
++    };
++
++    // Parse numbers that begin with `0b`, `0o` and `0x`.
++    if let Some(base) = base {
++        let string = &string[2..];
++        if string.is_empty() {
++            return f64::NAN;
++        }
++
++        // Fast path
++        if let Ok(value) = u32::from_str_radix(string, base) {
++            return f64::from(value);
++        }
++
++        // Slow path
++        let mut value: f64 = 0.0;
++        for c in s {
++            if let Some(digit) = char::from(c).to_digit(base) {
++                value = value.mul_add(f64::from(base), f64::from(digit));
++            } else {
++                return f64::NAN;
++            }
++        }
++        return value;
++    }
++
++    fast_float2::parse(string).unwrap_or(f64::NAN)
++}
++
+ /// Returns `true` when every byte of a slice shorter than 8 bytes is ASCII.
+ #[inline]
+ fn short_is_ascii(bytes: &[u8]) -> bool {
+@@ -665,6 +671,28 @@ fn find_byte_swar(hay: &[u8], b: u8) -> Option<usize> {
+         .map(|i| base + i)
+ }
+
++/// Searches `hay` for `needle` four code units per step with a SWAR zero-lane mask.
++#[inline]
++fn find_u16(hay: &[u16], needle: u16) -> Option<usize> {
++    const LOW_BITS: u64 = 0x0001_0001_0001_0001;
++    const HIGH_BITS: u64 = 0x8000_8000_8000_8000;
++
++    let target = u64::from(needle) * LOW_BITS;
++    let (chunks, remainder) = hay.as_chunks::<4>();
++    for (idx, chunk) in chunks.iter().enumerate() {
++        let word = pack_utf16_code_units(chunk) ^ target;
++        let mask = word.wrapping_sub(LOW_BITS) & !word & HIGH_BITS;
++        if mask != 0 {
++            return Some(idx * 4 + (mask.trailing_zeros() / 16) as usize);
++        }
++    }
++    let base = chunks.len() * 4;
++    remainder
++        .iter()
++        .position(|&unit| unit == needle)
++        .map(|i| base + i)
++}
++
+ /// Packs four Latin-1 code units into four 16-bit lanes of one `u64`.
+ #[inline(always)]
+ #[allow(clippy::cast_lossless)]
+@@ -743,6 +771,48 @@ impl Hash for JsStr<'_> {
+     }
+ }
+
++/// Compares two equal-length UTF-16 slices four code units per word with an overlapping tail.
++#[inline]
++pub(crate) fn utf16_eq_same_len(lhs: &[u16], rhs: &[u16]) -> bool {
++    debug_assert_eq!(lhs.len(), rhs.len());
++    let len = lhs.len();
++    if len < 4 {
++        return lhs.iter().copied().eq(rhs.iter().copied());
++    }
++    let (lhs_chunks, _) = lhs.as_chunks::<4>();
++    let (rhs_chunks, _) = rhs.as_chunks::<4>();
++    for (lhs_chunk, rhs_chunk) in lhs_chunks.iter().zip(rhs_chunks) {
++        if pack_utf16_code_units(lhs_chunk) != pack_utf16_code_units(rhs_chunk) {
++            return false;
++        }
++    }
++    if len % 4 == 0 {
++        return true;
++    }
++    let (Some(lhs_tail), Some(rhs_tail)) = (lhs.last_chunk::<4>(), rhs.last_chunk::<4>()) else {
++        return false;
++    };
++    pack_utf16_code_units(lhs_tail) == pack_utf16_code_units(rhs_tail)
++}
++
++/// Compares equal-length Latin1 and UTF-16 slices four code units per packed word.
++#[inline]
++fn latin1_eq_utf16_same_len(latin1: &[u8], utf16: &[u16]) -> bool {
++    debug_assert_eq!(latin1.len(), utf16.len());
++    let (latin1_chunks, latin1_rest) = latin1.as_chunks::<4>();
++    let (utf16_chunks, utf16_rest) = utf16.as_chunks::<4>();
++    for (lhs, rhs) in latin1_chunks.iter().zip(utf16_chunks) {
++        if pack_latin1_code_units(lhs) != pack_utf16_code_units(rhs) {
++            return false;
++        }
++    }
++    latin1_rest
++        .iter()
++        .copied()
++        .map(u16::from)
++        .eq(utf16_rest.iter().copied())
++}
++
+ /// Compares code units of a Latin1 slice against a UTF-16 slice lexicographically.
+ #[inline]
+ fn cmp_latin1_utf16(latin1: &[u8], utf16: &[u16]) -> std::cmp::Ordering {
+@@ -896,31 +966,13 @@ impl PartialEq for JsStr<'_> {
+ fn eq_non_latin1(lhs: JsStrVariant<'_>, rhs: JsStrVariant<'_>) -> bool {
+     match (lhs, rhs) {
+         (JsStrVariant::Utf16(lhs), JsStrVariant::Utf16(rhs)) => {
+-            if ptr::eq(lhs.as_ptr(), rhs.as_ptr()) || lhs.is_empty() {
+-                return true;
+-            }
+-            if lhs[0] != rhs[0] {
+-                return false;
+-            }
+-            lhs == rhs
++            ptr::eq(lhs.as_ptr(), rhs.as_ptr()) || lhs.is_empty() || utf16_eq_same_len(lhs, rhs)
+         }
+         (JsStrVariant::Latin1(lhs), JsStrVariant::Utf16(rhs)) => {
+-            if lhs.is_empty() {
+-                return true;
+-            }
+-            if u16::from(lhs[0]) != rhs[0] {
+-                return false;
+-            }
+-            lhs.iter().copied().map(u16::from).eq(rhs.iter().copied())
++            lhs.is_empty() || latin1_eq_utf16_same_len(lhs, rhs)
+         }
+         (JsStrVariant::Utf16(lhs), JsStrVariant::Latin1(rhs)) => {
+-            if lhs.is_empty() {
+-                return true;
+-            }
+-            if lhs[0] != u16::from(rhs[0]) {
+-                return false;
+-            }
+-            lhs.iter().copied().eq(rhs.iter().copied().map(u16::from))
++            lhs.is_empty() || latin1_eq_utf16_same_len(rhs, lhs)
+         }
+         (JsStrVariant::Latin1(lhs), JsStrVariant::Latin1(rhs)) => lhs == rhs,
+     }
+@@ -930,8 +982,13 @@ impl PartialEq<str> for JsStr<'_> {
+     #[inline]
+     fn eq(&self, other: &str) -> bool {
+         match self.variant() {
+-            JsStrVariant::Latin1(v) => v == other.as_bytes(),
+-            JsStrVariant::Utf16(v) => other.encode_utf16().zip(v).all(|(a, b)| a == *b),
++            JsStrVariant::Latin1(v) if is_ascii_bytes(v) => v == other.as_bytes(),
++            JsStrVariant::Latin1(v) => v
++                .iter()
++                .copied()
++                .map(u16::from)
++                .eq(other.encode_utf16()),
++            JsStrVariant::Utf16(v) => v.iter().copied().eq(other.encode_utf16()),
+         }
+     }
+ }
+diff --git a/src/tests.rs b/src/tests.rs
+index 695c87b..84bbc1f 100644
+--- a/src/tests.rs
++++ b/src/tests.rs
+@@ -2042,3 +2042,138 @@ fn concat_and_concat_array_preserve_latin1_variant() {
+     assert!(!wide_array.as_str().is_latin1());
+     assert_eq!(wide_array, [0x61u16, 0x62, 0x100, 0x63, 0x64]);
+ }
++
++#[test]
++fn partial_eq_str_compares_code_units_and_lengths() {
++    let latin1_high = JsStr::latin1(b"Caf\xe9");
++    assert_eq!(latin1_high, "Café");
++    assert_ne!(latin1_high, "Cafe");
++    assert_ne!(latin1_high, "Café!");
++
++    let utf16_wide = JsStr::utf16(&[0x20AC]);
++    assert_eq!(utf16_wide, "€");
++    assert_ne!(utf16_wide, "");
++    assert_ne!(utf16_wide, "€€");
++
++    let lone_surrogate = JsStr::utf16(&[0xD800, 0x41]);
++    assert_ne!(lone_surrogate, "A");
++    assert_ne!(lone_surrogate, "\u{FFFD}A");
++    assert_ne!(JsString::from(&[0xD800u16, 0x41][..]), "A");
++}
++
++#[test]
++fn utf16_and_cross_encoding_equality_lengths() {
++    for len in [0usize, 1, 3, 4, 5, 7, 8, 9, 16, 17] {
++        let units: Vec<u16> = (0..len).map(|i| 0x100 + (i as u16) * 3).collect();
++        let lhs = JsString::from(&units[..]);
++        let rhs = JsString::from(&units[..]);
++        assert_eq!(lhs, rhs, "len {len}");
++        assert_eq!(lhs.as_str(), JsStr::utf16(&units), "len {len}");
++        if len > 0 {
++            let mut changed = units.clone();
++            changed[len - 1] = changed[len - 1].wrapping_add(1);
++            assert_ne!(lhs, JsString::from(&changed[..]), "len {len}");
++            assert_ne!(lhs.as_str(), JsStr::utf16(&changed), "len {len}");
++        }
++    }
++
++    let wide_units: Vec<u16> = [0x41u16, 0xFF, 0x100, 0x42]
++        .into_iter()
++        .cycle()
++        .take(17)
++        .collect();
++    let latin1: Vec<u8> = wide_units.iter().map(|&u| u as u8).collect();
++    let utf16: Vec<u16> = latin1.iter().copied().map(u16::from).collect();
++    assert_eq!(JsStr::latin1(&latin1), JsStr::utf16(&utf16));
++    assert_eq!(
++        JsStr::utf16(&utf16).cmp(&JsStr::latin1(&latin1)),
++        std::cmp::Ordering::Equal
++    );
++    let mut changed = utf16;
++    changed[16] ^= 1;
++    assert_ne!(JsStr::latin1(&latin1), JsStr::utf16(&changed));
++}
++
++#[test]
++fn from_f64_formats_integral_boundaries() {
++    let cases = [
++        (0.0f64, "0"),
++        (-0.0f64, "0"),
++        (1.0, "1"),
++        (-1.0, "-1"),
++        (42.0, "42"),
++        (i32::MAX as f64, "2147483647"),
++        (i32::MIN as f64, "-2147483648"),
++        (2147483648.0, "2147483648"),
++        (-2147483649.0, "-2147483649"),
++        (9007199254740992.0, "9007199254740992"),
++        (1.5, "1.5"),
++        (-2.25, "-2.25"),
++        (1e21, "1e+21"),
++        (1e-7, "1e-7"),
++        (f64::NAN, "NaN"),
++        (f64::INFINITY, "Infinity"),
++        (f64::NEG_INFINITY, "-Infinity"),
++    ];
++    for (value, expected) in cases {
++        assert_eq!(JsString::from(value), expected, "value {value}");
++    }
++    // Negative control: 2^53 + 1 is not an i32 and must not truncate.
++    assert_ne!(JsString::from(9007199254740992.0), "9007199254740993");
++}
++
++#[test]
++fn to_number_ascii_fast_path_matches_utf16() {
++    let cases = [
++        ("", 0.0),
++        ("42", 42.0),
++        (" -17 ", -17.0),
++        ("1.5", 1.5),
++        ("1e3", 1000.0),
++        ("0x10", 16.0),
++        ("0b101", 5.0),
++        ("0o17", 15.0),
++        ("Infinity", f64::INFINITY),
++        ("+Infinity", f64::INFINITY),
++        ("-Infinity", f64::NEG_INFINITY),
++        ("1_000", f64::NAN),
++        ("infinite", f64::NAN),
++        ("abc", f64::NAN),
++    ];
++    for (text, expected) in cases {
++        let latin1 = JsStr::latin1(text.as_bytes()).to_number();
++        let utf16_units: Vec<u16> = text.encode_utf16().collect();
++        let utf16 = JsStr::utf16(&utf16_units).to_number();
++        assert_eq!(latin1.to_bits(), expected.to_bits(), "latin1 {text:?}");
++        assert_eq!(utf16.to_bits(), expected.to_bits(), "utf16 {text:?}");
++    }
++    // Non-ASCII Latin1 bytes are code units, not UTF-8, and must not parse as numbers.
++    assert!(JsStr::latin1(&[0xEF, 0xBC, 0x91]).to_number().is_nan());
++    // Lone surrogates decode as errors instead of a numeric literal.
++    assert!(JsStr::utf16(&[0xD800, 0x31]).to_number().is_nan());
++}
++
++#[test]
++fn from_u16_chunk_boundaries_and_lone_surrogates() {
++    for len in 0usize..=17 {
++        let mut units: Vec<u16> = (0..len).map(|i| b'a' as u16 + (i as u16 % 26)).collect();
++        let latin1 = JsString::from(&units[..]);
++        assert!(latin1.as_str().is_latin1(), "len {len}");
++        assert_eq!(latin1.to_vec(), units, "len {len}");
++        if len > 0 {
++            units[len / 2] = 0x100;
++            let wide = JsString::from(&units[..]);
++            assert!(!wide.as_str().is_latin1(), "len {len}");
++            assert_eq!(wide.to_vec(), units, "len {len}");
++        }
++    }
++    let lone = JsString::from(&[0xD800u16, 0x41][..]);
++    let same = JsString::from(&[0xD800u16, 0x41][..]);
++    let other = JsString::from(&[0xD801u16, 0x41][..]);
++    assert!(!lone.as_str().is_latin1());
++    assert_eq!(lone, same);
++    assert_ne!(lone, other);
++    assert_eq!(hash_value(&lone), hash_value(&same));
++    assert_ne!(hash_value(&lone), hash_value(&other));
++    assert_eq!(lone.to_vec(), [0xD800u16, 0x41]);
++}

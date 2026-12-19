@@ -1,0 +1,2381 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 18:29:37 +0000
+Subject: [PATCH] compiler: streamline lexer tokens, emit scratch and
+ source-map encoding
+
+Store deduplicated arena symbols in lexer cache slots, dispatch keywords by class/first bytes, write tokens directly into parser storage, outline cold arrow/token paths, skip function arguments scans when absent, combine scope/env analysis, reuse emitter constants/scratch, borrow AST nodes, encode ranged source maps directly, and track register overflow free slots.
+---
+ src/bytecompiler/register.rs |  58 ++-
+ src/fast_compile/arena.rs    |   2 +
+ src/fast_compile/emit.rs     | 428 +++++++++-----------
+ src/fast_compile/lexer.rs    | 748 ++++++++++++++++++++---------------
+ src/fast_compile/parser.rs   | 342 ++++++++--------
+ src/vm/source_info/mod.rs    |  65 +++
+ src/vm/source_info/tests.rs  |  62 +++
+ 7 files changed, 969 insertions(+), 736 deletions(-)
+
+diff --git a/src/bytecompiler/register.rs b/src/bytecompiler/register.rs
+index 3b2c811..190c3cd 100644
+--- a/src/bytecompiler/register.rs
++++ b/src/bytecompiler/register.rs
+@@ -92,12 +92,27 @@ const INLINE_REGISTERS: u32 = 32;
+ /// The first [`INLINE_REGISTERS`] slots live in `used_lo`/`persistent_lo` bitsets, so a
+ /// function that needs no more than that never allocates on the heap. Only the slots
+ /// past that point are tracked by the `overflow` vector, which starts out empty.
+-#[derive(Debug, Default)]
++#[derive(Debug)]
+ pub(crate) struct RegisterAllocator {
+     used_lo: u32,
+     persistent_lo: u32,
+     len: u32,
+     overflow: ThinVec<RegisterEntry>,
++    overflow_free: u32,
++    overflow_min_free: u32,
++}
++
++impl Default for RegisterAllocator {
++    fn default() -> Self {
++        Self {
++            used_lo: 0,
++            persistent_lo: 0,
++            len: 0,
++            overflow: ThinVec::new(),
++            overflow_free: 0,
++            overflow_min_free: 0,
++        }
++    }
+ }
+
+ impl RegisterAllocator {
+@@ -146,19 +161,27 @@ impl RegisterAllocator {
+
+     #[inline(never)]
+     fn alloc_overflow(&mut self) -> Register {
+-        if let Some((i, entry)) = self
+-            .overflow
+-            .iter_mut()
+-            .enumerate()
+-            .find(|(_, entry)| !entry.flags.is_used())
+-        {
+-            assert!(!entry.flags.is_persistent());
+-
+-            entry.flags |= RegisterFlags::USED;
+-            return Register {
+-                index: INLINE_REGISTERS + i as u32,
+-                flags: entry.flags,
+-            };
++        if self.overflow_free != 0 {
++            let len = self.overflow.len();
++            let mut i = self.overflow_min_free as usize;
++            while i < len && self.overflow[i].flags.is_used() {
++                i += 1;
++            }
++            if i < len {
++                let entry = &mut self.overflow[i];
++                assert!(!entry.flags.is_persistent());
++                entry.flags |= RegisterFlags::USED;
++                self.overflow_free -= 1;
++                self.overflow_min_free = if self.overflow_free == 0 {
++                    0
++                } else {
++                    (i + 1) as u32
++                };
++                return Register {
++                    index: INLINE_REGISTERS + i as u32,
++                    flags: entry.flags,
++                };
++            }
+         }
+
+         let index = INLINE_REGISTERS + self.overflow.len() as u32;
+@@ -206,9 +229,14 @@ impl RegisterAllocator {
+             assert!(self.used_lo & bit != 0, "Cannot deallocate unused variable");
+             self.used_lo &= !bit;
+         } else {
+-            let entry = &mut self.overflow[(index - INLINE_REGISTERS) as usize];
++            let offset = (index - INLINE_REGISTERS) as usize;
++            let entry = &mut self.overflow[offset];
+             assert!(entry.flags.is_used(), "Cannot deallocate unused variable");
+             entry.flags.set(RegisterFlags::USED, false);
++            self.overflow_free += 1;
++            if self.overflow_free == 1 || (offset as u32) < self.overflow_min_free {
++                self.overflow_min_free = offset as u32;
++            }
+         }
+
+         // NOTE: We should not drop it since, dropping it used to detect bugs.
+diff --git a/src/fast_compile/arena.rs b/src/fast_compile/arena.rs
+index fa0a816..474edbf 100644
+--- a/src/fast_compile/arena.rs
++++ b/src/fast_compile/arena.rs
+@@ -529,6 +529,7 @@ pub struct Arena {
+     pub syms: Vec<Sym>,
+     pub script_vars: Vec<u32>,
+     pub script_head: u32,
++    pub has_arguments: bool,
+     pub scratch_pool: Vec<Vec<u32>>,
+     pub decl_pool: Vec<Vec<Decl>>,
+     pub prop_pool: Vec<Vec<Prop>>,
+@@ -600,6 +601,7 @@ impl Arena {
+         clear_capped(&mut self.syms);
+         clear_capped(&mut self.script_vars);
+         self.script_head = NONE;
++        self.has_arguments = false;
+         for vec in &mut self.scratch_pool {
+             vec.clear();
+         }
+diff --git a/src/fast_compile/emit.rs b/src/fast_compile/emit.rs
+index bd4167f..8ab4edf 100644
+--- a/src/fast_compile/emit.rs
++++ b/src/fast_compile/emit.rs
+@@ -25,7 +25,7 @@ use crate::{
+     vm::{
+         CallFrame, CodeBlock, CodeBody, CodeBlockFlags, Constant, GlobalFunctionBinding, Handler,
+         opcode::{Address, BytecodeEmitter, BindingOpcode, IndexOperand, RegisterOperand},
+-        source_info::{Entry, SourceMap, SourcePath},
++        source_info::{KsMapEntry, SourceMap, SourcePath},
+     },
+ };
+
+@@ -184,42 +184,54 @@ impl<'a, 'i> Analyzer<'a, 'i> {
+         }
+     }
+
++    #[inline(always)]
+     fn resolve_ident(&mut self, node: ExprId, scope: ScopeId) {
+         let sym_id = self.arena.exprs[node as usize].x[0];
+         let target = self.arena.syms[sym_id as usize];
+         let mut s = scope;
+         let mut found = NONE;
+         let mut owner_fn = SCRIPT_FN;
+-        while s != NONE {
+-            let sc = self.arena.scopes[s as usize];
+-            if sc.bind_len >= LARGE_SCOPE_BINDINGS {
+-                if let Ok(pos) = self.scope_ranges.binary_search_by_key(&s, |&(sid, _, _)| sid)
+-                {
+-                    let (_, start, len) = self.scope_ranges[pos];
+-                    let entries =
+-                        &self.scope_index[start as usize..(start + len) as usize];
+-                    if let Ok(pos) = entries.binary_search_by_key(&target, |&(sym, _)| sym) {
+-                        found = entries[pos].1;
++        {
++            let Analyzer {
++                arena,
++                scope_index,
++                scope_ranges,
++                ..
++            } = self;
++            while s != NONE {
++                let sc = &arena.scopes[s as usize];
++                if sc.bind_len >= LARGE_SCOPE_BINDINGS {
++                    if let Ok(pos) =
++                        scope_ranges.binary_search_by_key(&s, |&(sid, _, _)| sid)
++                    {
++                        let (_, start, len) = scope_ranges[pos];
++                        let entries =
++                            &scope_index[start as usize..(start + len) as usize];
++                        if let Ok(pos) =
++                            entries.binary_search_by_key(&target, |&(sym, _)| sym)
++                        {
++                            found = entries[pos].1;
++                        }
+                     }
+-                }
+-            } else if sc.bind_len != 0 {
+-                let bindings = &self.arena.bindings;
+-                let syms = &self.arena.syms;
+-                let mut cur = sc.bind_head;
+-                while cur != NONE {
+-                    let b = bindings[cur as usize];
+-                    if syms[b.sym as usize] == target {
+-                        found = cur;
+-                        break;
++                } else if sc.bind_len != 0 {
++                    let bindings = &arena.bindings;
++                    let syms = &arena.syms;
++                    let mut cur = sc.bind_head;
++                    while cur != NONE {
++                        let b = &bindings[cur as usize];
++                        if syms[b.sym as usize] == target {
++                            found = cur;
++                            break;
++                        }
++                        cur = b.next;
+                     }
+-                    cur = b.next;
+                 }
++                if found != NONE {
++                    owner_fn = sc.function;
++                    break;
++                }
++                s = sc.parent;
+             }
+-            if found != NONE {
+-                owner_fn = sc.function;
+-                break;
+-            }
+-            s = sc.parent;
+         }
+         if found != NONE && owner_fn != self.cur_fn {
+             self.arena.bindings[found as usize].flags |= BF_ESCAPED;
+@@ -448,16 +460,18 @@ pub fn analyze(
+     if arena.scopes.is_empty() || arena.scopes[0].kind != skind::SCRIPT {
+         return Err(());
+     }
+-    for f in &arena.fns {
+-        let mut cur = arena.scopes[f.scope as usize].bind_head;
+-        while cur != NONE {
+-            let b = arena.bindings[cur as usize];
+-            if b.kind == bkind::ARGUMENTS
+-                && (f.has_rest != 0 || (f.strict == 0 && f.params_len != 0))
+-            {
+-                return Err(());
++    if arena.has_arguments {
++        for f in &arena.fns {
++            let mut cur = arena.scopes[f.scope as usize].bind_head;
++            while cur != NONE {
++                let b = arena.bindings[cur as usize];
++                if b.kind == bkind::ARGUMENTS
++                    && (f.has_rest != 0 || (f.strict == 0 && f.params_len != 0))
++                {
++                    return Err(());
++                }
++                cur = b.next;
+             }
+-            cur = b.next;
+         }
+     }
+
+@@ -527,14 +541,16 @@ pub fn analyze(
+             }
+             continue;
+         }
++        let bindings = &arena.bindings;
++        let syms = &arena.syms;
+         let mut a = s.bind_head;
+         while a != NONE && !conflict {
+-            let binding = arena.bindings[a as usize];
+-            let sym = arena.syms[binding.sym as usize];
++            let binding = &bindings[a as usize];
++            let sym = syms[binding.sym as usize];
+             let mut c = binding.next;
+             while c != NONE {
+-                let other = arena.bindings[c as usize];
+-                if arena.syms[other.sym as usize] == sym {
++                let other = &bindings[c as usize];
++                if syms[other.sym as usize] == sym {
+                     conflict = true;
+                     break;
+                 }
+@@ -554,12 +570,14 @@ pub fn analyze(
+         if !var_syms.is_empty() {
+             heap_sort(&mut var_syms, |a: Sym, b: Sym| a.cmp(&b));
+         }
++        let bindings = &arena.bindings;
++        let syms = &arena.syms;
+         'scopes: for s in &arena.scopes {
+             let mut cur = s.bind_head;
+             while cur != NONE {
+-                let binding = arena.bindings[cur as usize];
++                let binding = &bindings[cur as usize];
+                 if binding.is_lexical() {
+-                    let sym = arena.syms[binding.sym as usize];
++                    let sym = syms[binding.sym as usize];
+                     if s.function == SCRIPT_FN {
+                         if !var_syms.is_empty() && var_syms.binary_search(&sym).is_ok() {
+                             conflict = true;
+@@ -570,11 +588,11 @@ pub fn analyze(
+                         if fn_scope != NONE {
+                             let mut fb = arena.scopes[fn_scope as usize].bind_head;
+                             while fb != NONE {
+-                                let other = arena.bindings[fb as usize];
++                                let other = &bindings[fb as usize];
+                                 if matches!(
+                                     other.kind,
+                                     bkind::PARAM | bkind::VAR | bkind::FUNC
+-                                ) && arena.syms[other.sym as usize] == sym
++                                ) && syms[other.sym as usize] == sym
+                                 {
+                                     conflict = true;
+                                     break 'scopes;
+@@ -594,20 +612,39 @@ pub fn analyze(
+     }
+
+     // Build runtime Scope objects and mark bindings that resolve through locators.
++    // Scopes are created parent-first, so handles are ready in one forward pass.
+     let scope_count = arena.scopes.len();
+-    let mut env_count = 0usize;
++    let mut scope_objs: Vec<Scope> = Vec::new();
+     for id in 0..scope_count {
+         let s = arena.scopes[id];
+         if s.kind == skind::SCRIPT {
+             arena.scopes[id].needs_env = 0;
+             arena.scopes[id].handle = NONE;
++            let mut cur = s.bind_head;
++            while cur != NONE {
++                let b = arena.bindings[cur as usize];
++                let name = strings.get(arena.syms[b.sym as usize], interner);
++                if b.is_immutable() {
++                    let _ = realm_scope.create_immutable_binding_locator(name, true);
++                } else {
++                    let _ = realm_scope.create_mutable_binding(name, false);
++                }
++                arena.bindings[cur as usize].flags |= BF_LOCATOR;
++                cur = b.next;
++            }
+             continue;
+         }
++        let parent_handle = if s.parent == NONE {
++            NONE
++        } else {
++            arena.scopes[s.parent as usize].handle
++        };
+         let mut bindings_escape = false;
+         {
++            let bindings = &arena.bindings;
+             let mut cur = s.bind_head;
+             while cur != NONE {
+-                let b = arena.bindings[cur as usize];
++                let b = &bindings[cur as usize];
+                 if b.flags & BF_ESCAPED != 0 {
+                     bindings_escape = true;
+                     break;
+@@ -623,53 +660,15 @@ pub fn analyze(
+         };
+         let needs_env = bindings_escape
+             || (s.kind == skind::FUNCTION && (s.requires_this != 0 || fn_needs_scope));
++        arena.scopes[id].escaped = u8::from(bindings_escape);
+         arena.scopes[id].needs_env = u8::from(needs_env);
+-        env_count += usize::from(needs_env);
+-    }
+-    let mut scope_objs: Vec<Scope> = Vec::with_capacity(env_count);
+-
+-    for id in 0..scope_count {
+-        let s = arena.scopes[id];
+-        let parent = s.parent;
+-        let parent_handle = if parent == NONE {
+-            NONE
+-        } else {
+-            arena.scopes[parent as usize].handle
+-        };
+-        if s.kind == skind::SCRIPT {
+-            let mut cur = s.bind_head;
+-            while cur != NONE {
+-                let b = arena.bindings[cur as usize];
+-                let name = strings.get(arena.syms[b.sym as usize], interner);
+-                if b.is_immutable() {
+-                    let _ = realm_scope.create_immutable_binding_locator(name, true);
+-                } else {
+-                    let _ = realm_scope.create_mutable_binding(name, false);
+-                }
+-                arena.bindings[cur as usize].flags |= BF_LOCATOR;
+-                cur = b.next;
+-            }
+-            continue;
+-        }
+-        if s.needs_env != 0 {
++        if needs_env {
+             let parent_obj = if parent_handle == NONE {
+                 realm_scope.clone()
+             } else {
+                 scope_objs[parent_handle as usize].clone()
+             };
+             let obj = Scope::new(parent_obj, s.kind == skind::FUNCTION);
+-            let mut bindings_escape = false;
+-            {
+-                let mut cur = s.bind_head;
+-                while cur != NONE {
+-                    let b = arena.bindings[cur as usize];
+-                    if b.flags & BF_ESCAPED != 0 {
+-                        bindings_escape = true;
+-                        break;
+-                    }
+-                    cur = b.next;
+-                }
+-            }
+             let handle = scope_objs.len() as u32;
+             if bindings_escape {
+                 let mut cur = s.bind_head;
+@@ -853,7 +852,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         let col = pos_col(pos);
+         let pc = self.bytecode.next_opcode_location().as_u32();
+         let index = self.map_entries.len() as u32;
+-        self.map_entries.push(MapEntry {
++        self.map_entries.push(KsMapEntry {
+             start: pc,
+             end: u32::MAX,
+             position: Some(Position::new(line.max(1), col.max(1))),
+@@ -864,48 +863,48 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+     #[inline]
+     fn pop_pos(&mut self) {
+         let pc = self.bytecode.next_opcode_location().as_u32();
+-        let Some(index) = self.map_stack.pop().map(|i| i as usize) else {
++        let EmitScratch {
++            map_entries: entries,
++            map_stack,
++            map_sorted,
++            ..
++        } = &mut *self.scratch;
++        let Some(index) = map_stack.pop().map(|i| i as usize) else {
+             return;
+         };
+-        self.map_entries[index].end = pc;
+-        if self.map_entries[index].start >= self.map_entries[index].end {
++        entries[index].end = pc;
++        let child_start = entries[index].start;
++        if child_start >= pc {
+             return;
+         }
+-        let Some(parent) = self.map_stack.last().copied().map(|i| i as usize) else {
++        let Some(parent) = map_stack.last().copied().map(|i| i as usize) else {
+             return;
+         };
+-        if self.map_entries[parent].position == self.map_entries[index].position {
++        let parent_start = entries[parent].start;
++        if entries[parent].position == entries[index].position {
+             return;
+         }
+-        let ordering = self.map_entries[parent]
+-            .start
+-            .cmp(&self.map_entries[index].start);
+-        let new_parent_index = match ordering {
+-            std::cmp::Ordering::Equal => {
+-                self.map_entries.swap(parent, index);
+-                let (parent, index) = (index, parent);
+-                self.map_entries[parent].start = self.map_entries[index].end;
+-                self.map_sorted = false;
+-                parent
+-            }
+-            std::cmp::Ordering::Less => {
+-                self.map_entries[parent].end = self.map_entries[index].start;
+-                let new_index = self.map_entries.len();
+-                let start = self.map_entries[index].end;
+-                let position = self.map_entries[parent].position;
+-                self.map_entries.push(MapEntry {
+-                    start,
+-                    end: u32::MAX,
+-                    position,
+-                });
+-                self.map_sorted = false;
+-                new_index
+-            }
+-            std::cmp::Ordering::Greater => {
+-                return;
+-            }
++        let new_parent_index = if parent_start < child_start {
++            entries[parent].end = child_start;
++            let position = entries[parent].position;
++            let new_index = entries.len();
++            entries.push(KsMapEntry {
++                start: pc,
++                end: u32::MAX,
++                position,
++            });
++            *map_sorted = false;
++            new_index
++        } else if parent_start == child_start {
++            entries.swap(parent, index);
++            let (parent, index) = (index, parent);
++            entries[parent].start = entries[index].end;
++            *map_sorted = false;
++            parent
++        } else {
++            return;
+         };
+-        if let Some(parent) = self.map_stack.last_mut() {
++        if let Some(parent) = map_stack.last_mut() {
+             *parent = new_parent_index as u32;
+         }
+     }
+@@ -916,6 +915,12 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         let map_entries = &mut self.scratch.map_entries;
+         let len = map_entries.len();
+         if len == 0 {
++            let scratch = &mut *self.scratch;
++            clear_vec(&mut scratch.map_entries);
++            clear_vec(&mut scratch.map_stack);
++            clear_vec(&mut scratch.map_data);
++            clear_vec(&mut scratch.map_points);
++            scratch.map_sorted = true;
+             return SourceMap::ks_from_parts_slice(&[], &[], path);
+         }
+         if !sorted && len > 1 {
+@@ -931,27 +936,26 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                 map_entries.sort_by_key(|entry| entry.start);
+             }
+         }
+-        let end_entry = map_entries.last().copied().map_or_else(
+-            || MapEntry::default(),
+-            |e| MapEntry {
+-                start: e.end,
+-                end: final_pc,
+-                position: None,
+-            },
+-        );
+         let EmitScratch {
+             map_entries,
+             map_data,
+             map_points,
+             ..
+         } = &mut *self.scratch;
+-        let entries = MapEntries {
+-            entries: map_entries.as_slice(),
+-            end_entry,
+-            pos: 0,
+-            last_position: None,
+-        };
+-        SourceMap::ks_from_entries_into(entries, path, map_data, map_points)
++        let map = SourceMap::ks_from_ranges_into(
++            map_entries.as_slice(),
++            final_pc,
++            path,
++            map_data,
++            map_points,
++        );
++        let scratch = &mut *self.scratch;
++        clear_vec(&mut scratch.map_entries);
++        clear_vec(&mut scratch.map_stack);
++        clear_vec(&mut scratch.map_data);
++        clear_vec(&mut scratch.map_points);
++        scratch.map_sorted = true;
++        map
+     }
+
+     #[inline]
+@@ -1340,7 +1344,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+     }
+
+     fn writes_result_last(&self, expr: ExprId) -> bool {
+-        let n = self.arena.exprs[expr as usize];
++        let n = &self.arena.exprs[expr as usize];
+         match n.tag {
+             etag::IDENT
+             | etag::THIS
+@@ -1379,7 +1383,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+     }
+
+     fn expr_can_store_directly_in_local(&self, expr: ExprId) -> bool {
+-        let n = self.arena.exprs[expr as usize];
++        let n = &self.arena.exprs[expr as usize];
+         match n.tag {
+             etag::INT
+             | etag::NUM
+@@ -1432,7 +1436,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+             return true;
+         }
+         let next = depth - 1;
+-        let n = self.arena.exprs[expr as usize];
++        let n = &self.arena.exprs[expr as usize];
+         match n.tag {
+             etag::THIS
+             | etag::INT
+@@ -1515,6 +1519,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+         }
+     }
+
++    #[inline]
+     fn const_cache_reg(&self, bid: BindingId) -> Option<u32> {
+         let map = &self.const_cache;
+         let pos = if map.len() <= 8 {
+@@ -1536,7 +1541,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+     }
+
+     fn lookup_local_operand(&mut self, expr: ExprId) -> Option<Register> {
+-        let n = self.arena.exprs[expr as usize];
++        let n = &self.arena.exprs[expr as usize];
+         if n.tag != etag::IDENT {
+             return None;
+         }
+@@ -1550,7 +1555,7 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+             }
+             return None;
+         }
+-        let b = self.arena.bindings[bid as usize];
++        let b = &self.arena.bindings[bid as usize];
+         if b.reg == NONE {
+             None
+         } else {
+@@ -3063,13 +3068,13 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+ struct EmitScratch {
+     bytecode: BytecodeEmitter,
+     regs: RegisterAllocator,
+-    constants: ThinVec<Constant>,
++    constants: Vec<Constant>,
+     bindings: Vec<BindingLocator>,
+     binding_keys: Vec<(u64, u32)>,
+     ic: Vec<JsString>,
+     names_map: Vec<(Sym, u32)>,
+     strings_map: Vec<(Sym, u32)>,
+-    map_entries: Vec<MapEntry>,
++    map_entries: Vec<KsMapEntry>,
+     map_stack: Vec<u32>,
+     map_data: Vec<u8>,
+     map_points: Vec<[u32; 4]>,
+@@ -3092,7 +3097,7 @@ impl Default for EmitScratch {
+         Self {
+             bytecode: BytecodeEmitter::new(),
+             regs: RegisterAllocator::default(),
+-            constants: ThinVec::new(),
++            constants: Vec::new(),
+             bindings: Vec::new(),
+             binding_keys: Vec::new(),
+             ic: Vec::new(),
+@@ -3133,52 +3138,29 @@ fn clear_vec<T>(vec: &mut Vec<T>) {
+     }
+ }
+
++#[inline]
++fn trim_cap<T>(vec: &mut Vec<T>) {
++    if vec_retained_bytes(vec) > SCRATCH_RETAIN_MAX_BYTES {
++        *vec = Vec::new();
++    }
++}
++
+ impl EmitScratch {
+     fn clear(&mut self) {
+-        if self.constants.capacity().saturating_mul(size_of::<Constant>())
+-            > SCRATCH_RETAIN_MAX_BYTES
+-        {
+-            self.constants = ThinVec::new();
+-        } else {
+-            self.constants.clear();
+-        }
+-        clear_vec(&mut self.bindings);
++        trim_cap(&mut self.constants);
++        trim_cap(&mut self.bindings);
++        trim_cap(&mut self.ic);
++        trim_cap(&mut self.handlers);
++        trim_cap(&mut self.global_lexs);
++        trim_cap(&mut self.global_fns);
++        trim_cap(&mut self.global_vars);
+         clear_vec(&mut self.binding_keys);
+-        clear_vec(&mut self.ic);
+         clear_vec(&mut self.names_map);
+         clear_vec(&mut self.strings_map);
+-        clear_vec(&mut self.map_entries);
+-        clear_vec(&mut self.map_stack);
+-        clear_vec(&mut self.map_data);
+-        clear_vec(&mut self.map_points);
+-        self.map_sorted = true;
+         clear_vec(&mut self.loops);
+         clear_vec(&mut self.finally_frames);
+-        for vec in &mut self.break_pool {
+-            clear_vec(vec);
+-        }
+-        if self.break_pool.len() > 16 {
+-            self.break_pool.truncate(16);
+-        }
+-        for vec in &mut self.label_pool {
+-            clear_vec(vec);
+-        }
+-        if self.label_pool.len() > 16 {
+-            self.label_pool.truncate(16);
+-        }
+-        for vec in &mut self.class_fields_pool {
+-            clear_vec(vec);
+-        }
+-        if self.class_fields_pool.len() > 16 {
+-            self.class_fields_pool.truncate(16);
+-        }
+         clear_vec(&mut self.const_cache);
+-        clear_vec(&mut self.handlers);
+         clear_vec(&mut self.iter_values);
+-        clear_vec(&mut self.global_lexs);
+-        clear_vec(&mut self.global_fns);
+-        clear_vec(&mut self.global_vars);
+-        self.regs = RegisterAllocator::default();
+     }
+ }
+
+@@ -3192,6 +3174,13 @@ struct EmitPool {
+     scope_ranges: Vec<Vec<(ScopeId, u32, u32)>>,
+ }
+
++#[inline(never)]
++fn thin_constants(src: &mut Vec<Constant>) -> ThinVec<Constant> {
++    let mut out = ThinVec::with_capacity(src.len());
++    out.extend(src.drain(..));
++    out
++}
++
+ #[inline(never)]
+ fn thin_bindings(src: &mut Vec<BindingLocator>) -> ThinVec<BindingLocator> {
+     let mut out = ThinVec::with_capacity(src.len());
+@@ -3289,47 +3278,6 @@ fn recycle_emitter_scratch(mut scratch: Box<EmitScratch>) {
+     });
+ }
+
+-#[derive(Clone, Copy, Default)]
+-struct MapEntry {
+-    start: u32,
+-    end: u32,
+-    position: Option<Position>,
+-}
+-
+-/// Replays the source map's kept entries in encoding order.
+-#[derive(Clone)]
+-struct MapEntries<'a> {
+-    entries: &'a [MapEntry],
+-    end_entry: MapEntry,
+-    pos: usize,
+-    last_position: Option<Option<Position>>,
+-}
+-
+-impl Iterator for MapEntries<'_> {
+-    type Item = Entry;
+-
+-    fn next(&mut self) -> Option<Entry> {
+-        loop {
+-            let entry = if let Some(&entry) = self.entries.get(self.pos) {
+-                entry
+-            } else if self.pos == self.entries.len() {
+-                self.end_entry
+-            } else {
+-                return None;
+-            };
+-            self.pos += 1;
+-            if entry.start >= entry.end || self.last_position == Some(entry.position) {
+-                continue;
+-            }
+-            self.last_position = Some(entry.position);
+-            return Some(Entry {
+-                pc: entry.start,
+-                position: entry.position,
+-            });
+-        }
+-    }
+-}
+-
+ #[derive(Clone, Copy)]
+ enum CallDest<'r> {
+     Register(&'r Register),
+@@ -3486,6 +3434,25 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                             self.bytecode.emit_store_undefined(reg.variable());
+                         }
+                         self.arena.bindings[bid as usize].reg = reg.index();
++                    } else if tag == stag::CONST {
++                        let cache_reg = self.regs.alloc_persistent();
++                        if d.init != NONE {
++                            self.emit_expr(d.init, &cache_reg);
++                        } else {
++                            self.bytecode.emit_store_undefined(cache_reg.variable());
++                        }
++                        let bk = self.bk_for_binding(bid);
++                        self.emit_binding_access(
++                            BindingAccess::PutLexicalValue,
++                            bk,
++                            &cache_reg,
++                        );
++                        match self.const_cache.binary_search_by_key(&bid, |&(b, _)| b) {
++                            Ok(pos) => self.const_cache[pos].1 = cache_reg.index(),
++                            Err(pos) => {
++                                self.const_cache.insert(pos, (bid, cache_reg.index()));
++                            }
++                        }
+                     } else {
+                         let value = self.alloc();
+                         if d.init != NONE {
+@@ -3499,19 +3466,6 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+                             bk,
+                             &value,
+                         );
+-                        if tag == stag::CONST {
+-                            let cache_reg = self.regs.alloc_persistent();
+-                            self.bytecode.emit_move(
+-                                cache_reg.variable(),
+-                                value.variable(),
+-                            );
+-                            match self.const_cache.binary_search_by_key(&bid, |&(b, _)| b) {
+-                                Ok(pos) => self.const_cache[pos].1 = cache_reg.index(),
+-                                Err(pos) => {
+-                                    self.const_cache.insert(pos, (bid, cache_reg.index()));
+-                                }
+-                            }
+-                        }
+                         self.dealloc(value);
+                     }
+                 }
+@@ -4591,7 +4545,11 @@ impl<'a, 'i, 's> Emitter<'a, 'i, 's> {
+             BytecodeEmitter::with_buffer(Vec::new())
+         };
+         let name = self.function_name.clone_ref();
+-        let constants: ThinVec<Constant> = std::mem::take(&mut self.constants);
++        let constants: ThinVec<Constant> = if self.constants.is_empty() {
++            ThinVec::new()
++        } else {
++            thin_constants(&mut self.constants)
++        };
+         let bindings: ThinVec<BindingLocator> = if self.bindings.is_empty() {
+             ThinVec::new()
+         } else {
+diff --git a/src/fast_compile/lexer.rs b/src/fast_compile/lexer.rs
+index e85432c..e3d3c70 100644
+--- a/src/fast_compile/lexer.rs
++++ b/src/fast_compile/lexer.rs
+@@ -23,7 +23,7 @@ struct CacheSlot {
+     epoch: u32,
+     start: u32,
+     end: u32,
+-    sym: Option<boa_interner::Sym>,
++    arena: u32,
+ }
+
+ #[derive(Default)]
+@@ -173,9 +173,9 @@ impl<'a> InternCache<'a> {
+         Self { src, slots, epoch, len: 0 }
+     }
+
+-    /// Returns the cached symbol, or the empty slot a miss may fill without probing again.
++    /// Returns the cached arena symbol id, or the empty slot a miss may fill.
+     #[inline]
+-    pub(super) fn lookup(&self, start: usize, end: usize) -> Result<boa_interner::Sym, usize> {
++    pub(super) fn lookup(&self, start: usize, end: usize) -> Result<u32, usize> {
+         let bytes = &self.src[start..end];
+         let mask = self.slots.len() - 1;
+         let mut index = hash_id(bytes) & mask;
+@@ -185,31 +185,31 @@ impl<'a> InternCache<'a> {
+                 return Err(index);
+             }
+             if eq_bytes(&self.src[slot.start as usize..slot.end as usize], bytes) {
+-                return slot.sym.ok_or(index);
++                return Ok(slot.arena);
+             }
+             index = (index + 1) & mask;
+         }
+     }
+
+-    pub(super) fn insert(&mut self, slot: usize, start: usize, end: usize, sym: boa_interner::Sym) {
++    pub(super) fn insert(&mut self, slot: usize, start: usize, end: usize, arena: u32) {
+         if self.len * CACHE_LOAD_DEN >= self.slots.len() * CACHE_LOAD_NUM {
+             if self.slots.len() >= CACHE_MAX_ACTIVE_SLOTS {
+                 return;
+             }
+             self.grow();
+-            self.insert_by_hash(start, end, sym);
++            self.insert_by_hash(start, end, arena);
+             return;
+         }
+         self.slots[slot] = CacheSlot {
+             epoch: self.epoch,
+             start: start as u32,
+             end: end as u32,
+-            sym: Some(sym),
++            arena,
+         };
+         self.len += 1;
+     }
+
+-    fn insert_by_hash(&mut self, start: usize, end: usize, sym: boa_interner::Sym) {
++    fn insert_by_hash(&mut self, start: usize, end: usize, arena: u32) {
+         let mask = self.slots.len() - 1;
+         let mut index = hash_id(&self.src[start..end]) & mask;
+         loop {
+@@ -219,7 +219,7 @@ impl<'a> InternCache<'a> {
+                     epoch: self.epoch,
+                     start: start as u32,
+                     end: end as u32,
+-                    sym: Some(sym),
++                    arena,
+                 };
+                 self.len += 1;
+                 return;
+@@ -425,6 +425,7 @@ const DIGIT: u8 = 4;
+ const HEX_DIGIT: u8 = 8;
+ const SPACE: u8 = 16;
+ const NEWLINE: u8 = 32;
++const KW_START: u8 = 64;
+ const WS: u8 = SPACE | NEWLINE;
+
+ const fn class_table() -> [u8; 256] {
+@@ -435,6 +436,12 @@ const fn class_table() -> [u8; 256] {
+         if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_' || b == b'$' {
+             t[i] |= ID_START | ID_CONT;
+         }
++        if matches!(
++            b,
++            b'b' | b'c' | b'd' | b'e' | b'f' | b'i' | b'l' | b'n' | b'r' | b's' | b't' | b'v' | b'w'
++        ) {
++            t[i] |= KW_START;
++        }
+         if b >= b'0' && b <= b'9' {
+             t[i] |= ID_CONT | DIGIT | HEX_DIGIT;
+         }
+@@ -503,74 +510,47 @@ fn hex_val(b: u8) -> u32 {
+ #[inline]
+ fn keyword(first: u8, bytes: &[u8]) -> u16 {
+     let len = bytes.len();
+-    match first {
+-        b'b' if len == 5 && eq_bytes(bytes, b"break") => tk::KW_BREAK,
+-        b'c' => match len {
+-            4 if eq_bytes(bytes, b"case") => tk::KW_CASE,
+-            5 if eq_bytes(bytes, b"catch") => tk::KW_CATCH,
+-            5 if eq_bytes(bytes, b"class") => tk::KW_CLASS,
+-            5 if eq_bytes(bytes, b"const") => tk::KW_CONST,
+-            8 if eq_bytes(bytes, b"continue") => tk::KW_CONTINUE,
+-            _ => tk::IDENT,
+-        },
+-        b'd' => match len {
+-            2 if eq_bytes(bytes, b"do") => tk::KW_DO,
+-            6 if eq_bytes(bytes, b"delete") => tk::KW_DELETE,
+-            7 if eq_bytes(bytes, b"default") => tk::KW_DEFAULT,
+-            8 if eq_bytes(bytes, b"debugger") => tk::KW_DEBUGGER,
+-            _ => tk::IDENT,
+-        },
+-        b'e' => match len {
+-            4 if eq_bytes(bytes, b"else") => tk::KW_ELSE,
+-            4 if eq_bytes(bytes, b"enum") => tk::KW_ENUM,
+-            6 if eq_bytes(bytes, b"export") => tk::KW_EXPORT,
+-            7 if eq_bytes(bytes, b"extends") => tk::KW_EXTENDS,
+-            _ => tk::IDENT,
+-        },
+-        b'f' => match len {
+-            3 if eq_bytes(bytes, b"for") => tk::KW_FOR,
+-            5 if eq_bytes(bytes, b"false") => tk::KW_FALSE,
+-            7 if eq_bytes(bytes, b"finally") => tk::KW_FINALLY,
+-            8 if eq_bytes(bytes, b"function") => tk::KW_FUNCTION,
+-            _ => tk::IDENT,
+-        },
+-        b'i' => match len {
+-            2 if eq_bytes(bytes, b"if") => tk::KW_IF,
+-            2 if eq_bytes(bytes, b"in") => tk::KW_IN,
+-            6 if eq_bytes(bytes, b"import") => tk::KW_IMPORT,
+-            10 if eq_bytes(bytes, b"instanceof") => tk::KW_INSTANCEOF,
+-            _ => tk::IDENT,
+-        },
+-        b'l' if len == 3 && eq_bytes(bytes, b"let") => tk::KW_LET,
+-        b'n' => match len {
+-            3 if eq_bytes(bytes, b"new") => tk::KW_NEW,
+-            4 if eq_bytes(bytes, b"null") => tk::KW_NULL,
+-            _ => tk::IDENT,
+-        },
+-        b'r' if len == 6 && eq_bytes(bytes, b"return") => tk::KW_RETURN,
+-        b's' => match len {
+-            5 if eq_bytes(bytes, b"super") => tk::KW_SUPER,
+-            6 if eq_bytes(bytes, b"switch") => tk::KW_SWITCH,
+-            _ => tk::IDENT,
+-        },
+-        b't' => match len {
+-            3 if eq_bytes(bytes, b"try") => tk::KW_TRY,
+-            4 if eq_bytes(bytes, b"this") => tk::KW_THIS,
+-            4 if eq_bytes(bytes, b"true") => tk::KW_TRUE,
+-            5 if eq_bytes(bytes, b"throw") => tk::KW_THROW,
+-            6 if eq_bytes(bytes, b"typeof") => tk::KW_TYPEOF,
+-            _ => tk::IDENT,
+-        },
+-        b'v' => match len {
+-            3 if eq_bytes(bytes, b"var") => tk::KW_VAR,
+-            4 if eq_bytes(bytes, b"void") => tk::KW_VOID,
+-            _ => tk::IDENT,
+-        },
+-        b'w' => match len {
+-            4 if eq_bytes(bytes, b"with") => tk::KW_WITH,
+-            5 if eq_bytes(bytes, b"while") => tk::KW_WHILE,
+-            _ => tk::IDENT,
+-        },
++    if len < 2 {
++        return tk::IDENT;
++    }
++    match (first, bytes[1], len) {
++        (b'b', b'r', 5) if eq_bytes(bytes, b"break") => tk::KW_BREAK,
++        (b'c', b'a', 4) if eq_bytes(bytes, b"case") => tk::KW_CASE,
++        (b'c', b'a', 5) if eq_bytes(bytes, b"catch") => tk::KW_CATCH,
++        (b'c', b'l', 5) if eq_bytes(bytes, b"class") => tk::KW_CLASS,
++        (b'c', b'o', 5) if eq_bytes(bytes, b"const") => tk::KW_CONST,
++        (b'c', b'o', 8) if eq_bytes(bytes, b"continue") => tk::KW_CONTINUE,
++        (b'd', b'e', 6) if eq_bytes(bytes, b"delete") => tk::KW_DELETE,
++        (b'd', b'e', 7) if eq_bytes(bytes, b"default") => tk::KW_DEFAULT,
++        (b'd', b'e', 8) if eq_bytes(bytes, b"debugger") => tk::KW_DEBUGGER,
++        (b'd', b'o', 2) => tk::KW_DO,
++        (b'e', b'l', 4) if eq_bytes(bytes, b"else") => tk::KW_ELSE,
++        (b'e', b'n', 4) if eq_bytes(bytes, b"enum") => tk::KW_ENUM,
++        (b'e', b'x', 6) if eq_bytes(bytes, b"export") => tk::KW_EXPORT,
++        (b'e', b'x', 7) if eq_bytes(bytes, b"extends") => tk::KW_EXTENDS,
++        (b'f', b'a', 5) if eq_bytes(bytes, b"false") => tk::KW_FALSE,
++        (b'f', b'i', 7) if eq_bytes(bytes, b"finally") => tk::KW_FINALLY,
++        (b'f', b'o', 3) if eq_bytes(bytes, b"for") => tk::KW_FOR,
++        (b'f', b'u', 8) if eq_bytes(bytes, b"function") => tk::KW_FUNCTION,
++        (b'i', b'f', 2) => tk::KW_IF,
++        (b'i', b'n', 2) => tk::KW_IN,
++        (b'i', b'm', 6) if eq_bytes(bytes, b"import") => tk::KW_IMPORT,
++        (b'i', b'n', 10) if eq_bytes(bytes, b"instanceof") => tk::KW_INSTANCEOF,
++        (b'l', b'e', 3) if eq_bytes(bytes, b"let") => tk::KW_LET,
++        (b'n', b'e', 3) if eq_bytes(bytes, b"new") => tk::KW_NEW,
++        (b'n', b'u', 4) if eq_bytes(bytes, b"null") => tk::KW_NULL,
++        (b'r', b'e', 6) if eq_bytes(bytes, b"return") => tk::KW_RETURN,
++        (b's', b'u', 5) if eq_bytes(bytes, b"super") => tk::KW_SUPER,
++        (b's', b'w', 6) if eq_bytes(bytes, b"switch") => tk::KW_SWITCH,
++        (b't', b'h', 4) if eq_bytes(bytes, b"this") => tk::KW_THIS,
++        (b't', b'h', 5) if eq_bytes(bytes, b"throw") => tk::KW_THROW,
++        (b't', b'r', 3) if eq_bytes(bytes, b"try") => tk::KW_TRY,
++        (b't', b'r', 4) if eq_bytes(bytes, b"true") => tk::KW_TRUE,
++        (b't', b'y', 6) if eq_bytes(bytes, b"typeof") => tk::KW_TYPEOF,
++        (b'v', b'a', 3) if eq_bytes(bytes, b"var") => tk::KW_VAR,
++        (b'v', b'o', 4) if eq_bytes(bytes, b"void") => tk::KW_VOID,
++        (b'w', b'h', 5) if eq_bytes(bytes, b"while") => tk::KW_WHILE,
++        (b'w', b'i', 4) if eq_bytes(bytes, b"with") => tk::KW_WITH,
+         _ => tk::IDENT,
+     }
+ }
+@@ -679,6 +659,11 @@ impl<'a> Lexer<'a> {
+                     line = line.saturating_add(1);
+                     col = 1;
+                     newline = true;
++                    let start = pos;
++                    while pos < len && CLASS[src[pos] as usize] & SPACE != 0 {
++                        pos += 1;
++                    }
++                    col = col.saturating_add((pos - start) as u32);
+                 } else {
+                     let start = pos;
+                     pos += 1;
+@@ -691,56 +676,12 @@ impl<'a> Lexer<'a> {
+             }
+             if b == b'/' && pos + 1 < len {
+                 let next = src[pos + 1];
+-                if next == b'/' {
+-                    pos += 2;
+-                    col = col.saturating_add(2);
+-                    let start = pos;
+-                    while pos < len {
+-                        let c = src[pos];
+-                        if c == b'\n' || c == b'\r' {
+-                            break;
+-                        }
+-                        pos += 1;
+-                    }
+-                    col = col.saturating_add(u32::try_from(pos - start).unwrap_or(u32::MAX));
+-                    continue;
+-                }
+-                if next == b'*' {
+-                    pos += 2;
+-                    col = col.saturating_add(2);
+-                    let mut closed = false;
+-                    while pos < len {
+-                        let c = src[pos];
+-                        if c == b'*' && pos + 1 < len && src[pos + 1] == b'/' {
+-                            pos += 2;
+-                            col = col.saturating_add(2);
+-                            closed = true;
+-                            break;
+-                        }
+-                        if c == b'\n' {
+-                            pos += 1;
+-                            line = line.saturating_add(1);
+-                            col = 1;
+-                            newline = true;
+-                        } else if c == b'\r' {
+-                            pos += 1;
+-                            if pos < len && src[pos] == b'\n' {
+-                                pos += 1;
+-                            }
+-                            line = line.saturating_add(1);
+-                            col = 1;
+-                            newline = true;
+-                        } else {
+-                            pos += 1;
+-                            col = col.saturating_add(1);
+-                        }
+-                    }
+-                    if !closed {
+-                        self.pos = pos;
+-                        self.line = line;
+-                        self.col = col;
+-                        return Err(());
+-                    }
++                if next == b'/' || next == b'*' {
++                    let (p, l, c, crossed) = self.skip_comment(pos, line, col, next)?;
++                    pos = p;
++                    line = l;
++                    col = c;
++                    newline |= crossed;
+                     continue;
+                 }
+             }
+@@ -752,6 +693,70 @@ impl<'a> Lexer<'a> {
+         Ok(newline)
+     }
+
++    #[cold]
++    #[inline(never)]
++    fn skip_comment(
++        &mut self,
++        mut pos: usize,
++        mut line: u32,
++        mut col: u32,
++        next: u8,
++    ) -> Result<(usize, u32, u32, bool), ()> {
++        let src = self.src;
++        let len = src.len();
++        let mut newline = false;
++        if next == b'/' {
++            pos += 2;
++            col = col.saturating_add(2);
++            let start = pos;
++            while pos < len {
++                let c = src[pos];
++                if c == b'\n' || c == b'\r' {
++                    break;
++                }
++                pos += 1;
++            }
++            col = col.saturating_add(u32::try_from(pos - start).unwrap_or(u32::MAX));
++            return Ok((pos, line, col, newline));
++        }
++        pos += 2;
++        col = col.saturating_add(2);
++        let mut closed = false;
++        while pos < len {
++            let c = src[pos];
++            if c == b'*' && pos + 1 < len && src[pos + 1] == b'/' {
++                pos += 2;
++                col = col.saturating_add(2);
++                closed = true;
++                break;
++            }
++            if c == b'\n' {
++                pos += 1;
++                line = line.saturating_add(1);
++                col = 1;
++                newline = true;
++            } else if c == b'\r' {
++                pos += 1;
++                if pos < len && src[pos] == b'\n' {
++                    pos += 1;
++                }
++                line = line.saturating_add(1);
++                col = 1;
++                newline = true;
++            } else {
++                pos += 1;
++                col = col.saturating_add(1);
++            }
++        }
++        if !closed {
++            self.pos = pos;
++            self.line = line;
++            self.col = col;
++            return Err(());
++        }
++        Ok((pos, line, col, newline))
++    }
++
+     #[inline]
+     fn intern_cached(
+         &mut self,
+@@ -762,18 +767,34 @@ impl<'a> Lexer<'a> {
+         cache: &mut InternCache<'a>,
+     ) -> Result<u32, ()> {
+         let src: &'a [u8] = self.src;
+-        let bytes = &src[start..end];
+         match cache.lookup(start, end) {
+-            Ok(sym) => Ok(arena.add_sym(sym)),
++            Ok(id) => Ok(id),
+             Err(slot) => {
+-                let s = std::str::from_utf8(bytes).map_err(|_| ())?;
+-                let sym = interner.get_or_intern(s);
+-                cache.insert(slot, start, end, sym);
+-                Ok(arena.add_sym(sym))
++                Self::intern_cached_slow(start, end, slot, src, arena, interner, cache)
+             }
+         }
+     }
+
++    #[cold]
++    #[inline(never)]
++    #[allow(clippy::too_many_arguments)]
++    fn intern_cached_slow(
++        start: usize,
++        end: usize,
++        slot: usize,
++        src: &'a [u8],
++        arena: &mut Arena,
++        interner: &mut Interner,
++        cache: &mut InternCache<'a>,
++    ) -> Result<u32, ()> {
++        let bytes = &src[start..end];
++        let s = std::str::from_utf8(bytes).map_err(|_| ())?;
++        let sym = interner.get_or_intern(s);
++        let id = arena.add_sym(sym);
++        cache.insert(slot, start, end, id);
++        Ok(id)
++    }
++
+     fn scan_number(
+         &mut self,
+         start: usize,
+@@ -1180,20 +1201,195 @@ impl<'a> Lexer<'a> {
+         })
+     }
+
+-    pub fn next_token(
++    #[inline(never)]
++    fn scan_punct(
++        &self,
++        b: u8,
++        start: usize,
++        src: &[u8],
++        len: usize,
++    ) -> Result<(u16, usize), ()> {
++        // Multi-character punctuators. Load lookahead bytes only when needed.
++        let byte_at = |delta: usize| -> u8 {
++            let at = start + delta;
++            if at < len { src[at] } else { 0 }
++        };
++        let next = byte_at(1);
++        let pair = match b {
++            b'.' => {
++                if next == b'.' && byte_at(2) == b'.' {
++                    (tk::DOTDOTDOT, 3)
++                } else {
++                    (tk::DOT, 1)
++                }
++            }
++            b'?' => {
++                if next == b'?' {
++                    if byte_at(2) == b'=' {
++                        (tk::NULLISH_EQ, 3)
++                    } else {
++                        (tk::NULLISH, 2)
++                    }
++                } else if next == b'.' && !is_digit(byte_at(2)) {
++                    (tk::QUESTION_DOT, 2)
++                } else {
++                    (tk::QUESTION, 1)
++                }
++            }
++            b'=' => {
++                if next == b'=' {
++                    if byte_at(2) == b'=' {
++                        (tk::STRICT_EQ, 3)
++                    } else {
++                        (tk::EQ, 2)
++                    }
++                } else if next == b'>' {
++                    (tk::ARROW, 2)
++                } else {
++                    (tk::ASSIGN, 1)
++                }
++            }
++            b'!' => {
++                if next == b'=' {
++                    if byte_at(2) == b'=' {
++                        (tk::STRICT_NEQ, 3)
++                    } else {
++                        (tk::NEQ, 2)
++                    }
++                } else {
++                    (tk::BANG, 1)
++                }
++            }
++            b'<' => {
++                if next == b'=' {
++                    (tk::LE, 2)
++                } else if next == b'<' {
++                    if byte_at(2) == b'=' {
++                        (tk::SHL_EQ, 3)
++                    } else {
++                        (tk::SHL, 2)
++                    }
++                } else {
++                    (tk::LT, 1)
++                }
++            }
++            b'>' => {
++                if next == b'=' {
++                    (tk::GE, 2)
++                } else if next == b'>' {
++                    if byte_at(2) == b'>' {
++                        if byte_at(3) == b'=' {
++                            (tk::USHR_EQ, 4)
++                        } else {
++                            (tk::USHR, 3)
++                        }
++                    } else if byte_at(2) == b'=' {
++                        (tk::SHR_EQ, 3)
++                    } else {
++                        (tk::SHR, 2)
++                    }
++                } else {
++                    (tk::GT, 1)
++                }
++            }
++            b'+' => {
++                if next == b'+' {
++                    (tk::INC, 2)
++                } else if next == b'=' {
++                    (tk::PLUS_EQ, 2)
++                } else {
++                    (tk::PLUS, 1)
++                }
++            }
++            b'-' => {
++                if next == b'-' {
++                    (tk::DEC, 2)
++                } else if next == b'=' {
++                    (tk::MINUS_EQ, 2)
++                } else {
++                    (tk::MINUS, 1)
++                }
++            }
++            b'*' => {
++                if next == b'*' {
++                    if byte_at(2) == b'=' {
++                        (tk::EXP_EQ, 3)
++                    } else {
++                        (tk::EXP, 2)
++                    }
++                } else if next == b'=' {
++                    (tk::STAR_EQ, 2)
++                } else {
++                    (tk::STAR, 1)
++                }
++            }
++            b'/' => {
++                if next == b'=' {
++                    (tk::SLASH_EQ, 2)
++                } else {
++                    (tk::SLASH, 1)
++                }
++            }
++            b'%' => {
++                if next == b'=' {
++                    (tk::PERCENT_EQ, 2)
++                } else {
++                    (tk::PERCENT, 1)
++                }
++            }
++            b'&' => {
++                if next == b'&' {
++                    if byte_at(2) == b'=' {
++                        (tk::ANDAND_EQ, 3)
++                    } else {
++                        (tk::ANDAND, 2)
++                    }
++                } else if next == b'=' {
++                    (tk::AMP_EQ, 2)
++                } else {
++                    (tk::AMP, 1)
++                }
++            }
++            b'|' => {
++                if next == b'|' {
++                    if byte_at(2) == b'=' {
++                        (tk::OROR_EQ, 3)
++                    } else {
++                        (tk::OROR, 2)
++                    }
++                } else if next == b'=' {
++                    (tk::PIPE_EQ, 2)
++                } else {
++                    (tk::PIPE, 1)
++                }
++            }
++            b'^' => {
++                if next == b'=' {
++                    (tk::CARET_EQ, 2)
++                } else {
++                    (tk::CARET, 1)
++                }
++            }
++            _ => return Err(()),
++        };
++        Ok(pair)
++    }
++
++    pub fn next_token_into(
+         &mut self,
++        out: &mut Token,
+         arena: &mut Arena,
+         interner: &mut Interner,
+         cache: &mut InternCache<'a>,
+-    ) -> Result<Token, ()> {
++    ) -> Result<(), ()> {
+         let newline = self.skip_trivia()?;
+         let flags = if newline { F_NEWLINE } else { 0 };
+         let start = self.pos;
+         let start_pos = self.packed_pos()?;
+         let src = self.src;
+         let len = src.len();
+-        if self.pos >= len {
+-            return Ok(Token {
++        if start >= len {
++            *out = Token {
+                 kind: tk::EOF,
+                 flags,
+                 pos: start_pos,
+@@ -1201,32 +1397,34 @@ impl<'a> Lexer<'a> {
+                 end: start as u32,
+                 value: 0,
+                 value2: 0,
+-            });
++            };
++            return Ok(());
+         }
+-        let b = src[self.pos];
++        let b = src[start];
+         let class = CLASS[b as usize];
+         if class & ID_START != 0 {
+-            let mut p = self.pos + 1;
++            let mut p = start + 1;
+             while p < len && CLASS[src[p] as usize] & ID_CONT != 0 {
+                 p += 1;
+             }
+             if p < len && (src[p] >= 0x80 || src[p] == b'\\') {
+                 return Err(());
+             }
+-            let bytes = &src[self.pos..p];
+-            let kind = if b.is_ascii_lowercase() && bytes.len() <= 10 {
++            let len_ = p - start;
++            let bytes = &src[start..p];
++            let kind = if class & KW_START != 0 && len_ <= 10 {
+                 keyword(b, bytes)
+             } else {
+                 tk::IDENT
+             };
+-            self.col = self.col.saturating_add((p - self.pos) as u32);
++            self.col = self.col.saturating_add(len_ as u32);
+             self.pos = p;
+             let value = if kind == tk::IDENT {
+                 self.intern_cached(start, p, arena, interner, cache)?
+             } else {
+                 0
+             };
+-            return Ok(Token {
++            *out = Token {
+                 kind,
+                 flags,
+                 pos: start_pos,
+@@ -1234,24 +1432,26 @@ impl<'a> Lexer<'a> {
+                 end: p as u32,
+                 value,
+                 value2: 0,
+-            });
++            };
++            return Ok(());
+         }
+         let single = SINGLE[b as usize];
+         if single != 0 {
+-            self.pos += 1;
++            self.pos = start + 1;
+             self.col = self.col.saturating_add(1);
+-            return Ok(Token {
++            *out = Token {
+                 kind: single,
+                 flags,
+                 pos: start_pos,
+                 start: start as u32,
+-                end: self.pos as u32,
++                end: (start + 1) as u32,
+                 value: 0,
+                 value2: 0,
+-            });
++            };
++            return Ok(());
+         }
+         if b == b'#' {
+-            let mut p = self.pos + 1;
++            let mut p = start + 1;
+             if p >= len || !is_id_start(src[p]) {
+                 return Err(());
+             }
+@@ -1262,10 +1462,10 @@ impl<'a> Lexer<'a> {
+             if p < len && (src[p] >= 0x80 || src[p] == b'\\') {
+                 return Err(());
+             }
+-            let value = self.intern_cached(self.pos + 1, p, arena, interner, cache)?;
+-            self.col = self.col.saturating_add((p - self.pos) as u32);
++            let value = self.intern_cached(start + 1, p, arena, interner, cache)?;
++            self.col = self.col.saturating_add((p - start) as u32);
+             self.pos = p;
+-            return Ok(Token {
++            *out = Token {
+                 kind: tk::PRIVATE,
+                 flags,
+                 pos: start_pos,
+@@ -1273,7 +1473,8 @@ impl<'a> Lexer<'a> {
+                 end: p as u32,
+                 value,
+                 value2: 0,
+-            });
++            };
++            return Ok(());
+         }
+         if class & DIGIT != 0
+             || (b == b'.' && self.pos + 1 < len && CLASS[src[self.pos + 1] as usize] & DIGIT != 0)
+@@ -1309,7 +1510,7 @@ impl<'a> Lexer<'a> {
+                 arena.numbers.push(value);
+                 self.col = self.col.saturating_add((p - self.pos) as u32);
+                 self.pos = p;
+-                return Ok(Token {
++                *out = Token {
+                     kind: tk::NUM,
+                     flags,
+                     pos: start_pos,
+@@ -1317,181 +1518,20 @@ impl<'a> Lexer<'a> {
+                     end: p as u32,
+                     value: index,
+                     value2: 0,
+-                });
++                };
++                return Ok(());
+             }
+-            return self.scan_number(start, start_pos, flags, arena, interner, cache);
++            *out = self.scan_number(start, start_pos, flags, arena, interner, cache)?;
++            return Ok(());
+         }
+         if b == b'"' || b == b'\'' {
+-            return self.scan_string(start, start_pos, flags, arena, interner, cache);
++            *out = self.scan_string(start, start_pos, flags, arena, interner, cache)?;
++            return Ok(());
+         }
+-        // Multi-character punctuators. Load lookahead bytes only when needed.
+-        let (kind, len_) = {
+-                let byte_at = |delta: usize| -> u8 {
+-                    let at = self.pos + delta;
+-                    if at < len { src[at] } else { 0 }
+-                };
+-                let next = byte_at(1);
+-                match b {
+-                    b'.' => {
+-                        if next == b'.' && byte_at(2) == b'.' {
+-                            (tk::DOTDOTDOT, 3)
+-                        } else {
+-                            (tk::DOT, 1)
+-                        }
+-                    }
+-                    b'?' => {
+-                        if next == b'?' {
+-                            if byte_at(2) == b'=' {
+-                                (tk::NULLISH_EQ, 3)
+-                            } else {
+-                                (tk::NULLISH, 2)
+-                            }
+-                        } else if next == b'.' && !is_digit(byte_at(2)) {
+-                            (tk::QUESTION_DOT, 2)
+-                        } else {
+-                            (tk::QUESTION, 1)
+-                        }
+-                    }
+-                    b'=' => {
+-                        if next == b'=' {
+-                            if byte_at(2) == b'=' {
+-                                (tk::STRICT_EQ, 3)
+-                            } else {
+-                                (tk::EQ, 2)
+-                            }
+-                        } else if next == b'>' {
+-                            (tk::ARROW, 2)
+-                        } else {
+-                            (tk::ASSIGN, 1)
+-                        }
+-                    }
+-                    b'!' => {
+-                        if next == b'=' {
+-                            if byte_at(2) == b'=' {
+-                                (tk::STRICT_NEQ, 3)
+-                            } else {
+-                                (tk::NEQ, 2)
+-                            }
+-                        } else {
+-                            (tk::BANG, 1)
+-                        }
+-                    }
+-                    b'<' => {
+-                        if next == b'=' {
+-                            (tk::LE, 2)
+-                        } else if next == b'<' {
+-                            if byte_at(2) == b'=' {
+-                                (tk::SHL_EQ, 3)
+-                            } else {
+-                                (tk::SHL, 2)
+-                            }
+-                        } else {
+-                            (tk::LT, 1)
+-                        }
+-                    }
+-                    b'>' => {
+-                        if next == b'=' {
+-                            (tk::GE, 2)
+-                        } else if next == b'>' {
+-                            if byte_at(2) == b'>' {
+-                                if byte_at(3) == b'=' {
+-                                    (tk::USHR_EQ, 4)
+-                                } else {
+-                                    (tk::USHR, 3)
+-                                }
+-                            } else if byte_at(2) == b'=' {
+-                                (tk::SHR_EQ, 3)
+-                            } else {
+-                                (tk::SHR, 2)
+-                            }
+-                        } else {
+-                            (tk::GT, 1)
+-                        }
+-                    }
+-                    b'+' => {
+-                        if next == b'+' {
+-                            (tk::INC, 2)
+-                        } else if next == b'=' {
+-                            (tk::PLUS_EQ, 2)
+-                        } else {
+-                            (tk::PLUS, 1)
+-                        }
+-                    }
+-                    b'-' => {
+-                        if next == b'-' {
+-                            (tk::DEC, 2)
+-                        } else if next == b'=' {
+-                            (tk::MINUS_EQ, 2)
+-                        } else {
+-                            (tk::MINUS, 1)
+-                        }
+-                    }
+-                    b'*' => {
+-                        if next == b'*' {
+-                            if byte_at(2) == b'=' {
+-                                (tk::EXP_EQ, 3)
+-                            } else {
+-                                (tk::EXP, 2)
+-                            }
+-                        } else if next == b'=' {
+-                            (tk::STAR_EQ, 2)
+-                        } else {
+-                            (tk::STAR, 1)
+-                        }
+-                    }
+-                    b'/' => {
+-                        if next == b'=' {
+-                            (tk::SLASH_EQ, 2)
+-                        } else {
+-                            (tk::SLASH, 1)
+-                        }
+-                    }
+-                    b'%' => {
+-                        if next == b'=' {
+-                            (tk::PERCENT_EQ, 2)
+-                        } else {
+-                            (tk::PERCENT, 1)
+-                        }
+-                    }
+-                    b'&' => {
+-                        if next == b'&' {
+-                            if byte_at(2) == b'=' {
+-                                (tk::ANDAND_EQ, 3)
+-                            } else {
+-                                (tk::ANDAND, 2)
+-                            }
+-                        } else if next == b'=' {
+-                            (tk::AMP_EQ, 2)
+-                        } else {
+-                            (tk::AMP, 1)
+-                        }
+-                    }
+-                    b'|' => {
+-                        if next == b'|' {
+-                            if byte_at(2) == b'=' {
+-                                (tk::OROR_EQ, 3)
+-                            } else {
+-                                (tk::OROR, 2)
+-                            }
+-                        } else if next == b'=' {
+-                            (tk::PIPE_EQ, 2)
+-                        } else {
+-                            (tk::PIPE, 1)
+-                        }
+-                    }
+-                    b'^' => {
+-                        if next == b'=' {
+-                            (tk::CARET_EQ, 2)
+-                        } else {
+-                            (tk::CARET, 1)
+-                        }
+-                    }
+-                    _ => return Err(()),
+-                }
+-        };
++        let (kind, len_) = self.scan_punct(b, start, src, len)?;
+         self.pos += len_;
+         self.col = self.col.saturating_add(len_ as u32);
+-        Ok(Token {
++        *out = Token {
+             kind,
+             flags,
+             pos: start_pos,
+@@ -1499,13 +1539,69 @@ impl<'a> Lexer<'a> {
+             end: self.pos as u32,
+             value: 0,
+             value2: 0,
+-        })
++        };
++        Ok(())
+     }
+ }
+
+ #[cfg(test)]
+ mod tests {
+-    use super::Lexer;
++    use super::{InternCache, Lexer, keyword, keyword_str, tk};
++    use crate::fast_compile::arena::Arena;
++    use boa_interner::Interner;
++
++    #[test]
++    fn keyword_table_matches_keyword_str() {
++        for kind in 0..=u16::MAX {
++            let Some(text) = keyword_str(kind) else {
++                continue;
++            };
++            let bytes = text.as_bytes();
++            assert_eq!(keyword(bytes[0], bytes), kind, "{text}");
++        }
++        for word in [
++            "count", "text", "scale", "total", "value", "items", "labels", "model",
++            "constructor", "matches", "mapped", "reduced", "helpers", "static",
++        ] {
++            assert_eq!(keyword(word.as_bytes()[0], word.as_bytes()), tk::IDENT, "{word}");
++        }
++    }
++
++    #[test]
++    fn reused_tokens_share_arena_symbols() {
++        let source = b"foo foo \"foo\" class classif foo";
++        let mut arena = Arena::default();
++        let mut interner = Interner::default();
++        let mut cache = InternCache::new(source);
++        let mut lexer = Lexer::new(source);
++        let mut tokens = Vec::new();
++        loop {
++            let mut token = super::Token {
++                kind: tk::EOF,
++                flags: 0,
++                pos: 0,
++                start: 0,
++                end: 0,
++                value: 0,
++                value2: 0,
++            };
++            lexer
++                .next_token_into(&mut token, &mut arena, &mut interner, &mut cache)
++                .unwrap();
++            if token.kind == tk::EOF {
++                break;
++            }
++            tokens.push((token.kind, token.value));
++        }
++        assert_eq!(tokens.len(), 6);
++        assert_eq!(tokens[0].0, tk::IDENT);
++        assert_eq!(tokens[0].1, tokens[1].1);
++        assert_eq!(tokens[1].1, tokens[2].1);
++        assert_eq!(tokens[2].1, tokens[5].1);
++        assert_eq!(tokens[3].0, tk::KW_CLASS);
++        assert_eq!(tokens[4].0, tk::IDENT);
++        assert_ne!(tokens[4].1, tokens[0].1);
++    }
+
+     #[test]
+     fn line_comments_preserve_positions_and_newlines() {
+diff --git a/src/fast_compile/parser.rs b/src/fast_compile/parser.rs
+index dee88c9..cabed51 100644
+--- a/src/fast_compile/parser.rs
++++ b/src/fast_compile/parser.rs
+@@ -140,7 +140,17 @@ impl<'a, 'i> Parser<'a, 'i> {
+         let arena = &mut *self.arena;
+         let interner = &mut *self.interner;
+         let cache = &mut self.cache;
+-        self.lexer.next_token(arena, interner, cache)
++        let mut token = Token {
++            kind: tk::EOF,
++            flags: 0,
++            pos: 0,
++            start: 0,
++            end: 0,
++            value: 0,
++            value2: 0,
++        };
++        self.lexer.next_token_into(&mut token, arena, interner, cache)?;
++        Ok(token)
+     }
+
+     #[inline(never)]
+@@ -148,8 +158,8 @@ impl<'a, 'i> Parser<'a, 'i> {
+         let arena = &mut *self.arena;
+         let interner = &mut *self.interner;
+         let cache = &mut self.cache;
+-        self.cur = self.lexer.next_token(arena, interner, cache)?;
+-        Ok(())
++        self.lexer
++            .next_token_into(&mut self.cur, arena, interner, cache)
+     }
+
+     fn advance(&mut self) -> Result<(), ()> {
+@@ -1684,162 +1694,172 @@ impl<'a, 'i> Parser<'a, 'i> {
+         Ok(false)
+     }
+
+-    fn parse_assignment_inner(&mut self, allow_in: bool) -> Result<ExprId, ()> {
+-        // Arrow functions.
+-        if self.cur.kind == tk::IDENT {
+-            if self.ident_arrow_follows()? {
+-                let start = self.cur;
+-                let param_sym = start.value;
+-                if self.is_forbidden_name(param_sym) {
++    #[inline(never)]
++    fn parse_ident_arrow(&mut self, start: Token) -> Result<ExprId, ()> {
++        let param_sym = start.value;
++        if self.is_forbidden_name(param_sym) {
++            return Err(());
++        }
++        self.advance()?;
++        // `=>` is now current; build arrow.
++        let saved = self.save_ctx();
++        let fn_id = self.arena.fns.len() as u32;
++        self.arena.fns.push(FnData::default());
++        self.arena.fns[fn_id as usize].kind = fnkind::ARROW;
++        let function = fn_id;
++        let parent_scope = self.scope;
++        let fn_scope = self.new_scope(parent_scope, function, skind::FUNCTION)?;
++        self.function = function;
++        self.fn_scope = fn_scope;
++        self.scope = fn_scope;
++        self.in_function = true;
++        self.loop_depth = 0;
++        self.iterator_depth = 0;
++        let binding = match self.declare_binding(fn_scope, param_sym, bkind::PARAM, 0) {
++            Ok(b) => b,
++            Err(()) => {
++                self.restore_ctx(saved);
++                return Err(());
++            }
++        };
++        let params_start = self.arena.params.len() as u32;
++        self.arena.params.push(binding);
++        let params_len = 1u32;
++        let body_scope = self.new_scope(fn_scope, function, skind::BLOCK)?;
++        self.scope = body_scope;
++        let ar = self.cur;
++        if ar.kind != tk::ARROW || ar.newline_before() {
++            self.restore_ctx(saved);
++            return Err(());
++        }
++        self.advance()?;
++        let (body_head, body_pos, span_end) = self.parse_arrow_body()?;
++        self.arena.fns[fn_id as usize] = FnData {
++            name: NONE,
++            kind: fnkind::ARROW,
++            strict: u8::from(self.strict),
++            derived: 0,
++            uses_super: 0,
++            has_rest: 0,
++            scope: fn_scope,
++            body_scope,
++            body_head,
++            params_start,
++            params_len,
++            span_start: start.start,
++            span_end,
++            span_pos: start.pos,
++            body_pos,
++        };
++        self.restore_ctx(saved);
++        Ok(self.arena.push_expr(ExprNode::new(
++            etag::FUNCTION,
++            0,
++            fn_id,
++            0,
++            0,
++            start.pos,
++        )))
++    }
++
++    #[inline(never)]
++    fn parse_paren_arrow(&mut self, start: Token) -> Result<ExprId, ()> {
++        self.expect(tk::LPAREN)?;
++        let saved = self.save_ctx();
++        let fn_id = self.arena.fns.len() as u32;
++        self.arena.fns.push(FnData::default());
++        self.arena.fns[fn_id as usize].kind = fnkind::ARROW;
++        let function = fn_id;
++        let parent_scope = self.scope;
++        let fn_scope = self.new_scope(parent_scope, function, skind::FUNCTION)?;
++        self.function = function;
++        self.fn_scope = fn_scope;
++        self.scope = fn_scope;
++        self.in_function = true;
++        self.loop_depth = 0;
++        self.iterator_depth = 0;
++        let params_start = self.arena.params.len() as u32;
++        let parse_res: Result<(), ()> = (|| {
++            loop {
++                if self.cur.kind == tk::RPAREN {
++                    break;
++                }
++                if self.cur.kind != tk::IDENT {
+                     return Err(());
+                 }
+-                self.advance()?;
+-                // `=>` is now current; build arrow.
+-                let saved = self.save_ctx();
+-                let fn_id = self.arena.fns.len() as u32;
+-                self.arena.fns.push(FnData::default());
+-                self.arena.fns[fn_id as usize].kind = fnkind::ARROW;
+-                let function = fn_id;
+-                let parent_scope = self.scope;
+-                let fn_scope = self.new_scope(parent_scope, function, skind::FUNCTION)?;
+-                self.function = function;
+-                self.fn_scope = fn_scope;
+-                self.scope = fn_scope;
+-                self.in_function = true;
+-                self.loop_depth = 0;
+-                self.iterator_depth = 0;
+-                let binding = match self.declare_binding(fn_scope, param_sym, bkind::PARAM, 0) {
+-                    Ok(b) => b,
+-                    Err(()) => {
+-                        self.restore_ctx(saved);
+-                        return Err(());
+-                    }
+-                };
+-                let params_start = self.arena.params.len() as u32;
+-                self.arena.params.push(binding);
+-                let params_len = 1u32;
+-                let body_scope = self.new_scope(fn_scope, function, skind::BLOCK)?;
+-                self.scope = body_scope;
+-                let ar = self.cur;
+-                if ar.kind != tk::ARROW || ar.newline_before() {
+-                    self.restore_ctx(saved);
++                let t = self.cur;
++                if self.is_forbidden_name(t.value) {
+                     return Err(());
+                 }
+                 self.advance()?;
+-                let (body_head, body_pos, span_end) = self.parse_arrow_body()?;
+-                self.arena.fns[fn_id as usize] = FnData {
+-                    name: NONE,
+-                    kind: fnkind::ARROW,
+-                    strict: u8::from(self.strict),
+-                    derived: 0,
+-                    uses_super: 0,
+-                    has_rest: 0,
+-                    scope: fn_scope,
+-                    body_scope,
+-                    body_head,
+-                    params_start,
+-                    params_len,
+-                    span_start: start.start,
+-                    span_end,
+-                    span_pos: start.pos,
+-                    body_pos,
+-                };
+-                self.restore_ctx(saved);
+-                return Ok(self.arena.push_expr(ExprNode::new(
+-                    etag::FUNCTION,
+-                    0,
+-                    fn_id,
+-                    0,
+-                    0,
+-                    start.pos,
+-                )));
+-            }
+-        } else if self.cur.kind == tk::LPAREN && self.is_simple_arrow_paren()? {
+-            let start = self.cur;
+-            self.expect(tk::LPAREN)?;
+-            let saved = self.save_ctx();
+-            let fn_id = self.arena.fns.len() as u32;
+-            self.arena.fns.push(FnData::default());
+-            self.arena.fns[fn_id as usize].kind = fnkind::ARROW;
+-            let function = fn_id;
+-            let parent_scope = self.scope;
+-            let fn_scope = self.new_scope(parent_scope, function, skind::FUNCTION)?;
+-            self.function = function;
+-            self.fn_scope = fn_scope;
+-            self.scope = fn_scope;
+-            self.in_function = true;
+-            self.loop_depth = 0;
+-            self.iterator_depth = 0;
+-            let params_start = self.arena.params.len() as u32;
+-            let parse_res: Result<(), ()> = (|| {
+-                loop {
+-                    if self.cur.kind == tk::RPAREN {
+-                        break;
+-                    }
+-                    if self.cur.kind != tk::IDENT {
+-                        return Err(());
+-                    }
+-                    let t = self.cur;
+-                    if self.is_forbidden_name(t.value) {
+-                        return Err(());
+-                    }
++                let b = self.declare_binding(fn_scope, t.value, bkind::PARAM, 0)?;
++                self.arena.params.push(b);
++                if self.cur.kind == tk::COMMA {
+                     self.advance()?;
+-                    let b = self.declare_binding(fn_scope, t.value, bkind::PARAM, 0)?;
+-                    self.arena.params.push(b);
+-                    if self.cur.kind == tk::COMMA {
+-                        self.advance()?;
+-                        continue;
+-                    }
+-                    break;
++                    continue;
+                 }
+-                self.expect(tk::RPAREN)?;
+-                Ok(())
+-            })();
+-            if parse_res.is_err() {
+-                self.restore_ctx(saved);
+-                return Err(());
++                break;
+             }
+-            let params_len = self.arena.params.len() as u32 - params_start;
+-            let body_scope = self.new_scope(fn_scope, function, skind::BLOCK)?;
+-            self.scope = body_scope;
+-            if self.cur.kind != tk::ARROW || self.cur.newline_before() {
++            self.expect(tk::RPAREN)?;
++            Ok(())
++        })();
++        if parse_res.is_err() {
++            self.restore_ctx(saved);
++            return Err(());
++        }
++        let params_len = self.arena.params.len() as u32 - params_start;
++        let body_scope = self.new_scope(fn_scope, function, skind::BLOCK)?;
++        self.scope = body_scope;
++        if self.cur.kind != tk::ARROW || self.cur.newline_before() {
++            self.restore_ctx(saved);
++            return Err(());
++        }
++        self.advance()?;
++        let (body_head, body_pos, span_end) = match self.parse_arrow_body() {
++            Ok(v) => v,
++            Err(()) => {
+                 self.restore_ctx(saved);
+                 return Err(());
+             }
+-            self.advance()?;
+-            let (body_head, body_pos, span_end) = match self.parse_arrow_body() {
+-                Ok(v) => v,
+-                Err(()) => {
+-                    self.restore_ctx(saved);
+-                    return Err(());
+-                }
+-            };
+-            self.arena.fns[fn_id as usize] = FnData {
+-                name: NONE,
+-                kind: fnkind::ARROW,
+-                strict: u8::from(self.strict),
+-                derived: 0,
+-                uses_super: 0,
+-                has_rest: 0,
+-                scope: fn_scope,
+-                body_scope,
+-                body_head,
+-                params_start,
+-                params_len,
+-                span_start: start.start,
+-                span_end,
+-                span_pos: start.pos,
+-                body_pos,
+-            };
+-            self.restore_ctx(saved);
+-            return Ok(self.arena.push_expr(ExprNode::new(
+-                etag::FUNCTION,
+-                0,
+-                fn_id,
+-                0,
+-                0,
+-                start.pos,
+-            )));
++        };
++        self.arena.fns[fn_id as usize] = FnData {
++            name: NONE,
++            kind: fnkind::ARROW,
++            strict: u8::from(self.strict),
++            derived: 0,
++            uses_super: 0,
++            has_rest: 0,
++            scope: fn_scope,
++            body_scope,
++            body_head,
++            params_start,
++            params_len,
++            span_start: start.start,
++            span_end,
++            span_pos: start.pos,
++            body_pos,
++        };
++        self.restore_ctx(saved);
++        Ok(self.arena.push_expr(ExprNode::new(
++            etag::FUNCTION,
++            0,
++            fn_id,
++            0,
++            0,
++            start.pos,
++        )))
++    }
++
++    fn parse_assignment_inner(&mut self, allow_in: bool) -> Result<ExprId, ()> {
++        // Arrow functions.
++        if self.cur.kind == tk::IDENT {
++            if self.ident_arrow_follows()? {
++                let start = self.cur;
++                return self.parse_ident_arrow(start);
++            }
++        } else if self.cur.kind == tk::LPAREN && self.is_simple_arrow_paren()? {
++            let start = self.cur;
++            return self.parse_paren_arrow(start);
+         }
+
+         let left = self.parse_conditional(allow_in)?;
+@@ -2041,8 +2061,9 @@ impl<'a, 'i> Parser<'a, 'i> {
+     }
+
+     fn parse_unary_inner(&mut self, allow_in: bool) -> Result<ExprId, ()> {
+-        let tok = self.cur;
+-        let op = match tok.kind {
++        let kind = self.cur.kind;
++        let pos = self.cur.pos;
++        let op = match kind {
+             tk::BANG => Some(unop::NOT),
+             tk::MINUS => Some(unop::NEG),
+             tk::PLUS => Some(unop::POS),
+@@ -2060,17 +2081,17 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 target,
+                 0,
+                 0,
+-                tok.pos,
++                pos,
+             )));
+         }
+-        if tok.kind == tk::INC || tok.kind == tk::DEC {
++        if kind == tk::INC || kind == tk::DEC {
+             self.advance()?;
+             let target = self.parse_unary(allow_in)?;
+             let tag = self.arena.expr(target).tag;
+             if tag != etag::IDENT && tag != etag::MEMBER && tag != etag::INDEX {
+                 return Err(());
+             }
+-            let op = if tok.kind == tk::INC {
++            let op = if kind == tk::INC {
+                 updop::INC
+             } else {
+                 updop::DEC
+@@ -2081,10 +2102,10 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 target,
+                 0,
+                 0,
+-                tok.pos,
++                pos,
+             )));
+         }
+-        if tok.kind == tk::KW_DELETE {
++        if kind == tk::KW_DELETE {
+             self.advance()?;
+             let target = self.parse_unary(allow_in)?;
+             let tag = self.arena.expr(target).tag;
+@@ -2097,7 +2118,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 target,
+                 0,
+                 0,
+-                tok.pos,
++                pos,
+             )));
+         }
+         let expr = self.parse_lhs(allow_in)?;
+@@ -2318,6 +2339,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 binding = b.next;
+             }
+             if binding == NONE {
++                self.arena.has_arguments = true;
+                 self.arena.add_binding(
+                     self.fn_scope,
+                     FastBinding {
+@@ -2353,7 +2375,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 self.primary_ident(tok)
+             }
+             tk::INT | tk::NUM | tk::STR | tk::BIGINT | tk::KW_TRUE | tk::KW_FALSE
+-            | tk::KW_NULL | tk::KW_THIS => self.parse_simple_primary(tok),
++            | tk::KW_NULL | tk::KW_THIS => self.parse_simple_primary(&tok),
+             tk::LPAREN => {
+                 self.advance()?;
+                 let expr = self.parse_expression(allow_in)?;
+@@ -2401,13 +2423,13 @@ impl<'a, 'i> Parser<'a, 'i> {
+                 }
+                 Err(())
+             }
+-            tk::SLASH | tk::SLASH_EQ => self.parse_regex_literal(tok),
++            tk::SLASH | tk::SLASH_EQ => self.parse_regex_literal(&tok),
+             _ => Err(()),
+         }
+     }
+
+     #[inline]
+-    fn parse_simple_primary(&mut self, tok: Token) -> Result<ExprId, ()> {
++    fn parse_simple_primary(&mut self, tok: &Token) -> Result<ExprId, ()> {
+         let (tag, value, extra) = match tok.kind {
+             tk::INT => (etag::INT, tok.value, 0),
+             tk::NUM => (etag::NUM, tok.value, 0),
+@@ -2426,7 +2448,7 @@ impl<'a, 'i> Parser<'a, 'i> {
+     }
+
+     #[inline(never)]
+-    fn parse_regex_literal(&mut self, tok: Token) -> Result<ExprId, ()> {
++    fn parse_regex_literal(&mut self, tok: &Token) -> Result<ExprId, ()> {
+         let pattern_tok = {
+             let arena = &mut *self.arena;
+             let interner = &mut *self.interner;
+diff --git a/src/vm/source_info/mod.rs b/src/vm/source_info/mod.rs
+index 8bdb13e..66e458c 100644
+--- a/src/vm/source_info/mod.rs
++++ b/src/vm/source_info/mod.rs
+@@ -315,6 +315,63 @@ impl SourceMap {
+         Self { data: MapData::Heap(buf.into_boxed_slice()), path }
+     }
+
++    /// Kitesurf: encodes ranged entries straight from the fast compiler's scratch buffer.
++    pub(crate) fn ks_from_ranges_into(
++        entries: &[KsMapEntry],
++        final_pc: u32,
++        path: SourcePath,
++        data: &mut Vec<u8>,
++        checkpoints: &mut Vec<[u32; 4]>,
++    ) -> Self {
++        data.clear();
++        checkpoints.clear();
++        let mut pc = 0u32;
++        let mut line = 0u32;
++        let mut column = 0u32;
++        let mut count = 0usize;
++        let mut last_position: Option<Option<Position>> = None;
++        let mut encode = |entry_pc: u32, position: Option<Position>| {
++            if count % CHECKPOINT_EVERY == 0 {
++                checkpoints.push([entry_pc, data.len() as u32, line, column]);
++                pc = entry_pc;
++            }
++            write_varint(data, entry_pc - pc);
++            pc = entry_pc;
++            match position {
++                None => write_varint(data, 0),
++                Some(position) => {
++                    let next_line = position.line_number();
++                    let next_column = position.column_number();
++                    write_varint(
++                        data,
++                        zigzag(i64::from(next_line) - i64::from(line)) + 1,
++                    );
++                    write_varint(
++                        data,
++                        zigzag(i64::from(next_column) - i64::from(column)),
++                    );
++                    line = next_line;
++                    column = next_column;
++                }
++            }
++            count += 1;
++        };
++        for entry in entries {
++            if entry.start >= entry.end || last_position == Some(entry.position) {
++                continue;
++            }
++            last_position = Some(entry.position);
++            encode(entry.start, entry.position);
++        }
++        if let Some(last) = entries.last() {
++            let start = last.end;
++            if start < final_pc && last_position != Some(None) {
++                encode(start, None);
++            }
++        }
++        Self::ks_from_parts_slice(data, checkpoints, path)
++    }
++
+     /// Kitesurf: encodes `entries` into the caller's scratch buffers, then copies the
+     /// map's single allocation from them so buffers are reused across compiled blocks.
+     pub(crate) fn ks_from_entries_into<I>(
+@@ -609,6 +666,14 @@ pub(crate) struct Entry {
+     pub(crate) position: Option<Position>,
+ }
+
++/// Kitesurf: a ranged source-map entry recorded by the fast compiler.
++#[derive(Clone, Copy, Default)]
++pub(crate) struct KsMapEntry {
++    pub(crate) start: u32,
++    pub(crate) end: u32,
++    pub(crate) position: Option<Position>,
++}
++
+ #[cfg(test)]
+ impl Entry {
+     pub(crate) const fn pc(&self) -> u32 {
+diff --git a/src/vm/source_info/tests.rs b/src/vm/source_info/tests.rs
+index 8135839..c50b2dd 100644
+--- a/src/vm/source_info/tests.rs
++++ b/src/vm/source_info/tests.rs
+@@ -208,6 +208,68 @@ fn compact_map_matches_find_entry() {
+     }
+ }
+
++#[test]
++fn ranges_into_matches_new_and_reuses_scratch() {
++    use super::{KsMapEntry, SourceMap, SourcePath};
++
++    let mut seed = 0x9E37_79B9_u32;
++    let mut rand = move |n: u32| {
++        seed ^= seed << 13;
++        seed ^= seed >> 17;
++        seed ^= seed << 5;
++        seed % n
++    };
++
++    for len in [0usize, 1, 2, 31, 32, 33, 65, 200] {
++        let mut pc = rand(4);
++        let (mut line, mut col) = (1 + rand(50), 1 + rand(100_000));
++        let mut ranges = Vec::with_capacity(len);
++        let mut expected = Vec::new();
++        let mut last_position = None;
++        for _ in 0..len {
++            let start = pc;
++            pc += rand(40);
++            let position = if rand(7) == 0 {
++                None
++            } else {
++                line = (line as i64 + i64::from(rand(9)) - 4).max(1) as u32;
++                col = (col as i64 + i64::from(rand(4001)) - 2000).max(1) as u32;
++                Some((line, col).into())
++            };
++            ranges.push(KsMapEntry { start, end: pc, position });
++            if start < pc && last_position != Some(position) {
++                last_position = Some(position);
++                expected.push(Entry { pc: start, position });
++            }
++        }
++        let final_pc = pc + rand(5);
++        if let Some(last) = ranges.last()
++            && last.end < final_pc
++            && last_position != Some(None)
++        {
++            expected.push(Entry { pc: last.end, position: None });
++        }
++        let expected = SourceMap::new(expected.into_boxed_slice(), SourcePath::None);
++        let mut data = Vec::new();
++        let mut points = Vec::new();
++        for _ in 0..2 {
++            let actual = SourceMap::ks_from_ranges_into(
++                &ranges,
++                final_pc,
++                SourcePath::None,
++                &mut data,
++                &mut points,
++            );
++            assert_eq!(actual.entries(), expected.entries(), "len {len}");
++            assert_eq!(actual.ks_heap_bytes(), expected.ks_heap_bytes(), "len {len}");
++            let max = final_pc + 10;
++            for probe in (0..max).step_by(if len > 64 { 7 } else { 1 }) {
++                assert_eq!(actual.find(probe), expected.find(probe), "len {len} pc {probe}");
++            }
++        }
++    }
++}
++
+ #[test]
+ fn entries_into_matches_new_and_reuses_scratch() {
+     use super::{SourceMap, SourcePath};

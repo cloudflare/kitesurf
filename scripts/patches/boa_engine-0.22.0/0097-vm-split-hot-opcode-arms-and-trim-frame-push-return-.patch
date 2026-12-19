@@ -1,0 +1,814 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 18:24:33 +0000
+Subject: [PATCH] vm: split hot opcode arms and trim frame push/return overhead
+
+Split arithmetic, comparison, shift, inc/dec, relational jump and constant stores into constant-opcode helpers, reduce push capacity checks, inline small frame register fills, reuse caller register pointers on return, and skip redundant callee-slot bounds checks in invoke_at.
+---
+ src/vm/mod.rs | 663 +++++++++++++++++++++++++++++++++++---------------
+ 1 file changed, 472 insertions(+), 191 deletions(-)
+
+diff --git a/src/vm/mod.rs b/src/vm/mod.rs
+index e2b0e8b..d9e7769 100644
+--- a/src/vm/mod.rs
++++ b/src/vm/mod.rs
+@@ -1424,8 +1424,7 @@ impl Vm {
+         }
+
+         if register_count != 0 {
+-            let new_len = stack_len + register_count;
+-            self.stack.stack.resize_with(new_len, JsValue::undefined);
++            append_undefined(&mut self.stack.stack, register_count);
+         }
+
+         if needs_runnable {
+@@ -1488,8 +1487,7 @@ impl Vm {
+         }
+
+         if register_count != 0 {
+-            let new_len = stack_len + register_count;
+-            self.stack.stack.resize_with(new_len, JsValue::undefined);
++            append_undefined(&mut self.stack.stack, register_count);
+         }
+
+         if needs_runnable {
+@@ -1777,6 +1775,162 @@ fn compare_binary(opcode: Opcode, lhs: &JsValue, rhs: &JsValue) -> Option<bool>
+     Some(value)
+ }
+
++/// One arithmetic or bitwise opcode of `run_loop`, with its opcode known to the compiler so
++/// the integer and float paths fold to that single operation.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(always)]
++fn numeric_binary_arm(
++    context: &mut Context,
++    rp: usize,
++    raw: &[u8],
++    next: usize,
++    opcode: Opcode,
++) -> Option<usize> {
++    let ((dst, lhs, rhs), next_pc) =
++        <(RegisterOperand, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
++    let value = num_binary(
++        opcode,
++        context.register_at(rp, lhs.into()),
++        context.register_at(rp, rhs.into()),
++    );
++    if let Some(value) = value {
++        let next_after = if let Some(&byte) = raw.get(next_pc)
++            && (byte == Opcode::JumpIfFalse as u8 || byte == Opcode::JumpIfTrue as u8)
++        {
++            let truthy = value.to_boolean();
++            fused_conditional_jump(raw, next_pc, dst, truthy == (byte == Opcode::JumpIfTrue as u8))
++        } else {
++            next_pc
++        };
++        context.set_register_at(rp, dst.into(), value);
++        return Some(next_after);
++    }
++    if opcode == Opcode::Add && add_strings_at(context, rp, lhs, rhs, dst) {
++        return Some(next_pc);
++    }
++    None
++}
++
++/// One comparison opcode of `run_loop`, with its opcode known to the compiler.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(always)]
++fn comparison_arm(
++    context: &mut Context,
++    rp: usize,
++    raw: &[u8],
++    next: usize,
++    opcode: Opcode,
++) -> Option<usize> {
++    let ((dst, lhs, rhs), next_pc) =
++        <(RegisterOperand, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
++    let truthy = compare_binary(
++        opcode,
++        context.register_at(rp, lhs.into()),
++        context.register_at(rp, rhs.into()),
++    )?;
++    let next_after = if let Some(&byte) = raw.get(next_pc)
++        && (byte == Opcode::JumpIfFalse as u8 || byte == Opcode::JumpIfTrue as u8)
++    {
++        fused_conditional_jump(raw, next_pc, dst, truthy == (byte == Opcode::JumpIfTrue as u8))
++    } else {
++        next_pc
++    };
++    context.set_register_at(rp, dst.into(), JsValue::from(truthy));
++    Some(next_after)
++}
++
++/// One shift opcode of `run_loop`, with its opcode known to the compiler.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(always)]
++fn shift_arm(
++    context: &mut Context,
++    rp: usize,
++    raw: &[u8],
++    next: usize,
++    opcode: Opcode,
++) -> Option<usize> {
++    let ((dst, lhs, rhs), next_pc) =
++        <(RegisterOperand, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
++    let x = context.register_at(rp, lhs.into());
++    let y = context.register_at(rp, rhs.into());
++    let value = match opcode {
++        Opcode::ShiftLeft => x.shl_fast(y),
++        Opcode::ShiftRight => x.shr_fast(y),
++        _ => x.ushr_fast(y),
++    }?;
++    let next_after = if let Some(&byte) = raw.get(next_pc)
++        && (byte == Opcode::JumpIfFalse as u8 || byte == Opcode::JumpIfTrue as u8)
++    {
++        let truthy = value.to_boolean();
++        fused_conditional_jump(raw, next_pc, dst, truthy == (byte == Opcode::JumpIfTrue as u8))
++    } else {
++        next_pc
++    };
++    context.set_register_at(rp, dst.into(), value);
++    Some(next_after)
++}
++
++/// One `Inc`/`Dec` opcode of `run_loop`, folding the step direction and following jump.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(always)]
++fn inc_dec_arm(
++    context: &mut Context,
++    rp: usize,
++    raw: &[u8],
++    next: usize,
++    increment: bool,
++) -> Option<usize> {
++    let ((dst, src), next_pc) =
++        <(RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
++    let value = context.register_at(rp, src.into());
++    let result = if let Some(value) = value.as_integer32() {
++        let next = if increment {
++            value.checked_add(1)
++        } else {
++            value.checked_sub(1)
++        };
++        next.map(JsValue::from)
++    } else {
++        value.as_number().map(|value| {
++            JsValue::from(if increment { value + 1.0 } else { value - 1.0 })
++        })
++    };
++    let value = result?;
++    context.set_register_at(rp, dst.into(), value);
++    if raw.get(next_pc) == Some(&(Opcode::Jump as u8)) {
++        let (address, _) = <Address as SafeDecode>::safe_decode(raw, next_pc + 1);
++        return Some(u32::from(address) as usize);
++    }
++    Some(next_pc)
++}
++
++/// One relational jump opcode of `run_loop`, with its opcode known to the compiler.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(always)]
++fn relational_jump_arm(
++    context: &Context,
++    rp: usize,
++    raw: &[u8],
++    next: usize,
++    opcode: Opcode,
++) -> Option<usize> {
++    let ((address, lhs, rhs), next_pc) =
++        <(Address, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(raw, next);
++    let lhs = context.register_at(rp, lhs.into());
++    let rhs = context.register_at(rp, rhs.into());
++    let result = match opcode {
++        Opcode::JumpIfNotLessThan => lhs.lt_fast(rhs),
++        Opcode::JumpIfNotLessThanOrEqual => lhs.le_fast(rhs),
++        Opcode::JumpIfNotGreaterThan => lhs.gt_fast(rhs),
++        _ => lhs.ge_fast(rhs),
++    }?;
++    Some(if result {
++        next_pc
++    } else {
++        u32::from(address) as usize
++    })
++}
++
+ /// The declarative-environment read `GetName` and `GetNameAndLocator` share, or `None` when
+ /// the handler has to run: `find_runtime_binding` returns early only when the tip is a plain
+ /// declarative environment and the binding is not deleted, `get_binding_live` only still has
+@@ -2749,25 +2903,19 @@ fn invoke_at(
+     else {
+         return run_invoke_slow(context, pc, bytes, opcode);
+     };
+-    if !context
+-        .vm
+-        .stack
+-        .stack
+-        .get(callee_index)
+-        .is_some_and(JsValue::is_object)
+-    {
++    let Some(callee_value) = context.vm.stack.stack.get(callee_index) else {
++        return run_invoke_slow(context, pc, bytes, opcode);
++    };
++    if !callee_value.is_object() {
+         return run_invoke_slow(context, pc, bytes, opcode);
+     }
+     match opcode {
+         Opcode::Call => {
+-            // The handler sets `pc` to the next instruction before running its operation;
+-            // `handle_error` locates a throw from it.
+-            context.vm.frame_mut().pc = next_pc as u32;
+             // Classify by the vtable `[[Call]]` slot: an ordinary JS callee needs no
+             // borrow or native downcast, and a native callee borrows once.
+             const ORDINARY: u8 = 1;
+             const NATIVE: u8 = 2;
+-            let (kind, callee_addr) = context.vm.stack.stack[callee_index]
++            let (kind, callee_addr) = callee_value
+                 .with_object(|callee| {
+                     let call = callee.vtable().__call__;
+                     if std::ptr::fn_addr_eq(
+@@ -2795,6 +2943,9 @@ fn invoke_at(
+                     }
+                 })
+                 .unwrap_or((0, 0));
++            // The handler sets `pc` to the next instruction before running its operation;
++            // `handle_error` locates a throw from it.
++            context.vm.frame_mut().pc = next_pc as u32;
+             if kind == ORDINARY {
+                 let cached = if context.vm.call_cache.is_armed() {
+                     crate::builtins::function::try_cached_call(
+@@ -4402,6 +4553,40 @@ fn push_one(context: &mut Context, value: JsValue) {
+     }
+ }
+
++/// Pushes two values with one capacity check, as a method call's receiver and callee do.
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[inline(always)]
++fn push_two(context: &mut Context, first: JsValue, second: JsValue) {
++    let stack = &mut context.vm.stack.stack;
++    if stack.capacity() - stack.len() >= 2 {
++        stack.push(first);
++        stack.push(second);
++    } else {
++        stack_push_two_slow(stack, first, second);
++    }
++}
++
++#[cfg(not(any(feature = "fuzz", feature = "trace")))]
++#[cold]
++#[inline(never)]
++fn stack_push_two_slow(stack: &mut Vec<JsValue>, first: JsValue, second: JsValue) {
++    stack.push(first);
++    stack.push(second);
++}
++
++/// Appends `count` `undefined` register slots, inlining the common small frame.
++#[inline]
++fn append_undefined(stack: &mut Vec<JsValue>, count: usize) {
++    if count < 8 {
++        for _ in 0..count {
++            stack.push(JsValue::undefined());
++        }
++        return;
++    }
++    let new_len = stack.len() + count;
++    stack.resize_with(new_len, JsValue::undefined);
++}
++
+ /// Finishes a named load, folding an adjacent `PushFromRegister` (an argument or the
+ /// receiver-and-callee pair of a method call) into the same dispatch step.
+ #[cfg(not(any(feature = "fuzz", feature = "trace")))]
+@@ -4417,8 +4602,8 @@ fn finish_get_property_result(
+ ) -> usize {
+     let (src, after) = <RegisterOperand as SafeDecode>::safe_decode(raw, next_pc + 1);
+     if u32::from(src) == u32::from(dst) {
++        let pushed = result.clone();
+         context.set_register_at(rp, dst.into(), result);
+-        let pushed = context.register_at(rp, dst.into()).clone();
+         push_one(context, pushed);
+         return after;
+     }
+@@ -4428,11 +4613,10 @@ fn finish_get_property_result(
+     {
+         let (src2, after2) = <RegisterOperand as SafeDecode>::safe_decode(raw, after + 1);
+         if u32::from(src2) == u32::from(dst) {
+-            context.set_register_at(rp, dst.into(), result);
++            let method = result.clone();
+             let this = context.register_at(rp, value.into()).clone();
+-            let method = context.register_at(rp, dst.into()).clone();
+-            push_one(context, this);
+-            push_one(context, method);
++            context.set_register_at(rp, dst.into(), result);
++            push_two(context, this, method);
+             return after2;
+         }
+     }
+@@ -5436,22 +5620,23 @@ fn finish_return(context: &mut Context, fp: usize, result: JsValue, code: &CodeB
+     vm.frames.truncate(len - 1);
+     // Consume a caller PopIntoRegister or Pop in the return path so a value-returning call
+     // does not reload the caller for a separate pop dispatch.
+-    let action = {
++    let (action, rp) = {
+         let frame = context.vm.frame();
+         let pc = frame.pc as usize;
++        let rp = frame.rp as usize;
+         let bytes = frame.code_block.bytecode.bytes();
+-        match bytes.get(pc).copied() {
++        let action = match bytes.get(pc).copied() {
+             Some(byte) if byte == Opcode::PopIntoRegister as u8 => {
+                 let (dst, next) = <RegisterOperand as SafeDecode>::safe_decode(bytes, pc + 1);
+                 Some((Some(dst), next))
+             }
+             Some(byte) if byte == Opcode::Pop as u8 => Some((None, pc + 1)),
+             _ => None,
+-        }
++        };
++        (action, rp)
+     };
+     match action {
+         Some((Some(dst), next)) => {
+-            let rp = context.vm.frame().rp as usize;
+             context.vm.frame_mut().pc = next as u32;
+             context.set_register_at(rp, dst.into(), result);
+         }
+@@ -7373,30 +7558,57 @@ impl Context {
+                                 continue 'inner;
+                             }
+                         }
+-                        Opcode::JumpIfNotLessThan
+-                        | Opcode::JumpIfNotLessThanOrEqual
+-                        | Opcode::JumpIfNotGreaterThan
+-                        | Opcode::JumpIfNotGreaterThanOrEqual => {
+-                            let ((address, lhs, rhs), next_pc) =
+-                                <(Address, RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(
+-                                    raw, next,
+-                                );
+-                            let lhs = self.register_at(rp, lhs.into());
+-                            let rhs = self.register_at(rp, rhs.into());
+-                            let result = match opcode {
+-                                Opcode::JumpIfNotLessThan => lhs.lt_fast(rhs),
+-                                Opcode::JumpIfNotLessThanOrEqual => lhs.le_fast(rhs),
+-                                Opcode::JumpIfNotGreaterThan => lhs.gt_fast(rhs),
+-                                _ => lhs.ge_fast(rhs),
++                        Opcode::JumpIfNotLessThan => {
++                            let Some(next_pc) = relational_jump_arm(
++                                self,
++                                rp,
++                                raw,
++                                next,
++                                Opcode::JumpIfNotLessThan,
++                            ) else {
++                                break 'fast;
+                             };
+-                            if let Some(taken) = result {
+-                                pc = if taken {
+-                                    next_pc
+-                                } else {
+-                                    address.as_u32() as usize
+-                                };
+-                                continue 'inner;
+-                            }
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::JumpIfNotLessThanOrEqual => {
++                            let Some(next_pc) = relational_jump_arm(
++                                self,
++                                rp,
++                                raw,
++                                next,
++                                Opcode::JumpIfNotLessThanOrEqual,
++                            ) else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::JumpIfNotGreaterThan => {
++                            let Some(next_pc) = relational_jump_arm(
++                                self,
++                                rp,
++                                raw,
++                                next,
++                                Opcode::JumpIfNotGreaterThan,
++                            ) else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::JumpIfNotGreaterThanOrEqual => {
++                            let Some(next_pc) = relational_jump_arm(
++                                self,
++                                rp,
++                                raw,
++                                next,
++                                Opcode::JumpIfNotGreaterThanOrEqual,
++                            ) else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
+                         }
+                         Opcode::JumpIfNotEqual => {
+                             let ((address, lhs, rhs), next_pc) = <(
+@@ -7470,11 +7682,34 @@ impl Context {
+                             pc = store_double(self, rp, raw, next);
+                             continue 'inner;
+                         }
+-                        Opcode::ShiftLeft
+-                        | Opcode::ShiftRight
+-                        | Opcode::UnsignedShiftRight
+-                        | Opcode::Eq
+-                        | Opcode::NotEq => {
++                        Opcode::ShiftLeft => {
++                            let Some(next_pc) =
++                                shift_arm(self, rp, raw, next, Opcode::ShiftLeft)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::ShiftRight => {
++                            let Some(next_pc) =
++                                shift_arm(self, rp, raw, next, Opcode::ShiftRight)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::UnsignedShiftRight => {
++                            let Some(next_pc) =
++                                shift_arm(self, rp, raw, next, Opcode::UnsignedShiftRight)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::Eq | Opcode::NotEq => {
+                             let ((dst, lhs, rhs), next_pc) = <(
+                                 RegisterOperand,
+                                 RegisterOperand,
+@@ -7484,32 +7719,24 @@ impl Context {
+                             );
+                             let x = self.register_at(rp, lhs.into());
+                             let y = self.register_at(rp, rhs.into());
+-                            let value = match opcode {
+-                                Opcode::ShiftLeft => x.shl_fast(y),
+-                                Opcode::ShiftRight => x.shr_fast(y),
+-                                Opcode::UnsignedShiftRight => x.ushr_fast(y),
+-                                Opcode::Eq | Opcode::NotEq
+-                                    if x.is_null_or_undefined() || y.is_null_or_undefined() =>
+-                                {
+-                                    let other = if x.is_null_or_undefined() { y } else { x };
+-                                    let equal = other.is_null_or_undefined();
+-                                    #[cfg(feature = "annex-b")]
+-                                    let equal = equal
+-                                        || other
+-                                            .with_object(|o| {
+-                                                o.is::<crate::builtins::is_html_dda::IsHTMLDDA>()
+-                                            })
+-                                            .unwrap_or(false);
+-                                    Some(JsValue::from(equal == matches!(opcode, Opcode::Eq)))
+-                                }
+-                                Opcode::Eq | Opcode::NotEq
+-                                    if x.is_object() && y.is_object() =>
+-                                {
+-                                    let equal = objects_equal(x, y);
+-                                    Some(JsValue::from(equal == matches!(opcode, Opcode::Eq)))
+-                                }
+-                                Opcode::Eq => x.equals_fast(y),
+-                                _ => x.not_equals_fast(y),
++                            let value = if x.is_null_or_undefined() || y.is_null_or_undefined() {
++                                let other = if x.is_null_or_undefined() { y } else { x };
++                                let equal = other.is_null_or_undefined();
++                                #[cfg(feature = "annex-b")]
++                                let equal = equal
++                                    || other
++                                        .with_object(|o| {
++                                            o.is::<crate::builtins::is_html_dda::IsHTMLDDA>()
++                                        })
++                                        .unwrap_or(false);
++                                Some(JsValue::from(equal == matches!(opcode, Opcode::Eq)))
++                            } else if x.is_object() && y.is_object() {
++                                let equal = objects_equal(x, y);
++                                Some(JsValue::from(equal == matches!(opcode, Opcode::Eq)))
++                            } else if matches!(opcode, Opcode::Eq) {
++                                x.equals_fast(y)
++                            } else {
++                                x.not_equals_fast(y)
+                             };
+                             if let Some(value) = value {
+                                 let next_after = if let Some(&byte) = raw.get(next_pc)
+@@ -7894,24 +8121,42 @@ impl Context {
+                             };
+                             continue 'inner;
+                         }
+-                        Opcode::StoreUndefined
+-                        | Opcode::StoreNull
+-                        | Opcode::StoreTrue
+-                        | Opcode::StoreFalse
+-                        | Opcode::StoreZero
+-                        | Opcode::StoreOne
+-                        | Opcode::StoreNan
++                        Opcode::StoreZero | Opcode::StoreOne => {
++                            let (dst, next_pc) =
++                                <RegisterOperand as SafeDecode>::safe_decode(raw, next);
++                            let value = JsValue::from(i32::from(opcode == Opcode::StoreOne));
++                            self.set_register_at(rp, dst.into(), value);
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::StoreTrue | Opcode::StoreFalse => {
++                            let (dst, next_pc) =
++                                <RegisterOperand as SafeDecode>::safe_decode(raw, next);
++                            let value = JsValue::from(opcode == Opcode::StoreTrue);
++                            self.set_register_at(rp, dst.into(), value);
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::StoreNull => {
++                            let (dst, next_pc) =
++                                <RegisterOperand as SafeDecode>::safe_decode(raw, next);
++                            self.set_register_at(rp, dst.into(), JsValue::null());
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::StoreUndefined => {
++                            let (dst, next_pc) =
++                                <RegisterOperand as SafeDecode>::safe_decode(raw, next);
++                            self.set_register_at(rp, dst.into(), JsValue::undefined());
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::StoreNan
+                         | Opcode::StorePositiveInfinity
+                         | Opcode::StoreNegativeInfinity => {
+                             let (dst, next_pc) =
+                                 <RegisterOperand as SafeDecode>::safe_decode(raw, next);
+                             let value = match opcode {
+-                                Opcode::StoreUndefined => JsValue::undefined(),
+-                                Opcode::StoreNull => JsValue::null(),
+-                                Opcode::StoreTrue => JsValue::from(true),
+-                                Opcode::StoreFalse => JsValue::from(false),
+-                                Opcode::StoreZero => JsValue::from(0),
+-                                Opcode::StoreOne => JsValue::from(1),
+                                 Opcode::StoreNan => JsValue::nan(),
+                                 Opcode::StorePositiveInfinity => JsValue::positive_infinity(),
+                                 _ => JsValue::negative_infinity(),
+@@ -7971,78 +8216,133 @@ impl Context {
+                         // Integer and `f64` arithmetic, with no operand clone and no
+                         // `ToPrimitive`; a string, bigint or object operand falls through to the
+                         // handler, which produces the same result through the full operation.
+-                        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Mod
+-                        | Opcode::BitAnd | Opcode::BitOr | Opcode::BitXor => {
+-                            let ((dst, lhs, rhs), next_pc) = <(
+-                                RegisterOperand,
+-                                RegisterOperand,
+-                                RegisterOperand,
+-                            ) as SafeDecode>::safe_decode(
+-                                raw, next
+-                            );
+-                            let value = num_binary(
+-                                opcode,
+-                                self.register_at(rp, lhs.into()),
+-                                self.register_at(rp, rhs.into()),
+-                            );
+-                            if let Some(value) = value {
+-                                let next_after = if let Some(&byte) = raw.get(next_pc)
+-                                    && (byte == Opcode::JumpIfFalse as u8
+-                                        || byte == Opcode::JumpIfTrue as u8)
+-                                {
+-                                    let truthy = value.to_boolean();
+-                                    fused_conditional_jump(
+-                                        raw,
+-                                        next_pc,
+-                                        dst,
+-                                        truthy == (byte == Opcode::JumpIfTrue as u8),
+-                                    )
+-                                } else {
+-                                    next_pc
+-                                };
+-                                self.set_register_at(rp, dst.into(), value);
+-                                pc = next_after;
+-                                continue 'inner;
+-                            }
+-                            if opcode == Opcode::Add && add_strings_at(self, rp, lhs, rhs, dst) {
+-                                pc = next_pc;
+-                                continue 'inner;
+-                            }
++                        Opcode::Add => {
++                            let Some(next_pc) =
++                                numeric_binary_arm(self, rp, raw, next, Opcode::Add)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::Sub => {
++                            let Some(next_pc) =
++                                numeric_binary_arm(self, rp, raw, next, Opcode::Sub)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::Mul => {
++                            let Some(next_pc) =
++                                numeric_binary_arm(self, rp, raw, next, Opcode::Mul)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::Div => {
++                            let Some(next_pc) =
++                                numeric_binary_arm(self, rp, raw, next, Opcode::Div)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::Mod => {
++                            let Some(next_pc) =
++                                numeric_binary_arm(self, rp, raw, next, Opcode::Mod)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::BitAnd => {
++                            let Some(next_pc) =
++                                numeric_binary_arm(self, rp, raw, next, Opcode::BitAnd)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::BitOr => {
++                            let Some(next_pc) =
++                                numeric_binary_arm(self, rp, raw, next, Opcode::BitOr)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::BitXor => {
++                            let Some(next_pc) =
++                                numeric_binary_arm(self, rp, raw, next, Opcode::BitXor)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
+                         }
+                         // Comparison results stay a bool until the register write, so a following
+                         // conditional jump tests it without converting through `JsValue`.
+-                        Opcode::LessThan | Opcode::GreaterThan | Opcode::LessThanOrEq
+-                        | Opcode::GreaterThanOrEq | Opcode::StrictEq | Opcode::StrictNotEq => {
+-                            let ((dst, lhs, rhs), next_pc) = <(
+-                                RegisterOperand,
+-                                RegisterOperand,
+-                                RegisterOperand,
+-                            ) as SafeDecode>::safe_decode(
+-                                raw, next
+-                            );
+-                            let value = compare_binary(
+-                                opcode,
+-                                self.register_at(rp, lhs.into()),
+-                                self.register_at(rp, rhs.into()),
+-                            );
+-                            if let Some(truthy) = value {
+-                                let next_after = if let Some(&byte) = raw.get(next_pc)
+-                                    && (byte == Opcode::JumpIfFalse as u8
+-                                        || byte == Opcode::JumpIfTrue as u8)
+-                                {
+-                                    fused_conditional_jump(
+-                                        raw,
+-                                        next_pc,
+-                                        dst,
+-                                        truthy == (byte == Opcode::JumpIfTrue as u8),
+-                                    )
+-                                } else {
+-                                    next_pc
+-                                };
+-                                self.set_register_at(rp, dst.into(), JsValue::from(truthy));
+-                                pc = next_after;
+-                                continue 'inner;
+-                            }
++                        Opcode::LessThan => {
++                            let Some(next_pc) =
++                                comparison_arm(self, rp, raw, next, Opcode::LessThan)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::GreaterThan => {
++                            let Some(next_pc) =
++                                comparison_arm(self, rp, raw, next, Opcode::GreaterThan)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::LessThanOrEq => {
++                            let Some(next_pc) =
++                                comparison_arm(self, rp, raw, next, Opcode::LessThanOrEq)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::GreaterThanOrEq => {
++                            let Some(next_pc) =
++                                comparison_arm(self, rp, raw, next, Opcode::GreaterThanOrEq)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::StrictEq => {
++                            let Some(next_pc) =
++                                comparison_arm(self, rp, raw, next, Opcode::StrictEq)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::StrictNotEq => {
++                            let Some(next_pc) =
++                                comparison_arm(self, rp, raw, next, Opcode::StrictNotEq)
++                            else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
+                         }
+                         Opcode::In => {
+                             let ((dst, lhs, rhs), next_pc) = <(
+@@ -8117,38 +8417,19 @@ impl Context {
+                                 continue 'inner;
+                             }
+                         }
+-                        Opcode::Inc | Opcode::Dec => {
+-                            let ((dst, src), next_pc) =
+-                                <(RegisterOperand, RegisterOperand) as SafeDecode>::safe_decode(
+-                                    raw, next,
+-                                );
+-                            let value = self.register_at(rp, src.into());
+-                            let result = if let Some(value) = value.as_integer32() {
+-                                let result = if matches!(opcode, Opcode::Inc) {
+-                                    value.checked_add(1)
+-                                } else {
+-                                    value.checked_sub(1)
+-                                };
+-                                result.map(JsValue::from)
+-                            } else {
+-                                value.as_number().map(|value| {
+-                                    JsValue::from(if matches!(opcode, Opcode::Inc) {
+-                                        value + 1.0
+-                                    } else {
+-                                        value - 1.0
+-                                    })
+-                                })
++                        Opcode::Inc => {
++                            let Some(next_pc) = inc_dec_arm(self, rp, raw, next, true) else {
++                                break 'fast;
+                             };
+-                            if let Some(value) = result {
+-                                self.set_register_at(rp, dst.into(), value);
+-                                pc = next_pc;
+-                                if raw.get(next_pc) == Some(&(Opcode::Jump as u8)) {
+-                                    let (address, _) =
+-                                        <Address as SafeDecode>::safe_decode(raw, next_pc + 1);
+-                                    pc = u32::from(address) as usize;
+-                                }
+-                                continue 'inner;
+-                            }
++                            pc = next_pc;
++                            continue 'inner;
++                        }
++                        Opcode::Dec => {
++                            let Some(next_pc) = inc_dec_arm(self, rp, raw, next, false) else {
++                                break 'fast;
++                            };
++                            pc = next_pc;
++                            continue 'inner;
+                         }
+                         // Unary `-` on a number, which is `to_numeric`'s fast path without the
+                         // `Numeric` wrapping: `-0` stays `-0.0`, `i32::MIN` negates as a `f64`

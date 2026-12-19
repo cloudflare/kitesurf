@@ -1,0 +1,633 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 19 Dec 2026 18:30:52 +0000
+Subject: [PATCH] value: streamline nan-box operations, conversions and
+ equality hash
+
+Add tag-only number checks, inline common string clone/drop from the heap path, avoid JsVariant/handle clones in conversions and unary neg, add strict equality integer fast path, and keep SameValueZero hash/equality consistent for signed zero.
+---
+ src/symbol.rs                |   2 +-
+ src/value/equality.rs        |  13 ++-
+ src/value/hash.rs            |  11 ++-
+ src/value/inner/nan_boxed.rs |  36 +++++---
+ src/value/mod.rs             | 161 ++++++++++++++++++++---------------
+ src/value/operations.rs      |  50 ++++++++---
+ src/value/tests.rs           | 147 ++++++++++++++++++++++++++++++++
+ 7 files changed, 317 insertions(+), 103 deletions(-)
+
+diff --git a/src/symbol.rs b/src/symbol.rs
+index 3db2da3..4e9cb61 100644
+--- a/src/symbol.rs
++++ b/src/symbol.rs
+@@ -176,7 +176,7 @@ impl JsSymbol {
+         let hash = get_id()?;
+         let arc = Arc::new(RawJsSymbol {
+             hash,
+-            description: description.map(|s| s.iter().collect::<Vec<_>>().into_boxed_slice()),
++            description: description.map(|s| s.to_vec().into_boxed_slice()),
+         });
+
+         Some(Self {
+diff --git a/src/value/equality.rs b/src/value/equality.rs
+index 76d6e6e..6a0d3d8 100644
+--- a/src/value/equality.rs
++++ b/src/value/equality.rs
+@@ -47,10 +47,15 @@ impl JsValue {
+         match ty {
+             // 2. If Type(x) is Number or BigInt, then
+             //    a. Return ! Type(x)::equal(x, y).
+-            Type::Number => match (self.as_number(), other.as_number()) {
+-                (Some(x), Some(y)) => Number::equal(x, y),
+-                _ => false,
+-            },
++            Type::Number => {
++                if let (Some(x), Some(y)) = (self.as_integer32(), other.as_integer32()) {
++                    return x == y;
++                }
++                match (self.as_number(), other.as_number()) {
++                    (Some(x), Some(y)) => Number::equal(x, y),
++                    _ => false,
++                }
++            }
+             Type::BigInt | Type::Symbol => strict_equals_heap_value(self, other),
+
+             // Null has to be handled specially because "typeof null" returns object and if we
+diff --git a/src/value/hash.rs b/src/value/hash.rs
+index 7cd35fc..91b4f1f 100644
+--- a/src/value/hash.rs
++++ b/src/value/hash.rs
+@@ -22,7 +22,7 @@ struct RationalHashable(f64);
+ impl PartialEq for RationalHashable {
+     #[inline]
+     fn eq(&self, other: &Self) -> bool {
+-        Number::same_value(self.0, other.0)
++        Number::same_value_zero(self.0, other.0)
+     }
+ }
+
+@@ -30,7 +30,14 @@ impl Eq for RationalHashable {}
+
+ impl Hash for RationalHashable {
+     fn hash<H: Hasher>(&self, state: &mut H) {
+-        self.0.to_bits().hash(state);
++        // `JsValue` equality is SameValueZero, so `-0` hashes like `+0`.
++        let bits = self.0.to_bits();
++        let bits = if bits == (-0.0f64).to_bits() {
++            0
++        } else {
++            bits
++        };
++        bits.hash(state);
+     }
+ }
+
+diff --git a/src/value/inner/nan_boxed.rs b/src/value/inner/nan_boxed.rs
+index 5f43f04..4f43937 100644
+--- a/src/value/inner/nan_boxed.rs
++++ b/src/value/inner/nan_boxed.rs
+@@ -814,6 +814,20 @@ impl NanBoxedValue {
+         }
+     }
+
++    /// Returns true if a value is a 32-bits integer or a 64-bits float.
++    #[must_use]
++    #[inline(always)]
++    pub(crate) fn is_number(&self) -> bool {
++        #[cfg(target_pointer_width = "32")]
++        {
++            (self.half & bits::HALF_MASK_KIND) <= bits::HALF_INT32
++        }
++        #[cfg(not(target_pointer_width = "32"))]
++        {
++            bits::kind(self.value()) <= bits::KIND_INT32
++        }
++    }
++
+     /// Returns true if a value is a 32-bits integer.
+     #[must_use]
+     #[inline(always)]
+@@ -909,13 +923,14 @@ impl NanBoxedValue {
+         }
+         #[cfg(not(target_pointer_width = "32"))]
+         {
+-            match bits::kind(self.value()) {
++            let value = self.value();
++            match bits::kind(value) {
+                 bits::KIND_OBJECT => Type::Object,
+                 bits::KIND_STRING => Type::String,
+                 bits::KIND_SYMBOL => Type::Symbol,
+                 bits::KIND_BIGINT => Type::BigInt,
+                 bits::KIND_BOOLEAN => Type::Boolean,
+-                bits::KIND_OTHER => match self.value() {
++                bits::KIND_OTHER => match value {
+                     bits::VALUE_NULL => Type::Null,
+                     _ => Type::Undefined,
+                 },
+@@ -1322,12 +1337,8 @@ impl Drop for NanBoxedValue {
+ }
+
+ /// Clones the string, symbol or bigint `val` points at, which is what gives the copy its
+-/// reference.
+-///
+-/// Out of line: these are the heap kinds an object tag already ruled out, and strings are
+-/// the hot case. The string path keeps the reference in a register and bumps the refcount
+-/// inline, so the frame has no addressable `JsString` slot.
+-#[inline(never)]
++/// reference. Inlined so string copies skip a call; symbols and bigints stay out of line.
++#[inline(always)]
+ fn clone_non_object_heap(val: &NanBoxedValue, kind: HeapKind) {
+     if kind == KIND_STRING {
+         // SAFETY: the tag says this is a string, and the copy below keeps it alive.
+@@ -1353,12 +1364,9 @@ fn clone_rare_heap(val: &NanBoxedValue, kind: HeapKind) {
+     }
+ }
+
+-/// Drops the string, symbol or bigint `val` points at.
+-///
+-/// Out of line: these are the heap kinds an object tag already ruled out, and strings are
+-/// the hot case. The string path keeps the reference in a register and decrements the
+-/// refcount inline, so the frame has no addressable `JsString` slot.
+-#[inline(never)]
++/// Drops the string, symbol or bigint `val` points at. Inlined so string drops skip a call;
++/// symbols and bigints stay out of line.
++#[inline(always)]
+ fn drop_non_object_heap(val: &NanBoxedValue, kind: HeapKind) {
+     if kind == KIND_STRING {
+         // SAFETY: the tag says this is a string, and nothing reads this value again.
+diff --git a/src/value/mod.rs b/src/value/mod.rs
+index ab5257c..24ef123 100644
+--- a/src/value/mod.rs
++++ b/src/value/mod.rs
+@@ -775,7 +775,7 @@ impl JsValue {
+     #[inline]
+     #[must_use]
+     pub fn is_number(&self) -> bool {
+-        self.0.is_integer32() || self.0.is_float64()
++        self.0.is_number()
+     }
+
+     /// Returns the value as a 32-bit integer if it is stored as one, without the float
+@@ -990,8 +990,8 @@ impl JsValue {
+     ) -> JsResult<Self> {
+         // 1. Assert: input is an ECMAScript language value. (always a value not need to check)
+         // 2. If Type(input) is Object, then
+-        if let Some(o) = self.as_object() {
+-            return o.to_primitive(context, preferred_type);
++        if let Some(result) = self.with_object(|o| o.to_primitive(context, preferred_type)) {
++            return result;
+         }
+
+         // 3. Return input.
+@@ -1005,14 +1005,11 @@ impl JsValue {
+     ///
+     /// [spec]: https://tc39.es/ecma262/#sec-tobigint
+     pub fn to_bigint(&self, context: &mut Context) -> JsResult<JsBigInt> {
+-        match self.variant() {
+-            JsVariant::Null => Err(JsNativeError::typ()
+-                .with_message("cannot convert null to a BigInt")
+-                .into()),
+-            JsVariant::Undefined => Err(JsNativeError::typ()
+-                .with_message("cannot convert undefined to a BigInt")
+-                .into()),
+-            JsVariant::String(string) => JsBigInt::from_js_string(&string).map_or_else(
++        if let Some(bigint) = self.as_bigint() {
++            return Ok(bigint);
++        }
++        if let Some(result) = self.with_string(|string| {
++            JsBigInt::from_js_string(string).map_or_else(
+                 || {
+                     Err(JsNativeError::syntax()
+                         .with_message(format!(
+@@ -1022,19 +1019,34 @@ impl JsValue {
+                         .into())
+                 },
+                 Ok,
+-            ),
+-            JsVariant::Boolean(true) => Ok(JsBigInt::one()),
+-            JsVariant::Boolean(false) => Ok(JsBigInt::zero()),
+-            JsVariant::Integer32(_) | JsVariant::Float64(_) => Err(JsNativeError::typ()
++            )
++        }) {
++            return result;
++        }
++        if self.is_object() {
++            return self.to_primitive(context, PreferredType::Number)?.to_bigint(context);
++        }
++        match self.get_type() {
++            Type::Null => Err(JsNativeError::typ()
++                .with_message("cannot convert null to a BigInt")
++                .into()),
++            Type::Undefined => Err(JsNativeError::typ()
++                .with_message("cannot convert undefined to a BigInt")
++                .into()),
++            Type::Boolean => Ok(if self.as_boolean() == Some(true) {
++                JsBigInt::one()
++            } else {
++                JsBigInt::zero()
++            }),
++            Type::Number => Err(JsNativeError::typ()
+                 .with_message("cannot convert Number to a BigInt")
+                 .into()),
+-            JsVariant::BigInt(b) => Ok(b),
+-            JsVariant::Object(o) => o
+-                .to_primitive(context, PreferredType::Number)?
+-                .to_bigint(context),
+-            JsVariant::Symbol(_) => Err(JsNativeError::typ()
++            Type::Symbol => Err(JsNativeError::typ()
+                 .with_message("cannot convert Symbol to a BigInt")
+                 .into()),
++            Type::BigInt | Type::String | Type::Object => {
++                unreachable!("handled before type dispatch")
++            }
+         }
+     }
+
+@@ -1083,6 +1095,16 @@ impl JsValue {
+     #[cold]
+     #[inline(never)]
+     fn to_string_slow(&self, context: &mut Context) -> JsResult<JsString> {
++        if self.is_object() {
++            return self
++                .to_primitive(context, PreferredType::String)?
++                .to_string(context);
++        }
++        if self.is_symbol() {
++            return Err(JsNativeError::typ()
++                .with_message("can't convert symbol to string")
++                .into());
++        }
+         match self.variant() {
+             JsVariant::Null => Ok(js_string!("null")),
+             JsVariant::Undefined => Ok(js_string!("undefined")),
+@@ -1094,13 +1116,10 @@ impl JsValue {
+             }),
+             JsVariant::Integer32(integer) => Ok(i32_to_js_string(integer)),
+             JsVariant::String(string) => Ok(string),
+-            JsVariant::Symbol(_) => Err(JsNativeError::typ()
+-                .with_message("can't convert symbol to string")
+-                .into()),
+             JsVariant::BigInt(bigint) => Ok(bigint_to_js_string(&bigint)),
+-            JsVariant::Object(o) => o
+-                .to_primitive(context, PreferredType::String)?
+-                .to_string(context),
++            JsVariant::Symbol(_) | JsVariant::Object(_) => {
++                unreachable!("handled before variant dispatch")
++            }
+         }
+     }
+
+@@ -1110,17 +1129,10 @@ impl JsValue {
+     ///
+     /// See: <https://tc39.es/ecma262/#sec-toobject>
+     pub fn to_object(&self, context: &mut Context) -> JsResult<JsObject> {
+-        match self.variant() {
+-            JsVariant::Object(jsobject) => Ok(jsobject),
+-            JsVariant::Undefined
+-            | JsVariant::Null
+-            | JsVariant::Boolean(_)
+-            | JsVariant::Integer32(_)
+-            | JsVariant::Float64(_)
+-            | JsVariant::String(_)
+-            | JsVariant::Symbol(_)
+-            | JsVariant::BigInt(_) => self.to_object_primitive(context),
++        if let Some(object) = self.as_object() {
++            return Ok(object);
+         }
++        self.to_object_primitive(context)
+     }
+
+     /// Boxes a primitive or throws for `null`/`undefined`, out of line so `to_object` stays a
+@@ -1168,17 +1180,18 @@ impl JsValue {
+     }
+
+     pub(crate) fn base_class(&self, context: &Context) -> JsResult<JsObject> {
++        if let Some(object) = self.with_object(JsObject::clone) {
++            return Ok(object);
++        }
+         let constructors = context.intrinsics().constructors();
+-        match self.variant() {
+-            JsVariant::Undefined | JsVariant::Null => Err(null_to_object_error(context)),
+-            JsVariant::Boolean(_) => Ok(constructors.boolean().prototype()),
+-            JsVariant::Integer32(_) | JsVariant::Float64(_) => {
+-                Ok(constructors.number().prototype())
+-            }
+-            JsVariant::String(_) => Ok(constructors.string().prototype()),
+-            JsVariant::Symbol(_) => Ok(constructors.symbol().prototype()),
+-            JsVariant::BigInt(_) => Ok(constructors.bigint().prototype()),
+-            JsVariant::Object(object) => Ok(object.clone()),
++        match self.get_type() {
++            Type::Undefined | Type::Null => Err(null_to_object_error(context)),
++            Type::Boolean => Ok(constructors.boolean().prototype()),
++            Type::Number => Ok(constructors.number().prototype()),
++            Type::String => Ok(constructors.string().prototype()),
++            Type::Symbol => Ok(constructors.symbol().prototype()),
++            Type::BigInt => Ok(constructors.bigint().prototype()),
++            Type::Object => unreachable!("handled before type dispatch"),
+         }
+     }
+
+@@ -1205,6 +1218,9 @@ impl JsValue {
+     #[cold]
+     #[inline(never)]
+     fn to_property_key_slow(&self, context: &mut Context) -> JsResult<PropertyKey> {
++        if let Some(result) = self.with_object(|object| object_to_property_key(object, context)) {
++            return result;
++        }
+         match self.variant() {
+             // We also inline the call to `to_string`, removing the
+             // double match against `self.variant()`.
+@@ -1214,12 +1230,10 @@ impl JsValue {
+             JsVariant::Boolean(true) => Ok(js_string!("true").into()),
+             JsVariant::Boolean(false) => Ok(js_string!("false").into()),
+             JsVariant::BigInt(bigint) => Ok(bigint_to_js_string(&bigint).into()),
+-
+-            // slow path
+-            // Cannot infinitely recurse since it is guaranteed that `to_primitive` returns a non-object
+-            // value or errors.
+-            JsVariant::Object(o) => object_to_property_key(&o, context),
+-            JsVariant::Integer32(_) | JsVariant::String(_) | JsVariant::Symbol(_) => {
++            JsVariant::Integer32(_)
++            | JsVariant::String(_)
++            | JsVariant::Symbol(_)
++            | JsVariant::Object(_) => {
+                 unreachable!("fast-path variant reached slow property-key conversion")
+             }
+         }
+@@ -1589,25 +1603,36 @@ impl JsValue {
+     #[cold]
+     #[inline(never)]
+     fn to_number_slow(&self, context: &mut Context) -> JsResult<f64> {
+-        match self.variant() {
+-            JsVariant::Null => Ok(0.0),
+-            JsVariant::Undefined => Ok(f64::NAN),
+-            JsVariant::Boolean(b) => Ok(if b { 1.0 } else { 0.0 }),
+-            JsVariant::String(string) => Ok(parse_ascii_int_fast(&string)
+-                .map_or_else(|| string.to_number(), f64::from)),
+-            JsVariant::Float64(number) => Ok(number),
+-            JsVariant::Integer32(integer) => Ok(f64::from(integer)),
+-            JsVariant::Symbol(_) => Err(JsNativeError::typ()
++        if let Some(number) = self.with_string(|string| {
++            parse_ascii_int_fast(string).map_or_else(|| string.to_number(), f64::from)
++        }) {
++            return Ok(number);
++        }
++        if self.is_object() {
++            return self
++                .to_primitive(context, PreferredType::Number)?
++                .to_number(context);
++        }
++        if self.is_symbol() {
++            return Err(JsNativeError::typ()
+                 .with_message("argument must not be a symbol")
+-                .into()),
+-            JsVariant::BigInt(_) => Err(JsNativeError::typ()
++                .into());
++        }
++        if self.is_bigint() {
++            return Err(JsNativeError::typ()
+                 .with_message("argument must not be a bigint")
+-                .into()),
+-            JsVariant::Object(_) => {
+-                let primitive = self.to_primitive(context, PreferredType::Number)?;
+-                primitive.to_number(context)
+-            }
++                .into());
++        }
++        if self.is_null() {
++            return Ok(0.0);
++        }
++        if self.is_undefined() {
++            return Ok(f64::NAN);
++        }
++        if let Some(boolean) = self.as_boolean() {
++            return Ok(if boolean { 1.0 } else { 0.0 });
+         }
++        unreachable!("numbers are handled by the `to_number` fast path")
+     }
+
+     /// Converts a value to a 16-bit floating point.
+diff --git a/src/value/operations.rs b/src/value/operations.rs
+index 2189a94..3c52350 100644
+--- a/src/value/operations.rs
++++ b/src/value/operations.rs
+@@ -2,7 +2,7 @@ use boa_string::{JsStr, JsString};
+ use num_integer::Integer;
+
+ use crate::{
+-    Context, JsBigInt, JsResult, JsValue, JsVariant,
++    Context, JsBigInt, JsResult, JsValue,
+     builtins::{
+         Number,
+         number::{f64_to_int32, f64_to_uint32, i32_to_js_string},
+@@ -768,21 +768,43 @@ impl JsValue {
+
+     /// Returns the negated value.
+     pub fn neg(&self, context: &mut Context) -> JsResult<Self> {
+-        Ok(match self.variant() {
+-            JsVariant::Symbol(_) | JsVariant::Undefined => Self::new(f64::NAN),
+-            JsVariant::Object(_) => Self::new(
++        if let Some(integer) = self.as_integer32() {
++            if integer == 0 {
++                return Ok(Self::new(-0.0));
++            }
++            return Ok(integer
++                .checked_neg()
++                .map_or_else(|| Self::new(-f64::from(integer)), Self::new));
++        }
++        if let Some(number) = self.as_number() {
++            return Ok(Self::new(-number));
++        }
++        if let Some(boolean) = self.as_boolean() {
++            return Ok(if boolean {
++                Self::new(-1)
++            } else {
++                Self::new(-0.0)
++            });
++        }
++        if self.is_null() {
++            return Ok(Self::new(-0.0));
++        }
++        if self.is_undefined() || self.is_symbol() {
++            return Ok(Self::nan());
++        }
++        if let Some(number) = self.with_string(|string| -string.to_number()) {
++            return Ok(Self::new(number));
++        }
++        if let Some(bigint) = self.as_bigint() {
++            return Ok(Self::new(JsBigInt::neg(&bigint)));
++        }
++        if self.is_object() {
++            return Ok(Self::new(
+                 self.to_numeric_number(context)
+                     .map_or(f64::NAN, std::ops::Neg::neg),
+-            ),
+-            JsVariant::String(str) => Self::new(-str.to_number()),
+-            JsVariant::Float64(num) => Self::new(-num),
+-            JsVariant::Integer32(0) | JsVariant::Boolean(false) | JsVariant::Null => {
+-                Self::new(-0.0)
+-            }
+-            JsVariant::Integer32(num) => Self::new(-num),
+-            JsVariant::Boolean(true) => Self::new(-1),
+-            JsVariant::BigInt(x) => Self::new(JsBigInt::neg(&x)),
+-        })
++            ));
++        }
++        unreachable!("all value types handled")
+     }
+
+     /// Returns the negated boolean value.
+diff --git a/src/value/tests.rs b/src/value/tests.rs
+index 3332aea..39ef3ae 100644
+--- a/src/value/tests.rs
++++ b/src/value/tests.rs
+@@ -1944,3 +1944,150 @@ mod with_object_refcount {
+         assert_eq!(FINALIZED.load(Ordering::SeqCst), 1);
+     }
+ }
++
++#[test]
++fn same_value_zero_hash_and_equality_consistency() {
++    let positive_zero = JsValue::new(0.0);
++    let negative_zero = JsValue::new(-0.0);
++    assert_eq!(positive_zero, negative_zero);
++    assert_eq!(
++        hash_value(&positive_zero),
++        hash_value(&negative_zero),
++        "SameValueZero equality must hash `-0` like `+0`"
++    );
++    assert_eq!(hash_value(&negative_zero), hash_value(&JsValue::new(0)));
++    assert!(!JsValue::same_value(&negative_zero, &positive_zero));
++    assert!(JsValue::same_value_zero(&negative_zero, &positive_zero));
++    assert!(negative_zero.strict_equals(&positive_zero));
++    // Negative control: the numeric tags still distinguish other values.
++    assert_ne!(hash_value(&positive_zero), hash_value(&JsValue::new(1)));
++    assert_ne!(
++        hash_value(&JsValue::positive_infinity()),
++        hash_value(&JsValue::negative_infinity())
++    );
++
++    let integer = JsValue::new(1);
++    let float = JsValue::new(1.0);
++    assert_eq!(integer, float);
++    assert_eq!(hash_value(&integer), hash_value(&float));
++    assert_eq!(
++        hash_value(&JsValue::nan()),
++        hash_value(&JsValue::nan())
++    );
++
++    let bigint = JsValue::new(JsBigInt::from(123_456_789_012_345_i64));
++    assert_eq!(bigint, bigint.clone());
++    assert_eq!(hash_value(&bigint), hash_value(&bigint.clone()));
++    assert!(!bigint.strict_equals(&JsValue::new(123_456_789_012_345.0)));
++
++    let symbol = JsValue::new(JsSymbol::new(None).unwrap());
++    assert_eq!(hash_value(&symbol), hash_value(&symbol.clone()));
++    assert!(symbol.strict_equals(&symbol.clone()));
++
++    let text = JsValue::new(js_string!("same"));
++    assert_eq!(text, JsValue::new(js_string!("same")));
++    assert_eq!(hash_value(&text), hash_value(&JsValue::new(js_string!("same"))));
++    assert_ne!(text, JsValue::new(js_string!("different")));
++
++    let object = JsValue::new(JsObject::with_null_proto());
++    assert_eq!(hash_value(&object), hash_value(&object.clone()));
++}
++
++#[test]
++fn neg_preserves_number_boundaries_and_coercions() {
++    let mut context = Context::default();
++    let neg = |value: JsValue, context: &mut Context| value.neg(context).unwrap();
++
++    assert_eq!(neg(JsValue::new(i32::MIN), &mut context), JsValue::new(2_147_483_648.0));
++    let negative_zero_bits = Some((-0.0f64).to_bits());
++    assert_eq!(
++        neg(JsValue::new(0), &mut context)
++            .as_number()
++            .map(f64::to_bits),
++        negative_zero_bits
++    );
++    assert_eq!(
++        neg(JsValue::null(), &mut context)
++            .as_number()
++            .map(f64::to_bits),
++        negative_zero_bits
++    );
++    assert_eq!(
++        neg(JsValue::new(false), &mut context)
++            .as_number()
++            .map(f64::to_bits),
++        negative_zero_bits
++    );
++    assert_eq!(neg(JsValue::new(true), &mut context), JsValue::new(-1));
++    assert!(neg(JsValue::undefined(), &mut context).as_number().unwrap().is_nan());
++    assert_eq!(
++        neg(JsValue::new(js_string!("12.5")), &mut context),
++        JsValue::new(-12.5)
++    );
++    assert_eq!(
++        neg(JsValue::new(JsBigInt::from(7)), &mut context),
++        JsValue::new(JsBigInt::from(-7))
++    );
++    assert!(neg(JsValue::new(JsSymbol::new(None).unwrap()), &mut context)
++        .as_number()
++        .unwrap()
++        .is_nan());
++}
++
++#[test]
++fn conversions_keep_mutated_builtins_out_of_fast_paths() {
++    run_test_actions([
++        TestAction::assert_eq(
++            "{ const old = Number.prototype.toString; \
++             Number.prototype.toString = () => 'bad'; \
++             const out = String(1.5); \
++             Number.prototype.toString = old; out }",
++            js_str!("1.5"),
++        ),
++        TestAction::assert_eq(
++            "{ const old = Number.prototype.valueOf; \
++             Number.prototype.valueOf = () => 99; \
++             const out = 1.5 + 1; \
++             Number.prototype.valueOf = old; out }",
++            2.5,
++        ),
++        TestAction::assert_eq(
++            "{ const old = Object.prototype.toString; \
++             Object.prototype.toString = () => 'bad'; \
++             const o = { [Symbol.toPrimitive](hint) { return 'k' + hint; } }; \
++             const out = String(o) + '|' + ('' + o); \
++             Object.prototype.toString = old; out }",
++            js_str!("kstring|kdefault"),
++        ),
++        TestAction::assert_eq(
++            "{ const key = { toString() { return 'k'; } }; \
++             const holder = {}; holder[key] = 5; holder.k }",
++            5,
++        ),
++        TestAction::assert_eq(
++            "{ let calls = 0; \
++             const n = { valueOf() { calls += 1; return 12; } }; \
++             (+n) + calls }",
++            13,
++        ),
++        TestAction::assert_eq(
++            "{ const b = { valueOf() { return 42n; } }; String(BigInt(b)) }",
++            js_str!("42"),
++        ),
++    ]);
++}
++
++#[test]
++fn string_number_and_property_key_fast_paths() {
++    run_test_actions([
++        TestAction::assert_eq("+' 42 '", 42),
++        TestAction::assert_eq("+'1.5'", 1.5),
++        TestAction::assert_eq("+'0x10'", 16),
++        TestAction::assert("Number.isNaN(+'1_000')"),
++        TestAction::assert_eq("{ let o = {}; o['12'] = 'x'; o[12] }", js_str!("x")),
++        TestAction::assert_eq(
++            "{ let o = {}; o[' 42 '] = 'spaced'; o[' 42 '] }",
++            js_str!("spaced"),
++        ),
++    ]);
++}
