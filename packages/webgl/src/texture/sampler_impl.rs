@@ -100,16 +100,17 @@ impl BoundSamplers<'_> {
             }
             return;
         };
-        let plan = self
-            .plan(sampler)
-            .copied()
-            .or_else(|| Sampler2DPlan::resolve(tex, state));
-        let Some(plan) = plan else {
+        let cached = self.plan(sampler);
+        let fallback = cached
+            .is_none()
+            .then(|| Sampler2DPlan::resolve(tex, state))
+            .flatten();
+        let Some(plan) = cached.or(fallback.as_ref()) else {
             // A quad whose lanes floor to different levels keeps the per-lane sampler.
             sample_2d_lod_16_quads(tex, state, u, v, lod, out, qm);
             return;
         };
-        self.sample_2d_lod_16_resolved(tex, state, &plan, qm, u, v, lod, out);
+        self.sample_2d_lod_16_resolved(tex, state, plan, qm, u, v, lod, out);
     }
 
     /// Resolved body of [`Self::sample_2d_lod_16_raw`] on a cached unit plan.
@@ -280,19 +281,21 @@ impl TextureSampler for BoundSamplers<'_> {
             }
             return;
         };
-        let plan = self
-            .plan(sampler)
-            .copied()
-            .or_else(|| Sampler2DPlan::resolve(tex, state));
+        let cached = self.plan(sampler);
+        let fallback = cached
+            .is_none()
+            .then(|| Sampler2DPlan::resolve(tex, state))
+            .flatten();
+        let plan = cached.or(fallback.as_ref());
         if state.mip_filter == MipFilterMode::None && state.min_filter == state.mag_filter {
-            match &plan {
+            match plan {
                 Some(plan) => sample_2d_16_bound_plan(tex, state, plan, u, v, active, out),
                 None => fill_missing(active, out),
             }
             swizzle_depth_16(out, tex.depth_red_only(state));
             return;
         }
-        let (w, h) = plan.as_ref().map_or((0, 0), |plan| plan.dims);
+        let (w, h) = plan.map_or((0, 0), |plan| plan.dims);
         if w == 0 || h == 0 {
             let black = opaque_black();
             for q in 0..4 {
@@ -339,7 +342,7 @@ impl TextureSampler for BoundSamplers<'_> {
             *slot = r;
         }
         if state.base_level == 0 && state.min_lod <= 0.0 && magnified {
-            match &plan {
+            match plan {
                 Some(plan) => {
                     self.sample_2d_lod_16_resolved(tex, state, plan, qm, u, v, &Lane16::zero(), out)
                 }
@@ -348,7 +351,7 @@ impl TextureSampler for BoundSamplers<'_> {
             swizzle_depth_16(out, tex.depth_red_only(state));
             return;
         }
-        if let Some(plan) = &plan {
+        if let Some(plan) = plan {
             let levels = plan.levels;
             let max = levels.len().saturating_sub(1);
             if let Some(exp_offset) = nearest_mip_exp_offset(state, max) {
@@ -424,7 +427,7 @@ impl TextureSampler for BoundSamplers<'_> {
             }
         }
         let lod = Lane16(rho_sq);
-        match &plan {
+        match plan {
             Some(plan) => self.sample_2d_lod_16_resolved(tex, state, plan, qm, u, v, &lod, out),
             None => sample_2d_lod_16_quads(tex, state, u, v, &lod, out, qm),
         }

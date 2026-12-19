@@ -308,20 +308,21 @@ impl<'a> BoundSamplers<'a> {
             fill_missing(active, out);
             return;
         };
-        let plan = self
-            .plan(sampler)
-            .copied()
-            .or_else(|| Sampler2DPlan::resolve(tex, state));
-        let Some(plan) = plan else {
+        let cached = self.plan(sampler);
+        let fallback = cached
+            .is_none()
+            .then(|| Sampler2DPlan::resolve(tex, state))
+            .flatten();
+        let Some(plan) = cached.or(fallback.as_ref()) else {
             sample_2d_16_bound(tex, state, u, v, active, out);
             swizzle_depth_16(out, tex.depth_red_only(state));
             return;
         };
         if bias == 0.0 {
-            sample_2d_16_bound_plan(tex, state, &plan, u, v, active, out);
+            sample_2d_16_bound_plan(tex, state, plan, u, v, active, out);
             swizzle_depth_16(out, tex.depth_red_only(state));
         } else {
-            sample_2d_16_biased(tex, state, &plan, bias, u, v, active, out);
+            sample_2d_16_biased(tex, state, plan, bias, u, v, active, out);
         }
     }
 
