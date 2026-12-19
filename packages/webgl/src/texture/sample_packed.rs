@@ -970,6 +970,111 @@ pub(super) fn texel_fetch_srgb_u8_quad(
     core::array::from_fn(|c| quad[c].and(inb))
 }
 
+/// One integer `U8` level's four texels at integer `(x, y)` as raw 32-bit integer lane
+/// bits, `[0, 0, 0, 0]` outside `0..w x 0..h`.
+#[inline(always)]
+pub(super) fn texel_fetch_u8_int_quad(
+    pixels: &[[u8; 4]],
+    w: usize,
+    h: usize,
+    x: Lane4,
+    y: Lane4,
+    signed: bool,
+) -> [Lane4; 4] {
+    let (idx, inb) = fetch_indices(x, y, w, h);
+    let words = gather_u8_words(pixels, idx);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let w4 = u32x4(words[0], words[1], words[2], words[3]);
+        if signed {
+            let channels = [
+                i32x4_shr(i32x4_shl(w4, 24), 24),
+                i32x4_shr(i32x4_shl(w4, 16), 24),
+                i32x4_shr(i32x4_shl(w4, 8), 24),
+                i32x4_shr(w4, 24),
+            ];
+            channels.map(|c| Lane4(v128_and(c, inb.0)))
+        } else {
+            let byte = u32x4_splat(0xff);
+            let channels = [
+                v128_and(w4, byte),
+                v128_and(u32x4_shr(w4, 8), byte),
+                v128_and(u32x4_shr(w4, 16), byte),
+                u32x4_shr(w4, 24),
+            ];
+            channels.map(|c| Lane4(v128_and(c, inb.0)))
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let px = words.map(|word| {
+            let b = word.to_le_bytes();
+            Lane4::from_f32s(
+                u8_int_to_lane(b[0], signed),
+                u8_int_to_lane(b[1], signed),
+                u8_int_to_lane(b[2], signed),
+                u8_int_to_lane(b[3], signed),
+            )
+        });
+        let quad = Lane4::transpose4(px);
+        core::array::from_fn(|c| quad[c].and(inb))
+    }
+}
+
+/// One `R32F` level's four texels at integer `(x, y)`, `[0, 0, 0, 0]` outside.
+/// Callers pass a non-empty slice covering `w * h`.
+#[inline(always)]
+pub(super) fn texel_fetch_r32f_quad(
+    data: &[f32],
+    w: usize,
+    h: usize,
+    x: Lane4,
+    y: Lane4,
+) -> [Lane4; 4] {
+    let (idx, inb) = fetch_indices(x, y, w, h);
+    let last = data.len() - 1;
+    let r = Lane4::from_f32s(
+        data[idx[0].min(last)],
+        data[idx[1].min(last)],
+        data[idx[2].min(last)],
+        data[idx[3].min(last)],
+    );
+    [
+        r.and(inb),
+        Lane4::zero(),
+        Lane4::zero(),
+        Lane4::splat_f32(1.0).and(inb),
+    ]
+}
+
+/// One `Rg32F` level's four texels at integer `(x, y)`, `[0, 0, 0, 0]` outside.
+/// Callers pass a non-empty slice covering `w * h`.
+#[inline(always)]
+pub(super) fn texel_fetch_rg32f_quad(
+    pixels: &[[f32; 2]],
+    w: usize,
+    h: usize,
+    x: Lane4,
+    y: Lane4,
+) -> [Lane4; 4] {
+    let (idx, inb) = fetch_indices(x, y, w, h);
+    let last = pixels.len() - 1;
+    let p = [
+        pixels[idx[0].min(last)],
+        pixels[idx[1].min(last)],
+        pixels[idx[2].min(last)],
+        pixels[idx[3].min(last)],
+    ];
+    let r = Lane4::from_f32s(p[0][0], p[1][0], p[2][0], p[3][0]);
+    let g = Lane4::from_f32s(p[0][1], p[1][1], p[2][1], p[3][1]);
+    [
+        r.and(inb),
+        g.and(inb),
+        Lane4::zero(),
+        Lane4::splat_f32(1.0).and(inb),
+    ]
+}
+
 #[inline(always)]
 pub(super) fn f32_lane_clamped(pixels: &[[f32; 4]], index: usize, last: usize) -> Lane4 {
     let px = pixels[index.min(last)];
@@ -1019,28 +1124,66 @@ pub(super) fn texel_fetch_2d_16_other(
 ) {
     if zero_lod {
         if let Some(level) = levels.and_then(|l| l.first()) {
-            if !level.y_flipped() && !level.format.is_u8_integer() {
-                if let TexelData::U8(bytes) = &level.data {
-                    let w = level.width as usize;
-                    let h = level.height as usize;
-                    let count = w.saturating_mul(h);
-                    if count != 0 {
+            let w = level.width as usize;
+            let h = level.height as usize;
+            let count = w.saturating_mul(h);
+            if !level.y_flipped() && count != 0 {
+                match &level.data {
+                    TexelData::U8(bytes) => {
                         if let Some(pixels) = bytes.as_chunks::<4>().0.get(..count) {
-                            let srgb = level.is_srgb();
+                            if level.format.is_u8_integer() {
+                                let signed = level.format.is_signed_integer();
+                                for q in 0..4 {
+                                    if qm & (1 << q) == 0 {
+                                        continue;
+                                    }
+                                    let color = texel_fetch_u8_int_quad(
+                                        pixels, w, h, x.0[q], y.0[q], signed,
+                                    );
+                                    write_quad_into(out, q, color);
+                                }
+                            } else {
+                                let srgb = level.is_srgb();
+                                for q in 0..4 {
+                                    if qm & (1 << q) == 0 {
+                                        continue;
+                                    }
+                                    let color = if srgb {
+                                        texel_fetch_srgb_u8_quad(pixels, w, h, x.0[q], y.0[q])
+                                    } else {
+                                        texel_fetch_u8_quad(pixels, w, h, x.0[q], y.0[q])
+                                    };
+                                    write_quad_into(out, q, color);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    TexelData::R32F(data) if !level.is_srgb() => {
+                        if let Some(values) = data.get(..count) {
                             for q in 0..4 {
                                 if qm & (1 << q) == 0 {
                                     continue;
                                 }
-                                let color = if srgb {
-                                    texel_fetch_srgb_u8_quad(pixels, w, h, x.0[q], y.0[q])
-                                } else {
-                                    texel_fetch_u8_quad(pixels, w, h, x.0[q], y.0[q])
-                                };
+                                let color = texel_fetch_r32f_quad(values, w, h, x.0[q], y.0[q]);
                                 write_quad_into(out, q, color);
                             }
                             return;
                         }
                     }
+                    TexelData::Rg32F(data) if !level.is_srgb() => {
+                        if let Some(pixels) = data.as_chunks::<2>().0.get(..count) {
+                            for q in 0..4 {
+                                if qm & (1 << q) == 0 {
+                                    continue;
+                                }
+                                let color = texel_fetch_rg32f_quad(pixels, w, h, x.0[q], y.0[q]);
+                                write_quad_into(out, q, color);
+                            }
+                            return;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1242,5 +1385,103 @@ pub(super) fn cube_face_index(face: Lane4) -> usize {
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
         face.to_f32s()[0] as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_zero_lod_batch(
+        level: MipLevel,
+        xs: [[i32; 4]; 4],
+        ys: [[i32; 4]; 4],
+        active_quads: [bool; 4],
+        label: &str,
+    ) {
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        tex.faces[0].push(level);
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, SamplerState::default()));
+        let x = Lane16(core::array::from_fn(|q| {
+            Lane4::from_bits(xs[q].map(|v| v as u32))
+        }));
+        let y = Lane16(core::array::from_fn(|q| {
+            Lane4::from_bits(ys[q].map(|v| v as u32))
+        }));
+        let active = Lane16(core::array::from_fn(|q| {
+            if active_quads[q] {
+                Lane4::all_ones()
+            } else {
+                Lane4::zero()
+            }
+        }));
+        let mut out = [Lane16::splat_f32(7.0); 4];
+        bound.texel_fetch_2d_16(0, &x, &y, &Lane16::zero(), &active, &mut out);
+        for (q, &is_active) in active_quads.iter().enumerate() {
+            let want = if is_active {
+                tex.texel_fetch_2d(x.0[q], y.0[q], Lane4::zero())
+            } else {
+                [Lane4::zero(); 4]
+            };
+            for c in 0..4 {
+                assert_eq!(
+                    out[c].0[q].to_bits(),
+                    want[c].to_bits(),
+                    "{label} q{q} c{c}"
+                );
+            }
+        }
+    }
+
+    /// Zero-LOD batched `texelFetch` matches `Texture::texel_fetch_2d` bit for bit for
+    /// `R32F`, `RG32F`, `RGBA8UI` and `RGBA8I`, including negative and out-of-bounds lanes.
+    #[test]
+    fn zero_lod_texel_fetch_matches_texture_for_compact_formats() {
+        let xs = [
+            [-1, 0, 2, 3],
+            [1, 2, 0, 1],
+            [0, 2, 1, 3],
+            [i32::MAX, i32::MIN, 1, -7],
+        ];
+        let ys = [[0, 1, 0, 1], [1, 0, 2, 1], [0, 1, 0, 1], [2, 0, 1, -1]];
+        let u8_bytes: Vec<u8> = (0..6u32)
+            .flat_map(|i| {
+                [
+                    200u8.wrapping_add(i as u8 * 7),
+                    (i * 40) as u8,
+                    255 - i as u8,
+                    i as u8,
+                ]
+            })
+            .collect();
+        for format in [TexFormat::Rgba8Ui, TexFormat::Rgba8I] {
+            let level = MipLevel::new(3, 2, 1, format, TexelData::U8(u8_bytes.clone()));
+            for active in [[true; 4], [true, false, true, false]] {
+                check_zero_lod_batch(level.clone(), xs, ys, active, "u8 int");
+            }
+        }
+        let r32f: Vec<f32> = (0..6u32)
+            .map(|i| match i {
+                2 => -0.0,
+                5 => f32::from_bits(0x7fc0_1234),
+                _ => i as f32 * 0.5 - 1.25,
+            })
+            .collect();
+        let r_level = MipLevel::new(3, 2, 1, TexFormat::R32F, TexelData::R32F(r32f));
+        for active in [[true; 4], [true, false, true, false]] {
+            check_zero_lod_batch(r_level.clone(), xs, ys, active, "r32f");
+        }
+        let rg32f: Vec<f32> = (0..12u32)
+            .map(|i| match i {
+                3 => -0.0,
+                11 => f32::from_bits(0x7fc0_4321),
+                _ => i as f32 * 0.25 - 2.0,
+            })
+            .collect();
+        let rg_level = MipLevel::new(3, 2, 1, TexFormat::Rg32F, TexelData::Rg32F(rg32f));
+        for active in [[true; 4], [true, false, true, false]] {
+            check_zero_lod_batch(rg_level.clone(), xs, ys, active, "rg32f");
+        }
     }
 }
