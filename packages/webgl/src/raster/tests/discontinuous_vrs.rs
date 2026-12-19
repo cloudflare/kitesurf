@@ -767,3 +767,204 @@ pub(super) fn discontinuous_forms_skip_vrs_and_smooth_forms_keep_it() {
         );
     }
 }
+
+/// Textured cube, refract and branchless lighting shaders keep balanced VRS, while untextured
+/// refract and textured control-flow, step, floor and equality shaders still disable it.
+#[test]
+pub(super) fn textured_cube_and_branchless_lighting_keep_vrs_with_negative_controls() {
+    let quality = GlQuality::balanced();
+    assert!(quality.vrs_2x2, "balanced quality must enable 2x2 VRS");
+    let mut st = state(64, 64);
+    st.depth = depth_state();
+    let verts = uv_quad();
+    let tex = linear_texture();
+    let cube = rgba_cube(32);
+    let mut bound = BoundSamplers::new();
+    let sampler = SamplerState {
+        wrap_s: WrapMode::ClampToEdge,
+        wrap_t: WrapMode::ClampToEdge,
+        ..SamplerState::default()
+    };
+    assert!(bound.bind(0, &tex, sampler));
+    assert!(bound.bind(1, &cube, sampler));
+    assert!(
+        !bound.any_mip_or_dual_filter(),
+        "linear filters need no LOD bias"
+    );
+
+    const KEEP: &[(&str, &str)] = &[
+        (
+            "cube_reflect",
+            r#"
+precision highp float;
+uniform sampler2D u_tex;
+uniform samplerCube u_cube;
+varying vec2 v_uv;
+void main() {
+    vec3 n = normalize(vec3(v_uv * 2.0 - 1.0, 1.0));
+    vec3 i = vec3(v_uv * 2.0 - 1.0, -1.0);
+    vec3 r = reflect(i, n);
+    vec3 a = texture2D(u_tex, v_uv).rgb;
+    vec3 b = textureCube(u_cube, r).rgb;
+    gl_FragColor = vec4(a * 0.5 + b * 0.5, 1.0);
+}
+"#,
+        ),
+        (
+            "refract_cube",
+            r#"
+precision highp float;
+uniform sampler2D u_tex;
+uniform samplerCube u_cube;
+varying vec2 v_uv;
+void main() {
+    vec3 n = normalize(vec3(v_uv * 2.0 - 1.0, 1.0));
+    vec3 i = normalize(vec3(v_uv * 2.0 - 1.0, -1.0));
+    vec3 r = refract(i, n, 0.8);
+    vec3 a = texture2D(u_tex, v_uv).rgb;
+    vec3 b = textureCube(u_cube, r).rgb;
+    gl_FragColor = vec4(a * 0.5 + b * pow(max(0.0, b.r), 2.0), 1.0);
+}
+"#,
+        ),
+        (
+            "lit_branchless",
+            r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() {
+    vec4 t = texture2D(u_tex, v_uv);
+    vec3 l = normalize(vec3(v_uv * 2.0 - 1.0, 1.0));
+    vec3 h = normalize(l + vec3(0.0, 0.0, 1.0));
+    float m = 16.0;
+    float d = (l.z > 0.0) ? pow(max(0.0, h.z), m) : 0.0;
+    gl_FragColor = vec4(t.rgb * d + 0.1, 1.0);
+}
+"#,
+        ),
+    ];
+    for (name, body) in KEEP {
+        let mut wide = program(VS_UV, body);
+        let mut packed = wide.clone();
+        packed.fs.compact_for_program();
+        assert!(
+            wide.fs.reflection.trivial.is_none(),
+            "{name}: must use the VM path"
+        );
+        for (form, prog) in [("wide", &mut wide), ("packed", &mut packed)] {
+            let (_, pushed) =
+                render_with_sampler(prog, &st, &verts, 64, 64, quality.vrs_2x2, &bound);
+            assert!(pushed > 0, "{name} ({form}) must keep VRS");
+        }
+    }
+
+    const SKIP: &[(&str, &str)] = &[
+        (
+            "discard",
+            r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() {
+    vec4 c = texture2D(u_tex, v_uv);
+    if (c.a < 0.3) discard;
+    gl_FragColor = c;
+}
+"#,
+        ),
+        (
+            "if_else",
+            r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() {
+    vec4 c;
+    if (v_uv.x < 0.5) {
+        c = texture2D(u_tex, v_uv);
+    } else {
+        c = vec4(1.0) - texture2D(u_tex, v_uv);
+    }
+    gl_FragColor = c;
+}
+"#,
+        ),
+        (
+            "step",
+            r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() {
+    vec4 c = texture2D(u_tex, v_uv);
+    float s = step(0.5, v_uv.x);
+    gl_FragColor = vec4(c.rgb * s, 1.0);
+}
+"#,
+        ),
+        (
+            "floor",
+            r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() {
+    vec4 c = texture2D(u_tex, v_uv);
+    float f = floor(v_uv.x * 4.0);
+    gl_FragColor = vec4(c.rgb * f, 1.0);
+}
+"#,
+        ),
+        (
+            "equal",
+            r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() {
+    vec4 c = texture2D(u_tex, v_uv);
+    float m = (v_uv.x == 0.5) ? 1.0 : 0.0;
+    gl_FragColor = vec4(c.rgb * m, 1.0);
+}
+"#,
+        ),
+    ];
+    for (name, body) in SKIP {
+        let mut wide = program(VS_UV, body);
+        let mut packed = wide.clone();
+        packed.fs.compact_for_program();
+        assert!(
+            wide.fs.reflection.trivial.is_none(),
+            "{name}: must use the VM path"
+        );
+        for (form, prog) in [("wide", &mut wide), ("packed", &mut packed)] {
+            let (_, pushed) =
+                render_with_sampler(prog, &st, &verts, 64, 64, quality.vrs_2x2, &bound);
+            assert_eq!(pushed, 0, "{name} ({form}) must disable VRS");
+        }
+    }
+
+    const REFRACT_UNTEXTURED: &str = r#"
+precision highp float;
+varying vec2 v_uv;
+void main() {
+    vec3 n = normalize(vec3(v_uv * 2.0 - 1.0, 1.0));
+    vec3 i = normalize(vec3(v_uv * 2.0 - 1.0, -1.0));
+    vec3 r = refract(i, n, 0.8);
+    gl_FragColor = vec4(r * 0.5 + 0.5, 1.0);
+}
+"#;
+    let mut wide = program(VS_UV, REFRACT_UNTEXTURED);
+    let mut packed = wide.clone();
+    packed.fs.compact_for_program();
+    assert!(
+        wide.fs.reflection.trivial.is_none(),
+        "untextured refract: must use the VM path"
+    );
+    for (form, prog) in [("wide", &mut wide), ("packed", &mut packed)] {
+        let (_, pushed) =
+            render_with_sampler(prog, &st, &verts, 64, 64, quality.vrs_2x2, &NullSampler);
+        assert_eq!(pushed, 0, "untextured refract ({form}) must disable VRS");
+    }
+}

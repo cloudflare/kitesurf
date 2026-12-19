@@ -8,26 +8,99 @@ use crate::shader::vm::fast_op::{FastOp, Tag};
 
 /// `SubMin`/`SubMax` immediate markers in `shader::vm::fast_op::vec_ops`; these fuse a `step`
 /// or comparison into the pair, unlike the plain sub/min/max and sqrt markers.
-const FAST_SUB_MIN_STEP_OR_CMP: u16 = 0x0600;
+const FAST_SUB_MIN_STEP: u16 = 0x0200;
+const FAST_SUB_MIN_CMP: u16 = 0x0400;
 const FAST_SUB_MAX_STEP: u16 = 0x0400;
+
+/// True when a wide op encodes a comparison, selection, mask, branch, discard, or discontinuous
+/// math step that can jump across a 2x2 quad. Textured shaders may keep branchless ordered
+/// selects, whose lane-independent filtering keeps a quad-centre sample safe.
+fn op_breaks_vrs(op: &Op, allow_branchless_select: bool) -> bool {
+    match op {
+        Op::Lt { .. }
+        | Op::Le { .. }
+        | Op::Gt { .. }
+        | Op::Ge { .. }
+        | Op::Select { .. }
+        | Op::VecSelect { .. } => !allow_branchless_select,
+        Op::Eq { .. }
+        | Op::Ne { .. }
+        | Op::Step { .. }
+        | Op::Smoothstep { .. }
+        | Op::And { .. }
+        | Op::Or { .. }
+        | Op::Not { .. }
+        | Op::VecMaskedMov { .. }
+        | Op::VecMaskedFmaddS { .. }
+        | Op::MaskedMov { .. }
+        | Op::MaskedClearIf { .. }
+        | Op::MaskedAdd { .. }
+        | Op::MaskedSub { .. }
+        | Op::MaskedMul { .. }
+        | Op::MaskedMulAdd { .. }
+        | Op::Jump { .. }
+        | Op::LoopPush { .. }
+        | Op::LoopLt { .. }
+        | Op::LoopLtAnd { .. }
+        | Op::LoopEnd { .. }
+        | Op::MaskPush { .. }
+        | Op::IfCmp { .. }
+        | Op::MaskElse { .. }
+        | Op::MaskPop
+        | Op::ExitIf { .. }
+        | Op::ExitIfCmp { .. }
+        | Op::EndIfExit { .. }
+        | Op::Discard
+        | Op::Mod { .. }
+        | Op::FloorMod { .. }
+        | Op::Floor { .. }
+        | Op::Fract { .. }
+        | Op::Sign { .. }
+        | Op::Trunc { .. }
+        | Op::Ceil { .. }
+        | Op::Round { .. }
+        | Op::ArgDot3 { .. }
+        | Op::Sample2DShadow { .. }
+        | Op::SampleCubeShadow { .. }
+        | Op::Sample2DArrayShadow { .. }
+        | Op::VecBin {
+            op: VecBinOp::Step | VecBinOp::StepR,
+            ..
+        }
+        | Op::VecBinS {
+            op: VecBinOp::Step | VecBinOp::StepR,
+            ..
+        }
+        | Op::VecUn {
+            op: VecUnOp::Floor | VecUnOp::Fract,
+            ..
+        } => true,
+        _ => false,
+    }
+}
 
 /// True when a packed fast op encodes a comparison, selection, mask, branch, discard, or
 /// discontinuous math step whose result can jump across a 2x2 quad, so quad-centre sampling
 /// could move a boundary relative to the per-pixel path. Unknown tags stay conservative.
-fn fast_op_breaks_vrs(op: FastOp) -> bool {
+fn fast_op_breaks_vrs(op: FastOp, slow_ops: &[Op], allow_branchless_select: bool) -> bool {
     match op.tag() {
         Tag::Lt
         | Tag::Le
         | Tag::Gt
         | Tag::Ge
-        | Tag::Eq
+        | Tag::Select
+        | Tag::VecSelect
+        | Tag::GtGt
+        | Tag::DivLt => !allow_branchless_select,
+        Tag::Slow | Tag::Sample | Tag::RareMath => slow_ops
+            .get(op.imm() as usize)
+            .is_none_or(|slow| op_breaks_vrs(slow, allow_branchless_select)),
+        Tag::Eq
         | Tag::Ne
         | Tag::Step
         | Tag::And
         | Tag::Or
         | Tag::Not
-        | Tag::Select
-        | Tag::VecSelect
         | Tag::VecMaskedMov
         | Tag::VecMaskedFmaddS
         | Tag::MaskedMov
@@ -52,7 +125,6 @@ fn fast_op_breaks_vrs(op: FastOp) -> bool {
         | Tag::IfCmpMov
         | Tag::MaskElseAdd
         | Tag::EndIfExitMul
-        | Tag::GtGt
         | Tag::OrMaskedClearIf
         | Tag::MaskPopMaskedAdd
         | Tag::MaskPopIfCmp
@@ -61,7 +133,6 @@ fn fast_op_breaks_vrs(op: FastOp) -> bool {
         | Tag::MaskedMov2
         | Tag::MaskPushMov
         | Tag::MaskPushMov2
-        | Tag::DivLt
         | Tag::MulMulAddExitVecBin2
         | Tag::MaskedAddMaskPopMaskedAddLoopEnd
         | Tag::SubMulMaskedAddChain
@@ -81,10 +152,7 @@ fn fast_op_breaks_vrs(op: FastOp) -> bool {
         | Tag::ArgDot3
         | Tag::ArgDot3VecFmsub
         | Tag::ArgDot3VecFmsub2
-        | Tag::Sample2DShadow
-        | Tag::Slow
-        | Tag::Sample
-        | Tag::RareMath => true,
+        | Tag::Sample2DShadow => true,
         Tag::VecUn => {
             let code = op.e();
             code == VecUnOp::Floor as u8 || code == VecUnOp::Fract as u8
@@ -93,7 +161,10 @@ fn fast_op_breaks_vrs(op: FastOp) -> bool {
             let code = op.e();
             code == VecBinOp::Step as u8 || code == VecBinOp::StepR as u8
         }
-        Tag::SubMin => op.imm() & FAST_SUB_MIN_STEP_OR_CMP != 0,
+        Tag::SubMin => {
+            (op.imm() & FAST_SUB_MIN_STEP != 0)
+                || (!allow_branchless_select && op.imm() & FAST_SUB_MIN_CMP != 0)
+        }
         Tag::SubMax => op.imm() & FAST_SUB_MAX_STEP != 0,
         Tag::Sample2D
         | Tag::Sample2DLod
@@ -168,71 +239,18 @@ fn fast_op_breaks_vrs(op: FastOp) -> bool {
 
 /// True when the fragment program has no comparison, selection, mask, branch, discard, or
 /// discontinuous math step that a 2x2 quad-centre sample could shift from per-pixel shading.
+/// Branchless ordered selects are allowed when the shader samples a linear-filtered texture.
 fn fragment_vrs_eligible(program: &crate::shader::CompiledProgram) -> bool {
     let fs = &program.fs;
+    let allow_branchless_select = fs.reflection.sampler_count > 0;
     if let Some(ops) = fs.fast_ops.as_deref() {
-        return !ops.iter().any(|op| fast_op_breaks_vrs(*op));
+        return !ops
+            .iter()
+            .any(|op| fast_op_breaks_vrs(*op, &fs.ops, allow_branchless_select));
     }
-    !fs.ops.iter().any(|op| {
-        matches!(
-            op,
-            Op::Lt { .. }
-                | Op::Le { .. }
-                | Op::Gt { .. }
-                | Op::Ge { .. }
-                | Op::Eq { .. }
-                | Op::Ne { .. }
-                | Op::Step { .. }
-                | Op::Smoothstep { .. }
-                | Op::And { .. }
-                | Op::Or { .. }
-                | Op::Not { .. }
-                | Op::Select { .. }
-                | Op::VecSelect { .. }
-                | Op::VecMaskedMov { .. }
-                | Op::VecMaskedFmaddS { .. }
-                | Op::MaskedMov { .. }
-                | Op::MaskedClearIf { .. }
-                | Op::MaskedAdd { .. }
-                | Op::MaskedSub { .. }
-                | Op::MaskedMul { .. }
-                | Op::MaskedMulAdd { .. }
-                | Op::Jump { .. }
-                | Op::LoopPush { .. }
-                | Op::LoopLt { .. }
-                | Op::LoopLtAnd { .. }
-                | Op::LoopEnd { .. }
-                | Op::MaskPush { .. }
-                | Op::IfCmp { .. }
-                | Op::MaskElse { .. }
-                | Op::MaskPop
-                | Op::ExitIf { .. }
-                | Op::ExitIfCmp { .. }
-                | Op::EndIfExit { .. }
-                | Op::Discard
-                | Op::Mod { .. }
-                | Op::FloorMod { .. }
-                | Op::Floor { .. }
-                | Op::Fract { .. }
-                | Op::Sign { .. }
-                | Op::Trunc { .. }
-                | Op::Ceil { .. }
-                | Op::Round { .. }
-                | Op::ArgDot3 { .. }
-                | Op::VecBin {
-                    op: VecBinOp::Step | VecBinOp::StepR,
-                    ..
-                }
-                | Op::VecBinS {
-                    op: VecBinOp::Step | VecBinOp::StepR,
-                    ..
-                }
-                | Op::VecUn {
-                    op: VecUnOp::Floor | VecUnOp::Fract,
-                    ..
-                }
-        )
-    })
+    !fs.ops
+        .iter()
+        .any(|op| op_breaks_vrs(op, allow_branchless_select))
 }
 
 /// Draw-invariant tile-path flags, evaluated once per draw by `Raster::run` so the
