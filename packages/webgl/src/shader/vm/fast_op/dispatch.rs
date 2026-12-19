@@ -146,9 +146,9 @@ pub(super) fn exec_return_vec4_slow(
     }
 }
 
-/// `LoopPush`, `MaskElse` and `ExitIf`: the rare block entry/else/exit ops, which share the wide
-/// interpreter's `exec_loop_ctl`. Returns target, sp and all_active packed in one `u64` so `run`
-/// needs no address-taken flow locals; `u32::MAX` means the block did not branch.
+/// `MaskElse` and `ExitIf`: the rare else/exit ops, which share the wide interpreter's
+/// `exec_loop_ctl`. Returns target, sp and all_active packed in one `u64` so `run` needs no
+/// address-taken flow locals; `u32::MAX` means the block did not branch.
 #[inline(never)]
 fn exec_loop_ctl_cold(
     regs: &mut [Lane16; FAST_REG_CAP],
@@ -170,8 +170,8 @@ fn exec_loop_ctl_cold(
     let mut regs = FastRegs(regs);
     let mut sp = sp;
     let mut all_active = all_active;
-    // Inlined `LoopPush`/`MaskElse`/`ExitIf` bodies: constructing an `Op` for the shared
-    // `exec_loop_ctl` would need a 48-byte shadow frame.
+    // Inlined `MaskElse`/`ExitIf` bodies: constructing an `Op` for the shared `exec_loop_ctl`
+    // would need a 48-byte shadow frame.
     let target = match op.tag() {
         Tag::MaskElseAdd => {
             let target = if sp > 0 {
@@ -198,23 +198,6 @@ fn exec_loop_ctl_cold(
                 regs.wr(op.ra(), out);
             }
             target
-        }
-        Tag::LoopPush => {
-            let next = loop_cond_mask(
-                st(&masks.stack, sp),
-                st(&masks.stack, 0),
-                mask_from_nonzero(regs.rd(op.ra())),
-            );
-            let next_active = activate(next, masks.retired, all_alive);
-            if !next_active.mask_any() {
-                Some(u32::from(op.imm()))
-            } else {
-                push_depth(&mut sp);
-                st_set(&mut masks.stack, sp, next);
-                all_active = next_active.mask_all();
-                masks.active = next_active;
-                None
-            }
         }
         Tag::MaskElse => {
             if sp > 0 {
@@ -1180,7 +1163,20 @@ pub(in crate::shader::vm) fn run(
                 continue;
             }
             Tag::LoopPush => {
-                loop_ctl!(op);
+                let next = loop_cond_mask(
+                    st(&masks.stack, sp),
+                    st(&masks.stack, 0),
+                    mask_from_nonzero(regs.rd(op.ra())),
+                );
+                let next_active = activate(next, masks.retired, all_alive);
+                if !next_active.mask_any() {
+                    pc = op.imm() as usize;
+                    continue;
+                }
+                push_depth(&mut sp);
+                st_set(&mut masks.stack, sp, next);
+                all_active = next_active.mask_all();
+                masks.active = next_active;
             }
             Tag::LoopLt => {
                 let next = loop_cond_mask(

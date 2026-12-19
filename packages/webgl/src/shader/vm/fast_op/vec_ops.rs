@@ -2,7 +2,6 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::super::scalar::{exec_int_bin, exec_int_un};
 use super::super::{
     bit_bin_lanes, exec_binary_transcendental, exec_rare_math, exec_sincos,
     exec_unary_transcendental, exec_vec_op, exec_vec_un_math, mask_from_nonzero, Ctx, FastRegs,
@@ -319,14 +318,91 @@ pub(super) fn exec_bitwise_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
 }
 
 /// Raw 32-bit integer ALU and conversions on the fixed register file, outlined so `run` carries
-/// no integer or conversion body.
+/// no integer or conversion body. The opcode is matched once over all four quads.
 #[inline(never)]
 pub(super) fn exec_int_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     let mut regs = FastRegs(regs);
-    if op.tag() == Tag::IntBin {
-        exec_int_bin(&mut regs, int_bin_from(op.d()), op.ra(), op.rb(), op.rc());
+    let a = regs.rd(op.rb());
+    let v = if op.tag() == Tag::IntBin {
+        let b = regs.rd(op.rc());
+        macro_rules! quad_bin {
+            ($method:ident) => {
+                Lane16([
+                    a.0[0].$method(b.0[0]),
+                    a.0[1].$method(b.0[1]),
+                    a.0[2].$method(b.0[2]),
+                    a.0[3].$method(b.0[3]),
+                ])
+            };
+        }
+        match int_bin_from(op.d()) {
+            IntBinOp::Add => quad_bin!(i32_add),
+            IntBinOp::Sub => quad_bin!(i32_sub),
+            IntBinOp::Mul => quad_bin!(i32_mul),
+            IntBinOp::MinS => quad_bin!(i32_min),
+            IntBinOp::MaxS => quad_bin!(i32_max),
+            IntBinOp::MinU => quad_bin!(u32_min),
+            IntBinOp::MaxU => quad_bin!(u32_max),
+            IntBinOp::Eq => quad_bin!(i32_eq),
+            IntBinOp::Ne => quad_bin!(i32_ne),
+            IntBinOp::LtS => quad_bin!(i32_lt),
+            IntBinOp::LeS => quad_bin!(i32_le),
+            IntBinOp::GtS => quad_bin!(i32_gt),
+            IntBinOp::GeS => quad_bin!(i32_ge),
+            IntBinOp::LtU => quad_bin!(u32_lt),
+            IntBinOp::LeU => quad_bin!(u32_le),
+            IntBinOp::GtU => quad_bin!(u32_gt),
+            IntBinOp::GeU => quad_bin!(u32_ge),
+            other => exec_int_div_cold(other, a, b),
+        }
     } else {
-        exec_int_un(&mut regs, int_un_from(op.c()), op.ra(), op.rb());
+        macro_rules! quad_un {
+            ($method:ident) => {
+                Lane16([
+                    a.0[0].$method(),
+                    a.0[1].$method(),
+                    a.0[2].$method(),
+                    a.0[3].$method(),
+                ])
+            };
+        }
+        match int_un_from(op.c()) {
+            IntUnOp::Neg => quad_un!(i32_neg),
+            IntUnOp::AbsS => quad_un!(i32_abs),
+            IntUnOp::SignS => quad_un!(i32_sign),
+            IntUnOp::BitNot => quad_un!(bit_not_raw),
+            IntUnOp::IntToFloat => quad_un!(i32_to_f32),
+            IntUnOp::UintToFloat => quad_un!(u32_to_f32),
+            IntUnOp::FloatToInt => quad_un!(f32_to_i32),
+            IntUnOp::FloatToUint => quad_un!(f32_to_u32),
+            IntUnOp::IntToBool => quad_un!(i32_to_bool),
+            IntUnOp::BoolToInt => quad_un!(bool_to_i32),
+        }
+    };
+    regs.wr(op.ra(), v);
+}
+
+/// Rare integer division and remainder ops, kept outlined so `exec_int_fast` stays small.
+#[cold]
+#[inline(never)]
+fn exec_int_div_cold(op: IntBinOp, a: Lane16, b: Lane16) -> Lane16 {
+    macro_rules! quad_bin {
+        ($method:ident) => {
+            Lane16([
+                a.0[0].$method(b.0[0]),
+                a.0[1].$method(b.0[1]),
+                a.0[2].$method(b.0[2]),
+                a.0[3].$method(b.0[3]),
+            ])
+        };
+    }
+    match op {
+        IntBinOp::DivS => quad_bin!(i32_div),
+        IntBinOp::DivU => quad_bin!(u32_div),
+        IntBinOp::RemS => quad_bin!(i32_rem),
+        IntBinOp::RemU => quad_bin!(u32_rem),
+        // `exec_int_fast` only routes the four div/rem ops here.
+        _ => a,
     }
 }
 
