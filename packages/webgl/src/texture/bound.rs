@@ -207,8 +207,13 @@ pub(super) fn sample_cube_16_bound(
     if CUBE_FACE16_BATCH[usize::from(qm & 1)](tex, state, x, y, z, None, qm, out) {
         return;
     }
+    let multi = (qm & (qm - 1)) != 0;
     for q in 0..4 {
-        if qm & (1 << q) == 0 {
+        let bit = 1u8 << q;
+        if qm & bit == 0 {
+            continue;
+        }
+        if multi && CUBE_FACE16_BATCH[usize::from(bit & 1)](tex, state, x, y, z, None, bit, out) {
             continue;
         }
         tex.sample_cube_quad_into(state, x.0[q], y.0[q], z.0[q], out, q);
@@ -398,8 +403,24 @@ impl<'a> BoundSamplers<'a> {
             swizzle_depth_16(out, tex.depth_red_only(state));
             return;
         }
+        let multi = (qm & (qm - 1)) != 0;
         for q in 0..4 {
-            if qm & (1 << q) == 0 {
+            let bit = 1u8 << q;
+            if qm & bit == 0 {
+                continue;
+            }
+            if multi
+                && CUBE_FACE16_BATCH[2 + usize::from(bit & 1)](
+                    tex,
+                    state,
+                    x,
+                    y,
+                    z,
+                    Some(lod),
+                    bit,
+                    out,
+                )
+            {
                 continue;
             }
             tex.sample_cube_lod_quad_into(state, x, y, z, lod, out, q);

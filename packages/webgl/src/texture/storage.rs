@@ -3084,6 +3084,13 @@ impl Texture {
         if self.faces.len() < 6 || !self.has_base_texels() {
             return opaque_black();
         }
+        let x16 = Lane16([x, Lane4::zero(), Lane4::zero(), Lane4::zero()]);
+        let y16 = Lane16([y, Lane4::zero(), Lane4::zero(), Lane4::zero()]);
+        let z16 = Lane16([z, Lane4::zero(), Lane4::zero(), Lane4::zero()]);
+        let mut out = [Lane16::zero(); 4];
+        if cube_face16::CUBE_FACE16_BATCH[1](self, state, &x16, &y16, &z16, None, 1, &mut out) {
+            return [out[0].0[0], out[1].0[0], out[2].0[0], out[3].0[0]];
+        }
         let (faces, ss, ts) = cube_face_lanes(x, y, z);
         let ls = if state.mip_filter == MipFilterMode::None && state.min_filter == state.mag_filter
         {
@@ -3327,6 +3334,23 @@ impl Texture {
     ) -> [Lane4; 4] {
         if self.faces.len() < 6 || !self.has_base_texels() {
             return opaque_black();
+        }
+        let x16 = Lane16([x, Lane4::zero(), Lane4::zero(), Lane4::zero()]);
+        let y16 = Lane16([y, Lane4::zero(), Lane4::zero(), Lane4::zero()]);
+        let z16 = Lane16([z, Lane4::zero(), Lane4::zero(), Lane4::zero()]);
+        let lod16 = Lane16([lod, Lane4::zero(), Lane4::zero(), Lane4::zero()]);
+        let mut out = [Lane16::zero(); 4];
+        if cube_face16::CUBE_FACE16_BATCH[3](
+            self,
+            state,
+            &x16,
+            &y16,
+            &z16,
+            Some(&lod16),
+            1,
+            &mut out,
+        ) {
+            return [out[0].0[0], out[1].0[0], out[2].0[0], out[3].0[0]];
         }
         let (faces, ss, ts) = cube_face_lanes(x, y, z);
         sample_cube_lod_from_lanes(self, state, faces, ss, ts, lod.to_f32s())
