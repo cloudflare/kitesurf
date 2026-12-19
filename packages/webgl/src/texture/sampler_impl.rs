@@ -5,6 +5,77 @@
 use super::*;
 use crate::shader::ir::FastShadowUnit;
 
+/// Samples one level for every active quad with `filter`, mirroring `sample_2d_16_bound`'s
+/// single-level dispatch across the POT, NPOT, packed, sRGB, F32, depth and F16 kernels.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_direct_level_4quads(
+    level: &MipLevel,
+    state: &SamplerState,
+    filter: FilterMode,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    if !level.is_srgb() {
+        if let Some(pot) = pot_u8_linear(level, state) {
+            let v_flipped;
+            let v = if level.y_flipped() {
+                v_flipped = Lane16::splat_f32(1.0).sub(*v);
+                &v_flipped
+            } else {
+                v
+            };
+            match filter {
+                FilterMode::Linear => sample_u8_linear_pot_4quads(
+                    pot.pixels, pot.w, pot.h, pot.ws, pot.wt, u, v, qm, out,
+                ),
+                FilterMode::Nearest => sample_u8_nearest_pot_4quads(
+                    pot.pixels, pot.w, pot.h, pot.ws, pot.wt, u, v, qm, out,
+                ),
+            }
+            return true;
+        }
+        if let Some(npot) = npot_u8_linear(level, state) {
+            match filter {
+                FilterMode::Linear => sample_u8_linear_npot_4quads(
+                    npot.pixels,
+                    npot.w,
+                    npot.h,
+                    npot.ws,
+                    npot.wt,
+                    u,
+                    v,
+                    qm,
+                    out,
+                ),
+                FilterMode::Nearest => sample_u8_nearest_npot_4quads(
+                    npot.pixels,
+                    npot.w,
+                    npot.h,
+                    npot.ws,
+                    npot.wt,
+                    u,
+                    v,
+                    qm,
+                    out,
+                ),
+            }
+            return true;
+        }
+        if let Some(packed) = packed_level(level, state.wrap_s, state.wrap_t) {
+            packed.quads(filter, u, v, qm, out);
+            return true;
+        }
+    } else if sample_srgb_u8_level_4quads(level, state, filter, u, v, qm, out) {
+        return true;
+    }
+    sample_f32_level_4quads(level, state, filter, u, v, qm, out)
+        || sample_depth_level_4quads(level, state, filter, u, v, qm, out)
+        || sample_f16_level_4quads(level, state, filter, u, v, qm, out)
+}
+
 impl BoundSamplers<'_> {
     /// Body of [`TextureSampler::sample_2d_lod_16`] before the WebGL 2 depth swizzle.
     #[inline(never)]
@@ -245,6 +316,72 @@ impl TextureSampler for BoundSamplers<'_> {
             self.sample_2d_lod_16_raw(sampler, u, v, &Lane16::zero(), active, out);
             self.swizzle_depth_unit(sampler, out);
             return;
+        }
+        if let Some((levels, _)) = tex.level_window(0, state) {
+            let max = levels.len().saturating_sub(1);
+            if nearest_mip_fast_eligible(state, max) {
+                let mut lvls = [[0u8; 4]; 4];
+                for q in 0..4 {
+                    if qm & (1 << q) != 0 {
+                        lvls[q] = nearest_mip_levels_lane4(rho_sq[q], max);
+                    }
+                }
+                let first = (qm.trailing_zeros() as usize) & 3;
+                let lvl0 = lvls[first][0];
+                let uniform =
+                    (0..4).all(|q| qm & (1 << q) == 0 || lvls[q].iter().all(|&l| l == lvl0));
+                let mut fallback_qm = qm;
+                if uniform {
+                    if let Some(level) = levels.get(lvl0 as usize) {
+                        if sample_direct_level_4quads(level, state, state.min_filter, u, v, qm, out)
+                        {
+                            swizzle_depth_16(out, tex.depth_red_only(state));
+                            return;
+                        }
+                    }
+                } else {
+                    for (q, &l) in lvls.iter().enumerate() {
+                        let bit = 1u8 << q;
+                        if qm & bit == 0 {
+                            continue;
+                        }
+                        if l[0] != l[1] || l[0] != l[2] || l[0] != l[3] {
+                            continue;
+                        }
+                        let Some(level) = levels.get(l[0] as usize) else {
+                            continue;
+                        };
+                        if sample_direct_level_4quads(
+                            level,
+                            state,
+                            state.min_filter,
+                            u,
+                            v,
+                            bit,
+                            out,
+                        ) {
+                            fallback_qm &= !bit;
+                        }
+                    }
+                    if fallback_qm == 0 {
+                        swizzle_depth_16(out, tex.depth_red_only(state));
+                        return;
+                    }
+                }
+                let min_pos = Lane4::splat_f32(f32::MIN_POSITIVE);
+                let half = Lane4::splat_f32(0.5);
+                let bias = Lane4::splat_f32(state.lod_bias);
+                let mut lod = [Lane4::zero(); 4];
+                for (q, slot) in lod.iter_mut().enumerate() {
+                    if fallback_qm & (1 << q) != 0 {
+                        *slot = rho_sq[q].max(min_pos).log2().mul(half).add(bias);
+                    }
+                }
+                let lod = Lane16(lod);
+                sample_2d_lod_16_quads(tex, state, u, v, &lod, out, fallback_qm);
+                swizzle_depth_16(out, tex.depth_red_only(state));
+                return;
+            }
         }
         let min_pos = Lane4::splat_f32(f32::MIN_POSITIVE);
         let half = Lane4::splat_f32(0.5);

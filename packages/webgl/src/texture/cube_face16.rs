@@ -429,6 +429,92 @@ fn cube_face16_implicit(
             out,
         );
     }
+    let max = window.len().saturating_sub(1);
+    if nearest_mip_fast_eligible(state, max) {
+        let mut lvls = [[0u8; 4]; 4];
+        for q in 0..4 {
+            if qm & (1 << q) != 0 {
+                lvls[q] = nearest_mip_levels_lane4(rho_sq[q], max);
+            }
+        }
+        let first = (qm.trailing_zeros() as usize) & 3;
+        let lvl0 = lvls[first][0];
+        let uniform = (0..4).all(|q| qm & (1 << q) == 0 || lvls[q].iter().all(|&l| l == lvl0));
+        if uniform {
+            if let Some(level) = window.get(lvl0 as usize) {
+                return sample_cube_single_level_4quads(
+                    level,
+                    state,
+                    state.min_filter,
+                    &s16,
+                    &t16,
+                    qm,
+                    false,
+                    out,
+                );
+            }
+            return false;
+        }
+        let mut fallback_qm = qm;
+        for (q, &l) in lvls.iter().enumerate() {
+            let bit = 1u8 << q;
+            if qm & bit == 0 {
+                continue;
+            }
+            if l[0] != l[1] || l[0] != l[2] || l[0] != l[3] {
+                continue;
+            }
+            let Some(level) = window.get(l[0] as usize) else {
+                continue;
+            };
+            if sample_cube_single_level_4quads(
+                level,
+                state,
+                state.min_filter,
+                &s16,
+                &t16,
+                bit,
+                false,
+                out,
+            ) {
+                fallback_qm &= !bit;
+            }
+        }
+        if fallback_qm == 0 {
+            return true;
+        }
+        let min_pos = Lane4::splat_f32(f32::MIN_POSITIVE);
+        let half = Lane4::splat_f32(0.5);
+        let bias = Lane4::splat_f32(state.lod_bias);
+        let min_lod = Lane4::splat_f32(state.min_lod);
+        let max_lod = Lane4::splat_f32(state.max_lod);
+        let lods = Lane16(core::array::from_fn(|q| {
+            if fallback_qm & (1 << q) == 0 {
+                return Lane4::zero();
+            }
+            rho_sq[q]
+                .max(min_pos)
+                .log2()
+                .mul(half)
+                .add(bias)
+                .max(min_lod)
+                .min(max_lod)
+        }));
+        sample_cube_divergent_quads(
+            tex,
+            window,
+            state,
+            x,
+            y,
+            z,
+            &s16,
+            &t16,
+            &lods,
+            fallback_qm,
+            out,
+        );
+        return true;
+    }
     let min_pos = Lane4::splat_f32(f32::MIN_POSITIVE);
     let half = Lane4::splat_f32(0.5);
     let bias = Lane4::splat_f32(state.lod_bias);
@@ -447,7 +533,6 @@ fn cube_face16_implicit(
             .min(max_lod)
     }));
     let mut frac = [Lane4::zero(); 4];
-    let max = window.len().saturating_sub(1);
     let Some((filter, lo, hi)) = plan_cube_quads(&lods, state, max, qm, &mut frac) else {
         if (qm & (qm - 1)) != 0 {
             sample_cube_divergent_quads(tex, window, state, x, y, z, &s16, &t16, &lods, qm, out);

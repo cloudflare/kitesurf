@@ -65,6 +65,48 @@ pub(super) fn active_mask_clear(active: &Lane16, out: &mut [Lane16; 4]) -> u8 {
     qm
 }
 
+/// True when nearest-mip implicit sampling can use the exponent identity instead of `log2`.
+#[inline(always)]
+pub(super) fn nearest_mip_fast_eligible(state: &SamplerState, max: usize) -> bool {
+    state.mip_filter == MipFilterMode::Nearest
+        && state.min_filter == state.mag_filter
+        && state.lod_bias == 0.0
+        && state.min_lod <= 0.0
+        && state.max_lod >= max as f32
+}
+
+/// Exact `round_nonneg(0.5 * log2(rho_sq)).min(max)` from the IEEE-754 exponent field.
+#[inline(always)]
+pub(super) fn nearest_mip_level_from_rho_sq(rho_sq: f32, max: usize) -> usize {
+    let bits = rho_sq.max(f32::MIN_POSITIVE).to_bits();
+    ((((bits >> 23).saturating_sub(126)) >> 1).min(max as u32)) as usize
+}
+
+/// Four-lane [`nearest_mip_level_from_rho_sq`], matching the scalar helper on every `f32`.
+#[inline(always)]
+pub(super) fn nearest_mip_levels_lane4(rho_sq: Lane4, max: usize) -> [u8; 4] {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // `f32x4.pmax` returns its first operand on NaN; bound first keeps NaN at level 0.
+        let clamped = Lane4::splat_f32(f32::MIN_POSITIVE).max(rho_sq);
+        let exp = u32x4_shr(clamped.0, 23);
+        let shifted = i32x4_max(i32x4_sub(exp, i32x4_splat(126)), i32x4_splat(0));
+        let level = i32x4_min(u32x4_shr(shifted, 1), i32x4_splat(max.min(255) as i32));
+        let l = Lane4(level).to_u32s();
+        [l[0] as u8, l[1] as u8, l[2] as u8, l[3] as u8]
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let v = rho_sq.to_f32s();
+        [
+            nearest_mip_level_from_rho_sq(v[0], max) as u8,
+            nearest_mip_level_from_rho_sq(v[1], max) as u8,
+            nearest_mip_level_from_rho_sq(v[2], max) as u8,
+            nearest_mip_level_from_rho_sq(v[3], max) as u8,
+        ]
+    }
+}
+
 /// Writes one quad's RGBA lanes into `out`.
 #[inline(always)]
 pub(super) fn write_quad_into(out: &mut [Lane16; 4], q: usize, color: [Lane4; 4]) {
@@ -310,6 +352,51 @@ pub(super) fn sample_2d_mip_16(
             return sample_2d_16_slow(state, levels, u, v, active, out);
         };
         if !sample_fast_level_4quads(kind, first, state, state.mag_filter, u, v, qm, out) {
+            sample_2d_16_slow(state, levels, u, v, active, out);
+        }
+        return;
+    }
+    if nearest_mip_fast_eligible(state, max) {
+        let l0 = if qm & 1 != 0 {
+            nearest_mip_level_from_rho_sq(r0, max)
+        } else {
+            0
+        };
+        let l1 = if qm & 2 != 0 {
+            nearest_mip_level_from_rho_sq(r1, max)
+        } else {
+            0
+        };
+        let l2 = if qm & 4 != 0 {
+            nearest_mip_level_from_rho_sq(r2, max)
+        } else {
+            0
+        };
+        let l3 = if qm & 8 != 0 {
+            nearest_mip_level_from_rho_sq(r3, max)
+        } else {
+            0
+        };
+        let ls = [l0, l1, l2, l3];
+        let first = (qm.trailing_zeros() as usize) & 3;
+        let lvl0 = ls[first];
+        let uniform = (0..4).all(|q| qm & (1 << q) == 0 || ls[q] == lvl0);
+        if uniform {
+            let Some(level) = levels.get(lvl0) else {
+                sample_2d_16_slow(state, levels, u, v, active, out);
+                return;
+            };
+            if !sample_fast_level_4quads(kind, level, state, state.min_filter, u, v, qm, out) {
+                sample_2d_16_slow(state, levels, u, v, active, out);
+            }
+            return;
+        }
+        let lo = (ls[0] as u32)
+            | ((ls[1] as u32) << 8)
+            | ((ls[2] as u32) << 16)
+            | ((ls[3] as u32) << 24);
+        if !sample_2d_mip_16_divergent(kind, levels, state, u, v, qm, lo, lo, 0, Lane4::zero(), out)
+        {
             sample_2d_16_slow(state, levels, u, v, active, out);
         }
         return;

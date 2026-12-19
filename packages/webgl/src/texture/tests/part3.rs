@@ -3178,3 +3178,320 @@ pub(super) fn cube_nearest_lod_zero_straddle_matches_scalar() {
         "differing filters must reject the mixed cube LOD quad"
     );
 }
+
+/// The exponent-field nearest-mip helpers match `round_nonneg(0.5 * log2(rho_sq))`.
+#[test]
+pub(super) fn nearest_mip_level_helpers_follow_ieee_exponent_identity() {
+    let cases = [
+        (0.0f32, 0usize),
+        (-1.0, 0),
+        (f32::from_bits(1), 0),
+        (f32::NAN, 0),
+        (f32::MIN_POSITIVE, 0),
+        (1.0, 0),
+        (f32::from_bits(0x3FFF_FFFF), 0),
+        (2.0, 1),
+        (f32::from_bits(0x40FF_FFFF), 1),
+        (8.0, 2),
+        (f32::from_bits(0x41FF_FFFF), 2),
+        (32.0, 3),
+    ];
+    for (rho_sq, want) in cases {
+        assert_eq!(
+            nearest_mip_level_from_rho_sq(rho_sq, 7),
+            want,
+            "scalar rho_sq={rho_sq:?}"
+        );
+        assert_eq!(
+            nearest_mip_levels_lane4(Lane4::splat_f32(rho_sq), 7),
+            [want as u8; 4],
+            "lane4 rho_sq={rho_sq:?}"
+        );
+    }
+    let mixed = Lane4::from_f32s(1.0, 2.0, 8.0, 32.0);
+    assert_eq!(nearest_mip_levels_lane4(mixed, 7), [0, 1, 2, 3]);
+    // Infinite rho clamps to the last level, exactly like the scalar exponent clamp.
+    assert_eq!(nearest_mip_level_from_rho_sq(f32::INFINITY, 7), 7);
+    assert_eq!(
+        nearest_mip_levels_lane4(Lane4::splat_f32(f32::INFINITY), 7),
+        [7; 4]
+    );
+    assert_eq!(nearest_mip_level_from_rho_sq(f32::INFINITY, 0), 0);
+    assert_eq!(
+        nearest_mip_levels_lane4(Lane4::splat_f32(f32::from_bits(0x41FF_FFFF)), 1),
+        [1; 4]
+    );
+    assert_eq!(nearest_mip_level_from_rho_sq(f32::NEG_INFINITY, 5), 0);
+}
+
+/// Nearest-mip implicit 2D batches select levels by exponent identity and match scalar.
+#[test]
+pub(super) fn nearest_implicit_2d_batch_matches_scalar_and_keeps_log2_controls() {
+    let tex = upload_u8_chain(&[8, 4, 2]);
+    let active = Lane16::all_ones();
+    let fast = SamplerState {
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        mip_filter: MipFilterMode::Nearest,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::ClampToEdge,
+        ..SamplerState::default()
+    };
+    let quad = |s: f32| ([0.25f32, 0.25 + s, 0.25, 0.25 + s], [0.375f32; 4]);
+    let batch_for = |steps: [f32; 4]| {
+        let us: [[f32; 4]; 4] = core::array::from_fn(|q| quad(steps[q]).0);
+        let vs: [[f32; 4]; 4] = core::array::from_fn(|q| quad(steps[q]).1);
+        (lanes16(&us), lanes16(&vs))
+    };
+    let batches = [
+        ("uniform L1", [0.25f32; 4]),
+        ("uniform L2", [0.5; 4]),
+        ("mixed", [0.125, 0.25, 0.5, 0.25]),
+    ];
+    for (label, steps) in batches {
+        let (u, v) = batch_for(steps);
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, fast));
+        let mut got = [Lane16::zero(); 4];
+        bound.sample_2d_16(0, &u, &v, &active, &mut got);
+        assert_batch_matches_quads(&got, &active, |q| bound.sample_2d(0, u.0[q], v.0[q]), label);
+    }
+    // Negative controls: each one keeps the sampler on the old log2 path and matches scalar.
+    let controls = [
+        (
+            "lod_bias",
+            SamplerState {
+                lod_bias: -1.0,
+                ..fast
+            },
+        ),
+        (
+            "mixed filters",
+            SamplerState {
+                min_filter: FilterMode::Nearest,
+                mag_filter: FilterMode::Linear,
+                ..fast
+            },
+        ),
+        (
+            "linear mip",
+            SamplerState {
+                mip_filter: MipFilterMode::Linear,
+                ..fast
+            },
+        ),
+        (
+            "min_lod",
+            SamplerState {
+                min_lod: 0.5,
+                ..fast
+            },
+        ),
+        (
+            "max_lod",
+            SamplerState {
+                max_lod: 1.0,
+                ..fast
+            },
+        ),
+    ];
+    let (u, v) = batch_for([0.125, 0.25, 0.5, 0.25]);
+    for (label, state) in controls {
+        assert!(!nearest_mip_fast_eligible(&state, 2), "{label}");
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, state));
+        let mut got = [Lane16::zero(); 4];
+        bound.sample_2d_16(0, &u, &v, &active, &mut got);
+        assert_batch_matches_quads(&got, &active, |q| bound.sample_2d(0, u.0[q], v.0[q]), label);
+    }
+}
+
+/// Nearest-mip gradient batches use exponent levels and keep straddling quads scalar-exact.
+#[test]
+pub(super) fn nearest_grad_16_batch_matches_scalar_and_keeps_log2_controls() {
+    let tex = upload_u8_chain(&[8, 4, 2]);
+    let active = Lane16::all_ones();
+    let zero = Lane16::zero();
+    let us = [
+        [0.13f32, 0.37, 0.61, 0.89],
+        [0.07, 0.29, 0.53, 0.81],
+        [0.17, 0.41, 0.73, 0.97],
+        [0.23, 0.47, 0.71, 0.83],
+    ];
+    let vs = [
+        [0.21f32, 0.43, 0.67, 0.93],
+        [0.11, 0.31, 0.59, 0.87],
+        [0.19, 0.39, 0.69, 0.91],
+        [0.27, 0.49, 0.77, 0.95],
+    ];
+    let (u, v) = (lanes16(&us), lanes16(&vs));
+    let fast = SamplerState {
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        mip_filter: MipFilterMode::Nearest,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::ClampToEdge,
+        ..SamplerState::default()
+    };
+    let check = |label: &str, state: SamplerState, du_dx: &Lane16| {
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, state));
+        let mut got = [Lane16::zero(); 4];
+        bound.sample_2d_grad_16(0, &u, &v, du_dx, &zero, &zero, &zero, &active, &mut got);
+        assert_batch_matches_quads(
+            &got,
+            &active,
+            |q| {
+                scalar_2d_grad_quad(
+                    &bound, &tex, &state, u.0[q], v.0[q], du_dx.0[q], zero.0[q], zero.0[q],
+                    zero.0[q],
+                )
+            },
+            label,
+        );
+    };
+    check("uniform L1", fast, &lanes16(&[[0.25f32; 4]; 4]));
+    check("uniform L2", fast, &lanes16(&[[0.5f32; 4]; 4]));
+    check(
+        "mixed",
+        fast,
+        &lanes16(&[[0.125f32; 4], [0.25; 4], [0.5; 4], [0.25; 4]]),
+    );
+    let straddle = lanes16(&[[0.25f32, 0.25, 0.5, 0.5], [0.25; 4], [0.25; 4], [0.25; 4]]);
+    check("straddle", fast, &straddle);
+    let controls = [
+        (
+            "lod_bias",
+            SamplerState {
+                lod_bias: -1.0,
+                ..fast
+            },
+        ),
+        (
+            "mixed filters",
+            SamplerState {
+                min_filter: FilterMode::Nearest,
+                mag_filter: FilterMode::Linear,
+                ..fast
+            },
+        ),
+        (
+            "linear mip",
+            SamplerState {
+                mip_filter: MipFilterMode::Linear,
+                ..fast
+            },
+        ),
+        (
+            "min_lod",
+            SamplerState {
+                min_lod: 0.5,
+                ..fast
+            },
+        ),
+        (
+            "max_lod",
+            SamplerState {
+                max_lod: 1.0,
+                ..fast
+            },
+        ),
+    ];
+    for (label, state) in controls {
+        assert!(!nearest_mip_fast_eligible(&state, 2), "{label}");
+        check(label, state, &straddle);
+    }
+}
+
+/// Nearest-mip implicit cube batches select levels by exponent identity and match scalar.
+#[test]
+pub(super) fn nearest_implicit_cube_batch_matches_scalar_and_keeps_log2_controls() {
+    let tex = mipmapped_cube(16);
+    let active = Lane16::all_ones();
+    let fast = SamplerState {
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        mip_filter: MipFilterMode::Nearest,
+        wrap_s: WrapMode::ClampToEdge,
+        wrap_t: WrapMode::ClampToEdge,
+        ..SamplerState::default()
+    };
+    let face0_step = |step: f32| face_quad(0, -step * 0.5, 0.0, step, 0.0);
+    let pack = |quads: [([f32; 4], [f32; 4], [f32; 4]); 4]| {
+        let xs: [[f32; 4]; 4] = core::array::from_fn(|q| quads[q].0);
+        let ys: [[f32; 4]; 4] = core::array::from_fn(|q| quads[q].1);
+        let zs: [[f32; 4]; 4] = core::array::from_fn(|q| quads[q].2);
+        (lanes16(&xs), lanes16(&ys), lanes16(&zs))
+    };
+    let uniform_l1 = face0_step(0.25);
+    let uniform_l2 = face0_step(0.5);
+    let mixed = pack([face0_step(0.125), uniform_l1, uniform_l2, uniform_l1]);
+    let uniform_batches = [
+        ("uniform L1", pack([uniform_l1; 4])),
+        ("uniform L2", pack([uniform_l2; 4])),
+        ("mixed", mixed),
+    ];
+    let check = |label: &str, state: SamplerState, batch: &(Lane16, Lane16, Lane16)| {
+        let (x, y, z) = batch;
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, state));
+        let mut got = [Lane16::zero(); 4];
+        bound.sample_cube_16(0, x, y, z, &active, &mut got);
+        assert_batch_matches_quads(
+            &got,
+            &active,
+            |q| bound.sample_cube(0, x.0[q], y.0[q], z.0[q]),
+            label,
+        );
+    };
+    for (label, batch) in uniform_batches {
+        check(label, fast, &batch);
+    }
+    // Straddling quad: lanes 0/1 stay at L1 while lanes 2/3 reach L2.
+    let straddle_quad = ([1.0f32; 4], [0.0f32, 0.25, 0.0, 0.5], [0.0f32; 4]);
+    let straddle = pack([straddle_quad, uniform_l1, uniform_l1, uniform_l1]);
+    check("straddle", fast, &straddle);
+    let controls = [
+        (
+            "lod_bias",
+            SamplerState {
+                lod_bias: -1.0,
+                ..fast
+            },
+        ),
+        (
+            "mixed filters",
+            SamplerState {
+                min_filter: FilterMode::Nearest,
+                mag_filter: FilterMode::Linear,
+                ..fast
+            },
+        ),
+        (
+            "linear mip",
+            SamplerState {
+                mip_filter: MipFilterMode::Linear,
+                ..fast
+            },
+        ),
+        (
+            "min_lod",
+            SamplerState {
+                min_lod: 0.5,
+                ..fast
+            },
+        ),
+        (
+            "max_lod",
+            SamplerState {
+                max_lod: 1.0,
+                ..fast
+            },
+        ),
+    ];
+    for (label, state) in controls {
+        assert!(!nearest_mip_fast_eligible(&state, 2), "{label}");
+        check(label, state, &mixed);
+        check(label, state, &straddle);
+    }
+}
