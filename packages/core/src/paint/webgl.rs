@@ -1295,9 +1295,10 @@ impl DomHandle {
                 .is_some_and(|(prev_w, prev_h, prev_hash, frame)| {
                     *prev_w == width
                         && *prev_h == height
+                        && hash == *prev_hash
                         && match frame.upgrade() {
                             Some(last) => rgba_slices_equal(last.as_slice(), &pixels),
-                            None => hash == *prev_hash,
+                            None => true,
                         }
                 });
             if unchanged {
