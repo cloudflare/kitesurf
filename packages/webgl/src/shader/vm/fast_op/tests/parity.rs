@@ -1615,8 +1615,9 @@ fn new_chain_and_pair_fusions_match_the_wide_stream() {
     assert_parity_masks(dot3_max_split, 12, Vec::new(), &parity_masks());
 }
 
-/// Sampler whose cube-LOD and texture-size results depend on their inputs, so the direct
-/// `SampleCubeLod`/`TextureSize2D` writes are compared against the wide ops.
+/// Sampler whose cube, cube-LOD and texture-size results depend on their inputs, so the
+/// direct `SampleCube`/`SampleCubeLod`/`TextureSize2D` writes are compared against the
+/// wide ops.
 struct ProbeSampler;
 
 impl crate::shader::ir::TextureSampler for ProbeSampler {
@@ -1660,6 +1661,27 @@ impl crate::shader::ir::TextureSampler for ProbeSampler {
                 out[1].0[q] = y.0[q].sub(z.0[q]);
                 out[2].0[q] = lod.0[q].mul(s);
                 out[3].0[q] = x.0[q].add(lod.0[q]);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_cube_16(
+        &self,
+        sampler: u8,
+        x: &Lane16,
+        y: &Lane16,
+        z: &Lane16,
+        active: &Lane16,
+        out: &mut [Lane16; 4],
+    ) {
+        for q in 0..4 {
+            if active.0[q].mask_any() {
+                let s = Lane4::splat_f32(f32::from(sampler));
+                out[0].0[q] = x.0[q].add(s);
+                out[1].0[q] = y.0[q].sub(z.0[q]);
+                out[2].0[q] = z.0[q].mul(s);
+                out[3].0[q] = x.0[q].add(y.0[q]).add(z.0[q]);
             }
         }
     }
@@ -1906,6 +1928,196 @@ fn direct_texture_and_rare_math_ops_compact_and_match_wide_vm() {
     assert!(tags.contains(&Tag::Trunc), "{tags:?}");
     assert!(tags.contains(&Tag::FloorMod), "{tags:?}");
     assert_parity_masks(ops, 16, vec![(3, 2.0)], &parity_masks());
+}
+
+/// Direct `SampleCube` writes match the wide op bit for bit across full, partial, one-per-quad
+/// and dead-quad masks, overlapping windows, non-contiguous and duplicated coordinates and
+/// out-of-range register fallbacks.
+#[test]
+fn direct_sample_cube_matches_wide_op() {
+    let mut initial: [Lane16; FAST_REG_CAP] = core::array::from_fn(|r| {
+        Lane16::from_array(core::array::from_fn(|i| {
+            ((r * 19 + i) as f32 - 120.0) * 0.41
+        }))
+    });
+    initial[0] = Lane16::zero();
+    let partial = Lane16::from_array(core::array::from_fn(|i| i as f32)).lt(Lane16::splat_f32(7.0));
+    let one_per_quad = Lane16([
+        Lane4::mask_from_bools([true, false, false, false]),
+        Lane4::mask_from_bools([false, true, false, false]),
+        Lane4::mask_from_bools([false, false, true, false]),
+        Lane4::mask_from_bools([false, false, false, true]),
+    ]);
+    let masks = [Lane16::all_ones(), partial, one_per_quad, parity_masks()[2]];
+    let sampler = ProbeSampler;
+    let ctx = Ctx {
+        uniforms: &[],
+        samplers: &sampler,
+        builtins: &[],
+        inputs: &[],
+        const_pool: &[],
+        fragment: true,
+        deriv_scale: 1.0,
+    };
+    let cases = [
+        Op::SampleCube {
+            dst: 0,
+            sampler: 1,
+            x: 10,
+            y: 11,
+            z: 12,
+        },
+        Op::SampleCube {
+            dst: 10,
+            sampler: 1,
+            x: 10,
+            y: 11,
+            z: 12,
+        },
+        Op::SampleCube {
+            dst: 12,
+            sampler: 2,
+            x: 10,
+            y: 11,
+            z: 12,
+        },
+        Op::SampleCube {
+            dst: 11,
+            sampler: 1,
+            x: 10,
+            y: 11,
+            z: 12,
+        },
+        Op::SampleCube {
+            dst: 0,
+            sampler: 3,
+            x: 253,
+            y: 254,
+            z: 255,
+        },
+        Op::SampleCube {
+            dst: 0,
+            sampler: 1,
+            x: 10,
+            y: 13,
+            z: 20,
+        },
+        Op::SampleCube {
+            dst: 0,
+            sampler: 1,
+            x: 20,
+            y: 20,
+            z: 20,
+        },
+        Op::SampleCube {
+            dst: 253,
+            sampler: 1,
+            x: 10,
+            y: 11,
+            z: 12,
+        },
+        Op::SampleCube {
+            dst: 0,
+            sampler: 1,
+            x: 256,
+            y: 1,
+            z: 2,
+        },
+    ];
+    for op in cases {
+        let want_tag = match op {
+            Op::SampleCube { dst, x, y, z, .. }
+                if dst < FAST_REG_CAP as u16 - 3
+                    && x < FAST_REG_CAP as u16
+                    && y < FAST_REG_CAP as u16
+                    && z < FAST_REG_CAP as u16 =>
+            {
+                Tag::SampleCube
+            }
+            _ => Tag::Sample,
+        };
+        for active in masks {
+            let mut expected = initial;
+            exec_sample(&mut expected, &ctx, &active, op);
+            let (actual, tag) = run_fast_op_case(op, &initial, active, &sampler);
+            assert_eq!(tag, want_tag, "{op:?}");
+            for (a, e) in actual.into_iter().zip(expected) {
+                assert_eq!(
+                    a.to_array().map(f32::to_bits),
+                    e.to_array().map(f32::to_bits),
+                    "{op:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Programs with `SampleCube` compact into `Tag::SampleCube` fast ops, drop the wide stream and
+/// keep bit-identical fragment results.
+#[test]
+fn sample_cube_compacts_for_program() {
+    let ops = vec![
+        Op::LoadInput { dst: 0, slot: 0 },
+        Op::LoadInput { dst: 1, slot: 1 },
+        Op::LoadInput { dst: 2, slot: 2 },
+        Op::SampleCube {
+            dst: 4,
+            sampler: 1,
+            x: 0,
+            y: 1,
+            z: 2,
+        },
+        Op::StoreOutput { slot: 0, src: 4 },
+        Op::StoreOutput { slot: 1, src: 5 },
+        Op::StoreOutput { slot: 2, src: 6 },
+        Op::StoreOutput { slot: 3, src: 7 },
+    ];
+    let mut compacted = compiled(ops.clone(), 8, Vec::new());
+    compacted.compact_for_program();
+    let fast = compacted.fast_ops.as_deref().expect("SampleCube compacts");
+    let tags: Vec<u8> = fast.iter().map(|op| op.tag()).collect();
+    assert!(tags.contains(&Tag::SampleCube), "{tags:?}");
+    assert!(!tags.contains(&Tag::Sample), "{tags:?}");
+    assert!(compacted.ops.is_empty(), "the wide stream is dropped");
+    assert_eq!(compacted.op_count(), ops.len());
+    assert_parity_masks(ops, 8, Vec::new(), &parity_masks());
+}
+
+/// Out-of-range `SampleCube` registers stay on the `Tag::Sample` escape and keep the wide
+/// stream instead of compacting.
+#[test]
+fn sample_cube_out_of_range_stays_on_sample_escape() {
+    for op in [
+        Op::SampleCube {
+            dst: 253,
+            sampler: 1,
+            x: 0,
+            y: 1,
+            z: 2,
+        },
+        Op::SampleCube {
+            dst: 0,
+            sampler: 1,
+            x: 256,
+            y: 1,
+            z: 2,
+        },
+    ] {
+        let mut packed = Vec::new();
+        assert!(compile(&[op], &mut packed), "{op:?}");
+        assert_eq!(packed[0].tag(), Tag::Sample, "{op:?}");
+        assert!(try_lower(&[op]).is_none(), "{op:?} must not lower");
+
+        let ops = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            op,
+            Op::StoreOutput { slot: 0, src: 0 },
+        ];
+        let mut compacted = compiled(ops.clone(), FAST_REG_CAP, Vec::new());
+        compacted.compact_for_program();
+        assert!(compacted.fast_ops.is_none(), "{op:?} keeps the wide stream");
+        assert_eq!(compacted.ops.len(), ops.len());
+    }
 }
 
 /// Runs `ops` through the packed stream and the wide interpreter from the same initial

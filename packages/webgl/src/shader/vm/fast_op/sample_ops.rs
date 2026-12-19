@@ -40,6 +40,42 @@ fn sample_window(
     Some((u_ref, v_ref, out))
 }
 
+/// Splits the register file into three sampler inputs and a mutable four-register window.
+/// Returns `None` when an input overlaps the window or the window leaves the file.
+#[inline]
+fn sample_window3(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    dst: usize,
+    i0: usize,
+    i1: usize,
+    i2: usize,
+) -> Option<(&Lane16, &Lane16, &Lane16, &mut [Lane16; 4])> {
+    let end = dst + 4;
+    let overlaps = |i: usize| (dst..end).contains(&i);
+    if end > FAST_REG_CAP || overlaps(i0) || overlaps(i1) || overlaps(i2) {
+        return None;
+    }
+    let (head, rest) = regs.split_at_mut(dst);
+    let (window, tail) = rest.split_at_mut(4);
+    let out: &mut [Lane16; 4] = window.try_into().ok()?;
+    let r0: &Lane16 = if i0 < dst {
+        head.get(i0)?
+    } else {
+        tail.get(i0 - end)?
+    };
+    let r1: &Lane16 = if i1 < dst {
+        head.get(i1)?
+    } else {
+        tail.get(i1 - end)?
+    };
+    let r2: &Lane16 = if i2 < dst {
+        head.get(i2)?
+    } else {
+        tail.get(i2 - end)?
+    };
+    Some((r0, r1, r2, out))
+}
+
 /// Splits the register file into four sampler inputs and a mutable four-register window.
 /// Returns `None` when an input overlaps the window or the window leaves the file.
 #[inline]
@@ -374,6 +410,53 @@ pub(super) fn exec_zero_fast(regs: &mut [Lane16; FAST_REG_CAP], dst: u8) {
     regs.wr(u16::from(dst), Lane16::zero());
 }
 
+/// `SampleCube` direct path: one `sample_cube_16` call straight into the output window when
+/// every lane is live and the direction inputs do not overlap it; a partial batch merges
+/// through a temp so inactive lanes keep their earlier values.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sample_cube_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    ctx: &Ctx<'_>,
+    active: &Lane16,
+    all_active: bool,
+    dst: u8,
+    x: u8,
+    y: u8,
+    z: u8,
+    sampler: u8,
+) {
+    let all_active = all_active && active.mask_all();
+    if !all_active && !active.mask_any() {
+        return;
+    }
+    let (dst_i, x_i, y_i, z_i) = (
+        usize::from(dst),
+        usize::from(x),
+        usize::from(y),
+        usize::from(z),
+    );
+    if all_active {
+        if let Some((x_ref, y_ref, z_ref, out)) = sample_window3(regs, dst_i, x_i, y_i, z_i) {
+            ctx.samplers
+                .sample_cube_16(sampler, x_ref, y_ref, z_ref, active, out);
+            return;
+        }
+    }
+    let mut out = [Lane16::zero(); 4];
+    if let (Some(x_ref), Some(y_ref), Some(z_ref)) = (regs.get(x_i), regs.get(y_i), regs.get(z_i)) {
+        ctx.samplers
+            .sample_cube_16(sampler, x_ref, y_ref, z_ref, active, &mut out);
+    } else {
+        let xv = reg_at(&regs[..], x_i);
+        let yv = reg_at(&regs[..], y_i);
+        let zv = reg_at(&regs[..], z_i);
+        ctx.samplers
+            .sample_cube_16(sampler, &xv, &yv, &zv, active, &mut out);
+    }
+    merge_sampled_window(&mut regs[..], dst_i, active, &out);
+}
+
 /// `SampleCubeLod` direct path: one `sample_cube_lod_16` call straight into the output window
 /// when every lane is live and the direction/lod inputs do not overlap it; a partial batch
 /// merges through a temp so inactive lanes keep their earlier values.
@@ -454,8 +537,8 @@ pub(super) fn texture_size_2d_fast(
     regs[dst_i + 1] = to_lane(hs);
 }
 
-/// `Sample2DLod`, `TexelFetch2D`, `SampleCubeLod` and `TextureSize2D`: direct sampler calls
-/// without the cold `Tag::Sample` escape.
+/// `Sample2DLod`, `TexelFetch2D`, `SampleCube`, `SampleCubeLod` and `TextureSize2D`: direct
+/// sampler calls without the cold `Tag::Sample` escape.
 #[inline(never)]
 pub(super) fn exec_sampler_other_fast(
     regs: &mut [Lane16; FAST_REG_CAP],
@@ -487,6 +570,19 @@ pub(super) fn exec_sampler_other_fast(
             op.d(),
             op.re(),
         ),
+        Tag::SampleCube => {
+            sample_cube_fast(
+                regs,
+                ctx,
+                active,
+                all_active,
+                op.a(),
+                op.b(),
+                op.c(),
+                op.d(),
+                op.e(),
+            );
+        }
         Tag::SampleCubeLod => {
             sample_cube_lod_fast(regs, ctx, active, op.a(), op.b(), op.c(), op.d());
         }

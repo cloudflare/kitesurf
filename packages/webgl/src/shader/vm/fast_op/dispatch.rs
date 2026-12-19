@@ -829,7 +829,7 @@ pub(in crate::shader::vm) fn run(
                     &mut last_shadow,
                 );
             }
-            Tag::Sample2DLod | Tag::SampleCubeLod | Tag::TextureSize2D => {
+            Tag::Sample2DLod | Tag::SampleCube | Tag::SampleCubeLod | Tag::TextureSize2D => {
                 exec_sampler_other_fast(&mut *regs.0, ctx, &masks.active, all_active, op);
             }
             Tag::TexelFetch2D => {

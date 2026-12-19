@@ -23,7 +23,7 @@ use super::math_ops::{
 use super::sample_ops::{
     exec_load_reg_indexed, exec_load_uniform_indexed, exec_sample_2d_fast,
     exec_sample_2d_shadow_fast, exec_sample_escape_fast, exec_sampler_other_fast, exec_vec_store,
-    exec_zero_fast, sample_cube_lod_fast, texture_size_2d_fast,
+    exec_zero_fast, sample_cube_fast, sample_cube_lod_fast, texture_size_2d_fast,
 };
 use super::vec_ops::{
     exec_bitwise_fast, exec_cold_math_pair, exec_dot3_fast, exec_int_fast, exec_math_fast,
@@ -360,6 +360,19 @@ pub(super) fn exec_cold_fast(
         }
         Tag::SampleCubeLod => {
             sample_cube_lod_fast(regs, ctx, &masks.active, op.a(), op.b(), op.c(), op.d());
+        }
+        Tag::SampleCube => {
+            sample_cube_fast(
+                regs,
+                ctx,
+                &masks.active,
+                all_active,
+                op.a(),
+                op.b(),
+                op.c(),
+                op.d(),
+                op.e(),
+            );
         }
         Tag::TextureSize2D => {
             texture_size_2d_fast(regs, ctx, op.a(), op.b(), op.c());

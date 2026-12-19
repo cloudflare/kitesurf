@@ -232,6 +232,7 @@ fn fast_op_breaks_vrs(op: FastOp, slow_ops: &[Op], allow_branchless_select: bool
         | Tag::VecBinNorm3
         | Tag::Dot3Max
         | Tag::SampleCubeLod
+        | Tag::SampleCube
         | Tag::TextureSize2D => false,
         _ => true,
     }

@@ -211,7 +211,31 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
                 Some(FastOp::new(Tag::Sample, 0, 0, 0, 0, 0, idx))
             }
         }
-        Op::SampleCube { .. } => Some(FastOp::new(Tag::Sample, 0, 0, 0, 0, 0, idx)),
+        Op::SampleCube {
+            dst,
+            sampler,
+            x,
+            y,
+            z,
+        } => {
+            if dst < FAST_REG_CAP as u16 - 3
+                && x < FAST_REG_CAP as u16
+                && y < FAST_REG_CAP as u16
+                && z < FAST_REG_CAP as u16
+            {
+                Some(FastOp::new(
+                    Tag::SampleCube,
+                    dst as u8,
+                    x as u8,
+                    y as u8,
+                    z as u8,
+                    sampler,
+                    0,
+                ))
+            } else {
+                Some(FastOp::new(Tag::Sample, 0, 0, 0, 0, 0, idx))
+            }
+        }
         // The remaining W34 texture ops stay on the shared cold sampler path: they re-read their
         // wide op and never add a dispatch arm (or a register window) to the hot loop.
         Op::Sample2DArray { .. }
