@@ -234,6 +234,99 @@ fn encode_srgb_avg(avg: &mut [f32; 4]) {
     avg[2] = linear_to_srgb_channel(avg[2]);
 }
 
+/// Decodes one `U8` texel through the sRGB LUT: RGB linear, alpha linear.
+#[inline(always)]
+fn decode_srgb_u8_pixel(px: [u8; 4]) -> [f32; 4] {
+    [
+        SRGB_TO_LINEAR[px[0] as usize],
+        SRGB_TO_LINEAR[px[1] as usize],
+        SRGB_TO_LINEAR[px[2] as usize],
+        from_u8(px[3]),
+    ]
+}
+
+/// Encodes one averaged RGBA texel to sRGB bytes with the table encoder; alpha stays linear.
+#[inline(always)]
+fn encode_srgb_u8_pixel(avg: [f32; 4]) -> [u8; 4] {
+    [
+        crate::target::Rgba8Bytes::encode_srgb_channel(avg[0]),
+        crate::target::Rgba8Bytes::encode_srgb_channel(avg[1]),
+        crate::target::Rgba8Bytes::encode_srgb_channel(avg[2]),
+        to_u8(avg[3]),
+    ]
+}
+
+/// 2x2 sRGB `U8` box filter: averages four decoded texels and re-encodes without `powf`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn downsample_srgb_u8_plane(
+    src: &[[u8; 4]],
+    sw: usize,
+    sh: usize,
+    dst: &mut [[u8; 4]],
+    dw: usize,
+    dh: usize,
+) {
+    for y in 0..dh {
+        let y0 = (y * 2).min(sh - 1);
+        let y1 = (y * 2 + 1).min(sh - 1);
+        let dst_row = &mut dst[y * dw..(y + 1) * dw];
+        for (x, out_px) in dst_row.iter_mut().enumerate() {
+            let x0 = (x * 2).min(sw - 1);
+            let x1 = (x * 2 + 1).min(sw - 1);
+            let a = decode_srgb_u8_pixel(src[y0 * sw + x0]);
+            let b = decode_srgb_u8_pixel(src[y0 * sw + x1]);
+            let c = decode_srgb_u8_pixel(src[y1 * sw + x0]);
+            let d = decode_srgb_u8_pixel(src[y1 * sw + x1]);
+            let mut avg = [0.0f32; 4];
+            for (i, slot) in avg.iter_mut().enumerate() {
+                *slot = (a[i] + b[i] + c[i] + d[i]) * 0.25;
+            }
+            *out_px = encode_srgb_u8_pixel(avg);
+        }
+    }
+}
+
+/// 2x2x2 sRGB `U8` box filter: averages eight decoded texels and re-encodes without `powf`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn downsample_srgb_u8_3d(
+    src: &[[u8; 4]],
+    sw: usize,
+    sh: usize,
+    sd: usize,
+    dst: &mut [[u8; 4]],
+    dw: usize,
+    dh: usize,
+    dd: usize,
+) {
+    let src_layer = sw * sh;
+    let dst_layer = dw * dh;
+    for z in 0..dd {
+        let z0 = (z * 2).min(sd - 1);
+        let z1 = (z * 2 + 1).min(sd - 1);
+        for y in 0..dh {
+            let y0 = (y * 2).min(sh - 1);
+            let y1 = (y * 2 + 1).min(sh - 1);
+            for x in 0..dw {
+                let x0 = (x * 2).min(sw - 1);
+                let x1 = (x * 2 + 1).min(sw - 1);
+                let mut avg = [0.0f32; 4];
+                for base in [z0 * src_layer, z1 * src_layer] {
+                    let a = decode_srgb_u8_pixel(src[base + y0 * sw + x0]);
+                    let b = decode_srgb_u8_pixel(src[base + y0 * sw + x1]);
+                    let c = decode_srgb_u8_pixel(src[base + y1 * sw + x0]);
+                    let d = decode_srgb_u8_pixel(src[base + y1 * sw + x1]);
+                    for (i, slot) in avg.iter_mut().enumerate() {
+                        *slot += (a[i] + b[i] + c[i] + d[i]) * 0.125;
+                    }
+                }
+                dst[z * dst_layer + y * dw + x] = encode_srgb_u8_pixel(avg);
+            }
+        }
+    }
+}
+
 #[inline(never)]
 pub(super) fn downsample(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) -> TexelData {
     let sw = src.width as usize;
@@ -255,6 +348,22 @@ pub(super) fn downsample(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) ->
         }
     }
     let mut out = zeroed_mip_target(dw, dh, 1, format, &src.data);
+    if format.is_srgb() {
+        if let TexelData::U8(bytes) = &src.data {
+            if let TexelData::U8(dst) = &mut out {
+                let src_count = sw.saturating_mul(sh);
+                let dst_count = (dw as usize).saturating_mul(dh as usize);
+                let (src_chunks, _) = bytes.as_chunks::<4>();
+                let (dst_chunks, _) = dst.as_chunks_mut::<4>();
+                if let (Some(src_px), Some(dst_px)) =
+                    (src_chunks.get(..src_count), dst_chunks.get_mut(..dst_count))
+                {
+                    downsample_srgb_u8_plane(src_px, sw, sh, dst_px, dw as usize, dh as usize);
+                    return pack_decoded(out, format, dw, dh, 1);
+                }
+            }
+        }
+    }
     let srgb = format.is_srgb();
     for y in 0..dh as usize {
         for x in 0..dw as usize {
@@ -313,6 +422,34 @@ pub(super) fn downsample_layers(src: &MipLevel, dw: u32, dh: u32, format: TexFor
         }
     }
     let mut out = zeroed_mip_target(dw, dh, depth as u32, format, &src.data);
+    if format.is_srgb() {
+        if let TexelData::U8(bytes) = &src.data {
+            if let TexelData::U8(dst) = &mut out {
+                let src_needed = src_layer.saturating_mul(depth);
+                let dst_needed = dst_layer.saturating_mul(depth);
+                let (src_chunks, _) = bytes.as_chunks::<4>();
+                let (dst_chunks, _) = dst.as_chunks_mut::<4>();
+                if let (Some(src_px), Some(dst_px)) = (
+                    src_chunks.get(..src_needed),
+                    dst_chunks.get_mut(..dst_needed),
+                ) {
+                    for z in 0..depth {
+                        let src_start = z * src_layer;
+                        let dst_start = z * dst_layer;
+                        downsample_srgb_u8_plane(
+                            &src_px[src_start..src_start + src_layer],
+                            sw,
+                            sh,
+                            &mut dst_px[dst_start..dst_start + dst_layer],
+                            dw as usize,
+                            dh as usize,
+                        );
+                    }
+                    return pack_decoded(out, format, dw, dh, depth as u32);
+                }
+            }
+        }
+    }
     let srgb = format.is_srgb();
     for z in 0..depth {
         for y in 0..dh as usize {
@@ -357,6 +494,32 @@ pub(super) fn downsample_3d(
     let mut out = zeroed_mip_target(dw, dh, dd, format, &src.data);
     let src_layer = sw * sh;
     let dst_layer = dw as usize * dh as usize;
+    if format.is_srgb() {
+        if let TexelData::U8(bytes) = &src.data {
+            if let TexelData::U8(dst) = &mut out {
+                let src_needed = src_layer.saturating_mul(sd);
+                let dst_needed = dst_layer.saturating_mul(dd as usize);
+                let (src_chunks, _) = bytes.as_chunks::<4>();
+                let (dst_chunks, _) = dst.as_chunks_mut::<4>();
+                if let (Some(src_px), Some(dst_px)) = (
+                    src_chunks.get(..src_needed),
+                    dst_chunks.get_mut(..dst_needed),
+                ) {
+                    downsample_srgb_u8_3d(
+                        src_px,
+                        sw,
+                        sh,
+                        sd,
+                        dst_px,
+                        dw as usize,
+                        dh as usize,
+                        dd as usize,
+                    );
+                    return pack_decoded(out, format, dw, dh, dd);
+                }
+            }
+        }
+    }
     let srgb = format.is_srgb();
     for z in 0..dd as usize {
         let z0 = (z * 2).min(sd - 1);
@@ -686,13 +849,16 @@ mod tests {
                     let y0 = (y * 2).min(sh - 1);
                     let y1 = (y * 2 + 1).min(sh - 1);
                     let base = z * src_layer;
-                    let a = read_level_texel(src, base + y0 * sw + x0);
-                    let b = read_level_texel(src, base + y0 * sw + x1);
-                    let c = read_level_texel(src, base + y1 * sw + x0);
-                    let d = read_level_texel(src, base + y1 * sw + x1);
+                    let a = read_level_srgb_texel(src, base + y0 * sw + x0);
+                    let b = read_level_srgb_texel(src, base + y0 * sw + x1);
+                    let c = read_level_srgb_texel(src, base + y1 * sw + x0);
+                    let d = read_level_srgb_texel(src, base + y1 * sw + x1);
                     let mut avg = [0.0f32; 4];
                     for (i, slot) in avg.iter_mut().enumerate() {
                         *slot = (a[i] + b[i] + c[i] + d[i]) * 0.25;
+                    }
+                    if format.is_srgb() {
+                        encode_srgb_avg(&mut avg);
                     }
                     write_texel_fmt(&mut out, format, z * dst_layer + y * dw as usize + x, avg);
                 }
@@ -831,6 +997,21 @@ mod tests {
         let got = downsample_layers(&src, 2, 2, TexFormat::Rgba8);
         let want = scalar_downsample_layers(&src, 2, 2, TexFormat::Rgba8);
         assert_same(&got, &want, "rgba8 layers");
+    }
+
+    #[test]
+    fn srgb_layers_downsample_matches_scalar() {
+        let (w, h, depth) = (4, 4, 2);
+        let mut bytes = patterned_rgba(w, h);
+        let layer = patterned_rgba(w, h);
+        bytes.extend(layer.into_iter().map(|b| b.wrapping_add(37)));
+        for format in [TexFormat::Srgb8Alpha8, TexFormat::Srgb8] {
+            let mut src = u8_level(w, h, format, bytes.clone());
+            src.depth = depth;
+            let got = downsample_layers(&src, 2, 2, format);
+            let want = scalar_downsample_layers(&src, 2, 2, format);
+            assert_same(&got, &want, &format!("srgb layers {format:?}"));
+        }
     }
 
     #[test]

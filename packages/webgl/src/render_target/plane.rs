@@ -16,7 +16,7 @@ pub(super) fn to_u8(v: f32) -> u8 {
 /// plus one exact threshold compare reproduces `to_u8(srgb_encode(v))` for every `f32`.
 /// NaN and negatives map to 0, and values at or above 1.0 map to 255.
 #[inline(always)]
-pub(super) fn linear_to_srgb_u8(v: f32) -> u8 {
+pub(crate) fn linear_to_srgb_u8(v: f32) -> u8 {
     if v.is_nan() || v <= 0.0 {
         return 0;
     }
@@ -309,6 +309,12 @@ impl Rgba8Bytes {
     pub fn reset(&mut self, width: u32, height: u32) {
         self.bytes.clear();
         self.bytes.resize(plane_len(width, height, 4), 0);
+    }
+
+    /// Encodes one normalized linear RGB channel to its sRGB byte with the table encoder.
+    #[inline(always)]
+    pub(crate) fn encode_srgb_channel(v: f32) -> u8 {
+        linear_to_srgb_u8(v)
     }
 }
 
