@@ -957,11 +957,10 @@ impl<'a> Raster<'a> {
                 }
             }
             let ys = quad_ys(qy, &self.zless);
-            self.zless.ey = [
-                self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
-                self.zless.eb[1].mul(ys).add(self.zless.ec[1]),
-                self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
-            ];
+            let ey0 = self.zless.eb[0].mul(ys).add(self.zless.ec[0]);
+            let ey1 = self.zless.eb[1].mul(ys).add(self.zless.ec[1]);
+            let ey2 = self.zless.eb[2].mul(ys).add(self.zless.ec[2]);
+            self.zless.ey = [ey0, ey1, ey2];
             let pair_y = (ly as u32) < (TILE_SIZE - 1) as u32;
             let row_y_mask = 0xFu32
                 & if qy < y0 { !0b0011 } else { 0xFu32 }
@@ -973,6 +972,13 @@ impl<'a> Raster<'a> {
             } else {
                 0
             };
+            let ea0 = self.zless.ea[0];
+            let ea1 = self.zless.ea[1];
+            let ea2 = self.zless.ea[2];
+            let eth0 = self.zless.eth[0];
+            let eth1 = self.zless.eth[1];
+            let eth2 = self.zless.eth[2];
+            let two = Lane4::splat_f32(2.0);
             let mut qx = x_start;
             while qx < x1 {
                 let lx = qx - tile.x;
@@ -992,17 +998,66 @@ impl<'a> Raster<'a> {
                         row_skip != 0 && (lxb & 7) != 7 && row_skip & (1 << ((lxb >> 3) & 3)) != 0;
                     if !skip_b {
                         let interior = row_interior && qx >= x_int0 && qx + 2 < x_int1;
-                        let bounds = row_y_mask | (u32::from(interior) << 4);
                         let depth_idx = (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5)
                             | ((lx as u32) & (TILE_SIZE as u32 - 1));
-                        self.zless_quad_pair::<LEQUAL, COVERED, VRS, CACHED, false>(
-                            tri,
-                            qx,
-                            qy,
-                            depth_idx as usize,
-                            bounds,
-                            src,
-                        );
+                        if !COVERED && CACHED {
+                            let xs_a = quad_xs(qx, &self.zless);
+                            let xs_b = xs_a.add(two);
+                            let e0a = xs_a.mul(ea0).add(ey0);
+                            let e1a = xs_a.mul(ea1).add(ey1);
+                            let e2a = xs_a.mul(ea2).add(ey2);
+                            let mut cov_a =
+                                e0a.ge(eth0).and(e1a.ge(eth1)).and(e2a.ge(eth2)).bitmask();
+                            if !interior && cov_a != 0 {
+                                if qx < x0 {
+                                    cov_a &= !0b0101;
+                                }
+                                if qx + 1 >= x1 {
+                                    cov_a &= !0b1010;
+                                }
+                                cov_a &= row_y_mask;
+                            }
+                            let e0b = xs_b.mul(ea0).add(ey0);
+                            let e1b = xs_b.mul(ea1).add(ey1);
+                            let e2b = xs_b.mul(ea2).add(ey2);
+                            let mut cov_b =
+                                e0b.ge(eth0).and(e1b.ge(eth1)).and(e2b.ge(eth2)).bitmask();
+                            if !interior && cov_b != 0 {
+                                let qxb = qx + 2;
+                                if qxb < x0 {
+                                    cov_b &= !0b0101;
+                                }
+                                if qxb + 1 >= x1 {
+                                    cov_b &= !0b1010;
+                                }
+                                cov_b &= row_y_mask;
+                            }
+                            if cov_a != 0 || cov_b != 0 {
+                                self.zless_commit_pair_cached::<LEQUAL, VRS>(
+                                    tri,
+                                    qx,
+                                    qy,
+                                    depth_idx as usize,
+                                    e0a,
+                                    e2a,
+                                    cov_a,
+                                    e0b,
+                                    e2b,
+                                    cov_b,
+                                    src,
+                                );
+                            }
+                        } else {
+                            let bounds = row_y_mask | (u32::from(interior) << 4);
+                            self.zless_quad_pair::<LEQUAL, COVERED, VRS, CACHED, false>(
+                                tri,
+                                qx,
+                                qy,
+                                depth_idx as usize,
+                                bounds,
+                                src,
+                            );
+                        }
                         qx += 4;
                         continue;
                     }
@@ -1434,6 +1489,42 @@ impl<'a> Raster<'a> {
         } else {
             self.zless_depth_pair_nocache(qx, qy, interior)
         };
+        let inv_area = self.zless.inv_area;
+        let w2a = e0a.mul(inv_area);
+        let w1a = e2a.mul(inv_area);
+        let w2b = e0b.mul(inv_area);
+        let w1b = e2b.mul(inv_area);
+        self.zless_queue_pair::<LEQUAL, VRS>(
+            tri, qx, qy, w1a, w2a, cov_a, cur_a, w1b, w2b, cov_b, cur_b, src,
+        );
+    }
+
+    /// Commits a covered cached quad pair whose edge values were already evaluated in the span loop.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn zless_commit_pair_cached<const LEQUAL: bool, const VRS: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        qx: i32,
+        qy: i32,
+        depth_idx: usize,
+        e0a: Lane4,
+        e2a: Lane4,
+        cov_a: u32,
+        e0b: Lane4,
+        e2b: Lane4,
+        cov_b: u32,
+        src: &[f32],
+    ) {
+        if self.batch.multi_tri && self.zless_pending_has_pair::<VRS>(qx, qx + 2, qy, cov_a, cov_b)
+        {
+            self.finish_staged_vrs(tri);
+            self.flush();
+        }
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
+        let (cur_a, cur_b) = load_depth_pair_tile(cache, depth_idx);
         let inv_area = self.zless.inv_area;
         let w2a = e0a.mul(inv_area);
         let w1a = e2a.mul(inv_area);
