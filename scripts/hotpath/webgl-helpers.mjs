@@ -564,6 +564,10 @@ export function glDocument(width, height, opts = {}) {
     doc.webglCreate(node, width, height, webgl2, true, true, stencil, true, false),
     "webglCreate",
   );
+  if (webgl2) {
+    doc.webglEnableExtension(node, "EXT_color_buffer_float");
+    doc.webglEnableExtension(node, "OES_texture_float_linear");
+  }
   return { doc, node };
 }
 

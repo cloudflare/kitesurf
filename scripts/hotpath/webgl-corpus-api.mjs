@@ -324,7 +324,7 @@ function mrt4AttachMixedState() {
     .texParameteri(GL.TEXTURE_2D, GL.TEXTURE_WRAP_S, GL.CLAMP_TO_EDGE)
     .texParameteri(GL.TEXTURE_2D, GL.TEXTURE_WRAP_T, GL.CLAMP_TO_EDGE)
     .texImage2D(GL.TEXTURE_2D, 0, RG16F, gbufW, gbufH, null, {
-      format: GL.RGBA,
+      format: RG,
       type: GL.HALF_FLOAT,
     })
     .bindTexture(GL.TEXTURE_2D, t3)
@@ -698,13 +698,13 @@ function texWrapMirroredState() {
       .texParameteri(GL.TEXTURE_2D, GL.TEXTURE_MAG_FILTER, GL.LINEAR)
       .texParameteri(GL.TEXTURE_2D, GL.TEXTURE_WRAP_S, GL.REPEAT)
       .texParameteri(GL.TEXTURE_2D, GL.TEXTURE_WRAP_T, GL.REPEAT)
-      .texParameteri(GL.TEXTURE_2D, TEXTURE_BASE_LEVEL, 1)
-      .texParameteri(GL.TEXTURE_2D, TEXTURE_MAX_LEVEL, 5)
       .texImage2D(GL.TEXTURE_2D, 0, GL.RGBA8, 64, 64, texels, {
         format: GL.RGBA,
         type: GL.UNSIGNED_BYTE,
       })
       .generateMipmap(GL.TEXTURE_2D)
+      .texParameteri(GL.TEXTURE_2D, TEXTURE_BASE_LEVEL, 1)
+      .texParameteri(GL.TEXTURE_2D, TEXTURE_MAX_LEVEL, 5)
       .uniform1iv(uS[0], [0])
       .uniform1iv(uS[1], [1])
       .uniform1iv(uS[2], [2])
@@ -723,8 +723,6 @@ function texWrapMirroredState() {
       cmdSamplerParameteri(s1, GL.TEXTURE_MAG_FILTER, GL.LINEAR),
       cmdSamplerParameteri(s1, GL.TEXTURE_WRAP_S, GL.CLAMP_TO_EDGE),
       cmdSamplerParameteri(s1, GL.TEXTURE_WRAP_T, GL.CLAMP_TO_EDGE),
-      cmdSamplerParameteri(s1, TEXTURE_BASE_LEVEL, 1),
-      cmdSamplerParameteri(s1, TEXTURE_MAX_LEVEL, 4),
       cmdSamplerParameteri(s2, GL.TEXTURE_MIN_FILTER, GL.LINEAR_MIPMAP_LINEAR),
       cmdSamplerParameteri(s2, GL.TEXTURE_MAG_FILTER, GL.LINEAR),
       cmdSamplerParameteri(s2, GL.TEXTURE_WRAP_S, GL.REPEAT),
@@ -1661,7 +1659,7 @@ function copytexBlitMsaaState() {
     .disable(GL.SCISSOR_TEST)
     .blitFramebuffer(
       [0, 0, WIDTH, HEIGHT],
-      [0, 0, 320, 240],
+      [320, 240, 640, 480],
       GL.COLOR_BUFFER_BIT,
       GL.LINEAR,
     )
@@ -1681,7 +1679,7 @@ function copytexBlitMsaaState() {
     .bindFramebuffer(GL.DRAW_FRAMEBUFFER, bFbo)
     .blitFramebuffer(
       [0, 0, 320, 240],
-      [320, 240, 640, 480],
+      [0, 0, 320, 240],
       GL.COLOR_BUFFER_BIT,
       GL.NEAREST,
     )
@@ -2049,7 +2047,7 @@ void main() {
   s = (s << ivec4(2)) & ivec4(0x00FFFFFF);
   uvec4 bits = floatBitsToUint(vec4(vUv, float(v.x & 255u) * 0.00390625, 1.0));
   vec4 f = uintBitsToFloat((bits & uvec4(0x007FFFFFu)) | uvec4(0x3F800000u));
-  int hp = packHalf2x16(vec2(vUv.x * 1.5 - 0.25, vUv.y * 1.5 - 0.25));
+  uint hp = packHalf2x16(vec2(vUv.x * 1.5 - 0.25, vUv.y * 1.5 - 0.25));
   vec2 uvh = unpackHalf2x16(hp);
   vec3 col = vec3(f.x - 1.0, f.y - 1.0, f.z - 1.0) * 0.55;
   col += vec3(

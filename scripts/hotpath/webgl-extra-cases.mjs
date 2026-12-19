@@ -296,7 +296,8 @@ void main() {
   gl_Position = vec4(aPos, 0.0, 1.0);
 }`;
 
-const SPRITE_FS = `precision highp float;
+const SPRITE_FS = `#extension GL_OES_standard_derivatives : enable
+precision highp float;
 varying vec2 vUv;
 varying vec4 vColor;
 uniform sampler2D uSprite;
@@ -375,6 +376,7 @@ function spriteVertices() {
 
 function spriteBatchState() {
   const { doc, node } = glDocument(800, 600);
+  doc.webglEnableExtension(node, "OES_standard_derivatives");
   const program = glProgram(doc, node, SPRITE_VS, SPRITE_FS);
   const vbo = glBuffer(doc, node);
   const tex = glCreateObj(doc, node, OBJ.TEXTURE, 0);

@@ -2076,8 +2076,8 @@ void main() {
 const TEX3D_FS = `#version 300 es
 precision highp float;
 in vec2 vUv;
-uniform sampler2DArray uArray;
-uniform sampler3D uVolume;
+uniform mediump sampler2DArray uArray;
+uniform mediump sampler3D uVolume;
 out vec4 fragColor;
 void main() {
   vec4 a = texture(uArray, vec3(vUv, vUv.x * 7.0));

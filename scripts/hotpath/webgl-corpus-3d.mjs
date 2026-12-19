@@ -1328,11 +1328,11 @@ function fxaaTonemapState() {
   const finished = cmds.finish();
 
   return glState("fxaa-tonemap", doc, node, finished, (d, n) => {
-    const center = pixel(d, n, 400, 300);
+    const spherePx = pixel(d, n, 200, 350);
     const corner = pixel(d, n, 5, 5);
-    check(center.length === 4 && corner.length === 4, "fxaa-tonemap readPixels");
-    check(center[3] === 255 && corner[3] === 255, "fxaa-tonemap alpha");
-    check(!samePixel(center, corner), "fxaa-tonemap did not draw");
+    check(spherePx.length === 4 && corner.length === 4, "fxaa-tonemap readPixels");
+    check(spherePx[3] === 255 && corner[3] === 255, "fxaa-tonemap alpha");
+    check(!samePixel(spherePx, corner), "fxaa-tonemap did not draw");
   });
 }
 
@@ -1873,6 +1873,7 @@ function csm3CascadeShadowState() {
       .enableVertexAttribArray(dPos)
       .enableVertexAttribArray(mPos)
       .enableVertexAttribArray(mNormal)
+      .vertexAttribPointer(mNormal, 3, GL.FLOAT, false, sphere.stride, 12)
       .useProgram(depthProgram)
       .useProgram(mainProgram)
       .uniformMatrix4fv(mViewProj, false, viewProj)
@@ -1940,7 +1941,7 @@ function csm3CascadeShadowState() {
     cmds
       .bindBuffer(GL.ARRAY_BUFFER, vbo)
       .vertexAttribPointer(mPos, 3, GL.FLOAT, false, geom.stride, 0)
-      .vertexAttribPointer(mNormal, 3, GL.FLOAT, false, geom.stride, 12)
+      .vertexAttribPointer(mNormal, 3, GL.FLOAT, false, geom.stride, geom.stride >= 24 ? 12 : 0)
       .bindBuffer(GL.ELEMENT_ARRAY_BUFFER, ibo)
       .uniformMatrix4fv(mModel, false, model)
       .uniformMatrix3fv(mNormalMat, false, normalMat3(model))
@@ -2153,6 +2154,7 @@ function pointLightCubeshadowState() {
       .enableVertexAttribArray(dPos)
       .enableVertexAttribArray(mPos)
       .enableVertexAttribArray(mNormal)
+      .vertexAttribPointer(mNormal, 3, GL.FLOAT, false, sphere.stride, 12)
       .useProgram(depthProgram)
       .uniform3fv(dLightPos, lightPos)
       .uniform1fv(dFarDist, [farDist])
@@ -2214,7 +2216,7 @@ function pointLightCubeshadowState() {
     cmds
       .bindBuffer(GL.ARRAY_BUFFER, vbo)
       .vertexAttribPointer(mPos, 3, GL.FLOAT, false, geom.stride, 0)
-      .vertexAttribPointer(mNormal, 3, GL.FLOAT, false, geom.stride, 12)
+      .vertexAttribPointer(mNormal, 3, GL.FLOAT, false, geom.stride, geom.stride >= 24 ? 12 : 0)
       .bindBuffer(GL.ELEMENT_ARRAY_BUFFER, ibo)
       .uniformMatrix4fv(mModel, false, model)
       .uniformMatrix3fv(mNormalMat, false, normalMat3(model))

@@ -1864,6 +1864,7 @@ function vectorStencilCoverState() {
       .enableVertexAttribArray(sPos)
       .enableVertexAttribArray(fPos)
       .enableVertexAttribArray(fLocal)
+      .vertexAttribPointer(fLocal, 2, GL.FLOAT, false, 16, 8)
       .finish(),
   );
 
@@ -2313,8 +2314,8 @@ const DATA_FS = `#version 300 es
 precision highp float;
 precision highp int;
 uniform sampler2D uFlow;
-uniform isampler2D uField;
-uniform usampler2D uMask;
+uniform highp isampler2D uField;
+uniform highp usampler2D uMask;
 uniform float uTime;
 in vec2 vCell;
 in float vHeight;

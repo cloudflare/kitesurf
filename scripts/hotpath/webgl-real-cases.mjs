@@ -679,7 +679,6 @@ function skinningPcfState() {
   const diffuseData = cubeFaceTexels(16, [210, 190, 170, 255]);
 
   const dPos = attribLocation(doc, node, depthProgram, "aPos");
-  const dNormal = attribLocation(doc, node, depthProgram, "aNormal");
   const dBoneIds = attribLocation(doc, node, depthProgram, "aBoneIds");
   const dWeights = attribLocation(doc, node, depthProgram, "aWeights");
   const dBoneTex = uniformLocation(doc, node, depthProgram, "uBoneTexture");
@@ -796,8 +795,8 @@ function skinningPcfState() {
       .bindBuffer(GL.ARRAY_BUFFER, charVbo)
       .enableVertexAttribArray(dPos)
       .vertexAttribPointer(dPos, 3, GL.FLOAT, false, 56, 0)
-      .enableVertexAttribArray(dNormal)
-      .vertexAttribPointer(dNormal, 3, GL.FLOAT, false, 56, 12)
+      .enableVertexAttribArray(cNormal)
+      .vertexAttribPointer(cNormal, 3, GL.FLOAT, false, 56, 12)
       .enableVertexAttribArray(dBoneIds)
       .vertexAttribPointer(dBoneIds, 4, GL.FLOAT, false, 56, 24)
       .enableVertexAttribArray(dWeights)
@@ -853,7 +852,7 @@ function skinningPcfState() {
     .useProgram(depthProgram)
     .bindBuffer(GL.ARRAY_BUFFER, charVbo)
     .vertexAttribPointer(dPos, 3, GL.FLOAT, false, 56, 0)
-    .vertexAttribPointer(dNormal, 3, GL.FLOAT, false, 56, 12)
+    .vertexAttribPointer(cNormal, 3, GL.FLOAT, false, 56, 12)
     .vertexAttribPointer(dBoneIds, 4, GL.FLOAT, false, 56, 24)
     .vertexAttribPointer(dWeights, 4, GL.FLOAT, false, 56, 40)
     .bindBuffer(GL.ELEMENT_ARRAY_BUFFER, charIbo)
