@@ -440,6 +440,7 @@ mod tests {
     use crate::fragment::FragmentPayload;
     use crate::geometry::PhysicalRect;
     use crate::query;
+    use wave_dom::element::{ImageResourceState, ReplacedData};
     use wave_dom::{Document, NodeId};
     use wave_text::TextContext;
     use std::mem::size_of;
@@ -1258,7 +1259,32 @@ mod tests {
         );
         let pic = rect_of(&doc, &engine, "pic");
         close(pic.width, 140.0);
-        close(pic.height, 290.0);
+        close(pic.height, 90.0);
+
+        let mut doc = Document::from_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='root' style='width:200px'>\
+             <img id='natural' width='20' height='50' style='width:100px;height:auto;border:20px solid;aspect-ratio:auto 2/1'></div></body></html>",
+        );
+        let natural = node_id(&doc, "natural");
+        doc.element_mut(natural)
+            .expect("img element")
+            .ensure_rare()
+            .replaced = Some(Box::new(ReplacedData::Image(ImageResourceState {
+            src: String::new(),
+            natural_width: 20,
+            natural_height: 50,
+            loaded: true,
+            dims_only: false,
+            request_id: 0,
+        })));
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        engine.layout_document(&doc, &mut text);
+        let natural = rect_of(&doc, &engine, "natural");
+        close(natural.width, 140.0);
+        close(natural.height, 290.0);
     }
 
     #[test]
@@ -1271,5 +1297,75 @@ mod tests {
         let c = rect_of(&doc, &engine, "c");
         close(c.width, 100.0);
         close(c.height, 50.0);
+    }
+
+    #[test]
+    fn inline_flex_ignores_indefinite_percentage_child_width() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='root' style='width:200px'>\
+             <div id='f' style='display:inline-flex'><div style='width:50%'>\
+             <div style='width:40px;height:10px'></div></div></div></div></body></html>",
+        );
+        let f = rect_of(&doc, &engine, "f");
+        close(f.width, 40.0);
+        close(f.height, 10.0);
+    }
+
+    #[test]
+    fn replaced_border_box_aspect_ratio_applies_to_border_box() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='root' style='width:200px'>\
+             <img id='pic' style='width:100px;height:auto;border:20px solid;box-sizing:border-box;aspect-ratio:2/1'></div></body></html>",
+        );
+        let pic = rect_of(&doc, &engine, "pic");
+        close(pic.width, 100.0);
+        close(pic.height, 50.0);
+    }
+
+    #[test]
+    fn root_html_establishes_bfc_and_contains_body_margins() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 20px; width: 50px; height: 40px; }</style></head><body></body></html>",
+        );
+        let html = doc.query_selector(doc.root(), "html").unwrap().unwrap();
+        let html_rect = engine.bounding_client_rect(html).expect("html rect");
+        close(html_rect.x, 0.0);
+        close(html_rect.y, 0.0);
+        close(html_rect.width, 800.0);
+        close(html_rect.height, 80.0);
+        let body = doc.query_selector(doc.root(), "body").unwrap().unwrap();
+        let body_rect = engine.bounding_client_rect(body).expect("body rect");
+        close(body_rect.x, 20.0);
+        close(body_rect.y, 20.0);
+        close(body_rect.width, 50.0);
+        close(body_rect.height, 40.0);
+    }
+
+    #[test]
+    fn rtl_container_orders_ltr_spans_left_to_right() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='root' style='width:200px;direction:rtl;font-size:10px;line-height:12px'>\
+             <span id='a'>abc</span><span id='b'>def</span></div></body></html>",
+        );
+        let a = rect_of(&doc, &engine, "a");
+        let b = rect_of(&doc, &engine, "b");
+        assert!(a.x < b.x, "a={a:?} b={b:?}");
+    }
+
+    #[test]
+    fn rtl_container_reorders_inline_blocks_right_to_left() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='root' style='width:200px;direction:rtl'>\
+             <span id='a' style='display:inline-block;width:20px;height:10px'></span>\
+             <span id='b' style='display:inline-block;width:20px;height:10px'></span></div></body></html>",
+        );
+        let a = rect_of(&doc, &engine, "a");
+        let b = rect_of(&doc, &engine, "b");
+        close(a.x, 180.0);
+        close(b.x, 160.0);
     }
 }

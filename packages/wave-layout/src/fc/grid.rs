@@ -1823,7 +1823,11 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
             },
         ),
         (None, Some(h), None) => (
-            ((i.contribution.max_i - ii - im[0] - im[1]).max(0.0)).min(ia),
+            if ja == AlignValue::Stretch && ic == 0 {
+                ia
+            } else {
+                ((i.contribution.max_i - ii - im[0] - im[1]).max(0.0)).min(ia)
+            },
             h,
         ),
         (None, None, Some(r)) if ja == AlignValue::Stretch => (ia, block_from_inline(ia, r, mode)),
@@ -3555,6 +3559,42 @@ mod tests {
         let rect = find(&f, r, item).border_rect;
         close(rect.x, 10.0);
         close(rect.y, 5.0);
+    }
+
+    #[test]
+    fn stretch_auto_width_definite_height_item_fills_grid_area() {
+        let mut t = BoxTree::new();
+        let root = grid(
+            &mut t,
+            BoxStyle {
+                display: DisplayMode::Grid,
+                width: LengthPctAuto::Px(100.0),
+                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
+                ..BoxStyle::default()
+            },
+        );
+        let with_text = child(
+            &mut t,
+            root,
+            BoxStyle {
+                height: LengthPctAuto::Px(10.0),
+                ..BoxStyle::default()
+            },
+        );
+        text(&mut t, with_text, "x", BoxStyle::default());
+        let empty = child(
+            &mut t,
+            root,
+            BoxStyle {
+                height: LengthPctAuto::Px(10.0),
+                ..BoxStyle::default()
+            },
+        );
+        let (f, r) = layout(&t, root, &space(800.0, 600.0));
+        close(find(&f, r, with_text).border_rect.width, 100.0);
+        close(find(&f, r, with_text).border_rect.height, 10.0);
+        close(find(&f, r, empty).border_rect.width, 100.0);
+        close(find(&f, r, empty).border_rect.height, 10.0);
     }
 
     #[test]

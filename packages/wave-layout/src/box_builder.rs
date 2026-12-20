@@ -857,26 +857,39 @@ fn populate_replaced_metadata(
     el: &ElementData,
     meta: &mut BoxMetadata,
 ) {
-    match el.replaced() {
+    let has_natural_size = match el.replaced() {
         Some(ReplacedData::Image(image)) => {
-            set_u32_dimensions(meta, image.natural_width, image.natural_height)
+            set_u32_dimensions(meta, image.natural_width, image.natural_height);
+            image.natural_width > 0 && image.natural_height > 0
         }
         Some(ReplacedData::Svg(snapshot)) => {
+            let valid = |v: Option<f32>| v.is_some_and(|n| n.is_finite() && n > 0.0);
+            let natural = valid(snapshot.natural_width) && valid(snapshot.natural_height);
             meta.natural_width = snapshot.natural_width.or(meta.natural_width);
             meta.natural_height = snapshot.natural_height.or(meta.natural_height);
             meta.aspect_ratio = snapshot.aspect_ratio.or(meta.aspect_ratio);
+            natural
         }
         Some(ReplacedData::Canvas { width, height, .. }) => {
-            set_u32_dimensions(meta, *width, *height)
+            set_u32_dimensions(meta, *width, *height);
+            *width > 0 && *height > 0
         }
-        Some(ReplacedData::Iframe { width, height }) => set_u32_dimensions(meta, *width, *height),
+        Some(ReplacedData::Iframe { width, height }) => {
+            set_u32_dimensions(meta, *width, *height);
+            false
+        }
         Some(ReplacedData::FormControl(state)) => {
             meta.is_form_control = true;
             let (width, height) = form_control_intrinsic(state);
             set_natural_dimensions(meta, width, height);
+            width > 0.0 && height > 0.0
         }
-        None => apply_default_form_control(doc, node, el, meta),
-    }
+        None => {
+            apply_default_form_control(doc, node, el, meta);
+            meta.is_form_control && meta.natural_width.is_some() && meta.natural_height.is_some()
+        }
+    };
+    meta.has_natural_size = has_natural_size;
     apply_dimension_attr(doc, node, "width", &mut meta.natural_width);
     apply_dimension_attr(doc, node, "height", &mut meta.natural_height);
     apply_svg_view_box(doc, node, el, meta);
@@ -1787,6 +1800,7 @@ mod tests {
             (Some(40.0), Some(20.0), Some(2.0))
         );
         assert!(!pic.is_form_control);
+        assert!(!pic.has_natural_size);
         let dims = |id| {
             let meta = meta_for(&tree, &doc, id);
             (meta.natural_width, meta.natural_height)
@@ -1797,6 +1811,31 @@ mod tests {
         assert_eq!(dims("box"), (Some(13.0), Some(13.0)));
         assert_eq!(dims("range"), (Some(129.0), Some(16.0)));
         assert_eq!(meta_for(&tree, &doc, "icon").aspect_ratio, Some(2.0));
+    }
+
+    #[test]
+    fn decoded_image_natural_size_sets_flag() {
+        let mut doc =
+            parse_doc("<div id=\"host\"><img id=\"pic\" width=\"20\" height=\"50\"></div>");
+        let pic = find_by_id(&doc, "pic");
+        doc.element_mut(pic)
+            .expect("img element")
+            .ensure_rare()
+            .replaced = Some(Box::new(ReplacedData::Image(
+            wave_dom::element::ImageResourceState {
+                src: String::new(),
+                natural_width: 20,
+                natural_height: 50,
+                loaded: true,
+                dims_only: false,
+                request_id: 0,
+            },
+        )));
+        doc.resolve_styles();
+        let tree = build_box_tree(&doc);
+        let meta = meta_for(&tree, &doc, "pic");
+        assert!(meta.has_natural_size);
+        assert_eq!(meta.aspect_ratio, Some(0.4));
     }
 
     #[test]

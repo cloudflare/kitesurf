@@ -77,7 +77,7 @@ mod inner {
             let max = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb + outer_m;
             accum.add(child_style, min, max);
         }
-        finalize_intrinsic(node_style, basis, pb_inline, accum)
+        finalize_intrinsic(node_style, space.pct_inline, pb_inline, accum)
     }
 
     /// Lay out a block box in `space` and return its allocated fragment id.
@@ -156,7 +156,7 @@ mod inner {
             margin_right = mr;
         }
         let border_inline = content_inline + pb_inline;
-        let establishes = establishes_bfc(style) || space.is_new_bfc;
+        let establishes = establishes_bfc(style) || space.is_new_bfc || is_root_element_box(ctx, box_id, node_id);
         let mut local_exclusions = ExclusionSpace::new();
         let exclusions: &mut ExclusionSpace = if establishes { &mut local_exclusions } else { parent_exclusions };
         let (content_origin_x, content_origin_y) = (border[3] + padding[3], border[0] + padding[0]);
@@ -242,7 +242,7 @@ mod inner {
         };
         content_block = content_block.max(min_h).min(max_h).max(0.0);
         let border_block = content_block + pb_block;
-        let intrinsic = finalize_intrinsic(style, basis, pb_inline, intrinsic);
+        let intrinsic = finalize_intrinsic(style, Some(basis), pb_inline, intrinsic);
         let (rel_x, rel_y) = relative_offset(style, basis, height_basis(space));
         let effective_margin = PhysicalEdges { top: effective_margin_top, right: margin_right, bottom: effective_margin_bottom, left: margin_left };
         ctx.fragments.set_margin(fragment_id, effective_margin);
@@ -622,6 +622,12 @@ mod inner {
         matches!(style.display, DisplayMode::InlineBlock | DisplayMode::FlowRoot | DisplayMode::TableCell | DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid | DisplayMode::Table | DisplayMode::InlineTable)
     }
 
+    fn is_root_element_box(ctx: &LayoutCtx<'_>, box_id: BoxId, node_id: Option<wave_dom::NodeId>) -> bool {
+        if Some(box_id) == ctx.boxes.root() { return true; }
+        let Some(doc) = ctx.doc else { return false };
+        node_id.and_then(|id| doc.element(id)).is_some_and(|el| &*el.local_name == "html")
+    }
+
     fn is_oof(style: &BoxStyle) -> bool { matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) }
     fn clips_overflow(style: &BoxStyle) -> bool { style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible || style.clips_paint_contain() }
     fn inline_basis(space: &ConstraintSpace) -> f32 { space.pct_inline.unwrap_or(space.available.inline).max(0.0) }
@@ -716,11 +722,11 @@ mod inner {
         }
     }
 
-    fn finalize_intrinsic(style: &BoxStyle, basis: f32, pb_inline: f32, accum: IntrinsicAccum) -> IntrinsicSizes {
-        let explicit = bound_content(style.width, Some(basis), pb_inline, style.box_sizing);
+    fn finalize_intrinsic(style: &BoxStyle, basis: Option<f32>, pb_inline: f32, accum: IntrinsicAccum) -> IntrinsicSizes {
+        let explicit = bound_content(style.width, basis, pb_inline, style.box_sizing);
         let (mut min, mut max) = match explicit { Some(width) => (width, width), None => (accum.min, accum.max.max(accum.min)) };
-        let min_w = bound_content(style.min_width, Some(basis), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
-        let max_w = bound_content(style.max_width, Some(basis), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w);
+        let min_w = bound_content(style.min_width, basis, pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
+        let max_w = bound_content(style.max_width, basis, pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w);
         min = min.max(min_w).min(max_w).max(0.0);
         max = max.max(min).max(min_w).min(max_w).max(min);
         IntrinsicSizes { min_content: min, max_content: max }

@@ -28,6 +28,7 @@ pub static DEFAULT_META: BoxMetadata = BoxMetadata {
     col_span: 1,
     row_span: 1,
     is_form_control: false,
+    has_natural_size: false,
 };
 
 const _: () = assert!(size_of::<StyleId>() == 4);
@@ -107,6 +108,7 @@ pub struct BoxMetadata {
     pub col_span: u16,
     pub row_span: u16,
     pub is_form_control: bool,
+    pub has_natural_size: bool,
 }
 
 impl BoxMetadata {
@@ -118,6 +120,7 @@ impl BoxMetadata {
             && self.col_span == 1
             && self.row_span == 1
             && !self.is_form_control
+            && !self.has_natural_size
     }
 }
 

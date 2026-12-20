@@ -44,12 +44,23 @@ pub fn resolve_replaced_size(
         (space.pct_inline, space.pct_block)
     };
     let sizing = style.box_sizing;
+    let border_box = ratio_border_box(style);
     let spec_w = resolve_size(style.width, wb, extra_w, sizing);
     let spec_h = resolve_size(style.height, hb, extra_h, sizing);
     let (w, h) = match (spec_w, spec_h) {
         (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => (w, ratio.map_or(natural.height, |r| w / r)),
-        (None, Some(h)) => (ratio.map_or(natural.width, |r| h * r), h),
+        (Some(w), None) => (
+            w,
+            ratio.map_or(natural.height, |r| {
+                ratio_content_h_from_w(r, w, extra_w, extra_h, border_box)
+            }),
+        ),
+        (None, Some(h)) => (
+            ratio.map_or(natural.width, |r| {
+                ratio_content_w_from_h(r, h, extra_w, extra_h, border_box)
+            }),
+            h,
+        ),
         (None, None) => (natural.width, natural.height),
     };
     let min_w = resolve_size(style.min_width, wb, extra_w, sizing);
@@ -140,6 +151,7 @@ fn used_replaced_size(
     let mode = space.writing_mode;
     let (extra_w, extra_h) = padding_border_extents(style, space.pct_inline);
     let ratio = effective_ratio(style, meta);
+    let border_box = ratio_border_box(style);
     let natural = natural_replaced_size(meta.natural_width, meta.natural_height, ratio);
     let (content_w, content_h) = if mode.is_vertical() {
         (space.used_block, space.used_inline)
@@ -148,8 +160,18 @@ fn used_replaced_size(
     };
     let (w, h) = match (content_w, content_h) {
         (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => (w, ratio.map_or(natural.height, |r| w / r)),
-        (None, Some(h)) => (ratio.map_or(natural.width, |r| h * r), h),
+        (Some(w), None) => (
+            w,
+            ratio.map_or(natural.height, |r| {
+                ratio_content_h_from_w(r, w, extra_w, extra_h, border_box)
+            }),
+        ),
+        (None, Some(h)) => (
+            ratio.map_or(natural.width, |r| {
+                ratio_content_w_from_h(r, h, extra_w, extra_h, border_box)
+            }),
+            h,
+        ),
         (None, None) => (natural.width, natural.height),
     };
     PhysicalSize {
@@ -231,7 +253,7 @@ pub fn layout_oof_candidates(
         let spec_w = resolve_size(style.width, Some(cb_w), extra_w, style.box_sizing);
         let spec_h = resolve_size(style.height, Some(cb_h), extra_h, style.box_sizing);
         let ratio = effective_ratio(style, &meta);
-        let border_box = kind != BoxKind::Replaced && ratio_border_box(style);
+        let border_box = ratio_border_box(style);
         let (pref_w, pref_h) = match ratio {
             Some(r) => match (spec_w, spec_h) {
                 (Some(w), Some(h)) => (Some(w), Some(h)),
@@ -501,7 +523,11 @@ fn effective_ratio(style: &BoxStyle, meta: &BoxMetadata) -> Option<f32> {
     let natural = meta.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
     let specified = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
     if style.aspect_ratio_auto() {
-        natural.or(specified)
+        if meta.has_natural_size {
+            natural.or(specified)
+        } else {
+            specified
+        }
     } else {
         specified.or(natural)
     }
@@ -1018,6 +1044,7 @@ mod round2_tests {
             natural_width: Some(20.0),
             natural_height: Some(50.0),
             aspect_ratio: Some(0.4),
+            has_natural_size: true,
             ..BoxMetadata::default()
         };
         let auto = style! {

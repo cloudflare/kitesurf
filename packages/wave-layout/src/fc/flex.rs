@@ -114,7 +114,9 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         let (pad, border) = (s.padding.map(|v| v.resolve(basis).max(0.0)), s.border.map(|v| v.max(0.0)));
         let margin = s.margin.map(|v| resolve_len(v, Some(basis)).unwrap_or(0.0));
         let (inline_pb, inline_m) = (pad[1] + pad[3] + border[1] + border[3], margin[1] + margin[3]);
-        let intrinsic = ctx.measure_intrinsic(child, space);
+        let mut child_space = space.clone();
+        child_space.pct_inline = None;
+        let intrinsic = ctx.measure_intrinsic(child, &child_space);
         let min_w = resolve_box(s.min_width, Some(basis), inline_pb, s.box_sizing);
         let max_w = resolve_box(s.max_width, Some(basis), inline_pb, s.box_sizing);
         let explicit = non_pct_box(s.width, Some(basis), inline_pb, s.box_sizing);
@@ -469,7 +471,7 @@ mod helpers {
         let main_overflow_visible = if cfg.is_row { style.overflow_x == OverflowMode::Visible } else { style.overflow_y == OverflowMode::Visible };
         let auto_min_main = min_main_style.is_auto() && main_overflow_visible;
         if auto_min_main && cfg.is_row {
-            let has_content = ctx.has_only_inline_children(child) || ctx.boxes.children(child).next().is_some();
+            let has_content = node.kind == BoxKind::Replaced || ctx.has_only_inline_children(child) || ctx.boxes.children(child).next().is_some();
             let intrinsic_min = if has_content { ctx.measure_intrinsic(child, cfg.space).min_content.max(0.0) } else { 0.0 };
             let clamped = intrinsic_min.min(max_main).min(main_prop.unwrap_or(f32::INFINITY));
             min_main = min_main.max(clamped);
@@ -1253,6 +1255,23 @@ mod tests {
         assert!((sizes.max_content - 80.0).abs() < 1e-3, "max={}", sizes.max_content);
     }
 
+    #[test]
+    fn measure_flex_block_child_ignores_percentage_width_basis() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! { display: DisplayMode::InlineFlex });
+        let child = child_box(&mut tree, flex, style! { width: LengthPctAuto::Percent(0.5) });
+        child_box(&mut tree, child, style! { width: p(40.0), height: p(10.0) });
+        let (mut text_ctx, mut fragments, mut cache) = (TextContext::new(), FragmentTree::new(), LayoutCache::new());
+        let mut space = ConstraintSpace::for_viewport(200.0, 600.0, WritingMode::HorizontalTb, Direction::Ltr, false);
+        space.pct_inline = Some(200.0);
+        let sizes = {
+            let mut ctx = LayoutCtx::new(None, &tree, &mut text_ctx, &mut fragments, &mut cache);
+            measure_flex(&mut ctx, flex, &space)
+        };
+        assert!((sizes.min_content - 40.0).abs() < 1e-3, "min={}", sizes.min_content);
+        assert!((sizes.max_content - 40.0).abs() < 1e-3, "max={}", sizes.max_content);
+    }
+
     fn replaced_box(tree: &mut BoxTree, parent: BoxId, style: BoxStyle, w: f32, h: f32) -> BoxId {
         let sid = tree.push_style(style);
         let mid = tree.push_meta(crate::box_tree::BoxMetadata {
@@ -1275,6 +1294,16 @@ mod tests {
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, img, (0.0, 0.0, 100.0, 20.0));
         at(&frags, root, flex, (0.0, 0.0, 100.0, 10.0));
+    }
+
+    #[test]
+    fn row_flex_replaced_item_keeps_intrinsic_min_width() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! { width: p(50.0), height: p(50.0) });
+        let img = replaced_box(&mut tree, flex, style! {}, 100.0, 50.0);
+        let (frags, root) = layout(&tree, flex);
+        at(&frags, root, img, (0.0, 0.0, 100.0, 50.0));
+        at(&frags, root, flex, (0.0, 0.0, 50.0, 50.0));
     }
 
     #[test]

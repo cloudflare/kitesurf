@@ -9,9 +9,9 @@ use smallvec::SmallVec;
 use wave_dom::flat_tree::{flat_parent, for_each_flat_child};
 use wave_dom::NodeKind;
 use wave_text::bidi_segment::{
-    collapse_whitespace_into_ascii_flag, line_break_opportunities_configured, next_tab_stop,
-    reset_trailing_line_ws_levels, resolve_bidi_runs_known_ascii, visual_reorder_levels_into,
-    BidiRun, BreakOpportunity, LineBreakConfig, WhiteSpaceMode,
+    collapse_whitespace_into_ascii_flag, grapheme_boundaries, line_break_opportunities_configured,
+    next_tab_stop, reset_trailing_line_ws_levels, resolve_bidi_runs_known_ascii,
+    visual_reorder_levels_into, BidiRun, BreakOpportunity, LineBreakConfig, WhiteSpaceMode,
 };
 use wave_text::fonts::{FontFamilyRef, FontId};
 use wave_text::shape::{ShapedBuffer, ShapedGlyph, ShapedRun, ShapeRunOptions, ShapeRunParams};
@@ -367,9 +367,9 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
         s.items[idx] = Item::Atomic(atomic_dimensions(ctx, id, space, mode));
     }
     let mut result = measure_items(&s.items, &s.parts_pool, indent, allow_wrap);
-    let min_w = bound_inline_height(min_width_value, Some(basis), pb_inline, sizing).unwrap_or(0.0).max(0.0);
-    let max_w = bound_inline_height(max_width_value, Some(basis), pb_inline, sizing).unwrap_or(f32::INFINITY).max(min_w);
-    let (mut min, mut max) = match bound_inline_height(width_value, Some(basis), pb_inline, sizing) {
+    let min_w = bound_inline_height(min_width_value, space.pct_inline, pb_inline, sizing).unwrap_or(0.0).max(0.0);
+    let max_w = bound_inline_height(max_width_value, space.pct_inline, pb_inline, sizing).unwrap_or(f32::INFINITY).max(min_w);
+    let (mut min, mut max) = match bound_inline_height(width_value, space.pct_inline, pb_inline, sizing) {
         Some(width) => (width, width),
         None => (result.min_content, result.max_content.max(result.min_content)),
     };
@@ -527,6 +527,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         ctx.fragments.set_margin(fragment, atom.margin);
         s.items[idx] = Item::Atomic(atom);
     }
+    assign_edge_levels(&mut s.items, &s.parts_pool);
     let has_atomic_or_oof = s
         .items
         .iter()
@@ -1117,10 +1118,16 @@ fn shape_text(
             parts_pool.truncate(part_start as usize);
             shaped.glyphs.truncate(shaped_glyphs_mark);
             shaped.runs.truncate(shaped_runs_mark);
-            let level = single_level.unwrap_or(base_level);
-            let mut char_start = start;
-            for (rel, ch) in source[start..visible_end].char_indices() {
-                let char_end = start + rel + ch.len_utf8();
+            let mut run_idx = 0usize;
+            let boundaries = grapheme_boundaries(&source[start..visible_end]);
+            for window in boundaries.windows(2) {
+                let char_start = start + window[0] as usize;
+                let char_end = start + window[1] as usize;
+                let level = if let Some(level) = single_level {
+                    level
+                } else {
+                    run_level_at(bidi, &mut run_idx, char_start, source.len(), base_level)
+                };
                 let piece_start = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
                 let mut piece_trailing = 0.0;
                 if char_start < char_end {
@@ -1140,7 +1147,6 @@ fn shape_text(
                     mandatory: false,
                     conditional_hyphen: false,
                 }));
-                char_start = char_end;
             }
             start = end;
             continue;
@@ -1217,6 +1223,12 @@ fn shape_text(
     }
 }
 #[inline]
+fn run_level_at(bidi: &[BidiRun], run_idx: &mut usize, offset: usize, source_len: usize, base_level: u8) -> u8 {
+    while *run_idx + 1 < bidi.len() && usize::try_from(bidi[*run_idx].end).unwrap_or(source_len) <= offset {
+        *run_idx += 1;
+    }
+    bidi.get(*run_idx).map_or(base_level, |run| run.level)
+}
 fn shape_options(style: &BoxStyle, weight: f32) -> ShapeRunOptions {
     ShapeRunOptions {
         weight,
@@ -1690,7 +1702,6 @@ fn emit_line_items(
     reset_trailing_line_ws_levels(&s.collapsed_buf, style.direction == Direction::Rtl, &s.line_ranges, &mut s.levels);
     visual_reorder_levels_into(&s.levels, &mut s.order);
     let parent = parent_metrics(&ctx.text.fonts, style);
-    let rtl = style.direction == Direction::Rtl;
     if retain_lines {
         for span in s.active_spans.iter_mut() {
             span.min_x = f32::INFINITY;
@@ -1699,10 +1710,12 @@ fn emit_line_items(
         s.item_extents.clear();
         s.item_extents.resize(plan.end.saturating_sub(plan.start), (f32::INFINITY, f32::NEG_INFINITY));
     }
-    let mut cursor = origin;
+    let line_used: f32 = s.visuals.iter().map(|entry| entry.width).sum();
+    let container_inline = if style.writing_mode.is_vertical() { container.height } else { container.width };
+    let high_start = inline_start_is_high(style.writing_mode, style.direction);
+    let mut cursor = if high_start { container_inline - origin - line_used } else { origin };
     let mut previous_extra = 0.0f32;
-    for oi in 0..s.order.len() {
-        let order_index = if rtl { s.order.len() - 1 - oi } else { oi };
+    for order_index in 0..s.order.len() {
         let entry = s.visuals[s.order[order_index]];
         match entry.item {
             Visual::Text(item, part_idx) if retain_lines => {
@@ -1711,7 +1724,8 @@ fn emit_line_items(
             Visual::Atomic(item) => {
                 if let Some(Item::Atomic(atom)) = s.items.get(item).copied() {
                     let shift = vertical_shift(atom.valign, atom.ascent_metric(), atom.descent_metric(), parent, atom.font_size, atom.block.max(line_height), line_ascent, line_descent);
-                    let cursor_x = cursor + atom.margin_start + atom.offset_x;
+                    let start_margin = if atom.level & 1 == 1 { atom.margin_end } else { atom.margin_start };
+                    let cursor_x = cursor + start_margin + atom.offset_x;
                     let block_y = block + line_ascent - atom.baseline + shift + atom.offset_y;
                     emit_atomic_visual(ctx, s, item, cursor_x, block_y, container, style, retain_lines, scroll);
                 }
@@ -1731,6 +1745,38 @@ fn emit_line_items(
         collect_line_oofs(s, plan, origin, block, edges);
     }
     if retain_lines { ctx.fragments.push_line_items(&s.line_items) } else { (0, 0) }
+}
+
+fn content_level(item: &Item, pool: &[Part], first: bool) -> Option<u8> {
+    match item {
+        Item::Text(text) => {
+            let parts = text.parts(pool);
+            if first { parts.first().map(|part| part.level) } else { parts.last().map(|part| part.level) }
+        }
+        Item::Atomic(atom) => Some(atom.level),
+        _ => None,
+    }
+}
+fn assign_edge_levels(items: &mut [Item], pool: &[Part]) {
+    let mut stack: Vec<usize> = Vec::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        match item {
+            Item::Edge(edge) if edge.start => stack.push(index),
+            Item::Edge(_) => if let Some(start) = stack.pop() { pairs.push((start, index)); },
+            _ => {}
+        }
+    }
+    for (start, end) in pairs {
+        let first = (start + 1..end).find_map(|i| content_level(items.get(i)?, pool, true));
+        let last = (start + 1..end).rev().find_map(|i| content_level(items.get(i)?, pool, false));
+        if let Some(level) = first {
+            if let Item::Edge(edge) = &mut items[start] { edge.level = level; }
+        }
+        if let Some(level) = last {
+            if let Item::Edge(edge) = &mut items[end] { edge.level = level; }
+        }
+    }
 }
 
 fn mark_seen(s: &mut InlineScratch, node_id: NodeId) {
@@ -1760,7 +1806,8 @@ fn record_item_extent(s: &mut InlineScratch, plan: Plan, entry: VisualItem, curs
         }
         Visual::Atomic(item) => {
             let Some(Item::Atomic(atom)) = s.items.get(item).copied() else { return };
-            let start = cursor + atom.margin_start + atom.offset_x;
+            let start_margin = if atom.level & 1 == 1 { atom.margin_end } else { atom.margin_start };
+            let start = cursor + start_margin + atom.offset_x;
             (start, start + atom.inline)
         }
     };
@@ -1818,7 +1865,7 @@ fn emit_span_decoration(
     let Some(node_id) = span.node else { return };
     let x = span.min_x;
     let width = (span.max_x - span.min_x).max(0.0);
-    let rect = logical_rect(x, block + span.offset_y, width, line_height, container, style.writing_mode, style.direction);
+    let rect = physical_inline_rect(x, block + span.offset_y, width, line_height, container, style.writing_mode, style.direction);
     s.line_items.push(LineItem::InlineBoxDecoration { node_id: Some(node_id), rect, margin_offset_x: 0.0, opacity: span.opacity });
     mark_seen(s, node_id);
 }
@@ -1863,7 +1910,7 @@ fn emit_text_visual(
         ctx.fragments.push_shaped_glyphs(&s.glyph_tmp, part.run.is_vertical)
     };
     let item_block = block + part.offset_y + (line_ascent - part.ascent + shift);
-    let rect = logical_rect(cursor + part.offset_x, item_block, entry.width, line_height, container, style.writing_mode, style.direction);
+    let rect = physical_inline_rect(cursor + part.offset_x, item_block, entry.width, line_height, container, style.writing_mode, style.direction);
     let can_merge = allow_merge && part.offset_x == 0.0 && part.offset_y == 0.0 && shift == 0.0 && !part.soft_hyphen;
     if let Some(node_id) = part.node_id { mark_seen(s, node_id); }
     if !(can_merge && coalesce_text_run(&mut s.line_items, part, glyph_start, glyph_len, rect, entry.width)) {
@@ -1906,7 +1953,7 @@ fn emit_atomic_visual(
     scroll: &mut PhysicalSize,
 ) {
     let Some(Item::Atomic(atom)) = s.items.get(item) else { return };
-    let rect = logical_rect(cursor, block, atom.inline, atom.block, container, style.writing_mode, style.direction);
+    let rect = physical_inline_rect(cursor, block, atom.inline, atom.block, container, style.writing_mode, style.direction);
     let Some(id) = atom.fragment else { return };
     if let Some(fragment) = ctx.fragments.get_mut(id) {
         fragment.border_rect.x = rect.x;
@@ -2102,6 +2149,21 @@ fn align(style: &BoxStyle, plan: Plan) -> f32 {
 }
 fn logical_rect(inline: f32, block: f32, inline_size: f32, block_size: f32, container: PhysicalSize, mode: WritingMode, direction: Direction) -> PhysicalRect {
     LogicalRect { origin: LogicalPoint { inline, block }, size: LogicalSize { inline: inline_size.max(0.0), block: block_size.max(0.0) } }.to_physical(container, mode, direction)
+}
+fn inline_start_is_high(mode: WritingMode, direction: Direction) -> bool {
+    match (mode, direction) {
+        (WritingMode::HorizontalTb, Direction::Ltr) => false,
+        (WritingMode::HorizontalTb, Direction::Rtl) => true,
+        (WritingMode::SidewaysLr, Direction::Ltr) => true,
+        (WritingMode::SidewaysLr, Direction::Rtl) => false,
+        (_, Direction::Ltr) => false,
+        (_, Direction::Rtl) => true,
+    }
+}
+fn physical_inline_rect(phys_inline: f32, block: f32, inline_size: f32, block_size: f32, container: PhysicalSize, mode: WritingMode, direction: Direction) -> PhysicalRect {
+    let container_inline = if mode.is_vertical() { container.height } else { container.width };
+    let inline = if inline_start_is_high(mode, direction) { container_inline - phys_inline - inline_size } else { phys_inline };
+    logical_rect(inline, block, inline_size, block_size, container, mode, direction)
 }
 fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
     let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
@@ -2937,6 +2999,28 @@ mod tests {
         let b = engine.bounding_client_rect(query(&doc, "#b")).expect("b rect");
         assert!((a.x - root_x).abs() < 1e-3, "a.x={} root_x={}", a.x, root_x);
         assert!((b.x - (root_x + 20.0)).abs() < 1e-3, "b.x={} root_x={}", b.x, root_x);
+    }
+    #[test] fn rtl_text_align_positions_line_horizontally() {
+        for (align, want) in [(TextAlign::Left, 0.0), (TextAlign::Right, 180.0), (TextAlign::Center, 90.0)] {
+            let mut tree = BoxTree::new();
+            let root_id = root(&mut tree, BoxStyle { width: LengthPctAuto::Px(200.0), direction: Direction::Rtl, text_align: align, ..BoxStyle::default() });
+            let atom = tree.alloc_box_with_style(BoxKind::InlineBlock, None, BoxStyle { display: DisplayMode::InlineBlock, width: LengthPctAuto::Px(20.0), height: LengthPctAuto::Px(10.0), direction: Direction::Rtl, ..BoxStyle::default() });
+            tree.append_child(root_id, atom);
+            let (frags, id) = run(&tree, root_id, 200.0, &mut ExclusionSpace::new());
+            let x = find_frag(&frags, id, atom).and_then(|fragment| frags.get(fragment)).map(|fragment| fragment.border_rect.x).unwrap_or(-1.0);
+            assert!((x - want).abs() < 1e-3, "align={align:?} x={x} want={want}");
+        }
+    }
+    #[test] fn overflow_wrap_anywhere_splits_on_grapheme_clusters() {
+        let mut tree = BoxTree::new();
+        let root_id = root(&mut tree, BoxStyle { font_size: 10.0, line_height: Some(12.0), ..BoxStyle::default() });
+        let style = BoxStyle { font_size: 10.0, line_height: Some(12.0), overflow_wrap: OverflowWrap::Anywhere, ..BoxStyle::default() };
+        text(&mut tree, root_id, "👨‍👩‍👧‍👦👨‍👩‍👧‍👦", style);
+        let (frags, id) = run(&tree, root_id, 10.0, &mut ExclusionSpace::new());
+        let starts: Vec<u32> = lines(&frags, id).iter().flat_map(|line| frags.line_items(line)).filter_map(|item| if let LineItem::TextRun { source_start, .. } = item { Some(*source_start) } else { None }).collect();
+        assert!(starts.contains(&0), "starts={starts:?}");
+        assert!(starts.contains(&25), "starts={starts:?}");
+        assert!(!starts.contains(&29), "starts={starts:?}");
     }
     #[test] fn wrapped_rtl_inline_span_decorations_have_positive_width() {
         let (doc, engine) = layout_document("<div id='root' style='width:30px;font-size:10px;line-height:12px'><span id='sp' style='direction:rtl;padding:0 2px;border:1px solid'>abc def</span></div>");
