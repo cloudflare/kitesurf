@@ -1,9 +1,7 @@
 // Copyright (c) 2026 Cloudflare, Inc.
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
-
 //! Cold ordinary-object dictionary, definition, and key-enumeration helpers.
-
 use crate::atom::Atom;
 use crate::builtins::proxy;
 use crate::error::JsError;
@@ -11,18 +9,16 @@ use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_SEALED, ObjectKind, ObjHead
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
-
 use super::Vm;
 use super::property::{
-    array_length, atom_key_value, atom_text_is, bump_proto_if_needed, canonical_numeric_index,
-    get_property, is_callable, is_integer_indexed, read_own_slot, shape_has_prop, type_error,
-    typed_array_get, typed_numeric_index_valid, typed_view, write_own_slot,
+    MISSING, array_length, atom_key_value, atom_text_is, bump_proto_if_needed,
+    canonical_numeric_index, find_hidden, get_property, is_callable, is_integer_indexed,
+    own_private, read_own_slot, shape_has_prop, type_error, typed_array_get,
+    typed_numeric_index_valid, typed_view, write_own_slot,
 };
-
 fn is_proxy_object(header: ObjHeader) -> bool {
     header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY
 }
-
 fn normalize_proxy(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> ObjHeader {
     if header.shape != ShapeId::PROXY {
         return header;
@@ -33,7 +29,6 @@ fn normalize_proxy(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> ObjHeader {
     vm.heap.set_header(id, &next);
     next
 }
-
 pub(crate) fn atom_index(vm: &Vm, atom: Atom) -> Option<u32> {
     let text = vm.atoms.resolve(atom)?;
     if text.is_empty() || text.len() > 10 || (text != "0" && text.starts_with('0')) {
@@ -45,7 +40,6 @@ pub(crate) fn atom_index(vm: &Vm, atom: Atom) -> Option<u32> {
     let index = text.parse::<u32>().ok()?;
     (index != u32::MAX).then_some(index)
 }
-
 fn element_flags(header: ObjHeader) -> PropertyFlags {
     let mut flags = PropertyFlags::ENUMERABLE;
     if header.flags & FLAG_FROZEN == 0 {
@@ -56,14 +50,12 @@ fn element_flags(header: ObjHeader) -> PropertyFlags {
     }
     flags
 }
-
 fn dense_element(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<Value> {
     let index = atom_index(vm, atom)?;
     let elements = header.elements?;
     let value = vm.heap.elements.get_elem(elements, index)?;
     (!value.is_empty()).then_some(value)
 }
-
 fn shape_chain_props(vm: &Vm, shape: ShapeId) -> Vec<(Atom, u16, PropertyFlags)> {
     let mut entries = Vec::new();
     let mut cursor = shape;
@@ -78,8 +70,40 @@ fn shape_chain_props(vm: &Vm, shape: ShapeId) -> Vec<(Atom, u16, PropertyFlags)>
     entries.reverse();
     entries
 }
-
-fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> {
+pub(super) fn get_hidden_private(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    recv: Value,
+    atom: Atom,
+) -> Result<Value, JsError> {
+    let by_recv = if recv.is_empty() {
+        None
+    } else {
+        recv.as_object().and_then(|id| find_hidden(vm, id, atom))
+    };
+    let owner = by_recv.or_else(|| {
+        let frame = vm.frames.last().copied()?;
+        let proto = super::call::fast_prototype(vm, frame.closure, vm.atom_prototype)??;
+        own_private(vm, proto, atom).map(|_| proto)
+    });
+    let Some(owner) = owner else {
+        return Ok(Value::UNDEFINED);
+    };
+    let (flags, value, _) = own_private(vm, owner, atom).unwrap_or(MISSING);
+    if flags.is_accessor() && is_callable(vm, value) {
+        return vm.call_value(value, recv, &[], host);
+    }
+    Ok(value)
+}
+pub(super) fn private_dict_mut(vm: &mut Vm, id: ObjectId) -> Result<&mut DictObject, JsError> {
+    convert_to_dict(vm, id)?;
+    let raw = vm.heap.header(id).aux;
+    vm.heap
+        .dicts
+        .get_raw_mut(raw)
+        .ok_or_else(|| type_error("invalid dict"))
+}
+pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> {
     let header = vm.heap.header(id);
     if header.shape == ShapeId::DICT {
         return Ok(());
@@ -100,7 +124,6 @@ fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> {
     vm.heap.set_header(id, &next);
     Ok(())
 }
-
 fn ensure_dict(vm: &mut Vm, id: ObjectId) -> Result<u32, JsError> {
     let header = vm.heap.header(id);
     if header.shape != ShapeId::DICT {
@@ -108,7 +131,6 @@ fn ensure_dict(vm: &mut Vm, id: ObjectId) -> Result<u32, JsError> {
     }
     Ok(vm.heap.header(id).aux)
 }
-
 /// Defines an own data property with explicit attributes.
 pub(crate) fn define_data_property(
     vm: &mut Vm,
@@ -118,6 +140,9 @@ pub(crate) fn define_data_property(
     value: Value,
     flags: PropertyFlags,
 ) -> Result<bool, JsError> {
+    if super::call_cold::is_user_private(vm, atom) {
+        return super::call_cold::def_private(vm, id, atom, value, flags);
+    }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
         let base = vm.enter_roots();
@@ -176,7 +201,6 @@ pub(crate) fn define_data_property(
     bump_proto_if_needed(vm, id);
     Ok(true)
 }
-
 /// Defines or merges an own accessor property, storing it in dictionary storage.
 pub(crate) fn define_accessor_property(
     vm: &mut Vm,
@@ -185,6 +209,9 @@ pub(crate) fn define_accessor_property(
     getter: Value,
     setter: Value,
 ) -> Result<bool, JsError> {
+    if super::call_cold::is_user_private(vm, atom) {
+        return super::call_cold::def_accessor(vm, id, atom, getter, setter);
+    }
     let header = vm.heap.header(id);
     if header.shape != ShapeId::DICT {
         convert_to_dict(vm, id)?;
@@ -214,7 +241,6 @@ pub(crate) fn define_accessor_property(
     let flags = PropertyFlags::DEFAULT.union(PropertyFlags::ACCESSOR);
     dict_define(vm, id, atom, flags, merged_get, merged_set)
 }
-
 fn dict_define(
     vm: &mut Vm,
     id: ObjectId,
@@ -242,7 +268,6 @@ fn dict_define(
     bump_proto_if_needed(vm, id);
     Ok(true)
 }
-
 fn update_existing_slot(
     vm: &mut Vm,
     id: ObjectId,
@@ -267,7 +292,6 @@ fn update_existing_slot(
     bump_proto_if_needed(vm, id);
     Ok(true)
 }
-
 fn get_dict_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -291,9 +315,7 @@ fn get_dict_property(
     }
     Ok(Some(entry.value))
 }
-
 pub(super) type GetStep = Option<(Option<Value>, Option<ObjectId>)>;
-
 fn get_on_proto_chain(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -313,7 +335,6 @@ fn get_on_proto_chain(
     }
     Ok(Value::UNDEFINED)
 }
-
 pub(super) fn get_primitive_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -357,7 +378,6 @@ pub(super) fn get_primitive_property(
     }
     Ok(Value::UNDEFINED)
 }
-
 pub(super) fn get_on_object(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -413,7 +433,6 @@ pub(super) fn get_on_object(
     }
     Ok(Some((None, header.proto)))
 }
-
 pub(super) fn try_set_own(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -479,7 +498,6 @@ pub(super) fn try_set_own(
     bump_proto_if_needed(vm, id);
     Ok(true)
 }
-
 pub(super) fn set_on_proto(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -525,7 +543,6 @@ pub(super) fn set_on_proto(
     }
     Ok(false)
 }
-
 fn invoke_proto_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -550,20 +567,17 @@ fn invoke_proto_setter(
     }
     Ok(false)
 }
-
 fn current_frame_strict(vm: &Vm) -> bool {
     vm.frames
         .last()
         .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT))
 }
-
 fn throw_if_strict_delete_failed(vm: &Vm, result: bool) -> Result<bool, JsError> {
     if !result && current_frame_strict(vm) {
         return Err(type_error("Cannot delete property"));
     }
     Ok(result)
 }
-
 fn delete_dense_element(kind: &mut crate::heap::ElementsKind, index: u32) {
     if matches!(kind, crate::heap::ElementsKind::Sparse(_)) {
         if let crate::heap::ElementsKind::Sparse(map) = kind {
@@ -581,7 +595,6 @@ fn delete_dense_element(kind: &mut crate::heap::ElementsKind, index: u32) {
         *slot = Value::EMPTY;
     }
 }
-
 fn remove_dense_element(vm: &mut Vm, id: ObjectId, index: u32) -> Result<bool, JsError> {
     let header = vm.heap.header(id);
     let Some(elements_id) = header.elements else {
@@ -604,7 +617,6 @@ fn remove_dense_element(vm: &mut Vm, id: ObjectId, index: u32) -> Result<bool, J
     bump_proto_if_needed(vm, id);
     Ok(true)
 }
-
 fn named_own_configurable(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<bool> {
     if header.shape == ShapeId::DICT {
         let dict = vm.heap.dicts.get_raw(header.aux)?;
@@ -615,7 +627,6 @@ fn named_own_configurable(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<bool
         Some(slot.flags.contains(PropertyFlags::CONFIGURABLE))
     }
 }
-
 fn delete_own_key(vm: &mut Vm, id: ObjectId, atom: Atom) -> Result<bool, JsError> {
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
@@ -661,7 +672,6 @@ fn delete_own_key(vm: &mut Vm, id: ObjectId, atom: Atom) -> Result<bool, JsError
     bump_proto_if_needed(vm, id);
     Ok(true)
 }
-
 fn delete_property_raw(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -686,7 +696,6 @@ fn delete_property_raw(
     }
     delete_own_key(vm, id, atom)
 }
-
 /// Implements `[[Delete]]` for a string key, throwing in strict mode on failure.
 pub fn delete_property(
     vm: &mut Vm,
@@ -697,7 +706,6 @@ pub fn delete_property(
     let result = delete_property_raw(vm, host, value, atom)?;
     throw_if_strict_delete_failed(vm, result)
 }
-
 /// Deletes an indexed element, returning the boolean delete result.
 pub(crate) fn delete_index(
     vm: &mut Vm,
@@ -708,7 +716,6 @@ pub(crate) fn delete_index(
     let result = delete_index_raw(vm, host, target, key)?;
     throw_if_strict_delete_failed(vm, result)
 }
-
 fn delete_index_raw(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -735,7 +742,6 @@ fn delete_index_raw(
     let atom = vm.atoms.intern(&index.to_string());
     delete_own_key(vm, id, atom)
 }
-
 /// Enumerates own enumerable string keys in spec order (dense indices, then names).
 pub fn own_enumerable_keys(
     vm: &mut Vm,
@@ -802,7 +808,6 @@ pub fn own_enumerable_keys(
     }
     Ok(keys)
 }
-
 /// Reads an own property descriptor as a `PropDesc` for internal callers.
 pub fn get_own_property_desc(
     vm: &mut Vm,
@@ -873,7 +878,6 @@ pub fn get_own_property_desc(
         slot.flags.contains(PropertyFlags::CONFIGURABLE),
     )))
 }
-
 /// Builds an iterator result object `{ value, done }`.
 pub(crate) fn make_iter_result(vm: &mut Vm, value: Value, done: bool) -> Result<Value, JsError> {
     let base = vm.enter_roots();
@@ -899,7 +903,6 @@ pub(crate) fn make_iter_result(vm: &mut Vm, value: Value, done: bool) -> Result<
     vm.exit_roots(base);
     Ok(result)
 }
-
 /// Finds the prototype holding `closure` on `recv`'s prototype chain.
 pub(crate) fn home_object_for_closure(
     vm: &mut Vm,
@@ -919,7 +922,6 @@ pub(crate) fn home_object_for_closure(
     }
     None
 }
-
 fn proto_owns_closure(vm: &Vm, proto: ObjectId, header: ObjHeader, closure_value: Value) -> bool {
     if header.shape == ShapeId::DICT {
         let Some(dict) = vm.heap.dicts.get_raw(header.aux) else {
@@ -934,7 +936,6 @@ fn proto_owns_closure(vm: &Vm, proto: ObjectId, header: ObjHeader, closure_value
         .into_iter()
         .any(|(_, slot, _)| read_own_slot(vm, proto, header, slot) == closure_value)
 }
-
 /// Implements the `in` operator with dense elements and proxy support.
 pub(crate) fn has_property_full(
     vm: &mut Vm,
@@ -942,6 +943,9 @@ pub(crate) fn has_property_full(
     value: Value,
     atom: Atom,
 ) -> Result<bool, JsError> {
+    if super::call_cold::is_user_private(vm, atom) {
+        return super::call_cold::has_private(vm, value, atom);
+    }
     let Some(mut current) = value.as_object() else {
         if value.is_string() && atom_text_is(vm, atom, "length") {
             return Ok(true);

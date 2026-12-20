@@ -1,50 +1,35 @@
 // Copyright (c) 2026 Cloudflare, Inc.
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
-
 //! Ordinary object [[Get]], [[Set]], [[Has]], [[Delete]] and element operations.
-
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_EXTENSIBLE, ObjectKind, ObjHeader};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
-
 use super::Vm;
 use super::property_cold::{
     atom_index, get_on_object, get_primitive_property, set_on_proto, try_set_own,
 };
-
 pub(crate) use super::property_cold::{define_accessor_property, define_data_property, delete_index};
 pub use super::property_cold::{delete_property, get_own_property_desc, own_enumerable_keys};
-
 pub(crate) fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
-
 fn nullish_receiver(recv: Value) -> &'static str {
     if recv.is_null() { "null" } else { "undefined" }
 }
-
-fn nullish_get_error(recv: Value, property: &str) -> JsError {
+fn nullish_error(recv: Value, property: &str, set: bool) -> JsError {
+    let (verb, act) = [("read", "reading"), ("set", "setting")][usize::from(set)];
+    let name = nullish_receiver(recv);
     type_error(&format!(
-        "Cannot read properties of {} (reading '{property}')",
-        nullish_receiver(recv)
+        "Cannot {verb} properties of {name} ({act} '{property}')"
     ))
 }
-
-fn nullish_set_error(recv: Value, property: &str) -> JsError {
-    type_error(&format!(
-        "Cannot set properties of {} (setting '{property}')",
-        nullish_receiver(recv)
-    ))
-}
-
 pub(crate) fn atom_text_is(vm: &Vm, atom: Atom, name: &str) -> bool {
     vm.atoms.resolve(atom).is_some_and(|text| text == name)
 }
-
 pub(crate) fn atom_key_value(vm: &mut Vm, atom: Atom) -> Value {
     if let Some(symbol) = atom.symbol_id() {
         return Value::from_symbol(symbol);
@@ -53,8 +38,67 @@ pub(crate) fn atom_key_value(vm: &mut Vm, atom: Atom) -> Value {
     let id = vm.heap.strings.intern_str(text);
     Value::from_string(id)
 }
-
 /// Reads an own data property at `offset` from an ordinary object.
+pub(super) type Entry = (PropertyFlags, Value, Value);
+pub(super) const MISSING: Entry = (PropertyFlags::NONE, Value::UNDEFINED, Value::UNDEFINED);
+pub(super) fn own_private(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Entry> {
+    let h = vm.heap.header(id);
+    if h.shape == ShapeId::DICT {
+        let e = vm.heap.dicts.get_raw(h.aux)?.get(atom).copied()?;
+        return Some((e.flags, e.value, e.setter));
+    }
+    let s = vm.heap.shapes.lookup(h.shape, atom)?;
+    let v = read_own_slot(vm, id, h, s.offset);
+    Some((s.flags, v, Value::UNDEFINED))
+}
+pub(super) fn find_private(vm: &Vm, id: ObjectId, atom: Atom) -> Option<ObjectId> {
+    let h = vm.heap.header(id);
+    if own_private(vm, id, atom).is_some() {
+        return Some(id);
+    }
+    if h.kind == ObjectKind::Closure || h.shape == ShapeId::PROXY {
+        return None;
+    }
+    let mut cur = if h.kind == ObjectKind::Proxy {
+        let p = vm.heap.proxies.get_raw(h.payload as u32)?;
+        if p.revoked {
+            return None;
+        }
+        vm.heap.header(p.target.as_object()?).proto
+    } else {
+        h.proto
+    };
+    while let Some(o) = cur {
+        if own_private(vm, o, atom).is_some() {
+            return Some(o);
+        }
+        let n = vm.heap.header(o);
+        if n.kind == ObjectKind::Closure || n.kind == ObjectKind::Proxy {
+            break;
+        }
+        cur = n.proto;
+    }
+    None
+}
+pub(super) fn find_hidden(vm: &Vm, id: ObjectId, atom: Atom) -> Option<ObjectId> {
+    let mut cur = Some(id);
+    while let Some(o) = cur {
+        let h = vm.heap.header(o);
+        if h.kind == ObjectKind::Proxy {
+            let p = vm.heap.proxies.get_raw(h.payload as u32)?;
+            if p.revoked {
+                return None;
+            }
+            cur = p.target.as_object();
+            continue;
+        }
+        if own_private(vm, o, atom).is_some() {
+            return Some(o);
+        }
+        cur = h.proto;
+    }
+    None
+}
 pub(crate) fn read_own_slot(vm: &Vm, id: ObjectId, header: ObjHeader, offset: u16) -> Value {
     if offset < u16::from(header.inline_cap) {
         return vm.heap.inline_value(id, offset as u8);
@@ -66,23 +110,18 @@ pub(crate) fn read_own_slot(vm: &Vm, id: ObjectId, header: ObjHeader, offset: u1
         .and_then(|values| values.get(overflow as usize).copied())
         .unwrap_or(Value::UNDEFINED)
 }
-
 pub(crate) fn is_callable(vm: &Vm, value: Value) -> bool {
     let Some(id) = value.as_object() else {
         return false;
     };
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Proxy {
-        return vm
-            .heap
-            .proxies
-            .get_raw(header.payload as u32)
-            .is_some_and(|data| !data.revoked && is_callable(vm, data.target));
+        let data = vm.heap.proxies.get_raw(header.payload as u32);
+        return data.is_some_and(|d| !d.revoked && is_callable(vm, d.target));
     }
     matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn)
         || (header.kind == ObjectKind::Host && header.flags & crate::heap::FLAG_CALLABLE != 0)
 }
-
 /// Returns the numeric value when `atom` is a canonical numeric index string.
 pub(crate) fn canonical_numeric_index(vm: &Vm, atom: Atom) -> Option<f64> {
     let text = vm.atoms.resolve(atom)?;
@@ -93,11 +132,9 @@ pub(crate) fn canonical_numeric_index(vm: &Vm, atom: Atom) -> Option<f64> {
     let rendered = crate::builtins::number_ops::number_to_string(number, 10);
     (rendered == text).then_some(number)
 }
-
 pub(crate) fn is_integer_indexed(vm: &Vm, id: ObjectId) -> bool {
     typed_view(vm, id).is_some_and(|view| view.kind != crate::realm::TYPED_DATA_VIEW)
 }
-
 /// Returns true when `index` is a valid integer index into the typed array.
 pub(crate) fn typed_numeric_index_valid(vm: &Vm, id: ObjectId, index: f64) -> bool {
     if !index.is_finite()
@@ -133,7 +170,6 @@ pub(crate) fn typed_numeric_index_valid(vm: &Vm, id: ObjectId, index: f64) -> bo
             },
         )
 }
-
 fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     let header = vm.heap.header(id);
     if header.shape == ShapeId::DICT {
@@ -149,7 +185,6 @@ fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
         .lookup(header.shape, atom)
         .is_some_and(|slot| !slot.flags.is_accessor() && !slot.flags.is_writable())
 }
-
 /// Writes an own data property at `offset`, allocating an overflow buffer if needed.
 pub(crate) fn write_own_slot(
     vm: &mut Vm,
@@ -186,18 +221,15 @@ pub(crate) fn write_own_slot(
     values[overflow_index] = value;
     Ok(())
 }
-
 pub(crate) fn bump_proto_if_needed(vm: &mut Vm, id: ObjectId) {
     let header = vm.heap.header(id);
     if header.flags & crate::heap::FLAG_IS_PROTO != 0 {
         vm.heap.shapes.bump_proto_for_object(id);
     }
 }
-
 pub(crate) fn shape_has_prop(vm: &Vm, shape: ShapeId, atom: Atom) -> bool {
     vm.heap.shapes.lookup(shape, atom).is_some()
 }
-
 /// Implements `[[Get]]` with a receiver and an atom key.
 pub fn get_property(
     vm: &mut Vm,
@@ -207,7 +239,10 @@ pub fn get_property(
 ) -> Result<Value, JsError> {
     if recv.is_nullish() {
         let property = vm.atoms.resolve(atom).unwrap_or("<symbol>");
-        return Err(nullish_get_error(recv, property));
+        return Err(nullish_error(recv, property, false));
+    }
+    if super::call_cold::private_raw_atom(atom).is_some() {
+        return super::call_cold::get_private(vm, host, recv, atom);
     }
     let Some(id) = recv.as_object() else {
         return get_primitive_property(vm, host, recv, atom);
@@ -224,7 +259,6 @@ pub fn get_property(
     }
     Ok(Value::UNDEFINED)
 }
-
 /// Implements `[[Set]]` for an atom key.
 pub fn set_property(
     vm: &mut Vm,
@@ -236,7 +270,10 @@ pub fn set_property(
 ) -> Result<bool, JsError> {
     if target.is_nullish() {
         let property = vm.atoms.resolve(atom).unwrap_or("<symbol>");
-        return Err(nullish_set_error(target, property));
+        return Err(nullish_error(target, property, true));
+    }
+    if super::call_cold::private_raw_atom(atom).is_some() {
+        return super::call_cold::set_private(vm, host, target, atom, value);
     }
     let Some(id) = target.as_object() else {
         if strict {
@@ -298,7 +335,6 @@ pub fn set_property(
     }
     Ok(created)
 }
-
 /// Implements `[[HasProperty]]`.
 pub fn has_property(
     vm: &mut Vm,
@@ -347,7 +383,6 @@ pub fn has_property(
     }
     Ok(false)
 }
-
 /// Returns the dense element length of an array-like object.
 pub(crate) fn array_length(vm: &Vm, id: ObjectId) -> u32 {
     let header = vm.heap.header(id);
@@ -356,7 +391,6 @@ pub(crate) fn array_length(vm: &Vm, id: ObjectId) -> u32 {
         .map(|elements| vm.heap.elements.len(elements))
         .unwrap_or(0)
 }
-
 fn attach_hole_elements(vm: &mut Vm, id: ObjectId, length: u32) {
     if length == 0 {
         return;
@@ -371,7 +405,6 @@ fn attach_hole_elements(vm: &mut Vm, id: ObjectId, length: u32) {
     header.elements = Some(holes);
     vm.heap.set_header(id, &header);
 }
-
 fn set_array_length(vm: &mut Vm, id: ObjectId, value: Value) -> Result<bool, JsError> {
     let number = super::ops::to_number(vm, value)?;
     if !number.is_finite() || number < 0.0 || number.fract() != 0.0 || number > f64::from(u32::MAX)
@@ -419,7 +452,6 @@ fn set_array_length(vm: &mut Vm, id: ObjectId, value: Value) -> Result<bool, JsE
     }
     Ok(true)
 }
-
 pub(crate) fn index_of_key(vm: &Vm, key: Value) -> Option<u32> {
     if let Some(index) = key.as_i32() {
         return u32::try_from(index).ok();
@@ -434,7 +466,6 @@ pub(crate) fn index_of_key(vm: &Vm, key: Value) -> Option<u32> {
     let _ = vm;
     None
 }
-
 /// Implements `[[Get]]` for a runtime key value.
 pub fn get_element(
     vm: &mut Vm,
@@ -448,7 +479,6 @@ pub fn get_element(
     let atom = super::ops::value_to_atom(vm, key)?;
     get_property(vm, host, recv, atom)
 }
-
 #[inline]
 pub(crate) fn typed_view(vm: &Vm, id: ObjectId) -> Option<crate::heap::TypedArrayData> {
     let (kind, payload) = vm.heap.kind_payload_of(id);
@@ -457,7 +487,6 @@ pub(crate) fn typed_view(vm: &Vm, id: ObjectId) -> Option<crate::heap::TypedArra
     }
     vm.heap.typed_arrays.get_raw(payload).copied()
 }
-
 pub(crate) fn typed_array_get(vm: &mut Vm, id: ObjectId, index: u32) -> Option<Value> {
     use crate::builtins::typed_array_ops::TypedElement;
     let view = typed_view(vm, id)?;
@@ -485,7 +514,6 @@ pub(crate) fn typed_array_get(vm: &mut Vm, id: ObjectId, index: u32) -> Option<V
         }
     }
 }
-
 fn to_bigint_set(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -530,7 +558,6 @@ fn to_bigint_set(
     vm.exit_roots(base);
     result
 }
-
 pub(crate) fn typed_array_set_numeric(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -580,7 +607,6 @@ pub(crate) fn typed_array_set_numeric(
     crate::builtins::typed_array_ops::set_elem(data, &view, index as u32, element)?;
     Ok(true)
 }
-
 fn get_index(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -588,7 +614,7 @@ fn get_index(
     index: u32,
 ) -> Result<Value, JsError> {
     if recv.is_nullish() {
-        return Err(nullish_get_error(recv, &index.to_string()));
+        return Err(nullish_error(recv, &index.to_string(), false));
     }
     if let Some(id) = recv.as_object() {
         let header = vm.heap.header(id);
@@ -629,7 +655,6 @@ fn get_index(
     let atom = super::ops::value_to_atom(vm, Value::from_i32(index as i32))?;
     get_property(vm, host, recv, atom)
 }
-
 /// Implements `[[Set]]` for a runtime key value.
 pub fn set_element(
     vm: &mut Vm,
@@ -645,7 +670,6 @@ pub fn set_element(
     let atom = super::ops::value_to_atom(vm, key)?;
     set_property(vm, host, target, atom, value, strict)
 }
-
 fn set_index(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -655,7 +679,7 @@ fn set_index(
     strict: bool,
 ) -> Result<bool, JsError> {
     if target.is_nullish() {
-        return Err(nullish_set_error(target, &index.to_string()));
+        return Err(nullish_error(target, &index.to_string(), true));
     }
     let Some(id) = target.as_object() else {
         if strict {
@@ -684,7 +708,6 @@ fn set_index(
     }
     set_ordinary_index(vm, host, id, target, index, value, strict)
 }
-
 fn set_ordinary_index(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -749,7 +772,6 @@ fn set_ordinary_index(
     bump_proto_if_needed(vm, id);
     Ok(true)
 }
-
 /// Reads a `super` property starting at `start` with `recv` as the receiver.
 pub(crate) fn get_super_property(
     vm: &mut Vm,
@@ -770,7 +792,6 @@ pub(crate) fn get_super_property(
     }
     Ok(Value::UNDEFINED)
 }
-
 /// Copies own enumerable properties for object spread and rest destructuring.
 pub(crate) fn copy_data_properties(
     vm: &mut Vm,
@@ -812,7 +833,6 @@ pub(crate) fn copy_data_properties(
     }
     Ok(())
 }
-
 fn copy_source_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -826,22 +846,18 @@ fn copy_source_property(
     define_data_property(vm, host, dest_id, atom, value, PropertyFlags::DEFAULT)?;
     Ok(())
 }
-
 #[cfg(test)]
 #[rustfmt::skip]
 mod tests {
     use crate::error::ErrorKind;
-
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).expect("eval")
     }
-
     fn eval_cases(cases: &[(&str, &str)]) {
         for (source, expected) in cases {
             assert_eq!(eval(source), *expected, "{source}");
         }
     }
-
     #[test]
     fn read_only_property_assignments_are_rejected() {
         assert_eq!(
@@ -856,19 +872,16 @@ mod tests {
             (r#"(() => { const o = { a: 1 }; o.a = 2; return o.a; })()"#, "2"),
         ]);
     }
-
     #[test]
     fn object_spread_reads_each_proxy_key_before_the_next() {
         let source = r#"(() => { const log = []; const p = new Proxy({ a: 1, b: 2 }, { get(t, k, r) { log.push("get:" + String(k)); return Reflect.get(t, k, r); }, ownKeys(t) { log.push("ownKeys"); return Reflect.ownKeys(t); }, getOwnPropertyDescriptor(t, k) { log.push("gopd:" + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); } }); const copy = { ...p }; return [copy.a, copy.b, log.join()].join("|"); })()"#;
         assert_eq!(eval(source), "1|2|ownKeys,gopd:a,get:a,gopd:b,get:b");
     }
-
     #[test]
     fn typed_array_bigint_elements_round_trip() {
         let source = r#"(() => { const a = new BigInt64Array([1n, -1n, 2n ** 63n - 1n, 2n ** 64n + 5n]); const b = new BigUint64Array([-1n, 0n, 2n ** 64n + 3n]); return [Array.from(a).join(), Array.from(b).join()].join("|"); })()"#;
         assert_eq!(eval(source), "1,-1,9223372036854775807,5|18446744073709551615,0,3");
     }
-
     #[test]
     fn nullish_property_and_element_access_throws_type_error() {
         for (source, message) in [
@@ -884,7 +897,6 @@ mod tests {
             assert_eq!(error.message, message, "{source}");
         }
     }
-
     #[test]
     fn optional_chaining_and_primitive_access_still_work() {
         eval_cases(&[
@@ -897,13 +909,11 @@ mod tests {
             ("(1n).toString()", "1"),
         ]);
     }
-
     #[test]
     fn non_constructible_natives_reject_new() {
         assert_eq!(eval(r#"(() => { try { new Math.abs(); return "none"; } catch (e) { return e.name; } })()"#), "TypeError");
         assert_eq!(eval("new Array(2).length"), "2");
     }
-
     #[test]
     fn delete_dense_element_leaves_a_hole() {
         eval_cases(&[
@@ -914,7 +924,6 @@ mod tests {
             (r#"(() => { const a = [1, 2]; Object.freeze(a); return [delete a[0], 0 in a, a[0]].join(); })()"#, "false,true,1"),
         ]);
     }
-
     #[test]
     fn extending_array_length_creates_holes() {
         eval_cases(&[
@@ -926,7 +935,6 @@ mod tests {
         let error = crate::eval_fresh("[1].length = 4294967296;").expect_err("too large");
         assert_eq!(error.kind, ErrorKind::RangeError);
     }
-
     #[test]
     fn delete_index_removes_named_properties() {
         eval_cases(&[
@@ -935,7 +943,6 @@ mod tests {
             (r#"(() => { const o = { a: 1 }; return [delete o.a, "a" in o, delete o.missing].join(); })()"#, "true,false,true"),
         ]);
     }
-
     #[test]
     fn strict_delete_of_non_configurable_property_throws() {
         let error = crate::eval_fresh(r#""use strict"; delete Boolean.prototype;"#).expect_err("strict");
@@ -946,7 +953,6 @@ mod tests {
         let array_length = crate::eval_fresh(r#""use strict"; delete [].length;"#).expect_err("length");
         assert_eq!(array_length.kind, ErrorKind::TypeError);
     }
-
     #[test]
     fn for_in_keys_are_strings() {
         eval_cases(&[
@@ -955,7 +961,6 @@ mod tests {
             (r#"(() => { const a = [1, 2, 3]; delete a[0]; const keys = []; for (const k in a) keys.push(typeof k + ":" + k); return keys.join(); })()"#, "string:1,string:2"),
         ]);
     }
-
     #[test]
     fn callable_proxy_unwraps_target_recursively() {
         eval_cases(&[
@@ -964,7 +969,6 @@ mod tests {
             (r#"(() => { const iter = { next: new Proxy({}, {}) }; iter[Symbol.iterator] = function () { return iter; }; try { for (const item of iter) {} return "none"; } catch (e) { return e.name; } })()"#, "TypeError"),
         ]);
     }
-
     #[test]
     fn strict_primitive_receiver_assignment_throws_type_error() {
         for source in [
@@ -981,13 +985,11 @@ mod tests {
             (r#"(() => { const o = {}; o.x = 1; return o.x; })()"#, "1"),
         ]);
     }
-
     #[test]
     fn typed_array_canonical_numeric_index_follows_exotic_rules() {
         let source = r#"(() => { const ta = new Uint8Array([7, 8]); const proto = Object.getPrototypeOf(ta); Object.defineProperty(proto, "-1", { get() { throw new Error("proto get"); }, configurable: true }); let coerced = 0; try { ta["5"] = { valueOf() { coerced++; throw new Error("convert"); } }; } catch (_) {} const r = [ta["-1"] === undefined, ta["1.5"] === undefined, ta["NaN"] === undefined, ta["Infinity"] === undefined, ta["5"] === undefined, "-1" in ta, "1.5" in ta, "0" in ta, "5" in ta, delete ta["-1"], delete ta["0"], ta.length]; ta[-1] = 5; r.push(ta.hasOwnProperty("-1"), coerced, ta[0]); ta[0] = 9; r.push(ta[0], ta["0"]); ta["1.0"] = 3; r.push(ta["1.0"]); delete proto["-1"]; return r.join(); })()"#;
         assert_eq!(eval(source), "true,true,true,true,true,false,false,true,false,true,false,2,false,1,7,9,9,3");
     }
-
     #[test]
     fn array_string_index_assignment_updates_dense_elements() {
         let source = r#"(() => { const a = [1, 2]; a["0"] = 9; a["4"] = 5; const r = [a[0], a["0"], a.length, Object.keys(a).join()]; const o = {}; o["0"] = "named"; r.push(o["0"], a["x"] = 3, a.x); return r.join(); })()"#;

@@ -4,17 +4,16 @@
 //! In-loop JS call/construct dispatch, native and host calls, and frame teardown.
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
-use crate::compiler::bytecode::{ChunkBody, ChunkFlags};
+use crate::compiler::bytecode::{ChunkBody, ChunkFlags, Opcode, decode_op};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHandle, HostHooks};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use super::frame::{
     CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_INVOKE,
-    FRAME_IS_STRICT, MAX_CALL_DEPTH, PendingCompletion,
+    FRAME_IS_STRICT, MAX_CALL_DEPTH,
 };
-use super::upvalue;
-use super::{CallOutcome, OpResult, ReturnOutcome, Vm};
+use super::{CallOutcome, OpResult, Vm};
 use super::{exception, ic, property};
 const ERR_NOT_FUNCTION: &str = "value is not a function";
 const ERR_NOT_CONSTRUCTOR: &str = "value is not a constructor";
@@ -25,6 +24,56 @@ pub(super) fn body_of(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
         .get(chunk)
         .and_then(|entry| entry.as_resident())
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))
+}
+/// Reads `prototype` through own inline slots without invoking accessors.
+pub(crate) fn fast_prototype(
+    vm: &Vm,
+    callee: ObjectId,
+    atom: crate::atom::Atom,
+) -> Option<Option<ObjectId>> {
+    let header = vm.heap.header(callee);
+    if header.shape == ShapeId::PROXY {
+        return None;
+    }
+    if header.shape == ShapeId::DICT {
+        let dict = vm.heap.dicts.get_raw(header.aux)?;
+        let entry = dict.get(atom)?;
+        if entry.flags.is_accessor() {
+            return None;
+        }
+        return Some(entry.value.as_object());
+    }
+    let slot = vm.heap.shapes.lookup(header.shape, atom)?;
+    if slot.flags.is_accessor() {
+        return None;
+    }
+    let value = property::read_own_slot(vm, callee, header, slot.offset);
+    Some(value.as_object())
+}
+pub(super) fn closure_flags(vm: &Vm, header: ObjHeader) -> Option<ChunkFlags> {
+    let chunk = vm.heap.closures.get_raw(header.payload as u32)?.chunk?;
+    body_of(vm, chunk).ok().map(|body| body.flags)
+}
+pub(super) fn chunk_is_derived_ctor(vm: &Vm, chunk: ChunkId) -> bool {
+    body_of(vm, chunk)
+        .ok()
+        .is_some_and(|b| b.flags.has(ChunkFlags::DERIVED_CTOR))
+}
+pub(super) fn is_default_derived_ctor(vm: &Vm, callee: ObjectId, chunk: ChunkId) -> bool {
+    vm.heap.header(callee).aux_u32 == 1
+        && body_of(vm, chunk).is_ok_and(|body| {
+            body.flags.has(ChunkFlags::DERIVED_CTOR)
+                && body.code.len() == 2
+                && decode_op(body.code[0]) == Opcode::LoadPrim
+                && decode_op(body.code[1]) == Opcode::Return
+                && body.param_count == 0
+                && body.consts.is_empty()
+                && body.atoms.is_empty()
+                && body.ics.is_empty()
+                && body.upvalues.is_empty()
+                && body.handlers.is_empty()
+                && body.child_chunks.is_empty()
+        })
 }
 pub(super) fn pin_chunk(vm: &mut Vm, chunk: ChunkId) {
     if let Some(entry) = vm.chunks.get_mut(chunk) {
@@ -49,7 +98,6 @@ fn chunk_layout(vm: &Vm, chunk: ChunkId) -> Result<(usize, bool, bool, bool, boo
         body.flags.has(ChunkFlags::DERIVED_CTOR),
     ))
 }
-/// Performs `OrdinaryCallBindThis` coercion for a sloppy non-arrow closure.
 fn coerce_sloppy_this(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -116,7 +164,7 @@ pub(crate) fn push_closure_fast(
     }
     let chunk = closure_chunk(vm, callee)?;
     let (max_regs, strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk).ok()?;
-    if generator || is_async {
+    if generator || is_async || vm.heap.header(callee).flags & FLAG_CTOR != 0 {
         return None;
     }
     let new_base = caller_base + usize::from(a) + 1;
@@ -170,7 +218,7 @@ pub(crate) fn push_construct_fast(
     }
     let chunk = closure_chunk(vm, callee)?;
     let (max_regs, strict, _, generator, is_async, derived) = chunk_layout(vm, chunk).ok()?;
-    if generator || is_async || derived {
+    if generator || is_async || derived || !super::call_cold::closure_is_constructor(vm, callee) {
         return None;
     }
     let proto = fast_prototype(vm, callee, vm.atom_prototype)?.or(vm.intrinsics.object_proto);
@@ -208,7 +256,7 @@ pub(crate) fn push_construct_fast(
     Some((chunk, new_base))
 }
 pub(crate) use super::call_cold::{
-    construct_value, create_class, fast_prototype, pop_frame_after_panic, pop_frame_for_unwind,
+    construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, return_value,
     super_construct, super_proto_target,
 };
 #[inline]
@@ -326,10 +374,17 @@ fn push_js_frame(
         let error = JsError::new(ErrorKind::InternalError, "closure has no chunk");
         return fail_call(vm, instr_pc, error);
     };
-    let (max_regs, strict, arrow, generator, is_async, _) = match chunk_layout(vm, chunk) {
+    let (max_regs, strict, arrow, generator, is_async, derived) = match chunk_layout(vm, chunk) {
         Ok(layout) => layout,
         Err(error) => return fail_call(vm, instr_pc, error),
     };
+    if construct {
+        if !super::call_cold::closure_is_constructor(vm, callee) {
+            return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_CONSTRUCTOR);
+        }
+    } else if header.flags & FLAG_CTOR != 0 {
+        return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_CONSTRUCTOR);
+    }
     if generator || is_async {
         if construct {
             return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_CONSTRUCTOR);
@@ -400,17 +455,21 @@ fn push_js_frame(
     }
     if construct {
         flags |= FRAME_IS_CONSTRUCT;
-        let proto_atom = vm.atom_prototype;
-        let proto = property::get_property(vm, host, Value::from_object(callee), proto_atom)
-            .ok()
-            .and_then(|value| value.as_object())
-            .or(vm.intrinsics.object_proto);
-        let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
-        instance_header.shape = ShapeId::EMPTY;
-        instance_header.proto = proto;
-        let instance_id = vm.rooted_alloc_object(SlabClass::Class3, instance_header);
-        let instance = Value::from_object(instance_id);
-        vm.regs[new_base] = instance;
+        let needs_super = derived && body_of(vm, chunk).ok().is_some_and(|b| b.code.len() == 2);
+        if needs_super {
+            vm.regs[new_base] = Value::EMPTY;
+        } else {
+            let proto_atom = vm.atom_prototype;
+            let proto = property::get_property(vm, host, Value::from_object(callee), proto_atom)
+                .ok()
+                .and_then(|value| value.as_object())
+                .or(vm.intrinsics.object_proto);
+            let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
+            instance_header.shape = ShapeId::EMPTY;
+            instance_header.proto = proto;
+            let instance_id = vm.rooted_alloc_object(SlabClass::Class3, instance_header);
+            vm.regs[new_base] = Value::from_object(instance_id);
+        }
         cold_idx = vm.cold_frames.len() as u16;
         let mut cold = CallFrameCold::new();
         cold.new_target = Value::from_object(callee);
@@ -423,6 +482,9 @@ fn push_js_frame(
         vm.regs[first_free..end].fill(Value::UNDEFINED);
     }
     pin_chunk(vm, chunk);
+    if derived && construct {
+        vm.open_upvals_top = vm.open_upvals_top.max(new_base as u32 + 1);
+    }
     vm.frames.push(CallFrame {
         chunk,
         closure: callee,
@@ -737,6 +799,12 @@ fn invoke_closure_frame(
             "closure has no chunk",
         ));
     };
+    if vm.heap.header(callee).flags & FLAG_CTOR != 0 {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Class constructor cannot be invoked without 'new'",
+        ));
+    }
     let (max_regs, strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk)?;
     let this = coerce_sloppy_this(vm, host, this, strict, arrow)?;
     if generator {
@@ -776,67 +844,6 @@ pub(crate) fn call_value_inner(
         ObjectKind::Proxy => crate::builtins::proxy::proxy_apply(vm, host, id, this, args),
         _ => Err(JsError::new(ErrorKind::TypeError, ERR_NOT_FUNCTION)),
     }
-}
-/// Completes a `Return` instruction, handling finally completion and construction.
-pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> ReturnOutcome {
-    let _ = instr_pc;
-    if let Some(completion) = vm
-        .frames
-        .len()
-        .checked_sub(1)
-        .and_then(|index| exception::take_pending_completion(vm, index))
-        && let PendingCompletion::Return(returned) = completion
-    {
-        value = returned;
-    }
-    let Some(frame_index) = vm.frames.len().checked_sub(1) else {
-        return ReturnOutcome::Finished(value);
-    };
-    let frame = vm.frames[frame_index];
-    if frame.has_flag(FRAME_IS_CONSTRUCT) {
-        let instance = vm
-            .regs
-            .get(frame.reg_base as usize)
-            .copied()
-            .unwrap_or(Value::UNDEFINED);
-        if !value.is_object() {
-            value = instance;
-        }
-    }
-    if vm.open_upvals_top >= frame.reg_base {
-        upvalue::close_upvalues(vm, frame.reg_base);
-    }
-    if frame.is_entry() {
-        pop_frame_cleanup(vm, frame);
-        if let Some(caller) = vm.frames.last().copied() {
-            let top = caller_top(vm, caller);
-            restore_regs(vm, top);
-        } else {
-            vm.regs.clear();
-        }
-        return ReturnOutcome::Finished(value);
-    }
-    if frame.is_invoke() {
-        pop_frame_cleanup(vm, frame);
-        if let Some(caller) = vm.frames.last().copied() {
-            let top = caller_top(vm, caller);
-            restore_regs(vm, top);
-        } else {
-            vm.regs.clear();
-        }
-        return ReturnOutcome::Invoked(value);
-    }
-    let caller_index = frame_index.saturating_sub(1);
-    let caller = vm.frames[caller_index];
-    set_reg(
-        vm,
-        caller.reg_base as usize + usize::from(frame.ret_dst),
-        value,
-    );
-    pop_frame_cleanup(vm, frame);
-    let top = caller_top(vm, caller);
-    restore_regs(vm, top);
-    ReturnOutcome::Resumed
 }
 #[cfg(test)]
 mod tests {
