@@ -253,7 +253,9 @@ fn contains_special(
         return Ok(false);
     }
     visited.push(id);
-    if vm.heap.header(id).flags & FLAG_EXOTIC != 0 {
+    if vm.heap.header(id).flags & FLAG_EXOTIC != 0
+        || super::number::boxed_tag_name(vm, id).is_some()
+    {
         return Ok(true);
     }
     let to_json = vm.atoms.intern("toJSON");
