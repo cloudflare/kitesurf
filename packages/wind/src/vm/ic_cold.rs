@@ -11,7 +11,9 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
-use super::ic::{is_length_atom, proto_epoch_matches, proto_in_chain};
+use super::ic::{
+    PROTO_RAW_MASK, is_length_atom, pack_proto_target, proto_epoch_matches, proto_in_chain,
+};
 use super::{OpResult, Vm};
 use super::{exception, property};
 
@@ -110,7 +112,7 @@ fn read_own_value(
         .and_then(|values| values.get((offset - inline) as usize).copied())
 }
 
-fn try_fast_get(vm: &Vm, cache: InlineCache, id: ObjectId, header: ObjHeader) -> Option<Value> {
+fn try_fast_get(vm: &mut Vm, cache: InlineCache, id: ObjectId, header: ObjHeader) -> Option<Value> {
     if cache.shape != header.shape {
         return None;
     }
@@ -152,7 +154,7 @@ fn resolve_proto_value(vm: &Vm, proto_raw: u32, atom: crate::atom::Atom) -> Opti
         .copied()
 }
 
-fn try_mono_get(vm: &Vm, cache: InlineCache, id: ObjectId, header: ObjHeader) -> Option<Value> {
+fn try_mono_get(vm: &mut Vm, cache: InlineCache, id: ObjectId, header: ObjHeader) -> Option<Value> {
     if cache.shape != header.shape {
         return None;
     }
@@ -240,9 +242,14 @@ fn make_entry(shape: ShapeId, slot_or_target: u32, aux: u32) -> PicEntry {
 }
 
 fn mono_to_entry(vm: &Vm, cache: InlineCache) -> PicEntry {
-    let mut entry = make_entry(cache.shape, cache.slot_or_pic, cache.aux);
+    let target = if cache.kind() == IcKind::ProtoConst {
+        cache.slot_or_pic & PROTO_RAW_MASK
+    } else {
+        cache.slot_or_pic
+    };
+    let mut entry = make_entry(cache.shape, target, cache.aux);
     if cache.kind() == IcKind::ProtoConst
-        && let Some(value) = resolve_proto_value(vm, cache.slot_or_pic, cache.atom)
+        && let Some(value) = resolve_proto_value(vm, target, cache.atom)
     {
         entry.cached_val = value;
     }
@@ -335,7 +342,11 @@ fn describe_own_get(
     }
 }
 
-fn describe_proto_get(vm: &Vm, header: ObjHeader, atom: crate::atom::Atom) -> Option<(u32, u32)> {
+fn describe_proto_get(
+    vm: &Vm,
+    header: ObjHeader,
+    atom: crate::atom::Atom,
+) -> Option<(u32, u32, Option<u16>)> {
     let mut current = header.proto;
     while let Some(proto) = current {
         let proto_header = vm.heap.header(proto);
@@ -350,7 +361,7 @@ fn describe_proto_get(vm: &Vm, header: ObjHeader, atom: crate::atom::Atom) -> Op
                     return None;
                 }
                 let expected = vm.heap.shapes.proto_epoch(proto.raw() as usize & 15);
-                return Some((proto.raw(), expected));
+                return Some((proto.raw(), expected, None));
             }
             current = proto_header.proto;
             continue;
@@ -360,7 +371,8 @@ fn describe_proto_get(vm: &Vm, header: ObjHeader, atom: crate::atom::Atom) -> Op
                 return None;
             }
             let expected = vm.heap.shapes.proto_epoch(proto.raw() as usize & 15);
-            return Some((proto.raw(), expected));
+            let inline = (slot.offset < u16::from(proto_header.inline_cap)).then_some(slot.offset);
+            return Some((proto.raw(), expected, inline));
         }
         current = proto_header.proto;
     }
@@ -406,14 +418,14 @@ fn populate_get_ic(
         store_ic(vm, chunk, ic_index, next);
         return next;
     }
-    if let Some((proto_raw, epoch)) = describe_proto_get(vm, header, atom) {
+    if let Some((proto_raw, epoch, slot_offset)) = describe_proto_get(vm, header, atom) {
         let entry_aux = IcKind::ProtoConst as u32 | (epoch << 8);
         let mut entry = make_entry(header.shape, proto_raw, entry_aux);
         entry.cached_val = value;
         let next = if cache.kind() == IcKind::Uninitialized {
             let mut next = cache;
             next.shape = header.shape;
-            next.slot_or_pic = proto_raw;
+            next.slot_or_pic = pack_proto_target(proto_raw, slot_offset);
             next.aux = entry_aux;
             next
         } else {

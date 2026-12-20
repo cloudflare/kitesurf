@@ -668,8 +668,20 @@ impl Heap {
         let cells = &mut self.cells[start..start + class.granules_per_cell() as usize];
         cells[0] = [word0, word1];
         cells[1] = [header.payload, word3];
-        for cell in &mut cells[2..] {
-            *cell = [Value::UNDEFINED.to_bits(); 2];
+        let undef = [Value::UNDEFINED.to_bits(); 2];
+        match class {
+            SlabClass::Class0 => {}
+            SlabClass::Class1 => cells[2] = undef,
+            SlabClass::Class2 => {
+                cells[2] = undef;
+                cells[3] = undef;
+            }
+            SlabClass::Class3 => {
+                cells[2] = undef;
+                cells[3] = undef;
+                cells[4] = undef;
+                cells[5] = undef;
+            }
         }
         self.live_bytes += class.cell_bytes() as usize;
         self.alloc_count += 1;

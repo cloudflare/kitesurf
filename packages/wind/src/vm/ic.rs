@@ -8,6 +8,7 @@ use crate::compiler::bytecode::{IcKind, InlineCache, PicTable};
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
+use super::dispatch_cold::Pin;
 use super::Vm;
 use super::property;
 
@@ -22,14 +23,14 @@ pub(super) fn proto_epoch_matches(vm: &Vm, proto_raw: u32, expected: u32) -> boo
     vm.heap.shapes.proto_epoch(bucket) == expected
 }
 
-/// Direct-mapped side table entry for prototype method reads.
+/// Direct-mapped side table entry for non-inline prototype property reads.
 #[derive(Clone, Copy)]
 pub(crate) struct ProtoCacheEntry {
     pub shape: u32,
     pub proto_raw: u32,
     pub atom: u32,
     pub epoch: u32,
-    pub slot: u16,
+    pub cached_val: Value,
     pub valid: bool,
 }
 
@@ -39,12 +40,26 @@ impl ProtoCacheEntry {
         proto_raw: 0,
         atom: 0,
         epoch: 0,
-        slot: 0,
+        cached_val: Value::UNDEFINED,
         valid: false,
     };
 }
 
-pub(crate) const PROTO_CACHE_LEN: usize = 128;
+pub(crate) const PROTO_CACHE_LEN: usize = 32;
+/// Prototype object ids fit in the low 28 bits of `InlineCache::slot_or_pic`.
+pub(crate) const PROTO_RAW_MASK: u32 = 0x0FFF_FFFF;
+/// Slot nibble meaning the prototype property is not in an inline slot.
+pub(crate) const PROTO_SLOT_NONE: u16 = 0x000F;
+
+/// Packs a prototype target and its inline slot nibble into `slot_or_pic`.
+#[inline]
+pub(crate) fn pack_proto_target(proto_raw: u32, slot: Option<u16>) -> u32 {
+    let nibble = match slot {
+        Some(offset) if offset < 8 => u32::from(offset),
+        _ => u32::from(PROTO_SLOT_NONE),
+    };
+    (proto_raw & PROTO_RAW_MASK) | (nibble << 28)
+}
 
 fn proto_cache_index(cache: InlineCache) -> usize {
     let mixed = cache.atom.as_u32()
@@ -53,12 +68,8 @@ fn proto_cache_index(cache: InlineCache) -> usize {
     (mixed as usize) & (PROTO_CACHE_LEN - 1)
 }
 
-fn resolve_proto_get(
-    vm: &Vm,
-    cache: InlineCache,
-    proto: Option<ObjectId>,
-) -> Option<(Value, Option<u16>)> {
-    let proto_raw = cache.slot_or_pic;
+fn resolve_proto_get(vm: &mut Vm, cache: InlineCache, proto: Option<ObjectId>) -> Option<Value> {
+    let proto_raw = cache.slot_or_pic & PROTO_RAW_MASK;
     if !proto_epoch_matches(vm, proto_raw, cache.aux_meta()) {
         return None;
     }
@@ -66,37 +77,54 @@ fn resolve_proto_get(
     if !proto_in_chain(vm, proto, proto_id) {
         return None;
     }
+    let index = proto_cache_index(cache);
+    let cached = vm.proto_cache[index];
+    if cached.valid
+        && cached.shape == cache.shape.0
+        && cached.proto_raw == proto_raw
+        && cached.atom == cache.atom.as_u32()
+        && cached.epoch == cache.aux_meta()
+    {
+        return Some(cached.cached_val);
+    }
     let (proto_shape, proto_aux, inline_cap) = vm.heap.shape_aux_cap_of(proto_id);
-    if proto_shape == ShapeId::DICT {
+    let value = if proto_shape == ShapeId::DICT {
         let dict = vm.heap.dicts.get_raw(proto_aux)?;
         let entry = dict.get(cache.atom)?;
         if entry.flags.is_accessor() {
             return None;
         }
-        return Some((entry.value, None));
-    }
-    let slot = vm.heap.shapes.lookup(proto_shape, cache.atom)?;
-    if slot.offset < u16::from(inline_cap) {
-        return Some((
-            vm.heap.inline_value(proto_id, slot.offset as u8),
-            Some(slot.offset),
-        ));
-    }
-    let values = vm.heap.overflows.get_raw(proto_aux)?;
-    let value = values
-        .get(usize::from(slot.offset - u16::from(inline_cap)))
-        .copied()?;
-    Some((value, None))
+        entry.value
+    } else {
+        let slot = vm.heap.shapes.lookup(proto_shape, cache.atom)?;
+        if slot.offset < u16::from(inline_cap) {
+            vm.heap.inline_value(proto_id, slot.offset as u8)
+        } else {
+            let values = vm.heap.overflows.get_raw(proto_aux)?;
+            values
+                .get(usize::from(slot.offset - u16::from(inline_cap)))
+                .copied()?
+        }
+    };
+    vm.proto_cache[index] = ProtoCacheEntry {
+        shape: cache.shape.0,
+        proto_raw,
+        atom: cache.atom.as_u32(),
+        epoch: cache.aux_meta(),
+        cached_val: value,
+        valid: true,
+    };
+    Some(value)
 }
 
 /// Resolves a cached `ProtoConst` read against `proto`, guarding the epoch.
 #[inline(always)]
 pub(crate) fn fast_proto_get(
-    vm: &Vm,
+    vm: &mut Vm,
     cache: InlineCache,
     proto: Option<ObjectId>,
 ) -> Option<Value> {
-    resolve_proto_get(vm, cache, proto).map(|resolved| resolved.0)
+    resolve_proto_get(vm, cache, proto)
 }
 
 #[inline]
@@ -193,6 +221,77 @@ fn view_cell_base(id: ObjectId) -> u32 {
     id.raw() << 1
 }
 
+#[inline(always)]
+fn fast_transition_set(pin: &Pin, cache: InlineCache, id: ObjectId, value: Value) -> bool {
+    let offset = cache.aux >> 8;
+    let base = view_cell_base(id);
+    let word_index = base + 4 + offset;
+    // SAFETY: ObjectId granules come from alloc_object cells, which never
+    // shrink; the shape check and inline_cap bound the slot inside the cell.
+    unsafe {
+        let word0 = *pin.cells.add(base as usize);
+        if (word0 as u32) != cache.shape.0 {
+            return false;
+        }
+        let word3 = *pin.cells.add((base + 3) as usize);
+        let flags = word3 & u64::from(FLAG_EXTENSIBLE | FLAG_IS_PROTO);
+        if flags != u64::from(FLAG_EXTENSIBLE) {
+            return false;
+        }
+        if offset >= ((word3 >> 24) & 0xFF) as u32 {
+            return false;
+        }
+        let next_shape = u64::from(cache.slot_or_pic);
+        *pin.cells.add(base as usize) = (word0 & 0xFFFF_FFFF_0000_0000) | next_shape;
+        *pin.cells.add(word_index as usize) = value.to_bits();
+    }
+    true
+}
+
+#[inline(always)]
+pub(super) fn fast_set_prop(pin: &Pin, cache: InlineCache, target: Value, value: Value) -> bool {
+    let Some(id) = target.as_object() else {
+        return false;
+    };
+    let kind = cache.aux & 0xFF;
+    if kind == IcKind::OwnInline as u32 {
+        fast_own_inline_set(pin, cache, id, value)
+    } else if kind == IcKind::TransitionInline as u32 {
+        fast_transition_set(pin, cache, id, value)
+    } else if kind == IcKind::Polymorphic as u32 {
+        fast_pic_set(pin.raw(), cache, id, value)
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn fast_own_inline_set(pin: &Pin, cache: InlineCache, id: ObjectId, value: Value) -> bool {
+    if cache.aux & (1 << 8) == 0 {
+        return false;
+    }
+    let slot = cache.slot_or_pic & 0x7FFF;
+    let base = view_cell_base(id);
+    let word_index = base + 4 + slot;
+    // SAFETY: ObjectId granules come from alloc_object cells, which never
+    // shrink; the shape check and inline_cap bound the slot inside the cell.
+    unsafe {
+        let shape_word = *pin.cells.add(base as usize);
+        if (shape_word as u32) != cache.shape.0 {
+            return false;
+        }
+        let word3 = *pin.cells.add((base + 3) as usize);
+        if word3 & u64::from(FLAG_IS_PROTO) != 0 {
+            return false;
+        }
+        if slot >= ((word3 >> 24) & 0xFF) as u32 {
+            return false;
+        }
+        *pin.cells.add(word_index as usize) = value.to_bits();
+    }
+    true
+}
+
 #[inline]
 fn view_own_inline(view: RawView, cache: InlineCache, id: ObjectId) -> Option<Value> {
     if cache.slot_or_pic & 0x8000_0000 != 0 {
@@ -274,40 +373,22 @@ fn view_proto_get(view: RawView, vm: &mut Vm, cache: InlineCache, id: ObjectId) 
     if (shape_word as u32) != cache.shape.0 {
         return None;
     }
-    let proto_raw = (shape_word >> 32) as u32;
-    let proto = ObjectId::from_raw(proto_raw);
-    let index = proto_cache_index(cache);
-    let entry = vm.proto_cache[index];
-    if entry.valid
-        && cache.slot_or_pic == proto_raw
-        && entry.shape == cache.shape.0
-        && entry.proto_raw == proto_raw
-        && entry.atom == cache.atom.as_u32()
-        && entry.epoch == cache.aux_meta()
-        && proto_epoch_matches(vm, proto_raw, entry.epoch)
+    let direct_raw = (shape_word >> 32) as u32;
+    let packed = cache.slot_or_pic;
+    let target_raw = packed & PROTO_RAW_MASK;
+    let slot = (packed >> 28) as u16;
+    if slot < 8
+        && let Some(target) = ObjectId::from_raw(target_raw)
+        && (target_raw == direct_raw || proto_in_chain(vm, ObjectId::from_raw(direct_raw), target))
+        && vm.heap.shapes.proto_epoch(target_raw as usize & 15) == cache.aux_meta()
     {
-        let proto_id = proto?;
-        let slot_base = view_cell_base(proto_id) + 4 + u32::from(entry.slot);
-        // SAFETY: the entry was published after resolving this inline slot on
-        // the same prototype generation; the receiver's direct prototype is
-        // that same live object and the slot stays inside its cell.
+        let slot_base = view_cell_base(target) + 4 + u32::from(slot);
+        // SAFETY: the packed slot was published for a live prototype at this
+        // epoch and the target is reachable from the receiver chain.
         let value = unsafe { Value::from_bits(*view.cells.add(slot_base as usize)) };
         return Some(value);
     }
-    let (value, slot) = resolve_proto_get(vm, cache, proto)?;
-    if let Some(offset) = slot
-        && cache.slot_or_pic == proto_raw
-    {
-        vm.proto_cache[index] = ProtoCacheEntry {
-            shape: cache.shape.0,
-            proto_raw,
-            atom: cache.atom.as_u32(),
-            epoch: cache.aux_meta(),
-            slot: offset,
-            valid: true,
-        };
-    }
-    Some(value)
+    resolve_proto_get(vm, cache, ObjectId::from_raw(direct_raw))
 }
 
 #[inline(always)]
@@ -408,14 +489,14 @@ pub(crate) fn fast_get_other(
         if kind == IcKind::OwnInline as u32 {
             return view_own_inline(view, cache, id);
         }
+        if kind == IcKind::ArrayLength as u32 {
+            return view_array_length(view, vm, cache, id);
+        }
         if kind == IcKind::Polymorphic as u32 {
             return view_pic_get(view, vm, cache, id);
         }
         if kind == IcKind::OwnOverflow as u32 {
             return view_own_overflow(view, vm, cache, id);
-        }
-        if kind == IcKind::ArrayLength as u32 {
-            return view_array_length(view, vm, cache, id);
         }
         return None;
     }

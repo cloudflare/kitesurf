@@ -15,9 +15,10 @@ use super::dispatch_cold::{
     BackwardOutcome, CompareVerdict, Pin, backward_slow, binary_const_slow, compare_fast,
     compare_op, compare_verdict, ext_ordered_opcode, ext_strict_not_eq, fast_add,
     fast_binary_const, fast_bit_imm, fast_bit_op, fast_get_elem, fast_mul, fast_mul_imm,
-    fast_read_upval, fast_return, fast_set_elem, fast_set_prop, fast_sub, fast_write_upval, mod_op,
+    fast_read_upval, fast_return, fast_set_elem, fast_sub, fast_write_upval, mod_op,
     own_inline_get, strict_eq_fast,
 };
+use super::ic::{fast_get_other, fast_set_prop};
 use super::{CallOutcome, OpResult, ReturnOutcome, RunStep, Vm};
 
 impl Pin {
@@ -596,14 +597,14 @@ impl Vm {
                     let c = decode_c(word);
                     let obj = pin.reg(reg_base + usize::from(decode_b(word)));
                     let cache = pin.ic_at(c);
-                    if cache.aux & 0xFF == IcKind::OwnInline as u32
-                        && let Some(id) = obj.as_object()
-                        && let Some(value) = own_inline_get(&pin, cache, id)
-                    {
-                        pin.set_reg(reg_base + usize::from(a), value);
-                        continue;
-                    }
-                    if let Some(value) = super::ic::fast_get_other(self, pin.raw(), cache, obj) {
+                    if cache.aux & 0xFF == IcKind::OwnInline as u32 {
+                        if let Some(id) = obj.as_object()
+                            && let Some(value) = own_inline_get(&pin, cache, id)
+                        {
+                            pin.set_reg(reg_base + usize::from(a), value);
+                            continue;
+                        }
+                    } else if let Some(value) = fast_get_other(self, pin.raw(), cache, obj) {
                         pin.set_reg(reg_base + usize::from(a), value);
                         continue;
                     }
@@ -701,7 +702,7 @@ impl Vm {
                         chunk_id = chunk;
                         reg_base = new_base;
                         pc = 0;
-                        pin.adopt(self, chunk);
+                        pin.adopt_call(self, chunk);
                         continue;
                     }
                     let result = if callee.is_object() {
@@ -731,7 +732,6 @@ impl Vm {
                         apply_call_result!(self, pin, result, pc, chunk_id, reg_base, a);
                         continue;
                     };
-                    pin.set_reg(reg_base + usize::from(a), callee);
                     if let Some(callee_id) = callee.as_object()
                         && let Some((chunk, new_base)) =
                             super::call::push_closure_fast(self, callee_id, reg_base, a, argc, pc)
@@ -739,9 +739,10 @@ impl Vm {
                         chunk_id = chunk;
                         reg_base = new_base;
                         pc = 0;
-                        pin.adopt(self, chunk);
+                        pin.adopt_call(self, chunk);
                         continue;
                     }
+                    pin.set_reg(reg_base + usize::from(a), callee);
                     let result = super::call::call_known(self, host, callee, a, argc, instr_pc, pc);
                     apply_call_result!(self, pin, result, pc, chunk_id, reg_base, a);
                 }

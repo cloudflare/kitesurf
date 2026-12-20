@@ -5,9 +5,9 @@
 //! Hot per-opcode element, typed-array, arithmetic, compare, and upvalue helpers.
 
 use crate::compiler::bytecode::{
-    BinaryConstOp, ChunkBody, ExtOp, IcKind, InlineCache, Opcode, decode_a, decode_op,
+    BinaryConstOp, ChunkBody, ExtOp, InlineCache, Opcode, decode_a, decode_op,
 };
-use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
+use crate::heap::{ElementsKind, ObjectKind};
 use crate::value::{ChunkId, ElementsId, ObjectId, Value};
 
 use super::dispatch::{bool_value, cell_base};
@@ -23,10 +23,12 @@ use super::{OpResult, Vm};
 pub(super) struct Pin {
     pub(super) body: *const ChunkBody,
     pub(super) code: *const u32,
+    ics: *const crate::compiler::bytecode::InlineCache,
     regs: *mut Value,
     pub(super) cells: *mut u64,
     pub(super) upvals: *const crate::value::UpvalId,
     pub(super) upvals_len: u32,
+    validated: u32,
 }
 
 impl Pin {
@@ -35,10 +37,12 @@ impl Pin {
         let mut pin = Self {
             body: core::ptr::null(),
             code: core::ptr::null(),
+            ics: core::ptr::null(),
             regs: vm.regs.as_mut_ptr(),
             cells: vm.heap.cells.as_mut_ptr() as *mut u64,
             upvals: core::ptr::null(),
             upvals_len: 0,
+            validated: 0,
         };
         if !pin.reload_chunk(vm, chunk) {
             return None;
@@ -67,23 +71,34 @@ impl Pin {
 
     #[inline]
     pub(super) fn reload_chunk(&mut self, vm: &Vm, chunk: ChunkId) -> bool {
-        let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
+        let Some(body) = Self::pinned_chunk(vm, chunk) else {
             return false;
         };
-        let ends_in_return = body
-            .code
-            .last()
-            .is_some_and(|word| decode_op(*word) == Opcode::Return);
-        let ends_in_throw = body.code.len() >= 2 && {
-            let header = body.code[body.code.len() - 2];
-            decode_op(header) == Opcode::Ext && decode_a(header) == ExtOp::Throw as u8
-        };
-        if !ends_in_return && !ends_in_throw {
-            return false;
+        let id = chunk.0.get();
+        if self.validated != id {
+            let ends_in_return = body
+                .code
+                .last()
+                .is_some_and(|w| decode_op(*w) == Opcode::Return);
+            let ends_in_throw = body.code.len() >= 2 && {
+                let header = body.code[body.code.len() - 2];
+                decode_op(header) == Opcode::Ext && decode_a(header) == ExtOp::Throw as u8
+            };
+            if !ends_in_return && !ends_in_throw {
+                return false;
+            }
+            self.validated = id;
         }
         self.body = body as *const ChunkBody;
         self.code = body.code.as_ptr();
+        self.ics = body.ics.as_ptr();
         true
+    }
+
+    /// Returns the resident body for a chunk pinned by an active frame.
+    #[inline]
+    fn pinned_chunk(vm: &Vm, chunk: ChunkId) -> Option<&ChunkBody> {
+        vm.chunks.get(chunk)?.as_resident()
     }
 
     #[inline]
@@ -131,21 +146,29 @@ impl Pin {
 
     #[inline(always)]
     pub(super) fn ic_at(&self, index: u8) -> InlineCache {
-        // SAFETY: the active frame pins the chunk body, so its IC slice stays
-        // resident; verify_chunk bounds every IC index.
-        let body = unsafe { &*self.body };
-        unsafe { *body.ics.as_ptr().add(usize::from(index)) }
+        // SAFETY: the active frame pins the chunk body, whose IC storage stays
+        // fixed while resident; verify_chunk bounds every IC index.
+        unsafe { *self.ics.add(usize::from(index)) }
+    }
+
+    #[inline]
+    pub(super) fn adopt_call(&mut self, vm: &mut Vm, chunk: ChunkId) {
+        let ok = self.reload_chunk(vm, chunk);
+        self.reload_regs(vm);
+        // SAFETY: reload_chunk set `body` to a resident pinned chunk body.
+        if ok && unsafe { (&*self.body).upvalues.is_empty() } {
+            self.upvals = core::ptr::null();
+            self.upvals_len = 0;
+        } else if let Some(frame) = vm.frames.last() {
+            let closure = frame.closure;
+            self.reload_closure(vm, closure);
+        }
     }
 
     #[inline]
     pub(super) fn adopt(&mut self, vm: &mut Vm, chunk: ChunkId) {
-        let _ = self.reload_chunk(vm, chunk);
-        self.reload_regs(vm);
+        self.adopt_call(vm, chunk);
         self.reload_cells(vm);
-        if let Some(frame) = vm.frames.last() {
-            let closure = frame.closure;
-            self.reload_closure(vm, closure);
-        }
     }
 }
 
@@ -174,79 +197,6 @@ pub(super) fn own_inline_get(pin: &Pin, cache: InlineCache, id: ObjectId) -> Opt
         }
         Some(Value::from_bits(*pin.cells.add(word_index as usize)))
     }
-}
-
-#[inline(always)]
-fn fast_transition_set(pin: &Pin, cache: InlineCache, id: ObjectId, value: Value) -> bool {
-    let offset = cache.aux >> 8;
-    if offset > 0xFF {
-        return false;
-    }
-    let base = cell_base(id);
-    let word_index = base + 4 + offset;
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; the shape check and inline_cap bound the slot inside the cell.
-    unsafe {
-        let word0 = *pin.cells.add(base as usize);
-        if (word0 as u32) != cache.shape.0 {
-            return false;
-        }
-        let word3 = *pin.cells.add((base + 3) as usize);
-        if word3 & u64::from(FLAG_EXTENSIBLE) == 0 || word3 & u64::from(FLAG_IS_PROTO) != 0 {
-            return false;
-        }
-        if offset >= ((word3 >> 24) & 0xFF) as u32 {
-            return false;
-        }
-        let next_shape = u64::from(cache.slot_or_pic);
-        *pin.cells.add(base as usize) = (word0 & 0xFFFF_FFFF_0000_0000) | next_shape;
-        *pin.cells.add(word_index as usize) = value.to_bits();
-    }
-    true
-}
-
-#[inline(always)]
-pub(super) fn fast_set_prop(pin: &Pin, cache: InlineCache, target: Value, value: Value) -> bool {
-    let Some(id) = target.as_object() else {
-        return false;
-    };
-    let kind = cache.aux & 0xFF;
-    if kind == IcKind::OwnInline as u32 {
-        fast_own_inline_set(pin, cache, id, value)
-    } else if kind == IcKind::TransitionInline as u32 {
-        fast_transition_set(pin, cache, id, value)
-    } else if kind == IcKind::Polymorphic as u32 {
-        super::ic::fast_pic_set(pin.raw(), cache, id, value)
-    } else {
-        false
-    }
-}
-
-#[inline(always)]
-fn fast_own_inline_set(pin: &Pin, cache: InlineCache, id: ObjectId, value: Value) -> bool {
-    if (cache.aux >> 8) & 1 == 0 {
-        return false;
-    }
-    let slot = cache.slot_or_pic & 0x7FFF;
-    let base = cell_base(id);
-    let word_index = base + 4 + slot;
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; the shape check and inline_cap bound the slot inside the cell.
-    unsafe {
-        let shape_word = *pin.cells.add(base as usize);
-        if (shape_word as u32) != cache.shape.0 {
-            return false;
-        }
-        let word3 = *pin.cells.add((base + 3) as usize);
-        if word3 & u64::from(FLAG_IS_PROTO) != 0 {
-            return false;
-        }
-        if slot >= ((word3 >> 24) & 0xFF) as u32 {
-            return false;
-        }
-        *pin.cells.add(word_index as usize) = value.to_bits();
-    }
-    true
 }
 
 #[inline(always)]
@@ -849,12 +799,11 @@ pub(super) fn fast_return(
     chunk_id: &mut ChunkId,
     reg_base: &mut usize,
 ) -> bool {
-    let Some(frame) = vm.frames.last().copied() else {
-        return false;
-    };
-    if vm.frames.len() < 2 {
+    let frames_len = vm.frames.len();
+    if frames_len < 2 {
         return false;
     }
+    let frame = vm.frames[frames_len - 1];
     if frame.flags & (FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR) != 0 {
         return false;
     }
@@ -876,13 +825,15 @@ pub(super) fn fast_return(
             value = instance;
         }
     }
-    let caller: CallFrame = vm.frames[vm.frames.len() - 2];
-    if !pin.reload_chunk(vm, caller.chunk) {
+    let caller: CallFrame = vm.frames[frames_len - 2];
+    let Some(caller_body) = Pin::pinned_chunk(vm, caller.chunk) else {
         return false;
-    }
-    // SAFETY: reload_chunk succeeded, so the pinned caller body is resident.
-    let caller_max_regs = unsafe { (&*pin.body).max_regs };
-    let top = (caller.reg_base as usize).saturating_add(usize::from(caller_max_regs));
+    };
+    pin.body = caller_body as *const ChunkBody;
+    pin.code = caller_body.code.as_ptr();
+    pin.ics = caller_body.ics.as_ptr();
+    let caller_has_upvals = !caller_body.upvalues.is_empty();
+    let top = (caller.reg_base as usize).saturating_add(usize::from(caller_body.max_regs));
     if let Some(entry) = vm.chunks.get_mut(frame.chunk) {
         entry.active_frames = entry.active_frames.saturating_sub(1);
     }
@@ -898,17 +849,22 @@ pub(super) fn fast_return(
     vm.active_frames = vm.active_frames.saturating_sub(1);
     if vm.regs.len() < top {
         vm.regs.resize(top, Value::UNDEFINED);
+        pin.reload_regs(vm);
     } else {
         vm.regs.truncate(top);
     }
     *pc = caller.pc;
     *chunk_id = caller.chunk;
     *reg_base = caller.reg_base as usize;
-    pin.reload_regs(vm);
     pin.reload_cells(vm);
-    pin.reload_closure(vm, caller.closure);
+    if caller_has_upvals {
+        pin.reload_closure(vm, caller.closure);
+    } else {
+        pin.upvals = core::ptr::null();
+        pin.upvals_len = 0;
+    }
     let dest = caller.reg_base as usize + usize::from(frame.ret_dst);
-    if dest < vm.regs.len() {
+    if dest < top {
         pin.set_reg(dest, value);
     }
     true
