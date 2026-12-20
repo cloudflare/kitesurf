@@ -98,7 +98,6 @@ struct ContextBuckets {
 struct PendingFragment {
     id: FragmentId,
     parent_id: FragmentId,
-    parent: Fragment,
     parent_origin: PhysicalPoint,
     parent_clip: Option<PhysicalRect>,
 }
@@ -142,7 +141,6 @@ impl PlanBuilder<'_> {
         let pending = PendingFragment {
             id: first,
             parent_id: id,
-            parent: *fragment,
             parent_origin: origin,
             parent_clip: clip,
         };
@@ -166,7 +164,6 @@ impl PlanBuilder<'_> {
                 stack.push(PendingFragment {
                     id: sibling,
                     parent_id: pending.parent_id,
-                    parent: pending.parent,
                     parent_origin: pending.parent_origin,
                     parent_clip: pending.parent_clip,
                 });
@@ -180,7 +177,6 @@ impl PlanBuilder<'_> {
             stack.push(PendingFragment {
                 id: first_child,
                 parent_id: pending.id,
-                parent: *child,
                 parent_origin: origin,
                 parent_clip: clip,
             });
@@ -192,7 +188,9 @@ impl PlanBuilder<'_> {
         pending: &PendingFragment,
         child: &Fragment,
     ) -> (PhysicalPoint, Option<PhysicalRect>) {
-        let scroll_offset = if pending.parent.clips_overflow {
+        let parent = self.tree.get(pending.parent_id);
+        let clips = parent.is_some_and(|p| p.clips_overflow);
+        let scroll_offset = if clips {
             self.scroll.get(pending.parent_id)
         } else {
             PhysicalPoint::default()
@@ -202,11 +200,12 @@ impl PlanBuilder<'_> {
             x: pending.parent_origin.x + child.border_rect.x - scroll_offset.x + sticky.x,
             y: pending.parent_origin.y + child.border_rect.y - scroll_offset.y + sticky.y,
         };
-        let clip = if pending.parent.clips_overflow {
-            let padding = absolute_padding_rect(&pending.parent, pending.parent_origin);
-            Some(intersect_clip(pending.parent_clip, padding))
-        } else {
-            pending.parent_clip
+        let clip = match parent {
+            Some(p) if p.clips_overflow => {
+                let padding = absolute_padding_rect(p, pending.parent_origin);
+                Some(intersect_clip(pending.parent_clip, padding))
+            }
+            _ => pending.parent_clip,
         };
         (origin, clip)
     }

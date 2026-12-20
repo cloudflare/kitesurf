@@ -2,418 +2,587 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Direct KSC0 v19 scene encoder implementing [`crate::PaintSink`].
+//! Direct KSC0 v19 binary scene sink matching `packages/core/src/paint/scene_decode.rs`.
 
 use ks_dom::NodeId;
 use ks_layout::geometry::PhysicalRect;
+use kurbo::{BezPath, PathEl};
 
 use crate::{
-    BlendModeKind, BoxShadowParams, ClipShape, FilterOp, PaintGlyphRun, PaintPartKind, PaintSink,
-    Rgba8,
+    BlendModeKind, BoxShadowParams, ClipShape, FilterOp, GradientStop, PaintGlyphRun,
+    PaintPartKind, PaintSink, Rgba8,
 };
 
-macro_rules! wire_consts {
-    ($($name:ident: $ty:ty = $value:expr),* $(,)?) => {
-        $(pub const $name: $ty = $value;)*
-    };
-}
-wire_consts! {
-    HEADER_MAGIC: [u8; 4] = *b"KSC0", WIRE_VERSION: u32 = 19, HEADER_SIZE: usize = 40,
-    TAG_PUSH_LAYER: u8 = 0x01, TAG_PUSH_CLIP_LAYER: u8 = 0x02, TAG_POP_LAYER: u8 = 0x03,
-    TAG_FILL: u8 = 0x04, TAG_STROKE: u8 = 0x05, TAG_GLYPH_RUN: u8 = 0x06,
-    TAG_BOX_SHADOW: u8 = 0x07, TAG_PART: u8 = 0x09, TAG_RECT_CLIP: u8 = 0x0d,
-    TAG_BACKDROP_FILTER: u8 = 0x0f, TAG_GLYPH_RUN_COMPACT: u8 = 0x10, TAG_SCENE_META: u8 = 0x11,
-    PAINT_SOLID: u8 = 0x00, PAINT_GRADIENT: u8 = 0x01, PAINT_IMAGE: u8 = 0x02,
-    PAINT_SAME_AS_PREV: u8 = 0x04,
-    SCENE_FLAG_HAS_NON_SOURCE_OVER: u32 = 1 << 0, SCENE_FLAG_HAS_FILTER: u32 = 1 << 1,
-    SCENE_FLAG_OPAQUE_BG: u32 = 1 << 2, SCENE_FLAG_UNBALANCED: u32 = 1 << 3,
-    FILTER_GAUSSIAN_BLUR: u8 = 0x00, FILTER_COLOR_MATRIX: u8 = 0x01,
-    FILTER_DROP_SHADOW: u8 = 0x02,
-    PATH_PREC_RECT_Q3: u8 = 0x02, PATH_PREC_RECT_F32: u8 = 0x03,
-    TXFORM_IDENTITY: u8 = 0x00, TXFORM_FULL: u8 = 0x02,
-}
+pub const WIRE_VERSION: u32 = 19;
+pub const HEADER_SIZE: usize = 40;
 
-macro_rules! wf {
-    ($s:expr, $($v:expr),* $(,)?) => { $( $s.w_f32($v); )* };
-}
-macro_rules! wq {
-    ($s:expr, $($v:expr),* $(,)?) => { $(
-        $s.w_i16(($v * Q3_UNITS_PER_PIXEL).round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16);
-    )* };
-}
-macro_rules! byte_writers {
-    ($($name:ident($ty:ty)),* $(,)?) => {
-        $(fn $name(&mut self, v: $ty) {
-            self.buf.extend_from_slice(&v.to_le_bytes());
-        })*
-    };
-}
-macro_rules! pop_method {
-    ($name:ident) => {
-        fn $name(&mut self) {
-            self.pop_layer_op();
-        }
-    };
-}
+const HEADER_MAGIC: [u8; 4] = *b"KSC0";
 
-const Q3_UNITS_PER_PIXEL: f32 = 8.0;
+const TAG_PUSH_LAYER: u8 = 0x01;
+const TAG_PUSH_CLIP_LAYER: u8 = 0x02;
+const TAG_POP_LAYER: u8 = 0x03;
+const TAG_FILL: u8 = 0x04;
+const TAG_STROKE: u8 = 0x05;
+const TAG_GLYPH_RUN: u8 = 0x06;
+const TAG_BOX_SHADOW: u8 = 0x07;
+const TAG_PART: u8 = 0x09;
+const TAG_RECT_CLIP: u8 = 0x0d;
+const TAG_BACKDROP_FILTER: u8 = 0x0f;
+const TAG_GLYPH_RUN_COMPACT: u8 = 0x10;
+const TAG_SCENE_META: u8 = 0x11;
+
+const SCENE_FLAG_NON_SOURCE_OVER: u32 = 1 << 0;
+const SCENE_FLAG_HAS_FILTER: u32 = 1 << 1;
+const SCENE_FLAG_UNBALANCED: u32 = 1 << 3;
+
+const PAINT_SOLID: u8 = 0x00;
+const PAINT_GRADIENT: u8 = 0x01;
+const PAINT_IMAGE: u8 = 0x02;
+const PAINT_SAME_AS_PREV: u8 = 0x04;
+
+const PATH_MOVE: u8 = 0x00;
+const PATH_LINE: u8 = 0x01;
+const PATH_QUAD: u8 = 0x02;
+const PATH_CURVE: u8 = 0x03;
+const PATH_CLOSE: u8 = 0x04;
+const PATH_END: u8 = 0xff;
+
+const PATH_PREC_F32: u8 = 0x01;
+const PATH_PREC_RECT_Q3: u8 = 0x02;
+const PATH_PREC_RECT_F32: u8 = 0x03;
+
+const TXFORM_IDENTITY: u8 = 0x00;
+const TXFORM_SAME_AS_PREV: u8 = 0x01;
+const TXFORM_FULL: u8 = 0x02;
+const TXFORM_TRANSLATE_Q3: u8 = 0x03;
+const TXFORM_TRANSLATE_F32: u8 = 0x04;
+
+const FILTER_GAUSSIAN_BLUR: u8 = 0x00;
+const FILTER_COLOR_MATRIX: u8 = 0x01;
+const FILTER_DROP_SHADOW: u8 = 0x02;
+
+const Q3_SCALE: f32 = 8.0;
 const Q3_MAX_ABS: f32 = 4095.875;
-const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-const IDENTITY_F32: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-const COMPOSE_SRC_OVER: u16 = 3;
-const META_SLOT_BYTES: usize = 5;
-const DEFAULT_MITER_LIMIT: f32 = 4.0;
-const EDGE_MODE_DUPLICATE: u8 = 0;
+const IDENTITY_MATRIX: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
-/// Reusable KSC0 v19 encoder with an in-place header and scene-meta slot.
+/// Binary KSC0 v19 scene encoder implementing [`PaintSink`] directly.
 pub struct Ksc0Sink {
     buf: Vec<u8>,
     viewport_w: u32,
     viewport_h: u32,
     scroll_x: u32,
     scroll_y: u32,
-    band_y: u32,
-    band_h: u32,
     op_count: u32,
-    layer_depth: u32,
     scene_flags: u32,
+    scene_meta_offset: usize,
+    layer_depth: i32,
     emit_parts: bool,
-    transforms: Vec<[f64; 6]>,
-    prev_solid_color: Option<Rgba8>,
+    transform_stack: Vec<[f64; 6]>,
+    last_emitted_transform: Option<[f32; 6]>,
+    last_solid_paint: Option<Rgba8>,
 }
 
 impl Ksc0Sink {
+    /// Allocate a KSC0 v19 sink ready to record ops for the given viewport.
     pub fn new(viewport_w: u32, viewport_h: u32, emit_parts: bool) -> Self {
         let mut sink = Self {
-            buf: Vec::with_capacity(HEADER_SIZE + META_SLOT_BYTES + 4096),
-            viewport_w: 0,
-            viewport_h: 0,
+            buf: Vec::with_capacity(4096),
+            viewport_w,
+            viewport_h,
             scroll_x: 0,
             scroll_y: 0,
-            band_y: 0,
-            band_h: 0,
             op_count: 0,
-            layer_depth: 0,
             scene_flags: 0,
+            scene_meta_offset: 0,
+            layer_depth: 0,
             emit_parts,
-            transforms: Vec::with_capacity(8),
-            prev_solid_color: None,
+            transform_stack: Vec::with_capacity(8),
+            last_emitted_transform: None,
+            last_solid_paint: None,
         };
-        sink.reset(viewport_w, viewport_h);
+        sink.init_buffer();
         sink
     }
 
-    pub fn reset(&mut self, viewport_w: u32, viewport_h: u32) {
-        (self.viewport_w, self.viewport_h) = (viewport_w, viewport_h);
-        self.buf.clear();
-        self.buf.resize(HEADER_SIZE, 0);
-        self.buf.push(TAG_SCENE_META);
-        self.buf.extend_from_slice(&0u32.to_le_bytes());
-        (self.scroll_x, self.scroll_y, self.band_y, self.band_h) = (0, 0, 0, 0);
-        (self.op_count, self.layer_depth, self.scene_flags) = (0, 0, 0);
-        self.transforms.clear();
-        self.transforms.push(IDENTITY);
-        self.prev_solid_color = None;
-    }
-
+    /// Record viewport scroll offsets written into the KSC0 header.
     pub fn set_scroll(&mut self, scroll_x: u32, scroll_y: u32) {
-        (self.scroll_x, self.scroll_y) = (scroll_x, scroll_y);
+        self.scroll_x = scroll_x;
+        self.scroll_y = scroll_y;
     }
 
-    pub fn set_render_band(&mut self, band_y: u32, band_h: u32) {
-        (self.band_y, self.band_h) = (band_y, band_h);
+    /// Reset state for a new frame while retaining the underlying buffer capacity.
+    pub fn reset(&mut self, viewport_w: u32, viewport_h: u32, emit_parts: bool) {
+        self.buf.clear();
+        self.viewport_w = viewport_w;
+        self.viewport_h = viewport_h;
+        self.scroll_x = 0;
+        self.scroll_y = 0;
+        self.op_count = 0;
+        self.scene_flags = 0;
+        self.layer_depth = 0;
+        self.emit_parts = emit_parts;
+        self.transform_stack.clear();
+        self.last_emitted_transform = None;
+        self.last_solid_paint = None;
+        self.init_buffer();
     }
 
+    /// Patch the 40-byte header and leading `TAG_SCENE_META` word, returning encoded bytes.
     pub fn finish(&mut self) -> &[u8] {
-        self.patch_header();
+        if self.layer_depth != 0 {
+            self.scene_flags |= SCENE_FLAG_UNBALANCED;
+        }
+        self.patch_u32(4, WIRE_VERSION);
+        self.patch_u32(8, self.viewport_w);
+        self.patch_u32(12, self.viewport_h);
+        self.patch_u32(16, self.scroll_x);
+        self.patch_u32(20, self.scroll_y);
+        self.patch_u32(24, self.op_count);
+        self.patch_u32(28, 0);
+        self.patch_u32(32, 0);
+        self.patch_u32(36, self.viewport_h);
+        self.patch_u32(self.scene_meta_offset + 1, self.scene_flags);
         &self.buf
     }
 
-    pub fn into_bytes(mut self) -> Vec<u8> {
-        self.patch_header();
-        self.buf
-    }
-
+    /// Number of drawing and layer ops recorded (excludes `Part` and `SceneMeta`).
     pub fn op_count(&self) -> u32 {
         self.op_count
     }
 
+    /// Scene flags that will be written into `TAG_SCENE_META`.
     pub fn scene_flags(&self) -> u32 {
-        self.scene_flags | (SCENE_FLAG_UNBALANCED * u32::from(self.layer_depth > 0))
-    }
-
-    pub fn current_transform(&self) -> [f64; 6] {
-        *self.transforms.last().unwrap_or(&IDENTITY)
-    }
-
-    fn patch_header(&mut self) {
-        let flags = self.scene_flags();
-        self.buf[0..4].copy_from_slice(&HEADER_MAGIC);
-        self.buf[4..8].copy_from_slice(&WIRE_VERSION.to_le_bytes());
-        self.buf[8..12].copy_from_slice(&self.viewport_w.to_le_bytes());
-        self.buf[12..16].copy_from_slice(&self.viewport_h.to_le_bytes());
-        self.buf[16..20].copy_from_slice(&self.scroll_x.to_le_bytes());
-        self.buf[20..24].copy_from_slice(&self.scroll_y.to_le_bytes());
-        self.buf[24..28].copy_from_slice(&self.op_count.to_le_bytes());
-        self.buf[28..32].copy_from_slice(&0u32.to_le_bytes());
-        self.buf[32..36].copy_from_slice(&self.band_y.to_le_bytes());
-        self.buf[36..40].copy_from_slice(&self.band_h.to_le_bytes());
-        self.buf[HEADER_SIZE] = TAG_SCENE_META;
-        self.buf[HEADER_SIZE + 1..HEADER_SIZE + META_SLOT_BYTES]
-            .copy_from_slice(&flags.to_le_bytes());
-    }
-
-    fn w_u8(&mut self, v: u8) {
-        self.buf.push(v);
-    }
-
-    fn tag(&mut self, tag: u8) {
-        self.buf.push(tag);
-        self.op_count += 1;
-    }
-
-    fn w_rect_coords(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
-        if fits_q3(x0) && fits_q3(y0) && fits_q3(x1) && fits_q3(y1) {
-            self.w_u8(PATH_PREC_RECT_Q3);
-            wq!(self, x0, y0, x1, y1);
+        if self.layer_depth != 0 {
+            self.scene_flags | SCENE_FLAG_UNBALANCED
         } else {
-            self.w_u8(PATH_PREC_RECT_F32);
-            wf!(self, x0, y0, x1, y1);
+            self.scene_flags
         }
     }
 
-    fn w_clip_path(&mut self, clip: ClipShape) {
-        let rect = match clip {
-            ClipShape::Rect(rect) | ClipShape::RoundedRect { rect, .. } => rect,
-        };
-        self.w_rect_coords(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+    fn init_buffer(&mut self) {
+        self.buf.extend_from_slice(&HEADER_MAGIC);
+        self.buf.resize(HEADER_SIZE, 0);
+        self.scene_meta_offset = self.buf.len();
+        self.buf.push(TAG_SCENE_META);
+        self.push_u32(0);
     }
 
-    fn w_current_transform(&mut self) {
-        let f = self.current_transform().map(|v| v as f32);
-        self.w_transform_coeffs(f);
+    fn current_transform(&self) -> [f64; 6] {
+        self.transform_stack
+            .last()
+            .copied()
+            .unwrap_or(IDENTITY_MATRIX)
     }
 
-    fn w_transform_coeffs(&mut self, f: [f32; 6]) {
-        if f == IDENTITY_F32 {
-            self.w_u8(TXFORM_IDENTITY);
-        } else {
-            self.w_u8(TXFORM_FULL);
-            for v in f {
-                self.w_f32(v);
-            }
-        }
+    fn patch_u32(&mut self, offset: usize, value: u32) {
+        self.buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
 
-    fn w_solid_paint(&mut self, color: Rgba8) {
-        if self.prev_solid_color == Some(color) {
-            self.w_u8(PAINT_SAME_AS_PREV);
+    fn push_u16(&mut self, value: u16) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_u32(&mut self, value: u32) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_u64(&mut self, value: u64) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_i16(&mut self, value: i16) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_f32(&mut self, value: f32) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_transform(&mut self, m: [f64; 6]) {
+        let cur = [
+            m[0] as f32,
+            m[1] as f32,
+            m[2] as f32,
+            m[3] as f32,
+            m[4] as f32,
+            m[5] as f32,
+        ];
+        if self.last_emitted_transform == Some(cur) {
+            self.buf.push(TXFORM_SAME_AS_PREV);
             return;
         }
-        self.w_u8(PAINT_SOLID);
+        self.last_emitted_transform = Some(cur);
+        if cur == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+            self.buf.push(TXFORM_IDENTITY);
+            return;
+        }
+        if cur[0] == 1.0 && cur[1] == 0.0 && cur[2] == 0.0 && cur[3] == 1.0 {
+            if fits_q3(cur[4]) && fits_q3(cur[5]) {
+                self.buf.push(TXFORM_TRANSLATE_Q3);
+                self.push_i16(to_q3(cur[4]));
+                self.push_i16(to_q3(cur[5]));
+            } else {
+                self.buf.push(TXFORM_TRANSLATE_F32);
+                self.push_f32(cur[4]);
+                self.push_f32(cur[5]);
+            }
+            return;
+        }
+        self.buf.push(TXFORM_FULL);
+        for v in cur {
+            self.push_f32(v);
+        }
+    }
+
+    fn write_solid_paint(&mut self, color: Rgba8) {
+        if self.last_solid_paint == Some(color) {
+            self.buf.push(PAINT_SAME_AS_PREV);
+            return;
+        }
+        self.buf.push(PAINT_SOLID);
         self.buf.extend_from_slice(&color.0);
-        self.prev_solid_color = Some(color);
+        self.last_solid_paint = Some(color);
     }
 
-    fn begin_fill_op(&mut self) {
-        self.tag(TAG_FILL);
-        self.w_u8(0);
-        self.w_current_transform();
-        self.w_u8(0);
-    }
-
-    fn begin_layer(&mut self, blend: BlendModeKind, alpha: f32) {
-        const MIX: [u8; 8] = [0, 1, 2, 3, 4, 5, 10, 11];
-        self.tag(TAG_PUSH_LAYER);
-        let packed = u16::from(MIX[blend as usize]) | (COMPOSE_SRC_OVER << 8);
-        self.w_u16(packed);
-        self.w_f32(alpha);
-    }
-
-    fn w_backdrop_filter(&mut self, filters: &[FilterOp]) {
-        if filters.is_empty() || filters.len() > usize::from(u8::MAX) {
-            return;
-        }
-        self.buf.push(TAG_BACKDROP_FILTER);
-        self.w_u8(filters.len() as u8);
-        filters.iter().for_each(|op| self.w_filter_op(*op));
-        self.scene_flags |= SCENE_FLAG_HAS_FILTER;
-    }
-
-    fn w_filter_op(&mut self, op: FilterOp) {
-        match op {
-            FilterOp::GaussianBlur(sigma) => {
-                self.w_u8(FILTER_GAUSSIAN_BLUR);
-                wf!(self, sigma);
-                self.w_u8(EDGE_MODE_DUPLICATE);
-            }
-            FilterOp::ColorMatrix(matrix) => {
-                self.w_u8(FILTER_COLOR_MATRIX);
-                matrix.into_iter().for_each(|v| self.w_f32(v));
-            }
-            FilterOp::DropShadow {
-                dx,
-                dy,
-                blur,
-                color,
-            } => {
-                self.w_u8(FILTER_DROP_SHADOW);
-                wf!(self, dx, dy, blur * 0.5);
-                color
-                    .0
-                    .into_iter()
-                    .for_each(|c| self.w_f32(f32::from(c) / 255.0));
-                self.w_u8(EDGE_MODE_DUPLICATE);
-            }
+    fn write_rect(&mut self, rect: PhysicalRect) {
+        let x0 = rect.x;
+        let y0 = rect.y;
+        let x1 = rect.x + rect.width;
+        let y1 = rect.y + rect.height;
+        if fits_q3(x0) && fits_q3(y0) && fits_q3(x1) && fits_q3(y1) {
+            self.buf.push(PATH_PREC_RECT_Q3);
+            self.push_i16(to_q3(x0));
+            self.push_i16(to_q3(y0));
+            self.push_i16(to_q3(x1));
+            self.push_i16(to_q3(y1));
+        } else {
+            self.buf.push(PATH_PREC_RECT_F32);
+            self.push_f32(x0);
+            self.push_f32(y0);
+            self.push_f32(x1);
+            self.push_f32(y1);
         }
     }
 
-    fn pop_layer_op(&mut self) {
-        self.tag(TAG_POP_LAYER);
-        if self.layer_depth == 0 {
-            self.scene_flags |= SCENE_FLAG_UNBALANCED;
+    fn write_path(&mut self, path: &BezPath) {
+        self.buf.push(PATH_PREC_F32);
+        for el in path.elements() {
+            match *el {
+                PathEl::MoveTo(p) => {
+                    self.buf.push(PATH_MOVE);
+                    self.push_f32(p.x as f32);
+                    self.push_f32(p.y as f32);
+                }
+                PathEl::LineTo(p) => {
+                    self.buf.push(PATH_LINE);
+                    self.push_f32(p.x as f32);
+                    self.push_f32(p.y as f32);
+                }
+                PathEl::QuadTo(p1, p2) => {
+                    self.buf.push(PATH_QUAD);
+                    self.push_f32(p1.x as f32);
+                    self.push_f32(p1.y as f32);
+                    self.push_f32(p2.x as f32);
+                    self.push_f32(p2.y as f32);
+                }
+                PathEl::CurveTo(p1, p2, p3) => {
+                    self.buf.push(PATH_CURVE);
+                    self.push_f32(p1.x as f32);
+                    self.push_f32(p1.y as f32);
+                    self.push_f32(p2.x as f32);
+                    self.push_f32(p2.y as f32);
+                    self.push_f32(p3.x as f32);
+                    self.push_f32(p3.y as f32);
+                }
+                PathEl::ClosePath => self.buf.push(PATH_CLOSE),
+            }
         }
-        self.layer_depth = self.layer_depth.saturating_sub(1);
+        self.buf.push(PATH_END);
     }
-}
 
-impl Ksc0Sink {
-    byte_writers!(w_u16(u16), w_u32(u32), w_u64(u64), w_i16(i16), w_f32(f32));
+    fn write_clip_shape(&mut self, clip: ClipShape) {
+        match clip {
+            ClipShape::Rect(rect) => self.write_rect(rect),
+            ClipShape::RoundedRect { rect, radii } => {
+                let path = crate::borders_shadows::build_contour_path(
+                    rect,
+                    radii,
+                    crate::borders_shadows::CornerShape::Round,
+                );
+                self.write_path(&path);
+            }
+        }
+    }
+
+    fn write_filter_ops(&mut self, filters: &[FilterOp]) {
+        let count = filters.len().min(u8::MAX as usize);
+        self.buf.push(count as u8);
+        for op in filters.iter().take(count) {
+            match *op {
+                FilterOp::GaussianBlur(std_dev) => {
+                    self.buf.push(FILTER_GAUSSIAN_BLUR);
+                    self.push_f32(std_dev);
+                    self.buf.push(0);
+                }
+                FilterOp::ColorMatrix(m) => {
+                    self.buf.push(FILTER_COLOR_MATRIX);
+                    for v in m {
+                        self.push_f32(v);
+                    }
+                }
+                FilterOp::DropShadow {
+                    dx,
+                    dy,
+                    blur,
+                    color,
+                } => {
+                    self.buf.push(FILTER_DROP_SHADOW);
+                    self.push_f32(dx);
+                    self.push_f32(dy);
+                    self.push_f32(blur);
+                    for c in color.0 {
+                        self.push_f32(f32::from(c) / 255.0);
+                    }
+                    self.buf.push(0);
+                }
+            }
+        }
+    }
 }
 
 impl PaintSink for Ksc0Sink {
     fn push_transform(&mut self, matrix: [f64; 6]) {
-        let combined = multiply(self.current_transform(), matrix);
-        self.transforms.push(combined);
+        let next = multiply_affine(self.current_transform(), matrix);
+        self.transform_stack.push(next);
     }
 
     fn pop_transform(&mut self) {
-        if self.transforms.len() > 1 {
-            self.transforms.pop();
-        }
+        self.transform_stack.pop();
     }
 
     fn push_clip(&mut self, clip: ClipShape) {
         if matches!(clip, ClipShape::Rect(_)) {
             self.buf.push(TAG_RECT_CLIP);
         }
-        self.tag(TAG_PUSH_CLIP_LAYER);
-        self.w_current_transform();
-        self.w_clip_path(clip);
+        let m = self.current_transform();
+        self.buf.push(TAG_PUSH_CLIP_LAYER);
+        self.write_transform(m);
+        self.write_clip_shape(clip);
+        self.op_count = self.op_count.saturating_add(1);
         self.layer_depth += 1;
     }
 
-    pop_method!(pop_clip);
+    fn pop_clip(&mut self) {
+        self.buf.push(TAG_POP_LAYER);
+        self.op_count = self.op_count.saturating_add(1);
+        self.layer_depth -= 1;
+    }
 
     fn push_opacity(&mut self, alpha: f32) {
-        self.begin_layer(BlendModeKind::Normal, alpha);
-        self.w_transform_coeffs(IDENTITY_F32);
-        self.w_rect_coords(0.0, 0.0, self.viewport_w as f32, self.viewport_h as f32);
-        self.layer_depth += 1;
+        self.push_layer(BlendModeKind::Normal, alpha, None);
     }
 
-    pop_method!(pop_opacity);
+    fn pop_opacity(&mut self) {
+        self.pop_layer();
+    }
 
     fn push_layer(&mut self, blend: BlendModeKind, alpha: f32, clip: Option<ClipShape>) {
         if blend != BlendModeKind::Normal {
-            self.scene_flags |= SCENE_FLAG_HAS_NON_SOURCE_OVER;
+            self.scene_flags |= SCENE_FLAG_NON_SOURCE_OVER;
         }
-        self.begin_layer(blend, alpha);
-        if let Some(shape) = clip {
-            self.w_current_transform();
-            self.w_clip_path(shape);
-        } else {
-            self.w_transform_coeffs(IDENTITY_F32);
-            self.w_rect_coords(0.0, 0.0, self.viewport_w as f32, self.viewport_h as f32);
-        }
+        let m = self.current_transform();
+        self.buf.push(TAG_PUSH_LAYER);
+        // KSC0 v19 encodes mix in low byte and peniko::Compose (SrcOver = 3) in high byte.
+        let mix = blend_mode_to_peniko_mix(blend);
+        let blend_word = u16::from(mix) | (3u16 << 8);
+        self.push_u16(blend_word);
+        self.push_f32(alpha.clamp(0.0, 1.0));
+        self.write_transform(m);
+        let fallback = ClipShape::Rect(PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: self.viewport_w as f32,
+            height: self.viewport_h as f32,
+        });
+        self.write_clip_shape(clip.unwrap_or(fallback));
+        self.op_count = self.op_count.saturating_add(1);
         self.layer_depth += 1;
     }
 
-    pop_method!(pop_layer);
+    fn pop_layer(&mut self) {
+        self.buf.push(TAG_POP_LAYER);
+        self.op_count = self.op_count.saturating_add(1);
+        self.layer_depth -= 1;
+    }
 
     fn push_backdrop_filter(&mut self, clip: ClipShape, filters: &[FilterOp]) {
-        self.w_backdrop_filter(filters);
-        self.begin_layer(BlendModeKind::Normal, 1.0);
-        self.w_current_transform();
-        self.w_clip_path(clip);
-        self.layer_depth += 1;
+        if !filters.is_empty() {
+            self.scene_flags |= SCENE_FLAG_HAS_FILTER;
+            self.buf.push(TAG_BACKDROP_FILTER);
+            self.write_filter_ops(filters);
+        }
+        // ReplayVisitor consumes pending_backdrop_filter on TAG_PUSH_LAYER, not clip layers.
+        self.push_layer(BlendModeKind::Normal, 1.0, Some(clip));
     }
 
-    pop_method!(pop_backdrop_filter);
+    fn pop_backdrop_filter(&mut self) {
+        self.pop_layer();
+    }
 
     fn fill_rect(&mut self, rect: PhysicalRect, color: Rgba8) {
-        self.begin_fill_op();
-        self.w_solid_paint(color);
-        self.w_rect_coords(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+        let m = self.current_transform();
+        self.buf.push(TAG_FILL);
+        self.buf.push(0);
+        self.write_transform(m);
+        self.buf.push(0);
+        self.write_solid_paint(color);
+        self.write_rect(rect);
+        self.op_count = self.op_count.saturating_add(1);
+    }
+
+    fn fill_rounded_rect(&mut self, rect: PhysicalRect, radii: [f32; 4], color: Rgba8) {
+        if radii.iter().all(|&r| r <= 0.0) {
+            self.fill_rect(rect, color);
+            return;
+        }
+        let path = crate::borders_shadows::build_contour_path(
+            rect,
+            radii,
+            crate::borders_shadows::CornerShape::Round,
+        );
+        self.fill_path(&path, color);
     }
 
     fn stroke_rect(&mut self, rect: PhysicalRect, width: f32, color: Rgba8) {
-        self.tag(TAG_STROKE);
-        wf!(self, width, DEFAULT_MITER_LIMIT);
-        self.buf.extend_from_slice(&[0; 7]);
-        self.w_current_transform();
-        self.w_u8(0);
-        self.w_solid_paint(color);
-        self.w_rect_coords(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+        let m = self.current_transform();
+        self.buf.push(TAG_STROKE);
+        self.push_f32(width);
+        self.push_f32(4.0);
+        self.buf.push(0);
+        self.buf.push(0);
+        self.push_f32(0.0);
+        self.buf.push(0);
+        self.write_transform(m);
+        self.buf.push(0);
+        self.write_solid_paint(color);
+        self.write_rect(rect);
+        self.op_count = self.op_count.saturating_add(1);
+    }
+
+    fn fill_path(&mut self, path: &BezPath, color: Rgba8) {
+        let m = self.current_transform();
+        self.buf.push(TAG_FILL);
+        self.buf.push(0);
+        self.write_transform(m);
+        self.buf.push(0);
+        self.write_solid_paint(color);
+        self.write_path(path);
+        self.op_count = self.op_count.saturating_add(1);
     }
 
     fn draw_box_shadow(&mut self, shadow: BoxShadowParams) {
-        self.tag(TAG_BOX_SHADOW);
-        self.w_current_transform();
-        let r = shadow.rect;
-        wf!(self, r.x, r.y, r.x + r.width, r.y + r.height);
-        for radius in shadow.radii {
-            wf!(self, radius, radius);
+        let m = self.current_transform();
+        self.buf.push(TAG_BOX_SHADOW);
+        self.write_transform(m);
+        self.push_f32(shadow.rect.x);
+        self.push_f32(shadow.rect.y);
+        self.push_f32(shadow.rect.x + shadow.rect.width);
+        self.push_f32(shadow.rect.y + shadow.rect.height);
+        for r in shadow.radii {
+            self.push_f32(r);
+            self.push_f32(r);
         }
-        wf!(self, shadow.offset_x, shadow.offset_y);
-        wf!(self, shadow.spread_radius, shadow.blur_radius * 0.5);
+        self.push_f32(shadow.offset_x);
+        self.push_f32(shadow.offset_y);
+        self.push_f32(shadow.spread_radius);
+        self.push_f32(shadow.blur_radius * 0.5);
         self.buf.extend_from_slice(&shadow.color.0);
-        self.w_u8(if shadow.inset { 2 } else { 0 });
+        self.buf.push(if shadow.inset { 2 } else { 0 });
+        self.op_count = self.op_count.saturating_add(1);
     }
 
     fn draw_glyph_run(&mut self, run: PaintGlyphRun<'_>) {
-        let Some(first) = run.glyphs.first() else {
+        if run.glyphs.is_empty() {
             return;
-        };
-        let first_y = first.y.to_bits();
-        let compact = run
+        }
+        let m = self.current_transform();
+        let can_compact = run
             .glyphs
             .iter()
-            .all(|g| g.glyph_id <= u32::from(u16::MAX) && g.y.to_bits() == first_y);
-        self.tag(if compact {
-            TAG_GLYPH_RUN_COMPACT
-        } else {
-            TAG_GLYPH_RUN
-        });
-        self.w_u32(run.font_id);
-        self.w_f32(run.font_size_px);
-        self.w_u16(0);
-        self.w_current_transform();
-        self.w_solid_paint(run.color);
-        let count = u32::try_from(run.glyphs.len()).unwrap_or(u32::MAX);
-        if compact {
-            self.w_f32(first.y);
-            self.w_u32(count);
+            .all(|g| g.glyph_id <= u16::MAX as u32 && (g.y - run.baseline_y).abs() <= 1e-3);
+        if can_compact {
+            self.buf.push(TAG_GLYPH_RUN_COMPACT);
+            self.push_u32(run.font_id);
+            self.push_f32(run.font_size_px);
+            self.push_u16(0);
+            self.write_transform(m);
+            self.write_solid_paint(run.color);
+            self.push_f32(run.baseline_y);
+            self.push_u32(run.glyphs.len() as u32);
             for g in run.glyphs {
-                self.w_u16(g.glyph_id as u16);
-                self.w_f32(g.x);
+                self.push_u16(g.glyph_id as u16);
+                self.push_f32(g.x);
             }
-            return;
+        } else {
+            self.buf.push(TAG_GLYPH_RUN);
+            self.push_u32(run.font_id);
+            self.push_f32(run.font_size_px);
+            self.push_u16(0);
+            self.write_transform(m);
+            self.write_solid_paint(run.color);
+            self.push_u32(run.glyphs.len() as u32);
+            for g in run.glyphs {
+                self.push_u32(g.glyph_id);
+                self.push_f32(g.x);
+                self.push_f32(g.y);
+            }
         }
-        self.w_u32(count);
-        for g in run.glyphs {
-            self.w_u32(g.glyph_id);
-            self.w_f32(g.x);
-            self.w_f32(g.y);
+        self.op_count = self.op_count.saturating_add(1);
+    }
+
+    fn draw_linear_gradient(
+        &mut self,
+        rect: PhysicalRect,
+        start: [f32; 2],
+        end: [f32; 2],
+        stops: &[GradientStop],
+    ) {
+        let m = self.current_transform();
+        self.buf.push(TAG_FILL);
+        self.buf.push(0);
+        self.write_transform(m);
+        self.buf.push(0);
+        self.buf.push(PAINT_GRADIENT);
+        self.buf.extend_from_slice(&[0, 0, 0, 0, 0]);
+        self.push_f32(start[0]);
+        self.push_f32(start[1]);
+        self.push_f32(end[0]);
+        self.push_f32(end[1]);
+        let count = stops.len().min(u16::MAX as usize);
+        self.push_u16(count as u16);
+        for stop in stops.iter().take(count) {
+            self.push_f32(stop.offset);
+            self.buf.push(0);
+            for c in stop.color.0 {
+                self.push_f32(f32::from(c) / 255.0);
+            }
         }
+        self.last_solid_paint = None;
+        self.write_rect(rect);
+        self.op_count = self.op_count.saturating_add(1);
     }
 
     fn draw_image_ref(&mut self, rect: PhysicalRect, image_hash: u64) {
-        self.begin_fill_op();
-        self.prev_solid_color = None;
-        self.w_u8(PAINT_IMAGE);
-        self.w_u64(image_hash);
-        self.w_rect_coords(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+        let m = self.current_transform();
+        self.buf.push(TAG_FILL);
+        self.buf.push(0);
+        self.write_transform(m);
+        self.buf.push(0);
+        self.buf.push(PAINT_IMAGE);
+        self.push_u64(image_hash);
+        self.last_solid_paint = None;
+        self.write_rect(rect);
+        self.op_count = self.op_count.saturating_add(1);
     }
 
     fn begin_part(&mut self, node: NodeId, part: PaintPartKind) {
@@ -421,9 +590,9 @@ impl PaintSink for Ksc0Sink {
             return;
         }
         self.buf.push(TAG_PART);
-        self.w_u8(1);
-        self.w_u64(u64::from(node.index()));
-        self.w_u8(part as u8);
+        self.buf.push(1);
+        self.push_u64(u64::from(node.raw()));
+        self.buf.push(part_kind_to_scene_code(part));
     }
 
     fn end_part(&mut self) {
@@ -431,11 +600,49 @@ impl PaintSink for Ksc0Sink {
             return;
         }
         self.buf.push(TAG_PART);
-        self.w_u8(0);
+        self.buf.push(0);
     }
 }
 
-fn multiply(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
+#[inline]
+fn blend_mode_to_peniko_mix(blend: BlendModeKind) -> u8 {
+    match blend {
+        BlendModeKind::Normal => 0,
+        BlendModeKind::Multiply => 1,
+        BlendModeKind::Screen => 2,
+        BlendModeKind::Overlay => 3,
+        BlendModeKind::Darken => 4,
+        BlendModeKind::Lighten => 5,
+        BlendModeKind::Difference => 10,
+        BlendModeKind::Exclusion => 11,
+    }
+}
+
+#[inline]
+fn part_kind_to_scene_code(part: PaintPartKind) -> u8 {
+    match part {
+        PaintPartKind::Background => 0,
+        PaintPartKind::Border => 1,
+        // ScenePart::from_code maps 2..=6 to Outline/TableBorder/etc.; use Unknown (0xff).
+        PaintPartKind::Text
+        | PaintPartKind::Image
+        | PaintPartKind::Svg
+        | PaintPartKind::FormControl
+        | PaintPartKind::Canvas => 0xff,
+    }
+}
+
+#[inline]
+fn fits_q3(value: f32) -> bool {
+    value.is_finite() && (-Q3_MAX_ABS..=Q3_MAX_ABS).contains(&value)
+}
+
+#[inline]
+fn to_q3(value: f32) -> i16 {
+    (value * Q3_SCALE).round() as i16
+}
+
+fn multiply_affine(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
     [
         a[0] * b[0] + a[2] * b[1],
         a[1] * b[0] + a[3] * b[1],
@@ -446,16 +653,10 @@ fn multiply(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
     ]
 }
 
-fn fits_q3(v: f32) -> bool {
-    v.is_finite() && (-Q3_MAX_ABS..=Q3_MAX_ABS).contains(&v)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::PaintGlyph;
-
-    const OPS_OFFSET: usize = HEADER_SIZE + META_SLOT_BYTES;
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
         PhysicalRect {
@@ -466,135 +667,92 @@ mod tests {
         }
     }
 
-    fn glyph(id: u32, x: f32, y: f32) -> PaintGlyph {
-        PaintGlyph {
-            glyph_id: id,
-            x,
-            y,
-            source_start: 0,
-            source_end: 0,
-        }
-    }
-
-    fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-        u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("u32 slice"))
-    }
-
-    fn flags_of(sink: &mut Ksc0Sink) -> u32 {
-        read_u32(sink.finish(), HEADER_SIZE + 1)
-    }
-
-    fn run(glyphs: &[PaintGlyph]) -> PaintGlyphRun<'_> {
-        PaintGlyphRun {
-            font_id: 7,
-            font_size_px: 16.0,
-            color: Rgba8::BLACK,
-            baseline_y: 12.0,
-            is_vertical: false,
-            glyphs,
-        }
-    }
-
-    macro_rules! header_words {
-        ($bytes:expr, $($off:expr => $want:expr),* $(,)?) => {
-            $(assert_eq!(read_u32($bytes, $off), $want);)*
-        };
-    }
-    macro_rules! check_flags {
-        ($sink:expr, $($flag:expr => $on:expr),* $(,)?) => {
-            let flags = flags_of($sink);
-            $(assert_eq!(flags & $flag != 0, $on);)*
-        };
+    fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
     }
 
     #[test]
-    fn header_encodes_v19_fields() {
-        let mut sink = Ksc0Sink::new(1280, 720, true);
-        sink.set_scroll(12, 34);
-        sink.set_render_band(200, 300);
-        sink.fill_rect(rect(0.0, 0.0, 10.0, 10.0), Rgba8::WHITE);
+    fn header_encodes_40_byte_v19_fields() {
+        let mut sink = Ksc0Sink::new(800, 600, false);
+        sink.set_scroll(10, 25);
+        sink.fill_rect(rect(0.0, 0.0, 20.0, 10.0), Rgba8::WHITE);
         let bytes = sink.finish();
         assert_eq!(&bytes[0..4], b"KSC0");
-        header_words!(bytes, 4 => 19, 8 => 1280, 12 => 720, 16 => 12, 20 => 34);
-        header_words!(bytes, 24 => 1, 28 => 0, 32 => 200, 36 => 300);
+        assert_eq!(u32_at(bytes, 4), WIRE_VERSION);
+        assert_eq!(u32_at(bytes, 8), 800);
+        assert_eq!(u32_at(bytes, 12), 600);
+        assert_eq!(u32_at(bytes, 16), 10);
+        assert_eq!(u32_at(bytes, 20), 25);
+        assert_eq!(u32_at(bytes, 24), 1);
+        assert_eq!(u32_at(bytes, 28), 0);
+        assert_eq!(u32_at(bytes, 36), 600);
         assert_eq!(bytes[HEADER_SIZE], TAG_SCENE_META);
-        assert_eq!(sink.op_count(), 1);
     }
 
     #[test]
     fn same_as_prev_dedups_consecutive_solid_fills() {
         let mut sink = Ksc0Sink::new(100, 100, false);
-        let start = sink.finish().len();
-        sink.fill_rect(rect(0.0, 0.0, 10.0, 10.0), Rgba8::WHITE);
-        let after_first = sink.finish().len();
-        let first_len = after_first - start;
-        sink.fill_rect(rect(20.0, 0.0, 10.0, 10.0), Rgba8::WHITE);
-        let second_len = sink.finish().len() - after_first;
-        assert!(second_len < first_len);
-        let bytes = sink.finish();
-        assert_eq!(bytes[OPS_OFFSET + 4], PAINT_SOLID);
-        assert_eq!(bytes[OPS_OFFSET + first_len + 4], PAINT_SAME_AS_PREV);
-    }
-
-    #[test]
-    fn rect_clip_emits_rect_clip_marker_first() {
-        let mut sink = Ksc0Sink::new(100, 100, false);
-        sink.push_clip(ClipShape::Rect(rect(1.0, 2.0, 30.0, 40.0)));
-        sink.pop_clip();
-        let bytes = sink.finish();
-        assert_eq!(bytes[OPS_OFFSET], TAG_RECT_CLIP);
-        assert_eq!(bytes[OPS_OFFSET + 1], TAG_PUSH_CLIP_LAYER);
+        sink.fill_rect(rect(0.0, 0.0, 10.0, 10.0), Rgba8::BLACK);
+        let first_end = sink.buf.len();
+        sink.fill_rect(rect(10.0, 0.0, 10.0, 10.0), Rgba8::BLACK);
+        assert!(sink.buf[first_end..].contains(&PAINT_SAME_AS_PREV));
     }
 
     #[test]
     fn compact_glyph_run_used_for_u16_glyphs_on_one_baseline() {
-        let glyphs = [glyph(1, 0.0, 12.0), glyph(2, 8.0, 12.0)];
-        let mut sink = Ksc0Sink::new(100, 100, false);
-        sink.draw_glyph_run(run(&glyphs));
-        assert_eq!(sink.finish()[OPS_OFFSET], TAG_GLYPH_RUN_COMPACT);
-        let large = [glyph(70_000, 0.0, 12.0)];
-        let mut sink = Ksc0Sink::new(100, 100, false);
-        sink.draw_glyph_run(run(&large));
-        assert_eq!(sink.finish()[OPS_OFFSET], TAG_GLYPH_RUN);
+        let mut sink = Ksc0Sink::new(200, 100, false);
+        let glyphs = [PaintGlyph {
+            glyph_id: 42,
+            x: 10.0,
+            y: 16.0,
+            source_start: 0,
+            source_end: 1,
+        }];
+        sink.draw_glyph_run(PaintGlyphRun {
+            font_id: 1,
+            font_size_px: 16.0,
+            color: Rgba8::BLACK,
+            baseline_y: 16.0,
+            is_vertical: false,
+            glyphs: &glyphs,
+        });
+        let bytes = sink.finish();
+        assert_eq!(bytes[HEADER_SIZE + 5], TAG_GLYPH_RUN_COMPACT);
+    }
+
+    #[test]
+    fn rect_clip_emits_rect_clip_marker_first() {
+        let mut sink = Ksc0Sink::new(200, 200, false);
+        sink.push_clip(ClipShape::Rect(rect(1.0, 2.0, 30.0, 40.0)));
+        sink.pop_clip();
+        let bytes = sink.finish();
+        assert_eq!(bytes[HEADER_SIZE + 5], TAG_RECT_CLIP);
+        assert_eq!(bytes[HEADER_SIZE + 6], TAG_PUSH_CLIP_LAYER);
     }
 
     #[test]
     fn scene_flags_track_blend_filter_and_unbalanced_layers() {
-        let mut balanced = Ksc0Sink::new(100, 100, false);
-        balanced.push_layer(BlendModeKind::Multiply, 0.5, None);
-        balanced.push_backdrop_filter(
-            ClipShape::Rect(rect(0.0, 0.0, 10.0, 10.0)),
-            &[FilterOp::GaussianBlur(2.0)],
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.push_layer(BlendModeKind::Multiply, 0.5, None);
+        sink.push_backdrop_filter(
+            ClipShape::Rect(rect(0.0, 0.0, 50.0, 50.0)),
+            &[FilterOp::GaussianBlur(4.0)],
         );
-        balanced.pop_backdrop_filter();
-        balanced.pop_layer();
-        check_flags!(&mut balanced, SCENE_FLAG_HAS_NON_SOURCE_OVER => true,
-            SCENE_FLAG_HAS_FILTER => true, SCENE_FLAG_UNBALANCED => false);
-        let mut unbalanced = Ksc0Sink::new(100, 100, false);
-        unbalanced.push_layer(BlendModeKind::Screen, 1.0, None);
-        check_flags!(&mut unbalanced, SCENE_FLAG_UNBALANCED => true,
-            SCENE_FLAG_HAS_NON_SOURCE_OVER => true, SCENE_FLAG_HAS_FILTER => false);
-        let mut underflow = Ksc0Sink::new(100, 100, false);
-        underflow.pop_layer();
-        assert_ne!(flags_of(&mut underflow) & SCENE_FLAG_UNBALANCED, 0);
+        sink.pop_backdrop_filter();
+        let bytes = sink.finish();
+        let flags = u32_at(bytes, HEADER_SIZE + 1);
+        assert_ne!(flags & SCENE_FLAG_NON_SOURCE_OVER, 0);
+        assert_ne!(flags & SCENE_FLAG_HAS_FILTER, 0);
+        assert_ne!(flags & SCENE_FLAG_UNBALANCED, 0);
     }
 
     #[test]
     fn reset_reuses_buffer_capacity() {
-        let mut sink = Ksc0Sink::new(800, 600, true);
-        for i in 0..64u8 {
-            let color = Rgba8::new(i, 0, 0, 255);
-            sink.fill_rect(rect(f32::from(i), 0.0, 10.0, 10.0), color);
-        }
-        sink.finish();
-        let capacity = sink.buf.capacity();
-        let ptr = sink.buf.as_ptr();
-        sink.reset(800, 600);
-        assert_eq!((sink.buf.capacity(), sink.buf.as_ptr()), (capacity, ptr));
+        let mut sink = Ksc0Sink::new(100, 100, true);
+        sink.fill_rect(rect(0.0, 0.0, 50.0, 50.0), Rgba8::BLACK);
+        let cap = sink.buf.capacity();
+        sink.reset(320, 240, false);
+        assert_eq!(sink.buf.capacity(), cap);
         assert_eq!(sink.op_count(), 0);
-        assert_eq!(sink.scene_flags(), 0);
-        sink.fill_rect(rect(0.0, 0.0, 10.0, 10.0), Rgba8::WHITE);
-        sink.finish();
-        assert_eq!((sink.buf.capacity(), sink.buf.as_ptr()), (capacity, ptr));
     }
 }

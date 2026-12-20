@@ -187,10 +187,19 @@ impl WordShapeCache {
 }
 
 /// Stateful text shaper with a bounded global word-shape cache.
-#[derive(Debug)]
 pub struct Shaper {
     cache: WordShapeCache,
     buffer: Buffer,
+    font_cache: FxHashMap<(u32, u32, u32), Font>,
+}
+
+impl std::fmt::Debug for Shaper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shaper")
+            .field("cache_len", &self.cache.entries.len())
+            .field("cached_fonts", &self.font_cache.len())
+            .finish()
+    }
 }
 
 impl Default for Shaper {
@@ -210,6 +219,7 @@ impl Shaper {
         Self {
             cache: WordShapeCache::new(max_entries),
             buffer: Buffer::new(),
+            font_cache: FxHashMap::default(),
         }
     }
 
@@ -271,12 +281,13 @@ impl Shaper {
 
     fn cache_key_for(&self, params: &ShapeRunParams<'_>) -> Option<WordShapeKey> {
         let text = params.text;
+        let body = text.strip_suffix(' ').unwrap_or(text);
         if self.cache.max_entries == 0
             || text.is_empty()
             || text.len() > CACHEABLE_WORD_MAX_BYTES
             || params.letter_spacing != 0.0
             || params.word_spacing != 0.0
-            || text.chars().any(char::is_whitespace)
+            || body.chars().any(char::is_whitespace)
         {
             return None;
         }
@@ -298,14 +309,24 @@ impl Shaper {
         if params.font_bytes.is_empty() {
             return shape_fallback(params, out);
         }
-        let Some(font) = Font::new(params.font_bytes.to_vec(), params.face_index) else {
+        let font_key = (params.font_id, params.font_generation, params.face_index);
+        if !self.font_cache.contains_key(&font_key) {
+            if self.font_cache.len() >= 16 {
+                self.font_cache.clear();
+            }
+            let Some(parsed) = Font::new(params.font_bytes.to_vec(), params.face_index) else {
+                return shape_fallback(params, out);
+            };
+            self.font_cache.insert(font_key, parsed);
+        }
+        let Some(font) = self.font_cache.get(&font_key) else {
             return shape_fallback(params, out);
         };
         let units_per_em = font.units_per_em();
         if units_per_em == 0 {
             return shape_fallback(params, out);
         }
-        let shaper_font = ShaperFont::new(&font);
+        let shaper_font = ShaperFont::new(font);
         let scale = params.font_size_px / f32::from(units_per_em);
         let result = {
             let buffer = &mut self.buffer;

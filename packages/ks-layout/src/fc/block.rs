@@ -9,9 +9,9 @@ use crate::context::{
     ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, MarginStrut, OofCandidate,
     OofStaticPosition,
 };
-use crate::fc::flex::{layout_flex, measure_flex};
-use crate::fc::replaced_oof::{layout_replaced, measure_replaced};
-use crate::fc::table::{layout_table, measure_table};
+use crate::fc::flex::measure_flex;
+use crate::fc::replaced_oof::measure_replaced;
+use crate::fc::table::measure_table;
 use crate::fc::LayoutCtx;
 use crate::fragment::{Fragment, FragmentPayload};
 use crate::geometry::{
@@ -22,19 +22,13 @@ use crate::style_extract::{
     BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, LengthPctAuto, OverflowMode,
     PositionKind,
 };
-use crate::{BoxId, FragmentId, LayoutCacheEntry};
+use crate::{BoxId, FragmentId};
 
 pub use inner::{layout_block, measure_block};
 
 #[rustfmt::skip]
 mod inner {
     use super::*;
-
-    const FLAG_BFC: u32 = 1;
-    const FLAG_POSITIONED: u32 = 2;
-    const FLAG_CLIPS: u32 = 4;
-    const FLAG_FLOAT: u32 = 8;
-    const FLAG_STACKING: u32 = 16;
 
     #[derive(Clone, Copy, Debug, Default)]
     struct ResolvedEdges { padding: [f32; 4], border: [f32; 4], margin: [Option<f32>; 4] }
@@ -89,7 +83,7 @@ mod inner {
 
     fn layout_block_inner(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, parent_exclusions: &mut ExclusionSpace, forced_inline: Option<f32>) -> (FragmentId, IntrinsicSizes) {
         let boxes = ctx.boxes;
-        let Some(node) = boxes.get(box_id) else { return (ctx.layout_child(box_id, space, &mut ExclusionSpace::new()), IntrinsicSizes::default()) };
+        let Some(node) = boxes.get(box_id) else { return (ctx.alloc_empty_fragment(box_id), IntrinsicSizes::default()) };
         let style = &node.style;
         let node_id = node.node_id;
         let basis = inline_basis(space);
@@ -107,8 +101,6 @@ mod inner {
         let max_h = bound_content(style.max_height, block_basis, pb_block, style.box_sizing).unwrap_or(f32::INFINITY).max(min_h);
         let explicit_content = bound_content(style.height, block_basis, pb_block, style.box_sizing).map(|height| height.max(min_h).min(max_h));
         let establishes = establishes_bfc(style) || space.is_new_bfc;
-        let exclusion_fp = if establishes { ExclusionSpace::new().fingerprint() } else { parent_exclusions.fingerprint() };
-        let constraint_hash = space.cache_key(exclusion_fp);
         let mut local_exclusions = ExclusionSpace::new();
         let exclusions: &mut ExclusionSpace = if establishes { &mut local_exclusions } else { parent_exclusions };
         let (content_origin_x, content_origin_y) = (border[3] + padding[3], border[0] + padding[0]);
@@ -154,13 +146,6 @@ mod inner {
             fragment.first_baseline = first_baseline;
             fragment.last_baseline = last_baseline;
         }
-        ctx.cache.insert(box_id, LayoutCacheEntry {
-            constraint_hash, width: border_inline, height: border_block,
-            content_width: content_inline, content_height: content_block,
-            first_baseline: first_baseline.unwrap_or(0.0), last_baseline: last_baseline.unwrap_or(0.0),
-            min_content: intrinsic.min_content, max_content: intrinsic.max_content,
-            flags: layout_flags(style, establishes), rare_idx: None,
-        }, None);
         (fragment_id, intrinsic)
     }
 
@@ -335,16 +320,24 @@ mod inner {
         }
     }
 
-    fn layout_box_intrinsic(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, exclusions: &mut ExclusionSpace) -> (FragmentId, IntrinsicSizes) {
-        let boxes = ctx.boxes;
-        let Some(node) = boxes.get(box_id) else { return (ctx.layout_child(box_id, space, exclusions), IntrinsicSizes::default()) };
-        match node.kind {
-            BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::InlineBlock | BoxKind::TableCell => layout_block_inner(ctx, box_id, space, exclusions, None),
-            BoxKind::Replaced => { let fragment = layout_replaced(ctx, box_id, space); (fragment, measure_replaced(ctx, box_id, space)) }
-            BoxKind::Flex => { let fragment = layout_flex(ctx, box_id, space); (fragment, measure_flex(ctx, box_id, space)) }
-            BoxKind::Table => { let fragment = layout_table(ctx, box_id, space); (fragment, measure_table(ctx, box_id, space)) }
-            _ => { let intrinsic = ctx.measure_intrinsic(box_id, space); let fragment = ctx.layout_child(box_id, space, exclusions); (fragment, intrinsic) }
-        }
+    fn layout_box_intrinsic(
+        ctx: &mut LayoutCtx<'_>,
+        box_id: BoxId,
+        space: &ConstraintSpace,
+        exclusions: &mut ExclusionSpace,
+    ) -> (FragmentId, IntrinsicSizes) {
+        let fragment = ctx.layout_child(box_id, space, exclusions);
+        let w = ctx
+            .fragments
+            .get(fragment)
+            .map_or(0.0, |f| f.border_rect.width);
+        (
+            fragment,
+            IntrinsicSizes {
+                min_content: w,
+                max_content: w,
+            },
+        )
     }
 
     fn is_block_kind(kind: BoxKind) -> bool {
@@ -361,16 +354,6 @@ mod inner {
     fn is_oof(style: &BoxStyle) -> bool { matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) }
     fn clips_overflow(style: &BoxStyle) -> bool { style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible }
     fn is_stacking_context(style: &BoxStyle) -> bool { style.z_index.is_some() || style.opacity < 1.0 || style.has_transform || style.has_backdrop_filter }
-
-    fn layout_flags(style: &BoxStyle, establishes: bool) -> u32 {
-        let mut flags = 0;
-        if establishes { flags |= FLAG_BFC; }
-        if style.position != PositionKind::Static { flags |= FLAG_POSITIONED; }
-        if clips_overflow(style) { flags |= FLAG_CLIPS; }
-        if matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style) { flags |= FLAG_FLOAT; }
-        if is_stacking_context(style) { flags |= FLAG_STACKING; }
-        flags
-    }
 
     fn inline_basis(space: &ConstraintSpace) -> f32 { space.pct_inline.unwrap_or(space.available.inline).max(0.0) }
     fn height_basis(space: &ConstraintSpace) -> Option<f32> { if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { space.pct_block } }

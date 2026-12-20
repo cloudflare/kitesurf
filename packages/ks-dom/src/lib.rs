@@ -241,9 +241,16 @@ impl Document {
         let root = NodeId::from_index(root_index).expect("root node index must fit");
         let url_extra_data = UrlExtraData::from(base_url.clone());
         let device = make_stylo_device(viewport, QuirksMode::NoQuirks);
-        let stylist = Stylist::new(device, QuirksMode::NoQuirks);
-        let shared_lock = SharedRwLock::new();
-        let mut doc = Self {
+        let mut stylist = Stylist::new(device, QuirksMode::NoQuirks);
+        let (shared_lock, ua_sheet) = cached_ua_stylesheet();
+        {
+            let guard = shared_lock.read();
+            stylist.append_stylesheet(
+                style::stylesheets::DocumentStyleSheet(ua_sheet.clone()),
+                &guard,
+            );
+        }
+        Self {
             nodes,
             elements: ChunkedArena::new(),
             text_spans: ChunkedArena::new(),
@@ -257,15 +264,13 @@ impl Document {
             is_xml: false,
             base_url,
             url_extra_data,
-            shared_lock,
+            shared_lock: shared_lock.clone(),
             stylist,
             author_stylesheets: Vec::new(),
             viewport,
             root,
             damage: Damage::ALL,
-        };
-        doc.add_ua_stylesheet(ua_css::HTML_UA_CSS);
-        doc
+        }
     }
 
     /// Parse and append a User-Agent stylesheet into Stylo.
@@ -355,7 +360,8 @@ impl Document {
         let device = make_stylo_device(viewport, self.quirks_mode);
         let guard = self.shared_lock.read();
         let guards = style::shared_lock::StylesheetGuards::same(&guard);
-        let _origins = self.stylist.set_device(device, &guards);
+        let origins = self.stylist.set_device(device, &guards);
+        self.stylist.force_stylesheet_origins_dirty(origins);
         self.damage
             .insert(Damage::STYLE | Damage::LAYOUT | Damage::PAINT);
     }
@@ -529,6 +535,9 @@ impl Document {
         let Some(el) = self.elements.get_mut(idx) else {
             return false;
         };
+        if ns == NamespaceId::None && local == markup5ever::local_name!("style") {
+            el.inline_style = None;
+        }
         el.set_attr(&mut self.strings, local, ns, prefix, value);
         self.damage
             .insert(Damage::STYLE | Damage::LAYOUT | Damage::PAINT);
@@ -698,7 +707,9 @@ impl Document {
 
     /// Run Stylo 0.25 cascade and style resolution on the document.
     pub fn resolve_styles(&mut self) {
-        flat_tree::assign_all_dirty_slots(self);
+        if self.shadows.live_count() > 0 {
+            flat_tree::assign_all_dirty_slots(self);
+        }
         stylo_bridge::resolve_styles(self);
     }
 
@@ -815,6 +826,27 @@ impl Default for Document {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn cached_ua_stylesheet() -> &'static (SharedRwLock, ServoArc<Stylesheet>) {
+    static UA: std::sync::OnceLock<(SharedRwLock, ServoArc<Stylesheet>)> =
+        std::sync::OnceLock::new();
+    UA.get_or_init(|| {
+        let lock = SharedRwLock::new();
+        let url = Url::parse("about:ua").expect("static URL must parse");
+        let sheet = Stylesheet::from_str(
+            ua_css::HTML_UA_CSS,
+            UrlExtraData::from(url),
+            Origin::UserAgent,
+            ServoArc::new(lock.wrap(style::media_queries::MediaList::empty())),
+            lock.clone(),
+            None,
+            None,
+            QuirksMode::NoQuirks,
+            AllowImportRules::No,
+        );
+        (lock, ServoArc::new(sheet))
+    })
 }
 
 fn make_stylo_device(viewport: Viewport, quirks_mode: QuirksMode) -> Device {

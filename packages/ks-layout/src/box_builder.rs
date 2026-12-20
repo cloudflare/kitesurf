@@ -23,12 +23,14 @@ const RANGE_SIZE: (f32, f32) = (129.0, 16.0);
 const TEXTAREA_SIZE: (f32, f32) = (153.0, 36.0);
 const SELECT_SIZE: (f32, f32) = (120.0, 21.0);
 const BUTTON_SIZE: (f32, f32) = (60.0, 21.0);
+const MAX_BOX_DEPTH: usize = 512;
 
 /// Build a CSS box tree for `doc`, applying CSS anonymous box fixups.
 pub fn build_box_tree(doc: &Document) -> BoxTree {
     let mut builder = Builder {
         doc,
         tree: BoxTree::new(),
+        depth: 0,
     };
     let root_style = BoxStyle {
         display: DisplayMode::Block,
@@ -50,14 +52,19 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
 struct Builder<'a> {
     doc: &'a Document,
     tree: BoxTree,
+    depth: usize,
 }
 
 impl Builder<'_> {
     fn build_node(&mut self, node: NodeId, style: &BoxStyle, kind: BoxKind) -> Built {
+        if self.depth >= MAX_BOX_DEPTH {
+            return SmallVec::new();
+        }
         let Some(node_kind) = self.doc.links(node).map(|links| links.kind) else {
             return SmallVec::new();
         };
-        match node_kind {
+        self.depth += 1;
+        let built = match node_kind {
             NodeKind::Element => self.build_element(node, kind),
             NodeKind::Text => self.build_text(node, style, kind),
             NodeKind::Document | NodeKind::ShadowRoot => {
@@ -65,7 +72,9 @@ impl Builder<'_> {
                 SmallVec::from_vec(children)
             }
             NodeKind::Comment | NodeKind::DocumentType => SmallVec::new(),
-        }
+        };
+        self.depth -= 1;
+        built
     }
 
     fn build_children(&mut self, node: NodeId, style: &BoxStyle, kind: BoxKind) -> Vec<BoxId> {
@@ -82,18 +91,20 @@ impl Builder<'_> {
         let Some(text) = self.doc.text(node).map(str::to_owned) else {
             return SmallVec::new();
         };
-        let table_container = matches!(
+        let skip_whitespace = matches!(
             kind,
             BoxKind::Table
                 | BoxKind::TableRowGroup
                 | BoxKind::TableHeaderGroup
                 | BoxKind::TableFooterGroup
                 | BoxKind::TableRow
+                | BoxKind::Flex
+                | BoxKind::Grid
         );
         let whitespace = text
             .chars()
             .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000C}'));
-        if text.is_empty() || (table_container && whitespace) {
+        if text.is_empty() || (skip_whitespace && whitespace) {
             return SmallVec::new();
         }
         let mut style = style.clone();

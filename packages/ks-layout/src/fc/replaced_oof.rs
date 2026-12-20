@@ -404,8 +404,8 @@ fn child_constraint_space(
     height: Option<f32>,
 ) -> ConstraintSpace {
     let mode = style.writing_mode;
-    let w = cb.width.max(0.0);
-    let h = cb.height.max(0.0);
+    let w = width.unwrap_or(cb.width).max(0.0);
+    let h = height.unwrap_or(cb.height).max(0.0);
     let mut space = ConstraintSpace::for_viewport(w, h, mode, style.direction, false);
     let (inline, block) = if mode.is_vertical() {
         (height, width)

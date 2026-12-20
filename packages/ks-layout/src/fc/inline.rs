@@ -290,6 +290,7 @@ fn shape_text(text: RawText, fonts: &ks_text::fonts::FontRegistry, shaper: &mut 
     breaks.push(ks_text::bidi_segment::BreakOpportunity { byte_offset: u32::try_from(source.len()).unwrap_or(u32::MAX), mandatory: final_mandatory });
     let mut result = Vec::new();
     let mut start = 0usize;
+    let mut bidi_idx = 0usize;
     for br in breaks {
         let end = usize::try_from(br.byte_offset).unwrap_or(source.len());
         if end < start || end > source.len() { continue; }
@@ -298,8 +299,15 @@ fn shape_text(text: RawText, fonts: &ks_text::fonts::FontRegistry, shaper: &mut 
         let trim = if text.style.white_space.collapses_spaces() { source[..visible_end].trim_end_matches(char::is_whitespace).len() } else { visible_end };
         let mut parts = Vec::new();
         let mut trailing = 0.0;
-        for run in &bidi {
-            let a = usize::try_from(run.start).unwrap_or(0).max(start);
+        while bidi_idx < bidi.len() && usize::try_from(bidi[bidi_idx].end).unwrap_or(source.len()) <= start {
+            bidi_idx += 1;
+        }
+        let mut cur = bidi_idx;
+        while cur < bidi.len() {
+            let run = &bidi[cur];
+            let run_start = usize::try_from(run.start).unwrap_or(0);
+            if run_start >= visible_end { break; }
+            let a = run_start.max(start);
             let b = usize::try_from(run.end).unwrap_or(source.len()).min(visible_end);
             if a < b {
                 let mut input = ShapeInput {
@@ -314,6 +322,7 @@ fn shape_text(text: RawText, fonts: &ks_text::fonts::FontRegistry, shaper: &mut 
                 };
                 shape_range(&mut input, a, b);
             }
+            cur += 1;
         }
         if visible_end > start || br.mandatory {
             result.push(Item::Text(TextAtom { parts, trailing_width: trailing, visible: content(&source[start..visible_end], text.style.white_space), break_after: text.style.white_space.allows_wrap() && !br.mandatory, mandatory: br.mandatory }));

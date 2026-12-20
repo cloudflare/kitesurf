@@ -534,8 +534,12 @@ map_fn!(border_width(width: &BorderSideWidth, style: BorderStyle) -> f32; _ if s
 map_fn!(flex_wrap(value: StyloFlexWrap) -> FlexWrap; _ if value.contains(StyloFlexWrap::WRAP_REVERSE) => FlexWrap::WrapReverse, _ if value.contains(StyloFlexWrap::WRAP) => FlexWrap::Wrap, _ => FlexWrap::NoWrap);
 
 fn flatten_track_list(list: &StyloTrackList) -> Vec<TrackSize> {
+    const MAX_EXPANDED_TRACKS: usize = 1024;
     let mut tracks = Vec::new();
     for value in list.values.iter() {
+        if tracks.len() >= MAX_EXPANDED_TRACKS {
+            break;
+        }
         match value {
             TrackListValue::TrackSize(size) => tracks.push(track_size(size)),
             TrackListValue::TrackRepeat(repeat) => {
@@ -544,7 +548,11 @@ fn flatten_track_list(list: &StyloTrackList) -> Vec<TrackSize> {
                     RepeatCount::AutoFill | RepeatCount::AutoFit => 1,
                 };
                 for _ in 0..count {
-                    tracks.extend(repeat.track_sizes.iter().map(track_size));
+                    if tracks.len() >= MAX_EXPANDED_TRACKS {
+                        break;
+                    }
+                    let room = MAX_EXPANDED_TRACKS - tracks.len();
+                    tracks.extend(repeat.track_sizes.iter().take(room).map(track_size));
                 }
             }
         }

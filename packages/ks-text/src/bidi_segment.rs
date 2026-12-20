@@ -285,21 +285,26 @@ pub fn line_break_opportunities(text: &str) -> Vec<BreakOpportunity> {
     if text.is_empty() {
         return Vec::new();
     }
-    let segmenter = LineSegmenter::new_auto(LineBreakOptions::default());
-    let mut opportunities = Vec::new();
-    for offset in segmenter.segment_str(text) {
-        if offset == 0 || offset >= text.len() {
-            continue;
-        }
-        let mandatory = text[..offset]
-            .chars()
-            .next_back()
-            .is_some_and(is_mandatory_line_break);
-        opportunities.push(BreakOpportunity {
-            byte_offset: saturating_u32(offset),
-            mandatory,
-        });
+    thread_local! {
+        static SEGMENTER: icu_segmenter::LineSegmenterBorrowed<'static> =
+            LineSegmenter::new_auto(LineBreakOptions::default());
     }
+    let mut opportunities = Vec::new();
+    SEGMENTER.with(|segmenter| {
+        for offset in segmenter.segment_str(text) {
+            if offset == 0 || offset >= text.len() {
+                continue;
+            }
+            let mandatory = text[..offset]
+                .chars()
+                .next_back()
+                .is_some_and(is_mandatory_line_break);
+            opportunities.push(BreakOpportunity {
+                byte_offset: saturating_u32(offset),
+                mandatory,
+            });
+        }
+    });
     opportunities
 }
 

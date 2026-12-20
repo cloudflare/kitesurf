@@ -174,19 +174,29 @@ impl FontRegistry {
         family_override: Option<&str>,
         unicode_ranges: Vec<UnicodeRange>,
     ) -> Result<Vec<FontId>, FontError> {
+        const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_TTC_FACES: u32 = 256;
+        const MAX_TOTAL_FONTS: usize = 512;
+        if bytes.len() > MAX_FONT_BYTES {
+            return Err(FontError::DecompressFailed);
+        }
         let sfnt = if bytes.starts_with(b"wOFF") {
+            validate_woff1_bounds(&bytes, MAX_FONT_BYTES)?;
             wuff::decompress_woff1(&bytes).map_err(|_| FontError::DecompressFailed)?
         } else if bytes.starts_with(b"wOF2") {
             wuff::decompress_woff2(&bytes).map_err(|_| FontError::DecompressFailed)?
         } else {
             bytes
         };
+        if sfnt.len() > MAX_FONT_BYTES {
+            return Err(FontError::DecompressFailed);
+        }
         let face_count = if sfnt.starts_with(b"ttcf") {
             if sfnt.len() < 12 {
                 return Err(FontError::MalformedCollection);
             }
             let count = u32::from_be_bytes([sfnt[8], sfnt[9], sfnt[10], sfnt[11]]);
-            if count == 0 || count as usize > (sfnt.len() - 12) / 4 {
+            if count == 0 || count > MAX_TTC_FACES || count as usize > (sfnt.len() - 12) / 4 {
                 return Err(FontError::MalformedCollection);
             }
             count
@@ -197,6 +207,9 @@ impl FontRegistry {
         let end = start
             .checked_add(face_count as usize)
             .ok_or(FontError::TooManyFonts)?;
+        if end > MAX_TOTAL_FONTS {
+            return Err(FontError::TooManyFonts);
+        }
         u32::try_from(end).map_err(|_| FontError::TooManyFonts)?;
 
         let generation = self.generation.wrapping_add(1);
@@ -332,6 +345,38 @@ impl FontRegistry {
             .min_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)))
             .and_then(|(index, _, _)| FontId::from_index(index as u32))
     }
+}
+
+fn validate_woff1_bounds(bytes: &[u8], max_sfnt: usize) -> Result<(), FontError> {
+    if bytes.len() < 44 {
+        return Err(FontError::DecompressFailed);
+    }
+    let num_tables = usize::from(u16::from_be_bytes([bytes[12], bytes[13]]));
+    let total_sfnt = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    if total_sfnt == 0 || total_sfnt > max_sfnt {
+        return Err(FontError::DecompressFailed);
+    }
+    let dir_end = 44usize
+        .checked_add(num_tables.saturating_mul(20))
+        .ok_or(FontError::DecompressFailed)?;
+    if dir_end > bytes.len() {
+        return Err(FontError::DecompressFailed);
+    }
+    let mut sum: usize = 0;
+    for i in 0..num_tables {
+        let off = 44 + i * 20;
+        let orig = u32::from_be_bytes([
+            bytes[off + 12],
+            bytes[off + 13],
+            bytes[off + 14],
+            bytes[off + 15],
+        ]) as usize;
+        sum = sum.checked_add(orig).ok_or(FontError::DecompressFailed)?;
+        if orig > max_sfnt || sum > max_sfnt {
+            return Err(FontError::DecompressFailed);
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_size(font_size_px: f32) -> f32 {

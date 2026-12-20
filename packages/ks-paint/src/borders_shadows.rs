@@ -263,15 +263,28 @@ fn paint_dashed_side<S: PaintSink>(
         (width * 3.0, width)
     };
     let mut position = origin;
-    while position < origin + length {
-        let end = (position + dash).min(origin + length);
+    let limit = origin + length;
+    let step = dash + gap;
+    if !step.is_finite() || step <= 0.0 || !limit.is_finite() {
+        return;
+    }
+    const MAX_BORDER_DASHES: usize = 4096;
+    for _ in 0..MAX_BORDER_DASHES {
+        if position >= limit {
+            break;
+        }
+        let end = (position + dash).min(limit);
         let segment = if horizontal {
             rect(position, band, end - position, width)
         } else {
             rect(band, position, width, end - position)
         };
         sink.fill_rect(segment, color);
-        position += dash + gap;
+        let next = position + step;
+        if next <= position {
+            break;
+        }
+        position = next;
     }
 }
 

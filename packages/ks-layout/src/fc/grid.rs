@@ -1527,19 +1527,6 @@ fn place_fragment(ctx: &mut LayoutCtx<'_>, placement: FragmentPlacement) {
             height: f.scroll_overflow.height.max(target.height),
         };
     }
-    if dx == 0.0 && dy == 0.0 {
-        return;
-    }
-    let mut stack: Vec<FragmentId> = ctx.fragments.children(id).collect();
-    while let Some(child) = stack.pop() {
-        if let Some(f) = ctx.fragments.get_mut(child) {
-            f.border_rect.x += dx;
-            f.border_rect.y += dy;
-            f.ink_overflow.x += dx;
-            f.ink_overflow.y += dy;
-        }
-        stack.extend(ctx.fragments.children(child));
-    }
 }
 
 fn container_size(

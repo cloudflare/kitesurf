@@ -677,6 +677,21 @@ fn document_element(doc: &Document) -> Option<NodeId> {
     None
 }
 
+struct ThreadStateGuard;
+
+impl ThreadStateGuard {
+    fn enter_layout() -> Self {
+        thread_state::enter(ThreadState::LAYOUT);
+        Self
+    }
+}
+
+impl Drop for ThreadStateGuard {
+    fn drop(&mut self) {
+        thread_state::exit(ThreadState::LAYOUT);
+    }
+}
+
 fn prepare_inline_styles(doc: &mut Document) {
     let quirks = doc.quirks_mode();
     let url_data = doc.url_extra_data.clone();
@@ -688,38 +703,49 @@ fn prepare_inline_styles(doc: &mut Document) {
         let Some(el) = elements.get_mut(index) else {
             continue;
         };
-        let value = el
+        if el.inline_style.is_some() {
+            continue;
+        }
+        let Some(css) = el
             .attrs
             .iter()
             .find(|attr| attr.ns == NamespaceId::None && attr.local == local_name!("style"))
-            .map(|attr| strings.get(attr.value));
-        el.inline_style = value.map(|css| {
-            let block = parse_style_attribute(css, &url_data, None, quirks, CssRuleType::Style);
-            ServoArc::new(lock.wrap(block))
-        });
+            .map(|attr| strings.get(attr.value))
+        else {
+            continue;
+        };
+        let block = parse_style_attribute(css, &url_data, None, quirks, CssRuleType::Style);
+        el.inline_style = Some(ServoArc::new(lock.wrap(block)));
     }
 }
 
 /// Resolve computed styles for the document element subtree and shadow roots.
 pub fn resolve_styles(doc: &mut Document) {
-    let _doc_guard = DocGuard::set(doc);
-    thread_state::enter(ThreadState::LAYOUT);
+    let _thread_guard = ThreadStateGuard::enter_layout();
     HINT_BLOCKS.with(|blocks| blocks.borrow_mut().clear());
     prepare_inline_styles(doc);
     let root_id = document_element(doc);
     let mut remaining = doc.take_damage();
     remaining.remove(Damage::STYLE);
     if let Some(root_id) = root_id {
-        let guard = doc.shared_lock.read();
+        {
+            let guard = doc.shared_lock.read();
+            let guards = StylesheetGuards::same(&guard);
+            doc.stylist.flush(&guards);
+        }
+        // All `&mut Document` mutations are complete; derive the shared pointer strictly
+        // from `&*doc` for the immutable Stylo traversal so Stacked/Tree Borrows hold.
+        let doc_ref: &Document = doc;
+        let _doc_guard = DocGuard::set(doc_ref);
+        let guard = doc_ref.shared_lock.read();
         let guards = StylesheetGuards::same(&guard);
-        doc.stylist.flush(&guards);
         let root = handle(root_id);
         if let Some(mut data) = root.mutate_data() {
             data.hint.insert(RestyleHint::restyle_subtree());
         }
         let snapshots = SnapshotMap::new();
         let shared = SharedStyleContext {
-            stylist: &doc.stylist,
+            stylist: &doc_ref.stylist,
             visited_styles_enabled: false,
             options: GLOBAL_STYLE_DATA.options.clone(),
             guards,
@@ -736,7 +762,6 @@ pub fn resolve_styles(doc: &mut Document) {
             traverse_dom(&recalc, token, None);
         }
     }
-    thread_state::exit(ThreadState::LAYOUT);
     doc.mark_damage(remaining);
 }
 

@@ -296,7 +296,9 @@ fn set_attr_with_style(
     prefix: Option<Prefix>,
     value: &str,
 ) {
-    if ns == NamespaceId::None && local == local_name!("style") {
+    let is_style = ns == NamespaceId::None && local == local_name!("style");
+    doc.set_attr(node, local, ns, prefix, value);
+    if is_style {
         let url = &doc.url_extra_data;
         let quirks = doc.quirks_mode;
         let block = parse_style(value, url, None, quirks, Rule::Style);
@@ -305,7 +307,6 @@ fn set_attr_with_style(
             el.inline_style = Some(ServoArc::new(locked));
         }
     }
-    doc.set_attr(node, local, ns, prefix, value);
 }
 
 fn apply_attr(doc: &mut Document, node: NodeId, attr: Attribute) {

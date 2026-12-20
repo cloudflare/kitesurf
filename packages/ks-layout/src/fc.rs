@@ -94,7 +94,7 @@ impl<'a> LayoutCtx<'a> {
         exclusions: &mut ExclusionSpace,
     ) -> FragmentId {
         let Some(kind) = self.boxes.get(box_id).map(|b| b.kind) else {
-            return block::layout_block(self, box_id, space, exclusions);
+            return self.alloc_empty_fragment(box_id);
         };
         let is_cb = self.boxes.get(box_id).is_some_and(|b| {
             b.style.position != PositionKind::Static
@@ -175,6 +175,32 @@ impl<'a> LayoutCtx<'a> {
             },
         );
         replaced_oof::layout_oof_candidates(self, cb_frag, cb_padding_rect, viewport, owned);
+    }
+
+    /// Allocate an empty leaf fragment when a stale or missing `BoxId` is passed.
+    pub(crate) fn alloc_empty_fragment(&mut self, box_id: BoxId) -> FragmentId {
+        self.fragments.alloc_fragment(crate::fragment::Fragment {
+            box_id,
+            node_id: None,
+            border_rect: crate::geometry::PhysicalRect::default(),
+            padding: crate::geometry::PhysicalEdges::default(),
+            border: crate::geometry::PhysicalEdges::default(),
+            margin: crate::geometry::PhysicalEdges::default(),
+            ink_overflow: crate::geometry::PhysicalRect::default(),
+            scroll_overflow: PhysicalSize::default(),
+            first_baseline: None,
+            last_baseline: None,
+            first_child: None,
+            last_child: None,
+            next_sibling: None,
+            parent: None,
+            z_index: None,
+            is_stacking_context: false,
+            is_positioned: false,
+            is_float: false,
+            clips_overflow: false,
+            payload: crate::fragment::FragmentPayload::None,
+        })
     }
 
     /// Resolve text string for a `BoxKind::Text` box from its override or `Document`.

@@ -493,14 +493,6 @@ mod helpers {
             };
             f.scroll_overflow = PhysicalSize { width: old_scroll.width.max(target.width), height: old_scroll.height.max(target.height) };
         }
-        if dx == 0.0 && dy == 0.0 { return; }
-        let mut stack: Vec<FragmentId> = ctx.fragments.children(frag_id).collect();
-        while let Some(id) = stack.pop() {
-            if let Some(f) = ctx.fragments.get_mut(id) {
-                f.border_rect.x += dx; f.border_rect.y += dy; f.ink_overflow.x += dx; f.ink_overflow.y += dy;
-            }
-            stack.extend(ctx.fragments.children(id));
-        }
     }
     pub(super) fn resolve_len(value: LengthPctAuto, basis: Option<f32>) -> Option<f32> { value.resolve(basis).filter(|v| v.is_finite()) }
     pub(super) fn resolve_box(value: LengthPctAuto, basis: Option<f32>, pb: f32, sizing: BoxSizing) -> Option<f32> {

@@ -450,19 +450,9 @@ fn place_captions(ctx: &mut Ctx<'_>, table_frag: FragmentId, caps: &[Cap], left:
 }
 #[rustfmt::skip]
 fn place_fragment(ctx: &mut Ctx<'_>, frag_id: FragmentId, r: PhysicalRect, padding: E4, border: E4, margin: E4) {
-    let old = ctx.fragments.get(frag_id).map_or(PhysicalRect::default(), |f| f.border_rect);
     if let Some(f) = ctx.fragments.get_mut(frag_id) {
         f.border_rect = r; f.padding = pe(padding); f.border = pe(border); f.margin = pe(margin);
         f.ink_overflow = r; f.scroll_overflow = size(r.width, r.height);
-    }
-    let (dx, dy) = (r.x - old.x, r.y - old.y);
-    if dx == 0.0 && dy == 0.0 { return; }
-    let mut stack: Vec<FragmentId> = ctx.fragments.children(frag_id).collect();
-    while let Some(id) = stack.pop() {
-        if let Some(f) = ctx.fragments.get_mut(id) {
-            f.border_rect.x += dx; f.border_rect.y += dy; f.ink_overflow.x += dx; f.ink_overflow.y += dy;
-        }
-        stack.extend(ctx.fragments.children(id));
     }
 }
 #[rustfmt::skip]
