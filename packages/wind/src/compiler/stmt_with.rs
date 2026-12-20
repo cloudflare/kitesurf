@@ -27,6 +27,8 @@ const WITH_DELETE: u8 = 0xA4;
 const WITH_THIS: u8 = 0xA5;
 const WITH_GET_REF: u8 = 0xA6;
 const WITH_SET_REF: u8 = 0xA7;
+const WITH_CAPTURE: u8 = 0xA8;
+const PLAIN_MARK: u32 = 1 << 31;
 
 fn with_custom(sub: u8, source: u8, skip: u8, reg: u8, atom: u16) -> [u32; 2] {
     [
@@ -37,6 +39,72 @@ fn with_custom(sub: u8, source: u8, skip: u8, reg: u8, atom: u16) -> [u32; 2] {
         ),
         u32::from(atom) | (u32::from(reg) << 16) | (u32::from(sub) << 24),
     ]
+}
+
+fn op_width(op: Opcode) -> usize {
+    match op {
+        Opcode::Ext | Opcode::BinaryConst => 2,
+        Opcode::LtJmpFalseImm
+        | Opcode::LeJmpFalseImm
+        | Opcode::EqJmpFalseImm
+        | Opcode::AddIntImmJmp => 2,
+        _ => 1,
+    }
+}
+
+fn closure_header() -> u32 {
+    let op = ExtOp::PopWith as u8;
+    encode_abx(Opcode::Ext, op, WITH_SRC_CLOSURE as u16)
+}
+
+fn set_sub(
+    span: Span,
+    atom_idx: u16,
+    pending_ref: &mut Option<u16>,
+    lvalue_spans: &[(u32, u32)],
+) -> u8 {
+    let plain = lvalue_spans.contains(&(span.start | PLAIN_MARK, span.end));
+    if plain || *pending_ref == Some(atom_idx) {
+        *pending_ref = None;
+        WITH_SET_REF
+    } else {
+        WITH_SET
+    }
+}
+
+fn capture_plan(
+    code: &[u32],
+    spans: &[Span],
+    start: usize,
+    end: usize,
+    marks: &[(u32, u32)],
+) -> Vec<(usize, u16)> {
+    let mut plan = Vec::new();
+    let mut pc = start;
+    while pc < end {
+        let word = code[pc];
+        let op = decode_op(word);
+        if op == Opcode::Ext
+            && decode_a(word) == ExtOp::SetGlobalIc as u8
+            && let Some(span) = spans.get(pc).copied()
+            && marks.iter().any(|&(s, e)| {
+                s & PLAIN_MARK != 0 && (s & !PLAIN_MARK) == span.start && e == span.end
+            })
+        {
+            let mut pos = pc;
+            while pos > start
+                && spans
+                    .get(pos - 1)
+                    .is_some_and(|s| s.start >= span.start && s.end <= span.end)
+            {
+                pos -= 1;
+            }
+            plan.push((pos, code.get(pc + 1).copied().unwrap_or(0) as u16));
+        }
+        pc += op_width(op);
+    }
+    plan.sort_by_key(|entry| entry.0);
+    plan
 }
 
 fn is_delete_follow(id_span: Span, code: &[u32], spans: &[Span], next: usize) -> bool {
@@ -170,11 +238,13 @@ fn collect_expr_lvalue(arena: &AstArena, expr: ExprId, out: &mut Vec<(u32, u32)>
             collect_expr_lvalue(arena, *right, out);
         }
         ExprKind::Assign { op, target, value } => {
-            if *op != AssignOp::Assign
-                && let Some(span) = with_lvalue_ident(arena, *target)
-            {
-                out.push((span.start, span.end));
-                out.push((node.span.start, node.span.end));
+            if let Some(span) = with_lvalue_ident(arena, *target) {
+                if *op == AssignOp::Assign {
+                    out.push((node.span.start | PLAIN_MARK, node.span.end));
+                } else {
+                    out.push((span.start, span.end));
+                    out.push((node.span.start, node.span.end));
+                }
             }
             collect_expr_lvalue(arena, *target, out);
             collect_expr_lvalue(arena, *value, out);
@@ -550,8 +620,20 @@ impl<'a> Compiler<'a> {
         lvalue_spans: &[(u32, u32)],
     ) -> Result<(), JsError> {
         let cur = self.cur;
+        let plan = capture_plan(
+            &self.funcs[cur].code,
+            &self.funcs[cur].spans,
+            start,
+            end,
+            lvalue_spans,
+        );
+        for &(pos, atom_idx) in plan.iter().rev() {
+            let span = self.funcs[cur].spans.get(pos).copied().unwrap_or_default();
+            let custom = with_custom(WITH_CAPTURE, source, 0, 0, atom_idx);
+            self.insert_cur_words(pos, &custom, span);
+        }
         let mut pc = start;
-        let mut end = end;
+        let mut end = end + plan.len() * 2;
         let mut pending_ref: Option<u16> = None;
         while pc < end {
             let word = self.funcs[cur].code[pc];
@@ -590,6 +672,7 @@ impl<'a> Compiler<'a> {
                 let custom = with_custom(sub, source, skip, dst, atom_idx);
                 self.funcs[cur].code[pc] = custom[0];
                 self.insert_cur_words(pc + 1, &[custom[1]], span);
+                end += 1;
                 let mut insert_at = pc + 2;
                 if !fallback.is_empty() {
                     self.insert_cur_words(insert_at, &fallback, span);
@@ -619,12 +702,7 @@ impl<'a> Compiler<'a> {
                         .copied()
                         .unwrap_or(Atom::INVALID);
                     let (skip, fallback) = self.with_set_fallback(atom, value_reg, span)?;
-                    let sub = if pending_ref == Some(atom_idx) {
-                        pending_ref = None;
-                        WITH_SET_REF
-                    } else {
-                        WITH_SET
-                    };
+                    let sub = set_sub(span, atom_idx, &mut pending_ref, lvalue_spans);
                     let custom = with_custom(sub, source, skip, value_reg, atom_idx);
                     self.funcs[cur].code[pc] = custom[0];
                     self.funcs[cur].code[pc + 1] = custom[1];
@@ -702,6 +780,8 @@ impl<'a> Compiler<'a> {
         let mut new_spans = Vec::with_capacity(old_len + 8);
         let mut map = vec![0u32; old_len + 1];
         let mut jumps: Vec<(usize, i64)> = Vec::new();
+        let plan = capture_plan(&old_code, &old_spans, 0, old_len, lvalue_spans);
+        let mut capture_idx = 0usize;
         let mut pending_this: Option<usize> = None;
         let mut pending_ref: Option<u16> = None;
         let mut bumped = false;
@@ -710,13 +790,19 @@ impl<'a> Compiler<'a> {
             let new_pc = new_code.len();
             map[i] = new_pc as u32;
             let span = old_spans.get(i).copied().unwrap_or_default();
+            while capture_idx < plan.len() && plan[capture_idx].0 == i {
+                let atom_idx = plan[capture_idx].1;
+                let header = closure_header();
+                let payload = u32::from(atom_idx) | (u32::from(WITH_CAPTURE) << 24);
+                new_code.push(header);
+                new_spans.push(span);
+                new_code.push(payload);
+                new_spans.push(span);
+                capture_idx += 1;
+            }
             if pending_this == Some(i) {
                 let dst = decode_a(old_code[i]);
-                let header = encode_abx(
-                    Opcode::Ext,
-                    ExtOp::PopWith as u8,
-                    u16::from(WITH_SRC_CLOSURE),
-                );
+                let header = closure_header();
                 let payload = (u32::from(dst) << 16) | (u32::from(WITH_THIS) << 24);
                 new_code.push(header);
                 new_spans.push(span);
@@ -744,11 +830,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     WITH_GET
                 };
-                let header = encode_abx(
-                    Opcode::Ext,
-                    ExtOp::PopWith as u8,
-                    u16::from(WITH_SRC_CLOSURE),
-                );
+                let header = closure_header();
                 let payload = u32::from(atom_idx) | (u32::from(dst) << 16) | (u32::from(sub) << 24);
                 new_code.push(header);
                 new_spans.push(span);
@@ -769,17 +851,8 @@ impl<'a> Compiler<'a> {
                 if subop == ExtOp::SetGlobalIc as u8 {
                     let value_reg = decode_bx(word) as u8;
                     let atom_idx = payload as u16;
-                    let sub = if pending_ref == Some(atom_idx) {
-                        pending_ref = None;
-                        WITH_SET_REF
-                    } else {
-                        WITH_SET
-                    };
-                    let header = encode_abx(
-                        Opcode::Ext,
-                        ExtOp::PopWith as u8,
-                        u16::from(WITH_SRC_CLOSURE),
-                    );
+                    let sub = set_sub(span, atom_idx, &mut pending_ref, lvalue_spans);
+                    let header = closure_header();
                     let output =
                         u32::from(atom_idx) | (u32::from(value_reg) << 16) | (u32::from(sub) << 24);
                     new_code.push(header);
@@ -794,11 +867,7 @@ impl<'a> Compiler<'a> {
                 if subop == ExtOp::TypeOfGlobal as u8 {
                     let dst = decode_bx(word) as u8;
                     let atom_idx = payload as u16;
-                    let header = encode_abx(
-                        Opcode::Ext,
-                        ExtOp::PopWith as u8,
-                        u16::from(WITH_SRC_CLOSURE),
-                    );
+                    let header = closure_header();
                     let output = u32::from(atom_idx)
                         | (u32::from(dst) << 16)
                         | (u32::from(WITH_TYPEOF) << 24);
@@ -828,19 +897,7 @@ impl<'a> Compiler<'a> {
                     continue;
                 }
             }
-            let width = if op == Opcode::Ext
-                || op == Opcode::BinaryConst
-                || matches!(
-                    op,
-                    Opcode::LtJmpFalseImm
-                        | Opcode::LeJmpFalseImm
-                        | Opcode::EqJmpFalseImm
-                        | Opcode::AddIntImmJmp
-                ) {
-                2
-            } else {
-                1
-            };
+            let width = op_width(op);
             let target = match op {
                 Opcode::Jmp => Some(i as i64 + 1 + i64::from(decode_sjx(word))),
                 Opcode::JmpIfFalse | Opcode::JmpIfTrue => {

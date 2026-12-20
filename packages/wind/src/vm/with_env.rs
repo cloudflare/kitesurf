@@ -23,6 +23,7 @@ const WITH_DELETE: u8 = 0xA4;
 const WITH_THIS: u8 = 0xA5;
 const WITH_GET_REF: u8 = 0xA6;
 const WITH_SET_REF: u8 = 0xA7;
+const WITH_CAPTURE: u8 = 0xA8;
 const WITH_SRC_CLOSURE: u8 = 0xFE;
 const CLOSURE_ENV_MAGIC: u8 = 0x5A;
 
@@ -351,6 +352,11 @@ pub(super) fn with_op(
                     global_set(vm, host, atom, value, strict)?;
                 }
             }
+            WITH_CAPTURE => {
+                let (_, ref_obj_reg, ref_atom_reg) = aux_regs(vm, source);
+                write_reg(vm, base, ref_obj_reg, found.unwrap_or(Value::UNDEFINED));
+                write_reg(vm, base, ref_atom_reg, Value::from_i32(atom.0 as i32));
+            }
             WITH_TYPEOF => {
                 if let Some(obj) = found {
                     let value = get_value(vm, host, obj, atom, strict)?;
@@ -469,6 +475,49 @@ mod tests {
         assert_eq!(
             eval_fresh("var o = { x: 1 }; var r; with (o) { r = typeof x; } r").expect("typeof"),
             "number"
+        );
+    }
+
+    #[test]
+    fn with_multiple_assignments_keep_binding_object() {
+        assert_eq!(
+            eval_fresh(
+                "var o = { a: 'a', b: 'b' }; var r = ''; \
+                 with (o) { r += a; a = 'x'; r += b; b = 'y'; a = 'z'; } \
+                 [r, o.a, o.b, typeof a, typeof b].join('|')"
+            )
+            .expect("multiple assignments"),
+            "ab|z|y|undefined|undefined"
+        );
+    }
+
+    #[test]
+    fn with_assignment_captures_binding_before_rhs() {
+        let deleted = "var env = { NaN: 100 }; \
+             with (env) { \
+                 (function () { 'use strict'; NaN = (delete env.NaN, 0); })(); \
+             }";
+        let error = eval_fresh(deleted).expect_err("strict deleted binding must throw");
+        assert_eq!(error.kind, ErrorKind::ReferenceError);
+        assert_eq!(
+            eval_fresh(
+                "var env = { x: 1 }; \
+                 with (env) { \
+                     (function () { x = (delete env.x, 2); })(); \
+                 } env.x"
+            )
+            .expect("sloppy delete creates binding"),
+            "2"
+        );
+        assert_eq!(
+            eval_fresh(
+                "var g = 1; var o = { p: 2 }; \
+                 with (o) { \
+                     (function () { 'use strict'; g = 3; p = 4; })(); \
+                 } [g, o.p].join()"
+            )
+            .expect("strict assignments still resolve"),
+            "3,4"
         );
     }
 }

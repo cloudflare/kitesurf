@@ -16,6 +16,10 @@ use super::frame::{
 use super::upvalue;
 use super::{CallOutcome, OpResult, ReturnOutcome, Vm};
 use super::{exception, ic, property};
+const ERR_NOT_FUNCTION: &str = "value is not a function";
+const ERR_NOT_CONSTRUCTOR: &str = "value is not a constructor";
+const ERR_NATIVE_MISSING: &str = "native function is missing";
+const ERR_MAX_STACK: &str = "Maximum call stack size exceeded";
 pub(super) fn body_of(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
     vm.chunks
         .get(chunk)
@@ -34,15 +38,35 @@ fn closure_chunk(vm: &Vm, closure: ObjectId) -> Option<ChunkId> {
         .get_raw(header.payload as u32)
         .and_then(|data| data.chunk)
 }
-fn chunk_layout(vm: &Vm, chunk: ChunkId) -> Result<(usize, bool, bool, bool, bool), JsError> {
+fn chunk_layout(vm: &Vm, chunk: ChunkId) -> Result<(usize, bool, bool, bool, bool, bool), JsError> {
     let body = body_of(vm, chunk)?;
     Ok((
         usize::from(body.max_regs).max(1),
         body.flags.has(ChunkFlags::STRICT),
+        body.flags.has(ChunkFlags::ARROW),
         body.flags.has(ChunkFlags::GENERATOR),
         body.flags.has(ChunkFlags::ASYNC),
         body.flags.has(ChunkFlags::DERIVED_CTOR),
     ))
+}
+/// Performs `OrdinaryCallBindThis` coercion for a sloppy non-arrow closure.
+fn coerce_sloppy_this(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    strict: bool,
+    arrow: bool,
+) -> Result<Value, JsError> {
+    if strict || arrow || this.is_object() {
+        return Ok(this);
+    }
+    if this.is_nullish() {
+        return Ok(vm
+            .global_object
+            .map_or(Value::UNDEFINED, Value::from_object));
+    }
+    let boxed = crate::builtins::number::box_primitive(vm, host, this)?;
+    Ok(if boxed.is_undefined() { this } else { boxed })
 }
 fn unpin_chunk(vm: &mut Vm, chunk: ChunkId) {
     if let Some(entry) = vm.chunks.get_mut(chunk) {
@@ -91,12 +115,20 @@ pub(crate) fn push_closure_fast(
         return None;
     }
     let chunk = closure_chunk(vm, callee)?;
-    let (max_regs, strict, generator, is_async, _) = chunk_layout(vm, chunk).ok()?;
+    let (max_regs, strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk).ok()?;
     if generator || is_async {
         return None;
     }
-    pin_chunk(vm, chunk);
     let new_base = caller_base + usize::from(a) + 1;
+    if !strict && !arrow {
+        let this = *vm.regs.get(new_base)?;
+        if this.is_nullish() {
+            vm.regs[new_base] = Value::from_object(vm.global_object?);
+        } else if !this.is_object() {
+            return None;
+        }
+    }
+    pin_chunk(vm, chunk);
     let first_free = new_base + 1 + usize::from(argc);
     reserve_frame_regs(vm, new_base, max_regs, first_free);
     if let Some(caller) = vm.frames.last_mut() {
@@ -137,7 +169,7 @@ pub(crate) fn push_construct_fast(
         return None;
     }
     let chunk = closure_chunk(vm, callee)?;
-    let (max_regs, strict, generator, is_async, derived) = chunk_layout(vm, chunk).ok()?;
+    let (max_regs, strict, _, generator, is_async, derived) = chunk_layout(vm, chunk).ok()?;
     if generator || is_async || derived {
         return None;
     }
@@ -294,20 +326,23 @@ fn push_js_frame(
         let error = JsError::new(ErrorKind::InternalError, "closure has no chunk");
         return fail_call(vm, instr_pc, error);
     };
-    let (max_regs, strict, generator, is_async, _) = match chunk_layout(vm, chunk) {
+    let (max_regs, strict, arrow, generator, is_async, _) = match chunk_layout(vm, chunk) {
         Ok(layout) => layout,
         Err(error) => return fail_call(vm, instr_pc, error),
     };
     if generator || is_async {
         if construct {
-            let error = JsError::new(ErrorKind::TypeError, "value is not a constructor");
-            return fail_call(vm, instr_pc, error);
+            return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_CONSTRUCTOR);
         }
         let this = vm
             .regs
             .get(caller_base + usize::from(a) + 1)
             .copied()
             .unwrap_or(Value::UNDEFINED);
+        let this = match coerce_sloppy_this(vm, host, this, strict, arrow) {
+            Ok(value) => value,
+            Err(error) => return fail_call(vm, instr_pc, error),
+        };
         let args = read_call_args(vm, caller_base + usize::from(a) + 2, argc);
         let result = if generator {
             super::iter::create_suspended_generator(vm, host, callee, this, &args, u16::from(argc))
@@ -320,19 +355,14 @@ fn push_js_frame(
             Ok(value) => value,
             Err(error) => return fail_call(vm, instr_pc, error),
         };
-        let dest = caller_base + usize::from(a);
-        if dest < vm.regs.len() {
-            vm.regs[dest] = value;
-        }
+        set_reg(vm, caller_base + usize::from(a), value);
         return CallOutcome::Value(value);
     }
     if vm.frames.len() >= MAX_CALL_DEPTH {
-        let error = JsError::new(ErrorKind::RangeError, "Maximum call stack size exceeded");
-        return fail_call(vm, instr_pc, error);
+        return fail_kind(vm, instr_pc, ErrorKind::RangeError, ERR_MAX_STACK);
     }
     let Some(caller_frame) = vm.frames.last_mut() else {
-        let error = JsError::new(ErrorKind::InternalError, "no caller frame");
-        return fail_call(vm, instr_pc, error);
+        return fail_kind(vm, instr_pc, ErrorKind::InternalError, "no caller frame");
     };
     caller_frame.pc = resume_pc;
     if construct {
@@ -342,10 +372,7 @@ fn push_js_frame(
             vm, host, callee, chunk, &args, new_target,
         ) {
             Ok(Some(value)) => {
-                let dest = caller_base + usize::from(a);
-                if dest < vm.regs.len() {
-                    vm.regs[dest] = value;
-                }
+                set_reg(vm, caller_base + usize::from(a), value);
                 return CallOutcome::Value(value);
             }
             Ok(None) => {}
@@ -362,6 +389,14 @@ fn push_js_frame(
     let mut flags = 0u16;
     if strict {
         flags |= FRAME_IS_STRICT;
+    }
+    if !construct {
+        let raw = vm.regs[new_base];
+        let bound = match coerce_sloppy_this(vm, host, raw, strict, arrow) {
+            Ok(value) => value,
+            Err(error) => return fail_call(vm, instr_pc, error),
+        };
+        vm.regs[new_base] = bound;
     }
     if construct {
         flags |= FRAME_IS_CONSTRUCT;
@@ -407,6 +442,34 @@ fn fail_call(vm: &mut Vm, instr_pc: u32, error: JsError) -> CallOutcome {
         _ => CallOutcome::Unhandled,
     }
 }
+fn fail_kind(vm: &mut Vm, instr_pc: u32, kind: ErrorKind, message: &str) -> CallOutcome {
+    fail_call(vm, instr_pc, JsError::new(kind, message))
+}
+fn set_reg(vm: &mut Vm, slot: usize, value: Value) {
+    if slot < vm.regs.len() {
+        vm.regs[slot] = value;
+    }
+}
+fn current_site(
+    vm: &Vm,
+    a: u8,
+    argc: u8,
+    instr_pc: u32,
+    resume_pc: u32,
+) -> Option<(CallSite, CallFrame)> {
+    let frame = vm.frames.last().copied()?;
+    let caller_base = frame.reg_base as usize;
+    Some((
+        CallSite {
+            caller_base,
+            a,
+            argc,
+            instr_pc,
+            resume_pc,
+        },
+        frame,
+    ))
+}
 #[inline(always)]
 fn read_call_args(vm: &Vm, start: usize, argc: u8) -> SmallVec<[Value; 8]> {
     let end = (start + usize::from(argc)).min(vm.regs.len());
@@ -430,16 +493,13 @@ fn dispatch_window_call(
         a,
         argc,
         instr_pc,
-        resume_pc,
+        ..
     } = site;
-    let _ = resume_pc;
     let Some(callee_id) = callee.as_object() else {
-        let error = JsError::new(ErrorKind::TypeError, "value is not a function");
-        return fail_call(vm, instr_pc, error);
+        return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_FUNCTION);
     };
     let Some(cell) = vm.heap.cells.get(callee_id.raw() as usize + 1) else {
-        let error = JsError::new(ErrorKind::TypeError, "value is not a function");
-        return fail_call(vm, instr_pc, error);
+        return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_FUNCTION);
     };
     let word3 = cell[1];
     let kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
@@ -457,8 +517,7 @@ fn dispatch_window_call(
         ObjectKind::NativeFn => {
             let aux = (word3 >> 32) as u32;
             let Some(native) = vm.natives.get(aux as usize).copied() else {
-                let error = JsError::new(ErrorKind::InternalError, "native function is missing");
-                return fail_call(vm, instr_pc, error);
+                return fail_kind(vm, instr_pc, ErrorKind::InternalError, ERR_NATIVE_MISSING);
             };
             (native.func)(vm, host, this, &args)
         }
@@ -466,24 +525,13 @@ fn dispatch_window_call(
             host.host_call(vm, HostHandle::new(payload), this, &args)
         }
         ObjectKind::Proxy => crate::builtins::proxy::proxy_apply(vm, host, callee_id, this, &args),
-        _ => Err(JsError::new(
-            ErrorKind::TypeError,
-            "value is not a function",
-        )),
+        _ => Err(JsError::new(ErrorKind::TypeError, ERR_NOT_FUNCTION)),
     };
     let value = match result {
         Ok(value) => value,
-        Err(error) => {
-            return match exception::raise_error(vm, instr_pc, error) {
-                OpResult::Caught => CallOutcome::Caught,
-                _ => CallOutcome::Unhandled,
-            };
-        }
+        Err(error) => return fail_call(vm, instr_pc, error),
     };
-    let dest = caller_base + usize::from(a);
-    if dest < vm.regs.len() {
-        vm.regs[dest] = value;
-    }
+    set_reg(vm, caller_base + usize::from(a), value);
     CallOutcome::Value(value)
 }
 /// Dispatches a known callee value through the caller's overlapping window.
@@ -497,15 +545,8 @@ pub(crate) fn call_known(
     instr_pc: u32,
     resume_pc: u32,
 ) -> CallOutcome {
-    let Some(frame) = vm.frames.last().copied() else {
+    let Some((site, _)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
         return CallOutcome::Unhandled;
-    };
-    let site = CallSite {
-        caller_base: frame.reg_base as usize,
-        a,
-        argc,
-        instr_pc,
-        resume_pc,
     };
     dispatch_window_call(vm, host, callee, site)
 }
@@ -519,23 +560,11 @@ pub(crate) fn call_ic(
     instr_pc: u32,
     resume_pc: u32,
 ) -> CallOutcome {
-    let Some(frame) = vm.frames.last().copied() else {
+    let Some((site, _)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
         return CallOutcome::Unhandled;
     };
-    let caller_base = frame.reg_base as usize;
-    let callee_slot = caller_base + usize::from(a);
-    let callee = vm
-        .regs
-        .get(callee_slot)
-        .copied()
-        .unwrap_or(Value::UNDEFINED);
-    let site = CallSite {
-        caller_base,
-        a,
-        argc,
-        instr_pc,
-        resume_pc,
-    };
+    let slot = site.caller_base + usize::from(a);
+    let callee = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
     dispatch_window_call(vm, host, callee, site)
 }
 /// Executes `Construct` with `[callee, args..]` in the caller's window.
@@ -547,48 +576,30 @@ pub(crate) fn construct_ic(
     instr_pc: u32,
     resume_pc: u32,
 ) -> CallOutcome {
-    let Some(frame) = vm.frames.last().copied() else {
+    let Some((site, _)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
         return CallOutcome::Unhandled;
     };
-    let caller_base = frame.reg_base as usize;
-    let callee_slot = caller_base + usize::from(a);
+    let callee_slot = site.caller_base + usize::from(a);
     let callee = vm
         .regs
         .get(callee_slot)
         .copied()
         .unwrap_or(Value::UNDEFINED);
     let Some(callee_id) = callee.as_object() else {
-        let error = JsError::new(ErrorKind::TypeError, "value is not a constructor");
-        return fail_call(vm, instr_pc, error);
+        return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_CONSTRUCTOR);
     };
     let header = vm.heap.header(callee_id);
     if header.kind == ObjectKind::Closure {
-        let site = CallSite {
-            caller_base,
-            a,
-            argc,
-            instr_pc,
-            resume_pc,
-        };
         return push_js_frame(vm, host, callee_id, site, true);
     }
-    let start = caller_base + usize::from(a) + 1;
-    let end = (start + usize::from(argc)).min(vm.regs.len());
-    let mut args: SmallVec<[Value; 8]> = SmallVec::new();
-    if let Some(slice) = vm.regs.get(start..end) {
-        for &value in slice {
-            args.push(value);
-        }
-    }
+    let args = read_call_args(vm, site.caller_base + usize::from(a) + 1, argc);
     let result = match header.kind {
         ObjectKind::NativeFn => {
             if header.flags & FLAG_CTOR == 0 || header.flags & FLAG_NON_CONSTRUCTIBLE != 0 {
-                let error = JsError::new(ErrorKind::TypeError, "value is not a constructor");
-                return fail_call(vm, instr_pc, error);
+                return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_CONSTRUCTOR);
             }
             let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
-                let error = JsError::new(ErrorKind::InternalError, "native function is missing");
-                return fail_call(vm, instr_pc, error);
+                return fail_kind(vm, instr_pc, ErrorKind::InternalError, ERR_NATIVE_MISSING);
             };
             (native.func)(vm, host, callee, &args)
         }
@@ -598,23 +609,13 @@ pub(crate) fn construct_ic(
         ObjectKind::Proxy => {
             crate::builtins::proxy::proxy_construct(vm, host, callee_id, &args, callee)
         }
-        _ => Err(JsError::new(
-            ErrorKind::TypeError,
-            "value is not a constructor",
-        )),
+        _ => Err(JsError::new(ErrorKind::TypeError, ERR_NOT_CONSTRUCTOR)),
     };
     let value = match result {
         Ok(value) => value,
-        Err(error) => {
-            return match exception::raise_error(vm, instr_pc, error) {
-                OpResult::Caught => CallOutcome::Caught,
-                _ => CallOutcome::Unhandled,
-            };
-        }
+        Err(error) => return fail_call(vm, instr_pc, error),
     };
-    if callee_slot < vm.regs.len() {
-        vm.regs[callee_slot] = value;
-    }
+    set_reg(vm, callee_slot, value);
     CallOutcome::Value(value)
 }
 /// Calls a host object method in one crossing; `None` falls back to get+call.
@@ -646,17 +647,9 @@ fn host_method_call(
     let result = host.host_call_method(vm, header.host_handle(), receiver, key, &args)?;
     let value = match result {
         Ok(value) => value,
-        Err(error) => {
-            return Some(match exception::raise_error(vm, instr_pc, error) {
-                OpResult::Caught => CallOutcome::Caught,
-                _ => CallOutcome::Unhandled,
-            });
-        }
+        Err(error) => return Some(fail_call(vm, instr_pc, error)),
     };
-    let dest = caller_base + usize::from(a);
-    if dest < vm.regs.len() {
-        vm.regs[dest] = value;
-    }
+    set_reg(vm, caller_base + usize::from(a), value);
     Some(CallOutcome::Value(value))
 }
 /// Executes `CallMethodIc`, looking up the method through `ic_index`.
@@ -669,23 +662,15 @@ pub(crate) fn call_method_ic(
     instr_pc: u32,
     resume_pc: u32,
 ) -> CallOutcome {
-    let Some(frame) = vm.frames.last().copied() else {
+    let Some((site, frame)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
         return CallOutcome::Unhandled;
     };
-    let caller_base = frame.reg_base as usize;
-    let receiver_slot = caller_base + usize::from(a) + 1;
+    let receiver_slot = site.caller_base + usize::from(a) + 1;
     let receiver = vm
         .regs
         .get(receiver_slot)
         .copied()
         .unwrap_or(Value::UNDEFINED);
-    let site = CallSite {
-        caller_base,
-        a,
-        argc,
-        instr_pc,
-        resume_pc,
-    };
     if let Some(outcome) = host_method_call(vm, host, frame.chunk, ic_index, site, receiver) {
         return outcome;
     }
@@ -694,10 +679,7 @@ pub(crate) fn call_method_ic(
         OpResult::Caught => return CallOutcome::Caught,
         OpResult::Unhandled => return CallOutcome::Unhandled,
     };
-    let callee_slot = caller_base + usize::from(a);
-    if callee_slot < vm.regs.len() {
-        vm.regs[callee_slot] = callee;
-    }
+    set_reg(vm, site.caller_base + usize::from(a), callee);
     dispatch_window_call(vm, host, callee, site)
 }
 /// Pushes a Rust-invoked closure frame with `this` and arguments in registers.
@@ -755,7 +737,8 @@ fn invoke_closure_frame(
             "closure has no chunk",
         ));
     };
-    let (max_regs, strict, generator, is_async, _) = chunk_layout(vm, chunk)?;
+    let (max_regs, strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk)?;
+    let this = coerce_sloppy_this(vm, host, this, strict, arrow)?;
     if generator {
         let argc = args.len().min(u16::MAX as usize) as u16;
         return super::iter::create_suspended_generator(vm, host, callee, this, args, argc);
@@ -776,20 +759,14 @@ pub(crate) fn call_value_inner(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let Some(id) = callee.as_object() else {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "value is not a function",
-        ));
+        return Err(JsError::new(ErrorKind::TypeError, ERR_NOT_FUNCTION));
     };
     let header = vm.heap.header(id);
     match header.kind {
         ObjectKind::Closure => invoke_closure_frame(vm, host, id, this, args),
         ObjectKind::NativeFn => {
             let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
-                return Err(JsError::new(
-                    ErrorKind::InternalError,
-                    "native function is missing",
-                ));
+                return Err(JsError::new(ErrorKind::InternalError, ERR_NATIVE_MISSING));
             };
             (native.func)(vm, host, this, args)
         }
@@ -797,10 +774,7 @@ pub(crate) fn call_value_inner(
             host.host_call(vm, header.host_handle(), this, args)
         }
         ObjectKind::Proxy => crate::builtins::proxy::proxy_apply(vm, host, id, this, args),
-        _ => Err(JsError::new(
-            ErrorKind::TypeError,
-            "value is not a function",
-        )),
+        _ => Err(JsError::new(ErrorKind::TypeError, ERR_NOT_FUNCTION)),
     }
 }
 /// Completes a `Return` instruction, handling finally completion and construction.
@@ -854,10 +828,11 @@ pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> Retu
     }
     let caller_index = frame_index.saturating_sub(1);
     let caller = vm.frames[caller_index];
-    let dest = caller.reg_base as usize + usize::from(frame.ret_dst);
-    if dest < vm.regs.len() {
-        vm.regs[dest] = value;
-    }
+    set_reg(
+        vm,
+        caller.reg_base as usize + usize::from(frame.ret_dst),
+        value,
+    );
     pop_frame_cleanup(vm, frame);
     let top = caller_top(vm, caller);
     restore_regs(vm, top);
@@ -992,5 +967,27 @@ mod tests {
         let checks = "[isPromise, rejected, awaited, flat, err, arrowErr].join('|')";
         assert_eq!(eval(checks), "true|1|42|7|TypeError|TypeError");
         assert_eq!(eval("(function () { return 5; })()"), "5");
+    }
+    #[test]
+    fn sloppy_this_coercion_binds_global_and_boxes_primitives() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let setup = r#"
+            var obj = {};
+            var bare = (function () { return this; })();
+            function setGlobal() { this.p2 = 1; }
+            setGlobal();
+            var boxed = (function () { return this; }).call("s");
+            var nullish = (function () { return this; }).apply(null, []);
+            var nested = (function () { return (function () { return this; })(); })();
+            var arrow = (function () { return () => this; }).call(obj);
+            var strictUndef = (function () { "use strict"; return this; })();
+            var strictPrim = (function () { "use strict"; return this; }).call(1);
+        "#;
+        engine.eval_script(setup).expect("setup");
+        let mut eval = |src: &str| engine.eval_script(src).expect("eval");
+        let checks = "[bare === globalThis, globalThis.p2, typeof boxed, boxed.valueOf(), \
+            nullish === globalThis, nested === globalThis, arrow() === obj, \
+            strictUndef === undefined, strictPrim === 1].join('|')";
+        assert_eq!(eval(checks), "true|1|object|s|true|true|true|true|true");
     }
 }
