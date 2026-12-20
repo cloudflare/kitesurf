@@ -453,6 +453,11 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        for plan in &plans {
+            if let ParamKind::Rest(leading) = plan.kind {
+                self.emit_ext(ExtOp::RestParams, plan.slot as u16, leading as u32, span);
+            }
+        }
         let sloppy = !strict;
         let hoisted: SmallVec<[(Atom, BindingKind); 8]> = if func_has_var {
             collect_function_vars(arena, body_stmts, sloppy)
@@ -623,8 +628,7 @@ impl<'a> Compiler<'a> {
                 ParamKind::Default(init) => {
                     self.emit_param_default(plan.pat, init, plan.slot, span)?
                 }
-                ParamKind::Rest(leading) => {
-                    self.emit_ext(ExtOp::RestParams, plan.slot as u16, leading as u32, span);
+                ParamKind::Rest(_) => {
                     let inner = match self.arena.pat(plan.pat).kind {
                         PatKind::Rest(inner) => inner,
                         _ => PatId::NONE,

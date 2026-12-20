@@ -221,6 +221,7 @@ impl Parser<'_> {
     fn parse_for_var_head(&mut self, start: u32, is_await: bool) -> Result<StmtId, JsError> {
         let kind = if self.at_kw(Kw::Var) {
             self.bump()?;
+            self.has_var = true;
             VarKind::Var
         } else if self.at_kw(Kw::Const) {
             self.bump()?;

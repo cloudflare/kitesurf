@@ -825,17 +825,19 @@ impl<'a> Compiler<'a> {
     fn compile_catch_clause(&mut self, cl: &CatchClause, reg: u8, span: Span, ctx: &mut Ctx) -> R {
         let scope_idx = self.push_scope_frame(self.ctx().locals_next as u8);
         let pat = cl.param;
-        let node = self.arena.pat(pat);
-        if let PatKind::Ident(atom) = node.kind {
-            self.bind_local(atom, BindingKind::Catch, reg, 0, false, false)?;
-        } else if !pat.is_none() {
-            let mut names = NameList::new();
-            pattern_names(self.arena, pat, &mut names);
-            for &(atom, _) in &names {
-                let local = self.alloc_hidden_local(span)?;
-                self.bind_local(atom, BindingKind::Catch, local, 0, false, false)?;
+        if !pat.is_none() {
+            let node = self.arena.pat(pat);
+            if let PatKind::Ident(atom) = node.kind {
+                self.bind_local(atom, BindingKind::Catch, reg, 0, false, false)?;
+            } else {
+                let mut names = NameList::new();
+                pattern_names(self.arena, pat, &mut names);
+                for &(atom, _) in &names {
+                    let local = self.alloc_hidden_local(span)?;
+                    self.bind_local(atom, BindingKind::Catch, local, 0, false, false)?;
+                }
+                self.bind_pattern_from_reg(pat, reg, span)?;
             }
-            self.bind_pattern_from_reg(pat, reg, span)?;
         }
         let result = self.compile_stmt_with(cl.body, ctx);
         if self.scope_has_captured(scope_idx) {

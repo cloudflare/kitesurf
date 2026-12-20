@@ -533,3 +533,48 @@ fn compiles_module_and_script_with_globals() {
 fn parse_module_used() -> bool {
     true
 }
+
+#[test]
+fn for_var_head_sets_has_var_for_all_loop_forms() {
+    let classic = crate::eval_fresh(
+        "\"use strict\"; function f() { for (var i = 0; i < 3; i++) {} return i; } f()",
+    )
+    .expect("classic for var");
+    assert_eq!(classic, "3");
+    let for_in = crate::eval_fresh(
+        "\"use strict\"; function f() { for (var k in { a: 1 }) {} return k; } f()",
+    )
+    .expect("for-in var");
+    assert_eq!(for_in, "a");
+    let for_of =
+        crate::eval_fresh("\"use strict\"; function f() { for (var x of [7]) {} return x; } f()")
+            .expect("for-of var");
+    assert_eq!(for_of, "7");
+    let lexical = crate::eval_fresh(
+        "\"use strict\"; function f() { let out = 0; for (let i = 0; i < 3; i++) { out += i; } return out; } f()",
+    )
+    .expect("let loop control");
+    assert_eq!(lexical, "3");
+}
+
+#[test]
+fn optional_catch_binding_compiles_without_panic() {
+    let got = crate::eval_fresh("function f() { try { throw 1; } catch { return 42; } } f()")
+        .expect("optional catch");
+    assert_eq!(got, "42");
+    let bound = crate::eval_fresh("function f() { try { throw 7; } catch (e) { return e; } } f()")
+        .expect("bound catch");
+    assert_eq!(bound, "7");
+}
+
+#[test]
+fn rest_params_survive_default_parameter_evaluation() {
+    let got = crate::eval_fresh(
+        "((a = 1, ...r) => a + ':' + r.length + ':' + r[0] + ':' + r[1])(undefined, 2, 3)",
+    )
+    .expect("arrow default rest");
+    assert_eq!(got, "1:2:2:3");
+    let provided = crate::eval_fresh("((a = 1, ...r) => a + ':' + r.length + ':' + r[0])(5, 2, 3)")
+        .expect("defined default");
+    assert_eq!(provided, "5:2:2");
+}
