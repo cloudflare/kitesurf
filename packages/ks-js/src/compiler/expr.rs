@@ -816,11 +816,7 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let cond = self.alloc_temp(span)?;
         self.compile_expr_to(expr, cond)?;
-        if flipped {
-            self.emit_jmp_if_true_label(cond, label, span);
-        } else {
-            self.emit_jmp_if_false_label(cond, label, span);
-        }
+        self.emit_jmp_if_false_label(cond, label, span);
         self.free_temps(mark);
         Ok(())
     }

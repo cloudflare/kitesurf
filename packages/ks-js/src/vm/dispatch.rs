@@ -189,8 +189,7 @@ fn prim_value(kind: u16, this: Value) -> Value {
 fn fast_get_elem(vm: &Vm, obj: Value, key: Value) -> Option<Value> {
     let id = obj.as_object()?;
     let index = super::ic::element_value_to_index(vm, key)?;
-    let header = vm.heap.header(id);
-    let elements = header.elements?;
+    let elements = vm.heap.elements_of(id)?;
     let value = vm.heap.elements.get_elem(elements, index)?;
     if value.is_empty() { None } else { Some(value) }
 }
@@ -198,12 +197,11 @@ fn fast_get_elem(vm: &Vm, obj: Value, key: Value) -> Option<Value> {
 #[inline]
 fn fast_set_elem(vm: &mut Vm, target: Value, key: Value, value: Value) -> Option<bool> {
     let id = target.as_object()?;
-    let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Host {
+    if vm.heap.kind_of(id) == ObjectKind::Host {
         return None;
     }
     let index = super::ic::element_value_to_index(vm, key)?;
-    let elements = header.elements?;
+    let elements = vm.heap.elements_of(id)?;
     Some(vm.heap.elements.set_elem(elements, index, value))
 }
 

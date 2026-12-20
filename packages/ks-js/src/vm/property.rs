@@ -33,10 +33,7 @@ pub(crate) fn atom_key_value(vm: &mut Vm, atom: Atom) -> Value {
 /// Reads an own data property at `offset` from an ordinary object.
 pub(crate) fn read_own_slot(vm: &Vm, id: ObjectId, header: ObjHeader, offset: u16) -> Value {
     if offset < u16::from(header.inline_cap) {
-        return vm
-            .heap
-            .get_inline(id, offset as u8)
-            .unwrap_or(Value::UNDEFINED);
+        return vm.heap.inline_value(id, offset as u8);
     }
     let overflow = offset - u16::from(header.inline_cap);
     vm.heap
@@ -63,7 +60,8 @@ pub(crate) fn write_own_slot(
     value: Value,
 ) -> Result<(), JsError> {
     let header = vm.heap.header(id);
-    if offset < u16::from(header.inline_cap) && vm.heap.set_inline(id, offset as u8, value) {
+    if offset < u16::from(header.inline_cap) {
+        vm.heap.set_inline_value(id, offset as u8, value);
         return Ok(());
     }
     let overflow_index = (offset - u16::from(header.inline_cap)) as usize;
@@ -332,7 +330,7 @@ pub fn get_property(
     atom: Atom,
 ) -> Result<Value, JsError> {
     let Some(id) = recv.as_object() else {
-        return get_primitive_property(vm, recv, atom);
+        return get_primitive_property(vm, host, recv, atom);
     };
     let mut current = id;
     while let Some(next) = get_on_object(vm, host, current, recv, atom)? {
@@ -347,16 +345,33 @@ pub fn get_property(
     Ok(Value::UNDEFINED)
 }
 
-fn get_primitive_property(vm: &mut Vm, recv: Value, atom: Atom) -> Result<Value, JsError> {
+fn get_primitive_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    recv: Value,
+    atom: Atom,
+) -> Result<Value, JsError> {
     if let Some(id) = recv.as_string() {
         if atom_text_is(vm, atom, "length") {
             let length = vm.heap.strings.len(id);
             return Ok(Value::from_i32(length as i32));
         }
+        if let Some(proto) = vm.intrinsics.string_proto {
+            return get_property(vm, host, Value::from_object(proto), atom);
+        }
         return Ok(Value::UNDEFINED);
     }
-    if atom_text_is(vm, atom, "length") && recv.is_string() {
-        return Ok(Value::from_i32(0));
+    if recv.is_number() {
+        if let Some(proto) = vm.intrinsics.number_proto {
+            return get_property(vm, host, Value::from_object(proto), atom);
+        }
+        return Ok(Value::UNDEFINED);
+    }
+    if recv.is_bool() {
+        if let Some(proto) = vm.intrinsics.boolean_proto {
+            return get_property(vm, host, Value::from_object(proto), atom);
+        }
+        return Ok(Value::UNDEFINED);
     }
     Ok(Value::UNDEFINED)
 }
@@ -390,6 +405,14 @@ fn get_on_object(
     }
     if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
         let length = array_length(vm, id);
+        return Ok(Some((Some(Value::from_number(f64::from(length))), None)));
+    }
+    if header.kind == ObjectKind::TypedArray
+        && atom_text_is(vm, atom, "length")
+        && let Some(view) = typed_view(vm, id)
+        && view.kind != crate::realm::TYPED_DATA_VIEW
+    {
+        let length = view.length;
         return Ok(Some((Some(Value::from_number(f64::from(length))), None)));
     }
     Ok(Some((None, header.proto)))
@@ -716,6 +739,141 @@ pub fn get_element(
     get_property(vm, host, recv, atom)
 }
 
+fn typed_view(vm: &Vm, id: ObjectId) -> Option<crate::heap::TypedArrayData> {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::TypedArray {
+        return None;
+    }
+    vm.heap.typed_arrays.get_raw(header.payload as u32).copied()
+}
+
+fn typed_array_get(vm: &Vm, id: ObjectId, index: u32) -> Option<Value> {
+    let view = typed_view(vm, id)?;
+    if view.kind == crate::realm::TYPED_DATA_VIEW || index >= view.length {
+        return None;
+    }
+    let size = crate::realm::typed_elem_size(view.kind);
+    if size == 0 {
+        return None;
+    }
+    let buffer = view.buffer?;
+    let header = vm.heap.header(buffer);
+    if header.kind != ObjectKind::ArrayBuffer {
+        return None;
+    }
+    let data = vm.heap.array_buffers.get_raw(header.payload as u32)?;
+    let offset = view.byte_offset as usize + index as usize * size;
+    let bytes = data.bytes.get(offset..offset + size)?;
+    Some(match view.kind {
+        crate::realm::TYPED_INT8 => Value::from_i32(i32::from(bytes[0] as i8)),
+        crate::realm::TYPED_UINT8 | crate::realm::TYPED_UINT8_CLAMPED => {
+            Value::from_i32(i32::from(bytes[0]))
+        }
+        crate::realm::TYPED_INT16 => {
+            Value::from_i32(i32::from(i16::from_le_bytes([bytes[0], bytes[1]])))
+        }
+        crate::realm::TYPED_UINT16 => {
+            Value::from_i32(i32::from(u16::from_le_bytes([bytes[0], bytes[1]])))
+        }
+        crate::realm::TYPED_INT32 => {
+            Value::from_i32(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+        crate::realm::TYPED_UINT32 => Value::from_number(f64::from(u32::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ]))),
+        crate::realm::TYPED_FLOAT32 => Value::from_f64(f64::from(f32::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ]))),
+        crate::realm::TYPED_FLOAT64 => Value::from_f64(f64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ])),
+        _ => return None,
+    })
+}
+
+fn typed_array_set(
+    vm: &mut Vm,
+    id: ObjectId,
+    index: u32,
+    value: Value,
+) -> Option<Result<(), JsError>> {
+    let view = typed_view(vm, id)?;
+    if view.kind == crate::realm::TYPED_DATA_VIEW {
+        return None;
+    }
+    if index >= view.length {
+        return Some(Ok(()));
+    }
+    let size = crate::realm::typed_elem_size(view.kind);
+    if size == 0 {
+        return Some(Ok(()));
+    }
+    let number = match super::ops::to_number(vm, value) {
+        Ok(number) => number,
+        Err(error) => return Some(Err(error)),
+    };
+    let mut encoded = [0u8; 8];
+    let int_kind = matches!(
+        view.kind,
+        crate::realm::TYPED_INT8
+            | crate::realm::TYPED_UINT8
+            | crate::realm::TYPED_INT16
+            | crate::realm::TYPED_UINT16
+            | crate::realm::TYPED_INT32
+            | crate::realm::TYPED_UINT32
+    );
+    let integer = if int_kind {
+        match super::ops::to_int32(vm, value) {
+            Ok(integer) => integer,
+            Err(error) => return Some(Err(error)),
+        }
+    } else {
+        0
+    };
+    match view.kind {
+        crate::realm::TYPED_INT8 | crate::realm::TYPED_UINT8 => {
+            encoded[0] = integer as u8;
+        }
+        crate::realm::TYPED_UINT8_CLAMPED => {
+            let clamped = if number.is_nan() {
+                0.0
+            } else {
+                number.clamp(0.0, 255.0).round()
+            };
+            encoded[0] = clamped as u8;
+        }
+        crate::realm::TYPED_INT16 | crate::realm::TYPED_UINT16 => {
+            let raw = integer as u16;
+            encoded[..2].copy_from_slice(&raw.to_le_bytes());
+        }
+        crate::realm::TYPED_INT32 => {
+            encoded[..4].copy_from_slice(&integer.to_le_bytes());
+        }
+        crate::realm::TYPED_UINT32 => {
+            let raw = integer as u32;
+            encoded[..4].copy_from_slice(&raw.to_le_bytes());
+        }
+        crate::realm::TYPED_FLOAT32 => {
+            encoded[..4].copy_from_slice(&(number as f32).to_le_bytes());
+        }
+        crate::realm::TYPED_FLOAT64 => {
+            encoded[..8].copy_from_slice(&number.to_le_bytes());
+        }
+        _ => return None,
+    }
+    let buffer = view.buffer?;
+    let header = vm.heap.header(buffer);
+    if header.kind != ObjectKind::ArrayBuffer {
+        return Some(Ok(()));
+    }
+    let offset = view.byte_offset as usize + index as usize * size;
+    let data = vm.heap.array_buffers.get_raw_mut(header.payload as u32)?;
+    if let Some(target) = data.bytes.get_mut(offset..offset + size) {
+        target.copy_from_slice(&encoded[..size]);
+    }
+    Some(Ok(()))
+}
+
 fn get_index(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -726,6 +884,14 @@ fn get_index(
         let header = vm.heap.header(id);
         if header.kind == ObjectKind::Host {
             return host.host_get_elem(vm, header.host_handle(), index);
+        }
+        if header.kind == ObjectKind::TypedArray {
+            if let Some(value) = typed_array_get(vm, id, index) {
+                return Ok(value);
+            }
+            if typed_view(vm, id).is_some_and(|view| view.kind != crate::realm::TYPED_DATA_VIEW) {
+                return Ok(Value::UNDEFINED);
+            }
         }
         if let Some(elements_id) = header.elements
             && let Some(value) = vm.heap.elements.get_elem(elements_id, index)
@@ -791,6 +957,13 @@ fn set_index(
     }
     if header.shape == ShapeId::PROXY {
         return Err(type_error("Proxy element write is not supported yet"));
+    }
+    if header.kind == ObjectKind::TypedArray {
+        match typed_array_set(vm, id, index, value) {
+            Some(Ok(())) => return Ok(true),
+            Some(Err(error)) => return Err(error),
+            None => {}
+        }
     }
     if let Some(elements_id) = header.elements
         && vm.heap.elements.set_elem(elements_id, index, value)

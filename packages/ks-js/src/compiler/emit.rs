@@ -329,15 +329,16 @@ impl<'a> Compiler<'a> {
     /// Reserves a permanent hidden local register (catch slot, iterator, etc.).
     pub(crate) fn alloc_hidden_local(&mut self, span: Span) -> Result<u8, JsError> {
         let f = self.ctx_mut();
-        let reg = f.locals_next;
+        // Place hidden locals above live temporaries so allocating one never clobbers them.
+        let reg = f.locals_next + f.temp_live;
         if reg >= MAX_LOCAL_REG {
             return Err(JsError::new(
                 ErrorKind::InternalError,
                 "too many local variables in function",
             ));
         }
-        f.locals_next += 1;
-        let high = f.locals_next;
+        f.locals_next = reg + 1;
+        let high = reg + 1;
         if high > f.max_regs {
             f.max_regs = high;
         }

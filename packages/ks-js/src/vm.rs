@@ -11,7 +11,7 @@ mod exception;
 mod frame;
 mod ic;
 mod iter;
-mod ops;
+pub(crate) mod ops;
 mod property;
 mod upvalue;
 #[cfg(test)]
@@ -36,6 +36,7 @@ use crate::error::JsError;
 use crate::gc::GcStats;
 use crate::heap::{ClosureData, Heap, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHandle, HostHooks};
+use crate::realm::Intrinsics;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 /// Back-edge count before the first tier-up yield.
@@ -133,6 +134,7 @@ pub(crate) fn new_object(vm: &mut Vm, bx: u16) -> OpResult {
     let shape = ShapeId(u32::from(bx & 0x3FFF));
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = shape;
+    header.proto = vm.intrinsics.object_proto;
     let id = vm.rooted_alloc_object(class, header);
     OpResult::Value(Value::from_object(id))
 }
@@ -226,10 +228,13 @@ pub struct GlobalBinding {
 }
 
 /// Owned VM state for one isolate.
+#[derive(Clone)]
 pub struct Vm {
     pub heap: Heap,
     pub atoms: AtomTable,
     pub chunks: ChunkArena,
+    pub intrinsics: Intrinsics,
+    pub(crate) atom_prototype: Atom,
     pub regs: Vec<Value>,
     pub frames: Vec<CallFrame>,
     pub cold_frames: Vec<CallFrameCold>,
@@ -260,10 +265,14 @@ impl Default for Vm {
 impl Vm {
     /// Creates an empty VM.
     pub fn new() -> Self {
+        let mut atoms = AtomTable::new();
+        let atom_prototype = atoms.intern("prototype");
         Self {
             heap: Heap::new(),
-            atoms: AtomTable::new(),
+            atoms,
             chunks: ChunkArena::new(),
+            intrinsics: Intrinsics::default(),
+            atom_prototype,
             regs: Vec::new(),
             frames: Vec::new(),
             cold_frames: Vec::new(),
@@ -301,9 +310,10 @@ impl Vm {
         let index = self.natives.len() as u32;
         self.natives.push(NativeFn { name, func });
         let mut header = ObjHeader::new(ObjectKind::NativeFn);
-        header.aux = index;
+        header.aux_u32 = index;
+        header.proto = self.intrinsics.function_proto;
         header.flags |= crate::heap::FLAG_CALLABLE | crate::heap::FLAG_CTOR;
-        let id = self.rooted_alloc_object(SlabClass::Class0, header);
+        let id = self.rooted_alloc_object(SlabClass::Class2, header);
         let value = Value::from_object(id);
         self.native_objects.push(value);
         value
@@ -357,47 +367,55 @@ impl Vm {
     }
 
     fn push_vm_roots(&mut self) {
-        for index in 0..self.regs.len() {
-            let value = self.regs[index];
-            self.heap.roots.push(value);
-        }
-        for index in 0..self.frames.len() {
-            let closure = self.frames[index].closure;
-            self.heap.roots.push(Value::from_object(closure));
-        }
-        for index in 0..self.handle_stack.len() {
-            let value = self.handle_stack[index];
-            self.heap.roots.push(value);
-        }
-        if let Some(global) = self.global_object {
-            self.heap.roots.push(Value::from_object(global));
-        }
-        for index in 0..self.globals.len() {
-            let value = self.globals[index].value;
-            self.heap.roots.push(value);
-        }
-        for index in 0..self.native_objects.len() {
-            let value = self.native_objects[index];
-            self.heap.roots.push(value);
-        }
-        for index in 0..self.open_upvals.len() {
-            let slot = self.open_upvals[index].slot as usize;
-            if let Some(&value) = self.regs.get(slot) {
+        #[cfg(feature = "gc_zeal")]
+        {
+            for index in 0..self.regs.len() {
+                let value = self.regs[index];
                 self.heap.roots.push(value);
             }
-        }
-        for index in 1..=self.chunks.len() {
-            let Some(nz) = core::num::NonZeroU32::new(index as u32) else {
-                continue;
-            };
-            let chunk = ChunkId::new(nz);
-            let Some(body) = self.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
-                continue;
-            };
-            for const_index in 0..body.consts.len() {
-                let value = body.consts[const_index];
+            for index in 0..self.frames.len() {
+                let closure = self.frames[index].closure;
+                self.heap.roots.push(Value::from_object(closure));
+            }
+            for index in 0..self.handle_stack.len() {
+                let value = self.handle_stack[index];
                 self.heap.roots.push(value);
             }
+            if let Some(global) = self.global_object {
+                self.heap.roots.push(Value::from_object(global));
+            }
+            for index in 0..self.globals.len() {
+                let value = self.globals[index].value;
+                self.heap.roots.push(value);
+            }
+            for index in 0..self.native_objects.len() {
+                let value = self.native_objects[index];
+                self.heap.roots.push(value);
+            }
+            for index in 0..self.open_upvals.len() {
+                let slot = self.open_upvals[index].slot as usize;
+                if let Some(&value) = self.regs.get(slot) {
+                    self.heap.roots.push(value);
+                }
+            }
+            for index in 1..=self.chunks.len() {
+                let Some(nz) = core::num::NonZeroU32::new(index as u32) else {
+                    continue;
+                };
+                let chunk = ChunkId::new(nz);
+                let Some(body) = self.chunks.get(chunk).and_then(|entry| entry.as_resident())
+                else {
+                    continue;
+                };
+                for const_index in 0..body.consts.len() {
+                    let value = body.consts[const_index];
+                    self.heap.roots.push(value);
+                }
+            }
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            let _ = self;
         }
     }
 
@@ -462,6 +480,28 @@ impl Vm {
     pub fn global_binding(&self, atom: Atom) -> Option<GlobalBinding> {
         let slot = *self.global_index.get(&atom)? as usize;
         self.globals.get(slot).copied()
+    }
+
+    /// Parses, compiles, and executes a script source string.
+    pub fn eval_source(
+        &mut self,
+        src: &str,
+        host: &mut dyn HostHooks<Vm>,
+    ) -> Result<Value, JsError> {
+        let chunk = {
+            let program = crate::parser::parse_script(src, &mut self.atoms, false)?;
+            crate::compiler::compile_script(
+                &program,
+                &mut self.heap,
+                &mut self.atoms,
+                &mut self.chunks,
+                false,
+            )?
+        };
+        let this = self
+            .global_object
+            .map_or(Value::UNDEFINED, Value::from_object);
+        self.execute_chunk(chunk, this, &[], host)
     }
 
     /// Runs an entry chunk with `this` and `args` until it returns.
@@ -595,7 +635,11 @@ impl Drop for VmRunGuard<'_> {
         }
         if let Some(caller) = self.vm.frames.last().copied() {
             let top = call::caller_top(self.vm, caller);
-            self.vm.regs.truncate(top);
+            if self.vm.regs.len() < top {
+                self.vm.regs.resize(top, Value::UNDEFINED);
+            } else {
+                self.vm.regs.truncate(top);
+            }
         } else {
             self.vm.regs.clear();
         }
@@ -612,6 +656,7 @@ pub(crate) fn make_closure_value(vm: &mut Vm, chunk: ChunkId) -> ObjectId {
         upvalues: Vec::new(),
     };
     let mut header = ObjHeader::new(ObjectKind::Closure);
+    header.proto = vm.intrinsics.function_proto;
     header.flags |= crate::heap::FLAG_CALLABLE;
     vm.alloc_object_with_closure(&header, data)
 }

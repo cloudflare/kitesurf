@@ -14,7 +14,7 @@ use crate::host::HostHooks;
 use crate::value::{ObjectId, StringId, SymbolId, Value};
 
 /// Stack of GC roots with frame markers for RAII scopes.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RootStack {
     values: Vec<Value>,
     frames: Vec<usize>,

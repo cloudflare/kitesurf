@@ -78,6 +78,35 @@ pub(crate) fn to_number(vm: &Vm, value: Value) -> Result<f64, JsError> {
     Err(type_error("cannot convert an object value to a number"))
 }
 
+fn bigint_value(vm: &Vm, value: Value) -> Option<num_bigint::BigInt> {
+    value.as_bigint().and_then(|id| vm.heap.bigint(id).cloned())
+}
+
+fn store_bigint(vm: &mut Vm, big: num_bigint::BigInt) -> Value {
+    let id = vm.heap.alloc_bigint(big);
+    Value::from_bigint(id)
+}
+
+fn bigint_to_f64(big: &num_bigint::BigInt) -> f64 {
+    big.to_string().parse::<f64>().unwrap_or(f64::NAN)
+}
+
+fn bigint_shift(big: &num_bigint::BigInt) -> Result<usize, JsError> {
+    if big.sign() == num_bigint::Sign::Minus {
+        return Err(JsError::new(
+            ErrorKind::RangeError,
+            "BigInt shift count is negative",
+        ));
+    }
+    if *big > num_bigint::BigInt::from(65_536usize) {
+        return Err(JsError::new(
+            ErrorKind::RangeError,
+            "BigInt shift count is too large",
+        ));
+    }
+    Ok(big.to_string().parse::<usize>().unwrap_or(0))
+}
+
 fn parse_number_string(text: &str) -> f64 {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -211,6 +240,9 @@ fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
         return string_eq(vm, a, b);
     }
+    if left.is_bigint() && right.is_bigint() {
+        return bigint_value(vm, left) == bigint_value(vm, right);
+    }
     false
 }
 
@@ -251,6 +283,32 @@ pub(crate) fn loose_eq(vm: &Vm, left: Value, right: Value) -> bool {
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
         return string_eq(vm, a, b);
     }
+    if left.is_bigint() || right.is_bigint() {
+        if left.is_bigint() && right.is_bigint() {
+            return bigint_value(vm, left) == bigint_value(vm, right);
+        }
+        let (big, other) = if left.is_bigint() {
+            (bigint_value(vm, left), right)
+        } else {
+            (bigint_value(vm, right), left)
+        };
+        if let Some(big) = big {
+            if other.is_nullish() {
+                return false;
+            }
+            if other.is_string() {
+                let Some(id) = other.as_string() else {
+                    return false;
+                };
+                let text = vm.heap.strings.to_rust_string_lossy(id);
+                return text.trim().parse::<num_bigint::BigInt>().ok() == Some(big);
+            }
+            if let Ok(number) = to_number(vm, other) {
+                return !number.is_nan() && bigint_to_f64(&big) == number;
+            }
+        }
+        return false;
+    }
     if let Some(a) = primitive_number(vm, left).ok().flatten() {
         if let Some(b) = primitive_number(vm, right).ok().flatten() {
             return a == b;
@@ -288,7 +346,7 @@ pub(crate) fn less_than(vm: &Vm, left: Value, right: Value) -> Result<Option<boo
         return Err(type_error("cannot compare a Symbol value"));
     }
     if left.is_bigint() || right.is_bigint() {
-        return Err(type_error("BigInt comparison is not supported yet"));
+        return bigint_compare(vm, left, right, false);
     }
     let a = to_number(vm, left)?;
     let b = to_number(vm, right)?;
@@ -296,6 +354,45 @@ pub(crate) fn less_than(vm: &Vm, left: Value, right: Value) -> Result<Option<boo
         return Ok(None);
     }
     Ok(Some(a < b))
+}
+
+fn bigint_compare(
+    vm: &Vm,
+    left: Value,
+    right: Value,
+    inclusive: bool,
+) -> Result<Option<bool>, JsError> {
+    if left.is_bigint() && right.is_bigint() {
+        let (Some(a), Some(b)) = (bigint_value(vm, left), bigint_value(vm, right)) else {
+            return Err(type_error("invalid BigInt operand"));
+        };
+        return Ok(Some(if inclusive { a <= b } else { a < b }));
+    }
+    let left_is_big = left.is_bigint();
+    let (big, other) = if left_is_big {
+        (bigint_value(vm, left), right)
+    } else {
+        (bigint_value(vm, right), left)
+    };
+    let Some(big) = big else {
+        return Err(type_error("invalid BigInt operand"));
+    };
+    let number = to_number(vm, other)?;
+    if number.is_nan() {
+        return Ok(None);
+    }
+    let value = bigint_to_f64(&big);
+    Ok(Some(if left_is_big {
+        if inclusive {
+            value <= number
+        } else {
+            value < number
+        }
+    } else if inclusive {
+        number <= value
+    } else {
+        number < value
+    }))
 }
 
 /// Compares two values for `left <= right`; returns `None` for unordered NaN.
@@ -307,7 +404,7 @@ pub(crate) fn less_equal(vm: &Vm, left: Value, right: Value) -> Result<Option<bo
         return Err(type_error("cannot compare a Symbol value"));
     }
     if left.is_bigint() || right.is_bigint() {
-        return Err(type_error("BigInt comparison is not supported yet"));
+        return bigint_compare(vm, left, right, true);
     }
     let a = to_number(vm, left)?;
     let b = to_number(vm, right)?;
@@ -334,6 +431,16 @@ pub(crate) fn add_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) ->
         let id = vm.heap.strings.rope(a, b);
         return OpResult::Value(Value::from_string(id));
     }
+    if left.is_bigint() || right.is_bigint() {
+        let (Some(a), Some(b)) = (bigint_value(vm, left), bigint_value(vm, right)) else {
+            return exception::raise_error(
+                vm,
+                instr_pc,
+                type_error("cannot mix BigInt and other types"),
+            );
+        };
+        return OpResult::Value(store_bigint(vm, a + b));
+    }
     let a = match to_number(vm, left) {
         Ok(number) => number,
         Err(error) => return exception::raise_error(vm, instr_pc, error),
@@ -346,6 +453,16 @@ pub(crate) fn add_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) ->
 }
 
 pub(crate) fn sub_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
+    if left.is_bigint() || right.is_bigint() {
+        let (Some(a), Some(b)) = (bigint_value(vm, left), bigint_value(vm, right)) else {
+            return exception::raise_error(
+                vm,
+                instr_pc,
+                type_error("cannot mix BigInt and other types"),
+            );
+        };
+        return OpResult::Value(store_bigint(vm, a - b));
+    }
     let a = match to_number(vm, left) {
         Ok(number) => number,
         Err(error) => return exception::raise_error(vm, instr_pc, error),
@@ -358,6 +475,16 @@ pub(crate) fn sub_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) ->
 }
 
 pub(crate) fn mul_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
+    if left.is_bigint() || right.is_bigint() {
+        let (Some(a), Some(b)) = (bigint_value(vm, left), bigint_value(vm, right)) else {
+            return exception::raise_error(
+                vm,
+                instr_pc,
+                type_error("cannot mix BigInt and other types"),
+            );
+        };
+        return OpResult::Value(store_bigint(vm, a * b));
+    }
     let a = match to_number(vm, left) {
         Ok(number) => number,
         Err(error) => return exception::raise_error(vm, instr_pc, error),
@@ -370,6 +497,23 @@ pub(crate) fn mul_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) ->
 }
 
 pub(crate) fn div_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
+    if left.is_bigint() || right.is_bigint() {
+        let (Some(a), Some(b)) = (bigint_value(vm, left), bigint_value(vm, right)) else {
+            return exception::raise_error(
+                vm,
+                instr_pc,
+                type_error("cannot mix BigInt and other types"),
+            );
+        };
+        if b == num_bigint::BigInt::from(0) {
+            return exception::raise_error(
+                vm,
+                instr_pc,
+                JsError::new(ErrorKind::RangeError, "division by zero"),
+            );
+        }
+        return OpResult::Value(store_bigint(vm, a / b));
+    }
     let a = match to_number(vm, left) {
         Ok(number) => number,
         Err(error) => return exception::raise_error(vm, instr_pc, error),
@@ -382,6 +526,23 @@ pub(crate) fn div_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) ->
 }
 
 pub(crate) fn mod_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
+    if left.is_bigint() || right.is_bigint() {
+        let (Some(a), Some(b)) = (bigint_value(vm, left), bigint_value(vm, right)) else {
+            return exception::raise_error(
+                vm,
+                instr_pc,
+                type_error("cannot mix BigInt and other types"),
+            );
+        };
+        if b == num_bigint::BigInt::from(0) {
+            return exception::raise_error(
+                vm,
+                instr_pc,
+                JsError::new(ErrorKind::RangeError, "division by zero"),
+            );
+        }
+        return OpResult::Value(store_bigint(vm, a % b));
+    }
     let a = match to_number(vm, left) {
         Ok(number) => number,
         Err(error) => return exception::raise_error(vm, instr_pc, error),
@@ -401,6 +562,37 @@ pub(crate) fn bitwise_slow(
     right: Value,
     instr_pc: u32,
 ) -> OpResult {
+    if left.is_bigint() || right.is_bigint() {
+        let (Some(a), Some(b)) = (bigint_value(vm, left), bigint_value(vm, right)) else {
+            return exception::raise_error(
+                vm,
+                instr_pc,
+                type_error("cannot mix BigInt and other types"),
+            );
+        };
+        use crate::compiler::bytecode::Opcode;
+        let result = match op {
+            Opcode::BitAnd => a & b,
+            Opcode::BitOr => a | b,
+            Opcode::BitXor => a ^ b,
+            Opcode::Shl => match bigint_shift(&b) {
+                Ok(shift) => a << shift,
+                Err(error) => return exception::raise_error(vm, instr_pc, error),
+            },
+            Opcode::Shr => match bigint_shift(&b) {
+                Ok(shift) => a >> shift,
+                Err(error) => return exception::raise_error(vm, instr_pc, error),
+            },
+            _ => {
+                return exception::raise_error(
+                    vm,
+                    instr_pc,
+                    type_error("unsigned shift is not supported for BigInt"),
+                );
+            }
+        };
+        return OpResult::Value(store_bigint(vm, result));
+    }
     let a = match to_int32(vm, left) {
         Ok(value) => value,
         Err(error) => return exception::raise_error(vm, instr_pc, error),
@@ -565,6 +757,7 @@ pub(crate) fn new_regexp_object(
     };
     let index = vm.heap.regexps.alloc_raw(data);
     let mut header = ObjHeader::new(ObjectKind::RegExp);
+    header.proto = vm.intrinsics.regexp_proto;
     header.payload = u64::from(index);
     let id = vm.rooted_alloc_object(SlabClass::Class0, header);
     Ok(id)

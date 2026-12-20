@@ -101,7 +101,7 @@ fn read_own_value(
     overflow: bool,
 ) -> Option<Value> {
     if !overflow {
-        return vm.heap.get_inline(id, offset as u8);
+        return Some(vm.heap.inline_value(id, offset as u8));
     }
     let inline = u16::from(header.inline_cap);
     if offset < inline {
@@ -116,6 +116,68 @@ fn read_own_value(
 fn proto_epoch_matches(vm: &Vm, proto_raw: u32, expected: u32) -> bool {
     let bucket = proto_raw as usize & 15;
     vm.heap.shapes.proto_epoch(bucket) == expected
+}
+
+fn try_fast_get(
+    vm: &Vm,
+    cache: InlineCache,
+    id: ObjectId,
+    shape: ShapeId,
+    proto: Option<ObjectId>,
+) -> Option<Value> {
+    if cache.shape != shape {
+        return None;
+    }
+    match cache.kind() {
+        IcKind::OwnInline if !overflow_slot(&cache) => {
+            Some(vm.heap.inline_value(id, slot_offset(&cache) as u8))
+        }
+        IcKind::ArrayLength if vm.heap.kind_of(id) == ObjectKind::Array => Some(
+            Value::from_number(f64::from(property::array_length(vm, id))),
+        ),
+        IcKind::ProtoConst => fast_proto_get(vm, &cache, proto),
+        _ => None,
+    }
+}
+
+fn fast_proto_get(vm: &Vm, cache: &InlineCache, proto: Option<ObjectId>) -> Option<Value> {
+    let proto_raw = cache.slot_or_pic;
+    if !proto_epoch_matches(vm, proto_raw, cache.aux_meta()) {
+        return None;
+    }
+    let proto_id = ObjectId::from_raw(proto_raw)?;
+    if !proto_in_chain(vm, proto, proto_id) {
+        return None;
+    }
+    let (proto_shape, _) = vm.heap.shape_proto_of(proto_id);
+    if proto_shape == ShapeId::DICT {
+        return None;
+    }
+    let slot = vm.heap.shapes.lookup(proto_shape, cache.atom)?;
+    let header = vm.heap.header(proto_id);
+    read_own_value(
+        vm,
+        proto_id,
+        header,
+        slot.offset,
+        slot.offset >= u16::from(header.inline_cap),
+    )
+}
+
+fn proto_in_chain(vm: &Vm, start: Option<ObjectId>, target: ObjectId) -> bool {
+    let mut current = start;
+    let mut hops = 0u32;
+    while let Some(id) = current {
+        if id == target {
+            return true;
+        }
+        current = vm.heap.header(id).proto;
+        hops += 1;
+        if hops > 64 {
+            break;
+        }
+    }
+    false
 }
 
 fn try_mono_get(vm: &Vm, cache: InlineCache, id: ObjectId, header: ObjHeader) -> Option<Value> {
@@ -136,6 +198,9 @@ fn try_mono_get(vm: &Vm, cache: InlineCache, id: ObjectId, header: ObjHeader) ->
                 return None;
             }
             let proto = ObjectId::from_raw(proto_raw)?;
+            if !proto_in_chain(vm, header.proto, proto) {
+                return None;
+            }
             let proto_header = vm.heap.header(proto);
             if proto_header.shape == ShapeId::DICT {
                 return None;
@@ -167,7 +232,7 @@ fn let_read_inline(vm: &Vm, id: ObjectId, cache: InlineCache) -> Option<Value> {
     if overflow_slot(&cache) {
         return None;
     }
-    vm.heap.get_inline(id, offset as u8)
+    Some(vm.heap.inline_value(id, offset as u8))
 }
 
 fn try_pic_get(
@@ -205,6 +270,9 @@ fn try_pic_get(
                 let Some(proto) = ObjectId::from_raw(proto_raw) else {
                     continue;
                 };
+                if !proto_in_chain(vm, header.proto, proto) {
+                    continue;
+                }
                 let proto_header = vm.heap.header(proto);
                 if proto_header.shape == ShapeId::DICT {
                     continue;
@@ -424,6 +492,10 @@ pub(crate) fn get_prop_ic(
         return OpResult::Value(Value::from_number(f64::from(length)));
     }
     if let Some(id) = obj.as_object() {
+        let (shape, proto) = vm.heap.shape_proto_of(id);
+        if let Some(value) = try_fast_get(vm, cache, id, shape, proto) {
+            return OpResult::Value(value);
+        }
         let header = vm.heap.header(id);
         if header.kind == ObjectKind::Host {
             if cache.kind() != IcKind::HostDirect {

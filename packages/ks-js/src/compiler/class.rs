@@ -109,7 +109,7 @@ impl<'a> Compiler<'a> {
         let ctor_idx = self.push_child_chunk(ctor_chunk)?;
         let payload = ctor_idx as u32 | ((heritage_reg as u32) << 16);
         self.emit_ext(ExtOp::CreateClass, dst as u16, payload, span);
-        let proto_reg = self.alloc_hidden_local(span)?;
+        let proto_reg = self.alloc_temp(span)?;
         self.emit_class_prototype(proto_reg, dst, span)?;
         let result = self.emit_class_ops(&ops, dst, proto_reg, span);
         self.free_temps(mark);

@@ -7,7 +7,7 @@
 use crate::compiler::bytecode::ChunkBody;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ClosureData, ObjectKind, ObjHeader, SlabClass, UpvalueCell};
-use crate::value::{ChunkId, ObjectId, UpvalId, Value};
+use crate::value::{ChunkId, ObjectId, ShapeId, UpvalId, Value};
 
 use super::Vm;
 
@@ -151,12 +151,15 @@ pub(crate) fn create_closure(
         .ok_or_else(|| {
             JsError::new(ErrorKind::InternalError, "closure child index out of range")
         })?;
+    let child_flags = resident_body(vm, child_chunk)?.flags;
     let descriptors = resident_body(vm, child_chunk)?.upvalues.clone();
     let base = vm.enter_roots();
     let mut header = ObjHeader::new(ObjectKind::Closure);
+    header.proto = vm.intrinsics.function_proto;
     header.flags |= crate::heap::FLAG_CALLABLE;
-    let object = vm.heap.alloc_object(SlabClass::Class0, header);
-    vm.heap.roots.push(Value::from_object(object));
+    let object = vm.heap.alloc_object(SlabClass::Class2, header);
+    let object_value = Value::from_object(object);
+    vm.heap.roots.push(object_value);
     let upvalues = resolve_upvalues(vm, frame_index, frame.reg_base, &descriptors);
     let data = ClosureData {
         chunk: Some(child_chunk),
@@ -167,6 +170,12 @@ pub(crate) fn create_closure(
     let mut patched = vm.heap.header(object);
     patched.payload = u64::from(index);
     vm.heap.set_header(object, &patched);
+    let skip_proto = child_flags.has(crate::compiler::bytecode::ChunkFlags::ARROW)
+        || child_flags.has(crate::compiler::bytecode::ChunkFlags::CONSTRUCTOR)
+        || child_flags.has(crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR);
+    if !skip_proto {
+        attach_function_prototype(vm, object, object_value);
+    }
     vm.exit_roots(base);
     Ok(object)
 }
@@ -194,4 +203,50 @@ fn resident_body(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
         .get(chunk)
         .and_then(|entry| entry.as_resident())
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))
+}
+
+fn define_plain_property(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: crate::atom::Atom,
+    value: Value,
+    flags: crate::shape::PropertyFlags,
+) {
+    let header = vm.heap.header(id);
+    let next = vm.heap.shapes.transition(header.shape, atom, flags);
+    if !next.is_dynamic() {
+        return;
+    }
+    let offset = vm
+        .heap
+        .shapes
+        .shape(next)
+        .map(|shape| shape.prop_count().saturating_sub(1))
+        .unwrap_or(0);
+    let mut updated = header;
+    updated.shape = next;
+    vm.heap.set_header(id, &updated);
+    let _ = super::property::write_own_slot(vm, id, offset, value);
+}
+
+fn attach_function_prototype(vm: &mut Vm, closure: ObjectId, closure_value: Value) {
+    let prototype_atom = vm.atoms.intern("prototype");
+    let constructor_atom = vm.atoms.intern("constructor");
+    let mut proto_header = ObjHeader::new(ObjectKind::Ordinary);
+    proto_header.shape = ShapeId::EMPTY;
+    proto_header.proto = vm.intrinsics.object_proto;
+    proto_header.flags |= crate::heap::FLAG_IS_PROTO;
+    let proto_id = vm.heap.alloc_object(SlabClass::Class1, proto_header);
+    let proto_value = Value::from_object(proto_id);
+    vm.heap.roots.push(proto_value);
+    let ctor_flags =
+        crate::shape::PropertyFlags::WRITABLE | crate::shape::PropertyFlags::CONFIGURABLE;
+    define_plain_property(vm, proto_id, constructor_atom, closure_value, ctor_flags);
+    define_plain_property(
+        vm,
+        closure,
+        prototype_atom,
+        proto_value,
+        crate::shape::PropertyFlags::WRITABLE,
+    );
 }

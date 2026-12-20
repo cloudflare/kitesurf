@@ -88,7 +88,7 @@ impl Pending {
 }
 
 /// String storage owning static ASCII ids and GC-managed dynamic strings.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct StringArena {
     pub(crate) dynamic: Arena<JsStringData>,
 }

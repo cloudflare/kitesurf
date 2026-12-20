@@ -195,7 +195,7 @@ impl ElementsKind {
 }
 
 /// Arena of elements buffers indexed by one-based `ElementsId`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ElementsArena {
     slots: Arena<ElementsKind>,
 }

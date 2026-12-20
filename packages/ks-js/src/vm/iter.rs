@@ -12,6 +12,7 @@ use crate::value::{ObjectId, ShapeId, StringId, Value};
 use super::{Vm, ops, property};
 
 /// One live iterator record identified by an internal integer token.
+#[derive(Clone)]
 pub(crate) enum IteratorState {
     Array { target: ObjectId, index: u32 },
     String { id: StringId, index: u32 },
@@ -287,6 +288,7 @@ pub(crate) fn array_from_values(vm: &mut Vm, values: &[Value]) -> Value {
     }
     let mut header = ObjHeader::new(ObjectKind::Array);
     header.shape = ShapeId::DENSE_ARRAY;
+    header.proto = vm.intrinsics.array_proto;
     let base_roots = vm.enter_roots();
     let object = vm.heap.alloc_object(SlabClass::Class0, header);
     vm.root_temp(Value::from_object(object));

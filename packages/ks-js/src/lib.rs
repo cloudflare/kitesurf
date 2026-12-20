@@ -13,10 +13,81 @@ pub mod heap;
 pub mod host;
 pub mod module;
 pub mod parser;
+pub mod realm;
 pub mod shape;
 pub mod string;
 pub mod value;
 pub mod vm;
+
+use crate::realm::RealmSnapshot;
+use crate::vm::Vm;
+
+pub use crate::realm::{Intrinsics, Realm, RealmSnapshot as Snapshot};
+
+/// Default embedder hooks for standalone execution.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultHost;
+
+impl HostHooks<Vm> for DefaultHost {}
+
+/// Script evaluation engine backed by one realm.
+pub struct Engine {
+    realm: Realm,
+    host: DefaultHost,
+}
+
+impl Engine {
+    /// Creates an engine from the shared prebuilt realm snapshot.
+    pub fn new() -> Result<Self, JsError> {
+        let snapshot = RealmSnapshot::shared()?;
+        Ok(Self::from_snapshot(snapshot))
+    }
+
+    /// Creates an engine by cloning a realm snapshot.
+    pub fn from_snapshot(snapshot: &RealmSnapshot) -> Self {
+        Self {
+            realm: snapshot.instantiate(),
+            host: DefaultHost,
+        }
+    }
+
+    /// Evaluates `src` and returns its completion value.
+    pub fn eval_value(&mut self, src: &str) -> Result<Value, JsError> {
+        let Realm { vm, .. } = &mut self.realm;
+        let value = vm.eval_source(src, &mut self.host)?;
+        Ok(value)
+    }
+
+    /// Evaluates `src` and formats its completion value with ECMAScript `ToString`.
+    pub fn eval_script(&mut self, src: &str) -> Result<String, JsError> {
+        let value = self.eval_value(src)?;
+        let text = crate::vm::ops::to_string_value(&mut self.realm.vm, value)?;
+        let Some(id) = text.as_string() else {
+            return Err(JsError::new(
+                crate::error::ErrorKind::TypeError,
+                "result is not a string",
+            ));
+        };
+        Ok(self.realm.vm.heap.strings.to_rust_string_lossy(id))
+    }
+
+    /// Returns the underlying realm.
+    pub fn realm(&self) -> &Realm {
+        &self.realm
+    }
+
+    /// Returns the underlying realm mutably.
+    pub fn realm_mut(&mut self) -> &mut Realm {
+        &mut self.realm
+    }
+}
+
+/// Evaluates `src` in a fresh realm cloned from the shared snapshot.
+pub fn eval_fresh(src: &str) -> Result<String, JsError> {
+    let snapshot = RealmSnapshot::shared()?;
+    let mut engine = Engine::from_snapshot(snapshot);
+    engine.eval_script(src)
+}
 
 pub use atom::{Atom, AtomTable};
 pub use error::{ErrorKind, JsError, Span};

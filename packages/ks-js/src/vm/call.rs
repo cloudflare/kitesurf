@@ -4,6 +4,8 @@
 
 //! In-loop JS call/construct dispatch, native and host calls, and frame teardown.
 
+use smallvec::SmallVec;
+
 use crate::compiler::bytecode::ChunkBody;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, ObjectKind, ObjHeader, SlabClass};
@@ -43,6 +45,14 @@ fn ensure_regs(vm: &mut Vm, length: usize) {
     }
 }
 
+fn restore_regs(vm: &mut Vm, top: usize) {
+    if vm.regs.len() < top {
+        vm.regs.resize(top, Value::UNDEFINED);
+    } else {
+        vm.regs.truncate(top);
+    }
+}
+
 pub(crate) fn create_class(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -62,7 +72,7 @@ pub(crate) fn create_class(
             .get(base + usize::from(heritage_reg as u8))
             .and_then(|value| value.as_object())
     };
-    let proto_atom = vm.atoms.intern("prototype");
+    let proto_atom = vm.atom_prototype;
     let parent_proto = parent.and_then(|parent_id| {
         property::get_property(vm, host, Value::from_object(parent_id), proto_atom)
             .ok()
@@ -70,8 +80,9 @@ pub(crate) fn create_class(
     });
     let mut proto_header = ObjHeader::new(ObjectKind::Ordinary);
     proto_header.shape = ShapeId::EMPTY;
-    proto_header.proto = parent_proto;
-    let proto_id = vm.rooted_alloc_object(SlabClass::Class0, proto_header);
+    proto_header.proto = parent_proto.or(vm.intrinsics.object_proto);
+    proto_header.flags |= crate::heap::FLAG_IS_PROTO;
+    let proto_id = vm.rooted_alloc_object(SlabClass::Class3, proto_header);
     if let Some(parent_id) = parent {
         let mut header = vm.heap.header(ctor);
         header.proto = Some(parent_id);
@@ -110,16 +121,26 @@ pub(crate) fn super_construct(
     let Some(parent_id) = vm.heap.header(frame_closure).proto else {
         return Err(JsError::new(ErrorKind::TypeError, "no super constructor"));
     };
-    let proto_atom = vm.atoms.intern("prototype");
+    let proto_atom = vm.atom_prototype;
     let parent_value = Value::from_object(parent_id);
-    let proto = property::get_property(vm, host, parent_value, proto_atom)
-        .ok()
-        .and_then(|value| value.as_object());
-    let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
-    instance_header.shape = ShapeId::EMPTY;
-    instance_header.proto = proto;
-    let instance_id = vm.rooted_alloc_object(SlabClass::Class0, instance_header);
-    let instance = Value::from_object(instance_id);
+    let bound_this = vm
+        .frames
+        .last()
+        .and_then(|frame| vm.regs.get(frame.reg_base as usize).copied())
+        .filter(|value| value.is_object());
+    let instance = match bound_this {
+        Some(value) => value,
+        None => {
+            let proto = property::get_property(vm, host, parent_value, proto_atom)
+                .ok()
+                .and_then(|value| value.as_object());
+            let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
+            instance_header.shape = ShapeId::EMPTY;
+            instance_header.proto = proto;
+            let id = vm.rooted_alloc_object(SlabClass::Class3, instance_header);
+            Value::from_object(id)
+        }
+    };
     let result = vm.call_value(parent_value, instance, args, host);
     match result {
         Ok(value) if value.is_object() => Ok(value),
@@ -285,9 +306,14 @@ fn push_js_frame(
     }
     if construct {
         flags |= FRAME_IS_CONSTRUCT;
+        let proto_atom = vm.atom_prototype;
+        let proto = property::get_property(vm, host, Value::from_object(callee), proto_atom)
+            .ok()
+            .and_then(|value| value.as_object());
         let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
         instance_header.shape = ShapeId::EMPTY;
-        let instance_id = vm.rooted_alloc_object(SlabClass::Class0, instance_header);
+        instance_header.proto = proto;
+        let instance_id = vm.rooted_alloc_object(SlabClass::Class3, instance_header);
         let instance = Value::from_object(instance_id);
         vm.regs[new_base] = instance;
         cold_idx = vm.cold_frames.len() as u16;
@@ -314,7 +340,6 @@ fn push_js_frame(
         cold_idx,
     });
     vm.active_frames = vm.active_frames.saturating_add(1);
-    let _ = host;
     CallOutcome::Pushed
 }
 
@@ -325,10 +350,14 @@ fn fail_call(vm: &mut Vm, instr_pc: u32, error: JsError) -> CallOutcome {
     }
 }
 
-fn read_call_args(vm: &Vm, caller_base: usize, a: u8, argc: u8) -> Vec<Value> {
+fn read_call_args(vm: &Vm, caller_base: usize, a: u8, argc: u8) -> SmallVec<[Value; 8]> {
     let start = caller_base + usize::from(a) + 2;
     let end = (start + usize::from(argc)).min(vm.regs.len());
-    vm.regs.get(start..end).unwrap_or(&[]).to_vec()
+    let mut args = SmallVec::new();
+    if let Some(slice) = vm.regs.get(start..end) {
+        args.extend_from_slice(slice);
+    }
+    args
 }
 
 fn dispatch_window_call(
@@ -361,7 +390,7 @@ fn dispatch_window_call(
     let args = read_call_args(vm, caller_base, a, argc);
     let result = match header.kind {
         ObjectKind::NativeFn => {
-            let Some(native) = vm.natives.get(header.aux as usize).copied() else {
+            let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
                 let error = JsError::new(ErrorKind::InternalError, "native function is missing");
                 return fail_call(vm, instr_pc, error);
             };
@@ -456,10 +485,13 @@ pub(crate) fn construct_ic(
     }
     let start = caller_base + usize::from(a) + 1;
     let end = (start + usize::from(argc)).min(vm.regs.len());
-    let args = vm.regs.get(start..end).unwrap_or(&[]).to_vec();
+    let mut args: SmallVec<[Value; 8]> = SmallVec::new();
+    if let Some(slice) = vm.regs.get(start..end) {
+        args.extend_from_slice(slice);
+    }
     let result = match header.kind {
         ObjectKind::NativeFn => {
-            let Some(native) = vm.natives.get(header.aux as usize).copied() else {
+            let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
                 let error = JsError::new(ErrorKind::InternalError, "native function is missing");
                 return fail_call(vm, instr_pc, error);
             };
@@ -605,7 +637,7 @@ pub(crate) fn call_value_inner(
     match header.kind {
         ObjectKind::Closure => invoke_closure_frame(vm, host, id, this, args),
         ObjectKind::NativeFn => {
-            let Some(native) = vm.natives.get(header.aux as usize).copied() else {
+            let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
                 return Err(JsError::new(
                     ErrorKind::InternalError,
                     "native function is missing",
@@ -640,7 +672,7 @@ pub(crate) fn construct_value(
     match header.kind {
         ObjectKind::Closure => invoke_closure_construct(vm, host, id, callee, args),
         ObjectKind::NativeFn => {
-            let Some(native) = vm.natives.get(header.aux as usize).copied() else {
+            let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
                 return Err(JsError::new(
                     ErrorKind::InternalError,
                     "native function is missing",
@@ -691,14 +723,14 @@ fn invoke_closure_construct(
                 .has(crate::compiler::bytecode::ChunkFlags::STRICT),
         )
     };
-    let proto_atom = vm.atoms.intern("prototype");
+    let proto_atom = vm.atom_prototype;
     let proto = property::get_property(vm, host, callee_value, proto_atom)
         .ok()
         .and_then(|value| value.as_object());
     let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
     instance_header.shape = ShapeId::EMPTY;
     instance_header.proto = proto;
-    let instance_id = vm.rooted_alloc_object(SlabClass::Class0, instance_header);
+    let instance_id = vm.rooted_alloc_object(SlabClass::Class3, instance_header);
     let instance = Value::from_object(instance_id);
     let base = vm.regs.len();
     vm.regs
@@ -743,7 +775,7 @@ pub(crate) fn pop_frame_for_unwind(vm: &mut Vm) {
     pop_frame_cleanup(vm, frame);
     if let Some(caller) = vm.frames.last().copied() {
         let top = caller_top(vm, caller);
-        vm.regs.truncate(top);
+        restore_regs(vm, top);
     } else {
         vm.regs.clear();
     }
@@ -793,7 +825,7 @@ pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> Retu
         pop_frame_cleanup(vm, frame);
         if let Some(caller) = vm.frames.last().copied() {
             let top = caller_top(vm, caller);
-            vm.regs.truncate(top);
+            restore_regs(vm, top);
         } else {
             vm.regs.clear();
         }
@@ -803,7 +835,7 @@ pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> Retu
         pop_frame_cleanup(vm, frame);
         if let Some(caller) = vm.frames.last().copied() {
             let top = caller_top(vm, caller);
-            vm.regs.truncate(top);
+            restore_regs(vm, top);
         } else {
             vm.regs.clear();
         }
@@ -817,6 +849,6 @@ pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> Retu
     }
     pop_frame_cleanup(vm, frame);
     let top = caller_top(vm, caller);
-    vm.regs.truncate(top);
+    restore_regs(vm, top);
     ReturnOutcome::Resumed
 }

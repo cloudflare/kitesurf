@@ -276,6 +276,7 @@ impl ObjHeader {
 }
 
 /// Owning heap: object slab, element/property arenas, strings, shapes, and GC roots.
+#[derive(Clone)]
 pub struct Heap {
     pub(crate) cells: Vec<[u64; 2]>,
     pub(crate) page_class: Vec<u8>,
@@ -408,10 +409,12 @@ impl Heap {
     }
 
     pub(crate) fn read_header_raw(&self, granule: u32) -> ObjHeader {
-        let word0 = self.get_word(granule, 0);
-        let word1 = self.get_word(granule, 1);
-        let word2 = self.get_word(granule, 2);
-        let word3 = self.get_word(granule, 3);
+        let index = granule as usize;
+        let (word0, word1, word2, word3) = match (self.cells.get(index), self.cells.get(index + 1))
+        {
+            (Some(first), Some(second)) => (first[0], first[1], second[0], second[1]),
+            _ => (0, 0, 0, 0),
+        };
         ObjHeader {
             shape: ShapeId(word0 as u32),
             proto: ObjectId::from_raw((word0 >> 32) as u32),
@@ -434,10 +437,43 @@ impl Heap {
             | (u64::from(header.kind.as_u8()) << 16)
             | (u64::from(header.inline_cap) << 24)
             | (u64::from(header.aux_u32) << 32);
-        self.set_word(granule, 0, word0);
-        self.set_word(granule, 1, word1);
-        self.set_word(granule, 2, header.payload);
-        self.set_word(granule, 3, word3);
+        let index = granule as usize;
+        if let Some(cell) = self.cells.get_mut(index) {
+            cell[0] = word0;
+            cell[1] = word1;
+        }
+        if let Some(cell) = self.cells.get_mut(index + 1) {
+            cell[0] = header.payload;
+            cell[1] = word3;
+        }
+    }
+
+    /// Reads the shape and [[Prototype]] word of `id`.
+    #[inline]
+    pub(crate) fn shape_proto_of(&self, id: ObjectId) -> (ShapeId, Option<ObjectId>) {
+        let word = self.get_word(id.raw(), 0);
+        (
+            ShapeId(word as u32),
+            ObjectId::from_raw((word >> 32) as u32),
+        )
+    }
+
+    /// Reads inline slot `slot` without rechecking the header capacity.
+    #[inline]
+    pub(crate) fn inline_value(&self, id: ObjectId, slot: u8) -> Value {
+        Value(self.get_word(id.raw(), 4 + u32::from(slot)))
+    }
+
+    /// Writes inline slot `slot` without rechecking the header capacity.
+    #[inline]
+    pub(crate) fn set_inline_value(&mut self, id: ObjectId, slot: u8, value: Value) {
+        self.set_word(id.raw(), 4 + u32::from(slot), value.0);
+    }
+
+    /// Reads the elements handle word of `id`.
+    #[inline]
+    pub(crate) fn elements_of(&self, id: ObjectId) -> Option<ElementsId> {
+        ElementsId::from_raw(self.get_word(id.raw(), 1) as u32)
     }
 
     /// Returns the decoded header of `id`.

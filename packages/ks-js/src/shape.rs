@@ -140,7 +140,7 @@ pub const fn inline_slot_count(prop_count: u16) -> u8 {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Transitions {
     None,
     Single {
@@ -152,7 +152,7 @@ enum Transitions {
 }
 
 /// One node of the hidden-class transition tree.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Shape {
     parent: Option<ShapeId>,
     atom: Atom,
@@ -203,7 +203,7 @@ impl Shape {
 }
 
 /// Shape transition tree, cached lookup maps, and prototype-epoch buckets.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ShapeTable {
     shapes: Vec<Shape>,
     proto_epochs: [u32; PROTO_EPOCH_BUCKETS],

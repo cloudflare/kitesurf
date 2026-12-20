@@ -62,7 +62,7 @@ impl Atom {
 }
 
 /// String interner shared by the parser, compiler, and VM.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct AtomTable {
     entries: Vec<Box<str>>,
     lookup: HashMap<Box<str>, Atom, FxBuildHasher>,
