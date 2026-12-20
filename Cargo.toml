@@ -20,6 +20,7 @@
 resolver = "2"
 members = [
   "packages/core",
+  "packages/ks-js",
   "packages/renderer-core",
   "packages/scene-host-wasm",
   "scripts/wasm-bindgen",
