@@ -7,6 +7,7 @@
 mod extra;
 mod format;
 mod from;
+mod from_async;
 mod generic;
 mod ops;
 
@@ -29,9 +30,9 @@ use crate::value::{ElementsId, ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{Vm, get_element, get_property, set_property};
 use from::{array_from, array_of};
 use generic::{
-    array_length_writable, construct_species, create_data_property_or_throw, define_values,
-    delete_at, dense_mutable, elements_have_holes, has_at, index_atom, is_callable, is_constructor,
-    proto_range_clear, put_at, species_info, to_object,
+    array_length_writable, coerce_callback_this, construct_species, create_data_property_or_throw,
+    define_values, delete_at, dense_mutable, elements_have_holes, has_at, index_atom, is_callable,
+    is_constructor, proto_range_clear, put_at, species_info, to_object,
 };
 
 const SYMBOL_CONCAT_SPREADABLE: SymbolId = SYMBOL_IS_CONCAT_SPREADABLE;
@@ -110,6 +111,7 @@ fn install_array(
     method(vm, host, ctor_value, "isArray", array_is_array);
     method(vm, host, ctor_value, "from", array_from);
     method(vm, host, ctor_value, "of", array_of);
+    from_async::install(vm, host, ctor_value);
 
     let proto_value = Value::from_object(array_proto);
     let constructor_atom = vm.atoms.intern("constructor");
@@ -348,6 +350,22 @@ pub(super) fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value
     to_length(vm, value)
 }
 
+/// Returns a closure's parameter count when it has no own `length` property.
+pub(super) fn function_param_count(vm: &Vm, value: Value) -> Option<u32> {
+    let id = value.as_object()?;
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Closure {
+        return None;
+    }
+    let chunk = vm
+        .heap
+        .closures
+        .get_raw(header.payload as u32)
+        .and_then(|data| data.chunk)?;
+    let body = vm.chunks.get(chunk).and_then(|entry| entry.as_resident())?;
+    Some(u32::from(body.param_count))
+}
+
 fn length_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<Value> {
     if target.is_nullish() {
         return Err(err(
@@ -373,6 +391,13 @@ fn length_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<V
         return Ok(Value::from_number(f64::from(vm.heap.strings.len(id))));
     }
     let atom = vm.atoms.intern("length");
+    if let Some(id) = target.as_object()
+        && vm.heap.header(id).kind == ObjectKind::Closure
+        && crate::builtins::object::own_entry(vm, id, atom).is_none()
+        && let Some(length) = function_param_count(vm, target)
+    {
+        return Ok(Value::from_number(f64::from(length)));
+    }
     get_property(vm, host, target, atom)
 }
 
@@ -412,30 +437,14 @@ pub(super) fn write_length(
         }
         let length = length as u32;
         let header = vm.heap.header(id);
-        if let Some(elements) = header.elements
-            && let Some(kind) = vm.heap.elements.get_mut(elements)
-        {
-            match kind {
-                ElementsKind::PackedI32(data) => data.resize(length as usize, 0),
-                ElementsKind::PackedF64(data) => data.resize(length as usize, 0.0),
-                ElementsKind::PackedValues(data) => data.resize(length as usize, Value::EMPTY),
-                ElementsKind::Sparse(map) => map.retain(|key, _| *key < length),
-                ElementsKind::Empty => {
-                    if length > 0 {
-                        let holes = vm.heap.alloc_elements(ElementsKind::PackedValues(vec![
-                            Value::EMPTY;
-                            length as usize
-                        ]));
-                        let mut header = vm.heap.header(id);
-                        header.elements = Some(holes);
-                        vm.heap.set_header(id, &header);
-                    }
-                    return Ok(());
-                }
-            }
-            return Ok(());
-        }
-        if length > 0 {
+        let needs_holes = match header.elements {
+            Some(elements) => match vm.heap.elements.get_mut(elements) {
+                Some(kind) => resize_array_kind(kind, length),
+                None => length > 0,
+            },
+            None => length > 0,
+        };
+        if needs_holes {
             let holes = vm.heap.alloc_elements(ElementsKind::PackedValues(vec![
                 Value::EMPTY;
                 length as usize
@@ -444,6 +453,13 @@ pub(super) fn write_length(
             header.elements = Some(holes);
             vm.heap.set_header(id, &header);
         }
+        let header = vm.heap.header(id);
+        if header.shape == ShapeId::DICT
+            && let Some(dict) = vm.heap.dicts.get_raw_mut(header.aux)
+            && let Some(entry) = dict.get_mut(atom)
+        {
+            entry.value = Value::from_number(f64::from(length));
+        }
         return Ok(());
     }
     let value = Value::from_number(length as f64);
@@ -451,6 +467,42 @@ pub(super) fn write_length(
         return Ok(());
     }
     Err(err(ErrorKind::TypeError, "cannot set array length"))
+}
+
+fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> bool {
+    match kind {
+        ElementsKind::PackedI32(data) => {
+            if length as usize <= data.len() {
+                data.truncate(length as usize);
+            } else {
+                kind.promote_to_values();
+                if let ElementsKind::PackedValues(values) = kind {
+                    values.resize(length as usize, Value::EMPTY);
+                }
+            }
+            false
+        }
+        ElementsKind::PackedF64(data) => {
+            if length as usize <= data.len() {
+                data.truncate(length as usize);
+            } else {
+                kind.promote_to_values();
+                if let ElementsKind::PackedValues(values) = kind {
+                    values.resize(length as usize, Value::EMPTY);
+                }
+            }
+            false
+        }
+        ElementsKind::PackedValues(data) => {
+            data.resize(length as usize, Value::EMPTY);
+            false
+        }
+        ElementsKind::Sparse(map) => {
+            map.retain(|key, _| *key < length);
+            false
+        }
+        ElementsKind::Empty => length > 0,
+    }
 }
 
 pub(super) fn get_at(
@@ -685,7 +737,8 @@ fn array_unshift(
             && let Some(id) = this.as_object().filter(|&id| dense_mutable(vm, id))
         {
             let len = array_len(vm, id);
-            if proto_range_clear(vm, id, len, count32)
+            if let Some(total) = len.checked_add(count32)
+                && proto_range_clear(vm, id, 0, total)
                 && let Some(elements) = ensure_elements(vm, id)
                 && let Some(kind) = vm.heap.elements.get_mut(elements)
                 && let Some(len) = array_ops::unshift_dense(kind, args)
@@ -755,48 +808,39 @@ pub(super) fn array_reverse(
         let middle = len / 2;
         while lower < middle {
             let upper = len - 1 - lower;
-            let low_has = has_at(vm, host, this, lower)?;
-            let high_has = has_at(vm, host, this, upper)?;
-            swap_positions(vm, host, this, lower, low_has, upper, high_has)?;
+            let low = if has_at(vm, host, this, lower)? {
+                let value = get_at(vm, host, this, lower)?;
+                vm.root_temp(value);
+                Some(value)
+            } else {
+                None
+            };
+            let high = if has_at(vm, host, this, upper)? {
+                let value = get_at(vm, host, this, upper)?;
+                vm.root_temp(value);
+                Some(value)
+            } else {
+                None
+            };
+            match (low, high) {
+                (Some(low), Some(high)) => {
+                    put_at(vm, host, this, lower, high)?;
+                    put_at(vm, host, this, upper, low)?;
+                }
+                (Some(low), None) => {
+                    delete_at(vm, host, this, lower)?;
+                    put_at(vm, host, this, upper, low)?;
+                }
+                (None, Some(high)) => {
+                    put_at(vm, host, this, lower, high)?;
+                    delete_at(vm, host, this, upper)?;
+                }
+                (None, None) => {}
+            }
             lower += 1;
         }
         Ok(this)
     })
-}
-
-fn swap_positions(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    lower: u64,
-    low_has: bool,
-    upper: u64,
-    high_has: bool,
-) -> R<()> {
-    match (low_has, high_has) {
-        (true, true) => {
-            let low = get_at(vm, host, target, lower)?;
-            vm.root_temp(low);
-            let high = get_at(vm, host, target, upper)?;
-            vm.root_temp(high);
-            put_at(vm, host, target, upper, low)?;
-            put_at(vm, host, target, lower, high)?;
-        }
-        (true, false) => {
-            let low = get_at(vm, host, target, lower)?;
-            vm.root_temp(low);
-            put_at(vm, host, target, upper, low)?;
-            delete_at(vm, host, target, lower)?;
-        }
-        (false, true) => {
-            let high = get_at(vm, host, target, upper)?;
-            vm.root_temp(high);
-            put_at(vm, host, target, lower, high)?;
-            delete_at(vm, host, target, upper)?;
-        }
-        (false, false) => {}
-    }
-    Ok(())
 }
 
 fn array_fill(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {

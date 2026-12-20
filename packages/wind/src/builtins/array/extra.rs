@@ -122,6 +122,7 @@ fn find_match(
     let value = get_at(vm, host, this, index)?;
     vm.root_temp(value);
     let key = index_key(index);
+    let this_arg = coerce_callback_this(vm, host, callback, this_arg)?;
     let result = vm.call_value(callback, this_arg, &[value, key, this], host)?;
     if to_bool(vm, result) {
         return Ok(Some(value));
@@ -207,6 +208,7 @@ fn invoke_callback(
     index: u64,
 ) -> R<Value> {
     let key = index_key(index);
+    let this_arg = coerce_callback_this(vm, host, callback, this_arg)?;
     vm.call_value(callback, this_arg, &[value, key, this], host)
 }
 
@@ -444,7 +446,8 @@ fn array_reduce(
                 let value = get_at(vm, host, this, cursor)?;
                 vm.root_temp(value);
                 let key = index_key(cursor);
-                acc = vm.call_value(callback, Value::UNDEFINED, &[acc, value, key, this], host)?;
+                let this_arg = coerce_callback_this(vm, host, callback, Value::UNDEFINED)?;
+                acc = vm.call_value(callback, this_arg, &[acc, value, key, this], host)?;
                 vm.root_temp(acc);
             }
             cursor += 1;
@@ -474,7 +477,8 @@ fn array_reduce_right(
                 let value = get_at(vm, host, this, cursor)?;
                 vm.root_temp(value);
                 let key = index_key(cursor);
-                acc = vm.call_value(callback, Value::UNDEFINED, &[acc, value, key, this], host)?;
+                let this_arg = coerce_callback_this(vm, host, callback, Value::UNDEFINED)?;
+                acc = vm.call_value(callback, this_arg, &[acc, value, key, this], host)?;
                 vm.root_temp(acc);
             }
         }

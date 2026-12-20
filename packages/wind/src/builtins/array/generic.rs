@@ -10,6 +10,7 @@ use crate::builtins::object::{define_data, get_global, own_entry};
 use crate::builtins::proxy;
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::{R, array_len, ensure_elements, err, fresh_object};
+use crate::compiler::bytecode::ChunkFlags;
 use crate::error::ErrorKind;
 use crate::heap::{ElementsKind, FLAG_CTOR, FLAG_FROZEN, FLAG_SEALED, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHooks, PropDesc};
@@ -18,6 +19,52 @@ use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, construct_value_inner, get_property};
 
 use super::index_key;
+
+/// Applies the sloppy-mode `this` coercion of `OrdinaryCallBindThis` to a
+/// callback invoked by an Array builtin.
+pub(super) fn coerce_callback_this(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callback: Value,
+    this_arg: Value,
+) -> R<Value> {
+    let Some(id) = callback.as_object() else {
+        return Ok(this_arg);
+    };
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Closure {
+        return Ok(this_arg);
+    }
+    let strict = vm
+        .heap
+        .closures
+        .get_raw(header.payload as u32)
+        .and_then(|data| data.chunk)
+        .and_then(|chunk| {
+            vm.chunks
+                .get(chunk)
+                .and_then(|entry| entry.as_resident())
+                .map(|body| body.flags.has(ChunkFlags::STRICT))
+        })
+        .unwrap_or(false);
+    if strict {
+        return Ok(this_arg);
+    }
+    if this_arg.is_nullish() {
+        return Ok(vm
+            .global_object
+            .map_or(Value::UNDEFINED, Value::from_object));
+    }
+    if this_arg.is_object() {
+        return Ok(this_arg);
+    }
+    let boxed = crate::builtins::number::box_primitive(vm, host, this_arg)?;
+    Ok(if boxed.is_undefined() {
+        this_arg
+    } else {
+        boxed
+    })
+}
 
 /// Returns true when `value` is callable, unwrapping live proxies.
 /// Mirrors `vm::property::is_callable`, which is not reachable from builtins.
@@ -58,6 +105,35 @@ pub(super) fn is_constructor(vm: &Vm, value: Value) -> bool {
             };
             id = target;
             continue;
+        }
+        if header.kind == ObjectKind::Closure {
+            let Some(data) = vm.heap.closures.get_raw(header.payload as u32) else {
+                return false;
+            };
+            let Some(chunk) = data.chunk else {
+                return false;
+            };
+            let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
+                return false;
+            };
+            if body.flags.has(ChunkFlags::ARROW)
+                || body.flags.has(ChunkFlags::GENERATOR)
+                || body.flags.has(ChunkFlags::ASYNC)
+            {
+                return false;
+            }
+            const BOUND_CHUNK_FLAG: u16 = 1 << 15;
+            if body.flags.0 & BOUND_CHUNK_FLAG != 0 {
+                let Some(upval) = data.upvalues.first().copied() else {
+                    return false;
+                };
+                let Some(target) = vm.heap.upvalues.get_raw(upval.raw()).map(|cell| cell.value)
+                else {
+                    return false;
+                };
+                return is_constructor(vm, target);
+            }
+            return true;
         }
         return match header.kind {
             ObjectKind::Closure => true,
@@ -283,6 +359,31 @@ fn proto_set_chain(
     Ok(false)
 }
 
+fn bump_dict_array_length(vm: &mut Vm, id: ObjectId, index: u64) {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Array || header.shape != ShapeId::DICT {
+        return;
+    }
+    let atom = vm.atoms.intern("length");
+    let Some(dict) = vm.heap.dicts.get_raw_mut(header.aux) else {
+        return;
+    };
+    let Some(entry) = dict.get_mut(atom) else {
+        return;
+    };
+    if entry.flags.is_accessor() || !entry.flags.is_writable() {
+        return;
+    }
+    let current = entry
+        .value
+        .as_f64()
+        .or_else(|| entry.value.as_i32().map(f64::from))
+        .unwrap_or(0.0);
+    if index as f64 >= current {
+        entry.value = Value::from_number((index + 1) as f64);
+    }
+}
+
 /// Returns whether an array's `length` property is currently writable.
 pub(super) fn array_length_writable(vm: &mut Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
@@ -420,6 +521,7 @@ pub(super) fn put_at(
             && let Some(elements) = ensure_elements(vm, id)
         {
             vm.heap.elements.set_elem(elements, slot, value);
+            bump_dict_array_length(vm, id, index);
             return Ok(());
         }
     }
@@ -525,6 +627,7 @@ pub(super) fn create_data_property_or_throw(
         define_data(vm, id, atom, value, PropertyFlags::DEFAULT)?
     };
     if defined {
+        bump_dict_array_length(vm, id, index);
         return Ok(());
     }
     Err(err(
@@ -552,6 +655,11 @@ pub(super) fn species_info(
     }
     let constructor_atom = vm.atoms.intern("constructor");
     let mut ctor = get_property(vm, host, original, constructor_atom)?;
+    if crate::builtins::object::get_global(vm, "Array")
+        .is_some_and(|array| array.to_bits() == ctor.to_bits())
+    {
+        return Ok(Species::Array);
+    }
     if ctor.is_object() {
         let species_atom = Atom::from_symbol(SYMBOL_SPECIES);
         ctor = get_property(vm, host, ctor, species_atom)?;

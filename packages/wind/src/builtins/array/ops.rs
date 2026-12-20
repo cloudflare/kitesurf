@@ -383,10 +383,10 @@ pub(super) fn sort(
         vm.root_temp(this);
         let comparator = arg(args, 0);
         vm.root_temp(comparator);
-        let _ = length_of(vm, host, this)?;
         if !comparator.is_undefined() && !is_callable(vm, comparator) {
             return Err(err(ErrorKind::TypeError, "comparator is not a function"));
         }
+        let _ = length_of(vm, host, this)?;
         sort_array_like(vm, host, this, comparator)?;
         Ok(this)
     })
@@ -453,7 +453,8 @@ fn compare_sort(
     left: Value,
     right: Value,
 ) -> R<Ordering> {
-    let result = vm.call_value(comparator, Value::UNDEFINED, &[left, right], host)?;
+    let this_arg = coerce_callback_this(vm, host, comparator, Value::UNDEFINED)?;
+    let result = vm.call_value(comparator, this_arg, &[left, right], host)?;
     let number = to_num(vm, result)?;
     if number.is_nan() || number == 0.0 {
         return Ok(Ordering::Equal);

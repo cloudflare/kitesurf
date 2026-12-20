@@ -94,12 +94,21 @@ pub(super) fn array_from(
     })
 }
 
-fn close_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value) {
+fn close_iterator(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iterator: Value,
+    error: &crate::error::JsError,
+) {
+    let thrown = vm.take_thrown_value(error);
     let return_atom = vm.atoms.intern("return");
     if let Ok(method) = get_property(vm, host, iterator, return_atom)
         && is_callable(vm, method)
     {
         let _ = vm.call_value(method, iterator, &[], host);
+    }
+    if let Some(value) = thrown {
+        vm.record_thrown_value(error.clone(), value);
     }
 }
 
@@ -152,13 +161,13 @@ fn from_iterable(
         let mapped = match map_argument(vm, host, mapfn, this_arg, value, index) {
             Ok(value) => value,
             Err(error) => {
-                close_iterator(vm, host, iterator);
+                close_iterator(vm, host, iterator, &error);
                 return Err(error);
             }
         };
         vm.root_temp(mapped);
         if let Err(error) = create_data_property_or_throw(vm, host, target, index, mapped) {
-            close_iterator(vm, host, iterator);
+            close_iterator(vm, host, iterator, &error);
             return Err(error);
         }
         index = index
@@ -207,5 +216,6 @@ fn map_argument(
         return Ok(value);
     }
     let key = index_key(index);
+    let this_arg = coerce_callback_this(vm, host, mapfn, this_arg)?;
     vm.call_value(mapfn, this_arg, &[value, key], host)
 }
