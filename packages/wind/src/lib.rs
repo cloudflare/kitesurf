@@ -119,3 +119,50 @@ pub use value::{
     BigIntId, ChunkId, DictId, ElementsId, ObjectId, OverflowId, ShapeId, StringId, SymbolId,
     UpvalId, Value,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_to_primitive_operators_and_result_formatting() {
+        assert_eq!(
+            eval_fresh("\"x\" + { toString() { return \"y\"; } }").expect("concat"),
+            "xy"
+        );
+        assert_eq!(
+            eval_fresh("({ valueOf() { return 3; } }) * 2").expect("multiply"),
+            "6"
+        );
+        assert_eq!(eval_fresh("[1, 2] < [3]").expect("relational"), "true");
+        assert_eq!(
+            eval_fresh("({ valueOf() { return 1; } }) == 1").expect("loose eq"),
+            "true"
+        );
+        assert_eq!(
+            eval_fresh("({ [Symbol.toPrimitive](h) { return h; } }) + \"!\"").expect("exotic"),
+            "default!"
+        );
+        assert_eq!(eval_fresh("[1, 2]").expect("array result"), "1,2");
+    }
+
+    #[test]
+    fn ic_subclass_method_override_rejects_stale_proto_cache() {
+        let source = "class B { m() { return 1; } } class C extends B { m() { return 2; } } \
+            function call(x) { return x.m(); } \
+            String([call(new B()), call(new C()), call(new B()), call(new C())])";
+        assert_eq!(eval_fresh(source).expect("subclass override"), "1,2,1,2");
+    }
+
+    #[test]
+    fn bigint_pow_and_negative_shifts() {
+        assert_eq!(
+            eval_fresh("[2n ** 10n, 1n << -1n, 1n >> -1n]").expect("bigint ops"),
+            "1024,0,2"
+        );
+        assert_eq!(
+            eval_fresh("1n + 1").expect_err("mixed add").kind,
+            ErrorKind::TypeError
+        );
+    }
+}

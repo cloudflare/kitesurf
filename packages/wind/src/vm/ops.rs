@@ -5,12 +5,17 @@
 //! ECMAScript conversions, arithmetic slow paths, equality, and ordering.
 
 use crate::atom::Atom;
+use crate::builtins::object::is_callable;
+use crate::builtins::symbol::SYMBOL_TO_PRIMITIVE;
+use crate::builtins::{bigint_ops, number_ops};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, ObjectKind, ObjHeader, RegExpData, SlabClass};
 use crate::host::HostHooks;
 use crate::value::{ChunkId, StringId, Value};
 
 use super::{OpResult, Vm, exception, property};
+
+use num_bigint::BigInt;
 
 /// Returns the boolean coercion of `value`.
 #[inline]
@@ -47,8 +52,73 @@ fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrimitiveHint {
+    Default,
+    Number,
+    String,
+}
+
+impl PrimitiveHint {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Number => "number",
+            Self::String => "string",
+        }
+    }
+}
+
+/// Applies ECMAScript ToPrimitive to `value` with the given preferred type.
+fn to_primitive(vm: &mut Vm, value: Value, hint: PrimitiveHint) -> Result<Value, JsError> {
+    if !value.is_object() {
+        return Ok(value);
+    }
+    let base = vm.enter_roots();
+    vm.root_temp(value);
+    let result = to_primitive_object(vm, value, hint);
+    vm.exit_roots(base);
+    result
+}
+
+fn to_primitive_object(vm: &mut Vm, value: Value, hint: PrimitiveHint) -> Result<Value, JsError> {
+    let mut host = crate::DefaultHost;
+    let exotic_key = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
+    let exotic = property::get_property(vm, &mut host, value, exotic_key)?;
+    if !exotic.is_nullish() {
+        if !is_callable(vm, exotic) {
+            return Err(type_error("toPrimitive is not a function"));
+        }
+        let hint_value = crate::builtins::sval(vm, hint.text());
+        let result = vm.call_value(exotic, value, &[hint_value], &mut host)?;
+        if !result.is_object() {
+            return Ok(result);
+        }
+        return Err(type_error("Cannot convert object to primitive value"));
+    }
+    let order = if hint == PrimitiveHint::String {
+        ["toString", "valueOf"]
+    } else {
+        ["valueOf", "toString"]
+    };
+    for name in order {
+        let atom = vm.atoms.intern(name);
+        let method = property::get_property(vm, &mut host, value, atom)?;
+        if is_callable(vm, method) {
+            let result = vm.call_value(method, value, &[], &mut host)?;
+            if !result.is_object() {
+                return Ok(result);
+            }
+        }
+    }
+    Err(type_error("Cannot convert object to primitive value"))
+}
+
 /// Converts `value` to an IEEE 754 number.
-pub(crate) fn to_number(vm: &Vm, value: Value) -> Result<f64, JsError> {
+pub(crate) fn to_number(vm: &mut Vm, value: Value) -> Result<f64, JsError> {
+    if value.is_object() {
+        return crate::builtins::to_num(vm, value);
+    }
     if value.is_f64() {
         return Ok(value.as_f64_unchecked());
     }
@@ -69,9 +139,8 @@ pub(crate) fn to_number(vm: &Vm, value: Value) -> Result<f64, JsError> {
         return Ok(f64::NAN);
     }
     if let Some(id) = value.as_string() {
-        return Ok(parse_number_string(
-            &vm.heap.strings.to_rust_string_lossy(id),
-        ));
+        let text = vm.heap.strings.to_rust_string_lossy(id);
+        return Ok(number_ops::string_to_number(&text));
     }
     if value.is_symbol() {
         return Err(type_error("cannot convert a Symbol value to a number"));
@@ -82,50 +151,28 @@ pub(crate) fn to_number(vm: &Vm, value: Value) -> Result<f64, JsError> {
     Err(type_error("cannot convert an object value to a number"))
 }
 
-fn bigint_value(vm: &Vm, value: Value) -> Option<num_bigint::BigInt> {
+fn bigint_value(vm: &Vm, value: Value) -> Option<BigInt> {
     value.as_bigint().and_then(|id| vm.heap.bigint(id).cloned())
 }
 
-fn store_bigint(vm: &mut Vm, big: num_bigint::BigInt) -> Value {
+fn bigint_pair(vm: &Vm, left: Value, right: Value) -> Option<(BigInt, BigInt)> {
+    Some((bigint_value(vm, left)?, bigint_value(vm, right)?))
+}
+
+fn store_bigint(vm: &mut Vm, big: BigInt) -> Value {
     let id = vm.heap.alloc_bigint(big);
     Value::from_bigint(id)
 }
 
-fn bigint_to_f64(big: &num_bigint::BigInt) -> f64 {
-    big.to_string().parse::<f64>().unwrap_or(f64::NAN)
-}
-
-fn bigint_shift(big: &num_bigint::BigInt) -> Result<usize, JsError> {
-    if big.sign() == num_bigint::Sign::Minus {
-        return Err(JsError::new(
-            ErrorKind::RangeError,
-            "BigInt shift count is negative",
-        ));
+fn bigint_result(vm: &mut Vm, instr_pc: u32, result: Result<BigInt, JsError>) -> OpResult {
+    match result {
+        Ok(value) => OpResult::Value(store_bigint(vm, value)),
+        Err(error) => exception::raise_error(vm, instr_pc, error),
     }
-    if *big > num_bigint::BigInt::from(65_536usize) {
-        return Err(JsError::new(
-            ErrorKind::RangeError,
-            "BigInt shift count is too large",
-        ));
-    }
-    Ok(big.to_string().parse::<usize>().unwrap_or(0))
-}
-
-fn parse_number_string(text: &str) -> f64 {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return 0.0;
-    }
-    match trimmed {
-        "Infinity" | "+Infinity" => return f64::INFINITY,
-        "-Infinity" => return f64::NEG_INFINITY,
-        _ => {}
-    }
-    trimmed.parse::<f64>().unwrap_or(f64::NAN)
 }
 
 /// Converts `value` to a signed 32-bit integer per ECMAScript ToInt32.
-pub(crate) fn to_int32(vm: &Vm, value: Value) -> Result<i32, JsError> {
+pub(crate) fn to_int32(vm: &mut Vm, value: Value) -> Result<i32, JsError> {
     if let Some(int) = value.as_i32() {
         return Ok(int);
     }
@@ -142,6 +189,10 @@ pub(crate) fn to_int32(vm: &Vm, value: Value) -> Result<i32, JsError> {
 pub(crate) fn to_string_value(vm: &mut Vm, value: Value) -> Result<Value, JsError> {
     if value.is_string() {
         return Ok(value);
+    }
+    if value.is_object() {
+        let id = crate::builtins::to_str(vm, value)?;
+        return Ok(Value::from_string(id));
     }
     if value.is_undefined() {
         return Ok(Value::from_string(
@@ -250,118 +301,135 @@ fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {
     false
 }
 
-fn primitive_number(vm: &Vm, value: Value) -> Result<Option<f64>, JsError> {
-    if value.is_number() {
-        return Ok(value.as_f64());
+fn loose_bigint_eq(vm: &mut Vm, left: Value, right: Value) -> bool {
+    if left.is_bigint() && right.is_bigint() {
+        return bigint_value(vm, left) == bigint_value(vm, right);
     }
-    if value.is_null() {
-        return Ok(Some(0.0));
+    let (big, other) = if left.is_bigint() {
+        (bigint_value(vm, left), right)
+    } else {
+        (bigint_value(vm, right), left)
+    };
+    let Some(big) = big else {
+        return false;
+    };
+    if other.is_string() {
+        let Some(id) = other.as_string() else {
+            return false;
+        };
+        let text = vm.heap.strings.to_rust_string_lossy(id);
+        return bigint_ops::from_str_ecma(&text) == Some(big);
     }
-    if value.is_undefined() {
-        return Ok(Some(f64::NAN));
+    match to_number(vm, other) {
+        Ok(number) => !number.is_nan() && bigint_ops::to_f64(&big) == number,
+        Err(_) => false,
     }
-    if value.is_bool() {
-        return Ok(Some(if value.to_bits() == Value::TRUE.to_bits() {
-            1.0
-        } else {
-            0.0
-        }));
-    }
-    if value.is_string() {
-        return to_number(vm, value).map(Some);
-    }
-    Ok(None)
 }
 
 /// Loose equality (`==`).
-pub(crate) fn loose_eq(vm: &Vm, left: Value, right: Value) -> bool {
+pub(crate) fn loose_eq(vm: &mut Vm, left: Value, right: Value) -> bool {
     if left.to_bits() == right.to_bits() {
         return strict_eq(vm, left, right);
     }
-    if left.is_nullish() && right.is_nullish() {
-        return true;
+    if left.is_nullish() || right.is_nullish() {
+        return left.is_nullish() && right.is_nullish();
     }
     if left.is_number() && right.is_number() {
         return strict_eq(vm, left, right);
+    }
+    if left.is_object() {
+        return match to_primitive(vm, left, PrimitiveHint::Default) {
+            Ok(primitive) => loose_eq(vm, primitive, right),
+            Err(_) => false,
+        };
+    }
+    if right.is_object() {
+        return match to_primitive(vm, right, PrimitiveHint::Default) {
+            Ok(primitive) => loose_eq(vm, left, primitive),
+            Err(_) => false,
+        };
+    }
+    if let Some(flag) = left.as_bool() {
+        let number = Value::from_number(if flag { 1.0 } else { 0.0 });
+        return loose_eq(vm, number, right);
+    }
+    if let Some(flag) = right.as_bool() {
+        let number = Value::from_number(if flag { 1.0 } else { 0.0 });
+        return loose_eq(vm, left, number);
+    }
+    if left.is_symbol() || right.is_symbol() {
+        return false;
     }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
         return string_eq(vm, a, b);
     }
     if left.is_bigint() || right.is_bigint() {
-        if left.is_bigint() && right.is_bigint() {
-            return bigint_value(vm, left) == bigint_value(vm, right);
-        }
-        let (big, other) = if left.is_bigint() {
-            (bigint_value(vm, left), right)
-        } else {
-            (bigint_value(vm, right), left)
-        };
-        if let Some(big) = big {
-            if other.is_nullish() {
-                return false;
-            }
-            if other.is_string() {
-                let Some(id) = other.as_string() else {
-                    return false;
-                };
-                let text = vm.heap.strings.to_rust_string_lossy(id);
-                return text.trim().parse::<num_bigint::BigInt>().ok() == Some(big);
-            }
-            if let Ok(number) = to_number(vm, other) {
-                return !number.is_nan() && bigint_to_f64(&big) == number;
-            }
-        }
-        return false;
+        return loose_bigint_eq(vm, left, right);
     }
-    if let Some(a) = primitive_number(vm, left).ok().flatten() {
-        if let Some(b) = primitive_number(vm, right).ok().flatten() {
-            return a == b;
-        }
-        if right.is_object() && left.is_nullish() {
+    let (number, id) = if let Some(number) = left.as_f64() {
+        let Some(id) = right.as_string() else {
             return false;
-        }
-        if let Ok(b) = to_number(vm, right) {
-            return a == b;
-        }
-    }
-    if let Some(b) = primitive_number(vm, right).ok().flatten()
-        && let Ok(a) = to_number(vm, left)
-    {
-        return a == b;
-    }
-    false
+        };
+        (number, id)
+    } else {
+        let Some(number) = right.as_f64() else {
+            return false;
+        };
+        let Some(id) = left.as_string() else {
+            return false;
+        };
+        (number, id)
+    };
+    let text = vm.heap.strings.to_rust_string_lossy(id);
+    number == number_ops::string_to_number(&text)
 }
 
-fn string_compare(vm: &Vm, left: StringId, right: StringId) -> Option<std::cmp::Ordering> {
+fn string_compare(vm: &Vm, left: StringId, right: StringId) -> std::cmp::Ordering {
     if left == right {
-        return Some(std::cmp::Ordering::Equal);
+        return std::cmp::Ordering::Equal;
     }
     let a = vm.heap.strings.code_units(left);
     let b = vm.heap.strings.code_units(right);
-    Some(a.cmp(&b))
+    a.cmp(&b)
 }
 
 /// Compares two values for `left < right`; returns `None` for unordered NaN.
-pub(crate) fn less_than(vm: &Vm, left: Value, right: Value) -> Result<Option<bool>, JsError> {
+pub(crate) fn less_than(vm: &mut Vm, left: Value, right: Value) -> Result<Option<bool>, JsError> {
+    compare_order(vm, left, right, false)
+}
+
+fn compare_order(
+    vm: &mut Vm,
+    left: Value,
+    right: Value,
+    inclusive: bool,
+) -> Result<Option<bool>, JsError> {
+    let left = to_primitive(vm, left, PrimitiveHint::Number)?;
+    let right = to_primitive(vm, right, PrimitiveHint::Number)?;
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        return Ok(string_compare(vm, a, b).map(|order| order.is_lt()));
+        let order = string_compare(vm, a, b);
+        return Ok(Some(if inclusive {
+            order.is_le()
+        } else {
+            order.is_lt()
+        }));
     }
     if left.is_symbol() || right.is_symbol() {
         return Err(type_error("cannot compare a Symbol value"));
     }
     if left.is_bigint() || right.is_bigint() {
-        return bigint_compare(vm, left, right, false);
+        return bigint_compare(vm, left, right, inclusive);
     }
     let a = to_number(vm, left)?;
     let b = to_number(vm, right)?;
     if a.is_nan() || b.is_nan() {
         return Ok(None);
     }
-    Ok(Some(a < b))
+    Ok(Some(if inclusive { a <= b } else { a < b }))
 }
 
 fn bigint_compare(
-    vm: &Vm,
+    vm: &mut Vm,
     left: Value,
     right: Value,
     inclusive: bool,
@@ -385,7 +453,7 @@ fn bigint_compare(
     if number.is_nan() {
         return Ok(None);
     }
-    let value = bigint_to_f64(&big);
+    let value = bigint_ops::to_f64(&big);
     Ok(Some(if left_is_big {
         if inclusive {
             value <= number
@@ -400,165 +468,169 @@ fn bigint_compare(
 }
 
 /// Compares two values for `left <= right`; returns `None` for unordered NaN.
-pub(crate) fn less_equal(vm: &Vm, left: Value, right: Value) -> Result<Option<bool>, JsError> {
-    if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        return Ok(string_compare(vm, a, b).map(|order| order.is_le()));
-    }
-    if left.is_symbol() || right.is_symbol() {
-        return Err(type_error("cannot compare a Symbol value"));
-    }
-    if left.is_bigint() || right.is_bigint() {
-        return bigint_compare(vm, left, right, true);
-    }
-    let a = to_number(vm, left)?;
-    let b = to_number(vm, right)?;
-    if a.is_nan() || b.is_nan() {
-        return Ok(None);
-    }
-    Ok(Some(a <= b))
+pub(crate) fn less_equal(vm: &mut Vm, left: Value, right: Value) -> Result<Option<bool>, JsError> {
+    compare_order(vm, left, right, true)
+}
+
+fn primitive_arg(
+    vm: &mut Vm,
+    value: Value,
+    hint: PrimitiveHint,
+    instr_pc: u32,
+) -> Result<Value, OpResult> {
+    to_primitive(vm, value, hint).map_err(|e| exception::raise_error(vm, instr_pc, e))
+}
+
+fn primitive_pair(
+    vm: &mut Vm,
+    left: Value,
+    right: Value,
+    hint: PrimitiveHint,
+    instr_pc: u32,
+) -> Result<(Value, Value), OpResult> {
+    let left = primitive_arg(vm, left, hint, instr_pc)?;
+    let right = primitive_arg(vm, right, hint, instr_pc)?;
+    Ok((left, right))
+}
+
+fn number_arg(vm: &mut Vm, value: Value, instr_pc: u32) -> Result<f64, OpResult> {
+    to_number(vm, value).map_err(|e| exception::raise_error(vm, instr_pc, e))
+}
+
+fn number_pair(
+    vm: &mut Vm,
+    left: Value,
+    right: Value,
+    instr_pc: u32,
+) -> Result<(f64, f64), OpResult> {
+    Ok((
+        number_arg(vm, left, instr_pc)?,
+        number_arg(vm, right, instr_pc)?,
+    ))
+}
+
+fn int32_arg(vm: &mut Vm, value: Value, instr_pc: u32) -> Result<i32, OpResult> {
+    to_int32(vm, value).map_err(|e| exception::raise_error(vm, instr_pc, e))
+}
+
+fn string_arg(vm: &mut Vm, value: Value, instr_pc: u32) -> Result<StringId, OpResult> {
+    let text = to_string_value(vm, value).map_err(|e| exception::raise_error(vm, instr_pc, e))?;
+    text.as_string()
+        .ok_or_else(|| exception::raise_error(vm, instr_pc, type_error("invalid string operand")))
+}
+
+fn bigint_mix_error(vm: &mut Vm, instr_pc: u32) -> OpResult {
+    exception::raise_error(
+        vm,
+        instr_pc,
+        type_error("cannot mix BigInt and other types"),
+    )
 }
 
 /// Computes `left + right` for non-fast-path operands.
 pub(crate) fn add_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
+    let (left, right) = match primitive_pair(vm, left, right, PrimitiveHint::Default, instr_pc) {
+        Ok(pair) => pair,
+        Err(result) => return result,
+    };
     if left.is_string() || right.is_string() {
-        let a = match to_string_value(vm, left) {
-            Ok(value) => value,
-            Err(error) => return exception::raise_error(vm, instr_pc, error),
+        let a = match string_arg(vm, left, instr_pc) {
+            Ok(id) => id,
+            Err(result) => return result,
         };
-        let b = match to_string_value(vm, right) {
-            Ok(value) => value,
-            Err(error) => return exception::raise_error(vm, instr_pc, error),
-        };
-        let (Some(a), Some(b)) = (a.as_string(), b.as_string()) else {
-            return exception::raise_error(vm, instr_pc, type_error("invalid string operand"));
+        let b = match string_arg(vm, right, instr_pc) {
+            Ok(id) => id,
+            Err(result) => return result,
         };
         let id = vm.heap.strings.rope(a, b);
         return OpResult::Value(Value::from_string(id));
     }
     if left.is_bigint() || right.is_bigint() {
-        let (Some(a), Some(b)) = (bigint_value(vm, left), bigint_value(vm, right)) else {
-            return exception::raise_error(
-                vm,
-                instr_pc,
-                type_error("cannot mix BigInt and other types"),
-            );
+        let Some((a, b)) = bigint_pair(vm, left, right) else {
+            return bigint_mix_error(vm, instr_pc);
         };
         return OpResult::Value(store_bigint(vm, a + b));
     }
-    let a = match to_number(vm, left) {
-        Ok(number) => number,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
-    };
-    let b = match to_number(vm, right) {
-        Ok(number) => number,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
+    let (a, b) = match number_pair(vm, left, right, instr_pc) {
+        Ok(pair) => pair,
+        Err(result) => return result,
     };
     OpResult::Value(Value::from_number(a + b))
 }
 
 pub(crate) fn sub_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
+    let (left, right) = match primitive_pair(vm, left, right, PrimitiveHint::Number, instr_pc) {
+        Ok(pair) => pair,
+        Err(result) => return result,
+    };
     if left.is_bigint() || right.is_bigint() {
-        let (Some(a), Some(b)) = (bigint_value(vm, left), bigint_value(vm, right)) else {
-            return exception::raise_error(
-                vm,
-                instr_pc,
-                type_error("cannot mix BigInt and other types"),
-            );
+        let Some((a, b)) = bigint_pair(vm, left, right) else {
+            return bigint_mix_error(vm, instr_pc);
         };
         return OpResult::Value(store_bigint(vm, a - b));
     }
-    let a = match to_number(vm, left) {
-        Ok(number) => number,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
-    };
-    let b = match to_number(vm, right) {
-        Ok(number) => number,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
+    let (a, b) = match number_pair(vm, left, right, instr_pc) {
+        Ok(pair) => pair,
+        Err(result) => return result,
     };
     OpResult::Value(Value::from_number(a - b))
 }
 
 pub(crate) fn mul_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
+    let (left, right) = match primitive_pair(vm, left, right, PrimitiveHint::Number, instr_pc) {
+        Ok(pair) => pair,
+        Err(result) => return result,
+    };
     if left.is_bigint() || right.is_bigint() {
-        let (Some(a), Some(b)) = (bigint_value(vm, left), bigint_value(vm, right)) else {
-            return exception::raise_error(
-                vm,
-                instr_pc,
-                type_error("cannot mix BigInt and other types"),
-            );
+        let Some((a, b)) = bigint_pair(vm, left, right) else {
+            return bigint_mix_error(vm, instr_pc);
         };
         return OpResult::Value(store_bigint(vm, a * b));
     }
-    let a = match to_number(vm, left) {
-        Ok(number) => number,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
-    };
-    let b = match to_number(vm, right) {
-        Ok(number) => number,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
+    let (a, b) = match number_pair(vm, left, right, instr_pc) {
+        Ok(pair) => pair,
+        Err(result) => return result,
     };
     OpResult::Value(Value::from_number(a * b))
 }
 
 pub(crate) fn div_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    if left.is_bigint() || right.is_bigint() {
-        let (Some(a), Some(b)) = (bigint_value(vm, left), bigint_value(vm, right)) else {
-            return exception::raise_error(
-                vm,
-                instr_pc,
-                type_error("cannot mix BigInt and other types"),
-            );
-        };
-        if b == num_bigint::BigInt::from(0) {
-            return exception::raise_error(
-                vm,
-                instr_pc,
-                JsError::new(ErrorKind::RangeError, "division by zero"),
-            );
-        }
-        return OpResult::Value(store_bigint(vm, a / b));
-    }
-    let a = match to_number(vm, left) {
-        Ok(number) => number,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
+    let (left, right) = match primitive_pair(vm, left, right, PrimitiveHint::Number, instr_pc) {
+        Ok(pair) => pair,
+        Err(result) => return result,
     };
-    let b = match to_number(vm, right) {
-        Ok(number) => number,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
+    if left.is_bigint() || right.is_bigint() {
+        let Some((a, b)) = bigint_pair(vm, left, right) else {
+            return bigint_mix_error(vm, instr_pc);
+        };
+        return bigint_result(vm, instr_pc, bigint_ops::div(&a, &b));
+    }
+    let (a, b) = match number_pair(vm, left, right, instr_pc) {
+        Ok(pair) => pair,
+        Err(result) => return result,
     };
     OpResult::Value(Value::from_number(a / b))
 }
 
 pub(crate) fn mod_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    if left.is_bigint() || right.is_bigint() {
-        let (Some(a), Some(b)) = (bigint_value(vm, left), bigint_value(vm, right)) else {
-            return exception::raise_error(
-                vm,
-                instr_pc,
-                type_error("cannot mix BigInt and other types"),
-            );
-        };
-        if b == num_bigint::BigInt::from(0) {
-            return exception::raise_error(
-                vm,
-                instr_pc,
-                JsError::new(ErrorKind::RangeError, "division by zero"),
-            );
-        }
-        return OpResult::Value(store_bigint(vm, a % b));
-    }
-    let a = match to_number(vm, left) {
-        Ok(number) => number,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
+    let (left, right) = match primitive_pair(vm, left, right, PrimitiveHint::Number, instr_pc) {
+        Ok(pair) => pair,
+        Err(result) => return result,
     };
-    let b = match to_number(vm, right) {
-        Ok(number) => number,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
+    if left.is_bigint() || right.is_bigint() {
+        let Some((a, b)) = bigint_pair(vm, left, right) else {
+            return bigint_mix_error(vm, instr_pc);
+        };
+        return bigint_result(vm, instr_pc, bigint_ops::rem(&a, &b));
+    }
+    let (a, b) = match number_pair(vm, left, right, instr_pc) {
+        Ok(pair) => pair,
+        Err(result) => return result,
     };
     OpResult::Value(Value::from_number(a % b))
 }
 
-/// Applies a binary bitwise opcode after ToInt32 coercion.
+/// Applies a binary bitwise opcode after ToNumeric coercion.
 pub(crate) fn bitwise_slow(
     vm: &mut Vm,
     op: crate::compiler::bytecode::Opcode,
@@ -566,46 +638,33 @@ pub(crate) fn bitwise_slow(
     right: Value,
     instr_pc: u32,
 ) -> OpResult {
-    if left.is_bigint() || right.is_bigint() {
-        let (Some(a), Some(b)) = (bigint_value(vm, left), bigint_value(vm, right)) else {
-            return exception::raise_error(
-                vm,
-                instr_pc,
-                type_error("cannot mix BigInt and other types"),
-            );
-        };
-        use crate::compiler::bytecode::Opcode;
-        let result = match op {
-            Opcode::BitAnd => a & b,
-            Opcode::BitOr => a | b,
-            Opcode::BitXor => a ^ b,
-            Opcode::Shl => match bigint_shift(&b) {
-                Ok(shift) => a << shift,
-                Err(error) => return exception::raise_error(vm, instr_pc, error),
-            },
-            Opcode::Shr => match bigint_shift(&b) {
-                Ok(shift) => a >> shift,
-                Err(error) => return exception::raise_error(vm, instr_pc, error),
-            },
-            _ => {
-                return exception::raise_error(
-                    vm,
-                    instr_pc,
-                    type_error("unsigned shift is not supported for BigInt"),
-                );
-            }
-        };
-        return OpResult::Value(store_bigint(vm, result));
-    }
-    let a = match to_int32(vm, left) {
-        Ok(value) => value,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
-    };
-    let b = match to_int32(vm, right) {
-        Ok(value) => value,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
-    };
     use crate::compiler::bytecode::Opcode;
+    let (left, right) = match primitive_pair(vm, left, right, PrimitiveHint::Number, instr_pc) {
+        Ok(pair) => pair,
+        Err(result) => return result,
+    };
+    if left.is_bigint() || right.is_bigint() {
+        let Some((a, b)) = bigint_pair(vm, left, right) else {
+            return bigint_mix_error(vm, instr_pc);
+        };
+        let result = match op {
+            Opcode::BitAnd => Ok(bigint_ops::and(&a, &b)),
+            Opcode::BitOr => Ok(bigint_ops::or(&a, &b)),
+            Opcode::BitXor => Ok(bigint_ops::xor(&a, &b)),
+            Opcode::Shl => bigint_ops::shl(&a, &b),
+            Opcode::Shr => bigint_ops::shr(&a, &b),
+            _ => Err(type_error("unsigned shift is not supported for BigInt")),
+        };
+        return bigint_result(vm, instr_pc, result);
+    }
+    let a = match int32_arg(vm, left, instr_pc) {
+        Ok(value) => value,
+        Err(result) => return result,
+    };
+    let b = match int32_arg(vm, right, instr_pc) {
+        Ok(value) => value,
+        Err(result) => return result,
+    };
     let result = match op {
         Opcode::BitAnd => a & b,
         Opcode::BitOr => a | b,
@@ -619,29 +678,38 @@ pub(crate) fn bitwise_slow(
 }
 
 pub(crate) fn neg_slow(vm: &mut Vm, value: Value, instr_pc: u32) -> OpResult {
+    let value = match primitive_arg(vm, value, PrimitiveHint::Number, instr_pc) {
+        Ok(value) => value,
+        Err(result) => return result,
+    };
     if let Some(bigint) = value.as_bigint() {
         let negated = vm.heap.bigint(bigint).map(|big| -big);
         let Some(big) = negated else {
             return exception::raise_error(vm, instr_pc, type_error("invalid BigInt operand"));
         };
-        let id = vm.heap.alloc_bigint(big);
-        return OpResult::Value(Value::from_bigint(id));
+        return OpResult::Value(store_bigint(vm, big));
     }
-    let number = match to_number(vm, value) {
+    let number = match number_arg(vm, value, instr_pc) {
         Ok(number) => number,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
+        Err(result) => return result,
     };
     OpResult::Value(Value::from_number(-number))
 }
 
 pub(crate) fn pow_slow(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    let a = match to_number(vm, left) {
-        Ok(number) => number,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
+    let (left, right) = match primitive_pair(vm, left, right, PrimitiveHint::Number, instr_pc) {
+        Ok(pair) => pair,
+        Err(result) => return result,
     };
-    let b = match to_number(vm, right) {
-        Ok(number) => number,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
+    if left.is_bigint() || right.is_bigint() {
+        let Some((a, b)) = bigint_pair(vm, left, right) else {
+            return bigint_mix_error(vm, instr_pc);
+        };
+        return bigint_result(vm, instr_pc, bigint_ops::pow(&a, &b));
+    }
+    let (a, b) = match number_pair(vm, left, right, instr_pc) {
+        Ok(pair) => pair,
+        Err(result) => return result,
     };
     let result = js_pow(a, b);
     OpResult::Value(Value::from_number(result))

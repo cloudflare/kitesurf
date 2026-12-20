@@ -4,6 +4,7 @@
 
 //! Parameterized CacheIR-style inline caches for property, element, and global access.
 
+use crate::atom::Atom;
 use crate::compiler::bytecode::{IcKind, InlineCache, PicTable};
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
@@ -74,7 +75,7 @@ fn resolve_proto_get(vm: &mut Vm, cache: InlineCache, proto: Option<ObjectId>) -
         return None;
     }
     let proto_id = ObjectId::from_raw(proto_raw)?;
-    if !proto_in_chain(vm, proto, proto_id) {
+    if !proto_owner_matches(vm, proto, proto_id, cache.atom) {
         return None;
     }
     let index = proto_cache_index(cache);
@@ -128,12 +129,37 @@ pub(crate) fn fast_proto_get(
 }
 
 #[inline]
-pub(crate) fn proto_in_chain(vm: &Vm, start: Option<ObjectId>, target: ObjectId) -> bool {
+fn proto_has_own(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
+    let header = vm.heap.header(id);
+    if matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy) {
+        return true;
+    }
+    if header.shape == ShapeId::DICT {
+        return vm
+            .heap
+            .dicts
+            .get_raw(header.aux)
+            .is_some_and(|dict| dict.get(atom).is_some());
+    }
+    vm.heap.shapes.lookup(header.shape, atom).is_some()
+}
+
+/// Returns `true` when `target` is the first prototype owning `atom` from `start`.
+#[inline(always)]
+pub(crate) fn proto_owner_matches(
+    vm: &Vm,
+    start: Option<ObjectId>,
+    target: ObjectId,
+    atom: Atom,
+) -> bool {
     let mut current = start;
     let mut hops = 0u32;
     while let Some(id) = current {
         if id == target {
             return true;
+        }
+        if proto_has_own(vm, id, atom) {
+            return false;
         }
         current = vm.heap.proto_of(id);
         hops += 1;
@@ -374,12 +400,13 @@ fn view_proto_get(view: RawView, vm: &mut Vm, cache: InlineCache, id: ObjectId) 
         return None;
     }
     let direct_raw = (shape_word >> 32) as u32;
+    let receiver_proto = ObjectId::from_raw(direct_raw);
     let packed = cache.slot_or_pic;
     let target_raw = packed & PROTO_RAW_MASK;
     let slot = (packed >> 28) as u16;
     if slot < 8
         && let Some(target) = ObjectId::from_raw(target_raw)
-        && (target_raw == direct_raw || proto_in_chain(vm, ObjectId::from_raw(direct_raw), target))
+        && (target_raw == direct_raw || proto_owner_matches(vm, receiver_proto, target, cache.atom))
         && vm.heap.shapes.proto_epoch(target_raw as usize & 15) == cache.aux_meta()
     {
         let slot_base = view_cell_base(target) + 4 + u32::from(slot);
@@ -388,7 +415,7 @@ fn view_proto_get(view: RawView, vm: &mut Vm, cache: InlineCache, id: ObjectId) 
         let value = unsafe { Value::from_bits(*view.cells.add(slot_base as usize)) };
         return Some(value);
     }
-    resolve_proto_get(vm, cache, ObjectId::from_raw(direct_raw))
+    resolve_proto_get(vm, cache, receiver_proto)
 }
 
 #[inline(always)]
@@ -455,7 +482,7 @@ fn view_pic_get(view: RawView, vm: &mut Vm, cache: InlineCache, id: ObjectId) ->
                 let Some(target) = ObjectId::from_raw(proto_raw) else {
                     continue;
                 };
-                if proto_in_chain(vm, proto, target) {
+                if proto_owner_matches(vm, proto, target, cache.atom) {
                     return Some(entry.cached_val);
                 }
             }

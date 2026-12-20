@@ -12,7 +12,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 use super::ic::{
-    PROTO_RAW_MASK, is_length_atom, pack_proto_target, proto_epoch_matches, proto_in_chain,
+    PROTO_RAW_MASK, is_length_atom, pack_proto_target, proto_epoch_matches, proto_owner_matches,
 };
 use super::{OpResult, Vm};
 use super::{exception, property};
@@ -188,7 +188,13 @@ fn let_read_inline(vm: &Vm, id: ObjectId, cache: InlineCache) -> Option<Value> {
     Some(vm.heap.inline_value(id, offset as u8))
 }
 
-fn try_pic_get(vm: &Vm, table: &PicTable, id: ObjectId, header: ObjHeader) -> Option<Value> {
+fn try_pic_get(
+    vm: &Vm,
+    table: &PicTable,
+    id: ObjectId,
+    header: ObjHeader,
+    atom: crate::atom::Atom,
+) -> Option<Value> {
     for index in 0..usize::from(table.len) {
         let entry = table.entries[index];
         if entry.shape != header.shape {
@@ -217,7 +223,7 @@ fn try_pic_get(vm: &Vm, table: &PicTable, id: ObjectId, header: ObjHeader) -> Op
                 let Some(proto) = ObjectId::from_raw(proto_raw) else {
                     continue;
                 };
-                if proto_in_chain(vm, header.proto, proto) {
+                if proto_owner_matches(vm, header.proto, proto, atom) {
                     return Some(entry.cached_val);
                 }
             }
@@ -417,6 +423,12 @@ fn populate_get_ic(
         };
         store_ic(vm, chunk, ic_index, next);
         return next;
+    }
+    if header.kind == ObjectKind::Proxy
+        || header.shape == ShapeId::DICT
+        || vm.heap.shapes.lookup(header.shape, atom).is_some()
+    {
+        return cache;
     }
     if let Some((proto_raw, epoch, slot_offset)) = describe_proto_get(vm, header, atom) {
         let entry_aux = IcKind::ProtoConst as u32 | (epoch << 8);
@@ -670,7 +682,7 @@ pub(crate) fn get_prop_ic(
         match cache.kind() {
             IcKind::Polymorphic => {
                 if let Some(table) = load_pic(vm, chunk, cache.slot_or_pic)
-                    && let Some(value) = try_pic_get(vm, &table, id, header)
+                    && let Some(value) = try_pic_get(vm, &table, id, header, cache.atom)
                 {
                     return OpResult::Value(value);
                 }
