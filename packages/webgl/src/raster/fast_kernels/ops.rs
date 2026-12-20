@@ -2422,6 +2422,19 @@ pub(super) fn tape_scalar_unary(
     if width != 1 || dst + width > MAX_TEMPS {
         return false;
     }
+    match op.c() {
+        EXT_FLOOR => {
+            let v = scalar_lane(op.a(), regs, mask, inputs, uniforms, consts);
+            regs[dst] = v.floor();
+            return true;
+        }
+        EXT_FRACT => {
+            let v = scalar_lane(op.a(), regs, mask, inputs, uniforms, consts);
+            regs[dst] = v.fract();
+            return true;
+        }
+        _ => {}
+    }
     for q in 0..4 {
         if !tape_scalar_unary_quad(regs, dst, q, op, inputs, uniforms, consts) {
             return false;
