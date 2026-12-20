@@ -4,6 +4,9 @@
 
 //! Shared TypedArray/DataView kernels, buffer metadata, and DataView builtins.
 
+#[path = "base64_hex.rs"]
+mod base64_hex;
+
 use num_bigint::BigInt;
 
 use crate::builtins::bigint_ops;
@@ -616,14 +619,17 @@ pub(super) fn install_data_view(
     register_dv_methods(vm, host, proto_value);
     let ctor_value = ctor(vm, host, "DataView", dv_ctor, Some(proto));
     tag_ctor(vm, ctor_value, TAG_DV);
+    base64_hex::install(vm, host);
     proto
 }
 
 pub(super) fn ta_checked(vm: &Vm, this: Value) -> R<ViewParts> {
     let parts = resolve_ta(vm, this)?;
-    if buffer_ref(vm, parts.buf)?.detached {
+    let data = buffer_ref(vm, parts.buf)?;
+    if data.detached {
         return Err(te("detached ArrayBuffer"));
     }
+    ops::checked_view(data, &parts.view)?;
     Ok(parts)
 }
 
@@ -887,24 +893,36 @@ pub(super) fn sab_grow(
 value_getter!(ta_buffer, |vm, this| {
     Ok(Value::from_object(resolve_ta(vm, this)?.buf))
 });
+fn ta_in_bounds(vm: &Vm, parts: &ViewParts) -> R<bool> {
+    let data = buffer_ref(vm, parts.buf)?;
+    Ok(ops::checked_view(data, &parts.view).is_ok())
+}
 value_getter!(ta_byte_length, |vm, this| {
     let parts = resolve_ta(vm, this)?;
-    let detached = buffer_ref(vm, parts.buf)?.detached;
     let size = parts.kind.elem_size();
-    let length = parts.view.length * size;
-    let len = if detached { 0 } else { length };
+    let len = if ta_in_bounds(vm, &parts)? {
+        parts.view.length.saturating_mul(size)
+    } else {
+        0
+    };
     Ok(Value::from_number(f64::from(len)))
 });
 value_getter!(ta_byte_offset, |vm, this| {
     let parts = resolve_ta(vm, this)?;
-    let detached = buffer_ref(vm, parts.buf)?.detached;
-    let offset = if detached { 0 } else { parts.view.byte_offset };
+    let offset = if ta_in_bounds(vm, &parts)? {
+        parts.view.byte_offset
+    } else {
+        0
+    };
     Ok(Value::from_number(f64::from(offset)))
 });
 value_getter!(ta_length, |vm, this| {
     let parts = resolve_ta(vm, this)?;
-    let detached = buffer_ref(vm, parts.buf)?.detached;
-    let len = if detached { 0 } else { parts.view.length };
+    let len = if ta_in_bounds(vm, &parts)? {
+        parts.view.length
+    } else {
+        0
+    };
     Ok(Value::from_number(f64::from(len)))
 });
 

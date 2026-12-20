@@ -111,7 +111,7 @@ pub(super) fn range_error(message: &'static str) -> JsError {
     JsError::new(ErrorKind::RangeError, message)
 }
 
-fn checked_view(buffer: &Buf, view: &View) -> Res<(TypedArrayKind, usize, usize)> {
+pub(super) fn checked_view(buffer: &Buf, view: &View) -> Res<(TypedArrayKind, usize, usize)> {
     if buffer.detached {
         return Err(type_error(DETACHED));
     }
