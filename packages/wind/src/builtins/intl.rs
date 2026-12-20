@@ -23,6 +23,7 @@ use crate::vm::{NativeFnPtr, Vm, encode_ext, get_property};
 pub(super) const BRAND_SLOT: SymbolId = SymbolId(15);
 pub(super) const STATE_SLOT: SymbolId = SymbolId(16);
 pub(super) const BOUND_SLOT: SymbolId = SymbolId(17);
+const BOXED_SYMBOL_SLOT: SymbolId = SymbolId(18);
 pub(super) const BRAND_LOCALE: i32 = 1;
 pub(super) const BRAND_NUMBER_FORMAT: i32 = 2;
 pub(super) const BRAND_DATE_TIME_FORMAT: i32 = 3;
@@ -63,6 +64,64 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
     }
     default_proto(vm, ctor)
 }
+#[rustfmt::skip] pub(super) enum Receiver { New(ObjectId), Existing(Value), Legacy { target: Value, proto: ObjectId } }
+#[rustfmt::skip] fn inherits_proto(vm: &Vm, mut id: ObjectId, target: ObjectId) -> bool {
+    for _ in 0..64 {
+        if id == target { return true }
+        let Some(proto) = vm.heap.header(id).proto else { return false };
+        id = proto;
+    }
+    false
+}
+#[rustfmt::skip] pub(super) fn receiver_for_call(vm: &mut Vm, this: Value, func: NativeFnPtr, ctor: &str, legacy: bool) -> R<Receiver> {
+    let proto = default_proto(vm, ctor)?;
+    if is_construct_call(vm, this, func) { return Ok(Receiver::New(proto)) }
+    if let Some(id) = this.as_object() {
+        let in_construct = vm.frames.last().is_some_and(|frame| frame.has_flag(crate::vm::FRAME_IS_CONSTRUCT));
+        if in_construct && hidden_value(vm, id, BRAND_SLOT).is_none() && inherits_proto(vm, id, proto) {
+            return Ok(Receiver::Existing(this))
+        }
+        if legacy && inherits_proto(vm, id, proto) { return Ok(Receiver::Legacy { target: this, proto }) }
+    }
+    if legacy { return Ok(Receiver::New(proto)) }
+    Err(err(ErrorKind::TypeError, "constructor requires new"))
+}
+#[rustfmt::skip] fn init_intl_instance(vm: &mut Vm, value: Value, brand: i32, state: &str) -> R<Value> {
+    with_roots(vm, |vm| {
+        vm.root_temp(value);
+        let id = value.as_object().ok_or_else(|| err(ErrorKind::TypeError, "invalid receiver"))?;
+        define_hidden(vm, id, BRAND_SLOT, Value::from_i32(brand))?;
+        let state_value = sval(vm, state); vm.root_temp(state_value);
+        define_hidden(vm, id, STATE_SLOT, state_value)?; Ok(value)
+    })
+}
+#[rustfmt::skip] const FALLBACK_SYMBOL_KEY: &str = "\u{0}ks_intl_fallback_symbol";
+#[rustfmt::skip] fn ensure_fallback_symbol(vm: &mut Vm) -> R<SymbolId> {
+    let atom = vm.atoms.intern(FALLBACK_SYMBOL_KEY);
+    if let Some(binding) = vm.global_binding(atom) && let Some(symbol) = binding.value.as_symbol() { return Ok(symbol) }
+    let description = sval(vm, "IntlLegacyConstructedSymbol"); vm.root_temp(description);
+    let string_id = description.as_string().ok_or_else(|| err(ErrorKind::InternalError, "missing symbol description"))?;
+    let symbol = vm.heap.alloc_symbol(Some(string_id), false);
+    vm.declare_global(atom, Value::from_symbol(symbol), true); Ok(symbol)
+}
+#[rustfmt::skip] fn legacy_fallback_symbol(vm: &mut Vm) -> Option<SymbolId> {
+    let atom = vm.atoms.intern(FALLBACK_SYMBOL_KEY);
+    vm.global_binding(atom).and_then(|binding| binding.value.as_symbol())
+}
+#[rustfmt::skip] pub(super) fn finish_instance(vm: &mut Vm, receiver: Receiver, brand: i32, state: &str) -> R<Value> {
+    match receiver {
+        Receiver::New(proto) => alloc_intl_instance(vm, proto, brand, state),
+        Receiver::Existing(value) => init_intl_instance(vm, value, brand, state),
+        Receiver::Legacy { target, proto } => with_roots(vm, |vm| {
+            let internal = alloc_intl_instance(vm, proto, brand, state)?; vm.root_temp(internal);
+            vm.root_temp(target);
+            let target_id = target.as_object().ok_or_else(|| err(ErrorKind::TypeError, "invalid receiver"))?;
+            let symbol = ensure_fallback_symbol(vm)?;
+            define_data(vm, target_id, Atom::from_symbol(symbol), internal, PropertyFlags::NONE)?;
+            Ok(target)
+        }),
+    }
+}
 #[rustfmt::skip] pub(super) fn alloc_intl_instance(vm: &mut Vm, proto: ObjectId, brand: i32, state: &str) -> R<Value> {
     with_roots(vm, |vm| {
         let id = new_object(vm, Some(proto)); let value = Value::from_object(id); vm.root_temp(value);
@@ -71,8 +130,14 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
         define_hidden(vm, id, STATE_SLOT, state_value)?; Ok(value)
     })
 }
-#[rustfmt::skip] pub(super) fn brand_state(vm: &Vm, this: Value, brand: i32) -> R<(ObjectId, String)> {
-    let id = this.as_object().ok_or_else(|| err(ErrorKind::TypeError, "invalid receiver"))?;
+#[rustfmt::skip] pub(super) fn brand_state(vm: &mut Vm, this: Value, brand: i32) -> R<(ObjectId, String)> {
+    let mut id = this.as_object().ok_or_else(|| err(ErrorKind::TypeError, "invalid receiver"))?;
+    if matches!(brand, BRAND_NUMBER_FORMAT | BRAND_DATE_TIME_FORMAT) && let Some(symbol) = legacy_fallback_symbol(vm) {
+        let atom = Atom::from_symbol(symbol);
+        let unwrapped = get_property(vm, &mut crate::DefaultHost, this, atom)?;
+        if let Some(unwrapped_id) = unwrapped.as_object()
+            && hidden_value(vm, unwrapped_id, BRAND_SLOT).and_then(Value::as_i32) == Some(brand) { id = unwrapped_id; }
+    }
     if hidden_value(vm, id, BRAND_SLOT).and_then(Value::as_i32) != Some(brand) {
         return Err(err(ErrorKind::TypeError, "invalid receiver"))
     }
@@ -148,14 +213,35 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
 }
 #[rustfmt::skip] pub(super) fn define_proto_constructor(vm: &mut Vm, proto: ObjectId, ctor: Value) { let atom = vm.atoms.intern("constructor"); let _ = define_data(vm, proto, atom, ctor, PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE)); }
 #[rustfmt::skip] pub(super) fn define_to_string_tag(vm: &mut Vm, proto: ObjectId, tag: &str) { let value = sval(vm, tag); let _ = define_data(vm, proto, Atom::from_symbol(SYMBOL_TO_STRING_TAG), value, PropertyFlags::CONFIGURABLE); }
-#[rustfmt::skip] pub(super) fn set_data_prop(vm: &mut Vm, target: Value, name: &str, value: Value) -> R<()> { let atom = vm.atoms.intern(name); crate::vm::set_property(vm, &mut crate::DefaultHost, target, atom, value, false)?; Ok(()) }
+#[rustfmt::skip] pub(super) fn set_data_prop(vm: &mut Vm, target: Value, name: &str, value: Value) -> R<()> { let atom = vm.atoms.intern(name); if let Some(id) = target.as_object() { define_data(vm, id, atom, value, PropertyFlags::DEFAULT)?; } Ok(()) }
 #[rustfmt::skip] pub(super) fn to_object(vm: &mut Vm, value: Value) -> R<Value> {
     if value.is_object() { return Ok(value) }
     if value.is_nullish() { return Err(err(ErrorKind::TypeError, "cannot convert undefined or null to object")) }
     let proto = if value.is_number() { vm.intrinsics.number_proto } else if value.is_string() { vm.intrinsics.string_proto } else if value.is_bool() { vm.intrinsics.boolean_proto } else { vm.intrinsics.object_proto };
     with_roots(vm, |vm| Ok(Value::from_object(new_object(vm, proto))))
 }
+#[rustfmt::skip] fn boxed_symbol_value_of(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let Some(id) = this.as_object() else { return Err(err(ErrorKind::TypeError, "Symbol method called on non-symbol")) };
+    hidden_value(vm, id, BOXED_SYMBOL_SLOT).ok_or_else(|| err(ErrorKind::TypeError, "Symbol method called on non-symbol"))
+}
+#[rustfmt::skip] fn box_symbol(vm: &mut Vm, host: Host<'_>, symbol: SymbolId) -> R<Value> {
+    with_roots(vm, |vm| {
+        let ctor = get_global_value(vm, "Symbol").ok_or_else(|| err(ErrorKind::Error, "Symbol missing"))?;
+        let proto = get_prop(vm, host, ctor, "prototype")?.as_object();
+        let id = new_object(vm, proto); let value = Value::from_object(id); vm.root_temp(value);
+        define_hidden(vm, id, BOXED_SYMBOL_SLOT, Value::from_symbol(symbol))?;
+        let method = make_native(vm, boxed_symbol_value_of, "valueOf", 0);
+        let atom = vm.atoms.intern("valueOf");
+        define_data(vm, id, atom, method, PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE))?;
+        Ok(value)
+    })
+}
 #[rustfmt::skip] pub(super) fn options_object(vm: &mut Vm, value: Value) -> R<Option<Value>> { if value.is_undefined() { Ok(None) } else { Ok(Some(to_object(vm, value)?)) } }
+#[rustfmt::skip] pub(super) fn options_object_strict(_vm: &mut Vm, value: Value) -> R<Option<Value>> {
+    if value.is_undefined() { return Ok(None) }
+    if value.is_object() { return Ok(Some(value)) }
+    Err(err(ErrorKind::TypeError, "options must be an object"))
+}
 #[rustfmt::skip] pub(super) fn option_get(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str) -> R<Value> { let Some(options) = options else { return Ok(Value::UNDEFINED) }; get_prop(vm, host, options, name) }
 #[rustfmt::skip] pub(super) fn get_option_string(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str) -> R<Option<String>> { let value = option_get(vm, host, options, name)?; if value.is_undefined() { Ok(None) } else { to_text(vm, value).map(Some) } }
 #[rustfmt::skip] pub(super) fn get_option_enum(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str, allowed: &[&str]) -> R<Option<String>> {
@@ -487,7 +573,13 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
         let canonical = canonicalize_tag(&tag).ok_or_else(|| err(ErrorKind::RangeError, "invalid language tag"))?;
         return Ok(vec![canonical.to_string()]);
     }
-    let object = to_object(vm, locales)?;
+    if locales.is_nullish() { return Err(err(ErrorKind::TypeError, "cannot convert undefined or null to object")) }
+    let object = if locales.is_object() { locales }
+        else if let Some(symbol) = locales.as_symbol() { box_symbol(vm, host, symbol)? }
+        else {
+            let ctor = get_global_value(vm, "Object").ok_or_else(|| err(ErrorKind::Error, "Object missing"))?;
+            vm.call_value(ctor, Value::UNDEFINED, &[locales], host)?
+        };
     with_roots(vm, |vm| {
         vm.root_temp(object);
         let length = get_prop(vm, host, object, "length")?; let len = to_length_u32(vm, length)?;
@@ -601,8 +693,8 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
     if !is_type_value(&value) { return Err(err(ErrorKind::RangeError, "invalid Unicode locale option")) }
     let value = canonicalize_uvalue(key, &value); loc.set_keyword(key, value); Ok(())
 }
-#[rustfmt::skip] fn locale_this_state(vm: &Vm, this: Value) -> R<String> { brand_state(vm, this, BRAND_LOCALE).map(|(_, state)| state) }
-#[rustfmt::skip] fn locale_parsed(vm: &Vm, this: Value) -> R<LocaleId> {
+#[rustfmt::skip] fn locale_this_state(vm: &mut Vm, this: Value) -> R<String> { brand_state(vm, this, BRAND_LOCALE).map(|(_, state)| state) }
+#[rustfmt::skip] fn locale_parsed(vm: &mut Vm, this: Value) -> R<LocaleId> {
     let state = locale_this_state(vm, this)?;
     parse_tag_parts(&state, false).ok_or_else(|| err(ErrorKind::TypeError, "invalid Locale object"))
 }
@@ -700,6 +792,124 @@ keyword_getter!(locale_first_day_prop, "fw");
     })
 }
 
+const OPTION_KEYS: &[&str] = &[
+    "localeMatcher",
+    "numberingSystem",
+    "style",
+    "currency",
+    "currencyDisplay",
+    "currencySign",
+    "unit",
+    "unitDisplay",
+    "minimumIntegerDigits",
+    "minimumFractionDigits",
+    "maximumFractionDigits",
+    "minimumSignificantDigits",
+    "maximumSignificantDigits",
+    "useGrouping",
+    "notation",
+    "compactDisplay",
+    "signDisplay",
+    "roundingIncrement",
+    "roundingMode",
+    "roundingPriority",
+    "trailingZeroDisplay",
+    "calendar",
+    "timeZone",
+    "hour12",
+    "hourCycle",
+    "weekday",
+    "era",
+    "year",
+    "month",
+    "day",
+    "dayPeriod",
+    "hour",
+    "minute",
+    "second",
+    "fractionalSecondDigits",
+    "timeZoneName",
+    "formatMatcher",
+    "dateStyle",
+    "timeStyle",
+];
+#[rustfmt::skip] fn copy_dtf_options(vm: &mut Vm, host: Host<'_>, provided: Value, into: Value) -> R<()> {
+    for key in OPTION_KEYS {
+        let value = get_prop(vm, host, provided, key)?;
+        if !value.is_undefined() { set_data_prop(vm, into, key, value)?; }
+    }
+    Ok(())
+}
+#[rustfmt::skip] fn provided_has_any(vm: &mut Vm, host: Host<'_>, provided: Value, keys: &[&str]) -> R<bool> {
+    if provided.is_undefined() || provided.is_nullish() { return Ok(false) }
+    for key in keys {
+        let value = get_prop(vm, host, provided, key)?;
+        if !value.is_undefined() { return Ok(true) }
+    }
+    Ok(false)
+}
+#[rustfmt::skip] fn date_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], mode: &str) -> R<Value> {
+    let Some(id) = this.as_object() else { return Err(err(ErrorKind::TypeError, "not a Date")) };
+    if vm.heap.kind_of(id) != ObjectKind::Date { return Err(err(ErrorKind::TypeError, "not a Date")) }
+    let millis = f64::from_bits(vm.heap.header(id).payload);
+    let provided = arg(args, 1);
+    let date_keys = ["weekday", "era", "year", "month", "day", "dateStyle"];
+    let time_keys = ["dayPeriod", "hour", "minute", "second", "fractionalSecondDigits", "timeStyle"];
+    let has_date = provided_has_any(vm, host, provided, &date_keys)?;
+    let has_time = provided_has_any(vm, host, provided, &time_keys)?;
+    let all_keys: Vec<&str> = date_keys.iter().chain(time_keys.iter()).copied().collect();
+    let has_any = has_date || has_time || provided_has_any(vm, host, provided, &all_keys)?;
+    with_roots(vm, |vm| {
+        let options_id = new_object(vm, object_proto(vm)); let options = Value::from_object(options_id); vm.root_temp(options);
+        let add_defaults = |vm: &mut Vm, names: &[&str]| -> R<()> {
+            for name in names { let value = sval(vm, "numeric"); vm.root_temp(value); set_data_prop(vm, options, name, value)?; }
+            Ok(())
+        };
+        if mode == "date" {
+            if !has_date { add_defaults(vm, &["year", "month", "day"])?; }
+        } else if mode == "time" {
+            if !has_time { add_defaults(vm, &["hour", "minute", "second"])?; }
+        } else if !has_any {
+            add_defaults(vm, &["year", "month", "day", "hour", "minute", "second"])?;
+        }
+        if provided.is_object() { copy_dtf_options(vm, host, provided, options)?; }
+        let intl = get_global_value(vm, "Intl").ok_or_else(|| err(ErrorKind::Error, "Intl missing"))?;
+        let ctor = get_prop(vm, host, intl, "DateTimeFormat")?;
+        let locales = arg(args, 0);
+        let dtf = vm.call_value(ctor, Value::UNDEFINED, &[locales, options], host)?;
+        vm.root_temp(dtf);
+        let format = get_prop(vm, host, dtf, "format")?;
+        vm.root_temp(format);
+        vm.call_value(format, dtf, &[Value::from_number(millis)], host)
+    })
+}
+#[rustfmt::skip] fn date_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { date_locale_string(vm, host, this, args, "full") }
+#[rustfmt::skip] fn date_to_locale_date_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { date_locale_string(vm, host, this, args, "date") }
+#[rustfmt::skip] fn date_to_locale_time_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { date_locale_string(vm, host, this, args, "time") }
+#[rustfmt::skip] fn number_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let number = this.as_f64().or_else(|| crate::builtins::number::boxed_number_value(vm, this))
+        .ok_or_else(|| err(ErrorKind::TypeError, "Number.prototype.toLocaleString called on non-Number"))?;
+    with_roots(vm, |vm| {
+        let intl = get_global_value(vm, "Intl").ok_or_else(|| err(ErrorKind::Error, "Intl missing"))?;
+        let ctor = get_prop(vm, host, intl, "NumberFormat")?;
+        let formatter = vm.call_value(ctor, Value::UNDEFINED, &[arg(args, 0), arg(args, 1)], host)?;
+        vm.root_temp(formatter);
+        let format = get_prop(vm, host, formatter, "format")?;
+        vm.root_temp(format);
+        vm.call_value(format, formatter, &[Value::from_number(number)], host)
+    })
+}
+#[rustfmt::skip] fn install_locale_string_overrides(vm: &mut Vm) {
+    if let Some(number) = get_global_value(vm, "Number") && let Some(proto) = get_prop(vm, &mut crate::DefaultHost, number, "prototype").ok().and_then(Value::as_object) {
+        add_method(vm, Value::from_object(proto), "toLocaleString", number_to_locale_string, 0);
+    }
+    if let Some(date) = get_global_value(vm, "Date") && let Some(proto) = get_prop(vm, &mut crate::DefaultHost, date, "prototype").ok().and_then(Value::as_object) {
+        add_method(vm, Value::from_object(proto), "toLocaleString", date_to_locale_string, 0);
+        add_method(vm, Value::from_object(proto), "toLocaleDateString", date_to_locale_date_string, 0);
+        add_method(vm, Value::from_object(proto), "toLocaleTimeString", date_to_locale_time_string, 0);
+    }
+}
+
 /// Installs the `Intl` namespace object and its constructors.
 #[rustfmt::skip] pub fn install_intl_builtins(vm: &mut Vm) {
     let _scope = super::meta::InstallScope::enter();
@@ -736,4 +946,5 @@ keyword_getter!(locale_first_day_prop, "fw");
     define_to_string_tag(vm, locale_proto, "Intl.Locale");
     number_format::install(vm, intl); date_time_format::install(vm, intl); misc::install(vm, intl);
     let atom = vm.atoms.intern("Intl"); vm.declare_global(atom, intl, true);
+    install_locale_string_overrides(vm);
 }

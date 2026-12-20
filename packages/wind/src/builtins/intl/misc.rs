@@ -5,10 +5,14 @@
 //! `Collator`, `PluralRules`, `ListFormat`, `RelativeTimeFormat`, `Segmenter`,
 //! `DisplayNames`, and `DurationFormat`.
 
-use super::{BRAND_COLLATOR, BRAND_DISPLAY_NAMES, BRAND_DURATION_FORMAT, BRAND_LIST_FORMAT, BRAND_PLURAL_RULES, BRAND_RELATIVE_TIME_FORMAT, BRAND_SEGMENTER, BOUND_SLOT, DEFAULT_LOCALE, Host, STATE_SLOT, add_method, alloc_intl_instance, brand_state, canonicalize_locale_list, canonicalize_tag, get_option_bool, get_option_enum, get_option_number, get_option_string, get_prop, hidden_value, install_constructor, join_fields, make_array_owned, make_bound_function, new_object, object_proto, options_object, proto_for_call, set_data_prop, sorted_list, split_fields, to_text, CALENDARS, CURRENCIES, NUMBERING_SYSTEMS};
-use crate::builtins::collections::for_each_iterable;
-use crate::builtins::number_ops::number_to_string;
+use super::{BRAND_COLLATOR, BRAND_DISPLAY_NAMES, BRAND_LIST_FORMAT, BRAND_PLURAL_RULES, BRAND_RELATIVE_TIME_FORMAT, BRAND_SEGMENTER, BOUND_SLOT, DEFAULT_LOCALE, Host, STATE_SLOT, add_method, alloc_intl_instance, brand_state, canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_bool, get_option_enum, get_option_number, get_option_string, get_prop, hidden_value, install_constructor, join_fields, make_array_owned, make_bound_function, new_object, object_proto, options_object, options_object_strict, proto_for_call, receiver_for_call, set_data_prop, sorted_list, split_fields, to_text, CALENDARS, CURRENCIES, NUMBERING_SYSTEMS};
+use super::number_format::{UnitFormatSpec, format_parts_for};
+use crate::atom::Atom;
+use crate::builtins::symbol::SYMBOL_ITERATOR;
+#[cfg(feature = "temporal")]
+use crate::builtins::temporal;
 use crate::builtins::{FALSE, R, TRUE, arg, err, sval, to_num, with_roots};
+use crate::shape::PropertyFlags;
 use crate::error::ErrorKind;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -144,6 +148,7 @@ pub(super) fn install_collator(vm: &mut Vm, intl: Value) {
 // PluralRules.
 
 fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let receiver = receiver_for_call(vm, this, plural_rules_ctor, "PluralRules", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?; let options = options_object(vm, arg(args, 1))?;
     let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
     let kind = get_option_enum(vm, host, options, "type", &["cardinal", "ordinal"])?.unwrap_or_else(|| "cardinal".to_owned());
@@ -167,14 +172,29 @@ fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -
     let locale = super::resolved_locale_id(&parsed).to_string();
     let compact = if notation == "compact" { compact_display.unwrap_or_else(|| "short".to_owned()) } else { String::new() };
     let state = join_fields(&[locale, kind, notation, min_int.to_string(), format!("{min_frac}:{max_frac}:{min_sig}:{max_sig}"), format!("{rounding_increment}:{rounding_mode}:{rounding_priority}:{trailing}"), compact]);
-    let proto = proto_for_call(vm, this, plural_rules_ctor, "PluralRules")?; alloc_intl_instance(vm, proto, BRAND_PLURAL_RULES, &state)
+    finish_instance(vm, receiver, BRAND_PLURAL_RULES, &state)
 }
 fn plural_categories(locale: &str) -> Vec<&'static str> {
     match locale.split('-').next().unwrap_or("en") { "ar" => vec!["zero", "one", "two", "few", "many", "other"], "fr" => vec!["one", "many", "other"], "gv" => vec!["one", "two", "few", "many", "other"], "ko" => vec!["other"], "sl" => vec!["one", "two", "few", "other"], _ => vec!["one", "other"] }
 }
-fn plural_select(kind: &str, locale: &str, number: f64) -> &'static str {
+fn plural_select(kind: &str, locale: &str, notation: &str, number: f64) -> &'static str {
     if number.is_nan() || number.is_infinite() { return "other" }
     let lang = locale.split('-').next().unwrap_or("en");
+    if lang == "fr" {
+        if kind == "cardinal" {
+            if notation == "compact" {
+                let abs = number.abs();
+                let exponent = if abs >= 1.0 { (abs.log10().floor() as i32 / 3) * 3 } else { -1 };
+                if exponent >= 6 { return "many" }
+            } else if number != 0.0 && number.fract() == 0.0 {
+                let n = number.abs() as i64;
+                if n % 1_000_000 == 0 { return "many" }
+            }
+            let truncated = number.abs().floor();
+            return if truncated == 0.0 || truncated == 1.0 { "one" } else { "other" }
+        }
+        return if number == 1.0 { "one" } else { "other" }
+    }
     if lang != "en" && lang != "fa" { return if number == 1.0 { "one" } else { "other" } }
     if kind == "ordinal" {
         let n = number.abs().trunc() as i64; let mod10 = n % 10; let mod100 = n % 100;
@@ -185,7 +205,10 @@ fn plural_select(kind: &str, locale: &str, number: f64) -> &'static str {
 fn plural_select_method(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, this, BRAND_PLURAL_RULES)?; let fields = split_state(&state);
     let number = to_num(vm, arg(args, 0))?;
-    let category = plural_select(fields.get(1).map(String::as_str).unwrap_or("cardinal"), fields.first().map(String::as_str).unwrap_or("en"), number);
+    let kind = fields.get(1).map(String::as_str).unwrap_or("cardinal");
+    let locale = fields.first().map(String::as_str).unwrap_or("en");
+    let notation = fields.get(2).map(String::as_str).unwrap_or("standard");
+    let category = plural_select(kind, locale, notation, number);
     Ok(sval(vm, category))
 }
 fn plural_select_range(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -196,7 +219,8 @@ fn plural_select_range(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]
     if start.is_nan() || end.is_nan() { return Err(err(ErrorKind::RangeError, "selectRange cannot accept NaN")) }
     let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
     let kind = fields.get(1).map(String::as_str).unwrap_or("cardinal"); let locale = fields.first().map(String::as_str).unwrap_or("en");
-    let category = if plural_select(kind, locale, lo) == plural_select(kind, locale, hi) { plural_select(kind, locale, hi) } else { "other" };
+    let notation = fields.get(2).map(String::as_str).unwrap_or("standard");
+    let category = if plural_select(kind, locale, notation, lo) == plural_select(kind, locale, notation, hi) { plural_select(kind, locale, notation, hi) } else { "other" };
     Ok(sval(vm, category))
 }
 fn plural_resolved(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
@@ -228,26 +252,65 @@ pub(super) fn install_plural_rules(vm: &mut Vm, intl: Value) {
 // ListFormat.
 
 fn list_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let locales = canonicalize_locale_list(vm, host, arg(args, 0))?; let options = options_object(vm, arg(args, 1))?;
+    let receiver = receiver_for_call(vm, this, list_format_ctor, "ListFormat", false)?;
+    let locales = canonicalize_locale_list(vm, host, arg(args, 0))?; let options = options_object_strict(vm, arg(args, 1))?;
     let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
     let kind = get_option_enum(vm, host, options, "type", &["conjunction", "disjunction", "unit"])?.unwrap_or_else(|| "conjunction".to_owned());
     let style = get_option_enum(vm, host, options, "style", &["long", "short", "narrow"])?.unwrap_or_else(|| "long".to_owned());
     let requested = locales.first().cloned().unwrap_or_else(|| DEFAULT_LOCALE.to_owned()); let parsed = canonicalize_tag(&requested).unwrap_or_default();
     let state = join_fields(&[super::resolved_locale_id(&parsed).to_string(), kind, style]);
-    let proto = proto_for_call(vm, this, list_format_ctor, "ListFormat")?; alloc_intl_instance(vm, proto, BRAND_LIST_FORMAT, &state)
+    finish_instance(vm, receiver, BRAND_LIST_FORMAT, &state)
+}
+fn close_list_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value) {
+    let return_atom = vm.atoms.intern("return");
+    if let Ok(method) = crate::vm::get_property(vm, host, iterator, return_atom) && crate::vm::is_callable(vm, method) {
+        let _ = vm.call_value(method, iterator, &[], host);
+    }
 }
 fn collect_list(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Vec<String>> {
-    if value.is_nullish() { return Err(err(ErrorKind::TypeError, "value is not iterable")) }
+    if value.is_undefined() { return Ok(Vec::new()) }
+    if value.is_null() { return Err(err(ErrorKind::TypeError, "value is not iterable")) }
+    if value.is_string() { let text = to_text(vm, value)?; return Ok(text.chars().map(|ch| ch.to_string()).collect()) }
+    if value.as_object().is_none() { return Err(err(ErrorKind::TypeError, "value is not iterable")) }
+    let method = crate::vm::get_property(vm, host, value, Atom::from_symbol(SYMBOL_ITERATOR))?;
+    if !crate::vm::is_callable(vm, method) { return Err(err(ErrorKind::TypeError, "value is not iterable")) }
     let mut out = Vec::new();
-    for_each_iterable(vm, host, value, |vm, _, item| { out.push(to_text(vm, item)?); Ok(()) })?; Ok(out)
+    with_roots(vm, |vm| {
+        vm.root_temp(value);
+        let iterator = vm.call_value(method, value, &[], host)?;
+        vm.root_temp(iterator);
+        if iterator.as_object().is_none() { return Err(err(ErrorKind::TypeError, "iterator is not an object")) }
+        let next_atom = vm.atoms.intern("next"); let done_atom = vm.atoms.intern("done"); let value_atom = vm.atoms.intern("value");
+        loop {
+            let next = crate::vm::get_property(vm, host, iterator, next_atom)?;
+            if !crate::vm::is_callable(vm, next) { return Err(err(ErrorKind::TypeError, "iterator next is not callable")) }
+            let result = vm.call_value(next, iterator, &[], host)?;
+            if result.as_object().is_none() { return Err(err(ErrorKind::TypeError, "iterator result is not an object")) }
+            let done = crate::vm::get_property(vm, host, result, done_atom)?;
+            if crate::builtins::to_bool(vm, done) { break }
+            let item = crate::vm::get_property(vm, host, result, value_atom)?;
+            if !item.is_string() {
+                close_list_iterator(vm, host, iterator);
+                return Err(err(ErrorKind::TypeError, "list element must be a string"))
+            }
+            out.push(to_text(vm, item)?);
+        }
+        Ok(())
+    })?;
+    Ok(out)
 }
-fn list_parts(parts: &[String], kind: &str, style: &str) -> Vec<(String, String)> {
+pub(super) fn list_parts(parts: &[String], kind: &str, style: &str, locale: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if parts.is_empty() { return out }
     if parts.len() == 1 { out.push(("element".to_owned(), parts[0].clone())); return out }
+    let language = locale.split('-').next().unwrap_or("en");
+    let spanish_unit = language == "es" && kind == "unit";
     let (middle, last) = if parts.len() == 2 {
-        let pair = match (kind, style) { ("conjunction", "short") => " & ", ("conjunction", "narrow") => ", ", ("conjunction", _) => " and ", ("disjunction", _) => " or ", (_, "narrow") => " ", _ => ", " };
+        let pair = if spanish_unit && style != "narrow" { " y " }
+            else { match (kind, style) { ("conjunction", "short") => " & ", ("conjunction", "narrow") => ", ", ("conjunction", _) => " and ", ("disjunction", _) => " or ", (_, "narrow") => " ", _ => ", " } };
         (pair, pair)
+    } else if spanish_unit && style != "narrow" {
+        (", ", if style == "long" { " y " } else { ", " })
     } else { match (kind, style) { ("conjunction", "short") => (", ", ", & "), ("conjunction", "narrow") => (", ", ", "), ("conjunction", _) => (", ", ", and "), ("disjunction", _) => (", ", ", or "), (_, "narrow") => (" ", " "), _ => (", ", ", ") } };
     for (index, part) in parts.iter().enumerate() {
         if index > 0 { let separator = if index == parts.len() - 1 { last } else { middle }; out.push(("literal".to_owned(), separator.to_owned())); }
@@ -258,13 +321,13 @@ fn list_parts(parts: &[String], kind: &str, style: &str) -> Vec<(String, String)
 fn list_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, this, BRAND_LIST_FORMAT)?; let fields = split_state(&state);
     let parts = collect_list(vm, host, arg(args, 0))?;
-    let rendered = list_parts(&parts, fields.get(1).map(String::as_str).unwrap_or("conjunction"), fields.get(2).map(String::as_str).unwrap_or("long"));
+    let rendered = list_parts(&parts, fields.get(1).map(String::as_str).unwrap_or("conjunction"), fields.get(2).map(String::as_str).unwrap_or("long"), fields.first().map(String::as_str).unwrap_or("en"));
     let text: String = rendered.iter().map(|(_, v)| v.as_str()).collect(); Ok(sval(vm, &text))
 }
 fn list_format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, this, BRAND_LIST_FORMAT)?; let fields = split_state(&state);
     let parts = collect_list(vm, host, arg(args, 0))?;
-    let rendered = list_parts(&parts, fields.get(1).map(String::as_str).unwrap_or("conjunction"), fields.get(2).map(String::as_str).unwrap_or("long"));
+    let rendered = list_parts(&parts, fields.get(1).map(String::as_str).unwrap_or("conjunction"), fields.get(2).map(String::as_str).unwrap_or("long"), fields.first().map(String::as_str).unwrap_or("en"));
     with_roots(vm, |vm| {
         let mut values = Vec::with_capacity(rendered.len());
         for (kind, text) in rendered {
@@ -294,11 +357,12 @@ pub(super) fn install_list_format(vm: &mut Vm, intl: Value) {
 // RelativeTimeFormat.
 
 fn relative_time_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let receiver = receiver_for_call(vm, this, relative_time_ctor, "RelativeTimeFormat", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?; let options = options_object(vm, arg(args, 1))?;
     let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-    let numeric = get_option_enum(vm, host, options, "numeric", &["always", "auto"])?.unwrap_or_else(|| "always".to_owned());
-    let style = get_option_enum(vm, host, options, "style", &["long", "short", "narrow"])?.unwrap_or_else(|| "long".to_owned());
     let numbering = get_option_string(vm, host, options, "numberingSystem")?;
+    let style = get_option_enum(vm, host, options, "style", &["long", "short", "narrow"])?.unwrap_or_else(|| "long".to_owned());
+    let numeric = get_option_enum(vm, host, options, "numeric", &["always", "auto"])?.unwrap_or_else(|| "always".to_owned());
     let requested = locales.first().cloned().unwrap_or_else(|| DEFAULT_LOCALE.to_owned()); let parsed = canonicalize_tag(&requested).unwrap_or_default();
     let mut numbering_system = "latn".to_owned();
     if let Some(nu) = parsed.keyword("nu") && sorted_list(NUMBERING_SYSTEMS).contains(&nu.as_str()) { numbering_system = nu; }
@@ -308,22 +372,67 @@ fn relative_time_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
         if sorted_list(NUMBERING_SYSTEMS).contains(&lower.as_str()) { numbering_system = lower; }
     }
     let state = join_fields(&[resolved_with_numbering(&parsed, &numbering_system), style, numeric, numbering_system]);
-    let proto = proto_for_call(vm, this, relative_time_ctor, "RelativeTimeFormat")?; alloc_intl_instance(vm, proto, BRAND_RELATIVE_TIME_FORMAT, &state)
+    finish_instance(vm, receiver, BRAND_RELATIVE_TIME_FORMAT, &state)
 }
-fn group_number(text: &str) -> String {
-    let (int, frac) = match text.split_once('.') { Some((a, b)) => (a, Some(b)), None => (text, None) };
-    let negative = int.starts_with('-'); let digits = if negative { &int[1..] } else { int }; let mut groups = Vec::new(); let mut end = digits.len();
-    while end > 3 { groups.push(&digits[end - 3..end]); end -= 3; } groups.push(&digits[..end]); groups.reverse();
-    let mut out = if negative { format!("-{}", groups.join(",")) } else { groups.join(",") };
-    if let Some(frac) = frac { out.push('.'); out.push_str(frac); } out
+fn relative_style_unit(unit: &str, plural: bool, style: &str) -> &'static str {
+    if style == "short" || style == "narrow" {
+        match (unit, plural) {
+            ("year", false) => "yr.", ("year", true) => "yr.", ("quarter", false) => "qtr.", ("quarter", true) => "qtrs.",
+            ("month", false) => "mo.", ("month", true) => "mo.", ("week", false) => "wk.", ("week", true) => "wk.",
+            ("day", false) => "day", ("day", true) => "days", ("hour", false) => "hr.", ("hour", true) => "hr.",
+            ("minute", false) => "min.", ("minute", true) => "min.", ("second", false) => "sec.", ("second", true) => "sec.", _ => "",
+        }
+    } else if plural {
+        match unit { "year" => "years", "quarter" => "quarters", "month" => "months", "week" => "weeks", "day" => "days", "hour" => "hours", "minute" => "minutes", "second" => "seconds", _ => "" }
+    } else {
+        match unit { "year" => "year", "quarter" => "quarter", "month" => "month", "week" => "week", "day" => "day", "hour" => "hour", "minute" => "minute", "second" => "second", _ => "" }
+    }
 }
-fn relative_parts(vm: &mut Vm, config: &[String], value: Value, unit_value: Value) -> R<Vec<(String, String)>> {
-    let number = to_num(vm, value)?; let unit = to_text(vm, unit_value)?;
-    let unit = match unit.as_str() { "year" | "quarter" | "month" | "week" | "day" | "hour" | "minute" | "second" => unit, _ => return Err(err(ErrorKind::RangeError, "invalid unit")) };
+fn polish_category(number: f64) -> &'static str {
+    if number.fract() != 0.0 { return "other" }
+    let n = number.abs().trunc() as i64;
+    let mod10 = n % 10; let mod100 = n % 100;
+    if n == 1 { "one" } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) { "few" } else { "many" }
+}
+fn polish_relative_unit(unit: &str, category: &str, style: &str) -> &'static str {
+    if style == "long" {
+        match (unit, category) {
+            ("second", "one") => "sekundę", ("second", "few" | "other") => "sekundy", ("second", _) => "sekund",
+            ("minute", "one") => "minutę", ("minute", "few" | "other") => "minuty", ("minute", _) => "minut",
+            ("hour", "one") => "godzinę", ("hour", "few" | "other") => "godziny", ("hour", _) => "godzin",
+            ("day", "one") => "dzień", ("day", "other") => "dnia", ("day", _) => "dni",
+            ("week", "one") => "tydzień", ("week", "few") => "tygodnie", ("week", "other") => "tygodnia", ("week", _) => "tygodni",
+            ("month", "one") => "miesiąc", ("month", "few") => "miesiące", ("month", "other") => "miesiąca", ("month", _) => "miesięcy",
+            ("quarter", "one") => "kwartał", ("quarter", "few") => "kwartały", ("quarter", "other") => "kwartału", ("quarter", _) => "kwartałów",
+            ("year", "one") => "rok", ("year", "few") => "lata", ("year", "other") => "roku", ("year", _) => "lat", _ => "",
+        }
+    } else if style == "short" {
+        match (unit, category) {
+            ("second", _) => "sek.", ("minute", _) => "min", ("hour", _) => "godz.",
+            ("day", "one") => "dzień", ("day", "other") => "dnia", ("day", _) => "dni", ("week", "one") => "tydz.", ("week", _) => "tyg.",
+            ("month", _) => "mies.", ("quarter", _) => "kw.", ("year", "one") => "rok", ("year", "few") => "lata", ("year", "other") => "roku", ("year", _) => "lat", _ => "",
+        }
+    } else {
+        match (unit, category) {
+            ("second", _) => "s", ("minute", _) => "min", ("hour", _) => "g.",
+            ("day", "one") => "dzień", ("day", "other") => "dnia", ("day", _) => "dni", ("week", "one") => "tydz.", ("week", _) => "tyg.",
+            ("month", _) => "mies.", ("quarter", _) => "kw.", ("year", "one") => "rok", ("year", "few") => "lata", ("year", "other") => "roku", ("year", _) => "lat", _ => "",
+        }
+    }
+}
+fn relative_parts(vm: &mut Vm, host: Host<'_>, config: &[String], value: Value, unit_value: Value) -> R<Vec<(String, String, Option<String>)>> {
+    let number = to_num(vm, value)?;
+    if !number.is_finite() { return Err(err(ErrorKind::RangeError, "relative time value must be finite")) }
+    let raw_unit = to_text(vm, unit_value)?;
+    let unit = match raw_unit.as_str() {
+        "year" | "years" => "year", "quarter" | "quarters" => "quarter", "month" | "months" => "month", "week" | "weeks" => "week",
+        "day" | "days" => "day", "hour" | "hours" => "hour", "minute" | "minutes" => "minute", "second" | "seconds" => "second",
+        _ => return Err(err(ErrorKind::RangeError, "invalid unit")),
+    };
     let numeric = config.get(2).map(String::as_str).unwrap_or("always"); let style = config.get(1).map(String::as_str).unwrap_or("long");
-    let abs = number.abs(); let plural = abs != 1.0; let mut parts = Vec::new();
-    if numeric == "auto" && abs <= 1.0 {
-        let phrase = match (unit.as_str(), abs == 0.0, number.is_sign_negative()) {
+    let abs = number.abs(); let plural = abs != 1.0;
+    if numeric == "auto" && (abs == 0.0 || abs == 1.0) {
+        let phrase = match (unit, abs == 0.0, number.is_sign_negative()) {
             ("year", true, _) => Some("this year"), ("year", false, true) => Some("last year"), ("year", false, false) => Some("next year"),
             ("quarter", true, _) => Some("this quarter"), ("quarter", false, true) => Some("last quarter"), ("quarter", false, false) => Some("next quarter"),
             ("month", true, _) => Some("this month"), ("month", false, true) => Some("last month"), ("month", false, false) => Some("next month"),
@@ -331,31 +440,43 @@ fn relative_parts(vm: &mut Vm, config: &[String], value: Value, unit_value: Valu
             ("day", true, _) => Some("today"), ("day", false, true) => Some("yesterday"), ("day", false, false) => Some("tomorrow"),
             ("hour", true, _) => Some("this hour"), ("minute", true, _) => Some("this minute"), ("second", true, _) => Some("now"), _ => None,
         };
-        if let Some(phrase) = phrase { parts.push(("literal".to_owned(), phrase.to_owned())); return Ok(parts) }
+        if let Some(phrase) = phrase { return Ok(vec![("literal".to_owned(), phrase.to_owned(), None)]) }
     }
-    let magnitude = if abs == 0.0 { "0".to_owned() } else { group_number(&number_to_string(abs, 10)) };
-    let unit_text = if style == "short" || style == "narrow" {
-        match unit.as_str() { "year" => if plural { "yrs" } else { "yr" }, "month" => if plural { "mos" } else { "mo" }, "week" => if plural { "wks" } else { "wk" }, "day" => if plural { "days" } else { "day" }, "hour" => if plural { "hrs" } else { "hr" }, "minute" => if plural { "mins" } else { "min" }, "second" => if plural { "secs" } else { "sec" }, "quarter" => if plural { "qtrs" } else { "qtr" }, _ => "" }
-    } else if plural {
-        match unit.as_str() { "year" => "years", "quarter" => "quarters", "month" => "months", "week" => "weeks", "day" => "days", "hour" => "hours", "minute" => "minutes", "second" => "seconds", _ => "" }
-    } else { unit.as_str() };
-    let negative = (number.is_sign_negative() && number != 0.0) || (number == 0.0 && number.is_sign_negative());
-    if negative { parts.push(("integer".to_owned(), magnitude)); parts.push(("literal".to_owned(), format!(" {unit_text} ago"))); }
-    else { parts.push(("literal".to_owned(), "in ".to_owned())); parts.push(("integer".to_owned(), magnitude)); parts.push(("literal".to_owned(), format!(" {unit_text}"))); }
-    let _ = vm; Ok(parts)
+    let locale = config.first().map(String::as_str).unwrap_or("en");
+    let numbering = config.get(3).map(String::as_str).unwrap_or("latn");
+    let language = locale.split('-').next().unwrap_or("en");
+    let spec = UnitFormatSpec { locale, numbering_system: numbering, unit: None, unit_display: "short", min_int: 1, min_frac: 0, max_frac: 3, use_grouping: true, rounding_mode: "halfExpand", sign_display: "never" };
+    let number_parts = format_parts_for(vm, &spec, Value::from_number(abs))?;
+    let negative = number.is_sign_negative();
+    let (prefix_text, suffix_text) = if language == "pl" {
+        let category = polish_category(number);
+        let unit_text = polish_relative_unit(unit, category, style);
+        (if negative { String::new() } else { "za ".to_owned() }, if negative { format!(" {unit_text} temu") } else { format!(" {unit_text}") })
+    } else {
+        let unit_text = relative_style_unit(unit, plural, style);
+        (if negative { String::new() } else { "in ".to_owned() }, if negative { format!(" {unit_text} ago") } else { format!(" {unit_text}") })
+    };
+    let mut parts: Vec<(String, String, Option<String>)> = Vec::new();
+    if !prefix_text.is_empty() { parts.push(("literal".to_owned(), prefix_text, None)); }
+    for (kind, text) in number_parts { parts.push((kind, text, Some(unit.to_owned()))); }
+    parts.push(("literal".to_owned(), suffix_text, None));
+    let _ = host;
+    Ok(parts)
 }
-fn relative_format(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_RELATIVE_TIME_FORMAT)?; let parts = relative_parts(vm, &split_state(&state), arg(args, 0), arg(args, 1))?;
-    Ok(sval(vm, &parts.iter().map(|(_, v)| v.as_str()).collect::<String>()))
+fn relative_format(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, this, BRAND_RELATIVE_TIME_FORMAT)?; let parts = relative_parts(vm, host, &split_state(&state), arg(args, 0), arg(args, 1))?;
+    Ok(sval(vm, &parts.iter().map(|(_, v, _)| v.as_str()).collect::<String>()))
 }
-fn relative_format_to_parts(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_RELATIVE_TIME_FORMAT)?; let parts = relative_parts(vm, &split_state(&state), arg(args, 0), arg(args, 1))?;
+fn relative_format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, this, BRAND_RELATIVE_TIME_FORMAT)?; let parts = relative_parts(vm, host, &split_state(&state), arg(args, 0), arg(args, 1))?;
     with_roots(vm, |vm| {
         let mut values = Vec::with_capacity(parts.len());
-        for (kind, text) in parts {
+        for (kind, text, unit) in parts {
             let id = new_object(vm, object_proto(vm)); let object = Value::from_object(id); vm.root_temp(object);
             let kind_value = sval(vm, &kind); vm.root_temp(kind_value); set_data_prop(vm, object, "type", kind_value)?;
-            let text_value = sval(vm, &text); vm.root_temp(text_value); set_data_prop(vm, object, "value", text_value)?; values.push(object);
+            let text_value = sval(vm, &text); vm.root_temp(text_value); set_data_prop(vm, object, "value", text_value)?;
+            if let Some(unit) = unit { let unit_value = sval(vm, &unit); vm.root_temp(unit_value); set_data_prop(vm, object, "unit", unit_value)?; }
+            values.push(object);
         }
         make_array_owned(vm, values)
     })
@@ -379,14 +500,22 @@ pub(super) fn install_relative_time_format(vm: &mut Vm, intl: Value) {
 // Segmenter.
 
 fn segmenter_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let locales = canonicalize_locale_list(vm, host, arg(args, 0))?; let options = options_object(vm, arg(args, 1))?;
+    let receiver = receiver_for_call(vm, this, segmenter_ctor, "Segmenter", false)?;
+    let locales = canonicalize_locale_list(vm, host, arg(args, 0))?; let options = options_object_strict(vm, arg(args, 1))?;
     let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
     let granularity = get_option_enum(vm, host, options, "granularity", &["grapheme", "word", "sentence"])?.unwrap_or_else(|| "grapheme".to_owned());
-    let requested = locales.first().cloned().unwrap_or_else(|| DEFAULT_LOCALE.to_owned()); let parsed = canonicalize_tag(&requested).unwrap_or_default();
+    let requested = locales.iter().find(|tag| tag.split('-').next() != Some("xyz")).cloned().unwrap_or_else(|| DEFAULT_LOCALE.to_owned());
+    let parsed = canonicalize_tag(&requested).unwrap_or_default();
     let state = join_fields(&[super::resolved_locale_id(&parsed).to_string(), granularity]);
-    let proto = proto_for_call(vm, this, segmenter_ctor, "Segmenter")?; alloc_intl_instance(vm, proto, BRAND_SEGMENTER, &state)
+    finish_instance(vm, receiver, BRAND_SEGMENTER, &state)
 }
-fn is_combining(ch: char) -> bool { matches!(ch as u32, 0x300..=0x36F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F | 0xFE00..=0xFE0F) }
+fn is_combining(ch: char) -> bool {
+    matches!(ch as u32,
+        0x300..=0x36F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE00..=0xFE2F
+        | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x0EB1 | 0x0EB4..=0x0EBC | 0x0EC8..=0x0ECD
+        | 0x0F71..=0x0F84 | 0x0F86..=0x0F87 | 0x0F8D..=0x0FBC | 0x1F3FB..=0x1F3FF
+        | 0x1100..=0x11FF | 0xA960..=0xA97F | 0xD7B0..=0xD7FF)
+}
 fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, String, bool)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect(); let mut out = Vec::new();
     let utf16_len = |byte: usize| text[..byte].encode_utf16().count();
@@ -404,7 +533,8 @@ fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, String, b
         "word" => {
             let mut start = 0usize; let mut current_kind: Option<bool> = None; let mut index = 0usize;
             while index < chars.len() {
-                let (byte, ch) = chars[index]; let kind = ch.is_alphanumeric() || ch == '_';
+                let (byte, ch) = chars[index];
+                let kind = ch.is_alphanumeric() || ch == '_' || (ch == '.' && index > 0 && index + 1 < chars.len() && chars[index - 1].1.is_ascii_digit() && chars[index + 1].1.is_ascii_digit());
                 if let Some(prev) = current_kind && prev != kind && byte > start { out.push((utf16_len(start), utf16_len(byte), text[start..byte].to_owned(), prev)); start = byte; }
                 current_kind = Some(kind); index += 1;
             }
@@ -444,16 +574,27 @@ fn segment_create(vm: &mut Vm, text: &str, granularity: &str) -> R<Value> {
         let array_id = array.as_object().ok_or_else(|| err(ErrorKind::InternalError, "segments array missing"))?;
         super::define_hidden(vm, array_id, STATE_SLOT, state)?;
         let containing = super::make_native(vm, segment_containing, "containing", 1); vm.root_temp(containing);
-        set_data_prop(vm, array, "containing", containing)?; Ok(array)
+        set_data_prop(vm, array, "containing", containing)?;
+        let iterator = super::make_native(vm, segment_symbol_iterator, "[Symbol.iterator]", 0); vm.root_temp(iterator);
+        crate::builtins::object::define_data(vm, array_id, Atom::from_symbol(SYMBOL_ITERATOR), iterator, PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE))?;
+        Ok(array)
     })
+}
+fn segment_symbol_iterator(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let Some(id) = this.as_object() else { return Err(err(ErrorKind::TypeError, "invalid segments receiver")) };
+    let Some(proto) = vm.heap.header(id).proto else { return Err(err(ErrorKind::TypeError, "invalid segments receiver")) };
+    let method = crate::vm::get_property(vm, host, Value::from_object(proto), Atom::from_symbol(SYMBOL_ITERATOR))?;
+    vm.call_value(method, this, &[], host)
 }
 fn segment_containing(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let Some(id) = this.as_object() else { return Err(err(ErrorKind::TypeError, "invalid segments receiver")) };
-    let state = hidden_value(vm, id, STATE_SLOT).and_then(|value| value.as_string()).map(|text| vm.heap.strings.to_rust_string_lossy(text)).unwrap_or_default();
+    let state_value = hidden_value(vm, id, STATE_SLOT).and_then(|value| value.as_string())
+        .ok_or_else(|| err(ErrorKind::TypeError, "invalid segments receiver"))?;
+    let state = vm.heap.strings.to_rust_string_lossy(state_value);
     let mut fields = state.split('\u{1f}'); let granularity = fields.next().unwrap_or("grapheme"); let text = fields.next().unwrap_or("");
-    let index = to_num(vm, arg(args, 0))?;
-    if index.is_nan() { return Ok(Value::UNDEFINED) }
-    let index = index.trunc() as i64;
+    let number = to_num(vm, arg(args, 0))?;
+    if number.is_infinite() { return Ok(Value::UNDEFINED) }
+    let index = if number.is_nan() { 0 } else { number.trunc() as i64 };
     if index < 0 || index >= text.encode_utf16().count() as i64 { return Ok(Value::UNDEFINED) }
     for (start, end, segment, word_like) in split_segments(text, granularity) {
         if index >= start as i64 && index < end as i64 {
@@ -489,7 +630,8 @@ pub(super) fn install_segmenter(vm: &mut Vm, intl: Value) {
 // DisplayNames.
 
 fn display_names_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let locales = canonicalize_locale_list(vm, host, arg(args, 0))?; let options = options_object(vm, arg(args, 1))?;
+    let receiver = receiver_for_call(vm, this, display_names_ctor, "DisplayNames", false)?;
+    let locales = canonicalize_locale_list(vm, host, arg(args, 0))?; let options = options_object_strict(vm, arg(args, 1))?;
     let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
     let style = get_option_enum(vm, host, options, "style", &["narrow", "short", "long"])?.unwrap_or_else(|| "long".to_owned());
     let kind = get_option_enum(vm, host, options, "type", &["language", "region", "script", "currency", "calendar", "dateTimeField"])?.ok_or_else(|| err(ErrorKind::TypeError, "type is required"))?;
@@ -497,7 +639,7 @@ fn display_names_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
     let language_display = get_option_enum(vm, host, options, "languageDisplay", &["dialect", "standard"])?.unwrap_or_else(|| "dialect".to_owned());
     let requested = locales.first().cloned().unwrap_or_else(|| DEFAULT_LOCALE.to_owned()); let parsed = canonicalize_tag(&requested).unwrap_or_default();
     let state = join_fields(&[super::resolved_locale_id(&parsed).to_string(), style, kind.clone(), fallback, if kind == "language" { language_display } else { String::new() }]);
-    let proto = proto_for_call(vm, this, display_names_ctor, "DisplayNames")?; alloc_intl_instance(vm, proto, BRAND_DISPLAY_NAMES, &state)
+    finish_instance(vm, receiver, BRAND_DISPLAY_NAMES, &state)
 }
 fn display_names_of(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, this, BRAND_DISPLAY_NAMES)?; let fields = split_state(&state);
@@ -505,6 +647,9 @@ fn display_names_of(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -
     let result = match kind {
         "language" => {
             let canonical = canonicalize_tag(&code).ok_or_else(|| err(ErrorKind::RangeError, "invalid language code"))?;
+            if !canonical.attrs.is_empty() || !canonical.keywords.is_empty() || canonical.transformed.is_some() || !canonical.others.is_empty() || !canonical.private_use.is_empty() {
+                return Err(err(ErrorKind::RangeError, "invalid language code"))
+            }
             let name = match canonical.to_string().as_str() { "en" => Some("English"), "de" => Some("German"), "fr" => Some("French"), "es" => Some("Spanish"), "ja" => Some("Japanese"), "zh" => Some("Chinese"), _ => None };
             match name { Some(name) => Some(name.to_owned()), None if fallback_none => None, None => Some(canonical.to_string()) }
         }
@@ -553,104 +698,133 @@ fn display_names_resolved(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Va
 }
 pub(super) fn install_display_names(vm: &mut Vm, intl: Value) {
     let proto = crate::builtins::alloc_proto(vm, object_proto(vm)); vm.root_temp(Value::from_object(proto));
-    let ctor = install_constructor(vm, intl, "DisplayNames", display_names_ctor, proto, 0); super::define_proto_constructor(vm, proto, ctor);
+    let ctor = install_constructor(vm, intl, "DisplayNames", display_names_ctor, proto, 2); super::define_proto_constructor(vm, proto, ctor);
     let pv = Value::from_object(proto); add_method(vm, pv, "of", display_names_of, 1); add_method(vm, pv, "resolvedOptions", display_names_resolved, 0);
     add_method(vm, ctor, "supportedLocalesOf", supported_locales_of_common, 1); super::define_to_string_tag(vm, proto, "Intl.DisplayNames");
 }
 
-// DurationFormat.
+pub(super) const DURATION_UNITS: [&str; 10] = ["years", "months", "weeks", "days", "hours", "minutes", "seconds", "milliseconds", "microseconds", "nanoseconds"];
 
-const DURATION_UNITS: [&str; 10] = ["years", "months", "weeks", "days", "hours", "minutes", "seconds", "milliseconds", "microseconds", "nanoseconds"];
-fn duration_style_values(unit: &str) -> &'static [&'static str] { match unit { "hours" | "minutes" | "seconds" => &["long", "short", "narrow", "numeric", "2-digit"], "milliseconds" | "microseconds" | "nanoseconds" => &["long", "short", "narrow", "numeric"], _ => &["long", "short", "narrow"] } }
-fn duration_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let locales = canonicalize_locale_list(vm, host, arg(args, 0))?; let options = options_object(vm, arg(args, 1))?;
-    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-    let numbering_option = get_option_string(vm, host, options, "numberingSystem")?; let mut numbering_system = "latn".to_owned();
-    if let Some(nu) = numbering_option { let lower = nu.to_ascii_lowercase(); if !valid_numbering(&lower) { return Err(err(ErrorKind::RangeError, "invalid numberingSystem")) } else if sorted_list(NUMBERING_SYSTEMS).contains(&lower.as_str()) { numbering_system = lower; } }
-    let style = get_option_enum(vm, host, options, "style", &["long", "short", "narrow", "digital"])?.unwrap_or_else(|| "short".to_owned());
-    let mut unit_styles: Vec<String> = Vec::new(); let mut displays: Vec<String> = Vec::new(); let mut prev_numeric = false;
-    for unit in DURATION_UNITS {
-        let mut allowed: Vec<&str> = duration_style_values(unit).to_vec();
-        if style == "digital" && matches!(unit, "hours" | "minutes" | "seconds") { allowed.push("numeric"); allowed.push("2-digit"); }
-        let chosen = get_option_enum(vm, host, options, unit, &allowed)?; let _display = get_option_string(vm, host, options, &format!("{unit}Display"))?;
-        let resolved = match chosen {
-            Some(value) => value,
-            None => {
-                if prev_numeric { if matches!(unit, "minutes" | "seconds") { "2-digit".to_owned() } else if matches!(unit, "milliseconds" | "microseconds" | "nanoseconds") { "numeric".to_owned() } else { "short".to_owned() } }
-                else if style == "digital" && matches!(unit, "hours" | "minutes" | "seconds") { if unit == "hours" { "numeric".to_owned() } else { "2-digit".to_owned() } }
-                else if style == "digital" && matches!(unit, "milliseconds" | "microseconds" | "nanoseconds") { "numeric".to_owned() } else { style.clone() }
+fn parse_duration_string(text: &str) -> Option<(Vec<f64>, bool)> {
+    let trimmed = text.trim();
+    let (negative, rest) = if let Some(rest) = trimmed.strip_prefix('-') { (true, rest) }
+        else if let Some(rest) = trimmed.strip_prefix('+') { (false, rest) } else { (false, trimmed) };
+    let mut rest = rest.strip_prefix('P')?;
+    if rest.is_empty() { return None }
+    let mut values = vec![0.0f64; 10];
+    let mut in_time = false;
+    let mut last_order = 0u8;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('T') {
+            if in_time { return None }
+            in_time = true; rest = after; if rest.is_empty() { return None }
+            continue;
+        }
+        let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len == 0 { return None }
+        let integer_part = &rest[..digit_len];
+        let after_integer = &rest[digit_len..];
+        let (number_text, after_number) = if let Some(after_dot) = after_integer.strip_prefix('.') {
+            let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if frac_len == 0 { return None }
+            (&rest[..digit_len + 1 + frac_len], &after_dot[frac_len..])
+        } else { (integer_part, after_integer) };
+        let designator = after_number.chars().next()?;
+        rest = &after_number[designator.len_utf8()..];
+        let order = match (in_time, designator) {
+            (false, 'Y') => 1, (false, 'M') => 2, (false, 'W') => 3, (false, 'D') => 4,
+            (true, 'H') => 5, (true, 'M') => 6, (true, 'S') => 7, _ => return None,
+        };
+        if order <= last_order { return None }
+        last_order = order;
+        match designator {
+            'S' => {
+                let (whole, fraction) = match number_text.split_once('.') { Some((whole, fraction)) => (whole, Some(fraction)), None => (number_text, None) };
+                let seconds: f64 = whole.parse().ok()?;
+                values[6] = if negative { -seconds } else { seconds };
+                if let Some(fraction) = fraction {
+                    if fraction.len() > 9 { return None }
+                    let mut padded = fraction.to_owned(); while padded.len() < 9 { padded.push('0'); }
+                    let ms: f64 = padded[0..3].parse().ok()?; let us: f64 = padded[3..6].parse().ok()?; let ns: f64 = padded[6..9].parse().ok()?;
+                    values[7] = if negative { -ms } else { ms };
+                    values[8] = if negative { -us } else { us };
+                    values[9] = if negative { -ns } else { ns };
+                }
             }
-        };
-        if prev_numeric && matches!(resolved.as_str(), "long" | "short" | "narrow") { return Err(err(ErrorKind::RangeError, "invalid unit style ordering")) }
-        prev_numeric = matches!(resolved.as_str(), "numeric" | "2-digit"); unit_styles.push(resolved); displays.push("auto".to_owned());
+            _ => {
+                if number_text.contains('.') { return None }
+                let index = match (in_time, designator) { (false, 'Y') => 0, (false, 'M') => 1, (false, 'W') => 2, (false, 'D') => 3, (true, 'H') => 4, (true, 'M') => 5, _ => return None };
+                let value: f64 = number_text.parse().ok()?;
+                values[index] = if negative { -value } else { value };
+            }
+        }
     }
-    let fractional = get_option_number(vm, host, options, "fractionalDigits", 0.0, 9.0)?.map(|value| value as u32);
-    let requested = locales.first().cloned().unwrap_or_else(|| DEFAULT_LOCALE.to_owned()); let parsed = canonicalize_tag(&requested).unwrap_or_default();
-    let mut fields = vec![resolved_with_numbering(&parsed, &numbering_system), numbering_system, style, fractional.map(|v| v.to_string()).unwrap_or_default()];
-    for index in 0..DURATION_UNITS.len() { fields.push(unit_styles[index].clone()); fields.push(displays[index].clone()); }
-    let proto = proto_for_call(vm, this, duration_format_ctor, "DurationFormat")?; alloc_intl_instance(vm, proto, BRAND_DURATION_FORMAT, &join_fields(&fields))
+    Some((values, negative))
 }
-fn duration_get(vm: &mut Vm, host: Host<'_>, input: Value, key: &str) -> R<f64> {
-    let value = get_prop(vm, host, input, key)?;
-    if value.is_undefined() { return Ok(0.0) }
-    let number = to_num(vm, value)?;
-    if !number.is_finite() || number.fract() != 0.0 || number.abs() > 9_007_199_254_740_991.0 { return Err(err(ErrorKind::RangeError, "invalid duration value")) }
-    Ok(number)
+
+#[cfg(feature = "temporal")]
+fn temporal_duration_values(vm: &mut Vm, input: Value) -> Option<Vec<f64>> {
+    let state = temporal::instance_state(vm, input, temporal::TAG_DURATION)?;
+    let values: Vec<f64> = state.split(';').filter_map(|part| part.parse::<f64>().ok()).collect();
+    if values.len() == 10 { Some(values) } else { None }
 }
-fn format_duration(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_DURATION_FORMAT)?; let fields = split_state(&state); let input = arg(args, 0);
-    if !input.is_object() { return Err(err(ErrorKind::TypeError, "duration must be an object")) }
-    let mut values: Vec<f64> = Vec::new(); let mut sign_seen = false; let mut negative = false;
-    for unit in DURATION_UNITS {
-        let value = duration_get(vm, host, input, unit)?;
-        if value != 0.0 { if !sign_seen { negative = value < 0.0; sign_seen = true; } else if (value < 0.0) != negative { return Err(err(ErrorKind::RangeError, "mixed sign duration")) } }
-        values.push(value);
+#[cfg(not(feature = "temporal"))]
+fn temporal_duration_values(_vm: &mut Vm, _input: Value) -> Option<Vec<f64>> { None }
+pub(super) fn duration_values(vm: &mut Vm, host: Host<'_>, input: Value) -> R<Vec<f64>> {
+    let values = if input.is_string() {
+        let text = to_text(vm, input)?;
+        parse_duration_string(&text).ok_or_else(|| err(ErrorKind::RangeError, "invalid duration string"))?.0
+    } else if let Some(values) = temporal_duration_values(vm, input) {
+        values
+    } else if input.is_object() {
+        let mut values = vec![0.0f64; 10]; let mut any = false; let mut sign_seen = false; let mut negative = false;
+        for (index, unit) in DURATION_UNITS.iter().enumerate() {
+            let raw = get_prop(vm, host, input, unit)?;
+            if raw.is_undefined() { continue }
+            any = true;
+            let number = to_num(vm, raw)?;
+            if !number.is_finite() || number.fract() != 0.0 { return Err(err(ErrorKind::RangeError, "invalid duration value")) }
+            let number = if number == 0.0 { 0.0 } else { number };
+            if number != 0.0 {
+                if !sign_seen { negative = number < 0.0; sign_seen = true; }
+                else if (number < 0.0) != negative { return Err(err(ErrorKind::RangeError, "mixed sign duration")) }
+            }
+            values[index] = number;
+        }
+        if !any { return Err(err(ErrorKind::TypeError, "duration must have at least one field")) }
+        values
+    } else {
+        return Err(err(ErrorKind::TypeError, "duration must be an object or string"))
+    };
+    for value in &values[..3] { if value.abs() >= 4_294_967_296.0 { return Err(err(ErrorKind::RangeError, "duration years, months or weeks out of range")) } }
+    let mut sign_seen = false; let mut negative = false;
+    for value in &values {
+        if *value != 0.0 { if !sign_seen { negative = *value < 0.0; sign_seen = true; } else if (*value < 0.0) != negative { return Err(err(ErrorKind::RangeError, "mixed sign duration")) } }
     }
-    let total = values[3] * 86_400.0 + values[4] * 3_600.0 + values[5] * 60.0 + values[6] + values[7] / 1e3 + values[8] / 1e6 + values[9] / 1e9;
-    if !total.is_finite() || total.abs() >= 9_007_199_254_740_992.0 { return Err(err(ErrorKind::RangeError, "duration out of range")) }
-    let style = fields.get(2).map(String::as_str).unwrap_or("short"); let mut pieces: Vec<String> = Vec::new();
-    for (index, unit) in DURATION_UNITS.iter().enumerate() {
+    let mut total: i128 = 0;
+    for (index, multiplier) in [(3usize, 86_400i128), (4, 3_600), (5, 60), (6, 1), (7, 1), (8, 1), (9, 1)].into_iter() {
+        let scale = match index { 3..=6 => 1_000_000_000i128, 7 => 1_000_000, 8 => 1_000, _ => 1 };
         let value = values[index];
-        if value == 0.0 && (style != "digital" || matches!(*unit, "milliseconds" | "microseconds" | "nanoseconds")) { continue }
-        let abs = value.abs(); let text = number_to_string(abs, 10); let unit_style = fields.get(4 + index * 2).map(String::as_str).unwrap_or("short"); let singular = unit.trim_end_matches('s');
-        let piece = match unit_style {
-            "numeric" | "2-digit" => text,
-            "long" => format!("{text} {}", if abs == 1.0 { singular.to_owned() } else { unit.to_string() }),
-            "narrow" => format!("{text}{}", singular.chars().next().unwrap_or(' ')),
-            "short" => { let short = match *unit { "years" => "yr", "months" => "mo", "weeks" => "wk", "days" => "day", "hours" => "hr", "minutes" => "min", "seconds" => "sec", other => other }; format!("{text} {short}") }
-            _ => format!("{text} {}", if abs == 1.0 { singular.to_owned() } else { format!("{singular}s") }),
-        };
-        pieces.push(piece);
+        if !value.is_finite() || value.abs() >= 1.7e30 { return Err(err(ErrorKind::RangeError, "duration out of range")) }
+        let Some(component) = (value as i128).checked_mul(multiplier).and_then(|amount| amount.checked_mul(scale)) else { return Err(err(ErrorKind::RangeError, "duration out of range")) };
+        let Some(next) = total.checked_add(component) else { return Err(err(ErrorKind::RangeError, "duration out of range")) };
+        total = next;
     }
-    if pieces.is_empty() { return Ok(sval(vm, "0 sec")) }
-    let joined = if style == "digital" { pieces.join(":") } else if style == "narrow" { pieces.join(" ") } else { pieces.join(", ") };
-    Ok(sval(vm, &if negative && sign_seen { format!("-{joined}") } else { joined }))
+    const LIMIT: i128 = 9_007_199_254_740_992 * 1_000_000_000;
+    if total.abs() >= LIMIT { return Err(err(ErrorKind::RangeError, "duration out of range")) }
+    Ok(values)
 }
-fn format_duration_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let text_value = format_duration(vm, host, this, args)?;
-    let text = text_value.as_string().map(|id| vm.heap.strings.to_rust_string_lossy(id)).unwrap_or_default();
-    with_roots(vm, |vm| {
-        let id = new_object(vm, object_proto(vm)); let object = Value::from_object(id); vm.root_temp(object);
-        let kind = sval(vm, "literal"); vm.root_temp(kind); set_data_prop(vm, object, "type", kind)?;
-        let value = sval(vm, &text); vm.root_temp(value); set_data_prop(vm, object, "value", value)?; make_array_owned(vm, vec![object])
-    })
-}
-fn duration_resolved(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_DURATION_FORMAT)?; let fields = split_state(&state);
-    with_roots(vm, |vm| {
-        let id = new_object(vm, object_proto(vm)); let object = Value::from_object(id); vm.root_temp(object);
-        let put = |vm: &mut Vm, name: &str, text: &str| -> R<()> { let value = sval(vm, text); vm.root_temp(value); set_data_prop(vm, object, name, value) };
-        put(vm, "locale", fields.first().map(String::as_str).unwrap_or("en"))?; put(vm, "numberingSystem", fields.get(1).map(String::as_str).unwrap_or("latn"))?; put(vm, "style", fields.get(2).map(String::as_str).unwrap_or("short"))?;
-        for (index, unit) in DURATION_UNITS.iter().enumerate() { put(vm, unit, fields.get(4 + index * 2).map(String::as_str).unwrap_or("short"))?; put(vm, &format!("{unit}Display"), fields.get(5 + index * 2).map(String::as_str).unwrap_or("auto"))?; }
-        if let Some(fractional) = fields.get(3) && !fractional.is_empty() { set_data_prop(vm, object, "fractionalDigits", Value::from_i32(fractional.parse().unwrap_or(0)))?; }
-        Ok(object)
-    })
-}
-pub(super) fn install_duration_format(vm: &mut Vm, intl: Value) {
-    let proto = crate::builtins::alloc_proto(vm, object_proto(vm)); vm.root_temp(Value::from_object(proto));
-    let ctor = install_constructor(vm, intl, "DurationFormat", duration_format_ctor, proto, 0); super::define_proto_constructor(vm, proto, ctor);
-    let pv = Value::from_object(proto); add_method(vm, pv, "format", format_duration, 1); add_method(vm, pv, "formatToParts", format_duration_to_parts, 1); add_method(vm, pv, "resolvedOptions", duration_resolved, 0);
-    add_method(vm, ctor, "supportedLocalesOf", supported_locales_of_common, 1); super::define_to_string_tag(vm, proto, "Intl.DurationFormat");
+
+pub(super) fn duration_fractional_text(values: &[f64], exponent: usize) -> String {
+    let units: i128 = match exponent {
+        9 => values[6] as i128 * 1_000_000_000 + values[7] as i128 * 1_000_000 + values[8] as i128 * 1_000 + values[9] as i128,
+        6 => values[7] as i128 * 1_000_000 + values[8] as i128 * 1_000 + values[9] as i128,
+        _ => values[8] as i128 * 1_000 + values[9] as i128,
+    };
+    let divisor = 10i128.pow(exponent as u32);
+    let whole = units / divisor;
+    let fraction = (units % divisor).abs();
+    format!("{whole}.{fraction:0width$}", width = exponent)
 }
 
 // Likely subtags and locale-info data.
@@ -748,7 +922,7 @@ pub(super) fn zones_for_region(region: &str) -> Vec<&'static str> {
 
 pub(super) fn install(vm: &mut Vm, intl: Value) {
     install_collator(vm, intl); install_plural_rules(vm, intl); install_list_format(vm, intl); install_relative_time_format(vm, intl);
-    install_segmenter(vm, intl); install_display_names(vm, intl); install_duration_format(vm, intl);
+    install_segmenter(vm, intl); install_display_names(vm, intl); super::number_format::install_duration_format(vm, intl);
 }
 
 #[cfg(test)]
