@@ -582,6 +582,12 @@ fn run_ext(
             match upvalue::create_closure(vm, frame_index, usize::from(args.atom16())) {
                 Ok(object) => {
                     with_env::capture_closure_env(vm, base, payload, object);
+                    direct_eval::remap_param_upvalue(
+                        vm,
+                        object,
+                        instr_pc,
+                        usize::from(args.atom16()),
+                    );
                     set_dest(
                         vm,
                         base + usize::from(args.reg0()),
