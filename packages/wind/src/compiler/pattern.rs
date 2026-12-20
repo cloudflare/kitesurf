@@ -85,7 +85,6 @@ impl<'a> Compiler<'a> {
         let items = arena.pat_items(elems);
         let iter = self.alloc_hidden_local(span)?;
         self.emit_ext(ExtOp::GetIter, iter as u16, value_reg as u32, span);
-        let done = self.new_label();
         let mut rest: Option<PatId> = None;
         for &item in items {
             if !item.is_none() && matches!(self.arena.pat(item).kind, PatKind::Rest(_)) {
@@ -94,14 +93,7 @@ impl<'a> Compiler<'a> {
             }
             let mark = self.temp_mark();
             let val = self.alloc_temp(span)?;
-            let pc = self.ctx().code.len();
-            self.emit_ext(
-                ExtOp::IterNext,
-                (val as u16) | ((iter as u16) << 8),
-                0,
-                span,
-            );
-            self.add_fixup(pc, done, FixupKind::ExtRel24);
+            self.emit_iter_value(iter, val, span);
             if !item.is_none() {
                 self.bind_pattern_from_reg(item, val, span)?;
             }
@@ -119,8 +111,22 @@ impl<'a> Compiler<'a> {
             self.bind_pattern_from_reg(inner, array, span)?;
             self.free_temps(mark);
         }
-        self.bind_label(done);
         Ok(())
+    }
+
+    /// Reads the next iterator value into `val`, or leaves `undefined` when exhausted.
+    fn emit_iter_value(&mut self, iter: u8, val: u8, span: Span) {
+        self.emit_undefined(val, span);
+        let ready = self.new_label();
+        let pc = self.ctx().code.len();
+        self.emit_ext(
+            ExtOp::IterNext,
+            (val as u16) | ((iter as u16) << 8),
+            0,
+            span,
+        );
+        self.add_fixup(pc, ready, FixupKind::ExtRel24);
+        self.bind_label(ready);
     }
 
     fn collect_iter_rest(&mut self, array: u8, iter: u8, span: Span) -> Result<(), JsError> {
@@ -314,19 +320,11 @@ impl<'a> Compiler<'a> {
             .collect();
         let iter = self.alloc_hidden_local(span)?;
         self.emit_ext(ExtOp::GetIter, iter as u16, value_reg as u32, span);
-        let done = self.new_label();
         for item in items {
             let Some(elem) = item else {
                 let mark = self.temp_mark();
                 let val = self.alloc_temp(span)?;
-                let pc = self.ctx().code.len();
-                self.emit_ext(
-                    ExtOp::IterNext,
-                    (val as u16) | ((iter as u16) << 8),
-                    0,
-                    span,
-                );
-                self.add_fixup(pc, done, FixupKind::ExtRel24);
+                self.emit_iter_value(iter, val, span);
                 self.free_temps(mark);
                 continue;
             };
@@ -341,14 +339,7 @@ impl<'a> Compiler<'a> {
             }
             let mark = self.temp_mark();
             let val = self.alloc_temp(span)?;
-            let pc = self.ctx().code.len();
-            self.emit_ext(
-                ExtOp::IterNext,
-                (val as u16) | ((iter as u16) << 8),
-                0,
-                span,
-            );
-            self.add_fixup(pc, done, FixupKind::ExtRel24);
+            self.emit_iter_value(iter, val, span);
             if let ExprKind::Assign {
                 op: AssignOp::Assign,
                 target,
@@ -362,7 +353,6 @@ impl<'a> Compiler<'a> {
             }
             self.free_temps(mark);
         }
-        self.bind_label(done);
         Ok(())
     }
 

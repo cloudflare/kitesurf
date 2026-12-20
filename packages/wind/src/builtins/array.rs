@@ -132,10 +132,35 @@ fn array_is_array(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let is_array = arg(args, 0)
-        .as_object()
-        .is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Array);
+    let is_array = is_array_value(vm, arg(args, 0))?;
     Ok(if is_array { TRUE } else { FALSE })
+}
+
+/// ECMA-262 7.2.2 `IsArray`, unwrapping live proxy targets and rejecting revoked proxies.
+fn is_array_value(vm: &Vm, value: Value) -> R<bool> {
+    let Some(mut id) = value.as_object() else {
+        return Ok(false);
+    };
+    loop {
+        let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
+            let Some(data) = vm.heap.proxies.get_raw(header.payload as u32) else {
+                return Err(err(ErrorKind::TypeError, "invalid proxy object"));
+            };
+            if data.revoked {
+                return Err(err(
+                    ErrorKind::TypeError,
+                    "Cannot perform 'isArray' on a proxy that has been revoked",
+                ));
+            }
+            let Some(target) = data.target.as_object() else {
+                return Err(err(ErrorKind::TypeError, "invalid proxy target"));
+            };
+            id = target;
+            continue;
+        }
+        return Ok(header.kind == ObjectKind::Array);
+    }
 }
 
 fn array_of(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {

@@ -14,15 +14,64 @@ use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
 use crate::parser::ast::*;
 
+type R = Result<(), JsError>;
+
 struct BlockExit {
     scope_idx: usize,
     start_reg: u8,
 }
 
+const STATE_NORMAL: i32 = 0;
+const STATE_RETURN: i32 = 1;
+const STATE_THROW: i32 = 2;
+const STATE_JUMP_BASE: i32 = 3;
+
+struct FinalizerFrame {
+    state_reg: u8,
+    value_reg: u8,
+    finally_label: usize,
+    break_base: usize,
+    jumps: Vec<usize>,
+}
+
+/// Compile-time stack of enclosing `finally` blocks for the current function.
+#[derive(Default)]
+struct Ctx {
+    finalizers: Vec<FinalizerFrame>,
+}
+
+fn stmt_terminates(a: &AstArena, s: StmtId) -> bool {
+    if s.is_none() {
+        return false;
+    }
+    match &a.stmt(s).kind {
+        StmtKind::Return { .. } | StmtKind::Throw { .. } => true,
+        StmtKind::Block { body } => a
+            .stmt_items(*body)
+            .last()
+            .is_some_and(|&item| stmt_terminates(a, item)),
+        StmtKind::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            !alternate.is_none()
+                && stmt_terminates(a, *consequent)
+                && stmt_terminates(a, *alternate)
+        }
+        _ => false,
+    }
+}
+
 impl<'a> Compiler<'a> {
     pub(crate) fn compile_statements(&mut self, stmts: &[StmtId]) -> Result<(), JsError> {
+        let mut ctx = Ctx::default();
+        self.compile_statements_with(stmts, &mut ctx)
+    }
+
+    fn compile_statements_with(&mut self, stmts: &[StmtId], ctx: &mut Ctx) -> Result<(), JsError> {
         for &stmt in stmts {
-            self.compile_stmt(stmt)?;
+            self.compile_stmt_with(stmt, ctx)?;
         }
         Ok(())
     }
@@ -107,27 +156,37 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn compile_block(&mut self, body: Range, span: Span) -> Result<(), JsError> {
+    fn compile_block_with(
+        &mut self,
+        body: Range,
+        span: Span,
+        ctx: &mut Ctx,
+    ) -> Result<(), JsError> {
         let arena = self.arena;
         let stmts = arena.stmt_items(body);
         let mut decls = collect_block_lexicals(arena, stmts);
         if decls.is_empty() {
-            return self.compile_statements(stmts);
+            return self.compile_statements_with(stmts, ctx);
         }
         let exit = self.enter_lexical_scope(stmts, &mut decls, span)?;
-        let result = self.compile_statements(stmts);
+        let result = self.compile_statements_with(stmts, ctx);
         self.leave_lexical_scope(exit, span);
         result
     }
 
     pub(crate) fn compile_stmt(&mut self, stmt_id: StmtId) -> Result<(), JsError> {
+        let mut ctx = Ctx::default();
+        self.compile_stmt_with(stmt_id, &mut ctx)
+    }
+
+    fn compile_stmt_with(&mut self, stmt_id: StmtId, ctx: &mut Ctx) -> Result<(), JsError> {
         if stmt_id.is_none() {
             return Ok(());
         }
         let node = self.arena.stmt(stmt_id);
         let span = node.span;
         match &node.kind {
-            StmtKind::Block { body } => self.compile_block(*body, span),
+            StmtKind::Block { body } => self.compile_block_with(*body, span, ctx),
             StmtKind::Empty => Ok(()),
             StmtKind::Debugger => {
                 self.emit_ext(ExtOp::Debugger, 0, 0, span);
@@ -139,36 +198,38 @@ impl<'a> Compiler<'a> {
                 test,
                 consequent,
                 alternate,
-            } => self.compile_if(*test, *consequent, *alternate, span),
-            StmtKind::While { test, body } => self.compile_while(*test, *body, None, span),
-            StmtKind::DoWhile { body, test } => self.compile_do_while(*body, *test, None, span),
+            } => self.compile_if(*test, *consequent, *alternate, span, ctx),
+            StmtKind::While { test, body } => self.compile_while(*test, *body, None, span, ctx),
+            StmtKind::DoWhile { body, test } => {
+                self.compile_do_while(*body, *test, None, span, ctx)
+            }
             StmtKind::For {
                 init,
                 test,
                 update,
                 body,
-            } => self.compile_for_stmt(init, *test, *update, *body, None, span),
+            } => self.compile_for_stmt(init, *test, *update, *body, None, span, ctx),
             StmtKind::ForIn { left, right, body } => {
-                self.compile_for_in(left, *right, *body, None, span)
+                self.compile_for_in(left, *right, *body, None, span, ctx)
             }
             StmtKind::ForOf {
                 left, right, body, ..
-            } => self.compile_for_of(left, *right, *body, None, span),
+            } => self.compile_for_of(left, *right, *body, None, span, ctx),
             StmtKind::Switch {
                 discriminant,
                 cases,
-            } => self.compile_switch(*discriminant, *cases, span),
+            } => self.compile_switch(*discriminant, *cases, span, ctx),
             StmtKind::Try {
                 block,
                 handler,
                 finalizer,
-            } => self.compile_try(*block, handler.as_ref(), *finalizer, span),
+            } => self.compile_try(*block, handler.as_ref(), *finalizer, span, ctx),
             StmtKind::Throw { arg } => self.compile_throw(*arg, span),
-            StmtKind::Return { arg } => self.compile_return(*arg, span),
-            StmtKind::Break { label } => self.compile_break_continue(*label, false, span),
-            StmtKind::Continue { label } => self.compile_break_continue(*label, true, span),
-            StmtKind::With { object, body } => self.compile_with(*object, *body, span),
-            StmtKind::Labeled { label, body } => self.compile_labeled(*label, *body, span),
+            StmtKind::Return { arg } => self.compile_return(*arg, span, ctx),
+            StmtKind::Break { label } => self.compile_break_continue(*label, false, span, ctx),
+            StmtKind::Continue { label } => self.compile_break_continue(*label, true, span, ctx),
+            StmtKind::With { object, body } => self.compile_with(*object, *body, span, ctx),
+            StmtKind::Labeled { label, body } => self.compile_labeled(*label, *body, span, ctx),
             StmtKind::FunctionDecl { .. } => Ok(()),
             StmtKind::ClassDecl { class } => self.compile_class_decl(*class, span),
         }
@@ -250,18 +311,21 @@ impl<'a> Compiler<'a> {
         consequent: StmtId,
         alternate: StmtId,
         span: Span,
+        ctx: &mut Ctx,
     ) -> Result<(), JsError> {
         let else_label = self.new_label();
         let end_label = self.new_label();
         self.emit_branch_false(test, else_label, span)?;
-        self.compile_stmt(consequent)?;
+        self.compile_stmt_with(consequent, ctx)?;
         if alternate.is_none() {
             self.bind_label(else_label);
             return Ok(());
         }
-        self.emit_jmp_label(end_label, span);
+        if !stmt_terminates(self.arena, consequent) {
+            self.emit_jmp_label(end_label, span);
+        }
         self.bind_label(else_label);
-        self.compile_stmt(alternate)?;
+        self.compile_stmt_with(alternate, ctx)?;
         self.bind_label(end_label);
         Ok(())
     }
@@ -272,13 +336,14 @@ impl<'a> Compiler<'a> {
         body: StmtId,
         label: Option<Atom>,
         span: Span,
+        ctx: &mut Ctx,
     ) -> Result<(), JsError> {
         let start = self.new_label();
         let end = self.new_label();
         self.bind_label(start);
         self.emit_branch_false(test, end, span)?;
         self.ctx_mut().break_stack.push((label, end, start));
-        let result = self.compile_stmt(body);
+        let result = self.compile_stmt_with(body, ctx);
         self.ctx_mut().break_stack.pop();
         result?;
         self.emit_jmp_label(start, span);
@@ -292,13 +357,14 @@ impl<'a> Compiler<'a> {
         test: ExprId,
         label: Option<Atom>,
         span: Span,
+        ctx: &mut Ctx,
     ) -> Result<(), JsError> {
         let start = self.new_label();
         let cont = self.new_label();
         let end = self.new_label();
         self.bind_label(start);
         self.ctx_mut().break_stack.push((label, end, cont));
-        let result = self.compile_stmt(body);
+        let result = self.compile_stmt_with(body, ctx);
         self.ctx_mut().break_stack.pop();
         result?;
         self.bind_label(cont);
@@ -308,6 +374,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_for_stmt(
         &mut self,
         init: &ForInit,
@@ -316,6 +383,7 @@ impl<'a> Compiler<'a> {
         body: StmtId,
         label: Option<Atom>,
         span: Span,
+        ctx: &mut Ctx,
     ) -> Result<(), JsError> {
         let lexical = match init {
             ForInit::Var(VarKind::Let | VarKind::Const, decls) => Some(*decls),
@@ -331,7 +399,7 @@ impl<'a> Compiler<'a> {
                 start_reg: start,
             });
         }
-        let result = self.compile_for_rest(init, test, update, body, label, span);
+        let result = self.compile_for_rest(init, test, update, body, label, span, ctx);
         if let Some(exit) = scope_exit {
             self.leave_lexical_scope(exit, span);
         }
@@ -356,6 +424,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_for_rest(
         &mut self,
         init: &ForInit,
@@ -364,6 +433,7 @@ impl<'a> Compiler<'a> {
         body: StmtId,
         label: Option<Atom>,
         span: Span,
+        ctx: &mut Ctx,
     ) -> Result<(), JsError> {
         match init {
             ForInit::Expr(expr) => self.emit_discard_expr(*expr)?,
@@ -378,7 +448,7 @@ impl<'a> Compiler<'a> {
             self.emit_branch_false(test, end, span)?;
         }
         self.ctx_mut().break_stack.push((label, end, update_label));
-        let result = self.compile_stmt(body);
+        let result = self.compile_stmt_with(body, ctx);
         self.ctx_mut().break_stack.pop();
         result?;
         self.bind_label(update_label);
@@ -397,9 +467,10 @@ impl<'a> Compiler<'a> {
         body: StmtId,
         label: Option<Atom>,
         span: Span,
+        ctx: &mut Ctx,
     ) -> Result<(), JsError> {
         let scope_exit = self.enter_for_head_scope(left, span)?;
-        let result = self.compile_for_in_body(left, right, body, label, span);
+        let result = self.compile_for_in_body(left, right, body, label, span, ctx);
         if let Some(exit) = scope_exit {
             self.leave_lexical_scope(exit, span);
         }
@@ -431,6 +502,7 @@ impl<'a> Compiler<'a> {
         body: StmtId,
         label: Option<Atom>,
         span: Span,
+        ctx: &mut Ctx,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let obj = self.alloc_temp(span)?;
@@ -453,7 +525,7 @@ impl<'a> Compiler<'a> {
         let assigned = self.assign_for_head(left, val, span);
         if assigned.is_ok() {
             self.ctx_mut().break_stack.push((label, done, loop_label));
-            let body_result = self.compile_stmt(body);
+            let body_result = self.compile_stmt_with(body, ctx);
             self.ctx_mut().break_stack.pop();
             if let Err(err) = body_result {
                 self.free_temps(iter_mark);
@@ -489,9 +561,10 @@ impl<'a> Compiler<'a> {
         body: StmtId,
         label: Option<Atom>,
         span: Span,
+        ctx: &mut Ctx,
     ) -> Result<(), JsError> {
         let scope_exit = self.enter_for_head_scope(left, span)?;
-        let result = self.compile_for_of_body(left, right, body, label, span);
+        let result = self.compile_for_of_body(left, right, body, label, span, ctx);
         if let Some(exit) = scope_exit {
             self.leave_lexical_scope(exit, span);
         }
@@ -505,6 +578,7 @@ impl<'a> Compiler<'a> {
         body: StmtId,
         label: Option<Atom>,
         span: Span,
+        ctx: &mut Ctx,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let obj = self.alloc_temp(span)?;
@@ -527,7 +601,7 @@ impl<'a> Compiler<'a> {
         let assigned = self.assign_for_head(left, val, span);
         if assigned.is_ok() {
             self.ctx_mut().break_stack.push((label, done, loop_label));
-            let body_result = self.compile_stmt(body);
+            let body_result = self.compile_stmt_with(body, ctx);
             self.ctx_mut().break_stack.pop();
             if let Err(err) = body_result {
                 self.free_temps(iter_mark);
@@ -549,6 +623,7 @@ impl<'a> Compiler<'a> {
         discriminant: ExprId,
         cases: Range,
         span: Span,
+        ctx: &mut Ctx,
     ) -> Result<(), JsError> {
         let disc = self.alloc_hidden_local(span)?;
         self.compile_expr_to(discriminant, disc)?;
@@ -587,7 +662,7 @@ impl<'a> Compiler<'a> {
         for (index, (_, consequent)) in case_items.iter().enumerate() {
             self.bind_label(labels[index]);
             let stmts = arena.stmt_items(*consequent);
-            if let Err(err) = self.compile_statements(stmts) {
+            if let Err(err) = self.compile_statements_with(stmts, ctx) {
                 self.ctx_mut().break_stack.pop();
                 return Err(err);
             }
@@ -603,84 +678,166 @@ impl<'a> Compiler<'a> {
         handler: Option<&CatchClause>,
         finalizer: StmtId,
         span: Span,
+        ctx: &mut Ctx,
     ) -> Result<(), JsError> {
-        let try_start = self.new_label();
-        let try_end = self.new_label();
-        let handler_label = self.new_label();
-        let after = self.new_label();
-        let catch_reg = self.alloc_hidden_local(span)?;
-        self.bind_label(try_start);
-        self.compile_stmt(block)?;
-        self.bind_label(try_end);
-        if handler.is_none() && finalizer.is_none() {
-            return Ok(());
-        }
-        let normal_target = if finalizer.is_none() {
-            after
-        } else {
-            let label = self.new_label();
+        if finalizer.is_none() {
+            let Some(clause) = handler else {
+                return self.compile_stmt_with(block, ctx);
+            };
+            let try_start = self.new_label();
+            let try_end = self.new_label();
+            let handler_label = self.new_label();
+            let after = self.new_label();
+            let catch_reg = self.alloc_hidden_local(span)?;
+            self.bind_label(try_start);
+            self.compile_stmt_with(block, ctx)?;
+            self.bind_label(try_end);
             self.ctx_mut().handlers_pending.push(PendingHandler {
                 try_start,
                 try_end,
                 handler: handler_label,
                 catch_reg,
-                is_finally: handler.is_none(),
+                is_finally: false,
             });
-            self.emit_jmp_label(label, span);
-            if let Some(clause) = handler {
-                self.bind_label(handler_label);
-                self.compile_catch_clause(clause, catch_reg, span)?;
-            } else {
-                self.bind_label(handler_label);
-                self.compile_stmt(finalizer)?;
-                self.emit_undefined(catch_reg, span);
-                self.emit_ext(ExtOp::Throw, catch_reg as u16, 0, span);
-            }
-            self.bind_label(label);
-            self.compile_stmt(finalizer)?;
+            self.emit_jmp_label(after, span);
+            self.bind_label(handler_label);
+            self.compile_catch_clause(clause, catch_reg, span, ctx)?;
             self.bind_label(after);
             return Ok(());
+        }
+        let try_start = self.new_label();
+        let try_end = self.new_label();
+        let catch_end = self.new_label();
+        let trap_label = self.new_label();
+        let finally_label = self.new_label();
+        let catch_label = handler.map(|_| self.new_label());
+        let state_reg = self.alloc_hidden_local(span)?;
+        let value_reg = self.alloc_hidden_local(span)?;
+        let throw_reg = self.alloc_hidden_local(span)?;
+        let catch_reg = match catch_label {
+            Some(_) => self.alloc_hidden_local(span)?,
+            None => throw_reg,
         };
-        // Handler without finally path.
+        ctx.finalizers.push(FinalizerFrame {
+            state_reg,
+            value_reg,
+            finally_label,
+            break_base: self.ctx().break_stack.len(),
+            jumps: Vec::new(),
+        });
         self.ctx_mut().handlers_pending.push(PendingHandler {
             try_start,
             try_end,
-            handler: handler_label,
+            handler: catch_label.unwrap_or(trap_label),
             catch_reg,
             is_finally: false,
         });
-        self.emit_jmp_label(normal_target, span);
-        self.bind_label(handler_label);
+        self.bind_label(try_start);
+        self.compile_stmt_with(block, ctx)?;
+        self.bind_label(try_end);
+        self.emit_number(state_reg, f64::from(STATE_NORMAL), span)?;
+        self.emit_jmp_label(finally_label, span);
         if let Some(clause) = handler {
-            self.compile_catch_clause(clause, catch_reg, span)?;
-        } else {
-            self.compile_stmt(finalizer)?;
+            let catch_label = catch_label.expect("catch label");
+            self.bind_label(catch_label);
+            self.ctx_mut().handlers_pending.push(PendingHandler {
+                try_start: catch_label,
+                try_end: catch_end,
+                handler: trap_label,
+                catch_reg: throw_reg,
+                is_finally: false,
+            });
+            self.compile_catch_clause(clause, catch_reg, span, ctx)?;
+            self.bind_label(catch_end);
+            self.emit_number(state_reg, f64::from(STATE_NORMAL), span)?;
+            self.emit_jmp_label(finally_label, span);
         }
-        self.bind_label(after);
+        self.bind_label(trap_label);
+        self.emit_mov(value_reg, throw_reg, span);
+        self.emit_number(state_reg, f64::from(STATE_THROW), span)?;
+        self.emit_jmp_label(finally_label, span);
+        let frame = ctx.finalizers.pop().expect("finalizer frame");
+        self.bind_label(finally_label);
+        self.compile_stmt_with(finalizer, ctx)?;
+        let mark = self.temp_mark();
+        let base = self.alloc_temps(2, span)?;
+        let (state_reg, cmp) = (frame.state_reg, base + 1);
+        self.emit_number(base, f64::from(STATE_RETURN), span)?;
+        self.emit_abc(Opcode::StrictEq, cmp, state_reg, base, span);
+        let skip = self.new_label();
+        self.emit_jmp_if_false_label(cmp, skip, span);
+        self.emit_finalizer_return(ctx, frame.value_reg, span)?;
+        self.bind_label(skip);
+        self.emit_number(base, f64::from(STATE_THROW), span)?;
+        self.emit_abc(Opcode::StrictEq, cmp, state_reg, base, span);
+        let skip = self.new_label();
+        self.emit_jmp_if_false_label(cmp, skip, span);
+        self.emit_ext(ExtOp::Throw, frame.value_reg as u16, 0, span);
+        self.bind_label(skip);
+        for &slot in &frame.jumps {
+            self.emit_number(base, f64::from(STATE_JUMP_BASE + slot as i32), span)?;
+            self.emit_abc(Opcode::StrictEq, cmp, state_reg, base, span);
+            let skip = self.new_label();
+            self.emit_jmp_if_false_label(cmp, skip, span);
+            self.emit_finalizer_jump(ctx, slot / 2, slot % 2 == 1, span)?;
+            self.bind_label(skip);
+        }
+        self.free_temps(mark);
         Ok(())
     }
 
-    fn compile_catch_clause(
-        &mut self,
-        clause: &CatchClause,
-        catch_reg: u8,
-        span: Span,
-    ) -> Result<(), JsError> {
+    fn emit_finalizer_return(&mut self, ctx: &Ctx, value: u8, span: Span) -> R {
+        let Some(frame) = ctx.finalizers.last() else {
+            self.emit_abx(Opcode::Return, value, 0, span);
+            return Ok(());
+        };
+        let (state_reg, dest_reg, finally_label) =
+            (frame.state_reg, frame.value_reg, frame.finally_label);
+        self.emit_mov(dest_reg, value, span);
+        self.emit_number(state_reg, f64::from(STATE_RETURN), span)?;
+        self.emit_jmp_label(finally_label, span);
+        Ok(())
+    }
+
+    fn emit_finalizer_jump(&mut self, ctx: &mut Ctx, index: usize, cont: bool, span: Span) -> R {
+        let slot = index * 2 + usize::from(cont);
+        let crossed = ctx
+            .finalizers
+            .iter()
+            .rposition(|frame| index < frame.break_base);
+        if let Some(pos) = crossed {
+            let frame = &mut ctx.finalizers[pos];
+            if !frame.jumps.contains(&slot) {
+                frame.jumps.push(slot);
+            }
+            let (state_reg, finally_label) = (frame.state_reg, frame.finally_label);
+            self.emit_number(state_reg, f64::from(STATE_JUMP_BASE + slot as i32), span)?;
+            self.emit_jmp_label(finally_label, span);
+            return Ok(());
+        }
+        let Some(&(_, brk, next)) = self.ctx().break_stack.get(index) else {
+            return Err(JsError::syntax("illegal break or continue target", span));
+        };
+        self.emit_jmp_label(if cont { next } else { brk }, span);
+        Ok(())
+    }
+
+    fn compile_catch_clause(&mut self, cl: &CatchClause, reg: u8, span: Span, ctx: &mut Ctx) -> R {
         let scope_idx = self.push_scope_frame(self.ctx().locals_next as u8);
-        let pat = clause.param;
+        let pat = cl.param;
         let node = self.arena.pat(pat);
         if let PatKind::Ident(atom) = node.kind {
-            self.bind_local(atom, BindingKind::Catch, catch_reg, 0, false, false)?;
+            self.bind_local(atom, BindingKind::Catch, reg, 0, false, false)?;
         } else if !pat.is_none() {
             let mut names = NameList::new();
             pattern_names(self.arena, pat, &mut names);
             for &(atom, _) in &names {
-                let reg = self.alloc_hidden_local(span)?;
-                self.bind_local(atom, BindingKind::Catch, reg, 0, false, false)?;
+                let local = self.alloc_hidden_local(span)?;
+                self.bind_local(atom, BindingKind::Catch, local, 0, false, false)?;
             }
-            self.bind_pattern_from_reg(pat, catch_reg, span)?;
+            self.bind_pattern_from_reg(pat, reg, span)?;
         }
-        let result = self.compile_stmt(clause.body);
+        let result = self.compile_stmt_with(cl.body, ctx);
         if self.scope_has_captured(scope_idx) {
             let start = self.scope_start_reg(scope_idx);
             self.emit_ext(ExtOp::CloseUpvals, start as u16, 0, span);
@@ -698,61 +855,68 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn compile_return(&mut self, arg: ExprId, span: Span) -> Result<(), JsError> {
+    fn compile_return(&mut self, arg: ExprId, span: Span, ctx: &Ctx) -> R {
         let mark = self.temp_mark();
+        let finalized = ctx.finalizers.last().map(|frame| frame.value_reg);
+        let reg = match finalized {
+            Some(reg) => reg,
+            None => self.alloc_temp(span)?,
+        };
         if arg.is_none() {
-            let reg = self.alloc_temp(span)?;
             self.emit_undefined(reg, span);
-            self.emit_abx(Opcode::Return, reg, 0, span);
-            self.free_temps(mark);
-            return Ok(());
+        } else if let Some(local) = self.try_direct_local(arg)? {
+            if finalized.is_some() {
+                self.emit_mov(reg, local, span);
+            } else {
+                self.emit_abx(Opcode::Return, local, 0, span);
+                self.free_temps(mark);
+                return Ok(());
+            }
+        } else {
+            self.compile_expr_to(arg, reg)?;
         }
-        if let Some(reg) = self.try_direct_local(arg)? {
-            self.emit_abx(Opcode::Return, reg, 0, span);
-            self.free_temps(mark);
-            return Ok(());
-        }
-        let reg = self.alloc_temp(span)?;
-        self.compile_expr_to(arg, reg)?;
-        self.emit_abx(Opcode::Return, reg, 0, span);
         self.free_temps(mark);
+        if finalized.is_some() {
+            return self.emit_finalizer_return(ctx, reg, span);
+        }
+        self.emit_abx(Opcode::Return, reg, 0, span);
         Ok(())
     }
 
     fn compile_break_continue(
         &mut self,
-        label: Option<Atom>,
-        is_continue: bool,
+        lbl: Option<Atom>,
+        is_cont: bool,
         span: Span,
-    ) -> Result<(), JsError> {
-        let target = self
+        ctx: &mut Ctx,
+    ) -> R {
+        let stack_index = self
             .ctx()
             .break_stack
             .iter()
+            .enumerate()
             .rev()
-            .find(|(name, _, cont)| {
-                label.is_none_or(|atom| *name == Some(atom))
-                    && (!is_continue || *cont != usize::MAX)
+            .find(|(_, (name, _, cont))| {
+                lbl.is_none_or(|atom| *name == Some(atom)) && (!is_cont || *cont != usize::MAX)
             })
-            .map(|(_, brk, cont)| if is_continue { *cont } else { *brk })
+            .map(|(index, _)| index)
             .ok_or_else(|| JsError::syntax("illegal break or continue target", span))?;
-        self.emit_jmp_label(target, span);
-        Ok(())
+        self.emit_finalizer_jump(ctx, stack_index, is_cont, span)
     }
 
-    fn compile_with(&mut self, object: ExprId, body: StmtId, span: Span) -> Result<(), JsError> {
+    fn compile_with(&mut self, object: ExprId, body: StmtId, span: Span, ctx: &mut Ctx) -> R {
         let mark = self.temp_mark();
         let obj = self.alloc_temp(span)?;
         self.compile_expr_to(object, obj)?;
         self.emit_ext(ExtOp::PushWith, obj as u16, 0, span);
         self.ctx_mut().flags |= ChunkFlags::HAS_DYNAMIC_ENV;
-        let result = self.compile_stmt(body);
+        let result = self.compile_stmt_with(body, ctx);
         self.emit_ext(ExtOp::PopWith, 0, 0, span);
         self.free_temps(mark);
         result
     }
 
-    fn compile_labeled(&mut self, label: Atom, body: StmtId, span: Span) -> Result<(), JsError> {
+    fn compile_labeled(&mut self, label: Atom, body: StmtId, span: Span, ctx: &mut Ctx) -> R {
         let is_loop = matches!(
             self.arena.stmt(body).kind,
             StmtKind::While { .. }
@@ -762,45 +926,40 @@ impl<'a> Compiler<'a> {
                 | StmtKind::ForOf { .. }
         );
         if is_loop {
-            return self.compile_labeled_loop(label, body, span);
+            return self.compile_labeled_loop(label, body, span, ctx);
         }
         let end = self.new_label();
         self.ctx_mut()
             .break_stack
             .push((Some(label), end, usize::MAX));
-        let result = self.compile_stmt(body);
+        let result = self.compile_stmt_with(body, ctx);
         self.ctx_mut().break_stack.pop();
         result?;
         self.bind_label(end);
         Ok(())
     }
 
-    fn compile_labeled_loop(
-        &mut self,
-        label: Atom,
-        body: StmtId,
-        span: Span,
-    ) -> Result<(), JsError> {
+    fn compile_labeled_loop(&mut self, label: Atom, body: StmtId, span: Span, ctx: &mut Ctx) -> R {
         let node = self.arena.stmt(body);
         match &node.kind {
             StmtKind::While { test, body } => {
-                self.compile_while(*test, *body, Some(label), node.span)
+                self.compile_while(*test, *body, Some(label), node.span, ctx)
             }
             StmtKind::DoWhile { body, test } => {
-                self.compile_do_while(*body, *test, Some(label), node.span)
+                self.compile_do_while(*body, *test, Some(label), node.span, ctx)
             }
             StmtKind::For {
                 init,
                 test,
                 update,
                 body,
-            } => self.compile_for_stmt(init, *test, *update, *body, Some(label), node.span),
+            } => self.compile_for_stmt(init, *test, *update, *body, Some(label), node.span, ctx),
             StmtKind::ForIn { left, right, body } => {
-                self.compile_for_in(left, *right, *body, Some(label), node.span)
+                self.compile_for_in(left, *right, *body, Some(label), node.span, ctx)
             }
             StmtKind::ForOf {
                 left, right, body, ..
-            } => self.compile_for_of(left, *right, *body, Some(label), node.span),
+            } => self.compile_for_of(left, *right, *body, Some(label), node.span, ctx),
             _ => Ok(()),
         }
         .map_err(|err| err.with_span(span))

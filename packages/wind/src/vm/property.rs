@@ -147,8 +147,12 @@ pub fn set_property(
         }
         return Ok(result);
     }
-    if header.shape == ShapeId::PROXY {
-        return Err(type_error("Proxy property write is not supported yet"));
+    if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
+        let allowed = crate::builtins::proxy::proxy_set(vm, host, id, atom, value, target)?;
+        if !allowed && strict {
+            return Err(type_error("proxy set trap returned false"));
+        }
+        return Ok(allowed);
     }
     if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
         return set_array_length(vm, id, value);
@@ -493,8 +497,13 @@ fn set_index(
         }
         return Ok(result);
     }
-    if header.shape == ShapeId::PROXY {
-        return Err(type_error("Proxy element write is not supported yet"));
+    if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
+        let atom = vm.atoms.intern(&index.to_string());
+        let allowed = crate::builtins::proxy::proxy_set(vm, host, id, atom, value, target)?;
+        if !allowed && strict {
+            return Err(type_error("proxy set trap returned false"));
+        }
+        return Ok(allowed);
     }
     if header.kind == ObjectKind::TypedArray {
         match typed_array_set(vm, id, index, value) {
