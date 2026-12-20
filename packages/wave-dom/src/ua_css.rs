@@ -74,4 +74,6 @@ button, select { box-sizing: border-box; }
 input, textarea { box-sizing: content-box; }
 textarea { white-space: pre-wrap; }
 img, svg, canvas, video, iframe, embed, object { display: inline; }
+[dir], bdi { unicode-bidi: isolate; }
+textarea[dir="auto" i], pre[dir="auto" i] { unicode-bidi: plaintext; }
 "#;

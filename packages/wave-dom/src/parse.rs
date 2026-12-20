@@ -628,6 +628,7 @@ impl TreeSink for WaveTreeSink<'_> {
         Self: 'a;
 
     fn finish(self) -> Self::Output {
+        let fragment = self.root_override.is_some();
         let doc = self.doc.into_inner();
         let templates = self.declarative_templates.into_inner();
         for template in templates {
@@ -643,7 +644,9 @@ impl TreeSink for WaveTreeSink<'_> {
             }
             doc.remove_node(template);
         }
-        attach_pending_declarative_shadows(doc);
+        if !fragment {
+            attach_pending_declarative_shadows(doc);
+        }
         doc.flush_dirty_controls();
     }
 
@@ -761,6 +764,7 @@ impl TreeSink for WaveTreeSink<'_> {
                 .element(node.id)
                 .is_some_and(|el| el.ns.is_html() && &*el.local_name == "template");
             if is_template
+                && self.root_override.is_none()
                 && links
                     .parent
                     .is_some_and(|parent| try_attach_declarative_shadow(doc, node.id, parent))
@@ -786,12 +790,36 @@ impl TreeSink for WaveTreeSink<'_> {
         doc.finish_control_parse(node.id);
     }
 
+    fn allow_declarative_shadow_roots(&self, _intended_parent: &Self::Handle) -> bool {
+        self.root_override.is_none()
+    }
+
+    fn maybe_clone_an_option_into_selectedcontent(&self, option: &Self::Handle) {
+        let mut guard = self.doc.borrow_mut();
+        let doc = &mut **guard;
+        if !doc.has_selectedcontent_elements() {
+            return;
+        }
+        let Some(select) = crate::select_ancestor(doc, option.id) else {
+            return;
+        };
+        if find_selectedcontent(doc, select).is_none()
+            || !option_selected_for_clone(doc, option.id, select)
+        {
+            return;
+        }
+        sync_selectedcontent(doc, select, Some(option.id));
+    }
+
     fn attach_declarative_shadow(
         &self,
         location: &Self::Handle,
         template: &Self::Handle,
         attrs: &[Attribute],
     ) -> bool {
+        if self.root_override.is_some() {
+            return false;
+        }
         let Some(mode) = declarative_shadow_mode_from_attrs(attrs) else {
             return false;
         };
@@ -912,6 +940,137 @@ impl FastTreeSink for WaveTreeSink<'_> {
             local: name.clone(),
         }
     }
+}
+
+fn find_selectedcontent(doc: &Document, select: NodeId) -> Option<NodeId> {
+    let mut stack = Vec::new();
+    let mut child = doc.last_child(select);
+    while let Some(id) = child {
+        stack.push(id);
+        child = doc.prev_sibling(id);
+    }
+    while let Some(id) = stack.pop() {
+        if doc
+            .element(id)
+            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "selectedcontent")
+        {
+            return Some(id);
+        }
+        let mut child = doc.last_child(id);
+        while let Some(child_id) = child {
+            stack.push(child_id);
+            child = doc.prev_sibling(child_id);
+        }
+    }
+    None
+}
+
+fn option_selected_for_clone(doc: &Document, option: NodeId, select: NodeId) -> bool {
+    let multiple = doc.attr(select, &local_name!("multiple")).is_some();
+    let explicit = doc.attr(option, &local_name!("selected")).is_some();
+    let current = doc
+        .element(select)
+        .and_then(|el| el.rare.as_deref())
+        .and_then(|rare| rare.selected_option);
+    if let Some(current) = current {
+        return current == option;
+    }
+    if multiple || explicit {
+        return explicit;
+    }
+    let options = doc.collect_select_options(select);
+    options
+        .iter()
+        .find(|&&(_, disabled, _, _)| !disabled)
+        .is_some_and(|&(id, _, _, _)| id == option)
+}
+
+pub(crate) fn sync_selectedcontent(doc: &mut Document, select: NodeId, selected: Option<NodeId>) {
+    if !doc.has_selectedcontent_elements() {
+        return;
+    }
+    let Some(content) = find_selectedcontent(doc, select) else {
+        return;
+    };
+    while let Some(child) = doc.links(content).and_then(|links| links.first_child) {
+        doc.remove_node(child);
+    }
+    let Some(option) = selected else {
+        return;
+    };
+    if doc.links(option).is_none() {
+        return;
+    }
+    let mut children = Vec::new();
+    let mut child = doc.links(option).and_then(|links| links.first_child);
+    while let Some(id) = child {
+        children.push(id);
+        child = doc.links(id).and_then(|links| links.next_sibling);
+    }
+    for child in children {
+        if let Some(cloned) = clone_node(doc, child) {
+            doc.append_fresh_child(content, cloned);
+        }
+    }
+}
+
+fn clone_node(doc: &mut Document, node: NodeId) -> Option<NodeId> {
+    let links = *doc.links(node)?;
+    match links.kind {
+        NodeKind::Text => {
+            let text = doc.text(node)?.to_owned();
+            Some(doc.create_text(&text))
+        }
+        NodeKind::Comment => {
+            let text = doc.text(node)?.to_owned();
+            Some(doc.create_comment(&text))
+        }
+        NodeKind::Element => clone_element(doc, node, links.first_child),
+        _ => None,
+    }
+}
+
+fn clone_element(doc: &mut Document, node: NodeId, first_child: Option<NodeId>) -> Option<NodeId> {
+    let el = doc.element(node)?;
+    let local = el.local_name.clone();
+    let ns = el.ns;
+    let prefix = el.prefix().cloned();
+    let custom_ns = el.custom_namespace().cloned();
+    let start = el.attr_start as usize;
+    let len = el.attr_len as usize;
+    let mut attrs = Vec::with_capacity(len);
+    for rel in 0..len {
+        let slot = (start + rel) as u32;
+        let entry = &doc.attr_pool.attrs[start + rel];
+        attrs.push((
+            entry.local.clone(),
+            entry.ns,
+            doc.attr_pool.prefix(slot).cloned(),
+            doc.attr_pool.custom_attr_ns(slot).cloned(),
+            doc.strings.get(entry.value).to_owned(),
+        ));
+    }
+    let clone = doc.create_element(local, ns, prefix);
+    if ns == NamespaceId::Custom {
+        if let Some(custom_ns) = custom_ns {
+            doc.set_element_custom_namespace(clone, custom_ns);
+        }
+    }
+    for (local, attr_ns, prefix, custom_ns, value) in attrs {
+        if attr_ns == NamespaceId::Custom {
+            doc.set_attr_with_custom_ns(clone, local, attr_ns, prefix, custom_ns.as_ref(), &value);
+        } else {
+            doc.set_attr(clone, local, attr_ns, prefix, &value);
+        }
+    }
+    let mut child = first_child;
+    while let Some(child_id) = child {
+        child = doc.links(child_id).and_then(|links| links.next_sibling);
+        if let Some(cloned) = clone_node(doc, child_id) {
+            doc.append_fresh_child(clone, cloned);
+        }
+    }
+    Some(clone)
 }
 
 #[cfg(test)]
@@ -1523,5 +1682,86 @@ mod tests {
         let div = find_element(&doc, "div").expect("div exists");
         let first = first_child(&doc, div);
         assert_eq!(doc.text(first), Some("hello world"));
+    }
+
+    #[test]
+    fn many_hrefless_base_elements_parse_is_time_bounded() {
+        use std::time::Instant;
+        let mut html = String::from("<!doctype html><html><head>");
+        for _ in 0..10_000 {
+            html.push_str("<base>");
+        }
+        html.push_str("</head><body>");
+        for _ in 0..10_000 {
+            html.push_str("<div>x</div>");
+        }
+        html.push_str("</body></html>");
+        let started = Instant::now();
+        let doc = parse(&html);
+        let elapsed = started.elapsed();
+        assert!(doc.live_node_count() > 20_000);
+        assert_eq!(doc.base_url().as_str(), "https://example.test/");
+        assert!(elapsed.as_secs_f64() < 1.0, "base parse took {elapsed:?}");
+    }
+
+    #[test]
+    fn fragment_parsing_disables_declarative_shadow_roots() {
+        let mut doc = Document::new();
+        let frag = doc.parse_fragment(
+            "<div id=\"host\"><template shadowrootmode=\"open\">\
+             <span id=\"inner\">x</span></template></div>",
+            LocalName::from("div"),
+            NamespaceId::Html,
+            true,
+        );
+        let mut host = None;
+        let mut stack = vec![frag];
+        while let Some(id) = stack.pop() {
+            if doc.attr(id, &local_name!("id")) == Some("host") {
+                host = Some(id);
+            }
+            let mut child = doc.last_child(id);
+            while let Some(child_id) = child {
+                stack.push(child_id);
+                child = doc.prev_sibling(child_id);
+            }
+        }
+        let host = host.expect("host exists");
+        assert!(doc.element(host).and_then(|el| el.shadow_root()).is_none());
+        let html = doc.outer_html(frag);
+        assert!(
+            html.contains("<template shadowrootmode=\"open\">"),
+            "{html}"
+        );
+        assert!(html.contains("<span id=\"inner\">x</span>"), "{html}");
+    }
+
+    #[test]
+    fn selectedcontent_clones_selected_option_children() {
+        let doc = parse(
+            "<!doctype html><html><body>\
+             <select id=\"s\"><button><selectedcontent id=\"sc\"></selectedcontent></button>\
+             <option id=\"a\">Alpha</option>\
+             <option id=\"b\" selected><span>Beta</span></option></select>\
+             <select id=\"s2\"><button><selectedcontent id=\"sc2\"></selectedcontent></button>\
+             <option>First</option><option>Second</option></select>\
+             </body></html>",
+        );
+        let sc = find_by_id(&doc, "selectedcontent", "sc").expect("sc");
+        assert_eq!(doc.inner_html(sc), "<span>Beta</span>");
+        let sc2 = find_by_id(&doc, "selectedcontent", "sc2").expect("sc2");
+        assert_eq!(doc.inner_html(sc2), "First");
+
+        let mut runtime = parse(
+            "<!doctype html><html><body><select id=\"s3\">\
+             <selectedcontent id=\"sc3\"></selectedcontent>\
+             <option id=\"a3\">One</option><option id=\"b3\">Two</option>\
+             </select></body></html>",
+        );
+        let sc3 = find_by_id(&runtime, "selectedcontent", "sc3").expect("sc3");
+        let b3 = find_by_id(&runtime, "option", "b3").expect("b3");
+        assert_eq!(runtime.inner_html(sc3), "One");
+        assert!(runtime.set_attr(b3, LocalName::from("selected"), NamespaceId::None, None, ""));
+        assert_eq!(runtime.inner_html(sc3), "Two");
     }
 }

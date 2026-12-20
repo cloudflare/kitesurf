@@ -37,6 +37,7 @@ use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
 use style::selector_parser::{
     NonTSPseudoClass, PseudoElement, SelectorImpl, SelectorParser, SnapshotMap,
 };
+use style::servo::restyle_damage::ServoRestyleDamage;
 use style::servo::animation::DocumentAnimationSet;
 use style::shared_lock::{Locked, StylesheetGuards};
 use style::stylesheets::layer_rule::LayerOrder;
@@ -332,7 +333,8 @@ impl<'a> WaveNode<'a> {
         let doc = self.doc();
         let mut cur = Some(self.node_id());
         while let Some(id) = cur {
-            let is_html = doc.element(id).is_some_and(|el| el.ns.is_html());
+            let el = doc.element(id);
+            let is_html = el.is_some_and(|el| el.ns.is_html());
             let value = is_html.then(|| doc.attr(id, &local_name!("dir"))).flatten();
             if let Some(value) = value {
                 let value = value.trim();
@@ -345,6 +347,8 @@ impl<'a> WaveNode<'a> {
                 if value.eq_ignore_ascii_case("auto") {
                     return Some(auto_direction(doc, id).unwrap_or("ltr"));
                 }
+            } else if is_html && el.is_some_and(|el| &*el.local_name == "bdi") {
+                return Some(auto_direction(doc, id).unwrap_or("ltr"));
             }
             cur = crate::flat_tree::flat_parent(doc, id);
         }
@@ -464,6 +468,10 @@ impl<'a> WaveNode<'a> {
                 css.push_str(auto_direction(doc, node).unwrap_or("ltr"));
                 css.push(';');
             }
+        } else if name == "bdi" {
+            css.push_str("direction:");
+            css.push_str(auto_direction(doc, node).unwrap_or("ltr"));
+            css.push(';');
         }
         if name == "table" {
             if let Some(value) = doc.attr(node, &local_name!("border")) {
@@ -771,7 +779,23 @@ fn visit_auto_child(
     None
 }
 
+fn compute_input_auto_direction(doc: &Document, node: NodeId) -> Option<Option<&'static str>> {
+    let el = doc.element(node)?;
+    if !(el.ns.is_html() && &*el.local_name == "input") {
+        return None;
+    }
+    let input_type = doc.attr(node, &local_name!("type"));
+    if !crate::is_text_like_input_type(input_type) {
+        return Some(None);
+    }
+    let value = doc.attr(node, &local_name!("value"))?;
+    Some(value.chars().find_map(strong_char_dir))
+}
+
 fn compute_auto_direction(doc: &Document, root: NodeId, caching: bool) -> Option<&'static str> {
+    if let Some(dir) = compute_input_auto_direction(doc, root) {
+        return dir;
+    }
     AUTO_DIR_STACK.with(|stack_cell| {
         let mut stack = stack_cell.borrow_mut();
         stack.clear();
@@ -1373,8 +1397,9 @@ impl<'doc> TElement for WaveNode<'doc> {
         if el.flags & EL_HAS_PRES_HINTS != 0 {
             return true;
         }
-        if matches!(&*el.local_name, "td" | "th") {
-            return table_cellpadding_for(self.doc(), self.node_id()).is_some();
+        if matches!(&*el.local_name, "td" | "th" | "bdi") {
+            return &*el.local_name == "bdi"
+                || table_cellpadding_for(self.doc(), self.node_id()).is_some();
         }
         false
     }
@@ -1446,10 +1471,11 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         // SAFETY: the single-threaded traversal owns exclusive access to each node.
         let mut data = unsafe { element.ensure_data() };
         recalc_style_at(self, context, element, &mut data, note_child);
-        let changed = !had_style || !data.damage.is_empty();
+        let layout_changed =
+            !had_style || (data.damage.bits() & !ServoRestyleDamage::REPAINT.bits()) != 0;
         data.clear_restyle_flags_and_damage();
         drop(data);
-        if changed {
+        if layout_changed {
             RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(element.node_id()));
         }
     }
@@ -3028,7 +3054,7 @@ mod tests {
         for node in [first, second, third] {
             doc.append_child(body, node);
         }
-        doc.add_author_stylesheet(".a + .b { color: rgb(255, 0, 0); }");
+        doc.add_author_stylesheet(".a + .b { color: rgb(255, 0, 0); width: 10px; }");
         doc.resolve_styles();
         doc.clear_all_layout_dirty();
         doc.set_attr(
@@ -3045,6 +3071,7 @@ mod tests {
             None,
             "b",
         );
+        doc.clear_all_layout_dirty();
         doc.resolve_styles();
         assert_eq!(
             *computed_style(&doc, second).expect("second").get_color(),
@@ -3054,6 +3081,67 @@ mod tests {
         assert!(doc.has_dirty_layout_descendants(body));
         assert!(!doc.is_layout_dirty(third));
         assert!(!doc.has_dirty_layout_descendants(third));
+    }
+
+    #[test]
+    fn inherited_color_change_does_not_mark_layout_dirty() {
+        let mut doc = Document::new();
+        let body = create(&mut doc, "body", &[]);
+        let parent = create(&mut doc, "div", &[]);
+        let child = create(&mut doc, "span", &[]);
+        doc.append_child(doc.root(), body);
+        doc.append_child(body, parent);
+        doc.append_child(parent, child);
+        doc.add_author_stylesheet(".hot { color: rgb(255, 0, 0); }");
+        doc.resolve_styles();
+        doc.clear_all_layout_dirty();
+        doc.set_attr(
+            parent,
+            LocalName::from("class"),
+            NamespaceId::None,
+            None,
+            "hot",
+        );
+        doc.clear_all_layout_dirty();
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, child).expect("child").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+        assert!(!doc.is_layout_dirty(parent));
+        assert!(!doc.is_layout_dirty(child));
+    }
+
+    #[test]
+    fn box_affecting_changes_mark_layout_dirty() {
+        let mut doc = Document::new();
+        let body = create(&mut doc, "body", &[]);
+        let wide = create(&mut doc, "div", &[]);
+        let block = create(&mut doc, "div", &[]);
+        let big = create(&mut doc, "div", &[]);
+        doc.append_child(doc.root(), body);
+        for node in [wide, block, big] {
+            doc.append_child(body, node);
+        }
+        doc.add_author_stylesheet(
+            ".w { width: 10px; } .b { display: flex; } .f { font-size: 24px; }",
+        );
+        doc.resolve_styles();
+        doc.clear_all_layout_dirty();
+        doc.set_attr(wide, LocalName::from("class"), NamespaceId::None, None, "w");
+        doc.set_attr(
+            block,
+            LocalName::from("class"),
+            NamespaceId::None,
+            None,
+            "b",
+        );
+        doc.set_attr(big, LocalName::from("class"), NamespaceId::None, None, "f");
+        doc.clear_all_layout_dirty();
+        doc.resolve_styles();
+        assert!(doc.is_layout_dirty(wide));
+        assert!(doc.is_layout_dirty(block));
+        assert!(doc.is_layout_dirty(big));
     }
 
     #[test]
@@ -3080,6 +3168,71 @@ mod tests {
         }
         let f = find(&doc, "f");
         assert_eq!(matches_selector(&doc, f, ":dir(rtl)"), Ok(true));
+    }
+
+    #[test]
+    fn bdi_and_input_dir_auto_and_ua_unicode_bidi() {
+        use style::values::computed::UnicodeBidi;
+        let mut doc = Document::from_html(
+            "<!doctype html><html><body>\
+             <bdi id=\"bdi\">שלום</bdi>\
+             <bdi id=\"bdi_ltr\">hello</bdi>\
+             <input id=\"rtl_input\" dir=\"auto\" value=\"שלום\">\
+             <input id=\"ltr_input\" dir=\"auto\" value=\"hello\">\
+             <textarea id=\"ta\" dir=\"auto\"></textarea>\
+             <pre id=\"pre\" dir=\"auto\"></pre>\
+             <div id=\"dir\" dir=\"ltr\"></div>\
+             </body></html>",
+        );
+        doc.resolve_styles();
+        let find = |id: &str| {
+            query_selector(&doc, doc.root(), &format!("#{id}"))
+                .expect("selector parses")
+                .expect("element exists")
+        };
+        let bdi = find("bdi");
+        let bdi_ltr = find("bdi_ltr");
+        let rtl_input = find("rtl_input");
+        let ltr_input = find("ltr_input");
+        let ta = find("ta");
+        let pre = find("pre");
+        let dir = find("dir");
+        assert_eq!(matches_selector(&doc, bdi, ":dir(rtl)"), Ok(true));
+        assert_eq!(matches_selector(&doc, bdi_ltr, ":dir(ltr)"), Ok(true));
+        assert_eq!(matches_selector(&doc, rtl_input, ":dir(rtl)"), Ok(true));
+        assert_eq!(matches_selector(&doc, ltr_input, ":dir(ltr)"), Ok(true));
+        let direction = |node| {
+            *computed_style(&doc, node)
+                .expect("style")
+                .get_inherited_box()
+                .get_direction()
+        };
+        assert_eq!(direction(bdi), DirectionProperty::Rtl);
+        assert_eq!(direction(bdi_ltr), DirectionProperty::Ltr);
+        assert_eq!(direction(rtl_input), DirectionProperty::Rtl);
+        assert_eq!(direction(ltr_input), DirectionProperty::Ltr);
+        assert!(hint_css_for(&doc, bdi)
+            .expect("bdi hint")
+            .contains("direction:rtl;"));
+        assert!(hint_css_for(&doc, rtl_input)
+            .expect("input hint")
+            .contains("direction:rtl;"));
+        assert_eq!(
+            *computed_style(&doc, bdi).expect("bdi").get_unicode_bidi(),
+            UnicodeBidi::Isolate
+        );
+        assert_eq!(
+            *computed_style(&doc, dir).expect("dir").get_unicode_bidi(),
+            UnicodeBidi::Isolate
+        );
+        assert_eq!(
+            *computed_style(&doc, ta).expect("ta").get_unicode_bidi(),
+            UnicodeBidi::Plaintext
+        );
+        assert_eq!(
+            *computed_style(&doc, pre).expect("pre").get_unicode_bidi(),
+            UnicodeBidi::Plaintext
+        );
     }
 
     #[test]
