@@ -16,7 +16,7 @@ use wave_text::shape::{ShapedBuffer, ShapedGlyph, ShapedRun, ShapeRunParams};
 use crate::box_tree::{BoxKind, BoxTree, StyleId};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
 use crate::fc::LayoutCtx;
-use crate::fragment::{Fragment, FragmentPayload, LineBox, LineItem};
+use crate::fragment::{FragmentInit, FragmentPayload, LineBox, LineItem};
 use crate::geometry::{Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
 use crate::style_extract::{BoxStyle, FloatSide, LengthPctAuto, PositionKind, TextAlign};
 use crate::{BoxId, FragmentId};
@@ -172,6 +172,7 @@ struct ShapeInput<'a> {
     level: u8,
     trim: usize,
     fonts: &'a wave_text::fonts::FontRegistry,
+    ascii_font: Option<(u32, &'a [u8], u32)>,
     shaper: &'a mut wave_text::shape::Shaper,
     out: &'a mut ShapedBuffer,
     parts_pool: &'a mut Vec<Part>,
@@ -204,7 +205,7 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
     let boxes = ctx.boxes;
     let Some(style) = boxes.style(box_id) else { return IntrinsicSizes::default() };
     let (mode, indent, allow_wrap) = (style.writing_mode, style.text_indent.resolve_or_zero(space.pct_inline), style.white_space.allows_wrap());
-    let mut s = std::mem::take(&mut ctx.inline_scratch);
+    let mut s = ctx.inline_scratch.take().unwrap_or_else(|| Box::new(InlineScratch::default()));
     s.clear_for_pass();
     collect(ctx, box_id, space, &mut s);
     shape_items(ctx, &mut s, true);
@@ -213,7 +214,7 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
         s.items[idx] = Item::Atomic(atomic_dimensions(ctx, id, space, mode));
     }
     let result = measure_items(&s.items, &s.parts_pool, indent, allow_wrap);
-    ctx.inline_scratch = s;
+    ctx.inline_scratch = Some(s);
     result
 }
 /// Lay out an inline formatting context into line fragments.
@@ -229,7 +230,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let available = space.fixed_inline.unwrap_or(space.available.inline).max(0.0);
     let inline = root_inline_size(style, space, available, pb_inline, edges.margin_logical);
     let border_inline = inline + pb_inline;
-    let mut s = std::mem::take(&mut ctx.inline_scratch);
+    let mut s = ctx.inline_scratch.take().unwrap_or_else(|| Box::new(InlineScratch::default()));
     s.clear_for_pass();
     collect(ctx, box_id, space, &mut s);
     let definitely_below_band = space.abs_block_y > space.keep_inline_band.1;
@@ -246,12 +247,16 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         if let Some(child) = ctx.fragments.get_mut(fragment) {
             child.border_rect.width = atom.size.width;
             child.border_rect.height = atom.size.height;
-            child.padding = atom.padding;
-            child.border = atom.border;
-            child.margin = atom.margin;
         }
+        ctx.fragments.set_padding(fragment, atom.padding);
+        ctx.fragments.set_border(fragment, atom.border);
+        ctx.fragments.set_margin(fragment, atom.margin);
         s.items[idx] = Item::Atomic(atom);
     }
+    let has_atomic_or_oof = s
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Atomic(_) | Item::Oof(_, _)));
     let indent = style.text_indent.resolve_or_zero(Some(inline));
     let line_height = line_height(style, &s.items, &s.parts_pool);
     make_plans(
@@ -279,32 +284,75 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let mut first_baseline = None;
     let mut last_baseline = None;
     let mut visible_line_count = 0u32;
-    let plan_count = s.plans.len();
-    for pi in 0..plan_count {
-        let plan = s.plans[pi];
-        let line = render_line(
-            ctx,
-            &mut s,
-            LineRenderInput {
-                plan,
+    if !retain_lines && !has_atomic_or_oof {
+        let (mut first_plan, mut last_plan) = (None, None);
+        for plan in &s.plans {
+            if !plan.visible {
+                continue;
+            }
+            visible_line_count = visible_line_count.saturating_add(1);
+            if first_plan.is_none() {
+                first_plan = Some(*plan);
+            }
+            last_plan = Some(*plan);
+        }
+        if let Some(first) = first_plan {
+            let first_value = plan_baseline(
+                ctx,
+                &s,
                 style,
                 edges,
                 container,
-                height: line_height,
-                quirks: space.quirks_mode,
-                retain_lines,
-            },
-            &mut scroll,
-        );
-        if let Some(line) = line {
-            let bl = line.rect.y + line.baseline;
-            if first_baseline.is_none() {
-                first_baseline = Some(bl);
-            }
-            last_baseline = Some(bl);
-            visible_line_count = visible_line_count.saturating_add(1);
-            if retain_lines {
-                s.lines.push(line);
+                line_height,
+                space.quirks_mode,
+                first,
+            );
+            first_baseline = Some(first_value);
+            let last = last_plan.expect("last visible plan exists with first");
+            let same = last.start == first.start && last.end == first.end && last.block == first.block;
+            last_baseline = Some(if same {
+                first_value
+            } else {
+                plan_baseline(
+                    ctx,
+                    &s,
+                    style,
+                    edges,
+                    container,
+                    line_height,
+                    space.quirks_mode,
+                    last,
+                )
+            });
+        }
+    } else {
+        let plan_count = s.plans.len();
+        for pi in 0..plan_count {
+            let plan = s.plans[pi];
+            let line = render_line(
+                ctx,
+                &mut s,
+                LineRenderInput {
+                    plan,
+                    style,
+                    edges,
+                    container,
+                    height: line_height,
+                    quirks: space.quirks_mode,
+                    retain_lines,
+                },
+                &mut scroll,
+            );
+            if let Some(line) = line {
+                let bl = line.rect.y + line.baseline;
+                if first_baseline.is_none() {
+                    first_baseline = Some(bl);
+                }
+                last_baseline = Some(bl);
+                visible_line_count = visible_line_count.saturating_add(1);
+                if retain_lines {
+                    s.lines.push(line);
+                }
             }
         }
     }
@@ -315,25 +363,27 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         FragmentPayload::EvictedInline { line_count: visible_line_count }
     };
     let rect = PhysicalRect { x: 0.0, y: 0.0, width: size.width, height: size.height };
-    let fragment = ctx.fragments.alloc_fragment(Fragment {
-        box_id, node_id, border_rect: rect, padding: edges.padding, border: edges.border, margin: edges.margin,
-        ink_overflow: rect, scroll_overflow: scroll,
-        first_baseline,
-        last_baseline,
-        first_child: None, last_child: None, next_sibling: None, parent: None, z_index: style.z_index,
-        is_stacking_context: style.z_index.is_some() || style.opacity < 1.0 || style.has_transform || style.has_backdrop_filter,
-        is_positioned: style.position != PositionKind::Static,
-        is_float: matches!(style.float, FloatSide::Left | FloatSide::Right) && !oof(style),
-        clips_overflow: style.overflow_x != crate::style_extract::OverflowMode::Visible || style.overflow_y != crate::style_extract::OverflowMode::Visible,
-        payload,
-    });
+    let fragment = ctx.fragments.alloc_fragment(
+        FragmentInit::new(box_id, node_id, rect)
+            .padding(edges.padding)
+            .border(edges.border)
+            .margin(edges.margin)
+            .scroll_overflow(scroll)
+            .baselines(first_baseline, last_baseline)
+            .z_index(style.z_index)
+            .stacking_context(style.z_index.is_some() || style.opacity < 1.0 || style.has_transform || style.has_backdrop_filter)
+            .positioned(style.position != PositionKind::Static)
+            .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !oof(style))
+            .clips_overflow(style.overflow_x != crate::style_extract::OverflowMode::Visible || style.overflow_y != crate::style_extract::OverflowMode::Visible)
+            .payload(payload),
+    );
     for &child in &s.children { ctx.fragments.append_child(fragment, child); }
-    let cb = ctx.fragments.get(fragment).map_or(rect, Fragment::padding_rect);
+    let cb = ctx.fragments.get(fragment).map_or(rect, |f| f.padding_rect(ctx.fragments));
     for &(id, mut pos, fixed) in &s.oofs {
         pos.inline_cb_rect = Some(cb);
         ctx.oof_candidates.push(OofCandidate { box_id: id, static_pos: pos, is_fixed: fixed });
     }
-    ctx.inline_scratch = s;
+    ctx.inline_scratch = Some(s);
     fragment
 }
 fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut InlineScratch) {
@@ -364,11 +414,13 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut In
                 push_collapsed_text(s, ctx.box_text(id), node.node_id, node.style_id, node_style, &mut seen, &mut prior_space);
             }
             BoxKind::Inline => {
-                let wrap = node_style.white_space.allows_wrap();
-                let start = inline_edge(node.node_id, node_style, basis, true, wrap);
-                let end = inline_edge(node.node_id, node_style, basis, false, wrap);
-                s.raw.push(Raw::Edge(start, true));
-                s.visit_stack.push(Visit::Exit(end));
+                if node_style.has_inline_edges {
+                    let wrap = node_style.white_space.allows_wrap();
+                    let start = inline_edge(node.node_id, node_style, basis, true, wrap);
+                    let end = inline_edge(node.node_id, node_style, basis, false, wrap);
+                    s.raw.push(Raw::Edge(start, true));
+                    s.visit_stack.push(Visit::Exit(end));
+                }
                 s.child_buf.clear();
                 s.child_buf.extend(ctx.boxes.children(id));
                 for &cid in s.child_buf.iter().rev() { s.visit_stack.push(Visit::Enter(cid)); }
@@ -447,12 +499,14 @@ fn collect_direct_dom(
                 if st.display == crate::style_extract::DisplayMode::None {
                     continue;
                 }
-                let wrap = st.white_space.allows_wrap();
-                let start = inline_edge(Some(nid), st, basis, true, wrap);
-                let end = inline_edge(Some(nid), st, basis, false, wrap);
-                if start.width != 0.0 || end.width != 0.0 {
-                    s.raw.push(Raw::Edge(start, true));
-                    s.dom_stack.push(DomVisit::Exit(end));
+                if st.has_inline_edges {
+                    let wrap = st.white_space.allows_wrap();
+                    let start = inline_edge(Some(nid), st, basis, true, wrap);
+                    let end = inline_edge(Some(nid), st, basis, false, wrap);
+                    if start.width != 0.0 || end.width != 0.0 {
+                        s.raw.push(Raw::Edge(start, true));
+                        s.dom_stack.push(DomVisit::Exit(end));
+                    }
                 }
                 push_dom_children_rev(doc, nid, sid, s);
             }
@@ -528,6 +582,14 @@ fn shape_text(
     let source_start = text.start as usize;
     let source_end = source_start + text.len as usize;
     let source = &s.collapsed_buf[source_start..source_end];
+    let ascii_font = if !fonts.is_empty() && source.is_ascii() {
+        let font = fonts.resolve(&[], GenericFamily::SansSerif, 400.0, FontStyle::Normal, source.chars().next());
+        let fid = font.map_or(0, FontId::index);
+        let (bytes, face) = font.and_then(|id| fonts.font_data(id)).unwrap_or((&[], 0));
+        Some((fid, bytes, face))
+    } else {
+        None
+    };
     resolve_bidi_runs_into(source, style.direction == Direction::Rtl, &mut s.bidi);
     line_break_opportunities_into(source, &mut s.breaks);
     let final_mandatory = source.as_bytes().last().is_some_and(|&b| b == b'\n')
@@ -538,6 +600,7 @@ fn shape_text(
     });
     let mut start = 0usize;
     let mut bidi_idx = 0usize;
+    let single_level = if s.bidi.len() == 1 { Some(s.bidi[0].level) } else { None };
     let break_count = s.breaks.len();
     for bi in 0..break_count {
         let br = s.breaks[bi];
@@ -548,47 +611,73 @@ fn shape_text(
             visible_end = source[..end].char_indices().next_back().map_or(end, |(offset, _)| offset);
         }
         let trim = if style.white_space.collapses_spaces() {
-            source[..visible_end].trim_end_matches(char::is_whitespace).len()
+            trim_end_ws_len(&source[..visible_end])
         } else {
             visible_end
         };
         let part_start = u32::try_from(s.parts_pool.len()).unwrap_or(u32::MAX);
         let mut trailing = 0.0;
-        while bidi_idx < s.bidi.len() && usize::try_from(s.bidi[bidi_idx].end).unwrap_or(source.len()) <= start {
-            bidi_idx += 1;
-        }
-        let mut cur = bidi_idx;
-        while cur < s.bidi.len() {
-            let run = s.bidi[cur];
-            let run_start = usize::try_from(run.start).unwrap_or(0);
-            if run_start >= visible_end { break; }
-            let a = run_start.max(start);
-            let b = usize::try_from(run.end).unwrap_or(source.len()).min(visible_end);
-            if a < b {
+        if let Some(level) = single_level {
+            if start < visible_end {
                 let mut input = ShapeInput {
                     source,
                     node_id: text.node_id,
                     style,
-                    level: run.level,
+                    level,
                     trim,
                     fonts,
+                    ascii_font,
                     shaper: &mut *shaper,
                     out: &mut s.shaped,
                     parts_pool: &mut s.parts_pool,
                     trailing: &mut trailing,
                     advance_only,
                 };
-                shape_range(&mut input, a, b);
+                shape_range(&mut input, start, visible_end);
             }
-            cur += 1;
+        } else {
+            while bidi_idx < s.bidi.len() && usize::try_from(s.bidi[bidi_idx].end).unwrap_or(source.len()) <= start {
+                bidi_idx += 1;
+            }
+            let mut cur = bidi_idx;
+            while cur < s.bidi.len() {
+                let run = s.bidi[cur];
+                let run_start = usize::try_from(run.start).unwrap_or(0);
+                if run_start >= visible_end { break; }
+                let a = run_start.max(start);
+                let b = usize::try_from(run.end).unwrap_or(source.len()).min(visible_end);
+                if a < b {
+                    let mut input = ShapeInput {
+                        source,
+                        node_id: text.node_id,
+                        style,
+                        level: run.level,
+                        trim,
+                        fonts,
+                        ascii_font,
+                        shaper: &mut *shaper,
+                        out: &mut s.shaped,
+                        parts_pool: &mut s.parts_pool,
+                        trailing: &mut trailing,
+                        advance_only,
+                    };
+                    shape_range(&mut input, a, b);
+                }
+                cur += 1;
+            }
         }
         let part_len = u16::try_from(s.parts_pool.len() - part_start as usize).unwrap_or(u16::MAX);
         if visible_end > start || br.mandatory {
+            let visible = if style.white_space.collapses_spaces() {
+                trim > start
+            } else {
+                content(&source[start..visible_end], style.white_space)
+            };
             s.items.push(Item::Text(TextAtom {
                 part_start,
                 part_len,
                 trailing_width: trailing,
-                visible: content(&source[start..visible_end], style.white_space),
+                visible,
                 break_after: style.white_space.allows_wrap() && !br.mandatory,
                 mandatory: br.mandatory,
             }));
@@ -596,7 +685,27 @@ fn shape_text(
         start = end;
     }
 }
+#[inline]
+fn trim_end_ws_len(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 {
+        let byte = bytes[end - 1];
+        if byte >= 0x80 {
+            return s[..end].trim_end_matches(char::is_whitespace).len();
+        }
+        if !byte.is_ascii_whitespace() {
+            return end;
+        }
+        end -= 1;
+    }
+    0
+}
 fn shape_range(input: &mut ShapeInput<'_>, start: usize, end: usize) {
+    if input.style.white_space.collapses_spaces() {
+        shape_piece(input, start, end, None);
+        return;
+    }
     let mut cursor = start;
     while cursor < end {
         let Some(rest) = input.source.get(cursor..end) else { break };
@@ -632,7 +741,9 @@ fn shape_piece(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option
     let level = input.level;
     let value = if tab.is_some() { " " } else { &input.source[start..end] };
     let Some(offset) = u32::try_from(start).ok() else { return };
-    let (font_id, bytes, face) = if input.fonts.is_empty() {
+    let (font_id, bytes, face) = if let Some((fid, bytes, face)) = input.ascii_font {
+        (fid, bytes, face)
+    } else if input.fonts.is_empty() {
         (0, &[][..], 0)
     } else {
         let font = input.fonts.resolve(&[], GenericFamily::SansSerif, 400.0, FontStyle::Normal, value.chars().next());
@@ -813,6 +924,31 @@ fn clamp(plans: &mut Vec<Plan>, limit: Option<u32>) {
     plans.truncate(end);
     if let Some(last) = plans.iter_mut().rev().find(|p| p.visible) { last.truncated = true; }
 }
+#[allow(clippy::too_many_arguments)]
+fn plan_baseline(
+    ctx: &LayoutCtx<'_>,
+    s: &InlineScratch,
+    style: &BoxStyle,
+    edges: Edges,
+    container: PhysicalSize,
+    height: f32,
+    quirks: bool,
+    plan: Plan,
+) -> f32 {
+    let block = edges.logical.block_start + plan.block;
+    let rect = logical_rect(
+        edges.logical.inline_start + plan.band.0,
+        block,
+        plan.band.1 - plan.band.0,
+        height,
+        container,
+        style.writing_mode,
+        style.direction,
+    );
+    let (ascent, _) = metrics(ctx, &s.items, &s.parts_pool, plan, style, height, quirks);
+    rect.y + ascent
+}
+
 fn render_line(
     ctx: &mut LayoutCtx<'_>,
     s: &mut InlineScratch,

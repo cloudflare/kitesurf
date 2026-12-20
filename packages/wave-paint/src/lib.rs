@@ -327,7 +327,7 @@ fn paint_fragment_entry<S: PaintSink>(
         }
         let b = cv.get_border();
         let border_spec = borders_shadows::BorderSpec {
-            widths: frag.border,
+            widths: frag.border(fragments),
             colors: [
                 stylo_color_to_rgba8(&b.border_top_color, &cur).with_opacity(opacity),
                 stylo_color_to_rgba8(&b.border_right_color, &cur).with_opacity(opacity),

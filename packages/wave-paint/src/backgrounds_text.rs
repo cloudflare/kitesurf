@@ -444,14 +444,13 @@ mod tests {
         assert_close(a.x, e.x); assert_close(a.y, e.y); assert_close(a.width, e.width); assert_close(a.height, e.height);
     }
     fn fragment(payload: FragmentPayload) -> Fragment {
-        Fragment {
-            box_id: BoxId::from_index(0).expect("box id"), node_id: None, border_rect: PhysicalRect::default(),
-            padding: Default::default(), border: Default::default(), margin: Default::default(),
-            ink_overflow: PhysicalRect::default(), scroll_overflow: PhysicalSize::default(),
-            first_baseline: None, last_baseline: None, first_child: None, last_child: None, next_sibling: None,
-            parent: None, z_index: None, is_stacking_context: false, is_positioned: false, is_float: false,
-            clips_overflow: false, payload,
-        }
+        let mut fragment = Fragment::new(
+            BoxId::from_index(0).expect("box id"),
+            None,
+            PhysicalRect::default(),
+        );
+        fragment.set_payload(payload);
+        fragment
     }
     fn glyph(id: u32, cluster: u32) -> ShapedGlyph { ShapedGlyph { glyph_id: id, cluster, ..Default::default() } }
     fn line(tree: &mut FragmentTree, baseline: f32, items: &[LineItem]) -> LineBox {

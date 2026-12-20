@@ -7,7 +7,7 @@
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::LayoutCtx;
-use crate::fragment::{Fragment, FragmentPayload};
+use crate::fragment::FragmentInit;
 use crate::geometry::{Direction, IntrinsicSizes, PhysicalEdges, PhysicalRect, PhysicalSize};
 use crate::style_extract::{
     BorderCollapse, BoxSizing, BoxStyle, CaptionSide, FloatSide, LengthPctAuto, OverflowMode,
@@ -34,6 +34,65 @@ struct Structure {
     top_caps: Vec<BoxId>,
     bottom_caps: Vec<BoxId>,
     cols: usize,
+}
+#[derive(Default)]
+struct OccGrid {
+    cells: Vec<bool>,
+    cols: usize,
+    rows: usize,
+}
+impl OccGrid {
+    fn len(&self) -> usize {
+        self.rows
+    }
+    fn ensure_rows(&mut self, rows: usize, cols: usize) {
+        let new_cols = self.cols.max(cols);
+        let new_rows = self.rows.max(rows);
+        if new_cols == self.cols {
+            if new_rows != self.rows {
+                self.cells.resize(new_rows * new_cols, false);
+                self.rows = new_rows;
+            }
+            return;
+        }
+        let mut next = vec![false; new_rows * new_cols];
+        if self.cols > 0 {
+            for row in 0..self.rows {
+                let old_start = row * self.cols;
+                let new_start = row * new_cols;
+                next[new_start..new_start + self.cols]
+                    .copy_from_slice(&self.cells[old_start..old_start + self.cols]);
+            }
+        }
+        self.cells = next;
+        self.cols = new_cols;
+        self.rows = new_rows;
+    }
+    fn is_occupied(&self, row: usize, col: usize) -> bool {
+        if row >= self.rows || col >= self.cols {
+            return false;
+        }
+        self.cells
+            .get(row * self.cols + col)
+            .copied()
+            .unwrap_or(false)
+    }
+    fn mark(&mut self, row: usize, col_start: usize, col_end: usize) {
+        if row >= self.rows || self.cols == 0 {
+            return;
+        }
+        let end = col_end.min(self.cols);
+        if col_start >= end {
+            return;
+        }
+        let start = row * self.cols + col_start;
+        let stop = row * self.cols + end;
+        if let Some(slice) = self.cells.get_mut(start..stop) {
+            for cell in slice {
+                *cell = true;
+            }
+        }
+    }
 }
 #[derive(Default)]
 struct Collapsed {
@@ -86,14 +145,25 @@ impl Collapsed {
         [h(cell.row) * 0.5, v(ce) * 0.5, h(re) * 0.5, v(cell.col) * 0.5]
     }
 }
-struct Laid {
+struct CellPlan {
     cell: Cell,
-    frag: FragmentId,
     natural: f32,
     padding: E4,
     border: E4,
+    width: f32,
+    frag: Option<FragmentId>,
 }
-type Cap = (FragmentId, E4, E4, E4, f32, f32);
+#[derive(Clone, Copy)]
+struct CapPlan {
+    id: BoxId,
+    margin: E4,
+    padding: E4,
+    border: E4,
+    width: f32,
+    height: f32,
+    y: f32,
+    frag: Option<FragmentId>,
+}
 struct Run<'a, 'b, 'c> {
     ctx: &'a mut Ctx<'b>,
     boxes: &'b BoxTree,
@@ -146,7 +216,23 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         let share = if auto > 0 { (grid - fixed).max(0.0) / auto as f32 } else { 0.0 };
         w.into_iter().map(|v| v.unwrap_or(share).max(0.0)).collect()
     }
-    fn captions(&mut self, caps: &[BoxId], content: f32) -> Vec<Cap> {
+    fn leaf_space(&self, width: f32, p: E4, b: E4) -> ConstraintSpace {
+        let inset = p[1] + p[3] + b[1] + b[3];
+        let content = (width - inset).max(0.0);
+        let mut child = self.space.clone();
+        child.available.inline = content;
+        child.pct_inline = Some(content);
+        child.fixed_inline = Some(content);
+        child.fixed_block = None;
+        child.is_new_bfc = true;
+        child
+    }
+    fn layout_leaf_at(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32) -> FragmentId {
+        let mut child = self.leaf_space(width, p, b);
+        child.abs_block_y = abs_y;
+        self.ctx.layout_child(id, &child, &mut self.exclusions)
+    }
+    fn plan_captions(&mut self, caps: &[BoxId], content: f32) -> Vec<CapPlan> {
         let boxes = self.boxes;
         let mut laid = Vec::with_capacity(caps.len());
         for (id, style) in caps.iter().filter_map(|id| style_of(boxes, *id).map(|s| (*id, s))) {
@@ -157,37 +243,30 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
                 Some(v) => box_border_size(style, v.max(0.0), inset),
                 None => auto_w.max(inset),
             };
-            let (frag, height) = self.leaf(id, style, width, p, b);
-            laid.push((frag, m, p, b, width, height));
+            laid.push(CapPlan { id, margin: m, padding: p, border: b, width, height: 0.0, y: 0.0, frag: None });
         }
         laid
     }
-    fn leaf(&mut self, id: BoxId, style: &BoxStyle, width: f32, p: E4, b: E4) -> (FragmentId, f32) {
-        let (inset, vertical) = (p[1] + p[3] + b[1] + b[3], p[0] + p[2] + b[0] + b[2]);
-        let content = (width - inset).max(0.0);
-        let mut child = self.space.clone();
-        child.available.inline = content;
-        child.pct_inline = Some(content);
-        child.fixed_inline = Some(content);
-        child.fixed_block = None;
-        child.is_new_bfc = true;
-        let frag = self.ctx.layout_child(id, &child, &mut self.exclusions);
-        let block = self.space.pct_block.or(Some(self.space.available.block));
-        let height = match style.height.resolve(block) {
-            Some(v) => box_border_size(style, v.max(0.0), vertical),
-            None => self.ctx.fragments.get(frag).map_or(vertical, |f| f.border_rect.height.max(vertical)),
-        };
-        (frag, height)
+    fn layout_captions(&mut self, caps: &mut [CapPlan], start_y: f32) {
+        let mut cursor = start_y;
+        for cap in caps.iter_mut() {
+            cursor += cap.margin[0];
+            cap.y = cursor;
+            let abs_y = self.space.abs_block_y + cap.y;
+            let frag = self.layout_leaf_at(cap.id, cap.width, cap.padding, cap.border, abs_y);
+            cap.frag = Some(frag);
+            cap.height = self.ctx.fragments.get(frag).map_or(0.0, |f| f.border_rect.height);
+            cursor += cap.height + cap.margin[2];
+        }
     }
-    fn cells(&mut self, st: &Structure, col: Option<&Collapsed>, widths: &[f32], sx: f32) -> Vec<Laid> {
+    fn plan_cells(&mut self, st: &Structure, col: Option<&Collapsed>, widths: &[f32], sx: f32) -> Vec<CellPlan> {
         let boxes = self.boxes;
         let mut laid = Vec::with_capacity(st.cells.len());
         for (cell, style) in st.cells.iter().filter_map(|c| style_of(boxes, c.box_id).map(|s| (c, s))) {
             let width = spanned_size(widths, cell.col, cell.col_span, sx);
             let b = cell_border(style, col, cell);
             let p = padding_edges(style, width);
-            let (frag, height) = self.leaf(cell.box_id, style, width, p, b);
-            laid.push(Laid { cell: *cell, frag, natural: height, padding: p, border: b });
+            laid.push(CellPlan { cell: *cell, natural: 0.0, padding: p, border: b, width, frag: None });
         }
         laid
     }
@@ -213,7 +292,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             (gx + rx, gy + ry)
         }).collect()
     }
-    fn row_heights(&self, st: &Structure, laid: &[Laid], sy: f32) -> Vec<f32> {
+    fn row_heights(&self, st: &Structure, laid: &[CellPlan], sy: f32) -> Vec<f32> {
         let boxes = self.boxes;
         let mut heights = vec![0.0f32; st.rows.len()];
         let block = self.space.pct_block.or(Some(self.space.available.block));
@@ -292,48 +371,76 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let margin = margin_edges(style.margin, basis);
     let r0 = rect(0.0, 0.0, border_box_width, 0.0);
     let absolute = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
-    let table_frag = run.ctx.fragments.alloc_fragment(Fragment {
-        box_id, node_id: table.node_id, border_rect: r0, padding: pe(padding), border: pe(border),
-        margin: pe(margin), ink_overflow: r0, scroll_overflow: size(r0.width, r0.height),
-        first_baseline: None, last_baseline: None, first_child: None, last_child: None,
-        next_sibling: None, parent: None, z_index: style.z_index,
-        is_stacking_context: style.z_index.is_some() || style.opacity < 1.0 || style.has_transform || style.has_backdrop_filter,
-        is_positioned: style.position != PositionKind::Static,
-        is_float: matches!(style.float, FloatSide::Left | FloatSide::Right) && !absolute,
-        clips_overflow: !matches!(style.overflow_x, OverflowMode::Visible) || !matches!(style.overflow_y, OverflowMode::Visible),
-        payload: FragmentPayload::None,
-    });
+    let table_frag = run.ctx.fragments.alloc_fragment(
+        FragmentInit::new(box_id, table.node_id, r0)
+            .padding(pe(padding))
+            .border(pe(border))
+            .margin(pe(margin))
+            .z_index(style.z_index)
+            .stacking_context(style.z_index.is_some() || style.opacity < 1.0 || style.has_transform || style.has_backdrop_filter)
+            .positioned(style.position != PositionKind::Static)
+            .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !absolute)
+            .clips_overflow(!matches!(style.overflow_x, OverflowMode::Visible) || !matches!(style.overflow_y, OverflowMode::Visible)),
+    );
     let offsets = run.row_offsets(&st, style, border_box_width);
     let (left, top) = (border[3] + padding[3], border[0] + padding[0]);
-    let top_caps = run.captions(&st.top_caps, content_width);
-    let bottom_caps = run.captions(&st.bottom_caps, content_width);
-    let total = |caps: &[Cap]| caps.iter().map(|c| c.1[0] + c.5 + c.1[2]).sum::<f32>();
-    let (top_total, bottom_total) = (total(&top_caps), total(&bottom_caps));
-    let laid = run.cells(&st, collapsed.as_ref(), &widths, sx);
-    let rows = run.row_heights(&st, &laid, sy);
+    let mut top_caps = run.plan_captions(&st.top_caps, content_width);
+    run.layout_captions(&mut top_caps, top);
+    let total = |caps: &[CapPlan]| caps.iter().map(|c| c.margin[0] + c.height + c.margin[2]).sum::<f32>();
+    let top_total = total(&top_caps);
+    let mut bottom_caps = run.plan_captions(&st.bottom_caps, content_width);
+    let mut laid = run.plan_cells(&st, collapsed.as_ref(), &widths, sx);
     let (grid_top, grid_x) = (top + top_total, left + sx);
     let col_x = axis_positions(&widths, grid_x, sx);
+    let block_basis = space.pct_block.or(Some(space.available.block));
+    let mut row_heights = vec![0.0f32; st.rows.len()];
+    for (i, &(rid, _)) in st.rows.iter().enumerate() {
+        let h = rid.and_then(|id| style_of(boxes, id)).and_then(|s| s.height.resolve(block_basis));
+        row_heights[i] = h.unwrap_or(0.0).max(0.0);
+    }
+    let mut row_cells: Vec<Vec<usize>> = vec![Vec::new(); st.rows.len()];
+    for (idx, lc) in laid.iter().enumerate() {
+        if lc.cell.row < row_cells.len() { row_cells[lc.cell.row].push(idx); }
+    }
+    let mut row_y = grid_top + sy;
+    for row_idx in 0..st.rows.len() {
+        let (_, oy) = offsets.get(row_idx).copied().unwrap_or((0.0, 0.0));
+        for &idx in &row_cells[row_idx] {
+            let cell = laid[idx].cell;
+            let abs_y = space.abs_block_y + row_y + oy;
+            let frag = run.layout_leaf_at(cell.box_id, laid[idx].width, laid[idx].padding, laid[idx].border, abs_y);
+            let natural = run.ctx.fragments.get(frag).map_or(0.0, |f| f.border_rect.height);
+            laid[idx].frag = Some(frag);
+            laid[idx].natural = natural;
+            if cell.row_span == 1 { row_heights[row_idx] = row_heights[row_idx].max(natural); }
+        }
+        row_y += row_heights[row_idx] + sy;
+    }
+    let rows = run.row_heights(&st, &laid, sy);
     let row_y = axis_positions(&rows, grid_top + sy, sy);
     let grid_h = if st.rows.is_empty() { 0.0 } else { rows.iter().sum::<f32>() + sy * (st.rows.len() as f32 + 1.0) };
-    place_captions(run.ctx, table_frag, &top_caps, left, top);
+    run.layout_captions(&mut bottom_caps, top + top_total + grid_h);
+    let bottom_total = total(&bottom_caps);
+    place_captions(run.ctx, table_frag, &top_caps, left);
     for lc in &laid {
         let cell = lc.cell;
         let (ox, oy) = offsets.get(cell.row).copied().unwrap_or((0.0, 0.0));
         let x = col_x.get(cell.col).copied().unwrap_or(grid_x) + ox;
         let y = row_y.get(cell.row).copied().unwrap_or(grid_top + sy) + oy;
-        let w = spanned_size(&widths, cell.col, cell.col_span, sx);
+        let w = lc.width;
         let h = spanned_size(&rows, cell.row, cell.row_span, sy).max(lc.natural);
-        place_fragment(run.ctx, lc.frag, rect(x, y, w, h), lc.padding, lc.border, [0.0; 4]);
-        run.ctx.fragments.append_child(table_frag, lc.frag);
+        let Some(frag) = lc.frag else { continue };
+        place_fragment(run.ctx, frag, rect(x, y, w, h), lc.padding, lc.border, [0.0; 4]);
+        run.ctx.fragments.append_child(table_frag, frag);
     }
-    place_captions(run.ctx, table_frag, &bottom_caps, left, top + top_total + grid_h);
+    place_captions(run.ctx, table_frag, &bottom_caps, left);
     let height = border[0] + padding[0] + top_total + grid_h + bottom_total + padding[2] + border[2];
     let r = rect(0.0, 0.0, border_box_width, height);
     if let Some(f) = run.ctx.fragments.get_mut(table_frag) {
         f.border_rect = r;
-        f.ink_overflow = r;
-        f.scroll_overflow = size(r.width, r.height);
     }
+    run.ctx.fragments.set_ink_overflow(table_frag, r);
+    run.ctx.fragments.set_scroll_overflow(table_frag, size(r.width, r.height));
     table_frag
 }
 #[rustfmt::skip]
@@ -351,7 +458,7 @@ fn collect_structure(boxes: &BoxTree, table: BoxId) -> Structure {
         }
     }
     ordered.sort_by_key(|&(k, _)| k);
-    let mut occ: Vec<Vec<bool>> = Vec::new();
+    let mut occ = OccGrid::default();
     for (_, child) in ordered {
         let Some(node) = boxes.get(child) else { continue };
         if node.kind == BoxKind::TableRow {
@@ -371,26 +478,23 @@ fn collect_structure(boxes: &BoxTree, table: BoxId) -> Structure {
     st.rows.resize(count, (None, None)); st
 }
 #[rustfmt::skip]
-fn add_row_cells(boxes: &BoxTree, st: &mut Structure, occ: &mut Vec<Vec<bool>>, row: usize, rid: BoxId) {
+fn add_row_cells(boxes: &BoxTree, st: &mut Structure, occ: &mut OccGrid, row: usize, rid: BoxId) {
     for child in boxes.children(rid) {
         if boxes.get(child).map(|n| n.kind) == Some(BoxKind::TableCell) { place_cell(boxes, st, occ, row, child); }
     }
 }
 #[rustfmt::skip]
-fn place_cell(boxes: &BoxTree, st: &mut Structure, occ: &mut Vec<Vec<bool>>, row: usize, id: BoxId) {
+fn place_cell(boxes: &BoxTree, st: &mut Structure, occ: &mut OccGrid, row: usize, id: BoxId) {
     let Some(node) = boxes.get(id) else { return };
     let meta = boxes.meta_of(node);
     let cs = usize::from(meta.col_span.max(1)).clamp(1, MAX_SPAN);
     let rs = usize::from(meta.row_span.max(1)).clamp(1, MAX_SPAN);
-    occ.resize_with(occ.len().max(row + rs), Vec::new);
     let limit = MAX_COLUMNS.saturating_sub(cs);
     let mut col = 0;
-    while col <= limit && (col..col + cs).any(|c| occ[row].get(c).copied().unwrap_or(false)) { col += 1; }
+    while col <= limit && (col..col + cs).any(|c| occ.is_occupied(row, c)) { col += 1; }
     let col_end = (col + cs).min(MAX_COLUMNS);
-    for line in &mut occ[row..row + rs] {
-        line.resize(line.len().max(col_end), false);
-        for slot in &mut line[col..col_end] { *slot = true; }
-    }
+    occ.ensure_rows(row + rs, col_end);
+    for r in row..row + rs { occ.mark(r, col, col_end); }
     st.cols = st.cols.max(col_end);
     st.cells.push(Cell { box_id: id, row, col, row_span: rs, col_span: col_end - col });
 }
@@ -441,21 +545,23 @@ fn spanned_size(sizes: &[f32], start: usize, span: usize, gap: f32) -> f32 {
     sizes[start..end].iter().sum::<f32>() + gap * (end - start - 1) as f32
 }
 #[rustfmt::skip]
-fn place_captions(ctx: &mut Ctx<'_>, table_frag: FragmentId, caps: &[Cap], left: f32, start_y: f32) {
-    let mut cursor = start_y;
-    for &(frag, margin, padding, border, width, height) in caps {
-        cursor += margin[0];
-        place_fragment(ctx, frag, rect(left + margin[3], cursor, width, height), padding, border, margin);
+fn place_captions(ctx: &mut Ctx<'_>, table_frag: FragmentId, caps: &[CapPlan], left: f32) {
+    for cap in caps {
+        let Some(frag) = cap.frag else { continue };
+        place_fragment(ctx, frag, rect(left + cap.margin[3], cap.y, cap.width, cap.height), cap.padding, cap.border, cap.margin);
         ctx.fragments.append_child(table_frag, frag);
-        cursor += height + margin[2];
     }
 }
 #[rustfmt::skip]
 fn place_fragment(ctx: &mut Ctx<'_>, frag_id: FragmentId, r: PhysicalRect, padding: E4, border: E4, margin: E4) {
     if let Some(f) = ctx.fragments.get_mut(frag_id) {
-        f.border_rect = r; f.padding = pe(padding); f.border = pe(border); f.margin = pe(margin);
-        f.ink_overflow = r; f.scroll_overflow = size(r.width, r.height);
+        f.border_rect = r;
     }
+    ctx.fragments.set_padding(frag_id, pe(padding));
+    ctx.fragments.set_border(frag_id, pe(border));
+    ctx.fragments.set_margin(frag_id, pe(margin));
+    ctx.fragments.set_ink_overflow(frag_id, r);
+    ctx.fragments.set_scroll_overflow(frag_id, size(r.width, r.height));
 }
 #[rustfmt::skip]
 fn style_of(boxes: &BoxTree, id: BoxId) -> Option<&BoxStyle> { boxes.style(id) }
@@ -492,7 +598,7 @@ fn cell_border(style: &BoxStyle, collapsed: Option<&Collapsed>, cell: &Cell) -> 
 #[rustfmt::skip]
 mod tests {
     use super::*; use crate::box_tree::BoxNode;
-    use crate::fragment::{FragmentTree, LayoutCache};
+    use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LayoutCache};
     use crate::geometry::WritingMode;
     use crate::style_extract::LengthPct;
     use wave_text::TextContext;
@@ -518,6 +624,23 @@ mod tests {
     }
     fn px(w: f32, h: f32) -> BoxStyle {
         BoxStyle { width: LengthPctAuto::Px(w), height: LengthPctAuto::Px(h), ..BoxStyle::default() }
+    }
+    fn text(tree: &mut BoxTree, parent: BoxId, value: &str, style: BoxStyle) {
+        let sid = tree.push_style(style);
+        let id = tree.alloc_synthetic_text(value.into(), sid);
+        tree.append_child(parent, id);
+    }
+    fn layout_banded(boxes: &BoxTree, table: BoxId, band: (f32, f32)) -> (FragmentTree, FragmentId) {
+        let mut text = TextContext::new();
+        let mut fragments = FragmentTree::new();
+        let mut cache = LayoutCache::new();
+        let mut space = space();
+        space.keep_inline_band = band;
+        let root = {
+            let mut ctx = LayoutCtx::new(None, boxes, &mut text, &mut fragments, &mut cache);
+            layout_table(&mut ctx, table, &space)
+        };
+        (fragments, root)
     }
     fn layout(boxes: &BoxTree, table: BoxId) -> (FragmentTree, FragmentId) {
         let mut text = TextContext::new();
@@ -557,6 +680,25 @@ mod tests {
         rect_is(find(&frags, root, c01).border_rect, (50.0, 7.0, 40.0, 20.0));
         rect_is(find(&frags, root, c10).border_rect, (5.0, 34.0, 40.0, 20.0));
         rect_is(find(&frags, root, c11).border_rect, (50.0, 34.0, 40.0, 20.0));
+    }
+    #[test]
+    fn tall_table_evicts_far_below_glyphs() {
+        let mut tree = BoxTree::new();
+        let style = BoxStyle { width: LengthPctAuto::Px(300.0), ..BoxStyle::default() };
+        let table = add(&mut tree, None, BoxKind::Table, style);
+        let mut cells = Vec::new();
+        for _ in 0..10 {
+            let r = row(&mut tree, table, BoxStyle::default());
+            let c = cell(&mut tree, r, px(300.0, 500.0), 1, 1);
+            text(&mut tree, c, "hello world", BoxStyle { font_size: 16.0, ..BoxStyle::default() });
+            cells.push(c);
+        }
+        let (frags, root) = layout_banded(&tree, table, (-1600.0, 2400.0));
+        close(find(&frags, root, cells[0]).border_rect.y, 0.0);
+        close(find(&frags, root, cells[9]).border_rect.y, 4500.0);
+        assert!(matches!(find(&frags, root, cells[0]).payload(), FragmentPayload::LineRange { .. }));
+        assert!(matches!(find(&frags, root, cells[9]).payload(), FragmentPayload::EvictedInline { .. }));
+        assert!(!frags.glyphs().is_empty());
     }
     #[test]
     fn fixed_percentage_auto_and_padding_floor() {
@@ -604,13 +746,15 @@ mod tests {
         let (a, b) = (cell(&mut tree, r, c0, 1, 1), cell(&mut tree, r, c1, 1, 1));
         let (frags, root) = layout(&tree, table);
         let table_frag = find(&frags, root, table);
-        assert_eq!(table_frag.padding, PhysicalEdges::default());
-        close(table_frag.border.top, 3.0); close(table_frag.border.right, 3.0);
-        close(table_frag.border.bottom, 3.5); close(table_frag.border.left, 2.5);
+        assert_eq!(table_frag.padding(&frags), PhysicalEdges::default());
+        let tb = table_frag.border(&frags);
+        close(tb.top, 3.0); close(tb.right, 3.0);
+        close(tb.bottom, 3.5); close(tb.left, 2.5);
         let (fa, fb) = (find(&frags, root, a), find(&frags, root, b));
-        close(fa.border.top, 3.0); close(fa.border.right, 4.0);
-        close(fa.border.bottom, 3.5); close(fa.border.left, 2.5);
-        close(fb.border.left, 4.0); close(fb.border.right, 3.0);
+        let (ba, bb) = (fa.border(&frags), fb.border(&frags));
+        close(ba.top, 3.0); close(ba.right, 4.0);
+        close(ba.bottom, 3.5); close(ba.left, 2.5);
+        close(bb.left, 4.0); close(bb.right, 3.0);
     }
     #[test]
     fn captions_section_order_and_row_relative_inset() {

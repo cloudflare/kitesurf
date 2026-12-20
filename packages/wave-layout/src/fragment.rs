@@ -17,6 +17,7 @@ use crate::{BoxId, FragmentId, LayoutCacheEntry};
 pub const DEFAULT_CACHE_CAP: usize = 16_384;
 
 const _: () = assert!(std::mem::size_of::<LayoutCacheEntry>() <= 56);
+const _: () = assert!(std::mem::size_of::<Fragment>() == 64);
 const _: () = assert!(std::mem::size_of::<Option<BoxId>>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<FragmentId>>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<NodeId>>() == 4);
@@ -90,43 +91,371 @@ pub enum FragmentPayload {
     Sticky(u32),
     Grid(u32),
 }
+pub const NO_RARE: u32 = u32::MAX;
+const FLAG_STACKING_CONTEXT: u32 = 1 << 0;
+const FLAG_POSITIONED: u32 = 1 << 1;
+const FLAG_FLOAT: u32 = 1 << 2;
+const FLAG_CLIPS_OVERFLOW: u32 = 1 << 3;
+const FLAG_CUSTOM_INK: u32 = 1 << 4;
+const FLAG_CUSTOM_SCROLL: u32 = 1 << 5;
+const PAYLOAD_SHIFT: u32 = 6;
+const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
+const PAYLOAD_NONE: u32 = 0;
+const PAYLOAD_LINE_RANGE: u32 = 1;
+const PAYLOAD_EVICTED_INLINE: u32 = 2;
+const PAYLOAD_STICKY: u32 = 3;
+const PAYLOAD_GRID: u32 = 4;
+
+/// Cold fragment fields stored out of line so `Fragment` fits one cache line.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Fragment {
-    pub box_id: BoxId,
-    pub node_id: Option<NodeId>,
-    pub border_rect: PhysicalRect,
+pub struct FragmentRare {
     pub padding: PhysicalEdges,
     pub border: PhysicalEdges,
     pub margin: PhysicalEdges,
     pub ink_overflow: PhysicalRect,
     pub scroll_overflow: PhysicalSize,
-    pub first_baseline: Option<f32>,
-    pub last_baseline: Option<f32>,
+    pub z_index: Option<i32>,
+}
+
+/// Hot fragment data packed into an exact 64-byte single-cache-line record.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fragment {
+    pub border_rect: PhysicalRect,
+    pub box_id: BoxId,
+    pub node_id: Option<NodeId>,
     pub first_child: Option<FragmentId>,
     pub last_child: Option<FragmentId>,
     pub next_sibling: Option<FragmentId>,
     pub parent: Option<FragmentId>,
-    pub z_index: Option<i32>,
-    pub is_stacking_context: bool,
-    pub is_positioned: bool,
-    pub is_float: bool,
-    pub clips_overflow: bool,
-    pub payload: FragmentPayload,
+    first_baseline: f32,
+    last_baseline: f32,
+    flags: u32,
+    rare_idx: u32,
+    payload_a: u32,
+    payload_b: u32,
 }
+
 impl Fragment {
-    pub fn padding_rect(&self) -> PhysicalRect {
-        inset_rect(self.border_rect, self.border)
-    }
-    pub fn content_rect(&self) -> PhysicalRect {
-        inset_rect(self.padding_rect(), self.padding)
-    }
-    pub fn margin_rect(&self) -> PhysicalRect {
-        PhysicalRect {
-            x: self.border_rect.x - self.margin.left,
-            y: self.border_rect.y - self.margin.top,
-            width: self.border_rect.width + self.margin.left + self.margin.right,
-            height: self.border_rect.height + self.margin.top + self.margin.bottom,
+    pub fn new(box_id: BoxId, node_id: Option<NodeId>, border_rect: PhysicalRect) -> Self {
+        Self {
+            border_rect,
+            box_id,
+            node_id,
+            first_child: None,
+            last_child: None,
+            next_sibling: None,
+            parent: None,
+            first_baseline: f32::NAN,
+            last_baseline: f32::NAN,
+            flags: 0,
+            rare_idx: NO_RARE,
+            payload_a: 0,
+            payload_b: 0,
         }
+    }
+
+    #[inline]
+    fn border_local(&self) -> PhysicalRect {
+        PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: self.border_rect.width,
+            height: self.border_rect.height,
+        }
+    }
+
+    #[inline]
+    fn border_size(&self) -> PhysicalSize {
+        PhysicalSize {
+            width: self.border_rect.width,
+            height: self.border_rect.height,
+        }
+    }
+
+    #[inline]
+    fn set_flag(&mut self, mask: u32, value: bool) {
+        if value {
+            self.flags |= mask;
+        } else {
+            self.flags &= !mask;
+        }
+    }
+
+    #[inline]
+    pub fn first_baseline(&self) -> Option<f32> {
+        (!self.first_baseline.is_nan()).then_some(self.first_baseline)
+    }
+
+    #[inline]
+    pub fn last_baseline(&self) -> Option<f32> {
+        (!self.last_baseline.is_nan()).then_some(self.last_baseline)
+    }
+
+    #[inline]
+    pub fn set_first_baseline(&mut self, value: Option<f32>) {
+        self.first_baseline = value.unwrap_or(f32::NAN);
+    }
+
+    #[inline]
+    pub fn set_last_baseline(&mut self, value: Option<f32>) {
+        self.last_baseline = value.unwrap_or(f32::NAN);
+    }
+
+    #[inline]
+    pub fn is_stacking_context(&self) -> bool {
+        self.flags & FLAG_STACKING_CONTEXT != 0
+    }
+
+    #[inline]
+    pub fn set_stacking_context(&mut self, value: bool) {
+        self.set_flag(FLAG_STACKING_CONTEXT, value);
+    }
+
+    #[inline]
+    pub fn is_positioned(&self) -> bool {
+        self.flags & FLAG_POSITIONED != 0
+    }
+
+    #[inline]
+    pub fn set_positioned(&mut self, value: bool) {
+        self.set_flag(FLAG_POSITIONED, value);
+    }
+
+    #[inline]
+    pub fn is_float(&self) -> bool {
+        self.flags & FLAG_FLOAT != 0
+    }
+
+    #[inline]
+    pub fn set_float(&mut self, value: bool) {
+        self.set_flag(FLAG_FLOAT, value);
+    }
+
+    #[inline]
+    pub fn clips_overflow(&self) -> bool {
+        self.flags & FLAG_CLIPS_OVERFLOW != 0
+    }
+
+    #[inline]
+    pub fn set_clips_overflow(&mut self, value: bool) {
+        self.set_flag(FLAG_CLIPS_OVERFLOW, value);
+    }
+
+    #[inline]
+    pub fn payload(&self) -> FragmentPayload {
+        let kind = (self.flags & PAYLOAD_MASK) >> PAYLOAD_SHIFT;
+        match kind {
+            PAYLOAD_LINE_RANGE => FragmentPayload::LineRange {
+                start: self.payload_a,
+                len: self.payload_b,
+            },
+            PAYLOAD_EVICTED_INLINE => FragmentPayload::EvictedInline {
+                line_count: self.payload_a,
+            },
+            PAYLOAD_STICKY => FragmentPayload::Sticky(self.payload_a),
+            PAYLOAD_GRID => FragmentPayload::Grid(self.payload_a),
+            _ => FragmentPayload::None,
+        }
+    }
+
+    #[inline]
+    pub fn set_payload(&mut self, payload: FragmentPayload) {
+        self.flags &= !PAYLOAD_MASK;
+        self.payload_a = 0;
+        self.payload_b = 0;
+        let kind = match payload {
+            FragmentPayload::None => PAYLOAD_NONE,
+            FragmentPayload::LineRange { start, len } => {
+                self.payload_a = start;
+                self.payload_b = len;
+                PAYLOAD_LINE_RANGE
+            }
+            FragmentPayload::EvictedInline { line_count } => {
+                self.payload_a = line_count;
+                PAYLOAD_EVICTED_INLINE
+            }
+            FragmentPayload::Sticky(index) => {
+                self.payload_a = index;
+                PAYLOAD_STICKY
+            }
+            FragmentPayload::Grid(index) => {
+                self.payload_a = index;
+                PAYLOAD_GRID
+            }
+        };
+        self.flags |= kind << PAYLOAD_SHIFT;
+    }
+
+    #[inline]
+    fn rare<'a>(&self, tree: &'a FragmentTree) -> Option<&'a FragmentRare> {
+        if self.rare_idx == NO_RARE {
+            return None;
+        }
+        tree.rare.get(self.rare_idx as usize)
+    }
+
+    #[inline]
+    pub fn padding(&self, tree: &FragmentTree) -> PhysicalEdges {
+        self.rare(tree)
+            .map_or_else(PhysicalEdges::default, |rare| rare.padding)
+    }
+
+    #[inline]
+    pub fn border(&self, tree: &FragmentTree) -> PhysicalEdges {
+        self.rare(tree)
+            .map_or_else(PhysicalEdges::default, |rare| rare.border)
+    }
+
+    #[inline]
+    pub fn margin(&self, tree: &FragmentTree) -> PhysicalEdges {
+        self.rare(tree)
+            .map_or_else(PhysicalEdges::default, |rare| rare.margin)
+    }
+
+    #[inline]
+    pub fn ink_overflow(&self, tree: &FragmentTree) -> PhysicalRect {
+        if self.flags & FLAG_CUSTOM_INK == 0 {
+            return self.border_local();
+        }
+        self.rare(tree)
+            .map_or_else(|| self.border_local(), |rare| rare.ink_overflow)
+    }
+
+    #[inline]
+    pub fn scroll_overflow(&self, tree: &FragmentTree) -> PhysicalSize {
+        if self.flags & FLAG_CUSTOM_SCROLL == 0 {
+            return self.border_size();
+        }
+        self.rare(tree)
+            .map_or_else(|| self.border_size(), |rare| rare.scroll_overflow)
+    }
+
+    #[inline]
+    pub fn z_index(&self, tree: &FragmentTree) -> Option<i32> {
+        self.rare(tree).and_then(|rare| rare.z_index)
+    }
+
+    pub fn padding_rect(&self, tree: &FragmentTree) -> PhysicalRect {
+        inset_rect(self.border_rect, self.border(tree))
+    }
+
+    pub fn content_rect(&self, tree: &FragmentTree) -> PhysicalRect {
+        inset_rect(self.padding_rect(tree), self.padding(tree))
+    }
+
+    pub fn margin_rect(&self, tree: &FragmentTree) -> PhysicalRect {
+        let margin = self.margin(tree);
+        PhysicalRect {
+            x: self.border_rect.x - margin.left,
+            y: self.border_rect.y - margin.top,
+            width: self.border_rect.width + margin.left + margin.right,
+            height: self.border_rect.height + margin.top + margin.bottom,
+        }
+    }
+}
+
+/// Builder for [`Fragment`] allocation with cold fields stored in [`FragmentTree::rare`].
+#[derive(Clone, Copy, Debug)]
+pub struct FragmentInit {
+    box_id: BoxId,
+    node_id: Option<NodeId>,
+    border_rect: PhysicalRect,
+    padding: PhysicalEdges,
+    border: PhysicalEdges,
+    margin: PhysicalEdges,
+    ink_overflow: Option<PhysicalRect>,
+    scroll_overflow: Option<PhysicalSize>,
+    first_baseline: Option<f32>,
+    last_baseline: Option<f32>,
+    z_index: Option<i32>,
+    is_stacking_context: bool,
+    is_positioned: bool,
+    is_float: bool,
+    clips_overflow: bool,
+    payload: FragmentPayload,
+}
+
+impl FragmentInit {
+    pub fn new(box_id: BoxId, node_id: Option<NodeId>, border_rect: PhysicalRect) -> Self {
+        Self {
+            box_id,
+            node_id,
+            border_rect,
+            padding: PhysicalEdges::default(),
+            border: PhysicalEdges::default(),
+            margin: PhysicalEdges::default(),
+            ink_overflow: None,
+            scroll_overflow: None,
+            first_baseline: None,
+            last_baseline: None,
+            z_index: None,
+            is_stacking_context: false,
+            is_positioned: false,
+            is_float: false,
+            clips_overflow: false,
+            payload: FragmentPayload::None,
+        }
+    }
+
+    pub fn padding(mut self, value: PhysicalEdges) -> Self {
+        self.padding = value;
+        self
+    }
+
+    pub fn border(mut self, value: PhysicalEdges) -> Self {
+        self.border = value;
+        self
+    }
+
+    pub fn margin(mut self, value: PhysicalEdges) -> Self {
+        self.margin = value;
+        self
+    }
+
+    pub fn ink_overflow(mut self, value: PhysicalRect) -> Self {
+        self.ink_overflow = Some(value);
+        self
+    }
+
+    pub fn scroll_overflow(mut self, value: PhysicalSize) -> Self {
+        self.scroll_overflow = Some(value);
+        self
+    }
+
+    pub fn baselines(mut self, first: Option<f32>, last: Option<f32>) -> Self {
+        self.first_baseline = first;
+        self.last_baseline = last;
+        self
+    }
+
+    pub fn z_index(mut self, value: Option<i32>) -> Self {
+        self.z_index = value;
+        self
+    }
+
+    pub fn stacking_context(mut self, value: bool) -> Self {
+        self.is_stacking_context = value;
+        self
+    }
+
+    pub fn positioned(mut self, value: bool) -> Self {
+        self.is_positioned = value;
+        self
+    }
+
+    pub fn float(mut self, value: bool) -> Self {
+        self.is_float = value;
+        self
+    }
+
+    pub fn clips_overflow(mut self, value: bool) -> Self {
+        self.clips_overflow = value;
+        self
+    }
+
+    pub fn payload(mut self, value: FragmentPayload) -> Self {
+        self.payload = value;
+        self
     }
 }
 
@@ -160,6 +489,7 @@ impl Iterator for FragmentChildren<'_> {
 #[derive(Debug, Default)]
 pub struct FragmentTree {
     fragments: ChunkedArena<Fragment>,
+    rare: Vec<FragmentRare>,
     lines: Vec<LineBox>,
     line_items: Vec<LineItem>,
     shaped_glyphs: Vec<ShapedGlyph>,
@@ -177,8 +507,42 @@ impl FragmentTree {
     pub fn clear(&mut self) {
         *self = Self::default();
     }
-    // Index every fragment under its DOM node; only allocate a list when a node splits.
-    pub fn alloc_fragment(&mut self, fragment: Fragment) -> FragmentId {
+    pub fn alloc_fragment(&mut self, init: FragmentInit) -> FragmentId {
+        let mut fragment = Fragment::new(init.box_id, init.node_id, init.border_rect);
+        fragment.set_first_baseline(init.first_baseline);
+        fragment.set_last_baseline(init.last_baseline);
+        fragment.set_stacking_context(init.is_stacking_context);
+        fragment.set_positioned(init.is_positioned);
+        fragment.set_float(init.is_float);
+        fragment.set_clips_overflow(init.clips_overflow);
+        fragment.set_payload(init.payload);
+        let border_local = fragment.border_local();
+        let border_size = fragment.border_size();
+        let ink = init.ink_overflow.unwrap_or(border_local);
+        let scroll = init.scroll_overflow.unwrap_or(border_size);
+        let custom_ink = ink != border_local;
+        let custom_scroll = scroll != border_size;
+        fragment.set_flag(FLAG_CUSTOM_INK, custom_ink);
+        fragment.set_flag(FLAG_CUSTOM_SCROLL, custom_scroll);
+        let needs_rare = init.padding != PhysicalEdges::default()
+            || init.border != PhysicalEdges::default()
+            || init.margin != PhysicalEdges::default()
+            || init.z_index.is_some()
+            || custom_ink
+            || custom_scroll;
+        if needs_rare {
+            let slot = u32::try_from(self.rare.len()).expect("fragment rare storage exhausted");
+            assert!(slot != NO_RARE, "fragment rare storage exhausted");
+            self.rare.push(FragmentRare {
+                padding: init.padding,
+                border: init.border,
+                margin: init.margin,
+                ink_overflow: ink,
+                scroll_overflow: scroll,
+                z_index: init.z_index,
+            });
+            fragment.rare_idx = slot;
+        }
         let node_id = fragment.node_id;
         let index = self.fragments.alloc(fragment);
         let id = FragmentId::from_index(index).expect("fragment arena exhausted");
@@ -200,6 +564,145 @@ impl FragmentTree {
         }
         id
     }
+    pub fn set_padding(&mut self, id: FragmentId, padding: PhysicalEdges) {
+        let Some(rare_idx) = self.get(id).map(|fragment| fragment.rare_idx) else {
+            return;
+        };
+        if padding == PhysicalEdges::default() {
+            if let Some(rare) = self.rare.get_mut(rare_idx as usize) {
+                rare.padding = padding;
+            }
+            return;
+        }
+        let Some(index) = self.ensure_rare_index(id) else {
+            return;
+        };
+        if let Some(rare) = self.rare.get_mut(index) {
+            rare.padding = padding;
+        }
+    }
+
+    pub fn set_border(&mut self, id: FragmentId, border: PhysicalEdges) {
+        let Some(rare_idx) = self.get(id).map(|fragment| fragment.rare_idx) else {
+            return;
+        };
+        if border == PhysicalEdges::default() {
+            if let Some(rare) = self.rare.get_mut(rare_idx as usize) {
+                rare.border = border;
+            }
+            return;
+        }
+        let Some(index) = self.ensure_rare_index(id) else {
+            return;
+        };
+        if let Some(rare) = self.rare.get_mut(index) {
+            rare.border = border;
+        }
+    }
+
+    pub fn set_margin(&mut self, id: FragmentId, margin: PhysicalEdges) {
+        let Some(rare_idx) = self.get(id).map(|fragment| fragment.rare_idx) else {
+            return;
+        };
+        if margin == PhysicalEdges::default() {
+            if let Some(rare) = self.rare.get_mut(rare_idx as usize) {
+                rare.margin = margin;
+            }
+            return;
+        }
+        let Some(index) = self.ensure_rare_index(id) else {
+            return;
+        };
+        if let Some(rare) = self.rare.get_mut(index) {
+            rare.margin = margin;
+        }
+    }
+
+    pub fn set_z_index(&mut self, id: FragmentId, z_index: Option<i32>) {
+        let Some(rare_idx) = self.get(id).map(|fragment| fragment.rare_idx) else {
+            return;
+        };
+        if rare_idx == NO_RARE && z_index.is_none() {
+            return;
+        }
+        let Some(index) = self.ensure_rare_index(id) else {
+            return;
+        };
+        if let Some(rare) = self.rare.get_mut(index) {
+            rare.z_index = z_index;
+        }
+    }
+
+    pub fn set_ink_overflow(&mut self, id: FragmentId, rect: PhysicalRect) {
+        let Some(border_local) = self.get(id).map(Fragment::border_local) else {
+            return;
+        };
+        if rect == border_local {
+            if let Some(fragment) = self.fragments.get_mut(id.index()) {
+                fragment.set_flag(FLAG_CUSTOM_INK, false);
+            }
+            return;
+        }
+        let Some(index) = self.ensure_rare_index(id) else {
+            return;
+        };
+        if let Some(rare) = self.rare.get_mut(index) {
+            rare.ink_overflow = rect;
+        }
+        if let Some(fragment) = self.fragments.get_mut(id.index()) {
+            fragment.set_flag(FLAG_CUSTOM_INK, true);
+        }
+    }
+
+    pub fn set_scroll_overflow(&mut self, id: FragmentId, size: PhysicalSize) {
+        let Some(border_size) = self.get(id).map(Fragment::border_size) else {
+            return;
+        };
+        if size == border_size {
+            if let Some(fragment) = self.fragments.get_mut(id.index()) {
+                fragment.set_flag(FLAG_CUSTOM_SCROLL, false);
+            }
+            return;
+        }
+        let Some(index) = self.ensure_rare_index(id) else {
+            return;
+        };
+        if let Some(rare) = self.rare.get_mut(index) {
+            rare.scroll_overflow = size;
+        }
+        if let Some(fragment) = self.fragments.get_mut(id.index()) {
+            fragment.set_flag(FLAG_CUSTOM_SCROLL, true);
+        }
+    }
+
+    fn ensure_rare_index(&mut self, id: FragmentId) -> Option<usize> {
+        let (rare_idx, border_local, border_size) = {
+            let fragment = self.get(id)?;
+            (
+                fragment.rare_idx,
+                fragment.border_local(),
+                fragment.border_size(),
+            )
+        };
+        if rare_idx != NO_RARE {
+            return usize::try_from(rare_idx).ok();
+        }
+        let index = self.rare.len();
+        let slot = u32::try_from(index).ok().filter(|&slot| slot != NO_RARE)?;
+        self.rare.push(FragmentRare {
+            padding: PhysicalEdges::default(),
+            border: PhysicalEdges::default(),
+            margin: PhysicalEdges::default(),
+            ink_overflow: border_local,
+            scroll_overflow: border_size,
+            z_index: None,
+        });
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.rare_idx = slot;
+        }
+        Some(index)
+    }
+
     pub fn append_child(&mut self, parent: FragmentId, child: FragmentId) {
         let Some(last_child) = self.get(parent).map(|fragment| fragment.last_child) else {
             return;
@@ -247,7 +750,7 @@ impl FragmentTree {
         (start, u32_len(self.lines.len() - start_index))
     }
     pub fn lines_for(&self, frag: &Fragment) -> &[LineBox] {
-        match frag.payload {
+        match frag.payload() {
             FragmentPayload::LineRange { start, len } => {
                 let start = start as usize;
                 let Some(end) = start.checked_add(len as usize) else {
@@ -453,10 +956,10 @@ impl LayoutCache {
 #[cfg(test)]
 mod tests {
     use super::{
-        CachedRare, DetailedGridInfo, Fragment, FragmentPayload, FragmentTree, LayoutCache,
-        LineBox, StickyConstraint, DEFAULT_CACHE_CAP,
+        CachedRare, DetailedGridInfo, Fragment, FragmentInit, FragmentPayload, FragmentTree,
+        LayoutCache, LineBox, StickyConstraint, DEFAULT_CACHE_CAP,
     };
-    use crate::geometry::{PhysicalEdges, PhysicalRect, PhysicalSize};
+    use crate::geometry::{PhysicalEdges, PhysicalRect};
     use crate::{BoxId, FragmentId, LayoutCacheEntry};
     use wave_dom::NodeId;
     use wave_text::shape::ShapedGlyph;
@@ -494,29 +997,12 @@ mod tests {
             positioning_area: PhysicalRect::default(),
         }
     }
-    fn empty_fragment(box_index: u32, node_index: Option<u32>) -> Fragment {
-        Fragment {
-            box_id: box_id(box_index),
-            node_id: node_index.and_then(NodeId::from_index),
-            border_rect: PhysicalRect::default(),
-            padding: PhysicalEdges::default(),
-            border: PhysicalEdges::default(),
-            margin: PhysicalEdges::default(),
-            ink_overflow: PhysicalRect::default(),
-            scroll_overflow: PhysicalSize::default(),
-            first_baseline: None,
-            last_baseline: None,
-            first_child: None,
-            last_child: None,
-            next_sibling: None,
-            parent: None,
-            z_index: None,
-            is_stacking_context: false,
-            is_positioned: false,
-            is_float: false,
-            clips_overflow: false,
-            payload: FragmentPayload::None,
-        }
+    fn empty_fragment(box_index: u32, node_index: Option<u32>) -> FragmentInit {
+        FragmentInit::new(
+            box_id(box_index),
+            node_index.and_then(NodeId::from_index),
+            PhysicalRect::default(),
+        )
     }
     #[test]
     fn size_budgets_hold() {
@@ -524,6 +1010,7 @@ mod tests {
         assert_eq!(size_of::<Option<BoxId>>(), 4);
         assert_eq!(size_of::<Option<FragmentId>>(), 4);
         assert_eq!(size_of::<Option<NodeId>>(), 4);
+        assert_eq!(size_of::<Fragment>(), 64);
         assert_eq!(size_of::<FragmentPayload>(), 12);
         assert_eq!(size_of::<CachedRare>(), 32);
     }
@@ -555,14 +1042,17 @@ mod tests {
     }
     #[test]
     fn fragment_rects_apply_edges() {
-        let mut fragment = empty_fragment(0, None);
-        fragment.border_rect = rect(10.0, 20.0, 100.0, 60.0);
-        fragment.border = edges(2.0, 4.0, 6.0, 8.0);
-        fragment.padding = edges(1.0, 3.0, 5.0, 7.0);
-        fragment.margin = edges(10.0, 20.0, 30.0, 40.0);
-        assert_eq!(fragment.padding_rect(), rect(18.0, 22.0, 88.0, 52.0));
-        assert_eq!(fragment.content_rect(), rect(25.0, 23.0, 78.0, 46.0));
-        assert_eq!(fragment.margin_rect(), rect(-30.0, 10.0, 160.0, 100.0));
+        let mut tree = FragmentTree::new();
+        let id = tree.alloc_fragment(
+            FragmentInit::new(box_id(0), None, rect(10.0, 20.0, 100.0, 60.0))
+                .border(edges(2.0, 4.0, 6.0, 8.0))
+                .padding(edges(1.0, 3.0, 5.0, 7.0))
+                .margin(edges(10.0, 20.0, 30.0, 40.0)),
+        );
+        let fragment = tree.get(id).expect("fragment");
+        assert_eq!(fragment.padding_rect(&tree), rect(18.0, 22.0, 88.0, 52.0));
+        assert_eq!(fragment.content_rect(&tree), rect(25.0, 23.0, 78.0, 46.0));
+        assert_eq!(fragment.margin_rect(&tree), rect(-30.0, 10.0, 160.0, 100.0));
     }
     #[test]
     fn line_boxes_glyphs_and_side_tables_store_ranges() {
@@ -582,10 +1072,10 @@ mod tests {
         ];
         let (start, len) = tree.push_lines(lines.clone());
         assert_eq!((start, len), (0, 2));
-        let mut fragment = empty_fragment(0, None);
-        fragment.payload = FragmentPayload::LineRange { start, len };
+        let mut fragment = Fragment::new(box_id(0), None, PhysicalRect::default());
+        fragment.set_payload(FragmentPayload::LineRange { start, len });
         assert_eq!(tree.lines_for(&fragment), lines.as_slice());
-        fragment.payload = FragmentPayload::None;
+        fragment.set_payload(FragmentPayload::None);
         assert!(tree.lines_for(&fragment).is_empty());
         let sticky_idx = tree.push_sticky(StickyConstraint::default());
         assert!(tree.sticky(sticky_idx).is_some());

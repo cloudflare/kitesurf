@@ -7,7 +7,7 @@
 use crate::box_tree::BoxMetadata;
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
 use crate::fc::LayoutCtx;
-use crate::fragment::{FragmentPayload, StickyConstraint};
+use crate::fragment::{FragmentInit, FragmentPayload, StickyConstraint};
 use crate::geometry::{
     Direction, IntrinsicSizes, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode,
 };
@@ -95,28 +95,11 @@ pub fn layout_replaced(
     space: &ConstraintSpace,
 ) -> FragmentId {
     let Some(node) = ctx.boxes.get(box_id) else {
-        return ctx.fragments.alloc_fragment(crate::fragment::Fragment {
+        return ctx.fragments.alloc_fragment(FragmentInit::new(
             box_id,
-            node_id: None,
-            border_rect: PhysicalRect::default(),
-            padding: PhysicalEdges::default(),
-            border: PhysicalEdges::default(),
-            margin: PhysicalEdges::default(),
-            ink_overflow: PhysicalRect::default(),
-            scroll_overflow: PhysicalSize::default(),
-            first_baseline: None,
-            last_baseline: None,
-            first_child: None,
-            last_child: None,
-            next_sibling: None,
-            parent: None,
-            z_index: None,
-            is_stacking_context: false,
-            is_positioned: false,
-            is_float: false,
-            clips_overflow: false,
-            payload: crate::fragment::FragmentPayload::None,
-        });
+            None,
+            PhysicalRect::default(),
+        ));
     };
     let style = ctx.boxes.style_by_id(node.style_id);
     let meta = ctx.boxes.meta_of(node);
@@ -130,31 +113,22 @@ pub fn layout_replaced(
     let m = style
         .margin
         .map(|v| v.resolve(space.pct_inline).unwrap_or(0.0));
-    ctx.fragments.alloc_fragment(crate::fragment::Fragment {
-        box_id,
-        node_id: node.node_id,
-        border_rect,
-        padding: resolved_padding(style, space.pct_inline),
-        border: resolved_border(style),
-        margin: edges(m[0], m[1], m[2], m[3]),
-        ink_overflow: border_rect,
-        scroll_overflow: size,
-        first_baseline: Some(size.height),
-        last_baseline: Some(size.height),
-        first_child: None,
-        last_child: None,
-        next_sibling: None,
-        parent: None,
-        z_index: style.z_index,
-        is_stacking_context: style.z_index.is_some()
-            || style.opacity < 1.0
-            || style.has_transform
-            || style.has_backdrop_filter,
-        is_positioned: style.position != PositionKind::Static,
-        is_float: style.float != crate::style_extract::FloatSide::None,
-        clips_overflow: false,
-        payload: crate::fragment::FragmentPayload::None,
-    })
+    ctx.fragments.alloc_fragment(
+        FragmentInit::new(box_id, node.node_id, border_rect)
+            .padding(resolved_padding(style, space.pct_inline))
+            .border(resolved_border(style))
+            .margin(edges(m[0], m[1], m[2], m[3]))
+            .baselines(Some(size.height), Some(size.height))
+            .z_index(style.z_index)
+            .stacking_context(
+                style.z_index.is_some()
+                    || style.opacity < 1.0
+                    || style.has_transform
+                    || style.has_backdrop_filter,
+            )
+            .positioned(style.position != PositionKind::Static)
+            .float(style.float != crate::style_extract::FloatSide::None),
+    )
 }
 
 /// Lay out out-of-flow candidates against their containing block and append them to it.
@@ -228,12 +202,13 @@ pub fn layout_oof_candidates(
         };
         if let Some(fragment) = ctx.fragments.get_mut(frag_id) {
             fragment.border_rect = rect;
-            fragment.margin = edges(vm_start, hm_end, vm_end, hm_start);
-            fragment.padding = padding;
-            fragment.border = border;
-            fragment.ink_overflow = rect;
-            fragment.is_positioned = true;
+            fragment.set_positioned(true);
         }
+        ctx.fragments
+            .set_margin(frag_id, edges(vm_start, hm_end, vm_end, hm_start));
+        ctx.fragments.set_padding(frag_id, padding);
+        ctx.fragments.set_border(frag_id, border);
+        ctx.fragments.set_ink_overflow(frag_id, rect);
         ctx.fragments.append_child(cb_fragment, frag_id);
     }
 }
@@ -262,8 +237,8 @@ pub fn record_sticky_constraint(
     };
     let idx = ctx.fragments.push_sticky(constraint);
     if let Some(fragment) = ctx.fragments.get_mut(frag_id) {
-        fragment.payload = FragmentPayload::Sticky(idx);
-        fragment.is_positioned = true;
+        fragment.set_payload(FragmentPayload::Sticky(idx));
+        fragment.set_positioned(true);
     }
 }
 
@@ -492,7 +467,7 @@ fn containing_block_for(
                 .fragments
                 .get(cb_fragment)
                 .filter(|f| f.box_id == ancestor)
-                .map(|f| f.padding_rect());
+                .map(|f| f.padding_rect(ctx.fragments));
             return rect.unwrap_or(cb_padding_rect);
         }
         current = node.parent;

@@ -61,7 +61,7 @@ pub fn absolute_border_rect(
     let mut current = Some(frag_id);
     while let Some(id) = current {
         let current_fragment = tree.get(id)?;
-        if matches!(current_fragment.payload, FragmentPayload::Sticky(_)) {
+        if matches!(current_fragment.payload(), FragmentPayload::Sticky(_)) {
             let shift = sticky_offset(tree, id, scroll).unwrap_or_default();
             origin.x += shift.x;
             origin.y += shift.y;
@@ -129,7 +129,7 @@ pub fn offset_metrics(tree: &FragmentTree, node: NodeId) -> Option<OffsetMetrics
     let mut reference = tree.get(first)?.parent;
     while let Some(id) = reference {
         let fragment = tree.get(id)?;
-        if fragment.is_positioned {
+        if fragment.is_positioned() {
             break;
         }
         reference = fragment.parent;
@@ -152,15 +152,16 @@ pub fn scroll_metrics(
 ) -> Option<ScrollMetrics> {
     let &frag_id = tree.fragments_for_node(node).first()?;
     let fragment = tree.get(frag_id)?;
-    let border = fragment.border;
+    let border = fragment.border(tree);
+    let scroll_overflow = fragment.scroll_overflow(tree);
     let client_width = (fragment.border_rect.width - border.left - border.right).max(0.0);
     let client_height = (fragment.border_rect.height - border.top - border.bottom).max(0.0);
     let offset = scroll.get(frag_id);
     Some(ScrollMetrics {
         client_width,
         client_height,
-        scroll_width: fragment.scroll_overflow.width.max(client_width),
-        scroll_height: fragment.scroll_overflow.height.max(client_height),
+        scroll_width: scroll_overflow.width.max(client_width),
+        scroll_height: scroll_overflow.height.max(client_height),
         scroll_left: offset.x,
         scroll_top: offset.y,
     })
@@ -190,8 +191,8 @@ fn hit_fragment(
     let fragment = tree.get(frag_id)?;
     let self_rect = absolute_border_rect(tree, frag_id, scroll)?;
     let origin = point(self_rect.x, self_rect.y);
-    let child_clip = if fragment.clips_overflow {
-        let padding = fragment.padding_rect();
+    let child_clip = if fragment.clips_overflow() {
+        let padding = fragment.padding_rect(tree);
         let padding_rect = rect(
             origin.x + padding.x - fragment.border_rect.x,
             origin.y + padding.y - fragment.border_rect.y,
@@ -221,11 +222,12 @@ fn ordered_children(tree: &FragmentTree, parent: FragmentId) -> Vec<FragmentId> 
         let Some(fragment) = tree.get(id) else {
             return (0, 0);
         };
-        let z = fragment.z_index.unwrap_or(0);
+        let z_index = fragment.z_index(tree);
+        let z = z_index.unwrap_or(0);
         let group = match z.cmp(&0) {
             Ordering::Less => 0,
             Ordering::Greater => 3,
-            Ordering::Equal if fragment.is_positioned || fragment.z_index == Some(0) => 2,
+            Ordering::Equal if fragment.is_positioned() || z_index == Some(0) => 2,
             Ordering::Equal => 1,
         };
         (group, if matches!(group, 0 | 3) { z } else { 0 })
@@ -247,7 +249,7 @@ fn origin(
         current = fragment.parent;
         if let (Some(scroll), Some(parent_id)) = (scroll, current) {
             let parent = tree.get(parent_id)?;
-            if parent.clips_overflow {
+            if parent.clips_overflow() {
                 let offset = scroll.get(parent_id);
                 origin.x -= offset.x;
                 origin.y -= offset.y;
@@ -262,7 +264,7 @@ fn sticky_offset(
     scroll: &ScrollState,
 ) -> Option<PhysicalPoint> {
     let fragment = tree.get(frag_id)?;
-    let FragmentPayload::Sticky(index) = fragment.payload else {
+    let FragmentPayload::Sticky(index) = fragment.payload() else {
         return None;
     };
     let constraint = tree.sticky(index)?;
@@ -273,10 +275,11 @@ fn sticky_offset(
     let frame = tree.get(container)?;
     let base = origin(tree, container, None)?;
     let offset = scroll.get(container);
-    let port_x = base.x + frame.border.left + offset.x;
-    let port_y = base.y + frame.border.top + offset.y;
-    let port_w = (frame.border_rect.width - frame.border.left - frame.border.right).max(0.0);
-    let port_h = (frame.border_rect.height - frame.border.top - frame.border.bottom).max(0.0);
+    let border = frame.border(tree);
+    let port_x = base.x + border.left + offset.x;
+    let port_y = base.y + border.top + offset.y;
+    let port_w = (frame.border_rect.width - border.left - border.right).max(0.0);
+    let port_h = (frame.border_rect.height - border.top - border.bottom).max(0.0);
     let cb = constraint.containing_block;
     let dx = axis_shift(
         (
@@ -371,37 +374,20 @@ fn point(x: f32, y: f32) -> PhysicalPoint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fragment::{Fragment, FragmentTree, StickyConstraint};
-    use crate::geometry::PhysicalRect;
+    use crate::fragment::{Fragment, FragmentInit, FragmentTree, StickyConstraint};
+    use crate::geometry::{PhysicalEdges, PhysicalRect, PhysicalSize};
     use crate::{BoxId, FragmentId};
     use wave_dom::NodeId;
 
     fn node(index: u32) -> NodeId {
         NodeId::from_index(index).expect("node id")
     }
-    fn fragment(node_index: Option<u32>, border_rect: PhysicalRect) -> Fragment {
-        Fragment {
-            box_id: BoxId::from_index(0).expect("box id"),
-            node_id: node_index.map(node),
+    fn fragment(node_index: Option<u32>, border_rect: PhysicalRect) -> FragmentInit {
+        FragmentInit::new(
+            BoxId::from_index(0).expect("box id"),
+            node_index.map(node),
             border_rect,
-            padding: Default::default(),
-            border: Default::default(),
-            margin: Default::default(),
-            ink_overflow: PhysicalRect::default(),
-            scroll_overflow: Default::default(),
-            first_baseline: None,
-            last_baseline: None,
-            first_child: None,
-            last_child: None,
-            next_sibling: None,
-            parent: None,
-            z_index: None,
-            is_stacking_context: false,
-            is_positioned: false,
-            is_float: false,
-            clips_overflow: false,
-            payload: FragmentPayload::None,
-        }
+        )
     }
     fn add(tree: &mut FragmentTree, node_index: Option<u32>, r: PhysicalRect) -> FragmentId {
         tree.alloc_fragment(fragment(node_index, r))
@@ -415,7 +401,7 @@ mod tests {
         let mut tree = FragmentTree::new();
         let root = add(&mut tree, Some(0), rect(0.0, 0.0, 500.0, 500.0));
         let scroller = add(&mut tree, Some(1), rect(10.0, 20.0, 300.0, 200.0));
-        edit(&mut tree, scroller).clips_overflow = true;
+        edit(&mut tree, scroller).set_clips_overflow(true);
         let child = add(&mut tree, Some(2), rect(5.0, 7.0, 50.0, 40.0));
         tree.append_child(root, scroller);
         tree.append_child(scroller, child);
@@ -432,7 +418,7 @@ mod tests {
         let mut tree = FragmentTree::new();
         let root = add(&mut tree, Some(0), rect(0.0, 0.0, 800.0, 600.0));
         let scroller = add(&mut tree, Some(1), rect(0.0, 0.0, 300.0, 200.0));
-        edit(&mut tree, scroller).clips_overflow = true;
+        edit(&mut tree, scroller).set_clips_overflow(true);
         let index = tree.push_sticky(StickyConstraint {
             top: Some(10.0),
             containing_block: rect(0.0, 0.0, 300.0, 200.0),
@@ -440,7 +426,7 @@ mod tests {
             ..Default::default()
         });
         let sticky = add(&mut tree, Some(2), rect(0.0, 50.0, 100.0, 40.0));
-        edit(&mut tree, sticky).payload = FragmentPayload::Sticky(index);
+        edit(&mut tree, sticky).set_payload(FragmentPayload::Sticky(index));
         tree.append_child(root, scroller);
         tree.append_child(scroller, sticky);
         tree.set_root(root);
@@ -479,14 +465,23 @@ mod tests {
         let mut tree = FragmentTree::new();
         let root = add(&mut tree, Some(0), rect(0.0, 0.0, 800.0, 600.0));
         let parent = add(&mut tree, Some(1), rect(20.0, 30.0, 200.0, 100.0));
-        let parent_fragment = edit(&mut tree, parent);
-        parent_fragment.is_positioned = true;
-        parent_fragment.border.top = 3.0;
-        parent_fragment.border.right = 2.0;
-        parent_fragment.border.bottom = 3.0;
-        parent_fragment.border.left = 2.0;
-        parent_fragment.scroll_overflow.width = 500.0;
-        parent_fragment.scroll_overflow.height = 400.0;
+        edit(&mut tree, parent).set_positioned(true);
+        tree.set_border(
+            parent,
+            PhysicalEdges {
+                top: 3.0,
+                right: 2.0,
+                bottom: 3.0,
+                left: 2.0,
+            },
+        );
+        tree.set_scroll_overflow(
+            parent,
+            PhysicalSize {
+                width: 500.0,
+                height: 400.0,
+            },
+        );
         let child = add(&mut tree, Some(2), rect(5.0, 7.0, 50.0, 40.0));
         tree.append_child(root, parent);
         tree.append_child(parent, child);
@@ -514,13 +509,13 @@ mod tests {
         let root = add(&mut tree, Some(0), rect(0.0, 0.0, 100.0, 100.0));
         let flow_a = add(&mut tree, Some(1), rect(0.0, 0.0, 80.0, 80.0));
         let positive = add(&mut tree, Some(2), rect(0.0, 0.0, 10.0, 10.0));
-        edit(&mut tree, positive).is_positioned = true;
-        edit(&mut tree, positive).z_index = Some(5);
+        edit(&mut tree, positive).set_positioned(true);
+        tree.set_z_index(positive, Some(5));
         let flow_b = add(&mut tree, Some(3), rect(0.0, 0.0, 70.0, 70.0));
         let negative = add(&mut tree, Some(4), rect(0.0, 0.0, 90.0, 90.0));
-        edit(&mut tree, negative).z_index = Some(-1);
+        tree.set_z_index(negative, Some(-1));
         let positioned = add(&mut tree, Some(5), rect(0.0, 0.0, 60.0, 60.0));
-        edit(&mut tree, positioned).is_positioned = true;
+        edit(&mut tree, positioned).set_positioned(true);
         for child in [flow_a, positive, flow_b, negative, positioned] {
             tree.append_child(root, child);
         }
@@ -540,7 +535,7 @@ mod tests {
         let mut tree = FragmentTree::new();
         let root = add(&mut tree, Some(0), rect(0.0, 0.0, 100.0, 100.0));
         let clipper = add(&mut tree, Some(1), rect(10.0, 10.0, 20.0, 20.0));
-        edit(&mut tree, clipper).clips_overflow = true;
+        edit(&mut tree, clipper).set_clips_overflow(true);
         let child = add(&mut tree, Some(2), rect(0.0, 0.0, 50.0, 50.0));
         tree.append_child(root, clipper);
         tree.append_child(clipper, child);

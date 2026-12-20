@@ -6,7 +6,7 @@
 
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
 use crate::fc::LayoutCtx;
-use crate::fragment::{Fragment, FragmentPayload};
+use crate::fragment::FragmentInit;
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges,
     PhysicalRect, PhysicalSize, WritingMode,
@@ -16,6 +16,7 @@ use crate::style_extract::{
     OverflowMode, PositionKind,
 };
 use crate::{BoxId, FragmentId};
+use smallvec::SmallVec;
 
 type Ctx<'a> = LayoutCtx<'a>;
 type E4 = [f32; 4];
@@ -29,19 +30,22 @@ struct Item {
     base: f32, hyp: f32, min_main: f32, max_main: f32, min_cross: f32, max_cross: f32,
     grow: f32, shrink: f32, target: f32, cross: f32, cross_prop: Option<f32>, ratio: Option<f32>,
     frag: Option<FragmentId>, frozen: bool, violation: f32, align_self: AlignValue,
-    border_main: f32, border_cross: f32, baseline: f32,
+    border_main: f32, border_cross: f32, baseline: f32, cross_pre: f32, auto_main: bool,
+    block_offset: f32,
 }
 
 #[rustfmt::skip]
 #[derive(Clone, Debug, Default)]
 struct Line {
-    items: Vec<usize>, cross: f32, origin: f32, baseline: f32, has_baseline: bool, main_size: f32,
+    start: usize, end: usize, cross: f32, origin: f32, baseline: f32, has_baseline: bool,
+    main_size: f32,
 }
 
 #[rustfmt::skip]
 struct Cfg<'a> {
     style: &'a BoxStyle, space: &'a ConstraintSpace, is_row: bool, main_reverse: bool,
     cross_reverse: bool, content_inline: f32, content_block: Option<f32>,
+    content_origin_block: f32, main_gap: f32,
 }
 
 /// Measure the flex container's content-box min-content and max-content inline sizes.
@@ -125,8 +129,12 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let block_avail = content_block_explicit.unwrap_or(space.available.block);
     let main_gap = if is_row { style.column_gap.resolve(content_inline) } else { style.row_gap.resolve(block_avail) }.max(0.0);
     let cross_gap = if is_row { style.row_gap.resolve(block_avail) } else { style.column_gap.resolve(content_inline) }.max(0.0);
-    let cfg = Cfg { style, space, is_row, main_reverse, cross_reverse, content_inline, content_block: content_block_explicit };
-    let (mut child_ids, mut items) = (Vec::new(), Vec::new());
+    let (content_origin_inline, content_origin_block) = (border_log[0] + pad_log[0], border_log[2] + pad_log[2]);
+    let cfg = Cfg {
+        style, space, is_row, main_reverse, cross_reverse, content_inline,
+        content_block: content_block_explicit, content_origin_block, main_gap,
+    };
+    let (mut child_ids, mut items) = (SmallVec::<[BoxId; 8]>::new(), SmallVec::<[Item; 8]>::new());
     for child in boxes.children(box_id) {
         let Some(node) = boxes.get(child) else { continue };
         let child_style = boxes.style_by_id(node.style_id);
@@ -136,38 +144,63 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     }
     child_ids.sort_by_key(|&id| boxes.style(id).map_or(0, |s| s.order));
     items.reserve(child_ids.len());
-    for child in child_ids { if let Some(item) = resolve_item(ctx, child, &cfg) { items.push(item); } }
+    let mut running_col_y = 0.0f32;
+    for child in child_ids { if let Some(item) = resolve_item(ctx, child, &cfg, &mut running_col_y) { items.push(item); } }
     let (container_main_definite, container_main) = (is_row || content_block_explicit.is_some(), if is_row { content_inline } else { content_block_explicit.unwrap_or(0.0) });
-    let mut lines = build_lines(&items, style.flex_wrap, container_main_definite, container_main, main_gap);
+    let mut lines: SmallVec<[Line; 2]> = build_lines(&items, style.flex_wrap, container_main_definite, container_main, main_gap);
     for line in &mut lines {
-        let line_main = if container_main_definite { container_main } else { line_hyp_extent(&items, &line.items, main_gap) };
+        let line_main = if container_main_definite { container_main } else { line_hyp_extent(&items, line.start, line.end, main_gap) };
         line.main_size = line_main;
-        flex_line(&mut items, &line.items, line_main, main_gap);
+        flex_line(&mut items, line.start, line.end, line_main, main_gap);
     }
-    if !container_main_definite { for line in &mut lines { line.main_size = line_extent(&items, &line.items, main_gap); } }
+    if !container_main_definite { for line in &mut lines { line.main_size = line_extent(&items, line.start, line.end, main_gap); } }
+    let column_block = if is_row { 0.0 } else {
+        let auto_block = lines.iter().map(|l| line_extent(&items, l.start, l.end, main_gap)).fold(0.0, f32::max);
+        clamp_size(content_block_explicit.unwrap_or(auto_block), min_block_content, max_block_content)
+    };
+    if !is_row {
+        assign_column_offsets(&mut items, &lines, style.justify_content, column_block, main_gap, main_reverse);
+    }
     let mut exclusions = ExclusionSpace::new();
-    for item in &mut items {
-        let cross = if let Some(value) = item.cross_prop { value }
-        else if let Some(ratio) = item.ratio { if is_row { item.target / ratio } else { item.target * ratio } }
-        else if is_row {
-            let cs = child_space(space, mode, dir, item.target, 0.0, false);
-            let frag = ensure_frag(ctx, item, &cs, &mut exclusions);
-            let height = ctx.fragments.get(frag).map_or(0.0, |f| f.border_rect.height);
-            (height - item.cross_pb).max(0.0)
-        } else { ctx.measure_intrinsic(item.box_id, space).max_content.max(0.0) };
-        item.cross = clamp_size(cross, item.min_cross, item.max_cross);
-        item.border_cross = item.cross + item.cross_pb;
-        if item.frag.is_none() {
-            let (inline, block) = if is_row { (item.target, item.cross) } else { (item.cross, item.target) };
-            let cs = child_space(space, mode, dir, inline, block, true);
-            ensure_frag(ctx, item, &cs, &mut exclusions);
-        }
-        let raw = item.frag.and_then(|frag| ctx.fragments.get(frag)).and_then(|f| f.first_baseline).unwrap_or(item.border_cross);
-        item.baseline = (if is_row && cross_reverse { (item.border_cross - raw).max(0.0) } else { raw }).clamp(0.0, item.border_cross.max(0.0));
-    }
+    let row_advance = is_row && !cross_reverse && row_line_advance_safe(style.align_content, content_block_explicit, max_block_content);
+    let mut line_cursor = 0.0f32;
     for line in &mut lines {
+        let line_y = if is_row && row_advance { line_cursor } else { 0.0 };
+        for index in line.start..line.end {
+            let item = &mut items[index];
+            let base_abs = space.abs_block_y + content_origin_block + if is_row {
+                line_y + item.cross_margin[0].unwrap_or(0.0).min(0.0)
+            } else {
+                item.block_offset
+            };
+            let cross = if let Some(value) = item.cross_prop { value }
+            else if let Some(ratio) = item.ratio { if is_row { item.target / ratio } else { item.target * ratio } }
+            else if is_row {
+                let mut cs = child_space(space, mode, dir, item.target, 0.0, false);
+                cs.abs_block_y = base_abs;
+                let frag = ensure_frag(ctx, item, &cs, &mut exclusions);
+                let height = ctx.fragments.get(frag).map_or(0.0, |f| f.border_rect.height);
+                (height - item.cross_pb).max(0.0)
+            } else { item.cross_pre };
+            item.cross = clamp_size(cross, item.min_cross, item.max_cross);
+            item.border_cross = item.cross + item.cross_pb;
+            if item.frag.is_none() {
+                let (inline, block, known) = if is_row {
+                    (item.target, item.cross, true)
+                } else if item.auto_main {
+                    (item.cross_pre, 0.0, false)
+                } else {
+                    (item.cross, item.target, true)
+                };
+                let mut cs = child_space(space, mode, dir, inline, block, known);
+                cs.abs_block_y = base_abs;
+                ensure_frag(ctx, item, &cs, &mut exclusions);
+            }
+            let raw = item.frag.and_then(|frag| ctx.fragments.get(frag)).and_then(|f| f.first_baseline()).unwrap_or(item.border_cross);
+            item.baseline = (if is_row && cross_reverse { (item.border_cross - raw).max(0.0) } else { raw }).clamp(0.0, item.border_cross.max(0.0));
+        }
         let (mut outer, mut baseline, mut descent, mut has_baseline) = (0.0f32, 0.0f32, 0.0f32, false);
-        for &index in &line.items {
+        for index in line.start..line.end {
             let item = &items[index];
             let total = item.border_cross + margin_sum(item.cross_margin);
             outer = outer.max(total);
@@ -180,6 +213,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         }
         line.cross = if has_baseline { outer.max(baseline + descent) } else { outer };
         (line.baseline, line.has_baseline) = (baseline, has_baseline);
+        if is_row { line_cursor += line.cross + cross_gap; }
     }
     let container_cross_definite = if is_row { content_block_explicit.is_some() } else { true };
     if lines.len() == 1 && style.flex_wrap == FlexWrap::NoWrap && container_cross_definite {
@@ -188,14 +222,11 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let content_block = if is_row {
         let auto_block = lines.iter().map(|l| l.cross).sum::<f32>() + cross_gap * lines.len().saturating_sub(1) as f32;
         clamp_size(content_block_explicit.unwrap_or(auto_block), min_block_content, max_block_content)
-    } else {
-        let auto_block = lines.iter().map(|l| line_extent(&items, &l.items, main_gap)).fold(0.0, f32::max);
-        clamp_size(content_block_explicit.unwrap_or(auto_block), min_block_content, max_block_content)
-    };
+    } else { column_block };
     let container_cross = if is_row { content_block } else { content_inline };
     align_lines(&mut lines, style.align_content, container_cross, cross_gap);
     for line in &lines {
-        for &index in &line.items {
+        for index in line.start..line.end {
             let item = &mut items[index];
             let align = effective_align(item.align_self, style.align_items);
             let has_auto = item.cross_margin[0].is_none() || item.cross_margin[1].is_none();
@@ -209,30 +240,29 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let (container_main_size, border_block) = (if is_row { content_inline } else { content_block }, content_block + pb_block);
     let container_phys = LogicalSize { inline: border_inline, block: border_block }.to_physical(mode);
     let border_rect = rect(0.0, 0.0, container_phys.width, container_phys.height);
-    let container_frag = ctx.fragments.alloc_fragment(Fragment {
-        box_id, node_id: container.node_id, border_rect, padding: pe(padding), border: pe(border), margin: pe(margin),
-        ink_overflow: border_rect, scroll_overflow: size(container_phys.width, container_phys.height),
-        first_baseline: None, last_baseline: None, first_child: None, last_child: None, next_sibling: None, parent: None,
-        z_index: style.z_index,
-        is_stacking_context: style.z_index.is_some() || style.opacity < 1.0 || style.has_transform || style.has_backdrop_filter,
-        is_positioned: style.position != PositionKind::Static,
-        is_float: matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style),
-        clips_overflow: !matches!(style.overflow_x, OverflowMode::Visible) || !matches!(style.overflow_y, OverflowMode::Visible),
-        payload: FragmentPayload::None,
-    });
-    let (content_origin_inline, content_origin_block) = (border_log[0] + pad_log[0], border_log[2] + pad_log[2]);
+    let container_frag = ctx.fragments.alloc_fragment(
+        FragmentInit::new(box_id, container.node_id, border_rect)
+            .padding(pe(padding))
+            .border(pe(border))
+            .margin(pe(margin))
+            .z_index(style.z_index)
+            .stacking_context(style.z_index.is_some() || style.opacity < 1.0 || style.has_transform || style.has_backdrop_filter)
+            .positioned(style.position != PositionKind::Static)
+            .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style))
+            .clips_overflow(!matches!(style.overflow_x, OverflowMode::Visible) || !matches!(style.overflow_y, OverflowMode::Visible)),
+    );
     let (mut ink, mut max_x, mut max_y) = (border_rect, border_rect.width, border_rect.height);
     let (mut first_baseline, mut last_baseline): (Option<f32>, Option<f32>) = (None, None);
     for line in &lines {
-        let gaps = main_gap * line.items.len().saturating_sub(1) as f32;
-        let used_main = line.items.iter().map(|&i| items[i].border_main + margin_sum(items[i].main_margin)).sum::<f32>() + gaps;
+        let gaps = main_gap * (line.end - line.start).saturating_sub(1) as f32;
+        let used_main = (line.start..line.end).map(|i| items[i].border_main + margin_sum(items[i].main_margin)).sum::<f32>() + gaps;
         let mut free_main = line.main_size - used_main;
-        let auto_main: usize = line.items.iter().map(|&i| items[i].main_margin.iter().filter(|m| m.is_none()).count()).sum();
+        let auto_main: usize = (line.start..line.end).map(|i| items[i].main_margin.iter().filter(|m| m.is_none()).count()).sum();
         let share_main = if auto_main > 0 && free_main > 0.0 { free_main / auto_main as f32 } else { 0.0 };
         if auto_main > 0 && free_main > 0.0 { free_main = 0.0; }
-        let (justify_offset, justify_extra) = justify(style.justify_content, free_main, line.items.len());
+        let (justify_offset, justify_extra) = justify(style.justify_content, free_main, line.end - line.start);
         let mut cursor = justify_offset;
-        for &index in &line.items {
+        for index in line.start..line.end {
             let item = &mut items[index];
             let (main_start, main_end) = (item.main_margin[0].unwrap_or(share_main), item.main_margin[1].unwrap_or(share_main));
             cursor += main_start;
@@ -265,22 +295,26 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             place_fragment(ctx, frag, target, pe(item.pad), pe(item.border), margins);
             ctx.fragments.append_child(container_frag, frag);
             if let Some(fragment) = ctx.fragments.get(frag) {
-                ink = union_rect(ink, fragment.ink_overflow);
-                let right = (fragment.border_rect.x + fragment.border_rect.width + fragment.margin.right)
-                    .max(fragment.ink_overflow.x + fragment.ink_overflow.width);
-                let bottom = (fragment.border_rect.y + fragment.border_rect.height + fragment.margin.bottom)
-                    .max(fragment.ink_overflow.y + fragment.ink_overflow.height);
+                let ink_overflow = fragment.ink_overflow(ctx.fragments);
+                let margin = fragment.margin(ctx.fragments);
+                ink = union_rect(ink, ink_overflow);
+                let right = (fragment.border_rect.x + fragment.border_rect.width + margin.right)
+                    .max(ink_overflow.x + ink_overflow.width);
+                let bottom = (fragment.border_rect.y + fragment.border_rect.height + margin.bottom)
+                    .max(ink_overflow.y + ink_overflow.height);
                 (max_x, max_y) = (max_x.max(right), max_y.max(bottom));
-                let base = fragment.first_baseline.unwrap_or(fragment.border_rect.height) + fragment.border_rect.y;
+                let base = fragment.first_baseline().unwrap_or(fragment.border_rect.height) + fragment.border_rect.y;
                 if first_baseline.is_none() { first_baseline = Some(base); }
                 last_baseline = Some(base);
             }
         }
     }
     if let Some(fragment) = ctx.fragments.get_mut(container_frag) {
-        (fragment.ink_overflow, fragment.first_baseline, fragment.last_baseline) = (ink, first_baseline, last_baseline);
-        fragment.scroll_overflow = size(max_x.max(border_rect.width), max_y.max(border_rect.height));
+        fragment.set_first_baseline(first_baseline);
+        fragment.set_last_baseline(last_baseline);
     }
+    ctx.fragments.set_ink_overflow(container_frag, ink);
+    ctx.fragments.set_scroll_overflow(container_frag, size(max_x.max(border_rect.width), max_y.max(border_rect.height)));
     container_frag
 }
 
@@ -288,7 +322,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
 mod helpers {
     use super::*;
 
-    pub(super) fn resolve_item(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>) -> Option<Item> {
+    pub(super) fn resolve_item(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, running_col_y: &mut f32) -> Option<Item> {
         let boxes = ctx.boxes;
         let node = boxes.get(child)?;
         let style = boxes.style_by_id(node.style_id);
@@ -318,17 +352,34 @@ mod helpers {
         let max_cross = resolve_box(max_cross_style, cross_basis, cross_pb, sizing).unwrap_or(f32::INFINITY).max(min_cross);
         let ratio = style.aspect_ratio.or(boxes.meta_of(node).aspect_ratio).filter(|v| v.is_finite() && *v > 0.0);
         let basis_prop = resolve_box(style.flex_basis, main_basis, main_pb, sizing);
+        let cross_pre = if cfg.is_row { 0.0 } else if let Some(value) = cross_prop { value } else {
+            let align = effective_align(style.align_self, cfg.style.align_items);
+            let has_auto = cross_margin[0].is_none() || cross_margin[1].is_none();
+            if align == AlignValue::Stretch && !has_auto {
+                clamp_size((cfg.content_inline - cross_pb - margin_sum(cross_margin)).max(0.0), min_cross, max_cross)
+            } else {
+                ctx.measure_intrinsic(child, cfg.space).max_content.clamp(min_cross, max_cross)
+            }
+        };
+        let mut auto_main = false;
         let mut frag = None;
         let base = if let Some(value) = basis_prop { value }
         else if let Some(value) = main_prop { value }
         else if let (Some(ratio), Some(cross)) = (ratio, cross_prop) { if cfg.is_row { cross * ratio } else { cross / ratio } }
         else if cfg.is_row { ctx.measure_intrinsic(child, cfg.space).max_content.max(0.0) }
         else {
-            let cross_pre = cross_prop.unwrap_or_else(|| ctx.measure_intrinsic(child, cfg.space).max_content.max(0.0));
-            let cs = child_space(cfg.space, mode, dir, cross_pre, 0.0, false);
-            let allocated = ctx.layout_child(child, &cs, &mut ExclusionSpace::new());
-            frag = Some(allocated);
-            let height = ctx.fragments.get(allocated).map_or(0.0, |f| f.border_rect.height);
+            auto_main = true;
+            let mut cs = child_space(cfg.space, mode, dir, cross_pre, 0.0, false);
+            cs.abs_block_y = if cfg.main_reverse {
+                cfg.space.abs_block_y
+            } else {
+                cfg.space.abs_block_y + cfg.content_origin_block + *running_col_y
+            };
+            let mut exclusions = ExclusionSpace::new();
+            let frag_id = ctx.layout_child(child, &cs, &mut exclusions);
+            let height = ctx.fragments.get(frag_id).map_or(0.0, |f| f.border_rect.height);
+            *running_col_y += height + margin_sum(main_margin) + cfg.main_gap;
+            frag = Some(frag_id);
             (height - main_pb).max(0.0)
         };
         let hyp = clamp_size(base, min_main, max_main);
@@ -337,97 +388,121 @@ mod helpers {
             min_main, max_main, min_cross, max_cross, grow: style.flex_grow.max(0.0), shrink: style.flex_shrink.max(0.0),
             target: hyp, cross: 0.0, cross_prop, ratio, frag, frozen: false, violation: 0.0,
             align_self: style.align_self, border_main: hyp + main_pb, border_cross: cross_pb, baseline: 0.0,
+            cross_pre, auto_main, block_offset: 0.0,
         })
     }
 
-    pub(super) fn build_lines(items: &[Item], wrap: FlexWrap, definite: bool, container_main: f32, gap: f32) -> Vec<Line> {
-        let mut lines = Vec::new();
+    pub(super) fn build_lines(items: &[Item], wrap: FlexWrap, definite: bool, container_main: f32, gap: f32) -> SmallVec<[Line; 2]> {
+        let mut lines = SmallVec::new();
         if items.is_empty() { return lines; }
         if !definite || wrap == FlexWrap::NoWrap {
-            lines.push(Line { items: (0..items.len()).collect(), ..Line::default() });
+            lines.push(Line { start: 0, end: items.len(), ..Line::default() });
             return lines;
         }
-        let (mut current, mut used) = (Line::default(), 0.0f32);
+        let (mut start, mut used) = (0usize, 0.0f32);
         for (index, item) in items.iter().enumerate() {
             let outer = item.hyp + item.main_pb + margin_sum(item.main_margin);
-            if !current.items.is_empty() && used + gap + outer > container_main + EPS {
-                lines.push(Line { items: std::mem::take(&mut current.items), ..Line::default() });
+            if index > start && used + gap + outer > container_main + EPS {
+                lines.push(Line { start, end: index, ..Line::default() });
+                start = index;
                 used = 0.0;
             }
-            if !current.items.is_empty() { used += gap; }
-            current.items.push(index);
+            if index > start { used += gap; }
             used += outer;
         }
-        if !current.items.is_empty() { lines.push(current); }
+        if start < items.len() { lines.push(Line { start, end: items.len(), ..Line::default() }); }
         lines
     }
 
-    pub(super) fn flex_line(items: &mut [Item], line: &[usize], container_main: f32, gap: f32) {
-        let gaps = gap * line.len().saturating_sub(1) as f32;
-        let sum_hyp = line.iter().map(|&i| outer_main(&items[i], items[i].hyp)).sum::<f32>() + gaps;
+    pub(super) fn flex_line(items: &mut [Item], start: usize, end: usize, container_main: f32, gap: f32) {
+        let count = end - start;
+        let gaps = gap * count.saturating_sub(1) as f32;
+        let sum_hyp = (start..end).map(|i| outer_main(&items[i], items[i].hyp)).sum::<f32>() + gaps;
         let grow = sum_hyp < container_main;
-        for &i in line {
-            let item = &mut items[i];
+        for item in &mut items[start..end] {
             let factor = if grow { item.grow } else { item.shrink };
             let freeze = factor <= 0.0 || (grow && item.base > item.hyp) || (!grow && item.base < item.hyp);
             item.frozen = freeze;
             item.target = if freeze { item.hyp } else { item.base };
         }
-        let used_sum = |items: &[Item], line: &[usize]| -> f32 {
-            line.iter().map(|&i| { let item = &items[i]; outer_main(item, if item.frozen { item.target } else { item.base }) }).sum()
+        let used_sum = |items: &[Item]| -> f32 {
+            (start..end).map(|i| { let item = &items[i]; outer_main(item, if item.frozen { item.target } else { item.base }) }).sum()
         };
-        let initial_free = container_main - gaps - used_sum(items, line);
-        for _ in 0..line.len() + 2 {
-            if line.iter().all(|&i| items[i].frozen) { break; }
-            let remaining = container_main - gaps - used_sum(items, line);
-            let sum_factor = line.iter().filter(|&&i| !items[i].frozen).map(|&i| if grow { items[i].grow } else { items[i].shrink }).sum::<f32>();
-            if sum_factor <= 0.0 { freeze_all(items, line); break; }
+        let initial_free = container_main - gaps - used_sum(items);
+        for _ in 0..count + 2 {
+            if (start..end).all(|i| items[i].frozen) { break; }
+            let remaining = container_main - gaps - used_sum(items);
+            let sum_factor = (start..end).filter(|&i| !items[i].frozen).map(|i| if grow { items[i].grow } else { items[i].shrink }).sum::<f32>();
+            if sum_factor <= 0.0 { freeze_all(items, start, end); break; }
             let mut free = remaining;
             if sum_factor < 1.0 { let scaled = initial_free * sum_factor; if scaled.abs() < free.abs() { free = scaled; } }
-            let weights = line.iter().filter(|&&i| !items[i].frozen)
-                .map(|&i| { let item = &items[i]; if grow { item.grow } else { item.shrink * item.base.max(0.0) } }).sum::<f32>();
-            if weights <= 0.0 { freeze_all(items, line); break; }
-            for &i in line {
-                if items[i].frozen { continue; }
-                let item = &mut items[i];
+            let weights = (start..end).filter(|&i| !items[i].frozen)
+                .map(|i| { let item = &items[i]; if grow { item.grow } else { item.shrink * item.base.max(0.0) } }).sum::<f32>();
+            if weights <= 0.0 { freeze_all(items, start, end); break; }
+            for item in &mut items[start..end] {
+                if item.frozen { continue; }
                 let weight = if grow { item.grow } else { item.shrink * item.base.max(0.0) };
                 item.target = item.base + free * (weight / weights);
             }
             let (mut total_violation, mut violations) = (0.0f32, 0usize);
-            for &i in line {
-                if items[i].frozen { continue; }
-                let item = &mut items[i];
+            for item in &mut items[start..end] {
+                if item.frozen { continue; }
                 let clamped = clamp_size(item.target, item.min_main, item.max_main);
                 item.violation = clamped - item.target;
                 item.target = clamped;
                 total_violation += item.violation;
                 if item.violation.abs() > EPS { violations += 1; }
             }
-            if total_violation.abs() <= EPS || violations == 0 { freeze_all(items, line); break; }
+            if total_violation.abs() <= EPS || violations == 0 { freeze_all(items, start, end); break; }
             let freeze_max = total_violation > 0.0;
             let mut froze = false;
-            for &i in line {
-                if items[i].frozen { continue; }
-                let item = &mut items[i];
+            for item in &mut items[start..end] {
+                if item.frozen { continue; }
                 let matched = if freeze_max { item.violation > EPS } else { item.violation < -EPS };
                 if matched { item.frozen = true; froze = true; }
             }
-            if !froze { freeze_all(items, line); break; }
+            if !froze { freeze_all(items, start, end); break; }
         }
-        for &i in line {
-            let item = &mut items[i];
+        for item in &mut items[start..end] {
             if !item.frozen { item.target = clamp_size(item.target, item.min_main, item.max_main); item.frozen = true; }
             item.border_main = item.target + item.main_pb;
         }
     }
 
-    pub(super) fn freeze_all(items: &mut [Item], line: &[usize]) { for &index in line { items[index].frozen = true; } }
+    pub(super) fn freeze_all(items: &mut [Item], start: usize, end: usize) { for item in &mut items[start..end] { item.frozen = true; } }
     pub(super) fn outer_main(item: &Item, content: f32) -> f32 { content + item.main_pb + margin_sum(item.main_margin) }
-    pub(super) fn line_hyp_extent(items: &[Item], line: &[usize], gap: f32) -> f32 {
-        line.iter().map(|&i| outer_main(&items[i], items[i].hyp)).sum::<f32>() + gap * line.len().saturating_sub(1) as f32
+    pub(super) fn line_hyp_extent(items: &[Item], start: usize, end: usize, gap: f32) -> f32 {
+        (start..end).map(|i| outer_main(&items[i], items[i].hyp)).sum::<f32>() + gap * (end - start).saturating_sub(1) as f32
     }
-    pub(super) fn line_extent(items: &[Item], line: &[usize], gap: f32) -> f32 {
-        line.iter().map(|&i| outer_main(&items[i], items[i].target)).sum::<f32>() + gap * line.len().saturating_sub(1) as f32
+    pub(super) fn line_extent(items: &[Item], start: usize, end: usize, gap: f32) -> f32 {
+        (start..end).map(|i| outer_main(&items[i], items[i].target)).sum::<f32>() + gap * (end - start).saturating_sub(1) as f32
+    }
+
+    pub(super) fn row_line_advance_safe(align: AlignValue, explicit: Option<f32>, max_block: f32) -> bool {
+        if !matches!(align, AlignValue::End | AlignValue::Center) { return true; }
+        explicit.is_none() && !max_block.is_finite()
+    }
+
+    pub(super) fn assign_column_offsets(items: &mut [Item], lines: &[Line], justify_content: AlignValue, container_main: f32, gap: f32, main_reverse: bool) {
+        for line in lines {
+            let count = line.end - line.start;
+            let gaps = gap * count.saturating_sub(1) as f32;
+            let used_main = (line.start..line.end).map(|i| items[i].border_main + margin_sum(items[i].main_margin)).sum::<f32>() + gaps;
+            let mut free_main = line.main_size - used_main;
+            let auto_main: usize = (line.start..line.end).map(|i| items[i].main_margin.iter().filter(|m| m.is_none()).count()).sum();
+            let share_main = if auto_main > 0 && free_main > 0.0 { free_main / auto_main as f32 } else { 0.0 };
+            if auto_main > 0 && free_main > 0.0 { free_main = 0.0; }
+            let (justify_offset, justify_extra) = justify(justify_content, free_main, count);
+            let mut cursor = justify_offset;
+            for item in &mut items[line.start..line.end] {
+                let main_start = item.main_margin[0].unwrap_or(share_main);
+                let main_end = item.main_margin[1].unwrap_or(share_main);
+                cursor += main_start;
+                let main_coord = cursor;
+                cursor += item.border_main + main_end + gap + justify_extra;
+                item.block_offset = if main_reverse { container_main - (main_coord + item.border_main) } else { main_coord };
+            }
+        }
     }
 
     pub(super) fn align_lines(lines: &mut [Line], align: AlignValue, container_cross: f32, gap: f32) {
@@ -484,16 +559,22 @@ mod helpers {
         item.frag = Some(frag); frag
     }
     pub(super) fn place_fragment(ctx: &mut Ctx<'_>, frag_id: FragmentId, target: PhysicalRect, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges) {
-        let old = ctx.fragments.get(frag_id).map_or(PhysicalRect::default(), |f| f.border_rect);
-        let (old_ink, old_scroll) = ctx.fragments.get(frag_id).map_or((old, PhysicalSize::default()), |f| (f.ink_overflow, f.scroll_overflow));
+        let Some(fragment) = ctx.fragments.get(frag_id) else { return };
+        let old = fragment.border_rect;
+        let old_ink = fragment.ink_overflow(ctx.fragments);
+        let old_scroll = fragment.scroll_overflow(ctx.fragments);
         let (dx, dy) = (target.x - old.x, target.y - old.y);
         if let Some(f) = ctx.fragments.get_mut(frag_id) {
-            f.border_rect = target; f.padding = padding; f.border = border; f.margin = margin;
-            f.ink_overflow = if old_ink == old { target } else {
-                union_rect(target, PhysicalRect { x: old_ink.x + dx, y: old_ink.y + dy, width: old_ink.width, height: old_ink.height })
-            };
-            f.scroll_overflow = PhysicalSize { width: old_scroll.width.max(target.width), height: old_scroll.height.max(target.height) };
+            f.border_rect = target;
         }
+        ctx.fragments.set_padding(frag_id, padding);
+        ctx.fragments.set_border(frag_id, border);
+        ctx.fragments.set_margin(frag_id, margin);
+        let ink = if old_ink == old { target } else {
+            union_rect(target, PhysicalRect { x: old_ink.x + dx, y: old_ink.y + dy, width: old_ink.width, height: old_ink.height })
+        };
+        ctx.fragments.set_ink_overflow(frag_id, ink);
+        ctx.fragments.set_scroll_overflow(frag_id, PhysicalSize { width: old_scroll.width.max(target.width), height: old_scroll.height.max(target.height) });
     }
     pub(super) fn resolve_len(value: LengthPctAuto, basis: Option<f32>) -> Option<f32> { value.resolve(basis).filter(|v| v.is_finite()) }
     pub(super) fn resolve_box(value: LengthPctAuto, basis: Option<f32>, pb: f32, sizing: BoxSizing) -> Option<f32> {
@@ -535,7 +616,7 @@ use helpers::*;
 mod tests {
     use super::*;
     use crate::box_tree::{BoxKind, BoxTree};
-    use crate::fragment::{FragmentTree, LayoutCache};
+    use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LayoutCache};
     use crate::style_extract::{DisplayMode, LengthPct};
     use wave_text::TextContext;
 
@@ -549,6 +630,18 @@ mod tests {
     }
     fn flex_box(tree: &mut BoxTree, style: BoxStyle) -> BoxId { add(tree, None, BoxKind::Flex, style) }
     fn child_box(tree: &mut BoxTree, parent: BoxId, style: BoxStyle) -> BoxId { add(tree, Some(parent), BoxKind::Block, style) }
+    fn text(tree: &mut BoxTree, parent: BoxId, value: &str, style: BoxStyle) {
+        let sid = tree.push_style(style);
+        let id = tree.alloc_synthetic_text(value.into(), sid);
+        tree.append_child(parent, id);
+    }
+    fn layout_banded(boxes: &BoxTree, root_box: BoxId, band: (f32, f32)) -> (FragmentTree, FragmentId) {
+        let (mut text, mut fragments, mut cache) = (TextContext::new(), FragmentTree::new(), LayoutCache::new());
+        let mut space = ConstraintSpace::for_viewport(800.0, 800.0, WritingMode::HorizontalTb, Direction::Ltr, false);
+        space.keep_inline_band = band;
+        let root = { let mut ctx = LayoutCtx::new(None, boxes, &mut text, &mut fragments, &mut cache); layout_flex(&mut ctx, root_box, &space) };
+        (fragments, root)
+    }
     fn layout(boxes: &BoxTree, root_box: BoxId) -> (FragmentTree, FragmentId) {
         let (mut text, mut fragments, mut cache) = (TextContext::new(), FragmentTree::new(), LayoutCache::new());
         let space = ConstraintSpace::for_viewport(800.0, 600.0, WritingMode::HorizontalTb, Direction::Ltr, false);
@@ -620,6 +713,60 @@ mod tests {
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, second, (150.0, 0.0, 50.0, 40.0));
         at(&frags, root, first, (100.0, 0.0, 50.0, 40.0));
+    }
+    #[test]
+    fn tall_column_flex_evicts_far_below_glyphs() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! { display: DisplayMode::Flex, width: p(200.0), height: p(5000.0), flex_direction: FlexDirection::Column });
+        let ids: Vec<BoxId> = (0..10).map(|_| {
+            let item = child_box(&mut tree, flex, style! { width: p(200.0), height: p(500.0), flex_shrink: 0.0 });
+            text(&mut tree, item, "hello world", style! { font_size: 16.0 });
+            item
+        }).collect();
+        let (frags, root) = layout_banded(&tree, flex, (-1600.0, 2400.0));
+        at(&frags, root, ids[0], (0.0, 0.0, 200.0, 500.0));
+        at(&frags, root, ids[9], (0.0, 4500.0, 200.0, 500.0));
+        assert!(matches!(find(&frags, root, ids[0]).payload(), FragmentPayload::LineRange { .. }));
+        assert!(matches!(find(&frags, root, ids[9]).payload(), FragmentPayload::EvictedInline { .. }));
+        assert!(!frags.glyphs().is_empty());
+    }
+    #[test]
+    fn tall_wrapping_row_flex_evicts_far_below_glyphs() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! { display: DisplayMode::Flex, width: p(200.0), flex_wrap: FlexWrap::Wrap });
+        let ids: Vec<BoxId> = (0..10).map(|_| {
+            let item = child_box(&mut tree, flex, style! { width: p(200.0), height: p(500.0), flex_shrink: 0.0 });
+            text(&mut tree, item, "hello world", style! { font_size: 16.0 });
+            item
+        }).collect();
+        let (frags, root) = layout_banded(&tree, flex, (-1600.0, 2400.0));
+        at(&frags, root, ids[0], (0.0, 0.0, 200.0, 500.0));
+        at(&frags, root, ids[9], (0.0, 4500.0, 200.0, 500.0));
+        assert!(matches!(find(&frags, root, ids[0]).payload(), FragmentPayload::LineRange { .. }));
+        assert!(matches!(find(&frags, root, ids[9]).payload(), FragmentPayload::EvictedInline { .. }));
+        assert!(!frags.glyphs().is_empty());
+    }
+    #[test]
+    fn column_flex_stretches_wrapping_row_child() {
+        let mut tree = BoxTree::new();
+        let column = flex_box(&mut tree, style! {
+            display: DisplayMode::Flex, width: p(200.0), flex_direction: FlexDirection::Column
+        });
+        let row = add(&mut tree, Some(column), BoxKind::Flex, style! {
+            display: DisplayMode::Flex, flex_wrap: FlexWrap::Wrap
+        });
+        let ids: Vec<BoxId> = (0..10).map(|_| {
+            let item = child_box(&mut tree, row, style! { width: p(200.0), height: p(500.0), flex_shrink: 0.0 });
+            text(&mut tree, item, "hello world", style! { font_size: 16.0 });
+            item
+        }).collect();
+        let (frags, root) = layout_banded(&tree, column, (-1600.0, 2400.0));
+        at(&frags, root, row, (0.0, 0.0, 200.0, 5000.0));
+        at(&frags, root, ids[0], (0.0, 0.0, 200.0, 500.0));
+        at(&frags, root, ids[9], (0.0, 4500.0, 200.0, 500.0));
+        assert!(matches!(find(&frags, root, ids[0]).payload(), FragmentPayload::LineRange { .. }));
+        assert!(matches!(find(&frags, root, ids[9]).payload(), FragmentPayload::EvictedInline { .. }));
+        assert!(!frags.glyphs().is_empty());
     }
     #[test]
     fn justify_align_and_auto_margins_center() {

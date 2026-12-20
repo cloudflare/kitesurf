@@ -77,7 +77,7 @@ fn run_oof(
     mut style: BoxStyle,
     static_pos: OofStaticPosition,
     is_fixed: bool,
-) -> (PhysicalRect, Fragment, bool) {
+) -> (PhysicalRect, Fragment, PhysicalEdges, bool) {
     style.position = if is_fixed {
         PositionKind::Fixed
     } else {
@@ -107,7 +107,8 @@ fn run_oof(
     let child_frag = children.next().expect("oof child fragment");
     let appended = children.next().is_none();
     let fragment = *ctx.fragments.get(child_frag).expect("fragment");
-    (fragment.border_rect, fragment, appended)
+    let margin = fragment.margin(ctx.fragments);
+    (fragment.border_rect, fragment, margin, appended)
 }
 
 #[test]
@@ -180,7 +181,7 @@ fn replaced_measure_and_layout_use_resolved_size() {
     let fragment = ctx.fragments.get(frag_id).expect("fragment");
     assert_close(fragment.border_rect.width, 120.0);
     assert_close(fragment.border_rect.height, 60.0);
-    assert!(!fragment.is_positioned);
+    assert!(!fragment.is_positioned());
 }
 
 #[test]
@@ -189,9 +190,9 @@ fn oof_left_right_stretch() {
         height: px(40.0),
         inset: [AUTO, px(20.0), AUTO, px(10.0)],
     };
-    let (rect, fragment, appended) = run_oof(style, OofStaticPosition::default(), false);
+    let (rect, fragment, _margin, appended) = run_oof(style, OofStaticPosition::default(), false);
     assert_rect(rect, 15.0, 7.0, 170.0, 40.0);
-    assert!(fragment.is_positioned && appended);
+    assert!(fragment.is_positioned() && appended);
 }
 
 #[test]
@@ -202,20 +203,20 @@ fn oof_auto_margins_center_and_clamp_on_overflow() {
         inset: [px(20.0), px(10.0), px(20.0), px(10.0)],
         margin: [AUTO; 4],
     };
-    let (rect, fragment, _) = run_oof(centered, OofStaticPosition::default(), false);
+    let (rect, _fragment, margin, _) = run_oof(centered, OofStaticPosition::default(), false);
     assert_rect(rect, 80.0, 37.0, 50.0, 40.0);
-    assert_close(fragment.margin.left, 65.0);
-    assert_close(fragment.margin.top, 10.0);
+    assert_close(margin.left, 65.0);
+    assert_close(margin.top, 10.0);
     let overflow = style! {
         width: px(300.0),
         height: px(20.0),
         inset: [px(0.0), px(10.0), px(0.0), px(10.0)],
         margin: [AUTO; 4],
     };
-    let (rect, fragment, _) = run_oof(overflow, OofStaticPosition::default(), false);
+    let (rect, _fragment, margin, _) = run_oof(overflow, OofStaticPosition::default(), false);
     assert_close(rect.x, 15.0);
-    assert_close(fragment.margin.left, 0.0);
-    assert_close(fragment.margin.right, -120.0);
+    assert_close(margin.left, 0.0);
+    assert_close(margin.right, -120.0);
 }
 
 #[test]
@@ -226,21 +227,21 @@ fn oof_static_position_fixed_viewport_and_inline_cb() {
         block_offset: 24.0,
         inline_cb_rect: None,
     };
-    let (r, _, _) = run_oof(box_style.clone(), static_pos, false);
+    let (r, _, _, _) = run_oof(box_style.clone(), static_pos, false);
     assert_rect(r, 17.0, 31.0, 80.0, 30.0);
     let fixed = style! {
         width: px(100.0),
         height: px(50.0),
         inset: [px(20.0), AUTO, AUTO, px(10.0)],
     };
-    let (r, _, _) = run_oof(fixed, OofStaticPosition::default(), true);
+    let (r, _, _, _) = run_oof(fixed, OofStaticPosition::default(), true);
     assert_rect(r, 10.0, 20.0, 100.0, 50.0);
     let inline_pos = OofStaticPosition {
         inline_offset: 5.0,
         block_offset: 7.0,
         inline_cb_rect: Some(rect(30.0, 40.0, 120.0, 60.0)),
     };
-    let (r, _, _) = run_oof(box_style, inline_pos, false);
+    let (r, _, _, _) = run_oof(box_style, inline_pos, false);
     assert_rect(r, 35.0, 47.0, 80.0, 30.0);
 }
 
@@ -266,10 +267,10 @@ fn sticky_constraint_records_resolved_insets() {
     let box_style = style! { inset: [px(10.0), right, AUTO, left] };
     record_sticky_constraint(&mut ctx, frag, &box_style, cb_rect, Some(scroll));
     assert_eq!(
-        ctx.fragments.get(frag).expect("fragment").payload,
+        ctx.fragments.get(frag).expect("fragment").payload(),
         FragmentPayload::Sticky(0)
     );
-    assert!(ctx.fragments.get(frag).is_some_and(|f| f.is_positioned));
+    assert!(ctx.fragments.get(frag).is_some_and(|f| f.is_positioned()));
     let stored = ctx.fragments.sticky(0).expect("sticky constraint");
     assert_eq!(
         (stored.top, stored.right, stored.bottom, stored.left),

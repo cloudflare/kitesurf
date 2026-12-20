@@ -17,7 +17,7 @@ use wave_text::TextContext;
 
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate};
-use crate::fragment::{FragmentTree, LayoutCache};
+use crate::fragment::{FragmentInit, FragmentTree, LayoutCache};
 use crate::geometry::{IntrinsicSizes, PhysicalSize};
 use crate::style_extract::PositionKind;
 use crate::{BoxId, FragmentId};
@@ -30,7 +30,7 @@ pub struct LayoutCtx<'a> {
     pub fragments: &'a mut FragmentTree,
     pub cache: &'a mut LayoutCache,
     pub oof_candidates: Vec<OofCandidate>,
-    pub(crate) inline_scratch: inline::InlineScratch,
+    pub(crate) inline_scratch: Option<Box<inline::InlineScratch>>,
 }
 
 impl<'a> LayoutCtx<'a> {
@@ -49,7 +49,7 @@ impl<'a> LayoutCtx<'a> {
             fragments,
             cache,
             oof_candidates: Vec::new(),
-            inline_scratch: inline::InlineScratch::default(),
+            inline_scratch: Some(Box::default()),
         }
     }
 
@@ -164,7 +164,11 @@ impl<'a> LayoutCtx<'a> {
         if owned.is_empty() {
             return;
         }
-        let Some(cb_padding_rect) = self.fragments.get(cb_frag).map(|f| f.padding_rect()) else {
+        let Some(cb_padding_rect) = self
+            .fragments
+            .get(cb_frag)
+            .map(|f| f.padding_rect(self.fragments))
+        else {
             return;
         };
         let viewport = self.doc.map_or(
@@ -182,28 +186,11 @@ impl<'a> LayoutCtx<'a> {
 
     /// Allocate an empty leaf fragment when a stale or missing `BoxId` is passed.
     pub(crate) fn alloc_empty_fragment(&mut self, box_id: BoxId) -> FragmentId {
-        self.fragments.alloc_fragment(crate::fragment::Fragment {
+        self.fragments.alloc_fragment(FragmentInit::new(
             box_id,
-            node_id: None,
-            border_rect: crate::geometry::PhysicalRect::default(),
-            padding: crate::geometry::PhysicalEdges::default(),
-            border: crate::geometry::PhysicalEdges::default(),
-            margin: crate::geometry::PhysicalEdges::default(),
-            ink_overflow: crate::geometry::PhysicalRect::default(),
-            scroll_overflow: PhysicalSize::default(),
-            first_baseline: None,
-            last_baseline: None,
-            first_child: None,
-            last_child: None,
-            next_sibling: None,
-            parent: None,
-            z_index: None,
-            is_stacking_context: false,
-            is_positioned: false,
-            is_float: false,
-            clips_overflow: false,
-            payload: crate::fragment::FragmentPayload::None,
-        })
+            None,
+            crate::geometry::PhysicalRect::default(),
+        ))
     }
 
     /// Resolve text string for a `BoxKind::Text` box from its override or `Document`.

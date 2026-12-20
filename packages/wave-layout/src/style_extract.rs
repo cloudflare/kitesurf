@@ -203,6 +203,7 @@ pub struct BoxStyle {
     pub overflow_y: OverflowMode,
     pub z_index: Option<i32>,
     pub opacity: f32,
+    pub has_inline_edges: bool,
     pub has_transform: bool,
     pub has_backdrop_filter: bool,
     pub order: i32,
@@ -271,6 +272,7 @@ impl Default for BoxStyle {
             overflow_y: OverflowMode::Visible,
             z_index: None,
             opacity: 1.0,
+            has_inline_edges: false,
             has_transform: false,
             has_backdrop_filter: false,
             order: 0,
@@ -345,6 +347,30 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || !matches!(box_style.translate, Translate::None)
         || !matches!(box_style.rotate, Rotate::None)
         || !matches!(box_style.scale, Scale::None);
+    let margin_values = [
+        margin_value(&margin.margin_top),
+        margin_value(&margin.margin_right),
+        margin_value(&margin.margin_bottom),
+        margin_value(&margin.margin_left),
+    ];
+    let padding_values = [
+        length_pct(&padding.padding_top.0),
+        length_pct(&padding.padding_right.0),
+        length_pct(&padding.padding_bottom.0),
+        length_pct(&padding.padding_left.0),
+    ];
+    let border_values = [
+        border_width(&border.border_top_width, border.border_top_style),
+        border_width(&border.border_right_width, border.border_right_style),
+        border_width(&border.border_bottom_width, border.border_bottom_style),
+        border_width(&border.border_left_width, border.border_left_style),
+    ];
+    let has_inline_edges = padding_values
+        .iter()
+        .any(|&value| length_pct_nonzero(value))
+        || border_values.iter().any(|&width| width != 0.0)
+        || margin_values.iter().any(|&value| margin_nonzero(value))
+        || effects.opacity < 1.0;
 
     BoxStyle {
         display: display_mode(box_style.display),
@@ -361,24 +387,9 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         max_width: max_size_value(&pos.max_width),
         max_height: max_size_value(&pos.max_height),
         aspect_ratio: aspect_ratio(pos.aspect_ratio),
-        margin: [
-            margin_value(&margin.margin_top),
-            margin_value(&margin.margin_right),
-            margin_value(&margin.margin_bottom),
-            margin_value(&margin.margin_left),
-        ],
-        padding: [
-            length_pct(&padding.padding_top.0),
-            length_pct(&padding.padding_right.0),
-            length_pct(&padding.padding_bottom.0),
-            length_pct(&padding.padding_left.0),
-        ],
-        border: [
-            border_width(&border.border_top_width, border.border_top_style),
-            border_width(&border.border_right_width, border.border_right_style),
-            border_width(&border.border_bottom_width, border.border_bottom_style),
-            border_width(&border.border_left_width, border.border_left_style),
-        ],
+        margin: margin_values,
+        padding: padding_values,
+        border: border_values,
         inset: [
             inset_value(&pos.top),
             inset_value(&pos.right),
@@ -389,6 +400,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         overflow_y: overflow_mode(*cv.get_overflow_y()),
         z_index,
         opacity: effects.opacity,
+        has_inline_edges,
         has_transform,
         has_backdrop_filter: !effects.backdrop_filter.0.is_empty(),
         order: *cv.get_order(),
@@ -436,6 +448,23 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         break_before: break_between(box_style.break_before),
         break_after: break_between(box_style.break_after),
         break_inside: break_within(box_style.break_inside),
+    }
+}
+
+fn length_pct_nonzero(value: LengthPct) -> bool {
+    match value {
+        LengthPct::Px(px) => px != 0.0,
+        LengthPct::Percent(pct) => pct != 0.0,
+        LengthPct::Calc { px, pct } => px != 0.0 || pct != 0.0,
+    }
+}
+
+fn margin_nonzero(value: LengthPctAuto) -> bool {
+    match value {
+        LengthPctAuto::Px(px) => px != 0.0,
+        LengthPctAuto::Percent(pct) => pct != 0.0,
+        LengthPctAuto::Calc { px, pct } => px != 0.0 || pct != 0.0,
+        _ => false,
     }
 }
 

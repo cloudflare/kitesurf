@@ -13,7 +13,7 @@ use crate::fc::flex::measure_flex;
 use crate::fc::replaced_oof::measure_replaced;
 use crate::fc::table::measure_table;
 use crate::fc::LayoutCtx;
-use crate::fragment::{Fragment, FragmentPayload};
+use crate::fragment::FragmentInit;
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect,
     PhysicalSize,
@@ -108,17 +108,21 @@ mod inner {
         let (content_origin_x, content_origin_y) = (border[3] + padding[3], border[0] + padding[0]);
         let quirks_inherited = if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { None };
         let child_pct_block = explicit_content.or(quirks_inherited);
-        let fragment_id = ctx.fragments.alloc_fragment(Fragment {
-            box_id, node_id,
-            border_rect: PhysicalRect { x: margin_left, y: margin_top, width: border_inline, height: 0.0 },
-            padding: edges_to_physical(padding), border: edges_to_physical(border), margin,
-            ink_overflow: PhysicalRect::default(), scroll_overflow: PhysicalSize::default(),
-            first_baseline: None, last_baseline: None, first_child: None, last_child: None,
-            next_sibling: None, parent: None, z_index: style.z_index,
-            is_stacking_context: is_stacking_context(style), is_positioned: style.position != PositionKind::Static,
-            is_float: matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style),
-            clips_overflow: clips_overflow(style), payload: FragmentPayload::None,
-        });
+        let fragment_id = ctx.fragments.alloc_fragment(
+            FragmentInit::new(
+                box_id,
+                node_id,
+                PhysicalRect { x: margin_left, y: margin_top, width: border_inline, height: 0.0 },
+            )
+            .padding(edges_to_physical(padding))
+            .border(edges_to_physical(border))
+            .margin(margin)
+            .z_index(style.z_index)
+            .stacking_context(is_stacking_context(style))
+            .positioned(style.position != PositionKind::Static)
+            .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style))
+            .clips_overflow(clips_overflow(style)),
+        );
         let mut walker = Walker {
             ctx, exclusions, space, content_inline, definite_content_block: explicit_content, child_pct_block,
             content_origin_x, content_origin_y, padding_left: padding[3], padding_top: padding[0],
@@ -143,11 +147,11 @@ mod inner {
         let scroll_overflow = PhysicalSize { width: max_x.max(border_inline), height: max_y.max(border_block) };
         if let Some(fragment) = ctx.fragments.get_mut(fragment_id) {
             fragment.border_rect = border_rect;
-            fragment.ink_overflow = ink_overflow;
-            fragment.scroll_overflow = scroll_overflow;
-            fragment.first_baseline = first_baseline;
-            fragment.last_baseline = last_baseline;
+            fragment.set_first_baseline(first_baseline);
+            fragment.set_last_baseline(last_baseline);
         }
+        ctx.fragments.set_ink_overflow(fragment_id, ink_overflow);
+        ctx.fragments.set_scroll_overflow(fragment_id, scroll_overflow);
         (fragment_id, intrinsic)
     }
 
@@ -222,9 +226,12 @@ mod inner {
                 }
             };
             let (fragment, intrinsic) = self.layout_float_box(child, kind, &space, content_width, pb_inline);
+            self.ctx.fragments.set_margin(
+                fragment,
+                PhysicalEdges { top: margins[0], right: margins[1], bottom: margins[2], left: margins[3] },
+            );
             if let Some(fragment) = self.ctx.fragments.get_mut(fragment) {
-                fragment.margin = PhysicalEdges { top: margins[0], right: margins[1], bottom: margins[2], left: margins[3] };
-                fragment.is_float = true;
+                fragment.set_float(true);
             }
             let Some((border_w, border_h)) = self.ctx.fragments.get(fragment).map(|f| (f.border_rect.width, f.border_rect.height)) else { return };
             let outer_w = (border_w + margins[1] + margins[3]).max(0.0);
@@ -265,7 +272,8 @@ mod inner {
             let space = self.child_space();
             let avoid_floats = kind == BoxKind::Replaced || establishes_bfc(style);
             let (fragment, intrinsic) = layout_box_intrinsic(self.ctx, child, &space, self.exclusions);
-            let Some((margin, border_rect)) = self.ctx.fragments.get(fragment).map(|f| (f.margin, f.border_rect)) else { return };
+            let Some(fragment_ref) = self.ctx.fragments.get(fragment) else { return };
+            let (margin, border_rect) = (fragment_ref.margin(self.ctx.fragments), fragment_ref.border_rect);
             let outer_w = (border_rect.width + margin.left + margin.right).max(0.0);
             let outer_h = (border_rect.height + margin.top + margin.bottom).max(0.0);
             let mut mb_top = border_top - top_margin;
@@ -294,7 +302,7 @@ mod inner {
 
         fn update_baselines(&mut self, fragment_id: FragmentId) {
             let Some((base, last, y)) = self.ctx.fragments.get(fragment_id).map(|f| {
-                (f.first_baseline.or(f.last_baseline), f.last_baseline.or(f.first_baseline), f.border_rect.y)
+                (f.first_baseline().or(f.last_baseline()), f.last_baseline().or(f.first_baseline()), f.border_rect.y)
             }) else { return };
             if let Some(base) = base {
                 if self.first_baseline.is_none() { self.first_baseline = Some(y + base); }
@@ -303,7 +311,8 @@ mod inner {
         }
 
         fn include_child(&mut self, fragment_id: FragmentId) {
-            let Some((border, margin, ink)) = self.ctx.fragments.get(fragment_id).map(|f| (f.border_rect, f.margin, f.ink_overflow)) else { return };
+            let Some(fragment) = self.ctx.fragments.get(fragment_id) else { return };
+            let (border, margin, ink) = (fragment.border_rect, fragment.margin(self.ctx.fragments), fragment.ink_overflow(self.ctx.fragments));
             let ink_parent = if ink == border { border } else { PhysicalRect { x: border.x + ink.x, y: border.y + ink.y, width: ink.width, height: ink.height } };
             self.ink = union_rect(self.ink, ink_parent);
             self.max_x = self.max_x.max(border.x + border.width + margin.right).max(ink_parent.x + ink_parent.width);
@@ -436,13 +445,15 @@ mod inner {
     }
 
     fn place_fragment(ctx: &mut LayoutCtx<'_>, fragment_id: FragmentId, x: f32, y: f32) {
-        let Some(fragment) = ctx.fragments.get_mut(fragment_id) else { return };
+        let Some(fragment) = ctx.fragments.get(fragment_id) else { return };
         let old = fragment.border_rect;
-        let ink = fragment.ink_overflow;
+        let ink = fragment.ink_overflow(ctx.fragments);
         let local_ink = if ink == old { PhysicalRect { x: 0.0, y: 0.0, width: old.width, height: old.height } } else { ink };
-        fragment.border_rect.x = x;
-        fragment.border_rect.y = y;
-        fragment.ink_overflow = local_ink;
+        if let Some(fragment) = ctx.fragments.get_mut(fragment_id) {
+            fragment.border_rect.x = x;
+            fragment.border_rect.y = y;
+        }
+        ctx.fragments.set_ink_overflow(fragment_id, local_ink);
     }
 
     fn edges_to_physical([top, right, bottom, left]: [f32; 4]) -> PhysicalEdges { PhysicalEdges { top, right, bottom, left } }
@@ -458,7 +469,7 @@ mod inner {
     mod tests {
         use super::*;
         use crate::box_tree::BoxTree;
-        use crate::fragment::{FragmentTree, LayoutCache};
+        use crate::fragment::{Fragment, FragmentTree, LayoutCache};
         use crate::geometry::WritingMode;
         use crate::style_extract::LengthPct;
         use wave_text::TextContext;
@@ -508,8 +519,9 @@ mod inner {
             let result = run(&tree, root, &viewport());
             let fragment = find(&result.fragments, result.root, root);
             rect(fragment, 300.0, 0.0, 200.0, 50.0);
-            close(fragment.margin.left, 300.0); close(fragment.margin.right, 300.0);
-            close(fragment.content_rect().width, 170.0);
+            let margin = fragment.margin(&result.fragments);
+            close(margin.left, 300.0); close(margin.right, 300.0);
+            close(fragment.content_rect(&result.fragments).width, 170.0);
 
             let mut tree = BoxTree::new();
             let root = alloc(&mut tree, None, BoxKind::Block, style! {
@@ -519,8 +531,8 @@ mod inner {
             let result = run(&tree, root, &viewport());
             let fragment = find(&result.fragments, result.root, root);
             rect(fragment, 20.0, 0.0, 770.0, 50.0);
-            close(fragment.content_rect().width, 740.0);
-            close(fragment.content_rect().height, 20.0);
+            close(fragment.content_rect(&result.fragments).width, 740.0);
+            close(fragment.content_rect(&result.fragments).height, 20.0);
         }
 
         #[test]

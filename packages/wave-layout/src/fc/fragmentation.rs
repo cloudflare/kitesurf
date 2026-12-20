@@ -287,8 +287,8 @@ fn page_slice(index: u32, y_start: f32, y_end: f32) -> PageSlice {
 mod tests {
     use super::{paginate_fragment_tree, FragmentationPlan};
     use crate::box_tree::{BoxKind, BoxTree};
-    use crate::fragment::{Fragment, FragmentPayload, FragmentTree};
-    use crate::geometry::{PhysicalEdges, PhysicalRect, PhysicalSize};
+    use crate::fragment::{FragmentInit, FragmentTree};
+    use crate::geometry::PhysicalRect;
     use crate::style_extract::{BoxStyle, BreakValue};
     use crate::{BoxId, FragmentId};
 
@@ -301,35 +301,14 @@ mod tests {
         }
     }
 
-    fn fragment(box_id: BoxId, y: f32, h: f32) -> Fragment {
+    fn fragment(box_id: BoxId, y: f32, h: f32) -> FragmentInit {
         let border_rect = PhysicalRect {
             width: 200.0,
             y,
             height: h,
             ..PhysicalRect::default()
         };
-        Fragment {
-            box_id,
-            node_id: None,
-            border_rect,
-            padding: PhysicalEdges::default(),
-            border: PhysicalEdges::default(),
-            margin: PhysicalEdges::default(),
-            ink_overflow: PhysicalRect::default(),
-            scroll_overflow: PhysicalSize::default(),
-            first_baseline: None,
-            last_baseline: None,
-            first_child: None,
-            last_child: None,
-            next_sibling: None,
-            parent: None,
-            z_index: None,
-            is_stacking_context: false,
-            is_positioned: false,
-            is_float: false,
-            clips_overflow: false,
-            payload: FragmentPayload::None,
-        }
+        FragmentInit::new(box_id, None, border_rect)
     }
 
     struct Doc(BoxTree, FragmentTree, (BoxId, FragmentId));

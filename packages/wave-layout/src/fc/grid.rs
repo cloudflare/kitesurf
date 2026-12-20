@@ -6,7 +6,7 @@
 
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition, SubgridTracks};
 use crate::fc::LayoutCtx;
-use crate::fragment::{DetailedGridInfo, Fragment, FragmentPayload};
+use crate::fragment::{DetailedGridInfo, FragmentInit, FragmentPayload};
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges,
     PhysicalRect, PhysicalSize, WritingMode,
@@ -283,35 +283,26 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         row_gutter: gap_r,
     });
     let is_oof = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
-    let root = ctx.fragments.alloc_fragment(Fragment {
-        box_id: id,
-        node_id: container.node_id,
-        border_rect: root_rect,
-        padding: pe(padding),
-        border: pe(border),
-        margin: pe(margin),
-        ink_overflow: root_rect,
-        scroll_overflow: PhysicalSize {
-            width: physical.width,
-            height: physical.height,
-        },
-        first_baseline: None,
-        last_baseline: None,
-        first_child: None,
-        last_child: None,
-        next_sibling: None,
-        parent: None,
-        z_index: style.z_index,
-        is_stacking_context: style.z_index.is_some()
-            || style.opacity < 1.0
-            || style.has_transform
-            || style.has_backdrop_filter,
-        is_positioned: style.position != PositionKind::Static,
-        is_float: style.float != crate::style_extract::FloatSide::None && !is_oof,
-        clips_overflow: style.overflow_x != crate::style_extract::OverflowMode::Visible
-            || style.overflow_y != crate::style_extract::OverflowMode::Visible,
-        payload: FragmentPayload::Grid(index),
-    });
+    let root = ctx.fragments.alloc_fragment(
+        FragmentInit::new(id, container.node_id, root_rect)
+            .padding(pe(padding))
+            .border(pe(border))
+            .margin(pe(margin))
+            .z_index(style.z_index)
+            .stacking_context(
+                style.z_index.is_some()
+                    || style.opacity < 1.0
+                    || style.has_transform
+                    || style.has_backdrop_filter,
+            )
+            .positioned(style.position != PositionKind::Static)
+            .float(style.float != crate::style_extract::FloatSide::None && !is_oof)
+            .clips_overflow(
+                style.overflow_x != crate::style_extract::OverflowMode::Visible
+                    || style.overflow_y != crate::style_extract::OverflowMode::Visible,
+            )
+            .payload(FragmentPayload::Grid(index)),
+    );
     route_oof(
         ctx,
         OofRouteInput {
@@ -413,28 +404,31 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         );
         ctx.fragments.append_child(root, child.id);
         if let Some(fragment) = ctx.fragments.get(child.id) {
-            ink = union(ink, fragment.ink_overflow);
-            max_x = max_x
-                .max(fragment.border_rect.x + fragment.border_rect.width + fragment.margin.right);
-            max_y = max_y
-                .max(fragment.border_rect.y + fragment.border_rect.height + fragment.margin.bottom);
+            let ink_overflow = fragment.ink_overflow(ctx.fragments);
+            let margin = fragment.margin(ctx.fragments);
+            ink = union(ink, ink_overflow);
+            max_x = max_x.max(fragment.border_rect.x + fragment.border_rect.width + margin.right);
+            max_y = max_y.max(fragment.border_rect.y + fragment.border_rect.height + margin.bottom);
             let baseline = fragment.border_rect.y
                 + fragment
-                    .first_baseline
+                    .first_baseline()
                     .unwrap_or(fragment.border_rect.height);
             first.get_or_insert(baseline);
             last = Some(baseline);
         }
     }
     if let Some(fragment) = ctx.fragments.get_mut(root) {
-        fragment.ink_overflow = ink;
-        fragment.scroll_overflow = PhysicalSize {
+        fragment.set_first_baseline(first);
+        fragment.set_last_baseline(last);
+    }
+    ctx.fragments.set_ink_overflow(root, ink);
+    ctx.fragments.set_scroll_overflow(
+        root,
+        PhysicalSize {
             width: max_x.max(root_rect.width),
             height: max_y.max(root_rect.height),
-        };
-        fragment.first_baseline = first;
-        fragment.last_baseline = last;
-    }
+        },
+    );
     root
 }
 
@@ -1353,11 +1347,12 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     cs.is_new_bfc = true;
     cs.subgrid_cols = sub_c;
     cs.subgrid_rows = sub_r;
+    cs.abs_block_y = parent.abs_block_y + y;
     let frag = ctx.layout_child(i.id, &cs, &mut ExclusionSpace::new());
     let baseline = ctx
         .fragments
         .get(frag)
-        .and_then(|f| f.first_baseline)
+        .and_then(|f| f.first_baseline())
         .unwrap_or(hb + ib);
     Some(Laid {
         id: frag,
@@ -1504,31 +1499,36 @@ fn place_fragment(ctx: &mut LayoutCtx<'_>, placement: FragmentPlacement) {
         return;
     };
     let old_rect = old.border_rect;
-    let old_ink = old.ink_overflow;
+    let old_ink = old.ink_overflow(ctx.fragments);
+    let old_scroll = old.scroll_overflow(ctx.fragments);
     let (dx, dy) = (target.x - old_rect.x, target.y - old_rect.y);
     if let Some(f) = ctx.fragments.get_mut(id) {
         f.border_rect = target;
-        f.padding = padding;
-        f.border = border;
-        f.margin = margin.to_physical(mode, dir);
-        f.ink_overflow = if old_ink == old_rect {
-            target
-        } else {
-            union(
-                target,
-                rect(
-                    old_ink.x + dx,
-                    old_ink.y + dy,
-                    old_ink.width,
-                    old_ink.height,
-                ),
-            )
-        };
-        f.scroll_overflow = PhysicalSize {
-            width: f.scroll_overflow.width.max(target.width),
-            height: f.scroll_overflow.height.max(target.height),
-        };
     }
+    ctx.fragments.set_padding(id, padding);
+    ctx.fragments.set_border(id, border);
+    ctx.fragments.set_margin(id, margin.to_physical(mode, dir));
+    let ink = if old_ink == old_rect {
+        target
+    } else {
+        union(
+            target,
+            rect(
+                old_ink.x + dx,
+                old_ink.y + dy,
+                old_ink.width,
+                old_ink.height,
+            ),
+        )
+    };
+    ctx.fragments.set_ink_overflow(id, ink);
+    ctx.fragments.set_scroll_overflow(
+        id,
+        PhysicalSize {
+            width: old_scroll.width.max(target.width),
+            height: old_scroll.height.max(target.height),
+        },
+    );
 }
 
 fn container_size(
@@ -1665,7 +1665,7 @@ fn union(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
 mod tests {
     use super::*;
     use crate::box_tree::{BoxKind, BoxTree};
-    use crate::fragment::{FragmentTree, LayoutCache};
+    use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LayoutCache};
     use crate::style_extract::{DisplayMode, LengthPct};
     use wave_text::TextContext;
 
@@ -1684,6 +1684,16 @@ mod tests {
     }
     fn space(w: f32, h: f32) -> ConstraintSpace {
         ConstraintSpace::for_viewport(w, h, WritingMode::HorizontalTb, Direction::Ltr, false)
+    }
+    fn text(t: &mut BoxTree, p: BoxId, value: &str, s: BoxStyle) {
+        let sid = t.push_style(s);
+        let id = t.alloc_synthetic_text(value.into(), sid);
+        t.append_child(p, id);
+    }
+    fn banded_space(w: f32, h: f32) -> ConstraintSpace {
+        let mut s = space(w, h);
+        s.keep_inline_band = (-2.0 * h, 3.0 * h);
+        s
     }
     fn layout(t: &BoxTree, id: BoxId, s: &ConstraintSpace) -> (FragmentTree, FragmentId) {
         let (mut text, mut fragments, mut cache) =
@@ -1707,10 +1717,10 @@ mod tests {
     }
     fn info(t: &FragmentTree, root: FragmentId) -> &DetailedGridInfo {
         let f = t.get(root).expect("grid fragment");
-        let FragmentPayload::Grid(i) = &f.payload else {
+        let FragmentPayload::Grid(i) = f.payload() else {
             panic!("missing grid payload")
         };
-        t.grid_info(*i).expect("grid data")
+        t.grid_info(i).expect("grid data")
     }
     fn close(a: f32, b: f32) {
         assert!((a - b).abs() < 1e-3, "expected {b}, got {a}");
@@ -1909,6 +1919,46 @@ mod tests {
     }
 
     #[test]
+    fn tall_grid_evicts_far_below_glyphs() {
+        let mut t = BoxTree::new();
+        let root = grid(
+            &mut t,
+            BoxStyle {
+                width: LengthPctAuto::Px(400.0),
+                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(400.0)]),
+                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(500.0); 10]),
+                ..BoxStyle::default()
+            },
+        );
+        let ids: Vec<BoxId> = (0..10)
+            .map(|_| {
+                let item = child(&mut t, root, BoxStyle::default());
+                text(
+                    &mut t,
+                    item,
+                    "hello world",
+                    BoxStyle {
+                        font_size: 16.0,
+                        ..BoxStyle::default()
+                    },
+                );
+                item
+            })
+            .collect();
+        let (f, r) = layout(&t, root, &banded_space(800.0, 800.0));
+        close(find(&f, r, ids[0]).border_rect.y, 0.0);
+        close(find(&f, r, ids[9]).border_rect.y, 4500.0);
+        assert!(matches!(
+            find(&f, r, ids[0]).payload(),
+            FragmentPayload::LineRange { .. }
+        ));
+        assert!(matches!(
+            find(&f, r, ids[9]).payload(),
+            FragmentPayload::EvictedInline { .. }
+        ));
+        assert!(!f.glyphs().is_empty());
+    }
+    #[test]
     fn detailed_grid_info_is_attached_to_fragment() {
         let mut t = BoxTree::new();
         let root = grid(
@@ -1921,7 +1971,7 @@ mod tests {
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         assert!(matches!(
-            &f.get(r).unwrap().payload,
+            f.get(r).unwrap().payload(),
             FragmentPayload::Grid(_)
         ));
         assert_eq!(info(&f, r).col_sizes, vec![35.0]);
