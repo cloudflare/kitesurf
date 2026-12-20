@@ -1533,7 +1533,7 @@ fn flush_vrs_blend_row<const FIXED: u8, const COARSE: bool>(
         } else {
             (false, i32x4_splat(0), 0u64, 0u64)
         };
-        if !COARSE && has_fixed && slot_fixed {
+        if has_fixed && slot_fixed {
             let alpha_mask = i32x4_splat(0xFF00_0000u32 as i32);
             if alpha_or == 0 {
                 let any_visible = if FIXED == FIXED_PREMULT {
@@ -1548,26 +1548,44 @@ fn flush_vrs_blend_row<const FIXED: u8, const COARSE: bool>(
             let src01 = i32x4_shuffle::<0, 0, 1, 1>(words_v, words_v);
             let src23 = i32x4_shuffle::<2, 2, 3, 3>(words_v, words_v);
             let alpha_or_v = i32x4_splat(alpha_or as i32);
-            let r1 = (ly + 1) & (TILE_SIZE as usize - 1);
-            let (color_rows, _) = cache.color.as_flattened_mut().as_chunks_mut::<128>();
-            let (crow0, crow1) = split_row_pair(color_rows, ly, r1);
-            let off = s * 32;
             let overwrite = matches!(
                 FIXED,
                 FIXED_SRC_ALPHA | FIXED_SRC_ALPHA_ONE_ALPHA | FIXED_PREMULT
             );
-            if overwrite && u32x4_all_true(u32x4_ge(words_v, alpha_mask)) {
-                let o01 = v128_or(src01, alpha_or_v);
-                let o23 = v128_or(src23, alpha_or_v);
-                store_color_chunk(crow0, off, o01);
-                store_color_chunk(crow0, off + 16, o23);
-                store_color_chunk(crow1, off, o01);
-                store_color_chunk(crow1, off + 16, o23);
+            let (color_rows, _) = cache.color.as_flattened_mut().as_chunks_mut::<128>();
+            if COARSE {
+                if let Some([crow0, crow1, crow2, crow3]) = color_rows.get_mut(ly..ly + 4) {
+                    let off = (lx + s * 4) * 4;
+                    if overwrite && u32x4_all_true(u32x4_ge(words_v, alpha_mask)) {
+                        let o01 = v128_or(src01, alpha_or_v);
+                        let o23 = v128_or(src23, alpha_or_v);
+                        store_color_chunk(crow0, off, o01);
+                        store_color_chunk(crow1, off, o01);
+                        store_color_chunk(crow2, off, o23);
+                        store_color_chunk(crow3, off, o23);
+                    } else {
+                        blend_fixed_vrs_chunk_rows::<FIXED>(crow0, crow1, off, src01, alpha_or_v);
+                        blend_fixed_vrs_chunk_rows::<FIXED>(crow2, crow3, off, src23, alpha_or_v);
+                    }
+                    continue;
+                }
             } else {
-                blend_fixed_vrs_chunk_rows::<FIXED>(crow0, crow1, off, src01, alpha_or_v);
-                blend_fixed_vrs_chunk_rows::<FIXED>(crow0, crow1, off + 16, src23, alpha_or_v);
+                let r1 = (ly + 1) & (TILE_SIZE as usize - 1);
+                let (crow0, crow1) = split_row_pair(color_rows, ly, r1);
+                let off = s * 32;
+                if overwrite && u32x4_all_true(u32x4_ge(words_v, alpha_mask)) {
+                    let o01 = v128_or(src01, alpha_or_v);
+                    let o23 = v128_or(src23, alpha_or_v);
+                    store_color_chunk(crow0, off, o01);
+                    store_color_chunk(crow0, off + 16, o23);
+                    store_color_chunk(crow1, off, o01);
+                    store_color_chunk(crow1, off + 16, o23);
+                } else {
+                    blend_fixed_vrs_chunk_rows::<FIXED>(crow0, crow1, off, src01, alpha_or_v);
+                    blend_fixed_vrs_chunk_rows::<FIXED>(crow0, crow1, off + 16, src23, alpha_or_v);
+                }
+                continue;
             }
-            continue;
         }
         for lane in 0..4usize {
             let (ox, oy) = if COARSE {
