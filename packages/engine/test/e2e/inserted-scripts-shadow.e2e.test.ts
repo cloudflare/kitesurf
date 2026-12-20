@@ -56,6 +56,19 @@ test("an external script removed before its fetch completes still runs", async (
   });
 });
 
+test("an inserted classic script parses a long leading-dot decimal", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><body><script>
+      var script = document.createElement("script");
+      script.textContent = "document.body.dataset.result = .12345678912345678;";
+      document.head.appendChild(script);
+    </script></body>`,
+  );
+
+  expect(await page.evaluate(() => document.body.dataset.result)).toBe("0.12345678912345678");
+});
+
 test("a script in a detached shadow root runs when its host connects, without currentScript", async ({
   page,
 }) => {
