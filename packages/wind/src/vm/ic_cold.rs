@@ -721,20 +721,14 @@ fn get_global_value(
     atom: crate::atom::Atom,
     instr_pc: u32,
 ) -> Result<Value, OpResult> {
-    match vm.global_binding(atom) {
-        Some(binding) if binding.defined => Ok(binding.value),
-        Some(_) => {
-            let name = vm.atoms.resolve(atom).unwrap_or("<global>").to_owned();
-            Err(exception::raise_error(
-                vm,
-                instr_pc,
-                JsError::new(
-                    ErrorKind::ReferenceError,
-                    format!("Cannot access '{name}' before initialization"),
-                ),
-            ))
+    let mut host = crate::DefaultHost;
+    match super::cold_ops::lookup_global(vm, &mut host, atom) {
+        Ok(super::cold_ops::GlobalLookup::Value(value)) => Ok(value),
+        Ok(super::cold_ops::GlobalLookup::Tdz) => {
+            let error = super::cold_ops::tdz_error(vm, atom);
+            Err(exception::raise_error(vm, instr_pc, error))
         }
-        None => {
+        Ok(super::cold_ops::GlobalLookup::Missing) => {
             let name = vm.atoms.resolve(atom).unwrap_or("<global>").to_owned();
             Err(exception::raise_error(
                 vm,
@@ -742,6 +736,7 @@ fn get_global_value(
                 JsError::new(ErrorKind::ReferenceError, format!("{name} is not defined")),
             ))
         }
+        Err(error) => Err(exception::raise_error(vm, instr_pc, error)),
     }
 }
 
@@ -786,6 +781,21 @@ pub(crate) fn set_elem_slow(
         .frames
         .last()
         .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT));
+    if super::cold_ops::is_global_object(vm, target) {
+        let atom = match super::ops::value_to_atom(vm, key) {
+            Ok(atom) => atom,
+            Err(error) => return exception::raise_error(vm, instr_pc, error),
+        };
+        return match property::set_property(vm, host, target, atom, value, strict) {
+            Ok(written) => {
+                if written {
+                    super::cold_ops::sync_global_write(vm, atom, value);
+                }
+                OpResult::Value(Value::TRUE)
+            }
+            Err(error) => exception::raise_error(vm, instr_pc, error),
+        };
+    }
     match property::set_element(vm, host, target, key, value, strict) {
         Ok(_) => OpResult::Value(Value::TRUE),
         Err(error) => exception::raise_error(vm, instr_pc, error),
@@ -836,6 +846,9 @@ pub(crate) fn set_prop_ic(
             _ => try_mono_set(vm, cache, id, header, value),
         };
         if hit {
+            if super::cold_ops::is_global_object(vm, target) {
+                super::cold_ops::sync_global_write(vm, cache.atom, value);
+            }
             return OpResult::Value(Value::TRUE);
         }
         let before_shape = header.shape;
@@ -845,13 +858,21 @@ pub(crate) fn set_prop_ic(
             Err(error) => return exception::raise_error(vm, instr_pc, error),
         };
         if result {
+            if super::cold_ops::is_global_object(vm, target) {
+                super::cold_ops::sync_global_write(vm, cache.atom, value);
+            }
             let fresh = load_ic(vm, chunk, ic_index).unwrap_or(cache);
             let _ = populate_set_ic(vm, chunk, ic_index, fresh, before_shape, before_inline, id);
         }
         return OpResult::Value(if result { Value::TRUE } else { Value::FALSE });
     }
     match property::set_property(vm, host, target, cache.atom, value, strict) {
-        Ok(true) => OpResult::Value(Value::TRUE),
+        Ok(true) => {
+            if super::cold_ops::is_global_object(vm, target) {
+                super::cold_ops::sync_global_write(vm, cache.atom, value);
+            }
+            OpResult::Value(Value::TRUE)
+        }
         Ok(false) => OpResult::Value(Value::FALSE),
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }

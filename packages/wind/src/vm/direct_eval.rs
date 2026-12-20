@@ -18,28 +18,216 @@ use super::{error_outcome, read_reg, set_dest, ExtArgs};
 
 const EVAL_SCOPE_MARKER: &str = "\u{1}ks-eval-scope|";
 
-pub(super) fn is_direct_eval_chunk(vm: &mut Vm) -> bool {
+/// Global writes from scripts and direct eval must mirror the global object.
+pub(super) fn is_direct_eval_chunk(_vm: &mut Vm) -> bool {
+    true
+}
+
+fn is_eval_chunk(vm: &mut Vm) -> bool {
     let atom_eval = vm.atoms.intern("eval");
-    let Some(chunk) = vm.frames.last().map(|frame| frame.chunk) else {
-        return false;
-    };
-    vm.chunks
-        .get(chunk)
+    vm.frames
+        .last()
+        .map(|frame| frame.chunk)
+        .and_then(|chunk| vm.chunks.get(chunk))
         .and_then(|entry| entry.as_resident())
         .is_some_and(|body| body.name == atom_eval)
 }
 
-pub(super) fn global_own_value(
+const LEXICAL_MARKER_BIT: u32 = 0x4000_0000;
+const GLOBAL_VAR_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::ENUMERABLE);
+
+fn lexical_marker(atom: Atom) -> Atom {
+    Atom::from_symbol(SymbolId(atom.0 | LEXICAL_MARKER_BIT))
+}
+
+fn is_lexical_global(vm: &Vm, atom: Atom) -> bool {
+    vm.global_index.contains_key(&lexical_marker(atom))
+}
+
+fn global_name(vm: &Vm, atom: Atom) -> String {
+    vm.atoms.resolve(atom).unwrap_or("<global>").to_owned()
+}
+
+pub(crate) fn tdz_error(vm: &Vm, atom: Atom) -> JsError {
+    let name = global_name(vm, atom);
+    JsError::new(
+        ErrorKind::ReferenceError,
+        format!("Cannot access '{name}' before initialization"),
+    )
+}
+
+fn not_defined_error(vm: &Vm, atom: Atom) -> JsError {
+    let name = global_name(vm, atom);
+    JsError::new(ErrorKind::ReferenceError, format!("{name} is not defined"))
+}
+
+pub(crate) enum GlobalLookup {
+    Value(Value),
+    Tdz,
+    Missing,
+}
+
+pub(crate) fn lookup_global(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     atom: Atom,
-) -> Option<Value> {
-    let global = vm.global_object?;
-    let key = property::atom_key_value(vm, atom);
-    let desc = property::get_own_property_desc(vm, host, Value::from_object(global), key)
-        .ok()
-        .flatten()?;
-    Some(desc.value.unwrap_or(Value::UNDEFINED))
+) -> Result<GlobalLookup, JsError> {
+    if let Some(binding) = vm.global_binding(atom) {
+        return Ok(if binding.defined {
+            GlobalLookup::Value(binding.value)
+        } else {
+            GlobalLookup::Tdz
+        });
+    }
+    if let Some(global) = vm.global_object {
+        let target = Value::from_object(global);
+        if property_cold::has_property_full(vm, host, target, atom)? {
+            let value = property::get_property(vm, host, target, atom)?;
+            return Ok(GlobalLookup::Value(value));
+        }
+    }
+    Ok(GlobalLookup::Missing)
+}
+
+pub(crate) fn is_global_object(vm: &Vm, value: Value) -> bool {
+    matches!((value.as_object(), vm.global_object), (Some(id), Some(global)) if id == global)
+}
+
+pub(crate) fn declare_global_lexical(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    atom: Atom,
+) -> Result<(), JsError> {
+    if let Some(global) = vm.global_object {
+        let target = Value::from_object(global);
+        let key = property::atom_key_value(vm, atom);
+        if let Some(desc) = property::get_own_property_desc(vm, host, target, key)?
+            && desc.configurable == Some(false)
+        {
+            let name = global_name(vm, atom);
+            return Err(JsError::new(
+                ErrorKind::SyntaxError,
+                format!("Identifier '{name}' has already been declared"),
+            ));
+        }
+    }
+    let marker = lexical_marker(atom);
+    if vm.global_binding(marker).is_none() {
+        vm.declare_global(marker, Value::UNDEFINED, true);
+    }
+    if !vm
+        .global_binding(atom)
+        .is_some_and(|binding| binding.defined)
+    {
+        vm.declare_global(atom, Value::EMPTY, false);
+    }
+    Ok(())
+}
+
+pub(crate) fn declare_global_var(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    atom: Atom,
+) -> Result<(), JsError> {
+    if is_lexical_global(vm, atom) {
+        return Ok(());
+    }
+    if vm
+        .global_binding(atom)
+        .is_some_and(|binding| binding.defined)
+    {
+        return Ok(());
+    }
+    let mut value = Value::UNDEFINED;
+    if let Some(global) = vm.global_object {
+        let target = Value::from_object(global);
+        let key = property::atom_key_value(vm, atom);
+        if let Some(desc) = property::get_own_property_desc(vm, host, target, key)? {
+            value = desc.value.unwrap_or(Value::UNDEFINED);
+        } else {
+            if !vm.heap.header(global).is_extensible() {
+                return Err(JsError::new(
+                    ErrorKind::TypeError,
+                    "cannot define global property",
+                ));
+            }
+            let flags = if is_eval_chunk(vm) {
+                PropertyFlags::DEFAULT
+            } else {
+                GLOBAL_VAR_FLAGS
+            };
+            if !property_cold::define_data_property(
+                vm,
+                host,
+                global,
+                atom,
+                Value::UNDEFINED,
+                flags,
+            )? {
+                return Err(JsError::new(
+                    ErrorKind::TypeError,
+                    "cannot define global property",
+                ));
+            }
+        }
+    }
+    vm.declare_global(atom, value, true);
+    Ok(())
+}
+
+pub(crate) fn assign_global_identifier(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    atom: Atom,
+    value: Value,
+    strict: bool,
+) -> Result<bool, JsError> {
+    if is_lexical_global(vm, atom) {
+        vm.declare_global(atom, value, true);
+        return Ok(true);
+    }
+    let has_binding = vm.global_binding(atom).is_some();
+    let Some(global) = vm.global_object else {
+        if strict && !has_binding {
+            return Err(not_defined_error(vm, atom));
+        }
+        vm.declare_global(atom, value, true);
+        return Ok(true);
+    };
+    let target = Value::from_object(global);
+    let has_property = property_cold::has_property_full(vm, host, target, atom)?;
+    if strict && !has_binding && !has_property {
+        return Err(not_defined_error(vm, atom));
+    }
+    let written = property::set_property(vm, host, target, atom, value, strict)?;
+    if written {
+        vm.declare_global(atom, value, true);
+    }
+    Ok(written)
+}
+
+pub(crate) fn sync_global_write(vm: &mut Vm, atom: Atom, value: Value) {
+    if !is_lexical_global(vm, atom) {
+        vm.declare_global(atom, value, true);
+    }
+}
+
+pub(crate) fn clear_global_identifier(vm: &mut Vm, atom: Atom) {
+    if is_lexical_global(vm, atom) {
+        return;
+    }
+    let Some(slot) = vm.global_index.remove(&atom) else {
+        return;
+    };
+    let index = slot as usize;
+    if index >= vm.globals.len() {
+        return;
+    }
+    vm.globals.swap_remove(index);
+    if index < vm.globals.len() {
+        let moved = vm.globals[index].atom;
+        vm.global_index.insert(moved, slot);
+    }
 }
 
 pub(super) fn write_global_object(
@@ -48,21 +236,7 @@ pub(super) fn write_global_object(
     atom: Atom,
     value: Value,
 ) -> bool {
-    let Some(global) = vm.global_object else {
-        return false;
-    };
-    let target = Value::from_object(global);
-    let key = property::atom_key_value(vm, atom);
-    let exists = property::get_own_property_desc(vm, host, target, key)
-        .ok()
-        .flatten()
-        .is_some();
-    if exists {
-        property::set_property(vm, host, target, atom, value, false).unwrap_or(false)
-    } else {
-        property_cold::define_data_property(vm, host, global, atom, value, PropertyFlags::DEFAULT)
-            .unwrap_or(false)
-    }
+    assign_global_identifier(vm, host, atom, value, false).unwrap_or(false)
 }
 
 fn is_intrinsic_eval(vm: &Vm, value: Value) -> bool {
@@ -357,4 +531,87 @@ pub(super) fn create_arguments_object(
     let id = vm.rooted_alloc_object(SlabClass::Class3, header);
     vm.exit_roots(root);
     Ok(Value::from_object(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::error::ErrorKind;
+    use crate::eval_fresh;
+
+    #[test]
+    fn global_object_properties_resolve_as_identifiers() {
+        assert_eq!(
+            eval_fresh("this.foo = 42; foo").expect("this property"),
+            "42"
+        );
+        assert_eq!(
+            eval_fresh("globalThis.bar = 7; bar").expect("globalThis property"),
+            "7"
+        );
+        assert_eq!(
+            eval_fresh("this.p = 1; this.p = 2; p").expect("updated property"),
+            "2"
+        );
+        assert_eq!(
+            eval_fresh("Object.defineProperty(globalThis, 'g', { get() { return 7; } }); g")
+                .expect("global getter"),
+            "7"
+        );
+    }
+
+    #[test]
+    fn missing_globals_and_tdz_still_throw() {
+        let missing = eval_fresh("bar").expect_err("undeclared global");
+        assert_eq!(missing.kind, ErrorKind::ReferenceError);
+        assert!(missing.message.contains("bar is not defined"));
+        assert_eq!(
+            eval_fresh("typeof bar").expect("typeof undeclared"),
+            "undefined"
+        );
+        let tdz = eval_fresh("x; let x = 1;").expect_err("global tdz");
+        assert_eq!(tdz.kind, ErrorKind::ReferenceError);
+        assert!(tdz.message.contains("before initialization"));
+    }
+
+    #[test]
+    fn global_declarations_and_deletion_stay_in_sync() {
+        assert_eq!(eval_fresh("var v = 3; this.v").expect("var property"), "3");
+        assert_eq!(
+            eval_fresh("var v = 3; [delete this.v, v].join()").expect("var delete"),
+            "false,3"
+        );
+        assert_eq!(eval_fresh("q = 5; this.q").expect("sloppy property"), "5");
+        assert_eq!(
+            eval_fresh("this.q = 5; delete globalThis.q; typeof q").expect("delete property"),
+            "undefined"
+        );
+        let deleted = eval_fresh("this.q = 5; delete globalThis.q; q").expect_err("deleted global");
+        assert_eq!(deleted.kind, ErrorKind::ReferenceError);
+        assert_eq!(
+            eval_fresh("let shadow = 4; [shadow, this.hasOwnProperty('shadow')].join()")
+                .expect("lexical shadow"),
+            "4,false"
+        );
+        assert_eq!(
+            eval_fresh("with ({}) { w = 8; } w").expect("with sloppy global"),
+            "8"
+        );
+    }
+
+    #[test]
+    fn global_declaration_restrictions() {
+        let restricted = eval_fresh("let undefined;").expect_err("restricted lexical");
+        assert_eq!(restricted.kind, ErrorKind::SyntaxError);
+        let sealed = eval_fresh("Object.preventExtensions(this); eval('var nope;');")
+            .expect_err("non-extensible global var");
+        assert_eq!(sealed.kind, ErrorKind::TypeError);
+        assert_eq!(
+            eval_fresh(
+                "eval('var ev = 1;'); \
+                 [ev, Object.getOwnPropertyDescriptor(this, 'ev').configurable].join()"
+            )
+            .expect("eval var configurable"),
+            "1,true"
+        );
+    }
 }

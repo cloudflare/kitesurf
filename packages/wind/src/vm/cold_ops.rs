@@ -25,6 +25,11 @@ mod direct_eval;
 #[path = "with_env.rs"]
 mod with_env;
 
+pub(super) use direct_eval::{
+    GlobalLookup, clear_global_identifier, is_global_object, lookup_global, sync_global_write,
+    tdz_error,
+};
+
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 
 fn private_atom(atom: Atom) -> Atom {
@@ -419,22 +424,17 @@ fn run_ext(
                 Ok(atom) => atom,
                 Err(error) => return error_outcome(vm, instr_pc, error),
             };
-            let text = match vm.global_binding(atom) {
-                Some(binding) if binding.defined => ops::typeof_value(vm, binding.value),
-                Some(_) => {
-                    return error_outcome(
-                        vm,
-                        instr_pc,
-                        JsError::new(
-                            ErrorKind::ReferenceError,
-                            "Cannot access before initialization",
-                        ),
-                    );
+            let text = match direct_eval::lookup_global(vm, host, atom) {
+                Ok(GlobalLookup::Value(value)) => ops::typeof_value(vm, value),
+                Ok(GlobalLookup::Tdz) => {
+                    let error = direct_eval::tdz_error(vm, atom);
+                    return error_outcome(vm, instr_pc, error);
                 }
-                None => {
+                Ok(GlobalLookup::Missing) => {
                     let id = vm.heap.strings.intern_latin1(b"undefined");
                     Value::from_string(id)
                 }
+                Err(error) => return error_outcome(vm, instr_pc, error),
             };
             set_dest(vm, base + usize::from(args.reg0()), text);
             ExtOutcome::Continue
@@ -502,6 +502,9 @@ fn run_ext(
             };
             match property::delete_property(vm, host, target, atom) {
                 Ok(result) => {
+                    if result && is_global_object(vm, target) {
+                        clear_global_identifier(vm, atom);
+                    }
                     set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
                     ExtOutcome::Continue
                 }
@@ -511,12 +514,29 @@ fn run_ext(
         ExtOp::DeleteElem => {
             let target = read_reg(vm, base, args.b0());
             let key = read_reg(vm, base, args.b1());
-            match property::delete_index(vm, host, target, key) {
-                Ok(result) => {
-                    set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
-                    ExtOutcome::Continue
+            if is_global_object(vm, target) {
+                let atom = match ops::value_to_atom(vm, key) {
+                    Ok(atom) => atom,
+                    Err(error) => return error_outcome(vm, instr_pc, error),
+                };
+                match property::delete_property(vm, host, target, atom) {
+                    Ok(result) => {
+                        if result {
+                            clear_global_identifier(vm, atom);
+                        }
+                        set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
+                        ExtOutcome::Continue
+                    }
+                    Err(error) => error_outcome(vm, instr_pc, error),
                 }
-                Err(error) => error_outcome(vm, instr_pc, error),
+            } else {
+                match property::delete_index(vm, host, target, key) {
+                    Ok(result) => {
+                        set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
+                        ExtOutcome::Continue
+                    }
+                    Err(error) => error_outcome(vm, instr_pc, error),
+                }
             }
         }
         ExtOp::SetGlobalIc => {
@@ -533,19 +553,10 @@ fn run_ext(
                 .frames
                 .last()
                 .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT));
-            if strict && vm.global_binding(atom).is_none() {
-                let name = vm.atoms.resolve(atom).unwrap_or("<global>").to_owned();
-                return error_outcome(
-                    vm,
-                    instr_pc,
-                    JsError::new(ErrorKind::ReferenceError, format!("{name} is not defined")),
-                );
+            match direct_eval::assign_global_identifier(vm, host, atom, value, strict) {
+                Ok(_) => ExtOutcome::Continue,
+                Err(error) => error_outcome(vm, instr_pc, error),
             }
-            vm.declare_global(atom, value, true);
-            if direct_eval::is_direct_eval_chunk(vm) {
-                let _ = direct_eval::write_global_object(vm, host, atom, value);
-            }
-            ExtOutcome::Continue
         }
         ExtOp::DeclareGlobalVar | ExtOp::DeclareGlobalLex => {
             let chunk = match top_chunk(vm) {
@@ -556,29 +567,13 @@ fn run_ext(
                 Ok(atom) => atom,
                 Err(error) => return error_outcome(vm, instr_pc, error),
             };
-            let defined = op == ExtOp::DeclareGlobalVar;
-            let missing = vm.global_binding(atom).is_none()
-                || (defined && vm.global_binding(atom).is_some_and(|b| !b.defined));
-            if missing {
-                let direct = direct_eval::is_direct_eval_chunk(vm);
-                let existing = if defined && direct {
-                    direct_eval::global_own_value(vm, host, atom)
-                } else {
-                    None
-                };
-                let value = existing.unwrap_or(Value::UNDEFINED);
-                vm.declare_global(atom, value, defined);
-                if defined
-                    && direct
-                    && existing.is_none()
-                    && !direct_eval::write_global_object(vm, host, atom, value)
-                {
-                    return error_outcome(
-                        vm,
-                        instr_pc,
-                        JsError::new(ErrorKind::TypeError, "cannot define global property"),
-                    );
-                }
+            let declared = if op == ExtOp::DeclareGlobalLex {
+                direct_eval::declare_global_lexical(vm, host, atom)
+            } else {
+                direct_eval::declare_global_var(vm, host, atom)
+            };
+            if let Err(error) = declared {
+                return error_outcome(vm, instr_pc, error);
             }
             ExtOutcome::Continue
         }
