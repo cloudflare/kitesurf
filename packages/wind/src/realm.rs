@@ -252,11 +252,7 @@ mod tests {
     #[cfg(not(feature = "gc_zeal"))]
     #[test]
     fn core_boa_cases_have_exact_output_parity() {
-        let path = format!(
-            "{}/../../scripts/hotpath/boa-cases.mjs",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let text = std::fs::read_to_string(path).expect("cases");
+        let text = include_str!("../../../scripts/hotpath/boa-cases.mjs");
         let specs = [
             ("numeric", "const numericSource = `", "12171917"),
             ("crypto", "const cryptoSource = `", "759605511"),
@@ -269,9 +265,9 @@ mod tests {
         ];
         for (name, marker, expected) in specs {
             let source = if name == "compile" {
-                compile_case_source(&text).expect("compile case")
+                compile_case_source(text).expect("compile case")
             } else {
-                extract_template(&text, marker).expect("case source")
+                extract_template(text, marker).expect("case source")
             };
             let got = crate::eval_fresh(&source).unwrap_or_else(|error| {
                 panic!("boa.{name} failed: {error}");

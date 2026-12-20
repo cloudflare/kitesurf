@@ -1,4 +1,4 @@
-load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@crates_wind//:defs.bzl", "aliases", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 load("//bazel:executors.bzl", "RUST")
@@ -37,9 +37,11 @@ rust_test(
         proc_macro = True,
         proc_macro_dev = True,
     ),
-    crate_features = ["annex-b"],
+    compile_data = ["//scripts/hotpath:boa-cases.mjs"],
+    crate_features = ["annex-b", "temporal"],
     crate_name = "wind",
     crate_root = "src/lib.rs",
+    data = ["//scripts/hotpath:boa-cases.mjs"],
     edition = "2024",
     exec_properties = RUST,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
@@ -57,9 +59,11 @@ rust_test(
         proc_macro = True,
         proc_macro_dev = True,
     ),
-    crate_features = ["annex-b", "gc_zeal"],
+    compile_data = ["//scripts/hotpath:boa-cases.mjs"],
+    crate_features = ["annex-b", "gc_zeal", "temporal"],
     crate_name = "wind",
     crate_root = "src/lib.rs",
+    data = ["//scripts/hotpath:boa-cases.mjs"],
     edition = "2024",
     exec_properties = RUST,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),

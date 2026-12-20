@@ -180,6 +180,11 @@ cargo_workspaces.workspace(
     members = {"packages/core": "//packages/core:Cargo.toml"},
 )
 cargo_workspaces.workspace(
+    name = "cargo_ws_wind",
+    lockfile = "//:Cargo.lock",
+    members = {"packages/wind": "//packages/wind:Cargo.toml"},
+)
+cargo_workspaces.workspace(
     name = "cargo_ws_renderer",
     lockfile = "//:Cargo.lock",
     members = {"packages/renderer-core": "//packages/renderer-core:Cargo.toml"},
@@ -217,6 +222,7 @@ use_repo(
     "cargo_vendor",
     "cargo_ws_memprof",
     "cargo_ws_core",
+    "cargo_ws_wind",
     "cargo_ws_renderer",
     "cargo_ws_scene_host",
     "cargo_ws_wasm_bindgen",
@@ -228,6 +234,14 @@ crate.from_cargo(
     cargo_lockfile = "@cargo_ws_core//:Cargo.lock",
     host_tools = "@rust_tools",
     manifests = ["@cargo_ws_core//:Cargo.toml"],
+    skip_cargo_lockfile_overwrite = True,
+    supported_platform_triples = RUST_HOST_TRIPLES + ["wasm32-unknown-unknown"],
+)
+crate.from_cargo(
+    name = "crates_wind",
+    cargo_lockfile = "@cargo_ws_wind//:Cargo.lock",
+    host_tools = "@rust_tools",
+    manifests = ["@cargo_ws_wind//:Cargo.toml"],
     skip_cargo_lockfile_overwrite = True,
     supported_platform_triples = RUST_HOST_TRIPLES + ["wasm32-unknown-unknown"],
 )
@@ -359,6 +373,7 @@ use_repo(
     "crates_rust_check",
     "crates_scene_host",
     "crates_wasm_bindgen",
+    "crates_wind",
 )
 use_repo(
     crate,
