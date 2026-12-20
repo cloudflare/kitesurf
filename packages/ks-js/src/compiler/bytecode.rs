@@ -1,0 +1,540 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Frozen fixed-width 32-bit register bytecode ISA, chunks, and inline caches.
+
+use crate::atom::Atom;
+use crate::error::Span;
+use crate::value::{ChunkId, ShapeId, Value};
+
+/// The 39 hot opcodes plus `Ext` (40 arms total) for the `run_u32` `br_table`.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Opcode {
+    Mov = 0,
+    LoadConst = 1,
+    LoadSmi = 2,
+    LoadPrim = 3,
+    Add = 4,
+    Sub = 5,
+    Mul = 6,
+    Div = 7,
+    Mod = 8,
+    AddIntImm = 9,
+    BitAnd = 10,
+    BitOr = 11,
+    BitXor = 12,
+    Shl = 13,
+    Shr = 14,
+    Ushr = 15,
+    Neg = 16,
+    Not = 17,
+    StrictEq = 18,
+    Lt = 19,
+    Le = 20,
+    Jmp = 21,
+    JmpIfFalse = 22,
+    JmpIfTrue = 23,
+    LtJmpFalse = 24,
+    LeJmpFalse = 25,
+    EqJmpFalse = 26,
+    GetPropIc = 27,
+    SetPropIc = 28,
+    GetElem = 29,
+    SetElem = 30,
+    GetGlobalIc = 31,
+    GetUpval = 32,
+    SetUpval = 33,
+    Call = 34,
+    CallMethodIc = 35,
+    Construct = 36,
+    Return = 37,
+    NewObject = 38,
+    Ext = 39,
+}
+
+impl Opcode {
+    /// Total number of hot dispatch arms in `run_u32`.
+    pub const COUNT: usize = 40;
+
+    /// Decodes the opcode byte from a 32-bit instruction word.
+    #[inline]
+    pub const fn from_u8(byte: u8) -> Self {
+        match byte {
+            0 => Self::Mov,
+            1 => Self::LoadConst,
+            2 => Self::LoadSmi,
+            3 => Self::LoadPrim,
+            4 => Self::Add,
+            5 => Self::Sub,
+            6 => Self::Mul,
+            7 => Self::Div,
+            8 => Self::Mod,
+            9 => Self::AddIntImm,
+            10 => Self::BitAnd,
+            11 => Self::BitOr,
+            12 => Self::BitXor,
+            13 => Self::Shl,
+            14 => Self::Shr,
+            15 => Self::Ushr,
+            16 => Self::Neg,
+            17 => Self::Not,
+            18 => Self::StrictEq,
+            19 => Self::Lt,
+            20 => Self::Le,
+            21 => Self::Jmp,
+            22 => Self::JmpIfFalse,
+            23 => Self::JmpIfTrue,
+            24 => Self::LtJmpFalse,
+            25 => Self::LeJmpFalse,
+            26 => Self::EqJmpFalse,
+            27 => Self::GetPropIc,
+            28 => Self::SetPropIc,
+            29 => Self::GetElem,
+            30 => Self::SetElem,
+            31 => Self::GetGlobalIc,
+            32 => Self::GetUpval,
+            33 => Self::SetUpval,
+            34 => Self::Call,
+            35 => Self::CallMethodIc,
+            36 => Self::Construct,
+            37 => Self::Return,
+            38 => Self::NewObject,
+            _ => Self::Ext,
+        }
+    }
+}
+
+/// Cold/extended sub-opcodes dispatched through `Opcode::Ext`.
+#[repr(u16)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExtOp {
+    Nop = 0,
+    Pow = 1,
+    BitNot = 2,
+    Pos = 3,
+    TypeOf = 4,
+    TypeOfGlobal = 5,
+    Eq = 6,
+    NotEq = 7,
+    StrictNotEq = 8,
+    Gt = 9,
+    Ge = 10,
+    In = 11,
+    InstanceOf = 12,
+    DeleteProp = 13,
+    DeleteElem = 14,
+    SetGlobalIc = 15,
+    DeclareGlobalVar = 16,
+    DeclareGlobalLex = 17,
+    NewClosure = 18,
+    NewArray = 19,
+    NewArrayWithSpread = 20,
+    NewRegExp = 21,
+    Throw = 22,
+    CheckTdz = 23,
+    CloseUpvals = 24,
+    GetIter = 25,
+    IterNext = 26,
+    IterClose = 27,
+    ForInStart = 28,
+    ForInNext = 29,
+    DefineDataProp = 30,
+    DefineGetter = 31,
+    DefineSetter = 32,
+    DefineComputedProp = 33,
+    SetProto = 34,
+    CopyDataProps = 35,
+    CreateClass = 36,
+    GetSuperProp = 37,
+    SetSuperProp = 38,
+    SuperConstruct = 39,
+    GetPrivate = 40,
+    SetPrivate = 41,
+    HasPrivate = 42,
+    CallSpread = 43,
+    ConstructSpread = 44,
+    CallDirectEval = 45,
+    PushWith = 46,
+    PopWith = 47,
+    Yield = 48,
+    YieldStar = 49,
+    Await = 50,
+    GetNewTarget = 51,
+    GetImportMeta = 52,
+    DynamicImport = 53,
+    CreateArguments = 54,
+    RestParams = 55,
+    Debugger = 56,
+    JmpIfNullish = 57,
+    JmpIfNotNullish = 58,
+    ToPropertyKey = 59,
+    ToObject = 60,
+    TemplateConcat = 61,
+}
+
+/// Immediate operand tags for `Opcode::LoadPrim`.
+#[repr(u16)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PrimKind {
+    Undefined = 0,
+    Null = 1,
+    False = 2,
+    True = 3,
+    Empty = 4,
+    This = 5,
+}
+
+/// Encodes `[op:8][a:8][b:8][c:8]`.
+#[inline]
+pub const fn encode_abc(op: Opcode, a: u8, b: u8, c: u8) -> u32 {
+    (op as u32) | ((a as u32) << 8) | ((b as u32) << 16) | ((c as u32) << 24)
+}
+
+/// Encodes `[op:8][a:8][bx:16]`.
+#[inline]
+pub const fn encode_abx(op: Opcode, a: u8, bx: u16) -> u32 {
+    (op as u32) | ((a as u32) << 8) | ((bx as u32) << 16)
+}
+
+/// Encodes `[op:8][a:8][b:8][imm:i8]`.
+#[inline]
+pub const fn encode_abci(op: Opcode, a: u8, b: u8, imm: i8) -> u32 {
+    encode_abc(op, a, b, imm as u8)
+}
+
+/// Encodes `[op:8][sjx:i24]` signed relative jump.
+#[inline]
+pub const fn encode_sjx(op: Opcode, delta: i32) -> u32 {
+    (op as u32) | (((delta as u32) & 0x00FF_FFFF) << 8)
+}
+
+/// Decodes opcode byte from instruction word.
+#[inline]
+pub const fn decode_op(word: u32) -> Opcode {
+    Opcode::from_u8(word as u8)
+}
+
+/// Decodes operand `a` (`u8`).
+#[inline]
+pub const fn decode_a(word: u32) -> u8 {
+    (word >> 8) as u8
+}
+
+/// Decodes operand `b` (`u8`).
+#[inline]
+pub const fn decode_b(word: u32) -> u8 {
+    (word >> 16) as u8
+}
+
+/// Decodes operand `c` (`u8`).
+#[inline]
+pub const fn decode_c(word: u32) -> u8 {
+    (word >> 24) as u8
+}
+
+/// Decodes operand `imm` (`i8`) from `ABCi`.
+#[inline]
+pub const fn decode_imm8(word: u32) -> i8 {
+    (word >> 24) as u8 as i8
+}
+
+/// Decodes operand `bx` (`u16`) from `ABx`.
+#[inline]
+pub const fn decode_bx(word: u32) -> u16 {
+    (word >> 16) as u16
+}
+
+/// Decodes signed 16-bit operand `sbx` from `ABx`.
+#[inline]
+pub const fn decode_sbx(word: u32) -> i16 {
+    (word >> 16) as u16 as i16
+}
+
+/// Decodes signed 24-bit jump delta from `sJx`.
+#[inline]
+pub const fn decode_sjx(word: u32) -> i32 {
+    (word as i32) >> 8
+}
+
+/// Parameterized CacheIR-style IC entry kinds.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum IcKind {
+    #[default]
+    Uninitialized = 0,
+    OwnInline = 1,
+    OwnOverflow = 2,
+    ProtoConst = 3,
+    TransitionInline = 4,
+    ArrayLength = 5,
+    StringLength = 6,
+    HostDirect = 7,
+    Polymorphic = 8,
+    Megamorphic = 9,
+}
+
+/// 16-byte power-of-2 inline cache slot (zero STLF stalls).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct InlineCache {
+    pub atom: Atom,
+    pub shape: ShapeId,
+    pub slot_or_pic: u32,
+    pub aux: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<InlineCache>() == 16);
+
+impl InlineCache {
+    /// Creates an uninitialized IC slot for `atom`.
+    #[inline]
+    pub const fn new(atom: Atom) -> Self {
+        Self {
+            atom,
+            shape: ShapeId::EMPTY,
+            slot_or_pic: 0,
+            aux: 0,
+        }
+    }
+
+    /// Returns the `IcKind` stored in the low byte of `aux`.
+    #[inline]
+    pub const fn kind(&self) -> IcKind {
+        match (self.aux & 0xFF) as u8 {
+            1 => IcKind::OwnInline,
+            2 => IcKind::OwnOverflow,
+            3 => IcKind::ProtoConst,
+            4 => IcKind::TransitionInline,
+            5 => IcKind::ArrayLength,
+            6 => IcKind::StringLength,
+            7 => IcKind::HostDirect,
+            8 => IcKind::Polymorphic,
+            9 => IcKind::Megamorphic,
+            _ => IcKind::Uninitialized,
+        }
+    }
+
+    /// Packs `kind` (low 8 bits) and `meta` (upper 24 bits) into `aux`.
+    #[inline]
+    pub const fn pack_aux(kind: IcKind, meta: u32) -> u32 {
+        (kind as u32) | (meta << 8)
+    }
+
+    /// Extracts the upper 24-bit metadata field from `aux`.
+    #[inline]
+    pub const fn aux_meta(&self) -> u32 {
+        self.aux >> 8
+    }
+}
+
+/// Single entry inside an 8-entry polymorphic inline cache bucket.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PicEntry {
+    pub shape: ShapeId,
+    pub slot_or_target: u32,
+    pub aux: u32,
+    pub cached_val: Value,
+}
+
+/// Fixed 8-entry polymorphic inline cache table.
+#[derive(Clone, Debug)]
+pub struct PicTable {
+    pub len: u8,
+    pub entries: [PicEntry; 8],
+}
+
+impl Default for PicTable {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            entries: [PicEntry {
+                shape: ShapeId::EMPTY,
+                slot_or_target: 0,
+                aux: 0,
+                cached_val: Value::UNDEFINED,
+            }; 8],
+        }
+    }
+}
+
+/// Upvalue capture descriptor resolved by scope analysis.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UpvalueDesc {
+    pub is_local: bool,
+    pub index: u16,
+}
+
+/// Zero-cost exception handler table entry for `try`/`catch`/`finally`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExceptionHandler {
+    pub try_start: u32,
+    pub try_end: u32,
+    pub handler_pc: u32,
+    pub catch_reg: u8,
+    pub is_finally: bool,
+}
+
+/// Function kind flags stored on `ChunkBody`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ChunkFlags(pub u16);
+
+impl ChunkFlags {
+    pub const STRICT: u16 = 1 << 0;
+    pub const ARROW: u16 = 1 << 1;
+    pub const GENERATOR: u16 = 1 << 2;
+    pub const ASYNC: u16 = 1 << 3;
+    pub const CONSTRUCTOR: u16 = 1 << 4;
+    pub const DERIVED_CTOR: u16 = 1 << 5;
+    pub const HAS_DYNAMIC_ENV: u16 = 1 << 6;
+    pub const NEEDS_ARGUMENTS: u16 = 1 << 7;
+
+    /// Returns `true` when `flag` is set.
+    #[inline]
+    pub const fn has(self, flag: u16) -> bool {
+        (self.0 & flag) != 0
+    }
+}
+
+/// Compiled bytecode payload for a script, module, or function.
+#[derive(Clone, Debug)]
+pub struct ChunkBody {
+    pub name: Atom,
+    pub flags: ChunkFlags,
+    pub param_count: u16,
+    pub max_regs: u16,
+    pub code: Vec<u32>,
+    pub consts: Vec<Value>,
+    pub atoms: Vec<Atom>,
+    pub ics: Vec<InlineCache>,
+    pub pics: Vec<PicTable>,
+    pub upvalues: Vec<UpvalueDesc>,
+    pub handlers: Vec<ExceptionHandler>,
+    pub child_chunks: Vec<ChunkId>,
+    pub spans: Vec<Span>,
+    pub source_span: Span,
+    pub expected_slots: u8,
+    pub ctor_samples: u8,
+}
+
+impl Default for ChunkBody {
+    fn default() -> Self {
+        Self {
+            name: Atom::INVALID,
+            flags: ChunkFlags(0),
+            param_count: 0,
+            max_regs: 1,
+            code: Vec::new(),
+            consts: Vec::new(),
+            atoms: Vec::new(),
+            ics: Vec::new(),
+            pics: Vec::new(),
+            upvalues: Vec::new(),
+            handlers: Vec::new(),
+            child_chunks: Vec::new(),
+            spans: Vec::new(),
+            source_span: Span::default(),
+            expected_slots: 0,
+            ctor_samples: 0,
+        }
+    }
+}
+
+/// Metadata for a bytecode chunk evicted to `CodeStore`.
+#[derive(Clone, Debug)]
+pub struct SwappedChunk {
+    pub key: u64,
+    pub byte_len: u32,
+    pub crc32: u32,
+}
+
+/// Resident or swapped storage state (illegal mixed states unrepresentable).
+#[derive(Clone, Debug)]
+pub enum ChunkStorage {
+    Resident(Box<ChunkBody>),
+    Swapped(SwappedChunk),
+}
+
+/// Arena slot holding a compiled chunk and its active frame pin count.
+#[derive(Clone, Debug)]
+pub struct Chunk {
+    pub active_frames: u32,
+    pub storage: ChunkStorage,
+}
+
+impl Chunk {
+    /// Wraps a resident `ChunkBody`.
+    pub fn resident(body: ChunkBody) -> Self {
+        Self {
+            active_frames: 0,
+            storage: ChunkStorage::Resident(Box::new(body)),
+        }
+    }
+
+    /// Returns a shared reference if the chunk is resident.
+    #[inline]
+    pub fn as_resident(&self) -> Option<&ChunkBody> {
+        match &self.storage {
+            ChunkStorage::Resident(body) => Some(body),
+            ChunkStorage::Swapped(_) => None,
+        }
+    }
+
+    /// Returns a mutable reference if the chunk is resident.
+    #[inline]
+    pub fn as_resident_mut(&mut self) -> Option<&mut ChunkBody> {
+        match &mut self.storage {
+            ChunkStorage::Resident(body) => Some(body),
+            ChunkStorage::Swapped(_) => None,
+        }
+    }
+}
+
+/// Owned arena of compiled chunks indexed by 1-based `ChunkId`.
+#[derive(Clone, Debug, Default)]
+pub struct ChunkArena {
+    chunks: Vec<Chunk>,
+}
+
+impl ChunkArena {
+    /// Creates an empty chunk arena.
+    pub fn new() -> Self {
+        Self { chunks: Vec::new() }
+    }
+
+    /// Inserts a resident `ChunkBody` and returns its `ChunkId`.
+    pub fn push(&mut self, body: ChunkBody) -> ChunkId {
+        let id = ChunkId(
+            core::num::NonZeroU32::new((self.chunks.len() as u32) + 1)
+                .expect("chunk arena overflow"),
+        );
+        self.chunks.push(Chunk::resident(body));
+        id
+    }
+
+    /// Returns a shared reference to `id`.
+    #[inline]
+    pub fn get(&self, id: ChunkId) -> Option<&Chunk> {
+        self.chunks.get((id.0.get() - 1) as usize)
+    }
+
+    /// Returns a mutable reference to `id`.
+    #[inline]
+    pub fn get_mut(&mut self, id: ChunkId) -> Option<&mut Chunk> {
+        self.chunks.get_mut((id.0.get() - 1) as usize)
+    }
+
+    /// Returns the total number of chunks.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Returns `true` when empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+}
