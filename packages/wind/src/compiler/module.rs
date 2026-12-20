@@ -686,7 +686,10 @@ impl<'a> Compiler<'a> {
                 let text = self.strings.to_lossy_string(id);
                 Some(self.atoms.intern(&text))
             }
-            PropKey::Number(n) => Some(self.atoms.intern(&format!("{}", n))),
+            PropKey::Number(n) => {
+                let text = crate::builtins::number_ops::number_to_string(n, 10);
+                Some(self.atoms.intern(&text))
+            }
             PropKey::Computed(_) => None,
         })
     }
@@ -703,6 +706,7 @@ impl<'a> Compiler<'a> {
             let key_reg = self.alloc_temp(span)?;
             let value_reg = self.alloc_temp(span)?;
             self.compile_expr_to(key_expr, key_reg)?;
+            self.emit_ext(ExtOp::ToPropertyKey, key_reg as u16, key_reg as u32, span);
             self.compile_expr_to(value, value_reg)?;
             let payload = obj as u32 | ((key_reg as u32) << 8) | ((value_reg as u32) << 16);
             self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
@@ -744,14 +748,19 @@ impl<'a> Compiler<'a> {
             let mark = self.temp_mark();
             let key_reg = self.alloc_temp(span)?;
             self.compile_expr_to(key_expr, key_reg)?;
-            let kind_bits = computed_property_kind(kind);
-            let payload = obj as u32
-                | ((key_reg as u32) << 8)
-                | ((value_reg as u32) << 16)
-                | (kind_bits << 24);
-            self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
+            let result = if matches!(kind, MethodKind::Get | MethodKind::Set) {
+                self.js_define_accessor_property(obj, key_reg, kind, value_reg, true, span)
+            } else {
+                let kind_bits = computed_property_kind(kind);
+                let payload = obj as u32
+                    | ((key_reg as u32) << 8)
+                    | ((value_reg as u32) << 16)
+                    | (kind_bits << 24);
+                self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
+                Ok(())
+            };
             self.free_temps(mark);
-            return Ok(());
+            return result;
         }
         let atom = self
             .prop_key_atom(key)?
@@ -932,3 +941,46 @@ pub(crate) const COMPUTED_FROZEN_DATA: u32 = 3;
 mod fold;
 pub(crate) use fold::{Folded, folded_number_i8};
 use fold::{apply_binary_const, const_number, regexp_flag_units, to_int32};
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn computed_accessors_install_descriptors() {
+        let src = r#"(() => {
+          const sym = Symbol("s"); const k = "key"; let got = 0;
+          const o = {
+            get [Symbol.iterator]() { return 7; },
+            get [k]() { return 1; }, set [k](v) { got = v; },
+            get plain() { return 2; }, [sym]: 3
+          };
+          const iter = Object.getOwnPropertyDescriptor(o, Symbol.iterator);
+          const desc = Object.getOwnPropertyDescriptor(o, k);
+          const plain = Object.getOwnPropertyDescriptor(o, "plain");
+          const data = Object.getOwnPropertyDescriptor(o, sym);
+          o.key = 9;
+          return [typeof iter.get, iter.get(), iter.enumerable, iter.configurable,
+                  typeof desc.get, typeof desc.set, desc.enumerable, desc.configurable,
+                  o.key, got, typeof plain.get, data.value, data.writable].join("|");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(src).expect("object accessor"),
+            "function|7|true|true|function|function|true|true|1|9|function|3|true"
+        );
+    }
+
+    #[test]
+    fn class_computed_accessors_are_non_enumerable() {
+        let src = r#"(() => {
+          const sym = Symbol("s");
+          class C { get [sym]() { return 4; } set [sym](v) { this.v = v; } }
+          const d = Object.getOwnPropertyDescriptor(C.prototype, sym);
+          const c = new C(); c[sym] = 5;
+          return [typeof d.get, typeof d.set, c[sym], c.v, d.enumerable, d.configurable,
+                  Object.getOwnPropertyDescriptor(C, sym)].join("|");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(src).expect("class accessor"),
+            "function|function|4|5|false|true|"
+        );
+    }
+}

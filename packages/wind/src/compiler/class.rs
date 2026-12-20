@@ -783,22 +783,43 @@ impl<'a> Compiler<'a> {
         value: u8,
         span: Span,
     ) -> Result<(), JsError> {
+        let accessor = matches!(kind, MethodKind::Get | MethodKind::Set);
         match key {
             FieldKey::Computed(atom) => {
                 let key_reg = self.local_binding_reg(atom)?;
+                if accessor {
+                    return self
+                        .js_define_accessor_property(obj, key_reg, kind, value, false, span);
+                }
                 let payload = obj as u32 | ((key_reg as u32) << 8) | ((value as u32) << 16);
                 self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
+            }
+            FieldKey::Literal(key @ PropKey::Private(_)) if accessor => {
+                let atom = self.key_atom(key)?;
+                let atom_idx = self.chunk_atom_idx(atom)?;
+                let payload = obj as u32 | ((value as u32) << 8) | ((atom_idx as u32) << 16);
+                let op = if kind == MethodKind::Get {
+                    ExtOp::DefineGetter
+                } else {
+                    ExtOp::DefineSetter
+                };
+                self.emit_ext(op, 0, payload, span);
+            }
+            FieldKey::Literal(key) if accessor => {
+                let mark = self.temp_mark();
+                let atom = self.key_atom(key)?;
+                let key_reg = self.alloc_temp(span)?;
+                let result = self.emit_atom_key_const(atom, key_reg, span).and_then(|_| {
+                    self.js_define_accessor_property(obj, key_reg, kind, value, false, span)
+                });
+                self.free_temps(mark);
+                result?;
             }
             FieldKey::Literal(key) => {
                 let atom = self.key_atom(key)?;
                 let atom_idx = self.chunk_atom_idx(atom)?;
                 let payload = obj as u32 | ((value as u32) << 8) | ((atom_idx as u32) << 16);
-                let op = match kind {
-                    MethodKind::Get => ExtOp::DefineGetter,
-                    MethodKind::Set => ExtOp::DefineSetter,
-                    _ => ExtOp::DefineDataProp,
-                };
-                self.emit_ext(op, 0, payload, span);
+                self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
             }
         }
         Ok(())
@@ -855,13 +876,15 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn js_define_data_property(
+    fn js_define_property(
         &mut self,
         target: u8,
         key_reg: u8,
-        value: u8,
+        value_field: Option<(&str, u8)>,
+        attrs: (Option<bool>, bool, bool),
         span: Span,
     ) -> Result<(), JsError> {
+        let (writable, enumerable, configurable) = attrs;
         let mark = self.temp_mark();
         let object_atom = self.atoms.intern("Object");
         let object_idx = self.chunk_atom_idx(object_atom)?;
@@ -875,16 +898,19 @@ impl<'a> Compiler<'a> {
         self.emit_abc(Opcode::GetPropIc, callee_reg, object_reg, slot, span);
         let desc_reg = self.alloc_temp(span)?;
         self.emit_abx(Opcode::NewObject, desc_reg, 0, span);
-        let desc_mark = self.temp_mark();
-        let val_tmp = self.alloc_temp(span)?;
-        self.emit_mov(val_tmp, value, span);
-        self.define_data_prop_atom(desc_reg, val_tmp, "value", span)?;
-        let bool_tmp = self.alloc_temp(span)?;
-        self.emit_bool(true, bool_tmp, span);
-        self.define_data_prop_atom(desc_reg, bool_tmp, "writable", span)?;
-        self.define_data_prop_atom(desc_reg, bool_tmp, "enumerable", span)?;
-        self.define_data_prop_atom(desc_reg, bool_tmp, "configurable", span)?;
-        self.free_temps(desc_mark);
+        if let Some((name, value)) = value_field {
+            self.define_data_prop_atom(desc_reg, value, name, span)?;
+        }
+        let truth = self.alloc_temp(span)?;
+        self.emit_bool(true, truth, span);
+        let falsity = self.alloc_temp(span)?;
+        self.emit_bool(false, falsity, span);
+        let flag = |on: bool| if on { truth } else { falsity };
+        if let Some(on) = writable {
+            self.define_data_prop_atom(desc_reg, flag(on), "writable", span)?;
+        }
+        self.define_data_prop_atom(desc_reg, flag(enumerable), "enumerable", span)?;
+        self.define_data_prop_atom(desc_reg, flag(configurable), "configurable", span)?;
         let win = self.alloc_temps(5, span)?;
         self.emit_mov(win, callee_reg, span);
         self.emit_undefined(win + 1, span);
@@ -896,11 +922,53 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    fn js_define_data_property(
+        &mut self,
+        target: u8,
+        key_reg: u8,
+        value: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        self.js_define_property(
+            target,
+            key_reg,
+            Some(("value", value)),
+            (Some(true), true, true),
+            span,
+        )
+    }
+
+    pub(crate) fn js_define_accessor_property(
+        &mut self,
+        target: u8,
+        key_reg: u8,
+        kind: MethodKind,
+        value: u8,
+        enumerable: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let field = if kind == MethodKind::Set {
+            "set"
+        } else {
+            "get"
+        };
+        self.js_define_property(
+            target,
+            key_reg,
+            Some((field, value)),
+            (None, enumerable, true),
+            span,
+        )
+    }
+
     fn key_atom(&mut self, key: PropKey) -> Result<Atom, JsError> {
         match key {
             PropKey::Ident(atom) => Ok(atom),
             PropKey::Private(atom) => Ok(private_atom(atom)),
-            PropKey::Number(n) => Ok(self.atoms.intern(&format!("{}", n))),
+            PropKey::Number(n) => {
+                let text = crate::builtins::number_ops::number_to_string(n, 10);
+                Ok(self.atoms.intern(&text))
+            }
             PropKey::String(id) => {
                 let text = self.strings.to_lossy_string(id);
                 Ok(self.atoms.intern(&text))
