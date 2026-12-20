@@ -440,24 +440,6 @@ impl<'a> Compiler<'a> {
         result
     }
 
-    pub(crate) fn compile_child_constructor(
-        &mut self,
-        fn_id: FnId,
-        parent: usize,
-        extra_flags: u16,
-        fields: &[(PropKey, ExprId)],
-    ) -> Result<ChunkId, JsError> {
-        let saved = std::mem::take(&mut self.pending_instance_fields);
-        self.pending_instance_fields = fields.to_vec();
-        let result = self.compile_function_chunk(fn_id, parent, extra_flags);
-        self.pending_instance_fields = saved;
-        if result.is_err() {
-            self.funcs.truncate(parent + 1);
-            self.cur = parent;
-        }
-        result
-    }
-
     pub(crate) fn compile_child_empty_constructor(
         &mut self,
         parent: usize,

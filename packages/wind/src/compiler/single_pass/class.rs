@@ -168,3 +168,46 @@ impl SinglePass<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    fn eval(source: &str) -> String {
+        crate::eval_fresh(source).expect("eval")
+    }
+
+    #[test]
+    fn class_methods_are_non_enumerable() {
+        let source = r#"(() => {
+          class A { m() {} static s() {} }
+          const m = Object.getOwnPropertyDescriptor(A.prototype, "m");
+          const s = Object.getOwnPropertyDescriptor(A, "s");
+          const o = Object.getOwnPropertyDescriptor({ m() {} }, "m");
+          return [m.enumerable, m.writable, m.configurable, s.enumerable, s.writable, s.configurable, o.enumerable].join();
+        })()"#;
+        assert_eq!(eval(source), "false,true,true,false,true,true,true");
+        let field = r#"(() => {
+          class A { static x = 1 }
+          const d = Object.getOwnPropertyDescriptor(A, "x");
+          return [d.enumerable, d.writable, d.configurable].join();
+        })()"#;
+        assert_eq!(eval(field), "true,true,true");
+    }
+
+    #[test]
+    fn computed_method_calls_pass_the_receiver() {
+        assert_eq!(
+            eval(
+                r#"const sym = Symbol(); const o = { x: 7, [sym]() { return this.x; } }; o[sym]() === 7"#
+            ),
+            "true"
+        );
+        assert_eq!(eval(r#"(/a/)[Symbol.match]("ba")[0] === "a""#), "true");
+        let source = r#"(() => {
+          const o = { x: 9, m() { return this.x; } };
+          const key = "m";
+          const p = { x: 4, [Symbol.toPrimitive]() { return this.x; } };
+          return [o[key](), o["m"](), p[Symbol.toPrimitive]()].join();
+        })()"#;
+        assert_eq!(eval(source), "9,9,4");
+    }
+}

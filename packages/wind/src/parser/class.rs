@@ -237,6 +237,7 @@ impl Parser<'_> {
         accessor: Option<MethodKind>,
         state: &mut ClassElementState,
     ) -> Result<ClassElementAst, JsError> {
+        self.reject_private_constructor(key)?;
         if !self.at_punct(Punct::LParen) {
             return Err(JsError::syntax("Expected '('", self.cur.span));
         }
@@ -306,6 +307,7 @@ impl Parser<'_> {
         is_accessor: bool,
         state: &mut ClassElementState,
     ) -> Result<ClassElementAst, JsError> {
+        self.reject_private_constructor(key)?;
         if self.key_is_name(key, "constructor") {
             return Err(JsError::syntax(
                 "Classes may not have a field named 'constructor'",
@@ -421,6 +423,18 @@ impl Parser<'_> {
             PropKey::String(id) => self.arena.strings.eq_ascii(id, name),
             _ => false,
         }
+    }
+
+    fn reject_private_constructor(&self, key: PropKey) -> Result<(), JsError> {
+        if let PropKey::Private(atom) = key
+            && self.atom_is(atom, "constructor")
+        {
+            return Err(JsError::syntax(
+                "Classes may not have a private element named '#constructor'",
+                self.cur.span,
+            ));
+        }
+        Ok(())
     }
 }
 
