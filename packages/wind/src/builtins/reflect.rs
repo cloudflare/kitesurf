@@ -15,9 +15,12 @@ use crate::vm::{Vm, delete_property, get_own_property_desc, set_property};
 use super::proxy;
 use super::proxy::{
     call_function, construct_function, create_list_from_array_like, from_property_descriptor,
-    index_to_key, is_callable_value, is_compatible_descriptor, is_constructor_value, key_to_atom,
+    index_to_key, is_callable_value, is_compatible_descriptor, is_constructor_value,
     merge_descriptor, to_property_descriptor,
 };
+pub(crate) fn key_to_atom(vm: &mut Vm, key: Value) -> R<Atom> {
+    super::object::property_key_atom(vm, key)
+}
 use super::{FALSE, R, TRUE, arg, fresh_object, make_array_owned, method, sval, with_roots};
 
 fn type_error(message: &str) -> JsError {
@@ -866,6 +869,11 @@ pub fn install_reflect_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         "setPrototypeOf",
         reflect_set_prototype_of,
     );
+    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
+    let tag = sval(vm, "Reflect");
+    vm.root_temp(tag);
+    let _ = super::object::define_data(vm, id, tag_atom, tag, PropertyFlags::CONFIGURABLE);
+    super::object::install_stdlib_tags(vm, host);
     let atom = vm.atoms.intern("Reflect");
     vm.declare_global(atom, reflect, true);
     vm.exit_roots(base);
@@ -888,7 +896,7 @@ mod tests {
     fn reflect_methods_cover_all_thirteen_operations_on_ordinary_objects() {
         let source = r#"
 var proto = {}; var o = { a: 1 }; var ok = true; ok = ok && Reflect.getPrototypeOf(o) !== proto; ok = ok && Reflect.setPrototypeOf(o, proto) === true && Reflect.getPrototypeOf(o) === proto; ok = ok && Reflect.get(o, "a") === 1; ok = ok && Reflect.set(o, "b", 2) === true && Reflect.get(o, "b") === 2; ok = ok && Reflect.has(o, "a") === true && Reflect.has(o, "z") === false; ok = ok && Reflect.deleteProperty(o, "b") === true && Reflect.has(o, "b") === false; ok = ok && Reflect.defineProperty(o, "c", { value: 3, writable: true, enumerable: true, configurable: true }) === true; var d = Reflect.getOwnPropertyDescriptor(o, "c"); ok = ok && d.value === 3 && d.writable === true && d.enumerable === true && d.configurable === true; ok = ok && Reflect.getOwnPropertyDescriptor(o, "missing") === undefined; ok = ok && Reflect.isExtensible(o) === true; ok = ok && Reflect.preventExtensions(o) === true && Reflect.isExtensible(o) === false; ok = ok && Reflect.set(o, "fresh", 8) === false; ok = ok && Reflect.ownKeys(o).join(",") === "a,c"; ok = ok && Reflect.apply(function(a, b) { return a + b; }, null, [2, 4]) === 6; var C = function(x) { this.x = x; }; var instance = Reflect.construct(C, [9]); ok = ok && Reflect.get(instance, "x") === 9;
-ok && typeof Reflect.set === "function" && Reflect.ownKeys(Reflect).length === 13 ? "ok" : "fail";
+ok && typeof Reflect.set === "function" && Reflect.ownKeys(Reflect).length === 14 ? "ok" : "fail";
 "#; assert_eq!(eval(source), "ok");
     }
     #[test]

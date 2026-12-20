@@ -77,6 +77,10 @@ fn eval(realm: &mut Realm, host: &mut ObjectHost, source: &str) -> String {
     realm.vm.heap.strings.to_rust_string_lossy(id)
 }
 
+fn run(source: &str) -> String {
+    crate::eval_fresh(source).unwrap_or_else(|error| panic!("eval failed: {error}\n{source}"))
+}
+
 #[test]
 fn object_builtins_route_host_keys_and_descriptors() {
     let mut realm = Realm::new().expect("realm");
@@ -166,4 +170,264 @@ fn object_builtins_route_proxy_traps() {
         (host.own_keys_calls, host.desc_calls, host.get_calls),
         (0, 0, 0)
     );
+}
+
+#[test]
+fn to_property_descriptor_rejects_invalid_descriptors_and_accepts_callable_proxies() {
+    let source = r#"
+function throws(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } }
+var ok = throws(function() { Object.defineProperty({}, "x", 1); });
+ok = ok && throws(function() { Object.defineProperty({}, "x", "desc"); });
+ok = ok && throws(function() { Object.defineProperty({}, "x", { value: 1, get: function() {} }); });
+ok = ok && throws(function() { Object.defineProperty({}, "x", { value: 1, set: function() {} }); });
+ok = ok && throws(function() { Object.defineProperty({}, "x", { get: 1 }); });
+ok = ok && throws(function() { Object.defineProperty({}, "x", { set: {} }); });
+var target = function() { return 7; };
+var getter = new Proxy(target, { apply: function(t, th, a) { return t.apply(th, a); } });
+var obj = {};
+Object.defineProperty(obj, "p", { get: getter, configurable: true });
+ok = ok && obj.p === 7;
+var order = [];
+var proxyDesc = new Proxy({ value: 3, enumerable: false, configurable: false }, {
+  has: function(t, k) { order.push("has:" + String(k)); return k in t; },
+  get: function(t, k) { order.push("get:" + String(k)); return t[k]; }
+});
+var o2 = {};
+Object.defineProperty(o2, "q", proxyDesc);
+ok = ok && o2.q === 3 && !Object.keys(o2).length && order.indexOf("has:enumerable") < order.indexOf("get:enumerable");
+ok ? "ok" : "fail";
+"#;
+    assert_eq!(run(source), "ok");
+}
+
+#[test]
+fn define_property_enforces_non_configurable_invariants_and_preserves_attributes() {
+    let source = r#"
+function throws(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } }
+var obj = {};
+Object.defineProperty(obj, "writable", { value: 1, writable: true, configurable: false });
+Object.defineProperty(obj, "writable", { value: 2 });
+var desc = Object.getOwnPropertyDescriptor(obj, "writable");
+var ok = desc.value === 2 && desc.writable === true && !desc.enumerable && !desc.configurable;
+Object.defineProperty(obj, "locked", { value: "abc", writable: false, configurable: false });
+Object.defineProperty(obj, "locked", { value: "abc" });
+ok = ok && obj.locked === "abc";
+ok = ok && throws(function() { Object.defineProperty(obj, "locked", { value: "xyz" }); });
+ok = ok && throws(function() { Object.defineProperty(obj, "locked", { writable: true }); });
+var getter = function() { return 1; };
+Object.defineProperty(obj, "acc", { get: getter, configurable: false });
+Object.defineProperty(obj, "acc", {});
+Object.defineProperty(obj, "acc", { get: getter });
+ok = ok && obj.acc === 1 && throws(function() { Object.defineProperty(obj, "acc", { get: function() { return 2; } }); });
+ok = ok && throws(function() { Object.defineProperty(obj, "acc", { enumerable: true }); });
+var conv = {};
+Object.defineProperty(conv, "x", { value: 1, writable: true, configurable: true });
+Object.defineProperty(conv, "x", { get: function() { return 9; } });
+ok = ok && conv.x === 9 && Object.getOwnPropertyDescriptor(conv, "x").writable === undefined;
+Object.defineProperty(conv, "x", { value: 4, writable: false });
+desc = Object.getOwnPropertyDescriptor(conv, "x");
+ok = ok && desc.value === 4 && desc.writable === false && desc.configurable === true;
+var noop = {};
+Object.defineProperty(noop, "e", { enumerable: false });
+Object.defineProperty(noop, "e", {});
+desc = Object.getOwnPropertyDescriptor(noop, "e");
+ok = ok && desc.writable === false && desc.configurable === false && desc.enumerable === false;
+ok ? "ok" : "fail";
+"#;
+    assert_eq!(run(source), "ok");
+}
+
+#[test]
+fn array_length_and_index_definitions_follow_spec_basics() {
+    let source = r#"
+function throws(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } }
+var a = [0, 1, 2];
+Object.defineProperty(a, "length", { value: 2 });
+var ok = a.length === 2 && !a.hasOwnProperty("2") && a[1] === 1;
+Object.defineProperty(a, "length", { value: 4 });
+ok = ok && a.length === 4 && !a.hasOwnProperty("3");
+Object.defineProperty(a, "3", { value: 9, writable: true, enumerable: true, configurable: true });
+ok = ok && a[3] === 9 && a.length === 4;
+var b = [];
+Object.defineProperty(b, "1", { value: 10, writable: true, enumerable: true, configurable: true });
+Object.defineProperty(b, "2", { value: 11, writable: true, enumerable: true, configurable: true });
+ok = ok && b.length === 3 && b[1] === 10 && b[2] === 11 && Object.keys(b).join(",") === "1,2";
+Object.defineProperty(b, "length", { writable: false });
+ok = ok && Object.getOwnPropertyDescriptor(b, "length").writable === false;
+ok = ok && throws(function() { Object.defineProperty(b, "length", { value: 1 }); });
+ok = ok && throws(function() { Object.defineProperty(b, "3", { value: 1 }); });
+ok = ok && b.length === 3 && b[2] === 11;
+var c = [];
+var bad = false;
+try { Object.defineProperty(c, "length", { value: -1 }); } catch (e) { bad = e instanceof RangeError; }
+ok = ok && bad && c.length === 0;
+var blocked = [0, 1];
+Object.defineProperty(blocked, "1", { value: 1, configurable: false });
+ok = ok && throws(function() { Object.defineProperty(blocked, "length", { value: 1 }); });
+ok = ok && blocked.length === 2;
+ok ? "ok" : "fail";
+"#;
+    assert_eq!(run(source), "ok");
+}
+
+#[test]
+fn freeze_seal_and_integrity_checks_handle_dense_elements_accessors_and_proxies() {
+    let source = r#"
+function throws(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } }
+var arr = [1, 2];
+Object.seal(arr);
+var ok = Object.isSealed(arr) && !Object.isFrozen(arr) && !Object.isExtensible(arr);
+var frozen = Object.freeze([1, 2]);
+ok = ok && Object.isFrozen(frozen) && Object.isSealed(frozen) && !Object.getOwnPropertyDescriptor(frozen, "length").writable;
+var obj = {};
+Object.defineProperty(obj, "acc", { get: function() { return 4; }, configurable: true });
+Object.freeze(obj);
+var desc = Object.getOwnPropertyDescriptor(obj, "acc");
+ok = ok && Object.isFrozen(obj) && desc.configurable === false && typeof desc.get === "function" && obj.acc === 4;
+var calls = [];
+var target = { a: 1 };
+var proxy = new Proxy(target, {
+  preventExtensions: function(t) { calls.push("prevent"); Object.preventExtensions(t); return true; },
+  ownKeys: function(t) { calls.push("keys"); return Reflect.ownKeys(t); },
+  getOwnPropertyDescriptor: function(t, k) { calls.push("gopd:" + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+  defineProperty: function(t, k, d) { calls.push("define:" + String(k) + ":" + d.configurable + ":" + d.writable); return Reflect.defineProperty(t, k, d); }
+});
+Object.seal(proxy);
+ok = ok && calls.join(",") === "prevent,keys,define:a:false:undefined";
+ok = ok && Object.isSealed(proxy) && Object.getOwnPropertyDescriptor(target, "a").configurable === false;
+var target2 = { b: 1 };
+var order = [];
+var proxy2 = new Proxy(target2, {
+  getOwnPropertyDescriptor: function(t, k) { order.push(String(k)); return Reflect.getOwnPropertyDescriptor(t, k); }
+});
+Object.freeze(proxy2);
+ok = ok && order.join(",") === "b" && Object.isFrozen(proxy2);
+var badProxy = new Proxy({}, { preventExtensions: function() { return false; } });
+ok = ok && throws(function() { Object.freeze(badProxy); }) && throws(function() { Object.seal(badProxy); });
+ok ? "ok" : "fail";
+"#;
+    assert_eq!(run(source), "ok");
+}
+
+#[test]
+fn define_properties_create_and_descriptor_collection_cover_proxies_and_primitives() {
+    let source = r#"
+function throws(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } }
+var obj = {};
+Object.defineProperties(obj, { a: { value: 1, enumerable: true }, b: { get: function() { return 2; }, enumerable: true } });
+var ok = obj.a === 1 && obj.b === 2 && Object.keys(obj).join(",") === "a,b";
+var first = Object.create({ inherited: true }, true);
+ok = ok && Object.getPrototypeOf(first).inherited === true && Object.getOwnPropertyNames(first).length === 0;
+first = Object.create({ p: 1 }, 42);
+ok = ok && Object.getOwnPropertyNames(first).length === 0;
+var seen = [];
+var props = new Proxy({ hidden: { value: 1, enumerable: false }, shown: { value: 2, enumerable: true } }, {
+  ownKeys: function(t) { return ["hidden", "shown"]; },
+  getOwnPropertyDescriptor: function(t, k) { seen.push(String(k)); return Object.getOwnPropertyDescriptor(t, k); }
+});
+var out = {};
+Object.defineProperties(out, props);
+ok = ok && out.shown === 2 && out.hidden === 1 && !Object.getOwnPropertyDescriptor(out, "hidden").enumerable && seen.join(",") === "hidden,shown";
+var prim = Object.getOwnPropertyDescriptors("ab");
+ok = ok && Object.keys(prim).join(",") === "0,1,length" && prim.length.value === 2 && prim[0].value === "a" && prim[0].configurable === false;
+ok = ok && Object.keys(Object.getOwnPropertyDescriptors(7)).length === 0;
+var descriptors = Object.getOwnPropertyDescriptors({ a: 1, b: 2 });
+ok = ok && Object.keys(descriptors).join(",") === "a,b" && descriptors.a.value === 1;
+ok = ok && !throws(function() { Object.defineProperties({}, false); });
+ok ? "ok" : "fail";
+"#;
+    assert_eq!(run(source), "ok");
+}
+
+#[test]
+fn enumeration_and_group_by_observe_mutation_and_iterator_keys() {
+    let source = r#"
+var log = [];
+var obj = {
+  a: "A",
+  get b() { log.push("get:b"); Object.defineProperty(this, "c", { enumerable: false }); return "B"; },
+  c: "C"
+};
+var values = Object.values(obj);
+var ok = values.join(",") === "A,B" && log.join(",") === "get:b";
+var removed = { a: 1, get b() { delete this.c; return 2; }, c: 3 };
+ok = ok && Object.entries(removed).length === 2 && !removed.hasOwnProperty("c");
+var proxyLog = "";
+var source = { a: 0, b: 0 };
+var proxy = new Proxy(source, {
+  ownKeys: function() { proxyLog += "|ownKeys"; return ["a", "b"]; },
+  getOwnPropertyDescriptor: function(t, k) { proxyLog += "|gopd:" + k; return Object.getOwnPropertyDescriptor(t, k); },
+  get: function(t, k) { proxyLog += "|get:" + k; return t[k]; }
+});
+Object.entries(proxy);
+ok = ok && proxyLog === "|ownKeys|gopd:a|get:a|gopd:b|get:b";
+var grouped = Object.groupBy([1, "1", { toString: function() { return 1; } }], function(v) { return v; });
+ok = ok && Object.keys(grouped).join(",") === "1" && grouped[1].length === 3;
+var groupedLengths = Object.groupBy(["hello", "test", "world"], function(s) { return s.length; });
+ok = ok && Object.keys(groupedLengths).join(",") === "4,5" && groupedLengths[5].join(",") === "hello,world";
+var groupedString = Object.groupBy("🥰💩🙏😈", function(c) { return c < "🙏" ? "before" : "after"; });
+ok = ok && Object.keys(groupedString).join(",") === "after,before" && groupedString.before.length === 2 && groupedString.after.length === 2;
+ok = ok && Object.keys(Object.groupBy([1], function() { return 2; })).join(",") === "2";
+ok ? "ok" : "fail";
+"#;
+    assert_eq!(run(source), "ok");
+}
+
+#[test]
+fn legacy_accessors_and_to_string_tags_work_without_regressions() {
+    let source = r#"
+function throws(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } }
+var ok = true;
+var obj = {};
+var getter = function() { return 11; };
+ok = obj.__defineGetter__("x", getter) === undefined;
+var desc = Object.getOwnPropertyDescriptor(obj, "x");
+ok = ok && desc.get === getter && desc.set === undefined && desc.enumerable === true && desc.configurable === true && obj.x === 11;
+obj.__defineSetter__("x", function(v) { obj.saved = v; });
+obj.x = 5;
+ok = ok && obj.saved === 5 && obj.__lookupGetter__("x") === getter && typeof obj.__lookupSetter__("x") === "function";
+var child = Object.create(obj);
+ok = ok && child.__lookupGetter__("x") === getter && child.__lookupGetter__("missing") === undefined;
+ok = ok && throws(function() { obj.__defineGetter__("bad", 1); });
+ok = ok && throws(function() { Object.prototype.__defineGetter__.call(null, "x", getter); });
+var locked = Object.defineProperty({}, "locked", { value: 1, configurable: false });
+ok = ok && throws(function() { locked.__defineGetter__("locked", getter); });
+var tagTarget = Boolean.prototype;
+tagTarget[Symbol.toStringTag] = "Custom";
+ok = ok && Object.prototype.toString.call(true) === "[object Custom]" && Object.prototype.toString.call(Boolean.prototype) === "[object Custom]";
+delete tagTarget[Symbol.toStringTag];
+ok = ok && Object.prototype.toString.call(true) === "[object Boolean]";
+var gen = function*() {};
+ok = ok && Object.prototype.toString.call(gen) === "[object GeneratorFunction]" && Object.prototype.toString.call(gen()) === "[object Generator]";
+var fnProxy = new Proxy(function() {}, {});
+ok = ok && Object.prototype.toString.call(fnProxy) === "[object Function]";
+var arrProxy = new Proxy([], {});
+ok = ok && Object.prototype.toString.call(arrProxy) === "[object Array]";
+ok = ok && Object.prototype.toString.call(Reflect) === "[object Reflect]";
+ok ? "ok" : "fail";
+"#;
+    assert_eq!(run(source), "ok");
+}
+
+#[test]
+fn ordinary_behavior_negative_controls_are_unchanged() {
+    let source = r#"
+var ok = Object.is("foo", String("foo")) && !Object.is(0, -0) && Object.is(NaN, NaN);
+var proto = {};
+var o = Object.create(proto);
+o.a = 1;
+ok = ok && Object.getPrototypeOf(o) === proto && Object.keys(o).join(",") === "a";
+var assigned = Object.assign({}, { a: 1, b: 2 });
+ok = ok && assigned.a === 1 && assigned.b === 2 && Object.isExtensible(assigned);
+var arr = [1, 2, 3];
+ok = ok && arr.length === 3 && arr[1] === 2 && arr.join(",") === "1,2,3";
+var def = {};
+Object.defineProperty(def, "m", { value: 1, writable: true, enumerable: true, configurable: true });
+def.m = 2;
+ok = ok && def.m === 2;
+delete def.m;
+ok = ok && !("m" in def);
+ok ? "ok" : "fail";
+"#;
+    assert_eq!(run(source), "ok");
 }
