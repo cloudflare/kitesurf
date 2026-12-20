@@ -15,14 +15,17 @@ pub mod table;
 use wave_dom::Document;
 use wave_text::TextContext;
 
-use crate::box_tree::{BoxKind, BoxTree};
+use crate::box_tree::{is_inline_level_box, BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate};
 use crate::fragment::{FragmentInit, FragmentTree, LayoutCache};
-use crate::geometry::{IntrinsicSizes, PhysicalSize};
-use crate::style_extract::PositionKind;
-use crate::{BoxId, FragmentId};
+use crate::geometry::{IntrinsicSizes, PhysicalRect, PhysicalSize};
+use crate::style_extract::{BoxStyle, OverflowMode, PositionKind};
+use crate::{BoxId, FragmentId, LayoutCacheEntry};
 
 const MAX_FLEX_SCRATCH_DEPTH: usize = 16;
+pub(crate) const CACHE_FLAG_EVICTED: u32 = 1;
+pub(crate) const CACHE_FLAG_SHAPED: u32 = 2;
+pub(crate) const CACHE_FLAG_UNRESOLVED_OOF: u32 = 4;
 
 /// Shared layout pass state threaded through every formatting context.
 pub struct LayoutCtx<'a> {
@@ -31,6 +34,10 @@ pub struct LayoutCtx<'a> {
     pub text: &'a mut TextContext,
     pub fragments: &'a mut FragmentTree,
     pub cache: &'a mut LayoutCache,
+    pub prev_fragments: Option<&'a FragmentTree>,
+    pub suppress_cache: bool,
+    pub cache_hits: u32,
+    pub cache_misses: u32,
     pub oof_candidates: Vec<OofCandidate>,
     pub(crate) inline_scratch: Option<Box<inline::InlineScratch>>,
     flex_scratch_pool: Vec<flex::FlexScratch>,
@@ -51,10 +58,20 @@ impl<'a> LayoutCtx<'a> {
             text,
             fragments,
             cache,
+            prev_fragments: None,
+            suppress_cache: false,
+            cache_hits: 0,
+            cache_misses: 0,
             oof_candidates: Vec::new(),
             inline_scratch: Some(Box::default()),
             flex_scratch_pool: Vec::new(),
         }
+    }
+
+    /// Attach the previous fragment tree for incremental subtree reuse.
+    pub fn with_prev_fragments(mut self, prev: &'a FragmentTree) -> Self {
+        self.prev_fragments = Some(prev);
+        self
     }
 
     /// Borrow a cleared flex scratch set from the pool, or allocate a fresh one.
@@ -90,6 +107,7 @@ impl<'a> LayoutCtx<'a> {
             BoxKind::Table | BoxKind::AnonymousTableWrapper => {
                 table::measure_table(self, box_id, space)
             }
+            BoxKind::TableColumn | BoxKind::TableColumnGroup => IntrinsicSizes::default(),
             BoxKind::Replaced => replaced_oof::measure_replaced(self, box_id, space),
             BoxKind::TableCell
             | BoxKind::TableCaption
@@ -116,12 +134,36 @@ impl<'a> LayoutCtx<'a> {
         let Some(kind) = self.boxes.get(box_id).map(|b| b.kind) else {
             return self.alloc_empty_fragment(box_id);
         };
+        let exclusions_empty = exclusions.is_empty();
+        let cache_hash = space.constraint_hash();
+        let clean = exclusions_empty
+            && !self.suppress_cache
+            && self
+                .boxes
+                .get(box_id)
+                .and_then(|b| b.node_id)
+                .is_some_and(|node| {
+                    self.doc.is_some_and(|doc| {
+                        !doc.is_layout_dirty(node) && !doc.has_dirty_layout_descendants(node)
+                    })
+                });
+        if clean {
+            if let Some(prev) = self.prev_fragments {
+                let cached = self
+                    .cache
+                    .lookup(box_id, cache_hash)
+                    .map(|(entry, _)| *entry);
+                if let Some(entry) = cached {
+                    if let Some(root) = self.try_reuse_cached(prev, entry, space) {
+                        return root;
+                    }
+                }
+                self.cache_misses += 1;
+            }
+        }
         let is_cb = self.boxes.get(box_id).is_some_and(|b| {
             let style = self.boxes.style_by_id(b.style_id);
-            style.position != PositionKind::Static
-                || style.has_transform
-                || style.has_backdrop_filter
-                || b.parent.is_none()
+            style.is_abs_cb() || b.parent.is_none()
         });
         let oof_mark = self.oof_candidates.len();
         let frag_id = match kind {
@@ -148,12 +190,138 @@ impl<'a> LayoutCtx<'a> {
             BoxKind::Table | BoxKind::AnonymousTableWrapper => {
                 table::layout_table(self, box_id, space)
             }
+            BoxKind::TableColumn | BoxKind::TableColumnGroup => self.alloc_empty_fragment(box_id),
             BoxKind::Replaced => replaced_oof::layout_replaced(self, box_id, space),
         };
         if is_cb && self.oof_candidates.len() > oof_mark {
             self.resolve_oof_for_cb(box_id, frag_id, oof_mark, space);
         }
+        self.apply_style_flags(box_id, frag_id);
+        if !self.suppress_cache && exclusions_empty {
+            let unresolved_oof = u32::from(self.oof_candidates.len() > oof_mark);
+            let flags = self.subtree_flags(frag_id)
+                | if unresolved_oof != 0 {
+                    CACHE_FLAG_UNRESOLVED_OOF
+                } else {
+                    0
+                };
+            let (width, height, content_width, content_height, first_baseline, last_baseline) =
+                self.fragments
+                    .get(frag_id)
+                    .map_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0), |f| {
+                        let content = f.content_rect(self.fragments);
+                        (
+                            f.border_rect.width,
+                            f.border_rect.height,
+                            content.width,
+                            content.height,
+                            f.first_baseline().unwrap_or(0.0),
+                            f.last_baseline().unwrap_or(0.0),
+                        )
+                    });
+            self.cache.insert(
+                box_id,
+                LayoutCacheEntry {
+                    constraint_hash: cache_hash,
+                    width,
+                    height,
+                    content_width,
+                    content_height,
+                    first_baseline,
+                    last_baseline,
+                    min_content: 0.0,
+                    max_content: 0.0,
+                    flags,
+                    prev_frag_id: Some(frag_id),
+                    rare_idx: None,
+                },
+                None,
+            );
+        }
         frag_id
+    }
+
+    fn try_reuse_cached(
+        &mut self,
+        prev: &FragmentTree,
+        entry: LayoutCacheEntry,
+        space: &ConstraintSpace,
+    ) -> Option<FragmentId> {
+        let reuse = entry.prev_frag_id.is_some_and(|prev_id| {
+            let evicted_in_band = entry.flags & CACHE_FLAG_EVICTED != 0
+                && space.abs_block_y >= space.keep_inline_band.0
+                && space.abs_block_y <= space.keep_inline_band.1;
+            prev.get(prev_id).is_some()
+                && !evicted_in_band
+                && entry.flags & CACHE_FLAG_UNRESOLVED_OOF == 0
+        });
+        if !reuse {
+            return None;
+        }
+        let prev_id = entry.prev_frag_id.expect("reuse requires prev fragment");
+        let (root, mapping) = self.fragments.copy_subtree_from(prev, prev_id)?;
+        for (old, new) in &mapping {
+            if let Some(src) = prev.get(*old) {
+                self.cache.remap_fragment(src.box_id, *old, *new);
+            }
+        }
+        self.cache_hits += 1;
+        Some(root)
+    }
+
+    fn apply_style_flags(&mut self, box_id: BoxId, frag_id: FragmentId) {
+        let Some(node) = self.boxes.get(box_id) else {
+            return;
+        };
+        let style: &BoxStyle = self.boxes.style_by_id(node.style_id);
+        self.fragments
+            .set_visibility_hidden(frag_id, style.visibility_hidden);
+        self.fragments
+            .set_pointer_events_none(frag_id, style.pointer_events_none);
+        self.fragments
+            .set_transform(frag_id, style.transform, style.transform_origin_pct);
+        let mut is_root_element = false;
+        let mut is_body = false;
+        if let (Some(node_id), Some(doc)) = (node.node_id, self.doc) {
+            if let Some(el) = doc.element(node_id) {
+                let name: &str = &el.local_name;
+                is_root_element = name == "html";
+                is_body = name == "body";
+            }
+        }
+        self.fragments.set_offset_root(
+            frag_id,
+            style.position == PositionKind::Fixed || is_root_element || is_body,
+        );
+        self.fragments.set_is_body(frag_id, is_body);
+        self.fragments.set_table_part(
+            frag_id,
+            matches!(
+                node.kind,
+                BoxKind::TableCell | BoxKind::Table | BoxKind::TableRow
+            ),
+        );
+    }
+
+    fn subtree_flags(&self, root: FragmentId) -> u32 {
+        let mut flags = 0u32;
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some(fragment) = self.fragments.get(id) else {
+                continue;
+            };
+            match fragment.payload() {
+                crate::fragment::FragmentPayload::EvictedInline { .. } => {
+                    flags |= CACHE_FLAG_EVICTED;
+                }
+                crate::fragment::FragmentPayload::LineRange { .. } => {
+                    flags |= CACHE_FLAG_SHAPED;
+                }
+                _ => {}
+            }
+            stack.extend(self.fragments.children(id));
+        }
+        flags
     }
 
     fn resolve_oof_for_cb(
@@ -164,11 +332,7 @@ impl<'a> LayoutCtx<'a> {
         space: &ConstraintSpace,
     ) {
         let is_root = self.boxes.get(box_id).is_some_and(|b| b.parent.is_none());
-        let is_fixed_cb = is_root
-            || self
-                .boxes
-                .style(box_id)
-                .is_some_and(|s| s.has_transform || s.has_backdrop_filter);
+        let is_fixed_cb = is_root || self.boxes.style(box_id).is_some_and(|s| s.is_fixed_cb());
         let mut owned = Vec::new();
         let mut idx = oof_mark;
         while idx < self.oof_candidates.len() {
@@ -182,11 +346,16 @@ impl<'a> LayoutCtx<'a> {
         if owned.is_empty() {
             return;
         }
-        let Some(cb_padding_rect) = self
-            .fragments
-            .get(cb_frag)
-            .map(|f| f.padding_rect(self.fragments))
-        else {
+        let Some(cb_padding_rect) = self.fragments.get(cb_frag).map(|f| {
+            let border = f.border(self.fragments);
+            let padding_rect = f.padding_rect(self.fragments);
+            PhysicalRect {
+                x: border.left,
+                y: border.top,
+                width: padding_rect.width,
+                height: padding_rect.height,
+            }
+        }) else {
             return;
         };
         let viewport = self.doc.map_or(
@@ -240,11 +409,68 @@ impl<'a> LayoutCtx<'a> {
         for child_id in self.boxes.children(box_id) {
             saw_any = true;
             if let Some(child) = self.boxes.get(child_id) {
-                if !child.kind.is_inline_level() && child.kind != BoxKind::Replaced {
+                let display = self.boxes.style_by_id(child.style_id).display;
+                if !is_inline_level_box(child.kind, display) {
                     return false;
                 }
             }
         }
         saw_any
+    }
+
+    /// Whether `box_id` is a direct flex or grid item.
+    pub fn is_flex_or_grid_item(&self, box_id: BoxId) -> bool {
+        let Some(parent) = self.boxes.get(box_id).and_then(|node| node.parent) else {
+            return false;
+        };
+        self.boxes
+            .get(parent)
+            .is_some_and(|node| matches!(node.kind, BoxKind::Flex | BoxKind::Grid))
+    }
+
+    /// Whether `box_id` establishes a stacking context.
+    pub fn creates_stacking_context(&self, box_id: BoxId) -> bool {
+        self.boxes
+            .style(box_id)
+            .is_some_and(|style| style.creates_stacking_context(self.is_flex_or_grid_item(box_id)))
+    }
+
+    /// Nearest ancestor fragment that clips overflow, or the root fragment.
+    pub fn scroll_container_fragment(&self, box_id: BoxId) -> Option<FragmentId> {
+        let mut current = self.boxes.get(box_id).and_then(|node| node.parent);
+        while let Some(ancestor) = current {
+            let Some(node) = self.boxes.get(ancestor) else {
+                break;
+            };
+            let style = self.boxes.style_by_id(node.style_id);
+            let clips = style.overflow_x != OverflowMode::Visible
+                || style.overflow_y != OverflowMode::Visible;
+            if clips {
+                if let Some(node_id) = node.node_id {
+                    if let Some(&frag) = self.fragments.fragments_for_node(node_id).first() {
+                        return Some(frag);
+                    }
+                }
+            }
+            current = node.parent;
+        }
+        self.fragments.root()
+    }
+
+    /// Nearest ancestor box fragment that acts as the containing block.
+    pub fn ancestor_fragment(&self, box_id: BoxId) -> Option<FragmentId> {
+        let mut current = self.boxes.get(box_id).and_then(|node| node.parent);
+        while let Some(ancestor) = current {
+            let Some(node) = self.boxes.get(ancestor) else {
+                break;
+            };
+            if let Some(node_id) = node.node_id {
+                if let Some(&frag) = self.fragments.fragments_for_node(node_id).first() {
+                    return Some(frag);
+                }
+            }
+            current = node.parent;
+        }
+        self.fragments.root()
     }
 }

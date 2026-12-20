@@ -200,7 +200,12 @@ pub struct ConstraintSpace {
     pub fragmentainer_block_size: Option<f32>,
     pub fragmentainer_offset: f32,
     pub abs_block_y: f32,
+    pub bfc_inline_offset: f32,
+    pub bfc_container_inline: f32,
+    pub used_inline: Option<f32>,
+    pub used_block: Option<f32>,
     pub keep_inline_band: (f32, f32),
+    pub definite_block: bool,
     pub subgrid_cols: Option<SubgridTracks>,
     pub subgrid_rows: Option<SubgridTracks>,
 }
@@ -228,10 +233,37 @@ impl ConstraintSpace {
             fragmentainer_block_size: None,
             fragmentainer_offset: 0.0,
             abs_block_y: 0.0,
+            bfc_inline_offset: 0.0,
+            bfc_container_inline: available.inline,
+            used_inline: None,
+            used_block: None,
             keep_inline_band: (f32::NEG_INFINITY, f32::INFINITY),
+            definite_block: false,
             subgrid_cols: None,
             subgrid_rows: None,
         }
+    }
+    /// Hash constraints that affect local fragment geometry for incremental reuse.
+    pub fn constraint_hash(&self) -> u64 {
+        let mut hasher = Fnv1a::new();
+        hasher.write_f32(self.available.inline);
+        hasher.write_f32(self.available.block);
+        hasher.write_option_f32(self.pct_inline);
+        hasher.write_option_f32(self.pct_block);
+        hasher.write_option_f32(self.fixed_inline);
+        hasher.write_option_f32(self.fixed_block);
+        hasher.write_byte(self.writing_mode as u8);
+        hasher.write_byte(self.direction as u8);
+        hasher.write_bool(self.is_new_bfc);
+        hasher.write_bool(self.quirks_mode);
+        hasher.write_f32(self.keep_inline_band.0);
+        hasher.write_f32(self.keep_inline_band.1);
+        hasher.write_bool(self.definite_block);
+        hasher.write_option_f32(self.used_inline);
+        hasher.write_option_f32(self.used_block);
+        hasher.write_subgrid(self.subgrid_cols.as_ref());
+        hasher.write_subgrid(self.subgrid_rows.as_ref());
+        hasher.finish()
     }
     /// Hash these constraints and an exclusion fingerprint for layout caching.
     pub fn cache_key(&self, exclusion_fingerprint: u64) -> u64 {
@@ -248,6 +280,10 @@ impl ConstraintSpace {
         hasher.write_bool(self.quirks_mode);
         hasher.write_option_f32(self.fragmentainer_block_size);
         hasher.write_f32(self.fragmentainer_offset);
+        hasher.write_f32(self.bfc_inline_offset);
+        hasher.write_f32(self.bfc_container_inline);
+        hasher.write_option_f32(self.used_inline);
+        hasher.write_option_f32(self.used_block);
         hasher.write_subgrid(self.subgrid_cols.as_ref());
         hasher.write_subgrid(self.subgrid_rows.as_ref());
         hasher.write_u64(exclusion_fingerprint);
@@ -269,6 +305,7 @@ pub struct OofCandidate {
     pub box_id: BoxId,
     pub static_pos: OofStaticPosition,
     pub is_fixed: bool,
+    pub inline_cb_owner: Option<BoxId>,
 }
 
 fn canonical_f32_bits(value: f32) -> u64 {
@@ -541,6 +578,7 @@ mod tests {
             box_id,
             static_pos,
             is_fixed: true,
+            inline_cb_owner: None,
         };
         assert_eq!(candidate.box_id, box_id);
         assert_eq!(candidate.static_pos, static_pos);

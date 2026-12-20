@@ -4,32 +4,43 @@
 
 //! Concrete CSS layout style extraction from Stylo computed values.
 
+pub use wave_text::bidi_segment::{LineBreakStrictnessMode, OverflowWrap, WordBreak};
 use wave_text::bidi_segment::WhiteSpaceMode;
+use wave_text::fonts::{FontStyle, GenericFamily};
+
+use style::counter_style::CounterStyle;
 use style::properties::ComputedValues;
+use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
 use style::values::computed::length::NonNegativeLengthPercentageOrNormal;
 use style::values::computed::length_percentage::Unpacked;
 use style::values::computed::table::CaptionSide as StyloCaptionSide;
 use style::values::computed::{
-    AspectRatio, BorderCollapse as StyloBorderCollapse, BorderSideWidth, BorderStyle,
-    BoxSizing as StyloBoxSizing, BreakBetween, BreakWithin, Clear, DirectionProperty,
-    Display as StyloDisplay, FlexBasis, FlexDirection as StyloFlexDirection,
-    FlexWrap as StyloFlexWrap, Float, GridAutoFlow, GridLine as StyloGridLine,
-    GridTemplateComponent, ImplicitGridTracks, Inset, Length, LengthPercentage, LineClamp,
-    LineHeight, Margin, MaxSize, NonNegativeLengthOrNumber, Overflow as StyloOverflow,
-    PositionProperty, Rotate, Scale, Size, TableLayout as StyloTableLayout,
-    TextAlign as StyloTextAlign, TextWrapMode, TrackList as StyloTrackList, Translate,
-    WhiteSpaceCollapse, WritingModeProperty, ZIndex,
+    AlignmentBaseline, AspectRatio, BaselineShift, Blend, BorderCollapse as StyloBorderCollapse,
+    BorderSideWidth, BorderStyle, BoxSizing as StyloBoxSizing, BreakBetween, BreakWithin, Clear,
+    Contain, Content, ContentItem, DirectionProperty, Display as StyloDisplay, FlexBasis,
+    FlexDirection as StyloFlexDirection, FlexWrap as StyloFlexWrap, Float, FontFamily, FontKerning,
+    FontStyle as StyloFontStyle, FontVariantLigatures, GridAutoFlow, GridLine as StyloGridLine,
+    GridTemplateComponent, Image, ImplicitGridTracks, Inset, Isolation, Length, LengthPercentage,
+    LineBreak as StyloLineBreak, LineClamp, LineHeight, ListStylePosition, Margin, MaxSize,
+    NonNegativeLengthOrNumber, Overflow as StyloOverflow, OverflowWrap as StyloOverflowWrap,
+    Perspective, PointerEvents, PositionProperty, Rotate, Scale, Size,
+    TableLayout as StyloTableLayout, TextAlign as StyloTextAlign, TextWrapMode,
+    TrackList as StyloTrackList, TransformOperation, Translate, Visibility, WhiteSpaceCollapse,
+    WillChange, WordBreak as StyloWordBreak, WritingModeProperty, ZIndex,
 };
+use style::values::computed::basic_shape::ClipPath;
+use style::values::generics::box_::BaselineShiftKeyword;
 use style::values::generics::grid::{
     RepeatCount, TrackBreadth, TrackListValue, TrackSize as StyloTrackSize,
 };
 use style::values::generics::position::PreferredRatio;
 use style::values::specified::align::AlignFlags;
-use style::values::specified::box_::{DisplayInside, DisplayOutside};
+use style::values::specified::box_::{DisplayInside, DisplayOutside, WillChangeBits};
 
 use crate::geometry::{Direction, WritingMode};
 
 const MAX_REPEAT_TRACKS: usize = 10_000;
+const MAX_EXPANDED_TRACKS: usize = 1024;
 
 macro_rules! simple_enums {
     ($( $(#[$meta:meta])* $name:ident default $default:ident { $($variant:ident),* $(,)? } );* $(;)?) => {
@@ -65,7 +76,37 @@ simple_enums! {
     #[doc = "Border collapse model."] BorderCollapse default Separate { Separate, Collapse };
     #[doc = "Table caption side."] CaptionSide default Top { Top, Bottom };
     #[doc = "Fragmentation break behavior."] BreakValue default Auto { Auto, Avoid, Always, Page };
+    #[doc = "List marker style."] ListStyleType default Disc { None, Disc, Circle, Square, Decimal, LowerRoman, UpperRoman, LowerAlpha, UpperAlpha, Other };
 }
+
+/// Vertical alignment of inline content relative to the line box.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum VerticalAlign {
+    #[default]
+    Baseline,
+    Sub,
+    Super,
+    Top,
+    TextTop,
+    Middle,
+    Bottom,
+    TextBottom,
+    Length(f32),
+    Percent(f32),
+}
+
+/// Bit flags packing boolean layout triggers on [`BoxStyle`].
+pub const FLAG_HAS_INLINE_EDGES: u16 = 1 << 0;
+pub const FLAG_HAS_TRANSFORM: u16 = 1 << 1;
+pub const FLAG_HAS_BACKDROP_FILTER: u16 = 1 << 2;
+pub const FLAG_HAS_FILTER: u16 = 1 << 3;
+pub const FLAG_HAS_ISOLATION: u16 = 1 << 4;
+pub const FLAG_HAS_MIX_BLEND_MODE: u16 = 1 << 5;
+pub const FLAG_HAS_CLIP_PATH: u16 = 1 << 6;
+pub const FLAG_HAS_MASK: u16 = 1 << 7;
+pub const FLAG_HAS_PERSPECTIVE: u16 = 1 << 8;
+pub const FLAG_HAS_WILL_CHANGE_CB: u16 = 1 << 9;
+pub const FLAG_HAS_CONTAIN_CB: u16 = 1 << 10;
 
 /// Length or percentage resolved against an optional percentage basis.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -124,7 +165,7 @@ impl LengthPctAuto {
             Self::Auto | Self::MinContent | Self::MaxContent | Self::FitContent => None,
             Self::Px(px) => Some(px),
             Self::Percent(pct) => basis.map(|value| value * pct),
-            Self::Calc { px, pct } => basis.map(|value| px + value * pct),
+            Self::Calc { px, pct } => basis.map(|value| value * pct + px),
         }
     }
 
@@ -169,6 +210,12 @@ pub enum GridLine {
 #[derive(Clone, Debug, PartialEq)]
 pub enum GridTrackList {
     Tracks(Vec<TrackSize>),
+    AutoRepeat {
+        auto_fit: bool,
+        before: Vec<TrackSize>,
+        repeated: Vec<TrackSize>,
+        after: Vec<TrackSize>,
+    },
     Subgrid,
 }
 
@@ -203,9 +250,7 @@ pub struct BoxStyle {
     pub overflow_y: OverflowMode,
     pub z_index: Option<i32>,
     pub opacity: f32,
-    pub has_inline_edges: bool,
-    pub has_transform: bool,
-    pub has_backdrop_filter: bool,
+    pub flags: u16,
     pub order: i32,
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
@@ -234,13 +279,31 @@ pub struct BoxStyle {
     pub caption_side: CaptionSide,
     pub font_size: f32,
     pub line_height: Option<f32>,
+    pub font_families: Box<[String]>,
+    pub generic_family: GenericFamily,
+    pub font_weight: f32,
+    pub font_style: FontStyle,
+    pub font_stretch: f32,
+    pub font_kerning: bool,
+    pub font_ligatures: bool,
     pub text_align: TextAlign,
     pub white_space: WhiteSpaceMode,
     pub text_indent: LengthPct,
+    pub word_break: WordBreak,
+    pub overflow_wrap: OverflowWrap,
+    pub line_break: LineBreakStrictnessMode,
+    pub vertical_align: VerticalAlign,
     pub tab_size: f32,
     pub tab_size_is_length: bool,
     pub letter_spacing: f32,
     pub word_spacing: f32,
+    pub visibility_hidden: bool,
+    pub pointer_events_none: bool,
+    pub list_style_type: ListStyleType,
+    pub list_style_inside: bool,
+    pub transform: Option<[f32; 6]>,
+    pub transform_origin_pct: [f32; 2],
+    pub content_text: Option<String>,
     pub line_clamp: Option<u32>,
     pub break_before: BreakValue,
     pub break_after: BreakValue,
@@ -272,9 +335,7 @@ impl Default for BoxStyle {
             overflow_y: OverflowMode::Visible,
             z_index: None,
             opacity: 1.0,
-            has_inline_edges: false,
-            has_transform: false,
-            has_backdrop_filter: false,
+            flags: 0,
             order: 0,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::NoWrap,
@@ -303,17 +364,178 @@ impl Default for BoxStyle {
             caption_side: CaptionSide::Top,
             font_size: 16.0,
             line_height: None,
+            font_families: Vec::new().into_boxed_slice(),
+            generic_family: GenericFamily::Serif,
+            font_weight: 400.0,
+            font_style: FontStyle::Normal,
+            font_stretch: 100.0,
+            font_kerning: true,
+            font_ligatures: true,
             text_align: TextAlign::Start,
             white_space: WhiteSpaceMode::Normal,
             text_indent: LengthPct::Px(0.0),
+            word_break: WordBreak::Normal,
+            overflow_wrap: OverflowWrap::Normal,
+            line_break: LineBreakStrictnessMode::Auto,
+            vertical_align: VerticalAlign::Baseline,
             tab_size: 8.0,
             tab_size_is_length: false,
             letter_spacing: 0.0,
             word_spacing: 0.0,
+            visibility_hidden: false,
+            pointer_events_none: false,
+            list_style_type: ListStyleType::Disc,
+            list_style_inside: false,
+            transform: None,
+            transform_origin_pct: [0.5, 0.5],
+            content_text: None,
             line_clamp: None,
             break_before: BreakValue::Auto,
             break_after: BreakValue::Auto,
             break_inside: BreakValue::Auto,
+        }
+    }
+}
+
+impl BoxStyle {
+    #[inline]
+    fn flag(&self, bit: u16) -> bool {
+        self.flags & bit != 0
+    }
+
+    /// Whether this inline box paints padding, border, margin, or opacity.
+    #[inline]
+    pub fn has_inline_edges(&self) -> bool {
+        self.flag(FLAG_HAS_INLINE_EDGES)
+    }
+
+    /// Whether the element has any transform, translate, rotate, or scale.
+    #[inline]
+    pub fn has_transform(&self) -> bool {
+        self.flag(FLAG_HAS_TRANSFORM)
+    }
+
+    /// Whether the element has a backdrop-filter.
+    #[inline]
+    pub fn has_backdrop_filter(&self) -> bool {
+        self.flag(FLAG_HAS_BACKDROP_FILTER)
+    }
+
+    /// Whether the element has a filter.
+    #[inline]
+    pub fn has_filter(&self) -> bool {
+        self.flag(FLAG_HAS_FILTER)
+    }
+
+    /// Whether the element has isolation: isolate.
+    #[inline]
+    pub fn has_isolation(&self) -> bool {
+        self.flag(FLAG_HAS_ISOLATION)
+    }
+
+    /// Whether the element has a non-normal mix-blend-mode.
+    #[inline]
+    pub fn has_mix_blend_mode(&self) -> bool {
+        self.flag(FLAG_HAS_MIX_BLEND_MODE)
+    }
+
+    /// Whether the element has a clip-path.
+    #[inline]
+    pub fn has_clip_path(&self) -> bool {
+        self.flag(FLAG_HAS_CLIP_PATH)
+    }
+
+    /// Whether the element has a mask image.
+    #[inline]
+    pub fn has_mask(&self) -> bool {
+        self.flag(FLAG_HAS_MASK)
+    }
+
+    /// Whether the element has a perspective.
+    #[inline]
+    pub fn has_perspective(&self) -> bool {
+        self.flag(FLAG_HAS_PERSPECTIVE)
+    }
+
+    /// Whether will-change hints at a stacking context or containing block.
+    #[inline]
+    pub fn has_will_change_cb(&self) -> bool {
+        self.flag(FLAG_HAS_WILL_CHANGE_CB)
+    }
+
+    /// Whether layout/paint containment creates a stacking context and CB.
+    #[inline]
+    pub fn has_contain_cb(&self) -> bool {
+        self.flag(FLAG_HAS_CONTAIN_CB)
+    }
+
+    /// Whether this box establishes a containing block for fixed descendants.
+    #[inline]
+    pub fn is_fixed_cb(&self) -> bool {
+        self.has_transform()
+            || self.has_filter()
+            || self.has_backdrop_filter()
+            || self.has_perspective()
+            || self.has_contain_cb()
+            || self.has_will_change_cb()
+    }
+
+    /// Whether this box establishes a containing block for absolute descendants.
+    #[inline]
+    pub fn is_abs_cb(&self) -> bool {
+        self.position != PositionKind::Static || self.is_fixed_cb()
+    }
+
+    /// Canonical stacking-context predicate shared by every formatting context.
+    #[inline]
+    pub fn creates_stacking_context(&self, is_flex_or_grid_item: bool) -> bool {
+        let z_index_creates = self.z_index.is_some()
+            && (self.position != PositionKind::Static || is_flex_or_grid_item);
+        z_index_creates
+            || matches!(self.position, PositionKind::Fixed | PositionKind::Sticky)
+            || self.opacity < 1.0
+            || self.has_transform()
+            || self.has_filter()
+            || self.has_backdrop_filter()
+            || self.has_isolation()
+            || self.has_mix_blend_mode()
+            || self.has_clip_path()
+            || self.has_mask()
+            || self.has_perspective()
+            || self.has_will_change_cb()
+            || self.has_contain_cb()
+    }
+
+    /// Build an anonymous box style inheriting only CSS inherited properties.
+    pub fn inherited_for_anonymous(parent: &BoxStyle, display: DisplayMode) -> Self {
+        Self {
+            display,
+            font_size: parent.font_size,
+            line_height: parent.line_height,
+            font_families: parent.font_families.clone(),
+            generic_family: parent.generic_family,
+            font_weight: parent.font_weight,
+            font_style: parent.font_style,
+            font_stretch: parent.font_stretch,
+            font_kerning: parent.font_kerning,
+            font_ligatures: parent.font_ligatures,
+            text_align: parent.text_align,
+            white_space: parent.white_space,
+            text_indent: parent.text_indent,
+            word_break: parent.word_break,
+            overflow_wrap: parent.overflow_wrap,
+            line_break: parent.line_break,
+            direction: parent.direction,
+            writing_mode: parent.writing_mode,
+            tab_size: parent.tab_size,
+            tab_size_is_length: parent.tab_size_is_length,
+            letter_spacing: parent.letter_spacing,
+            word_spacing: parent.word_spacing,
+            visibility_hidden: parent.visibility_hidden,
+            pointer_events_none: parent.pointer_events_none,
+            list_style_type: parent.list_style_type,
+            list_style_inside: parent.list_style_inside,
+            ..BoxStyle::default()
         }
     }
 }
@@ -330,6 +552,9 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let text = cv.get_inherited_text();
     let inherited_box = cv.get_inherited_box();
     let inherited_table = cv.get_inherited_table();
+    let inherited_ui = cv.get_inherited_ui();
+    let list = cv.get_list();
+    let svg = cv.get_svg();
 
     let font_size = font.font_size.used_size.0.px();
     let direction = direction(*inherited_box.get_direction());
@@ -343,7 +568,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         NonNegativeLengthOrNumber::Length(length) => (length.px(), true),
     };
     let clamp = box_style.slow_clone_line_clamp();
-    let has_transform = !box_style.transform.0.is_empty()
+    let (font_families, generic_family) = font_families(&font.font_family);
+    let transform_list_has = !box_style.transform.0.is_empty()
         || !matches!(box_style.translate, Translate::None)
         || !matches!(box_style.rotate, Rotate::None)
         || !matches!(box_style.scale, Scale::None);
@@ -371,6 +597,59 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || border_values.iter().any(|&width| width != 0.0)
         || margin_values.iter().any(|&value| margin_nonzero(value))
         || effects.opacity < 1.0;
+    let mut flags = 0u16;
+    if has_inline_edges {
+        flags |= FLAG_HAS_INLINE_EDGES;
+    }
+    if transform_list_has {
+        flags |= FLAG_HAS_TRANSFORM;
+    }
+    if !effects.backdrop_filter.0.is_empty() {
+        flags |= FLAG_HAS_BACKDROP_FILTER;
+    }
+    if !effects.filter.0.is_empty() {
+        flags |= FLAG_HAS_FILTER;
+    }
+    if matches!(box_style.isolation, Isolation::Isolate) {
+        flags |= FLAG_HAS_ISOLATION;
+    }
+    if !matches!(effects.mix_blend_mode, Blend::Normal) {
+        flags |= FLAG_HAS_MIX_BLEND_MODE;
+    }
+    if !matches!(svg.clip_path, ClipPath::None) {
+        flags |= FLAG_HAS_CLIP_PATH;
+    }
+    if svg
+        .mask_image
+        .iter()
+        .any(|image| !matches!(image, Image::None))
+    {
+        flags |= FLAG_HAS_MASK;
+    }
+    if !matches!(box_style.perspective, Perspective::None) {
+        flags |= FLAG_HAS_PERSPECTIVE;
+    }
+    if will_change_cb(&box_style.will_change) {
+        flags |= FLAG_HAS_WILL_CHANGE_CB;
+    }
+    if box_style.contain.contains(Contain::LAYOUT) || box_style.contain.contains(Contain::PAINT) {
+        flags |= FLAG_HAS_CONTAIN_CB;
+    }
+    let transform = if transform_list_has {
+        static_transform_matrix(
+            &box_style.transform,
+            &box_style.translate,
+            &box_style.rotate,
+            &box_style.scale,
+        )
+    } else {
+        None
+    };
+    let transform_origin = &box_style.transform_origin;
+    let transform_origin_pct = [
+        origin_fraction(&transform_origin.horizontal),
+        origin_fraction(&transform_origin.vertical),
+    ];
 
     BoxStyle {
         display: display_mode(box_style.display),
@@ -400,9 +679,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         overflow_y: overflow_mode(*cv.get_overflow_y()),
         z_index,
         opacity: effects.opacity,
-        has_inline_edges,
-        has_transform,
-        has_backdrop_filter: !effects.backdrop_filter.0.is_empty(),
+        flags,
         order: *cv.get_order(),
         flex_direction: flex_direction(pos.flex_direction),
         flex_wrap: flex_wrap(pos.flex_wrap),
@@ -437,18 +714,324 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         caption_side: caption_side(inherited_table.caption_side),
         font_size,
         line_height: line_height(font.line_height, font_size),
+        font_families,
+        generic_family,
+        font_weight: font.font_weight.value(),
+        font_style: font_style(font.font_style),
+        font_stretch: font.font_width.to_percentage().0 * 100.0,
+        font_kerning: !matches!(font.font_kerning, FontKerning::None),
+        font_ligatures: font_ligatures(font.font_variant_ligatures),
         text_align: text_align(*cv.get_text_align()),
         white_space: white_space_mode(text.white_space_collapse, text.text_wrap_mode),
         text_indent: length_pct(&text.text_indent.length),
+        word_break: word_break(text.word_break),
+        overflow_wrap: overflow_wrap(text.overflow_wrap),
+        line_break: line_break(text.line_break),
+        vertical_align: vertical_align(box_style.alignment_baseline, &box_style.baseline_shift),
         tab_size,
         tab_size_is_length,
         letter_spacing: text.letter_spacing.0.resolve(Length::new(font_size)).px(),
         word_spacing: text.word_spacing.resolve(Length::new(font_size)).px(),
+        visibility_hidden: !matches!(inherited_box.visibility, Visibility::Visible),
+        pointer_events_none: matches!(inherited_ui.pointer_events, PointerEvents::None),
+        list_style_type: list_style_type(&list.list_style_type.0),
+        list_style_inside: matches!(list.list_style_position, ListStylePosition::Inside),
+        transform,
+        transform_origin_pct,
+        content_text: content_text(cv.get_content()),
         line_clamp: line_clamp(&clamp),
         break_before: break_between(box_style.break_before),
         break_after: break_between(box_style.break_after),
         break_inside: break_within(box_style.break_inside),
     }
+}
+
+fn font_families(value: &FontFamily) -> (Box<[String]>, GenericFamily) {
+    let mut families = Vec::new();
+    let mut generic = GenericFamily::Serif;
+    let mut has_generic = false;
+    for single in value.families.iter() {
+        match single {
+            SingleFontFamily::FamilyName(name) => families.push(name.name.to_string()),
+            SingleFontFamily::Generic(g) => {
+                if !has_generic {
+                    generic = generic_family(*g);
+                    has_generic = true;
+                }
+            }
+        }
+    }
+    (families.into_boxed_slice(), generic)
+}
+
+fn generic_family(value: GenericFontFamily) -> GenericFamily {
+    match value {
+        GenericFontFamily::Serif => GenericFamily::Serif,
+        GenericFontFamily::SansSerif => GenericFamily::SansSerif,
+        GenericFontFamily::Monospace => GenericFamily::Monospace,
+        GenericFontFamily::Cursive => GenericFamily::Cursive,
+        GenericFontFamily::Fantasy => GenericFamily::Fantasy,
+        GenericFontFamily::SystemUi => GenericFamily::SystemUi,
+        _ => GenericFamily::Serif,
+    }
+}
+
+fn font_style(value: StyloFontStyle) -> FontStyle {
+    if value == StyloFontStyle::ITALIC {
+        return FontStyle::Italic;
+    }
+    let degrees = value.oblique_degrees();
+    if degrees == 0.0 {
+        FontStyle::Normal
+    } else {
+        FontStyle::Oblique(degrees)
+    }
+}
+
+fn font_ligatures(value: FontVariantLigatures) -> bool {
+    !value.contains(FontVariantLigatures::NONE)
+        && !value.contains(FontVariantLigatures::NO_COMMON_LIGATURES)
+}
+
+fn vertical_align(baseline: AlignmentBaseline, shift: &BaselineShift) -> VerticalAlign {
+    match shift {
+        BaselineShift::Keyword(keyword) => match keyword {
+            BaselineShiftKeyword::Sub => VerticalAlign::Sub,
+            BaselineShiftKeyword::Super => VerticalAlign::Super,
+            BaselineShiftKeyword::Top => VerticalAlign::Top,
+            BaselineShiftKeyword::Center => VerticalAlign::Middle,
+            BaselineShiftKeyword::Bottom => VerticalAlign::Bottom,
+        },
+        BaselineShift::Length(lp) => match length_pct(lp) {
+            LengthPct::Px(0.0) => alignment_baseline(baseline),
+            LengthPct::Px(px) => VerticalAlign::Length(px),
+            LengthPct::Percent(pct) => VerticalAlign::Percent(pct),
+            LengthPct::Calc { px: 0.0, pct } => VerticalAlign::Percent(pct),
+            LengthPct::Calc { px, .. } => VerticalAlign::Length(px),
+        },
+    }
+}
+
+fn alignment_baseline(value: AlignmentBaseline) -> VerticalAlign {
+    match value {
+        AlignmentBaseline::TextTop => VerticalAlign::TextTop,
+        AlignmentBaseline::TextBottom => VerticalAlign::TextBottom,
+        AlignmentBaseline::Middle | AlignmentBaseline::Central => VerticalAlign::Middle,
+        _ => VerticalAlign::Baseline,
+    }
+}
+
+fn list_style_type(value: &CounterStyle) -> ListStyleType {
+    match value {
+        CounterStyle::None => ListStyleType::None,
+        CounterStyle::Name(name) => {
+            let name: &str = &name.0;
+            match name {
+                "disc" => ListStyleType::Disc,
+                "circle" => ListStyleType::Circle,
+                "square" => ListStyleType::Square,
+                "decimal" => ListStyleType::Decimal,
+                "lower-roman" => ListStyleType::LowerRoman,
+                "upper-roman" => ListStyleType::UpperRoman,
+                "lower-alpha" | "lower-latin" => ListStyleType::LowerAlpha,
+                "upper-alpha" | "upper-latin" => ListStyleType::UpperAlpha,
+                _ => ListStyleType::Other,
+            }
+        }
+        _ => ListStyleType::Other,
+    }
+}
+
+fn content_text(value: &Content) -> Option<String> {
+    let Content::Items(items) = value else {
+        return None;
+    };
+    let end = items.alt_start.min(items.items.len());
+    let mut text = String::new();
+    for item in &items.items[..end] {
+        if let ContentItem::String(value) = item {
+            text.push_str(value);
+        }
+    }
+    Some(text)
+}
+
+fn will_change_cb(value: &WillChange) -> bool {
+    value.bits.intersects(
+        WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL
+            | WillChangeBits::TRANSFORM
+            | WillChangeBits::PERSPECTIVE
+            | WillChangeBits::OPACITY
+            | WillChangeBits::CONTAIN
+            | WillChangeBits::BACKDROP_ROOT,
+    )
+}
+
+fn origin_fraction(lp: &LengthPercentage) -> f32 {
+    if let Some(pct) = lp.to_percentage() {
+        return pct.0;
+    }
+    match lp.unpack() {
+        Unpacked::Length(length) if length.px() == 0.0 => 0.0,
+        Unpacked::Calc(calc) => calc_parts(calc).1,
+        _ => 0.0,
+    }
+}
+
+const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+fn mul_matrix(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
+    let [a1, b1, c1, d1, e1, f1] = lhs;
+    let [a2, b2, c2, d2, e2, f2] = rhs;
+    [
+        a1 * a2 + c1 * b2,
+        b1 * a2 + d1 * b2,
+        a1 * c2 + c1 * d2,
+        b1 * c2 + d1 * d2,
+        a1 * e2 + c1 * f2 + e1,
+        b1 * e2 + d1 * f2 + f1,
+    ]
+}
+
+fn rotate_matrix(radians: f32) -> [f32; 6] {
+    let (sin, cos) = radians.sin_cos();
+    [cos, sin, -sin, cos, 0.0, 0.0]
+}
+
+fn absolute_lp(lp: &LengthPercentage) -> Option<f32> {
+    match lp.unpack() {
+        Unpacked::Length(length) => Some(length.px()),
+        Unpacked::Percentage(_) => None,
+        Unpacked::Calc(calc) => {
+            let (px, pct) = calc_parts(calc);
+            (pct == 0.0).then_some(px)
+        }
+    }
+}
+
+fn absolute_length(length: &Length) -> Option<f32> {
+    Some(length.px())
+}
+
+fn transform_op(op: &TransformOperation) -> Option<[f32; 6]> {
+    match op {
+        TransformOperation::Matrix(m) => Some([m.a, m.b, m.c, m.d, m.e, m.f]),
+        TransformOperation::Matrix3D(m) => {
+            let matrix = style::values::computed::transform::Matrix3D {
+                m11: m.m11,
+                m12: m.m12,
+                m13: m.m13,
+                m14: m.m14,
+                m21: m.m21,
+                m22: m.m22,
+                m23: m.m23,
+                m24: m.m24,
+                m31: m.m31,
+                m32: m.m32,
+                m33: m.m33,
+                m34: m.m34,
+                m41: m.m41,
+                m42: m.m42,
+                m43: m.m43,
+                m44: m.m44,
+            };
+            matrix
+                .into_2d()
+                .ok()
+                .map(|m| [m.a, m.b, m.c, m.d, m.e, m.f])
+        }
+        TransformOperation::Skew(ax, ay) => {
+            Some([1.0, ay.radians().tan(), ax.radians().tan(), 1.0, 0.0, 0.0])
+        }
+        TransformOperation::SkewX(ax) => Some([1.0, 0.0, ax.radians().tan(), 1.0, 0.0, 0.0]),
+        TransformOperation::SkewY(ay) => Some([1.0, ay.radians().tan(), 0.0, 1.0, 0.0, 0.0]),
+        TransformOperation::Translate(x, y) => {
+            let (x, y) = (absolute_lp(x)?, absolute_lp(y)?);
+            Some([1.0, 0.0, 0.0, 1.0, x, y])
+        }
+        TransformOperation::TranslateX(x) => Some([1.0, 0.0, 0.0, 1.0, absolute_lp(x)?, 0.0]),
+        TransformOperation::TranslateY(y) => Some([1.0, 0.0, 0.0, 1.0, 0.0, absolute_lp(y)?]),
+        TransformOperation::TranslateZ(z) => (absolute_length(z)? == 0.0).then_some(IDENTITY),
+        TransformOperation::Translate3D(x, y, z) => {
+            if absolute_length(z)? != 0.0 {
+                return None;
+            }
+            let (x, y) = (absolute_lp(x)?, absolute_lp(y)?);
+            Some([1.0, 0.0, 0.0, 1.0, x, y])
+        }
+        TransformOperation::Scale(x, y) => Some([*x, 0.0, 0.0, *y, 0.0, 0.0]),
+        TransformOperation::ScaleX(x) => Some([*x, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        TransformOperation::ScaleY(y) => Some([1.0, 0.0, 0.0, *y, 0.0, 0.0]),
+        TransformOperation::ScaleZ(z) => (*z == 1.0).then_some(IDENTITY),
+        TransformOperation::Scale3D(x, y, z) => (*z == 1.0).then_some([*x, 0.0, 0.0, *y, 0.0, 0.0]),
+        TransformOperation::Rotate(angle) => Some(rotate_matrix(angle.radians())),
+        TransformOperation::RotateZ(angle) => Some(rotate_matrix(angle.radians())),
+        TransformOperation::Rotate3D(x, y, z, angle) => {
+            if *x == 0.0 && *y == 0.0 && *z != 0.0 {
+                let sign = if *z < 0.0 { -1.0 } else { 1.0 };
+                Some(rotate_matrix(angle.radians() * sign))
+            } else if *x == 0.0 && *y == 0.0 && *z == 0.0 {
+                Some(IDENTITY)
+            } else {
+                None
+            }
+        }
+        TransformOperation::RotateX(angle) | TransformOperation::RotateY(angle) => {
+            (angle.radians() == 0.0).then_some(IDENTITY)
+        }
+        _ => None,
+    }
+}
+
+fn translate_op(value: &Translate) -> Option<[f32; 6]> {
+    match value {
+        Translate::None => Some(IDENTITY),
+        Translate::Translate(x, y, z) => {
+            if absolute_length(z)? != 0.0 {
+                return None;
+            }
+            Some([1.0, 0.0, 0.0, 1.0, absolute_lp(x)?, absolute_lp(y)?])
+        }
+    }
+}
+
+fn rotate_op(value: &Rotate) -> Option<[f32; 6]> {
+    match value {
+        Rotate::None => Some(IDENTITY),
+        Rotate::Rotate(angle) => Some(rotate_matrix(angle.radians())),
+        Rotate::Rotate3D(x, y, z, angle) => {
+            if *x == 0.0 && *y == 0.0 && *z != 0.0 {
+                let sign = if *z < 0.0 { -1.0 } else { 1.0 };
+                Some(rotate_matrix(angle.radians() * sign))
+            } else if *x == 0.0 && *y == 0.0 && *z == 0.0 {
+                Some(IDENTITY)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn scale_op(value: &Scale) -> Option<[f32; 6]> {
+    match value {
+        Scale::None => Some(IDENTITY),
+        Scale::Scale(x, y, z) => (*z == 1.0).then_some([*x, 0.0, 0.0, *y, 0.0, 0.0]),
+    }
+}
+
+fn static_transform_matrix(
+    transform: &style::values::computed::Transform,
+    translate: &Translate,
+    rotate: &Rotate,
+    scale: &Scale,
+) -> Option<[f32; 6]> {
+    let mut matrix = translate_op(translate)?;
+    matrix = mul_matrix(matrix, rotate_op(rotate)?);
+    matrix = mul_matrix(matrix, scale_op(scale)?);
+    for op in transform.0.iter() {
+        matrix = mul_matrix(matrix, transform_op(op)?);
+    }
+    Some(matrix)
 }
 
 fn length_pct_nonzero(value: LengthPct) -> bool {
@@ -550,14 +1133,35 @@ fn aspect_ratio(value: AspectRatio) -> Option<f32> {
 map_fn!(overflow_mode(value: StyloOverflow) -> OverflowMode; StyloOverflow::Visible => OverflowMode::Visible, StyloOverflow::Hidden => OverflowMode::Hidden, StyloOverflow::Clip => OverflowMode::Clip, StyloOverflow::Scroll => OverflowMode::Scroll, StyloOverflow::Auto => OverflowMode::Auto);
 map_fn!(flex_direction(value: StyloFlexDirection) -> FlexDirection; StyloFlexDirection::Row => FlexDirection::Row, StyloFlexDirection::RowReverse => FlexDirection::RowReverse, StyloFlexDirection::Column => FlexDirection::Column, StyloFlexDirection::ColumnReverse => FlexDirection::ColumnReverse);
 map_fn!(flex_basis(value: &FlexBasis) -> LengthPctAuto; FlexBasis::Content => LengthPctAuto::Auto, FlexBasis::Size(size) => size_value(size));
-map_fn!(align_value(flags: AlignFlags) -> AlignValue; AlignFlags::AUTO => AlignValue::Auto, AlignFlags::NORMAL => AlignValue::Normal, AlignFlags::STRETCH => AlignValue::Stretch, AlignFlags::START | AlignFlags::FLEX_START | AlignFlags::SELF_START | AlignFlags::LEFT => AlignValue::Start, AlignFlags::END | AlignFlags::FLEX_END | AlignFlags::SELF_END | AlignFlags::RIGHT => AlignValue::End, AlignFlags::CENTER | AlignFlags::ANCHOR_CENTER => AlignValue::Center, AlignFlags::BASELINE | AlignFlags::LAST_BASELINE => AlignValue::Baseline, AlignFlags::SPACE_BETWEEN => AlignValue::SpaceBetween, AlignFlags::SPACE_AROUND => AlignValue::SpaceAround, AlignFlags::SPACE_EVENLY => AlignValue::SpaceEvenly, _ => AlignValue::Normal);
+fn align_value(flags: AlignFlags) -> AlignValue {
+    match flags.value() {
+        AlignFlags::AUTO => AlignValue::Auto,
+        AlignFlags::NORMAL => AlignValue::Normal,
+        AlignFlags::STRETCH => AlignValue::Stretch,
+        AlignFlags::START | AlignFlags::FLEX_START | AlignFlags::SELF_START | AlignFlags::LEFT => {
+            AlignValue::Start
+        }
+        AlignFlags::END | AlignFlags::FLEX_END | AlignFlags::SELF_END | AlignFlags::RIGHT => {
+            AlignValue::End
+        }
+        AlignFlags::CENTER | AlignFlags::ANCHOR_CENTER => AlignValue::Center,
+        AlignFlags::BASELINE | AlignFlags::LAST_BASELINE => AlignValue::Baseline,
+        AlignFlags::SPACE_BETWEEN => AlignValue::SpaceBetween,
+        AlignFlags::SPACE_AROUND => AlignValue::SpaceAround,
+        AlignFlags::SPACE_EVENLY => AlignValue::SpaceEvenly,
+        _ => AlignValue::Normal,
+    }
+}
 map_fn!(gap_length(value: &NonNegativeLengthPercentageOrNormal) -> LengthPct; NonNegativeLengthPercentageOrNormal::Normal => LengthPct::Px(0.0), NonNegativeLengthPercentageOrNormal::LengthPercentage(lp) => length_pct(&lp.0));
-map_fn!(grid_track_list(value: &GridTemplateComponent) -> GridTrackList; GridTemplateComponent::None => GridTrackList::Tracks(Vec::new()), GridTemplateComponent::Subgrid(_) => GridTrackList::Subgrid, GridTemplateComponent::TrackList(list) => GridTrackList::Tracks(flatten_track_list(list)));
+map_fn!(grid_track_list(value: &GridTemplateComponent) -> GridTrackList; GridTemplateComponent::None => GridTrackList::Tracks(Vec::new()), GridTemplateComponent::Subgrid(_) => GridTrackList::Subgrid, GridTemplateComponent::TrackList(list) => flatten_track_list(list));
 map_fn!(table_layout(value: StyloTableLayout) -> TableLayoutMode; StyloTableLayout::Auto => TableLayoutMode::Auto, StyloTableLayout::Fixed => TableLayoutMode::Fixed);
 map_fn!(border_collapse(value: StyloBorderCollapse) -> BorderCollapse; StyloBorderCollapse::Separate => BorderCollapse::Separate, StyloBorderCollapse::Collapse => BorderCollapse::Collapse);
 map_fn!(caption_side(value: StyloCaptionSide) -> CaptionSide; StyloCaptionSide::Top => CaptionSide::Top, StyloCaptionSide::Bottom => CaptionSide::Bottom);
 map_fn!(line_height(value: LineHeight, font_size: f32) -> Option<f32>; LineHeight::Normal => None, LineHeight::Number(number) => Some(font_size * number.0), LineHeight::Length(length) => Some(length.px()));
 map_fn!(text_align(value: StyloTextAlign) -> TextAlign; StyloTextAlign::Start => TextAlign::Start, StyloTextAlign::End => TextAlign::End, StyloTextAlign::Left | StyloTextAlign::MozLeft => TextAlign::Left, StyloTextAlign::Right | StyloTextAlign::MozRight => TextAlign::Right, StyloTextAlign::Center | StyloTextAlign::MozCenter => TextAlign::Center, StyloTextAlign::Justify => TextAlign::Justify);
+map_fn!(word_break(value: StyloWordBreak) -> WordBreak; StyloWordBreak::BreakAll => WordBreak::BreakAll, StyloWordBreak::KeepAll => WordBreak::KeepAll, _ => WordBreak::Normal);
+map_fn!(overflow_wrap(value: StyloOverflowWrap) -> OverflowWrap; StyloOverflowWrap::Normal => OverflowWrap::Normal, StyloOverflowWrap::BreakWord => OverflowWrap::BreakWord, StyloOverflowWrap::Anywhere => OverflowWrap::Anywhere);
+map_fn!(line_break(value: StyloLineBreak) -> LineBreakStrictnessMode; StyloLineBreak::Auto => LineBreakStrictnessMode::Auto, StyloLineBreak::Loose => LineBreakStrictnessMode::Loose, StyloLineBreak::Normal => LineBreakStrictnessMode::Normal, StyloLineBreak::Strict => LineBreakStrictnessMode::Strict, StyloLineBreak::Anywhere => LineBreakStrictnessMode::Anywhere);
 map_fn!(break_between(value: BreakBetween) -> BreakValue; BreakBetween::Auto => BreakValue::Auto, BreakBetween::Avoid | BreakBetween::AvoidPage | BreakBetween::AvoidColumn | BreakBetween::AvoidRegion => BreakValue::Avoid, BreakBetween::Page => BreakValue::Page, BreakBetween::Always | BreakBetween::Left | BreakBetween::Right | BreakBetween::Recto | BreakBetween::Verso | BreakBetween::Column | BreakBetween::Region => BreakValue::Always);
 map_fn!(break_within(value: BreakWithin) -> BreakValue; BreakWithin::Auto => BreakValue::Auto, BreakWithin::Avoid | BreakWithin::AvoidPage | BreakWithin::AvoidColumn | BreakWithin::AvoidRegion => BreakValue::Avoid);
 
@@ -565,31 +1169,89 @@ map_fn!(border_width(width: &BorderSideWidth, style: BorderStyle) -> f32; _ if s
 map_fn!(flex_wrap(value: StyloFlexWrap) -> FlexWrap; _ if value.contains(StyloFlexWrap::WRAP_REVERSE) => FlexWrap::WrapReverse, _ if value.contains(StyloFlexWrap::WRAP) => FlexWrap::Wrap, _ => FlexWrap::NoWrap);
 
 #[cold]
-fn flatten_track_list(list: &StyloTrackList) -> Vec<TrackSize> {
-    const MAX_EXPANDED_TRACKS: usize = 1024;
-    let mut tracks = Vec::new();
+fn flatten_track_list(list: &StyloTrackList) -> GridTrackList {
+    let mut before = Vec::new();
+    let mut auto: Option<(bool, Vec<TrackSize>, Vec<TrackSize>)> = None;
     for value in list.values.iter() {
-        if tracks.len() >= MAX_EXPANDED_TRACKS {
-            break;
-        }
         match value {
-            TrackListValue::TrackSize(size) => tracks.push(track_size(size)),
-            TrackListValue::TrackRepeat(repeat) => {
-                let count = match repeat.count {
-                    RepeatCount::Number(count) => count.clamp(0, MAX_REPEAT_TRACKS as i32) as usize,
-                    RepeatCount::AutoFill | RepeatCount::AutoFit => 1,
-                };
-                for _ in 0..count {
-                    if tracks.len() >= MAX_EXPANDED_TRACKS {
-                        break;
-                    }
-                    let room = MAX_EXPANDED_TRACKS - tracks.len();
-                    tracks.extend(repeat.track_sizes.iter().take(room).map(track_size));
+            TrackListValue::TrackSize(size) => push_track(&mut before, &mut auto, track_size(size)),
+            TrackListValue::TrackRepeat(repeat) => match repeat.count {
+                RepeatCount::Number(count) => {
+                    expand_repeat_count(&repeat.track_sizes, count, &mut before, &mut auto);
                 }
-            }
+                RepeatCount::AutoFill | RepeatCount::AutoFit => {
+                    let fit = matches!(repeat.count, RepeatCount::AutoFit);
+                    expand_auto_repeat(&repeat.track_sizes, fit, &before, &mut auto);
+                }
+            },
         }
     }
-    tracks
+    if let Some((auto_fit, repeated, after)) = auto {
+        return GridTrackList::AutoRepeat {
+            auto_fit,
+            before,
+            repeated,
+            after,
+        };
+    }
+    GridTrackList::Tracks(before)
+}
+
+fn expand_repeat_count(
+    track_sizes: &[StyloTrackSize<LengthPercentage>],
+    count: i32,
+    before: &mut Vec<TrackSize>,
+    auto: &mut Option<(bool, Vec<TrackSize>, Vec<TrackSize>)>,
+) {
+    let count = count.clamp(0, MAX_REPEAT_TRACKS as i32) as usize;
+    for _ in 0..count {
+        for size in track_sizes {
+            if before.len() + auto.as_ref().map_or(0, |a| a.1.len() + a.2.len())
+                >= MAX_EXPANDED_TRACKS
+            {
+                break;
+            }
+            push_track(before, auto, track_size(size));
+        }
+    }
+}
+
+fn expand_auto_repeat(
+    track_sizes: &[StyloTrackSize<LengthPercentage>],
+    fit: bool,
+    before: &[TrackSize],
+    auto: &mut Option<(bool, Vec<TrackSize>, Vec<TrackSize>)>,
+) {
+    if auto.is_none() {
+        let repeated = track_sizes
+            .iter()
+            .take(MAX_EXPANDED_TRACKS)
+            .map(track_size)
+            .collect();
+        *auto = Some((fit, repeated, Vec::new()));
+        return;
+    }
+    let Some((_, _, after)) = auto.as_mut() else {
+        return;
+    };
+    for size in track_sizes {
+        if before.len() + after.len() >= MAX_EXPANDED_TRACKS {
+            break;
+        }
+        after.push(track_size(size));
+    }
+}
+
+fn push_track(
+    before: &mut Vec<TrackSize>,
+    auto: &mut Option<(bool, Vec<TrackSize>, Vec<TrackSize>)>,
+    track: TrackSize,
+) {
+    if let Some((_, _, after)) = auto.as_mut() {
+        after.push(track);
+    } else {
+        before.push(track);
+    }
 }
 
 map_fn!(first_implicit_track(value: &ImplicitGridTracks) -> TrackSize; _ => value.0.iter().next().map(track_size).unwrap_or(TrackSize::Auto));
@@ -745,7 +1407,8 @@ mod tests {
         assert!((lpx - 2.0).abs() < 1e-3 && (lpct - 0.1).abs() < 1e-3);
         assert_close(style.aspect_ratio.unwrap_or(0.0), 16.0 / 9.0);
         assert_eq!((style.z_index, style.order), (Some(7), 3));
-        assert!(style.has_transform && style.has_backdrop_filter);
+        assert!(style.has_transform() && style.has_backdrop_filter());
+        assert_eq!(style.transform, Some([1.0, 0.0, 0.0, 1.0, 4.0, 0.0]));
         assert_eq!(
             (style.flex_direction, style.flex_wrap),
             (FlexDirection::ColumnReverse, FlexWrap::Wrap)
@@ -777,5 +1440,130 @@ mod tests {
         assert_eq!(style.white_space, WhiteSpaceMode::PreWrap);
         assert_close(style.tab_size, 4.0);
         assert_eq!(style.break_before, BreakValue::Page);
+    }
+
+    #[test]
+    fn extracts_new_typography_and_visibility_properties() {
+        let style = style_for(
+            "font-family: \"Custom\", monospace; font-weight: 700; font-style: italic; \
+             font-stretch: 75%; font-kerning: none; font-variant-ligatures: none; \
+             vertical-align: middle; word-break: break-all; overflow-wrap: anywhere; \
+             line-break: strict; visibility: hidden; pointer-events: none; \
+             list-style-type: circle; list-style-position: inside;",
+        );
+        assert_eq!(&*style.font_families, &["Custom".to_string()]);
+        assert_eq!(style.generic_family, GenericFamily::Monospace);
+        assert_close(style.font_weight, 700.0);
+        assert_eq!(style.font_style, FontStyle::Italic);
+        assert_close(style.font_stretch, 75.0);
+        assert!(!style.font_kerning);
+        assert!(!style.font_ligatures);
+        assert_eq!(style.vertical_align, VerticalAlign::Middle);
+        assert_eq!(style.word_break, WordBreak::BreakAll);
+        assert_eq!(style.overflow_wrap, OverflowWrap::Anywhere);
+        assert_eq!(style.line_break, LineBreakStrictnessMode::Strict);
+        assert!(style.visibility_hidden);
+        assert!(style.pointer_events_none);
+        assert_eq!(style.list_style_type, ListStyleType::Circle);
+        assert!(style.list_style_inside);
+        assert_eq!(
+            style_for("vertical-align: super;").vertical_align,
+            VerticalAlign::Super
+        );
+        assert_eq!(
+            style_for("vertical-align: sub;").vertical_align,
+            VerticalAlign::Sub
+        );
+        assert_eq!(
+            style_for("vertical-align: 5px;").vertical_align,
+            VerticalAlign::Length(5.0)
+        );
+    }
+
+    #[test]
+    fn extracts_stacking_context_and_cb_triggers() {
+        let style = style_for(
+            "filter: blur(1px); isolation: isolate; mix-blend-mode: multiply; \
+             clip-path: inset(0); \
+             perspective: 10px; will-change: transform; \
+             transform-origin: 25% 75%; content: \"hi\";",
+        );
+        assert!(style.has_filter());
+        assert!(style.has_isolation());
+        assert!(style.has_mix_blend_mode());
+        assert!(style.has_clip_path());
+        assert!(style.has_perspective());
+        assert!(style.has_will_change_cb());
+        assert!(style.is_abs_cb() && style.is_fixed_cb());
+        assert_eq!(style.transform_origin_pct, [0.25, 0.75]);
+        assert_eq!(style.content_text.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn extracts_auto_repeat_grid_tracks() {
+        let style = style_for("grid-template-columns: 20px repeat(auto-fill, 30px 40px) 50px;");
+        assert_eq!(
+            style.grid_template_columns,
+            GridTrackList::AutoRepeat {
+                auto_fit: false,
+                before: vec![TrackSize::Px(20.0)],
+                repeated: vec![TrackSize::Px(30.0), TrackSize::Px(40.0)],
+                after: vec![TrackSize::Px(50.0)],
+            }
+        );
+        let fit = style_for("grid-template-columns: repeat(auto-fit, 10px);");
+        assert!(matches!(
+            fit.grid_template_columns,
+            GridTrackList::AutoRepeat { auto_fit: true, .. }
+        ));
+    }
+
+    #[test]
+    fn safe_and_unsafe_align_keywords_keep_their_value() {
+        let style = style_for(
+            "align-items: safe center; justify-content: unsafe center; \
+             align-self: safe flex-end;",
+        );
+        assert_eq!(style.align_items, AlignValue::Center);
+        assert_eq!(style.justify_content, AlignValue::Center);
+        assert_eq!(style.align_self, AlignValue::End);
+    }
+
+    #[test]
+    fn z_index_only_creates_stacking_context_when_applicable() {
+        let static_z = style_for("z-index: 5;");
+        assert!(!static_z.creates_stacking_context(false));
+        assert!(static_z.creates_stacking_context(true));
+        let positioned_z = style_for("position: relative; z-index: 5;");
+        assert!(positioned_z.creates_stacking_context(false));
+        let sticky = style_for("position: sticky;");
+        assert!(sticky.creates_stacking_context(false));
+    }
+
+    #[test]
+    fn inherited_for_anonymous_resets_non_inherited_properties() {
+        let parent = style_for(
+            "width: 100px; height: 50px; margin: 10px; padding: 5px; border: 2px solid; \
+             opacity: 0.5; z-index: 3; position: relative; display: block; \
+             font-size: 21px; line-height: 1.5; font-weight: 700; \
+             text-align: center; visibility: hidden; pointer-events: none;",
+        );
+        let anonymous = BoxStyle::inherited_for_anonymous(&parent, DisplayMode::Block);
+        assert_eq!(anonymous.display, DisplayMode::Block);
+        assert_eq!(anonymous.width, LengthPctAuto::Auto);
+        assert_eq!(anonymous.height, LengthPctAuto::Auto);
+        assert_eq!(anonymous.margin, [LengthPctAuto::Px(0.0); 4]);
+        assert_eq!(anonymous.padding, [LengthPct::Px(0.0); 4]);
+        assert_eq!(anonymous.border, [0.0; 4]);
+        assert_eq!(anonymous.opacity, 1.0);
+        assert_eq!(anonymous.z_index, None);
+        assert_eq!(anonymous.position, PositionKind::Static);
+        assert!(!anonymous.has_inline_edges());
+        assert_close(anonymous.font_size, 21.0);
+        assert_eq!(anonymous.line_height, Some(31.5));
+        assert_close(anonymous.font_weight, 700.0);
+        assert_eq!(anonymous.text_align, TextAlign::Center);
+        assert!(anonymous.visibility_hidden);
+        assert!(anonymous.pointer_events_none);
     }
 }

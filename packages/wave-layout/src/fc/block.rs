@@ -9,9 +9,6 @@ use crate::context::{
     ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, MarginStrut, OofCandidate,
     OofStaticPosition,
 };
-use crate::fc::flex::measure_flex;
-use crate::fc::replaced_oof::measure_replaced;
-use crate::fc::table::measure_table;
 use crate::fc::LayoutCtx;
 use crate::fragment::FragmentInit;
 use crate::geometry::{
@@ -25,6 +22,7 @@ use crate::style_extract::{
 use crate::{BoxId, FragmentId};
 
 pub use inner::{layout_block, measure_block};
+pub(crate) use inner::solve_auto_margins;
 
 #[rustfmt::skip]
 mod inner {
@@ -92,48 +90,94 @@ mod inner {
         let edges = resolve_edges(style, basis);
         let (padding, border) = (edges.padding, edges.border);
         let (pb_inline, pb_block) = (inline_extent(&edges), block_extent(&edges));
-        let plan = resolve_inline(style, space, &edges, forced_inline);
-        let (content_inline, margin_left, margin_right) = (plan.content, plan.margin_left, plan.margin_right);
+        let (content_inline, margin_left, margin_right) = if let Some(used) = space.used_inline {
+            (used.max(0.0), edges.margin[3].unwrap_or(0.0), edges.margin[1].unwrap_or(0.0))
+        } else {
+            let plan = resolve_inline(style, space, &edges, forced_inline);
+            (plan.content, plan.margin_left, plan.margin_right)
+        };
         let border_inline = content_inline + pb_inline;
-        let margin_top = edges.margin[0].unwrap_or(0.0);
-        let margin_bottom = edges.margin[2].unwrap_or(0.0);
-        let margin = PhysicalEdges { top: margin_top, right: margin_right, bottom: margin_bottom, left: margin_left };
+        let margin_top_initial = edges.margin[0].unwrap_or(0.0);
+        let margin_bottom_initial = edges.margin[2].unwrap_or(0.0);
         let block_basis = height_basis(space);
-        let min_h = bound_content(style.min_height, block_basis, pb_block, style.box_sizing).unwrap_or(0.0).max(0.0);
-        let max_h = bound_content(style.max_height, block_basis, pb_block, style.box_sizing).unwrap_or(f32::INFINITY).max(min_h);
-        let explicit_content = bound_content(style.height, block_basis, pb_block, style.box_sizing).map(|height| height.max(min_h).min(max_h));
+        let (min_h, max_h, explicit_content) = if let Some(used) = space.used_block {
+            (0.0, f32::INFINITY, Some(used.max(0.0)))
+        } else {
+            let min_h = bound_content(style.min_height, block_basis, pb_block, style.box_sizing).unwrap_or(0.0).max(0.0);
+            let max_h = bound_content(style.max_height, block_basis, pb_block, style.box_sizing).unwrap_or(f32::INFINITY).max(min_h);
+            let explicit = bound_content(style.height, block_basis, pb_block, style.box_sizing).map(|height| height.max(min_h).min(max_h));
+            (min_h, max_h, explicit)
+        };
         let establishes = establishes_bfc(style) || space.is_new_bfc;
         let mut local_exclusions = ExclusionSpace::new();
         let exclusions: &mut ExclusionSpace = if establishes { &mut local_exclusions } else { parent_exclusions };
         let (content_origin_x, content_origin_y) = (border[3] + padding[3], border[0] + padding[0]);
         let quirks_inherited = if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { None };
-        let child_pct_block = explicit_content.or(quirks_inherited);
+        let definite_from_space = if space.definite_block { space.pct_block.or(space.fixed_block) } else { None };
+        let child_pct_block = explicit_content.or(definite_from_space).or(quirks_inherited);
+        let margin = PhysicalEdges { top: margin_top_initial, right: margin_right, bottom: margin_bottom_initial, left: margin_left };
+        let stacking = ctx.creates_stacking_context(box_id);
         let fragment_id = ctx.fragments.alloc_fragment(
             FragmentInit::new(
                 box_id,
                 node_id,
-                PhysicalRect { x: margin_left, y: margin_top, width: border_inline, height: 0.0 },
+                PhysicalRect { x: margin_left, y: margin_top_initial, width: border_inline, height: 0.0 },
             )
             .padding(edges_to_physical(padding))
             .border(edges_to_physical(border))
             .margin(margin)
             .z_index(style.z_index)
-            .stacking_context(is_stacking_context(style))
+            .stacking_context(stacking)
             .positioned(style.position != PositionKind::Static)
             .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style))
             .clips_overflow(clips_overflow(style)),
         );
+        let collapse_top = !establishes && border[0] == 0.0 && padding[0] == 0.0;
+        let collapse_bottom = !establishes && border[2] == 0.0 && padding[2] == 0.0;
+        let (bfc_inline_offset, bfc_block_offset, bfc_container_inline) = if establishes {
+            (0.0, 0.0, content_inline)
+        } else {
+            (space.bfc_inline_offset + content_origin_x, space.fragmentainer_offset + content_origin_y, if space.bfc_container_inline > 0.0 { space.bfc_container_inline } else { content_inline })
+        };
+        let mut collapsed_top = MarginStrut::default();
+        collapsed_top.append(margin_top_initial);
         let mut walker = Walker {
             ctx, exclusions, space, content_inline, definite_content_block: explicit_content, child_pct_block,
             content_origin_x, content_origin_y, padding_left: padding[3], padding_top: padding[0],
             container_frag: fragment_id, cursor: 0.0, pending: MarginStrut::default(),
+            collapse_top_open: collapse_top, collapse_bottom_allowed: collapse_bottom, collapsed_top,
+            parent_margin_bottom: margin_bottom_initial,
+            bfc_inline_offset, bfc_block_offset, bfc_container_inline,
             first_baseline: None, last_baseline: None,
             ink: PhysicalRect { x: 0.0, y: 0.0, width: border_inline, height: 0.0 },
             max_x: border_inline, max_y: 0.0, intrinsic: IntrinsicAccum::default(),
         };
         walker.walk(box_id);
-        let Walker { ctx, exclusions, cursor, pending, first_baseline, last_baseline, ink, max_x, max_y, intrinsic, .. } = walker;
-        let auto_content = (cursor + pending.sum()).max(0.0);
+        let Walker { ctx, exclusions, cursor, pending, first_baseline, last_baseline, ink, max_x, max_y, intrinsic, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, .. } = walker;
+        let self_collapsing_parent = !establishes
+            && border[0] == 0.0 && padding[0] == 0.0 && border[2] == 0.0 && padding[2] == 0.0
+            && explicit_content.is_none() && min_h <= 0.0 && cursor <= 0.0 && style.height.is_auto()
+            && !matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable | DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid | DisplayMode::InlineBlock | DisplayMode::FlowRoot);
+        let (auto_content, effective_margin_top, effective_margin_bottom) = if self_collapsing_parent {
+            let mut combined = collapsed_top;
+            combined.combine(pending);
+            let mut bottom = MarginStrut::default();
+            bottom.append(parent_margin_bottom);
+            combined.combine(bottom);
+            (0.0, combined.sum(), combined.sum())
+        } else {
+            let top = collapsed_top.sum();
+            let bottom = if collapse_bottom_allowed {
+                let mut strut = MarginStrut::default();
+                strut.append(parent_margin_bottom);
+                strut.combine(pending);
+                strut.sum()
+            } else {
+                parent_margin_bottom
+            };
+            let auto = if collapse_bottom_allowed { cursor.max(0.0) } else { (cursor + pending.sum()).max(0.0) };
+            (auto, top, bottom)
+        };
         let mut content_block = explicit_content.unwrap_or_else(|| {
             if establishes { auto_content.max(exclusions.max_float_block_end()) } else { auto_content }
         });
@@ -141,7 +185,9 @@ mod inner {
         let border_block = content_block + pb_block;
         let intrinsic = finalize_intrinsic(style, basis, pb_inline, intrinsic);
         let (rel_x, rel_y) = relative_offset(style, basis, height_basis(space));
-        let border_rect = PhysicalRect { x: margin_left + rel_x, y: margin_top + rel_y, width: border_inline, height: border_block };
+        let effective_margin = PhysicalEdges { top: effective_margin_top, right: margin_right, bottom: effective_margin_bottom, left: margin_left };
+        ctx.fragments.set_margin(fragment_id, effective_margin);
+        let border_rect = PhysicalRect { x: margin_left + rel_x, y: effective_margin_top + rel_y, width: border_inline, height: border_block };
         let border_local = PhysicalRect { x: 0.0, y: 0.0, width: border_inline, height: border_block };
         let ink_overflow = union_rect(border_local, ink);
         let scroll_overflow = PhysicalSize { width: max_x.max(border_inline), height: max_y.max(border_block) };
@@ -152,6 +198,12 @@ mod inner {
         }
         ctx.fragments.set_ink_overflow(fragment_id, ink_overflow);
         ctx.fragments.set_scroll_overflow(fragment_id, scroll_overflow);
+        if style.position == PositionKind::Sticky {
+            let cb_frag = ctx.ancestor_fragment(box_id);
+            let cb_rect = cb_frag.and_then(|id| ctx.fragments.get(id).map(|f| { let b = f.border(ctx.fragments); let p = f.padding_rect(ctx.fragments); PhysicalRect { x: b.left, y: b.top, width: p.width, height: p.height } })).unwrap_or(PhysicalRect { x: 0.0, y: 0.0, width: content_inline, height: content_block });
+            let scroll = ctx.scroll_container_fragment(box_id);
+            crate::fc::replaced_oof::record_sticky_constraint_in(ctx, fragment_id, style, cb_rect, cb_frag, scroll);
+        }
         (fragment_id, intrinsic)
     }
 
@@ -160,6 +212,9 @@ mod inner {
         content_inline: f32, definite_content_block: Option<f32>, child_pct_block: Option<f32>,
         content_origin_x: f32, content_origin_y: f32, padding_left: f32, padding_top: f32,
         container_frag: FragmentId, cursor: f32, pending: MarginStrut,
+        collapse_top_open: bool, collapse_bottom_allowed: bool, collapsed_top: MarginStrut,
+        parent_margin_bottom: f32,
+        bfc_inline_offset: f32, bfc_block_offset: f32, bfc_container_inline: f32,
         first_baseline: Option<f32>, last_baseline: Option<f32>,
         ink: PhysicalRect, max_x: f32, max_y: f32, intrinsic: IntrinsicAccum,
     }
@@ -189,7 +244,7 @@ mod inner {
                 block_offset: self.padding_top + self.cursor + self.pending.sum(),
                 inline_cb_rect: None,
             };
-            self.ctx.oof_candidates.push(OofCandidate { box_id: child, static_pos, is_fixed: style.position == PositionKind::Fixed });
+            self.ctx.oof_candidates.push(OofCandidate { box_id: child, static_pos, is_fixed: style.position == PositionKind::Fixed, inline_cb_owner: None });
         }
 
         fn child_space(&self) -> ConstraintSpace {
@@ -200,7 +255,10 @@ mod inner {
             space.fixed_inline = Some(self.content_inline);
             space.pct_block = self.child_pct_block;
             space.fixed_block = None;
+            space.definite_block = false;
             space.is_new_bfc = false;
+            space.used_inline = None;
+            space.used_block = None;
             space.abs_block_y = self.space.abs_block_y + self.padding_top + self.cursor + self.pending.sum();
             space
         }
@@ -236,61 +294,133 @@ mod inner {
             let Some((border_w, border_h)) = self.ctx.fragments.get(fragment).map(|f| (f.border_rect.width, f.border_rect.height)) else { return };
             let outer_w = (border_w + margins[1] + margins[3]).max(0.0);
             let outer_h = (border_h + margins[0] + margins[2]).max(0.0);
-            let (band_y, band_start, band_end) = self.exclusions.find_band_for_box(self.cursor, outer_w, outer_h, self.content_inline);
+            let mut start_block = self.cursor;
+            let (clear_left, clear_right) = clear_flags(style.clear);
+            if clear_left || clear_right {
+                start_block = self.exclusions.clearance_offset(clear_left, clear_right, self.bfc_block_offset + start_block) - self.bfc_block_offset;
+            }
+            let (band_y_bfc, band_start_bfc, band_end_bfc) = self.exclusions.find_band_for_box(self.bfc_block_offset + start_block, outer_w, outer_h, self.bfc_container_inline);
+            let band_y = (band_y_bfc - self.bfc_block_offset).max(0.0);
+            let local_start = (band_start_bfc - self.bfc_inline_offset).clamp(0.0, self.content_inline);
+            let local_end = (band_end_bfc - self.bfc_inline_offset).clamp(local_start, self.content_inline);
             let side = if style.float == FloatSide::Right { FloatBandSide::Right } else { FloatBandSide::Left };
-            let inline_pos = match side { FloatBandSide::Left => band_start, FloatBandSide::Right => (band_end - outer_w).max(band_start) };
-            let rect = LogicalRect { origin: LogicalPoint { inline: inline_pos, block: band_y }, size: LogicalSize { inline: outer_w, block: outer_h } };
+            let inline_pos = match side { FloatBandSide::Left => local_start, FloatBandSide::Right => (local_end - outer_w).max(local_start) };
+            let rect = LogicalRect { origin: LogicalPoint { inline: self.bfc_inline_offset + inline_pos, block: band_y_bfc }, size: LogicalSize { inline: outer_w, block: outer_h } };
             self.exclusions.add_float(FloatExclusion { rect, side });
             let (rel_x, rel_y) = relative_offset(style, self.content_inline, self.definite_content_block);
             let (x, y) = (self.content_origin_x + inline_pos + margins[3] + rel_x, self.content_origin_y + band_y + margins[0] + rel_y);
             place_fragment(self.ctx, fragment, x, y);
             self.ctx.fragments.append_child(self.container_frag, fragment);
+            if style.position == PositionKind::Sticky {
+                let cb_rect = container_padding_rect(self.ctx, self.container_frag);
+                let scroll = self.ctx.scroll_container_fragment(child);
+                crate::fc::replaced_oof::record_sticky_constraint_in(self.ctx, fragment, style, cb_rect, Some(self.container_frag), scroll);
+            }
             let cmin = intrinsic.min_content.max(0.0) + pb_inline + margins[1] + margins[3];
             let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + pb_inline + margins[1] + margins[3];
             self.intrinsic.add(style, cmin, cmax);
             self.include_child(fragment);
         }
 
-        fn layout_float_box(&mut self, child: BoxId, kind: BoxKind, space: &ConstraintSpace, content_width: f32, pb_inline: f32) -> (FragmentId, IntrinsicSizes) {
-            if is_block_kind(kind) { return layout_block_inner(self.ctx, child, space, self.exclusions, Some(content_width)); }
+        fn layout_float_box(&mut self, child: BoxId, _kind: BoxKind, space: &ConstraintSpace, content_width: f32, pb_inline: f32) -> (FragmentId, IntrinsicSizes) {
             let mut space = space.clone();
             let border_width = (content_width + pb_inline).max(0.0);
             space.available.inline = border_width;
             space.pct_inline = Some(border_width);
             space.fixed_inline = Some(border_width);
+            space.used_inline = Some(content_width.max(0.0));
             layout_box_intrinsic(self.ctx, child, &space, self.exclusions)
         }
 
         fn layout_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind) {
             let edges = resolve_edges(style, self.content_inline);
             let top_margin = edges.margin[0].unwrap_or(0.0);
-            let bottom_margin = edges.margin[2].unwrap_or(0.0);
-            self.pending.append(top_margin);
-            let mut border_top = self.cursor + self.pending.sum();
-            let (clear_left, clear_right) = clear_flags(style.clear);
-            if clear_left || clear_right { border_top = self.exclusions.clearance_offset(clear_left, clear_right, border_top); }
-            let space = self.child_space();
+            let left_margin = edges.margin[3].unwrap_or(0.0);
+            let base_pending = self.pending;
+            let mut provisional = base_pending;
+            provisional.append(top_margin);
+            let provisional_top = self.cursor + provisional.sum();
+            let mut space = self.child_space();
+            space.fragmentainer_offset = self.bfc_block_offset + provisional_top;
+            space.bfc_inline_offset = self.bfc_inline_offset + left_margin;
+            space.bfc_container_inline = self.bfc_container_inline;
             let avoid_floats = kind == BoxKind::Replaced || establishes_bfc(style);
             let (fragment, intrinsic) = layout_box_intrinsic(self.ctx, child, &space, self.exclusions);
             let Some(fragment_ref) = self.ctx.fragments.get(fragment) else { return };
-            let (margin, border_rect) = (fragment_ref.margin(self.ctx.fragments), fragment_ref.border_rect);
+            let mut margin = fragment_ref.margin(self.ctx.fragments);
+            let border_rect = fragment_ref.border_rect;
+            if kind == BoxKind::Replaced {
+                let left = edges.margin[3];
+                let right = edges.margin[1];
+                let top = edges.margin[0].unwrap_or(0.0);
+                let bottom = edges.margin[2].unwrap_or(0.0);
+                let (ml, mr) = match (left, right) {
+                    (Some(l), Some(r)) => (l, r),
+                    _ => {
+                        let free = self.content_inline - border_rect.width - left.unwrap_or(0.0) - right.unwrap_or(0.0);
+                        solve_auto_margins(left, right, free, style.direction)
+                    }
+                };
+                margin = PhysicalEdges { top, right: mr, bottom, left: ml };
+                self.ctx.fragments.set_margin(fragment, margin);
+            }
             let outer_w = (border_rect.width + margin.left + margin.right).max(0.0);
             let outer_h = (border_rect.height + margin.top + margin.bottom).max(0.0);
-            let mut mb_top = border_top - top_margin;
+            let mut combined_pending = base_pending;
+            combined_pending.append(margin.top);
+            let pre_clear_top = self.cursor + combined_pending.sum();
+            let mut border_top = pre_clear_top;
+            let (clear_left, clear_right) = clear_flags(style.clear);
+            if clear_left || clear_right {
+                border_top = self.exclusions.clearance_offset(clear_left, clear_right, self.bfc_block_offset + border_top) - self.bfc_block_offset;
+            }
+            let has_clearance = border_top > pre_clear_top;
+            let self_collapsing = matches!(kind, BoxKind::Block | BoxKind::AnonymousBlock) && is_self_collapsing(style, &border_rect, &edges);
+            let mut placed_border_top = border_top;
             let mut inline_shift = 0.0;
             if avoid_floats {
-                let (band_y, band_start, _) = self.exclusions.find_band_for_box(mb_top, outer_w, outer_h, self.content_inline);
-                mb_top = band_y;
-                inline_shift = band_start;
+                let mb_top = border_top - margin.top;
+                let (band_y_bfc, band_start_bfc, _) = self.exclusions.find_band_for_box(self.bfc_block_offset + mb_top, outer_w, outer_h, self.bfc_container_inline);
+                placed_border_top = (band_y_bfc - self.bfc_block_offset) + margin.top;
+                inline_shift = (band_start_bfc - self.bfc_inline_offset).max(0.0);
             }
-            let placed_border_top = mb_top + margin.top;
+            let mut advance_cursor = true;
+            if has_clearance {
+                self.collapse_top_open = false;
+            } else if self.collapse_top_open {
+                if self_collapsing {
+                    self.pending = combined_pending;
+                    self.pending.append(margin.bottom);
+                    placed_border_top = 0.0;
+                    advance_cursor = false;
+                } else {
+                    self.collapsed_top.combine(combined_pending);
+                    self.pending = MarginStrut::default();
+                    self.collapse_top_open = false;
+                    if !avoid_floats {
+                        placed_border_top = 0.0;
+                    }
+                }
+            }
             let (rel_x, rel_y) = relative_offset(style, self.content_inline, self.definite_content_block);
-            let (x, y) = (self.content_origin_x + inline_shift + margin.left + rel_x, self.content_origin_y + mb_top + margin.top + rel_y);
+            let (x, y) = (self.content_origin_x + inline_shift + margin.left + rel_x, self.content_origin_y + placed_border_top + rel_y);
             place_fragment(self.ctx, fragment, x, y);
             self.ctx.fragments.append_child(self.container_frag, fragment);
-            self.cursor = placed_border_top + border_rect.height.max(0.0);
-            self.pending = MarginStrut::default();
-            self.pending.append(bottom_margin);
+            if advance_cursor {
+                if self_collapsing {
+                    self.pending = combined_pending;
+                    self.pending.append(margin.bottom);
+                } else {
+                    self.cursor = placed_border_top + border_rect.height.max(0.0);
+                    self.pending = MarginStrut::default();
+                    self.pending.append(margin.bottom);
+                }
+            }
+            if style.position == PositionKind::Sticky {
+                let cb_rect = container_padding_rect(self.ctx, self.container_frag);
+                let scroll = self.ctx.scroll_container_fragment(child);
+                crate::fc::replaced_oof::record_sticky_constraint_in(self.ctx, fragment, style, cb_rect, Some(self.container_frag), scroll);
+            }
             self.update_baselines(fragment);
             self.include_child(fragment);
             let outer_pb = inline_extent(&edges);
@@ -321,15 +451,26 @@ mod inner {
     }
 
     fn measure_box(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
-        let boxes = ctx.boxes;
-        let Some(node) = boxes.get(box_id) else { return IntrinsicSizes::default() };
-        match node.kind {
-            BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::InlineBlock | BoxKind::TableCell => measure_block(ctx, box_id, space),
-            BoxKind::Replaced => measure_replaced(ctx, box_id, space),
-            BoxKind::Flex => measure_flex(ctx, box_id, space),
-            BoxKind::Table => measure_table(ctx, box_id, space),
-            _ => ctx.measure_intrinsic(box_id, space),
-        }
+        ctx.measure_intrinsic(box_id, space)
+    }
+
+    fn container_padding_rect(ctx: &LayoutCtx<'_>, frag: FragmentId) -> PhysicalRect {
+        ctx.fragments.get(frag).map(|f| {
+            let b = f.border(ctx.fragments);
+            let p = f.padding_rect(ctx.fragments);
+            PhysicalRect { x: b.left, y: b.top, width: p.width, height: p.height }
+        }).unwrap_or_default()
+    }
+
+    fn is_self_collapsing(style: &BoxStyle, border_rect: &PhysicalRect, edges: &ResolvedEdges) -> bool {
+        border_rect.height <= 0.0
+            && (style.height.is_auto() || matches!(style.height, LengthPctAuto::Px(px) if px == 0.0))
+            && (matches!(style.min_height, LengthPctAuto::Auto)
+                || matches!(style.min_height, LengthPctAuto::Px(px) if px == 0.0))
+            && edges.border[0] == 0.0 && edges.border[2] == 0.0
+            && edges.padding[0] == 0.0 && edges.padding[2] == 0.0
+            && !establishes_bfc(style)
+            && !matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable | DisplayMode::TableRowGroup | DisplayMode::TableRow | DisplayMode::TableCell)
     }
 
     fn layout_box_intrinsic(
@@ -352,21 +493,16 @@ mod inner {
         )
     }
 
-    fn is_block_kind(kind: BoxKind) -> bool {
-        matches!(kind, BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::InlineBlock | BoxKind::TableCell)
-    }
-
     fn establishes_bfc(style: &BoxStyle) -> bool {
         if style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible { return true; }
         if style.float != FloatSide::None { return true; }
         if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) { return true; }
-        matches!(style.display, DisplayMode::InlineBlock | DisplayMode::FlowRoot | DisplayMode::TableCell | DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid)
+        if style.has_contain_cb() { return true; }
+        matches!(style.display, DisplayMode::InlineBlock | DisplayMode::FlowRoot | DisplayMode::TableCell | DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid | DisplayMode::Table | DisplayMode::InlineTable)
     }
 
     fn is_oof(style: &BoxStyle) -> bool { matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) }
     fn clips_overflow(style: &BoxStyle) -> bool { style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible }
-    fn is_stacking_context(style: &BoxStyle) -> bool { style.z_index.is_some() || style.opacity < 1.0 || style.has_transform || style.has_backdrop_filter }
-
     fn inline_basis(space: &ConstraintSpace) -> f32 { space.pct_inline.unwrap_or(space.available.inline).max(0.0) }
     fn height_basis(space: &ConstraintSpace) -> Option<f32> { if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { space.pct_block } }
 
@@ -408,7 +544,7 @@ mod inner {
         InlinePlan { content, margin_left, margin_right }
     }
 
-    fn solve_auto_margins(left: Option<f32>, right: Option<f32>, free: f32, direction: Direction) -> (f32, f32) {
+    pub(crate) fn solve_auto_margins(left: Option<f32>, right: Option<f32>, free: f32, direction: Direction) -> (f32, f32) {
         match (left, right) {
             (None, None) if free >= 0.0 => (free * 0.5, free * 0.5),
             (None, None) if direction == Direction::Rtl => (free, 0.0),
@@ -629,6 +765,108 @@ mod inner {
             let intrinsic = measure_block(&mut ctx, box_id, &space);
             close(intrinsic.min_content, 70.0);
             close(intrinsic.max_content, 70.0);
+        }
+
+        #[test]
+        fn parent_and_first_child_top_margins_collapse() {
+            let mut tree = BoxTree::new();
+            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
+            let parent = alloc(&mut tree, Some(root), BoxKind::Block, style! { margin: [p(10.0), p(0.0), p(0.0), p(0.0)] });
+            let child = alloc(&mut tree, Some(parent), BoxKind::Block, style! {
+                margin: [p(30.0), p(0.0), p(0.0), p(0.0)], height: p(20.0)
+            });
+            let result = run(&tree, root, &viewport());
+            let parent_frag = find(&result.fragments, result.root, parent);
+            let child_frag = find(&result.fragments, result.root, child);
+            close(parent_frag.border_rect.y, 30.0);
+            close(child_frag.border_rect.y, 0.0);
+            close(parent_frag.border_rect.height, 20.0);
+            close(find(&result.fragments, result.root, root).border_rect.height, 50.0);
+        }
+
+        #[test]
+        fn empty_self_collapsing_block_propagates_margin_strut() {
+            let mut tree = BoxTree::new();
+            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
+            let first = alloc(&mut tree, Some(root), BoxKind::Block, style! {
+                height: p(10.0), margin: [p(0.0), p(0.0), p(20.0), p(0.0)]
+            });
+            let empty = alloc(&mut tree, Some(root), BoxKind::Block, style! {
+                margin: [p(10.0), p(0.0), p(30.0), p(0.0)]
+            });
+            let last = alloc(&mut tree, Some(root), BoxKind::Block, style! {
+                height: p(10.0), margin: [p(5.0), p(0.0), p(0.0), p(0.0)]
+            });
+            let result = run(&tree, root, &viewport());
+            close(find(&result.fragments, result.root, first).border_rect.y, 0.0);
+            close(find(&result.fragments, result.root, last).border_rect.y, 40.0);
+            close(find(&result.fragments, result.root, root).border_rect.height, 50.0);
+            assert!(find(&result.fragments, result.root, empty).border_rect.height <= 0.0);
+        }
+
+        #[test]
+        fn replaced_block_auto_margins_center() {
+            let mut tree = BoxTree::new();
+            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
+            let replaced = alloc(&mut tree, Some(root), BoxKind::Replaced, style! {
+                width: p(40.0), height: p(20.0),
+                margin: [p(0.0), LengthPctAuto::Auto, p(0.0), LengthPctAuto::Auto]
+            });
+            let result = run(&tree, root, &viewport());
+            rect(find(&result.fragments, result.root, replaced), 80.0, 0.0, 40.0, 20.0);
+        }
+
+        #[test]
+        fn float_with_inline_text_lays_out_text_and_encloses_height() {
+            let mut tree = BoxTree::new();
+            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
+            let float = alloc(&mut tree, Some(root), BoxKind::Block, style! {
+                float: FloatSide::Left, width: p(80.0)
+            });
+            let sid = tree.push_style(style! { font_size: 10.0, line_height: Some(12.0) });
+            let text = tree.alloc_synthetic_text("hello".into(), sid);
+            tree.append_child(float, text);
+            let result = run(&tree, root, &viewport());
+            let float_frag = find(&result.fragments, result.root, float);
+            assert!(float_frag.border_rect.height > 0.0, "float height={}", float_frag.border_rect.height);
+            assert!(find(&result.fragments, result.root, root).border_rect.height >= float_frag.border_rect.height);
+            assert!(!result.fragments.glyphs().is_empty());
+        }
+
+        #[test]
+        fn float_clear_moves_below_previous_float() {
+            let mut tree = BoxTree::new();
+            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
+            alloc(&mut tree, Some(root), BoxKind::Block, style! {
+                float: FloatSide::Left, width: p(80.0), height: p(30.0)
+            });
+            let cleared = alloc(&mut tree, Some(root), BoxKind::Block, style! {
+                float: FloatSide::Left, clear: ClearSide::Both, width: p(40.0), height: p(10.0)
+            });
+            let result = run(&tree, root, &viewport());
+            close(find(&result.fragments, result.root, cleared).border_rect.y, 30.0);
+        }
+
+        #[test]
+        fn nested_non_bfc_floats_use_bfc_coordinates() {
+            let mut tree = BoxTree::new();
+            let root = alloc(&mut tree, None, BoxKind::Block, style! {
+                width: p(300.0), display: DisplayMode::Block
+            });
+            let nested = alloc(&mut tree, Some(root), BoxKind::Block, style! {
+                width: p(200.0), margin: [p(20.0), p(0.0), p(0.0), p(10.0)], display: DisplayMode::Block
+            });
+            alloc(&mut tree, Some(nested), BoxKind::Block, style! {
+                float: FloatSide::Left, width: p(80.0), height: p(40.0), display: DisplayMode::Block
+            });
+            let avoids = alloc(&mut tree, Some(root), BoxKind::Replaced, style! {
+                width: p(50.0), height: p(20.0)
+            });
+            let result = run(&tree, root, &viewport());
+            let fragment = find(&result.fragments, result.root, avoids);
+            close(fragment.border_rect.x, 90.0);
+            close(fragment.border_rect.y, 20.0);
+            close(fragment.border_rect.width, 50.0);
         }
     }
 }

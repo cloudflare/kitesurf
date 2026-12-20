@@ -37,6 +37,7 @@ pub struct StickyConstraint {
     pub bottom: Option<f32>,
     pub left: Option<f32>,
     pub containing_block: PhysicalRect,
+    pub containing_block_fragment: Option<FragmentId>,
     pub scroll_container_fragment: Option<FragmentId>,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -107,6 +108,11 @@ const FLAG_FLOAT: u32 = 1 << 2;
 const FLAG_CLIPS_OVERFLOW: u32 = 1 << 3;
 const FLAG_CUSTOM_INK: u32 = 1 << 4;
 const FLAG_CUSTOM_SCROLL: u32 = 1 << 5;
+const FLAG_VISIBILITY_HIDDEN: u32 = 1 << 9;
+const FLAG_POINTER_EVENTS_NONE: u32 = 1 << 10;
+const FLAG_OFFSET_ROOT: u32 = 1 << 11;
+const FLAG_BODY: u32 = 1 << 12;
+const FLAG_TABLE_PART: u32 = 1 << 13;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
 const PAYLOAD_NONE: u32 = 0;
@@ -124,6 +130,8 @@ pub struct FragmentRare {
     pub ink_overflow: PhysicalRect,
     pub scroll_overflow: PhysicalSize,
     pub z_index: Option<i32>,
+    pub transform: Option<[f32; 6]>,
+    pub transform_origin_pct: [f32; 2],
 }
 
 /// Hot fragment data packed into an exact 64-byte single-cache-line record.
@@ -251,6 +259,56 @@ impl Fragment {
     }
 
     #[inline]
+    pub fn visibility_hidden(&self) -> bool {
+        self.flags & FLAG_VISIBILITY_HIDDEN != 0
+    }
+
+    #[inline]
+    pub fn set_visibility_hidden(&mut self, value: bool) {
+        self.set_flag(FLAG_VISIBILITY_HIDDEN, value);
+    }
+
+    #[inline]
+    pub fn pointer_events_none(&self) -> bool {
+        self.flags & FLAG_POINTER_EVENTS_NONE != 0
+    }
+
+    #[inline]
+    pub fn set_pointer_events_none(&mut self, value: bool) {
+        self.set_flag(FLAG_POINTER_EVENTS_NONE, value);
+    }
+
+    #[inline]
+    pub fn offset_root(&self) -> bool {
+        self.flags & FLAG_OFFSET_ROOT != 0
+    }
+
+    #[inline]
+    pub fn set_offset_root(&mut self, value: bool) {
+        self.set_flag(FLAG_OFFSET_ROOT, value);
+    }
+
+    #[inline]
+    pub fn is_body(&self) -> bool {
+        self.flags & FLAG_BODY != 0
+    }
+
+    #[inline]
+    pub fn set_is_body(&mut self, value: bool) {
+        self.set_flag(FLAG_BODY, value);
+    }
+
+    #[inline]
+    pub fn is_table_part(&self) -> bool {
+        self.flags & FLAG_TABLE_PART != 0
+    }
+
+    #[inline]
+    pub fn set_table_part(&mut self, value: bool) {
+        self.set_flag(FLAG_TABLE_PART, value);
+    }
+
+    #[inline]
     pub fn payload(&self) -> FragmentPayload {
         let kind = (self.flags & PAYLOAD_MASK) >> PAYLOAD_SHIFT;
         match kind {
@@ -342,6 +400,17 @@ impl Fragment {
     #[inline]
     pub fn z_index(&self, tree: &FragmentTree) -> Option<i32> {
         self.rare(tree).and_then(|rare| rare.z_index)
+    }
+
+    #[inline]
+    pub fn transform(&self, tree: &FragmentTree) -> Option<[f32; 6]> {
+        self.rare(tree).and_then(|rare| rare.transform)
+    }
+
+    #[inline]
+    pub fn transform_origin_pct(&self, tree: &FragmentTree) -> [f32; 2] {
+        self.rare(tree)
+            .map_or([0.5, 0.5], |rare| rare.transform_origin_pct)
     }
 
     pub fn padding_rect(&self, tree: &FragmentTree) -> PhysicalRect {
@@ -520,6 +589,8 @@ pub struct FragmentTree {
     root: Option<FragmentId>,
     node_first_fragment: FxHashMap<NodeId, FragmentId>,
     node_extra_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
+    inline_node_fragment: FxHashMap<NodeId, FragmentId>,
+    alloc_order: Vec<FragmentId>,
 }
 
 impl FragmentTree {
@@ -563,12 +634,18 @@ impl FragmentTree {
                 ink_overflow: ink,
                 scroll_overflow: scroll,
                 z_index: init.z_index,
+                transform: None,
+                transform_origin_pct: [0.5, 0.5],
             });
             fragment.rare_idx = slot;
         }
+        self.push_fragment(fragment)
+    }
+    fn push_fragment(&mut self, fragment: Fragment) -> FragmentId {
         let node_id = fragment.node_id;
         let index = self.fragments.alloc(fragment);
         let id = FragmentId::from_index(index).expect("fragment arena exhausted");
+        self.alloc_order.push(id);
         if let Some(node) = node_id {
             match self.node_first_fragment.entry(node) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -586,6 +663,34 @@ impl FragmentTree {
             }
         }
         id
+    }
+    fn unregister_node(&mut self, node_id: Option<NodeId>, id: FragmentId) {
+        let Some(node) = node_id else { return };
+        if self.node_first_fragment.get(&node) == Some(&id) {
+            let next = self.node_extra_fragments.get_mut(&node).and_then(|list| {
+                if list.is_empty() {
+                    None
+                } else {
+                    Some(list.remove(0))
+                }
+            });
+            match next {
+                Some(next) => {
+                    self.node_first_fragment.insert(node, next);
+                }
+                None => {
+                    self.node_first_fragment.remove(&node);
+                    self.node_extra_fragments.remove(&node);
+                }
+            }
+            return;
+        }
+        if let Some(list) = self.node_extra_fragments.get_mut(&node) {
+            list.retain(|candidate| *candidate != id);
+            if list.is_empty() {
+                self.node_extra_fragments.remove(&node);
+            }
+        }
     }
     pub fn set_padding(&mut self, id: FragmentId, padding: PhysicalEdges) {
         let Some(rare_idx) = self.get(id).map(|fragment| fragment.rare_idx) else {
@@ -656,6 +761,345 @@ impl FragmentTree {
         }
     }
 
+    pub fn set_transform(
+        &mut self,
+        id: FragmentId,
+        transform: Option<[f32; 6]>,
+        origin_pct: [f32; 2],
+    ) {
+        let Some(rare_idx) = self.get(id).map(|fragment| fragment.rare_idx) else {
+            return;
+        };
+        if rare_idx == NO_RARE && transform.is_none() {
+            return;
+        }
+        let Some(index) = self.ensure_rare_index(id) else {
+            return;
+        };
+        if let Some(rare) = self.rare.get_mut(index) {
+            rare.transform = transform;
+            rare.transform_origin_pct = origin_pct;
+        }
+    }
+
+    pub fn set_visibility_hidden(&mut self, id: FragmentId, value: bool) {
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.set_visibility_hidden(value);
+        }
+    }
+
+    pub fn set_pointer_events_none(&mut self, id: FragmentId, value: bool) {
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.set_pointer_events_none(value);
+        }
+    }
+
+    pub fn set_offset_root(&mut self, id: FragmentId, value: bool) {
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.set_offset_root(value);
+        }
+    }
+
+    pub fn set_is_body(&mut self, id: FragmentId, value: bool) {
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.set_is_body(value);
+        }
+    }
+
+    pub fn set_table_part(&mut self, id: FragmentId, value: bool) {
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.set_table_part(value);
+        }
+    }
+
+    pub fn register_inline_node(&mut self, node: NodeId, fragment: FragmentId) {
+        self.inline_node_fragment.insert(node, fragment);
+    }
+
+    pub fn inline_fragment_for_node(&self, node: NodeId) -> Option<FragmentId> {
+        self.inline_node_fragment.get(&node).copied()
+    }
+
+    pub fn mark(&self) -> FragmentMark {
+        FragmentMark {
+            alloc_order: self.alloc_order.len(),
+            rare: self.rare.len(),
+            lines: self.lines.len(),
+            line_items: self.line_items.len(),
+            glyphs: self.shaped_glyphs.len(),
+            sticky: self.sticky_constraints.len(),
+            grid: self.grid_infos.len(),
+        }
+    }
+
+    pub fn rollback(&mut self, mark: FragmentMark) {
+        while self.alloc_order.len() > mark.alloc_order {
+            if let Some(id) = self.alloc_order.pop() {
+                if let Some(fragment) = self.fragments.get(id.index()) {
+                    let node = fragment.node_id;
+                    self.unregister_node(node, id);
+                }
+                self.fragments.free(id.index());
+            }
+        }
+        self.rare.truncate(mark.rare);
+        self.lines.truncate(mark.lines);
+        self.line_items.truncate(mark.line_items);
+        self.shaped_glyphs.truncate(mark.glyphs);
+        self.sticky_constraints.truncate(mark.sticky);
+        self.grid_infos.truncate(mark.grid);
+        let stale: Vec<NodeId> = self
+            .inline_node_fragment
+            .iter()
+            .filter(|(_, frag)| self.fragments.get(frag.index()).is_none())
+            .map(|(node, _)| *node)
+            .collect();
+        for node in stale {
+            self.inline_node_fragment.remove(&node);
+        }
+    }
+
+    pub fn copy_subtree_from(
+        &mut self,
+        src: &FragmentTree,
+        src_id: FragmentId,
+    ) -> Option<(FragmentId, Vec<(FragmentId, FragmentId)>)> {
+        let mut mapping = Vec::new();
+        let root = self.copy_node_from(src, src_id, &mut mapping)?;
+        Some((root, mapping))
+    }
+
+    fn copy_node_from(
+        &mut self,
+        src: &FragmentTree,
+        src_id: FragmentId,
+        mapping: &mut Vec<(FragmentId, FragmentId)>,
+    ) -> Option<FragmentId> {
+        let source = *src.get(src_id)?;
+        let rare = if source.rare_idx == NO_RARE {
+            None
+        } else {
+            src.rare.get(source.rare_idx as usize).copied()
+        };
+        let payload = source.payload();
+        let mut fragment = source;
+        fragment.parent = None;
+        fragment.next_sibling = None;
+        fragment.first_child = None;
+        fragment.last_child = None;
+        fragment.rare_idx = NO_RARE;
+        fragment.set_payload(FragmentPayload::None);
+        let new_id = self.push_fragment(fragment);
+        mapping.push((src_id, new_id));
+        if let Some(rare) = rare {
+            let slot = u32::try_from(self.rare.len()).expect("fragment rare storage exhausted");
+            assert!(slot != NO_RARE, "fragment rare storage exhausted");
+            self.rare.push(rare);
+            if let Some(slot_frag) = self.get_mut(new_id) {
+                slot_frag.rare_idx = slot;
+            }
+        }
+        let mut child = source.first_child;
+        while let Some(child_id) = child {
+            let next = src.get(child_id).and_then(|f| f.next_sibling);
+            if let Some(new_child) = self.copy_node_from(src, child_id, mapping) {
+                self.append_child(new_id, new_child);
+            }
+            child = next;
+        }
+        self.copy_payload(src, src_id, new_id, payload, mapping);
+        Some(new_id)
+    }
+
+    fn copy_payload(
+        &mut self,
+        src: &FragmentTree,
+        src_id: FragmentId,
+        new_id: FragmentId,
+        payload: FragmentPayload,
+        mapping: &[(FragmentId, FragmentId)],
+    ) {
+        match payload {
+            FragmentPayload::None => {}
+            FragmentPayload::EvictedInline { line_count } => {
+                if let Some(f) = self.get_mut(new_id) {
+                    f.set_payload(FragmentPayload::EvictedInline { line_count });
+                }
+            }
+            FragmentPayload::Sticky(index) => {
+                let Some(mut constraint) = src.sticky(index).copied() else {
+                    return;
+                };
+                constraint.containing_block_fragment = constraint
+                    .containing_block_fragment
+                    .and_then(|id| map_fragment(mapping, id));
+                constraint.scroll_container_fragment = constraint
+                    .scroll_container_fragment
+                    .and_then(|id| map_fragment(mapping, id));
+                let new_index = self.push_sticky(constraint);
+                if let Some(f) = self.get_mut(new_id) {
+                    f.set_payload(FragmentPayload::Sticky(new_index));
+                }
+            }
+            FragmentPayload::Grid(index) => {
+                let Some(info) = src.grid_info(index).cloned() else {
+                    return;
+                };
+                let new_index = self.push_grid_info(info);
+                if let Some(f) = self.get_mut(new_id) {
+                    f.set_payload(FragmentPayload::Grid(new_index));
+                }
+            }
+            FragmentPayload::LineRange { start, len } => {
+                let start = start as usize;
+                let lines = src
+                    .lines
+                    .get(start..start.saturating_add(len as usize))
+                    .unwrap_or(&[]);
+                let mut new_lines: SmallVec<[LineBox; 4]> = SmallVec::with_capacity(lines.len());
+                let mut nodes: SmallVec<[NodeId; 4]> = SmallVec::new();
+                for line in lines {
+                    let mut copied = *line;
+                    let item_start = line.item_start as usize;
+                    let items = src
+                        .line_items
+                        .get(item_start..item_start.saturating_add(line.item_len as usize))
+                        .unwrap_or(&[]);
+                    let mut new_items: SmallVec<[LineItem; 4]> =
+                        SmallVec::with_capacity(items.len());
+                    for item in items {
+                        new_items.push(self.remap_line_item(src, item, mapping, &mut nodes));
+                    }
+                    let (item_start, item_len) = self.push_line_items(&new_items);
+                    copied.item_start = item_start;
+                    copied.item_len = item_len;
+                    new_lines.push(copied);
+                }
+                let (new_start, new_len) = self.push_lines(new_lines);
+                if let Some(f) = self.get_mut(new_id) {
+                    f.set_payload(FragmentPayload::LineRange {
+                        start: new_start,
+                        len: new_len,
+                    });
+                }
+                for node in nodes {
+                    self.register_inline_node(node, new_id);
+                }
+                let _ = src_id;
+            }
+        }
+    }
+
+    fn remap_line_item(
+        &mut self,
+        src: &FragmentTree,
+        item: &LineItem,
+        mapping: &[(FragmentId, FragmentId)],
+        nodes: &mut SmallVec<[NodeId; 4]>,
+    ) -> LineItem {
+        let mut item = item.clone();
+        match &mut item {
+            LineItem::TextRun {
+                node_id,
+                glyph_start,
+                glyph_len,
+                ..
+            } => {
+                if let Some(node) = *node_id {
+                    nodes.push(node);
+                }
+                let gs = *glyph_start as usize;
+                let glyphs = src
+                    .shaped_glyphs
+                    .get(gs..gs.saturating_add(*glyph_len as usize))
+                    .unwrap_or(&[]);
+                let (new_start, new_len) = self.push_glyphs(glyphs);
+                *glyph_start = new_start;
+                *glyph_len = new_len;
+            }
+            LineItem::InlineBoxDecoration { node_id, .. } => {
+                if let Some(node) = *node_id {
+                    nodes.push(node);
+                }
+            }
+            LineItem::AtomicBox { fragment_id, .. } => {
+                if let Some(node) = src.get(*fragment_id).and_then(|f| f.node_id) {
+                    nodes.push(node);
+                }
+                if let Some(mapped) = map_fragment(mapping, *fragment_id) {
+                    *fragment_id = mapped;
+                }
+            }
+        }
+        item
+    }
+
+    pub fn shift_lines_and_items(&mut self, frag_id: FragmentId, delta: f32) {
+        if delta.abs() < 1e-6 {
+            return;
+        }
+        let Some(fragment) = self.get(frag_id) else {
+            return;
+        };
+        if let FragmentPayload::LineRange { start, len } = fragment.payload() {
+            let start = start as usize;
+            let end = start.saturating_add(len as usize).min(self.lines.len());
+            for line_index in start..end {
+                if let Some(line) = self.lines.get_mut(line_index) {
+                    line.rect.y += delta;
+                    let item_start = line.item_start as usize;
+                    let item_end = item_start
+                        .saturating_add(line.item_len as usize)
+                        .min(self.line_items.len());
+                    for item in &mut self.line_items[item_start..item_end] {
+                        shift_line_item(item, delta);
+                    }
+                }
+            }
+        }
+        let mut child = self.get(frag_id).and_then(|f| f.first_child);
+        while let Some(child_id) = child {
+            let next = self.get(child_id).and_then(|f| f.next_sibling);
+            if let Some(child_frag) = self.get_mut(child_id) {
+                child_frag.border_rect.y += delta;
+            }
+            child = next;
+        }
+    }
+
+    pub fn replace_fragment_content(&mut self, old_id: FragmentId, new_id: FragmentId) {
+        if old_id == new_id {
+            return;
+        }
+        let (Some(old), Some(new)) = (self.get(old_id).copied(), self.get(new_id).copied()) else {
+            return;
+        };
+        let old_parent = old.parent;
+        let old_next = old.next_sibling;
+        let old_rect = old.border_rect;
+        let new_node = new.node_id;
+        if let Some(slot) = self.get_mut(old_id) {
+            *slot = new;
+            slot.parent = old_parent;
+            slot.next_sibling = old_next;
+            slot.border_rect = old_rect;
+        }
+        let mut child = self.get(old_id).and_then(|f| f.first_child);
+        while let Some(child_id) = child {
+            let next = self.get(child_id).and_then(|f| f.next_sibling);
+            if let Some(c) = self.get_mut(child_id) {
+                c.parent = Some(old_id);
+            }
+            child = next;
+        }
+        self.unregister_node(new_node, new_id);
+        for fragment in self.inline_node_fragment.values_mut() {
+            if *fragment == new_id {
+                *fragment = old_id;
+            }
+        }
+    }
+
     pub fn set_ink_overflow(&mut self, id: FragmentId, rect: PhysicalRect) {
         let Some(border_local) = self.get(id).map(Fragment::border_local) else {
             return;
@@ -719,6 +1163,8 @@ impl FragmentTree {
             ink_overflow: border_local,
             scroll_overflow: border_size,
             z_index: None,
+            transform: None,
+            transform_origin_pct: [0.5, 0.5],
         });
         if let Some(fragment) = self.get_mut(id) {
             fragment.rare_idx = slot;
@@ -862,6 +1308,32 @@ fn u32_len(len: usize) -> u32 {
     u32::try_from(len).expect("layout storage length exceeds u32")
 }
 
+fn shift_line_item(item: &mut LineItem, delta: f32) {
+    match item {
+        LineItem::TextRun { y, .. } => *y += delta,
+        LineItem::InlineBoxDecoration { rect, .. } => rect.y += delta,
+        LineItem::AtomicBox { y, .. } => *y += delta,
+    }
+}
+
+fn map_fragment(mapping: &[(FragmentId, FragmentId)], id: FragmentId) -> Option<FragmentId> {
+    mapping
+        .iter()
+        .find(|(old, _)| *old == id)
+        .map(|(_, new)| *new)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FragmentMark {
+    alloc_order: usize,
+    rare: usize,
+    lines: usize,
+    line_items: usize,
+    glyphs: usize,
+    sticky: usize,
+    grid: usize,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CachedRare {
     pub content_rect: PhysicalRect,
@@ -915,6 +1387,21 @@ impl LayoutCache {
         let entry_index = self.entries.alloc(entry);
         self.index.insert(key, entry_index);
         self.by_box.entry(box_id).or_default().push(hash);
+    }
+    pub fn remap_fragment(&mut self, box_id: BoxId, old: FragmentId, new: FragmentId) {
+        let Some(hashes) = self.by_box.get(&box_id).cloned() else {
+            return;
+        };
+        for hash in hashes {
+            let Some(&entry_index) = self.index.get(&(box_id, hash)) else {
+                continue;
+            };
+            if let Some(entry) = self.entries.get_mut(entry_index) {
+                if entry.prev_frag_id == Some(old) {
+                    entry.prev_frag_id = Some(new);
+                }
+            }
+        }
     }
     pub fn invalidate_box(&mut self, box_id: BoxId) {
         let Some(hashes) = self.by_box.remove(&box_id) else {
@@ -1053,6 +1540,7 @@ mod tests {
         assert_eq!(size_of::<Option<FragmentId>>(), 4);
         assert_eq!(size_of::<Option<NodeId>>(), 4);
         assert_eq!(size_of::<Fragment>(), 64);
+        assert_eq!(size_of::<LineBox>(), 40);
         assert_eq!(size_of::<FragmentGlyph>(), 20);
         assert_eq!(size_of::<FragmentPayload>(), 12);
         assert_eq!(size_of::<CachedRare>(), 32);

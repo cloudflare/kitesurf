@@ -4,14 +4,20 @@
 
 //! CSS box tree construction from the DOM flat tree.
 
+use style::selector_parser::PseudoElement;
 use wave_dom::element::{ElementData, FormControlState, ReplacedData};
 use wave_dom::flat_tree::for_each_flat_child;
 use wave_dom::{Document, NodeId, NodeKind};
 use markup5ever::LocalName;
 use rustc_hash::FxHashMap;
 
-use crate::box_tree::{BoxKind, BoxMetadata, BoxNode, BoxTree, StyleId, BOX_FLAG_INLINE_DOM_DIRECT};
-use crate::style_extract::{extract_box_style, BoxStyle, DisplayMode, FloatSide, PositionKind};
+use crate::box_tree::{
+    is_inline_level_box, BoxKind, BoxMetadata, BoxNode, BoxTree, StyleId,
+    BOX_FLAG_INLINE_DOM_DIRECT,
+};
+use crate::style_extract::{
+    extract_box_style, BoxStyle, DisplayMode, FloatSide, ListStyleType, PositionKind,
+};
 use crate::BoxId;
 
 const MAX_TABLE_SPAN: i64 = 1000;
@@ -21,7 +27,7 @@ const RANGE_SIZE: (f32, f32) = (129.0, 16.0);
 const TEXTAREA_SIZE: (f32, f32) = (153.0, 36.0);
 const SELECT_SIZE: (f32, f32) = (120.0, 21.0);
 const BUTTON_SIZE: (f32, f32) = (60.0, 21.0);
-const MAX_BOX_DEPTH: usize = 512;
+const MAX_BOX_DEPTH: usize = 256;
 
 /// Build a CSS box tree for `doc`, applying CSS anonymous box fixups.
 pub fn build_box_tree(doc: &Document) -> BoxTree {
@@ -34,6 +40,7 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
         doc,
         tree,
         display_override_cache: FxHashMap::default(),
+        anonymous_style_cache: FxHashMap::default(),
         default_display_cache: FxHashMap::default(),
         depth: 0,
         child_stack: Vec::new(),
@@ -59,6 +66,7 @@ struct Builder<'a> {
     doc: &'a Document,
     tree: BoxTree,
     display_override_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
+    anonymous_style_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
     default_display_cache: FxHashMap<DisplayMode, StyleId>,
     depth: usize,
     child_stack: Vec<BoxId>,
@@ -89,20 +97,6 @@ impl Builder<'_> {
         id
     }
 
-    fn style_with_display(&mut self, base: StyleId, display: DisplayMode) -> StyleId {
-        if self.tree.style_by_id(base).display == display {
-            return base;
-        }
-        if let Some(&cached) = self.display_override_cache.get(&(base, display)) {
-            return cached;
-        }
-        let mut cloned = self.tree.style_by_id(base).clone();
-        cloned.display = display;
-        let id = self.tree.push_style(cloned);
-        self.display_override_cache.insert((base, display), id);
-        id
-    }
-
     fn build_node(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
         if self.depth >= MAX_BOX_DEPTH {
             return;
@@ -115,7 +109,7 @@ impl Builder<'_> {
             NodeKind::Element => self.build_element(node, kind),
             NodeKind::Text => self.build_text(node, style, kind),
             NodeKind::Document | NodeKind::ShadowRoot => self.build_children(node, style, kind),
-            NodeKind::Comment | NodeKind::DocumentType => {}
+            NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => {}
         }
         self.depth -= 1;
     }
@@ -175,7 +169,8 @@ impl Builder<'_> {
             return;
         };
         let extra_idx = self.element_meta_idx(node, el, kind);
-        if is_direct_inline_host(kind) && self.is_pure_inline_dom_subtree(node, 0) {
+        let needs_full = display == DisplayMode::ListItem || self.has_generated_pseudo(node);
+        if is_direct_inline_host(kind) && !needs_full && self.is_pure_inline_dom_subtree(node, 0) {
             let mut box_node = BoxNode::new(kind, Some(node), style);
             box_node.extra_idx = extra_idx;
             box_node.flags = BOX_FLAG_INLINE_DOM_DIRECT;
@@ -184,7 +179,15 @@ impl Builder<'_> {
             return;
         }
         let mark = self.child_stack.len();
+        self.push_pseudo(node, PseudoElement::Before);
+        if display == DisplayMode::ListItem {
+            self.push_list_marker(node, style);
+        }
         self.build_children(node, style, kind);
+        self.push_pseudo(node, PseudoElement::After);
+        if kind == BoxKind::Inline && self.has_block_child(mark) {
+            return;
+        }
         self.normalize_children(kind, mark, style);
         let mut box_node = BoxNode::new(kind, Some(node), style);
         box_node.extra_idx = extra_idx;
@@ -221,13 +224,17 @@ impl Builder<'_> {
                         saw_content = true;
                     }
                 }
-                NodeKind::Comment | NodeKind::DocumentType => {}
+                NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => {}
                 NodeKind::Element => {
                     let Some(el) = doc.element(child) else {
                         ok = false;
                         return;
                     };
-                    if is_replaced_tag(el) {
+                    if is_replaced_tag(el) || &*el.local_name == "br" {
+                        ok = false;
+                        return;
+                    }
+                    if self.has_generated_pseudo(child) {
                         ok = false;
                         return;
                     }
@@ -331,6 +338,11 @@ impl Builder<'_> {
                     | BoxKind::TableFooterGroup
                     | BoxKind::TableCaption,
                 ) if container == BoxKind::Table => child,
+                Some(BoxKind::TableColumn | BoxKind::TableColumnGroup)
+                    if matches!(container, BoxKind::Table | BoxKind::TableColumnGroup) =>
+                {
+                    child
+                }
                 Some(BoxKind::TableCell) => self.wrap_box(child, BoxKind::TableRow, style),
                 _ => self.wrap_cell_in_row(child, style),
             };
@@ -427,20 +439,94 @@ impl Builder<'_> {
         let Some(node) = self.tree.get(id) else {
             return false;
         };
-        if node.kind.is_inline_level() {
-            return true;
+        let display = self.tree.style_by_id(node.style_id).display;
+        is_inline_level_box(node.kind, display)
+    }
+
+    fn has_block_child(&self, mark: usize) -> bool {
+        self.child_stack[mark..]
+            .iter()
+            .any(|&child| !self.is_inline_level_box(child))
+    }
+
+    fn has_generated_pseudo(&self, node: NodeId) -> bool {
+        let Some(el) = self.doc.element(node) else {
+            return false;
+        };
+        let data = el.stylo_data.borrow();
+        let pseudos = &data.styles.pseudos;
+        pseudos.get(&PseudoElement::Before).is_some()
+            || pseudos.get(&PseudoElement::After).is_some()
+    }
+
+    fn pseudo_style(&self, node: NodeId, pseudo: PseudoElement) -> Option<BoxStyle> {
+        let el = self.doc.element(node)?;
+        let data = el.stylo_data.borrow();
+        let style = data.styles.pseudos.get(&pseudo)?;
+        Some(extract_box_style(style))
+    }
+
+    fn push_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
+        let Some(style) = self.pseudo_style(node, pseudo) else {
+            return;
+        };
+        if style.display == DisplayMode::None {
+            return;
         }
-        match node.kind {
-            BoxKind::Replaced | BoxKind::Flex | BoxKind::Grid | BoxKind::Table => matches!(
-                self.tree.style_by_id(node.style_id).display,
-                DisplayMode::Inline
-                    | DisplayMode::InlineBlock
-                    | DisplayMode::InlineFlex
-                    | DisplayMode::InlineGrid
-                    | DisplayMode::InlineTable
-            ),
-            _ => false,
+        let Some(content) = style.content_text.clone() else {
+            return;
+        };
+        let Some(kind) = BoxKind::from_display(style.display) else {
+            return;
+        };
+        let style_id = self.tree.push_style(style);
+        let pseudo_box = self.tree.alloc_box(BoxNode::new(kind, None, style_id));
+        if !content.is_empty() {
+            let text_style = self.text_style_for(style_id);
+            let text = self.tree.alloc_synthetic_text(content, text_style);
+            self.tree.append_child(pseudo_box, text);
         }
+        self.child_stack.push(pseudo_box);
+    }
+
+    fn push_list_marker(&mut self, node: NodeId, style: StyleId) {
+        let list_style = self.tree.style_by_id(style).list_style_type;
+        if list_style == ListStyleType::None {
+            return;
+        }
+        let Some(text) = self.list_marker_text(node, list_style) else {
+            return;
+        };
+        let text_style = self.text_style_for(style);
+        let marker = self.tree.alloc_synthetic_text(text, text_style);
+        self.child_stack.push(marker);
+    }
+
+    fn list_marker_text(&self, node: NodeId, list_style: ListStyleType) -> Option<String> {
+        let marker = match list_style {
+            ListStyleType::None => return None,
+            ListStyleType::Disc => "\u{2022} ".to_string(),
+            ListStyleType::Circle => "\u{25E6} ".to_string(),
+            ListStyleType::Square => "\u{25AA} ".to_string(),
+            _ => format!("{}. ", self.list_item_ordinal(node)),
+        };
+        Some(marker)
+    }
+
+    fn list_item_ordinal(&self, node: NodeId) -> i32 {
+        let mut ordinal = 1i32;
+        let mut current = self.doc.prev_sibling(node);
+        while let Some(sibling) = current {
+            if self
+                .doc
+                .element(sibling)
+                .is_some_and(|el| &*el.local_name == "li")
+            {
+                ordinal = ordinal.saturating_add(1);
+            }
+            current = self.doc.prev_sibling(sibling);
+        }
+        ordinal
     }
 
     fn box_kind(&self, id: BoxId) -> Option<BoxKind> {
@@ -459,7 +545,16 @@ impl Builder<'_> {
             BoxKind::TableCell => DisplayMode::TableCell,
             _ => DisplayMode::Block,
         };
-        let style_id = self.style_with_display(base_style, display);
+        let style_id = if let Some(&cached) = self.anonymous_style_cache.get(&(base_style, display))
+        {
+            cached
+        } else {
+            let style =
+                BoxStyle::inherited_for_anonymous(self.tree.style_by_id(base_style), display);
+            let id = self.tree.push_style(style);
+            self.anonymous_style_cache.insert((base_style, display), id);
+            id
+        };
         self.tree.alloc_box(BoxNode::new(kind, None, style_id))
     }
 
@@ -488,14 +583,17 @@ fn default_display_for_element(el: &ElementData) -> DisplayMode {
     let name: &str = &el.local_name;
     match name {
         "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "body" | "html" | "section"
-        | "article" | "header" | "footer" | "main" | "nav" | "ul" | "ol" | "li" | "form"
+        | "article" | "header" | "footer" | "main" | "nav" | "ul" | "ol" | "form"
         | "blockquote" | "pre" => DisplayMode::Block,
+        "li" => DisplayMode::ListItem,
         "table" => DisplayMode::Table,
         "thead" => DisplayMode::TableHeaderGroup,
         "tbody" => DisplayMode::TableRowGroup,
         "tfoot" => DisplayMode::TableFooterGroup,
         "tr" => DisplayMode::TableRow,
         "td" | "th" => DisplayMode::TableCell,
+        "col" => DisplayMode::TableColumn,
+        "colgroup" => DisplayMode::TableColumnGroup,
         "caption" => DisplayMode::TableCaption,
         "style" | "script" | "head" | "meta" | "link" | "title" | "template" => DisplayMode::None,
         _ => DisplayMode::Inline,
@@ -513,7 +611,7 @@ fn is_replaced_tag(el: &ElementData) -> bool {
     let name: &str = &el.local_name;
     matches!(
         name,
-        "img" | "svg" | "canvas" | "iframe" | "input" | "textarea" | "select" | "button"
+        "img" | "svg" | "canvas" | "iframe" | "input" | "textarea" | "select"
     )
 }
 
@@ -562,6 +660,9 @@ fn apply_default_form_control(
 ) {
     let input_type = doc.attr(node, &LocalName::from("type")).unwrap_or("");
     let input_type = input_type.to_ascii_lowercase();
+    if input_type == "hidden" {
+        return;
+    }
     let size = match (&*el.local_name, input_type.as_str()) {
         ("input", "checkbox" | "radio") => CHECKBOX_SIZE,
         ("input", "range") => RANGE_SIZE,
@@ -626,6 +727,73 @@ fn apply_svg_view_box(doc: &Document, node: NodeId, el: &ElementData, meta: &mut
     };
     if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
         meta.aspect_ratio = Some(width / height);
+    }
+}
+
+fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> StyleId {
+    let base = tree.style_by_id(base_id);
+    if base.display == DisplayMode::Inline
+        && base.position == PositionKind::Static
+        && base.float == FloatSide::None
+    {
+        return base_id;
+    }
+    let mut cloned = base.clone();
+    cloned.display = DisplayMode::Inline;
+    cloned.position = PositionKind::Static;
+    cloned.float = FloatSide::None;
+    tree.push_style(cloned)
+}
+
+/// Refresh styles of layout-dirty boxes in place for incremental layout.
+pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) {
+    let Some(root) = tree.root() else {
+        return;
+    };
+    let mut updates: Vec<(BoxId, StyleId)> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let Some(node) = tree.get(id) else {
+            continue;
+        };
+        let node_id = node.node_id;
+        let kind = node.kind;
+        let parent_style = node.parent.and_then(|p| tree.get(p)).map(|p| p.style_id);
+        let children: Vec<BoxId> = tree.children(id).collect();
+        let mut descend = node_id.is_none();
+        if let Some(nid) = node_id {
+            let dirty = doc.is_layout_dirty(nid);
+            let dirty_desc = doc.has_dirty_layout_descendants(nid);
+            descend |= dirty || dirty_desc;
+            if dirty && kind == BoxKind::Text {
+                if let Some(base_id) = parent_style {
+                    let sid = inline_text_style_id(tree, base_id);
+                    updates.push((id, sid));
+                }
+            } else if dirty {
+                let sid = doc.with_computed_style(nid, |computed| {
+                    let key = computed as *const _ as usize;
+                    if let Some(existing) = tree.style_id_for_computed(key) {
+                        return existing;
+                    }
+                    let style = extract_box_style(computed);
+                    let sid = tree.push_style(style);
+                    tree.cache_computed_style(key, sid);
+                    sid
+                });
+                if let Some(sid) = sid {
+                    updates.push((id, sid));
+                }
+            }
+        }
+        if descend {
+            stack.extend(children);
+        }
+    }
+    for (id, sid) in updates {
+        if let Some(node) = tree.get_mut(id) {
+            node.style_id = sid;
+        }
     }
 }
 
@@ -805,5 +973,79 @@ mod tests {
         assert_eq!(dims("box"), (Some(13.0), Some(13.0)));
         assert_eq!(dims("range"), (Some(129.0), Some(16.0)));
         assert_eq!(meta_for(&tree, &doc, "icon").aspect_ratio, Some(2.0));
+    }
+
+    #[test]
+    fn anonymous_wrapper_resets_non_inherited_properties() {
+        let doc = parse_resolved(
+            "<div id=\"host\" style=\"display:block;padding:7px;margin:9px;width:150px;opacity:0.5;font-size:21px;line-height:1.5\">\
+             <p style=\"display:block\">block</p><span>inline</span></div>",
+        );
+        let tree = build_box_tree(&doc);
+        let host = box_for(&tree, &doc, "host");
+        let wrapper = expect_child(&tree, host, BoxKind::AnonymousBlock);
+        let style = tree.style(wrapper).expect("wrapper style");
+        assert_eq!(style.display, DisplayMode::Block);
+        assert_eq!(style.width, crate::style_extract::LengthPctAuto::Auto);
+        assert_eq!(
+            style.margin,
+            [crate::style_extract::LengthPctAuto::Px(0.0); 4]
+        );
+        assert_eq!(style.padding, [crate::style_extract::LengthPct::Px(0.0); 4]);
+        assert_eq!(style.opacity, 1.0);
+        assert_eq!(style.font_size, 21.0);
+        assert_eq!(style.line_height, Some(31.5));
+    }
+
+    #[test]
+    fn button_is_a_container_not_a_replaced_leaf() {
+        let doc = parse_resolved(
+            "<div id=\"host\" style=\"display:block\"><button id=\"btn\"><span style=\"display:block\">Click</span></button></div>",
+        );
+        let tree = build_box_tree(&doc);
+        let button = box_for(&tree, &doc, "btn");
+        let node = tree.get(button).expect("button box");
+        assert_ne!(node.kind, BoxKind::Replaced);
+        assert!(tree.children(button).next().is_some());
+    }
+
+    #[test]
+    fn block_child_inside_inline_element_is_promoted() {
+        let doc = parse_resolved(
+            "<div id=\"host\" style=\"display:block\"><a id=\"link\">\
+             <div id=\"inner\" style=\"display:block\">block</div></a>tail</div>",
+        );
+        let tree = build_box_tree(&doc);
+        let host = box_for(&tree, &doc, "host");
+        let inner = box_for(&tree, &doc, "inner");
+        assert_eq!(tree.get(inner).and_then(|b| b.parent), Some(host));
+        let kinds = child_kinds(&tree, host);
+        assert_eq!(kinds, [BoxKind::Block, BoxKind::AnonymousBlock]);
+        assert!(find_box(&tree, find_by_id(&doc, "link")).is_none());
+    }
+
+    #[test]
+    fn hidden_input_is_skipped() {
+        let doc = parse_resolved(
+            "<div id=\"host\" style=\"display:block\"><input id=\"hidden\" type=\"hidden\"></div>",
+        );
+        let tree = build_box_tree(&doc);
+        assert!(find_box(&tree, find_by_id(&doc, "hidden")).is_none());
+    }
+
+    #[test]
+    fn list_items_get_markers() {
+        let doc = parse_resolved("<ul><li id=\"first\">one</li><li id=\"second\">two</li></ul>");
+        let tree = build_box_tree(&doc);
+        let first = box_for(&tree, &doc, "first");
+        assert!(child_texts(&tree, &doc, first)
+            .iter()
+            .any(|text| text.contains('\u{2022}')));
+        let ordered = parse_resolved("<ol><li id=\"one\">one</li><li id=\"two\">two</li></ol>");
+        let ordered_tree = build_box_tree(&ordered);
+        let second = box_for(&ordered_tree, &ordered, "two");
+        assert!(child_texts(&ordered_tree, &ordered, second)
+            .iter()
+            .any(|text| text.contains("2.")));
     }
 }

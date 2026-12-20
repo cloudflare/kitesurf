@@ -4,10 +4,9 @@
 
 //! Geometry, sticky, scroll, and hit-test queries over the fragment tree.
 
-use std::cmp::Ordering;
 use wave_dom::NodeId;
 use rustc_hash::FxHashMap;
-use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LineItem};
+use crate::fragment::{FragmentPayload, FragmentTree, LineItem};
 use crate::geometry::{PhysicalPoint, PhysicalRect};
 use crate::FragmentId;
 
@@ -51,25 +50,131 @@ pub struct HitTestResult {
     pub node_id: Option<NodeId>,
 }
 
+type Mat = [f32; 6];
+const IDENTITY: Mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+fn mat_mul(lhs: Mat, rhs: Mat) -> Mat {
+    let [a1, b1, c1, d1, e1, f1] = lhs;
+    let [a2, b2, c2, d2, e2, f2] = rhs;
+    [
+        a1 * a2 + c1 * b2,
+        b1 * a2 + d1 * b2,
+        a1 * c2 + c1 * d2,
+        b1 * c2 + d1 * d2,
+        a1 * e2 + c1 * f2 + e1,
+        b1 * e2 + d1 * f2 + f1,
+    ]
+}
+
+fn mat_translate(x: f32, y: f32) -> Mat {
+    [1.0, 0.0, 0.0, 1.0, x, y]
+}
+
+fn mat_apply(m: Mat, x: f32, y: f32) -> (f32, f32) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+fn mat_invert(m: Mat) -> Option<Mat> {
+    let det = m[0] * m[3] - m[1] * m[2];
+    if det.abs() < 1e-9 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let a = m[3] * inv;
+    let b = -m[1] * inv;
+    let c = -m[2] * inv;
+    let d = m[0] * inv;
+    let e = -(a * m[4] + c * m[5]);
+    let f = -(b * m[4] + d * m[5]);
+    Some([a, b, c, d, e, f])
+}
+
+fn transform_about(t: Mat, ox: f32, oy: f32) -> Mat {
+    mat_mul(mat_translate(ox, oy), mat_mul(t, mat_translate(-ox, -oy)))
+}
+
+fn transform_local_rect(m: Mat, local: PhysicalRect) -> PhysicalRect {
+    let corners = [
+        (local.x, local.y),
+        (local.x + local.width, local.y),
+        (local.x + local.width, local.y + local.height),
+        (local.x, local.y + local.height),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (x, y) in corners {
+        let (tx, ty) = mat_apply(m, x, y);
+        min_x = min_x.min(tx);
+        min_y = min_y.min(ty);
+        max_x = max_x.max(tx);
+        max_y = max_y.max(ty);
+    }
+    rect(
+        min_x,
+        min_y,
+        (max_x - min_x).max(0.0),
+        (max_y - min_y).max(0.0),
+    )
+}
+
+fn fragment_to_viewport(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    scroll: Option<&ScrollState>,
+) -> Option<Mat> {
+    let mut m = IDENTITY;
+    let mut current = Some(frag_id);
+    while let Some(id) = current {
+        let fragment = tree.get(id)?;
+        if let Some(transform) = fragment.transform(tree) {
+            let origin = fragment.transform_origin_pct(tree);
+            let ox = fragment.border_rect.width * origin[0];
+            let oy = fragment.border_rect.height * origin[1];
+            m = mat_mul(transform_about(transform, ox, oy), m);
+        }
+        m = mat_mul(
+            mat_translate(fragment.border_rect.x, fragment.border_rect.y),
+            m,
+        );
+        current = fragment.parent;
+        if let (Some(scroll), Some(parent_id)) = (scroll, current) {
+            let parent = tree.get(parent_id)?;
+            if parent.clips_overflow() {
+                let offset = scroll.get(parent_id);
+                m = mat_mul(mat_translate(-offset.x, -offset.y), m);
+            }
+        }
+    }
+    Some(m)
+}
+
 pub fn absolute_border_rect(
     tree: &FragmentTree,
     frag_id: FragmentId,
     scroll: &ScrollState,
 ) -> Option<PhysicalRect> {
     let fragment = tree.get(frag_id)?;
-    let mut origin = origin(tree, frag_id, Some(scroll))?;
+    let matrix = fragment_to_viewport(tree, frag_id, Some(scroll))?;
+    let local = rect(
+        0.0,
+        0.0,
+        fragment.border_rect.width,
+        fragment.border_rect.height,
+    );
+    let mut result = transform_local_rect(matrix, local);
     let mut current = Some(frag_id);
     while let Some(id) = current {
         let current_fragment = tree.get(id)?;
         if matches!(current_fragment.payload(), FragmentPayload::Sticky(_)) {
             let shift = sticky_offset(tree, id, scroll).unwrap_or_default();
-            origin.x += shift.x;
-            origin.y += shift.y;
+            result.x += shift.x;
+            result.y += shift.y;
         }
         current = current_fragment.parent;
     }
-    let border = fragment.border_rect;
-    Some(rect(origin.x, origin.y, border.width, border.height))
+    Some(result)
 }
 
 pub fn compute_sticky_offset(
@@ -80,15 +185,81 @@ pub fn compute_sticky_offset(
     sticky_offset(tree, frag_id, scroll).unwrap_or_default()
 }
 
+fn node_rects(tree: &FragmentTree, node: NodeId, scroll: &ScrollState) -> Vec<PhysicalRect> {
+    let mut rects: Vec<PhysicalRect> = tree
+        .fragments_for_node(node)
+        .iter()
+        .filter_map(|&frag_id| absolute_border_rect(tree, frag_id, scroll))
+        .collect();
+    let Some(frag_id) = tree.inline_fragment_for_node(node) else {
+        return rects;
+    };
+    let Some(fragment) = tree.get(frag_id) else {
+        return rects;
+    };
+    let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
+        return rects;
+    };
+    for line in tree.lines_for(fragment) {
+        for item in tree.line_items(line) {
+            collect_line_item_rect(
+                tree,
+                node,
+                scroll,
+                matrix,
+                line.rect.height,
+                item,
+                &mut rects,
+            );
+        }
+    }
+    rects
+}
+
+fn collect_line_item_rect(
+    tree: &FragmentTree,
+    node: NodeId,
+    scroll: &ScrollState,
+    matrix: Mat,
+    line_height: f32,
+    item: &LineItem,
+    rects: &mut Vec<PhysicalRect>,
+) {
+    match item {
+        LineItem::TextRun {
+            node_id,
+            x,
+            y,
+            width,
+            ..
+        } if *node_id == Some(node) => {
+            let local = rect(*x, *y, *width, line_height);
+            rects.push(transform_local_rect(matrix, local));
+        }
+        LineItem::InlineBoxDecoration {
+            node_id,
+            rect: local,
+            ..
+        } if *node_id == Some(node) => {
+            rects.push(transform_local_rect(matrix, *local));
+        }
+        LineItem::AtomicBox { fragment_id, .. }
+            if tree.get(*fragment_id).and_then(|f| f.node_id) == Some(node) =>
+        {
+            if let Some(r) = absolute_border_rect(tree, *fragment_id, scroll) {
+                rects.push(r);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn bounding_client_rect(
     tree: &FragmentTree,
     node: NodeId,
     scroll: &ScrollState,
 ) -> Option<PhysicalRect> {
-    let mut rects = tree
-        .fragments_for_node(node)
-        .iter()
-        .filter_map(|&frag_id| absolute_border_rect(tree, frag_id, scroll));
+    let mut rects = node_rects(tree, node, scroll).into_iter();
     let mut bounds = rects.next()?;
     for next in rects {
         let x0 = bounds.x.min(next.x);
@@ -101,47 +272,57 @@ pub fn bounding_client_rect(
 }
 
 pub fn client_rects(tree: &FragmentTree, node: NodeId, scroll: &ScrollState) -> Vec<PhysicalRect> {
-    let mut rects: Vec<PhysicalRect> = tree
-        .fragments_for_node(node)
-        .iter()
-        .filter_map(|&frag_id| absolute_border_rect(tree, frag_id, scroll))
-        .collect();
-    let Some(root) = tree.root() else {
-        return rects;
-    };
-    let mut stack = vec![root];
-    while let Some(frag_id) = stack.pop() {
-        let Some(fragment) = tree.get(frag_id) else {
-            continue;
-        };
-        if let Some(rect) = absolute_border_rect(tree, frag_id, scroll) {
-            push_decoration_rects(tree, fragment, point(rect.x, rect.y), node, &mut rects);
-        }
-        stack.extend(tree.children(frag_id));
-    }
-    rects
+    node_rects(tree, node, scroll)
 }
 
 pub fn offset_metrics(tree: &FragmentTree, node: NodeId) -> Option<OffsetMetrics> {
     let &first = tree.fragments_for_node(node).first()?;
+    let first_fragment = tree.get(first)?;
     let scroll = ScrollState::default();
     let bounds = bounding_client_rect(tree, node, &scroll)?;
-    let mut reference = tree.get(first)?.parent;
-    while let Some(id) = reference {
+    if first_fragment.offset_root() {
+        return Some(OffsetMetrics {
+            offset_left: bounds.x,
+            offset_top: bounds.y,
+            offset_width: bounds.width,
+            offset_height: bounds.height,
+            offset_parent: None,
+        });
+    }
+    let mut reference = None;
+    let mut table_candidate = None;
+    let mut body_candidate = None;
+    let mut current = first_fragment.parent;
+    while let Some(id) = current {
         let fragment = tree.get(id)?;
         if fragment.is_positioned() {
+            reference = Some(id);
             break;
         }
-        reference = fragment.parent;
+        if table_candidate.is_none() && fragment.is_table_part() {
+            table_candidate = Some(id);
+        }
+        if body_candidate.is_none() && fragment.is_body() {
+            body_candidate = Some(id);
+        }
+        current = fragment.parent;
     }
-    let reference = reference.or(tree.root()).unwrap_or(first);
+    let reference = reference
+        .or(table_candidate)
+        .or(body_candidate)
+        .or(tree.root())
+        .unwrap_or(first);
     let reference_rect = absolute_border_rect(tree, reference, &scroll)?;
+    let reference_fragment = tree.get(reference)?;
+    let reference_border = reference_fragment.border(tree);
+    let padding_edge_x = reference_rect.x + reference_border.left;
+    let padding_edge_y = reference_rect.y + reference_border.top;
     Some(OffsetMetrics {
-        offset_left: bounds.x - reference_rect.x,
-        offset_top: bounds.y - reference_rect.y,
+        offset_left: bounds.x - padding_edge_x,
+        offset_top: bounds.y - padding_edge_y,
         offset_width: bounds.width,
         offset_height: bounds.height,
-        offset_parent: tree.get(reference).and_then(|fragment| fragment.node_id),
+        offset_parent: reference_fragment.node_id,
     })
 }
 
@@ -167,96 +348,142 @@ pub fn scroll_metrics(
     })
 }
 
-struct HitContext<'a>(&'a FragmentTree, PhysicalPoint, &'a ScrollState);
-
 pub fn hit_test(
     tree: &FragmentTree,
-    point: PhysicalPoint,
+    hit_point: PhysicalPoint,
     scroll: &ScrollState,
 ) -> Option<HitTestResult> {
     let root = tree.root()?;
-    let ctx = HitContext(tree, point, scroll);
-    hit_fragment(&ctx, root, None)
-}
-
-fn hit_fragment(
-    ctx: &HitContext<'_>,
-    frag_id: FragmentId,
-    clip: Option<PhysicalRect>,
-) -> Option<HitTestResult> {
-    let HitContext(tree, hit_point, scroll) = *ctx;
-    if clip.is_some_and(|r| !rect_contains(r, hit_point)) {
-        return None;
-    }
-    let fragment = tree.get(frag_id)?;
-    let self_rect = absolute_border_rect(tree, frag_id, scroll)?;
-    let origin = point(self_rect.x, self_rect.y);
-    let child_clip = if fragment.clips_overflow() {
-        let padding = fragment.padding_rect(tree);
-        let padding_rect = rect(
-            origin.x + padding.x - fragment.border_rect.x,
-            origin.y + padding.y - fragment.border_rect.y,
-            padding.width,
-            padding.height,
-        );
-        Some(clip.map_or(padding_rect, |outer| intersect_rect(outer, padding_rect)))
-    } else {
-        clip
-    };
-    for child_id in ordered_children(tree, frag_id) {
-        if let Some(hit) = hit_fragment(ctx, child_id, child_clip) {
-            return Some(hit);
+    let mut order = Vec::new();
+    collect_stacking(tree, root, &mut order);
+    for &frag_id in order.iter().rev() {
+        let Some(fragment) = tree.get(frag_id) else {
+            continue;
+        };
+        if fragment.visibility_hidden() || fragment.pointer_events_none() {
+            continue;
         }
-    }
-    if rect_contains(self_rect, hit_point) {
-        return Some(HitTestResult {
-            fragment_id: frag_id,
-            node_id: fragment.node_id,
-        });
+        if !point_in_clipping_ancestors(tree, frag_id, hit_point, scroll) {
+            continue;
+        }
+        let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
+            continue;
+        };
+        let Some(inv) = mat_invert(matrix) else {
+            continue;
+        };
+        let (lx, ly) = mat_apply(inv, hit_point.x, hit_point.y);
+        let local = rect(
+            0.0,
+            0.0,
+            fragment.border_rect.width,
+            fragment.border_rect.height,
+        );
+        if rect_contains(local, point(lx, ly)) {
+            return Some(HitTestResult {
+                fragment_id: frag_id,
+                node_id: fragment.node_id,
+            });
+        }
     }
     None
 }
-fn ordered_children(tree: &FragmentTree, parent: FragmentId) -> Vec<FragmentId> {
-    let mut children: Vec<FragmentId> = tree.children(parent).collect();
-    children.sort_by_key(|&id| {
-        let Some(fragment) = tree.get(id) else {
-            return (0, 0);
+
+fn point_in_clipping_ancestors(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    hit_point: PhysicalPoint,
+    scroll: &ScrollState,
+) -> bool {
+    let mut current = tree.get(frag_id).and_then(|f| f.parent);
+    while let Some(id) = current {
+        let Some(ancestor) = tree.get(id) else {
+            break;
         };
-        let z_index = fragment.z_index(tree);
-        let z = z_index.unwrap_or(0);
-        let group = match z.cmp(&0) {
-            Ordering::Less => 0,
-            Ordering::Greater => 3,
-            Ordering::Equal if fragment.is_positioned() || z_index == Some(0) => 2,
-            Ordering::Equal => 1,
-        };
-        (group, if matches!(group, 0 | 3) { z } else { 0 })
-    });
-    children.reverse();
-    children
+        if ancestor.clips_overflow() {
+            let Some(matrix) = fragment_to_viewport(tree, id, Some(scroll)) else {
+                return false;
+            };
+            let clip_rect = transform_local_rect(matrix, ancestor.padding_rect(tree));
+            if !rect_contains(clip_rect, hit_point) {
+                return false;
+            }
+        }
+        current = ancestor.parent;
+    }
+    true
 }
+
+struct StackingBuckets {
+    flow: Vec<FragmentId>,
+    neg: Vec<(i32, usize, FragmentId)>,
+    pos0: Vec<(usize, FragmentId)>,
+    pos: Vec<(i32, usize, FragmentId)>,
+}
+
+fn collect_stacking(tree: &FragmentTree, root: FragmentId, out: &mut Vec<FragmentId>) {
+    out.push(root);
+    let mut buckets = StackingBuckets {
+        flow: Vec::new(),
+        neg: Vec::new(),
+        pos0: Vec::new(),
+        pos: Vec::new(),
+    };
+    let mut counter = 0usize;
+    collect_participants(tree, root, &mut counter, &mut buckets);
+    buckets.neg.sort_by_key(|(z, order, _)| (*z, *order));
+    for (_, _, id) in buckets.neg {
+        collect_stacking(tree, id, out);
+    }
+    out.extend(buckets.flow);
+    buckets.pos0.sort_by_key(|(order, _)| *order);
+    for (_, id) in buckets.pos0 {
+        collect_stacking(tree, id, out);
+    }
+    buckets.pos.sort_by_key(|(z, order, _)| (*z, *order));
+    for (_, _, id) in buckets.pos {
+        collect_stacking(tree, id, out);
+    }
+}
+
+fn collect_participants(
+    tree: &FragmentTree,
+    parent: FragmentId,
+    counter: &mut usize,
+    buckets: &mut StackingBuckets,
+) {
+    for child in tree.children(parent) {
+        let Some(fragment) = tree.get(child) else {
+            continue;
+        };
+        let order = *counter;
+        *counter += 1;
+        let z = fragment.z_index(tree);
+        let participant = fragment.is_positioned() || fragment.is_stacking_context() || z.is_some();
+        if participant {
+            let zval = z.unwrap_or(0);
+            if zval < 0 {
+                buckets.neg.push((zval, order, child));
+            } else if zval > 0 {
+                buckets.pos.push((zval, order, child));
+            } else {
+                buckets.pos0.push((order, child));
+            }
+        } else {
+            buckets.flow.push(child);
+            collect_participants(tree, child, counter, buckets);
+        }
+    }
+}
+
 fn origin(
     tree: &FragmentTree,
     frag_id: FragmentId,
     scroll: Option<&ScrollState>,
 ) -> Option<PhysicalPoint> {
-    let mut origin = point(0.0, 0.0);
-    let mut current = Some(frag_id);
-    while let Some(id) = current {
-        let fragment = tree.get(id)?;
-        origin.x += fragment.border_rect.x;
-        origin.y += fragment.border_rect.y;
-        current = fragment.parent;
-        if let (Some(scroll), Some(parent_id)) = (scroll, current) {
-            let parent = tree.get(parent_id)?;
-            if parent.clips_overflow() {
-                let offset = scroll.get(parent_id);
-                origin.x -= offset.x;
-                origin.y -= offset.y;
-            }
-        }
-    }
-    Some(origin)
+    let matrix = fragment_to_viewport(tree, frag_id, scroll)?;
+    let (x, y) = mat_apply(matrix, 0.0, 0.0);
+    Some(point(x, y))
 }
 fn sticky_offset(
     tree: &FragmentTree,
@@ -280,7 +507,20 @@ fn sticky_offset(
     let port_y = base.y + border.top + offset.y;
     let port_w = (frame.border_rect.width - border.left - border.right).max(0.0);
     let port_h = (frame.border_rect.height - border.top - border.bottom).max(0.0);
-    let cb = constraint.containing_block;
+    let cb = constraint
+        .containing_block_fragment
+        .and_then(|id| absolute_border_rect(tree, id, &ScrollState::default()))
+        .and_then(|border| {
+            let fragment = tree.get(constraint.containing_block_fragment?)?;
+            let edges = fragment.border(tree);
+            Some(rect(
+                border.x + edges.left,
+                border.y + edges.top,
+                (border.width - edges.left - edges.right).max(0.0),
+                (border.height - edges.top - edges.bottom).max(0.0),
+            ))
+        })
+        .unwrap_or(constraint.containing_block);
     let dx = axis_shift(
         (
             static_origin.x,
@@ -323,37 +563,6 @@ fn axis_shift(
         (cb_start - static_pos).min(0.0),
         (cb_end - (static_pos + size)).max(0.0),
     )
-}
-fn push_decoration_rects(
-    tree: &FragmentTree,
-    fragment: &Fragment,
-    origin: PhysicalPoint,
-    node: NodeId,
-    out: &mut Vec<PhysicalRect>,
-) {
-    for item in tree
-        .lines_for(fragment)
-        .iter()
-        .flat_map(|line| tree.line_items(line))
-    {
-        if let LineItem::InlineBoxDecoration {
-            node_id: Some(id),
-            rect: r,
-            ..
-        } = item
-        {
-            if *id == node {
-                out.push(rect(origin.x + r.x, origin.y + r.y, r.width, r.height));
-            }
-        }
-    }
-}
-fn intersect_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
-    let x0 = a.x.max(b.x);
-    let y0 = a.y.max(b.y);
-    let x1 = (a.x + a.width).min(b.x + b.width);
-    let y1 = (a.y + a.height).min(b.y + b.height);
-    rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 fn rect_contains(rect: PhysicalRect, point: PhysicalPoint) -> bool {
     let inside_x = point.x >= rect.x && point.x < rect.x + rect.width;
@@ -487,8 +696,8 @@ mod tests {
         tree.append_child(parent, child);
         tree.set_root(root);
         let metrics = offset_metrics(&tree, node(2)).expect("offset metrics");
-        assert_eq!(metrics.offset_left, 5.0);
-        assert_eq!(metrics.offset_top, 7.0);
+        assert_eq!(metrics.offset_left, 3.0);
+        assert_eq!(metrics.offset_top, 4.0);
         assert_eq!(metrics.offset_width, 50.0);
         assert_eq!(metrics.offset_height, 40.0);
         assert_eq!(metrics.offset_parent, Some(node(1)));
@@ -528,6 +737,119 @@ mod tests {
         assert_eq!(hit(75.0, 75.0), Some(Some(node(1))));
         assert_eq!(hit(85.0, 85.0), Some(Some(node(4))));
         assert_eq!(hit(95.0, 95.0), Some(Some(node(0))));
+    }
+
+    fn layout_html(html: &str) -> (wave_dom::Document, crate::LayoutEngine) {
+        let mut doc = wave_dom::Document::from_html(html);
+        doc.resolve_styles();
+        let mut text = wave_text::TextContext::new();
+        let mut engine = crate::LayoutEngine::new();
+        engine.layout_document(&doc, &mut text);
+        (doc, engine)
+    }
+
+    fn query_node(doc: &wave_dom::Document, id: &str) -> NodeId {
+        doc.query_selector(doc.root(), &format!("#{id}"))
+            .expect("selector")
+            .expect("node")
+    }
+
+    #[test]
+    fn span_bounding_client_rect_uses_inline_line_items() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='width:300px'><span id='sp'>hello span</span></div></body></html>",
+        );
+        let span = query_node(&doc, "sp");
+        let bounds =
+            bounding_client_rect(engine.fragments(), span, engine.scroll()).expect("span bounds");
+        assert!(bounds.width > 0.0, "width={}", bounds.width);
+        assert!(bounds.height > 0.0, "height={}", bounds.height);
+    }
+
+    #[test]
+    fn transform_translates_rect_and_hit_test() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div id='box' style='width:50px;height:40px;transform:translateX(100px)'></div></body></html>",
+        );
+        let box_node = query_node(&doc, "box");
+        let bounds = bounding_client_rect(engine.fragments(), box_node, engine.scroll())
+            .expect("transformed bounds");
+        assert!((bounds.x - 100.0).abs() < 1e-2, "x={}", bounds.x);
+        assert!((bounds.width - 50.0).abs() < 1e-2);
+        let hit = hit_test(engine.fragments(), point(110.0, 10.0), engine.scroll())
+            .and_then(|r| r.node_id);
+        assert_eq!(hit, Some(box_node));
+        let miss = hit_test(engine.fragments(), point(10.0, 10.0), engine.scroll())
+            .and_then(|r| r.node_id);
+        assert_ne!(miss, Some(box_node));
+    }
+
+    #[test]
+    fn offset_parent_body_and_padding_edge() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0;padding:10px;border:5px solid black}</style></head><body>\
+             <div id='child' style='width:50px;height:20px'></div></body></html>",
+        );
+        let child = query_node(&doc, "child");
+        let body = doc
+            .query_selector(doc.root(), "body")
+            .expect("selector")
+            .expect("body");
+        let metrics = offset_metrics(engine.fragments(), child).expect("offset metrics");
+        assert_eq!(metrics.offset_parent, Some(body));
+        assert!(
+            (metrics.offset_left - 10.0).abs() < 1e-2,
+            "left={}",
+            metrics.offset_left
+        );
+        assert!(
+            (metrics.offset_top - 10.0).abs() < 1e-2,
+            "top={}",
+            metrics.offset_top
+        );
+        let body_metrics = offset_metrics(engine.fragments(), body).expect("body metrics");
+        assert_eq!(body_metrics.offset_parent, None);
+    }
+
+    #[test]
+    fn hit_test_skips_pointer_events_none_and_visibility_hidden() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div id='p1' style='width:100px;height:100px;pointer-events:none'>\
+             <div id='c1' style='width:50px;height:50px;pointer-events:auto'></div></div>\
+             <div id='p2' style='width:100px;height:100px;visibility:hidden'>\
+             <div id='c2' style='width:50px;height:50px;visibility:visible'></div></div></body></html>",
+        );
+        let c1 = query_node(&doc, "c1");
+        let c2 = query_node(&doc, "c2");
+        let p1 = query_node(&doc, "p1");
+        let p2 = query_node(&doc, "p2");
+        let hit1 = hit_test(engine.fragments(), point(10.0, 10.0), engine.scroll())
+            .and_then(|r| r.node_id);
+        assert_eq!(hit1, Some(c1));
+        assert_ne!(hit1, Some(p1));
+        let hit2 = hit_test(engine.fragments(), point(10.0, 110.0), engine.scroll())
+            .and_then(|r| r.node_id);
+        assert_eq!(hit2, Some(c2));
+        assert_ne!(hit2, Some(p2));
+    }
+
+    #[test]
+    fn nested_z_index_descendant_hits_over_sibling() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div id='wrap' style='width:100px;height:100px'>\
+             <div id='top' style='position:absolute;left:0;top:0;width:60px;height:60px;z-index:5'></div></div>\
+             <div id='sib' style='position:absolute;left:0;top:0;width:80px;height:80px;z-index:1'></div></body></html>",
+        );
+        let top = query_node(&doc, "top");
+        let sib = query_node(&doc, "sib");
+        let hit = hit_test(engine.fragments(), point(10.0, 10.0), engine.scroll())
+            .and_then(|r| r.node_id);
+        assert_eq!(hit, Some(top));
+        assert_ne!(hit, Some(sib));
     }
 
     #[test]

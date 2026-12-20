@@ -18,15 +18,15 @@ pub mod style_extract;
 use std::mem::size_of;
 use std::num::NonZeroU32;
 
-use wave_dom::Document;
+use wave_dom::{Damage, Document};
 use wave_text::TextContext;
 
-use crate::box_builder::build_box_tree;
+use crate::box_builder::{build_box_tree, sync_dirty_styles};
 use crate::box_tree::BoxTree;
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::LayoutCtx;
-use crate::fragment::{FragmentTree, LayoutCache};
-use crate::geometry::{Direction, PhysicalRect, WritingMode};
+use crate::fragment::{FragmentPayload, FragmentTree, LayoutCache};
+use crate::geometry::{Direction, LogicalSize, PhysicalRect, WritingMode};
 use crate::query::ScrollState;
 
 const _: () = assert!(size_of::<BoxId>() == 4);
@@ -90,6 +90,7 @@ pub struct LayoutCacheEntry {
     pub min_content: f32,
     pub max_content: f32,
     pub flags: u32,
+    pub prev_frag_id: Option<FragmentId>,
     pub rare_idx: Option<NonZeroU32>,
 }
 
@@ -98,8 +99,14 @@ pub struct LayoutCacheEntry {
 pub struct LayoutEngine {
     boxes: BoxTree,
     fragments: FragmentTree,
+    prev_fragments: FragmentTree,
     cache: LayoutCache,
     scroll: ScrollState,
+    has_laid_out: bool,
+    last_viewport: (f32, f32),
+    last_quirks: bool,
+    cache_hits: u32,
+    cache_misses: u32,
 }
 
 impl LayoutEngine {
@@ -110,33 +117,177 @@ impl LayoutEngine {
 
     /// Rebuild boxes if needed and lay out `doc` into the owned [`FragmentTree`].
     pub fn layout_document(&mut self, doc: &Document, text: &mut TextContext) -> &FragmentTree {
-        self.boxes = build_box_tree(doc);
+        self.layout_pass(doc, text)
+    }
+
+    /// Incremental layout pass that preserves clean subtrees and clears layout damage.
+    pub fn layout_document_incremental(
+        &mut self,
+        doc: &mut Document,
+        text: &mut TextContext,
+    ) -> &FragmentTree {
+        let _ = self.layout_pass(doc, text);
+        doc.clear_all_layout_dirty();
+        let mut damage = doc.take_damage();
+        damage.remove(Damage::LAYOUT | Damage::CONSTRUCT_BOX);
+        doc.mark_damage(damage);
+        &self.fragments
+    }
+
+    fn layout_pass(&mut self, doc: &Document, text: &mut TextContext) -> &FragmentTree {
+        let viewport = doc.viewport();
+        let viewport_key = (viewport.width, viewport.height);
+        let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
+        let structural = doc.damage().contains(Damage::CONSTRUCT_BOX);
+        let viewport_changed =
+            !self.has_laid_out || self.last_viewport != viewport_key || self.last_quirks != quirks;
+        std::mem::swap(&mut self.fragments, &mut self.prev_fragments);
         self.fragments.clear();
+        let mut reuse_allowed = self.has_laid_out && !viewport_changed;
+        if structural || viewport_changed || self.boxes.root().is_none() {
+            let new_boxes = build_box_tree(doc);
+            if reuse_allowed && !self.boxes.same_structure(&new_boxes) {
+                reuse_allowed = false;
+            }
+            self.boxes = new_boxes;
+            if !reuse_allowed {
+                self.cache.clear();
+            }
+        } else if reuse_allowed {
+            sync_dirty_styles(&mut self.boxes, doc);
+        }
+        self.cache_hits = 0;
+        self.cache_misses = 0;
         let Some(root_box) = self.boxes.root() else {
+            self.has_laid_out = true;
+            self.last_viewport = viewport_key;
+            self.last_quirks = quirks;
             return &self.fragments;
         };
-        let viewport = doc.viewport();
         let root_style = self.boxes.style(root_box);
         let mode = root_style.map_or(WritingMode::HorizontalTb, |s| s.writing_mode);
         let dir = root_style.map_or(Direction::Ltr, |s| s.direction);
-        let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
         let mut space =
             ConstraintSpace::for_viewport(viewport.width, viewport.height, mode, dir, quirks);
         let vh = viewport.height.max(1.0);
         space.keep_inline_band = (-2.0 * vh, 3.0 * vh);
         let mut exclusions = ExclusionSpace::new();
-        let root_frag = {
-            let mut ctx = LayoutCtx::new(
-                Some(doc),
-                &self.boxes,
-                text,
-                &mut self.fragments,
-                &mut self.cache,
-            );
-            ctx.layout_child(root_box, &space, &mut exclusions)
+        let (root_frag, hits, misses) = {
+            let boxes = &self.boxes;
+            let fragments = &mut self.fragments;
+            let cache = &mut self.cache;
+            let prev = &self.prev_fragments;
+            let mut ctx = LayoutCtx::new(Some(doc), boxes, text, fragments, cache);
+            if reuse_allowed {
+                ctx = ctx.with_prev_fragments(prev);
+            }
+            let frag = ctx.layout_child(root_box, &space, &mut exclusions);
+            (frag, ctx.cache_hits, ctx.cache_misses)
         };
         self.fragments.set_root(root_frag);
+        self.cache_hits = hits;
+        self.cache_misses = misses;
+        self.has_laid_out = true;
+        self.last_viewport = viewport_key;
+        self.last_quirks = quirks;
         &self.fragments
+    }
+
+    /// Re-shape evicted inline blocks that intersect the current visible band.
+    pub fn ensure_visible_inline_shaped(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+    ) -> usize {
+        let Some(root) = self.fragments.root() else {
+            return 0;
+        };
+        let scroll_y = self.scroll.get(root).y;
+        let vh = doc.viewport().height.max(1.0);
+        let band = (scroll_y - 2.0 * vh, scroll_y + 3.0 * vh);
+        let mut candidates = Vec::new();
+        let mut stack = vec![(root, 0.0f32)];
+        while let Some((id, parent_y)) = stack.pop() {
+            let Some(fragment) = self.fragments.get(id) else {
+                continue;
+            };
+            let abs_y = parent_y + fragment.border_rect.y;
+            let height = fragment.border_rect.height;
+            if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
+                && abs_y + height >= band.0
+                && abs_y <= band.1
+            {
+                candidates.push((id, abs_y));
+            }
+            let children: Vec<FragmentId> = self.fragments.children(id).collect();
+            for child in children {
+                stack.push((child, abs_y));
+            }
+        }
+        let mut reshaped = 0usize;
+        for (old_id, abs_y) in candidates {
+            let Some(fragment) = self.fragments.get(old_id).copied() else {
+                continue;
+            };
+            let box_id = fragment.box_id;
+            let Some(style) = self.boxes.style(box_id) else {
+                continue;
+            };
+            let (mode, dir) = (style.writing_mode, style.direction);
+            let border = fragment.border(&self.fragments);
+            let padding = fragment.padding(&self.fragments);
+            let margin = fragment.margin(&self.fragments);
+            let border_rect = fragment.border_rect;
+            let available_inline = border_rect.width + margin.left + margin.right;
+            let content_block =
+                (border_rect.height - border.top - border.bottom - padding.top - padding.bottom)
+                    .max(0.0);
+            let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
+            let mut space = ConstraintSpace::for_viewport(
+                available_inline,
+                doc.viewport().height,
+                mode,
+                dir,
+                quirks,
+            );
+            space.available = LogicalSize {
+                inline: available_inline,
+                block: content_block,
+            };
+            space.pct_inline = Some(available_inline);
+            space.fixed_inline = Some(available_inline);
+            space.pct_block = Some(content_block);
+            space.fixed_block = Some(content_block);
+            space.keep_inline_band = band;
+            space.abs_block_y = abs_y;
+            let mut exclusions = ExclusionSpace::new();
+            let new_id = {
+                let mut ctx = LayoutCtx::new(
+                    Some(doc),
+                    &self.boxes,
+                    text,
+                    &mut self.fragments,
+                    &mut self.cache,
+                );
+                ctx.suppress_cache = true;
+                ctx.layout_child(box_id, &space, &mut exclusions)
+            };
+            if new_id != old_id {
+                self.fragments.replace_fragment_content(old_id, new_id);
+                reshaped += 1;
+            }
+        }
+        reshaped
+    }
+
+    /// Number of cached subtree hits in the latest layout pass.
+    pub fn last_cache_hits(&self) -> u32 {
+        self.cache_hits
+    }
+
+    /// Number of clean-subtree cache misses in the latest layout pass.
+    pub fn last_cache_misses(&self) -> u32 {
+        self.cache_misses
     }
 
     /// Current box tree produced by the latest layout pass.
@@ -173,9 +324,41 @@ impl LayoutEngine {
 #[cfg(test)]
 mod tests {
     use super::{BoxId, FragmentId, LayoutCacheEntry, LayoutEngine};
-    use wave_dom::Document;
+    use crate::box_tree::BoxKind;
+    use crate::fragment::FragmentPayload;
+    use crate::geometry::PhysicalRect;
+    use crate::query;
+    use wave_dom::{Document, NodeId};
     use wave_text::TextContext;
     use std::mem::size_of;
+
+    fn layout_html(html: &str) -> (Document, LayoutEngine) {
+        let mut doc = Document::from_html(html);
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        engine.layout_document(&doc, &mut text);
+        (doc, engine)
+    }
+
+    fn node_id(doc: &Document, id: &str) -> NodeId {
+        doc.query_selector(doc.root(), &format!("#{id}"))
+            .expect("valid selector")
+            .expect("element found")
+    }
+
+    fn rect_of(doc: &Document, engine: &LayoutEngine, id: &str) -> PhysicalRect {
+        engine
+            .bounding_client_rect(node_id(doc, id))
+            .expect("node rect")
+    }
+
+    fn close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-2,
+            "expected {expected}, got {actual}"
+        );
+    }
 
     #[test]
     fn size_budgets_hold() {
@@ -225,5 +408,371 @@ mod tests {
         let rect = engine.bounding_client_rect(card).expect("card has rect");
         assert!((rect.width - 200.0).abs() < 1e-2, "width={}", rect.width);
         assert!((rect.height - 80.0).abs() < 1e-2, "height={}", rect.height);
+    }
+
+    #[test]
+    fn oof_cb_offset_is_not_double_counted() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='cb' style='margin:20px;padding:10px;width:200px;height:100px;position:relative'>\
+             <div id='abs' style='position:absolute;left:7px;top:5px;width:30px;height:20px'></div></div></body></html>",
+        );
+        let abs = rect_of(&doc, &engine, "abs");
+        close(abs.x, 27.0);
+        close(abs.y, 25.0);
+        close(abs.width, 30.0);
+        close(abs.height, 20.0);
+    }
+
+    #[test]
+    fn abspos_shrink_to_fit_min_max_and_percent_bases() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='cb' style='position:relative;width:200px;height:100px'>\
+             <div id='fit' style='position:absolute;left:0;top:0'>hello</div>\
+             <div id='pct' style='position:absolute;left:0;top:30px;width:50%;height:20px'></div>\
+             <div id='cap' style='position:absolute;left:0;top:60px;max-width:50px'>hello world hello world</div>\
+             <div id='hpct' style='position:absolute;left:0;top:0;width:20px;height:50%'></div>\
+             </div></body></html>",
+        );
+        let fit = rect_of(&doc, &engine, "fit");
+        assert!(
+            fit.width > 0.0 && fit.width < 200.0,
+            "fit width={}",
+            fit.width
+        );
+        assert!(fit.height > 0.0);
+        let pct = rect_of(&doc, &engine, "pct");
+        close(pct.width, 100.0);
+        close(pct.height, 20.0);
+        let cap = rect_of(&doc, &engine, "cap");
+        assert!(cap.width <= 50.0 + 1e-2, "cap width={}", cap.width);
+        let hpct = rect_of(&doc, &engine, "hpct");
+        close(hpct.height, 50.0);
+    }
+
+    #[test]
+    fn block_level_image_auto_margins_center() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='root' style='width:200px'>\
+             <img id='pic' width='40' height='20' style='display:block;margin:0 auto'></div></body></html>",
+        );
+        let pic = rect_of(&doc, &engine, "pic");
+        close(pic.x, 80.0);
+        close(pic.width, 40.0);
+        close(pic.height, 20.0);
+    }
+
+    #[test]
+    fn br_creates_a_mandatory_line_break() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='root' style='width:200px'>a<br>b</div></body></html>",
+        );
+        let root_node = node_id(&doc, "root");
+        let frag = engine.fragments().fragments_for_node(root_node)[0];
+        let lines = engine
+            .fragments()
+            .lines_for(engine.fragments().get(frag).expect("root frag"));
+        assert!(lines.len() >= 2, "lines={}", lines.len());
+    }
+
+    #[test]
+    fn button_children_lay_out_as_normal_content() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <button id='btn' style='width:80px;height:30px'><span>Click</span></button></body></html>",
+        );
+        let btn = rect_of(&doc, &engine, "btn");
+        close(btn.width, 80.0);
+        close(btn.height, 30.0);
+        assert!(!engine.fragments().glyphs().is_empty());
+        let node = node_id(&doc, "btn");
+        let has_non_replaced = engine
+            .boxes()
+            .children(engine.boxes().root().expect("root"))
+            .any(|id| {
+                let mut stack = vec![id];
+                while let Some(current) = stack.pop() {
+                    if let Some(box_node) = engine.boxes().get(current) {
+                        if box_node.node_id == Some(node) {
+                            return box_node.kind != BoxKind::Replaced;
+                        }
+                        stack.extend(engine.boxes().children(current));
+                    }
+                }
+                false
+            });
+        assert!(has_non_replaced);
+    }
+
+    #[test]
+    fn block_inside_anchor_is_not_dropped() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='root' style='width:200px'><a href='#'><div id='inner' style='display:block;height:25px'>block</div></a>tail</div></body></html>",
+        );
+        let inner = rect_of(&doc, &engine, "inner");
+        close(inner.height, 25.0);
+        let root = rect_of(&doc, &engine, "root");
+        assert!(root.height >= 25.0);
+        assert!(!engine.fragments().glyphs().is_empty());
+    }
+
+    #[test]
+    fn inline_flex_beside_text_is_laid_out() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='root' style='width:300px'>before \
+             <span id='flex' style='display:inline-flex;width:60px;height:20px'><span>A</span></span> after</div></body></html>",
+        );
+        let flex = rect_of(&doc, &engine, "flex");
+        close(flex.width, 60.0);
+        close(flex.height, 20.0);
+        let root = rect_of(&doc, &engine, "root");
+        assert!(root.height > 0.0);
+        assert!(!engine.fragments().glyphs().is_empty());
+    }
+
+    #[test]
+    fn centered_inline_only_block_with_min_height() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='root' style='width:300px'>\
+             <div id='card' style='width:100px;min-height:50px;margin:0 auto'>hi</div></div></body></html>",
+        );
+        let card = rect_of(&doc, &engine, "card");
+        close(card.x, 100.0);
+        close(card.width, 100.0);
+        assert!(card.height >= 50.0 - 1e-2, "height={}", card.height);
+    }
+
+    #[test]
+    fn empty_inline_span_padding_is_preserved() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='root' style='width:200px'><span id='sp' style='padding:0 5px'></span>after</div></body></html>",
+        );
+        let node = node_id(&doc, "sp");
+        let rects = query::client_rects(engine.fragments(), node, engine.scroll());
+        assert!(!rects.is_empty(), "expected decoration rects");
+        let x0 = rects.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
+        let x1 = rects
+            .iter()
+            .map(|r| r.x + r.width)
+            .fold(f32::NEG_INFINITY, f32::max);
+        close(x1 - x0, 10.0);
+    }
+
+    #[test]
+    fn inline_relative_offset_shifts_text() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='root' style='width:200px'><span style='position:relative;left:5px'>hi</span></div></body></html>",
+        );
+        let root_node = node_id(&doc, "root");
+        let frag = engine.fragments().fragments_for_node(root_node)[0];
+        let line = &engine
+            .fragments()
+            .lines_for(engine.fragments().get(frag).expect("root frag"))[0];
+        let x = engine
+            .fragments()
+            .line_items(line)
+            .iter()
+            .find_map(|item| {
+                if let crate::fragment::LineItem::TextRun { x, .. } = item {
+                    Some(*x)
+                } else {
+                    None
+                }
+            })
+            .expect("text run");
+        close(x, 5.0);
+    }
+
+    #[test]
+    fn incremental_layout_reuses_clean_siblings_and_matches_full() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>body{margin:0} .b{width:80px}</style></head><body>",
+        );
+        for i in 0..100 {
+            html.push_str(&format!("<div id='b{i}' class='b'>block {i}</div>"));
+        }
+        html.push_str("</body></html>");
+        let mut doc = Document::from_html(&html);
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        let leaf = node_id(&doc, "b50");
+        let text_node = doc
+            .links(leaf)
+            .and_then(|links| links.first_child)
+            .expect("text child");
+        let long = "word ".repeat(40);
+        assert!(doc.set_text(text_node, &long));
+        doc.resolve_styles();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        assert_eq!(engine.last_cache_hits(), 99, "cache hits");
+        let mut fresh_text = TextContext::new();
+        let mut fresh = LayoutEngine::new();
+        let _ = fresh.layout_document(&doc, &mut fresh_text);
+        for i in 0..100 {
+            let id = node_id(&doc, &format!("b{i}"));
+            let incremental = engine.bounding_client_rect(id).expect("incremental rect");
+            let full = fresh.bounding_client_rect(id).expect("fresh rect");
+            assert_eq!(incremental, full, "block {i}");
+        }
+    }
+
+    #[test]
+    fn incremental_style_mutation_reuses_clean_siblings() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>body{margin:0} .b{width:80px}</style></head><body>",
+        );
+        for i in 0..100 {
+            html.push_str(&format!("<div id='b{i}' class='b'>block {i}</div>"));
+        }
+        html.push_str("</body></html>");
+        let mut doc = Document::from_html(&html);
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        let leaf = node_id(&doc, "b50");
+        assert!(doc.set_attr(
+            leaf,
+            markup5ever::LocalName::from("style"),
+            wave_dom::element::NamespaceId::None,
+            None,
+            "height:120px"
+        ));
+        doc.resolve_styles();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        assert_eq!(engine.last_cache_hits(), 99, "cache hits");
+        let mut fresh_text = TextContext::new();
+        let mut fresh = LayoutEngine::new();
+        let _ = fresh.layout_document(&doc, &mut fresh_text);
+        for i in 0..100 {
+            let id = node_id(&doc, &format!("b{i}"));
+            let incremental = engine.bounding_client_rect(id).expect("incremental rect");
+            let full = fresh.bounding_client_rect(id).expect("fresh rect");
+            assert_eq!(incremental, full, "block {i}");
+        }
+    }
+
+    #[test]
+    fn structural_append_child_rebuilds_and_lays_out_new_child() {
+        let (mut doc, mut engine) = {
+            let mut doc = Document::from_html(
+                "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+                 <div id='host' style='width:200px'><div id='first' style='height:50px'></div></div></body></html>",
+            );
+            doc.resolve_styles();
+            let mut text = TextContext::new();
+            let mut engine = LayoutEngine::new();
+            let _ = engine.layout_document_incremental(&mut doc, &mut text);
+            (doc, engine)
+        };
+        let host = node_id(&doc, "host");
+        let child = doc.create_element(
+            markup5ever::LocalName::from("div"),
+            wave_dom::element::NamespaceId::None,
+            None,
+        );
+        let child_text = doc.create_text("new child");
+        assert!(doc.append_child(child, child_text));
+        assert!(doc.append_child(host, child));
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        let rect = engine.bounding_client_rect(child).expect("new child rect");
+        close(rect.width, 200.0);
+        close(rect.y, 50.0);
+        assert!(rect.height > 0.0);
+    }
+
+    #[test]
+    fn scroll_reshapes_newly_visible_evicted_inline_blocks() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>body{margin:0} p{margin:0;height:20px}</style></head><body>",
+        );
+        for i in 0..500 {
+            html.push_str(&format!("<p id='p{i}'>para {i}</p>"));
+        }
+        html.push_str("</body></html>");
+        let mut doc = Document::from_html(&html);
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        let frag_for = |eng: &LayoutEngine, node: NodeId| {
+            *eng.fragments()
+                .fragments_for_node(node)
+                .first()
+                .expect("fragment")
+        };
+        let p100 = node_id(&doc, "p100");
+        let p400 = node_id(&doc, "p400");
+        let p499 = node_id(&doc, "p499");
+        assert!(matches!(
+            engine
+                .fragments()
+                .get(frag_for(&engine, p400))
+                .expect("p400 frag")
+                .payload(),
+            FragmentPayload::EvictedInline { .. }
+        ));
+        let glyphs_before = engine.fragments().glyphs().len();
+        let root = engine.fragments().root().expect("root fragment");
+        engine
+            .scroll_mut()
+            .set(root, crate::geometry::PhysicalPoint { x: 0.0, y: 8000.0 });
+        let reshaped = engine.ensure_visible_inline_shaped(&doc, &mut text);
+        assert!(reshaped > 0, "reshaped={reshaped}");
+        assert!(matches!(
+            engine
+                .fragments()
+                .get(frag_for(&engine, p400))
+                .expect("p400 frag")
+                .payload(),
+            FragmentPayload::LineRange { .. }
+        ));
+        assert!(matches!(
+            engine
+                .fragments()
+                .get(frag_for(&engine, p100))
+                .expect("p100 frag")
+                .payload(),
+            FragmentPayload::EvictedInline { .. }
+        ));
+        assert!(matches!(
+            engine
+                .fragments()
+                .get(frag_for(&engine, p499))
+                .expect("p499 frag")
+                .payload(),
+            FragmentPayload::EvictedInline { .. }
+        ));
+        assert!(engine.fragments().glyphs().len() > glyphs_before);
+    }
+
+    #[test]
+    fn sticky_fragment_records_constraint() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='scroll' style='width:200px;height:100px;overflow:auto'>\
+             <div id='sticky' style='position:sticky;top:10px;height:20px'>x</div></div></body></html>",
+        );
+        let node = node_id(&doc, "sticky");
+        let frag = engine.fragments().fragments_for_node(node)[0];
+        let fragment = engine.fragments().get(frag).expect("sticky fragment");
+        let crate::fragment::FragmentPayload::Sticky(index) = fragment.payload() else {
+            panic!("sticky payload missing");
+        };
+        let constraint = engine.fragments().sticky(index).expect("sticky constraint");
+        assert!(constraint.containing_block_fragment.is_some());
+        assert!(constraint.scroll_container_fragment.is_some());
     }
 }

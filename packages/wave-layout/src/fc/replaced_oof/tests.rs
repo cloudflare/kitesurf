@@ -101,6 +101,7 @@ fn run_oof(
         box_id: child,
         static_pos,
         is_fixed,
+        inline_cb_owner: Some(cb_box),
     };
     layout_oof_candidates(&mut ctx, cb_frag, cb_rect, VIEWPORT, vec![candidate]);
     let mut children = ctx.fragments.children(cb_frag);

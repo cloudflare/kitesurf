@@ -103,7 +103,12 @@ pub fn layout_replaced(
     };
     let style = ctx.boxes.style_by_id(node.style_id);
     let meta = ctx.boxes.meta_of(node);
-    let size = resolve_replaced_size(style, meta, space);
+    let size = if space.used_inline.is_some() || space.used_block.is_some() {
+        used_replaced_size(style, meta, space)
+    } else {
+        resolve_replaced_size(style, meta, space)
+    };
+    let stacking = ctx.creates_stacking_context(box_id);
     let border_rect = PhysicalRect {
         x: 0.0,
         y: 0.0,
@@ -120,15 +125,36 @@ pub fn layout_replaced(
             .margin(edges(m[0], m[1], m[2], m[3]))
             .baselines(Some(size.height), Some(size.height))
             .z_index(style.z_index)
-            .stacking_context(
-                style.z_index.is_some()
-                    || style.opacity < 1.0
-                    || style.has_transform
-                    || style.has_backdrop_filter,
-            )
+            .stacking_context(stacking)
             .positioned(style.position != PositionKind::Static)
             .float(style.float != crate::style_extract::FloatSide::None),
     )
+}
+
+fn used_replaced_size(
+    style: &BoxStyle,
+    meta: &BoxMetadata,
+    space: &ConstraintSpace,
+) -> PhysicalSize {
+    let mode = space.writing_mode;
+    let (extra_w, extra_h) = padding_border_extents(style, space.pct_inline);
+    let ratio = effective_ratio(style, meta);
+    let natural = natural_replaced_size(meta.natural_width, meta.natural_height, ratio);
+    let (content_w, content_h) = if mode.is_vertical() {
+        (space.used_block, space.used_inline)
+    } else {
+        (space.used_inline, space.used_block)
+    };
+    let (w, h) = match (content_w, content_h) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, ratio.map_or(natural.height, |r| w / r)),
+        (None, Some(h)) => (ratio.map_or(natural.width, |r| h * r), h),
+        (None, None) => (natural.width, natural.height),
+    };
+    PhysicalSize {
+        width: w.max(0.0) + extra_w,
+        height: h.max(0.0) + extra_h,
+    }
 }
 
 /// Lay out out-of-flow candidates against their containing block and append them to it.
@@ -145,7 +171,19 @@ pub fn layout_oof_candidates(
             continue;
         };
         let style = boxes.style_by_id(node.style_id);
-        let cb = containing_block_for(ctx, candidate, cb_fragment, cb_padding_rect, viewport);
+        let meta = *boxes.meta_of(node);
+        let cb_box = ctx
+            .fragments
+            .get(cb_fragment)
+            .map_or(candidate.box_id, |f| f.box_id);
+        let cb = containing_block_for(
+            ctx,
+            candidate,
+            cb_box,
+            cb_fragment,
+            cb_padding_rect,
+            viewport,
+        );
         let cb_w = cb.width.max(0.0);
         let cb_h = cb.height.max(0.0);
         let mode = style.writing_mode;
@@ -185,9 +223,63 @@ pub fn layout_oof_candidates(
             inline: false,
             reversed: false,
         };
-        let plan_w = plan_axis_size(&horizontal);
-        let plan_h = plan_axis_size(&vertical);
-        let space = child_constraint_space(cb, style, plan_w, plan_h);
+        let mut plan_w = plan_axis_size(&horizontal);
+        let mut plan_h = plan_axis_size(&vertical);
+        if plan_w.is_none() {
+            let mut measure_space =
+                ConstraintSpace::for_viewport(cb_w, cb_h, mode, style.direction, false);
+            measure_space.pct_inline = Some(if mode.is_vertical() { cb_h } else { cb_w });
+            measure_space.fixed_inline = Some(if mode.is_vertical() { cb_h } else { cb_w });
+            let intrinsic = ctx.measure_intrinsic(candidate.box_id, &measure_space);
+            let available = (cb_w
+                - h_insets[0].unwrap_or(0.0)
+                - h_insets[1].unwrap_or(0.0)
+                - margin[3].unwrap_or(0.0)
+                - margin[1].unwrap_or(0.0)
+                - extra_w)
+                .max(0.0);
+            let shrink = intrinsic
+                .min_content
+                .max(intrinsic.max_content.min(available))
+                .max(0.0);
+            plan_w = Some(shrink + extra_w);
+        }
+        let ratio = style
+            .aspect_ratio
+            .or(meta.aspect_ratio)
+            .filter(|r| r.is_finite() && *r > 0.0);
+        if let Some(ratio) = ratio {
+            if plan_w.is_some() && plan_h.is_none() {
+                plan_h = plan_w.map(|w| w / ratio);
+            } else if plan_h.is_some() && plan_w.is_none() {
+                plan_w = plan_h.map(|h| h * ratio);
+            }
+        }
+        let min_w = resolve_length(style.min_width, Some(cb_w))
+            .map(|v| to_border_box(v.max(0.0), extra_w, style.box_sizing))
+            .unwrap_or(0.0)
+            .max(0.0);
+        let max_w = resolve_length(style.max_width, Some(cb_w))
+            .map(|v| to_border_box(v.max(0.0), extra_w, style.box_sizing))
+            .unwrap_or(f32::INFINITY)
+            .max(min_w);
+        let min_h = resolve_length(style.min_height, Some(cb_h))
+            .map(|v| to_border_box(v.max(0.0), extra_h, style.box_sizing))
+            .unwrap_or(0.0)
+            .max(0.0);
+        let max_h = resolve_length(style.max_height, Some(cb_h))
+            .map(|v| to_border_box(v.max(0.0), extra_h, style.box_sizing))
+            .unwrap_or(f32::INFINITY)
+            .max(min_h);
+        plan_w = plan_w.map(|w| w.clamp(min_w, max_w));
+        plan_h = plan_h.map(|h| h.clamp(min_h, max_h));
+        let explicit_height = resolve_length(style.height, Some(cb_h)).is_some();
+        let height_definite = explicit_height || (v_insets[0].is_some() && v_insets[1].is_some());
+        let border_w =
+            plan_w.unwrap_or((cb_w - margin[3].unwrap_or(0.0) - margin[1].unwrap_or(0.0)).max(0.0));
+        let content_w = (border_w - extra_w).max(0.0);
+        let content_h = plan_h.map(|h| (h - extra_h).max(0.0));
+        let space = child_constraint_space(cb, style, content_w, content_h, height_definite);
         let frag_id = ctx.layout_child(candidate.box_id, &space, &mut ExclusionSpace::new());
         let frag = ctx.fragments.get(frag_id);
         let width = plan_w.unwrap_or_else(|| frag.map_or(0.0, |f| f.border_rect.width));
@@ -221,6 +313,18 @@ pub fn record_sticky_constraint(
     cb_rect: PhysicalRect,
     scroll_container: Option<FragmentId>,
 ) {
+    record_sticky_constraint_in(ctx, frag_id, style, cb_rect, None, scroll_container);
+}
+
+/// Record sticky insets together with the fragment that owns the containing block.
+pub fn record_sticky_constraint_in(
+    ctx: &mut LayoutCtx<'_>,
+    frag_id: FragmentId,
+    style: &BoxStyle,
+    cb_rect: PhysicalRect,
+    cb_fragment: Option<FragmentId>,
+    scroll_container: Option<FragmentId>,
+) {
     if ctx.fragments.get(frag_id).is_none() {
         return;
     }
@@ -233,6 +337,7 @@ pub fn record_sticky_constraint(
         bottom: resolve_length(bottom, Some(height)),
         left: resolve_length(left, Some(width)),
         containing_block: cb_rect,
+        containing_block_fragment: cb_fragment,
         scroll_container_fragment: scroll_container,
     };
     let idx = ctx.fragments.push_sticky(constraint);
@@ -378,20 +483,36 @@ fn apply_replaced_constraints(
 fn child_constraint_space(
     cb: PhysicalRect,
     style: &BoxStyle,
-    width: Option<f32>,
-    height: Option<f32>,
+    content_w: f32,
+    content_h: Option<f32>,
+    height_definite: bool,
 ) -> ConstraintSpace {
     let mode = style.writing_mode;
-    let w = width.unwrap_or(cb.width).max(0.0);
-    let h = height.unwrap_or(cb.height).max(0.0);
-    let mut space = ConstraintSpace::for_viewport(w, h, mode, style.direction, false);
+    let content_w = content_w.max(0.0);
+    let content_h_avail = content_h.unwrap_or(cb.height).max(0.0);
     let (inline, block) = if mode.is_vertical() {
-        (height, width)
+        (content_h_avail, content_w)
     } else {
-        (width, height)
+        (content_w, content_h_avail)
     };
-    space.fixed_inline = inline;
-    space.fixed_block = block;
+    let mut space =
+        ConstraintSpace::for_viewport(cb.width, cb.height, mode, style.direction, false);
+    space.available = crate::geometry::LogicalSize { inline, block };
+    space.pct_inline = Some(inline);
+    space.pct_block = height_definite.then_some(block);
+    space.fixed_inline = Some(inline);
+    space.fixed_block = height_definite.then_some(block);
+    space.used_inline = if mode.is_vertical() {
+        height_definite.then_some(inline)
+    } else {
+        Some(inline)
+    };
+    space.used_block = if mode.is_vertical() {
+        Some(block)
+    } else {
+        height_definite.then_some(block)
+    };
+    space.is_new_bfc = true;
     space
 }
 
@@ -443,18 +564,33 @@ fn static_offsets(pos: OofStaticPosition, mode: WritingMode) -> (f32, f32) {
     }
 }
 
+fn local_padding_rect(ctx: &LayoutCtx<'_>, fragment: FragmentId) -> Option<PhysicalRect> {
+    let f = ctx.fragments.get(fragment)?;
+    let border = f.border(ctx.fragments);
+    let padding = f.padding_rect(ctx.fragments);
+    Some(PhysicalRect {
+        x: border.left,
+        y: border.top,
+        width: padding.width,
+        height: padding.height,
+    })
+}
+
 fn containing_block_for(
     ctx: &LayoutCtx<'_>,
     candidate: OofCandidate,
+    cb_box: BoxId,
     cb_fragment: FragmentId,
     cb_padding_rect: PhysicalRect,
     viewport: PhysicalSize,
 ) -> PhysicalRect {
     if !candidate.is_fixed {
-        return candidate
-            .static_pos
-            .inline_cb_rect
-            .unwrap_or(cb_padding_rect);
+        if candidate.inline_cb_owner == Some(cb_box) {
+            if let Some(rect) = candidate.static_pos.inline_cb_rect {
+                return rect;
+            }
+        }
+        return cb_padding_rect;
     }
     let mut current = ctx.boxes.get(candidate.box_id).and_then(|b| b.parent);
     while let Some(ancestor) = current {
@@ -462,12 +598,12 @@ fn containing_block_for(
             break;
         };
         let style = ctx.boxes.style_by_id(node.style_id);
-        if style.has_transform || style.has_backdrop_filter {
+        if style.is_fixed_cb() {
             let rect = ctx
                 .fragments
                 .get(cb_fragment)
                 .filter(|f| f.box_id == ancestor)
-                .map(|f| f.padding_rect(ctx.fragments));
+                .and_then(|_| local_padding_rect(ctx, cb_fragment));
             return rect.unwrap_or(cb_padding_rect);
         }
         current = node.parent;

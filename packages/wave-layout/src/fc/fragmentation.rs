@@ -93,16 +93,18 @@ fn plan(page_height: f32, pages: Vec<PageSlice>) -> FragmentationPlan {
 fn collect_breaks(boxes: &BoxTree, fragments: &FragmentTree) -> Option<BreakInfo> {
     let root = fragments.root()?;
     let mut info = BreakInfo::default();
-    let mut stack = vec![(root, None::<usize>)];
+    let mut stack = vec![(root, None::<usize>, 0.0f32)];
     for _ in 0..fragments.len() {
-        let Some((id, table_idx)) = stack.pop() else {
+        let Some((id, table_idx, parent_y)) = stack.pop() else {
             break;
         };
         let fragment = fragments.get(id)?;
-        let next_table = visit_fragment(boxes, fragments, id, fragment, table_idx, &mut info);
+        let (next_table, abs_top) = visit_fragment(
+            boxes, fragments, id, fragment, table_idx, parent_y, &mut info,
+        );
         let children: Vec<FragmentId> = fragments.children(id).collect();
         for child in children.into_iter().rev() {
-            stack.push((child, next_table));
+            stack.push((child, next_table, abs_top));
         }
     }
     Some(info)
@@ -114,11 +116,12 @@ fn visit_fragment(
     id: FragmentId,
     fragment: &Fragment,
     table_idx: Option<usize>,
+    parent_y: f32,
     info: &mut BreakInfo,
-) -> Option<usize> {
+) -> (Option<usize>, f32) {
     let node = boxes.get(fragment.box_id);
     let kind = node.map_or(BoxKind::Block, |item| item.kind);
-    let start = fragment.border_rect.y;
+    let start = parent_y + fragment.border_rect.y;
     let end = start + fragment.border_rect.height;
     info.include(start, end);
     expand_table(info, table_idx, start, end);
@@ -140,7 +143,7 @@ fn visit_fragment(
         }
     }
     for line in fragments.lines_for(fragment) {
-        let (y0, y1) = (line.rect.y, line.rect.y + line.rect.height);
+        let (y0, y1) = (start + line.rect.y, start + line.rect.y + line.rect.height);
         if !y0.is_finite() || !y1.is_finite() || y1 <= y0 + EPSILON {
             continue;
         }
@@ -163,7 +166,7 @@ fn visit_fragment(
     if kind == BoxKind::Replaced && has_height {
         info.avoid.push(avoid_span(start, end));
     }
-    next_table
+    (next_table, start)
 }
 
 fn avoid_span(start: f32, end: f32) -> AvoidSpan {
@@ -399,6 +402,17 @@ mod tests {
             &plan,
             &[(0.0, 100.0), (100.0, 200.0), (200.0, 300.0), (300.0, 350.0)],
         );
+    }
+
+    #[test]
+    fn nested_break_inside_avoid_uses_absolute_y() {
+        let mut doc = Doc::new(300.0);
+        let auto = BreakValue::Auto;
+        let outer = doc.add_under(doc.2, BoxKind::Block, BoxStyle::default(), 80.0, 140.0);
+        let card = breaks(auto, auto, BreakValue::Avoid);
+        doc.add_under(outer, BoxKind::Block, card, 10.0, 100.0);
+        let plan = paginate_fragment_tree(&doc.0, &doc.1, 120.0);
+        assert_pages(&plan, &[(0.0, 90.0), (90.0, 210.0), (210.0, 300.0)]);
     }
 
     #[test]

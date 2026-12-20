@@ -49,6 +49,8 @@ pub enum BoxKind {
     TableFooterGroup,
     TableRow,
     TableCell,
+    TableColumn,
+    TableColumnGroup,
     TableCaption,
     Replaced,
     Text,
@@ -73,13 +75,26 @@ impl BoxKind {
             DisplayMode::TableRow => Some(Self::TableRow),
             DisplayMode::TableCell => Some(Self::TableCell),
             DisplayMode::TableCaption => Some(Self::TableCaption),
-            DisplayMode::TableColumn | DisplayMode::TableColumnGroup => None,
+            DisplayMode::TableColumn => Some(Self::TableColumn),
+            DisplayMode::TableColumnGroup => Some(Self::TableColumnGroup),
         }
     }
 
-    /// Whether this box participates in inline-level flow.
+    /// Whether this box kind always participates in inline-level flow.
     pub const fn is_inline_level(self) -> bool {
         matches!(self, Self::Inline | Self::InlineBlock | Self::Text)
+    }
+}
+
+/// Whether `kind` with computed `display` is inline-level in layout flow.
+pub const fn is_inline_level_box(kind: BoxKind, display: DisplayMode) -> bool {
+    match kind {
+        BoxKind::Inline | BoxKind::InlineBlock | BoxKind::Text => true,
+        BoxKind::Replaced => matches!(display, DisplayMode::Inline | DisplayMode::InlineBlock),
+        BoxKind::Flex => matches!(display, DisplayMode::InlineFlex),
+        BoxKind::Grid => matches!(display, DisplayMode::InlineGrid),
+        BoxKind::Table => matches!(display, DisplayMode::InlineTable),
+        _ => false,
     }
 }
 
@@ -359,6 +374,49 @@ impl BoxTree {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Whether `other` has the same box kinds, node ids, and sibling links.
+    pub fn same_structure(&self, other: &BoxTree) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        let Some(root) = self.root() else {
+            return other.root().is_none();
+        };
+        if other.root() != Some(root) {
+            return false;
+        }
+        let mut stack = vec![root];
+        let mut visited = 0usize;
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > self.len() {
+                return false;
+            }
+            let (Some(a), Some(b)) = (self.get(id), other.get(id)) else {
+                return false;
+            };
+            if a.kind != b.kind || a.node_id != b.node_id || a.next_sibling != b.next_sibling {
+                return false;
+            }
+            let mut a_child = a.first_child;
+            let mut b_child = b.first_child;
+            while let Some(c) = a_child {
+                if b_child != Some(c) {
+                    return false;
+                }
+                stack.push(c);
+                a_child = self.get(c).and_then(|node| node.next_sibling);
+                b_child = b_child
+                    .and_then(|c| other.get(c))
+                    .and_then(|node| node.next_sibling);
+            }
+            if b_child.is_some() {
+                return false;
+            }
+        }
+        visited == self.len()
     }
 
     /// Iterate direct children of `parent` without allocating.
