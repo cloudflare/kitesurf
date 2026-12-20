@@ -6,23 +6,27 @@
 //! `Symbol.hasInstance`.
 
 use crate::atom::Atom;
+use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{
     ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, encode_abc, encode_abx,
 };
 use crate::error::ErrorKind;
-use crate::heap::{ClosureData, FLAG_CALLABLE, ObjectKind, ObjHeader, SlabClass, UpvalueCell};
-use crate::host::HostHooks;
+use crate::heap::{
+    ClosureData, FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader, SlabClass, UpvalueCell,
+};
+use crate::host::{HostHooks, PropDesc};
 use crate::realm::Realm;
 use crate::shape::PropertyFlags;
-use crate::value::{UpvalId, Value};
-use crate::vm::{Vm, encode_ext, get_property};
+use crate::value::{ChunkId, ObjectId, UpvalId, Value};
+use crate::vm::{NativeFn, Vm, encode_ext, get_property};
 
 use super::install::evaluate_script_source;
 use super::object::{add_method, define_data, get_global, is_callable, set_function_meta};
-use super::{R, arg, array_get, array_len, ctor, err, make_array, sval, to_num, to_text, with_roots};
+use super::{R, arg, array_get, array_len, ctor, err, make_array, sval, to_text, with_roots};
 
 const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 const META_FLAGS: PropertyFlags = PropertyFlags::CONFIGURABLE;
+const BOUND_CHUNK_FLAG: u16 = 1 << 15;
 const WRAPPER_FACTORY_SOURCE: &str = r#"(function (__ks_w_fn, __ks_w_global, __ks_w_object) {
   return function anonymous() {
     var __ks_w_this = this;
@@ -71,24 +75,51 @@ fn validate_function_source(vm: &mut Vm, source: &str) -> R<()> {
     }
 }
 
-fn closure_is_strict(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
+fn closure_chunk(vm: &Vm, value: Value) -> Option<ChunkId> {
+    let id = value.as_object()?;
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Closure {
-        return false;
+        return None;
     }
-    let Some(data) = vm.heap.closures.get_raw(header.payload as u32) else {
-        return false;
-    };
-    let Some(chunk) = data.chunk else {
+    vm.heap
+        .closures
+        .get_raw(header.payload as u32)
+        .and_then(|data| data.chunk)
+}
+
+fn closure_is_strict(vm: &Vm, value: Value) -> bool {
+    let Some(chunk) = closure_chunk(vm, value) else {
         return false;
     };
     vm.chunks
         .get(chunk)
         .and_then(|entry| entry.as_resident())
         .is_some_and(|body| body.flags.has(ChunkFlags::STRICT))
+}
+
+fn closure_param_count(vm: &Vm, value: Value) -> u16 {
+    closure_chunk(vm, value)
+        .and_then(|chunk| vm.chunks.get(chunk))
+        .and_then(|entry| entry.as_resident())
+        .map_or(0, |body| body.param_count)
+}
+
+fn closure_is_bound(vm: &Vm, value: Value) -> bool {
+    closure_chunk(vm, value)
+        .and_then(|chunk| vm.chunks.get(chunk))
+        .and_then(|entry| entry.as_resident())
+        .is_some_and(|body| body.flags.0 & BOUND_CHUNK_FLAG != 0)
+}
+
+fn bound_target(vm: &Vm, value: Value) -> Option<Value> {
+    if !closure_is_bound(vm, value) {
+        return None;
+    }
+    let id = value.as_object()?;
+    let header = vm.heap.header(id);
+    let data = vm.heap.closures.get_raw(header.payload as u32)?;
+    let upval = *data.upvalues.first()?;
+    vm.heap.upvalues.get_raw(upval.raw()).map(|cell| cell.value)
 }
 
 fn function_ctor_parts(vm: &mut Vm, args: &[Value]) -> R<(String, String)> {
@@ -146,13 +177,46 @@ fn function_ctor(
         validate_function_source(vm, &source)?;
         let target = evaluate_script_source(vm, host, &source)?;
         vm.root_temp(target);
-        if closure_is_strict(vm, target) {
-            return Ok(target);
-        }
-        let global_value = vm
+        let param_count = u32::from(closure_param_count(vm, target));
+        let result = if closure_is_strict(vm, target) {
+            target
+        } else {
+            let global_value = vm
+                .global_object
+                .map_or(Value::UNDEFINED, Value::from_object);
+            wrap_this_coercion(vm, host, target, global_value)?
+        };
+        vm.root_temp(result);
+        set_function_meta(vm, result, "anonymous", param_count);
+        Ok(result)
+    })
+}
+
+fn coerce_this_argument(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    this_arg: Value,
+) -> R<Value> {
+    let Some(id) = callee.as_object() else {
+        return Ok(this_arg);
+    };
+    if vm.heap.kind_of(id) != ObjectKind::Closure || closure_is_strict(vm, callee) {
+        return Ok(this_arg);
+    }
+    if this_arg.is_nullish() {
+        return Ok(vm
             .global_object
-            .map_or(Value::UNDEFINED, Value::from_object);
-        wrap_this_coercion(vm, host, target, global_value)
+            .map_or(Value::UNDEFINED, Value::from_object));
+    }
+    if this_arg.is_object() {
+        return Ok(this_arg);
+    }
+    let boxed = crate::builtins::number::box_primitive(vm, host, this_arg)?;
+    Ok(if boxed.is_undefined() {
+        this_arg
+    } else {
+        boxed
     })
 }
 
@@ -170,6 +234,7 @@ fn function_call(
     }
     let this_arg = arg(args, 0);
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    let this_arg = coerce_this_argument(vm, host, this, this_arg)?;
     vm.call_value(this, this_arg, rest, host)
 }
 
@@ -177,34 +242,7 @@ fn array_like_list(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R
     if value.is_nullish() {
         return Ok(Vec::new());
     }
-    let Some(id) = value.as_object() else {
-        return Err(err(
-            ErrorKind::TypeError,
-            "CreateListFromArrayLike called on non-object",
-        ));
-    };
-    let len = if vm.heap.kind_of(id) == ObjectKind::Array {
-        array_len(vm, id)
-    } else {
-        let atom = vm.atoms.intern("length");
-        let len_value = get_property(vm, host, value, atom)?;
-        let number = to_num(vm, len_value)?;
-        if number.is_nan() || number <= 0.0 {
-            0
-        } else {
-            number.trunc().min(f64::from(u32::MAX)) as u32
-        }
-    };
-    let mut values = Vec::with_capacity(len as usize);
-    for index in 0..len {
-        let key = if let Ok(index) = i32::try_from(index) {
-            Value::from_i32(index)
-        } else {
-            Value::from_f64(f64::from(index))
-        };
-        values.push(crate::vm::get_element(vm, host, value, key)?);
-    }
-    Ok(values)
+    crate::builtins::proxy::create_list_from_array_like(vm, host, value, false)
 }
 
 fn function_apply(
@@ -221,6 +259,7 @@ fn function_apply(
     }
     let this_arg = arg(args, 0);
     let list = array_like_list(vm, host, arg(args, 1))?;
+    let this_arg = coerce_this_argument(vm, host, this, this_arg)?;
     vm.call_value(this, this_arg, &list, host)
 }
 
@@ -248,7 +287,7 @@ fn bound_call_trampoline(
 
 fn bound_chunk(vm: &mut Vm) -> crate::value::ChunkId {
     let mut body = ChunkBody {
-        flags: ChunkFlags(0),
+        flags: ChunkFlags(BOUND_CHUNK_FLAG),
         max_regs: 7,
         ..ChunkBody::default()
     };
@@ -265,13 +304,18 @@ fn bound_chunk(vm: &mut Vm) -> crate::value::ChunkId {
     vm.register_chunk(body)
 }
 
-fn alloc_bound_closure(vm: &mut Vm, chunk: crate::value::ChunkId, values: [Value; 4]) -> R<Value> {
+fn alloc_bound_closure(
+    vm: &mut Vm,
+    chunk: crate::value::ChunkId,
+    values: [Value; 4],
+    proto: Option<ObjectId>,
+) -> R<Value> {
     with_roots(vm, |vm| {
         for value in values {
             vm.root_temp(value);
         }
         let mut header = ObjHeader::new(ObjectKind::Closure);
-        header.proto = vm.intrinsics.function_proto;
+        header.proto = proto;
         header.flags |= FLAG_CALLABLE;
         let object = vm.rooted_alloc_object(SlabClass::Class2, header);
         let object_value = Value::from_object(object);
@@ -292,26 +336,58 @@ fn alloc_bound_closure(vm: &mut Vm, chunk: crate::value::ChunkId, values: [Value
     })
 }
 
-fn target_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> i64 {
-    let atom = vm.atoms.intern("length");
-    let Ok(value) = get_property(vm, host, target, atom) else {
-        return 0;
+fn has_own_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    atom: Atom,
+) -> R<bool> {
+    let Some(id) = target.as_object() else {
+        return Ok(false);
     };
-    match value.as_f64() {
-        Some(number) if number.is_finite() && number > 0.0 => number.trunc() as i64,
-        _ => 0,
+    if vm.heap.kind_of(id) == ObjectKind::Proxy {
+        let desc = crate::builtins::proxy::proxy_get_own_property_descriptor(vm, host, id, atom)?;
+        return Ok(desc.is_some());
+    }
+    let desc = crate::builtins::reflect::ordinary_own_descriptor(vm, host, id, atom)?;
+    Ok(desc.is_some())
+}
+
+fn to_integer_or_infinity(number: f64) -> f64 {
+    if number.is_nan() {
+        0.0
+    } else if number.is_infinite() {
+        number
+    } else {
+        number.trunc()
     }
 }
 
-fn target_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> String {
-    let atom = vm.atoms.intern("name");
-    let Ok(value) = get_property(vm, host, target, atom) else {
-        return String::new();
+fn target_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<f64> {
+    let atom = vm.atoms.intern("length");
+    if has_own_property(vm, host, target, atom)? {
+        let value = get_property(vm, host, target, atom)?;
+        return Ok(match value.as_f64() {
+            Some(number) => to_integer_or_infinity(number),
+            None => 0.0,
+        });
+    }
+    let Some(id) = target.as_object() else {
+        return Ok(0.0);
     };
-    match value.as_string() {
+    if vm.heap.kind_of(id) == ObjectKind::Closure {
+        return Ok(f64::from(closure_param_count(vm, target)));
+    }
+    Ok(0.0)
+}
+
+fn target_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<String> {
+    let atom = vm.atoms.intern("name");
+    let value = get_property(vm, host, target, atom)?;
+    Ok(match value.as_string() {
         Some(id) => vm.heap.strings.to_rust_string_lossy(id),
         None => String::new(),
-    }
+    })
 }
 
 fn function_bind(
@@ -328,22 +404,28 @@ fn function_bind(
     }
     let bound_this = arg(args, 0);
     let bound_args: Vec<Value> = args.iter().skip(1).copied().collect();
+    let proto = crate::builtins::reflect::object_get_proto(vm, host, this)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(bound_this);
         for &value in &bound_args {
             vm.root_temp(value);
         }
-        let length = target_length(vm, host, this) - bound_args.len() as i64;
-        let length = length.clamp(0, i64::from(i32::MAX)) as i32;
-        let name = target_name(vm, host, this);
+        let target_len = target_length(vm, host, this)?;
+        let length = if target_len == f64::INFINITY {
+            f64::INFINITY
+        } else {
+            let remaining = target_len - bound_args.len() as f64;
+            if remaining > 0.0 { remaining } else { 0.0 }
+        };
+        let name = target_name(vm, host, this)?;
         let args_array = make_array(vm, &bound_args)?;
         vm.root_temp(args_array);
         let call_atom = vm.atoms.intern("boundCall");
         let helper = vm.register_native(call_atom, bound_call_trampoline);
         vm.root_temp(helper);
         let chunk = bound_chunk(vm);
-        let bound = alloc_bound_closure(vm, chunk, [this, bound_this, args_array, helper])?;
+        let bound = alloc_bound_closure(vm, chunk, [this, bound_this, args_array, helper], proto)?;
         vm.root_temp(bound);
         let Some(bound_id) = bound.as_object() else {
             return Ok(bound);
@@ -353,7 +435,7 @@ fn function_bind(
             vm,
             bound_id,
             length_atom,
-            Value::from_i32(length),
+            Value::from_number(length),
             META_FLAGS,
         );
         let name_atom = vm.atoms.intern("name");
@@ -409,20 +491,23 @@ fn function_to_string(
     Ok(sval(vm, &text))
 }
 
-fn function_has_instance(
+fn ordinary_has_instance(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
+    constructor: Value,
+    value: Value,
 ) -> R<Value> {
-    if !is_callable(vm, this) {
+    if !is_callable(vm, constructor) {
         return Ok(super::FALSE);
     }
-    let Some(mut current) = arg(args, 0).as_object() else {
+    if let Some(target) = bound_target(vm, constructor) {
+        return ordinary_has_instance(vm, host, target, value);
+    }
+    let Some(mut current) = value.as_object() else {
         return Ok(super::FALSE);
     };
     let proto_atom = vm.atoms.intern("prototype");
-    let proto_value = get_property(vm, host, this, proto_atom)?;
+    let proto_value = get_property(vm, host, constructor, proto_atom)?;
     let Some(proto_id) = proto_value.as_object() else {
         return Err(err(
             ErrorKind::TypeError,
@@ -430,13 +515,64 @@ fn function_has_instance(
         ));
     };
     loop {
-        let Some(next) = vm.heap.header(current).proto else {
+        let header = vm.heap.header(current);
+        let next = if header.kind == ObjectKind::Proxy {
+            crate::builtins::proxy::proxy_get_prototype_of(vm, host, current)?
+        } else if header.kind == ObjectKind::Host {
+            host.host_get_proto(vm, header.host_handle())?
+        } else {
+            header.proto
+        };
+        let Some(next) = next else {
             return Ok(super::FALSE);
         };
         if next == proto_id {
             return Ok(super::TRUE);
         }
         current = next;
+    }
+}
+
+fn function_has_instance(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    ordinary_has_instance(vm, host, this, arg(args, 0))
+}
+
+fn function_proto_noop(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> R<Value> {
+    Ok(Value::UNDEFINED)
+}
+
+fn throw_restricted_property(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> R<Value> {
+    let poison = match this.as_object() {
+        Some(id) => {
+            let header = vm.heap.header(id);
+            header.kind != ObjectKind::Closure
+                || closure_is_bound(vm, this)
+                || closure_is_strict(vm, this)
+        }
+        None => true,
+    };
+    if poison {
+        Err(err(
+            ErrorKind::TypeError,
+            "restricted function property access",
+        ))
+    } else {
+        Ok(Value::UNDEFINED)
     }
 }
 
@@ -452,6 +588,18 @@ pub fn install_function_builtins(vm: &mut Vm, realm: &mut Realm) {
     };
     let _ = with_roots(vm, |vm| -> R<()> {
         let mut host = crate::DefaultHost;
+        let empty_atom = vm.atoms.intern("");
+        let noop_index = vm.natives.len() as u32;
+        vm.natives.push(NativeFn {
+            name: empty_atom,
+            func: function_proto_noop,
+        });
+        let mut proto_header = vm.heap.header(function_proto);
+        proto_header.kind = ObjectKind::NativeFn;
+        proto_header.aux_u32 = noop_index;
+        proto_header.flags =
+            (proto_header.flags & !FLAG_CTOR) | FLAG_CALLABLE | FLAG_NON_CONSTRUCTIBLE;
+        vm.heap.set_header(function_proto, &proto_header);
         let proto_value = Value::from_object(function_proto);
         let function_value = ctor(
             vm,
@@ -471,8 +619,14 @@ pub fn install_function_builtins(vm: &mut Vm, realm: &mut Realm) {
             proto_value,
             PropertyFlags::NONE,
         );
-        set_function_meta(vm, function_value, "Function", 1);
         let length_atom = vm.atoms.intern("length");
+        let name_atom = vm.atoms.intern("name");
+        let _ = crate::builtins::reflect::object_delete(vm, &mut host, function_value, name_atom);
+        let _ = crate::builtins::reflect::object_delete(vm, &mut host, function_value, length_atom);
+        let _ = define_data(vm, function_id, length_atom, Value::from_i32(1), META_FLAGS);
+        let function_name = sval(vm, "Function");
+        vm.root_temp(function_name);
+        let _ = define_data(vm, function_id, name_atom, function_name, META_FLAGS);
         let _ = define_data(
             vm,
             function_proto,
@@ -480,7 +634,6 @@ pub fn install_function_builtins(vm: &mut Vm, realm: &mut Realm) {
             Value::from_i32(0),
             META_FLAGS,
         );
-        let name_atom = vm.atoms.intern("name");
         let empty = sval(vm, "");
         let _ = define_data(vm, function_proto, name_atom, empty, META_FLAGS);
         let ctor_atom = vm.atoms.intern("constructor");
@@ -489,6 +642,31 @@ pub fn install_function_builtins(vm: &mut Vm, realm: &mut Realm) {
         add_method(vm, proto_value, "apply", function_apply, 2);
         add_method(vm, proto_value, "bind", function_bind, 1);
         add_method(vm, proto_value, "toString", function_to_string, 0);
+        let thrower_key = vm.atoms.intern("__ks_arguments_thrower");
+        let thrower = if let Some(binding) = vm.global_binding(thrower_key) {
+            binding.value
+        } else {
+            let callee_atom = vm.atoms.intern("callee");
+            let value = vm.register_native(callee_atom, throw_restricted_property);
+            if let Some(thrower_id) = value.as_object() {
+                let mut header = vm.heap.header(thrower_id);
+                header.flags = (header.flags & !FLAG_CTOR) | FLAG_NON_CONSTRUCTIBLE;
+                vm.heap.set_header(thrower_id, &header);
+            }
+            vm.declare_global(thrower_key, value, true);
+            value
+        };
+        for restricted in ["caller", "arguments"] {
+            let atom = vm.atoms.intern(restricted);
+            let desc = PropDesc::accessor(thrower, thrower, false, true);
+            let _ = crate::builtins::reflect::object_define_own(
+                vm,
+                &mut host,
+                proto_value,
+                atom,
+                &desc,
+            );
+        }
         let symbol_atom = Atom::from_symbol(super::symbol::SYMBOL_HAS_INSTANCE);
         let native = vm.register_native(symbol_atom, function_has_instance);
         set_function_meta(vm, native, "[Symbol.hasInstance]", 1);
@@ -541,5 +719,79 @@ mod tests {
             "true"
         );
         assert_eq!(eval("Function('a', 'return a')(5)"), "5");
+    }
+
+    #[test]
+    fn function_constructor_sets_length_and_name() {
+        assert_eq!(
+            eval("var f = new Function('a', 'b', 'return a'); [f.length, f.name].join(',')"),
+            "2,anonymous"
+        );
+        assert_eq!(
+            eval("var f = Function(); Object.getOwnPropertyDescriptor(f, 'length').configurable"),
+            "true"
+        );
+    }
+
+    #[test]
+    fn function_prototype_is_callable_with_restricted_accessors() {
+        assert_eq!(eval("Function.prototype()"), "undefined");
+        assert_eq!(
+            eval("Object.prototype.toString.call(Function.prototype)"),
+            "[object Function]"
+        );
+        assert_eq!(eval("var f = function () {}; f.caller"), "undefined");
+        assert_eq!(
+            eval(
+                "var r = 'none'; try { (function () { 'use strict'; return Function.prototype.caller; })(); } catch (e) { r = e.name; } r"
+            ),
+            "TypeError"
+        );
+        assert_eq!(
+            eval(
+                "var d = Object.getOwnPropertyDescriptor(Function.prototype, 'caller'); d.get === d.set && !d.enumerable && d.configurable"
+            ),
+            "true"
+        );
+    }
+
+    #[test]
+    fn bind_sets_length_name_and_prototype() {
+        assert_eq!(
+            eval(
+                "var f = Object.defineProperty(function (a, b) {}, 'name', { value: 'f' }); var b = f.bind(null, 1); [b.length, b.name].join(',')"
+            ),
+            "1,bound f"
+        );
+        assert_eq!(
+            eval(
+                "function f() {}; Object.getPrototypeOf(f.bind(null)) === Object.getPrototypeOf(f)"
+            ),
+            "true"
+        );
+    }
+
+    #[test]
+    fn call_and_apply_coerce_sloppy_this() {
+        assert_eq!(
+            eval(
+                "var s = 'soap'; var r = (function () { this.touched = true; return this; }).call(s); typeof s.touched + ',' + r.touched"
+            ),
+            "undefined,true"
+        );
+        assert_eq!(
+            eval(
+                "var r = (function () { this.__ks_apply_feat = 1; }).apply(null); this.__ks_apply_feat"
+            ),
+            "1"
+        );
+    }
+
+    #[test]
+    fn bound_function_delegates_has_instance() {
+        assert_eq!(
+            eval("function C() {}; var c = new C(); C.bind(null)[Symbol.hasInstance](c)"),
+            "true"
+        );
     }
 }
