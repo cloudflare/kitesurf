@@ -6,6 +6,7 @@
 
 pub mod atom;
 pub mod builtins;
+pub mod code_store;
 pub mod compiler;
 pub mod error;
 pub mod gc;
