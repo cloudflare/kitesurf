@@ -66,13 +66,14 @@ pub enum LineItem {
         opacity: f32,
     },
 }
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LineBox {
     pub rect: PhysicalRect,
     pub baseline: f32,
     pub ascent: f32,
     pub descent: f32,
-    pub items: Vec<LineItem>,
+    pub item_start: u32,
+    pub item_len: u32,
     pub truncated_by_line_clamp: bool,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -82,6 +83,9 @@ pub enum FragmentPayload {
     LineRange {
         start: u32,
         len: u32,
+    },
+    EvictedInline {
+        line_count: u32,
     },
     Sticky(u32),
     Grid(u32),
@@ -157,6 +161,7 @@ impl Iterator for FragmentChildren<'_> {
 pub struct FragmentTree {
     fragments: ChunkedArena<Fragment>,
     lines: Vec<LineBox>,
+    line_items: Vec<LineItem>,
     shaped_glyphs: Vec<ShapedGlyph>,
     sticky_constraints: Vec<StickyConstraint>,
     grid_infos: Vec<DetailedGridInfo>,
@@ -207,6 +212,19 @@ impl FragmentTree {
     }
     pub fn get_mut(&mut self, id: FragmentId) -> Option<&mut Fragment> {
         self.fragments.get_mut(id.index())
+    }
+    pub fn push_line_items(&mut self, items: &[LineItem]) -> (u32, u32) {
+        let start_index = self.line_items.len();
+        let start = u32_len(start_index);
+        self.line_items.extend_from_slice(items);
+        (start, u32_len(self.line_items.len() - start_index))
+    }
+    pub fn line_items(&self, line: &LineBox) -> &[LineItem] {
+        let start = line.item_start as usize;
+        let Some(end) = start.checked_add(line.item_len as usize) else {
+            return &[];
+        };
+        self.line_items.get(start..end).unwrap_or(&[])
     }
     pub fn push_lines(&mut self, lines: impl IntoIterator<Item = LineBox>) -> (u32, u32) {
         let start_index = self.lines.len();

@@ -149,7 +149,7 @@ fn visit_fragment(
         info.avoid.push(avoid_span(y0, y1));
     }
     let has_height = end > start + EPSILON;
-    if let Some(style) = node.map(|item| &item.style) {
+    if let Some(style) = node.map(|item| boxes.style_by_id(item.style_id)) {
         if is_forced(style.break_before) && start.is_finite() {
             info.forced.push(start);
         }
@@ -286,7 +286,7 @@ fn page_slice(index: u32, y_start: f32, y_end: f32) -> PageSlice {
 #[cfg(test)]
 mod tests {
     use super::{paginate_fragment_tree, FragmentationPlan};
-    use crate::box_tree::{BoxKind, BoxNode, BoxTree};
+    use crate::box_tree::{BoxKind, BoxTree};
     use crate::fragment::{Fragment, FragmentPayload, FragmentTree};
     use crate::geometry::{PhysicalEdges, PhysicalRect, PhysicalSize};
     use crate::style_extract::{BoxStyle, BreakValue};
@@ -337,7 +337,7 @@ mod tests {
     impl Doc {
         fn new(root_h: f32) -> Self {
             let mut boxes = BoxTree::new();
-            let root_box = boxes.alloc_box(BoxNode::new(BoxKind::Block, None, BoxStyle::default()));
+            let root_box = boxes.alloc_box_with_style(BoxKind::Block, None, BoxStyle::default());
             boxes.set_root(root_box);
             let mut fragments = FragmentTree::new();
             let root_fragment = fragments.alloc_fragment(fragment(root_box, 0.0, root_h));
@@ -354,7 +354,7 @@ mod tests {
             h: f32,
         ) -> (BoxId, FragmentId) {
             let (parent_box, parent_fragment) = parent;
-            let box_id = self.0.alloc_box(BoxNode::new(kind, None, style));
+            let box_id = self.0.alloc_box_with_style(kind, None, style);
             self.0.append_child(parent_box, box_id);
             let fragment_id = self.1.alloc_fragment(fragment(box_id, y, h));
             self.1.append_child(parent_fragment, fragment_id);

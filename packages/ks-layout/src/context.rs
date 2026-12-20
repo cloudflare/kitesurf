@@ -199,6 +199,8 @@ pub struct ConstraintSpace {
     pub quirks_mode: bool,
     pub fragmentainer_block_size: Option<f32>,
     pub fragmentainer_offset: f32,
+    pub abs_block_y: f32,
+    pub keep_inline_band: (f32, f32),
     pub subgrid_cols: Option<SubgridTracks>,
     pub subgrid_rows: Option<SubgridTracks>,
 }
@@ -225,6 +227,8 @@ impl ConstraintSpace {
             quirks_mode,
             fragmentainer_block_size: None,
             fragmentainer_offset: 0.0,
+            abs_block_y: 0.0,
+            keep_inline_band: (f32::NEG_INFINITY, f32::INFINITY),
             subgrid_cols: None,
             subgrid_rows: None,
         }

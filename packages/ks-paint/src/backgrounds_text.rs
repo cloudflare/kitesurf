@@ -193,7 +193,7 @@ pub fn paint_line_boxes<S: PaintSink>(
 ) {
     let opacity = opacity.clamp(0.0, 1.0);
     for line in tree.lines_for(frag) {
-        for item in &line.items {
+        for item in tree.line_items(line) {
             match item {
                 LineItem::InlineBoxDecoration {
                     rect: local,
@@ -454,7 +454,10 @@ mod tests {
         }
     }
     fn glyph(id: u32, cluster: u32) -> ShapedGlyph { ShapedGlyph { glyph_id: id, cluster, ..Default::default() } }
-    fn line(baseline: f32, items: Vec<LineItem>) -> LineBox { LineBox { baseline, items, ..Default::default() } }
+    fn line(tree: &mut FragmentTree, baseline: f32, items: &[LineItem]) -> LineBox {
+        let (item_start, item_len) = tree.push_line_items(items);
+        LineBox { baseline, item_start, item_len, ..Default::default() }
+    }
     fn text_run(n: u32, gs: u32, gl: u32, se: u32, vert: bool) -> LineItem {
         LineItem::TextRun { node_id: Some(node(n)), font_id: 4, font_size_px: 16.0, glyph_start: gs, glyph_len: gl,
             source_start: 0, source_end: se, x: 5.0, y: 0.0, width: 15.0, is_rtl: false, is_vertical: vert }
@@ -509,14 +512,14 @@ mod tests {
         let vertical = ShapedGlyph { y_advance: 10.0, ..glyph(9, 0) };
         let (vertical_start, vertical_len) = tree.push_glyphs(&[vertical]);
         let lines = [
-            line(12.0, vec![
+            line(&mut tree, 12.0, &[
                 LineItem::InlineBoxDecoration {
                     node_id: Some(node(2)), rect: rect(2.0, 3.0, 10.0, 4.0),
                     margin_offset_x: 1.5, opacity: 0.5,
                 },
                 text_run(3, glyph_start, glyph_len, 2, false),
             ]),
-            line(12.0, vec![text_run(1, vertical_start, vertical_len, 4, true)]),
+            line(&mut tree, 12.0, &[text_run(1, vertical_start, vertical_len, 4, true)]),
         ];
         let (start, len) = tree.push_lines(lines);
         let frag = fragment(FragmentPayload::LineRange { start, len });

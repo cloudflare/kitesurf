@@ -8,13 +8,15 @@ use ks_dom::element::{ElementData, FormControlState, ReplacedData};
 use ks_dom::flat_tree::for_each_flat_child;
 use ks_dom::{Document, NodeId, NodeKind};
 use markup5ever::LocalName;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::box_tree::{BoxKind, BoxMetadata, BoxNode, BoxTree};
+use crate::box_tree::{BoxKind, BoxMetadata, BoxNode, BoxTree, StyleId};
 use crate::style_extract::{extract_box_style, BoxStyle, DisplayMode};
 use crate::BoxId;
 
 type Built = SmallVec<[BoxId; 1]>;
+type ChildList = SmallVec<[BoxId; 4]>;
 
 const MAX_TABLE_SPAN: i64 = 1000;
 const TEXT_INPUT_SIZE: (f32, f32) = (153.0, 21.0);
@@ -27,18 +29,22 @@ const MAX_BOX_DEPTH: usize = 512;
 
 /// Build a CSS box tree for `doc`, applying CSS anonymous box fixups.
 pub fn build_box_tree(doc: &Document) -> BoxTree {
-    let mut builder = Builder {
-        doc,
-        tree: BoxTree::new(),
-        depth: 0,
-    };
-    let root_style = BoxStyle {
+    let mut tree = BoxTree::new();
+    let root_style = tree.push_style(BoxStyle {
         display: DisplayMode::Block,
         ..BoxStyle::default()
+    });
+    let mut builder = Builder {
+        doc,
+        tree,
+        computed_cache: FxHashMap::default(),
+        display_override_cache: FxHashMap::default(),
+        default_display_cache: FxHashMap::default(),
+        depth: 0,
     };
     let root_kind = BoxKind::AnonymousBlock;
-    let children = builder.build_children(doc.root(), &root_style, root_kind);
-    let children = builder.normalize_children(root_kind, children, &root_style);
+    let children = builder.build_children(doc.root(), root_style, root_kind);
+    let children = builder.normalize_children(root_kind, children, root_style);
     let root = builder
         .tree
         .alloc_box(BoxNode::new(root_kind, None, root_style));
@@ -52,11 +58,28 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
 struct Builder<'a> {
     doc: &'a Document,
     tree: BoxTree,
+    computed_cache: FxHashMap<usize, StyleId>,
+    display_override_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
+    default_display_cache: FxHashMap<DisplayMode, StyleId>,
     depth: usize,
 }
 
 impl Builder<'_> {
-    fn build_node(&mut self, node: NodeId, style: &BoxStyle, kind: BoxKind) -> Built {
+    fn style_with_display(&mut self, base: StyleId, display: DisplayMode) -> StyleId {
+        if self.tree.style_by_id(base).display == display {
+            return base;
+        }
+        if let Some(&cached) = self.display_override_cache.get(&(base, display)) {
+            return cached;
+        }
+        let mut cloned = self.tree.style_by_id(base).clone();
+        cloned.display = display;
+        let id = self.tree.push_style(cloned);
+        self.display_override_cache.insert((base, display), id);
+        id
+    }
+
+    fn build_node(&mut self, node: NodeId, style: StyleId, kind: BoxKind) -> Built {
         if self.depth >= MAX_BOX_DEPTH {
             return SmallVec::new();
         }
@@ -69,7 +92,7 @@ impl Builder<'_> {
             NodeKind::Text => self.build_text(node, style, kind),
             NodeKind::Document | NodeKind::ShadowRoot => {
                 let children = self.build_children(node, style, kind);
-                SmallVec::from_vec(children)
+                children.into_iter().collect()
             }
             NodeKind::Comment | NodeKind::DocumentType => SmallVec::new(),
         };
@@ -77,8 +100,8 @@ impl Builder<'_> {
         built
     }
 
-    fn build_children(&mut self, node: NodeId, style: &BoxStyle, kind: BoxKind) -> Vec<BoxId> {
-        let mut children = Vec::new();
+    fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) -> ChildList {
+        let mut children = ChildList::new();
         let doc = self.doc;
         for_each_flat_child(doc, node, |child| {
             let built = self.build_node(child, style, kind);
@@ -87,10 +110,13 @@ impl Builder<'_> {
         children
     }
 
-    fn build_text(&mut self, node: NodeId, style: &BoxStyle, kind: BoxKind) -> Built {
-        let Some(text) = self.doc.text(node).map(str::to_owned) else {
+    fn build_text(&mut self, node: NodeId, style: StyleId, kind: BoxKind) -> Built {
+        let Some(text) = self.doc.text(node) else {
             return SmallVec::new();
         };
+        if text.is_empty() {
+            return SmallVec::new();
+        }
         let skip_whitespace = matches!(
             kind,
             BoxKind::Table
@@ -101,16 +127,17 @@ impl Builder<'_> {
                 | BoxKind::Flex
                 | BoxKind::Grid
         );
-        let whitespace = text
-            .chars()
-            .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000C}'));
-        if text.is_empty() || (skip_whitespace && whitespace) {
+        if skip_whitespace
+            && text
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C))
+        {
             return SmallVec::new();
         }
-        let mut style = style.clone();
-        style.display = DisplayMode::Inline;
-        let text_box = BoxNode::text_box(Some(node), text, style);
-        let id = self.tree.alloc_box(text_box);
+        let text_style = self.style_with_display(style, DisplayMode::Inline);
+        let id = self
+            .tree
+            .alloc_box(BoxNode::new(BoxKind::Text, Some(node), text_style));
         SmallVec::from_buf([id])
     }
 
@@ -119,17 +146,33 @@ impl Builder<'_> {
             return SmallVec::new();
         };
         let style = self.element_style(node, el);
-        let display = style.display;
+        let display = self.tree.style_by_id(style).display;
         if display == DisplayMode::None {
             return SmallVec::new();
         }
         if display == DisplayMode::Contents {
-            let children = self.build_children(node, &style, parent_kind);
-            return SmallVec::from_vec(children);
+            let children = self.build_children(node, style, parent_kind);
+            return children.into_iter().collect();
         }
         let Some(kind) = box_kind_for_element(el, display) else {
             return SmallVec::new();
         };
+        let extra_idx = self.element_meta_idx(node, el, kind);
+        let children = self.build_children(node, style, kind);
+        let children = self.normalize_children(kind, children, style);
+        let mut box_node = BoxNode::new(kind, Some(node), style);
+        box_node.extra_idx = extra_idx;
+        let box_id = self.tree.alloc_box(box_node);
+        for child in children {
+            self.tree.append_child(box_id, child);
+        }
+        SmallVec::from_buf([box_id])
+    }
+
+    fn element_meta_idx(&mut self, node: NodeId, el: &ElementData, kind: BoxKind) -> u32 {
+        if kind != BoxKind::TableCell && kind != BoxKind::Replaced {
+            return crate::box_tree::NO_EXTRA;
+        }
         let mut meta = BoxMetadata {
             col_span: 1,
             row_span: 1,
@@ -138,37 +181,43 @@ impl Builder<'_> {
         if kind == BoxKind::TableCell {
             meta.col_span = parse_table_span(self.doc, node, "colspan");
             meta.row_span = parse_table_span(self.doc, node, "rowspan");
-        }
-        if kind == BoxKind::Replaced {
+        } else {
             populate_replaced_metadata(self.doc, node, el, &mut meta);
         }
-        let children = self.build_children(node, &style, kind);
-        let children = self.normalize_children(kind, children, &style);
-        let mut box_node = BoxNode::new(kind, Some(node), style);
-        box_node.meta = meta;
-        let box_id = self.tree.alloc_box(box_node);
-        for child in children {
-            self.tree.append_child(box_id, child);
-        }
-        SmallVec::from_buf([box_id])
+        self.tree.push_meta(meta)
     }
 
-    fn element_style(&self, node: NodeId, el: &ElementData) -> BoxStyle {
+    fn element_style(&mut self, node: NodeId, el: &ElementData) -> StyleId {
         if let Some(computed) = self.doc.computed_style(node) {
-            return extract_box_style(&computed);
+            let key = &*computed as *const _ as usize;
+            if let Some(&id) = self.computed_cache.get(&key) {
+                return id;
+            }
+            let id = self.tree.push_style(extract_box_style(&computed));
+            self.computed_cache.insert(key, id);
+            return id;
         }
-        BoxStyle {
-            display: default_display_for_element(el),
+        let display = default_display_for_element(el);
+        if let Some(&id) = self.default_display_cache.get(&display) {
+            return id;
+        }
+        let id = self.tree.push_style(BoxStyle {
+            display,
             ..BoxStyle::default()
-        }
+        });
+        self.default_display_cache.insert(display, id);
+        id
     }
 
     fn normalize_children(
         &mut self,
         kind: BoxKind,
-        children: Vec<BoxId>,
-        style: &BoxStyle,
-    ) -> Vec<BoxId> {
+        children: ChildList,
+        style: StyleId,
+    ) -> ChildList {
+        if children.is_empty() {
+            return children;
+        }
         let children = match kind {
             BoxKind::Table
             | BoxKind::TableRowGroup
@@ -186,13 +235,13 @@ impl Builder<'_> {
 
     fn fixup_table_children(
         &mut self,
-        children: Vec<BoxId>,
-        style: &BoxStyle,
+        mut children: ChildList,
+        style: StyleId,
         container: BoxKind,
-    ) -> Vec<BoxId> {
-        children
-            .into_iter()
-            .map(|child| match self.box_kind(child) {
+    ) -> ChildList {
+        for slot in &mut children {
+            let child = *slot;
+            *slot = match self.box_kind(child) {
                 Some(BoxKind::TableRow) if container != BoxKind::Table => child,
                 Some(
                     BoxKind::TableRowGroup
@@ -202,42 +251,39 @@ impl Builder<'_> {
                 ) if container == BoxKind::Table => child,
                 Some(BoxKind::TableCell) => self.wrap_box(child, BoxKind::TableRow, style),
                 _ => self.wrap_cell_in_row(child, style),
-            })
-            .collect()
+            };
+        }
+        children
     }
 
-    fn fixup_row_children(&mut self, children: Vec<BoxId>, style: &BoxStyle) -> Vec<BoxId> {
+    fn fixup_row_children(&mut self, mut children: ChildList, style: StyleId) -> ChildList {
+        for slot in &mut children {
+            let child = *slot;
+            if !matches!(self.box_kind(child), Some(BoxKind::TableCell)) {
+                *slot = self.wrap_box(child, BoxKind::TableCell, style);
+            }
+        }
         children
-            .into_iter()
-            .map(|child| {
-                if matches!(self.box_kind(child), Some(BoxKind::TableCell)) {
-                    child
-                } else {
-                    self.wrap_box(child, BoxKind::TableCell, style)
-                }
-            })
-            .collect()
     }
 
-    fn wrap_orphan_table_children(&mut self, children: Vec<BoxId>, style: &BoxStyle) -> Vec<BoxId> {
+    fn wrap_orphan_table_children(&mut self, mut children: ChildList, style: StyleId) -> ChildList {
+        for slot in &mut children {
+            let child = *slot;
+            if !self.is_orphan_table_internal(child) {
+                continue;
+            }
+            let table = self.alloc_anonymous(BoxKind::Table, style);
+            let content = if matches!(self.box_kind(child), Some(BoxKind::TableCell)) {
+                let row = self.alloc_anonymous(BoxKind::TableRow, style);
+                self.tree.append_child(row, child);
+                row
+            } else {
+                child
+            };
+            self.tree.append_child(table, content);
+            *slot = self.wrap_box(table, BoxKind::AnonymousTableWrapper, style);
+        }
         children
-            .into_iter()
-            .map(|child| {
-                if !self.is_orphan_table_internal(child) {
-                    return child;
-                }
-                let table = self.alloc_anonymous(BoxKind::Table, style);
-                let content = if matches!(self.box_kind(child), Some(BoxKind::TableCell)) {
-                    let row = self.alloc_anonymous(BoxKind::TableRow, style);
-                    self.tree.append_child(row, child);
-                    row
-                } else {
-                    child
-                };
-                self.tree.append_child(table, content);
-                self.wrap_box(table, BoxKind::AnonymousTableWrapper, style)
-            })
-            .collect()
     }
 
     fn is_orphan_table_internal(&self, id: BoxId) -> bool {
@@ -254,13 +300,23 @@ impl Builder<'_> {
         )
     }
 
-    fn wrap_mixed_children(&mut self, children: Vec<BoxId>, style: &BoxStyle) -> Vec<BoxId> {
-        let has_block = children.iter().any(|&c| !self.is_inline_level_box(c));
-        let has_inline = children.iter().any(|&c| self.is_inline_level_box(c));
+    fn wrap_mixed_children(&mut self, children: ChildList, style: StyleId) -> ChildList {
+        let mut has_block = false;
+        let mut has_inline = false;
+        for &c in &children {
+            if self.is_inline_level_box(c) {
+                has_inline = true;
+            } else {
+                has_block = true;
+            }
+            if has_block && has_inline {
+                break;
+            }
+        }
         if !(has_block && has_inline) {
             return children;
         }
-        let mut out = Vec::with_capacity(children.len());
+        let mut out = ChildList::with_capacity(children.len());
         let mut index = 0;
         while index < children.len() {
             if !self.is_inline_level_box(children[index]) {
@@ -287,7 +343,7 @@ impl Builder<'_> {
         }
         match node.kind {
             BoxKind::Replaced | BoxKind::Flex | BoxKind::Grid | BoxKind::Table => matches!(
-                node.style.display,
+                self.tree.style_by_id(node.style_id).display,
                 DisplayMode::Inline
                     | DisplayMode::InlineBlock
                     | DisplayMode::InlineFlex
@@ -302,24 +358,23 @@ impl Builder<'_> {
         self.tree.get(id).map(|node| node.kind)
     }
 
-    fn wrap_cell_in_row(&mut self, child: BoxId, style: &BoxStyle) -> BoxId {
+    fn wrap_cell_in_row(&mut self, child: BoxId, style: StyleId) -> BoxId {
         let cell = self.wrap_box(child, BoxKind::TableCell, style);
         self.wrap_box(cell, BoxKind::TableRow, style)
     }
 
-    fn alloc_anonymous(&mut self, kind: BoxKind, base_style: &BoxStyle) -> BoxId {
+    fn alloc_anonymous(&mut self, kind: BoxKind, base_style: StyleId) -> BoxId {
         let display = match kind {
             BoxKind::Table => DisplayMode::Table,
             BoxKind::TableRow => DisplayMode::TableRow,
             BoxKind::TableCell => DisplayMode::TableCell,
             _ => DisplayMode::Block,
         };
-        let mut style = base_style.clone();
-        style.display = display;
-        self.tree.alloc_box(BoxNode::new(kind, None, style))
+        let style_id = self.style_with_display(base_style, display);
+        self.tree.alloc_box(BoxNode::new(kind, None, style_id))
     }
 
-    fn wrap_box(&mut self, child: BoxId, kind: BoxKind, base_style: &BoxStyle) -> BoxId {
+    fn wrap_box(&mut self, child: BoxId, kind: BoxKind, base_style: StyleId) -> BoxId {
         let wrapper = self.alloc_anonymous(kind, base_style);
         self.tree.append_child(wrapper, child);
         wrapper
@@ -372,7 +427,7 @@ fn populate_replaced_metadata(
     el: &ElementData,
     meta: &mut BoxMetadata,
 ) {
-    match el.replaced.as_deref() {
+    match el.replaced() {
         Some(ReplacedData::Image(image)) => {
             set_u32_dimensions(meta, image.natural_width, image.natural_height)
         }
@@ -525,7 +580,7 @@ mod tests {
     }
 
     fn meta_for(tree: &BoxTree, doc: &Document, id: &str) -> BoxMetadata {
-        tree.get(box_for(tree, doc, id)).expect("box node").meta
+        *tree.meta(box_for(tree, doc, id))
     }
 
     fn child_kinds(tree: &BoxTree, parent: BoxId) -> Vec<BoxKind> {
@@ -534,9 +589,9 @@ mod tests {
             .collect()
     }
 
-    fn child_texts(tree: &BoxTree, parent: BoxId) -> Vec<&str> {
+    fn child_texts<'a>(tree: &'a BoxTree, doc: &'a Document, parent: BoxId) -> Vec<&'a str> {
         tree.children(parent)
-            .filter_map(|id| tree.get(id)?.text.as_deref())
+            .filter_map(|id| tree.text(id, doc))
             .collect()
     }
 
@@ -560,7 +615,7 @@ mod tests {
         let wrapper = tree.children(host).nth(1).expect("wrapper");
         let kinds = child_kinds(&tree, wrapper);
         assert_eq!(kinds, [BoxKind::Inline, BoxKind::Text]);
-        assert_eq!(child_texts(&tree, wrapper), ["tail"]);
+        assert_eq!(child_texts(&tree, &doc, wrapper), ["tail"]);
     }
 
     #[test]
@@ -614,7 +669,7 @@ mod tests {
         let table = expect_child(&tree, wrapper, BoxKind::Table);
         let row = expect_child(&tree, table, BoxKind::TableRow);
         let cell_box = expect_child(&tree, row, BoxKind::TableCell);
-        let meta = tree.get(cell_box).expect("cell box").meta;
+        let meta = *tree.meta(cell_box);
         assert_eq!((meta.col_span, meta.row_span), (1000, 1));
         let table_box = box_for(&tree, &doc, "table");
         let kinds = child_kinds(&tree, table_box);
@@ -622,7 +677,7 @@ mod tests {
         let raw_row = expect_child(&tree, table_box, BoxKind::TableRow);
         let raw_cell = expect_child(&tree, raw_row, BoxKind::TableCell);
         assert_eq!(child_kinds(&tree, raw_cell), [BoxKind::Text]);
-        assert_eq!(child_texts(&tree, raw_cell), ["raw"]);
+        assert_eq!(child_texts(&tree, &doc, raw_cell), ["raw"]);
         let group = expect_child(&tree, table_box, BoxKind::TableRowGroup);
         let row = expect_child(&tree, group, BoxKind::TableRow);
         assert_eq!(child_kinds(&tree, row), [BoxKind::TableCell]);

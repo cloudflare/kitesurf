@@ -30,6 +30,7 @@ pub struct LayoutCtx<'a> {
     pub fragments: &'a mut FragmentTree,
     pub cache: &'a mut LayoutCache,
     pub oof_candidates: Vec<OofCandidate>,
+    pub(crate) inline_scratch: inline::InlineScratch,
 }
 
 impl<'a> LayoutCtx<'a> {
@@ -48,6 +49,7 @@ impl<'a> LayoutCtx<'a> {
             fragments,
             cache,
             oof_candidates: Vec::new(),
+            inline_scratch: inline::InlineScratch::default(),
         }
     }
 
@@ -97,9 +99,10 @@ impl<'a> LayoutCtx<'a> {
             return self.alloc_empty_fragment(box_id);
         };
         let is_cb = self.boxes.get(box_id).is_some_and(|b| {
-            b.style.position != PositionKind::Static
-                || b.style.has_transform
-                || b.style.has_backdrop_filter
+            let style = self.boxes.style_by_id(b.style_id);
+            style.position != PositionKind::Static
+                || style.has_transform
+                || style.has_backdrop_filter
                 || b.parent.is_none()
         });
         let oof_mark = self.oof_candidates.len();
@@ -146,8 +149,8 @@ impl<'a> LayoutCtx<'a> {
         let is_fixed_cb = is_root
             || self
                 .boxes
-                .get(box_id)
-                .is_some_and(|b| b.style.has_transform || b.style.has_backdrop_filter);
+                .style(box_id)
+                .is_some_and(|s| s.has_transform || s.has_backdrop_filter);
         let mut owned = Vec::new();
         let mut idx = oof_mark;
         while idx < self.oof_candidates.len() {
@@ -208,11 +211,11 @@ impl<'a> LayoutCtx<'a> {
         let Some(node) = self.boxes.get(box_id) else {
             return "";
         };
-        if let Some(ref s) = node.text {
-            return s.as_str();
+        if let Some(s) = self.boxes.synthetic_text_of(node) {
+            return s;
         }
-        if let (Some(doc), Some(nid)) = (self.doc, node.node_id) {
-            if let Some(s) = doc.text(nid) {
+        if let Some(doc) = self.doc {
+            if let Some(s) = self.boxes.text_of(node, doc) {
                 return s;
             }
         }

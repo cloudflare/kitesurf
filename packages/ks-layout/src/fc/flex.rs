@@ -49,15 +49,15 @@ struct Cfg<'a> {
 pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
     let boxes = ctx.boxes;
     let Some(container) = boxes.get(box_id) else { return IntrinsicSizes::default() };
-    let style = &container.style;
+    let style = boxes.style_by_id(container.style_id);
     let is_row = matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
     let gap = if is_row { style.column_gap.resolve(basis) } else { style.row_gap.resolve(basis) }.max(0.0);
     let (mut min, mut max, mut count) = (0.0f32, 0.0f32, 0usize);
     for child in boxes.children(box_id) {
         let Some(node) = boxes.get(child) else { continue };
-        if is_oof(&node.style) { continue; }
-        let s = &node.style;
+        let s = boxes.style_by_id(node.style_id);
+        if is_oof(s) { continue; }
         let (pad, border) = (s.padding.map(|v| v.resolve(basis).max(0.0)), s.border.map(|v| v.max(0.0)));
         let margin = s.margin.map(|v| resolve_len(v, Some(basis)).unwrap_or(0.0));
         let (inline_pb, inline_m) = (pad[1] + pad[3] + border[1] + border[3], margin[1] + margin[3]);
@@ -90,7 +90,7 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
 pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -> FragmentId {
     let boxes = ctx.boxes;
     let Some(container) = boxes.get(box_id) else { return ctx.layout_child(box_id, space, &mut ExclusionSpace::new()) };
-    let style = &container.style;
+    let style = boxes.style_by_id(container.style_id);
     let (is_row, main_reverse) = (
         matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse),
         matches!(style.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse),
@@ -129,11 +129,12 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let (mut child_ids, mut items) = (Vec::new(), Vec::new());
     for child in boxes.children(box_id) {
         let Some(node) = boxes.get(child) else { continue };
-        if is_oof(&node.style) {
-            ctx.oof_candidates.push(OofCandidate { box_id: child, static_pos: OofStaticPosition::default(), is_fixed: node.style.position == PositionKind::Fixed });
+        let child_style = boxes.style_by_id(node.style_id);
+        if is_oof(child_style) {
+            ctx.oof_candidates.push(OofCandidate { box_id: child, static_pos: OofStaticPosition::default(), is_fixed: child_style.position == PositionKind::Fixed });
         } else { child_ids.push(child); }
     }
-    child_ids.sort_by_key(|&id| boxes.get(id).map_or(0, |node| node.style.order));
+    child_ids.sort_by_key(|&id| boxes.style(id).map_or(0, |s| s.order));
     items.reserve(child_ids.len());
     for child in child_ids { if let Some(item) = resolve_item(ctx, child, &cfg) { items.push(item); } }
     let (container_main_definite, container_main) = (is_row || content_block_explicit.is_some(), if is_row { content_inline } else { content_block_explicit.unwrap_or(0.0) });
@@ -290,7 +291,7 @@ mod helpers {
     pub(super) fn resolve_item(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>) -> Option<Item> {
         let boxes = ctx.boxes;
         let node = boxes.get(child)?;
-        let style = &node.style;
+        let style = boxes.style_by_id(node.style_id);
         let (mode, dir) = (cfg.style.writing_mode, cfg.style.direction);
         let pad_basis = cfg.content_inline;
         let (pad, border) = (style.padding.map(|v| v.resolve(pad_basis).max(0.0)), style.border.map(|v| v.max(0.0)));
@@ -315,7 +316,7 @@ mod helpers {
         let max_main = resolve_box(max_main_style, main_basis, main_pb, sizing).unwrap_or(f32::INFINITY).max(min_main);
         let min_cross = resolve_box(min_cross_style, cross_basis, cross_pb, sizing).unwrap_or(0.0);
         let max_cross = resolve_box(max_cross_style, cross_basis, cross_pb, sizing).unwrap_or(f32::INFINITY).max(min_cross);
-        let ratio = style.aspect_ratio.or(node.meta.aspect_ratio).filter(|v| v.is_finite() && *v > 0.0);
+        let ratio = style.aspect_ratio.or(boxes.meta_of(node).aspect_ratio).filter(|v| v.is_finite() && *v > 0.0);
         let basis_prop = resolve_box(style.flex_basis, main_basis, main_pb, sizing);
         let mut frag = None;
         let base = if let Some(value) = basis_prop { value }
@@ -533,7 +534,7 @@ use helpers::*;
 #[rustfmt::skip]
 mod tests {
     use super::*;
-    use crate::box_tree::{BoxKind, BoxNode, BoxTree};
+    use crate::box_tree::{BoxKind, BoxTree};
     use crate::fragment::{FragmentTree, LayoutCache};
     use crate::style_extract::{DisplayMode, LengthPct};
     use ks_text::TextContext;
@@ -542,7 +543,7 @@ mod tests {
     fn p(v: f32) -> LengthPctAuto { LengthPctAuto::Px(v) }
     fn lp(v: f32) -> LengthPct { LengthPct::Px(v) }
     fn add(tree: &mut BoxTree, parent: Option<BoxId>, kind: BoxKind, style: BoxStyle) -> BoxId {
-        let id = tree.alloc_box(BoxNode::new(kind, None, style));
+        let id = tree.alloc_box_with_style(kind, None, style);
         if let Some(parent) = parent { tree.append_child(parent, id); }
         id
     }

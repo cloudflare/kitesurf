@@ -116,12 +116,14 @@ impl LayoutEngine {
             return &self.fragments;
         };
         let viewport = doc.viewport();
-        let root_style = self.boxes.get(root_box).map(|b| &b.style);
+        let root_style = self.boxes.style(root_box);
         let mode = root_style.map_or(WritingMode::HorizontalTb, |s| s.writing_mode);
         let dir = root_style.map_or(Direction::Ltr, |s| s.direction);
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
-        let space =
+        let mut space =
             ConstraintSpace::for_viewport(viewport.width, viewport.height, mode, dir, quirks);
+        let vh = viewport.height.max(1.0);
+        space.keep_inline_band = (-2.0 * vh, 3.0 * vh);
         let mut exclusions = ExclusionSpace::new();
         let root_frag = {
             let mut ctx = LayoutCtx::new(

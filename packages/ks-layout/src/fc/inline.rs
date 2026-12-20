@@ -5,10 +5,13 @@
 //! Inline formatting, intrinsic sizing, line breaking, and glyph placement.
 #[rustfmt::skip]
 mod inner {
-use ks_text::bidi_segment::{collapse_whitespace, line_break_opportunities, next_tab_stop, resolve_bidi_runs, visual_reorder_levels, CollapsedText};
+use ks_text::bidi_segment::{
+    collapse_whitespace_into, line_break_opportunities_into, next_tab_stop, resolve_bidi_runs_into,
+    visual_reorder_levels_into, BidiRun, BreakOpportunity,
+};
 use ks_text::fonts::{FontId, FontStyle, GenericFamily};
 use ks_text::shape::{ShapedBuffer, ShapedGlyph, ShapedRun, ShapeRunParams};
-use crate::box_tree::{BoxKind, BoxNode};
+use crate::box_tree::{BoxKind, BoxNode, BoxTree, StyleId};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
 use crate::fc::LayoutCtx;
 use crate::fragment::{Fragment, FragmentPayload, LineBox, LineItem};
@@ -17,7 +20,60 @@ use crate::style_extract::{BoxStyle, FloatSide, LengthPctAuto, PositionKind, Tex
 use crate::{BoxId, FragmentId};
 const FIT_SLACK: f32 = 1e-3;
 type NodeId = ks_dom::NodeId;
-#[derive(Clone)]
+
+/// Reusable scratch buffers shared across inline formatting contexts in one layout pass.
+#[derive(Default)]
+pub struct InlineScratch {
+    collapsed_buf: String,
+    raw: Vec<Raw>,
+    visit_stack: Vec<Visit>,
+    child_buf: Vec<BoxId>,
+    keep_buf: Vec<bool>,
+    prune_stack: Vec<(usize, bool)>,
+    items: Vec<Item>,
+    parts_pool: Vec<Part>,
+    shaped: ShapedBuffer,
+    bidi: Vec<BidiRun>,
+    breaks: Vec<BreakOpportunity>,
+    plans: Vec<Plan>,
+    lines: Vec<LineBox>,
+    children: Vec<FragmentId>,
+    oofs: Vec<(BoxId, OofStaticPosition, bool)>,
+    visuals: Vec<VisualItem>,
+    extras: Vec<f32>,
+    levels: Vec<u8>,
+    order: Vec<usize>,
+    line_items: Vec<LineItem>,
+    glyph_tmp: Vec<ShapedGlyph>,
+}
+
+impl InlineScratch {
+    fn clear_for_pass(&mut self) {
+        self.collapsed_buf.clear();
+        self.raw.clear();
+        self.visit_stack.clear();
+        self.child_buf.clear();
+        self.keep_buf.clear();
+        self.prune_stack.clear();
+        self.items.clear();
+        self.parts_pool.clear();
+        self.shaped.clear();
+        self.bidi.clear();
+        self.breaks.clear();
+        self.plans.clear();
+        self.lines.clear();
+        self.children.clear();
+        self.oofs.clear();
+        self.visuals.clear();
+        self.extras.clear();
+        self.levels.clear();
+        self.order.clear();
+        self.line_items.clear();
+        self.glyph_tmp.clear();
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Edge {
     node_id: Option<NodeId>,
     width: f32,
@@ -26,43 +82,71 @@ struct Edge {
     level: u8,
     break_after: bool,
 }
-struct RawText { node_id: Option<NodeId>, text: CollapsedText, style: BoxStyle }
-enum Raw { Text(Box<RawText>), Edge(Edge, bool), Atomic(BoxId), Oof(BoxId, bool) }
+#[derive(Clone, Copy)]
+struct RawText { node_id: Option<NodeId>, start: u32, len: u32, style_id: StyleId }
+#[derive(Clone, Copy)]
+enum Raw { Text(RawText), Edge(Edge, bool), Atomic(BoxId), Oof(BoxId, bool) }
+#[derive(Clone, Copy)]
 enum Visit { Enter(BoxId), Exit(Edge) }
+#[derive(Clone, Copy)]
 struct Tab { space: f32, size: f32, length: bool }
-struct Part { run: ShapedRun, node_id: Option<NodeId>, level: u8, tab: Option<Tab>, trailing: Vec<u32>, trailing_width: f32 }
-struct TextAtom { parts: Vec<Part>, trailing_width: f32, visible: bool, break_after: bool, mandatory: bool }
+#[derive(Clone, Copy)]
+struct Part {
+    run: ShapedRun,
+    node_id: Option<NodeId>,
+    level: u8,
+    tab: Option<Tab>,
+    trailing_start: u16,
+    trailing_len: u16,
+    trailing_width: f32,
+}
+#[derive(Clone, Copy)]
+struct TextAtom { part_start: u32, part_len: u16, trailing_width: f32, visible: bool, break_after: bool, mandatory: bool }
+#[derive(Clone, Copy)]
 struct Atomic { fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, level: u8 }
+#[derive(Clone, Copy)]
 enum Item { Text(TextAtom), Edge(Edge), Pending(BoxId), Atomic(Atomic), Oof(BoxId, bool) }
 
 impl Part {
+    #[inline]
     fn width(&self, x: f32) -> f32 {
         self.tab.as_ref().map_or(self.run.advance, |tab| (next_tab_stop(x, tab.space, tab.size, tab.length) - x).max(0.0))
     }
 }
 impl TextAtom {
-    fn width(&self, x: f32) -> f32 {
+    #[inline]
+    fn parts<'a>(&self, pool: &'a [Part]) -> &'a [Part] {
+        let s = self.part_start as usize;
+        &pool[s..s + self.part_len as usize]
+    }
+    #[inline]
+    fn width(&self, x: f32, pool: &[Part]) -> f32 {
         let mut cursor = x;
-        for part in &self.parts { cursor += part.width(cursor); }
+        for part in self.parts(pool) { cursor += part.width(cursor); }
         cursor - x
     }
 }
 impl Item {
-    fn width(&self, x: f32) -> f32 {
+    #[inline]
+    fn width(&self, x: f32, pool: &[Part]) -> f32 {
         match self {
-            Self::Text(text) => text.width(x),
+            Self::Text(text) => text.width(x, pool),
             Self::Edge(edge) => edge.width,
             Self::Atomic(atomic) => atomic.inline + atomic.margin_start + atomic.margin_end,
             Self::Pending(_) | Self::Oof(_, _) => 0.0,
         }
     }
+    #[inline]
     fn trailing(&self) -> f32 { if let Self::Text(text) = self { text.trailing_width } else { 0.0 } }
+    #[inline]
     fn visible(&self) -> bool {
         match self { Self::Text(text) => text.visible, Self::Edge(edge) => edge.width != 0.0, Self::Atomic(_) | Self::Pending(_) => true, Self::Oof(_, _) => false }
     }
+    #[inline]
     fn break_after(&self, wrap: bool) -> bool {
         match self { Self::Text(text) => text.break_after, Self::Edge(edge) => edge.break_after, Self::Atomic(_) | Self::Pending(_) | Self::Oof(_, _) => wrap }
     }
+    #[inline]
     fn mandatory(&self) -> bool { matches!(self, Self::Text(TextAtom { mandatory: true, .. })) }
 }
 #[derive(Clone, Copy)]
@@ -71,19 +155,23 @@ struct Edges { padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEd
 struct Plan { start: usize, end: usize, block: f32, band: (f32, f32), indent: f32, used: f32, trailing: f32, visible: bool, wrapped: bool, mandatory: bool, truncated: bool }
 #[derive(Clone, Copy)]
 enum Visual { Text(usize, usize), Edge(usize), Atomic(usize) }
+#[derive(Clone, Copy)]
 struct VisualItem { level: u8, width: f32, extra: f32, trim_trailing: bool, item: Visual }
 struct ShapeInput<'a> {
-    text: &'a RawText,
+    source: &'a str,
+    node_id: Option<NodeId>,
+    style: &'a BoxStyle,
     level: u8,
     trim: usize,
     fonts: &'a ks_text::fonts::FontRegistry,
     shaper: &'a mut ks_text::shape::Shaper,
     out: &'a mut ShapedBuffer,
-    parts: &'a mut Vec<Part>,
+    parts_pool: &'a mut Vec<Part>,
     trailing: &'a mut f32,
 }
 struct PlanInput<'a> {
     items: &'a [Item],
+    parts_pool: &'a [Part],
     space: &'a ConstraintSpace,
     exclusions: &'a ExclusionSpace,
     inline: f32,
@@ -93,49 +181,57 @@ struct PlanInput<'a> {
     wrap: bool,
 }
 struct LineRenderInput<'a> {
-    items: &'a [Item],
-    shaped: &'a ShapedBuffer,
     plan: Plan,
     style: &'a BoxStyle,
     edges: Edges,
     container: PhysicalSize,
     height: f32,
     quirks: bool,
+    retain_lines: bool,
 }
 
 /// Measure an inline formatting context's min-content and max-content sizes.
 pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
-    let Some(style) = ctx.boxes.get(box_id).map(|node| node.style.clone()) else { return IntrinsicSizes::default() };
-    let raw = collect(ctx, box_id, space);
-    let (mut items, _) = shape_items(ctx, raw);
-    for item in &mut items {
-        let Item::Pending(id) = item else { continue };
-        *item = Item::Atomic(atomic_dimensions(ctx, *id, space, style.writing_mode));
+    let boxes = ctx.boxes;
+    let Some(style) = boxes.style(box_id) else { return IntrinsicSizes::default() };
+    let (mode, indent, allow_wrap) = (style.writing_mode, style.text_indent.resolve_or_zero(space.pct_inline), style.white_space.allows_wrap());
+    let mut s = std::mem::take(&mut ctx.inline_scratch);
+    s.clear_for_pass();
+    collect(ctx, box_id, space, &mut s);
+    shape_items(ctx, &mut s);
+    for idx in 0..s.items.len() {
+        let Item::Pending(id) = s.items[idx] else { continue };
+        s.items[idx] = Item::Atomic(atomic_dimensions(ctx, id, space, mode));
     }
-    measure_items(&items, style.text_indent.resolve_or_zero(space.pct_inline), style.white_space.allows_wrap())
+    let result = measure_items(&s.items, &s.parts_pool, indent, allow_wrap);
+    ctx.inline_scratch = s;
+    result
 }
 /// Lay out an inline formatting context into line fragments.
 pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, exclusions: &mut ExclusionSpace) -> FragmentId {
-    let Some(root) = ctx.boxes.get(box_id) else { return ctx.layout_child(box_id, space, exclusions) };
-    let (style, node_id) = (root.style.clone(), root.node_id);
+    let boxes = ctx.boxes;
+    let Some(root) = boxes.get(box_id) else { return ctx.layout_child(box_id, space, exclusions) };
+    let (style, node_id) = (boxes.style_by_id(root.style_id), root.node_id);
     let mode = style.writing_mode;
     let direction = style.direction;
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
-    let edges = edges(&style, basis, mode, direction);
+    let edges = edges(style, basis, mode, direction);
     let (pb_inline, pb_block) = extents(edges.logical);
     let available = space.fixed_inline.unwrap_or(space.available.inline).max(0.0);
-    let inline = root_inline_size(&style, space, available, pb_inline, edges.margin_logical);
+    let inline = root_inline_size(style, space, available, pb_inline, edges.margin_logical);
     let border_inline = inline + pb_inline;
-    let raw = collect(ctx, box_id, space);
-    let (mut items, shaped) = shape_items(ctx, raw);
-    for item in &mut items {
-        let Item::Pending(id) = item else { continue };
-        let mut atom = atomic_dimensions(ctx, *id, space, mode);
+    let mut s = std::mem::take(&mut ctx.inline_scratch);
+    s.clear_for_pass();
+    collect(ctx, box_id, space, &mut s);
+    shape_items(ctx, &mut s);
+    for idx in 0..s.items.len() {
+        let Item::Pending(id) = s.items[idx] else { continue };
+        let mut atom = atomic_dimensions(ctx, id, space, mode);
         let mut child_space = space.clone();
         child_space.fixed_inline = Some(atom.inline);
         child_space.fixed_block = Some(atom.block);
         child_space.available = LogicalSize { inline: atom.inline, block: atom.block };
-        let fragment = ctx.layout_child(*id, &child_space, exclusions);
+        let fragment = ctx.layout_child(id, &child_space, exclusions);
         atom.fragment = Some(fragment);
         if let Some(child) = ctx.fragments.get_mut(fragment) {
             child.border_rect.width = atom.size.width;
@@ -144,50 +240,70 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             child.border = atom.border;
             child.margin = atom.margin;
         }
-        *item = Item::Atomic(atom);
+        s.items[idx] = Item::Atomic(atom);
     }
     let indent = style.text_indent.resolve_or_zero(Some(inline));
-    let line_height = line_height(&style, &items);
-    let mut plans = make_plans(PlanInput {
-        items: &items,
-        space,
-        exclusions,
-        inline,
-        block_origin: edges.logical.block_start,
-        indent,
-        height: line_height,
-        wrap: style.white_space.allows_wrap(),
-    });
-    clamp(&mut plans, style.line_clamp);
-    let content_block = plans.iter().filter(|p| p.visible).map(|p| p.block + line_height).fold(0.0, f32::max).max(root_block_size(&style, space, pb_block, mode));
-    let size = LogicalSize { inline: border_inline, block: content_block + pb_block }.to_physical(mode);
+    let line_height = line_height(style, &s.items, &s.parts_pool);
+    make_plans(
+        PlanInput {
+            items: &s.items,
+            parts_pool: &s.parts_pool,
+            space,
+            exclusions,
+            inline,
+            block_origin: edges.logical.block_start,
+            indent,
+            height: line_height,
+            wrap: style.white_space.allows_wrap(),
+        },
+        &mut s.plans,
+    );
+    clamp(&mut s.plans, style.line_clamp);
+    let content_block = s.plans.iter().filter(|p| p.visible).map(|p| p.block + line_height).fold(0.0, f32::max).max(root_block_size(style, space, pb_block, mode));
+    let border_block = content_block + pb_block;
+    let size = LogicalSize { inline: border_inline, block: border_block }.to_physical(mode);
     let container = PhysicalSize { width: size.width, height: size.height };
-    let mut lines = Vec::new();
-    let mut children = Vec::new();
-    let mut oofs: Vec<(BoxId, OofStaticPosition, bool)> = Vec::new();
+    let retain_lines = space.abs_block_y + border_block >= space.keep_inline_band.0
+        && space.abs_block_y <= space.keep_inline_band.1;
     let mut scroll = container;
-    for plan in plans {
+    let mut first_baseline = None;
+    let mut last_baseline = None;
+    let mut visible_line_count = 0u32;
+    let plan_count = s.plans.len();
+    for pi in 0..plan_count {
+        let plan = s.plans[pi];
         let line = render_line(
             ctx,
+            &mut s,
             LineRenderInput {
-                items: &items,
-                shaped: &shaped,
                 plan,
-                style: &style,
+                style,
                 edges,
                 container,
                 height: line_height,
                 quirks: space.quirks_mode,
+                retain_lines,
             },
-            &mut oofs,
-            &mut children,
             &mut scroll,
         );
-        if let Some(line) = line { lines.push(line); }
+        if let Some(line) = line {
+            let bl = line.rect.y + line.baseline;
+            if first_baseline.is_none() {
+                first_baseline = Some(bl);
+            }
+            last_baseline = Some(bl);
+            visible_line_count = visible_line_count.saturating_add(1);
+            if retain_lines {
+                s.lines.push(line);
+            }
+        }
     }
-    let first_baseline = lines.first().map(|line| line.rect.y + line.baseline);
-    let last_baseline = lines.last().map(|line| line.rect.y + line.baseline);
-    let (start, len) = ctx.fragments.push_lines(lines);
+    let payload = if retain_lines {
+        let (start, len) = ctx.fragments.push_lines(s.lines.iter().copied());
+        FragmentPayload::LineRange { start, len }
+    } else {
+        FragmentPayload::EvictedInline { line_count: visible_line_count }
+    };
     let rect = PhysicalRect { x: 0.0, y: 0.0, width: size.width, height: size.height };
     let fragment = ctx.fragments.alloc_fragment(Fragment {
         box_id, node_id, border_rect: rect, padding: edges.padding, border: edges.border, margin: edges.margin,
@@ -197,162 +313,221 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         first_child: None, last_child: None, next_sibling: None, parent: None, z_index: style.z_index,
         is_stacking_context: style.z_index.is_some() || style.opacity < 1.0 || style.has_transform || style.has_backdrop_filter,
         is_positioned: style.position != PositionKind::Static,
-        is_float: matches!(style.float, FloatSide::Left | FloatSide::Right) && !oof(&style),
+        is_float: matches!(style.float, FloatSide::Left | FloatSide::Right) && !oof(style),
         clips_overflow: style.overflow_x != crate::style_extract::OverflowMode::Visible || style.overflow_y != crate::style_extract::OverflowMode::Visible,
-        payload: FragmentPayload::LineRange { start, len },
+        payload,
     });
-    for child in children { ctx.fragments.append_child(fragment, child); }
+    for &child in &s.children { ctx.fragments.append_child(fragment, child); }
     let cb = ctx.fragments.get(fragment).map_or(rect, Fragment::padding_rect);
-    for (id, mut pos, fixed) in oofs {
+    for &(id, mut pos, fixed) in &s.oofs {
         pos.inline_cb_rect = Some(cb);
         ctx.oof_candidates.push(OofCandidate { box_id: id, static_pos: pos, is_fixed: fixed });
     }
+    ctx.inline_scratch = s;
     fragment
 }
-fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace) -> Vec<Raw> {
-    let mut raw = Vec::new();
-    let mut stack = Vec::new();
-    let mut children: Vec<BoxId> = ctx.boxes.children(root).collect();
-    children.reverse();
-    stack.extend(children.into_iter().map(Visit::Enter));
+fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, s: &mut InlineScratch) {
+    s.child_buf.clear();
+    s.child_buf.extend(ctx.boxes.children(root));
+    for &id in s.child_buf.iter().rev() { s.visit_stack.push(Visit::Enter(id)); }
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
     let (mut seen, mut prior_space) = (false, false);
-    while let Some(visit) = stack.pop() {
+    while let Some(visit) = s.visit_stack.pop() {
         let id = match visit {
-            Visit::Exit(edge) => { raw.push(Raw::Edge(edge, false)); continue; }
+            Visit::Exit(edge) => { s.raw.push(Raw::Edge(edge, false)); continue; }
             Visit::Enter(id) => id,
         };
         let Some(node) = ctx.boxes.get(id) else { continue };
-        if oof(&node.style) { raw.push(Raw::Oof(id, node.style.position == PositionKind::Fixed)); continue; }
+        let node_style = ctx.boxes.style_by_id(node.style_id);
+        if oof(node_style) { s.raw.push(Raw::Oof(id, node_style.position == PositionKind::Fixed)); continue; }
         match node.kind {
             BoxKind::Text => {
-                let style = node.style.clone();
-                let collapsed = collapse_whitespace(ctx.box_text(id), style.white_space, !seen || prior_space);
-                prior_space = style.white_space.collapses_spaces() && collapsed.text.ends_with(' ');
-                seen |= !collapsed.text.is_empty();
-                if !collapsed.text.is_empty() && !collapsed.is_bidi_control_only {
-                    raw.push(Raw::Text(Box::new(RawText { node_id: node.node_id, text: collapsed, style })));
+                let start = s.collapsed_buf.len();
+                let bidi_only = collapse_whitespace_into(
+                    ctx.box_text(id),
+                    node_style.white_space,
+                    !seen || prior_space,
+                    &mut s.collapsed_buf,
+                    None,
+                );
+                let end = s.collapsed_buf.len();
+                let len = end - start;
+                prior_space = node_style.white_space.collapses_spaces() && s.collapsed_buf[start..end].ends_with(' ');
+                seen |= len > 0;
+                if len > 0 && !bidi_only {
+                    s.raw.push(Raw::Text(RawText {
+                        node_id: node.node_id,
+                        start: u32::try_from(start).unwrap_or(u32::MAX),
+                        len: u32::try_from(len).unwrap_or(u32::MAX),
+                        style_id: node.style_id,
+                    }));
+                } else {
+                    s.collapsed_buf.truncate(start);
                 }
             }
             BoxKind::Inline => {
-                let wrap = node.style.white_space.allows_wrap();
-                let start = inline_edge(node, basis, true, wrap);
-                let end = inline_edge(node, basis, false, wrap);
-                raw.push(Raw::Edge(start, true));
-                stack.push(Visit::Exit(end));
-                let mut nested: Vec<BoxId> = ctx.boxes.children(id).collect();
-                nested.reverse();
-                stack.extend(nested.into_iter().map(Visit::Enter));
+                let wrap = node_style.white_space.allows_wrap();
+                let start = inline_edge(node, node_style, basis, true, wrap);
+                let end = inline_edge(node, node_style, basis, false, wrap);
+                s.raw.push(Raw::Edge(start, true));
+                s.visit_stack.push(Visit::Exit(end));
+                s.child_buf.clear();
+                s.child_buf.extend(ctx.boxes.children(id));
+                for &cid in s.child_buf.iter().rev() { s.visit_stack.push(Visit::Enter(cid)); }
             }
-            BoxKind::InlineBlock | BoxKind::Replaced => raw.push(Raw::Atomic(id)),
+            BoxKind::InlineBlock | BoxKind::Replaced => s.raw.push(Raw::Atomic(id)),
             _ => {}
         }
     }
-    prune(raw)
+    prune(ctx.boxes, s);
 }
-fn prune(raw: Vec<Raw>) -> Vec<Raw> {
-    let mut keep = vec![true; raw.len()];
-    let mut stack: Vec<(usize, bool)> = Vec::new();
-    for (i, item) in raw.iter().enumerate() {
+fn prune(boxes: &BoxTree, s: &mut InlineScratch) {
+    let has_edge = s.raw.iter().any(|r| matches!(r, Raw::Edge(_, _)));
+    if !has_edge { return; }
+    s.keep_buf.clear();
+    s.keep_buf.resize(s.raw.len(), true);
+    s.prune_stack.clear();
+    for (i, item) in s.raw.iter().enumerate() {
         match item {
-            Raw::Edge(_, true) => stack.push((i, false)),
-            Raw::Edge(_, false) => if let Some((start, has)) = stack.pop() {
-                if !has { keep[start] = false; keep[i] = false; }
-                else if let Some(parent) = stack.last_mut() { parent.1 = true; }
+            Raw::Edge(_, true) => s.prune_stack.push((i, false)),
+            Raw::Edge(_, false) => if let Some((start, has)) = s.prune_stack.pop() {
+                if !has { s.keep_buf[start] = false; s.keep_buf[i] = false; }
+                else if let Some(parent) = s.prune_stack.last_mut() { parent.1 = true; }
             },
-            Raw::Text(text) if content(&text.text.text, text.style.white_space) => if let Some(parent) = stack.last_mut() { parent.1 = true; },
-            Raw::Atomic(_) => if let Some(parent) = stack.last_mut() { parent.1 = true; },
+            Raw::Text(t) => {
+                let slice = &s.collapsed_buf[t.start as usize..(t.start + t.len) as usize];
+                if content(slice, boxes.style_by_id(t.style_id).white_space) {
+                    if let Some(parent) = s.prune_stack.last_mut() { parent.1 = true; }
+                }
+            }
+            Raw::Atomic(_) => if let Some(parent) = s.prune_stack.last_mut() { parent.1 = true; },
             _ => {}
         }
     }
-    raw.into_iter().enumerate().filter_map(|(i, item)| keep[i].then_some(item)).collect()
+    let mut write = 0;
+    for read in 0..s.raw.len() {
+        if s.keep_buf[read] {
+            s.raw[write] = s.raw[read];
+            write += 1;
+        }
+    }
+    s.raw.truncate(write);
 }
-fn shape_items(ctx: &mut LayoutCtx<'_>, raw: Vec<Raw>) -> (Vec<Item>, ShapedBuffer) {
-    let mut items = Vec::new();
-    let mut out = ShapedBuffer::default();
+fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch) {
+    let boxes = ctx.boxes;
     let fonts = &ctx.text.fonts;
     let shaper = &mut ctx.text.shaper;
-    for item in raw {
-        match item {
-            Raw::Text(text) => items.extend(shape_text(*text, fonts, shaper, &mut out)),
-            Raw::Edge(edge, _) => items.push(Item::Edge(edge)),
-            Raw::Atomic(id) => items.push(Item::Pending(id)),
-            Raw::Oof(id, fixed) => items.push(Item::Oof(id, fixed)),
+    for ri in 0..s.raw.len() {
+        match s.raw[ri] {
+            Raw::Text(text) => {
+                let style = boxes.style_by_id(text.style_id);
+                shape_text(text, style, fonts, shaper, s);
+            }
+            Raw::Edge(edge, _) => s.items.push(Item::Edge(edge)),
+            Raw::Atomic(id) => s.items.push(Item::Pending(id)),
+            Raw::Oof(id, fixed) => s.items.push(Item::Oof(id, fixed)),
         }
     }
-    (items, out)
 }
-fn shape_text(text: RawText, fonts: &ks_text::fonts::FontRegistry, shaper: &mut ks_text::shape::Shaper, out: &mut ShapedBuffer) -> Vec<Item> {
-    let source = text.text.text.as_str();
-    let bidi = resolve_bidi_runs(source, text.style.direction == Direction::Rtl);
-    let mut breaks = line_break_opportunities(source);
-    let final_mandatory = source.chars().next_back().is_some_and(mandatory_char);
-    breaks.push(ks_text::bidi_segment::BreakOpportunity { byte_offset: u32::try_from(source.len()).unwrap_or(u32::MAX), mandatory: final_mandatory });
-    let mut result = Vec::new();
+fn shape_text(
+    text: RawText,
+    style: &BoxStyle,
+    fonts: &ks_text::fonts::FontRegistry,
+    shaper: &mut ks_text::shape::Shaper,
+    s: &mut InlineScratch,
+) {
+    let source_start = text.start as usize;
+    let source_end = source_start + text.len as usize;
+    let source = &s.collapsed_buf[source_start..source_end];
+    resolve_bidi_runs_into(source, style.direction == Direction::Rtl, &mut s.bidi);
+    line_break_opportunities_into(source, &mut s.breaks);
+    let final_mandatory = source.as_bytes().last().is_some_and(|&b| b == b'\n')
+        || (!source.is_ascii() && source.chars().next_back().is_some_and(mandatory_char));
+    s.breaks.push(BreakOpportunity {
+        byte_offset: u32::try_from(source.len()).unwrap_or(u32::MAX),
+        mandatory: final_mandatory,
+    });
     let mut start = 0usize;
     let mut bidi_idx = 0usize;
-    for br in breaks {
+    let break_count = s.breaks.len();
+    for bi in 0..break_count {
+        let br = s.breaks[bi];
         let end = usize::try_from(br.byte_offset).unwrap_or(source.len());
         if end < start || end > source.len() { continue; }
         let mut visible_end = end;
-        if br.mandatory { visible_end = source[..end].char_indices().next_back().map_or(end, |(offset, _)| offset); }
-        let trim = if text.style.white_space.collapses_spaces() { source[..visible_end].trim_end_matches(char::is_whitespace).len() } else { visible_end };
-        let mut parts = Vec::new();
+        if br.mandatory {
+            visible_end = source[..end].char_indices().next_back().map_or(end, |(offset, _)| offset);
+        }
+        let trim = if style.white_space.collapses_spaces() {
+            source[..visible_end].trim_end_matches(char::is_whitespace).len()
+        } else {
+            visible_end
+        };
+        let part_start = u32::try_from(s.parts_pool.len()).unwrap_or(u32::MAX);
         let mut trailing = 0.0;
-        while bidi_idx < bidi.len() && usize::try_from(bidi[bidi_idx].end).unwrap_or(source.len()) <= start {
+        while bidi_idx < s.bidi.len() && usize::try_from(s.bidi[bidi_idx].end).unwrap_or(source.len()) <= start {
             bidi_idx += 1;
         }
         let mut cur = bidi_idx;
-        while cur < bidi.len() {
-            let run = &bidi[cur];
+        while cur < s.bidi.len() {
+            let run = s.bidi[cur];
             let run_start = usize::try_from(run.start).unwrap_or(0);
             if run_start >= visible_end { break; }
             let a = run_start.max(start);
             let b = usize::try_from(run.end).unwrap_or(source.len()).min(visible_end);
             if a < b {
                 let mut input = ShapeInput {
-                    text: &text,
+                    source,
+                    node_id: text.node_id,
+                    style,
                     level: run.level,
                     trim,
                     fonts,
                     shaper: &mut *shaper,
-                    out: &mut *out,
-                    parts: &mut parts,
+                    out: &mut s.shaped,
+                    parts_pool: &mut s.parts_pool,
                     trailing: &mut trailing,
                 };
                 shape_range(&mut input, a, b);
             }
             cur += 1;
         }
+        let part_len = u16::try_from(s.parts_pool.len() - part_start as usize).unwrap_or(u16::MAX);
         if visible_end > start || br.mandatory {
-            result.push(Item::Text(TextAtom { parts, trailing_width: trailing, visible: content(&source[start..visible_end], text.style.white_space), break_after: text.style.white_space.allows_wrap() && !br.mandatory, mandatory: br.mandatory }));
+            s.items.push(Item::Text(TextAtom {
+                part_start,
+                part_len,
+                trailing_width: trailing,
+                visible: content(&source[start..visible_end], style.white_space),
+                break_after: style.white_space.allows_wrap() && !br.mandatory,
+                mandatory: br.mandatory,
+            }));
         }
         start = end;
     }
-    result
 }
 fn shape_range(input: &mut ShapeInput<'_>, start: usize, end: usize) {
     let mut cursor = start;
     while cursor < end {
-        let Some(rest) = input.text.text.text.get(cursor..end) else { break };
+        let Some(rest) = input.source.get(cursor..end) else { break };
         if let Some(tab) = rest.find('\t') {
             let stop = cursor + tab;
             if stop > cursor {
                 shape_piece(input, cursor, stop, None);
             }
-            let count = input.parts.len();
+            let count = input.parts_pool.len();
             shape_piece(
                 input,
                 stop,
                 stop + 1,
                 Some(Tab {
                     space: 0.0,
-                    size: input.text.style.tab_size,
-                    length: input.text.style.tab_size_is_length,
+                    size: input.style.tab_size,
+                    length: input.style.tab_size_is_length,
                 }),
             );
-            if input.parts.len() > count {
-                set_tab_space(input.parts, count);
+            if input.parts_pool.len() > count {
+                set_tab_space(input.parts_pool, count);
             }
             cursor = stop + 1;
         } else {
@@ -363,9 +538,9 @@ fn shape_range(input: &mut ShapeInput<'_>, start: usize, end: usize) {
 }
 fn set_tab_space(parts: &mut [Part], index: usize) { if let Some(part) = parts.get_mut(index) { if let Some(tab) = part.tab.as_mut() { tab.space = part.run.advance; } } }
 fn shape_piece(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option<Tab>) {
-    let text = input.text;
+    let style = input.style;
     let level = input.level;
-    let value = if tab.is_some() { " " } else { &text.text.text[start..end] };
+    let value = if tab.is_some() { " " } else { &input.source[start..end] };
     let Some(offset) = u32::try_from(start).ok() else { return };
     let font = input.fonts.resolve(&[], GenericFamily::SansSerif, 400.0, FontStyle::Normal, value.chars().next());
     let font_id = font.map_or(0, FontId::index);
@@ -373,36 +548,65 @@ fn shape_piece(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option
     let (bytes, face) = data.unwrap_or((&[], 0));
     let run_index = input.out.runs.len();
     let glyph_start = input.out.glyphs.len();
-    input.shaper.shape_run(ShapeRunParams { font_id, font_generation: input.fonts.generation(), font_bytes: bytes, face_index: face, font_size_px: text.style.font_size, text: value, source_offset: offset, is_rtl: level & 1 == 1, is_vertical: text.style.writing_mode.is_vertical(), letter_spacing: text.style.letter_spacing, word_spacing: text.style.word_spacing }, input.out);
+    input.shaper.shape_run(
+        ShapeRunParams {
+            font_id,
+            font_generation: input.fonts.generation(),
+            font_bytes: bytes,
+            face_index: face,
+            font_size_px: style.font_size,
+            text: value,
+            source_offset: offset,
+            is_rtl: level & 1 == 1,
+            is_vertical: style.writing_mode.is_vertical(),
+            letter_spacing: style.letter_spacing,
+            word_spacing: style.word_spacing,
+        },
+        input.out,
+    );
     let Some(mut run) = input.out.runs.get(run_index).copied() else { return };
-    let mut trailing_glyphs = Vec::new();
+    let mut trailing_start = u16::MAX;
+    let mut trailing_len = 0u16;
     let mut trailing_width = 0.0;
-    for i in glyph_start..input.out.glyphs.len() {
-        let Some(glyph) = input.out.glyphs.get_mut(i) else { continue };
-        let cluster = usize::try_from(glyph.cluster).unwrap_or(usize::MAX);
-        if tab.is_none() && cluster >= input.trim && cluster < end {
-            trailing_glyphs.push(u32::try_from(i - glyph_start).unwrap_or(u32::MAX));
-            let advance = if text.style.writing_mode.is_vertical() { glyph.y_advance } else { glyph.x_advance };
-            *input.trailing += advance;
-            trailing_width += advance;
+    if tab.is_none() && input.trim < end {
+        for i in glyph_start..input.out.glyphs.len() {
+            let glyph = &input.out.glyphs[i];
+            let cluster = usize::try_from(glyph.cluster).unwrap_or(usize::MAX);
+            if cluster >= input.trim && cluster < end {
+                let rel = u16::try_from(i - glyph_start).unwrap_or(u16::MAX);
+                if trailing_start == u16::MAX {
+                    trailing_start = rel;
+                }
+                trailing_len = trailing_len.saturating_add(1);
+                let advance = if style.writing_mode.is_vertical() { glyph.y_advance } else { glyph.x_advance };
+                *input.trailing += advance;
+                trailing_width += advance;
+            }
         }
-        if let Some(source) = text.text.source_map.get(cluster) { glyph.cluster = *source; }
     }
-    run.source_start = source_at(&text.text, start);
-    run.source_end = source_at(&text.text, end.saturating_sub(1)).saturating_add(1);
+    run.source_start = u32::try_from(start).unwrap_or(u32::MAX);
+    run.source_end = u32::try_from(end).unwrap_or(u32::MAX);
     if let Some(record) = input.out.runs.get_mut(run_index) { *record = run; }
-    input.parts.push(Part { run, node_id: text.node_id, level, tab, trailing: trailing_glyphs, trailing_width });
+    input.parts_pool.push(Part {
+        run,
+        node_id: input.node_id,
+        level,
+        tab,
+        trailing_start,
+        trailing_len,
+        trailing_width,
+    });
 }
-fn source_at(text: &CollapsedText, at: usize) -> u32 { text.source_map.get(at).copied().unwrap_or(u32::try_from(at).unwrap_or(u32::MAX)) }
 fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace, parent_mode: WritingMode) -> Atomic {
-    let Some(node) = ctx.boxes.get(id) else { return Atomic { fragment: None, size: PhysicalSize::default(), padding: PhysicalEdges::default(), border: PhysicalEdges::default(), margin: PhysicalEdges::default(), inline: 0.0, block: 0.0, margin_start: 0.0, margin_end: 0.0, level: 0 } };
-    let (style, meta, kind) = (node.style.clone(), node.meta, node.kind);
+    let boxes = ctx.boxes;
+    let Some(node) = boxes.get(id) else { return Atomic { fragment: None, size: PhysicalSize::default(), padding: PhysicalEdges::default(), border: PhysicalEdges::default(), margin: PhysicalEdges::default(), inline: 0.0, block: 0.0, margin_start: 0.0, margin_end: 0.0, level: 0 } };
+    let (style, meta, kind) = (boxes.style_by_id(node.style_id), *boxes.meta_of(node), node.kind);
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
-    let padding = padding(&style, Some(basis));
+    let padding = padding(style, Some(basis));
     let border = phys(style.border);
-    let margin = margins(&style, Some(basis));
+    let margin = margins(style, Some(basis));
     let size = if kind == BoxKind::Replaced {
-        crate::fc::replaced_oof::resolve_replaced_size(&style, &meta, space)
+        crate::fc::replaced_oof::resolve_replaced_size(style, &meta, space)
     } else {
         let intrinsic = measure_inline(ctx, id, space);
         let mode = style.writing_mode;
@@ -417,12 +621,12 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
     let margin_logical = margin.to_logical(parent_mode, style.direction);
     Atomic { fragment: None, size, padding, border, margin, inline: logical.inline, block: logical.block, margin_start: margin_logical.inline_start, margin_end: margin_logical.inline_end, level: u8::from(style.direction == Direction::Rtl) }
 }
-fn measure_items(items: &[Item], indent: f32, wrap: bool) -> IntrinsicSizes {
+fn measure_items(items: &[Item], pool: &[Part], indent: f32, wrap: bool) -> IntrinsicSizes {
     let (mut min, mut max, mut segment, mut line, mut trailing) =
         (0.0f32, 0.0f32, 0.0f32, indent, 0.0f32);
     let mut first = true;
     for item in items {
-        let width = item.width(line);
+        let width = item.width(line, pool);
         line += width;
         segment += width;
         trailing = item.trailing();
@@ -443,9 +647,9 @@ fn measure_items(items: &[Item], indent: f32, wrap: bool) -> IntrinsicSizes {
         max_content: max.max((line - trailing).max(0.0)).max(min),
     }
 }
-fn make_plans(input: PlanInput<'_>) -> Vec<Plan> {
-    let PlanInput { items, space, exclusions, inline, block_origin, indent, height, wrap } = input;
-    let mut plans = Vec::new();
+fn make_plans(input: PlanInput<'_>, plans: &mut Vec<Plan>) {
+    let PlanInput { items, parts_pool, space, exclusions, inline, block_origin, indent, height, wrap } = input;
+    plans.clear();
     let (mut index, mut block, mut count) = (0usize, 0.0f32, 0usize);
     while index < items.len() {
         let step = height.max(FIT_SLACK);
@@ -460,7 +664,7 @@ fn make_plans(input: PlanInput<'_>) -> Vec<Plan> {
         let first_indent = if count == 0 { indent } else { 0.0 };
         while index < items.len() {
             let item = &items[index];
-            let width = item.width(first_indent + used);
+            let width = item.width(first_indent + used, parts_pool);
             let over = used - tail + width > band.1 - band.0 - first_indent + FIT_SLACK;
             if shown && index > start && items[index - 1].break_after(wrap) && over { wrapped = true; break; }
             used += width;
@@ -478,7 +682,6 @@ fn make_plans(input: PlanInput<'_>) -> Vec<Plan> {
         let at = space.fragmentainer_offset + block_origin + block;
         plans.push(Plan { start: items.len(), end: items.len(), block, band: exclusions.available_band(at, step, inline), indent: 0.0, used: 0.0, trailing: 0.0, visible: true, wrapped: false, mandatory: false, truncated: false });
     }
-    plans
 }
 fn clamp(plans: &mut Vec<Plan>, limit: Option<u32>) {
     let Some(limit) = limit else { return };
@@ -488,86 +691,179 @@ fn clamp(plans: &mut Vec<Plan>, limit: Option<u32>) {
     plans.truncate(end);
     if let Some(last) = plans.iter_mut().rev().find(|p| p.visible) { last.truncated = true; }
 }
-fn render_line(ctx: &mut LayoutCtx<'_>, input: LineRenderInput<'_>, oofs: &mut Vec<(BoxId, OofStaticPosition, bool)>, children: &mut Vec<FragmentId>, scroll: &mut PhysicalSize) -> Option<LineBox> {
-    let LineRenderInput { items, shaped, plan, style, edges, container, height, quirks } = input;
+fn render_line(
+    ctx: &mut LayoutCtx<'_>,
+    s: &mut InlineScratch,
+    input: LineRenderInput<'_>,
+    scroll: &mut PhysicalSize,
+) -> Option<LineBox> {
+    let LineRenderInput { plan, style, edges, container, height, quirks, retain_lines } = input;
     let origin = edges.logical.inline_start + plan.band.0 + plan.indent + align(style, plan);
     let block = edges.logical.block_start + plan.block;
-    let mut line_items = Vec::new();
-    let mut entries = visuals(items, plan, style.text_align);
-    let order = visual_reorder_levels(&entries.iter().map(|entry| entry.level).collect::<Vec<_>>());
+    let has_atomic_or_oof = s.items[plan.start..plan.end]
+        .iter()
+        .any(|i| matches!(i, Item::Atomic(_) | Item::Oof(_, _)));
+    let (item_start, item_len) = if retain_lines || has_atomic_or_oof {
+        emit_line_items(ctx, s, input, origin, block, has_atomic_or_oof, scroll)
+    } else {
+        (0, 0)
+    };
+    if !plan.visible { return None; }
+    let rect = logical_rect(edges.logical.inline_start + plan.band.0, block, plan.band.1 - plan.band.0, height, container, style.writing_mode, style.direction);
+    let (ascent, descent) = metrics(ctx, &s.items, &s.parts_pool, plan, style, height, quirks);
+    Some(LineBox { rect, baseline: ascent, ascent, descent, item_start, item_len, truncated_by_line_clamp: plan.truncated })
+}
+
+fn emit_line_items(
+    ctx: &mut LayoutCtx<'_>,
+    s: &mut InlineScratch,
+    input: LineRenderInput<'_>,
+    origin: f32,
+    block: f32,
+    has_atomic_or_oof: bool,
+    scroll: &mut PhysicalSize,
+) -> (u32, u32) {
+    let LineRenderInput { plan, style, edges, container, height, retain_lines, .. } = input;
+    s.line_items.clear();
+    build_visuals(&s.items, &s.parts_pool, plan, style.text_align, &mut s.extras, &mut s.visuals);
+    s.levels.clear();
+    s.levels.extend(s.visuals.iter().map(|e| e.level));
+    visual_reorder_levels_into(&s.levels, &mut s.order);
     let mut cursor = origin;
-    for index in order {
-        let Some(entry) = entries.get_mut(index) else { continue };
+    for oi in 0..s.order.len() {
+        let entry = s.visuals[s.order[oi]];
         match entry.item {
-            Visual::Text(item, part) => {
-                let Some(Item::Text(atom)) = items.get(item) else { cursor += entry.width; continue };
-                let Some(part) = atom.parts.get(part) else { cursor += entry.width; continue };
-                let start = usize::try_from(part.run.glyph_start).unwrap_or(0);
-                let end = start.saturating_add(part.run.glyph_len as usize);
-                let mut glyphs = shaped.glyphs.get(start..end).unwrap_or(&[]).to_vec();
-                if part.tab.is_some() { set_tab_advance(&mut glyphs, entry.width, part.run.is_vertical); }
-                if entry.trim_trailing { trim_glyphs(&mut glyphs, &part.trailing, part.run.is_vertical); }
-                if entry.extra > 0.0 && !part.trailing.is_empty() { justify_glyphs(&mut glyphs, &part.trailing, entry.extra, part.run.is_vertical); }
-                let (glyph_start, glyph_len) = ctx.fragments.push_glyphs(&glyphs);
-                let rect = logical_rect(cursor, block, entry.width, height, container, style.writing_mode, style.direction);
-                line_items.push(LineItem::TextRun { node_id: part.node_id, font_id: part.run.font_id, font_size_px: part.run.font_size_px, glyph_start, glyph_len, source_start: part.run.source_start, source_end: part.run.source_end, x: rect.x, y: rect.y, width: entry.width, is_rtl: part.run.is_rtl, is_vertical: part.run.is_vertical });
-                cursor += entry.width;
+            Visual::Text(item, part_idx) if retain_lines => {
+                emit_text_visual(ctx, s, item, part_idx, entry, cursor, block, height, container, style);
             }
-            Visual::Edge(item) => {
-                let Some(Item::Edge(edge)) = items.get(item) else { cursor += entry.width; continue };
-                let rect = logical_rect(cursor + edge.margin, block, (entry.width - edge.margin).max(0.0), height, container, style.writing_mode, style.direction);
-                line_items.push(LineItem::InlineBoxDecoration { node_id: edge.node_id, rect, margin_offset_x: edge.margin, opacity: edge.opacity });
-                cursor += entry.width;
+            Visual::Edge(item) if retain_lines => {
+                if let Some(Item::Edge(edge)) = s.items.get(item) {
+                    let rect = logical_rect(cursor + edge.margin, block, (entry.width - edge.margin).max(0.0), height, container, style.writing_mode, style.direction);
+                    s.line_items.push(LineItem::InlineBoxDecoration { node_id: edge.node_id, rect, margin_offset_x: edge.margin, opacity: edge.opacity });
+                }
             }
             Visual::Atomic(item) => {
-                let Some(Item::Atomic(atom)) = items.get(item) else { cursor += entry.width; continue };
-                let rect = logical_rect(cursor + atom.margin_start, block, atom.inline, atom.block, container, style.writing_mode, style.direction);
-                if let Some(id) = atom.fragment {
-                    if let Some(fragment) = ctx.fragments.get_mut(id) { fragment.border_rect.x = rect.x; fragment.border_rect.y = rect.y; }
-                    children.push(id);
-                    *scroll = PhysicalSize { width: scroll.width.max(rect.x + rect.width), height: scroll.height.max(rect.y + rect.height) };
-                    line_items.push(LineItem::AtomicBox { fragment_id: id, x: rect.x, y: rect.y });
-                }
-                cursor += entry.width;
+                emit_atomic_visual(ctx, s, item, cursor, block, container, style, retain_lines, scroll);
             }
+            _ => {}
         }
+        cursor += entry.width;
     }
+    if has_atomic_or_oof {
+        collect_line_oofs(s, plan, origin, block, edges);
+    }
+    if retain_lines { ctx.fragments.push_line_items(&s.line_items) } else { (0, 0) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_text_visual(
+    ctx: &mut LayoutCtx<'_>,
+    s: &mut InlineScratch,
+    item: usize,
+    part_idx: usize,
+    entry: VisualItem,
+    cursor: f32,
+    block: f32,
+    height: f32,
+    container: PhysicalSize,
+    style: &BoxStyle,
+) {
+    let Some(Item::Text(atom)) = s.items.get(item) else { return };
+    let part = atom.parts(&s.parts_pool)[part_idx];
+    let start = usize::try_from(part.run.glyph_start).unwrap_or(0);
+    let end = start.saturating_add(part.run.glyph_len as usize);
+    let src = s.shaped.glyphs.get(start..end).unwrap_or(&[]);
+    let needs_mut = part.tab.is_some()
+        || (entry.trim_trailing && part.trailing_len > 0)
+        || (entry.extra > 0.0 && part.trailing_len > 0);
+    let (glyph_start, glyph_len) = if !needs_mut {
+        ctx.fragments.push_glyphs(src)
+    } else {
+        s.glyph_tmp.clear();
+        s.glyph_tmp.extend_from_slice(src);
+        if part.tab.is_some() { set_tab_advance(&mut s.glyph_tmp, entry.width, part.run.is_vertical); }
+        if entry.trim_trailing && part.trailing_len > 0 { trim_glyphs(&mut s.glyph_tmp, part.trailing_start, part.trailing_len, part.run.is_vertical); }
+        if entry.extra > 0.0 && part.trailing_len > 0 { justify_glyphs(&mut s.glyph_tmp, part.trailing_start, part.trailing_len, entry.extra, part.run.is_vertical); }
+        ctx.fragments.push_glyphs(&s.glyph_tmp)
+    };
+    let rect = logical_rect(cursor, block, entry.width, height, container, style.writing_mode, style.direction);
+    s.line_items.push(LineItem::TextRun { node_id: part.node_id, font_id: part.run.font_id, font_size_px: part.run.font_size_px, glyph_start, glyph_len, source_start: part.run.source_start, source_end: part.run.source_end, x: rect.x, y: rect.y, width: entry.width, is_rtl: part.run.is_rtl, is_vertical: part.run.is_vertical });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_atomic_visual(
+    ctx: &mut LayoutCtx<'_>,
+    s: &mut InlineScratch,
+    item: usize,
+    cursor: f32,
+    block: f32,
+    container: PhysicalSize,
+    style: &BoxStyle,
+    retain_lines: bool,
+    scroll: &mut PhysicalSize,
+) {
+    let Some(Item::Atomic(atom)) = s.items.get(item) else { return };
+    let rect = logical_rect(cursor + atom.margin_start, block, atom.inline, atom.block, container, style.writing_mode, style.direction);
+    let Some(id) = atom.fragment else { return };
+    if let Some(fragment) = ctx.fragments.get_mut(id) {
+        fragment.border_rect.x = rect.x;
+        fragment.border_rect.y = rect.y;
+    }
+    s.children.push(id);
+    *scroll = PhysicalSize { width: scroll.width.max(rect.x + rect.width), height: scroll.height.max(rect.y + rect.height) };
+    if retain_lines {
+        s.line_items.push(LineItem::AtomicBox { fragment_id: id, x: rect.x, y: rect.y });
+    }
+}
+
+fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32, edges: Edges) {
     let (mut oof_cursor, mut used) = (origin, plan.indent);
     for i in plan.start..plan.end {
-        if let Some(Item::Oof(id, fixed)) = items.get(i) {
-            oofs.push((*id, OofStaticPosition { inline_offset: oof_cursor - edges.border_logical.inline_start, block_offset: block - edges.border_logical.block_start, inline_cb_rect: None }, *fixed));
-        } else if let Some(item) = items.get(i) {
-            let width = item.width(used);
+        if let Some(Item::Oof(id, fixed)) = s.items.get(i) {
+            s.oofs.push((*id, OofStaticPosition { inline_offset: oof_cursor - edges.border_logical.inline_start, block_offset: block - edges.border_logical.block_start, inline_cb_rect: None }, *fixed));
+        } else if let Some(item) = s.items.get(i) {
+            let width = item.width(used, &s.parts_pool);
             used += width;
             oof_cursor += width;
         }
     }
-    if !plan.visible { return None; }
-    let rect = logical_rect(edges.logical.inline_start + plan.band.0, block, plan.band.1 - plan.band.0, height, container, style.writing_mode, style.direction);
-    let (ascent, descent) = metrics(ctx, items, plan, style, height, quirks);
-    Some(LineBox { rect, baseline: ascent, ascent, descent, items: line_items, truncated_by_line_clamp: plan.truncated })
 }
 fn set_tab_advance(glyphs: &mut [ShapedGlyph], width: f32, vertical: bool) { if let Some(glyph) = glyphs.first_mut() { if vertical { glyph.y_advance = width; } else { glyph.x_advance = width; } } }
-fn trim_glyphs(glyphs: &mut [ShapedGlyph], trailing: &[u32], vertical: bool) { for i in trailing { if let Some(glyph) = glyphs.get_mut(*i as usize) { if vertical { glyph.y_advance = 0.0; } else { glyph.x_advance = 0.0; } } } }
-fn justify_glyphs(glyphs: &mut [ShapedGlyph], trailing: &[u32], extra: f32, vertical: bool) { let each = extra / trailing.len() as f32; for i in trailing { if let Some(glyph) = glyphs.get_mut(*i as usize) { if vertical { glyph.y_advance += each; } else { glyph.x_advance += each; } } } }
-fn visuals(items: &[Item], plan: Plan, align: TextAlign) -> Vec<VisualItem> {
-    let mut extras = vec![0.0; plan.end.saturating_sub(plan.start)];
-    let gaps = if align == TextAlign::Justify && plan.wrapped { (plan.start..plan.end).filter(|i| (*i + 1 < plan.end || plan.trailing <= 0.0) && matches!(items.get(*i), Some(Item::Text(t)) if t.trailing_width > 0.0 && t.break_after && t.parts.iter().any(|p| !p.trailing.is_empty()))).count() } else { 0 };
-    if gaps > 0 {
-        let share = (plan.band.1 - plan.band.0 - plan.indent - (plan.used - plan.trailing).max(0.0)).max(0.0) / gaps as f32;
-        for i in plan.start..plan.end {
-            let gap = matches!(items.get(i), Some(Item::Text(text)) if text.trailing_width > 0.0 && text.break_after && text.parts.iter().any(|part| !part.trailing.is_empty()));
-            if gap && (i + 1 < plan.end || plan.trailing <= 0.0) { extras[i - plan.start] = share; }
+fn trim_glyphs(glyphs: &mut [ShapedGlyph], start: u16, len: u16, vertical: bool) {
+    let s = start as usize;
+    let e = s.saturating_add(len as usize).min(glyphs.len());
+    for glyph in &mut glyphs[s..e] { if vertical { glyph.y_advance = 0.0; } else { glyph.x_advance = 0.0; } }
+}
+fn justify_glyphs(glyphs: &mut [ShapedGlyph], start: u16, len: u16, extra: f32, vertical: bool) {
+    if len == 0 { return; }
+    let each = extra / len as f32;
+    let s = start as usize;
+    let e = s.saturating_add(len as usize).min(glyphs.len());
+    for glyph in &mut glyphs[s..e] { if vertical { glyph.y_advance += each; } else { glyph.x_advance += each; } }
+}
+fn build_visuals(items: &[Item], pool: &[Part], plan: Plan, align: TextAlign, extras: &mut Vec<f32>, out: &mut Vec<VisualItem>) {
+    out.clear();
+    let span = plan.end.saturating_sub(plan.start);
+    let do_justify = align == TextAlign::Justify && plan.wrapped;
+    if do_justify {
+        extras.clear();
+        extras.resize(span, 0.0);
+        let gaps = (plan.start..plan.end).filter(|i| (*i + 1 < plan.end || plan.trailing <= 0.0) && matches!(items.get(*i), Some(Item::Text(t)) if t.trailing_width > 0.0 && t.break_after && t.parts(pool).iter().any(|p| p.trailing_len > 0))).count();
+        if gaps > 0 {
+            let share = (plan.band.1 - plan.band.0 - plan.indent - (plan.used - plan.trailing).max(0.0)).max(0.0) / gaps as f32;
+            for i in plan.start..plan.end {
+                let gap = matches!(items.get(i), Some(Item::Text(text)) if text.trailing_width > 0.0 && text.break_after && text.parts(pool).iter().any(|part| part.trailing_len > 0));
+                if gap && (i + 1 < plan.end || plan.trailing <= 0.0) { extras[i - plan.start] = share; }
+            }
         }
     }
-    let mut out = Vec::new();
     let mut logical = plan.indent;
     for i in plan.start..plan.end {
         match items.get(i) {
-            Some(Item::Text(text)) => for (part_index, part) in text.parts.iter().enumerate() {
+            Some(Item::Text(text)) => for (part_index, part) in text.parts(pool).iter().enumerate() {
                 let trim_trailing = i + 1 == plan.end && plan.trailing > 0.0 && part.trailing_width > 0.0;
                 let trimmed = if trim_trailing { part.trailing_width } else { 0.0 };
-                let extra = if part.trailing.is_empty() || trim_trailing { 0.0 } else { extras[i - plan.start] };
+                let extra = if !do_justify || part.trailing_len == 0 || trim_trailing { 0.0 } else { extras[i - plan.start] };
                 let width = (part.width(logical) - trimmed).max(0.0) + extra;
                 out.push(VisualItem { level: part.level, width, extra, trim_trailing, item: Visual::Text(i, part_index) });
                 logical += width;
@@ -577,14 +873,13 @@ fn visuals(items: &[Item], plan: Plan, align: TextAlign) -> Vec<VisualItem> {
             _ => {}
         }
     }
-    out
 }
-fn metrics(ctx: &LayoutCtx<'_>, items: &[Item], plan: Plan, style: &BoxStyle, height: f32, quirks: bool) -> (f32, f32) {
+fn metrics(ctx: &LayoutCtx<'_>, items: &[Item], pool: &[Part], plan: Plan, style: &BoxStyle, height: f32, quirks: bool) -> (f32, f32) {
     let root = ks_text::fonts::FontRegistry::fallback_metrics(style.font_size);
     let (mut ascent, mut descent) = if quirks { (0.0, 0.0) } else { (root.ascent, root.descent) };
     for item in items.get(plan.start..plan.end).unwrap_or(&[]) {
         let Item::Text(text) = item else { continue };
-        for part in &text.parts {
+        for part in text.parts(pool) {
             let font = FontId::from_index(part.run.font_id);
             let m = font
                 .and_then(|id| ctx.text.fonts.metrics(id, part.run.font_size_px))
@@ -612,11 +907,11 @@ fn align(style: &BoxStyle, plan: Plan) -> f32 {
 fn logical_rect(inline: f32, block: f32, inline_size: f32, block_size: f32, container: PhysicalSize, mode: WritingMode, direction: Direction) -> PhysicalRect {
     LogicalRect { origin: LogicalPoint { inline, block }, size: LogicalSize { inline: inline_size.max(0.0), block: block_size.max(0.0) } }.to_physical(container, mode, direction)
 }
-fn line_height(style: &BoxStyle, items: &[Item]) -> f32 {
+fn line_height(style: &BoxStyle, items: &[Item], pool: &[Part]) -> f32 {
     let mut height = style.line_height.unwrap_or(style.font_size).max(0.0);
     for item in items {
         match item {
-            Item::Text(text) => for part in &text.parts { height = height.max(part.run.font_size_px); },
+            Item::Text(text) => for part in text.parts(pool) { height = height.max(part.run.font_size_px); },
             Item::Atomic(atom) => height = height.max(atom.block),
             _ => {}
         }
@@ -645,8 +940,7 @@ fn edges(style: &BoxStyle, basis: f32, mode: WritingMode, direction: Direction) 
     let b = border.to_logical(mode, direction);
     Edges { padding, border, margin, logical: LogicalEdges { inline_start: p.inline_start + b.inline_start, inline_end: p.inline_end + b.inline_end, block_start: p.block_start + b.block_start, block_end: p.block_end + b.block_end }, border_logical: b, margin_logical: margin.to_logical(mode, direction) }
 }
-fn inline_edge(node: &BoxNode, basis: f32, start: bool, wrap: bool) -> Edge {
-    let s = &node.style;
+fn inline_edge(node: &BoxNode, s: &BoxStyle, basis: f32, start: bool, wrap: bool) -> Edge {
     let p = padding(s, Some(basis)).to_logical(s.writing_mode, s.direction);
     let b = phys(s.border).to_logical(s.writing_mode, s.direction);
     let m = margins(s, Some(basis)).to_logical(s.writing_mode, s.direction);
@@ -668,9 +962,9 @@ fn margins(style: &BoxStyle, basis: Option<f32>) -> PhysicalEdges {
     let [top, right, bottom, left] = style.margin.map(|v| v.resolve(basis).filter(|v| v.is_finite()).unwrap_or(0.0));
     PhysicalEdges { top, right, bottom, left }
 }
-fn phys([top, right, bottom, left]: [f32; 4]) -> PhysicalEdges { PhysicalEdges { top, right, bottom, left } }
+fn phys(values: [f32; 4]) -> PhysicalEdges { PhysicalEdges { top: values[0].max(0.0), right: values[1].max(0.0), bottom: values[2].max(0.0), left: values[3].max(0.0) } }
 fn axis_size(value: LengthPctAuto, min: LengthPctAuto, max: LengthPctAuto, basis: Option<f32>, pb: f32, sizing: crate::style_extract::BoxSizing, intrinsic: f32) -> f32 {
-    let resolve = |v: LengthPctAuto| v.resolve(basis).filter(|v| v.is_finite()).map(|v| if sizing == crate::style_extract::BoxSizing::BorderBox { (v - pb).max(0.0) } else { v.max(0.0) });
+    let resolve = |value: LengthPctAuto| value.resolve(basis).filter(|v| v.is_finite()).map(|v| if sizing == crate::style_extract::BoxSizing::BorderBox { (v - pb).max(0.0) } else { v.max(0.0) });
     let min = resolve(min).unwrap_or(0.0);
     resolve(value).unwrap_or(intrinsic.max(0.0)).max(min).min(resolve(max).unwrap_or(f32::INFINITY).max(min))
 }
@@ -683,14 +977,14 @@ fn oof(style: &BoxStyle) -> bool { matches!(style.position, PositionKind::Absolu
 #[rustfmt::skip]
 mod tests {
     use super::*;
-    use crate::box_tree::{BoxNode, BoxTree};
+    use crate::box_tree::BoxTree;
     use crate::context::{FloatBandSide, FloatExclusion};
     use crate::fragment::{FragmentTree, LayoutCache};
     use crate::style_extract::LengthPct;
     use ks_text::bidi_segment::WhiteSpaceMode;
     use ks_text::TextContext;
-    fn root(tree: &mut BoxTree, style: BoxStyle) -> BoxId { let id = tree.alloc_box(BoxNode::new(BoxKind::Block, None, style)); tree.set_root(id); id }
-    fn text(tree: &mut BoxTree, parent: BoxId, value: &str, style: BoxStyle) { let id = tree.alloc_box(BoxNode::text_box(None, value.into(), style)); tree.append_child(parent, id); }
+    fn root(tree: &mut BoxTree, style: BoxStyle) -> BoxId { let id = tree.alloc_box_with_style(BoxKind::Block, None, style); tree.set_root(id); id }
+    fn text(tree: &mut BoxTree, parent: BoxId, value: &str, style: BoxStyle) { let sid = tree.push_style(style); let id = tree.alloc_synthetic_text(value.into(), sid); tree.append_child(parent, id); }
     fn run(tree: &BoxTree, root: BoxId, width: f32, ex: &mut ExclusionSpace) -> (FragmentTree, FragmentId) {
         let (mut tx, mut frags, mut cache) = (TextContext::new(), FragmentTree::new(), LayoutCache::new());
         let space = ConstraintSpace::for_viewport(width, 300.0, WritingMode::HorizontalTb, Direction::Ltr, false);
@@ -706,7 +1000,7 @@ mod tests {
         for (align, want) in [(TextAlign::Center, 47.0), (TextAlign::Right, 94.0)] {
             let mut tree = BoxTree::new(); let root = root(&mut tree, BoxStyle { font_size: 10.0, line_height: Some(12.0), text_align: align, ..BoxStyle::default() }); text(&mut tree, root, "a", BoxStyle { font_size: 10.0, ..BoxStyle::default() });
             let (frags, id) = run(&tree, root, 100.0, &mut ExclusionSpace::new());
-            let x = lines(&frags, id)[0].items.iter().find_map(|i| if let LineItem::TextRun { x, .. } = i { Some(*x) } else { None }).unwrap_or(-1.0);
+            let x = frags.line_items(&lines(&frags, id)[0]).iter().find_map(|i| if let LineItem::TextRun { x, .. } = i { Some(*x) } else { None }).unwrap_or(-1.0);
             assert!((x - want).abs() < 1e-3);
         }
     }
@@ -723,7 +1017,7 @@ mod tests {
         assert_eq!(lines(&frags, id).len(), 2); assert!(lines(&frags, id)[1].truncated_by_line_clamp); }
     #[test] fn bidi_control_only_inline_emits_no_lines() {
         let mut tree = BoxTree::new(); let root = root(&mut tree, BoxStyle::default());
-        let inline = tree.alloc_box(BoxNode::new(BoxKind::Inline, None, BoxStyle::default())); tree.append_child(root, inline);
+        let inline = tree.alloc_box_with_style(BoxKind::Inline, None, BoxStyle::default()); tree.append_child(root, inline);
         text(&mut tree, inline, "\u{200E}\u{2066}\u{2069}", BoxStyle::default());
         let (frags, id) = run(&tree, root, 100.0, &mut ExclusionSpace::new()); assert!(lines(&frags, id).is_empty());
     }
@@ -735,4 +1029,4 @@ mod tests {
         assert!(sizes.min_content <= sizes.max_content); }
 }
 }
-pub use inner::{layout_inline, measure_inline};
+pub use inner::{layout_inline, measure_inline, InlineScratch};

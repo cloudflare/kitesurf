@@ -2,13 +2,35 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Arena-allocated CSS box tree and shared node metadata.
+//! Arena-allocated CSS box tree with deduplicated styles and zero-copy DOM text.
+
+use std::mem::size_of;
 
 use ks_dom::arena::ChunkedArena;
-use ks_dom::NodeId;
+use ks_dom::{Document, NodeId};
 
 use crate::style_extract::{BoxStyle, DisplayMode};
 use crate::BoxId;
+
+/// Index into [`BoxTree`]'s deduplicated [`BoxStyle`] table.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct StyleId(pub u32);
+
+/// Sentinel for boxes without side-table metadata or synthetic text.
+pub const NO_EXTRA: u32 = u32::MAX;
+
+/// Shared default metadata returned for boxes without custom spans or replaced sizing.
+pub static DEFAULT_META: BoxMetadata = BoxMetadata {
+    natural_width: None,
+    natural_height: None,
+    aspect_ratio: None,
+    col_span: 1,
+    row_span: 1,
+    is_form_control: false,
+};
+
+const _: () = assert!(size_of::<StyleId>() == 4);
+const _: () = assert!(size_of::<BoxNode>() == 32);
 
 /// Structural role of a box in the CSS box tree.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -71,52 +93,55 @@ pub struct BoxMetadata {
     pub is_form_control: bool,
 }
 
-/// A single CSS layout box stored inside [`BoxTree`].
-#[derive(Clone, Debug)]
+impl BoxMetadata {
+    /// Whether this metadata matches the default (no replaced dims, span 1x1).
+    pub fn is_default_spans(&self) -> bool {
+        self.natural_width.is_none()
+            && self.natural_height.is_none()
+            && self.aspect_ratio.is_none()
+            && self.col_span == 1
+            && self.row_span == 1
+            && !self.is_form_control
+    }
+}
+
+/// Compact 32-byte CSS layout box stored inside [`BoxTree`].
+#[derive(Clone, Copy, Debug)]
 pub struct BoxNode {
-    pub kind: BoxKind,
+    pub style_id: StyleId,
     pub node_id: Option<NodeId>,
-    pub style: BoxStyle,
-    pub text: Option<String>,
-    pub meta: BoxMetadata,
+    pub extra_idx: u32,
     pub parent: Option<BoxId>,
     pub first_child: Option<BoxId>,
     pub last_child: Option<BoxId>,
     pub next_sibling: Option<BoxId>,
+    pub kind: BoxKind,
 }
 
 impl BoxNode {
-    /// Construct an unlinked box node with default metadata.
-    pub fn new(kind: BoxKind, node_id: Option<NodeId>, style: BoxStyle) -> Self {
+    /// Construct an unlinked box node referencing `style_id`.
+    #[inline]
+    pub const fn new(kind: BoxKind, node_id: Option<NodeId>, style_id: StyleId) -> Self {
         Self {
-            kind,
+            style_id,
             node_id,
-            style,
-            text: None,
-            meta: BoxMetadata {
-                col_span: 1,
-                row_span: 1,
-                ..BoxMetadata::default()
-            },
+            extra_idx: NO_EXTRA,
             parent: None,
             first_child: None,
             last_child: None,
             next_sibling: None,
+            kind,
         }
-    }
-
-    /// Construct an inline text box carrying literal text.
-    pub fn text_box(node_id: Option<NodeId>, text: String, style: BoxStyle) -> Self {
-        let mut node = Self::new(BoxKind::Text, node_id, style);
-        node.text = Some(text);
-        node
     }
 }
 
-/// Chunked arena owning the CSS box tree for one layout pass.
+/// Chunked arena owning the CSS box tree and its deduplicated style table.
 #[derive(Debug, Default)]
 pub struct BoxTree {
     boxes: ChunkedArena<BoxNode>,
+    styles: Vec<BoxStyle>,
+    meta_table: Vec<BoxMetadata>,
+    synthetic_texts: Vec<String>,
     root: Option<BoxId>,
 }
 
@@ -126,16 +151,130 @@ impl BoxTree {
         Self::default()
     }
 
-    /// Reset all boxes.
+    /// Reset all boxes, styles, and side tables.
     pub fn clear(&mut self) {
         self.boxes.clear();
+        self.styles.clear();
+        self.meta_table.clear();
+        self.synthetic_texts.clear();
         self.root = None;
     }
 
+    /// Append a [`BoxStyle`] to the style table and return its [`StyleId`].
+    #[inline]
+    pub fn push_style(&mut self, style: BoxStyle) -> StyleId {
+        let id = StyleId(u32::try_from(self.styles.len()).expect("style table exceeded u32"));
+        self.styles.push(style);
+        id
+    }
+
+    /// Borrow a [`BoxStyle`] by its [`StyleId`].
+    #[inline]
+    pub fn style_by_id(&self, id: StyleId) -> &BoxStyle {
+        &self.styles[id.0 as usize]
+    }
+
+    /// Borrow the [`BoxStyle`] of box `id`.
+    #[inline]
+    pub fn style(&self, id: BoxId) -> Option<&BoxStyle> {
+        let node = self.get(id)?;
+        self.styles.get(node.style_id.0 as usize)
+    }
+
+    /// Number of deduplicated styles stored in this tree.
+    #[inline]
+    pub fn style_count(&self) -> usize {
+        self.styles.len()
+    }
+
+    /// Store non-default metadata and return its side-table index.
+    #[inline]
+    pub fn push_meta(&mut self, meta: BoxMetadata) -> u32 {
+        if meta.is_default_spans() {
+            return NO_EXTRA;
+        }
+        let idx = u32::try_from(self.meta_table.len()).expect("box meta table exceeded u32");
+        self.meta_table.push(meta);
+        idx
+    }
+
+    /// Borrow metadata for `node`, falling back to [`DEFAULT_META`].
+    #[inline]
+    pub fn meta_of(&self, node: &BoxNode) -> &BoxMetadata {
+        if node.kind == BoxKind::Text || node.extra_idx == NO_EXTRA {
+            return &DEFAULT_META;
+        }
+        self.meta_table
+            .get(node.extra_idx as usize)
+            .unwrap_or(&DEFAULT_META)
+    }
+
+    /// Borrow metadata for box `id`.
+    #[inline]
+    pub fn meta(&self, id: BoxId) -> &BoxMetadata {
+        self.get(id)
+            .map_or(&DEFAULT_META, |node| self.meta_of(node))
+    }
+
     /// Allocate a detached box and return its id.
+    #[inline]
     pub fn alloc_box(&mut self, node: BoxNode) -> BoxId {
         let idx = self.boxes.alloc(node);
         BoxId::from_index(idx).expect("box arena index must fit in BoxId")
+    }
+
+    /// Allocate a detached box using an explicit owned [`BoxStyle`] (convenience for tests).
+    pub fn alloc_box_with_style(
+        &mut self,
+        kind: BoxKind,
+        node_id: Option<NodeId>,
+        style: BoxStyle,
+    ) -> BoxId {
+        let style_id = self.push_style(style);
+        self.alloc_box(BoxNode::new(kind, node_id, style_id))
+    }
+
+    /// Allocate a text box backed by synthetic text (when no DOM text node owns it).
+    pub fn alloc_synthetic_text(&mut self, text: String, style_id: StyleId) -> BoxId {
+        let idx = u32::try_from(self.synthetic_texts.len()).expect("synthetic text table exceeded");
+        self.synthetic_texts.push(text);
+        let mut node = BoxNode::new(BoxKind::Text, None, style_id);
+        node.extra_idx = idx;
+        self.alloc_box(node)
+    }
+
+    /// Borrow text for a `BoxKind::Text` node without allocating.
+    #[inline]
+    pub fn text<'a>(&'a self, id: BoxId, doc: &'a Document) -> Option<&'a str> {
+        let node = self.get(id)?;
+        self.text_of(node, doc)
+    }
+
+    /// Borrow synthetic text (if any) without needing a [`Document`].
+    #[inline]
+    pub fn synthetic_text_of(&self, node: &BoxNode) -> Option<&str> {
+        if node.kind == BoxKind::Text && node.extra_idx != NO_EXTRA {
+            self.synthetic_texts
+                .get(node.extra_idx as usize)
+                .map(String::as_str)
+        } else {
+            None
+        }
+    }
+
+    /// Borrow text for `node`, reading directly from `doc` for DOM text nodes.
+    #[inline]
+    pub fn text_of<'a>(&'a self, node: &BoxNode, doc: &'a Document) -> Option<&'a str> {
+        if node.kind != BoxKind::Text {
+            return None;
+        }
+        if node.extra_idx != NO_EXTRA {
+            return self
+                .synthetic_texts
+                .get(node.extra_idx as usize)
+                .map(String::as_str);
+        }
+        node.node_id.and_then(|nid| doc.text(nid))
     }
 
     /// Append `child` as the last child of `parent`.

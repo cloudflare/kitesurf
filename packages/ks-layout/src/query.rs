@@ -328,7 +328,11 @@ fn push_decoration_rects(
     node: NodeId,
     out: &mut Vec<PhysicalRect>,
 ) {
-    for item in tree.lines_for(fragment).iter().flat_map(|line| &line.items) {
+    for item in tree
+        .lines_for(fragment)
+        .iter()
+        .flat_map(|line| tree.line_items(line))
+    {
         if let LineItem::InlineBoxDecoration {
             node_id: Some(id),
             rect: r,

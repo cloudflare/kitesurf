@@ -72,8 +72,10 @@ pub fn measure_replaced(
     let Some(node) = ctx.boxes.get(box_id) else {
         return IntrinsicSizes::default();
     };
-    let size = resolve_replaced_size(&node.style, &node.meta, space);
-    let (ew, eh) = padding_border_extents(&node.style, space.pct_inline);
+    let style = ctx.boxes.style_by_id(node.style_id);
+    let meta = ctx.boxes.meta_of(node);
+    let size = resolve_replaced_size(style, meta, space);
+    let (ew, eh) = padding_border_extents(style, space.pct_inline);
     let (w, h) = ((size.width - ew).max(0.0), (size.height - eh).max(0.0));
     let inline = if space.writing_mode.is_vertical() {
         h
@@ -116,8 +118,9 @@ pub fn layout_replaced(
             payload: crate::fragment::FragmentPayload::None,
         });
     };
-    let style = &node.style;
-    let size = resolve_replaced_size(style, &node.meta, space);
+    let style = ctx.boxes.style_by_id(node.style_id);
+    let meta = ctx.boxes.meta_of(node);
+    let size = resolve_replaced_size(style, meta, space);
     let border_rect = PhysicalRect {
         x: 0.0,
         y: 0.0,
@@ -167,7 +170,7 @@ pub fn layout_oof_candidates(
         let Some(node) = boxes.get(candidate.box_id) else {
             continue;
         };
-        let style = &node.style;
+        let style = boxes.style_by_id(node.style_id);
         let cb = containing_block_for(ctx, candidate, cb_fragment, cb_padding_rect, viewport);
         let cb_w = cb.width.max(0.0);
         let cb_h = cb.height.max(0.0);
@@ -483,7 +486,8 @@ fn containing_block_for(
         let Some(node) = ctx.boxes.get(ancestor) else {
             break;
         };
-        if node.style.has_transform || node.style.has_backdrop_filter {
+        let style = ctx.boxes.style_by_id(node.style_id);
+        if style.has_transform || style.has_backdrop_filter {
             let rect = ctx
                 .fragments
                 .get(cb_fragment)

@@ -58,22 +58,24 @@ mod inner {
     pub fn measure_block(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
         let boxes = ctx.boxes;
         let Some(node) = boxes.get(box_id) else { return IntrinsicSizes::default() };
+        let node_style = boxes.style_by_id(node.style_id);
         let basis = inline_basis(space);
-        let edges = resolve_edges(&node.style, basis);
+        let edges = resolve_edges(node_style, basis);
         let pb_inline = inline_extent(&edges);
         let mut accum = IntrinsicAccum::default();
         for child in boxes.children(box_id) {
             let Some(child_node) = boxes.get(child) else { continue };
-            if is_oof(&child_node.style) { continue; }
+            let child_style = boxes.style_by_id(child_node.style_id);
+            if is_oof(child_style) { continue; }
             let intrinsic = measure_box(ctx, child, space);
-            let child_edges = resolve_edges(&child_node.style, basis);
+            let child_edges = resolve_edges(child_style, basis);
             let outer_pb = inline_extent(&child_edges);
             let outer_m = child_edges.margin[1].unwrap_or(0.0) + child_edges.margin[3].unwrap_or(0.0);
             let min = intrinsic.min_content.max(0.0) + outer_pb + outer_m;
             let max = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb + outer_m;
-            accum.add(&child_node.style, min, max);
+            accum.add(child_style, min, max);
         }
-        finalize_intrinsic(&node.style, basis, pb_inline, accum)
+        finalize_intrinsic(node_style, basis, pb_inline, accum)
     }
 
     /// Lay out a block box in `space` and return its allocated fragment id.
@@ -84,7 +86,7 @@ mod inner {
     fn layout_block_inner(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, parent_exclusions: &mut ExclusionSpace, forced_inline: Option<f32>) -> (FragmentId, IntrinsicSizes) {
         let boxes = ctx.boxes;
         let Some(node) = boxes.get(box_id) else { return (ctx.alloc_empty_fragment(box_id), IntrinsicSizes::default()) };
-        let style = &node.style;
+        let style = boxes.style_by_id(node.style_id);
         let node_id = node.node_id;
         let basis = inline_basis(space);
         let edges = resolve_edges(style, basis);
@@ -171,7 +173,7 @@ mod inner {
         fn visit(&mut self, child: BoxId) {
             let boxes = self.ctx.boxes;
             let Some(node) = boxes.get(child) else { return };
-            let style = &node.style;
+            let style = boxes.style_by_id(node.style_id);
             if is_oof(style) { self.push_oof(child, style); return; }
             if matches!(style.float, FloatSide::Left | FloatSide::Right) { self.layout_float(child, style); return; }
             self.layout_in_flow(child, style, node.kind);
@@ -195,6 +197,7 @@ mod inner {
             space.pct_block = self.child_pct_block;
             space.fixed_block = None;
             space.is_new_bfc = false;
+            space.abs_block_y = self.space.abs_block_y + self.padding_top + self.cursor + self.pending.sum();
             space
         }
 
@@ -454,7 +457,7 @@ mod inner {
     #[rustfmt::skip]
     mod tests {
         use super::*;
-        use crate::box_tree::{BoxMetadata, BoxNode, BoxTree};
+        use crate::box_tree::BoxTree;
         use crate::fragment::{FragmentTree, LayoutCache};
         use crate::geometry::WritingMode;
         use crate::style_extract::LengthPct;
@@ -464,9 +467,7 @@ mod inner {
         fn p(value: f32) -> LengthPctAuto { LengthPctAuto::Px(value) }
         fn lp(value: f32) -> LengthPct { LengthPct::Px(value) }
         fn alloc(tree: &mut BoxTree, parent: Option<BoxId>, kind: BoxKind, style: BoxStyle) -> BoxId {
-            let mut node = BoxNode::new(kind, None, style);
-            node.meta = BoxMetadata::default();
-            let id = tree.alloc_box(node);
+            let id = tree.alloc_box_with_style(kind, None, style);
             if let Some(parent) = parent { tree.append_child(parent, id); }
             id
         }

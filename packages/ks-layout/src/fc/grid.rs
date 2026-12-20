@@ -4,7 +4,6 @@
 
 //! CSS Grid track sizing, placement, and fragment construction.
 
-use crate::box_tree::BoxNode;
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition, SubgridTracks};
 use crate::fc::LayoutCtx;
 use crate::fragment::{DetailedGridInfo, Fragment, FragmentPayload};
@@ -141,7 +140,7 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     let Some(container) = ctx.boxes.get(id) else {
         return IntrinsicSizes::default();
     };
-    let style = &container.style;
+    let style = ctx.boxes.style_by_id(container.style_id);
     let nc = track_count(&style.grid_template_columns, space.subgrid_cols.as_ref());
     let nr = track_count(&style.grid_template_rows, space.subgrid_rows.as_ref());
     let (mut items, _) = collect(ctx, id, space, nc, nr);
@@ -186,7 +185,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let Some(container) = ctx.boxes.get(id) else {
         return ctx.layout_child(id, space, &mut ExclusionSpace::new());
     };
-    let style = &container.style;
+    let style = ctx.boxes.style_by_id(container.style_id);
     let (mode, dir) = (style.writing_mode, style.direction);
     let basis = space.pct_inline.or(Some(space.available.inline));
     let (padding, border, margin) = edges(style, basis);
@@ -343,15 +342,16 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         let ab = span_size(&rows, item.y, item.row.span, gap_r);
         let si = at(&cpos, item.x, ox);
         let sb = at(&rpos, item.y, oy);
-        let sub_c = (child.style.grid_template_columns == GridTrackList::Subgrid)
+        let child_style = ctx.boxes.style_by_id(child.style_id);
+        let sub_c = (child_style.grid_template_columns == GridTrackList::Subgrid)
             .then(|| subgrid_slice(&cols, item.x, item.col.span, gap_c));
-        let sub_r = (child.style.grid_template_rows == GridTrackList::Subgrid)
+        let sub_r = (child_style.grid_template_rows == GridTrackList::Subgrid)
             .then(|| subgrid_slice(&rows, item.y, item.row.span, gap_r));
         if let Some(result) = layout_item(
             ctx,
             ItemLayoutInput {
                 item,
-                style: &child.style,
+                style: child_style,
                 parent: space,
                 mode,
                 direction: dir,
@@ -449,9 +449,10 @@ fn collect(
     let Some(parent) = boxes.get(id) else {
         return (Vec::new(), Vec::new());
     };
+    let parent_style = boxes.style_by_id(parent.style_id);
     let (mode, dir, basis) = (
-        parent.style.writing_mode,
-        parent.style.direction,
+        parent_style.writing_mode,
+        parent_style.direction,
         space.pct_inline.or(Some(space.available.inline)),
     );
     let mut all = Vec::new();
@@ -459,21 +460,22 @@ fn collect(
         let Some(child) = boxes.get(child_id) else {
             continue;
         };
-        let oof = is_oof(&child.style);
+        let child_style = boxes.style_by_id(child.style_id);
+        let oof = is_oof(child_style);
         let contribution = if oof {
             Contribution::default()
         } else {
-            contribution(ctx, child_id, child, space, mode, dir, basis)
+            contribution(ctx, child_id, child_style, space, mode, dir, basis)
         };
         let item = Item {
             id: child_id,
-            col: grid_axis(child.style.grid_column, nc),
-            row: grid_axis(child.style.grid_row, nr),
+            col: grid_axis(child_style.grid_column, nc),
+            row: grid_axis(child_style.grid_row, nr),
             x: 0,
             y: 0,
             contribution,
         };
-        all.push((child.style.order, order, oof, item));
+        all.push((child_style.order, order, oof, item));
     }
     all.sort_by_key(|entry| (entry.0, entry.1));
     let (mut flow, mut oof) = (Vec::new(), Vec::new());
@@ -490,13 +492,12 @@ fn collect(
 fn contribution(
     ctx: &mut LayoutCtx<'_>,
     id: BoxId,
-    child: &BoxNode,
+    s: &BoxStyle,
     space: &ConstraintSpace,
     mode: WritingMode,
     dir: Direction,
     basis: Option<f32>,
 ) -> Contribution {
-    let s = &child.style;
     let p = s.padding.map(|v| v.resolve_or_zero(basis).max(0.0));
     let b = s.border.map(|v| v.max(0.0));
     let pb = logical(add(p, b), mode, dir);
@@ -527,8 +528,9 @@ fn contribution(
         min_i,
         max_i,
     );
-    let ratio = child
-        .meta
+    let ratio = ctx
+        .boxes
+        .meta(id)
         .aspect_ratio
         .or(s.aspect_ratio)
         .filter(|v| v.is_finite() && *v > 0.0);
@@ -1276,8 +1278,8 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         .map(|v| content_size(s, v.max(0.0), ib));
     let ratio = ctx
         .boxes
-        .get(i.id)
-        .and_then(|n| n.meta.aspect_ratio)
+        .meta(i.id)
+        .aspect_ratio
         .or(s.aspect_ratio)
         .filter(|v| v.is_finite() && *v > 0.0);
     let (mut wi, mut hb) = match (iw, bh, ratio) {
@@ -1447,8 +1449,8 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, input: OofRouteInput<'_>) {
         };
         let fixed = ctx
             .boxes
-            .get(i.id)
-            .is_some_and(|n| n.style.position == PositionKind::Fixed);
+            .style(i.id)
+            .is_some_and(|s| s.position == PositionKind::Fixed);
         ctx.oof_candidates.push(OofCandidate {
             box_id: i.id,
             is_fixed: fixed,
@@ -1662,13 +1664,13 @@ fn union(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::box_tree::{BoxKind, BoxNode, BoxTree};
+    use crate::box_tree::{BoxKind, BoxTree};
     use crate::fragment::{FragmentTree, LayoutCache};
     use crate::style_extract::{DisplayMode, LengthPct};
     use ks_text::TextContext;
 
     fn add_box(t: &mut BoxTree, p: Option<BoxId>, kind: BoxKind, s: BoxStyle) -> BoxId {
-        let id = t.alloc_box(BoxNode::new(kind, None, s));
+        let id = t.alloc_box_with_style(kind, None, s);
         if let Some(p) = p {
             t.append_child(p, id);
         }

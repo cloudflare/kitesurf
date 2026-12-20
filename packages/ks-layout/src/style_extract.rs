@@ -35,7 +35,7 @@ macro_rules! simple_enums {
     ($( $(#[$meta:meta])* $name:ident default $default:ident { $($variant:ident),* $(,)? } );* $(;)?) => {
         $(
             $(#[$meta])*
-            #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+            #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
             pub enum $name { $($variant),* }
             impl Default for $name { fn default() -> Self { Self::$default } }
         )*

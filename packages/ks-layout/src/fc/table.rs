@@ -241,13 +241,14 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
 pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
     let boxes = ctx.boxes;
     let Some(table) = boxes.get(box_id) else { return IntrinsicSizes::default() };
+    let table_style = boxes.style_by_id(table.style_id);
     let st = collect_structure(boxes, box_id);
-    let collapse = table.style.border_collapse == BorderCollapse::Collapse;
+    let collapse = table_style.border_collapse == BorderCollapse::Collapse;
     let collapsed = collapse.then(|| Collapsed::build(boxes, box_id, &st));
     let mut run = Run { ctx, boxes, space, exclusions: ExclusionSpace::new() };
     let basis = run.basis();
     let cols = run.columns(&st, collapsed.as_ref(), basis);
-    let sx = if collapse { 0.0 } else { table.style.border_spacing.0 };
+    let sx = if collapse { 0.0 } else { table_style.border_spacing.0 };
     let spacing = sx * (st.cols as f32 + 1.0);
     let mut min = cols.0.iter().sum::<f32>() + spacing;
     let mut max = cols.1.iter().sum::<f32>() + spacing;
@@ -265,31 +266,31 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
 pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -> FragmentId {
     let boxes = ctx.boxes;
     let Some(table) = boxes.get(box_id) else { return ctx.layout_child(box_id, space, &mut ExclusionSpace::new()); };
+    let style = boxes.style_by_id(table.style_id);
     let st = collect_structure(boxes, box_id);
-    let collapse = table.style.border_collapse == BorderCollapse::Collapse;
+    let collapse = style.border_collapse == BorderCollapse::Collapse;
     let collapsed = collapse.then(|| Collapsed::build(boxes, box_id, &st));
     let mut run = Run { ctx, boxes, space, exclusions: ExclusionSpace::new() };
     let basis = run.basis();
-    let (border, padding, sx, sy) = table_edges(&table.style, collapsed.as_ref(), basis);
+    let (border, padding, sx, sy) = table_edges(style, collapsed.as_ref(), basis);
     let cols = run.columns(&st, collapsed.as_ref(), basis);
     let spacing = sx * (st.cols as f32 + 1.0);
     let (grid_min, grid_max) = (cols.0.iter().sum::<f32>() + spacing, cols.1.iter().sum::<f32>() + spacing);
     let bp = border[1] + border[3] + padding[1] + padding[3];
     let avail = space.fixed_inline.unwrap_or(space.available.inline).max(0.0);
     let (min_b, max_b) = (grid_min + bp, grid_max + bp);
-    let border_box_width = match table.style.width.resolve(Some(basis)) {
-        Some(w) => box_border_size(&table.style, w.max(0.0), bp),
+    let border_box_width = match style.width.resolve(Some(basis)) {
+        Some(w) => box_border_size(style, w.max(0.0), bp),
         None => max_b.min(avail.max(min_b)).max(min_b),
     };
     let content_width = (border_box_width - bp).max(0.0);
     let grid_avail = (content_width - spacing).max(0.0);
-    let widths = match table.style.table_layout {
+    let widths = match style.table_layout {
         TableLayoutMode::Fixed => run.fixed(&st, collapsed.as_ref(), grid_avail, content_width),
         TableLayoutMode::Auto => auto_widths(&cols, grid_avail),
     };
-    let margin = margin_edges(table.style.margin, basis);
+    let margin = margin_edges(style.margin, basis);
     let r0 = rect(0.0, 0.0, border_box_width, 0.0);
-    let style = &table.style;
     let absolute = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
     let table_frag = run.ctx.fragments.alloc_fragment(Fragment {
         box_id, node_id: table.node_id, border_rect: r0, padding: pe(padding), border: pe(border),
@@ -302,7 +303,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         clips_overflow: !matches!(style.overflow_x, OverflowMode::Visible) || !matches!(style.overflow_y, OverflowMode::Visible),
         payload: FragmentPayload::None,
     });
-    let offsets = run.row_offsets(&st, &table.style, border_box_width);
+    let offsets = run.row_offsets(&st, style, border_box_width);
     let (left, top) = (border[3] + padding[3], border[0] + padding[0]);
     let top_caps = run.captions(&st.top_caps, content_width);
     let bottom_caps = run.captions(&st.bottom_caps, content_width);
@@ -342,7 +343,7 @@ fn collect_structure(boxes: &BoxTree, table: BoxId) -> Structure {
     for child in boxes.children(table) {
         let Some(node) = boxes.get(child) else { continue };
         match node.kind {
-            BoxKind::TableCaption => if node.style.caption_side == CaptionSide::Bottom { st.bottom_caps.push(child) } else { st.top_caps.push(child) },
+            BoxKind::TableCaption => if boxes.style_by_id(node.style_id).caption_side == CaptionSide::Bottom { st.bottom_caps.push(child) } else { st.top_caps.push(child) },
             BoxKind::TableHeaderGroup => ordered.push((0u8, child)),
             BoxKind::TableFooterGroup => ordered.push((2u8, child)),
             BoxKind::TableRowGroup | BoxKind::TableRow => ordered.push((1u8, child)),
@@ -378,8 +379,9 @@ fn add_row_cells(boxes: &BoxTree, st: &mut Structure, occ: &mut Vec<Vec<bool>>, 
 #[rustfmt::skip]
 fn place_cell(boxes: &BoxTree, st: &mut Structure, occ: &mut Vec<Vec<bool>>, row: usize, id: BoxId) {
     let Some(node) = boxes.get(id) else { return };
-    let cs = usize::from(node.meta.col_span.max(1)).clamp(1, MAX_SPAN);
-    let rs = usize::from(node.meta.row_span.max(1)).clamp(1, MAX_SPAN);
+    let meta = boxes.meta_of(node);
+    let cs = usize::from(meta.col_span.max(1)).clamp(1, MAX_SPAN);
+    let rs = usize::from(meta.row_span.max(1)).clamp(1, MAX_SPAN);
     occ.resize_with(occ.len().max(row + rs), Vec::new);
     let limit = MAX_COLUMNS.saturating_sub(cs);
     let mut col = 0;
@@ -456,7 +458,7 @@ fn place_fragment(ctx: &mut Ctx<'_>, frag_id: FragmentId, r: PhysicalRect, paddi
     }
 }
 #[rustfmt::skip]
-fn style_of(boxes: &BoxTree, id: BoxId) -> Option<&BoxStyle> { boxes.get(id).map(|n| &n.style) }
+fn style_of(boxes: &BoxTree, id: BoxId) -> Option<&BoxStyle> { boxes.style(id) }
 #[rustfmt::skip]
 fn border_of(boxes: &BoxTree, id: Option<BoxId>) -> E4 { id.and_then(|id| style_of(boxes, id)).map_or([0.0; 4], |s| edges(s.border)) }
 #[rustfmt::skip]
@@ -498,7 +500,7 @@ mod tests {
         ConstraintSpace::for_viewport(800.0, 600.0, WritingMode::HorizontalTb, Direction::Ltr, false)
     }
     fn add(tree: &mut BoxTree, parent: Option<BoxId>, kind: BoxKind, style: BoxStyle) -> BoxId {
-        let id = tree.alloc_box(BoxNode::new(kind, None, style));
+        let id = tree.alloc_box_with_style(kind, None, style);
         if let Some(parent) = parent { tree.append_child(parent, id); }
         id
     }
@@ -506,8 +508,10 @@ mod tests {
         add(tree, Some(parent), BoxKind::TableRow, style)
     }
     fn cell(tree: &mut BoxTree, parent: BoxId, style: BoxStyle, cs: u16, rs: u16) -> BoxId {
-        let mut node = BoxNode::new(BoxKind::TableCell, None, style);
-        node.meta.col_span = cs; node.meta.row_span = rs;
+        let sid = tree.push_style(style);
+        let mid = tree.push_meta(crate::box_tree::BoxMetadata { col_span: cs, row_span: rs, ..Default::default() });
+        let mut node = BoxNode::new(BoxKind::TableCell, None, sid);
+        node.extra_idx = mid;
         let id = tree.alloc_box(node);
         tree.append_child(parent, id);
         id
