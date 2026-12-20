@@ -165,12 +165,17 @@ pub(crate) fn take_pending_completion(
 /// Throws an engine error at `instruction_pc` and unwinds to a handler.
 pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, error: JsError) -> OpResult {
     vm.pending_error = None;
+    if let Some(value) = vm.take_thrown_value(&error) {
+        vm.pending_throw = Some(value);
+        return propagate(vm, instruction_pc);
+    }
     vm.pending_throw = Some(make_error_value(vm, &error));
     propagate(vm, instruction_pc)
 }
 
 /// Throws an arbitrary JavaScript value at `instruction_pc`.
 pub(crate) fn raise_throw(vm: &mut Vm, instruction_pc: u32, value: Value) -> OpResult {
+    vm.clear_pending_thrown();
     vm.pending_error = None;
     vm.pending_throw = Some(value);
     propagate(vm, instruction_pc)
@@ -235,7 +240,9 @@ fn error_text_property(vm: &mut Vm, value: Value, name: &str) -> Option<String> 
 
 /// Converts an uncaught thrown value into a reportable error.
 pub(crate) fn thrown_to_error(vm: &mut Vm, value: Value) -> JsError {
-    if value.is_object()
+    let base = vm.enter_roots();
+    vm.root_temp(value);
+    let error = if value.is_object()
         && let Some(name) = error_text_property(vm, value, "name")
         && !name.is_empty()
     {
@@ -251,13 +258,16 @@ pub(crate) fn thrown_to_error(vm: &mut Vm, value: Value) -> JsError {
             _ => ErrorKind::Error,
         };
         let message = error_text_property(vm, value, "message").unwrap_or_default();
-        return JsError::new(kind, message);
-    }
-    if let Some(id) = value.as_string() {
+        JsError::new(kind, message)
+    } else if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
-        return JsError::new(ErrorKind::Error, text);
-    }
-    JsError::new(ErrorKind::Error, format!("uncaught exception: {value:?}"))
+        JsError::new(ErrorKind::Error, text)
+    } else {
+        JsError::new(ErrorKind::Error, format!("uncaught exception: {value:?}"))
+    };
+    vm.record_thrown_value(error.clone(), value);
+    vm.exit_roots(base);
+    error
 }
 
 pub(crate) fn throw_from_finally(vm: &mut Vm, instr_pc: u32, value: Value) -> OpResult {
@@ -289,6 +299,7 @@ pub(crate) fn fetch_error(vm: &mut Vm, chunk: ChunkId, _instr_pc: u32) {
     } else {
         "chunk is not resident"
     };
+    vm.clear_pending_thrown();
     vm.pending_throw = None;
     vm.pending_error = Some(JsError::new(ErrorKind::InternalError, message));
 }
@@ -321,4 +332,37 @@ pub(crate) fn pop_cold_frame(vm: &mut Vm, frame_index: usize, has_cold: bool, co
         *cold = CallFrameCold::new();
     }
     let _ = frame_index;
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::eval_fresh;
+
+    #[test]
+    fn string_coercion_throw_preserves_value_identity() {
+        let source = "(() => { const sentinel = { tag: 1 }; \
+            try { String({ toString() { throw sentinel; } }); } \
+            catch (e) { return e === sentinel; } return false; })()";
+        assert_eq!(eval_fresh(source).expect("string identity"), "true");
+    }
+
+    #[test]
+    fn callback_throw_preserves_custom_error_identity() {
+        let source = "(() => { class CustomErr extends Error {} \
+            const err = new CustomErr(\"x\"); \
+            try { [1].map(() => { throw err; }); } \
+            catch (e) { return e === err && e instanceof CustomErr; } \
+            return false; })()";
+        assert_eq!(eval_fresh(source).expect("callback identity"), "true");
+    }
+
+    #[test]
+    fn caught_throw_does_not_leak_into_later_rust_error() {
+        let source = "(() => { const sentinel = { tag: 1 }; \
+            try { String({ toString() { throw sentinel; } }); } catch (e) {} \
+            try { Object.keys(null); } catch (e) { \
+                return e instanceof TypeError && e !== sentinel && e.name === \"TypeError\"; \
+            } return false; })()";
+        assert_eq!(eval_fresh(source).expect("stale identity guard"), "true");
+    }
 }

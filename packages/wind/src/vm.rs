@@ -32,6 +32,11 @@ pub use property::{
 };
 pub use upvalue::OpenUpvalue;
 
+/// Returns whether `value` is callable through the canonical property helper.
+pub fn is_callable(vm: &Vm, value: Value) -> bool {
+    property::is_callable(vm, value)
+}
+
 use core::panic::AssertUnwindSafe;
 use rustc_hash::FxHashMap;
 
@@ -254,6 +259,8 @@ pub struct Vm {
     pub native_objects: Vec<Value>,
     pub pending_error: Option<JsError>,
     pub pending_throw: Option<Value>,
+    pub(crate) pending_thrown_value: Option<Value>,
+    pub(crate) pending_thrown_error: Option<JsError>,
     pub fuel: u64,
     pub tier_up: TierUpState,
     pub active_frames: u32,
@@ -293,6 +300,8 @@ impl Vm {
             native_objects: Vec::new(),
             pending_error: None,
             pending_throw: None,
+            pending_thrown_value: None,
+            pending_thrown_error: None,
             fuel: u64::MAX,
             tier_up: TierUpState::default(),
             active_frames: 0,
@@ -396,6 +405,9 @@ impl Vm {
                 let value = self.handle_stack[index];
                 self.heap.roots.push(value);
             }
+            if let Some(value) = self.pending_thrown_value {
+                self.heap.roots.push(value);
+            }
             if let Some(global) = self.global_object {
                 self.heap.roots.push(Value::from_object(global));
             }
@@ -446,6 +458,9 @@ impl Vm {
                 .map(|frame| Value::from_object(frame.closure)),
         );
         roots.extend_from_slice(&self.handle_stack);
+        if let Some(value) = self.pending_thrown_value {
+            roots.push(value);
+        }
         if let Some(global) = self.global_object {
             roots.push(Value::from_object(global));
         }
@@ -535,6 +550,7 @@ impl Vm {
         args: &[Value],
         host: &mut dyn HostHooks<Vm>,
     ) -> Result<Value, JsError> {
+        self.clear_pending_thrown();
         let base = self.enter_roots();
         self.root_temp(this);
         for &arg in args {
@@ -553,6 +569,7 @@ impl Vm {
         args: &[Value],
         host: &mut dyn HostHooks<Vm>,
     ) -> Result<Value, JsError> {
+        self.clear_pending_thrown();
         let base = self.enter_roots();
         self.root_temp(callee);
         self.root_temp(this);
@@ -561,16 +578,23 @@ impl Vm {
         }
         let outcome = call::call_value_inner(self, host, callee, this, args);
         self.exit_roots(base);
+        if outcome.is_ok() {
+            self.clear_pending_thrown();
+        }
         outcome
     }
 
     /// Runs the tier-up trampoline until the current entry completes.
     pub fn run_to_completion(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+        self.clear_pending_thrown();
         let mut guard = VmRunGuard::new(self);
         let run = std::panic::catch_unwind(AssertUnwindSafe(|| guard.run_loop(host)));
         match run {
             Ok(result) => {
                 guard.armed = false;
+                if result.is_ok() {
+                    guard.vm.clear_pending_thrown();
+                }
                 result
             }
             Err(payload) => {
@@ -596,6 +620,34 @@ impl Vm {
     pub(crate) fn clear_pending(&mut self) {
         self.pending_error = None;
         self.pending_throw = None;
+        self.clear_pending_thrown();
+    }
+
+    /// Records the JS value behind an error that crossed a Rust call boundary.
+    pub(crate) fn record_thrown_value(&mut self, error: JsError, value: Value) {
+        self.pending_thrown_error = Some(error);
+        self.pending_thrown_value = Some(value);
+    }
+
+    /// Takes the preserved thrown value when `error` is its converted form.
+    pub(crate) fn take_thrown_value(&mut self, error: &JsError) -> Option<Value> {
+        let matched = self
+            .pending_thrown_error
+            .as_ref()
+            .is_some_and(|pending| pending == error);
+        self.pending_thrown_error = None;
+        if matched {
+            self.pending_thrown_value.take()
+        } else {
+            self.pending_thrown_value = None;
+            None
+        }
+    }
+
+    /// Drops any JS thrown value preserved across a Rust call boundary.
+    pub(crate) fn clear_pending_thrown(&mut self) {
+        self.pending_thrown_error = None;
+        self.pending_thrown_value = None;
     }
 
     /// Takes the pending engine error, if any.
@@ -629,6 +681,7 @@ impl<'a> VmRunGuard<'a> {
             match self.vm.run_u32(host) {
                 RunStep::Return(value) => {
                     if let Some(error) = self.vm.pending_error.take() {
+                        self.vm.clear_pending_thrown();
                         self.vm.pending_throw = None;
                         return Err(error);
                     }
