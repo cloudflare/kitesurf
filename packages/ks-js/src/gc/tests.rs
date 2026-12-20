@@ -1,0 +1,407 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Unit tests for rooting, mark-sweep, ephemerons, weak refs, and gray graphs.
+
+use super::{collect, RootScope};
+use crate::heap::{
+    ClosureData, FinalizationRegistration, FinalizationRegistryData, Heap, ObjHeader, ObjectKind,
+    PromiseData, PromiseState, SlabClass, UpvalueCell, WeakMapData, WeakRefData, PAGE_GRANULES,
+};
+use crate::host::{HostHandle, HostHooks, NoopHostHooks};
+use crate::value::{ObjectId, Value};
+
+fn plain(kind: ObjectKind) -> ObjHeader {
+    ObjHeader::new(kind)
+}
+
+fn alloc_rooted(scope: &mut RootScope<'_>, class: SlabClass, header: ObjHeader) -> ObjectId {
+    let raw = scope.heap_mut().alloc_object(class, header);
+    scope.root_obj(raw)
+}
+
+fn alloc_rooted_standalone(heap: &mut Heap, header: ObjHeader) -> ObjectId {
+    let mut scope = RootScope::new(heap);
+    scope.heap_mut().alloc_object(SlabClass::Class0, header)
+}
+
+#[test]
+fn root_scope_pushes_and_pops_frames_on_drop() {
+    let mut heap = Heap::new();
+    assert!(heap.roots.is_empty());
+    {
+        let mut scope = RootScope::new(&mut heap);
+        assert_eq!(scope.depth(), 0);
+        let value = scope.root_val(Value::from_i32(4));
+        let object = {
+            let raw = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, plain(ObjectKind::Ordinary));
+            scope.root_obj(raw)
+        };
+        assert_eq!(object.raw(), PAGE_GRANULES);
+        assert_eq!(scope.depth(), 2);
+        let value_again = scope.root_val(value);
+        assert_eq!(value_again, Value::from_i32(4));
+        assert_eq!(scope.heap().roots.len(), 3);
+        let inner = RootScope::new(scope.heap_mut());
+        drop(inner);
+        assert_eq!(scope.depth(), 3);
+    }
+    assert!(heap.roots.is_empty());
+}
+
+#[test]
+fn unreachable_cycle_is_collected_and_rooted_objects_survive() {
+    let mut heap = Heap::new();
+    let (first, second) = {
+        let mut scope = RootScope::new(&mut heap);
+        let first = alloc_rooted(&mut scope, SlabClass::Class1, plain(ObjectKind::Ordinary));
+        let second = alloc_rooted(&mut scope, SlabClass::Class1, plain(ObjectKind::Ordinary));
+        assert!(
+            scope
+                .heap_mut()
+                .set_inline(first, 0, Value::from_object(second))
+        );
+        assert!(
+            scope
+                .heap_mut()
+                .set_inline(second, 0, Value::from_object(first))
+        );
+        (first, second)
+    };
+    let mut hooks = NoopHostHooks;
+    let mut stats = collect(&mut heap, &[], &mut hooks);
+    assert!(!heap.is_live(first));
+    assert!(!heap.is_live(second));
+    assert_eq!(stats.objects_freed, 2);
+    assert_eq!(stats.objects_live, 0);
+    assert_eq!(heap.live_bytes(), 0);
+    let (kept, dropped) = {
+        let mut scope = RootScope::new(&mut heap);
+        let kept = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let dropped = alloc_rooted(&mut scope, SlabClass::Class1, plain(ObjectKind::Ordinary));
+        (kept, dropped)
+    };
+    let root = Value::from_object(kept);
+    stats = collect(&mut heap, &[root], &mut hooks);
+    assert!(heap.is_live(kept));
+    assert!(!heap.is_live(dropped));
+    assert_eq!(stats.objects_freed, 1);
+    assert_eq!(stats.objects_live, 1);
+}
+
+#[test]
+fn strings_symbols_bigints_closures_and_upvalues_are_swept_and_marked() {
+    let mut heap = Heap::new();
+    let closure = heap.alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Closure));
+    heap.roots.push(Value::from_object(closure));
+    let keep_string = heap.alloc_latin1(b"keep");
+    heap.roots.push(Value::from_string(keep_string));
+    let dead_string = heap.alloc_latin1(b"dead");
+    let description = heap.alloc_latin1(b"symbol-description");
+    let symbol = heap.alloc_symbol(Some(description), false);
+    heap.roots.push(Value::from_symbol(symbol));
+    let bigint = heap.alloc_bigint(num_bigint::BigInt::from(7));
+    heap.roots.push(Value::from_bigint(bigint));
+    let upvalue_string = heap.alloc_latin1(b"captured");
+    let upvalue = heap.alloc_upvalue(UpvalueCell {
+        value: Value::from_string(upvalue_string),
+    });
+    let closure_index = heap.closures.alloc_raw(ClosureData {
+        chunk: None,
+        env: None,
+        upvalues: vec![upvalue],
+    });
+    let mut header = heap.header(closure);
+    header.payload = u64::from(closure_index);
+    heap.set_header(closure, &header);
+    let mut hooks = NoopHostHooks;
+    let stats = collect(&mut heap, &[], &mut hooks);
+    assert!(heap.strings.get(keep_string).is_some());
+    assert!(heap.strings.get(dead_string).is_none());
+    assert!(heap.strings.get(description).is_some());
+    assert!(heap.strings.get(upvalue_string).is_some());
+    assert!(heap.symbol(symbol).is_some());
+    assert!(heap.bigint(bigint).is_some());
+    assert!(heap.closures.get_raw(closure_index).is_some());
+    assert_eq!(stats.strings_freed, 1);
+    assert_eq!(stats.bigints_freed, 0);
+    assert_eq!(stats.closures_freed, 0);
+    while heap.roots.pop().is_some() {}
+    let stats = collect(&mut heap, &[], &mut hooks);
+    assert!(heap.strings.get(description).is_none());
+    assert!(heap.strings.get(upvalue_string).is_none());
+    assert!(heap.strings.get(keep_string).is_none());
+    assert!(heap.symbol(symbol).is_none());
+    assert!(heap.bigint(bigint).is_none());
+    assert!(heap.closures.get_raw(closure_index).is_none());
+    assert_eq!(stats.symbols_freed, 1);
+    assert_eq!(stats.bigints_freed, 1);
+    assert_eq!(stats.upvalues_freed, 1);
+    assert_eq!(stats.closures_freed, 1);
+    assert_eq!(stats.objects_freed, 1);
+}
+
+#[test]
+fn weak_map_ephemeron_keeps_value_only_while_key_is_marked() {
+    let mut heap = Heap::new();
+    let (map, key, value) = {
+        let mut scope = RootScope::new(&mut heap);
+        let key = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let value = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let map_raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData {
+            entries: vec![(Value::from_object(key), Value::from_object(value))],
+        });
+        let mut header = ObjHeader::new(ObjectKind::WeakMap);
+        header.payload = u64::from(map_raw);
+        let map = alloc_rooted(&mut scope, SlabClass::Class0, header);
+        (map, key, value)
+    };
+    let mut hooks = NoopHostHooks;
+    let map_root = Value::from_object(map);
+    let stats = collect(&mut heap, &[map_root], &mut hooks);
+    assert!(heap.is_live(map));
+    assert!(!heap.is_live(key));
+    assert!(!heap.is_live(value));
+    assert_eq!(stats.objects_freed, 2);
+    let (map, key, value) = {
+        let mut scope = RootScope::new(&mut heap);
+        let key = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let value = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let map_raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData {
+            entries: vec![(Value::from_object(key), Value::from_object(value))],
+        });
+        let mut header = ObjHeader::new(ObjectKind::WeakMap);
+        header.payload = u64::from(map_raw);
+        let map = alloc_rooted(&mut scope, SlabClass::Class0, header);
+        (map, key, value)
+    };
+    let roots = [Value::from_object(map), Value::from_object(key)];
+    collect(&mut heap, &roots, &mut hooks);
+    assert!(heap.is_live(map));
+    assert!(heap.is_live(key));
+    assert!(heap.is_live(value));
+    collect(&mut heap, &[Value::from_object(map)], &mut hooks);
+    assert!(heap.is_live(map));
+    assert!(!heap.is_live(key));
+    assert!(!heap.is_live(value));
+}
+
+#[test]
+fn weak_ref_clears_dead_target_and_respects_keep_during_job() {
+    let mut heap = Heap::new();
+    let (weak, target) = {
+        let mut scope = RootScope::new(&mut heap);
+        let target = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let raw = scope.heap_mut().weak_refs.alloc_raw(WeakRefData {
+            target: Some(Value::from_object(target)),
+        });
+        let mut header = ObjHeader::new(ObjectKind::WeakRef);
+        header.payload = u64::from(raw);
+        let weak = alloc_rooted(&mut scope, SlabClass::Class0, header);
+        (weak, target)
+    };
+    heap.keep_alive_until_job_end(Value::from_object(target));
+    let mut hooks = NoopHostHooks;
+    collect(&mut heap, &[Value::from_object(weak)], &mut hooks);
+    assert!(heap.is_live(target));
+    assert_eq!(
+        heap.weak_refs.get_raw(1).and_then(|data| data.target),
+        Some(Value::from_object(target))
+    );
+    heap.clear_keep_during_job();
+    collect(&mut heap, &[Value::from_object(weak)], &mut hooks);
+    assert!(!heap.is_live(target));
+    assert_eq!(heap.weak_refs.get_raw(1).and_then(|data| data.target), None);
+}
+
+#[test]
+fn finalization_registry_expires_dead_targets_and_queues_holdings() {
+    let mut heap = Heap::new();
+    let (registry, target, held) = {
+        let mut scope = RootScope::new(&mut heap);
+        let target = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let held = scope.heap_mut().alloc_latin1(b"held");
+        scope.root_val(Value::from_string(held));
+        let raw = scope
+            .heap_mut()
+            .finalization_registries
+            .alloc_raw(FinalizationRegistryData {
+                registrations: vec![FinalizationRegistration {
+                    target: Value::from_object(target),
+                    held: Value::from_string(held),
+                    unregister_token: Value::UNDEFINED,
+                }],
+            });
+        let mut header = ObjHeader::new(ObjectKind::FinalizationRegistry);
+        header.payload = u64::from(raw);
+        let registry = alloc_rooted(&mut scope, SlabClass::Class0, header);
+        (registry, target, held)
+    };
+    let mut hooks = NoopHostHooks;
+    collect(&mut heap, &[Value::from_object(registry)], &mut hooks);
+    assert!(!heap.is_live(target));
+    assert_eq!(heap.pending_finalizations, vec![Value::from_string(held)]);
+    assert!(heap.strings.get(held).is_some());
+    assert_eq!(
+        heap.finalization_registries
+            .get_raw(1)
+            .map(|r| r.registrations.len()),
+        Some(0)
+    );
+    let stats = collect(&mut heap, &[Value::from_object(registry)], &mut hooks);
+    assert_eq!(stats.strings_freed, 1);
+}
+
+#[test]
+fn host_objects_notify_hooks_when_swept() {
+    struct RecordingHooks {
+        swept: Vec<HostHandle>,
+    }
+    impl HostHooks<()> for RecordingHooks {
+        fn on_host_object_swept(&mut self, handle: HostHandle) {
+            self.swept.push(handle);
+        }
+    }
+    let mut heap = Heap::new();
+    let host = alloc_rooted_standalone(&mut heap, {
+        let mut header = ObjHeader::new(ObjectKind::Host);
+        header.payload = 42;
+        header
+    });
+    let mut hooks = RecordingHooks { swept: Vec::new() };
+    let stats = collect(&mut heap, &[], &mut hooks);
+    assert!(!heap.is_live(host));
+    assert_eq!(stats.objects_freed, 1);
+    assert_eq!(hooks.swept, vec![HostHandle::new(42)]);
+}
+
+#[test]
+fn gray_graph_exports_unrooted_cycle_edges_and_host_handles() {
+    let mut heap = Heap::new();
+    {
+        let mut scope = RootScope::new(&mut heap);
+        let rooted = alloc_rooted(&mut scope, SlabClass::Class1, plain(ObjectKind::Ordinary));
+        let gray_a = {
+            let raw = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class2, plain(ObjectKind::Ordinary));
+            scope.heap_mut().roots.push(Value::from_object(raw));
+            raw
+        };
+        let gray_b = {
+            let raw = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class2, plain(ObjectKind::Ordinary));
+            scope.heap_mut().roots.push(Value::from_object(raw));
+            raw
+        };
+        let mut host_header = ObjHeader::new(ObjectKind::Host);
+        host_header.payload = 77;
+        let host = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, host_header);
+        assert!(
+            scope
+                .heap_mut()
+                .set_inline(gray_a, 0, Value::from_object(gray_b))
+        );
+        assert!(
+            scope
+                .heap_mut()
+                .set_inline(gray_a, 1, Value::from_object(rooted))
+        );
+        assert!(
+            scope
+                .heap_mut()
+                .set_inline(gray_b, 0, Value::from_object(gray_a))
+        );
+        assert!(
+            scope
+                .heap_mut()
+                .set_inline(gray_b, 1, Value::from_object(host))
+        );
+        scope.heap_mut().roots.pop();
+        scope.heap_mut().roots.pop();
+        let snapshot = scope.heap().export_gray_graph(&[gray_a]);
+        assert_eq!(snapshot.gray_pins.len(), 1);
+        assert_eq!(snapshot.gray_pins[0], (u64::from(gray_a.raw()), 0));
+        assert_eq!(snapshot.edges.len(), 3);
+        assert_eq!(snapshot.edges[0], vec![1]);
+        assert_eq!(snapshot.edges[1], vec![0, 2]);
+        assert_eq!(snapshot.edges[2], Vec::<usize>::new());
+        assert_eq!(snapshot.owned[2], vec![77]);
+        assert!(snapshot.owned[0].is_empty());
+        let rooted_snapshot = scope.heap().export_gray_graph(&[rooted]);
+        assert!(rooted_snapshot.gray_pins.is_empty());
+        assert!(rooted_snapshot.edges.is_empty());
+        let (pins, edges, owned) = snapshot.into_parts();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(edges.len(), 3);
+        assert_eq!(owned[2], vec![77]);
+    }
+}
+
+#[test]
+fn promise_data_values_are_traced() {
+    let mut heap = Heap::new();
+    let (promise, reaction, result) = {
+        let mut scope = RootScope::new(&mut heap);
+        let reaction = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
+        let result = scope.heap_mut().alloc_latin1(b"promise-result");
+        scope.root_val(Value::from_string(result));
+        let raw = scope.heap_mut().promises.alloc_raw(PromiseData {
+            state: PromiseState::Fulfilled,
+            result: Value::from_string(result),
+            reactions: vec![reaction],
+        });
+        let mut header = ObjHeader::new(ObjectKind::Promise);
+        header.payload = u64::from(raw);
+        let promise = alloc_rooted(&mut scope, SlabClass::Class1, header);
+        (promise, reaction, result)
+    };
+    let mut hooks = NoopHostHooks;
+    collect(&mut heap, &[Value::from_object(promise)], &mut hooks);
+    assert!(heap.strings.get(result).is_some());
+    assert!(heap.is_live(reaction));
+    let stats = collect(&mut heap, &[], &mut hooks);
+    assert!(stats.strings_freed >= 1);
+    assert!(stats.objects_freed >= 2);
+}
+
+#[test]
+fn allocs_since_gc_resets_after_collection() {
+    let mut heap = Heap::new();
+    {
+        let mut scope = RootScope::new(&mut heap);
+        let raw = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, plain(ObjectKind::Ordinary));
+        scope.root_obj(raw);
+    }
+    let mut hooks = NoopHostHooks;
+    collect(&mut heap, &[], &mut hooks);
+    assert_eq!(heap.allocs_since_gc(), [0; 4]);
+}
+
+#[cfg(feature = "gc_zeal")]
+#[test]
+fn unrooted_handle_is_poisoned_by_gc_zeal_allocation() {
+    let mut heap = Heap::new();
+    let stale = {
+        let mut scope = RootScope::new(&mut heap);
+        let raw = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class2, plain(ObjectKind::Ordinary));
+        let id = scope.root_obj(raw);
+        assert!(scope.heap_mut().set_inline(id, 0, Value::from_i32(9)));
+        id
+    };
+    let fresh = heap.alloc_object(SlabClass::Class0, plain(ObjectKind::Ordinary));
+    assert!(heap.is_live(fresh));
+    assert!(!heap.is_live(stale));
+    assert_eq!(heap.get_inline(stale, 0), Some(Value::DEAD_POISON));
+    assert_eq!(heap.alloc_count(), 2);
+}

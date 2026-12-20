@@ -1,0 +1,613 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! JavaScript strings: static ASCII, Latin-1, UTF-16, slices, ropes, and cached hashes.
+
+use crate::heap::Arena;
+use crate::value::StringId;
+
+/// Total pre-allocated static string ids (`0` is empty, `1..=128` are ASCII bytes).
+pub const STATIC_STRING_COUNT: u32 = 129;
+const STATIC_LAST_ID: u32 = 128;
+const DYNAMIC_ID_OFFSET: u32 = 128;
+const FNV_OFFSET: u32 = 0x811C_9DC5;
+const FNV_PRIME: u32 = 0x0100_0193;
+
+const fn build_static_latin1() -> [u8; 128] {
+    let mut table = [0u8; 128];
+    let mut index = 0usize;
+    while index < 128 {
+        table[index] = index as u8;
+        index += 1;
+    }
+    table
+}
+
+const STATIC_LATIN1: [u8; 128] = build_static_latin1();
+
+/// Backing representation of one dynamic string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StringKind {
+    /// Latin-1 code units stored one byte each (`0x00..=0xFF`).
+    Latin1(Box<[u8]>),
+    /// UTF-16 code units, preserving lone surrogates losslessly.
+    Utf16(Box<[u16]>),
+    /// View into an already flattened parent string.
+    Slice {
+        parent: StringId,
+        start: u32,
+        len: u32,
+    },
+    /// Concatenation of two strings, flattened on demand.
+    Rope {
+        left: StringId,
+        right: StringId,
+        len: u32,
+        is_utf16: bool,
+    },
+}
+
+impl StringKind {
+    /// Returns the number of UTF-16 code units.
+    pub fn len(&self) -> u32 {
+        match self {
+            Self::Latin1(bytes) => bytes.len() as u32,
+            Self::Utf16(units) => units.len() as u32,
+            Self::Slice { len, .. } | Self::Rope { len, .. } => *len,
+        }
+    }
+
+    /// Returns `true` when the string is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Dynamic string payload with a lazily computed hash (`0` means uncomputed).
+#[derive(Clone, Debug)]
+pub struct JsStringData {
+    pub hash: u32,
+    pub kind: StringKind,
+}
+
+enum Pending {
+    None,
+    Slice(StringId),
+    Rope(StringId, StringId),
+}
+
+impl Pending {
+    fn children(&self) -> [Option<StringId>; 2] {
+        match self {
+            Self::None => [None, None],
+            Self::Slice(parent) => [Some(*parent), None],
+            Self::Rope(left, right) => [Some(*left), Some(*right)],
+        }
+    }
+}
+
+/// String storage owning static ASCII ids and GC-managed dynamic strings.
+#[derive(Debug, Default)]
+pub struct StringArena {
+    pub(crate) dynamic: Arena<JsStringData>,
+}
+
+impl StringArena {
+    /// Creates an empty string arena.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn raw(id: StringId) -> Option<u32> {
+        if id.is_gc_managed() {
+            Some(id.0 - DYNAMIC_ID_OFFSET)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn id_from_raw(raw: u32) -> StringId {
+        StringId(raw + DYNAMIC_ID_OFFSET)
+    }
+
+    /// Returns the dynamic payload for `id`.
+    #[inline]
+    pub fn get(&self, id: StringId) -> Option<&JsStringData> {
+        let raw = Self::raw(id)?;
+        self.dynamic.get_raw(raw)
+    }
+
+    fn get_mut(&mut self, id: StringId) -> Option<&mut JsStringData> {
+        let raw = Self::raw(id)?;
+        self.dynamic.get_raw_mut(raw)
+    }
+
+    fn alloc(&mut self, kind: StringKind) -> StringId {
+        let raw = self.dynamic.alloc_raw(JsStringData { hash: 0, kind });
+        Self::id_from_raw(raw)
+    }
+
+    fn static_latin1(id: StringId) -> Option<&'static [u8]> {
+        if id.0 > STATIC_LAST_ID {
+            return None;
+        }
+        if id.0 == 0 {
+            return Some(&STATIC_LATIN1[..0]);
+        }
+        let index = (id.0 - 1) as usize;
+        Some(&STATIC_LATIN1[index..=index])
+    }
+
+    /// Returns the length in UTF-16 code units.
+    pub fn len(&self, id: StringId) -> u32 {
+        if !id.is_gc_managed() {
+            return u32::from(id.0 != 0);
+        }
+        self.get(id).map(|data| data.kind.len()).unwrap_or(0)
+    }
+
+    /// Returns `true` when the string has zero code units.
+    pub fn is_empty(&self, id: StringId) -> bool {
+        self.len(id) == 0
+    }
+
+    /// Returns `true` when the string is represented as UTF-16.
+    pub fn is_utf16(&self, id: StringId) -> bool {
+        if !id.is_gc_managed() {
+            return false;
+        }
+        match self.get(id).map(|data| &data.kind) {
+            Some(StringKind::Utf16(_)) => true,
+            Some(StringKind::Slice { parent, .. }) => self.is_utf16(*parent),
+            Some(StringKind::Rope { is_utf16, .. }) => *is_utf16,
+            _ => false,
+        }
+    }
+
+    /// Interns Latin-1 code units, returning static ids for empty and single ASCII input.
+    pub fn intern_latin1(&mut self, bytes: &[u8]) -> StringId {
+        if bytes.is_empty() {
+            return StringId::EMPTY;
+        }
+        if bytes.len() == 1 && bytes[0] < 128 {
+            return StringId(u32::from(bytes[0]) + 1);
+        }
+        self.alloc(StringKind::Latin1(bytes.to_vec().into_boxed_slice()))
+    }
+
+    /// Interns UTF-16 code units, narrowing to Latin-1 when every unit fits.
+    pub fn intern_utf16(&mut self, units: &[u16]) -> StringId {
+        if units.is_empty() {
+            return StringId::EMPTY;
+        }
+        if units.len() == 1 && units[0] < 128 {
+            return StringId(u32::from(units[0]) + 1);
+        }
+        if units.iter().all(|&unit| unit <= 0xFF) {
+            let bytes: Vec<u8> = units.iter().map(|&unit| unit as u8).collect();
+            return self.intern_latin1(&bytes);
+        }
+        self.alloc(StringKind::Utf16(units.to_vec().into_boxed_slice()))
+    }
+
+    /// Interns a Rust UTF-8 string, preserving Latin-1 when every scalar fits.
+    pub fn intern_str(&mut self, text: &str) -> StringId {
+        if text.is_empty() {
+            return StringId::EMPTY;
+        }
+        if let Some(bytes) = latin1_from_str(text) {
+            return self.intern_latin1(&bytes);
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        self.alloc(StringKind::Utf16(units.into_boxed_slice()))
+    }
+
+    /// Creates a slice view of `parent`, clamping ranges to the parent length.
+    pub fn slice(&mut self, parent: StringId, start: u32, len: u32) -> StringId {
+        self.flatten(parent);
+        let parent_len = self.len(parent);
+        if start >= parent_len || len == 0 {
+            return StringId::EMPTY;
+        }
+        let clamped = len.min(parent_len - start);
+        if start == 0 && clamped == parent_len {
+            return parent;
+        }
+        self.alloc(StringKind::Slice {
+            parent,
+            start,
+            len: clamped,
+        })
+    }
+
+    /// Creates a rope concatenating `left` and `right`.
+    pub fn rope(&mut self, left: StringId, right: StringId) -> StringId {
+        let left_len = self.len(left);
+        let right_len = self.len(right);
+        if left_len == 0 {
+            return right;
+        }
+        if right_len == 0 {
+            return left;
+        }
+        let is_utf16 = self.is_utf16(left) || self.is_utf16(right);
+        self.alloc(StringKind::Rope {
+            left,
+            right,
+            len: left_len + right_len,
+            is_utf16,
+        })
+    }
+
+    fn pending_of(&self, id: StringId) -> Pending {
+        match self.get(id).map(|data| &data.kind) {
+            Some(StringKind::Slice { parent, .. }) => Pending::Slice(*parent),
+            Some(StringKind::Rope { left, right, .. }) => Pending::Rope(*left, *right),
+            _ => Pending::None,
+        }
+    }
+
+    /// Flattens a slice or rope in place, narrowing to Latin-1 whenever possible.
+    pub fn flatten(&mut self, id: StringId) {
+        if !id.is_gc_managed() || self.get(id).is_none() {
+            return;
+        }
+        let mut stack = vec![(id, false)];
+        while let Some((current, expanded)) = stack.pop() {
+            let pending = self.pending_of(current);
+            if matches!(pending, Pending::None) {
+                continue;
+            }
+            if !expanded {
+                stack.push((current, true));
+                for child in pending.children().into_iter().flatten() {
+                    stack.push((child, false));
+                }
+                continue;
+            }
+            let Some(kind) = self.materialize(current, &pending) else {
+                continue;
+            };
+            if let Some(data) = self.get_mut(current) {
+                data.kind = kind;
+                data.hash = 0;
+            }
+        }
+    }
+
+    fn materialize(&self, id: StringId, pending: &Pending) -> Option<StringKind> {
+        match pending {
+            Pending::None => None,
+            Pending::Slice(parent) => {
+                let start_len = match self.get(id).map(|data| &data.kind) {
+                    Some(StringKind::Slice { start, len, .. }) => (*start, *len),
+                    _ => return None,
+                };
+                let units = self.flat_units(*parent)?;
+                let start = (start_len.0 as usize).min(units.len());
+                let end = start.saturating_add(start_len.1 as usize).min(units.len());
+                Some(kind_from_units(&units[start..end]))
+            }
+            Pending::Rope(left, right) => {
+                let left_units = self.flat_units(*left)?;
+                let right_units = self.flat_units(*right)?;
+                let mut units = Vec::with_capacity(left_units.len() + right_units.len());
+                units.extend_from_slice(&left_units);
+                units.extend_from_slice(&right_units);
+                Some(kind_from_units(&units))
+            }
+        }
+    }
+
+    fn flat_units(&self, id: StringId) -> Option<Vec<u16>> {
+        if !id.is_gc_managed() {
+            return Some(static_units(id));
+        }
+        match self.get(id).map(|data| &data.kind)? {
+            StringKind::Latin1(bytes) => Some(bytes.iter().map(|&byte| u16::from(byte)).collect()),
+            StringKind::Utf16(units) => Some(units.to_vec()),
+            _ => Some(self.code_units(id)),
+        }
+    }
+
+    /// Resolves `id` into UTF-16 code units without mutating the arena.
+    pub fn code_units(&self, id: StringId) -> Vec<u16> {
+        let mut out = Vec::with_capacity(self.len(id) as usize);
+        let mut stack = vec![id];
+        while let Some(current) = stack.pop() {
+            if !current.is_gc_managed() {
+                out.extend(static_units(current));
+                continue;
+            }
+            let Some(data) = self.get(current) else {
+                continue;
+            };
+            match &data.kind {
+                StringKind::Latin1(bytes) => {
+                    out.extend(bytes.iter().map(|&byte| u16::from(byte)));
+                }
+                StringKind::Utf16(units) => out.extend_from_slice(units),
+                StringKind::Slice { parent, start, len } => {
+                    self.append_slice(&mut out, *parent, *start, *len);
+                }
+                StringKind::Rope { left, right, .. } => {
+                    stack.push(*right);
+                    stack.push(*left);
+                }
+            }
+        }
+        out
+    }
+
+    fn append_slice(&self, out: &mut Vec<u16>, parent: StringId, start: u32, len: u32) {
+        if !parent.is_gc_managed() {
+            let units = static_units(parent);
+            extend_slice(out, &units, start, len);
+            return;
+        }
+        match self.get(parent).map(|data| &data.kind) {
+            Some(StringKind::Latin1(bytes)) => {
+                let units: Vec<u16> = bytes.iter().map(|&byte| u16::from(byte)).collect();
+                extend_slice(out, &units, start, len);
+            }
+            Some(StringKind::Utf16(units)) => extend_slice(out, units, start, len),
+            _ => {
+                let units = self.code_units(parent);
+                extend_slice(out, &units, start, len);
+            }
+        }
+    }
+
+    /// Compares the string to a Rust `&str` by UTF-16 code units.
+    pub fn eq_str(&self, id: StringId, other: &str) -> bool {
+        let units = self.code_units(id);
+        let other_units: Vec<u16> = other.encode_utf16().collect();
+        units == other_units
+    }
+
+    /// Returns a lossy Rust string; lone surrogates become U+FFFD.
+    pub fn to_rust_string_lossy(&self, id: StringId) -> String {
+        String::from_utf16_lossy(&self.code_units(id))
+    }
+
+    /// Flattens `id` and returns its Latin-1 bytes when the string fits Latin-1.
+    pub fn as_latin1(&mut self, id: StringId) -> Option<&[u8]> {
+        if !id.is_gc_managed() {
+            return Self::static_latin1(id);
+        }
+        self.flatten(id);
+        match self.get(id).map(|data| &data.kind) {
+            Some(StringKind::Latin1(bytes)) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Returns the cached content hash, computing and caching it on first use.
+    pub fn hash_of(&mut self, id: StringId) -> u32 {
+        if !id.is_gc_managed() {
+            return hash_units(&static_units(id));
+        }
+        let cached = self.get(id).map(|data| data.hash).unwrap_or(0);
+        if cached != 0 {
+            return cached;
+        }
+        let hash = hash_units(&self.code_units(id));
+        if let Some(data) = self.get_mut(id) {
+            data.hash = hash;
+        }
+        hash
+    }
+
+    /// Returns the child string handles that must be traced by the GC.
+    pub(crate) fn children(&self, id: StringId) -> [Option<StringId>; 2] {
+        match self.pending_of(id) {
+            Pending::None => [None, None],
+            Pending::Slice(parent) => [Some(parent), None],
+            Pending::Rope(left, right) => [Some(left), Some(right)],
+        }
+    }
+
+    pub(crate) fn iter_dynamic(&self) -> impl Iterator<Item = (StringId, &JsStringData)> {
+        self.dynamic
+            .iter_live()
+            .map(|(raw, data)| (Self::id_from_raw(raw), data))
+    }
+
+    pub(crate) fn free_dynamic(&mut self, id: StringId) {
+        if let Some(raw) = Self::raw(id) {
+            self.dynamic.free_raw(raw);
+        }
+    }
+}
+
+fn extend_slice(out: &mut Vec<u16>, units: &[u16], start: u32, len: u32) {
+    let begin = (start as usize).min(units.len());
+    let end = begin.saturating_add(len as usize).min(units.len());
+    out.extend_from_slice(&units[begin..end]);
+}
+
+fn kind_from_units(units: &[u16]) -> StringKind {
+    if units.iter().all(|&unit| unit <= 0xFF) {
+        let bytes: Vec<u8> = units.iter().map(|&unit| unit as u8).collect();
+        return StringKind::Latin1(bytes.into_boxed_slice());
+    }
+    StringKind::Utf16(units.to_vec().into_boxed_slice())
+}
+
+fn static_units(id: StringId) -> Vec<u16> {
+    if id.0 == 0 || id.0 > STATIC_LAST_ID {
+        return Vec::new();
+    }
+    vec![(id.0 - 1) as u16]
+}
+
+fn latin1_from_str(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let code = ch as u32;
+        if code > 0xFF {
+            return None;
+        }
+        bytes.push(code as u8);
+    }
+    Some(bytes)
+}
+
+fn hash_units(units: &[u16]) -> u32 {
+    let mut hash = FNV_OFFSET;
+    for unit in units {
+        hash ^= u32::from(*unit & 0xFF);
+        hash = hash.wrapping_mul(FNV_PRIME);
+        hash ^= u32::from(*unit >> 8);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_strings_cover_empty_and_single_ascii_bytes() {
+        let mut arena = StringArena::new();
+        assert_eq!(arena.intern_latin1(b""), StringId::EMPTY);
+        assert_eq!(arena.intern_latin1(b"a"), StringId(98));
+        assert_eq!(arena.intern_latin1(&[0x00]), StringId(1));
+        assert_eq!(arena.intern_latin1(&[0x7F]), StringId(128));
+        assert_eq!(arena.intern_utf16(&[u16::from(b'Z')]), StringId(91));
+        assert_eq!(arena.len(StringId::EMPTY), 0);
+        assert_eq!(arena.len(StringId(98)), 1);
+        assert_eq!(arena.as_latin1(StringId(98)), Some(&b"a"[..]));
+        assert_eq!(arena.as_latin1(StringId::EMPTY), Some(&b""[..]));
+        assert_eq!(arena.code_units(StringId(98)), vec![u16::from(b'a')]);
+        assert_eq!(arena.iter_dynamic().count(), 0);
+    }
+
+    #[test]
+    fn latin1_is_preserved_end_to_end() {
+        let mut arena = StringArena::new();
+        let id = arena.intern_str("café");
+        assert!(!arena.is_utf16(id));
+        assert_eq!(arena.as_latin1(id), Some(&[0x63, 0x61, 0x66, 0xE9][..]));
+        assert_eq!(arena.as_latin1(id).map(|bytes| bytes[3]), Some(0xE9));
+        assert!(arena.eq_str(id, "café"));
+        assert_eq!(arena.to_rust_string_lossy(id), "café");
+        let utf16 = arena.intern_utf16(&[0x63, 0x61, 0x66, 0xE9]);
+        assert!(!arena.is_utf16(utf16));
+        assert!(arena.eq_str(utf16, "café"));
+    }
+
+    #[test]
+    fn utf16_strings_preserve_non_bmp_pairs() {
+        let mut arena = StringArena::new();
+        let id = arena.intern_str("a😀b");
+        assert!(arena.is_utf16(id));
+        assert_eq!(arena.len(id), 4);
+        assert_eq!(arena.code_units(id), vec![0x61, 0xD83D, 0xDE00, 0x62]);
+        assert!(arena.eq_str(id, "a😀b"));
+        assert_eq!(arena.as_latin1(id), None);
+        assert_eq!(arena.to_rust_string_lossy(id), "a😀b");
+    }
+
+    #[test]
+    fn lone_surrogates_survive_utf16_slicing_and_ropes() {
+        let mut arena = StringArena::new();
+        let units = [0xD800, 0x0041, 0xDC00];
+        let id = arena.intern_utf16(&units);
+        assert!(arena.is_utf16(id));
+        assert_eq!(arena.code_units(id), units);
+        let high = arena.slice(id, 0, 1);
+        assert_eq!(arena.code_units(high), vec![0xD800]);
+        let low = arena.slice(id, 2, 1);
+        assert_eq!(arena.code_units(low), vec![0xDC00]);
+        assert_eq!(arena.as_latin1(high), None);
+        assert!(!arena.eq_str(high, "\u{FFFD}"));
+        let rope = arena.rope(high, low);
+        assert!(arena.is_utf16(rope));
+        assert_eq!(arena.code_units(rope), vec![0xD800, 0xDC00]);
+        arena.flatten(rope);
+        assert_eq!(arena.code_units(rope), vec![0xD800, 0xDC00]);
+        assert!(matches!(
+            arena.get(rope).map(|data| &data.kind),
+            Some(StringKind::Utf16(_))
+        ));
+        assert_eq!(arena.to_rust_string_lossy(high), "\u{FFFD}");
+        assert_eq!(arena.to_rust_string_lossy(rope), "\u{10000}");
+    }
+
+    #[test]
+    fn slices_clamp_and_flatten_to_latin1() {
+        let mut arena = StringArena::new();
+        let base = arena.intern_latin1(b"hello world");
+        let cut = arena.slice(base, 6, 5);
+        assert_eq!(arena.len(cut), 5);
+        assert!(arena.eq_str(cut, "world"));
+        assert_eq!(arena.as_latin1(cut), Some(&b"world"[..]));
+        assert_eq!(arena.slice(base, 0, 11), base);
+        assert_eq!(arena.slice(base, 11, 4), StringId::EMPTY);
+        assert_eq!(arena.slice(base, 3, 0), StringId::EMPTY);
+        let clamped = arena.slice(base, 6, 100);
+        assert_eq!(arena.len(clamped), 5);
+        assert_eq!(arena.as_latin1(clamped), Some(&b"world"[..]));
+    }
+
+    #[test]
+    fn rope_concatenation_flattens_and_keeps_latin1() {
+        let mut arena = StringArena::new();
+        let left = arena.intern_latin1(b"ab");
+        let right_part = arena.intern_latin1(b"cd");
+        let ab = arena.rope(left, right_part);
+        assert_eq!(arena.len(ab), 4);
+        assert!(!arena.is_utf16(ab));
+        let sliced = arena.slice(ab, 1, 2);
+        assert!(arena.eq_str(sliced, "bc"));
+        assert_eq!(arena.as_latin1(ab), Some(&b"abcd"[..]));
+        let with_empty = arena.rope(StringId::EMPTY, ab);
+        assert_eq!(with_empty, ab);
+        let right = arena.rope(ab, StringId::EMPTY);
+        assert_eq!(right, ab);
+        let wide_tail = arena.intern_utf16(&[0x0100]);
+        let wide = arena.rope(ab, wide_tail);
+        assert!(arena.is_utf16(wide));
+        assert_eq!(arena.code_units(wide), vec![0x61, 0x62, 0x63, 0x64, 0x0100]);
+        let prefix = arena.slice(wide, 0, 2);
+        assert_eq!(arena.as_latin1(prefix), Some(&b"ab"[..]));
+    }
+
+    #[test]
+    fn hashes_are_nonzero_cached_and_content_stable() {
+        let mut arena = StringArena::new();
+        let first = arena.intern_latin1(b"abc");
+        let second = arena.intern_utf16(&[0x0100, 0x0101]);
+        let hash = arena.hash_of(first);
+        assert_ne!(hash, 0);
+        assert_eq!(arena.get(first).map(|data| data.hash), Some(hash));
+        assert_eq!(arena.hash_of(first), hash);
+        let second_hash = arena.hash_of(second);
+        assert_ne!(second_hash, 0);
+        assert_ne!(hash, second_hash);
+        let rope = arena.rope(first, second);
+        let rope_hash = arena.hash_of(rope);
+        assert_ne!(rope_hash, 0);
+        assert_eq!(arena.hash_of(rope), rope_hash);
+        arena.flatten(rope);
+        assert_eq!(arena.hash_of(rope), rope_hash);
+        assert_ne!(arena.hash_of(StringId::EMPTY), 0);
+    }
+
+    #[test]
+    fn string_children_report_parent_and_rope_edges() {
+        let mut arena = StringArena::new();
+        let base = arena.intern_latin1(b"abcdef");
+        let cut = arena.slice(base, 1, 2);
+        assert_eq!(arena.children(cut), [Some(base), None]);
+        let joined = arena.rope(base, cut);
+        assert_eq!(arena.children(joined), [Some(base), Some(cut)]);
+        assert_eq!(arena.children(base), [None, None]);
+        assert_eq!(arena.children(StringId(5)), [None, None]);
+    }
+}

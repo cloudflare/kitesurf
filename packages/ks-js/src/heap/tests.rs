@@ -1,0 +1,308 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Unit tests for slab allocation, element promotion, and heap arenas.
+
+use super::*;
+use crate::atom::Atom;
+use crate::gc::RootScope;
+use crate::host::HostHandle;
+use crate::shape::DictObject;
+use crate::value::{ShapeId, StringId, SymbolId, Value};
+
+fn class0_header() -> ObjHeader {
+    ObjHeader::new(ObjectKind::Ordinary)
+}
+
+#[test]
+fn slab_classes_sizes_and_inline_caps_match_the_contract() {
+    let expected = [
+        (SlabClass::Class0, 2, 32, 0),
+        (SlabClass::Class1, 3, 48, 2),
+        (SlabClass::Class2, 4, 64, 4),
+        (SlabClass::Class3, 6, 96, 8),
+    ];
+    for (class, granules, bytes, slots) in expected {
+        assert_eq!(class.granules_per_cell(), granules);
+        assert_eq!(class.cell_bytes(), bytes);
+        assert_eq!(class.inline_slots(), slots);
+        assert_eq!(SlabClass::from_u8(class as u8), Some(class));
+    }
+    assert_eq!(SlabClass::for_prop_count(0), SlabClass::Class0);
+    assert_eq!(SlabClass::for_prop_count(2), SlabClass::Class1);
+    assert_eq!(SlabClass::for_prop_count(3), SlabClass::Class2);
+    assert_eq!(SlabClass::for_prop_count(8), SlabClass::Class3);
+    assert_eq!(SlabClass::for_prop_count(64), SlabClass::Class3);
+    assert_eq!(SlabClass::from_u8(9), None);
+}
+
+#[test]
+fn header_roundtrips_through_granule_words() {
+    let mut heap = Heap::new();
+    let proto = {
+        let mut scope = RootScope::new(&mut heap);
+        let raw = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, class0_header());
+        scope.root_obj(raw)
+    };
+    let header = ObjHeader {
+        shape: heap
+            .shapes
+            .transition(ShapeId::EMPTY, Atom(4), Default::default()),
+        proto: Some(proto),
+        elements: Some(heap.alloc_elements(ElementsKind::PackedI32(vec![1, 2]))),
+        aux: 7,
+        payload: 0x1122_3344_5566_7788,
+        flags: FLAG_EXTENSIBLE | FLAG_CALLABLE,
+        kind: ObjectKind::Host,
+        inline_cap: 0,
+        aux_u32: 9,
+    };
+    let id = {
+        let mut scope = RootScope::new(&mut heap);
+        let raw = scope.heap_mut().alloc_object(SlabClass::Class0, header);
+        scope.root_obj(raw)
+    };
+    let decoded = heap.header(id);
+    assert_eq!(decoded.shape, header.shape);
+    assert_eq!(decoded.proto, Some(proto));
+    assert_eq!(decoded.elements, header.elements);
+    assert_eq!(decoded.aux, 7);
+    assert_eq!(decoded.payload, 0x1122_3344_5566_7788);
+    assert_eq!(decoded.kind, ObjectKind::Host);
+    assert_eq!(decoded.flags, FLAG_EXTENSIBLE | FLAG_CALLABLE);
+    assert_eq!(decoded.aux_u32, 9);
+    assert_eq!(decoded.host_handle(), HostHandle::new(0x5566_7788));
+    assert_eq!(heap.kind_of(id), ObjectKind::Host);
+    assert_eq!(heap.shape_of(id), header.shape);
+    assert_eq!(heap.proto_of(id), Some(proto));
+}
+
+#[test]
+fn all_four_classes_allocate_fixed_stride_cells() {
+    let mut heap = Heap::new();
+    let mut scope = RootScope::new(&mut heap);
+    let classes = [
+        (SlabClass::Class0, 0u8),
+        (SlabClass::Class1, 2),
+        (SlabClass::Class2, 4),
+        (SlabClass::Class3, 8),
+    ];
+    let mut ids = Vec::new();
+    for (class, slots) in classes {
+        let raw = scope
+            .heap_mut()
+            .alloc_object(class, ObjHeader::new(ObjectKind::Ordinary));
+        let id = scope.root_obj(raw);
+        assert_eq!(scope.heap().inline_cap(id), slots);
+        ids.push((id, class));
+    }
+    for &(id, class) in &ids {
+        let granule = id.raw() as usize;
+        let page = granule >> PAGE_SHIFT;
+        assert!(page >= 1);
+        assert_eq!(scope.heap().page_class[page], class as u8);
+        assert_eq!(
+            (granule - page * PAGE_GRANULES as usize) % class.granules_per_cell() as usize,
+            0
+        );
+    }
+    for index in 0..8u8 {
+        let id = ids[3].0;
+        assert!(
+            scope
+                .heap_mut()
+                .set_inline(id, index, Value::from_i32(i32::from(index)))
+        );
+        assert_eq!(
+            scope.heap().get_inline(id, index),
+            Some(Value::from_i32(i32::from(index)))
+        );
+    }
+    assert!(!scope.heap_mut().set_inline(ids[0].0, 0, Value::TRUE));
+    assert_eq!(scope.heap().get_inline(ids[0].0, 0), None);
+    assert_eq!(scope.heap().get_inline(ids[1].0, 2), None);
+}
+
+#[test]
+fn freed_cells_are_reused_and_non_zeal_slots_are_not_live() {
+    let mut heap = Heap::new();
+    let id = {
+        let mut scope = RootScope::new(&mut heap);
+        let raw = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class2, ObjHeader::new(ObjectKind::Ordinary));
+        let id = scope.root_obj(raw);
+        assert!(scope.heap_mut().set_inline(id, 0, Value::from_i32(9)));
+        id
+    };
+    let live_before = heap.live_bytes();
+    assert!(heap.is_live(id));
+    assert!(heap.release_object(id, false));
+    assert!(!heap.is_live(id));
+    assert_eq!(heap.kind_of(id), ObjectKind::Free);
+    assert_eq!(heap.live_bytes(), live_before - 64);
+    assert_eq!(heap.inline_cap(id), 4);
+    assert!(!heap.release_object(id, false));
+    let mut scope = RootScope::new(&mut heap);
+    let raw = scope
+        .heap_mut()
+        .alloc_object(SlabClass::Class2, ObjHeader::new(ObjectKind::Ordinary));
+    assert_eq!(raw, id);
+}
+
+#[test]
+fn gc_zeal_free_poisons_inline_slots() {
+    let mut heap = Heap::new();
+    let id = {
+        let mut scope = RootScope::new(&mut heap);
+        let raw = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class2, ObjHeader::new(ObjectKind::Ordinary));
+        let id = scope.root_obj(raw);
+        assert!(scope.heap_mut().set_inline(id, 0, Value::from_i32(5)));
+        id
+    };
+    assert!(heap.release_object(id, true));
+    assert_eq!(heap.get_inline(id, 0), Some(Value::DEAD_POISON));
+    assert_eq!(heap.kind_of(id), ObjectKind::Free);
+}
+
+#[test]
+fn elements_pack_i32_then_promote_to_f64_then_values() {
+    let mut arena = ElementsArena::new();
+    let id = arena.alloc(ElementsKind::PackedI32(vec![1, 2, 3]));
+    assert_eq!(arena.len(id), 3);
+    assert_eq!(arena.get_elem(id, 0), Some(Value::from_i32(1)));
+    assert!(arena.push(id, Value::from_i32(4)));
+    assert_eq!(arena.get_elem(id, 3), Some(Value::from_i32(4)));
+    assert!(arena.set_elem(id, 1, Value::from_f64(1.5)));
+    assert_eq!(arena.get_elem(id, 1), Some(Value::from_f64(1.5)));
+    assert!(matches!(arena.get(id), Some(ElementsKind::PackedF64(_))));
+    assert_eq!(arena.get_elem(id, 3), Some(Value::from_f64(4.0)));
+    assert!(arena.set_elem(id, 0, Value::from_i32(10)));
+    assert_eq!(arena.get_elem(id, 0), Some(Value::from_f64(10.0)));
+    assert!(arena.set_elem(id, 2, Value::from_string(StringId(200))));
+    assert!(matches!(arena.get(id), Some(ElementsKind::PackedValues(_))));
+    assert_eq!(
+        arena.get_elem(id, 2),
+        Some(Value::from_string(StringId(200)))
+    );
+    assert_eq!(arena.get_elem(id, 0), Some(Value::from_f64(10.0)));
+    assert_eq!(arena.get_elem(id, 7), None);
+    assert!(arena.set_elem(id, 6, Value::from_i32(6)));
+    assert_eq!(arena.get_elem(id, 5), Some(Value::EMPTY));
+    assert_eq!(arena.get_elem(id, 6), Some(Value::from_i32(6)));
+    assert!(arena.free(id).is_some());
+    assert_eq!(arena.live_len(), 0);
+    assert_eq!(arena.get_elem(id, 0), None);
+}
+
+#[test]
+fn elements_promotion_and_holes_and_sparse() {
+    let mut arena = ElementsArena::new();
+    let i32_id = arena.alloc(ElementsKind::PackedI32(vec![-1, 2]));
+    assert!(arena.promote_to_f64(i32_id));
+    assert!(matches!(
+        arena.get(i32_id),
+        Some(ElementsKind::PackedF64(_))
+    ));
+    assert!(arena.promote_to_values(i32_id));
+    assert!(matches!(
+        arena.get(i32_id),
+        Some(ElementsKind::PackedValues(_))
+    ));
+    let empty_id = arena.alloc(ElementsKind::Empty);
+    assert!(arena.set_elem(empty_id, 0, Value::from_i32(7)));
+    assert!(matches!(
+        arena.get(empty_id),
+        Some(ElementsKind::PackedI32(_))
+    ));
+    let holes = arena.alloc(ElementsKind::Empty);
+    assert!(arena.set_elem(holes, 2, Value::from_f64(2.5)));
+    assert_eq!(arena.get_elem(holes, 0), Some(Value::EMPTY));
+    assert_eq!(arena.get_elem(holes, 2), Some(Value::from_f64(2.5)));
+    assert!(matches!(
+        arena.get(holes),
+        Some(ElementsKind::PackedValues(_))
+    ));
+    let sparse_id = arena.alloc(ElementsKind::Sparse(SparseElements::default()));
+    assert!(arena.set_elem(sparse_id, 1000, Value::TRUE));
+    assert_eq!(arena.get_elem(sparse_id, 1000), Some(Value::TRUE));
+    assert_eq!(arena.get_elem(sparse_id, 1), None);
+    assert!(!arena.promote_to_f64(sparse_id));
+    assert!(!arena.promote_to_values(sparse_id));
+}
+
+#[test]
+fn arena_symbols_bigints_and_helpers_roundtrip() {
+    let mut heap = Heap::new();
+    let description = heap.alloc_latin1(b"tag");
+    let symbol = heap.alloc_symbol(Some(description), false);
+    assert_eq!(symbol, SymbolId(32));
+    assert!(symbol.is_gc_managed());
+    assert_eq!(
+        heap.symbol(symbol).map(|data| data.description),
+        Some(Some(description))
+    );
+    assert_eq!(heap.symbol(SymbolId(4)), None);
+    let bigint = heap.alloc_bigint(num_bigint::BigInt::from(123_456_789_012_345i64));
+    assert_eq!(
+        heap.bigint(bigint),
+        Some(&num_bigint::BigInt::from(123_456_789_012_345i64))
+    );
+    let closure = heap.alloc_closure(ClosureData::default());
+    assert_eq!(closure, 1);
+    let upvalue = heap.alloc_upvalue(UpvalueCell { value: Value::TRUE });
+    assert_eq!(upvalue.raw(), 1);
+    let dict = {
+        let mut d = DictObject::new();
+        d.insert(Atom(1), Default::default(), Value::TRUE, Value::UNDEFINED);
+        d
+    };
+    let dict_id = heap.alloc_dict(dict);
+    assert_eq!(heap.dicts.get_raw(dict_id.raw()).map(|d| d.len()), Some(1));
+    let overflow = heap.alloc_overflow(vec![Value::from_i32(1), Value::from_i32(2)]);
+    assert_eq!(
+        heap.overflows.get_raw(overflow.raw()).map(Vec::len),
+        Some(2)
+    );
+    let elements = heap.alloc_elements(ElementsKind::PackedI32(vec![3]));
+    assert_eq!(
+        heap.elements.get_elem(elements, 0),
+        Some(Value::from_i32(3))
+    );
+}
+
+#[test]
+fn strong_value_visitor_follows_header_elements_overflow_and_dict() {
+    let mut heap = Heap::new();
+    let mut scope = RootScope::new(&mut heap);
+    let child = {
+        let raw = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, class0_header());
+        scope.root_obj(raw)
+    };
+    let elements = scope
+        .heap_mut()
+        .alloc_elements(ElementsKind::PackedValues(vec![
+            Value::from_object(child),
+            Value::from_i32(4),
+        ]));
+    let mut header = ObjHeader::new(ObjectKind::Array);
+    header.elements = Some(elements);
+    let container = {
+        let raw = scope.heap_mut().alloc_object(SlabClass::Class2, header);
+        scope.root_obj(raw)
+    };
+    let mut seen = Vec::new();
+    scope
+        .heap()
+        .visit_strong_values(container, &mut |value| seen.push(value));
+    assert!(seen.contains(&Value::from_object(child)));
+    assert!(seen.contains(&Value::from_i32(4)));
+    assert_eq!(scope.heap().shapes.global_proto_epoch(), 0);
+}

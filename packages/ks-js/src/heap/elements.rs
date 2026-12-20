@@ -1,0 +1,276 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Indexed elements storage with unboxed numeric fast paths and promotion.
+
+use hashbrown::HashMap;
+use rustc_hash::FxBuildHasher;
+
+use super::arena::Arena;
+use crate::value::{ElementsId, Value};
+
+/// Sparse elements map keyed by array index.
+pub type SparseElements = HashMap<u32, Value, FxBuildHasher>;
+
+/// Indexed elements storage with unboxed numeric fast paths.
+#[derive(Clone, Debug)]
+pub enum ElementsKind {
+    /// No elements allocated.
+    Empty,
+    /// Dense unboxed `i32` elements.
+    PackedI32(Vec<i32>),
+    /// Dense unboxed `f64` elements.
+    PackedF64(Vec<f64>),
+    /// Dense boxed values; holes are `Value::EMPTY`.
+    PackedValues(Vec<Value>),
+    /// Sparse index-to-value map.
+    Sparse(SparseElements),
+}
+
+fn insert_value_at(data: &mut Vec<Value>, index: u32, value: Value) {
+    let position = index as usize;
+    if let Some(slot) = data.get_mut(position) {
+        *slot = value;
+        return;
+    }
+    data.resize(position, Value::EMPTY);
+    data.push(value);
+}
+
+fn convert_i32_to_f64(data: &[i32]) -> Vec<f64> {
+    data.iter().map(|&value| f64::from(value)).collect()
+}
+
+fn convert_i32_to_values(data: &[i32]) -> Vec<Value> {
+    data.iter().map(|&value| Value::from_i32(value)).collect()
+}
+
+fn convert_f64_to_values(data: &[f64]) -> Vec<Value> {
+    data.iter().map(|&value| Value::from_f64(value)).collect()
+}
+
+impl ElementsKind {
+    /// Returns the dense length or sparse entry count.
+    pub fn len(&self) -> u32 {
+        match self {
+            Self::Empty => 0,
+            Self::PackedI32(data) => data.len() as u32,
+            Self::PackedF64(data) => data.len() as u32,
+            Self::PackedValues(data) => data.len() as u32,
+            Self::Sparse(map) => map.len() as u32,
+        }
+    }
+
+    /// Returns `true` when no elements are present.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Reads the element at `index`.
+    pub fn get(&self, index: u32) -> Option<Value> {
+        match self {
+            Self::Empty => None,
+            Self::PackedI32(data) => data.get(index as usize).map(|&v| Value::from_i32(v)),
+            Self::PackedF64(data) => data.get(index as usize).map(|&v| Value::from_f64(v)),
+            Self::PackedValues(data) => data.get(index as usize).copied(),
+            Self::Sparse(map) => map.get(&index).copied(),
+        }
+    }
+
+    /// Writes an element, promoting the representation when needed.
+    pub fn set(&mut self, index: u32, value: Value) {
+        match self {
+            Self::Empty => self.set_from_empty(index, value),
+            Self::PackedI32(data) => {
+                if value.is_i32() && index as usize <= data.len() {
+                    Self::set_i32(data, index, value.as_i32_unchecked());
+                    return;
+                }
+                if value.is_number() && index as usize <= data.len() {
+                    let mut converted = convert_i32_to_f64(data);
+                    Self::set_f64(&mut converted, index, value.as_f64().unwrap_or(f64::NAN));
+                    *self = Self::PackedF64(converted);
+                    return;
+                }
+                let mut converted = convert_i32_to_values(data);
+                insert_value_at(&mut converted, index, value);
+                *self = Self::PackedValues(converted);
+            }
+            Self::PackedF64(data) => {
+                if value.is_number() && index as usize <= data.len() {
+                    Self::set_f64(data, index, value.as_f64().unwrap_or(f64::NAN));
+                    return;
+                }
+                let mut converted = convert_f64_to_values(data);
+                insert_value_at(&mut converted, index, value);
+                *self = Self::PackedValues(converted);
+            }
+            Self::PackedValues(data) => insert_value_at(data, index, value),
+            Self::Sparse(map) => {
+                map.insert(index, value);
+            }
+        }
+    }
+
+    fn set_i32(data: &mut Vec<i32>, index: u32, value: i32) {
+        let position = index as usize;
+        if position == data.len() {
+            data.push(value);
+        } else {
+            data[position] = value;
+        }
+    }
+
+    fn set_from_empty(&mut self, index: u32, value: Value) {
+        if value.is_i32() && index == 0 {
+            *self = Self::PackedI32(vec![value.as_i32_unchecked()]);
+            return;
+        }
+        let mut data = Vec::new();
+        insert_value_at(&mut data, index, value);
+        *self = Self::PackedValues(data);
+    }
+
+    fn set_f64(data: &mut Vec<f64>, index: u32, value: f64) {
+        let position = index as usize;
+        if position == data.len() {
+            data.push(value);
+        } else {
+            data[position] = value;
+        }
+    }
+
+    /// Promotes `PackedI32` to `PackedF64`, reporting whether the result is `PackedF64`.
+    pub fn promote_to_f64(&mut self) -> bool {
+        match self {
+            Self::PackedI32(data) => {
+                let converted = convert_i32_to_f64(data);
+                *self = Self::PackedF64(converted);
+                true
+            }
+            Self::PackedF64(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Promotes packed numeric storage to `PackedValues`.
+    pub fn promote_to_values(&mut self) -> bool {
+        match self {
+            Self::PackedI32(data) => {
+                let converted = convert_i32_to_values(data);
+                *self = Self::PackedValues(converted);
+                true
+            }
+            Self::PackedF64(data) => {
+                let converted = convert_f64_to_values(data);
+                *self = Self::PackedValues(converted);
+                true
+            }
+            Self::Empty => {
+                *self = Self::PackedValues(Vec::new());
+                true
+            }
+            Self::PackedValues(_) => true,
+            Self::Sparse(_) => false,
+        }
+    }
+
+    /// Calls `visit` for every GC-managed value stored in this elements kind.
+    pub(crate) fn for_each_value(&self, visit: &mut dyn FnMut(Value)) {
+        match self {
+            Self::PackedValues(values) => {
+                for &value in values {
+                    visit(value);
+                }
+            }
+            Self::Sparse(map) => {
+                for &value in map.values() {
+                    visit(value);
+                }
+            }
+            Self::Empty | Self::PackedI32(_) | Self::PackedF64(_) => {}
+        }
+    }
+}
+
+/// Arena of elements buffers indexed by one-based `ElementsId`.
+#[derive(Debug, Default)]
+pub struct ElementsArena {
+    slots: Arena<ElementsKind>,
+}
+
+impl ElementsArena {
+    /// Creates an empty elements arena.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Allocates an elements buffer.
+    pub fn alloc(&mut self, kind: ElementsKind) -> ElementsId {
+        ElementsId::new(self.slots.alloc_id(kind))
+    }
+
+    /// Borrows the elements buffer at `id`.
+    #[inline]
+    pub fn get(&self, id: ElementsId) -> Option<&ElementsKind> {
+        self.slots.get_raw(id.raw())
+    }
+
+    /// Mutably borrows the elements buffer at `id`.
+    #[inline]
+    pub fn get_mut(&mut self, id: ElementsId) -> Option<&mut ElementsKind> {
+        self.slots.get_raw_mut(id.raw())
+    }
+
+    /// Frees the elements buffer at `id`.
+    pub fn free(&mut self, id: ElementsId) -> Option<ElementsKind> {
+        self.slots.free_raw(id.raw())
+    }
+
+    /// Returns the number of live buffers.
+    pub fn live_len(&self) -> usize {
+        self.slots.live_len()
+    }
+
+    /// Reads an element from the buffer at `id`.
+    pub fn get_elem(&self, id: ElementsId, index: u32) -> Option<Value> {
+        self.get(id)?.get(index)
+    }
+
+    /// Writes an element into the buffer at `id`.
+    pub fn set_elem(&mut self, id: ElementsId, index: u32, value: Value) -> bool {
+        let Some(kind) = self.get_mut(id) else {
+            return false;
+        };
+        kind.set(index, value);
+        true
+    }
+
+    /// Pushes an element at the current dense length.
+    pub fn push(&mut self, id: ElementsId, value: Value) -> bool {
+        let Some(len) = self.get(id).map(ElementsKind::len) else {
+            return false;
+        };
+        self.set_elem(id, len, value)
+    }
+
+    /// Returns the length of the buffer at `id`.
+    pub fn len(&self, id: ElementsId) -> u32 {
+        self.get(id).map(ElementsKind::len).unwrap_or(0)
+    }
+
+    /// Promotes the buffer at `id` to `PackedF64` when possible.
+    pub fn promote_to_f64(&mut self, id: ElementsId) -> bool {
+        self.get_mut(id)
+            .map(ElementsKind::promote_to_f64)
+            .unwrap_or(false)
+    }
+
+    /// Promotes the buffer at `id` to `PackedValues` when possible.
+    pub fn promote_to_values(&mut self, id: ElementsId) -> bool {
+        self.get_mut(id)
+            .map(ElementsKind::promote_to_values)
+            .unwrap_or(false)
+    }
+}

@@ -1,0 +1,86 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:executors.bzl", "RUST")
+load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
+
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//:__pkg__"],
+)
+
+cargo_toml_env_vars(
+    name = "cargo_env",
+    src = "Cargo.toml",
+)
+
+rust_library(
+    name = "ks_js",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_features = ["annex-b"],
+    crate_name = "ks_js",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env_files = [":cargo_env"],
+    deps = all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "ks_js_test",
+    size = "medium",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_features = ["annex-b"],
+    crate_name = "ks_js",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    exec_properties = RUST,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env_files = [":cargo_env"],
+    deps = all_crate_deps(normal = True, normal_dev = True),
+)
+
+rust_test(
+    name = "ks_js_gc_zeal_test",
+    size = "medium",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_features = ["annex-b", "gc_zeal"],
+    crate_name = "ks_js",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    exec_properties = RUST,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env_files = [":cargo_env"],
+    deps = all_crate_deps(normal = True, normal_dev = True),
+)
+
+rust_nesting_test(
+    name = "nesting_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_comments_test(
+    name = "comments_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_lint_tests(
+    targets = [
+        "ks_js",
+        "ks_js_gc_zeal_test",
+        "ks_js_test",
+    ],
+)

@@ -6,4 +6,24 @@
 
 pub mod atom;
 pub mod error;
+pub mod gc;
+pub mod heap;
+pub mod host;
 pub mod parser;
+pub mod shape;
+pub mod string;
+pub mod value;
+
+pub use atom::{Atom, AtomTable};
+pub use error::{ErrorKind, JsError, Span};
+pub use gc::{collect, GcStats, GrayGraphSnapshot, RootScope, RootStack};
+pub use heap::{
+    Arena, ElementsArena, ElementsKind, Heap, ObjHeader, ObjectKind, SlabClass, SparseElements,
+};
+pub use host::{CodeStore, HostHandle, HostHooks, NoopHostHooks, PropDesc, RejectionOp};
+pub use shape::{DictEntry, DictObject, PropSlot, PropertyFlags, Shape, ShapeTable};
+pub use string::{JsStringData, StringArena, StringKind};
+pub use value::{
+    BigIntId, ChunkId, DictId, ElementsId, ObjectId, OverflowId, ShapeId, StringId, SymbolId,
+    UpvalId, Value,
+};

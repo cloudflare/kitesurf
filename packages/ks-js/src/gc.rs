@@ -1,0 +1,699 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Non-moving mark-sweep collector, `RootScope`, ephemerons, and gray-graph export.
+
+use hashbrown::HashMap;
+use rustc_hash::FxBuildHasher;
+
+use crate::heap::{
+    payload_index, Arena, Heap, ObjectKind, ObjHeader, SlabClass, PAGE_GRANULES, PAGE_SHIFT,
+};
+use crate::host::HostHooks;
+use crate::value::{ObjectId, StringId, SymbolId, Value};
+
+/// Stack of GC roots with frame markers for RAII scopes.
+#[derive(Debug, Default)]
+pub struct RootStack {
+    values: Vec<Value>,
+    frames: Vec<usize>,
+}
+
+impl RootStack {
+    /// Creates an empty root stack.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of rooted values.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Returns `true` when no values are rooted.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Returns the rooted values in push order.
+    #[inline]
+    pub fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// Pushes a rooted value.
+    #[inline]
+    pub fn push(&mut self, value: Value) {
+        self.values.push(value);
+    }
+
+    /// Pops the most recently rooted value.
+    #[inline]
+    pub fn pop(&mut self) -> Option<Value> {
+        self.values.pop()
+    }
+
+    /// Records a new root frame and returns its base depth.
+    pub fn push_frame(&mut self) -> usize {
+        let base = self.values.len();
+        self.frames.push(base);
+        base
+    }
+
+    /// Pops a root frame back to `base`.
+    pub fn pop_frame(&mut self, base: usize) {
+        if self.frames.last() == Some(&base) {
+            self.frames.pop();
+        }
+        self.values.truncate(base);
+    }
+}
+
+/// RAII guard that roots values until it is dropped.
+pub struct RootScope<'a> {
+    heap: &'a mut Heap,
+    base: usize,
+}
+
+impl<'a> RootScope<'a> {
+    /// Opens a root scope on `heap`.
+    pub fn new(heap: &'a mut Heap) -> Self {
+        let base = heap.roots.push_frame();
+        Self { heap, base }
+    }
+
+    /// Roots `value` and returns it.
+    #[inline]
+    pub fn root_val(&mut self, value: Value) -> Value {
+        self.heap.roots.push(value);
+        value
+    }
+
+    /// Roots `id` and returns it.
+    #[inline]
+    pub fn root_obj(&mut self, id: ObjectId) -> ObjectId {
+        self.heap.roots.push(Value::from_object(id));
+        id
+    }
+
+    /// Returns the number of values rooted by this scope.
+    #[inline]
+    pub fn depth(&self) -> usize {
+        self.heap.roots.len().saturating_sub(self.base)
+    }
+
+    /// Borrows the guarded heap.
+    #[inline]
+    pub fn heap(&self) -> &Heap {
+        self.heap
+    }
+
+    /// Mutably borrows the guarded heap.
+    #[inline]
+    pub fn heap_mut(&mut self) -> &mut Heap {
+        self.heap
+    }
+}
+
+impl Drop for RootScope<'_> {
+    fn drop(&mut self) {
+        self.heap.roots.pop_frame(self.base);
+    }
+}
+
+/// Summary of one mark-sweep collection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GcStats {
+    /// Live object cells remaining after sweep.
+    pub objects_live: usize,
+    /// Object cells returned to free lists.
+    pub objects_freed: usize,
+    /// Dynamic strings freed.
+    pub strings_freed: usize,
+    /// Dynamic symbols freed.
+    pub symbols_freed: usize,
+    /// BigInts freed.
+    pub bigints_freed: usize,
+    /// Upvalue cells freed.
+    pub upvalues_freed: usize,
+    /// Closure data slots freed.
+    pub closures_freed: usize,
+    /// Total cells and slots freed.
+    pub total_freed: usize,
+    /// Live object cell bytes after sweep.
+    pub live_bytes: usize,
+}
+
+/// Strong-edge snapshot matching `packages/core/src/js/boa_cc_graph.rs::condense`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GrayGraphSnapshot {
+    /// External pin id mapped to its local node index.
+    pub gray_pins: Vec<(u64, usize)>,
+    /// Per-node strong edges to unmarked object nodes.
+    pub edges: Vec<Vec<usize>>,
+    /// Per-node owned V8 host handle values.
+    pub owned: Vec<Vec<u64>>,
+}
+
+/// Tuple of `(gray_pins, edges, owned)` accepted by the cycle collector's `condense`.
+pub type GrayGraphParts = (Vec<(u64, usize)>, Vec<Vec<usize>>, Vec<Vec<u64>>);
+
+impl GrayGraphSnapshot {
+    /// Splits the snapshot into the argument tuple accepted by `condense`.
+    pub fn into_parts(self) -> GrayGraphParts {
+        (self.gray_pins, self.edges, self.owned)
+    }
+}
+
+struct BitSet {
+    words: Vec<u64>,
+}
+
+impl BitSet {
+    fn new(len: usize) -> Self {
+        Self {
+            words: vec![0; len.div_ceil(64)],
+        }
+    }
+
+    fn test(&self, index: u32) -> bool {
+        let word = self.words.get((index >> 6) as usize).copied().unwrap_or(0);
+        (word >> (index & 63)) & 1 != 0
+    }
+
+    fn set(&mut self, index: u32) -> bool {
+        let word = (index >> 6) as usize;
+        let mask = 1u64 << (index & 63);
+        let Some(slot) = self.words.get_mut(word) else {
+            return false;
+        };
+        if *slot & mask != 0 {
+            return false;
+        }
+        *slot |= mask;
+        true
+    }
+}
+
+struct Marks {
+    objects: BitSet,
+    strings: BitSet,
+    symbols: BitSet,
+    bigints: BitSet,
+    upvalues: BitSet,
+    closures: BitSet,
+}
+
+impl Marks {
+    fn new(heap: &Heap) -> Self {
+        Self {
+            objects: BitSet::new(heap.cells.len()),
+            strings: BitSet::new(heap.strings.dynamic.slots_len() as usize),
+            symbols: BitSet::new(heap.symbols.slots_len() as usize),
+            bigints: BitSet::new(heap.bigints.slots_len() as usize),
+            upvalues: BitSet::new(heap.upvalues.slots_len() as usize),
+            closures: BitSet::new(heap.closures.slots_len() as usize),
+        }
+    }
+}
+
+#[derive(Default)]
+struct MarkWork {
+    ephemerons: Vec<u32>,
+}
+
+/// Runs a full stop-the-world mark-sweep collection.
+pub fn collect<V>(heap: &mut Heap, extra_roots: &[Value], host: &mut dyn HostHooks<V>) -> GcStats {
+    let mut marks = Marks::new(heap);
+    let mut work: Vec<Value> = Vec::new();
+    work.extend_from_slice(heap.roots.values());
+    work.extend_from_slice(extra_roots);
+    work.extend_from_slice(&heap.keep_during_job);
+    let mut context = MarkWork::default();
+    drain_worklist(heap, &mut marks, &mut work, &mut context);
+    process_ephemerons(heap, &mut marks, &mut work, &mut context);
+    clear_weak_refs(heap, &marks);
+    expire_finalization_registries(heap, &marks);
+    let mut stats = GcStats::default();
+    let poison = cfg!(feature = "gc_zeal");
+    sweep_objects(heap, &marks, host, &mut stats, poison);
+    stats.strings_freed = sweep_strings(heap, &marks);
+    stats.symbols_freed = sweep_arena(&mut heap.symbols, &marks.symbols);
+    stats.bigints_freed = sweep_arena(&mut heap.bigints, &marks.bigints);
+    stats.upvalues_freed = sweep_arena(&mut heap.upvalues, &marks.upvalues);
+    stats.closures_freed = sweep_arena(&mut heap.closures, &marks.closures);
+    stats.total_freed = stats.objects_freed
+        + stats.strings_freed
+        + stats.symbols_freed
+        + stats.bigints_freed
+        + stats.upvalues_freed
+        + stats.closures_freed;
+    heap.record_gc();
+    for count in &mut heap.allocs_since_gc {
+        *count = 0;
+    }
+    stats.live_bytes = heap.live_bytes();
+    stats
+}
+
+fn drain_worklist(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, context: &mut MarkWork) {
+    while let Some(value) = work.pop() {
+        mark_one(heap, marks, work, context, value);
+    }
+}
+
+fn mark_one(
+    heap: &Heap,
+    marks: &mut Marks,
+    work: &mut Vec<Value>,
+    context: &mut MarkWork,
+    value: Value,
+) {
+    if value.is_string() {
+        mark_string(heap, marks, work, value);
+        return;
+    }
+    if value.is_symbol() {
+        mark_symbol(heap, marks, work, value);
+        return;
+    }
+    if value.is_bigint() {
+        if let Some(id) = value.as_bigint() {
+            marks.bigints.set(id.raw());
+        }
+        return;
+    }
+    if value.is_object() {
+        mark_object(heap, marks, work, context, value);
+    }
+}
+
+fn mark_string(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, value: Value) {
+    let Some(id) = value.as_string() else {
+        return;
+    };
+    if !id.is_gc_managed() {
+        return;
+    }
+    if !marks.strings.set(id.0 - (StringId::FIRST_DYNAMIC - 1)) {
+        return;
+    }
+    for child in heap.strings.children(id).into_iter().flatten() {
+        work.push(Value::from_string(child));
+    }
+}
+
+fn mark_symbol(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, value: Value) {
+    let Some(id) = value.as_symbol() else {
+        return;
+    };
+    if !id.is_gc_managed() {
+        return;
+    }
+    let raw = id.0 - (SymbolId::WELL_KNOWN_COUNT - 1);
+    if !marks.symbols.set(raw) {
+        return;
+    }
+    if let Some(data) = heap.symbols.get_raw(raw)
+        && let Some(description) = data.description
+    {
+        work.push(Value::from_string(description));
+    }
+}
+
+fn mark_object(
+    heap: &Heap,
+    marks: &mut Marks,
+    work: &mut Vec<Value>,
+    context: &mut MarkWork,
+    value: Value,
+) {
+    let Some(id) = value.as_object() else {
+        return;
+    };
+    let raw = id.raw();
+    if raw as usize >= heap.cells.len() || heap.class_of_granule(raw).is_none() {
+        return;
+    }
+    let header = heap.header(id);
+    if header.kind == ObjectKind::Free || !marks.objects.set(raw) {
+        return;
+    }
+    mark_closure(heap, marks, work, &header);
+    if header.kind == ObjectKind::WeakMap {
+        context.ephemerons.push(payload_index(&header));
+    }
+    heap.visit_strong_values(id, &mut |child| {
+        if child.is_gc_managed() {
+            work.push(child);
+        }
+    });
+}
+
+fn mark_closure(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, header: &ObjHeader) {
+    if header.kind != ObjectKind::Closure {
+        return;
+    }
+    let index = payload_index(header);
+    if !marks.closures.set(index) {
+        return;
+    }
+    let Some(closure) = heap.closures.get_raw(index) else {
+        return;
+    };
+    for &upvalue in &closure.upvalues {
+        if !marks.upvalues.set(upvalue.raw()) {
+            continue;
+        }
+        if let Some(cell) = heap.upvalues.get_raw(upvalue.raw())
+            && cell.value.is_gc_managed()
+        {
+            work.push(cell.value);
+        }
+    }
+}
+
+fn is_marked_value(marks: &Marks, value: Value) -> bool {
+    if !value.is_gc_managed() {
+        return true;
+    }
+    if let Some(id) = value.as_string() {
+        return !id.is_gc_managed() || marks.strings.test(id.0 - (StringId::FIRST_DYNAMIC - 1));
+    }
+    if let Some(id) = value.as_symbol() {
+        return !id.is_gc_managed() || marks.symbols.test(id.0 - (SymbolId::WELL_KNOWN_COUNT - 1));
+    }
+    if let Some(id) = value.as_bigint() {
+        return marks.bigints.test(id.raw());
+    }
+    if let Some(id) = value.as_object() {
+        return marks.objects.test(id.raw());
+    }
+    false
+}
+
+fn process_ephemerons(
+    heap: &Heap,
+    marks: &mut Marks,
+    work: &mut Vec<Value>,
+    context: &mut MarkWork,
+) {
+    loop {
+        let maps = context.ephemerons.clone();
+        for raw in maps {
+            mark_ephemeron_map(heap, marks, work, raw);
+        }
+        if work.is_empty() {
+            break;
+        }
+        drain_worklist(heap, marks, work, context);
+    }
+}
+
+fn mark_ephemeron_map(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, raw: u32) {
+    let Some(data) = heap.weak_maps.get_raw(raw) else {
+        return;
+    };
+    for &(key, value) in &data.entries {
+        if !is_marked_value(marks, key) || is_marked_value(marks, value) {
+            continue;
+        }
+        if value.is_gc_managed() {
+            work.push(value);
+        }
+    }
+}
+
+fn clear_weak_refs(heap: &mut Heap, marks: &Marks) {
+    for (_, data) in heap.weak_refs.iter_live_mut() {
+        if let Some(target) = data.target
+            && !is_marked_value(marks, target)
+        {
+            data.target = None;
+        }
+    }
+}
+
+fn expire_finalization_registries(heap: &mut Heap, marks: &Marks) -> usize {
+    let mut expired = Vec::new();
+    for (_, registry) in heap.finalization_registries.iter_live_mut() {
+        registry.registrations.retain(|registration| {
+            if is_marked_value(marks, registration.target) {
+                return true;
+            }
+            expired.push(registration.held);
+            false
+        });
+    }
+    let count = expired.len();
+    heap.pending_finalizations.extend(expired);
+    count
+}
+
+fn sweep_objects<V>(
+    heap: &mut Heap,
+    marks: &Marks,
+    host: &mut dyn HostHooks<V>,
+    stats: &mut GcStats,
+    poison: bool,
+) {
+    let page_count = heap.page_class.len();
+    for page in 1..page_count {
+        let Some(class) = SlabClass::from_u8(heap.page_class[page]) else {
+            continue;
+        };
+        let stride = class.granules_per_cell();
+        let page_start = (page as u32) << PAGE_SHIFT;
+        let page_end = page_start + PAGE_GRANULES;
+        let mut granule = page_start;
+        while granule + stride <= page_end {
+            sweep_cell(heap, marks, host, stats, poison, granule);
+            granule += stride;
+        }
+    }
+}
+
+fn sweep_cell<V>(
+    heap: &mut Heap,
+    marks: &Marks,
+    host: &mut dyn HostHooks<V>,
+    stats: &mut GcStats,
+    poison: bool,
+    granule: u32,
+) {
+    let word3 = heap.get_word(granule, 3);
+    let kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
+    if kind == ObjectKind::Free {
+        return;
+    }
+    if marks.objects.test(granule) {
+        stats.objects_live += 1;
+        return;
+    }
+    let Some(id) = ObjectId::from_raw(granule) else {
+        return;
+    };
+    let header = heap.header(id);
+    free_owned_resources(heap, &header);
+    if header.kind == ObjectKind::Host {
+        host.on_host_object_swept(header.host_handle());
+    }
+    if heap.release_object(id, poison) {
+        stats.objects_freed += 1;
+    }
+}
+
+fn free_owned_resources(heap: &mut Heap, header: &ObjHeader) {
+    if let Some(elements) = header.elements {
+        heap.elements.free(elements);
+    }
+    if let Some(dict) = heap.dict_of(header) {
+        heap.dicts.free_raw(dict.raw());
+    } else if let Some(overflow) = heap.overflow_of(header) {
+        heap.overflows.free_raw(overflow.raw());
+    }
+    let index = payload_index(header);
+    match header.kind {
+        ObjectKind::ArrayBuffer => {
+            heap.array_buffers.free_raw(index);
+        }
+        ObjectKind::TypedArray => {
+            heap.typed_arrays.free_raw(index);
+        }
+        ObjectKind::Map => {
+            heap.maps.free_raw(index);
+        }
+        ObjectKind::Set => {
+            heap.sets.free_raw(index);
+        }
+        ObjectKind::WeakMap => {
+            heap.weak_maps.free_raw(index);
+        }
+        ObjectKind::WeakSet => {
+            heap.weak_sets.free_raw(index);
+        }
+        ObjectKind::WeakRef => {
+            heap.weak_refs.free_raw(index);
+        }
+        ObjectKind::FinalizationRegistry => {
+            heap.finalization_registries.free_raw(index);
+        }
+        ObjectKind::Proxy => {
+            heap.proxies.free_raw(index);
+        }
+        ObjectKind::RegExp => {
+            heap.regexps.free_raw(index);
+        }
+        ObjectKind::Promise => {
+            heap.promises.free_raw(index);
+        }
+        ObjectKind::Generator => {
+            heap.generators.free_raw(index);
+        }
+        _ => {}
+    }
+}
+
+fn sweep_strings(heap: &mut Heap, marks: &Marks) -> usize {
+    let doomed: Vec<StringId> = heap
+        .strings
+        .iter_dynamic()
+        .filter(|(id, _)| !marks.strings.test(id.0 - (StringId::FIRST_DYNAMIC - 1)))
+        .map(|(id, _)| id)
+        .collect();
+    for id in &doomed {
+        heap.strings.free_dynamic(*id);
+    }
+    doomed.len()
+}
+
+fn sweep_arena<T>(arena: &mut Arena<T>, marks: &BitSet) -> usize {
+    let doomed: Vec<u32> = arena
+        .iter_live()
+        .filter(|(raw, _)| !marks.test(*raw))
+        .map(|(raw, _)| raw)
+        .collect();
+    for raw in &doomed {
+        arena.free_raw(*raw);
+    }
+    doomed.len()
+}
+
+impl Heap {
+    /// Exports strong edges from `external_roots` that no heap root already marks.
+    pub fn export_gray_graph(&self, external_roots: &[ObjectId]) -> GrayGraphSnapshot {
+        let mut strong = BitSet::new(self.cells.len());
+        let mut roots: Vec<Value> = self.roots.values().to_vec();
+        roots.extend_from_slice(&self.keep_during_job);
+        mark_gray_roots(self, &mut strong, &roots);
+        let mut builder = GrayBuilder::new();
+        for &pin in external_roots {
+            if !self.is_live(pin) || strong.test(pin.raw()) {
+                continue;
+            }
+            let start = builder.intern(pin);
+            builder.gray_pins.push((u64::from(pin.raw()), start));
+            builder.drain(self, &strong);
+        }
+        builder.finish()
+    }
+}
+
+fn mark_gray_roots(heap: &Heap, marks: &mut BitSet, roots: &[Value]) {
+    let mut stack: Vec<ObjectId> = Vec::new();
+    for &value in roots {
+        if let Some(id) = value.as_object() {
+            stack.push(id);
+        }
+    }
+    while let Some(id) = stack.pop() {
+        if !marks.set(id.raw()) {
+            continue;
+        }
+        heap.visit_strong_values(id, &mut |child| {
+            if let Some(object) = child.as_object() {
+                stack.push(object);
+            }
+        });
+    }
+}
+
+struct GrayBuilder {
+    index: HashMap<u32, usize, FxBuildHasher>,
+    nodes: Vec<ObjectId>,
+    edges: Vec<Vec<usize>>,
+    owned: Vec<Vec<u64>>,
+    stack: Vec<usize>,
+    gray_pins: Vec<(u64, usize)>,
+}
+
+impl GrayBuilder {
+    fn new() -> Self {
+        Self {
+            index: HashMap::with_hasher(FxBuildHasher),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            owned: Vec::new(),
+            stack: Vec::new(),
+            gray_pins: Vec::new(),
+        }
+    }
+
+    fn intern(&mut self, id: ObjectId) -> usize {
+        if let Some(&existing) = self.index.get(&id.raw()) {
+            return existing;
+        }
+        let node = self.nodes.len();
+        self.index.insert(id.raw(), node);
+        self.nodes.push(id);
+        self.edges.push(Vec::new());
+        self.owned.push(Vec::new());
+        self.stack.push(node);
+        node
+    }
+
+    fn drain(&mut self, heap: &Heap, strong: &BitSet) {
+        while let Some(node) = self.stack.pop() {
+            let id = self.nodes[node];
+            let header = heap.header(id);
+            if header.kind == ObjectKind::Host {
+                self.owned[node].push(u64::from(header.host_handle().raw()));
+            }
+            let mut children: Vec<ObjectId> = Vec::new();
+            heap.visit_strong_values(id, &mut |value| {
+                if let Some(object) = value.as_object() {
+                    children.push(object);
+                }
+            });
+            for child in children {
+                if strong.test(child.raw()) || !heap.is_live(child) {
+                    continue;
+                }
+                let child_node = self.intern(child);
+                self.edges[node].push(child_node);
+            }
+        }
+    }
+
+    fn finish(mut self) -> GrayGraphSnapshot {
+        for edges in &mut self.edges {
+            edges.sort_unstable();
+            edges.dedup();
+        }
+        for owned in &mut self.owned {
+            owned.sort_unstable();
+            owned.dedup();
+        }
+        GrayGraphSnapshot {
+            gray_pins: self.gray_pins,
+            edges: self.edges,
+            owned: self.owned,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
