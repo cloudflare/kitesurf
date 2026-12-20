@@ -5,11 +5,50 @@
 //! `wind_test262` CLI: `--eval <code>` and the Test262 JSON reporter.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
+use wind::builtins::promise::drain_microtasks;
+use wind::compiler::compile_script;
 use wind::error::{ErrorKind, JsError};
 use wind::eval_fresh;
+use wind::heap::{ClosureData, FLAG_CALLABLE, ObjHeader};
+use wind::host::HostHooks;
+use wind::module::runtime::{ModuleRuntime, ModuleSource, ModuleSourceLoader};
+use wind::parser::parse_script;
+use wind::realm::Realm;
+use wind::value::Value;
+use wind::vm::{NativeFnPtr, Vm, get_property};
+use wind::{Atom, DefaultHost, SlabClass};
+
+const FUEL_PER_TEST: u64 = 5_000_000;
+const MAX_MICROTASK_STEPS: usize = 4096;
+
+const SETUP_SCRIPT: &str = r#"
+function $DONE(error) {
+  if (error) {
+    __ks_report(false);
+  } else {
+    __ks_report(true);
+  }
+}
+function __ks_make_global() {
+  return new Proxy({}, {
+    get: function(target, key) { return __ks_global_get(key); },
+    set: function(target, key, value) { __ks_global_set(key, value); return true; },
+    has: function(target, key) { return __ks_global_has(key); }
+  });
+}
+var globalThis = __ks_make_global();
+var $262 = {};
+$262.global = __ks_make_global();
+$262.evalScript = __ks_eval_script;
+$262.createRealm = function() {
+  return { global: __ks_make_global(), evalScript: __ks_eval_script };
+};
+$262.detachArrayBuffer = __ks_detach_array_buffer;
+$262.gc = __ks_gc;
+"#;
 
 #[derive(Default)]
 struct Meta {
@@ -101,7 +140,7 @@ fn run_test262(args: &[String]) -> Result<(), String> {
                 continue;
             }
         };
-        let status = evaluate_case(&harness, &source);
+        let status = evaluate_case(&harness, &path, &source);
         cases.push((case_name, status));
     }
     fs::create_dir_all(&output).map_err(|error| format!("cannot create output dir: {error}"))?;
@@ -232,18 +271,404 @@ fn matches_error(error: &JsError, expected: Option<&String>) -> bool {
     kind_name(error.kind) == expected
 }
 
-fn evaluate_case(harness: &Path, source: &str) -> char {
-    let meta = parse_meta(source);
-    if meta
-        .flags
-        .iter()
-        .any(|flag| flag == "module" || flag == "async")
-    {
-        return 'I';
+fn install_native(vm: &mut Vm, name: &str, func: NativeFnPtr) {
+    let atom = vm.atoms.intern(name);
+    let value = vm.register_native(atom, func);
+    vm.declare_global(atom, value, true);
+}
+
+fn install_host(realm: &mut Realm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
+    let vm = &mut realm.vm;
+    install_native(vm, "__ks_report", report_native);
+    install_native(vm, "__ks_eval_script", eval_script_native);
+    install_native(vm, "__ks_global_get", global_get_native);
+    install_native(vm, "__ks_global_set", global_set_native);
+    install_native(vm, "__ks_global_has", global_has_native);
+    install_native(vm, "__ks_detach_array_buffer", detach_array_buffer_native);
+    install_native(vm, "__ks_gc", gc_native);
+    vm.eval_source(SETUP_SCRIPT, host).map(|_| ())
+}
+
+fn arg(args: &[Value], index: usize) -> Value {
+    args.get(index).copied().unwrap_or(Value::UNDEFINED)
+}
+
+fn value_text(vm: &Vm, value: Value) -> Option<String> {
+    let id = value.as_string()?;
+    let units = vm.heap.string_code_units(id);
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn string_arg(vm: &Vm, args: &[Value], index: usize) -> Result<String, JsError> {
+    let value = arg(args, index);
+    value_text(vm, value)
+        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "expected a string argument"))
+}
+
+fn key_atom(vm: &mut Vm, key: Value) -> Option<Atom> {
+    if let Some(text) = value_text(vm, key) {
+        return Some(vm.atoms.intern(&text));
     }
-    let Some(prefix) = harness_source(harness, &meta.includes) else {
-        return 'I';
+    if let Some(int) = key.as_i32() {
+        return Some(vm.atoms.intern(&int.to_string()));
+    }
+    None
+}
+
+fn report_native(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let called = vm.atoms.intern("$ks_done_called");
+    vm.declare_global(called, Value::TRUE, true);
+    if arg(args, 0).as_bool() != Some(true) {
+        let failed = vm.atoms.intern("$ks_done_failed");
+        vm.declare_global(failed, Value::TRUE, true);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn eval_script_native(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let source = string_arg(vm, args, 0)?;
+    let program = parse_script(&source, &mut vm.atoms, false)?;
+    let chunk = compile_script(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks, false)?;
+    let index = vm.heap.alloc_closure(ClosureData {
+        chunk: Some(chunk),
+        env: None,
+        upvalues: Vec::new(),
+    });
+    let mut header = ObjHeader::new(wind::ObjectKind::Closure);
+    header.proto = vm.intrinsics.function_proto;
+    header.flags |= FLAG_CALLABLE;
+    let id = vm.heap.alloc_object(SlabClass::Class0, header);
+    let callee = Value::from_object(id);
+    vm.heap.keep_alive_until_job_end(callee);
+    let mut patched = vm.heap.header(id);
+    patched.payload = u64::from(index);
+    vm.heap.set_header(id, &patched);
+    let this_atom = vm.atoms.intern("globalThis");
+    let this = vm
+        .global_binding(this_atom)
+        .filter(|binding| binding.defined)
+        .map_or(Value::UNDEFINED, |binding| binding.value);
+    vm.call_value(callee, this, &[], host)
+}
+
+fn global_get_native(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let key = arg(args, 0);
+    let Some(atom) = key_atom(vm, key) else {
+        return Ok(Value::UNDEFINED);
     };
+    let value = vm
+        .global_binding(atom)
+        .filter(|binding| binding.defined)
+        .map_or(Value::UNDEFINED, |binding| binding.value);
+    Ok(value)
+}
+
+fn global_set_native(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let key = arg(args, 0);
+    let value = arg(args, 1);
+    if let Some(atom) = key_atom(vm, key) {
+        vm.declare_global(atom, value, true);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn global_has_native(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let key = arg(args, 0);
+    let present = key_atom(vm, key).is_some_and(|atom| {
+        vm.global_binding(atom)
+            .is_some_and(|binding| binding.defined)
+    });
+    Ok(if present { Value::TRUE } else { Value::FALSE })
+}
+
+fn detach_array_buffer_native(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let buffer = arg(args, 0);
+    let Some(id) = buffer.as_object() else {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "detachArrayBuffer requires an ArrayBuffer",
+        ));
+    };
+    if vm.heap.kind_of(id) != wind::ObjectKind::ArrayBuffer {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "detachArrayBuffer requires an ArrayBuffer",
+        ));
+    }
+    let transfer_atom = vm.atoms.intern("transfer");
+    let transfer = get_property(vm, host, buffer, transfer_atom)?;
+    if transfer.is_undefined() {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "ArrayBuffer has no transfer method",
+        ));
+    }
+    vm.call_value(transfer, buffer, &[], host)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn gc_native(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let _ = vm.collect_garbage(host);
+    Ok(Value::UNDEFINED)
+}
+
+fn async_done_ok(vm: &mut Vm) -> bool {
+    let called_atom = vm.atoms.intern("$ks_done_called");
+    let called = vm
+        .global_binding(called_atom)
+        .is_some_and(|binding| binding.defined && binding.value.as_bool() == Some(true));
+    let failed_atom = vm.atoms.intern("$ks_done_failed");
+    let failed = vm
+        .global_binding(failed_atom)
+        .is_some_and(|binding| binding.defined && binding.value.as_bool() == Some(true));
+    called && !failed
+}
+
+fn classify(result: Result<(), JsError>, meta: &Meta, async_ok: bool) -> char {
+    match result {
+        Ok(()) => {
+            if meta.negative {
+                'F'
+            } else if async_ok {
+                'O'
+            } else {
+                'F'
+            }
+        }
+        Err(error) => {
+            if meta.negative && matches_error(&error, meta.negative_type.as_ref()) {
+                'O'
+            } else {
+                'F'
+            }
+        }
+    }
+}
+
+fn run_script_variant(
+    prefix: &str,
+    source: &str,
+    strict: bool,
+    is_async: bool,
+    meta: &Meta,
+) -> char {
+    let mut host = DefaultHost;
+    let mut realm = match Realm::new() {
+        Ok(realm) => realm,
+        Err(_) => return 'F',
+    };
+    if install_host(&mut realm, &mut host).is_err() {
+        return 'F';
+    }
+    realm.vm.fuel = FUEL_PER_TEST;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut combined = String::with_capacity(prefix.len() + source.len() + 32);
+        if strict {
+            combined.push_str("\"use strict\";\n");
+        }
+        combined.push_str(prefix);
+        combined.push_str(source);
+        let mut result = realm.vm.eval_source(&combined, &mut host).map(|_| ());
+        if result.is_ok() {
+            result = drain_microtasks(&mut realm.vm, &mut host, MAX_MICROTASK_STEPS).map(|_| ());
+        }
+        let async_ok = if result.is_ok() && is_async {
+            async_done_ok(&mut realm.vm)
+        } else {
+            true
+        };
+        (result, async_ok)
+    }));
+    match outcome {
+        Err(_) => 'P',
+        Ok((result, async_ok)) => classify(result, meta, async_ok),
+    }
+}
+
+fn run_module_variant(
+    prefix: &str,
+    source: &str,
+    path: &Path,
+    is_async: bool,
+    meta: &Meta,
+) -> char {
+    let mut host = DefaultHost;
+    let mut realm = match Realm::new() {
+        Ok(realm) => realm,
+        Err(_) => return 'F',
+    };
+    if install_host(&mut realm, &mut host).is_err() {
+        return 'F';
+    }
+    realm.vm.fuel = FUEL_PER_TEST;
+    let entry_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let entry_url = normalize_path(&entry_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut combined = String::with_capacity(prefix.len() + source.len() + 1);
+    combined.push_str(prefix);
+    combined.push_str(source);
+    let mut loader = FsModuleLoader {
+        entry_url: entry_url.clone(),
+        entry_source: combined,
+    };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut runtime = ModuleRuntime::new();
+        let mut result = runtime
+            .load_and_evaluate(&mut realm, &mut loader, &entry_url)
+            .map(|_| ());
+        if result.is_ok() {
+            result = drain_microtasks(&mut realm.vm, &mut host, MAX_MICROTASK_STEPS).map(|_| ());
+        }
+        let async_ok = if result.is_ok() && is_async {
+            async_done_ok(&mut realm.vm)
+        } else {
+            true
+        };
+        (result, async_ok)
+    }));
+    match outcome {
+        Err(_) => 'P',
+        Ok((result, async_ok)) => classify(result, meta, async_ok),
+    }
+}
+
+struct FsModuleLoader {
+    entry_url: String,
+    entry_source: String,
+}
+
+impl ModuleSourceLoader for FsModuleLoader {
+    fn resolve_specifier(
+        &mut self,
+        specifier: &str,
+        referrer: Option<&str>,
+        _mod_type: Option<&str>,
+    ) -> Result<String, JsError> {
+        if !is_relative_specifier(specifier) {
+            return Ok(specifier.to_owned());
+        }
+        let base = if specifier.starts_with('/') {
+            PathBuf::new()
+        } else {
+            referrer
+                .and_then(|url| Path::new(url).parent())
+                .map(Path::to_path_buf)
+                .unwrap_or_default()
+        };
+        let resolved = normalize_path(&base.join(specifier));
+        Ok(resolved.to_string_lossy().replace('\\', "/"))
+    }
+
+    fn load_source(&mut self, url: &str, mod_type: Option<&str>) -> Result<ModuleSource, JsError> {
+        if url == self.entry_url && mod_type.is_none() {
+            return Ok(ModuleSource::Source(self.entry_source.clone()));
+        }
+        let text = fs::read_to_string(url).map_err(|_| {
+            JsError::new(ErrorKind::SyntaxError, format!("cannot load module {url}"))
+        })?;
+        Ok(module_source_for(url, mod_type, text))
+    }
+}
+
+fn is_relative_specifier(specifier: &str) -> bool {
+    specifier == "."
+        || specifier == ".."
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with('/')
+}
+
+fn module_source_for(url: &str, mod_type: Option<&str>, text: String) -> ModuleSource {
+    match mod_type {
+        Some("json") => ModuleSource::Json(text),
+        Some("text") => ModuleSource::Text(text),
+        Some(_) => ModuleSource::Source(text),
+        None => {
+            let extension = Path::new(url).extension().and_then(|ext| ext.to_str());
+            if extension == Some("json") {
+                ModuleSource::Json(text)
+            } else if extension == Some("txt") {
+                ModuleSource::Text(text)
+            } else {
+                ModuleSource::Source(text)
+            }
+        }
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn evaluate_case(harness: &Path, path: &Path, source: &str) -> char {
+    let meta = parse_meta(source);
+    let raw = meta.flags.iter().any(|flag| flag == "raw");
+    let prefix = if raw {
+        String::new()
+    } else {
+        match harness_source(harness, &meta.includes) {
+            Some(prefix) => prefix,
+            None => return 'I',
+        }
+    };
+    let is_async = meta.flags.iter().any(|flag| flag == "async");
+    if meta.flags.iter().any(|flag| flag == "module") {
+        return run_module_variant(&prefix, source, path, is_async, &meta);
+    }
     let strict_variants: Vec<bool> = if meta.flags.iter().any(|flag| flag == "onlyStrict") {
         vec![true]
     } else if meta.flags.iter().any(|flag| flag == "noStrict") {
@@ -252,36 +677,7 @@ fn evaluate_case(harness: &Path, source: &str) -> char {
         vec![false, true]
     };
     for strict in strict_variants {
-        let mut combined = String::with_capacity(prefix.len() + source.len() + 16);
-        if strict {
-            combined.push_str("\"use strict\";\n");
-        }
-        combined.push_str(&prefix);
-        combined.push_str(source);
-        let outcome =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eval_fresh(&combined)));
-        let status = match outcome {
-            Err(_) => return 'P',
-            Ok(Ok(_)) => {
-                if meta.negative {
-                    'F'
-                } else {
-                    'O'
-                }
-            }
-            Ok(Err(error)) => {
-                if meta.negative {
-                    let expected = meta.negative_type.as_ref();
-                    if matches_error(&error, expected) {
-                        'O'
-                    } else {
-                        'F'
-                    }
-                } else {
-                    'F'
-                }
-            }
-        };
+        let status = run_script_variant(&prefix, source, strict, is_async, &meta);
         if status != 'O' {
             return status;
         }
