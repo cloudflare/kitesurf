@@ -1,0 +1,234 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use std::mem::size_of;
+
+/// Target byte budget for each arena chunk.
+pub const CHUNK_TARGET_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+enum Slot<T> {
+    Occupied(T),
+    Vacant { next_free: Option<u32> },
+}
+
+/// Fixed-size chunked arena with an O(1) intrusive free list.
+#[derive(Debug)]
+pub struct ChunkedArena<T> {
+    chunks: Vec<Vec<Slot<T>>>,
+    free_head: Option<u32>,
+    slots_allocated: usize,
+    live_count: usize,
+}
+
+impl<T> ChunkedArena<T> {
+    /// Largest power-of-two slot count per chunk that fits within [`CHUNK_TARGET_BYTES`].
+    pub const CHUNK_LEN: usize = {
+        let raw = match CHUNK_TARGET_BYTES.checked_div(size_of::<Slot<T>>()) {
+            Some(count) => count,
+            None => CHUNK_TARGET_BYTES,
+        };
+        if raw <= 1 {
+            1
+        } else {
+            1usize << (usize::BITS - 1 - raw.leading_zeros())
+        }
+    };
+
+    const CHUNK_SHIFT: u32 = Self::CHUNK_LEN.trailing_zeros();
+    const CHUNK_MASK: usize = Self::CHUNK_LEN - 1;
+
+    /// Create an empty arena with power-of-two chunks sized to the target budget.
+    pub fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            free_head: None,
+            slots_allocated: 0,
+            live_count: 0,
+        }
+    }
+
+    /// Allocate a slot for `value` and return its zero-based index.
+    pub fn alloc(&mut self, value: T) -> u32 {
+        if let Some(index) = self.free_head {
+            if let Some(slot) = self.slot_mut(index) {
+                if let Slot::Vacant { next_free } = slot {
+                    let next_free = *next_free;
+                    *slot = Slot::Occupied(value);
+                    self.free_head = next_free;
+                    self.live_count += 1;
+                    return index;
+                }
+            }
+        }
+        self.push_fresh(value)
+    }
+
+    /// Free the slot at `index`, returning its value when it was occupied.
+    pub fn free(&mut self, index: u32) -> Option<T> {
+        let free_head = self.free_head;
+        let slot = self.slot_mut(index)?;
+        let previous = std::mem::replace(
+            slot,
+            Slot::Vacant {
+                next_free: free_head,
+            },
+        );
+        match previous {
+            Slot::Occupied(value) => {
+                self.free_head = Some(index);
+                self.live_count -= 1;
+                Some(value)
+            }
+            Slot::Vacant { next_free } => {
+                *slot = Slot::Vacant { next_free };
+                None
+            }
+        }
+    }
+
+    /// Borrow the value at `index` when it is occupied.
+    pub fn get(&self, index: u32) -> Option<&T> {
+        let (chunk_index, offset) = self.locate(index);
+        match self.chunks.get(chunk_index)?.get(offset)? {
+            Slot::Occupied(value) => Some(value),
+            Slot::Vacant { .. } => None,
+        }
+    }
+
+    /// Mutably borrow the value at `index` when it is occupied.
+    pub fn get_mut(&mut self, index: u32) -> Option<&mut T> {
+        let (chunk_index, offset) = self.locate(index);
+        match self.chunks.get_mut(chunk_index)?.get_mut(offset)? {
+            Slot::Occupied(value) => Some(value),
+            Slot::Vacant { .. } => None,
+        }
+    }
+
+    /// Total number of slots ever issued by this arena.
+    pub fn len(&self) -> usize {
+        self.slots_allocated
+    }
+
+    /// Whether no slots have been issued since construction or `clear`.
+    pub fn is_empty(&self) -> bool {
+        self.slots_allocated == 0
+    }
+
+    /// Number of currently occupied slots.
+    pub fn live_count(&self) -> usize {
+        self.live_count
+    }
+
+    /// Number of allocated chunks.
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Drop all values and chunks and reset the arena.
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+        self.free_head = None;
+        self.slots_allocated = 0;
+        self.live_count = 0;
+    }
+
+    #[inline]
+    fn locate(&self, index: u32) -> (usize, usize) {
+        let index = index as usize;
+        (index >> Self::CHUNK_SHIFT, index & Self::CHUNK_MASK)
+    }
+
+    fn slot_mut(&mut self, index: u32) -> Option<&mut Slot<T>> {
+        let (chunk_index, offset) = self.locate(index);
+        self.chunks.get_mut(chunk_index)?.get_mut(offset)
+    }
+
+    fn push_fresh(&mut self, value: T) -> u32 {
+        let index = u32::try_from(self.slots_allocated)
+            .expect("ChunkedArena slot index space is exhausted");
+        let chunk_index = self.slots_allocated >> Self::CHUNK_SHIFT;
+        let offset = self.slots_allocated & Self::CHUNK_MASK;
+        if offset == 0 {
+            self.chunks.push(Vec::with_capacity(Self::CHUNK_LEN));
+        }
+        let chunk = &mut self.chunks[chunk_index];
+        debug_assert!(chunk.len() < Self::CHUNK_LEN);
+        chunk.push(Slot::Occupied(value));
+        self.slots_allocated += 1;
+        self.live_count += 1;
+        index
+    }
+}
+
+impl<T> Default for ChunkedArena<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChunkedArena;
+
+    #[test]
+    fn allocates_across_multiple_chunks() {
+        let mut arena = ChunkedArena::<u32>::new();
+        let chunk_len = ChunkedArena::<u32>::CHUNK_LEN;
+        assert!(chunk_len.is_power_of_two());
+        let total = chunk_len + 1;
+        for value in 0..total {
+            let index = arena.alloc(value as u32);
+            assert_eq!(index as usize, value);
+        }
+        assert_eq!(arena.chunk_count(), 2);
+        assert_eq!(arena.len(), total);
+        assert_eq!(arena.live_count(), total);
+        assert_eq!(arena.get(0), Some(&0));
+        let last_index = chunk_len as u32;
+        assert_eq!(arena.get(last_index), Some(&(chunk_len as u32)));
+    }
+
+    #[test]
+    fn free_list_reuses_slots_and_rejects_stale_indexes() {
+        let mut arena = ChunkedArena::new();
+        let first = arena.alloc(10_u32);
+        let second = arena.alloc(20_u32);
+        assert_eq!(arena.free(first), Some(10));
+        assert_eq!(arena.free(first), None);
+        assert_eq!(arena.get(first), None);
+        assert_eq!(arena.live_count(), 1);
+        let reused = arena.alloc(30_u32);
+        assert_eq!(reused, first);
+        assert_eq!(arena.get(reused), Some(&30));
+        assert_eq!(arena.len(), 2);
+        assert_eq!(arena.live_count(), 2);
+        assert_eq!(arena.get(second), Some(&20));
+        assert_eq!(arena.get(999), None);
+        assert_eq!(arena.free(999), None);
+    }
+
+    #[test]
+    fn get_mut_updates_occupied_slot() {
+        let mut arena = ChunkedArena::new();
+        let index = arena.alloc(1_u32);
+        if let Some(value) = arena.get_mut(index) {
+            *value = 7;
+        }
+        assert_eq!(arena.get(index), Some(&7));
+    }
+
+    #[test]
+    fn clear_drops_values_and_chunks() {
+        let mut arena = ChunkedArena::new();
+        let index = arena.alloc(String::from("value"));
+        assert_eq!(arena.get(index).map(String::as_str), Some("value"));
+        arena.clear();
+        assert_eq!(arena.len(), 0);
+        assert_eq!(arena.live_count(), 0);
+        assert_eq!(arena.chunk_count(), 0);
+        assert!(arena.is_empty());
+        assert_eq!(arena.get(index), None);
+    }
+}

@@ -154,12 +154,17 @@ getrandom_03 = { workspace = true }
 serde-wasm-bindgen = "0.6"
 
 console_error_panic_hook = { workspace = true, optional = true }
+ks-dom = { path = "../ks-dom", optional = true }
+ks-text = { path = "../ks-text", optional = true }
+ks-layout = { path = "../ks-layout", optional = true }
+ks-paint = { path = "../ks-paint", optional = true }
 
 [features]
 native-host = []
 scene-rasterizer-wasm = []
 default = ["console_error_panic_hook", "blitz", "pdf"]
 blitz = []
+engine-ks = ["dep:ks-dom", "dep:ks-text", "dep:ks-layout", "dep:ks-paint"]
 pdf = ["blitz"]
 
 [dev-dependencies]

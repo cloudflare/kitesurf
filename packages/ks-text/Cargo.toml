@@ -1,0 +1,9 @@
+[package]
+name = "ks-text"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "Text metrics and eviction scaffolding for the Kitesurf engine."
+
+[lints]
+workspace = true

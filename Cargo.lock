@@ -1625,6 +1625,10 @@ dependencies = [
  "jpeg-encoder",
  "js-sys",
  "krilla",
+ "ks-dom",
+ "ks-layout",
+ "ks-paint",
+ "ks-text",
  "kurbo",
  "linebender_resource_handle",
  "opentelemetry",
@@ -1697,6 +1701,30 @@ dependencies = [
  "yoke",
  "zune-jpeg 0.5.15",
 ]
+
+[[package]]
+name = "ks-dom"
+version = "0.0.1"
+
+[[package]]
+name = "ks-layout"
+version = "0.0.1"
+dependencies = [
+ "ks-dom",
+ "ks-text",
+]
+
+[[package]]
+name = "ks-paint"
+version = "0.0.1"
+dependencies = [
+ "ks-dom",
+ "ks-layout",
+]
+
+[[package]]
+name = "ks-text"
+version = "0.0.1"
 
 [[package]]
 name = "kurbo"

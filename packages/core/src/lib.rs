@@ -23,6 +23,7 @@ use style::transitions::{
     collect_animation_events, AnimationEvent, AnimationStates, TransitionEvent, TransitionStates,
 };
 
+mod backend;
 mod dom;
 mod js;
 #[cfg(target_arch = "wasm32")]

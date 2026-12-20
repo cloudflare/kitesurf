@@ -1,0 +1,13 @@
+[package]
+name = "ks-layout"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "Logical geometry and layout cache scaffolding for the Kitesurf engine."
+
+[dependencies]
+ks-dom = { path = "../ks-dom" }
+ks-text = { path = "../ks-text" }
+
+[lints]
+workspace = true

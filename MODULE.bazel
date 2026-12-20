@@ -176,7 +176,13 @@ cargo_workspaces.patched(
 cargo_workspaces.workspace(
     name = "cargo_ws_core",
     lockfile = "//:Cargo.lock",
-    members = {"packages/core": "//packages/core:Cargo.toml"},
+    members = {
+        "packages/core": "//packages/core:Cargo.toml",
+        "packages/ks-dom": "//packages/ks-dom:Cargo.toml",
+        "packages/ks-layout": "//packages/ks-layout:Cargo.toml",
+        "packages/ks-paint": "//packages/ks-paint:Cargo.toml",
+        "packages/ks-text": "//packages/ks-text:Cargo.toml",
+    },
 )
 cargo_workspaces.workspace(
     name = "cargo_ws_renderer",
