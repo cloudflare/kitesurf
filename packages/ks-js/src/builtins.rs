@@ -12,3 +12,6 @@ pub mod math_ops;
 pub mod number_ops;
 pub mod date_math;
 pub mod json_codec;
+pub mod annex_b_string;
+pub mod string_ops;
+pub mod uri;
