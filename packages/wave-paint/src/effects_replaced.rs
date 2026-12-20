@@ -143,7 +143,7 @@ fn expanded_filter_clip(rect: PhysicalRect, filters: &[FilterOp]) -> ClipShape {
 pub fn push_effects<S: PaintSink>(
     sink: &mut S,
     spec: &EffectLayerSpec,
-    layer_budget_remaining: &mut u32,
+    layer_budget_remaining: &mut usize,
 ) -> ActiveEffectGuard {
     let mut guard = ActiveEffectGuard::default();
     if let Some(matrix) = spec.transform {
@@ -189,7 +189,7 @@ pub fn push_effects<S: PaintSink>(
 pub fn pop_effects<S: PaintSink>(
     sink: &mut S,
     guard: ActiveEffectGuard,
-    layer_budget_remaining: &mut u32,
+    layer_budget_remaining: &mut usize,
 ) {
     if guard.pushed_layer {
         sink.pop_layer();

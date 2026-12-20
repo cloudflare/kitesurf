@@ -362,6 +362,9 @@ impl PaintSink for NullSink {
     fn end_part(&mut self) {}
 }
 
+/// Default cap on simultaneously active effect layers.
+pub(crate) const DEFAULT_MAX_LAYERS: u32 = 128;
+
 /// Top-level paint coordinator over a laid-out `FragmentTree`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DisplayListBuilder {
@@ -373,7 +376,7 @@ impl DisplayListBuilder {
     /// Create a display list builder with the default layer cap.
     pub fn new() -> Self {
         Self {
-            max_layers: 128,
+            max_layers: DEFAULT_MAX_LAYERS,
             glyph_scratch: Vec::new(),
         }
     }
@@ -440,7 +443,7 @@ impl DisplayListBuilder {
         }
         let propagated_node = canvas.as_ref().map(|(node, _)| *node);
         self.glyph_scratch.clear();
-        let mut layer_budget = self.max_layers;
+        let mut layer_budget = self.max_layers as usize;
         let mut frames: Vec<ActiveFrame> = Vec::new();
         let mut suppressed_depth: u32 = 0;
         let mut marker_index = 0usize;
@@ -496,6 +499,7 @@ impl DisplayListBuilder {
                 style.as_deref(),
                 propagated_node,
                 resources,
+                &mut layer_budget,
                 &mut self.glyph_scratch,
             );
         }
@@ -552,7 +556,7 @@ fn apply_scope_marker<S: PaintSink>(
     doc: &Document,
     fragments: &FragmentTree,
     sink: &mut S,
-    layer_budget: &mut u32,
+    layer_budget: &mut usize,
     frames: &mut Vec<ActiveFrame>,
     suppressed_depth: &mut u32,
 ) {
@@ -615,7 +619,7 @@ fn begin_effect_scope<S: PaintSink>(
     node_override: Option<NodeId>,
     border_rect_override: Option<PhysicalRect>,
     sink: &mut S,
-    layer_budget: &mut u32,
+    layer_budget: &mut usize,
 ) -> Option<effects_replaced::ActiveEffectGuard> {
     let Some(frag) = fragments.get(fragment_id) else {
         return Some(effects_replaced::ActiveEffectGuard::default());
@@ -814,6 +818,7 @@ fn paint_fragment_entry<S: PaintSink>(
     style: Option<&style::properties::ComputedValues>,
     propagated_node: Option<NodeId>,
     resources: Option<&dyn PaintResourceProvider>,
+    layer_budget: &mut usize,
     glyph_scratch: &mut Vec<PaintGlyph>,
 ) {
     let hidden = frag.visibility_hidden()
@@ -844,6 +849,7 @@ fn paint_fragment_entry<S: PaintSink>(
                 fragments,
                 frag,
                 &ctx,
+                layer_budget,
                 glyph_scratch,
             );
         }
@@ -852,14 +858,15 @@ fn paint_fragment_entry<S: PaintSink>(
     if hidden {
         return;
     }
-    let grid_child = if frag.node_id.is_some() {
-        fragments
-            .children(entry.fragment_id)
-            .filter_map(|id| fragments.get(id))
-            .find(|child| child.box_id == frag.box_id && child.node_id.is_none())
-    } else {
-        None
-    };
+    let grid_child =
+        if frag.node_id.is_some() && entry.phase == stacking::PaintPhase::BackgroundAndBorders {
+            fragments
+                .children(entry.fragment_id)
+                .filter_map(|id| fragments.get(id))
+                .find(|child| child.box_id == frag.box_id && child.node_id.is_none())
+        } else {
+            None
+        };
     let paint_origin = match grid_child {
         Some(child) => PhysicalPoint {
             x: entry.abs_origin.x + child.border_rect.x,
@@ -2065,6 +2072,52 @@ mod tests {
     }
 
     #[test]
+    fn canvas_position_box_follows_html_border_box() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><head><style>body{margin:20px;height:40px;\
+             background:rgb(255,0,0)}</style></head><body></body></html>",
+        );
+        doc.resolve_styles();
+        let html = doc
+            .query_selector(doc.root(), "html")
+            .expect("html selector")
+            .expect("html node");
+        let viewport = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let mut tree = wave_layout::fragment::FragmentTree::new();
+        let root_box = wave_layout::BoxId::from_index(0).expect("root box id");
+        let html_box = wave_layout::BoxId::from_index(1).expect("html box id");
+        let root = tree.alloc_fragment(wave_layout::fragment::FragmentInit::new(
+            root_box, None, viewport,
+        ));
+        let html_rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 80.0,
+        };
+        let html_frag = tree.alloc_fragment(wave_layout::fragment::FragmentInit::new(
+            html_box,
+            Some(html),
+            html_rect,
+        ));
+        tree.append_child(root, html_frag);
+        tree.set_root(root);
+        let position = super::canvas_position_box(
+            &doc,
+            &tree,
+            html,
+            viewport,
+            PhysicalPoint { x: 0.0, y: 0.0 },
+        );
+        assert_eq!(position.border_rect, html_rect);
+    }
+
+    #[test]
     fn propagated_body_gradient_fills_viewport_without_body_clip() {
         let sink = paint_html(
             "<!doctype html><html><head><style>html{width:200px;height:200px}\
@@ -2272,20 +2325,162 @@ mod tests {
                  </div></body></html>"
             );
             let sink = paint_html(&html, viewport());
-            let clip = sink
-                .layer_clips
-                .iter()
-                .flatten()
-                .find_map(|clip| match clip {
-                    ClipShape::Rect(rect) => Some(*rect),
-                    _ => None,
-                })
-                .expect("filter layer clip");
             assert!(
-                clip.x + clip.width >= 120.0 - 1e-3,
-                "filter {filter} clip must cover overflowing child: {clip:?}"
+                sink.layer_filters.iter().any(|filters| !filters.is_empty()),
+                "filter {filter} must push a filter layer"
             );
+            for clip in sink.layer_clips.iter().flatten() {
+                if let ClipShape::Rect(rect) = clip {
+                    assert!(
+                        rect.x + rect.width >= 120.0 - 1e-3,
+                        "filter {filter} clip must cover overflowing child: {rect:?}"
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn filter_layer_clip_does_not_clip_transformed_child() {
+        let sink = paint_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='width:40px;height:20px;filter:grayscale(1)'>\
+               <div style='width:120px;height:20px;background:rgb(255,0,0)'></div>\
+               <div style='width:40px;height:20px;transform:translateX(200px);background:rgb(0,255,0)'></div>\
+             </div></body></html>",
+            viewport(),
+        );
+        assert!(
+            sink.layer_filters.iter().any(|filters| !filters.is_empty()),
+            "filtered container must push a filter layer"
+        );
+        let clips_transformed = sink.layer_clips.iter().flatten().any(|clip| match clip {
+            ClipShape::Rect(rect) => rect.x > 200.0 + 1e-3 || rect.x + rect.width < 240.0 - 1e-3,
+            _ => false,
+        });
+        assert!(
+            !clips_transformed,
+            "filter layer clip must not clip transformed child x=200..240: {:?}",
+            sink.layer_clips
+        );
+        assert!(index_of(&sink, "fill:[0, 255, 0, 255]").is_some());
+    }
+
+    #[test]
+    fn inline_nested_filters_compose() {
+        let sink = paint_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <span style='filter:blur(1px)'><span style='filter:blur(2px)'>hello</span></span>\
+             </body></html>",
+            viewport(),
+        );
+        let has_pair = sink.layer_filters.windows(2).any(|pair| {
+            matches!(pair[0].as_slice(), [FilterOp::GaussianBlur(v)] if (*v - 1.0).abs() < 1e-5)
+                && matches!(pair[1].as_slice(), [FilterOp::GaussianBlur(v)] if (*v - 2.0).abs() < 1e-5)
+        });
+        assert!(
+            has_pair,
+            "outer and inner inline filters must compose: {:?}",
+            sink.layer_filters
+        );
+    }
+
+    #[test]
+    fn inline_ancestor_opacity_applies_to_inner_span_background() {
+        let sink = paint_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <span style='opacity:0.5'><span style='background:rgb(255,0,0)'>text</span></span>\
+             </body></html>",
+            viewport(),
+        );
+        let fill = index_of(&sink, "fill:[255, 0, 0, 255]").expect("inner span background");
+        let mut opacities = Vec::new();
+        for event in &sink.events[..fill] {
+            if let Some(alpha) = event.strip_prefix("opacity:") {
+                opacities.push(alpha.parse::<f32>().expect("opacity alpha"));
+            } else if event == "/opacity" {
+                opacities.pop();
+            }
+        }
+        assert_eq!(
+            opacities.last().copied(),
+            Some(0.5),
+            "inner background must inherit ancestor opacity: {:?}",
+            sink.events
+        );
+        assert!(
+            sink.glyph_colors.iter().any(|color| color.0[3] == 128),
+            "text must not double-apply ancestor opacity: {:?}",
+            sink.glyph_colors
+        );
+    }
+
+    #[test]
+    fn inline_effects_respect_max_layers_zero_and_cap_128() {
+        let (doc, layout) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <span style='filter:grayscale(1)'>x</span></body></html>",
+        );
+        let mut builder = DisplayListBuilder::new();
+        builder.max_layers = 0;
+        let mut zero = RecordingSink::default();
+        builder.paint_document(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut zero,
+        );
+        assert!(
+            zero.layer_filters.is_empty(),
+            "zero budget must push no filter layer: {:?}",
+            zero.events
+        );
+        assert!(
+            !zero.events.iter().any(|event| event.starts_with("layer:")),
+            "zero budget must push no layer: {:?}",
+            zero.events
+        );
+
+        let mut html =
+            String::from("<!doctype html><html><head><style>body{margin:0}</style></head><body>");
+        for _ in 0..200 {
+            html.push_str("<div style='opacity:0.5'>");
+        }
+        html.push_str("<span style='filter:blur(1px)'>x</span>");
+        for _ in 0..200 {
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+        let (doc, layout) = layout_html(&html);
+        let mut builder = DisplayListBuilder::new();
+        let mut sink = RecordingSink::default();
+        builder.paint_document(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut sink,
+        );
+        let mut depth = 0usize;
+        let mut max_depth = 0usize;
+        for event in &sink.events {
+            if event.starts_with("layer:") {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+            } else if event == "/layer" {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        assert!(
+            max_depth <= 128,
+            "active layer depth {max_depth} exceeded max_layers"
+        );
+        assert!(
+            sink.layer_filters.is_empty(),
+            "inline filter must not bypass layer budget: {:?}",
+            sink.layer_filters
+        );
     }
 
     #[test]
@@ -2330,12 +2525,22 @@ mod tests {
             .find(|(_, color)| color.0 == red())
             .expect("table background");
         assert!(
-            rect.y >= 19.0,
+            rect.y >= 17.0,
             "table background must start at the grid box below the caption: {rect:?}"
         );
         assert!(
             rect.height < 50.0,
             "table background must exclude the caption height: {rect:?}"
+        );
+        let black_fills: Vec<_> = sink
+            .fills
+            .iter()
+            .filter(|(_, color)| color.0 == [0, 0, 0, 255])
+            .collect();
+        assert!(!black_fills.is_empty(), "table border fills");
+        assert!(
+            black_fills.iter().all(|(rect, _)| rect.y >= 17.0),
+            "table border must start at the grid box below the caption: {black_fills:?}"
         );
         let outline = sink
             .paths
@@ -2344,8 +2549,8 @@ mod tests {
             .map(|(path, _)| kurbo::Shape::bounding_box(path))
             .expect("table outline");
         assert!(
-            outline.y0 >= 17.0,
-            "table outline must start at the grid box below the caption: {outline:?}"
+            outline.y0 <= 0.0,
+            "table outline must start at the wrapper top including captions: {outline:?}"
         );
     }
 

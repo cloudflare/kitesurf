@@ -569,7 +569,8 @@ pub fn paint_line_boxes<S: PaintSink>(
         provider: None,
         fragment_hidden: false,
     };
-    paint_line_boxes_with_context(sink, tree, frag, &ctx, glyph_scratch);
+    let mut layer_budget = crate::DEFAULT_MAX_LAYERS as usize;
+    paint_line_boxes_with_context(sink, tree, frag, &ctx, &mut layer_budget, glyph_scratch);
 }
 
 /// Paint line boxes with document-backed per-run colors, decorations, and spans.
@@ -588,6 +589,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
     tree: &FragmentTree,
     frag: &Fragment,
     ctx: &LinePaintContext<'_>,
+    layer_budget: &mut usize,
     glyph_scratch: &mut Vec<PaintGlyph>,
 ) {
     let opacity = ctx.opacity.clamp(0.0, 1.0);
@@ -614,26 +616,21 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
             } = &items[index]
             {
                 let target = decoration_target(ctx, *local, *margin_offset_x);
-                let effect = (*node_id).and_then(|id| {
-                    inline_effect_spec(ctx, items, line, id, Some(id), Some(target), None)
+                let effects = (*node_id).map_or_else(Vec::new, |id| {
+                    inline_effect_specs(ctx, items, line, id, Some(id), Some(target), None)
                 });
-                paint_with_inline_effect(sink, effect, |sink| {
-                    paint_inline_decoration(
-                        sink,
-                        ctx,
-                        *node_id,
-                        *local,
-                        *margin_offset_x,
-                        (*item_opacity * opacity).clamp(0.0, 1.0),
-                    );
+                let ancestor_opacity = inline_ancestor_opacity(ctx, *node_id);
+                let alpha = (*item_opacity * ancestor_opacity * opacity).clamp(0.0, 1.0);
+                paint_with_inline_effects(sink, &effects, layer_budget, |sink| {
+                    paint_inline_decoration(sink, ctx, *node_id, *local, *margin_offset_x, alpha);
                 });
             }
         }
         for item in items {
             if matches!(item, LineItem::TextRun { .. }) {
                 if let Some(style) = resolve_text_run_style(ctx, item) {
-                    let effect = text_run_effect(ctx, items, line, item);
-                    paint_with_inline_effect(sink, effect, |sink| {
+                    let effects = text_run_effects(ctx, items, line, item);
+                    paint_with_inline_effects(sink, &effects, layer_budget, |sink| {
                         paint_text_run(
                             sink,
                             tree,
@@ -659,21 +656,21 @@ fn decoration_target(
     rect(x, ctx.abs_origin.y + local.y, local.width, local.height)
 }
 
-fn text_run_effect(
+fn text_run_effects(
     ctx: &LinePaintContext<'_>,
     items: &[LineItem],
     line: &LineBox,
     item: &LineItem,
-) -> Option<EffectLayerSpec> {
+) -> Vec<EffectLayerSpec> {
     let LineItem::TextRun {
         node_id: Some(node),
         ..
     } = item
     else {
-        return None;
+        return Vec::new();
     };
     let run_rect = text_run_rect(ctx, line, item);
-    inline_effect_spec(ctx, items, line, *node, None, None, Some(run_rect))
+    inline_effect_specs(ctx, items, line, *node, None, None, Some(run_rect))
 }
 
 fn text_run_rect(ctx: &LinePaintContext<'_>, line: &LineBox, item: &LineItem) -> PhysicalRect {
@@ -729,6 +726,34 @@ fn line_bounds(ctx: &LinePaintContext<'_>, line: &LineBox) -> Option<PhysicalRec
     ))
 }
 
+fn inline_ancestor_opacity(ctx: &LinePaintContext<'_>, node_id: Option<NodeId>) -> f32 {
+    let (Some(doc), Some(node_id)) = (ctx.doc, node_id) else {
+        return 1.0;
+    };
+    let root = doc.root();
+    let mut current = doc.links(node_id).and_then(|links| links.parent);
+    let mut opacity = 1.0_f32;
+    while let Some(id) = current {
+        if id == root || Some(id) == ctx.frag_node {
+            break;
+        }
+        let Some((value, boundary)) = doc.with_computed_style(id, |cv| {
+            (
+                cv.get_effects().opacity.clamp(0.0, 1.0),
+                is_decoration_boundary(cv),
+            )
+        }) else {
+            break;
+        };
+        opacity *= value;
+        if boundary {
+            break;
+        }
+        current = doc.links(id).and_then(|links| links.parent);
+    }
+    opacity.clamp(0.0, 1.0)
+}
+
 fn inline_element_has_effects(cv: &style::properties::ComputedValues) -> bool {
     use style::values::computed::basic_shape::ClipPath;
     use style::values::computed::{Blend, Isolation};
@@ -753,7 +778,7 @@ enum InlineEffectStep {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn inline_effect_spec(
+fn inline_effect_specs(
     ctx: &LinePaintContext<'_>,
     items: &[LineItem],
     line: &LineBox,
@@ -761,9 +786,14 @@ fn inline_effect_spec(
     own_node: Option<NodeId>,
     own_rect: Option<PhysicalRect>,
     run_rect: Option<PhysicalRect>,
-) -> Option<EffectLayerSpec> {
-    let doc = ctx.doc?;
-    let start = resolve_element_node(doc, start_node)?;
+) -> Vec<EffectLayerSpec> {
+    let mut specs = Vec::new();
+    let Some(doc) = ctx.doc else {
+        return specs;
+    };
+    let Some(start) = resolve_element_node(doc, start_node) else {
+        return specs;
+    };
     let mut current = Some(start);
     while let Some(id) = current {
         if Some(id) == ctx.frag_node {
@@ -796,29 +826,34 @@ fn inline_effect_spec(
             )))
         });
         match step {
-            Some(InlineEffectStep::Apply(spec)) => return Some(*spec),
+            Some(InlineEffectStep::Apply(spec)) => {
+                specs.push(*spec);
+                current = doc.links(id).and_then(|links| links.parent);
+            }
             Some(InlineEffectStep::Stop) | None => break,
             Some(InlineEffectStep::Continue) => {
                 current = doc.links(id).and_then(|links| links.parent);
             }
         }
     }
-    None
+    specs.reverse();
+    specs
 }
 
-fn paint_with_inline_effect<S: PaintSink>(
+fn paint_with_inline_effects<S: PaintSink>(
     sink: &mut S,
-    effect: Option<EffectLayerSpec>,
+    effects: &[EffectLayerSpec],
+    layer_budget: &mut usize,
     paint: impl FnOnce(&mut S),
 ) {
-    let Some(spec) = effect else {
-        paint(sink);
-        return;
-    };
-    let mut layer_budget = 1;
-    let guard = push_effects(sink, &spec, &mut layer_budget);
+    let mut guards = Vec::with_capacity(effects.len());
+    for spec in effects {
+        guards.push(push_effects(sink, spec, layer_budget));
+    }
     paint(sink);
-    pop_effects(sink, guard, &mut layer_budget);
+    while let Some(guard) = guards.pop() {
+        pop_effects(sink, guard, layer_budget);
+    }
 }
 
 fn paint_inline_decoration<S: PaintSink>(
@@ -1684,7 +1719,8 @@ mod tests {
             viewport_clip: rect(0.0, 0.0, 100.0, 100.0), provider: None, fragment_hidden: false,
         };
         let mut sink = RecordingSink::default();
-        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut Vec::new());
+        let mut budget = 128usize;
+        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
         assert!(sink.fills.is_empty());
     }
 
@@ -1708,7 +1744,8 @@ mod tests {
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
         };
         let mut sink = RecordingSink::default();
-        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut Vec::new());
+        let mut budget = 128usize;
+        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
         assert_eq!(sink.glyph_runs.len(), 2);
         assert_eq!(sink.glyph_runs[0].0, Rgba8::new(255, 0, 0, 255));
         assert_close(sink.glyph_runs[0].1, 35.0);
@@ -1737,7 +1774,8 @@ mod tests {
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
         };
         let mut sink = RecordingSink::default();
-        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut Vec::new());
+        let mut budget = 128usize;
+        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
         assert!(sink.parts.contains(&PaintPartKind::TextDecoration));
         assert!(!sink.fills.is_empty());
         let (doc_boundary, abs_inner) = styled_doc(
@@ -1757,7 +1795,8 @@ mod tests {
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
         };
         let mut sink = RecordingSink::default();
-        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut Vec::new());
+        let mut budget = 128usize;
+        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
         assert!(sink.fills.is_empty());
         assert!(!sink.parts.contains(&PaintPartKind::TextDecoration));
     }
@@ -1842,7 +1881,8 @@ mod tests {
             viewport_clip: rect(0.0, 0.0, 100.0, 100.0), provider: None, fragment_hidden: false,
         };
         let mut sink = RecordingSink::default();
-        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut Vec::new());
+        let mut budget = 128usize;
+        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
         let (_, gradient_rect) = sink.gradients.iter().find(|(kind, _)| *kind == "linear").expect("fixed gradient");
         assert_close(gradient_rect.width, 100.0);
         assert_close(gradient_rect.height, 100.0);
@@ -1868,7 +1908,8 @@ mod tests {
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
         };
         let mut sink = RecordingSink::default();
-        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut Vec::new());
+        let mut budget = 128usize;
+        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
         let red = Rgba8::new(255, 0, 0, 255);
         let blue = Rgba8::new(0, 0, 255, 255);
         let red_fills: Vec<_> = sink.fills.iter().filter(|(_, color)| *color == red).collect();
@@ -1898,7 +1939,8 @@ mod tests {
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
         };
         let mut sink = RecordingSink::default();
-        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut Vec::new());
+        let mut budget = 128usize;
+        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
         assert_eq!(sink.glyph_runs.len(), 3);
         assert_eq!(sink.glyph_runs[0].0, Rgba8::new(0, 255, 0, 255), "last listed shadow paints first");
         assert_eq!(sink.glyph_runs[1].0, Rgba8::new(255, 0, 0, 255), "first listed shadow paints last");

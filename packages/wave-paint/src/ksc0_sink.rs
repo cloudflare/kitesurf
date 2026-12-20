@@ -1497,7 +1497,7 @@ fn fx_hash_u64(bytes: &[u8]) -> u64 {
     for &b in &bytes[i..] {
         h = (h ^ u64::from(b)).wrapping_mul(K);
     }
-    h
+    h ^ (bytes.len() as u64)
 }
 
 fn multiply_affine(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
@@ -2129,6 +2129,28 @@ mod tests {
             (42, 2, 3, RES_KIND_IMAGE, 0, 4)
         );
         assert_eq!(&bytes[pos..pos + 4], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn fx_hash_matches_engine_font_key_formula() {
+        fn reference(bytes: &[u8]) -> u64 {
+            const SEED: u64 = 0xcbf29ce484222325;
+            const K: u64 = 0x100000001b3;
+            let mut h = SEED;
+            let mut i = 0;
+            while i + 8 <= bytes.len() {
+                let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+                h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+                i += 8;
+            }
+            for &byte in &bytes[i..] {
+                h = (h ^ u64::from(byte)).wrapping_mul(K);
+            }
+            h ^ (bytes.len() as u64)
+        }
+        assert_eq!(fx_hash_u64(b"test"), reference(b"test"));
+        assert_eq!(fx_hash_u64(b""), reference(b""));
+        assert_eq!(fx_hash_u64(&[7u8; 33]), reference(&[7u8; 33]));
     }
 
     #[test]

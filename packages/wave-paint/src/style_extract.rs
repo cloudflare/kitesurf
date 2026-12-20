@@ -834,7 +834,13 @@ pub fn extract_effect_spec(
         bake_transform_origin(matrix, ox, oy)
     });
     let radii = border_radii(cv, border_rect);
-    let filter_bounds = filter_layer_bounds(fragment, tree, abs_origin, border_rect);
+    let explicit_clip =
+        fragment.clips_overflow() || !matches!(cv.get_svg().clip_path, ClipPath::None);
+    let filter_bounds = if explicit_clip {
+        filter_layer_bounds(fragment, tree, abs_origin, border_rect)
+    } else {
+        None
+    };
     build_effect_spec(
         cv,
         border_rect,
