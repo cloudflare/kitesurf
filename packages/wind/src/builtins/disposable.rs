@@ -37,7 +37,7 @@ const HELPER_REJECT: &str = "__ks_disposable_reject_helper";
 const DISPOSABLE_PRELUDE: &str = r#"(function () {
   var syncKey = Symbol("ks.DisposableStack.state");
   var asyncKey = Symbol("ks.AsyncDisposableStack.state");
-  function dispose() {
+  var dispose = ({ dispose() {
     if (this === null || (typeof this !== "object" && typeof this !== "function")) {
       throw new TypeError("DisposableStack.prototype.dispose called on incompatible receiver");
     }
@@ -56,8 +56,7 @@ const DISPOSABLE_PRELUDE: &str = r#"(function () {
       if (method === undefined) continue;
       try {
         if (resource[2]) method(resource[3]);
-        else if (resource[4] !== undefined) resource[0][resource[4]]();
-        else method();
+        else method.call(resource[0]);
       } catch (error) {
         if (hasError) completion = new SuppressedError(error, completion);
         else { hasError = true; completion = error; }
@@ -65,7 +64,7 @@ const DISPOSABLE_PRELUDE: &str = r#"(function () {
     }
     if (hasError) throw completion;
     return undefined;
-  }
+  } }).dispose;
   function disposeAsync(resources) {
     var completion;
     var hasError = false;
@@ -83,8 +82,7 @@ const DISPOSABLE_PRELUDE: &str = r#"(function () {
         var result;
         try {
           if (resource[2]) result = method(resource[3]);
-          else if (resource[4] !== undefined) result = resource[0][resource[4]]();
-          else result = method();
+          else result = method.call(resource[0]);
         } catch (error) { record(error); continue; }
         needsAwait = true;
         return Promise.resolve(result).then(function () {
@@ -484,14 +482,6 @@ fn suppressed_error_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
         let _ = define_data(vm, object, key, error, HIDDEN)?;
         let key = atom(vm, "suppressed");
         let _ = define_data(vm, object, key, suppressed, HIDDEN)?;
-        let stack_text = match &message_text {
-            Some(text) => format!("SuppressedError: {text}"),
-            None => "SuppressedError".to_owned(),
-        };
-        let stack_value = sval(vm, &stack_text);
-        vm.root_temp(stack_value);
-        let key = atom(vm, "stack");
-        let _ = define_data(vm, object, key, stack_value, HIDDEN)?;
         Ok(value)
     })
 }
@@ -592,6 +582,11 @@ pub(crate) fn install_disposable_builtins(vm: &mut Vm) {
     let sync_key = values[0];
     let async_key = values[1];
     let dispose = values[2];
+    if let Some(id) = dispose.as_object() {
+        let mut header = vm.heap.header(id);
+        header.flags |= crate::builtins::FLAG_NON_CONSTRUCTIBLE;
+        vm.heap.set_header(id, &header);
+    }
     let async_helper = values[3];
     let resolve_helper = values[4];
     let reject_helper = values[5];
@@ -671,6 +666,25 @@ mod tests {
             eval(source),
             "true|true|SuppressedError|m|1|2|false|true|true|true"
         );
+    }
+
+    #[test]
+    fn suppressed_error_stack_is_inherited_from_error_prototype() {
+        let source = "var e = new SuppressedError(1, 2, 'm'); \
+            var own = Object.prototype.hasOwnProperty.call(e, 'stack'); \
+            [own, e.stack].join('|')";
+        assert_eq!(eval(source), "false|SuppressedError: m");
+    }
+
+    #[test]
+    fn dispose_reads_method_once_and_is_not_a_constructor() {
+        let source = "var count = 0; var r = { get [Symbol.dispose]() { count++; return function () {}; } }; \
+            var s = new DisposableStack(); s.use(r); s.dispose(); \
+            var constructible = true; \
+            try { Reflect.construct(function () {}, [], DisposableStack.prototype.dispose); } \
+            catch (e) { constructible = false; } \
+            [count, constructible].join('|')";
+        assert_eq!(eval(source), "1|false");
     }
 
     #[test]
