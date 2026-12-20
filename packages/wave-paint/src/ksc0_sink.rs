@@ -8,6 +8,7 @@ use wave_dom::NodeId;
 use wave_layout::geometry::PhysicalRect;
 use kurbo::{BezPath, PathEl};
 
+use crate::style_extract::MAX_GRADIENT_STOPS;
 use crate::{
     BlendModeKind, BoxShadowParams, ClipShape, FilterOp, GradientStop, PaintGlyphRun,
     PaintPartKind, PaintSink, Rgba8,
@@ -17,6 +18,12 @@ pub const WIRE_VERSION: u32 = 19;
 pub const HEADER_SIZE: usize = 40;
 
 const HEADER_MAGIC: [u8; 4] = *b"KSC0";
+const LAYER_CLIP_BOUND: f32 = 1.0e5;
+const FORM_CONTROL_FONT_ID: u32 = 0;
+const ZERO_GRADIENT_STOP: GradientStop = GradientStop {
+    offset: 0.0,
+    color: Rgba8::TRANSPARENT,
+};
 
 const TAG_PUSH_LAYER: u8 = 0x01;
 const TAG_PUSH_CLIP_LAYER: u8 = 0x02;
@@ -25,6 +32,7 @@ const TAG_FILL: u8 = 0x04;
 const TAG_STROKE: u8 = 0x05;
 const TAG_GLYPH_RUN: u8 = 0x06;
 const TAG_BOX_SHADOW: u8 = 0x07;
+const TAG_TEXT_RUN: u8 = 0x08;
 const TAG_PART: u8 = 0x09;
 const TAG_RECT_CLIP: u8 = 0x0d;
 const TAG_LAYER_FILTER: u8 = 0x0e;
@@ -445,7 +453,7 @@ impl Ksc0Sink {
     }
 
     fn write_gradient_stops(&mut self, stops: &[GradientStop]) {
-        let count = stops.len().min(u16::MAX as usize);
+        let count = stops.len().min(MAX_GRADIENT_STOPS);
         self.push_u16(count as u16);
         for stop in stops.iter().take(count) {
             self.push_f32(stop.offset);
@@ -476,7 +484,25 @@ impl Ksc0Sink {
         stops: &[GradientStop],
         repeating: bool,
     ) {
-        let repeating = repeating || stops_look_repeating(stops);
+        let mut buffer = [ZERO_GRADIENT_STOP; MAX_GRADIENT_STOPS];
+        let plan = plan_gradient_stops(stops, &mut buffer);
+        let (draw_start, draw_end, stop_len) = match plan {
+            GradientPlan::Empty => (start, end, 0),
+            GradientPlan::Solid(color) => {
+                self.fill_rect(rect, color);
+                return;
+            }
+            GradientPlan::Flat(color) if repeating => {
+                self.fill_rect(rect, color);
+                return;
+            }
+            GradientPlan::Flat(_) => (start, end, window_unit_stops(stops, &mut buffer)),
+            GradientPlan::Stops { len, first, last } => (
+                lerp_point(start, end, first),
+                lerp_point(start, end, last),
+                len,
+            ),
+        };
         let m = self.current_transform();
         self.buf.push(TAG_FILL);
         self.buf.push(0);
@@ -485,11 +511,11 @@ impl Ksc0Sink {
         self.buf.push(PAINT_GRADIENT);
         self.buf
             .extend_from_slice(&[0, u8::from(repeating), 0, 0, 0]);
-        self.push_f32(start[0]);
-        self.push_f32(start[1]);
-        self.push_f32(end[0]);
-        self.push_f32(end[1]);
-        self.write_gradient_stops(stops);
+        self.push_f32(draw_start[0]);
+        self.push_f32(draw_start[1]);
+        self.push_f32(draw_end[0]);
+        self.push_f32(draw_end[1]);
+        self.write_gradient_stops(&buffer[..stop_len]);
         self.last_solid_paint = None;
         self.write_rect(rect);
         self.op_count = self.op_count.saturating_add(1);
@@ -505,9 +531,61 @@ impl Ksc0Sink {
     ) {
         let rx = radii[0].max(0.0);
         let ry = radii[1].max(0.0);
-        let repeating = repeating || stops_look_repeating(stops);
         let elliptical = rx > 0.0 && ry > 0.0 && (rx - ry).abs() > f32::EPSILON;
         let radius = if elliptical { rx } else { rx.max(ry) };
+        let mut buffer = [ZERO_GRADIENT_STOP; MAX_GRADIENT_STOPS];
+        let plan = plan_gradient_stops(stops, &mut buffer);
+        let mut start_radius = 0.0_f32;
+        let mut end_radius = radius;
+        let stop_len = match plan {
+            GradientPlan::Empty => 0,
+            GradientPlan::Solid(color) => {
+                self.fill_rect(rect, color);
+                return;
+            }
+            GradientPlan::Flat(color) if repeating => {
+                self.fill_rect(rect, color);
+                return;
+            }
+            GradientPlan::Flat(_) => {
+                start_radius = 0.0;
+                end_radius = radius;
+                window_unit_stops(stops, &mut buffer)
+            }
+            GradientPlan::Stops { len, first, last } => {
+                if repeating {
+                    let span = last - first;
+                    if first >= 0.0 {
+                        start_radius = first * radius;
+                        end_radius = last * radius;
+                    } else {
+                        let raw_phase = first - (first / span).floor() * span;
+                        let phase = if raw_phase >= span {
+                            0.0
+                        } else {
+                            raw_phase.max(0.0)
+                        };
+                        start_radius = phase * radius;
+                        end_radius = (phase + span) * radius;
+                    }
+                    len
+                } else if first < 0.0 {
+                    if last <= 0.0 {
+                        self.fill_rect(rect, buffer[len - 1].color);
+                        return;
+                    }
+                    let mut raw = [ZERO_GRADIENT_STOP; MAX_GRADIENT_STOPS];
+                    let count = sanitize_stops(stops, &mut raw);
+                    start_radius = 0.0;
+                    end_radius = last * radius;
+                    window_gradient_stops(&raw[..count], 0.0, last, &mut buffer)
+                } else {
+                    start_radius = first * radius;
+                    end_radius = last * radius;
+                    len
+                }
+            }
+        };
         let brush = elliptical.then(|| {
             let scale_y = ry / rx;
             [1.0, 0.0, 0.0, scale_y, 0.0, center[1] * (1.0 - scale_y)]
@@ -522,11 +600,11 @@ impl Ksc0Sink {
             .extend_from_slice(&[1, u8::from(repeating), 0, 0, 0]);
         self.push_f32(center[0]);
         self.push_f32(center[1]);
-        self.push_f32(0.0);
+        self.push_f32(start_radius);
         self.push_f32(center[0]);
         self.push_f32(center[1]);
-        self.push_f32(radius);
-        self.write_gradient_stops(stops);
+        self.push_f32(end_radius);
+        self.write_gradient_stops(&buffer[..stop_len]);
         self.last_solid_paint = None;
         self.write_rect(rect);
         self.op_count = self.op_count.saturating_add(1);
@@ -540,25 +618,201 @@ impl Ksc0Sink {
         stops: &[GradientStop],
         repeating: bool,
     ) {
-        let repeating = repeating || stops_look_repeating(stops);
+        let base = angle_deg.to_radians() - core::f32::consts::FRAC_PI_2;
+        let mut buffer = [ZERO_GRADIENT_STOP; MAX_GRADIENT_STOPS];
+        let (start_angle, end_angle, stop_len) = if repeating {
+            match plan_gradient_stops(stops, &mut buffer) {
+                GradientPlan::Empty => (base, base + core::f32::consts::TAU, 0),
+                GradientPlan::Solid(color) | GradientPlan::Flat(color) => {
+                    self.fill_rect(rect, color);
+                    return;
+                }
+                GradientPlan::Stops { len, first, last } => (
+                    base + first * core::f32::consts::TAU,
+                    base + last * core::f32::consts::TAU,
+                    len,
+                ),
+            }
+        } else {
+            let mut raw = [ZERO_GRADIENT_STOP; MAX_GRADIENT_STOPS];
+            let count = sanitize_stops(stops, &mut raw);
+            if count == 1 {
+                self.fill_rect(rect, raw[0].color);
+                return;
+            }
+            let len = if count == 0 {
+                0
+            } else {
+                window_gradient_stops(&raw[..count], 0.0, 1.0, &mut buffer)
+            };
+            (base, base + core::f32::consts::TAU, len)
+        };
         let m = self.current_transform();
         self.buf.push(TAG_FILL);
         self.buf.push(0);
         self.write_transform(m);
         self.write_brush_transform(None);
         self.buf.push(PAINT_GRADIENT);
-        self.buf
-            .extend_from_slice(&[2, u8::from(repeating), 0, 0, 0]);
-        let start_angle = angle_deg.to_radians() - core::f32::consts::FRAC_PI_2;
+        // Sweep shaders wrap angles modulo 2pi, so Repeat keeps the top-right quadrant.
+        self.buf.extend_from_slice(&[2, 1, 0, 0, 0]);
         self.push_f32(center[0]);
         self.push_f32(center[1]);
         self.push_f32(start_angle);
-        self.push_f32(start_angle + core::f32::consts::TAU);
-        self.write_gradient_stops(stops);
+        self.push_f32(end_angle);
+        self.write_gradient_stops(&buffer[..stop_len]);
         self.last_solid_paint = None;
         self.write_rect(rect);
         self.op_count = self.op_count.saturating_add(1);
     }
+}
+
+enum GradientPlan {
+    Empty,
+    Solid(Rgba8),
+    Flat(Rgba8),
+    Stops { len: usize, first: f32, last: f32 },
+}
+
+fn sanitize_stops(stops: &[GradientStop], out: &mut [GradientStop; MAX_GRADIENT_STOPS]) -> usize {
+    let count = stops.len().min(MAX_GRADIENT_STOPS);
+    let mut prev = f32::NEG_INFINITY;
+    for (slot, stop) in out[..count].iter_mut().zip(&stops[..count]) {
+        let fallback = if prev.is_finite() { prev } else { 0.0 };
+        let raw = if stop.offset.is_finite() {
+            stop.offset
+        } else {
+            fallback
+        };
+        let offset = if prev.is_finite() { raw.max(prev) } else { raw };
+        prev = offset;
+        *slot = GradientStop {
+            offset,
+            color: stop.color,
+        };
+    }
+    count
+}
+
+fn plan_gradient_stops(
+    stops: &[GradientStop],
+    out: &mut [GradientStop; MAX_GRADIENT_STOPS],
+) -> GradientPlan {
+    let count = sanitize_stops(stops, out);
+    if count == 0 {
+        return GradientPlan::Empty;
+    }
+    if count == 1 {
+        return GradientPlan::Solid(out[0].color);
+    }
+    let first = out[0].offset;
+    let last = out[count - 1].offset;
+    if last <= first {
+        return GradientPlan::Flat(out[count - 1].color);
+    }
+    let span = last - first;
+    for stop in &mut out[..count] {
+        stop.offset = ((stop.offset - first) / span).clamp(0.0, 1.0);
+    }
+    GradientPlan::Stops {
+        len: count,
+        first,
+        last,
+    }
+}
+
+fn window_unit_stops(
+    stops: &[GradientStop],
+    out: &mut [GradientStop; MAX_GRADIENT_STOPS],
+) -> usize {
+    let mut raw = [ZERO_GRADIENT_STOP; MAX_GRADIENT_STOPS];
+    let count = sanitize_stops(stops, &mut raw);
+    if count == 0 {
+        return 0;
+    }
+    window_gradient_stops(&raw[..count], 0.0, 1.0, out)
+}
+
+fn lerp_point(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+fn lerp_rgba8(a: Rgba8, b: Rgba8, t: f32) -> Rgba8 {
+    let channel = |index: usize| {
+        let av = f32::from(a.0[index]);
+        let bv = f32::from(b.0[index]);
+        (av + (bv - av) * t).round().clamp(0.0, 255.0) as u8
+    };
+    Rgba8([channel(0), channel(1), channel(2), channel(3)])
+}
+
+fn sample_gradient_color(stops: &[GradientStop], t: f32) -> Rgba8 {
+    if stops.is_empty() {
+        return Rgba8::TRANSPARENT;
+    }
+    if t <= stops[0].offset {
+        return stops[0].color;
+    }
+    let last = stops[stops.len() - 1];
+    if t >= last.offset {
+        return last.color;
+    }
+    for pair in stops.windows(2) {
+        let left = pair[0];
+        let right = pair[1];
+        if t <= right.offset {
+            if t <= left.offset {
+                return left.color;
+            }
+            let span = right.offset - left.offset;
+            if span <= 0.0 {
+                return right.color;
+            }
+            let fraction = ((t - left.offset) / span).clamp(0.0, 1.0);
+            return lerp_rgba8(left.color, right.color, fraction);
+        }
+    }
+    last.color
+}
+
+fn window_gradient_stops(
+    raw: &[GradientStop],
+    win_start: f32,
+    win_end: f32,
+    out: &mut [GradientStop; MAX_GRADIENT_STOPS],
+) -> usize {
+    if raw.is_empty() {
+        return 0;
+    }
+    let span = win_end - win_start;
+    if !span.is_finite() || span <= 0.0 {
+        return 0;
+    }
+    out[0] = GradientStop {
+        offset: 0.0,
+        color: sample_gradient_color(raw, win_start),
+    };
+    let mut len = 1;
+    let max_interior = MAX_GRADIENT_STOPS - 2;
+    let mut interior = 0;
+    for stop in raw {
+        if stop.offset <= win_start || stop.offset >= win_end {
+            continue;
+        }
+        if interior >= max_interior {
+            break;
+        }
+        out[len] = GradientStop {
+            offset: ((stop.offset - win_start) / span).clamp(0.0, 1.0),
+            color: stop.color,
+        };
+        len += 1;
+        interior += 1;
+    }
+    out[len] = GradientStop {
+        offset: 1.0,
+        color: sample_gradient_color(raw, win_end),
+    };
+    len + 1
 }
 
 impl PaintSink for Ksc0Sink {
@@ -619,10 +873,10 @@ impl PaintSink for Ksc0Sink {
         self.push_f32(alpha.clamp(0.0, 1.0));
         self.write_transform(m);
         let fallback = ClipShape::Rect(PhysicalRect {
-            x: 0.0,
-            y: 0.0,
-            width: self.viewport_w as f32,
-            height: self.viewport_h as f32,
+            x: -LAYER_CLIP_BOUND,
+            y: -LAYER_CLIP_BOUND,
+            width: LAYER_CLIP_BOUND * 2.0,
+            height: LAYER_CLIP_BOUND * 2.0,
         });
         self.write_clip_shape(clip.unwrap_or(fallback));
         self.op_count = self.op_count.saturating_add(1);
@@ -728,9 +982,17 @@ impl PaintSink for Ksc0Sink {
         self.push_f32(shadow.rect.y);
         self.push_f32(shadow.rect.x + shadow.rect.width);
         self.push_f32(shadow.rect.y + shadow.rect.height);
-        for r in shadow.radii {
-            self.push_f32(r);
-            self.push_f32(r);
+        let radii_xy = shadow.radii_xy.unwrap_or_else(|| {
+            let mut pairs = [0.0_f32; 8];
+            for (index, radius) in shadow.radii.iter().enumerate() {
+                pairs[index * 2] = *radius;
+                pairs[index * 2 + 1] = *radius;
+            }
+            pairs
+        });
+        for pair in radii_xy.as_chunks::<2>().0 {
+            self.push_f32(pair[0]);
+            self.push_f32(pair[1]);
         }
         self.push_f32(shadow.offset_x);
         self.push_f32(shadow.offset_y);
@@ -777,6 +1039,38 @@ impl PaintSink for Ksc0Sink {
                 self.push_f32(g.y);
             }
         }
+        self.op_count = self.op_count.saturating_add(1);
+    }
+
+    fn draw_form_control_text(&mut self, rect: PhysicalRect, text: &str, color: Rgba8) {
+        let bytes = truncate_utf8_bytes(text, u16::MAX as usize).as_bytes();
+        if bytes.is_empty() {
+            return;
+        }
+        let height = if rect.height.is_finite() {
+            rect.height.max(1.0)
+        } else {
+            16.0
+        };
+        let x = if rect.x.is_finite() { rect.x } else { 0.0 };
+        let baseline_y = if rect.y.is_finite() {
+            rect.y + rect.height.max(0.0)
+        } else {
+            0.0
+        };
+        let m = self.current_transform();
+        self.buf.push(TAG_TEXT_RUN);
+        self.push_u32(FORM_CONTROL_FONT_ID);
+        self.push_f32(height.clamp(1.0, 256.0));
+        self.push_u16(0);
+        self.write_transform(m);
+        self.write_solid_paint(color);
+        self.push_i16(to_q3_clamped(x));
+        self.push_i16(to_q3_clamped(baseline_y));
+        self.push_u16(bytes.len() as u16);
+        self.buf.extend_from_slice(bytes);
+        self.push_u16(0);
+        self.buf.push(0);
         self.op_count = self.op_count.saturating_add(1);
     }
 
@@ -879,48 +1173,23 @@ impl PaintSink for Ksc0Sink {
     }
 }
 
-fn stops_look_repeating(stops: &[GradientStop]) -> bool {
-    if stops.len() < 3 {
-        return false;
+fn to_q3_clamped(value: f32) -> i16 {
+    if !value.is_finite() {
+        return 0;
     }
-    let first = stops[0];
-    let last = stops[stops.len() - 1];
-    if first.offset.abs() > 1e-3 || (last.offset - 1.0).abs() > 1e-3 {
-        return false;
-    }
-    if stops_periodic_any(stops) {
-        return true;
-    }
-    let body = &stops[..stops.len() - 1];
-    body.len() >= 3 && body[body.len() - 1].offset < 1.0 - 1e-3 && stops_periodic_any(body)
+    let scaled = (value * Q3_SCALE).round();
+    scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
 }
 
-fn stops_periodic_any(stops: &[GradientStop]) -> bool {
-    for period in 1..stops.len() {
-        if stops_periodic(stops, period) {
-            return true;
-        }
+fn truncate_utf8_bytes(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
     }
-    false
-}
-
-fn stops_periodic(stops: &[GradientStop], period: usize) -> bool {
-    let mut delta: Option<f32> = None;
-    for index in period..stops.len() {
-        if stops[index].color != stops[index - period].color {
-            return false;
-        }
-        let step = stops[index].offset - stops[index - period].offset;
-        if !step.is_finite() || step <= 0.0 {
-            return false;
-        }
-        match delta {
-            None => delta = Some(step),
-            Some(expected) if (expected - step).abs() > 1e-3 => return false,
-            Some(_) => {}
-        }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
     }
-    true
+    &text[..end]
 }
 
 #[inline]
@@ -1172,6 +1441,18 @@ mod tests {
         f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
     }
 
+    fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+        u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+    }
+
+    fn i16_at(bytes: &[u8], offset: usize) -> i16 {
+        i16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+    }
+
+    fn stop(offset: f32, color: Rgba8) -> GradientStop {
+        GradientStop { offset, color }
+    }
+
     #[test]
     fn conic_gradient_starts_at_top_and_encodes_repeat_extend() {
         let mut sink = Ksc0Sink::new(100, 100, false);
@@ -1181,7 +1462,7 @@ mod tests {
         assert_eq!(bytes[start], TAG_FILL);
         assert_eq!(bytes[start + 4], PAINT_GRADIENT);
         assert_eq!(bytes[start + 5], 2);
-        assert_eq!(bytes[start + 6], 0);
+        assert_eq!(bytes[start + 6], 1);
         let start_angle = f32_at(&bytes, start + 18);
         let end_angle = f32_at(&bytes, start + 22);
         assert!((start_angle + core::f32::consts::FRAC_PI_2).abs() < 1e-5);
@@ -1193,55 +1474,264 @@ mod tests {
     }
 
     #[test]
-    fn expanded_repeating_stops_encode_repeat_extend() {
+    fn explicit_repeating_flag_controls_extend_without_periodic_heuristic() {
         let red = Rgba8::new(255, 0, 0, 255);
         let blue = Rgba8::new(0, 0, 255, 255);
-        let expanded = [
-            GradientStop {
-                offset: 0.0,
-                color: red,
-            },
-            GradientStop {
-                offset: 0.25,
-                color: blue,
-            },
-            GradientStop {
-                offset: 0.5,
-                color: red,
-            },
-            GradientStop {
-                offset: 0.75,
-                color: blue,
-            },
-            GradientStop {
-                offset: 1.0,
-                color: red,
-            },
-        ];
+        let palindrome = [stop(0.0, red), stop(0.5, blue), stop(1.0, red)];
         let mut sink = Ksc0Sink::new(100, 100, false);
         sink.draw_linear_gradient(
             rect(0.0, 0.0, 50.0, 50.0),
             [0.0, 0.0],
             [50.0, 0.0],
-            &expanded,
+            &palindrome,
         );
         let bytes = sink.finish().to_vec();
         let start = HEADER_SIZE + 5;
-        assert_eq!(bytes[start + 6], 1);
-        let plain = [
-            GradientStop {
-                offset: 0.0,
-                color: red,
-            },
-            GradientStop {
-                offset: 1.0,
-                color: blue,
-            },
-        ];
-        let mut sink = Ksc0Sink::new(100, 100, false);
-        sink.draw_linear_gradient(rect(0.0, 0.0, 50.0, 50.0), [0.0, 0.0], [50.0, 0.0], &plain);
-        let bytes = sink.finish().to_vec();
         assert_eq!(bytes[start + 6], 0);
+        let mut repeat = Ksc0Sink::new(100, 100, false);
+        repeat.draw_linear_gradient_repeating(
+            rect(0.0, 0.0, 50.0, 50.0),
+            [0.0, 0.0],
+            [50.0, 0.0],
+            &palindrome,
+        );
+        let repeat_bytes = repeat.finish().to_vec();
+        assert_eq!(repeat_bytes[start + 6], 1);
+    }
+
+    #[test]
+    fn repeating_gradient_period_normalizes_geometry_and_stops() {
+        let red = Rgba8::new(255, 0, 0, 255);
+        let blue = Rgba8::new(0, 0, 255, 255);
+        let stops = [stop(0.25, red), stop(0.75, blue)];
+        let start = HEADER_SIZE + 5;
+
+        let mut linear = Ksc0Sink::new(100, 100, false);
+        linear.draw_linear_gradient_repeating(
+            rect(0.0, 0.0, 100.0, 50.0),
+            [0.0, 0.0],
+            [100.0, 0.0],
+            &stops,
+        );
+        let bytes = linear.finish().to_vec();
+        assert_eq!(bytes[start + 6], 1);
+        assert!((f32_at(&bytes, start + 10) - 25.0).abs() < 1e-3);
+        assert!((f32_at(&bytes, start + 18) - 75.0).abs() < 1e-3);
+        assert_eq!(u16_at(&bytes, start + 26), 2);
+        assert!(f32_at(&bytes, start + 28).abs() < 1e-4);
+        assert!((f32_at(&bytes, start + 49) - 1.0).abs() < 1e-4);
+
+        let mut radial = Ksc0Sink::new(100, 100, false);
+        radial.draw_radial_gradient_repeating(
+            rect(0.0, 0.0, 100.0, 100.0),
+            [50.0, 50.0],
+            [100.0, 100.0],
+            &stops,
+        );
+        let bytes = radial.finish().to_vec();
+        assert_eq!(bytes[start + 6], 1);
+        assert!((f32_at(&bytes, start + 18) - 25.0).abs() < 1e-3);
+        assert!((f32_at(&bytes, start + 30) - 75.0).abs() < 1e-3);
+        assert_eq!(u16_at(&bytes, start + 34), 2);
+
+        let mut conic = Ksc0Sink::new(100, 100, false);
+        conic.draw_conic_gradient_repeating(
+            rect(0.0, 0.0, 100.0, 100.0),
+            [50.0, 50.0],
+            0.0,
+            &stops,
+        );
+        let bytes = conic.finish().to_vec();
+        assert_eq!(bytes[start + 6], 1);
+        let base = -core::f32::consts::FRAC_PI_2;
+        let start_angle = f32_at(&bytes, start + 18);
+        let end_angle = f32_at(&bytes, start + 22);
+        assert!((start_angle - (base + 0.25 * core::f32::consts::TAU)).abs() < 1e-4);
+        assert!((end_angle - (base + 0.75 * core::f32::consts::TAU)).abs() < 1e-4);
+        assert_eq!(u16_at(&bytes, start + 26), 2);
+    }
+
+    #[test]
+    fn out_of_range_linear_stops_scale_endpoints() {
+        let red = Rgba8::new(255, 0, 0, 255);
+        let blue = Rgba8::new(0, 0, 255, 255);
+        let stops = [stop(0.0, red), stop(2.0, blue)];
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.draw_linear_gradient(
+            rect(0.0, 0.0, 100.0, 100.0),
+            [0.0, 0.0],
+            [0.0, 100.0],
+            &stops,
+        );
+        let bytes = sink.finish().to_vec();
+        let start = HEADER_SIZE + 5;
+        assert_eq!(bytes[start + 6], 0);
+        assert!(f32_at(&bytes, start + 14).abs() < 1e-4);
+        assert!((f32_at(&bytes, start + 22) - 200.0).abs() < 1e-3);
+        assert_eq!(u16_at(&bytes, start + 26), 2);
+        assert!(f32_at(&bytes, start + 28).abs() < 1e-4);
+        assert!((f32_at(&bytes, start + 49) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn out_of_range_radial_stops_crop_and_scale() {
+        let red = Rgba8::new(255, 0, 0, 255);
+        let blue = Rgba8::new(0, 0, 255, 255);
+        let stops = [stop(-0.5, red), stop(0.5, blue)];
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.draw_radial_gradient(
+            rect(0.0, 0.0, 100.0, 100.0),
+            [50.0, 50.0],
+            [100.0, 100.0],
+            &stops,
+        );
+        let bytes = sink.finish().to_vec();
+        let start = HEADER_SIZE + 5;
+        assert!(f32_at(&bytes, start + 18).abs() < 1e-4);
+        assert!((f32_at(&bytes, start + 30) - 50.0).abs() < 1e-3);
+        assert_eq!(u16_at(&bytes, start + 34), 2);
+        assert!(f32_at(&bytes, start + 36).abs() < 1e-4);
+        assert!((f32_at(&bytes, start + 41) - 0.502).abs() < 0.01);
+        assert!((f32_at(&bytes, start + 49) - 0.502).abs() < 0.01);
+        assert!((f32_at(&bytes, start + 57) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn conic_non_repeating_out_of_range_stops_window_to_unit_turn() {
+        let red = Rgba8::new(255, 0, 0, 255);
+        let blue = Rgba8::new(0, 0, 255, 255);
+        let stops = [stop(0.0, red), stop(1.25, blue)];
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.draw_conic_gradient(rect(0.0, 0.0, 100.0, 100.0), [50.0, 50.0], 0.0, &stops);
+        let bytes = sink.finish().to_vec();
+        let start = HEADER_SIZE + 5;
+        let start_angle = f32_at(&bytes, start + 18);
+        let end_angle = f32_at(&bytes, start + 22);
+        assert!((end_angle - start_angle - core::f32::consts::TAU).abs() < 1e-4);
+        assert_eq!(u16_at(&bytes, start + 26), 2);
+        assert!(f32_at(&bytes, start + 28).abs() < 1e-4);
+        assert!((f32_at(&bytes, start + 49) - 1.0).abs() < 1e-4);
+        assert!((f32_at(&bytes, start + 54) - 0.2).abs() < 0.01);
+        assert!((f32_at(&bytes, start + 62) - 0.8).abs() < 0.01);
+    }
+
+    #[test]
+    fn non_repeating_flat_stops_keep_hard_stop() {
+        let red = Rgba8::new(255, 0, 0, 255);
+        let blue = Rgba8::new(0, 0, 255, 255);
+        let stops = [stop(0.5, red), stop(0.5, blue)];
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.draw_linear_gradient(rect(0.0, 0.0, 50.0, 50.0), [0.0, 0.0], [50.0, 0.0], &stops);
+        let bytes = sink.finish().to_vec();
+        let start = HEADER_SIZE + 5;
+        assert_eq!(bytes[start], TAG_FILL);
+        assert_eq!(bytes[start + 4], PAINT_GRADIENT);
+        assert_eq!(bytes[start + 6], 0);
+        assert_eq!(u16_at(&bytes, start + 26), 4);
+        assert!(f32_at(&bytes, start + 28).abs() < 1e-4);
+        assert!((f32_at(&bytes, start + 49) - 0.5).abs() < 1e-4);
+        assert!((f32_at(&bytes, start + 70) - 0.5).abs() < 1e-4);
+        assert!((f32_at(&bytes, start + 91) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn degenerate_gradient_span_fills_last_stop_color() {
+        let red = Rgba8::new(255, 0, 0, 255);
+        let blue = Rgba8::new(0, 0, 255, 255);
+        let stops = [stop(0.5, red), stop(0.5, blue)];
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.draw_linear_gradient_repeating(
+            rect(0.0, 0.0, 50.0, 50.0),
+            [0.0, 0.0],
+            [50.0, 0.0],
+            &stops,
+        );
+        let bytes = sink.finish().to_vec();
+        let start = HEADER_SIZE + 5;
+        assert_eq!(bytes[start], TAG_FILL);
+        assert_eq!(bytes[start + 4], PAINT_SOLID);
+        assert_eq!(&bytes[start + 5..start + 9], &blue.0);
+    }
+
+    #[test]
+    fn gradient_stop_count_capped_at_max() {
+        let red = Rgba8::new(255, 0, 0, 255);
+        let stops: Vec<GradientStop> = (0..300)
+            .map(|index| stop(index as f32 / 300.0, red))
+            .collect();
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.draw_linear_gradient(rect(0.0, 0.0, 50.0, 50.0), [0.0, 0.0], [50.0, 0.0], &stops);
+        let bytes = sink.finish().to_vec();
+        let start = HEADER_SIZE + 5;
+        assert_eq!(u16_at(&bytes, start + 26), MAX_GRADIENT_STOPS as u16);
+    }
+
+    #[test]
+    fn layer_without_clip_uses_unbounded_fallback_rect() {
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.push_layer(BlendModeKind::Normal, 0.5, None);
+        sink.pop_layer();
+        let bytes = sink.finish().to_vec();
+        let start = HEADER_SIZE + 5;
+        assert_eq!(bytes[start], TAG_PUSH_LAYER);
+        assert_eq!(bytes[start + 8], PATH_PREC_RECT_F32);
+        assert!((f32_at(&bytes, start + 9) + LAYER_CLIP_BOUND).abs() < 1.0);
+        assert!((f32_at(&bytes, start + 13) + LAYER_CLIP_BOUND).abs() < 1.0);
+        assert!((f32_at(&bytes, start + 17) - LAYER_CLIP_BOUND).abs() < 1.0);
+        assert!((f32_at(&bytes, start + 21) - LAYER_CLIP_BOUND).abs() < 1.0);
+    }
+
+    #[test]
+    fn box_shadow_encodes_elliptical_radii_pairs() {
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.draw_box_shadow(BoxShadowParams {
+            rect: rect(0.0, 0.0, 10.0, 10.0),
+            radii: [4.0; 4],
+            radii_xy: Some([10.0, 5.0, 8.0, 4.0, 6.0, 3.0, 2.0, 1.0]),
+            offset_x: 1.0,
+            offset_y: 2.0,
+            blur_radius: 4.0,
+            spread_radius: 0.0,
+            color: Rgba8::BLACK,
+            inset: false,
+        });
+        let bytes = sink.finish().to_vec();
+        let start = HEADER_SIZE + 5;
+        assert_eq!(bytes[start], TAG_BOX_SHADOW);
+        assert!((f32_at(&bytes, start + 18) - 10.0).abs() < 1e-4);
+        assert!((f32_at(&bytes, start + 22) - 5.0).abs() < 1e-4);
+        assert!((f32_at(&bytes, start + 42) - 2.0).abs() < 1e-4);
+        assert!((f32_at(&bytes, start + 46) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn form_control_text_emits_text_run() {
+        let color = Rgba8::new(255, 0, 0, 255);
+        let mut sink = Ksc0Sink::new(200, 100, false);
+        sink.draw_form_control_text(rect(10.0, 20.0, 100.0, 20.0), "hello", color);
+        let bytes = sink.finish().to_vec();
+        let start = HEADER_SIZE + 5;
+        assert_eq!(bytes[start], TAG_TEXT_RUN);
+        assert_eq!(u32_at(&bytes, start + 1), FORM_CONTROL_FONT_ID);
+        assert!((f32_at(&bytes, start + 5) - 20.0).abs() < 1e-4);
+        assert_eq!(u16_at(&bytes, start + 9), 0);
+        assert_eq!(bytes[start + 11], TXFORM_IDENTITY);
+        assert_eq!(bytes[start + 12], PAINT_SOLID);
+        assert_eq!(&bytes[start + 13..start + 17], &color.0);
+        assert_eq!(i16_at(&bytes, start + 17), 80);
+        assert_eq!(i16_at(&bytes, start + 19), 320);
+        assert_eq!(u16_at(&bytes, start + 21), 5);
+        assert_eq!(&bytes[start + 23..start + 28], b"hello");
+        assert_eq!(u16_at(&bytes, start + 28), 0);
+        assert_eq!(bytes[start + 30], 0);
+        assert_eq!(sink.op_count(), 1);
+    }
+
+    #[test]
+    fn form_control_text_empty_is_noop() {
+        let mut sink = Ksc0Sink::new(200, 100, false);
+        sink.draw_form_control_text(rect(10.0, 20.0, 100.0, 20.0), "", Rgba8::BLACK);
+        assert_eq!(sink.op_count(), 0);
     }
 
     #[test]

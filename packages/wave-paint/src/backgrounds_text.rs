@@ -6,12 +6,13 @@
 
 use crate::borders_shadows::{build_contour_path_elliptical, CornerRadius};
 use crate::style_extract::{
-    absolute_to_rgba8, border_radii, computed_border_widths, extract_background_layers,
-    extract_border_spec, extract_text_decoration, extract_text_shadows, resolve_element_node,
+    absolute_to_rgba8, border_radii, computed_border_widths,
+    extract_background_layers_with_viewport, extract_border_spec, extract_text_decoration,
+    extract_text_shadows, resolve_element_node,
 };
 use crate::{
-    ClipShape, GradientStop, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintResourceProvider,
-    PaintSink, Rgba8,
+    BlendModeKind, ClipShape, FilterOp, GradientStop, PaintGlyph, PaintGlyphRun, PaintPartKind,
+    PaintResourceProvider, PaintSink, Rgba8,
 };
 use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
@@ -23,9 +24,13 @@ pub const MAX_TILES_PER_AXIS: usize = 512;
 /// Hard total tile cap across both axes for backgrounds and gradients.
 pub const MAX_TOTAL_TILES: usize = 4096;
 
+/// Hard cap on `tiles * stops` emitted for one tiled gradient layer.
+pub const MAX_GRADIENT_TILE_STOPS: usize = 65_536;
+
 const BORDER_WIDTH: f32 = 1.0;
 const CONTROL_INSET: f32 = 0.25;
 const DEFAULT_THICKNESS: f32 = 1.0;
+const MAX_DECORATION_SEGMENTS: usize = 4096;
 
 /// One background layer painted inside an element border box.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +75,68 @@ pub struct TextShadowSpec {
     pub dy: f32,
     pub blur: f32,
     pub color: Rgba8,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum DecorationStyle {
+    #[default]
+    Solid,
+    Double,
+    Dotted,
+    Dashed,
+    Wavy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DecorationRun {
+    spec: TextDecorationSpec,
+    style: DecorationStyle,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DecorationList {
+    inline: [Option<DecorationRun>; 2],
+    spill: Vec<DecorationRun>,
+}
+
+impl DecorationList {
+    fn new() -> Self {
+        Self {
+            inline: [None, None],
+            spill: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, run: DecorationRun) {
+        if let Some(slot) = self.inline.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(run);
+        } else {
+            self.spill.push(run);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inline.iter().all(Option::is_none) && self.spill.is_empty()
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &DecorationRun> {
+        self.inline.iter().flatten().chain(self.spill.iter())
+    }
+
+    fn any_flags(&self) -> bool {
+        self.iter().any(|run| run.spec.flags != 0)
+    }
+}
+
+fn decoration_style(kind: style::values::computed::TextDecorationStyle) -> DecorationStyle {
+    use style::values::computed::TextDecorationStyle as Style;
+    match kind {
+        Style::Dotted => DecorationStyle::Dotted,
+        Style::Dashed => DecorationStyle::Dashed,
+        Style::Double => DecorationStyle::Double,
+        Style::Wavy => DecorationStyle::Wavy,
+        Style::Solid | Style::None => DecorationStyle::Solid,
+    }
 }
 
 /// Semantic form control appearance and text payload.
@@ -188,6 +255,7 @@ pub fn paint_backgrounds<S: PaintSink>(
                         clip,
                         *layer_rect,
                         *repeat,
+                        gradient_tile_cap(stops.len()),
                         |sink, tile_rect, _, _| {
                             let (start, end) = linear_gradient_endpoints(tile_rect, *angle_deg);
                             if *repeating {
@@ -214,6 +282,7 @@ pub fn paint_backgrounds<S: PaintSink>(
                         clip,
                         *layer_rect,
                         *repeat,
+                        gradient_tile_cap(stops.len()),
                         |sink, tile_rect, dx, dy| {
                             let shifted = [center[0] + dx, center[1] + dy];
                             if *repeating {
@@ -245,6 +314,7 @@ pub fn paint_backgrounds<S: PaintSink>(
                         clip,
                         *layer_rect,
                         *repeat,
+                        gradient_tile_cap(stops.len()),
                         |sink, tile_rect, dx, dy| {
                             let shifted = [center[0] + dx, center[1] + dy];
                             if *repeating {
@@ -300,6 +370,10 @@ pub fn paint_backgrounds<S: PaintSink>(
     }
 }
 
+fn gradient_tile_cap(stops_len: usize) -> usize {
+    MAX_TOTAL_TILES.min(MAX_GRADIENT_TILE_STOPS / stops_len.max(1))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_gradient_tiles<S: PaintSink>(
     sink: &mut S,
@@ -308,6 +382,7 @@ fn paint_gradient_tiles<S: PaintSink>(
     clip: &Option<ClipShape>,
     tile_rect: PhysicalRect,
     repeat: [bool; 2],
+    max_tiles: usize,
     mut draw: impl FnMut(&mut S, PhysicalRect, f32, f32),
 ) {
     let clip_rect = clip.as_ref().map_or(border_rect, clip_bounds);
@@ -326,7 +401,7 @@ fn paint_gradient_tiles<S: PaintSink>(
         x: tile_rect.x,
         y: tile_rect.y,
     };
-    if let Some(grid) = tile_grid(tile_position, tile_size, visible, repeat) {
+    if let Some(grid) = tile_grid(tile_position, tile_size, visible, repeat, max_tiles) {
         for_each_tile(grid, tile_position, tile_size, |tile, dx, dy| {
             draw(sink, tile, dx, dy);
         });
@@ -349,6 +424,7 @@ fn tile_grid(
     tile: PhysicalSize,
     visible: PhysicalRect,
     repeat: [bool; 2],
+    max_tiles: usize,
 ) -> Option<TileGrid> {
     let (vx0, vx1) = (visible.x, visible.x + visible.width);
     let (vy0, vy1) = (visible.y, visible.y + visible.height);
@@ -357,7 +433,7 @@ fn tile_grid(
         tile_axis_range(tile_position.y, tile.height, vy0, vy1, repeat[1])?;
     let total = (col_count as usize)
         .saturating_mul(row_count as usize)
-        .min(MAX_TOTAL_TILES);
+        .min(max_tiles);
     (total > 0).then_some(TileGrid {
         col_start,
         col_count,
@@ -404,7 +480,7 @@ fn paint_tiled_image<S: PaintSink>(
     tile: PhysicalSize,
     repeat: [bool; 2],
 ) {
-    let Some(grid) = tile_grid(tile_position, tile, visible, repeat) else {
+    let Some(grid) = tile_grid(tile_position, tile, visible, repeat, MAX_TOTAL_TILES) else {
         return;
     };
     for_each_tile(grid, tile_position, tile, |tile_rect, _, _| {
@@ -496,6 +572,16 @@ pub fn paint_line_boxes<S: PaintSink>(
 }
 
 /// Paint line boxes with document-backed per-run colors, decorations, and spans.
+fn dom_depth(doc: &Document, node: NodeId) -> usize {
+    let mut depth = 0usize;
+    let mut current = doc.links(node).and_then(|links| links.parent);
+    while let Some(id) = current {
+        depth += 1;
+        current = doc.links(id).and_then(|links| links.parent);
+    }
+    depth
+}
+
 pub fn paint_line_boxes_with_context<S: PaintSink>(
     sink: &mut S,
     tree: &FragmentTree,
@@ -504,14 +590,27 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
     glyph_scratch: &mut Vec<PaintGlyph>,
 ) {
     let opacity = ctx.opacity.clamp(0.0, 1.0);
+    let mut decorations: Vec<(usize, usize)> = Vec::new();
     for line in tree.lines_for(frag) {
-        for item in tree.line_items(line) {
+        let items = tree.line_items(line);
+        decorations.clear();
+        for (index, item) in items.iter().enumerate() {
+            if let LineItem::InlineBoxDecoration { node_id, .. } = item {
+                let depth = ctx
+                    .doc
+                    .and_then(|doc| node_id.map(|node| dom_depth(doc, node)))
+                    .unwrap_or(0);
+                decorations.push((depth, index));
+            }
+        }
+        decorations.sort_unstable_by_key(|&(depth, index)| (depth, index));
+        for &(_, index) in &decorations {
             if let LineItem::InlineBoxDecoration {
                 rect: local,
                 margin_offset_x,
                 opacity: item_opacity,
                 node_id,
-            } = item
+            } = &items[index]
             {
                 paint_inline_decoration(
                     sink,
@@ -523,7 +622,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                 );
             }
         }
-        for item in tree.line_items(line) {
+        for item in items {
             if matches!(item, LineItem::TextRun { .. }) {
                 if let Some(style) = resolve_text_run_style(ctx, item) {
                     paint_text_run(sink, tree, line, item, ctx.abs_origin, style, glyph_scratch);
@@ -561,7 +660,7 @@ fn paint_inline_decoration<S: PaintSink>(
                     let radii = border_radii(cv, target);
                     let border = computed_border_widths(cv);
                     let padding = wave_layout::geometry::PhysicalEdges::default();
-                    let layers = extract_background_layers(
+                    let layers = extract_background_layers_with_viewport(
                         cv,
                         Some(element),
                         target,
@@ -571,6 +670,7 @@ fn paint_inline_decoration<S: PaintSink>(
                         border,
                         padding,
                         ctx.provider,
+                        Some(ctx.viewport_clip),
                     );
                     if !layers.is_empty() {
                         paint_backgrounds(
@@ -643,8 +743,19 @@ fn is_decoration_boundary(cv: &style::properties::ComputedValues) -> bool {
 struct ResolvedTextRunStyle {
     color: Rgba8,
     opacity: f32,
-    decoration: Option<TextDecorationSpec>,
+    decorations: DecorationList,
     shadows: Vec<TextShadowSpec>,
+}
+
+fn fallback_decorations(decoration: Option<TextDecorationSpec>) -> DecorationList {
+    let mut decorations = DecorationList::new();
+    if let Some(spec) = decoration {
+        decorations.push(DecorationRun {
+            spec,
+            style: DecorationStyle::Solid,
+        });
+    }
+    decorations
 }
 
 fn resolve_text_run_style(
@@ -660,7 +771,7 @@ fn resolve_text_run_style(
         return Some(ResolvedTextRunStyle {
             color: ctx.text_color,
             opacity: ctx.opacity,
-            decoration: ctx.decoration,
+            decorations: fallback_decorations(ctx.decoration),
             shadows: Vec::new(),
         });
     };
@@ -671,7 +782,7 @@ fn resolve_text_run_style(
         return Some(ResolvedTextRunStyle {
             color: ctx.text_color,
             opacity: ctx.opacity,
-            decoration: ctx.decoration,
+            decorations: fallback_decorations(ctx.decoration),
             shadows: Vec::new(),
         });
     };
@@ -682,7 +793,7 @@ fn resolve_text_run_style(
         return Some(ResolvedTextRunStyle {
             color: ctx.text_color,
             opacity: ctx.opacity,
-            decoration: ctx.decoration,
+            decorations: fallback_decorations(ctx.decoration),
             shadows: Vec::new(),
         });
     };
@@ -690,7 +801,7 @@ fn resolve_text_run_style(
         return Some(ResolvedTextRunStyle {
             color: ctx.text_color,
             opacity: ctx.opacity,
-            decoration: ctx.decoration,
+            decorations: fallback_decorations(ctx.decoration),
             shadows: Vec::new(),
         });
     };
@@ -707,7 +818,7 @@ fn resolve_text_run_style(
         return Some(ResolvedTextRunStyle {
             color: ctx.text_color,
             opacity: ctx.opacity,
-            decoration: ctx.decoration,
+            decorations: fallback_decorations(ctx.decoration),
             shadows: Vec::new(),
         });
     };
@@ -715,7 +826,7 @@ fn resolve_text_run_style(
         return None;
     }
     let mut inline_opacity = 1.0_f32;
-    let mut decoration: Option<TextDecorationSpec> = None;
+    let mut decorations = DecorationList::new();
     let mut cur = Some(element);
     let mut below_frag = true;
     let root = doc.root();
@@ -733,17 +844,17 @@ fn resolve_text_run_style(
                 1.0
             };
             let boundary = is_decoration_boundary(cv);
-            let deco = extract_text_decoration(cv, *font_size_px);
+            let deco = extract_text_decoration(cv, *font_size_px).map(|spec| DecorationRun {
+                spec,
+                style: decoration_style(cv.get_text().text_decoration_style),
+            });
             (opacity, boundary, deco)
         });
         let mut boundary = false;
         if let Some((opacity, is_boundary, deco)) = step {
             inline_opacity *= opacity;
-            if let Some(spec) = deco {
-                match &mut decoration {
-                    Some(existing) => existing.flags |= spec.flags,
-                    None => decoration = Some(spec),
-                }
+            if let Some(run) = deco {
+                decorations.push(run);
             }
             boundary = is_boundary;
         }
@@ -752,13 +863,13 @@ fn resolve_text_run_style(
         }
         cur = doc.links(id).and_then(|links| links.parent);
     }
-    if decoration.is_none() {
-        decoration = ctx.decoration;
+    if decorations.is_empty() {
+        decorations = fallback_decorations(ctx.decoration);
     }
     Some(ResolvedTextRunStyle {
         color,
         opacity: (inline_opacity * ctx.opacity).clamp(0.0, 1.0),
-        decoration,
+        decorations,
         shadows,
     })
 }
@@ -820,7 +931,7 @@ fn paint_text_run<S: PaintSink>(
         sink.push_transform([0.0, 1.0, -1.0, 0.0, f64::from(bx), f64::from(by)]);
     }
     let mut shadow_glyphs: Vec<PaintGlyph> = Vec::with_capacity(glyph_scratch.len());
-    for shadow in &style.shadows {
+    for shadow in style.shadows.iter().rev() {
         let color = shadow.color.with_opacity(style.opacity);
         if color.is_transparent() {
             continue;
@@ -836,6 +947,11 @@ fn paint_text_run<S: PaintSink>(
             y: glyph.y + dy,
             ..*glyph
         }));
+        let blurred = shadow.blur > 0.0;
+        if blurred {
+            sink.push_layer_filter(&[FilterOp::GaussianBlur(shadow.blur * 0.5)]);
+            sink.push_layer(BlendModeKind::Normal, 1.0, None);
+        }
         sink.draw_glyph_run(PaintGlyphRun {
             font_id: *font_id,
             font_size_px: *font_size_px,
@@ -844,6 +960,9 @@ fn paint_text_run<S: PaintSink>(
             is_vertical: vert,
             glyphs: &shadow_glyphs,
         });
+        if blurred {
+            sink.pop_layer();
+        }
     }
     if let Some(node) = node_id {
         sink.begin_part(*node, PaintPartKind::Text);
@@ -862,9 +981,7 @@ fn paint_text_run<S: PaintSink>(
     if vert {
         sink.pop_transform();
     }
-    if let Some(spec) = style.decoration {
-        let thickness = positive_or(spec.thickness, DEFAULT_THICKNESS);
-        let color = spec.color.with_opacity(style.opacity);
+    if !style.decorations.is_empty() {
         let size = positive_or(*font_size_px, 0.0);
         let lines = [
             (TextDecorationFlags::UNDERLINE, 0.1),
@@ -872,27 +989,170 @@ fn paint_text_run<S: PaintSink>(
             (TextDecorationFlags::LINE_THROUGH, -0.3),
         ];
         let w = width.max(0.0);
-        let began = spec.flags != 0;
+        let began = style.decorations.any_flags();
         if let Some(node) = node_id {
             if began {
                 sink.begin_part(*node, PaintPartKind::TextDecoration);
             }
         }
-        for (flag, ratio) in lines {
-            if spec.flags & flag == 0 {
-                continue;
+        for run in style.decorations.iter().rev() {
+            let spec = run.spec;
+            let thickness = positive_or(spec.thickness, DEFAULT_THICKNESS);
+            let color = spec.color.with_opacity(style.opacity);
+            for (flag, ratio) in lines {
+                if spec.flags & flag == 0 {
+                    continue;
+                }
+                let offset = size * ratio;
+                let line_rect = if vert {
+                    rect(bx - offset - thickness, by, thickness, w)
+                } else {
+                    rect(bx, by + offset, w, thickness)
+                };
+                paint_decoration_line(sink, line_rect, thickness, run.style, color, vert);
             }
-            let offset = size * ratio;
-            let line_rect = if vert {
-                rect(bx - offset - thickness, by, thickness, w)
-            } else {
-                rect(bx, by + offset, w, thickness)
-            };
-            sink.fill_rect(line_rect, color);
         }
         if began && node_id.is_some() {
             sink.end_part();
         }
+    }
+}
+
+fn paint_decoration_line<S: PaintSink>(
+    sink: &mut S,
+    line_rect: PhysicalRect,
+    thickness: f32,
+    style: DecorationStyle,
+    color: Rgba8,
+    vertical: bool,
+) {
+    match style {
+        DecorationStyle::Solid => sink.fill_rect(line_rect, color),
+        DecorationStyle::Double => paint_double_line(sink, line_rect, thickness, color, vertical),
+        DecorationStyle::Dotted => {
+            paint_dashed_line(
+                sink, line_rect, thickness, thickness, thickness, color, vertical,
+            );
+        }
+        DecorationStyle::Dashed => {
+            let dash = (thickness * 3.0).max(thickness);
+            paint_dashed_line(sink, line_rect, thickness, dash, thickness, color, vertical);
+        }
+        DecorationStyle::Wavy => paint_wavy_line(sink, line_rect, thickness, color, vertical),
+    }
+}
+
+fn paint_double_line<S: PaintSink>(
+    sink: &mut S,
+    line_rect: PhysicalRect,
+    thickness: f32,
+    color: Rgba8,
+    vertical: bool,
+) {
+    let part = (thickness / 3.0).max(0.25);
+    let gap = (thickness - part * 2.0).max(0.0);
+    let second_offset = part + gap;
+    let first = if vertical {
+        rect(line_rect.x, line_rect.y, part, line_rect.height)
+    } else {
+        rect(line_rect.x, line_rect.y, line_rect.width, part)
+    };
+    let second = if vertical {
+        rect(
+            line_rect.x + second_offset,
+            line_rect.y,
+            part,
+            line_rect.height,
+        )
+    } else {
+        rect(
+            line_rect.x,
+            line_rect.y + second_offset,
+            line_rect.width,
+            part,
+        )
+    };
+    sink.fill_rect(first, color);
+    sink.fill_rect(second, color);
+}
+
+fn paint_dashed_line<S: PaintSink>(
+    sink: &mut S,
+    line_rect: PhysicalRect,
+    _thickness: f32,
+    dash: f32,
+    gap: f32,
+    color: Rgba8,
+    vertical: bool,
+) {
+    let length = if vertical {
+        line_rect.height
+    } else {
+        line_rect.width
+    };
+    if length <= 0.0 || dash <= 0.0 {
+        return;
+    }
+    let period = (dash + gap).max(dash);
+    let mut offset = 0.0;
+    let mut drawn = 0usize;
+    while offset < length && drawn < MAX_DECORATION_SEGMENTS {
+        let segment = dash.min(length - offset);
+        let segment_rect = if vertical {
+            rect(line_rect.x, line_rect.y + offset, line_rect.width, segment)
+        } else {
+            rect(line_rect.x + offset, line_rect.y, segment, line_rect.height)
+        };
+        sink.fill_rect(segment_rect, color);
+        offset += period;
+        drawn += 1;
+    }
+}
+
+fn paint_wavy_line<S: PaintSink>(
+    sink: &mut S,
+    line_rect: PhysicalRect,
+    thickness: f32,
+    color: Rgba8,
+    vertical: bool,
+) {
+    let length = if vertical {
+        line_rect.height
+    } else {
+        line_rect.width
+    };
+    if length <= 0.0 {
+        return;
+    }
+    let step = (thickness * 2.0).max(1.0);
+    let amplitude = (thickness * 0.5).max(0.0);
+    let mut offset = 0.0;
+    let mut index = 0usize;
+    while offset < length && index < MAX_DECORATION_SEGMENTS {
+        let segment = step.min(length - offset);
+        let shift = if index.is_multiple_of(2) {
+            -amplitude
+        } else {
+            amplitude
+        };
+        let segment_rect = if vertical {
+            rect(
+                line_rect.x + shift,
+                line_rect.y + offset,
+                line_rect.width,
+                segment,
+            )
+        } else {
+            rect(
+                line_rect.x + offset,
+                line_rect.y + shift,
+                segment,
+                line_rect.height,
+            )
+        };
+        sink.fill_rect(segment_rect, color);
+        offset += step;
+        index += 1;
     }
 }
 
@@ -998,10 +1258,10 @@ fn inset_rect(control: PhysicalRect) -> PhysicalRect {
 #[rustfmt::skip]
 mod tests {
     use super::{linear_gradient_endpoints, paint_backgrounds, paint_form_control, paint_line_boxes, paint_line_boxes_with_context, rect};
-    use super::{BackgroundLayer, FormControlPaintSpec, LinePaintContext, TextDecorationFlags, TextDecorationSpec, MAX_TILES_PER_AXIS, MAX_TOTAL_TILES};
+    use super::{BackgroundLayer, FormControlPaintSpec, LinePaintContext, TextDecorationFlags, TextDecorationSpec, MAX_GRADIENT_TILE_STOPS, MAX_TILES_PER_AXIS, MAX_TOTAL_TILES};
     use crate::borders_shadows::CornerRadius;
     use crate::ksc0_sink::{Ksc0Sink, HEADER_SIZE};
-    use crate::{ClipShape, GradientStop, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintSink, Rgba8};
+    use crate::{BlendModeKind, ClipShape, FilterOp, GradientStop, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintSink, Rgba8};
     use wave_dom::{Document, NodeId};
     use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree, LineBox, LineItem};
     use wave_layout::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize}; use wave_layout::BoxId;
@@ -1017,6 +1277,8 @@ mod tests {
         gradients: Vec<(&'static str, PhysicalRect)>,
         gradient_stops: Vec<Vec<GradientStop>>,
         form_texts: Vec<(PhysicalRect, String, Rgba8)>,
+        layer_filters: Vec<Vec<FilterOp>>,
+        layers: Vec<(BlendModeKind, f32)>,
         events: Vec<&'static str>,
     }
 
@@ -1025,6 +1287,9 @@ mod tests {
         fn pop_transform(&mut self) {}
         fn push_clip(&mut self, _: ClipShape) {} fn pop_clip(&mut self) {}
         fn push_opacity(&mut self, a: f32) { self.opacities.push(a); } fn pop_opacity(&mut self) {}
+        fn push_layer_filter(&mut self, filters: &[FilterOp]) { self.layer_filters.push(filters.to_vec()); self.events.push("layer_filter"); }
+        fn push_layer(&mut self, blend: BlendModeKind, alpha: f32, _: Option<ClipShape>) { self.layers.push((blend, alpha)); self.events.push("layer"); }
+        fn pop_layer(&mut self) { self.events.push("/layer"); }
         fn fill_rect(&mut self, r: PhysicalRect, c: Rgba8) { self.fills.push((r, c)); self.events.push("fill"); }
         fn draw_glyph_run(&mut self, run: PaintGlyphRun<'_>) { self.glyph_runs.push((run.color, run.baseline_y, run.is_vertical, run.glyphs.to_vec())); self.events.push("glyph"); }
         fn draw_image_ref(&mut self, r: PhysicalRect, h: u64) { self.images.push((r, h)); }
@@ -1336,7 +1601,7 @@ mod tests {
     }
 
     #[test]
-    fn repeating_gradients_set_ksc0_extend_without_expanding_stops() {
+    fn repeating_gradients_normalize_ksc0_period_and_extend() {
         let border = rect(0.0, 0.0, 100.0, 100.0);
         let stops = vec![
             GradientStop { offset: 0.0, color: Rgba8::BLACK },
@@ -1354,12 +1619,121 @@ mod tests {
                 let base = HEADER_SIZE + 5;
                 assert_eq!(bytes[base + 4], 0x01, "PAINT_GRADIENT kind {kind}");
                 assert_eq!(bytes[base + 5], kind);
-                assert_eq!(bytes[base + 6], u8::from(repeating), "extend kind {kind}");
+                let expected_extend = u8::from(repeating || kind == 2);
+                assert_eq!(bytes[base + 6], expected_extend, "extend kind {kind}");
                 let count_at = base + stop_count_offset;
-                assert_eq!(ksc0_u16(&bytes, count_at), 2, "stop count kind {kind}");
+                let count = ksc0_u16(&bytes, count_at);
                 assert_close(ksc0_f32(&bytes, count_at + 2), 0.0);
-                assert_close(ksc0_f32(&bytes, count_at + 2 + 21), 0.25);
+                if kind == 2 && !repeating {
+                    assert_eq!(count, 3, "windowed conic stops");
+                    assert_close(ksc0_f32(&bytes, count_at + 2 + 21), 0.25);
+                    assert_close(ksc0_f32(&bytes, count_at + 2 + 42), 1.0);
+                } else {
+                    assert_eq!(count, 2, "normalized period stops");
+                    assert_close(ksc0_f32(&bytes, count_at + 2 + 21), 1.0);
+                }
             }
         }
+    }
+
+    #[test]
+    fn inline_decoration_fixed_background_sizes_against_viewport() {
+        let (doc, span) = styled_doc(
+            "<!doctype html><html><head><style>#s{background-image:linear-gradient(rgb(255,0,0),rgb(0,0,255));background-attachment:fixed;background-repeat:no-repeat}</style></head><body><span id='s'>x</span></body></html>",
+            "#s",
+        );
+        let mut tree = FragmentTree::new();
+        let lines = [line(&mut tree, 12.0, &[LineItem::InlineBoxDecoration {
+            node_id: Some(span), rect: rect(0.0, 0.0, 20.0, 20.0), margin_offset_x: 0.0, opacity: 1.0,
+        }])];
+        let (start, len) = tree.push_lines(lines);
+        let frag = fragment(FragmentPayload::LineRange { start, len });
+        let ctx = LinePaintContext {
+            doc: Some(&doc), frag_node: None, abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
+            text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
+            viewport_clip: rect(0.0, 0.0, 100.0, 100.0), provider: None, fragment_hidden: false,
+        };
+        let mut sink = RecordingSink::default();
+        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut Vec::new());
+        let (_, gradient_rect) = sink.gradients.iter().find(|(kind, _)| *kind == "linear").expect("fixed gradient");
+        assert_close(gradient_rect.width, 100.0);
+        assert_close(gradient_rect.height, 100.0);
+    }
+
+    #[test]
+    fn ancestor_and_span_text_decorations_keep_distinct_colors() {
+        let (doc, inner) = styled_doc(
+            "<!doctype html><html><head><style>#outer{color:rgb(255,0,0);text-decoration:underline}#inner{color:rgb(0,0,255);text-decoration:overline;text-decoration-style:double}</style></head><body><div id='outer'><span id='inner'>Hi</span></div></body></html>",
+            "#inner",
+        );
+        let mut tree = FragmentTree::new();
+        let shaped = [ShapedGlyph { x_advance: 8.0, ..glyph(5, 0) }];
+        let (glyph_start, glyph_len) = tree.push_shaped_glyphs(&shaped, false);
+        let mut run = text_run(0, glyph_start, glyph_len, 1, false);
+        if let LineItem::TextRun { node_id, .. } = &mut run { *node_id = Some(inner); }
+        let lines = [line(&mut tree, 12.0, &[run])];
+        let (start, len) = tree.push_lines(lines);
+        let frag = fragment(FragmentPayload::LineRange { start, len });
+        let ctx = LinePaintContext {
+            doc: Some(&doc), frag_node: None, abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
+            text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
+            viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
+        };
+        let mut sink = RecordingSink::default();
+        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut Vec::new());
+        let red = Rgba8::new(255, 0, 0, 255);
+        let blue = Rgba8::new(0, 0, 255, 255);
+        let red_fills: Vec<_> = sink.fills.iter().filter(|(_, color)| *color == red).collect();
+        let blue_fills: Vec<_> = sink.fills.iter().filter(|(_, color)| *color == blue).collect();
+        assert_eq!(red_fills.len(), 1, "one red underline");
+        assert_eq!(blue_fills.len(), 2, "double blue overline draws two strokes");
+        assert!(red_fills[0].0.y > blue_fills[0].0.y, "underline sits below overline");
+    }
+
+    #[test]
+    fn text_shadow_paints_reverse_order_with_blur_layer() {
+        let (doc, div) = styled_doc(
+            "<!doctype html><html><head><style>#t{color:rgb(0,0,0);text-shadow:2px 0 2px rgb(255,0,0),4px 0 rgb(0,255,0)}</style></head><body><div id='t'>Hi</div></body></html>",
+            "#t",
+        );
+        let mut tree = FragmentTree::new();
+        let shaped = [ShapedGlyph { x_advance: 8.0, ..glyph(5, 0) }];
+        let (glyph_start, glyph_len) = tree.push_shaped_glyphs(&shaped, false);
+        let mut run = text_run(0, glyph_start, glyph_len, 1, false);
+        if let LineItem::TextRun { node_id, .. } = &mut run { *node_id = Some(div); }
+        let lines = [line(&mut tree, 12.0, &[run])];
+        let (start, len) = tree.push_lines(lines);
+        let frag = fragment(FragmentPayload::LineRange { start, len });
+        let ctx = LinePaintContext {
+            doc: Some(&doc), frag_node: Some(div), abs_origin: PhysicalPoint { x: 10.0, y: 20.0 },
+            text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
+            viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
+        };
+        let mut sink = RecordingSink::default();
+        paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut Vec::new());
+        assert_eq!(sink.glyph_runs.len(), 3);
+        assert_eq!(sink.glyph_runs[0].0, Rgba8::new(0, 255, 0, 255), "last listed shadow paints first");
+        assert_eq!(sink.glyph_runs[1].0, Rgba8::new(255, 0, 0, 255), "first listed shadow paints last");
+        assert_eq!(sink.glyph_runs[2].0, Rgba8::BLACK);
+        assert_eq!(sink.layer_filters, vec![vec![FilterOp::GaussianBlur(1.0)]]);
+        assert_eq!(sink.layers, vec![(BlendModeKind::Normal, 1.0)]);
+        assert_eq!(sink.events, ["glyph", "layer_filter", "layer", "glyph", "/layer", "part", "glyph", "end"]);
+    }
+
+    #[test]
+    fn tiled_gradient_caps_tile_stop_product() {
+        let stops: Vec<GradientStop> = (0..256)
+            .map(|index| GradientStop { offset: index as f32 / 255.0, color: Rgba8::new(index as u8, 0, 0, 255) })
+            .collect();
+        let layer = BackgroundLayer::LinearGradient {
+            rect: rect(0.0, 0.0, 1.0, 1.0), angle_deg: 90.0, stops,
+            repeating: false, repeat: [true, true], clip: None,
+        };
+        let border = rect(0.0, 0.0, 100.0, 100.0);
+        let mut sink = RecordingSink::default();
+        paint_backgrounds(&mut sink, Some(node(0)), border, [CornerRadius::ZERO; 4], border, &[layer]);
+        assert!(!sink.gradients.is_empty());
+        assert!(sink.gradients.len() <= MAX_GRADIENT_TILE_STOPS / 256);
+        assert!(sink.gradients.len() * 256 <= MAX_GRADIENT_TILE_STOPS);
     }
 }

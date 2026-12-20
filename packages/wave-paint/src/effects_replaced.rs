@@ -18,6 +18,7 @@ pub struct EffectLayerSpec {
     pub filters: Vec<FilterOp>,
     pub backdrop_filters: Vec<FilterOp>,
     pub clip_path: Option<ClipShape>,
+    pub isolation: bool,
     pub transform: Option<[f64; 6]>,
     pub border_rect: PhysicalRect,
     pub border_radii: [f32; 4],
@@ -31,6 +32,7 @@ impl Default for EffectLayerSpec {
             filters: Vec::new(),
             backdrop_filters: Vec::new(),
             clip_path: None,
+            isolation: false,
             transform: None,
             border_rect: PhysicalRect::default(),
             border_radii: [0.0; 4],
@@ -98,7 +100,43 @@ fn has_effective_filters(filters: &[FilterOp]) -> bool {
     })
 }
 
-/// Push an element's transform, backdrop, clip, and opacity/blend effects.
+fn filter_reach(filters: &[FilterOp]) -> f32 {
+    filters
+        .iter()
+        .map(|filter| match *filter {
+            FilterOp::GaussianBlur(std_dev) => (std_dev * 3.0).max(0.0),
+            FilterOp::DropShadow { dx, dy, blur, .. } => {
+                (dx.abs() + dy.abs() + blur * 3.0).max(0.0)
+            }
+            FilterOp::ColorMatrix(_) => 0.0,
+        })
+        .filter(|reach| reach.is_finite())
+        .sum()
+}
+
+fn expanded_filter_clip(rect: PhysicalRect, filters: &[FilterOp]) -> ClipShape {
+    let reach = filter_reach(filters);
+    let x = if rect.x.is_finite() { rect.x } else { 0.0 };
+    let y = if rect.y.is_finite() { rect.y } else { 0.0 };
+    let width = if rect.width.is_finite() {
+        rect.width.max(0.0)
+    } else {
+        0.0
+    };
+    let height = if rect.height.is_finite() {
+        rect.height.max(0.0)
+    } else {
+        0.0
+    };
+    ClipShape::Rect(PhysicalRect {
+        x: x - reach,
+        y: y - reach,
+        width: width + reach * 2.0,
+        height: height + reach * 2.0,
+    })
+}
+
+/// Push an element's transform, clip, backdrop, and opacity/blend effects.
 pub fn push_effects<S: PaintSink>(
     sink: &mut S,
     spec: &EffectLayerSpec,
@@ -109,6 +147,10 @@ pub fn push_effects<S: PaintSink>(
         sink.push_transform(matrix);
         guard.pushed_transform = true;
     }
+    if let Some(clip) = &spec.clip_path {
+        sink.push_clip(clip.clone());
+        guard.pushed_clip = true;
+    }
     if !spec.backdrop_filters.is_empty() {
         let clip = ClipShape::RoundedRect {
             rect: spec.border_rect,
@@ -117,20 +159,19 @@ pub fn push_effects<S: PaintSink>(
         sink.push_backdrop_filter(clip, &spec.backdrop_filters);
         guard.pushed_backdrop = true;
     }
-    if let Some(clip) = &spec.clip_path {
-        sink.push_clip(clip.clone());
-        guard.pushed_clip = true;
-    }
+    let has_filters = has_effective_filters(&spec.filters);
     let needs_layer = spec.opacity < 1.0
         || spec.blend_mode != BlendModeKind::Normal
-        || has_effective_filters(&spec.filters);
+        || spec.isolation
+        || has_filters;
     if needs_layer && *layer_budget_remaining > 0 {
         *layer_budget_remaining -= 1;
         let alpha = spec.opacity.clamp(0.0, 1.0);
-        if has_effective_filters(&spec.filters) {
+        let layer_clip = has_filters.then(|| expanded_filter_clip(spec.border_rect, &spec.filters));
+        if has_filters {
             sink.push_layer_filter(&spec.filters);
         }
-        sink.push_layer(spec.blend_mode, alpha, None);
+        sink.push_layer(spec.blend_mode, alpha, layer_clip);
         guard.pushed_layer = true;
     }
     guard
@@ -146,11 +187,11 @@ pub fn pop_effects<S: PaintSink>(
         sink.pop_layer();
         *layer_budget_remaining = (*layer_budget_remaining).saturating_add(1);
     }
-    if guard.pushed_clip {
-        sink.pop_clip();
-    }
     if guard.pushed_backdrop {
         sink.pop_backdrop_filter();
+    }
+    if guard.pushed_clip {
+        sink.pop_clip();
     }
     if guard.pushed_transform {
         sink.pop_transform();
@@ -341,6 +382,7 @@ mod tests {
     struct RecordingSink {
         ops: Vec<&'static str>,
         layer: Option<(BlendModeKind, f32)>,
+        layer_clips: Vec<Option<ClipShape>>,
         image: Option<PhysicalRect>,
     }
 
@@ -365,9 +407,10 @@ mod tests {
             s.layer = Some((BlendModeKind::Normal, alpha));
         };
         pop_opacity() => |s| { s.ops.push("/opacity"); };
-        push_layer(blend: BlendModeKind, alpha: f32, _clip: Option<ClipShape>) => |s| {
+        push_layer(blend: BlendModeKind, alpha: f32, clip: Option<ClipShape>) => |s| {
             s.ops.push("layer");
             s.layer = Some((blend, alpha));
+            s.layer_clips.push(clip);
         };
         pop_layer() => |s| { s.ops.push("/layer"); };
         push_backdrop_filter(_clip: ClipShape, _filters: &[FilterOp]) => |s| {
@@ -473,6 +516,7 @@ mod tests {
             filters: vec![FilterOp::GaussianBlur(2.0)],
             backdrop_filters: vec![FilterOp::GaussianBlur(3.0)],
             clip_path: Some(ClipShape::Rect(border_rect)),
+            isolation: false,
             transform: Some([1.0, 0.0, 0.0, 1.0, 5.0, 6.0]),
             border_rect,
             border_radii: [4.0, 4.0, 4.0, 4.0],
@@ -481,12 +525,16 @@ mod tests {
         let mut budget = 2;
         let guard = push_effects(&mut sink, &spec, &mut budget);
         assert_eq!(budget, 1);
-        assert_eq!(sink.ops, ["transform", "backdrop", "clip", "layer"]);
+        assert_eq!(sink.ops, ["transform", "clip", "backdrop", "layer"]);
         assert_eq!(sink.layer, Some((BlendModeKind::Multiply, 0.5)));
+        assert!(matches!(
+            sink.layer_clips.first(),
+            Some(Some(ClipShape::Rect(rect))) if (rect.width - 112.0).abs() < 1e-3
+        ));
         sink.ops.clear();
         pop_effects(&mut sink, guard, &mut budget);
         assert_eq!(budget, 2);
-        assert_eq!(sink.ops, ["/layer", "/clip", "/backdrop", "/transform"]);
+        assert_eq!(sink.ops, ["/layer", "/backdrop", "/clip", "/transform"]);
     }
 
     #[test]
@@ -517,6 +565,60 @@ mod tests {
         sink.ops.clear();
         let guard = push_effects(&mut sink, &identity_filter_spec, &mut budget);
         assert!(sink.ops.is_empty());
+        pop_effects(&mut sink, guard, &mut budget);
+    }
+
+    #[test]
+    fn push_effects_isolation_pushes_normal_alpha_layer() {
+        let spec = EffectLayerSpec {
+            isolation: true,
+            border_rect: rect(10.0, 20.0, 30.0, 40.0),
+            ..EffectLayerSpec::default()
+        };
+        let mut sink = RecordingSink::default();
+        let mut budget = 1;
+        let guard = push_effects(&mut sink, &spec, &mut budget);
+        assert_eq!(budget, 0);
+        assert_eq!(sink.ops, ["layer"]);
+        assert_eq!(sink.layer, Some((BlendModeKind::Normal, 1.0)));
+        assert_eq!(sink.layer_clips, vec![None]);
+        pop_effects(&mut sink, guard, &mut budget);
+        assert_eq!(budget, 1);
+        assert_eq!(sink.ops, ["layer", "/layer"]);
+    }
+
+    #[test]
+    fn push_effects_expands_filter_layer_clip_by_filter_reach() {
+        let spec = EffectLayerSpec {
+            opacity: 0.5,
+            filters: vec![FilterOp::GaussianBlur(2.0)],
+            border_rect: rect(10.0, 20.0, 30.0, 40.0),
+            ..EffectLayerSpec::default()
+        };
+        let mut sink = RecordingSink::default();
+        let mut budget = 1;
+        let guard = push_effects(&mut sink, &spec, &mut budget);
+        let Some(Some(ClipShape::Rect(clip))) = sink.layer_clips.first() else {
+            panic!("expected filter layer clip, got {:?}", sink.layer_clips);
+        };
+        assert!((clip.x - 4.0).abs() < 1e-3);
+        assert!((clip.y - 14.0).abs() < 1e-3);
+        assert!((clip.width - 42.0).abs() < 1e-3);
+        assert!((clip.height - 52.0).abs() < 1e-3);
+        pop_effects(&mut sink, guard, &mut budget);
+    }
+
+    #[test]
+    fn push_effects_opacity_only_layer_has_no_clip() {
+        let spec = EffectLayerSpec {
+            opacity: 0.5,
+            border_rect: rect(10.0, 20.0, 30.0, 40.0),
+            ..EffectLayerSpec::default()
+        };
+        let mut sink = RecordingSink::default();
+        let mut budget = 1;
+        let guard = push_effects(&mut sink, &spec, &mut budget);
+        assert_eq!(sink.layer_clips, vec![None]);
         pop_effects(&mut sink, guard, &mut budget);
     }
 

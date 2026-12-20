@@ -201,6 +201,7 @@ fn ks_sink_all_ops_decode_cleanly_in_core_scene_decoder() {
     sink.draw_box_shadow(BoxShadowParams {
         rect: r,
         radii: [4.0; 4],
+        radii_xy: None,
         offset_x: 2.0,
         offset_y: 4.0,
         blur_radius: 6.0,

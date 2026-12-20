@@ -881,7 +881,7 @@ mod tests {
     fn moves(p: &BezPath) -> usize { p.elements().iter().filter(|el| matches!(el, PathEl::MoveTo(_))).count() }
     fn assert_close(a: f32, e: f32) { assert!((a - e).abs() < 1e-3, "expected {e}, got {a}"); }
     fn shadow(color: Rgba8, blur: f32, spread: f32, inset: bool) -> BoxShadowParams {
-        BoxShadowParams { rect: rect(0.0, 0.0, 100.0, 50.0), radii: [10.0; 4], offset_x: 2.0, offset_y: 3.0, blur_radius: blur, spread_radius: spread, color, inset }
+        BoxShadowParams { rect: rect(0.0, 0.0, 100.0, 50.0), radii: [10.0; 4], radii_xy: None, offset_x: 2.0, offset_y: 3.0, blur_radius: blur, spread_radius: spread, color, inset }
     }
     fn shadows(shape: CornerShape, list: &[BoxShadowParams]) -> RecordingSink {
         let mut sink = RecordingSink::default();
