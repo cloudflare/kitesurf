@@ -63,6 +63,51 @@ fn ta_species_getter(_: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Va
     Ok(this)
 }
 
+fn ab_species_getter(_: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
+    Ok(this)
+}
+
+fn install_species_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    ctor_value: Value,
+    getter_func: NativeFnPtr,
+) {
+    let species_atom = Atom::from_symbol(SYMBOL_SPECIES);
+    let species_getter = vm.register_native(species_atom, getter_func);
+    set_function_meta(vm, species_getter, "get [Symbol.species]", 0);
+    if let Some(object_value) = get_global(vm, "Object") {
+        let get_atom = vm.atoms.intern("get");
+        let configurable_atom = vm.atoms.intern("configurable");
+        let desc_id = fresh_object(
+            vm,
+            ObjectKind::Ordinary,
+            SlabClass::Class0,
+            ShapeId::EMPTY,
+            vm.intrinsics.object_proto,
+        );
+        let desc = Value::from_object(desc_id);
+        let _ = define_data(
+            vm,
+            desc_id,
+            get_atom,
+            species_getter,
+            PropertyFlags::DEFAULT,
+        );
+        let _ = define_data(vm, desc_id, configurable_atom, TRUE, PropertyFlags::DEFAULT);
+        let define_property_atom = vm.atoms.intern("defineProperty");
+        if let Ok(define_property) = get_property(vm, host, object_value, define_property_atom) {
+            let species_key = Value::from_symbol(SYMBOL_SPECIES);
+            let _ = vm.call_value(
+                define_property,
+                object_value,
+                &[ctor_value, species_key, desc],
+                host,
+            );
+        }
+    }
+}
+
 fn ta_to_string_tag(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
     let Some(id) = this.as_object() else {
         return Ok(Value::UNDEFINED);
@@ -549,15 +594,24 @@ pub fn install_typed_array_builtins(vm: &mut Vm, realm: &mut Realm) {
     define_getter(vm, ab_proto, "maxByteLength", ab_max_byte_length);
     define_getter(vm, ab_proto, "resizable", ab_resizable);
     define_getter(vm, ab_proto, "detached", ab_detached);
-    method(vm, &mut host, ab_value, "slice", ab_slice);
+    define_getter(vm, ab_proto, "immutable", ab_immutable);
+    view::install_method_with_length(vm, ab_value, "slice", ab_slice, 2);
     method(vm, &mut host, ab_value, "resize", ab_resize);
     method(vm, &mut host, ab_value, "transfer", ab_transfer);
+    view::install_method_with_length(vm, ab_value, "sliceToImmutable", ab_slice_to_immutable, 2);
     method(
         vm,
         &mut host,
         ab_value,
         "transferToFixedLength",
         ab_to_fixed,
+    );
+    method(
+        vm,
+        &mut host,
+        ab_value,
+        "transferToImmutable",
+        ab_transfer_immutable,
     );
     let ab_ctor_value = ctor(vm, &mut host, "ArrayBuffer", ab_ctor, Some(ab_proto));
     tag_ctor(vm, ab_ctor_value, TAG_AB);
@@ -566,6 +620,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, realm: &mut Realm) {
         let atom = vm.atoms.intern("prototype");
         let _ = define_data(vm, id, atom, ab_value, PropertyFlags::NONE);
     }
+    install_species_getter(vm, &mut host, ab_ctor_value, ab_species_getter);
     method(vm, &mut host, ab_ctor_value, "isView", ab_is_view);
 
     let sab_proto = dict_proto(vm, object_proto);
@@ -670,40 +725,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, realm: &mut Realm) {
     let _ = define_data(vm, ta_ctor, proto_atom, ta_value, PropertyFlags::NONE);
     let ctor_atom = vm.atoms.intern("constructor");
     let _ = define_data(vm, ta_proto, ctor_atom, ta_ctor_value, METHOD_FLAGS);
-    let species_atom = Atom::from_symbol(SYMBOL_SPECIES);
-    let species_getter = vm.register_native(species_atom, ta_species_getter);
-    set_function_meta(vm, species_getter, "get [Symbol.species]", 0);
-    if let Some(object_value) = get_global(vm, "Object") {
-        let get_atom = vm.atoms.intern("get");
-        let configurable_atom = vm.atoms.intern("configurable");
-        let desc_id = fresh_object(
-            vm,
-            ObjectKind::Ordinary,
-            SlabClass::Class0,
-            ShapeId::EMPTY,
-            vm.intrinsics.object_proto,
-        );
-        let desc = Value::from_object(desc_id);
-        let _ = define_data(
-            vm,
-            desc_id,
-            get_atom,
-            species_getter,
-            PropertyFlags::DEFAULT,
-        );
-        let _ = define_data(vm, desc_id, configurable_atom, TRUE, PropertyFlags::DEFAULT);
-        let define_property_atom = vm.atoms.intern("defineProperty");
-        if let Ok(define_property) = get_property(vm, &mut host, object_value, define_property_atom)
-        {
-            let species_key = Value::from_symbol(SYMBOL_SPECIES);
-            let _ = vm.call_value(
-                define_property,
-                object_value,
-                &[ta_ctor_value, species_key, desc],
-                &mut host,
-            );
-        }
-    }
+    install_species_getter(vm, &mut host, ta_ctor_value, ta_species_getter);
     let _ = ta_ctor;
     method(vm, &mut host, ta_ctor_value, "from", ta_from);
     method(vm, &mut host, ta_ctor_value, "of", ta_of);
@@ -905,6 +927,40 @@ mod tests {
             "var b = new ArrayBuffer(8); var a = new Uint8Array(b); b.transfer(); \
              [b.detached, b.byteLength, a.byteLength].join(',')",
             "true,0,0",
+        );
+    }
+
+    #[test]
+    fn immutable_buffers_species_and_resizable_data_views() {
+        check(
+            "var ab = new ArrayBuffer(4); var iab = ab.transferToImmutable(); \
+             [ab.detached, iab.immutable, iab.resizable, iab.byteLength].join(',')",
+            "true,true,false,4",
+        );
+        check(
+            "var ab = new ArrayBuffer(4); var copy = ab.sliceToImmutable(1, 3); \
+             [ab.detached, copy.immutable, copy.byteLength].join(',')",
+            "false,true,2",
+        );
+        check(
+            "var ab = new ArrayBuffer(4); var species = {}; \
+             species[Symbol.species] = function(n) { return new ArrayBuffer(n + 2); }; \
+             Object.defineProperty(ab, 'constructor', { value: species }); \
+             ab.slice().byteLength",
+            "6",
+        );
+        check(
+            "var ab = new ArrayBuffer(4, { maxByteLength: 8 }); \
+             var dv = new DataView(ab, 1); ab.resize(6); \
+             [dv.byteLength, dv.byteOffset, DataView.prototype.getUint8.length, \
+             DataView.prototype.setUint8.length].join(',')",
+            "5,1,1,2",
+        );
+        check(
+            "var dv = new DataView((new ArrayBuffer(4)).transferToImmutable()); \
+             var out = 'no'; try { dv.setUint8(0, 1); } catch (error) { \
+             out = [error instanceof TypeError, dv.getUint8(0)].join(','); } out",
+            "true,0",
         );
     }
 }

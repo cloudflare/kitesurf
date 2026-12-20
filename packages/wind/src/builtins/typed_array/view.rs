@@ -37,6 +37,7 @@ const AB_SHARED: u16 = 1 << 9;
 const AB_GROWABLE: u16 = 1 << 10;
 const VIEW_TRACKING: u16 = 1 << 11;
 const VIEW_OOB: u16 = 1 << 12;
+const AB_IMMUTABLE: u16 = 1 << 13;
 
 /// Resolved receiver metadata for a TypedArray prototype method.
 pub(super) struct ViewParts {
@@ -91,6 +92,10 @@ pub(super) fn buffer_meta(vm: &Vm, id: ObjectId) -> (bool, bool, bool, u32) {
 pub(super) fn buffer_is_shared(vm: &Vm, id: ObjectId) -> bool {
     vm.heap.header(id).flags & AB_SHARED != 0
 }
+/// Returns true when `id` is an immutable ArrayBuffer object.
+pub(super) fn buffer_is_immutable(vm: &Vm, id: ObjectId) -> bool {
+    vm.heap.header(id).flags & AB_IMMUTABLE != 0
+}
 /// Borrows the backing data of an ArrayBuffer object.
 pub(super) fn buffer_ref(vm: &Vm, id: ObjectId) -> R<&ArrayBufferData> {
     if vm.heap.kind_of(id) != ObjectKind::ArrayBuffer {
@@ -108,6 +113,9 @@ pub(super) fn buffer_mut(vm: &mut Vm, id: ObjectId) -> R<&mut ArrayBufferData> {
         return Err(te("receiver has no ArrayBuffer data"));
     }
     let header = vm.heap.header(id);
+    if header.flags & AB_IMMUTABLE != 0 {
+        return Err(te("immutable ArrayBuffer"));
+    }
     vm.heap
         .array_buffers
         .get_raw_mut(header.payload as u32)
@@ -141,6 +149,19 @@ pub(super) fn alloc_buffer_parts(
         header.flags |= AB_GROWABLE;
     }
     vm.rooted_alloc_object(SlabClass::Class0, header)
+}
+/// Allocates an immutable fixed-length ArrayBuffer from existing bytes.
+pub(super) fn alloc_immutable_buffer_parts(
+    vm: &mut Vm,
+    bytes: Vec<u8>,
+    max: u32,
+    proto: Option<ObjectId>,
+) -> ObjectId {
+    let id = alloc_buffer_parts(vm, bytes, max, false, false, false, proto);
+    let mut header = vm.heap.header(id);
+    header.flags |= AB_IMMUTABLE;
+    vm.heap.set_header(id, &header);
+    id
 }
 /// Allocates a zero-filled ArrayBuffer object.
 pub(super) fn alloc_buffer(
@@ -318,6 +339,30 @@ pub(super) fn install_getter_atom(
     }
 }
 
+/// Registers a non-constructor method with an explicit spec `length`.
+pub(super) fn install_method_with_length(
+    vm: &mut Vm,
+    target: Value,
+    name: &str,
+    func: NativeFnPtr,
+    length: u32,
+) {
+    let Some(target_id) = target.as_object() else {
+        return;
+    };
+    let atom = vm.atoms.intern(name);
+    let native = vm.register_native(atom, func);
+    set_function_meta(vm, native, name, length);
+    if let Some(id) = native.as_object() {
+        let mut header = vm.heap.header(id);
+        header.flags &= !crate::heap::FLAG_CTOR;
+        header.flags |= crate::builtins::FLAG_NON_CONSTRUCTIBLE;
+        vm.heap.set_header(id, &header);
+    }
+    let flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
+    let _ = define_data(vm, target_id, atom, native, flags);
+}
+
 /// Records a constructor payload tag on a native constructor object.
 pub(super) fn tag_ctor(vm: &mut Vm, value: Value, tag: u64) {
     if let Some(id) = value.as_object() {
@@ -413,6 +458,21 @@ pub(super) fn ctor_or_super_proto(
         .ok_or_else(|| te("constructor requires new"))
 }
 
+/// Verifies the receiver can act as a `new` target without reading `prototype`.
+pub(super) fn require_ctor_context(
+    vm: &Vm,
+    this: Value,
+    tag: u64,
+    default: Option<ObjectId>,
+) -> R<()> {
+    if ctor_id(vm, this, tag).is_ok()
+        || default.is_some_and(|base| super_proto_for(vm, this, base).is_some())
+    {
+        return Ok(());
+    }
+    Err(te("constructor requires new"))
+}
+
 pub(super) fn lock_ctor_prototype(vm: &mut Vm, ctor: Value, proto: ObjectId) {
     if let Some(id) = ctor.as_object() {
         let atom = vm.atoms.intern("prototype");
@@ -420,13 +480,41 @@ pub(super) fn lock_ctor_prototype(vm: &mut Vm, ctor: Value, proto: ObjectId) {
     }
 }
 
-pub(super) fn resolve_dv(vm: &Vm, this: Value) -> R<(ObjectId, TypedArrayData)> {
+pub(super) fn resolve_dv(vm: &Vm, this: Value) -> R<(ObjectId, TypedArrayData, bool)> {
     let (view, _) = typed_parts(vm, this)?;
     if view.kind != VIEW_KIND {
         return Err(te("DataView method receiver is invalid"));
     }
     let buf = view.buffer.ok_or_else(|| te("invalid DataView"))?;
-    Ok((buf, view))
+    let tracking = this
+        .as_object()
+        .is_some_and(|id| vm.heap.header(id).flags & VIEW_TRACKING != 0);
+    Ok((buf, view, tracking))
+}
+/// Checks a DataView's backing buffer and returns its current bounds.
+pub(super) fn dv_bounds(
+    vm: &Vm,
+    buf: ObjectId,
+    mut view: TypedArrayData,
+    tracking: bool,
+) -> R<TypedArrayData> {
+    let data = buffer_ref(vm, buf)?;
+    if data.detached {
+        return Err(te("detached ArrayBuffer"));
+    }
+    let total = data.bytes.len();
+    let offset = view.byte_offset as usize;
+    if tracking {
+        let Some(remaining) = total.checked_sub(offset) else {
+            return Err(te("DataView is out of bounds"));
+        };
+        view.length = u32::try_from(remaining).map_err(|_| re("DataView length is too large"))?;
+        return Ok(view);
+    }
+    if offset.saturating_add(view.length as usize) > total {
+        return Err(te("DataView is out of bounds"));
+    }
+    Ok(view)
 }
 /// Converts a value to a JS integer index in `0..=u32::MAX` or throws RangeError.
 pub(super) fn to_index(vm: &mut Vm, value: Value) -> R<u32> {
@@ -824,6 +912,9 @@ pub(super) fn ta_fill(
     args: &[Value],
 ) -> R<Value> {
     let parts = ta_checked(vm, this)?;
+    if buffer_is_immutable(vm, parts.buf) {
+        return Err(te("immutable ArrayBuffer"));
+    }
     let len = parts.view.length;
     let element = value_to_element(vm, parts.kind, arg(args, 0))?;
     let start = norm_rel(vm, arg(args, 1), len, 0)?;
@@ -839,6 +930,9 @@ pub(super) fn ta_reverse(
     _: &[Value],
 ) -> R<Value> {
     let parts = ta_checked(vm, this)?;
+    if buffer_is_immutable(vm, parts.buf) {
+        return Err(te("immutable ArrayBuffer"));
+    }
     ops::reverse(buffer_mut(vm, parts.buf)?, &parts.view)?;
     Ok(this)
 }
