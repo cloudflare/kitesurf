@@ -34,13 +34,14 @@ fn closure_chunk(vm: &Vm, closure: ObjectId) -> Option<ChunkId> {
         .get_raw(header.payload as u32)
         .and_then(|data| data.chunk)
 }
-fn chunk_layout(vm: &Vm, chunk: ChunkId) -> Result<(usize, bool, bool, bool), JsError> {
+fn chunk_layout(vm: &Vm, chunk: ChunkId) -> Result<(usize, bool, bool, bool, bool), JsError> {
     let body = body_of(vm, chunk)?;
     Ok((
         usize::from(body.max_regs).max(1),
         body.flags.has(ChunkFlags::STRICT),
         body.flags.has(ChunkFlags::GENERATOR),
         body.flags.has(ChunkFlags::ASYNC),
+        body.flags.has(ChunkFlags::DERIVED_CTOR),
     ))
 }
 fn unpin_chunk(vm: &mut Vm, chunk: ChunkId) {
@@ -90,7 +91,7 @@ pub(crate) fn push_closure_fast(
         return None;
     }
     let chunk = closure_chunk(vm, callee)?;
-    let (max_regs, strict, generator, is_async) = chunk_layout(vm, chunk).ok()?;
+    let (max_regs, strict, generator, is_async, _) = chunk_layout(vm, chunk).ok()?;
     if generator || is_async {
         return None;
     }
@@ -118,26 +119,6 @@ pub(crate) fn push_closure_fast(
     vm.active_frames = vm.active_frames.saturating_add(1);
     Some((chunk, new_base))
 }
-fn fast_prototype(vm: &Vm, callee: ObjectId, atom: crate::atom::Atom) -> Option<Option<ObjectId>> {
-    let header = vm.heap.header(callee);
-    if header.shape == ShapeId::PROXY {
-        return None;
-    }
-    if header.shape == ShapeId::DICT {
-        let dict = vm.heap.dicts.get_raw(header.aux)?;
-        let entry = dict.get(atom)?;
-        if entry.flags.is_accessor() {
-            return None;
-        }
-        return Some(entry.value.as_object());
-    }
-    let slot = vm.heap.shapes.lookup(header.shape, atom)?;
-    if slot.flags.is_accessor() {
-        return None;
-    }
-    let value = property::read_own_slot(vm, callee, header, slot.offset);
-    Some(value.as_object())
-}
 /// Pushes a constructor frame with a fast prototype lookup and allocation.
 #[inline]
 pub(crate) fn push_construct_fast(
@@ -156,11 +137,11 @@ pub(crate) fn push_construct_fast(
         return None;
     }
     let chunk = closure_chunk(vm, callee)?;
-    let (max_regs, strict, generator, is_async) = chunk_layout(vm, chunk).ok()?;
-    if generator || is_async {
+    let (max_regs, strict, generator, is_async, derived) = chunk_layout(vm, chunk).ok()?;
+    if generator || is_async || derived {
         return None;
     }
-    let proto = fast_prototype(vm, callee, vm.atom_prototype)?;
+    let proto = fast_prototype(vm, callee, vm.atom_prototype)?.or(vm.intrinsics.object_proto);
     let new_base = caller_base + usize::from(a);
     let first_free = new_base + 1 + usize::from(argc);
     reserve_frame_regs(vm, new_base, max_regs, first_free);
@@ -195,8 +176,8 @@ pub(crate) fn push_construct_fast(
     Some((chunk, new_base))
 }
 pub(crate) use super::call_cold::{
-    construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, super_construct,
-    super_proto_target,
+    construct_value, create_class, fast_prototype, pop_frame_after_panic, pop_frame_for_unwind,
+    super_construct, super_proto_target,
 };
 #[inline]
 pub(crate) fn caller_top(vm: &Vm, frame: CallFrame) -> usize {
@@ -313,7 +294,7 @@ fn push_js_frame(
         let error = JsError::new(ErrorKind::InternalError, "closure has no chunk");
         return fail_call(vm, instr_pc, error);
     };
-    let (max_regs, strict, generator, is_async) = match chunk_layout(vm, chunk) {
+    let (max_regs, strict, generator, is_async, _) = match chunk_layout(vm, chunk) {
         Ok(layout) => layout,
         Err(error) => return fail_call(vm, instr_pc, error),
     };
@@ -327,7 +308,7 @@ fn push_js_frame(
             .get(caller_base + usize::from(a) + 1)
             .copied()
             .unwrap_or(Value::UNDEFINED);
-        let args = read_call_args(vm, caller_base, a, argc);
+        let args = read_call_args(vm, caller_base + usize::from(a) + 2, argc);
         let result = if generator {
             super::iter::create_suspended_generator(vm, host, callee, this, &args, u16::from(argc))
         } else {
@@ -354,6 +335,23 @@ fn push_js_frame(
         return fail_call(vm, instr_pc, error);
     };
     caller_frame.pc = resume_pc;
+    if construct {
+        let args = read_call_args(vm, caller_base + usize::from(a) + 1, argc);
+        let new_target = Value::from_object(callee);
+        match super::call_cold::construct_default_derived(
+            vm, host, callee, chunk, &args, new_target,
+        ) {
+            Ok(Some(value)) => {
+                let dest = caller_base + usize::from(a);
+                if dest < vm.regs.len() {
+                    vm.regs[dest] = value;
+                }
+                return CallOutcome::Value(value);
+            }
+            Ok(None) => {}
+            Err(error) => return fail_call(vm, instr_pc, error),
+        }
+    }
     let new_base = if construct {
         caller_base + usize::from(a)
     } else {
@@ -370,7 +368,8 @@ fn push_js_frame(
         let proto_atom = vm.atom_prototype;
         let proto = property::get_property(vm, host, Value::from_object(callee), proto_atom)
             .ok()
-            .and_then(|value| value.as_object());
+            .and_then(|value| value.as_object())
+            .or(vm.intrinsics.object_proto);
         let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
         instance_header.shape = ShapeId::EMPTY;
         instance_header.proto = proto;
@@ -409,8 +408,7 @@ fn fail_call(vm: &mut Vm, instr_pc: u32, error: JsError) -> CallOutcome {
     }
 }
 #[inline(always)]
-fn read_call_args(vm: &Vm, caller_base: usize, a: u8, argc: u8) -> SmallVec<[Value; 8]> {
-    let start = caller_base + usize::from(a) + 2;
+fn read_call_args(vm: &Vm, start: usize, argc: u8) -> SmallVec<[Value; 8]> {
     let end = (start + usize::from(argc)).min(vm.regs.len());
     let mut args = SmallVec::new();
     if let Some(slice) = vm.regs.get(start..end) {
@@ -454,7 +452,7 @@ fn dispatch_window_call(
         .get(caller_base + usize::from(a) + 1)
         .copied()
         .unwrap_or(Value::UNDEFINED);
-    let args = read_call_args(vm, caller_base, a, argc);
+    let args = read_call_args(vm, caller_base + usize::from(a) + 2, argc);
     let result = match kind {
         ObjectKind::NativeFn => {
             let aux = (word3 >> 32) as u32;
@@ -644,7 +642,7 @@ fn host_method_call(
         instr_pc,
         ..
     } = site;
-    let args = read_call_args(vm, caller_base, a, argc);
+    let args = read_call_args(vm, caller_base + usize::from(a) + 2, argc);
     let result = host.host_call_method(vm, header.host_handle(), receiver, key, &args)?;
     let value = match result {
         Ok(value) => value,
@@ -757,7 +755,7 @@ fn invoke_closure_frame(
             "closure has no chunk",
         ));
     };
-    let (max_regs, strict, generator, is_async) = chunk_layout(vm, chunk)?;
+    let (max_regs, strict, generator, is_async, _) = chunk_layout(vm, chunk)?;
     if generator {
         let argc = args.len().min(u16::MAX as usize) as u16;
         return super::iter::create_suspended_generator(vm, host, callee, this, args, argc);

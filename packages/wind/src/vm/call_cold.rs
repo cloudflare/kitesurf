@@ -5,10 +5,11 @@
 //! Cold class creation, super-call, Rust-invoked construct, and unwind helpers.
 
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
+use crate::compiler::bytecode::{ChunkFlags, Opcode, decode_op};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CTOR, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 use super::call::{body_of, caller_top, is_host_callable, pin_chunk, pop_frame_cleanup, restore_regs};
 use super::frame::{
@@ -17,6 +18,66 @@ use super::frame::{
 };
 use super::Vm;
 use super::{property, upvalue};
+
+/// Reads `prototype` through own inline slots without invoking accessors.
+pub(crate) fn fast_prototype(
+    vm: &Vm,
+    callee: ObjectId,
+    atom: crate::atom::Atom,
+) -> Option<Option<ObjectId>> {
+    let header = vm.heap.header(callee);
+    if header.shape == ShapeId::PROXY {
+        return None;
+    }
+    if header.shape == ShapeId::DICT {
+        let dict = vm.heap.dicts.get_raw(header.aux)?;
+        let entry = dict.get(atom)?;
+        if entry.flags.is_accessor() {
+            return None;
+        }
+        return Some(entry.value.as_object());
+    }
+    let slot = vm.heap.shapes.lookup(header.shape, atom)?;
+    if slot.flags.is_accessor() {
+        return None;
+    }
+    let value = property::read_own_slot(vm, callee, header, slot.offset);
+    Some(value.as_object())
+}
+
+fn is_default_derived_ctor(vm: &Vm, chunk: ChunkId) -> bool {
+    let Ok(body) = body_of(vm, chunk) else {
+        return false;
+    };
+    let default_shape = body.code.len() == 2
+        && decode_op(body.code[0]) == Opcode::LoadPrim
+        && decode_op(body.code[1]) == Opcode::Return
+        && body.param_count == 0
+        && body.consts.is_empty()
+        && body.atoms.is_empty()
+        && body.ics.is_empty()
+        && body.upvalues.is_empty()
+        && body.handlers.is_empty()
+        && body.child_chunks.is_empty();
+    body.flags.has(ChunkFlags::DERIVED_CTOR) && default_shape
+}
+
+/// Runs an implicit default derived constructor by constructing its parent.
+pub(crate) fn construct_default_derived(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: ObjectId,
+    chunk: ChunkId,
+    args: &[Value],
+    new_target: Value,
+) -> Result<Option<Value>, JsError> {
+    if !is_default_derived_ctor(vm, chunk) {
+        return Ok(None);
+    }
+    let callee = Value::from_object(callee);
+    let value = rooted_construct(vm, host, callee, args, new_target, None)?;
+    Ok(Some(value))
+}
 
 pub(crate) fn create_class(
     vm: &mut Vm,
@@ -86,32 +147,32 @@ pub(crate) fn super_construct(
     let Some(parent_id) = vm.heap.header(frame_closure).proto else {
         return Err(JsError::new(ErrorKind::TypeError, "no super constructor"));
     };
-    let proto_atom = vm.atom_prototype;
-    let parent_value = Value::from_object(parent_id);
-    let bound_this = vm
+    let frame_index = vm.frames.len().saturating_sub(1);
+    let new_target = vm
         .frames
         .last()
+        .copied()
+        .filter(|frame| frame.has_flag(FRAME_HAS_COLD))
+        .and_then(|frame| vm.cold_frames.get(frame.cold_idx as usize))
+        .map(|cold| cold.new_target)
+        .filter(|value| !value.is_undefined())
+        .unwrap_or(Value::from_object(frame_closure));
+    let bound_this = vm
+        .frames
+        .get(frame_index)
         .and_then(|frame| vm.regs.get(frame.reg_base as usize).copied())
         .filter(|value| value.is_object());
-    let instance = match bound_this {
-        Some(value) => value,
-        None => {
-            let proto = property::get_property(vm, host, parent_value, proto_atom)
-                .ok()
-                .and_then(|value| value.as_object());
-            let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
-            instance_header.shape = ShapeId::EMPTY;
-            instance_header.proto = proto;
-            let id = vm.rooted_alloc_object(SlabClass::Class3, instance_header);
-            Value::from_object(id)
-        }
-    };
-    let result = vm.call_value(parent_value, instance, args, host);
-    match result {
-        Ok(value) if value.is_object() => Ok(value),
-        Ok(_) => Ok(instance),
-        Err(error) => Err(error),
+    let parent = Value::from_object(parent_id);
+    let value = rooted_construct(vm, host, parent, args, new_target, bound_this)?;
+    if let Some(base) = vm
+        .frames
+        .get(frame_index)
+        .map(|frame| frame.reg_base as usize)
+        && let Some(slot) = vm.regs.get_mut(base)
+    {
+        *slot = value;
     }
+    Ok(value)
 }
 
 /// Constructs a value from Rust with flattened arguments.
@@ -121,6 +182,68 @@ pub(crate) fn construct_value(
     callee: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    vm.construct_value_with_target(host, callee, args, callee)
+}
+
+/// Constructs `callee` with an explicit `new_target`.
+pub(crate) fn construct_value_with_target(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    args: &[Value],
+    new_target: Value,
+) -> Result<Value, JsError> {
+    let new_target = if new_target.is_undefined() {
+        callee
+    } else {
+        new_target
+    };
+    rooted_construct(vm, host, callee, args, new_target, None)
+}
+
+impl Vm {
+    /// Constructs `callee` with `args` and an explicit `new_target`.
+    pub(crate) fn construct_value_with_target(
+        &mut self,
+        host: &mut dyn HostHooks<Vm>,
+        callee: Value,
+        args: &[Value],
+        new_target: Value,
+    ) -> Result<Value, JsError> {
+        construct_value_with_target(self, host, callee, args, new_target)
+    }
+}
+
+fn rooted_construct(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    args: &[Value],
+    new_target: Value,
+    existing: Option<Value>,
+) -> Result<Value, JsError> {
+    let base = vm.enter_roots();
+    vm.root_temp(callee);
+    vm.root_temp(new_target);
+    if let Some(value) = existing {
+        vm.root_temp(value);
+    }
+    for &arg in args {
+        vm.root_temp(arg);
+    }
+    let outcome = construct_with_target(vm, host, callee, args, new_target, existing);
+    vm.exit_roots(base);
+    outcome
+}
+
+fn construct_with_target(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    args: &[Value],
+    new_target: Value,
+    existing: Option<Value>,
+) -> Result<Value, JsError> {
     let Some(id) = callee.as_object() else {
         return Err(JsError::new(
             ErrorKind::TypeError,
@@ -129,10 +252,13 @@ pub(crate) fn construct_value(
     };
     let header = vm.heap.header(id);
     match header.kind {
-        ObjectKind::Closure => invoke_closure_construct(vm, host, id, callee, args),
-        ObjectKind::NativeFn => construct_native(vm, host, callee, header, args),
+        ObjectKind::Closure => construct_closure(vm, host, id, args, new_target, existing),
+        ObjectKind::NativeFn => construct_native(vm, host, callee, header, args, new_target),
         ObjectKind::Host if is_host_callable(&header) => {
-            host.host_construct(vm, header.host_handle(), callee, args)
+            host.host_construct(vm, header.host_handle(), new_target, args)
+        }
+        ObjectKind::Proxy => {
+            crate::builtins::proxy::proxy_construct(vm, host, id, args, new_target)
         }
         _ => Err(JsError::new(
             ErrorKind::TypeError,
@@ -147,6 +273,7 @@ fn construct_native(
     callee: Value,
     header: ObjHeader,
     args: &[Value],
+    new_target: Value,
 ) -> Result<Value, JsError> {
     let constructible = header.flags & FLAG_CTOR != 0 && header.flags & FLAG_NON_CONSTRUCTIBLE == 0;
     if !constructible {
@@ -161,15 +288,51 @@ fn construct_native(
             "native function is missing",
         ));
     };
-    (native.func)(vm, host, callee, args)
+    let result = (native.func)(vm, host, callee, args)?;
+    if new_target.to_bits() != callee.to_bits() {
+        apply_new_target_prototype(vm, host, result, new_target)?;
+    }
+    Ok(result)
 }
 
-fn invoke_closure_construct(
+fn apply_new_target_prototype(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    result: Value,
+    new_target: Value,
+) -> Result<(), JsError> {
+    let Some(result_id) = result.as_object() else {
+        return Ok(());
+    };
+    if new_target.as_object().is_none() {
+        return Ok(());
+    }
+    let base = vm.enter_roots();
+    vm.root_temp(result);
+    vm.root_temp(new_target);
+    let proto_atom = vm.atom_prototype;
+    let outcome = (|| -> Result<(), JsError> {
+        let proto = property::get_property(vm, host, new_target, proto_atom)?;
+        if let Some(proto_id) = proto.as_object() {
+            let mut header = vm.heap.header(result_id);
+            if header.proto != Some(proto_id) {
+                header.proto = Some(proto_id);
+                vm.heap.set_header(result_id, &header);
+            }
+        }
+        Ok(())
+    })();
+    vm.exit_roots(base);
+    outcome
+}
+
+fn construct_closure(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     callee: ObjectId,
-    callee_value: Value,
     args: &[Value],
+    new_target: Value,
+    existing: Option<Value>,
 ) -> Result<Value, JsError> {
     let header = vm.heap.header(callee);
     let Some(chunk) = vm
@@ -183,6 +346,13 @@ fn invoke_closure_construct(
             "closure has no chunk",
         ));
     };
+    if is_default_derived_ctor(vm, chunk) {
+        let Some(parent_id) = vm.heap.header(callee).proto else {
+            return Err(JsError::new(ErrorKind::TypeError, "no super constructor"));
+        };
+        let parent = Value::from_object(parent_id);
+        return construct_with_target(vm, host, parent, args, new_target, existing);
+    }
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return Err(JsError::new(
             ErrorKind::RangeError,
@@ -193,19 +363,25 @@ fn invoke_closure_construct(
         let body = body_of(vm, chunk)?;
         (
             usize::from(body.max_regs).max(1),
-            body.flags
-                .has(crate::compiler::bytecode::ChunkFlags::STRICT),
+            body.flags.has(ChunkFlags::STRICT),
         )
     };
-    let proto_atom = vm.atom_prototype;
-    let proto = property::get_property(vm, host, callee_value, proto_atom)
-        .ok()
-        .and_then(|value| value.as_object());
-    let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
-    instance_header.shape = ShapeId::EMPTY;
-    instance_header.proto = proto;
-    let instance_id = vm.rooted_alloc_object(SlabClass::Class3, instance_header);
-    let instance = Value::from_object(instance_id);
+    let instance = if let Some(existing) = existing {
+        existing
+    } else {
+        let proto_atom = vm.atom_prototype;
+        let resolved = if new_target.is_object() {
+            property::get_property(vm, host, new_target, proto_atom)?.as_object()
+        } else {
+            None
+        };
+        let proto = resolved.or(vm.intrinsics.object_proto);
+        let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
+        instance_header.shape = ShapeId::EMPTY;
+        instance_header.proto = proto;
+        let instance_id = vm.rooted_alloc_object(SlabClass::Class3, instance_header);
+        Value::from_object(instance_id)
+    };
     let base = vm.regs.len();
     vm.regs
         .resize(base + max_regs.max(args.len() + 1), Value::UNDEFINED);
@@ -221,7 +397,7 @@ fn invoke_closure_construct(
     }
     let cold_idx = vm.cold_frames.len() as u16;
     let mut cold = CallFrameCold::new();
-    cold.new_target = callee_value;
+    cold.new_target = new_target;
     vm.cold_frames.push(cold);
     pin_chunk(vm, chunk);
     vm.frames.push(CallFrame {
@@ -264,4 +440,169 @@ pub(crate) fn pop_frame_after_panic(vm: &mut Vm) {
         upvalue::close_upvalues(vm, frame.reg_base);
     }
     pop_frame_cleanup(vm, frame);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::heap::ObjectKind;
+
+    fn eval(source: &str) -> String {
+        crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    #[test]
+    fn native_subclasses_get_new_target_prototype() {
+        assert_eq!(
+            eval(
+                "class MyDate extends Date {}; var d = new MyDate(5); \
+                 [d instanceof Date, d instanceof MyDate, \
+                  Object.getPrototypeOf(d) === MyDate.prototype, d.getTime()].join('|')"
+            ),
+            "true|true|true|5"
+        );
+        assert_eq!(
+            eval(
+                "class MySet extends Set {}; var s = new MySet([1, 2]); \
+                 [s instanceof Set, s instanceof MySet, \
+                  Object.getPrototypeOf(s) === MySet.prototype, \
+                  s.size, s.has(2), s.add(3) === s, s.size].join('|')"
+            ),
+            "true|true|true|2|true|true|3"
+        );
+        assert_eq!(
+            eval(
+                "class MyArray extends Array {}; var a = new MyArray(1, 2, 3); \
+                 [Array.isArray(a), a instanceof MyArray, \
+                  Object.getPrototypeOf(a) === MyArray.prototype, \
+                  a.length, a[1]].join('|')"
+            ),
+            "true|true|true|3|2"
+        );
+        assert_eq!(
+            eval(
+                "class MyError extends Error {}; var e = new MyError('boom'); \
+                 [e instanceof Error, e instanceof MyError, \
+                  Object.getPrototypeOf(e) === MyError.prototype, \
+                  e.message, e.name].join('|')"
+            ),
+            "true|true|true|boom|Error"
+        );
+    }
+
+    #[test]
+    fn explicit_derived_super_forwarding_and_new_target() {
+        assert_eq!(
+            eval(
+                "class A { constructor(x) { this.nt = new.target; this.x = x; } } \
+                 class B extends A {} \
+                 class C extends B { constructor(x) { super(x + 1); this.y = 2; } } \
+                 var b = new B(4); var c = new C(4); \
+                 [b.x, b.nt === B, c.x, c.y, c.nt === C, \
+                  Object.getPrototypeOf(c) === C.prototype].join('|')"
+            ),
+            "4|true|5|2|true|true"
+        );
+        assert_eq!(
+            eval(
+                "class MySet extends Set { constructor(items) { super(items); this.tag = 'k'; } } \
+                 var s = new MySet([1, 2]); \
+                 [s.size, s.has(2), s.tag, s.constructor === MySet].join('|')"
+            ),
+            "2|true|k|true"
+        );
+        assert_eq!(
+            eval(
+                "class Base { constructor(x) { this.x = x; } get val() { return this.x; } } \
+                 class Derived extends Base { #priv = 2; constructor() { super(5); } \
+                   total() { return super.val + this.#priv; } } \
+                 var d = new Derived(); [d.x, d.total()].join('|')"
+            ),
+            "5|7"
+        );
+    }
+
+    #[test]
+    fn direct_construction_keeps_builtin_prototypes() {
+        assert_eq!(
+            eval(
+                "var d = new Date(0); var s = new Set([1]); var a = new Array(1, 2); \
+                 var e = new Error('x'); \
+                 [Object.getPrototypeOf(d) === Date.prototype, d.getTime(), \
+                  Object.getPrototypeOf(s) === Set.prototype, s.size, \
+                  Object.getPrototypeOf(a) === Array.prototype, a.length, \
+                  Object.getPrototypeOf(e) === Error.prototype, e.message, \
+                  typeof Date(), new Date(7) instanceof Date].join('|')"
+            ),
+            "true|0|true|1|true|2|true|x|string|true"
+        );
+    }
+
+    #[test]
+    fn construct_with_new_target_applies_prototype() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var Sub = class extends Array {}; \
+                 var DateSub = function() {}; \
+                 var NullSub = function() {}; NullSub.prototype = null;",
+            )
+            .expect("setup");
+        let host = &mut crate::DefaultHost;
+        let vm = &mut engine.realm_mut().vm;
+        let proto_atom = vm.atoms.intern("prototype");
+        let array_atom = vm.atoms.intern("Array");
+        let array = vm.global_binding(array_atom).expect("Array").value;
+        let sub_atom = vm.atoms.intern("Sub");
+        let sub = vm.global_binding(sub_atom).expect("Sub").value;
+        let sub_proto = property::get_property(vm, host, sub, proto_atom)
+            .expect("Sub.prototype")
+            .as_object()
+            .expect("Sub.prototype object");
+        let value = vm
+            .construct_value_with_target(
+                host,
+                array,
+                &[Value::from_i32(1), Value::from_i32(2)],
+                sub,
+            )
+            .expect("construct Array");
+        let id = value.as_object().expect("array object");
+        assert_eq!(vm.heap.kind_of(id), ObjectKind::Array);
+        assert_eq!(vm.heap.header(id).proto, Some(sub_proto));
+
+        let date_atom = vm.atoms.intern("Date");
+        let date = vm.global_binding(date_atom).expect("Date").value;
+        let date_sub_atom = vm.atoms.intern("DateSub");
+        let date_sub = vm.global_binding(date_sub_atom).expect("DateSub").value;
+        let date_sub_proto = property::get_property(vm, host, date_sub, proto_atom)
+            .expect("DateSub.prototype")
+            .as_object()
+            .expect("DateSub.prototype object");
+        let value = vm
+            .construct_value_with_target(host, date, &[Value::from_i32(64)], date_sub)
+            .expect("construct Date");
+        let id = value.as_object().expect("date object");
+        assert_eq!(vm.heap.kind_of(id), ObjectKind::Date);
+        assert_eq!(vm.heap.header(id).proto, Some(date_sub_proto));
+
+        let null_sub_atom = vm.atoms.intern("NullSub");
+        let null_sub = vm.global_binding(null_sub_atom).expect("NullSub").value;
+        let date_proto = property::get_property(vm, host, date, proto_atom)
+            .expect("Date.prototype")
+            .as_object();
+        let value = vm
+            .construct_value_with_target(host, date, &[Value::from_i32(64)], null_sub)
+            .expect("construct Date with NullSub");
+        assert_eq!(vm.heap.header(value.as_object().unwrap()).proto, date_proto);
+
+        assert_eq!(
+            eval(
+                "var plain = Reflect.construct(Array, [1, 2]); \
+                 [Array.isArray(plain), Object.getPrototypeOf(plain) === Array.prototype, \
+                  plain.length].join('|')"
+            ),
+            "true|true|2"
+        );
+    }
 }

@@ -124,12 +124,7 @@ fn construct_ordinary(
     let header = vm.heap.header(id);
     match header.kind {
         ObjectKind::Closure => construct_closure(vm, host, target, args, new_target),
-        ObjectKind::NativeFn => {
-            let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
-                return Err(err(ErrorKind::InternalError, "missing native function"));
-            };
-            (native.func)(vm, host, target, args)
-        }
+        ObjectKind::NativeFn => vm.construct_value_with_target(host, target, args, new_target),
         ObjectKind::Host if header.flags & FLAG_CALLABLE != 0 => {
             host.host_construct(vm, header.host_handle(), target, args)
         }
