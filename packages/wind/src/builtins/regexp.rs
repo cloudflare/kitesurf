@@ -875,7 +875,7 @@ mod tests {
     #[test]
     fn constructor_escape_and_to_string() {
         check("var r=/a/g;[RegExp(r)===r&&new RegExp(r)!==r&&new RegExp(r).flags==='g'&&RegExp(r,'i').flags==='i'&&new RegExp(/a/g,undefined).flags==='g'&&new RegExp('a','g').toString()==='/a/g'&&new RegExp('a','g').lastIndex===0,RegExp.escape('a-b.c'),RegExp.escape('The Quick Brown Fox'),RegExp.escape(' \\t\\n'),RegExp.escape('é😀_')].join('|')", "true|\\x61\\x2db\\.c|\\x54he\\x20Quick\\x20Brown\\x20Fox|\\x20\\t\\n|é😀_");
-        check("var threw=false;try{RegExp.escape(1);}catch(e){threw=e==='escape needs string';}var bad=false;try{new RegExp('(');}catch(e){bad=e.length>0;}threw&&bad", "true");
+        check("var threw=false;try{RegExp.escape(1);}catch(e){threw=(e instanceof TypeError)&&e.message==='escape needs string';}var bad=false;try{new RegExp('(');}catch(e){bad=(e instanceof SyntaxError)&&e.message.length>0;}threw&&bad", "true");
     }
     #[test]
     fn symbol_helpers_and_match_all() {

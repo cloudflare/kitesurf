@@ -11,6 +11,12 @@ use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
 use crate::parser::ast::*;
 
+const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
+
+fn private_atom(atom: Atom) -> Atom {
+    Atom::from_symbol(crate::value::SymbolId(atom.0 | PRIVATE_SYMBOL_BIT))
+}
+
 impl<'a> Compiler<'a> {
     pub(crate) fn compile_class_into(
         &mut self,
@@ -174,7 +180,8 @@ impl<'a> Compiler<'a> {
 
     fn key_atom(&mut self, key: PropKey) -> Result<Atom, JsError> {
         match key {
-            PropKey::Ident(atom) | PropKey::Private(atom) => Ok(atom),
+            PropKey::Ident(atom) => Ok(atom),
+            PropKey::Private(atom) => Ok(private_atom(atom)),
             PropKey::String(id) => {
                 let text = self.strings.to_lossy_string(id);
                 Ok(self.atoms.intern(&text))

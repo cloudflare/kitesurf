@@ -6,10 +6,76 @@
 
 use crate::compiler::bytecode::{ChunkBody, ExceptionHandler};
 use crate::error::{ErrorKind, JsError};
-use crate::value::{ChunkId, Value};
+use crate::heap::{ObjHeader, ObjectKind, SlabClass};
+use crate::shape::PropertyFlags;
+use crate::value::{ChunkId, ShapeId, Value};
 
 use super::frame::{CallFrameCold, FRAME_HAS_COLD, PendingCompletion};
 use super::{OpResult, Vm};
+
+const HIDDEN: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
+
+fn error_proto_for(vm: &Vm, kind: ErrorKind) -> Option<crate::value::ObjectId> {
+    match kind {
+        ErrorKind::Error => vm.intrinsics.error_proto,
+        ErrorKind::SyntaxError => vm.intrinsics.syntax_error_proto,
+        ErrorKind::TypeError => vm.intrinsics.type_error_proto,
+        ErrorKind::ReferenceError => vm.intrinsics.reference_error_proto,
+        ErrorKind::RangeError => vm.intrinsics.range_error_proto,
+        ErrorKind::UriError => vm.intrinsics.uri_error_proto,
+        ErrorKind::EvalError => vm.intrinsics.eval_error_proto,
+        ErrorKind::AggregateError | ErrorKind::InternalError => vm.intrinsics.error_proto,
+    }
+}
+
+fn error_label(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::Error => "Error",
+        ErrorKind::SyntaxError => "SyntaxError",
+        ErrorKind::TypeError => "TypeError",
+        ErrorKind::ReferenceError => "ReferenceError",
+        ErrorKind::RangeError => "RangeError",
+        ErrorKind::UriError => "URIError",
+        ErrorKind::EvalError => "EvalError",
+        ErrorKind::AggregateError => "AggregateError",
+        ErrorKind::InternalError => "InternalError",
+    }
+}
+
+fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
+    let base = vm.enter_roots();
+    let proto = error_proto_for(vm, error.kind);
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.shape = ShapeId::EMPTY;
+    header.proto = proto;
+    let id = vm.rooted_alloc_object(SlabClass::Class2, header);
+    let value = Value::from_object(id);
+    vm.root_temp(value);
+    let mut host = crate::DefaultHost;
+    let label = error_label(error.kind);
+    let name_atom = vm.atoms.intern("name");
+    let name = Value::from_string(vm.heap.strings.intern_latin1(label.as_bytes()));
+    vm.root_temp(name);
+    let _ = super::property::define_data_property(vm, &mut host, id, name_atom, name, HIDDEN);
+    if !error.message.is_empty() {
+        let atom = vm.atoms.intern("message");
+        let text = error.message.clone();
+        let message = Value::from_string(vm.heap.strings.intern_str(&text));
+        vm.root_temp(message);
+        let _ = super::property::define_data_property(vm, &mut host, id, atom, message, HIDDEN);
+    }
+    let stack_atom = vm.atoms.intern("stack");
+    let stack_text = if error.message.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label}: {}", error.message)
+    };
+    let stack = Value::from_string(vm.heap.strings.intern_str(&stack_text));
+    vm.root_temp(stack);
+    let _ = super::property::define_data_property(vm, &mut host, id, stack_atom, stack, HIDDEN);
+    vm.exit_roots(base);
+    value
+}
 
 fn find_handler(body: &ChunkBody, instruction_pc: u32) -> Option<ExceptionHandler> {
     let mut selected: Option<ExceptionHandler> = None;
@@ -34,8 +100,7 @@ fn exception_value(vm: &mut Vm) -> Value {
         return value;
     }
     if let Some(error) = vm.pending_error.take() {
-        let id = vm.heap.strings.intern_str(&error.message);
-        return Value::from_string(id);
+        return make_error_value(vm, &error);
     }
     Value::UNDEFINED
 }
@@ -54,10 +119,7 @@ fn pending_completion(vm: &mut Vm) -> PendingCompletion {
 fn completion_value(vm: &mut Vm, completion: &PendingCompletion) -> Value {
     match completion {
         PendingCompletion::Throw(value) => *value,
-        PendingCompletion::Error(error) => {
-            let id = vm.heap.strings.intern_str(&error.message);
-            Value::from_string(id)
-        }
+        PendingCompletion::Error(error) => make_error_value(vm, error),
         PendingCompletion::Return(value) => *value,
     }
 }
@@ -102,8 +164,8 @@ pub(crate) fn take_pending_completion(
 
 /// Throws an engine error at `instruction_pc` and unwinds to a handler.
 pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, error: JsError) -> OpResult {
-    vm.pending_throw = None;
-    vm.pending_error = Some(error);
+    vm.pending_error = None;
+    vm.pending_throw = Some(make_error_value(vm, &error));
     propagate(vm, instruction_pc)
 }
 
@@ -163,8 +225,34 @@ fn bind_catch(vm: &mut Vm, frame_index: usize, catch_reg: u8, value: Value) {
     }
 }
 
+fn error_text_property(vm: &mut Vm, value: Value, name: &str) -> Option<String> {
+    let atom = vm.atoms.intern(name);
+    let mut host = crate::DefaultHost;
+    let prop = super::property::get_property(vm, &mut host, value, atom).ok()?;
+    let id = prop.as_string()?;
+    Some(vm.heap.strings.to_rust_string_lossy(id))
+}
+
 /// Converts an uncaught thrown value into a reportable error.
 pub(crate) fn thrown_to_error(vm: &mut Vm, value: Value) -> JsError {
+    if value.is_object()
+        && let Some(name) = error_text_property(vm, value, "name")
+        && !name.is_empty()
+    {
+        let kind = match name.as_str() {
+            "TypeError" => ErrorKind::TypeError,
+            "RangeError" => ErrorKind::RangeError,
+            "SyntaxError" => ErrorKind::SyntaxError,
+            "ReferenceError" => ErrorKind::ReferenceError,
+            "URIError" | "UriError" => ErrorKind::UriError,
+            "EvalError" => ErrorKind::EvalError,
+            "AggregateError" => ErrorKind::AggregateError,
+            "InternalError" => ErrorKind::InternalError,
+            _ => ErrorKind::Error,
+        };
+        let message = error_text_property(vm, value, "message").unwrap_or_default();
+        return JsError::new(kind, message);
+    }
     if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         return JsError::new(ErrorKind::Error, text);

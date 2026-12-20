@@ -10,12 +10,19 @@ use crate::error::{ErrorKind, JsError};
 use crate::heap::FLAG_IS_PROTO;
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
-use crate::value::{ChunkId, Value};
+use crate::value::{ChunkId, SymbolId, Value};
 
 use super::frame::{FRAME_HAS_COLD};
 use super::{
-    decode_extop, exception, iter, ops, property, sign_extend_24, upvalue, ExtOutcome, OpResult, Vm,
+    decode_extop, exception, iter, ops, property, property_cold, sign_extend_24, upvalue,
+    ExtOutcome, OpResult, Vm,
 };
+
+const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
+
+fn private_atom(atom: Atom) -> Atom {
+    Atom::from_symbol(SymbolId(atom.0 | PRIVATE_SYMBOL_BIT))
+}
 
 #[derive(Clone, Copy)]
 struct ExtArgs {
@@ -257,6 +264,56 @@ fn call_spread(
     }
 }
 
+fn await_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Value, JsError> {
+    if !value.is_object() {
+        return Ok(value);
+    }
+    let promise_atom = vm.atoms.intern("Promise");
+    let Some(binding) = vm.global_binding(promise_atom) else {
+        return Ok(value);
+    };
+    let resolve_atom = vm.atoms.intern("resolve");
+    let resolve = property::get_property(vm, host, binding.value, resolve_atom)?;
+    if !property::is_callable(vm, resolve) {
+        return Ok(value);
+    }
+    let base = vm.enter_roots();
+    vm.root_temp(value);
+    vm.root_temp(binding.value);
+    vm.root_temp(resolve);
+    let outcome = (|| -> Result<Value, JsError> {
+        let promise = vm.call_value(resolve, binding.value, &[value], host)?;
+        if !promise.is_object() {
+            return Ok(promise);
+        }
+        vm.root_temp(promise);
+        let state_atom = vm.atoms.intern("__ks_state");
+        let value_atom = vm.atoms.intern("__ks_value");
+        for _ in 0..1024 {
+            let state = property::get_property(vm, host, promise, state_atom)?;
+            match state.as_i32() {
+                Some(1) => return property::get_property(vm, host, promise, value_atom),
+                Some(2) => {
+                    let reason = property::get_property(vm, host, promise, value_atom)?;
+                    return Err(exception::thrown_to_error(vm, reason));
+                }
+                _ => {}
+            }
+            let drained = crate::builtins::promise::drain_microtasks(vm, host, 1024)?;
+            if drained == 0 {
+                break;
+            }
+        }
+        let state = property::get_property(vm, host, promise, state_atom)?;
+        if state.as_i32() == Some(1) {
+            return property::get_property(vm, host, promise, value_atom);
+        }
+        Ok(Value::UNDEFINED)
+    })();
+    vm.exit_roots(base);
+    outcome
+}
+
 /// Executes one extended opcode from its pre-decoded header and payload words.
 #[cold]
 #[inline(never)]
@@ -398,7 +455,7 @@ fn run_ext(
                 Ok(atom) => atom,
                 Err(error) => return error_outcome(vm, instr_pc, error),
             };
-            match property::has_property(vm, host, target, atom) {
+            match property_cold::has_property_full(vm, host, target, atom) {
                 Ok(result) => {
                     set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
                     ExtOutcome::Continue
@@ -456,6 +513,18 @@ fn run_ext(
                 Ok(atom) => atom,
                 Err(error) => return error_outcome(vm, instr_pc, error),
             };
+            let strict = vm
+                .frames
+                .last()
+                .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT));
+            if strict && vm.global_binding(atom).is_none() {
+                let name = vm.atoms.resolve(atom).unwrap_or("<global>").to_owned();
+                return error_outcome(
+                    vm,
+                    instr_pc,
+                    JsError::new(ErrorKind::ReferenceError, format!("{name} is not defined")),
+                );
+            }
             vm.declare_global(atom, value, true);
             ExtOutcome::Continue
         }
@@ -617,7 +686,12 @@ fn run_ext(
                 Ok(atom) => atom,
                 Err(error) => return error_outcome(vm, instr_pc, error),
             };
-            let Some(target) = super::call::super_proto_target(vm, recv) else {
+            let closure = vm.frames.last().map(|frame| frame.closure);
+            let target = closure
+                .and_then(|closure| property_cold::home_object_for_closure(vm, host, recv, closure))
+                .and_then(|home| vm.heap.header(home).proto)
+                .or_else(|| super::call::super_proto_target(vm, recv));
+            let Some(target) = target else {
                 set_dest(vm, base + usize::from(args.reg0()), Value::UNDEFINED);
                 return ExtOutcome::Continue;
             };
@@ -639,6 +713,11 @@ fn run_ext(
             let atom = match chunk_atom(vm, chunk, args.atom_hi16()) {
                 Ok(atom) => atom,
                 Err(error) => return error_outcome(vm, instr_pc, error),
+            };
+            let atom = if op == ExtOp::SetPrivate {
+                private_atom(atom)
+            } else {
+                atom
             };
             let strict = vm
                 .frames
@@ -672,6 +751,7 @@ fn run_ext(
                 Ok(atom) => atom,
                 Err(error) => return error_outcome(vm, instr_pc, error),
             };
+            let atom = private_atom(atom);
             if op == ExtOp::GetPrivate {
                 match property::get_property(vm, host, target, atom) {
                     Ok(value) => {
@@ -681,13 +761,36 @@ fn run_ext(
                     Err(error) => error_outcome(vm, instr_pc, error),
                 }
             } else {
-                match property::has_property(vm, host, target, atom) {
+                match property_cold::has_property_full(vm, host, target, atom) {
                     Ok(result) => {
                         set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
                         ExtOutcome::Continue
                     }
                     Err(error) => error_outcome(vm, instr_pc, error),
                 }
+            }
+        }
+        ExtOp::Yield | ExtOp::YieldStar => {
+            let value = read_reg(vm, base, args.b0());
+            let dest = base + usize::from(args.reg0());
+            iter::handle_yield(
+                vm,
+                host,
+                value,
+                dest,
+                args.reg0(),
+                op == ExtOp::YieldStar,
+                instr_pc,
+            )
+        }
+        ExtOp::Await => {
+            let value = read_reg(vm, base, args.b0());
+            match await_value(vm, host, value) {
+                Ok(value) => {
+                    set_dest(vm, base + usize::from(args.reg0()), value);
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
             }
         }
         ExtOp::CallSpread => call_spread(vm, host, base, args, false, instr_pc),
@@ -830,14 +933,6 @@ fn run_ext(
                 Err(error) => error_outcome(vm, instr_pc, error),
             }
         }
-        _ => error_outcome(
-            vm,
-            instr_pc,
-            JsError::new(
-                ErrorKind::InternalError,
-                "extended opcode is not supported yet",
-            ),
-        ),
     }
 }
 
