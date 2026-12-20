@@ -22,6 +22,7 @@ pub mod error;
 pub mod function;
 pub mod generator;
 pub mod install;
+pub mod intl;
 pub mod json;
 pub mod json_codec;
 pub mod math;
