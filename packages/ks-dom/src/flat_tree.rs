@@ -148,7 +148,7 @@ pub fn flat_children(doc: &Document, node: NodeId) -> Vec<NodeId> {
 
 /// Visit `node`'s children in the flat tree without allocating.
 pub fn for_each_flat_child(doc: &Document, node: NodeId, mut f: impl FnMut(NodeId)) {
-    if let Some(shadow) = doc.element(node).and_then(|el| el.shadow_root) {
+    if let Some(shadow) = doc.element(node).and_then(|el| el.shadow_root()) {
         for_each_light_child(doc, shadow, &mut f);
         return;
     }
@@ -325,9 +325,14 @@ fn write_element_open(
     };
     out.push('<');
     out.push_str(&el.local_name);
-    for attr in &el.attrs {
+    let pool = doc.attr_pool();
+    for (rel, attr) in el.attrs(pool).iter().enumerate() {
         out.push(' ');
-        let prefix = attr.prefix.as_deref().filter(|p| !p.is_empty());
+        let slot = el.attr_start + rel as u32;
+        let prefix = pool
+            .prefix(slot)
+            .map(|p| p.as_ref())
+            .filter(|p: &&str| !p.is_empty());
         if let Some(prefix) = prefix {
             out.push_str(prefix);
             out.push(':');

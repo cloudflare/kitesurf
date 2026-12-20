@@ -295,16 +295,21 @@ fn set_attr_with_style(
     ns: NamespaceId,
     prefix: Option<Prefix>,
     value: &str,
+    fresh: bool,
 ) {
     let is_style = ns == NamespaceId::None && local == local_name!("style");
-    doc.set_attr(node, local, ns, prefix, value);
+    if fresh {
+        doc.push_fresh_attr(node, local, ns, prefix, value);
+    } else {
+        doc.set_attr(node, local, ns, prefix, value);
+    }
     if is_style {
         let url = &doc.url_extra_data;
         let quirks = doc.quirks_mode;
         let block = parse_style(value, url, None, quirks, Rule::Style);
         let locked = doc.shared_lock.wrap(block);
         if let Some(el) = doc.element_mut(node) {
-            el.inline_style = Some(ServoArc::new(locked));
+            el.set_inline_style(Some(ServoArc::new(locked)));
         }
     }
 }
@@ -312,7 +317,7 @@ fn set_attr_with_style(
 fn apply_attr(doc: &mut Document, node: NodeId, attr: Attribute) {
     let Attribute { name, value } = attr;
     let ns = NamespaceId::from_markup5ever(&name.ns);
-    set_attr_with_style(doc, node, name.local, ns, name.prefix, &value);
+    set_attr_with_style(doc, node, name.local, ns, name.prefix, &value, true);
 }
 
 fn add_attr_if_missing(doc: &mut Document, node: NodeId, attr: Attribute) {
@@ -321,7 +326,7 @@ fn add_attr_if_missing(doc: &mut Document, node: NodeId, attr: Attribute) {
     if doc.attr_ns(node, ns, &name.local).is_some() {
         return;
     }
-    set_attr_with_style(doc, node, name.local, ns, name.prefix, &value);
+    set_attr_with_style(doc, node, name.local, ns, name.prefix, &value, false);
 }
 
 fn merge_text(doc: &mut Document, node: NodeId, text: &str) -> bool {
@@ -427,7 +432,7 @@ impl TreeSink for KsTreeSink<'_> {
         if flags.template {
             let contents = doc.create_node(NodeKind::Document);
             if let Some(el) = doc.element_mut(id) {
-                el.template_contents = Some(contents);
+                el.ensure_rare().template_contents = Some(contents);
             }
         }
         KsHandle {
@@ -493,7 +498,7 @@ impl TreeSink for KsTreeSink<'_> {
             .doc
             .borrow()
             .element(target.id)
-            .and_then(|el| el.template_contents)
+            .and_then(|el| el.template_contents())
             .expect("template contents allocated on element creation");
         KsHandle::non_element(contents)
     }
@@ -555,7 +560,7 @@ impl FastTreeSink for KsTreeSink<'_> {
         for (local, start, end) in slices.attrs.iter_mut() {
             let local = std::mem::take(local);
             let value = buf.get(*start as usize..*end as usize).unwrap_or("");
-            set_attr_with_style(doc, id, local, NamespaceId::None, None, value);
+            set_attr_with_style(doc, id, local, NamespaceId::None, None, value, true);
         }
         doc.append_child(parent.id, id);
         KsHandle {
@@ -618,8 +623,8 @@ mod tests {
         assert_eq!(doc.author_stylesheets.len(), 1);
         let div = find_element(&doc, "div").expect("div exists");
         let el = doc.element(div).expect("element data");
-        assert_eq!(el.classes.len(), 2);
-        assert!(el.inline_style.is_some());
+        assert_eq!(el.classes(doc.attr_pool()).len(), 2);
+        assert!(el.inline_style().is_some());
         assert_eq!(doc.attr(div, &local_name!("style")), Some("width:10px"));
         let child = first_child(&doc, div);
         assert_eq!(doc.text(child), Some("hello"));
@@ -637,7 +642,7 @@ mod tests {
         let template = find_element(&doc, "template").expect("template exists");
         let contents = doc
             .element(template)
-            .and_then(|el| el.template_contents)
+            .and_then(|el| el.template_contents())
             .expect("template contents");
         assert!(doc
             .links(contents)

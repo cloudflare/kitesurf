@@ -155,14 +155,19 @@ impl<'a> KsNode<'a> {
         let mut cur = Some(self.node_id());
         while let Some(id) = cur {
             if let Some(el) = doc.element(id) {
-                if let Some(v) = el.attr_ns(&doc.strings, &local_name!("lang"), NamespaceId::Xml) {
+                if let Some(v) = el.attr_ns(
+                    &doc.attr_pool,
+                    &doc.strings,
+                    &local_name!("lang"),
+                    NamespaceId::Xml,
+                ) {
                     return Some(v);
                 }
                 if matches!(
                     el.ns,
                     NamespaceId::Html | NamespaceId::Svg | NamespaceId::MathMl
                 ) {
-                    if let Some(v) = el.attr(&doc.strings, &local_name!("lang")) {
+                    if let Some(v) = el.attr(&doc.attr_pool, &doc.strings, &local_name!("lang")) {
                         return Some(v);
                     }
                 }
@@ -381,13 +386,14 @@ impl<'a> selectors::Element for KsNode<'a> {
         operation: &AttrSelectorOperation<&AtomString>,
     ) -> bool {
         let Some(el) = self.element() else { return false; };
-        el.attrs.iter().any(|attr| {
+        let doc = self.doc();
+        el.attrs(&doc.attr_pool).iter().any(|attr| {
             if attr.local != local_name.0 { return false; }
             let ns_matches = match ns {
                 NamespaceConstraint::Any => true,
                 NamespaceConstraint::Specific(expected) => attr.ns.to_markup5ever() == expected.0,
             };
-            ns_matches && operation.eval_str(self.doc().strings.get(attr.value))
+            ns_matches && operation.eval_str(doc.strings.get(attr.value))
         })
     }
     fn match_non_ts_pseudo_class(
@@ -441,7 +447,7 @@ impl<'a> selectors::Element for KsNode<'a> {
     fn has_class(&self, search_name: &AtomIdent, case_sensitivity: CaseSensitivity) -> bool {
         let Some(el) = self.element() else { return false; };
         let expected: &str = &search_name.0;
-        el.classes.iter().any(|class| match case_sensitivity {
+        el.classes(&self.doc().attr_pool).iter().any(|class| match case_sensitivity {
             CaseSensitivity::CaseSensitive => class.as_str() == expected,
             CaseSensitivity::AsciiCaseInsensitive => class.as_str().eq_ignore_ascii_case(expected),
         })
@@ -480,7 +486,7 @@ impl<'doc> TElement for KsNode<'doc> {
         let Some(el) = self.element() else {
             return LayoutIterator(TraversalChildren { doc, next: None, assigned: None });
         };
-        if let Some(shadow) = el.shadow_root {
+        if let Some(shadow) = el.shadow_root() {
             let next = doc.links(shadow).and_then(|links| links.first_child);
             return LayoutIterator(TraversalChildren { doc, next, assigned: None });
         }
@@ -498,7 +504,7 @@ impl<'doc> TElement for KsNode<'doc> {
     fn is_svg_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_svg()) }
     fn inheritance_parent(&self) -> Option<Self> { TNode::traversal_parent(self) }
     fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
-        self.element()?.inline_style.as_ref().map(|arc| arc.borrow_arc())
+        self.element()?.inline_style().map(|arc| arc.borrow_arc())
     }
     fn animation_rule(&self, _context: &SharedStyleContext) -> Option<ServoArc<Locked<PropertyDeclarationBlock>>> { None }
     fn transition_rule(&self, _context: &SharedStyleContext) -> Option<ServoArc<Locked<PropertyDeclarationBlock>>> { None }
@@ -510,13 +516,13 @@ impl<'doc> TElement for KsNode<'doc> {
     fn id(&self) -> Option<&Atom> { self.element().and_then(|el| el.id.as_ref()) }
     fn each_class<F>(&self, mut callback: F) where F: FnMut(&AtomIdent) {
         if let Some(el) = self.element() {
-            for class in &el.classes { callback(AtomIdent::cast(class)); }
+            for class in el.classes(&self.doc().attr_pool) { callback(AtomIdent::cast(class)); }
         }
     }
     fn each_custom_state<F>(&self, _callback: F) where F: FnMut(&AtomIdent) {}
     fn each_attr_name<F>(&self, mut callback: F) where F: FnMut(&style::LocalName) {
         if let Some(el) = self.element() {
-            for attr in &el.attrs { callback(style::LocalName::cast(&attr.local)); }
+            for attr in el.attrs(&self.doc().attr_pool) { callback(style::LocalName::cast(&attr.local)); }
         }
     }
     fn has_dirty_descendants(&self) -> bool { false }
@@ -549,7 +555,7 @@ impl<'doc> TElement for KsNode<'doc> {
     fn has_css_animations(&self, _context: &SharedStyleContext, _pseudo_element: Option<PseudoElement>) -> bool { false }
     fn has_css_transitions(&self, _context: &SharedStyleContext, _pseudo_element: Option<PseudoElement>) -> bool { false }
     fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
-        self.element().and_then(|el| el.shadow_root).map(|id| self.node(id))
+        self.element().and_then(|el| el.shadow_root()).map(|id| self.node(id))
     }
     fn containing_shadow(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
         let doc = self.doc();
@@ -565,7 +571,7 @@ impl<'doc> TElement for KsNode<'doc> {
         let el = self.element()?;
         let doc = self.doc();
         let ns = NamespaceId::from_markup5ever(&namespace.0);
-        el.attrs
+        el.attrs(&doc.attr_pool)
             .iter()
             .find(|entry| entry.local == attr.0 && entry.ns == ns)
             .map(|entry| doc.strings.get(entry.value).to_owned())
@@ -582,10 +588,18 @@ impl<'doc> TElement for KsNode<'doc> {
                 .is_some_and(|parent| parent.local_name().as_str() == "html")
     }
     fn may_have_presentational_hints(&self) -> bool {
-        let doc = self.doc();
-        self.element().is_some_and(|el| el.ns.is_html())
-            && ["width", "height", "bgcolor", "align", "hidden"].iter()
-                .any(|name| doc.attr(self.node_id(), &M5LocalName::from(*name)).is_some())
+        let Some(el) = self.element() else { return false; };
+        if !el.ns.is_html() || el.attr_len == 0 {
+            return false;
+        }
+        el.attrs(&self.doc().attr_pool).iter().any(|attr| {
+            attr.ns == NamespaceId::None
+                && (attr.local == local_name!("width")
+                    || attr.local == local_name!("height")
+                    || attr.local == local_name!("bgcolor")
+                    || attr.local == local_name!("align")
+                    || attr.local == local_name!("hidden"))
+        })
     }
     fn synthesize_presentational_hints_for_legacy_attributes<'a, V>(
         &self,
@@ -697,17 +711,18 @@ fn prepare_inline_styles(doc: &mut Document) {
     let url_data = doc.url_extra_data.clone();
     let lock = doc.shared_lock.clone();
     let elements = &mut doc.elements;
+    let attr_pool = &doc.attr_pool;
     let strings = &doc.strings;
     let count = u32::try_from(elements.len()).unwrap_or(u32::MAX);
     for index in 0..count {
         let Some(el) = elements.get_mut(index) else {
             continue;
         };
-        if el.inline_style.is_some() {
+        if el.attr_len == 0 || el.inline_style().is_some() {
             continue;
         }
         let Some(css) = el
-            .attrs
+            .attrs(attr_pool)
             .iter()
             .find(|attr| attr.ns == NamespaceId::None && attr.local == local_name!("style"))
             .map(|attr| strings.get(attr.value))
@@ -715,7 +730,7 @@ fn prepare_inline_styles(doc: &mut Document) {
             continue;
         };
         let block = parse_style_attribute(css, &url_data, None, quirks, CssRuleType::Style);
-        el.inline_style = Some(ServoArc::new(lock.wrap(block)));
+        el.set_inline_style(Some(ServoArc::new(lock.wrap(block))));
     }
 }
 

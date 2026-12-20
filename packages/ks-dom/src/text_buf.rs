@@ -9,7 +9,6 @@ use std::mem::size_of;
 use std::num::NonZeroU32;
 
 use rustc_hash::{FxHashMap, FxHasher};
-use smallvec::SmallVec;
 
 /// Target byte budget for each text chunk.
 pub const TEXT_CHUNK_BYTES: usize = 64 * 1024;
@@ -191,8 +190,12 @@ impl InternedStr {
 pub struct StringInterner {
     buffer: TextBuffer,
     spans: Vec<TextSpan>,
-    buckets: FxHashMap<u64, SmallVec<[u32; 2]>>,
+    buckets: FxHashMap<u64, u32>,
+    collisions: Vec<(u64, u32)>,
 }
+
+/// Threshold above which attribute values bypass hash-table deduplication.
+const MAX_INTERN_BYTES: usize = 32;
 
 impl StringInterner {
     /// Create an empty interner.
@@ -206,11 +209,27 @@ impl StringInterner {
         if let Some(index) = self.find_existing(hash, value) {
             return InternedStr::new(index);
         }
+        let index = self.push_raw(value);
+        if let Some(&first) = self.buckets.get(&hash) {
+            self.collisions.push((hash, first));
+        }
+        self.buckets.insert(hash, index);
+        InternedStr::new(index)
+    }
+
+    /// Intern short attribute tokens and store long unique values directly.
+    pub fn intern_attr_value(&mut self, value: &str) -> InternedStr {
+        if value.len() <= MAX_INTERN_BYTES {
+            return self.intern(value);
+        }
+        InternedStr::new(self.push_raw(value))
+    }
+
+    fn push_raw(&mut self, value: &str) -> u32 {
         let index = u32::try_from(self.spans.len()).expect("interner index space is exhausted");
         let span = self.buffer.push(value);
         self.spans.push(span);
-        self.buckets.entry(hash).or_default().push(index);
-        InternedStr::new(index)
+        index
     }
 
     /// Return the text for `id`.
@@ -234,13 +253,16 @@ impl StringInterner {
         self.buffer.clear();
         self.spans.clear();
         self.buckets.clear();
+        self.collisions.clear();
     }
 
     fn find_existing(&self, hash: u64, value: &str) -> Option<u32> {
-        let bucket = self.buckets.get(&hash)?;
-        for &index in bucket {
-            let span = self.spans[index as usize];
-            if self.buffer.get(span) == value {
+        let first = *self.buckets.get(&hash)?;
+        if self.buffer.get(self.spans[first as usize]) == value {
+            return Some(first);
+        }
+        for &(entry_hash, index) in &self.collisions {
+            if entry_hash == hash && self.buffer.get(self.spans[index as usize]) == value {
                 return Some(index);
             }
         }

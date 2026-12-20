@@ -19,7 +19,7 @@ use std::mem::size_of;
 use std::num::NonZeroU32;
 
 use arena::ChunkedArena;
-use element::{ElementData, NamespaceId, ShadowRootData, ShadowRootMode};
+use element::{AttrPool, ElementData, NamespaceId, ShadowRootData, ShadowRootMode};
 use markup5ever::{LocalName, Prefix};
 use rustc_hash::FxHashMap;
 use servo_arc::Arc as ServoArc;
@@ -210,6 +210,7 @@ pub struct Document {
     pub(crate) elements: ChunkedArena<ElementData>,
     pub(crate) text_spans: ChunkedArena<TextSpan>,
     pub(crate) shadows: ChunkedArena<ShadowRootData>,
+    pub(crate) attr_pool: AttrPool,
     pub(crate) text_buf: TextBuffer,
     pub(crate) strings: StringInterner,
     pub(crate) slot_assignments: FxHashMap<NodeId, Vec<NodeId>>,
@@ -255,6 +256,7 @@ impl Document {
             elements: ChunkedArena::new(),
             text_spans: ChunkedArena::new(),
             shadows: ChunkedArena::new(),
+            attr_pool: AttrPool::new(),
             text_buf: TextBuffer::new(),
             strings: StringInterner::new(),
             slot_assignments: FxHashMap::default(),
@@ -414,7 +416,7 @@ impl Document {
         if self.links(host)?.kind != NodeKind::Element || host_payload == NO_PAYLOAD {
             return None;
         }
-        if self.elements.get(host_payload)?.shadow_root.is_some() {
+        if self.elements.get(host_payload)?.shadow_root().is_some() {
             return None;
         }
         let shadow_idx = self.shadows.alloc(ShadowRootData::new(host, mode));
@@ -423,7 +425,7 @@ impl Document {
         let index = self.nodes.alloc(links);
         let shadow_id = NodeId::from_index(index).expect("shadow node index must fit");
         if let Some(el) = self.elements.get_mut(host_payload) {
-            el.shadow_root = Some(shadow_id);
+            el.ensure_rare().shadow_root = Some(shadow_id);
         }
         self.damage
             .insert(Damage::SLOTS | Damage::CONSTRUCT_BOX | Damage::STYLE);
@@ -536,26 +538,67 @@ impl Document {
             return false;
         };
         if ns == NamespaceId::None && local == markup5ever::local_name!("style") {
-            el.inline_style = None;
+            el.set_inline_style(None);
         }
-        el.set_attr(&mut self.strings, local, ns, prefix, value);
+        el.set_attr(
+            &mut self.attr_pool,
+            &mut self.strings,
+            local,
+            ns,
+            prefix,
+            value,
+        );
         self.damage
             .insert(Damage::STYLE | Damage::LAYOUT | Damage::PAINT);
         true
+    }
+
+    /// Append a guaranteed-fresh attribute during HTML parsing without duplicate scanning.
+    pub(crate) fn push_fresh_attr(
+        &mut self,
+        node: NodeId,
+        local: LocalName,
+        ns: NamespaceId,
+        prefix: Option<Prefix>,
+        value: &str,
+    ) {
+        let Some(links) = self.nodes.get(node.index()) else {
+            return;
+        };
+        if links.kind != NodeKind::Element || links.payload_idx == NO_PAYLOAD {
+            return;
+        }
+        let idx = links.payload_idx;
+        if let Some(el) = self.elements.get_mut(idx) {
+            el.push_fresh_attr(
+                &mut self.attr_pool,
+                &mut self.strings,
+                local,
+                ns,
+                prefix,
+                value,
+            );
+        }
+    }
+
+    /// Borrow the flat attribute and class pool for this document.
+    #[inline]
+    pub fn attr_pool(&self) -> &AttrPool {
+        &self.attr_pool
     }
 
     /// Read an attribute value on an element (HTML / no-namespace fast path).
     #[inline]
     pub fn attr(&self, node: NodeId, local: &LocalName) -> Option<&str> {
         let el = self.element(node)?;
-        el.attr(&self.strings, local)
+        el.attr(&self.attr_pool, &self.strings, local)
     }
 
     /// Read an attribute value with an explicit namespace.
     #[inline]
     pub fn attr_ns(&self, node: NodeId, ns: NamespaceId, local: &LocalName) -> Option<&str> {
         let el = self.element(node)?;
-        el.attr_ns(&self.strings, local, ns)
+        el.attr_ns(&self.attr_pool, &self.strings, local, ns)
     }
 
     /// Borrow the document string interner.
@@ -803,10 +846,10 @@ impl Document {
         match links.kind {
             NodeKind::Element => {
                 if let Some(el) = self.elements.free(links.payload_idx) {
-                    if let Some(shadow) = el.shadow_root {
+                    if let Some(shadow) = el.shadow_root() {
                         self.free_subtree(shadow);
                     }
-                    if let Some(tpl) = el.template_contents {
+                    if let Some(tpl) = el.template_contents() {
                         self.free_subtree(tpl);
                     }
                 }
@@ -954,12 +997,15 @@ mod tests {
                 .map(|a| a.as_ref()),
             Some("hero")
         );
-        assert_eq!(doc.element(div).map(|e| e.classes.len()), Some(2));
+        assert_eq!(
+            doc.element(div).map(|e| e.classes(doc.attr_pool()).len()),
+            Some(2)
+        );
         assert_eq!(doc.text(txt), Some("hello world"));
 
         let shadow = doc.attach_shadow(div, ShadowRootMode::Open);
         assert!(shadow.is_some());
-        assert_eq!(doc.element(div).and_then(|e| e.shadow_root), shadow);
+        assert_eq!(doc.element(div).and_then(|e| e.shadow_root()), shadow);
     }
 
     #[test]
