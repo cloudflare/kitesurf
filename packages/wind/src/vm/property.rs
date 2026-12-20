@@ -318,13 +318,10 @@ pub(crate) fn typed_view(vm: &Vm, id: ObjectId) -> Option<crate::heap::TypedArra
     vm.heap.typed_arrays.get_raw(payload).copied()
 }
 
-fn typed_array_get(vm: &Vm, id: ObjectId, index: u32) -> Option<Value> {
+fn typed_array_get(vm: &mut Vm, id: ObjectId, index: u32) -> Option<Value> {
+    use crate::builtins::typed_array_ops::TypedElement;
     let view = typed_view(vm, id)?;
     if view.kind == crate::realm::TYPED_DATA_VIEW || index >= view.length {
-        return None;
-    }
-    let size = crate::realm::typed_elem_size(view.kind);
-    if size == 0 {
         return None;
     }
     let buffer = view.buffer?;
@@ -332,34 +329,21 @@ fn typed_array_get(vm: &Vm, id: ObjectId, index: u32) -> Option<Value> {
     if header.kind != ObjectKind::ArrayBuffer {
         return None;
     }
-    let data = vm.heap.array_buffers.get_raw(header.payload as u32)?;
-    let offset = view.byte_offset as usize + index as usize * size;
-    let bytes = data.bytes.get(offset..offset + size)?;
-    Some(match view.kind {
-        crate::realm::TYPED_INT8 => Value::from_i32(i32::from(bytes[0] as i8)),
-        crate::realm::TYPED_UINT8 | crate::realm::TYPED_UINT8_CLAMPED => {
-            Value::from_i32(i32::from(bytes[0]))
+    let element = {
+        let data = vm.heap.array_buffers.get_raw(header.payload as u32)?;
+        crate::builtins::typed_array_ops::get_elem(data, &view, index).ok()??
+    };
+    match element {
+        TypedElement::Number(number) => Some(Value::from_number(number)),
+        TypedElement::BigInt(value) => {
+            let id = vm.heap.alloc_bigint(num_bigint::BigInt::from(value));
+            Some(Value::from_bigint(id))
         }
-        crate::realm::TYPED_INT16 => {
-            Value::from_i32(i32::from(i16::from_le_bytes([bytes[0], bytes[1]])))
+        TypedElement::BigUint(value) => {
+            let id = vm.heap.alloc_bigint(num_bigint::BigInt::from(value));
+            Some(Value::from_bigint(id))
         }
-        crate::realm::TYPED_UINT16 => {
-            Value::from_i32(i32::from(u16::from_le_bytes([bytes[0], bytes[1]])))
-        }
-        crate::realm::TYPED_INT32 => {
-            Value::from_i32(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-        }
-        crate::realm::TYPED_UINT32 => Value::from_number(f64::from(u32::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3],
-        ]))),
-        crate::realm::TYPED_FLOAT32 => Value::from_f64(f64::from(f32::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3],
-        ]))),
-        crate::realm::TYPED_FLOAT64 => Value::from_f64(f64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ])),
-        _ => return None,
-    })
+    }
 }
 
 fn typed_array_set(
@@ -368,81 +352,52 @@ fn typed_array_set(
     index: u32,
     value: Value,
 ) -> Option<Result<(), JsError>> {
+    use crate::builtins::typed_array_ops::{TypedArrayKind, TypedElement};
     let view = typed_view(vm, id)?;
     if view.kind == crate::realm::TYPED_DATA_VIEW {
         return None;
     }
+    let kind = TypedArrayKind::from_code(view.kind)?;
     if index >= view.length {
         return Some(Ok(()));
     }
-    let size = crate::realm::typed_elem_size(view.kind);
-    if size == 0 {
-        return Some(Ok(()));
-    }
-    let number = match super::ops::to_number(vm, value) {
-        Ok(number) => number,
-        Err(error) => return Some(Err(error)),
-    };
-    let mut encoded = [0u8; 8];
-    let int_kind = matches!(
-        view.kind,
-        crate::realm::TYPED_INT8
-            | crate::realm::TYPED_UINT8
-            | crate::realm::TYPED_INT16
-            | crate::realm::TYPED_UINT16
-            | crate::realm::TYPED_INT32
-            | crate::realm::TYPED_UINT32
-    );
-    let integer = if int_kind {
-        match super::ops::to_int32(vm, value) {
-            Ok(integer) => integer,
-            Err(error) => return Some(Err(error)),
+    let element = if kind.is_bigint() {
+        let Some(big_id) = value.as_bigint() else {
+            return Some(Err(type_error(
+                "cannot convert non-BigInt to BigInt element",
+            )));
+        };
+        let Some(big) = vm.heap.bigint(big_id) else {
+            return Some(Err(type_error("invalid BigInt")));
+        };
+        let raw = crate::builtins::bigint_ops::as_uint_n(64, big)
+            .to_u64_digits()
+            .1
+            .first()
+            .copied()
+            .unwrap_or(0);
+        if kind == TypedArrayKind::BigInt64 {
+            TypedElement::BigInt(raw as i64)
+        } else {
+            TypedElement::BigUint(raw)
         }
     } else {
-        0
+        let number = match super::ops::to_number(vm, value) {
+            Ok(number) => number,
+            Err(error) => return Some(Err(error)),
+        };
+        TypedElement::Number(number)
     };
-    match view.kind {
-        crate::realm::TYPED_INT8 | crate::realm::TYPED_UINT8 => {
-            encoded[0] = integer as u8;
-        }
-        crate::realm::TYPED_UINT8_CLAMPED => {
-            let clamped = if number.is_nan() {
-                0.0
-            } else {
-                number.clamp(0.0, 255.0).round()
-            };
-            encoded[0] = clamped as u8;
-        }
-        crate::realm::TYPED_INT16 | crate::realm::TYPED_UINT16 => {
-            let raw = integer as u16;
-            encoded[..2].copy_from_slice(&raw.to_le_bytes());
-        }
-        crate::realm::TYPED_INT32 => {
-            encoded[..4].copy_from_slice(&integer.to_le_bytes());
-        }
-        crate::realm::TYPED_UINT32 => {
-            let raw = integer as u32;
-            encoded[..4].copy_from_slice(&raw.to_le_bytes());
-        }
-        crate::realm::TYPED_FLOAT32 => {
-            encoded[..4].copy_from_slice(&(number as f32).to_le_bytes());
-        }
-        crate::realm::TYPED_FLOAT64 => {
-            encoded[..8].copy_from_slice(&number.to_le_bytes());
-        }
-        _ => return None,
-    }
     let buffer = view.buffer?;
     let header = vm.heap.header(buffer);
     if header.kind != ObjectKind::ArrayBuffer {
         return Some(Ok(()));
     }
-    let offset = view.byte_offset as usize + index as usize * size;
     let data = vm.heap.array_buffers.get_raw_mut(header.payload as u32)?;
-    if let Some(target) = data.bytes.get_mut(offset..offset + size) {
-        target.copy_from_slice(&encoded[..size]);
+    match crate::builtins::typed_array_ops::set_elem(data, &view, index, element) {
+        Ok(_) => Some(Ok(())),
+        Err(error) => Some(Err(error)),
     }
-    Some(Ok(()))
 }
 
 fn get_index(
@@ -562,6 +517,83 @@ fn set_index(
     Ok(true)
 }
 
+/// Reads a `super` property starting at `start` with `recv` as the receiver.
+pub(crate) fn get_super_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    start: ObjectId,
+    recv: Value,
+    atom: Atom,
+) -> Result<Value, JsError> {
+    let mut current = start;
+    while let Some(step) = get_on_object(vm, host, current, recv, atom)? {
+        if let Some(value) = step.0 {
+            return Ok(value);
+        }
+        let Some(proto) = step.1 else {
+            break;
+        };
+        current = proto;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+/// Copies own enumerable properties for object spread and rest destructuring.
+pub(crate) fn copy_data_properties(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    dest: Value,
+    source: Value,
+) -> Result<(), JsError> {
+    let Some(dest_id) = dest.as_object() else {
+        return Err(type_error("not an object"));
+    };
+    let is_proxy = source.as_object().is_some_and(|id| {
+        let header = vm.heap.header(id);
+        header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY
+    });
+    if is_proxy {
+        let Some(id) = source.as_object() else {
+            return Ok(());
+        };
+        let header = vm.heap.header(id);
+        if header.shape == ShapeId::PROXY {
+            let mut next = header;
+            next.shape = ShapeId::EMPTY;
+            vm.heap.set_header(id, &next);
+        }
+        let keys = crate::builtins::proxy::proxy_own_keys(vm, host, id)?;
+        for key in keys {
+            vm.root_temp(key);
+            let desc = get_own_property_desc(vm, host, source, key)?;
+            if !desc.is_some_and(|desc| desc.enumerable.unwrap_or(false)) {
+                continue;
+            }
+            copy_source_property(vm, host, dest_id, source, key)?;
+        }
+        return Ok(());
+    }
+    let keys = own_enumerable_keys(vm, host, source)?;
+    for key in keys {
+        copy_source_property(vm, host, dest_id, source, key)?;
+    }
+    Ok(())
+}
+
+fn copy_source_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    dest_id: ObjectId,
+    source: Value,
+    key: Value,
+) -> Result<(), JsError> {
+    vm.root_temp(key);
+    let value = get_element(vm, host, source, key)?;
+    let atom = super::ops::value_to_atom(vm, key)?;
+    define_data_property(vm, host, dest_id, atom, value, PropertyFlags::DEFAULT)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::error::ErrorKind;
@@ -590,6 +622,37 @@ mod tests {
         assert_eq!(
             eval(r#"(() => { const o = { a: 1 }; o.a = 2; return o.a; })()"#),
             "2"
+        );
+    }
+
+    #[test]
+    fn object_spread_reads_each_proxy_key_before_the_next() {
+        let source = r#"(() => {
+          const log = [];
+          const p = new Proxy({ a: 1, b: 2 }, {
+            get(t, k, r) { log.push("get:" + String(k)); return Reflect.get(t, k, r); },
+            ownKeys(t) { log.push("ownKeys"); return Reflect.ownKeys(t); },
+            getOwnPropertyDescriptor(t, k) {
+              log.push("gopd:" + String(k));
+              return Reflect.getOwnPropertyDescriptor(t, k);
+            },
+          });
+          const copy = { ...p };
+          return [copy.a, copy.b, log.join()].join("|");
+        })()"#;
+        assert_eq!(eval(source), "1|2|ownKeys,gopd:a,get:a,gopd:b,get:b");
+    }
+
+    #[test]
+    fn typed_array_bigint_elements_round_trip() {
+        let source = r#"(() => {
+          const a = new BigInt64Array([1n, -1n, 2n ** 63n - 1n, 2n ** 64n + 5n]);
+          const b = new BigUint64Array([-1n, 0n, 2n ** 64n + 3n]);
+          return [Array.from(a).join(), Array.from(b).join()].join("|");
+        })()"#;
+        assert_eq!(
+            eval(source),
+            "1,-1,9223372036854775807,5|18446744073709551615,0,3"
         );
     }
 

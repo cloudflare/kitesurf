@@ -594,7 +594,18 @@ impl<'a> Lexer<'a> {
 
     /// Re-lexes a RegExp literal starting at the current position (a `/`).
     pub fn lex_regexp(&mut self) -> Result<Token, JsError> {
-        literals::lex_regexp(self)
+        let start = self.pos as usize;
+        let token = literals::lex_regexp(self)?;
+        let TokenKind::RegExp { flags, pattern_end } = token.kind else {
+            return Ok(token);
+        };
+        let pattern = &self.source[start + 1..pattern_end as usize];
+        let units: Vec<u16> = pattern.encode_utf16().collect();
+        let mut cache = crate::builtins::regexp_cache::RegExpCache::new();
+        cache
+            .compile(&units, flags)
+            .map_err(|error| JsError::new(error.kind, error.message).with_span(token.span))?;
+        Ok(token)
     }
 
     /// Scans a template continuation after a `}` at `after_brace`.

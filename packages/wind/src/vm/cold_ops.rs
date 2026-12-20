@@ -5,6 +5,7 @@
 //! Cold extended opcodes executed behind `Opcode::Ext` (two-word encoding).
 
 use crate::atom::Atom;
+use crate::builtins::bigint_ops;
 use crate::compiler::bytecode::ExtOp;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_IS_PROTO, ObjectKind};
@@ -45,6 +46,10 @@ impl ExtArgs {
 
     fn b2(self) -> u8 {
         (self.payload >> 16) as u8
+    }
+
+    fn b3(self) -> u8 {
+        (self.payload >> 24) as u8
     }
 
     fn atom16(self) -> u16 {
@@ -202,50 +207,26 @@ fn define_computed_prop(
         Ok(atom) => atom,
         Err(error) => return error_outcome(vm, instr_pc, error),
     };
-    let flags = member_flags(vm, id);
-    match property::define_data_property(vm, host, id, atom, value, flags) {
+    let result = match args.b3() {
+        0 => {
+            let flags = member_flags(vm, id);
+            property::define_data_property(vm, host, id, atom, value, flags)
+        }
+        1 => property::define_accessor_property(vm, id, atom, value, Value::UNDEFINED),
+        2 => property::define_accessor_property(vm, id, atom, Value::UNDEFINED, value),
+        3 => property::define_data_property(vm, host, id, atom, value, PropertyFlags::NONE),
+        _ => {
+            return error_outcome(
+                vm,
+                instr_pc,
+                JsError::new(ErrorKind::InternalError, "invalid computed property kind"),
+            );
+        }
+    };
+    match result {
         Ok(_) => ExtOutcome::Continue,
         Err(error) => error_outcome(vm, instr_pc, error),
     }
-}
-
-fn copy_data_props(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    base: usize,
-    args: ExtArgs,
-    instr_pc: u32,
-) -> ExtOutcome {
-    let dest = read_reg(vm, base, args.reg0());
-    let source = read_reg(vm, base, args.b0());
-    let Some(dest_id) = dest.as_object() else {
-        return error_outcome(
-            vm,
-            instr_pc,
-            JsError::new(ErrorKind::TypeError, "not an object"),
-        );
-    };
-    let keys = match property::own_enumerable_keys(vm, host, source) {
-        Ok(keys) => keys,
-        Err(error) => return error_outcome(vm, instr_pc, error),
-    };
-    for key in keys {
-        vm.root_temp(key);
-        let value = match property::get_element(vm, host, source, key) {
-            Ok(value) => value,
-            Err(error) => return error_outcome(vm, instr_pc, error),
-        };
-        let atom = match ops::value_to_atom(vm, key) {
-            Ok(atom) => atom,
-            Err(error) => return error_outcome(vm, instr_pc, error),
-        };
-        if let Err(error) =
-            property::define_data_property(vm, host, dest_id, atom, value, PropertyFlags::DEFAULT)
-        {
-            return error_outcome(vm, instr_pc, error);
-        }
-    }
-    ExtOutcome::Continue
 }
 
 fn call_spread(
@@ -257,6 +238,11 @@ fn call_spread(
     instr_pc: u32,
 ) -> ExtOutcome {
     let callee = read_reg(vm, base, args.reg0());
+    let receiver = if construct {
+        Value::UNDEFINED
+    } else {
+        read_reg(vm, base, args.reg0().saturating_add(1))
+    };
     let flattened = match iter::spread_arguments(vm, host, base, args.b0(), args.b1()) {
         Ok(values) => values,
         Err(error) => return error_outcome(vm, instr_pc, error),
@@ -264,7 +250,7 @@ fn call_spread(
     let result = if construct {
         super::call::construct_value(vm, host, callee, &flattened)
     } else {
-        vm.call_value(callee, Value::UNDEFINED, &flattened, host)
+        vm.call_value(callee, receiver, &flattened, host)
     };
     match result {
         Ok(value) => {
@@ -377,6 +363,19 @@ fn run_ext(
         }
         ExtOp::BitNot => {
             let value = read_reg(vm, base, args.b0());
+            if let Some(id) = value.as_bigint() {
+                let result = vm.heap.bigint(id).map(bigint_ops::not);
+                let Some(result) = result else {
+                    return error_outcome(
+                        vm,
+                        instr_pc,
+                        JsError::new(ErrorKind::TypeError, "invalid BigInt operand"),
+                    );
+                };
+                let id = vm.heap.alloc_bigint(result);
+                set_dest(vm, base + usize::from(args.reg0()), Value::from_bigint(id));
+                return ExtOutcome::Continue;
+            }
             match ops::to_int32(vm, value) {
                 Ok(int) => {
                     set_dest(vm, base + usize::from(args.reg0()), Value::from_i32(!int));
@@ -679,7 +678,14 @@ fn run_ext(
                 Err(error) => error_outcome(vm, instr_pc, error),
             }
         }
-        ExtOp::CopyDataProps => copy_data_props(vm, host, base, args, instr_pc),
+        ExtOp::CopyDataProps => {
+            let dest = read_reg(vm, base, args.reg0());
+            let source = read_reg(vm, base, args.b0());
+            match property::copy_data_properties(vm, host, dest, source) {
+                Ok(()) => ExtOutcome::Continue,
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
         ExtOp::CreateClass => {
             let heritage = (payload >> 16) as u16;
             match super::call::create_class(vm, host, base, args.reg0(), args.atom16(), heritage) {
@@ -706,7 +712,7 @@ fn run_ext(
                 set_dest(vm, base + usize::from(args.reg0()), Value::UNDEFINED);
                 return ExtOutcome::Continue;
             };
-            match property::get_property(vm, host, Value::from_object(target), atom) {
+            match property::get_super_property(vm, host, target, recv, atom) {
                 Ok(value) => {
                     set_dest(vm, base + usize::from(args.reg0()), value);
                     ExtOutcome::Continue

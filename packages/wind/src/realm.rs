@@ -30,6 +30,12 @@ pub const TYPED_UINT32: u8 = 6;
 pub const TYPED_FLOAT32: u8 = 7;
 /// `TypedArrayData::kind` for `Float64Array`.
 pub const TYPED_FLOAT64: u8 = 8;
+/// `TypedArrayData::kind` for `Float16Array`.
+pub const TYPED_FLOAT16: u8 = 9;
+/// `TypedArrayData::kind` for `BigInt64Array`.
+pub const TYPED_BIGINT64: u8 = 10;
+/// `TypedArrayData::kind` for `BigUint64Array`.
+pub const TYPED_BIGUINT64: u8 = 11;
 /// `TypedArrayData::kind` sentinel for `DataView` objects.
 pub const TYPED_DATA_VIEW: u8 = 255;
 
@@ -38,9 +44,9 @@ pub const TYPED_DATA_VIEW: u8 = 255;
 pub const fn typed_elem_size(kind: u8) -> usize {
     match kind {
         TYPED_INT8 | TYPED_UINT8 | TYPED_UINT8_CLAMPED => 1,
-        TYPED_INT16 | TYPED_UINT16 => 2,
+        TYPED_INT16 | TYPED_UINT16 | TYPED_FLOAT16 => 2,
         TYPED_INT32 | TYPED_UINT32 | TYPED_FLOAT32 => 4,
-        TYPED_FLOAT64 => 8,
+        TYPED_FLOAT64 | TYPED_BIGINT64 | TYPED_BIGUINT64 => 8,
         _ => 0,
     }
 }

@@ -133,8 +133,11 @@ pub fn not(x: &BigInt) -> BigInt {
 
 /// Shifts a BigInt left; a negative amount shifts right.
 pub fn shl(x: &BigInt, shift: &BigInt) -> Result<BigInt, JsError> {
-    if shift.sign() == Sign::NoSign || x.sign() == Sign::NoSign {
+    if x.sign() == Sign::NoSign {
         return Ok(BigInt::ZERO);
+    }
+    if shift.sign() == Sign::NoSign {
+        return Ok(x.clone());
     }
     if shift.sign() == Sign::Minus {
         return shr_by_magnitude(x, shift.magnitude());
@@ -144,8 +147,11 @@ pub fn shl(x: &BigInt, shift: &BigInt) -> Result<BigInt, JsError> {
 
 /// Shifts a BigInt right; a negative amount shifts left.
 pub fn shr(x: &BigInt, shift: &BigInt) -> Result<BigInt, JsError> {
-    if shift.sign() == Sign::NoSign || x.sign() == Sign::NoSign {
+    if x.sign() == Sign::NoSign {
         return Ok(BigInt::ZERO);
+    }
+    if shift.sign() == Sign::NoSign {
+        return Ok(x.clone());
     }
     if shift.sign() == Sign::Minus {
         return shl_by_magnitude(x, shift.magnitude());
@@ -426,6 +432,8 @@ mod tests {
     fn shifts_follow_ecma_limits() {
         assert_eq!(shl(&int("8"), &int("2")).unwrap(), int("32"));
         assert_eq!(shr(&int("8"), &int("2")).unwrap(), int("2"));
+        assert_eq!(shl(&int("8"), &int("0")).unwrap(), int("8"));
+        assert_eq!(shr(&int("8"), &int("0")).unwrap(), int("8"));
         assert_eq!(shr(&int("-1000"), &int("1")).unwrap(), int("-500"));
         assert_eq!(
             shr(&int("-1000"), &int("1000000000000000")).unwrap(),

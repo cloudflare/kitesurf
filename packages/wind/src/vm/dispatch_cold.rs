@@ -313,7 +313,14 @@ pub(super) fn fast_set_elem(
 fn typed_get_fast(pin: &Pin, vm: &Vm, payload: u32, index: u32) -> Option<Value> {
     let view = *vm.heap.typed_arrays.get_raw(payload)?;
     let kind = view.kind;
-    if kind == crate::realm::TYPED_DATA_VIEW || kind == crate::realm::TYPED_FLOAT32 {
+    if matches!(
+        kind,
+        crate::realm::TYPED_DATA_VIEW
+            | crate::realm::TYPED_FLOAT32
+            | crate::realm::TYPED_FLOAT16
+            | crate::realm::TYPED_BIGINT64
+            | crate::realm::TYPED_BIGUINT64
+    ) {
         return None;
     }
     if index >= view.length {
@@ -393,7 +400,14 @@ fn typed_get_fast(pin: &Pin, vm: &Vm, payload: u32, index: u32) -> Option<Value>
 fn typed_set_fast(pin: &Pin, vm: &mut Vm, payload: u32, index: u32, value: Value) -> Option<bool> {
     let view = *vm.heap.typed_arrays.get_raw(payload)?;
     let kind = view.kind;
-    if kind == crate::realm::TYPED_DATA_VIEW || kind == crate::realm::TYPED_FLOAT32 {
+    if matches!(
+        kind,
+        crate::realm::TYPED_DATA_VIEW
+            | crate::realm::TYPED_FLOAT32
+            | crate::realm::TYPED_FLOAT16
+            | crate::realm::TYPED_BIGINT64
+            | crate::realm::TYPED_BIGUINT64
+    ) {
         return None;
     }
     if index >= view.length {

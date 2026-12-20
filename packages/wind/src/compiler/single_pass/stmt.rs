@@ -546,9 +546,16 @@ impl<'a> SinglePass<'a> {
         let body = self.parse_statement();
         self.ctx_mut().break_stack.pop();
         body?;
+        let captured_loop = lexical_scope.is_some_and(|(scope_idx, _)| {
+            let func_idx = self.cur_func;
+            self.scope_captured(func_idx, scope_idx)
+        });
         let after_body = self.checkpoint();
         self.restore(update_cp);
         self.bind_label(update_label);
+        if captured_loop && let Some((_, start_reg)) = lexical_scope {
+            self.emit_ext(ExtOp::CloseUpvals, u16::from(start_reg), 0, span);
+        }
         if !self.at_p(P::RParen) {
             self.parse_expr_to(None)?;
         }
@@ -556,9 +563,8 @@ impl<'a> SinglePass<'a> {
         self.restore(after_body);
         self.emit_jmp_label(test_label, span);
         self.bind_label(end);
-        if let Some((scope_idx, start_reg)) = lexical_scope {
-            let func_idx = self.cur_func;
-            if self.scope_captured(func_idx, scope_idx) {
+        if let Some((_, start_reg)) = lexical_scope {
+            if captured_loop {
                 self.emit_ext(ExtOp::CloseUpvals, u16::from(start_reg), 0, span);
             }
             self.exit_scope();

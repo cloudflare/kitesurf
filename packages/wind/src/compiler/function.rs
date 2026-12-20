@@ -137,9 +137,17 @@ impl<'a> Compiler<'a> {
         if matches!(node.kind, ExprKind::Super) {
             return self.emit_super_call(dst, args, span);
         }
+        let arena = self.arena;
+        let arg_ids = arena.expr_items(args);
+        if arg_ids
+            .iter()
+            .any(|id| matches!(arena.expr(*id).kind, ExprKind::Spread { .. }))
+        {
+            return self.emit_spread_call_into(dst, callee, arg_ids, span);
+        }
         if self.is_method_call(callee) {
             let mark = self.temp_mark();
-            let argc = self.arena.expr_items(args).len() as u16;
+            let argc = arg_ids.len() as u16;
             let base = self.prepare_window_base(dst, 1 + argc, span)?;
             let result = self.fill_method_window(base, callee, args, span);
             if result.is_ok() && base != dst {
@@ -157,8 +165,6 @@ impl<'a> Compiler<'a> {
         {
             return self.emit_super_method_call(dst, atom, args, span);
         }
-        let arena = self.arena;
-        let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len() as u16;
         let mark = self.temp_mark();
         let base = self.prepare_window_base(dst, 1 + argc, span)?;
@@ -168,6 +174,72 @@ impl<'a> Compiler<'a> {
         }
         self.free_temps(mark);
         result
+    }
+
+    fn emit_spread_call_into(
+        &mut self,
+        dst: u8,
+        callee: ExprId,
+        arg_ids: &[ExprId],
+        span: Span,
+    ) -> Result<(), JsError> {
+        let argc = arg_ids.len() as u16;
+        let mark = self.temp_mark();
+        let base = self.prepare_window_base(dst, 1 + argc, span)?;
+        let node = self.arena.expr(callee);
+        let cspan = node.span;
+        if let ExprKind::Member {
+            object,
+            property,
+            optional: false,
+        } = node.kind
+            && !matches!(self.arena.expr(object).kind, ExprKind::Super)
+        {
+            self.compile_expr_to(object, base + 1)?;
+            match property {
+                MemberProp::Ident(atom) => {
+                    if let Some(slot) = self.ic_slot(atom) {
+                        self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, cspan);
+                    } else {
+                        let inner = self.temp_mark();
+                        let key = self.alloc_temp(cspan)?;
+                        self.emit_atom_key_const(atom, key, cspan)?;
+                        self.emit_abc(Opcode::GetElem, base, base + 1, key, cspan);
+                        self.free_temps(inner);
+                    }
+                }
+                MemberProp::Expr(key_expr) => {
+                    let inner = self.temp_mark();
+                    let key = self.alloc_temp(cspan)?;
+                    self.compile_expr_to(key_expr, key)?;
+                    self.emit_abc(Opcode::GetElem, base, base + 1, key, cspan);
+                    self.free_temps(inner);
+                }
+                MemberProp::Private(atom) => {
+                    let idx = self.chunk_atom_idx(atom)?;
+                    let payload = (base + 1) as u32 | ((idx as u32) << 8);
+                    self.emit_ext(ExtOp::GetPrivate, base as u16, payload, cspan);
+                }
+            }
+        } else {
+            self.compile_expr_to(callee, base)?;
+            self.emit_undefined(base + 1, span);
+        }
+        for (index, &arg) in arg_ids.iter().enumerate() {
+            let reg = base + 2 + index as u8;
+            if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {
+                self.compile_expr_to(inner, reg)?;
+            } else {
+                self.compile_expr_to(arg, reg)?;
+            }
+        }
+        let payload = (base + 2) as u32 | ((argc as u32) << 8);
+        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+        if base != dst {
+            self.emit_mov(dst, base, span);
+        }
+        self.free_temps(mark);
+        Ok(())
     }
 
     fn emit_plain_call_window(
@@ -216,6 +288,12 @@ impl<'a> Compiler<'a> {
         }
         let payload = base as u32 | ((argc as u32) << 8);
         self.emit_ext(ExtOp::SuperConstruct, dst as u16, payload, span);
+        if self.ctx().flags & ChunkFlags::DERIVED_CTOR != 0
+            && !self.pending_instance_fields.is_empty()
+        {
+            let fields = std::mem::take(&mut self.pending_instance_fields);
+            self.emit_instance_fields(&fields, span)?;
+        }
         self.free_temps(mark);
         Ok(())
     }
@@ -334,13 +412,32 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    pub(crate) fn compile_child_constructor(
+        &mut self,
+        fn_id: FnId,
+        parent: usize,
+        extra_flags: u16,
+        fields: &[(PropKey, ExprId)],
+    ) -> Result<ChunkId, JsError> {
+        let saved = std::mem::take(&mut self.pending_instance_fields);
+        self.pending_instance_fields = fields.to_vec();
+        let result = self.compile_function_chunk(fn_id, parent, extra_flags);
+        self.pending_instance_fields = saved;
+        if result.is_err() {
+            self.funcs.truncate(parent + 1);
+            self.cur = parent;
+        }
+        result
+    }
+
     pub(crate) fn compile_child_empty_constructor(
         &mut self,
         parent: usize,
         derived: bool,
+        fields: &[(PropKey, ExprId)],
         span: Span,
     ) -> Result<ChunkId, JsError> {
-        let result = self.compile_empty_constructor(parent, derived, span);
+        let result = self.compile_empty_constructor(parent, derived, fields, span);
         if result.is_err() {
             self.funcs.truncate(parent + 1);
             self.cur = parent;
@@ -527,6 +624,12 @@ impl<'a> Compiler<'a> {
             self.emit_ext(ExtOp::CreateArguments, reg as u16, 0, span);
         }
         self.emit_params_prologue(&plans, span)?;
+        if self.ctx().flags & ChunkFlags::CONSTRUCTOR != 0
+            && !self.pending_instance_fields.is_empty()
+        {
+            let fields = std::mem::take(&mut self.pending_instance_fields);
+            self.emit_instance_fields(&fields, span)?;
+        }
         if !expr_body.is_none() {
             let mark = self.temp_mark();
             if let Some(reg) = self.try_direct_local(expr_body)? {
@@ -558,6 +661,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         parent: usize,
         derived: bool,
+        fields: &[(PropKey, ExprId)],
         span: Span,
     ) -> Result<ChunkId, JsError> {
         self.push_func(
@@ -579,6 +683,9 @@ impl<'a> Compiler<'a> {
         let scope_idx = self.push_scope_frame(0);
         self.ctx_mut().func_scope = scope_idx;
         self.bind_local(self.atom_this, BindingKind::Param, 0, 0, false, false)?;
+        if !derived && !fields.is_empty() {
+            self.emit_instance_fields(fields, span)?;
+        }
         let mark = self.temp_mark();
         let dst = self.alloc_temp(span)?;
         self.emit_undefined(dst, span);

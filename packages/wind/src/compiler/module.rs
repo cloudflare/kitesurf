@@ -448,7 +448,8 @@ impl<'a> Compiler<'a> {
             let value_reg = self.alloc_temp(span)?;
             self.compile_expr_to(key_expr, key_reg)?;
             self.compile_expr_to(value, value_reg)?;
-            self.emit_abc(Opcode::SetElem, obj, key_reg, value_reg, span);
+            let payload = obj as u32 | ((key_reg as u32) << 8) | ((value_reg as u32) << 16);
+            self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
             self.free_temps(mark);
             return Ok(());
         }
@@ -487,7 +488,11 @@ impl<'a> Compiler<'a> {
             let mark = self.temp_mark();
             let key_reg = self.alloc_temp(span)?;
             self.compile_expr_to(key_expr, key_reg)?;
-            let payload = obj as u32 | ((key_reg as u32) << 8) | ((value_reg as u32) << 16);
+            let kind_bits = computed_property_kind(kind);
+            let payload = obj as u32
+                | ((key_reg as u32) << 8)
+                | ((value_reg as u32) << 16)
+                | (kind_bits << 24);
             self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
             self.free_temps(mark);
             return Ok(());
@@ -582,12 +587,12 @@ impl<'a> Compiler<'a> {
         parts: Range,
         span: Span,
     ) -> Result<(), JsError> {
-        let quasi_ids: Vec<StrId> = self
+        let quasi_ids: Vec<(StrId, StrId)> = self
             .arena
             .template_parts(parts)
             .iter()
             .filter_map(|p| match p {
-                TemplatePart::Quasi(q) => Some(q.cooked.unwrap_or(q.raw)),
+                TemplatePart::Quasi(q) => Some((q.cooked.unwrap_or(q.raw), q.raw)),
                 _ => None,
             })
             .collect();
@@ -613,7 +618,7 @@ impl<'a> Compiler<'a> {
         base: u8,
         dst: u8,
         tag: ExprId,
-        quasi_ids: &[StrId],
+        quasi_ids: &[(StrId, StrId)],
         exprs: &[ExprId],
         span: Span,
     ) -> Result<(), JsError> {
@@ -624,12 +629,28 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let quasi_count = quasi_ids.len();
         let quasi_base = self.alloc_temps(quasi_count as u16, span)?;
-        for (i, &id) in quasi_ids.iter().enumerate() {
-            let units = self.strings.units(id);
+        for (i, &(cooked, _)) in quasi_ids.iter().enumerate() {
+            let units = self.strings.units(cooked);
             self.emit_string_units(quasi_base + i as u8, units, span)?;
         }
-        let payload = quasi_base as u32 | ((quasi_count as u32) << 8);
-        self.emit_ext(ExtOp::NewArray, template_reg as u16, payload, span);
+        let template_payload = quasi_base as u32 | ((quasi_count as u32) << 8);
+        self.emit_ext(ExtOp::NewArray, template_reg as u16, template_payload, span);
+        let raw_base = self.alloc_temps(quasi_count as u16, span)?;
+        for (i, &(_, raw)) in quasi_ids.iter().enumerate() {
+            let units = self.strings.units(raw);
+            self.emit_string_units(raw_base + i as u8, units, span)?;
+        }
+        let raw_reg = self.alloc_temp(span)?;
+        let raw_payload = raw_base as u32 | ((quasi_count as u32) << 8);
+        self.emit_ext(ExtOp::NewArray, raw_reg as u16, raw_payload, span);
+        let key_reg = self.alloc_temp(span)?;
+        let raw_atom = self.atoms.intern("raw");
+        self.emit_atom_key_const(raw_atom, key_reg, span)?;
+        let raw_prop_payload = template_reg as u32
+            | ((key_reg as u32) << 8)
+            | ((raw_reg as u32) << 16)
+            | (COMPUTED_FROZEN_DATA << 24);
+        self.emit_ext(ExtOp::DefineComputedProp, 0, raw_prop_payload, span);
         self.free_temps(mark);
         for (i, expr) in exprs.iter().enumerate() {
             self.compile_expr_to(*expr, base + 3 + i as u8)?;
@@ -639,6 +660,18 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 }
+
+/// Accessor kind encoded in the high payload byte of `ExtOp::DefineComputedProp`.
+pub(crate) fn computed_property_kind(kind: MethodKind) -> u32 {
+    match kind {
+        MethodKind::Get => 1,
+        MethodKind::Set => 2,
+        _ => 0,
+    }
+}
+
+/// High payload byte value selecting a non-writable non-enumerable data property.
+pub(crate) const COMPUTED_FROZEN_DATA: u32 = 3;
 
 pub(crate) enum Folded {
     Number(f64),
@@ -740,4 +773,85 @@ fn regexp_flag_units(flags: RegExpFlags) -> SmallVec<[u16; 8]> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::error::ErrorKind;
+
+    fn eval(source: &str) -> String {
+        crate::eval_fresh(source).expect("eval")
+    }
+
+    #[test]
+    fn computed_object_accessors_and_proto_key_define_own_data() {
+        let computed = r#"(() => {
+          const key = "v";
+          const o = { [key]: 3, get [key + "2"]() { return this[key] * 2; } };
+          const p = {
+            _v: 0,
+            set [key](value) { this._v = value; },
+            get [key]() { return this._v; },
+          };
+          p.v = 5;
+          return [o.v, o.v2, p.v].join();
+        })()"#;
+        assert_eq!(eval(computed), "3,6,5");
+        assert_eq!(
+            eval(r#"Object.keys({ ["__proto__"]: null }).join()"#),
+            "__proto__"
+        );
+    }
+
+    #[test]
+    fn tagged_template_exposes_raw_strings() {
+        let source = r#"(() => {
+          function tag(s) {
+            const d = Object.getOwnPropertyDescriptor(s, "raw");
+            return [s.raw[0], s[0].length, d.enumerable, d.writable, d.configurable].join("|");
+          }
+          return tag`a\nb`;
+        })()"#;
+        assert_eq!(eval(source), "a\\nb|3|false|false|false");
+    }
+
+    #[test]
+    fn for_loop_let_binding_is_fresh_per_iteration() {
+        let source = r#"(() => {
+          const fns = [];
+          for (let i = 0; i < 3; i++) fns.push(() => i);
+          return fns.map((f) => f()).join();
+        })()"#;
+        assert_eq!(eval(source), "0,1,2");
+        let fallback = r#"(() => {
+          const fns = [];
+          try {
+            for (let i = 0; i < 3; i++) fns.push(() => i);
+          } catch (e) {}
+          return fns.map((f) => f()).join();
+        })()"#;
+        assert_eq!(eval(fallback), "0,1,2");
+    }
+
+    #[test]
+    fn spread_calls_flatten_arguments_and_keep_receiver() {
+        let source = r#"(() => {
+          const o = { x: 5, m(...a) { return this.x + a.length; } };
+          return [Math.max(...[1, 3, 2]), o.m(...[1, 2])].join();
+        })()"#;
+        assert_eq!(eval(source), "3,7");
+    }
+
+    #[test]
+    fn invalid_regex_literal_throws_syntax_error() {
+        let error = crate::eval_fresh("/(").expect_err("invalid regex");
+        assert_eq!(error.kind, ErrorKind::SyntaxError);
+        assert_eq!(eval("(/a/g).source"), "a");
+    }
+
+    #[test]
+    fn bigint_bit_not_and_zero_shift_follow_ecma() {
+        let result = eval("String([~0n, ~(-1n), 1n << 0n, 1n >> 128n])");
+        assert_eq!(result, "-1,0,1,0");
+    }
 }

@@ -20,8 +20,8 @@ use crate::heap::Heap;
 
 pub use crate::compiler::verify::verify_chunk;
 use crate::parser::ast::{
-    AstArena, BinaryOp, ExprId, ExprKind, MemberProp, PatKind, StmtKind, StringPool, UnaryOp,
-    VarKind,
+    AstArena, BinaryOp, ExprId, ExprKind, MemberProp, PatKind, PropKey, StmtKind, StringPool,
+    UnaryOp, VarKind,
 };
 use crate::value::{ChunkId, Value};
 
@@ -163,6 +163,7 @@ pub(crate) struct Compiler<'a> {
     pub atom_push: Atom,
     pub const_atoms: FxHashSet<Atom>,
     scratch_jump: Vec<bool>,
+    pub(crate) pending_instance_fields: Vec<(PropKey, ExprId)>,
 }
 
 impl<'a> Compiler<'a> {
@@ -193,6 +194,7 @@ impl<'a> Compiler<'a> {
             atom_push,
             const_atoms: FxHashSet::default(),
             scratch_jump: Vec::new(),
+            pending_instance_fields: Vec::new(),
         }
     }
 
@@ -258,6 +260,17 @@ impl<'a> Compiler<'a> {
         let header = encode_abx(Opcode::Ext, op as u8, arg0);
         self.emit(header, span);
         self.emit(payload, span);
+    }
+
+    pub(crate) fn emit_scope_close_if_captured(
+        &mut self,
+        scope_idx: usize,
+        start_reg: u8,
+        span: Span,
+    ) {
+        if self.scope_has_captured(scope_idx) {
+            self.emit_ext(ExtOp::CloseUpvals, u16::from(start_reg), 0, span);
+        }
     }
 
     pub(crate) fn new_label(&mut self) -> usize {

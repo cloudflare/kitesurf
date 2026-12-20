@@ -390,16 +390,19 @@ impl<'a> Compiler<'a> {
             _ => None,
         };
         let mut scope_exit = None;
+        let mut per_iteration = None;
         if let Some(decls) = lexical {
             let start = self.ctx().locals_next as u8;
             let scope_idx = self.push_scope_frame(start);
             self.declare_loop_lexicals(decls, span)?;
+            per_iteration = Some((scope_idx, start));
             scope_exit = Some(BlockExit {
                 scope_idx,
                 start_reg: start,
             });
         }
-        let result = self.compile_for_rest(init, test, update, body, label, span, ctx);
+        let result =
+            self.compile_for_rest(init, test, update, body, label, span, ctx, per_iteration);
         if let Some(exit) = scope_exit {
             self.leave_lexical_scope(exit, span);
         }
@@ -434,6 +437,7 @@ impl<'a> Compiler<'a> {
         label: Option<Atom>,
         span: Span,
         ctx: &mut Ctx,
+        per_iteration: Option<(usize, u8)>,
     ) -> Result<(), JsError> {
         match init {
             ForInit::Expr(expr) => self.emit_discard_expr(*expr)?,
@@ -452,6 +456,9 @@ impl<'a> Compiler<'a> {
         self.ctx_mut().break_stack.pop();
         result?;
         self.bind_label(update_label);
+        if let Some((scope_idx, start_reg)) = per_iteration {
+            self.emit_scope_close_if_captured(scope_idx, start_reg, span);
+        }
         if !update.is_none() {
             self.emit_discard_expr(update)?;
         }

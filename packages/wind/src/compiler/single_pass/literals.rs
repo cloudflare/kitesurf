@@ -188,7 +188,8 @@ impl SinglePass<'_> {
                 self.expect_p(P::Colon)?;
                 let value = self.alloc_temp()?;
                 self.parse_assignment_into(value)?;
-                self.emit_abc(Opcode::SetElem, res, key, value, prop_span);
+                let payload = res as u32 | ((key as u32) << 8) | ((value as u32) << 16);
+                self.emit_ext(ExtOp::DefineComputedProp, 0, payload, prop_span);
             } else {
                 let atom = self.parse_prop_key()?;
                 if self.at_p(P::LParen) {
