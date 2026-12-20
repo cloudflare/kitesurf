@@ -1,0 +1,602 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! HarfRust shaping with flat glyph storage and a bounded word cache.
+
+use std::collections::VecDeque;
+use std::mem::size_of;
+
+use harfrust::{shape, Buffer, Direction, Font, GlyphInfo, GlyphPosition, ShapeOptions, ShaperFont};
+use rustc_hash::FxHashMap;
+
+/// Default cap on cached word shapes across all font and size buckets.
+pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 2048;
+
+const CACHEABLE_WORD_MAX_BYTES: usize = 64;
+const FLAG_UNSAFE_TO_BREAK: u8 = 0x01;
+const FALLBACK_ADVANCE_RATIO: f32 = 0.6;
+const _: () = assert!(size_of::<ShapedGlyph>() <= 28);
+
+/// One positioned glyph in a shaped run.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShapedGlyph {
+    pub glyph_id: u32,
+    /// Source UTF-8 byte offset of the cluster this glyph belongs to.
+    pub cluster: u32,
+    pub x_advance: f32,
+    pub y_advance: f32,
+    pub x_offset: f32,
+    pub y_offset: f32,
+    /// Bit 0 marks a glyph that is unsafe to break before.
+    pub flags: u8,
+}
+
+/// A contiguous slice of glyphs shaped with one font and direction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapedRun {
+    pub font_id: u32,
+    pub font_size_px: f32,
+    pub glyph_start: u32,
+    pub glyph_len: u32,
+    pub source_start: u32,
+    pub source_end: u32,
+    pub advance: f32,
+    pub is_rtl: bool,
+    pub is_vertical: bool,
+}
+
+/// Flat glyph and run storage shared across a shaped text flow.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShapedBuffer {
+    pub glyphs: Vec<ShapedGlyph>,
+    pub runs: Vec<ShapedRun>,
+}
+
+impl ShapedBuffer {
+    /// Drop all glyphs and runs while keeping their allocations.
+    pub fn clear(&mut self) {
+        self.glyphs.clear();
+        self.runs.clear();
+    }
+
+    /// Return the glyph slice for `run`, or an empty slice if out of bounds.
+    pub fn glyphs_for_run(&self, run: &ShapedRun) -> &[ShapedGlyph] {
+        let start = run.glyph_start as usize;
+        let Some(end) = start.checked_add(run.glyph_len as usize) else {
+            return &[];
+        };
+        self.glyphs.get(start..end).unwrap_or(&[])
+    }
+
+    /// Sum the primary-axis advance of every run in the buffer.
+    pub fn total_advance(&self) -> f32 {
+        self.runs.iter().map(|run| run.advance).sum()
+    }
+
+    /// Return the source byte range covered by a glyph slice, end exclusive.
+    pub fn source_range_for_glyph_slice(
+        &self,
+        glyph_start: u32,
+        glyph_len: u32,
+    ) -> Option<(u32, u32)> {
+        if glyph_len == 0 {
+            return None;
+        }
+        let start = glyph_start as usize;
+        let end = start.checked_add(glyph_len as usize)?;
+        let slice = self.glyphs.get(start..end)?;
+        let min_cluster = slice.iter().map(|glyph| glyph.cluster).min()?;
+        let max_cluster = slice.iter().map(|glyph| glyph.cluster).max()?;
+        let mut source_end = None;
+        for run in &self.runs {
+            let run_start = run.glyph_start as usize;
+            let Some(run_end) = run_start.checked_add(run.glyph_len as usize) else {
+                continue;
+            };
+            if run_end <= start || run_start >= end {
+                continue;
+            }
+            if run_start == start && run_end == end {
+                return Some((run.source_start, run.source_end));
+            }
+            source_end = Some(source_end.unwrap_or(0).max(run.source_end));
+        }
+        let next = self
+            .glyphs
+            .iter()
+            .map(|g| g.cluster)
+            .filter(|&c| c > max_cluster)
+            .min();
+        let end_offset = next.zip(source_end).map_or_else(
+            || next.or(source_end).unwrap_or(max_cluster),
+            |(next, run_end)| next.min(run_end),
+        );
+        Some((min_cluster, end_offset))
+    }
+}
+
+/// Parameters for shaping one run of text.
+#[derive(Clone, Copy, Debug)]
+pub struct ShapeRunParams<'a> {
+    pub font_id: u32,
+    pub font_generation: u32,
+    pub font_bytes: &'a [u8],
+    pub face_index: u32,
+    pub font_size_px: f32,
+    pub text: &'a str,
+    pub source_offset: u32,
+    pub is_rtl: bool,
+    pub is_vertical: bool,
+    pub letter_spacing: f32,
+    pub word_spacing: f32,
+}
+
+type WordShapeKey = (u32, u32, u32, u8, u64);
+
+#[derive(Debug)]
+struct WordShapeEntry {
+    word: Box<str>,
+    glyphs: Box<[ShapedGlyph]>,
+}
+
+#[derive(Debug)]
+struct WordShapeCache {
+    entries: FxHashMap<WordShapeKey, WordShapeEntry>,
+    order: VecDeque<WordShapeKey>,
+    max_entries: usize,
+    hits: u64,
+    misses: u64,
+}
+
+impl WordShapeCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            order: VecDeque::new(),
+            max_entries,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn insert(&mut self, key: WordShapeKey, word: &str, glyphs: Box<[ShapedGlyph]>) {
+        let entry = WordShapeEntry {
+            word: word.into(),
+            glyphs,
+        };
+        if let std::collections::hash_map::Entry::Occupied(mut occupied) = self.entries.entry(key) {
+            occupied.insert(entry);
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, entry);
+        self.order.push_back(key);
+    }
+
+    fn clear(&mut self) {
+        self.entries = FxHashMap::default();
+        self.order.clear();
+        self.order.shrink_to_fit();
+    }
+}
+
+/// Stateful text shaper with a bounded global word-shape cache.
+#[derive(Debug)]
+pub struct Shaper {
+    cache: WordShapeCache,
+    buffer: Buffer,
+}
+
+impl Default for Shaper {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Shaper {
+    /// Create a shaper with the default global cache cap.
+    pub fn new() -> Self {
+        Self::with_cache_cap(DEFAULT_MAX_CACHE_ENTRIES)
+    }
+
+    /// Create a shaper with an explicit global cache entry cap.
+    pub fn with_cache_cap(max_entries: usize) -> Self {
+        Self {
+            cache: WordShapeCache::new(max_entries),
+            buffer: Buffer::new(),
+        }
+    }
+
+    /// Shape one run and append its glyphs and run record to `out`.
+    pub fn shape_run(&mut self, params: ShapeRunParams<'_>, out: &mut ShapedBuffer) {
+        let Ok(glyph_start) = u32::try_from(out.glyphs.len()) else {
+            return;
+        };
+        let cache_key = self.cache_key_for(&params);
+        if let Some(key) = cache_key {
+            let hit = self
+                .cache
+                .entries
+                .get(&key)
+                .filter(|entry| entry.word.as_ref() == params.text)
+                .map(|entry| append_cached_glyphs(out, entry, params));
+            if let Some(advance) = hit {
+                self.cache.hits = self.cache.hits.saturating_add(1);
+                out.runs.push(build_run(params, glyph_start, advance, out));
+                return;
+            }
+            self.cache.misses = self.cache.misses.saturating_add(1);
+        }
+        let advance = self.shape_with_harfrust_or_fallback(&params, out);
+        if let Some(key) = cache_key {
+            let added = out.glyphs.get(glyph_start as usize..).unwrap_or(&[]);
+            let glyphs = added
+                .iter()
+                .map(|glyph| {
+                    let mut local = *glyph;
+                    local.cluster = local.cluster.saturating_sub(params.source_offset);
+                    local
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            self.cache.insert(key, params.text, glyphs);
+        }
+        out.runs.push(build_run(params, glyph_start, advance, out));
+    }
+
+    /// Release cached word shapes and shaping scratch allocations.
+    pub fn release_scratch(&mut self) {
+        self.cache.clear();
+        self.buffer = Buffer::new();
+    }
+
+    /// Return the number of cached word shapes.
+    pub fn cache_len(&self) -> usize {
+        self.cache.entries.len()
+    }
+    /// Return the number of word-shape cache hits.
+    pub fn cache_hits(&self) -> u64 {
+        self.cache.hits
+    }
+    /// Return the number of word-shape cache misses.
+    pub fn cache_misses(&self) -> u64 {
+        self.cache.misses
+    }
+
+    fn cache_key_for(&self, params: &ShapeRunParams<'_>) -> Option<WordShapeKey> {
+        let text = params.text;
+        if self.cache.max_entries == 0
+            || text.is_empty()
+            || text.len() > CACHEABLE_WORD_MAX_BYTES
+            || params.letter_spacing != 0.0
+            || params.word_spacing != 0.0
+            || text.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        let key = (
+            params.font_id,
+            params.font_generation,
+            params.font_size_px.to_bits(),
+            u8::from(params.is_rtl) | (u8::from(params.is_vertical) << 1),
+            hash_word(text),
+        );
+        Some(key)
+    }
+
+    fn shape_with_harfrust_or_fallback(
+        &mut self,
+        params: &ShapeRunParams<'_>,
+        out: &mut ShapedBuffer,
+    ) -> f32 {
+        if params.font_bytes.is_empty() {
+            return shape_fallback(params, out);
+        }
+        let Some(font) = Font::new(params.font_bytes.to_vec(), params.face_index) else {
+            return shape_fallback(params, out);
+        };
+        let units_per_em = font.units_per_em();
+        if units_per_em == 0 {
+            return shape_fallback(params, out);
+        }
+        let shaper_font = ShaperFont::new(&font);
+        let scale = params.font_size_px / f32::from(units_per_em);
+        let result = {
+            let buffer = &mut self.buffer;
+            buffer.clear();
+            buffer.push_str(params.text);
+            buffer.set_direction(if params.is_vertical {
+                Direction::TopToBottom
+            } else if params.is_rtl {
+                Direction::RightToLeft
+            } else {
+                Direction::LeftToRight
+            });
+            buffer.guess_segment_properties();
+            shape(&shaper_font, buffer, ShapeOptions::new())
+        };
+        if result.is_err() {
+            self.buffer.clear();
+            return shape_fallback(params, out);
+        }
+        let mut advance = 0.0;
+        for (info, position) in self
+            .buffer
+            .glyph_infos()
+            .iter()
+            .zip(self.buffer.glyph_positions().iter())
+        {
+            let glyph = build_shaped_glyph(info, position, scale, params);
+            advance += primary_advance(&glyph, params.is_vertical);
+            out.glyphs.push(glyph);
+        }
+        advance
+    }
+}
+
+fn hash_word(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+fn build_shaped_glyph(
+    info: &GlyphInfo,
+    position: &GlyphPosition,
+    scale: f32,
+    params: &ShapeRunParams<'_>,
+) -> ShapedGlyph {
+    let x_advance = position.x_advance as f32 * scale;
+    let y_advance = position.y_advance as f32 * scale;
+    let is_space = usize::try_from(info.cluster)
+        .ok()
+        .and_then(|index| params.text.as_bytes().get(index))
+        == Some(&b' ');
+    let spacing = params.letter_spacing + if is_space { params.word_spacing } else { 0.0 };
+    let (x_advance, y_advance) = if params.is_vertical {
+        (x_advance, y_advance + spacing)
+    } else {
+        (x_advance + spacing, y_advance)
+    };
+    let flags = if info.flags().is_unsafe_to_break() {
+        FLAG_UNSAFE_TO_BREAK
+    } else {
+        0
+    };
+    ShapedGlyph {
+        glyph_id: info.glyph_id,
+        cluster: params.source_offset.saturating_add(info.cluster),
+        x_advance,
+        y_advance,
+        x_offset: position.x_offset as f32 * scale,
+        y_offset: position.y_offset as f32 * scale,
+        flags,
+    }
+}
+fn append_cached_glyphs(
+    out: &mut ShapedBuffer,
+    entry: &WordShapeEntry,
+    params: ShapeRunParams<'_>,
+) -> f32 {
+    let mut advance = 0.0;
+    for glyph in entry.glyphs.iter() {
+        let mut copy = *glyph;
+        copy.cluster = copy.cluster.saturating_add(params.source_offset);
+        advance += primary_advance(&copy, params.is_vertical);
+        out.glyphs.push(copy);
+    }
+    advance
+}
+fn primary_advance(glyph: &ShapedGlyph, is_vertical: bool) -> f32 {
+    if is_vertical {
+        glyph.y_advance
+    } else {
+        glyph.x_advance
+    }
+}
+fn build_run(
+    params: ShapeRunParams<'_>,
+    glyph_start: u32,
+    advance: f32,
+    out: &ShapedBuffer,
+) -> ShapedRun {
+    let glyph_end = u32::try_from(out.glyphs.len()).unwrap_or(u32::MAX);
+    ShapedRun {
+        font_id: params.font_id,
+        font_size_px: params.font_size_px,
+        glyph_start,
+        glyph_len: glyph_end.saturating_sub(glyph_start),
+        source_start: params.source_offset,
+        source_end: params
+            .source_offset
+            .saturating_add(u32::try_from(params.text.len()).unwrap_or(u32::MAX)),
+        advance,
+        is_rtl: params.is_rtl,
+        is_vertical: params.is_vertical,
+    }
+}
+fn shape_fallback(params: &ShapeRunParams<'_>, out: &mut ShapedBuffer) -> f32 {
+    let base = FALLBACK_ADVANCE_RATIO * params.font_size_px;
+    let mut advance = 0.0;
+    if params.is_rtl {
+        for (offset, ch) in params.text.char_indices().rev() {
+            advance += push_fallback_glyph(out, params, offset, ch, base);
+        }
+    } else {
+        for (offset, ch) in params.text.char_indices() {
+            advance += push_fallback_glyph(out, params, offset, ch, base);
+        }
+    }
+    advance
+}
+fn push_fallback_glyph(
+    out: &mut ShapedBuffer,
+    params: &ShapeRunParams<'_>,
+    offset: usize,
+    ch: char,
+    base: f32,
+) -> f32 {
+    let spacing = params.letter_spacing + if ch == ' ' { params.word_spacing } else { 0.0 };
+    let step = base + spacing;
+    let (x_advance, y_advance) = if params.is_vertical {
+        (0.0, step)
+    } else {
+        (step, 0.0)
+    };
+    let cluster = params
+        .source_offset
+        .saturating_add(u32::try_from(offset).unwrap_or(u32::MAX));
+    out.glyphs.push(ShapedGlyph {
+        glyph_id: u32::from(ch),
+        cluster,
+        x_advance,
+        y_advance,
+        x_offset: 0.0,
+        y_offset: 0.0,
+        flags: 0,
+    });
+    step
+}
+#[cfg(test)]
+mod tests {
+    use super::{ShapedBuffer, ShapedGlyph, ShapeRunParams, Shaper};
+    use std::mem::size_of;
+
+    fn params<'a>(text: &'a str) -> ShapeRunParams<'a> {
+        ShapeRunParams {
+            font_id: 1,
+            font_generation: 1,
+            font_bytes: &[],
+            face_index: 0,
+            font_size_px: 10.0,
+            text,
+            source_offset: 0,
+            is_rtl: false,
+            is_vertical: false,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+        }
+    }
+    fn shape_one(shaper: &mut Shaper, params: ShapeRunParams<'_>) -> ShapedBuffer {
+        let mut out = ShapedBuffer::default();
+        shaper.shape_run(params, &mut out);
+        out
+    }
+    #[test]
+    fn fallback_shapes_ascii_utf8_and_clusters() {
+        assert!(size_of::<ShapedGlyph>() <= 28);
+        let mut shaper = Shaper::new();
+        let mut p = params("ab");
+        p.source_offset = 100;
+        let out = shape_one(&mut shaper, p);
+        assert_eq!(out.glyphs.len(), 2);
+        assert_eq!(out.glyphs[0].glyph_id, u32::from('a'));
+        assert_eq!((out.glyphs[0].cluster, out.glyphs[1].cluster), (100, 101));
+        assert_eq!(out.glyphs[0].x_advance, 6.0);
+        assert_eq!(out.runs[0].source_start, 100);
+        assert_eq!(out.runs[0].source_end, 102);
+        let utf8 = shape_one(&mut shaper, params("éx"));
+        assert_eq!((utf8.glyphs[0].cluster, utf8.glyphs[1].cluster), (0, 2));
+        assert_eq!(utf8.runs[0].source_end, 3);
+        let mut slice_params = params("ab");
+        slice_params.source_offset = 5;
+        let out = shape_one(&mut shaper, slice_params);
+        let run = out.runs[0];
+        let range = out.source_range_for_glyph_slice(run.glyph_start, run.glyph_len);
+        assert_eq!(range, Some((5, 7)));
+        assert_eq!(out.source_range_for_glyph_slice(0, 1), Some((5, 6)));
+        assert_eq!(out.source_range_for_glyph_slice(0, 0), None);
+    }
+    #[test]
+    fn fallback_shapes_rtl_vertical_and_spacing() {
+        let mut shaper = Shaper::new();
+        let mut rtl = params("abc");
+        rtl.is_rtl = true;
+        let out = shape_one(&mut shaper, rtl);
+        assert!(out.runs[0].is_rtl);
+        assert_eq!(out.glyphs[0].glyph_id, u32::from('c'));
+        assert_eq!((out.glyphs[0].cluster, out.glyphs[2].cluster), (2, 0));
+        let mut vertical = params("ab");
+        vertical.is_vertical = true;
+        let out = shape_one(&mut shaper, vertical);
+        assert!(out.runs[0].is_vertical);
+        assert_eq!(out.glyphs[0].x_advance, 0.0);
+        assert_eq!(out.glyphs[0].y_advance, 6.0);
+        assert_eq!(out.total_advance(), 12.0);
+        let mut spaced = params("a b");
+        spaced.letter_spacing = 1.0;
+        spaced.word_spacing = 3.0;
+        let out = shape_one(&mut shaper, spaced);
+        let advances: Vec<f32> = out.glyphs.iter().map(|glyph| glyph.x_advance).collect();
+        assert_eq!(advances, vec![7.0, 10.0, 7.0]);
+        assert_eq!(out.runs[0].advance, 24.0);
+    }
+    #[test]
+    fn word_cache_hits_caps_and_invalidates() {
+        let mut shaper = Shaper::with_cache_cap(2);
+        shape_one(&mut shaper, params("hi"));
+        assert_eq!((shaper.cache_len(), shaper.cache_misses()), (1, 1));
+        shape_one(&mut shaper, params("hi"));
+        assert_eq!((shaper.cache_hits(), shaper.cache_misses()), (1, 1));
+        shape_one(&mut shaper, params("no"));
+        shape_one(&mut shaper, params("up"));
+        shape_one(&mut shaper, params("hi"));
+        assert_eq!((shaper.cache_len(), shaper.cache_misses()), (2, 4));
+        let mut shifted = params("up");
+        shifted.source_offset = 40;
+        let out = shape_one(&mut shaper, shifted);
+        assert_eq!(shaper.cache_hits(), 2);
+        assert_eq!((out.glyphs[0].cluster, out.glyphs[1].cluster), (40, 41));
+        let mut next_generation = params("up");
+        next_generation.font_generation = 2;
+        shape_one(&mut shaper, next_generation);
+        assert_eq!((shaper.cache_len(), shaper.cache_misses()), (2, 5));
+    }
+    #[test]
+    fn word_cache_skips_ineligible_text_and_releases() {
+        let mut shaper = Shaper::with_cache_cap(4);
+        shape_one(&mut shaper, params("two words"));
+        let long = "a".repeat(65);
+        shape_one(&mut shaper, params(&long));
+        let mut spaced = params("hi");
+        spaced.letter_spacing = 0.5;
+        shape_one(&mut shaper, spaced);
+        assert_eq!((shaper.cache_len(), shaper.cache_misses()), (0, 0));
+        shape_one(&mut shaper, params("hi"));
+        assert_eq!(shaper.cache_len(), 1);
+        shaper.release_scratch();
+        assert_eq!(shaper.cache_len(), 0);
+        shape_one(&mut shaper, params("hi"));
+        assert_eq!((shaper.cache_misses(), shaper.cache_hits()), (2, 0));
+        let mut zero = Shaper::with_cache_cap(0);
+        shape_one(&mut zero, params("hi"));
+        assert_eq!(zero.cache_len(), 0);
+    }
+    #[test]
+    fn real_font_shapes_when_available() {
+        let candidates = [
+            "packages/engine/public/fonts/Arimo.ttf",
+            "../../engine/public/fonts/Arimo.ttf",
+        ];
+        let font = candidates.iter().find_map(|path| std::fs::read(path).ok());
+        let Some(font_bytes) = font else {
+            return;
+        };
+        let mut shaper = Shaper::new();
+        let mut p = params("abc");
+        p.font_id = 7;
+        p.font_bytes = &font_bytes;
+        p.font_size_px = 16.0;
+        let out = shape_one(&mut shaper, p);
+        assert_eq!(out.glyphs.len(), 3);
+        assert!(out.total_advance() > 0.0 && out.glyphs.iter().all(|g| g.x_advance > 0.0));
+        assert_ne!(out.glyphs[0].glyph_id, u32::from('a'));
+        shape_one(&mut shaper, p);
+        assert_eq!(shaper.cache_hits(), 1);
+    }
+}

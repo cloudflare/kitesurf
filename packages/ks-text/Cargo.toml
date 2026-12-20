@@ -3,7 +3,19 @@ name = "ks-text"
 version = "0.0.1"
 edition = "2021"
 license = "Apache-2.0"
-description = "Text metrics and eviction scaffolding for the Kitesurf engine."
+
+[dependencies]
+fontique = { version = "0.14", default-features = false, features = ["std"] }
+harfrust = "0.16"
+icu_properties = "2.4"
+icu_segmenter = "2.4"
+linebender_resource_handle = "0.1"
+rustc-hash = "2"
+skrifa = { workspace = true }
+smallvec = { workspace = true }
+unicode-bidi = "0.3"
+unicode-segmentation = "1"
+wuff = { workspace = true }
 
 [lints]
 workspace = true

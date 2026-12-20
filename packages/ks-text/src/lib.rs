@@ -4,10 +4,18 @@
 
 #![forbid(unsafe_code)]
 
-//! Text metrics and eviction scaffolding for the Kitesurf engine.
+//! Text fonts, BiDi/segmentation, HarfRust shaping, and eviction for the Kitesurf engine.
+
+pub mod bidi_segment;
+pub mod eviction;
+pub mod fonts;
+pub mod shape;
 
 use std::mem::size_of;
 use std::num::NonZeroU32;
+
+use fonts::FontRegistry;
+use shape::Shaper;
 
 const _: () = assert!(size_of::<TextRunId>() == 4);
 const _: () = assert!(size_of::<Option<TextRunId>>() == 4);
@@ -76,9 +84,11 @@ impl EvictionPolicy {
     }
 }
 
-/// Text layout context stub holding the eviction policy.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Text layout context owning fonts, shaper cache, and eviction policy.
+#[derive(Debug, Default)]
 pub struct TextContext {
+    pub fonts: FontRegistry,
+    pub shaper: Shaper,
     policy: EvictionPolicy,
 }
 
@@ -98,8 +108,10 @@ impl TextContext {
         self.policy = policy;
     }
 
-    /// Release transient shaping scratch storage.
-    pub fn release_scratch(&mut self) {}
+    /// Release transient shaping scratch storage and word cache.
+    pub fn release_scratch(&mut self) {
+        self.shaper.release_scratch();
+    }
 }
 
 #[cfg(test)]

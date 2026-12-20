@@ -7,6 +7,20 @@ exports_files(
     visibility = ["//:__pkg__"],
 )
 
+_DEPS = [
+    "@crates//:fontique",
+    "@crates//:harfrust",
+    "@crates//:icu_properties",
+    "@crates//:icu_segmenter",
+    "@crates//:linebender_resource_handle",
+    "@crates//:rustc-hash",
+    "@crates//:skrifa",
+    "@crates//:smallvec",
+    "@crates//:unicode-bidi",
+    "@crates//:unicode-segmentation",
+    "@crates//:wuff",
+]
+
 rust_library(
     name = "ks_text",
     srcs = glob(["src/**/*.rs"]),
@@ -14,6 +28,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2021",
     visibility = ["//visibility:public"],
+    deps = _DEPS,
 )
 
 rust_test(
@@ -23,6 +38,7 @@ rust_test(
     crate_root = "src/lib.rs",
     edition = "2021",
     exec_properties = RUST,
+    deps = _DEPS,
 )
 
 rust_nesting_test(
