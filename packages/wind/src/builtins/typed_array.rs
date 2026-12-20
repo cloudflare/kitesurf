@@ -6,505 +6,243 @@
 
 pub mod view;
 
-use core::cmp::Ordering;
+mod buffer;
+mod methods;
+use buffer::*;
+use methods::*;
 
-use super::object::define_data;
-use super::typed_array_ops::{TypedArrayKind as Kind, TypedElement};
+use super::object::{define_data, get_global, set_function_meta};
+use super::symbol::{SYMBOL_ITERATOR, SYMBOL_SPECIES, SYMBOL_TO_STRING_TAG};
+use super::typed_array_ops::TypedArrayKind as Kind;
 use crate::atom::Atom;
 use crate::shape::PropertyFlags;
 use crate::builtins::{
-    FALSE, R, TRUE, arg, array_len, ctor, make_array_owned, method, set_prop, sval, to_bool,
+    FALSE, R, TRUE, arg, ctor, fresh_object, make_array_owned, method, set_prop, sval, to_bool,
     to_text, with_roots,
 };
-use crate::error::JsError;
-use crate::heap::{FLAG_CALLABLE, ObjectKind};
+use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::realm::Realm;
-use crate::value::{ObjectId, Value};
-use crate::vm::{NativeFnPtr, Vm, get_element, get_property};
+use crate::value::{ObjectId, ShapeId, SymbolId, Value};
+use crate::vm::{NativeFnPtr, Vm, get_property, set_property};
 use view::{
-    TAG_AB, TAG_SAB, TAG_TA, ViewParts, ab_byte_length, ab_ctor, ab_detached, ab_is_view,
-    ab_max_byte_length, ab_resizable, ab_resize, ab_slice, ab_to_fixed, ab_transfer, alloc_buffer,
-    alloc_ta_filled, alloc_view, buffer_mut, buffer_ref, convert_elems, ctor_id, ctor_proto,
-    define_getter, dict_proto, element_to_value, elements_equal, from_end, from_start,
-    install_data_view, norm_rel, re, read_values, relative_index, resolve_ta, sab_byte_length,
-    sab_ctor, sab_grow, sab_growable, sab_max_byte_length, sab_slice, search_element, ta_at,
-    ta_buffer, ta_byte_length, ta_byte_offset, ta_checked, ta_ctor, ta_elems, ta_fill, ta_length,
-    ta_reverse, ta_reversed, ta_slice, ta_store, tag_ctor, te, to_index, value_to_element,
+    TAG_AB, TAG_SAB, TAG_TA, buffer_ref, define_getter, dict_proto, element_to_value,
+    install_data_view, install_getter_atom, re, ta_at, ta_buffer, ta_byte_length, ta_byte_offset,
+    ta_checked, ta_fill, ta_length, ta_reverse, ta_reversed, ta_slice, tag_ctor, te, to_index,
 };
+
+const TA_ITER_TARGET: SymbolId = SymbolId(24);
+const TA_ITER_INDEX: SymbolId = SymbolId(25);
+const TA_ITER_KIND: SymbolId = SymbolId(26);
+const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 
 const DETACHED: &str = "detached ArrayBuffer";
 
-fn is_callable(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    matches!(
-        header.kind,
-        ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn
-    ) || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0)
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Int8 => "Int8Array",
+        Kind::Uint8 => "Uint8Array",
+        Kind::Uint8Clamped => "Uint8ClampedArray",
+        Kind::Int16 => "Int16Array",
+        Kind::Uint16 => "Uint16Array",
+        Kind::Int32 => "Int32Array",
+        Kind::Uint32 => "Uint32Array",
+        Kind::Float16 => "Float16Array",
+        Kind::Float32 => "Float32Array",
+        Kind::Float64 => "Float64Array",
+        Kind::BigInt64 => "BigInt64Array",
+        Kind::BigUint64 => "BigUint64Array",
+    }
 }
 
-fn ta_from_buffer(
-    vm: &mut Vm,
-    buf: ObjectId,
-    args: &[Value],
-    kind: Kind,
-    proto: ObjectId,
-) -> R<Value> {
-    let data = buffer_ref(vm, buf)?;
-    if data.detached {
-        return Err(te(DETACHED));
-    }
-    let total = data.bytes.len() as u32;
-    let offset = if args.get(1).is_some_and(|value| !value.is_undefined()) {
-        to_index(vm, arg(args, 1))?
-    } else {
-        0
-    };
-    let size = kind.elem_size();
-    if offset % size != 0 {
-        return Err(re("byte offset is not aligned"));
-    }
-    if offset > total {
-        return Err(re("byte offset is out of bounds"));
-    }
-    let length = if args.get(2).is_some_and(|value| !value.is_undefined()) {
-        to_index(vm, arg(args, 2))?
-    } else {
-        (total - offset) / size
-    };
-    let span = length
-        .checked_mul(size)
-        .and_then(|span| offset.checked_add(span))
-        .ok_or_else(|| re("byte length is out of bounds"))?;
-    if span > total {
-        return Err(re("byte length is out of bounds"));
-    }
-    with_roots(vm, |vm| {
-        vm.root_temp(Value::from_object(buf));
-        let view = alloc_view(vm, buf, offset, length, kind.code(), Some(proto));
-        Ok(Value::from_object(view))
-    })
+fn ta_intrinsic_ctor(_vm: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, _: &[Value]) -> R<Value> {
+    Err(te("%TypedArray% is not directly constructible"))
 }
 
-fn source_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<u32> {
-    let Some(id) = source.as_object() else {
-        return Err(te("source is not an object"));
-    };
-    if vm.heap.kind_of(id) == ObjectKind::Array {
-        return Ok(array_len(vm, id));
-    }
-    let atom = vm.atoms.intern("length");
-    let value = get_property(vm, host, source, atom)?;
-    to_index(vm, value)
-}
-
-fn collect_source(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    source: Value,
-    kind: Kind,
-    len: u32,
-) -> R<Vec<TypedElement>> {
-    let mut out = Vec::with_capacity(len as usize);
-    for index in 0..len {
-        let key = Value::from_number(f64::from(index));
-        let value = get_element(vm, host, source, key)?;
-        out.push(value_to_element(vm, kind, value)?);
-    }
-    Ok(out)
-}
-
-fn make_typed_array(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    args: &[Value],
-    kind: Kind,
-    ctor: ObjectId,
-) -> R<Value> {
-    let proto = ctor_proto(vm, host, ctor)?;
-    let source = arg(args, 0);
-    if let Some(id) = source.as_object() {
-        if vm.heap.kind_of(id) == ObjectKind::ArrayBuffer {
-            return ta_from_buffer(vm, id, args, kind, proto);
-        }
-        if let Ok(parts) = resolve_ta(vm, source) {
-            if buffer_ref(vm, parts.buf)?.detached {
-                return Err(te(DETACHED));
-            }
-            let elems = ta_elems(vm, &parts, 0, parts.view.length)?;
-            let elems = convert_elems(parts.kind, kind, elems)?;
-            return alloc_ta_filled(vm, kind, Some(proto), &elems);
-        }
-        let len = source_length(vm, host, source)?;
-        let elems = collect_source(vm, host, source, kind, len)?;
-        return alloc_ta_filled(vm, kind, Some(proto), &elems);
-    }
-    let len = if source.is_undefined() {
-        0
-    } else {
-        to_index(vm, source)?
-    };
-    let byte_len = len
-        .checked_mul(kind.elem_size())
-        .ok_or_else(|| re("byte length is out of bounds"))?;
-    with_roots(vm, |vm| {
-        let ab_proto = vm.intrinsics.array_buffer_proto;
-        let buf = alloc_buffer(vm, byte_len, byte_len, false, false, false, ab_proto)?;
-        vm.root_temp(Value::from_object(buf));
-        let view = alloc_view(vm, buf, 0, len, kind.code(), Some(proto));
-        Ok(Value::from_object(view))
-    })
-}
-
-macro_rules! ta_ctors {
-    ($($name:ident => $kind:ident;)+) => {
-        $(
-            fn $name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, a: &[Value]) -> R<Value> {
-                let ctor = ctor_id(vm, this, TAG_TA + Kind::$kind.code() as u64)?;
-                make_typed_array(vm, host, a, Kind::$kind, ctor)
-            }
-        )+
-    };
-}
-
-ta_ctors! {
-    int8_array_ctor => Int8;
-    uint8_array_ctor => Uint8;
-    uint8_clamped_array_ctor => Uint8Clamped;
-    int16_array_ctor => Int16;
-    uint16_array_ctor => Uint16;
-    int32_array_ctor => Int32;
-    uint32_array_ctor => Uint32;
-    float16_array_ctor => Float16;
-    float32_array_ctor => Float32;
-    float64_array_ctor => Float64;
-    big_int64_array_ctor => BigInt64;
-    big_uint64_array_ctor => BigUint64;
-}
-
-fn ta_from(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let (ctor, kind) = ta_ctor(vm, this)?;
-    let proto = ctor_proto(vm, host, ctor)?;
-    let source = arg(args, 0);
-    let mapper = arg(args, 1);
-    let has_map = !mapper.is_undefined();
-    if has_map && !is_callable(vm, mapper) {
-        return Err(te("map function is not callable"));
-    }
-    if source.is_nullish() {
-        return Err(te("source is null or undefined"));
-    }
-    let parts = resolve_ta(vm, source).ok();
-    let len = match &parts {
-        Some(parts) => {
-            if buffer_ref(vm, parts.buf)?.detached {
-                return Err(te(DETACHED));
-            }
-            parts.view.length
-        }
-        None if source.is_object() => source_length(vm, host, source)?,
-        None => 0,
-    };
-    with_roots(vm, |vm| {
-        vm.root_temp(source);
-        vm.root_temp(mapper);
-        let mut out = Vec::with_capacity(len as usize);
-        for index in 0..len {
-            let value = match &parts {
-                Some(parts) => {
-                    let data = buffer_ref(vm, parts.buf)?;
-                    let element = super::typed_array_ops::get_elem(data, &parts.view, index)?
-                        .ok_or_else(|| te("TypedArray view is out of bounds"))?;
-                    element_to_value(vm, parts.kind, element)?
-                }
-                None => {
-                    let key = Value::from_number(f64::from(index));
-                    get_element(vm, host, source, key)?
-                }
-            };
-            vm.root_temp(value);
-            let mapped = if has_map {
-                let key = Value::from_number(f64::from(index));
-                vm.call_value(mapper, Value::UNDEFINED, &[value, key], host)?
-            } else {
-                value
-            };
-            out.push(value_to_element(vm, kind, mapped)?);
-        }
-        alloc_ta_filled(vm, kind, Some(proto), &out)
-    })
-}
-
-fn ta_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let (ctor, kind) = ta_ctor(vm, this)?;
-    let proto = ctor_proto(vm, host, ctor)?;
-    let mut out = Vec::with_capacity(args.len());
-    for &value in args {
-        out.push(value_to_element(vm, kind, value)?);
-    }
-    alloc_ta_filled(vm, kind, Some(proto), &out)
-}
-
-fn ta_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let target = ta_checked(vm, this)?;
-    let source = arg(args, 0);
-    let offset = if args.get(1).is_some_and(|value| !value.is_undefined()) {
-        to_index(vm, arg(args, 1))?
-    } else {
-        0
-    };
-    let parts = resolve_ta(vm, source).ok();
-    if let Some(parts) = &parts
-        && buffer_ref(vm, parts.buf)?.detached
-    {
-        return Err(te(DETACHED));
-    }
-    let source_len = match &parts {
-        Some(parts) => parts.view.length,
-        None => source_length(vm, host, source)?,
-    };
-    let end = offset
-        .checked_add(source_len)
-        .ok_or_else(|| re("source is too large"))?;
-    if end > target.view.length {
-        return Err(re("source is too large"));
-    }
-    let elems = match &parts {
-        Some(parts) => {
-            let raw = ta_elems(vm, parts, 0, source_len)?;
-            convert_elems(parts.kind, target.kind, raw)?
-        }
-        None => collect_source(vm, host, source, target.kind, source_len)?,
-    };
-    ta_store(vm, &target, offset, &elems)?;
-    Ok(Value::UNDEFINED)
-}
-
-fn ta_subarray(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let parts = ta_checked(vm, this)?;
-    let len = parts.view.length;
-    let start = norm_rel(vm, arg(args, 0), len, 0)?;
-    let end = norm_rel(vm, arg(args, 1), len, len)?.max(start);
-    let byte_offset = parts.view.byte_offset + start * parts.kind.elem_size();
-    with_roots(vm, |vm| {
-        vm.root_temp(Value::from_object(parts.buf));
-        let view = alloc_view(
-            vm,
-            parts.buf,
-            byte_offset,
-            end - start,
-            parts.kind.code(),
-            parts.proto,
-        );
-        Ok(Value::from_object(view))
-    })
-}
-
-fn ta_copyin(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let parts = ta_checked(vm, this)?;
-    let len = parts.view.length;
-    let target = norm_rel(vm, arg(args, 0), len, 0)?;
-    let start = norm_rel(vm, arg(args, 1), len, 0)?;
-    let end = norm_rel(vm, arg(args, 2), len, len)?;
-    if start < end && target < len {
-        let count = (end - start).min(len - target);
-        let data = buffer_mut(vm, parts.buf)?;
-        super::typed_array_ops::copy_within(data, &parts.view, start, target, count)?;
-    }
+fn ta_species_getter(_: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
     Ok(this)
 }
 
-fn sort_values(
+fn ta_to_string_tag(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
+    let Some(id) = this.as_object() else {
+        return Ok(Value::UNDEFINED);
+    };
+    if vm.heap.kind_of(id) != ObjectKind::TypedArray {
+        return Ok(Value::UNDEFINED);
+    }
+    let header = vm.heap.header(id);
+    let Some(view) = vm.heap.typed_arrays.get_raw(header.payload as u32).copied() else {
+        return Ok(Value::UNDEFINED);
+    };
+    match Kind::from_code(view.kind) {
+        Some(kind) => Ok(sval(vm, kind_name(kind))),
+        None => Ok(Value::UNDEFINED),
+    }
+}
+
+fn make_iter_result(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    values: &mut [Value],
-    comparator: Value,
-) -> R<()> {
-    let mut error: Option<JsError> = None;
-    values.sort_by(|left, right| {
-        if error.is_some() {
-            return Ordering::Equal;
-        }
-        let result = vm.call_value(comparator, Value::UNDEFINED, &[*left, *right], host);
-        let Ok(value) = result else {
-            error = result.err();
-            return Ordering::Equal;
-        };
-        match crate::builtins::to_num(vm, value) {
-            Ok(number) if number < 0.0 => Ordering::Less,
-            Ok(number) if number > 0.0 => Ordering::Greater,
-            Ok(_) => Ordering::Equal,
-            Err(failure) => {
-                error = Some(failure);
-                Ordering::Equal
-            }
-        }
-    });
-    match error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
-}
-
-fn convert_values(vm: &mut Vm, kind: Kind, values: &[Value]) -> R<Vec<TypedElement>> {
-    let mut out = Vec::with_capacity(values.len());
-    for &value in values {
-        out.push(value_to_element(vm, kind, value)?);
-    }
-    Ok(out)
-}
-
-fn ta_sort(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let parts = ta_checked(vm, this)?;
-    let comparator = arg(args, 0);
-    if comparator.is_undefined() {
-        super::typed_array_ops::sort_numeric(buffer_mut(vm, parts.buf)?, &parts.view)?;
-        return Ok(this);
-    }
-    if !is_callable(vm, comparator) {
-        return Err(te("comparator is not callable"));
-    }
+    value: Value,
+    done: bool,
+) -> R<Value> {
     with_roots(vm, |vm| {
-        vm.root_temp(this);
-        vm.root_temp(comparator);
-        let mut values = read_values(vm, &parts)?;
-        sort_values(vm, host, &mut values, comparator)?;
-        let out = convert_values(vm, parts.kind, &values)?;
-        ta_store(vm, &parts, 0, &out)?;
-        Ok(this)
+        vm.root_temp(value);
+        let id = fresh_object(
+            vm,
+            ObjectKind::Ordinary,
+            SlabClass::Class0,
+            ShapeId::EMPTY,
+            vm.intrinsics.object_proto,
+        );
+        let result = Value::from_object(id);
+        vm.root_temp(result);
+        let value_atom = vm.atoms.intern("value");
+        let done_atom = vm.atoms.intern("done");
+        set_property(vm, host, result, value_atom, value, false)?;
+        let flag = if done { TRUE } else { FALSE };
+        set_property(vm, host, result, done_atom, flag, false)?;
+        Ok(result)
     })
 }
 
-fn ta_to_sorted(
+fn array_iterator_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<ObjectId> {
+    let Some(array_proto) = vm.intrinsics.array_proto else {
+        return Err(te("missing Array.prototype"));
+    };
+    with_roots(vm, |vm| {
+        let atom = Atom::from_symbol(SYMBOL_ITERATOR);
+        let values = get_property(vm, host, Value::from_object(array_proto), atom)?;
+        vm.root_temp(values);
+        let empty = make_array_owned(vm, Vec::new())?;
+        vm.root_temp(empty);
+        let iter = vm.call_value(values, empty, &[], host)?;
+        let Some(id) = iter.as_object() else {
+            return Err(te("missing iterator prototype"));
+        };
+        vm.heap
+            .proto_of(id)
+            .ok_or_else(|| te("missing iterator prototype"))
+    })
+}
+
+fn ta_make_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, kind: i32) -> R<Value> {
+    ta_checked(vm, this)?;
+    let iter_proto = array_iterator_proto(vm, host)?;
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        let id = fresh_object(
+            vm,
+            ObjectKind::Ordinary,
+            SlabClass::Class0,
+            ShapeId::EMPTY,
+            Some(iter_proto),
+        );
+        let iterator = Value::from_object(id);
+        vm.root_temp(iterator);
+        let target_atom = Atom::from_symbol(TA_ITER_TARGET);
+        let index_atom = Atom::from_symbol(TA_ITER_INDEX);
+        let kind_atom = Atom::from_symbol(TA_ITER_KIND);
+        set_property(vm, host, iterator, target_atom, this, false)?;
+        set_property(vm, host, iterator, index_atom, Value::from_i32(0), false)?;
+        set_property(vm, host, iterator, kind_atom, Value::from_i32(kind), false)?;
+        method(vm, host, iterator, "next", ta_iter_next);
+        Ok(iterator)
+    })
+}
+
+fn ta_iter_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        let kind_atom = Atom::from_symbol(TA_ITER_KIND);
+        let kind_value = get_property(vm, host, this, kind_atom)?;
+        let Some(kind) = kind_value.as_i32() else {
+            return Err(te(
+                "TypedArray Iterator next called on incompatible receiver",
+            ));
+        };
+        let target_atom = Atom::from_symbol(TA_ITER_TARGET);
+        let target = get_property(vm, host, this, target_atom)?;
+        if target.is_undefined() {
+            return make_iter_result(vm, host, Value::UNDEFINED, true);
+        }
+        vm.root_temp(target);
+        let parts = ta_checked(vm, target)?;
+        let index_atom = Atom::from_symbol(TA_ITER_INDEX);
+        let index_value = get_property(vm, host, this, index_atom)?;
+        let index = to_index(vm, index_value)?;
+        if index >= parts.view.length {
+            set_property(vm, host, this, target_atom, Value::UNDEFINED, false)?;
+            return make_iter_result(vm, host, Value::UNDEFINED, true);
+        }
+        let value = if kind == 0 {
+            Value::from_number(f64::from(index))
+        } else {
+            let data = buffer_ref(vm, parts.buf)?;
+            let element = super::typed_array_ops::get_elem(data, &parts.view, index)?
+                .ok_or_else(|| te("TypedArray view is out of bounds"))?;
+            let value = element_to_value(vm, parts.kind, element)?;
+            vm.root_temp(value);
+            if kind == 1 {
+                value
+            } else {
+                let pair = make_array_owned(vm, vec![Value::from_number(f64::from(index)), value])?;
+                vm.root_temp(pair);
+                pair
+            }
+        };
+        vm.root_temp(value);
+        let next_index = Value::from_number(f64::from(index + 1));
+        set_property(vm, host, this, index_atom, next_index, false)?;
+        make_iter_result(vm, host, value, false)
+    })
+}
+
+fn ta_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
+    ta_make_iterator(vm, host, this, 0)
+}
+
+fn ta_values(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
+    ta_make_iterator(vm, host, this, 1)
+}
+
+fn ta_entries(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
+    ta_make_iterator(vm, host, this, 2)
+}
+
+fn ta_to_locale_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    args: &[Value],
+    _: &[Value],
 ) -> R<Value> {
     let parts = ta_checked(vm, this)?;
-    let comparator = arg(args, 0);
-    if comparator.is_undefined() {
-        let elems = ta_elems(vm, &parts, 0, parts.view.length)?;
-        let result = alloc_ta_filled(vm, parts.kind, parts.proto, &elems)?;
-        let next = resolve_ta(vm, result)?;
-        super::typed_array_ops::sort_numeric(buffer_mut(vm, next.buf)?, &next.view)?;
-        return Ok(result);
-    }
-    if !is_callable(vm, comparator) {
-        return Err(te("comparator is not callable"));
+    let len = parts.view.length;
+    if len == 0 {
+        return Ok(sval(vm, ""));
     }
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        vm.root_temp(comparator);
-        let mut values = read_values(vm, &parts)?;
-        sort_values(vm, host, &mut values, comparator)?;
-        let out = convert_values(vm, parts.kind, &values)?;
-        alloc_ta_filled(vm, parts.kind, parts.proto, &out)
-    })
-}
-
-fn ta_with(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let parts = ta_checked(vm, this)?;
-    let len = parts.view.length;
-    let index =
-        relative_index(vm, arg(args, 0), len)?.ok_or_else(|| re("index is out of range"))?;
-    let element = value_to_element(vm, parts.kind, arg(args, 1))?;
-    let mut elems = ta_elems(vm, &parts, 0, len)?;
-    elems[index as usize] = element;
-    alloc_ta_filled(vm, parts.kind, parts.proto, &elems)
-}
-
-fn ta_index_of(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let parts = ta_checked(vm, this)?;
-    let Some(search) = search_element(vm, parts.kind, arg(args, 0)) else {
-        return Ok(Value::from_i32(-1));
-    };
-    let from = from_start(vm, arg(args, 1), parts.view.length)?;
-    let data = buffer_ref(vm, parts.buf)?;
-    let found = super::typed_array_ops::index_of(data, &parts.view, search, from)?;
-    Ok(Value::from_i32(found.map_or(-1, |index| index as i32)))
-}
-
-fn ta_rindex(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let parts = ta_checked(vm, this)?;
-    let Some(search) = search_element(vm, parts.kind, arg(args, 0)) else {
-        return Ok(Value::from_i32(-1));
-    };
-    let Some(start) = from_end(vm, arg(args, 1), parts.view.length)? else {
-        return Ok(Value::from_i32(-1));
-    };
-    let data = buffer_ref(vm, parts.buf)?;
-    for index in (0..=start).rev() {
-        let element = super::typed_array_ops::get_elem(data, &parts.view, index)?
-            .ok_or_else(|| te("TypedArray view is out of bounds"))?;
-        if elements_equal(element, search, false) {
-            return Ok(Value::from_i32(index as i32));
+        let mut out = String::new();
+        for index in 0..len {
+            if index > 0 {
+                out.push(',');
+            }
+            if !has_iter_index(vm, this, index)? {
+                continue;
+            }
+            let value = get_iter_value(vm, this, index)?;
+            if value.is_undefined() {
+                continue;
+            }
+            vm.root_temp(value);
+            let atom = vm.atoms.intern("toLocaleString");
+            let func = get_property(vm, host, value, atom)?;
+            let text_value = vm.call_value(func, value, &[], host)?;
+            vm.root_temp(text_value);
+            out.push_str(&to_text(vm, text_value)?);
         }
-    }
-    Ok(Value::from_i32(-1))
-}
-
-fn ta_includes(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let parts = ta_checked(vm, this)?;
-    let Some(search) = search_element(vm, parts.kind, arg(args, 0)) else {
-        return Ok(FALSE);
-    };
-    let from = from_start(vm, arg(args, 1), parts.view.length)?;
-    let data = buffer_ref(vm, parts.buf)?;
-    let found = super::typed_array_ops::includes(data, &parts.view, search, from)?;
-    Ok(if found.is_some() { TRUE } else { FALSE })
-}
-
-fn ta_join(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let parts = ta_checked(vm, this)?;
-    let separator = if arg(args, 0).is_undefined() {
-        ",".to_owned()
-    } else {
-        to_text(vm, arg(args, 0))?
-    };
-    let elems = ta_elems(vm, &parts, 0, parts.view.length)?;
-    let mut out = String::new();
-    for (index, element) in elems.into_iter().enumerate() {
-        if index > 0 {
-            out.push_str(&separator);
-        }
-        let value = element_to_value(vm, parts.kind, element)?;
-        out.push_str(&to_text(vm, value)?);
-    }
-    Ok(sval(vm, &out))
-}
-
-fn ta_keys(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
-    let len = ta_checked(vm, this)?.view.length;
-    let keys = (0..len)
-        .map(|index| Value::from_number(f64::from(index)))
-        .collect();
-    make_array_owned(vm, keys)
-}
-
-fn ta_values(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
-    let parts = ta_checked(vm, this)?;
-    with_roots(vm, |vm| {
-        let values = read_values(vm, &parts)?;
-        make_array_owned(vm, values)
-    })
-}
-
-fn ta_entries(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
-    let parts = ta_checked(vm, this)?;
-    with_roots(vm, |vm| {
-        let values = read_values(vm, &parts)?;
-        let mut entries = Vec::with_capacity(values.len());
-        for (index, value) in values.into_iter().enumerate() {
-            let key = Value::from_number(f64::from(index as u32));
-            let pair = make_array_owned(vm, vec![key, value])?;
-            vm.root_temp(pair);
-            entries.push(pair);
-        }
-        make_array_owned(vm, entries)
+        Ok(sval(vm, &out))
     })
 }
 
@@ -526,88 +264,116 @@ enum CbMode {
 fn run_reduce(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    values: Vec<Value>,
     this: Value,
+    len: u32,
     callback: Value,
     args: &[Value],
     reverse: bool,
 ) -> R<Value> {
-    let count = values.len();
     let has_init = args.len() > 1;
+    if !has_init && len == 0 {
+        return Err(te("Reduce of empty typed array with no initial value"));
+    }
+    let mut index: i64 = if has_init {
+        if reverse { i64::from(len) - 1 } else { 0 }
+    } else if reverse {
+        i64::from(len) - 2
+    } else {
+        1
+    };
     let mut acc = if has_init {
-        let init = arg(args, 1);
-        vm.root_temp(init);
-        init
+        arg(args, 1)
     } else {
-        if count == 0 {
-            return Err(te("Reduce of empty typed array with no initial value"));
-        }
-        values[if reverse { count - 1 } else { 0 }]
+        get_iter_value(vm, this, if reverse { len - 1 } else { 0 })?
     };
-    let skip = if has_init { 0 } else { 1 };
-    let indices: Box<dyn Iterator<Item = usize>> = if reverse {
-        Box::new((0..count).rev().skip(skip))
+    vm.root_temp(acc);
+    while if reverse {
+        index >= 0
     } else {
-        Box::new((0..count).skip(skip))
-    };
-    for index in indices {
-        let key = Value::from_number(f64::from(index as u32));
-        let call_args = [acc, values[index], key, this];
-        let next = vm.call_value(callback, Value::UNDEFINED, &call_args, host)?;
+        index < i64::from(len)
+    } {
+        let k = index as u32;
+        let value = get_iter_value(vm, this, k)?;
+        vm.root_temp(value);
+        let key = Value::from_number(f64::from(k));
+        let next = vm.call_value(callback, Value::UNDEFINED, &[acc, value, key, this], host)?;
         vm.root_temp(next);
         acc = next;
+        index += if reverse { -1 } else { 1 };
     }
     Ok(acc)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_iter_cb(
+fn run_predicate(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    mode: CbMode,
-    parts: &ViewParts,
-    values: Vec<Value>,
     this: Value,
+    len: u32,
     callback: Value,
     this_arg: Value,
+    mode: CbMode,
 ) -> R<Value> {
     let reverse = matches!(mode, CbMode::FindLast | CbMode::FindLastIndex);
-    let mut results = Vec::new();
-    let indices: Box<dyn Iterator<Item = usize>> = if reverse {
-        Box::new((0..values.len()).rev())
+    let indices: Box<dyn Iterator<Item = u32>> = if reverse {
+        Box::new((0..len).rev())
     } else {
-        Box::new(0..values.len())
+        Box::new(0..len)
     };
     for index in indices {
-        let value = values[index];
-        let key = Value::from_number(f64::from(index as u32));
-        let call_args = [value, key, this];
-        let result = vm.call_value(callback, this_arg, &call_args, host)?;
+        let value = get_iter_value(vm, this, index)?;
+        vm.root_temp(value);
+        let key = Value::from_number(f64::from(index));
+        let result = vm.call_value(callback, this_arg, &[value, key, this], host)?;
         match mode {
-            CbMode::Map => results.push(value_to_element(vm, parts.kind, result)?),
-            CbMode::Filter => {
-                if to_bool(vm, result) {
-                    results.push(value_to_element(vm, parts.kind, value)?);
-                }
-            }
             CbMode::ForEach => {}
             CbMode::Every if !to_bool(vm, result) => return Ok(FALSE),
             CbMode::Some if to_bool(vm, result) => return Ok(TRUE),
             CbMode::Find | CbMode::FindLast if to_bool(vm, result) => return Ok(value),
             CbMode::FindIndex | CbMode::FindLastIndex if to_bool(vm, result) => {
-                return Ok(Value::from_number(f64::from(index as u32)));
+                return Ok(Value::from_number(f64::from(index)));
             }
             _ => {}
         }
     }
     match mode {
-        CbMode::Map | CbMode::Filter => alloc_ta_filled(vm, parts.kind, parts.proto, &results),
-        CbMode::ForEach | CbMode::Find | CbMode::FindLast => Ok(Value::UNDEFINED),
         CbMode::Every => Ok(TRUE),
         CbMode::Some => Ok(FALSE),
         CbMode::FindIndex | CbMode::FindLastIndex => Ok(Value::from_i32(-1)),
-        CbMode::Reduce | CbMode::ReduceRight => unreachable!(),
+        _ => Ok(Value::UNDEFINED),
     }
+}
+
+fn is_sloppy_closure(vm: &Vm, value: Value) -> bool {
+    let Some(id) = value.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Closure {
+        return false;
+    }
+    let Some(data) = vm.heap.closures.get_raw(header.payload as u32) else {
+        return false;
+    };
+    let Some(chunk) = data.chunk else {
+        return false;
+    };
+    !vm.chunks
+        .get(chunk)
+        .and_then(|entry| entry.as_resident())
+        .is_some_and(|body| {
+            body.flags
+                .has(crate::compiler::bytecode::ChunkFlags::STRICT)
+        })
+}
+
+fn callback_this(vm: &Vm, callback: Value, this_arg: Value) -> Value {
+    if this_arg.is_nullish()
+        && is_sloppy_closure(vm, callback)
+        && let Some(global) = vm.global_object
+    {
+        return Value::from_object(global);
+    }
+    this_arg
 }
 
 fn ta_callback(
@@ -623,27 +389,76 @@ fn ta_callback(
         return Err(te("callback is not callable"));
     }
     let reduce = matches!(mode, CbMode::Reduce | CbMode::ReduceRight);
+    let find_mode = matches!(
+        mode,
+        CbMode::Find | CbMode::FindIndex | CbMode::FindLast | CbMode::FindLastIndex
+    );
     let this_arg = if reduce {
         Value::UNDEFINED
+    } else if find_mode {
+        callback_this(vm, callback, arg(args, 1))
     } else {
         arg(args, 1)
     };
-    let elems = ta_elems(vm, &parts, 0, parts.view.length)?;
+    let len = parts.view.length;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(callback);
         vm.root_temp(this_arg);
-        let mut values = Vec::with_capacity(elems.len());
-        for element in elems {
-            let value = element_to_value(vm, parts.kind, element)?;
-            vm.root_temp(value);
-            values.push(value);
+        match mode {
+            CbMode::Map => {
+                let result = species_create(
+                    vm,
+                    host,
+                    this,
+                    parts.kind,
+                    &[Value::from_number(f64::from(len))],
+                    Some(len),
+                )?;
+                vm.root_temp(result);
+                for index in 0..len {
+                    let value = get_iter_value(vm, this, index)?;
+                    vm.root_temp(value);
+                    let key = Value::from_number(f64::from(index));
+                    let mapped = vm.call_value(callback, this_arg, &[value, key, this], host)?;
+                    vm.root_temp(mapped);
+                    set_result_element(vm, result, index, mapped)?;
+                }
+                Ok(result)
+            }
+            CbMode::Filter => {
+                let mut kept = Vec::new();
+                for index in 0..len {
+                    let value = get_iter_value(vm, this, index)?;
+                    vm.root_temp(value);
+                    let key = Value::from_number(f64::from(index));
+                    let selected = vm.call_value(callback, this_arg, &[value, key, this], host)?;
+                    if to_bool(vm, selected) {
+                        kept.push(value);
+                    }
+                }
+                let count =
+                    u32::try_from(kept.len()).map_err(|_| re("TypedArray length too large"))?;
+                let result = species_create(
+                    vm,
+                    host,
+                    this,
+                    parts.kind,
+                    &[Value::from_number(f64::from(count))],
+                    Some(count),
+                )?;
+                vm.root_temp(result);
+                for (index, &value) in kept.iter().enumerate() {
+                    set_result_element(vm, result, index as u32, value)?;
+                }
+                Ok(result)
+            }
+            CbMode::Reduce | CbMode::ReduceRight => {
+                let reverse = matches!(mode, CbMode::ReduceRight);
+                run_reduce(vm, host, this, len, callback, args, reverse)
+            }
+            _ => run_predicate(vm, host, this, len, callback, this_arg, mode),
         }
-        let reverse = matches!(mode, CbMode::ReduceRight);
-        if reduce {
-            return run_reduce(vm, host, values, this, callback, args, reverse);
-        }
-        run_iter_cb(vm, host, mode, &parts, values, this, callback, this_arg)
     })
 }
 
@@ -684,9 +499,9 @@ fn install_ta_ctor(
     kind: Kind,
     func: NativeFnPtr,
     ta_proto: ObjectId,
+    ta_ctor: ObjectId,
 ) -> ObjectId {
     let proto = dict_proto(vm, Some(ta_proto));
-    tag_proto(vm, proto, name);
     let size = Value::from_i32(kind.elem_size() as i32);
     set_prop(
         vm,
@@ -696,10 +511,28 @@ fn install_ta_ctor(
         size,
     );
     let ctor_value = ctor(vm, host, name, func, Some(proto));
+    if let Some(ctor_object) = ctor_value.as_object() {
+        let mut header = vm.heap.header(ctor_object);
+        header.proto = Some(ta_ctor);
+        vm.heap.set_header(ctor_object, &header);
+        let proto_atom = vm.atoms.intern("prototype");
+        let _ = define_data(
+            vm,
+            ctor_object,
+            proto_atom,
+            Value::from_object(proto),
+            PropertyFlags::NONE,
+        );
+    }
+    set_prop(
+        vm,
+        host,
+        Value::from_object(proto),
+        "constructor",
+        ctor_value,
+    );
     tag_ctor(vm, ctor_value, TAG_TA + u64::from(kind.code()));
     set_prop(vm, host, ctor_value, "BYTES_PER_ELEMENT", size);
-    method(vm, host, ctor_value, "from", ta_from);
-    method(vm, host, ctor_value, "of", ta_of);
     proto
 }
 
@@ -728,6 +561,11 @@ pub fn install_typed_array_builtins(vm: &mut Vm, realm: &mut Realm) {
     );
     let ab_ctor_value = ctor(vm, &mut host, "ArrayBuffer", ab_ctor, Some(ab_proto));
     tag_ctor(vm, ab_ctor_value, TAG_AB);
+    set_prop(vm, &mut host, ab_value, "constructor", ab_ctor_value);
+    if let Some(id) = ab_ctor_value.as_object() {
+        let atom = vm.atoms.intern("prototype");
+        let _ = define_data(vm, id, atom, ab_value, PropertyFlags::NONE);
+    }
     method(vm, &mut host, ab_ctor_value, "isView", ab_is_view);
 
     let sab_proto = dict_proto(vm, object_proto);
@@ -746,6 +584,11 @@ pub fn install_typed_array_builtins(vm: &mut Vm, realm: &mut Realm) {
         Some(sab_proto),
     );
     tag_ctor(vm, sab_ctor_value, TAG_SAB);
+    set_prop(vm, &mut host, sab_value, "constructor", sab_ctor_value);
+    if let Some(id) = sab_ctor_value.as_object() {
+        let atom = vm.atoms.intern("prototype");
+        let _ = define_data(vm, id, atom, sab_value, PropertyFlags::NONE);
+    }
 
     let ta_proto = dict_proto(vm, object_proto);
     let ta_value = Value::from_object(ta_proto);
@@ -753,7 +596,14 @@ pub fn install_typed_array_builtins(vm: &mut Vm, realm: &mut Realm) {
     define_getter(vm, ta_proto, "byteLength", ta_byte_length);
     define_getter(vm, ta_proto, "byteOffset", ta_byte_offset);
     define_getter(vm, ta_proto, "length", ta_length);
-    let methods: [(&str, NativeFnPtr); 29] = [
+    install_getter_atom(
+        vm,
+        ta_proto,
+        Atom::from_symbol(SYMBOL_TO_STRING_TAG),
+        "get [Symbol.toStringTag]",
+        ta_to_string_tag,
+    );
+    let methods: [(&str, NativeFnPtr); 30] = [
         ("at", ta_at),
         ("set", ta_set),
         ("subarray", ta_subarray),
@@ -766,6 +616,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, realm: &mut Realm) {
         ("lastIndexOf", ta_rindex),
         ("includes", ta_includes),
         ("join", ta_join),
+        ("toLocaleString", ta_to_locale_string),
         ("map", ta_map),
         ("filter", ta_filter),
         ("reduce", ta_reduce),
@@ -787,6 +638,75 @@ pub fn install_typed_array_builtins(vm: &mut Vm, realm: &mut Realm) {
     for (name, func) in methods {
         method(vm, &mut host, ta_value, name, func);
     }
+    let values_atom = vm.atoms.intern("values");
+    if let Ok(values_fn) = get_property(vm, &mut host, ta_value, values_atom) {
+        let _ = define_data(
+            vm,
+            ta_proto,
+            Atom::from_symbol(SYMBOL_ITERATOR),
+            values_fn,
+            METHOD_FLAGS,
+        );
+    }
+    if let Some(array_proto) = vm.intrinsics.array_proto {
+        let to_string_atom = vm.atoms.intern("toString");
+        if let Ok(to_string_fn) = get_property(
+            vm,
+            &mut host,
+            Value::from_object(array_proto),
+            to_string_atom,
+        ) {
+            let _ = define_data(vm, ta_proto, to_string_atom, to_string_fn, METHOD_FLAGS);
+        }
+    }
+    let ta_ctor_atom = vm.atoms.intern("TypedArray");
+    let ta_ctor_value = vm.register_native(ta_ctor_atom, ta_intrinsic_ctor);
+    set_function_meta(vm, ta_ctor_value, "TypedArray", 0);
+    let Some(ta_ctor) = ta_ctor_value.as_object() else {
+        vm.exit_roots(base);
+        return;
+    };
+    let proto_atom = vm.atoms.intern("prototype");
+    let _ = define_data(vm, ta_ctor, proto_atom, ta_value, PropertyFlags::NONE);
+    let ctor_atom = vm.atoms.intern("constructor");
+    let _ = define_data(vm, ta_proto, ctor_atom, ta_ctor_value, METHOD_FLAGS);
+    let species_atom = Atom::from_symbol(SYMBOL_SPECIES);
+    let species_getter = vm.register_native(species_atom, ta_species_getter);
+    set_function_meta(vm, species_getter, "get [Symbol.species]", 0);
+    if let Some(object_value) = get_global(vm, "Object") {
+        let get_atom = vm.atoms.intern("get");
+        let configurable_atom = vm.atoms.intern("configurable");
+        let desc_id = fresh_object(
+            vm,
+            ObjectKind::Ordinary,
+            SlabClass::Class0,
+            ShapeId::EMPTY,
+            vm.intrinsics.object_proto,
+        );
+        let desc = Value::from_object(desc_id);
+        let _ = define_data(
+            vm,
+            desc_id,
+            get_atom,
+            species_getter,
+            PropertyFlags::DEFAULT,
+        );
+        let _ = define_data(vm, desc_id, configurable_atom, TRUE, PropertyFlags::DEFAULT);
+        let define_property_atom = vm.atoms.intern("defineProperty");
+        if let Ok(define_property) = get_property(vm, &mut host, object_value, define_property_atom)
+        {
+            let species_key = Value::from_symbol(SYMBOL_SPECIES);
+            let _ = vm.call_value(
+                define_property,
+                object_value,
+                &[ta_ctor_value, species_key, desc],
+                &mut host,
+            );
+        }
+    }
+    let _ = ta_ctor;
+    method(vm, &mut host, ta_ctor_value, "from", ta_from);
+    method(vm, &mut host, ta_ctor_value, "of", ta_of);
 
     let specs: [(&str, Kind, NativeFnPtr); 12] = [
         ("Int8Array", Kind::Int8, int8_array_ctor),
@@ -808,7 +728,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, realm: &mut Realm) {
     ];
     let mut protos = [None; 12];
     for (name, kind, func) in specs {
-        let proto = install_ta_ctor(vm, &mut host, name, kind, func, ta_proto);
+        let proto = install_ta_ctor(vm, &mut host, name, kind, func, ta_proto, ta_ctor);
         protos[kind.code() as usize] = Some(proto);
     }
 
@@ -896,7 +816,7 @@ mod tests {
              a.findLast(function(x){ return x > 2; }), \
              a.findLastIndex(function(x){ return x > 2; }), \
              a.toSorted().join('-'), a.toReversed().join('-'), a.with(1, 9).join('-'), \
-             a.keys().join(','), a.values().join(','), arr.join('.')]; v.join('|')";
+             [...a.keys()].join(','), [...a.values()].join(','), arr.join('.')]; v.join('|')";
         check(
             src,
             "6-3-9-2|5-8|16|1825|true|true|8|2|8|2|1-2-5-8|1-8-2-5|5-9-8-1|0,1,2,3|5,2,8,1|10.4.16.2",
