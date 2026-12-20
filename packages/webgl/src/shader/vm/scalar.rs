@@ -385,13 +385,16 @@ fn pow_positive_uniform_lane4(x: Lane4, y: Lane4) -> Lane4 {
     Lane4::select(x.le(zero), zero, raw)
 }
 
+/// Returns `y` when it is a finite positive exponent usable by the uniform `pow` kernels.
+#[inline(always)]
+pub(crate) fn positive_exponent(y: f32) -> Option<f32> {
+    (y.is_finite() && y > 0.0).then_some(y)
+}
+
 /// A register whose 16 lanes are all the same finite positive exponent.
 #[inline(always)]
 pub(crate) fn uniform_positive_lane16(v: Lane16) -> Option<f32> {
-    let y = v.0[0].to_f32s()[0];
-    if !(y.is_finite() && y > 0.0) {
-        return None;
-    }
+    let y = positive_exponent(v.0[0].to_f32s()[0])?;
     let splat = Lane4::splat_f32(y);
     if v.eq(Lane16([splat; 4])).mask_all() {
         Some(y)
@@ -413,106 +416,55 @@ fn atan2_quad<R: RegFile>(regs: &mut R, dst: u16, q: u8, a: Lane4, b: Lane4) {
     regs.set_q4(dst, q, a.atan2(b));
 }
 
-/// First `pow` stage in place on a `Lane16` for a uniform positive exponent:
-/// `log2(x) * y` across all four quads, sharing one set of splats.
+/// Four-quad `Lane4` access shared by the in-place and register-file uniform `pow` stages.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(never)]
-pub(crate) fn pow_log2_4quads_in_place(val: &mut Lane16, y: f32) {
-    let z = y - y;
-    let zi = (z.to_bits() & 0x7fff_ffff) as i32;
-    let bias = i32x4_splat(0x3f35_04f3_i32.wrapping_add(zi));
-    let min_pos = i32x4_splat((f32::MIN_POSITIVE.to_bits() as i32).wrapping_add(zi));
-    let mant_mask = i32x4_splat(0x007f_ffff_i32.wrapping_add(zi));
-    let one = Lane4::splat_f32(1.0 + z);
-    let c0 = Lane4::splat_f32(LOG2_C[0] + z);
-    let c1 = Lane4::splat_f32(LOG2_C[1] + z);
-    let c2 = Lane4::splat_f32(LOG2_C[2] + z);
-    let c3 = Lane4::splat_f32(LOG2_C[3] + z);
-    let c4 = Lane4::splat_f32(LOG2_C[4] + z);
-    let c5 = Lane4::splat_f32(LOG2_C[5] + z);
-    let c6 = Lane4::splat_f32(LOG2_C[6] + z);
-    let c7 = Lane4::splat_f32(LOG2_C[7] + z);
-    let c8 = Lane4::splat_f32(LOG2_C[8] + z);
-    let zero = Lane4::splat_f32(z);
-    let lo = Lane4::splat_f32(-127.0 + z);
-    let ys = Lane4::splat_f32(y);
-    let log2_one = |x: Lane4| -> Lane4 {
-        let c = Lane4(i32x4_max(x.0, min_pos));
-        let u = Lane4(i32x4_sub(c.0, bias));
-        let e = Lane4(f32x4_convert_i32x4(i32x4_shr(u.0, 23)));
-        let m = Lane4(i32x4_add(v128_and(u.0, mant_mask), bias));
-        let f = m.sub(one);
-        let f2 = f.mul(f);
-        let f4 = f2.mul(f2);
-        let p01 = c1.mul_add(f, c0);
-        let p23 = c3.mul_add(f, c2);
-        let p45 = c5.mul_add(f, c4);
-        let p67 = c7.mul_add(f, c6);
-        let p47 = f2.mul_add(p67, p45);
-        let p03 = f2.mul_add(p23, p01);
-        let p = f4.mul_add(f4.mul_add(c8, p47), p03);
-        let v = f.mul_add(p, e);
-        let nonfinite = Lane4(f32x4_ne(f32x4_sub(x.0, x.0), zero.0));
-        let raw = Lane4::select(nonfinite, x, v).mul(ys);
-        Lane4::select(x.le(zero), lo, raw)
-    };
-    val.0[0] = log2_one(val.0[0]);
-    val.0[1] = log2_one(val.0[1]);
-    val.0[2] = log2_one(val.0[2]);
-    val.0[3] = log2_one(val.0[3]);
+trait PowQuads {
+    fn load(&self, q: usize) -> Lane4;
+    fn store(&mut self, q: usize, v: Lane4);
 }
 
-/// Second `pow` stage in place on a `Lane16`: `exp2` over all four quads, sharing one set of splats.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(never)]
-pub(crate) fn pow_exp2_4quads_in_place(val: &mut Lane16, y: f32) {
-    let z = y - y;
-    let zi = (z.to_bits() & 0x7fff_ffff) as i32;
-    let lo = Lane4::splat_f32(-127.0 + z);
-    let hi = Lane4::splat_f32(128.0 + z);
-    let one = Lane4::splat_f32(1.0 + z);
-    let e0 = Lane4::splat_f32(6.931_471_8e-1 + z);
-    let e2 = Lane4::splat_f32(5.550_357e-2 + z);
-    let e3 = Lane4::splat_f32(2.402_234_8e-1 + z);
-    let e4 = Lane4::splat_f32(1.339_086_7e-3 + z);
-    let e5 = Lane4::splat_f32(9.666_374e-3 + z);
-    let exp_bias = i32x4_splat(127_i32.wrapping_add(zi));
-    let exp2_one = |v: Lane4| -> Lane4 {
-        let x = {
-            #[cfg(target_feature = "relaxed-simd")]
-            {
-                Lane4(f32x4_relaxed_max(lo.0, f32x4_relaxed_min(hi.0, v.0)))
-            }
-            #[cfg(not(target_feature = "relaxed-simd"))]
-            {
-                Lane4(f32x4_pmax(f32x4_pmin(v.0, hi.0), lo.0))
-            }
-        };
-        let n = x.round();
-        let f = x.sub(n);
-        let f2 = f.mul(f);
-        let p01 = e0.mul_add(f, one);
-        let p23 = e2.mul_add(f, e3);
-        let p45 = e4.mul_add(f, e5);
-        let p = f2.mul_add(f2.mul_add(p45, p23), p01);
-        let exp_bits = Lane4(i32x4_shl(
-            i32x4_add(trunc_i32_bounded_v128(n.0), exp_bias),
-            23,
-        ));
-        p.mul(exp_bits)
-    };
-    val.0[0] = exp2_one(val.0[0]);
-    val.0[1] = exp2_one(val.0[1]);
-    val.0[2] = exp2_one(val.0[2]);
-    val.0[3] = exp2_one(val.0[3]);
+struct LaneQuads<'a>(&'a mut Lane16);
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+impl PowQuads for LaneQuads<'_> {
+    #[inline(always)]
+    fn load(&self, q: usize) -> Lane4 {
+        self.0 .0[q]
+    }
+
+    #[inline(always)]
+    fn store(&mut self, q: usize, v: Lane4) {
+        self.0 .0[q] = v;
+    }
 }
 
-/// First `pow` stage for a uniform positive exponent: `log2(x) * y` for all four quads,
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+struct RegQuads<'a, R: RegFile> {
+    regs: &'a mut R,
+    src: u16,
+    dst: u16,
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+impl<R: RegFile> PowQuads for RegQuads<'_, R> {
+    #[inline(always)]
+    fn load(&self, q: usize) -> Lane4 {
+        self.regs.get_q4(self.src, q as u8)
+    }
+
+    #[inline(always)]
+    fn store(&mut self, q: usize, v: Lane4) {
+        self.regs.set_q4(self.dst, q as u8, v);
+    }
+}
+
+/// First `pow` stage for a uniform positive exponent: `log2(x) * y` across all four quads,
 /// folding `x <= 0` to `-127` so `exp2` returns the exact `+0.0` result without a select.
 /// Uses a runtime zero from `y - y` so Binaryen shares one splat per constant across quads.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
-pub(super) fn exec_pow_log2_4quads<R: RegFile>(regs: &mut R, dst: u16, src: u16, y: f32) {
+fn pow_log2_4quads_core<Q: PowQuads>(quads: &mut Q, y: f32) {
     let z = y - y;
     let zi = (z.to_bits() & 0x7fff_ffff) as i32;
     let bias = i32x4_splat(0x3f35_04f3_i32.wrapping_add(zi));
@@ -551,20 +503,27 @@ pub(super) fn exec_pow_log2_4quads<R: RegFile>(regs: &mut R, dst: u16, src: u16,
         let raw = Lane4::select(nonfinite, x, v).mul(ys);
         Lane4::select(x.le(zero), lo, raw)
     };
-    let l0 = log2_one(regs.get_q4(src, 0));
-    regs.set_q4(dst, 0, l0);
-    let l1 = log2_one(regs.get_q4(src, 1));
-    regs.set_q4(dst, 1, l1);
-    let l2 = log2_one(regs.get_q4(src, 2));
-    regs.set_q4(dst, 2, l2);
-    let l3 = log2_one(regs.get_q4(src, 3));
-    regs.set_q4(dst, 3, l3);
+    let l0 = log2_one(quads.load(0));
+    quads.store(0, l0);
+    let l1 = log2_one(quads.load(1));
+    quads.store(1, l1);
+    let l2 = log2_one(quads.load(2));
+    quads.store(2, l2);
+    let l3 = log2_one(quads.load(3));
+    quads.store(3, l3);
 }
 
-/// Second `pow` stage: `exp2` over all four quads of `dst`, sharing one set of splats.
+/// First `pow` stage in place on a `Lane16` for a uniform positive exponent.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(crate) fn pow_log2_4quads_in_place(val: &mut Lane16, y: f32) {
+    pow_log2_4quads_core(&mut LaneQuads(val), y);
+}
+
+/// Second `pow` stage: `exp2` over all four quads, sharing one set of splats.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
-pub(super) fn exec_pow_exp2_4quads<R: RegFile>(regs: &mut R, dst: u16, y: f32) {
+fn pow_exp2_4quads_core<Q: PowQuads>(quads: &mut Q, y: f32) {
     let z = y - y;
     let zi = (z.to_bits() & 0x7fff_ffff) as i32;
     let lo = Lane4::splat_f32(-127.0 + z);
@@ -600,14 +559,42 @@ pub(super) fn exec_pow_exp2_4quads<R: RegFile>(regs: &mut R, dst: u16, y: f32) {
         ));
         p.mul(exp_bits)
     };
-    let r0 = exp2_one(regs.get_q4(dst, 0));
-    regs.set_q4(dst, 0, r0);
-    let r1 = exp2_one(regs.get_q4(dst, 1));
-    regs.set_q4(dst, 1, r1);
-    let r2 = exp2_one(regs.get_q4(dst, 2));
-    regs.set_q4(dst, 2, r2);
-    let r3 = exp2_one(regs.get_q4(dst, 3));
-    regs.set_q4(dst, 3, r3);
+    let r0 = exp2_one(quads.load(0));
+    quads.store(0, r0);
+    let r1 = exp2_one(quads.load(1));
+    quads.store(1, r1);
+    let r2 = exp2_one(quads.load(2));
+    quads.store(2, r2);
+    let r3 = exp2_one(quads.load(3));
+    quads.store(3, r3);
+}
+
+/// Second `pow` stage in place on a `Lane16`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(crate) fn pow_exp2_4quads_in_place(val: &mut Lane16, y: f32) {
+    pow_exp2_4quads_core(&mut LaneQuads(val), y);
+}
+
+/// First `pow` stage over the four quads of one register for a uniform positive exponent.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn exec_pow_log2_4quads<R: RegFile>(regs: &mut R, dst: u16, src: u16, y: f32) {
+    pow_log2_4quads_core(&mut RegQuads { regs, src, dst }, y);
+}
+
+/// Second `pow` stage over the four quads of one register.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn exec_pow_exp2_4quads<R: RegFile>(regs: &mut R, dst: u16, y: f32) {
+    pow_exp2_4quads_core(
+        &mut RegQuads {
+            regs,
+            src: dst,
+            dst,
+        },
+        y,
+    );
 }
 
 /// Host `pow` for all four quads with a uniform positive exponent, built from `Lane4::pow`'s

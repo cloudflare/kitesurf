@@ -4,6 +4,10 @@
 
 use super::*;
 use crate::shader::ir::CmpOp;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use crate::shader::vm::{
+    positive_exponent, pow_exp2_4quads_in_place, pow_log2_4quads_in_place, uniform_positive_lane16,
+};
 use crate::texture::Fast2DUnit;
 
 const CMP_LT: u8 = CmpOp::Lt as u8;
@@ -1498,11 +1502,8 @@ pub(super) fn tape_pow(
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         let y_opt = match lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts) {
-            LaneSrc::Splat(v) => {
-                let y = v.to_f32s()[0];
-                (y > 0.0 && y.is_finite()).then_some(y)
-            }
-            LaneSrc::Lane(r) => crate::shader::vm::uniform_positive_lane16(*r),
+            LaneSrc::Splat(v) => positive_exponent(v.to_f32s()[0]),
+            LaneSrc::Lane(r) => uniform_positive_lane16(*r),
         };
         if let Some(y) = y_opt {
             match lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts) {
@@ -1511,10 +1512,9 @@ pub(super) fn tape_pow(
                     regs[dst] = Lane16([out; 4]);
                 }
                 LaneSrc::Lane(r) => {
-                    let val = *r;
-                    regs[dst] = val;
-                    crate::shader::vm::pow_log2_4quads_in_place(&mut regs[dst], y);
-                    crate::shader::vm::pow_exp2_4quads_in_place(&mut regs[dst], y);
+                    regs[dst] = *r;
+                    pow_log2_4quads_in_place(&mut regs[dst], y);
+                    pow_exp2_4quads_in_place(&mut regs[dst], y);
                 }
             }
             return;
@@ -2423,21 +2423,14 @@ pub(super) fn tape_scalar_unary(
         return false;
     }
     match op.c() {
-        EXT_FLOOR => {
-            let v = scalar_lane(op.a(), regs, mask, inputs, uniforms, consts);
-            regs[dst] = v.floor();
-            return true;
-        }
-        EXT_FRACT => {
-            let v = scalar_lane(op.a(), regs, mask, inputs, uniforms, consts);
-            regs[dst] = v.fract();
-            return true;
-        }
-        _ => {}
-    }
-    for q in 0..4 {
-        if !tape_scalar_unary_quad(regs, dst, q, op, inputs, uniforms, consts) {
-            return false;
+        EXT_FLOOR => regs[dst] = scalar_lane(op.a(), regs, mask, inputs, uniforms, consts).floor(),
+        EXT_FRACT => regs[dst] = scalar_lane(op.a(), regs, mask, inputs, uniforms, consts).fract(),
+        _ => {
+            for q in 0..4 {
+                if !tape_scalar_unary_quad(regs, dst, q, op, inputs, uniforms, consts) {
+                    return false;
+                }
+            }
         }
     }
     true
