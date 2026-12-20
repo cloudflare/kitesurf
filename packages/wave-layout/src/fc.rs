@@ -22,6 +22,8 @@ use crate::geometry::{IntrinsicSizes, PhysicalSize};
 use crate::style_extract::PositionKind;
 use crate::{BoxId, FragmentId};
 
+const MAX_FLEX_SCRATCH_DEPTH: usize = 16;
+
 /// Shared layout pass state threaded through every formatting context.
 pub struct LayoutCtx<'a> {
     pub doc: Option<&'a Document>,
@@ -31,6 +33,7 @@ pub struct LayoutCtx<'a> {
     pub cache: &'a mut LayoutCache,
     pub oof_candidates: Vec<OofCandidate>,
     pub(crate) inline_scratch: Option<Box<inline::InlineScratch>>,
+    flex_scratch_pool: Vec<flex::FlexScratch>,
 }
 
 impl<'a> LayoutCtx<'a> {
@@ -50,6 +53,21 @@ impl<'a> LayoutCtx<'a> {
             cache,
             oof_candidates: Vec::new(),
             inline_scratch: Some(Box::default()),
+            flex_scratch_pool: Vec::new(),
+        }
+    }
+
+    /// Borrow a cleared flex scratch set from the pool, or allocate a fresh one.
+    pub(crate) fn take_flex_scratch(&mut self) -> flex::FlexScratch {
+        let mut scratch = self.flex_scratch_pool.pop().unwrap_or_default();
+        scratch.clear();
+        scratch
+    }
+
+    /// Return a flex scratch set to the pool up to the depth cap.
+    pub(crate) fn return_flex_scratch(&mut self, scratch: flex::FlexScratch) {
+        if self.flex_scratch_pool.len() < MAX_FLEX_SCRATCH_DEPTH {
+            self.flex_scratch_pool.push(scratch);
         }
     }
 

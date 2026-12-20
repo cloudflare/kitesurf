@@ -82,12 +82,25 @@ fn non_negative(value: f32) -> f64 {
 
 /// Build a closed clockwise contour path for a shaped rounded rectangle.
 pub fn build_contour_path(rect: PhysicalRect, radii: [f32; 4], shape: CornerShape) -> BezPath {
+    let mut path = BezPath::new();
+    build_contour_path_into(rect, radii, shape, &mut path);
+    path
+}
+
+/// Build a closed clockwise contour path into `path`, replacing its contents.
+pub fn build_contour_path_into(
+    rect: PhysicalRect,
+    radii: [f32; 4],
+    shape: CornerShape,
+    path: &mut BezPath,
+) {
+    path.truncate(0);
     if !rect.width.is_finite()
         || !rect.height.is_finite()
         || rect.width <= 0.0
         || rect.height <= 0.0
     {
-        return BezPath::new();
+        return;
     }
     let r = clamp_radii(f64::from(rect.width), f64::from(rect.height), radii);
     let (x0, y0) = (f64::from(rect.x), f64::from(rect.y));
@@ -98,17 +111,15 @@ pub fn build_contour_path(rect: PhysicalRect, radii: [f32; 4], shape: CornerShap
     let sy = [y0 + r[0], y0, y1 - r[2], y1];
     let ex = [x0 + r[0], x1, x1 - r[2], x0];
     let ey = [y0, y0 + r[1], y1, y1 - r[3]];
-    let mut path = BezPath::new();
     path.move_to(Point::new(sx[0], sy[0]));
     for i in 0..4 {
         let outer = Point::new(ox[i], oy[i]);
         let (start, end) = (Point::new(sx[i], sy[i]), Point::new(ex[i], ey[i]));
-        append_corner(&mut path, outer, start, end, shape);
+        append_corner(path, outer, start, end, shape);
         let next = (i + 1) % 4;
         path.line_to(Point::new(sx[next], sy[next]));
     }
     path.close_path();
-    path
 }
 
 fn clamp_radii(width: f64, height: f64, radii: [f32; 4]) -> [f64; 4] {

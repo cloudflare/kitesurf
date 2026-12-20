@@ -479,6 +479,7 @@ fn length_pct(lp: &LengthPercentage) -> LengthPct {
     }
 }
 
+#[cold]
 fn calc_parts(
     calc: &style::values::computed::length_percentage::CalcLengthPercentage,
 ) -> (f32, f32) {
@@ -507,6 +508,7 @@ fn calc_parts(
 
 map_fn!(display_mode(display: StyloDisplay) -> DisplayMode; _ if display.is_list_item() => DisplayMode::ListItem, StyloDisplay::None => DisplayMode::None, StyloDisplay::Contents => DisplayMode::Contents, StyloDisplay::Block => DisplayMode::Block, StyloDisplay::Inline => DisplayMode::Inline, StyloDisplay::InlineBlock => DisplayMode::InlineBlock, StyloDisplay::Flex => DisplayMode::Flex, StyloDisplay::InlineFlex => DisplayMode::InlineFlex, StyloDisplay::Grid => DisplayMode::Grid, StyloDisplay::InlineGrid => DisplayMode::InlineGrid, StyloDisplay::Table => DisplayMode::Table, StyloDisplay::InlineTable => DisplayMode::InlineTable, StyloDisplay::TableRowGroup => DisplayMode::TableRowGroup, StyloDisplay::TableHeaderGroup => DisplayMode::TableHeaderGroup, StyloDisplay::TableFooterGroup => DisplayMode::TableFooterGroup, StyloDisplay::TableRow => DisplayMode::TableRow, StyloDisplay::TableCell => DisplayMode::TableCell, StyloDisplay::TableColumn => DisplayMode::TableColumn, StyloDisplay::TableColumnGroup => DisplayMode::TableColumnGroup, StyloDisplay::TableCaption => DisplayMode::TableCaption, StyloDisplay::FlowRoot => DisplayMode::FlowRoot, _ => display_fallback(display));
 
+#[cold]
 fn display_fallback(display: StyloDisplay) -> DisplayMode {
     match display.outside() {
         DisplayOutside::None => DisplayMode::None,
@@ -562,6 +564,7 @@ map_fn!(break_within(value: BreakWithin) -> BreakValue; BreakWithin::Auto => Bre
 map_fn!(border_width(width: &BorderSideWidth, style: BorderStyle) -> f32; _ if style.none_or_hidden() => 0.0, _ => width.0.to_f32_px());
 map_fn!(flex_wrap(value: StyloFlexWrap) -> FlexWrap; _ if value.contains(StyloFlexWrap::WRAP_REVERSE) => FlexWrap::WrapReverse, _ if value.contains(StyloFlexWrap::WRAP) => FlexWrap::Wrap, _ => FlexWrap::NoWrap);
 
+#[cold]
 fn flatten_track_list(list: &StyloTrackList) -> Vec<TrackSize> {
     const MAX_EXPANDED_TRACKS: usize = 1024;
     let mut tracks = Vec::new();
@@ -591,6 +594,7 @@ fn flatten_track_list(list: &StyloTrackList) -> Vec<TrackSize> {
 
 map_fn!(first_implicit_track(value: &ImplicitGridTracks) -> TrackSize; _ => value.0.iter().next().map(track_size).unwrap_or(TrackSize::Auto));
 
+#[cold]
 fn track_size(value: &StyloTrackSize<LengthPercentage>) -> TrackSize {
     match value {
         StyloTrackSize::Breadth(breadth) => track_breadth(breadth),
@@ -604,6 +608,7 @@ fn track_size(value: &StyloTrackSize<LengthPercentage>) -> TrackSize {
     }
 }
 
+#[cold]
 fn track_breadth(value: &TrackBreadth<LengthPercentage>) -> TrackSize {
     match value {
         TrackBreadth::Breadth(lp) => match length_pct(lp) {

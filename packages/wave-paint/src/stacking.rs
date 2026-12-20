@@ -64,15 +64,19 @@ pub fn build_stacking_plan(
         viewport_clip,
     };
     let mut plan = StackingPlan::default();
+    let mut scratch = PlanScratch::default();
     builder.emit_context(
         root,
         origin,
         None,
         PaintPhase::BackgroundAndBorders,
         &mut plan,
+        &mut scratch,
     );
     plan
 }
+
+const MAX_STACKING_SCRATCH_DEPTH: usize = 16;
 
 #[derive(Clone, Copy)]
 struct ContextItem {
@@ -92,6 +96,37 @@ struct ContextBuckets {
     foreground: Vec<ContextItem>,
     zero: Vec<ContextItem>,
     positive: Vec<ContextItem>,
+}
+
+impl ContextBuckets {
+    fn clear(&mut self) {
+        self.negative.clear();
+        self.blocks.clear();
+        self.floats.clear();
+        self.foreground.clear();
+        self.zero.clear();
+        self.positive.clear();
+    }
+}
+
+#[derive(Default)]
+struct PlanScratch {
+    pending: Vec<PendingFragment>,
+    buckets: Vec<ContextBuckets>,
+}
+
+impl PlanScratch {
+    fn take_buckets(&mut self) -> ContextBuckets {
+        let mut buckets = self.buckets.pop().unwrap_or_default();
+        buckets.clear();
+        buckets
+    }
+
+    fn return_buckets(&mut self, buckets: ContextBuckets) {
+        if self.buckets.len() < MAX_STACKING_SCRATCH_DEPTH {
+            self.buckets.push(buckets);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -116,6 +151,7 @@ impl PlanBuilder<'_> {
         clip: Option<PhysicalRect>,
         root_phase: PaintPhase,
         plan: &mut StackingPlan,
+        scratch: &mut PlanScratch,
     ) {
         let Some(fragment) = self.tree.get(id) else {
             return;
@@ -134,8 +170,9 @@ impl PlanBuilder<'_> {
                 return;
             }
         }
-        let mut buckets = ContextBuckets::default();
+        let mut buckets = scratch.take_buckets();
         let Some(first) = fragment.first_child else {
+            scratch.return_buckets(buckets);
             return;
         };
         let pending = PendingFragment {
@@ -144,8 +181,8 @@ impl PlanBuilder<'_> {
             parent_origin: origin,
             parent_clip: clip,
         };
-        self.collect_children(pending, plan, &mut buckets);
-        self.emit_buckets(plan, buckets);
+        self.collect_children(pending, plan, &mut buckets, &mut scratch.pending);
+        self.emit_buckets(plan, buckets, scratch);
     }
 
     fn collect_children(
@@ -153,15 +190,17 @@ impl PlanBuilder<'_> {
         first: PendingFragment,
         plan: &mut StackingPlan,
         buckets: &mut ContextBuckets,
+        pending_stack: &mut Vec<PendingFragment>,
     ) {
-        let mut stack = vec![first];
-        while let Some(pending) = stack.pop() {
+        pending_stack.clear();
+        pending_stack.push(first);
+        while let Some(pending) = pending_stack.pop() {
             let Some(child) = self.tree.get(pending.id) else {
                 continue;
             };
             let (origin, clip) = self.child_state(&pending, child);
             if let Some(sibling) = child.next_sibling {
-                stack.push(PendingFragment {
+                pending_stack.push(PendingFragment {
                     id: sibling,
                     parent_id: pending.parent_id,
                     parent_origin: pending.parent_origin,
@@ -174,7 +213,7 @@ impl PlanBuilder<'_> {
             let Some(first_child) = child.first_child else {
                 continue;
             };
-            stack.push(PendingFragment {
+            pending_stack.push(PendingFragment {
                 id: first_child,
                 parent_id: pending.id,
                 parent_origin: origin,
@@ -249,21 +288,32 @@ impl PlanBuilder<'_> {
         true
     }
 
-    fn emit_buckets(&self, plan: &mut StackingPlan, mut buckets: ContextBuckets) {
+    fn emit_buckets(
+        &self,
+        plan: &mut StackingPlan,
+        mut buckets: ContextBuckets,
+        scratch: &mut PlanScratch,
+    ) {
         buckets.negative.sort_by_key(|item| item.z_index);
-        self.emit_items(plan, buckets.negative);
-        self.emit_items(plan, buckets.blocks);
-        self.emit_items(plan, buckets.floats);
-        self.emit_items(plan, buckets.foreground);
-        self.emit_items(plan, buckets.zero);
+        self.emit_items(plan, &mut buckets.negative, scratch);
+        self.emit_items(plan, &mut buckets.blocks, scratch);
+        self.emit_items(plan, &mut buckets.floats, scratch);
+        self.emit_items(plan, &mut buckets.foreground, scratch);
+        self.emit_items(plan, &mut buckets.zero, scratch);
         buckets.positive.sort_by_key(|item| item.z_index);
-        self.emit_items(plan, buckets.positive);
+        self.emit_items(plan, &mut buckets.positive, scratch);
+        scratch.return_buckets(buckets);
     }
 
-    fn emit_items(&self, plan: &mut StackingPlan, items: Vec<ContextItem>) {
-        for item in items {
+    fn emit_items(
+        &self,
+        plan: &mut StackingPlan,
+        items: &mut Vec<ContextItem>,
+        scratch: &mut PlanScratch,
+    ) {
+        for item in items.iter().copied() {
             if item.is_stacking_context {
-                self.emit_context(item.id, item.origin, item.clip, item.phase, plan);
+                self.emit_context(item.id, item.origin, item.clip, item.phase, plan, scratch);
             } else {
                 plan.entries.push(PaintEntry {
                     fragment_id: item.id,
@@ -274,6 +324,7 @@ impl PlanBuilder<'_> {
                 });
             }
         }
+        items.clear();
     }
 }
 

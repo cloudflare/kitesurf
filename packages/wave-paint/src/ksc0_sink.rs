@@ -78,6 +78,7 @@ pub struct Ksc0Sink {
     layer_depth: i32,
     emit_parts: bool,
     transform_stack: Vec<[f64; 6]>,
+    path_scratch: BezPath,
     last_emitted_transform: Option<[f32; 6]>,
     last_solid_paint: Option<Rgba8>,
 }
@@ -97,6 +98,7 @@ impl Ksc0Sink {
             layer_depth: 0,
             emit_parts,
             transform_stack: Vec::with_capacity(8),
+            path_scratch: BezPath::new(),
             last_emitted_transform: None,
             last_solid_paint: None,
         };
@@ -122,6 +124,7 @@ impl Ksc0Sink {
         self.layer_depth = 0;
         self.emit_parts = emit_parts;
         self.transform_stack.clear();
+        self.path_scratch.truncate(0);
         self.last_emitted_transform = None;
         self.last_solid_paint = None;
         self.init_buffer();
@@ -264,52 +267,30 @@ impl Ksc0Sink {
         }
     }
 
-    fn write_path(&mut self, path: &BezPath) {
-        self.buf.push(PATH_PREC_F32);
-        for el in path.elements() {
-            match *el {
-                PathEl::MoveTo(p) => {
-                    self.buf.push(PATH_MOVE);
-                    self.push_f32(p.x as f32);
-                    self.push_f32(p.y as f32);
-                }
-                PathEl::LineTo(p) => {
-                    self.buf.push(PATH_LINE);
-                    self.push_f32(p.x as f32);
-                    self.push_f32(p.y as f32);
-                }
-                PathEl::QuadTo(p1, p2) => {
-                    self.buf.push(PATH_QUAD);
-                    self.push_f32(p1.x as f32);
-                    self.push_f32(p1.y as f32);
-                    self.push_f32(p2.x as f32);
-                    self.push_f32(p2.y as f32);
-                }
-                PathEl::CurveTo(p1, p2, p3) => {
-                    self.buf.push(PATH_CURVE);
-                    self.push_f32(p1.x as f32);
-                    self.push_f32(p1.y as f32);
-                    self.push_f32(p2.x as f32);
-                    self.push_f32(p2.y as f32);
-                    self.push_f32(p3.x as f32);
-                    self.push_f32(p3.y as f32);
-                }
-                PathEl::ClosePath => self.buf.push(PATH_CLOSE),
-            }
-        }
-        self.buf.push(PATH_END);
+    fn begin_fill(&mut self, color: Rgba8) {
+        let m = self.current_transform();
+        self.buf.push(TAG_FILL);
+        self.buf.push(0);
+        self.write_transform(m);
+        self.buf.push(0);
+        self.write_solid_paint(color);
+    }
+
+    fn write_rounded_path(&mut self, rect: PhysicalRect, radii: [f32; 4]) {
+        crate::borders_shadows::build_contour_path_into(
+            rect,
+            radii,
+            crate::borders_shadows::CornerShape::Round,
+            &mut self.path_scratch,
+        );
     }
 
     fn write_clip_shape(&mut self, clip: ClipShape) {
         match clip {
             ClipShape::Rect(rect) => self.write_rect(rect),
             ClipShape::RoundedRect { rect, radii } => {
-                let path = crate::borders_shadows::build_contour_path(
-                    rect,
-                    radii,
-                    crate::borders_shadows::CornerShape::Round,
-                );
-                self.write_path(&path);
+                self.write_rounded_path(rect, radii);
+                write_path(&mut self.buf, &self.path_scratch);
             }
         }
     }
@@ -445,12 +426,10 @@ impl PaintSink for Ksc0Sink {
             self.fill_rect(rect, color);
             return;
         }
-        let path = crate::borders_shadows::build_contour_path(
-            rect,
-            radii,
-            crate::borders_shadows::CornerShape::Round,
-        );
-        self.fill_path(&path, color);
+        self.write_rounded_path(rect, radii);
+        self.begin_fill(color);
+        write_path(&mut self.buf, &self.path_scratch);
+        self.op_count = self.op_count.saturating_add(1);
     }
 
     fn stroke_rect(&mut self, rect: PhysicalRect, width: f32, color: Rgba8) {
@@ -470,13 +449,8 @@ impl PaintSink for Ksc0Sink {
     }
 
     fn fill_path(&mut self, path: &BezPath, color: Rgba8) {
-        let m = self.current_transform();
-        self.buf.push(TAG_FILL);
-        self.buf.push(0);
-        self.write_transform(m);
-        self.buf.push(0);
-        self.write_solid_paint(color);
-        self.write_path(path);
+        self.begin_fill(color);
+        write_path(&mut self.buf, path);
         self.op_count = self.op_count.saturating_add(1);
     }
 
@@ -640,6 +614,42 @@ fn fits_q3(value: f32) -> bool {
 #[inline]
 fn to_q3(value: f32) -> i16 {
     (value * Q3_SCALE).round() as i16
+}
+
+fn write_path(buf: &mut Vec<u8>, path: &BezPath) {
+    buf.push(PATH_PREC_F32);
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                buf.push(PATH_MOVE);
+                buf.extend_from_slice(&(p.x as f32).to_le_bytes());
+                buf.extend_from_slice(&(p.y as f32).to_le_bytes());
+            }
+            PathEl::LineTo(p) => {
+                buf.push(PATH_LINE);
+                buf.extend_from_slice(&(p.x as f32).to_le_bytes());
+                buf.extend_from_slice(&(p.y as f32).to_le_bytes());
+            }
+            PathEl::QuadTo(p1, p2) => {
+                buf.push(PATH_QUAD);
+                buf.extend_from_slice(&(p1.x as f32).to_le_bytes());
+                buf.extend_from_slice(&(p1.y as f32).to_le_bytes());
+                buf.extend_from_slice(&(p2.x as f32).to_le_bytes());
+                buf.extend_from_slice(&(p2.y as f32).to_le_bytes());
+            }
+            PathEl::CurveTo(p1, p2, p3) => {
+                buf.push(PATH_CURVE);
+                buf.extend_from_slice(&(p1.x as f32).to_le_bytes());
+                buf.extend_from_slice(&(p1.y as f32).to_le_bytes());
+                buf.extend_from_slice(&(p2.x as f32).to_le_bytes());
+                buf.extend_from_slice(&(p2.y as f32).to_le_bytes());
+                buf.extend_from_slice(&(p3.x as f32).to_le_bytes());
+                buf.extend_from_slice(&(p3.y as f32).to_le_bytes());
+            }
+            PathEl::ClosePath => buf.push(PATH_CLOSE),
+        }
+    }
+    buf.push(PATH_END);
 }
 
 fn multiply_affine(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {

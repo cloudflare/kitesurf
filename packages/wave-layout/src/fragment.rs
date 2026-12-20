@@ -376,6 +376,7 @@ pub struct FragmentInit {
 }
 
 impl FragmentInit {
+    #[inline]
     pub fn new(box_id: BoxId, node_id: Option<NodeId>, border_rect: PhysicalRect) -> Self {
         Self {
             box_id,
@@ -397,62 +398,74 @@ impl FragmentInit {
         }
     }
 
+    #[inline]
     pub fn padding(mut self, value: PhysicalEdges) -> Self {
         self.padding = value;
         self
     }
 
+    #[inline]
     pub fn border(mut self, value: PhysicalEdges) -> Self {
         self.border = value;
         self
     }
 
+    #[inline]
     pub fn margin(mut self, value: PhysicalEdges) -> Self {
         self.margin = value;
         self
     }
 
+    #[inline]
     pub fn ink_overflow(mut self, value: PhysicalRect) -> Self {
         self.ink_overflow = Some(value);
         self
     }
 
+    #[inline]
     pub fn scroll_overflow(mut self, value: PhysicalSize) -> Self {
         self.scroll_overflow = Some(value);
         self
     }
 
+    #[inline]
     pub fn baselines(mut self, first: Option<f32>, last: Option<f32>) -> Self {
         self.first_baseline = first;
         self.last_baseline = last;
         self
     }
 
+    #[inline]
     pub fn z_index(mut self, value: Option<i32>) -> Self {
         self.z_index = value;
         self
     }
 
+    #[inline]
     pub fn stacking_context(mut self, value: bool) -> Self {
         self.is_stacking_context = value;
         self
     }
 
+    #[inline]
     pub fn positioned(mut self, value: bool) -> Self {
         self.is_positioned = value;
         self
     }
 
+    #[inline]
     pub fn float(mut self, value: bool) -> Self {
         self.is_float = value;
         self
     }
 
+    #[inline]
     pub fn clips_overflow(mut self, value: bool) -> Self {
         self.clips_overflow = value;
         self
     }
 
+    #[inline]
     pub fn payload(mut self, value: FragmentPayload) -> Self {
         self.payload = value;
         self
@@ -507,6 +520,7 @@ impl FragmentTree {
     pub fn clear(&mut self) {
         *self = Self::default();
     }
+    #[inline]
     pub fn alloc_fragment(&mut self, init: FragmentInit) -> FragmentId {
         let mut fragment = Fragment::new(init.box_id, init.node_id, init.border_rect);
         fragment.set_first_baseline(init.first_baseline);
@@ -724,9 +738,11 @@ impl FragmentTree {
             parent_fragment.last_child = Some(child);
         }
     }
+    #[inline]
     pub fn get(&self, id: FragmentId) -> Option<&Fragment> {
         self.fragments.get(id.index())
     }
+    #[inline]
     pub fn get_mut(&mut self, id: FragmentId) -> Option<&mut Fragment> {
         self.fragments.get_mut(id.index())
     }

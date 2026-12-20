@@ -8,8 +8,8 @@ mod inner {
 use wave_dom::flat_tree::for_each_flat_child;
 use wave_dom::NodeKind;
 use wave_text::bidi_segment::{
-    collapse_whitespace_into, line_break_opportunities_into, next_tab_stop, resolve_bidi_runs_into,
-    visual_reorder_levels_into, BidiRun, BreakOpportunity,
+    collapse_whitespace_into_ascii_flag, line_break_opportunities_known_ascii, next_tab_stop,
+    resolve_bidi_runs_known_ascii, visual_reorder_levels_into, BidiRun, BreakOpportunity,
 };
 use wave_text::fonts::{FontId, FontStyle, GenericFamily};
 use wave_text::shape::{ShapedBuffer, ShapedGlyph, ShapedRun, ShapeRunParams};
@@ -89,7 +89,7 @@ struct Edge {
     break_after: bool,
 }
 #[derive(Clone, Copy)]
-struct RawText { node_id: Option<NodeId>, start: u32, len: u32, style_id: StyleId }
+struct RawText { node_id: Option<NodeId>, start: u32, len: u32, style_id: StyleId, is_ascii: bool }
 #[derive(Clone, Copy)]
 enum Raw { Text(RawText), Edge(Edge, bool), Atomic(BoxId), Oof(BoxId, bool) }
 #[derive(Clone, Copy)]
@@ -442,12 +442,11 @@ fn push_collapsed_text(
     prior_space: &mut bool,
 ) {
     let start = s.collapsed_buf.len();
-    let bidi_only = collapse_whitespace_into(
+    let (bidi_only, is_ascii) = collapse_whitespace_into_ascii_flag(
         raw_text,
         node_style.white_space,
         !*seen || *prior_space,
         &mut s.collapsed_buf,
-        None,
     );
     let end = s.collapsed_buf.len();
     let len = end - start;
@@ -459,6 +458,7 @@ fn push_collapsed_text(
             start: u32::try_from(start).unwrap_or(u32::MAX),
             len: u32::try_from(len).unwrap_or(u32::MAX),
             style_id,
+            is_ascii,
         }));
     } else {
         s.collapsed_buf.truncate(start);
@@ -582,7 +582,7 @@ fn shape_text(
     let source_start = text.start as usize;
     let source_end = source_start + text.len as usize;
     let source = &s.collapsed_buf[source_start..source_end];
-    let ascii_font = if !fonts.is_empty() && source.is_ascii() {
+    let ascii_font = if !fonts.is_empty() && text.is_ascii {
         let font = fonts.resolve(&[], GenericFamily::SansSerif, 400.0, FontStyle::Normal, source.chars().next());
         let fid = font.map_or(0, FontId::index);
         let (bytes, face) = font.and_then(|id| fonts.font_data(id)).unwrap_or((&[], 0));
@@ -590,10 +590,10 @@ fn shape_text(
     } else {
         None
     };
-    resolve_bidi_runs_into(source, style.direction == Direction::Rtl, &mut s.bidi);
-    line_break_opportunities_into(source, &mut s.breaks);
+    resolve_bidi_runs_known_ascii(source, style.direction == Direction::Rtl, text.is_ascii, &mut s.bidi);
+    line_break_opportunities_known_ascii(source, text.is_ascii, &mut s.breaks);
     let final_mandatory = source.as_bytes().last().is_some_and(|&b| b == b'\n')
-        || (!source.is_ascii() && source.chars().next_back().is_some_and(mandatory_char));
+        || (!text.is_ascii && source.chars().next_back().is_some_and(mandatory_char));
     s.breaks.push(BreakOpportunity {
         byte_offset: u32::try_from(source.len()).unwrap_or(u32::MAX),
         mandatory: final_mandatory,
