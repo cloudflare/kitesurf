@@ -1,0 +1,649 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Single-pass lexer to bytecode compiler for straightforward scripts.
+//! Emits registers directly without an AST; bails cleanly to the AST compiler.
+
+pub(super) mod assign;
+pub(super) mod class;
+pub(super) mod emit;
+pub(super) mod expr;
+pub(super) mod func;
+pub(super) mod lexer;
+pub(super) mod literals;
+pub(super) mod ops;
+pub(super) mod primary;
+mod reject;
+pub(super) mod stmt;
+#[cfg(test)]
+mod tests;
+
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+use crate::atom::{Atom, AtomTable};
+use crate::compiler::bytecode::*;
+use crate::compiler::emit::FuncCtx;
+use crate::compiler::scope::{Binding, BindingKind, Resolved, ScopeFrame};
+use crate::error::{JsError, Span};
+use crate::heap::Heap;
+use crate::value::ChunkId;
+
+use lexer::{IdentCache, Kw, Lexer, P, Tk, Token};
+
+/// Internal bailout marker; any failure re-runs the full AST pipeline.
+pub(super) type R<T> = Result<T, ()>;
+
+/// Compiles a sloppy script with the single-pass fast path, or returns `None`.
+pub fn try_compile_script_single_pass(
+    source: &str,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+) -> Option<Result<ChunkId, JsError>> {
+    if source.len() >= 4096 && reject::fast_reject(source) {
+        return None;
+    }
+    let mut compiler = SinglePass::new(source, heap, atoms, chunks).ok()?;
+    match compiler.compile_script() {
+        Ok(id) => Some(Ok(id)),
+        Err(()) => None,
+    }
+}
+
+/// Lexer, frame stack, scope resolution, and unresolved-name tracking.
+pub(super) struct SinglePass<'a> {
+    pub heap: &'a mut Heap,
+    pub atoms: &'a mut AtomTable,
+    pub chunks: &'a mut ChunkArena,
+    base_chunk: u32,
+    pub built: Vec<ChunkBody>,
+    pub lex: Lexer<'a>,
+    pub cur: Token,
+    peeked: Option<Token>,
+    ident_cache: IdentCache,
+    scratch_jump: Vec<bool>,
+    pub funcs: Vec<FuncCtx>,
+    pub cur_func: usize,
+    pub next_binding_id: u32,
+    pub atom_this: Atom,
+    pub atom_eval: Atom,
+    pub atom_arguments: Atom,
+    pub atom_prototype: Atom,
+    unresolved: Vec<Vec<SmallVec<[Atom; 8]>>>,
+    pub strict: bool,
+    cond_target: Option<usize>,
+    cond_top: bool,
+    cond_jumped: bool,
+    ternary_labels: Option<(usize, usize)>,
+    pending_dst: Option<u8>,
+    fresh_dst: Option<u8>,
+    dst_stack: Vec<Option<u8>>,
+    fresh_stack: Vec<Option<u8>>,
+    const_values: FxHashMap<u32, ops::CV>,
+}
+
+impl<'a> SinglePass<'a> {
+    fn new(
+        source: &'a str,
+        heap: &'a mut Heap,
+        atoms: &'a mut AtomTable,
+        chunks: &'a mut ChunkArena,
+    ) -> R<Self> {
+        let atom_this = atoms.intern("this");
+        let atom_eval = atoms.intern("eval");
+        let atom_arguments = atoms.intern("arguments");
+        let atom_prototype = atoms.intern("prototype");
+        let mut ident_cache = IdentCache::new();
+        let mut lex = Lexer::new(source);
+        let cur = lex.lex(atoms, &mut ident_cache)?;
+        let base_chunk = chunks.len() as u32;
+        let built_cap = (source.len() / 96).clamp(8, 4096);
+        Ok(Self {
+            heap,
+            atoms,
+            chunks,
+            base_chunk,
+            built: Vec::with_capacity(built_cap),
+            lex,
+            cur,
+            peeked: None,
+            ident_cache,
+            scratch_jump: Vec::new(),
+            funcs: Vec::new(),
+            cur_func: 0,
+            next_binding_id: 1,
+            atom_this,
+            atom_eval,
+            atom_arguments,
+            atom_prototype,
+            unresolved: Vec::new(),
+            strict: false,
+            cond_target: None,
+            cond_top: false,
+            cond_jumped: false,
+            ternary_labels: None,
+            pending_dst: None,
+            fresh_dst: None,
+            dst_stack: Vec::new(),
+            fresh_stack: Vec::new(),
+            const_values: FxHashMap::default(),
+        })
+    }
+
+    fn compile_script(&mut self) -> R<ChunkId> {
+        let root = self.compile_root_script()?;
+        for body in self.built.drain(..) {
+            self.chunks.push(body);
+        }
+        Ok(root)
+    }
+
+    pub(super) fn checkpoint(&self) -> (Lexer<'a>, Token, Option<Token>) {
+        (self.lex.clone(), self.cur, self.peeked)
+    }
+
+    pub(super) fn restore(&mut self, cp: (Lexer<'a>, Token, Option<Token>)) {
+        self.lex = cp.0;
+        self.cur = cp.1;
+        self.peeked = cp.2;
+    }
+
+    pub(super) fn bump(&mut self) -> R<Token> {
+        let next = match self.peeked.take() {
+            Some(tok) => tok,
+            None => {
+                let cache = &mut self.ident_cache;
+                self.lex.lex(self.atoms, cache)?
+            }
+        };
+        let prev = self.cur;
+        self.cur = next;
+        Ok(prev)
+    }
+
+    pub(super) fn peek(&mut self) -> R<Token> {
+        if self.peeked.is_none() {
+            let cache = &mut self.ident_cache;
+            self.peeked = Some(self.lex.lex(self.atoms, cache)?);
+        }
+        self.peeked.ok_or(())
+    }
+
+    pub(super) fn relex_regex(&mut self) -> R<()> {
+        if self.peeked.is_some() {
+            return Err(());
+        }
+        let start = self.cur.start as usize;
+        self.cur = self.lex.relex_regex(start)?;
+        Ok(())
+    }
+
+    pub(super) fn at_eof(&self) -> bool {
+        matches!(self.cur.kind, Tk::Eof)
+    }
+
+    pub(super) fn at_p(&self, p: P) -> bool {
+        matches!(self.cur.kind, Tk::Punct(q) if q == p)
+    }
+
+    pub(super) fn at_kw(&self, kw: Kw) -> bool {
+        matches!(self.cur.kind, Tk::Keyword(k) if k == kw)
+    }
+
+    pub(super) fn at_ident(&self) -> bool {
+        matches!(self.cur.kind, Tk::Ident(_))
+    }
+
+    pub(super) fn ident_atom(&self) -> Option<Atom> {
+        match self.cur.kind {
+            Tk::Ident(atom) => Some(atom),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_ident_named(&self, atom: Atom, name: &str) -> bool {
+        self.atoms.resolve(atom) == Some(name)
+    }
+
+    pub(super) fn eat_p(&mut self, p: P) -> R<bool> {
+        if self.at_p(p) {
+            self.bump()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub(super) fn expect_p(&mut self, p: P) -> R<Span> {
+        let span = self.cur_span();
+        if !self.at_p(p) {
+            return Err(());
+        }
+        self.bump()?;
+        Ok(span)
+    }
+
+    pub(super) fn expect_kw(&mut self, kw: Kw) -> R<Span> {
+        let span = self.cur_span();
+        if !self.at_kw(kw) {
+            return Err(());
+        }
+        self.bump()?;
+        Ok(span)
+    }
+
+    pub(super) fn expect_ident(&mut self) -> R<(Atom, Span)> {
+        let Some(atom) = self.ident_atom() else {
+            return Err(());
+        };
+        let span = self.cur_span();
+        self.bump()?;
+        Ok((atom, span))
+    }
+
+    pub(super) fn cur_span(&self) -> Span {
+        Span::new(self.cur.start, self.cur.end)
+    }
+
+    fn new_frame(parent: Option<usize>, strict: bool, name: Atom) -> FuncCtx {
+        FuncCtx {
+            parent,
+            strict,
+            code: Vec::with_capacity(24),
+            spans: Vec::with_capacity(24),
+            consts: Vec::new(),
+            const_map: FxHashMap::default(),
+            chunk_atoms: Vec::new(),
+            atom_map: FxHashMap::default(),
+            ics: Vec::new(),
+            upvalues: Vec::new(),
+            upvalue_cache: Vec::new(),
+            handlers_pending: Vec::new(),
+            child_chunks: Vec::new(),
+            labels: SmallVec::new(),
+            fixups: SmallVec::new(),
+            locals_next: 1,
+            temp_live: 0,
+            max_regs: 1,
+            scopes: SmallVec::new(),
+            func_scope: 0,
+            used_scratch: false,
+            name,
+            flags: 0,
+            param_count: 0,
+            source_span: Span::default(),
+            expected_slots: 0,
+            ctor_samples: 0,
+            break_stack: SmallVec::new(),
+            const_regs: FxHashMap::default(),
+            const_scan_done: false,
+        }
+    }
+
+    pub(super) fn push_func(&mut self, parent: Option<usize>, strict: bool, name: Atom) {
+        let index = self.funcs.len();
+        self.funcs.push(Self::new_frame(parent, strict, name));
+        self.unresolved.push(Vec::new());
+        self.dst_stack.push(self.pending_dst.take());
+        self.fresh_stack.push(self.fresh_dst.take());
+        self.cur_func = index;
+    }
+
+    pub(super) fn enter_scope(&mut self, start_reg: u8) -> usize {
+        let f = &mut self.funcs[self.cur_func];
+        f.scopes.push(ScopeFrame::new(start_reg));
+        let idx = f.scopes.len() - 1;
+        if let Some(list) = self.unresolved.last_mut() {
+            list.push(SmallVec::new());
+        }
+        idx
+    }
+
+    pub(super) fn exit_scope(&mut self) {
+        self.funcs[self.cur_func].scopes.pop();
+        if let Some(list) = self.unresolved.last_mut() {
+            list.pop();
+        }
+    }
+
+    fn alloc_binding_id(&mut self) -> u32 {
+        let id = self.next_binding_id;
+        self.next_binding_id = self.next_binding_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn note_unresolved(&mut self, atom: Atom) {
+        let mut func = Some(self.cur_func);
+        while let Some(idx) = func {
+            if let Some(scopes) = self.unresolved.get_mut(idx) {
+                for list in scopes.iter_mut() {
+                    if !list.contains(&atom) {
+                        list.push(atom);
+                    }
+                }
+            }
+            func = self.funcs.get(idx).and_then(|f| f.parent);
+        }
+    }
+
+    pub(super) fn check_decl_conflict(
+        &self,
+        func_idx: usize,
+        scope_idx: usize,
+        atom: Atom,
+    ) -> R<()> {
+        let list = self
+            .unresolved
+            .get(func_idx)
+            .and_then(|scopes| scopes.get(scope_idx))
+            .ok_or(())?;
+        if list.contains(&atom) {
+            return Err(());
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_new_binding(
+        &mut self,
+        func_idx: usize,
+        scope_idx: usize,
+        atom: Atom,
+        kind: BindingKind,
+        reg: u8,
+        init_pos: u32,
+        needs_tdz: bool,
+        global: bool,
+    ) -> R<u32> {
+        self.check_decl_conflict(func_idx, scope_idx, atom)?;
+        let id = self.alloc_binding_id();
+        let binding = Binding {
+            atom,
+            reg,
+            id,
+            owner: func_idx,
+            kind,
+            global,
+            init_pos,
+            needs_tdz,
+            captured: false,
+        };
+        let frame = self
+            .funcs
+            .get_mut(func_idx)
+            .and_then(|f| f.scopes.get_mut(scope_idx))
+            .ok_or(())?;
+        frame.push_binding(binding);
+        Ok(id)
+    }
+
+    pub(super) fn set_binding_init_pos(&mut self, atom: Atom, init_pos: u32) {
+        let func_idx = self.cur_func;
+        if let Some(frame) = self.funcs[func_idx].scopes.last_mut()
+            && let Some(binding) = frame.bindings.iter_mut().rev().find(|b| b.atom == atom)
+        {
+            binding.init_pos = init_pos;
+        }
+    }
+
+    fn find_in_func(&self, func_idx: usize, atom: Atom) -> Option<Binding> {
+        let ctx = self.funcs.get(func_idx)?;
+        for frame in ctx.scopes.iter().rev() {
+            if let Some(binding) = frame.find(atom) {
+                return Some(binding);
+            }
+        }
+        None
+    }
+
+    pub(super) fn local_binding(&self, atom: Atom) -> Option<Binding> {
+        self.find_in_func(self.cur_func, atom)
+    }
+
+    pub(super) fn is_script_top(&self) -> bool {
+        let ctx = self.ctx();
+        ctx.parent.is_none() && ctx.scopes.len() == 1
+    }
+
+    fn mark_captured(&mut self, owner: usize, id: u32) {
+        if let Some(ctx) = self.funcs.get_mut(owner) {
+            for frame in ctx.scopes.iter_mut().rev() {
+                if let Some(binding) = frame.bindings.iter_mut().find(|b| b.id == id) {
+                    binding.captured = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn ensure_upvalue(
+        &mut self,
+        func_idx: usize,
+        owner: usize,
+        binding_id: u32,
+        reg: u8,
+    ) -> R<u16> {
+        if let Some(ctx) = self.funcs.get(func_idx)
+            && let Some(&(_, idx)) = ctx.upvalue_cache.iter().find(|(id, _)| *id == binding_id)
+        {
+            return Ok(idx);
+        }
+        let parent = self
+            .funcs
+            .get(func_idx)
+            .and_then(|ctx| ctx.parent)
+            .ok_or(())?;
+        let desc = if parent == owner {
+            self.mark_captured(owner, binding_id);
+            UpvalueDesc {
+                is_local: true,
+                index: u16::from(reg),
+            }
+        } else {
+            let parent_slot = self.ensure_upvalue(parent, owner, binding_id, reg)?;
+            UpvalueDesc {
+                is_local: false,
+                index: parent_slot,
+            }
+        };
+        let ctx = self.funcs.get_mut(func_idx).ok_or(())?;
+        if ctx.upvalues.len() >= u16::MAX as usize {
+            return Err(());
+        }
+        let idx = ctx.upvalues.len() as u16;
+        ctx.upvalues.push(desc);
+        ctx.upvalue_cache.push((binding_id, idx));
+        Ok(idx)
+    }
+
+    /// Resolves an identifier; bails on TDZ and late-declaration hazards.
+    pub(super) fn resolve_name(&mut self, atom: Atom, at: u32) -> R<Resolved> {
+        Ok(self.resolve_name_parts(atom, at)?.0)
+    }
+
+    pub(super) fn resolve_name_parts(&mut self, atom: Atom, at: u32) -> R<(Resolved, bool, u32)> {
+        if let Some(binding) = self.find_in_func(self.cur_func, atom) {
+            if binding.global {
+                return Ok((Resolved::Global, false, 0));
+            }
+            if binding.kind.is_lexical() && binding.init_pos != 0 && at < binding.init_pos {
+                return Err(());
+            }
+            return Ok((
+                Resolved::Local {
+                    reg: binding.reg,
+                    kind: binding.kind,
+                    init_pos: binding.init_pos,
+                    needs_tdz: false,
+                },
+                binding.captured,
+                binding.id,
+            ));
+        }
+        let mut parent = self.funcs.get(self.cur_func).and_then(|ctx| ctx.parent);
+        while let Some(owner) = parent {
+            if let Some(binding) = self.find_in_func(owner, atom) {
+                if binding.global {
+                    return Ok((Resolved::Global, false, 0));
+                }
+                if binding.kind.is_lexical() && binding.init_pos != 0 && at < binding.init_pos {
+                    return Err(());
+                }
+                let index =
+                    self.ensure_upvalue(self.cur_func, binding.owner, binding.id, binding.reg)?;
+                return Ok((
+                    Resolved::Upval {
+                        index,
+                        kind: binding.kind,
+                        init_pos: binding.init_pos,
+                        needs_tdz: false,
+                    },
+                    false,
+                    binding.id,
+                ));
+            }
+            parent = self.funcs.get(owner).and_then(|ctx| ctx.parent);
+        }
+        self.note_unresolved(atom);
+        Ok((Resolved::Global, false, 0))
+    }
+
+    pub(super) fn start_function(
+        &mut self,
+        parent: usize,
+        strict: bool,
+        arrow: bool,
+        name: Atom,
+        flags: u16,
+        span: Span,
+    ) -> R<()> {
+        self.push_func(Some(parent), strict, name);
+        let mut flags = flags;
+        if strict {
+            flags |= ChunkFlags::STRICT;
+        }
+        if arrow {
+            flags |= ChunkFlags::ARROW;
+        }
+        self.ctx_mut().flags = flags;
+        self.ctx_mut().source_span = span;
+        let scope_idx = self.enter_scope(0);
+        self.ctx_mut().func_scope = scope_idx;
+        if !arrow {
+            let atom_this = self.atom_this;
+            self.bind_new_binding(
+                self.cur_func,
+                scope_idx,
+                atom_this,
+                BindingKind::Param,
+                0,
+                0,
+                false,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn add_param(&mut self, atom: Atom) -> R<u8> {
+        if self.local_binding(atom).is_some() || atom == self.atom_arguments {
+            return Err(());
+        }
+        let reg = self.alloc_hidden_local()?;
+        let scope_idx = self.ctx().func_scope;
+        let func_idx = self.cur_func;
+        self.bind_new_binding(
+            func_idx,
+            scope_idx,
+            atom,
+            BindingKind::Param,
+            reg,
+            0,
+            false,
+            false,
+        )?;
+        self.ctx_mut().param_count += 1;
+        if self.ctx().param_count > 254 {
+            return Err(());
+        }
+        Ok(reg)
+    }
+
+    pub(super) fn finish_function(&mut self, parent: usize) -> R<ChunkId> {
+        let id = self.finalize_frame()?;
+        if self.cur_func != parent {
+            return Err(());
+        }
+        Ok(id)
+    }
+
+    pub(super) fn finish_block_function(&mut self, parent: usize, terminated: bool) -> R<ChunkId> {
+        if !terminated {
+            let mark = self.temp_mark();
+            let dst = self.alloc_temp()?;
+            self.emit_undefined(dst, Span::default());
+            self.emit_abx(Opcode::Return, dst, 0, Span::default());
+            self.free_temps(mark);
+        }
+        self.finish_function(parent)
+    }
+
+    pub(super) fn finalize_frame(&mut self) -> R<ChunkId> {
+        let mut f = self.funcs.pop().ok_or(())?;
+        self.unresolved.pop();
+        self.cur_func = f.parent.unwrap_or(0);
+        self.pending_dst = self.dst_stack.pop().unwrap_or(None);
+        self.fresh_dst = self.fresh_stack.pop().unwrap_or(None);
+        crate::compiler::resolve_jumps(&mut f).map_err(|_| ())?;
+        let max_regs = if f.used_scratch {
+            f.max_regs.max(256)
+        } else {
+            f.max_regs.max(1)
+        };
+        let mut body = ChunkBody {
+            name: f.name,
+            flags: ChunkFlags(f.flags),
+            param_count: f.param_count,
+            max_regs,
+            code: f.code,
+            consts: f.consts,
+            atoms: f.chunk_atoms,
+            ics: f.ics,
+            pics: Vec::new(),
+            upvalues: f.upvalues,
+            handlers: Vec::new(),
+            child_chunks: f.child_chunks,
+            spans: f.spans,
+            source_span: f.source_span,
+            expected_slots: f.expected_slots,
+            ctor_samples: f.ctor_samples,
+        };
+        super::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
+        super::verify::verify_chunk_inner(&body).map_err(|_| ())?;
+        let raw = self.base_chunk + self.built.len() as u32 + 1;
+        let id = ChunkId::new(core::num::NonZeroU32::new(raw).ok_or(())?);
+        self.built.push(body);
+        Ok(id)
+    }
+
+    pub(super) fn emit_cv(&mut self, dst: u8, cv: &ops::CV, span: Span) -> R<()> {
+        match cv {
+            ops::CV::Num(n) => self.emit_number(dst, *n, span),
+            ops::CV::Bool(b) => {
+                self.emit_bool(*b, dst, span);
+                Ok(())
+            }
+            ops::CV::Null => {
+                self.emit_load_prim(PrimKind::Null, dst, span);
+                Ok(())
+            }
+            ops::CV::Undef => {
+                self.emit_undefined(dst, span);
+                Ok(())
+            }
+            ops::CV::Str(units) => self.emit_string_units(dst, units, span),
+        }
+    }
+}

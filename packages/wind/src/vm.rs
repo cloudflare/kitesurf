@@ -503,7 +503,15 @@ impl Vm {
         src: &str,
         host: &mut dyn HostHooks<Vm>,
     ) -> Result<Value, JsError> {
-        let chunk = {
+        let chunk = if let Some(result) =
+            crate::compiler::single_pass::try_compile_script_single_pass(
+                src,
+                &mut self.heap,
+                &mut self.atoms,
+                &mut self.chunks,
+            ) {
+            result?
+        } else {
             let program = crate::parser::parse_script(src, &mut self.atoms, false)?;
             crate::compiler::compile_script(
                 &program,

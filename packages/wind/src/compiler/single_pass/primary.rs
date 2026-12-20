@@ -1,0 +1,335 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Unary, left-hand-side, postfix, call, and primary expression parsing.
+
+use crate::atom::Atom;
+use crate::compiler::bytecode::*;
+use crate::compiler::scope::Resolved;
+use crate::error::Span;
+
+use super::expr::Ev;
+use super::lexer::{Kw, P, Tk};
+use super::ops::{CV, cv_str, fold_unary};
+use super::{R, SinglePass};
+
+impl SinglePass<'_> {
+    pub(super) fn parse_unary(&mut self) -> R<Ev> {
+        match self.cur.kind {
+            Tk::Punct(p @ (P::Not | P::Minus | P::Plus | P::Tilde)) => {
+                let span = self.cur_span();
+                self.bump()?;
+                let arg = self.parse_unary()?;
+                if let Ev::Const(cv) = &arg
+                    && let Some(folded) = fold_unary(p, cv)
+                {
+                    return Ok(Ev::Const(folded));
+                }
+                let reg = self.value_reg(arg, span)?;
+                let res = match self.scratch_dst() {
+                    Some(d) => d,
+                    None => self.alloc_temp()?,
+                };
+                match p {
+                    P::Not => self.emit_abx(Opcode::Not, res, u16::from(reg), span),
+                    P::Minus => self.emit_abx(Opcode::Neg, res, u16::from(reg), span),
+                    P::Plus => self.emit_ext(ExtOp::Pos, u16::from(res), u32::from(reg), span),
+                    _ => self.emit_ext(ExtOp::BitNot, u16::from(res), u32::from(reg), span),
+                }
+                Ok(Ev::Temp(res))
+            }
+            Tk::Keyword(Kw::Typeof) => {
+                let span = self.cur_span();
+                self.bump()?;
+                let arg = self.parse_unary()?;
+                if let Ev::Const(cv) = &arg {
+                    let text = match cv {
+                        CV::Num(_) => "number",
+                        CV::Bool(_) => "boolean",
+                        CV::Null => "object",
+                        CV::Undef => "undefined",
+                        CV::Str(_) => "string",
+                    };
+                    return Ok(Ev::Const(cv_str(text)));
+                }
+                if let Ev::Global(atom) = arg {
+                    let idx = self.chunk_atom_idx(atom)?;
+                    let res = match self.scratch_dst() {
+                        Some(d) => d,
+                        None => self.alloc_temp()?,
+                    };
+                    self.emit_ext(ExtOp::TypeOfGlobal, u16::from(res), u32::from(idx), span);
+                    return Ok(Ev::Temp(res));
+                }
+                let reg = self.value_reg(arg, span)?;
+                let res = match self.scratch_dst() {
+                    Some(d) => d,
+                    None => self.alloc_temp()?,
+                };
+                self.emit_ext(ExtOp::TypeOf, u16::from(res), u32::from(reg), span);
+                Ok(Ev::Temp(res))
+            }
+            Tk::Keyword(Kw::Void) => {
+                let span = self.cur_span();
+                self.bump()?;
+                let arg = self.parse_unary()?;
+                self.finish(arg, None, span)?;
+                Ok(Ev::Const(CV::Undef))
+            }
+            Tk::Punct(p @ (P::PlusPlus | P::MinusMinus)) => {
+                let span = self.cur_span();
+                self.bump()?;
+                let target = self.parse_lhs_chain()?;
+                self.emit_update(target, p == P::PlusPlus, true, span)
+            }
+            Tk::Keyword(Kw::Delete) => Err(()),
+            _ => {
+                let ev = self.parse_lhs_chain()?;
+                if matches!(self.cur.kind, Tk::Punct(P::PlusPlus | P::MinusMinus))
+                    && !self.cur.line_before
+                {
+                    let span = self.cur_span();
+                    let inc = matches!(self.cur.kind, Tk::Punct(P::PlusPlus));
+                    self.bump()?;
+                    return self.emit_update(ev, inc, false, span);
+                }
+                Ok(ev)
+            }
+        }
+    }
+
+    #[inline]
+    fn parse_lhs_chain(&mut self) -> R<Ev> {
+        let ev = self.parse_primary()?;
+        self.parse_postfix(ev, true)
+    }
+
+    pub(super) fn parse_postfix(&mut self, mut ev: Ev, allow_calls: bool) -> R<Ev> {
+        loop {
+            match self.cur.kind {
+                Tk::Punct(P::Dot) => {
+                    let span = self.cur_span();
+                    self.bump()?;
+                    let atom = self.member_name()?;
+                    let obj = self.object_reg(ev, span)?;
+                    let slot = self.ic_slot(atom);
+                    ev = Ev::Prop {
+                        obj,
+                        slot,
+                        atom,
+                        span,
+                    };
+                }
+                Tk::Punct(P::LBracket) => {
+                    let span = self.cur_span();
+                    self.bump()?;
+                    let obj = self.object_reg(ev, span)?;
+                    let key = self.parse_index_key()?;
+                    self.expect_p(P::RBracket)?;
+                    ev = Ev::Elem { obj, key, span };
+                }
+                Tk::Punct(P::LParen) if allow_calls => {
+                    let span = self.cur_span();
+                    ev = self.emit_call(ev, span)?;
+                }
+                Tk::Punct(P::QuestionDot) => return Err(()),
+                _ => return Ok(ev),
+            }
+        }
+    }
+
+    fn member_name(&mut self) -> R<Atom> {
+        match self.cur.kind {
+            Tk::Ident(atom) => {
+                self.bump()?;
+                Ok(atom)
+            }
+            Tk::Keyword(_) => {
+                let text = &self.lex.src[self.cur.start as usize..self.cur.end as usize];
+                let atom = self.atoms.intern(text);
+                self.bump()?;
+                Ok(atom)
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn object_reg(&mut self, ev: Ev, span: Span) -> R<u8> {
+        self.value_reg(ev, span)
+    }
+
+    fn parse_index_key(&mut self) -> R<u8> {
+        let direct = match self.cur.kind {
+            Tk::Ident(_) | Tk::Keyword(Kw::This) => {
+                let next = self.peek()?;
+                matches!(next.kind, Tk::Punct(P::RBracket))
+            }
+            _ => false,
+        };
+        if direct {
+            let ev = self.parse_primary()?;
+            return self.value_reg(ev, self.cur_span());
+        }
+        let key = self.alloc_temp()?;
+        self.parse_value_into(key)?;
+        Ok(key)
+    }
+
+    pub(super) fn parse_args_window(&mut self, _start: u8) -> R<u8> {
+        let mut argc = 0u8;
+        self.expect_p(P::LParen)?;
+        if self.at_p(P::RParen) {
+            self.bump()?;
+            return Ok(argc);
+        }
+        loop {
+            if self.at_p(P::Ellipsis) {
+                return Err(());
+            }
+            let arg = self.alloc_temp()?;
+            self.parse_assignment_into(arg)?;
+            argc = argc.checked_add(1).ok_or(())?;
+            if self.eat_p(P::Comma)? {
+                if self.at_p(P::RParen) {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        self.expect_p(P::RParen)?;
+        Ok(argc)
+    }
+
+    pub(super) fn emit_call(&mut self, callee: Ev, span: Span) -> R<Ev> {
+        match callee {
+            Ev::Prop {
+                obj,
+                slot,
+                atom,
+                span: pspan,
+            } => {
+                let base = self.reuse_dst_window()?;
+                let recv = self.alloc_temp()?;
+                self.emit_mov(recv, obj, pspan);
+                if slot.is_none() {
+                    let mark = self.temp_mark();
+                    let key = self.alloc_temp()?;
+                    self.emit_atom_key_const(atom, key, pspan)?;
+                    self.emit_abc(Opcode::GetElem, base, recv, key, pspan);
+                    self.free_temps(mark);
+                }
+                let argc = self.parse_args_window(recv)?;
+                let full = Span::new(span.start, self.cur.end);
+                if let Some(slot) = slot {
+                    self.emit_abc(Opcode::CallMethodIc, base, argc, slot, full);
+                } else {
+                    self.emit_abc(Opcode::Call, base, argc, 0, full);
+                }
+                Ok(Ev::Temp(base))
+            }
+            other => {
+                let base = self.reuse_dst_window()?;
+                let this = self.alloc_temp()?;
+                self.load_to(other, base, span)?;
+                self.emit_undefined(this, span);
+                let argc = self.parse_args_window(this)?;
+                let full = Span::new(span.start, self.cur.end);
+                self.emit_abc(Opcode::Call, base, argc, 0, full);
+                Ok(Ev::Temp(base))
+            }
+        }
+    }
+
+    pub(super) fn parse_primary(&mut self) -> R<Ev> {
+        let span = self.cur_span();
+        match self.cur.kind {
+            Tk::Number(n) => {
+                self.bump()?;
+                Ok(Ev::Const(CV::Num(n)))
+            }
+            Tk::Str => {
+                let tok = self.cur;
+                let units = self.decode_string_token(tok)?;
+                self.bump()?;
+                Ok(Ev::Const(CV::Str(units.into_vec().into_boxed_slice())))
+            }
+            Tk::Punct(P::Slash | P::SlashAssign) => {
+                self.relex_regex()?;
+                let tok = self.cur;
+                let Tk::Regex { flags, pattern_end } = tok.kind else {
+                    return Err(());
+                };
+                let src = self.lex.src;
+                let pattern = &src[(tok.start + 1) as usize..pattern_end as usize];
+                self.bump()?;
+                let res = match self.scratch_dst() {
+                    Some(d) => d,
+                    None => self.alloc_temp()?,
+                };
+                self.emit_regexp(res, pattern, flags, span)?;
+                Ok(Ev::Temp(res))
+            }
+            Tk::Keyword(Kw::True) => {
+                self.bump()?;
+                Ok(Ev::Const(CV::Bool(true)))
+            }
+            Tk::Keyword(Kw::False) => {
+                self.bump()?;
+                Ok(Ev::Const(CV::Bool(false)))
+            }
+            Tk::Keyword(Kw::Null) => {
+                self.bump()?;
+                Ok(Ev::Const(CV::Null))
+            }
+            Tk::Keyword(Kw::This) => {
+                self.bump()?;
+                Ok(Ev::This)
+            }
+            Tk::Ident(atom) => {
+                self.bump()?;
+                if atom == self.atom_eval || atom == self.atom_arguments {
+                    return Err(());
+                }
+                self.identifier_ev(atom, span)
+            }
+            Tk::Keyword(Kw::New) => self.parse_new(span),
+            Tk::Keyword(Kw::Function) => self.parse_function_expr(span),
+            Tk::Punct(P::LBracket) => self.parse_array_literal(span),
+            Tk::Punct(P::LBrace) => self.parse_object_literal(span),
+            Tk::Punct(P::LParen) => {
+                self.bump()?;
+                if self.at_p(P::RParen) {
+                    return Err(());
+                }
+                let tmp = match self.scratch_dst() {
+                    Some(d) => d,
+                    None => self.alloc_temp()?,
+                };
+                self.parse_expr_to(Some(tmp))?;
+                self.expect_p(P::RParen)?;
+                Ok(Ev::Temp(tmp))
+            }
+            _ => Err(()),
+        }
+    }
+
+    pub(super) fn identifier_ev(&mut self, atom: Atom, span: Span) -> R<Ev> {
+        match self.resolve_name_parts(atom, span.start)? {
+            (Resolved::Local { reg, .. }, captured, id) => {
+                if let Some(cv) = self.const_values.get(&id) {
+                    return Ok(Ev::Const(cv.clone()));
+                }
+                Ok(Ev::Local { reg, captured })
+            }
+            (Resolved::Upval { index, .. }, _, id) => {
+                if let Some(cv) = self.const_values.get(&id) {
+                    return Ok(Ev::Const(cv.clone()));
+                }
+                Ok(Ev::Upval(index))
+            }
+            (Resolved::Global, _, _) => Ok(Ev::Global(atom)),
+        }
+    }
+}

@@ -1,0 +1,189 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Single-pass compiler parity, verifier, and clean-bailout tests.
+
+use core::num::NonZeroU32;
+
+use super::try_compile_script_single_pass;
+use crate::DefaultHost;
+use crate::atom::AtomTable;
+use crate::compiler::bytecode::{ChunkArena, ChunkBody};
+use crate::compiler::{compile_script, verify_chunk};
+use crate::heap::Heap;
+use crate::parser::parse_script;
+use crate::realm::Realm;
+use crate::value::{ChunkId, Value};
+
+fn verify_all(chunks: &ChunkArena) {
+    for index in 1..=chunks.len() {
+        let raw = NonZeroU32::new(index as u32).expect("nonzero");
+        let id = ChunkId::new(raw);
+        let body = chunks
+            .get(id)
+            .and_then(|chunk| chunk.as_resident())
+            .expect("resident chunk");
+        verify_chunk(body).expect("emitted chunk must verify");
+    }
+}
+
+fn show(vm: &crate::vm::Vm, value: Value) -> String {
+    if let Some(int) = value.as_i32() {
+        return format!("i{int}");
+    }
+    if value.is_f64() {
+        return format!("f{:016x}", value.as_f64_unchecked().to_bits());
+    }
+    if let Some(flag) = value.as_bool() {
+        return format!("b{flag}");
+    }
+    if value.is_undefined() {
+        return "undefined".to_string();
+    }
+    if value.is_null() {
+        return "null".to_string();
+    }
+    if let Some(id) = value.as_string() {
+        return format!("s{}", vm.heap.strings.to_rust_string_lossy(id));
+    }
+    "other".to_string()
+}
+
+fn run_ast(source: &str) -> Result<String, String> {
+    let mut realm = Realm::new().expect("realm");
+    let vm = &mut realm.vm;
+    let program = parse_script(source, &mut vm.atoms, false).map_err(|e| e.to_string())?;
+    let id = compile_script(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks, false)
+        .map_err(|e| e.to_string())?;
+    verify_all(&vm.chunks);
+    let this = vm
+        .global_object
+        .map_or(Value::UNDEFINED, Value::from_object);
+    let mut host = DefaultHost;
+    match vm.execute_chunk(id, this, &[], &mut host) {
+        Ok(value) => Ok(show(vm, value)),
+        Err(error) => Err(format!("{:?}:{}", error.kind, error.message)),
+    }
+}
+
+fn run_single(source: &str) -> Option<Result<String, String>> {
+    let mut realm = Realm::new().expect("realm");
+    let vm = &mut realm.vm;
+    let result =
+        try_compile_script_single_pass(source, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)?;
+    let id = match result {
+        Ok(id) => id,
+        Err(error) => return Some(Err(error.to_string())),
+    };
+    verify_all(&vm.chunks);
+    let this = vm
+        .global_object
+        .map_or(Value::UNDEFINED, Value::from_object);
+    let mut host = DefaultHost;
+    Some(match vm.execute_chunk(id, this, &[], &mut host) {
+        Ok(value) => Ok(show(vm, value)),
+        Err(error) => Err(format!("{:?}:{}", error.kind, error.message)),
+    })
+}
+
+#[track_caller]
+fn assert_parity(source: &str) {
+    let expected = run_ast(source)
+        .unwrap_or_else(|error| panic!("AST compile/run failed for {source}: {error}"));
+    let actual = run_single(source)
+        .unwrap_or_else(|| panic!("single-pass bailed on {source}"))
+        .unwrap_or_else(|error| panic!("single-pass run failed for {source}: {error}"));
+    assert_eq!(actual, expected, "mismatch for {source}");
+}
+
+#[test]
+fn single_pass_matches_ast_across_expressions_and_loops() {
+    for source in [
+        "1 + 2 * 3",
+        "(1 + 2) * 3 - 4 / 2",
+        "let x = 5; x += 3; x * 2",
+        "let x = 10; x -= 2; x %= 5; x",
+        "var a = 1; { let a = 2; a; } a",
+        "const W = 12; function f(x) { return x * W; } f(3)",
+        "let s = 0; for (let i = 0; i < 10; i++) { if (i & 1) s += i; else s -= i; } s",
+        "let i = 0; let n = 0; while (i < 5) { n += i; i++; } n",
+        "let x = 3; let r = x > 2 ? (x < 5 ? 10 : 20) : 30; r",
+        "let x = 0; let y = x || 7; y",
+        "let x = 5; let y = x && 9; y",
+        "const o = { a: 1, b: 2, sum: 0 }; o.sum = o.a + o.b; o.sum",
+        "const a = [1, 2, 3]; a[0] + a[2]",
+        "let s = 0; for (let i = 0; i < 10; i++) { if (i === 4) continue; if (i === 8) break; s += i; } s",
+        "let x = 2; let y = 0; do { y += x; x--; } while (x > 0); y",
+        "let t = 0; for (let i = 0; i < 3; i++) for (let j = 0; j < 2; j++) t += i * 2 + j; t",
+    ] {
+        assert_parity(source);
+    }
+}
+
+#[test]
+fn single_pass_matches_ast_for_functions_closures_and_classes() {
+    for source in [
+        "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } fib(10)",
+        "function counter() { let n = 0; return function () { n++; return n; }; } const c = counter(); c(); c()",
+        "const add = (a, b) => a + b; const twice = (x) => x * 2; twice(add(3, 4))",
+        "function outer(a) { return (b) => a + b; } outer(4)(5)",
+        "class Box { constructor(v) { this.v = v; } get() { return this.v; } } const b = new Box(9); b.get()",
+        "const f = function (x) { return x + 1; }; f(41)",
+        "typeof 1 === \"number\"",
+        "const obj = { n: 3, m() { return 1; } }; 1",
+    ] {
+        if source.contains("m()") {
+            // Object methods are outside the single-pass subset; bail cleanly.
+            assert!(
+                run_single(source).is_none(),
+                "expected bailout for {source}"
+            );
+            let expected = run_ast(source).expect("AST run");
+            assert!(!expected.is_empty());
+            continue;
+        }
+        assert_parity(source);
+    }
+}
+
+#[track_caller]
+fn assert_bails(source: &str) {
+    let mut atoms = AtomTable::new();
+    let mut heap = Heap::new();
+    let mut chunks = ChunkArena::new();
+    chunks.push(ChunkBody::default());
+    let outcome = try_compile_script_single_pass(source, &mut heap, &mut atoms, &mut chunks);
+    assert!(outcome.is_none(), "expected clean bailout for {source}");
+    assert_eq!(chunks.len(), 1, "bailout must not emit chunks for {source}");
+}
+
+#[test]
+fn single_pass_bails_cleanly_on_unsupported_or_complex_syntax() {
+    for source in [
+        "with ({ a: 1 }) { a; }",
+        "eval(\"1 + 1\")",
+        "function* g() { yield 1; }",
+        "class A extends Object {}",
+        "const f = ({ a }) => a;",
+        "`hello`",
+        "switch (1) { case 1: break; }",
+        "try { 1; } catch (e) { 2; }",
+        "for (const x of [1, 2]) x;",
+        "x; let x = 1;",
+        "function f() { return g(); } function g() { return 1; } f()",
+        "let g = new.target;",
+        "let x = 1; delete x;",
+        "({ a: 1 }).a; let x = 1 / 0;",
+    ] {
+        assert_bails(source);
+    }
+    assert_parity("({ a: 1 }).a");
+}
+
+#[test]
+fn single_pass_bailout_falls_back_to_ast_cleanly() {
+    let source = "let a = 1; with ({ a: 2 }) { a; }";
+    assert!(run_single(source).is_none());
+    assert!(run_ast(source).is_ok());
+}

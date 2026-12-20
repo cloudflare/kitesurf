@@ -14,6 +14,7 @@ pub mod lazy;
 mod module;
 mod pattern;
 mod scope;
+pub mod single_pass;
 mod stmt;
 mod swap;
 mod verify;
