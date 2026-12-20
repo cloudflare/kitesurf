@@ -8,24 +8,35 @@
 use crate::atom::Atom;
 use crate::builtins::json_codec::json_parse_into_heap;
 use crate::builtins::sval;
-use crate::compiler::bytecode::{
-    ChunkBody, ExtOp, Opcode, decode_a, decode_bx, decode_op, encode_abc, encode_abx,
-};
-use crate::compiler::compile_module;
-use crate::error::{ErrorKind, JsError, Span};
-use crate::heap::{ClosureData, FLAG_CALLABLE, ObjHeader, ObjectKind, ProxyData, SlabClass};
+use crate::error::{ErrorKind, JsError};
+use crate::heap::{ObjHeader, ObjectKind, SlabClass};
 use crate::host::{HostHandle, HostHooks};
 use crate::module::graph::{
     BindingName, ModuleGraph, ModuleHost, ModuleId, ModuleLoader, ModuleRequest, ModuleStaticInfo,
-    extract_module_info,
 };
-use crate::parser::ast::{ExportDecl, ImportSpecifier, ModuleItem, Program, StmtKind, VarKind};
-use crate::parser::{parse_module, parse_script};
+use crate::module::namespace::{
+    build_deferred_namespace, build_namespace, collect_export_names, defer_helper_atom, dns_atom,
+    mangle_atom, ns_atom, run_chunk,
+};
+use crate::module::options::module_options_type;
+use crate::module::rewrite::{ImmutableBinding, compile_source, predeclare_source, rewrite_chunks};
+use crate::parser::parse_script;
 use crate::realm::{Intrinsics, Realm};
-use crate::value::{ChunkId, ShapeId, Value};
-use crate::vm::{Vm, decode_extop, get_property, set_property};
+use crate::value::{ChunkId, Value};
+use crate::vm::{Vm, get_property, set_property};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 type Res<T> = Result<T, JsError>;
+
+const HOST_STRIDE: u32 = 1 << 16;
+static NEXT_HOST_BASE: AtomicU32 = AtomicU32::new(1);
+fn next_host_base() -> u32 {
+    NEXT_HOST_BASE
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_mul(HOST_STRIDE)
+}
 
 fn err(kind: ErrorKind, message: &str) -> JsError {
     JsError::new(kind, message)
@@ -59,25 +70,45 @@ enum ModuleKind {
 }
 
 #[derive(Clone)]
-struct ImmutableBinding {
-    atom: Atom,
-    init_span: Option<Span>,
-}
-
-#[derive(Clone)]
 struct PreparedModule {
     kind: ModuleKind,
     immutable: Vec<ImmutableBinding>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug)]
+enum HostEntry {
+    ResolveUrl(String),
+    Deferred(ModuleId),
+}
+
+type ErrorList = Rc<RefCell<Vec<(JsError, Value)>>>;
+
 pub struct ModuleRuntime {
     graph: ModuleGraph,
     prepared: Prepared,
     modules: Modules,
     namespaces: FxHashMap<ModuleId, Value>,
-    host_entries: Vec<String>,
+    deferred_namespaces: FxHashMap<ModuleId, Value>,
+    host_entries: Vec<HostEntry>,
+    host_base: u32,
+    errors: ErrorList,
     seed: u32,
+}
+
+impl Default for ModuleRuntime {
+    fn default() -> Self {
+        Self {
+            graph: ModuleGraph::default(),
+            prepared: Prepared::default(),
+            modules: Modules::default(),
+            namespaces: FxHashMap::default(),
+            deferred_namespaces: FxHashMap::default(),
+            host_entries: Vec::new(),
+            host_base: next_host_base(),
+            errors: ErrorList::default(),
+            seed: 0,
+        }
+    }
 }
 
 fn namespace_cache_atom(vm: &mut Vm, url: &str, mod_type: Option<&str>) -> Atom {
@@ -85,20 +116,6 @@ fn namespace_cache_atom(vm: &mut Vm, url: &str, mod_type: Option<&str>) -> Atom 
     vm.atoms.intern(&key)
 }
 
-fn mangle_name(seed: u32, module: ModuleId, atom: Atom) -> String {
-    format!("$ksm${seed}${}${}", module.0, atom.0)
-}
-fn ns_name(seed: u32, module: ModuleId) -> String {
-    format!("$ksn${seed}${}", module.0)
-}
-fn mangle_atom(vm: &mut Vm, seed: u32, module: ModuleId, atom: Atom) -> Atom {
-    let name = mangle_name(seed, module, atom);
-    vm.atoms.intern(&name)
-}
-fn ns_atom(vm: &mut Vm, seed: u32, module: ModuleId) -> Atom {
-    let name = ns_name(seed, module);
-    vm.atoms.intern(&name)
-}
 fn default_module_info(vm: &mut Vm) -> ModuleStaticInfo {
     let atom = vm.atoms.intern("*default*");
     let mut info = ModuleStaticInfo::default();
@@ -160,68 +177,6 @@ fn prepare_module(
     ))
 }
 
-fn collect_const_stmt(
-    arena: &crate::parser::ast::AstArena,
-    id: crate::parser::ast::StmtId,
-    out: &mut Vec<ImmutableBinding>,
-) {
-    if id.is_none() {
-        return;
-    }
-    if let StmtKind::VarDecl {
-        kind: VarKind::Const,
-        decls,
-    } = &arena.stmt(id).kind
-    {
-        for decl in arena.declarators(*decls) {
-            if let crate::parser::ast::PatKind::Ident(atom) = arena.pat(decl.pat).kind {
-                out.push(ImmutableBinding {
-                    atom,
-                    init_span: Some(arena.stmt(id).span),
-                });
-            }
-        }
-    }
-}
-
-fn collect_immutable(program: &Program) -> Vec<ImmutableBinding> {
-    let mut out = Vec::new();
-    for &item_id in program.module_items() {
-        match &program.arena.module_items[item_id.0 as usize] {
-            ModuleItem::Import(decl) => {
-                for spec in program.arena.import_specs(decl.specifiers) {
-                    let atom = match spec {
-                        ImportSpecifier::Default(a)
-                        | ImportSpecifier::Namespace(a)
-                        | ImportSpecifier::Named { local: a, .. } => *a,
-                    };
-                    out.push(ImmutableBinding {
-                        atom,
-                        init_span: None,
-                    });
-                }
-            }
-            ModuleItem::Stmt(id) => collect_const_stmt(&program.arena, *id, &mut out),
-            ModuleItem::Export(ExportDecl::Declaration(id)) => {
-                collect_const_stmt(&program.arena, *id, &mut out);
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-fn compile_source(
-    vm: &mut Vm,
-    source: &str,
-) -> Res<(ModuleStaticInfo, ChunkId, Vec<ImmutableBinding>)> {
-    let program = parse_module(source, &mut vm.atoms)?;
-    let info = extract_module_info(&program, &mut vm.atoms)?;
-    let immutable = collect_immutable(&program);
-    let chunk = compile_module(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)?;
-    Ok((info, chunk, immutable))
-}
-
 const DEFAULT_NAME_HELPER: &str = "$ks_default_name";
 const IMMUTABLE_ASSIGN_HELPER: &str = "$ks_immutable_assign";
 
@@ -254,329 +209,6 @@ fn ensure_helpers(vm: &mut Vm) -> Res<()> {
     Ok(())
 }
 
-fn collect_root_bindings(vm: &Vm, chunk: ChunkId) -> Res<Vec<(Atom, bool)>> {
-    let body = vm
-        .chunks
-        .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .ok_or_else(|| internal("module chunk not resident"))?;
-    let (mut out, mut seen, mut pc) = (Vec::new(), FxHashSet::default(), 0);
-    while pc < body.code.len() {
-        let word = body.code[pc];
-        if decode_op(word) != Opcode::Ext {
-            pc += 1;
-            continue;
-        }
-        let op = decode_extop(decode_a(word));
-        if matches!(op, Some(ExtOp::DeclareGlobalVar | ExtOp::DeclareGlobalLex)) {
-            let payload = body.code.get(pc + 1).copied().unwrap_or_default();
-            let atom = *body
-                .atoms
-                .get((payload & 0xFFFF) as usize)
-                .ok_or_else(|| internal("module atom index"))?;
-            if seen.insert(atom) {
-                out.push((atom, op == Some(ExtOp::DeclareGlobalVar)));
-            }
-        }
-        pc += 2;
-    }
-    Ok(out)
-}
-
-fn push_atom(atoms: &mut Vec<Atom>, atom: Atom) -> Res<u16> {
-    let index = u16::try_from(atoms.len()).map_err(|_| internal("module atom overflow"))?;
-    atoms.push(atom);
-    Ok(index)
-}
-
-fn remap_atom(atoms: &mut Vec<Atom>, index: u16, rename: &FxHashMap<Atom, Atom>) -> Res<u16> {
-    let old = *atoms
-        .get(index as usize)
-        .ok_or_else(|| internal("module atom index"))?;
-    let Some(&new) = rename.get(&old) else {
-        return Ok(index);
-    };
-    if new == old {
-        return Ok(index);
-    }
-    push_atom(atoms, new)
-}
-
-fn rewrite_body(
-    body: &mut ChunkBody,
-    rename: &FxHashMap<Atom, Atom>,
-    meta: Atom,
-    immutable: &[ImmutableBinding],
-    throw_helper: Atom,
-) -> Res<()> {
-    let mut pc = 0;
-    let mut scratch: Option<u8> = None;
-    let mut helper_index: Option<u16> = None;
-    while pc < body.code.len() {
-        let word = body.code[pc];
-        if decode_op(word) != Opcode::Ext {
-            if decode_op(word) == Opcode::GetGlobalIc {
-                let index = remap_atom(&mut body.atoms, decode_bx(word), rename)?;
-                body.code[pc] = encode_abx(Opcode::GetGlobalIc, decode_a(word), index);
-            }
-            pc += 1;
-            continue;
-        }
-        let header = word;
-        let payload = body.code[pc + 1];
-        match decode_extop(decode_a(header)) {
-            Some(ExtOp::SetGlobalIc) => {
-                let atom_index = (payload & 0xFFFF) as u16;
-                let old = *body
-                    .atoms
-                    .get(atom_index as usize)
-                    .ok_or_else(|| internal("module atom index"))?;
-                let span = body.spans.get(pc).copied().unwrap_or_default();
-                let immutable_hit = immutable.iter().find(|entry| entry.atom == old);
-                let is_init = immutable_hit
-                    .is_some_and(|entry| entry.init_span.is_some_and(|init| init == span));
-                if immutable_hit.is_some() && !is_init && body.max_regs <= 254 {
-                    let base = match scratch {
-                        Some(base) => base,
-                        None => {
-                            let base = body.max_regs as u8;
-                            body.max_regs += 2;
-                            let index = push_atom(&mut body.atoms, throw_helper)?;
-                            scratch = Some(base);
-                            helper_index = Some(index);
-                            base
-                        }
-                    };
-                    let index = helper_index.unwrap_or(0);
-                    body.code[pc] = encode_abx(Opcode::GetGlobalIc, base, index);
-                    body.code[pc + 1] = encode_abc(Opcode::Call, base, 0, 0);
-                    pc += 2;
-                    continue;
-                }
-                let index = remap_atom(&mut body.atoms, atom_index, rename)?;
-                body.code[pc + 1] = (payload & 0xFFFF_0000) | u32::from(index);
-            }
-            Some(ExtOp::DeclareGlobalVar | ExtOp::DeclareGlobalLex) | Some(ExtOp::TypeOfGlobal) => {
-                let index = remap_atom(&mut body.atoms, (payload & 0xFFFF) as u16, rename)?;
-                body.code[pc + 1] = (payload & 0xFFFF_0000) | u32::from(index);
-            }
-            Some(ExtOp::GetImportMeta) => {
-                let dst = decode_bx(header) as u8;
-                let index = push_atom(&mut body.atoms, meta)?;
-                body.code[pc] = encode_abx(Opcode::GetGlobalIc, dst, index);
-                body.code[pc + 1] = encode_abx(Opcode::Mov, 0, 0);
-            }
-            _ => {}
-        }
-        pc += 2;
-    }
-    Ok(())
-}
-
-fn rewrite_chunks(
-    vm: &mut Vm,
-    root: ChunkId,
-    rename: &FxHashMap<Atom, Atom>,
-    meta: Atom,
-    immutable: &[ImmutableBinding],
-    throw_helper: Atom,
-) -> Res<()> {
-    let (mut stack, mut seen) = (vec![root], FxHashSet::default());
-    while let Some(chunk) = stack.pop() {
-        if !seen.insert(chunk) {
-            continue;
-        }
-        let body = vm
-            .chunks
-            .get_mut(chunk)
-            .and_then(|entry| entry.as_resident_mut())
-            .ok_or_else(|| internal("module chunk not resident"))?;
-        stack.extend(body.child_chunks.iter().copied());
-        rewrite_body(body, rename, meta, immutable, throw_helper)?;
-    }
-    Ok(())
-}
-
-fn predeclare_source(
-    vm: &mut Vm,
-    seed: u32,
-    graph: &ModuleGraph,
-    id: ModuleId,
-    chunk: ChunkId,
-) -> Res<FxHashMap<Atom, Atom>> {
-    let bindings = collect_root_bindings(vm, chunk)?;
-    let record = graph.record(id);
-    let mut rename = FxHashMap::default();
-    for (atom, is_var) in bindings {
-        let entry = record.live_bindings.get(&atom).copied();
-        let binding = entry.map(|resolved| resolved.binding);
-        let replacement = match binding {
-            Some(BindingName::Name(target)) => {
-                let module = record.live_bindings[&atom].module;
-                mangle_atom(vm, seed, module, target)
-            }
-            other => {
-                let global = mangle_atom(vm, seed, id, atom);
-                let defined = is_var && other.is_none();
-                vm.declare_global(global, Value::UNDEFINED, defined);
-                global
-            }
-        };
-        rename.insert(atom, replacement);
-    }
-    Ok(rename)
-}
-
-fn push_unique(out: &mut Vec<String>, name: &str) {
-    if !out.iter().any(|seen| seen == name) {
-        out.push(name.to_owned());
-    }
-}
-
-fn collect_exports_rec(
-    graph: &ModuleGraph,
-    id: ModuleId,
-    stack: &mut Vec<ModuleId>,
-    out: &mut Vec<String>,
-) -> Res<()> {
-    if stack.contains(&id) {
-        return Ok(());
-    }
-    stack.push(id);
-    let record = graph.record(id);
-    let local = record.info.local_exports.iter().map(|entry| &entry.0);
-    let indirect = record.info.indirect_exports.iter().map(|entry| &entry.0);
-    for name in local.chain(indirect) {
-        push_unique(out, name);
-    }
-    for &request in &record.info.star_exports {
-        let Some(Some(target)) = record.requested_modules.get(request).copied() else {
-            continue;
-        };
-        let mut sub = Vec::new();
-        collect_exports_rec(graph, target, stack, &mut sub)?;
-        for name in sub {
-            if name != "default" {
-                push_unique(out, &name);
-            }
-        }
-    }
-    stack.pop();
-    Ok(())
-}
-
-fn collect_export_names(graph: &ModuleGraph, id: ModuleId) -> Res<Vec<String>> {
-    let mut raw = Vec::new();
-    collect_exports_rec(graph, id, &mut Vec::new(), &mut raw)?;
-    let mut names = Vec::new();
-    for name in raw {
-        if names.contains(&name) {
-            continue;
-        }
-        if let Ok(Some(_)) = graph.resolve_export(id, &name) {
-            names.push(name);
-        }
-    }
-    names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-    Ok(names)
-}
-
-fn js_quote(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for unit in text.encode_utf16() {
-        match unit {
-            0x22 => out.push_str("\\\""),
-            0x5C => out.push_str("\\\\"),
-            0x20..=0x7E => out.push(unit as u8 as char),
-            _ => out.push_str(&format!("\\u{unit:04x}")),
-        }
-    }
-    out.push('"');
-    out
-}
-
-const NS_SCRIPT: &str = r#"(function(){var T=Symbol.toStringTag;var names=[__NAMES__];var getters=[__GETTERS__];var target=Object.create(null);Object.defineProperty(target,T,{value:"Module",writable:false,enumerable:false,configurable:false});for(var i=0;i<names.length;i++)Object.defineProperty(target,names[i],{value:undefined,writable:true,enumerable:true,configurable:false});Object.preventExtensions(target);function has(k){if(k===T)return true;for(var i=0;i<names.length;i++)if(names[i]===k)return true;return false;}function same(a,b){if(a!==a&&b!==b)return true;if(a===b)return a!==0||1/a===1/b;return false;}function own(d,k){return Object.prototype.hasOwnProperty.call(d,k);}function get(k){if(k===T)return "Module";for(var i=0;i<names.length;i++)if(names[i]===k)return getters[i]();return undefined;}return {target:target,handler:{get:function(t,k){return get(k);},set:function(t,k){if(k!==T){for(var i=0;i<names.length;i++)if(names[i]===k){getters[i]();break;}}return false;},has:function(t,k){return has(k);},deleteProperty:function(t,k){return !has(k);},ownKeys:function(){var out=[];for(var i=0;i<names.length;i++)out.push(names[i]);out.push(T);return out;},getOwnPropertyDescriptor:function(t,k){if(k===T)return {value:"Module",writable:false,enumerable:false,configurable:false};for(var i=0;i<names.length;i++)if(names[i]===k){var v=getters[i]();return {value:v,writable:true,enumerable:true,configurable:false};}return undefined;},defineProperty:function(t,k,d){if(k===T){if(own(d,"configurable")&&d.configurable!==false)return false;if(own(d,"enumerable")&&d.enumerable!==false)return false;if(own(d,"writable")&&d.writable!==false)return false;if(own(d,"get")||own(d,"set"))return false;if(own(d,"value")&&d.value!=="Module")return false;return true;}for(var i=0;i<names.length;i++)if(names[i]===k){var v=getters[i]();if(own(d,"configurable")&&d.configurable!==false)return false;if(own(d,"enumerable")&&d.enumerable!==true)return false;if(own(d,"writable")&&d.writable!==true)return false;if(own(d,"get")||own(d,"set"))return false;if(own(d,"value")&&!same(d.value,v))return false;return true;}return false;},getPrototypeOf:function(){return null;},setPrototypeOf:function(t,p){return p===null;},isExtensible:function(){return false;},preventExtensions:function(){return true;}}};})()"#;
-
-fn build_namespace_script(
-    seed: u32,
-    graph: &ModuleGraph,
-    id: ModuleId,
-    names: &[String],
-) -> Res<String> {
-    let mut name_list = Vec::with_capacity(names.len());
-    let mut getters = Vec::with_capacity(names.len());
-    for name in names {
-        let resolved = graph
-            .resolve_export(id, name)?
-            .ok_or_else(|| internal("unresolved export"))?;
-        let ident = match resolved.binding {
-            BindingName::Name(atom) => mangle_name(seed, resolved.module, atom),
-            BindingName::Namespace => ns_name(seed, resolved.module),
-        };
-        name_list.push(js_quote(name));
-        getters.push(format!("function(){{return {ident};}}"));
-    }
-    Ok(NS_SCRIPT
-        .replace("__NAMES__", &name_list.join(","))
-        .replace("__GETTERS__", &getters.join(",")))
-}
-
-fn run_chunk(vm: &mut Vm, chunk: ChunkId, host: &mut dyn HostHooks<Vm>) -> Res<Value> {
-    let mut header = ObjHeader::new(ObjectKind::Closure);
-    header.proto = vm.intrinsics.function_proto;
-    header.flags |= FLAG_CALLABLE;
-    let id = vm.alloc_object_with_closure(
-        &header,
-        ClosureData {
-            chunk: Some(chunk),
-            env: None,
-            upvalues: Vec::new(),
-        },
-    );
-    vm.call_value(Value::from_object(id), Value::UNDEFINED, &[], host)
-}
-
-fn build_namespace(
-    vm: &mut Vm,
-    seed: u32,
-    graph: &ModuleGraph,
-    id: ModuleId,
-    names: &[String],
-) -> Res<Value> {
-    let source = build_namespace_script(seed, graph, id, names)?;
-    let chunk = {
-        let program = parse_script(&source, &mut vm.atoms, true)?;
-        let heap = &mut vm.heap;
-        let atoms = &mut vm.atoms;
-        crate::compiler::compile_script(&program, heap, atoms, &mut vm.chunks, true)?
-    };
-    let parts = run_chunk(vm, chunk, &mut crate::DefaultHost)?;
-    let base = vm.enter_roots();
-    vm.root_temp(parts);
-    let target_atom = vm.atoms.intern("target");
-    let target = get_property(vm, &mut crate::DefaultHost, parts, target_atom)?;
-    let handler_atom = vm.atoms.intern("handler");
-    let handler = get_property(vm, &mut crate::DefaultHost, parts, handler_atom)?;
-    vm.root_temp(target);
-    vm.root_temp(handler);
-    let header = ObjHeader::new(ObjectKind::Ordinary);
-    let object = vm.heap.alloc_object(SlabClass::Class0, header);
-    let raw = vm.heap.proxies.alloc_raw(ProxyData {
-        target,
-        handler,
-        revoked: false,
-    });
-    let mut patched = vm.heap.header(object);
-    patched.kind = ObjectKind::Proxy;
-    patched.shape = ShapeId::PROXY;
-    patched.payload = u64::from(raw);
-    vm.heap.set_header(object, &patched);
-    vm.exit_roots(base);
-    vm.heap.keep_alive_until_job_end(Value::from_object(object));
-    Ok(Value::from_object(object))
-}
-
 type Prepared = FxHashMap<(String, Option<String>), PreparedModule>;
 type Modules = FxHashMap<ModuleId, ModuleKind>;
 type Loader<'a> = &'a mut dyn ModuleSourceLoader;
@@ -601,31 +233,72 @@ impl ModuleLoader for GraphLoader<'_> {
 
 struct EvalHooks<'a> {
     loader: &'a mut dyn ModuleSourceLoader,
-    referrers: &'a [String],
+    referrers: &'a [HostEntry],
+    host_base: u32,
     intrinsics: Intrinsics,
     referrer: String,
     local: Option<Box<ModuleRuntime>>,
+    graph: &'a ModuleGraph,
+    modules: &'a Modules,
+    errors: ErrorList,
 }
 
 fn eval_hooks<'a>(
     loader: &'a mut dyn ModuleSourceLoader,
-    referrers: &'a [String],
+    referrers: &'a [HostEntry],
+    host_base: u32,
     intrinsics: Intrinsics,
+    graph: &'a ModuleGraph,
+    modules: &'a Modules,
+    errors: ErrorList,
 ) -> EvalHooks<'a> {
     EvalHooks {
         loader,
         referrers,
+        host_base,
         intrinsics,
         referrer: String::new(),
         local: None,
+        graph,
+        modules,
+        errors,
     }
 }
 
-impl HostHooks<Vm> for EvalHooks<'_> {
-    fn host_call(&mut self, vm: &mut Vm, h: HostHandle, _: Value, args: &[Value]) -> Res<Value> {
-        let Some(referrer) = self.referrers.get(h.raw() as usize) else {
-            return Err(err(ErrorKind::TypeError, "unknown module host hook"));
+fn thrown_for(errors: &ErrorList, error: &JsError) -> Option<Value> {
+    errors
+        .borrow()
+        .iter()
+        .rev()
+        .find(|(entry, _)| entry == error)
+        .map(|(_, value)| *value)
+}
+
+impl EvalHooks<'_> {
+    fn entry_for(&self, raw: u32) -> Option<HostEntry> {
+        let index = raw.checked_sub(self.host_base)? as usize;
+        self.referrers.get(index).cloned()
+    }
+    fn ensure_deferred(&mut self, vm: &mut Vm, module: ModuleId) -> Res<()> {
+        let modules = self.modules;
+        let graph = self.graph;
+        let errors = Rc::clone(&self.errors);
+        let mut async_results = Vec::new();
+        let hooks = EvalHooks {
+            loader: &mut *self.loader,
+            referrers: self.referrers,
+            host_base: self.host_base,
+            intrinsics: self.intrinsics,
+            referrer: String::new(),
+            local: None,
+            graph,
+            modules,
+            errors,
         };
+        let mut host = EvalHost(vm, hooks, modules, &mut async_results);
+        graph.ensure_deferred(module, &mut host)
+    }
+    fn resolve_url(&mut self, vm: &mut Vm, referrer: &str, args: &[Value]) -> Res<Value> {
         let spec = args.first().copied().unwrap_or(Value::UNDEFINED);
         let value = crate::vm::ops::to_string_value(vm, spec)?;
         let id = value
@@ -634,6 +307,63 @@ impl HostHooks<Vm> for EvalHooks<'_> {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         let resolved = self.loader.resolve_specifier(&text, Some(referrer), None)?;
         Ok(sval(vm, &resolved))
+    }
+}
+
+impl HostHooks<Vm> for EvalHooks<'_> {
+    fn host_call(&mut self, vm: &mut Vm, h: HostHandle, _: Value, args: &[Value]) -> Res<Value> {
+        let raw = h.raw();
+        if let Some(entry) = self.entry_for(raw) {
+            return match entry {
+                HostEntry::ResolveUrl(referrer) => self.resolve_url(vm, &referrer, args),
+                HostEntry::Deferred(module) => match self.ensure_deferred(vm, module) {
+                    Ok(()) => Ok(Value::UNDEFINED),
+                    Err(error) => {
+                        if let Some(value) = thrown_for(&self.errors, &error) {
+                            vm.record_thrown_value(error.clone(), value);
+                        }
+                        Err(error)
+                    }
+                },
+            };
+        }
+        let local_entry = self
+            .local
+            .as_ref()
+            .and_then(|runtime| runtime.host_entry_for(raw));
+        let Some(entry) = local_entry else {
+            return Err(err(ErrorKind::TypeError, "unknown module host hook"));
+        };
+        match entry {
+            HostEntry::ResolveUrl(referrer) => self.resolve_url(vm, &referrer, args),
+            HostEntry::Deferred(module) => {
+                let local_errors = self
+                    .local
+                    .as_ref()
+                    .map(|runtime| Rc::clone(&runtime.errors));
+                let result = {
+                    let loader = &mut *self.loader;
+                    let intrinsics = self.intrinsics;
+                    let Some(runtime) = self.local.as_ref() else {
+                        return Err(err(ErrorKind::TypeError, "unknown module host hook"));
+                    };
+                    runtime.ensure_deferred_module(vm, intrinsics, loader, module)
+                };
+                match result {
+                    Ok(()) => Ok(Value::UNDEFINED),
+                    Err(error) => {
+                        let thrown = local_errors
+                            .as_ref()
+                            .and_then(|errors| thrown_for(errors, &error))
+                            .or_else(|| thrown_for(&self.errors, &error));
+                        if let Some(value) = thrown {
+                            vm.record_thrown_value(error.clone(), value);
+                        }
+                        Err(error)
+                    }
+                }
+            }
+        }
     }
     fn host_import_dynamic(
         &mut self,
@@ -656,9 +386,19 @@ impl HostHooks<Vm> for EvalHooks<'_> {
             spec,
             opts,
         );
+        let runtime_errors = Rc::clone(&runtime.errors);
         let (value, fulfilled) = match outcome {
             Ok(namespace) => (namespace, true),
-            Err(error) => (error_value(vm, &error), false),
+            Err(error) => {
+                let thrown = vm
+                    .take_thrown_value(&error)
+                    .or_else(|| thrown_for(&runtime_errors, &error))
+                    .or_else(|| thrown_for(&self.errors, &error));
+                match thrown {
+                    Some(value) => (value, false),
+                    None => (error_value(vm, &error), false),
+                }
+            }
         };
         promise_from_value(vm, value, fulfilled)?
             .as_object()
@@ -719,10 +459,17 @@ impl ModuleHost for EvalHost<'_> {
             .ok_or_else(|| internal("missing module"))?;
         self.1.referrer = graph.record(module).url.clone();
         match kind {
-            ModuleKind::Source(chunk) => {
-                run_chunk(self.0, chunk, &mut self.1)?;
-                Ok(())
-            }
+            ModuleKind::Source(chunk) => match run_chunk(self.0, chunk, &mut self.1) {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    if let Some(value) = self.0.take_thrown_value(&error) {
+                        self.0.heap.keep_alive_until_job_end(value);
+                        self.1.errors.borrow_mut().push((error.clone(), value));
+                        self.0.record_thrown_value(error.clone(), value);
+                    }
+                    Err(error)
+                }
+            },
             ModuleKind::Json(_) | ModuleKind::Text(_) => Ok(()),
         }
     }
@@ -756,6 +503,43 @@ impl ModuleRuntime {
         self.namespaces.get(&id).copied()
     }
 
+    fn host_entry_for(&self, raw: u32) -> Option<HostEntry> {
+        let index = raw.checked_sub(self.host_base)? as usize;
+        self.host_entries.get(index).cloned()
+    }
+
+    fn push_host_entry(&mut self, entry: HostEntry) -> Res<u32> {
+        let index = self.host_entries.len();
+        if index >= HOST_STRIDE as usize {
+            return Err(internal("module host table overflow"));
+        }
+        let raw = self.host_base + index as u32;
+        self.host_entries.push(entry);
+        Ok(raw)
+    }
+
+    fn ensure_deferred_module(
+        &self,
+        vm: &mut Vm,
+        intrinsics: Intrinsics,
+        loader: &mut dyn ModuleSourceLoader,
+        module: ModuleId,
+    ) -> Res<()> {
+        let errors = Rc::clone(&self.errors);
+        let mut async_results = Vec::new();
+        let hooks = eval_hooks(
+            loader,
+            &self.host_entries,
+            self.host_base,
+            intrinsics,
+            &self.graph,
+            &self.modules,
+            errors,
+        );
+        let mut host = EvalHost(vm, hooks, &self.modules, &mut async_results);
+        self.graph.ensure_deferred(module, &mut host)
+    }
+
     pub fn dynamic_import(
         &mut self,
         realm: &mut Realm,
@@ -764,15 +548,24 @@ impl ModuleRuntime {
         specifier: Value,
         options: Value,
     ) -> Res<Value> {
-        let namespace = self.import_module(
+        let outcome = self.import_module(
             &mut realm.vm,
             realm.intrinsics,
             loader,
             referrer_url,
             specifier,
             options,
-        )?;
-        promise_from_value(&mut realm.vm, namespace, true)
+        );
+        match outcome {
+            Ok(namespace) => promise_from_value(&mut realm.vm, namespace, true),
+            Err(error) => {
+                let value = realm
+                    .vm
+                    .take_thrown_value(&error)
+                    .unwrap_or_else(|| error_value(&mut realm.vm, &error));
+                promise_from_value(&mut realm.vm, value, false)
+            }
+        }
     }
 
     fn import_module(
@@ -843,14 +636,25 @@ impl ModuleRuntime {
                 id
             }
         };
-        let mut gl = GraphLoader(loader, vm, intrinsics, &mut self.prepared);
-        self.graph.prefetch(id, &mut gl)?;
+        {
+            let mut gl = GraphLoader(loader, vm, intrinsics, &mut self.prepared);
+            self.graph.prefetch(id, &mut gl)?;
+        }
         self.graph.link(id)?;
         self.process_reachable(vm, seed, id)?;
         ensure_helpers(vm)?;
+        let errors = Rc::clone(&self.errors);
         let mut async_results: Vec<AsyncResult> = Vec::new();
         {
-            let hooks = eval_hooks(&mut *loader, self.host_entries.as_slice(), intrinsics);
+            let hooks = eval_hooks(
+                &mut *loader,
+                &self.host_entries,
+                self.host_base,
+                intrinsics,
+                &self.graph,
+                &self.modules,
+                Rc::clone(&errors),
+            );
             let mut host = EvalHost(vm, hooks, &self.modules, &mut async_results);
             self.graph.evaluate(id, &mut host)?;
         }
@@ -860,12 +664,28 @@ impl ModuleRuntime {
                     self.graph.async_module_rejected(module, error);
                     continue;
                 }
-                let hooks = eval_hooks(&mut *loader, self.host_entries.as_slice(), intrinsics);
+                let hooks = eval_hooks(
+                    &mut *loader,
+                    &self.host_entries,
+                    self.host_base,
+                    intrinsics,
+                    &self.graph,
+                    &self.modules,
+                    Rc::clone(&errors),
+                );
                 let mut host = EvalHost(vm, hooks, &self.modules, &mut async_results);
                 self.graph.async_module_fulfilled(module, &mut host);
             }
         }
-        let hooks = eval_hooks(&mut *loader, self.host_entries.as_slice(), intrinsics);
+        let hooks = eval_hooks(
+            &mut *loader,
+            &self.host_entries,
+            self.host_base,
+            intrinsics,
+            &self.graph,
+            &self.modules,
+            Rc::clone(&errors),
+        );
         let mut host = EvalHost(vm, hooks, &self.modules, &mut async_results);
         self.graph.evaluate(id, &mut host)?;
         let namespace = self
@@ -904,6 +724,11 @@ impl ModuleRuntime {
                     vm.declare_global(global, value, true);
                 }
             }
+            let helper_raw = self.push_host_entry(HostEntry::Deferred(id))?;
+            let helper = vm.alloc_host_object(HostHandle::new(helper_raw), true);
+            vm.heap.keep_alive_until_job_end(helper);
+            let helper_atom = defer_helper_atom(vm, seed, id);
+            vm.declare_global(helper_atom, helper, true);
             self.modules.insert(id, kind);
         }
         self.build_namespaces(vm, seed, &new_ids)
@@ -918,10 +743,9 @@ impl ModuleRuntime {
             if !self.modules.contains_key(&id) {
                 ids.push(id);
             }
-            for slot in &self.graph.record(id).requested_modules {
-                if let Some(dep) = *slot {
-                    stack.push(dep);
-                }
+            let targets = self.graph.record(id).requested_modules.clone();
+            for dep in targets.into_iter().flatten() {
+                stack.push(dep);
             }
         }
         ids
@@ -931,23 +755,29 @@ impl ModuleRuntime {
         for &id in ids {
             let names = collect_export_names(&self.graph, id)?;
             let value = build_namespace(vm, seed, &self.graph, id, &names)?;
+            let deferred = build_deferred_namespace(vm, seed, &self.graph, id, &names)?;
             self.namespaces.insert(id, value);
+            self.deferred_namespaces.insert(id, deferred);
         }
         for &id in ids {
             let value = self.namespaces[&id];
             let global = ns_atom(vm, seed, id);
             vm.declare_global(global, value, true);
+            let deferred = self.deferred_namespaces[&id];
+            let deferred_global = dns_atom(vm, seed, id);
+            vm.declare_global(deferred_global, deferred, true);
             let record = self.graph.record(id);
             let cache = namespace_cache_atom(vm, &record.url, record.mod_type.as_deref());
             vm.declare_global(cache, value, true);
         }
         for &id in ids {
-            let record = self.graph.record(id);
-            for (&local, resolved) in &record.live_bindings {
-                if resolved.binding != BindingName::Namespace {
-                    continue;
-                }
-                let value = self.namespaces[&resolved.module];
+            let bindings = self.graph.record(id).live_bindings.clone();
+            for (&local, resolved) in &bindings {
+                let value = match resolved.binding {
+                    BindingName::Namespace => self.namespaces[&resolved.module],
+                    BindingName::DeferredNamespace => self.deferred_namespaces[&resolved.module],
+                    BindingName::Name(_) => continue,
+                };
                 let global = mangle_atom(vm, seed, id, local);
                 vm.declare_global(global, value, true);
             }
@@ -956,8 +786,7 @@ impl ModuleRuntime {
     }
 
     fn build_import_meta(&mut self, vm: &mut Vm, seed: u32, id: ModuleId, url: &str) -> Res<Atom> {
-        let index = self.host_entries.len() as u32;
-        self.host_entries.push(url.to_owned());
+        let raw = self.push_host_entry(HostEntry::ResolveUrl(url.to_owned()))?;
         let mut header = ObjHeader::new(ObjectKind::Ordinary);
         header.proto = None;
         let object = vm.rooted_alloc_object(SlabClass::Class2, header);
@@ -967,7 +796,7 @@ impl ModuleRuntime {
         vm.heap.keep_alive_until_job_end(url_value);
         let url_atom = vm.atoms.intern("url");
         set_prop(vm, object_value, url_atom, url_value)?;
-        let resolve = vm.alloc_host_object(HostHandle::new(index), true);
+        let resolve = vm.alloc_host_object(HostHandle::new(raw), true);
         vm.heap.keep_alive_until_job_end(resolve);
         let resolve_atom = vm.atoms.intern("resolve");
         set_prop(vm, object_value, resolve_atom, resolve)?;
@@ -975,25 +804,4 @@ impl ModuleRuntime {
         vm.declare_global(global, object_value, true);
         Ok(global)
     }
-}
-
-fn module_options_type(vm: &mut Vm, options: Value) -> Res<Option<String>> {
-    if options.is_nullish() {
-        return Ok(None);
-    }
-    let with_atom = vm.atoms.intern("with");
-    let with = get_property(vm, &mut crate::DefaultHost, options, with_atom)?;
-    if with.is_nullish() {
-        return Ok(None);
-    }
-    let type_atom = vm.atoms.intern("type");
-    let value = get_property(vm, &mut crate::DefaultHost, with, type_atom)?;
-    if value.is_undefined() {
-        return Ok(None);
-    }
-    let text = crate::vm::ops::to_string_value(vm, value)?;
-    let id = text
-        .as_string()
-        .ok_or_else(|| err(ErrorKind::TypeError, "bad type"))?;
-    Ok(Some(vm.heap.strings.to_rust_string_lossy(id)))
 }

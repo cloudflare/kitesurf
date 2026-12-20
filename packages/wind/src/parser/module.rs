@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 
 use super::ast::{
     ExportDecl, ExportSpecifier, ImportAttrAst, ImportDecl, ImportSpecifier, ModuleExportName,
-    ModuleItem, ModuleItemId, PatId, PatKind, Range, StmtId, VarKind,
+    ModuleItem, ModuleItemId, PatId, PatKind, Range, StmtId, StrId, VarKind,
 };
 use super::lexer::{Kw, Punct, TokenKind};
 use super::stmt::FunctionMode;
@@ -344,16 +344,31 @@ impl Parser<'_> {
                 span: Span::new(start, self.prev_end),
             });
         }
-        if !self.at_punct(Punct::Star) && !self.at_punct(Punct::LBrace) {
+        let deferred = self.at_contextual("defer")
+            && matches!(self.peek()?.kind, TokenKind::Punct(Punct::Star));
+        if deferred {
+            self.bump()?;
+            self.expect_punct(Punct::Star)?;
+            self.expect_contextual("as")?;
             let (atom, span) = self.parse_binding_identifier(true)?;
-            specs.push(ImportSpecifier::Default(atom));
             names.push((atom, span));
-            let _ = self.eat_punct(Punct::Comma)?;
-        }
-        if self.at_punct(Punct::Star) {
-            self.parse_namespace_import(&mut specs, &mut names)?;
-        } else if self.at_punct(Punct::LBrace) {
-            self.parse_named_imports(&mut specs, &mut names)?;
+            // StrId::NONE marks a deferred namespace binding in the AST.
+            specs.push(ImportSpecifier::Named {
+                imported: ModuleExportName::String(StrId::NONE),
+                local: atom,
+            });
+        } else {
+            if !self.at_punct(Punct::Star) && !self.at_punct(Punct::LBrace) {
+                let (atom, span) = self.parse_binding_identifier(true)?;
+                specs.push(ImportSpecifier::Default(atom));
+                names.push((atom, span));
+                let _ = self.eat_punct(Punct::Comma)?;
+            }
+            if self.at_punct(Punct::Star) {
+                self.parse_namespace_import(&mut specs, &mut names)?;
+            } else if self.at_punct(Punct::LBrace) {
+                self.parse_named_imports(&mut specs, &mut names)?;
+            }
         }
         self.check_duplicate_import_names(&names)?;
         self.expect_contextual("from")?;

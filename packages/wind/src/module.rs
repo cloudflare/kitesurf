@@ -5,4 +5,8 @@
 //! ES module graph, two-phase loader, and namespace objects.
 
 pub mod graph;
+pub mod namespace;
+pub mod options;
+pub mod rewrite;
 pub mod runtime;
+pub mod tla;

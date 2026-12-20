@@ -7,14 +7,14 @@
 //! behind [`ModuleHost`], so the graph never depends on the VM.
 use crate::atom::{Atom, AtomTable};
 use crate::error::{ErrorKind, JsError};
+use crate::module::tla::contains_module_top_level_await;
 use crate::parser::ast::{
-    ArrayElem as Ae, AstArena, ClassId, ExportDecl as Ed, ExprId, ExprKind as Ek, ForHead as Fh,
-    ForInit as Fi, ImportDecl, ImportSpecifier, MemberProp as Mp, ModuleExportName as Men,
-    ModuleItem as Mi, PatId, PatKind as Pk, PatProp, Program, PropAst as Pa, Range, StmtId,
-    StmtKind as Sk, StrId, TemplatePart as Tp,
+    AstArena, ExportDecl as Ed, ImportDecl, ImportSpecifier, ModuleExportName as Men,
+    ModuleItem as Mi, PatId, PatKind as Pk, PatProp, Program, Range, StmtId, StmtKind as Sk, StrId,
 };
 use hashbrown::{HashMap, HashSet};
 use rustc_hash::FxBuildHasher;
+use std::cell::{Ref, RefCell};
 use std::collections::VecDeque;
 
 type Res<T> = Result<T, JsError>;
@@ -39,6 +39,7 @@ pub enum ModuleStatus {
 pub struct ModuleRequest {
     pub specifier: String,
     pub mod_type: Option<String>,
+    pub defer: bool,
 }
 
 pub type ImportEntry = (usize, ImportName, Atom);
@@ -50,6 +51,7 @@ pub type ImportAttribute = (String, String);
 pub enum ImportName {
     Named(String),
     Namespace,
+    DeferredNamespace,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -67,6 +69,7 @@ pub struct ModuleStaticInfo {
 pub enum BindingName {
     Name(Atom),
     Namespace,
+    DeferredNamespace,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -115,38 +118,45 @@ type RawRes = Result<Option<ResolvedBinding>, ResolveFailure>;
 fn syntax(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::SyntaxError, message)
 }
+fn type_error(message: impl Into<String>) -> JsError {
+    JsError::new(ErrorKind::TypeError, message)
+}
 fn internal(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
 }
 fn rb(module: ModuleId, binding: BindingName) -> ResolvedBinding {
     ResolvedBinding { module, binding }
 }
+
 #[derive(Debug, Default)]
-pub struct ModuleGraph {
+struct GraphState {
     records: Vec<CyclicModuleRecord>,
     cache: HashMap<(String, Option<String>), ModuleId, FxBuildHasher>,
     next_async_order: u32,
 }
 
+#[derive(Debug, Default)]
+pub struct ModuleGraph {
+    state: RefCell<GraphState>,
+}
+
 impl ModuleGraph {
-    pub fn record(&self, id: ModuleId) -> &CyclicModuleRecord {
-        &self.records[id.0 as usize]
-    }
-    pub fn record_mut(&mut self, id: ModuleId) -> &mut CyclicModuleRecord {
-        &mut self.records[id.0 as usize]
+    pub fn record(&self, id: ModuleId) -> Ref<'_, CyclicModuleRecord> {
+        Ref::map(self.state.borrow(), |state| &state.records[id.0 as usize])
     }
     pub fn lookup_module(&self, url: &str, mod_type: Option<&str>) -> Option<ModuleId> {
         let key = (url.to_owned(), mod_type.map(str::to_owned));
-        self.cache.get(&key).copied()
+        self.state.borrow().cache.get(&key).copied()
     }
-    pub fn add_module(&mut self, url: &str, mt: Option<&str>, info: ModuleStaticInfo) -> ModuleId {
+    pub fn add_module(&self, url: &str, mt: Option<&str>, info: ModuleStaticInfo) -> ModuleId {
+        let mut state = self.state.borrow_mut();
         let key = (url.to_owned(), mt.map(str::to_owned));
-        if let Some(&id) = self.cache.get(&key) {
+        if let Some(&id) = state.cache.get(&key) {
             return id;
         }
-        let id = ModuleId(self.records.len() as u32);
+        let id = ModuleId(state.records.len() as u32);
         let requested_modules = vec![None; info.requests.len()];
-        self.records.push(CyclicModuleRecord {
+        state.records.push(CyclicModuleRecord {
             id,
             url: key.0.clone(),
             mod_type: key.1.clone(),
@@ -155,30 +165,34 @@ impl ModuleGraph {
             requested_modules,
             ..CyclicModuleRecord::default()
         });
-        self.cache.insert(key, id);
+        state.cache.insert(key, id);
         id
     }
-    pub fn bind_request(&mut self, m: ModuleId, i: usize, target: ModuleId) -> Res<()> {
-        let slot = self
-            .record_mut(m)
+    pub fn bind_request(&self, m: ModuleId, i: usize, target: ModuleId) -> Res<()> {
+        let mut state = self.state.borrow_mut();
+        let slot = state.records[m.0 as usize]
             .requested_modules
             .get_mut(i)
             .ok_or_else(|| internal("Bad request index"))?;
         *slot = Some(target);
         Ok(())
     }
-    pub fn prefetch(&mut self, entry: ModuleId, loader: &mut impl ModuleLoader) -> Res<()> {
+    pub fn prefetch(&self, entry: ModuleId, loader: &mut impl ModuleLoader) -> Res<()> {
         let mut queue = VecDeque::from([entry]);
         while let Some(module) = queue.pop_front() {
             let count = self.record(module).info.requests.len();
             for index in 0..count {
-                if self.record(module).requested_modules[index].is_some() {
-                    continue;
-                }
-                let request = self.record(module).info.requests[index].clone();
-                let url = loader.resolve(&*self, module, &request)?;
+                let request = {
+                    let record = self.record(module);
+                    if record.requested_modules[index].is_some() {
+                        continue;
+                    }
+                    record.info.requests[index].clone()
+                };
+                let url = loader.resolve(self, module, &request)?;
                 let key = (url, request.mod_type);
-                let target = match self.cache.get(&key).copied() {
+                let existing = self.state.borrow().cache.get(&key).copied();
+                let target = match existing {
                     Some(id) => id,
                     None => {
                         let info = loader.load(&key.0, key.1.as_deref())?;
@@ -192,39 +206,46 @@ impl ModuleGraph {
         }
         Ok(())
     }
-    pub fn link(&mut self, entry: ModuleId) -> Res<()> {
+    pub fn link(&self, entry: ModuleId) -> Res<()> {
         if self.record(entry).status >= ModuleStatus::Linking {
             return Ok(());
         }
         let mut stack = Vec::new();
         if let Err(error) = self.inner_link(entry, &mut stack, 0) {
             for id in stack {
-                self.record_mut(id).status = ModuleStatus::Unlinked;
-                self.record_mut(id).live_bindings.clear();
+                let mut state = self.state.borrow_mut();
+                let record = &mut state.records[id.0 as usize];
+                record.status = ModuleStatus::Unlinked;
+                record.live_bindings.clear();
             }
             return Err(error);
         }
         Ok(())
     }
-    fn inner_link(&mut self, m: ModuleId, stack: &mut Vec<ModuleId>, mut index: u32) -> Res<u32> {
+    fn inner_link(&self, m: ModuleId, stack: &mut Vec<ModuleId>, mut index: u32) -> Res<u32> {
         if self.record(m).status >= ModuleStatus::Linking {
             return Ok(index);
         }
         let module_index = index;
-        let record = self.record_mut(m);
-        record.status = ModuleStatus::Linking;
-        record.dfs_index = Some(index);
-        record.dfs_ancestor_index = Some(index);
-        record.cycle_root = Some(m);
+        {
+            let mut state = self.state.borrow_mut();
+            let record = &mut state.records[m.0 as usize];
+            record.status = ModuleStatus::Linking;
+            record.dfs_index = Some(index);
+            record.dfs_ancestor_index = Some(index);
+            record.cycle_root = Some(m);
+        }
         index += 1;
         stack.push(m);
         let targets = self.record(m).requested_modules.clone();
         for target in targets {
             let required = target.ok_or_else(|| internal("Unloaded dependency"))?;
             index = self.inner_link(required, stack, index)?;
-            let record = self.record(required);
-            if record.status == ModuleStatus::Linking {
-                let ancestor = record.dfs_ancestor_index.unwrap_or(u32::MAX);
+            let (status, ancestor) = {
+                let record = self.record(required);
+                (record.status, record.dfs_ancestor_index.unwrap_or(u32::MAX))
+            };
+            if status == ModuleStatus::Linking {
                 self.min_ancestor(m, ancestor);
             }
         }
@@ -234,9 +255,10 @@ impl ModuleGraph {
         }
         Ok(index)
     }
-    fn complete_linking_cycle(&mut self, m: ModuleId, st: &mut Vec<ModuleId>) -> Res<()> {
+    fn complete_linking_cycle(&self, m: ModuleId, st: &mut Vec<ModuleId>) -> Res<()> {
+        let mut state = self.state.borrow_mut();
         while let Some(last) = st.pop() {
-            let record = self.record_mut(last);
+            let record = &mut state.records[last.0 as usize];
             record.status = ModuleStatus::Linked;
             record.cycle_root = Some(m);
             if last == m {
@@ -245,29 +267,38 @@ impl ModuleGraph {
         }
         Err(internal("Linking stack underflow"))
     }
-    fn min_ancestor(&mut self, m: ModuleId, ancestor: u32) {
-        let record = self.record_mut(m);
+    fn min_ancestor(&self, m: ModuleId, ancestor: u32) {
+        let mut state = self.state.borrow_mut();
+        let record = &mut state.records[m.0 as usize];
         let current = record.dfs_ancestor_index.unwrap_or(u32::MAX);
         record.dfs_ancestor_index = Some(current.min(ancestor));
     }
-    fn initialize_environment(&mut self, m: ModuleId) -> Res<()> {
-        let info = &self.record(m).info;
-        for entry in &info.indirect_exports {
+    fn initialize_environment(&self, m: ModuleId) -> Res<()> {
+        let (indirect, imports, targets) = {
+            let record = self.record(m);
+            (
+                record.info.indirect_exports.clone(),
+                record.info.imports.clone(),
+                record.requested_modules.clone(),
+            )
+        };
+        for entry in &indirect {
             self.require_export(m, &entry.0)?;
         }
         let mut table = HashMap::default();
-        for entry in &info.imports {
-            let imported = self
-                .record(m)
-                .target(entry.0)
+        for entry in &imports {
+            let imported = targets
+                .get(entry.0)
+                .and_then(|slot| *slot)
                 .ok_or_else(|| internal("Unbound import module request"))?;
             let binding = match &entry.1 {
                 ImportName::Namespace => rb(imported, BindingName::Namespace),
+                ImportName::DeferredNamespace => rb(imported, BindingName::DeferredNamespace),
                 ImportName::Named(name) => self.require_export(imported, name)?,
             };
             table.insert(entry.2, binding);
         }
-        self.record_mut(m).live_bindings = table;
+        self.state.borrow_mut().records[m.0 as usize].live_bindings = table;
         Ok(())
     }
     pub fn resolve_export(&self, m: ModuleId, name: &str) -> Res<Option<ResolvedBinding>> {
@@ -300,6 +331,9 @@ impl ModuleGraph {
                 };
                 return match import {
                     ImportName::Namespace => Ok(Some(rb(imported, BindingName::Namespace))),
+                    ImportName::DeferredNamespace => {
+                        Ok(Some(rb(imported, BindingName::DeferredNamespace)))
+                    }
                     ImportName::Named(import) => self.resolve_export_raw(imported, import, seen),
                 };
             }
@@ -314,6 +348,9 @@ impl ModuleGraph {
             };
             return match &entry.2 {
                 ImportName::Namespace => Ok(Some(rb(imported, BindingName::Namespace))),
+                ImportName::DeferredNamespace => {
+                    Ok(Some(rb(imported, BindingName::DeferredNamespace)))
+                }
                 ImportName::Named(import) => self.resolve_export_raw(imported, import, seen),
             };
         }
@@ -336,10 +373,11 @@ impl ModuleGraph {
         }
         Ok(resolved)
     }
-    pub fn evaluate(&mut self, entry: ModuleId, host: &mut impl ModuleHost) -> Res<ModuleStatus> {
+    pub fn evaluate(&self, entry: ModuleId, host: &mut impl ModuleHost) -> Res<ModuleStatus> {
         match self.record(entry).status {
             ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated => {
-                return self.finished_result(self.record(entry).cycle_root.unwrap_or(entry));
+                let root = self.record(entry).cycle_root.unwrap_or(entry);
+                return self.finished_result(root);
             }
             ModuleStatus::Linked => {}
             _ => return Err(internal("Module must be linked before evaluation")),
@@ -355,8 +393,131 @@ impl ModuleGraph {
             }
         }
     }
-    fn mark_evaluated(&mut self, m: ModuleId, error: Option<JsError>) {
-        let record = self.record_mut(m);
+    pub fn ensure_deferred(&self, m: ModuleId, host: &mut impl ModuleHost) -> Res<()> {
+        let status = self.record(m).status;
+        if status == ModuleStatus::Evaluated {
+            return match self.record(m).evaluation_error.clone() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
+        }
+        if status == ModuleStatus::Evaluating || status == ModuleStatus::EvaluatingAsync {
+            return Err(type_error("Cannot access deferred module while evaluating"));
+        }
+        if status != ModuleStatus::Linked {
+            return Err(internal("Deferred module must be linked"));
+        }
+        let mut seen = Vec::new();
+        if !self.ready_for_sync(m, &mut seen) {
+            return Err(type_error("Module cannot be evaluated synchronously"));
+        }
+        self.evaluate(m, host)?;
+        match self.record(m).evaluation_error.clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+    fn ready_for_sync(&self, m: ModuleId, seen: &mut Vec<ModuleId>) -> bool {
+        if seen.contains(&m) {
+            return true;
+        }
+        seen.push(m);
+        let (status, cycle_root, has_tla, targets) = {
+            let record = self.record(m);
+            (
+                record.status,
+                record.cycle_root,
+                record.info.has_tla,
+                record.requested_modules.clone(),
+            )
+        };
+        if let Some(root) = cycle_root
+            && self.record(root).status == ModuleStatus::Evaluated
+        {
+            return true;
+        }
+        if status == ModuleStatus::Evaluated {
+            return true;
+        }
+        if status == ModuleStatus::Evaluating || status == ModuleStatus::EvaluatingAsync {
+            return false;
+        }
+        if status != ModuleStatus::Linked || has_tla {
+            return false;
+        }
+        for target in targets {
+            if let Some(required) = target
+                && !self.ready_for_sync(required, seen)
+            {
+                return false;
+            }
+        }
+        true
+    }
+    fn evaluation_list(&self, m: ModuleId) -> Res<Vec<ModuleId>> {
+        let (targets, deferred) = {
+            let record = self.record(m);
+            let deferred: Vec<bool> = record.info.requests.iter().map(|r| r.defer).collect();
+            (record.requested_modules.clone(), deferred)
+        };
+        let mut list = Vec::new();
+        for (index, target) in targets.iter().enumerate() {
+            let target = (*target).ok_or_else(|| internal("Unloaded dependency"))?;
+            if deferred.get(index).copied().unwrap_or(false) {
+                let mut extra = Vec::new();
+                let mut seen = Vec::new();
+                self.gather_async_transitive(target, &mut seen, &mut extra);
+                for id in extra {
+                    if !list.contains(&id) {
+                        list.push(id);
+                    }
+                }
+            } else if !list.contains(&target) {
+                list.push(target);
+            }
+        }
+        Ok(list)
+    }
+    fn gather_async_transitive(
+        &self,
+        m: ModuleId,
+        seen: &mut Vec<ModuleId>,
+        out: &mut Vec<ModuleId>,
+    ) {
+        if seen.contains(&m) {
+            return;
+        }
+        seen.push(m);
+        let (status, cycle_root, has_tla, targets) = {
+            let record = self.record(m);
+            (
+                record.status,
+                record.cycle_root,
+                record.info.has_tla,
+                record.requested_modules.clone(),
+            )
+        };
+        if status == ModuleStatus::Evaluating || status == ModuleStatus::Evaluated {
+            return;
+        }
+        if let Some(root) = cycle_root
+            && self.record(root).status == ModuleStatus::Evaluated
+        {
+            return;
+        }
+        if has_tla {
+            if !out.contains(&m) {
+                out.push(m);
+            }
+            return;
+        }
+        for required in targets.into_iter().flatten() {
+            self.gather_async_transitive(required, seen, out);
+        }
+    }
+    fn mark_evaluated(&self, m: ModuleId, error: Option<JsError>) {
+        let mut state = self.state.borrow_mut();
+        let record = &mut state.records[m.0 as usize];
         record.status = ModuleStatus::Evaluated;
         record.async_module = false;
         record.evaluation_error = error;
@@ -369,7 +530,7 @@ impl ModuleGraph {
         Ok(record.status)
     }
     fn inner_evaluate(
-        &mut self,
+        &self,
         m: ModuleId,
         stack: &mut Vec<ModuleId>,
         mut index: u32,
@@ -380,7 +541,8 @@ impl ModuleGraph {
             return Ok(index);
         }
         if status >= ModuleStatus::EvaluatingAsync {
-            return match self.record(m).evaluation_error.clone() {
+            let error = self.record(m).evaluation_error.clone();
+            return match error {
                 Some(error) => Err(error),
                 None => Ok(index),
             };
@@ -389,28 +551,38 @@ impl ModuleGraph {
             return Err(internal("InnerModuleEvaluation requires a linked module"));
         }
         let module_index = index;
-        let record = self.record_mut(m);
-        record.status = ModuleStatus::Evaluating;
-        record.dfs_index = Some(index);
-        record.dfs_ancestor_index = Some(index);
-        record.pending_async_deps = 0;
-        record.async_module = false;
-        record.cycle_root = Some(m);
+        {
+            let mut state = self.state.borrow_mut();
+            let record = &mut state.records[m.0 as usize];
+            record.status = ModuleStatus::Evaluating;
+            record.dfs_index = Some(index);
+            record.dfs_ancestor_index = Some(index);
+            record.pending_async_deps = 0;
+            record.async_module = false;
+            record.cycle_root = Some(m);
+        }
         index += 1;
         stack.push(m);
-        let targets = self.record(m).requested_modules.clone();
-        for target in targets {
-            let required = target.ok_or_else(|| internal("Unloaded dependency"))?;
+        let evaluation_list = self.evaluation_list(m)?;
+        for required in evaluation_list {
             index = self.inner_evaluate(required, stack, index, host)?;
             self.note_dependency(m, required)?;
         }
-        let pending = self.record(m).pending_async_deps;
-        if pending > 0 || self.record(m).info.has_tla {
-            let order = self.next_async_order;
-            self.next_async_order += 1;
-            let record = self.record_mut(m);
-            record.async_module = true;
-            record.async_eval_order = Some(order);
+        let (pending, has_tla) = {
+            let record = self.record(m);
+            (record.pending_async_deps, record.info.has_tla)
+        };
+        if pending > 0 || has_tla {
+            let order = {
+                let mut state = self.state.borrow_mut();
+                let order = state.next_async_order;
+                state.next_async_order += 1;
+                let record = &mut state.records[m.0 as usize];
+                record.async_module = true;
+                record.async_eval_order = Some(order);
+                order
+            };
+            let _ = order;
             if pending == 0 {
                 host.execute_async(self, m);
             }
@@ -422,40 +594,50 @@ impl ModuleGraph {
         }
         Ok(index)
     }
-    fn note_dependency(&mut self, m: ModuleId, required: ModuleId) -> Res<()> {
-        let record = self.record(required);
-        let (status, ancestor, async_module, root) = (
-            record.status,
-            record.dfs_ancestor_index.unwrap_or(u32::MAX),
-            record.async_module,
-            record.cycle_root.unwrap_or(required),
-        );
+    fn note_dependency(&self, m: ModuleId, required: ModuleId) -> Res<()> {
+        let mut state = self.state.borrow_mut();
+        let (status, ancestor, async_module, root) = {
+            let record = &state.records[required.0 as usize];
+            (
+                record.status,
+                record.dfs_ancestor_index.unwrap_or(u32::MAX),
+                record.async_module,
+                record.cycle_root.unwrap_or(required),
+            )
+        };
         match status {
             ModuleStatus::Evaluating => {
-                self.min_ancestor(m, ancestor);
+                let record = &mut state.records[m.0 as usize];
+                let current = record.dfs_ancestor_index.unwrap_or(u32::MAX);
+                record.dfs_ancestor_index = Some(current.min(ancestor));
                 if async_module {
-                    self.record_mut(m).pending_async_deps += 1;
-                    self.record_mut(required).async_parent_modules.push(m);
+                    record.pending_async_deps += 1;
+                    state.records[required.0 as usize]
+                        .async_parent_modules
+                        .push(m);
                 }
             }
             ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated => {
-                let record = self.record(root);
-                let (root_status, root_error) = (record.status, record.evaluation_error.clone());
+                let (root_status, root_error) = {
+                    let record = &state.records[root.0 as usize];
+                    (record.status, record.evaluation_error.clone())
+                };
                 if let Some(error) = root_error {
                     return Err(error);
                 }
                 if root_status == ModuleStatus::EvaluatingAsync {
-                    self.record_mut(m).pending_async_deps += 1;
-                    self.record_mut(root).async_parent_modules.push(m);
+                    state.records[m.0 as usize].pending_async_deps += 1;
+                    state.records[root.0 as usize].async_parent_modules.push(m);
                 }
             }
             _ => return Err(internal("Unexpected dependency status during evaluation")),
         }
         Ok(())
     }
-    fn complete_evaluation_cycle(&mut self, root: ModuleId, stack: &mut Vec<ModuleId>) {
+    fn complete_evaluation_cycle(&self, root: ModuleId, stack: &mut Vec<ModuleId>) {
+        let mut state = self.state.borrow_mut();
         while let Some(last) = stack.pop() {
-            let record = self.record_mut(last);
+            let record = &mut state.records[last.0 as usize];
             record.cycle_root = Some(root);
             if record.async_module {
                 record.status = ModuleStatus::EvaluatingAsync;
@@ -467,7 +649,7 @@ impl ModuleGraph {
             }
         }
     }
-    pub fn async_module_fulfilled(&mut self, m: ModuleId, host: &mut impl ModuleHost) {
+    pub fn async_module_fulfilled(&self, m: ModuleId, host: &mut impl ModuleHost) {
         if self.record(m).status != ModuleStatus::EvaluatingAsync {
             return;
         }
@@ -479,7 +661,7 @@ impl ModuleGraph {
             self.run_available_ancestor(next, host);
         }
     }
-    fn run_available_ancestor(&mut self, m: ModuleId, host: &mut impl ModuleHost) {
+    fn run_available_ancestor(&self, m: ModuleId, host: &mut impl ModuleHost) {
         if self.record(m).status != ModuleStatus::EvaluatingAsync {
             return;
         }
@@ -492,23 +674,31 @@ impl ModuleGraph {
             Err(error) => self.async_module_rejected(m, error),
         }
     }
-    fn gather_available_ancestors(&mut self, start: ModuleId, ready: &mut Vec<ModuleId>) {
+    fn gather_available_ancestors(&self, start: ModuleId, ready: &mut Vec<ModuleId>) {
         let mut work = vec![start];
         while let Some(m) = work.pop() {
-            for p in self.record(m).async_parent_modules.clone() {
-                let root = self.record(p).cycle_root.unwrap_or(p);
-                if ready.contains(&p)
-                    || self.record(root).evaluation_error.is_some()
-                    || self.record(p).status != ModuleStatus::EvaluatingAsync
-                {
+            let parents = self.record(m).async_parent_modules.clone();
+            for p in parents {
+                if ready.contains(&p) {
                     continue;
                 }
-                let record = self.record_mut(p);
-                record.pending_async_deps = record.pending_async_deps.saturating_sub(1);
-                if record.pending_async_deps != 0 {
+                let (root_error, status) = {
+                    let record = self.record(p);
+                    let root = record.cycle_root.unwrap_or(p);
+                    (self.record(root).evaluation_error.is_some(), record.status)
+                };
+                if root_error || status != ModuleStatus::EvaluatingAsync {
                     continue;
                 }
-                let has_tla = record.info.has_tla;
+                let (pending, has_tla) = {
+                    let record = self.record(p);
+                    (record.pending_async_deps, record.info.has_tla)
+                };
+                let pending = pending.saturating_sub(1);
+                self.state.borrow_mut().records[p.0 as usize].pending_async_deps = pending;
+                if pending != 0 {
+                    continue;
+                }
                 ready.push(p);
                 if !has_tla {
                     work.push(p);
@@ -516,7 +706,7 @@ impl ModuleGraph {
             }
         }
     }
-    pub fn async_module_rejected(&mut self, m: ModuleId, error: JsError) {
+    pub fn async_module_rejected(&self, m: ModuleId, error: JsError) {
         let mut work = vec![m];
         while let Some(id) = work.pop() {
             if self.record(id).status != ModuleStatus::EvaluatingAsync {
@@ -555,7 +745,7 @@ pub fn extract_module_info(program: &Program, atoms: &mut AtomTable) -> Res<Modu
 struct Extractor<'a>(&'a AstArena, &'a mut AtomTable, ModuleStaticInfo);
 
 impl Extractor<'_> {
-    fn request(&mut self, source: StrId, attrs: Range) -> Res<usize> {
+    fn request(&mut self, source: StrId, attrs: Range, defer: bool) -> Res<usize> {
         let a = self.0;
         let specifier = a.strings.to_lossy_string(source);
         let mut attributes: Vec<ImportAttribute> = Vec::new();
@@ -571,6 +761,7 @@ impl Extractor<'_> {
         let request = ModuleRequest {
             specifier,
             mod_type,
+            defer,
         };
         if let Some(index) = self.2.requests.iter().position(|item| item == &request) {
             return Ok(index);
@@ -580,13 +771,23 @@ impl Extractor<'_> {
         self.2.attributes.push(attributes);
         Ok(index)
     }
+    fn is_deferred(&self, decl: &ImportDecl) -> bool {
+        self.0
+            .import_specs(decl.specifiers)
+            .iter()
+            .any(deferred_specifier)
+    }
     fn import_decl(&mut self, decl: &ImportDecl) -> Res<()> {
         let a = self.0;
-        let request = self.request(decl.source, decl.attrs)?;
+        let defer = self.is_deferred(decl);
+        let request = self.request(decl.source, decl.attrs, defer)?;
         for spec in a.import_specs(decl.specifiers) {
             let (import_name, local) = match spec {
                 ImportSpecifier::Default(local) => (ImportName::Named("default".into()), *local),
                 ImportSpecifier::Namespace(local) => (ImportName::Namespace, *local),
+                ImportSpecifier::Named { local, .. } if deferred_specifier(spec) => {
+                    (ImportName::DeferredNamespace, *local)
+                }
                 ImportSpecifier::Named { imported, local } => {
                     (ImportName::Named(self.export_name(*imported)?), *local)
                 }
@@ -655,7 +856,7 @@ impl Extractor<'_> {
             }
             return Ok(());
         };
-        let request = self.request(source, at)?;
+        let request = self.request(source, at, false)?;
         for spec in a.export_specs(specs) {
             let import_name = ImportName::Named(self.export_name(spec.local)?);
             let export_name = self.export_name(spec.exported)?;
@@ -665,7 +866,7 @@ impl Extractor<'_> {
         Ok(())
     }
     fn all_export(&mut self, name: Option<Men>, source: StrId, at: Range) -> Res<()> {
-        let request = self.request(source, at)?;
+        let request = self.request(source, at, false)?;
         match name {
             Some(name) => {
                 let export_name = self.export_name(name)?;
@@ -690,6 +891,16 @@ impl Extractor<'_> {
     }
 }
 
+fn deferred_specifier(spec: &ImportSpecifier) -> bool {
+    matches!(
+        spec,
+        ImportSpecifier::Named {
+            imported: Men::String(id),
+            ..
+        } if id.is_none()
+    )
+}
+
 fn pattern_names(a: &AstArena, id: PatId, out: &mut Vec<Atom>) {
     match &a.pat(id).kind {
         Pk::Ident(atom) => out.push(*atom),
@@ -707,294 +918,5 @@ fn pattern_names(a: &AstArena, id: PatId, out: &mut Vec<Atom>) {
     }
 }
 
-pub fn contains_module_top_level_await(program: &Program) -> bool {
-    let a = &program.arena;
-    program
-        .module_items()
-        .iter()
-        .any(|&id| match &a.module_items[id.0 as usize] {
-            Mi::Stmt(stmt) => s(a, *stmt),
-            Mi::Export(Ed::Declaration(stmt)) => s(a, *stmt),
-            Mi::Export(Ed::DefaultExpr(expr)) => e(a, *expr),
-            Mi::Export(Ed::DefaultClass(class)) => c(a, *class),
-            _ => false,
-        })
-}
-fn ss(a: &AstArena, range: Range) -> bool {
-    a.stmt_items(range).iter().any(|&id| s(a, id))
-}
-fn es(a: &AstArena, range: Range) -> bool {
-    a.expr_items(range).iter().any(|&id| e(a, id))
-}
-fn s(a: &AstArena, id: StmtId) -> bool {
-    if id.is_none() {
-        return false;
-    }
-    match &a.stmt(id).kind {
-        Sk::Block { body } => ss(a, *body),
-        Sk::Expr { expr } | Sk::Throw { arg: expr } | Sk::Return { arg: expr } => e(a, *expr),
-        Sk::VarDecl { decls, .. } => d(a, *decls),
-        Sk::If {
-            test,
-            consequent,
-            alternate,
-        } => e(a, *test) || s(a, *consequent) || s(a, *alternate),
-        Sk::For {
-            init,
-            test,
-            update,
-            body,
-        } => fi(a, init) || e(a, *test) || e(a, *update) || s(a, *body),
-        Sk::ForIn { left, right, body } => fh(a, left) || e(a, *right) || s(a, *body),
-        Sk::ForOf {
-            left,
-            right,
-            body,
-            is_await,
-        } => *is_await || fh(a, left) || e(a, *right) || s(a, *body),
-        Sk::While { test, body } => e(a, *test) || s(a, *body),
-        Sk::DoWhile { body, test } => s(a, *body) || e(a, *test),
-        Sk::Switch {
-            discriminant,
-            cases,
-        } => {
-            e(a, *discriminant)
-                || a.cases(*cases)
-                    .iter()
-                    .any(|case| e(a, case.test) || ss(a, case.consequent))
-        }
-        Sk::Try {
-            block,
-            handler,
-            finalizer,
-        } => {
-            s(a, *block)
-                || handler.as_ref().is_some_and(|catch| s(a, catch.body))
-                || s(a, *finalizer)
-        }
-        Sk::Labeled { body, .. } => s(a, *body),
-        Sk::ClassDecl { class } => c(a, *class),
-        _ => false,
-    }
-}
-fn d(a: &AstArena, range: Range) -> bool {
-    a.declarators(range).iter().any(|decl| e(a, decl.init))
-}
-fn fi(a: &AstArena, init: &Fi) -> bool {
-    match init {
-        Fi::None => false,
-        Fi::Expr(expr) => e(a, *expr),
-        Fi::Var(_, decls) => d(a, *decls),
-    }
-}
-fn fh(a: &AstArena, head: &Fh) -> bool {
-    match head {
-        Fh::Var(_, decls) => d(a, *decls),
-        Fh::Expr(expr) => e(a, *expr),
-    }
-}
-fn e(a: &AstArena, id: ExprId) -> bool {
-    if id.is_none() {
-        return false;
-    }
-    match &a.expr(id).kind {
-        Ek::Await { .. } => true,
-        Ek::Array { elems } => a
-            .array_elems(*elems)
-            .iter()
-            .any(|x| matches!(x, Ae::Expr(id) if e(a, *id))),
-        Ek::Object { props } => a
-            .prop_items(*props)
-            .iter()
-            .any(|&id| p(a, &a.props[id.0 as usize])),
-        Ek::Template { parts } => t(a, *parts),
-        Ek::TaggedTemplate { tag, parts } => e(a, *tag) || t(a, *parts),
-        Ek::Class(class) => c(a, *class),
-        Ek::Unary { arg, .. }
-        | Ek::Update { arg, .. }
-        | Ek::Spread { arg }
-        | Ek::Yield { arg, .. }
-        | Ek::Paren { inner: arg } => e(a, *arg),
-        Ek::Binary { left, right, .. } | Ek::Logical { left, right, .. } => {
-            e(a, *left) || e(a, *right)
-        }
-        Ek::Assign { target, value, .. } => e(a, *target) || e(a, *value),
-        Ek::Conditional {
-            test,
-            consequent,
-            alternate,
-        } => e(a, *test) || e(a, *consequent) || e(a, *alternate),
-        Ek::Sequence { items } => es(a, *items),
-        Ek::Member {
-            object, property, ..
-        } => e(a, *object) || matches!(property, Mp::Expr(x) if e(a, *x)),
-        Ek::Call { callee, args, .. } | Ek::New { callee, args } => e(a, *callee) || es(a, *args),
-        Ek::ImportCall { args } => es(a, *args),
-        _ => false,
-    }
-}
-fn p(a: &AstArena, prop: &Pa) -> bool {
-    match prop {
-        Pa::Init { value, .. } => e(a, *value),
-        Pa::Spread { arg } => e(a, *arg),
-        _ => false,
-    }
-}
-fn t(a: &AstArena, range: Range) -> bool {
-    a.template_parts(range)
-        .iter()
-        .any(|x| matches!(x, Tp::Expr(x) if e(a, *x)))
-}
-fn c(a: &AstArena, id: ClassId) -> bool {
-    e(a, a.classes[id.0 as usize].heritage)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::parser::parse_module;
-    type Src = (&'static str, Option<&'static str>, &'static str);
-    fn info(src: &str, atoms: &mut AtomTable) -> ModuleStaticInfo {
-        let p = parse_module(src, atoms).expect("parse");
-        extract_module_info(&p, atoms).expect("extract")
-    }
-    fn src_of(s: &[Src], url: &str, mt: Option<&str>) -> &'static str {
-        s.iter().find(|(u, m, _)| *u == url && *m == mt).unwrap().2
-    }
-    struct L(Vec<Src>, AtomTable, usize);
-    impl ModuleLoader for L {
-        fn resolve(&mut self, _: &ModuleGraph, _: ModuleId, r: &ModuleRequest) -> Res<String> {
-            Ok(r.specifier.clone())
-        }
-        fn load(&mut self, url: &str, mt: Option<&str>) -> Res<ModuleStaticInfo> {
-            self.2 += 1;
-            Ok(info(src_of(&self.0, url, mt), &mut self.1))
-        }
-    }
-    fn setup(src: Vec<Src>, entry: &str) -> (ModuleGraph, L, ModuleId) {
-        let mut l = L(src, AtomTable::new(), 0);
-        let mut g = ModuleGraph::default();
-        let src = src_of(&l.0, entry, None);
-        let id = g.add_module(entry, None, info(src, &mut l.1));
-        g.prefetch(id, &mut l).unwrap();
-        (g, l, id)
-    }
-    struct H(Vec<ModuleId>, Vec<ModuleId>);
-    impl ModuleHost for H {
-        fn execute(&mut self, _: &ModuleGraph, m: ModuleId) -> Res<()> {
-            self.0.push(m);
-            Ok(())
-        }
-        fn execute_async(&mut self, _: &ModuleGraph, m: ModuleId) {
-            self.1.push(m);
-        }
-    }
-    #[test]
-    fn extracts_requests_attributes_and_separates_json_cache() {
-        let mut atoms = AtomTable::new();
-        let s = r#"import d,{a as b}from"a";import"j"with{type:"json"};export{b as c};export default d;"#;
-        let m = info(s, &mut atoms);
-        assert_eq!(m.requests.len(), 2);
-        assert_eq!(m.requests[0].specifier, "a");
-        assert_eq!(m.requests[1].mod_type.as_deref(), Some("json"));
-        assert_eq!(m.attributes[1][0], ("type".to_owned(), "json".to_owned()));
-        assert_eq!(m.imports.len(), 2);
-        assert!(!m.has_tla);
-        assert!(!info("async function f(){await 1;}", &mut atoms).has_tla);
-        assert!(info("export default await 1;", &mut atoms).has_tla);
-        let (mut g, l, entry) = setup(
-            vec![
-                (
-                    "entry",
-                    None,
-                    r#"import a from"d";import b from"d"with{type:"json"};export{a,b};"#,
-                ),
-                ("d", None, "export default 1;"),
-                ("d", Some("json"), "export default 2;"),
-            ],
-            "entry",
-        );
-        assert_eq!(l.2, 2);
-        let js = g.lookup_module("d", None).unwrap();
-        let json = g.lookup_module("d", Some("json")).unwrap();
-        assert_ne!(js, json);
-        g.link(entry).unwrap();
-        let live = &g.record(entry).live_bindings;
-        assert!(live.values().any(|b| b.module == js) && live.values().any(|b| b.module == json));
-    }
-    #[test]
-    fn links_cycles_resolves_exports_and_rejects_bad_graphs() {
-        let src = [
-            ("a", None, r#"import{b}from"b";export const a=1;export{b};"#),
-            ("b", None, r#"import{a}from"a";export const b=2;export{a};"#),
-            ("x1", None, "export const x=1;"),
-            ("x2", None, "export const x=2;"),
-            ("star", None, r#"export*from"x1";export*from"x2";"#),
-            ("bad", None, r#"import{x}from"star";"#),
-            ("miss", None, r#"import{nope}from"x1";"#),
-            ("cyc", None, r#"export*from"cyc";"#),
-        ];
-        let (mut g, _, a) = setup(src.to_vec(), "a");
-        let b = g.lookup_module("b", None).unwrap();
-        g.link(a).unwrap();
-        assert_eq!(g.record(a).dfs_index, Some(0));
-        assert_eq!(g.record(b).dfs_index, Some(1));
-        assert_eq!(g.record(b).dfs_ancestor_index, Some(0));
-        assert_eq!(g.resolve_export(a, "b").unwrap().unwrap().module, b);
-        let local = g.record(a).info.imports[0].2;
-        assert_eq!(g.record(a).live_bindings.get(&local).unwrap().module, b);
-        let kind = crate::error::ErrorKind::SyntaxError;
-        let (mut g, _, star) = setup(src.to_vec(), "star");
-        g.link(star).unwrap();
-        assert_eq!(g.resolve_export(star, "x").unwrap_err().kind, kind);
-        let (mut g, _, bad) = setup(src.to_vec(), "bad");
-        assert_eq!(g.link(bad).unwrap_err().kind, kind);
-        let (mut g, _, miss) = setup(src.to_vec(), "miss");
-        assert_eq!(g.link(miss).unwrap_err().kind, kind);
-        let (mut g, _, cyc) = setup(src.to_vec(), "cyc");
-        g.link(cyc).unwrap();
-        assert!(g.resolve_export(cyc, "x").unwrap().is_none());
-    }
-    #[test]
-    fn schedules_top_level_await_and_propagates_errors() {
-        let src = [
-            ("entry", None, r#"import"a";import"b";export const e=1;"#),
-            ("a", None, "await 0;export const a=1;"),
-            ("b", None, r#"import"c";export const b=2;"#),
-            ("c", None, "await 0;export const c=3;"),
-        ];
-        let (mut g, _, entry) = setup(src.to_vec(), "entry");
-        let a = g.lookup_module("a", None).unwrap();
-        let b = g.lookup_module("b", None).unwrap();
-        let c = g.lookup_module("c", None).unwrap();
-        g.link(entry).unwrap();
-        let mut h = H(Vec::new(), Vec::new());
-        assert_eq!(
-            g.evaluate(entry, &mut h).unwrap(),
-            ModuleStatus::EvaluatingAsync
-        );
-        assert_eq!(h.1, vec![a, c]);
-        assert_eq!(g.record(entry).pending_async_deps, 2);
-        assert_eq!(g.record(b).pending_async_deps, 1);
-        let o = |id| g.record(id).async_eval_order;
-        assert!(o(a) < o(c) && o(c) < o(b) && o(b) < o(entry));
-        g.async_module_fulfilled(a, &mut h);
-        assert_eq!(g.record(entry).pending_async_deps, 1);
-        g.async_module_fulfilled(c, &mut h);
-        assert_eq!(h.0, vec![b, entry]);
-        let r = g.evaluate(entry, &mut h);
-        assert_eq!(r.unwrap(), ModuleStatus::Evaluated);
-        let (mut g, _, e2) = setup(
-            vec![("e2", None, r#"import"a2";"#), ("a2", None, "await 0;")],
-            "e2",
-        );
-        let a2 = g.lookup_module("a2", None).unwrap();
-        g.link(e2).unwrap();
-        assert_eq!(
-            g.evaluate(e2, &mut h).unwrap(),
-            ModuleStatus::EvaluatingAsync
-        );
-        g.async_module_rejected(a2, internal("boom"));
-        assert!(g.evaluate(e2, &mut h).is_err());
-    }
-}
+mod tests;
