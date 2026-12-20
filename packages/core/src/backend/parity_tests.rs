@@ -589,3 +589,125 @@ fn ks_vs_blitz_bench() {
         eprintln!("{name:<36} {ks_us:>10.1} {blitz_us:>10.1} {speedup:>9.2}x");
     }
 }
+
+#[test]
+#[ignore = "real-page comparison: run with --release --features engine-ks real_pages_compare -- --ignored --nocapture"]
+fn real_pages_compare() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let pages: Vec<(&str, std::path::PathBuf)> = vec![
+        (
+            "radar-page.html (243 KB)",
+            root.join("tests_data/radar-page.html"),
+        ),
+        (
+            "angular_snapshot.html (10 KB)",
+            root.join("tests_data/angular_snapshot.html"),
+        ),
+        (
+            "grid-abspos.html",
+            root.join("../engine/test/e2e/html/grid-abspos.html"),
+        ),
+        (
+            "grid-auto-row.html",
+            root.join("../engine/test/e2e/html/grid-auto-row.html"),
+        ),
+        (
+            "fixed-position.html",
+            root.join("../engine/test/e2e/html/fixed-position.html"),
+        ),
+        (
+            "sticky.html",
+            root.join("../engine/test/e2e/html/sticky.html"),
+        ),
+        (
+            "offset-geometry.html",
+            root.join("../engine/test/e2e/html/offset-geometry.html"),
+        ),
+        (
+            "percent-margin.html",
+            root.join("../engine/test/e2e/html/percent-margin.html"),
+        ),
+    ];
+
+    eprintln!(
+        "\n{:<32} {:>9} {:>9} {:>7} {:>8} {:>9} {:>14}",
+        "Real page", "ks (ms)", "blitz(ms)", "speed", "ks KSC0", "decode", "rect parity"
+    );
+    eprintln!("{}", "-".repeat(96));
+    for (label, path) in pages {
+        let Ok(html) = std::fs::read_to_string(&path) else {
+            eprintln!("{label:<32} MISSING ({})", path.display());
+            continue;
+        };
+        let t0 = Instant::now();
+        let mut ks = KsEngineState::from_html(&html, "https://real.test/", 800.0, 600.0);
+        ks.resolve_layout();
+        let ks_scene = ks.render_ksc0_scene(false);
+        let ks_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut counters = DecodeCounters::default();
+        let decode_ok = decode_ksc0(&ks_scene, &mut counters).is_ok();
+
+        let t1 = Instant::now();
+        let blitz = DomHandle::new(&html, "https://real.test/");
+        blitz.resolve_layout();
+        let _blitz_scene = blitz.render_scene_raw(0, 0, 0, 0, false, false);
+        let blitz_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        // Compare bounding rects on all elements with an `id` attribute.
+        let ids_el = ks.query_selector_all("[id]").unwrap_or_default();
+        let mut checked = 0usize;
+        let mut exact_2px = 0usize;
+        let mut size_2px = 0usize;
+        for nid in ids_el.iter().take(60) {
+            let Some(id_val) = ks
+                .dom
+                .element(*nid)
+                .and_then(|e| e.id.as_ref().map(|a| a.to_string()))
+            else {
+                continue;
+            };
+            if id_val.is_empty()
+                || !id_val
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                continue;
+            }
+            let sel = format!("#{id_val}");
+            let Ok(b_id) = blitz.query_selector(&sel) else {
+                continue;
+            };
+            if b_id < 0 {
+                continue;
+            }
+            let Some(kr) = ks.bounding_rect(*nid) else {
+                continue;
+            };
+            let br = blitz.test_bounding_rect(b_id as u32);
+            checked += 1;
+            if (kr.2 - br.2).abs() <= 2.0 && (kr.3 - br.3).abs() <= 2.0 {
+                size_2px += 1;
+                if (kr.0 - br.0).abs() <= 2.0 && (kr.1 - br.1).abs() <= 2.0 {
+                    exact_2px += 1;
+                }
+            }
+        }
+        let speed = blitz_ms / ks_ms.max(0.001);
+        let parity = if checked == 0 {
+            "n/a (0 #ids)".to_string()
+        } else {
+            format!("{exact_2px}/{checked} pos ({size_2px}/{checked} sz)")
+        };
+        eprintln!(
+            "{:<32} {:>9.2} {:>9.2} {:>6.2}x {:>7}B {:>9} {:>14}",
+            label,
+            ks_ms,
+            blitz_ms,
+            speed,
+            ks_scene.len(),
+            if decode_ok { "OK v19" } else { "ERR" },
+            parity
+        );
+    }
+}
