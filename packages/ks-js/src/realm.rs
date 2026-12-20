@@ -117,6 +117,7 @@ impl RealmSnapshot {
         let mut host = BootstrapHost;
         let intrinsics = install_bootstrap_realm(&mut vm, &mut host)?;
         vm.intrinsics = intrinsics;
+        shrink_snapshot(&mut vm);
         Ok(Self { vm, intrinsics })
     }
 
@@ -135,6 +136,15 @@ impl RealmSnapshot {
             intrinsics: self.intrinsics,
         }
     }
+}
+
+fn shrink_snapshot(vm: &mut Vm) {
+    vm.heap.cells.shrink_to_fit();
+    vm.heap.page_class.shrink_to_fit();
+    vm.globals.shrink_to_fit();
+    vm.global_index.shrink_to_fit();
+    vm.natives.shrink_to_fit();
+    vm.native_objects.shrink_to_fit();
 }
 
 #[cfg(test)]

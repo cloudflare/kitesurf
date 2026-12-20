@@ -19,6 +19,7 @@ pub mod string;
 pub mod value;
 pub mod vm;
 
+use crate::builtins::number_ops::number_to_string;
 use crate::realm::RealmSnapshot;
 use crate::vm::Vm;
 
@@ -61,6 +62,12 @@ impl Engine {
     /// Evaluates `src` and formats its completion value with ECMAScript `ToString`.
     pub fn eval_script(&mut self, src: &str) -> Result<String, JsError> {
         let value = self.eval_value(src)?;
+        if let Some(int) = value.as_i32() {
+            return Ok(int.to_string());
+        }
+        if value.is_f64() {
+            return Ok(number_to_string(value.as_f64_unchecked(), 10));
+        }
         let text = crate::vm::ops::to_string_value(&mut self.realm.vm, value)?;
         let Some(id) = text.as_string() else {
             return Err(JsError::new(

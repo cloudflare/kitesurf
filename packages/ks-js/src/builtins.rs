@@ -23,13 +23,15 @@ use num_bigint::BigInt;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, FLAG_IS_PROTO, ObjHeader, ObjectKind, SlabClass};
 use crate::host::HostHooks;
-use crate::realm::Intrinsics;
+use crate::realm::{Intrinsics, TYPED_DATA_VIEW};
+use crate::string::{StringArena, StringKind};
 use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
 use crate::vm::{NativeFnPtr, Vm, ops, set_property};
 
 pub(crate) type R<T> = Result<T, JsError>;
 pub(crate) const TRUE: Value = Value::TRUE;
 pub(crate) const FALSE: Value = Value::FALSE;
+const DATAVIEW_RECEIVER_ERROR: &str = "DataView method called on non-DataView";
 
 pub(crate) fn err(kind: ErrorKind, message: &str) -> JsError {
     JsError::new(kind, message)
@@ -51,6 +53,13 @@ pub(crate) fn to_i32(vm: &Vm, value: Value) -> R<i32> {
     ops::to_int32(vm, value)
 }
 
+fn arg_i32(vm: &Vm, value: Value) -> R<i32> {
+    match value.as_i32() {
+        Some(int) => Ok(int),
+        None => to_i32(vm, value),
+    }
+}
+
 pub(crate) fn to_str(vm: &mut Vm, value: Value) -> R<StringId> {
     let text = ops::to_string_value(vm, value)?;
     text.as_string()
@@ -63,7 +72,12 @@ pub(crate) fn to_text(vm: &mut Vm, value: Value) -> R<String> {
 }
 
 pub(crate) fn sval(vm: &mut Vm, text: &str) -> Value {
-    Value::from_string(vm.heap.strings.intern_str(text))
+    let id = if text.is_ascii() {
+        vm.heap.strings.intern_latin1(text.as_bytes())
+    } else {
+        vm.heap.strings.intern_str(text)
+    };
+    Value::from_string(id)
 }
 
 pub(crate) fn with_roots<T, F: FnOnce(&mut Vm) -> R<T>>(vm: &mut Vm, f: F) -> R<T> {
@@ -145,8 +159,7 @@ pub(crate) fn array_id(vm: &Vm, value: Value) -> R<ObjectId> {
     let id = value
         .as_object()
         .ok_or_else(|| err(ErrorKind::TypeError, "array method called on non-object"))?;
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Array {
+    if vm.heap.kind_of(id) != ObjectKind::Array {
         return Err(err(
             ErrorKind::TypeError,
             "array method called on non-array",
@@ -157,51 +170,174 @@ pub(crate) fn array_id(vm: &Vm, value: Value) -> R<ObjectId> {
 
 pub(crate) fn array_len(vm: &Vm, id: ObjectId) -> u32 {
     vm.heap
-        .header(id)
-        .elements
+        .elements_of(id)
         .map_or(0, |elements| vm.heap.elements.len(elements))
 }
 
 pub(crate) fn array_get(vm: &Vm, id: ObjectId, index: u32) -> Value {
-    let Some(elements) = vm.heap.header(id).elements else {
+    let Some(elements) = vm.heap.elements_of(id) else {
         return Value::UNDEFINED;
     };
     match vm.heap.elements.get_elem(elements, index) {
-        Some(Value::EMPTY) | None => Value::UNDEFINED,
-        Some(value) => value,
+        Some(value) if !value.is_empty() => value,
+        _ => Value::UNDEFINED,
     }
 }
 
 pub(crate) fn ensure_elements(vm: &mut Vm, id: ObjectId) -> Option<ElementsId> {
-    let header = vm.heap.header(id);
-    if let Some(elements) = header.elements {
+    if let Some(elements) = vm.heap.elements_of(id) {
         return Some(elements);
     }
     let elements = vm.heap.alloc_elements(ElementsKind::Empty);
-    let mut next = header;
-    next.elements = Some(elements);
-    vm.heap.set_header(id, &next);
+    let mut header = vm.heap.header(id);
+    header.elements = Some(elements);
+    vm.heap.set_header(id, &header);
     Some(elements)
 }
 
-pub(crate) fn set_array_values(vm: &mut Vm, id: ObjectId, values: &[Value]) {
-    let mut kind = ElementsKind::Empty;
-    for (index, &value) in values.iter().enumerate() {
-        kind.set(index as u32, value);
+fn elements_from_values(values: &[Value]) -> ElementsKind {
+    if values.is_empty() {
+        return ElementsKind::Empty;
     }
-    let new_id = vm.heap.alloc_elements(kind);
-    let header = vm.heap.header(id);
+    if values.iter().all(|value| value.is_i32()) {
+        let data = values
+            .iter()
+            .map(|value| value.as_i32_unchecked())
+            .collect();
+        return ElementsKind::PackedI32(data);
+    }
+    if values.iter().all(|value| value.is_number()) {
+        let data = values
+            .iter()
+            .map(|value| value.as_f64().unwrap_or(f64::NAN))
+            .collect();
+        return ElementsKind::PackedF64(data);
+    }
+    ElementsKind::PackedValues(values.to_vec())
+}
+
+fn elements_from_owned(values: Vec<Value>) -> ElementsKind {
+    if values.is_empty() {
+        return ElementsKind::Empty;
+    }
+    if values.iter().all(|value| value.is_i32()) {
+        let data = values
+            .iter()
+            .map(|value| value.as_i32_unchecked())
+            .collect();
+        return ElementsKind::PackedI32(data);
+    }
+    if values.iter().all(|value| value.is_number()) {
+        let data = values
+            .iter()
+            .map(|value| value.as_f64().unwrap_or(f64::NAN))
+            .collect();
+        return ElementsKind::PackedF64(data);
+    }
+    ElementsKind::PackedValues(values)
+}
+
+pub(crate) fn set_array_values(vm: &mut Vm, id: ObjectId, values: &[Value]) {
+    let new_id = vm.heap.alloc_elements(elements_from_values(values));
+    let mut header = vm.heap.header(id);
     if let Some(old) = header.elements {
         vm.heap.elements.free(old);
     }
-    let mut next = header;
-    next.elements = Some(new_id);
-    vm.heap.set_header(id, &next);
+    header.elements = Some(new_id);
+    vm.heap.set_header(id, &header);
 }
 
-pub(crate) fn make_array(vm: &mut Vm, values: &[Value]) -> R<Value> {
+/// Appends a heap string's UTF-16 code units as UTF-8 without intermediate allocations.
+pub(crate) fn append_string_utf8(strings: &StringArena, id: StringId, out: &mut String) {
+    if id.0 == 0 {
+        return;
+    }
+    if !id.is_gc_managed() {
+        if id.0 <= 128 {
+            out.push((id.0 - 1) as u8 as char);
+        }
+        return;
+    }
+    match strings.get(id).map(|data| &data.kind) {
+        Some(StringKind::Latin1(bytes)) => out.extend(bytes.iter().map(|&byte| char::from(byte))),
+        Some(StringKind::Utf16(units)) => {
+            let decoded = char::decode_utf16(units.iter().copied());
+            out.extend(decoded.map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        }
+        _ => {
+            let decoded = char::decode_utf16(strings.code_units(id));
+            out.extend(decoded.map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        }
+    }
+}
+
+fn string_code_unit_at(strings: &StringArena, mut id: StringId, mut index: u32) -> Option<u16> {
+    loop {
+        if id.0 == 0 {
+            return None;
+        }
+        if !id.is_gc_managed() {
+            return (index == 0 && id.0 <= 128).then_some((id.0 - 1) as u16);
+        }
+        match &strings.get(id)?.kind {
+            StringKind::Latin1(bytes) => return bytes.get(index as usize).map(|&b| u16::from(b)),
+            StringKind::Utf16(units) => return units.get(index as usize).copied(),
+            StringKind::Slice { parent, start, len } => {
+                if index >= *len {
+                    return None;
+                }
+                index += *start;
+                id = *parent;
+            }
+            StringKind::Rope { left, right, .. } => {
+                let left_len = strings.len(*left);
+                if index < left_len {
+                    id = *left;
+                } else {
+                    index -= left_len;
+                    id = *right;
+                }
+            }
+        }
+    }
+}
+
+/// Resolves a DataView receiver to its backing ArrayBuffer object id.
+pub(crate) fn dataview_buffer(vm: &Vm, this: Value) -> R<ObjectId> {
+    let non_view = || err(ErrorKind::TypeError, DATAVIEW_RECEIVER_ERROR);
+    let id = this
+        .as_object()
+        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::TypedArray)
+        .ok_or_else(non_view)?;
+    let header = vm.heap.header(id);
+    let Some(view) = vm.heap.typed_arrays.get_raw(header.payload as u32).copied() else {
+        return Err(err(ErrorKind::TypeError, "invalid DataView"));
+    };
+    if view.kind != TYPED_DATA_VIEW {
+        return Err(non_view());
+    }
+    view.buffer
+        .ok_or_else(|| err(ErrorKind::TypeError, "DataView has no buffer"))
+}
+
+/// Converts a DataView byte offset argument to an index.
+pub(crate) fn dataview_offset(vm: &mut Vm, args: &[Value]) -> R<usize> {
+    if let Some(int) = arg(args, 0).as_i32() {
+        if int < 0 {
+            return Err(err(ErrorKind::RangeError, "invalid DataView offset"));
+        }
+        return Ok(int as usize);
+    }
+    let offset = to_num(vm, arg(args, 0))?;
+    if !offset.is_finite() || offset < 0.0 || offset.fract() != 0.0 {
+        return Err(err(ErrorKind::RangeError, "invalid DataView offset"));
+    }
+    Ok(offset as usize)
+}
+
+pub(crate) fn make_array_owned(vm: &mut Vm, values: Vec<Value>) -> R<Value> {
     with_roots(vm, |vm| {
-        for &value in values {
+        for &value in &values {
             vm.root_temp(value);
         }
         let id = fresh_object(
@@ -213,9 +349,16 @@ pub(crate) fn make_array(vm: &mut Vm, values: &[Value]) -> R<Value> {
         );
         let value = Value::from_object(id);
         vm.root_temp(value);
-        set_array_values(vm, id, values);
+        let elements = vm.heap.alloc_elements(elements_from_owned(values));
+        let mut header = vm.heap.header(id);
+        header.elements = Some(elements);
+        vm.heap.set_header(id, &header);
         Ok(value)
     })
+}
+
+pub(crate) fn make_array(vm: &mut Vm, values: &[Value]) -> R<Value> {
+    make_array_owned(vm, values.to_vec())
 }
 
 pub(crate) fn array_with_len(vm: &mut Vm, len: u32) -> R<Value> {
@@ -246,7 +389,11 @@ pub(crate) fn normalize_index(vm: &mut Vm, value: Value, len: u32, default: u32)
     if value.is_undefined() {
         return Ok(default);
     }
-    let number = to_num(vm, value)?;
+    let number = if let Some(int) = value.as_i32() {
+        f64::from(int)
+    } else {
+        to_num(vm, value)?
+    };
     if number.is_nan() {
         return Ok(0);
     }
@@ -261,7 +408,7 @@ fn bigint_to_f64(vm: &Vm, value: Value) -> Option<f64> {
     value
         .as_bigint()
         .and_then(|id| vm.heap.bigint(id))
-        .map(|big| big.to_string().parse::<f64>().unwrap_or(f64::NAN))
+        .map(bigint_ops::to_f64)
 }
 
 fn object_ctor(
@@ -321,7 +468,7 @@ fn object_keys(
     args: &[Value],
 ) -> R<Value> {
     let keys = crate::vm::own_enumerable_keys(vm, host, arg(args, 0))?;
-    make_array(vm, &keys)
+    make_array_owned(vm, keys)
 }
 
 fn object_assign(
@@ -474,6 +621,9 @@ fn number_ctor(
         return Ok(Value::from_i32(0));
     }
     let source = args[0];
+    if source.is_number() {
+        return Ok(source);
+    }
     if source.is_bigint() {
         let number = bigint_to_f64(vm, source).unwrap_or(f64::NAN);
         return Ok(Value::from_number(number));
@@ -497,50 +647,6 @@ fn is_finite(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
     })
 }
 
-fn parse_int_impl(text: &str, radix: i32) -> f64 {
-    let trimmed = text.trim_start();
-    let (negative, rest) = match trimmed.as_bytes().first() {
-        Some(b'-') => (true, &trimmed[1..]),
-        Some(b'+') => (false, &trimmed[1..]),
-        _ => (false, trimmed),
-    };
-    let mut base = radix;
-    let mut digits = rest;
-    if base == 0 {
-        if let Some(stripped) = digits
-            .strip_prefix("0x")
-            .or_else(|| digits.strip_prefix("0X"))
-        {
-            base = 16;
-            digits = stripped;
-        } else {
-            base = 10;
-        }
-    } else if base == 16
-        && let Some(stripped) = digits
-            .strip_prefix("0x")
-            .or_else(|| digits.strip_prefix("0X"))
-    {
-        digits = stripped;
-    }
-    if !(2..=36).contains(&base) {
-        return f64::NAN;
-    }
-    let mut value = 0.0f64;
-    let mut count = 0usize;
-    for ch in digits.chars() {
-        let Some(digit) = ch.to_digit(base as u32) else {
-            break;
-        };
-        value = value * f64::from(base) + f64::from(digit);
-        count += 1;
-    }
-    if count == 0 {
-        return f64::NAN;
-    }
-    if negative { -value } else { value }
-}
-
 fn parse_int(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let text = to_text(vm, arg(args, 0))?;
     let radix = if args.len() > 1 {
@@ -549,7 +655,7 @@ fn parse_int(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
     } else {
         0
     };
-    Ok(Value::from_number(parse_int_impl(&text, radix)))
+    Ok(Value::from_number(number_ops::parse_int(&text, radix)))
 }
 
 fn parse_float(
@@ -559,42 +665,7 @@ fn parse_float(
     args: &[Value],
 ) -> R<Value> {
     let text = to_text(vm, arg(args, 0))?;
-    let trimmed = text.trim_start();
-    let bytes = trimmed.as_bytes();
-    let mut end = 0usize;
-    if matches!(bytes.first(), Some(b'+') | Some(b'-')) {
-        end = 1;
-    }
-    let mut seen_digit = false;
-    while end < bytes.len() && bytes[end].is_ascii_digit() {
-        end += 1;
-        seen_digit = true;
-    }
-    if end < bytes.len() && bytes[end] == b'.' {
-        end += 1;
-        while end < bytes.len() && bytes[end].is_ascii_digit() {
-            end += 1;
-            seen_digit = true;
-        }
-    }
-    if seen_digit && end < bytes.len() && matches!(bytes[end], b'e' | b'E') {
-        let mut exp = end + 1;
-        if exp < bytes.len() && matches!(bytes[exp], b'+' | b'-') {
-            exp += 1;
-        }
-        let digits_start = exp;
-        while exp < bytes.len() && bytes[exp].is_ascii_digit() {
-            exp += 1;
-        }
-        if exp > digits_start {
-            end = exp;
-        }
-    }
-    if !seen_digit {
-        return Ok(Value::from_f64(f64::NAN));
-    }
-    let value = trimmed[..end].parse::<f64>().unwrap_or(f64::NAN);
-    Ok(Value::from_number(value))
+    Ok(Value::from_number(number_ops::parse_float(&text)))
 }
 
 fn bigint_ctor(
@@ -615,10 +686,15 @@ fn bigint_ctor(
                 "cannot convert a non-integer to BigInt",
             ));
         }
-        BigInt::parse_bytes(format!("{:.0}", number).as_bytes(), 10).unwrap_or_default()
+        if (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&number) {
+            BigInt::from(number as i64)
+        } else {
+            BigInt::parse_bytes(format!("{:.0}", number).as_bytes(), 10).unwrap_or_default()
+        }
     } else if source.is_string() {
         let text = to_text(vm, source)?;
-        parse_bigint_text(text.trim())?
+        bigint_ops::from_str_ecma(&text)
+            .ok_or_else(|| err(ErrorKind::SyntaxError, "invalid BigInt string"))?
     } else if source.is_bool() {
         BigInt::from(if to_bool(vm, source) { 1 } else { 0 })
     } else {
@@ -626,36 +702,6 @@ fn bigint_ctor(
     };
     let id = vm.heap.alloc_bigint(big);
     Ok(Value::from_bigint(id))
-}
-
-fn parse_bigint_text(text: &str) -> R<BigInt> {
-    if text.is_empty() {
-        return Ok(BigInt::from(0));
-    }
-    let (negative, body) = if let Some(rest) = text.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = text.strip_prefix('+') {
-        (false, rest)
-    } else {
-        (false, text)
-    };
-    let (radix, digits) =
-        if let Some(rest) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
-            (16, rest)
-        } else if let Some(rest) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
-            (8, rest)
-        } else if let Some(rest) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
-            (2, rest)
-        } else {
-            (10, body)
-        };
-    let Some(mut value) = BigInt::parse_bytes(digits.as_bytes(), radix) else {
-        return Err(err(ErrorKind::SyntaxError, "invalid BigInt string"));
-    };
-    if negative {
-        value = -value;
-    }
-    Ok(value)
 }
 
 fn string_ctor(
@@ -670,22 +716,27 @@ fn string_ctor(
     Ok(Value::from_string(to_str(vm, args[0])?))
 }
 
+fn char_code_unit(vm: &Vm, value: Value) -> R<u16> {
+    if let Some(int) = value.as_i32() {
+        return Ok((int as u32 & 0xFFFF) as u16);
+    }
+    let number = to_num(vm, value)?;
+    Ok(if number.is_finite() {
+        (number.trunc() as i64).rem_euclid(65_536) as u16
+    } else {
+        0
+    })
+}
+
 fn string_from_char_code(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let mut units = Vec::with_capacity(args.len());
+    let mut units = smallvec::SmallVec::<[u16; 8]>::with_capacity(args.len());
     for &value in args {
-        let number = to_num(vm, value)?;
-        let unit = if number.is_finite() {
-            let trunc = number.trunc() as i64;
-            trunc.rem_euclid(65_536) as u16
-        } else {
-            0
-        };
-        units.push(unit);
+        units.push(char_code_unit(vm, value)?);
     }
     Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
 }
@@ -699,14 +750,20 @@ fn string_char_code_at(
     let Some(id) = this.as_string() else {
         return Ok(Value::from_f64(f64::NAN));
     };
-    let index = to_num(vm, arg(args, 0))?;
-    if !index.is_finite() || index < 0.0 {
-        return Ok(Value::from_f64(f64::NAN));
-    }
-    let index = index.trunc() as usize;
-    let units = vm.heap.strings.code_units(id);
-    match units.get(index) {
-        Some(&unit) => Ok(Value::from_i32(i32::from(unit))),
+    let index = if let Some(int) = arg(args, 0).as_i32() {
+        if int < 0 {
+            return Ok(Value::from_f64(f64::NAN));
+        }
+        int as u32
+    } else {
+        let number = to_num(vm, arg(args, 0))?;
+        if !number.is_finite() || number < 0.0 {
+            return Ok(Value::from_f64(f64::NAN));
+        }
+        number.trunc() as u32
+    };
+    match string_code_unit_at(&vm.heap.strings, id, index) {
+        Some(unit) => Ok(Value::from_i32(i32::from(unit))),
         None => Ok(Value::from_f64(f64::NAN)),
     }
 }
@@ -721,14 +778,10 @@ fn string_slice(
         return Ok(Value::from_string(StringId::EMPTY));
     };
     let length = vm.heap.strings.len(id);
-    let start = normalize_index(vm, arg(args, 0), length, 0)?;
-    let end = normalize_index(vm, arg(args, 1), length, length)?;
-    if start >= end {
-        return Ok(Value::from_string(StringId::EMPTY));
-    }
-    let units = vm.heap.strings.code_units(id);
-    let slice = &units[start as usize..end as usize];
-    Ok(Value::from_string(vm.heap.strings.intern_utf16(slice)))
+    let start = normalize_index(vm, arg(args, 0), length, 0)? as i64;
+    let end = normalize_index(vm, arg(args, 1), length, length)? as i64;
+    let id = string_ops::slice(&mut vm.heap, id, start, Some(end));
+    Ok(Value::from_string(id))
 }
 
 fn string_index_of(
@@ -741,30 +794,14 @@ fn string_index_of(
         return Ok(Value::from_i32(-1));
     };
     let search = to_str(vm, arg(args, 0))?;
-    let haystack = vm.heap.strings.code_units(id);
-    let needle = vm.heap.strings.code_units(search);
-    let from = if args.len() > 1 {
+    let pos = if args.len() > 1 {
         let n = to_num(vm, args[1])?;
-        if n.is_nan() {
-            0
-        } else {
-            (n.trunc() as i64).clamp(0, haystack.len() as i64) as usize
-        }
+        if n.is_nan() { 0 } else { n.trunc() as i64 }
     } else {
         0
     };
-    if needle.is_empty() {
-        return Ok(Value::from_i32(from as i32));
-    }
-    for start in from..haystack.len() {
-        if haystack.len() - start < needle.len() {
-            break;
-        }
-        if haystack[start..start + needle.len()] == needle[..] {
-            return Ok(Value::from_i32(start as i32));
-        }
-    }
-    Ok(Value::from_i32(-1))
+    let found = string_ops::index_of(&mut vm.heap, id, search, pos);
+    Ok(Value::from_i32(found.map_or(-1, |index| index as i32)))
 }
 
 fn string_split(
@@ -797,7 +834,7 @@ fn string_split(
                 vm.root_temp(value);
                 parts.push(value);
             }
-            return make_array(vm, &parts);
+            return make_array_owned(vm, parts);
         }
         let mut start = 0usize;
         let mut index = 0usize;
@@ -817,13 +854,8 @@ fn string_split(
         let value = Value::from_string(piece);
         vm.root_temp(value);
         parts.push(value);
-        make_array(vm, &parts)
+        make_array_owned(vm, parts)
     })
-}
-
-fn math_unary(vm: &mut Vm, args: &[Value], op: fn(f64) -> f64) -> R<Value> {
-    let value = to_num(vm, arg(args, 0))?;
-    Ok(Value::from_number(op(value)))
 }
 
 macro_rules! math_unary_fn {
@@ -834,7 +866,8 @@ macro_rules! math_unary_fn {
             _this: Value,
             args: &[Value],
         ) -> R<Value> {
-            math_unary(vm, args, f64::$method)
+            let value = to_num(vm, arg(args, 0))?;
+            Ok(Value::from_number(f64::$method(value)))
         }
     };
 }
@@ -882,8 +915,8 @@ fn math_max(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Va
 }
 
 fn math_imul(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    let a = to_i32(vm, arg(args, 0))?;
-    let b = to_i32(vm, arg(args, 1))?;
+    let a = arg_i32(vm, arg(args, 0))?;
+    let b = arg_i32(vm, arg(args, 1))?;
     Ok(Value::from_i32(a.wrapping_mul(b)))
 }
 
@@ -893,7 +926,7 @@ fn math_clz32(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let value = to_i32(vm, arg(args, 0))? as u32;
+    let value = arg_i32(vm, arg(args, 0))? as u32;
     Ok(Value::from_i32(value.leading_zeros() as i32))
 }
 

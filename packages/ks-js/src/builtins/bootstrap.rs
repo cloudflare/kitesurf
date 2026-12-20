@@ -4,10 +4,14 @@
 
 //! Minimal Wave-1 realm bootstrap: arrays, regex, typed arrays, DataView, and install.
 
+use std::cell::RefCell;
+
+use super::array_ops::{self, IndexEqMode};
 use super::{
-    FALSE, R, TRUE, alloc_proto, arg, array_get, array_id, array_len, array_with_len, ctor, err,
-    ensure_elements, fresh_object, global_fn, make_array, method, normalize_index,
-    set_array_values, set_prop, to_bool, to_i32, to_num, to_str, to_text, with_roots,
+    FALSE, R, TRUE, alloc_proto, append_string_utf8, arg, array_get, array_id, array_len,
+    array_with_len, ctor, dataview_buffer, dataview_offset, err, ensure_elements, fresh_object,
+    global_fn, make_array, make_array_owned, method, normalize_index, set_array_values, set_prop,
+    to_bool, to_i32, to_num, to_str, to_text, with_roots,
 };
 use crate::error::ErrorKind;
 use crate::heap::{ArrayBufferData, ElementsKind, ObjHeader, ObjectKind, SlabClass, TypedArrayData};
@@ -19,14 +23,17 @@ use crate::realm::{
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{Vm, ops, set_element};
 
+const NON_REGEXP_ERROR: &str = "RegExp.prototype.test called on non-RegExp";
+
 fn array_ctor(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    if args.len() == 1 && args[0].is_number() {
-        let number = to_num(vm, args[0])?;
+    if args.len() == 1
+        && let Some(number) = args[0].as_f64()
+    {
         if !number.is_finite()
             || number < 0.0
             || number.fract() != 0.0
@@ -47,7 +54,7 @@ fn array_is_array(
 ) -> R<Value> {
     let is_array = arg(args, 0)
         .as_object()
-        .is_some_and(|id| vm.heap.header(id).kind == ObjectKind::Array);
+        .is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Array);
     Ok(if is_array { TRUE } else { FALSE })
 }
 
@@ -72,32 +79,21 @@ fn array_push(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
 
 fn array_pop(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> R<Value> {
     let id = array_id(vm, this)?;
-    let len = array_len(vm, id);
+    let Some(elements) = vm.heap.elements_of(id) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let len = vm.heap.elements.len(elements);
     if len == 0 {
         return Ok(Value::UNDEFINED);
     }
-    let last = len - 1;
-    let value = array_get(vm, id, last);
-    if let Some(elements) = vm.heap.header(id).elements
-        && let Some(kind) = vm.heap.elements.get_mut(elements)
-    {
-        match kind {
-            ElementsKind::PackedI32(data) => {
-                data.pop();
-            }
-            ElementsKind::PackedF64(data) => {
-                data.pop();
-            }
-            ElementsKind::PackedValues(data) => {
-                data.pop();
-            }
-            ElementsKind::Sparse(map) => {
-                map.remove(&last);
-            }
-            ElementsKind::Empty => {}
-        }
+    let Some(kind) = vm.heap.elements.get_mut(elements) else {
+        return Ok(Value::UNDEFINED);
+    };
+    if let ElementsKind::Sparse(map) = kind {
+        let removed = map.remove(&(len - 1)).filter(|value| !value.is_empty());
+        return Ok(removed.unwrap_or(Value::UNDEFINED));
     }
-    Ok(value)
+    Ok(array_ops::pop_dense(kind).unwrap_or(Value::UNDEFINED))
 }
 
 fn array_slice(
@@ -110,36 +106,76 @@ fn array_slice(
     let len = array_len(vm, id);
     let start = normalize_index(vm, arg(args, 0), len, 0)?;
     let end = normalize_index(vm, arg(args, 1), len, len)?;
+    if let Some(kind) = vm
+        .heap
+        .elements_of(id)
+        .and_then(|elements| vm.heap.elements.get(elements))
+        .and_then(|kind| array_ops::slice_dense(kind, start, end))
+    {
+        return with_roots(vm, |vm| {
+            vm.root_temp(this);
+            let id = fresh_object(
+                vm,
+                ObjectKind::Array,
+                SlabClass::Class0,
+                ShapeId::DENSE_ARRAY,
+                vm.intrinsics.array_proto,
+            );
+            let value = Value::from_object(id);
+            vm.root_temp(value);
+            let elements = vm.heap.alloc_elements(kind);
+            let mut header = vm.heap.header(id);
+            header.elements = Some(elements);
+            vm.heap.set_header(id, &header);
+            Ok(value)
+        });
+    }
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let mut values = Vec::new();
+        let mut values = Vec::with_capacity((end - start) as usize);
         for index in start..end {
             let value = array_get(vm, id, index);
             vm.root_temp(value);
             values.push(value);
         }
-        make_array(vm, &values)
+        make_array_owned(vm, values)
     })
 }
 
 fn array_join(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let id = array_id(vm, this)?;
-    let separator = if arg(args, 0).is_undefined() {
-        ",".to_owned()
+    let separator = arg(args, 0);
+    let separator_id = if separator.is_undefined() {
+        None
     } else {
-        to_text(vm, arg(args, 0))?
+        Some(to_str(vm, separator)?)
     };
-    let len = array_len(vm, id);
-    let mut out = String::new();
+    let Some(elements) = vm.heap.elements_of(id) else {
+        return Ok(super::sval(vm, ""));
+    };
+    let len = vm.heap.elements.len(elements);
+    let mut out = String::with_capacity((len as usize).min(64) * 8);
     for index in 0..len {
         if index > 0 {
-            out.push_str(&separator);
+            if let Some(seed) = separator_id {
+                append_string_utf8(&vm.heap.strings, seed, &mut out);
+            } else {
+                out.push(',');
+            }
         }
-        let value = array_get(vm, id, index);
+        let value = match vm.heap.elements.get_elem(elements, index) {
+            Some(value) if !value.is_empty() => value,
+            _ => Value::UNDEFINED,
+        };
         if value.is_nullish() {
             continue;
         }
-        out.push_str(&to_text(vm, value)?);
+        let text = if let Some(id) = value.as_string() {
+            id
+        } else {
+            to_str(vm, value)?
+        };
+        append_string_utf8(&vm.heap.strings, text, &mut out);
     }
     Ok(super::sval(vm, &out))
 }
@@ -164,7 +200,7 @@ fn array_map(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
             vm.root_temp(mapped);
             results.push(mapped);
         }
-        make_array(vm, &results)
+        make_array_owned(vm, results)
     })
 }
 
@@ -225,11 +261,36 @@ fn array_index_of(
     } else {
         0
     };
-    for index in from..len {
-        let value = array_get(vm, id, index);
-        if ops::strict_eq_value(vm, value, search) {
-            return Ok(Value::from_i32(index as i32));
+    let Some(elements) = vm.heap.elements_of(id) else {
+        return Ok(Value::from_i32(-1));
+    };
+    let Some(kind) = vm.heap.elements.get(elements) else {
+        return Ok(Value::from_i32(-1));
+    };
+    match kind {
+        ElementsKind::PackedI32(_) | ElementsKind::PackedF64(_) => {
+            if let Some(index) =
+                array_ops::index_of_dense(kind, search, from, IndexEqMode::StrictEq)
+            {
+                return Ok(Value::from_i32(index as i32));
+            }
         }
+        ElementsKind::PackedValues(data) => {
+            for (index, &value) in data.iter().enumerate().skip(from as usize) {
+                if !value.is_empty() && ops::strict_eq_value(vm, value, search) {
+                    return Ok(Value::from_i32(index as i32));
+                }
+            }
+        }
+        ElementsKind::Sparse(_) => {
+            for index in from..len {
+                let value = array_get(vm, id, index);
+                if ops::strict_eq_value(vm, value, search) {
+                    return Ok(Value::from_i32(index as i32));
+                }
+            }
+        }
+        ElementsKind::Empty => {}
     }
     Ok(Value::from_i32(-1))
 }
@@ -255,6 +316,10 @@ fn array_splice(
     };
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        for &item in args.iter().skip(2) {
+            vm.root_temp(item);
+        }
+        let items = if args.len() > 2 { &args[2..] } else { &[] };
         let mut current = Vec::with_capacity(len as usize);
         for index in 0..len {
             let value = array_get(vm, id, index);
@@ -262,17 +327,12 @@ fn array_splice(
             current.push(value);
         }
         let removed: Vec<Value> = current[start as usize..(start + delete_count) as usize].to_vec();
-        let mut items = Vec::new();
-        for &item in args.iter().skip(2) {
-            vm.root_temp(item);
-            items.push(item);
-        }
         let mut next = Vec::with_capacity(current.len() - removed.len() + items.len());
         next.extend_from_slice(&current[..start as usize]);
-        next.extend_from_slice(&items);
+        next.extend_from_slice(items);
         next.extend_from_slice(&current[(start + delete_count) as usize..]);
         set_array_values(vm, id, &next);
-        make_array(vm, &removed)
+        make_array_owned(vm, removed)
     })
 }
 
@@ -330,38 +390,53 @@ fn array_sort(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
     })
 }
 
+type CachedRegex = (String, String, regress::Regex);
+
+thread_local! {
+    static REGEXP_CACHE: RefCell<Vec<CachedRegex>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline(never)]
+fn cached_regexp_find(
+    cache: &mut Vec<CachedRegex>,
+    pattern: String,
+    flags: String,
+    text: &str,
+) -> R<bool> {
+    if let Some(entry) = cache.iter().find(|e| e.0 == pattern && e.1 == flags) {
+        return Ok(entry.2.find(text).is_some());
+    }
+    let regex = regress::Regex::with_flags(&pattern, flags.as_str())
+        .map_err(|_| err(ErrorKind::SyntaxError, "invalid regular expression"))?;
+    let matched = regex.find(text).is_some();
+    if cache.len() >= 8 {
+        cache.remove(0);
+    }
+    cache.push((pattern, flags, regex));
+    Ok(matched)
+}
+
 fn regexp_test(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let Some(id) = this.as_object() else {
-        return Err(err(
-            ErrorKind::TypeError,
-            "RegExp.prototype.test called on non-RegExp",
-        ));
-    };
+    let non_regexp = || err(ErrorKind::TypeError, NON_REGEXP_ERROR);
+    let id = this
+        .as_object()
+        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::RegExp)
+        .ok_or_else(non_regexp)?;
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::RegExp {
-        return Err(err(
-            ErrorKind::TypeError,
-            "RegExp.prototype.test called on non-RegExp",
-        ));
-    }
     let Some(data) = vm.heap.regexps.get_raw(header.payload as u32).copied() else {
         return Err(err(ErrorKind::TypeError, "invalid RegExp object"));
     };
     let pattern = vm.heap.strings.to_rust_string_lossy(data.source);
     let flags = vm.heap.strings.to_rust_string_lossy(data.flags);
     let text = to_text(vm, arg(args, 0))?;
-    let regex = regress::Regex::with_flags(&pattern, flags.as_str())
-        .map_err(|_| err(ErrorKind::SyntaxError, "invalid regular expression"))?;
-    Ok(if regex.find(&text).is_some() {
-        TRUE
-    } else {
-        FALSE
-    })
+    let matched = REGEXP_CACHE
+        .with(|cell| cached_regexp_find(&mut cell.borrow_mut(), pattern, flags, &text))?;
+    Ok(if matched { TRUE } else { FALSE })
 }
 
 fn regexp_ctor(
@@ -438,7 +513,7 @@ fn make_typed_array(
         let size = typed_elem_size(kind).max(1);
         if let Some(buffer_id) = source
             .as_object()
-            .filter(|id| vm.heap.header(*id).kind == ObjectKind::ArrayBuffer)
+            .filter(|id| vm.heap.kind_of(*id) == ObjectKind::ArrayBuffer)
         {
             let header = vm.heap.header(buffer_id);
             let total = vm
@@ -461,7 +536,7 @@ fn make_typed_array(
         }
         if let Some(array_id) = source
             .as_object()
-            .filter(|id| vm.heap.header(*id).kind == ObjectKind::Array)
+            .filter(|id| vm.heap.kind_of(*id) == ObjectKind::Array)
         {
             let length = array_len(vm, array_id);
             let buffer = alloc_buffer(vm, length as usize * size);
@@ -547,7 +622,7 @@ fn dataview_ctor(
     let source = arg(args, 0);
     let Some(buffer_id) = source
         .as_object()
-        .filter(|id| vm.heap.header(*id).kind == ObjectKind::ArrayBuffer)
+        .filter(|id| vm.heap.kind_of(*id) == ObjectKind::ArrayBuffer)
     else {
         return Err(err(
             ErrorKind::TypeError,
@@ -568,53 +643,19 @@ fn dataview_ctor(
     })
 }
 
-fn dataview_view(vm: &Vm, this: Value) -> R<ArrayBufferData> {
-    let Some(id) = this.as_object() else {
-        return Err(err(
-            ErrorKind::TypeError,
-            "DataView method called on non-DataView",
-        ));
-    };
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::TypedArray {
-        return Err(err(
-            ErrorKind::TypeError,
-            "DataView method called on non-DataView",
-        ));
-    }
-    let Some(view) = vm.heap.typed_arrays.get_raw(header.payload as u32).copied() else {
-        return Err(err(ErrorKind::TypeError, "invalid DataView"));
-    };
-    if view.kind != TYPED_DATA_VIEW {
-        return Err(err(
-            ErrorKind::TypeError,
-            "DataView method called on non-DataView",
-        ));
-    }
-    let Some(buffer) = view.buffer else {
-        return Err(err(ErrorKind::TypeError, "DataView has no buffer"));
-    };
-    let header = vm.heap.header(buffer);
-    vm.heap
-        .array_buffers
-        .get_raw(header.payload as u32)
-        .cloned()
-        .ok_or_else(|| err(ErrorKind::TypeError, "invalid ArrayBuffer"))
-}
-
 fn dataview_get_i32(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let data = dataview_view(vm, this)?;
-    let offset = to_num(vm, arg(args, 0))?;
-    if !offset.is_finite() || offset < 0.0 || offset.fract() != 0.0 {
-        return Err(err(ErrorKind::RangeError, "invalid DataView offset"));
-    }
+    let buffer = dataview_buffer(vm, this)?;
+    let start = dataview_offset(vm, args)?;
     let little = args.len() > 2 && !args[2].is_undefined() && to_bool(vm, args[2]);
-    let start = offset as usize;
+    let header = vm.heap.header(buffer);
+    let Some(data) = vm.heap.array_buffers.get_raw(header.payload as u32) else {
+        return Err(err(ErrorKind::TypeError, "invalid ArrayBuffer"));
+    };
     let Some(bytes) = data.bytes.get(start..start + 4) else {
         return Err(err(ErrorKind::RangeError, "DataView offset out of range"));
     };
@@ -633,40 +674,14 @@ fn dataview_set_i32(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let offset = to_num(vm, arg(args, 0))?;
-    if !offset.is_finite() || offset < 0.0 || offset.fract() != 0.0 {
-        return Err(err(ErrorKind::RangeError, "invalid DataView offset"));
-    }
+    let start = dataview_offset(vm, args)?;
     let little = args.len() > 3 && !args[3].is_undefined() && to_bool(vm, args[3]);
     let value = to_i32(vm, arg(args, 1))?;
-    let Some(id) = this.as_object() else {
-        return Err(err(
-            ErrorKind::TypeError,
-            "DataView method called on non-DataView",
-        ));
-    };
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::TypedArray {
-        return Err(err(
-            ErrorKind::TypeError,
-            "DataView method called on non-DataView",
-        ));
-    }
-    let Some(view) = vm.heap.typed_arrays.get_raw(header.payload as u32).copied() else {
-        return Err(err(ErrorKind::TypeError, "invalid DataView"));
-    };
-    let Some(buffer) = view.buffer else {
-        return Err(err(ErrorKind::TypeError, "DataView has no buffer"));
-    };
-    let buffer_header = vm.heap.header(buffer);
-    let Some(data) = vm
-        .heap
-        .array_buffers
-        .get_raw_mut(buffer_header.payload as u32)
-    else {
+    let buffer = dataview_buffer(vm, this)?;
+    let header = vm.heap.header(buffer);
+    let Some(data) = vm.heap.array_buffers.get_raw_mut(header.payload as u32) else {
         return Err(err(ErrorKind::TypeError, "invalid ArrayBuffer"));
     };
-    let start = offset as usize;
     let Some(target) = data.bytes.get_mut(start..start + 4) else {
         return Err(err(ErrorKind::RangeError, "DataView offset out of range"));
     };
