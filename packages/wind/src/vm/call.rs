@@ -6,9 +6,10 @@
 
 use smallvec::SmallVec;
 
+use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_CALLABLE, ObjectKind, ObjHeader, SlabClass};
+use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHandle, HostHooks};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
@@ -611,6 +612,10 @@ pub(crate) fn construct_ic(
     }
     let result = match header.kind {
         ObjectKind::NativeFn => {
+            if header.flags & FLAG_CTOR == 0 || header.flags & FLAG_NON_CONSTRUCTIBLE != 0 {
+                let error = JsError::new(ErrorKind::TypeError, "value is not a constructor");
+                return fail_call(vm, instr_pc, error);
+            }
             let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
                 let error = JsError::new(ErrorKind::InternalError, "native function is missing");
                 return fail_call(vm, instr_pc, error);
@@ -910,7 +915,6 @@ mod tests {
             let value = args.first().and_then(|value| value.as_i32()).unwrap_or(0);
             Some(Ok(Value::from_i32(value + 100)))
         }
-
         fn host_get_prop(
             &mut self,
             _vm: &mut Vm,
@@ -921,7 +925,6 @@ mod tests {
             self.get_calls += 1;
             Ok(self.get_value)
         }
-
         fn host_call(
             &mut self,
             _vm: &mut Vm,
@@ -933,7 +936,6 @@ mod tests {
             Ok(Value::from_i32(55))
         }
     }
-
     fn method_chunk(vm: &mut Vm, receiver: Value, atom: Atom, arg: i32) -> ChunkId {
         let mut chunk = ChunkBody {
             max_regs: 4,

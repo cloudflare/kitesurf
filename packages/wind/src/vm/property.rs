@@ -52,8 +52,31 @@ pub(crate) fn is_callable(vm: &Vm, value: Value) -> bool {
         return false;
     };
     let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Proxy {
+        return vm
+            .heap
+            .proxies
+            .get_raw(header.payload as u32)
+            .is_some_and(|data| !data.revoked && is_callable(vm, data.target));
+    }
     matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn)
         || (header.kind == ObjectKind::Host && header.flags & crate::heap::FLAG_CALLABLE != 0)
+}
+
+fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
+    let header = vm.heap.header(id);
+    if header.shape == ShapeId::DICT {
+        return vm
+            .heap
+            .dicts
+            .get_raw(header.aux)
+            .and_then(|dict| dict.get(atom).copied())
+            .is_some_and(|entry| !entry.flags.is_accessor() && !entry.flags.is_writable());
+    }
+    vm.heap
+        .shapes
+        .lookup(header.shape, atom)
+        .is_some_and(|slot| !slot.flags.is_accessor() && !slot.flags.is_writable())
 }
 
 /// Writes an own data property at `offset`, allocating an overflow buffer if needed.
@@ -156,6 +179,12 @@ pub fn set_property(
     }
     if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
         return set_array_length(vm, id, value);
+    }
+    if own_read_only(vm, id, atom) {
+        if strict {
+            return Err(type_error("Cannot assign to read only property"));
+        }
+        return Ok(false);
     }
     if try_set_own(vm, host, id, target, atom, value, strict)? {
         return Ok(true);
@@ -531,4 +560,75 @@ fn set_index(
     vm.heap.set_header(id, &next);
     bump_proto_if_needed(vm, id);
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::error::ErrorKind;
+
+    fn eval(source: &str) -> String {
+        crate::eval_fresh(source).expect("eval")
+    }
+
+    #[test]
+    fn read_only_property_assignments_are_rejected() {
+        assert_eq!(
+            eval(r#"(() => { Math.abs.name = "x"; return Math.abs.name; })()"#),
+            "abs"
+        );
+        let error = crate::eval_fresh(r#""use strict"; Math.abs.name = "x";"#)
+            .expect_err("strict assignment throws");
+        assert_eq!(error.kind, ErrorKind::TypeError);
+        assert_eq!(error.message, "Cannot assign to read only property");
+        let configurable = r#"(() => {
+          const o = {};
+          Object.defineProperty(o, "x", { value: 1, writable: false, configurable: true });
+          o.x = 2;
+          return o.x;
+        })()"#;
+        assert_eq!(eval(configurable), "1");
+        assert_eq!(
+            eval(r#"(() => { const o = { a: 1 }; o.a = 2; return o.a; })()"#),
+            "2"
+        );
+    }
+
+    #[test]
+    fn non_constructible_natives_reject_new() {
+        assert_eq!(
+            eval(
+                r#"(() => { try { new Math.abs(); return "none"; } catch (e) { return e.name; } })()"#
+            ),
+            "TypeError"
+        );
+        assert_eq!(eval("new Array(2).length"), "2");
+    }
+
+    #[test]
+    fn callable_proxy_unwraps_target_recursively() {
+        let nested = r#"(() => {
+          const target = function () { return { done: true }; };
+          const next = new Proxy(new Proxy(target, {}), {});
+          const iter = { next };
+          iter[Symbol.iterator] = function () { return iter; };
+          let count = 0;
+          for (const item of iter) count++;
+          return count;
+        })()"#;
+        assert_eq!(eval(nested), "0");
+        let revoked = r#"(() => {
+          const pair = Proxy.revocable(function () { return { done: true }; }, {});
+          pair.revoke();
+          const iter = { next: pair.proxy };
+          iter[Symbol.iterator] = function () { return iter; };
+          try { for (const item of iter) {} return "none"; } catch (e) { return e.name; }
+        })()"#;
+        assert_eq!(eval(revoked), "TypeError");
+        let non_callable = r#"(() => {
+          const iter = { next: new Proxy({}, {}) };
+          iter[Symbol.iterator] = function () { return iter; };
+          try { for (const item of iter) {} return "none"; } catch (e) { return e.name; }
+        })()"#;
+        assert_eq!(eval(non_callable), "TypeError");
+    }
 }

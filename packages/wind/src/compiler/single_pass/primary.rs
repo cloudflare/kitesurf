@@ -229,6 +229,20 @@ impl SinglePass<'_> {
                 }
                 Ok(Ev::Temp(base))
             }
+            Ev::Elem {
+                obj,
+                key,
+                span: espan,
+            } => {
+                let base = self.alloc_temp()?;
+                let recv = self.alloc_temp()?;
+                self.emit_mov(recv, obj, espan);
+                self.emit_abc(Opcode::GetElem, base, recv, key, espan);
+                let argc = self.parse_args_window(recv)?;
+                let full = Span::new(span.start, self.cur.end);
+                self.emit_abc(Opcode::Call, base, argc, 0, full);
+                Ok(Ev::Temp(base))
+            }
             other => {
                 let base = self.reuse_dst_window()?;
                 let this = self.alloc_temp()?;

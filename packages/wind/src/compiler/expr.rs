@@ -273,6 +273,14 @@ impl<'a> Compiler<'a> {
             } => {
                 if *optional {
                     self.emit_optional_chain(expr, dst)
+                } else if let ExprKind::Member {
+                    object,
+                    property: MemberProp::Expr(key_expr),
+                    optional: false,
+                } = self.arena.expr(*callee).kind
+                    && !matches!(self.arena.expr(object).kind, ExprKind::Super)
+                {
+                    self.emit_computed_method_call(dst, object, key_expr, *args, span)
                 } else {
                     self.emit_call_into(dst, *callee, *args, span)
                 }
@@ -722,32 +730,43 @@ impl<'a> Compiler<'a> {
             }
             MemberProp::Expr(key_expr) => {
                 let mark = self.temp_mark();
-                let direct = if expr_has_effects(self.arena, key_expr) {
-                    None
-                } else {
-                    self.try_direct_local(object)?
-                };
-                let obj = match direct {
-                    Some(reg) => reg,
-                    None => {
-                        let tmp = self.alloc_temp(span)?;
-                        self.compile_expr_to(object, tmp)?;
-                        tmp
-                    }
-                };
-                let key = match self.try_direct_local(key_expr)? {
-                    Some(reg) => reg,
-                    None => {
-                        let tmp = self.alloc_temp(span)?;
-                        self.compile_expr_to(key_expr, tmp)?;
-                        tmp
-                    }
-                };
+                let obj = self.alloc_temp(span)?;
+                self.compile_expr_to(object, obj)?;
+                let key = self.alloc_temp(span)?;
+                self.compile_expr_to(key_expr, key)?;
                 self.emit_abc(Opcode::GetElem, dst, obj, key, span);
                 self.free_temps(mark);
                 Ok(())
             }
         }
+    }
+
+    fn emit_computed_method_call(
+        &mut self,
+        dst: u8,
+        object: ExprId,
+        key_expr: ExprId,
+        args: Range,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let arena = self.arena;
+        let arg_ids = arena.expr_items(args);
+        let argc = arg_ids.len() as u16;
+        let mark = self.temp_mark();
+        let base = self.alloc_temps(2 + argc, span)?;
+        self.compile_expr_to(object, base + 1)?;
+        let key = self.alloc_temp(span)?;
+        self.compile_expr_to(key_expr, key)?;
+        self.emit_abc(Opcode::GetElem, base, base + 1, key, span);
+        for (index, &arg) in arg_ids.iter().enumerate() {
+            self.compile_expr_to(arg, base + 2 + index as u8)?;
+        }
+        self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
+        if base != dst {
+            self.emit_mov(dst, base, span);
+        }
+        self.free_temps(mark);
+        Ok(())
     }
 
     fn emit_super_prop(

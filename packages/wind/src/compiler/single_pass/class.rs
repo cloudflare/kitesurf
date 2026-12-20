@@ -157,13 +157,9 @@ impl SinglePass<'_> {
             let value = self.alloc_temp()?;
             let child = self.compile_function_chunk(parent, Atom::INVALID, true, 0, mspan)?;
             self.emit_new_closure(parent, value, child, mspan)?;
-            if let Some(slot) = self.ic_slot(key) {
-                self.emit_abc(Opcode::SetPropIc, proto, value, slot, mspan);
-            } else {
-                let idx = self.chunk_atom_idx(key)?;
-                let payload = u32::from(proto) | (u32::from(value) << 8) | (u32::from(idx) << 16);
-                self.emit_ext(ExtOp::DefineDataProp, 0, payload, mspan);
-            }
+            let idx = self.chunk_atom_idx(key)?;
+            let payload = u32::from(proto) | (u32::from(value) << 8) | (u32::from(idx) << 16);
+            self.emit_ext(ExtOp::DefineDataProp, 0, payload, mspan);
             self.free_temps(method_mark);
         }
         self.expect_p(P::RBrace)?;
