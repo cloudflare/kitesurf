@@ -124,8 +124,20 @@ pub(crate) fn to_primitive_string(
         .ok_or_else(|| err(ErrorKind::TypeError, "expected a string"))
 }
 
+/// Rejects the Intl-only `islamic` fallback, which Temporal does not accept.
+fn reject_intl_only_calendar(text: &str) -> R<()> {
+    if text.eq_ignore_ascii_case("islamic") {
+        return Err(err(
+            ErrorKind::RangeError,
+            "islamic calendar is only supported in Intl.DateTimeFormat",
+        ));
+    }
+    Ok(())
+}
+
 /// Parses a calendar identifier string.
 pub(crate) fn parse_calendar(text: &str) -> R<Calendar> {
+    reject_intl_only_calendar(text)?;
     Calendar::from_str(text).map_err(temporal_error)
 }
 
@@ -147,6 +159,7 @@ pub(crate) fn calendar_slot_value(
         return Err(err(ErrorKind::TypeError, "calendar must be a string"));
     };
     let text = vm.heap.strings.to_rust_string_lossy(id);
+    reject_intl_only_calendar(&text)?;
     Calendar::try_from_utf8(text.as_bytes()).map_err(temporal_error)
 }
 
@@ -250,17 +263,28 @@ pub(crate) fn read_day_field(
     Ok(Some(to_positive_u8(vm, value)?))
 }
 
-/// Reads a single optional `year` field value.
+/// Reads a single optional `year` field value, falling back to `era`/`eraYear`.
 pub(crate) fn read_year_field(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     object: Value,
 ) -> R<Option<i32>> {
     let value = property(vm, host, Some(object), "year")?;
-    if value.is_undefined() {
+    if !value.is_undefined() {
+        return Ok(Some(to_i32(vm, value)?));
+    }
+    let era = property(vm, host, Some(object), "era")?;
+    let era_year = property(vm, host, Some(object), "eraYear")?;
+    if era_year.is_undefined() || era.is_undefined() {
         return Ok(None);
     }
-    Ok(Some(to_i32(vm, value)?))
+    let year = to_i32(vm, era_year)?;
+    let era_text = to_primitive_string(vm, host, era)?;
+    let lower = era_text.to_ascii_lowercase();
+    if matches!(lower.as_str(), "bc" | "bce") {
+        return Ok(Some(1 - year));
+    }
+    Ok(Some(year))
 }
 
 fn read_era(

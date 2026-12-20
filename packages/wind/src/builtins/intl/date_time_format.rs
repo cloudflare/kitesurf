@@ -15,15 +15,15 @@ use crate::value::Value;
 use crate::vm::Vm;
 
 #[derive(Clone, Debug)]
-struct Config { locale: String, calendar: String, numbering_system: String, time_zone: String, hour_cycle: String, hour12: bool, has_hour: bool, weekday: String, era: String, year: String, month: String, day: String, day_period: String, hour: String, minute: String, second: String, fractional: u32, time_zone_name: String, date_style: String, time_style: String, default_date: bool }
+struct Config { locale: String, calendar: String, numbering_system: String, time_zone: String, hour_cycle: String, hour12: bool, has_hour: bool, weekday: String, era: String, year: String, month: String, day: String, day_period: String, hour: String, minute: String, second: String, fractional: u32, time_zone_name: String, date_style: String, time_style: String, default_date: bool, hour12_opt: String, hour_cycle_opt: String }
 
 impl Config {
     fn encode(&self) -> String {
-        join_fields(&[self.locale.clone(), self.calendar.clone(), self.numbering_system.clone(), self.time_zone.clone(), self.hour_cycle.clone(), self.hour12.to_string(), self.has_hour.to_string(), self.weekday.clone(), self.era.clone(), self.year.clone(), self.month.clone(), self.day.clone(), self.day_period.clone(), self.hour.clone(), self.minute.clone(), self.second.clone(), self.fractional.to_string(), self.time_zone_name.clone(), self.date_style.clone(), self.time_style.clone(), self.default_date.to_string()])
+        join_fields(&[self.locale.clone(), self.calendar.clone(), self.numbering_system.clone(), self.time_zone.clone(), self.hour_cycle.clone(), self.hour12.to_string(), self.has_hour.to_string(), self.weekday.clone(), self.era.clone(), self.year.clone(), self.month.clone(), self.day.clone(), self.day_period.clone(), self.hour.clone(), self.minute.clone(), self.second.clone(), self.fractional.to_string(), self.time_zone_name.clone(), self.date_style.clone(), self.time_style.clone(), self.default_date.to_string(), self.hour12_opt.clone(), self.hour_cycle_opt.clone()])
     }
     fn decode(text: &str) -> Self {
         let fields = split_fields(text); let get = |index: usize| fields.get(index).cloned().unwrap_or_default();
-        Config { locale: get(0), calendar: get(1), numbering_system: get(2), time_zone: get(3), hour_cycle: get(4), hour12: get(5) == "true", has_hour: get(6) == "true", weekday: get(7), era: get(8), year: get(9), month: get(10), day: get(11), day_period: get(12), hour: get(13), minute: get(14), second: get(15), fractional: get(16).parse().unwrap_or(0), time_zone_name: get(17), date_style: get(18), time_style: get(19), default_date: get(20) == "true" }
+        Config { locale: get(0), calendar: get(1), numbering_system: get(2), time_zone: get(3), hour_cycle: get(4), hour12: get(5) == "true", has_hour: get(6) == "true", weekday: get(7), era: get(8), year: get(9), month: get(10), day: get(11), day_period: get(12), hour: get(13), minute: get(14), second: get(15), fractional: get(16).parse().unwrap_or(0), time_zone_name: get(17), date_style: get(18), time_style: get(19), default_date: get(20) == "true", hour12_opt: get(21), hour_cycle_opt: get(22) }
     }
 }
 
@@ -106,8 +106,13 @@ fn default_numbering_system(language: &str) -> &'static str {
 
 fn date_time_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = receiver_for_call(vm, this, date_time_format_ctor, "DateTimeFormat", true)?;
-    let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
-    let options = options_object(vm, arg(args, 1))?;
+    let config = build_config(vm, host, arg(args, 0), arg(args, 1))?;
+    finish_instance(vm, receiver, BRAND_DATE_TIME_FORMAT, &config.encode())
+}
+
+fn build_config(vm: &mut Vm, host: Host<'_>, locales_value: Value, options_value: Value) -> R<Config> {
+    let locales = canonicalize_locale_list(vm, host, locales_value)?;
+    let options = options_object(vm, options_value)?;
     let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
     let requested = locales.first().cloned().unwrap_or_else(|| DEFAULT_LOCALE.to_owned());
     let parsed = canonicalize_tag(&requested).unwrap_or_default();
@@ -175,8 +180,9 @@ fn date_time_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value
     } else if has_hour && let Some(cycle) = parsed.keyword("hc") && cycle != hour_cycle {
         resolved_locale.remove_keyword("hc");
     }
-    let config = Config { locale: resolved_locale.to_string(), calendar, numbering_system, time_zone, hour_cycle, hour12, has_hour, weekday: weekday.unwrap_or_default(), era: era.unwrap_or_default(), year: year.unwrap_or_default(), month: month.unwrap_or_default(), day: day.unwrap_or_default(), day_period: day_period.unwrap_or_default(), hour: hour.unwrap_or_default(), minute: minute.unwrap_or_default(), second: second.unwrap_or_default(), fractional, time_zone_name: time_zone_name.unwrap_or_default(), date_style: date_style.unwrap_or_default(), time_style: time_style.unwrap_or_default(), default_date };
-    finish_instance(vm, receiver, BRAND_DATE_TIME_FORMAT, &config.encode())
+    let hour12_opt = hour12_option.map(|flag| flag.to_string()).unwrap_or_default();
+    let hour_cycle_opt = hour_cycle_option.clone().unwrap_or_default();
+    Ok(Config { locale: resolved_locale.to_string(), calendar, numbering_system, time_zone, hour_cycle, hour12, has_hour, weekday: weekday.unwrap_or_default(), era: era.unwrap_or_default(), year: year.unwrap_or_default(), month: month.unwrap_or_default(), day: day.unwrap_or_default(), day_period: day_period.unwrap_or_default(), hour: hour.unwrap_or_default(), minute: minute.unwrap_or_default(), second: second.unwrap_or_default(), fractional, time_zone_name: time_zone_name.unwrap_or_default(), date_style: date_style.unwrap_or_default(), time_style: time_style.unwrap_or_default(), default_date, hour12_opt, hour_cycle_opt })
 }
 
 fn date_for_format(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
@@ -218,8 +224,18 @@ fn localize(text: &str, system: &str) -> String {
 }
 const MONTHS_SHORT: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const MONTHS_LONG: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const ISLAMIC_MONTHS_SHORT: [&str; 12] = ["Muh.", "Saf.", "Rab. I", "Rab. II", "Jum. I", "Jum. II", "Raj.", "Sha.", "Ram.", "Shaw.", "Dhuʻl-Q.", "Dhuʻl-H."];
+const ISLAMIC_MONTHS_LONG: [&str; 12] = ["Muharram", "Safar", "Rabiʻ I", "Rabiʻ II", "Jumada I", "Jumada II", "Rajab", "Shaʻban", "Ramadan", "Shawwal", "Dhuʻl-Qiʻdah", "Dhuʻl-Hijjah"];
 const WEEKDAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const WEEKDAYS_LONG: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+fn month_name(calendar: &str, month: usize, style: &str) -> &'static str {
+    let islamic = matches!(calendar, "islamic-civil" | "islamic-tbla" | "islamic-umalqura" | "islamic-rgsa");
+    let index = month.min(11);
+    if islamic {
+        return if style == "long" || style == "narrow" { ISLAMIC_MONTHS_LONG[index] } else { ISLAMIC_MONTHS_SHORT[index] };
+    }
+    if style == "long" { MONTHS_LONG[index] } else if style == "narrow" { &MONTHS_LONG[index][..1] } else { MONTHS_SHORT[index] }
+}
 fn day_period(hour: usize, style: &str) -> &'static str {
     let (period, narrow) = if hour < 5 { ("in the morning", "in the morning") }
         else if hour < 6 { ("noon", "n") }
@@ -228,9 +244,16 @@ fn day_period(hour: usize, style: &str) -> &'static str {
         else { ("at night", "at night") };
     if style == "narrow" { narrow } else { period }
 }
+fn hour_cycle_of(config: &Config) -> &str {
+    if !config.hour_cycle.is_empty() { config.hour_cycle.as_str() } else if config.hour12 { "h12" } else { "h23" }
+}
 fn hour_display(hour: usize, config: &Config) -> (usize, Option<&'static str>) {
-    if config.hour12 { let h = if hour.is_multiple_of(12) { 12 } else { hour % 12 }; let marker = if hour < 12 { "AM" } else { "PM" }; (h, Some(marker)) }
-    else { (hour, None) }
+    match hour_cycle_of(config) {
+        "h11" => (hour % 12, Some(if hour < 12 { "AM" } else { "PM" })),
+        "h12" => { let h = hour % 12; (if h == 0 { 12 } else { h }, Some(if hour < 12 { "AM" } else { "PM" })) }
+        "h24" => (if hour == 0 { 24 } else { hour }, None),
+        _ => (hour, None),
+    }
 }
 fn pad2(value: usize) -> String { format!("{value:02}") }
 
@@ -278,12 +301,12 @@ fn format_date_parts(config: &Config, parts: DateParts) -> Vec<(String, String)>
         match config.date_style.as_str() {
             "full" => {
                 push(&mut out, "weekday", WEEKDAYS_LONG[parts.weekday].to_owned()); push(&mut out, "literal", ", ".to_owned());
-                push(&mut out, "month", MONTHS_LONG[parts.month].to_owned()); push(&mut out, "literal", " ".to_owned());
+                push(&mut out, "month", month_name(&config.calendar, parts.month, "long").to_owned()); push(&mut out, "literal", " ".to_owned());
                 push(&mut out, "day", localize_text(&parts.day.to_string())); push(&mut out, "literal", ", ".to_owned());
                 push(&mut out, "year", localize_text(&display_year.to_string()));
             }
             "long" | "medium" => {
-                push(&mut out, "month", MONTHS_LONG[parts.month].to_owned()); push(&mut out, "literal", " ".to_owned());
+                push(&mut out, "month", month_name(&config.calendar, parts.month, if config.date_style == "long" { "long" } else { "short" }).to_owned()); push(&mut out, "literal", " ".to_owned());
                 push(&mut out, "day", localize_text(&parts.day.to_string())); push(&mut out, "literal", ", ".to_owned());
                 push(&mut out, "year", localize_text(&display_year.to_string()));
             }
@@ -316,7 +339,7 @@ fn format_date_parts(config: &Config, parts: DateParts) -> Vec<(String, String)>
         push(&mut out, "year", localize_text(&year)); push_era(&mut out, config, era_text); return out;
     }
     if has_month && !matches!(config.month.as_str(), "numeric" | "2-digit") {
-        let name = match config.month.as_str() { "long" => MONTHS_LONG[parts.month].to_owned(), "narrow" => MONTHS_LONG[parts.month][..1].to_owned(), _ => MONTHS_SHORT[parts.month].to_owned() };
+        let name = month_name(&config.calendar, parts.month, &config.month).to_owned();
         if date_written { push(&mut out, "literal", " ".to_owned()); }
         push(&mut out, "month", name);
         if has_day { push(&mut out, "literal", " ".to_owned()); push(&mut out, "day", localize_text(&parts.day.to_string())); }
@@ -346,7 +369,8 @@ fn format_time_parts(config: &Config, parts: DateParts, include_zone: bool) -> V
     let need_second = matches!(time_style, "medium" | "long" | "full") || !config.second.is_empty() || config.fractional > 0;
     if need_hour {
         let (h, marker) = hour_display(parts.hour, config);
-        let hour_text = if config.hour == "2-digit" || (!time_style.is_empty() && !config.hour12) { pad2(h) } else { h.to_string() };
+        let two_digit = config.hour == "2-digit" || matches!(hour_cycle_of(config), "h23" | "h24");
+        let hour_text = if two_digit { pad2(h) } else { h.to_string() };
         push(&mut out, "hour", localize_text(&hour_text)); wrote = true;
         if need_minute { push(&mut out, "literal", ":".to_owned()); push(&mut out, "minute", localize_text(&pad2(parts.minute))); }
         if need_second { push(&mut out, "literal", ":".to_owned()); push(&mut out, "second", localize_text(&pad2(parts.second))); }
@@ -373,6 +397,11 @@ fn format_time_parts(config: &Config, parts: DateParts, include_zone: bool) -> V
         } else { push(&mut out, "minute", localize_text(&parts.minute.to_string())); }
         wrote = true;
     } else if !config.second.is_empty() { push(&mut out, "second", localize_text(&parts.second.to_string())); wrote = true; }
+    else if config.fractional > 0 {
+        let digits = format!("{:03}", parts.millis);
+        push(&mut out, "fractionalSecond", localize_text(&digits[..config.fractional as usize]));
+        wrote = true;
+    }
     if include_zone && (time_style == "full" || time_style == "long" || !config.time_zone_name.is_empty()) {
         let name = if config.time_zone_name == "longOffset" || time_style == "full" || (time_style.is_empty() && config.time_zone_name == "long") { time_zone_long(&config.time_zone) } else { time_zone_short(&config.time_zone) };
         if wrote { push(&mut out, "literal", " ".to_owned()); }
@@ -380,12 +409,37 @@ fn format_time_parts(config: &Config, parts: DateParts, include_zone: bool) -> V
     }
     out
 }
-fn time_zone_short(zone: &str) -> String {
-    if zone == "UTC" || zone.starts_with("Etc/") || zone == "GMT" { "UTC".to_owned() }
-    else if zone == "Asia/Calcutta" { "Kolkata".to_owned() }
-    else { zone.rsplit('/').next().unwrap_or(zone).to_owned() }
+fn offset_zone_name(zone: &str) -> Option<String> {
+    let sign_char = zone.chars().next()?;
+    if sign_char != '+' && sign_char != '-' { return None }
+    let parts: Vec<&str> = zone[1..].split(':').collect();
+    let hours: i64 = parts.first().and_then(|value| value.parse().ok())?;
+    let minutes: i64 = parts.get(1).and_then(|value| value.parse().ok()).unwrap_or(0);
+    if hours == 0 && minutes == 0 { return Some("GMT".to_owned()) }
+    if minutes == 0 { return Some(format!("GMT{sign_char}{hours}")) }
+    Some(format!("GMT{sign_char}{hours}:{minutes:02}"))
 }
-fn time_zone_long(zone: &str) -> String { if zone == "UTC" || zone.starts_with("Etc/") || zone == "GMT" { "Coordinated Universal Time".to_owned() } else { time_zone_short(zone) } }
+fn time_zone_short(zone: &str) -> String {
+    if let Some(name) = offset_zone_name(zone) { return name }
+    if zone == "UTC" || zone.starts_with("Etc/") || zone == "GMT" { "UTC".to_owned() }
+    else if zone == "Asia/Calcutta" || zone == "Asia/Kolkata" { "Kolkata".to_owned() }
+    else { match zone {
+        "Europe/Vienna" | "Europe/Berlin" | "Europe/Paris" | "Europe/Rome" | "Europe/Madrid" => "CET".to_owned(),
+        "America/New_York" | "America/Toronto" => "EST".to_owned(),
+        "America/Los_Angeles" | "America/Vancouver" => "PST".to_owned(),
+        _ => zone.rsplit('/').next().unwrap_or(zone).to_owned(),
+    } }
+}
+fn time_zone_long(zone: &str) -> String {
+    if let Some(name) = offset_zone_name(zone) { return if name == "GMT" { "Coordinated Universal Time".to_owned() } else { name } }
+    if zone == "UTC" || zone.starts_with("Etc/") || zone == "GMT" { return "Coordinated Universal Time".to_owned() }
+    match zone {
+        "Europe/Vienna" | "Europe/Berlin" | "Europe/Paris" | "Europe/Rome" | "Europe/Madrid" => "Central European Standard Time".to_owned(),
+        "America/New_York" | "America/Toronto" => "Eastern Standard Time".to_owned(),
+        "America/Los_Angeles" | "America/Vancouver" => "Pacific Standard Time".to_owned(),
+        _ => time_zone_short(zone),
+    }
+}
 
 fn assemble_parts(config: &Config, parts: DateParts, include_zone: bool) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
@@ -448,40 +502,53 @@ fn add_date_defaults(config: &mut Config) { config.year = "numeric".to_owned(); 
 fn add_time_defaults(config: &mut Config) {
     config.hour = "numeric".to_owned(); config.minute = "numeric".to_owned(); config.second = "numeric".to_owned();
     let language = config.locale.split('-').next().unwrap_or("en");
-    let h12 = matches!(language, "en" | "hi" | "ar" | "zh" | "ko");
-    config.hour_cycle = if h12 { "h12" } else { "h23" }.to_owned(); config.hour12 = h12; config.has_hour = true;
+    let cycle = if config.hour12_opt == "true" {
+        if language == "ja" { "h11" } else { "h12" }
+    } else if config.hour12_opt == "false" {
+        "h23"
+    } else if !config.hour_cycle_opt.is_empty() {
+        config.hour_cycle_opt.as_str()
+    } else if matches!(language, "en" | "hi" | "ar" | "zh" | "ko") {
+        "h12"
+    } else {
+        "h23"
+    };
+    config.hour12 = matches!(cycle, "h11" | "h12"); config.hour_cycle = cycle.to_owned(); config.has_hour = true;
 }
 fn clear_time_fields(config: &mut Config) { config.day_period.clear(); config.hour.clear(); config.minute.clear(); config.second.clear(); config.fractional = 0; config.has_hour = false; config.hour12 = false; config.hour_cycle.clear(); }
 fn prepare_temporal_config(config: &Config, kind: TemporalKind) -> R<Config> {
     let mut c = config.clone();
     let explicit = |c: &Config| !c.weekday.is_empty() || !c.year.is_empty() || !c.month.is_empty() || !c.day.is_empty() || !c.day_period.is_empty() || !c.hour.is_empty() || !c.minute.is_empty() || !c.second.is_empty() || c.fractional > 0;
     let original_explicit = explicit(&c);
-    let had_time = !c.day_period.is_empty() || !c.hour.is_empty() || !c.minute.is_empty() || !c.second.is_empty() || c.fractional > 0;
     let has_date_style = !c.date_style.is_empty(); let has_time_style = !c.time_style.is_empty();
     match kind {
-        TemporalKind::Instant | TemporalKind::Zoned => {}
+        TemporalKind::Instant => { if c.default_date { add_time_defaults(&mut c); } }
+        TemporalKind::Zoned => { if c.default_date { add_time_defaults(&mut c); c.time_zone_name = "short".to_owned(); } }
         TemporalKind::DateTime => { c.time_zone_name.clear(); if c.default_date { add_time_defaults(&mut c); } }
         TemporalKind::Date => {
-            if has_time_style { if has_date_style { c.time_style.clear(); } else if !had_time { return Err(err(ErrorKind::TypeError, "no overlap between PlainDate and timeStyle")) } }
+            if has_time_style { return Err(err(ErrorKind::TypeError, "no overlap between PlainDate and timeStyle")) }
             clear_time_fields(&mut c); c.time_zone_name.clear();
         }
         TemporalKind::YearMonth => {
-            if has_time_style { if has_date_style { c.time_style.clear(); } else { return Err(err(ErrorKind::TypeError, "no overlap between PlainYearMonth and timeStyle")) } }
+            if has_time_style { return Err(err(ErrorKind::TypeError, "no overlap between PlainYearMonth and timeStyle")) }
             c.day.clear(); c.weekday.clear(); clear_time_fields(&mut c); c.time_zone_name.clear();
         }
         TemporalKind::MonthDay => {
-            if has_time_style { if has_date_style { c.time_style.clear(); } else { return Err(err(ErrorKind::TypeError, "no overlap between PlainMonthDay and timeStyle")) } }
+            if has_time_style { return Err(err(ErrorKind::TypeError, "no overlap between PlainMonthDay and timeStyle")) }
             c.year.clear(); c.era.clear(); c.weekday.clear(); clear_time_fields(&mut c); c.time_zone_name.clear();
         }
         TemporalKind::Time => {
-            if has_date_style { if has_time_style { c.date_style.clear(); } else { return Err(err(ErrorKind::TypeError, "no overlap between PlainTime and dateStyle")) } }
+            if has_date_style { return Err(err(ErrorKind::TypeError, "no overlap between PlainTime and dateStyle")) }
             c.weekday.clear(); c.era.clear(); c.year.clear(); c.month.clear(); c.day.clear(); c.time_zone_name.clear();
             if c.default_date { add_time_defaults(&mut c); }
         }
     }
     let remaining = explicit(&c);
-    if original_explicit && !remaining && c.date_style.is_empty() && c.time_style.is_empty() {
-        return Err(err(ErrorKind::TypeError, "no overlap between options and Temporal object"))
+    if original_explicit && !remaining && c.date_style.is_empty() && c.time_style.is_empty() && c.time_zone_name.is_empty() {
+        let has_era = !c.era.is_empty();
+        if !(matches!(kind, TemporalKind::Zoned) && has_era) {
+            return Err(err(ErrorKind::TypeError, "no overlap between options and Temporal object"))
+        }
     }
     if !remaining && c.date_style.is_empty() && c.time_style.is_empty() {
         match kind {
@@ -489,7 +556,11 @@ fn prepare_temporal_config(config: &Config, kind: TemporalKind) -> R<Config> {
             TemporalKind::YearMonth => { c.year = "numeric".to_owned(); c.month = "numeric".to_owned(); }
             TemporalKind::MonthDay => { c.month = "numeric".to_owned(); c.day = "numeric".to_owned(); }
             TemporalKind::Date | TemporalKind::DateTime => add_date_defaults(&mut c),
-            _ => {}
+            TemporalKind::Instant => { if !c.time_zone_name.is_empty() { add_date_defaults(&mut c); add_time_defaults(&mut c); } }
+            TemporalKind::Zoned => {
+                add_date_defaults(&mut c); add_time_defaults(&mut c);
+                if c.time_zone_name.is_empty() { c.time_zone_name = "short".to_owned(); }
+            }
         }
     }
     if !c.era.is_empty() && c.year.is_empty() && c.month.is_empty() && c.day.is_empty() && c.weekday.is_empty() && c.hour.is_empty() && c.minute.is_empty() && c.second.is_empty() && c.date_style.is_empty() && c.time_style.is_empty() {
@@ -508,7 +579,8 @@ fn temporal_date_style_parts(config: &Config, kind: TemporalKind, parts: DatePar
     let push = |out: &mut Vec<(String, String)>, kind: &str, text: String| { out.push((kind.to_owned(), text)); };
     let mut out = Vec::new();
     let display_year = if parts.year <= 0 { 1 - parts.year } else { parts.year };
-    let month_long = MONTHS_LONG[parts.month].to_owned(); let month_short = MONTHS_SHORT[parts.month].to_owned();
+    let month_long = month_name(&config.calendar, parts.month, "long").to_owned();
+    let month_short = month_name(&config.calendar, parts.month, "short").to_owned();
     match kind {
         TemporalKind::YearMonth => match config.date_style.as_str() {
             "full" | "long" => { push(&mut out, "month", month_long); push(&mut out, "literal", " ".to_owned()); push(&mut out, "year", localize_text(&display_year.to_string())); }
@@ -524,12 +596,23 @@ fn temporal_date_style_parts(config: &Config, kind: TemporalKind, parts: DatePar
     }
     out
 }
+#[cfg(feature = "temporal")]
+fn convert_calendar_parts(calendar: &str, parts: DateParts) -> DateParts {
+    if matches!(calendar, "gregory" | "iso8601") { return parts }
+    let Ok(parsed) = temporal::calendar::parse_calendar(calendar) else { return parts };
+    let Ok(date) = temporal_rs::PlainDate::try_new(parts.year as i32, u8::try_from(parts.month + 1).unwrap_or(1), u8::try_from(parts.day).unwrap_or(1), parsed) else { return parts };
+    DateParts { year: i64::from(date.year()), month: usize::from(date.month().saturating_sub(1)), day: usize::from(date.day()), ..parts }
+}
+#[cfg(not(feature = "temporal"))]
+fn convert_calendar_parts(_calendar: &str, parts: DateParts) -> DateParts { parts }
 fn format_temporal_value(vm: &mut Vm, config: &Config, value: Value, kind: TemporalKind) -> R<(Vec<(String, String)>, f64)> {
     if matches!(kind, TemporalKind::Zoned) { return Err(err(ErrorKind::TypeError, "Temporal.ZonedDateTime is not supported")) }
     let prepared = prepare_temporal_config(config, kind)?;
     let (parts, key, include_zone) = if matches!(kind, TemporalKind::Instant | TemporalKind::Zoned) {
         let millis = epoch_milliseconds(vm, value);
-        (local_components(&prepared, millis), millis, true)
+        let parts = local_components(&prepared, millis);
+        let parts = if matches!(kind, TemporalKind::Instant) { convert_calendar_parts(&prepared.calendar, parts) } else { parts };
+        (parts, millis, true)
     } else {
         let parts = temporal_parts(vm, value, kind).ok_or_else(|| err(ErrorKind::TypeError, "invalid Temporal object"))?;
         let days = date_math::make_day(parts.year as f64, parts.month as f64, parts.day as f64) as i64;
@@ -675,6 +758,72 @@ fn supported_locales_of(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value
         make_array_owned(vm, values)
     })
 }
+#[cfg(feature = "temporal")]
+fn temporal_calendar_identifier(vm: &Vm, value: Value, kind: TemporalKind) -> Option<String> {
+    match kind {
+        TemporalKind::Date => temporal::convert::read_date(vm, value).ok().map(|date| date.calendar().identifier().to_owned()),
+        TemporalKind::DateTime => temporal::convert::read_datetime(vm, value).ok().map(|value| value.calendar().identifier().to_owned()),
+        TemporalKind::YearMonth => temporal::convert::read_year_month(vm, value).ok().map(|value| value.calendar().identifier().to_owned()),
+        TemporalKind::MonthDay => temporal::convert::read_month_day(vm, value).ok().map(|value| value.calendar().identifier().to_owned()),
+        TemporalKind::Zoned => temporal::convert::read_zoned(vm, value).ok().map(|value| value.calendar().identifier().to_owned()),
+        TemporalKind::Instant | TemporalKind::Time => None,
+    }
+}
+#[cfg(feature = "temporal")]
+fn temporal_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let Some(kind) = temporal_kind(vm, this) else { return Err(err(ErrorKind::TypeError, "not a Temporal object")) };
+    let locales = arg(args, 0);
+    let options = arg(args, 1);
+    if kind == TemporalKind::Zoned && options.is_object() {
+        let atom = vm.atoms.intern("timeZone");
+        let value = crate::vm::get_property(vm, host, options, atom)?;
+        if !value.is_undefined() { return Err(err(ErrorKind::TypeError, "timeZone is not allowed for ZonedDateTime")) }
+    }
+    let config = build_config(vm, host, locales, options)?;
+    if let Some(calendar) = temporal_calendar_identifier(vm, this, kind) {
+        let mismatch = match kind {
+            TemporalKind::YearMonth | TemporalKind::MonthDay => calendar != config.calendar,
+            _ => calendar != "iso8601" && calendar != config.calendar,
+        };
+        if mismatch { return Err(err(ErrorKind::RangeError, "calendar mismatch")) }
+    }
+    if kind == TemporalKind::Zoned {
+        let zdt = temporal::convert::read_zoned(vm, this)?;
+        let mut prepared = prepare_temporal_config(&config, kind)?;
+        prepared.time_zone = zdt.time_zone().identifier().map_err(temporal::error::temporal_error)?;
+        let parts = parts_from_ymd(zdt.year(), zdt.month(), zdt.day(), zdt.hour(), zdt.minute(), zdt.second(), zdt.millisecond());
+        let out = assemble_parts(&prepared, parts, true);
+        return Ok(sval(vm, &join_parts(&out)))
+    }
+    let parts = format_config_parts(vm, host, &config, this)?;
+    Ok(sval(vm, &join_parts(&parts)))
+}
+#[cfg(feature = "temporal")]
+fn duration_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let _duration = temporal::convert::read_duration(vm, this)?;
+    with_roots(vm, |vm| {
+        let intl = super::get_global_value(vm, "Intl").ok_or_else(|| err(ErrorKind::Error, "Intl missing"))?;
+        let ctor_atom = vm.atoms.intern("DurationFormat");
+        let ctor = crate::vm::get_property(vm, host, intl, ctor_atom)?;
+        let formatter = crate::vm::construct_value_inner(vm, host, ctor, &[arg(args, 0), arg(args, 1)])?;
+        vm.root_temp(formatter);
+        let format_atom = vm.atoms.intern("format");
+        let format = crate::vm::get_property(vm, host, formatter, format_atom)?;
+        vm.root_temp(format);
+        vm.call_value(format, formatter, &[this], host)
+    })
+}
+#[cfg(feature = "temporal")]
+fn install_temporal_locale_string_overrides(vm: &mut Vm) {
+    for name in ["PlainDate", "PlainDateTime", "PlainTime", "PlainYearMonth", "PlainMonthDay", "Instant", "ZonedDateTime"] {
+        if let Ok(proto) = temporal::intrinsic_proto(vm, name) {
+            temporal::add_method_len(vm, proto, "toLocaleString", temporal_to_locale_string, 0);
+        }
+    }
+    if let Ok(proto) = temporal::intrinsic_proto(vm, "Duration") {
+        temporal::add_method_len(vm, proto, "toLocaleString", duration_to_locale_string, 0);
+    }
+}
 pub(super) fn install(vm: &mut Vm, intl: Value) {
     let proto = crate::builtins::alloc_proto(vm, object_proto(vm)); let proto_value = Value::from_object(proto); vm.root_temp(proto_value);
     let ctor = install_constructor(vm, intl, "DateTimeFormat", date_time_format_ctor, proto, 0);
@@ -687,6 +836,8 @@ pub(super) fn install(vm: &mut Vm, intl: Value) {
     crate::builtins::object::add_accessor(vm, proto_value, "format", Some(format_getter), None);
     add_method(vm, ctor, "supportedLocalesOf", supported_locales_of, 1);
     super::define_to_string_tag(vm, proto, "Intl.DateTimeFormat");
+    #[cfg(feature = "temporal")]
+    install_temporal_locale_string_overrides(vm);
 }
 
 #[cfg(test)]

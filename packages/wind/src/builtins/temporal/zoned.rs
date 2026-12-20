@@ -22,7 +22,7 @@ use super::calendar::{
 use super::convert::{
     bigint_arg_i128, constructor_time_zone, new_date, new_datetime, new_duration, new_instant,
     new_time, new_zoned, overflow_for, partial_temporal_object, read_zoned, to_temporal_duration,
-    to_temporal_time, to_temporal_zoned, to_time_zone_identifier, zoned_options,
+    to_temporal_time, to_temporal_zoned, to_time_zone_identifier, zoned_with_options,
 };
 use super::error::temporal_error;
 use super::options::{
@@ -176,7 +176,7 @@ fn get_week_of_year(
 ) -> R<Value> {
     Ok(match read_zoned(vm, this)?.week_of_year() {
         Some(value) => Value::from_i32(i32::from(value)),
-        None => Value::NULL,
+        None => Value::UNDEFINED,
     })
 }
 
@@ -188,7 +188,7 @@ fn get_year_of_week(
 ) -> R<Value> {
     Ok(match read_zoned(vm, this)?.year_of_week() {
         Some(value) => Value::from_i32(value),
-        None => Value::NULL,
+        None => Value::UNDEFINED,
     })
 }
 
@@ -221,7 +221,7 @@ fn zoned_with(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
     let calendar = zdt.calendar().clone();
     let (fields, time, offset, negative) =
         read_zoned_local_field_values(vm, host, fields_object, &calendar)?;
-    let (disambiguation, offset_mode, overflow) = zoned_options(vm, host, Some(arg(args, 1)))?;
+    let (disambiguation, offset_mode, overflow) = zoned_with_options(vm, host, Some(arg(args, 1)))?;
     check_time_overflow(negative, overflow)?;
     let zdt_fields = ZonedDateTimeFields {
         calendar_fields: fields,

@@ -6,7 +6,7 @@
 
 use core::str::FromStr;
 
-use temporal_rs::fields::{DateTimeFields, ZonedDateTimeFields};
+use temporal_rs::fields::{CalendarFields, DateTimeFields, ZonedDateTimeFields};
 use temporal_rs::options::{
     Disambiguation, DisplayCalendar, OffsetDisambiguation, Overflow, RelativeTo,
     ToStringRoundingOptions,
@@ -17,7 +17,7 @@ use temporal_rs::partial::{
 };
 use temporal_rs::{
     Calendar, Duration, Instant, PlainDate, PlainDateTime, PlainMonthDay, PlainTime,
-    PlainYearMonth, TimeZone, ZonedDateTime,
+    PlainYearMonth, TimeZone, TinyAsciiStr, ZonedDateTime,
 };
 
 use crate::builtins::{R, err, to_num};
@@ -438,6 +438,27 @@ pub(crate) fn to_temporal_year_month(
     }
 }
 
+fn month_day_fields_from_date(date: &PlainDate) -> CalendarFields {
+    let mut fields = CalendarFields::new();
+    fields.year = Some(date.year());
+    fields.month = Some(date.month());
+    fields.month_code = Some(date.month_code());
+    fields.day = Some(date.day());
+    fields.era = date
+        .era()
+        .and_then(|era| TinyAsciiStr::<19>::try_from_str(era.as_str()).ok());
+    fields.era_year = date.era_year();
+    fields
+}
+
+fn month_day_from_date(date: &PlainDate, overflow: Overflow) -> R<PlainMonthDay> {
+    let partial = PartialDate {
+        calendar_fields: month_day_fields_from_date(date),
+        calendar: date.calendar().clone(),
+    };
+    PlainMonthDay::from_partial(partial, Some(overflow)).map_err(temporal_error)
+}
+
 /// Implements `ToTemporalMonthDay`.
 pub(crate) fn to_temporal_month_day(
     vm: &mut Vm,
@@ -455,16 +476,13 @@ pub(crate) fn to_temporal_month_day(
             }
             Some(TAG_DATE) => {
                 let date = read_date(vm, item)?;
-                let _ = read_overflow_options(vm, host, Some(options))?;
-                return date.to_plain_month_day().map_err(temporal_error);
+                let overflow = read_overflow_options(vm, host, Some(options))?;
+                return month_day_from_date(&date, overflow);
             }
             Some(TAG_DATETIME) => {
                 let dt = read_datetime(vm, item)?;
-                let _ = read_overflow_options(vm, host, Some(options))?;
-                return dt
-                    .to_plain_date()
-                    .to_plain_month_day()
-                    .map_err(temporal_error);
+                let overflow = read_overflow_options(vm, host, Some(options))?;
+                return month_day_from_date(&dt.to_plain_date(), overflow);
             }
             _ => {}
         }
@@ -599,11 +617,11 @@ pub(crate) fn to_temporal_instant(
     Instant::from_utf8(text.as_bytes()).map_err(temporal_error)
 }
 
-/// Reads disambiguation, offset, and overflow options in spec order.
-pub(crate) fn zoned_options(
+fn parse_zoned_options(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     options: Option<Value>,
+    default_offset: OffsetDisambiguation,
 ) -> R<(Disambiguation, OffsetDisambiguation, Overflow)> {
     let options = options_object(vm, host, options.unwrap_or(Value::UNDEFINED))?;
     let disambiguation = enum_option::<Disambiguation>(
@@ -616,9 +634,27 @@ pub(crate) fn zoned_options(
     .unwrap_or(Disambiguation::Compatible);
     let offset =
         enum_option::<OffsetDisambiguation>(vm, host, options, "offset", "invalid offset option")?
-            .unwrap_or(OffsetDisambiguation::Reject);
+            .unwrap_or(default_offset);
     let overflow = overflow_option(vm, host, options)?;
     Ok((disambiguation, offset, overflow))
+}
+
+/// Reads disambiguation, offset, and overflow options in spec order.
+pub(crate) fn zoned_options(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    options: Option<Value>,
+) -> R<(Disambiguation, OffsetDisambiguation, Overflow)> {
+    parse_zoned_options(vm, host, options, OffsetDisambiguation::Reject)
+}
+
+/// Reads `ZonedDateTime.prototype.with` options, whose offset default is prefer.
+pub(crate) fn zoned_with_options(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    options: Option<Value>,
+) -> R<(Disambiguation, OffsetDisambiguation, Overflow)> {
+    parse_zoned_options(vm, host, options, OffsetDisambiguation::Prefer)
 }
 
 /// Implements `ToTemporalZonedDateTime`.
