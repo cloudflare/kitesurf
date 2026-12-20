@@ -1,0 +1,408 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Fixed-size chunked UTF-8 text arena for DOM text nodes.
+
+use std::hash::{Hash, Hasher};
+use std::mem::size_of;
+use std::num::NonZeroU32;
+
+use rustc_hash::{FxHashMap, FxHasher};
+use smallvec::SmallVec;
+
+/// Target byte budget for each text chunk.
+pub const TEXT_CHUNK_BYTES: usize = 64 * 1024;
+
+const _: () = assert!(size_of::<TextSpan>() == 12);
+const _: () = assert!(size_of::<InternedStr>() == 4);
+
+/// Location of a UTF-8 string inside a [`TextBuffer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextSpan {
+    pub chunk: u32,
+    pub offset: u32,
+    pub len: u32,
+}
+
+impl TextSpan {
+    /// Span returned for empty text; it never refers to a stored chunk.
+    pub const EMPTY: Self = Self {
+        chunk: 0,
+        offset: 0,
+        len: 0,
+    };
+
+    /// Whether this span contains no bytes.
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Append-only chunked string storage shared by text nodes and interned strings.
+#[derive(Debug, Default)]
+pub struct TextBuffer {
+    chunks: Vec<String>,
+}
+
+impl TextBuffer {
+    /// Create an empty buffer with no chunks allocated.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append `text` and return its span.
+    pub fn push(&mut self, text: &str) -> TextSpan {
+        if text.is_empty() {
+            return TextSpan::EMPTY;
+        }
+        if let Some(span) = self.append_to_current_chunk(text) {
+            return span;
+        }
+        self.push_new_chunk(text)
+    }
+
+    /// Extend `span` with `extra`, reusing its chunk when it sits at the tail.
+    pub fn append_in_place(&mut self, span: TextSpan, extra: &str) -> TextSpan {
+        if extra.is_empty() {
+            return span;
+        }
+        if span.is_empty() {
+            return self.push(extra);
+        }
+        if let Some(extended) = self.extend_tail_in_place(span, extra) {
+            return extended;
+        }
+        self.copy_join(span, extra)
+    }
+
+    /// Borrow the text covered by `span`, or `""` for an empty span.
+    pub fn get(&self, span: TextSpan) -> &str {
+        if span.is_empty() {
+            return "";
+        }
+        let chunk = &self.chunks[span.chunk as usize];
+        let start = span.offset as usize;
+        let end = start + span.len as usize;
+        &chunk[start..end]
+    }
+
+    /// Replace `_old` by appending `new_text` and returning its new span.
+    pub fn replace(&mut self, _old: TextSpan, new_text: &str) -> TextSpan {
+        self.push(new_text)
+    }
+
+    /// Number of allocated chunks.
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Total number of stored text bytes across all chunks.
+    pub fn total_bytes(&self) -> usize {
+        self.chunks.iter().map(String::len).sum()
+    }
+
+    /// Drop all chunks and stored text.
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+    }
+
+    fn append_to_current_chunk(&mut self, text: &str) -> Option<TextSpan> {
+        let chunk_index = self.chunks.len().checked_sub(1)?;
+        let chunk = &mut self.chunks[chunk_index];
+        if chunk.capacity() - chunk.len() < text.len() {
+            return None;
+        }
+        let offset = u32::try_from(chunk.len()).expect("text chunk offset exceeds u32");
+        let len = u32::try_from(text.len()).expect("text length exceeds u32");
+        chunk.push_str(text);
+        let chunk = u32::try_from(chunk_index).expect("text chunk index exceeds u32");
+        Some(TextSpan { chunk, offset, len })
+    }
+
+    fn push_new_chunk(&mut self, text: &str) -> TextSpan {
+        let chunk = u32::try_from(self.chunks.len()).expect("text chunk index exceeds u32");
+        let len = u32::try_from(text.len()).expect("text length exceeds u32");
+        let mut buffer = String::with_capacity(text.len().max(TEXT_CHUNK_BYTES));
+        buffer.push_str(text);
+        self.chunks.push(buffer);
+        TextSpan {
+            chunk,
+            offset: 0,
+            len,
+        }
+    }
+
+    fn extend_tail_in_place(&mut self, span: TextSpan, extra: &str) -> Option<TextSpan> {
+        let chunk = self.chunks.get_mut(span.chunk as usize)?;
+        let start = span.offset as usize;
+        let end = start.checked_add(span.len as usize)?;
+        if end != chunk.len() || chunk.capacity() - chunk.len() < extra.len() {
+            return None;
+        }
+        let extra_len = u32::try_from(extra.len()).ok()?;
+        let len = span.len.checked_add(extra_len)?;
+        chunk.push_str(extra);
+        Some(TextSpan {
+            chunk: span.chunk,
+            offset: span.offset,
+            len,
+        })
+    }
+
+    fn copy_join(&mut self, span: TextSpan, extra: &str) -> TextSpan {
+        let total = (span.len as usize)
+            .checked_add(extra.len())
+            .expect("joined text length overflows usize");
+        let chunk = u32::try_from(self.chunks.len()).expect("text chunk index exceeds u32");
+        let len = u32::try_from(total).expect("joined text length exceeds u32");
+        let mut buffer = String::with_capacity(total.max(TEXT_CHUNK_BYTES));
+        buffer.push_str(self.get(span));
+        buffer.push_str(extra);
+        self.chunks.push(buffer);
+        TextSpan {
+            chunk,
+            offset: 0,
+            len,
+        }
+    }
+}
+
+/// Identifier of a string owned by a [`StringInterner`].
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct InternedStr(NonZeroU32);
+
+impl InternedStr {
+    fn new(index: u32) -> Self {
+        let raw = index
+            .checked_add(1)
+            .expect("interned string index space is exhausted");
+        Self(NonZeroU32::new(raw).expect("interned string id is non-zero"))
+    }
+
+    /// Return the zero-based slot index of this interned string.
+    pub fn index(self) -> u32 {
+        self.0.get() - 1
+    }
+}
+
+/// Per-document deduplicated string pool backed by a [`TextBuffer`].
+#[derive(Debug, Default)]
+pub struct StringInterner {
+    buffer: TextBuffer,
+    spans: Vec<TextSpan>,
+    buckets: FxHashMap<u64, SmallVec<[u32; 2]>>,
+}
+
+impl StringInterner {
+    /// Create an empty interner.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Intern `value`, returning its stable identifier within this interner.
+    pub fn intern(&mut self, value: &str) -> InternedStr {
+        let hash = hash_str(value);
+        if let Some(index) = self.find_existing(hash, value) {
+            return InternedStr::new(index);
+        }
+        let index = u32::try_from(self.spans.len()).expect("interner index space is exhausted");
+        let span = self.buffer.push(value);
+        self.spans.push(span);
+        self.buckets.entry(hash).or_default().push(index);
+        InternedStr::new(index)
+    }
+
+    /// Return the text for `id`.
+    pub fn get(&self, id: InternedStr) -> &str {
+        let span = self.spans[id.index() as usize];
+        self.buffer.get(span)
+    }
+
+    /// Number of unique strings currently interned.
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// Whether no strings are currently interned.
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// Drop all interned strings and reset the arena.
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+        self.spans.clear();
+        self.buckets.clear();
+    }
+
+    fn find_existing(&self, hash: u64, value: &str) -> Option<u32> {
+        let bucket = self.buckets.get(&hash)?;
+        for &index in bucket {
+            let span = self.spans[index as usize];
+            if self.buffer.get(span) == value {
+                return Some(index);
+            }
+        }
+        None
+    }
+}
+
+fn hash_str(value: &str) -> u64 {
+    let mut hasher = FxHasher::default();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TextBuffer, TextSpan, TEXT_CHUNK_BYTES};
+
+    #[test]
+    fn empty_spans_do_not_allocate() {
+        let mut buffer = TextBuffer::new();
+        let span = buffer.push("");
+        assert_eq!(span, TextSpan::EMPTY);
+        assert_eq!(buffer.chunk_count(), 0);
+        assert_eq!(buffer.total_bytes(), 0);
+        assert_eq!(buffer.get(span), "");
+        assert_eq!(buffer.append_in_place(TextSpan::EMPTY, ""), TextSpan::EMPTY);
+        let appended = buffer.append_in_place(TextSpan::EMPTY, "abc");
+        assert_eq!(buffer.get(appended), "abc");
+        assert_eq!(buffer.chunk_count(), 1);
+    }
+
+    #[test]
+    fn allocates_and_reads_across_multiple_chunks() {
+        let mut buffer = TextBuffer::new();
+        let first_text = "a".repeat(TEXT_CHUNK_BYTES / 2);
+        let second_text = "b".repeat(TEXT_CHUNK_BYTES);
+        let first = buffer.push(&first_text);
+        let second = buffer.push(&second_text);
+        assert_eq!(first.chunk, 0);
+        assert_eq!(first.offset, 0);
+        assert_eq!(second.chunk, 1);
+        assert_eq!(second.offset, 0);
+        assert_eq!(buffer.chunk_count(), 2);
+        assert_eq!(buffer.get(first), first_text);
+        assert_eq!(buffer.get(second), second_text);
+        assert_eq!(buffer.total_bytes(), first_text.len() + second_text.len());
+        let third = buffer.push("tail");
+        assert_eq!(third.chunk, 2);
+        assert_eq!(buffer.chunk_count(), 3);
+        assert_eq!(buffer.get(third), "tail");
+        buffer.clear();
+        assert_eq!(buffer.chunk_count(), 0);
+        assert_eq!(buffer.total_bytes(), 0);
+        assert_eq!(buffer.get(TextSpan::EMPTY), "");
+        let reused = buffer.push("again");
+        assert_eq!(reused.chunk, 0);
+        assert_eq!(buffer.get(reused), "again");
+    }
+
+    #[test]
+    fn oversized_text_gets_a_dedicated_exact_chunk() {
+        let mut buffer = TextBuffer::new();
+        let big = "😀".repeat(TEXT_CHUNK_BYTES / 4 + 8);
+        assert!(big.len() > TEXT_CHUNK_BYTES);
+        let span = buffer.push(&big);
+        assert_eq!(span.chunk, 0);
+        assert_eq!(span.offset, 0);
+        assert_eq!(span.len as usize, big.len());
+        assert_eq!(buffer.chunks[0].capacity(), big.len());
+        assert_eq!(buffer.get(span), big);
+        let small = buffer.push("x");
+        assert_eq!(small.chunk, 1);
+        assert_eq!(buffer.chunk_count(), 2);
+        assert_eq!(buffer.get(small), "x");
+    }
+
+    #[test]
+    fn append_in_place_extends_tail_in_same_chunk() {
+        let mut buffer = TextBuffer::new();
+        let span = buffer.push("hello");
+        let extended = buffer.append_in_place(span, " world");
+        assert_eq!(extended.chunk, span.chunk);
+        assert_eq!(extended.offset, span.offset);
+        assert_eq!(extended.len, 11);
+        assert_eq!(buffer.chunk_count(), 1);
+        assert_eq!(buffer.total_bytes(), 11);
+        assert_eq!(buffer.get(extended), "hello world");
+        assert_eq!(buffer.get(span), "hello");
+        assert_eq!(buffer.append_in_place(extended, ""), extended);
+        let next = buffer.push("!");
+        assert_eq!(next.chunk, 0);
+        assert_eq!(next.offset, 11);
+        assert_eq!(buffer.get(next), "!");
+    }
+
+    #[test]
+    fn append_in_place_copies_when_span_is_not_chunk_tail() {
+        let mut buffer = TextBuffer::new();
+        let first = buffer.push("a");
+        let second = buffer.push("b");
+        assert_eq!(second.offset, 1);
+        let joined = buffer.append_in_place(first, "c");
+        assert_ne!(joined.chunk, first.chunk);
+        assert_eq!(joined.offset, 0);
+        assert_eq!(joined.len, 2);
+        assert_eq!(buffer.get(joined), "ac");
+        assert_eq!(buffer.get(second), "b");
+        assert_eq!(buffer.chunk_count(), 2);
+    }
+
+    #[test]
+    fn append_in_place_copies_when_tail_chunk_lacks_capacity() {
+        let mut buffer = TextBuffer::new();
+        let full_text = "a".repeat(TEXT_CHUNK_BYTES);
+        let full = buffer.push(&full_text);
+        assert_eq!(buffer.chunks[full.chunk as usize].len(), TEXT_CHUNK_BYTES);
+        let extended = buffer.append_in_place(full, "b");
+        assert_ne!(extended.chunk, full.chunk);
+        assert_eq!(extended.offset, 0);
+        assert_eq!(extended.len as usize, full_text.len() + 1);
+        assert_eq!(buffer.chunk_count(), 2);
+        let value = buffer.get(extended);
+        assert_eq!(value.len(), full_text.len() + 1);
+        assert!(value.ends_with('b'));
+        assert_eq!(buffer.get(full), full_text);
+
+        let mut partial = TextBuffer::new();
+        let near_full = "x".repeat(TEXT_CHUNK_BYTES - 1);
+        let near = partial.push(&near_full);
+        let copied = partial.append_in_place(near, "yz");
+        assert_ne!(copied.chunk, near.chunk);
+        assert_eq!(partial.chunk_count(), 2);
+        assert_eq!(partial.get(copied), format!("{near_full}yz"));
+    }
+
+    #[test]
+    fn replace_appends_a_new_span() {
+        let mut buffer = TextBuffer::new();
+        let old = buffer.push("old");
+        let new = buffer.replace(old, "new");
+        assert_eq!(buffer.get(old), "old");
+        assert_eq!(buffer.get(new), "new");
+        assert_eq!(buffer.chunk_count(), 1);
+        assert_eq!(buffer.total_bytes(), 6);
+    }
+
+    #[test]
+    fn utf8_multibyte_and_emoji_round_trip() {
+        let mut buffer = TextBuffer::new();
+        let text = "héllo 🌍 日本語";
+        let span = buffer.push(text);
+        assert_eq!(span.len as usize, text.len());
+        assert_eq!(buffer.get(span), text);
+        let extended = buffer.append_in_place(span, " — 🚀");
+        assert_eq!(extended.chunk, span.chunk);
+        assert_eq!(extended.len as usize, text.len() + " — 🚀".len());
+        assert_eq!(buffer.get(extended), "héllo 🌍 日本語 — 🚀");
+        let first = buffer.push("é");
+        let second = buffer.push("漢");
+        let joined = buffer.append_in_place(first, "🚀");
+        assert_ne!(joined.chunk, first.chunk);
+        assert_eq!(buffer.get(joined), "é🚀");
+        assert_eq!(buffer.get(second), "漢");
+    }
+}

@@ -1705,6 +1705,26 @@ dependencies = [
 [[package]]
 name = "ks-dom"
 version = "0.0.1"
+dependencies = [
+ "app_units",
+ "atomic_refcell",
+ "cssparser",
+ "euclid",
+ "html5ever",
+ "markup5ever",
+ "rustc-hash",
+ "selectors",
+ "servo_arc",
+ "smallvec",
+ "stylo",
+ "stylo_atoms",
+ "stylo_dom",
+ "stylo_traits",
+ "tendril",
+ "url",
+ "usvg",
+ "xml5ever",
+]
 
 [[package]]
 name = "ks-layout"
@@ -1725,6 +1745,19 @@ dependencies = [
 [[package]]
 name = "ks-text"
 version = "0.0.1"
+dependencies = [
+ "fontique",
+ "harfrust",
+ "icu_properties",
+ "icu_segmenter",
+ "linebender_resource_handle",
+ "rustc-hash",
+ "skrifa 0.50.0",
+ "smallvec",
+ "unicode-bidi",
+ "unicode-segmentation",
+ "wuff",
+]
 
 [[package]]
 name = "kurbo"
