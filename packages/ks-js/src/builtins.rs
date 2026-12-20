@@ -30,6 +30,7 @@ pub mod proxy;
 pub mod reflect;
 pub mod regexp;
 pub mod regexp_cache;
+pub mod string;
 pub mod string_ops;
 pub mod symbol;
 pub mod typed_array;
