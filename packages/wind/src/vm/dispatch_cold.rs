@@ -6,10 +6,11 @@ use crate::compiler::bytecode::{
     BinaryConstOp, ChunkBody, ExtOp, InlineCache, Opcode, decode_a, decode_op,
 };
 use crate::error::JsError;
-use crate::heap::{ElementsKind, ObjectKind};
+use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind};
 use crate::host::HostHooks;
-use crate::value::{ChunkId, ElementsId, ObjectId, Value};
+use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
 use super::dispatch::{bool_value, cell_base};
+use super::property::{is_integer_indexed, typed_numeric_index_valid};
 use super::frame::{
     CallFrame, CallFrameCold, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR,
     FRAME_IS_INVOKE,
@@ -245,8 +246,19 @@ pub(super) fn fast_set_elem(
         return typed_set_fast(pin, vm, payload, index, value);
     }
     let elements_raw = word1 as u32;
-    if elements_raw == 0 || kind == ObjectKind::Host as u64 {
+    if elements_raw == 0
+        || kind == ObjectKind::Host as u64
+        || word3 & u64::from(FLAG_EXTENSIBLE) == 0
+        || vm.heap.header(id).shape != ShapeId::EMPTY
+    {
         return None;
+    }
+    let mut proto = vm.heap.header(id).proto;
+    while let Some(next) = proto {
+        if is_integer_indexed(vm, next) && !typed_numeric_index_valid(vm, next, f64::from(index)) {
+            return None;
+        }
+        proto = vm.heap.header(next).proto;
     }
     let elements = ElementsId::from_raw(elements_raw)?;
     let Some(kind) = vm.heap.elements.get_mut(elements) else {
@@ -389,19 +401,13 @@ fn typed_set_fast(pin: &Pin, vm: &mut Vm, payload: u32, index: u32, value: Value
     ) {
         return None;
     }
+    let size = crate::realm::typed_elem_size(kind);
+    let is_float = kind == crate::realm::TYPED_FLOAT64;
+    if (!is_float && !value.is_i32()) || (!value.is_i32() && !value.is_f64()) {
+        return None;
+    }
     if index >= view.length {
         return Some(true);
-    }
-    let size = crate::realm::typed_elem_size(kind);
-    if size == 0 {
-        return Some(true);
-    }
-    let is_float = kind == crate::realm::TYPED_FLOAT64;
-    if !is_float && !value.is_i32() {
-        return None;
-    }
-    if !value.is_i32() && !value.is_f64() {
-        return None;
     }
     let buffer = view.buffer?;
     let bbase = cell_base(buffer);

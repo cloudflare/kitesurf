@@ -39,9 +39,7 @@ pub(crate) struct Desc {
 impl Desc {
     fn accessor(&self) -> bool { self.get.is_some() || self.set.is_some() }
     /// Builds a full data descriptor from attribute flags.
-    pub(crate) fn data(value: Value, flags: PropertyFlags) -> Self {
-        Self { value: Some(value), writable: Some(flags.is_writable()), enumerable: Some(flags.contains(ENUM)), configurable: Some(flags.contains(CONF)), ..Self::default() }
-    }
+    pub(crate) fn data(value: Value, flags: PropertyFlags) -> Self { Self { value: Some(value), writable: Some(flags.is_writable()), enumerable: Some(flags.contains(ENUM)), configurable: Some(flags.contains(CONF)), ..Self::default() } }
 }
 /// One own property entry read from a shape, dictionary, or elements store.
 #[derive(Clone, Copy)]
@@ -51,36 +49,17 @@ pub(crate) struct OwnEntry { pub flags: PropertyFlags, pub value: Value, pub set
 pub(crate) enum KeyKind { Index(u32), Atom(Atom) }
 /// Returns true when `value` is a callable object, including callable proxies.
 pub(crate) fn is_callable(vm: &Vm, value: Value) -> bool { proxy::is_callable_value(vm, value) }
-fn shape_props(vm: &Vm, shape: ShapeId) -> Vec<(Atom, u16, PropertyFlags)> {
-    let mut out = Vec::new();
-    let mut cursor = shape;
-    while cursor.is_dynamic() {
-        let Some(data) = vm.heap.shapes.shape(cursor) else { break };
-        let slot = data.last_slot();
-        out.push((data.last_atom(), slot.offset, slot.flags));
-        cursor = data.parent().unwrap_or(ShapeId::EMPTY);
-    }
-    out.reverse();
-    out
+fn shape_props(vm: &Vm, mut cursor: ShapeId) -> Vec<(Atom, u16, PropertyFlags)> {
+    let mut out = Vec::new(); while cursor.is_dynamic() { let Some(data) = vm.heap.shapes.shape(cursor) else { break }; let slot = data.last_slot(); out.push((data.last_atom(), slot.offset, slot.flags)); cursor = data.parent().unwrap_or(ShapeId::EMPTY); }
+    out.reverse(); out
 }
-fn read_slot(vm: &Vm, id: ObjectId, h: ObjHeader, offset: u16) -> Value {
-    if offset < u16::from(h.inline_cap) { return vm.heap.inline_value(id, offset as u8); }
-    let index = usize::from(offset - u16::from(h.inline_cap));
-    vm.heap.overflows.get_raw(h.aux).and_then(|v| v.get(index).copied()).unwrap_or(Value::UNDEFINED)
-}
+fn read_slot(vm: &Vm, id: ObjectId, h: ObjHeader, offset: u16) -> Value { if offset < u16::from(h.inline_cap) { return vm.heap.inline_value(id, offset as u8); } let index = usize::from(offset - u16::from(h.inline_cap)); vm.heap.overflows.get_raw(h.aux).and_then(|v| v.get(index).copied()).unwrap_or(Value::UNDEFINED) }
 fn convert_dict(vm: &mut Vm, id: ObjectId) -> R<()> {
     let h = vm.heap.header(id);
     if h.shape == ShapeId::DICT { return Ok(()); }
-    let mut dict = DictObject::new();
-    for (atom, offset, flags) in shape_props(vm, h.shape) {
-        dict.insert(atom, flags, read_slot(vm, id, h, offset), Value::UNDEFINED);
-    }
+    let mut dict = DictObject::new(); for (atom, offset, flags) in shape_props(vm, h.shape) { dict.insert(atom, flags, read_slot(vm, id, h, offset), Value::UNDEFINED); }
     if h.aux != 0 && h.shape.is_dynamic() { vm.heap.overflows.free_raw(h.aux); }
-    let dict_id = vm.heap.alloc_dict(dict);
-    let mut next = h;
-    next.shape = ShapeId::DICT;
-    next.aux = dict_id.raw();
-    vm.heap.set_header(id, &next);
+    let dict_id = vm.heap.alloc_dict(dict); let mut next = h; next.shape = ShapeId::DICT; next.aux = dict_id.raw(); vm.heap.set_header(id, &next);
     Ok(())
 }
 fn bump_proto(vm: &mut Vm, id: ObjectId) {
@@ -89,12 +68,8 @@ fn bump_proto(vm: &mut Vm, id: ObjectId) {
 /// Reads one own property entry without consulting the prototype chain.
 pub(crate) fn own_entry(vm: &Vm, id: ObjectId, atom: Atom) -> Option<OwnEntry> {
     let h = vm.heap.header(id);
-    if h.shape == ShapeId::DICT {
-        let e = vm.heap.dicts.get_raw(h.aux)?.get(atom)?;
-        return Some(OwnEntry { flags: e.flags, value: e.value, setter: e.setter });
-    }
-    let slot = vm.heap.shapes.lookup(h.shape, atom)?;
-    Some(OwnEntry { flags: slot.flags, value: read_slot(vm, id, h, slot.offset), setter: Value::UNDEFINED })
+    if h.shape == ShapeId::DICT { let e = vm.heap.dicts.get_raw(h.aux)?.get(atom)?; return Some(OwnEntry { flags: e.flags, value: e.value, setter: e.setter }); }
+    let slot = vm.heap.shapes.lookup(h.shape, atom)?; Some(OwnEntry { flags: slot.flags, value: read_slot(vm, id, h, slot.offset), setter: Value::UNDEFINED })
 }
 fn index_flags(h: ObjHeader) -> PropertyFlags {
     let mut flags = ENUM;
@@ -110,20 +85,10 @@ fn index_atom(vm: &mut Vm, index: u32) -> Atom { vm.atoms.intern(&index.to_strin
 fn remove_element(vm: &mut Vm, id: ObjectId, index: u32) -> R<()> {
     let Some(kind) = vm.heap.elements_of(id).and_then(|e| vm.heap.elements.get_mut(e)) else { return Ok(()) };
     if matches!(kind, ElementsKind::PackedI32(_) | ElementsKind::PackedF64(_)) { kind.promote_to_values(); }
-    match kind {
-        ElementsKind::PackedValues(values) => { if let Some(slot) = values.get_mut(index as usize) { *slot = Value::EMPTY; } }
-        ElementsKind::Sparse(map) => { map.remove(&index); }
-        _ => {}
-    }
-    bump_proto(vm, id);
-    Ok(())
+    match kind { ElementsKind::PackedValues(values) => { if let Some(slot) = values.get_mut(index as usize) { *slot = Value::EMPTY; } } ElementsKind::Sparse(map) => { map.remove(&index); } _ => {} }
+    bump_proto(vm, id); Ok(())
 }
-fn parse_index_string(text: &str) -> Option<u32> {
-    if text.is_empty() || text.len() > 10 || (text != "0" && text.starts_with('0')) { return None; }
-    if !text.bytes().all(|b| b.is_ascii_digit()) { return None; }
-    let index = text.parse::<u32>().ok()?;
-    (index != u32::MAX).then_some(index)
-}
+fn parse_index_string(text: &str) -> Option<u32> { if text.is_empty() || text.len() > 10 || (text != "0" && text.starts_with('0')) || !text.bytes().all(|b| b.is_ascii_digit()) { return None; } let index = text.parse::<u32>().ok()?; (index != u32::MAX).then_some(index) }
 fn key_primitive(vm: &mut Vm, value: Value) -> R<Value> {
     with_roots(vm, |vm| {
         let mut host_now = crate::DefaultHost;
@@ -136,12 +101,7 @@ fn key_primitive(vm: &mut Vm, value: Value) -> R<Value> {
             let result = vm.call_value(exotic, value, &[hint], &mut host_now)?;
             return if result.is_object() { Err(err(ErrorKind::TypeError, "Cannot convert object to primitive value")) } else { Ok(result) };
         }
-        for name in ["toString", "valueOf"] {
-            let atom = vm.atoms.intern(name);
-            let method = crate::builtins::reflect::object_get(vm, &mut host_now, value, atom, value)?;
-            vm.root_temp(method);
-            if is_callable(vm, method) { let result = vm.call_value(method, value, &[], &mut host_now)?; if !result.is_object() { return Ok(result); } }
-        }
+        for name in ["toString", "valueOf"] { let atom = vm.atoms.intern(name); let method = crate::builtins::reflect::object_get(vm, &mut host_now, value, atom, value)?; vm.root_temp(method); if is_callable(vm, method) { let result = vm.call_value(method, value, &[], &mut host_now)?; if !result.is_object() { return Ok(result); } } }
         Err(err(ErrorKind::TypeError, "Cannot convert object to primitive value"))
     })
 }
@@ -162,11 +122,11 @@ pub(crate) fn builtin_tag(vm: &Vm, value: Value) -> String {
             ObjectKind::Array => "Array", ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn | ObjectKind::Proxy | ObjectKind::Host => function_tag(vm, id),
             ObjectKind::RegExp => "RegExp", ObjectKind::Date => "Date", ObjectKind::ArrayBuffer => "ArrayBuffer", ObjectKind::TypedArray => "TypedArray",
             ObjectKind::Generator => if h.proto.is_none_or(|p| own_entry(vm, p, tag_atom).is_none()) { "Generator" } else { "Object" },
-            _ => if let Some(tag) = crate::builtins::number::boxed_tag_name(vm, target) { tag } else if let Some(proto) = h.proto { if Some(proto) == vm.intrinsics.number_proto { "Number" } else if Some(proto) == vm.intrinsics.boolean_proto { "Boolean" } else if Some(proto) == vm.intrinsics.string_proto { "String" } else if Some(proto) == vm.intrinsics.bigint_proto && own_entry(vm, target, tag_atom).is_none() { "BigInt" } else { "Object" } } else { "Object" },
+            _ => if let Some(tag) = crate::builtins::number::boxed_tag_name(vm, target) { tag } else if let Some(proto) = h.proto { if Some(proto) == vm.intrinsics.number_proto { "Number" } else if Some(proto) == vm.intrinsics.boolean_proto { "Boolean" } else if Some(proto) == vm.intrinsics.string_proto { "String" } else { "Object" } } else { "Object" },
         };
         return tag.to_owned();
     }
-    if value.is_string() { "String".to_owned() } else if value.is_number() { "Number".to_owned() } else if value.is_bool() { "Boolean".to_owned() } else if value.is_bigint() && vm.intrinsics.bigint_proto.is_some_and(|p| own_entry(vm, p, tag_atom).is_none()) { "BigInt".to_owned() } else { "Object".to_owned() }
+    if value.is_string() { "String".to_owned() } else if value.is_number() { "Number".to_owned() } else if value.is_bool() { "Boolean".to_owned() } else { "Object".to_owned() }
 }
 pub(crate) fn install_stdlib_tags(vm: &mut Vm, host: Host<'_>) {
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
@@ -238,6 +198,12 @@ pub(crate) fn own_keys(vm: &mut Vm, id: ObjectId) -> Vec<KeyKind> {
             None if h.kind == ObjectKind::Array && vm.atoms.resolve(atom).is_some_and(|t| t == "length") => {}
             None => strings.push(KeyKind::Atom(atom)),
         }
+    }
+    let ordered: &[&str] = match h.kind { ObjectKind::Closure => &["length", "name"], ObjectKind::RegExp => &["lastIndex"], ObjectKind::NativeFn | ObjectKind::BoundFn => &["length", "name"], _ => &[] };
+    if !ordered.is_empty() {
+        let mut head = Vec::new();
+        for name in ordered { let key = KeyKind::Atom(vm.atoms.intern(name)); if strings.contains(&key) || matches!(h.kind, ObjectKind::Closure | ObjectKind::RegExp) { strings.retain(|k| *k != key); head.push(key); } }
+        head.extend(strings); strings = head;
     }
     indices.sort_unstable();
     indices.dedup();
@@ -337,17 +303,15 @@ fn size_array_storage(vm: &mut Vm, id: ObjectId, len: u32) {
     }
     bump_proto(vm, id);
 }
-fn shrink_conflicts(vm: &Vm, h: ObjHeader, new_len: u32) -> (bool, Vec<Atom>) {
-    let mut blocked = h.flags & (FLAG_SEALED | FLAG_FROZEN) != 0 && h.elements.is_some();
-    let mut remove = Vec::new();
-    let Some(dict) = (if h.shape == ShapeId::DICT { vm.heap.dicts.get_raw(h.aux) } else { None }) else { return (blocked, remove); };
+fn shrink_stop(vm: &Vm, id: ObjectId, h: ObjHeader, new_len: u32) -> Option<u32> {
+    let current = super::array_len(vm, id);
+    let mut stop = if h.flags & (FLAG_SEALED | FLAG_FROZEN) != 0 && h.elements.is_some() && current > new_len { Some(current - 1) } else { None };
+    let Some(dict) = (if h.shape == ShapeId::DICT { vm.heap.dicts.get_raw(h.aux) } else { None }) else { return stop; };
     for entry in dict.iter() {
         let Some(index) = vm.atoms.resolve(entry.atom).and_then(parse_index_string) else { continue };
-        if index < new_len { continue; }
-        if !entry.flags.contains(CONF) { blocked = true; break; }
-        remove.push(entry.atom);
+        if index >= new_len && !entry.flags.contains(CONF) { stop = Some(stop.map_or(index, |s| s.max(index))); }
     }
-    (blocked, remove)
+    stop
 }
 fn array_length_writable(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     let h = vm.heap.header(id);
@@ -367,30 +331,35 @@ fn define_array_length(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<
         new_len = number as u32;
     }
     let new_writable = merged.flags.is_writable();
+    let flags = if new_writable { WRITE } else { PropertyFlags::NONE };
     if new_len > current_len && new_len > MAX_ARRAY_LEN {
-        store_entry(vm, id, atom, OwnEntry { flags: if new_writable { WRITE } else { PropertyFlags::NONE }, value: Value::from_number(f64::from(new_len)), setter: Value::UNDEFINED })?;
+        store_entry(vm, id, atom, OwnEntry { flags, value: Value::from_number(f64::from(new_len)), setter: Value::UNDEFINED })?;
         return Ok(true);
     }
-    if new_len != current_len {
-        if new_len < current_len {
-            let (blocked, remove) = shrink_conflicts(vm, vm.heap.header(id), new_len);
-            if blocked { store_entry(vm, id, atom, OwnEntry { flags: if writable { WRITE } else { PropertyFlags::NONE }, value: Value::from_number(f64::from(current_len)), setter: Value::UNDEFINED })?; sparse_for_length(vm, id, current_len); return Ok(false); }
+    let mut blocked = false;
+    if new_len < current_len {
+        let stop = shrink_stop(vm, id, vm.heap.header(id), new_len);
+        let final_len = stop.map_or(new_len, |i| i + 1);
+        if final_len != current_len {
             if let Some(elements) = vm.heap.elements_of(id) && let Some(kind) = vm.heap.elements.get_mut(elements) {
                 match kind {
-                    ElementsKind::PackedI32(data) => data.truncate(new_len as usize),
-                    ElementsKind::PackedF64(data) => data.truncate(new_len as usize),
-                    ElementsKind::PackedValues(data) => data.truncate(new_len as usize),
-                    ElementsKind::Sparse(map) => map.retain(|k, _| *k < new_len),
+                    ElementsKind::PackedI32(data) => data.truncate(final_len as usize),
+                    ElementsKind::PackedF64(data) => data.truncate(final_len as usize),
+                    ElementsKind::PackedValues(data) => data.truncate(final_len as usize),
+                    ElementsKind::Sparse(map) => map.retain(|k, _| *k < final_len),
                     ElementsKind::Empty => {}
                 }
             }
-            if !remove.is_empty() && let Some(dict) = vm.heap.dicts.get_raw_mut(vm.heap.header(id).aux) { for a in remove { dict.remove(a); } }
-        } else { size_array_storage(vm, id, new_len); }
-    }
-    if !new_writable && vm.heap.elements_of(id).is_some() { sparse_for_length(vm, id, new_len); }
-    let flags = if new_writable { WRITE } else { PropertyFlags::NONE };
-    if !new_writable || vm.heap.header(id).shape == ShapeId::DICT { store_entry(vm, id, atom, OwnEntry { flags, value: Value::from_number(f64::from(new_len)), setter: Value::UNDEFINED })?; }
-    Ok(true)
+            if let Some(dict) = if vm.heap.header(id).shape == ShapeId::DICT { vm.heap.dicts.get_raw_mut(vm.heap.header(id).aux) } else { None } {
+                let remove: Vec<Atom> = dict.iter().filter(|e| vm.atoms.resolve(e.atom).and_then(parse_index_string).is_some_and(|i| i >= final_len)).map(|e| e.atom).collect();
+                for a in remove { dict.remove(a); }
+            }
+        }
+        if stop.is_some() { blocked = true; new_len = final_len; }
+    } else if new_len > current_len { size_array_storage(vm, id, new_len); }
+    if (!new_writable && vm.heap.elements_of(id).is_some()) || blocked { sparse_for_length(vm, id, new_len); }
+    if !new_writable || blocked || vm.heap.header(id).shape == ShapeId::DICT { store_entry(vm, id, atom, OwnEntry { flags, value: Value::from_number(f64::from(new_len)), setter: Value::UNDEFINED })?; }
+    Ok(!blocked)
 }
 fn define_atom(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<bool> {
     if vm.heap.header(id).kind == ObjectKind::Array && vm.atoms.resolve(atom).is_some_and(|t| t == "length") { return define_array_length(vm, id, atom, desc); }
@@ -434,10 +403,11 @@ fn define_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -> R<bool> {
 }
 /// Defines or updates one own property using ordinary property semantics.
 pub(crate) fn define_own(vm: &mut Vm, host: Host<'_>, id: ObjectId, key: KeyKind, desc: &Desc) -> R<bool> {
-    if is_proxy_header(vm.heap.header(id)) {
+    let exotic = match vm.heap.header(id).kind { ObjectKind::TypedArray | ObjectKind::Closure | ObjectKind::RegExp => true, _ => is_proxy_header(vm.heap.header(id)) };
+    if exotic {
         let atom = match key { KeyKind::Index(index) => index_atom(vm, index), KeyKind::Atom(atom) => atom };
         let prop_desc = PropDesc { value: desc.value, get: desc.get, set: desc.set, writable: desc.writable, enumerable: desc.enumerable, configurable: desc.configurable };
-        return with_roots(vm, |vm| { for value in [desc.value, desc.get, desc.set].into_iter().flatten() { vm.root_temp(value); } proxy::proxy_define_own_property(vm, host, id, atom, &prop_desc) });
+        return with_roots(vm, |vm| { for value in [desc.value, desc.get, desc.set].into_iter().flatten() { vm.root_temp(value); } if is_proxy_header(vm.heap.header(id)) { proxy::proxy_define_own_property(vm, host, id, atom, &prop_desc) } else { crate::builtins::reflect::object_define_own(vm, host, Value::from_object(id), atom, &prop_desc) } });
     }
     match key { KeyKind::Index(index) => define_index(vm, id, index, desc), KeyKind::Atom(atom) => define_atom(vm, id, atom, desc) }
 }
@@ -456,7 +426,7 @@ pub(crate) fn get_global(vm: &mut Vm, name: &str) -> Option<Value> { let atom = 
 pub(crate) fn set_function_meta(vm: &mut Vm, func: Value, name: &str, length: u32) {
     let Some(id) = func.as_object() else { return };
     let (name_atom, length_atom, value) = (vm.atoms.intern("name"), vm.atoms.intern("length"), sval(vm, name));
-    let _ = define_data(vm, id, name_atom, value, META_FLAGS); let _ = define_data(vm, id, length_atom, Value::from_i32(length as i32), META_FLAGS);
+    let _ = define_data(vm, id, length_atom, Value::from_i32(length as i32), META_FLAGS); let _ = define_data(vm, id, name_atom, value, META_FLAGS);
 }
 /// Registers a native method and defines it with method attributes.
 pub(crate) fn add_method(vm: &mut Vm, target: Value, name: &str, func: NativeFnPtr, length: u32) {
@@ -567,6 +537,7 @@ fn own_lookup(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKind) -> R<Opt
             let flags = if array_length_writable(vm, id, atom) { WRITE } else { PropertyFlags::NONE };
             return Ok(Some(OwnEntry { flags, value, setter: Value::UNDEFINED }));
         }
+        if matches!(header.kind, ObjectKind::TypedArray | ObjectKind::Closure | ObjectKind::RegExp) { let atom = match key { KeyKind::Index(index) => index_atom(vm, index), KeyKind::Atom(atom) => atom }; return with_roots(vm, |vm| { vm.root_temp(target); Ok(crate::builtins::reflect::object_get_own_descriptor(vm, host, target, atom)?.map(own_entry_from_desc)) }); }
         return Ok(own_key_entry(vm, id, key));
     }
     let Some(string_id) = target.as_string() else { return Ok(None) };
@@ -624,8 +595,8 @@ fn object_keys(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<V
 fn object_values(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { collect_kinds(vm, host, args, 1) }
 fn object_entries(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { collect_kinds(vm, host, args, 2) }
 fn assign(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
-    let target = arg(args, 0);
-    require_object(target, "Object.assign target must be an object")?;
+    let target = nn(arg(args, 0))?;
+    let target = if target.is_object() { target } else { crate::builtins::number::box_primitive(vm, host, target)? };
     with_roots(vm, |vm| {
         vm.root_temp(target);
         for &source in args.iter().skip(1) {
@@ -819,9 +790,32 @@ fn object_is_extensible(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value
     let yes = vm.heap.header(id).flags & FLAG_EXTENSIBLE != 0;
     Ok(b(yes))
 }
+fn materialize_elements(vm: &mut Vm, id: ObjectId) {
+    let h = vm.heap.header(id); if h.kind == ObjectKind::Array || h.elements.is_none() { return; }
+    let _ = convert_dict(vm, id); let h = vm.heap.header(id); let Some(elements) = h.elements else { return; }; let flags = index_flags(h);
+    for index in 0..vm.heap.elements.len(elements) { let Some(value) = vm.heap.elements.get_elem(elements, index) else { continue }; if value.is_empty() { continue; } let atom = vm.atoms.intern(&index.to_string()); if let Some(dict) = vm.heap.dicts.get_raw_mut(h.aux) { dict.insert(atom, flags, value, Value::UNDEFINED); } }
+    let mut next = vm.heap.header(id); next.elements = None; vm.heap.set_header(id, &next);
+}
+fn typed_array_integrity(vm: &Vm, id: ObjectId) -> (bool, bool) {
+    let h = vm.heap.header(id);
+    let Some(view) = vm.heap.typed_arrays.get_raw(h.payload as u32).copied() else { return (false, false); };
+    if view.kind == crate::realm::TYPED_DATA_VIEW { return (false, false); }
+    let Some(buffer) = view.buffer else { return (false, false); };
+    let bh = vm.heap.header(buffer);
+    if bh.kind != ObjectKind::ArrayBuffer { return (false, false); }
+    // Flag bits mirror builtins/typed_array/view.rs (AB_RESIZABLE/AB_GROWABLE/VIEW_TRACKING).
+    let blocked = bh.flags & (1 << 8) != 0 || (bh.flags & (1 << 10) != 0 && h.flags & (1 << 11) != 0);
+    let live = !vm.heap.array_buffers.get_raw(bh.payload as u32).is_some_and(|d| d.detached);
+    (blocked, view.length > 0 && live)
+}
 fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal: bool) -> R<Value> {
     let Some(id) = target.as_object() else { return Ok(target) };
+    if vm.heap.header(id).kind == ObjectKind::TypedArray {
+        let (blocked, indices) = typed_array_integrity(vm, id);
+        if blocked || ((freeze || seal) && indices) { return Err(err(ErrorKind::TypeError, "Cannot set integrity level on TypedArray")); }
+    }
     if is_proxy_header(vm.heap.header(id)) {
+        if let Some(d) = vm.heap.proxies.get_raw(vm.heap.header(id).payload as u32).copied() && !d.revoked && let Some(t) = d.target.as_object() { materialize_elements(vm, t); }
         if !proxy::proxy_prevent_extensions(vm, host, id)? { return Err(err(ErrorKind::TypeError, "Cannot prevent extensions")); }
         if !freeze && !seal { return Ok(target); }
         let keys = proxy::proxy_own_keys(vm, host, id)?;
@@ -842,7 +836,10 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
         return Ok(target);
     }
     if freeze || seal {
+        let synthetic: &[&str] = match vm.heap.header(id).kind { ObjectKind::Closure => &["length", "name"], ObjectKind::RegExp => &["lastIndex"], _ => &[] };
+        for name in synthetic { let atom = vm.atoms.intern(name); let _ = define_own(vm, host, id, KeyKind::Atom(atom), &Desc { configurable: Some(false), writable: freeze.then_some(false), ..Desc::default() })?; }
         convert_dict(vm, id)?;
+        materialize_elements(vm, id);
         let raw = vm.heap.header(id).aux;
         if let Some(dict) = vm.heap.dicts.get_raw_mut(raw) {
             for entry in dict.iter_mut() { let mut flags = entry.flags.0 & !CONF.0; if freeze && !entry.flags.is_accessor() { flags &= !WRITE.0; } entry.flags = PropertyFlags(flags); }
@@ -932,11 +929,12 @@ fn proto_value_of(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> 
 fn proto_to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     if this.is_undefined() { return Ok(sval(vm, "[object Undefined]")); }
     if this.is_null() { return Ok(sval(vm, "[object Null]")); }
+    let builtin = builtin_tag(vm, this);
     let atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     let raw = get_property(vm, host, this, atom)?;
     let tag = match raw.as_string() {
         Some(string_id) => vm.heap.strings.to_rust_string_lossy(string_id),
-        None => builtin_tag(vm, this),
+        None => builtin,
     };
     Ok(sval(vm, &format!("[object {tag}]")))
 }
