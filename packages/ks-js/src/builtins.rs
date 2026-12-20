@@ -25,6 +25,7 @@ pub mod number_ops;
 pub mod promise;
 pub mod proxy;
 pub mod reflect;
+pub mod regexp;
 pub mod regexp_cache;
 pub mod string_ops;
 pub mod typed_array;

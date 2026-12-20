@@ -42,6 +42,7 @@ pub fn install_all(
     super::generator::install_iterator_builtins(vm, &mut realm);
     super::collections::install_collections_builtins(vm, &mut realm);
     super::typed_array::install_typed_array_builtins(vm, &mut realm);
+    super::regexp::install_regexp_builtins_core(vm);
     super::proxy::install_proxy_builtins(vm, host);
     super::reflect::install_reflect_builtins(vm, host);
     realm.intrinsics
