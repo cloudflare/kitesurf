@@ -6,16 +6,18 @@
 
 pub mod annex_b_string;
 pub mod array_ops;
+pub mod bigint;
 pub mod bigint_ops;
 pub mod bootstrap;
-pub mod number;
-pub mod math;
-pub mod install;
-pub mod bigint;
 pub mod collections_ops;
+pub mod date;
 pub mod date_math;
+pub mod install;
+pub mod json;
 pub mod json_codec;
+pub mod math;
 pub mod math_ops;
+pub mod number;
 pub mod number_ops;
 pub mod regexp_cache;
 pub mod string_ops;
@@ -27,7 +29,7 @@ use num_bigint::BigInt;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, FLAG_IS_PROTO, ObjHeader, ObjectKind, SlabClass};
 use crate::host::HostHooks;
-use crate::realm::{Intrinsics, TYPED_DATA_VIEW};
+use crate::realm::TYPED_DATA_VIEW;
 use crate::string::{StringArena, StringKind};
 use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
 use crate::vm::{NativeFnPtr, Vm, ops, set_property};
@@ -989,12 +991,4 @@ error_ctor_fn!(syntax_error_ctor, syntax_error_proto, "SyntaxError");
 error_ctor_fn!(eval_error_ctor, eval_error_proto, "EvalError");
 error_ctor_fn!(uri_error_ctor, uri_error_proto, "URIError");
 
-/// Installs the core Wave-1 builtins and returns the realm intrinsic table.
-pub fn install_bootstrap_realm(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-) -> Result<Intrinsics, JsError> {
-    let intrinsics = bootstrap::install(vm, host)?;
-    install::install_all(vm, intrinsics);
-    Ok(intrinsics)
-}
+pub use install::install_bootstrap_realm;

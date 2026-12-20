@@ -4,8 +4,20 @@
 
 //! Central installer invoking all extended ECMA-262 builtin modules.
 
+use crate::error::JsError;
+use crate::host::HostHooks;
 use crate::realm::{Intrinsics, Realm};
 use crate::vm::Vm;
+
+/// Installs the bootstrap and extended builtins and returns realm intrinsics.
+pub fn install_bootstrap_realm(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+) -> Result<Intrinsics, JsError> {
+    let intrinsics = super::bootstrap::install(vm, host)?;
+    install_all(vm, intrinsics);
+    Ok(intrinsics)
+}
 
 /// Installs all extended builtin namespaces on top of the bootstrap realm.
 pub fn install_all(vm: &mut Vm, intrinsics: Intrinsics) {
@@ -16,4 +28,6 @@ pub fn install_all(vm: &mut Vm, intrinsics: Intrinsics) {
     super::number::install_number_builtins(vm, &mut realm);
     super::math::install_math_builtins(vm, &mut realm);
     super::bigint::install_bigint_builtins(vm, &mut realm);
+    super::date::install_date_builtins(vm, &mut realm);
+    super::json::install_json_builtins(vm, &mut realm);
 }
