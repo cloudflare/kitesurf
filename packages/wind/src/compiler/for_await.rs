@@ -42,6 +42,7 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> R {
+        let mut using = self.prepare_for_head_using(ctx, left, span)?;
         let mark = self.temp_mark();
         let obj = self.alloc_temp(span)?;
         self.compile_expr_to(right, obj)?;
@@ -50,6 +51,7 @@ impl<'a> Compiler<'a> {
         let loop_label = self.new_label();
         let done = self.new_label();
         self.bind_label(loop_label);
+        self.reset_prepared_using(using.as_ref(), span);
         let iter_mark = self.temp_mark();
         let val = self.alloc_temp(span)?;
         let pc = self.ctx().code.len();
@@ -60,10 +62,10 @@ impl<'a> Compiler<'a> {
             span,
         );
         self.add_fixup(pc, done, FixupKind::ExtRel24);
-        let assigned = self.assign_for_head(left, val, span);
+        let assigned = self.assign_for_head(left, val, span, ctx);
         if assigned.is_ok() {
             self.ctx_mut().break_stack.push((label, done, loop_label));
-            let body_result = self.compile_stmt_with(body, ctx);
+            let body_result = self.compile_for_body_with_using(ctx, body, using.take(), span);
             self.ctx_mut().break_stack.pop();
             if let Err(err) = body_result {
                 self.free_temps(iter_mark);
@@ -106,6 +108,7 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> R {
+        let mut using = self.prepare_for_head_using(ctx, left, span)?;
         let mark = self.temp_mark();
         let iter = self.alloc_hidden_local(span)?;
         let next_method = self.alloc_hidden_local(span)?;
@@ -116,13 +119,14 @@ impl<'a> Compiler<'a> {
         let loop_label = self.new_label();
         let done = self.new_label();
         self.bind_label(loop_label);
+        self.reset_prepared_using(using.as_ref(), span);
         let iter_mark = self.temp_mark();
         let val = self.alloc_temp(span)?;
         self.emit_for_await_step(val, iter, next_method, async_mode, done, span)?;
-        let assigned = self.assign_for_head(left, val, span);
+        let assigned = self.assign_for_head(left, val, span, ctx);
         if assigned.is_ok() {
             self.ctx_mut().break_stack.push((label, done, loop_label));
-            let body_result = self.compile_stmt_with(body, ctx);
+            let body_result = self.compile_for_body_with_using(ctx, body, using.take(), span);
             self.ctx_mut().break_stack.pop();
             if let Err(err) = body_result {
                 self.free_temps(iter_mark);

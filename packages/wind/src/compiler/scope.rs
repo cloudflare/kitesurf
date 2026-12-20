@@ -184,7 +184,7 @@ pub(crate) fn collect_block_lexicals(arena: &AstArena, stmts: &[StmtId]) -> LexD
         match &stmt.kind {
             StmtKind::VarDecl { kind, decls } if *kind != VarKind::Var => {
                 let binding_kind = match kind {
-                    VarKind::Const => BindingKind::Const,
+                    VarKind::Const | VarKind::Using | VarKind::AwaitUsing => BindingKind::Const,
                     _ => BindingKind::Let,
                 };
                 for decl in arena.declarators(*decls) {

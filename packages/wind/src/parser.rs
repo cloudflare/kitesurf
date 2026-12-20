@@ -231,7 +231,7 @@ impl<'a> Parser<'a> {
             arena: AstArena::with_source_hint(source.len()),
             strict: strict || is_module,
             is_module,
-            module_top_level: is_module,
+            module_top_level: true,
             ctx,
             allow_in: true,
             depth: 0,

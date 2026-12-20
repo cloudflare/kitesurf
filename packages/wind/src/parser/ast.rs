@@ -451,6 +451,22 @@ pub enum VarKind {
     Var,
     Let,
     Const,
+    Using,
+    AwaitUsing,
+}
+
+impl VarKind {
+    /// Returns `true` for `using` and `await using` declarations.
+    #[inline]
+    pub const fn is_using(self) -> bool {
+        matches!(self, Self::Using | Self::AwaitUsing)
+    }
+
+    /// Returns `true` for `await using` declarations.
+    #[inline]
+    pub const fn is_await_using(self) -> bool {
+        matches!(self, Self::AwaitUsing)
+    }
 }
 
 /// `for` statement initializer.

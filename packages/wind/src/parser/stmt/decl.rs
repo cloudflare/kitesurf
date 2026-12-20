@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 use super::super::ast::{
     ForHead, ForInit, FunctionAst, FnId, PatKind, Range, StmtId, StmtKind, VarDeclarator, VarKind,
 };
-use super::super::lexer::{Kw, Punct, TokenKind};
+use super::super::lexer::{Kw, Punct, Token, TokenKind};
 use super::super::pattern::BoundName;
 use super::super::{Parser, SavedContext, ScopeEnter};
 use crate::atom::Atom;
@@ -45,6 +45,96 @@ pub(crate) struct MethodOptions {
 }
 
 impl Parser<'_> {
+    fn peek_after_current(&mut self) -> Result<(Token, Token), JsError> {
+        let state = self.lexer.state();
+        let outcome = match self.lexer.next_token() {
+            Ok(first) => self.lexer.next_token().map(|second| (first, second)),
+            Err(error) => Err(error),
+        };
+        self.lexer.restore(state);
+        outcome
+    }
+
+    fn token_is_contextual(&self, token: &Token, name: &str) -> bool {
+        matches!(token.kind, TokenKind::Ident { has_escape: false })
+            && self.slice(token.span) == name
+    }
+
+    fn using_starts_declaration(&mut self) -> Result<bool, JsError> {
+        let (first, _) = self.peek_after_current()?;
+        Ok(!first.line_terminator_before && matches!(first.kind, TokenKind::Ident { .. }))
+    }
+
+    fn await_using_starts_declaration(&mut self) -> Result<bool, JsError> {
+        let (first, second) = self.peek_after_current()?;
+        if first.line_terminator_before
+            || !self.token_is_contextual(&first, "using")
+            || second.line_terminator_before
+        {
+            return Ok(false);
+        }
+        Ok(matches!(second.kind, TokenKind::Ident { .. }))
+    }
+
+    fn using_starts_for_head(&mut self) -> Result<bool, JsError> {
+        let (first, second) = self.peek_after_current()?;
+        if first.line_terminator_before || !matches!(first.kind, TokenKind::Ident { .. }) {
+            return Ok(false);
+        }
+        let using_of =
+            self.token_is_contextual(&first, "of") && self.token_is_contextual(&second, "of");
+        Ok(!using_of)
+    }
+
+    fn await_using_starts_for_head(&mut self) -> Result<bool, JsError> {
+        let (first, second) = self.peek_after_current()?;
+        if first.line_terminator_before
+            || !self.token_is_contextual(&first, "using")
+            || second.line_terminator_before
+        {
+            return Ok(false);
+        }
+        Ok(matches!(second.kind, TokenKind::Ident { .. }))
+    }
+
+    pub(crate) fn try_parse_using_statement(
+        &mut self,
+        single_position: bool,
+    ) -> Result<Option<StmtId>, JsError> {
+        let kind = if self.at_contextual("using") && self.using_starts_declaration()? {
+            VarKind::Using
+        } else if self.at_contextual("await") && self.await_using_starts_declaration()? {
+            VarKind::AwaitUsing
+        } else {
+            return Ok(None);
+        };
+        if single_position {
+            return Err(JsError::syntax(
+                "Lexical declaration cannot appear in a single-statement context",
+                self.cur.span,
+            ));
+        }
+        if kind.is_await_using() && !self.ctx.allow_await {
+            return Err(JsError::syntax(
+                "await using is only allowed in async functions and modules",
+                self.cur.span,
+            ));
+        }
+        if self.ctx.in_switch > 0 {
+            return Err(JsError::syntax(
+                "Lexical declaration cannot appear in a case clause",
+                self.cur.span,
+            ));
+        }
+        if !self.is_module && self.module_top_level {
+            return Err(JsError::syntax(
+                "using declarations are not allowed at the top level of a script",
+                self.cur.span,
+            ));
+        }
+        Ok(Some(self.parse_var_statement(kind)?))
+    }
+
     pub(crate) fn parse_var_statement(&mut self, kind: VarKind) -> Result<StmtId, JsError> {
         if kind == VarKind::Var {
             self.has_var = true;
@@ -57,6 +147,23 @@ impl Parser<'_> {
                     return Err(JsError::syntax("Expected 'let'", self.cur.span));
                 }
                 self.bump()?.start
+            }
+            VarKind::Using => {
+                if !self.at_contextual("using") {
+                    return Err(JsError::syntax("Expected 'using'", self.cur.span));
+                }
+                self.bump()?.start
+            }
+            VarKind::AwaitUsing => {
+                if !self.at_contextual("await") {
+                    return Err(JsError::syntax("Expected 'await'", self.cur.span));
+                }
+                let start = self.bump()?.start;
+                if !self.at_contextual("using") || self.cur.line_terminator_before {
+                    return Err(JsError::syntax("Expected 'using'", self.cur.span));
+                }
+                self.bump()?;
+                start
             }
         };
         let decls = self.parse_declarator_list(kind, false)?;
@@ -76,6 +183,12 @@ impl Parser<'_> {
         let mut lexical_names: SmallVec<[BoundName; 8]> = SmallVec::new();
         loop {
             let pat = self.parse_binding_pattern(kind != VarKind::Var)?;
+            if kind.is_using() && !matches!(self.arena.pat(pat).kind, PatKind::Ident(_)) {
+                return Err(JsError::syntax(
+                    "Using declaration requires a binding identifier",
+                    self.arena.pat(pat).span,
+                ));
+            }
             if kind != VarKind::Var {
                 let node = self.arena.pat(pat);
                 if let PatKind::Ident(atom) = node.kind {
@@ -131,7 +244,7 @@ impl Parser<'_> {
         pat: super::super::ast::PatId,
     ) -> Result<(), JsError> {
         let is_ident = matches!(self.arena.pat(pat).kind, PatKind::Ident(_));
-        if kind == VarKind::Const {
+        if kind == VarKind::Const || kind.is_using() {
             return Err(JsError::syntax(
                 "Missing initializer in const declaration",
                 self.arena.pat(pat).span,
@@ -208,7 +321,14 @@ impl Parser<'_> {
             TokenKind::Punct(Punct::Semicolon) => self.finish_for_classic(start, ForInit::None),
             TokenKind::Keyword(Kw::Var | Kw::Const) => self.parse_for_var_head(start, is_await),
             TokenKind::Ident { .. } => {
-                if self.at_contextual("let") && self.let_starts_declaration()? {
+                let declaration = if self.at_contextual("using") {
+                    self.using_starts_for_head()?
+                } else if self.at_contextual("await") {
+                    self.await_using_starts_for_head()?
+                } else {
+                    self.at_contextual("let") && self.let_starts_declaration()?
+                };
+                if declaration {
                     self.parse_for_var_head(start, is_await)
                 } else {
                     self.parse_for_expr_head(start, is_await)
@@ -226,9 +346,27 @@ impl Parser<'_> {
         } else if self.at_kw(Kw::Const) {
             self.bump()?;
             VarKind::Const
-        } else {
+        } else if self.at_contextual("using") {
+            self.bump()?;
+            VarKind::Using
+        } else if self.at_contextual("await") {
+            if !self.ctx.allow_await {
+                return Err(JsError::syntax(
+                    "await using is only allowed in async functions and modules",
+                    self.cur.span,
+                ));
+            }
+            self.bump()?;
+            if !self.at_contextual("using") || self.cur.line_terminator_before {
+                return Err(JsError::syntax("Expected 'using'", self.cur.span));
+            }
+            self.bump()?;
+            VarKind::AwaitUsing
+        } else if self.at_contextual("let") {
             self.bump()?;
             VarKind::Let
+        } else {
+            return Err(JsError::syntax("Expected 'let'", self.cur.span));
         };
         let saved_allow_in = self.allow_in;
         self.allow_in = false;
@@ -239,6 +377,12 @@ impl Parser<'_> {
             if is_await {
                 return Err(JsError::syntax(
                     "for-await can only be used with for-of loops",
+                    self.cur.span,
+                ));
+            }
+            if kind.is_using() {
+                return Err(JsError::syntax(
+                    "using declarations are not allowed in for-in loops",
                     self.cur.span,
                 ));
             }

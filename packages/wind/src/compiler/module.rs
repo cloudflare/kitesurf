@@ -320,7 +320,7 @@ impl<'a> Compiler<'a> {
                 let binding_kind = match kind {
                     VarKind::Var => BindingKind::Var,
                     VarKind::Let => BindingKind::Let,
-                    VarKind::Const => BindingKind::Const,
+                    VarKind::Const | VarKind::Using | VarKind::AwaitUsing => BindingKind::Const,
                 };
                 for decl in self.arena.declarators(*range) {
                     let mut names = NameList::new();

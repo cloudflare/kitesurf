@@ -130,6 +130,9 @@ impl Parser<'_> {
         start: u32,
         single_position: bool,
     ) -> Result<StmtId, JsError> {
+        if let Some(stmt) = self.try_parse_using_statement(single_position)? {
+            return Ok(stmt);
+        }
         if self.at_contextual("let") && self.let_starts_declaration()? {
             if single_position {
                 return Err(JsError::syntax(
@@ -172,12 +175,18 @@ impl Parser<'_> {
 
     pub(crate) fn parse_block_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_punct(Punct::LBrace)?.start;
-        let (stmts, _) = self.parse_statement_list(true)?;
-        let end = self.expect_punct(Punct::RBrace)?.end;
-        let range = self.arena.append_stmts(&stmts);
-        Ok(self
-            .arena
-            .push_stmt(StmtKind::Block { body: range }, Span::new(start, end)))
+        let saved_top_level = self.module_top_level;
+        self.module_top_level = false;
+        let result = (|| {
+            let (stmts, _) = self.parse_statement_list(true)?;
+            let end = self.expect_punct(Punct::RBrace)?.end;
+            let range = self.arena.append_stmts(&stmts);
+            Ok(self
+                .arena
+                .push_stmt(StmtKind::Block { body: range }, Span::new(start, end)))
+        })();
+        self.module_top_level = saved_top_level;
+        result
     }
 
     fn parse_if_statement(&mut self) -> Result<StmtId, JsError> {
