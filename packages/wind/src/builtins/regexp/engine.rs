@@ -79,14 +79,134 @@ pub fn compile(vm: &crate::vm::Vm, source: StringId, flags: RegExpFlags) -> R<Rc
 }
 
 fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
-    let regress = RAW_CACHE.with(|cell| cell.borrow_mut().compile(units, flags))?;
     let scan = scan_pattern(units, flags);
+    let rewritten = rewrite_named_group_astral(units, flags, !scan.named.is_empty());
+    let source = rewritten.as_deref().unwrap_or(units);
+    let regress = RAW_CACHE.with(|cell| cell.borrow_mut().compile(source, flags))?;
     let own = if has_duplicate_backref(&scan) {
         OwnRegex::compile(units, flags)
     } else {
         None
     };
     Ok(CompiledPattern { regress, own })
+}
+
+fn is_high_surrogate(unit: u16) -> bool {
+    (0xD800..=0xDBFF).contains(&unit)
+}
+
+fn is_low_surrogate(unit: u16) -> bool {
+    (0xDC00..=0xDFFF).contains(&unit)
+}
+
+fn push_name_escape(out: &mut Vec<u16>, unit: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.extend_from_slice(&[u16::from(b'\\'), u16::from(b'u')]);
+    for shift in (0..4u32).rev() {
+        let nibble = ((u32::from(unit) >> (shift * 4)) & 0xF) as usize;
+        out.push(u16::from(HEX[nibble]));
+    }
+}
+
+fn rewrite_name(units: &[u16], start: usize, out: &mut Vec<u16>) -> (usize, bool) {
+    let mut index = start;
+    let mut changed = false;
+    while index < units.len() {
+        let unit = units[index];
+        index += 1;
+        if unit == u16::from(b'>') {
+            out.push(unit);
+            return (index, changed);
+        }
+        if unit == u16::from(b'\\') {
+            out.push(unit);
+            if let Some(&next) = units.get(index) {
+                out.push(next);
+                index += 1;
+            }
+            continue;
+        }
+        if is_high_surrogate(unit)
+            && let Some(&low) = units.get(index)
+            && is_low_surrogate(low)
+        {
+            push_name_escape(out, unit);
+            push_name_escape(out, low);
+            index += 1;
+            changed = true;
+            continue;
+        }
+        out.push(unit);
+    }
+    (index, changed)
+}
+
+fn is_named_group(units: &[u16], index: usize) -> bool {
+    units.get(index) == Some(&u16::from(b'('))
+        && units.get(index + 1) == Some(&u16::from(b'?'))
+        && units.get(index + 2) == Some(&u16::from(b'<'))
+        && !matches!(units.get(index + 3), Some(&u) if u == u16::from(b'=') || u == u16::from(b'!'))
+}
+
+fn rewrite_named_group_astral(
+    units: &[u16],
+    flags: RegExpFlags,
+    has_named: bool,
+) -> Option<Vec<u16>> {
+    if flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(units.len());
+    let mut index = 0usize;
+    let mut changed = false;
+    let mut class_depth = 0u32;
+    while index < units.len() {
+        let unit = units[index];
+        if unit == u16::from(b'\\') {
+            if class_depth == 0
+                && has_named
+                && units.get(index + 1) == Some(&u16::from(b'k'))
+                && units.get(index + 2) == Some(&u16::from(b'<'))
+            {
+                out.extend_from_slice(&units[index..index + 3]);
+                let (next, name_changed) = rewrite_name(units, index + 3, &mut out);
+                changed |= name_changed;
+                index = next;
+                continue;
+            }
+            out.push(unit);
+            index += 1;
+            if let Some(&next) = units.get(index) {
+                out.push(next);
+                index += 1;
+            }
+            continue;
+        }
+        if class_depth > 0 {
+            if unit == u16::from(b']') {
+                class_depth -= 1;
+            }
+            out.push(unit);
+            index += 1;
+            continue;
+        }
+        if unit == u16::from(b'[') {
+            class_depth = 1;
+            out.push(unit);
+            index += 1;
+            continue;
+        }
+        if is_named_group(units, index) {
+            out.extend_from_slice(&units[index..index + 3]);
+            let (next, name_changed) = rewrite_name(units, index + 3, &mut out);
+            changed |= name_changed;
+            index = next;
+            continue;
+        }
+        out.push(unit);
+        index += 1;
+    }
+    changed.then_some(out)
 }
 
 struct ScanResult {

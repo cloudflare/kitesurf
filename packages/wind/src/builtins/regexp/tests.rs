@@ -106,3 +106,33 @@ fn symbol_methods_installed_and_dispatch() {
     check("var d = Object.getOwnPropertyDescriptor(RegExp.prototype, Symbol.replace); [d.writable, d.enumerable, d.configurable, RegExp.prototype[Symbol.replace].name, RegExp.prototype[Symbol.replace].length].join('|')", "true|false|true|[Symbol.replace]|2");
     check("var d = Object.getOwnPropertyDescriptor(RegExp.prototype, Symbol.match); [d.writable, d.enumerable, d.configurable, RegExp.prototype[Symbol.match].name, RegExp.prototype[Symbol.match].length].join('|')", "true|false|true|[Symbol.match]|1");
 }
+#[test]
+#[rustfmt::skip]
+fn compile_reinitializes_direct_instances_only() {
+    check("[RegExp.prototype.compile.name,RegExp.prototype.compile.length,typeof RegExp.prototype.compile].join('|')", "compile|2|function");
+    check("var d=Object.getOwnPropertyDescriptor(RegExp.prototype,'compile');[d.writable,d.enumerable,d.configurable].join('|')", "true|false|true");
+    check("var r=/abc/gim;r.lastIndex=5;var out=r.compile('def','u');[out===r,r.source,r.flags,r.lastIndex,r.test('def')].join('|')", "true|def|u|0|true");
+    check("var r=/a/;var p=/b/i;p.lastIndex=9;r.compile(p);[r.source,r.flags,p.lastIndex].join('|')", "b|i|9");
+    check("var r=/abc/ig;try{r.compile('{','u')}catch(e){};try{r.compile('a','gg')}catch(e){};[r.source,r.flags,r.test('AbC')].join('|')", "abc|gi|true");
+    check("var r=/a/;var ok=true;try{r.compile(r,'g')}catch(e){ok=false};ok", "false");
+    check("var c=RegExp.prototype.compile;var ok=true;for(var v of [undefined,null,23,true,'x',{},[]]){try{c.call(v);ok=false}catch(e){if(!(e instanceof TypeError))ok=false}};ok", "true");
+    check("class R extends RegExp{};var r=new R('a');var ok=false;try{r.compile('b')}catch(e){ok=e instanceof TypeError};ok", "true");
+    check("var r=/initial/;Object.defineProperty(r,'lastIndex',{value:45,writable:false});var threw=false;try{r.compile(/updated/gi)}catch(e){threw=e instanceof TypeError};[threw,r.source,r.flags,r.lastIndex].join('|')", "true|updated|gi|45");
+}
+#[test]
+#[rustfmt::skip]
+fn legacy_static_accessors_track_matches() {
+    check("var d=Object.getOwnPropertyDescriptor(RegExp,'$1');[typeof d.get,d.set===undefined,d.enumerable,d.configurable].join('|')", "function|true|false|true");
+    check("var d=Object.getOwnPropertyDescriptor(RegExp,'input');var e=Object.getOwnPropertyDescriptor(RegExp,'$_');[typeof d.get,typeof d.set,d.enumerable,d.configurable,typeof e.get,typeof e.set].join('|')", "function|function|false|true|function|function");
+    check("/(a)(b)?/.exec('xab');var a=[RegExp.input,RegExp.$_,RegExp.lastMatch,RegExp['$&'],RegExp.leftContext,RegExp['$`'],RegExp.rightContext,RegExp[\"$'\"],RegExp.lastParen,RegExp['$+'],RegExp.$1,RegExp.$2].join('|');/(a)(b)?/.exec('xa');[a,RegExp.lastMatch,RegExp.lastParen,RegExp.$1,RegExp.$2].join('#')", "xab|xab|ab|ab|x|x|||b|b|a|b#a#a#a#");
+    check("RegExp.input='abc';var a=[RegExp.input,RegExp.$_].join('|');RegExp.$_='xyz';[a,RegExp.input,RegExp.$_].join('#')", "abc|abc#xyz#xyz");
+    check("var d=Object.getOwnPropertyDescriptor(RegExp,'$1');var threw=0;for(var v of [undefined,null,23,true,'x',{},/x/,RegExp.prototype]){try{d.get.call(v)}catch(e){if(e instanceof TypeError)threw++}}threw", "8");
+    check("/(a)/.exec('a');var before=RegExp.lastMatch;var sub=new (class extends RegExp{})('b');sub.exec('b');RegExp.lastMatch===before&&before==='a'", "true");
+}
+#[test]
+#[rustfmt::skip]
+fn regexp_string_iterator_prototype_and_astral_group_names() {
+    check("var p=Object.getPrototypeOf(/./[Symbol.matchAll](''));[typeof p.next,p.next.name,p.next.length,p[Symbol.toStringTag],Object.getPrototypeOf(p)===Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())),p.hasOwnProperty('next'),/./[Symbol.matchAll]('').hasOwnProperty('next')].join('|')", "function|next|0|RegExp String Iterator|true|true|false");
+    check("var it=/./[Symbol.matchAll]('a');var o=Object.create(it);var ok=0,ok2=0;try{o.next()}catch(e){if(e instanceof TypeError)ok=1}try{Object.getPrototypeOf(it).next.call(null)}catch(e){if(e instanceof TypeError)ok2=1}[ok,ok2].join('|')", "1|1");
+    check("var m=new RegExp('(?<𝑓𝑜𝑥>fox)(.*?)(\\\\k<𝑓𝑜𝑥>)').exec('fox and fox');[m.groups.𝑓𝑜𝑥,m[1],m[2],m[3]].join('|')", "fox|fox| and |fox");
+}

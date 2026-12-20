@@ -34,6 +34,8 @@ use crate::vm::{NativeFnPtr as NFn, Vm, get_element, get_property, set_element, 
 
 mod backtrack;
 mod engine;
+mod iterator;
+mod legacy;
 
 type H<'a> = &'a mut dyn HostHooks<Vm>;
 const BAD: &str = "RegExp method called on incompatible receiver";
@@ -178,6 +180,13 @@ fn install_into_vm(vm: &mut Vm) -> R<()> {
     clear_ctor(vm, species);
     dict_put_atom(vm, ctor_id, Atom::from_symbol(SYMBOL_SPECIES), ACCESSOR, species);
     dict_put(vm, proto, "constructor", METHOD, ctor);
+    let compile_atom = vm.atoms.intern("compile");
+    let compile_fn = vm.register_native(compile_atom, legacy::regexp_compile);
+    set_function_meta(vm, compile_fn, "compile", 2);
+    clear_ctor(vm, compile_fn);
+    dict_put_atom(vm, proto, compile_atom, METHOD, compile_fn);
+    legacy::install_legacy(vm, ctor_id)?;
+    iterator::install_iterator_proto(vm, ctor_id)?;
     Ok(())
 }
 
@@ -517,6 +526,7 @@ fn builtin_exec(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
             return Ok(V::NULL);
         };
         if tracked { set_last_index(vm, host, rx, num(matched.range.end))?; }
+        legacy::record_match(vm, rx, input, &matched);
         build_match_array(vm, host, input, &matched)
     })
 }
@@ -662,11 +672,8 @@ pub fn regexp_match_all(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
         let unicode = flags.contains('u') || flags.contains('v');
         let global = flags.contains('g');
         let state = make_array(vm, &[matcher, input_value, vb(unicode), vb(global), FALSE])?; vm.root_temp(state);
-        let iterator = fresh_obj(vm); vm.root_temp(iterator);
-        let id = iterator.as_object().expect("object");
-        ensure_dict(vm, id);
-        dict_put(vm, id, "state", PFlags::NONE, state);
-        add_native(vm, id, "next", regexp_match_all_next, 0, METHOD);
+        let ctor_id = legacy::intrinsic_ctor(vm).ok_or_else(|| type_err("missing RegExp constructor"))?;
+        let iterator = iterator::create_iterator(vm, ctor_id, state)?; vm.root_temp(iterator);
         Ok(iterator)
     })
 }
@@ -675,7 +682,7 @@ pub fn regexp_match_all(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
 fn regexp_match_all_next(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let state = prop(vm, host, this, "state")?; vm.root_temp(state);
+        let state = iterator::iterator_state(vm, this)?; vm.root_temp(state);
         let done = get_element(vm, host, state, V4)?;
         if to_bool(vm, done) { return make_iter_result(vm, host, V::UNDEFINED, true); }
         let rx = get_element(vm, host, state, V0)?; vm.root_temp(rx);

@@ -566,12 +566,6 @@ fn serialize_property(
 ) -> R<Option<String>> {
     let mut value = holder_get(vm, host, holder, key)?;
     vm.root_temp(value);
-    if value.is_object()
-        && let Some(id) = value.as_object()
-        && let Some(big) = boxed_bigint(vm, id)
-    {
-        value = big;
-    }
     if value.is_object() || value.is_bigint() {
         let to_json_atom = vm.atoms.intern("toJSON");
         let to_json = get_property(vm, host, value, to_json_atom)?;
@@ -885,6 +879,10 @@ mod tests {
     #[test]
     fn to_json_raw_json_and_errors() {
         assert_eq!(eval("JSON.stringify({a:{toJSON:function(k){ return k; }}})"), r#"{"a":"a"}"#);
+        assert_eq!(
+            eval("BigInt.prototype.toJSON=function(){return this===1n?'prim':'boxed'}; JSON.stringify(Object(1n))"),
+            "\"boxed\""
+        );
         assert_eq!(eval("JSON.stringify(new Date(0))"), "\"1970-01-01T00:00:00.000Z\"");
         assert_eq!(
             eval("JSON.stringify({d:new Date(0)})"),
