@@ -1,18 +1,14 @@
 // Copyright (c) 2026 Cloudflare, Inc.
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
-
 //! In-loop JS call/construct dispatch, native and host calls, and frame teardown.
-
 use smallvec::SmallVec;
-
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHandle, HostHooks};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
-
 use super::frame::{
     CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_INVOKE,
     FRAME_IS_STRICT, MAX_CALL_DEPTH, PendingCompletion,
@@ -20,20 +16,17 @@ use super::frame::{
 use super::upvalue;
 use super::{CallOutcome, OpResult, ReturnOutcome, Vm};
 use super::{exception, ic, property};
-
 pub(super) fn body_of(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
     vm.chunks
         .get(chunk)
         .and_then(|entry| entry.as_resident())
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))
 }
-
 pub(super) fn pin_chunk(vm: &mut Vm, chunk: ChunkId) {
     if let Some(entry) = vm.chunks.get_mut(chunk) {
         entry.active_frames = entry.active_frames.saturating_add(1);
     }
 }
-
 fn closure_chunk(vm: &Vm, closure: ObjectId) -> Option<ChunkId> {
     let header = vm.heap.header(closure);
     vm.heap
@@ -41,28 +34,25 @@ fn closure_chunk(vm: &Vm, closure: ObjectId) -> Option<ChunkId> {
         .get_raw(header.payload as u32)
         .and_then(|data| data.chunk)
 }
-
-fn chunk_layout(vm: &Vm, chunk: ChunkId) -> Result<(usize, bool, bool), JsError> {
+fn chunk_layout(vm: &Vm, chunk: ChunkId) -> Result<(usize, bool, bool, bool), JsError> {
     let body = body_of(vm, chunk)?;
     Ok((
         usize::from(body.max_regs).max(1),
         body.flags.has(ChunkFlags::STRICT),
         body.flags.has(ChunkFlags::GENERATOR),
+        body.flags.has(ChunkFlags::ASYNC),
     ))
 }
-
 fn unpin_chunk(vm: &mut Vm, chunk: ChunkId) {
     if let Some(entry) = vm.chunks.get_mut(chunk) {
         entry.active_frames = entry.active_frames.saturating_sub(1);
     }
 }
-
 fn ensure_regs(vm: &mut Vm, length: usize) {
     if vm.regs.len() < length {
         vm.regs.resize(length, Value::UNDEFINED);
     }
 }
-
 /// Grows the register window and clears callee temporaries to `undefined`.
 #[inline]
 fn reserve_frame_regs(vm: &mut Vm, new_base: usize, max_regs: usize, first_free: usize) {
@@ -75,7 +65,6 @@ fn reserve_frame_regs(vm: &mut Vm, new_base: usize, max_regs: usize, first_free:
         vm.regs[first_free..end.min(old_len)].fill(Value::UNDEFINED);
     }
 }
-
 pub(super) fn restore_regs(vm: &mut Vm, top: usize) {
     if vm.regs.len() < top {
         vm.regs.resize(top, Value::UNDEFINED);
@@ -83,7 +72,6 @@ pub(super) fn restore_regs(vm: &mut Vm, top: usize) {
         vm.regs.truncate(top);
     }
 }
-
 /// Pushes a plain JS closure frame when the callee needs no cold state.
 #[inline(always)]
 pub(crate) fn push_closure_fast(
@@ -102,8 +90,8 @@ pub(crate) fn push_closure_fast(
         return None;
     }
     let chunk = closure_chunk(vm, callee)?;
-    let (max_regs, strict, generator) = chunk_layout(vm, chunk).ok()?;
-    if generator {
+    let (max_regs, strict, generator, is_async) = chunk_layout(vm, chunk).ok()?;
+    if generator || is_async {
         return None;
     }
     pin_chunk(vm, chunk);
@@ -130,7 +118,6 @@ pub(crate) fn push_closure_fast(
     vm.active_frames = vm.active_frames.saturating_add(1);
     Some((chunk, new_base))
 }
-
 fn fast_prototype(vm: &Vm, callee: ObjectId, atom: crate::atom::Atom) -> Option<Option<ObjectId>> {
     let header = vm.heap.header(callee);
     if header.shape == ShapeId::PROXY {
@@ -151,7 +138,6 @@ fn fast_prototype(vm: &Vm, callee: ObjectId, atom: crate::atom::Atom) -> Option<
     let value = property::read_own_slot(vm, callee, header, slot.offset);
     Some(value.as_object())
 }
-
 /// Pushes a constructor frame with a fast prototype lookup and allocation.
 #[inline]
 pub(crate) fn push_construct_fast(
@@ -170,8 +156,8 @@ pub(crate) fn push_construct_fast(
         return None;
     }
     let chunk = closure_chunk(vm, callee)?;
-    let (max_regs, strict, generator) = chunk_layout(vm, chunk).ok()?;
-    if generator {
+    let (max_regs, strict, generator, is_async) = chunk_layout(vm, chunk).ok()?;
+    if generator || is_async {
         return None;
     }
     let proto = fast_prototype(vm, callee, vm.atom_prototype)?;
@@ -208,18 +194,15 @@ pub(crate) fn push_construct_fast(
     vm.active_frames = vm.active_frames.saturating_add(1);
     Some((chunk, new_base))
 }
-
 pub(crate) use super::call_cold::{
     construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, super_construct,
     super_proto_target,
 };
-
 #[inline]
 pub(crate) fn caller_top(vm: &Vm, frame: CallFrame) -> usize {
     let max_regs = body_of(vm, frame.chunk).map_or(1, |body| usize::from(body.max_regs));
     (frame.reg_base as usize).saturating_add(max_regs)
 }
-
 pub(crate) fn ensure_cold_frame_for_init(vm: &mut Vm) -> u16 {
     let frame_index = vm.frames.len().saturating_sub(1);
     let frame = vm.frames[frame_index];
@@ -233,7 +216,6 @@ pub(crate) fn ensure_cold_frame_for_init(vm: &mut Vm) -> u16 {
     frame.cold_idx = index;
     index
 }
-
 pub(crate) fn pop_frame_cleanup(vm: &mut Vm, frame: CallFrame) {
     unpin_chunk(vm, frame.chunk);
     exception::pop_cold_frame(
@@ -245,7 +227,6 @@ pub(crate) fn pop_frame_cleanup(vm: &mut Vm, frame: CallFrame) {
     vm.frames.pop();
     vm.active_frames = vm.active_frames.saturating_sub(1);
 }
-
 pub(crate) fn push_entry_frame(
     vm: &mut Vm,
     chunk: ChunkId,
@@ -299,11 +280,9 @@ pub(crate) fn push_entry_frame(
     vm.active_frames = 1;
     Ok(())
 }
-
 pub(super) fn is_host_callable(header: &ObjHeader) -> bool {
     header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0
 }
-
 #[derive(Clone, Copy)]
 struct CallSite {
     caller_base: usize,
@@ -312,7 +291,6 @@ struct CallSite {
     instr_pc: u32,
     resume_pc: u32,
 }
-
 fn push_js_frame(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -335,11 +313,11 @@ fn push_js_frame(
         let error = JsError::new(ErrorKind::InternalError, "closure has no chunk");
         return fail_call(vm, instr_pc, error);
     };
-    let (max_regs, strict, generator) = match chunk_layout(vm, chunk) {
+    let (max_regs, strict, generator, is_async) = match chunk_layout(vm, chunk) {
         Ok(layout) => layout,
         Err(error) => return fail_call(vm, instr_pc, error),
     };
-    if generator {
+    if generator || is_async {
         if construct {
             let error = JsError::new(ErrorKind::TypeError, "value is not a constructor");
             return fail_call(vm, instr_pc, error);
@@ -350,14 +328,14 @@ fn push_js_frame(
             .copied()
             .unwrap_or(Value::UNDEFINED);
         let args = read_call_args(vm, caller_base, a, argc);
-        let value = match super::iter::create_suspended_generator(
-            vm,
-            host,
-            callee,
-            this,
-            &args,
-            u16::from(argc),
-        ) {
+        let result = if generator {
+            super::iter::create_suspended_generator(vm, host, callee, this, &args, u16::from(argc))
+        } else {
+            super::dispatch_cold::call_async_closure(
+                vm, host, callee, chunk, max_regs, strict, this, &args,
+            )
+        };
+        let value = match result {
             Ok(value) => value,
             Err(error) => return fail_call(vm, instr_pc, error),
         };
@@ -424,14 +402,12 @@ fn push_js_frame(
     vm.active_frames = vm.active_frames.saturating_add(1);
     CallOutcome::Pushed
 }
-
 fn fail_call(vm: &mut Vm, instr_pc: u32, error: JsError) -> CallOutcome {
     match exception::raise_error(vm, instr_pc, error) {
         OpResult::Caught => CallOutcome::Caught,
         _ => CallOutcome::Unhandled,
     }
 }
-
 #[inline(always)]
 fn read_call_args(vm: &Vm, caller_base: usize, a: u8, argc: u8) -> SmallVec<[Value; 8]> {
     let start = caller_base + usize::from(a) + 2;
@@ -444,7 +420,6 @@ fn read_call_args(vm: &Vm, caller_base: usize, a: u8, argc: u8) -> SmallVec<[Val
     }
     args
 }
-
 #[inline(always)]
 fn dispatch_window_call(
     vm: &mut Vm,
@@ -513,7 +488,6 @@ fn dispatch_window_call(
     }
     CallOutcome::Value(value)
 }
-
 /// Dispatches a known callee value through the caller's overlapping window.
 #[inline(always)]
 pub(crate) fn call_known(
@@ -537,7 +511,6 @@ pub(crate) fn call_known(
     };
     dispatch_window_call(vm, host, callee, site)
 }
-
 /// Executes `Call` against the caller's overlapping window.
 #[inline(always)]
 pub(crate) fn call_ic(
@@ -567,7 +540,6 @@ pub(crate) fn call_ic(
     };
     dispatch_window_call(vm, host, callee, site)
 }
-
 /// Executes `Construct` with `[callee, args..]` in the caller's window.
 pub(crate) fn construct_ic(
     vm: &mut Vm,
@@ -647,7 +619,6 @@ pub(crate) fn construct_ic(
     }
     CallOutcome::Value(value)
 }
-
 /// Calls a host object method in one crossing; `None` falls back to get+call.
 fn host_method_call(
     vm: &mut Vm,
@@ -690,7 +661,6 @@ fn host_method_call(
     }
     Some(CallOutcome::Value(value))
 }
-
 /// Executes `CallMethodIc`, looking up the method through `ic_index`.
 pub(crate) fn call_method_ic(
     vm: &mut Vm,
@@ -732,7 +702,48 @@ pub(crate) fn call_method_ic(
     }
     dispatch_window_call(vm, host, callee, site)
 }
-
+/// Pushes a Rust-invoked closure frame with `this` and arguments in registers.
+pub(super) fn push_invoke_frame(
+    vm: &mut Vm,
+    callee: ObjectId,
+    chunk: ChunkId,
+    max_regs: usize,
+    strict: bool,
+    this: Value,
+    args: &[Value],
+) -> Result<(), JsError> {
+    if vm.frames.len() >= MAX_CALL_DEPTH {
+        return Err(JsError::new(
+            ErrorKind::RangeError,
+            "Maximum call stack size exceeded",
+        ));
+    }
+    let base = vm.regs.len();
+    vm.regs
+        .resize(base + max_regs.max(args.len() + 1), Value::UNDEFINED);
+    vm.regs[base] = this;
+    for (index, &arg) in args.iter().enumerate() {
+        vm.regs[base + 1 + index] = arg;
+    }
+    let flags = if strict {
+        FRAME_IS_INVOKE | FRAME_IS_STRICT
+    } else {
+        FRAME_IS_INVOKE
+    };
+    pin_chunk(vm, chunk);
+    vm.frames.push(CallFrame {
+        chunk,
+        closure: callee,
+        pc: 0,
+        reg_base: base as u32,
+        ret_dst: 0,
+        argc: args.len().min(u16::MAX as usize) as u16,
+        flags,
+        cold_idx: u16::MAX,
+    });
+    vm.active_frames = vm.active_frames.saturating_add(1);
+    Ok(())
+}
 fn invoke_closure_frame(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -746,45 +757,19 @@ fn invoke_closure_frame(
             "closure has no chunk",
         ));
     };
-    let (max_regs, strict, generator) = chunk_layout(vm, chunk)?;
+    let (max_regs, strict, generator, is_async) = chunk_layout(vm, chunk)?;
     if generator {
         let argc = args.len().min(u16::MAX as usize) as u16;
         return super::iter::create_suspended_generator(vm, host, callee, this, args, argc);
     }
-    if vm.frames.len() >= MAX_CALL_DEPTH {
-        return Err(JsError::new(
-            ErrorKind::RangeError,
-            "Maximum call stack size exceeded",
-        ));
+    if is_async {
+        return super::dispatch_cold::call_async_closure(
+            vm, host, callee, chunk, max_regs, strict, this, args,
+        );
     }
-    let base = vm.regs.len();
-    vm.regs
-        .resize(base + max_regs.max(args.len() + 1), Value::UNDEFINED);
-    vm.regs[base] = this;
-    for (index, &arg) in args.iter().enumerate() {
-        if base + 1 + index < vm.regs.len() {
-            vm.regs[base + 1 + index] = arg;
-        }
-    }
-    let mut flags = FRAME_IS_INVOKE;
-    if strict {
-        flags |= FRAME_IS_STRICT;
-    }
-    pin_chunk(vm, chunk);
-    vm.frames.push(CallFrame {
-        chunk,
-        closure: callee,
-        pc: 0,
-        reg_base: base as u32,
-        ret_dst: 0,
-        argc: args.len().min(u16::MAX as usize) as u16,
-        flags,
-        cold_idx: u16::MAX,
-    });
-    vm.active_frames = vm.active_frames.saturating_add(1);
+    push_invoke_frame(vm, callee, chunk, max_regs, strict, this, args)?;
     vm.run_to_completion(host)
 }
-
 pub(crate) fn call_value_inner(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -820,7 +805,6 @@ pub(crate) fn call_value_inner(
         )),
     }
 }
-
 /// Completes a `Return` instruction, handling finally completion and construction.
 pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> ReturnOutcome {
     let _ = instr_pc;
@@ -881,13 +865,11 @@ pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> Retu
     restore_regs(vm, top);
     ReturnOutcome::Resumed
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::atom::Atom;
     use crate::compiler::bytecode::{InlineCache, Opcode, encode_abc, encode_abx};
-
     #[derive(Default)]
     struct MethodHost {
         disabled: bool,
@@ -897,7 +879,6 @@ mod tests {
         call_calls: u32,
         last: Option<(Atom, HostHandle, Value, Option<i32>)>,
     }
-
     impl HostHooks<Vm> for MethodHost {
         fn host_call_method(
             &mut self,
@@ -951,7 +932,6 @@ mod tests {
         chunk.ics.push(InlineCache::new(atom));
         vm.register_chunk(chunk)
     }
-
     #[test]
     fn call_method_ic_prefers_host_call_method() {
         let mut vm = Vm::new();
@@ -973,7 +953,6 @@ mod tests {
             Some((atom, HostHandle::new(5), receiver, Some(7)))
         );
     }
-
     #[test]
     fn call_method_ic_falls_back_when_host_returns_none() {
         let mut vm = Vm::new();
@@ -996,5 +975,24 @@ mod tests {
             (host.method_calls, host.get_calls, host.call_calls),
             (1, 1, 1)
         );
+    }
+    #[test]
+    fn async_calls_return_promises() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let setup = r#"
+            var rejected = 0, awaited = 0, flat = 0, err = "", arrowErr = "";
+            (async () => { throw 1; })().catch(e => { rejected = e; });
+            (async () => { awaited = await 41 + 1; })();
+            async function g() { return Promise.resolve(7); }
+            g().then(v => { flat = v; });
+            try { new (async function () {})(); } catch (e) { err = e.name; }
+            try { new (async () => {})(); } catch (e) { arrowErr = e.name; }
+            var isPromise = (async () => 42)() instanceof Promise;
+        "#;
+        engine.eval_script(setup).expect("setup");
+        let mut eval = |src: &str| engine.eval_script(src).expect("eval");
+        let checks = "[isPromise, rejected, awaited, flat, err, arrowErr].join('|')";
+        assert_eq!(eval(checks), "true|1|42|7|TypeError|TypeError");
+        assert_eq!(eval("(function () { return 5; })()"), "5");
     }
 }

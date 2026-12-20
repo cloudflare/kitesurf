@@ -1,22 +1,20 @@
 // Copyright (c) 2026 Cloudflare, Inc.
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
-
 //! Hot per-opcode element, typed-array, arithmetic, compare, and upvalue helpers.
-
 use crate::compiler::bytecode::{
     BinaryConstOp, ChunkBody, ExtOp, InlineCache, Opcode, decode_a, decode_op,
 };
+use crate::error::JsError;
 use crate::heap::{ElementsKind, ObjectKind};
+use crate::host::HostHooks;
 use crate::value::{ChunkId, ElementsId, ObjectId, Value};
-
 use super::dispatch::{bool_value, cell_base};
 use super::frame::{
     CallFrame, CallFrameCold, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR,
     FRAME_IS_INVOKE,
 };
-use super::{OpResult, Vm};
-
+use super::{exception, property, OpResult, RunStep, Vm};
 /// Pinned slices for the active frame, refreshed after any helper that can
 /// resize registers, allocate cells, or change the active chunk.
 #[derive(Clone, Copy)]
@@ -30,7 +28,6 @@ pub(super) struct Pin {
     pub(super) upvals_len: u32,
     validated: u32,
 }
-
 impl Pin {
     #[inline]
     pub(super) fn new(vm: &mut Vm, chunk: ChunkId) -> Option<Self> {
@@ -53,7 +50,6 @@ impl Pin {
         }
         Some(pin)
     }
-
     #[inline]
     pub(super) fn reload_closure(&mut self, vm: &Vm, closure: ObjectId) {
         let base = cell_base(closure);
@@ -68,7 +64,6 @@ impl Pin {
             self.upvals_len = 0;
         }
     }
-
     #[inline]
     pub(super) fn reload_chunk(&mut self, vm: &Vm, chunk: ChunkId) -> bool {
         let Some(body) = Self::pinned_chunk(vm, chunk) else {
@@ -94,37 +89,31 @@ impl Pin {
         self.ics = body.ics.as_ptr();
         true
     }
-
     /// Returns the resident body for a chunk pinned by an active frame.
     #[inline]
     fn pinned_chunk(vm: &Vm, chunk: ChunkId) -> Option<&ChunkBody> {
         vm.chunks.get(chunk)?.as_resident()
     }
-
     #[inline]
     pub(super) fn reload_regs(&mut self, vm: &mut Vm) {
         self.regs = vm.regs.as_mut_ptr();
     }
-
     #[inline]
     pub(super) fn reload_cells(&mut self, vm: &mut Vm) {
         self.cells = vm.heap.cells.as_mut_ptr() as *mut u64;
     }
-
     #[inline(always)]
     pub(super) fn reg(&self, index: usize) -> Value {
         // SAFETY: frame registers extend to reg_base + max_regs when pushed,
         // and verify_chunk bounds every operand below max_regs.
         unsafe { *self.regs.add(index) }
     }
-
     #[inline(always)]
     pub(super) fn set_reg(&self, index: usize, value: Value) {
         // SAFETY: frame registers extend to reg_base + max_regs when pushed,
         // and verify_chunk bounds every operand below max_regs.
         unsafe { *self.regs.add(index) = value }
     }
-
     #[inline(always)]
     pub(super) fn const_at(&self, index: u16) -> Value {
         // SAFETY: the active frame pins the chunk body, so its consts slice
@@ -132,7 +121,6 @@ impl Pin {
         let body = unsafe { &*self.body };
         unsafe { *body.consts.as_ptr().add(usize::from(index)) }
     }
-
     #[inline(always)]
     pub(super) fn raw(&self) -> super::ic::RawView {
         // SAFETY: the active frame pins the chunk body so its pics pointer
@@ -143,14 +131,12 @@ impl Pin {
             pics: body.pics.as_ptr(),
         }
     }
-
     #[inline(always)]
     pub(super) fn ic_at(&self, index: u8) -> InlineCache {
         // SAFETY: the active frame pins the chunk body, whose IC storage stays
         // fixed while resident; verify_chunk bounds every IC index.
         unsafe { *self.ics.add(usize::from(index)) }
     }
-
     #[inline]
     pub(super) fn adopt_call(&mut self, vm: &mut Vm, chunk: ChunkId) {
         let ok = self.reload_chunk(vm, chunk);
@@ -164,21 +150,18 @@ impl Pin {
             self.reload_closure(vm, closure);
         }
     }
-
     #[inline]
     pub(super) fn adopt(&mut self, vm: &mut Vm, chunk: ChunkId) {
         self.adopt_call(vm, chunk);
         self.reload_cells(vm);
     }
 }
-
 #[derive(Clone, Copy)]
 pub(super) enum CompareVerdict {
     Bool(bool),
     Caught,
     Unhandled,
 }
-
 #[inline(always)]
 pub(super) fn own_inline_get(pin: &Pin, cache: InlineCache, id: ObjectId) -> Option<Value> {
     let slot = cache.slot_or_pic & 0x7FFF;
@@ -198,7 +181,6 @@ pub(super) fn own_inline_get(pin: &Pin, cache: InlineCache, id: ObjectId) -> Opt
         Some(Value::from_bits(*pin.cells.add(word_index as usize)))
     }
 }
-
 #[inline(always)]
 pub(super) fn fast_get_elem(pin: &Pin, vm: &Vm, obj: Value, key: Value) -> Option<Value> {
     let id = obj.as_object()?;
@@ -237,7 +219,6 @@ pub(super) fn fast_get_elem(pin: &Pin, vm: &Vm, obj: Value, key: Value) -> Optio
     };
     if value.is_empty() { None } else { Some(value) }
 }
-
 #[inline(always)]
 pub(super) fn fast_set_elem(
     pin: &Pin,
@@ -308,7 +289,6 @@ pub(super) fn fast_set_elem(
         Some(true)
     }
 }
-
 #[inline(always)]
 fn typed_get_fast(pin: &Pin, vm: &Vm, payload: u32, index: u32) -> Option<Value> {
     let view = *vm.heap.typed_arrays.get_raw(payload)?;
@@ -395,7 +375,6 @@ fn typed_get_fast(pin: &Pin, vm: &Vm, payload: u32, index: u32) -> Option<Value>
     };
     Some(value)
 }
-
 #[inline(always)]
 fn typed_set_fast(pin: &Pin, vm: &mut Vm, payload: u32, index: u32, value: Value) -> Option<bool> {
     let view = *vm.heap.typed_arrays.get_raw(payload)?;
@@ -473,7 +452,6 @@ fn typed_set_fast(pin: &Pin, vm: &mut Vm, payload: u32, index: u32, value: Value
     }
     Some(true)
 }
-
 #[inline(always)]
 pub(super) fn fast_add(left: Value, right: Value) -> Option<Value> {
     if Value::both_i32(left, right) {
@@ -490,7 +468,6 @@ pub(super) fn fast_add(left: Value, right: Value) -> Option<Value> {
     }
     None
 }
-
 #[inline(always)]
 pub(super) fn fast_sub(left: Value, right: Value) -> Option<Value> {
     if Value::both_i32(left, right) {
@@ -507,7 +484,6 @@ pub(super) fn fast_sub(left: Value, right: Value) -> Option<Value> {
     }
     None
 }
-
 #[inline(always)]
 pub(super) fn fast_mul(left: Value, right: Value) -> Option<Value> {
     if Value::both_i32(left, right) {
@@ -519,7 +495,6 @@ pub(super) fn fast_mul(left: Value, right: Value) -> Option<Value> {
     }
     None
 }
-
 fn mul_i32(left: i32, right: i32) -> Value {
     let product = i64::from(left) * i64::from(right);
     if product == 0 {
@@ -536,7 +511,6 @@ fn mul_i32(left: i32, right: i32) -> Value {
         Value::from_f64(product as f64)
     }
 }
-
 #[inline(always)]
 fn number_to_i32(value: Value) -> i32 {
     if value.is_i32() {
@@ -550,7 +524,6 @@ fn number_to_i32(value: Value) -> i32 {
     let modulo = truncated.rem_euclid(4_294_967_296.0);
     modulo as u32 as i32
 }
-
 #[inline(always)]
 pub(super) fn fast_bit_op(op: Opcode, left: Value, right: Value) -> Option<Value> {
     let (x, y) = if Value::both_i32(left, right) {
@@ -571,7 +544,6 @@ pub(super) fn fast_bit_op(op: Opcode, left: Value, right: Value) -> Option<Value
     };
     Some(Value::from_i32(value))
 }
-
 #[inline(always)]
 pub(super) fn fast_bit_imm(op: Opcode, left: Value, imm: i32) -> Option<Value> {
     let x = if left.is_i32() {
@@ -593,7 +565,6 @@ pub(super) fn fast_bit_imm(op: Opcode, left: Value, imm: i32) -> Option<Value> {
     };
     Some(Value::from_i32(value))
 }
-
 #[inline(always)]
 pub(super) fn fast_mul_imm(left: Value, imm: i32) -> Option<Value> {
     if left.is_i32() {
@@ -605,7 +576,6 @@ pub(super) fn fast_mul_imm(left: Value, imm: i32) -> Option<Value> {
     }
     None
 }
-
 #[inline(always)]
 pub(super) fn fast_binary_const(op: BinaryConstOp, left: Value, right: Value) -> Option<Value> {
     match op {
@@ -633,7 +603,6 @@ pub(super) fn fast_binary_const(op: BinaryConstOp, left: Value, right: Value) ->
         BinaryConstOp::Le => compare_fast(Opcode::Le, left, right).map(bool_value),
     }
 }
-
 #[inline(never)]
 #[cold]
 pub(super) fn binary_const_slow(
@@ -666,7 +635,6 @@ pub(super) fn binary_const_slow(
         BinaryConstOp::Le => super::ops::le_slow(vm, left, right, instr_pc),
     }
 }
-
 #[inline(always)]
 pub(super) fn strict_eq_fast(left: Value, right: Value) -> Option<bool> {
     if Value::both_i32(left, right) {
@@ -685,7 +653,6 @@ pub(super) fn strict_eq_fast(left: Value, right: Value) -> Option<bool> {
     }
     None
 }
-
 #[inline(always)]
 pub(super) fn ext_ordered_opcode(op_byte: u8) -> Opcode {
     if op_byte == ExtOp::Gt as u8 {
@@ -694,7 +661,6 @@ pub(super) fn ext_ordered_opcode(op_byte: u8) -> Opcode {
         Opcode::Le
     }
 }
-
 #[inline(always)]
 pub(super) fn ext_strict_not_eq(vm: &Vm, left: Value, right: Value) -> bool {
     let equal = match strict_eq_fast(left, right) {
@@ -703,9 +669,7 @@ pub(super) fn ext_strict_not_eq(vm: &Vm, left: Value, right: Value) -> bool {
     };
     !equal
 }
-
 const CLOSED_UPVAL_SLOT: u32 = u32::MAX;
-
 #[inline]
 pub(super) fn fast_read_upval(pin: &Pin, vm: &Vm, index: usize) -> Option<Value> {
     if index >= pin.upvals_len as usize {
@@ -724,7 +688,6 @@ pub(super) fn fast_read_upval(pin: &Pin, vm: &Vm, index: usize) -> Option<Value>
     }
     vm.heap.upvalues.get_raw(raw).map(|cell| cell.value)
 }
-
 #[inline]
 pub(super) fn fast_write_upval(pin: &Pin, vm: &mut Vm, index: usize, value: Value) -> bool {
     if index >= pin.upvals_len as usize {
@@ -747,7 +710,6 @@ pub(super) fn fast_write_upval(pin: &Pin, vm: &mut Vm, index: usize, value: Valu
     }
     false
 }
-
 #[inline(always)]
 pub(super) fn compare_fast(op: Opcode, left: Value, right: Value) -> Option<bool> {
     if Value::both_i32(left, right) {
@@ -762,7 +724,6 @@ pub(super) fn compare_fast(op: Opcode, left: Value, right: Value) -> Option<bool
     }
     None
 }
-
 #[inline(never)]
 #[cold]
 fn cold_compare(vm: &mut Vm, op: Opcode, left: Value, right: Value, instr_pc: u32) -> OpResult {
@@ -772,7 +733,6 @@ fn cold_compare(vm: &mut Vm, op: Opcode, left: Value, right: Value, instr_pc: u3
         super::ops::le_slow(vm, left, right, instr_pc)
     }
 }
-
 pub(super) fn compare_op(
     vm: &mut Vm,
     op: Opcode,
@@ -785,7 +745,6 @@ pub(super) fn compare_op(
         None => cold_compare(vm, op, left, right, instr_pc),
     }
 }
-
 #[inline]
 pub(super) fn compare_verdict(
     vm: &mut Vm,
@@ -803,7 +762,6 @@ pub(super) fn compare_verdict(
         OpResult::Unhandled => CompareVerdict::Unhandled,
     }
 }
-
 #[inline(always)]
 pub(super) fn fast_return(
     vm: &mut Vm,
@@ -883,7 +841,6 @@ pub(super) fn fast_return(
     }
     true
 }
-
 #[inline(always)]
 pub(super) fn fast_mod_value(left: Value, right: Value) -> Option<Value> {
     if Value::both_i32(left, right) {
@@ -913,14 +870,12 @@ pub(super) fn fast_mod_value(left: Value, right: Value) -> Option<Value> {
     }
     None
 }
-
 pub(super) fn mod_op(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
     if let Some(value) = fast_mod_value(left, right) {
         return OpResult::Value(value);
     }
     super::ops::mod_slow(vm, left, right, instr_pc)
 }
-
 /// Outcome of a slow backward-jump fuel or tier-up check.
 pub(super) enum BackwardOutcome {
     Continue,
@@ -928,7 +883,6 @@ pub(super) enum BackwardOutcome {
     Yield,
     Return,
 }
-
 #[cold]
 #[inline(never)]
 pub(super) fn backward_slow(
@@ -961,4 +915,79 @@ pub(super) fn backward_slow(
     }
     *pc = target;
     BackwardOutcome::Continue
+}
+/// Runs an async function body to completion and settles its returned Promise.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn call_async_closure(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: ObjectId,
+    chunk: ChunkId,
+    max_regs: usize,
+    strict: bool,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let frames_len = vm.frames.len();
+    let handles_len = vm.handle_stack.len();
+    super::call::push_invoke_frame(vm, callee, chunk, max_regs, strict, this, args)?;
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        loop {
+            match vm.run_u32(host) {
+                RunStep::TierUpYield => continue,
+                RunStep::Return(value) => break value,
+            }
+        }
+    }));
+    let value = match run {
+        Ok(value) => value,
+        Err(payload) => {
+            while vm.frames.len() > frames_len {
+                super::call_cold::pop_frame_after_panic(vm);
+            }
+            if let Some(caller) = vm.frames.last().copied() {
+                let top = super::call::caller_top(vm, caller);
+                super::call::restore_regs(vm, top);
+            } else {
+                vm.regs.clear();
+            }
+            vm.handle_stack.truncate(handles_len);
+            vm.active_frames = vm.frames.len() as u32;
+            vm.clear_pending();
+            std::panic::resume_unwind(payload);
+        }
+    };
+    if let Some(error) = vm.pending_error.take() {
+        vm.pending_throw = None;
+        return Err(error);
+    }
+    if let Some(reason) = vm.pending_throw.take() {
+        return settle_async_promise(vm, host, reason, true);
+    }
+    settle_async_promise(vm, host, value, false)
+}
+fn settle_async_promise(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    rejected: bool,
+) -> Result<Value, JsError> {
+    let promise_atom = vm.atoms.intern("Promise");
+    let Some(binding) = vm.global_binding(promise_atom) else {
+        return if rejected {
+            Err(exception::thrown_to_error(vm, value))
+        } else {
+            Ok(value)
+        };
+    };
+    let method_atom = vm.atoms.intern(if rejected { "reject" } else { "resolve" });
+    let base = vm.enter_roots();
+    vm.root_temp(value);
+    vm.root_temp(binding.value);
+    let result = property::get_property(vm, host, binding.value, method_atom).and_then(|method| {
+        vm.root_temp(method);
+        vm.call_value(method, binding.value, &[value], host)
+    });
+    vm.exit_roots(base);
+    result
 }
