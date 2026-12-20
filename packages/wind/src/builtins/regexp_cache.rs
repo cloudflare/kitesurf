@@ -568,13 +568,14 @@ fn scan_named_groups(pattern: &[u16], unicode_sets: bool) -> Vec<(Box<str>, u32)
 }
 
 fn read_group_name(pattern: &[u16], start: usize) -> (Option<Box<str>>, usize) {
-    let mut name = String::new();
+    let mut units: Vec<u16> = Vec::new();
     let mut index = start;
     while index < pattern.len() {
         let unit = pattern[index];
         index += 1;
         if unit == u16::from(b'>') {
-            let boxed = if name.is_empty() {
+            let name = String::from_utf16_lossy(&units);
+            let boxed = if units.is_empty() {
                 None
             } else {
                 Some(name.into_boxed_str())
@@ -582,40 +583,33 @@ fn read_group_name(pattern: &[u16], start: usize) -> (Option<Box<str>>, usize) {
             return (boxed, index);
         }
         if unit == u16::from(b'\\') {
-            let (ch, next) = decode_name_escape(pattern, index);
-            if let Some(ch) = ch {
-                name.push(ch);
+            let (code, next) = decode_name_escape(pattern, index);
+            if let Some(code) = code {
+                push_group_name_unit(&mut units, code);
             }
             index = next;
             continue;
         }
-        if is_high_surrogate(unit)
-            && let Some(&low) = pattern.get(index)
-            && is_low_surrogate(low)
-        {
-            let scalar = 0x1_0000
-                + (u32::from(unit - HIGH_SURROGATE_START) << 10)
-                + u32::from(low - LOW_SURROGATE_START);
-            if let Some(ch) = char::from_u32(scalar) {
-                name.push(ch);
-            }
-            index += 1;
-            continue;
-        }
-        if let Some(ch) = char::from_u32(u32::from(unit)) {
-            name.push(ch);
-        }
+        units.push(unit);
     }
     (None, index)
 }
 
-fn decode_name_escape(pattern: &[u16], index: usize) -> (Option<char>, usize) {
+fn push_group_name_unit(units: &mut Vec<u16>, code: u32) {
+    if code <= 0xFFFF {
+        units.push(code as u16);
+        return;
+    }
+    let adjusted = code - 0x1_0000;
+    units.push(HIGH_SURROGATE_START + ((adjusted >> 10) as u16));
+    units.push(LOW_SURROGATE_START + ((adjusted & 0x3FF) as u16));
+}
+
+fn decode_name_escape(pattern: &[u16], index: usize) -> (Option<u32>, usize) {
     if pattern.get(index).copied() != Some(u16::from(b'u')) {
         let next = (index + 1).min(pattern.len());
-        let ch = pattern
-            .get(index)
-            .and_then(|&unit| char::from_u32(u32::from(unit)));
-        return (ch, next);
+        let code = pattern.get(index).map(|&unit| u32::from(unit));
+        return (code, next);
     }
     let mut cursor = index + 1;
     let braced = pattern.get(cursor).copied() == Some(u16::from(b'{'));
@@ -628,10 +622,7 @@ fn decode_name_escape(pattern: &[u16], index: usize) -> (Option<char>, usize) {
     while let Some(unit) = pattern.get(cursor).copied() {
         if braced && unit == u16::from(b'}') {
             cursor += 1;
-            return (
-                (digits > 0).then(|| char::from_u32(value)).flatten(),
-                cursor,
-            );
+            return ((digits > 0).then_some(value), cursor);
         }
         let Some(digit) = hex_value(unit) else {
             break;
@@ -646,7 +637,7 @@ fn decode_name_escape(pattern: &[u16], index: usize) -> (Option<char>, usize) {
     if braced || digits == 0 {
         return (None, cursor);
     }
-    (char::from_u32(value), cursor)
+    (Some(value), cursor)
 }
 
 fn hex_value(unit: u16) -> Option<u32> {
