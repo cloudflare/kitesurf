@@ -8,6 +8,10 @@ pub mod annex_b_string;
 pub mod array_ops;
 pub mod bigint_ops;
 pub mod bootstrap;
+pub mod number;
+pub mod math;
+pub mod install;
+pub mod bigint;
 pub mod collections_ops;
 pub mod date_math;
 pub mod json_codec;
@@ -990,5 +994,7 @@ pub fn install_bootstrap_realm(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
 ) -> Result<Intrinsics, JsError> {
-    bootstrap::install(vm, host)
+    let intrinsics = bootstrap::install(vm, host)?;
+    install::install_all(vm, intrinsics);
+    Ok(intrinsics)
 }

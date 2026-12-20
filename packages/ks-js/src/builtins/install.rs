@@ -1,0 +1,19 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Central installer invoking all extended ECMA-262 builtin modules.
+
+use crate::realm::{Intrinsics, Realm};
+use crate::vm::Vm;
+
+/// Installs all extended builtin namespaces on top of the bootstrap realm.
+pub fn install_all(vm: &mut Vm, intrinsics: Intrinsics) {
+    let mut realm = Realm {
+        vm: Vm::new(),
+        intrinsics,
+    };
+    super::number::install_number_builtins(vm, &mut realm);
+    super::math::install_math_builtins(vm, &mut realm);
+    super::bigint::install_bigint_builtins(vm, &mut realm);
+}
