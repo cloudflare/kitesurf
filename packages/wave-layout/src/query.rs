@@ -166,7 +166,7 @@ fn fragment_to_viewport(
     scroll: Option<&ScrollState>,
 ) -> Option<Mat> {
     let mut m = raw_fragment_to_viewport(tree, frag_id, scroll)?;
-    if let Some(scroll) = scroll.filter(|state| !state.offsets.is_empty()) {
+    if let Some(scroll) = scroll {
         let mut current = Some(frag_id);
         while let Some(id) = current {
             let fragment = tree.get(id)?;
@@ -1137,6 +1137,38 @@ mod tests {
         let hit = hit_test(&tree, point(10.0, 20.0), &scroll).map(|r| r.node_id);
         assert_eq!(hit, Some(Some(node(2))));
         let miss = hit_test(&tree, point(10.0, 60.0), &scroll).map(|r| r.node_id);
+        assert_ne!(miss, Some(Some(node(2))));
+    }
+
+    #[test]
+    fn sticky_pins_at_zero_scroll_in_bounds_and_hit_test() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 800.0, 600.0));
+        let scroller = add(&mut tree, Some(1), rect(0.0, 0.0, 300.0, 200.0));
+        edit(&mut tree, scroller).set_clips_overflow(true);
+        let index = tree.push_sticky(StickyConstraint {
+            top: Some(10.0),
+            containing_block: rect(0.0, 0.0, 300.0, 200.0),
+            scroll_container_fragment: Some(scroller),
+            ..Default::default()
+        });
+        let sticky = add(&mut tree, Some(2), rect(0.0, 0.0, 100.0, 40.0));
+        edit(&mut tree, sticky).set_payload(FragmentPayload::Sticky(index));
+        tree.append_child(root, scroller);
+        tree.append_child(scroller, sticky);
+        tree.set_root(root);
+        let scroll = ScrollState::default();
+        assert_eq!(
+            absolute_border_rect(&tree, sticky, &scroll),
+            Some(rect(0.0, 10.0, 100.0, 40.0))
+        );
+        assert_eq!(
+            bounding_client_rect(&tree, node(2), &scroll),
+            Some(rect(0.0, 10.0, 100.0, 40.0))
+        );
+        let hit = hit_test(&tree, point(10.0, 15.0), &scroll).map(|r| r.node_id);
+        assert_eq!(hit, Some(Some(node(2))));
+        let miss = hit_test(&tree, point(10.0, 5.0), &scroll).map(|r| r.node_id);
         assert_ne!(miss, Some(Some(node(2))));
     }
 

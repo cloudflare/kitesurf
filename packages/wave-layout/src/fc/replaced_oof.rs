@@ -4,8 +4,9 @@
 
 //! Replaced element sizing, out-of-flow positioning, and sticky constraints.
 
-use crate::box_tree::BoxMetadata;
+use crate::box_tree::{BoxKind, BoxMetadata};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
+use crate::fc::block::ratio_border_box;
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentPayload, StickyConstraint};
 use crate::geometry::{
@@ -172,6 +173,7 @@ pub fn layout_oof_candidates(
         };
         let style = boxes.style_by_id(node.style_id);
         let meta = *boxes.meta_of(node);
+        let kind = node.kind;
         let cb_box = ctx
             .fragments
             .get(cb_fragment)
@@ -206,7 +208,7 @@ pub fn layout_oof_candidates(
             resolve_length(bottom, Some(cb_h)),
         ];
         let (sx, sy) = static_offsets(candidate.static_pos, mode);
-        let horizontal = AxisInput {
+        let mut horizontal = AxisInput {
             cb: cb_w,
             insets: h_insets,
             size: resolve_length(style.width, Some(cb_w))
@@ -216,7 +218,7 @@ pub fn layout_oof_candidates(
             inline: true,
             reversed: cb_direction == Direction::Rtl,
         };
-        let vertical = AxisInput {
+        let mut vertical = AxisInput {
             cb: cb_h,
             insets: v_insets,
             size: resolve_length(style.height, Some(cb_h))
@@ -228,15 +230,19 @@ pub fn layout_oof_candidates(
         };
         let spec_w = resolve_size(style.width, Some(cb_w), extra_w, style.box_sizing);
         let spec_h = resolve_size(style.height, Some(cb_h), extra_h, style.box_sizing);
-        let ratio = style
-            .aspect_ratio
-            .or(meta.aspect_ratio)
-            .filter(|r| r.is_finite() && *r > 0.0);
+        let ratio = effective_ratio(style, &meta);
+        let border_box = kind != BoxKind::Replaced && ratio_border_box(style);
         let (pref_w, pref_h) = match ratio {
             Some(r) => match (spec_w, spec_h) {
                 (Some(w), Some(h)) => (Some(w), Some(h)),
-                (Some(w), None) => (Some(w), Some(w / r)),
-                (None, Some(h)) => (Some(h * r), Some(h)),
+                (Some(w), None) => (
+                    Some(w),
+                    Some(ratio_content_h_from_w(r, w, extra_w, extra_h, border_box)),
+                ),
+                (None, Some(h)) => (
+                    Some(ratio_content_w_from_h(r, h, extra_w, extra_h, border_box)),
+                    Some(h),
+                ),
                 (None, None) => (None, None),
             },
             None => (spec_w, spec_h),
@@ -245,6 +251,18 @@ pub fn layout_oof_candidates(
             pref_w.or_else(|| stretch_content(cb_w, h_insets, margin[3], margin[1], extra_w));
         let mut content_h =
             pref_h.or_else(|| stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h));
+        let both_auto = spec_w.is_none() && spec_h.is_none();
+        if ratio.is_some() && both_auto {
+            if mode.is_vertical() {
+                if let Some(h) = stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h) {
+                    content_h = Some(h);
+                    content_w = None;
+                }
+            } else if let Some(w) = stretch_content(cb_w, h_insets, margin[3], margin[1], extra_w) {
+                content_w = Some(w);
+                content_h = None;
+            }
+        }
         let min_w = resolve_size(style.min_width, Some(cb_w), extra_w, style.box_sizing)
             .unwrap_or(0.0)
             .max(0.0);
@@ -259,10 +277,22 @@ pub fn layout_oof_candidates(
             .max(min_h);
         let (eff_min_w, eff_max_w, eff_min_h, eff_max_h) = match ratio {
             Some(r) => {
-                let min_w_eff = min_w.max((min_h * r).min(max_w));
-                let max_w_eff = max_w.min((max_h * r).max(min_w));
-                let min_h_eff = min_h.max((min_w / r).min(max_h));
-                let max_h_eff = max_h.min((max_w / r).max(min_h));
+                let min_w_from_h = if min_h > 0.0 {
+                    ratio_content_w_from_h(r, min_h, extra_w, extra_h, border_box)
+                } else {
+                    0.0
+                };
+                let min_h_from_w = if min_w > 0.0 {
+                    ratio_content_h_from_w(r, min_w, extra_w, extra_h, border_box)
+                } else {
+                    0.0
+                };
+                let min_w_eff = min_w.max(min_w_from_h.min(max_w));
+                let max_w_eff = max_w
+                    .min(ratio_content_w_from_h(r, max_h, extra_w, extra_h, border_box).max(min_w));
+                let min_h_eff = min_h.max(min_h_from_w.min(max_h));
+                let max_h_eff = max_h
+                    .min(ratio_content_h_from_w(r, max_w, extra_w, extra_h, border_box).max(min_h));
                 (
                     min_w_eff,
                     max_w_eff.max(min_w_eff),
@@ -280,9 +310,15 @@ pub fn layout_oof_candidates(
         }
         if let Some(r) = ratio {
             if content_w.is_some() && content_h.is_none() {
-                content_h = content_w.map(|w| (w / r).clamp(eff_min_h, eff_max_h));
+                content_h = content_w.map(|w| {
+                    ratio_content_h_from_w(r, w, extra_w, extra_h, border_box)
+                        .clamp(eff_min_h, eff_max_h)
+                });
             } else if content_h.is_some() && content_w.is_none() {
-                content_w = content_h.map(|h| (h * r).clamp(eff_min_w, eff_max_w));
+                content_w = content_h.map(|h| {
+                    ratio_content_w_from_h(r, h, extra_w, extra_h, border_box)
+                        .clamp(eff_min_w, eff_max_w)
+                });
             }
         }
         if content_w.is_none() {
@@ -305,19 +341,41 @@ pub fn layout_oof_candidates(
             content_w = Some(shrink.clamp(eff_min_w, eff_max_w));
             if let Some(r) = ratio {
                 if content_h.is_none() {
-                    content_h = content_w.map(|w| (w / r).clamp(eff_min_h, eff_max_h));
+                    content_h = content_w.map(|w| {
+                        ratio_content_h_from_w(r, w, extra_w, extra_h, border_box)
+                            .clamp(eff_min_h, eff_max_h)
+                    });
                 }
             }
         }
         let border_w = content_w.map(|w| (w + extra_w).max(0.0));
         let border_h = content_h.map(|h| (h + extra_h).max(0.0));
-        let height_definite = content_h.is_some();
+        let block_stretched = v_insets[0].is_some() && v_insets[1].is_some();
+        let ratio_auto_block = !mode.is_vertical()
+            && kind != BoxKind::Replaced
+            && style.height.is_auto()
+            && ratio.is_some()
+            && !block_stretched
+            && spec_h.is_none();
+        let height_definite = content_h.is_some() && !ratio_auto_block;
+        let used_content_h = if ratio_auto_block { None } else { content_h };
         let content_w_value = content_w.unwrap_or(0.0);
-        let space = child_constraint_space(cb, style, content_w_value, content_h, height_definite);
+        let space =
+            child_constraint_space(cb, style, content_w_value, used_content_h, height_definite);
         let frag_id = ctx.layout_child(candidate.box_id, &space, &mut ExclusionSpace::new());
         let frag = ctx.fragments.get(frag_id);
         let width = border_w.unwrap_or_else(|| frag.map_or(0.0, |f| f.border_rect.width));
-        let height = border_h.unwrap_or_else(|| frag.map_or(0.0, |f| f.border_rect.height));
+        let height = if ratio_auto_block {
+            frag.map_or(0.0, |f| f.border_rect.height)
+        } else {
+            border_h.unwrap_or_else(|| frag.map_or(0.0, |f| f.border_rect.height))
+        };
+        horizontal.size = horizontal.size.or(border_w);
+        vertical.size = vertical.size.or(if ratio_auto_block {
+            Some(height)
+        } else {
+            border_h
+        });
         let viewport_fixed = candidate.is_fixed && ctx.boxes.root() == Some(cb_box);
         let (hm_start, hm_end, h_pos) = solve_axis(&horizontal, width);
         let (vm_start, vm_end, v_pos) = solve_axis(&vertical, height);
@@ -440,10 +498,41 @@ fn padding_border_extents(style: &BoxStyle, basis: Option<f32>) -> (f32, f32) {
 }
 
 fn effective_ratio(style: &BoxStyle, meta: &BoxMetadata) -> Option<f32> {
-    style
-        .aspect_ratio
-        .or(meta.aspect_ratio)
-        .filter(|r| r.is_finite() && *r > 0.0)
+    let natural = meta.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
+    let specified = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
+    if style.aspect_ratio_auto() {
+        natural.or(specified)
+    } else {
+        specified.or(natural)
+    }
+}
+
+fn ratio_content_w_from_h(
+    ratio: f32,
+    content_h: f32,
+    extra_w: f32,
+    extra_h: f32,
+    border_box: bool,
+) -> f32 {
+    if border_box {
+        ((content_h + extra_h) * ratio - extra_w).max(0.0)
+    } else {
+        content_h * ratio
+    }
+}
+
+fn ratio_content_h_from_w(
+    ratio: f32,
+    content_w: f32,
+    extra_w: f32,
+    extra_h: f32,
+    border_box: bool,
+) -> f32 {
+    if border_box {
+        ((content_w + extra_w) / ratio - extra_h).max(0.0)
+    } else {
+        content_w / ratio
+    }
 }
 
 fn natural_replaced_size(
@@ -704,6 +793,78 @@ mod round2_tests {
     fn run_oof(style: BoxStyle, static_pos: OofStaticPosition, is_fixed: bool) -> PhysicalRect {
         run_oof_with_cb(BoxStyle::default(), style, static_pos, is_fixed)
     }
+    fn run_oof_in_cb(
+        cb_style: BoxStyle,
+        mut style: BoxStyle,
+        cb_rect: PhysicalRect,
+    ) -> PhysicalRect {
+        style.position = PositionKind::Absolute;
+        let mut boxes = BoxTree::new();
+        let cb_box = alloc(&mut boxes, BoxKind::Block, cb_style, BoxMetadata::default());
+        let child = alloc(&mut boxes, BoxKind::Block, style, BoxMetadata::default());
+        let mut text = TextContext::new();
+        let mut fragments = FragmentTree::new();
+        let mut cache = LayoutCache::new();
+        let mut ctx = LayoutCtx::new(None, &boxes, &mut text, &mut fragments, &mut cache);
+        let cb_frag = ctx.layout_child(cb_box, &viewport_space(), &mut ExclusionSpace::new());
+        let candidate = OofCandidate {
+            box_id: child,
+            static_pos: OofStaticPosition::default(),
+            is_fixed: false,
+            inline_cb_owner: Some(cb_box),
+        };
+        layout_oof_candidates(&mut ctx, cb_frag, cb_rect, VIEWPORT, vec![candidate]);
+        let child_frag = ctx
+            .fragments
+            .children(cb_frag)
+            .next()
+            .expect("oof fragment");
+        ctx.fragments.get(child_frag).expect("fragment").border_rect
+    }
+
+    fn run_oof_with_block_child(mut style: BoxStyle, child_height: f32) -> PhysicalRect {
+        style.position = PositionKind::Absolute;
+        let mut boxes = BoxTree::new();
+        let cb_box = alloc(
+            &mut boxes,
+            BoxKind::Block,
+            BoxStyle::default(),
+            BoxMetadata::default(),
+        );
+        let child = alloc(&mut boxes, BoxKind::Block, style, BoxMetadata::default());
+        let grandchild = alloc(
+            &mut boxes,
+            BoxKind::Block,
+            style! { height: px(child_height) },
+            BoxMetadata::default(),
+        );
+        boxes.append_child(child, grandchild);
+        let mut text = TextContext::new();
+        let mut fragments = FragmentTree::new();
+        let mut cache = LayoutCache::new();
+        let mut ctx = LayoutCtx::new(None, &boxes, &mut text, &mut fragments, &mut cache);
+        let cb_frag = ctx.layout_child(cb_box, &viewport_space(), &mut ExclusionSpace::new());
+        let candidate = OofCandidate {
+            box_id: child,
+            static_pos: OofStaticPosition::default(),
+            is_fixed: false,
+            inline_cb_owner: Some(cb_box),
+        };
+        let cb_rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        layout_oof_candidates(&mut ctx, cb_frag, cb_rect, VIEWPORT, vec![candidate]);
+        let child_frag = ctx
+            .fragments
+            .children(cb_frag)
+            .next()
+            .expect("oof fragment");
+        ctx.fragments.get(child_frag).expect("fragment").border_rect
+    }
+
     fn run_oof_with_cb(
         cb_style: BoxStyle,
         mut style: BoxStyle,
@@ -745,7 +906,7 @@ mod round2_tests {
     }
 
     #[test]
-    fn abspos_aspect_ratio_uses_content_box_and_clamps_first() {
+    fn abspos_aspect_ratio_respects_box_sizing_and_clamps_first() {
         let padded = style! {
             width: px(100.0), aspect_ratio: Some(2.0), padding: [LengthPct::Px(10.0); 4], border: [5.0; 4]
         };
@@ -763,6 +924,14 @@ mod round2_tests {
             padding: [LengthPct::Px(10.0); 4], border: [5.0; 4]
         };
         let rect = run_oof(border_box, OofStaticPosition::default(), false);
+        close(rect.width, 100.0);
+        close(rect.height, 50.0);
+        let auto_border_box = style! {
+            width: px(100.0), aspect_ratio: Some(2.0), box_sizing: BoxSizing::BorderBox,
+            padding: [LengthPct::Px(10.0); 4], border: [5.0; 4],
+            flags: crate::style_extract::FLAG_ASPECT_RATIO_AUTO
+        };
+        let rect = run_oof(auto_border_box, OofStaticPosition::default(), false);
         close(rect.width, 100.0);
         close(rect.height, 65.0);
     }
@@ -840,6 +1009,107 @@ mod round2_tests {
         let rect = run_oof(wide, OofStaticPosition::default(), false);
         close(rect.width, 80.0);
         close(rect.height, 100.0);
+    }
+
+    #[test]
+    fn replaced_aspect_ratio_auto_prefers_natural_ratio() {
+        let space = viewport_space();
+        let natural = BoxMetadata {
+            natural_width: Some(20.0),
+            natural_height: Some(50.0),
+            aspect_ratio: Some(0.4),
+            ..BoxMetadata::default()
+        };
+        let auto = style! {
+            width: px(100.0), border: [20.0; 4], aspect_ratio: Some(2.0),
+            flags: crate::style_extract::FLAG_ASPECT_RATIO_AUTO
+        };
+        let size = resolve_replaced_size(&auto, &natural, &space);
+        close(size.width, 140.0);
+        close(size.height, 290.0);
+        let explicit = style! { width: px(100.0), border: [20.0; 4], aspect_ratio: Some(2.0) };
+        let size = resolve_replaced_size(&explicit, &natural, &space);
+        close(size.width, 140.0);
+        close(size.height, 90.0);
+    }
+
+    #[test]
+    fn abspos_aspect_ratio_both_auto_resolves_inline_axis_first() {
+        let stretched = style! { inset: [px(0.0); 4], aspect_ratio: Some(1.0) };
+        let cb = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 500.0,
+        };
+        let rect = run_oof_in_cb(BoxStyle::default(), stretched, cb);
+        close(rect.x, 0.0);
+        close(rect.y, 0.0);
+        close(rect.width, 100.0);
+        close(rect.height, 100.0);
+        let capped = style! { inset: [px(0.0); 4], max_height: px(100.0), aspect_ratio: Some(1.0) };
+        let cb = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 200.0,
+        };
+        let rect = run_oof_in_cb(BoxStyle::default(), capped, cb);
+        close(rect.width, 100.0);
+        close(rect.height, 100.0);
+    }
+
+    #[test]
+    fn abspos_ratio_derived_size_solves_auto_margins_and_rtl_overflow() {
+        let centered = style! {
+            inset: [px(0.0); 4], height: px(60.0), aspect_ratio: Some(2.0),
+            margin: [px(0.0), LengthPctAuto::Auto, px(0.0), LengthPctAuto::Auto]
+        };
+        let cb = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        let rect = run_oof_in_cb(BoxStyle::default(), centered, cb);
+        close(rect.x, 40.0);
+        close(rect.width, 120.0);
+        close(rect.height, 60.0);
+        let over = style! {
+            inset: [px(0.0); 4], height: px(60.0), aspect_ratio: Some(2.0),
+            margin: [px(0.0), px(10.0), px(0.0), px(10.0)]
+        };
+        let cb = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let rect = run_oof_in_cb(BoxStyle::default(), over.clone(), cb);
+        close(rect.x, 10.0);
+        let rtl_cb = style! { direction: Direction::Rtl };
+        let rect = run_oof_in_cb(rtl_cb, over, cb);
+        close(rect.x, -30.0);
+    }
+
+    #[test]
+    fn abspos_ratio_auto_height_keeps_automatic_minimum() {
+        let auto_min = style! { width: px(160.0), aspect_ratio: Some(16.0 / 9.0) };
+        let rect = run_oof_with_block_child(auto_min, 120.0);
+        close(rect.width, 160.0);
+        close(rect.height, 120.0);
+        let zero_min =
+            style! { width: px(160.0), aspect_ratio: Some(16.0 / 9.0), min_height: px(0.0) };
+        let rect = run_oof_with_block_child(zero_min, 120.0);
+        close(rect.width, 160.0);
+        close(rect.height, 90.0);
+        let hidden = style! {
+            width: px(160.0), aspect_ratio: Some(16.0 / 9.0),
+            overflow_y: crate::style_extract::OverflowMode::Hidden
+        };
+        let rect = run_oof_with_block_child(hidden, 120.0);
+        close(rect.width, 160.0);
+        close(rect.height, 90.0);
     }
 
     #[test]

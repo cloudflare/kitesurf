@@ -115,6 +115,7 @@ pub const FLAG_HAS_WILL_CHANGE_CB: u16 = 1 << 9;
 pub const FLAG_HAS_CONTAIN_CB: u16 = 1 << 10;
 pub const FLAG_HAS_WILL_CHANGE_STACKING: u16 = 1 << 11;
 pub const FLAG_CLIPS_PAINT_CONTAIN: u16 = 1 << 12;
+pub const FLAG_ASPECT_RATIO_AUTO: u16 = 1 << 13;
 
 /// Length or percentage resolved against an optional percentage basis.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -530,6 +531,12 @@ impl BoxStyle {
     #[inline]
     pub fn clips_paint_contain(&self) -> bool {
         self.flag(FLAG_CLIPS_PAINT_CONTAIN)
+    }
+
+    /// Whether `aspect-ratio` included the `auto` keyword with a ratio.
+    #[inline]
+    pub fn aspect_ratio_auto(&self) -> bool {
+        self.flag(FLAG_ASPECT_RATIO_AUTO)
     }
 
     /// Whether `content` was explicitly set to `none`.
@@ -1116,6 +1123,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let font_size = font.font_size.used_size.0.px();
     let direction = direction(*inherited_box.get_direction());
     let ltr = direction == Direction::Ltr;
+    let aspect_ratio_value = aspect_ratio(pos.aspect_ratio);
     let z_index = match *cv.get_z_index() {
         ZIndex::Integer(value) => Some(value),
         ZIndex::Auto => None,
@@ -1210,6 +1218,9 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     if clips_paint_contain {
         flags |= FLAG_CLIPS_PAINT_CONTAIN;
     }
+    if pos.aspect_ratio.auto && aspect_ratio_value.is_some() {
+        flags |= FLAG_ASPECT_RATIO_AUTO;
+    }
     let transform = if transform_list_has {
         static_transform_matrix(
             &box_style.transform,
@@ -1257,7 +1268,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         min_height: size_value(&pos.min_height),
         max_width: max_size_value(&pos.max_width),
         max_height: max_size_value(&pos.max_height),
-        aspect_ratio: aspect_ratio(pos.aspect_ratio),
+        aspect_ratio: aspect_ratio_value,
         margin: margin_values,
         padding: padding_values,
         border: border_values,
@@ -2093,6 +2104,20 @@ mod tests {
         assert_eq!(style.white_space, WhiteSpaceMode::PreWrap);
         assert_close(style.tab_size, 4.0);
         assert_eq!(style.break_before, BreakValue::Page);
+        assert!(!style.aspect_ratio_auto());
+    }
+
+    #[test]
+    fn extracts_aspect_ratio_auto_keyword() {
+        let auto = style_for("aspect-ratio: auto 16 / 9");
+        assert_close(auto.aspect_ratio.unwrap_or(0.0), 16.0 / 9.0);
+        assert!(auto.aspect_ratio_auto());
+        let explicit = style_for("aspect-ratio: 16 / 9");
+        assert_close(explicit.aspect_ratio.unwrap_or(0.0), 16.0 / 9.0);
+        assert!(!explicit.aspect_ratio_auto());
+        let bare_auto = style_for("aspect-ratio: auto");
+        assert_eq!(bare_auto.aspect_ratio, None);
+        assert!(!bare_auto.aspect_ratio_auto());
     }
 
     #[test]

@@ -4,7 +4,9 @@
 
 //! CSS Grid track sizing, placement, and fragment construction.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+
+use rustc_hash::FxHashMap;
 
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition, SubgridTracks};
@@ -23,11 +25,35 @@ use crate::{BoxId, FragmentId};
 
 const MAX_TRACKS: usize = 1024;
 const EPSILON: f32 = 1.0e-4;
-const MAX_PROBE_DEPTH: u8 = 1;
+const MAX_PROBE_DEPTH: u8 = 64;
 type E4 = [f32; 4];
 
 thread_local! {
     static PROBE_DEPTH: Cell<u8> = const { Cell::new(0) };
+    static GRID_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static PROBE_HEIGHTS: RefCell<FxHashMap<(BoxId, u32, u32, u32), f32>> =
+        RefCell::new(FxHashMap::default());
+}
+
+struct GridDepthGuard;
+
+impl GridDepthGuard {
+    fn enter() -> Self {
+        GRID_DEPTH.with(|depth| {
+            let value = depth.get();
+            if value == 0 {
+                PROBE_HEIGHTS.with(|cache| cache.borrow_mut().clear());
+            }
+            depth.set(value.saturating_add(1));
+        });
+        Self
+    }
+}
+
+impl Drop for GridDepthGuard {
+    fn drop(&mut self) {
+        GRID_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
 }
 
 struct ProbeGuard;
@@ -252,6 +278,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let Some(container) = ctx.boxes.get(id) else {
         return ctx.layout_child(id, space, &mut ExclusionSpace::new());
     };
+    let _depth = GridDepthGuard::enter();
     let style = ctx.boxes.style_by_id(container.style_id);
     let (mode, dir) = (style.writing_mode, style.direction);
     let basis = space.pct_inline.or(Some(space.available.inline));
@@ -413,9 +440,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         false,
         style.justify_content,
     );
-    if has_intrinsic_tracks(&rtracks) {
-        measure_auto_row_heights(ctx, &mut items, style, space, &cols, gap_c);
-    }
+    measure_auto_row_heights(ctx, &mut items, style, space, &cols, gap_c, &rtracks);
     let row_avail = explicit_b.or_else(|| (min_b > 0.0).then_some(min_b));
     let rows = size_tracks(
         rtracks,
@@ -461,7 +486,8 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             .float(style.float != crate::style_extract::FloatSide::None && !is_oof)
             .clips_overflow(
                 style.overflow_x != crate::style_extract::OverflowMode::Visible
-                    || style.overflow_y != crate::style_extract::OverflowMode::Visible,
+                    || style.overflow_y != crate::style_extract::OverflowMode::Visible
+                    || style.clips_paint_contain(),
             )
             .payload(FragmentPayload::Grid(index)),
     );
@@ -1307,7 +1333,13 @@ fn min_func(s: &TrackSize, b: Option<f32>) -> Sizing {
     match s {
         TrackSize::Px(v) => Sizing::Fixed(finite(*v)),
         TrackSize::Percent(v) => b.map_or(Sizing::Auto, |basis| Sizing::Fixed(finite(basis * v))),
-        TrackSize::Calc { px, pct } => Sizing::Fixed(finite(px + b.unwrap_or(0.0) * pct)),
+        TrackSize::Calc { px, pct } => {
+            if *pct != 0.0 && b.is_none() {
+                Sizing::Auto
+            } else {
+                Sizing::Fixed(finite(px + b.unwrap_or(0.0) * pct))
+            }
+        }
         TrackSize::Fr(_) | TrackSize::Auto | TrackSize::FitContent(_) => Sizing::Auto,
         TrackSize::MinContent => Sizing::MinContent,
         TrackSize::MaxContent => Sizing::MaxContent,
@@ -1318,7 +1350,13 @@ fn max_func(s: &TrackSize, b: Option<f32>) -> Sizing {
     match s {
         TrackSize::Px(v) => Sizing::Fixed(finite(*v)),
         TrackSize::Percent(v) => b.map_or(Sizing::Auto, |basis| Sizing::Fixed(finite(basis * v))),
-        TrackSize::Calc { px, pct } => Sizing::Fixed(finite(px + b.unwrap_or(0.0) * pct)),
+        TrackSize::Calc { px, pct } => {
+            if *pct != 0.0 && b.is_none() {
+                Sizing::Auto
+            } else {
+                Sizing::Fixed(finite(px + b.unwrap_or(0.0) * pct))
+            }
+        }
         TrackSize::Fr(v) => Sizing::Fr(finite(*v)),
         TrackSize::Auto => Sizing::Auto,
         TrackSize::MinContent => Sizing::MinContent,
@@ -1542,10 +1580,13 @@ fn stretch(ts: &mut [Track], gap: f32, avail: f32) {
         }
     }
 }
-fn has_intrinsic_tracks(tracks: &[Track]) -> bool {
-    tracks
-        .iter()
-        .any(|t| !matches!(t.min, Sizing::Fixed(_)) || !matches!(t.max, Sizing::Fixed(_)))
+fn rows_are_fixed(item: &Item, tracks: &[Track]) -> bool {
+    let start = item.y;
+    let end = start.saturating_add(item.row.span).min(tracks.len());
+    start < end
+        && tracks[start..end]
+            .iter()
+            .all(|t| matches!(t.min, Sizing::Fixed(_)) && matches!(t.max, Sizing::Fixed(_)))
 }
 fn span_of(i: &Item, a: Axis) -> usize {
     if a == Axis::Columns {
@@ -1639,6 +1680,7 @@ fn measure_auto_row_heights(
     space: &ConstraintSpace,
     cols: &[f32],
     gap_c: f32,
+    rows: &[Track],
 ) {
     let boxes = ctx.boxes;
     let (mode, dir) = (style.writing_mode, style.direction);
@@ -1664,15 +1706,41 @@ fn measure_auto_row_heights(
         if ratio.is_some() {
             continue;
         }
+        let ai = span_size(cols, item.x, item.col.span, gap_c);
+        let m = logical_margins(s.margin, Some(ai), mode, dir);
+        let auto_inline = axis_value(s, mode, Axis::Columns)
+            .resolve(Some(ai))
+            .filter(|v| v.is_finite())
+            .is_none();
+        let stretched_fixed = rows_are_fixed(item, rows)
+            && effective(s.align_self, style.align_items, false) == AlignValue::Stretch
+            && auto_count(m.block_start, m.block_end) == 0
+            && auto_inline;
+        if stretched_fixed {
+            continue;
+        }
         let Some(_probe) = ProbeGuard::enter() else {
             continue;
         };
-        let ai = span_size(cols, item.x, item.col.span, gap_c);
-        let height = probe_item_block(ctx, item, s, space, style, ai);
+        let key = (
+            item.id,
+            ai.to_bits(),
+            style.justify_items as u32,
+            space.direction as u32,
+        );
+        let cached = PROBE_HEIGHTS.with(|cache| cache.borrow().get(&key).copied());
+        let height = if let Some(height) = cached {
+            height
+        } else {
+            let height = probe_item_block(ctx, item, s, space, style, ai);
+            PROBE_HEIGHTS.with(|cache| {
+                cache.borrow_mut().insert(key, height);
+            });
+            height
+        };
         let p = s.padding.map(|v| v.resolve_or_zero(Some(ai)).max(0.0));
         let b = s.border.map(|v| v.max(0.0));
         let pb = logical(add(p, b), mode, dir);
-        let m = logical_margins(s.margin, Some(ai), mode, dir);
         let inset_b = pb.block_start + pb.block_end;
         let mb = m.block_start.unwrap_or(0.0) + m.block_end.unwrap_or(0.0);
         let content_h = (height - inset_b).max(0.0);
@@ -1746,7 +1814,14 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         (Some(w), Some(h), _) => (w, h),
         (Some(w), None, Some(r)) => (w, block_from_inline(w, r, mode)),
         (None, Some(h), Some(r)) => (inline_from_block(h, r, mode), h),
-        (Some(w), None, None) => (w, (i.contribution.max_b - ib - bm[0] - bm[1]).max(0.0)),
+        (Some(w), None, None) => (
+            w,
+            if aa == AlignValue::Stretch && bc == 0 {
+                ba
+            } else {
+                (i.contribution.max_b - ib - bm[0] - bm[1]).max(0.0)
+            },
+        ),
         (None, Some(h), None) => (
             ((i.contribution.max_i - ii - im[0] - im[1]).max(0.0)).min(ia),
             h,
@@ -3056,6 +3131,167 @@ mod tests {
             started.elapsed()
         );
         assert!(f.get(r).is_some());
+        close(find(&f, r, root).border_rect.height, 10.0);
+    }
+
+    #[test]
+    fn triple_nested_grid_auto_row_height() {
+        let mut t = BoxTree::new();
+        let grid_style = || BoxStyle {
+            width: LengthPctAuto::Px(100.0),
+            grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
+            grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Auto]),
+            ..BoxStyle::default()
+        };
+        let g1 = grid(&mut t, grid_style());
+        let g2 = add_box(&mut t, Some(g1), BoxKind::Grid, grid_style());
+        let g3 = add_box(&mut t, Some(g2), BoxKind::Grid, grid_style());
+        let leaf = add_box(
+            &mut t,
+            Some(g3),
+            BoxKind::Block,
+            BoxStyle {
+                height: LengthPctAuto::Px(50.0),
+                ..BoxStyle::default()
+            },
+        );
+        let (f, r) = layout(&t, g1, &space(800.0, 600.0));
+        close(find(&f, r, g1).border_rect.height, 50.0);
+        close(find(&f, r, g2).border_rect.height, 50.0);
+        close(find(&f, r, g3).border_rect.height, 50.0);
+        close(find(&f, r, leaf).border_rect.height, 50.0);
+    }
+
+    #[test]
+    fn fixed_row_track_stretches_explicit_width_item_to_track_height() {
+        let mut t = BoxTree::new();
+        let root = grid(
+            &mut t,
+            BoxStyle {
+                width: LengthPctAuto::Px(100.0),
+                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
+                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
+                ..BoxStyle::default()
+            },
+        );
+        let item = child(
+            &mut t,
+            root,
+            BoxStyle {
+                width: LengthPctAuto::Px(50.0),
+                ..BoxStyle::default()
+            },
+        );
+        let (f, r) = layout(&t, root, &space(800.0, 600.0));
+        close(find(&f, r, root).border_rect.height, 100.0);
+        close(find(&f, r, item).border_rect.height, 100.0);
+    }
+
+    #[test]
+    fn fixed_row_track_measures_content_height_for_non_stretch_item() {
+        let mut t = BoxTree::new();
+        let root = grid(
+            &mut t,
+            BoxStyle {
+                width: LengthPctAuto::Px(100.0),
+                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
+                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
+                align_items: AlignValue::Start,
+                ..BoxStyle::default()
+            },
+        );
+        let item = child(&mut t, root, BoxStyle::default());
+        child(
+            &mut t,
+            item,
+            BoxStyle {
+                height: LengthPctAuto::Px(30.0),
+                ..BoxStyle::default()
+            },
+        );
+        let (f, r) = layout(&t, root, &space(800.0, 600.0));
+        close(find(&f, r, item).border_rect.height, 30.0);
+    }
+
+    #[test]
+    fn fixed_row_track_auto_block_margin_item_uses_content_height() {
+        let mut t = BoxTree::new();
+        let root = grid(
+            &mut t,
+            BoxStyle {
+                width: LengthPctAuto::Px(100.0),
+                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
+                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
+                ..BoxStyle::default()
+            },
+        );
+        let item = child(
+            &mut t,
+            root,
+            BoxStyle {
+                margin: [
+                    LengthPctAuto::Auto,
+                    LengthPctAuto::Px(0.0),
+                    LengthPctAuto::Auto,
+                    LengthPctAuto::Px(0.0),
+                ],
+                ..BoxStyle::default()
+            },
+        );
+        child(
+            &mut t,
+            item,
+            BoxStyle {
+                height: LengthPctAuto::Px(30.0),
+                ..BoxStyle::default()
+            },
+        );
+        let (f, r) = layout(&t, root, &space(800.0, 600.0));
+        close(find(&f, r, item).border_rect.height, 30.0);
+    }
+
+    #[test]
+    fn grid_paint_contain_sets_clips_overflow() {
+        let mut t = BoxTree::new();
+        let root = grid(
+            &mut t,
+            BoxStyle {
+                width: LengthPctAuto::Px(100.0),
+                height: LengthPctAuto::Px(100.0),
+                flags: crate::style_extract::FLAG_CLIPS_PAINT_CONTAIN,
+                ..BoxStyle::default()
+            },
+        );
+        let (f, r) = layout(&t, root, &space(800.0, 600.0));
+        assert!(f.get(r).expect("fragment").clips_overflow());
+    }
+
+    #[test]
+    fn calc_row_track_with_percent_in_auto_height_grid_grows_to_content() {
+        let mut t = BoxTree::new();
+        let root = grid(
+            &mut t,
+            BoxStyle {
+                width: LengthPctAuto::Px(100.0),
+                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
+                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Calc {
+                    px: 10.0,
+                    pct: 0.5,
+                }]),
+                ..BoxStyle::default()
+            },
+        );
+        child(
+            &mut t,
+            root,
+            BoxStyle {
+                height: LengthPctAuto::Px(40.0),
+                ..BoxStyle::default()
+            },
+        );
+        let (f, r) = layout(&t, root, &space(800.0, 600.0));
+        close(info(&f, r).row_sizes[0], 40.0);
+        close(find(&f, r, root).border_rect.height, 40.0);
     }
 
     #[test]

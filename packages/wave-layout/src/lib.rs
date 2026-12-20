@@ -1215,4 +1215,61 @@ mod tests {
             FragmentPayload::EvictedInline { .. }
         ));
     }
+
+    #[test]
+    fn float_exclusions_prevent_eviction_and_preserve_wrapping() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><head><style>body{margin:0} \
+             #box{width:200px} #fl{float:left;width:100px;height:5000px} \
+             #spacer{height:3000px} #p{margin:0;height:20px}</style></head><body>\
+             <div id='box'><div id='fl'></div><div id='spacer'></div><div id='p'>a a a a a</div></div></body></html>",
+        );
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        let p = node_id(&doc, "p");
+        let p_frag = engine.fragments().fragments_for_node(p)[0];
+        let fragment = engine.fragments().get(p_frag).expect("p fragment");
+        assert!(matches!(
+            fragment.payload(),
+            FragmentPayload::LineRange { .. }
+        ));
+        let line_width = engine.fragments().lines_for(fragment)[0].rect.width;
+        close(line_width, 100.0);
+        let root = engine.fragments().root().expect("root fragment");
+        let p_y = engine.bounding_client_rect(p).expect("p rect").y;
+        engine
+            .scroll_mut()
+            .set(root, crate::geometry::PhysicalPoint { x: 0.0, y: p_y });
+        let _ = engine.ensure_visible_inline_shaped(&doc, &mut text);
+        let p_frag = engine.fragments().fragments_for_node(p)[0];
+        let fragment = engine.fragments().get(p_frag).expect("p fragment");
+        let line_width = engine.fragments().lines_for(fragment)[0].rect.width;
+        close(line_width, 100.0);
+    }
+
+    #[test]
+    fn img_aspect_ratio_auto_prefers_natural_ratio() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='root' style='width:200px'>\
+             <img id='pic' width='20' height='50' style='width:100px;height:auto;border:20px solid;aspect-ratio:auto 2/1'></div></body></html>",
+        );
+        let pic = rect_of(&doc, &engine, "pic");
+        close(pic.width, 140.0);
+        close(pic.height, 290.0);
+    }
+
+    #[test]
+    fn border_box_aspect_ratio_applies_to_border_box() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body { margin: 0; }</style></head><body>\
+             <div id='root' style='width:200px'>\
+             <div id='c' style='width:100px;border:20px solid;box-sizing:border-box;aspect-ratio:2/1'></div></div></body></html>",
+        );
+        let c = rect_of(&doc, &engine, "c");
+        close(c.width, 100.0);
+        close(c.height, 50.0);
+    }
 }
