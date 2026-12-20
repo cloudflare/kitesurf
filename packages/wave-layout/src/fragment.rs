@@ -21,6 +21,15 @@ const _: () = assert!(std::mem::size_of::<Fragment>() == 64);
 const _: () = assert!(std::mem::size_of::<Option<BoxId>>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<FragmentId>>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<NodeId>>() == 4);
+const _: () = assert!(std::mem::size_of::<FragmentGlyph>() == 20);
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FragmentGlyph {
+    pub glyph_id: u32,
+    pub cluster: u32,
+    pub advance: f32,
+    pub x_offset: f32,
+    pub y_offset: f32,
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StickyConstraint {
     pub top: Option<f32>,
@@ -505,7 +514,7 @@ pub struct FragmentTree {
     rare: Vec<FragmentRare>,
     lines: Vec<LineBox>,
     line_items: Vec<LineItem>,
-    shaped_glyphs: Vec<ShapedGlyph>,
+    shaped_glyphs: Vec<FragmentGlyph>,
     sticky_constraints: Vec<StickyConstraint>,
     grid_infos: Vec<DetailedGridInfo>,
     root: Option<FragmentId>,
@@ -777,13 +786,30 @@ impl FragmentTree {
             _ => &[],
         }
     }
-    pub fn push_glyphs(&mut self, glyphs: &[ShapedGlyph]) -> (u32, u32) {
+    pub fn push_glyphs(&mut self, glyphs: &[FragmentGlyph]) -> (u32, u32) {
         let start_index = self.shaped_glyphs.len();
         let start = u32_len(start_index);
         self.shaped_glyphs.extend_from_slice(glyphs);
         (start, u32_len(self.shaped_glyphs.len() - start_index))
     }
-    pub fn glyphs(&self) -> &[ShapedGlyph] {
+    pub fn push_shaped_glyphs(&mut self, glyphs: &[ShapedGlyph], is_vertical: bool) -> (u32, u32) {
+        let start_index = self.shaped_glyphs.len();
+        let start = u32_len(start_index);
+        self.shaped_glyphs
+            .extend(glyphs.iter().map(|glyph| FragmentGlyph {
+                glyph_id: glyph.glyph_id,
+                cluster: glyph.cluster,
+                advance: if is_vertical {
+                    glyph.y_advance
+                } else {
+                    glyph.x_advance
+                },
+                x_offset: glyph.x_offset,
+                y_offset: glyph.y_offset,
+            }));
+        (start, u32_len(self.shaped_glyphs.len() - start_index))
+    }
+    pub fn glyphs(&self) -> &[FragmentGlyph] {
         &self.shaped_glyphs
     }
     pub fn push_sticky(&mut self, s: StickyConstraint) -> u32 {
@@ -972,8 +998,8 @@ impl LayoutCache {
 #[cfg(test)]
 mod tests {
     use super::{
-        CachedRare, DetailedGridInfo, Fragment, FragmentInit, FragmentPayload, FragmentTree,
-        LayoutCache, LineBox, StickyConstraint, DEFAULT_CACHE_CAP,
+        CachedRare, DetailedGridInfo, Fragment, FragmentGlyph, FragmentInit, FragmentPayload,
+        FragmentTree, LayoutCache, LineBox, StickyConstraint, DEFAULT_CACHE_CAP,
     };
     use crate::geometry::{PhysicalEdges, PhysicalRect};
     use crate::{BoxId, FragmentId, LayoutCacheEntry};
@@ -1027,6 +1053,7 @@ mod tests {
         assert_eq!(size_of::<Option<FragmentId>>(), 4);
         assert_eq!(size_of::<Option<NodeId>>(), 4);
         assert_eq!(size_of::<Fragment>(), 64);
+        assert_eq!(size_of::<FragmentGlyph>(), 20);
         assert_eq!(size_of::<FragmentPayload>(), 12);
         assert_eq!(size_of::<CachedRare>(), 32);
     }
@@ -1073,12 +1100,32 @@ mod tests {
     #[test]
     fn line_boxes_glyphs_and_side_tables_store_ranges() {
         let mut tree = FragmentTree::new();
-        let glyph = ShapedGlyph {
+        let glyph = FragmentGlyph {
             glyph_id: 4,
             ..Default::default()
         };
         assert_eq!(tree.push_glyphs(&[glyph, glyph]), (0, 2));
         assert_eq!(tree.glyphs(), &[glyph, glyph]);
+        let shaped = ShapedGlyph {
+            glyph_id: 7,
+            cluster: 2,
+            x_advance: 3.0,
+            y_advance: 4.0,
+            x_offset: 0.5,
+            y_offset: 0.25,
+            flags: 1,
+        };
+        assert_eq!(tree.push_shaped_glyphs(&[shaped], true), (2, 1));
+        assert_eq!(
+            tree.glyphs()[2],
+            FragmentGlyph {
+                glyph_id: 7,
+                cluster: 2,
+                advance: 4.0,
+                x_offset: 0.5,
+                y_offset: 0.25,
+            }
+        );
         let lines = vec![
             LineBox::default(),
             LineBox {

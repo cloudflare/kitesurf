@@ -211,20 +211,24 @@ impl PaintSink for NullSink {
 }
 
 /// Top-level paint coordinator over a laid-out `FragmentTree`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DisplayListBuilder {
     pub max_layers: u32,
+    glyph_scratch: Vec<PaintGlyph>,
 }
 
 impl DisplayListBuilder {
     /// Create a display list builder with the default layer cap.
     pub fn new() -> Self {
-        Self { max_layers: 128 }
+        Self {
+            max_layers: 128,
+            glyph_scratch: Vec::new(),
+        }
     }
 
     /// Paint a laid-out `FragmentTree` into `sink` in CSS Appendix E stacking order.
     pub fn paint_document<S: PaintSink>(
-        &self,
+        &mut self,
         doc: &wave_dom::Document,
         fragments: &wave_layout::fragment::FragmentTree,
         scroll: &wave_layout::query::ScrollState,
@@ -232,6 +236,7 @@ impl DisplayListBuilder {
         sink: &mut S,
     ) -> stacking::StackingPlan {
         let plan = stacking::build_stacking_plan(fragments, scroll, viewport_clip);
+        self.glyph_scratch.clear();
         for entry in &plan.entries {
             let Some(frag) = fragments.get(entry.fragment_id) else {
                 continue;
@@ -248,7 +253,16 @@ impl DisplayListBuilder {
             if let Some(c) = entry.clip_rect {
                 sink.push_clip(ClipShape::Rect(c));
             }
-            paint_fragment_entry(sink, fragments, frag, entry, bounds, clip, style.as_deref());
+            paint_fragment_entry(
+                sink,
+                fragments,
+                frag,
+                entry,
+                bounds,
+                clip,
+                style.as_deref(),
+                &mut self.glyph_scratch,
+            );
             if pushed_clip {
                 sink.pop_clip();
             }
@@ -257,7 +271,9 @@ impl DisplayListBuilder {
     }
 
     /// Release transient paint scratch state.
-    pub fn release_scratch(&mut self) {}
+    pub fn release_scratch(&mut self) {
+        self.glyph_scratch = Vec::new();
+    }
 }
 
 fn stylo_color_to_rgba8(
@@ -292,6 +308,7 @@ fn stylo_border_style(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_fragment_entry<S: PaintSink>(
     sink: &mut S,
     fragments: &wave_layout::fragment::FragmentTree,
@@ -300,6 +317,7 @@ fn paint_fragment_entry<S: PaintSink>(
     bounds: PhysicalRect,
     clip: PhysicalRect,
     style: Option<&style::properties::ComputedValues>,
+    glyph_scratch: &mut Vec<PaintGlyph>,
 ) {
     let opacity = style
         .map_or(1.0, |s| s.get_effects().opacity)
@@ -354,6 +372,7 @@ fn paint_fragment_entry<S: PaintSink>(
             text_color,
             opacity,
             None,
+            glyph_scratch,
         );
     }
 }
@@ -410,7 +429,7 @@ mod tests {
             width: 800.0,
             height: 600.0,
         };
-        let builder = DisplayListBuilder::new();
+        let mut builder = DisplayListBuilder::new();
         let mut sink = Ksc0Sink::new(800, 600, true);
         let plan = builder.paint_document(
             &doc,

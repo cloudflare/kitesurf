@@ -182,6 +182,7 @@ fn linear_gradient_endpoints(rect: PhysicalRect, angle_deg: f32) -> ([f32; 2], [
 }
 
 /// Paint line-box text, inline decorations, and text decorations for `frag`.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_line_boxes<S: PaintSink>(
     sink: &mut S,
     tree: &FragmentTree,
@@ -190,6 +191,7 @@ pub fn paint_line_boxes<S: PaintSink>(
     text_color: Rgba8,
     opacity: f32,
     decoration: Option<TextDecorationSpec>,
+    glyph_scratch: &mut Vec<PaintGlyph>,
 ) {
     let opacity = opacity.clamp(0.0, 1.0);
     for line in tree.lines_for(frag) {
@@ -220,7 +222,7 @@ pub fn paint_line_boxes<S: PaintSink>(
                         opacity,
                         decoration,
                     };
-                    paint_text_run(sink, tree, line, item, style);
+                    paint_text_run(sink, tree, line, item, style, glyph_scratch);
                 }
                 LineItem::AtomicBox { .. } => {}
             }
@@ -241,6 +243,7 @@ fn paint_text_run<S: PaintSink>(
     line: &LineBox,
     item: &LineItem,
     style: TextRunPaintStyle,
+    glyph_scratch: &mut Vec<PaintGlyph>,
 ) {
     let TextRunPaintStyle {
         abs_origin,
@@ -270,7 +273,8 @@ fn paint_text_run<S: PaintSink>(
     let (bx, by) = (abs_origin.x + *x, abs_origin.y + line.baseline);
     let vert = *is_vertical;
     let se = *source_end;
-    let mut glyphs = Vec::with_capacity(source.len());
+    glyph_scratch.clear();
+    glyph_scratch.reserve(source.len());
     let mut pen = 0.0;
     let mut prev = None;
     for (i, glyph) in source.iter().enumerate() {
@@ -281,15 +285,14 @@ fn paint_text_run<S: PaintSink>(
             .map_or(se, |c| if c > cluster { c } else { se })
             .max(cluster);
         let (ox, oy) = if vert { (pen, 0.0) } else { (bx + pen, by) };
-        glyphs.push(PaintGlyph {
+        glyph_scratch.push(PaintGlyph {
             glyph_id: glyph.glyph_id,
             x: ox + glyph.x_offset,
             y: oy + glyph.y_offset,
             source_start: cluster,
             source_end: end,
         });
-        let adv = (glyph.x_advance, glyph.y_advance);
-        pen += if vert { adv.1 } else { adv.0 };
+        pen += glyph.advance;
         prev = Some(cluster);
     }
     if vert {
@@ -304,7 +307,7 @@ fn paint_text_run<S: PaintSink>(
         color: text_color.with_opacity(opacity),
         baseline_y: by,
         is_vertical: vert,
-        glyphs: &glyphs,
+        glyphs: glyph_scratch.as_slice(),
     });
     if node_id.is_some() {
         sink.end_part();
@@ -507,9 +510,9 @@ mod tests {
         let mut tree = FragmentTree::new();
         let first = ShapedGlyph { x_advance: 8.0, x_offset: 0.5, y_offset: -0.5, ..glyph(5, 0) };
         let second = ShapedGlyph { x_advance: 7.0, ..glyph(6, 1) };
-        let (glyph_start, glyph_len) = tree.push_glyphs(&[first, second]);
+        let (glyph_start, glyph_len) = tree.push_shaped_glyphs(&[first, second], false);
         let vertical = ShapedGlyph { y_advance: 10.0, ..glyph(9, 0) };
-        let (vertical_start, vertical_len) = tree.push_glyphs(&[vertical]);
+        let (vertical_start, vertical_len) = tree.push_shaped_glyphs(&[vertical], true);
         let lines = [
             line(&mut tree, 12.0, &[
                 LineItem::InlineBoxDecoration {
@@ -525,7 +528,8 @@ mod tests {
         let spec = TextDecorationSpec { flags: TextDecorationFlags::UNDERLINE | TextDecorationFlags::LINE_THROUGH,
             color: Rgba8::new(255, 0, 0, 255), thickness: 2.0 };
         let mut sink = RecordingSink::default();
-        paint_line_boxes(&mut sink, &tree, &frag, PhysicalPoint { x: 100.0, y: 200.0 }, Rgba8::new(10, 20, 30, 255), 0.5, Some(spec));
+        let mut glyph_scratch = Vec::new();
+        paint_line_boxes(&mut sink, &tree, &frag, PhysicalPoint { x: 100.0, y: 200.0 }, Rgba8::new(10, 20, 30, 255), 0.5, Some(spec), &mut glyph_scratch);
         assert_eq!(sink.parts, [PaintPartKind::Text, PaintPartKind::Text]);
         assert_eq!(sink.opacities, [0.25]);
         assert_rect_close(sink.fills[0].0, rect(103.5, 203.0, 10.0, 4.0));

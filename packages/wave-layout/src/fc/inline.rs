@@ -172,6 +172,8 @@ struct ShapeInput<'a> {
     level: u8,
     trim: usize,
     fonts: &'a wave_text::fonts::FontRegistry,
+    font_generation: u32,
+    is_vertical: bool,
     ascii_font: Option<(u32, &'a [u8], u32)>,
     shaper: &'a mut wave_text::shape::Shaper,
     out: &'a mut ShapedBuffer,
@@ -582,6 +584,8 @@ fn shape_text(
     let source_start = text.start as usize;
     let source_end = source_start + text.len as usize;
     let source = &s.collapsed_buf[source_start..source_end];
+    let font_generation = fonts.generation();
+    let is_vertical = style.writing_mode.is_vertical();
     let ascii_font = if !fonts.is_empty() && text.is_ascii {
         let font = fonts.resolve(&[], GenericFamily::SansSerif, 400.0, FontStyle::Normal, source.chars().next());
         let fid = font.map_or(0, FontId::index);
@@ -626,6 +630,8 @@ fn shape_text(
                     level,
                     trim,
                     fonts,
+                    font_generation,
+                    is_vertical,
                     ascii_font,
                     shaper: &mut *shaper,
                     out: &mut s.shaped,
@@ -654,6 +660,8 @@ fn shape_text(
                         level: run.level,
                         trim,
                         fonts,
+                        font_generation,
+                        is_vertical,
                         ascii_font,
                         shaper: &mut *shaper,
                         out: &mut s.shaped,
@@ -736,6 +744,7 @@ fn shape_range(input: &mut ShapeInput<'_>, start: usize, end: usize) {
     }
 }
 fn set_tab_space(parts: &mut [Part], index: usize) { if let Some(part) = parts.get_mut(index) { if let Some(tab) = part.tab.as_mut() { tab.space = part.run.advance; } } }
+#[inline]
 fn shape_piece(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option<Tab>) {
     let style = input.style;
     let level = input.level;
@@ -753,14 +762,14 @@ fn shape_piece(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option
     };
     let params = ShapeRunParams {
         font_id,
-        font_generation: input.fonts.generation(),
+        font_generation: input.font_generation,
         font_bytes: bytes,
         face_index: face,
         font_size_px: style.font_size,
         text: value,
         source_offset: offset,
         is_rtl: level & 1 == 1,
-        is_vertical: style.writing_mode.is_vertical(),
+        is_vertical: input.is_vertical,
         letter_spacing: style.letter_spacing,
         word_spacing: style.word_spacing,
     };
@@ -770,7 +779,10 @@ fn shape_piece(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option
         } else {
             value.len()
         };
-        let (advance, trailing_width) = input.shaper.measure_run_advance(params, trim_local, input.out);
+        let known_single_word =
+            input.ascii_font.is_some() && tab.is_none() && style.white_space.collapses_spaces();
+        let (advance, trailing_width) =
+            input.shaper.measure_run_advance_split(params, trim_local, known_single_word, input.out);
         *input.trailing += trailing_width;
         let run = ShapedRun {
             font_id,
@@ -781,7 +793,7 @@ fn shape_piece(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option
             source_end: u32::try_from(end).unwrap_or(u32::MAX),
             advance,
             is_rtl: level & 1 == 1,
-            is_vertical: style.writing_mode.is_vertical(),
+            is_vertical: input.is_vertical,
         };
         input.parts_pool.push(Part {
             run,
@@ -811,7 +823,7 @@ fn shape_piece(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option
                     trailing_start = rel;
                 }
                 trailing_len = trailing_len.saturating_add(1);
-                let advance = if style.writing_mode.is_vertical() { glyph.y_advance } else { glyph.x_advance };
+                let advance = if input.is_vertical { glyph.y_advance } else { glyph.x_advance };
                 *input.trailing += advance;
                 trailing_width += advance;
             }
@@ -988,11 +1000,12 @@ fn emit_line_items(
     s.levels.extend(s.visuals.iter().map(|e| e.level));
     visual_reorder_levels_into(&s.levels, &mut s.order);
     let mut cursor = origin;
+    let mut previous_extra = 0.0f32;
     for oi in 0..s.order.len() {
         let entry = s.visuals[s.order[oi]];
         match entry.item {
             Visual::Text(item, part_idx) if retain_lines => {
-                emit_text_visual(ctx, s, item, part_idx, entry, cursor, block, height, container, style);
+                emit_text_visual(ctx, s, item, part_idx, entry, cursor, block, height, container, style, entry.extra == 0.0 && previous_extra == 0.0);
             }
             Visual::Edge(item) if retain_lines => {
                 if let Some(Item::Edge(edge)) = s.items.get(item) {
@@ -1005,6 +1018,7 @@ fn emit_line_items(
             }
             _ => {}
         }
+        previous_extra = entry.extra;
         cursor += entry.width;
     }
     if has_atomic_or_oof {
@@ -1025,6 +1039,7 @@ fn emit_text_visual(
     height: f32,
     container: PhysicalSize,
     style: &BoxStyle,
+    allow_merge: bool,
 ) {
     let Some(Item::Text(atom)) = s.items.get(item) else { return };
     let part = atom.parts(&s.parts_pool)[part_idx];
@@ -1035,17 +1050,36 @@ fn emit_text_visual(
         || (entry.trim_trailing && part.trailing_len > 0)
         || (entry.extra > 0.0 && part.trailing_len > 0);
     let (glyph_start, glyph_len) = if !needs_mut {
-        ctx.fragments.push_glyphs(src)
+        ctx.fragments.push_shaped_glyphs(src, part.run.is_vertical)
     } else {
         s.glyph_tmp.clear();
         s.glyph_tmp.extend_from_slice(src);
         if part.tab.is_some() { set_tab_advance(&mut s.glyph_tmp, entry.width, part.run.is_vertical); }
         if entry.trim_trailing && part.trailing_len > 0 { trim_glyphs(&mut s.glyph_tmp, part.trailing_start, part.trailing_len, part.run.is_vertical); }
         if entry.extra > 0.0 && part.trailing_len > 0 { justify_glyphs(&mut s.glyph_tmp, part.trailing_start, part.trailing_len, entry.extra, part.run.is_vertical); }
-        ctx.fragments.push_glyphs(&s.glyph_tmp)
+        ctx.fragments.push_shaped_glyphs(&s.glyph_tmp, part.run.is_vertical)
     };
     let rect = logical_rect(cursor, block, entry.width, height, container, style.writing_mode, style.direction);
-    s.line_items.push(LineItem::TextRun { node_id: part.node_id, font_id: part.run.font_id, font_size_px: part.run.font_size_px, glyph_start, glyph_len, source_start: part.run.source_start, source_end: part.run.source_end, x: rect.x, y: rect.y, width: entry.width, is_rtl: part.run.is_rtl, is_vertical: part.run.is_vertical });
+    if !(allow_merge && coalesce_text_run(&mut s.line_items, part, glyph_start, glyph_len, rect, entry.width)) {
+        s.line_items.push(LineItem::TextRun { node_id: part.node_id, font_id: part.run.font_id, font_size_px: part.run.font_size_px, glyph_start, glyph_len, source_start: part.run.source_start, source_end: part.run.source_end, x: rect.x, y: rect.y, width: entry.width, is_rtl: part.run.is_rtl, is_vertical: part.run.is_vertical });
+    }
+}
+fn coalesce_text_run(items: &mut [LineItem], part: Part, glyph_start: u32, glyph_len: u32, rect: PhysicalRect, width: f32) -> bool {
+    if part.run.is_rtl { return false; }
+    let Some(LineItem::TextRun { node_id, font_id, font_size_px, glyph_start: prev_start, glyph_len: prev_len, source_end, x, y, width: prev_width, is_rtl, is_vertical, .. }) = items.last_mut() else { return false; };
+    if *is_rtl || *is_vertical != part.run.is_vertical { return false; }
+    if *node_id != part.node_id || *font_id != part.run.font_id || font_size_px.to_bits() != part.run.font_size_px.to_bits() { return false; }
+    if prev_start.checked_add(*prev_len) != Some(glyph_start) || *source_end > part.run.source_start { return false; }
+    let aligned = if part.run.is_vertical {
+        x.to_bits() == rect.x.to_bits() && (*y + *prev_width - rect.y).abs() < 1e-3
+    } else {
+        y.to_bits() == rect.y.to_bits() && (*x + *prev_width - rect.x).abs() < 1e-3
+    };
+    if !aligned { return false; }
+    *prev_len = prev_len.saturating_add(glyph_len);
+    *prev_width += width;
+    *source_end = part.run.source_end;
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1287,6 +1321,58 @@ mod tests {
         let space = ConstraintSpace::for_viewport(100.0, 100.0, WritingMode::HorizontalTb, Direction::Ltr, false);
         let mut ctx = LayoutCtx::new(None, &tree, &mut tx, &mut frags, &mut cache); let sizes = measure_inline(&mut ctx, root, &space);
         assert!(sizes.min_content <= sizes.max_content); }
+    #[test] fn coalesces_adjacent_ltr_text_runs_on_same_line() {
+        let mut tree = BoxTree::new(); let root = root(&mut tree, BoxStyle { font_size: 10.0, line_height: Some(12.0), ..BoxStyle::default() });
+        text(&mut tree, root, "one two three four five", BoxStyle { font_size: 10.0, ..BoxStyle::default() });
+        let (frags, id) = run(&tree, root, 200.0, &mut ExclusionSpace::new());
+        let items = frags.line_items(&lines(&frags, id)[0]);
+        assert_eq!(items.len(), 1);
+        let LineItem::TextRun { glyph_start, glyph_len, width, .. } = items[0] else { panic!("expected coalesced text run") };
+        assert_eq!(glyph_len, 23); assert!((width - 138.0).abs() < 1e-3);
+        let glyphs = &frags.glyphs()[glyph_start as usize..(glyph_start + glyph_len) as usize];
+        assert_eq!(glyphs.len(), 23);
+        for (index, (glyph, byte)) in glyphs.iter().zip(b"one two three four five").enumerate() {
+            assert_eq!(glyph.glyph_id, u32::from(*byte));
+            assert_eq!(glyph.cluster, u32::try_from(index).expect("cluster fits u32"));
+        }
+        let advance: f32 = glyphs.iter().map(|glyph| glyph.advance).sum();
+        assert!((advance - width).abs() < 1e-3);
+    }
+    #[test] fn justified_gaps_prevent_text_run_coalescing() {
+        let mut tree = BoxTree::new(); let root = root(&mut tree, BoxStyle { font_size: 10.0, line_height: Some(12.0), text_align: TextAlign::Justify, ..BoxStyle::default() });
+        text(&mut tree, root, "one two three four five", BoxStyle { font_size: 10.0, ..BoxStyle::default() });
+        let (frags, id) = run(&tree, root, 75.0, &mut ExclusionSpace::new());
+        let output = lines(&frags, id); assert!(output.len() >= 2);
+        let items = frags.line_items(&output[0]);
+        assert_eq!(items.len(), 2);
+        let widths: Vec<f32> = items.iter().map(|item| if let LineItem::TextRun { width, .. } = item { *width } else { 0.0 }).collect();
+        assert!(widths[0] > 24.0); assert!((widths.iter().sum::<f32>() - output[0].rect.width).abs() < 1e-3);
+    }
+    #[test] fn different_nodes_or_font_sizes_do_not_coalesce() {
+        let mut tree = BoxTree::new(); let node_root = root(&mut tree, BoxStyle { font_size: 10.0, line_height: Some(12.0), ..BoxStyle::default() });
+        let style = BoxStyle { font_size: 10.0, ..BoxStyle::default() };
+        let first_style = tree.push_style(style.clone());
+        let second_style = tree.push_style(style);
+        let first = tree.alloc_synthetic_text("one ".into(), first_style);
+        if let Some(node) = tree.get_mut(first) { node.node_id = NodeId::from_index(0); }
+        tree.append_child(node_root, first);
+        let second = tree.alloc_synthetic_text("two".into(), second_style);
+        if let Some(node) = tree.get_mut(second) { node.node_id = NodeId::from_index(1); }
+        tree.append_child(node_root, second);
+        let (frags, id) = run(&tree, node_root, 200.0, &mut ExclusionSpace::new());
+        let items = frags.line_items(&lines(&frags, id)[0]);
+        assert_eq!(items.len(), 2);
+        let nodes: Vec<Option<NodeId>> = items.iter().filter_map(|item| if let LineItem::TextRun { node_id, .. } = item { Some(*node_id) } else { None }).collect();
+        assert_eq!(nodes, [NodeId::from_index(0), NodeId::from_index(1)]);
+        let mut size_tree = BoxTree::new(); let size_root = root(&mut size_tree, BoxStyle { font_size: 10.0, line_height: Some(12.0), ..BoxStyle::default() });
+        text(&mut size_tree, size_root, "one ", BoxStyle { font_size: 10.0, ..BoxStyle::default() });
+        text(&mut size_tree, size_root, "two", BoxStyle { font_size: 20.0, ..BoxStyle::default() });
+        let (frags, id) = run(&size_tree, size_root, 200.0, &mut ExclusionSpace::new());
+        let items = frags.line_items(&lines(&frags, id)[0]);
+        assert_eq!(items.len(), 2);
+        assert!(matches!(items[0], LineItem::TextRun { font_size_px, .. } if font_size_px.to_bits() == 10.0f32.to_bits()));
+        assert!(matches!(items[1], LineItem::TextRun { font_size_px, .. } if font_size_px.to_bits() == 20.0f32.to_bits()));
+    }
 }
 }
 pub use inner::{layout_inline, measure_inline, InlineScratch};

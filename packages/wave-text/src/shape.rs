@@ -281,7 +281,12 @@ impl WordAdvanceCache {
     }
 
     #[inline]
-    fn get(&self, key: WordShapeKey, word: &str, trim_local_offset: usize) -> Option<(f32, f32)> {
+    fn lookup(
+        &self,
+        key: WordShapeKey,
+        word: &str,
+        trim_local_offset: usize,
+    ) -> Option<(f32, f32)> {
         let entry = *self.entries.get(&key)?;
         if self.word_str(entry) != word {
             return None;
@@ -413,14 +418,28 @@ impl Shaper {
         trim_local_offset: usize,
         scratch: &mut ShapedBuffer,
     ) -> (f32, f32) {
+        self.measure_run_advance_split(params, trim_local_offset, false, scratch)
+    }
+
+    /// Measure total advance of one run, skipping the whitespace scan when the
+    /// caller already split `params.text` at every whitespace byte.
+    #[inline]
+    pub fn measure_run_advance_split(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        trim_local_offset: usize,
+        known_single_word: bool,
+        scratch: &mut ShapedBuffer,
+    ) -> (f32, f32) {
         if params.font_bytes.is_empty() {
             return measure_fallback_advance(&params, trim_local_offset);
         }
-        let Some(key) = self.cache_key_for(&params) else {
+        let Some(key) = self.cache_key_for_inner(&params, known_single_word) else {
             return self.measure_uncached_advance(params, trim_local_offset, scratch);
         };
         if let Some((unit_advance, unit_trailing)) =
-            self.advance_cache.get(key, params.text, trim_local_offset)
+            self.advance_cache
+                .lookup(key, params.text, trim_local_offset)
         {
             self.advance_cache.hits = self.advance_cache.hits.saturating_add(1);
             let scale = params.font_size_px;
@@ -523,16 +542,29 @@ impl Shaper {
 
     #[inline]
     fn cache_key_for(&self, params: &ShapeRunParams<'_>) -> Option<WordShapeKey> {
+        self.cache_key_for_inner(params, false)
+    }
+
+    #[inline]
+    fn cache_key_for_inner(
+        &self,
+        params: &ShapeRunParams<'_>,
+        known_single_word: bool,
+    ) -> Option<WordShapeKey> {
         let text = params.text;
-        let body = text.strip_suffix(' ').unwrap_or(text);
         if self.cache.max_entries == 0
             || text.is_empty()
             || text.len() > CACHEABLE_WORD_MAX_BYTES
             || params.letter_spacing != 0.0
             || params.word_spacing != 0.0
-            || contains_whitespace(body)
         {
             return None;
+        }
+        if !known_single_word {
+            let body = text.strip_suffix(' ').unwrap_or(text);
+            if contains_whitespace(body) {
+                return None;
+            }
         }
         let key = (
             params.font_id,
@@ -978,6 +1010,34 @@ mod tests {
             .sum();
         (measured, (total, trailing))
     }
+    #[test]
+    fn measure_run_advance_split_matches_unsplit_and_negative_control() {
+        let mut shaper = Shaper::new();
+        let mut scratch = ShapedBuffer::default();
+        let texts = ["a", "ab", "hello", "caf\u{e9}", "你好", "hello "];
+        for &text in &texts {
+            for trim in [text.len(), text.len().min(2)] {
+                let mut p = params(text);
+                p.source_offset = 4;
+                let split = shaper.measure_run_advance_split(p, trim, true, &mut scratch);
+                let unsplit = shaper.measure_run_advance(p, trim, &mut scratch);
+                assert_eq!(split, unsplit, "{text:?} trim={trim}");
+            }
+        }
+        let mut words = params("two words");
+        words.source_offset = 4;
+        assert!(shaper.cache_key_for(&words).is_none());
+        assert!(shaper.cache_key_for_inner(&words, false).is_none());
+        assert!(shaper.cache_key_for_inner(&words, true).is_some());
+        let mut empty = params("");
+        empty.source_offset = 4;
+        assert!(shaper.cache_key_for_inner(&empty, true).is_none());
+        let mut spaced = params("hi");
+        spaced.source_offset = 4;
+        spaced.letter_spacing = 0.5;
+        assert!(shaper.cache_key_for_inner(&spaced, true).is_none());
+    }
+
     #[test]
     fn measure_run_advance_matches_fallback_shaping() {
         let texts = [

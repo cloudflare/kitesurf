@@ -481,6 +481,14 @@ pub fn resolve_bidi_runs_known_ascii(
         });
         return;
     }
+    if base_rtl && !is_ascii && is_trivially_rtl(text) {
+        out.push(BidiRun {
+            start: 0,
+            end: saturating_u32(text.len()),
+            level: 1,
+        });
+        return;
+    }
     let base_level = if base_rtl { Level::rtl() } else { Level::ltr() };
     let bidi = BidiInfo::new(text, Some(base_level));
     runs_from_levels_into(&bidi.levels, text.len(), out);
@@ -497,6 +505,22 @@ fn is_trivially_ltr_known_ascii(text: &str, is_ascii: bool) -> bool {
         return true;
     }
     !text.chars().any(char_may_trigger_bidi)
+}
+
+/// True when every scalar is ASCII whitespace or a strong RTL letter.
+fn is_trivially_rtl(text: &str) -> bool {
+    text.chars().all(char_is_trivial_rtl)
+}
+
+/// Conservative subset of `{R, AL, WS, B, S}` for the base-RTL single-run path.
+fn char_is_trivial_rtl(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t' | '\n'
+            | '\u{05D0}'..='\u{05EA}'
+            | '\u{0621}'..='\u{063A}'
+            | '\u{0641}'..='\u{064A}'
+    )
 }
 
 /// Conservative superset of scalars whose bidi class can affect LTR resolution.
@@ -689,12 +713,12 @@ fn saturating_u32(value: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        ascii_line_breaks, char_may_trigger_bidi, collapse_whitespace, collapse_whitespace_into,
-        collapse_whitespace_into_ascii_flag, find_next_ascii_break_byte, find_next_ws_byte,
-        grapheme_boundaries, is_trivially_ltr, line_break_opportunities,
-        line_break_opportunities_known_ascii, next_tab_stop, resolve_bidi_runs,
-        resolve_bidi_runs_into, resolve_bidi_runs_known_ascii, visual_reorder_levels, BidiRun,
-        BreakOpportunity, WhiteSpaceMode,
+        ascii_line_breaks, char_is_trivial_rtl, char_may_trigger_bidi, collapse_whitespace,
+        collapse_whitespace_into, collapse_whitespace_into_ascii_flag, find_next_ascii_break_byte,
+        find_next_ws_byte, grapheme_boundaries, is_trivially_ltr, is_trivially_rtl,
+        line_break_opportunities, line_break_opportunities_known_ascii, next_tab_stop,
+        resolve_bidi_runs, resolve_bidi_runs_into, resolve_bidi_runs_known_ascii,
+        runs_from_levels_into, visual_reorder_levels, BidiRun, BreakOpportunity, WhiteSpaceMode,
     };
     use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 
@@ -924,6 +948,63 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "uncovered scalars: {missing:?}");
+    }
+
+    #[test]
+    fn char_is_trivial_rtl_stays_within_strong_rtl_and_whitespace_classes() {
+        for code in 0..=0x10FFFFu32 {
+            let Some(c) = char::from_u32(code) else {
+                continue;
+            };
+            if !char_is_trivial_rtl(c) {
+                continue;
+            }
+            assert!(
+                matches!(
+                    bidi_class(c),
+                    BidiClass::R | BidiClass::AL | BidiClass::WS | BidiClass::B | BidiClass::S
+                ),
+                "unexpected bidi class {:?} for {c:?}",
+                bidi_class(c)
+            );
+        }
+    }
+
+    #[test]
+    fn trivially_rtl_matches_bidi_info_runs() {
+        let reference = |text: &str| {
+            let bidi = BidiInfo::new(text, Some(Level::rtl()));
+            let mut runs = Vec::new();
+            runs_from_levels_into(&bidi.levels, text.len(), &mut runs);
+            runs
+        };
+        let samples = [
+            ("مرحبا بالعالم", true),
+            ("שלום עולם", true),
+            ("مرحبا שלום", true),
+            ("مرحبا\nשלום", true),
+            ("مرحبا 123", false),
+            ("مرحبا ١٢٣", false),
+            ("مرحبا ۱۲۳", false),
+            ("مرحبا hello", false),
+            ("مرحبا، عالم!", false),
+        ];
+        for (text, trivial) in samples {
+            assert_eq!(is_trivially_rtl(text), trivial, "{text:?}");
+            let expected = reference(text);
+            assert_eq!(resolve_bidi_runs(text, true), expected, "{text:?}");
+            let mut known = Vec::new();
+            resolve_bidi_runs_known_ascii(text, true, text.is_ascii(), &mut known);
+            assert_eq!(known, expected, "{text:?}");
+        }
+        for text in ["مرحبا بالعالم", "שלום עולם", "مرحبا שלום", "مرحبا\nשלום"]
+        {
+            assert_eq!(
+                resolve_bidi_runs(text, true),
+                vec![run(0, text.len() as u32, 1)],
+                "{text:?}"
+            );
+        }
     }
 
     #[test]
