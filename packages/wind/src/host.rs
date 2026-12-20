@@ -150,6 +150,28 @@ pub trait HostHooks<V = ()> {
         Err(unsupported_host_op())
     }
 
+    /// Calls a native host method in one crossing; `None` falls back to get+call.
+    fn host_call_method(
+        &mut self,
+        _vm: &mut V,
+        _h: HostHandle,
+        _recv: Value,
+        _key: Atom,
+        _args: &[Value],
+    ) -> Option<Result<Value, JsError>> {
+        None
+    }
+
+    /// Evaluates `lhs instanceof host_ctor`; `None` falls back to prototype walk.
+    fn host_instanceof(
+        &mut self,
+        _vm: &mut V,
+        _lhs: Value,
+        _h: HostHandle,
+    ) -> Option<Result<bool, JsError>> {
+        None
+    }
+
     /// Constructs a native host constructor.
     fn host_construct(
         &mut self,

@@ -11,6 +11,7 @@ workspace = true
 default = ["annex-b"]
 annex-b = []
 gc_zeal = []
+threaded-dispatch = []
 counters = []
 
 [dependencies]

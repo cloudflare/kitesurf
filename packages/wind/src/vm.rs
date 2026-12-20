@@ -6,6 +6,7 @@
 
 mod call;
 mod call_cold;
+pub(crate) use call_cold::construct_value as construct_value_inner;
 mod cold_ops;
 mod dispatch;
 mod dispatch_cold;
