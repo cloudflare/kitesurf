@@ -4,11 +4,14 @@
 
 //! ES module root compilation (imports, exports, top-level await).
 
+use smallvec::SmallVec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
-use crate::compiler::scope::{pattern_names, BindingKind};
-use crate::error::{JsError, Span};
+use crate::compiler::scope::{pattern_names, BindingKind, NameList};
+use crate::parser::PError as JsError;
+use crate::error::Span;
 use crate::parser::ast::*;
 use crate::value::Value;
 
@@ -140,9 +143,9 @@ impl<'a> Compiler<'a> {
                     VarKind::Const => BindingKind::Const,
                 };
                 for decl in self.arena.declarators(*range) {
-                    let mut names = Vec::new();
+                    let mut names = NameList::new();
                     pattern_names(self.arena, decl.pat, &mut names);
-                    for (atom, _) in names {
+                    for &(atom, _) in &names {
                         decls.push((atom, binding_kind));
                     }
                 }
@@ -217,13 +220,13 @@ impl<'a> Compiler<'a> {
                 if units.len() > 4096 {
                     return None;
                 }
-                Some(Folded::Str(units.to_vec()))
+                Some(Folded::Str(SmallVec::from_slice(units)))
             }
             ExprKind::Paren { inner } => self.fold_expr(*inner),
             ExprKind::Unary { op, arg } => self.fold_unary(*op, *arg),
             ExprKind::Binary { op, left, right } => {
-                let a = self.fold_expr(*left)?;
                 let b = self.fold_expr(*right)?;
+                let a = self.fold_expr(*left)?;
                 apply_binary_const(*op, &a, &b)
             }
             _ => None,
@@ -291,10 +294,9 @@ impl<'a> Compiler<'a> {
         flags: RegExpFlags,
         span: Span,
     ) -> Result<(), JsError> {
-        let pattern_units = self.strings.units(pattern).to_vec();
-        let pattern_id = self.heap.strings.intern_utf16(&pattern_units);
-        let flag_text = regexp_flag_text(flags);
-        let flag_units: Vec<u16> = flag_text.bytes().map(u16::from).collect();
+        let strings = self.strings;
+        let pattern_id = self.heap.strings.intern_utf16(strings.units(pattern));
+        let flag_units = regexp_flag_units(flags);
         let flag_id = self.heap.strings.intern_utf16(&flag_units);
         let pat_idx = self.intern_const(Value::from_string(pattern_id))?;
         let flag_idx = self.intern_const(Value::from_string(flag_id))?;
@@ -454,8 +456,14 @@ impl<'a> Compiler<'a> {
             .prop_key_atom(key)?
             .ok_or_else(|| JsError::new(crate::error::ErrorKind::InternalError, "computed key"))?;
         let mark = self.temp_mark();
-        let value_reg = self.alloc_temp(span)?;
-        self.compile_expr_to(value, value_reg)?;
+        let value_reg = match self.try_direct_local(value)? {
+            Some(reg) => reg,
+            None => {
+                let tmp = self.alloc_temp(span)?;
+                self.compile_expr_to(value, tmp)?;
+                tmp
+            }
+        };
         let result = match self.ic_slot(atom) {
             Some(slot) => {
                 self.emit_abc(Opcode::SetPropIc, obj, value_reg, slot, span);
@@ -513,8 +521,9 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let key_reg = self.alloc_temp(span)?;
-        let text = self.atoms.resolve(atom).unwrap_or("").to_owned();
-        let units: Vec<u16> = text.encode_utf16().collect();
+        let text = self.atoms.resolve(atom).unwrap_or("");
+        let mut units: SmallVec<[u16; 32]> = SmallVec::new();
+        units.extend(text.encode_utf16());
         let value = self.string_const_value(&units);
         self.emit_const_value(key_reg, value, span)?;
         self.emit_abc(Opcode::SetElem, obj, key_reg, value_reg, span);
@@ -538,14 +547,14 @@ impl<'a> Compiler<'a> {
             match part {
                 TemplatePart::Quasi(quasi) => {
                     let id = quasi.cooked.unwrap_or(quasi.raw);
-                    let units = self.strings.units(id).to_vec();
+                    let units = self.strings.units(id);
                     if first {
-                        self.emit_string_units(dst, &units, span)?;
+                        self.emit_string_units(dst, units, span)?;
                         first = false;
                     } else {
                         let mark = self.temp_mark();
                         let rhs = self.alloc_temp(span)?;
-                        self.emit_string_units(rhs, &units, span)?;
+                        self.emit_string_units(rhs, units, span)?;
                         self.emit_abc(Opcode::Add, dst, dst, rhs, span);
                         self.free_temps(mark);
                     }
@@ -616,8 +625,8 @@ impl<'a> Compiler<'a> {
         let quasi_count = quasi_ids.len();
         let quasi_base = self.alloc_temps(quasi_count as u16, span)?;
         for (i, &id) in quasi_ids.iter().enumerate() {
-            let units = self.strings.units(id).to_vec();
-            self.emit_string_units(quasi_base + i as u8, &units, span)?;
+            let units = self.strings.units(id);
+            self.emit_string_units(quasi_base + i as u8, units, span)?;
         }
         let payload = quasi_base as u32 | ((quasi_count as u32) << 8);
         self.emit_ext(ExtOp::NewArray, template_reg as u16, payload, span);
@@ -636,7 +645,7 @@ pub(crate) enum Folded {
     Bool(bool),
     Null,
     Undefined,
-    Str(Vec<u16>),
+    Str(SmallVec<[u16; 16]>),
 }
 
 fn to_int32(number: f64) -> i32 {
@@ -713,17 +722,17 @@ fn apply_binary_const(op: BinaryOp, left: &Folded, right: &Folded) -> Option<Fol
     Some(Folded::Number(value))
 }
 
-fn regexp_flag_text(flags: RegExpFlags) -> String {
-    let mut out = String::new();
+fn regexp_flag_units(flags: RegExpFlags) -> SmallVec<[u16; 8]> {
+    let mut out = SmallVec::new();
     let table = [
-        (RegExpFlags::HAS_INDICES, 'd'),
-        (RegExpFlags::GLOBAL, 'g'),
-        (RegExpFlags::IGNORE_CASE, 'i'),
-        (RegExpFlags::MULTILINE, 'm'),
-        (RegExpFlags::DOT_ALL, 's'),
-        (RegExpFlags::UNICODE, 'u'),
-        (RegExpFlags::UNICODE_SETS, 'v'),
-        (RegExpFlags::STICKY, 'y'),
+        (RegExpFlags::HAS_INDICES, u16::from(b'd')),
+        (RegExpFlags::GLOBAL, u16::from(b'g')),
+        (RegExpFlags::IGNORE_CASE, u16::from(b'i')),
+        (RegExpFlags::MULTILINE, u16::from(b'm')),
+        (RegExpFlags::DOT_ALL, u16::from(b's')),
+        (RegExpFlags::UNICODE, u16::from(b'u')),
+        (RegExpFlags::UNICODE_SETS, u16::from(b'v')),
+        (RegExpFlags::STICKY, u16::from(b'y')),
     ];
     for (bit, ch) in table {
         if flags.0 & bit != 0 {

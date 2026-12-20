@@ -7,68 +7,9 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
-use crate::error::{ErrorKind, JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::{ErrorKind, Span};
 use crate::parser::ast::*;
-
-enum ClassOp {
-    Method {
-        key: PropKey,
-        kind: MethodKind,
-        is_static: bool,
-        func: FnId,
-    },
-    Field {
-        key: PropKey,
-        value: ExprId,
-        is_static: bool,
-    },
-    StaticBlock {
-        body: Range,
-        span: Span,
-    },
-    Constructor(FnId),
-}
-
-fn collect_ops(arena: &AstArena, elems: Range) -> Vec<ClassOp> {
-    let mut ops = Vec::new();
-    for elem in arena.class_elems(elems) {
-        let op = match elem {
-            ClassElementAst::Method {
-                key,
-                kind,
-                is_static,
-                func,
-            } => {
-                if *kind == MethodKind::Constructor && !*is_static {
-                    ClassOp::Constructor(*func)
-                } else {
-                    ClassOp::Method {
-                        key: *key,
-                        kind: *kind,
-                        is_static: *is_static,
-                        func: *func,
-                    }
-                }
-            }
-            ClassElementAst::Field {
-                key,
-                value,
-                is_static,
-                ..
-            } => ClassOp::Field {
-                key: *key,
-                value: *value,
-                is_static: *is_static,
-            },
-            ClassElementAst::StaticBlock { body, span } => ClassOp::StaticBlock {
-                body: *body,
-                span: *span,
-            },
-        };
-        ops.push(op);
-    }
-    ops
-}
 
 impl<'a> Compiler<'a> {
     pub(crate) fn compile_class_into(
@@ -81,7 +22,6 @@ impl<'a> Compiler<'a> {
         let node = &self.arena.classes[class_id.0 as usize];
         let heritage = node.heritage;
         let elems = node.elems;
-        let ops = collect_ops(self.arena, elems);
         let derived = !heritage.is_none();
         let mark = self.temp_mark();
         let mut heritage_reg = 0xFFFFu16;
@@ -90,10 +30,19 @@ impl<'a> Compiler<'a> {
             self.compile_expr_to(heritage, reg)?;
             heritage_reg = u16::from(reg);
         }
-        let ctor_id = ops.iter().find_map(|op| match op {
-            ClassOp::Constructor(func) => Some(*func),
-            _ => None,
-        });
+        let ctor_id = self
+            .arena
+            .class_elems(elems)
+            .iter()
+            .find_map(|elem| match elem {
+                ClassElementAst::Method {
+                    kind: MethodKind::Constructor,
+                    is_static: false,
+                    func,
+                    ..
+                } => Some(*func),
+                _ => None,
+            });
         let mut ctor_flags = if derived {
             ChunkFlags::DERIVED_CTOR
         } else {
@@ -111,7 +60,7 @@ impl<'a> Compiler<'a> {
         self.emit_ext(ExtOp::CreateClass, dst as u16, payload, span);
         let proto_reg = self.alloc_temp(span)?;
         self.emit_class_prototype(proto_reg, dst, span)?;
-        let result = self.emit_class_ops(&ops, dst, proto_reg, span);
+        let result = self.emit_class_ops(elems, dst, proto_reg, span);
         self.free_temps(mark);
         result
     }
@@ -132,56 +81,57 @@ impl<'a> Compiler<'a> {
 
     fn emit_class_ops(
         &mut self,
-        ops: &[ClassOp],
+        elems: Range,
         class: u8,
         proto: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        for op in ops {
-            match op {
-                ClassOp::Constructor(_) => {}
-                ClassOp::Method {
+        let arena = self.arena;
+        for elem in arena.class_elems(elems) {
+            match elem {
+                ClassElementAst::Method {
                     key,
                     kind,
                     is_static,
                     func,
                 } => {
-                    let target = if *is_static { class } else { proto };
+                    if *kind == MethodKind::Constructor && !*is_static {
+                        continue;
+                    }
+                    let (key, kind, func, is_static) = (*key, *kind, *func, *is_static);
+                    let target = if is_static { class } else { proto };
                     let mark = self.temp_mark();
                     let value = self.alloc_temp(span)?;
-                    self.compile_closure_into(*func, value, span)?;
-                    let defined = self.define_member(target, *key, *kind, value, span);
+                    self.compile_closure_into(func, value, span)?;
+                    let defined = self.define_member(target, key, kind, value, span);
                     self.free_temps(mark);
                     defined?;
                 }
-                ClassOp::Field {
+                ClassElementAst::Field {
                     key,
                     value,
                     is_static,
+                    ..
                 } => {
                     if *is_static {
+                        let (key, value) = (*key, *value);
                         let mark = self.temp_mark();
                         let reg = self.alloc_temp(span)?;
                         if value.is_none() {
                             self.emit_undefined(reg, span);
                         } else {
-                            self.compile_expr_to(*value, reg)?;
+                            self.compile_expr_to(value, reg)?;
                         }
-                        let defined =
-                            self.define_member(class, *key, MethodKind::Method, reg, span);
+                        let defined = self.define_member(class, key, MethodKind::Method, reg, span);
                         self.free_temps(mark);
                         defined?;
                     }
                 }
-                ClassOp::StaticBlock {
-                    body,
-                    span: block_span,
-                } => {
-                    let stmts = self.arena.stmt_items(*body).to_vec();
-                    self.compile_statements(&stmts).map_err(|err| JsError {
-                        span: Some(*block_span),
-                        ..err
-                    })?;
+                ClassElementAst::StaticBlock { body, span } => {
+                    let (body, block_span) = (*body, *span);
+                    let stmts = arena.stmt_items(body);
+                    self.compile_statements(stmts)
+                        .map_err(|err| err.with_span(block_span))?;
                 }
             }
         }

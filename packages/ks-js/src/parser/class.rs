@@ -13,7 +13,8 @@ use super::lexer::{Kw, Punct, TokenKind};
 use super::stmt::{MethodOptions, ParamArity};
 use super::{Parser, ScopeEnter};
 use crate::atom::Atom;
-use crate::error::{JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::Span;
 
 #[derive(Clone, Copy)]
 struct PrivateEntry {
@@ -87,8 +88,11 @@ impl Parser<'_> {
         Ok(None)
     }
 
-    fn parse_class_elements(&mut self, derived: bool) -> Result<Vec<ClassElementAst>, JsError> {
-        let mut elems: Vec<ClassElementAst> = Vec::new();
+    fn parse_class_elements(
+        &mut self,
+        derived: bool,
+    ) -> Result<SmallVec<[ClassElementAst; 4]>, JsError> {
+        let mut elems: SmallVec<[ClassElementAst; 4]> = SmallVec::new();
         let mut state = ClassElementState {
             derived,
             has_constructor: false,
@@ -208,7 +212,7 @@ impl Parser<'_> {
     }
 
     fn parse_class_element_key(&mut self) -> Result<PropKey, JsError> {
-        let token = self.cur.clone();
+        let token = self.cur;
         if let TokenKind::PrivateIdent { has_escape } = token.kind {
             self.bump()?;
             let inner = Span::new(token.span.start + 1, token.span.end);
@@ -408,7 +412,7 @@ impl Parser<'_> {
                 self.cur.span,
             ));
         }
-        Ok(self.bump()?.span)
+        self.bump()
     }
 
     pub(crate) fn key_is_name(&self, key: PropKey, name: &str) -> bool {

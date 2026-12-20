@@ -23,6 +23,37 @@ use crate::error::{JsError, Span};
 use lexer::{Kw, Lexer, LexerState, Punct, Token, TokenKind};
 use smallvec::SmallVec;
 
+/// Compact parser error handle; boxed only on failure to keep Ok returns small.
+pub(crate) struct PError(Box<JsError>);
+
+impl PError {
+    #[inline]
+    pub(crate) fn syntax(message: impl Into<String>, span: Span) -> Self {
+        Self(Box::new(JsError::syntax(message, span)))
+    }
+
+    pub(crate) fn new(kind: crate::error::ErrorKind, message: impl Into<String>) -> Self {
+        Self(Box::new(JsError::new(kind, message)))
+    }
+
+    pub(crate) fn with_span(mut self, span: Span) -> Self {
+        self.0.span = Some(span);
+        self
+    }
+
+    pub(crate) fn into_inner(self) -> JsError {
+        *self.0
+    }
+}
+
+impl From<JsError> for PError {
+    fn from(error: JsError) -> Self {
+        Self(Box::new(error))
+    }
+}
+
+type PResult<T> = Result<T, PError>;
+
 /// Maximum parser recursion depth protecting the 1 MiB Wasm stack.
 pub const MAX_PARSE_DEPTH: u32 = 256;
 
@@ -57,6 +88,10 @@ pub(crate) struct SavedContext {
     labels: SmallVec<[(Atom, bool); 4]>,
     allow_in: bool,
     module_top_level: bool,
+    mentions_arguments: bool,
+    has_dynamic_env: bool,
+    has_var: bool,
+    inner_is_arrow: bool,
 }
 
 #[derive(Clone)]
@@ -71,6 +106,9 @@ pub(crate) struct Checkpoint {
     labels: SmallVec<[(Atom, bool); 4]>,
     allow_in: bool,
     module_top_level: bool,
+    mentions_arguments: bool,
+    has_dynamic_env: bool,
+    has_var: bool,
 }
 
 pub(crate) struct Parser<'a> {
@@ -87,16 +125,27 @@ pub(crate) struct Parser<'a> {
     pub(crate) allow_in: bool,
     pub(crate) depth: u32,
     pub(crate) labels: SmallVec<[(Atom, bool); 4]>,
+    pub(crate) mentions_arguments: bool,
+    pub(crate) has_dynamic_env: bool,
+    pub(crate) has_var: bool,
 }
 
 /// Parses a script with the given initial strictness.
 pub fn parse_script(source: &str, atoms: &mut AtomTable, strict: bool) -> Result<Program, JsError> {
+    parse_script_inner(source, atoms, strict).map_err(PError::into_inner)
+}
+
+fn parse_script_inner(source: &str, atoms: &mut AtomTable, strict: bool) -> PResult<Program> {
     let mut parser = Parser::new(source, atoms, strict, false)?;
     parser.parse_script_program()
 }
 
 /// Parses an ES module (always strict).
 pub fn parse_module(source: &str, atoms: &mut AtomTable) -> Result<Program, JsError> {
+    parse_module_inner(source, atoms).map_err(PError::into_inner)
+}
+
+fn parse_module_inner(source: &str, atoms: &mut AtomTable) -> PResult<Program> {
     let mut parser = Parser::new(source, atoms, true, true)?;
     parser.parse_module_program()
 }
@@ -109,6 +158,17 @@ pub fn parse_function_body(
     is_async: bool,
     is_generator: bool,
 ) -> Result<Program, JsError> {
+    parse_function_body_inner(source, atoms, strict, is_async, is_generator)
+        .map_err(PError::into_inner)
+}
+
+fn parse_function_body_inner(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    is_async: bool,
+    is_generator: bool,
+) -> PResult<Program> {
     let mut parser = Parser::new(source, atoms, strict, false)?;
     parser.enter_function_scope(ScopeEnter {
         strict,
@@ -139,13 +199,14 @@ impl<'a> Parser<'a> {
         atoms: &'a mut AtomTable,
         strict: bool,
         is_module: bool,
-    ) -> Result<Self, JsError> {
+    ) -> PResult<Self> {
         if source.len() > u32::MAX as usize {
-            return Err(JsError::syntax(
+            return Err(PError::syntax(
                 "Source exceeds maximum parser input size",
                 Span::new(0, 0),
             ));
         }
+        atoms.reserve(source.len() / 256);
         let mut lexer = Lexer::new(source);
         let cur = lexer.next_token()?;
         let ctx = FuncContext {
@@ -166,7 +227,7 @@ impl<'a> Parser<'a> {
             lexer,
             cur,
             prev_end: 0,
-            arena: AstArena::new(),
+            arena: AstArena::with_source_hint(source.len()),
             strict: strict || is_module,
             is_module,
             module_top_level: is_module,
@@ -174,10 +235,13 @@ impl<'a> Parser<'a> {
             allow_in: true,
             depth: 0,
             labels: SmallVec::new(),
+            mentions_arguments: false,
+            has_dynamic_env: false,
+            has_var: false,
         })
     }
 
-    fn parse_script_program(&mut self) -> Result<Program, JsError> {
+    fn parse_script_program(&mut self) -> PResult<Program> {
         let (stmts, _) = self.parse_statement_list(false)?;
         let body = self.arena.append_stmts(&stmts);
         let program = Program {
@@ -191,7 +255,7 @@ impl<'a> Parser<'a> {
         Ok(program)
     }
 
-    fn parse_module_program(&mut self) -> Result<Program, JsError> {
+    fn parse_module_program(&mut self) -> PResult<Program> {
         let items = self.parse_module_statement_list()?;
         let module_body = self.arena.append_module_items(&items);
         let program = Program {
@@ -212,7 +276,14 @@ impl<'a> Parser<'a> {
             labels: std::mem::take(&mut self.labels),
             allow_in: self.allow_in,
             module_top_level: self.module_top_level,
+            mentions_arguments: self.mentions_arguments,
+            has_dynamic_env: self.has_dynamic_env,
+            has_var: self.has_var,
+            inner_is_arrow: enter.is_arrow,
         };
+        self.mentions_arguments = false;
+        self.has_dynamic_env = false;
+        self.has_var = false;
         let outer_allow_await = self.ctx.allow_await;
         let outer_await_reserved = self.ctx.await_reserved;
         let outer_yield_reserved = self.ctx.yield_reserved || self.ctx.in_generator;
@@ -273,17 +344,22 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn restore_scope(&mut self, saved: SavedContext) {
+        let inner_mentions_arguments = self.mentions_arguments;
         self.strict = saved.strict;
         self.ctx = saved.ctx;
         self.labels = saved.labels;
         self.allow_in = saved.allow_in;
         self.module_top_level = saved.module_top_level;
+        self.mentions_arguments =
+            saved.mentions_arguments || (saved.inner_is_arrow && inner_mentions_arguments);
+        self.has_dynamic_env = saved.has_dynamic_env;
+        self.has_var = saved.has_var;
     }
 
     pub(crate) fn checkpoint(&mut self) -> Checkpoint {
         Checkpoint {
             lexer: self.lexer.state(),
-            cur: self.cur.clone(),
+            cur: self.cur,
             prev_end: self.prev_end,
             arena: self.arena.mark(),
             depth: self.depth,
@@ -292,6 +368,9 @@ impl<'a> Parser<'a> {
             labels: self.labels.clone(),
             allow_in: self.allow_in,
             module_top_level: self.module_top_level,
+            mentions_arguments: self.mentions_arguments,
+            has_dynamic_env: self.has_dynamic_env,
+            has_var: self.has_var,
         }
     }
 
@@ -306,14 +385,17 @@ impl<'a> Parser<'a> {
         self.labels = cp.labels;
         self.allow_in = cp.allow_in;
         self.module_top_level = cp.module_top_level;
+        self.mentions_arguments = cp.mentions_arguments;
+        self.has_dynamic_env = cp.has_dynamic_env;
+        self.has_var = cp.has_var;
     }
 
     #[inline]
-    pub(crate) fn bump(&mut self) -> Result<Token, JsError> {
-        let prev = self.cur.clone();
+    pub(crate) fn bump(&mut self) -> PResult<Span> {
+        let prev = self.cur;
         self.prev_end = prev.span.end;
-        self.cur = self.lexer.next_token()?;
-        Ok(prev)
+        self.lexer.next_token_into(&mut self.cur)?;
+        Ok(prev.span)
     }
 
     #[inline]
@@ -349,7 +431,8 @@ impl<'a> Parser<'a> {
         &self.source[start..end]
     }
 
-    pub(crate) fn eat_punct(&mut self, p: Punct) -> Result<bool, JsError> {
+    #[inline]
+    pub(crate) fn eat_punct(&mut self, p: Punct) -> PResult<bool> {
         if self.at_punct(p) {
             self.bump()?;
             return Ok(true);
@@ -357,17 +440,22 @@ impl<'a> Parser<'a> {
         Ok(false)
     }
 
-    pub(crate) fn expect_punct(&mut self, p: Punct) -> Result<Span, JsError> {
+    #[inline]
+    pub(crate) fn expect_punct(&mut self, p: Punct) -> PResult<Span> {
         if self.at_punct(p) {
-            return Ok(self.bump()?.span);
+            return self.bump();
         }
-        Err(JsError::syntax(
-            format!("Expected '{}'", punct_name(p)),
-            self.cur.span,
-        ))
+        Err(self.expected_punct_error(p))
     }
 
-    pub(crate) fn eat_kw(&mut self, k: Kw) -> Result<bool, JsError> {
+    #[cold]
+    #[inline(never)]
+    fn expected_punct_error(&self, p: Punct) -> PError {
+        PError::syntax(format!("Expected '{}'", punct_name(p)), self.cur.span)
+    }
+
+    #[inline]
+    pub(crate) fn eat_kw(&mut self, k: Kw) -> PResult<bool> {
         if self.at_kw(k) {
             self.bump()?;
             return Ok(true);
@@ -375,17 +463,21 @@ impl<'a> Parser<'a> {
         Ok(false)
     }
 
-    pub(crate) fn expect_kw(&mut self, k: Kw) -> Result<Span, JsError> {
+    #[inline]
+    pub(crate) fn expect_kw(&mut self, k: Kw) -> PResult<Span> {
         if self.at_kw(k) {
-            return Ok(self.bump()?.span);
+            return self.bump();
         }
-        Err(JsError::syntax(
-            format!("Expected '{}'", kw_name(k)),
-            self.cur.span,
-        ))
+        Err(self.expected_kw_error(k))
     }
 
-    pub(crate) fn eat_contextual(&mut self, name: &str) -> Result<bool, JsError> {
+    #[cold]
+    #[inline(never)]
+    fn expected_kw_error(&self, k: Kw) -> PError {
+        PError::syntax(format!("Expected '{}'", kw_name(k)), self.cur.span)
+    }
+
+    pub(crate) fn eat_contextual(&mut self, name: &str) -> PResult<bool> {
         if self.at_contextual(name) {
             self.bump()?;
             return Ok(true);
@@ -393,14 +485,14 @@ impl<'a> Parser<'a> {
         Ok(false)
     }
 
-    pub(crate) fn peek(&mut self) -> Result<Token, JsError> {
+    pub(crate) fn peek(&mut self) -> PResult<Token> {
         let state = self.lexer.state();
         let token = self.lexer.next_token();
         self.lexer.restore(state);
         token
     }
 
-    pub(crate) fn expect_semicolon(&mut self) -> Result<(), JsError> {
+    pub(crate) fn expect_semicolon(&mut self) -> PResult<()> {
         if self.at_punct(Punct::Semicolon) {
             self.bump()?;
             return Ok(());
@@ -408,14 +500,10 @@ impl<'a> Parser<'a> {
         if self.at_eof() || self.at_punct(Punct::RBrace) || self.cur.line_terminator_before {
             return Ok(());
         }
-        Err(JsError::syntax("Expected ';'", self.cur.span))
+        Err(PError::syntax("Expected ';'", self.cur.span))
     }
 
-    pub(crate) fn intern_ident_span(
-        &mut self,
-        span: Span,
-        has_escape: bool,
-    ) -> Result<Atom, JsError> {
+    pub(crate) fn intern_ident_span(&mut self, span: Span, has_escape: bool) -> PResult<Atom> {
         if !has_escape {
             return Ok(self.atoms.intern(self.slice(span)));
         }
@@ -435,16 +523,20 @@ impl<'a> Parser<'a> {
         self.atom_text(atom) == text
     }
 
-    pub(crate) fn push_depth(&mut self, span: Span) -> Result<(), JsError> {
+    #[inline]
+    pub(crate) fn push_depth(&mut self, span: Span) -> PResult<()> {
         self.depth += 1;
         if self.depth > MAX_PARSE_DEPTH {
             self.depth -= 1;
-            return Err(JsError::syntax(
-                "Maximum parser nesting depth exceeded",
-                span,
-            ));
+            return Err(self.depth_limit_error(span));
         }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn depth_limit_error(&self, span: Span) -> PError {
+        PError::syntax("Maximum parser nesting depth exceeded", span)
     }
 
     #[inline]

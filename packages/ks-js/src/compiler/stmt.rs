@@ -8,9 +8,10 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, FixupKind, PendingHandler};
 use crate::compiler::scope::{
-    collect_block_lexicals, first_ref_before, pattern_names, BindingKind, Resolved,
+    analyze_lexicals, collect_block_lexicals, pattern_names, BindingKind, NameList, Resolved,
 };
-use crate::error::{ErrorKind, JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::{ErrorKind, Span};
 use crate::parser::ast::*;
 
 struct BlockExit {
@@ -26,18 +27,22 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn enter_lexical_scope(&mut self, stmts: &[StmtId], span: Span) -> Result<BlockExit, JsError> {
+    fn enter_lexical_scope(
+        &mut self,
+        stmts: &[StmtId],
+        decls: &mut crate::compiler::scope::LexDecls,
+        span: Span,
+    ) -> Result<BlockExit, JsError> {
         let start = self.ctx().locals_next as u8;
         let scope_idx = self.push_scope_frame(start);
-        let decls = collect_block_lexicals(self.arena, stmts);
-        let mut resets = Vec::new();
-        for decl in decls {
-            let needs_tdz = decl.kind.is_lexical()
-                && decl.kind != BindingKind::Function
-                && first_ref_before(self.arena, stmts, decl.atom, decl.init_pos);
+        analyze_lexicals(self.arena, stmts, decls);
+        let mut resets: smallvec::SmallVec<[u8; 4]> = smallvec::SmallVec::new();
+        for &decl in decls.iter() {
+            let needs_tdz = decl.kind.is_lexical() && decl.kind != BindingKind::Function;
             let reg = self.alloc_hidden_local(span)?;
-            self.bind_local(decl.atom, decl.kind, reg, decl.init_pos, needs_tdz, false)?;
-            if needs_tdz {
+            let tdz = needs_tdz && decl.needs_tdz;
+            self.bind_local(decl.atom, decl.kind, reg, decl.init_pos, tdz, false)?;
+            if tdz {
                 resets.push(reg);
             }
         }
@@ -103,9 +108,14 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_block(&mut self, body: Range, span: Span) -> Result<(), JsError> {
-        let stmts = self.arena.stmt_items(body).to_vec();
-        let exit = self.enter_lexical_scope(&stmts, span)?;
-        let result = self.compile_statements(&stmts);
+        let arena = self.arena;
+        let stmts = arena.stmt_items(body);
+        let mut decls = collect_block_lexicals(arena, stmts);
+        if decls.is_empty() {
+            return self.compile_statements(stmts);
+        }
+        let exit = self.enter_lexical_scope(stmts, &mut decls, span)?;
+        let result = self.compile_statements(stmts);
         self.leave_lexical_scope(exit, span);
         result
     }
@@ -165,13 +175,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_var_decl(&mut self, kind: VarKind, decls: Range, span: Span) -> Result<(), JsError> {
-        let items: Vec<(PatId, ExprId)> = self
-            .arena
-            .declarators(decls)
-            .iter()
-            .map(|d| (d.pat, d.init))
-            .collect();
-        for (pat, init) in items {
+        let arena = self.arena;
+        for decl in arena.declarators(decls) {
+            let (pat, init) = (decl.pat, decl.init);
             if init.is_none() {
                 continue;
             }
@@ -340,9 +346,9 @@ impl<'a> Compiler<'a> {
             .map(|d| d.pat)
             .collect();
         for pat in pats {
-            let mut names = Vec::new();
+            let mut names = NameList::new();
             pattern_names(self.arena, pat, &mut names);
-            for (atom, _) in names {
+            for &(atom, _) in &names {
                 let reg = self.alloc_hidden_local(span)?;
                 self.bind_local(atom, BindingKind::Let, reg, 0, false, false)?;
             }
@@ -577,10 +583,11 @@ impl<'a> Compiler<'a> {
         let fallthrough_label = default_label.unwrap_or(end);
         self.emit_jmp_label(fallthrough_label, span);
         self.ctx_mut().break_stack.push((None, end, usize::MAX));
+        let arena = self.arena;
         for (index, (_, consequent)) in case_items.iter().enumerate() {
             self.bind_label(labels[index]);
-            let stmts = self.arena.stmt_items(*consequent).to_vec();
-            if let Err(err) = self.compile_statements(&stmts) {
+            let stmts = arena.stmt_items(*consequent);
+            if let Err(err) = self.compile_statements(stmts) {
                 self.ctx_mut().break_stack.pop();
                 return Err(err);
             }
@@ -665,9 +672,9 @@ impl<'a> Compiler<'a> {
         if let PatKind::Ident(atom) = node.kind {
             self.bind_local(atom, BindingKind::Catch, catch_reg, 0, false, false)?;
         } else if !pat.is_none() {
-            let mut names = Vec::new();
+            let mut names = NameList::new();
             pattern_names(self.arena, pat, &mut names);
-            for (atom, _) in names {
+            for &(atom, _) in &names {
                 let reg = self.alloc_hidden_local(span)?;
                 self.bind_local(atom, BindingKind::Catch, reg, 0, false, false)?;
             }
@@ -693,12 +700,20 @@ impl<'a> Compiler<'a> {
 
     fn compile_return(&mut self, arg: ExprId, span: Span) -> Result<(), JsError> {
         let mark = self.temp_mark();
-        let reg = self.alloc_temp(span)?;
         if arg.is_none() {
+            let reg = self.alloc_temp(span)?;
             self.emit_undefined(reg, span);
-        } else {
-            self.compile_expr_to(arg, reg)?;
+            self.emit_abx(Opcode::Return, reg, 0, span);
+            self.free_temps(mark);
+            return Ok(());
         }
+        if let Some(reg) = self.try_direct_local(arg)? {
+            self.emit_abx(Opcode::Return, reg, 0, span);
+            self.free_temps(mark);
+            return Ok(());
+        }
+        let reg = self.alloc_temp(span)?;
+        self.compile_expr_to(arg, reg)?;
         self.emit_abx(Opcode::Return, reg, 0, span);
         self.free_temps(mark);
         Ok(())
@@ -788,10 +803,7 @@ impl<'a> Compiler<'a> {
             } => self.compile_for_of(left, *right, *body, Some(label), node.span),
             _ => Ok(()),
         }
-        .map_err(|err| JsError {
-            span: Some(span),
-            ..err
-        })
+        .map_err(|err| err.with_span(span))
     }
 
     fn compile_class_decl(&mut self, class: ClassId, span: Span) -> Result<(), JsError> {

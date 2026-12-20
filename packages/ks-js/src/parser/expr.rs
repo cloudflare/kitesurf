@@ -14,7 +14,8 @@ pub(crate) use object::ParsedKey;
 use super::ast::{AssignOp, BinaryOp, ExprId, ExprKind, LogicalOp, UnaryOp, UpdateOp};
 use super::lexer::{Kw, Punct, TokenKind};
 use super::Parser;
-use crate::error::{JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::Span;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LogicalMask {
@@ -51,7 +52,24 @@ impl Parser<'_> {
     }
 
     fn parse_assignment_expression_inner(&mut self) -> Result<ExprId, JsError> {
-        if let Some(arrow) = self.try_parse_arrow()? {
+        let span = self.cur.span;
+        let ident_candidate = matches!(self.cur.kind, TokenKind::Ident { .. }) && {
+            let next_byte = self.lexer.bytes.get(span.end as usize).copied();
+            let maybe_arrow = matches!(
+                next_byte,
+                None | Some(b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'=' | b'\\')
+            ) || next_byte.is_some_and(|b| b >= 0x80);
+            let potential = maybe_arrow
+                && arrow::after_ident_arrow_possible(self.lexer.bytes, span.end as usize)
+                    .unwrap_or(true);
+            potential
+                || (span.end - span.start == 5
+                    && self.lexer.bytes.get(span.start as usize) == Some(&b'a')
+                    && self.at_contextual("async"))
+        };
+        if (ident_candidate || self.at_punct(Punct::LParen))
+            && let Some(arrow) = self.try_parse_arrow()?
+        {
             return Ok(arrow);
         }
         if self.ctx.in_generator && self.at_contextual("yield") {
@@ -82,7 +100,7 @@ impl Parser<'_> {
 
     fn parse_yield_expression(&mut self) -> Result<ExprId, JsError> {
         let start_tok = self.bump()?;
-        let start = start_tok.span.start;
+        let start = start_tok.start;
         let mut delegate = false;
         let mut arg = ExprId::NONE;
         if !self.cur.line_terminator_before {
@@ -95,7 +113,7 @@ impl Parser<'_> {
             }
         }
         let end = if arg.is_none() {
-            start_tok.span.end
+            start_tok.end
         } else {
             self.arena.expr(arg).span.end
         };
@@ -331,7 +349,7 @@ impl Parser<'_> {
                     };
                     self.check_simple_assign_target(expr)?;
                     let end_tok = self.bump()?;
-                    let span = Span::new(self.arena.expr(expr).span.start, end_tok.span.end);
+                    let span = Span::new(self.arena.expr(expr).span.start, end_tok.end);
                     return Ok(self.arena.push_expr(
                         ExprKind::Update {
                             op,

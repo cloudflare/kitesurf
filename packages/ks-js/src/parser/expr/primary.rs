@@ -10,7 +10,8 @@ use super::super::ast::{ArrayElem, ExprId, ExprKind, TemplatePart};
 use super::super::lexer::{decode_string, decode_template_quasi, Kw, LexerState, Punct, TokenKind};
 use super::super::stmt::FunctionMode;
 use super::super::{Parser, Range};
-use crate::error::{JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::Span;
 
 impl Parser<'_> {
     pub(crate) fn parse_primary_expression(&mut self) -> Result<ExprId, JsError> {
@@ -30,19 +31,19 @@ impl Parser<'_> {
                 self.parse_regexp_literal()
             }
             TokenKind::Keyword(Kw::True) => {
-                let span = self.bump()?.span;
+                let span = self.bump()?;
                 Ok(self.arena.push_expr(ExprKind::Boolean(true), span))
             }
             TokenKind::Keyword(Kw::False) => {
-                let span = self.bump()?.span;
+                let span = self.bump()?;
                 Ok(self.arena.push_expr(ExprKind::Boolean(false), span))
             }
             TokenKind::Keyword(Kw::Null) => {
-                let span = self.bump()?.span;
+                let span = self.bump()?;
                 Ok(self.arena.push_expr(ExprKind::Null, span))
             }
             TokenKind::Keyword(Kw::This) => {
-                let span = self.bump()?.span;
+                let span = self.bump()?;
                 Ok(self.arena.push_expr(ExprKind::This, span))
             }
             TokenKind::Keyword(Kw::Super) => self.parse_super_expression(),
@@ -70,7 +71,11 @@ impl Parser<'_> {
     }
 
     fn parse_identifier_or_async_function(&mut self, start: u32) -> Result<ExprId, JsError> {
-        if self.at_contextual("async") {
+        let span = self.cur.span;
+        if span.end - span.start == 5
+            && self.lexer.bytes.get(start as usize) == Some(&b'a')
+            && self.at_contextual("async")
+        {
             let next = self.peek()?;
             if matches!(next.kind, TokenKind::Keyword(Kw::Function)) && !next.line_terminator_before
             {
@@ -80,31 +85,29 @@ impl Parser<'_> {
                 return Ok(self.arena.push_expr(ExprKind::Function(func), span));
             }
         }
-        let token = self.cur.clone();
+        let token = self.cur;
         let has_escape = match token.kind {
             TokenKind::Ident { has_escape } => has_escape,
             _ => false,
         };
         self.bump()?;
         let atom = self.intern_ident_span(token.span, has_escape)?;
-        self.check_identifier_reference(atom, token.span)?;
+        self.check_identifier_reference(atom, token.span, has_escape)?;
         Ok(self.arena.expr_ident(atom, token.span))
     }
 
     fn parse_private_name_expression(&mut self, has_escape: bool) -> Result<ExprId, JsError> {
-        let token = self.bump()?;
-        let inner_span = Span::new(token.span.start + 1, token.span.end);
+        let span = self.bump()?;
+        let inner_span = Span::new(span.start + 1, span.end);
         let atom = if has_escape {
             self.intern_ident_span(inner_span, true)?
         } else {
             self.atoms.intern(self.slice(inner_span))
         };
         if !(self.at_kw(Kw::In) && self.allow_in) {
-            return Err(JsError::syntax("Unexpected private identifier", token.span));
+            return Err(JsError::syntax("Unexpected private identifier", span));
         }
-        Ok(self
-            .arena
-            .push_expr(ExprKind::PrivateName(atom), token.span))
+        Ok(self.arena.push_expr(ExprKind::PrivateName(atom), span))
     }
 
     fn parse_super_expression(&mut self) -> Result<ExprId, JsError> {
@@ -114,12 +117,13 @@ impl Parser<'_> {
                 self.cur.span,
             ));
         }
-        let token = self.bump()?;
-        Ok(self.arena.push_expr(ExprKind::Super, token.span))
+        let span = self.bump()?;
+        Ok(self.arena.push_expr(ExprKind::Super, span))
     }
 
     fn parse_number_literal(&mut self) -> Result<ExprId, JsError> {
-        let token = self.bump()?;
+        let token = self.cur;
+        self.bump()?;
         match token.kind {
             TokenKind::Number {
                 value,
@@ -138,8 +142,8 @@ impl Parser<'_> {
     }
 
     fn parse_bigint_literal(&mut self) -> Result<ExprId, JsError> {
-        let token = self.bump()?;
-        let text = self.slice(token.span);
+        let span = self.bump()?;
+        let text = self.slice(span);
         let digits = &text[..text.len().saturating_sub(1)];
         let mut clean: SmallVec<[u8; 32]> = SmallVec::new();
         for b in digits.bytes() {
@@ -149,11 +153,11 @@ impl Parser<'_> {
         }
         let clean_str = std::str::from_utf8(&clean).unwrap_or("0");
         let id = self.arena.intern_str(clean_str);
-        Ok(self.arena.push_expr(ExprKind::BigInt(id), token.span))
+        Ok(self.arena.push_expr(ExprKind::BigInt(id), span))
     }
 
     pub(crate) fn parse_string_token(&mut self) -> Result<(crate::parser::StrId, Span), JsError> {
-        let token = self.cur.clone();
+        let token = self.cur;
         if !matches!(token.kind, TokenKind::String) {
             return Err(JsError::syntax("Expected string literal", token.span));
         }
@@ -167,7 +171,8 @@ impl Parser<'_> {
         self.lexer.restore(LexerState { pos: start });
         let token = self.lexer.lex_regexp()?;
         self.cur = token;
-        let consumed = self.bump()?;
+        let consumed = self.cur;
+        self.bump()?;
         let TokenKind::RegExp { flags, pattern_end } = consumed.kind else {
             return Err(JsError::syntax(
                 "Invalid regular expression literal",
@@ -195,7 +200,7 @@ impl Parser<'_> {
 
     fn parse_array_literal(&mut self) -> Result<ExprId, JsError> {
         let start = self.expect_punct(Punct::LBracket)?.start;
-        let mut elems: Vec<ArrayElem> = Vec::new();
+        let mut elems: SmallVec<[ArrayElem; 8]> = SmallVec::new();
         while !self.at_punct(Punct::RBracket) {
             if self.at_punct(Punct::Comma) {
                 self.bump()?;
@@ -222,30 +227,29 @@ impl Parser<'_> {
         let ellipsis = self.bump()?;
         let arg = self.parse_assignment_expression()?;
         let end = self.arena.expr(arg).span.end;
-        Ok(self.arena.push_expr(
-            ExprKind::Spread { arg },
-            Span::new(ellipsis.span.start, end),
-        ))
+        Ok(self
+            .arena
+            .push_expr(ExprKind::Spread { arg }, Span::new(ellipsis.start, end)))
     }
 
     pub(crate) fn parse_template_literal(
         &mut self,
         tagged: bool,
     ) -> Result<(Range, Span), JsError> {
-        let first = self.cur.clone();
+        let first = self.cur;
         let literal_start = first.span.start.saturating_sub(1);
         if matches!(first.kind, TokenKind::TemplateNoSub) {
             self.bump()?;
             let quasi = decode_template_quasi(&mut self.arena, self.source, first.span, tagged)?;
             let range = self
                 .arena
-                .append_template_parts(vec![TemplatePart::Quasi(quasi)]);
+                .append_template_parts([TemplatePart::Quasi(quasi)]);
             let end = first.span.end + 1;
             return Ok((range, Span::new(literal_start, end)));
         }
         let head = self.bump()?;
-        let mut parts: Vec<TemplatePart> = Vec::new();
-        let quasi = decode_template_quasi(&mut self.arena, self.source, head.span, tagged)?;
+        let mut parts: SmallVec<[TemplatePart; 4]> = SmallVec::new();
+        let quasi = decode_template_quasi(&mut self.arena, self.source, head, tagged)?;
         parts.push(TemplatePart::Quasi(quasi));
         loop {
             let expr = self.parse_expression()?;
@@ -256,12 +260,12 @@ impl Parser<'_> {
                     self.cur.span,
                 ));
             }
-            let brace = self.cur.clone();
+            let brace = self.cur;
             let cont = self
                 .lexer
                 .lex_template_continuation(brace.span.end as usize)?;
             self.prev_end = brace.span.end;
-            self.cur = cont.clone();
+            self.cur = cont;
             let quasi = decode_template_quasi(&mut self.arena, self.source, cont.span, tagged)?;
             parts.push(TemplatePart::Quasi(quasi));
             match cont.kind {
@@ -285,14 +289,14 @@ impl Parser<'_> {
     }
 
     fn parse_import_expression(&mut self) -> Result<ExprId, JsError> {
-        let import_tok = self.bump()?;
+        let import_span = self.bump()?;
         if self.at_punct(Punct::Dot) {
             self.bump()?;
             if !self.at_contextual("meta") {
                 return Err(JsError::syntax("Expected 'meta'", self.cur.span));
             }
-            let meta_tok = self.bump()?;
-            let span = Span::new(import_tok.span.start, meta_tok.span.end);
+            let meta_span = self.bump()?;
+            let span = Span::new(import_span.start, meta_span.end);
             if !self.is_module {
                 return Err(JsError::syntax(
                     "Cannot use 'import.meta' outside a module",
@@ -306,12 +310,9 @@ impl Parser<'_> {
                 .push_expr(ExprKind::MetaProperty { meta, property }, span));
         }
         if !self.at_punct(Punct::LParen) {
-            return Err(JsError::syntax(
-                "Unexpected token 'import'",
-                import_tok.span,
-            ));
+            return Err(JsError::syntax("Unexpected token 'import'", import_span));
         }
-        let lparen = self.bump()?;
+        self.bump()?;
         let mut args: SmallVec<[ExprId; 2]> = SmallVec::new();
         if self.at_punct(Punct::RParen) {
             return Err(JsError::syntax("Unexpected token ')'", self.cur.span));
@@ -323,10 +324,9 @@ impl Parser<'_> {
         }
         let rparen = self.expect_punct(Punct::RParen)?;
         let range = self.arena.append_exprs(&args);
-        let _ = lparen;
         Ok(self.arena.push_expr(
             ExprKind::ImportCall { args: range },
-            Span::new(import_tok.span.start, rparen.end),
+            Span::new(import_span.start, rparen.end),
         ))
     }
 

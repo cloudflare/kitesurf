@@ -8,7 +8,8 @@ use smallvec::SmallVec;
 
 use super::ident::is_ident_start_char;
 use super::{is_line_terminator_char, Lexer, Token, TokenKind};
-use crate::error::{JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::Span;
 use crate::parser::ast::RegExpFlags;
 
 #[derive(Clone, Copy)]
@@ -144,6 +145,13 @@ pub(super) fn lex_number(lexer: &mut Lexer, start: usize) -> Result<TokenKind, J
 }
 
 fn parse_decimal_slice(slice: &[u8], start: usize) -> Result<f64, JsError> {
+    if !slice.is_empty() && slice.len() <= 15 && slice.iter().all(u8::is_ascii_digit) {
+        let mut value: u64 = 0;
+        for &b in slice {
+            value = value * 10 + u64::from(b - b'0');
+        }
+        return Ok(value as f64);
+    }
     let mut clean: SmallVec<[u8; 64]> = SmallVec::new();
     for &b in slice {
         if b != b'_' {

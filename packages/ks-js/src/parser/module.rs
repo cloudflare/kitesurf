@@ -14,7 +14,8 @@ use super::lexer::{Kw, Punct, TokenKind};
 use super::stmt::FunctionMode;
 use super::Parser;
 use crate::atom::Atom;
-use crate::error::{JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::Span;
 
 impl Parser<'_> {
     pub(crate) fn parse_module_statement_list(
@@ -126,7 +127,8 @@ impl Parser<'_> {
                         import_span,
                     ));
                 }
-                self.check_binding_identifier(atom, import_span, true)?;
+                let has_escape = self.slice(import_span).as_bytes().contains(&b'\\');
+                self.check_binding_identifier(atom, import_span, true, has_escape)?;
                 names.push((atom, import_span));
                 atom
             };
@@ -184,7 +186,7 @@ impl Parser<'_> {
     }
 
     fn parse_module_export_name(&mut self) -> Result<(ModuleExportName, Span, bool), JsError> {
-        let token = self.cur.clone();
+        let token = self.cur;
         match token.kind {
             TokenKind::String => {
                 let (id, span) = self.parse_string_token()?;
@@ -381,6 +383,6 @@ impl Parser<'_> {
                 self.cur.span,
             ));
         }
-        Ok(self.bump()?.span)
+        self.bump()
     }
 }

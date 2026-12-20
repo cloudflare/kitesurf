@@ -10,7 +10,8 @@ use smallvec::SmallVec;
 use super::ident::{hex_val, parse_unicode_escape_cp};
 use super::swar::{find_ls_ps, swar_string_stop_len, swar_template_stop_len};
 use super::{is_line_terminator_char, Lexer, Token, TokenKind};
-use crate::error::{JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::Span;
 use crate::parser::ast::{AstArena, StrId, TemplateQuasi};
 
 const LONG_SCAN: usize = 32;

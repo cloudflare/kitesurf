@@ -10,8 +10,28 @@ mod strings;
 mod swar;
 
 use memchr::{memchr2, memmem};
-use crate::error::{JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::Span;
 use crate::parser::ast::RegExpFlags;
+
+const fn trivia_lut() -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        table[i] = match b {
+            b' ' | b'\t' | 0x0B | 0x0C => 1,
+            b'\n' | b'\r' => 3,
+            b'/' | b'<' | b'-' | b'#' => 4,
+            _ if b >= 0x80 => 4,
+            _ => 0,
+        };
+        i += 1;
+    }
+    table
+}
+
+static TRIVIA_START: [u8; 256] = trivia_lut();
 
 pub(crate) use ident::decode_identifier;
 pub(crate) use strings::{decode_string, decode_template_quasi};
@@ -148,7 +168,7 @@ pub enum TokenKind {
 }
 
 /// Token with source span and automatic-semicolon-insertion flag.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
@@ -190,94 +210,309 @@ impl<'a> Lexer<'a> {
         self.pos = state.pos;
     }
 
-    /// Lexes the next token, skipping whitespace and comments first.
-    pub fn next_token(&mut self) -> Result<Token, JsError> {
-        let line_terminator_before = self.skip_trivia()?;
-        let start = self.pos as usize;
-        if start >= self.bytes.len() {
-            return Ok(Token {
-                kind: TokenKind::Eof,
-                span: Span::new(self.pos, self.pos),
-                line_terminator_before,
-            });
-        }
-        let kind = self.lex_token(start)?;
-        let end = self.pos;
+    /// Lexes the next token into `out`, skipping whitespace and comments first.
+    pub(crate) fn next_token_into(&mut self, out: &mut Token) -> Result<(), JsError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos as usize;
+        let mut line_terminator_before = false;
+        let b = loop {
+            if pos >= len {
+                self.pos = len as u32;
+                out.kind = TokenKind::Eof;
+                out.span = Span::new(self.pos, self.pos);
+                out.line_terminator_before = line_terminator_before;
+                return Ok(());
+            }
+            let cur = bytes[pos];
+            if cur == b' ' {
+                pos += 1;
+                continue;
+            }
+            if cur == b'\n' {
+                line_terminator_before = true;
+                pos += 1;
+                continue;
+            }
+            let f = TRIVIA_START[cur as usize];
+            if f == 0 {
+                break cur;
+            }
+            if f == 1 {
+                pos += 1;
+                continue;
+            }
+            if f == 3 {
+                line_terminator_before = true;
+                if cur == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+                continue;
+            }
+            if !self.starts_comment_or_unicode(pos, cur, line_terminator_before) {
+                break cur;
+            }
+            let before = pos;
+            self.pos = pos as u32;
+            self.skip_trivia_slow(&mut line_terminator_before)?;
+            pos = self.pos as usize;
+            if pos == before {
+                break cur;
+            }
+        };
+        let start = pos;
+        let kind = if ident::is_ascii_ident_start(b) {
+            let mut end = start + 1;
+            end += ident::ascii_ident_len(&bytes[end..]);
+            if bytes.get(end).is_some_and(|&c| c == b'\\' || c >= 0x80) {
+                self.pos = start as u32;
+                let kind = self.lex_token_slow(start)?;
+                pos = self.pos as usize;
+                kind
+            } else {
+                pos = end;
+                match ident::keyword_tag(&bytes[start..end]) {
+                    Some(kw) => TokenKind::Keyword(kw),
+                    None => TokenKind::Ident { has_escape: false },
+                }
+            }
+        } else {
+            let next = bytes.get(start + 1).copied();
+            macro_rules! slow {
+                () => {{
+                    self.pos = start as u32;
+                    let kind = self.lex_token_slow(start)?;
+                    pos = self.pos as usize;
+                    kind
+                }};
+            }
+            macro_rules! punct1 {
+                ($p:expr) => {{
+                    pos = start + 1;
+                    TokenKind::Punct($p)
+                }};
+            }
+            match b {
+                b'{' => punct1!(Punct::LBrace),
+                b'}' => punct1!(Punct::RBrace),
+                b'(' => punct1!(Punct::LParen),
+                b')' => punct1!(Punct::RParen),
+                b'[' => punct1!(Punct::LBracket),
+                b']' => punct1!(Punct::RBracket),
+                b';' => punct1!(Punct::Semicolon),
+                b',' => punct1!(Punct::Comma),
+                b':' => punct1!(Punct::Colon),
+                b'~' => punct1!(Punct::Tilde),
+                b'.' => {
+                    if matches!(next, Some(b'.') | Some(b'0'..=b'9')) {
+                        slow!()
+                    } else {
+                        punct1!(Punct::Dot)
+                    }
+                }
+                b'=' => {
+                    if matches!(next, Some(b'=') | Some(b'>')) {
+                        slow!()
+                    } else {
+                        punct1!(Punct::Assign)
+                    }
+                }
+                b'+' => {
+                    if matches!(next, Some(b'+') | Some(b'=')) {
+                        slow!()
+                    } else {
+                        punct1!(Punct::Plus)
+                    }
+                }
+                b'-' => {
+                    if matches!(next, Some(b'-') | Some(b'=')) {
+                        slow!()
+                    } else {
+                        punct1!(Punct::Minus)
+                    }
+                }
+                b'*' => {
+                    if matches!(next, Some(b'*') | Some(b'=')) {
+                        slow!()
+                    } else {
+                        punct1!(Punct::Star)
+                    }
+                }
+                b'/' => {
+                    if matches!(next, Some(b'/') | Some(b'*') | Some(b'=')) {
+                        slow!()
+                    } else {
+                        punct1!(Punct::Slash)
+                    }
+                }
+                b'%' => {
+                    if next == Some(b'=') {
+                        slow!()
+                    } else {
+                        punct1!(Punct::Percent)
+                    }
+                }
+                b'!' => {
+                    if next == Some(b'=') {
+                        slow!()
+                    } else {
+                        punct1!(Punct::Not)
+                    }
+                }
+                b'<' => {
+                    if matches!(next, Some(b'<') | Some(b'=')) {
+                        slow!()
+                    } else {
+                        punct1!(Punct::Lt)
+                    }
+                }
+                b'>' => {
+                    if matches!(next, Some(b'>') | Some(b'=')) {
+                        slow!()
+                    } else {
+                        punct1!(Punct::Gt)
+                    }
+                }
+                b'&' => {
+                    if matches!(next, Some(b'&') | Some(b'=')) {
+                        slow!()
+                    } else {
+                        punct1!(Punct::BitAnd)
+                    }
+                }
+                b'|' => {
+                    if matches!(next, Some(b'|') | Some(b'=')) {
+                        slow!()
+                    } else {
+                        punct1!(Punct::BitOr)
+                    }
+                }
+                b'^' => {
+                    if next == Some(b'=') {
+                        slow!()
+                    } else {
+                        punct1!(Punct::BitXor)
+                    }
+                }
+                _ => slow!(),
+            }
+        };
+        self.pos = pos as u32;
+        let end = pos as u32;
         let span = match kind {
             TokenKind::TemplateNoSub => Span::new(start as u32 + 1, end.saturating_sub(1)),
             TokenKind::TemplateHead => Span::new(start as u32 + 1, end.saturating_sub(2)),
             _ => Span::new(start as u32, end),
         };
-        Ok(Token {
-            kind,
-            span,
-            line_terminator_before,
-        })
+        out.kind = kind;
+        out.span = span;
+        out.line_terminator_before = line_terminator_before;
+        Ok(())
     }
 
-    fn skip_trivia(&mut self) -> Result<bool, JsError> {
-        let mut had_line_term = false;
-        while let Some(&b) = self.bytes.get(self.pos as usize) {
-            match b {
-                b' ' | b'\t' | 0x0B | 0x0C => self.pos += 1,
-                b'\n' => {
-                    had_line_term = true;
-                    self.pos += 1;
-                }
-                b'\r' => {
-                    had_line_term = true;
-                    self.pos += 1;
-                    if self.bytes.get(self.pos as usize) == Some(&b'\n') {
-                        self.pos += 1;
+    /// Lexes the next token, skipping whitespace and comments first.
+    pub fn next_token(&mut self) -> Result<Token, JsError> {
+        let mut token = Token {
+            kind: TokenKind::Eof,
+            span: Span::default(),
+            line_terminator_before: false,
+        };
+        self.next_token_into(&mut token)?;
+        Ok(token)
+    }
+
+    #[inline]
+    fn starts_comment_or_unicode(&self, pos: usize, b: u8, had_line_term: bool) -> bool {
+        let bytes = self.bytes;
+        match b {
+            b'/' => matches!(bytes.get(pos + 1), Some(b'/') | Some(b'*')),
+            b'<' => {
+                cfg!(feature = "annex-b")
+                    && bytes.get(pos + 1) == Some(&b'!')
+                    && bytes.get(pos..pos + 4) == Some(b"<!--")
+            }
+            b'-' => {
+                cfg!(feature = "annex-b")
+                    && (had_line_term || pos == 0)
+                    && bytes.get(pos + 1) == Some(&b'-')
+                    && bytes.get(pos..pos + 3) == Some(b"-->")
+            }
+            b'#' => {
+                (pos == 0 || (pos == 3 && bytes.starts_with(&[0xEF, 0xBB, 0xBF])))
+                    && bytes.get(pos + 1) == Some(&b'!')
+            }
+            _ => b >= 0x80,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_trivia_slow(&mut self, had_line_term: &mut bool) -> Result<(), JsError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos as usize;
+        loop {
+            while pos < len {
+                let f = TRIVIA_START[bytes[pos] as usize];
+                if f == 1 {
+                    pos += 1;
+                } else if f == 3 {
+                    *had_line_term = true;
+                    if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                        pos += 2;
+                    } else {
+                        pos += 1;
                     }
+                } else {
+                    break;
                 }
-                b'/' if self.bytes.get(self.pos as usize + 1) == Some(&b'/') => {
-                    let p = self.pos as usize + 2;
-                    self.pos = scan_line_comment(self.bytes, p) as u32;
+            }
+            let Some(&b) = bytes.get(pos) else {
+                break;
+            };
+            match b {
+                b'/' if bytes.get(pos + 1) == Some(&b'/') => {
+                    pos = scan_line_comment(bytes, pos + 2);
                 }
-                b'/' if self.bytes.get(self.pos as usize + 1) == Some(&b'*') => {
-                    self.skip_block_comment(&mut had_line_term)?;
+                b'/' if bytes.get(pos + 1) == Some(&b'*') => {
+                    self.pos = pos as u32;
+                    self.skip_block_comment(had_line_term)?;
+                    pos = self.pos as usize;
                 }
-                b'<' if cfg!(feature = "annex-b") && self.at_html_open() => {
-                    self.pos += 4;
-                    self.pos = scan_line_comment(self.bytes, self.pos as usize) as u32;
+                b'<' if cfg!(feature = "annex-b")
+                    && bytes.get(pos + 1) == Some(&b'!')
+                    && bytes.get(pos..pos + 4) == Some(b"<!--") =>
+                {
+                    pos = scan_line_comment(bytes, pos + 4);
                 }
                 b'-' if cfg!(feature = "annex-b")
-                    && (had_line_term || self.pos == 0)
-                    && self.at_html_close() =>
+                    && (*had_line_term || pos == 0)
+                    && bytes.get(pos + 1) == Some(&b'-')
+                    && bytes.get(pos..pos + 3) == Some(b"-->") =>
                 {
-                    self.pos += 3;
-                    self.pos = scan_line_comment(self.bytes, self.pos as usize) as u32;
+                    pos = scan_line_comment(bytes, pos + 3);
                 }
-                b'#' if self.at_hashbang_start()
-                    && self.bytes.get(self.pos as usize + 1) == Some(&b'!') =>
+                b'#' if (pos == 0 || (pos == 3 && bytes.starts_with(&[0xEF, 0xBB, 0xBF])))
+                    && bytes.get(pos + 1) == Some(&b'!') =>
                 {
-                    self.pos += 2;
-                    self.pos = scan_line_comment(self.bytes, self.pos as usize) as u32;
-                    had_line_term = false;
+                    pos = scan_line_comment(bytes, pos + 2);
+                    *had_line_term = false;
                 }
                 _ if b >= 0x80 => {
-                    if !self.consume_unicode_space(&mut had_line_term)? {
+                    self.pos = pos as u32;
+                    if !self.consume_unicode_space(had_line_term)? {
+                        pos = self.pos as usize;
                         break;
                     }
+                    pos = self.pos as usize;
                 }
                 _ => break,
             }
         }
-        Ok(had_line_term)
-    }
-
-    fn at_html_open(&self) -> bool {
-        self.bytes.get(self.pos as usize..self.pos as usize + 4) == Some(b"<!--")
-    }
-
-    fn at_html_close(&self) -> bool {
-        self.bytes.get(self.pos as usize..self.pos as usize + 3) == Some(b"-->")
-    }
-
-    fn at_hashbang_start(&self) -> bool {
-        let pos = self.pos as usize;
-        pos == 0 || (pos == 3 && self.bytes.starts_with(&[0xEF, 0xBB, 0xBF]))
+        self.pos = pos as u32;
+        Ok(())
     }
 
     fn skip_block_comment(&mut self, had_line_term: &mut bool) -> Result<(), JsError> {
@@ -309,7 +544,9 @@ impl<'a> Lexer<'a> {
         Ok(true)
     }
 
-    fn lex_token(&mut self, start: usize) -> Result<TokenKind, JsError> {
+    #[cold]
+    #[inline(never)]
+    fn lex_token_slow(&mut self, start: usize) -> Result<TokenKind, JsError> {
         let b = self.bytes[start];
         match b {
             b'"' | b'\'' => strings::lex_string(self, start),
@@ -369,109 +606,124 @@ impl<'a> Lexer<'a> {
 
 fn lex_punct(bytes: &[u8], start: usize) -> Result<(Punct, usize), JsError> {
     let b = bytes[start];
-    let next = bytes.get(start + 1).copied();
-    let second = bytes.get(start + 2).copied();
-    let third = bytes.get(start + 3).copied();
-    let single = match b {
-        b'{' => Punct::LBrace,
-        b'}' => Punct::RBrace,
-        b'(' => Punct::LParen,
-        b')' => Punct::RParen,
-        b'[' => Punct::LBracket,
-        b']' => Punct::RBracket,
-        b';' => Punct::Semicolon,
-        b',' => Punct::Comma,
-        b':' => Punct::Colon,
-        b'~' => Punct::Tilde,
-        b'@' => {
-            return Err(JsError::syntax(
-                "Invalid or unexpected token",
-                Span::new(start as u32, start as u32 + 1),
-            ));
-        }
-        _ => Punct::Dot,
-    };
     match b {
-        b'{' | b'}' | b'(' | b')' | b'[' | b']' | b';' | b',' | b':' | b'~' => Ok((single, 1)),
+        b'{' => Ok((Punct::LBrace, 1)),
+        b'}' => Ok((Punct::RBrace, 1)),
+        b'(' => Ok((Punct::LParen, 1)),
+        b')' => Ok((Punct::RParen, 1)),
+        b'[' => Ok((Punct::LBracket, 1)),
+        b']' => Ok((Punct::RBracket, 1)),
+        b';' => Ok((Punct::Semicolon, 1)),
+        b',' => Ok((Punct::Comma, 1)),
+        b':' => Ok((Punct::Colon, 1)),
+        b'~' => Ok((Punct::Tilde, 1)),
         b'.' => {
-            if next == Some(b'.') && second == Some(b'.') {
+            if bytes.get(start + 1) == Some(&b'.') && bytes.get(start + 2) == Some(&b'.') {
                 Ok((Punct::Ellipsis, 3))
             } else {
                 Ok((Punct::Dot, 1))
             }
         }
-        b'=' => match (next, second) {
-            (Some(b'='), Some(b'=')) => Ok((Punct::EqEqEq, 3)),
-            (Some(b'='), _) => Ok((Punct::EqEq, 2)),
-            (Some(b'>'), _) => Ok((Punct::Arrow, 2)),
+        b'=' => match bytes.get(start + 1).copied() {
+            Some(b'=') => Ok(if bytes.get(start + 2) == Some(&b'=') {
+                (Punct::EqEqEq, 3)
+            } else {
+                (Punct::EqEq, 2)
+            }),
+            Some(b'>') => Ok((Punct::Arrow, 2)),
             _ => Ok((Punct::Assign, 1)),
         },
-        b'!' => match (next, second) {
-            (Some(b'='), Some(b'=')) => Ok((Punct::NeqEq, 3)),
-            (Some(b'='), _) => Ok((Punct::Neq, 2)),
+        b'!' => match bytes.get(start + 1).copied() {
+            Some(b'=') => Ok(if bytes.get(start + 2) == Some(&b'=') {
+                (Punct::NeqEq, 3)
+            } else {
+                (Punct::Neq, 2)
+            }),
             _ => Ok((Punct::Not, 1)),
         },
-        b'+' => match next {
+        b'+' => match bytes.get(start + 1).copied() {
             Some(b'+') => Ok((Punct::PlusPlus, 2)),
             Some(b'=') => Ok((Punct::PlusAssign, 2)),
             _ => Ok((Punct::Plus, 1)),
         },
-        b'-' => match next {
+        b'-' => match bytes.get(start + 1).copied() {
             Some(b'-') => Ok((Punct::MinusMinus, 2)),
             Some(b'=') => Ok((Punct::MinusAssign, 2)),
             _ => Ok((Punct::Minus, 1)),
         },
-        b'*' => match (next, second) {
-            (Some(b'*'), Some(b'=')) => Ok((Punct::StarStarAssign, 3)),
-            (Some(b'*'), _) => Ok((Punct::StarStar, 2)),
-            (Some(b'='), _) => Ok((Punct::StarAssign, 2)),
+        b'*' => match bytes.get(start + 1).copied() {
+            Some(b'*') => Ok(if bytes.get(start + 2) == Some(&b'=') {
+                (Punct::StarStarAssign, 3)
+            } else {
+                (Punct::StarStar, 2)
+            }),
+            Some(b'=') => Ok((Punct::StarAssign, 2)),
             _ => Ok((Punct::Star, 1)),
         },
-        b'/' => Ok(if next == Some(b'=') {
+        b'/' => Ok(if bytes.get(start + 1) == Some(&b'=') {
             (Punct::SlashAssign, 2)
         } else {
             (Punct::Slash, 1)
         }),
-        b'%' => Ok(if next == Some(b'=') {
+        b'%' => Ok(if bytes.get(start + 1) == Some(&b'=') {
             (Punct::PercentAssign, 2)
         } else {
             (Punct::Percent, 1)
         }),
-        b'<' => match (next, second) {
-            (Some(b'<'), Some(b'=')) => Ok((Punct::ShlAssign, 3)),
-            (Some(b'<'), _) => Ok((Punct::Shl, 2)),
-            (Some(b'='), _) => Ok((Punct::Le, 2)),
+        b'<' => match bytes.get(start + 1).copied() {
+            Some(b'<') => Ok(if bytes.get(start + 2) == Some(&b'=') {
+                (Punct::ShlAssign, 3)
+            } else {
+                (Punct::Shl, 2)
+            }),
+            Some(b'=') => Ok((Punct::Le, 2)),
             _ => Ok((Punct::Lt, 1)),
         },
-        b'>' => match (next, second, third) {
-            (Some(b'>'), Some(b'>'), Some(b'=')) => Ok((Punct::UshrAssign, 4)),
-            (Some(b'>'), Some(b'>'), _) => Ok((Punct::Ushr, 3)),
-            (Some(b'>'), Some(b'='), _) => Ok((Punct::ShrAssign, 3)),
-            (Some(b'>'), _, _) => Ok((Punct::Shr, 2)),
-            (Some(b'='), _, _) => Ok((Punct::Ge, 2)),
+        b'>' => match bytes.get(start + 1).copied() {
+            Some(b'>') => match bytes.get(start + 2).copied() {
+                Some(b'>') => Ok(if bytes.get(start + 3) == Some(&b'=') {
+                    (Punct::UshrAssign, 4)
+                } else {
+                    (Punct::Ushr, 3)
+                }),
+                Some(b'=') => Ok((Punct::ShrAssign, 3)),
+                _ => Ok((Punct::Shr, 2)),
+            },
+            Some(b'=') => Ok((Punct::Ge, 2)),
             _ => Ok((Punct::Gt, 1)),
         },
-        b'&' => match (next, second) {
-            (Some(b'&'), Some(b'=')) => Ok((Punct::AndAndAssign, 3)),
-            (Some(b'&'), _) => Ok((Punct::AndAnd, 2)),
-            (Some(b'='), _) => Ok((Punct::BitAndAssign, 2)),
+        b'&' => match bytes.get(start + 1).copied() {
+            Some(b'&') => Ok(if bytes.get(start + 2) == Some(&b'=') {
+                (Punct::AndAndAssign, 3)
+            } else {
+                (Punct::AndAnd, 2)
+            }),
+            Some(b'=') => Ok((Punct::BitAndAssign, 2)),
             _ => Ok((Punct::BitAnd, 1)),
         },
-        b'|' => match (next, second) {
-            (Some(b'|'), Some(b'=')) => Ok((Punct::OrOrAssign, 3)),
-            (Some(b'|'), _) => Ok((Punct::OrOr, 2)),
-            (Some(b'='), _) => Ok((Punct::BitOrAssign, 2)),
+        b'|' => match bytes.get(start + 1).copied() {
+            Some(b'|') => Ok(if bytes.get(start + 2) == Some(&b'=') {
+                (Punct::OrOrAssign, 3)
+            } else {
+                (Punct::OrOr, 2)
+            }),
+            Some(b'=') => Ok((Punct::BitOrAssign, 2)),
             _ => Ok((Punct::BitOr, 1)),
         },
-        b'^' => Ok(if next == Some(b'=') {
+        b'^' => Ok(if bytes.get(start + 1) == Some(&b'=') {
             (Punct::BitXorAssign, 2)
         } else {
             (Punct::BitXor, 1)
         }),
-        b'?' => match (next, second) {
-            (Some(b'?'), Some(b'=')) => Ok((Punct::NullishAssign, 3)),
-            (Some(b'?'), _) => Ok((Punct::QuestionQuestion, 2)),
-            (Some(b'.'), Some(c)) if !c.is_ascii_digit() => Ok((Punct::QuestionDot, 2)),
+        b'?' => match bytes.get(start + 1).copied() {
+            Some(b'?') => Ok(if bytes.get(start + 2) == Some(&b'=') {
+                (Punct::NullishAssign, 3)
+            } else {
+                (Punct::QuestionQuestion, 2)
+            }),
+            Some(b'.') if !bytes.get(start + 2).is_some_and(|&c| c.is_ascii_digit()) => {
+                Ok((Punct::QuestionDot, 2))
+            }
             _ => Ok((Punct::Question, 1)),
         },
         _ => Err(JsError::syntax(

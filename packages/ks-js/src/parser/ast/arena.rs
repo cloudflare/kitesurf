@@ -218,6 +218,29 @@ impl AstArena {
         }
     }
 
+    /// Creates an arena with modest capacities hinted from the source size.
+    pub(crate) fn with_source_hint(source_len: usize) -> Self {
+        let mut arena = Self::new();
+        let hint = source_len.min(256 * 1024);
+        if hint < 256 {
+            return arena;
+        }
+        arena.exprs.reserve(hint / 7);
+        arena.expr_list.reserve(hint / 96);
+        arena.stmts.reserve(hint / 32);
+        arena.stmt_list.reserve(hint / 40);
+        arena.pats.reserve(hint / 45);
+        arena.pat_list.reserve(hint / 80);
+        arena.functions.reserve(hint / 96);
+        arena.classes.reserve(hint / 768);
+        arena.class_elem_list.reserve(hint / 192);
+        arena.props.reserve(hint / 112);
+        arena.prop_list.reserve(hint / 112);
+        arena.declarator_list.reserve(hint / 96);
+        arena.array_elem_list.reserve(hint / 384);
+        arena
+    }
+
     /// Captures current arena lengths for rollback.
     pub fn mark(&self) -> ArenaMark {
         ArenaMark {
@@ -451,39 +474,60 @@ impl AstArena {
         append_slice(&mut self.module_item_list, items)
     }
 
-    pub(crate) fn append_declarators(&mut self, items: Vec<VarDeclarator>) -> Range {
+    pub(crate) fn append_declarators(
+        &mut self,
+        items: impl IntoIterator<Item = VarDeclarator>,
+    ) -> Range {
         append_owned(&mut self.declarator_list, items)
     }
 
-    pub(crate) fn append_cases(&mut self, items: Vec<SwitchCase>) -> Range {
+    pub(crate) fn append_cases(&mut self, items: impl IntoIterator<Item = SwitchCase>) -> Range {
         append_owned(&mut self.case_list, items)
     }
 
-    pub(crate) fn append_template_parts(&mut self, items: Vec<TemplatePart>) -> Range {
+    pub(crate) fn append_template_parts(
+        &mut self,
+        items: impl IntoIterator<Item = TemplatePart>,
+    ) -> Range {
         append_owned(&mut self.template_list, items)
     }
 
-    pub(crate) fn append_array_elems(&mut self, items: Vec<ArrayElem>) -> Range {
+    pub(crate) fn append_array_elems(
+        &mut self,
+        items: impl IntoIterator<Item = ArrayElem>,
+    ) -> Range {
         append_owned(&mut self.array_elem_list, items)
     }
 
-    pub(crate) fn append_pat_props(&mut self, items: Vec<PatProp>) -> Range {
+    pub(crate) fn append_pat_props(&mut self, items: impl IntoIterator<Item = PatProp>) -> Range {
         append_owned(&mut self.pat_prop_list, items)
     }
 
-    pub(crate) fn append_class_elems(&mut self, items: Vec<ClassElementAst>) -> Range {
+    pub(crate) fn append_class_elems(
+        &mut self,
+        items: impl IntoIterator<Item = ClassElementAst>,
+    ) -> Range {
         append_owned(&mut self.class_elem_list, items)
     }
 
-    pub(crate) fn append_import_specs(&mut self, items: Vec<ImportSpecifier>) -> Range {
+    pub(crate) fn append_import_specs(
+        &mut self,
+        items: impl IntoIterator<Item = ImportSpecifier>,
+    ) -> Range {
         append_owned(&mut self.import_spec_list, items)
     }
 
-    pub(crate) fn append_export_specs(&mut self, items: Vec<ExportSpecifier>) -> Range {
+    pub(crate) fn append_export_specs(
+        &mut self,
+        items: impl IntoIterator<Item = ExportSpecifier>,
+    ) -> Range {
         append_owned(&mut self.export_spec_list, items)
     }
 
-    pub(crate) fn append_import_attrs(&mut self, items: Vec<ImportAttrAst>) -> Range {
+    pub(crate) fn append_import_attrs(
+        &mut self,
+        items: impl IntoIterator<Item = ImportAttrAst>,
+    ) -> Range {
         append_owned(&mut self.import_attr_list, items)
     }
 

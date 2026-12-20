@@ -15,6 +15,7 @@ mod pattern;
 mod scope;
 mod stmt;
 mod swap;
+mod verify;
 #[cfg(test)]
 mod tests;
 
@@ -26,18 +27,21 @@ use crate::compiler::bytecode::ChunkArena;
 use crate::compiler::emit::Compiler;
 use crate::error::JsError;
 use crate::heap::Heap;
+use crate::parser::PError;
 use crate::parser::ast::Program;
 use crate::value::ChunkId;
 
-pub(crate) fn label_pos(f: &emit::FuncCtx, label: usize) -> Result<usize, JsError> {
+type CResult<T> = Result<T, PError>;
+
+pub(crate) fn label_pos(f: &emit::FuncCtx, label: usize) -> CResult<usize> {
     f.labels
         .get(label)
         .copied()
         .flatten()
-        .ok_or_else(|| JsError::new(crate::error::ErrorKind::InternalError, "unbound label"))
+        .ok_or_else(|| PError::new(crate::error::ErrorKind::InternalError, "unbound label"))
 }
 
-fn target_delta(f: &emit::FuncCtx, fixup: &emit::Fixup) -> Result<i64, JsError> {
+fn target_delta(f: &emit::FuncCtx, fixup: &emit::Fixup) -> CResult<i64> {
     Ok(label_pos(f, fixup.label)? as i64 - (fixup.pc as i64 + 1))
 }
 
@@ -115,7 +119,7 @@ fn expand_one(f: &mut emit::FuncCtx, index: usize, fused: bool) {
     });
 }
 
-pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> Result<(), JsError> {
+pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> CResult<()> {
     for fused in [true, false] {
         while let Some(index) = find_unfit(f, fused) {
             expand_one(f, index, fused);
@@ -128,7 +132,7 @@ pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> Result<(), JsError> {
         match fixup.kind {
             emit::FixupKind::Fused { op, a, b } => {
                 if !(i8::MIN as i64..=i8::MAX as i64).contains(&delta) {
-                    return Err(crate::error::JsError::new(
+                    return Err(PError::new(
                         crate::error::ErrorKind::InternalError,
                         "fused jump delta out of range",
                     ));
@@ -137,7 +141,7 @@ pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> Result<(), JsError> {
             }
             emit::FixupKind::Rel16 { op, a } => {
                 if !(i16::MIN as i64..=i16::MAX as i64).contains(&delta) {
-                    return Err(crate::error::JsError::new(
+                    return Err(PError::new(
                         crate::error::ErrorKind::InternalError,
                         "conditional jump delta out of range",
                     ));
@@ -146,7 +150,7 @@ pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> Result<(), JsError> {
             }
             emit::FixupKind::Rel24 => {
                 if !(-(1 << 23)..=(1 << 23) - 1).contains(&delta) {
-                    return Err(crate::error::JsError::new(
+                    return Err(PError::new(
                         crate::error::ErrorKind::InternalError,
                         "jump delta out of 24-bit range",
                     ));
@@ -156,7 +160,7 @@ pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> Result<(), JsError> {
             emit::FixupKind::ExtRel24 => {
                 let delta = target - (fixup.pc as i64 + 2);
                 if !(-(1 << 23)..=(1 << 23) - 1).contains(&delta) {
-                    return Err(crate::error::JsError::new(
+                    return Err(PError::new(
                         crate::error::ErrorKind::InternalError,
                         "ext jump delta out of 24-bit range",
                     ));
@@ -178,6 +182,16 @@ pub fn compile_script(
     chunks: &mut ChunkArena,
     strict: bool,
 ) -> Result<ChunkId, JsError> {
+    compile_script_inner(program, heap, atoms, chunks, strict).map_err(PError::into_inner)
+}
+
+fn compile_script_inner(
+    program: &Program,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+    strict: bool,
+) -> CResult<ChunkId> {
     let mut compiler = Compiler::new(
         &program.arena,
         &program.arena.strings,
@@ -196,6 +210,15 @@ pub fn compile_module(
     atoms: &mut AtomTable,
     chunks: &mut ChunkArena,
 ) -> Result<ChunkId, JsError> {
+    compile_module_inner(program, heap, atoms, chunks).map_err(PError::into_inner)
+}
+
+fn compile_module_inner(
+    program: &Program,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+) -> CResult<ChunkId> {
     let mut compiler = Compiler::new(
         &program.arena,
         &program.arena.strings,

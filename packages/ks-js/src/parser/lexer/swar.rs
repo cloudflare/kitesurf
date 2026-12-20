@@ -20,27 +20,51 @@ fn load_u64(chunk: &[u8]) -> u64 {
 fn eq_mask(w: u64, byte: u8) -> u64 {
     let v = w ^ (u64::from(byte) * ONES);
     let nonzero = (v | H).wrapping_sub(ONES) & H;
-    H & !nonzero
+    H ^ nonzero
 }
 
 #[inline]
-fn ge_mask(w: u64, byte: u8) -> u64 {
-    (w | H).wrapping_sub(u64::from(byte) * ONES) & H
+fn ge_ascii(w: u64, byte: u8) -> u64 {
+    let add = u64::from(0x80u16 - u16::from(byte)) * ONES;
+    w.wrapping_add(add) & H
 }
 
 #[inline]
-fn le_mask(w: u64, byte: u8) -> u64 {
-    H & !ge_mask(w, byte.saturating_add(1))
+fn le_ascii(w: u64, byte: u8) -> u64 {
+    H ^ ge_ascii(w, byte.saturating_add(1))
 }
 
 #[inline]
 fn ascii_ident_allowed(w: u64) -> u64 {
     let lower = w | 0x2020_2020_2020_2020;
-    let digit = ge_mask(w, b'0') & le_mask(w, b'9');
-    let alpha = ge_mask(lower, b'a') & le_mask(lower, b'z');
+    let digit = ge_ascii(w, b'0') & le_ascii(w, b'9');
+    let alpha = ge_ascii(lower, b'a') & le_ascii(lower, b'z');
     let underscore = eq_mask(w, b'_');
     let dollar = eq_mask(w, b'$');
     digit | alpha | underscore | dollar
+}
+
+const fn build_ident_lut() -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+            table[i] = 1;
+        }
+        i += 1;
+    }
+    table
+}
+
+static IDENT_CONTINUE: [u8; 256] = build_ident_lut();
+
+fn scalar_ident_len(tail: &[u8]) -> usize {
+    let mut i = 0;
+    while i < tail.len() && IDENT_CONTINUE[tail[i] as usize] != 0 {
+        i += 1;
+    }
+    i
 }
 
 /// Length of the leading ASCII `[A-Za-z0-9_$]` run, stopping before non-ASCII.
@@ -48,20 +72,16 @@ pub(crate) fn ascii_ident_continue_len(bytes: &[u8]) -> usize {
     let mut offset = 0;
     for chunk in bytes.chunks_exact(8) {
         let w = load_u64(chunk);
-        let invalid = (w & H) | (H & !ascii_ident_allowed(w));
+        if w & H != 0 {
+            return offset + scalar_ident_len(&bytes[offset..]);
+        }
+        let invalid = H ^ ascii_ident_allowed(w);
         if invalid != 0 {
             return offset + (invalid.trailing_zeros() / 8) as usize;
         }
         offset += 8;
     }
-    for &b in &bytes[offset..] {
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
-            offset += 1;
-        } else {
-            break;
-        }
-    }
-    offset
+    offset + scalar_ident_len(&bytes[offset..])
 }
 
 /// Leading ASCII bytes that are not `quote`, backslash, or ASCII line terminators.

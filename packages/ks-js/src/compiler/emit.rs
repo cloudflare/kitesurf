@@ -7,12 +7,15 @@
 //! `CallMethodIc` window `[dst, receiver, args..]` at `a` (`b=argc`, `c=ic`); `Ext` is two
 //! words (`encode_abx(Ext, op, arg0)` + payload); jumps are relative to the next instruction.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::scope::{Binding, BindingKind, ScopeFrame};
-use crate::error::{ErrorKind, JsError, Span};
+use crate::compiler::verify::ext_op_from_byte;
+use crate::parser::PError as JsError;
+use crate::error::{ErrorKind, Span};
 use crate::heap::Heap;
 use crate::parser::ast::AstArena;
 use crate::parser::ast::StringPool;
@@ -55,20 +58,20 @@ pub(crate) struct FuncCtx {
     pub code: Vec<u32>,
     pub spans: Vec<Span>,
     pub consts: Vec<Value>,
-    pub const_map: HashMap<u64, u16>,
+    pub const_map: FxHashMap<u64, u16>,
     pub chunk_atoms: Vec<Atom>,
-    pub atom_map: HashMap<Atom, u16>,
+    pub atom_map: FxHashMap<Atom, u16>,
     pub ics: Vec<InlineCache>,
     pub upvalues: Vec<UpvalueDesc>,
     pub upvalue_cache: Vec<(u32, u16)>,
     pub handlers_pending: Vec<PendingHandler>,
     pub child_chunks: Vec<ChunkId>,
-    pub labels: Vec<Option<usize>>,
-    pub fixups: Vec<Fixup>,
+    pub labels: SmallVec<[Option<usize>; 8]>,
+    pub fixups: SmallVec<[Fixup; 8]>,
     pub locals_next: u16,
     pub temp_live: u16,
     pub max_regs: u16,
-    pub scopes: Vec<ScopeFrame>,
+    pub scopes: SmallVec<[ScopeFrame; 1]>,
     pub func_scope: usize,
     pub used_scratch: bool,
     pub name: Atom,
@@ -78,8 +81,11 @@ pub(crate) struct FuncCtx {
     pub expected_slots: u8,
     pub ctor_samples: u8,
     /// `(label atom, break label, continue label)` for enclosing breakable statements.
-    pub break_stack: Vec<(Option<Atom>, usize, usize)>,
+    pub break_stack: SmallVec<[(Option<Atom>, usize, usize); 4]>,
 }
+
+const SMALL_MAP_LIMIT: usize = 8;
+const CODE_HINT: usize = 24;
 
 impl FuncCtx {
     fn new(parent: Option<usize>, strict: bool, is_arrow: bool, name: Atom) -> Self {
@@ -87,23 +93,23 @@ impl FuncCtx {
         Self {
             parent,
             strict,
-            code: Vec::new(),
-            spans: Vec::new(),
+            code: Vec::with_capacity(CODE_HINT),
+            spans: Vec::with_capacity(CODE_HINT),
             consts: Vec::new(),
-            const_map: HashMap::new(),
+            const_map: FxHashMap::default(),
             chunk_atoms: Vec::new(),
-            atom_map: HashMap::new(),
+            atom_map: FxHashMap::default(),
             ics: Vec::new(),
             upvalues: Vec::new(),
             upvalue_cache: Vec::new(),
             handlers_pending: Vec::new(),
             child_chunks: Vec::new(),
-            labels: Vec::new(),
-            fixups: Vec::new(),
+            labels: SmallVec::new(),
+            fixups: SmallVec::new(),
             locals_next: 1,
             temp_live: 0,
             max_regs: 1,
-            scopes: Vec::new(),
+            scopes: SmallVec::new(),
             func_scope: 0,
             used_scratch: false,
             name,
@@ -112,7 +118,7 @@ impl FuncCtx {
             source_span: Span::default(),
             expected_slots: 0,
             ctor_samples: 0,
-            break_stack: Vec::new(),
+            break_stack: SmallVec::new(),
         }
     }
 
@@ -208,27 +214,33 @@ impl<'a> Compiler<'a> {
     /// Emits one instruction word and records its span.
     #[inline]
     pub(crate) fn emit(&mut self, word: u32, span: Span) {
-        self.ctx_mut().code.push(word);
-        self.ctx_mut().spans.push(span);
+        let f = &mut self.funcs[self.cur];
+        f.code.push(word);
+        f.spans.push(span);
     }
 
+    #[inline]
     pub(crate) fn emit_abc(&mut self, op: Opcode, a: u8, b: u8, c: u8, span: Span) {
         self.emit(encode_abc(op, a, b, c), span);
     }
 
+    #[inline]
     pub(crate) fn emit_abx(&mut self, op: Opcode, a: u8, bx: u16, span: Span) {
         self.emit(encode_abx(op, a, bx), span);
     }
 
+    #[inline]
     pub(crate) fn emit_abci(&mut self, op: Opcode, a: u8, b: u8, imm: i8, span: Span) {
         self.emit(encode_abci(op, a, b, imm), span);
     }
 
+    #[inline]
     pub(crate) fn emit_sjx(&mut self, op: Opcode, delta: i32, span: Span) {
         self.emit(encode_sjx(op, delta), span);
     }
 
     /// Emits a two-word `Ext` instruction: header and payload.
+    #[inline]
     pub(crate) fn emit_ext(&mut self, op: ExtOp, arg0: u16, payload: u32, span: Span) {
         let header = encode_abx(Opcode::Ext, op as u8, arg0);
         self.emit(header, span);
@@ -295,15 +307,18 @@ impl<'a> Compiler<'a> {
         self.add_fixup(pc, label, FixupKind::ExtRel24);
     }
 
+    #[inline(always)]
     pub(crate) fn temp_mark(&self) -> u16 {
         self.ctx().temp_live
     }
 
+    #[inline(always)]
     pub(crate) fn free_temps(&mut self, mark: u16) {
         self.ctx_mut().temp_live = mark;
     }
 
     /// Reserves `n` contiguous temporary registers inside the scratch area.
+    #[inline(always)]
     pub(crate) fn alloc_temps(&mut self, n: u16, span: Span) -> Result<u8, JsError> {
         let f = self.ctx_mut();
         let base = f.locals_next + f.temp_live;
@@ -322,11 +337,13 @@ impl<'a> Compiler<'a> {
         Ok(base as u8)
     }
 
+    #[inline(always)]
     pub(crate) fn alloc_temp(&mut self, span: Span) -> Result<u8, JsError> {
         self.alloc_temps(1, span)
     }
 
     /// Reserves a permanent hidden local register (catch slot, iterator, etc.).
+    #[inline(always)]
     pub(crate) fn alloc_hidden_local(&mut self, span: Span) -> Result<u8, JsError> {
         let f = self.ctx_mut();
         // Place hidden locals above live temporaries so allocating one never clobbers them.
@@ -346,20 +363,24 @@ impl<'a> Compiler<'a> {
         Ok(reg as u8)
     }
 
+    #[inline(always)]
     pub(crate) fn emit_mov(&mut self, dst: u8, src: u8, span: Span) {
         if dst != src {
             self.emit_abx(Opcode::Mov, dst, src as u16, span);
         }
     }
 
+    #[inline]
     pub(crate) fn emit_load_prim(&mut self, prim: PrimKind, dst: u8, span: Span) {
         self.emit_abx(Opcode::LoadPrim, dst, prim as u16, span);
     }
 
+    #[inline]
     pub(crate) fn emit_undefined(&mut self, dst: u8, span: Span) {
         self.emit_load_prim(PrimKind::Undefined, dst, span);
     }
 
+    #[inline]
     pub(crate) fn emit_bool(&mut self, value: bool, dst: u8, span: Span) {
         let prim = if value {
             PrimKind::True
@@ -372,10 +393,14 @@ impl<'a> Compiler<'a> {
     /// Allocates a constant pool slot, deduplicating by value bits.
     pub(crate) fn intern_const(&mut self, value: Value) -> Result<u16, JsError> {
         let bits = value.to_bits();
-        if let Some(&idx) = self.ctx().const_map.get(&bits) {
+        let f = self.ctx_mut();
+        if f.consts.len() < SMALL_MAP_LIMIT {
+            if let Some(idx) = f.consts.iter().position(|v| v.to_bits() == bits) {
+                return Ok(idx as u16);
+            }
+        } else if let Some(&idx) = f.const_map.get(&bits) {
             return Ok(idx);
         }
-        let f = self.ctx_mut();
         if f.consts.len() >= u16::MAX as usize {
             return Err(JsError::new(
                 ErrorKind::InternalError,
@@ -383,8 +408,15 @@ impl<'a> Compiler<'a> {
             ));
         }
         let idx = f.consts.len() as u16;
+        if idx as usize == SMALL_MAP_LIMIT && f.const_map.is_empty() {
+            for (i, entry) in f.consts.iter().enumerate() {
+                f.const_map.insert(entry.to_bits(), i as u16);
+            }
+        }
         f.consts.push(value);
-        f.const_map.insert(bits, idx);
+        if idx as usize >= SMALL_MAP_LIMIT {
+            f.const_map.insert(bits, idx);
+        }
         Ok(idx)
     }
 
@@ -426,10 +458,14 @@ impl<'a> Compiler<'a> {
 
     /// Returns the index of an atom in the chunk's atom table.
     pub(crate) fn chunk_atom_idx(&mut self, atom: Atom) -> Result<u16, JsError> {
-        if let Some(&idx) = self.ctx().atom_map.get(&atom) {
+        let f = self.ctx_mut();
+        if f.chunk_atoms.len() < SMALL_MAP_LIMIT {
+            if let Some(idx) = f.chunk_atoms.iter().position(|&entry| entry == atom) {
+                return Ok(idx as u16);
+            }
+        } else if let Some(&idx) = f.atom_map.get(&atom) {
             return Ok(idx);
         }
-        let f = self.ctx_mut();
         if f.chunk_atoms.len() >= u16::MAX as usize {
             return Err(JsError::new(
                 ErrorKind::InternalError,
@@ -437,8 +473,15 @@ impl<'a> Compiler<'a> {
             ));
         }
         let idx = f.chunk_atoms.len() as u16;
+        if idx as usize == SMALL_MAP_LIMIT && f.atom_map.is_empty() {
+            for (i, &entry) in f.chunk_atoms.iter().enumerate() {
+                f.atom_map.insert(entry, i as u16);
+            }
+        }
         f.chunk_atoms.push(atom);
-        f.atom_map.insert(atom, idx);
+        if idx as usize >= SMALL_MAP_LIMIT {
+            f.atom_map.insert(atom, idx);
+        }
         Ok(idx)
     }
 
@@ -472,6 +515,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Adds a binding to the current scope frame.
+    #[inline]
     pub(crate) fn bind_local(
         &mut self,
         atom: Atom,
@@ -480,7 +524,7 @@ impl<'a> Compiler<'a> {
         init_pos: u32,
         needs_tdz: bool,
         global: bool,
-    ) -> Result<Binding, JsError> {
+    ) -> Result<(), JsError> {
         let id = self.alloc_binding_id();
         let owner = self.cur;
         let binding = Binding {
@@ -496,9 +540,9 @@ impl<'a> Compiler<'a> {
         };
         let frame_idx = self.ctx().scopes.len().saturating_sub(1);
         if let Some(frame) = self.ctx_mut().scopes.get_mut(frame_idx) {
-            frame.bindings.push(binding);
+            frame.push_binding(binding);
         }
-        Ok(binding)
+        Ok(())
     }
 
     /// Compiles a script body starting from a global/root chunk.
@@ -543,7 +587,7 @@ impl<'a> Compiler<'a> {
             expected_slots: f.expected_slots,
             ctor_samples: f.ctor_samples,
         };
-        verify_chunk(&body)?;
+        verify_chunk_inner(&body)?;
         self.cur = f.parent.unwrap_or(0);
         Ok(self.chunks.push(body))
     }
@@ -553,98 +597,85 @@ fn invalid(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
 }
 
-fn ext_op_from_byte(raw: u8) -> Option<ExtOp> {
-    Some(match raw {
-        0 => ExtOp::Nop,
-        1 => ExtOp::Pow,
-        2 => ExtOp::BitNot,
-        3 => ExtOp::Pos,
-        4 => ExtOp::TypeOf,
-        5 => ExtOp::TypeOfGlobal,
-        6 => ExtOp::Eq,
-        7 => ExtOp::NotEq,
-        8 => ExtOp::StrictNotEq,
-        9 => ExtOp::Gt,
-        10 => ExtOp::Ge,
-        11 => ExtOp::In,
-        12 => ExtOp::InstanceOf,
-        13 => ExtOp::DeleteProp,
-        14 => ExtOp::DeleteElem,
-        15 => ExtOp::SetGlobalIc,
-        16 => ExtOp::DeclareGlobalVar,
-        17 => ExtOp::DeclareGlobalLex,
-        18 => ExtOp::NewClosure,
-        19 => ExtOp::NewArray,
-        20 => ExtOp::NewArrayWithSpread,
-        21 => ExtOp::NewRegExp,
-        22 => ExtOp::Throw,
-        23 => ExtOp::CheckTdz,
-        24 => ExtOp::CloseUpvals,
-        25 => ExtOp::GetIter,
-        26 => ExtOp::IterNext,
-        27 => ExtOp::IterClose,
-        28 => ExtOp::ForInStart,
-        29 => ExtOp::ForInNext,
-        30 => ExtOp::DefineDataProp,
-        31 => ExtOp::DefineGetter,
-        32 => ExtOp::DefineSetter,
-        33 => ExtOp::DefineComputedProp,
-        34 => ExtOp::SetProto,
-        35 => ExtOp::CopyDataProps,
-        36 => ExtOp::CreateClass,
-        37 => ExtOp::GetSuperProp,
-        38 => ExtOp::SetSuperProp,
-        39 => ExtOp::SuperConstruct,
-        40 => ExtOp::GetPrivate,
-        41 => ExtOp::SetPrivate,
-        42 => ExtOp::HasPrivate,
-        43 => ExtOp::CallSpread,
-        44 => ExtOp::ConstructSpread,
-        45 => ExtOp::CallDirectEval,
-        46 => ExtOp::PushWith,
-        47 => ExtOp::PopWith,
-        48 => ExtOp::Yield,
-        49 => ExtOp::YieldStar,
-        50 => ExtOp::Await,
-        51 => ExtOp::GetNewTarget,
-        52 => ExtOp::GetImportMeta,
-        53 => ExtOp::DynamicImport,
-        54 => ExtOp::CreateArguments,
-        55 => ExtOp::RestParams,
-        56 => ExtOp::Debugger,
-        57 => ExtOp::JmpIfNullish,
-        58 => ExtOp::JmpIfNotNullish,
-        59 => ExtOp::ToPropertyKey,
-        60 => ExtOp::ToObject,
-        61 => ExtOp::TemplateConcat,
-        _ => return None,
-    })
-}
-
+#[inline]
 fn check_reg(reg: u8, max_regs: u16) -> Result<(), JsError> {
-    if u16::from(reg) >= max_regs {
-        return Err(invalid(format!(
-            "register r{reg} out of bounds (max_regs={max_regs})"
-        )));
+    if u16::from(reg) < max_regs {
+        return Ok(());
     }
-    Ok(())
+    Err(reg_oob_error(reg, max_regs))
 }
 
+#[inline]
+fn check_reg2(a: u8, b: u8, max_regs: u16) -> Result<(), JsError> {
+    if u16::from(a) < max_regs && u16::from(b) < max_regs {
+        return Ok(());
+    }
+    Err(regs_oob2_error(a, b, max_regs))
+}
+
+#[cold]
+#[inline(never)]
+fn regs_oob2_error(a: u8, b: u8, max_regs: u16) -> JsError {
+    let reg = if u16::from(a) >= max_regs { a } else { b };
+    reg_oob_error(reg, max_regs)
+}
+
+#[inline]
+fn check_reg3(a: u8, b: u8, c: u8, max_regs: u16) -> Result<(), JsError> {
+    if u16::from(a) < max_regs && u16::from(b) < max_regs && u16::from(c) < max_regs {
+        return Ok(());
+    }
+    Err(regs_oob3_error(a, b, c, max_regs))
+}
+
+#[cold]
+#[inline(never)]
+fn regs_oob3_error(a: u8, b: u8, c: u8, max_regs: u16) -> JsError {
+    let reg = if u16::from(a) >= max_regs {
+        a
+    } else if u16::from(b) >= max_regs {
+        b
+    } else {
+        c
+    };
+    reg_oob_error(reg, max_regs)
+}
+
+#[cold]
+#[inline(never)]
+fn reg_oob_error(reg: u8, max_regs: u16) -> JsError {
+    invalid(format!(
+        "register r{reg} out of bounds (max_regs={max_regs})"
+    ))
+}
+
+#[inline]
 fn check_window(base: u8, count: u16, max_regs: u16) -> Result<(), JsError> {
     let end = usize::from(base) + usize::from(count);
-    if end > usize::from(max_regs) || end > 256 {
-        return Err(invalid(format!(
-            "register window r{base}..+{count} out of bounds"
-        )));
+    if end <= usize::from(max_regs) && end <= 256 {
+        return Ok(());
     }
-    Ok(())
+    Err(window_oob_error(base, count))
 }
 
+#[cold]
+#[inline(never)]
+fn window_oob_error(base: u8, count: u16) -> JsError {
+    invalid(format!("register window r{base}..+{count} out of bounds"))
+}
+
+#[inline]
 fn check_index(idx: u32, len: usize, what: &str) -> Result<(), JsError> {
-    if idx as usize >= len {
-        return Err(invalid(format!("{what} index {idx} out of bounds")));
+    if (idx as usize) < len {
+        return Ok(());
     }
-    Ok(())
+    Err(index_oob_error(idx, what))
+}
+
+#[cold]
+#[inline(never)]
+fn index_oob_error(idx: u32, what: &str) -> JsError {
+    invalid(format!("{what} index {idx} out of bounds"))
 }
 
 fn verify_ext(
@@ -652,7 +683,7 @@ fn verify_ext(
     word: u32,
     payload: u32,
     pc: usize,
-    jumps: &mut Vec<(usize, i64)>,
+    jumps: &mut SmallVec<[(usize, i64); 8]>,
 ) -> Result<(), JsError> {
     let raw = decode_a(word);
     let op = ext_op_from_byte(raw)
@@ -673,9 +704,7 @@ fn verify_ext(
         | ExtOp::Ge
         | ExtOp::In
         | ExtOp::InstanceOf => {
-            check_reg(arg0 as u8, max)?;
-            check_reg(b0, max)?;
-            check_reg(b1, max)?;
+            check_reg3(arg0 as u8, b0, b1, max)?;
         }
         ExtOp::BitNot
         | ExtOp::Pos
@@ -686,8 +715,7 @@ fn verify_ext(
         | ExtOp::Yield
         | ExtOp::YieldStar
         | ExtOp::Await => {
-            check_reg(arg0 as u8, max)?;
-            check_reg(b0, max)?;
+            check_reg2(arg0 as u8, b0, max)?;
         }
         ExtOp::TypeOfGlobal
         | ExtOp::SetGlobalIc
@@ -696,20 +724,14 @@ fn verify_ext(
             if matches!(op, ExtOp::TypeOfGlobal | ExtOp::SetGlobalIc) {
                 check_reg(arg0 as u8, max)?;
             }
-            if op == ExtOp::SetGlobalIc {
-                check_reg(arg0 as u8, max)?;
-            }
             check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
         }
         ExtOp::DeleteProp | ExtOp::GetSuperProp | ExtOp::GetPrivate | ExtOp::HasPrivate => {
-            check_reg(arg0 as u8, max)?;
-            check_reg(b0, max)?;
+            check_reg2(arg0 as u8, b0, max)?;
             check_index(atom_idx, body.atoms.len(), "atom")?;
         }
         ExtOp::DeleteElem | ExtOp::SetProto | ExtOp::DefineComputedProp => {
-            check_reg(arg0 as u8, max)?;
-            check_reg(b0, max)?;
-            check_reg(b1, max)?;
+            check_reg3(arg0 as u8, b0, b1, max)?;
             if op == ExtOp::DefineComputedProp {
                 check_reg(b2, max)?;
             }
@@ -733,12 +755,10 @@ fn verify_ext(
             check_reg(arg0 as u8, max)?;
         }
         ExtOp::GetIter | ExtOp::ForInStart | ExtOp::IterClose => {
-            check_reg(arg0 as u8, max)?;
-            check_reg(b0, max)?;
+            check_reg2(arg0 as u8, b0, max)?;
         }
         ExtOp::IterNext | ExtOp::ForInNext => {
-            check_reg((arg0 & 0xFF) as u8, max)?;
-            check_reg((arg0 >> 8) as u8, max)?;
+            check_reg2((arg0 & 0xFF) as u8, (arg0 >> 8) as u8, max)?;
             let delta = sign_extend_24(payload);
             jumps.push((pc, (pc as i64) + 2 + delta));
         }
@@ -747,8 +767,7 @@ fn verify_ext(
         | ExtOp::DefineSetter
         | ExtOp::SetSuperProp
         | ExtOp::SetPrivate => {
-            check_reg(b0, max)?;
-            check_reg(b1, max)?;
+            check_reg2(b0, b1, max)?;
             check_index(payload >> 16, body.atoms.len(), "atom")?;
         }
         ExtOp::SuperConstruct
@@ -792,10 +811,11 @@ fn sign_extend_24(value: u32) -> i64 {
     i64::from((raw << 8) >> 8)
 }
 
+#[inline]
 fn verify_instruction(
     body: &ChunkBody,
     pc: usize,
-    jumps: &mut Vec<(usize, i64)>,
+    jumps: &mut SmallVec<[(usize, i64); 8]>,
 ) -> Result<usize, JsError> {
     let word = body.code[pc];
     let op = decode_op(word);
@@ -805,8 +825,7 @@ fn verify_instruction(
     let c = decode_c(word);
     match op {
         Opcode::Mov => {
-            check_reg(a, max)?;
-            check_reg(b, max)?;
+            check_reg2(a, b, max)?;
         }
         Opcode::LoadConst => {
             check_reg(a, max)?;
@@ -833,17 +852,13 @@ fn verify_instruction(
         | Opcode::StrictEq
         | Opcode::Lt
         | Opcode::Le => {
-            check_reg(a, max)?;
-            check_reg(b, max)?;
-            check_reg(c, max)?;
+            check_reg3(a, b, c, max)?;
         }
         Opcode::AddIntImm => {
-            check_reg(a, max)?;
-            check_reg(b, max)?;
+            check_reg2(a, b, max)?;
         }
         Opcode::Neg | Opcode::Not => {
-            check_reg(a, max)?;
-            check_reg(decode_bx(word) as u8, max)?;
+            check_reg2(a, decode_bx(word) as u8, max)?;
         }
         Opcode::Jmp => {
             let target = (pc as i64) + 1 + i64::from(decode_sjx(word));
@@ -855,20 +870,16 @@ fn verify_instruction(
             jumps.push((pc, target));
         }
         Opcode::LtJmpFalse | Opcode::LeJmpFalse | Opcode::EqJmpFalse => {
-            check_reg(a, max)?;
-            check_reg(b, max)?;
+            check_reg2(a, b, max)?;
             let target = (pc as i64) + 1 + i64::from(decode_imm8(word));
             jumps.push((pc, target));
         }
         Opcode::GetPropIc | Opcode::SetPropIc => {
-            check_reg(a, max)?;
-            check_reg(b, max)?;
+            check_reg2(a, b, max)?;
             check_index(u32::from(c), body.ics.len(), "ic")?;
         }
         Opcode::GetElem | Opcode::SetElem => {
-            check_reg(a, max)?;
-            check_reg(b, max)?;
-            check_reg(c, max)?;
+            check_reg3(a, b, c, max)?;
         }
         Opcode::GetGlobalIc => {
             check_reg(a, max)?;
@@ -879,16 +890,13 @@ fn verify_instruction(
             check_index(u32::from(decode_bx(word)), body.upvalues.len(), "upvalue")?;
         }
         Opcode::Call => {
-            check_reg(a, max)?;
             check_window(a, u16::from(b) + 2, max)?;
         }
         Opcode::CallMethodIc => {
-            check_reg(a, max)?;
             check_window(a, u16::from(b) + 2, max)?;
             check_index(u32::from(c), body.ics.len(), "ic")?;
         }
         Opcode::Construct => {
-            check_reg(a, max)?;
             check_window(a, u16::from(b) + 1, max)?;
         }
         Opcode::Return => check_reg(a, max)?,
@@ -910,7 +918,12 @@ fn verify_instruction(
 }
 
 /// Verifies one compiled chunk's registers, indices, jumps, and handler ranges.
-pub fn verify_chunk(body: &ChunkBody) -> Result<(), JsError> {
+pub fn verify_chunk(body: &ChunkBody) -> Result<(), crate::error::JsError> {
+    verify_chunk_inner(body).map_err(JsError::into_inner)
+}
+
+#[inline(never)]
+fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     if body.max_regs == 0 || body.max_regs > 256 {
         return Err(invalid(format!(
             "invalid max_regs {} (expected 1..=256)",
@@ -920,24 +933,27 @@ pub fn verify_chunk(body: &ChunkBody) -> Result<(), JsError> {
     if !body.spans.is_empty() && body.spans.len() != body.code.len() {
         return Err(invalid("span table length does not match code length"));
     }
-    let mut boundaries = vec![false; body.code.len() + 1];
-    let mut jumps = Vec::new();
+    let mut boundaries: SmallVec<[u64; 4]> = SmallVec::new();
+    let words = body.code.len().div_ceil(64) + 1;
+    boundaries.resize(words, 0);
+    let mut jumps: SmallVec<[(usize, i64); 8]> = SmallVec::new();
     let mut pc = 0usize;
     while pc < body.code.len() {
-        boundaries[pc] = true;
+        boundaries[pc >> 6] |= 1u64 << (pc & 63);
         pc = verify_instruction(body, pc, &mut jumps)?;
     }
     if pc != body.code.len() {
         return Err(invalid("instruction extends past end of code"));
     }
-    boundaries[body.code.len()] = true;
+    boundaries[body.code.len() >> 6] |= 1u64 << (body.code.len() & 63);
+    let is_boundary = |pc: usize| boundaries[pc >> 6] & (1u64 << (pc & 63)) != 0;
     for (pc, target) in jumps {
         if target < 0 || target >= body.code.len() as i64 {
             return Err(invalid(format!(
                 "jump at pc {pc} targets {target} outside code"
             )));
         }
-        if !boundaries[target as usize] {
+        if !is_boundary(target as usize) {
             return Err(invalid(format!(
                 "jump at pc {pc} targets non-instruction boundary {target}"
             )));
@@ -952,12 +968,12 @@ pub fn verify_chunk(body: &ChunkBody) -> Result<(), JsError> {
                 "exception handler {index} range out of bounds"
             )));
         }
-        if !boundaries[start] || !boundaries[end] {
+        if !is_boundary(start) || !is_boundary(end) {
             return Err(invalid(format!(
                 "exception handler {index} range not on instruction boundary"
             )));
         }
-        if handler_pc >= body.code.len() || !boundaries[handler_pc] {
+        if handler_pc >= body.code.len() || !is_boundary(handler_pc) {
             return Err(invalid(format!(
                 "exception handler {index} handler_pc invalid"
             )));

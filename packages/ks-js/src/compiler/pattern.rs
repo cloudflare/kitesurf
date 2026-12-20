@@ -4,12 +4,15 @@
 
 //! Destructuring binding and assignment codegen.
 
+use smallvec::SmallVec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, FixupKind};
 use crate::compiler::expr::unwrap_paren;
 use crate::compiler::scope::Resolved;
-use crate::error::{JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::Span;
 use crate::parser::ast::*;
 
 impl<'a> Compiler<'a> {
@@ -78,12 +81,13 @@ impl<'a> Compiler<'a> {
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        let items = self.arena.pat_items(elems).to_vec();
+        let arena = self.arena;
+        let items = arena.pat_items(elems);
         let iter = self.alloc_hidden_local(span)?;
         self.emit_ext(ExtOp::GetIter, iter as u16, value_reg as u32, span);
         let done = self.new_label();
         let mut rest: Option<PatId> = None;
-        for item in items {
+        for &item in items {
             if !item.is_none() && matches!(self.arena.pat(item).kind, PatKind::Rest(_)) {
                 rest = Some(item);
                 break;
@@ -164,31 +168,21 @@ impl<'a> Compiler<'a> {
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        let entries = self
-            .arena
-            .pat_props(props)
-            .iter()
-            .map(clone_pat_prop)
-            .collect::<Vec<_>>();
-        let mut excluded = Vec::new();
+        let arena = self.arena;
+        let entries = arena.pat_props(props);
+        let mut excluded: SmallVec<[Atom; 4]> = SmallVec::new();
         for prop in entries {
             match prop {
                 PatProp::KeyValue { key, value } => {
+                    let (key, value) = (*key, *value);
                     if let Some(atom) = self.pat_key_atom(key)? {
                         excluded.push(atom);
                     }
-                    self.emit_obj_get(value_reg, key, span)?;
-                    let mark = self.temp_mark();
-                    let val = self.alloc_temp(span)?;
-                    // emit_obj_get wrote into a temp already? Re-do with explicit register.
-                    let _ = val;
-                    self.free_temps(mark);
                     let out = self.pat_get_into_temp(value_reg, key, span)?;
-                    let bind_mark = self.temp_mark();
                     self.bind_pattern_from_reg(value, out, span)?;
-                    let _ = bind_mark;
                 }
                 PatProp::Shorthand { name, init } => {
+                    let (name, init) = (*name, *init);
                     excluded.push(name);
                     let out = self.pat_get_into_temp(value_reg, PropKey::Ident(name), span)?;
                     if !init.is_none() {
@@ -197,15 +191,12 @@ impl<'a> Compiler<'a> {
                     self.store_ident_value(name, out, span)?;
                 }
                 PatProp::Rest(rest) => {
+                    let rest = *rest;
                     let rest_obj = self.pat_object_rest(value_reg, &excluded, span)?;
                     self.bind_pattern_from_reg(rest, rest_obj, span)?;
                 }
             }
         }
-        Ok(())
-    }
-
-    fn emit_obj_get(&mut self, _obj: u8, _key: PropKey, _span: Span) -> Result<(), JsError> {
         Ok(())
     }
 
@@ -381,8 +372,9 @@ impl<'a> Compiler<'a> {
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        let entries = self.arena.prop_items(props).to_vec();
-        for prop_id in entries {
+        let arena = self.arena;
+        let entries = arena.prop_items(props);
+        for &prop_id in entries {
             self.assign_prop_item(prop_id, value_reg, span)?;
         }
         Ok(())
@@ -467,6 +459,26 @@ enum LValue {
     Private { obj: u8, atom: Atom },
 }
 
+fn is_pure_leaf(arena: &AstArena, expr: ExprId) -> bool {
+    if expr.is_none() {
+        return true;
+    }
+    let id = unwrap_paren(arena, expr);
+    matches!(
+        arena.expr(id).kind,
+        ExprKind::Identifier(_)
+            | ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::Null
+            | ExprKind::This
+            | ExprKind::BigInt(_)
+            | ExprKind::RegExp { .. }
+            | ExprKind::Function(_)
+            | ExprKind::Arrow(_)
+    )
+}
+
 fn compound_binary(op: AssignOp) -> Option<BinaryOp> {
     Some(match op {
         AssignOp::Add => BinaryOp::Add,
@@ -537,7 +549,7 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span)?;
+        let lv = self.prepare_lvalue(target, span, false)?;
         let old = self.alloc_temp(span)?;
         self.load_lvalue(&lv, old, span)?;
         let right = self.operand_reg(value)?.0;
@@ -547,6 +559,71 @@ impl<'a> Compiler<'a> {
         self.emit_mov(dst, new_reg, span);
         self.free_temps(mark);
         Ok(())
+    }
+
+    pub(crate) fn emit_discard_assign(
+        &mut self,
+        target: ExprId,
+        op: AssignOp,
+        value: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let target = unwrap_paren(self.arena, target);
+        if matches!(
+            self.arena.expr(target).kind,
+            ExprKind::Array { .. } | ExprKind::Object { .. }
+        ) {
+            let mark = self.temp_mark();
+            let tmp = self.alloc_temp(span)?;
+            self.compile_expr_to(value, tmp)?;
+            let result = self.assign_destructure_expr(target, tmp, span);
+            self.free_temps(mark);
+            return result;
+        }
+        if let ExprKind::Identifier(atom) = self.arena.expr(target).kind
+            && let Resolved::Local { reg, .. } = self.resolve_name(atom)?
+        {
+            if op == AssignOp::Assign {
+                return self.compile_expr_to(value, reg);
+            }
+            if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) {
+                return self.emit_logical_assign(reg, op, target, value, span);
+            }
+            if let Some(binary) = compound_binary(op) {
+                if let Some(imm) = self.compound_imm(binary, value) {
+                    self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
+                    return Ok(());
+                }
+                let mark = self.temp_mark();
+                let right = self.operand_reg(value)?.0;
+                self.emit_binary_regs(reg, binary, reg, right, span);
+                self.free_temps(mark);
+                return Ok(());
+            }
+        }
+        if op == AssignOp::Assign {
+            let mark = self.temp_mark();
+            let lv = self.prepare_lvalue(target, span, is_pure_leaf(self.arena, value))?;
+            let result = match self.try_direct_local(value)? {
+                Some(reg) => self.store_lvalue(&lv, reg, span),
+                None => {
+                    let tmp = self.alloc_temp(span)?;
+                    let compiled = self.compile_expr_to(value, tmp);
+                    if compiled.is_ok() {
+                        self.store_lvalue(&lv, tmp, span)
+                    } else {
+                        compiled
+                    }
+                }
+            };
+            self.free_temps(mark);
+            return result;
+        }
+        let mark = self.temp_mark();
+        let dst = self.alloc_temp(span)?;
+        let result = self.emit_assign(dst, op, target, value, span);
+        self.free_temps(mark);
+        result
     }
 
     fn compound_imm(&mut self, binary: BinaryOp, value: ExprId) -> Option<i8> {
@@ -603,7 +680,7 @@ impl<'a> Compiler<'a> {
             }
         }
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span)?;
+        let lv = self.prepare_lvalue(target, span, is_pure_leaf(self.arena, value))?;
         let result = self.compile_expr_to(value, dst);
         if result.is_ok() {
             self.store_lvalue(&lv, dst, span)?;
@@ -622,7 +699,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let end = self.new_label();
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span)?;
+        let lv = self.prepare_lvalue(target, span, false)?;
         self.load_lvalue(&lv, dst, span)?;
         match op {
             AssignOp::And => self.emit_jmp_if_false_label(dst, end, span),
@@ -643,13 +720,18 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span)?;
+        let lv = self.prepare_lvalue(target, span, false)?;
         let result = self.store_lvalue(&lv, value_reg, span);
         self.free_temps(mark);
         result
     }
 
-    fn prepare_lvalue(&mut self, target: ExprId, span: Span) -> Result<LValue, JsError> {
+    fn prepare_lvalue(
+        &mut self,
+        target: ExprId,
+        span: Span,
+        allow_direct: bool,
+    ) -> Result<LValue, JsError> {
         let node = self.arena.expr(target);
         match &node.kind {
             ExprKind::Identifier(atom) => match self.resolve_name(*atom)? {
@@ -660,8 +742,23 @@ impl<'a> Compiler<'a> {
             ExprKind::Member {
                 object, property, ..
             } => {
-                let obj = self.alloc_temp(span)?;
-                self.compile_expr_to(*object, obj)?;
+                let immutable_object = (self.ctx().flags & ChunkFlags::DERIVED_CTOR) == 0
+                    && matches!(
+                        self.arena.expr(unwrap_paren(self.arena, *object)).kind,
+                        ExprKind::This
+                    );
+                let obj = match allow_direct || immutable_object {
+                    true => self.try_direct_local(*object)?,
+                    false => None,
+                };
+                let obj = match obj {
+                    Some(reg) => reg,
+                    None => {
+                        let tmp = self.alloc_temp(span)?;
+                        self.compile_expr_to(*object, tmp)?;
+                        tmp
+                    }
+                };
                 match property {
                     MemberProp::Ident(atom) => {
                         if let Some(slot) = self.ic_slot(*atom) {
@@ -678,8 +775,19 @@ impl<'a> Compiler<'a> {
                     }
                     MemberProp::Private(atom) => Ok(LValue::Private { obj, atom: *atom }),
                     MemberProp::Expr(key_expr) => {
-                        let key = self.alloc_temp(span)?;
-                        self.compile_expr_to(*key_expr, key)?;
+                        let key_allow = allow_direct && is_pure_leaf(self.arena, *key_expr);
+                        let key = match key_allow {
+                            true => self.try_direct_local(*key_expr)?,
+                            false => None,
+                        };
+                        let key = match key {
+                            Some(reg) => reg,
+                            None => {
+                                let tmp = self.alloc_temp(span)?;
+                                self.compile_expr_to(*key_expr, tmp)?;
+                                tmp
+                            }
+                        };
                         Ok(LValue::Elem { obj, key })
                     }
                 }
@@ -694,8 +802,9 @@ impl<'a> Compiler<'a> {
         dst: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        let text = self.atoms.resolve(atom).unwrap_or("").to_owned();
-        let units: Vec<u16> = text.encode_utf16().collect();
+        let text = self.atoms.resolve(atom).unwrap_or("");
+        let mut units: SmallVec<[u16; 32]> = SmallVec::new();
+        units.extend(text.encode_utf16());
         let value = self.string_const_value(&units);
         self.emit_const_value(dst, value, span)
     }
@@ -770,7 +879,7 @@ impl<'a> Compiler<'a> {
             return self.emit_update_local(dst, reg, imm, prefix, span);
         }
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span)?;
+        let lv = self.prepare_lvalue(target, span, false)?;
         let old = self.alloc_temp(span)?;
         self.load_lvalue(&lv, old, span)?;
         let new_reg = self.alloc_temp(span)?;
@@ -805,19 +914,5 @@ impl<'a> Compiler<'a> {
         self.emit_mov(dst, reg, span);
         self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
         Ok(())
-    }
-}
-
-fn clone_pat_prop(prop: &PatProp) -> PatProp {
-    match prop {
-        PatProp::KeyValue { key, value } => PatProp::KeyValue {
-            key: *key,
-            value: *value,
-        },
-        PatProp::Shorthand { name, init } => PatProp::Shorthand {
-            name: *name,
-            init: *init,
-        },
-        PatProp::Rest(rest) => PatProp::Rest(*rest),
     }
 }

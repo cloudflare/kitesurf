@@ -11,12 +11,14 @@ use super::super::lexer::{Punct, TokenKind};
 use super::super::stmt::{MethodOptions, ParamArity};
 use super::super::Parser;
 use crate::atom::Atom;
-use crate::error::{JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::Span;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ShorthandInfo {
     pub(crate) atom: Atom,
     pub(crate) span: Span,
+    pub(crate) has_escape: bool,
 }
 
 pub(crate) struct ParsedKey {
@@ -37,7 +39,7 @@ fn is_property_key_start(kind: TokenKind) -> bool {
 
 impl Parser<'_> {
     pub(crate) fn parse_prop_key(&mut self) -> Result<ParsedKey, JsError> {
-        let token = self.cur.clone();
+        let token = self.cur;
         match token.kind {
             TokenKind::Punct(Punct::LBracket) => {
                 self.bump()?;
@@ -83,6 +85,7 @@ impl Parser<'_> {
                     shorthand: Some(ShorthandInfo {
                         atom,
                         span: token.span,
+                        has_escape,
                     }),
                 })
             }
@@ -200,7 +203,7 @@ impl Parser<'_> {
         let Some(info) = parsed.shorthand else {
             return Err(JsError::syntax("Expected ':'", self.cur.span));
         };
-        self.check_identifier_reference(info.atom, info.span)?;
+        self.check_identifier_reference(info.atom, info.span, info.has_escape)?;
         if self.at_punct(Punct::Assign) {
             self.bump()?;
             let init = self.parse_assignment_expression()?;

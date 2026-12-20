@@ -6,10 +6,21 @@
 //! Pass 1 hoists var/function and block lexical bindings with init spans; pass 2
 //! resolves identifiers while emitting and chains upvalue descriptors through parents.
 
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::UpvalueDesc;
-use crate::error::{ErrorKind, JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::{ErrorKind, Span};
 use crate::parser::ast::*;
+
+mod refscan;
+
+pub(crate) use refscan::analyze_lexicals;
+
+/// Bound name with its source span.
+pub(crate) type NameList = SmallVec<[(Atom, Span); 8]>;
 
 /// Lexical binding category used for TDZ and Annex B decisions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,20 +63,57 @@ pub(crate) struct Binding {
 /// One active lexical scope belonging to a function frame.
 #[derive(Clone, Debug)]
 pub(crate) struct ScopeFrame {
-    pub bindings: Vec<Binding>,
+    pub bindings: SmallVec<[Binding; 8]>,
+    atoms: SmallVec<[Atom; 8]>,
+    index: Option<FxHashMap<Atom, u32>>,
     pub start_reg: u8,
 }
+
+const SCOPE_INDEX_THRESHOLD: usize = 12;
 
 impl ScopeFrame {
     pub(crate) fn new(start_reg: u8) -> Self {
         Self {
-            bindings: Vec::new(),
+            bindings: SmallVec::new(),
+            atoms: SmallVec::new(),
+            index: None,
             start_reg,
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn push_binding(&mut self, binding: Binding) {
+        let slot = self.bindings.len() as u32;
+        self.atoms.push(binding.atom);
+        self.bindings.push(binding);
+        if let Some(index) = &mut self.index {
+            index.entry(binding.atom).or_insert(slot);
+        } else if self.bindings.len() > SCOPE_INDEX_THRESHOLD {
+            self.build_index();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_index(&mut self) {
+        let mut index = FxHashMap::default();
+        index.reserve(self.bindings.len() * 2);
+        for (i, entry) in self.bindings.iter().enumerate() {
+            index.entry(entry.atom).or_insert(i as u32);
+        }
+        self.index = Some(index);
+    }
+
+    #[inline(always)]
     pub(crate) fn find(&self, atom: Atom) -> Option<Binding> {
-        self.bindings.iter().find(|b| b.atom == atom).copied()
+        if let Some(index) = &self.index {
+            return index
+                .get(&atom)
+                .and_then(|&slot| self.bindings.get(slot as usize))
+                .copied();
+        }
+        let pos = self.atoms.iter().position(|&entry| entry == atom)?;
+        self.bindings.get(pos).copied()
     }
 }
 
@@ -93,10 +141,15 @@ pub(crate) struct LexDecl {
     pub atom: Atom,
     pub kind: BindingKind,
     pub init_pos: u32,
+    /// Set when a reference to `atom` occurs before `init_pos`.
+    pub needs_tdz: bool,
 }
 
+/// Block-scope lexical declarations collected in source order.
+pub(crate) type LexDecls = SmallVec<[LexDecl; 8]>;
+
 /// Collects identifier names bound by a pattern.
-pub(crate) fn pattern_names(arena: &AstArena, pat: PatId, out: &mut Vec<(Atom, Span)>) {
+pub(crate) fn pattern_names(arena: &AstArena, pat: PatId, out: &mut NameList) {
     if pat.is_none() {
         return;
     }
@@ -123,8 +176,9 @@ pub(crate) fn pattern_names(arena: &AstArena, pat: PatId, out: &mut Vec<(Atom, S
 }
 
 /// Collects direct block-level lexical declarations.
-pub(crate) fn collect_block_lexicals(arena: &AstArena, stmts: &[StmtId]) -> Vec<LexDecl> {
-    let mut out = Vec::new();
+pub(crate) fn collect_block_lexicals(arena: &AstArena, stmts: &[StmtId]) -> LexDecls {
+    let mut out = LexDecls::new();
+    let mut names = NameList::new();
     for &stmt_id in stmts {
         let stmt = arena.stmt(stmt_id);
         match &stmt.kind {
@@ -139,13 +193,23 @@ pub(crate) fn collect_block_lexicals(arena: &AstArena, stmts: &[StmtId]) -> Vec<
                     } else {
                         arena.expr(decl.init).span.end
                     };
-                    let mut names = Vec::new();
-                    pattern_names(arena, decl.pat, &mut names);
-                    for (atom, _) in names {
+                    if let PatKind::Ident(atom) = arena.pat(decl.pat).kind {
                         out.push(LexDecl {
                             atom,
                             kind: binding_kind,
                             init_pos,
+                            needs_tdz: false,
+                        });
+                        continue;
+                    }
+                    names.clear();
+                    pattern_names(arena, decl.pat, &mut names);
+                    for &(atom, _) in &names {
+                        out.push(LexDecl {
+                            atom,
+                            kind: binding_kind,
+                            init_pos,
+                            needs_tdz: false,
                         });
                     }
                 }
@@ -157,6 +221,7 @@ pub(crate) fn collect_block_lexicals(arena: &AstArena, stmts: &[StmtId]) -> Vec<
                         atom,
                         kind: BindingKind::Class,
                         init_pos: node.span.end,
+                        needs_tdz: false,
                     });
                 }
             }
@@ -167,6 +232,7 @@ pub(crate) fn collect_block_lexicals(arena: &AstArena, stmts: &[StmtId]) -> Vec<
                         atom,
                         kind: BindingKind::Function,
                         init_pos: 0,
+                        needs_tdz: false,
                     });
                 }
             }
@@ -181,8 +247,8 @@ pub(crate) fn collect_function_vars(
     arena: &AstArena,
     stmts: &[StmtId],
     sloppy: bool,
-) -> Vec<(Atom, BindingKind)> {
-    let mut out = Vec::new();
+) -> SmallVec<[(Atom, BindingKind); 8]> {
+    let mut out = SmallVec::new();
     for &stmt_id in stmts {
         let stmt = arena.stmt(stmt_id);
         if matches!(stmt.kind, StmtKind::FunctionDecl { .. }) {
@@ -203,7 +269,7 @@ fn collect_vars_stmt(
     arena: &AstArena,
     stmt_id: StmtId,
     sloppy: bool,
-    out: &mut Vec<(Atom, BindingKind)>,
+    out: &mut SmallVec<[(Atom, BindingKind); 8]>,
 ) {
     let stmt = arena.stmt(stmt_id);
     match &stmt.kind {
@@ -212,7 +278,7 @@ fn collect_vars_stmt(
             decls,
         } => {
             for decl in arena.declarators(*decls) {
-                let mut names = Vec::new();
+                let mut names = NameList::new();
                 pattern_names(arena, decl.pat, &mut names);
                 out.extend(names.into_iter().map(|(a, _)| (a, BindingKind::Var)));
             }
@@ -241,7 +307,7 @@ fn collect_vars_stmt(
         StmtKind::For { init, body, .. } => {
             if let ForInit::Var(VarKind::Var, decls) = init {
                 for decl in arena.declarators(*decls) {
-                    let mut names = Vec::new();
+                    let mut names = NameList::new();
                     pattern_names(arena, decl.pat, &mut names);
                     out.extend(names.into_iter().map(|(a, _)| (a, BindingKind::Var)));
                 }
@@ -251,7 +317,7 @@ fn collect_vars_stmt(
         StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
             if let ForHead::Var(VarKind::Var, decls) = left {
                 for decl in arena.declarators(*decls) {
-                    let mut names = Vec::new();
+                    let mut names = NameList::new();
                     pattern_names(arena, decl.pat, &mut names);
                     out.extend(names.into_iter().map(|(a, _)| (a, BindingKind::Var)));
                 }
@@ -288,560 +354,8 @@ fn collect_vars_stmt(
     }
 }
 
-/// Returns the first byte offset where `atom` appears before `limit`.
-pub(crate) fn first_ref_before(arena: &AstArena, stmts: &[StmtId], atom: Atom, limit: u32) -> bool {
-    let mut finder = RefFinder {
-        arena,
-        atom,
-        limit,
-        found: false,
-    };
-    for &stmt in stmts {
-        finder.stmt(stmt);
-        if finder.found {
-            return true;
-        }
-    }
-    false
-}
-
-/// Finds references of a single atom in statement, expression, and pattern trees.
-struct RefFinder<'a> {
-    arena: &'a AstArena,
-    atom: Atom,
-    limit: u32,
-    found: bool,
-}
-
-impl RefFinder<'_> {
-    fn hit(&mut self, atom: Atom, span: Span) -> bool {
-        if atom == self.atom && span.start < self.limit {
-            self.found = true;
-        }
-        self.found
-    }
-
-    fn stmt(&mut self, id: StmtId) {
-        if self.found || id.is_none() {
-            return;
-        }
-        let node = self.arena.stmt(id);
-        match &node.kind {
-            StmtKind::Block { body } => {
-                for &s in self.arena.stmt_items(*body) {
-                    self.stmt(s);
-                }
-            }
-            StmtKind::Expr { expr } => self.expr(*expr),
-            StmtKind::VarDecl { decls, .. } => {
-                for d in self.arena.declarators(*decls) {
-                    self.pat(d.pat);
-                    self.expr(d.init);
-                }
-            }
-            StmtKind::If {
-                test,
-                consequent,
-                alternate,
-            } => {
-                self.expr(*test);
-                self.stmt(*consequent);
-                self.stmt(*alternate);
-            }
-            StmtKind::For {
-                init,
-                test,
-                update,
-                body,
-            } => {
-                match init {
-                    ForInit::Expr(e) => self.expr(*e),
-                    ForInit::Var(_, decls) => {
-                        for d in self.arena.declarators(*decls) {
-                            self.pat(d.pat);
-                            self.expr(d.init);
-                        }
-                    }
-                    ForInit::None => {}
-                }
-                self.expr(*test);
-                self.expr(*update);
-                self.stmt(*body);
-            }
-            StmtKind::ForIn { left, right, body }
-            | StmtKind::ForOf {
-                left, right, body, ..
-            } => {
-                self.head(left);
-                self.expr(*right);
-                self.stmt(*body);
-            }
-            StmtKind::While { test, body } => {
-                self.expr(*test);
-                self.stmt(*body);
-            }
-            StmtKind::DoWhile { body, test } => {
-                self.stmt(*body);
-                self.expr(*test);
-            }
-            StmtKind::Switch {
-                discriminant,
-                cases,
-            } => {
-                self.expr(*discriminant);
-                for case in self.arena.cases(*cases) {
-                    self.expr(case.test);
-                    for &s in self.arena.stmt_items(case.consequent) {
-                        self.stmt(s);
-                    }
-                }
-            }
-            StmtKind::Try {
-                block,
-                handler,
-                finalizer,
-            } => {
-                self.stmt(*block);
-                if let Some(clause) = handler {
-                    self.pat(clause.param);
-                    self.stmt(clause.body);
-                }
-                self.stmt(*finalizer);
-            }
-            StmtKind::Throw { arg } | StmtKind::Return { arg } => self.expr(*arg),
-            StmtKind::With { object, body } => {
-                self.expr(*object);
-                self.stmt(*body);
-            }
-            StmtKind::Labeled { body, .. } => self.stmt(*body),
-            StmtKind::FunctionDecl { func } => self.function(*func),
-            StmtKind::ClassDecl { class } => self.class(*class),
-            StmtKind::Empty
-            | StmtKind::Break { .. }
-            | StmtKind::Continue { .. }
-            | StmtKind::Debugger => {}
-        }
-    }
-
-    fn head(&mut self, head: &ForHead) {
-        match head {
-            ForHead::Var(_, decls) => {
-                for d in self.arena.declarators(*decls) {
-                    self.pat(d.pat);
-                }
-            }
-            ForHead::Expr(e) => self.expr(*e),
-        }
-    }
-
-    fn pat(&mut self, id: PatId) {
-        if self.found || id.is_none() {
-            return;
-        }
-        if matches!(self.arena.pat(id).kind, PatKind::Ident(_)) {
-            let node = self.arena.pat(id);
-            if let PatKind::Ident(atom) = node.kind {
-                self.hit(atom, node.span);
-            }
-            return;
-        }
-        let node = self.arena.pat(id);
-        match &node.kind {
-            PatKind::Ident(_) => {}
-            PatKind::Array { elems } => {
-                for &p in self.arena.pat_items(*elems) {
-                    self.pat(p);
-                }
-            }
-            PatKind::Object { props } => {
-                for prop in self.arena.pat_props(*props) {
-                    match prop {
-                        PatProp::KeyValue { key, value } => {
-                            self.prop_key(key);
-                            self.pat(*value);
-                        }
-                        PatProp::Shorthand { name, init } => {
-                            self.hit(*name, node.span);
-                            self.expr(*init);
-                        }
-                        PatProp::Rest(rest) => self.pat(*rest),
-                    }
-                }
-            }
-            PatKind::Default { pat, init } => {
-                self.pat(*pat);
-                self.expr(*init);
-            }
-            PatKind::Rest(inner) => self.pat(*inner),
-        }
-    }
-
-    fn prop_key(&mut self, key: &PropKey) {
-        match key {
-            PropKey::Computed(e) => self.expr(*e),
-            PropKey::Ident(atom) => {
-                if let Some(expr) = self.arena.exprs.first() {
-                    let _ = expr;
-                }
-                let _ = atom;
-            }
-            _ => {}
-        }
-    }
-
-    fn function(&mut self, id: FnId) {
-        let node = &self.arena.functions[id.0 as usize];
-        for &p in self.arena.pat_items(node.params) {
-            self.pat(p);
-        }
-        for &s in self.arena.stmt_items(node.body) {
-            self.stmt(s);
-        }
-        self.expr(node.expr_body);
-    }
-
-    fn class(&mut self, id: ClassId) {
-        let node = &self.arena.classes[id.0 as usize];
-        self.expr(node.heritage);
-        for elem in self.arena.class_elems(node.elems) {
-            match elem {
-                ClassElementAst::Method { key, func, .. } => {
-                    self.prop_key(key);
-                    self.function(*func);
-                }
-                ClassElementAst::Field { key, value, .. } => {
-                    self.prop_key(key);
-                    self.expr(*value);
-                }
-                ClassElementAst::StaticBlock { body, .. } => {
-                    for &s in self.arena.stmt_items(*body) {
-                        self.stmt(s);
-                    }
-                }
-            }
-        }
-    }
-
-    fn expr(&mut self, id: ExprId) {
-        if self.found || id.is_none() {
-            return;
-        }
-        let node = self.arena.expr(id);
-        match &node.kind {
-            ExprKind::Identifier(atom) => {
-                self.hit(*atom, node.span);
-            }
-            ExprKind::Array { elems } => {
-                for elem in self.arena.array_elems(*elems) {
-                    if let ArrayElem::Expr(e) = elem {
-                        self.expr(*e);
-                    }
-                }
-            }
-            ExprKind::Object { props } => {
-                for prop_id in self.arena.prop_items(*props) {
-                    match &self.arena.props[prop_id.0 as usize] {
-                        PropAst::Init { key, value, .. } => {
-                            self.prop_key(key);
-                            self.expr(*value);
-                        }
-                        PropAst::Method { key, func, .. } => {
-                            self.prop_key(key);
-                            self.function(*func);
-                        }
-                        PropAst::Spread { arg } => self.expr(*arg),
-                        PropAst::CoverInitialized { init, .. } => self.expr(*init),
-                    }
-                }
-            }
-            ExprKind::Template { parts } => self.template(*parts),
-            ExprKind::TaggedTemplate { tag, parts } => {
-                self.expr(*tag);
-                self.template(*parts);
-            }
-            ExprKind::Function(func) | ExprKind::Arrow(func) => self.function(*func),
-            ExprKind::Class(class) => self.class(*class),
-            ExprKind::Unary { arg, .. } | ExprKind::Update { arg, .. } => self.expr(*arg),
-            ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-                self.expr(*left);
-                self.expr(*right);
-            }
-            ExprKind::Assign { target, value, .. } => {
-                self.expr(*target);
-                self.expr(*value);
-            }
-            ExprKind::Conditional {
-                test,
-                consequent,
-                alternate,
-            } => {
-                self.expr(*test);
-                self.expr(*consequent);
-                self.expr(*alternate);
-            }
-            ExprKind::Sequence { items } => {
-                for &e in self.arena.expr_items(*items) {
-                    self.expr(e);
-                }
-            }
-            ExprKind::Member {
-                object, property, ..
-            } => {
-                self.expr(*object);
-                if let MemberProp::Expr(e) = property {
-                    self.expr(*e);
-                }
-            }
-            ExprKind::Call { callee, args, .. } => {
-                self.expr(*callee);
-                for &a in self.arena.expr_items(*args) {
-                    self.expr(a);
-                }
-            }
-            ExprKind::New { callee, args } => {
-                self.expr(*callee);
-                for &a in self.arena.expr_items(*args) {
-                    self.expr(a);
-                }
-            }
-            ExprKind::Spread { arg } | ExprKind::Yield { arg, .. } => self.expr(*arg),
-            ExprKind::Await { arg } => self.expr(*arg),
-            ExprKind::ImportCall { args } => {
-                for &a in self.arena.expr_items(*args) {
-                    self.expr(a);
-                }
-            }
-            ExprKind::Paren { inner } => self.expr(*inner),
-            _ => {}
-        }
-    }
-
-    fn template(&mut self, range: Range) {
-        for part in self.arena.template_parts(range) {
-            if let TemplatePart::Expr(e) = part {
-                self.expr(*e);
-            }
-        }
-    }
-}
-
-/// Returns `true` when `atom` appears anywhere in the statement list.
-pub(crate) fn mentions_atom(arena: &AstArena, stmts: &[StmtId], atom: Atom) -> bool {
-    first_ref_before(arena, stmts, atom, u32::MAX)
-}
-
-/// Returns `true` when `atom` appears in an expression tree.
-pub(crate) fn expr_mentions(arena: &AstArena, expr: ExprId, atom: Atom) -> bool {
-    if expr.is_none() {
-        return false;
-    }
-    let mut finder = RefFinder {
-        arena,
-        atom,
-        limit: u32::MAX,
-        found: false,
-    };
-    finder.expr(expr);
-    finder.found
-}
-
-/// Detects syntactic `with` or direct `eval(...)` in one function body.
-pub(crate) fn body_has_dynamic_env(arena: &AstArena, stmts: &[StmtId], eval_atom: Atom) -> bool {
-    let mut scan = DynamicScan {
-        arena,
-        eval_atom,
-        found: false,
-    };
-    for &stmt in stmts {
-        scan.stmt(stmt);
-        if scan.found {
-            return true;
-        }
-    }
-    false
-}
-
-struct DynamicScan<'a> {
-    arena: &'a AstArena,
-    eval_atom: Atom,
-    found: bool,
-}
-
-impl DynamicScan<'_> {
-    fn stmt(&mut self, id: StmtId) {
-        if self.found || id.is_none() {
-            return;
-        }
-        let node = self.arena.stmt(id);
-        match &node.kind {
-            StmtKind::With { object, body } => {
-                self.found = true;
-                self.expr(*object);
-                let _ = body;
-            }
-            StmtKind::Block { body } => {
-                for &s in self.arena.stmt_items(*body) {
-                    self.stmt(s);
-                }
-            }
-            StmtKind::Expr { expr } | StmtKind::Throw { arg: expr } => self.expr(*expr),
-            StmtKind::Return { arg } => self.expr(*arg),
-            StmtKind::VarDecl { decls, .. } => {
-                for d in self.arena.declarators(*decls) {
-                    self.expr(d.init);
-                }
-            }
-            StmtKind::If {
-                test,
-                consequent,
-                alternate,
-            } => {
-                self.expr(*test);
-                self.stmt(*consequent);
-                self.stmt(*alternate);
-            }
-            StmtKind::For {
-                init,
-                test,
-                update,
-                body,
-            } => {
-                match init {
-                    ForInit::Expr(e) => self.expr(*e),
-                    ForInit::Var(_, decls) => {
-                        for d in self.arena.declarators(*decls) {
-                            self.expr(d.init);
-                        }
-                    }
-                    ForInit::None => {}
-                }
-                self.expr(*test);
-                self.expr(*update);
-                self.stmt(*body);
-            }
-            StmtKind::ForIn { right, body, .. } | StmtKind::ForOf { right, body, .. } => {
-                self.expr(*right);
-                self.stmt(*body);
-            }
-            StmtKind::While { test, body } => {
-                self.expr(*test);
-                self.stmt(*body);
-            }
-            StmtKind::DoWhile { body, test } => {
-                self.stmt(*body);
-                self.expr(*test);
-            }
-            StmtKind::Switch {
-                discriminant,
-                cases,
-            } => {
-                self.expr(*discriminant);
-                for case in self.arena.cases(*cases) {
-                    self.expr(case.test);
-                    for &s in self.arena.stmt_items(case.consequent) {
-                        self.stmt(s);
-                    }
-                }
-            }
-            StmtKind::Try {
-                block,
-                handler,
-                finalizer,
-            } => {
-                self.stmt(*block);
-                if let Some(clause) = handler {
-                    self.stmt(clause.body);
-                }
-                self.stmt(*finalizer);
-            }
-            StmtKind::Labeled { body, .. } => self.stmt(*body),
-            _ => {}
-        }
-    }
-
-    fn expr(&mut self, id: ExprId) {
-        if self.found || id.is_none() {
-            return;
-        }
-        let node = self.arena.expr(id);
-        match &node.kind {
-            ExprKind::Call { callee, args, .. } => {
-                if let ExprKind::Identifier(atom) = self.arena.expr(*callee).kind
-                    && atom == self.eval_atom
-                {
-                    self.found = true;
-                    return;
-                }
-                self.expr(*callee);
-                for &a in self.arena.expr_items(*args) {
-                    self.expr(a);
-                }
-            }
-            ExprKind::Array { elems } => {
-                for elem in self.arena.array_elems(*elems) {
-                    if let ArrayElem::Expr(e) = elem {
-                        self.expr(*e);
-                    }
-                }
-            }
-            ExprKind::Object { props } => {
-                for prop_id in self.arena.prop_items(*props) {
-                    if let PropAst::Init { value, .. }
-                    | PropAst::Spread { arg: value }
-                    | PropAst::CoverInitialized { init: value, .. } =
-                        &self.arena.props[prop_id.0 as usize]
-                    {
-                        self.expr(*value);
-                    }
-                }
-            }
-            ExprKind::Unary { arg, .. } | ExprKind::Update { arg, .. } => self.expr(*arg),
-            ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-                self.expr(*left);
-                self.expr(*right);
-            }
-            ExprKind::Assign { target, value, .. } => {
-                self.expr(*target);
-                self.expr(*value);
-            }
-            ExprKind::Conditional {
-                test,
-                consequent,
-                alternate,
-            } => {
-                self.expr(*test);
-                self.expr(*consequent);
-                self.expr(*alternate);
-            }
-            ExprKind::Sequence { items } => {
-                for &e in self.arena.expr_items(*items) {
-                    self.expr(e);
-                }
-            }
-            ExprKind::Member {
-                object, property, ..
-            } => {
-                self.expr(*object);
-                if let MemberProp::Expr(e) = property {
-                    self.expr(*e);
-                }
-            }
-            ExprKind::New { callee, args } => {
-                self.expr(*callee);
-                for &a in self.arena.expr_items(*args) {
-                    self.expr(a);
-                }
-            }
-            ExprKind::Spread { arg } | ExprKind::Yield { arg, .. } | ExprKind::Await { arg } => {
-                self.expr(*arg);
-            }
-            ExprKind::Paren { inner } => self.expr(*inner),
-            _ => {}
-        }
-    }
-}
-
 impl<'a> crate::compiler::emit::Compiler<'a> {
+    #[inline(always)]
     fn find_in_func_scopes(&self, func_idx: usize, atom: Atom) -> Option<Binding> {
         let ctx = self.funcs.get(func_idx)?;
         for frame in ctx.scopes.iter().rev() {
@@ -961,12 +475,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
     /// Looks up a binding in the function root scope (for Annex B outer writes).
     pub(crate) fn lookup_func_root(&self, atom: Atom) -> Option<Binding> {
         let ctx = self.funcs.get(self.cur)?;
-        ctx.scopes
-            .get(ctx.func_scope)?
-            .bindings
-            .iter()
-            .find(|b| b.atom == atom)
-            .copied()
+        ctx.scopes.get(ctx.func_scope)?.find(atom)
     }
 
     /// Returns true when the current function has any captured binding in scope.

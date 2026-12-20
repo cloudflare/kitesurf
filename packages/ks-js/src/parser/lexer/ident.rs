@@ -6,7 +6,10 @@
 
 use super::swar::ascii_ident_continue_len;
 use super::{Kw, TokenKind};
-use crate::error::{JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::Span;
+
+pub(super) use super::swar::ascii_ident_continue_len as ascii_ident_len;
 
 #[inline]
 pub(super) fn is_ascii_ident_start(b: u8) -> bool {
@@ -126,6 +129,25 @@ pub(super) fn lex_ident(
     bytes: &[u8],
     private: bool,
 ) -> Result<(usize, TokenKind), JsError> {
+    if !private && bytes.get(start).is_some_and(|&b| is_ascii_ident_start(b)) {
+        let mut end = start + 1;
+        end += ascii_ident_continue_len(&bytes[end..]);
+        if let Some(&b) = bytes.get(end)
+            && (b == b'\\' || b >= 0x80)
+        {
+            return lex_ident_general(start, source, bytes, private);
+        }
+        return Ok((end, keyword_or_ident(&bytes[start..end])));
+    }
+    lex_ident_general(start, source, bytes, private)
+}
+
+fn lex_ident_general(
+    start: usize,
+    source: &str,
+    bytes: &[u8],
+    private: bool,
+) -> Result<(usize, TokenKind), JsError> {
     let mut pos = start + usize::from(private);
     let mut has_escape = false;
     pos = scan_ident_start(pos, source, bytes, start, &mut has_escape)?;
@@ -161,7 +183,7 @@ pub(super) fn lex_ident(
     let kind = if has_escape {
         TokenKind::Ident { has_escape: true }
     } else {
-        keyword_or_ident(&source[start..pos])
+        keyword_or_ident(&bytes[start..pos])
     };
     Ok((pos, kind))
 }
@@ -243,47 +265,113 @@ pub(crate) fn decode_identifier(source: &str, span: Span) -> Result<String, JsEr
     Ok(out)
 }
 
-fn keyword_or_ident(text: &str) -> TokenKind {
-    let kw = match text {
-        "break" => Some(Kw::Break),
-        "case" => Some(Kw::Case),
-        "catch" => Some(Kw::Catch),
-        "class" => Some(Kw::Class),
-        "const" => Some(Kw::Const),
-        "continue" => Some(Kw::Continue),
-        "debugger" => Some(Kw::Debugger),
-        "default" => Some(Kw::Default),
-        "delete" => Some(Kw::Delete),
-        "do" => Some(Kw::Do),
-        "else" => Some(Kw::Else),
-        "enum" => Some(Kw::Enum),
-        "export" => Some(Kw::Export),
-        "extends" => Some(Kw::Extends),
-        "false" => Some(Kw::False),
-        "finally" => Some(Kw::Finally),
-        "for" => Some(Kw::For),
-        "function" => Some(Kw::Function),
-        "if" => Some(Kw::If),
-        "import" => Some(Kw::Import),
-        "in" => Some(Kw::In),
-        "instanceof" => Some(Kw::Instanceof),
-        "new" => Some(Kw::New),
-        "null" => Some(Kw::Null),
-        "return" => Some(Kw::Return),
-        "super" => Some(Kw::Super),
-        "switch" => Some(Kw::Switch),
-        "this" => Some(Kw::This),
-        "throw" => Some(Kw::Throw),
-        "true" => Some(Kw::True),
-        "try" => Some(Kw::Try),
-        "typeof" => Some(Kw::Typeof),
-        "var" => Some(Kw::Var),
-        "void" => Some(Kw::Void),
-        "while" => Some(Kw::While),
-        "with" => Some(Kw::With),
+const fn kw_lengths_lut() -> [u16; 128] {
+    let mut table = [0u16; 128];
+    table[b'b' as usize] = 8;
+    table[b'c' as usize] = 76;
+    table[b'd' as usize] = 113;
+    table[b'e' as usize] = 52;
+    table[b'f' as usize] = 106;
+    table[b'i' as usize] = 273;
+    table[b'n' as usize] = 6;
+    table[b'r' as usize] = 16;
+    table[b's' as usize] = 24;
+    table[b't' as usize] = 30;
+    table[b'v' as usize] = 6;
+    table[b'w' as usize] = 12;
+    table
+}
+
+static KW_LENGTHS: [u16; 128] = kw_lengths_lut();
+
+pub(super) fn keyword_tag(bytes: &[u8]) -> Option<Kw> {
+    let first = *bytes.first()?;
+    if first >= 128 {
+        return None;
+    }
+    let len = bytes.len();
+    if !(2..=10).contains(&len) || (KW_LENGTHS[first as usize] & (1u16 << (len - 2))) == 0 {
+        return None;
+    }
+    match first {
+        b'b' => match bytes {
+            b"break" => Some(Kw::Break),
+            _ => None,
+        },
+        b'c' => match bytes {
+            b"case" => Some(Kw::Case),
+            b"catch" => Some(Kw::Catch),
+            b"class" => Some(Kw::Class),
+            b"const" => Some(Kw::Const),
+            b"continue" => Some(Kw::Continue),
+            _ => None,
+        },
+        b'd' => match bytes {
+            b"debugger" => Some(Kw::Debugger),
+            b"default" => Some(Kw::Default),
+            b"delete" => Some(Kw::Delete),
+            b"do" => Some(Kw::Do),
+            _ => None,
+        },
+        b'e' => match bytes {
+            b"else" => Some(Kw::Else),
+            b"enum" => Some(Kw::Enum),
+            b"export" => Some(Kw::Export),
+            b"extends" => Some(Kw::Extends),
+            _ => None,
+        },
+        b'f' => match bytes {
+            b"false" => Some(Kw::False),
+            b"finally" => Some(Kw::Finally),
+            b"for" => Some(Kw::For),
+            b"function" => Some(Kw::Function),
+            _ => None,
+        },
+        b'i' => match bytes {
+            b"if" => Some(Kw::If),
+            b"import" => Some(Kw::Import),
+            b"in" => Some(Kw::In),
+            b"instanceof" => Some(Kw::Instanceof),
+            _ => None,
+        },
+        b'n' => match bytes {
+            b"new" => Some(Kw::New),
+            b"null" => Some(Kw::Null),
+            _ => None,
+        },
+        b'r' => match bytes {
+            b"return" => Some(Kw::Return),
+            _ => None,
+        },
+        b's' => match bytes {
+            b"super" => Some(Kw::Super),
+            b"switch" => Some(Kw::Switch),
+            _ => None,
+        },
+        b't' => match bytes {
+            b"this" => Some(Kw::This),
+            b"throw" => Some(Kw::Throw),
+            b"true" => Some(Kw::True),
+            b"try" => Some(Kw::Try),
+            b"typeof" => Some(Kw::Typeof),
+            _ => None,
+        },
+        b'v' => match bytes {
+            b"var" => Some(Kw::Var),
+            b"void" => Some(Kw::Void),
+            _ => None,
+        },
+        b'w' => match bytes {
+            b"while" => Some(Kw::While),
+            b"with" => Some(Kw::With),
+            _ => None,
+        },
         _ => None,
-    };
-    match kw {
+    }
+}
+
+fn keyword_or_ident(bytes: &[u8]) -> TokenKind {
+    match keyword_tag(bytes) {
         Some(kw) => TokenKind::Keyword(kw),
         None => TokenKind::Ident { has_escape: false },
     }

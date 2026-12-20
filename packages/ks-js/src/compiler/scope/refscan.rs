@@ -1,0 +1,414 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Single-pass lexical reference scan for TDZ flags.
+
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+use super::{BindingKind, LexDecl};
+use crate::atom::Atom;
+use crate::parser::ast::*;
+
+enum RefTracker {
+    Small(SmallVec<[(Atom, u32); 16]>),
+    Large(FxHashMap<Atom, u32>),
+}
+
+impl RefTracker {
+    fn new(atoms: impl Iterator<Item = Atom>) -> Self {
+        let mut small: SmallVec<[(Atom, u32); 16]> = SmallVec::new();
+        for atom in atoms {
+            if !small.iter().any(|&(existing, _)| existing == atom) {
+                small.push((atom, u32::MAX));
+            }
+        }
+        if small.len() <= 16 {
+            return Self::Small(small);
+        }
+        let mut map = FxHashMap::default();
+        map.reserve(small.len());
+        for (atom, min) in small {
+            map.insert(atom, min);
+        }
+        Self::Large(map)
+    }
+
+    #[inline]
+    fn note(&mut self, atom: Atom, start: u32) {
+        match self {
+            Self::Small(entries) => {
+                for entry in entries.iter_mut() {
+                    if entry.0 == atom {
+                        if start < entry.1 {
+                            entry.1 = start;
+                        }
+                        return;
+                    }
+                }
+            }
+            Self::Large(map) => {
+                if let Some(slot) = map.get_mut(&atom)
+                    && start < *slot
+                {
+                    *slot = start;
+                }
+            }
+        }
+    }
+
+    fn min_start(&self, atom: Atom) -> u32 {
+        match self {
+            Self::Small(entries) => entries
+                .iter()
+                .find(|&&(existing, _)| existing == atom)
+                .map_or(u32::MAX, |&(_, min)| min),
+            Self::Large(map) => map.get(&atom).copied().unwrap_or(u32::MAX),
+        }
+    }
+}
+
+struct BodyScanner<'a> {
+    arena: &'a AstArena,
+    tracker: RefTracker,
+    max_pos: u32,
+}
+
+impl BodyScanner<'_> {
+    #[inline]
+    fn note_identifier(&mut self, atom: Atom, start: u32) {
+        self.tracker.note(atom, start);
+    }
+
+    fn stmt(&mut self, id: StmtId) {
+        if id.is_none() {
+            return;
+        }
+        let arena = self.arena;
+        let node = arena.stmt(id);
+        if node.span.start >= self.max_pos {
+            return;
+        }
+        match &node.kind {
+            StmtKind::Block { body } => {
+                for &s in arena.stmt_items(*body) {
+                    self.stmt(s);
+                }
+            }
+            StmtKind::Expr { expr } => self.expr(*expr),
+            StmtKind::VarDecl { decls, .. } => {
+                for d in arena.declarators(*decls) {
+                    self.binding_pat(d.pat);
+                    self.expr(d.init);
+                }
+            }
+            StmtKind::If {
+                test,
+                consequent,
+                alternate,
+            } => {
+                self.expr(*test);
+                self.stmt(*consequent);
+                self.stmt(*alternate);
+            }
+            StmtKind::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                match init {
+                    ForInit::Expr(e) => self.expr(*e),
+                    ForInit::Var(_, decls) => {
+                        for d in arena.declarators(*decls) {
+                            self.binding_pat(d.pat);
+                            self.expr(d.init);
+                        }
+                    }
+                    ForInit::None => {}
+                }
+                self.expr(*test);
+                self.expr(*update);
+                self.stmt(*body);
+            }
+            StmtKind::ForIn { left, right, body }
+            | StmtKind::ForOf {
+                left, right, body, ..
+            } => {
+                self.head(left);
+                self.expr(*right);
+                self.stmt(*body);
+            }
+            StmtKind::While { test, body } => {
+                self.expr(*test);
+                self.stmt(*body);
+            }
+            StmtKind::DoWhile { body, test } => {
+                self.stmt(*body);
+                self.expr(*test);
+            }
+            StmtKind::Switch {
+                discriminant,
+                cases,
+            } => {
+                self.expr(*discriminant);
+                for case in arena.cases(*cases) {
+                    self.expr(case.test);
+                    for &s in arena.stmt_items(case.consequent) {
+                        self.stmt(s);
+                    }
+                }
+            }
+            StmtKind::Try {
+                block,
+                handler,
+                finalizer,
+            } => {
+                self.stmt(*block);
+                if let Some(clause) = handler {
+                    self.binding_pat(clause.param);
+                    self.stmt(clause.body);
+                }
+                self.stmt(*finalizer);
+            }
+            StmtKind::Throw { arg } | StmtKind::Return { arg } => self.expr(*arg),
+            StmtKind::With { object, body } => {
+                self.expr(*object);
+                self.stmt(*body);
+            }
+            StmtKind::Labeled { body, .. } => self.stmt(*body),
+            StmtKind::FunctionDecl { func } => self.function(*func),
+            StmtKind::ClassDecl { class } => self.class(*class),
+            StmtKind::Empty
+            | StmtKind::Break { .. }
+            | StmtKind::Continue { .. }
+            | StmtKind::Debugger => {}
+        }
+    }
+
+    fn head(&mut self, head: &ForHead) {
+        match head {
+            ForHead::Var(_, decls) => {
+                for d in self.arena.declarators(*decls) {
+                    self.binding_pat(d.pat);
+                }
+            }
+            ForHead::Expr(e) => self.expr(*e),
+        }
+    }
+
+    /// Visits expression positions inside a binding pattern, skipping bound names.
+    fn binding_pat(&mut self, id: PatId) {
+        if id.is_none() {
+            return;
+        }
+        let arena = self.arena;
+        let node = arena.pat(id);
+        match &node.kind {
+            PatKind::Ident(_) => {}
+            PatKind::Array { elems } => {
+                for &p in arena.pat_items(*elems) {
+                    self.binding_pat(p);
+                }
+            }
+            PatKind::Object { props } => {
+                for prop in arena.pat_props(*props) {
+                    match prop {
+                        PatProp::KeyValue { key, value } => {
+                            self.prop_key(key);
+                            self.binding_pat(*value);
+                        }
+                        PatProp::Shorthand { init, .. } => self.expr(*init),
+                        PatProp::Rest(rest) => self.binding_pat(*rest),
+                    }
+                }
+            }
+            PatKind::Default { pat, init } => {
+                self.binding_pat(*pat);
+                self.expr(*init);
+            }
+            PatKind::Rest(inner) => self.binding_pat(*inner),
+        }
+    }
+
+    fn prop_key(&mut self, key: &PropKey) {
+        if let PropKey::Computed(e) = key {
+            self.expr(*e);
+        }
+    }
+
+    fn function(&mut self, id: FnId) {
+        let arena = self.arena;
+        let node = &arena.functions[id.0 as usize];
+        for &p in arena.pat_items(node.params) {
+            self.binding_pat(p);
+        }
+        for &s in arena.stmt_items(node.body) {
+            self.stmt(s);
+        }
+        self.expr(node.expr_body);
+    }
+
+    fn class(&mut self, id: ClassId) {
+        let arena = self.arena;
+        let node = &arena.classes[id.0 as usize];
+        self.expr(node.heritage);
+        for elem in arena.class_elems(node.elems) {
+            match elem {
+                ClassElementAst::Method { key, func, .. } => {
+                    self.prop_key(key);
+                    self.function(*func);
+                }
+                ClassElementAst::Field { key, value, .. } => {
+                    self.prop_key(key);
+                    self.expr(*value);
+                }
+                ClassElementAst::StaticBlock { body, .. } => {
+                    for &s in arena.stmt_items(*body) {
+                        self.stmt(s);
+                    }
+                }
+            }
+        }
+    }
+
+    fn template(&mut self, range: Range) {
+        for part in self.arena.template_parts(range) {
+            if let TemplatePart::Expr(e) = part {
+                self.expr(*e);
+            }
+        }
+    }
+
+    fn expr(&mut self, id: ExprId) {
+        if id.is_none() {
+            return;
+        }
+        let arena = self.arena;
+        let node = arena.expr(id);
+        if node.span.start >= self.max_pos {
+            return;
+        }
+        match &node.kind {
+            ExprKind::Identifier(atom) => self.note_identifier(*atom, node.span.start),
+            ExprKind::Array { elems } => {
+                for elem in arena.array_elems(*elems) {
+                    if let ArrayElem::Expr(e) = elem {
+                        self.expr(*e);
+                    }
+                }
+            }
+            ExprKind::Object { props } => {
+                for prop_id in arena.prop_items(*props) {
+                    match &arena.props[prop_id.0 as usize] {
+                        PropAst::Init { key, value, .. } => {
+                            self.prop_key(key);
+                            self.expr(*value);
+                        }
+                        PropAst::Method { key, func, .. } => {
+                            self.prop_key(key);
+                            self.function(*func);
+                        }
+                        PropAst::Spread { arg } => self.expr(*arg),
+                        PropAst::CoverInitialized { init, .. } => self.expr(*init),
+                    }
+                }
+            }
+            ExprKind::Template { parts } => self.template(*parts),
+            ExprKind::TaggedTemplate { tag, parts } => {
+                self.expr(*tag);
+                self.template(*parts);
+            }
+            ExprKind::Function(func) | ExprKind::Arrow(func) => self.function(*func),
+            ExprKind::Class(class) => self.class(*class),
+            ExprKind::Unary { arg, .. } | ExprKind::Update { arg, .. } => self.expr(*arg),
+            ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+                self.expr(*left);
+                self.expr(*right);
+            }
+            ExprKind::Assign { target, value, .. } => {
+                self.expr(*target);
+                self.expr(*value);
+            }
+            ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => {
+                self.expr(*test);
+                self.expr(*consequent);
+                self.expr(*alternate);
+            }
+            ExprKind::Sequence { items } => {
+                for &e in arena.expr_items(*items) {
+                    self.expr(e);
+                }
+            }
+            ExprKind::Member {
+                object, property, ..
+            } => {
+                self.expr(*object);
+                if let MemberProp::Expr(e) = property {
+                    self.expr(*e);
+                }
+            }
+            ExprKind::Call { callee, args, .. } => {
+                self.expr(*callee);
+                for &a in arena.expr_items(*args) {
+                    self.expr(a);
+                }
+            }
+            ExprKind::New { callee, args } => {
+                self.expr(*callee);
+                for &a in arena.expr_items(*args) {
+                    self.expr(a);
+                }
+            }
+            ExprKind::Spread { arg } | ExprKind::Yield { arg, .. } => self.expr(*arg),
+            ExprKind::Await { arg } => self.expr(*arg),
+            ExprKind::ImportCall { args } => {
+                for &a in arena.expr_items(*args) {
+                    self.expr(a);
+                }
+            }
+            ExprKind::Paren { inner } => self.expr(*inner),
+            _ => {}
+        }
+    }
+}
+
+/// Sets TDZ flags for lexical declarations from one statement list.
+pub(crate) fn analyze_lexicals(arena: &AstArena, stmts: &[StmtId], decls: &mut [LexDecl]) {
+    let mut atoms: SmallVec<[Atom; 8]> = SmallVec::new();
+    let mut max_init = 0u32;
+    for decl in decls.iter() {
+        if decl.kind.is_lexical() && decl.kind != BindingKind::Function {
+            if decl.init_pos > max_init {
+                max_init = decl.init_pos;
+            }
+            if !atoms.contains(&decl.atom) {
+                atoms.push(decl.atom);
+            }
+        }
+    }
+    if atoms.is_empty() {
+        return;
+    }
+    let tracker = RefTracker::new(atoms.into_iter());
+    let mut scanner = BodyScanner {
+        arena,
+        tracker,
+        max_pos: max_init,
+    };
+    for &stmt in stmts {
+        if !stmt.is_none() && arena.stmt(stmt).span.start >= max_init {
+            break;
+        }
+        scanner.stmt(stmt);
+    }
+    for decl in decls.iter_mut() {
+        let eligible = decl.kind.is_lexical() && decl.kind != BindingKind::Function;
+        decl.needs_tdz = eligible && scanner.tracker.min_start(decl.atom) < decl.init_pos;
+    }
+}

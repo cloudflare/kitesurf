@@ -9,7 +9,8 @@ use smallvec::SmallVec;
 use super::super::ast::{ExprId, ExprKind, MemberProp, Range};
 use super::super::lexer::{Kw, Punct, TokenKind};
 use super::super::Parser;
-use crate::error::{JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::Span;
 
 impl Parser<'_> {
     pub(crate) fn parse_lhs_expression(&mut self) -> Result<ExprId, JsError> {
@@ -108,7 +109,7 @@ impl Parser<'_> {
     }
 
     pub(crate) fn parse_member_property(&mut self) -> Result<(MemberProp, u32), JsError> {
-        let token = self.cur.clone();
+        let token = self.cur;
         match token.kind {
             TokenKind::PrivateIdent { has_escape } => {
                 self.bump()?;
@@ -153,6 +154,11 @@ impl Parser<'_> {
     }
 
     fn make_call(&mut self, callee: ExprId, args: Range, optional: bool, end: u32) -> ExprId {
+        if let ExprKind::Identifier(atom) = self.arena.expr(callee).kind
+            && self.atom_is(atom, "eval")
+        {
+            self.has_dynamic_env = true;
+        }
         let start = self.arena.expr(callee).span.start;
         self.arena.push_expr(
             ExprKind::Call {
@@ -174,7 +180,7 @@ impl Parser<'_> {
                 let end = self.arena.expr(inner).span.end;
                 self.arena.push_expr(
                     ExprKind::Spread { arg: inner },
-                    Span::new(ellipsis.span.start, end),
+                    Span::new(ellipsis.start, end),
                 )
             } else {
                 self.parse_assignment_expression()?
@@ -192,7 +198,7 @@ impl Parser<'_> {
         let new_tok = self.bump()?;
         if self.at_punct(Punct::Dot) {
             self.bump()?;
-            return self.finish_new_target(new_tok.span.start);
+            return self.finish_new_target(new_tok.start);
         }
         let callee = self.parse_member_expression_for_new()?;
         if matches!(self.arena.expr(callee).kind, ExprKind::Super) {
@@ -208,7 +214,7 @@ impl Parser<'_> {
         };
         Ok(self.arena.push_expr(
             ExprKind::New { callee, args },
-            Span::new(new_tok.span.start, end),
+            Span::new(new_tok.start, end),
         ))
     }
 
@@ -217,7 +223,7 @@ impl Parser<'_> {
             return Err(JsError::syntax("Expected 'target'", self.cur.span));
         }
         let target_tok = self.bump()?;
-        let span = Span::new(start, target_tok.span.end);
+        let span = Span::new(start, target_tok.end);
         if !self.ctx.in_function {
             return Err(JsError::syntax(
                 "new.target expression is not allowed here",

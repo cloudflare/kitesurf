@@ -14,7 +14,8 @@ use super::ast::{CatchClause, ExprId, ExprKind, StmtId, StmtKind, VarKind};
 use super::lexer::{Kw, Punct, TokenKind};
 use super::{Parser, Token};
 use crate::atom::Atom;
-use crate::error::{JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::Span;
 
 impl Parser<'_> {
     pub(crate) fn parse_statement_list(
@@ -42,7 +43,6 @@ impl Parser<'_> {
             }
             stmts.push(stmt);
         }
-        self.check_direct_lexical_conflicts(&stmts)?;
         Ok((stmts, had_use_strict))
     }
 
@@ -73,8 +73,8 @@ impl Parser<'_> {
         match self.cur.kind {
             TokenKind::Punct(Punct::LBrace) => self.parse_block_statement(),
             TokenKind::Punct(Punct::Semicolon) => {
-                let token = self.bump()?;
-                Ok(self.arena.empty_stmt(token.span))
+                let span = self.bump()?;
+                Ok(self.arena.empty_stmt(span))
             }
             TokenKind::Keyword(Kw::Var) => self.parse_var_statement(VarKind::Var),
             TokenKind::Keyword(Kw::Const) => {
@@ -110,12 +110,11 @@ impl Parser<'_> {
             TokenKind::Keyword(Kw::Continue) => self.parse_break_or_continue(false),
             TokenKind::Keyword(Kw::With) => self.parse_with_statement(),
             TokenKind::Keyword(Kw::Debugger) => {
-                let token = self.bump()?;
+                let span = self.bump()?;
                 self.expect_semicolon()?;
-                Ok(self.arena.push_stmt(
-                    StmtKind::Debugger,
-                    Span::new(token.span.start, self.prev_end),
-                ))
+                Ok(self
+                    .arena
+                    .push_stmt(StmtKind::Debugger, Span::new(span.start, self.prev_end)))
             }
             TokenKind::Keyword(Kw::Import) => self.parse_import_statement_or_expression(),
             TokenKind::Keyword(Kw::Export) => {
@@ -348,7 +347,7 @@ impl Parser<'_> {
         if !self.at_kw(Kw::Catch) {
             return Ok(None);
         }
-        let catch_tok = self.bump()?;
+        let catch_span = self.bump()?;
         let param = if self.eat_punct(Punct::LParen)? {
             let pat = self.parse_binding_pattern(false)?;
             self.expect_punct(Punct::RParen)?;
@@ -361,7 +360,7 @@ impl Parser<'_> {
         Ok(Some(CatchClause {
             param,
             body,
-            span: Span::new(catch_tok.span.start, end),
+            span: Span::new(catch_span.start, end),
         }))
     }
 
@@ -417,14 +416,14 @@ impl Parser<'_> {
         if self.cur.line_terminator_before || !self.at_ident() {
             return Ok(None);
         }
-        let token = self.cur.clone();
+        let token = self.cur;
         let has_escape = match token.kind {
             TokenKind::Ident { has_escape } => has_escape,
             _ => false,
         };
         self.bump()?;
         let atom = self.intern_ident_span(token.span, has_escape)?;
-        self.check_identifier_reference(atom, token.span)?;
+        self.check_identifier_reference(atom, token.span, has_escape)?;
         Ok(Some(atom))
     }
 
@@ -462,6 +461,7 @@ impl Parser<'_> {
             ));
         }
         let start = self.expect_kw(Kw::With)?.start;
+        self.has_dynamic_env = true;
         self.expect_punct(Punct::LParen)?;
         let object = self.parse_expression()?;
         self.expect_punct(Punct::RParen)?;
@@ -477,14 +477,14 @@ impl Parser<'_> {
         start: u32,
         single_position: bool,
     ) -> Result<StmtId, JsError> {
-        let token = self.cur.clone();
+        let token = self.cur;
         let has_escape = match token.kind {
             TokenKind::Ident { has_escape } => has_escape,
             _ => false,
         };
         self.bump()?;
         let atom = self.intern_ident_span(token.span, has_escape)?;
-        self.check_identifier_reference(atom, token.span)?;
+        self.check_identifier_reference(atom, token.span, has_escape)?;
         if self.labels.iter().any(|(name, _)| *name == atom) {
             return Err(JsError::syntax(
                 "Label has already been declared",
@@ -507,7 +507,7 @@ impl Parser<'_> {
 
     fn lookahead_is_iteration_body(&mut self) -> Result<bool, JsError> {
         let state = self.lexer.state();
-        let mut token = self.cur.clone();
+        let mut token = self.cur;
         let result = self.lookahead_iteration_tokens(&mut token);
         self.lexer.restore(state);
         result

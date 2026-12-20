@@ -9,24 +9,11 @@ pub(crate) use validate::validate_program;
 
 use smallvec::SmallVec;
 
-use super::ast::{
-    ArrayElem, ExprId, ExprKind, ForHead, PatId, PatKind, PatProp, PropAst, Range, StmtId,
-    StmtKind, VarKind,
-};
+use super::ast::{ArrayElem, ExprId, ExprKind, ForHead, PatId, PatKind, PatProp, PropAst, Range};
 use super::{Parser, Punct};
 use crate::atom::Atom;
-use crate::error::{JsError, Span};
-
-const STRICT_RESERVED: [&str; 8] = [
-    "implements",
-    "interface",
-    "package",
-    "private",
-    "protected",
-    "public",
-    "static",
-    "yield",
-];
+use crate::parser::PError as JsError;
+use crate::error::Span;
 
 fn is_hard_keyword_name(name: &str) -> bool {
     matches!(
@@ -71,7 +58,15 @@ fn is_hard_keyword_name(name: &str) -> bool {
 }
 
 fn is_strict_reserved_name(name: &str) -> bool {
-    STRICT_RESERVED.contains(&name)
+    let bytes = name.as_bytes();
+    match bytes.len() {
+        5 => bytes == b"yield",
+        6 => bytes == b"public" || bytes == b"static",
+        7 => bytes == b"package" || bytes == b"private",
+        9 => bytes == b"interface" || bytes == b"protected",
+        10 => bytes == b"implements",
+        _ => false,
+    }
 }
 
 /// A single bound identifier with its source span.
@@ -86,15 +81,39 @@ pub(crate) struct FormalParams {
 }
 
 impl Parser<'_> {
-    pub(crate) fn check_identifier_reference(&self, atom: Atom, span: Span) -> Result<(), JsError> {
-        let name = self.atom_text(atom);
-        if is_hard_keyword_name(name) {
+    #[inline]
+    fn token_identifier_text(&self, atom: Atom, span: Span, has_escape: bool) -> &str {
+        if has_escape {
+            self.atom_text(atom)
+        } else {
+            self.slice(span)
+        }
+    }
+
+    pub(crate) fn check_identifier_reference(
+        &mut self,
+        atom: Atom,
+        span: Span,
+        has_escape: bool,
+    ) -> Result<(), JsError> {
+        let mentions_arguments = {
+            let name = self.token_identifier_text(atom, span, has_escape);
+            name.len() == 9 && name == "arguments"
+        };
+        if mentions_arguments {
+            self.mentions_arguments = true;
+        }
+        if !has_escape && !self.strict && !self.ctx.await_reserved && !self.ctx.yield_reserved {
+            return Ok(());
+        }
+        let name = self.token_identifier_text(atom, span, has_escape);
+        if has_escape && is_hard_keyword_name(name) {
             return Err(JsError::syntax("Unexpected reserved word", span));
         }
-        if name == "await" && self.ctx.await_reserved {
+        if self.ctx.await_reserved && name == "await" {
             return Err(JsError::syntax("Unexpected reserved word 'await'", span));
         }
-        if name == "yield" && self.ctx.yield_reserved {
+        if self.ctx.yield_reserved && name == "yield" {
             return Err(JsError::syntax("Unexpected reserved word 'yield'", span));
         }
         if self.strict && is_strict_reserved_name(name) {
@@ -107,13 +126,14 @@ impl Parser<'_> {
     }
 
     pub(crate) fn check_binding_identifier(
-        &self,
+        &mut self,
         atom: Atom,
         span: Span,
         is_lexical: bool,
+        has_escape: bool,
     ) -> Result<(), JsError> {
-        self.check_identifier_reference(atom, span)?;
-        let name = self.atom_text(atom);
+        self.check_identifier_reference(atom, span, has_escape)?;
+        let name = self.token_identifier_text(atom, span, has_escape);
         if is_lexical && name == "let" {
             return Err(JsError::syntax(
                 "let is disallowed as a lexically bound name",
@@ -130,8 +150,10 @@ impl Parser<'_> {
     }
 
     pub(crate) fn check_strict_binding_name(&self, atom: Atom, span: Span) -> Result<(), JsError> {
-        let name = self.atom_text(atom);
-        if is_hard_keyword_name(name) {
+        let raw = self.slice(span);
+        let escaped = raw.as_bytes().contains(&b'\\');
+        let name = if escaped { self.atom_text(atom) } else { raw };
+        if escaped && is_hard_keyword_name(name) {
             return Err(JsError::syntax("Unexpected reserved word", span));
         }
         if is_strict_reserved_name(name) || name == "eval" || name == "arguments" {
@@ -147,7 +169,7 @@ impl Parser<'_> {
         &mut self,
         is_lexical: bool,
     ) -> Result<(Atom, Span), JsError> {
-        let token = self.cur.clone();
+        let token = self.cur;
         let has_escape = match token.kind {
             super::lexer::TokenKind::Ident { has_escape } => has_escape,
             _ => {
@@ -156,7 +178,7 @@ impl Parser<'_> {
         };
         self.bump()?;
         let atom = self.intern_ident_span(token.span, has_escape)?;
-        self.check_binding_identifier(atom, token.span, is_lexical)?;
+        self.check_binding_identifier(atom, token.span, is_lexical, has_escape)?;
         Ok((atom, token.span))
     }
 
@@ -206,7 +228,7 @@ impl Parser<'_> {
                 continue;
             }
             if self.at_punct(Punct::Ellipsis) {
-                let rest_start = self.bump()?.span.start;
+                let rest_start = self.bump()?.start;
                 let inner = self.parse_binding_pattern(is_lexical)?;
                 let end = self.arena.pat(inner).span.end;
                 let rest = self
@@ -236,10 +258,10 @@ impl Parser<'_> {
 
     fn parse_object_binding(&mut self, is_lexical: bool) -> Result<PatId, JsError> {
         let start = self.expect_punct(Punct::LBrace)?.start;
-        let mut props: Vec<PatProp> = Vec::new();
+        let mut props: SmallVec<[PatProp; 4]> = SmallVec::new();
         while !self.at_punct(Punct::RBrace) {
             if self.at_punct(Punct::Ellipsis) {
-                let rest_start = self.bump()?.span.start;
+                let rest_start = self.bump()?.start;
                 let (atom, span) = self.parse_binding_identifier(is_lexical)?;
                 let rest = self.arena.pat_ident(atom, span);
                 props.push(PatProp::Rest(rest));
@@ -275,14 +297,14 @@ impl Parser<'_> {
 
     fn parse_shorthand_binding(
         &mut self,
-        props: &mut Vec<PatProp>,
+        props: &mut SmallVec<[PatProp; 4]>,
         parsed: &super::expr::ParsedKey,
         is_lexical: bool,
     ) -> Result<(), JsError> {
         let Some(info) = parsed.shorthand else {
             return Err(JsError::syntax("Expected ':'", self.cur.span));
         };
-        self.check_binding_identifier(info.atom, info.span, is_lexical)?;
+        self.check_binding_identifier(info.atom, info.span, is_lexical, info.has_escape)?;
         let init = if self.eat_punct(Punct::Assign)? {
             self.parse_assignment_expression()?
         } else {
@@ -301,7 +323,7 @@ impl Parser<'_> {
         let mut simple = true;
         while !self.at_punct(Punct::RParen) {
             if self.at_punct(Punct::Ellipsis) {
-                let rest_start = self.bump()?.span.start;
+                let rest_start = self.bump()?.start;
                 let inner = self.parse_binding_pattern(false)?;
                 let end = self.arena.pat(inner).span.end;
                 let rest = self
@@ -331,7 +353,12 @@ impl Parser<'_> {
         let range = self.arena.append_pats(&params);
         let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
         for &param in &params {
-            self.collect_bound_names(param, &mut names);
+            let node = self.arena.pat(param);
+            if let PatKind::Ident(atom) = node.kind {
+                names.push((atom, node.span));
+            } else {
+                self.collect_bound_names(param, &mut names);
+            }
         }
         Ok(FormalParams {
             range,
@@ -616,84 +643,5 @@ impl Parser<'_> {
                 Ok(())
             }
         }
-    }
-
-    pub(crate) fn check_direct_lexical_conflicts(&self, stmts: &[StmtId]) -> Result<(), JsError> {
-        let mut lexical: SmallVec<[BoundName; 8]> = SmallVec::new();
-        let mut vars: SmallVec<[BoundName; 8]> = SmallVec::new();
-        for &stmt in stmts {
-            let node = self.arena.stmt(stmt);
-            match &node.kind {
-                StmtKind::VarDecl { kind, decls } => {
-                    self.collect_decl_names(*kind, *decls, &mut lexical, &mut vars, node.span)?;
-                }
-                StmtKind::ClassDecl { class } => {
-                    let class_node = &self.arena.classes[class.0 as usize];
-                    if let Some(atom) = class_node.name {
-                        self.add_lexical_name((atom, class_node.span), &mut lexical, &vars)?;
-                    }
-                }
-                StmtKind::FunctionDecl { func } => {
-                    let fn_node = &self.arena.functions[func.0 as usize];
-                    if let Some(atom) = fn_node.name {
-                        if lexical.iter().any(|&(other, _)| other == atom) {
-                            return Err(JsError::syntax(
-                                "Identifier has already been declared",
-                                fn_node.span,
-                            ));
-                        }
-                        vars.push((atom, fn_node.span));
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    fn collect_decl_names(
-        &self,
-        kind: VarKind,
-        decls: Range,
-        lexical: &mut SmallVec<[BoundName; 8]>,
-        vars: &mut SmallVec<[BoundName; 8]>,
-        span: Span,
-    ) -> Result<(), JsError> {
-        for decl in self.arena.declarators(decls) {
-            let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
-            self.collect_bound_names(decl.pat, &mut names);
-            for pair in names {
-                if kind == VarKind::Var {
-                    if lexical.iter().any(|&(other, _)| other == pair.0) {
-                        return Err(JsError::syntax(
-                            "Identifier has already been declared",
-                            span,
-                        ));
-                    }
-                    vars.push(pair);
-                } else {
-                    self.add_lexical_name(pair, lexical, vars)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn add_lexical_name(
-        &self,
-        pair: BoundName,
-        lexical: &mut SmallVec<[BoundName; 8]>,
-        vars: &[BoundName],
-    ) -> Result<(), JsError> {
-        if lexical.iter().any(|&(other, _)| other == pair.0)
-            || vars.iter().any(|&(other, _)| other == pair.0)
-        {
-            return Err(JsError::syntax(
-                "Identifier has already been declared",
-                pair.1,
-            ));
-        }
-        lexical.push(pair);
-        Ok(())
     }
 }

@@ -4,8 +4,7 @@
 
 //! Interned property-key and identifier atoms.
 
-use hashbrown::HashMap;
-use rustc_hash::FxBuildHasher;
+use hashbrown::HashTable;
 
 use crate::value::SymbolId;
 
@@ -61,11 +60,89 @@ impl Atom {
     }
 }
 
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline]
+fn mix_word(hash: u64, word: u64) -> u64 {
+    (hash.rotate_left(5) ^ word).wrapping_mul(FX_K)
+}
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    let mut hash = len as u64;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let Ok(chunk) = <[u8; 8]>::try_from(&bytes[i..i + 8]) else {
+            break;
+        };
+        hash = mix_word(hash, u64::from_le_bytes(chunk));
+        i += 8;
+    }
+    let tail = match &bytes[i..] {
+        [] => 0u64,
+        [a] => u64::from(*a),
+        [a, b] => u64::from(*a) | (u64::from(*b) << 8),
+        [a, b, c] => u64::from(*a) | (u64::from(*b) << 8) | (u64::from(*c) << 16),
+        [a, b, c, d] => {
+            u64::from(*a) | (u64::from(*b) << 8) | (u64::from(*c) << 16) | (u64::from(*d) << 24)
+        }
+        [a, b, c, d, e] => {
+            u64::from(*a)
+                | (u64::from(*b) << 8)
+                | (u64::from(*c) << 16)
+                | (u64::from(*d) << 24)
+                | (u64::from(*e) << 32)
+        }
+        [a, b, c, d, e, f] => {
+            u64::from(*a)
+                | (u64::from(*b) << 8)
+                | (u64::from(*c) << 16)
+                | (u64::from(*d) << 24)
+                | (u64::from(*e) << 32)
+                | (u64::from(*f) << 40)
+        }
+        [a, b, c, d, e, f, g] => {
+            u64::from(*a)
+                | (u64::from(*b) << 8)
+                | (u64::from(*c) << 16)
+                | (u64::from(*d) << 24)
+                | (u64::from(*e) << 32)
+                | (u64::from(*f) << 40)
+                | (u64::from(*g) << 48)
+        }
+        [a, b, c, d, e, f, g, h] => u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]),
+        _ => 0,
+    };
+    if !bytes[i..].is_empty() {
+        hash = mix_word(hash, tail);
+    }
+    hash ^ (hash >> 32)
+}
+
+#[inline]
+fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+#[inline]
+fn entry_bytes<'a>(buf: &'a str, offsets: &[(u32, u32)], id: u32) -> &'a [u8] {
+    let (offset, len) = offsets[id as usize];
+    let start = offset as usize;
+    &buf.as_bytes()[start..start + len as usize]
+}
+
+#[inline]
+fn hash_entry(buf: &str, offsets: &[(u32, u32)], id: u32) -> u64 {
+    hash_bytes(entry_bytes(buf, offsets, id))
+}
+
 /// String interner shared by the parser, compiler, and VM.
 #[derive(Clone, Default, Debug)]
 pub struct AtomTable {
-    entries: Vec<Box<str>>,
-    lookup: HashMap<Box<str>, Atom, FxBuildHasher>,
+    buf: String,
+    offsets: Vec<(u32, u32)>,
+    table: HashTable<u32>,
 }
 
 impl AtomTable {
@@ -74,16 +151,44 @@ impl AtomTable {
         Self::default()
     }
 
+    /// Reserves room for roughly `additional` more atoms before parsing.
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        let extra = additional.min(4096);
+        if extra == 0 {
+            return;
+        }
+        let Self {
+            buf,
+            offsets,
+            table,
+        } = self;
+        offsets.reserve(extra);
+        buf.reserve(extra.saturating_mul(8));
+        table.reserve(extra, |&id| hash_entry(buf, offsets, id));
+    }
+
     /// Interns a UTF-8 string and returns its stable `Atom`.
     pub fn intern(&mut self, s: &str) -> Atom {
-        if let Some(&atom) = self.lookup.get(s) {
-            return atom;
+        let bytes = s.as_bytes();
+        let hash = hash_bytes(bytes);
+        let Self {
+            buf,
+            offsets,
+            table,
+        } = self;
+        if let Some(&id) = table.find(hash, |&id| {
+            let (offset, len) = offsets[id as usize];
+            let start = offset as usize;
+            bytes_equal(&buf.as_bytes()[start..start + len as usize], bytes)
+        }) {
+            return Atom(id);
         }
-        let id = Atom(self.entries.len() as u32);
-        let boxed: Box<str> = s.into();
-        self.entries.push(boxed.clone());
-        self.lookup.insert(boxed, id);
-        id
+        let id = offsets.len() as u32;
+        let offset = buf.len() as u32;
+        buf.push_str(s);
+        offsets.push((offset, bytes.len() as u32));
+        table.insert_unique(hash, id, |&existing| hash_entry(buf, offsets, existing));
+        Atom(id)
     }
 
     /// Resolves an `Atom` back to its UTF-8 text.
@@ -92,19 +197,21 @@ impl AtomTable {
         if atom.is_symbol() || atom.is_invalid() {
             return None;
         }
-        self.entries.get(atom.0 as usize).map(Box::as_ref)
+        let (offset, len) = *self.offsets.get(atom.0 as usize)?;
+        let start = offset as usize;
+        self.buf.get(start..start + len as usize)
     }
 
     /// Returns the number of interned atoms.
     #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.offsets.len()
     }
 
     /// Returns `true` when no atoms have been interned.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.offsets.is_empty()
     }
 }
 
@@ -126,6 +233,22 @@ mod tests {
         assert_eq!(table.resolve(other), Some("constructor"));
         assert_eq!(table.resolve(Atom::INVALID), None);
         assert_eq!(table.resolve(Atom(99)), None);
+    }
+
+    #[test]
+    fn intern_handles_empty_unicode_and_long_keys() {
+        let mut table = AtomTable::new();
+        let empty = table.intern("");
+        let unicode = table.intern("λ取值");
+        let long = table.intern(&"ident".repeat(64));
+        assert_ne!(empty, unicode);
+        assert_ne!(unicode, long);
+        assert_eq!(table.resolve(empty), Some(""));
+        assert_eq!(table.resolve(unicode), Some("λ取值"));
+        assert_eq!(table.resolve(long), Some("ident".repeat(64).as_str()));
+        assert_eq!(table.intern("λ取值"), unicode);
+        assert_eq!(table.intern(""), empty);
+        assert_eq!(table.len(), 3);
     }
 
     #[test]

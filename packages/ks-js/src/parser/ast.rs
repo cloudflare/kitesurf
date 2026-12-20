@@ -537,6 +537,9 @@ pub struct FunctionAst {
     pub is_generator: bool,
     pub is_arrow: bool,
     pub span: Span,
+    pub mentions_arguments: bool,
+    pub has_dynamic_env: bool,
+    pub has_var: bool,
 }
 
 /// Class node stored in the arena.

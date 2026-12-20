@@ -8,10 +8,12 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::scope::{
-    body_has_dynamic_env, collect_block_lexicals, collect_function_vars, first_ref_before,
-    mentions_atom, pattern_names, BindingKind,
+    analyze_lexicals, collect_block_lexicals, collect_function_vars, pattern_names, BindingKind,
+    NameList,
 };
-use crate::error::{ErrorKind, JsError, Span};
+use smallvec::SmallVec;
+use crate::parser::PError as JsError;
+use crate::error::{ErrorKind, Span};
 use crate::parser::ast::*;
 use crate::value::ChunkId;
 
@@ -26,6 +28,29 @@ enum ParamKind {
     Default(ExprId),
     Rest(u16),
     Destructure,
+}
+
+fn stmt_terminates(arena: &AstArena, stmt: StmtId) -> bool {
+    if stmt.is_none() {
+        return false;
+    }
+    match &arena.stmt(stmt).kind {
+        StmtKind::Return { .. } | StmtKind::Throw { .. } => true,
+        StmtKind::Block { body } => arena
+            .stmt_items(*body)
+            .last()
+            .is_some_and(|&inner| stmt_terminates(arena, inner)),
+        StmtKind::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            !alternate.is_none()
+                && stmt_terminates(arena, *consequent)
+                && stmt_terminates(arena, *alternate)
+        }
+        _ => false,
+    }
 }
 
 impl<'a> Compiler<'a> {
@@ -54,8 +79,13 @@ impl<'a> Compiler<'a> {
         Ok(base)
     }
 
-    fn last_scratch_matches(&self, dst: u8) -> bool {
-        u16::from(dst) + 1 == self.ctx().locals_next + self.ctx().temp_live
+    fn prepare_window_base(&mut self, dst: u8, after: u16, span: Span) -> Result<u8, JsError> {
+        let temp_start = self.ctx().locals_next + self.ctx().temp_live;
+        if u16::from(dst) + 1 == temp_start {
+            self.alloc_temps(after, span)?;
+            return Ok(dst);
+        }
+        self.alloc_temps(1 + after, span)
     }
 
     fn fill_method_window(
@@ -65,7 +95,8 @@ impl<'a> Compiler<'a> {
         args: Range,
         span: Span,
     ) -> Result<(), JsError> {
-        let arg_ids = self.arena.expr_items(args).to_vec();
+        let arena = self.arena;
+        let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len() as u16;
         let ExprKind::Member {
             object, property, ..
@@ -109,12 +140,7 @@ impl<'a> Compiler<'a> {
         if self.is_method_call(callee) {
             let mark = self.temp_mark();
             let argc = self.arena.expr_items(args).len() as u16;
-            let base = if self.last_scratch_matches(dst) {
-                self.alloc_temps(1 + argc, span)?;
-                dst
-            } else {
-                self.alloc_temps(2 + argc, span)?
-            };
+            let base = self.prepare_window_base(dst, 1 + argc, span)?;
             let result = self.fill_method_window(base, callee, args, span);
             if result.is_ok() && base != dst {
                 self.emit_mov(dst, base, span);
@@ -131,16 +157,12 @@ impl<'a> Compiler<'a> {
         {
             return self.emit_super_method_call(dst, atom, args, span);
         }
-        let arg_ids = self.arena.expr_items(args).to_vec();
+        let arena = self.arena;
+        let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len() as u16;
         let mark = self.temp_mark();
-        let base = if self.last_scratch_matches(dst) {
-            self.alloc_temps(1 + argc, span)?;
-            dst
-        } else {
-            self.alloc_temps(2 + argc, span)?
-        };
-        let result = self.emit_plain_call_window(base, argc, callee, &arg_ids, span);
+        let base = self.prepare_window_base(dst, 1 + argc, span)?;
+        let result = self.emit_plain_call_window(base, argc, callee, arg_ids, span);
         if result.is_ok() && base != dst {
             self.emit_mov(dst, base, span);
         }
@@ -184,7 +206,8 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_super_call(&mut self, dst: u8, args: Range, span: Span) -> Result<(), JsError> {
-        let arg_ids = self.arena.expr_items(args).to_vec();
+        let arena = self.arena;
+        let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len() as u16;
         let mark = self.temp_mark();
         let base = self.alloc_temps(argc.max(1), span)?;
@@ -204,7 +227,8 @@ impl<'a> Compiler<'a> {
         args: Range,
         span: Span,
     ) -> Result<(), JsError> {
-        let arg_ids = self.arena.expr_items(args).to_vec();
+        let arena = self.arena;
+        let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len() as u16;
         let mark = self.temp_mark();
         let base = self.alloc_temps(2 + argc, span)?;
@@ -228,19 +252,15 @@ impl<'a> Compiler<'a> {
         args: Range,
         span: Span,
     ) -> Result<(), JsError> {
-        let arg_ids = self.arena.expr_items(args).to_vec();
+        let arena = self.arena;
+        let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len() as u16;
         let has_spread = arg_ids
             .iter()
-            .any(|id| matches!(self.arena.expr(*id).kind, ExprKind::Spread { .. }));
+            .any(|id| matches!(arena.expr(*id).kind, ExprKind::Spread { .. }));
         let mark = self.temp_mark();
-        let base = if self.last_scratch_matches(dst) {
-            self.alloc_temps(argc, span)?;
-            dst
-        } else {
-            self.alloc_temps(1 + argc, span)?
-        };
-        let result = self.emit_new_window(base, argc, callee, &arg_ids, has_spread, span);
+        let base = self.prepare_window_base(dst, argc, span)?;
+        let result = self.emit_new_window(base, argc, callee, arg_ids, has_spread, span);
         if result.is_ok() && base != dst {
             self.emit_mov(dst, base, span);
         }
@@ -347,7 +367,8 @@ impl<'a> Compiler<'a> {
         parent: usize,
         extra_flags: u16,
     ) -> Result<ChunkId, JsError> {
-        let func = &self.arena.functions[fn_id.0 as usize];
+        let arena = self.arena;
+        let func = &arena.functions[fn_id.0 as usize];
         let name = func.name.unwrap_or(Atom::INVALID);
         let params_range = func.params;
         let body_range = func.body;
@@ -358,8 +379,11 @@ impl<'a> Compiler<'a> {
         let is_async = func.is_async;
         let is_generator = func.is_generator;
         let span = func.span;
-        let param_pats = self.arena.pat_items(params_range).to_vec();
-        let body_stmts = self.arena.stmt_items(body_range).to_vec();
+        let func_mentions_arguments = func.mentions_arguments;
+        let func_has_dynamic_env = func.has_dynamic_env;
+        let func_has_var = func.has_var;
+        let param_pats = arena.pat_items(params_range);
+        let body_stmts = arena.stmt_items(body_range);
         self.push_func(Some(parent), strict, is_arrow, name);
         self.ctx_mut().source_span = span;
         let mut flags = extra_flags;
@@ -388,8 +412,8 @@ impl<'a> Compiler<'a> {
             ));
         }
         self.ctx_mut().param_count = param_count;
-        let mut plans = Vec::with_capacity(param_pats.len());
-        for &pat_id in &param_pats {
+        let mut plans: SmallVec<[ParamPlan; 8]> = SmallVec::with_capacity(param_pats.len());
+        for &pat_id in param_pats {
             let slot = self.alloc_hidden_local(span)?;
             plans.push(ParamPlan {
                 slot,
@@ -430,7 +454,11 @@ impl<'a> Compiler<'a> {
             }
         }
         let sloppy = !strict;
-        let hoisted = collect_function_vars(self.arena, &body_stmts, sloppy);
+        let hoisted: SmallVec<[(Atom, BindingKind); 8]> = if func_has_var {
+            collect_function_vars(arena, body_stmts, sloppy)
+        } else {
+            SmallVec::new()
+        };
         for (atom, kind) in hoisted {
             if self.local_binding(atom).is_some() {
                 continue;
@@ -438,8 +466,9 @@ impl<'a> Compiler<'a> {
             let reg = self.alloc_hidden_local(span)?;
             self.bind_local(atom, kind, reg, 0, false, false)?;
         }
-        let mut resets = Vec::new();
-        let lexicals = collect_block_lexicals(self.arena, &body_stmts);
+        let mut resets: SmallVec<[u8; 4]> = SmallVec::new();
+        let mut lexicals = collect_block_lexicals(arena, body_stmts);
+        analyze_lexicals(arena, body_stmts, &mut lexicals);
         for decl in lexicals {
             if decl.kind == BindingKind::Function {
                 continue;
@@ -447,24 +476,17 @@ impl<'a> Compiler<'a> {
             if self.local_binding(decl.atom).is_some() {
                 continue;
             }
-            let needs_tdz = first_ref_before(self.arena, &body_stmts, decl.atom, decl.init_pos);
+            let needs_tdz = decl.needs_tdz;
             let reg = self.alloc_hidden_local(span)?;
             self.bind_local(decl.atom, decl.kind, reg, decl.init_pos, needs_tdz, false)?;
             if needs_tdz {
                 resets.push(reg);
             }
         }
-        if !is_arrow && body_has_dynamic_env(self.arena, &body_stmts, self.atom_eval) {
+        if !is_arrow && func_has_dynamic_env {
             flags |= ChunkFlags::HAS_DYNAMIC_ENV;
         }
-        let uses_arguments = !is_arrow
-            && (mentions_atom(self.arena, &body_stmts, self.atom_arguments)
-                || (!expr_body.is_none()
-                    && crate::compiler::scope::expr_mentions(
-                        self.arena,
-                        expr_body,
-                        self.atom_arguments,
-                    )));
+        let uses_arguments = !is_arrow && func_mentions_arguments;
         let mut arguments_reg = None;
         if uses_arguments && self.local_binding(self.atom_arguments).is_none() {
             let reg = self.alloc_hidden_local(span)?;
@@ -483,17 +505,18 @@ impl<'a> Compiler<'a> {
         for reg in resets {
             self.emit_load_prim(PrimKind::Empty, reg, span);
         }
-        let func_atom_names: Vec<Atom> = body_stmts
-            .iter()
-            .filter_map(|&stmt| {
-                if let StmtKind::FunctionDecl { func } = &self.arena.stmt(stmt).kind {
-                    return self.arena.functions[func.0 as usize].name;
+        let mut func_decls: SmallVec<[(Atom, FnId); 4]> = SmallVec::new();
+        if func_has_var {
+            for &stmt in body_stmts {
+                if let StmtKind::FunctionDecl { func } = &arena.stmt(stmt).kind
+                    && let Some(atom) = arena.functions[func.0 as usize].name
+                {
+                    func_decls.push((atom, *func));
                 }
-                None
-            })
-            .collect();
-        for atom in func_atom_names {
-            self.emit_hoisted_function(atom, span)?;
+            }
+        }
+        for (atom, func_id) in func_decls {
+            self.emit_hoisted_function(atom, func_id, span)?;
         }
         if let Some(reg) = arguments_reg {
             self.emit_ext(ExtOp::CreateArguments, reg as u16, 0, span);
@@ -501,17 +524,26 @@ impl<'a> Compiler<'a> {
         self.emit_params_prologue(&plans, span)?;
         if !expr_body.is_none() {
             let mark = self.temp_mark();
-            let dst = self.alloc_temp(span)?;
-            self.compile_expr_to(expr_body, dst)?;
-            self.emit_abx(Opcode::Return, dst, 0, span);
+            if let Some(reg) = self.try_direct_local(expr_body)? {
+                self.emit_abx(Opcode::Return, reg, 0, span);
+            } else {
+                let dst = self.alloc_temp(span)?;
+                self.compile_expr_to(expr_body, dst)?;
+                self.emit_abx(Opcode::Return, dst, 0, span);
+            }
             self.free_temps(mark);
         } else {
-            self.compile_statements(&body_stmts)?;
-            let mark = self.temp_mark();
-            let dst = self.alloc_temp(span)?;
-            self.emit_undefined(dst, span);
-            self.emit_abx(Opcode::Return, dst, 0, span);
-            self.free_temps(mark);
+            self.compile_statements(body_stmts)?;
+            if !body_stmts
+                .last()
+                .is_some_and(|&stmt| stmt_terminates(arena, stmt))
+            {
+                let mark = self.temp_mark();
+                let dst = self.alloc_temp(span)?;
+                self.emit_undefined(dst, span);
+                self.emit_abx(Opcode::Return, dst, 0, span);
+                self.free_temps(mark);
+            }
         }
         self.finalize_current()
     }
@@ -551,9 +583,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn bind_pattern_names_param(&mut self, pat: PatId, span: Span) -> Result<(), JsError> {
-        let mut names = Vec::new();
+        let mut names = NameList::new();
         pattern_names(self.arena, pat, &mut names);
-        for (atom, _) in names {
+        for &(atom, _) in &names {
             if self.local_binding(atom).is_some() {
                 continue;
             }
@@ -563,19 +595,12 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_hoisted_function(&mut self, atom: Atom, span: Span) -> Result<(), JsError> {
-        let node = self.arena.stmts.iter().find_map(|stmt| {
-            if let StmtKind::FunctionDecl { func } = &stmt.kind {
-                let f = &self.arena.functions[func.0 as usize];
-                if f.name == Some(atom) {
-                    return Some(*func);
-                }
-            }
-            None
-        });
-        let Some(func_id) = node else {
-            return Ok(());
-        };
+    fn emit_hoisted_function(
+        &mut self,
+        atom: Atom,
+        func_id: FnId,
+        span: Span,
+    ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
         self.compile_closure_into(func_id, tmp, span)?;
@@ -674,10 +699,11 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_script_root(&mut self, program: &Program) -> Result<(), JsError> {
-        let stmts = program.statements().to_vec();
+        let arena = self.arena;
+        let stmts = program.statements();
         let span = Span::new(0, 0);
         let sloppy = !self.ctx().strict;
-        let hoisted = collect_function_vars(self.arena, &stmts, sloppy);
+        let hoisted = collect_function_vars(arena, stmts, sloppy);
         for (atom, kind) in hoisted {
             if self.local_binding(atom).is_some() {
                 continue;
@@ -686,7 +712,7 @@ impl<'a> Compiler<'a> {
             let idx = self.chunk_atom_idx(atom)?;
             self.emit_ext(ExtOp::DeclareGlobalVar, 0, idx as u32, span);
         }
-        let lexicals = collect_block_lexicals(self.arena, &stmts);
+        let lexicals = collect_block_lexicals(arena, stmts);
         for decl in lexicals {
             if decl.kind == BindingKind::Function || self.local_binding(decl.atom).is_some() {
                 continue;
@@ -695,29 +721,29 @@ impl<'a> Compiler<'a> {
             let idx = self.chunk_atom_idx(decl.atom)?;
             self.emit_ext(ExtOp::DeclareGlobalLex, 0, idx as u32, span);
         }
-        let mut func_names = Vec::new();
-        for &stmt in &stmts {
-            if let StmtKind::FunctionDecl { func } = &self.arena.stmt(stmt).kind {
-                let node = &self.arena.functions[func.0 as usize];
+        let mut func_decls: SmallVec<[(Atom, FnId); 8]> = SmallVec::new();
+        for &stmt in stmts {
+            if let StmtKind::FunctionDecl { func } = &arena.stmt(stmt).kind {
+                let node = &arena.functions[func.0 as usize];
                 if let Some(atom) = node.name
-                    && !func_names.contains(&atom)
+                    && !func_decls.iter().any(|&(name, _)| name == atom)
                 {
-                    func_names.push(atom);
+                    func_decls.push((atom, *func));
                 }
             }
         }
-        for atom in func_names {
-            self.emit_hoisted_global_function(atom, span)?;
+        for (atom, func_id) in func_decls {
+            self.emit_hoisted_global_function(atom, func_id, span)?;
         }
         let count = stmts.len();
         for (index, &stmt_id) in stmts.iter().enumerate() {
             if index + 1 == count
-                && let StmtKind::Expr { expr } = self.arena.stmt(stmt_id).kind
+                && let StmtKind::Expr { expr } = arena.stmt(stmt_id).kind
             {
                 let mark = self.temp_mark();
-                let dst = self.alloc_temp(self.arena.stmt(stmt_id).span)?;
+                let dst = self.alloc_temp(arena.stmt(stmt_id).span)?;
                 self.compile_expr_to(expr, dst)?;
-                self.emit_abx(Opcode::Return, dst, 0, self.arena.stmt(stmt_id).span);
+                self.emit_abx(Opcode::Return, dst, 0, arena.stmt(stmt_id).span);
                 self.free_temps(mark);
                 return Ok(());
             }
@@ -731,19 +757,12 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_hoisted_global_function(&mut self, atom: Atom, span: Span) -> Result<(), JsError> {
-        let func_id = self.arena.stmts.iter().find_map(|stmt| {
-            if let StmtKind::FunctionDecl { func } = &stmt.kind {
-                let f = &self.arena.functions[func.0 as usize];
-                if f.name == Some(atom) {
-                    return Some(*func);
-                }
-            }
-            None
-        });
-        let Some(func_id) = func_id else {
-            return Ok(());
-        };
+    fn emit_hoisted_global_function(
+        &mut self,
+        atom: Atom,
+        func_id: FnId,
+        span: Span,
+    ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
         self.compile_closure_into(func_id, tmp, span)?;

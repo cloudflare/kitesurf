@@ -12,7 +12,8 @@ use super::super::ast::{
     PatProp, Program, PropAst, PropKey, Range, StmtId, StmtKind, TemplatePart, VarKind,
 };
 use crate::atom::Atom;
-use crate::error::{JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::Span;
 
 struct Validator<'a> {
     arena: &'a AstArena,
@@ -70,6 +71,40 @@ fn collect_declarator_names(arena: &AstArena, decls: Range, out: &mut SmallVec<[
     }
 }
 
+fn collect_pat_names_span(
+    arena: &AstArena,
+    pat: PatId,
+    span: Span,
+    out: &mut SmallVec<[(Atom, Span); 8]>,
+) {
+    if pat.is_none() {
+        return;
+    }
+    let node = arena.pat(pat);
+    match &node.kind {
+        PatKind::Ident(atom) => out.push((*atom, span)),
+        PatKind::Array { elems } => {
+            for &elem in arena.pat_items(*elems) {
+                collect_pat_names_span(arena, elem, span, out);
+            }
+        }
+        PatKind::Object { props } => {
+            for prop in arena.pat_props(*props) {
+                match prop {
+                    PatProp::KeyValue { value, .. } => {
+                        collect_pat_names_span(arena, *value, span, out);
+                    }
+                    PatProp::Shorthand { name, .. } => out.push((*name, span)),
+                    PatProp::Rest(rest) => collect_pat_names_span(arena, *rest, span, out),
+                }
+            }
+        }
+        PatKind::Default { pat: inner, .. } | PatKind::Rest(inner) => {
+            collect_pat_names_span(arena, *inner, span, out);
+        }
+    }
+}
+
 fn collect_direct_lexical(
     arena: &AstArena,
     stmts: &[StmtId],
@@ -79,10 +114,8 @@ fn collect_direct_lexical(
         let node = arena.stmt(stmt);
         match &node.kind {
             StmtKind::VarDecl { kind, decls } if *kind != VarKind::Var => {
-                let mut names: SmallVec<[Atom; 8]> = SmallVec::new();
-                collect_declarator_names(arena, *decls, &mut names);
-                for atom in names {
-                    out.push((atom, node.span));
+                for decl in arena.declarators(*decls) {
+                    collect_pat_names_span(arena, decl.pat, node.span, out);
                 }
             }
             StmtKind::ClassDecl { class } => {
@@ -172,6 +205,9 @@ fn check_scope_list(
     for &entry in extra_lexical {
         lexical.push(entry);
     }
+    if lexical.is_empty() {
+        return Ok(());
+    }
     for (index, &(atom, span)) in lexical.iter().enumerate() {
         if params.contains(&atom) || lexical[..index].iter().any(|&(other, _)| other == atom) {
             return Err(JsError::syntax(
@@ -181,7 +217,6 @@ fn check_scope_list(
         }
     }
     let mut vars: SmallVec<[Atom; 8]> = SmallVec::new();
-    collect_var_range(arena, Range::EMPTY, &mut vars);
     for &stmt in stmts {
         collect_var_stmt(arena, stmt, &mut vars);
     }

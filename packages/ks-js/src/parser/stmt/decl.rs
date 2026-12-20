@@ -13,7 +13,8 @@ use super::super::lexer::{Kw, Punct, TokenKind};
 use super::super::pattern::BoundName;
 use super::super::{Parser, SavedContext, ScopeEnter};
 use crate::atom::Atom;
-use crate::error::{JsError, Span};
+use crate::parser::PError as JsError;
+use crate::error::Span;
 
 /// Context for parsing a function header and body.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,6 +46,9 @@ pub(crate) struct MethodOptions {
 
 impl Parser<'_> {
     pub(crate) fn parse_var_statement(&mut self, kind: VarKind) -> Result<StmtId, JsError> {
+        if kind == VarKind::Var {
+            self.has_var = true;
+        }
         let start = match kind {
             VarKind::Var => self.expect_kw(Kw::Var)?.start,
             VarKind::Const => self.expect_kw(Kw::Const)?.start,
@@ -52,7 +56,7 @@ impl Parser<'_> {
                 if !self.at_contextual("let") {
                     return Err(JsError::syntax("Expected 'let'", self.cur.span));
                 }
-                self.bump()?.span.start
+                self.bump()?.start
             }
         };
         let decls = self.parse_declarator_list(kind, false)?;
@@ -68,14 +72,25 @@ impl Parser<'_> {
         kind: VarKind,
         in_for_head: bool,
     ) -> Result<Range, JsError> {
-        let mut decls: Vec<VarDeclarator> = Vec::new();
+        let mut decls: SmallVec<[VarDeclarator; 4]> = SmallVec::new();
         let mut lexical_names: SmallVec<[BoundName; 8]> = SmallVec::new();
         loop {
             let pat = self.parse_binding_pattern(kind != VarKind::Var)?;
-            let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
-            self.collect_bound_names(pat, &mut names);
             if kind != VarKind::Var {
-                self.record_lexical_names(&names, &mut lexical_names)?;
+                let node = self.arena.pat(pat);
+                if let PatKind::Ident(atom) = node.kind {
+                    if lexical_names.iter().any(|&(other, _)| other == atom) {
+                        return Err(JsError::syntax(
+                            "Identifier has already been declared",
+                            node.span,
+                        ));
+                    }
+                    lexical_names.push((atom, node.span));
+                } else {
+                    let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
+                    self.collect_bound_names(pat, &mut names);
+                    self.record_lexical_names(&names, &mut lexical_names)?;
+                }
             }
             let init = if self.eat_punct(Punct::Assign)? {
                 self.parse_assignment_expression()?
@@ -384,6 +399,9 @@ impl Parser<'_> {
         mode: FunctionMode,
         strict_override: Option<bool>,
     ) -> Result<(FnId, Span), JsError> {
+        if mode != FunctionMode::Expression {
+            self.has_var = true;
+        }
         self.expect_kw(Kw::Function)?;
         let is_generator = self.eat_punct(Punct::Star)?;
         let strict = strict_override.unwrap_or(self.strict);
@@ -405,6 +423,9 @@ impl Parser<'_> {
         if final_strict && let Some((atom, span)) = name {
             self.check_strict_binding_name(atom, span)?;
         }
+        let mentions_arguments = self.mentions_arguments;
+        let has_dynamic_env = self.has_dynamic_env;
+        let has_var = self.has_var;
         self.restore_scope(saved);
         let span = Span::new(start, body_span.end);
         let func = self.arena.push_function(FunctionAst {
@@ -417,6 +438,9 @@ impl Parser<'_> {
             is_generator,
             is_arrow: false,
             span,
+            mentions_arguments,
+            has_dynamic_env,
+            has_var,
         });
         Ok((func, span))
     }
@@ -459,6 +483,9 @@ impl Parser<'_> {
         let (body_range, had_use_strict, body_span) = self.parse_function_body_block()?;
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, true, had_use_strict)?;
+        let mentions_arguments = self.mentions_arguments;
+        let has_dynamic_env = self.has_dynamic_env;
+        let has_var = self.has_var;
         self.restore_scope(saved);
         let span = Span::new(opts.start, body_span.end);
         Ok(self.arena.push_function(FunctionAst {
@@ -471,6 +498,9 @@ impl Parser<'_> {
             is_generator: opts.is_generator,
             is_arrow: false,
             span,
+            mentions_arguments,
+            has_dynamic_env,
+            has_var,
         }))
     }
 
