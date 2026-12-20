@@ -17,6 +17,7 @@ pub mod console;
 mod convert;
 pub mod date;
 pub mod date_math;
+pub mod disposable;
 pub mod error;
 pub mod function;
 pub mod generator;
