@@ -15,12 +15,12 @@ pub fn install_bootstrap_realm(
     host: &mut dyn HostHooks<Vm>,
 ) -> Result<Intrinsics, JsError> {
     let intrinsics = super::bootstrap::install(vm, host)?;
-    install_all(vm, intrinsics);
+    install_all(vm, host, intrinsics);
     Ok(intrinsics)
 }
 
 /// Installs all extended builtin namespaces on top of the bootstrap realm.
-pub fn install_all(vm: &mut Vm, intrinsics: Intrinsics) {
+pub fn install_all(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, intrinsics: Intrinsics) {
     let mut realm = Realm {
         vm: Vm::new(),
         intrinsics,
@@ -32,4 +32,7 @@ pub fn install_all(vm: &mut Vm, intrinsics: Intrinsics) {
     super::json::install_json_builtins(vm, &mut realm);
     super::promise::install_promise_builtins(vm, &mut realm);
     super::generator::install_iterator_builtins(vm, &mut realm);
+    super::collections::install_collections_builtins(vm, &mut realm);
+    super::proxy::install_proxy_builtins(vm, host);
+    super::reflect::install_reflect_builtins(vm, host);
 }
