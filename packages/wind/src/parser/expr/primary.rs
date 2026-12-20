@@ -58,7 +58,7 @@ impl Parser<'_> {
             }
             TokenKind::Keyword(Kw::Class) => self.parse_class_expression(),
             TokenKind::Keyword(Kw::Import) => self.parse_import_expression(),
-            TokenKind::Keyword(Kw::New) => self.parse_new_expression(),
+            TokenKind::Keyword(Kw::New) => self.parse_new_expression_checked(),
             TokenKind::Ident { .. } => self.parse_identifier_or_async_function(start),
             TokenKind::PrivateIdent { has_escape } => {
                 self.parse_private_name_expression(has_escape)
@@ -288,46 +288,98 @@ impl Parser<'_> {
         }
     }
 
+    fn parse_new_expression_checked(&mut self) -> Result<ExprId, JsError> {
+        let expr = self.parse_new_expression()?;
+        let node = self.arena.expr(expr);
+        if let ExprKind::New { callee, .. } = &node.kind
+            && self.callee_roots_in_import_call(*callee)
+        {
+            return Err(JsError::syntax(
+                "ImportCall cannot be used with 'new'",
+                node.span,
+            ));
+        }
+        Ok(expr)
+    }
+
+    fn callee_roots_in_import_call(&self, mut id: ExprId) -> bool {
+        loop {
+            match &self.arena.expr(id).kind {
+                ExprKind::Member { object, .. } => id = *object,
+                ExprKind::ImportCall { .. } => return true,
+                _ => return false,
+            }
+        }
+    }
+
     fn parse_import_expression(&mut self) -> Result<ExprId, JsError> {
         let import_span = self.bump()?;
         if self.at_punct(Punct::Dot) {
             self.bump()?;
-            if !self.at_contextual("meta") {
-                return Err(JsError::syntax("Expected 'meta'", self.cur.span));
+            if self.at_contextual("meta") {
+                return self.parse_import_meta(import_span);
             }
-            let meta_span = self.bump()?;
-            let span = Span::new(import_span.start, meta_span.end);
-            if !self.is_module {
+            if self.at_contextual("defer") || self.at_contextual("source") {
+                // AST ImportCall has no phase field; defer/source lower to ImportCall.
+                self.bump()?;
+            } else {
                 return Err(JsError::syntax(
-                    "Cannot use 'import.meta' outside a module",
-                    span,
+                    "Expected 'meta', 'defer', or 'source'",
+                    self.cur.span,
                 ));
             }
-            let meta = self.intern_text("import");
-            let property = self.intern_text("meta");
-            return Ok(self
-                .arena
-                .push_expr(ExprKind::MetaProperty { meta, property }, span));
         }
+        self.parse_import_call(import_span)
+    }
+
+    fn parse_import_meta(&mut self, import_span: Span) -> Result<ExprId, JsError> {
+        let meta_span = self.bump()?;
+        let span = Span::new(import_span.start, meta_span.end);
+        if !self.is_module {
+            return Err(JsError::syntax(
+                "Cannot use 'import.meta' outside a module",
+                span,
+            ));
+        }
+        let meta = self.intern_text("import");
+        let property = self.intern_text("meta");
+        Ok(self
+            .arena
+            .push_expr(ExprKind::MetaProperty { meta, property }, span))
+    }
+
+    fn parse_import_call(&mut self, import_span: Span) -> Result<ExprId, JsError> {
         if !self.at_punct(Punct::LParen) {
             return Err(JsError::syntax("Unexpected token 'import'", import_span));
         }
         self.bump()?;
-        let mut args: SmallVec<[ExprId; 2]> = SmallVec::new();
         if self.at_punct(Punct::RParen) {
             return Err(JsError::syntax("Unexpected token ')'", self.cur.span));
         }
+        let mut args: SmallVec<[ExprId; 2]> = SmallVec::new();
         self.parse_import_arg(&mut args)?;
-        if self.eat_punct(Punct::Comma)? && !self.at_punct(Punct::RParen) {
-            self.parse_import_arg(&mut args)?;
-            let _ = self.eat_punct(Punct::Comma)?;
-        }
+        self.parse_import_tail_arg(&mut args)?;
         let rparen = self.expect_punct(Punct::RParen)?;
         let range = self.arena.append_exprs(&args);
         Ok(self.arena.push_expr(
             ExprKind::ImportCall { args: range },
             Span::new(import_span.start, rparen.end),
         ))
+    }
+
+    fn parse_import_tail_arg(&mut self, args: &mut SmallVec<[ExprId; 2]>) -> Result<(), JsError> {
+        if !self.eat_punct(Punct::Comma)? || self.at_punct(Punct::RParen) {
+            return Ok(());
+        }
+        self.parse_import_arg(args)?;
+        let _ = self.eat_punct(Punct::Comma)?;
+        if !self.at_punct(Punct::RParen) {
+            return Err(JsError::syntax(
+                "Dynamic import accepts at most two arguments",
+                self.cur.span,
+            ));
+        }
+        Ok(())
     }
 
     fn parse_import_arg(&mut self, args: &mut SmallVec<[ExprId; 2]>) -> Result<(), JsError> {
@@ -340,5 +392,92 @@ impl Parser<'_> {
         let arg = self.parse_assignment_expression()?;
         args.push(arg);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::atom::AtomTable;
+    use crate::parser::{parse_module, parse_script};
+
+    fn script_ok(source: &str) {
+        let mut atoms = AtomTable::new();
+        if let Err(error) = parse_script(source, &mut atoms, false) {
+            panic!("expected parse success for {source:?}, got {error:?}");
+        }
+    }
+
+    fn script_err(source: &str) {
+        let mut atoms = AtomTable::new();
+        if parse_script(source, &mut atoms, false).is_ok() {
+            panic!("expected parse error for {source:?}");
+        }
+    }
+
+    fn module_ok(source: &str) {
+        let mut atoms = AtomTable::new();
+        if let Err(error) = parse_module(source, &mut atoms) {
+            panic!("expected module parse success for {source:?}, got {error:?}");
+        }
+    }
+
+    #[test]
+    fn dynamic_import_forms_parse() {
+        for source in [
+            "import('./m.js')",
+            "import('./m.js',)",
+            "import('./m.js', options)",
+            "import('./m.js', options,)",
+            "import.defer('./m.js')",
+            "import.defer('./m.js', options,)",
+            "import.source('./m.js')",
+            "import.source('./m.js', options)",
+            "new (import('./m.js'))",
+            "new (import('./m.js')).prop",
+        ] {
+            script_ok(source);
+        }
+    }
+
+    #[test]
+    fn module_import_forms_parse() {
+        for source in [
+            "import.meta",
+            "import('./m.js')",
+            "import.defer('./m.js', options)",
+            "import.source('./m.js')",
+        ] {
+            module_ok(source);
+        }
+    }
+
+    #[test]
+    fn invalid_dynamic_import_forms_are_rejected() {
+        for source in [
+            "import.meta",
+            "new import('./m.js')",
+            "new import('./m.js').prop",
+            "new import('./m.js')()",
+            "new import.defer('./m.js')",
+            "new import.source('./m.js').prop",
+            "import('./m.js') = 1",
+            "import.defer('./m.js') += 1",
+            "import.source('./m.js')++",
+            "import()",
+            "import(,)",
+            "import('./m.js', a, b)",
+            "import(...args)",
+            "import.defer(...args)",
+            "import.source(...args)",
+            "import.source()",
+            "import.unknown('./m.js')",
+            "import.defer",
+            "import.source",
+            "import?.('./m.js')",
+            "import.defer?.('./m.js')",
+            "import.\\u0064efer('./m.js')",
+        ] {
+            script_err(source);
+        }
     }
 }
