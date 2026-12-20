@@ -425,7 +425,7 @@ impl DisplayListBuilder {
             &clip_radii,
         );
         sink.set_viewport_scroll(root_scroll.x, root_scroll.y);
-        let canvas = canvas_background(doc, viewport_clip, root_scroll, resources);
+        let canvas = canvas_background(doc, fragments, viewport_clip, root_scroll, resources);
         if let Some((node, layers)) = &canvas {
             if !layers.is_empty() {
                 backgrounds_text::paint_backgrounds(
@@ -561,6 +561,7 @@ fn apply_scope_marker<S: PaintSink>(
             fragment_id,
             abs_origin,
             node_id,
+            border_rect,
         } => {
             if *suppressed_depth > 0 {
                 frames.push(ActiveFrame::EffectSuppressed);
@@ -573,6 +574,7 @@ fn apply_scope_marker<S: PaintSink>(
                 fragment_id,
                 abs_origin,
                 node_id,
+                border_rect,
                 sink,
                 layer_budget,
             ) {
@@ -604,12 +606,14 @@ fn apply_scope_marker<S: PaintSink>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn begin_effect_scope<S: PaintSink>(
     doc: &Document,
     fragments: &FragmentTree,
     fragment_id: wave_layout::FragmentId,
     abs_origin: PhysicalPoint,
     node_override: Option<NodeId>,
+    border_rect_override: Option<PhysicalRect>,
     sink: &mut S,
     layer_budget: &mut u32,
 ) -> Option<effects_replaced::ActiveEffectGuard> {
@@ -621,8 +625,12 @@ fn begin_effect_scope<S: PaintSink>(
     };
     let foreign_anchor = node_override.is_some() && frag.node_id != node_override;
     doc.with_computed_style(node, |cv| {
-        let mut spec =
-            style_extract::extract_effect_spec(cv, fragments, fragment_id, frag, abs_origin);
+        let mut spec = match border_rect_override {
+            Some(rect) => style_extract::extract_effect_spec_with_border_rect(cv, rect),
+            None => {
+                style_extract::extract_effect_spec(cv, fragments, fragment_id, frag, abs_origin)
+            }
+        };
         if foreign_anchor {
             spec.transform = None;
         }
@@ -671,27 +679,101 @@ fn clear_layer_clip(layer: &mut backgrounds_text::BackgroundLayer) {
     }
 }
 
+struct CanvasPositionBox {
+    border_rect: PhysicalRect,
+    padding_rect: PhysicalRect,
+    content_rect: PhysicalRect,
+    radii: [borders_shadows::CornerRadius; 4],
+    border: PhysicalEdges,
+    padding: PhysicalEdges,
+}
+
+fn canvas_position_box(
+    doc: &Document,
+    fragments: &FragmentTree,
+    html: NodeId,
+    viewport_clip: PhysicalRect,
+    root_scroll: PhysicalPoint,
+) -> CanvasPositionBox {
+    let fallback = shift_rect(viewport_clip, -root_scroll.x, -root_scroll.y);
+    let empty = |rect: PhysicalRect| CanvasPositionBox {
+        border_rect: rect,
+        padding_rect: rect,
+        content_rect: rect,
+        radii: [borders_shadows::CornerRadius::ZERO; 4],
+        border: PhysicalEdges::default(),
+        padding: PhysicalEdges::default(),
+    };
+    let Some(html_id) = fragments.fragments_for_node(html).first().copied() else {
+        return empty(fallback);
+    };
+    let Some(html_frag) = fragments.get(html_id) else {
+        return empty(fallback);
+    };
+    let root_rect = fragments
+        .root()
+        .and_then(|id| fragments.get(id))
+        .map_or((0.0, 0.0), |root| (root.border_rect.x, root.border_rect.y));
+    let origin = if Some(html_id) == fragments.root() {
+        PhysicalPoint {
+            x: root_rect.0 - root_scroll.x,
+            y: root_rect.1 - root_scroll.y,
+        }
+    } else {
+        PhysicalPoint {
+            x: root_rect.0 - root_scroll.x + html_frag.border_rect.x,
+            y: root_rect.1 - root_scroll.y + html_frag.border_rect.y,
+        }
+    };
+    let border_rect = PhysicalRect {
+        x: origin.x,
+        y: origin.y,
+        width: html_frag.border_rect.width,
+        height: html_frag.border_rect.height,
+    };
+    let padding_rect = local_to_abs(
+        html_frag.padding_rect(fragments),
+        html_frag.border_rect,
+        origin,
+    );
+    let content_rect = local_to_abs(
+        html_frag.content_rect(fragments),
+        html_frag.border_rect,
+        origin,
+    );
+    let radii = doc
+        .with_computed_style(html, |cv| style_extract::border_radii(cv, border_rect))
+        .unwrap_or([borders_shadows::CornerRadius::ZERO; 4]);
+    CanvasPositionBox {
+        border_rect,
+        padding_rect,
+        content_rect,
+        radii,
+        border: html_frag.border(fragments),
+        padding: html_frag.padding(fragments),
+    }
+}
+
 fn canvas_layers_for(
     doc: &Document,
     node: NodeId,
+    position: &CanvasPositionBox,
     viewport_clip: PhysicalRect,
-    root_scroll: PhysicalPoint,
     resources: Option<&dyn PaintResourceProvider>,
 ) -> Option<Vec<backgrounds_text::BackgroundLayer>> {
     doc.with_computed_style(node, |cv| {
         if !style_extract::has_background(cv) {
             return None;
         }
-        let scroll_viewport = shift_rect(viewport_clip, -root_scroll.x, -root_scroll.y);
         let mut layers = style_extract::extract_background_layers_with_viewport(
             cv,
             Some(node),
-            scroll_viewport,
-            scroll_viewport,
-            scroll_viewport,
-            [borders_shadows::CornerRadius::ZERO; 4],
-            PhysicalEdges::default(),
-            PhysicalEdges::default(),
+            position.border_rect,
+            position.padding_rect,
+            position.content_rect,
+            position.radii,
+            position.border,
+            position.padding,
             resources,
             Some(viewport_clip),
         );
@@ -705,16 +787,18 @@ fn canvas_layers_for(
 
 fn canvas_background(
     doc: &Document,
+    fragments: &FragmentTree,
     viewport_clip: PhysicalRect,
     root_scroll: PhysicalPoint,
     resources: Option<&dyn PaintResourceProvider>,
 ) -> Option<(NodeId, Vec<backgrounds_text::BackgroundLayer>)> {
     let html = element_child(doc, doc.root(), "html")?;
-    if let Some(layers) = canvas_layers_for(doc, html, viewport_clip, root_scroll, resources) {
+    let position = canvas_position_box(doc, fragments, html, viewport_clip, root_scroll);
+    if let Some(layers) = canvas_layers_for(doc, html, &position, viewport_clip, resources) {
         return Some((html, layers));
     }
     let body = element_child(doc, html, "body")?;
-    let layers = canvas_layers_for(doc, body, viewport_clip, root_scroll, resources)?;
+    let layers = canvas_layers_for(doc, body, &position, viewport_clip, resources)?;
     Some((body, layers))
 }
 
@@ -725,7 +809,7 @@ fn paint_fragment_entry<S: PaintSink>(
     fragments: &FragmentTree,
     frag: &Fragment,
     entry: &stacking::PaintEntry,
-    bounds: PhysicalRect,
+    _bounds: PhysicalRect,
     viewport_clip: PhysicalRect,
     style: Option<&style::properties::ComputedValues>,
     propagated_node: Option<NodeId>,
@@ -768,6 +852,32 @@ fn paint_fragment_entry<S: PaintSink>(
     if hidden {
         return;
     }
+    let grid_child = if frag.node_id.is_some() {
+        fragments
+            .children(entry.fragment_id)
+            .filter_map(|id| fragments.get(id))
+            .find(|child| child.box_id == frag.box_id && child.node_id.is_none())
+    } else {
+        None
+    };
+    let paint_origin = match grid_child {
+        Some(child) => PhysicalPoint {
+            x: entry.abs_origin.x + child.border_rect.x,
+            y: entry.abs_origin.y + child.border_rect.y,
+        },
+        None => entry.abs_origin,
+    };
+    let paint_border_rect = grid_child.map_or(frag.border_rect, |child| child.border_rect);
+    let bounds = PhysicalRect {
+        x: paint_origin.x,
+        y: paint_origin.y,
+        width: paint_border_rect.width,
+        height: paint_border_rect.height,
+    };
+    let border_widths =
+        grid_child.map_or_else(|| frag.border(fragments), |child| child.border(fragments));
+    let padding_widths =
+        grid_child.map_or_else(|| frag.padding(fragments), |child| child.padding(fragments));
     let radii = style.map_or([borders_shadows::CornerRadius::ZERO; 4], |cv| {
         style_extract::border_radii(cv, bounds)
     });
@@ -814,10 +924,12 @@ fn paint_fragment_entry<S: PaintSink>(
     }
     if let Some(cv) = style {
         if frag.node_id != propagated_node {
-            let padding_local = frag.padding_rect(fragments);
-            let content_local = frag.content_rect(fragments);
-            let padding_abs = local_to_abs(padding_local, frag.border_rect, entry.abs_origin);
-            let content_abs = local_to_abs(content_local, frag.border_rect, entry.abs_origin);
+            let (padding_local, content_local) = match grid_child {
+                Some(child) => (child.padding_rect(fragments), child.content_rect(fragments)),
+                None => (frag.padding_rect(fragments), frag.content_rect(fragments)),
+            };
+            let padding_abs = local_to_abs(padding_local, paint_border_rect, paint_origin);
+            let content_abs = local_to_abs(content_local, paint_border_rect, paint_origin);
             let layers = style_extract::extract_background_layers_with_viewport(
                 cv,
                 frag.node_id,
@@ -825,8 +937,8 @@ fn paint_fragment_entry<S: PaintSink>(
                 padding_abs,
                 content_abs,
                 radii,
-                frag.border(fragments),
-                frag.padding(fragments),
+                border_widths,
+                padding_widths,
                 resources,
                 Some(viewport_clip),
             );
@@ -844,8 +956,11 @@ fn paint_fragment_entry<S: PaintSink>(
     }
     if shadows.iter().any(|shadow| shadow.inset) {
         let mut inset: Vec<_> = shadows.iter().copied().filter(|s| s.inset).collect();
-        let padding_local = frag.padding_rect(fragments);
-        let padding_abs = local_to_abs(padding_local, frag.border_rect, entry.abs_origin);
+        let padding_local = match grid_child {
+            Some(child) => child.padding_rect(fragments),
+            None => frag.padding_rect(fragments),
+        };
+        let padding_abs = local_to_abs(padding_local, paint_border_rect, paint_origin);
         let padding_radii = style.map_or([borders_shadows::CornerRadius::ZERO; 4], |cv| {
             style_extract::padding_clip_elliptical_radii(cv, bounds)
         });
@@ -863,7 +978,6 @@ fn paint_fragment_entry<S: PaintSink>(
         );
     }
     if let Some(cv) = style {
-        let border_widths = frag.border(fragments);
         let has_border = border_widths.top > 0.0
             || border_widths.right > 0.0
             || border_widths.bottom > 0.0
@@ -1136,6 +1250,7 @@ mod tests {
         parts: Vec<PaintPartKind>,
         layers: Vec<(BlendModeKind, f32)>,
         layer_filters: Vec<Vec<FilterOp>>,
+        layer_clips: Vec<Option<ClipShape>>,
         clips: Vec<ClipShape>,
         transforms: Vec<[f64; 6]>,
         scroll: (f32, f32),
@@ -1168,8 +1283,9 @@ mod tests {
             self.layer_filters.push(filters.to_vec());
             self.events.push("layer_filter".into());
         }
-        fn push_layer(&mut self, blend: BlendModeKind, alpha: f32, _clip: Option<ClipShape>) {
+        fn push_layer(&mut self, blend: BlendModeKind, alpha: f32, clip: Option<ClipShape>) {
             self.layers.push((blend, alpha));
+            self.layer_clips.push(clip);
             self.events.push(format!("layer:{alpha}"));
         }
         fn pop_layer(&mut self) {
@@ -1285,6 +1401,22 @@ mod tests {
 
     fn index_of(sink: &RecordingSink, needle: &str) -> Option<usize> {
         sink.events.iter().position(|event| event.contains(needle))
+    }
+
+    fn scope_depths_at(sink: &RecordingSink, pos: usize) -> (usize, usize, usize) {
+        let (mut clips, mut layers, mut transforms) = (0usize, 0usize, 0usize);
+        for event in &sink.events[..pos] {
+            match event.as_str() {
+                "clip" => clips += 1,
+                "/clip" => clips = clips.saturating_sub(1),
+                "/layer" => layers = layers.saturating_sub(1),
+                "/transform" => transforms = transforms.saturating_sub(1),
+                other if other.starts_with("layer:") => layers += 1,
+                "transform" => transforms += 1,
+                _ => {}
+            }
+        }
+        (clips, layers, transforms)
     }
 
     fn red() -> [u8; 4] {
@@ -1901,7 +2033,7 @@ mod tests {
         let paint_with_scroll = |attachment: &str| -> PhysicalRect {
             let html = format!(
                 "<!doctype html><html><head><style>\
-                 body{{margin:10px;width:80px;height:40px;\
+                 body{{margin:0;padding:10px;width:80px;height:40px;\
                  background-image:linear-gradient(rgb(255,0,0), rgb(0,0,255));\
                  background-attachment:{attachment}}}\
                  </style></head><body></body></html>"
@@ -1935,7 +2067,8 @@ mod tests {
     #[test]
     fn propagated_body_gradient_fills_viewport_without_body_clip() {
         let sink = paint_html(
-            "<!doctype html><html><head><style>body{margin:20px;width:50px;height:40px;\
+            "<!doctype html><html><head><style>html{width:200px;height:200px}\
+             body{margin:0;padding:20px;width:50px;height:40px;\
              background-image:linear-gradient(rgb(255,0,0),rgb(0,0,255))}</style></head>\
              <body></body></html>",
             viewport(),
@@ -1951,6 +2084,21 @@ mod tests {
             sink.clips.is_empty(),
             "propagated body gradient must not be clipped: {:?}",
             sink.clips
+        );
+    }
+
+    #[test]
+    fn empty_body_propagated_gradient_paints_nothing() {
+        let sink = paint_html(
+            "<!doctype html><html><head><style>body{margin:0;\
+             background-image:linear-gradient(rgb(255,0,0),rgb(0,0,255));\
+             background-repeat:no-repeat}</style></head><body></body></html>",
+            viewport(),
+        );
+        assert!(
+            sink.gradients.is_empty(),
+            "empty body propagated gradient must paint nothing: {:?}",
+            sink.gradients
         );
     }
 
@@ -1983,7 +2131,8 @@ mod tests {
             "scroll layer sizes to element: {rects:?}"
         );
 
-        let html = "<!doctype html><html><head><style>body{margin:10px;width:80px;height:40px;\
+        let html = "<!doctype html><html><head><style>html{width:200px;height:200px}\
+            body{margin:0;padding:10px;width:80px;height:40px;\
             background-image:linear-gradient(rgb(255,0,0),rgb(0,0,255)),linear-gradient(rgb(0,255,0),rgb(255,255,0));\
             background-attachment:fixed,scroll;background-repeat:no-repeat}</style></head>\
             <body></body></html>";
@@ -2072,6 +2221,132 @@ mod tests {
         let red = index_of(&sink, "fill:[255, 0, 0, 255]").expect("outer red background");
         let blue = index_of(&sink, "fill:[0, 0, 255, 255]").expect("inner blue background");
         assert!(red < blue, "outer span background must paint before inner");
+    }
+
+    #[test]
+    fn outline_is_not_clipped_by_own_overflow() {
+        let sink = paint_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='width:40px;height:20px;overflow:hidden;\
+             outline:2px solid rgb(0,255,0)'></div>\
+             </body></html>",
+            viewport(),
+        );
+        let pos = index_of(&sink, "path:[0, 255, 0, 255]").expect("outline path");
+        let (clips, _, _) = scope_depths_at(&sink, pos);
+        assert_eq!(
+            clips, 0,
+            "outline must not be clipped by own overflow: {:?}",
+            sink.events
+        );
+    }
+
+    #[test]
+    fn outline_not_affected_by_sibling_opacity_or_child_transform() {
+        let sink = paint_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div style='width:80px;height:40px;outline:4px solid rgb(0,255,0)'>\
+               <div style='width:20px;height:20px;transform:translateX(10px);background:rgb(255,0,0)'></div>\
+             </div>\
+             <div style='opacity:0.5;width:10px;height:10px;background:rgb(0,0,255)'></div>\
+             </body></html>",
+            viewport(),
+        );
+        let pos = index_of(&sink, "path:[0, 255, 0, 255]").expect("outline path");
+        let (_, layers, transforms) = scope_depths_at(&sink, pos);
+        assert_eq!(
+            (layers, transforms),
+            (0, 0),
+            "outline must not sit in sibling or child scope: {:?}",
+            sink.events
+        );
+    }
+
+    #[test]
+    fn filter_layer_clip_covers_overflowing_child() {
+        for filter in ["blur(2px)", "grayscale(1)"] {
+            let html = format!(
+                "<!doctype html><html><head><style>body{{margin:0}}</style></head><body>\
+                 <div style='width:40px;height:20px;filter:{filter}'>\
+                   <div style='width:120px;height:20px;background:rgb(255,0,0)'></div>\
+                 </div></body></html>"
+            );
+            let sink = paint_html(&html, viewport());
+            let clip = sink
+                .layer_clips
+                .iter()
+                .flatten()
+                .find_map(|clip| match clip {
+                    ClipShape::Rect(rect) => Some(*rect),
+                    _ => None,
+                })
+                .expect("filter layer clip");
+            assert!(
+                clip.x + clip.width >= 120.0 - 1e-3,
+                "filter {filter} clip must cover overflowing child: {clip:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_span_clip_path_clips_its_own_background_and_text() {
+        let sink = paint_html(
+            "<!doctype html><html><head><style>body{margin:0}\n             #clip{clip-path:inset(0px);background:rgb(255,0,0);color:rgb(0,0,255)}\n             </style></head><body><div style='width:200px'>hello <span id='clip'>world</span></div></body></html>",
+            viewport(),
+        );
+        let span_clip = sink.clips.iter().any(
+            |clip| matches!(clip, ClipShape::Rect(rect) if rect.width > 0.0 && rect.width < 200.0),
+        );
+        assert!(
+            span_clip,
+            "span clip-path must clip to span bounds: {:?}",
+            sink.clips
+        );
+        let fill = index_of(&sink, "fill:[255, 0, 0, 255]").expect("span background");
+        let glyph = index_of(&sink, "glyph:[0, 0, 255, 255]").expect("span text");
+        let (fill_clips, _, _) = scope_depths_at(&sink, fill);
+        let (glyph_clips, _, _) = scope_depths_at(&sink, glyph);
+        assert!(
+            fill_clips > 0,
+            "span background must be clipped: {:?}",
+            sink.events
+        );
+        assert!(
+            glyph_clips > 0,
+            "span text must be clipped: {:?}",
+            sink.events
+        );
+    }
+
+    #[test]
+    fn captioned_table_paints_grid_rect_below_caption() {
+        let sink = paint_html(
+            "<!doctype html><html><head><style>body{margin:0}\n             table{border-collapse:separate;border-spacing:0;width:100px;\n             background:rgb(255,0,0);border:2px solid rgb(0,0,0);\n             outline:2px solid rgb(0,255,0)}\n             caption{height:20px}td{height:30px}</style></head><body>\n             <table><caption>cap</caption><tr><td>cell</td></tr></table>\n             </body></html>",
+            viewport(),
+        );
+        let (rect, _) = sink
+            .fills
+            .iter()
+            .find(|(_, color)| color.0 == red())
+            .expect("table background");
+        assert!(
+            rect.y >= 19.0,
+            "table background must start at the grid box below the caption: {rect:?}"
+        );
+        assert!(
+            rect.height < 50.0,
+            "table background must exclude the caption height: {rect:?}"
+        );
+        let outline = sink
+            .paths
+            .iter()
+            .find(|(_, color)| color.0 == green())
+            .map(|(path, _)| kurbo::Shape::bounding_box(path))
+            .expect("table outline");
+        assert!(
+            outline.y0 >= 17.0,
+            "table outline must start at the grid box below the caption: {outline:?}"
+        );
     }
 
     #[test]

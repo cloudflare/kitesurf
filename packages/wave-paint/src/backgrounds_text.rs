@@ -5,6 +5,7 @@
 //! Viewport-clipped backgrounds, line-box text, and form control painting.
 
 use crate::borders_shadows::{build_contour_path_elliptical, CornerRadius};
+use crate::effects_replaced::{pop_effects, push_effects, EffectLayerSpec};
 use crate::style_extract::{
     absolute_to_rgba8, border_radii, computed_border_widths,
     extract_background_layers_with_viewport, extract_border_spec, extract_text_decoration,
@@ -612,24 +613,212 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                 node_id,
             } = &items[index]
             {
-                paint_inline_decoration(
-                    sink,
-                    ctx,
-                    *node_id,
-                    *local,
-                    *margin_offset_x,
-                    (*item_opacity * opacity).clamp(0.0, 1.0),
-                );
+                let target = decoration_target(ctx, *local, *margin_offset_x);
+                let effect = (*node_id).and_then(|id| {
+                    inline_effect_spec(ctx, items, line, id, Some(id), Some(target), None)
+                });
+                paint_with_inline_effect(sink, effect, |sink| {
+                    paint_inline_decoration(
+                        sink,
+                        ctx,
+                        *node_id,
+                        *local,
+                        *margin_offset_x,
+                        (*item_opacity * opacity).clamp(0.0, 1.0),
+                    );
+                });
             }
         }
         for item in items {
             if matches!(item, LineItem::TextRun { .. }) {
                 if let Some(style) = resolve_text_run_style(ctx, item) {
-                    paint_text_run(sink, tree, line, item, ctx.abs_origin, style, glyph_scratch);
+                    let effect = text_run_effect(ctx, items, line, item);
+                    paint_with_inline_effect(sink, effect, |sink| {
+                        paint_text_run(
+                            sink,
+                            tree,
+                            line,
+                            item,
+                            ctx.abs_origin,
+                            style,
+                            glyph_scratch,
+                        );
+                    });
                 }
             }
         }
     }
+}
+
+fn decoration_target(
+    ctx: &LinePaintContext<'_>,
+    local: PhysicalRect,
+    margin_offset_x: f32,
+) -> PhysicalRect {
+    let x = ctx.abs_origin.x + local.x + margin_offset_x;
+    rect(x, ctx.abs_origin.y + local.y, local.width, local.height)
+}
+
+fn text_run_effect(
+    ctx: &LinePaintContext<'_>,
+    items: &[LineItem],
+    line: &LineBox,
+    item: &LineItem,
+) -> Option<EffectLayerSpec> {
+    let LineItem::TextRun {
+        node_id: Some(node),
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let run_rect = text_run_rect(ctx, line, item);
+    inline_effect_spec(ctx, items, line, *node, None, None, Some(run_rect))
+}
+
+fn text_run_rect(ctx: &LinePaintContext<'_>, line: &LineBox, item: &LineItem) -> PhysicalRect {
+    let LineItem::TextRun {
+        x,
+        width,
+        font_size_px,
+        ..
+    } = item
+    else {
+        return rect(0.0, 0.0, 0.0, 0.0);
+    };
+    let height = positive_or(*font_size_px, line.rect.height);
+    let top = ctx.abs_origin.y + line.baseline - height * 0.8;
+    rect(ctx.abs_origin.x + *x, top, width.max(0.0), height)
+}
+
+fn inline_decoration_rect(
+    items: &[LineItem],
+    node: NodeId,
+    abs_origin: PhysicalPoint,
+) -> Option<PhysicalRect> {
+    for item in items {
+        if let LineItem::InlineBoxDecoration {
+            node_id: Some(id),
+            rect: local,
+            margin_offset_x,
+            ..
+        } = item
+        {
+            if *id == node {
+                return Some(rect(
+                    abs_origin.x + local.x + margin_offset_x,
+                    abs_origin.y + local.y,
+                    local.width,
+                    local.height,
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn line_bounds(ctx: &LinePaintContext<'_>, line: &LineBox) -> Option<PhysicalRect> {
+    if line.rect.width <= 0.0 || line.rect.height <= 0.0 {
+        return None;
+    }
+    Some(rect(
+        ctx.abs_origin.x + line.rect.x,
+        ctx.abs_origin.y + line.rect.y,
+        line.rect.width,
+        line.rect.height,
+    ))
+}
+
+fn inline_element_has_effects(cv: &style::properties::ComputedValues) -> bool {
+    use style::values::computed::basic_shape::ClipPath;
+    use style::values::computed::{Blend, Isolation};
+    let effects = cv.get_effects();
+    !effects.filter.0.is_empty()
+        || !effects.backdrop_filter.0.is_empty()
+        || effects.mix_blend_mode != Blend::Normal
+        || matches!(cv.get_box().isolation, Isolation::Isolate)
+        || !matches!(cv.get_svg().clip_path, ClipPath::None)
+}
+
+fn is_inline_level_style(cv: &style::properties::ComputedValues) -> bool {
+    use style::values::specified::box_::DisplayOutside;
+    let display = cv.get_box().display;
+    !display.is_none() && !display.is_contents() && display.outside() == DisplayOutside::Inline
+}
+
+enum InlineEffectStep {
+    Stop,
+    Continue,
+    Apply(Box<EffectLayerSpec>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inline_effect_spec(
+    ctx: &LinePaintContext<'_>,
+    items: &[LineItem],
+    line: &LineBox,
+    start_node: NodeId,
+    own_node: Option<NodeId>,
+    own_rect: Option<PhysicalRect>,
+    run_rect: Option<PhysicalRect>,
+) -> Option<EffectLayerSpec> {
+    let doc = ctx.doc?;
+    let start = resolve_element_node(doc, start_node)?;
+    let mut current = Some(start);
+    while let Some(id) = current {
+        if Some(id) == ctx.frag_node {
+            break;
+        }
+        let candidate_rect = match own_rect {
+            Some(rect) if own_node == Some(id) => rect,
+            _ => {
+                if let Some(found) = inline_decoration_rect(items, id, ctx.abs_origin) {
+                    found
+                } else if let Some(found) = line_bounds(ctx, line) {
+                    found
+                } else if let Some(found) = run_rect {
+                    found
+                } else {
+                    break;
+                }
+            }
+        };
+        let step = doc.with_computed_style(id, |cv| {
+            if !is_inline_level_style(cv) {
+                return InlineEffectStep::Stop;
+            }
+            if !inline_element_has_effects(cv) {
+                return InlineEffectStep::Continue;
+            }
+            InlineEffectStep::Apply(Box::new(crate::style_extract::extract_inline_effect_spec(
+                cv,
+                candidate_rect,
+            )))
+        });
+        match step {
+            Some(InlineEffectStep::Apply(spec)) => return Some(*spec),
+            Some(InlineEffectStep::Stop) | None => break,
+            Some(InlineEffectStep::Continue) => {
+                current = doc.links(id).and_then(|links| links.parent);
+            }
+        }
+    }
+    None
+}
+
+fn paint_with_inline_effect<S: PaintSink>(
+    sink: &mut S,
+    effect: Option<EffectLayerSpec>,
+    paint: impl FnOnce(&mut S),
+) {
+    let Some(spec) = effect else {
+        paint(sink);
+        return;
+    };
+    let mut layer_budget = 1;
+    let guard = push_effects(sink, &spec, &mut layer_budget);
+    paint(sink);
+    pop_effects(sink, guard, &mut layer_budget);
 }
 
 fn paint_inline_decoration<S: PaintSink>(
@@ -640,8 +829,7 @@ fn paint_inline_decoration<S: PaintSink>(
     margin_offset_x: f32,
     alpha: f32,
 ) {
-    let x = ctx.abs_origin.x + local.x + margin_offset_x;
-    let target = rect(x, ctx.abs_origin.y + local.y, local.width, local.height);
+    let target = decoration_target(ctx, local, margin_offset_x);
     let pushed = alpha < 1.0;
     if pushed {
         sink.push_opacity(alpha);

@@ -22,6 +22,8 @@ pub struct EffectLayerSpec {
     pub transform: Option<[f64; 6]>,
     pub border_rect: PhysicalRect,
     pub border_radii: [f32; 4],
+    /// Visual bounds of the filtered content, or `None` for an unbounded layer.
+    pub filter_bounds: Option<PhysicalRect>,
 }
 
 impl Default for EffectLayerSpec {
@@ -36,6 +38,7 @@ impl Default for EffectLayerSpec {
             transform: None,
             border_rect: PhysicalRect::default(),
             border_radii: [0.0; 4],
+            filter_bounds: None,
         }
     }
 }
@@ -167,7 +170,12 @@ pub fn push_effects<S: PaintSink>(
     if needs_layer && *layer_budget_remaining > 0 {
         *layer_budget_remaining -= 1;
         let alpha = spec.opacity.clamp(0.0, 1.0);
-        let layer_clip = has_filters.then(|| expanded_filter_clip(spec.border_rect, &spec.filters));
+        let layer_clip = if has_filters {
+            spec.filter_bounds
+                .map(|rect| expanded_filter_clip(rect, &spec.filters))
+        } else {
+            None
+        };
         if has_filters {
             sink.push_layer_filter(&spec.filters);
         }
@@ -520,6 +528,7 @@ mod tests {
             transform: Some([1.0, 0.0, 0.0, 1.0, 5.0, 6.0]),
             border_rect,
             border_radii: [4.0, 4.0, 4.0, 4.0],
+            filter_bounds: Some(border_rect),
         };
         let mut sink = RecordingSink::default();
         let mut budget = 2;
@@ -588,11 +597,27 @@ mod tests {
     }
 
     #[test]
-    fn push_effects_expands_filter_layer_clip_by_filter_reach() {
+    fn push_effects_leaves_filter_layer_unbounded_without_filter_bounds() {
         let spec = EffectLayerSpec {
             opacity: 0.5,
             filters: vec![FilterOp::GaussianBlur(2.0)],
             border_rect: rect(10.0, 20.0, 30.0, 40.0),
+            ..EffectLayerSpec::default()
+        };
+        let mut sink = RecordingSink::default();
+        let mut budget = 1;
+        let guard = push_effects(&mut sink, &spec, &mut budget);
+        assert_eq!(sink.layer_clips, vec![None]);
+        pop_effects(&mut sink, guard, &mut budget);
+    }
+
+    #[test]
+    fn push_effects_expands_filter_bounds_by_filter_reach() {
+        let spec = EffectLayerSpec {
+            opacity: 0.5,
+            filters: vec![FilterOp::GaussianBlur(2.0)],
+            border_rect: rect(10.0, 20.0, 30.0, 40.0),
+            filter_bounds: Some(rect(10.0, 20.0, 30.0, 40.0)),
             ..EffectLayerSpec::default()
         };
         let mut sink = RecordingSink::default();
@@ -605,6 +630,26 @@ mod tests {
         assert!((clip.y - 14.0).abs() < 1e-3);
         assert!((clip.width - 42.0).abs() < 1e-3);
         assert!((clip.height - 52.0).abs() < 1e-3);
+        pop_effects(&mut sink, guard, &mut budget);
+    }
+
+    #[test]
+    fn filter_layer_clip_covers_overflowing_child() {
+        let child = rect(10.0, 20.0, 160.0, 40.0);
+        let spec = EffectLayerSpec {
+            filters: vec![FilterOp::GaussianBlur(2.0)],
+            border_rect: rect(10.0, 20.0, 30.0, 40.0),
+            filter_bounds: Some(child),
+            ..EffectLayerSpec::default()
+        };
+        let mut sink = RecordingSink::default();
+        let mut budget = 1;
+        let guard = push_effects(&mut sink, &spec, &mut budget);
+        let Some(Some(ClipShape::Rect(clip))) = sink.layer_clips.first() else {
+            panic!("expected filter layer clip, got {:?}", sink.layer_clips);
+        };
+        assert!(clip.x <= 4.0 + 1e-3);
+        assert!(clip.x + clip.width >= 170.0 - 1e-3);
         pop_effects(&mut sink, guard, &mut budget);
     }
 

@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 
 use rustc_hash::FxHashMap;
 use wave_dom::{Document, NodeId};
-use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree};
+use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree, LineItem};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::{compute_sticky_offset, ScrollState};
 use wave_layout::FragmentId;
@@ -64,6 +64,7 @@ pub enum ScopeMarkerKind {
         fragment_id: FragmentId,
         abs_origin: PhysicalPoint,
         node_id: Option<NodeId>,
+        border_rect: Option<PhysicalRect>,
     },
     EndEffectScope {
         fragment_id: FragmentId,
@@ -260,7 +261,13 @@ struct PlanScratch {
     free_groups: Vec<usize>,
     state: FragmentState,
     frames_scratch: Vec<FrameSpec>,
-    outline_entries: Vec<PaintEntry>,
+    outline_entries: Vec<ScheduledOutline>,
+}
+
+#[derive(Clone, Copy)]
+struct ScheduledOutline {
+    entry: PaintEntry,
+    base_head: Option<u32>,
 }
 
 impl PlanScratch {
@@ -314,7 +321,11 @@ struct PendingFragment {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FrameSpec {
     Effect(FragmentId),
-    DomEffect { fragment: FragmentId, node: NodeId },
+    DomEffect {
+        fragment: FragmentId,
+        node: NodeId,
+        fallback: FragmentId,
+    },
     Clip(FragmentId),
 }
 
@@ -580,6 +591,7 @@ impl<'a> PlanBuilder<'a> {
                         let frame = FrameSpec::DomEffect {
                             fragment: scope.fragment,
                             node,
+                            fallback: child_id,
                         };
                         head = Some(scratch.state.push_frame(frame, head));
                     }
@@ -1125,12 +1137,24 @@ impl<'a> PlanBuilder<'a> {
     ) {
         let id = entry.fragment_id;
         let head = scratch.state.base_head(id);
-        scratch.state.materialize(head, &mut scratch.frames_scratch);
         let extra_clip = entry.phase == PaintPhase::ForegroundAndLines
             && self
                 .tree
                 .get(id)
                 .is_some_and(|fragment| fragment.clips_overflow());
+        self.push_paint_entry_with_head(plan, entry, head, extra_clip, scratch);
+    }
+
+    fn push_paint_entry_with_head(
+        &mut self,
+        plan: &mut StackingPlan,
+        entry: PaintEntry,
+        head: Option<u32>,
+        extra_clip: bool,
+        scratch: &mut PlanScratch,
+    ) {
+        let id = entry.fragment_id;
+        scratch.state.materialize(head, &mut scratch.frames_scratch);
         let desired_len = scratch.frames_scratch.len() + usize::from(extra_clip);
         let common = self.common_frame_prefix(&scratch.frames_scratch, id, extra_clip, desired_len);
         while self.active_frames.len() > common {
@@ -1168,13 +1192,55 @@ impl<'a> PlanBuilder<'a> {
         }
         let mut outline = *entry;
         outline.phase = PaintPhase::Outline;
-        scratch.outline_entries.push(outline);
+        let base_head = scratch.state.base_head(entry.fragment_id);
+        scratch.outline_entries.push(ScheduledOutline {
+            entry: outline,
+            base_head,
+        });
     }
 
-    fn flush_outlines(&self, plan: &mut StackingPlan, scratch: &mut PlanScratch, base: usize) {
-        for entry in scratch.outline_entries.drain(base..) {
-            plan.entries.push(entry);
+    fn flush_outlines(&mut self, plan: &mut StackingPlan, scratch: &mut PlanScratch, base: usize) {
+        let scheduled: Vec<ScheduledOutline> = scratch.outline_entries.drain(base..).collect();
+        for outline in scheduled {
+            self.push_paint_entry_with_head(plan, outline.entry, outline.base_head, false, scratch);
         }
+    }
+
+    fn inline_decoration_bounds(
+        &self,
+        fragment_id: FragmentId,
+        origin: PhysicalPoint,
+        node: NodeId,
+    ) -> Option<PhysicalRect> {
+        let fragment = self.tree.get(fragment_id)?;
+        let mut bounds: Option<PhysicalRect> = None;
+        for line in self.tree.lines_for(fragment) {
+            for item in self.tree.line_items(line) {
+                let LineItem::InlineBoxDecoration {
+                    node_id: Some(id),
+                    rect: local,
+                    margin_offset_x,
+                    ..
+                } = item
+                else {
+                    continue;
+                };
+                if *id != node {
+                    continue;
+                }
+                let segment = PhysicalRect {
+                    x: origin.x + local.x + margin_offset_x,
+                    y: origin.y + local.y,
+                    width: local.width,
+                    height: local.height,
+                };
+                bounds = Some(match bounds {
+                    Some(existing) => union_rect(existing, segment),
+                    None => segment,
+                });
+            }
+        }
+        bounds
     }
 
     fn common_frame_prefix(
@@ -1215,14 +1281,31 @@ impl<'a> PlanBuilder<'a> {
                     fragment_id,
                     abs_origin,
                     node_id: None,
+                    border_rect: None,
                 }
             }
-            FrameSpec::DomEffect { fragment, node } => {
+            FrameSpec::DomEffect {
+                fragment,
+                node,
+                fallback,
+            } => {
                 let abs_origin = self.origin_for(fragment, scratch);
+                let border_rect = self
+                    .inline_decoration_bounds(fragment, abs_origin, node)
+                    .or_else(|| {
+                        let fallback_origin = self.origin_for(fallback, scratch);
+                        self.tree.get(fallback).map(|frag| PhysicalRect {
+                            x: fallback_origin.x,
+                            y: fallback_origin.y,
+                            width: frag.border_rect.width,
+                            height: frag.border_rect.height,
+                        })
+                    });
                 ScopeMarkerKind::BeginEffectScope {
                     fragment_id: fragment,
                     abs_origin,
                     node_id: Some(node),
+                    border_rect,
                 }
             }
             FrameSpec::Clip(fragment_id) => {
@@ -1343,6 +1426,7 @@ fn inline_ancestor_has_effects(doc: &Document, node: NodeId) -> bool {
         let effects = cv.get_effects();
         effects.opacity < 1.0
             || !effects.filter.0.is_empty()
+            || !effects.backdrop_filter.0.is_empty()
             || effects.mix_blend_mode != Blend::Normal
             || matches!(cv.get_box().isolation, Isolation::Isolate)
             || !matches!(cv.get_svg().clip_path, ClipPath::None)
@@ -1413,6 +1497,19 @@ fn absolute_padding_rect(
         y: origin.y + padding.y - fragment.border_rect.y,
         width: padding.width,
         height: padding.height,
+    }
+}
+
+fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    PhysicalRect {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(0.0),
+        height: (y1 - y0).max(0.0),
     }
 }
 

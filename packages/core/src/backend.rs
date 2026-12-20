@@ -120,6 +120,22 @@ impl WaveEngineState {
             vp.height.max(1.0) as u32,
             emit_parts,
         );
+        let default_font = self
+            .text
+            .fonts
+            .resolve(
+                &[],
+                wave_text::fonts::GenericFamily::Serif,
+                400.0,
+                wave_text::fonts::FontStyle::Normal,
+                None,
+            )
+            .or_else(|| wave_text::fonts::FontId::from_index(0));
+        if let Some(font_id) = default_font {
+            if let Some((bytes, face_index)) = self.text.fonts.font_data(font_id) {
+                sink.set_form_control_font(font_id.index(), bytes.to_vec(), face_index);
+            }
+        }
         self.paint.paint_document(
             &self.dom,
             self.layout.fragments(),

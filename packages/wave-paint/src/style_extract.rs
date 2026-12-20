@@ -717,6 +717,80 @@ fn bake_transform_origin(matrix: [f64; 6], origin_x: f32, origin_y: f32) -> [f64
     ]
 }
 
+fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    PhysicalRect {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(0.0),
+        height: (y1 - y0).max(0.0),
+    }
+}
+
+fn filter_layer_bounds(
+    fragment: &Fragment,
+    tree: &FragmentTree,
+    abs_origin: wave_layout::geometry::PhysicalPoint,
+    border_rect: PhysicalRect,
+) -> Option<PhysicalRect> {
+    let ink = fragment.ink_overflow(tree);
+    let border_local = PhysicalRect {
+        x: 0.0,
+        y: 0.0,
+        width: fragment.border_rect.width,
+        height: fragment.border_rect.height,
+    };
+    if ink == border_local {
+        return None;
+    }
+    let ink_abs = PhysicalRect {
+        x: abs_origin.x + ink.x,
+        y: abs_origin.y + ink.y,
+        width: ink.width,
+        height: ink.height,
+    };
+    Some(union_rect(border_rect, ink_abs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_effect_spec(
+    cv: &ComputedValues,
+    border_rect: PhysicalRect,
+    padding_rect: PhysicalRect,
+    content_rect: PhysicalRect,
+    margin_rect: PhysicalRect,
+    radii: [CornerRadius; 4],
+    border: PhysicalEdges,
+    padding: PhysicalEdges,
+    transform: Option<[f64; 6]>,
+    filter_bounds: Option<PhysicalRect>,
+) -> EffectLayerSpec {
+    EffectLayerSpec {
+        opacity: cv.get_effects().opacity.clamp(0.0, 1.0),
+        blend_mode: blend_mode(cv),
+        filters: extract_filters(cv),
+        backdrop_filters: extract_backdrop_filters(cv),
+        clip_path: extract_clip_path(
+            cv,
+            border_rect,
+            padding_rect,
+            content_rect,
+            margin_rect,
+            radii,
+            border,
+            padding,
+        ),
+        isolation: matches!(cv.get_box().isolation, Isolation::Isolate),
+        transform,
+        border_rect,
+        border_radii: radii.map(|r| r.rx.max(r.ry).max(0.0)),
+        filter_bounds,
+    }
+}
+
 /// Extract group effects for a fragment's stacking-context layer.
 pub fn extract_effect_spec(
     cv: &ComputedValues,
@@ -760,26 +834,51 @@ pub fn extract_effect_spec(
         bake_transform_origin(matrix, ox, oy)
     });
     let radii = border_radii(cv, border_rect);
-    EffectLayerSpec {
-        opacity: cv.get_effects().opacity.clamp(0.0, 1.0),
-        blend_mode: blend_mode(cv),
-        filters: extract_filters(cv),
-        backdrop_filters: extract_backdrop_filters(cv),
-        clip_path: extract_clip_path(
-            cv,
-            border_rect,
-            padding_rect,
-            content_rect,
-            margin_rect,
-            radii,
-            border,
-            padding,
-        ),
-        isolation: matches!(cv.get_box().isolation, Isolation::Isolate),
-        transform,
+    let filter_bounds = filter_layer_bounds(fragment, tree, abs_origin, border_rect);
+    build_effect_spec(
+        cv,
         border_rect,
-        border_radii: radii.map(|r| r.rx.max(r.ry).max(0.0)),
-    }
+        padding_rect,
+        content_rect,
+        margin_rect,
+        radii,
+        border,
+        padding,
+        transform,
+        filter_bounds,
+    )
+}
+
+/// Extract group effects for an inline element using its decoration bounds.
+pub fn extract_inline_effect_spec(
+    cv: &ComputedValues,
+    border_rect: PhysicalRect,
+) -> EffectLayerSpec {
+    let mut spec = extract_effect_spec_with_border_rect(cv, border_rect);
+    spec.opacity = 1.0;
+    spec
+}
+
+/// Extract group effects for an element anchored to an explicit border box.
+pub fn extract_effect_spec_with_border_rect(
+    cv: &ComputedValues,
+    border_rect: PhysicalRect,
+) -> EffectLayerSpec {
+    let radii = border_radii(cv, border_rect);
+    let border = computed_border_widths(cv);
+    let padding = PhysicalEdges::default();
+    build_effect_spec(
+        cv,
+        border_rect,
+        border_rect,
+        border_rect,
+        border_rect,
+        radii,
+        border,
+        padding,
+        None,
+        None,
+    )
 }
 
 /// Whether a transform matrix is singular or non-finite.

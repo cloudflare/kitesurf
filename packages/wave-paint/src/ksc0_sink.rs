@@ -10,7 +10,7 @@ use kurbo::{BezPath, PathEl};
 
 use crate::style_extract::MAX_GRADIENT_STOPS;
 use crate::{
-    BlendModeKind, BoxShadowParams, ClipShape, FilterOp, GradientStop, PaintGlyphRun,
+    BlendModeKind, BoxShadowParams, ClipShape, FilterOp, GradientStop, PaintGlyph, PaintGlyphRun,
     PaintPartKind, PaintSink, Rgba8,
 };
 
@@ -89,6 +89,12 @@ struct ResourceEntry {
     data: Vec<u8>,
 }
 
+struct FormControlFont {
+    font_id: u32,
+    bytes: Vec<u8>,
+    face_index: u32,
+}
+
 /// Binary KSC0 v19 scene encoder implementing [`PaintSink`] directly.
 pub struct Ksc0Sink {
     buf: Vec<u8>,
@@ -109,6 +115,10 @@ pub struct Ksc0Sink {
     part_markers: Vec<bool>,
     last_emitted_transform: Option<[f32; 6]>,
     last_solid_paint: Option<Rgba8>,
+    form_control_font: Option<FormControlFont>,
+    shaper: wave_text::shape::Shaper,
+    shaped: wave_text::shape::ShapedBuffer,
+    form_glyphs: Vec<PaintGlyph>,
 }
 
 impl Ksc0Sink {
@@ -133,6 +143,10 @@ impl Ksc0Sink {
             part_markers: Vec::with_capacity(8),
             last_emitted_transform: None,
             last_solid_paint: None,
+            form_control_font: None,
+            shaper: wave_text::shape::Shaper::new(),
+            shaped: wave_text::shape::ShapedBuffer::default(),
+            form_glyphs: Vec::new(),
         };
         sink.init_buffer();
         sink
@@ -205,7 +219,28 @@ impl Ksc0Sink {
         self.part_markers.clear();
         self.last_emitted_transform = None;
         self.last_solid_paint = None;
+        self.form_control_font = None;
+        self.shaped.clear();
+        self.form_glyphs.clear();
         self.init_buffer();
+    }
+
+    /// Configure the font used to shape rasterizable form-control text.
+    pub fn set_form_control_font(&mut self, font_id: u32, bytes: Vec<u8>, face_index: u32) {
+        if bytes.is_empty() {
+            self.form_control_font = None;
+            return;
+        }
+        let blob_hash = fx_hash_u64(&bytes);
+        self.resources.retain(|entry| {
+            !(entry.kind == RES_KIND_FONT_METADATA && entry.hash == u64::from(font_id))
+        });
+        self.register_font_resource(font_id, blob_hash, blob_hash, face_index, 1000);
+        self.form_control_font = Some(FormControlFont {
+            font_id,
+            bytes,
+            face_index,
+        });
     }
 
     /// Patch the 40-byte header and leading `TAG_SCENE_META` word, returning encoded bytes.
@@ -492,11 +527,19 @@ impl Ksc0Sink {
                 self.fill_rect(rect, color);
                 return;
             }
-            GradientPlan::Flat(color) if repeating => {
-                self.fill_rect(rect, color);
+            GradientPlan::Flat { last, .. } if repeating => {
+                self.fill_rect(rect, last);
                 return;
             }
-            GradientPlan::Flat(_) => (start, end, window_unit_stops(stops, &mut buffer)),
+            GradientPlan::Flat {
+                offset,
+                first,
+                last,
+            } => (
+                start,
+                end,
+                write_flat_stop_pair(&mut buffer, offset, first, last),
+            ),
             GradientPlan::Stops { len, first, last } => (
                 lerp_point(start, end, first),
                 lerp_point(start, end, last),
@@ -543,14 +586,18 @@ impl Ksc0Sink {
                 self.fill_rect(rect, color);
                 return;
             }
-            GradientPlan::Flat(color) if repeating => {
-                self.fill_rect(rect, color);
+            GradientPlan::Flat { last, .. } if repeating => {
+                self.fill_rect(rect, last);
                 return;
             }
-            GradientPlan::Flat(_) => {
+            GradientPlan::Flat {
+                offset,
+                first,
+                last,
+            } => {
                 start_radius = 0.0;
                 end_radius = radius;
-                window_unit_stops(stops, &mut buffer)
+                write_flat_stop_pair(&mut buffer, offset, first, last)
             }
             GradientPlan::Stops { len, first, last } => {
                 if repeating {
@@ -623,7 +670,7 @@ impl Ksc0Sink {
         let (start_angle, end_angle, stop_len) = if repeating {
             match plan_gradient_stops(stops, &mut buffer) {
                 GradientPlan::Empty => (base, base + core::f32::consts::TAU, 0),
-                GradientPlan::Solid(color) | GradientPlan::Flat(color) => {
+                GradientPlan::Solid(color) | GradientPlan::Flat { last: color, .. } => {
                     self.fill_rect(rect, color);
                     return;
                 }
@@ -642,6 +689,17 @@ impl Ksc0Sink {
             }
             let len = if count == 0 {
                 0
+            } else if raw[0].offset == raw[count - 1].offset {
+                let offset = raw[0].offset;
+                if offset <= 0.0 {
+                    self.fill_rect(rect, raw[count - 1].color);
+                    return;
+                }
+                if offset >= 1.0 {
+                    self.fill_rect(rect, raw[0].color);
+                    return;
+                }
+                write_flat_stop_pair(&mut buffer, offset, raw[0].color, raw[count - 1].color)
             } else {
                 window_gradient_stops(&raw[..count], 0.0, 1.0, &mut buffer)
             };
@@ -669,8 +727,33 @@ impl Ksc0Sink {
 enum GradientPlan {
     Empty,
     Solid(Rgba8),
-    Flat(Rgba8),
-    Stops { len: usize, first: f32, last: f32 },
+    Flat {
+        offset: f32,
+        first: Rgba8,
+        last: Rgba8,
+    },
+    Stops {
+        len: usize,
+        first: f32,
+        last: f32,
+    },
+}
+
+fn write_flat_stop_pair(
+    buffer: &mut [GradientStop; MAX_GRADIENT_STOPS],
+    offset: f32,
+    first: Rgba8,
+    last: Rgba8,
+) -> usize {
+    buffer[0] = GradientStop {
+        offset,
+        color: first,
+    };
+    buffer[1] = GradientStop {
+        offset,
+        color: last,
+    };
+    2
 }
 
 fn sanitize_stops(stops: &[GradientStop], out: &mut [GradientStop; MAX_GRADIENT_STOPS]) -> usize {
@@ -707,7 +790,17 @@ fn plan_gradient_stops(
     let first = out[0].offset;
     let last = out[count - 1].offset;
     if last <= first {
-        return GradientPlan::Flat(out[count - 1].color);
+        if first <= 0.0 {
+            return GradientPlan::Solid(out[count - 1].color);
+        }
+        if first >= 1.0 {
+            return GradientPlan::Solid(out[0].color);
+        }
+        return GradientPlan::Flat {
+            offset: first,
+            first: out[0].color,
+            last: out[count - 1].color,
+        };
     }
     let span = last - first;
     for stop in &mut out[..count] {
@@ -718,18 +811,6 @@ fn plan_gradient_stops(
         first,
         last,
     }
-}
-
-fn window_unit_stops(
-    stops: &[GradientStop],
-    out: &mut [GradientStop; MAX_GRADIENT_STOPS],
-) -> usize {
-    let mut raw = [ZERO_GRADIENT_STOP; MAX_GRADIENT_STOPS];
-    let count = sanitize_stops(stops, &mut raw);
-    if count == 0 {
-        return 0;
-    }
-    window_gradient_stops(&raw[..count], 0.0, 1.0, out)
 }
 
 fn lerp_point(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
@@ -787,18 +868,40 @@ fn window_gradient_stops(
     if !span.is_finite() || span <= 0.0 {
         return 0;
     }
-    out[0] = GradientStop {
-        offset: 0.0,
-        color: sample_gradient_color(raw, win_start),
-    };
-    let mut len = 1;
-    let max_interior = MAX_GRADIENT_STOPS - 2;
-    let mut interior = 0;
+    let end_coincident = raw.iter().filter(|stop| stop.offset == win_end).count();
+    let end_slots = if end_coincident > 0 {
+        end_coincident
+    } else {
+        1
+    }
+    .clamp(1, MAX_GRADIENT_STOPS - 1);
+    let max_prefix = MAX_GRADIENT_STOPS - end_slots;
+    let mut len = 0usize;
+    let start_coincident = raw.iter().any(|stop| stop.offset == win_start);
+    if start_coincident {
+        for stop in raw.iter().filter(|stop| stop.offset == win_start) {
+            if len >= max_prefix {
+                break;
+            }
+            out[len] = GradientStop {
+                offset: 0.0,
+                color: stop.color,
+            };
+            len += 1;
+        }
+    }
+    if len == 0 {
+        out[0] = GradientStop {
+            offset: 0.0,
+            color: sample_gradient_color(raw, win_start),
+        };
+        len = 1;
+    }
     for stop in raw {
         if stop.offset <= win_start || stop.offset >= win_end {
             continue;
         }
-        if interior >= max_interior {
+        if len >= max_prefix {
             break;
         }
         out[len] = GradientStop {
@@ -806,13 +909,105 @@ fn window_gradient_stops(
             color: stop.color,
         };
         len += 1;
-        interior += 1;
     }
-    out[len] = GradientStop {
-        offset: 1.0,
-        color: sample_gradient_color(raw, win_end),
-    };
-    len + 1
+    if end_coincident > 0 {
+        for stop in raw.iter().filter(|stop| stop.offset == win_end) {
+            if len >= MAX_GRADIENT_STOPS {
+                break;
+            }
+            out[len] = GradientStop {
+                offset: 1.0,
+                color: stop.color,
+            };
+            len += 1;
+        }
+    }
+    if len < MAX_GRADIENT_STOPS && out[len - 1].offset < 1.0 && end_coincident == 0 {
+        out[len] = GradientStop {
+            offset: 1.0,
+            color: sample_gradient_color(raw, win_end),
+        };
+        len += 1;
+    }
+    len
+}
+
+impl Ksc0Sink {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_form_control_glyphs(
+        &mut self,
+        text: &str,
+        x: f32,
+        baseline_y: f32,
+        height: f32,
+        color: Rgba8,
+    ) -> bool {
+        let Some(font) = self.form_control_font.as_ref() else {
+            return false;
+        };
+        let font_size_px = height.clamp(1.0, 256.0);
+        self.shaped.clear();
+        let params = wave_text::shape::ShapeRunParams {
+            font_id: font.font_id,
+            font_generation: 1,
+            font_bytes: &font.bytes,
+            font_blob: None,
+            face_index: font.face_index,
+            font_size_px,
+            text,
+            source_offset: 0,
+            is_rtl: false,
+            is_vertical: false,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            options: wave_text::shape::ShapeRunOptions::default(),
+        };
+        self.shaper.shape_run(params, &mut self.shaped);
+        let run_count = self.shaped.runs.len();
+        let mut glyph_buf = std::mem::take(&mut self.form_glyphs);
+        let mut pen_x = x;
+        let mut shaped_any = false;
+        for run_index in 0..run_count {
+            let Some(run) = self.shaped.runs.get(run_index).copied() else {
+                continue;
+            };
+            glyph_buf.clear();
+            let start = run.glyph_start as usize;
+            let end = start.saturating_add(run.glyph_len as usize);
+            let glyphs = self.shaped.glyphs.get(start..end).unwrap_or(&[]);
+            for (index, glyph) in glyphs.iter().enumerate() {
+                let next_cluster = glyphs
+                    .get(index + 1)
+                    .map(|next| next.cluster)
+                    .unwrap_or(text.len() as u32);
+                glyph_buf.push(PaintGlyph {
+                    glyph_id: glyph.glyph_id,
+                    x: pen_x + glyph.x_offset,
+                    y: baseline_y + glyph.y_offset,
+                    source_start: glyph.cluster,
+                    source_end: next_cluster.max(glyph.cluster),
+                });
+                pen_x += if run.is_vertical {
+                    glyph.y_advance
+                } else {
+                    glyph.x_advance
+                };
+            }
+            if !glyph_buf.is_empty() {
+                shaped_any = true;
+                self.draw_glyph_run(PaintGlyphRun {
+                    font_id: run.font_id,
+                    font_size_px: run.font_size_px,
+                    color,
+                    baseline_y,
+                    is_vertical: run.is_vertical,
+                    glyphs: &glyph_buf,
+                });
+            }
+        }
+        self.form_glyphs = glyph_buf;
+        shaped_any
+    }
 }
 
 impl PaintSink for Ksc0Sink {
@@ -1043,7 +1238,8 @@ impl PaintSink for Ksc0Sink {
     }
 
     fn draw_form_control_text(&mut self, rect: PhysicalRect, text: &str, color: Rgba8) {
-        let bytes = truncate_utf8_bytes(text, u16::MAX as usize).as_bytes();
+        let text = truncate_utf8_bytes(text, u16::MAX as usize);
+        let bytes = text.as_bytes();
         if bytes.is_empty() {
             return;
         }
@@ -1058,6 +1254,9 @@ impl PaintSink for Ksc0Sink {
         } else {
             0.0
         };
+        if self.draw_form_control_glyphs(text, x, baseline_y, height, color) {
+            return;
+        }
         let m = self.current_transform();
         self.buf.push(TAG_TEXT_RUN);
         self.push_u32(FORM_CONTROL_FONT_ID);
@@ -1280,6 +1479,25 @@ fn write_path(buf: &mut Vec<u8>, path: &BezPath) {
         }
     }
     buf.push(PATH_END);
+}
+
+fn fx_hash_u64(bytes: &[u8]) -> u64 {
+    const SEED: u64 = 0xcbf29ce484222325;
+    const K: u64 = 0x100000001b3;
+    let mut h: u64 = SEED;
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(&bytes[i..i + 8]);
+        let w = u64::from_le_bytes(buf);
+        h = h.rotate_left(5) ^ w;
+        h = h.wrapping_mul(K);
+        i += 8;
+    }
+    for &b in &bytes[i..] {
+        h = (h ^ u64::from(b)).wrapping_mul(K);
+    }
+    h
 }
 
 fn multiply_affine(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
@@ -1627,11 +1845,92 @@ mod tests {
         assert_eq!(bytes[start], TAG_FILL);
         assert_eq!(bytes[start + 4], PAINT_GRADIENT);
         assert_eq!(bytes[start + 6], 0);
-        assert_eq!(u16_at(&bytes, start + 26), 4);
-        assert!(f32_at(&bytes, start + 28).abs() < 1e-4);
+        assert_eq!(u16_at(&bytes, start + 26), 2);
+        assert!((f32_at(&bytes, start + 28) - 0.5).abs() < 1e-4);
         assert!((f32_at(&bytes, start + 49) - 0.5).abs() < 1e-4);
-        assert!((f32_at(&bytes, start + 70) - 0.5).abs() < 1e-4);
-        assert!((f32_at(&bytes, start + 91) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn flat_zero_stops_render_last_color() {
+        let red = Rgba8::new(255, 0, 0, 255);
+        let blue = Rgba8::new(0, 0, 255, 255);
+        let stops = [stop(0.0, red), stop(0.0, blue)];
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.draw_linear_gradient(rect(0.0, 0.0, 50.0, 50.0), [0.0, 0.0], [50.0, 0.0], &stops);
+        let bytes = sink.finish().to_vec();
+        let start = HEADER_SIZE + 5;
+        assert_eq!(bytes[start], TAG_FILL);
+        assert_eq!(bytes[start + 4], PAINT_SOLID);
+        assert_eq!(&bytes[start + 5..start + 9], &blue.0);
+    }
+
+    #[test]
+    fn flat_one_stops_render_first_color() {
+        let red = Rgba8::new(255, 0, 0, 255);
+        let blue = Rgba8::new(0, 0, 255, 255);
+        let stops = [stop(1.0, red), stop(1.0, blue)];
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.draw_linear_gradient(rect(0.0, 0.0, 50.0, 50.0), [0.0, 0.0], [50.0, 0.0], &stops);
+        let bytes = sink.finish().to_vec();
+        let start = HEADER_SIZE + 5;
+        assert_eq!(bytes[start], TAG_FILL);
+        assert_eq!(bytes[start + 4], PAINT_SOLID);
+        assert_eq!(&bytes[start + 5..start + 9], &red.0);
+    }
+
+    #[test]
+    fn windowed_gradient_preserves_boundary_hard_stops() {
+        let red = Rgba8::new(255, 0, 0, 255);
+        let green = Rgba8::new(0, 255, 0, 255);
+        let blue = Rgba8::new(0, 0, 255, 255);
+        let raw = [
+            stop(-0.5, red),
+            stop(0.0, green),
+            stop(0.0, blue),
+            stop(0.5, red),
+        ];
+        let mut out = [ZERO_GRADIENT_STOP; MAX_GRADIENT_STOPS];
+        let len = window_gradient_stops(&raw, 0.0, 0.5, &mut out);
+        assert_eq!(len, 3);
+        assert_eq!(out[0].offset, 0.0);
+        assert_eq!(out[0].color, green);
+        assert_eq!(out[1].offset, 0.0);
+        assert_eq!(out[1].color, blue);
+        assert_eq!(out[2].offset, 1.0);
+        assert_eq!(out[2].color, red);
+    }
+
+    #[test]
+    fn form_control_text_shapes_glyph_run_when_font_configured() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../engine/public/fonts/Arimo.ttf"
+        );
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let color = Rgba8::new(255, 0, 0, 255);
+        let mut sink = Ksc0Sink::new(200, 100, false);
+        sink.set_form_control_font(3, bytes, 0);
+        sink.draw_form_control_text(rect(10.0, 20.0, 100.0, 20.0), "hello", color);
+        let bytes = sink.finish().to_vec();
+        let start = HEADER_SIZE + 5;
+        assert!(
+            bytes[start] == TAG_GLYPH_RUN_COMPACT || bytes[start] == TAG_GLYPH_RUN,
+            "expected glyph run tag, got {}",
+            bytes[start]
+        );
+        assert_eq!(u32_at(&bytes, start + 1), 3);
+        let count = if bytes[start] == TAG_GLYPH_RUN_COMPACT {
+            u32_at(&bytes, start + 21)
+        } else {
+            u32_at(&bytes, start + 17)
+        };
+        assert!(count > 0, "expected shaped glyphs");
+        assert_eq!(sink.op_count(), 1);
+        let resource_offset = u32_at(&bytes, 28) as usize;
+        assert_ne!(resource_offset, 0);
+        assert_eq!(u32_at(&bytes, resource_offset), 1);
     }
 
     #[test]
