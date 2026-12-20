@@ -5,6 +5,7 @@
 //! Iterator helpers, generator suspension records, and async generator states.
 
 use crate::error::{ErrorKind, JsError};
+use crate::host::HostHooks;
 use crate::realm::Realm;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -16,254 +17,491 @@ pub use crate::heap::GeneratorState;
 pub(crate) const GENERATOR_PROTO_GLOBAL: &str = "__ksGeneratorProto";
 
 const ITERATOR_PRELUDE: &str = r#"(function() {
-  function isObject(v) {
-    return v !== null && (typeof v === "object" || typeof v === "function");
+  function isObject(v) { return v !== null && (typeof v === "object" || typeof v === "function"); }
+  function isCallable(v) { return typeof v === "function"; }
+  function meta(fn, name, length) {
+    Object.defineProperty(fn, "name", {value: name, writable: false, enumerable: false, configurable: true});
+    Object.defineProperty(fn, "length", {value: length, writable: false, enumerable: false, configurable: true});
+    return fn;
   }
-  function isCallable(v) {
-    return typeof v === "function";
+  function method(obj, name, fn, length) {
+    meta(fn, name, length);
+    Object.defineProperty(obj, name, {value: fn, writable: true, enumerable: false, configurable: true});
+    return fn;
   }
-  function Iterator() {
-    throw new TypeError("Iterator is an abstract constructor");
+  function symbolMethod(obj, sym, fn, name, length) {
+    meta(fn, name, length);
+    Object.defineProperty(obj, sym, {value: fn, writable: true, enumerable: false, configurable: true});
+    return fn;
   }
+  function Iterator() { throw new TypeError("Iterator is an abstract constructor"); }
   var proto = {};
-  Object.defineProperty(proto, "constructor", {
-    value: Iterator, writable: true, configurable: true
-  });
-  Object.defineProperty(proto, Symbol.iterator, {
-    value: function() { return this; },
-    writable: true, configurable: true
-  });
   Iterator.prototype = proto;
-  var generatorProto = Object.create(proto);
-  function makeIter(nextFn) {
-    var it = Object.create(proto);
-    it.next = nextFn;
-    it.__ks_iter = true;
-    return it;
+  Object.defineProperty(Iterator, "prototype", {value: proto, writable: false, enumerable: false, configurable: false});
+  meta(Iterator, "Iterator", 0);
+  function weirdSetter(home, key) {
+    return function(value) {
+      if (!isObject(this)) { throw new TypeError("Iterator prototype setter requires an object"); }
+      if (this === home) { throw new TypeError("cannot set property on Iterator.prototype"); }
+      var d = Object.getOwnPropertyDescriptor(this, key);
+      if (d === undefined) {
+        Object.defineProperty(this, key, {value: value, writable: true, enumerable: true, configurable: true});
+      } else { this[key] = value; }
+    };
   }
-  function receiver(value) {
-    if (!isObject(value) || !isCallable(value.next)) {
-      throw new TypeError("Iterator helper requires an iterator");
+  Object.defineProperty(proto, "constructor", {
+    get: meta(function() { return Iterator; }, "get constructor", 0),
+    set: meta(weirdSetter(proto, "constructor"), "set constructor", 1),
+    enumerable: false, configurable: true
+  });
+  Object.defineProperty(proto, Symbol.toStringTag, {
+    get: meta(function() { return "Iterator"; }, "get [Symbol.toStringTag]", 0),
+    set: meta(weirdSetter(proto, Symbol.toStringTag), "set [Symbol.toStringTag]", 1),
+    enumerable: false, configurable: true
+  });
+  symbolMethod(proto, Symbol.iterator, function() { "use strict"; return this; }, "[Symbol.iterator]", 0);
+  symbolMethod(proto, Symbol.dispose, function() {
+    var ret = safeGet(this, "return");
+    if (ret !== undefined && ret !== null) {
+      if (typeof ret !== "function") { throw new TypeError("iterator return is not callable"); }
+      callMethod(ret, this, []);
     }
-    return value;
+    return undefined;
+  }, "[Symbol.dispose]", 0);
+  function getIteratorDirect(obj) { return {iterator: obj, next: safeGet(obj, "next"), done: false}; }
+  function closeAbrupt(record, err) {
+    if (record.done) { return; }
+    record.done = true;
+    var ret;
+    try { ret = safeGet(record.iterator, "return"); } catch (e) { return; }
+    if (ret === undefined || ret === null || typeof ret !== "function") { return; }
+    try { callMethod(ret, record.iterator, []); } catch (e) {}
   }
-  function step(iter) {
-    var result = iter.next();
-    if (!isObject(result)) {
-      throw new TypeError("iterator result is not an object");
-    }
-    return { value: result.value, done: !!result.done };
+  function closeRecord(record, value) {
+    if (record.done) { return {value: value, done: true}; }
+    record.done = true;
+    var ret = safeGet(record.iterator, "return");
+    if (ret === undefined || ret === null) { return {value: value, done: true}; }
+    if (typeof ret !== "function") { throw new TypeError("iterator return is not callable"); }
+    var result = callMethod(ret, record.iterator, []);
+    if (!isObject(result)) { throw new TypeError("iterator return result is not an object"); }
+    return result;
   }
-  function close(iter) {
-    if (isObject(iter) && isCallable(iter.return)) { iter.return(); }
+  function closeValidation(obj) {
+    try {
+      var ret = safeGet(obj, "return");
+      if (ret !== undefined && ret !== null && typeof ret === "function") { callMethod(ret, obj, []); }
+    } catch (e) {}
   }
-  function doneResult() {
-    return { value: undefined, done: true };
+  function stepRecord(record, noClose) {
+    if (record.done) { return {value: undefined, done: true}; }
+    try {
+      var fn = record.next;
+      if (typeof fn !== "function") { throw new TypeError("iterator next is not callable"); }
+      var r = callMethod(fn, record.iterator, []);
+      if (!isObject(r)) { throw new TypeError("iterator result is not an object"); }
+      if (safeGet(r, "done")) { record.done = true; return {value: undefined, done: true}; }
+      return {value: safeGet(r, "value"), done: false};
+    } catch (e) { if (!noClose) { closeAbrupt(record, e); } throw e; }
   }
-  function toLimit(value) {
-    var n = typeof value === "number" ? value : Number(value);
-    if (n !== n || n <= 0) { return 0; }
-    if (n === Infinity) { return 2147483647; }
-    return Math.floor(n);
-  }
-  Iterator.from = function(value) {
-    if (isObject(value) && value.__ks_iter) { return value; }
-    if (isObject(value) && isCallable(value.next)) {
-      var source = value;
-      var wrapper = makeIter(function() { return step(source); });
-      if (isCallable(source.return)) {
-        wrapper.return = function() { return source.return(); };
-      }
-      return wrapper;
-    }
-    if (Array.isArray(value)) {
-      var index = 0;
-      return makeIter(function() {
-        if (index >= value.length) { return doneResult(); }
-        var item = value[index];
-        index = index + 1;
-        return { value: item, done: false };
-      });
-    }
-    if (typeof value === "string") {
-      var position = 0;
-      return makeIter(function() {
-        if (position >= value.length) { return doneResult(); }
-        var ch = value.slice(position, position + 1);
-        position = position + 1;
-        return { value: ch, done: false };
-      });
-    }
-    throw new TypeError("Iterator.from requires an iterable or iterator");
-  };
-  proto.map = function(callback) {
+  function requireObject(value) { if (!isObject(value)) { throw new TypeError("Iterator helper requires an object receiver"); } }
+  function invalidCallback(thisValue, callback) {
     if (!isCallable(callback)) {
-      throw new TypeError("Iterator.map callback is not callable");
+      closeValidation(thisValue);
+      throw new TypeError("Iterator helper callback is not callable");
     }
-    var source = receiver(this);
-    var counter = 0;
-    return makeIter(function() {
-      var r = step(source);
-      if (r.done) { return doneResult(); }
-      var item = callback(r.value, counter);
+  }
+  function tableGet(keys, values, key) {
+    for (var i = 0; i < keys.length; i++) { if (keys[i] === key) { return values[i]; } }
+    return undefined;
+  }
+  function tableSet(keys, values, key, value) { keys.push(key); values.push(value); }
+  var safeSym = Symbol();
+  function callMethod(fn, thisArg, args) {
+    if (!isObject(thisArg)) { return fn.apply(thisArg, args); }
+    var d;
+    try {
+      d = Object.getOwnPropertyDescriptor(thisArg, safeSym);
+      Object.defineProperty(thisArg, safeSym, {value: fn, writable: true, configurable: true});
+    } catch (e) { return fn.apply(thisArg, args); }
+    try {
+      if (args.length === 0) { return thisArg[safeSym](); }
+      if (args.length === 1) { return thisArg[safeSym](args[0]); }
+      if (args.length === 2) { return thisArg[safeSym](args[0], args[1]); }
+      return fn.apply(thisArg, args);
+    } finally {
+      if (d === undefined) { delete thisArg[safeSym]; }
+      else { Object.defineProperty(thisArg, safeSym, d); }
+    }
+  }
+  function safeGet(obj, key) {
+    if (obj === null || obj === undefined || (typeof obj !== "object" && typeof obj !== "function")) { return obj[key]; }
+    var cur = obj;
+    while (cur !== null) {
+      var d = Object.getOwnPropertyDescriptor(cur, key);
+      if (d !== undefined) {
+        if (d.get !== undefined || d.set !== undefined) {
+          return d.get === undefined ? undefined : callMethod(d.get, obj, []);
+        }
+        if (d.hasOwnProperty("value")) { return d.value; }
+        return obj[key];
+      }
+      if (typeof key === "symbol") { return obj[key]; }
+      cur = Object.getPrototypeOf(cur);
+    }
+    return undefined;
+  }
+  var helperProto = Object.create(proto);
+  var helperKeys = [];
+  var helperValues = [];
+  method(helperProto, "next", function() {
+    var st = tableGet(helperKeys, helperValues, this);
+    if (st === undefined) { throw new TypeError("Iterator helper method called on incompatible receiver"); }
+    if (st.running) { throw new TypeError("Iterator helper is already running"); }
+    if (st.done) { return {value: undefined, done: true}; }
+    st.running = true;
+    try {
+      var r = st.step();
+      if (r.done) { st.done = true; }
+      return r;
+    } catch (e) { st.done = true; throw e; }
+    finally { st.running = false; }
+  }, 0);
+  method(helperProto, "return", function(value) {
+    var st = tableGet(helperKeys, helperValues, this);
+    if (st === undefined) { throw new TypeError("Iterator helper method called on incompatible receiver"); }
+    if (st.running) { throw new TypeError("Iterator helper is already running"); }
+    if (st.done) { return {value: value, done: true}; }
+    st.done = true;
+    return st.close(value);
+  }, 0);
+  function makeHelper(step, close) {
+    var st = {running: false, done: false, step: step, close: close};
+    var obj = Object.create(helperProto);
+    tableSet(helperKeys, helperValues, obj, st);
+    return obj;
+  }
+  function inheritsIterator(obj) {
+    var current = Object.getPrototypeOf(obj);
+    while (current !== null) { if (current === proto) { return true; } current = Object.getPrototypeOf(current); }
+    return false;
+  }
+  var wrapProto = Object.create(proto);
+  var wrapKeys = [];
+  var wrapValues = [];
+  method(wrapProto, "next", function() {
+    var rec = tableGet(wrapKeys, wrapValues, this);
+    if (rec === undefined) { throw new TypeError("Iterator wrapper method called on incompatible receiver"); }
+    return callMethod(rec.next, rec.iterator, []);
+  }, 0);
+  method(wrapProto, "return", function() {
+    var rec = tableGet(wrapKeys, wrapValues, this);
+    if (rec === undefined) { throw new TypeError("Iterator wrapper method called on incompatible receiver"); }
+    var ret = safeGet(rec.iterator, "return");
+    if (ret === undefined || ret === null) { return {value: undefined, done: true}; }
+    if (typeof ret !== "function") { throw new TypeError("iterator return is not callable"); }
+    return callMethod(ret, rec.iterator, []);
+  }, 0);
+  function getIteratorFlattenable(value) {
+    if (typeof value !== "string" && !isObject(value)) { throw new TypeError("Iterator.from requires an object or string"); }
+    var m = safeGet(value, Symbol.iterator);
+    if (m === undefined || m === null) {
+      if (!isObject(value)) { throw new TypeError("value is not iterable or an iterator"); }
+      var directNext = safeGet(value, "next");
+      if (!isCallable(directNext)) { throw new TypeError("iterator next is not callable"); }
+      return {iterator: value, next: directNext, done: false};
+    }
+    if (!isCallable(m)) { throw new TypeError("iterator method is not callable"); }
+    var iterator = callMethod(m, value, []);
+    if (!isObject(iterator)) { throw new TypeError("iterator is not an object"); }
+    var next = safeGet(iterator, "next");
+    if (!isCallable(next)) { throw new TypeError("iterator next is not callable"); }
+    return {iterator: iterator, next: next, done: false};
+  }
+  method(Iterator, "from", function(value) {
+    var rec = getIteratorFlattenable(value);
+    if (inheritsIterator(rec.iterator)) { return rec.iterator; }
+    var wrapper = Object.create(wrapProto);
+    tableSet(wrapKeys, wrapValues, wrapper, rec);
+    return wrapper;
+  }, 1);
+  function closeValue(record, value) { return closeRecord(record, value); }
+  function applyOrClose(record, fn) { try { return fn(); } catch (e) { closeAbrupt(record, e); throw e; } }
+  method(proto, "map", function(mapper) {
+    requireObject(this); invalidCallback(this, mapper);
+    var record = getIteratorDirect(this); var counter = 0;
+    return makeHelper(function() {
+      var r = stepRecord(record);
+      if (r.done) { return {value: undefined, done: true}; }
+      var mapped = applyOrClose(record, function() { return mapper(r.value, counter); });
       counter = counter + 1;
-      return { value: item, done: false };
-    });
-  };
-  proto.filter = function(callback) {
-    if (!isCallable(callback)) {
-      throw new TypeError("Iterator.filter callback is not callable");
-    }
-    var source = receiver(this);
-    var counter = 0;
-    return makeIter(function() {
+      return {value: mapped, done: false};
+    }, function(value) { return closeValue(record, value); });
+  }, 1);
+  method(proto, "filter", function(predicate) {
+    requireObject(this); invalidCallback(this, predicate);
+    var record = getIteratorDirect(this); var counter = 0;
+    return makeHelper(function() {
       while (true) {
-        var r = step(source);
-        if (r.done) { return doneResult(); }
-        var keep = callback(r.value, counter);
+        var r = stepRecord(record);
+        if (r.done) { return {value: undefined, done: true}; }
+        var keep = applyOrClose(record, function() { return predicate(r.value, counter); });
         counter = counter + 1;
-        if (keep) { return { value: r.value, done: false }; }
+        if (keep) { return {value: r.value, done: false}; }
       }
-    });
-  };
-  proto.take = function(limit) {
-    var source = receiver(this);
-    var left = toLimit(limit);
-    return makeIter(function() {
-      if (left === 0) {
-        close(source);
-        return doneResult();
-      }
-      var r = step(source);
-      if (r.done) { return doneResult(); }
-      left = left - 1;
-      return { value: r.value, done: false };
-    });
-  };
-  proto.drop = function(limit) {
-    var source = receiver(this);
-    var left = toLimit(limit);
-    return makeIter(function() {
-      while (left > 0) {
-        var skipped = step(source);
-        if (skipped.done) { return doneResult(); }
-        left = left - 1;
-      }
-      var r = step(source);
-      if (r.done) { return doneResult(); }
-      return { value: r.value, done: false };
-    });
-  };
-  proto.flatMap = function(callback) {
-    if (!isCallable(callback)) {
-      throw new TypeError("Iterator.flatMap callback is not callable");
+    }, function(value) { return closeValue(record, value); });
+  }, 1);
+  function readLimit(value, receiverObj) {
+    var num;
+    try { num = Number(value); }
+    catch (e) { closeValidation(receiverObj); throw e; }
+    if (num === Infinity) { return num; }
+    var integer = num === 0 ? 0 : (num < 0 ? Math.ceil(num) : Math.floor(num));
+    if (num !== num || integer < 0 || num > 9007199254740991) {
+      closeValidation(receiverObj);
+      throw new RangeError("Iterator limit is out of range");
     }
-    var source = receiver(this);
-    var counter = 0;
-    var inner = null;
-    return makeIter(function() {
+    return integer;
+  }
+  method(proto, "take", function(limit) {
+    requireObject(this);
+    var remaining = readLimit(limit, this);
+    var record = getIteratorDirect(this);
+    return makeHelper(function() {
+      if (remaining === 0) { closeRecord(record, undefined); return {value: undefined, done: true}; }
+      var r = stepRecord(record);
+      if (r.done) { return {value: undefined, done: true}; }
+      remaining = remaining - 1;
+      return {value: r.value, done: false};
+    }, function(value) { return closeValue(record, value); });
+  }, 1);
+  method(proto, "drop", function(limit) {
+    requireObject(this);
+    var remaining = readLimit(limit, this);
+    var record = getIteratorDirect(this);
+    return makeHelper(function() {
+      while (remaining > 0) {
+        var skipped = stepRecord(record);
+        if (skipped.done) { return {value: undefined, done: true}; }
+        if (remaining !== Infinity) { remaining = remaining - 1; }
+      }
+      var r = stepRecord(record);
+      if (r.done) { return {value: undefined, done: true}; }
+      return {value: r.value, done: false};
+    }, function(value) { return closeValue(record, value); });
+  }, 1);
+  method(proto, "flatMap", function(mapper) {
+    requireObject(this); invalidCallback(this, mapper);
+    var record = getIteratorDirect(this); var counter = 0; var inner = null;
+    return makeHelper(function() {
       while (true) {
         if (inner !== null) {
-          var ir = step(inner);
-          if (!ir.done) { return { value: ir.value, done: false }; }
+          var ir = stepRecord(inner);
+          if (!ir.done) { return {value: ir.value, done: false}; }
           inner = null;
         }
-        var r = step(source);
-        if (r.done) { return doneResult(); }
-        var mapped = callback(r.value, counter);
+        var r = stepRecord(record);
+        if (r.done) { return {value: undefined, done: true}; }
+        var mapped = applyOrClose(record, function() { return mapper(r.value, counter); });
         counter = counter + 1;
-        inner = Iterator.from(mapped);
+        inner = applyOrClose(record, function() { return getIteratorFlattenable(mapped); });
       }
+    }, function(value) {
+      if (inner !== null) {
+        try { closeRecord(inner, value); } catch (e) {}
+        inner = null;
+      }
+      return closeValue(record, value);
     });
-  };
-  proto.reduce = function(callback, initial) {
-    if (!isCallable(callback)) {
-      throw new TypeError("Iterator.reduce callback is not callable");
-    }
-    var source = receiver(this);
-    var index = 0;
-    var accumulator;
-    if (arguments.length > 1) {
-      accumulator = initial;
-    } else {
-      var first = step(source);
-      if (first.done) {
-        throw new TypeError("Reduce of empty iterator with no initial value");
-      }
-      accumulator = first.value;
-      index = 1;
+  }, 1);
+  method(proto, "reduce", function(callback, initial) {
+    requireObject(this); invalidCallback(this, callback);
+    var record = getIteratorDirect(this); var index = 0; var accumulator;
+    if (arguments.length > 1) { accumulator = initial; }
+    else {
+      var first = stepRecord(record);
+      if (first.done) { throw new TypeError("Reduce of empty iterator with no initial value"); }
+      accumulator = first.value; index = 1;
     }
     while (true) {
-      var r = step(source);
+      var r = stepRecord(record);
       if (r.done) { return accumulator; }
-      accumulator = callback(accumulator, r.value, index);
+      accumulator = applyOrClose(record, function() { return callback(accumulator, r.value, index); });
       index = index + 1;
     }
-  };
-  proto.toArray = function() {
-    var source = receiver(this);
-    var values = [];
+  }, 1);
+  method(proto, "toArray", function() {
+    requireObject(this);
+    var record = getIteratorDirect(this); var values = [];
     while (true) {
-      var r = step(source);
+      var r = stepRecord(record);
       if (r.done) { return values; }
       values.push(r.value);
     }
-  };
-  proto.forEach = function(callback) {
-    if (!isCallable(callback)) {
-      throw new TypeError("Iterator.forEach callback is not callable");
-    }
-    var source = receiver(this);
-    var index = 0;
+  }, 0);
+  method(proto, "forEach", function(callback) {
+    requireObject(this); invalidCallback(this, callback);
+    var record = getIteratorDirect(this); var index = 0;
     while (true) {
-      var r = step(source);
+      var r = stepRecord(record);
       if (r.done) { return undefined; }
-      callback(r.value, index);
+      applyOrClose(record, function() { callback(r.value, index); });
       index = index + 1;
     }
-  };
-  proto.some = function(callback) {
-    if (!isCallable(callback)) {
-      throw new TypeError("Iterator.some callback is not callable");
-    }
-    var source = receiver(this);
-    var index = 0;
+  }, 1);
+  method(proto, "some", function(predicate) {
+    requireObject(this); invalidCallback(this, predicate);
+    var record = getIteratorDirect(this); var index = 0;
     while (true) {
-      var r = step(source);
+      var r = stepRecord(record);
       if (r.done) { return false; }
-      var found = callback(r.value, index);
+      var found = applyOrClose(record, function() { return predicate(r.value, index); });
       index = index + 1;
-      if (found) { close(source); return true; }
+      if (found) { closeRecord(record, undefined); return true; }
     }
-  };
-  proto.every = function(callback) {
-    if (!isCallable(callback)) {
-      throw new TypeError("Iterator.every callback is not callable");
-    }
-    var source = receiver(this);
-    var index = 0;
+  }, 1);
+  method(proto, "every", function(predicate) {
+    requireObject(this); invalidCallback(this, predicate);
+    var record = getIteratorDirect(this); var index = 0;
     while (true) {
-      var r = step(source);
+      var r = stepRecord(record);
       if (r.done) { return true; }
-      var keep = callback(r.value, index);
+      var keep = applyOrClose(record, function() { return predicate(r.value, index); });
       index = index + 1;
-      if (!keep) { close(source); return false; }
+      if (!keep) { closeRecord(record, undefined); return false; }
     }
-  };
-  proto.find = function(callback) {
-    if (!isCallable(callback)) {
-      throw new TypeError("Iterator.find callback is not callable");
-    }
-    var source = receiver(this);
-    var index = 0;
+  }, 1);
+  method(proto, "find", function(predicate) {
+    requireObject(this); invalidCallback(this, predicate);
+    var record = getIteratorDirect(this); var index = 0;
     while (true) {
-      var r = step(source);
+      var r = stepRecord(record);
       if (r.done) { return undefined; }
-      if (callback(r.value, index)) { close(source); return r.value; }
+      var found = applyOrClose(record, function() { return predicate(r.value, index); });
+      if (found) { var value = r.value; closeRecord(record, undefined); return value; }
       index = index + 1;
     }
-  };
-  return [Iterator, proto, generatorProto];
+  }, 1);
+  method(proto, "includes", function(search, skippedElements) {
+    requireObject(this);
+    var skip = 0;
+    if (arguments.length > 1 && skippedElements !== undefined) {
+      if (typeof skippedElements !== "number") { closeValidation(this); throw new TypeError("skippedElements must be a number"); }
+      if (skippedElements !== skippedElements || (skippedElements !== Infinity && skippedElements !== -Infinity && Math.floor(skippedElements) !== skippedElements)) {
+        closeValidation(this); throw new TypeError("skippedElements must be integral");
+      }
+      if (skippedElements < 0 || skippedElements > 9007199254740991) { closeValidation(this); throw new RangeError("skippedElements out of range"); }
+      skip = skippedElements;
+    }
+    var record = getIteratorDirect(this);
+    while (skip > 0) {
+      var s = stepRecord(record);
+      if (s.done) { return false; }
+      if (skip !== Infinity) { skip = skip - 1; }
+    }
+    while (true) {
+      var r = stepRecord(record);
+      if (r.done) { return false; }
+      if (r.value === search || (r.value !== r.value && search !== search)) {
+        closeRecord(record, undefined); return true;
+      }
+    }
+  }, 2);
+  method(proto, "join", function(separator) {
+    requireObject(this);
+    var sep = ",";
+    if (separator !== undefined) {
+      try { sep = String(separator); } catch (e) { closeValidation(this); throw e; }
+    }
+    var record = getIteratorDirect(this); var out = ""; var first = true;
+    while (true) {
+      var r = stepRecord(record, true);
+      if (r.done) { return out; }
+      var text;
+      try { text = (r.value === null || r.value === undefined) ? "" : String(r.value); }
+      catch (e) { closeAbrupt(record, e); throw e; }
+      if (!first) { out = out + sep; }
+      first = false; out = out + text;
+    }
+  }, 1);
+  var generatorProto = Object.create(proto);
+  function unpack(pair) { if (!pair[0]) { throw pair[1]; } return pair[1]; }
+  method(generatorProto, "next", function(value) { return unpack(__ksGeneratorNext(this, value)); }, 1);
+  method(generatorProto, "return", function(value) { return unpack(__ksGeneratorReturn(this, value)); }, 1);
+  method(generatorProto, "throw", function(value) { return unpack(__ksGeneratorThrow(this, value)); }, 1);
+  Object.defineProperty(generatorProto, Symbol.toStringTag, {value: "Generator", writable: false, enumerable: false, configurable: true});
+  function tryCall(fn, thisArg, args) { try { return [true, fn.apply(thisArg, args)]; } catch (e) { return [false, e]; } }
+  function tryGet(obj, key) { try { return [true, safeGet(obj, key)]; } catch (e) { return [false, e]; } }
+  var asyncIterProto = {};
+  symbolMethod(asyncIterProto, Symbol.asyncIterator, function() { return this; }, "[Symbol.asyncIterator]", 0);
+  var asyncGenProto = Object.create(asyncIterProto);
+  var asyncGenKeys = [];
+  var asyncGenValues = [];
+  function asyncStep(target, op, arg) {
+    var syncGen = tableGet(asyncGenKeys, asyncGenValues, target);
+    if (syncGen === undefined) {
+      return new Promise(function(resolve, reject) {
+        reject(new TypeError("AsyncGenerator method called on incompatible receiver"));
+      });
+    }
+    return new Promise(function(resolve, reject) {
+      try { resolve(syncGen[op](arg)); } catch (e) { reject(e); }
+    });
+  }
+  method(asyncGenProto, "next", function(value) { return asyncStep(this, "next", value); }, 1);
+  method(asyncGenProto, "return", function(value) { return asyncStep(this, "return", value); }, 1);
+  method(asyncGenProto, "throw", function(value) { return asyncStep(this, "throw", value); }, 1);
+  Object.defineProperty(asyncGenProto, Symbol.toStringTag, {value: "AsyncGenerator", writable: false, enumerable: false, configurable: true});
+  var asyncGenFuncProto = Object.create(Function.prototype);
+  function AsyncGeneratorFunction() { throw new TypeError("AsyncGeneratorFunction is not directly callable"); }
+  AsyncGeneratorFunction.prototype = asyncGenFuncProto;
+  Object.defineProperty(AsyncGeneratorFunction, "prototype", {value: asyncGenFuncProto, writable: false, enumerable: false, configurable: false});
+  asyncGenFuncProto.prototype = asyncGenProto;
+  Object.defineProperty(asyncGenFuncProto, "prototype", {value: asyncGenProto, writable: false, enumerable: false, configurable: false});
+  Object.defineProperty(asyncGenProto, "constructor", {value: AsyncGeneratorFunction, writable: false, enumerable: false, configurable: true});
+  Object.defineProperty(asyncGenFuncProto, "constructor", {value: AsyncGeneratorFunction, writable: false, enumerable: false, configurable: true});
+  Object.defineProperty(asyncGenFuncProto, Symbol.toStringTag, {value: "AsyncGeneratorFunction", writable: false, enumerable: false, configurable: true});
+  meta(AsyncGeneratorFunction, "AsyncGeneratorFunction", 1);
+  var asyncFromSyncProto = Object.create(asyncIterProto);
+  var afsKeys = [];
+  var afsValues = [];
+  function afsStep(target, op, arg, hasArg) {
+    var rec = tableGet(afsKeys, afsValues, target);
+    if (rec === undefined) { return Promise.reject(new TypeError("AsyncFromSyncIterator method called on incompatible receiver")); }
+    return new Promise(function(resolve, reject) {
+      try {
+        var method = safeGet(rec.iterator, op);
+        if (method === undefined || method === null) {
+          if (op === "next") { reject(new TypeError("iterator next is not callable")); return; }
+          resolve({value: arg, done: true}); return;
+        }
+        if (typeof method !== "function") { reject(new TypeError("iterator method is not callable")); return; }
+        var result = callMethod(method, rec.iterator, hasArg ? [arg] : []);
+        Promise.resolve(result).then(function(r) {
+          try {
+            if (!isObject(r)) { reject(new TypeError("iterator result is not an object")); return; }
+            var done = !!safeGet(r, "done");
+            var value = safeGet(r, "value");
+            Promise.resolve(value).then(function(v) { resolve({value: v, done: done}); }, reject);
+          } catch (e) { reject(e); }
+        }, reject);
+      } catch (e) { reject(e); }
+    });
+  }
+  method(asyncFromSyncProto, "next", function(value) { return afsStep(this, "next", value, true); }, 1);
+  method(asyncFromSyncProto, "return", function(value) { return afsStep(this, "return", value, true); }, 1);
+  method(asyncFromSyncProto, "throw", function(value) { return afsStep(this, "throw", value, true); }, 1);
+  function wrapAsyncGen(syncGen, proto) {
+    var target = isObject(proto) ? proto : asyncGenProto;
+    var ag = Object.create(target);
+    tableSet(asyncGenKeys, asyncGenValues, ag, syncGen);
+    return ag;
+  }
+  try {
+    var arrayIter = Object.getPrototypeOf([][Symbol.iterator]());
+    if (Object.getPrototypeOf(arrayIter) !== proto) { Object.setPrototypeOf(arrayIter, proto); }
+  } catch (e) {}
+  return [Iterator, proto, generatorProto, asyncGenProto, asyncFromSyncProto, AsyncGeneratorFunction, wrapAsyncGen, tryCall, tryGet];
 })()"#;
 
 /// Async generator suspension state.
@@ -362,6 +600,19 @@ macro_rules! suspension_record {
 suspension_record!(GeneratorRecord, GeneratorState, "Generator");
 suspension_record!(AsyncGeneratorRecord, AsyncGeneratorState, "AsyncGenerator");
 
+fn prelude_entry(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    result: Value,
+    index: i32,
+    name: &'static str,
+) -> Value {
+    let value = crate::vm::get_element(vm, host, result, Value::from_i32(index))
+        .unwrap_or_else(|_| panic!("iterator prelude entry {name}"));
+    vm.root_temp(value);
+    value
+}
+
 /// Installs `Iterator`, `Iterator.from`, and ES2025 iterator helpers.
 pub fn install_iterator_builtins(vm: &mut Vm, _realm: &mut Realm) {
     let mut host = crate::DefaultHost;
@@ -370,19 +621,30 @@ pub fn install_iterator_builtins(vm: &mut Vm, _realm: &mut Realm) {
         .eval_source(ITERATOR_PRELUDE, &mut host)
         .expect("iterator prelude compiles");
     vm.root_temp(result);
-    let iterator = crate::vm::get_element(vm, &mut host, result, Value::from_i32(0))
-        .expect("iterator prelude constructor");
-    vm.root_temp(iterator);
-    let proto = crate::vm::get_element(vm, &mut host, result, Value::from_i32(1))
-        .expect("iterator prelude prototype");
-    vm.root_temp(proto);
-    let generator_proto = crate::vm::get_element(vm, &mut host, result, Value::from_i32(2))
-        .expect("generator prototype");
-    vm.root_temp(generator_proto);
+    let iterator = prelude_entry(vm, &mut host, result, 0, "Iterator");
+    let generator_proto = prelude_entry(vm, &mut host, result, 2, "generator proto");
+    let async_gen_proto = prelude_entry(vm, &mut host, result, 3, "async generator proto");
+    let async_from_sync_proto = prelude_entry(vm, &mut host, result, 4, "async from sync proto");
+    let async_gen_ctor = prelude_entry(vm, &mut host, result, 5, "AsyncGeneratorFunction");
+    let wrap_async_gen = prelude_entry(vm, &mut host, result, 6, "async wrap helper");
+    let try_call = prelude_entry(vm, &mut host, result, 7, "try call helper");
+    let try_get = prelude_entry(vm, &mut host, result, 8, "try get helper");
     let iterator_atom = vm.atoms.intern("Iterator");
     vm.declare_global(iterator_atom, iterator, true);
-    let generator_proto_atom = vm.atoms.intern(GENERATOR_PROTO_GLOBAL);
-    vm.declare_global(generator_proto_atom, generator_proto, true);
+    let async_ctor_atom = vm.atoms.intern("AsyncGeneratorFunction");
+    vm.declare_global(async_ctor_atom, async_gen_ctor, true);
+    let hidden = [
+        (GENERATOR_PROTO_GLOBAL, generator_proto),
+        ("__ks_async_gen_proto", async_gen_proto),
+        ("__ks_async_from_sync_proto", async_from_sync_proto),
+        ("__ks_async_gen_wrap", wrap_async_gen),
+        ("__ks_try_call", try_call),
+        ("__ks_try_get", try_get),
+    ];
+    for (name, value) in hidden {
+        let atom = vm.atoms.intern(name);
+        vm.declare_global(atom, value, true);
+    }
     vm.install_generator_methods(&mut host, generator_proto)
         .expect("generator prototype methods");
     vm.exit_roots(base);
@@ -630,6 +892,56 @@ mod tests {
             GeneratorAction::Raise(sent)
         );
         assert_eq!(yielded.state, GeneratorState::Executing);
+    }
+
+    #[test]
+    fn yield_star_delegates_lazily_and_closes_on_return() {
+        let mut realm = make_realm();
+        let src = r#"
+            var log = [];
+            var inner = {
+              i: 0,
+              next: function() {
+                log.push("next");
+                return { value: ++this.i, done: false };
+              },
+              return: function(v) {
+                log.push("return:" + v);
+                return { value: v, done: true };
+              }
+            };
+            inner[Symbol.iterator] = function() { return inner; };
+            function* g() { yield* inner; }
+            var it = g();
+            var a = it.next();
+            var b = it.next();
+            var c = it.return(9);
+            var d = it.next();
+            [a.value, b.value, c.value, c.done, d.done, log.join("|")].join(",");
+        "#;
+        assert_eq!(
+            eval_js(&mut realm, src).expect("lazy yield*"),
+            "1,2,9,true,true,next|next|return:9"
+        );
+        let missing_throw = r#"
+            function* g() {
+              try {
+                var iter = {
+                  next: function() { return { value: 1, done: false }; }
+                };
+                iter[Symbol.iterator] = function() { return iter; };
+                yield* iter;
+              } catch (e) { return e.name; }
+            }
+            var it = g();
+            it.next();
+            var r = it.throw(new Error("x"));
+            r.value + "," + r.done;
+        "#;
+        assert_eq!(
+            eval_js(&mut realm, missing_throw).expect("yield* throw"),
+            "TypeError,true"
+        );
     }
 
     #[test]

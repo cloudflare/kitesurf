@@ -20,23 +20,78 @@ const SLOT_QUEUE: u32 = 31;
 const SLOT_QUEUE_HEAD: u32 = 30;
 
 const PROMISE_PRELUDE: &str = r#"(function() {
-  function isObject(v) {
-    return v !== null && (typeof v === "object" || typeof v === "function");
+  function isObject(v) { return v !== null && (typeof v === "object" || typeof v === "function"); }
+  function isCallable(v) { return typeof v === "function"; }
+  function report(p, rejected) { __ks_promise_report(p, rejected); }
+  function initFn(fn, name, length) {
+    Object.defineProperty(fn, "length", {value: length, writable: false, enumerable: false, configurable: true});
+    Object.defineProperty(fn, "name", {value: name, writable: false, enumerable: false, configurable: true});
+    return fn;
   }
-  function isCallable(v) {
-    return typeof v === "function";
+  function defMethod(obj, name, fn, length) {
+    initFn(fn, name, length);
+    Object.defineProperty(obj, name, {value: fn, writable: true, enumerable: false, configurable: true});
+    return fn;
   }
-  function report(p, rejected) {
-    __ks_promise_report(p, rejected);
+  var safeSym = Symbol();
+  function withTempMethod(obj, fn, args) {
+    var d;
+    try {
+      d = Object.getOwnPropertyDescriptor(obj, safeSym);
+      Object.defineProperty(obj, safeSym, {value: fn, writable: true, configurable: true});
+    } catch (e) { return null; }
+    try {
+      if (args.length === 0) { return {value: obj[safeSym]()}; }
+      if (args.length === 1) { return {value: obj[safeSym](args[0])}; }
+      if (args.length === 2) { return {value: obj[safeSym](args[0], args[1])}; }
+      if (args.length === 3) { return {value: obj[safeSym](args[0], args[1], args[2])}; }
+      if (args.length === 4) { return {value: obj[safeSym](args[0], args[1], args[2], args[3])}; }
+      return null;
+    } finally {
+      if (d === undefined) { delete obj[safeSym]; }
+      else { Object.defineProperty(obj, safeSym, d); }
+    }
   }
-  function createPromise() {
-    var p = Object.create(Promise.prototype);
-    p.__ks_state = 0;
-    p.__ks_value = undefined;
-    p.__ks_handlers = [];
-    p.__ks_handled = false;
-    p.__ks_reported = false;
-    return p;
+  function originalApply(fn, thisArg, args) {
+    var r = withTempMethod(fn, origApply, [thisArg, args]);
+    return r === null ? undefined : r.value;
+  }
+  function callMethod(fn, thisArg, args) {
+    if (!isObject(thisArg)) { return originalApply(fn, thisArg, args); }
+    var r = withTempMethod(thisArg, fn, args);
+    if (r !== null) { return r.value; }
+    return originalApply(fn, thisArg, args);
+  }
+  function callArgs(fn, args) {
+    if (args.length === 0) { return fn(); }
+    if (args.length === 1) { return fn(args[0]); }
+    if (args.length === 2) { return fn(args[0], args[1]); }
+    if (args.length === 3) { return fn(args[0], args[1], args[2]); }
+    if (args.length === 4) { return fn(args[0], args[1], args[2], args[3]); }
+    if (args.length === 5) { return fn(args[0], args[1], args[2], args[3], args[4]); }
+    if (args.length === 6) { return fn(args[0], args[1], args[2], args[3], args[4], args[5]); }
+    if (args.length === 7) { return fn(args[0], args[1], args[2], args[3], args[4], args[5], args[6]); }
+    return originalApply(fn, undefined, args);
+  }
+  function safeGet(obj, key) {
+    if (obj === null || obj === undefined || (typeof obj !== "object" && typeof obj !== "function")) { return obj[key]; }
+    var cur = obj;
+    while (cur !== null) {
+      var d = Object.getOwnPropertyDescriptor(cur, key);
+      if (d !== undefined) {
+        if (d.get !== undefined || d.set !== undefined) {
+          return d.get === undefined ? undefined : callMethod(d.get, obj, []);
+        }
+        if (d.hasOwnProperty("value")) { return d.value; }
+        return obj[key];
+      }
+      if (typeof key === "symbol") { return obj[key]; }
+      cur = Object.getPrototypeOf(cur);
+    }
+    return undefined;
+  }
+  function isPromiseRecord(p) {
+    return isObject(p) && typeof p.__ks_state === "number" && p.__ks_handlers !== undefined;
   }
   function maybeReport(p) {
     queueMicrotask(function() {
@@ -49,261 +104,327 @@ const PROMISE_PRELUDE: &str = r#"(function() {
   function scheduleReaction(handler, state, value) {
     queueMicrotask(function() {
       var callback = state === 1 ? handler.onF : handler.onR;
-      var child = handler.promise;
       if (callback === null) {
-        settle(child, state, value);
+        callArgs(state === 1 ? handler.resolve : handler.reject, [value]);
         return;
       }
-      try {
-        resolvePromise(child, callback(value));
-      } catch (error) {
-        settle(child, 2, error);
-      }
+      try { callArgs(handler.resolve, [callArgs(callback, [value])]); }
+      catch (error) { callArgs(handler.reject, [error]); }
     });
   }
   function settle(p, state, value) {
-    if (p.__ks_state !== 0) {
-      return;
-    }
-    p.__ks_state = state;
-    p.__ks_value = value;
-    var handlers = p.__ks_handlers;
-    p.__ks_handlers = [];
-    if (state === 2 && !p.__ks_handled && handlers.length === 0) {
-      maybeReport(p);
-    }
-    for (var i = 0; i < handlers.length; i++) {
-      scheduleReaction(handlers[i], state, value);
-    }
+    if (p.__ks_state !== 0) { return; }
+    p.__ks_state = state; p.__ks_value = value;
+    var handlers = p.__ks_handlers; p.__ks_handlers = [];
+    if (state === 2 && !p.__ks_handled && handlers.length === 0) { maybeReport(p); }
+    for (var i = 0; i < handlers.length; i++) { scheduleReaction(handlers[i], state, value); }
   }
   function resolvePromise(p, resolution) {
-    if (resolution === p) {
-      settle(p, 2, new TypeError("Chaining cycle detected for promise"));
-      return;
-    }
-    if (!isObject(resolution)) {
-      settle(p, 1, resolution);
-      return;
-    }
+    if (resolution === p) { settle(p, 2, new TypeError("Chaining cycle detected for promise")); return; }
+    if (!isObject(resolution)) { settle(p, 1, resolution); return; }
     var then;
-    try {
-      then = resolution.then;
-    } catch (error) {
-      settle(p, 2, error);
-      return;
-    }
-    if (!isCallable(then)) {
-      settle(p, 1, resolution);
-      return;
-    }
+    try { then = safeGet(resolution, "then"); }
+    catch (error) { settle(p, 2, error); return; }
+    if (!isCallable(then)) { settle(p, 1, resolution); return; }
     var called = false;
-    function onResolve(value) {
-      if (called) { return; }
-      called = true;
-      resolvePromise(p, value);
-    }
-    function onReject(reason) {
-      if (called) { return; }
-      called = true;
-      settle(p, 2, reason);
-    }
+    var onResolve = (value) => { if (called) { return; } called = true; resolvePromise(p, value); };
+    var onReject = (reason) => { if (called) { return; } called = true; settle(p, 2, reason); };
     queueMicrotask(function() {
-      try {
-        resolution.then(onResolve, onReject);
-      } catch (error) {
-        onReject(error);
-      }
+      try { callMethod(then, resolution, [onResolve, onReject]); }
+      catch (error) { onReject(error); }
     });
   }
   function Promise(executor) {
-    if (!(this instanceof Promise)) {
-      throw new TypeError("Promise constructor requires new");
-    }
-    if (!isCallable(executor)) {
-      throw new TypeError("Promise executor is not a function");
-    }
-    var p = createPromise();
+    if (!isObject(this) || isPromiseRecord(this) || !(this instanceof Promise)) { throw new TypeError("Promise constructor requires new"); }
+    if (!isCallable(executor)) { throw new TypeError("Promise executor is not a function"); }
+    var p = this;
+    p.__ks_state = 0; p.__ks_value = undefined; p.__ks_handlers = [];
+    p.__ks_handled = false; p.__ks_reported = false;
     var done = false;
-    function resolve(value) {
-      if (done) { return; }
-      done = true;
-      resolvePromise(p, value);
-    }
-    function reject(reason) {
-      if (done) { return; }
-      done = true;
-      settle(p, 2, reason);
-    }
-    try {
-      executor(resolve, reject);
-    } catch (error) {
-      reject(error);
-    }
-    return p;
+    var resolve = initFn((value) => { if (done) { return; } done = true; resolvePromise(p, value); }, "", 1);
+    var reject = initFn((reason) => { if (done) { return; } done = true; settle(p, 2, reason); }, "", 1);
+    try { executor(resolve, reject); } catch (error) { reject(error); }
   }
   function addHandler(p, handler) {
     p.__ks_handled = true;
-    if (p.__ks_state === 0) {
-      p.__ks_handlers.push(handler);
-      return;
-    }
-    if (p.__ks_reported) {
-      p.__ks_reported = false;
-      report(p, false);
-    }
+    if (p.__ks_state === 0) { p.__ks_handlers.push(handler); return; }
+    if (p.__ks_reported) { p.__ks_reported = false; report(p, false); }
     scheduleReaction(handler, p.__ks_state, p.__ks_value);
   }
-  Promise.prototype.then = function(onFulfilled, onRejected) {
-    var child = createPromise();
-    addHandler(this, {
-      onF: isCallable(onFulfilled) ? onFulfilled : null,
-      onR: isCallable(onRejected) ? onRejected : null,
-      promise: child
-    });
-    return child;
-  };
-  Promise.prototype.catch = function(onRejected) {
-    return this.then(undefined, onRejected);
-  };
-  Promise.prototype.finally = function(onFinally) {
-    if (!isCallable(onFinally)) {
-      return this.then(onFinally, onFinally);
-    }
-    return this.then(function(value) {
-      return Promise.resolve(onFinally()).then(function() { return value; });
-    }, function(reason) {
-      return Promise.resolve(onFinally()).then(function() { throw reason; });
-    });
-  };
-  Promise.prototype.constructor = Promise;
-  function toArray(value) {
-    if (Array.isArray(value)) { return value; }
-    if (typeof value === "string") {
-      var chars = [];
-      for (var s = 0; s < value.length; s++) { chars.push(value.slice(s, s + 1)); }
-      return chars;
-    }
-    if (isObject(value) && isCallable(value.next)) {
-      var items = [];
-      var step = value.next();
-      while (isObject(step) && !step.done) {
-        items.push(step.value);
-        step = value.next();
-      }
-      return items;
-    }
-    if (isObject(value) && typeof value.length === "number") {
-      var list = [];
-      for (var i = 0; i < value.length; i++) { list.push(value[i]); }
-      return list;
-    }
-    throw new TypeError("value is not iterable");
+  function newPromiseCapability(C) {
+    if (!isCallable(C)) { throw new TypeError("Promise capability constructor must be callable"); }
+    var resolve; var reject;
+    var executor = initFn((res, rej) => {
+      if (resolve !== undefined || reject !== undefined) { throw new TypeError("Promise capability executor called twice"); }
+      resolve = res; reject = rej;
+    }, "", 2);
+    var promise = new C(executor);
+    if (!isCallable(resolve) || !isCallable(reject)) { throw new TypeError("Promise capability resolve/reject is not callable"); }
+    return {promise: promise, resolve: resolve, reject: reject};
   }
-  function aggregate(items, mode) {
-    return new Promise(function(resolve, reject) {
-      var count = items.length;
-      var results = [];
-      for (var i = 0; i < count; i++) { results.push(undefined); }
-      if (count === 0) {
-        if (mode === 3) {
-          var empty = new Error("All promises were rejected");
-          empty.name = "AggregateError";
-          empty.errors = results;
-          reject(empty);
-        } else {
-          resolve(results);
-        }
-        return;
+  function speciesConstructor(O, defaultCtor) {
+    var C = safeGet(O, "constructor");
+    if (C === undefined) { return defaultCtor; }
+    if (!isObject(C)) { throw new TypeError("constructor is not an object"); }
+    var S = safeGet(C, Symbol.species);
+    if (S === undefined || S === null) { return defaultCtor; }
+    if (!isCallable(S)) { throw new TypeError("species is not a constructor"); }
+    return S;
+  }
+  function invokeThen(target, onF, onR) {
+    var then = safeGet(target, "then");
+    if (!isCallable(then)) { throw new TypeError("then is not callable"); }
+    return callMethod(then, target, [onF, onR]);
+  }
+  function performThen(p, onF, onR, cap) {
+    addHandler(p, {onF: isCallable(onF) ? onF : null, onR: isCallable(onR) ? onR : null, resolve: cap.resolve, reject: cap.reject});
+  }
+  defMethod(Promise.prototype, "then", function(onFulfilled, onRejected) {
+    if (!isPromiseRecord(this)) { throw new TypeError("Promise.prototype.then called on non-promise"); }
+    var cap = newPromiseCapability(speciesConstructor(this, Promise));
+    performThen(this, onFulfilled, onRejected, cap);
+    return cap.promise;
+  }, 2);
+  defMethod(Promise.prototype, "catch", function(onRejected) { return invokeThen(this, undefined, onRejected); }, 1);
+  defMethod(Promise.prototype, "finally", function(onFinally) {
+    var C = speciesConstructor(this, Promise);
+    if (!isCallable(onFinally)) { return invokeThen(this, onFinally, onFinally); }
+    var thenFinally = initFn(function(value) {
+      var p = promiseResolve(C, onFinally());
+      return invokeThen(p, initFn(function() { return value; }, "", 0));
+    }, "", 1);
+    var catchFinally = initFn(function(reason) {
+      var p = promiseResolve(C, onFinally());
+      return invokeThen(p, initFn(function() { throw reason; }, "", 0));
+    }, "", 1);
+    return invokeThen(this, thenFinally, catchFinally);
+  }, 1);
+  function promiseResolve(C, value) {
+    if (isPromiseRecord(value) && safeGet(value, "constructor") === C) { return value; }
+    var cap = newPromiseCapability(C);
+    callArgs(cap.resolve, [value]);
+    return cap.promise;
+  }
+  function getPromiseResolve(C) {
+    var resolve = safeGet(C, "resolve");
+    if (!isCallable(resolve)) { throw new TypeError("Promise resolve is not callable"); }
+    return resolve;
+  }
+  function rejectCapability(cap, reason) { callArgs(cap.reject, [reason]); return cap.promise; }
+  function getIterator(iterable) {
+    if (iterable === null || iterable === undefined) { throw new TypeError("value is not iterable"); }
+    var method = safeGet(iterable, Symbol.iterator);
+    if (method === undefined || method === null) { throw new TypeError("value is not iterable"); }
+    if (!isCallable(method)) { throw new TypeError("iterator method is not callable"); }
+    var iterator = callMethod(method, iterable, []);
+    if (!isObject(iterator)) { throw new TypeError("iterator is not an object"); }
+    var next = safeGet(iterator, "next");
+    if (!isCallable(next)) { throw new TypeError("iterator next is not callable"); }
+    return {iterator: iterator, next: next, done: false};
+  }
+  function stepIterator(record) {
+    try {
+      var result = callMethod(record.next, record.iterator, []);
+      if (!isObject(result)) { throw new TypeError("iterator result is not an object"); }
+      if (safeGet(result, "done")) { record.done = true; return null; }
+      var value;
+      try { value = safeGet(result, "value"); }
+      catch (error) { record.done = true; throw error; }
+      return {value: value};
+    } catch (error) { record.done = true; throw error; }
+  }
+  function closeIteratorAbrupt(record) {
+    if (record.done) { return; }
+    record.done = true;
+    var ret;
+    try { ret = safeGet(record.iterator, "return"); } catch (error) { return; }
+    if (ret === undefined || ret === null || !isCallable(ret)) { return; }
+    try { callMethod(ret, record.iterator, []); } catch (error) {}
+  }
+  function makeResolveElement(index, values, cap, remaining, mapKey) {
+    var alreadyCalled = false;
+    return initFn((value) => {
+      if (alreadyCalled) { return; }
+      alreadyCalled = true;
+      values[index] = mapKey ? {key: mapKey.key, value: value} : value;
+      remaining.n = remaining.n - 1;
+      if (remaining.n === 0) {
+        callArgs(cap.resolve, [mapKey ? createKeyedResult(values) : values]);
       }
-      var remaining = count;
-      function track(index) {
-        return function(value) {
-          if (mode === 1) {
-            results[index] = value;
-            remaining--;
-            if (remaining === 0) { resolve(results); }
-          } else if (mode === 2) {
-            results[index] = { status: "fulfilled", value: value };
-            remaining--;
-            if (remaining === 0) { resolve(results); }
+    }, "", 1);
+  }
+  function createKeyedResult(entries) {
+    var result = Object.create(null);
+    for (var i = 0; i < entries.length; i++) {
+      Object.defineProperty(result, entries[i].key, {value: entries[i].value, writable: true, enumerable: true, configurable: true});
+    }
+    return result;
+  }
+  function makeSettledElement(index, values, cap, remaining) {
+    var done = false;
+    function finish(fulfilled, value) {
+      if (done) { return; }
+      done = true;
+      values[index] = fulfilled ? {status: "fulfilled", value: value} : {status: "rejected", reason: value};
+      remaining.n = remaining.n - 1;
+      if (remaining.n === 0) { callArgs(cap.resolve, [values]); }
+    }
+    return [initFn((v) => finish(true, v), "", 1), initFn((r) => finish(false, r), "", 1)];
+  }
+  function makeAnyReject(index, values, cap, remaining) {
+    var done = false;
+    return initFn((reason) => {
+      if (done) { return; }
+      done = true;
+      values[index] = reason;
+      remaining.n = remaining.n - 1;
+      if (remaining.n === 0) {
+        var Agg = typeof AggregateError === "function" ? AggregateError : Error;
+        var err = new Agg(values, "All promises were rejected");
+        err.errors = values;
+        callArgs(cap.reject, [err]);
+      }
+    }, "", 1);
+  }
+  function makeKeyedSettled(index, key, values, cap, remaining) {
+    var done = false;
+    function finish(fulfilled, value) {
+      if (done) { return; }
+      done = true;
+      values[index] = {key: key, value: fulfilled ? {status: "fulfilled", value: value} : {status: "rejected", reason: value}};
+      remaining.n = remaining.n - 1;
+      if (remaining.n === 0) { callArgs(cap.resolve, [createKeyedResult(values)]); }
+    }
+    return [initFn((v) => finish(true, v), "", 1), initFn((r) => finish(false, r), "", 1)];
+  }
+  function combinator(variant) {
+    return function(iterable) {
+      var C = this;
+      if (!isObject(C)) { throw new TypeError("Promise combinator called on non-object"); }
+      var cap = newPromiseCapability(C);
+      var promiseResolve;
+      try { promiseResolve = getPromiseResolve(C); } catch (error) { return rejectCapability(cap, error); }
+      var record;
+      try { record = getIterator(iterable); } catch (error) { return rejectCapability(cap, error); }
+      var values = []; var remaining = {n: 1}; var index = 0;
+      try {
+        while (true) {
+          var step = stepIterator(record);
+          if (step === null) { break; }
+          var nextPromise = callMethod(promiseResolve, C, [step.value]);
+          var then = safeGet(nextPromise, "then");
+          if (!isCallable(then)) { throw new TypeError("then is not callable"); }
+          var itemIndex = index; index = index + 1; remaining.n = remaining.n + 1;
+          if (variant === 1) {
+            callMethod(then, nextPromise, [makeResolveElement(itemIndex, values, cap, remaining, null), cap.reject]);
+          } else if (variant === 2) {
+            var pair = makeSettledElement(itemIndex, values, cap, remaining);
+            callMethod(then, nextPromise, [pair[0], pair[1]]);
+          } else if (variant === 3) {
+            values[itemIndex] = undefined;
+            callMethod(then, nextPromise, [initFn((v) => { callArgs(cap.resolve, [v]); }, "", 1), makeAnyReject(itemIndex, values, cap, remaining)]);
           } else {
-            resolve(value);
+            callMethod(then, nextPromise, [cap.resolve, cap.reject]);
           }
-        };
+        }
+      } catch (error) { closeIteratorAbrupt(record); return rejectCapability(cap, error); }
+      remaining.n = remaining.n - 1;
+      if (remaining.n === 0 && variant !== 4) {
+        try {
+          if (variant === 3) {
+            var Agg2 = typeof AggregateError === "function" ? AggregateError : Error;
+            var empty = new Agg2(values, "All promises were rejected");
+            empty.errors = values;
+            callArgs(cap.reject, [empty]);
+          } else { callArgs(cap.resolve, [values]); }
+        } catch (error) { return rejectCapability(cap, error); }
       }
-      function trackError(index) {
-        return function(reason) {
-          if (mode === 1) { reject(reason); return; }
-          if (mode === 2) {
-            results[index] = { status: "rejected", reason: reason };
-            remaining--;
-            if (remaining === 0) { resolve(results); }
-            return;
-          }
-          results[index] = reason;
-          remaining--;
-          if (remaining === 0) {
-            var error = new Error("All promises were rejected");
-            error.name = "AggregateError";
-            error.errors = results;
-            reject(error);
-          }
-        };
-      }
-      for (var j = 0; j < count; j++) {
-        Promise.resolve(items[j]).then(track(j), trackError(j));
-      }
-    });
+      return cap.promise;
+    };
   }
-  Promise.resolve = function(value) {
-    if (value instanceof Promise) { return value; }
-    var p = createPromise();
-    resolvePromise(p, value);
-    return p;
-  };
-  Promise.reject = function(reason) {
-    var p = createPromise();
-    settle(p, 2, reason);
-    return p;
-  };
-  Promise.all = function(iterable) { return aggregate(toArray(iterable), 1); };
-  Promise.allSettled = function(iterable) { return aggregate(toArray(iterable), 2); };
-  Promise.any = function(iterable) { return aggregate(toArray(iterable), 3); };
-  Promise.race = function(iterable) {
-    var items = toArray(iterable);
-    return new Promise(function(resolve, reject) {
-      for (var i = 0; i < items.length; i++) {
-        Promise.resolve(items[i]).then(resolve, reject);
-      }
-    });
-  };
-  Promise.withResolvers = function() {
-    var resource = {};
-    resource.promise = new Promise(function(resolve, reject) {
-      resource.resolve = resolve;
-      resource.reject = reject;
-    });
-    return resource;
-  };
-  Promise.try = function(callback) {
+  defMethod(Promise, "resolve", function(value) {
+    if (!isObject(this)) { throw new TypeError("Promise.resolve called on non-object"); }
+    return promiseResolve(this, value);
+  }, 1);
+  defMethod(Promise, "reject", function(reason) {
+    if (!isObject(this)) { throw new TypeError("Promise.reject called on non-object"); }
+    var cap = newPromiseCapability(this);
+    callArgs(cap.reject, [reason]);
+    return cap.promise;
+  }, 1);
+  defMethod(Promise, "all", combinator(1), 1);
+  defMethod(Promise, "allSettled", combinator(2), 1);
+  defMethod(Promise, "any", combinator(3), 1);
+  defMethod(Promise, "race", combinator(4), 1);
+  defMethod(Promise, "withResolvers", function() {
+    if (!isObject(this)) { throw new TypeError("Promise.withResolvers called on non-object"); }
+    var cap = newPromiseCapability(this);
+    return {promise: cap.promise, resolve: cap.resolve, reject: cap.reject};
+  }, 0);
+  defMethod(Promise, "try", function(callback) {
+    var C = this;
+    if (!isObject(C)) { throw new TypeError("Promise.try called on non-object"); }
+    if (!isCallable(callback)) { throw new TypeError("Promise.try callback is not callable"); }
     var args = [];
     for (var i = 1; i < arguments.length; i++) { args.push(arguments[i]); }
-    return new Promise(function(resolve, reject) {
+    var threw = false; var value; var error;
+    try { value = callArgs(callback, args); } catch (e) { threw = true; error = e; }
+    if (!threw && isPromiseRecord(value) && safeGet(value, "constructor") === C) { return value; }
+    var cap = newPromiseCapability(C);
+    if (threw) { callArgs(cap.reject, [error]); } else { callArgs(cap.resolve, [value]); }
+    return cap.promise;
+  }, 1);
+  function keyedCombinator(settled) {
+    return function(promises) {
+      var C = this;
+      if (!isObject(C)) { throw new TypeError("Promise keyed combinator called on non-object"); }
+      var cap = newPromiseCapability(C);
+      var promiseResolve;
+      try { promiseResolve = getPromiseResolve(C); } catch (error) { return rejectCapability(cap, error); }
+      if (!isObject(promises)) { return rejectCapability(cap, new TypeError("promises is not an object")); }
+      var allKeys;
+      try { allKeys = Reflect.ownKeys(promises); } catch (error) { return rejectCapability(cap, error); }
+      var values = []; var remaining = {n: 1};
       try {
-        if (args.length === 0) {
-          resolve(callback());
-        } else if (args.length === 1) {
-          resolve(callback(args[0]));
-        } else if (args.length === 2) {
-          resolve(callback(args[0], args[1]));
-        } else {
-          resolve(callback.apply(undefined, args));
+        for (var i = 0; i < allKeys.length; i++) {
+          var key = allKeys[i];
+          var desc = Object.getOwnPropertyDescriptor(promises, key);
+          if (desc === undefined || !desc.enumerable) { continue; }
+          var value = safeGet(promises, key);
+          var index = values.length;
+          values.push(undefined);
+          var nextPromise = callMethod(promiseResolve, C, [value]);
+          var then = safeGet(nextPromise, "then");
+          if (!isCallable(then)) { throw new TypeError("then is not callable"); }
+          remaining.n = remaining.n + 1;
+          if (!settled) {
+            callMethod(then, nextPromise, [makeResolveElement(index, values, cap, remaining, {key: key}), cap.reject]);
+          } else {
+            var pair = makeKeyedSettled(index, key, values, cap, remaining);
+            callMethod(then, nextPromise, [pair[0], pair[1]]);
+          }
         }
-      } catch (error) {
-        reject(error);
+      } catch (error) { return rejectCapability(cap, error); }
+      remaining.n = remaining.n - 1;
+      if (remaining.n === 0) {
+        try { callArgs(cap.resolve, [createKeyedResult(values)]); } catch (error) { return rejectCapability(cap, error); }
       }
-    });
-  };
+      return cap.promise;
+    };
+  }
+  defMethod(Promise, "allKeyed", keyedCombinator(false), 1);
+  defMethod(Promise, "allSettledKeyed", keyedCombinator(true), 1);
+  Object.defineProperty(Promise, Symbol.species, {get: initFn(function() { "use strict"; return this; }, "get [Symbol.species]", 0), enumerable: false, configurable: true});
+  Object.defineProperty(Promise.prototype, "constructor", {value: Promise, writable: true, enumerable: false, configurable: true});
+  Object.defineProperty(Promise.prototype, Symbol.toStringTag, {value: "Promise", writable: false, enumerable: false, configurable: true});
+  Object.defineProperty(Promise, "prototype", {value: Promise.prototype, writable: false, enumerable: false, configurable: false});
+  if (Array.prototype.constructor !== Array) {
+    Object.defineProperty(Array.prototype, "constructor", {value: Array, writable: true, enumerable: false, configurable: true});
+  }
+  if (typeof String === "function" && String.prototype.constructor !== String) {
+    Object.defineProperty(String.prototype, "constructor", {value: String, writable: true, enumerable: false, configurable: true});
+  }
+  initFn(Promise, "Promise", 1);
   return Promise;
 })()"#;
 
@@ -671,6 +792,36 @@ mod tests {
             bad;
         "#;
         assert_eq!(eval_drain(&mut realm, &mut host, neg).expect("neg"), "true");
+    }
+
+    #[test]
+    fn keyed_combinators_build_null_prototype_results() {
+        let mut realm = make_realm();
+        let mut host = RecordingHost::default();
+        let setup = r#"
+            Promise.allKeyed({ a: Promise.resolve(1), b: 2 }).then(function(v) {
+              keyedAll = [Object.getPrototypeOf(v) === null, v.a, v.b].join("|");
+            });
+            Promise.allSettledKeyed({ a: Promise.resolve(1), b: Promise.reject(3) }).then(function(v) {
+              keyedSettled = [
+                Object.getPrototypeOf(v) === null,
+                v.a.status, v.a.value, v.b.status, v.b.reason
+              ].join("|");
+            });
+            "ok";
+        "#;
+        assert_eq!(
+            eval_drain(&mut realm, &mut host, setup).expect("setup"),
+            "ok"
+        );
+        assert_eq!(
+            eval_drain(&mut realm, &mut host, "keyedAll").expect("allKeyed"),
+            "true|1|2"
+        );
+        assert_eq!(
+            eval_drain(&mut realm, &mut host, "keyedSettled").expect("allSettledKeyed"),
+            "true|fulfilled|1|rejected|3"
+        );
     }
 
     #[test]
