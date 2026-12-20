@@ -13,9 +13,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{Vm, get_property, has_property, set_property};
 
-use super::object::{
-    add_accessor, add_method, define_data, get_global, own_entry, own_keys, set_function_meta,
-};
+use super::object::{add_accessor, add_method, define_data, own_entry, own_keys, set_function_meta};
 use super::{R, arg, ctor, err, fresh_object, sval, to_str, with_roots};
 
 /// Well-known `Symbol.iterator` id.
@@ -144,10 +142,7 @@ fn symbol_ctor(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    if let Some(ctor_value) = get_global(vm, "Symbol")
-        && this.is_object()
-        && this == ctor_value
-    {
+    if super::number::is_construct_call(vm, this, symbol_ctor) {
         return Err(err(ErrorKind::TypeError, "Symbol is not a constructor"));
     }
     let description = if arg(args, 0).is_undefined() {
@@ -256,15 +251,9 @@ fn symbol_to_primitive(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
     this: Value,
-    args: &[Value],
+    _args: &[Value],
 ) -> R<Value> {
     let id = symbol_this(vm, this)?;
-    let hint = arg(args, 0);
-    if let Some(units) = hint.as_string()
-        && vm.heap.strings.to_rust_string_lossy(units) == "string"
-    {
-        return descriptive_string(vm, id);
-    }
     Ok(Value::from_symbol(id))
 }
 
@@ -338,6 +327,16 @@ pub fn install_symbol_builtins(vm: &mut Vm, realm: &mut Realm) {
         );
         add_method(vm, symbol_value, "for", symbol_for, 1);
         add_method(vm, symbol_value, "keyFor", symbol_key_for, 1);
+        // `normalize_native_metadata` treats every native named Symbol as
+        // non-constructible; keep the spec's constructible Symbol constructor
+        // (its construct path throws inside the function) out of that pass.
+        if let Some(pos) = vm
+            .native_objects
+            .iter()
+            .position(|value| value.as_object() == Some(symbol_id))
+        {
+            vm.native_objects.swap_remove(pos);
+        }
         registry_object(vm);
         Ok(())
     });

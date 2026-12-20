@@ -8,31 +8,30 @@ use std::collections::VecDeque;
 
 use crate::atom::Atom;
 use crate::error::ErrorKind;
-use crate::heap::{FLAG_CALLABLE, ObjectKind};
+use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind};
 use crate::host::{HostHooks, RejectionOp};
 use crate::realm::Realm;
-use crate::value::{SymbolId, Value};
+use crate::value::{ObjectId, SymbolId, Value};
 use crate::vm::{Vm, get_property, set_element, set_property};
 
-use super::{R, arg, array_get, array_len, err, global_fn, make_array, to_bool, with_roots};
+use super::object::{KeyKind, own_entry, own_keys};
+use super::{
+    FLAG_NON_CONSTRUCTIBLE, R, arg, array_get, array_len, err, global_fn, make_array, to_bool,
+    with_roots,
+};
 
 const SLOT_QUEUE: u32 = 31;
 const SLOT_QUEUE_HEAD: u32 = 30;
+const JS_CTOR_KEY: &str = "\0ks_promise_ctor_impl";
 
 const PROMISE_PRELUDE: &str = r#"(function() {
   function isObject(v) { return v !== null && (typeof v === "object" || typeof v === "function"); }
   function isCallable(v) { return typeof v === "function"; }
   function report(p, rejected) { __ks_promise_report(p, rejected); }
-  function initFn(fn, name, length) {
-    Object.defineProperty(fn, "length", {value: length, writable: false, enumerable: false, configurable: true});
-    Object.defineProperty(fn, "name", {value: name, writable: false, enumerable: false, configurable: true});
-    return fn;
-  }
-  function defMethod(obj, name, fn, length) {
-    initFn(fn, name, length);
-    Object.defineProperty(obj, name, {value: fn, writable: true, enumerable: false, configurable: true});
-    return fn;
-  }
+  function initFn(fn, name, length) { Object.defineProperty(fn, "length", {value: length, writable: false, enumerable: false, configurable: true}); Object.defineProperty(fn, "name", {value: name, writable: false, enumerable: false, configurable: true}); return fn; }
+  function defMethod(obj, name, fn, length) { initFn(fn, name, length); Object.defineProperty(obj, name, {value: fn, writable: true, enumerable: false, configurable: true}); return fn; }
+  function putDataProperty(obj, key, value) { Object.defineProperty(obj, key, {value: value, writable: true, enumerable: true, configurable: true}); }
+  var origApply = Function.prototype.apply;
   var safeSym = Symbol();
   function withTempMethod(obj, fn, args) {
     var d;
@@ -90,16 +89,9 @@ const PROMISE_PRELUDE: &str = r#"(function() {
     }
     return undefined;
   }
-  function isPromiseRecord(p) {
-    return isObject(p) && typeof p.__ks_state === "number" && p.__ks_handlers !== undefined;
-  }
+  function isPromiseRecord(p) { return isObject(p) && typeof p.__ks_state === "number" && p.__ks_handlers !== undefined; }
   function maybeReport(p) {
-    queueMicrotask(function() {
-      if (!p.__ks_handled && !p.__ks_reported && p.__ks_state === 2) {
-        p.__ks_reported = true;
-        report(p, true);
-      }
-    });
+    queueMicrotask(function() { if (!p.__ks_handled && !p.__ks_reported && p.__ks_state === 2) { p.__ks_reported = true; report(p, true); } });
   }
   function scheduleReaction(handler, state, value) {
     queueMicrotask(function() {
@@ -127,34 +119,35 @@ const PROMISE_PRELUDE: &str = r#"(function() {
     catch (error) { settle(p, 2, error); return; }
     if (!isCallable(then)) { settle(p, 1, resolution); return; }
     var called = false;
-    var onResolve = (value) => { if (called) { return; } called = true; resolvePromise(p, value); };
-    var onReject = (reason) => { if (called) { return; } called = true; settle(p, 2, reason); };
+    var onResolve = initFn((value) => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } if (called) { return; } called = true; resolvePromise(p, value); }, "", 1);
+    var onReject = initFn((reason) => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } if (called) { return; } called = true; settle(p, 2, reason); }, "", 1);
     queueMicrotask(function() {
       try { callMethod(then, resolution, [onResolve, onReject]); }
       catch (error) { onReject(error); }
     });
   }
-  function Promise(executor) {
-    if (!isObject(this) || isPromiseRecord(this) || !(this instanceof Promise)) { throw new TypeError("Promise constructor requires new"); }
+  function initPromise(executor) {
     if (!isCallable(executor)) { throw new TypeError("Promise executor is not a function"); }
-    var p = this;
+    var p = Object.create(Promise.prototype);
     p.__ks_state = 0; p.__ks_value = undefined; p.__ks_handlers = [];
     p.__ks_handled = false; p.__ks_reported = false;
     var done = false;
-    var resolve = initFn((value) => { if (done) { return; } done = true; resolvePromise(p, value); }, "", 1);
-    var reject = initFn((reason) => { if (done) { return; } done = true; settle(p, 2, reason); }, "", 1);
+    var resolve = initFn((value) => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } if (done) { return; } done = true; resolvePromise(p, value); }, "", 1);
+    var reject = initFn((reason) => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } if (done) { return; } done = true; settle(p, 2, reason); }, "", 1);
     try { executor(resolve, reject); } catch (error) { reject(error); }
+    return p;
   }
+  function Promise(executor) { return initPromise(executor); }
   function addHandler(p, handler) {
     p.__ks_handled = true;
-    if (p.__ks_state === 0) { p.__ks_handlers.push(handler); return; }
-    if (p.__ks_reported) { p.__ks_reported = false; report(p, false); }
-    scheduleReaction(handler, p.__ks_state, p.__ks_value);
+    if (p.__ks_state === 0) { putDataProperty(p.__ks_handlers, p.__ks_handlers.length, handler); return; }
+    if (p.__ks_reported) { p.__ks_reported = false; report(p, false); } scheduleReaction(handler, p.__ks_state, p.__ks_value);
   }
   function newPromiseCapability(C) {
     if (!isCallable(C)) { throw new TypeError("Promise capability constructor must be callable"); }
     var resolve; var reject;
     var executor = initFn((res, rej) => {
+      if (new.target !== undefined) { throw new TypeError("not a constructor"); }
       if (resolve !== undefined || reject !== undefined) { throw new TypeError("Promise capability executor called twice"); }
       resolve = res; reject = rej;
     }, "", 2);
@@ -171,45 +164,37 @@ const PROMISE_PRELUDE: &str = r#"(function() {
     if (!isCallable(S)) { throw new TypeError("species is not a constructor"); }
     return S;
   }
-  function invokeThen(target, onF, onR) {
+  function invokeThenArgs(target, args) {
     var then = safeGet(target, "then");
     if (!isCallable(then)) { throw new TypeError("then is not callable"); }
-    return callMethod(then, target, [onF, onR]);
+    return callMethod(then, target, args);
   }
+  function invokeThen(target, onF, onR) { return invokeThenArgs(target, [onF, onR]); }
+  function invokeThenOne(target, onF) { return invokeThenArgs(target, [onF]); }
   function performThen(p, onF, onR, cap) {
     addHandler(p, {onF: isCallable(onF) ? onF : null, onR: isCallable(onR) ? onR : null, resolve: cap.resolve, reject: cap.reject});
   }
   defMethod(Promise.prototype, "then", function(onFulfilled, onRejected) {
+    if (new.target !== undefined) { throw new TypeError("not a constructor"); }
     if (!isPromiseRecord(this)) { throw new TypeError("Promise.prototype.then called on non-promise"); }
     var cap = newPromiseCapability(speciesConstructor(this, Promise));
     performThen(this, onFulfilled, onRejected, cap);
     return cap.promise;
   }, 2);
-  defMethod(Promise.prototype, "catch", function(onRejected) { return invokeThen(this, undefined, onRejected); }, 1);
+  defMethod(Promise.prototype, "catch", function(onRejected) { if (new.target !== undefined) { throw new TypeError("not a constructor"); } return invokeThen(this, undefined, onRejected); }, 1);
   defMethod(Promise.prototype, "finally", function(onFinally) {
+    if (new.target !== undefined) { throw new TypeError("not a constructor"); }
     var C = speciesConstructor(this, Promise);
     if (!isCallable(onFinally)) { return invokeThen(this, onFinally, onFinally); }
-    var thenFinally = initFn(function(value) {
-      var p = promiseResolve(C, onFinally());
-      return invokeThen(p, initFn(function() { return value; }, "", 0));
-    }, "", 1);
-    var catchFinally = initFn(function(reason) {
-      var p = promiseResolve(C, onFinally());
-      return invokeThen(p, initFn(function() { throw reason; }, "", 0));
-    }, "", 1);
+    var thenFinally = initFn((value) => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } var p = promiseResolve(C, onFinally()); return invokeThenOne(p, initFn(() => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } return value; }, "", 0)); }, "", 1);
+    var catchFinally = initFn((reason) => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } var p = promiseResolve(C, onFinally()); return invokeThenOne(p, initFn(() => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } throw reason; }, "", 0)); }, "", 1);
     return invokeThen(this, thenFinally, catchFinally);
   }, 1);
   function promiseResolve(C, value) {
     if (isPromiseRecord(value) && safeGet(value, "constructor") === C) { return value; }
-    var cap = newPromiseCapability(C);
-    callArgs(cap.resolve, [value]);
-    return cap.promise;
+    var cap = newPromiseCapability(C); callArgs(cap.resolve, [value]); return cap.promise;
   }
-  function getPromiseResolve(C) {
-    var resolve = safeGet(C, "resolve");
-    if (!isCallable(resolve)) { throw new TypeError("Promise resolve is not callable"); }
-    return resolve;
-  }
+  function getPromiseResolve(C) { var resolve = safeGet(C, "resolve"); if (!isCallable(resolve)) { throw new TypeError("Promise resolve is not callable"); } return resolve; }
   function rejectCapability(cap, reason) { callArgs(cap.reject, [reason]); return cap.promise; }
   function getIterator(iterable) {
     if (iterable === null || iterable === undefined) { throw new TypeError("value is not iterable"); }
@@ -244,9 +229,10 @@ const PROMISE_PRELUDE: &str = r#"(function() {
   function makeResolveElement(index, values, cap, remaining, mapKey) {
     var alreadyCalled = false;
     return initFn((value) => {
+      if (new.target !== undefined) { throw new TypeError("not a constructor"); }
       if (alreadyCalled) { return; }
       alreadyCalled = true;
-      values[index] = mapKey ? {key: mapKey.key, value: value} : value;
+      putDataProperty(values, index, mapKey ? {key: mapKey.key, value: value} : value);
       remaining.n = remaining.n - 1;
       if (remaining.n === 0) {
         callArgs(cap.resolve, [mapKey ? createKeyedResult(values) : values]);
@@ -265,18 +251,19 @@ const PROMISE_PRELUDE: &str = r#"(function() {
     function finish(fulfilled, value) {
       if (done) { return; }
       done = true;
-      values[index] = fulfilled ? {status: "fulfilled", value: value} : {status: "rejected", reason: value};
+      putDataProperty(values, index, fulfilled ? {status: "fulfilled", value: value} : {status: "rejected", reason: value});
       remaining.n = remaining.n - 1;
       if (remaining.n === 0) { callArgs(cap.resolve, [values]); }
     }
-    return [initFn((v) => finish(true, v), "", 1), initFn((r) => finish(false, r), "", 1)];
+    return [initFn((v) => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } finish(true, v); }, "", 1), initFn((r) => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } finish(false, r); }, "", 1)];
   }
   function makeAnyReject(index, values, cap, remaining) {
     var done = false;
     return initFn((reason) => {
+      if (new.target !== undefined) { throw new TypeError("not a constructor"); }
       if (done) { return; }
       done = true;
-      values[index] = reason;
+      putDataProperty(values, index, reason);
       remaining.n = remaining.n - 1;
       if (remaining.n === 0) {
         var Agg = typeof AggregateError === "function" ? AggregateError : Error;
@@ -291,14 +278,15 @@ const PROMISE_PRELUDE: &str = r#"(function() {
     function finish(fulfilled, value) {
       if (done) { return; }
       done = true;
-      values[index] = {key: key, value: fulfilled ? {status: "fulfilled", value: value} : {status: "rejected", reason: value}};
+      putDataProperty(values, index, {key: key, value: fulfilled ? {status: "fulfilled", value: value} : {status: "rejected", reason: value}});
       remaining.n = remaining.n - 1;
       if (remaining.n === 0) { callArgs(cap.resolve, [createKeyedResult(values)]); }
     }
-    return [initFn((v) => finish(true, v), "", 1), initFn((r) => finish(false, r), "", 1)];
+    return [initFn((v) => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } finish(true, v); }, "", 1), initFn((r) => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } finish(false, r); }, "", 1)];
   }
   function combinator(variant) {
     return function(iterable) {
+      if (new.target !== undefined) { throw new TypeError("not a constructor"); }
       var C = this;
       if (!isObject(C)) { throw new TypeError("Promise combinator called on non-object"); }
       var cap = newPromiseCapability(C);
@@ -321,8 +309,8 @@ const PROMISE_PRELUDE: &str = r#"(function() {
             var pair = makeSettledElement(itemIndex, values, cap, remaining);
             callMethod(then, nextPromise, [pair[0], pair[1]]);
           } else if (variant === 3) {
-            values[itemIndex] = undefined;
-            callMethod(then, nextPromise, [initFn((v) => { callArgs(cap.resolve, [v]); }, "", 1), makeAnyReject(itemIndex, values, cap, remaining)]);
+            putDataProperty(values, itemIndex, undefined);
+            callMethod(then, nextPromise, [initFn((v) => { if (new.target !== undefined) { throw new TypeError("not a constructor"); } callArgs(cap.resolve, [v]); }, "", 1), makeAnyReject(itemIndex, values, cap, remaining)]);
           } else {
             callMethod(then, nextPromise, [cap.resolve, cap.reject]);
           }
@@ -343,10 +331,12 @@ const PROMISE_PRELUDE: &str = r#"(function() {
     };
   }
   defMethod(Promise, "resolve", function(value) {
+    if (new.target !== undefined) { throw new TypeError("not a constructor"); }
     if (!isObject(this)) { throw new TypeError("Promise.resolve called on non-object"); }
     return promiseResolve(this, value);
   }, 1);
   defMethod(Promise, "reject", function(reason) {
+    if (new.target !== undefined) { throw new TypeError("not a constructor"); }
     if (!isObject(this)) { throw new TypeError("Promise.reject called on non-object"); }
     var cap = newPromiseCapability(this);
     callArgs(cap.reject, [reason]);
@@ -357,16 +347,18 @@ const PROMISE_PRELUDE: &str = r#"(function() {
   defMethod(Promise, "any", combinator(3), 1);
   defMethod(Promise, "race", combinator(4), 1);
   defMethod(Promise, "withResolvers", function() {
+    if (new.target !== undefined) { throw new TypeError("not a constructor"); }
     if (!isObject(this)) { throw new TypeError("Promise.withResolvers called on non-object"); }
     var cap = newPromiseCapability(this);
     return {promise: cap.promise, resolve: cap.resolve, reject: cap.reject};
   }, 0);
   defMethod(Promise, "try", function(callback) {
+    if (new.target !== undefined) { throw new TypeError("not a constructor"); }
     var C = this;
     if (!isObject(C)) { throw new TypeError("Promise.try called on non-object"); }
     if (!isCallable(callback)) { throw new TypeError("Promise.try callback is not callable"); }
     var args = [];
-    for (var i = 1; i < arguments.length; i++) { args.push(arguments[i]); }
+    for (var i = 1; i < arguments.length; i++) { putDataProperty(args, i - 1, arguments[i]); }
     var threw = false; var value; var error;
     try { value = callArgs(callback, args); } catch (e) { threw = true; error = e; }
     if (!threw && isPromiseRecord(value) && safeGet(value, "constructor") === C) { return value; }
@@ -376,6 +368,7 @@ const PROMISE_PRELUDE: &str = r#"(function() {
   }, 1);
   function keyedCombinator(settled) {
     return function(promises) {
+      if (new.target !== undefined) { throw new TypeError("not a constructor"); }
       var C = this;
       if (!isObject(C)) { throw new TypeError("Promise keyed combinator called on non-object"); }
       var cap = newPromiseCapability(C);
@@ -392,7 +385,7 @@ const PROMISE_PRELUDE: &str = r#"(function() {
           if (desc === undefined || !desc.enumerable) { continue; }
           var value = safeGet(promises, key);
           var index = values.length;
-          values.push(undefined);
+          putDataProperty(values, index, undefined);
           var nextPromise = callMethod(promiseResolve, C, [value]);
           var then = safeGet(nextPromise, "then");
           if (!isCallable(then)) { throw new TypeError("then is not callable"); }
@@ -414,7 +407,7 @@ const PROMISE_PRELUDE: &str = r#"(function() {
   }
   defMethod(Promise, "allKeyed", keyedCombinator(false), 1);
   defMethod(Promise, "allSettledKeyed", keyedCombinator(true), 1);
-  Object.defineProperty(Promise, Symbol.species, {get: initFn(function() { "use strict"; return this; }, "get [Symbol.species]", 0), enumerable: false, configurable: true});
+  Object.defineProperty(Promise, Symbol.species, {get: initFn(function() { "use strict"; if (new.target !== undefined) { throw new TypeError("not a constructor"); } return this; }, "get [Symbol.species]", 0), enumerable: false, configurable: true});
   Object.defineProperty(Promise.prototype, "constructor", {value: Promise, writable: true, enumerable: false, configurable: true});
   Object.defineProperty(Promise.prototype, Symbol.toStringTag, {value: "Promise", writable: false, enumerable: false, configurable: true});
   Object.defineProperty(Promise, "prototype", {value: Promise.prototype, writable: false, enumerable: false, configurable: false});
@@ -425,7 +418,7 @@ const PROMISE_PRELUDE: &str = r#"(function() {
     Object.defineProperty(String.prototype, "constructor", {value: String, writable: true, enumerable: false, configurable: true});
   }
   initFn(Promise, "Promise", 1);
-  return Promise;
+  return {promise: Promise, init: initPromise};
 })()"#;
 
 /// FIFO microtask queue for standalone scheduling and tests.
@@ -529,8 +522,9 @@ fn enqueue_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Value) -> R<()> {
         let id = queue
             .as_object()
             .ok_or_else(|| err(ErrorKind::InternalError, "microtask queue is invalid"))?;
-        let len = array_len(vm, id);
-        set_element(vm, host, queue, Value::from_i32(len as i32), job, false)?;
+        let elements = super::ensure_elements(vm, id)
+            .ok_or_else(|| err(ErrorKind::InternalError, "microtask queue is invalid"))?;
+        vm.heap.elements.push(elements, job);
         Ok(())
     })
 }
@@ -628,6 +622,57 @@ fn report_promise(
     Ok(Value::UNDEFINED)
 }
 
+fn mark_promise_methods(vm: &mut Vm, promise: ObjectId, proto: ObjectId) {
+    for id in [promise, proto] {
+        for key in own_keys(vm, id) {
+            let KeyKind::Atom(atom) = key else { continue };
+            let Some(entry) = own_entry(vm, id, atom) else {
+                continue;
+            };
+            if entry.value.as_object() == Some(promise) {
+                continue;
+            }
+            for value in [entry.value, entry.setter] {
+                let Some(fid) = value.as_object() else {
+                    continue;
+                };
+                if vm.heap.header(fid).kind != ObjectKind::Closure {
+                    continue;
+                }
+                let mut header = vm.heap.header(fid);
+                header.flags |= FLAG_NON_CONSTRUCTIBLE;
+                vm.heap.set_header(fid, &header);
+            }
+        }
+    }
+}
+
+fn promise_controller(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    if !super::number::is_construct_call(vm, this, promise_controller) {
+        return Err(err(ErrorKind::TypeError, "Promise requires new"));
+    }
+    if !super::object::is_callable(vm, arg(args, 0)) {
+        return Err(err(ErrorKind::TypeError, "executor is not a function"));
+    }
+    let atom = vm.atoms.intern(JS_CTOR_KEY);
+    let init = vm
+        .global_binding(atom)
+        .filter(|binding| binding.defined)
+        .map_or(Value::UNDEFINED, |binding| binding.value);
+    if init.as_object().is_none() {
+        return Err(err(ErrorKind::InternalError, "missing Promise initializer"));
+    }
+    with_roots(vm, |vm| {
+        vm.root_temp(init);
+        vm.call_value(init, Value::UNDEFINED, args, host)
+    })
+}
+
 /// Installs `Promise`, its statics and prototype, and `queueMicrotask`.
 pub fn install_promise_builtins(vm: &mut Vm, _realm: &mut Realm) {
     let mut host = crate::DefaultHost;
@@ -636,11 +681,41 @@ pub fn install_promise_builtins(vm: &mut Vm, _realm: &mut Realm) {
     let report_atom = vm.atoms.intern("__ks_promise_report");
     let report_fn = vm.register_native(report_atom, report_promise);
     vm.declare_global(report_atom, report_fn, true);
-    let promise = vm
+    let result = vm
         .eval_source(PROMISE_PRELUDE, &mut host)
         .expect("promise prelude compiles");
+    vm.root_temp(result);
+    let promise_key = vm.atoms.intern("promise");
+    let promise = get_property(vm, &mut host, result, promise_key).expect("promise constructor");
     vm.root_temp(promise);
+    let promise_id = promise.as_object().expect("promise constructor object");
+    let prototype_atom = vm.atoms.intern("prototype");
+    let prototype = get_property(vm, &mut host, promise, prototype_atom).expect("prototype");
+    vm.root_temp(prototype);
+    let proto_id = prototype.as_object().expect("promise prototype object");
+    mark_promise_methods(vm, promise_id, proto_id);
+    let init_key = vm.atoms.intern("init");
+    let init = get_property(vm, &mut host, result, init_key).expect("promise initializer");
+    vm.root_temp(init);
+    let ctor_key = vm.atoms.intern(JS_CTOR_KEY);
+    vm.declare_global(ctor_key, init, true);
     let promise_atom = vm.atoms.intern("Promise");
+    let native = vm.register_native(promise_atom, promise_controller);
+    let native_id = native.as_object().expect("native promise constructor");
+    let native_index = vm.heap.header(native_id).aux_u32;
+    if let Some(pos) = vm
+        .native_objects
+        .iter()
+        .position(|value| value.as_object() == Some(native_id))
+    {
+        vm.native_objects.swap_remove(pos);
+    }
+    let mut header = vm.heap.header(promise_id);
+    header.kind = ObjectKind::NativeFn;
+    header.aux_u32 = native_index;
+    header.payload = 0;
+    header.flags = (header.flags & !FLAG_NON_CONSTRUCTIBLE) | FLAG_CALLABLE | FLAG_CTOR;
+    vm.heap.set_header(promise_id, &header);
     vm.declare_global(promise_atom, promise, true);
     vm.exit_roots(base);
 }

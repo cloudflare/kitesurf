@@ -6,13 +6,16 @@
 
 use core::f64::consts::{E, FRAC_1_SQRT_2, LN_10, LN_2, LOG10_E, LOG2_E, PI, SQRT_2};
 
-use super::{arg, err, math_ops, number_ops, sval, to_i32, with_roots, R};
+use super::object::{define_data, is_callable};
+use super::{arg, err, math_ops, number_ops, sval, to_bool, to_i32, with_roots, R};
+use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::realm::Realm;
+use crate::shape::PropertyFlags;
 use crate::value::{ShapeId, Value};
-use crate::vm::{NativeFnPtr, Vm};
+use crate::vm::{NativeFnPtr, Vm, get_property};
 
 const CONSTANTS: [(&str, f64); 8] = [
     ("E", E),
@@ -38,6 +41,15 @@ fn fast_number(value: Value) -> Option<f64> {
     } else {
         value.as_f64_unchecked()
     })
+}
+
+#[inline(always)]
+fn number_result(value: f64) -> Value {
+    if value == 0.0 {
+        Value::from_f64(value)
+    } else {
+        Value::from_number(value)
+    }
 }
 
 #[inline(always)]
@@ -103,7 +115,7 @@ macro_rules! unary_math {
                 args: &[Value],
             ) -> R<Value> {
                 let value = to_number_arg(vm, arg(args, 0))?;
-                Ok(Value::from_number(math_ops::$kernel(value)))
+                Ok(number_result(math_ops::$kernel(value)))
             }
         )*
     };
@@ -122,7 +134,6 @@ unary_math!(
     exp => math_exp,
     expm1 => math_expm1,
     fround => math_fround,
-    f16round => math_f16round,
     log => math_log,
     log1p => math_log1p,
     log10 => math_log10,
@@ -132,6 +143,25 @@ unary_math!(
     tan => math_tan,
     tanh => math_tanh,
 );
+
+fn math_f16round(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let value = to_number_arg(vm, arg(args, 0))?;
+    let rounded = math_ops::f16round(value);
+    // `math_ops::f16round` returns 2^-1022 for inputs that round up to the
+    // smallest normal binary16 value; rewrite that marker to 2^-14.
+    let magnitude = rounded.to_bits() & !(1u64 << 63);
+    let fixed = if magnitude == (1u64 << 52) {
+        f64::from_bits((rounded.to_bits() & (1u64 << 63)) | (1009u64 << 52))
+    } else {
+        rounded
+    };
+    Ok(number_result(fixed))
+}
 
 macro_rules! integral_unary_math {
     ($($kernel:ident => $native:ident),* $(,)?) => {
@@ -147,7 +177,7 @@ macro_rules! integral_unary_math {
                     return Ok(value);
                 }
                 let number = to_number_arg(vm, value)?;
-                Ok(Value::from_number(math_ops::$kernel(number)))
+                Ok(number_result(math_ops::$kernel(number)))
             }
         )*
     };
@@ -338,53 +368,95 @@ fn math_random(
     Ok(Value::from_f64(output))
 }
 
-fn sum_precise_items(vm: &Vm, source: Value) -> R<Vec<f64>> {
-    if let Some(id) = source.as_string() {
-        if vm.heap.strings.is_empty(id) {
-            return Ok(Vec::new());
+fn close_sum_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value) {
+    let return_atom = vm.atoms.intern("return");
+    let method = match get_property(vm, host, iterator, return_atom) {
+        Ok(method) => method,
+        Err(_) => {
+            vm.clear_pending_thrown();
+            return;
         }
-        return Err(err(
-            ErrorKind::TypeError,
-            "Math.sumPrecise elements must be numbers",
-        ));
-    }
-    let Some(id) = source.as_object() else {
-        return Err(err(
-            ErrorKind::TypeError,
-            "Math.sumPrecise argument must be iterable",
-        ));
     };
-    let iterable = vm.heap.kind_of(id) == ObjectKind::Array || vm.heap.elements_of(id).is_some();
-    if !iterable {
+    if !is_callable(vm, method) {
+        return;
+    }
+    if vm.call_value(method, iterator, &[], host).is_err() {
+        vm.clear_pending_thrown();
+    }
+}
+
+fn sum_precise_items(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<Vec<f64>> {
+    if source.is_nullish() {
         return Err(err(
             ErrorKind::TypeError,
             "Math.sumPrecise argument must be iterable",
         ));
     }
-    let length = super::array_len(vm, id);
-    let mut values = Vec::with_capacity(length as usize);
-    let mut index = 0u32;
-    while index < length {
-        let value = super::array_get(vm, id, index);
-        let Some(number) = value.as_f64() else {
+    with_roots(vm, |vm| {
+        vm.root_temp(source);
+        let iterator_atom = Atom::from_symbol(super::symbol::SYMBOL_ITERATOR);
+        let method = get_property(vm, host, source, iterator_atom)?;
+        if !is_callable(vm, method) {
             return Err(err(
                 ErrorKind::TypeError,
-                "Math.sumPrecise elements must be numbers",
+                "Math.sumPrecise argument must be iterable",
             ));
-        };
-        values.push(number);
-        index += 1;
-    }
-    Ok(values)
+        }
+        let iterator = vm.call_value(method, source, &[], host)?;
+        if !iterator.is_object() {
+            return Err(err(ErrorKind::TypeError, "iterator is not an object"));
+        }
+        vm.root_temp(iterator);
+        let next_atom = vm.atoms.intern("next");
+        let next = get_property(vm, host, iterator, next_atom)?;
+        if !is_callable(vm, next) {
+            return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
+        }
+        vm.root_temp(next);
+        let done_atom = vm.atoms.intern("done");
+        let value_atom = vm.atoms.intern("value");
+        let mut values = Vec::new();
+        loop {
+            let step_base = vm.enter_roots();
+            let outcome = (|| -> R<Option<Value>> {
+                let step = vm.call_value(next, iterator, &[], host)?;
+                if !step.is_object() {
+                    return Err(err(
+                        ErrorKind::TypeError,
+                        "iterator result is not an object",
+                    ));
+                }
+                vm.root_temp(step);
+                let done = get_property(vm, host, step, done_atom)?;
+                if to_bool(vm, done) {
+                    return Ok(None);
+                }
+                let value = get_property(vm, host, step, value_atom)?;
+                Ok(Some(value))
+            })();
+            vm.exit_roots(step_base);
+            let Some(value) = outcome? else {
+                return Ok(values);
+            };
+            let Some(number) = value.as_f64() else {
+                close_sum_iterator(vm, host, iterator);
+                return Err(err(
+                    ErrorKind::TypeError,
+                    "Math.sumPrecise elements must be numbers",
+                ));
+            };
+            values.push(number);
+        }
+    })
 }
 
 fn math_sum_precise(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let values = sum_precise_items(vm, arg(args, 0))?;
+    let values = sum_precise_items(vm, host, arg(args, 0))?;
     Ok(Value::from_number(math_ops::sum_precise(&values)))
 }
 
@@ -455,6 +527,9 @@ pub fn install_math_builtins(vm: &mut Vm, realm: &mut Realm) {
         vm.declare_global(math_atom, math_value, true);
         install_constants(vm, &mut host, math_value);
         install_methods(vm, &mut host, math_value);
+        let tag_atom = Atom::from_symbol(super::symbol::SYMBOL_TO_STRING_TAG);
+        let tag = sval(vm, "Math");
+        let _ = define_data(vm, math, tag_atom, tag, PropertyFlags::CONFIGURABLE);
         Ok(())
     });
 }
