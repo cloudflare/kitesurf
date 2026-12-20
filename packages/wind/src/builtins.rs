@@ -38,6 +38,7 @@ pub mod regexp_cache;
 pub mod string;
 pub mod string_ops;
 pub mod symbol;
+pub mod temporal;
 pub mod typed_array;
 pub mod typed_array_ops;
 pub mod uri;

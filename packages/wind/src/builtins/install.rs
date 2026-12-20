@@ -158,6 +158,7 @@ pub fn install_all(
     super::typed_array::install_typed_array_builtins(vm, &mut realm);
     super::atomics::install_atomics_builtins(vm);
     super::disposable::install_disposable_builtins(vm);
+    super::temporal::install_temporal_builtins(vm);
     super::string::install_string_builtins(vm, &mut realm);
     super::regexp::install_regexp_builtins_core(vm);
     super::proxy::install_proxy_builtins(vm, host);
