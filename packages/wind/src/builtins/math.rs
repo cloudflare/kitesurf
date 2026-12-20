@@ -6,7 +6,7 @@
 
 use core::f64::consts::{E, FRAC_1_SQRT_2, LN_10, LN_2, LOG10_E, LOG2_E, PI, SQRT_2};
 
-use super::{arg, err, math_ops, number_ops, sval, with_roots, R};
+use super::{arg, err, math_ops, number_ops, sval, to_i32, with_roots, R};
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
@@ -28,7 +28,29 @@ const CONSTANTS: [(&str, f64); 8] = [
 struct BuiltinHost;
 impl HostHooks<Vm> for BuiltinHost {}
 
+#[inline(always)]
+fn fast_number(value: Value) -> Option<f64> {
+    if !value.is_number() {
+        return None;
+    }
+    Some(if value.is_i32() {
+        f64::from(value.as_i32_unchecked())
+    } else {
+        value.as_f64_unchecked()
+    })
+}
+
+#[inline(always)]
 fn to_number_arg(vm: &mut Vm, value: Value) -> R<f64> {
+    if let Some(number) = fast_number(value) {
+        return Ok(number);
+    }
+    to_number_arg_slow(vm, value)
+}
+
+#[cold]
+#[inline(never)]
+fn to_number_arg_slow(vm: &mut Vm, value: Value) -> R<f64> {
     if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         return Ok(number_ops::string_to_number(&text));
@@ -88,7 +110,6 @@ macro_rules! unary_math {
 }
 
 unary_math!(
-    abs => math_abs,
     acos => math_acos,
     acosh => math_acosh,
     asin => math_asin,
@@ -96,27 +117,78 @@ unary_math!(
     atan => math_atan,
     atanh => math_atanh,
     cbrt => math_cbrt,
-    ceil => math_ceil,
     cos => math_cos,
     cosh => math_cosh,
     exp => math_exp,
     expm1 => math_expm1,
-    floor => math_floor,
     fround => math_fround,
     f16round => math_f16round,
     log => math_log,
     log1p => math_log1p,
     log10 => math_log10,
     log2 => math_log2,
-    round => math_round,
-    sign => math_sign,
     sin => math_sin,
     sinh => math_sinh,
-    sqrt => math_sqrt,
     tan => math_tan,
     tanh => math_tanh,
+);
+
+macro_rules! integral_unary_math {
+    ($($kernel:ident => $native:ident),* $(,)?) => {
+        $(
+            fn $native(
+                vm: &mut Vm,
+                _host: &mut dyn HostHooks<Vm>,
+                _this: Value,
+                args: &[Value],
+            ) -> R<Value> {
+                let value = arg(args, 0);
+                if value.is_i32() {
+                    return Ok(value);
+                }
+                let number = to_number_arg(vm, value)?;
+                Ok(Value::from_number(math_ops::$kernel(number)))
+            }
+        )*
+    };
+}
+
+integral_unary_math!(
+    ceil => math_ceil,
+    floor => math_floor,
+    round => math_round,
     trunc => math_trunc,
 );
+
+fn math_abs(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    let value = arg(args, 0);
+    if let Some(int) = value.as_i32() {
+        return Ok(match int.checked_abs() {
+            Some(result) => Value::from_i32(result),
+            None => Value::from_f64(2_147_483_648.0),
+        });
+    }
+    let number = to_number_arg(vm, value)?;
+    Ok(Value::from_number(math_ops::abs(number)))
+}
+
+fn math_sign(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    let value = arg(args, 0);
+    if let Some(int) = value.as_i32() {
+        return Ok(Value::from_i32(int.signum()));
+    }
+    let number = to_number_arg(vm, value)?;
+    Ok(Value::from_number(math_ops::sign(number)))
+}
+
+fn math_sqrt(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    let value = arg(args, 0);
+    if let Some(int) = value.as_i32() {
+        return Ok(Value::from_number(math_ops::sqrt(f64::from(int))));
+    }
+    let number = to_number_arg(vm, value)?;
+    Ok(Value::from_number(math_ops::sqrt(number)))
+}
 
 fn math_atan2(
     vm: &mut Vm,
@@ -135,7 +207,11 @@ fn math_clz32(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let number = to_number_arg(vm, arg(args, 0))?;
+    let value = arg(args, 0);
+    if let Some(int) = value.as_i32() {
+        return Ok(Value::from_i32(math_ops::clz32(int as u32) as i32));
+    }
+    let number = to_number_arg(vm, value)?;
     let bits = number_ops::to_uint32(number);
     Ok(Value::from_i32(math_ops::clz32(bits) as i32))
 }
@@ -151,24 +227,99 @@ fn math_hypot(
 }
 
 fn math_imul(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    let left = number_ops::to_int32(to_number_arg(vm, arg(args, 0))?);
-    let right = number_ops::to_int32(to_number_arg(vm, arg(args, 1))?);
+    let left_value = arg(args, 0);
+    let right_value = arg(args, 1);
+    if Value::both_i32(left_value, right_value) {
+        let left = left_value.as_i32_unchecked();
+        let right = right_value.as_i32_unchecked();
+        return Ok(Value::from_i32(left.wrapping_mul(right)));
+    }
+    let left = to_i32(vm, left_value)?;
+    let right = to_i32(vm, right_value)?;
     Ok(Value::from_i32(math_ops::imul(left, right)))
 }
 
-fn math_max(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    let values = collect_numbers(vm, args)?;
-    Ok(Value::from_number(math_ops::max(&values)))
+#[inline(always)]
+fn fold_numbers<const MIN: bool>(args: &[Value]) -> Value {
+    match args {
+        [] => Value::from_f64(if MIN {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        }),
+        [value] => {
+            let number = fast_number(*value).unwrap_or(f64::NAN);
+            Value::from_number(number)
+        }
+        [first, second] => {
+            let pair = [
+                fast_number(*first).unwrap_or(f64::NAN),
+                fast_number(*second).unwrap_or(f64::NAN),
+            ];
+            Value::from_number(if MIN {
+                math_ops::min(&pair)
+            } else {
+                math_ops::max(&pair)
+            })
+        }
+        _ => {
+            let mut accumulator = if MIN {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            };
+            for &value in args {
+                let number = fast_number(value).unwrap_or(f64::NAN);
+                accumulator = if MIN {
+                    math_ops::min(&[accumulator, number])
+                } else {
+                    math_ops::max(&[accumulator, number])
+                };
+            }
+            Value::from_number(accumulator)
+        }
+    }
 }
 
-fn math_min(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+fn min_max<const MIN: bool>(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    match args {
+        [value] if value.is_i32() => return Ok(*value),
+        [first, second] if Value::both_i32(*first, *second) => {
+            let left = first.as_i32_unchecked();
+            let right = second.as_i32_unchecked();
+            let result = if MIN {
+                left.min(right)
+            } else {
+                left.max(right)
+            };
+            return Ok(Value::from_i32(result));
+        }
+        _ => {}
+    }
+    if args.iter().all(|value| value.is_number()) {
+        return Ok(fold_numbers::<MIN>(args));
+    }
     let values = collect_numbers(vm, args)?;
-    Ok(Value::from_number(math_ops::min(&values)))
+    Ok(Value::from_number(if MIN {
+        math_ops::min(&values)
+    } else {
+        math_ops::max(&values)
+    }))
 }
 
 fn math_pow(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    let base = to_number_arg(vm, arg(args, 0))?;
-    let exponent = to_number_arg(vm, arg(args, 1))?;
+    let base_value = arg(args, 0);
+    let exponent_value = arg(args, 1);
+    if let (Some(base), Some(exponent)) = (fast_number(base_value), fast_number(exponent_value)) {
+        return Ok(Value::from_number(math_ops::pow(base, exponent)));
+    }
+    let base = to_number_arg(vm, base_value)?;
+    let exponent = to_number_arg(vm, exponent_value)?;
     Ok(Value::from_number(math_ops::pow(base, exponent)))
 }
 
@@ -268,8 +419,8 @@ fn install_methods(vm: &mut Vm, host: &mut BuiltinHost, math: Value) {
     add_method(vm, host, math, "log1p", math_log1p, 1);
     add_method(vm, host, math, "log10", math_log10, 1);
     add_method(vm, host, math, "log2", math_log2, 1);
-    add_method(vm, host, math, "max", math_max, 2);
-    add_method(vm, host, math, "min", math_min, 2);
+    add_method(vm, host, math, "max", min_max::<false>, 2);
+    add_method(vm, host, math, "min", min_max::<true>, 2);
     add_method(vm, host, math, "pow", math_pow, 2);
     add_method(vm, host, math, "random", math_random, 0);
     add_method(vm, host, math, "round", math_round, 1);
@@ -359,6 +510,104 @@ mod tests {
         assert_eq!(eval("Math.random() >= 0 && Math.random() < 1"), "true");
         assert_eq!(eval("Math.atan2.length"), "2");
         assert_eq!(eval("Math.random.length"), "0");
+    }
+
+    #[test]
+    fn math_number_fast_paths_preserve_signed_zero_and_nan() {
+        assert_eq!(eval("1 / Math.max(-0.0, -0.0)"), "-Infinity");
+        assert_eq!(eval("1 / Math.max(-0.0, 0)"), "Infinity");
+        assert_eq!(eval("1 / Math.max(-0, 0.0)"), "Infinity");
+        assert_eq!(eval("1 / Math.min(0, -0.0)"), "-Infinity");
+        assert_eq!(eval("1 / Math.min(0, 0)"), "Infinity");
+        assert_eq!(eval("1 / Math.max(-0.0)"), "-Infinity");
+        assert_eq!(eval("1 / Math.min(-0.0)"), "-Infinity");
+        assert_eq!(eval("1 / Math.max(-0)"), "-Infinity");
+        assert_eq!(eval("1 / Math.min(0)"), "Infinity");
+        assert_eq!(eval("Math.max(NaN, 1)"), "NaN");
+        assert_eq!(eval("Math.min(1, NaN)"), "NaN");
+        assert_eq!(eval("Math.max(NaN, -0.0, 0)"), "NaN");
+        assert_eq!(eval("Math.max(3)"), "3");
+        assert_eq!(eval("Math.min(-3)"), "-3");
+        assert_eq!(eval("Math.max(-2147483648, 2147483647)"), "2147483647");
+        assert_eq!(eval("Math.min(7, -7)"), "-7");
+        assert_eq!(eval("1 / Math.abs(-0.0)"), "Infinity");
+        assert_eq!(eval("Math.abs(-2147483648)"), "2147483648");
+        assert_eq!(eval("1 / Math.sign(-0.0)"), "-Infinity");
+        assert_eq!(eval("Math.sign(-2147483648)"), "-1");
+        assert_eq!(eval("1 / Math.sign(0)"), "Infinity");
+        assert_eq!(eval("1 / Math.sqrt(-0.0)"), "-Infinity");
+        assert_eq!(eval("Math.abs('-4')"), "4");
+        assert_eq!(eval("Math.sign('0')"), "0");
+        assert_eq!(eval("Math.sqrt(81)"), "9");
+        assert_eq!(eval("Math.floor(3) + Math.ceil(-2)"), "1");
+        assert_eq!(eval("Math.round(2.5) + Math.trunc(-1.9)"), "2");
+        assert_eq!(eval("Math.clz32(-2147483648)"), "0");
+        assert_eq!(eval("Math.clz32(1)"), "31");
+        assert_eq!(eval("Math.clz32('0')"), "32");
+        assert_eq!(eval("Math.pow(2, 10)"), "1024");
+        assert_eq!(eval("Math.pow(2, -1)"), "0.5");
+        assert_eq!(eval("Math.pow(NaN, 0)"), "1");
+        assert_eq!(eval("1 / Math.pow(-0.0, 3)"), "-Infinity");
+        assert_eq!(eval("Math.imul(2.9, 3.9)"), "6");
+        assert_eq!(eval("Math.imul('4', '5')"), "20");
+        assert_eq!(eval("Math.imul(2147483647, 2)"), "-2");
+        assert_eq!(eval("Math.imul(-1, 5)"), "-5");
+        assert_eq!(eval("Math.imul(-2147483648, -1)"), "-2147483648");
+        assert_eq!(eval("Math.imul(-0.0, 2)"), "0");
+    }
+
+    #[test]
+    fn math_coerces_all_arguments_left_to_right() {
+        assert_eq!(
+            eval(
+                r#"var sideEffect = 0; Math.max(NaN, { valueOf: function() { sideEffect = 1; return 2; } }); sideEffect"#
+            ),
+            "1"
+        );
+        assert_eq!(
+            eval(
+                r#"var log = ''; var result = Math.max(NaN, { valueOf: function() { log = log + 'a'; return 1; } }, { valueOf: function() { log = log + 'b'; return 9; } }); result + ':' + log"#
+            ),
+            "NaN:ab"
+        );
+        assert_eq!(
+            eval(
+                r#"var log = ''; try { Math.min(NaN, { valueOf: function() { log = log + 'a'; return 1; } }, { valueOf: function() { log = log + 'b'; throw 1; } }); } catch (error) { log = log + 'c'; } log"#
+            ),
+            "abc"
+        );
+        assert_eq!(
+            eval(
+                r#"var log = ''; Math.max(1, { valueOf: function() { log = log + 'v'; return 7; } }) + ':' + log"#
+            ),
+            "7:v"
+        );
+        assert_eq!(eval("Math.min('2', 1)"), "1");
+        assert_eq!(eval("Math.max('2', 1)"), "2");
+        assert_eq!(
+            eval(
+                r#"var order = ''; Math.pow({ valueOf: function() { order = order + 'b'; return 2; } }, { valueOf: function() { order = order + 'e'; return 3; } }) + ':' + order"#
+            ),
+            "8:be"
+        );
+        assert_eq!(
+            eval(
+                r#"var sideEffect = 0; var result = Math.pow(NaN, { valueOf: function() { sideEffect = 7; return 0; } }); result + ':' + sideEffect"#
+            ),
+            "1:7"
+        );
+        assert_eq!(
+            eval(
+                r#"var order = ''; Math.imul({ valueOf: function() { order = order + 'a'; return 7; } }, { valueOf: function() { order = order + 'b'; return 6; } }) + ':' + order"#
+            ),
+            "42:ab"
+        );
+        assert_eq!(
+            eval(
+                r#"var sideEffect = 0; var result = Math.floor({ valueOf: function() { sideEffect = 2; return 1.7; } }); result + ':' + sideEffect"#
+            ),
+            "1:2"
+        );
     }
 
     #[test]
