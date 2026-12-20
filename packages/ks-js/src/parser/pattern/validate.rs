@@ -1,0 +1,729 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Post-parse early errors: cover initializers, private names, declarations.
+
+use smallvec::SmallVec;
+
+use super::super::ast::{
+    ArrayElem, AstArena, ClassAst, ClassElementAst, ClassId, ExportDecl, ExprId, ExprKind, FnId,
+    ForHead, ForInit, FunctionAst, ImportSpecifier, MemberProp, ModuleItem, PatId, PatKind,
+    PatProp, Program, PropAst, PropKey, Range, StmtId, StmtKind, TemplatePart, VarKind,
+};
+use crate::atom::Atom;
+use crate::error::{JsError, Span};
+
+struct Validator<'a> {
+    arena: &'a AstArena,
+    private_scopes: Vec<SmallVec<[Atom; 8]>>,
+}
+
+/// Runs all post-parse early-error validations over a parsed program.
+pub(crate) fn validate_program(arena: &AstArena, program: &Program) -> Result<(), JsError> {
+    let mut validator = Validator {
+        arena,
+        private_scopes: Vec::new(),
+    };
+    if program.is_module {
+        validator.validate_module(program.module_body)?;
+    } else {
+        let stmts = arena.stmt_items(program.body);
+        check_scope_list(arena, stmts, &[], &[])?;
+        for &stmt in stmts {
+            validator.visit_stmt(stmt)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_pat_names(arena: &AstArena, pat: PatId, out: &mut SmallVec<[Atom; 8]>) {
+    if pat.is_none() {
+        return;
+    }
+    let node = arena.pat(pat);
+    match &node.kind {
+        PatKind::Ident(atom) => out.push(*atom),
+        PatKind::Array { elems } => {
+            for &elem in arena.pat_items(*elems) {
+                collect_pat_names(arena, elem, out);
+            }
+        }
+        PatKind::Object { props } => {
+            for prop in arena.pat_props(*props) {
+                match prop {
+                    PatProp::KeyValue { value, .. } => collect_pat_names(arena, *value, out),
+                    PatProp::Shorthand { name, .. } => out.push(*name),
+                    PatProp::Rest(rest) => collect_pat_names(arena, *rest, out),
+                }
+            }
+        }
+        PatKind::Default { pat: inner, .. } | PatKind::Rest(inner) => {
+            collect_pat_names(arena, *inner, out);
+        }
+    }
+}
+
+fn collect_declarator_names(arena: &AstArena, decls: Range, out: &mut SmallVec<[Atom; 8]>) {
+    for decl in arena.declarators(decls) {
+        collect_pat_names(arena, decl.pat, out);
+    }
+}
+
+fn collect_direct_lexical(
+    arena: &AstArena,
+    stmts: &[StmtId],
+    out: &mut SmallVec<[(Atom, Span); 8]>,
+) {
+    for &stmt in stmts {
+        let node = arena.stmt(stmt);
+        match &node.kind {
+            StmtKind::VarDecl { kind, decls } if *kind != VarKind::Var => {
+                let mut names: SmallVec<[Atom; 8]> = SmallVec::new();
+                collect_declarator_names(arena, *decls, &mut names);
+                for atom in names {
+                    out.push((atom, node.span));
+                }
+            }
+            StmtKind::ClassDecl { class } => {
+                if let Some(atom) = arena.classes[class.0 as usize].name {
+                    out.push((atom, node.span));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_var_stmt(arena: &AstArena, stmt: StmtId, out: &mut SmallVec<[Atom; 8]>) {
+    let node = arena.stmt(stmt);
+    match &node.kind {
+        StmtKind::VarDecl { kind, decls } if *kind == VarKind::Var => {
+            collect_declarator_names(arena, *decls, out);
+        }
+        StmtKind::FunctionDecl { func } => {
+            if let Some(atom) = arena.functions[func.0 as usize].name {
+                out.push(atom);
+            }
+        }
+        StmtKind::Block { body } => collect_var_range(arena, *body, out),
+        StmtKind::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            collect_var_stmt(arena, *consequent, out);
+            if !alternate.is_none() {
+                collect_var_stmt(arena, *alternate, out);
+            }
+        }
+        StmtKind::For { init, body, .. } => {
+            if let ForInit::Var(VarKind::Var, decls) = init {
+                collect_declarator_names(arena, *decls, out);
+            }
+            collect_var_stmt(arena, *body, out);
+        }
+        StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
+            if let ForHead::Var(VarKind::Var, decls) = left {
+                collect_declarator_names(arena, *decls, out);
+            }
+            collect_var_stmt(arena, *body, out);
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::DoWhile { body, .. }
+        | StmtKind::With { body, .. }
+        | StmtKind::Labeled { body, .. } => collect_var_stmt(arena, *body, out),
+        StmtKind::Switch { cases, .. } => {
+            for case in arena.cases(*cases) {
+                collect_var_range(arena, case.consequent, out);
+            }
+        }
+        StmtKind::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            collect_var_stmt(arena, *block, out);
+            if let Some(clause) = handler {
+                collect_var_stmt(arena, clause.body, out);
+            }
+            if !finalizer.is_none() {
+                collect_var_stmt(arena, *finalizer, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_var_range(arena: &AstArena, range: Range, out: &mut SmallVec<[Atom; 8]>) {
+    for &stmt in arena.stmt_items(range) {
+        collect_var_stmt(arena, stmt, out);
+    }
+}
+
+fn check_scope_list(
+    arena: &AstArena,
+    stmts: &[StmtId],
+    params: &[Atom],
+    extra_lexical: &[(Atom, Span)],
+) -> Result<(), JsError> {
+    let mut lexical: SmallVec<[(Atom, Span); 8]> = SmallVec::new();
+    collect_direct_lexical(arena, stmts, &mut lexical);
+    for &entry in extra_lexical {
+        lexical.push(entry);
+    }
+    for (index, &(atom, span)) in lexical.iter().enumerate() {
+        if params.contains(&atom) || lexical[..index].iter().any(|&(other, _)| other == atom) {
+            return Err(JsError::syntax(
+                "Identifier has already been declared",
+                span,
+            ));
+        }
+    }
+    let mut vars: SmallVec<[Atom; 8]> = SmallVec::new();
+    collect_var_range(arena, Range::EMPTY, &mut vars);
+    for &stmt in stmts {
+        collect_var_stmt(arena, stmt, &mut vars);
+    }
+    for &(atom, span) in &lexical {
+        if vars.contains(&atom) {
+            return Err(JsError::syntax(
+                "Identifier has already been declared",
+                span,
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Validator<'_> {
+    fn validate_module(&mut self, module_body: Range) -> Result<(), JsError> {
+        let items = self.arena.module_item_ids(module_body);
+        let mut import_names: SmallVec<[(Atom, Span); 8]> = SmallVec::new();
+        let mut stmts: SmallVec<[StmtId; 16]> = SmallVec::new();
+        for &item_id in items {
+            let item = &self.arena.module_items[item_id.0 as usize];
+            match item {
+                ModuleItem::Import(import) => {
+                    self.collect_import_names(import.specifiers, import.span, &mut import_names);
+                }
+                ModuleItem::Stmt(stmt) => stmts.push(*stmt),
+                ModuleItem::Export(ExportDecl::Declaration(stmt)) => stmts.push(*stmt),
+                ModuleItem::Export(_) => {}
+            }
+        }
+        check_scope_list(self.arena, &stmts, &[], &import_names)?;
+        for &item_id in items {
+            let item = &self.arena.module_items[item_id.0 as usize];
+            match item {
+                ModuleItem::Stmt(stmt) => self.visit_stmt(*stmt)?,
+                ModuleItem::Import(import) => {
+                    let _ = import;
+                }
+                ModuleItem::Export(decl) => self.visit_export(decl)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_import_names(
+        &self,
+        specifiers: Range,
+        span: Span,
+        out: &mut SmallVec<[(Atom, Span); 8]>,
+    ) {
+        for spec in self.arena.import_specs(specifiers) {
+            let atom = match spec {
+                ImportSpecifier::Default(atom)
+                | ImportSpecifier::Namespace(atom)
+                | ImportSpecifier::Named { local: atom, .. } => *atom,
+            };
+            out.push((atom, span));
+        }
+    }
+
+    fn visit_export(&mut self, decl: &ExportDecl) -> Result<(), JsError> {
+        match decl {
+            ExportDecl::Declaration(stmt) => self.visit_stmt(*stmt),
+            ExportDecl::DefaultExpr(expr) => self.visit_expr(*expr, false),
+            ExportDecl::DefaultFunction(func) => self.visit_function(*func),
+            ExportDecl::DefaultClass(class) => self.visit_class(*class),
+            ExportDecl::Named { .. } | ExportDecl::All { .. } => Ok(()),
+        }
+    }
+
+    fn visit_stmt_list(&mut self, range: Range) -> Result<(), JsError> {
+        let stmts = self.arena.stmt_items(range);
+        check_scope_list(self.arena, stmts, &[], &[])?;
+        for &stmt in stmts {
+            self.visit_stmt(stmt)?;
+        }
+        Ok(())
+    }
+
+    fn visit_stmt(&mut self, stmt: StmtId) -> Result<(), JsError> {
+        let node = self.arena.stmt(stmt);
+        match &node.kind {
+            StmtKind::Block { body } => self.visit_stmt_list(*body),
+            StmtKind::Empty
+            | StmtKind::Break { .. }
+            | StmtKind::Continue { .. }
+            | StmtKind::Debugger => Ok(()),
+            StmtKind::Expr { expr } => self.visit_expr(*expr, false),
+            StmtKind::VarDecl { decls, .. } => self.visit_declarators(*decls),
+            StmtKind::If {
+                test,
+                consequent,
+                alternate,
+            } => {
+                self.visit_expr(*test, false)?;
+                self.visit_stmt(*consequent)?;
+                if !alternate.is_none() {
+                    self.visit_stmt(*alternate)?;
+                }
+                Ok(())
+            }
+            StmtKind::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                self.visit_for_init(init)?;
+                if !test.is_none() {
+                    self.visit_expr(*test, false)?;
+                }
+                if !update.is_none() {
+                    self.visit_expr(*update, false)?;
+                }
+                self.visit_stmt(*body)?;
+                self.check_for_lexical_conflicts(init, *body)
+            }
+            StmtKind::ForIn { left, right, body }
+            | StmtKind::ForOf {
+                left, right, body, ..
+            } => {
+                self.visit_for_head(left)?;
+                self.visit_expr(*right, false)?;
+                self.visit_stmt(*body)?;
+                self.check_for_head_conflicts(left, *body)
+            }
+            StmtKind::While { test, body } => {
+                self.visit_expr(*test, false)?;
+                self.visit_stmt(*body)
+            }
+            StmtKind::DoWhile { body, test } => {
+                self.visit_stmt(*body)?;
+                self.visit_expr(*test, false)
+            }
+            StmtKind::Switch {
+                discriminant,
+                cases,
+            } => {
+                self.visit_expr(*discriminant, false)?;
+                let mut all: SmallVec<[StmtId; 16]> = SmallVec::new();
+                for case in self.arena.cases(*cases) {
+                    if !case.test.is_none() {
+                        self.visit_expr(case.test, false)?;
+                    }
+                    for &stmt in self.arena.stmt_items(case.consequent) {
+                        all.push(stmt);
+                    }
+                }
+                check_scope_list(self.arena, &all, &[], &[])?;
+                for &stmt in &all {
+                    self.visit_stmt(stmt)?;
+                }
+                Ok(())
+            }
+            StmtKind::Try {
+                block,
+                handler,
+                finalizer,
+            } => {
+                self.visit_stmt(*block)?;
+                if let Some(clause) = handler {
+                    self.visit_catch(clause.param, clause.body)?;
+                }
+                if !finalizer.is_none() {
+                    self.visit_stmt(*finalizer)?;
+                }
+                Ok(())
+            }
+            StmtKind::Throw { arg } | StmtKind::Return { arg } if !arg.is_none() => {
+                self.visit_expr(*arg, false)
+            }
+            StmtKind::Throw { .. } | StmtKind::Return { .. } => Ok(()),
+            StmtKind::With { object, body } => {
+                self.visit_expr(*object, false)?;
+                self.visit_stmt(*body)
+            }
+            StmtKind::Labeled { body, .. } => self.visit_stmt(*body),
+            StmtKind::FunctionDecl { func } => self.visit_function(*func),
+            StmtKind::ClassDecl { class } => self.visit_class(*class),
+        }
+    }
+
+    fn check_for_lexical_conflicts(&self, init: &ForInit, body: StmtId) -> Result<(), JsError> {
+        let ForInit::Var(kind, decls) = init else {
+            return Ok(());
+        };
+        if *kind == VarKind::Var {
+            return Ok(());
+        }
+        self.check_lexical_names_conflict(*kind, *decls, body)
+    }
+
+    fn check_for_head_conflicts(&self, head: &ForHead, body: StmtId) -> Result<(), JsError> {
+        let ForHead::Var(kind, decls) = head else {
+            return Ok(());
+        };
+        if *kind == VarKind::Var {
+            return Ok(());
+        }
+        self.check_lexical_names_conflict(*kind, *decls, body)
+    }
+
+    fn check_lexical_names_conflict(
+        &self,
+        kind: VarKind,
+        decls: Range,
+        body: StmtId,
+    ) -> Result<(), JsError> {
+        let _ = kind;
+        let mut lexical: SmallVec<[Atom; 8]> = SmallVec::new();
+        collect_declarator_names(self.arena, decls, &mut lexical);
+        let mut vars: SmallVec<[Atom; 8]> = SmallVec::new();
+        collect_var_stmt(self.arena, body, &mut vars);
+        for atom in lexical {
+            if vars.contains(&atom) {
+                return Err(JsError::syntax(
+                    "Identifier has already been declared",
+                    self.arena.stmt(body).span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_catch(&mut self, param: PatId, body: StmtId) -> Result<(), JsError> {
+        let mut names: SmallVec<[Atom; 8]> = SmallVec::new();
+        collect_pat_names(self.arena, param, &mut names);
+        for (index, atom) in names.iter().enumerate() {
+            if names[..index].contains(atom) {
+                return Err(JsError::syntax(
+                    "Identifier has already been declared",
+                    self.arena.pat(param).span,
+                ));
+            }
+        }
+        self.visit_pat_defaults(param)?;
+        if let StmtKind::Block { body: stmts } = &self.arena.stmt(body).kind {
+            let mut lexical: SmallVec<[(Atom, Span); 8]> = SmallVec::new();
+            collect_direct_lexical(self.arena, self.arena.stmt_items(*stmts), &mut lexical);
+            for &(atom, span) in &lexical {
+                if names.contains(&atom) {
+                    return Err(JsError::syntax(
+                        "Identifier has already been declared",
+                        span,
+                    ));
+                }
+            }
+        }
+        self.visit_stmt(body)
+    }
+
+    fn visit_for_init(&mut self, init: &ForInit) -> Result<(), JsError> {
+        match init {
+            ForInit::None => Ok(()),
+            ForInit::Expr(expr) => self.visit_expr(*expr, false),
+            ForInit::Var(_, decls) => self.visit_declarators(*decls),
+        }
+    }
+
+    fn visit_for_head(&mut self, head: &ForHead) -> Result<(), JsError> {
+        match head {
+            ForHead::Var(_, decls) => self.visit_declarators(*decls),
+            ForHead::Expr(expr) => self.visit_expr(*expr, true),
+        }
+    }
+
+    fn visit_declarators(&mut self, decls: Range) -> Result<(), JsError> {
+        for decl in self.arena.declarators(decls) {
+            self.visit_pat_defaults(decl.pat)?;
+            if !decl.init.is_none() {
+                self.visit_expr(decl.init, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_pat_defaults(&mut self, pat: PatId) -> Result<(), JsError> {
+        if pat.is_none() {
+            return Ok(());
+        }
+        let node = self.arena.pat(pat);
+        match &node.kind {
+            PatKind::Ident(_) => Ok(()),
+            PatKind::Array { elems } => {
+                for &elem in self.arena.pat_items(*elems) {
+                    self.visit_pat_defaults(elem)?;
+                }
+                Ok(())
+            }
+            PatKind::Object { props } => {
+                for prop in self.arena.pat_props(*props) {
+                    match prop {
+                        PatProp::KeyValue { key, value } => {
+                            if let PropKey::Computed(expr) = key {
+                                self.visit_expr(*expr, false)?;
+                            }
+                            self.visit_pat_defaults(*value)?;
+                        }
+                        PatProp::Shorthand { init, .. } => {
+                            if !init.is_none() {
+                                self.visit_expr(*init, false)?;
+                            }
+                        }
+                        PatProp::Rest(inner) => self.visit_pat_defaults(*inner)?,
+                    }
+                }
+                Ok(())
+            }
+            PatKind::Default { pat: inner, init } => {
+                self.visit_pat_defaults(*inner)?;
+                self.visit_expr(*init, false)
+            }
+            PatKind::Rest(inner) => self.visit_pat_defaults(*inner),
+        }
+    }
+
+    fn visit_function(&mut self, id: FnId) -> Result<(), JsError> {
+        let func: &FunctionAst = &self.arena.functions[id.0 as usize];
+        let mut params: SmallVec<[Atom; 8]> = SmallVec::new();
+        for &param in self.arena.pat_items(func.params) {
+            collect_pat_names(self.arena, param, &mut params);
+            self.visit_pat_defaults(param)?;
+        }
+        if !func.expr_body.is_none() {
+            return self.visit_expr(func.expr_body, false);
+        }
+        let stmts = self.arena.stmt_items(func.body);
+        check_scope_list(self.arena, stmts, &params, &[])?;
+        for &stmt in stmts {
+            self.visit_stmt(stmt)?;
+        }
+        Ok(())
+    }
+
+    fn visit_class(&mut self, id: ClassId) -> Result<(), JsError> {
+        let class: &ClassAst = &self.arena.classes[id.0 as usize];
+        let mut privates: SmallVec<[Atom; 8]> = SmallVec::new();
+        for elem in self.arena.class_elems(class.elems) {
+            let key = match elem {
+                ClassElementAst::Method { key, .. } | ClassElementAst::Field { key, .. } => *key,
+                ClassElementAst::StaticBlock { .. } => continue,
+            };
+            if let PropKey::Private(atom) = key {
+                privates.push(atom);
+            }
+        }
+        if !class.heritage.is_none() {
+            self.visit_expr(class.heritage, false)?;
+        }
+        self.private_scopes.push(privates);
+        let result = self.visit_class_elements(class.elems);
+        self.private_scopes.pop();
+        result
+    }
+
+    fn visit_class_elements(&mut self, range: Range) -> Result<(), JsError> {
+        for elem in self.arena.class_elems(range) {
+            match elem {
+                ClassElementAst::Method { key, func, .. } => {
+                    if let PropKey::Computed(expr) = key {
+                        self.visit_expr(*expr, false)?;
+                    }
+                    self.visit_function(*func)?;
+                }
+                ClassElementAst::Field { key, value, .. } => {
+                    if let PropKey::Computed(expr) = key {
+                        self.visit_expr(*expr, false)?;
+                    }
+                    if !value.is_none() {
+                        self.visit_expr(*value, false)?;
+                    }
+                }
+                ClassElementAst::StaticBlock { body, .. } => self.visit_stmt_list(*body)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn check_private_declared(&self, atom: Atom, span: Span) -> Result<(), JsError> {
+        let found = self
+            .private_scopes
+            .iter()
+            .any(|scope| scope.contains(&atom));
+        if !found {
+            return Err(JsError::syntax(
+                "Private field must be declared in an enclosing class",
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    fn visit_expr(&mut self, id: ExprId, target: bool) -> Result<(), JsError> {
+        if id.is_none() {
+            return Ok(());
+        }
+        let node = self.arena.expr(id);
+        match &node.kind {
+            ExprKind::Number(_)
+            | ExprKind::BigInt(_)
+            | ExprKind::String(_)
+            | ExprKind::RegExp { .. }
+            | ExprKind::Boolean(_)
+            | ExprKind::Null
+            | ExprKind::This
+            | ExprKind::Super
+            | ExprKind::Identifier(_)
+            | ExprKind::MetaProperty { .. } => Ok(()),
+            ExprKind::PrivateName(atom) => self.check_private_declared(*atom, node.span),
+            ExprKind::Array { elems } => self.visit_array(elems, target),
+            ExprKind::Object { props } => self.visit_object(props, target, node.span),
+            ExprKind::Template { parts } => self.visit_template(*parts),
+            ExprKind::TaggedTemplate { tag, parts } => {
+                self.visit_expr(*tag, false)?;
+                self.visit_template(*parts)
+            }
+            ExprKind::Function(func) | ExprKind::Arrow(func) => self.visit_function(*func),
+            ExprKind::Class(class) => self.visit_class(*class),
+            ExprKind::Unary { arg, .. }
+            | ExprKind::Update { arg, .. }
+            | ExprKind::Await { arg } => self.visit_expr(*arg, false),
+            ExprKind::Spread { arg } => self.visit_expr(*arg, target),
+            ExprKind::Yield { arg, .. } => {
+                if !arg.is_none() {
+                    self.visit_expr(*arg, false)?;
+                }
+                Ok(())
+            }
+            ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+                self.visit_expr(*left, false)?;
+                self.visit_expr(*right, false)
+            }
+            ExprKind::Assign {
+                op,
+                target: lhs,
+                value,
+            } => {
+                let is_assign = *op == super::super::AssignOp::Assign;
+                self.visit_expr(*lhs, is_assign)?;
+                self.visit_expr(*value, false)
+            }
+            ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => {
+                self.visit_expr(*test, false)?;
+                self.visit_expr(*consequent, false)?;
+                self.visit_expr(*alternate, false)
+            }
+            ExprKind::Sequence { items } => {
+                for &item in self.arena.expr_items(*items) {
+                    self.visit_expr(item, false)?;
+                }
+                Ok(())
+            }
+            ExprKind::Member {
+                object, property, ..
+            } => {
+                self.visit_expr(*object, false)?;
+                match property {
+                    MemberProp::Expr(expr) => self.visit_expr(*expr, false),
+                    MemberProp::Private(atom) => self.check_private_declared(*atom, node.span),
+                    MemberProp::Ident(_) => Ok(()),
+                }
+            }
+            ExprKind::Call { callee, args, .. } => {
+                self.visit_expr(*callee, false)?;
+                for &arg in self.arena.expr_items(*args) {
+                    self.visit_expr(arg, false)?;
+                }
+                Ok(())
+            }
+            ExprKind::New { callee, args } => {
+                self.visit_expr(*callee, false)?;
+                for &arg in self.arena.expr_items(*args) {
+                    self.visit_expr(arg, false)?;
+                }
+                Ok(())
+            }
+            ExprKind::ImportCall { args } => {
+                for &arg in self.arena.expr_items(*args) {
+                    self.visit_expr(arg, false)?;
+                }
+                Ok(())
+            }
+            ExprKind::Paren { inner } => self.visit_expr(*inner, false),
+        }
+    }
+
+    fn visit_array(&mut self, elems: &Range, target: bool) -> Result<(), JsError> {
+        for elem in self.arena.array_elems(*elems) {
+            if let ArrayElem::Expr(id) = elem {
+                self.visit_expr(*id, target)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_object(&mut self, props: &Range, target: bool, span: Span) -> Result<(), JsError> {
+        for &prop_id in self.arena.prop_items(*props) {
+            let prop = &self.arena.props[prop_id.0 as usize];
+            match prop {
+                PropAst::Init { key, value, .. } => {
+                    if let PropKey::Computed(expr) = key {
+                        self.visit_expr(*expr, false)?;
+                    }
+                    self.visit_expr(*value, target)?;
+                }
+                PropAst::Method { key, func, .. } => {
+                    if target {
+                        return Err(JsError::syntax(
+                            "Invalid destructuring assignment target",
+                            span,
+                        ));
+                    }
+                    if let PropKey::Computed(expr) = key {
+                        self.visit_expr(*expr, false)?;
+                    }
+                    self.visit_function(*func)?;
+                }
+                PropAst::Spread { arg } => self.visit_expr(*arg, target)?,
+                PropAst::CoverInitialized { init, .. } => {
+                    if !target {
+                        return Err(JsError::syntax(
+                            "Invalid shorthand property initializer",
+                            span,
+                        ));
+                    }
+                    self.visit_expr(*init, false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_template(&mut self, parts: Range) -> Result<(), JsError> {
+        for part in self.arena.template_parts(parts) {
+            if let TemplatePart::Expr(expr) = part {
+                self.visit_expr(*expr, false)?;
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,111 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! ES2025 syntax coverage, cover grammar, early errors, and depth controls.
+
+use super::super::ast::{ExprKind, StmtKind};
+use super::{parse_err, parse_ok, parse_program};
+
+#[test]
+fn arrow_functions_and_cover_grammar() {
+    for source in [
+        "const f = x => x + 1;",
+        "const f = (x, y) => x + y;",
+        "const f = (a, b = 1, ...c) => c;",
+        "const f = ({ a, b = 2 }, [c, ...d]) => a;",
+        "const f = (a = 1, b = 2) => ({ a, b });",
+        "const f = () => {};",
+        "const f = async () => await 1;",
+        "const f = async x => await x;",
+        "const f = async (a, b = 1) => a + b;",
+        "const f = (a,) => a;",
+        "const f = async (a,) => a;",
+        "const f = x => y => x + y;",
+        "const f = ({ a = 1 }) => a;",
+        "const f = ([a = 1]) => a;",
+        "async function f() { const g = () => await; }",
+        "function* g() { const f = () => yield; }",
+        "const f = (await) => await;",
+    ] {
+        parse_ok(source);
+    }
+    for source in [
+        "(a, a) => a;",
+        "(a = 1) => { \"use strict\"; };",
+        "async (await) => 1;",
+        "function* g() { const f = (yield) => 1; }",
+        "async function f() { const g = () => await 1; }",
+        "function* g() { const f = () => yield 1; }",
+        "x\n=> x;",
+        "const f = ((a)) => a;",
+        "async function f() { (x = await 1) => x; }",
+    ] {
+        parse_err(source);
+    }
+    let (program, atoms) = parse_program("async x => await x", false).expect("arrow");
+    let stmt = program.statements()[0];
+    let expr = match &program.arena.stmt(stmt).kind {
+        StmtKind::Expr { expr } => *expr,
+        _ => panic!("expected expr"),
+    };
+    assert!(matches!(program.arena.expr(expr).kind, ExprKind::Arrow(_)));
+    let _ = atoms;
+}
+
+#[test]
+fn destructuring_and_assignment_targets() {
+    for source in [
+        "({ a, b } = obj);",
+        "[a, ...b] = arr;",
+        "({ a = 1, b: { c = 2 } = {} } = obj);",
+        "[a = 1] = arr;",
+        "({ ...rest } = obj);",
+        "for ({ a = 1 } of [{}]) {}",
+        "for ({ a = 1 } in obj) {}",
+        "(a?.b).c = 1;",
+        "(a) = 1;",
+        "(a.b) = 1;",
+        "([a = 1]);",
+        "let { a, a: b } = obj;",
+        "var { a, a } = obj;",
+        "let [first = 10, second = 20, ...tail] = arr;",
+        "var { a, a } = function f() { return o; }();",
+    ] {
+        parse_ok(source);
+    }
+    for source in [
+        "({ a }) = o;",
+        "1 = 2;",
+        "a + b = 1;",
+        "a?.b = 1;",
+        "a?.b.c = 1;",
+        "a?.() = 1;",
+        "[...a, b] = c;",
+        "({ a() {} } = o);",
+        "({ a = 1 });",
+        "let { a, a } = o;",
+        "for (a + b of c) {}",
+        "for (a?.b in c) {}",
+        "for (var a, b of c) {}",
+        "for (var a = 1 of c) {}",
+        "for (const a = 1 in c) {}",
+    ] {
+        parse_err(source);
+    }
+}
+
+#[test]
+fn optional_chaining_and_member_forms() {
+    parse_ok("a?.b?.[c]?.(d);");
+    parse_ok("a?.b?.c;");
+    parse_ok("delete a?.b;");
+    parse_ok("a?.b\ng?.h;");
+    parse_err("a?.b`tag`;");
+    parse_err("super?.x;");
+    parse_err("new a?.b();");
+    parse_ok("new a.b();");
+    parse_ok("new new Foo()();");
+    parse_ok("function f() { new.target; }");
+    parse_err("new.target;");
+}

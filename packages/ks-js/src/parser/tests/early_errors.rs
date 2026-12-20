@@ -1,0 +1,193 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Early errors and parser depth/stack-overflow negative controls.
+
+use super::{parse_err, parse_ok, parse_ok_strict, parse_program};
+
+#[test]
+fn duplicate_lexical_bindings_and_var_conflicts() {
+    for source in [
+        "let x; let x;",
+        "let x; var x;",
+        "var x; let x;",
+        "const a = 1, a = 2;",
+        "class C {} let C;",
+        "{ let x; var x; }",
+        "{ let x; { var x; } }",
+        "function f(a) { let a; }",
+        "function f() { let x; { var x; } }",
+        "try {} catch (e) { let e; }",
+        "try {} catch ({ a, a }) {}",
+        "switch (x) { case 1: let a; case 2: let a; }",
+        "for (let x = 0; x < 1; x++) { var x; }",
+        "for (const x of y) { var x; }",
+        "let let = 1;",
+        "const let = 1;",
+        "for (let let of y) {}",
+    ] {
+        parse_err(source);
+    }
+    for source in [
+        "var a, a;",
+        "function f(a) { var a; }",
+        "{ let x; } var x;",
+        "function f(a) { { let a; } }",
+        "{ function f() {} function f() {} }",
+        "function f() { let x; } function g() { let x; }",
+        "try {} catch (e) { var e; }",
+        "for (let x = 0; x < 1; x++) {}",
+        "let x; { let x; }",
+    ] {
+        parse_ok(source);
+    }
+}
+
+#[test]
+fn strict_mode_parameters_and_bindings() {
+    for source in [
+        "function f(a, a) { \"use strict\"; }",
+        "function f(a = 1, a) {}",
+        "function f(a = 1) { \"use strict\"; }",
+        "function f({ a, a }) {}",
+        "(a, a) => a;",
+        "async function f(a, a) {}",
+        "\"use strict\"; function f(eval) {}",
+        "\"use strict\"; function f(arguments) {}",
+        "\"use strict\"; var eval;",
+        "\"use strict\"; let yield;",
+        "\"use strict\"; var static;",
+        "\"use strict\"; with (x) {}",
+    ] {
+        parse_err(source);
+    }
+    for source in [
+        "function f(a, a) {}",
+        "function f(a) { \"use strict\"; }",
+        "var eval;",
+        "var yield;",
+        "function f(let) {}",
+        "async function f() { await 1; }",
+        "function* g() { yield 1; yield* x; }",
+        "class C { m() { var await; } }",
+    ] {
+        parse_ok(source);
+    }
+    parse_ok_strict("\"use strict\"; function f(a) { return a; }");
+    assert!(parse_program("\"use strict\"; var eval;", false).is_err());
+    assert!(parse_program("function f(eval) { \"use strict\"; }", false).is_err());
+}
+
+#[test]
+fn duplicate_proto_and_object_properties() {
+    for source in [
+        "({ __proto__: 1, __proto__: 2 });",
+        "({ __proto__: 1, \"__proto__\": 2 });",
+        "({ \"__proto__\": 1, __proto__: 2 });",
+        "({ __proto__: 1, __proto__: 2 } = o);",
+    ] {
+        parse_err(source);
+    }
+    for source in [
+        "({ __proto__: 1, [\"__proto__\"]: 2 });",
+        "({ __proto__: 1, __proto__() {} });",
+        "({ __proto__, __proto__ });",
+        "({ __proto__: 1, m() {} });",
+        "({ get x() {}, set x(v) {} });",
+    ] {
+        parse_ok(source);
+    }
+}
+
+#[test]
+fn await_and_yield_contexts() {
+    for source in [
+        "function f() { await 1; }",
+        "function f() { yield 1; }",
+        "async function f(await) {}",
+        "function* g(yield) {}",
+        "async function f() { await; }",
+        "\"use strict\"; var yield = 1;",
+        "async () => { await; }",
+        "async () => { await await; }",
+    ] {
+        parse_err(source);
+    }
+    for source in [
+        "async function f() { await 1; }",
+        "function* g() { const x = yield 1; yield* x; }",
+        "function f() { var await = 1; }",
+        "function f() { var yield = 1; }",
+        "function f() { return; }",
+        "async function f() { await x; }",
+        "async () => await x;",
+    ] {
+        parse_ok(source);
+    }
+}
+
+#[test]
+fn break_continue_and_labels() {
+    for source in [
+        "break;",
+        "continue;",
+        "break missing;",
+        "continue missing;",
+        "while (1) { continue; } switch (x) { case 1: continue; }",
+        "label: { continue label; }",
+        "a: { a: while (1) {} }",
+        "function f() { break; }",
+        "label: { break label; } break label;",
+    ] {
+        parse_err(source);
+    }
+    for source in [
+        "while (1) break;",
+        "do { continue; } while (0);",
+        "for (;;) break;",
+        "switch (x) { case 1: break; default: break; }",
+        "label: while (1) { continue label; break label; }",
+        "outer: inner: for (;;) { break outer; continue outer; }",
+        "label: { break label; }",
+        "label: while (1) {} label: while (1) {}",
+        "while (1) { function f() { return; } }",
+    ] {
+        parse_ok(source);
+    }
+}
+
+#[test]
+fn deep_nesting_returns_syntax_error_without_overflow() {
+    let parens = format!("{}1{}", "(".repeat(1000), ")".repeat(1000));
+    assert!(parse_program(&parens, false).is_err());
+    let braces = format!("{}1{}", "{{".repeat(500), "}}".repeat(500));
+    assert!(parse_program(&braces, false).is_err());
+    let brackets = format!("{}1{}", "[".repeat(1000), "]".repeat(1000));
+    assert!(parse_program(&brackets, false).is_err());
+    let unary = format!("{}1", "!".repeat(1000));
+    assert!(parse_program(&unary, false).is_err());
+    let calls = format!("{}1{}", "f(".repeat(1000), ")".repeat(1000));
+    assert!(parse_program(&calls, false).is_err());
+    let ok = format!("{}1{}", "(".repeat(20), ")".repeat(20));
+    parse_ok(&ok);
+}
+
+#[test]
+fn asm_script_goals_and_statement_contexts() {
+    parse_ok("let x = 1; let;");
+    parse_err("if (x) let y = 1;");
+    parse_err("if (x) const y = 1;");
+    parse_err("if (x) class C {}");
+    parse_err("\"use strict\"; if (x) function f() {}");
+    parse_ok("if (x) var y = 1;");
+    parse_ok("if (x) function f() {}");
+    parse_ok("if (x) y = 1;");
+    parse_ok("while (x) { let y = 1; }");
+    parse_err("return 1;");
+    parse_err("throw\n1;");
+    parse_ok("throw 1;");
+    parse_ok("throw x;\ny;");
+    parse_ok("function f() { return\n1; }");
+    parse_err("function f() { 'use strict'; with (x) {} }");
+}

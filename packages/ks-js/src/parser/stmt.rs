@@ -1,0 +1,539 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Statement parsing, blocks, control flow, labels, and ASI.
+
+mod decl;
+
+pub(crate) use decl::{FunctionMode, MethodOptions, ParamArity};
+
+use smallvec::SmallVec;
+
+use super::ast::{CatchClause, ExprId, ExprKind, StmtId, StmtKind, VarKind};
+use super::lexer::{Kw, Punct, TokenKind};
+use super::{Parser, Token};
+use crate::atom::Atom;
+use crate::error::{JsError, Span};
+
+impl Parser<'_> {
+    pub(crate) fn parse_statement_list(
+        &mut self,
+        stop_at_brace: bool,
+    ) -> Result<(SmallVec<[StmtId; 8]>, bool), JsError> {
+        let mut stmts: SmallVec<[StmtId; 8]> = SmallVec::new();
+        let mut in_prologue = true;
+        let mut had_use_strict = false;
+        loop {
+            if self.at_eof() || (stop_at_brace && self.at_punct(Punct::RBrace)) {
+                break;
+            }
+            let directive_candidate = in_prologue && self.current_is_string_token();
+            let dir_span = self.cur.span;
+            let raw_use_strict = directive_candidate && self.raw_is_use_strict(dir_span);
+            let stmt = self.parse_statement(false)?;
+            if directive_candidate && self.is_directive_stmt(stmt, dir_span) {
+                if raw_use_strict {
+                    self.strict = true;
+                    had_use_strict = true;
+                }
+            } else {
+                in_prologue = false;
+            }
+            stmts.push(stmt);
+        }
+        self.check_direct_lexical_conflicts(&stmts)?;
+        Ok((stmts, had_use_strict))
+    }
+
+    fn raw_is_use_strict(&self, span: Span) -> bool {
+        let raw = self.slice(span);
+        raw == "\"use strict\"" || raw == "'use strict'"
+    }
+
+    fn is_directive_stmt(&self, stmt: StmtId, dir_span: Span) -> bool {
+        match &self.arena.stmt(stmt).kind {
+            StmtKind::Expr { expr } => {
+                let node = self.arena.expr(*expr);
+                matches!(node.kind, ExprKind::String(_)) && node.span == dir_span
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn parse_statement(&mut self, single_position: bool) -> Result<StmtId, JsError> {
+        self.push_depth(self.cur.span)?;
+        let res = self.parse_statement_inner(single_position);
+        self.pop_depth();
+        res
+    }
+
+    fn parse_statement_inner(&mut self, single_position: bool) -> Result<StmtId, JsError> {
+        let start = self.cur.span.start;
+        match self.cur.kind {
+            TokenKind::Punct(Punct::LBrace) => self.parse_block_statement(),
+            TokenKind::Punct(Punct::Semicolon) => {
+                let token = self.bump()?;
+                Ok(self.arena.empty_stmt(token.span))
+            }
+            TokenKind::Keyword(Kw::Var) => self.parse_var_statement(VarKind::Var),
+            TokenKind::Keyword(Kw::Const) => {
+                if single_position {
+                    return Err(JsError::syntax(
+                        "Lexical declaration cannot appear in a single-statement context",
+                        self.cur.span,
+                    ));
+                }
+                self.parse_var_statement(VarKind::Const)
+            }
+            TokenKind::Keyword(Kw::Function) => {
+                self.parse_function_declaration(start, false, single_position)
+            }
+            TokenKind::Keyword(Kw::Class) => {
+                if single_position {
+                    return Err(JsError::syntax(
+                        "Class declaration cannot appear in a single-statement context",
+                        self.cur.span,
+                    ));
+                }
+                self.parse_class_declaration_statement()
+            }
+            TokenKind::Keyword(Kw::If) => self.parse_if_statement(),
+            TokenKind::Keyword(Kw::For) => self.parse_for_statement(),
+            TokenKind::Keyword(Kw::While) => self.parse_while_statement(),
+            TokenKind::Keyword(Kw::Do) => self.parse_do_while_statement(),
+            TokenKind::Keyword(Kw::Switch) => self.parse_switch_statement(),
+            TokenKind::Keyword(Kw::Try) => self.parse_try_statement(),
+            TokenKind::Keyword(Kw::Throw) => self.parse_throw_statement(),
+            TokenKind::Keyword(Kw::Return) => self.parse_return_statement(),
+            TokenKind::Keyword(Kw::Break) => self.parse_break_or_continue(true),
+            TokenKind::Keyword(Kw::Continue) => self.parse_break_or_continue(false),
+            TokenKind::Keyword(Kw::With) => self.parse_with_statement(),
+            TokenKind::Keyword(Kw::Debugger) => {
+                let token = self.bump()?;
+                self.expect_semicolon()?;
+                Ok(self.arena.push_stmt(
+                    StmtKind::Debugger,
+                    Span::new(token.span.start, self.prev_end),
+                ))
+            }
+            TokenKind::Keyword(Kw::Import) => self.parse_import_statement_or_expression(),
+            TokenKind::Keyword(Kw::Export) => {
+                Err(JsError::syntax("Unexpected token 'export'", self.cur.span))
+            }
+            TokenKind::Ident { .. } => self.parse_ident_statement(start, single_position),
+            _ => self.parse_expression_statement(),
+        }
+    }
+
+    fn parse_ident_statement(
+        &mut self,
+        start: u32,
+        single_position: bool,
+    ) -> Result<StmtId, JsError> {
+        if self.at_contextual("let") && self.let_starts_declaration()? {
+            if single_position {
+                return Err(JsError::syntax(
+                    "Lexical declaration cannot appear in a single-statement context",
+                    self.cur.span,
+                ));
+            }
+            return self.parse_var_statement(VarKind::Let);
+        }
+        let next = self.peek()?;
+        if matches!(next.kind, TokenKind::Keyword(Kw::Function))
+            && !next.line_terminator_before
+            && self.at_contextual("async")
+        {
+            return self.parse_function_declaration(start, true, single_position);
+        }
+        if matches!(next.kind, TokenKind::Punct(Punct::Colon)) {
+            return self.parse_labeled_statement(start, single_position);
+        }
+        self.parse_expression_statement()
+    }
+
+    fn parse_import_statement_or_expression(&mut self) -> Result<StmtId, JsError> {
+        let next = self.peek()?;
+        if matches!(
+            next.kind,
+            TokenKind::Punct(Punct::LParen) | TokenKind::Punct(Punct::Dot)
+        ) {
+            return self.parse_expression_statement();
+        }
+        Err(JsError::syntax("Unexpected token 'import'", self.cur.span))
+    }
+
+    fn parse_expression_statement(&mut self) -> Result<StmtId, JsError> {
+        let expr = self.parse_expression()?;
+        let start = self.arena.expr(expr).span.start;
+        self.expect_semicolon()?;
+        Ok(self.arena.stmt_expr(expr, Span::new(start, self.prev_end)))
+    }
+
+    pub(crate) fn parse_block_statement(&mut self) -> Result<StmtId, JsError> {
+        let start = self.expect_punct(Punct::LBrace)?.start;
+        let (stmts, _) = self.parse_statement_list(true)?;
+        let end = self.expect_punct(Punct::RBrace)?.end;
+        let range = self.arena.append_stmts(&stmts);
+        Ok(self
+            .arena
+            .push_stmt(StmtKind::Block { body: range }, Span::new(start, end)))
+    }
+
+    fn parse_if_statement(&mut self) -> Result<StmtId, JsError> {
+        let start = self.expect_kw(Kw::If)?.start;
+        self.expect_punct(Punct::LParen)?;
+        let test = self.parse_expression()?;
+        self.expect_punct(Punct::RParen)?;
+        let consequent = self.parse_statement(true)?;
+        let alternate = if self.eat_kw(Kw::Else)? {
+            self.parse_statement(true)?
+        } else {
+            StmtId::NONE
+        };
+        let end = if alternate.is_none() {
+            self.arena.stmt(consequent).span.end
+        } else {
+            self.arena.stmt(alternate).span.end
+        };
+        Ok(self.arena.push_stmt(
+            StmtKind::If {
+                test,
+                consequent,
+                alternate,
+            },
+            Span::new(start, end),
+        ))
+    }
+
+    fn parse_while_statement(&mut self) -> Result<StmtId, JsError> {
+        let start = self.expect_kw(Kw::While)?.start;
+        self.expect_punct(Punct::LParen)?;
+        let test = self.parse_expression()?;
+        self.expect_punct(Punct::RParen)?;
+        let body = self.parse_loop_body()?;
+        let end = self.arena.stmt(body).span.end;
+        Ok(self
+            .arena
+            .push_stmt(StmtKind::While { test, body }, Span::new(start, end)))
+    }
+
+    fn parse_do_while_statement(&mut self) -> Result<StmtId, JsError> {
+        let start = self.expect_kw(Kw::Do)?.start;
+        let body = self.parse_loop_body()?;
+        self.expect_kw(Kw::While)?;
+        self.expect_punct(Punct::LParen)?;
+        let test = self.parse_expression()?;
+        let end = self.expect_punct(Punct::RParen)?.end;
+        let _ = self.eat_punct(Punct::Semicolon)?;
+        Ok(self
+            .arena
+            .push_stmt(StmtKind::DoWhile { body, test }, Span::new(start, end)))
+    }
+
+    fn parse_loop_body(&mut self) -> Result<StmtId, JsError> {
+        self.ctx.in_loop += 1;
+        let res = self.parse_statement(true);
+        self.ctx.in_loop -= 1;
+        res
+    }
+
+    fn parse_switch_statement(&mut self) -> Result<StmtId, JsError> {
+        let start = self.expect_kw(Kw::Switch)?.start;
+        self.expect_punct(Punct::LParen)?;
+        let discriminant = self.parse_expression()?;
+        self.expect_punct(Punct::RParen)?;
+        self.expect_punct(Punct::LBrace)?;
+        let cases = self.parse_switch_cases()?;
+        let end = self.expect_punct(Punct::RBrace)?.end;
+        let range = self.arena.append_cases(cases);
+        Ok(self.arena.push_stmt(
+            StmtKind::Switch {
+                discriminant,
+                cases: range,
+            },
+            Span::new(start, end),
+        ))
+    }
+
+    fn parse_switch_cases(&mut self) -> Result<Vec<super::ast::SwitchCase>, JsError> {
+        let mut cases: Vec<super::ast::SwitchCase> = Vec::new();
+        let mut has_default = false;
+        self.ctx.in_switch += 1;
+        let result = self.parse_switch_cases_inner(&mut cases, &mut has_default);
+        self.ctx.in_switch -= 1;
+        result?;
+        Ok(cases)
+    }
+
+    fn parse_switch_cases_inner(
+        &mut self,
+        cases: &mut Vec<super::ast::SwitchCase>,
+        has_default: &mut bool,
+    ) -> Result<(), JsError> {
+        while !self.at_punct(Punct::RBrace) {
+            if self.at_eof() {
+                return Err(JsError::syntax("Unexpected end of input", self.cur.span));
+            }
+            let test = if self.eat_kw(Kw::Case)? {
+                let expr = self.parse_expression()?;
+                self.expect_punct(Punct::Colon)?;
+                expr
+            } else if self.at_kw(Kw::Default) {
+                if *has_default {
+                    return Err(JsError::syntax(
+                        "More than one default clause in switch statement",
+                        self.cur.span,
+                    ));
+                }
+                self.bump()?;
+                self.expect_punct(Punct::Colon)?;
+                *has_default = true;
+                ExprId::NONE
+            } else {
+                return Err(JsError::syntax(
+                    "Expected 'case' or 'default'",
+                    self.cur.span,
+                ));
+            };
+            let mut consequent: SmallVec<[StmtId; 4]> = SmallVec::new();
+            while !self.at_punct(Punct::RBrace)
+                && !self.at_kw(Kw::Case)
+                && !self.at_kw(Kw::Default)
+                && !self.at_eof()
+            {
+                consequent.push(self.parse_statement(false)?);
+            }
+            let range = self.arena.append_stmts(&consequent);
+            cases.push(super::ast::SwitchCase {
+                test,
+                consequent: range,
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_try_statement(&mut self) -> Result<StmtId, JsError> {
+        let start = self.expect_kw(Kw::Try)?.start;
+        let block = self.parse_block_statement()?;
+        let handler = self.parse_catch_clause()?;
+        let finalizer = if self.eat_kw(Kw::Finally)? {
+            self.parse_block_statement()?
+        } else {
+            StmtId::NONE
+        };
+        if handler.is_none() && finalizer.is_none() {
+            return Err(JsError::syntax(
+                "Missing catch or finally after try",
+                self.cur.span,
+            ));
+        }
+        let end = if finalizer.is_none() {
+            self.arena.stmt(block).span.end
+        } else {
+            self.arena.stmt(finalizer).span.end
+        };
+        Ok(self.arena.push_stmt(
+            StmtKind::Try {
+                block,
+                handler,
+                finalizer,
+            },
+            Span::new(start, end),
+        ))
+    }
+
+    fn parse_catch_clause(&mut self) -> Result<Option<CatchClause>, JsError> {
+        if !self.at_kw(Kw::Catch) {
+            return Ok(None);
+        }
+        let catch_tok = self.bump()?;
+        let param = if self.eat_punct(Punct::LParen)? {
+            let pat = self.parse_binding_pattern(false)?;
+            self.expect_punct(Punct::RParen)?;
+            pat
+        } else {
+            super::ast::PatId::NONE
+        };
+        let body = self.parse_block_statement()?;
+        let end = self.arena.stmt(body).span.end;
+        Ok(Some(CatchClause {
+            param,
+            body,
+            span: Span::new(catch_tok.span.start, end),
+        }))
+    }
+
+    fn parse_throw_statement(&mut self) -> Result<StmtId, JsError> {
+        let start = self.expect_kw(Kw::Throw)?.start;
+        if self.cur.line_terminator_before {
+            return Err(JsError::syntax(
+                "Illegal newline after throw",
+                self.cur.span,
+            ));
+        }
+        let arg = self.parse_expression()?;
+        self.expect_semicolon()?;
+        Ok(self
+            .arena
+            .push_stmt(StmtKind::Throw { arg }, Span::new(start, self.prev_end)))
+    }
+
+    fn parse_return_statement(&mut self) -> Result<StmtId, JsError> {
+        if !self.ctx.allow_return {
+            return Err(JsError::syntax("Illegal return statement", self.cur.span));
+        }
+        let start = self.expect_kw(Kw::Return)?.start;
+        let arg = if self.cur.line_terminator_before || !self.token_starts_expression() {
+            ExprId::NONE
+        } else {
+            self.parse_expression()?
+        };
+        self.expect_semicolon()?;
+        Ok(self
+            .arena
+            .push_stmt(StmtKind::Return { arg }, Span::new(start, self.prev_end)))
+    }
+
+    fn parse_break_or_continue(&mut self, is_break: bool) -> Result<StmtId, JsError> {
+        let start = if is_break {
+            self.expect_kw(Kw::Break)?.start
+        } else {
+            self.expect_kw(Kw::Continue)?.start
+        };
+        let label = self.parse_optional_label()?;
+        self.validate_jump_target(is_break, label)?;
+        self.expect_semicolon()?;
+        let span = Span::new(start, self.prev_end);
+        if is_break {
+            Ok(self.arena.push_stmt(StmtKind::Break { label }, span))
+        } else {
+            Ok(self.arena.push_stmt(StmtKind::Continue { label }, span))
+        }
+    }
+
+    fn parse_optional_label(&mut self) -> Result<Option<Atom>, JsError> {
+        if self.cur.line_terminator_before || !self.at_ident() {
+            return Ok(None);
+        }
+        let token = self.cur.clone();
+        let has_escape = match token.kind {
+            TokenKind::Ident { has_escape } => has_escape,
+            _ => false,
+        };
+        self.bump()?;
+        let atom = self.intern_ident_span(token.span, has_escape)?;
+        self.check_identifier_reference(atom, token.span)?;
+        Ok(Some(atom))
+    }
+
+    fn validate_jump_target(&self, is_break: bool, label: Option<Atom>) -> Result<(), JsError> {
+        if let Some(atom) = label {
+            let found = self.labels.iter().rev().find(|(name, _)| *name == atom);
+            let Some((_, is_iteration)) = found else {
+                return Err(JsError::syntax("Undefined label", self.cur.span));
+            };
+            if !is_break && !is_iteration {
+                return Err(JsError::syntax(
+                    "Continue label must denote an iteration statement",
+                    self.cur.span,
+                ));
+            }
+            return Ok(());
+        }
+        if is_break {
+            if self.ctx.in_loop == 0 && self.ctx.in_switch == 0 {
+                return Err(JsError::syntax("Illegal break statement", self.cur.span));
+            }
+            return Ok(());
+        }
+        if self.ctx.in_loop == 0 {
+            return Err(JsError::syntax("Illegal continue statement", self.cur.span));
+        }
+        Ok(())
+    }
+
+    fn parse_with_statement(&mut self) -> Result<StmtId, JsError> {
+        if self.strict {
+            return Err(JsError::syntax(
+                "Strict mode code may not include a with statement",
+                self.cur.span,
+            ));
+        }
+        let start = self.expect_kw(Kw::With)?.start;
+        self.expect_punct(Punct::LParen)?;
+        let object = self.parse_expression()?;
+        self.expect_punct(Punct::RParen)?;
+        let body = self.parse_statement(true)?;
+        let end = self.arena.stmt(body).span.end;
+        Ok(self
+            .arena
+            .push_stmt(StmtKind::With { object, body }, Span::new(start, end)))
+    }
+
+    fn parse_labeled_statement(
+        &mut self,
+        start: u32,
+        single_position: bool,
+    ) -> Result<StmtId, JsError> {
+        let token = self.cur.clone();
+        let has_escape = match token.kind {
+            TokenKind::Ident { has_escape } => has_escape,
+            _ => false,
+        };
+        self.bump()?;
+        let atom = self.intern_ident_span(token.span, has_escape)?;
+        self.check_identifier_reference(atom, token.span)?;
+        if self.labels.iter().any(|(name, _)| *name == atom) {
+            return Err(JsError::syntax(
+                "Label has already been declared",
+                token.span,
+            ));
+        }
+        self.expect_punct(Punct::Colon)?;
+        let is_iteration = self.lookahead_is_iteration_body()?;
+        let _ = single_position;
+        self.labels.push((atom, is_iteration));
+        let res = self.parse_statement(true);
+        self.labels.pop();
+        let body = res?;
+        let end = self.arena.stmt(body).span.end;
+        Ok(self.arena.push_stmt(
+            StmtKind::Labeled { label: atom, body },
+            Span::new(start, end),
+        ))
+    }
+
+    fn lookahead_is_iteration_body(&mut self) -> Result<bool, JsError> {
+        let state = self.lexer.state();
+        let mut token = self.cur.clone();
+        let result = self.lookahead_iteration_tokens(&mut token);
+        self.lexer.restore(state);
+        result
+    }
+
+    fn lookahead_iteration_tokens(&mut self, token: &mut Token) -> Result<bool, JsError> {
+        loop {
+            match token.kind {
+                TokenKind::Keyword(Kw::For | Kw::While | Kw::Do) => return Ok(true),
+                TokenKind::Ident { .. } => {
+                    let next = self.lexer.next_token()?;
+                    if !matches!(next.kind, TokenKind::Punct(Punct::Colon)) {
+                        return Ok(false);
+                    }
+                    *token = self.lexer.next_token()?;
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    pub(crate) fn let_starts_declaration(&mut self) -> Result<bool, JsError> {
+        let next = self.peek()?;
+        Ok(matches!(
+            next.kind,
+            TokenKind::Ident { .. } | TokenKind::Punct(Punct::LBracket | Punct::LBrace)
+        ))
+    }
+}
