@@ -51,10 +51,13 @@ pub(crate) fn complete_descriptor(mut desc: PropDesc) -> PropDesc {
     desc
 }
 fn require_object(value: Value) -> R<Value> {
-    if value.is_object() {
-        return Ok(value);
-    }
-    Err(type_error("target is not an object"))
+    object_id(value)?;
+    Ok(value)
+}
+fn object_id(value: Value) -> R<ObjectId> {
+    value
+        .as_object()
+        .ok_or_else(|| type_error("target is not an object"))
 }
 pub(crate) fn atom_text_is(vm: &Vm, atom: Atom, name: &str) -> bool {
     vm.atoms.resolve(atom).is_some_and(|text| text == name)
@@ -130,6 +133,32 @@ fn dense_element(vm: &Vm, header: ObjHeader, index: u32) -> Option<Value> {
     let value = vm.heap.elements.get_elem(elements, index)?;
     (!value.is_empty()).then_some(value)
 }
+fn synthetic_own_descriptor(vm: &mut Vm, header: ObjHeader, atom: Atom) -> Option<PropDesc> {
+    if header.kind == ObjectKind::RegExp && atom_text_is(vm, atom, "lastIndex") {
+        return Some(PropDesc::data(Value::from_i32(0), true, false, false));
+    }
+    let is_length = atom_text_is(vm, atom, "length");
+    let is_name = atom_text_is(vm, atom, "name");
+    if header.kind != ObjectKind::Closure || !(is_length || is_name) {
+        return None;
+    }
+    let body = vm
+        .heap
+        .closures
+        .get_raw(header.payload as u32)
+        .and_then(|data| data.chunk)
+        .and_then(|chunk| vm.chunks.get(chunk))
+        .and_then(|entry| entry.as_resident());
+    if is_length {
+        let length = body.map_or(0, |body| i32::from(body.param_count));
+        return Some(PropDesc::data(Value::from_i32(length), false, false, true));
+    }
+    let name = body
+        .and_then(|body| vm.atoms.resolve(body.name))
+        .unwrap_or("")
+        .to_owned();
+    Some(PropDesc::data(sval(vm, &name), false, false, true))
+}
 pub(crate) fn ordinary_own_descriptor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -161,7 +190,7 @@ pub(crate) fn ordinary_own_descriptor(
             .and_then(|dict| dict.get(atom))
             .copied()
         else {
-            return Ok(None);
+            return Ok(synthetic_own_descriptor(vm, header, atom));
         };
         let flags = entry.flags;
         let enumerable = flags.contains(PropertyFlags::ENUMERABLE);
@@ -185,7 +214,7 @@ pub(crate) fn ordinary_own_descriptor(
         return Ok(None);
     }
     let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) else {
-        return Ok(None);
+        return Ok(synthetic_own_descriptor(vm, header, atom));
     };
     let value = read_slot(vm, id, header, slot.offset);
     let enumerable = slot.flags.contains(PropertyFlags::ENUMERABLE);
@@ -203,9 +232,7 @@ pub(crate) fn object_get_own_descriptor(
     target: Value,
     atom: Atom,
 ) -> R<Option<PropDesc>> {
-    let Some(id) = target.as_object() else {
-        return Err(type_error("target is not an object"));
-    };
+    let id = object_id(target)?;
     if is_proxy(vm, id) {
         return proxy::proxy_get_own_property_descriptor(vm, host, id, atom);
     }
@@ -218,9 +245,7 @@ pub(crate) fn object_get(
     atom: Atom,
     receiver: Value,
 ) -> R<Value> {
-    let Some(id) = target.as_object() else {
-        return Err(type_error("target is not an object"));
-    };
+    let id = object_id(target)?;
     with_roots(vm, |vm| {
         vm.root_temp(target);
         vm.root_temp(receiver);
@@ -250,9 +275,7 @@ pub(crate) fn object_has(
     target: Value,
     atom: Atom,
 ) -> R<bool> {
-    let Some(id) = target.as_object() else {
-        return Err(type_error("target is not an object"));
-    };
+    let id = object_id(target)?;
     let mut current = Some(id);
     while let Some(obj) = current {
         if is_proxy(vm, obj) {
@@ -274,6 +297,10 @@ fn delete_dense(vm: &mut Vm, id: ObjectId, index: u32) -> bool {
         return false;
     };
     let changed = kind.get(index).is_some();
+    if !changed {
+        return false;
+    }
+    kind.promote_to_values();
     match kind {
         ElementsKind::PackedValues(data) => {
             if let Some(slot) = data.get_mut(index as usize) {
@@ -285,7 +312,7 @@ fn delete_dense(vm: &mut Vm, id: ObjectId, index: u32) -> bool {
         }
         _ => {}
     }
-    changed
+    true
 }
 pub(crate) fn object_delete(
     vm: &mut Vm,
@@ -293,11 +320,14 @@ pub(crate) fn object_delete(
     target: Value,
     atom: Atom,
 ) -> R<bool> {
-    let Some(id) = target.as_object() else {
-        return Err(type_error("target is not an object"));
-    };
+    let id = object_id(target)?;
     if is_proxy(vm, id) {
         return proxy::proxy_delete_property(vm, host, id, atom);
+    }
+    if let Some(desc) = ordinary_own_descriptor(vm, host, id, atom)?
+        && !desc.configurable.unwrap_or(false)
+    {
+        return Ok(false);
     }
     if let Some(index) = atom_index(vm, atom)
         && delete_dense(vm, id, index)
@@ -367,6 +397,10 @@ fn ordinary_define_own(
             return Ok(false);
         }
         let merged = merge_descriptor(current, desc);
+        if vm.heap.header(id).kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
+            let value = merged.value.unwrap_or(Value::UNDEFINED);
+            return set_property(vm, host, Value::from_object(id), atom, value, false);
+        }
         write_descriptor(vm, id, atom, &merged)?;
         return Ok(true);
     }
@@ -384,9 +418,7 @@ pub(crate) fn object_define_own(
     atom: Atom,
     desc: &PropDesc,
 ) -> R<bool> {
-    let Some(id) = target.as_object() else {
-        return Err(type_error("target is not an object"));
-    };
+    let id = object_id(target)?;
     if is_proxy(vm, id) {
         return proxy::proxy_define_own_property(vm, host, id, atom, desc);
     }
@@ -400,9 +432,7 @@ pub(crate) fn object_set(
     value: Value,
     receiver: Value,
 ) -> R<bool> {
-    let Some(id) = target.as_object() else {
-        return Err(type_error("target is not an object"));
-    };
+    let id = object_id(target)?;
     if is_proxy(vm, id) {
         return proxy::proxy_set(vm, host, id, atom, value, receiver);
     }
@@ -413,6 +443,7 @@ pub(crate) fn object_set(
         vm.root_temp(target);
         vm.root_temp(value);
         vm.root_temp(receiver);
+        let mut writable = true;
         let mut current = Some(id);
         while let Some(obj) = current {
             if is_proxy(vm, obj) {
@@ -430,42 +461,33 @@ pub(crate) fn object_set(
                 let _ = call_function(vm, host, setter, receiver, &[value])?;
                 return Ok(true);
             }
-            if !desc.writable.unwrap_or(false) || !receiver.is_object() {
-                return Ok(false);
-            }
-            let existing = object_get_own_descriptor(vm, host, receiver, atom)?;
-            let result = match existing {
-                None => object_define_own(
-                    vm,
-                    host,
-                    receiver,
-                    atom,
-                    &PropDesc::data(value, true, true, true),
-                )?,
-                Some(desc) if desc_is_accessor(&desc) || !desc.writable.unwrap_or(false) => false,
-                Some(_) => object_define_own(
-                    vm,
-                    host,
-                    receiver,
-                    atom,
-                    &PropDesc {
-                        value: Some(value),
-                        ..PropDesc::default()
-                    },
-                )?,
-            };
-            return Ok(result);
+            writable = desc.writable.unwrap_or(false);
+            break;
         }
-        if !receiver.is_object() {
+        if !writable || !receiver.is_object() {
             return Ok(false);
         }
-        object_define_own(
-            vm,
-            host,
-            receiver,
-            atom,
-            &PropDesc::data(value, true, true, true),
-        )
+        let existing = object_get_own_descriptor(vm, host, receiver, atom)?;
+        match existing {
+            None => object_define_own(
+                vm,
+                host,
+                receiver,
+                atom,
+                &PropDesc::data(value, true, true, true),
+            ),
+            Some(desc) if desc_is_accessor(&desc) || !desc.writable.unwrap_or(false) => Ok(false),
+            Some(_) => object_define_own(
+                vm,
+                host,
+                receiver,
+                atom,
+                &PropDesc {
+                    value: Some(value),
+                    ..PropDesc::default()
+                },
+            ),
+        }
     })
 }
 pub(crate) fn object_own_keys(
@@ -473,9 +495,7 @@ pub(crate) fn object_own_keys(
     host: &mut dyn HostHooks<Vm>,
     target: Value,
 ) -> R<Vec<Value>> {
-    let Some(id) = target.as_object() else {
-        return Err(type_error("target is not an object"));
-    };
+    let id = object_id(target)?;
     if is_proxy(vm, id) {
         return proxy::proxy_own_keys(vm, host, id);
     }
@@ -502,6 +522,8 @@ pub(crate) fn object_own_keys(
             _ => {}
         }
     }
+    let saw_max_index = dense_indices.contains(&u32::MAX);
+    dense_indices.retain(|&index| index != u32::MAX);
     let mut numbered: Vec<(u32, Value)> = Vec::new();
     for index in dense_indices {
         let key = index_to_key(vm, index);
@@ -543,9 +565,13 @@ pub(crate) fn object_own_keys(
             previous = Some(index);
         }
     }
+    let max_in_strings = strings.contains(&vm.atoms.intern("4294967295"));
     for atom in strings {
         let key = atom_key(vm, atom);
         keys.push(key);
+    }
+    if saw_max_index && !max_in_strings {
+        keys.push(sval(vm, "4294967295"));
     }
     for atom in symbols {
         let key = atom_key(vm, atom);
@@ -558,9 +584,7 @@ pub(crate) fn object_get_proto(
     host: &mut dyn HostHooks<Vm>,
     target: Value,
 ) -> R<Option<ObjectId>> {
-    let Some(id) = target.as_object() else {
-        return Err(type_error("target is not an object"));
-    };
+    let id = object_id(target)?;
     if is_proxy(vm, id) {
         return proxy::proxy_get_prototype_of(vm, host, id);
     }
@@ -576,9 +600,7 @@ pub(crate) fn object_set_proto(
     target: Value,
     proto: Option<ObjectId>,
 ) -> R<bool> {
-    let Some(id) = target.as_object() else {
-        return Err(type_error("target is not an object"));
-    };
+    let id = object_id(target)?;
     if is_proxy(vm, id) {
         return proxy::proxy_set_prototype_of(vm, host, id, proto);
     }
@@ -616,9 +638,7 @@ pub(crate) fn object_is_extensible(
     host: &mut dyn HostHooks<Vm>,
     target: Value,
 ) -> R<bool> {
-    let Some(id) = target.as_object() else {
-        return Err(type_error("target is not an object"));
-    };
+    let id = object_id(target)?;
     if is_proxy(vm, id) {
         return proxy::proxy_is_extensible(vm, host, id);
     }
@@ -633,9 +653,7 @@ pub(crate) fn object_prevent_extensions(
     host: &mut dyn HostHooks<Vm>,
     target: Value,
 ) -> R<bool> {
-    let Some(id) = target.as_object() else {
-        return Err(type_error("target is not an object"));
-    };
+    let id = object_id(target)?;
     if is_proxy(vm, id) {
         return proxy::proxy_prevent_extensions(vm, host, id);
     }
@@ -883,7 +901,6 @@ pub fn install_reflect_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
 mod tests {
     use crate::error::ErrorKind;
     use crate::{Engine, RealmSnapshot};
-
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("eval failed: {error}\n{source}"))
     }

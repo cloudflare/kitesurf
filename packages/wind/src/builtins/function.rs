@@ -336,23 +336,6 @@ fn alloc_bound_closure(
     })
 }
 
-fn has_own_property(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    atom: Atom,
-) -> R<bool> {
-    let Some(id) = target.as_object() else {
-        return Ok(false);
-    };
-    if vm.heap.kind_of(id) == ObjectKind::Proxy {
-        let desc = crate::builtins::proxy::proxy_get_own_property_descriptor(vm, host, id, atom)?;
-        return Ok(desc.is_some());
-    }
-    let desc = crate::builtins::reflect::ordinary_own_descriptor(vm, host, id, atom)?;
-    Ok(desc.is_some())
-}
-
 fn to_integer_or_infinity(number: f64) -> f64 {
     if number.is_nan() {
         0.0
@@ -365,8 +348,12 @@ fn to_integer_or_infinity(number: f64) -> f64 {
 
 fn target_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<f64> {
     let atom = vm.atoms.intern("length");
-    if has_own_property(vm, host, target, atom)? {
-        let value = get_property(vm, host, target, atom)?;
+    if let Some(desc) = crate::builtins::reflect::object_get_own_descriptor(vm, host, target, atom)?
+    {
+        let value = match desc.value {
+            Some(v) => v,
+            None => get_property(vm, host, target, atom)?,
+        };
         return Ok(match value.as_f64() {
             Some(number) => to_integer_or_infinity(number),
             None => 0.0,

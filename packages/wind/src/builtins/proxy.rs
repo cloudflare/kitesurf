@@ -3,50 +3,34 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! ECMAScript `Proxy` exotic object: traps, invariants, and `Proxy.revocable`.
-
 use crate::atom::Atom;
+use crate::compiler::bytecode::ChunkFlags;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader, ProxyData, SlabClass};
 use crate::host::{HostHooks, PropDesc};
+use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, ops};
 use super::reflect::{
     atom_key, bool_value, complete_descriptor, desc_is_accessor, desc_is_data, desc_is_generic,
-    object_define_own, object_delete, object_get, object_get_own_descriptor, object_get_proto,
-    object_has, object_is_extensible, object_own_keys, object_prevent_extensions, object_set,
-    object_set_proto,
+    ensure_dict, object_define_own, object_delete, object_get, object_get_own_descriptor,
+    object_get_proto, object_has, object_is_extensible, object_own_keys, object_prevent_extensions,
+    object_set, object_set_proto,
 };
 use super::{
-    R, arg, ctor, err, fresh_object, make_array_owned, method, set_prop, sval, to_bool, to_num,
-    with_roots,
+    FLAG_NON_CONSTRUCTIBLE, R, arg, ctor, err, fresh_object, make_array_owned, method, set_prop,
+    sval, to_bool, to_num, with_roots,
 };
-const DF: [&str; 6] = [
-    "enumerable",
-    "configurable",
-    "value",
-    "writable",
-    "get",
-    "set",
-];
+const DF: &str = "enumerable,configurable,value,writable,get,set";
+const CTOR_FLAGS: u16 = FLAG_CTOR | FLAG_NON_CONSTRUCTIBLE;
 fn type_error(message: &str) -> JsError {
     err(ErrorKind::TypeError, message)
-}
-fn hidden_value(vm: &mut Vm, name: &str) -> R<Value> {
-    let atom = vm.atoms.intern(name);
-    let binding = vm.global_binding(atom).map(|b| b.value);
-    binding.ok_or_else(|| type_error("uninitialized"))
 }
 pub(crate) fn same_value(vm: &Vm, left: Value, right: Value) -> bool {
     if left.is_number() && right.is_number() {
         let a = left.as_f64().unwrap_or(f64::NAN);
         let b = right.as_f64().unwrap_or(f64::NAN);
-        if a.is_nan() && b.is_nan() {
-            return true;
-        }
-        if a == 0.0 && b == 0.0 {
-            return a.is_sign_negative() == b.is_sign_negative();
-        }
-        return a == b;
+        return a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
     }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
         return vm.heap.strings.code_units(a) == vm.heap.strings.code_units(b);
@@ -62,14 +46,25 @@ pub(crate) fn key_to_atom(vm: &mut Vm, key: Value) -> R<Atom> {
 pub(crate) fn index_to_key(vm: &mut Vm, index: u32) -> Value {
     sval(vm, &index.to_string())
 }
+fn closure_constructible(vm: &Vm, header: ObjHeader) -> bool {
+    let body = vm
+        .heap
+        .closures
+        .get_raw(header.payload as u32)
+        .and_then(|data| data.chunk)
+        .and_then(|chunk| vm.chunks.get(chunk))
+        .and_then(|entry| entry.as_resident());
+    let non_ctor = ChunkFlags::ARROW | ChunkFlags::GENERATOR | ChunkFlags::ASYNC;
+    header.flags & FLAG_NON_CONSTRUCTIBLE == 0 && body.is_some_and(|b| b.flags.0 & non_ctor == 0)
+}
 fn callable_target(vm: &Vm, value: Value, construct: bool) -> bool {
     let Some(id) = value.as_object() else {
         return false;
     };
     let header = vm.heap.header(id);
     match header.kind {
-        ObjectKind::Closure => true,
-        ObjectKind::NativeFn => !construct || header.flags & FLAG_CTOR != 0,
+        ObjectKind::Closure => !construct || closure_constructible(vm, header),
+        ObjectKind::NativeFn => !construct || header.flags & CTOR_FLAGS == FLAG_CTOR,
         ObjectKind::Host => {
             let callable = header.flags & FLAG_CALLABLE != 0;
             callable && (!construct || header.flags & FLAG_CTOR != 0)
@@ -275,7 +270,7 @@ pub(crate) fn to_property_descriptor(
         return Err(type_error("property description must be an object"));
     }
     let mut desc = PropDesc::default();
-    for name in DF {
+    for name in DF.split(',') {
         let atom = vm.atoms.intern(name);
         if !object_has(vm, host, value, atom)? {
             continue;
@@ -304,17 +299,6 @@ pub(crate) fn to_property_descriptor(
     }
     Ok(desc)
 }
-fn set_opt(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    object: Value,
-    name: &str,
-    value: Option<Value>,
-) {
-    if let Some(value) = value {
-        set_prop(vm, host, object, name, value);
-    }
-}
 pub(crate) fn from_property_descriptor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -326,24 +310,18 @@ pub(crate) fn from_property_descriptor(
         }
         let object = Value::from_object(fresh_ordinary(vm));
         vm.root_temp(object);
-        set_opt(vm, host, object, "value", desc.value);
-        set_opt(vm, host, object, "writable", desc.writable.map(bool_value));
-        set_opt(vm, host, object, "get", desc.get);
-        set_opt(vm, host, object, "set", desc.set);
-        set_opt(
-            vm,
-            host,
-            object,
-            "enumerable",
-            desc.enumerable.map(bool_value),
-        );
-        set_opt(
-            vm,
-            host,
-            object,
-            "configurable",
-            desc.configurable.map(bool_value),
-        );
+        for (name, value) in [
+            ("value", desc.value),
+            ("writable", desc.writable.map(bool_value)),
+            ("get", desc.get),
+            ("set", desc.set),
+            ("enumerable", desc.enumerable.map(bool_value)),
+            ("configurable", desc.configurable.map(bool_value)),
+        ] {
+            if let Some(value) = value {
+                set_prop(vm, host, object, name, value);
+            }
+        }
         Ok(object)
     })
 }
@@ -458,12 +436,36 @@ fn revoke_proxy_native(
     }
     Ok(Value::UNDEFINED)
 }
+fn reset_fn_meta(vm: &mut Vm, value: Value, name: &str, length: u32, non_ctor: bool) -> R<()> {
+    let Some(id) = value.as_object() else {
+        return Ok(());
+    };
+    let raw = ensure_dict(vm, id)?;
+    let name_atom = vm.atoms.intern("name");
+    let length_atom = vm.atoms.intern("length");
+    let proto_atom = vm.atoms.intern("prototype");
+    let name_value = sval(vm, name);
+    let Some(dict) = vm.heap.dicts.get_raw_mut(raw) else {
+        return Ok(());
+    };
+    dict.remove(name_atom);
+    dict.remove(length_atom);
+    dict.remove(proto_atom);
+    let flags = PropertyFlags::CONFIGURABLE;
+    let length_value = Value::from_i32(length as i32);
+    dict.insert(length_atom, flags, length_value, Value::UNDEFINED);
+    dict.insert(name_atom, flags, name_value, Value::UNDEFINED);
+    if non_ctor {
+        let mut header = vm.heap.header(id);
+        header.flags |= FLAG_NON_CONSTRUCTIBLE;
+        vm.heap.set_header(id, &header);
+    }
+    Ok(())
+}
 fn proxy_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let proxy_atom = vm.atoms.intern("Proxy");
-    let binding = vm
-        .global_binding(proxy_atom)
-        .ok_or_else(|| type_error("uninitialized"))?;
-    if this.to_bits() != binding.value.to_bits() {
+    let proxy =
+        super::object::get_global(vm, "Proxy").ok_or_else(|| type_error("uninitialized"))?;
+    if this.to_bits() != proxy.to_bits() {
         return Err(type_error("Proxy constructor requires 'new'"));
     }
     create_proxy(vm, host, arg(args, 0), arg(args, 1))
@@ -477,10 +479,13 @@ fn proxy_revocable(
     let proxy = create_proxy(vm, host, arg(args, 0), arg(args, 1))?;
     with_roots(vm, |vm| {
         vm.root_temp(proxy);
-        let factory = hidden_value(vm, "__ks_proxy_revoke_factory")?;
-        let native = hidden_value(vm, "__ks_proxy_revoke_native")?;
+        let factory = super::object::get_global(vm, "__ks_proxy_revoke_factory")
+            .ok_or_else(|| type_error("uninitialized"))?;
+        let native = super::object::get_global(vm, "__ks_proxy_revoke_native")
+            .ok_or_else(|| type_error("uninitialized"))?;
         let revoke = call_function(vm, host, factory, Value::UNDEFINED, &[native, proxy])?;
         vm.root_temp(revoke);
+        reset_fn_meta(vm, revoke, "", 0, true)?;
         let result = Value::from_object(fresh_ordinary(vm));
         vm.root_temp(result);
         set_prop(vm, host, result, "proxy", proxy);
@@ -492,13 +497,16 @@ fn proxy_revocable(
 pub fn install_proxy_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let base = vm.enter_roots();
     let proxy = ctor(vm, host, "Proxy", proxy_ctor, None);
+    let _ = reset_fn_meta(vm, proxy, "Proxy", 2, false);
     method(vm, host, proxy, "revocable", proxy_revocable);
     let revoke_name = vm.atoms.intern("revoke");
     let native = vm.register_native(revoke_name, revoke_proxy_native);
     let native_atom = vm.atoms.intern("__ks_proxy_revoke_native");
     vm.declare_global(native_atom, native, true);
     let factory_atom = vm.atoms.intern("__ks_proxy_revoke_factory");
-    let source = "(function(fn, p) { return function() { fn(p); }; })";
+    let source = "(function(fn, p) { return function() { \
+        if (new.target !== undefined) throw new TypeError('revoke is not a constructor'); \
+        fn(p); }; })";
     if let Ok(factory) = vm.eval_source(source, host) {
         vm.declare_global(factory_atom, factory, true);
     }
@@ -907,9 +915,9 @@ pub fn proxy_define_own_property(
         let drops_writable = !desc_is_accessor(&target_desc)
             && target_desc.writable == Some(true)
             && desc.writable == Some(false);
-        let bad_lock =
-            setting_config_false && (target_desc.configurable.unwrap_or(false) || drops_writable);
-        if bad_lock {
+        let target_configurable = target_desc.configurable.unwrap_or(false);
+        if (setting_config_false && target_configurable) || (!target_configurable && drops_writable)
+        {
             return Err(type_error("proxy defineProperty invariant violated"));
         }
         Ok(true)
