@@ -17,6 +17,8 @@ impl Parser<'_> {
         let base = self.parse_primary_expression()?;
         let base_is_super = matches!(self.arena.expr(base).kind, ExprKind::Super);
         let mut expr = base;
+        // The compiler enters optional-chain mode from the outer node's flag,
+        // so continuations after `?.` must carry it too.
         let mut had_optional = false;
         let mut super_access = !base_is_super;
         loop {
@@ -24,14 +26,14 @@ impl Parser<'_> {
                 TokenKind::Punct(Punct::Dot) => {
                     self.bump()?;
                     let (property, end) = self.parse_member_property()?;
-                    expr = self.make_member(expr, property, false, end);
+                    expr = self.make_member(expr, property, had_optional, end);
                     super_access = true;
                 }
                 TokenKind::Punct(Punct::LBracket) => {
                     self.bump()?;
                     let index = self.parse_expression()?;
                     let end = self.expect_punct(Punct::RBracket)?.end;
-                    expr = self.make_member(expr, MemberProp::Expr(index), false, end);
+                    expr = self.make_member(expr, MemberProp::Expr(index), had_optional, end);
                     super_access = true;
                 }
                 TokenKind::Punct(Punct::LParen) => {
@@ -43,7 +45,7 @@ impl Parser<'_> {
                         ));
                     }
                     let (args, end) = self.parse_call_arguments()?;
-                    expr = self.make_call(expr, args, false, end);
+                    expr = self.make_call(expr, args, had_optional, end);
                     super_access = true;
                 }
                 TokenKind::Punct(Punct::QuestionDot) => {
@@ -263,5 +265,25 @@ impl Parser<'_> {
             }
         }
         Ok(expr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::eval_fresh;
+
+    #[test]
+    fn chained_optional_access_short_circuits_the_tail() {
+        for source in ["null?.x.y", "undefined?.a[0].b()", "null?.().x"] {
+            assert_eq!(
+                eval_fresh(source).expect("optional chain"),
+                "undefined",
+                "{source}"
+            );
+        }
+        assert_eq!(
+            eval_fresh("({ x: { y: 3 } })?.x.y").expect("optional chain value"),
+            "3"
+        );
     }
 }

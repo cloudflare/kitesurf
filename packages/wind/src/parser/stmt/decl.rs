@@ -406,6 +406,8 @@ impl Parser<'_> {
         self.expect_kw(Kw::Function)?;
         let is_generator = self.eat_punct(Punct::Star)?;
         let strict = strict_override.unwrap_or(self.strict);
+        let outer_await_reserved = self.ctx.await_reserved;
+        let outer_yield_reserved = self.ctx.yield_reserved || self.ctx.in_generator;
         let saved = self.enter_function_scope(ScopeEnter {
             strict,
             is_async,
@@ -416,6 +418,11 @@ impl Parser<'_> {
             allow_return: true,
         });
         let name = self.parse_function_name(mode)?;
+        if mode != FunctionMode::Expression
+            && let Some((atom, span)) = name
+        {
+            self.check_outer_function_name(atom, span, outer_await_reserved, outer_yield_reserved)?;
+        }
         let params = self.parse_formal_parameters()?;
         let (body_range, had_use_strict, body_span) = self.parse_function_body_block()?;
         let final_strict = self.strict;
@@ -444,6 +451,28 @@ impl Parser<'_> {
             has_var,
         });
         Ok((func, span))
+    }
+
+    fn check_outer_function_name(
+        &self,
+        atom: Atom,
+        span: Span,
+        outer_await_reserved: bool,
+        outer_yield_reserved: bool,
+    ) -> Result<(), JsError> {
+        let raw = self.slice(span);
+        let name = if raw.as_bytes().contains(&b'\\') {
+            self.atom_text(atom)
+        } else {
+            raw
+        };
+        if outer_await_reserved && name == "await" {
+            return Err(JsError::syntax("Unexpected reserved word 'await'", span));
+        }
+        if outer_yield_reserved && name == "yield" {
+            return Err(JsError::syntax("Unexpected reserved word 'yield'", span));
+        }
+        Ok(())
     }
 
     fn parse_function_name(&mut self, mode: FunctionMode) -> Result<Option<(Atom, Span)>, JsError> {

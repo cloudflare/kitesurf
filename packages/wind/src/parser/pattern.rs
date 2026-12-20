@@ -60,6 +60,7 @@ fn is_hard_keyword_name(name: &str) -> bool {
 fn is_strict_reserved_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     match bytes.len() {
+        3 => bytes == b"let",
         5 => bytes == b"yield",
         6 => bytes == b"public" || bytes == b"static",
         7 => bytes == b"package" || bytes == b"private",
@@ -318,6 +319,15 @@ impl Parser<'_> {
     }
 
     pub(crate) fn parse_formal_parameters(&mut self) -> Result<FormalParams, JsError> {
+        let saved = self.ctx;
+        self.ctx.in_generator = false;
+        self.ctx.allow_await = false;
+        let result = self.parse_formal_parameters_inner();
+        self.ctx = saved;
+        result
+    }
+
+    fn parse_formal_parameters_inner(&mut self) -> Result<FormalParams, JsError> {
         let start = self.expect_punct(Punct::LParen)?.start;
         let mut params: SmallVec<[PatId; 8]> = SmallVec::new();
         let mut simple = true;
@@ -536,6 +546,12 @@ impl Parser<'_> {
                                 self.arena.expr(inner).span,
                             ));
                         }
+                        if self.has_comma_before_close(self.arena.expr(*arg).span.end, span.end) {
+                            return Err(JsError::syntax(
+                                "Rest element must be last element",
+                                node.span,
+                            ));
+                        }
                         self.check_assign_target(*arg, true)?;
                         continue;
                     }
@@ -543,8 +559,36 @@ impl Parser<'_> {
                 }
             }
         }
-        let _ = span;
         Ok(())
+    }
+
+    /// Returns true when a comma separates `from` from the closing bracket ending at `close_end`.
+    fn has_comma_before_close(&self, from: u32, close_end: u32) -> bool {
+        let bytes = self.source.as_bytes();
+        let end = close_end.saturating_sub(1).min(bytes.len() as u32) as usize;
+        let mut i = from as usize;
+        while i < end {
+            match bytes[i] {
+                b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => i += 1,
+                b'/' if i + 1 < end && bytes[i + 1] == b'/' => {
+                    i += 2;
+                    while i < end && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                        i += 1;
+                    }
+                }
+                b'/' if i + 1 < end && bytes[i + 1] == b'*' => {
+                    i += 2;
+                    while i + 1 < end && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(end);
+                }
+                b',' => return true,
+                byte if byte >= 0x80 => i += 1,
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn check_assign_element(&self, id: ExprId) -> Result<(), JsError> {
@@ -576,12 +620,25 @@ impl Parser<'_> {
                     }
                     self.check_assign_element(*value)?;
                 }
-                PropAst::CoverInitialized { .. } => {}
+                PropAst::CoverInitialized { name, init } => {
+                    let restricted =
+                        self.atom_is(*name, "eval") || self.atom_is(*name, "arguments");
+                    if self.strict && restricted {
+                        return Err(JsError::syntax(
+                            "Invalid assignment target in strict mode",
+                            self.arena.expr(*init).span,
+                        ));
+                    }
+                }
                 PropAst::Spread { arg } => {
                     if index + 1 != items.len() {
                         return Err(JsError::syntax("Rest element must be last element", span));
                     }
-                    self.check_assign_target(*arg, true)?;
+                    let arg_end = self.arena.expr(*arg).span.end;
+                    if self.has_comma_before_close(arg_end, span.end) {
+                        return Err(JsError::syntax("Rest element must be last element", span));
+                    }
+                    self.check_simple_assign_target(*arg)?;
                 }
                 PropAst::Method { .. } => {
                     return Err(JsError::syntax(
@@ -642,6 +699,101 @@ impl Parser<'_> {
                 let _ = kind;
                 Ok(())
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::atom::AtomTable;
+    use crate::parser::parse_script;
+
+    fn parse_result(source: &str, strict: bool) -> bool {
+        let mut atoms = AtomTable::new();
+        parse_script(source, &mut atoms, strict).is_ok()
+    }
+
+    fn parse_ok(source: &str) {
+        assert!(
+            parse_result(source, false),
+            "expected parse success: {source}"
+        );
+    }
+
+    fn parse_err(source: &str) {
+        assert!(
+            !parse_result(source, false),
+            "expected SyntaxError: {source}"
+        );
+    }
+
+    fn parse_err_strict(source: &str) {
+        assert!(
+            !parse_result(source, true),
+            "expected strict SyntaxError: {source}"
+        );
+    }
+
+    #[test]
+    fn annex_b_block_functions_and_redeclarations() {
+        for source in [
+            "if (true) { function f() {} }",
+            "if (true) function f() {}",
+            "{ function f() {} function f() {} }",
+            "{ let f; { function f() {} } }",
+            "let f; if (true) function f() {}",
+            "let f; { function f() {} }",
+            "switch (1) { case 1: function f() {} case 2: function f() {} }",
+        ] {
+            parse_ok(source);
+        }
+        for source in [
+            "{ function f() {} let f; }",
+            "{ function f() {} var f; }",
+            "\"use strict\"; { function f() {} function f() {} }",
+            "try {} catch (e) { function e() {} }",
+            "switch (1) { case 1: let f; case 2: function f() {} }",
+            "\"use strict\"; switch (1) { case 1: function f() {} case 2: function f() {} }",
+            "switch (1) { case 1: async function f() {} case 2: function f() {} }",
+        ] {
+            parse_err(source);
+        }
+        parse_ok("\"use strict\"; { let f; { function f() {} } }");
+    }
+
+    #[test]
+    fn pattern_and_parameter_early_errors() {
+        for source in [
+            "[...a,] = c;",
+            "({ ...a, } = o);",
+            "({ ...a = 1 } = o);",
+            "({ ...{ a } } = o);",
+            "({ ...a, b } = o);",
+            "let [...a,] = b;",
+            "let { ...a, } = b;",
+            "function* g(a = yield) {}",
+            "async function* g(a = await 1) {}",
+            "async function f() { function await() {} }",
+            "\"use strict\"; for (let in o) {}",
+        ] {
+            parse_err(source);
+        }
+        for source in [
+            "[...{ a }] = c;",
+            "({ ...a.b } = o);",
+            "a\u{0062}\u{0063} = 1;",
+            "async function f() { function g(await) {} }",
+            "async function f() { (function await() {}) }",
+        ] {
+            parse_ok(source);
+        }
+        for source in [
+            "({ eval = 0 } = o);",
+            "var let = 1;",
+            "var x = ({ l\\u0065t }) => {};",
+            "function f(a, a) { \"use strict\"; }",
+        ] {
+            parse_err_strict(source);
         }
     }
 }
