@@ -115,8 +115,26 @@ fn description_value(vm: &mut Vm, id: SymbolId) -> Value {
         .map_or(Value::UNDEFINED, Value::from_string)
 }
 
-fn symbol_this(this: Value) -> R<SymbolId> {
-    this.as_symbol()
+// Mirrors the boxed-wrapper tag used by `number::make_symbol_wrapper`.
+const BOX_TAG_SYMBOL: u32 = 0x4b53_6204;
+
+fn boxed_symbol(vm: &Vm, value: Value) -> Option<SymbolId> {
+    let id = value.as_object()?;
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary
+        || header.shape != ShapeId::DICT
+        || header.aux_u32 != BOX_TAG_SYMBOL
+    {
+        return None;
+    }
+    vm.heap.get_inline(id, 0).and_then(Value::as_symbol)
+}
+
+fn symbol_this(vm: &Vm, this: Value) -> R<SymbolId> {
+    if let Some(symbol) = this.as_symbol() {
+        return Ok(symbol);
+    }
+    boxed_symbol(vm, this)
         .ok_or_else(|| err(ErrorKind::TypeError, "Symbol method called on non-symbol"))
 }
 
@@ -212,17 +230,17 @@ fn symbol_to_string(
     this: Value,
     _args: &[Value],
 ) -> R<Value> {
-    let id = symbol_this(this)?;
+    let id = symbol_this(vm, this)?;
     descriptive_string(vm, id)
 }
 
 fn symbol_value_of(
-    _vm: &mut Vm,
+    vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> R<Value> {
-    Ok(Value::from_symbol(symbol_this(this)?))
+    Ok(Value::from_symbol(symbol_this(vm, this)?))
 }
 
 fn symbol_description(
@@ -231,7 +249,23 @@ fn symbol_description(
     this: Value,
     _args: &[Value],
 ) -> R<Value> {
-    Ok(description_value(vm, symbol_this(this)?))
+    Ok(description_value(vm, symbol_this(vm, this)?))
+}
+
+fn symbol_to_primitive(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let id = symbol_this(vm, this)?;
+    let hint = arg(args, 0);
+    if let Some(units) = hint.as_string()
+        && vm.heap.strings.to_rust_string_lossy(units) == "string"
+    {
+        return descriptive_string(vm, id);
+    }
+    Ok(Value::from_symbol(id))
 }
 
 /// Installs the `Symbol` constructor, well-known symbols, and prototype methods.
@@ -285,6 +319,16 @@ pub fn install_symbol_builtins(vm: &mut Vm, realm: &mut Realm) {
         let _ = define_data(vm, symbol_proto, tag_atom, tag, PropertyFlags(CONF_ONLY));
         add_method(vm, proto_value, "toString", symbol_to_string, 0);
         add_method(vm, proto_value, "valueOf", symbol_value_of, 0);
+        let to_primitive_atom = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
+        let to_primitive = vm.register_native(to_primitive_atom, symbol_to_primitive);
+        set_function_meta(vm, to_primitive, "[Symbol.toPrimitive]", 1);
+        let _ = define_data(
+            vm,
+            symbol_proto,
+            to_primitive_atom,
+            to_primitive,
+            PropertyFlags::CONFIGURABLE,
+        );
         add_accessor(
             vm,
             proto_value,

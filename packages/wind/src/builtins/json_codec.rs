@@ -12,6 +12,43 @@ use crate::string::StringKind;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 /// Maximum object/array nesting accepted by [`json_parse_into_heap`].
 pub const MAX_JSON_DEPTH: usize = 512;
+/// Source text recorded for one parsed primitive property value.
+pub struct JsonSource {
+    pub owner: ObjectId,
+    pub key: String,
+    pub value: Value,
+    pub source: String,
+}
+#[rustfmt::skip]
+impl JsonSource {
+    fn new(owner: ObjectId, key: String, value: Value, source: String) -> Self {
+        Self { owner, key, value, source }
+    }
+}
+/// Source text table collected by [`json_parse_into_heap_with_sources`].
+#[derive(Default)]
+pub struct JsonSources {
+    pub entries: Vec<JsonSource>,
+    pub root: Option<(Value, String)>,
+}
+impl JsonSources {
+    fn record(&mut self, owner: ObjectId, key: String, value: Value, source: String) {
+        self.entries
+            .push(JsonSource::new(owner, key, value, source));
+    }
+    #[rustfmt::skip]
+    pub fn attach_root(&mut self, owner: ObjectId, key: String) {
+        if let Some((value, source)) = self.root.take() {
+            self.entries.push(JsonSource::new(owner, key, value, source));
+        }
+    }
+    pub fn find(&self, owner: ObjectId, key: &str) -> Option<&JsonSource> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.owner == owner && entry.key == key)
+    }
+}
 const SWAR_H: u64 = 0x8080_8080_8080_8080;
 const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
 const SWAR16_H: u64 = 0x8000_8000_8000_8000;
@@ -141,8 +178,18 @@ struct Parser<'a> {
     atoms: &'a mut AtomTable,
     proto_obj: Option<ObjectId>,
     proto_arr: Option<ObjectId>,
+    sources: Option<&'a mut JsonSources>,
 }
 impl<'a> Parser<'a> {
+    fn record_source(&mut self, owner: ObjectId, key: String, value: Value, start: usize) {
+        if value.is_object() || self.sources.is_none() {
+            return;
+        }
+        let source = self.input[start..self.pos].to_owned();
+        if let Some(sources) = self.sources.as_deref_mut() {
+            sources.record(owner, key, value, source);
+        }
+    }
     #[inline]
     fn root_value(&mut self, _value: Value) {
         #[cfg(feature = "gc_zeal")]
@@ -174,7 +221,14 @@ impl<'a> Parser<'a> {
         if self.pos >= self.bytes.len() {
             return Err(syntax_error("unexpected end", self.pos));
         }
+        let start = self.pos;
         let value = self.parse_value(0)?;
+        if !value.is_object() && self.sources.is_some() {
+            let source = self.input[start..self.pos].to_owned();
+            if let Some(sources) = self.sources.as_deref_mut() {
+                sources.root = Some((value, source));
+            }
+        }
         self.skip_ws();
         if self.pos != self.bytes.len() {
             return Err(syntax_error("unexpected trailing data", self.pos));
@@ -398,13 +452,16 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_ws();
             let atom = self.parse_key_atom()?;
+            let source_key = self.atoms.resolve(atom).unwrap_or("").to_owned();
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(syntax_error("expected colon", self.pos));
             }
             self.pos += 1;
             self.skip_ws();
+            let start = self.pos;
             let value = self.parse_value(depth)?;
+            self.record_source(id, source_key, value, start);
             if use_dict {
                 if let Some(dict) = self.heap.dicts.get_raw_mut(dict_raw) {
                     dict.insert(atom, PropertyFlags::DEFAULT, value, Value::UNDEFINED);
@@ -475,7 +532,10 @@ impl<'a> Parser<'a> {
         let mut values = Vec::new();
         loop {
             self.skip_ws();
+            let index = values.len() as u32;
+            let start = self.pos;
             let value = self.parse_value(depth)?;
+            self.record_source(id, index.to_string(), value, start);
             self.root_value(value);
             values.push(value);
             self.skip_ws();
@@ -524,6 +584,28 @@ pub fn json_parse_into_heap(
     proto_obj: Option<ObjectId>,
     proto_arr: Option<ObjectId>,
 ) -> Result<Value, JsError> {
+    parse_impl(input, heap, atoms, proto_obj, proto_arr, None)
+}
+/// Parses JSON and records source text for every primitive value.
+pub fn json_parse_into_heap_with_sources(
+    input: &str,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    proto_obj: Option<ObjectId>,
+    proto_arr: Option<ObjectId>,
+) -> Result<(Value, JsonSources), JsError> {
+    let mut sources = JsonSources::default();
+    let value = parse_impl(input, heap, atoms, proto_obj, proto_arr, Some(&mut sources))?;
+    Ok((value, sources))
+}
+fn parse_impl(
+    input: &str,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    proto_obj: Option<ObjectId>,
+    proto_arr: Option<ObjectId>,
+    sources: Option<&mut JsonSources>,
+) -> Result<Value, JsError> {
     let base = heap.roots.push_frame();
     let mut parser = Parser {
         input,
@@ -533,6 +615,7 @@ pub fn json_parse_into_heap(
         atoms,
         proto_obj,
         proto_arr,
+        sources,
     };
     let result = parser.parse_document();
     parser.heap.roots.pop_frame(base);
@@ -914,87 +997,4 @@ pub fn json_stringify_value(
     let ctx = Ctx { heap, atoms };
     let wrote = serializer.write_value(value, &ctx, 0)?;
     Ok(wrote.then_some(serializer.out))
-}
-#[cfg(test)]
-#[rustfmt::skip]
-mod tests {
-    use super::*;
-    struct Fixture { heap: Heap, atoms: AtomTable }
-    fn fixture() -> Fixture { Fixture { heap: Heap::new(), atoms: AtomTable::new() } }
-    fn parse(f: &mut Fixture, input: &str) -> Value { let value = json_parse_into_heap(input, &mut f.heap, &mut f.atoms, None, None).expect("json"); f.heap.roots.push(value); value }
-    fn stringify(f: &Fixture, value: Value, space: Option<&str>) -> Option<String> { json_stringify_value(value, &f.heap, &f.atoms, space).expect("stringify") }
-    #[test]
-    fn parses_primitives_numbers_and_strings() {
-        let mut f = fixture();
-        assert_eq!(parse(&mut f, "null"), Value::NULL); assert_eq!(parse(&mut f, "true"), Value::TRUE); assert_eq!(parse(&mut f, "false"), Value::FALSE);
-        assert_eq!(parse(&mut f, "18"), Value::from_i32(18)); assert_eq!(parse(&mut f, "-2147483648"), Value::from_i32(i32::MIN));
-        let zero = parse(&mut f, "-0"); assert!(zero.is_f64() && zero.as_f64_unchecked().to_bits() == (-0.0f64).to_bits());
-        assert!(parse(&mut f, "1e400").as_f64_unchecked().is_infinite());
-        assert_eq!(parse(&mut f, "9007199254740993").as_f64_unchecked(), 9007199254740992.0); assert_eq!(parse(&mut f, "1.5"), Value::from_f64(1.5));
-        let hello = parse(&mut f, "\"hello\""); assert_eq!(stringify(&f, hello, None).as_deref(), Some("\"hello\""));
-        let latin1 = parse(&mut f, "\"caf\u{00e9}\""); let id = latin1.as_string().expect("string");
-        assert!(!f.heap.strings.is_utf16(id) && f.heap.strings.as_latin1(id) == Some(&[0x63, 0x61, 0x66, 0xE9][..]));
-        let escaped = parse(&mut f, r#""a\"b\\c\/d\b\f\n\r\t\u0041""#);
-        assert_eq!(stringify(&f, escaped, None).as_deref(), Some(r#""a\"b\\c/d\b\f\n\r\tA""#));
-        let lone = parse(&mut f, r#""\ud800""#); assert_eq!(stringify(&f, lone, None).as_deref(), Some(r#""\ud800""#));
-        let pair = parse(&mut f, r#""\ud83d\ude00""#); assert_eq!(stringify(&f, pair, None).as_deref(), Some("\"\u{1f600}\""));
-    }
-    #[test]
-    fn objects_and_arrays_use_heap_layouts() {
-        let mut f = fixture();
-        let proto_obj = f.heap.alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary)); f.heap.roots.push(Value::from_object(proto_obj));
-        let value = json_parse_into_heap("{\"a\":1,\"b\":[2,3]}", &mut f.heap, &mut f.atoms, Some(proto_obj), None).expect("object");
-        let id = value.as_object().expect("object"); assert_eq!(f.heap.proto_of(id), Some(proto_obj)); assert_eq!(f.heap.inline_cap(id), 2);
-        let atom = f.atoms.intern("a"); let slot = f.heap.shapes.lookup(f.heap.shape_of(id), atom).expect("a");
-        assert_eq!(f.heap.get_inline(id, slot.offset as u8), Some(Value::from_i32(1)));
-        assert_eq!(stringify(&f, value, None).as_deref(), Some("{\"a\":1,\"b\":[2,3]}"));
-        let duplicate = parse(&mut f, "{\"a\":1,\"a\":2}"); assert_eq!(stringify(&f, duplicate, None).as_deref(), Some("{\"a\":2}"));
-        let mut wide = String::from("{"); for index in 0..12 { if index > 0 { wide.push(','); } wide.push_str(&format!("\"k{index}\":{index}")); } wide.push('}');
-        let object = parse(&mut f, &wide); assert_eq!(f.heap.inline_cap(object.as_object().expect("object")), 8);
-        assert_eq!(stringify(&f, object, None).as_deref(), Some(wide.as_str()));
-        let mut huge = String::from("{"); for index in 0..70 { if index > 0 { huge.push(','); } huge.push_str(&format!("\"p{index}\":{index}")); } huge.push('}');
-        let dict = parse(&mut f, &huge); assert_eq!(f.heap.shape_of(dict.as_object().expect("object")), ShapeId::DICT);
-        assert_eq!(stringify(&f, dict, None).as_deref(), Some(huge.as_str()));
-        let ints = parse(&mut f, "[1,2,3]"); let floats = parse(&mut f, "[1,2.5,-0]"); let mixed = parse(&mut f, "[1,\"x\",null]"); let empty = parse(&mut f, "[]");
-        let elements_of = |v: Value| f.heap.header(v.as_object().expect("array")).elements.expect("elements");
-        let (e, e2, e3) = (elements_of(ints), elements_of(floats), elements_of(mixed));
-        assert!(matches!(f.heap.elements.get(e), Some(ElementsKind::PackedI32(_))));
-        assert!(matches!(f.heap.elements.get(e2), Some(ElementsKind::PackedF64(_))));
-        assert!(matches!(f.heap.elements.get(e3), Some(ElementsKind::PackedValues(_))));
-        assert_eq!(stringify(&f, ints, None).as_deref(), Some("[1,2,3]")); assert_eq!(stringify(&f, floats, None).as_deref(), Some("[1,2.5,0]"));
-        assert_eq!(stringify(&f, mixed, None).as_deref(), Some("[1,\"x\",null]")); assert_eq!(stringify(&f, empty, None).as_deref(), Some("[]"));
-    }
-    #[test]
-    fn enforces_depth_limit_and_rejects_bad_json() {
-        let mut f = fixture();
-        let ok = format!("{}1{}", "[".repeat(MAX_JSON_DEPTH), "]".repeat(MAX_JSON_DEPTH));
-        assert!(json_parse_into_heap(&ok, &mut f.heap, &mut f.atoms, None, None).is_ok());
-        let bad = format!("{}1{}", "[".repeat(MAX_JSON_DEPTH + 1), "]".repeat(MAX_JSON_DEPTH + 1));
-        let error = json_parse_into_heap(&bad, &mut f.heap, &mut f.atoms, None, None).expect_err("depth");
-        assert_eq!(error.kind, ErrorKind::SyntaxError);
-        for input in ["", "01", "-01", "1.", "1e", "[1,]", "{\"a\":1,}", "{\"a\" 1}", "tru", "\"unterminated", "\"\u{0001}\"", "\"\\x41\"", "\"\\u12\"", "1,2"] {
-            let error = json_parse_into_heap(input, &mut f.heap, &mut f.atoms, None, None).expect_err(input); assert_eq!(error.kind, ErrorKind::SyntaxError, "{input}");
-        }
-    }
-    #[test]
-    fn stringify_formats_and_rejects_cycles_and_bigint() {
-        let mut f = fixture();
-        let value = parse(&mut f, "{\"a\":[1,2],\"b\":{\"c\":1}}");
-        assert_eq!(stringify(&f, value, Some("  ")).as_deref(), Some("{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {\n    \"c\": 1\n  }\n}"));
-        assert_eq!(stringify(&f, Value::from_f64(1e21), None).as_deref(), Some("1e+21")); assert_eq!(stringify(&f, Value::from_f64(1e-7), None).as_deref(), Some("1e-7"));
-        assert_eq!(stringify(&f, Value::from_f64(1e-6), None).as_deref(), Some("0.000001")); assert_eq!(stringify(&f, Value::from_f64(f64::INFINITY), None).as_deref(), Some("null"));
-        assert_eq!(stringify(&f, Value::UNDEFINED, None), None);
-        let escaped_special = parse(&mut f, r#""<&>\u0000\u001f""#);
-        assert_eq!(stringify(&f, escaped_special, None).as_deref(), Some(r#""<&>\u0000\u001f""#));
-        let function = f.heap.alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::NativeFn)); f.heap.roots.push(Value::from_object(function));
-        let array = parse(&mut f, "[0]"); let id = array.as_object().expect("array"); let elements = f.heap.header(id).elements.expect("elements");
-        f.heap.elements.set_elem(elements, 0, Value::from_object(function)); assert_eq!(stringify(&f, array, None).as_deref(), Some("[null]"));
-        let lone = f.heap.strings.intern_utf16(&[0xD800, 0x0041]); assert_eq!(stringify(&f, Value::from_string(lone), None).as_deref(), Some("\"\\ud800A\""));
-        let bigint = f.heap.alloc_bigint(num_bigint::BigInt::from(1));
-        let error = json_stringify_value(Value::from_bigint(bigint), &f.heap, &f.atoms, None).expect_err("bigint"); assert_eq!(error.kind, ErrorKind::TypeError);
-        let self_ref = f.heap.alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary)); f.heap.set_inline(self_ref, 0, Value::from_object(self_ref));
-        let atom = f.atoms.intern("self"); let mut header = f.heap.header(self_ref);
-        header.shape = f.heap.shapes.transition(ShapeId::EMPTY, atom, PropertyFlags::DEFAULT); f.heap.set_header(self_ref, &header);
-        let error = json_stringify_value(Value::from_object(self_ref), &f.heap, &f.atoms, None).expect_err("cycle"); assert_eq!(error.kind, ErrorKind::TypeError);
-    }
 }

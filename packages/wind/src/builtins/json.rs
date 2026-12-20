@@ -4,40 +4,73 @@
 
 //! ECMA-262 `JSON` parse/stringify, reviver/replacer, and raw JSON support.
 
-use super::json_codec::{json_parse_into_heap, json_stringify_value};
-use super::{R, arg, err, fresh_object, method, sval, to_text, with_roots};
+use super::json_codec::{
+    JsonSources, json_parse_into_heap, json_parse_into_heap_with_sources, json_stringify_value,
+};
+use super::object::{define_data, is_callable};
+use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
 use crate::atom::AtomTable;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{
-    FLAG_CALLABLE, FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_FROZEN, Heap, ObjectKind, SlabClass,
-};
-use crate::host::HostHooks;
+use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, Heap, ObjectKind, SlabClass};
+use crate::host::{HostHooks, PropDesc};
 use crate::realm::Realm;
+use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{
     Vm, delete_property, get_element, get_own_property_desc, get_property, has_property, ops,
-    own_enumerable_keys, set_element, set_property,
+    own_enumerable_keys,
 };
 
-fn is_callable(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    matches!(
-        header.kind,
-        ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn
-    ) || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0)
-}
+const RAW_JSON_TAG: u32 = 0x4b53_6a01;
+const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
 
-fn is_array(vm: &Vm, id: ObjectId) -> bool {
-    let header = vm.heap.header(id);
-    header.kind == ObjectKind::Array || header.shape == ShapeId::DENSE_ARRAY
+fn is_array_value(vm: &Vm, value: Value) -> R<bool> {
+    let Some(mut id) = value.as_object() else {
+        return Ok(false);
+    };
+    loop {
+        let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
+            let Some(data) = vm.heap.proxies.get_raw(header.payload as u32) else {
+                return Err(err(ErrorKind::TypeError, "invalid proxy object"));
+            };
+            if data.revoked {
+                return Err(err(
+                    ErrorKind::TypeError,
+                    "Cannot perform 'isArray' on a proxy that has been revoked",
+                ));
+            }
+            let Some(target) = data.target.as_object() else {
+                return Err(err(ErrorKind::TypeError, "invalid proxy target"));
+            };
+            id = target;
+            continue;
+        }
+        return Ok(header.kind == ObjectKind::Array || header.shape == ShapeId::DENSE_ARRAY);
+    }
 }
 
 fn is_raw_json(vm: &Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
-    header.kind == ObjectKind::Ordinary && header.flags & FLAG_EXOTIC != 0
+    header.kind == ObjectKind::Ordinary && header.aux_u32 == RAW_JSON_TAG
+}
+
+fn is_boxed_wrapper(vm: &Vm, id: ObjectId) -> bool {
+    let header = vm.heap.header(id);
+    header.kind == ObjectKind::Ordinary
+        && header.shape == ShapeId::DICT
+        && (0x4b53_6201..=0x4b53_6205).contains(&header.aux_u32)
+}
+
+fn boxed_bigint(vm: &Vm, id: ObjectId) -> Option<Value> {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary
+        || header.shape != ShapeId::DICT
+        || header.aux_u32 != BOX_TAG_BIGINT
+    {
+        return None;
+    }
+    vm.heap.get_inline(id, 0).filter(|value| value.is_bigint())
 }
 
 fn key_string(vm: &mut Vm, key: Value) -> R<Value> {
@@ -68,13 +101,67 @@ fn array_index(vm: &Vm, key: Value) -> Option<u32> {
 }
 
 fn holder_get(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, holder: Value, key: Value) -> R<Value> {
-    if let Some(id) = holder.as_object()
-        && is_array(vm, id)
-        && let Some(index) = array_index(vm, key)
-    {
+    if let Some(index) = array_index(vm, key) {
         return get_element(vm, host, holder, Value::from_number(f64::from(index)));
     }
     get_element(vm, host, holder, key)
+}
+
+fn to_length(vm: &mut Vm, value: Value) -> R<u64> {
+    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+    let number = to_num(vm, value)?;
+    if number.is_nan() || number <= 0.0 {
+        return Ok(0);
+    }
+    if number.is_infinite() {
+        return Ok(MAX_SAFE as u64);
+    }
+    Ok(number.trunc().min(MAX_SAFE) as u64)
+}
+
+fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
+    let length_atom = vm.atoms.intern("length");
+    let length = get_property(vm, host, value, length_atom)?;
+    vm.root_temp(length);
+    to_length(vm, length)
+}
+
+fn create_json_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key: Value,
+    value: Value,
+) -> R<()> {
+    let atom = ops::value_to_atom(vm, key)?;
+    let prop = PropDesc::data(value, true, true, true);
+    let _ = crate::builtins::reflect::object_define_own(vm, host, target, atom, &prop)?;
+    Ok(())
+}
+
+fn delete_json_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key: Value,
+) -> R<()> {
+    let Some(id) = target.as_object() else {
+        return Ok(());
+    };
+    let atom = ops::value_to_atom(vm, key)?;
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
+        let _ = crate::builtins::proxy::proxy_delete_property(vm, host, id, atom)?;
+        return Ok(());
+    }
+    let Some(desc) = get_own_property_desc(vm, host, target, key)? else {
+        return Ok(());
+    };
+    if !desc.configurable.unwrap_or(false) {
+        return Ok(());
+    }
+    let _ = delete_property(vm, host, target, atom)?;
+    Ok(())
 }
 
 fn validate_raw_json(text: &str) -> R<()> {
@@ -97,21 +184,16 @@ fn validate_raw_json(text: &str) -> R<()> {
 
 fn raw_json_native(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    _host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let text_value = arg(args, 0);
-    if !text_value.is_string() {
-        return Err(err(
-            ErrorKind::TypeError,
-            "JSON.rawJSON requires a string argument",
-        ));
-    }
-    let text = to_text(vm, text_value)?;
+    let text_id = to_str(vm, arg(args, 0))?;
+    let text = vm.heap.strings.to_rust_string_lossy(text_id);
     validate_raw_json(&text)?;
+    let text_value = Value::from_string(text_id);
+    vm.root_temp(text_value);
     with_roots(vm, |vm| {
-        vm.root_temp(text_value);
         let id = fresh_object(
             vm,
             ObjectKind::Ordinary,
@@ -122,9 +204,10 @@ fn raw_json_native(
         let object = Value::from_object(id);
         vm.root_temp(object);
         let atom = vm.atoms.intern("rawJSON");
-        set_property(vm, host, object, atom, text_value, false)?;
+        let _ = define_data(vm, id, atom, text_value, PropertyFlags::ENUMERABLE)?;
         let mut header = vm.heap.header(id);
-        header.flags = (header.flags | FLAG_FROZEN | FLAG_EXOTIC) & !FLAG_EXTENSIBLE;
+        header.flags = (header.flags | FLAG_FROZEN) & !FLAG_EXTENSIBLE;
+        header.aux_u32 = RAW_JSON_TAG;
         vm.heap.set_header(id, &header);
         Ok(object)
     })
@@ -142,47 +225,95 @@ fn is_raw_json_native(
     Ok(if raw { Value::TRUE } else { Value::FALSE })
 }
 
+fn source_for<'a>(
+    vm: &Vm,
+    holder: Value,
+    name: Value,
+    value: Value,
+    sources: &'a JsonSources,
+) -> Option<&'a str> {
+    let holder_id = holder.as_object()?;
+    let name_id = name.as_string()?;
+    let key = vm.heap.strings.to_rust_string_lossy(name_id);
+    let entry = sources.find(holder_id, &key)?;
+    if crate::builtins::proxy::same_value(vm, entry.value, value) {
+        Some(entry.source.as_str())
+    } else {
+        None
+    }
+}
+
 fn internalize(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     holder: Value,
     name: Value,
     reviver: Value,
+    sources: &JsonSources,
 ) -> R<Value> {
     let value = holder_get(vm, host, holder, name)?;
     vm.root_temp(value);
-    if let Some(id) = value.as_object() {
-        if is_array(vm, id) {
-            let length = crate::builtins::array_len(vm, id);
-            for index in 0..length {
+    if value.is_object() {
+        if is_array_value(vm, value)? {
+            let length = length_of(vm, host, value)?;
+            let mut index = 0u64;
+            while index < length {
                 let key = sval(vm, &index.to_string());
                 vm.root_temp(key);
-                let updated = internalize(vm, host, value, key, reviver)?;
+                let updated = internalize(vm, host, value, key, reviver, sources)?;
                 vm.root_temp(updated);
-                let numeric = Value::from_number(f64::from(index));
                 if updated.is_undefined() {
-                    set_element(vm, host, value, numeric, Value::EMPTY, false)?;
+                    delete_json_property(vm, host, value, key)?;
                 } else {
-                    set_element(vm, host, value, numeric, updated, false)?;
+                    create_json_property(vm, host, value, key, updated)?;
                 }
+                index += 1;
             }
         } else {
-            let keys = own_enumerable_keys(vm, host, value)?;
-            for key in keys {
-                let key = key_string(vm, key)?;
+            let raw_keys = own_enumerable_keys(vm, host, value)?;
+            let proxy = value.as_object().is_some_and(|id| {
+                let header = vm.heap.header(id);
+                header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY
+            });
+            let mut indexed: Vec<(u32, Value)> = Vec::new();
+            let mut named: Vec<Value> = Vec::new();
+            for raw in raw_keys {
+                let key = key_string(vm, raw)?;
                 vm.root_temp(key);
-                let updated = internalize(vm, host, value, key, reviver)?;
+                match array_index(vm, key) {
+                    Some(index) if !proxy => indexed.push((index, key)),
+                    _ => named.push(key),
+                }
+            }
+            indexed.sort_by_key(|(index, _)| *index);
+            let ordered = indexed.into_iter().map(|(_, key)| key).chain(named);
+            for key in ordered {
+                let updated = internalize(vm, host, value, key, reviver, sources)?;
                 vm.root_temp(updated);
                 if updated.is_undefined() {
-                    let atom = ops::value_to_atom(vm, key)?;
-                    delete_property(vm, host, value, atom)?;
+                    delete_json_property(vm, host, value, key)?;
                 } else {
-                    set_element(vm, host, value, key, updated, false)?;
+                    create_json_property(vm, host, value, key, updated)?;
                 }
             }
         }
     }
-    let call_args = [name, value];
+    let context_id = fresh_object(
+        vm,
+        ObjectKind::Ordinary,
+        SlabClass::Class1,
+        ShapeId::EMPTY,
+        vm.intrinsics.object_proto,
+    );
+    let context = Value::from_object(context_id);
+    vm.root_temp(context);
+    if let Some(source) = source_for(vm, holder, name, value, sources) {
+        let source_value = sval(vm, source);
+        vm.root_temp(source_value);
+        let atom = vm.atoms.intern("source");
+        let _ = define_data(vm, context_id, atom, source_value, PropertyFlags::DEFAULT)?;
+    }
+    let call_args = [name, value, context];
     vm.call_value(reviver, holder, &call_args, host)
 }
 
@@ -198,7 +329,16 @@ fn parse_native(
         vm.root_temp(reviver);
         let object_proto = vm.intrinsics.object_proto;
         let array_proto = vm.intrinsics.array_proto;
-        let parsed = json_parse_into_heap(
+        if !is_callable(vm, reviver) {
+            return json_parse_into_heap(
+                &text,
+                &mut vm.heap,
+                &mut vm.atoms,
+                object_proto,
+                array_proto,
+            );
+        }
+        let (parsed, mut sources) = json_parse_into_heap_with_sources(
             &text,
             &mut vm.heap,
             &mut vm.atoms,
@@ -206,8 +346,8 @@ fn parse_native(
             array_proto,
         )?;
         vm.root_temp(parsed);
-        if !is_callable(vm, reviver) {
-            return Ok(parsed);
+        for entry in &sources.entries {
+            vm.root_temp(entry.value);
         }
         let root = fresh_object(
             vm,
@@ -221,8 +361,9 @@ fn parse_native(
         let empty = sval(vm, "");
         vm.root_temp(empty);
         let atom = vm.atoms.intern("");
-        set_property(vm, host, holder, atom, parsed, false)?;
-        internalize(vm, host, holder, empty, reviver)
+        let _ = define_data(vm, root, atom, parsed, PropertyFlags::DEFAULT)?;
+        sources.attach_root(root, String::new());
+        internalize(vm, host, holder, empty, reviver, &sources)
     })
 }
 
@@ -247,13 +388,17 @@ fn contains_special(
     visited: &mut Vec<ObjectId>,
 ) -> R<bool> {
     let Some(id) = value.as_object() else {
-        return Ok(false);
+        return Ok(value.is_bigint());
     };
     if visited.contains(&id) {
         return Ok(false);
     }
     visited.push(id);
-    if vm.heap.header(id).flags & FLAG_EXOTIC != 0
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Proxy
+        || header.shape == ShapeId::PROXY
+        || is_raw_json(vm, id)
+        || is_boxed_wrapper(vm, id)
         || super::number::boxed_tag_name(vm, id).is_some()
     {
         return Ok(true);
@@ -262,13 +407,15 @@ fn contains_special(
     if has_property(vm, host, value, to_json)? {
         return Ok(true);
     }
-    if is_array(vm, id) {
-        let length = crate::builtins::array_len(vm, id);
-        for index in 0..length {
-            let item = get_element(vm, host, value, Value::from_number(f64::from(index)))?;
+    if is_array_value(vm, value)? {
+        let length = length_of(vm, host, value)?;
+        let mut index = 0u64;
+        while index < length {
+            let item = get_element(vm, host, value, Value::from_number(index as f64))?;
             if contains_special(vm, host, item, visited)? {
                 return Ok(true);
             }
+            index += 1;
         }
         return Ok(false);
     }
@@ -292,23 +439,28 @@ fn build_property_list(
     host: &mut dyn HostHooks<Vm>,
     replacer: Value,
 ) -> R<Option<Vec<Value>>> {
-    let Some(id) = replacer.as_object() else {
-        return Ok(None);
-    };
-    if !is_array(vm, id) {
+    if !is_array_value(vm, replacer)? {
         return Ok(None);
     }
-    let length = crate::builtins::array_len(vm, id);
+    let length = length_of(vm, host, replacer)?;
     let mut list: Vec<Value> = Vec::new();
-    for index in 0..length {
-        let item = get_element(vm, host, replacer, Value::from_number(f64::from(index)))?;
+    let mut index = 0u64;
+    while index < length {
+        let item = get_element(vm, host, replacer, Value::from_number(index as f64))?;
+        vm.root_temp(item);
         let key = if item.is_string() {
             item
-        } else if item.is_number() {
-            Value::from_string(super::to_str(vm, item)?)
+        } else if item.is_number()
+            || (item.is_object()
+                && (super::number::boxed_string_id(vm, item).is_some()
+                    || super::number::boxed_number_value(vm, item).is_some()))
+        {
+            Value::from_string(to_str(vm, item)?)
         } else {
+            index += 1;
             continue;
         };
+        vm.root_temp(key);
         let duplicate = list
             .iter()
             .any(|existing| match (existing.as_string(), key.as_string()) {
@@ -317,16 +469,26 @@ fn build_property_list(
                 }
                 _ => false,
             });
-        if duplicate {
-            continue;
+        if !duplicate {
+            list.push(key);
         }
-        vm.root_temp(key);
-        list.push(key);
+        index += 1;
     }
     Ok(Some(list))
 }
 
-fn compute_gap(vm: &Vm, space: Value) -> String {
+fn compute_gap(vm: &mut Vm, space: Value) -> R<String> {
+    let space = if space.is_object() {
+        if super::number::boxed_number_value(vm, space).is_some() {
+            Value::from_number(to_num(vm, space)?)
+        } else if super::number::boxed_string_id(vm, space).is_some() {
+            Value::from_string(to_str(vm, space)?)
+        } else {
+            space
+        }
+    } else {
+        space
+    };
     if space.is_number() {
         let number = if let Some(int) = space.as_i32() {
             f64::from(int)
@@ -334,21 +496,21 @@ fn compute_gap(vm: &Vm, space: Value) -> String {
             space.as_f64_unchecked()
         };
         if number.is_nan() || number <= 0.0 {
-            return String::new();
+            return Ok(String::new());
         }
         let count = if number.is_infinite() {
             10
         } else {
             number.trunc().min(10.0) as usize
         };
-        return " ".repeat(count);
+        return Ok(" ".repeat(count));
     }
     if let Some(id) = space.as_string() {
         let units = vm.heap.strings.code_units(id);
         let length = units.len().min(10);
-        return String::from_utf16_lossy(&units[..length]);
+        return Ok(String::from_utf16_lossy(&units[..length]));
     }
-    String::new()
+    Ok(String::new())
 }
 
 struct StringifyState {
@@ -404,7 +566,13 @@ fn serialize_property(
 ) -> R<Option<String>> {
     let mut value = holder_get(vm, host, holder, key)?;
     vm.root_temp(value);
-    if value.is_object() {
+    if value.is_object()
+        && let Some(id) = value.as_object()
+        && let Some(big) = boxed_bigint(vm, id)
+    {
+        value = big;
+    }
+    if value.is_object() || value.is_bigint() {
         let to_json_atom = vm.atoms.intern("toJSON");
         let to_json = get_property(vm, host, value, to_json_atom)?;
         if is_callable(vm, to_json) {
@@ -426,8 +594,12 @@ fn serialize_property(
         let raw = get_property(vm, host, value, atom)?;
         return to_text(vm, raw).map(Some);
     }
-    if value.is_object() {
-        if super::number::boxed_number_value(vm, value).is_some() {
+    if value.is_object()
+        && let Some(id) = value.as_object()
+    {
+        if let Some(big) = boxed_bigint(vm, id) {
+            value = big;
+        } else if super::number::boxed_number_value(vm, value).is_some() {
             value = Value::from_f64(super::to_num(vm, value)?);
             vm.root_temp(value);
         } else if super::number::boxed_string_id(vm, value).is_some() {
@@ -456,7 +628,7 @@ fn serialize_property(
         ));
     }
     state.stack.push(id);
-    let result = if is_array(vm, id) {
+    let result = if is_array_value(vm, value)? {
         serialize_array(vm, host, state, value, depth)
     } else {
         serialize_object(vm, host, state, value, depth)
@@ -472,14 +644,13 @@ fn serialize_array(
     value: Value,
     depth: usize,
 ) -> R<String> {
-    let length = value
-        .as_object()
-        .map_or(0, |id| crate::builtins::array_len(vm, id));
+    let length = length_of(vm, host, value)?;
     if length == 0 {
         return Ok("[]".to_owned());
     }
     let mut out = String::from("[");
-    for index in 0..length {
+    let mut index = 0u64;
+    while index < length {
         if index > 0 {
             out.push(',');
         }
@@ -491,6 +662,7 @@ fn serialize_array(
             Some(text) => out.push_str(&text),
             None => out.push_str("null"),
         }
+        index += 1;
     }
     state.newline(&mut out, depth);
     out.push(']');
@@ -550,7 +722,7 @@ fn stringify_native(
     let value = arg(args, 0);
     let replacer = arg(args, 1);
     let space = arg(args, 2);
-    let gap = compute_gap(vm, space);
+    let gap = compute_gap(vm, space)?;
     let replacer_callable = is_callable(vm, replacer);
     with_roots(vm, |vm| {
         vm.root_temp(value);
@@ -590,7 +762,7 @@ fn stringify_native(
         let empty = sval(vm, "");
         vm.root_temp(empty);
         let atom = vm.atoms.intern("");
-        set_property(vm, host, holder, atom, value, false)?;
+        let _ = define_data(vm, root, atom, value, PropertyFlags::DEFAULT)?;
         let mut state = StringifyState {
             gap,
             replacer: replacer_fn,
@@ -622,6 +794,10 @@ pub fn install_json_builtins(vm: &mut Vm, realm: &mut Realm) {
     method(vm, &mut host, json_value, "stringify", stringify_native);
     method(vm, &mut host, json_value, "rawJSON", raw_json_native);
     method(vm, &mut host, json_value, "isRawJSON", is_raw_json_native);
+    let tag_atom = crate::atom::Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
+    let tag = sval(vm, "JSON");
+    vm.root_temp(tag);
+    let _ = define_data(vm, json, tag_atom, tag, PropertyFlags::CONFIGURABLE);
     let atom = vm.atoms.intern("JSON");
     vm.declare_global(atom, json_value, true);
     vm.exit_roots(base);
@@ -649,11 +825,8 @@ mod tests {
         assert_eq!(eval("1 / JSON.parse('-0')"), "-Infinity");
         assert_eq!(eval("JSON.stringify(JSON.parse('{\"x\":1e400}'))"), r#"{"x":null}"#);
         assert_eq!(eval("JSON.parse('9007199254740993')"), "9007199254740992");
+        assert_eq!(eval("JSON.stringify(JSON.parse('\"\\\\u0001\\\\\"\\\\\\\\\\\\/\"'))"), "\"\\u0001\\\"\\\\/\"");
         assert_eq!(eval("JSON.parse('\"\\\\ud83d\\\\ude00\"')"), "\u{1f600}");
-        assert_eq!(
-            eval("JSON.stringify(JSON.parse('\"\\\\u0001\\\\\"\\\\\\\\\\\\/\"'))"),
-            "\"\\u0001\\\"\\\\/\""
-        );
         assert_eq!(eval("JSON.stringify({a:undefined,b:function(){},c:1})"), r#"{"c":1}"#);
         assert_eq!(eval("JSON.stringify([undefined,function(){},1])"), "[null,null,1]");
         assert_eq!(eval("JSON.stringify(undefined)"), "undefined");
@@ -663,18 +836,12 @@ mod tests {
 
     #[test]
     fn reviver_walks_objects_arrays_and_deletes() {
-        assert_eq!(
-            eval("JSON.parse('{\"a\":1,\"b\":2}', function(k, v){ return k === 'a' ? v + 10 : v; }).a"),
-            "11"
-        );
+        assert_eq!(eval("JSON.parse('{\"a\":1,\"b\":2}', function(k, v){ return k === 'a' ? v + 10 : v; }).a"), "11");
         assert_eq!(
             eval("var o = JSON.parse('{\"a\":1,\"b\":2}', function(k, v){ return k === 'b' ? undefined : v; }); JSON.stringify(o)"),
             r#"{"a":1}"#
         );
-        assert_eq!(
-            eval("JSON.stringify(JSON.parse('[1,2,3]', function(k, v){ return k === '1' ? undefined : v; }))"),
-            "[1,null,3]"
-        );
+        assert_eq!(eval("JSON.stringify(JSON.parse('[1,2,3]', function(k, v){ return k === '1' ? undefined : v; }))"), "[1,null,3]");
         assert_eq!(
             eval("JSON.parse('{\"a\":{\"b\":1}}', function(k, v){ return typeof v === 'number' ? v * 2 : v; }).a.b"),
             "2"
@@ -687,10 +854,7 @@ mod tests {
 
     #[test]
     fn replacer_and_space_apply_spec_rules() {
-        assert_eq!(
-            eval("JSON.stringify({a:1,b:2}, function(k, v){ return typeof v === 'number' ? v * 2 : v; })"),
-            r#"{"a":2,"b":4}"#
-        );
+        assert_eq!(eval("JSON.stringify({a:1,b:2}, function(k, v){ return typeof v === 'number' ? v * 2 : v; })"), r#"{"a":2,"b":4}"#);
         assert_eq!(
             eval("JSON.stringify({a:1,b:2}, function(k, v){ return k === 'b' ? undefined : v; })"),
             r#"{"a":1}"#
@@ -710,10 +874,7 @@ mod tests {
         assert_eq!(eval("JSON.stringify({a:1}, null, 2)"), "{\n  \"a\": 1\n}");
         assert_eq!(eval("JSON.stringify([1,2], null, 4)"), "[\n    1,\n    2\n]");
         assert_eq!(eval("JSON.stringify({a:1}, null, '--')"), "{\n--\"a\": 1\n}");
-        assert_eq!(
-            eval("JSON.stringify({a:1}, null, 12)"),
-            "{\n          \"a\": 1\n}"
-        );
+        assert_eq!(eval("JSON.stringify({a:1}, null, 12)"), "{\n          \"a\": 1\n}");
         assert_eq!(eval("JSON.stringify({a:1}, null, 0)"), r#"{"a":1}"#);
         assert_eq!(
             eval("JSON.stringify({a:1}, null, '123456789012345')"),
@@ -723,14 +884,8 @@ mod tests {
 
     #[test]
     fn to_json_raw_json_and_errors() {
-        assert_eq!(
-            eval("JSON.stringify({a:{toJSON:function(k){ return k; }}})"),
-            r#"{"a":"a"}"#
-        );
-        assert_eq!(
-            eval("JSON.stringify(new Date(0))"),
-            "\"1970-01-01T00:00:00.000Z\""
-        );
+        assert_eq!(eval("JSON.stringify({a:{toJSON:function(k){ return k; }}})"), r#"{"a":"a"}"#);
+        assert_eq!(eval("JSON.stringify(new Date(0))"), "\"1970-01-01T00:00:00.000Z\"");
         assert_eq!(
             eval("JSON.stringify({d:new Date(0)})"),
             r#"{"d":"1970-01-01T00:00:00.000Z"}"#
@@ -743,7 +898,8 @@ mod tests {
         assert_eq!(eval_err("JSON.rawJSON('[1]')"), ErrorKind::SyntaxError);
         assert_eq!(eval_err("JSON.rawJSON(' 1')"), ErrorKind::SyntaxError);
         assert_eq!(eval_err("JSON.rawJSON('')"), ErrorKind::SyntaxError);
-        assert_eq!(eval_err("JSON.rawJSON(1)"), ErrorKind::TypeError);
+        assert_eq!(eval("JSON.stringify(JSON.rawJSON(1))"), "1");
+        assert_eq!(eval_err("JSON.rawJSON(Symbol())"), ErrorKind::TypeError);
         assert_eq!(eval_err("JSON.parse('{')"), ErrorKind::SyntaxError);
         assert_eq!(eval_err("JSON.parse('[1,]')"), ErrorKind::SyntaxError);
         assert_eq!(eval_err("JSON.parse('01')"), ErrorKind::SyntaxError);
@@ -757,5 +913,82 @@ mod tests {
             eval_err("var a = []; a.push(a); JSON.stringify(a)"),
             ErrorKind::TypeError
         );
+    }
+
+    use crate::builtins::json_codec::MAX_JSON_DEPTH;
+    use crate::heap::{ElementsKind, ObjHeader};
+    struct Fixture { heap: Heap, atoms: AtomTable }
+    fn fixture() -> Fixture { Fixture { heap: Heap::new(), atoms: AtomTable::new() } }
+    fn parse(f: &mut Fixture, input: &str) -> Value { let value = json_parse_into_heap(input, &mut f.heap, &mut f.atoms, None, None).expect("json"); f.heap.roots.push(value); value }
+    fn stringify(f: &Fixture, value: Value, space: Option<&str>) -> Option<String> { json_stringify_value(value, &f.heap, &f.atoms, space).expect("stringify") }
+
+    #[test]
+    fn parses_primitives_numbers_and_strings() {
+        let mut f = fixture();
+        assert_eq!(parse(&mut f, "null"), Value::NULL); assert_eq!(parse(&mut f, "true"), Value::TRUE); assert_eq!(parse(&mut f, "false"), Value::FALSE);
+        assert_eq!(parse(&mut f, "18"), Value::from_i32(18)); assert_eq!(parse(&mut f, "-2147483648"), Value::from_i32(i32::MIN));
+        let zero = parse(&mut f, "-0"); assert!(zero.is_f64() && zero.as_f64_unchecked().to_bits() == (-0.0f64).to_bits());
+        assert!(parse(&mut f, "1e400").as_f64_unchecked().is_infinite()); assert_eq!(parse(&mut f, "1.5"), Value::from_f64(1.5));
+        assert_eq!(parse(&mut f, "9007199254740993").as_f64_unchecked(), 9007199254740992.0);
+        let hello = parse(&mut f, "\"hello\""); assert_eq!(stringify(&f, hello, None).as_deref(), Some("\"hello\""));
+        let latin1 = parse(&mut f, "\"caf\u{00e9}\""); let id = latin1.as_string().expect("string");
+        assert!(!f.heap.strings.is_utf16(id) && f.heap.strings.as_latin1(id) == Some(&[0x63, 0x61, 0x66, 0xE9][..]));
+        let escaped = parse(&mut f, r#""a\"b\\c\/d\b\f\n\r\t\u0041""#);
+        assert_eq!(stringify(&f, escaped, None).as_deref(), Some(r#""a\"b\\c/d\b\f\n\r\tA""#));
+        let lone = parse(&mut f, r#""\ud800""#); assert_eq!(stringify(&f, lone, None).as_deref(), Some(r#""\ud800""#));
+        let pair = parse(&mut f, r#""\ud83d\ude00""#); assert_eq!(stringify(&f, pair, None).as_deref(), Some("\"\u{1f600}\""));
+    }
+    #[test]
+    fn objects_and_arrays_use_heap_layouts() {
+        let mut f = fixture();
+        let proto_obj = f.heap.alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary)); f.heap.roots.push(Value::from_object(proto_obj));
+        let value = json_parse_into_heap("{\"a\":1,\"b\":[2,3]}", &mut f.heap, &mut f.atoms, Some(proto_obj), None).expect("object");
+        let id = value.as_object().expect("object"); assert_eq!(f.heap.proto_of(id), Some(proto_obj)); assert_eq!(f.heap.inline_cap(id), 2);
+        let atom = f.atoms.intern("a"); let slot = f.heap.shapes.lookup(f.heap.shape_of(id), atom).expect("a");
+        assert_eq!(f.heap.get_inline(id, slot.offset as u8), Some(Value::from_i32(1)));
+        assert_eq!(stringify(&f, value, None).as_deref(), Some("{\"a\":1,\"b\":[2,3]}"));
+        let duplicate = parse(&mut f, "{\"a\":1,\"a\":2}"); assert_eq!(stringify(&f, duplicate, None).as_deref(), Some("{\"a\":2}"));
+        let mut wide = String::from("{"); for index in 0..12 { if index > 0 { wide.push(','); } wide.push_str(&format!("\"k{index}\":{index}")); } wide.push('}');
+        let object = parse(&mut f, &wide); assert_eq!(f.heap.inline_cap(object.as_object().expect("object")), 8); assert_eq!(stringify(&f, object, None).as_deref(), Some(wide.as_str()));
+        let mut huge = String::from("{"); for index in 0..70 { if index > 0 { huge.push(','); } huge.push_str(&format!("\"p{index}\":{index}")); } huge.push('}');
+        let dict = parse(&mut f, &huge); assert_eq!(f.heap.shape_of(dict.as_object().expect("object")), ShapeId::DICT); assert_eq!(stringify(&f, dict, None).as_deref(), Some(huge.as_str()));
+        let ints = parse(&mut f, "[1,2,3]"); let floats = parse(&mut f, "[1,2.5,-0]"); let mixed = parse(&mut f, "[1,\"x\",null]"); let empty = parse(&mut f, "[]");
+        let elements_of = |v: Value| f.heap.header(v.as_object().expect("array")).elements.expect("elements");
+        let (e, e2, e3) = (elements_of(ints), elements_of(floats), elements_of(mixed));
+        assert!(matches!(f.heap.elements.get(e), Some(ElementsKind::PackedI32(_)))); assert!(matches!(f.heap.elements.get(e2), Some(ElementsKind::PackedF64(_))));
+        assert!(matches!(f.heap.elements.get(e3), Some(ElementsKind::PackedValues(_))));
+        assert_eq!(stringify(&f, ints, None).as_deref(), Some("[1,2,3]")); assert_eq!(stringify(&f, floats, None).as_deref(), Some("[1,2.5,0]"));
+        assert_eq!(stringify(&f, mixed, None).as_deref(), Some("[1,\"x\",null]")); assert_eq!(stringify(&f, empty, None).as_deref(), Some("[]"));
+    }
+    #[test]
+    fn enforces_depth_limit_and_rejects_bad_json() {
+        let mut f = fixture();
+        let ok = format!("{}1{}", "[".repeat(MAX_JSON_DEPTH), "]".repeat(MAX_JSON_DEPTH));
+        assert!(json_parse_into_heap(&ok, &mut f.heap, &mut f.atoms, None, None).is_ok());
+        let bad = format!("{}1{}", "[".repeat(MAX_JSON_DEPTH + 1), "]".repeat(MAX_JSON_DEPTH + 1));
+        let error = json_parse_into_heap(&bad, &mut f.heap, &mut f.atoms, None, None).expect_err("depth"); assert_eq!(error.kind, ErrorKind::SyntaxError);
+        for input in ["", "01", "-01", "1.", "1e", "[1,]", "{\"a\":1,}", "{\"a\" 1}", "tru", "\"unterminated", "\"\u{0001}\"", "\"\\x41\"", "\"\\u12\"", "1,2"] {
+            let error = json_parse_into_heap(input, &mut f.heap, &mut f.atoms, None, None).expect_err(input); assert_eq!(error.kind, ErrorKind::SyntaxError, "{input}");
+        }
+    }
+    #[test]
+    fn stringify_formats_and_rejects_cycles_and_bigint() {
+        let mut f = fixture();
+        let value = parse(&mut f, "{\"a\":[1,2],\"b\":{\"c\":1}}");
+        assert_eq!(stringify(&f, value, Some("  ")).as_deref(), Some("{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {\n    \"c\": 1\n  }\n}"));
+        assert_eq!(stringify(&f, Value::from_f64(1e21), None).as_deref(), Some("1e+21")); assert_eq!(stringify(&f, Value::from_f64(1e-7), None).as_deref(), Some("1e-7"));
+        assert_eq!(stringify(&f, Value::from_f64(1e-6), None).as_deref(), Some("0.000001")); assert_eq!(stringify(&f, Value::from_f64(f64::INFINITY), None).as_deref(), Some("null"));
+        assert_eq!(stringify(&f, Value::UNDEFINED, None), None);
+        let escaped_special = parse(&mut f, r#""<&>\u0000\u001f""#); assert_eq!(stringify(&f, escaped_special, None).as_deref(), Some(r#""<&>\u0000\u001f""#));
+        let function = f.heap.alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::NativeFn)); f.heap.roots.push(Value::from_object(function));
+        let array = parse(&mut f, "[0]"); let id = array.as_object().expect("array"); let elements = f.heap.header(id).elements.expect("elements");
+        f.heap.elements.set_elem(elements, 0, Value::from_object(function)); assert_eq!(stringify(&f, array, None).as_deref(), Some("[null]"));
+        let lone = f.heap.strings.intern_utf16(&[0xD800, 0x0041]); assert_eq!(stringify(&f, Value::from_string(lone), None).as_deref(), Some("\"\\ud800A\""));
+        let bigint = f.heap.alloc_bigint(num_bigint::BigInt::from(1));
+        let error = json_stringify_value(Value::from_bigint(bigint), &f.heap, &f.atoms, None).expect_err("bigint"); assert_eq!(error.kind, ErrorKind::TypeError);
+        let self_ref = f.heap.alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary)); f.heap.set_inline(self_ref, 0, Value::from_object(self_ref));
+        let atom = f.atoms.intern("self"); let mut header = f.heap.header(self_ref);
+        header.shape = f.heap.shapes.transition(ShapeId::EMPTY, atom, PropertyFlags::DEFAULT); f.heap.set_header(self_ref, &header);
+        let error = json_stringify_value(Value::from_object(self_ref), &f.heap, &f.atoms, None).expect_err("cycle"); assert_eq!(error.kind, ErrorKind::TypeError);
     }
 }
