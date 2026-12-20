@@ -6,10 +6,12 @@
 
 mod extra;
 
+use crate::builtins::object::define_data;
 use crate::error::ErrorKind;
 use crate::heap::Heap;
 use crate::host::HostHooks;
 use crate::realm::Realm;
+use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm, ops};
 
@@ -116,11 +118,8 @@ fn code_unit_at(heap: &mut Heap, id: StringId, index: usize) -> Option<u16> {
     heap.strings.code_units(id).get(index).copied()
 }
 
-fn reject_regexp(vm: &Vm, value: Value) -> R<()> {
-    let regexp = value
-        .as_object()
-        .is_some_and(|id| vm.heap.kind_of(id) == crate::heap::ObjectKind::RegExp);
-    if regexp {
+fn reject_regexp(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<()> {
+    if extra::is_regexp(vm, host, value)? {
         return Err(err(ErrorKind::TypeError, "argument must not be a RegExp"));
     }
     Ok(())
@@ -265,10 +264,10 @@ fn s_concat(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]
     Ok(Value::from_string(id))
 }
 
-fn s_ends(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn s_ends(vm: &mut Vm, h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let id = this_string_id(vm, this)?;
     let search_value = arg(args, 0);
-    reject_regexp(vm, search_value)?;
+    reject_regexp(vm, h, search_value)?;
     let search = to_str(vm, search_value)?;
     let len = vm.heap.strings.len(id) as usize;
     let end = if arg(args, 1).is_undefined() {
@@ -280,10 +279,10 @@ fn s_ends(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) 
     Ok(if found { TRUE } else { FALSE })
 }
 
-fn s_starts(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn s_starts(vm: &mut Vm, h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let id = this_string_id(vm, this)?;
     let search_value = arg(args, 0);
-    reject_regexp(vm, search_value)?;
+    reject_regexp(vm, h, search_value)?;
     let search = to_str(vm, search_value)?;
     let len = vm.heap.strings.len(id) as usize;
     let position = to_integer_or_infinity(vm, arg(args, 1))?;
@@ -291,10 +290,10 @@ fn s_starts(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]
     Ok(if found { TRUE } else { FALSE })
 }
 
-fn s_includes(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn s_includes(vm: &mut Vm, h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let id = this_string_id(vm, this)?;
     let search_value = arg(args, 0);
-    reject_regexp(vm, search_value)?;
+    reject_regexp(vm, h, search_value)?;
     let search = to_str(vm, search_value)?;
     let len = vm.heap.strings.len(id) as usize;
     let position = to_integer_or_infinity(vm, arg(args, 1))?;
@@ -406,6 +405,8 @@ fn s_to_well(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value])
 fn s_locale(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let id = this_string_id(vm, this)?;
     let that = to_str(vm, arg(args, 0))?;
+    let id = string_ops::normalize(&mut vm.heap, id, NormalizationForm::Nfc);
+    let that = string_ops::normalize(&mut vm.heap, that, NormalizationForm::Nfc);
     let left = vm.heap.strings.code_units(id);
     let right = vm.heap.strings.code_units(that);
     let order = match left.cmp(&right) {
@@ -548,9 +549,7 @@ const PROTO_METHODS: &[(&str, NativeFnPtr)] = &[
     ("valueOf", s_string),
     ("trim", s_trim_all),
     ("trimStart", s_trim_start),
-    ("trimLeft", s_trim_start),
     ("trimEnd", s_trim_end),
-    ("trimRight", s_trim_end),
     #[cfg(feature = "annex-b")]
     ("substr", s_substr),
 ];
@@ -571,6 +570,29 @@ pub(super) fn install_static_and_core(
     }
     for &(name, func) in PROTO_METHODS {
         method(vm, host, proto, name, func);
+    }
+    let method_flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
+    let trim_start_atom = vm.atoms.intern("trimStart");
+    if let Ok(trim_start) = crate::vm::get_property(vm, host, proto, trim_start_atom) {
+        let atom = vm.atoms.intern("trimLeft");
+        let _ = define_data(vm, string_proto, atom, trim_start, method_flags);
+    }
+    let trim_end_atom = vm.atoms.intern("trimEnd");
+    if let Ok(trim_end) = crate::vm::get_property(vm, host, proto, trim_end_atom) {
+        let atom = vm.atoms.intern("trimRight");
+        let _ = define_data(vm, string_proto, atom, trim_end, method_flags);
+    }
+    let constructor_atom = vm.atoms.intern("constructor");
+    let _ = define_data(
+        vm,
+        string_proto,
+        constructor_atom,
+        string_ctor,
+        method_flags,
+    );
+    let prototype_atom = vm.atoms.intern("prototype");
+    if let Some(ctor_id) = string_ctor.as_object() {
+        let _ = define_data(vm, ctor_id, prototype_atom, proto, PropertyFlags::NONE);
     }
 }
 

@@ -9,31 +9,37 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use crate::atom::Atom;
+use crate::builtins::object::{define_data, set_function_meta};
+use crate::builtins::proxy::is_callable_value as is_callable;
 use crate::builtins::regexp_cache::{
-    self, CompiledRegExp, RegExpCache, RegExpMatch, advance_string_index as advance,
+    CompiledRegExp, RegExpCache, RegExpMatch, advance_string_index as advance,
     escape_regexp_pattern_units as escape_pat,
+};
+use crate::builtins::symbol::{
+    SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPLIT,
 };
 use crate::builtins::uri;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_CALLABLE, Heap, ObjectKind, SlabClass};
+use crate::heap::{FLAG_CTOR, Heap, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::parser::RegExpFlags;
+use crate::shape::PropertyFlags;
 use crate::value::{ShapeId, StringId, SymbolId, Value};
-use crate::vm::{NativeFnPtr, Vm, ops};
+use crate::vm::{NativeFnPtr, Vm};
 
 use super::string_ops;
-use super::{SYMBOL_ITERATOR, this_string_id, to_length, to_uint32};
+use super::{SYMBOL_ITERATOR, to_uint32};
 use crate::builtins::{
-    FALSE, R, TRUE, arg, err, fresh_object, global_fn, make_array_owned, method, set_prop, to_num,
-    to_str, with_roots,
+    FALSE, R, TRUE, arg, err, fresh_object, global_fn, make_array_owned, method, set_prop, to_bool,
+    to_num, to_str, with_roots,
 };
 
-const SOURCE: &str = "\u{0}ksStringSource";
-const FLAGS: &str = "\u{0}ksStringFlags";
-const INPUT: &str = "\u{0}ksStringInput";
-const INDEX: &str = "\u{0}ksStringIndex";
 const TARGET: &str = "\u{0}ksStringTarget";
-const DONE: &str = "\u{0}ksStringDone";
+const INDEX: &str = "\u{0}ksStringIndex";
+
+const UNICODE_MASK: u16 = RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS;
+const METHOD_FLAGS: PropertyFlags =
+    PropertyFlags(PropertyFlags::WRITABLE.0 | PropertyFlags::CONFIGURABLE.0);
 
 thread_local! {
     static REGEX_CACHE: RefCell<RegExpCache> = RefCell::new(RegExpCache::new());
@@ -51,74 +57,25 @@ fn terr(msg: &str) -> JsError {
     err(ErrorKind::TypeError, msg)
 }
 
-fn rarg(source: StringId, flags: RegExpFlags) -> RegexArg {
-    RegexArg::new(None, source, flags)
+fn require_coercible(this: Value) -> R<Value> {
+    if this.is_nullish() {
+        return Err(terr("String method called on null or undefined"));
+    }
+    Ok(this)
 }
 
 #[derive(Clone, Copy)]
 struct RegexArg {
-    object: Option<Value>,
     source: StringId,
     flags: RegExpFlags,
 }
 
-impl RegexArg {
-    fn new(object: Option<Value>, source: StringId, flags: RegExpFlags) -> Self {
-        Self {
-            object,
-            source,
-            flags,
-        }
-    }
-}
-
-fn is_global(flags: RegExpFlags) -> bool {
-    flags.0 & RegExpFlags::GLOBAL != 0
-}
-
-const UNICODE_MASK: u16 = RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS;
-
-fn is_callable(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let h = vm.heap.header(id);
-    matches!(h.kind, ObjectKind::Closure | ObjectKind::NativeFn)
-        || (h.kind == ObjectKind::Host && h.flags & FLAG_CALLABLE != 0)
+fn rarg(source: StringId, flags: RegExpFlags) -> RegexArg {
+    RegexArg { source, flags }
 }
 
 fn compile_re(units: &[u16], flags: RegExpFlags) -> R<Rc<CompiledRegExp>> {
     REGEX_CACHE.with(|cache| cache.borrow_mut().compile(units, flags))
-}
-
-fn regex_obj(vm: &Vm, value: Value) -> R<Option<RegexArg>> {
-    let Some(id) = value
-        .as_object()
-        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::RegExp)
-    else {
-        return Ok(None);
-    };
-    let payload = vm.heap.header(id).payload as u32;
-    let data = vm
-        .heap
-        .regexps
-        .get_raw(payload)
-        .copied()
-        .ok_or_else(|| terr("invalid RegExp object"))?;
-    let flags = regexp_cache::parse_regexp_flags_from_heap(&vm.heap, data.flags)?;
-    Ok(Some(RegexArg::new(Some(value), data.source, flags)))
-}
-
-fn regex_arg(vm: &mut Vm, value: Value, empty: bool, flags: RegExpFlags) -> R<RegexArg> {
-    if let Some(found) = regex_obj(vm, value)? {
-        return Ok(found);
-    }
-    let source = if empty && value.is_undefined() {
-        StringId::EMPTY
-    } else {
-        to_str(vm, value)?
-    };
-    Ok(rarg(source, flags))
 }
 
 fn exec_at(vm: &mut Vm, arg: &RegexArg, input: StringId, start: u32) -> R<Option<RegExpMatch>> {
@@ -135,33 +92,6 @@ fn fset(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, t: Value, n: &str, v: Value) 
     let atom = vm.atoms.intern(n);
     crate::vm::set_property(vm, host, t, atom, v, false)?;
     Ok(())
-}
-
-fn exec_re(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    arg: &RegexArg,
-    input: StringId,
-) -> R<Option<RegExpMatch>> {
-    let Some(object) = arg.object else {
-        return exec_at(vm, arg, input, 0);
-    };
-    if !is_global(arg.flags) && arg.flags.0 & RegExpFlags::STICKY == 0 {
-        return exec_at(vm, arg, input, 0);
-    }
-    let last_index = fget(vm, host, object, "lastIndex")?;
-    let start = to_length(vm, last_index)? as u32;
-    let matched = exec_at(vm, arg, input, start)?;
-    let end = matched.as_ref().map_or(0, |m| m.range.end);
-    fset(vm, host, object, "lastIndex", vnum(end))?;
-    Ok(matched)
-}
-
-fn reset_re(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, arg: &RegexArg) -> R<()> {
-    let Some(object) = arg.object else {
-        return Ok(());
-    };
-    fset(vm, host, object, "lastIndex", vnum(0))
 }
 
 fn slice_range(heap: &mut Heap, input: StringId, range: &Range<u32>) -> Value {
@@ -213,81 +143,129 @@ fn named_groups_object(
     })
 }
 
-fn build_match(
+fn symbol_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    input: StringId,
-    matched: &RegExpMatch,
+    target: Value,
+    symbol: SymbolId,
 ) -> R<Value> {
+    let key = Atom::from_symbol(symbol);
+    crate::vm::get_property(vm, host, target, key)
+}
+
+fn get_method(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    symbol: SymbolId,
+) -> R<Value> {
+    let method = symbol_property(vm, host, target, symbol)?;
+    if method.is_nullish() {
+        return Ok(Value::UNDEFINED);
+    }
+    if !is_callable(vm, method) {
+        return Err(terr("Symbol method is not a function"));
+    }
+    Ok(method)
+}
+
+pub(super) fn is_regexp(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<bool> {
+    let Some(id) = value.as_object() else {
+        return Ok(false);
+    };
+    let matcher = symbol_property(vm, host, value, SYMBOL_MATCH)?;
+    if !matcher.is_nullish() {
+        return Ok(to_bool(vm, matcher));
+    }
+    Ok(vm.heap.kind_of(id) == ObjectKind::RegExp)
+}
+
+fn regexp_create(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    pattern: Value,
+    flags: Value,
+) -> R<Value> {
+    let atom = vm.atoms.intern("RegExp");
+    let ctor = vm
+        .global_binding(atom)
+        .map(|binding| binding.value)
+        .ok_or_else(|| terr("RegExp constructor is missing"))?;
     with_roots(vm, |vm| {
-        vm.root_temp(sv(input));
-        let mut values = Vec::with_capacity(matched.captures.len() + 1);
-        values.push(slice_range(&mut vm.heap, input, &matched.range));
-        for capture in &matched.captures {
-            let value = capture
-                .as_ref()
-                .map_or(Value::UNDEFINED, |r| slice_range(&mut vm.heap, input, r));
-            values.push(value);
-        }
-        let array = make_array_owned(vm, values)?;
-        vm.root_temp(array);
-        let h = &mut *host;
-        let start = vnum(matched.range.start);
-        set_prop(vm, h, array, "index", start);
-        set_prop(vm, h, array, "input", sv(input));
-        let groups = named_groups_object(vm, h, input, matched)?;
-        vm.root_temp(groups);
-        set_prop(vm, h, array, "groups", groups);
-        Ok(array)
+        vm.root_temp(ctor);
+        vm.root_temp(pattern);
+        vm.root_temp(flags);
+        crate::vm::construct_value_inner(vm, host, ctor, &[pattern, flags])
     })
+}
+
+fn call_symbol_method(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    symbol: SymbolId,
+    args: &[Value],
+) -> R<Option<Value>> {
+    let method = get_method(vm, host, target, symbol)?;
+    if method.is_undefined() {
+        return Ok(None);
+    }
+    let result = with_roots(vm, |vm| {
+        vm.root_temp(method);
+        for &value in args {
+            vm.root_temp(value);
+        }
+        vm.call_value(method, target, args, &mut *host)
+    })?;
+    Ok(Some(result))
 }
 
 fn s_match(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let input = this_string_id(vm, this)?;
-    let arg = regex_arg(vm, arg(args, 0), true, RegExpFlags(0))?;
-    if !is_global(arg.flags) {
-        let Some(matched) = exec_re(vm, host, &arg, input)? else {
-            return Ok(Value::NULL);
-        };
-        return build_match(vm, host, input, &matched);
-    }
+    let receiver = require_coercible(this)?;
+    let regexp = arg(args, 0);
     with_roots(vm, |vm| {
-        vm.root_temp(sv(input));
-        let units = vm.heap.strings.code_units(input);
-        let unicode = arg.flags.0 & UNICODE_MASK != 0;
-        let mut ranges: Vec<Range<u32>> = Vec::new();
-        let mut cursor = 0u32;
-        while cursor <= units.len() as u32 {
-            let Some(matched) = exec_at(vm, &arg, input, cursor)? else {
-                break;
-            };
-            let range = matched.range;
-            cursor = if range.is_empty() {
-                advance(&units, range.end, unicode)
-            } else {
-                range.end
-            };
-            ranges.push(range);
+        vm.root_temp(receiver);
+        vm.root_temp(regexp);
+        if regexp.is_object()
+            && let Some(result) =
+                call_symbol_method(vm, &mut *host, regexp, SYMBOL_MATCH, &[receiver])?
+        {
+            return Ok(result);
         }
-        reset_re(vm, &mut *host, &arg)?;
-        if ranges.is_empty() {
-            return Ok(Value::NULL);
+        let input = to_str(vm, receiver)?;
+        let input_value = sv(input);
+        vm.root_temp(input_value);
+        let rx = regexp_create(vm, &mut *host, regexp, Value::UNDEFINED)?;
+        vm.root_temp(rx);
+        match call_symbol_method(vm, &mut *host, rx, SYMBOL_MATCH, &[input_value])? {
+            Some(result) => Ok(result),
+            None => Err(terr("RegExp @@match is not a function")),
         }
-        let values = ranges
-            .iter()
-            .map(|r| slice_range(&mut vm.heap, input, r))
-            .collect();
-        make_array_owned(vm, values)
     })
 }
 
-fn s_search(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let input = this_string_id(vm, this)?;
-    let arg = regex_arg(vm, arg(args, 0), true, RegExpFlags(0))?;
-    let matched = exec_at(vm, &arg, input, 0)?;
-    Ok(Value::from_i32(
-        matched.map_or(-1, |m| m.range.start as i32),
-    ))
+fn s_search(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    let receiver = require_coercible(this)?;
+    let regexp = arg(args, 0);
+    with_roots(vm, |vm| {
+        vm.root_temp(receiver);
+        vm.root_temp(regexp);
+        if regexp.is_object()
+            && let Some(result) =
+                call_symbol_method(vm, &mut *host, regexp, SYMBOL_SEARCH, &[receiver])?
+        {
+            return Ok(result);
+        }
+        let input = to_str(vm, receiver)?;
+        let input_value = sv(input);
+        vm.root_temp(input_value);
+        let rx = regexp_create(vm, &mut *host, regexp, Value::UNDEFINED)?;
+        vm.root_temp(rx);
+        match call_symbol_method(vm, &mut *host, rx, SYMBOL_SEARCH, &[input_value])? {
+            Some(result) => Ok(result),
+            None => Err(terr("RegExp @@search is not a function")),
+        }
+    })
 }
 
 fn iter_result(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, done: bool) -> R<Value> {
@@ -307,16 +285,59 @@ fn iter_result(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, done: bo
     })
 }
 
-fn sym_method(
+fn define_symbol_method(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
+    id: crate::value::ObjectId,
     symbol: SymbolId,
+    name: &str,
     func: NativeFnPtr,
+    length: u32,
 ) {
     let atom = Atom::from_symbol(symbol);
-    let native = vm.register_native(atom, func);
-    let _ = crate::vm::set_property(vm, host, target, atom, native, false);
+    let name_atom = vm.atoms.intern(name);
+    let native = vm.register_native(name_atom, func);
+    set_function_meta(vm, native, name, length);
+    if let Some(fn_id) = native.as_object() {
+        let mut header = vm.heap.header(fn_id);
+        header.flags = (header.flags & !FLAG_CTOR) | crate::builtins::FLAG_NON_CONSTRUCTIBLE;
+        vm.heap.set_header(fn_id, &header);
+    }
+    let _ = define_data(vm, id, atom, native, METHOD_FLAGS);
+}
+
+fn iterator_identity(
+    _vm: &mut Vm,
+    _h: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _a: &[Value],
+) -> R<Value> {
+    Ok(this)
+}
+
+fn add_iterator_symbol(vm: &mut Vm, target: Value) {
+    if let Some(id) = target.as_object() {
+        define_symbol_method(
+            vm,
+            id,
+            SYMBOL_ITERATOR,
+            "[Symbol.iterator]",
+            iterator_identity,
+            0,
+        );
+    }
+}
+
+fn sym_method(
+    vm: &mut Vm,
+    target: Value,
+    symbol: SymbolId,
+    name: &str,
+    func: NativeFnPtr,
+    length: u32,
+) {
+    if let Some(id) = target.as_object() {
+        define_symbol_method(vm, id, symbol, name, func, length);
+    }
 }
 
 fn new_iter(
@@ -336,6 +357,7 @@ fn new_iter(
             set_prop(vm, h, object, name, value);
         }
         method(vm, h, object, "next", next);
+        add_iterator_symbol(vm, object);
         Ok(object)
     })
 }
@@ -345,7 +367,8 @@ fn to_index(vm: &mut Vm, value: Value) -> R<u32> {
 }
 
 fn s_iter(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let input = this_string_id(vm, this)?;
+    let receiver = require_coercible(this)?;
+    let input = to_str(vm, receiver)?;
     new_iter(
         vm,
         host,
@@ -385,75 +408,95 @@ fn s_iter_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Val
     })
 }
 
-fn ma_new(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, input: StringId, arg: &RegexArg) -> R<Value> {
-    let props = [
-        (SOURCE, sv(arg.source)),
-        (FLAGS, Value::from_i32(i32::from(arg.flags.0))),
-        (INPUT, sv(input)),
-        (INDEX, vnum(0)),
-        (DONE, FALSE),
-    ];
-    new_iter(vm, host, ma_next, &props)
+fn require_global_flags(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, regexp: Value) -> R<()> {
+    let flags = fget(vm, host, regexp, "flags")?;
+    if flags.is_nullish() {
+        return Err(terr("flags is not coercible"));
+    }
+    let flags_id = to_str(vm, flags)?;
+    if !vm
+        .heap
+        .strings
+        .code_units(flags_id)
+        .contains(&u16::from(b'g'))
+    {
+        return Err(terr("matchAll requires a global RegExp"));
+    }
+    Ok(())
 }
 
-fn ma_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let _ = this
-        .as_object()
-        .ok_or_else(|| terr("bad iterator receiver"))?;
-    if fget(vm, host, this, DONE)? == TRUE {
-        return iter_result(vm, host, Value::UNDEFINED, true);
+fn is_builtin_match_all(vm: &mut Vm, value: Value) -> bool {
+    let Some(id) = value.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::NativeFn {
+        return false;
     }
-    let source = fget(vm, host, this, SOURCE)?
-        .as_string()
-        .ok_or_else(|| terr("invalid matchAll iterator"))?;
-    let flags_value = fget(vm, host, this, FLAGS)?;
-    let flags = RegExpFlags(ops::to_int32(vm, flags_value)? as u16);
-    let input = fget(vm, host, this, INPUT)?
-        .as_string()
-        .ok_or_else(|| terr("invalid matchAll iterator"))?;
-    let index_value = fget(vm, host, this, INDEX)?;
-    let index = to_index(vm, index_value)?;
-    let arg = rarg(source, flags);
-    let Some(matched) = exec_at(vm, &arg, input, index)? else {
-        fset(vm, host, this, DONE, TRUE)?;
-        return iter_result(vm, host, Value::UNDEFINED, true);
-    };
-    let units = vm.heap.strings.code_units(input);
-    let next = if matched.range.is_empty() {
-        advance(&units, matched.range.end, flags.0 & UNICODE_MASK != 0)
-    } else {
-        matched.range.end
-    };
-    let array = build_match(vm, &mut *host, input, &matched)?;
-    with_roots(vm, |vm| {
-        vm.root_temp(array);
-        let h = &mut *host;
-        fset(vm, h, this, INDEX, vnum(next))?;
-        iter_result(vm, h, array, false)
-    })
+    let name = vm.atoms.intern("[Symbol.matchAll]");
+    vm.natives
+        .get(header.aux_u32 as usize)
+        .is_some_and(|native| native.name == name)
+}
+
+fn call_match_all(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    input: Value,
+) -> R<Value> {
+    let method = get_method(vm, host, target, SYMBOL_MATCH_ALL)?;
+    if method.is_undefined() {
+        return Err(terr("RegExp @@matchAll is not a function"));
+    }
+    let builtin = is_builtin_match_all(vm, method);
+    let result = with_roots(vm, |vm| {
+        vm.root_temp(method);
+        vm.root_temp(input);
+        vm.call_value(method, target, &[input], &mut *host)
+    })?;
+    if builtin && result.is_object() {
+        add_iterator_symbol(vm, result);
+    }
+    Ok(result)
 }
 
 fn s_match_all(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let input = this_string_id(vm, this)?;
-    let flags = RegExpFlags(RegExpFlags::GLOBAL);
-    let arg = regex_arg(vm, arg(args, 0), true, flags)?;
-    if !is_global(arg.flags) {
-        return Err(terr("matchAll requires a global RegExp"));
-    }
-    ma_new(vm, host, input, &arg)
+    let receiver = require_coercible(this)?;
+    let regexp = arg(args, 0);
+    with_roots(vm, |vm| {
+        vm.root_temp(receiver);
+        vm.root_temp(regexp);
+        if regexp.is_object() {
+            if is_regexp(vm, &mut *host, regexp)? {
+                require_global_flags(vm, &mut *host, regexp)?;
+            }
+            let matcher = get_method(vm, &mut *host, regexp, SYMBOL_MATCH_ALL)?;
+            if !matcher.is_undefined() {
+                let builtin = is_builtin_match_all(vm, matcher);
+                let result = {
+                    vm.root_temp(matcher);
+                    vm.call_value(matcher, regexp, &[receiver], &mut *host)?
+                };
+                if builtin && result.is_object() {
+                    add_iterator_symbol(vm, result);
+                }
+                return Ok(result);
+            }
+        }
+        let input = to_str(vm, receiver)?;
+        let input_value = sv(input);
+        vm.root_temp(input_value);
+        let flags = sv(vm.heap.strings.intern_latin1(b"g"));
+        let rx = regexp_create(vm, &mut *host, regexp, flags)?;
+        vm.root_temp(rx);
+        call_match_all(vm, &mut *host, rx, input_value)
+    })
 }
 
 enum Replacement {
     Function(Value),
     Template(Vec<u16>),
-}
-
-fn prepare_re(vm: &mut Vm, value: Value) -> R<Replacement> {
-    if is_callable(vm, value) {
-        return Ok(Replacement::Function(value));
-    }
-    let id = to_str(vm, value)?;
-    Ok(Replacement::Template(vm.heap.strings.code_units(id)))
 }
 
 fn push_range(out: &mut Vec<u16>, input: &[u16], range: &Range<u32>) {
@@ -606,7 +649,7 @@ fn replace_re(
     let units = vm.heap.strings.code_units(input);
     let mut out = Vec::new();
     if !global {
-        let Some(m) = exec_re(vm, host, arg, input)? else {
+        let Some(m) = exec_at(vm, arg, input, 0)? else {
             return Ok(input);
         };
         out.extend_from_slice(&units[..m.range.start as usize]);
@@ -614,8 +657,9 @@ fn replace_re(
         out.extend_from_slice(&units[m.range.end as usize..]);
         return intern_units(&mut vm.heap, &out);
     }
-    reset_re(vm, host, arg)?;
-    let (mut last_end, mut cursor, len) = (0usize, 0usize, units.len());
+    let len = units.len();
+    let mut last_end = 0usize;
+    let mut cursor = 0usize;
     while cursor <= len {
         let Some(m) = exec_at(vm, arg, input, cursor as u32)? else {
             break;
@@ -631,24 +675,18 @@ fn replace_re(
         };
     }
     out.extend_from_slice(&units[last_end..]);
-    reset_re(vm, host, arg)?;
     intern_units(&mut vm.heap, &out)
 }
 
-fn run_replace(
+fn run_replace_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     input: StringId,
-    search: Value,
+    search: StringId,
     repl: &Replacement,
     all: bool,
 ) -> R<StringId> {
-    if let Some(found) = regex_obj(vm, search)? {
-        let global = is_global(found.flags) || all;
-        return replace_re(vm, host, input, &found, repl, global);
-    }
-    let pattern = to_str(vm, search)?;
-    let units = vm.heap.strings.code_units(pattern);
+    let units = vm.heap.strings.code_units(search);
     let escaped = escape_pat(&units);
     let source = vm.heap.strings.intern_utf16(&escaped);
     replace_re(vm, host, input, &rarg(source, RegExpFlags(0)), repl, all)
@@ -661,21 +699,53 @@ fn do_replace(
     args: &[Value],
     all: bool,
 ) -> R<Value> {
-    let input = this_string_id(vm, this)?;
+    let receiver = require_coercible(this)?;
     let search = arg(args, 0);
-    if all
-        && let Some(found) = regex_obj(vm, search)?
-        && !is_global(found.flags)
-    {
-        return Err(terr("replaceAll requires a global RegExp"));
-    }
-    let repl = prepare_re(vm, arg(args, 1))?;
+    let replace_value = arg(args, 1);
     with_roots(vm, |vm| {
-        vm.root_temp(sv(input));
-        if let Replacement::Function(f) = &repl {
-            vm.root_temp(*f);
+        vm.root_temp(receiver);
+        vm.root_temp(search);
+        vm.root_temp(replace_value);
+        if search.is_object() {
+            if all && is_regexp(vm, &mut *host, search)? {
+                let flags = fget(vm, &mut *host, search, "flags")?;
+                if flags.is_nullish() {
+                    return Err(terr("flags is not coercible"));
+                }
+                vm.root_temp(flags);
+                let flags_id = to_str(vm, flags)?;
+                if !vm
+                    .heap
+                    .strings
+                    .code_units(flags_id)
+                    .contains(&u16::from(b'g'))
+                {
+                    return Err(terr("replaceAll requires a global RegExp"));
+                }
+            }
+            if let Some(result) = call_symbol_method(
+                vm,
+                &mut *host,
+                search,
+                SYMBOL_REPLACE,
+                &[receiver, replace_value],
+            )? {
+                return Ok(result);
+            }
         }
-        let result = run_replace(vm, &mut *host, input, search, &repl, all)?;
+        let input = to_str(vm, receiver)?;
+        let input_value = sv(input);
+        vm.root_temp(input_value);
+        let search_id = to_str(vm, search)?;
+        vm.root_temp(sv(search_id));
+        let repl = if is_callable(vm, replace_value) {
+            Replacement::Function(replace_value)
+        } else {
+            let id = to_str(vm, replace_value)?;
+            vm.root_temp(sv(id));
+            Replacement::Template(vm.heap.strings.code_units(id))
+        };
+        let result = run_replace_string(vm, &mut *host, input, search_id, &repl, all)?;
         Ok(sv(result))
     })
 }
@@ -684,84 +754,48 @@ fn s_replace(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
     do_replace(vm, host, this, args, false)
 }
 
-fn s_replace_all(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, t: Value, a: &[Value]) -> R<Value> {
-    do_replace(vm, host, t, a, true)
+fn s_replace_all(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    do_replace(vm, host, this, args, true)
 }
 
-fn regex_split(vm: &mut Vm, arg: &RegexArg, input: StringId, limit: usize) -> R<Value> {
-    if limit == 0 {
-        return make_array_owned(vm, Vec::new());
-    }
-    let units = vm.heap.strings.code_units(input);
-    let len = units.len();
-    if len == 0 {
-        let empty_match = exec_at(vm, arg, input, 0)?.is_some();
-        let values = if empty_match {
-            Vec::new()
-        } else {
-            vec![sv(input)]
-        };
-        return make_array_owned(vm, values);
-    }
-    let unicode = arg.flags.0 & UNICODE_MASK != 0;
-    let mut pieces: Vec<Value> = Vec::new();
-    let (mut p, mut q) = (0usize, 0usize);
-    while q < len {
-        let Some(matched) = exec_at(vm, arg, input, q as u32)? else {
-            if arg.flags.0 & RegExpFlags::STICKY == 0 {
-                break;
-            }
-            q = advance(&units, q as u32, unicode) as usize;
-            continue;
-        };
-        let end = matched.range.end as usize;
-        if end == p {
-            q = advance(&units, q as u32, unicode) as usize;
-            continue;
-        }
-        let start = matched.range.start as usize;
-        pieces.push(slice_range(&mut vm.heap, input, &(p as u32..start as u32)));
-        if pieces.len() == limit {
-            return make_array_owned(vm, pieces);
-        }
-        (p, q) = (end, end);
-        for capture in &matched.captures {
-            let value = capture
-                .as_ref()
-                .map_or(Value::UNDEFINED, |r| slice_range(&mut vm.heap, input, r));
-            pieces.push(value);
-            if pieces.len() == limit {
-                return make_array_owned(vm, pieces);
-            }
-        }
-    }
-    if pieces.len() < limit {
-        pieces.push(slice_range(&mut vm.heap, input, &(p as u32..len as u32)));
-    }
-    make_array_owned(vm, pieces)
-}
-
-fn s_split(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let input = this_string_id(vm, this)?;
-    let limit = if arg(args, 1).is_undefined() {
-        u32::MAX
-    } else {
-        to_uint32(vm, arg(args, 1))?
-    };
-    if limit == 0 {
-        return make_array_owned(vm, Vec::new());
-    }
+fn s_split(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    let receiver = require_coercible(this)?;
     let separator = arg(args, 0);
-    if separator.is_undefined() {
-        return make_array_owned(vm, vec![sv(input)]);
-    }
-    if let Some(found) = regex_obj(vm, separator)? {
-        return regex_split(vm, &found, input, limit as usize);
-    }
-    let separator_id = to_str(vm, separator)?;
-    let parts = string_ops::split_str(&mut vm.heap, input, Some(separator_id), limit as usize);
-    let values = parts.into_iter().map(sv).collect();
-    make_array_owned(vm, values)
+    let limit = arg(args, 1);
+    with_roots(vm, |vm| {
+        vm.root_temp(receiver);
+        vm.root_temp(separator);
+        vm.root_temp(limit);
+        if separator.is_object()
+            && let Some(result) =
+                call_symbol_method(vm, &mut *host, separator, SYMBOL_SPLIT, &[receiver, limit])?
+        {
+            return Ok(result);
+        }
+        let input = to_str(vm, receiver)?;
+        let input_value = sv(input);
+        vm.root_temp(input_value);
+        let lim = if limit.is_undefined() {
+            u32::MAX
+        } else {
+            to_uint32(vm, limit)?
+        };
+        let separator_id = to_str(vm, separator)?;
+        if lim == 0 {
+            return make_array_owned(vm, Vec::new());
+        }
+        if separator.is_undefined() {
+            return make_array_owned(vm, vec![input_value]);
+        }
+        let parts = string_ops::split_str(&mut vm.heap, input, Some(separator_id), lim as usize);
+        let values = parts.into_iter().map(sv).collect();
+        make_array_owned(vm, values)
+    })
 }
 
 macro_rules! uri_global {
@@ -791,7 +825,7 @@ pub(super) fn install_extra(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Va
     for &(name, func) in methods {
         method(vm, host, proto, name, func);
     }
-    sym_method(vm, host, proto, SYMBOL_ITERATOR, s_iter);
+    sym_method(vm, proto, SYMBOL_ITERATOR, "[Symbol.iterator]", s_iter, 0);
     let _ = global_fn(vm, "encodeURI", g_encode_uri);
     let _ = global_fn(vm, "encodeURIComponent", g_encode_comp);
     let _ = global_fn(vm, "decodeURI", g_decode_uri);
