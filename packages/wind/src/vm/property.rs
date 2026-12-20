@@ -21,6 +21,24 @@ pub(crate) fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
 
+fn nullish_receiver(recv: Value) -> &'static str {
+    if recv.is_null() { "null" } else { "undefined" }
+}
+
+fn nullish_get_error(recv: Value, property: &str) -> JsError {
+    type_error(&format!(
+        "Cannot read properties of {} (reading '{property}')",
+        nullish_receiver(recv)
+    ))
+}
+
+fn nullish_set_error(recv: Value, property: &str) -> JsError {
+    type_error(&format!(
+        "Cannot set properties of {} (setting '{property}')",
+        nullish_receiver(recv)
+    ))
+}
+
 pub(crate) fn atom_text_is(vm: &Vm, atom: Atom, name: &str) -> bool {
     vm.atoms.resolve(atom).is_some_and(|text| text == name)
 }
@@ -134,6 +152,10 @@ pub fn get_property(
     recv: Value,
     atom: Atom,
 ) -> Result<Value, JsError> {
+    if recv.is_nullish() {
+        let property = vm.atoms.resolve(atom).unwrap_or("<symbol>");
+        return Err(nullish_get_error(recv, property));
+    }
     let Some(id) = recv.as_object() else {
         return get_primitive_property(vm, host, recv, atom);
     };
@@ -159,6 +181,10 @@ pub fn set_property(
     value: Value,
     strict: bool,
 ) -> Result<bool, JsError> {
+    if target.is_nullish() {
+        let property = vm.atoms.resolve(atom).unwrap_or("<symbol>");
+        return Err(nullish_set_error(target, property));
+    }
     let Some(id) = target.as_object() else {
         return Ok(false);
     };
@@ -406,6 +432,9 @@ fn get_index(
     recv: Value,
     index: u32,
 ) -> Result<Value, JsError> {
+    if recv.is_nullish() {
+        return Err(nullish_get_error(recv, &index.to_string()));
+    }
     if let Some(id) = recv.as_object() {
         let header = vm.heap.header(id);
         if header.kind == ObjectKind::Host {
@@ -470,6 +499,9 @@ fn set_index(
     value: Value,
     strict: bool,
 ) -> Result<bool, JsError> {
+    if target.is_nullish() {
+        return Err(nullish_set_error(target, &index.to_string()));
+    }
     let Some(id) = target.as_object() else {
         return Ok(false);
     };
@@ -654,6 +686,68 @@ mod tests {
             eval(source),
             "1,-1,9223372036854775807,5|18446744073709551615,0,3"
         );
+    }
+
+    #[test]
+    fn nullish_property_and_element_access_throws_type_error() {
+        for (source, kind, message) in [
+            (
+                "null.x",
+                ErrorKind::TypeError,
+                "Cannot read properties of null (reading 'x')",
+            ),
+            (
+                "undefined.x",
+                ErrorKind::TypeError,
+                "Cannot read properties of undefined (reading 'x')",
+            ),
+            (
+                "null[0]",
+                ErrorKind::TypeError,
+                "Cannot read properties of null (reading '0')",
+            ),
+            (
+                "undefined[0]",
+                ErrorKind::TypeError,
+                "Cannot read properties of undefined (reading '0')",
+            ),
+            (
+                "null.x = 1",
+                ErrorKind::TypeError,
+                "Cannot set properties of null (setting 'x')",
+            ),
+            (
+                "undefined[0] = 1",
+                ErrorKind::TypeError,
+                "Cannot set properties of undefined (setting '0')",
+            ),
+        ] {
+            let error = crate::eval_fresh(source).expect_err(source);
+            assert_eq!(error.kind, kind, "{source}");
+            assert_eq!(error.message, message, "{source}");
+        }
+    }
+
+    #[test]
+    fn optional_chaining_and_primitive_access_still_work() {
+        assert_eq!(
+            eval(
+                r#"(() => {
+                  const a = null?.x;
+                  const b = undefined?.x;
+                  const c = null?.[0];
+                  const d = undefined?.[0];
+                  return [a === undefined, b === undefined, c === undefined, d === undefined].join();
+                })()"#
+            ),
+            "true,true,true,true"
+        );
+        assert_eq!(eval(r#""abc".length"#), "3");
+        assert_eq!(eval("(1).toString()"), "1");
+        assert_eq!(eval("(42).toFixed(1)"), "42.0");
+        assert_eq!(eval("typeof true.toString"), "function");
+        assert_eq!(eval(r#"Symbol("s").description"#), "s");
+        assert_eq!(eval("(1n).toString()"), "1");
     }
 
     #[test]
