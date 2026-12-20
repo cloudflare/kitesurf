@@ -14,8 +14,9 @@ use crate::value::{ObjectId, ShapeId, Value};
 
 use super::Vm;
 use super::property::{
-    array_length, atom_key_value, atom_text_is, bump_proto_if_needed, get_property, is_callable,
-    read_own_slot, shape_has_prop, type_error, typed_view, write_own_slot,
+    array_length, atom_key_value, atom_text_is, bump_proto_if_needed, canonical_numeric_index,
+    get_property, is_callable, is_integer_indexed, read_own_slot, shape_has_prop, type_error,
+    typed_array_get, typed_numeric_index_valid, typed_view, write_own_slot,
 };
 
 fn is_proxy_object(header: ObjHeader) -> bool {
@@ -33,7 +34,7 @@ fn normalize_proxy(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> ObjHeader {
     next
 }
 
-fn atom_index(vm: &Vm, atom: Atom) -> Option<u32> {
+pub(crate) fn atom_index(vm: &Vm, atom: Atom) -> Option<u32> {
     let text = vm.atoms.resolve(atom)?;
     if text.is_empty() || text.len() > 10 || (text != "0" && text.starts_with('0')) {
         return None;
@@ -329,23 +330,18 @@ pub(super) fn get_primitive_property(
         }
         return Ok(Value::UNDEFINED);
     }
-    if recv.is_number() {
-        if let Some(proto) = vm.intrinsics.number_proto {
-            return get_on_proto_chain(vm, host, proto, recv, atom);
-        }
-        return Ok(Value::UNDEFINED);
-    }
-    if recv.is_bool() {
-        if let Some(proto) = vm.intrinsics.boolean_proto {
-            return get_on_proto_chain(vm, host, proto, recv, atom);
-        }
-        return Ok(Value::UNDEFINED);
-    }
-    if recv.is_bigint() {
-        if let Some(proto) = vm.intrinsics.bigint_proto {
-            return get_on_proto_chain(vm, host, proto, recv, atom);
-        }
-        return Ok(Value::UNDEFINED);
+    if recv.is_number() || recv.is_bool() || recv.is_bigint() {
+        let proto = if recv.is_number() {
+            vm.intrinsics.number_proto
+        } else if recv.is_bool() {
+            vm.intrinsics.boolean_proto
+        } else {
+            vm.intrinsics.bigint_proto
+        };
+        return match proto {
+            Some(proto) => get_on_proto_chain(vm, host, proto, recv, atom),
+            None => Ok(Value::UNDEFINED),
+        };
     }
     if recv.is_symbol() {
         let symbol_atom = vm.atoms.intern("Symbol");
@@ -371,14 +367,23 @@ pub(super) fn get_on_object(
 ) -> Result<GetStep, JsError> {
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
-        let key = atom_key_value(vm, atom);
         let value = host.host_get_prop(vm, header.host_handle(), recv, atom)?;
-        let _ = key;
         return Ok(Some((Some(value), None)));
     }
     if is_proxy_object(header) {
         normalize_proxy(vm, id, header);
         let value = proxy::proxy_get(vm, host, id, atom, recv)?;
+        return Ok(Some((Some(value), None)));
+    }
+    if header.kind == ObjectKind::TypedArray
+        && is_integer_indexed(vm, id)
+        && let Some(index) = canonical_numeric_index(vm, atom)
+    {
+        let value = if typed_numeric_index_valid(vm, id, index) {
+            typed_array_get(vm, id, index as u32).unwrap_or(Value::UNDEFINED)
+        } else {
+            Value::UNDEFINED
+        };
         return Ok(Some((Some(value), None)));
     }
     if let Some(value) = dense_element(vm, header, atom) {
@@ -498,6 +503,12 @@ pub(super) fn set_on_proto(
             }
             return Ok(true);
         }
+        if header.kind == ObjectKind::TypedArray
+            && is_integer_indexed(vm, proto)
+            && let Some(index) = canonical_numeric_index(vm, atom)
+        {
+            return Ok(!typed_numeric_index_valid(vm, proto, index));
+        }
         if header.shape == ShapeId::DICT {
             if let Some(dict) = vm.heap.dicts.get_raw(header.aux)
                 && let Some(entry) = dict.get(atom).copied()
@@ -505,11 +516,8 @@ pub(super) fn set_on_proto(
                 return invoke_proto_setter(vm, host, entry, recv, value, strict);
             }
         } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
-            if !slot.flags.is_writable() {
-                if strict {
-                    return Err(type_error("inherited property is not writable"));
-                }
-                return Ok(false);
+            if !slot.flags.is_writable() && strict {
+                return Err(type_error("inherited property is not writable"));
             }
             return Ok(false);
         }
@@ -612,6 +620,12 @@ fn delete_own_key(vm: &mut Vm, id: ObjectId, atom: Atom) -> Result<bool, JsError
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
         return Ok(false);
+    }
+    if header.kind == ObjectKind::TypedArray
+        && is_integer_indexed(vm, id)
+        && let Some(index) = canonical_numeric_index(vm, atom)
+    {
+        return Ok(!typed_numeric_index_valid(vm, id, index));
     }
     if named_own_configurable(vm, header, atom) == Some(false) {
         return Ok(false);
@@ -947,6 +961,12 @@ pub(crate) fn has_property_full(
         if is_proxy_object(header) {
             normalize_proxy(vm, current, header);
             return proxy::proxy_has(vm, host, current, atom);
+        }
+        if header.kind == ObjectKind::TypedArray
+            && is_integer_indexed(vm, current)
+            && let Some(index) = canonical_numeric_index(vm, atom)
+        {
+            return Ok(typed_numeric_index_valid(vm, current, index));
         }
         if let Some(elements) = header.elements
             && let Some(index) = atom_index(vm, atom)
