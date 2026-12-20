@@ -30,4 +30,6 @@ pub fn install_all(vm: &mut Vm, intrinsics: Intrinsics) {
     super::bigint::install_bigint_builtins(vm, &mut realm);
     super::date::install_date_builtins(vm, &mut realm);
     super::json::install_json_builtins(vm, &mut realm);
+    super::promise::install_promise_builtins(vm, &mut realm);
+    super::generator::install_iterator_builtins(vm, &mut realm);
 }
