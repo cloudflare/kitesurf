@@ -5,15 +5,24 @@
 //! Lowering for sync `for of` and async `for await` iterator loops.
 
 use crate::atom::Atom;
-use crate::builtins::symbol::SYMBOL_ASYNC_ITERATOR;
-use crate::compiler::bytecode::{ExtOp, Opcode};
-use crate::compiler::emit::{Compiler, FixupKind};
+use crate::builtins::symbol::{SYMBOL_ASYNC_ITERATOR, SYMBOL_ITERATOR};
+use crate::compiler::bytecode::{ExtOp, Opcode, PrimKind};
+use crate::compiler::emit::{Compiler, PendingHandler};
+use crate::compiler::scope::{pattern_names, BindingKind, NameList};
 use crate::error::Span;
-use crate::parser::ast::{ExprId, ForHead, StmtId};
 use crate::parser::PError as JsError;
+use crate::parser::ast::{ExprId, ExprKind, ForHead, PatId, StmtId, VarKind};
 use crate::value::Value;
 
-use super::{Ctx, R};
+use super::{
+    BlockExit, Ctx, FinalizerFrame, R, STATE_JUMP_BASE, STATE_NORMAL, STATE_RETURN, STATE_THROW,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IterKind {
+    Sync,
+    Await,
+}
 
 impl<'a> Compiler<'a> {
     pub(super) fn compile_for_of(
@@ -25,61 +34,7 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> R {
-        let scope_exit = self.enter_for_head_scope(left, span)?;
-        let result = self.compile_for_of_body(left, right, body, label, span, ctx);
-        if let Some(exit) = scope_exit {
-            self.leave_lexical_scope(exit, span);
-        }
-        result
-    }
-
-    fn compile_for_of_body(
-        &mut self,
-        left: &ForHead,
-        right: ExprId,
-        body: StmtId,
-        label: Option<Atom>,
-        span: Span,
-        ctx: &mut Ctx,
-    ) -> R {
-        let mut using = self.prepare_for_head_using(ctx, left, span)?;
-        let mark = self.temp_mark();
-        let obj = self.alloc_temp(span)?;
-        self.compile_expr_to(right, obj)?;
-        let iter = self.alloc_hidden_local(span)?;
-        self.emit_ext(ExtOp::GetIter, iter as u16, obj as u32, span);
-        let loop_label = self.new_label();
-        let done = self.new_label();
-        self.bind_label(loop_label);
-        self.reset_prepared_using(using.as_ref(), span);
-        let iter_mark = self.temp_mark();
-        let val = self.alloc_temp(span)?;
-        let pc = self.ctx().code.len();
-        self.emit_ext(
-            ExtOp::IterNext,
-            (val as u16) | ((iter as u16) << 8),
-            0,
-            span,
-        );
-        self.add_fixup(pc, done, FixupKind::ExtRel24);
-        let assigned = self.assign_for_head(left, val, span, ctx);
-        if assigned.is_ok() {
-            self.ctx_mut().break_stack.push((label, done, loop_label));
-            let body_result = self.compile_for_body_with_using(ctx, body, using.take(), span);
-            self.ctx_mut().break_stack.pop();
-            if let Err(err) = body_result {
-                self.free_temps(iter_mark);
-                self.free_temps(mark);
-                return Err(err);
-            }
-        }
-        self.free_temps(iter_mark);
-        assigned?;
-        self.emit_jmp_label(loop_label, span);
-        self.bind_label(done);
-        self.emit_ext(ExtOp::IterClose, iter as u16, 0, span);
-        self.free_temps(mark);
-        Ok(())
+        self.compile_for_head(IterKind::Sync, left, right, body, label, span, ctx)
     }
 
     pub(super) fn compile_for_await(
@@ -91,16 +46,13 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> R {
-        let scope_exit = self.enter_for_head_scope(left, span)?;
-        let result = self.compile_for_await_body(left, right, body, label, span, ctx);
-        if let Some(exit) = scope_exit {
-            self.leave_lexical_scope(exit, span);
-        }
-        result
+        self.compile_for_head(IterKind::Await, left, right, body, label, span, ctx)
     }
 
-    fn compile_for_await_body(
+    #[allow(clippy::too_many_arguments)]
+    fn compile_for_head(
         &mut self,
+        kind: IterKind,
         left: &ForHead,
         right: ExprId,
         body: StmtId,
@@ -108,107 +60,413 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> R {
+        let obj = self.alloc_hidden_local(span)?;
+        let tdz_exit = self.enter_tdz_head_scope(left, span)?;
+        let compiled = self.compile_expr_to(right, obj);
+        if let Some(exit) = tdz_exit {
+            self.leave_lexical_scope(exit, span);
+        }
+        compiled?;
+        let scope_exit = self.enter_for_head_scope(left, span)?;
+        let per_iteration = scope_exit
+            .as_ref()
+            .map(|exit| (exit.scope_idx, exit.start_reg));
+        let result =
+            self.compile_for_iter_body(kind, left, obj, body, label, span, ctx, per_iteration);
+        if let Some(exit) = scope_exit {
+            self.leave_lexical_scope(exit, span);
+        }
+        result
+    }
+
+    /// Creates the TDZ environment used to evaluate the RHS of a lexical head.
+    fn enter_tdz_head_scope(
+        &mut self,
+        left: &ForHead,
+        span: Span,
+    ) -> Result<Option<BlockExit>, JsError> {
+        let ForHead::Var(kind, decls) = left else {
+            return Ok(None);
+        };
+        if !matches!(
+            kind,
+            VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+        ) {
+            return Ok(None);
+        }
+        let start = self.ctx().locals_next as u8;
+        let scope_idx = self.push_scope_frame(start);
+        let binding_kind = if *kind == VarKind::Let {
+            BindingKind::Let
+        } else {
+            BindingKind::Const
+        };
+        let pats: Vec<PatId> = self
+            .arena
+            .declarators(*decls)
+            .iter()
+            .map(|decl| decl.pat)
+            .collect();
+        for pat in pats {
+            let mut names = NameList::new();
+            pattern_names(self.arena, pat, &mut names);
+            for &(atom, _) in &names {
+                let reg = self.alloc_hidden_local(span)?;
+                self.bind_local(atom, binding_kind, reg, u32::MAX, true, false)?;
+                self.emit_load_prim(PrimKind::Empty, reg, span);
+            }
+        }
+        Ok(Some(BlockExit {
+            scope_idx,
+            start_reg: start,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_for_iter_body(
+        &mut self,
+        kind: IterKind,
+        left: &ForHead,
+        obj: u8,
+        body: StmtId,
+        label: Option<Atom>,
+        span: Span,
+        ctx: &mut Ctx,
+        per_iteration: Option<(usize, u8)>,
+    ) -> R {
         let mut using = self.prepare_for_head_using(ctx, left, span)?;
-        let mark = self.temp_mark();
         let iter = self.alloc_hidden_local(span)?;
-        let next_method = self.alloc_hidden_local(span)?;
-        let async_mode = self.alloc_hidden_local(span)?;
-        let obj = self.alloc_temp(span)?;
-        self.compile_expr_to(right, obj)?;
-        self.emit_for_await_iterator(iter, next_method, async_mode, obj, span)?;
+        let next = self.alloc_hidden_local(span)?;
+        let async_mode = match kind {
+            IterKind::Sync => u8::MAX,
+            IterKind::Await => self.alloc_hidden_local(span)?,
+        };
+        let exhausted = self.alloc_hidden_local(span)?;
+        self.emit_bool(false, exhausted, span);
+        match kind {
+            IterKind::Sync => self.emit_sync_iterator_setup(iter, next, obj, span)?,
+            IterKind::Await => self.emit_async_iterator_setup(iter, next, async_mode, obj, span)?,
+        }
+
         let loop_label = self.new_label();
-        let done = self.new_label();
+        let cont_label = self.new_label();
+        let break_label = self.new_label();
+        let loop_exit = self.new_label();
+        let state_reg = self.alloc_hidden_local(span)?;
+        let value_reg = self.alloc_hidden_local(span)?;
+        let throw_reg = self.alloc_hidden_local(span)?;
+        self.emit_number(state_reg, f64::from(STATE_NORMAL), span)?;
+        let try_start = self.new_label();
+        let try_end = self.new_label();
+        let trap_label = self.new_label();
+        let finally_label = self.new_label();
+        let break_base = self.ctx().break_stack.len();
+        ctx.finalizers.push(FinalizerFrame {
+            state_reg,
+            value_reg,
+            finally_label,
+            break_base,
+            jumps: Vec::new(),
+        });
+        self.ctx_mut().handlers_pending.push(PendingHandler {
+            try_start,
+            try_end,
+            handler: trap_label,
+            catch_reg: throw_reg,
+            is_finally: false,
+        });
+
         self.bind_label(loop_label);
         self.reset_prepared_using(using.as_ref(), span);
         let iter_mark = self.temp_mark();
+        let result = self.alloc_temp(span)?;
+        if kind == IterKind::Await {
+            let sync_step = self.new_label();
+            let result_ready = self.new_label();
+            self.emit_jmp_if_false_label(async_mode, sync_step, span);
+            self.emit_call_zero(result, next, iter, span)?;
+            self.emit_ext(ExtOp::Await, result as u16, result as u32, span);
+            self.emit_jmp_label(result_ready, span);
+            self.bind_label(sync_step);
+            self.emit_call_zero(result, next, iter, span)?;
+            self.bind_label(result_ready);
+        } else {
+            self.emit_call_zero(result, next, iter, span)?;
+        }
+        self.emit_require_object(result, span)?;
+        let done_reg = self.alloc_temp(span)?;
+        let done_atom = self.atoms.intern("done");
+        self.emit_get_prop_atom(done_reg, result, done_atom, span)?;
+        let not_done = self.new_label();
+        self.emit_jmp_if_false_label(done_reg, not_done, span);
+        self.emit_bool(true, exhausted, span);
+        self.emit_jmp_label(loop_exit, span);
+        self.bind_label(not_done);
         let val = self.alloc_temp(span)?;
-        self.emit_for_await_step(val, iter, next_method, async_mode, done, span)?;
-        let assigned = self.assign_for_head(left, val, span, ctx);
-        if assigned.is_ok() {
-            self.ctx_mut().break_stack.push((label, done, loop_label));
-            let body_result = self.compile_for_body_with_using(ctx, body, using.take(), span);
-            self.ctx_mut().break_stack.pop();
-            if let Err(err) = body_result {
-                self.free_temps(iter_mark);
-                self.free_temps(mark);
-                return Err(err);
+        let value_atom = self.atoms.intern("value");
+        self.emit_get_prop_atom(val, result, value_atom, span)?;
+        if kind == IterKind::Await {
+            self.emit_ext(ExtOp::Await, val as u16, val as u32, span);
+        }
+
+        self.bind_label(try_start);
+        let assigned = self.assign_for_of_head(left, val, span, ctx);
+        self.free_temps(iter_mark);
+        if let Err(err) = assigned {
+            ctx.finalizers.pop();
+            return Err(err);
+        }
+        self.ctx_mut()
+            .break_stack
+            .push((label, break_label, cont_label));
+        let body_result = self.compile_for_body_with_using(ctx, body, using.take(), span);
+        self.ctx_mut().break_stack.pop();
+        if let Err(err) = body_result {
+            ctx.finalizers.pop();
+            return Err(err);
+        }
+        self.bind_label(cont_label);
+        if let Some((scope_idx, start_reg)) = per_iteration {
+            self.emit_scope_close_if_captured(scope_idx, start_reg, span);
+        }
+        self.emit_jmp_label(loop_label, span);
+        self.bind_label(break_label);
+        self.bind_label(try_end);
+        self.emit_jmp_label(finally_label, span);
+
+        self.bind_label(trap_label);
+        self.emit_mov(value_reg, throw_reg, span);
+        self.emit_number(state_reg, f64::from(STATE_THROW), span)?;
+        self.emit_jmp_label(finally_label, span);
+
+        let frame = ctx.finalizers.pop().expect("for-of finalizer frame");
+        self.bind_label(finally_label);
+        let skip_close = self.new_label();
+        self.emit_jmp_if_true_label(exhausted, skip_close, span);
+        match kind {
+            IterKind::Sync => self.emit_sync_close(iter, state_reg, value_reg, span)?,
+            IterKind::Await => self.emit_async_close(iter, state_reg, value_reg, span)?,
+        }
+        self.bind_label(skip_close);
+        if let Some((scope_idx, start_reg)) = per_iteration {
+            self.emit_scope_close_if_captured(scope_idx, start_reg, span);
+        }
+        self.emit_finalizer_dispatch(ctx, &frame, span)?;
+        self.bind_label(loop_exit);
+        Ok(())
+    }
+
+    fn assign_for_of_head(
+        &mut self,
+        left: &ForHead,
+        val: u8,
+        span: Span,
+        ctx: &mut Ctx,
+    ) -> Result<(), JsError> {
+        match left {
+            ForHead::Var(kind, decls) => {
+                if let Some(decl) = self.arena.declarators(*decls).first() {
+                    if kind.is_using() {
+                        self.emit_using_head_binding(ctx, decl.pat, val, span)?;
+                    } else {
+                        self.bind_pattern_from_reg(decl.pat, val, span)?;
+                    }
+                }
+                Ok(())
+            }
+            ForHead::Expr(expr) => {
+                let mut target = *expr;
+                while let ExprKind::Paren { inner } = self.arena.expr(target).kind {
+                    target = inner;
+                }
+                self.assign_destructure_expr(target, val, span)
             }
         }
-        self.free_temps(iter_mark);
-        assigned?;
-        self.emit_jmp_label(loop_label, span);
-        self.bind_label(done);
-        self.emit_ext(ExtOp::IterClose, iter as u16, 0, span);
+    }
+
+    fn emit_sync_iterator_setup(
+        &mut self,
+        iter: u8,
+        next: u8,
+        obj: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let method = self.alloc_temp(span)?;
+        self.emit_iterator_method(method, obj, SYMBOL_ITERATOR, span)?;
+        let present = self.new_label();
+        self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, method, present, span);
+        self.emit_throw_type_error(span)?;
+        self.bind_label(present);
+        self.emit_call_zero(iter, method, obj, span)?;
+        self.emit_require_object(iter, span)?;
+        let next_atom = self.atoms.intern("next");
+        self.emit_get_prop_atom(next, iter, next_atom, span)?;
         self.free_temps(mark);
         Ok(())
     }
 
-    /// Resolves the async iterator, or a sync token when Symbol.asyncIterator is absent.
-    fn emit_for_await_iterator(
+    fn emit_async_iterator_setup(
         &mut self,
         iter: u8,
-        next_method: u8,
+        next: u8,
         async_mode: u8,
         obj: u8,
         span: Span,
-    ) -> R {
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
         let method = self.alloc_temp(span)?;
-        let key = self.alloc_temp(span)?;
-        self.emit_const_value(key, Value::from_symbol(SYMBOL_ASYNC_ITERATOR), span)?;
-        self.emit_abc(Opcode::GetElem, method, obj, key, span);
+        self.emit_iterator_method(method, obj, SYMBOL_ASYNC_ITERATOR, span)?;
         let sync_init = self.new_label();
-        let iter_ready = self.new_label();
+        let ready = self.new_label();
         self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, method, sync_init, span);
         self.emit_call_zero(iter, method, obj, span)?;
-        self.emit_require_typeof_any(iter, &["object", "function"], span)?;
+        self.emit_require_object(iter, span)?;
         let next_atom = self.atoms.intern("next");
-        self.emit_get_prop_atom(next_method, iter, next_atom, span)?;
-        self.emit_require_typeof_any(next_method, &["function"], span)?;
+        self.emit_get_prop_atom(next, iter, next_atom, span)?;
         self.emit_bool(true, async_mode, span);
-        self.emit_jmp_label(iter_ready, span);
+        self.emit_jmp_label(ready, span);
         self.bind_label(sync_init);
-        self.emit_ext(ExtOp::GetIter, iter as u16, obj as u32, span);
+        self.emit_iterator_method(method, obj, SYMBOL_ITERATOR, span)?;
+        let present = self.new_label();
+        self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, method, present, span);
+        self.emit_throw_type_error(span)?;
+        self.bind_label(present);
+        self.emit_call_zero(iter, method, obj, span)?;
+        self.emit_require_object(iter, span)?;
+        self.emit_get_prop_atom(next, iter, next_atom, span)?;
         self.emit_bool(false, async_mode, span);
-        self.bind_label(iter_ready);
+        self.bind_label(ready);
+        self.free_temps(mark);
         Ok(())
     }
 
-    /// Awaits the next iterator result, checks `done`, and awaits the yielded value.
-    fn emit_for_await_step(
+    fn emit_iterator_method(
         &mut self,
-        val: u8,
-        iter: u8,
-        next_method: u8,
-        async_mode: u8,
-        done: usize,
+        method: u8,
+        obj: u8,
+        symbol: crate::value::SymbolId,
         span: Span,
-    ) -> R {
-        let sync_step = self.new_label();
-        let value_ready = self.new_label();
-        self.emit_jmp_if_false_label(async_mode, sync_step, span);
-        let result = self.alloc_temp(span)?;
-        self.emit_call_zero(result, next_method, iter, span)?;
-        self.emit_ext(ExtOp::Await, result as u16, result as u32, span);
-        self.emit_require_typeof_any(result, &["object", "function"], span)?;
-        let done_reg = self.alloc_temp(span)?;
-        let done_atom = self.atoms.intern("done");
-        self.emit_get_prop_atom(done_reg, result, done_atom, span)?;
-        self.emit_jmp_if_true_label(done_reg, done, span);
-        let value_atom = self.atoms.intern("value");
-        self.emit_get_prop_atom(val, result, value_atom, span)?;
-        self.emit_jmp_label(value_ready, span);
-        self.bind_label(sync_step);
-        let pc = self.ctx().code.len();
-        self.emit_ext(
-            ExtOp::IterNext,
-            (val as u16) | ((iter as u16) << 8),
-            0,
-            span,
-        );
-        self.add_fixup(pc, done, FixupKind::ExtRel24);
-        self.bind_label(value_ready);
-        self.emit_ext(ExtOp::Await, val as u16, val as u32, span);
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let key = self.alloc_temp(span)?;
+        self.emit_const_value(key, Value::from_symbol(symbol), span)?;
+        self.emit_abc(Opcode::GetElem, method, obj, key, span);
+        self.free_temps(mark);
         Ok(())
+    }
+
+    fn emit_sync_close(
+        &mut self,
+        iter: u8,
+        state_reg: u8,
+        value_reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        self.emit_iterator_close(false, iter, state_reg, value_reg, span)
+    }
+
+    fn emit_async_close(
+        &mut self,
+        iter: u8,
+        state_reg: u8,
+        value_reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        self.emit_iterator_close(true, iter, state_reg, value_reg, span)
+    }
+
+    /// Closes the iterator, forwarding errors only for non-throw completions.
+    fn emit_iterator_close(
+        &mut self,
+        is_async: bool,
+        iter: u8,
+        state_reg: u8,
+        value_reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let try_start = self.new_label();
+        let try_end = self.new_label();
+        let trap = self.new_label();
+        let done = self.new_label();
+        let mark = self.temp_mark();
+        let err_reg = self.alloc_temp(span)?;
+        self.ctx_mut().handlers_pending.push(PendingHandler {
+            try_start,
+            try_end,
+            handler: trap,
+            catch_reg: err_reg,
+            is_finally: false,
+        });
+        self.bind_label(try_start);
+        let ret = self.alloc_temp(span)?;
+        let return_atom = self.atoms.intern("return");
+        self.emit_get_prop_atom(ret, iter, return_atom, span)?;
+        let skip_call = self.new_label();
+        self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, ret, skip_call, span);
+        let result = self.alloc_temp(span)?;
+        self.emit_call_zero(result, ret, iter, span)?;
+        if is_async {
+            self.emit_ext(ExtOp::Await, result as u16, result as u32, span);
+        }
+        self.emit_require_object(result, span)?;
+        self.bind_label(skip_call);
+        self.bind_label(try_end);
+        self.emit_jmp_label(done, span);
+        self.bind_label(trap);
+        let keep = self.new_label();
+        let expected = self.alloc_temp(span)?;
+        let cmp = self.alloc_temp(span)?;
+        self.emit_number(expected, f64::from(STATE_THROW), span)?;
+        self.emit_abc(Opcode::StrictEq, cmp, state_reg, expected, span);
+        self.emit_jmp_if_true_label(cmp, keep, span);
+        self.emit_mov(value_reg, err_reg, span);
+        self.emit_number(state_reg, f64::from(STATE_THROW), span)?;
+        self.bind_label(keep);
+        self.bind_label(done);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_finalizer_dispatch(
+        &mut self,
+        ctx: &mut Ctx,
+        frame: &FinalizerFrame,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let base = self.alloc_temps(2, span)?;
+        let (state_reg, cmp) = (frame.state_reg, base + 1);
+        self.emit_number(base, f64::from(STATE_RETURN), span)?;
+        self.emit_abc(Opcode::StrictEq, cmp, state_reg, base, span);
+        let skip = self.new_label();
+        self.emit_jmp_if_false_label(cmp, skip, span);
+        self.emit_finalizer_return(ctx, frame.value_reg, span)?;
+        self.bind_label(skip);
+        self.emit_number(base, f64::from(STATE_THROW), span)?;
+        self.emit_abc(Opcode::StrictEq, cmp, state_reg, base, span);
+        let skip = self.new_label();
+        self.emit_jmp_if_false_label(cmp, skip, span);
+        self.emit_ext(ExtOp::Throw, frame.value_reg as u16, 0, span);
+        self.bind_label(skip);
+        for &slot in &frame.jumps {
+            self.emit_number(base, f64::from(STATE_JUMP_BASE + slot as i32), span)?;
+            self.emit_abc(Opcode::StrictEq, cmp, state_reg, base, span);
+            let skip = self.new_label();
+            self.emit_jmp_if_false_label(cmp, skip, span);
+            self.emit_finalizer_jump(ctx, slot / 2, slot % 2 == 1, span)?;
+            self.bind_label(skip);
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_require_object(&mut self, reg: u8, span: Span) -> Result<(), JsError> {
+        let non_null = self.new_label();
+        self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, reg, non_null, span);
+        self.emit_throw_type_error(span)?;
+        self.bind_label(non_null);
+        self.emit_require_typeof_any(reg, &["object", "function"], span)
     }
 
     fn emit_call_zero(
@@ -366,6 +624,114 @@ mod tests {
             }
             f();
             result;
+            "#);
+        assert_eq!(result, "1");
+    }
+
+    #[test]
+    fn for_of_closes_iterator_on_break_and_throw() {
+        let result = run(r#"
+            var closes = 0;
+            var iterable = {};
+            iterable[Symbol.iterator] = function () {
+              return {
+                next: function () { return { done: false, value: 1 }; },
+                return: function () { closes += 1; return {}; }
+              };
+            };
+            for (var x of iterable) break;
+            try {
+              for (var y of iterable) throw new Error("x");
+            } catch (error) {}
+            String(closes);
+            "#);
+        assert_eq!(result, "2");
+    }
+
+    #[test]
+    fn for_of_creates_fresh_lexical_binding_per_iteration() {
+        let result = run(r#"
+            let f = [];
+            for (let x of [1, 2, 3]) f.push(() => x);
+            f.map(fn => fn()).join(",");
+            "#);
+        assert_eq!(result, "1,2,3");
+    }
+
+    #[test]
+    fn for_of_head_tdz_and_missing_iterator() {
+        let result = run(r#"
+            var out = [];
+            try {
+              let x = 1;
+              for (let x of [x]) {}
+            } catch (error) {
+              out.push(error.name);
+            }
+            try {
+              for (var y of {}) {}
+            } catch (error) {
+              out.push(error.name);
+            }
+            out.join(",");
+            "#);
+        assert_eq!(result, "ReferenceError,TypeError");
+    }
+
+    #[test]
+    fn for_of_assignment_error_closes_iterator() {
+        let result = run(r#"
+            var closes = 0;
+            var iterable = {};
+            iterable[Symbol.iterator] = function () {
+              return {
+                next: function () { return { done: false, value: 1 }; },
+                return: function () { closes += 1; return {}; }
+              };
+            };
+            var x = { set attr(_) { throw new Error("set"); } };
+            try {
+              for (x.attr of iterable) {}
+            } catch (error) {}
+            String(closes);
+            "#);
+        assert_eq!(result, "1");
+    }
+
+    #[test]
+    fn for_await_closes_async_iterator_on_break() {
+        let result = run(r#"
+            var closes = 0;
+            var iterator = {
+              next: function () { return Promise.resolve({ done: false, value: 1 }); },
+              return: function () { closes += 1; return Promise.resolve({}); }
+            };
+            var iterable = {};
+            iterable[Symbol.asyncIterator] = function () { return iterator; };
+            async function f() {
+              for await (var x of iterable) break;
+            }
+            f();
+            String(closes);
+            "#);
+        assert_eq!(result, "1");
+    }
+
+    #[test]
+    fn for_await_null_return_method_is_forwarded() {
+        let result = run(r#"
+            var gets = 0;
+            var iterator = {
+              next: function () { return Promise.resolve({ done: false, value: 1 }); },
+              get return() { gets += 1; return null; }
+            };
+            var iterable = {};
+            iterable[Symbol.asyncIterator] = function () { return iterator; };
+            async function f() {
+              for await (var x of iterable) break;
+            }
+            f();
+            String(gets);
             "#);
         assert_eq!(result, "1");
     }

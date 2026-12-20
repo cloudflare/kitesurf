@@ -8,8 +8,7 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::scope::{
-    analyze_lexicals, collect_block_lexicals, collect_function_vars, pattern_names, BindingKind,
-    NameList,
+    analyze_lexicals, collect_block_lexicals, collect_function_vars, BindingKind,
 };
 use smallvec::SmallVec;
 use crate::parser::PError as JsError;
@@ -19,6 +18,9 @@ use crate::value::ChunkId;
 
 #[path = "direct_eval.rs"]
 mod direct_eval;
+
+#[path = "func_params.rs"]
+mod func_params;
 
 struct ParamPlan {
     slot: u8,
@@ -549,13 +551,13 @@ impl<'a> Compiler<'a> {
             match &node.kind {
                 PatKind::Ident(atom) => {
                     plan.kind = ParamKind::Simple;
-                    self.bind_local(*atom, BindingKind::Param, plan.slot, 0, false, false)?;
+                    self.bind_param_name(*atom, plan.slot)?;
                 }
                 PatKind::Rest(inner) => {
                     plan.kind = ParamKind::Rest(index as u16);
                     let inner = *inner;
                     if let PatKind::Ident(atom) = self.arena.pat(inner).kind {
-                        self.bind_local(atom, BindingKind::Param, plan.slot, 0, false, false)?;
+                        self.bind_param_name(atom, plan.slot)?;
                     } else {
                         self.bind_pattern_names_param(inner, span)?;
                     }
@@ -564,7 +566,7 @@ impl<'a> Compiler<'a> {
                     plan.kind = ParamKind::Default(*init);
                     let inner = *inner;
                     if let PatKind::Ident(atom) = self.arena.pat(inner).kind {
-                        self.bind_local(atom, BindingKind::Param, plan.slot, 0, false, false)?;
+                        self.bind_param_name(atom, plan.slot)?;
                     } else {
                         self.bind_pattern_names_param(inner, span)?;
                     }
@@ -580,61 +582,113 @@ impl<'a> Compiler<'a> {
                 self.emit_ext(ExtOp::RestParams, plan.slot as u16, leading as u32, span);
             }
         }
+        let separate = Self::has_parameter_expressions(&plans);
         let sloppy = !strict;
         let hoisted: SmallVec<[(Atom, BindingKind); 8]> = if func_has_var {
             collect_function_vars(arena, body_stmts, sloppy)
         } else {
             SmallVec::new()
         };
-        for (atom, kind) in hoisted {
-            if self.local_binding(atom).is_some() {
-                continue;
-            }
-            let reg = self.alloc_hidden_local(span)?;
-            self.bind_local(atom, kind, reg, 0, false, false)?;
-        }
         let mut resets: SmallVec<[u8; 4]> = SmallVec::new();
         let mut lexicals = collect_block_lexicals(arena, body_stmts);
         analyze_lexicals(arena, body_stmts, &mut lexicals);
-        for decl in lexicals {
-            if decl.kind == BindingKind::Function {
-                continue;
-            }
-            if self.local_binding(decl.atom).is_some() {
-                continue;
-            }
-            let needs_tdz = decl.needs_tdz;
-            let reg = self.alloc_hidden_local(span)?;
-            self.bind_local(decl.atom, decl.kind, reg, decl.init_pos, needs_tdz, false)?;
-            if needs_tdz {
-                resets.push(reg);
-            }
-        }
         if !is_arrow && func_has_dynamic_env {
             flags |= ChunkFlags::HAS_DYNAMIC_ENV;
         }
         let uses_arguments = !is_arrow && (func_mentions_arguments || func_has_dynamic_env);
-        let mut arguments_reg = None;
-        if (uses_arguments || (is_arrow && func_has_dynamic_env))
-            && self.local_binding(self.atom_arguments).is_none()
-        {
-            let reg = self.alloc_hidden_local(span)?;
-            self.bind_local(
-                self.atom_arguments,
-                BindingKind::Arguments,
-                reg,
-                0,
-                false,
-                false,
-            )?;
-            if !is_arrow {
-                arguments_reg = Some(reg);
-                flags |= ChunkFlags::NEEDS_ARGUMENTS;
+        if separate {
+            let mut arguments_reg = None;
+            if (uses_arguments || (is_arrow && func_has_dynamic_env))
+                && self.local_binding(self.atom_arguments).is_none()
+            {
+                let reg = self.alloc_hidden_local(span)?;
+                self.bind_local(
+                    self.atom_arguments,
+                    BindingKind::Arguments,
+                    reg,
+                    0,
+                    false,
+                    false,
+                )?;
+                if !is_arrow {
+                    arguments_reg = Some(reg);
+                    flags |= ChunkFlags::NEEDS_ARGUMENTS;
+                }
             }
-        }
-        self.ctx_mut().flags = flags;
-        for reg in resets {
-            self.emit_load_prim(PrimKind::Empty, reg, span);
+            self.ctx_mut().flags = flags;
+            if let Some(reg) = arguments_reg {
+                self.emit_ext(ExtOp::CreateArguments, reg as u16, 0, span);
+            }
+            self.emit_params_prologue(&plans, span)?;
+            let param_values = self.param_binding_regs();
+            let body_scope = self.push_scope_frame(self.ctx().locals_next as u8);
+            self.ctx_mut().func_scope = body_scope;
+            for (atom, kind) in hoisted {
+                let reg = self.alloc_hidden_local(span)?;
+                self.bind_local(atom, kind, reg, 0, false, false)?;
+                if let Some(&(_, param_reg)) = param_values.iter().find(|(name, _)| *name == atom) {
+                    self.emit_mov(reg, param_reg, span);
+                }
+            }
+            for decl in lexicals {
+                if decl.kind == BindingKind::Function {
+                    continue;
+                }
+                let needs_tdz = decl.needs_tdz;
+                let reg = self.alloc_hidden_local(span)?;
+                self.bind_local(decl.atom, decl.kind, reg, decl.init_pos, needs_tdz, false)?;
+                if needs_tdz {
+                    resets.push(reg);
+                }
+            }
+            for reg in resets {
+                self.emit_load_prim(PrimKind::Empty, reg, span);
+            }
+        } else {
+            for (atom, kind) in hoisted {
+                if self.local_binding(atom).is_some() {
+                    continue;
+                }
+                let reg = self.alloc_hidden_local(span)?;
+                self.bind_local(atom, kind, reg, 0, false, false)?;
+            }
+            for decl in lexicals {
+                if decl.kind == BindingKind::Function || self.local_binding(decl.atom).is_some() {
+                    continue;
+                }
+                let needs_tdz = decl.needs_tdz;
+                let reg = self.alloc_hidden_local(span)?;
+                self.bind_local(decl.atom, decl.kind, reg, decl.init_pos, needs_tdz, false)?;
+                if needs_tdz {
+                    resets.push(reg);
+                }
+            }
+            let mut arguments_reg = None;
+            if (uses_arguments || (is_arrow && func_has_dynamic_env))
+                && self.local_binding(self.atom_arguments).is_none()
+            {
+                let reg = self.alloc_hidden_local(span)?;
+                self.bind_local(
+                    self.atom_arguments,
+                    BindingKind::Arguments,
+                    reg,
+                    0,
+                    false,
+                    false,
+                )?;
+                if !is_arrow {
+                    arguments_reg = Some(reg);
+                    flags |= ChunkFlags::NEEDS_ARGUMENTS;
+                }
+            }
+            self.ctx_mut().flags = flags;
+            for reg in resets {
+                self.emit_load_prim(PrimKind::Empty, reg, span);
+            }
+            if let Some(reg) = arguments_reg {
+                self.emit_ext(ExtOp::CreateArguments, reg as u16, 0, span);
+            }
+            self.emit_params_prologue(&plans, span)?;
         }
         let mut func_decls: SmallVec<[(Atom, FnId); 4]> = SmallVec::new();
         if func_has_var {
@@ -646,10 +700,6 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        if let Some(reg) = arguments_reg {
-            self.emit_ext(ExtOp::CreateArguments, reg as u16, 0, span);
-        }
-        self.emit_params_prologue(&plans, span)?;
         for (atom, func_id) in func_decls {
             self.emit_hoisted_function(atom, func_id, span)?;
         }
@@ -728,19 +778,6 @@ impl<'a> Compiler<'a> {
         self.finalize_current()
     }
 
-    fn bind_pattern_names_param(&mut self, pat: PatId, span: Span) -> Result<(), JsError> {
-        let mut names = NameList::new();
-        pattern_names(self.arena, pat, &mut names);
-        for &(atom, _) in &names {
-            if self.local_binding(atom).is_some() {
-                continue;
-            }
-            let reg = self.alloc_hidden_local(span)?;
-            self.bind_local(atom, BindingKind::Param, reg, 0, false, false)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn emit_hoisted_function(
         &mut self,
         atom: Atom,
@@ -762,58 +799,6 @@ impl<'a> Compiler<'a> {
         }
         self.free_temps(mark);
         Ok(())
-    }
-
-    fn emit_params_prologue(&mut self, plans: &[ParamPlan], span: Span) -> Result<(), JsError> {
-        for plan in plans {
-            match plan.kind {
-                ParamKind::Simple => {}
-                ParamKind::Default(init) => {
-                    self.emit_param_default(plan.pat, init, plan.slot, span)?
-                }
-                ParamKind::Rest(_) => {
-                    let inner = match self.arena.pat(plan.pat).kind {
-                        PatKind::Rest(inner) => inner,
-                        _ => PatId::NONE,
-                    };
-                    if !self.param_uses_slot(inner) && !inner.is_none() {
-                        self.bind_pattern_from_reg(inner, plan.slot, span)?;
-                    }
-                }
-                ParamKind::Destructure => self.bind_pattern_from_reg(plan.pat, plan.slot, span)?,
-            }
-        }
-        Ok(())
-    }
-
-    fn emit_param_default(
-        &mut self,
-        pat: PatId,
-        init: ExprId,
-        slot: u8,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let skip = self.new_label();
-        let mark = self.temp_mark();
-        let cmp = self.alloc_temp(span)?;
-        self.emit_load_prim(PrimKind::Undefined, cmp, span);
-        self.emit_abc(Opcode::StrictEq, cmp, slot, cmp, span);
-        self.emit_jmp_if_false_label(cmp, skip, span);
-        self.compile_expr_to(init, slot)?;
-        self.bind_label(skip);
-        self.free_temps(mark);
-        let inner = match self.arena.pat(pat).kind {
-            PatKind::Default { pat: inner, .. } => inner,
-            _ => pat,
-        };
-        if !self.param_uses_slot(inner) && !inner.is_none() {
-            self.bind_pattern_from_reg(inner, slot, span)?;
-        }
-        Ok(())
-    }
-
-    fn param_uses_slot(&self, pat: PatId) -> bool {
-        matches!(self.arena.pat(pat).kind, PatKind::Ident(_))
     }
 
     /// Compiles the root script or module chunk.
@@ -925,11 +910,15 @@ impl<'a> Compiler<'a> {
 
     fn record_eval_scope(&mut self, kind: &str, param_end: u32) {
         let cur = self.cur;
-        let scope = self.funcs.get(cur).map(|f| f.func_scope).unwrap_or(0);
         let mut text = format!("\u{1}ks-eval-scope|{kind}|{param_end}|");
         let mut first = true;
-        let frame = self.funcs.get(cur).and_then(|f| f.scopes.get(scope));
-        for binding in frame.into_iter().flat_map(|f| f.bindings.iter()) {
+        let bindings = self
+            .funcs
+            .get(cur)
+            .into_iter()
+            .flat_map(|func| func.scopes.iter().rev())
+            .flat_map(|frame| frame.bindings.iter());
+        for binding in bindings {
             if binding.global {
                 continue;
             }
