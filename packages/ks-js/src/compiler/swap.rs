@@ -1,0 +1,452 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Deterministic binary codec and eviction/restore for `ChunkBody` code swapping.
+
+use crate::atom::Atom;
+use crate::compiler::bytecode::*;
+use crate::error::{ErrorKind, JsError};
+use crate::host::CodeStore;
+use crate::value::{ChunkId, Value};
+
+const MAGIC: &[u8; 4] = b"KSJB";
+const VERSION: u16 = 1;
+
+fn corrupt(message: impl Into<String>) -> JsError {
+    JsError::new(ErrorKind::InternalError, message)
+}
+
+/// CRC-32 (IEEE 802.3, reflected polynomial `0xEDB88320`).
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+struct Writer {
+    out: Vec<u8>,
+}
+
+impl Writer {
+    fn new(capacity: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn u8(&mut self, value: u8) {
+        self.out.push(value);
+    }
+
+    fn u16(&mut self, value: u16) {
+        self.out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn u32(&mut self, value: u32) {
+        self.out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn u64(&mut self, value: u64) {
+        self.out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], JsError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| corrupt("chunk length overflow"))?;
+        if end > self.bytes.len() {
+            return Err(corrupt("truncated swapped chunk payload"));
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, JsError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, JsError> {
+        let bytes = self.take(2)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn u32(&mut self) -> Result<u32, JsError> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, JsError> {
+        let bytes = self.take(8)?;
+        let mut array = [0u8; 8];
+        array.copy_from_slice(bytes);
+        Ok(u64::from_le_bytes(array))
+    }
+
+    fn len(&mut self) -> Result<usize, JsError> {
+        Ok(self.u32()? as usize)
+    }
+}
+
+fn write_body(body: &ChunkBody, w: &mut Writer) -> Result<(), JsError> {
+    w.u32(body.name.0);
+    w.u16(body.flags.0);
+    w.u16(body.param_count);
+    w.u16(body.max_regs);
+    w.u32(body.code.len() as u32);
+    for &word in &body.code {
+        w.u32(word);
+    }
+    w.u32(body.consts.len() as u32);
+    for value in &body.consts {
+        w.u64(value.to_bits());
+    }
+    write_atoms(&body.atoms, w);
+    write_ics(&body.ics, w);
+    write_pics(&body.pics, w);
+    write_upvalues(&body.upvalues, w);
+    write_handlers(&body.handlers, w);
+    w.u32(body.child_chunks.len() as u32);
+    for chunk in &body.child_chunks {
+        w.u32(chunk.0.get());
+    }
+    w.u32(body.spans.len() as u32);
+    for span in &body.spans {
+        w.u32(span.start);
+        w.u32(span.end);
+    }
+    w.u32(body.source_span.start);
+    w.u32(body.source_span.end);
+    w.u8(body.expected_slots);
+    w.u8(body.ctor_samples);
+    Ok(())
+}
+
+fn write_atoms(atoms: &[Atom], w: &mut Writer) {
+    w.u32(atoms.len() as u32);
+    for atom in atoms {
+        w.u32(atom.0);
+    }
+}
+
+fn write_ics(ics: &[InlineCache], w: &mut Writer) {
+    w.u32(ics.len() as u32);
+    for ic in ics {
+        w.u32(ic.atom.0);
+        w.u32(ic.shape.0);
+        w.u32(ic.slot_or_pic);
+        w.u32(ic.aux);
+    }
+}
+
+fn write_pics(pics: &[PicTable], w: &mut Writer) {
+    w.u32(pics.len() as u32);
+    for pic in pics {
+        w.u8(pic.len);
+        for entry in &pic.entries {
+            w.u32(entry.shape.0);
+            w.u32(entry.slot_or_target);
+            w.u32(entry.aux);
+            w.u64(entry.cached_val.to_bits());
+        }
+    }
+}
+
+fn write_upvalues(ups: &[UpvalueDesc], w: &mut Writer) {
+    w.u32(ups.len() as u32);
+    for up in ups {
+        w.u8(u8::from(up.is_local));
+        w.u16(up.index);
+    }
+}
+
+fn write_handlers(handlers: &[ExceptionHandler], w: &mut Writer) {
+    w.u32(handlers.len() as u32);
+    for h in handlers {
+        w.u32(h.try_start);
+        w.u32(h.try_end);
+        w.u32(h.handler_pc);
+        w.u8(h.catch_reg);
+        w.u8(u8::from(h.is_finally));
+    }
+}
+
+/// Serializes `body` deterministically with header, length, and trailing CRC-32.
+pub fn serialize_chunk(body: &ChunkBody) -> Vec<u8> {
+    let mut payload = Writer::new(1024);
+    let _ = write_body(body, &mut payload);
+    let payload_bytes = payload.out;
+    let checksum = crc32(&payload_bytes);
+    let mut out = Writer::new(payload_bytes.len() + 16);
+    out.out.extend_from_slice(MAGIC);
+    out.u16(VERSION);
+    out.u32(payload_bytes.len() as u32);
+    out.out.extend_from_slice(&payload_bytes);
+    out.u32(checksum);
+    out.out
+}
+
+fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
+    let mut r = Reader::new(body_bytes);
+    let name = Atom(r.u32()?);
+    let flags = ChunkFlags(r.u16()?);
+    let param_count = r.u16()?;
+    let max_regs = r.u16()?;
+    let code = read_code(&mut r)?;
+    let consts = read_consts(&mut r)?;
+    let atoms = read_atoms(&mut r)?;
+    let ics = read_ics(&mut r)?;
+    let pics = read_pics(&mut r)?;
+    let upvalues = read_upvalues(&mut r)?;
+    let handlers = read_handlers(&mut r)?;
+    let child_chunks = read_children(&mut r)?;
+    let spans = read_spans(&mut r)?;
+    let source_span = crate::error::Span::new(r.u32()?, r.u32()?);
+    let expected_slots = r.u8()?;
+    let ctor_samples = r.u8()?;
+    if r.pos != body_bytes.len() {
+        return Err(corrupt("trailing bytes in swapped chunk"));
+    }
+    Ok(ChunkBody {
+        name,
+        flags,
+        param_count,
+        max_regs,
+        code,
+        consts,
+        atoms,
+        ics,
+        pics,
+        upvalues,
+        handlers,
+        child_chunks,
+        spans,
+        source_span,
+        expected_slots,
+        ctor_samples,
+    })
+}
+
+fn read_code(r: &mut Reader<'_>) -> Result<Vec<u32>, JsError> {
+    let len = r.len()?;
+    let mut out = Vec::with_capacity(len.min(65_536));
+    for _ in 0..len {
+        out.push(r.u32()?);
+    }
+    Ok(out)
+}
+
+fn read_consts(r: &mut Reader<'_>) -> Result<Vec<Value>, JsError> {
+    let len = r.len()?;
+    let mut out = Vec::with_capacity(len.min(65_536));
+    for _ in 0..len {
+        out.push(Value::from_bits(r.u64()?));
+    }
+    Ok(out)
+}
+
+fn read_atoms(r: &mut Reader<'_>) -> Result<Vec<Atom>, JsError> {
+    let len = r.len()?;
+    let mut out = Vec::with_capacity(len.min(65_536));
+    for _ in 0..len {
+        out.push(Atom(r.u32()?));
+    }
+    Ok(out)
+}
+
+fn read_ics(r: &mut Reader<'_>) -> Result<Vec<InlineCache>, JsError> {
+    let len = r.len()?;
+    let mut out = Vec::with_capacity(len.min(65_536));
+    for _ in 0..len {
+        out.push(InlineCache {
+            atom: Atom(r.u32()?),
+            shape: crate::value::ShapeId(r.u32()?),
+            slot_or_pic: r.u32()?,
+            aux: r.u32()?,
+        });
+    }
+    Ok(out)
+}
+
+fn read_pics(r: &mut Reader<'_>) -> Result<Vec<PicTable>, JsError> {
+    let len = r.len()?;
+    let mut out = Vec::with_capacity(len.min(4096));
+    for _ in 0..len {
+        let mut pic = PicTable {
+            len: r.u8()?,
+            ..Default::default()
+        };
+        for entry in &mut pic.entries {
+            entry.shape = crate::value::ShapeId(r.u32()?);
+            entry.slot_or_target = r.u32()?;
+            entry.aux = r.u32()?;
+            entry.cached_val = Value::from_bits(r.u64()?);
+        }
+        out.push(pic);
+    }
+    Ok(out)
+}
+
+fn read_upvalues(r: &mut Reader<'_>) -> Result<Vec<UpvalueDesc>, JsError> {
+    let len = r.len()?;
+    let mut out = Vec::with_capacity(len.min(4096));
+    for _ in 0..len {
+        let flag = r.u8()?;
+        let index = r.u16()?;
+        out.push(UpvalueDesc {
+            is_local: flag != 0,
+            index,
+        });
+    }
+    Ok(out)
+}
+
+fn read_handlers(r: &mut Reader<'_>) -> Result<Vec<ExceptionHandler>, JsError> {
+    let len = r.len()?;
+    let mut out = Vec::with_capacity(len.min(4096));
+    for _ in 0..len {
+        out.push(ExceptionHandler {
+            try_start: r.u32()?,
+            try_end: r.u32()?,
+            handler_pc: r.u32()?,
+            catch_reg: r.u8()?,
+            is_finally: r.u8()? != 0,
+        });
+    }
+    Ok(out)
+}
+
+fn read_children(r: &mut Reader<'_>) -> Result<Vec<ChunkId>, JsError> {
+    let len = r.len()?;
+    let mut out = Vec::with_capacity(len.min(4096));
+    for _ in 0..len {
+        let raw = r.u32()?;
+        let nz = core::num::NonZeroU32::new(raw)
+            .ok_or_else(|| corrupt("child chunk id must be nonzero"))?;
+        out.push(ChunkId::new(nz));
+    }
+    Ok(out)
+}
+
+fn read_spans(r: &mut Reader<'_>) -> Result<Vec<crate::error::Span>, JsError> {
+    let len = r.len()?;
+    let mut out = Vec::with_capacity(len.min(65_536));
+    for _ in 0..len {
+        out.push(crate::error::Span::new(r.u32()?, r.u32()?));
+    }
+    Ok(out)
+}
+
+/// Deserializes a chunk serialized by [`serialize_chunk`], validating CRC and bounds.
+pub fn deserialize_chunk(bytes: &[u8]) -> Result<ChunkBody, JsError> {
+    if bytes.len() < 14 {
+        return Err(corrupt("swapped chunk is shorter than header"));
+    }
+    let mut r = Reader::new(bytes);
+    if r.take(4)? != MAGIC {
+        return Err(corrupt("invalid swapped chunk magic"));
+    }
+    let version = r.u16()?;
+    if version != VERSION {
+        return Err(corrupt("unsupported swapped chunk version"));
+    }
+    let payload_len = r.len()?;
+    let payload_start = r.pos;
+    let payload_end = payload_start
+        .checked_add(payload_len)
+        .ok_or_else(|| corrupt("swapped chunk length overflow"))?;
+    if payload_end + 4 > bytes.len() {
+        return Err(corrupt("truncated swapped chunk payload"));
+    }
+    let payload = &bytes[payload_start..payload_end];
+    let stored_crc = {
+        let mut crc_bytes = [0u8; 4];
+        crc_bytes.copy_from_slice(&bytes[payload_end..payload_end + 4]);
+        u32::from_le_bytes(crc_bytes)
+    };
+    if crc32(payload) != stored_crc {
+        return Err(corrupt("swapped chunk CRC mismatch"));
+    }
+    if payload_end + 4 != bytes.len() {
+        return Err(corrupt("trailing bytes after swapped chunk"));
+    }
+    read_body(payload)
+}
+
+/// Evicts a resident chunk into `store` when idle and large enough.
+pub fn evict_chunk(
+    chunks: &mut ChunkArena,
+    id: ChunkId,
+    store: &dyn CodeStore,
+) -> Result<bool, JsError> {
+    let Some(chunk) = chunks.get_mut(id) else {
+        return Err(corrupt("unknown chunk id for eviction"));
+    };
+    if chunk.active_frames > 0 {
+        return Ok(false);
+    }
+    let bytes = match &chunk.storage {
+        ChunkStorage::Resident(body) => serialize_chunk(body),
+        ChunkStorage::Swapped(_) => return Ok(false),
+    };
+    if bytes.len() < store.min_bytes() {
+        return Ok(false);
+    }
+    let Some(key) = store.put(&bytes) else {
+        return Ok(false);
+    };
+    let checksum = crc32(&bytes);
+    let byte_len = bytes.len() as u32;
+    chunk.storage = ChunkStorage::Swapped(SwappedChunk {
+        key: u64::from(key),
+        byte_len,
+        crc32: checksum,
+    });
+    Ok(true)
+}
+
+/// Restores a swapped chunk from `store`, returning `InternalError` on missing or corrupt data.
+pub fn restore_chunk(
+    chunks: &mut ChunkArena,
+    id: ChunkId,
+    store: &dyn CodeStore,
+) -> Result<(), JsError> {
+    let Some(chunk) = chunks.get_mut(id) else {
+        return Err(corrupt("unknown chunk id for restore"));
+    };
+    let (key, byte_len, expected_crc) = match &chunk.storage {
+        ChunkStorage::Resident(_) => return Ok(()),
+        ChunkStorage::Swapped(meta) => (meta.key, meta.byte_len, meta.crc32),
+    };
+    let key32 = u32::try_from(key).map_err(|_| corrupt("swapped chunk key out of range"))?;
+    let mut bytes = Vec::with_capacity(byte_len as usize);
+    if !store.read(key32, 0, byte_len as usize, &mut bytes) || bytes.len() != byte_len as usize {
+        return Err(corrupt("missing swapped chunk bytes"));
+    }
+    if crc32(&bytes) != expected_crc {
+        return Err(corrupt("swapped chunk CRC corruption"));
+    }
+    let body = deserialize_chunk(&bytes)?;
+    chunk.storage = ChunkStorage::Resident(Box::new(body));
+    store.release(key32, byte_len as usize);
+    Ok(())
+}

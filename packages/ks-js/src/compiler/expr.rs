@@ -1,0 +1,881 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Expression dispatch, destination-driven operands, binary fusion, and branch emission.
+
+use crate::atom::Atom;
+use crate::compiler::bytecode::*;
+use crate::compiler::emit::{Compiler, FixupKind};
+use crate::compiler::module::folded_number_i8;
+use crate::compiler::scope::Resolved;
+use crate::error::{JsError, Span};
+use crate::parser::ast::*;
+
+fn binary_opcode(op: BinaryOp) -> Option<Opcode> {
+    Some(match op {
+        BinaryOp::Add => Opcode::Add,
+        BinaryOp::Sub => Opcode::Sub,
+        BinaryOp::Mul => Opcode::Mul,
+        BinaryOp::Div => Opcode::Div,
+        BinaryOp::Mod => Opcode::Mod,
+        BinaryOp::Shl => Opcode::Shl,
+        BinaryOp::Shr => Opcode::Shr,
+        BinaryOp::Ushr => Opcode::Ushr,
+        BinaryOp::BitAnd => Opcode::BitAnd,
+        BinaryOp::BitOr => Opcode::BitOr,
+        BinaryOp::BitXor => Opcode::BitXor,
+        BinaryOp::StrictEq => Opcode::StrictEq,
+        BinaryOp::Lt => Opcode::Lt,
+        BinaryOp::Le => Opcode::Le,
+        _ => return None,
+    })
+}
+
+fn binary_ext(op: BinaryOp) -> Option<ExtOp> {
+    Some(match op {
+        BinaryOp::Exp => ExtOp::Pow,
+        BinaryOp::Eq => ExtOp::Eq,
+        BinaryOp::Neq => ExtOp::NotEq,
+        BinaryOp::StrictNeq => ExtOp::StrictNotEq,
+        BinaryOp::Gt => ExtOp::Gt,
+        BinaryOp::Ge => ExtOp::Ge,
+        BinaryOp::In => ExtOp::In,
+        BinaryOp::Instanceof => ExtOp::InstanceOf,
+        _ => return None,
+    })
+}
+
+impl<'a> Compiler<'a> {
+    pub(crate) fn emit_check_tdz(&mut self, reg: u8, span: Span) {
+        self.emit_ext(ExtOp::CheckTdz, reg as u16, 0, span);
+    }
+
+    fn maybe_check_tdz(
+        &mut self,
+        kind: crate::compiler::scope::BindingKind,
+        init_pos: u32,
+        needs_tdz: bool,
+        at: u32,
+        reg: u8,
+        span: Span,
+    ) {
+        if needs_tdz && kind.is_lexical() && at < init_pos {
+            self.emit_check_tdz(reg, span);
+        }
+    }
+
+    pub(crate) fn emit_this(&mut self, dst: u8, span: Span) -> Result<(), JsError> {
+        let atom = self.atom_this;
+        match self.resolve_name(atom)? {
+            Resolved::Local { reg, .. } => {
+                self.emit_mov(dst, reg, span);
+                Ok(())
+            }
+            Resolved::Upval { index, .. } => {
+                self.emit_abx(Opcode::GetUpval, dst, index, span);
+                Ok(())
+            }
+            Resolved::Global => {
+                let idx = self.chunk_atom_idx(atom)?;
+                self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_identifier_into(
+        &mut self,
+        atom: Atom,
+        at: u32,
+        span: Span,
+        dst: u8,
+    ) -> Result<(), JsError> {
+        match self.resolve_name(atom)? {
+            Resolved::Local {
+                reg,
+                kind,
+                init_pos,
+                needs_tdz,
+            } => {
+                self.maybe_check_tdz(kind, init_pos, needs_tdz, at, reg, span);
+                self.emit_mov(dst, reg, span);
+            }
+            Resolved::Upval {
+                index,
+                kind,
+                init_pos,
+                needs_tdz,
+            } => {
+                self.emit_abx(Opcode::GetUpval, dst, index, span);
+                if needs_tdz && kind.is_lexical() && at < init_pos {
+                    self.emit_check_tdz(dst, span);
+                }
+            }
+            Resolved::Global => {
+                let idx = self.chunk_atom_idx(atom)?;
+                self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
+            }
+        }
+        Ok(())
+    }
+
+    /// Compiles `expr` directly into register `dst`.
+    pub(crate) fn compile_expr_to(&mut self, expr: ExprId, dst: u8) -> Result<(), JsError> {
+        if expr.is_none() {
+            let span = Span::default();
+            self.emit_undefined(dst, span);
+            return Ok(());
+        }
+        let span = self.arena.expr(expr).span;
+        if let Some(folded) = self.fold_expr(expr) {
+            return self.emit_folded(dst, &folded, span);
+        }
+        let node = self.arena.expr(expr);
+        match &node.kind {
+            ExprKind::Paren { inner } => self.compile_expr_to(*inner, dst),
+            ExprKind::Number(n) => self.emit_number(dst, *n, span),
+            ExprKind::Boolean(b) => {
+                self.emit_bool(*b, dst, span);
+                Ok(())
+            }
+            ExprKind::Null => {
+                self.emit_load_prim(PrimKind::Null, dst, span);
+                Ok(())
+            }
+            ExprKind::String(id) => {
+                let units = self.strings.units(*id).to_vec();
+                self.emit_string_units(dst, &units, span)
+            }
+            ExprKind::BigInt(id) => self.emit_bigint(dst, *id, span),
+            ExprKind::RegExp { pattern, flags } => self.emit_regexp(dst, *pattern, *flags, span),
+            ExprKind::Identifier(atom) => self.emit_identifier_into(*atom, span.start, span, dst),
+            ExprKind::This => self.emit_this(dst, span),
+            ExprKind::Super => self.emit_this(dst, span),
+            ExprKind::Array { elems } => self.emit_array_literal(dst, *elems, span),
+            ExprKind::Object { props } => self.emit_object_literal(dst, *props, span),
+            ExprKind::Template { parts } => self.emit_template(dst, *parts, span),
+            ExprKind::TaggedTemplate { tag, parts } => {
+                self.emit_tagged_template(dst, *tag, *parts, span)
+            }
+            ExprKind::Function(func) | ExprKind::Arrow(func) => {
+                self.compile_closure_into(*func, dst, span)
+            }
+            ExprKind::Class(class) => self.compile_class_into(*class, dst, span),
+            ExprKind::Unary { op, arg } => self.emit_unary(dst, *op, *arg, span),
+            ExprKind::Update { op, prefix, arg } => self.emit_update(dst, *op, *prefix, *arg, span),
+            ExprKind::Binary { op, left, right } => self.emit_binary(dst, *op, *left, *right, span),
+            ExprKind::Logical { op, left, right } => {
+                self.emit_logical(dst, *op, *left, *right, span)
+            }
+            ExprKind::Assign { op, target, value } => {
+                self.emit_assign(dst, *op, *target, *value, span)
+            }
+            ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => self.emit_conditional(dst, *test, *consequent, *alternate, span),
+            ExprKind::Sequence { items } => self.emit_sequence(dst, *items, span),
+            ExprKind::Member {
+                object,
+                property,
+                optional,
+            } => {
+                if *optional {
+                    self.emit_optional_chain(expr, dst)
+                } else {
+                    self.emit_member_into(dst, *object, *property, span)
+                }
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                optional,
+            } => {
+                if *optional {
+                    self.emit_optional_chain(expr, dst)
+                } else {
+                    self.emit_call_into(dst, *callee, *args, span)
+                }
+            }
+            ExprKind::New { callee, args } => self.emit_new(dst, *callee, *args, span),
+            ExprKind::Spread { arg } => self.compile_expr_to(*arg, dst),
+            ExprKind::Yield { arg, delegate } => self.emit_yield(dst, *arg, *delegate, span),
+            ExprKind::Await { arg } => self.emit_await(dst, *arg, span),
+            ExprKind::ImportCall { args } => self.emit_import_call(dst, *args, span),
+            ExprKind::MetaProperty { property, .. } => self.emit_meta(dst, *property, span),
+            ExprKind::PrivateName(_) => {
+                self.emit_undefined(dst, span);
+                Ok(())
+            }
+        }
+    }
+
+    /// Compiles an expression whose value is discarded.
+    pub(crate) fn emit_discard_expr(&mut self, expr: ExprId) -> Result<(), JsError> {
+        if expr.is_none() {
+            return Ok(());
+        }
+        let node = self.arena.expr(expr);
+        let span = node.span;
+        match &node.kind {
+            ExprKind::Paren { inner } => return self.emit_discard_expr(*inner),
+            ExprKind::Update { op, arg, .. } => {
+                if let ExprKind::Identifier(atom) = self.arena.expr(*arg).kind
+                    && let Resolved::Local { reg, .. } = self.resolve_name(atom)?
+                {
+                    let imm = match op {
+                        UpdateOp::Increment => 1,
+                        UpdateOp::Decrement => -1,
+                    };
+                    self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
+                    return Ok(());
+                }
+            }
+            ExprKind::Assign {
+                op: AssignOp::Assign,
+                target,
+                value,
+            } => {
+                if let ExprKind::Identifier(atom) = self.arena.expr(*target).kind
+                    && let Resolved::Local { reg, .. } = self.resolve_name(atom)?
+                {
+                    return self.compile_expr_to(*value, reg);
+                }
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                optional: false,
+            } if self.is_method_call(*callee) => {
+                let mark = self.temp_mark();
+                self.emit_method_window(*callee, *args, span)?;
+                self.free_temps(mark);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let mark = self.temp_mark();
+        let dst = self.alloc_temp(span)?;
+        self.compile_expr_to(expr, dst)?;
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_sequence(&mut self, dst: u8, items: Range, span: Span) -> Result<(), JsError> {
+        let list = self.arena.expr_items(items);
+        for (index, &item) in list.iter().enumerate() {
+            if index + 1 == list.len() {
+                self.compile_expr_to(item, dst)?;
+            } else {
+                self.emit_discard_expr(item)?;
+            }
+        }
+        if list.is_empty() {
+            self.emit_undefined(dst, span);
+        }
+        Ok(())
+    }
+
+    fn emit_conditional(
+        &mut self,
+        dst: u8,
+        test: ExprId,
+        consequent: ExprId,
+        alternate: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let else_label = self.new_label();
+        let end_label = self.new_label();
+        self.emit_branch_false(test, else_label, span)?;
+        self.compile_expr_to(consequent, dst)?;
+        self.emit_jmp_label(end_label, span);
+        self.bind_label(else_label);
+        self.compile_expr_to(alternate, dst)?;
+        self.bind_label(end_label);
+        Ok(())
+    }
+
+    fn emit_logical(
+        &mut self,
+        dst: u8,
+        op: LogicalOp,
+        left: ExprId,
+        right: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let end = self.new_label();
+        self.compile_expr_to(left, dst)?;
+        match op {
+            LogicalOp::And => self.emit_jmp_if_false_label(dst, end, span),
+            LogicalOp::Or => self.emit_jmp_if_true_label(dst, end, span),
+            LogicalOp::Nullish => {
+                self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, dst, end, span);
+            }
+        }
+        self.compile_expr_to(right, dst)?;
+        self.bind_label(end);
+        Ok(())
+    }
+
+    fn emit_unary(&mut self, dst: u8, op: UnaryOp, arg: ExprId, span: Span) -> Result<(), JsError> {
+        match op {
+            UnaryOp::Delete => self.emit_delete(dst, arg, span),
+            UnaryOp::Void => {
+                self.emit_discard_expr(arg)?;
+                self.emit_undefined(dst, span);
+                Ok(())
+            }
+            UnaryOp::Typeof => self.emit_typeof(dst, arg, span),
+            UnaryOp::Plus => {
+                let (reg, mark) = self.operand_reg(arg)?;
+                self.emit_ext(ExtOp::Pos, dst as u16, reg as u32, span);
+                self.free_temps(mark);
+                Ok(())
+            }
+            UnaryOp::Minus => {
+                let (reg, mark) = self.operand_reg(arg)?;
+                self.emit_abx(Opcode::Neg, dst, reg as u16, span);
+                self.free_temps(mark);
+                Ok(())
+            }
+            UnaryOp::BitNot => {
+                let (reg, mark) = self.operand_reg(arg)?;
+                self.emit_ext(ExtOp::BitNot, dst as u16, reg as u32, span);
+                self.free_temps(mark);
+                Ok(())
+            }
+            UnaryOp::Not => {
+                let (reg, mark) = self.operand_reg(arg)?;
+                self.emit_abx(Opcode::Not, dst, reg as u16, span);
+                self.free_temps(mark);
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_delete(&mut self, dst: u8, arg: ExprId, span: Span) -> Result<(), JsError> {
+        let node = self.arena.expr(arg);
+        match &node.kind {
+            ExprKind::Member {
+                object, property, ..
+            } => {
+                let mark = self.temp_mark();
+                let obj = self.alloc_temp(span)?;
+                self.compile_expr_to(*object, obj)?;
+                let result = match property {
+                    MemberProp::Ident(atom) | MemberProp::Private(atom) => {
+                        let atom_idx = self.chunk_atom_idx(*atom)?;
+                        let payload = obj as u32 | ((atom_idx as u32) << 8);
+                        self.emit_ext(ExtOp::DeleteProp, dst as u16, payload, span);
+                        Ok(())
+                    }
+                    MemberProp::Expr(key) => {
+                        let key_reg = self.alloc_temp(span)?;
+                        self.compile_expr_to(*key, key_reg)?;
+                        self.emit_ext(
+                            ExtOp::DeleteElem,
+                            dst as u16,
+                            obj as u32 | ((key_reg as u32) << 8),
+                            span,
+                        );
+                        Ok(())
+                    }
+                };
+                self.free_temps(mark);
+                result
+            }
+            ExprKind::Paren { inner } => self.emit_delete(dst, *inner, span),
+            _ => {
+                self.emit_discard_expr(arg)?;
+                self.emit_bool(true, dst, span);
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_typeof(&mut self, dst: u8, arg: ExprId, span: Span) -> Result<(), JsError> {
+        if let ExprKind::Identifier(atom) = self.arena.expr(arg).kind
+            && matches!(self.resolve_name(atom)?, Resolved::Global)
+        {
+            let atom_idx = self.chunk_atom_idx(atom)?;
+            self.emit_ext(ExtOp::TypeOfGlobal, dst as u16, atom_idx as u32, span);
+            return Ok(());
+        }
+        let (reg, mark) = self.operand_reg(arg)?;
+        self.emit_ext(ExtOp::TypeOf, dst as u16, reg as u32, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    pub(crate) fn operand_reg(&mut self, expr: ExprId) -> Result<(u8, u16), JsError> {
+        let mark = self.temp_mark();
+        if let Some(reg) = self.try_direct_local(expr)? {
+            return Ok((reg, mark));
+        }
+        let span = self.arena.expr(expr).span;
+        let dst = self.alloc_temp(span)?;
+        self.compile_expr_to(expr, dst)?;
+        Ok((dst, mark))
+    }
+
+    fn try_direct_local(&mut self, expr: ExprId) -> Result<Option<u8>, JsError> {
+        let mut id = expr;
+        while let ExprKind::Paren { inner } = self.arena.expr(id).kind {
+            id = inner;
+        }
+        let node = self.arena.expr(id);
+        let ExprKind::Identifier(atom) = node.kind else {
+            return Ok(None);
+        };
+        match self.resolve_name(atom)? {
+            Resolved::Local {
+                reg,
+                kind,
+                init_pos,
+                needs_tdz,
+            } => {
+                self.maybe_check_tdz(kind, init_pos, needs_tdz, node.span.start, reg, node.span);
+                Ok(Some(reg))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn emit_binary(
+        &mut self,
+        dst: u8,
+        op: BinaryOp,
+        left: ExprId,
+        right: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if let Some(imm) = self.fused_imm(op, left, right) {
+            let (lreg, mark) = self.operand_reg(left)?;
+            self.emit_abci(Opcode::AddIntImm, dst, lreg, imm, span);
+            self.free_temps(mark);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let left_reg = self.prepare_binary_left(left, right, span)?;
+        let right_reg = self.operand_reg(right)?.0;
+        self.emit_binary_regs(dst, op, left_reg, right_reg, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn fused_imm(&mut self, op: BinaryOp, left: ExprId, right: ExprId) -> Option<i8> {
+        if !matches!(op, BinaryOp::Add | BinaryOp::Sub) || left.is_none() {
+            return None;
+        }
+        let folded = self.fold_expr(right)?;
+        let value = folded_number_i8(&folded)?;
+        if op == BinaryOp::Add {
+            return Some(value);
+        }
+        let neg = -(value as i16);
+        if neg >= i8::MIN as i16 && neg <= i8::MAX as i16 {
+            Some(neg as i8)
+        } else {
+            None
+        }
+    }
+
+    fn prepare_binary_left(
+        &mut self,
+        left: ExprId,
+        right: ExprId,
+        span: Span,
+    ) -> Result<u8, JsError> {
+        let direct = self.try_direct_local(left)?;
+        let Some(reg) = direct else {
+            return Ok(self.operand_reg(left)?.0);
+        };
+        if self.left_is_captured(left) && expr_has_effects(self.arena, right) {
+            let tmp = self.alloc_temps(1, span)?;
+            self.emit_mov(tmp, reg, span);
+            return Ok(tmp);
+        }
+        Ok(reg)
+    }
+
+    fn left_is_captured(&self, expr: ExprId) -> bool {
+        let mut id = expr;
+        while let ExprKind::Paren { inner } = self.arena.expr(id).kind {
+            id = inner;
+        }
+        let ExprKind::Identifier(atom) = self.arena.expr(id).kind else {
+            return false;
+        };
+        self.local_binding(atom).is_some_and(|b| b.captured)
+    }
+
+    pub(crate) fn emit_binary_regs(
+        &mut self,
+        dst: u8,
+        op: BinaryOp,
+        left: u8,
+        right: u8,
+        span: Span,
+    ) {
+        if let Some(code) = binary_opcode(op) {
+            self.emit_abc(code, dst, left, right, span);
+            return;
+        }
+        if let Some(ext) = binary_ext(op) {
+            let payload = left as u32 | ((right as u32) << 8);
+            self.emit_ext(ext, dst as u16, payload, span);
+            return;
+        }
+        self.emit_abc(Opcode::Add, dst, left, right, span);
+    }
+
+    fn emit_member_into(
+        &mut self,
+        dst: u8,
+        object: ExprId,
+        property: MemberProp,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if matches!(self.arena.expr(object).kind, ExprKind::Super) {
+            return self.emit_super_prop(dst, property, span);
+        }
+        match property {
+            MemberProp::Ident(atom) => {
+                self.compile_expr_to(object, dst)?;
+                if let Some(slot) = self.ic_slot(atom) {
+                    self.emit_abc(Opcode::GetPropIc, dst, dst, slot, span);
+                    return Ok(());
+                }
+                let mark = self.temp_mark();
+                let key = self.alloc_temp(span)?;
+                self.emit_atom_key_const(atom, key, span)?;
+                self.emit_abc(Opcode::GetElem, dst, dst, key, span);
+                self.free_temps(mark);
+                Ok(())
+            }
+            MemberProp::Private(atom) => {
+                let mark = self.temp_mark();
+                let obj = self.alloc_temp(span)?;
+                self.compile_expr_to(object, obj)?;
+                let idx = self.chunk_atom_idx(atom)?;
+                let payload = obj as u32 | ((idx as u32) << 8);
+                self.emit_ext(ExtOp::GetPrivate, dst as u16, payload, span);
+                self.free_temps(mark);
+                Ok(())
+            }
+            MemberProp::Expr(key_expr) => {
+                let mark = self.temp_mark();
+                let obj = self.alloc_temp(span)?;
+                let key = self.alloc_temp(span)?;
+                self.compile_expr_to(object, obj)?;
+                self.compile_expr_to(key_expr, key)?;
+                self.emit_abc(Opcode::GetElem, dst, obj, key, span);
+                self.free_temps(mark);
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_super_prop(
+        &mut self,
+        dst: u8,
+        property: MemberProp,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let recv = self.alloc_temp(span)?;
+        self.emit_this(recv, span)?;
+        let result = match property {
+            MemberProp::Ident(atom) => {
+                let idx = self.chunk_atom_idx(atom)?;
+                let payload = recv as u32 | ((idx as u32) << 8);
+                self.emit_ext(ExtOp::GetSuperProp, dst as u16, payload, span);
+                Ok(())
+            }
+            MemberProp::Expr(key_expr) => {
+                let key = self.alloc_temp(span)?;
+                self.compile_expr_to(key_expr, key)?;
+                self.emit_abc(Opcode::GetElem, dst, recv, key, span);
+                Ok(())
+            }
+            MemberProp::Private(_) => {
+                self.emit_undefined(dst, span);
+                Ok(())
+            }
+        };
+        self.free_temps(mark);
+        result
+    }
+
+    fn emit_optional_chain(&mut self, expr: ExprId, dst: u8) -> Result<(), JsError> {
+        let fail = self.new_label();
+        let done = self.new_label();
+        self.emit_chain_node(expr, dst, fail)?;
+        self.emit_jmp_label(done, self.arena.expr(expr).span);
+        self.bind_label(fail);
+        let span = self.arena.expr(expr).span;
+        self.emit_undefined(dst, span);
+        self.bind_label(done);
+        Ok(())
+    }
+
+    fn emit_chain_node(&mut self, expr: ExprId, dst: u8, fail: usize) -> Result<(), JsError> {
+        let node = self.arena.expr(expr);
+        let span = node.span;
+        match &node.kind {
+            ExprKind::Paren { inner } => self.emit_chain_node(*inner, dst, fail),
+            ExprKind::Member {
+                object,
+                property,
+                optional,
+            } => {
+                self.emit_chain_node(*object, dst, fail)?;
+                if *optional {
+                    self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, dst, fail, span);
+                }
+                self.emit_member_on_reg(dst, dst, *property, span)
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                optional,
+            } => {
+                if *optional {
+                    self.emit_chain_node(*callee, dst, fail)?;
+                    self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, dst, fail, span);
+                    let arg_ids = self.arena.expr_items(*args).to_vec();
+                    self.emit_chain_call(dst, arg_ids.as_slice(), span)
+                } else {
+                    let arg_ids = self.arena.expr_items(*args).to_vec();
+                    let mark = self.temp_mark();
+                    let base = self.alloc_temps(2 + arg_ids.len() as u16, span)?;
+                    self.emit_chain_node(*callee, base, fail)?;
+                    self.emit_undefined(base + 1, span);
+                    for (i, &a) in arg_ids.iter().enumerate() {
+                        self.compile_expr_to(a, base + 2 + i as u8)?;
+                    }
+                    self.emit_abc(Opcode::Call, base, arg_ids.len() as u8, 0, span);
+                    self.emit_mov(dst, base, span);
+                    self.free_temps(mark);
+                    Ok(())
+                }
+            }
+            _ => self.compile_expr_to(expr, dst),
+        }
+    }
+
+    fn emit_chain_call(&mut self, dst: u8, arg_ids: &[ExprId], span: Span) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let base = self.alloc_temps(2 + arg_ids.len() as u16, span)?;
+        self.emit_mov(base, dst, span);
+        self.emit_undefined(base + 1, span);
+        for (i, &a) in arg_ids.iter().enumerate() {
+            self.compile_expr_to(a, base + 2 + i as u8)?;
+        }
+        self.emit_abc(Opcode::Call, base, arg_ids.len() as u8, 0, span);
+        self.emit_mov(dst, base, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_member_on_reg(
+        &mut self,
+        dst: u8,
+        obj: u8,
+        property: MemberProp,
+        span: Span,
+    ) -> Result<(), JsError> {
+        match property {
+            MemberProp::Ident(atom) => {
+                if let Some(slot) = self.ic_slot(atom) {
+                    self.emit_abc(Opcode::GetPropIc, dst, obj, slot, span);
+                    return Ok(());
+                }
+                let mark = self.temp_mark();
+                let key = self.alloc_temp(span)?;
+                self.emit_atom_key_const(atom, key, span)?;
+                self.emit_abc(Opcode::GetElem, dst, obj, key, span);
+                self.free_temps(mark);
+                Ok(())
+            }
+            MemberProp::Private(atom) => {
+                let idx = self.chunk_atom_idx(atom)?;
+                let payload = obj as u32 | ((idx as u32) << 8);
+                self.emit_ext(ExtOp::GetPrivate, dst as u16, payload, span);
+                Ok(())
+            }
+            MemberProp::Expr(key_expr) => {
+                let mark = self.temp_mark();
+                let key = self.alloc_temp(span)?;
+                self.compile_expr_to(key_expr, key)?;
+                self.emit_abc(Opcode::GetElem, dst, obj, key, span);
+                self.free_temps(mark);
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_yield(
+        &mut self,
+        dst: u8,
+        arg: ExprId,
+        delegate: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let src = self.alloc_temp(span)?;
+        if arg.is_none() {
+            self.emit_undefined(src, span);
+        } else {
+            self.compile_expr_to(arg, src)?;
+        }
+        let op = if delegate {
+            ExtOp::YieldStar
+        } else {
+            ExtOp::Yield
+        };
+        self.emit_ext(op, dst as u16, src as u32, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_await(&mut self, dst: u8, arg: ExprId, span: Span) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let src = self.alloc_temp(span)?;
+        self.compile_expr_to(arg, src)?;
+        self.emit_ext(ExtOp::Await, dst as u16, src as u32, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_import_call(&mut self, dst: u8, args: Range, span: Span) -> Result<(), JsError> {
+        let arg_ids = self.arena.expr_items(args).to_vec();
+        let argc = arg_ids.len() as u16;
+        let mark = self.temp_mark();
+        let base = self.alloc_temps(argc.max(1), span)?;
+        for (i, &arg) in arg_ids.iter().enumerate() {
+            self.compile_expr_to(arg, base + i as u8)?;
+        }
+        let payload = base as u32 | ((argc as u32) << 8);
+        self.emit_ext(ExtOp::DynamicImport, dst as u16, payload, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_meta(&mut self, dst: u8, property: Atom, span: Span) -> Result<(), JsError> {
+        let text = self.atoms.resolve(property).unwrap_or("");
+        let op = if text == "meta" {
+            ExtOp::GetImportMeta
+        } else {
+            ExtOp::GetNewTarget
+        };
+        self.emit_ext(op, dst as u16, 0, span);
+        Ok(())
+    }
+
+    /// Emits `if !truthy(expr) jump label`, fusing compare+jump when possible.
+    pub(crate) fn emit_branch_false(
+        &mut self,
+        expr: ExprId,
+        label: usize,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mut id = unwrap_paren(self.arena, expr);
+        let mut flipped = false;
+        let node = self.arena.expr(id);
+        if let ExprKind::Unary {
+            op: UnaryOp::Not,
+            arg,
+        } = node.kind
+        {
+            flipped = true;
+            id = unwrap_paren(self.arena, arg);
+        }
+        if let ExprKind::Binary { op, left, right } = self.arena.expr(id).kind
+            && let Some(fused) = fused_jump_op(op, flipped)
+        {
+            let mark = self.temp_mark();
+            let lreg = self.prepare_binary_left(left, right, node.span)?;
+            let rreg = self.operand_reg(right)?.0;
+            let pc = self.ctx().code.len();
+            self.emit_abci(fused, lreg, rreg, 0, span);
+            self.add_fixup(
+                pc,
+                label,
+                FixupKind::Fused {
+                    op: fused,
+                    a: lreg,
+                    b: rreg,
+                },
+            );
+            self.free_temps(mark);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let cond = self.alloc_temp(span)?;
+        self.compile_expr_to(expr, cond)?;
+        if flipped {
+            self.emit_jmp_if_true_label(cond, label, span);
+        } else {
+            self.emit_jmp_if_false_label(cond, label, span);
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+}
+
+fn fused_jump_op(op: BinaryOp, flipped: bool) -> Option<Opcode> {
+    if flipped {
+        return None;
+    }
+    Some(match op {
+        BinaryOp::Lt => Opcode::LtJmpFalse,
+        BinaryOp::Le => Opcode::LeJmpFalse,
+        BinaryOp::StrictEq => Opcode::EqJmpFalse,
+        _ => return None,
+    })
+}
+
+pub(crate) fn unwrap_paren(arena: &AstArena, mut expr: ExprId) -> ExprId {
+    while let ExprKind::Paren { inner } = arena.expr(expr).kind {
+        expr = inner;
+    }
+    expr
+}
+
+fn expr_has_effects(arena: &AstArena, expr: ExprId) -> bool {
+    if expr.is_none() {
+        return false;
+    }
+    match &arena.expr(expr).kind {
+        ExprKind::Call { .. } | ExprKind::New { .. } | ExprKind::Assign { .. } => true,
+        ExprKind::Update { .. } | ExprKind::Yield { .. } | ExprKind::Await { .. } => true,
+        ExprKind::Member {
+            object, property, ..
+        } => {
+            expr_has_effects(arena, *object)
+                || matches!(property, MemberProp::Expr(e) if expr_has_effects(arena, *e))
+        }
+        ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+            expr_has_effects(arena, *left) || expr_has_effects(arena, *right)
+        }
+        ExprKind::Unary { arg, .. } => expr_has_effects(arena, *arg),
+        ExprKind::Paren { inner } => expr_has_effects(arena, *inner),
+        ExprKind::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_has_effects(arena, *test)
+                || expr_has_effects(arena, *consequent)
+                || expr_has_effects(arena, *alternate)
+        }
+        ExprKind::Sequence { items } => arena
+            .expr_items(*items)
+            .iter()
+            .any(|&e| expr_has_effects(arena, e)),
+        _ => false,
+    }
+}

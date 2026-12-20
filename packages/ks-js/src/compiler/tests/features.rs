@@ -1,0 +1,535 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Scope, fusion, verifier, swap, and module regression tests.
+
+use std::cell::RefCell;
+
+use super::super::{
+    compile_script, crc32, deserialize_chunk, evict_chunk, restore_chunk, serialize_chunk,
+    verify_chunk,
+};
+use super::compile_module_source;
+use crate::atom::AtomTable;
+use crate::compiler::bytecode::*;
+use crate::compiler::tests::compile_source;
+use crate::error::ErrorKind;
+use crate::host::CodeStore;
+use crate::parser::parse_script;
+use crate::value::Value;
+
+fn compile_chunks(source: &str) -> (ChunkArena, AtomTable) {
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    (chunks, atoms)
+}
+
+fn bodies(chunks: &ChunkArena) -> Vec<&ChunkBody> {
+    let mut out = Vec::new();
+    for index in 1..=chunks.len() {
+        let raw = core::num::NonZeroU32::new(index as u32).expect("nonzero");
+        let id = crate::value::ChunkId::new(raw);
+        if let Some(body) = chunks.get(id).and_then(|c| c.as_resident()) {
+            out.push(body);
+        }
+    }
+    out
+}
+
+fn body_named<'a>(chunks: &'a ChunkArena, atoms: &AtomTable, name: &str) -> &'a ChunkBody {
+    bodies(chunks)
+        .into_iter()
+        .find(|b| atoms.resolve(b.name) == Some(name))
+        .unwrap_or_else(|| panic!("chunk named {name} not found"))
+}
+
+fn has_op(body: &ChunkBody, op: Opcode) -> bool {
+    let mut pc = 0usize;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == op {
+            return true;
+        }
+        pc += if decode_op(word) == Opcode::Ext { 2 } else { 1 };
+    }
+    false
+}
+
+fn count_op(body: &ChunkBody, op: Opcode) -> usize {
+    let mut count = 0usize;
+    let mut pc = 0usize;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == op {
+            count += 1;
+        }
+        pc += if decode_op(word) == Opcode::Ext { 2 } else { 1 };
+    }
+    count
+}
+
+#[test]
+fn destination_driven_assignment_emits_zero_movs() {
+    let (chunks, atoms) = compile_chunks("function f(a, b, x) { x = a + b; }");
+    let f = body_named(&chunks, &atoms, "f");
+    assert_eq!(
+        count_op(f, Opcode::Mov),
+        0,
+        "unexpected Mov in {:?}",
+        f.code
+    );
+    let expected = encode_abc(Opcode::Add, 3, 1, 2);
+    assert!(
+        f.code.contains(&expected),
+        "missing direct Add: {:?}",
+        f.code
+    );
+}
+
+#[test]
+fn add_int_imm_fuses_updates_and_constants() {
+    let (chunks, atoms) =
+        compile_chunks("function f(i) { i++; i--; ++i; let x = i + 1; let y = x - 2; return y; }");
+    let f = body_named(&chunks, &atoms, "f");
+    assert!(count_op(f, Opcode::AddIntImm) >= 5, "code={:?}", f.code);
+    assert!(!has_op(f, Opcode::Add), "constant add should fuse");
+    assert!(!has_op(f, Opcode::Sub), "constant sub should fuse");
+}
+
+#[test]
+fn compare_jump_fuses_lt_le_eq() {
+    for (source, expected) in [
+        (
+            "function f(a, b) { if (a < b) return 1; return 2; }",
+            Opcode::LtJmpFalse,
+        ),
+        (
+            "function f(a, b) { if (a <= b) return 1; return 2; }",
+            Opcode::LeJmpFalse,
+        ),
+        (
+            "function f(a, b) { if (a === b) return 1; return 2; }",
+            Opcode::EqJmpFalse,
+        ),
+    ] {
+        let (chunks, atoms) = compile_chunks(source);
+        let f = body_named(&chunks, &atoms, "f");
+        assert!(has_op(f, expected), "missing fused op: {:?}", f.code);
+    }
+}
+
+#[test]
+fn far_compare_jump_falls_back_to_lt_and_jmp_if_false() {
+    let mut source = String::from("function f(a, b) { if (a < b) { ");
+    for _ in 0..200 {
+        source.push_str("a = a + 1; ");
+    }
+    source.push_str("} return a; }");
+    let (chunks, atoms) = compile_chunks(&source);
+    let f = body_named(&chunks, &atoms, "f");
+    assert!(!has_op(f, Opcode::LtJmpFalse), "expected fallback");
+    assert!(has_op(f, Opcode::Lt));
+    assert!(has_op(f, Opcode::JmpIfFalse));
+    verify_chunk(f).expect("fallback verifies");
+}
+
+#[test]
+fn method_call_uses_call_method_ic_window() {
+    let (chunks, atoms) = compile_chunks("function f(o) { return o.m(1, 2); }");
+    let f = body_named(&chunks, &atoms, "f");
+    let mut found = false;
+    for &word in &f.code {
+        if decode_op(word) == Opcode::CallMethodIc {
+            found = true;
+            assert_eq!(decode_b(word), 2, "argc");
+            let slot = decode_c(word) as usize;
+            let atom = f.ics[slot].atom;
+            assert_eq!(atoms.resolve(atom), Some("m"));
+        }
+    }
+    assert!(found, "missing CallMethodIc: {:?}", f.code);
+    assert!(
+        count_op(f, Opcode::Mov) <= 1,
+        "unexpected arg copies: {:?}",
+        f.code
+    );
+    assert_eq!(
+        count_op(f, Opcode::LoadSmi),
+        2,
+        "args compiled directly: {:?}",
+        f.code
+    );
+}
+
+#[test]
+fn object_literals_encode_presized_slab_classes() {
+    for (source, expected_class) in [
+        ("function f() { return {}; }", 0u16),
+        ("function f() { return {a: 1}; }", 1),
+        ("function f() { return {a: 1, b: 2}; }", 1),
+        ("function f() { return {a: 1, b: 2, c: 3}; }", 2),
+        ("function f() { return {a: 1, b: 2, c: 3, d: 4}; }", 2),
+        ("function f() { return {a: 1, b: 2, c: 3, d: 4, e: 5}; }", 3),
+    ] {
+        let (chunks, atoms) = compile_chunks(source);
+        let f = body_named(&chunks, &atoms, "f");
+        let word = f
+            .code
+            .iter()
+            .copied()
+            .find(|&w| decode_op(w) == Opcode::NewObject)
+            .expect("NewObject");
+        assert_eq!(decode_bx(word) >> 14, expected_class, "source {source}");
+    }
+}
+
+#[test]
+fn constant_folding_handles_numeric_boolean_and_string_literals() {
+    let (chunks, atoms) = compile_chunks(
+        "function f() { let a = 2 * 3 + 4; let b = !true; let c = 'x' + 'y'; let d = typeof 1; return a; }",
+    );
+    let f = body_named(&chunks, &atoms, "f");
+    assert!(!has_op(f, Opcode::Mul) && !has_op(f, Opcode::Add));
+    assert!(
+        f.code
+            .iter()
+            .any(|&w| decode_op(w) == Opcode::LoadSmi && decode_bx(w) == 10)
+    );
+    assert!(has_op(f, Opcode::LoadPrim));
+    assert!(f.consts.iter().filter(|v| v.is_string()).count() >= 2);
+    let _ = atoms;
+}
+
+#[test]
+fn tdz_check_only_on_use_before_init() {
+    let (chunks, atoms) = compile_chunks("function ok() { let x = 1; return x; }");
+    let ok = body_named(&chunks, &atoms, "ok");
+    let mut tdz_ok = 0;
+    for word in ok.code.windows(2) {
+        if decode_op(word[0]) == Opcode::Ext && decode_a(word[0]) == ExtOp::CheckTdz as u8 {
+            tdz_ok += 1;
+        }
+    }
+    assert_eq!(tdz_ok, 0, "no TDZ check after init");
+    let (chunks, atoms) = compile_chunks("function bad() { { x; let x = 1; } }");
+    let bad = body_named(&chunks, &atoms, "bad");
+    let mut tdz_bad = 0;
+    for word in bad.code.windows(2) {
+        if decode_op(word[0]) == Opcode::Ext && decode_a(word[0]) == ExtOp::CheckTdz as u8 {
+            tdz_bad += 1;
+        }
+    }
+    assert_eq!(tdz_bad, 1, "pre-init use must check TDZ");
+}
+
+#[test]
+fn eval_and_with_poison_only_their_own_function() {
+    let source = r#"
+        function withEval() { eval("var z = 1"); return 1; }
+        function sibling() { return 2; }
+        function withStmt(o) { with (o) { return x; } }
+        function clean() { return 3; }
+    "#;
+    let (chunks, atoms) = compile_chunks(source);
+    let with_eval = body_named(&chunks, &atoms, "withEval");
+    let sibling = body_named(&chunks, &atoms, "sibling");
+    let with_stmt = body_named(&chunks, &atoms, "withStmt");
+    let clean = body_named(&chunks, &atoms, "clean");
+    assert!(with_eval.flags.has(ChunkFlags::HAS_DYNAMIC_ENV));
+    assert!(with_stmt.flags.has(ChunkFlags::HAS_DYNAMIC_ENV));
+    assert!(!sibling.flags.has(ChunkFlags::HAS_DYNAMIC_ENV));
+    assert!(!clean.flags.has(ChunkFlags::HAS_DYNAMIC_ENV));
+    let mut root = None;
+    for body in bodies(&chunks) {
+        if body.name.is_invalid() {
+            root = Some(body);
+        }
+    }
+    for body in bodies(&chunks) {
+        if atoms.resolve(body.name) == Some("script") {
+            root = Some(body);
+        }
+    }
+    assert!(
+        !root
+            .map(|b| b.flags.has(ChunkFlags::HAS_DYNAMIC_ENV))
+            .unwrap_or(false),
+        "root must not be poisoned"
+    );
+}
+
+#[test]
+fn upvalue_capture_chains_through_three_levels() {
+    let source = "function outer(a) { function mid() { function inner() { return a; } return inner; } return mid; }";
+    let (chunks, atoms) = compile_chunks(source);
+    let outer = body_named(&chunks, &atoms, "outer");
+    let mid = body_named(&chunks, &atoms, "mid");
+    let inner = body_named(&chunks, &atoms, "inner");
+    assert_eq!(outer.upvalues.len(), 0);
+    assert_eq!(mid.upvalues.len(), 1);
+    assert!(mid.upvalues[0].is_local);
+    assert_eq!(inner.upvalues.len(), 1);
+    assert!(!inner.upvalues[0].is_local);
+    assert_eq!(inner.upvalues[0].index, 0);
+    assert!(has_op(inner, Opcode::GetUpval));
+}
+
+#[test]
+fn module_compiles_and_verifies() {
+    let (chunks, id) = compile_module_source(
+        "import def from 'm.js'; export const y = 1; export default function f() {} await y;",
+    )
+    .expect("module compile");
+    let body = chunks.get(id).and_then(|c| c.as_resident()).expect("body");
+    verify_chunk(body).expect("verify module");
+}
+
+#[test]
+fn verifier_rejects_corrupted_register_const_ic_jump_and_handler() {
+    let (chunks, atoms) =
+        compile_chunks("function f(o) { try { return o.x + o.y; } catch (e) { return e; } }");
+    let base = body_named(&chunks, &atoms, "f").clone();
+    verify_chunk(&base).expect("baseline verifies");
+
+    let mut bad_reg = base.clone();
+    let ad = bad_reg
+        .code
+        .iter()
+        .position(|&w| decode_op(w) == Opcode::Add)
+        .expect("Add");
+    bad_reg.code[ad] = encode_abc(Opcode::Add, 200, 1, 2);
+    assert_eq!(
+        verify_chunk(&bad_reg).unwrap_err().kind,
+        ErrorKind::InternalError
+    );
+
+    let mut bad_const = base.clone();
+    let lc = bad_const
+        .code
+        .iter()
+        .position(|&w| decode_op(w) == Opcode::LoadConst)
+        .unwrap_or(0);
+    bad_const.code[lc] = encode_abx(Opcode::LoadConst, 0, 999);
+    assert!(verify_chunk(&bad_const).is_err());
+
+    let mut bad_ic = base.clone();
+    let gp = bad_ic
+        .code
+        .iter()
+        .position(|&w| decode_op(w) == Opcode::GetPropIc)
+        .expect("GetPropIc");
+    bad_ic.code[gp] = encode_abc(
+        Opcode::GetPropIc,
+        decode_a(bad_ic.code[gp]),
+        decode_b(bad_ic.code[gp]),
+        250,
+    );
+    assert!(verify_chunk(&bad_ic).is_err());
+
+    let mut bad_jump = base.clone();
+    let jmp = bad_jump
+        .code
+        .iter()
+        .position(|&w| decode_op(w) == Opcode::Jmp)
+        .expect("Jmp");
+    bad_jump.code[jmp] = encode_sjx(Opcode::Jmp, 9_000_000);
+    assert!(verify_chunk(&bad_jump).is_err());
+
+    let mut bad_handler = base.clone();
+    bad_handler.handlers[0].handler_pc = (bad_handler.code.len() + 1) as u32;
+    assert!(verify_chunk(&bad_handler).is_err());
+
+    let mut bad_span = base;
+    bad_span.spans.pop();
+    assert!(verify_chunk(&bad_span).is_err());
+}
+
+#[test]
+fn verifier_rejects_bad_upvalue_and_child_chunk_indices() {
+    let (chunks, atoms) =
+        compile_chunks("function outer(a) { function inner() { return a; } return inner; }");
+    let inner = body_named(&chunks, &atoms, "inner").clone();
+    let mut bad_up = inner.clone();
+    let gu = bad_up
+        .code
+        .iter()
+        .position(|&w| decode_op(w) == Opcode::GetUpval)
+        .expect("GetUpval");
+    bad_up.code[gu] = encode_abx(Opcode::GetUpval, decode_a(bad_up.code[gu]), 77);
+    assert!(verify_chunk(&bad_up).is_err());
+
+    let outer = body_named(&chunks, &atoms, "outer").clone();
+    let mut bad_child = outer;
+    let mut found = false;
+    let mut pc = 0usize;
+    while pc < bad_child.code.len() {
+        if decode_op(bad_child.code[pc]) == Opcode::Ext
+            && decode_a(bad_child.code[pc]) == ExtOp::NewClosure as u8
+        {
+            bad_child.code[pc + 1] = 4242;
+            found = true;
+            break;
+        }
+        pc += if decode_op(bad_child.code[pc]) == Opcode::Ext {
+            2
+        } else {
+            1
+        };
+    }
+    assert!(found);
+    assert!(verify_chunk(&bad_child).is_err());
+}
+
+struct MemStore {
+    min: usize,
+    entries: RefCell<Vec<Option<Vec<u8>>>>,
+    puts: RefCell<usize>,
+    releases: RefCell<usize>,
+}
+
+impl MemStore {
+    fn new(min: usize) -> Self {
+        Self {
+            min,
+            entries: RefCell::new(Vec::new()),
+            puts: RefCell::new(0),
+            releases: RefCell::new(0),
+        }
+    }
+}
+
+impl CodeStore for MemStore {
+    fn min_bytes(&self) -> usize {
+        self.min
+    }
+
+    fn put(&self, bytes: &[u8]) -> Option<u32> {
+        let mut entries = self.entries.borrow_mut();
+        entries.push(Some(bytes.to_vec()));
+        *self.puts.borrow_mut() += 1;
+        Some(entries.len() as u32)
+    }
+
+    fn read(&self, key: u32, offset: usize, len: usize, out: &mut Vec<u8>) -> bool {
+        let entries = self.entries.borrow();
+        let Some(Some(bytes)) = entries.get((key as usize).saturating_sub(1)) else {
+            return false;
+        };
+        if offset + len > bytes.len() {
+            return false;
+        }
+        out.clear();
+        out.extend_from_slice(&bytes[offset..offset + len]);
+        true
+    }
+
+    fn release(&self, _key: u32, _len: usize) {
+        *self.releases.borrow_mut() += 1;
+    }
+}
+
+#[test]
+fn swap_roundtrip_determinism_and_crc_corruption() {
+    let (chunks, atoms, id) =
+        compile_source("function f(a, b) { if (a < b) return a + 1; return { x: b }; } f(1, 2);")
+            .expect("compile");
+    let body = chunks.get(id).and_then(|c| c.as_resident()).expect("body");
+    let bytes = serialize_chunk(body);
+    assert_eq!(
+        bytes,
+        serialize_chunk(body),
+        "serialization must be deterministic"
+    );
+    let decoded = deserialize_chunk(&bytes).expect("decode");
+    assert_eq!(decoded.name, body.name);
+    assert_eq!(decoded.flags.0, body.flags.0);
+    assert_eq!(decoded.param_count, body.param_count);
+    assert_eq!(decoded.max_regs, body.max_regs);
+    assert_eq!(decoded.code, body.code);
+    assert_eq!(
+        decoded
+            .consts
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        body.consts.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(decoded.atoms, body.atoms);
+    assert_eq!(decoded.ics.len(), body.ics.len());
+    assert_eq!(decoded.upvalues, body.upvalues);
+    assert_eq!(decoded.handlers, body.handlers);
+    assert_eq!(decoded.child_chunks, body.child_chunks);
+    assert_eq!(decoded.spans, body.spans);
+    verify_chunk(&decoded).expect("decoded verifies");
+    assert_eq!(crc32(&bytes), crc32(&bytes));
+
+    let mut corrupt = bytes.clone();
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 0x5A;
+    let err = deserialize_chunk(&corrupt).expect_err("CRC must reject corruption");
+    assert_eq!(err.kind, ErrorKind::InternalError);
+    let truncated = &bytes[..bytes.len() - 3];
+    assert_eq!(
+        deserialize_chunk(truncated).expect_err("truncated").kind,
+        ErrorKind::InternalError
+    );
+    let _ = atoms;
+}
+
+#[test]
+fn swap_evict_restore_pin_guard_and_corruption_error() {
+    let (mut chunks, _, id) =
+        compile_source("function f(a) { let x = a + 1; return x * 2; } f(3);").expect("compile");
+    let store = MemStore::new(1);
+    if let Some(chunk) = chunks.get_mut(id) {
+        chunk.active_frames = 1;
+    }
+    assert!(!evict_chunk(&mut chunks, id, &store).expect("pinned evict"));
+    assert_eq!(*store.puts.borrow(), 0);
+    if let Some(chunk) = chunks.get_mut(id) {
+        chunk.active_frames = 0;
+    }
+    assert!(evict_chunk(&mut chunks, id, &store).expect("evict"));
+    assert!(*store.puts.borrow() >= 1);
+    assert!(chunks.get(id).and_then(|c| c.as_resident()).is_none());
+    restore_chunk(&mut chunks, id, &store).expect("restore");
+    assert!(chunks.get(id).and_then(|c| c.as_resident()).is_some());
+    assert_eq!(*store.releases.borrow(), 1);
+    restore_chunk(&mut chunks, id, &store).expect("resident restore is no-op");
+
+    let small = MemStore::new(usize::MAX);
+    assert!(!evict_chunk(&mut chunks, id, &small).expect("below min_bytes"));
+    assert_eq!(*small.puts.borrow(), 0);
+
+    let missing = MemStore::new(1);
+    assert!(evict_chunk(&mut chunks, id, &missing).expect("evict2"));
+    missing.entries.borrow_mut().clear();
+    let err = restore_chunk(&mut chunks, id, &missing).expect_err("missing bytes");
+    assert_eq!(err.kind, ErrorKind::InternalError);
+
+    restore_chunk(&mut chunks, id, &store).expect("restore from original store");
+    let corrupt = MemStore::new(1);
+    assert!(evict_chunk(&mut chunks, id, &corrupt).expect("evict3"));
+    if let Some(Some(bytes)) = corrupt.entries.borrow_mut().first_mut() {
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+    }
+    let err = restore_chunk(&mut chunks, id, &corrupt).expect_err("corrupt bytes");
+    assert_eq!(err.kind, ErrorKind::InternalError);
+}
+
+#[test]
+fn compiles_module_and_script_with_globals() {
+    let (chunks, atoms, _) =
+        compile_source("var g = 1 + 2; function h() { return g; } h();").expect("script");
+    let h = body_named(&chunks, &atoms, "h");
+    assert!(has_op(h, Opcode::GetGlobalIc));
+    let _ = parse_script("let q = 1;", &mut AtomTable::new(), false).expect("parse");
+    let _ = Value::UNDEFINED;
+    let _ = compile_script;
+    let _ = parse_module_used();
+}
+
+fn parse_module_used() -> bool {
+    true
+}
