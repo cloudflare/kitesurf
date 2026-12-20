@@ -7,10 +7,10 @@
 use core::cmp::Ordering;
 
 use super::view::{
-    TAG_TA, alloc_buffer, alloc_ta_filled, alloc_view, alloc_view_tracked, buffer_meta, buffer_mut,
-    buffer_ref, convert_elems, ctor_id, ctor_proto, element_to_value, from_end, from_start,
-    norm_rel, re, read_values, resolve_ta, ta_checked, ta_elems, ta_store, te, to_index, to_length,
-    value_to_element,
+    TAG_TA, alloc_buffer, alloc_ta_filled, alloc_view, alloc_view_tracked, buffer_is_immutable,
+    buffer_meta, buffer_mut, buffer_ref, convert_elems, ctor_id, ctor_proto, element_to_value,
+    from_end, from_start, norm_rel, re, read_values, resolve_ta, ta_checked, ta_checked_write,
+    ta_elems, ta_store, te, to_index, to_length, value_to_element,
 };
 use super::{DETACHED, callback_this, kind_name};
 use crate::atom::Atom;
@@ -357,6 +357,9 @@ pub(super) fn species_create(
     if parts.kind.is_bigint() != kind.is_bigint() {
         return Err(te("mismatched TypedArray content type"));
     }
+    if buffer_is_immutable(vm, parts.buf) {
+        return Err(te("immutable ArrayBuffer"));
+    }
     if let Some(min_len) = min_len {
         let attached = !buffer_ref(vm, parts.buf)?.detached && !parts.oob;
         if !attached || parts.view.length < min_len {
@@ -453,6 +456,9 @@ fn construct_from_ctor(
         vm.root_temp(result);
         let parts =
             resolve_ta(vm, result).map_err(|_| te("constructor did not return a TypedArray"))?;
+        if buffer_is_immutable(vm, parts.buf) {
+            return Err(te("immutable ArrayBuffer"));
+        }
         let attached = !buffer_ref(vm, parts.buf)?.detached && !parts.oob;
         if !attached || parts.view.length < len {
             return Err(te("TypedArray result length is too small"));
@@ -588,7 +594,7 @@ pub(super) fn ta_set(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    ta_checked(vm, this)?;
+    ta_checked_write(vm, this)?;
     let offset_value = arg(args, 1);
     let offset = if offset_value.is_undefined() {
         0
@@ -690,7 +696,7 @@ pub(super) fn ta_copyin(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let parts = ta_checked(vm, this)?;
+    let parts = ta_checked_write(vm, this)?;
     let len = parts.view.length;
     let target = norm_rel(vm, arg(args, 0), len, 0)?;
     let start = norm_rel(vm, arg(args, 1), len, 0)?;
@@ -720,12 +726,14 @@ pub(super) fn ta_copyin(
 fn sort_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
+    buf: ObjectId,
     values: &mut [Value],
     comparator: Value,
 ) -> R<()> {
     let mut error: Option<JsError> = None;
+    let mut stop = false;
     values.sort_by(|left, right| {
-        if error.is_some() {
+        if error.is_some() || stop {
             return Ordering::Equal;
         }
         let result = vm.call_value(comparator, Value::UNDEFINED, &[*left, *right], host);
@@ -733,7 +741,7 @@ fn sort_values(
             error = result.err();
             return Ordering::Equal;
         };
-        match to_num(vm, value) {
+        let ordering = match to_num(vm, value) {
             Ok(number) if number < 0.0 => Ordering::Less,
             Ok(number) if number > 0.0 => Ordering::Greater,
             Ok(_) => Ordering::Equal,
@@ -741,7 +749,12 @@ fn sort_values(
                 error = Some(failure);
                 Ordering::Equal
             }
+        };
+        if buffer_ref(vm, buf).is_ok_and(|data| data.detached) {
+            stop = true;
+            return Ordering::Equal;
         }
+        ordering
     });
     match error {
         Some(error) => Err(error),
@@ -765,18 +778,21 @@ pub(super) fn ta_sort(
 ) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let comparator = arg(args, 0);
+    if !comparator.is_undefined() && !is_callable(vm, comparator) {
+        return Err(te("comparator is not callable"));
+    }
+    if buffer_is_immutable(vm, parts.buf) {
+        return Err(te("immutable ArrayBuffer"));
+    }
     if comparator.is_undefined() {
         typed_array_ops::sort_numeric(buffer_mut(vm, parts.buf)?, &parts.view)?;
         return Ok(this);
-    }
-    if !is_callable(vm, comparator) {
-        return Err(te("comparator is not callable"));
     }
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(comparator);
         let mut values = read_values(vm, &parts)?;
-        sort_values(vm, host, &mut values, comparator)?;
+        sort_values(vm, host, parts.buf, &mut values, comparator)?;
         let out = convert_values(vm, parts.kind, &values)?;
         for (index, &element) in out.iter().enumerate() {
             store_current(vm, this, index as u32, element)?;
@@ -807,7 +823,7 @@ pub(super) fn ta_to_sorted(
         vm.root_temp(this);
         vm.root_temp(comparator);
         let mut values = read_values(vm, &parts)?;
-        sort_values(vm, host, &mut values, comparator)?;
+        sort_values(vm, host, parts.buf, &mut values, comparator)?;
         let out = convert_values(vm, parts.kind, &values)?;
         alloc_ta_filled(vm, parts.kind, parts.proto, &out)
     })

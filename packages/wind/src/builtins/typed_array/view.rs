@@ -814,6 +814,14 @@ pub(super) fn ta_checked(vm: &Vm, this: Value) -> R<ViewParts> {
     Ok(parts)
 }
 
+pub(super) fn ta_checked_write(vm: &Vm, this: Value) -> R<ViewParts> {
+    let parts = ta_checked(vm, this)?;
+    if buffer_is_immutable(vm, parts.buf) {
+        return Err(te("immutable ArrayBuffer"));
+    }
+    Ok(parts)
+}
+
 value_getter!(ta_buffer, |vm, this| {
     Ok(Value::from_object(resolve_ta(vm, this)?.buf))
 });
@@ -860,10 +868,14 @@ pub(super) fn ta_at(
     let Some(index) = relative_index(vm, arg(args, 0), parts.view.length)? else {
         return Ok(Value::UNDEFINED);
     };
-    let data = buffer_ref(vm, parts.buf)?;
-    let element = ops::get_elem(data, &parts.view, index)?
+    let current = resolve_ta(vm, this)?;
+    if !ta_in_bounds(vm, &current)? || index >= current.view.length {
+        return Ok(Value::UNDEFINED);
+    }
+    let data = buffer_ref(vm, current.buf)?;
+    let element = ops::get_elem(data, &current.view, index)?
         .ok_or_else(|| te("TypedArray view is out of bounds"))?;
-    element_to_value(vm, parts.kind, element)
+    element_to_value(vm, current.kind, element)
 }
 
 pub(super) fn ta_slice(

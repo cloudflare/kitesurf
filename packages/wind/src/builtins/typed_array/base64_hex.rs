@@ -4,7 +4,10 @@
 
 //! ES2025 Uint8Array base64 and hex encoding builtins.
 
-use super::{ViewParts, alloc_buffer_parts, alloc_view, buffer_mut, buffer_ref, re, resolve_ta, te};
+use super::{
+    ViewParts, alloc_buffer_parts, alloc_view, buffer_is_immutable, buffer_mut, buffer_ref, re,
+    resolve_ta, te,
+};
 use crate::builtins::object::define_data;
 use crate::builtins::typed_array_ops::TypedArrayKind as Kind;
 use crate::builtins::{arg, fresh_object, method, sval, to_bool, with_roots};
@@ -391,6 +394,14 @@ fn uint8_attached(vm: &Vm, this: Value) -> crate::builtins::R<ViewParts> {
     Ok(parts)
 }
 
+fn uint8_writable(vm: &Vm, this: Value) -> crate::builtins::R<ViewParts> {
+    let parts = uint8_attached(vm, this)?;
+    if buffer_is_immutable(vm, parts.buf) {
+        return Err(te("immutable ArrayBuffer"));
+    }
+    Ok(parts)
+}
+
 fn make_uint8_array(vm: &mut Vm, bytes: Vec<u8>) -> crate::builtins::R<Value> {
     let length = u32::try_from(bytes.len()).map_err(|_| re("Uint8Array length too large"))?;
     with_roots(vm, |vm| {
@@ -509,7 +520,7 @@ fn set_from_base64(
     this: Value,
     args: &[Value],
 ) -> crate::builtins::R<Value> {
-    let _ = uint8_attached(vm, this)?;
+    let _ = uint8_writable(vm, this)?;
     let units = read_string(vm, arg(args, 0))?;
     let options = arg(args, 1);
     let alphabet = read_alphabet(vm, host, options)?;
@@ -530,7 +541,7 @@ fn set_from_hex(
     this: Value,
     args: &[Value],
 ) -> crate::builtins::R<Value> {
-    let parts = uint8_attached(vm, this)?;
+    let parts = uint8_writable(vm, this)?;
     let units = read_string(vm, arg(args, 0))?;
     let max_length = parts.view.length as usize;
     let decoded = decode_hex(&units, max_length);
