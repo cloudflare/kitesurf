@@ -220,13 +220,16 @@ pub struct Document {
     pub(crate) base_url: Url,
     pub(crate) url_extra_data: UrlExtraData,
     pub(crate) shared_lock: SharedRwLock,
-    pub(crate) stylist: Stylist,
+    pub(crate) stylist: Box<Stylist>,
     pub(crate) author_stylesheets: Vec<ServoArc<Stylesheet>>,
     pub(crate) viewport: Viewport,
     root: NodeId,
     damage: Damage,
     pub(crate) inline_styles_dirty: bool,
 }
+
+#[cfg(target_arch = "wasm32")]
+const _: () = assert!(size_of::<Document>() <= 512);
 
 impl Document {
     /// Create a new document with a single root node and default viewport.
@@ -242,7 +245,7 @@ impl Document {
         let root = NodeId::from_index(root_index).expect("root node index must fit");
         let url_extra_data = UrlExtraData::from(base_url.clone());
         let device = make_stylo_device(viewport, QuirksMode::NoQuirks);
-        let mut stylist = Stylist::new(device, QuirksMode::NoQuirks);
+        let mut stylist = Box::new(Stylist::new(device, QuirksMode::NoQuirks));
         let (shared_lock, ua_sheet) = cached_ua_stylesheet();
         {
             let guard = shared_lock.read();

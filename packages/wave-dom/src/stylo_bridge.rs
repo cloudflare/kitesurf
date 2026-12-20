@@ -818,7 +818,7 @@ pub fn resolve_styles(doc: &mut Document) {
         }
         let snapshots = SnapshotMap::new();
         let shared = SharedStyleContext {
-            stylist: &doc_ref.stylist,
+            stylist: doc_ref.stylist.as_ref(),
             visited_styles_enabled: false,
             options: GLOBAL_STYLE_DATA.options.clone(),
             guards,

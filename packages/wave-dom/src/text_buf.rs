@@ -33,6 +33,7 @@ impl TextSpan {
     };
 
     /// Whether this span contains no bytes.
+    #[inline]
     pub const fn is_empty(self) -> bool {
         self.len == 0
     }
@@ -79,6 +80,7 @@ impl TextBuffer {
     }
 
     /// Borrow the text covered by `span`, or `""` for an empty span.
+    #[inline]
     pub fn get(&self, span: TextSpan) -> &str {
         if span.is_empty() {
             return "";
@@ -265,6 +267,7 @@ impl StringInterner {
     }
 
     /// Return the text for `id`.
+    #[inline]
     pub fn get(&self, id: InternedStr) -> &str {
         let span = self.spans[id.index() as usize];
         self.buffer.get(span)
@@ -276,6 +279,7 @@ impl StringInterner {
     }
 
     /// Whether no strings are currently interned.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.spans.is_empty()
     }

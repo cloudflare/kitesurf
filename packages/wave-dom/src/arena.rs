@@ -89,6 +89,7 @@ impl<T> ChunkedArena<T> {
     }
 
     /// Borrow the value at `index` when it is occupied.
+    #[inline]
     pub fn get(&self, index: u32) -> Option<&T> {
         let (chunk_index, offset) = self.locate(index);
         match self.chunks.get(chunk_index)?.get(offset)? {
@@ -98,6 +99,7 @@ impl<T> ChunkedArena<T> {
     }
 
     /// Mutably borrow the value at `index` when it is occupied.
+    #[inline]
     pub fn get_mut(&mut self, index: u32) -> Option<&mut T> {
         let (chunk_index, offset) = self.locate(index);
         match self.chunks.get_mut(chunk_index)?.get_mut(offset)? {
