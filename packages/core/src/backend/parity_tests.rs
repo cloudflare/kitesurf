@@ -711,3 +711,85 @@ fn real_pages_compare() {
         );
     }
 }
+
+#[test]
+#[ignore = "WHATWG HTML Living Standard (16 MB) torture test"]
+fn whatwg_html_spec_torture() {
+    let path = std::env::var("WHATWG_HTML_PATH")
+        .unwrap_or_else(|_| "/tmp/whatwg-html-spec.html".to_string());
+    let html =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {path}: {e}"));
+    let mode = std::env::var("ENGINE_MODE").unwrap_or_else(|_| "both".to_string());
+    eprintln!(
+        "\n=== WHATWG HTML Spec ({:.2} MiB, {} bytes) [mode={mode}] ===",
+        html.len() as f64 / 1_048_576.0,
+        html.len()
+    );
+
+    if mode == "both" || mode == "ks" {
+        let t0 = Instant::now();
+        let mut ks =
+            KsEngineState::from_html(&html, "https://html.spec.whatwg.org/", 1280.0, 800.0);
+        let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let nodes = ks.dom.live_node_count();
+
+        let t1 = Instant::now();
+        ks.dom.resolve_styles();
+        let style_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let t2 = Instant::now();
+        ks.layout.layout_document(&ks.dom, &mut ks.text);
+        let layout_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let boxes = ks.layout.boxes().len();
+        let frags = ks.layout.fragments().len();
+
+        let t3 = Instant::now();
+        let scene = ks.render_ksc0_scene(false);
+        let paint_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut counters = DecodeCounters::default();
+        let decode_res = decode_ksc0(&scene, &mut counters);
+        let decode_ok = decode_res.is_ok();
+
+        let t4 = Instant::now();
+        let headings = ks.query_selector_all("h2").map(|v| v.len()).unwrap_or(0);
+        let query_ms = t4.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "[ks]    parse={parse_ms:.1}ms  style={style_ms:.1}ms  layout={layout_ms:.1}ms  \
+             paint={paint_ms:.1}ms  TOTAL={total_ms:.1}ms | nodes={nodes} boxes={boxes} \
+             frags={frags} | ksc0={}B (decode={decode_ok}, fills={}, glyphs={}) | \
+             qsa(h2)={headings} in {query_ms:.2}ms",
+            scene.len(),
+            counters.fills,
+            counters.glyph_runs
+        );
+    }
+
+    if mode == "both" || mode == "blitz" {
+        let t0 = Instant::now();
+        let blitz = DomHandle::new(&html, "https://html.spec.whatwg.org/");
+        let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        blitz.resolve_layout();
+        let resolve_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let t2 = Instant::now();
+        let scene = blitz.render_scene_raw(0, 0, 0, 0, false, false);
+        let paint_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t3 = Instant::now();
+        let headings = blitz.query_selector_all("h2").map(|v| v.len()).unwrap_or(0);
+        let query_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "[blitz] parse={parse_ms:.1}ms  style+layout={resolve_ms:.1}ms  \
+             paint={paint_ms:.1}ms  TOTAL={total_ms:.1}ms | ksc0={}B | \
+             qsa(h2)={headings} in {query_ms:.2}ms",
+            scene.len()
+        );
+    }
+}
