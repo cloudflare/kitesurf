@@ -715,6 +715,11 @@ pub(crate) fn instance_of(
     if !callable {
         return Err(type_error("right-hand side of instanceof is not callable"));
     }
+    if header.kind == ObjectKind::Host
+        && let Some(result) = host.host_instanceof(vm, left, header.host_handle())
+    {
+        return result;
+    }
     let proto_atom = vm.atoms.intern("prototype");
     let proto_value = property::get_property(vm, host, right, proto_atom)?;
     let Some(proto_id) = proto_value.as_object() else {
@@ -809,4 +814,109 @@ pub(crate) fn type_of(value: Value) -> &'static str {
         return "object";
     }
     "undefined"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::HostHandle;
+    use crate::value::{ObjectId, ShapeId};
+
+    struct InstanceHost {
+        hook: Option<bool>,
+        proto: Value,
+        hook_calls: u32,
+        get_calls: u32,
+        last_atom: Option<Atom>,
+    }
+
+    impl InstanceHost {
+        fn new(hook: Option<bool>, proto: Value) -> Self {
+            Self {
+                hook,
+                proto,
+                hook_calls: 0,
+                get_calls: 0,
+                last_atom: None,
+            }
+        }
+    }
+
+    impl HostHooks<Vm> for InstanceHost {
+        fn host_instanceof(
+            &mut self,
+            _vm: &mut Vm,
+            _lhs: Value,
+            _h: HostHandle,
+        ) -> Option<Result<bool, JsError>> {
+            self.hook_calls += 1;
+            self.hook.map(Ok)
+        }
+
+        fn host_get_prop(
+            &mut self,
+            _vm: &mut Vm,
+            _h: HostHandle,
+            _recv: Value,
+            key: Atom,
+        ) -> Result<Value, JsError> {
+            self.get_calls += 1;
+            self.last_atom = Some(key);
+            Ok(self.proto)
+        }
+    }
+
+    fn object_with_proto(vm: &mut Vm, proto: Option<ObjectId>) -> Value {
+        let value = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
+        vm.root_temp(value);
+        let id = value.as_object().expect("object id");
+        let mut header = vm.heap.header(id);
+        header.proto = proto;
+        vm.heap.set_header(id, &header);
+        value
+    }
+
+    #[test]
+    fn instance_of_prefers_host_hook_and_skips_prototype_lookup() {
+        let mut vm = Vm::new();
+        let lhs = object_with_proto(&mut vm, None);
+        let ctor = vm.alloc_host_object(HostHandle::new(9), true);
+        vm.root_temp(ctor);
+        let mut host = InstanceHost::new(Some(true), Value::UNDEFINED);
+        assert!(instance_of(&mut vm, &mut host, lhs, ctor).expect("host instanceof"));
+        assert_eq!((host.hook_calls, host.get_calls), (1, 0));
+        host.hook = Some(false);
+        assert!(!instance_of(&mut vm, &mut host, lhs, ctor).expect("host instanceof false"));
+        assert_eq!((host.hook_calls, host.get_calls), (2, 0));
+    }
+
+    #[test]
+    fn instance_of_falls_back_to_prototype_walk_when_host_returns_none() {
+        let mut vm = Vm::new();
+        let proto = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
+        vm.root_temp(proto);
+        let proto_id = proto.as_object().expect("proto id");
+        let lhs = object_with_proto(&mut vm, Some(proto_id));
+        let ctor = vm.alloc_host_object(HostHandle::new(9), true);
+        vm.root_temp(ctor);
+        let mut host = InstanceHost::new(None, proto);
+        assert!(instance_of(&mut vm, &mut host, lhs, ctor).expect("fallback instanceof"));
+        assert_eq!((host.hook_calls, host.get_calls), (1, 1));
+        assert_eq!(host.last_atom, Some(vm.intern("prototype")));
+        let other = object_with_proto(&mut vm, None);
+        assert!(!instance_of(&mut vm, &mut host, other, ctor).expect("fallback false"));
+        assert_eq!((host.hook_calls, host.get_calls), (2, 2));
+    }
+
+    #[test]
+    fn instance_of_non_callable_host_still_throws() {
+        let mut vm = Vm::new();
+        let lhs = object_with_proto(&mut vm, None);
+        let ctor = vm.alloc_host_object(HostHandle::new(9), false);
+        vm.root_temp(ctor);
+        let mut host = InstanceHost::new(Some(true), Value::UNDEFINED);
+        let error = instance_of(&mut vm, &mut host, lhs, ctor).expect_err("not callable");
+        assert_eq!(error.kind, ErrorKind::TypeError);
+        assert_eq!((host.hook_calls, host.get_calls), (0, 0));
+    }
 }

@@ -9,13 +9,13 @@ use crate::heap::{
     ElementsKind, FLAG_CALLABLE, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_SEALED, ObjHeader, ObjectKind,
     SlabClass,
 };
-use crate::host::HostHooks;
+use crate::host::{HostHooks, PropDesc};
 use crate::realm::Realm;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property, ops, set_element, set_property};
 use super::{
-    FALSE, R, TRUE, arg, array_len, ctor, err, fresh_object, make_array, make_array_owned,
+    FALSE, R, TRUE, arg, array_len, ctor, err, fresh_object, make_array, make_array_owned, proxy,
     set_prop, sval, to_bool, to_num, with_roots,
 };
 
@@ -368,9 +368,49 @@ fn str_idx(vm: &mut Vm, id: StringId, index: u32) -> Value {
     let id = if unit <= 0xFF { vm.heap.strings.intern_latin1(&[unit as u8]) } else { vm.heap.strings.intern_utf16(&[unit]) };
     Value::from_string(id)
 }
-fn own_lookup(vm: &mut Vm, target: Value, key: KeyKind) -> R<Option<OwnEntry>> {
+fn is_proxy_header(header: ObjHeader) -> bool { header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY }
+fn own_entry_from_desc(desc: PropDesc) -> OwnEntry {
+    let mut flags = PropertyFlags::NONE;
+    if desc.enumerable.unwrap_or(false) { flags = flags.union(ENUM); }
+    if desc.configurable.unwrap_or(false) { flags = flags.union(CONF); }
+    if desc.is_accessor() { return OwnEntry { flags: flags.union(ACC), value: desc.get.unwrap_or(Value::UNDEFINED), setter: desc.set.unwrap_or(Value::UNDEFINED) }; }
+    if desc.writable.unwrap_or(false) { flags = flags.union(WRITE); }
+    OwnEntry { flags, value: desc.value.unwrap_or(Value::UNDEFINED), setter: Value::UNDEFINED }
+}
+fn host_keys(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> R<Vec<KeyKind>> {
+    let handle = vm.heap.header(id).host_handle();
+    let values = host.host_own_keys(vm, handle)?;
+    with_roots(vm, |vm| {
+        let mut keys = Vec::with_capacity(values.len());
+        for value in &values { vm.root_temp(*value); keys.push(key_kind(vm, *value)?); }
+        Ok(keys)
+    })
+}
+fn proxy_keys(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> R<Vec<KeyKind>> {
+    let values = proxy::proxy_own_keys(vm, host, id)?;
+    with_roots(vm, |vm| {
+        let mut keys = Vec::with_capacity(values.len());
+        for value in &values { vm.root_temp(*value); keys.push(key_kind(vm, *value)?); }
+        Ok(keys)
+    })
+}
+fn own_lookup(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKind) -> R<Option<OwnEntry>> {
     if let Some(id) = target.as_object() {
-        if vm.heap.kind_of(id) == ObjectKind::Array && let KeyKind::Atom(atom) = key && vm.atoms.resolve(atom).is_some_and(|t| t == "length") {
+        let header = vm.heap.header(id);
+        if is_proxy_header(header) {
+            let atom = match key { KeyKind::Index(index) => index_atom(vm, index), KeyKind::Atom(atom) => atom };
+            return Ok(proxy::proxy_get_own_property_descriptor(vm, host, id, atom)?.map(own_entry_from_desc));
+        }
+        if header.kind == ObjectKind::Host {
+            let handle = header.host_handle();
+            return with_roots(vm, |vm| {
+                let value = key_value(vm, key);
+                vm.root_temp(value);
+                let desc = host.host_get_own_prop_desc(vm, handle, value)?;
+                Ok(desc.map(own_entry_from_desc))
+            });
+        }
+        if header.kind == ObjectKind::Array && let KeyKind::Atom(atom) = key && vm.atoms.resolve(atom).is_some_and(|t| t == "length") {
             let value = Value::from_i32(super::array_len(vm, id) as i32);
             return Ok(Some(OwnEntry { flags: WRITE, value, setter: Value::UNDEFINED }));
         }
@@ -384,22 +424,36 @@ fn own_lookup(vm: &mut Vm, target: Value, key: KeyKind) -> R<Option<OwnEntry>> {
         _ => None };
     Ok(entry)
 }
-fn keys_of(vm: &mut Vm, target: Value, symbols: bool) -> R<Vec<KeyKind>> {
+fn own_key_list(vm: &mut Vm, host: Host<'_>, target: Value) -> R<Vec<KeyKind>> {
     let target = nn(target)?;
-    if let Some(id) = target.as_object() {
-        let mut keys = own_keys(vm, id);
-        keys.retain(|key| match key { KeyKind::Index(_) => !symbols, KeyKind::Atom(atom) => atom.is_symbol() == symbols });
-        return Ok(keys);
-    }
-    let Some(string_id) = target.as_string() else { return Ok(Vec::new()) };
-    if symbols { return Ok(Vec::new()); }
-    Ok((0..vm.heap.strings.len(string_id)).map(KeyKind::Index).collect())
+    let Some(id) = target.as_object() else {
+        let Some(string_id) = target.as_string() else { return Ok(Vec::new()) };
+        return Ok((0..vm.heap.strings.len(string_id)).map(KeyKind::Index).collect());
+    };
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Host { return host_keys(vm, host, id); }
+    if is_proxy_header(header) { return proxy_keys(vm, host, id); }
+    Ok(own_keys(vm, id))
 }
-fn enum_keys(vm: &mut Vm, target: Value, symbols: bool) -> R<Vec<KeyKind>> {
-    let keys = keys_of(vm, target, symbols)?;
+fn filter_symbol_keys(keys: Vec<KeyKind>, symbols: bool) -> Vec<KeyKind> {
+    keys.into_iter().filter(|key| match key { KeyKind::Index(_) => !symbols, KeyKind::Atom(atom) => atom.is_symbol() == symbols }).collect()
+}
+fn filter_enumerable_keys(vm: &mut Vm, host: Host<'_>, target: Value, keys: Vec<KeyKind>) -> R<Vec<KeyKind>> {
+    if let Some(id) = target.as_object() && vm.heap.kind_of(id) == ObjectKind::Host { return Ok(keys); }
     let mut out = Vec::new();
-    for key in keys { if own_lookup(vm, target, key)?.is_some_and(|e| e.flags.contains(ENUM)) { out.push(key); } }
+    for key in keys { if own_lookup(vm, host, target, key)?.is_some_and(|e| e.flags.contains(ENUM)) { out.push(key); } }
     Ok(out)
+}
+fn keys_of(vm: &mut Vm, host: Host<'_>, target: Value, symbols: bool) -> R<Vec<KeyKind>> {
+    Ok(filter_symbol_keys(own_key_list(vm, host, target)?, symbols))
+}
+fn enum_keys(vm: &mut Vm, host: Host<'_>, target: Value, symbols: bool) -> R<Vec<KeyKind>> {
+    let keys = keys_of(vm, host, target, symbols)?;
+    filter_enumerable_keys(vm, host, target, keys)
+}
+fn assign_keys(vm: &mut Vm, host: Host<'_>, source: Value) -> R<Vec<KeyKind>> {
+    let keys = own_key_list(vm, host, source)?;
+    filter_enumerable_keys(vm, host, source, keys)
 }
 fn object_ctor(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let source = arg(args, 0); if source.is_object() { return Ok(source); }
@@ -409,7 +463,7 @@ fn collect_kinds(vm: &mut Vm, host: Host<'_>, args: &[Value], mode: u8) -> R<Val
     let target = nn(arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(target);
-        let keys = enum_keys(vm, target, false)?;
+        let keys = enum_keys(vm, host, target, false)?;
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
             let value = if mode == 0 { key_value(vm, key) } else { own_get(vm, host, target, key)? };
@@ -436,8 +490,7 @@ fn assign(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
         for &source in args.iter().skip(1) {
             if source.is_nullish() { continue; }
             vm.root_temp(source);
-            let mut keys = enum_keys(vm, source, false)?;
-            keys.extend(enum_keys(vm, source, true)?);
+            let keys = assign_keys(vm, host, source)?;
             for key in keys {
                 let value = own_get(vm, host, source, key)?;
                 vm.root_temp(value);
@@ -515,19 +568,30 @@ fn object_from_entries(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]
 }
 fn object_get_own_property_descriptor(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = nn(arg(args, 0))?;
+    if let Some(id) = target.as_object() && vm.heap.kind_of(id) == ObjectKind::Host {
+        let handle = vm.heap.header(id).host_handle();
+        let key = arg(args, 1);
+        return with_roots(vm, |vm| {
+            vm.root_temp(target);
+            vm.root_temp(key);
+            let desc = host.host_get_own_prop_desc(vm, handle, key)?;
+            let Some(desc) = desc else { return Ok(Value::UNDEFINED) };
+            desc_obj(vm, host, own_entry_from_desc(desc))
+        });
+    }
     let key = key_kind(vm, arg(args, 1))?;
-    match own_lookup(vm, target, key)? { Some(entry) => desc_obj(vm, host, entry), None => Ok(Value::UNDEFINED) }
+    match own_lookup(vm, host, target, key)? { Some(entry) => desc_obj(vm, host, entry), None => Ok(Value::UNDEFINED) }
 }
 fn object_get_own_property_descriptors(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = arg(args, 0);
-    let id = require_object(target, "Object.getOwnPropertyDescriptors called on non-object")?;
+    let _ = require_object(target, "Object.getOwnPropertyDescriptors called on non-object")?;
     with_roots(vm, |vm| {
         vm.root_temp(target);
         let result_id = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, vm.intrinsics.object_proto);
         let result = Value::from_object(result_id);
         vm.root_temp(result);
-        for key in own_keys(vm, id) {
-            let Some(entry) = own_key_entry(vm, id, key) else { continue };
+        for key in own_key_list(vm, host, target)? {
+            let Some(entry) = own_lookup(vm, host, target, key)? else { continue };
             let desc_obj = desc_obj(vm, host, entry)?;
             vm.root_temp(desc_obj);
             define_own(vm, result_id, key, &Desc::data(desc_obj, DATA_DEFAULT))?;
@@ -535,9 +599,9 @@ fn object_get_own_property_descriptors(vm: &mut Vm, host: Host<'_>, _this: Value
         Ok(result)
     })
 }
-fn get_names(vm: &mut Vm, args: &[Value], symbols: bool) -> R<Value> {
+fn get_names(vm: &mut Vm, host: Host<'_>, args: &[Value], symbols: bool) -> R<Value> {
     let target = arg(args, 0);
-    let mut keys = keys_of(vm, target, symbols)?;
+    let mut keys = keys_of(vm, host, target, symbols)?;
     if !symbols {
         let add_len = match target.as_object() { Some(id) => vm.heap.kind_of(id) == ObjectKind::Array, None => target.as_string().is_some() };
         if add_len { keys.push(KeyKind::Atom(vm.atoms.intern("length"))); }
@@ -548,8 +612,8 @@ fn get_names(vm: &mut Vm, args: &[Value], symbols: bool) -> R<Value> {
         make_array_owned(vm, values)
     })
 }
-fn object_get_own_property_names(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { get_names(vm, args, false) }
-fn object_get_own_property_symbols(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { get_names(vm, args, true) }
+fn object_get_own_property_names(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { get_names(vm, host, args, false) }
+fn object_get_own_property_symbols(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { get_names(vm, host, args, true) }
 fn object_proto_value(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     if let Some(id) = value.as_object() { return Ok(vm.heap.header(id).proto.map_or(Value::NULL, Value::from_object)); }
     nn(value)?;
@@ -607,7 +671,7 @@ fn object_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) ->
             vm.root_temp(item);
             let key_value = vm.call_value(callback, Value::UNDEFINED, &[item, Value::from_i32(index as i32)], host)?;
             let key = key_kind(vm, key_value)?;
-            let list = match own_lookup(vm, group, key)? {
+            let list = match own_lookup(vm, host, group, key)? {
                 Some(entry) => entry.value,
                 None => { let list = super::make_array_owned(vm, Vec::new())?; vm.root_temp(list); if !define_own(vm, group_id, key, &Desc::data(list, DATA_DEFAULT))? { return Err(err(ErrorKind::TypeError, "Cannot define group")); } list }
             };
@@ -618,10 +682,10 @@ fn object_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) ->
         Ok(group)
     })
 }
-fn object_has_own(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
+fn object_has_own(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = nn(arg(args, 0))?;
     let key = key_kind(vm, arg(args, 1))?;
-    Ok(b(own_lookup(vm, target, key)?.is_some()))
+    Ok(b(own_lookup(vm, host, target, key)?.is_some()))
 }
 fn object_is(_vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { Ok(b(Value::same_value(arg(args, 0), arg(args, 1)))) }
 fn object_is_extensible(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
@@ -668,14 +732,14 @@ fn integrity_check(vm: &Vm, target: Value, frozen: bool) -> bool {
 }
 fn object_is_sealed(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { Ok(b(integrity_check(vm, arg(args, 0), false))) }
 fn object_is_frozen(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { Ok(b(integrity_check(vm, arg(args, 0), true))) }
-fn proto_own_value(vm: &mut Vm, this: Value, key: Value) -> R<Option<OwnEntry>> {
+fn proto_own_value(vm: &mut Vm, host: Host<'_>, this: Value, key: Value) -> R<Option<OwnEntry>> {
     let this = nn(this)?;
     let key = key_kind(vm, key)?;
-    own_lookup(vm, this, key)
+    own_lookup(vm, host, this, key)
 }
-fn proto_has_own_property(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { Ok(b(proto_own_value(vm, this, arg(args, 0))?.is_some())) }
-fn proto_property_is_enumerable(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    Ok(b(proto_own_value(vm, this, arg(args, 0))?.is_some_and(|e| e.flags.contains(ENUM))))
+fn proto_has_own_property(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { Ok(b(proto_own_value(vm, host, this, arg(args, 0))?.is_some())) }
+fn proto_property_is_enumerable(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    Ok(b(proto_own_value(vm, host, this, arg(args, 0))?.is_some_and(|e| e.flags.contains(ENUM))))
 }
 fn proto_is_prototype_of(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let Some(proto_id) = nn(this)?.as_object() else { return Ok(FALSE) };
@@ -760,3 +824,172 @@ pub(crate) use imp::{
     KeyKind, add_accessor, add_method, define_data, get_global, is_callable, key_value, own_entry,
     own_keys, set_function_meta,
 };
+
+#[cfg(test)]
+mod tests {
+    use crate::atom::Atom;
+    use crate::error::JsError;
+    use crate::host::{HostHandle, HostHooks, PropDesc};
+    use crate::realm::Realm;
+    use crate::value::Value;
+    use crate::vm::{Vm, ops};
+
+    #[derive(Default)]
+    struct ObjectHost {
+        own_keys_calls: u32,
+        desc_calls: u32,
+        get_calls: u32,
+        last_handle: Option<HostHandle>,
+    }
+
+    impl HostHooks<Vm> for ObjectHost {
+        fn host_own_keys(&mut self, vm: &mut Vm, h: HostHandle) -> Result<Vec<Value>, JsError> {
+            self.own_keys_calls += 1;
+            self.last_handle = Some(h);
+            let mut keys = Vec::new();
+            for key in ["a", "b"] {
+                keys.push(Value::from_string(vm.heap.strings.intern_str(key)));
+            }
+            Ok(keys)
+        }
+
+        fn host_get_own_prop_desc(
+            &mut self,
+            vm: &mut Vm,
+            _h: HostHandle,
+            key: Value,
+        ) -> Result<Option<PropDesc>, JsError> {
+            self.desc_calls += 1;
+            let Some(id) = key.as_string() else {
+                return Ok(None);
+            };
+            let text = vm.heap.strings.to_rust_string_lossy(id);
+            let value = match text.as_str() {
+                "a" => 1,
+                "b" => 2,
+                _ => return Ok(None),
+            };
+            Ok(Some(PropDesc::data(
+                Value::from_i32(value),
+                true,
+                true,
+                true,
+            )))
+        }
+
+        fn host_get_prop(
+            &mut self,
+            vm: &mut Vm,
+            _h: HostHandle,
+            _recv: Value,
+            key: Atom,
+        ) -> Result<Value, JsError> {
+            self.get_calls += 1;
+            let text = vm.atoms.resolve(key).unwrap_or("").to_owned();
+            let value = match text.as_str() {
+                "a" => 1,
+                "b" => 2,
+                _ => 0,
+            };
+            Ok(Value::from_i32(value))
+        }
+    }
+
+    fn eval(realm: &mut Realm, host: &mut ObjectHost, source: &str) -> String {
+        let value = realm.vm.eval_source(source, host).expect("eval");
+        let text = ops::to_string_value(&mut realm.vm, value).expect("string");
+        let id = text.as_string().expect("string value");
+        realm.vm.heap.strings.to_rust_string_lossy(id)
+    }
+
+    #[test]
+    fn object_builtins_route_host_keys_and_descriptors() {
+        let mut realm = Realm::new().expect("realm");
+        let mut host = ObjectHost::default();
+        let object = realm.vm.alloc_host_object(HostHandle::new(21), false);
+        let atom = realm.vm.intern("hostObj");
+        realm.vm.declare_global(atom, object, true);
+        let result = eval(
+            &mut realm,
+            &mut host,
+            r#"(function () {
+              const keys = Object.keys(hostObj);
+              const names = Object.getOwnPropertyNames(hostObj);
+              const values = Object.values(hostObj);
+              const entries = Object.entries(hostObj);
+              const desc = Object.getOwnPropertyDescriptor(hostObj, "a");
+              const target = {};
+              Object.assign(target, hostObj);
+              return [
+                keys.join(","),
+                names.join(","),
+                values.join(","),
+                entries.map(function (entry) { return entry.join(":"); }).join(";"),
+                desc.value, desc.writable, desc.enumerable, desc.configurable,
+                target.a + ":" + target.b,
+              ].join("|");
+            })()"#,
+        );
+        assert_eq!(result, "a,b|a,b|1,2|a:1;b:2|1|true|true|true|1:2");
+        assert_eq!(
+            (host.own_keys_calls, host.desc_calls, host.get_calls),
+            (5, 1, 6)
+        );
+        assert_eq!(host.last_handle, Some(HostHandle::new(21)));
+        let before = (host.own_keys_calls, host.desc_calls, host.get_calls);
+        let plain = eval(
+            &mut realm,
+            &mut host,
+            r#"Object.keys({ x: 1, y: 2 }).join(",") + "|" +
+               Object.getOwnPropertyDescriptor({ z: 9 }, "z").value + "|" +
+               Object.assign({}, { m: 4 }).m"#,
+        );
+        assert_eq!(plain, "x,y|9|4");
+        assert_eq!(
+            (host.own_keys_calls, host.desc_calls, host.get_calls),
+            before
+        );
+    }
+
+    #[test]
+    fn object_builtins_route_proxy_traps() {
+        let mut realm = Realm::new().expect("realm");
+        let mut host = ObjectHost::default();
+        let result = eval(
+            &mut realm,
+            &mut host,
+            r#"(function () {
+              let ownKeysCalls = 0;
+              let gopdCalls = 0;
+              const target = { a: 1, b: 2 };
+              const proxy = new Proxy(target, {
+                ownKeys: function (t) {
+                  ownKeysCalls += 1;
+                  return ["a", "b", "hidden"];
+                },
+                getOwnPropertyDescriptor: function (t, k) {
+                  gopdCalls += 1;
+                  if (k === "hidden") {
+                    return { value: 0, enumerable: false, configurable: true };
+                  }
+                  return Reflect.getOwnPropertyDescriptor(t, k);
+                },
+              });
+              const keys = Object.keys(proxy).join(",");
+              const names = Object.getOwnPropertyNames(proxy).join(",");
+              const hidden = Object.getOwnPropertyDescriptor(proxy, "hidden");
+              const assigned = Object.assign({}, proxy);
+              return [
+                keys, names, hidden.value, hidden.enumerable,
+                assigned.a, assigned.b, assigned.hidden === undefined,
+                ownKeysCalls, gopdCalls,
+              ].join("|");
+            })()"#,
+        );
+        assert_eq!(result, "a,b|a,b,hidden|0|false|1|2|true|3|7");
+        assert_eq!(
+            (host.own_keys_calls, host.desc_calls, host.get_calls),
+            (0, 0, 0)
+        );
+    }
+}

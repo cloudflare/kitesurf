@@ -624,6 +624,49 @@ pub(crate) fn construct_ic(
     CallOutcome::Value(value)
 }
 
+/// Calls a host object method in one crossing; `None` falls back to get+call.
+fn host_method_call(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    chunk: ChunkId,
+    ic_index: usize,
+    site: CallSite,
+    receiver: Value,
+) -> Option<CallOutcome> {
+    let receiver_id = receiver.as_object()?;
+    let header = vm.heap.header(receiver_id);
+    if header.kind != ObjectKind::Host {
+        return None;
+    }
+    let key = body_of(vm, chunk)
+        .ok()
+        .and_then(|body| body.ics.get(ic_index))
+        .map(|cache| cache.atom)?;
+    let CallSite {
+        caller_base,
+        a,
+        argc,
+        instr_pc,
+        ..
+    } = site;
+    let args = read_call_args(vm, caller_base, a, argc);
+    let result = host.host_call_method(vm, header.host_handle(), receiver, key, &args)?;
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => {
+            return Some(match exception::raise_error(vm, instr_pc, error) {
+                OpResult::Caught => CallOutcome::Caught,
+                _ => CallOutcome::Unhandled,
+            });
+        }
+    };
+    let dest = caller_base + usize::from(a);
+    if dest < vm.regs.len() {
+        vm.regs[dest] = value;
+    }
+    Some(CallOutcome::Value(value))
+}
+
 /// Executes `CallMethodIc`, looking up the method through `ic_index`.
 pub(crate) fn call_method_ic(
     vm: &mut Vm,
@@ -644,6 +687,16 @@ pub(crate) fn call_method_ic(
         .get(receiver_slot)
         .copied()
         .unwrap_or(Value::UNDEFINED);
+    let site = CallSite {
+        caller_base,
+        a,
+        argc,
+        instr_pc,
+        resume_pc,
+    };
+    if let Some(outcome) = host_method_call(vm, host, frame.chunk, ic_index, site, receiver) {
+        return outcome;
+    }
     let callee = match ic::get_prop_ic(vm, host, frame.chunk, ic_index, receiver, instr_pc) {
         OpResult::Value(value) => value,
         OpResult::Caught => return CallOutcome::Caught,
@@ -653,13 +706,6 @@ pub(crate) fn call_method_ic(
     if callee_slot < vm.regs.len() {
         vm.regs[callee_slot] = callee;
     }
-    let site = CallSite {
-        caller_base,
-        a,
-        argc,
-        instr_pc,
-        resume_pc,
-    };
     dispatch_window_call(vm, host, callee, site)
 }
 
@@ -818,4 +864,124 @@ pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> Retu
     let top = caller_top(vm, caller);
     restore_regs(vm, top);
     ReturnOutcome::Resumed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atom::Atom;
+    use crate::compiler::bytecode::{InlineCache, Opcode, encode_abc, encode_abx};
+
+    #[derive(Default)]
+    struct MethodHost {
+        disabled: bool,
+        get_value: Value,
+        method_calls: u32,
+        get_calls: u32,
+        call_calls: u32,
+        last: Option<(Atom, HostHandle, Value, Option<i32>)>,
+    }
+
+    impl HostHooks<Vm> for MethodHost {
+        fn host_call_method(
+            &mut self,
+            _vm: &mut Vm,
+            h: HostHandle,
+            recv: Value,
+            key: Atom,
+            args: &[Value],
+        ) -> Option<Result<Value, JsError>> {
+            self.method_calls += 1;
+            self.last = Some((key, h, recv, args.first().and_then(|value| value.as_i32())));
+            if self.disabled {
+                return None;
+            }
+            let value = args.first().and_then(|value| value.as_i32()).unwrap_or(0);
+            Some(Ok(Value::from_i32(value + 100)))
+        }
+
+        fn host_get_prop(
+            &mut self,
+            _vm: &mut Vm,
+            _h: HostHandle,
+            _recv: Value,
+            _key: Atom,
+        ) -> Result<Value, JsError> {
+            self.get_calls += 1;
+            Ok(self.get_value)
+        }
+
+        fn host_call(
+            &mut self,
+            _vm: &mut Vm,
+            _h: HostHandle,
+            _this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            self.call_calls += 1;
+            Ok(Value::from_i32(55))
+        }
+    }
+
+    fn method_chunk(vm: &mut Vm, receiver: Value, atom: Atom, arg: i32) -> ChunkId {
+        let mut chunk = ChunkBody {
+            max_regs: 4,
+            code: vec![
+                encode_abx(Opcode::LoadConst, 1, 0),
+                encode_abx(Opcode::LoadSmi, 2, arg as u16),
+                encode_abc(Opcode::CallMethodIc, 0, 1, 0),
+                encode_abx(Opcode::Return, 0, 0),
+            ],
+            ..ChunkBody::default()
+        };
+        chunk.consts.push(receiver);
+        chunk.ics.push(InlineCache::new(atom));
+        vm.register_chunk(chunk)
+    }
+
+    #[test]
+    fn call_method_ic_prefers_host_call_method() {
+        let mut vm = Vm::new();
+        let atom = vm.intern("step");
+        let receiver = vm.alloc_host_object(HostHandle::new(5), false);
+        vm.root_temp(receiver);
+        let mut host = MethodHost::default();
+        let chunk = method_chunk(&mut vm, receiver, atom, 7);
+        let result = vm
+            .execute_chunk(chunk, Value::UNDEFINED, &[], &mut host)
+            .expect("host method call");
+        assert_eq!(result, Value::from_i32(107));
+        assert_eq!(
+            (host.method_calls, host.get_calls, host.call_calls),
+            (1, 0, 0)
+        );
+        assert_eq!(
+            host.last,
+            Some((atom, HostHandle::new(5), receiver, Some(7)))
+        );
+    }
+
+    #[test]
+    fn call_method_ic_falls_back_when_host_returns_none() {
+        let mut vm = Vm::new();
+        let atom = vm.intern("step");
+        let receiver = vm.alloc_host_object(HostHandle::new(5), false);
+        let callable = vm.alloc_host_object(HostHandle::new(7), true);
+        vm.root_temp(receiver);
+        vm.root_temp(callable);
+        let mut host = MethodHost {
+            disabled: true,
+            get_value: callable,
+            ..MethodHost::default()
+        };
+        let chunk = method_chunk(&mut vm, receiver, atom, 3);
+        let result = vm
+            .execute_chunk(chunk, Value::UNDEFINED, &[], &mut host)
+            .expect("host fallback call");
+        assert_eq!(result, Value::from_i32(55));
+        assert_eq!(
+            (host.method_calls, host.get_calls, host.call_calls),
+            (1, 1, 1)
+        );
+    }
 }
