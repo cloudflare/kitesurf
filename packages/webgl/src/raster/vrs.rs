@@ -6,8 +6,7 @@ use super::*;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
-    i16x8_add, i16x8_mul, i16x8_shuffle, i16x8_splat, i16x8_sub, i32x4_shuffle, i64x2_extract_lane,
-    u16x8_min, u32x4_all_true, u32x4_ge, v128_and, v128_any_true,
+    i32x4_shuffle, i64x2_extract_lane, u32x4_all_true, u32x4_ge, v128_and, v128_any_true,
 };
 
 /// Intersects the covered and early-Z bytes of one packed VRS quad mask.
@@ -423,50 +422,6 @@ fn load_color_chunk(row: &[u8; 128], off: usize) -> v128 {
     let lo = u64::from_le_bytes(row[off..off + 8].try_into().unwrap());
     let hi = u64::from_le_bytes(row[off + 8..off + 16].try_into().unwrap());
     u64x2(lo, hi)
-}
-
-/// Blends two RGBA8 pixels in `src` against two row destinations (`dst0`, `dst1`), computing
-/// source-side blend factors once for both rows of a 2x2 VRS strip.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn blend_fixed_pair_u16_both<const KIND: u8>(src: v128, dst0: v128, dst1: v128) -> (v128, v128) {
-    let a = i16x8_shuffle::<3, 3, 3, 3, 7, 7, 7, 7>(src, src);
-    if KIND <= FIXED_SRC_ALPHA_ONE_ALPHA {
-        let inv = i16x8_sub(i16x8_splat(255), a);
-        let s = if KIND == FIXED_SRC_ALPHA_ONE_ALPHA {
-            fixed_alpha_lanes(src, 255)
-        } else {
-            src
-        };
-        let sa = i16x8_mul(s, a);
-        (
-            fp_div255_v128(i16x8_add(sa, i16x8_mul(dst0, inv))),
-            fp_div255_v128(i16x8_add(sa, i16x8_mul(dst1, inv))),
-        )
-    } else if KIND == FIXED_PREMULT {
-        let inv = i16x8_sub(i16x8_splat(255), a);
-        let max = i16x8_splat(255);
-        let d0 = fp_div255_v128(i16x8_mul(dst0, inv));
-        let d1 = fp_div255_v128(i16x8_mul(dst1, inv));
-        (
-            u16x8_min(i16x8_add(src, d0), max),
-            u16x8_min(i16x8_add(src, d1), max),
-        )
-    } else {
-        let s = if KIND == FIXED_SRC_ALPHA_ONE_ALPHA_ONE {
-            fixed_alpha_lanes(src, 255)
-        } else if KIND == FIXED_SRC_ALPHA_ONE_KEEP {
-            fixed_alpha_lanes(src, 0)
-        } else {
-            src
-        };
-        let term = fp_div255_v128(i16x8_mul(s, a));
-        let max = i16x8_splat(255);
-        (
-            u16x8_min(i16x8_add(term, dst0), max),
-            u16x8_min(i16x8_add(term, dst1), max),
-        )
-    }
 }
 
 /// Blends four contiguous RGBA8 pixels (`src4`) onto two tile rows at byte offset `off`.
@@ -1032,11 +987,7 @@ fn blend_fixed_vrs_quad_word<const KIND: u8>(
         return;
     }
     // Opaque overwrite families blend to exactly src at alpha 255; additive families keep dst.
-    let overwrite = matches!(
-        KIND,
-        FIXED_SRC_ALPHA | FIXED_SRC_ALPHA_ONE_ALPHA | FIXED_PREMULT
-    );
-    if overwrite && word >= 0xFF00_0000 {
+    if fixed_overwrites_opaque(KIND) && word >= 0xFF00_0000 {
         let out_word = word | alpha_or;
         if qm == 0xF && at0 != TILE_MASK && at2 != TILE_MASK {
             let pair = (u64::from(out_word) | (u64::from(out_word) << 32)).to_le_bytes();
@@ -1548,10 +1499,7 @@ fn flush_vrs_blend_row<const FIXED: u8, const COARSE: bool>(
             let src01 = i32x4_shuffle::<0, 0, 1, 1>(words_v, words_v);
             let src23 = i32x4_shuffle::<2, 2, 3, 3>(words_v, words_v);
             let alpha_or_v = i32x4_splat(alpha_or as i32);
-            let overwrite = matches!(
-                FIXED,
-                FIXED_SRC_ALPHA | FIXED_SRC_ALPHA_ONE_ALPHA | FIXED_PREMULT
-            );
+            let overwrite = fixed_overwrites_opaque(FIXED);
             let (color_rows, _) = cache.color.as_flattened_mut().as_chunks_mut::<128>();
             if COARSE {
                 if let Some([crow0, crow1, crow2, crow3]) = color_rows.get_mut(ly..ly + 4) {

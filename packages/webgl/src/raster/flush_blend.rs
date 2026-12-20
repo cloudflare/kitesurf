@@ -162,10 +162,25 @@ pub(super) fn blend_fixed_code(kind: BlendFastKind) -> Option<u8> {
     }
 }
 
-/// Blends two RGBA8 pixels at once in one `u16x8` vector, specialized on the family code.
+/// True for fixed-point families whose opaque alpha-255 output is exactly the source pixel.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-pub(super) fn blend_fixed_pair_u16_const<const KIND: u8>(src: v128, dst: v128) -> v128 {
+pub(super) fn fixed_overwrites_opaque(kind: u8) -> bool {
+    matches!(
+        kind,
+        FIXED_SRC_ALPHA | FIXED_SRC_ALPHA_ONE_ALPHA | FIXED_PREMULT
+    )
+}
+
+/// Blends two RGBA8 pixels in `src` against two row destinations, sharing the source-side
+/// blend factors across both destinations. The const-generic wrapper below handles one.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn blend_fixed_pair_u16_both<const KIND: u8>(
+    src: v128,
+    dst0: v128,
+    dst1: v128,
+) -> (v128, v128) {
     let a = i16x8_shuffle::<3, 3, 3, 3, 7, 7, 7, 7>(src, src);
     if KIND <= FIXED_SRC_ALPHA_ONE_ALPHA {
         let inv = i16x8_sub(i16x8_splat(255), a);
@@ -174,11 +189,20 @@ pub(super) fn blend_fixed_pair_u16_const<const KIND: u8>(src: v128, dst: v128) -
         } else {
             src
         };
-        fp_div255_v128(i16x8_add(i16x8_mul(s, a), i16x8_mul(dst, inv)))
+        let sa = i16x8_mul(s, a);
+        (
+            fp_div255_v128(i16x8_add(sa, i16x8_mul(dst0, inv))),
+            fp_div255_v128(i16x8_add(sa, i16x8_mul(dst1, inv))),
+        )
     } else if KIND == FIXED_PREMULT {
         let inv = i16x8_sub(i16x8_splat(255), a);
-        let d = fp_div255_v128(i16x8_mul(dst, inv));
-        u16x8_min(i16x8_add(src, d), i16x8_splat(255))
+        let max = i16x8_splat(255);
+        let d0 = fp_div255_v128(i16x8_mul(dst0, inv));
+        let d1 = fp_div255_v128(i16x8_mul(dst1, inv));
+        (
+            u16x8_min(i16x8_add(src, d0), max),
+            u16x8_min(i16x8_add(src, d1), max),
+        )
     } else {
         let s = if KIND == FIXED_SRC_ALPHA_ONE_ALPHA_ONE {
             fixed_alpha_lanes(src, 255)
@@ -188,8 +212,19 @@ pub(super) fn blend_fixed_pair_u16_const<const KIND: u8>(src: v128, dst: v128) -
             src
         };
         let term = fp_div255_v128(i16x8_mul(s, a));
-        u16x8_min(i16x8_add(term, dst), i16x8_splat(255))
+        let max = i16x8_splat(255);
+        (
+            u16x8_min(i16x8_add(term, dst0), max),
+            u16x8_min(i16x8_add(term, dst1), max),
+        )
     }
+}
+
+/// Blends two RGBA8 pixels at once in one `u16x8` vector, specialized on the family code.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn blend_fixed_pair_u16_const<const KIND: u8>(src: v128, dst: v128) -> v128 {
+    blend_fixed_pair_u16_both::<KIND>(src, dst, dst).0
 }
 
 /// Blends two RGBA8 pixels at once in one `u16x8` vector for the fixed-point families.
