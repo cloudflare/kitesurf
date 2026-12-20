@@ -17,6 +17,9 @@ use crate::error::{ErrorKind, Span};
 use crate::parser::ast::*;
 use crate::value::ChunkId;
 
+#[path = "direct_eval.rs"]
+mod direct_eval;
+
 struct ParamPlan {
     slot: u8,
     pat: PatId,
@@ -109,7 +112,20 @@ impl<'a> Compiler<'a> {
         };
         self.compile_expr_to(object, base + 1)?;
         let slot = self.ic_slot(atom);
-        if slot.is_none() {
+        let has_spread = arg_ids
+            .iter()
+            .any(|id| matches!(self.arena.expr(*id).kind, ExprKind::Spread { .. }));
+        if has_spread {
+            if let Some(slot) = slot {
+                self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, span);
+            } else {
+                let mark = self.temp_mark();
+                let key = self.alloc_temp(span)?;
+                self.emit_atom_key_const(atom, key, span)?;
+                self.emit_abc(Opcode::GetElem, base, base + 1, key, span);
+                self.free_temps(mark);
+            }
+        } else if slot.is_none() {
             let mark = self.temp_mark();
             let key = self.alloc_temp(span)?;
             self.emit_atom_key_const(atom, key, span)?;
@@ -117,7 +133,17 @@ impl<'a> Compiler<'a> {
             self.free_temps(mark);
         }
         for (index, &arg) in arg_ids.iter().enumerate() {
-            self.compile_expr_to(arg, base + 2 + index as u8)?;
+            let reg = base + 2 + index as u8;
+            if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {
+                self.compile_expr_to(inner, reg)?;
+            } else {
+                self.compile_expr_to(arg, reg)?;
+            }
+        }
+        if has_spread {
+            let payload = (base + 2) as u32 | ((argc as u32) << 8);
+            self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+            return Ok(());
         }
         match slot {
             Some(slot) => self.emit_abc(Opcode::CallMethodIc, base, argc as u8, slot, span),
@@ -250,15 +276,7 @@ impl<'a> Compiler<'a> {
         arg_ids: &[ExprId],
         span: Span,
     ) -> Result<(), JsError> {
-        let is_direct_eval = match self.arena.expr(callee).kind {
-            ExprKind::Identifier(atom) if atom == self.atom_eval => {
-                matches!(
-                    self.resolve_name(atom)?,
-                    crate::compiler::scope::Resolved::Global
-                )
-            }
-            _ => false,
-        };
+        let is_direct_eval = self.is_direct_eval_callee(callee);
         self.compile_expr_to(callee, base)?;
         self.emit_undefined(base + 1, span);
         for (index, &arg) in arg_ids.iter().enumerate() {
@@ -275,6 +293,16 @@ impl<'a> Compiler<'a> {
             self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
         }
         Ok(())
+    }
+
+    fn is_direct_eval_callee(&self, mut callee: ExprId) -> bool {
+        while let ExprKind::Paren { inner } = self.arena.expr(callee).kind {
+            callee = inner;
+        }
+        matches!(
+            self.arena.expr(callee).kind,
+            ExprKind::Identifier(atom) if atom == self.atom_eval
+        )
     }
 
     fn emit_super_call(&mut self, dst: u8, args: Range, span: Span) -> Result<(), JsError> {
@@ -588,9 +616,11 @@ impl<'a> Compiler<'a> {
         if !is_arrow && func_has_dynamic_env {
             flags |= ChunkFlags::HAS_DYNAMIC_ENV;
         }
-        let uses_arguments = !is_arrow && func_mentions_arguments;
+        let uses_arguments = !is_arrow && (func_mentions_arguments || func_has_dynamic_env);
         let mut arguments_reg = None;
-        if uses_arguments && self.local_binding(self.atom_arguments).is_none() {
+        if (uses_arguments || (is_arrow && func_has_dynamic_env))
+            && self.local_binding(self.atom_arguments).is_none()
+        {
             let reg = self.alloc_hidden_local(span)?;
             self.bind_local(
                 self.atom_arguments,
@@ -600,8 +630,10 @@ impl<'a> Compiler<'a> {
                 false,
                 false,
             )?;
-            arguments_reg = Some(reg);
-            flags |= ChunkFlags::NEEDS_ARGUMENTS;
+            if !is_arrow {
+                arguments_reg = Some(reg);
+                flags |= ChunkFlags::NEEDS_ARGUMENTS;
+            }
         }
         self.ctx_mut().flags = flags;
         for reg in resets {
@@ -617,13 +649,14 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        for (atom, func_id) in func_decls {
-            self.emit_hoisted_function(atom, func_id, span)?;
-        }
         if let Some(reg) = arguments_reg {
             self.emit_ext(ExtOp::CreateArguments, reg as u16, 0, span);
         }
         self.emit_params_prologue(&plans, span)?;
+        for (atom, func_id) in func_decls {
+            self.emit_hoisted_function(atom, func_id, span)?;
+        }
+        let param_end = self.ctx().code.len() as u32;
         if self.ctx().flags & ChunkFlags::CONSTRUCTOR != 0
             && !self.pending_instance_fields.is_empty()
         {
@@ -652,6 +685,10 @@ impl<'a> Compiler<'a> {
                 self.emit_abx(Opcode::Return, dst, 0, span);
                 self.free_temps(mark);
             }
+        }
+        if func_has_dynamic_env {
+            let kind = if is_arrow { "arrow" } else { "fn" };
+            self.record_eval_scope(kind, param_end);
         }
         self.finalize_current()
     }
@@ -707,7 +744,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_hoisted_function(
+    pub(crate) fn emit_hoisted_function(
         &mut self,
         atom: Atom,
         func_id: FnId,
@@ -718,11 +755,13 @@ impl<'a> Compiler<'a> {
         self.compile_closure_into(func_id, tmp, span)?;
         match self.resolve_name(atom)? {
             crate::compiler::scope::Resolved::Local { reg, .. } => self.emit_mov(reg, tmp, span),
+            crate::compiler::scope::Resolved::Upval { index, .. } => {
+                self.emit_abx(Opcode::SetUpval, tmp, index, span);
+            }
             crate::compiler::scope::Resolved::Global => {
                 let idx = self.chunk_atom_idx(atom)?;
                 self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
             }
-            _ => {}
         }
         self.free_temps(mark);
         Ok(())
@@ -805,6 +844,7 @@ impl<'a> Compiler<'a> {
             self.compile_module_root(program)?;
         } else {
             self.compile_script_root(program)?;
+            self.record_eval_scope("script", 0);
         }
         self.finalize_current()
     }
@@ -881,5 +921,37 @@ impl<'a> Compiler<'a> {
         self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
         self.free_temps(mark);
         Ok(())
+    }
+
+    fn record_eval_scope(&mut self, kind: &str, param_end: u32) {
+        let cur = self.cur;
+        let scope = self.funcs.get(cur).map(|f| f.func_scope).unwrap_or(0);
+        let mut text = format!("\u{1}ks-eval-scope|{kind}|{param_end}|");
+        let mut first = true;
+        let frame = self.funcs.get(cur).and_then(|f| f.scopes.get(scope));
+        for binding in frame.into_iter().flat_map(|f| f.bindings.iter()) {
+            if binding.global {
+                continue;
+            }
+            let Some(name) = self.atoms.resolve(binding.atom) else {
+                continue;
+            };
+            let tag = match binding.kind {
+                BindingKind::Var => 'v',
+                BindingKind::Function => 'f',
+                BindingKind::Param => 'p',
+                BindingKind::Arguments => 'a',
+                BindingKind::Catch => 'c',
+                BindingKind::Let | BindingKind::Const | BindingKind::Class => 'l',
+            };
+            if !first {
+                text.push(';');
+            }
+            first = false;
+            text.push_str(&format!("{name}={}={tag}", binding.reg));
+        }
+        let id = self.heap.strings.intern_str(&text);
+        let value = crate::value::Value::from_string(id);
+        self.ctx_mut().consts.push(value);
     }
 }

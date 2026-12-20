@@ -13,11 +13,14 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, SymbolId, Value};
 
-use super::frame::{FRAME_HAS_COLD};
+use super::frame::FRAME_HAS_COLD;
 use super::{
     decode_extop, exception, iter, ops, property, property_cold, sign_extend_24, upvalue,
     ExtOutcome, OpResult, Vm,
 };
+
+#[path = "direct_eval.rs"]
+mod direct_eval;
 
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 
@@ -536,6 +539,9 @@ fn run_ext(
                 );
             }
             vm.declare_global(atom, value, true);
+            if direct_eval::is_direct_eval_chunk(vm) {
+                let _ = direct_eval::write_global_object(vm, host, atom, value);
+            }
             ExtOutcome::Continue
         }
         ExtOp::DeclareGlobalVar | ExtOp::DeclareGlobalLex => {
@@ -548,13 +554,28 @@ fn run_ext(
                 Err(error) => return error_outcome(vm, instr_pc, error),
             };
             let defined = op == ExtOp::DeclareGlobalVar;
-            if vm.global_binding(atom).is_none() {
-                vm.declare_global(atom, Value::UNDEFINED, defined);
-            } else if defined
-                && let Some(binding) = vm.global_binding(atom)
-                && !binding.defined
-            {
-                vm.declare_global(atom, Value::UNDEFINED, true);
+            let missing = vm.global_binding(atom).is_none()
+                || (defined && vm.global_binding(atom).is_some_and(|b| !b.defined));
+            if missing {
+                let direct = direct_eval::is_direct_eval_chunk(vm);
+                let existing = if defined && direct {
+                    direct_eval::global_own_value(vm, host, atom)
+                } else {
+                    None
+                };
+                let value = existing.unwrap_or(Value::UNDEFINED);
+                vm.declare_global(atom, value, defined);
+                if defined
+                    && direct
+                    && existing.is_none()
+                    && !direct_eval::write_global_object(vm, host, atom, value)
+                {
+                    return error_outcome(
+                        vm,
+                        instr_pc,
+                        JsError::new(ErrorKind::TypeError, "cannot define global property"),
+                    );
+                }
             }
             ExtOutcome::Continue
         }
@@ -812,16 +833,7 @@ fn run_ext(
         }
         ExtOp::CallSpread => call_spread(vm, host, base, args, false, instr_pc),
         ExtOp::ConstructSpread => call_spread(vm, host, base, args, true, instr_pc),
-        ExtOp::CallDirectEval => {
-            let outcome =
-                super::call::call_ic(vm, host, args.reg0(), args.b1(), instr_pc, instr_pc + 2);
-            match outcome {
-                super::CallOutcome::Pushed => ExtOutcome::Pushed,
-                super::CallOutcome::Value(_) => ExtOutcome::Continue,
-                super::CallOutcome::Caught => ExtOutcome::Caught,
-                super::CallOutcome::Unhandled => ExtOutcome::Unhandled,
-            }
-        }
+        ExtOp::CallDirectEval => direct_eval::direct_eval(vm, host, base, args, instr_pc),
         ExtOp::PushWith => {
             let value = read_reg(vm, base, args.reg0());
             let cold_idx = super::call::ensure_cold_frame_for_init(vm) as usize;
@@ -876,14 +888,13 @@ fn run_ext(
             let Some(frame) = vm.frames.last().copied() else {
                 return ExtOutcome::Unhandled;
             };
-            let argc = usize::from(frame.argc);
-            let mut values = Vec::with_capacity(argc);
-            for index in 0..argc {
-                values.push(read_reg(vm, base, (index + 1) as u8));
+            match direct_eval::create_arguments_object(vm, host, base, frame) {
+                Ok(value) => {
+                    set_dest(vm, base + usize::from(args.reg0()), value);
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
             }
-            let value = iter::array_from_values(vm, &values);
-            set_dest(vm, base + usize::from(args.reg0()), value);
-            ExtOutcome::Continue
         }
         ExtOp::RestParams => {
             let Some(frame) = vm.frames.last().copied() else {
