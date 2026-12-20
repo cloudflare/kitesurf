@@ -4,14 +4,124 @@
 
 //! Central installer invoking all extended ECMA-262 builtin modules.
 
+use crate::atom::Atom;
 use crate::error::JsError;
-use crate::heap::{ObjectKind, SlabClass};
+use crate::heap::{ClosureData, FLAG_CALLABLE, ObjHeader, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::realm::{Intrinsics, Realm};
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::shape::PropertyFlags;
+use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 
 use super::{R, arg, fresh_object, set_prop, sval, to_str, with_roots};
+
+const GLOBAL_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
+
+pub(super) fn global_eval(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let value = arg(args, 0);
+    let Some(string) = value.as_string() else {
+        return Ok(value);
+    };
+    let source = vm.heap.strings.to_rust_string_lossy(string);
+    evaluate_script_source(vm, host, &source)
+}
+
+/// Compiles and runs a script while caller frames may still be active.
+pub(super) fn evaluate_script_source(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: &str,
+) -> R<Value> {
+    let chunk = if let Some(result) = crate::compiler::single_pass::try_compile_script_single_pass(
+        source,
+        &mut vm.heap,
+        &mut vm.atoms,
+        &mut vm.chunks,
+    ) {
+        result?
+    } else {
+        let program = crate::parser::parse_script(source, &mut vm.atoms, false)?;
+        crate::compiler::compile_script(
+            &program,
+            &mut vm.heap,
+            &mut vm.atoms,
+            &mut vm.chunks,
+            false,
+        )?
+    };
+    with_roots(vm, |vm| {
+        let closure = alloc_script_closure(vm, chunk);
+        vm.root_temp(closure);
+        let this = vm
+            .global_object
+            .map_or(Value::UNDEFINED, Value::from_object);
+        vm.call_value(closure, this, &[], host)
+    })
+}
+
+fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
+    let mut header = ObjHeader::new(ObjectKind::Closure);
+    header.proto = vm.intrinsics.function_proto;
+    header.flags |= FLAG_CALLABLE;
+    let object = vm.rooted_alloc_object(SlabClass::Class2, header);
+    let value = Value::from_object(object);
+    vm.root_temp(value);
+    let index = vm.heap.alloc_closure(ClosureData {
+        chunk: Some(chunk),
+        env: None,
+        upvalues: Vec::new(),
+    });
+    let mut patched = vm.heap.header(object);
+    patched.payload = u64::from(index);
+    vm.heap.set_header(object, &patched);
+    value
+}
+
+pub(super) fn install_global_object(vm: &mut Vm, object_proto: ObjectId) {
+    let id = fresh_object(
+        vm,
+        ObjectKind::Ordinary,
+        SlabClass::Class3,
+        ShapeId::EMPTY,
+        Some(object_proto),
+    );
+    let value = Value::from_object(id);
+    vm.root_temp(value);
+    vm.global_object = Some(id);
+    let atom = vm.atoms.intern("globalThis");
+    let _ = super::object::define_data(vm, id, atom, value, GLOBAL_FLAGS);
+    vm.declare_global(atom, value, true);
+}
+
+fn sync_global_object_properties(vm: &mut Vm) {
+    let Some(global) = vm.global_object else {
+        return;
+    };
+    let entries: Vec<(Atom, Value, PropertyFlags)> = vm
+        .globals
+        .iter()
+        .filter_map(|binding| {
+            let name = vm.atoms.resolve(binding.atom)?;
+            if name.starts_with("__ks_") {
+                return None;
+            }
+            let flags = if matches!(name, "undefined" | "NaN" | "Infinity") {
+                PropertyFlags::NONE
+            } else {
+                GLOBAL_FLAGS
+            };
+            Some((binding.atom, binding.value, flags))
+        })
+        .collect();
+    for (atom, value, flags) in entries {
+        let _ = super::object::define_data(vm, global, atom, value, flags);
+    }
+}
 
 /// Installs the bootstrap and extended builtins and returns realm intrinsics.
 pub fn install_bootstrap_realm(
@@ -51,7 +161,9 @@ pub fn install_all(
     super::proxy::install_proxy_builtins(vm, host);
     super::reflect::install_reflect_builtins(vm, host);
     super::console::install_console_builtins(vm, &mut realm);
-    realm.intrinsics
+    let intrinsics = realm.intrinsics;
+    sync_global_object_properties(vm);
+    intrinsics
 }
 
 fn make_error(
@@ -108,3 +220,52 @@ error_ctor_fn!(
 error_ctor_fn!(syntax_error_ctor, syntax_error_proto, "SyntaxError");
 error_ctor_fn!(eval_error_ctor, eval_error_proto, "EvalError");
 error_ctor_fn!(uri_error_ctor, uri_error_proto, "URIError");
+
+#[cfg(test)]
+mod tests {
+    use crate::error::ErrorKind;
+    use crate::{Engine, eval_fresh};
+
+    fn eval(source: &str) -> String {
+        eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    #[test]
+    fn global_this_points_at_the_global_object() {
+        assert_eq!(eval("globalThis === globalThis.globalThis"), "true");
+        assert_eq!(eval("this === globalThis"), "true");
+        assert_eq!(
+            eval(
+                r#"var d = Object.getOwnPropertyDescriptor(globalThis, "globalThis");
+                [d.writable, d.enumerable, d.configurable, d.value === globalThis].join("|")"#
+            ),
+            "true|false|true|true"
+        );
+        assert_eq!(eval("Array === globalThis.Array"), "true");
+        assert_eq!(eval("Function === globalThis.Function"), "true");
+    }
+
+    #[test]
+    fn eval_returns_non_strings_and_runs_global_code() {
+        assert_eq!(eval("eval(42) === 42"), "true");
+        assert_eq!(eval("eval() === undefined"), "true");
+        assert_eq!(eval("var obj = {a: 1}; eval(obj) === obj"), "true");
+        assert_eq!(eval("eval('1 + 2')"), "3");
+        assert_eq!(eval("eval('var evaluatedValue = 7; evaluatedValue')"), "7");
+        assert_eq!(eval("eval('var evaluatedValue = 7'); evaluatedValue"), "7");
+        assert_eq!(eval("eval('(function () { return 5; })')()"), "5");
+    }
+
+    #[test]
+    fn eval_syntax_errors_throw_syntax_error() {
+        assert_eq!(
+            eval(
+                "var caught = false; try { eval('1 +'); } catch (e) { caught = e instanceof SyntaxError; } caught"
+            ),
+            "true"
+        );
+        let mut engine = Engine::new().expect("engine");
+        let error = engine.eval_value("eval('1 +')").expect_err("syntax error");
+        assert_eq!(error.kind, ErrorKind::SyntaxError);
+    }
+}

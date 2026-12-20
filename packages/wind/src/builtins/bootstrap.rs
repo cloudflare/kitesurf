@@ -747,6 +747,7 @@ pub(crate) fn install(
         data_view_proto: Some(data_view_proto),
     };
     vm.intrinsics = intrinsics;
+    super::install::install_global_object(vm, object_proto);
 
     let obj_proto_value = Value::from_object(object_proto);
     let arr_proto_value = Value::from_object(array_proto);
@@ -952,6 +953,7 @@ pub(crate) fn install(
     global_fn(vm, "isFinite", super::is_finite);
     global_fn(vm, "parseInt", super::parse_int);
     global_fn(vm, "parseFloat", super::parse_float);
+    global_fn(vm, "eval", super::install::global_eval);
 
     vm.exit_roots(base);
     Ok(intrinsics)
