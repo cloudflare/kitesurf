@@ -13,7 +13,6 @@ head, title, base, link, meta, style, script, noscript, template, param, source,
   display: none;
 }
 [hidden="until-found" i] {
-  display: block;
   content-visibility: hidden;
 }
 dialog:not([open]) {

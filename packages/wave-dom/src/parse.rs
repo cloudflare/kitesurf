@@ -5,7 +5,7 @@
 //! HTML5 and XML parsing into a [`Document`].
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use html5ever::interface::{Attribute, ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
@@ -369,7 +369,6 @@ impl ElemName for &WaveHandle {
 /// `html5ever` and `xml5ever` tree sink writing directly into a [`Document`].
 pub struct WaveTreeSink<'a> {
     doc: RefCell<&'a mut Document>,
-    base_seen: Cell<bool>,
     root_override: Option<NodeId>,
     declarative_templates: RefCell<Vec<NodeId>>,
 }
@@ -379,7 +378,6 @@ impl<'a> WaveTreeSink<'a> {
     pub fn new(doc: &'a mut Document) -> Self {
         Self {
             doc: RefCell::new(doc),
-            base_seen: Cell::new(false),
             root_override: None,
             declarative_templates: RefCell::new(Vec::new()),
         }
@@ -389,31 +387,8 @@ impl<'a> WaveTreeSink<'a> {
     pub fn with_root(doc: &'a mut Document, root: NodeId) -> Self {
         Self {
             doc: RefCell::new(doc),
-            base_seen: Cell::new(false),
             root_override: Some(root),
             declarative_templates: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn maybe_apply_base(&self, node: NodeId, parent: NodeId) {
-        if self.base_seen.get() {
-            return;
-        }
-        let mut guard = self.doc.borrow_mut();
-        let doc = &mut **guard;
-        let is_base = doc
-            .element(node)
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "base");
-        if !is_base || is_inert_for_base(doc, parent) {
-            return;
-        }
-        let Some(href) = doc.attr(node, &local_name!("href")).map(str::to_owned) else {
-            return;
-        };
-        let resolved = doc.document_url().join(&href).ok();
-        self.base_seen.set(true);
-        if let Some(url) = resolved {
-            doc.set_base_url(url);
         }
     }
 }
@@ -452,24 +427,22 @@ fn set_attr_with_style(
     fresh: bool,
 ) {
     let is_style = name.ns == NamespaceId::None && name.local == local_name!("style");
-    let match_local = name.local.clone();
     if fresh {
-        doc.push_fresh_attr(node, name.local, name.ns, name.prefix, value);
-    } else {
-        doc.set_attr(node, name.local, name.ns, name.prefix, value);
-    }
-    if name.ns == NamespaceId::Custom {
-        let slot = doc.element(node).and_then(|el| {
-            let start = el.attr_start as usize;
-            let len = el.attr_len as usize;
-            doc.attr_pool.attrs[start..start + len]
-                .iter()
-                .position(|attr| attr.local == match_local && attr.ns == name.ns)
-                .map(|rel| (start + rel) as u32)
-        });
-        if let Some(slot) = slot {
+        let slot = doc.push_fresh_attr(node, name.local, name.ns, name.prefix, value);
+        if name.ns == NamespaceId::Custom {
             doc.attr_pool.set_custom_attr_ns(slot, name.m5_ns);
         }
+    } else if name.ns == NamespaceId::Custom {
+        doc.set_attr_with_custom_ns(
+            node,
+            name.local,
+            name.ns,
+            name.prefix,
+            Some(&name.m5_ns),
+            value,
+        );
+    } else {
+        doc.set_attr(node, name.local, name.ns, name.prefix, value);
     }
     if is_style {
         let url = &doc.url_extra_data;
@@ -488,10 +461,31 @@ fn apply_attr(doc: &mut Document, node: NodeId, attr: Attribute) {
     set_attr_with_style(doc, node, parsed, &value, true);
 }
 
+fn has_exact_attr(doc: &Document, node: NodeId, name: &QualName) -> bool {
+    let ns = NamespaceId::from_markup5ever(&name.ns);
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    let start = el.attr_start as usize;
+    let len = el.attr_len as usize;
+    doc.attr_pool.attrs[start..start + len]
+        .iter()
+        .enumerate()
+        .any(|(rel, attr)| {
+            if attr.local != name.local || attr.ns != ns {
+                return false;
+            }
+            if ns == NamespaceId::Custom {
+                doc.attr_pool.custom_attr_ns((start + rel) as u32) == Some(&name.ns)
+            } else {
+                true
+            }
+        })
+}
+
 fn add_attr_if_missing(doc: &mut Document, node: NodeId, attr: Attribute) {
     let Attribute { name, value } = attr;
-    let ns = NamespaceId::from_markup5ever(&name.ns);
-    if doc.attr_ns(node, ns, &name.local).is_some() {
+    if has_exact_attr(doc, node, &name) {
         return;
     }
     let parsed = ParsedAttrName::from_qual(name);
@@ -502,7 +496,7 @@ fn merge_text(doc: &mut Document, node: NodeId, text: &str) -> bool {
     let is_text = doc
         .links(node)
         .is_some_and(|links| links.kind == NodeKind::Text);
-    !text.is_empty() && is_text && doc.append_text_in_place(node, text)
+    !text.is_empty() && is_text && doc.append_fresh_text_in_place(node, text)
 }
 
 fn append_text(doc: &mut Document, parent: NodeId, text: &str) {
@@ -526,32 +520,7 @@ fn insert_text_before(doc: &mut Document, sibling: NodeId, text: &str) {
         return;
     }
     let node = doc.create_text(text);
-    doc.insert_before(sibling, node);
-}
-
-fn is_inert_for_base(doc: &Document, parent: NodeId) -> bool {
-    let mut current = Some(parent);
-    while let Some(id) = current {
-        if id == doc.root() {
-            return false;
-        }
-        let Some(links) = doc.links(id) else {
-            return true;
-        };
-        if links.kind == NodeKind::Document {
-            return true;
-        }
-        if let Some(el) = doc.element(id) {
-            if el.ns.is_svg() {
-                return true;
-            }
-            if el.ns.is_html() && &*el.local_name == "template" {
-                return true;
-            }
-        }
-        current = links.parent;
-    }
-    true
+    doc.insert_fresh_before(sibling, node);
 }
 
 fn finish_style(doc: &mut Document, node: NodeId) {
@@ -568,10 +537,84 @@ fn declarative_shadow_mode_from_attrs(attrs: &[Attribute]) -> Option<ShadowRootM
     let attr = attrs
         .iter()
         .find(|attr| attr.name.local == local_name!("shadowrootmode"))?;
-    match attr.value.as_ref() {
-        "open" => Some(ShadowRootMode::Open),
-        "closed" => Some(ShadowRootMode::Closed),
-        _ => None,
+    shadow_mode_from_value(attr.value.as_ref())
+}
+
+fn shadow_mode_from_value(value: &str) -> Option<ShadowRootMode> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("open") {
+        Some(ShadowRootMode::Open)
+    } else if value.eq_ignore_ascii_case("closed") {
+        Some(ShadowRootMode::Closed)
+    } else {
+        None
+    }
+}
+
+fn declarative_shadow_mode_for_element(doc: &Document, node: NodeId) -> Option<ShadowRootMode> {
+    let value = doc.attr(node, &local_name!("shadowrootmode"))?;
+    shadow_mode_from_value(value)
+}
+
+fn try_attach_declarative_shadow(doc: &mut Document, node: NodeId, parent: NodeId) -> bool {
+    let Some(mode) = declarative_shadow_mode_for_element(doc, node) else {
+        return false;
+    };
+    let Some(shadow) = doc.attach_shadow(parent, mode) else {
+        return false;
+    };
+    if let Some(contents) = doc.element(node).and_then(|el| el.template_contents()) {
+        while let Some(child) = doc.links(contents).and_then(|links| links.first_child) {
+            doc.append_child(shadow, child);
+        }
+        doc.set_template_contents(node, None);
+        doc.remove_node(contents);
+    }
+    doc.remove_node(node);
+    true
+}
+
+fn attach_pending_declarative_shadows(doc: &mut Document) {
+    let mut stack = vec![doc.root()];
+    let mut templates = Vec::new();
+    while let Some(id) = stack.pop() {
+        let Some(links) = doc.links(id).copied() else {
+            continue;
+        };
+        if links.kind == NodeKind::Element
+            && doc
+                .element(id)
+                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "template")
+        {
+            templates.push(id);
+        }
+        let mut child = links.first_child;
+        while let Some(child_id) = child {
+            child = doc.links(child_id).and_then(|links| links.next_sibling);
+            stack.push(child_id);
+        }
+    }
+    for template in templates {
+        let Some(links) = doc.links(template).copied() else {
+            continue;
+        };
+        let Some(parent) = links.parent else {
+            continue;
+        };
+        let Some(mode) = declarative_shadow_mode_for_element(doc, template) else {
+            continue;
+        };
+        let Some(shadow) = doc.attach_shadow(parent, mode) else {
+            continue;
+        };
+        if let Some(contents) = doc.element(template).and_then(|el| el.template_contents()) {
+            while let Some(child) = doc.links(contents).and_then(|links| links.first_child) {
+                doc.append_child(shadow, child);
+            }
+            doc.set_template_contents(template, None);
+            doc.remove_node(contents);
+        }
+        doc.remove_node(template);
     }
 }
 
@@ -595,12 +638,11 @@ impl TreeSink for WaveTreeSink<'_> {
                         .is_some_and(|links| links.kind == NodeKind::ShadowRoot)
                 });
             if has_shadow_contents {
-                if let Some(el) = doc.element_mut(template) {
-                    el.ensure_rare().template_contents = None;
-                }
+                doc.set_template_contents(template, None);
             }
             doc.remove_node(template);
         }
+        attach_pending_declarative_shadows(doc);
     }
 
     fn parse_error(&self, _msg: Cow<'static, str>) {}
@@ -635,9 +677,7 @@ impl TreeSink for WaveTreeSink<'_> {
         }
         if flags.template {
             let contents = doc.create_node(NodeKind::Document);
-            if let Some(el) = doc.element_mut(id) {
-                el.ensure_rare().template_contents = Some(contents);
-            }
+            doc.set_template_contents(id, Some(contents));
         }
         WaveHandle {
             id,
@@ -661,9 +701,15 @@ impl TreeSink for WaveTreeSink<'_> {
     fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
         match child {
             NodeOrText::AppendNode(node) => {
-                let attached = self.doc.borrow_mut().append_child(parent.id, node.id);
-                if attached {
-                    self.maybe_apply_base(node.id, parent.id);
+                let mut guard = self.doc.borrow_mut();
+                let doc = &mut **guard;
+                let fresh = doc
+                    .links(node.id)
+                    .is_some_and(|links| links.parent.is_none());
+                if fresh {
+                    doc.append_fresh_child(parent.id, node.id);
+                } else {
+                    doc.append_child(parent.id, node.id);
                 }
             }
             NodeOrText::AppendText(text) => {
@@ -712,6 +758,13 @@ impl TreeSink for WaveTreeSink<'_> {
             let is_template = doc
                 .element(node.id)
                 .is_some_and(|el| el.ns.is_html() && &*el.local_name == "template");
+            if is_template
+                && links
+                    .parent
+                    .is_some_and(|parent| try_attach_declarative_shadow(doc, node.id, parent))
+            {
+                return;
+            }
             if is_template && links.parent.is_none() {
                 let shadow_contents = doc
                     .element(node.id)
@@ -721,9 +774,7 @@ impl TreeSink for WaveTreeSink<'_> {
                             .is_some_and(|links| links.kind == NodeKind::ShadowRoot)
                     });
                 if shadow_contents {
-                    if let Some(el) = doc.element_mut(node.id) {
-                        el.ensure_rare().template_contents = None;
-                    }
+                    doc.set_template_contents(node.id, None);
                 }
                 doc.remove_node(node.id);
                 return;
@@ -753,11 +804,10 @@ impl TreeSink for WaveTreeSink<'_> {
             return false;
         };
         if contents != shadow {
+            doc.set_template_contents(template.id, None);
             doc.remove_node(contents);
         }
-        if let Some(el) = doc.element_mut(template.id) {
-            el.ensure_rare().template_contents = Some(shadow);
-        }
+        doc.set_template_contents(template.id, Some(shadow));
         self.declarative_templates.borrow_mut().push(template.id);
         true
     }
@@ -781,25 +831,22 @@ impl TreeSink for WaveTreeSink<'_> {
     }
 
     fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
-        let inserted = {
-            let mut guard = self.doc.borrow_mut();
-            let doc = &mut **guard;
-            match new_node {
-                NodeOrText::AppendNode(node) => {
-                    let attached = doc.insert_before(sibling.id, node.id);
-                    let parent = attached
-                        .then(|| doc.links(sibling.id).and_then(|links| links.parent))
-                        .flatten();
-                    Some((node.id, parent))
-                }
-                NodeOrText::AppendText(text) => {
-                    insert_text_before(doc, sibling.id, &text);
-                    None
+        let mut guard = self.doc.borrow_mut();
+        let doc = &mut **guard;
+        match new_node {
+            NodeOrText::AppendNode(node) => {
+                let fresh = doc
+                    .links(node.id)
+                    .is_some_and(|links| links.parent.is_none());
+                if fresh {
+                    doc.insert_fresh_before(sibling.id, node.id);
+                } else {
+                    doc.insert_before(sibling.id, node.id);
                 }
             }
-        };
-        if let Some((node, Some(parent))) = inserted {
-            self.maybe_apply_base(node, parent);
+            NodeOrText::AppendText(text) => {
+                insert_text_before(doc, sibling.id, &text);
+            }
         }
     }
 
@@ -856,7 +903,6 @@ impl FastTreeSink for WaveTreeSink<'_> {
             doc.append_fresh_child(parent.id, id);
             id
         };
-        self.maybe_apply_base(id, parent.id);
         WaveHandle {
             id,
             ns: ns!(html),
@@ -1161,6 +1207,179 @@ mod tests {
              p { color: red; }</style></head></html>",
         );
         assert_eq!(doc.collect_font_face_rules().len(), 1);
+    }
+
+    #[test]
+    fn deep_nested_div_parse_is_time_bounded() {
+        use std::time::Instant;
+        let mut html = String::from("<!doctype html><html><body>");
+        for _ in 0..20_000 {
+            html.push_str("<div>");
+        }
+        for _ in 0..20_000 {
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+        let started = Instant::now();
+        let doc = parse(&html);
+        assert!(doc.live_node_count() > 20_000);
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "deep parse took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn foster_parented_divs_parse_is_time_bounded() {
+        use std::time::Instant;
+        let mut html = String::from("<!doctype html><html><body><table>");
+        for _ in 0..20_000 {
+            html.push_str("<div>x</div>");
+        }
+        html.push_str("</table></body></html>");
+        let started = Instant::now();
+        let doc = parse(&html);
+        assert!(doc.live_node_count() > 20_000);
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "foster parse took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn many_style_elements_parse_is_time_bounded() {
+        use std::time::Instant;
+        let mut html = String::from("<!doctype html><html><head>");
+        for _ in 0..2_000 {
+            html.push_str("<style>p{color:red}</style>");
+        }
+        html.push_str("</head><body><p>x</p></body></html>");
+        let started = Instant::now();
+        let doc = parse(&html);
+        assert_eq!(doc.author_stylesheets.len(), 2_000);
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "style parse took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn declarative_shadow_rejects_disallowed_hosts_and_accepts_case_insensitive_mode() {
+        let doc = parse(
+            "<!doctype html><html><body>\
+             <a id=\"link\"><template shadowrootmode=\"open\"><span id=\"inner\">x</span></template></a>\
+             <div id=\"host\"><template shadowrootmode=\"ClOsEd\"><em id=\"inside\">y</em></template></div>\
+             </body></html>",
+        );
+        let link = find_by_id(&doc, "a", "link").expect("link");
+        assert!(doc.element(link).and_then(|el| el.shadow_root()).is_none());
+        assert!(find_element(&doc, "template").is_some());
+        let host = find_by_id(&doc, "div", "host").expect("host");
+        let shadow = doc
+            .element(host)
+            .and_then(|el| el.shadow_root())
+            .expect("shadow root attached");
+        assert_eq!(
+            doc.shadow_root_data(shadow).map(|data| data.mode),
+            Some(crate::element::ShadowRootMode::Closed)
+        );
+        let inside = doc
+            .links(shadow)
+            .and_then(|links| links.first_child)
+            .expect("shadow child");
+        assert_eq!(doc.attr(inside, &local_name!("id")), Some("inside"));
+        assert_eq!(
+            doc.links(inside).and_then(|links| links.parent),
+            Some(shadow)
+        );
+    }
+
+    #[test]
+    fn base_href_updates_dynamically_and_allows_foreign_object() {
+        let mut doc = parse("<!doctype html><html><head></head><body></body></html>");
+        let head = find_element(&doc, "head").expect("head");
+        let base = doc.create_element(LocalName::from("base"), NamespaceId::Html, None);
+        doc.set_attr(
+            base,
+            LocalName::from("href"),
+            NamespaceId::None,
+            None,
+            "/first/",
+        );
+        doc.append_child(head, base);
+        assert_eq!(doc.base_url().as_str(), "https://example.test/first/");
+        assert_eq!(doc.document_url().as_str(), "https://example.test/");
+        doc.set_attr(
+            base,
+            LocalName::from("href"),
+            NamespaceId::None,
+            None,
+            "/second/",
+        );
+        assert_eq!(doc.base_url().as_str(), "https://example.test/second/");
+        let second = doc.create_element(LocalName::from("base"), NamespaceId::Html, None);
+        doc.set_attr(
+            second,
+            LocalName::from("href"),
+            NamespaceId::None,
+            None,
+            "/third/",
+        );
+        doc.append_child(head, second);
+        assert_eq!(doc.base_url().as_str(), "https://example.test/second/");
+        doc.remove_node(base);
+        assert_eq!(doc.base_url().as_str(), "https://example.test/third/");
+        assert!(doc.remove_attr(second, &LocalName::from("href"), NamespaceId::None));
+        assert_eq!(doc.base_url().as_str(), "https://example.test/");
+
+        let foreign = parse(
+            "<!doctype html><html><body>\
+             <svg><foreignObject><base href=\"/fo/\"></foreignObject></svg>\
+             </body></html>",
+        );
+        assert_eq!(foreign.base_url().as_str(), "https://example.test/fo/");
+    }
+
+    #[test]
+    fn duplicate_custom_namespace_attributes_keep_distinct_uris() {
+        let doc = parse_xml(
+            "<root xmlns:a=\"urn:a\" xmlns:b=\"urn:b\" a:id=\"1\" b:id=\"2\"/>",
+            base_url(),
+            Viewport::default(),
+        );
+        let root = find_element(&doc, "root").expect("root");
+        let el = doc.element(root).expect("root element");
+        let attrs = el.attrs(doc.attr_pool());
+        let ids: Vec<(&str, &str, &str)> = attrs
+            .iter()
+            .enumerate()
+            .filter(|(_, attr)| &*attr.local == "id")
+            .map(|(index, attr)| {
+                let slot = el.attr_start + index as u32;
+                (
+                    doc.attr_pool()
+                        .prefix(slot)
+                        .map(|p| p.as_ref())
+                        .unwrap_or(""),
+                    doc.attr_pool()
+                        .custom_attr_ns(slot)
+                        .map(|ns| ns.as_str())
+                        .unwrap_or(""),
+                    doc.strings().get(attr.value),
+                )
+            })
+            .collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert!(ids.contains(&("a", "urn:a", "1")), "{ids:?}");
+        assert!(ids.contains(&("b", "urn:b", "2")), "{ids:?}");
+        let html = doc.outer_html(root);
+        assert!(html.contains("xmlns:a=\"urn:a\""), "{html}");
+        assert!(html.contains("xmlns:b=\"urn:b\""), "{html}");
+        assert!(html.contains("a:id=\"1\""), "{html}");
+        assert!(html.contains("b:id=\"2\""), "{html}");
     }
 
     #[test]

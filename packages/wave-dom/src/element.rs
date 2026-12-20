@@ -35,6 +35,7 @@ pub const EL_HAS_PART: u8 = 1 << 2;
 pub const EL_HAS_EXPORTPARTS: u8 = 1 << 3;
 pub const EL_IS_LINK: u8 = 1 << 4;
 pub const EL_HAS_ID: u8 = 1 << 5;
+pub const EL_HAS_STYLESHEET: u8 = 1 << 6;
 
 /// Compact element and attribute namespace identifier.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -120,6 +121,13 @@ impl AttrName {
     pub fn new(local: LocalName, ns: NamespaceId, prefix: Option<Prefix>) -> Self {
         Self { local, ns, prefix }
     }
+}
+
+pub(crate) struct AttrSpec<'a> {
+    pub local: LocalName,
+    pub ns: NamespaceId,
+    pub prefix: Option<Prefix>,
+    pub custom_ns: Option<&'a Namespace>,
 }
 
 /// Stored attribute entry whose value lives in the document interner.
@@ -447,6 +455,33 @@ impl ElementData {
         prefix: Option<Prefix>,
         value: &str,
     ) {
+        self.set_attr_with_spec(
+            pool,
+            interner,
+            AttrSpec {
+                local,
+                ns,
+                prefix,
+                custom_ns: None,
+            },
+            value,
+        );
+    }
+
+    /// Insert or replace an attribute value, distinguishing custom XML namespaces.
+    pub(crate) fn set_attr_with_spec(
+        &mut self,
+        pool: &mut AttrPool,
+        interner: &mut StringInterner,
+        spec: AttrSpec<'_>,
+        value: &str,
+    ) {
+        let AttrSpec {
+            local,
+            ns,
+            prefix,
+            custom_ns,
+        } = spec;
         let affects_id = is_id_attr(&local, ns);
         let affects_class = is_class_attr(&local, ns);
         let flag = attr_flag(&local, ns);
@@ -458,9 +493,20 @@ impl ElementData {
         };
         let start = self.attr_start as usize;
         let len = self.attr_len as usize;
-        if let Some(rel) = pool.attrs[start..start + len]
-            .iter()
-            .position(|attr| attr.local == local && attr.ns == ns)
+        if let Some(rel) =
+            pool.attrs[start..start + len]
+                .iter()
+                .enumerate()
+                .position(|(rel, attr)| {
+                    if attr.local != local || attr.ns != ns {
+                        return false;
+                    }
+                    if ns == NamespaceId::Custom {
+                        pool.custom_attr_ns((start + rel) as u32) == custom_ns
+                    } else {
+                        true
+                    }
+                })
         {
             let slot = (start + rel) as u32;
             pool.attrs[start + rel].value = interned;
@@ -472,11 +518,15 @@ impl ElementData {
                     pool.prefixes.remove(&slot);
                 }
             }
-            if ns != NamespaceId::Custom {
+            if ns == NamespaceId::Custom {
+                if let Some(namespace) = custom_ns {
+                    pool.set_custom_attr_ns(slot, namespace.clone());
+                }
+            } else {
                 pool.remove_custom_attr_ns(slot);
             }
         } else {
-            self.append_attr_to_pool(
+            let slot = self.append_attr_to_pool(
                 pool,
                 AttrEntry {
                     local,
@@ -485,6 +535,11 @@ impl ElementData {
                 },
                 prefix,
             );
+            if ns == NamespaceId::Custom {
+                if let Some(namespace) = custom_ns {
+                    pool.set_custom_attr_ns(slot, namespace.clone());
+                }
+            }
         }
         self.flags |= flag;
         if sets_link {
@@ -510,7 +565,7 @@ impl ElementData {
         ns: NamespaceId,
         prefix: Option<Prefix>,
         value: &str,
-    ) {
+    ) -> u32 {
         let affects_id = is_id_attr(&local, ns);
         let affects_class = is_class_attr(&local, ns);
         let flag = attr_flag(&local, ns);
@@ -523,7 +578,7 @@ impl ElementData {
         if self.attr_len == 0 {
             self.attr_start = u32::try_from(pool.attrs.len()).expect("attribute pool exceeded u32");
         }
-        pool.push_attr(
+        let slot = pool.push_attr(
             AttrEntry {
                 local,
                 value: interned,
@@ -541,6 +596,7 @@ impl ElementData {
         } else if affects_class && self.class_len == 0 {
             pool.push_classes(self, value);
         }
+        slot
     }
 
     fn append_attr_to_pool(
@@ -548,18 +604,19 @@ impl ElementData {
         pool: &mut AttrPool,
         entry: AttrEntry,
         prefix: Option<Prefix>,
-    ) {
+    ) -> u32 {
         let start = self.attr_start as usize;
         let len = self.attr_len as usize;
         if len == 0 {
-            self.attr_start = pool.push_attr(entry, prefix);
+            let slot = pool.push_attr(entry, prefix);
+            self.attr_start = slot;
             self.attr_len = 1;
-            return;
+            return slot;
         }
         if start + len == pool.attrs.len() {
-            pool.push_attr(entry, prefix);
+            let slot = pool.push_attr(entry, prefix);
             self.attr_len = self.attr_len.saturating_add(1);
-            return;
+            return slot;
         }
         // Relocate the small slice to the pool tail when a mutator appends later.
         let new_start = u32::try_from(pool.attrs.len()).expect("attribute pool exceeded u32");
@@ -574,9 +631,10 @@ impl ElementData {
                 pool.set_custom_attr_ns(new_slot, namespace);
             }
         }
-        pool.push_attr(entry, prefix);
+        let slot = pool.push_attr(entry, prefix);
         self.attr_start = new_start;
         self.attr_len = self.attr_len.saturating_add(1);
+        slot
     }
 
     /// Remove the attribute matching `local` and `ns`.
@@ -717,7 +775,8 @@ fn is_id_attr(local: &LocalName, ns: NamespaceId) -> bool {
 }
 
 fn is_link_element(local_name: &LocalName, ns: NamespaceId) -> bool {
-    ns.is_html() && matches!(&**local_name, "a" | "area" | "link")
+    (ns.is_html() && matches!(&**local_name, "a" | "area" | "link"))
+        || (ns.is_svg() && &**local_name == "a")
 }
 
 fn is_link_href(local: &LocalName, ns: NamespaceId) -> bool {

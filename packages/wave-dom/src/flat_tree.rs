@@ -7,7 +7,7 @@
 use markup5ever::{local_name, LocalName};
 use rustc_hash::FxHashMap;
 
-use crate::element::ElementData;
+use crate::element::{ElementData, NamespaceId};
 use crate::{Document, NodeId, NodeKind};
 
 const VOID_ELEMENTS: &[&str] = &[
@@ -20,6 +20,7 @@ pub fn assign_slots(doc: &mut Document, shadow_root: NodeId) {
     let Some(host) = doc.shadow_root_data(shadow_root).map(|data| data.host) else {
         return;
     };
+    purge_stale_slot_assignments(doc);
     let slots = collect_slots(doc, shadow_root);
     clear_assignments(doc, host, &slots);
     let slot_map = first_slots_by_name(doc, &slots);
@@ -42,6 +43,27 @@ pub fn assign_all_dirty_slots(doc: &mut Document) {
                 .is_some_and(|data| data.slot_assignment_dirty);
         if dirty {
             assign_slots(doc, node);
+        }
+    }
+}
+
+fn purge_stale_slot_assignments(doc: &mut Document) {
+    if doc.slot_assignments.is_empty() {
+        return;
+    }
+    let stale: Vec<NodeId> = doc
+        .slot_assignments
+        .keys()
+        .copied()
+        .filter(|&slot| doc.links(slot).is_none() || containing_shadow_root(doc, slot).is_none())
+        .collect();
+    for slot in stale {
+        if let Some(assigned) = doc.slot_assignments.remove(&slot) {
+            for node in assigned {
+                if doc.assigned_slot.get(&node) == Some(&slot) {
+                    doc.assigned_slot.remove(&node);
+                }
+            }
         }
     }
 }
@@ -272,7 +294,7 @@ pub fn text_content(doc: &Document, node: NodeId) -> String {
 
 enum SerializeStep {
     Open(NodeId),
-    Close(NodeId),
+    Close { node: NodeId, scope_len: usize },
 }
 
 /// Serialize `node` and its descendants as HTML.
@@ -280,7 +302,8 @@ pub fn serialize_outer_html(doc: &Document, node: NodeId) -> String {
     let mut out = String::new();
     if doc.links(node).is_some() {
         let mut stack = vec![SerializeStep::Open(node)];
-        write_serialized(doc, &mut stack, &mut out);
+        let mut scope = Vec::new();
+        write_serialized(doc, &mut stack, &mut out, &mut scope);
     }
     out
 }
@@ -290,7 +313,8 @@ pub fn serialize_inner_html(doc: &Document, node: NodeId) -> String {
     let mut out = String::new();
     let mut stack = Vec::new();
     push_serialize_children_reversed(doc, serialization_children_parent(doc, node), &mut stack);
-    write_serialized(doc, &mut stack, &mut out);
+    let mut scope = Vec::new();
+    write_serialized(doc, &mut stack, &mut out, &mut scope);
     out
 }
 
@@ -329,21 +353,37 @@ fn text_parent_is_raw(doc: &Document, node: NodeId) -> bool {
     doc.element(parent).is_some_and(is_raw_text_element)
 }
 
-fn write_serialized(doc: &Document, stack: &mut Vec<SerializeStep>, out: &mut String) {
+fn write_serialized(
+    doc: &Document,
+    stack: &mut Vec<SerializeStep>,
+    out: &mut String,
+    scope: &mut Vec<(String, String)>,
+) {
     while let Some(step) = stack.pop() {
         match step {
-            SerializeStep::Open(node) => write_node_open(doc, node, stack, out),
-            SerializeStep::Close(node) => write_node_close(doc, node, out),
+            SerializeStep::Open(node) => write_node_open(doc, node, stack, out, scope),
+            SerializeStep::Close { node, scope_len } => {
+                write_node_close(doc, node, out);
+                if doc.is_xml() {
+                    scope.truncate(scope_len);
+                }
+            }
         }
     }
 }
 
-fn write_node_open(doc: &Document, node: NodeId, stack: &mut Vec<SerializeStep>, out: &mut String) {
+fn write_node_open(
+    doc: &Document,
+    node: NodeId,
+    stack: &mut Vec<SerializeStep>,
+    out: &mut String,
+    scope: &mut Vec<(String, String)>,
+) {
     let Some(links) = doc.links(node) else {
         return;
     };
     match links.kind {
-        NodeKind::Element => write_element_open(doc, node, stack, out),
+        NodeKind::Element => write_element_open(doc, node, stack, out, scope),
         NodeKind::Text => {
             if let Some(text) = doc.text(node) {
                 if doc.is_xml() {
@@ -427,35 +467,34 @@ fn write_element_open(
     node: NodeId,
     stack: &mut Vec<SerializeStep>,
     out: &mut String,
+    scope: &mut Vec<(String, String)>,
 ) {
     let Some(el) = doc.element(node) else {
         return;
     };
+    let scope_len = scope.len();
     out.push('<');
     write_qualified_element_name(el, out);
     let pool = doc.attr_pool();
     let xml = doc.is_xml();
-    let mut declared: Vec<(&str, &str)> = Vec::new();
     if xml {
-        if let Some(namespace) = el.custom_namespace() {
-            let prefix = el.prefix().map(|p| p.as_ref()).unwrap_or("");
-            let uri: &str = namespace;
-            push_xmlns_declaration(out, prefix, uri);
-            declared.push((prefix, uri));
+        if let Some((prefix, uri)) = element_ns_binding(el) {
+            declare_xmlns_if_needed(out, scope, &prefix, &uri);
+        } else if !scope_binding_matches(scope, "", "") {
+            declare_xmlns_if_needed(out, scope, "", "");
         }
     }
     for (rel, attr) in el.attrs(pool).iter().enumerate() {
         let slot = el.attr_start + rel as u32;
-        let prefix = pool
+        let stored_prefix = pool
             .prefix(slot)
             .map(|p| p.as_ref())
             .filter(|p: &&str| !p.is_empty());
-        if xml && attr.ns == crate::element::NamespaceId::Custom {
-            if let (Some(prefix), Some(namespace)) = (prefix, pool.custom_attr_ns(slot)) {
-                let uri: &str = namespace;
-                if !declared.iter().any(|(p, _)| *p == prefix) {
-                    push_xmlns_declaration(out, prefix, uri);
-                    declared.push((prefix, uri));
+        let prefix = stored_prefix.or_else(|| canonical_attr_prefix(attr.ns));
+        if xml {
+            if let Some(uri) = attr_ns_uri(attr.ns, pool, slot) {
+                if let Some(prefix) = prefix {
+                    declare_xmlns_if_needed(out, scope, prefix, &uri);
                 }
             }
         }
@@ -482,10 +521,13 @@ fn write_element_open(
     if xml {
         if !has_children {
             out.push_str("/>");
+            if !scope.is_empty() {
+                scope.truncate(scope_len);
+            }
             return;
         }
         out.push('>');
-        stack.push(SerializeStep::Close(node));
+        stack.push(SerializeStep::Close { node, scope_len });
         push_serialize_children_reversed(doc, children_parent, stack);
         return;
     }
@@ -493,8 +535,72 @@ fn write_element_open(
     if is_void_element(el) {
         return;
     }
-    stack.push(SerializeStep::Close(node));
+    stack.push(SerializeStep::Close { node, scope_len });
     push_serialize_children_reversed(doc, children_parent, stack);
+}
+
+fn element_ns_binding(el: &ElementData) -> Option<(String, String)> {
+    let uri = match el.ns {
+        NamespaceId::Html => "http://www.w3.org/1999/xhtml".to_owned(),
+        NamespaceId::Svg => "http://www.w3.org/2000/svg".to_owned(),
+        NamespaceId::MathMl => "http://www.w3.org/1998/Math/MathML".to_owned(),
+        NamespaceId::XLink => "http://www.w3.org/1999/xlink".to_owned(),
+        NamespaceId::Xml => "http://www.w3.org/XML/1998/namespace".to_owned(),
+        NamespaceId::Xmlns => "http://www.w3.org/2000/xmlns/".to_owned(),
+        NamespaceId::None => return None,
+        NamespaceId::Custom => el.custom_namespace()?.to_string(),
+    };
+    let prefix = el
+        .prefix()
+        .map(|p| p.as_ref())
+        .filter(|p: &&str| !p.is_empty())
+        .unwrap_or("")
+        .to_owned();
+    Some((prefix, uri))
+}
+
+fn attr_ns_uri(ns: NamespaceId, pool: &crate::element::AttrPool, slot: u32) -> Option<String> {
+    match ns {
+        NamespaceId::None => None,
+        NamespaceId::Html => Some("http://www.w3.org/1999/xhtml".to_owned()),
+        NamespaceId::Svg => Some("http://www.w3.org/2000/svg".to_owned()),
+        NamespaceId::MathMl => Some("http://www.w3.org/1998/Math/MathML".to_owned()),
+        NamespaceId::XLink => Some("http://www.w3.org/1999/xlink".to_owned()),
+        NamespaceId::Xml => Some("http://www.w3.org/XML/1998/namespace".to_owned()),
+        NamespaceId::Xmlns => Some("http://www.w3.org/2000/xmlns/".to_owned()),
+        NamespaceId::Custom => pool.custom_attr_ns(slot).map(|ns| ns.to_string()),
+    }
+}
+
+fn canonical_attr_prefix(ns: NamespaceId) -> Option<&'static str> {
+    match ns {
+        NamespaceId::XLink => Some("xlink"),
+        NamespaceId::Xml => Some("xml"),
+        NamespaceId::Xmlns => Some("xmlns"),
+        _ => None,
+    }
+}
+
+fn scope_binding_matches(scope: &[(String, String)], prefix: &str, uri: &str) -> bool {
+    for (bound_prefix, bound_uri) in scope.iter().rev() {
+        if bound_prefix == prefix {
+            return bound_uri == uri;
+        }
+    }
+    prefix.is_empty() && uri.is_empty()
+}
+
+fn declare_xmlns_if_needed(
+    out: &mut String,
+    scope: &mut Vec<(String, String)>,
+    prefix: &str,
+    uri: &str,
+) {
+    if scope_binding_matches(scope, prefix, uri) {
+        return;
+    }
+    push_xmlns_declaration(out, prefix, uri);
+    scope.push((prefix.to_owned(), uri.to_owned()));
 }
 
 fn push_xmlns_declaration(out: &mut String, prefix: &str, uri: &str) {
@@ -951,17 +1057,70 @@ mod tests {
     }
 
     #[test]
+    fn xml_serialization_tracks_in_scope_known_and_custom_namespaces() {
+        let mut doc = Document::new();
+        doc.set_xml(true);
+        let root = html_element(&mut doc, "div");
+        let svg = doc.create_element(LocalName::from("svg"), NamespaceId::Svg, None);
+        let anchor = doc.create_element(LocalName::from("a"), NamespaceId::Svg, None);
+        doc.set_attr(
+            anchor,
+            LocalName::from("href"),
+            NamespaceId::XLink,
+            Some(markup5ever::Prefix::from("xlink")),
+            "https://example.test/",
+        );
+        let nested_html = html_element(&mut doc, "span");
+        let sibling = html_element(&mut doc, "p");
+        let doc_root = doc.root();
+        doc.append_child(doc_root, root);
+        doc.append_child(doc_root, sibling);
+        doc.append_child(root, svg);
+        doc.append_child(svg, anchor);
+        doc.append_child(svg, nested_html);
+        let out = serialize_outer_html(&doc, root);
+        assert!(
+            out.starts_with("<div xmlns=\"http://www.w3.org/1999/xhtml\">"),
+            "{out}"
+        );
+        assert!(
+            out.contains("<svg xmlns=\"http://www.w3.org/2000/svg\">"),
+            "{out}"
+        );
+        assert!(
+            out.contains("xmlns:xlink=\"http://www.w3.org/1999/xlink\""),
+            "{out}"
+        );
+        assert!(
+            out.contains("xlink:href=\"https://example.test/\""),
+            "{out}"
+        );
+        assert!(
+            out.contains("<span xmlns=\"http://www.w3.org/1999/xhtml\"/>"),
+            "{out}"
+        );
+        let sibling_out = serialize_outer_html(&doc, sibling);
+        assert_eq!(sibling_out, "<p xmlns=\"http://www.w3.org/1999/xhtml\"/>");
+    }
+
+    #[test]
     fn xml_serialization_self_closes_html_void_names() {
         let mut doc = Document::new();
         doc.set_xml(true);
         let br = html_element(&mut doc, "br");
         doc.append_child(doc.root(), br);
-        assert_eq!(serialize_outer_html(&doc, br), "<br/>");
+        assert_eq!(
+            serialize_outer_html(&doc, br),
+            "<br xmlns=\"http://www.w3.org/1999/xhtml\"/>"
+        );
         let img = html_element(&mut doc, "img");
         let text = text_node(&mut doc, "x");
         doc.append_child(img, text);
         doc.append_child(doc.root(), img);
-        assert_eq!(serialize_outer_html(&doc, img), "<img>x</img>");
+        assert_eq!(
+            serialize_outer_html(&doc, img),
+            "<img xmlns=\"http://www.w3.org/1999/xhtml\">x</img>"
+        );
     }
 
     #[test]

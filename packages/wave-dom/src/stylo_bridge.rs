@@ -6,9 +6,7 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
-#[cfg(not(target_arch = "wasm32"))]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -68,6 +66,54 @@ static NS_ALL: [M5Namespace; 7] = [
 thread_local! {
     static HINT_BLOCKS: RefCell<Vec<ServoArc<Locked<PropertyDeclarationBlock>>>> =
         const { RefCell::new(Vec::new()) };
+    static PART_COLLECTION_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct PartCollectionGuard;
+
+impl PartCollectionGuard {
+    fn enter() -> Self {
+        PART_COLLECTION_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for PartCollectionGuard {
+    fn drop(&mut self) {
+        PART_COLLECTION_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+fn in_same_shadow_part_collection() -> bool {
+    PART_COLLECTION_DEPTH.with(|depth| depth.get() > 0)
+}
+
+fn parse_exportparts(attr: &str) -> impl Iterator<Item = (&str, &str)> {
+    attr.split(',').filter_map(|entry| {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return None;
+        }
+        let mut parts = entry.split(':');
+        let inner = parts.next()?.trim();
+        if inner.is_empty() {
+            return None;
+        }
+        let outer = match parts.next() {
+            Some(value) => {
+                let value = value.trim();
+                if value.is_empty() {
+                    return None;
+                }
+                value
+            }
+            None => inner,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((inner, outer))
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -290,6 +336,9 @@ impl<'a> WaveNode<'a> {
                 if value.eq_ignore_ascii_case("rtl") {
                     return Some("rtl");
                 }
+                if value.eq_ignore_ascii_case("auto") {
+                    return Some(auto_direction(doc, id).unwrap_or("ltr"));
+                }
             }
             cur = crate::flat_tree::flat_parent(doc, id);
         }
@@ -404,25 +453,66 @@ impl<'a> WaveNode<'a> {
                 css.push_str("direction:ltr;");
             } else if lower == "rtl" {
                 css.push_str("direction:rtl;");
+            } else if lower == "auto" {
+                css.push_str("direction:");
+                css.push_str(auto_direction(doc, node).unwrap_or("ltr"));
+                css.push(';');
             }
         }
         if name == "table" {
             if let Some(value) = doc.attr(node, &local_name!("border")) {
                 if let Some(width) = parse_positive_border(value) {
-                    css.push_str("border-width:");
+                    css.push_str("border-style:outset;border-width:");
                     css.push_str(&width.to_string());
                     css.push_str("px;");
+                }
+            }
+            if let Some(value) = doc.attr(node, &local_name!("cellspacing")) {
+                if let Some(space) = validate_html_dimension(value) {
+                    css.push_str("border-spacing:");
+                    css.push_str(&space);
+                    css.push(';');
+                }
+            }
+        }
+        if name == "table" {
+            if let Some(value) = doc.attr(node, &local_name!("align")) {
+                if value.trim().eq_ignore_ascii_case("center") {
+                    css.push_str("margin-left:auto;margin-right:auto;");
                 }
             }
         }
         if matches!(name, "td" | "th") && doc.attr(node, &local_name!("nowrap")).is_some() {
             css.push_str("white-space:nowrap;");
         }
+        if matches!(name, "td" | "th") {
+            if let Some(value) = table_cellpadding_for(doc, node) {
+                if let Some(padding) = validate_html_dimension(value) {
+                    css.push_str("padding:");
+                    css.push_str(&padding);
+                    css.push(';');
+                }
+            }
+        }
         if name == "font" {
             if let Some(value) = doc.attr(node, &local_name!("color")) {
                 if let Some(color) = validate_html_color(value) {
                     css.push_str("color:");
                     css.push_str(&color);
+                    css.push(';');
+                }
+            }
+            if let Some(value) = doc.attr(node, &local_name!("face")) {
+                if let Some(family) = validate_font_family(value) {
+                    css.push_str("font-family:");
+                    css.push_str(&family);
+                    css.push(';');
+                }
+            }
+            if let Some(value) = doc.attr(node, &local_name!("size")) {
+                if let Some(size) = parse_font_size(value) {
+                    css.push_str("font-size:");
+                    css.push_str(size);
                     css.push(';');
                 }
             }
@@ -467,35 +557,108 @@ fn validate_html_dimension(raw: &str) -> Option<String> {
 
 fn validate_html_color(raw: &str) -> Option<String> {
     let value = raw.trim();
-    if value.is_empty()
-        || value
-            .bytes()
-            .any(|byte| matches!(byte, b';' | b'{' | b'}' | b':' | b'<' | b'>'))
-    {
+    if value.is_empty() {
         return None;
     }
     let bytes = value.as_bytes();
     if bytes[0] == b'#' {
         let hex = &bytes[1..];
-        let valid_len = matches!(hex.len(), 3 | 4 | 6 | 8);
-        return (valid_len && hex.iter().all(u8::is_ascii_hexdigit)).then(|| value.to_owned());
-    }
-    if bytes.iter().all(u8::is_ascii_alphabetic) {
+        if !matches!(hex.len(), 3 | 6) || !hex.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
         return Some(value.to_owned());
     }
-    let lower = value.to_ascii_lowercase();
-    let functional = lower.starts_with("rgb(") || lower.starts_with("rgba(");
-    if !functional || !lower.ends_with(')') {
+    if !bytes.iter().all(u8::is_ascii_alphabetic) {
         return None;
     }
-    let safe = bytes.iter().all(|byte| {
-        byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'(' | b')' | b',' | b'.' | b'%' | b' ' | b'/' | b'+' | b'-'
-            )
-    });
+    let lower = value.to_ascii_lowercase();
+    if lower == "transparent"
+        || lower == "currentcolor"
+        || cssparser::color::parse_named_color(&lower).is_ok()
+    {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
+fn validate_font_family(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let safe = value
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | ',' | '-' | '_' | '.'));
     safe.then(|| value.to_owned())
+}
+
+fn parse_font_size(raw: &str) -> Option<&'static str> {
+    const SIZES: [&str; 7] = ["10px", "13px", "16px", "18px", "24px", "32px", "48px"];
+    let value = raw.trim();
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let index = value.parse::<usize>().ok()?;
+    if (1..=7).contains(&index) {
+        Some(SIZES[index - 1])
+    } else {
+        None
+    }
+}
+
+fn table_cellpadding_for(doc: &Document, node: NodeId) -> Option<&str> {
+    let mut current = doc.links(node).and_then(|links| links.parent);
+    while let Some(id) = current {
+        if let Some(el) = doc.element(id) {
+            if el.ns.is_html() && &*el.local_name == "table" {
+                return doc.attr(id, &local_name!("cellpadding"));
+            }
+        }
+        current = doc.links(id).and_then(|links| links.parent);
+    }
+    None
+}
+
+fn strong_char_dir(ch: char) -> Option<&'static str> {
+    let code = ch as u32;
+    let rtl = matches!(
+        code,
+        0x0590..=0x08FF
+            | 0xFB1D..=0xFDFF
+            | 0xFE70..=0xFEFF
+            | 0x10800..=0x10FFF
+            | 0x1E800..=0x1EFFF
+    );
+    if rtl && ch.is_alphabetic() {
+        return Some("rtl");
+    }
+    ch.is_alphabetic().then_some("ltr")
+}
+
+fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
+    let mut stack = vec![node];
+    while let Some(id) = stack.pop() {
+        let Some(links) = doc.links(id) else {
+            continue;
+        };
+        match links.kind {
+            NodeKind::Text => {
+                if let Some(dir) = doc
+                    .text(id)
+                    .and_then(|text| text.chars().find_map(strong_char_dir))
+                {
+                    return Some(dir);
+                }
+            }
+            NodeKind::Element | NodeKind::ShadowRoot | NodeKind::Document => {
+                let children = crate::flat_tree::flat_children(doc, id);
+                for child in children.into_iter().rev() {
+                    stack.push(child);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn parse_positive_border(raw: &str) -> Option<u32> {
@@ -798,15 +961,13 @@ impl<'a> selectors::Element for WaveNode<'a> {
         let doc = self.doc();
         let expected: &str = &name.0;
         let attr = doc.attr(self.node_id(), &local_name!("exportparts"))?;
-        for token in attr.split_ascii_whitespace() {
-            let mut parts = token.split(':');
-            let Some(inner) = parts.next() else { continue; };
-            let outer = parts.next().unwrap_or(inner);
+        for (inner, outer) in parse_exportparts(attr) {
             if outer == expected { return Some(AtomIdent::from(inner)); }
         }
         None
     }
     fn is_part(&self, name: &AtomIdent) -> bool {
+        if in_same_shadow_part_collection() { return false; }
         let Some(el) = self.element() else { return false; };
         if el.flags & EL_HAS_PART == 0 { return false; }
         let doc = self.doc();
@@ -896,6 +1057,7 @@ impl<'doc> TElement for WaveNode<'doc> {
         if el.flags & EL_HAS_PART == 0 { return; }
         let doc = self.doc();
         if let Some(attr) = doc.attr(self.node_id(), &local_name!("part")) {
+            let _guard = PartCollectionGuard::enter();
             for token in attr.split_ascii_whitespace() {
                 let part = AtomIdent::from(token);
                 callback(&part);
@@ -908,10 +1070,7 @@ impl<'doc> TElement for WaveNode<'doc> {
         let doc = self.doc();
         let expected: &str = &name.0;
         let Some(attr) = doc.attr(self.node_id(), &local_name!("exportparts")) else { return; };
-        for token in attr.split_ascii_whitespace() {
-            let mut parts = token.split(':');
-            let Some(inner) = parts.next() else { continue; };
-            let outer = parts.next().unwrap_or(inner);
+        for (inner, outer) in parse_exportparts(attr) {
             if inner == expected {
                 let exported = AtomIdent::from(outer);
                 callback(&exported);
@@ -926,7 +1085,9 @@ impl<'doc> TElement for WaveNode<'doc> {
     }
     fn has_dirty_descendants(&self) -> bool {
         self.links().is_some_and(|links| {
-            links.flags & crate::NODE_STYLE_DESCENDANT_DIRTY != 0
+            links.flags
+                & (crate::NODE_STYLE_DESCENDANT_DIRTY | crate::NODE_STYLE_SUBTREE_DIRTY)
+                != 0
         })
     }
     fn has_snapshot(&self) -> bool { false }
@@ -1014,7 +1175,16 @@ impl<'doc> TElement for WaveNode<'doc> {
     }
     #[inline] fn may_have_presentational_hints(&self) -> bool {
         let Some(el) = self.element() else { return false; };
-        el.ns.is_html() && el.flags & EL_HAS_PRES_HINTS != 0
+        if !el.ns.is_html() {
+            return false;
+        }
+        if el.flags & EL_HAS_PRES_HINTS != 0 {
+            return true;
+        }
+        if matches!(&*el.local_name, "td" | "th") {
+            return table_cellpadding_for(self.doc(), self.node_id()).is_some();
+        }
+        false
     }
     fn synthesize_presentational_hints_for_legacy_attributes<'a, V>(
         &self,
@@ -1310,12 +1480,18 @@ pub fn matches_selector(doc: &Document, node: NodeId, selector_str: &str) -> Res
 mod tests {
     use super::{computed_style, matches_selector, query_selector, query_selector_all, resolve_styles};
     use crate::element::{NamespaceId, ShadowRootMode};
-    use crate::{Document, NodeId, NodeKind};
+    use crate::{Document, NodeId, NodeKind, Viewport};
     use markup5ever::LocalName;
     use style::color::AbsoluteColor;
     use style::values::computed::length_percentage::Unpacked;
     use style::values::computed::{BoxSizing, DirectionProperty, Display, Size, TextAlign};
     use stylo_dom::ElementState;
+
+    fn hint_css_for(doc: &Document, node: NodeId) -> Option<String> {
+        let _guard = super::DocGuard::set(doc);
+        let handle: super::WaveNode<'_> = super::handle(node);
+        handle.hint_css()
+    }
 
     fn create(doc: &mut Document, tag: &str, attrs: &[(&str, &str)]) -> NodeId {
         let id = doc.create_element(LocalName::from(tag), NamespaceId::Html, None);
@@ -1466,9 +1642,10 @@ mod tests {
             shadow,
             ":host { color: rgb(0, 0, 255); }\
              span { display: block; }\
-             ::part(label) { color: rgb(0, 128, 0); }\
+             ::part(label) { color: rgb(255, 0, 0); }\
              ::slotted(strong) { display: block; }",
         );
+        doc.add_author_stylesheet("::part(label) { color: rgb(0, 128, 0); }");
         doc.resolve_styles();
         assert_eq!(
             *computed_style(&doc, host).expect("host style").get_color(),
@@ -2060,5 +2237,464 @@ mod tests {
         doc.append_child(doc.root(), top);
         assert_eq!(matches_selector(&doc, inside, ":root"), Ok(false));
         assert_eq!(matches_selector(&doc, top, ":root"), Ok(true));
+    }
+
+    #[test]
+    fn incremental_slotted_light_dom_restyle() {
+        let mut doc = Document::new();
+        let host = create(&mut doc, "div", &[]);
+        doc.append_child(doc.root(), host);
+        let shadow = doc
+            .attach_shadow(host, ShadowRootMode::Open)
+            .expect("shadow root");
+        let slot = create(&mut doc, "slot", &[]);
+        doc.append_child(shadow, slot);
+        let slotted = create(&mut doc, "span", &[]);
+        doc.append_child(host, slotted);
+        doc.add_shadow_stylesheet(shadow, "::slotted(.hot) { color: rgb(255, 0, 0); }");
+        doc.resolve_styles();
+        assert_ne!(
+            *computed_style(&doc, slotted).expect("slotted").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+        doc.set_attr(
+            slotted,
+            LocalName::from("class"),
+            NamespaceId::None,
+            None,
+            "hot",
+        );
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, slotted).expect("slotted").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+    }
+
+    #[test]
+    fn incremental_has_selector_invalidates_preceding_and_ancestor_following_siblings() {
+        let mut doc = Document::new();
+        let body = create(&mut doc, "body", &[]);
+        let first = create(&mut doc, "p", &[("class", "a")]);
+        let second = create(&mut doc, "p", &[("class", "x")]);
+        let wrap = create(&mut doc, "div", &[("class", "wrap")]);
+        let inner = create(&mut doc, "span", &[("class", "x")]);
+        let target = create(&mut doc, "p", &[("class", "target")]);
+        doc.append_child(doc.root(), body);
+        for node in [first, second, wrap, target] {
+            doc.append_child(body, node);
+        }
+        doc.append_child(wrap, inner);
+        doc.add_author_stylesheet(
+            ".a:has(+ .b) { color: rgb(255, 0, 0); } \
+             .wrap:has(.flag) ~ .target { color: rgb(0, 128, 0); }",
+        );
+        doc.resolve_styles();
+        assert_ne!(
+            *computed_style(&doc, first).expect("first").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+        doc.set_attr(
+            second,
+            LocalName::from("class"),
+            NamespaceId::None,
+            None,
+            "b",
+        );
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, first).expect("first").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+        assert_ne!(
+            *computed_style(&doc, target).expect("target").get_color(),
+            AbsoluteColor::srgb_legacy(0, 128, 0, 1.0)
+        );
+        doc.set_attr(
+            inner,
+            LocalName::from("class"),
+            NamespaceId::None,
+            None,
+            "flag",
+        );
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, target).expect("target").get_color(),
+            AbsoluteColor::srgb_legacy(0, 128, 0, 1.0)
+        );
+    }
+
+    #[test]
+    fn shadow_media_query_reevaluates_on_viewport_change() {
+        let mut doc = Document::new();
+        let host = create(&mut doc, "div", &[]);
+        doc.append_child(doc.root(), host);
+        let shadow = doc
+            .attach_shadow(host, ShadowRootMode::Open)
+            .expect("shadow root");
+        let span = create(&mut doc, "span", &[]);
+        doc.append_child(shadow, span);
+        doc.add_shadow_stylesheet(
+            shadow,
+            "@media (min-width: 1000px) { span { display: block; } }",
+        );
+        doc.resolve_styles();
+        assert_ne!(
+            computed_style(&doc, span).expect("span").get_box().display,
+            Display::Block
+        );
+        doc.set_viewport(Viewport {
+            width: 1200.0,
+            height: 800.0,
+            hidpi_scale: 1.0,
+        });
+        doc.resolve_styles();
+        assert_eq!(
+            computed_style(&doc, span).expect("span").get_box().display,
+            Display::Block
+        );
+    }
+
+    #[test]
+    fn dynamic_element_state_survives_attribute_mutations() {
+        let mut doc = Document::new();
+        let body = create(&mut doc, "body", &[]);
+        doc.append_child(doc.root(), body);
+        let div = create(&mut doc, "div", &[]);
+        doc.append_child(body, div);
+        assert!(doc.set_element_state(div, ElementState::CHECKED, true));
+        doc.set_attr(div, LocalName::from("class"), NamespaceId::None, None, "x");
+        assert!(doc
+            .element(div)
+            .expect("div")
+            .state
+            .contains(ElementState::CHECKED));
+        assert_eq!(matches_selector(&doc, div, ":checked"), Ok(true));
+
+        let link = create(&mut doc, "a", &[("href", "/x")]);
+        doc.append_child(body, link);
+        assert!(doc.set_element_state(link, ElementState::VISITED, true));
+        doc.set_attr(link, LocalName::from("class"), NamespaceId::None, None, "y");
+        assert_eq!(matches_selector(&doc, link, ":visited"), Ok(true));
+    }
+
+    #[test]
+    fn reactive_style_text_moves_and_tree_order() {
+        let mut doc = Document::new();
+        let body = create(&mut doc, "body", &[]);
+        let p = create(&mut doc, "p", &[]);
+        doc.append_child(doc.root(), body);
+        doc.append_child(body, p);
+        let style = create(&mut doc, "style", &[]);
+        let text = doc.create_text("p { color: rgb(255, 0, 0); }");
+        doc.append_child(style, text);
+        doc.append_child(doc.root(), style);
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, p).expect("p").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+        let epoch = doc.style_epoch();
+        assert!(doc.set_text(text, "p { color: rgb(0, 0, 255); }"));
+        assert!(doc.style_epoch() > epoch);
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, p).expect("p").get_color(),
+            AbsoluteColor::srgb_legacy(0, 0, 255, 1.0)
+        );
+        assert!(doc.append_text_in_place(text, " p { display: block; }"));
+        doc.resolve_styles();
+        assert_eq!(
+            computed_style(&doc, p).expect("p").get_box().display,
+            Display::Block
+        );
+        doc.detach_node(style);
+        doc.resolve_styles();
+        assert_ne!(
+            *computed_style(&doc, p).expect("p").get_color(),
+            AbsoluteColor::srgb_legacy(0, 0, 255, 1.0)
+        );
+        doc.append_child(doc.root(), style);
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, p).expect("p").get_color(),
+            AbsoluteColor::srgb_legacy(0, 0, 255, 1.0)
+        );
+
+        let wrapper = create(&mut doc, "div", &[]);
+        let nested_style = create(&mut doc, "style", &[]);
+        let nested_text = doc.create_text("p { color: rgb(0, 128, 0); }");
+        doc.append_child(nested_style, nested_text);
+        doc.append_child(wrapper, nested_style);
+        doc.append_child(doc.root(), wrapper);
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, p).expect("p").get_color(),
+            AbsoluteColor::srgb_legacy(0, 128, 0, 1.0)
+        );
+        doc.detach_node(wrapper);
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, p).expect("p").get_color(),
+            AbsoluteColor::srgb_legacy(0, 0, 255, 1.0)
+        );
+
+        let mut shadow_doc = Document::new();
+        let host = create(&mut shadow_doc, "div", &[]);
+        shadow_doc.append_child(shadow_doc.root(), host);
+        let shadow = shadow_doc
+            .attach_shadow(host, ShadowRootMode::Open)
+            .expect("shadow root");
+        let span = create(&mut shadow_doc, "span", &[]);
+        let first = create(&mut shadow_doc, "style", &[]);
+        let first_text = shadow_doc.create_text("span { color: rgb(255, 0, 0); }");
+        shadow_doc.append_child(first, first_text);
+        let second = create(&mut shadow_doc, "style", &[]);
+        let second_text = shadow_doc.create_text("span { color: rgb(0, 0, 255); }");
+        shadow_doc.append_child(second, second_text);
+        shadow_doc.append_child(shadow, span);
+        shadow_doc.append_child(shadow, first);
+        shadow_doc.append_child(shadow, second);
+        shadow_doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&shadow_doc, span).expect("span").get_color(),
+            AbsoluteColor::srgb_legacy(0, 0, 255, 1.0)
+        );
+        shadow_doc.set_text(first_text, "span { color: rgb(0, 128, 0); }");
+        shadow_doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&shadow_doc, span).expect("span").get_color(),
+            AbsoluteColor::srgb_legacy(0, 0, 255, 1.0)
+        );
+
+        let mut linked_doc = Document::new();
+        let body = create(&mut linked_doc, "body", &[]);
+        let p = create(&mut linked_doc, "p", &[]);
+        linked_doc.append_child(linked_doc.root(), body);
+        linked_doc.append_child(body, p);
+        let link = create(&mut linked_doc, "link", &[]);
+        let style = create(&mut linked_doc, "style", &[]);
+        let text = linked_doc.create_text("p { color: rgb(255, 0, 0); }");
+        linked_doc.append_child(style, text);
+        linked_doc.append_child(linked_doc.root(), link);
+        linked_doc.append_child(linked_doc.root(), style);
+        linked_doc.resolve_styles();
+        linked_doc.add_linked_stylesheet(link, "p { color: rgb(0, 0, 255); }", None);
+        linked_doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&linked_doc, p).expect("p").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+    }
+
+    #[test]
+    fn exportparts_comma_list_translates_outer_parts() {
+        let mut doc = Document::new();
+        let body = create(&mut doc, "body", &[]);
+        doc.append_child(doc.root(), body);
+        let outer = create(&mut doc, "div", &[]);
+        doc.append_child(body, outer);
+        let shadow1 = doc
+            .attach_shadow(outer, ShadowRootMode::Open)
+            .expect("outer shadow");
+        let inner_host = create(&mut doc, "div", &[("exportparts", "bad:, :x, inner:outer")]);
+        doc.append_child(shadow1, inner_host);
+        let shadow2 = doc
+            .attach_shadow(inner_host, ShadowRootMode::Open)
+            .expect("inner shadow");
+        let part = create(&mut doc, "span", &[("part", "inner")]);
+        doc.append_child(shadow2, part);
+        doc.add_author_stylesheet("::part(outer) { color: rgb(255, 0, 0); }");
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, part).expect("part").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+    }
+
+    #[test]
+    fn dir_auto_and_presentational_hints_are_safe() {
+        let mut doc = Document::new();
+        let body = create(&mut doc, "body", &[]);
+        doc.append_child(doc.root(), body);
+        let rtl = create(&mut doc, "div", &[("dir", "auto")]);
+        let rtl_text = doc.create_text("שלום");
+        doc.append_child(rtl, rtl_text);
+        let ltr = create(&mut doc, "div", &[("dir", "auto")]);
+        let ltr_text = doc.create_text("hello");
+        doc.append_child(ltr, ltr_text);
+        let numeric = create(&mut doc, "div", &[("dir", "auto")]);
+        let numeric_text = doc.create_text("12345");
+        doc.append_child(numeric, numeric_text);
+        for node in [rtl, ltr, numeric] {
+            doc.append_child(body, node);
+        }
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, rtl)
+                .expect("rtl")
+                .get_inherited_box()
+                .get_direction(),
+            DirectionProperty::Rtl
+        );
+        assert_eq!(
+            *computed_style(&doc, ltr)
+                .expect("ltr")
+                .get_inherited_box()
+                .get_direction(),
+            DirectionProperty::Ltr
+        );
+        assert_eq!(
+            *computed_style(&doc, numeric)
+                .expect("numeric")
+                .get_inherited_box()
+                .get_direction(),
+            DirectionProperty::Ltr
+        );
+        assert_eq!(matches_selector(&doc, rtl, ":dir(rtl)"), Ok(true));
+
+        let font = create(
+            &mut doc,
+            "font",
+            &[
+                ("face", "Arial, sans-serif"),
+                ("size", "4"),
+                ("color", "rebeccapurple"),
+            ],
+        );
+        let bad_font = create(
+            &mut doc,
+            "font",
+            &[
+                ("face", "Arial; color: red"),
+                ("size", "9"),
+                ("color", "rgb(1, 2, 3)"),
+            ],
+        );
+        let table = create(
+            &mut doc,
+            "table",
+            &[
+                ("border", "2"),
+                ("cellspacing", "5"),
+                ("cellpadding", "7"),
+                ("align", "center"),
+                ("bgcolor", "#abc"),
+            ],
+        );
+        let cell = create(&mut doc, "td", &[]);
+        doc.append_child(table, cell);
+        let bad_color = create(&mut doc, "table", &[("bgcolor", "rgb(1, 2, 3)")]);
+        let font_css = hint_css_for(&doc, font).expect("font hints");
+        assert!(
+            font_css.contains("font-family:Arial, sans-serif;"),
+            "{font_css}"
+        );
+        assert!(font_css.contains("font-size:18px;"), "{font_css}");
+        assert!(font_css.contains("color:rebeccapurple;"), "{font_css}");
+        let bad_css = hint_css_for(&doc, bad_font).unwrap_or_default();
+        assert!(!bad_css.contains("font-family:"), "{bad_css}");
+        assert!(!bad_css.contains("font-size:"), "{bad_css}");
+        assert!(!bad_css.contains("color:"), "{bad_css}");
+        let table_css = hint_css_for(&doc, table).expect("table hints");
+        assert!(table_css.contains("border-style:outset;"), "{table_css}");
+        assert!(table_css.contains("border-width:2px;"), "{table_css}");
+        assert!(table_css.contains("border-spacing:5px;"), "{table_css}");
+        assert!(table_css.contains("margin-left:auto;"), "{table_css}");
+        assert!(table_css.contains("margin-right:auto;"), "{table_css}");
+        assert!(table_css.contains("background-color:#abc;"), "{table_css}");
+        let cell_css = hint_css_for(&doc, cell).expect("cell hints");
+        assert!(cell_css.contains("padding:7px;"), "{cell_css}");
+        assert!(!hint_css_for(&doc, bad_color)
+            .unwrap_or_default()
+            .contains("background-color:"));
+    }
+
+    #[test]
+    fn form_and_link_states_for_readwrite_validity_and_options() {
+        let mut doc = Document::new();
+        let body = create(&mut doc, "body", &[]);
+        doc.append_child(doc.root(), body);
+        let text_input = create(&mut doc, "input", &[]);
+        let textarea = create(&mut doc, "textarea", &[]);
+        let checkbox = create(&mut doc, "input", &[("type", "checkbox")]);
+        let radio = create(&mut doc, "input", &[("type", "radio")]);
+        let range = create(&mut doc, "input", &[("type", "range")]);
+        let hidden = create(&mut doc, "input", &[("type", "hidden")]);
+        let file = create(&mut doc, "input", &[("type", "file")]);
+        let button = create(&mut doc, "input", &[("type", "button")]);
+        let submit = create(&mut doc, "input", &[("type", "submit")]);
+        let reset = create(&mut doc, "input", &[("type", "reset")]);
+        let image = create(&mut doc, "input", &[("type", "image")]);
+        let color = create(&mut doc, "input", &[("type", "color")]);
+        let req_checkbox = create(&mut doc, "input", &[("type", "checkbox"), ("required", "")]);
+        let req_checked = create(
+            &mut doc,
+            "input",
+            &[("type", "checkbox"), ("required", ""), ("checked", "")],
+        );
+        let req_radio = create(
+            &mut doc,
+            "input",
+            &[("type", "radio"), ("required", ""), ("checked", "")],
+        );
+        let select = create(&mut doc, "select", &[("required", "")]);
+        let opt1 = create(&mut doc, "option", &[("disabled", "")]);
+        let opt2 = create(&mut doc, "option", &[]);
+        doc.append_child(select, opt1);
+        doc.append_child(select, opt2);
+        let empty_select = create(&mut doc, "select", &[("required", "")]);
+        let svg = doc.create_element(LocalName::from("svg"), NamespaceId::Svg, None);
+        let svg_link = doc.create_element(LocalName::from("a"), NamespaceId::Svg, None);
+        doc.set_attr(
+            svg_link,
+            LocalName::from("href"),
+            NamespaceId::None,
+            None,
+            "/x",
+        );
+        doc.append_child(svg, svg_link);
+        for node in [
+            text_input,
+            textarea,
+            checkbox,
+            radio,
+            range,
+            hidden,
+            file,
+            button,
+            submit,
+            reset,
+            image,
+            color,
+            req_checkbox,
+            req_checked,
+            req_radio,
+            select,
+            empty_select,
+            svg,
+        ] {
+            doc.append_child(body, node);
+        }
+        let m = |node, selector| matches_selector(&doc, node, selector);
+        assert_eq!(m(text_input, ":read-write"), Ok(true));
+        assert_eq!(m(textarea, ":read-write"), Ok(true));
+        for node in [
+            checkbox, radio, range, hidden, file, button, submit, reset, image, color,
+        ] {
+            assert_eq!(m(node, ":read-write"), Ok(false));
+            assert_eq!(m(node, ":read-only"), Ok(true));
+        }
+        assert_eq!(m(req_checkbox, ":invalid"), Ok(true));
+        assert_eq!(m(req_checkbox, ":valid"), Ok(false));
+        assert_eq!(m(req_checked, ":valid"), Ok(true));
+        assert_eq!(m(req_checked, ":invalid"), Ok(false));
+        assert_eq!(m(req_radio, ":valid"), Ok(true));
+        assert_eq!(m(select, ":valid"), Ok(true));
+        assert_eq!(m(empty_select, ":invalid"), Ok(true));
+        assert_eq!(m(opt1, ":checked"), Ok(false));
+        assert_eq!(m(opt2, ":checked"), Ok(true));
+        assert_eq!(m(svg_link, ":link"), Ok(true));
+        assert_eq!(m(svg_link, ":any-link"), Ok(true));
     }
 }

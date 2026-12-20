@@ -89,12 +89,19 @@ impl<T> ChunkedArena<T> {
         );
         match previous {
             Slot::Occupied { value, generation } => {
-                let generation = generation.wrapping_add(1).max(1);
-                *slot = Slot::Vacant {
-                    next_free: free_head,
-                    generation,
+                let retired = generation == u8::MAX;
+                let next_generation = if retired {
+                    u8::MAX
+                } else {
+                    generation.saturating_add(1).max(1)
                 };
-                self.free_head = Some(index);
+                *slot = Slot::Vacant {
+                    next_free: if retired { None } else { free_head },
+                    generation: next_generation,
+                };
+                if !retired {
+                    self.free_head = Some(index);
+                }
                 self.live_count -= 1;
                 Some(value)
             }
@@ -311,6 +318,34 @@ mod tests {
         assert_eq!(reused, index);
         assert_eq!(arena.generation(reused), Some(2));
         assert_eq!(arena.get(reused), Some(&20));
+    }
+
+    #[test]
+    fn generation_retires_slot_at_max_instead_of_wrapping() {
+        let mut arena = ChunkedArena::<u32>::new();
+        let index = arena.alloc(0);
+        for generation in 1..=u8::MAX {
+            assert_eq!(arena.generation(index), Some(generation));
+            assert_eq!(
+                arena.free(index),
+                Some(u32::from(generation).saturating_sub(1))
+            );
+            if generation == u8::MAX {
+                let retired_generation = arena.generation(index);
+                assert_eq!(retired_generation, Some(u8::MAX));
+                let next = arena.alloc(999);
+                assert_ne!(next, index);
+                assert_eq!(arena.generation(index), Some(u8::MAX));
+                assert_eq!(arena.generation(next), Some(1));
+                assert_eq!(arena.get(index), None);
+                assert_eq!(arena.live_count(), 1);
+                return;
+            }
+            let reused = arena.alloc(u32::from(generation));
+            assert_eq!(reused, index);
+            assert_eq!(arena.generation(index), Some(generation + 1));
+        }
+        unreachable!("generation loop must retire the slot at 255");
     }
 
     #[test]
