@@ -1730,8 +1730,13 @@ dependencies = [
 name = "ks-layout"
 version = "0.0.1"
 dependencies = [
+ "app_units",
  "ks-dom",
  "ks-text",
+ "markup5ever",
+ "rustc-hash",
+ "smallvec",
+ "stylo",
 ]
 
 [[package]]
@@ -1740,6 +1745,10 @@ version = "0.0.1"
 dependencies = [
  "ks-dom",
  "ks-layout",
+ "ks-text",
+ "kurbo",
+ "rustc-hash",
+ "stylo",
 ]
 
 [[package]]

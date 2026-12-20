@@ -1,0 +1,546 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use crate::BoxId;
+use crate::geometry::{Direction, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize, WritingMode};
+
+/// Collapsed margin state: max positive plus min negative margin.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MarginStrut {
+    pub positive: f32,
+    pub negative: f32,
+}
+
+impl MarginStrut {
+    /// Fold one margin into the collapsed result.
+    pub fn append(&mut self, margin: f32) {
+        if margin >= 0.0 {
+            self.positive = self.positive.max(margin);
+        } else {
+            self.negative = self.negative.min(margin);
+        }
+    }
+    /// Fold another strut into this one.
+    pub fn combine(&mut self, other: Self) {
+        self.positive = self.positive.max(other.positive);
+        self.negative = self.negative.min(other.negative);
+    }
+    /// Return the collapsed margin value.
+    pub fn sum(self) -> f32 {
+        self.positive + self.negative
+    }
+    /// Return whether the strut has no margin.
+    pub fn is_empty(self) -> bool {
+        self.positive == 0.0 && self.negative == 0.0
+    }
+}
+
+/// Side of the block formatting context a float excludes inline space from.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum FloatBandSide {
+    Left,
+    Right,
+}
+
+/// Float exclusion rectangle in BFC-relative logical coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloatExclusion {
+    pub rect: LogicalRect,
+    pub side: FloatBandSide,
+}
+
+/// Float shelf tracker threaded down and returned up through layout.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExclusionSpace {
+    floats: Vec<FloatExclusion>,
+}
+
+impl ExclusionSpace {
+    /// Create an empty exclusion space.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Return whether no floats have been added.
+    pub fn is_empty(&self) -> bool {
+        self.floats.is_empty()
+    }
+    /// Return the number of tracked floats.
+    pub fn len(&self) -> usize {
+        self.floats.len()
+    }
+    /// Record one float exclusion.
+    pub fn add_float(&mut self, exclusion: FloatExclusion) {
+        self.floats.push(exclusion);
+    }
+    /// Return the free inline band across `[block_start, block_start + block_size)`.
+    pub fn available_band(
+        &self,
+        block_start: f32,
+        block_size: f32,
+        container_inline: f32,
+    ) -> (f32, f32) {
+        let container = container_inline.max(0.0);
+        let band_end = block_start + block_size;
+        let mut inline_start = 0.0f32;
+        let mut inline_end = container;
+        for exclusion in &self.floats {
+            if !overlaps_band(exclusion, block_start, band_end) {
+                continue;
+            }
+            match exclusion.side {
+                FloatBandSide::Left => {
+                    let edge = exclusion.rect.origin.inline + exclusion.rect.size.inline;
+                    inline_start = inline_start.max(edge);
+                }
+                FloatBandSide::Right => {
+                    inline_end = inline_end.min(exclusion.rect.origin.inline);
+                }
+            }
+        }
+        let start = inline_start.clamp(0.0, container);
+        let end = inline_end.clamp(0.0, container).max(start);
+        (start, end)
+    }
+    /// Find the lowest band at or below `min_block_start` that fits the box.
+    pub fn find_band_for_box(
+        &self,
+        min_block_start: f32,
+        needed_inline: f32,
+        needed_block: f32,
+        container_inline: f32,
+    ) -> (f32, f32, f32) {
+        let container = container_inline.max(0.0);
+        if needed_inline > container {
+            let offset = min_block_start.max(self.max_float_block_end());
+            return (offset, 0.0, container);
+        }
+        let mut offset = min_block_start;
+        loop {
+            let (inline_start, inline_end) =
+                self.available_band(offset, needed_block, container_inline);
+            if inline_end - inline_start >= needed_inline {
+                return (offset, inline_start, inline_end);
+            }
+            let next = self
+                .floats
+                .iter()
+                .map(|exclusion| exclusion.rect.origin.block + exclusion.rect.size.block)
+                .filter(|&end| end > offset)
+                .reduce(f32::min);
+            let Some(next_offset) = next else {
+                break;
+            };
+            offset = next_offset;
+        }
+        let offset = offset.max(self.max_float_block_end());
+        (offset, 0.0, container)
+    }
+    /// Return the block position after clearing the requested float sides.
+    pub fn clearance_offset(&self, clear_left: bool, clear_right: bool, current_block: f32) -> f32 {
+        let mut result = current_block;
+        for exclusion in &self.floats {
+            let cleared = match exclusion.side {
+                FloatBandSide::Left => clear_left,
+                FloatBandSide::Right => clear_right,
+            };
+            if cleared {
+                let end = exclusion.rect.origin.block + exclusion.rect.size.block;
+                result = result.max(end);
+            }
+        }
+        result
+    }
+    /// Return the greatest block end of all tracked floats.
+    pub fn max_float_block_end(&self) -> f32 {
+        self.floats
+            .iter()
+            .map(|exclusion| exclusion.rect.origin.block + exclusion.rect.size.block)
+            .fold(0.0, f32::max)
+    }
+    /// Return a deterministic fingerprint of all tracked floats.
+    pub fn fingerprint(&self) -> u64 {
+        let mut hasher = Fnv1a::new();
+        hasher.write_len(self.floats.len());
+        for exclusion in &self.floats {
+            hasher.write_byte(exclusion.side as u8);
+            hasher.write_rect(exclusion.rect);
+        }
+        hasher.finish()
+    }
+}
+
+fn overlaps_band(exclusion: &FloatExclusion, band_start: f32, band_end: f32) -> bool {
+    let rect = exclusion.rect;
+    rect.size.inline > 0.0
+        && rect.size.block > 0.0
+        && rect.origin.block < band_end
+        && rect.origin.block + rect.size.block > band_start
+}
+
+/// Parent grid track sizes propagated to a subgridded child.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SubgridTracks {
+    pub track_sizes: Vec<f32>,
+    pub gutter: f32,
+}
+
+/// Layout constraints, percentage basis, and propagation state for one box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConstraintSpace {
+    pub available: LogicalSize,
+    pub pct_inline: Option<f32>,
+    pub pct_block: Option<f32>,
+    pub fixed_inline: Option<f32>,
+    pub fixed_block: Option<f32>,
+    pub writing_mode: WritingMode,
+    pub direction: Direction,
+    pub is_new_bfc: bool,
+    pub quirks_mode: bool,
+    pub fragmentainer_block_size: Option<f32>,
+    pub fragmentainer_offset: f32,
+    pub subgrid_cols: Option<SubgridTracks>,
+    pub subgrid_rows: Option<SubgridTracks>,
+}
+
+impl ConstraintSpace {
+    /// Build the initial containing block constraint space for a viewport.
+    pub fn for_viewport(
+        width: f32,
+        height: f32,
+        writing_mode: WritingMode,
+        direction: Direction,
+        quirks_mode: bool,
+    ) -> Self {
+        let available = PhysicalSize { width, height }.to_logical(writing_mode);
+        Self {
+            available,
+            pct_inline: Some(available.inline),
+            pct_block: Some(available.block),
+            fixed_inline: Some(available.inline),
+            fixed_block: Some(available.block),
+            writing_mode,
+            direction,
+            is_new_bfc: true,
+            quirks_mode,
+            fragmentainer_block_size: None,
+            fragmentainer_offset: 0.0,
+            subgrid_cols: None,
+            subgrid_rows: None,
+        }
+    }
+    /// Hash these constraints and an exclusion fingerprint for layout caching.
+    pub fn cache_key(&self, exclusion_fingerprint: u64) -> u64 {
+        let mut hasher = Fnv1a::new();
+        hasher.write_f32(self.available.inline);
+        hasher.write_f32(self.available.block);
+        hasher.write_option_f32(self.pct_inline);
+        hasher.write_option_f32(self.pct_block);
+        hasher.write_option_f32(self.fixed_inline);
+        hasher.write_option_f32(self.fixed_block);
+        hasher.write_byte(self.writing_mode as u8);
+        hasher.write_byte(self.direction as u8);
+        hasher.write_bool(self.is_new_bfc);
+        hasher.write_bool(self.quirks_mode);
+        hasher.write_option_f32(self.fragmentainer_block_size);
+        hasher.write_f32(self.fragmentainer_offset);
+        hasher.write_subgrid(self.subgrid_cols.as_ref());
+        hasher.write_subgrid(self.subgrid_rows.as_ref());
+        hasher.write_u64(exclusion_fingerprint);
+        hasher.finish()
+    }
+}
+
+/// Static position of an out-of-flow box relative to its containing block.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OofStaticPosition {
+    pub inline_offset: f32,
+    pub block_offset: f32,
+    pub inline_cb_rect: Option<PhysicalRect>,
+}
+
+/// Out-of-flow box waiting for containing-block resolution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OofCandidate {
+    pub box_id: BoxId,
+    pub static_pos: OofStaticPosition,
+    pub is_fixed: bool,
+}
+
+fn canonical_f32_bits(value: f32) -> u64 {
+    if value == 0.0 {
+        return 0;
+    }
+    if value.is_nan() {
+        return u64::from(f32::NAN.to_bits());
+    }
+    u64::from(value.to_bits())
+}
+
+struct Fnv1a(u64);
+
+impl Fnv1a {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+    fn write_byte(&mut self, byte: u8) {
+        self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    fn write_u64(&mut self, value: u64) {
+        for byte in value.to_le_bytes() {
+            self.write_byte(byte);
+        }
+    }
+    fn write_len(&mut self, len: usize) {
+        self.write_u64(u64::try_from(len).unwrap_or(u64::MAX));
+    }
+    fn write_f32(&mut self, value: f32) {
+        self.write_u64(canonical_f32_bits(value));
+    }
+    fn write_bool(&mut self, value: bool) {
+        self.write_byte(u8::from(value));
+    }
+    fn write_option_f32(&mut self, value: Option<f32>) {
+        match value {
+            Some(value) => {
+                self.write_byte(1);
+                self.write_f32(value);
+            }
+            None => self.write_byte(0),
+        }
+    }
+    fn write_rect(&mut self, rect: LogicalRect) {
+        self.write_f32(rect.origin.inline);
+        self.write_f32(rect.origin.block);
+        self.write_f32(rect.size.inline);
+        self.write_f32(rect.size.block);
+    }
+    fn write_subgrid(&mut self, tracks: Option<&SubgridTracks>) {
+        let Some(tracks) = tracks else {
+            self.write_byte(0);
+            return;
+        };
+        self.write_byte(1);
+        self.write_len(tracks.track_sizes.len());
+        for &size in &tracks.track_sizes {
+            self.write_f32(size);
+        }
+        self.write_f32(tracks.gutter);
+    }
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, MarginStrut, OofCandidate,
+        OofStaticPosition, SubgridTracks,
+    };
+    use crate::BoxId;
+    use crate::geometry::{Direction, LogicalPoint, LogicalRect, LogicalSize, WritingMode};
+
+    fn rect(inline: f32, block: f32, inline_size: f32, block_size: f32) -> LogicalRect {
+        LogicalRect {
+            origin: LogicalPoint { inline, block },
+            size: LogicalSize {
+                inline: inline_size,
+                block: block_size,
+            },
+        }
+    }
+
+    fn exclusion(
+        inline: f32,
+        block: f32,
+        inline_size: f32,
+        block_size: f32,
+        side: FloatBandSide,
+    ) -> FloatExclusion {
+        let rect = rect(inline, block, inline_size, block_size);
+        FloatExclusion { rect, side }
+    }
+
+    fn viewport(width: f32, height: f32) -> ConstraintSpace {
+        let mode = WritingMode::HorizontalTb;
+        ConstraintSpace::for_viewport(width, height, mode, Direction::Ltr, false)
+    }
+
+    fn assert_strut(strut: MarginStrut, expected: (f32, f32, f32)) {
+        assert_eq!((strut.positive, strut.negative, strut.sum()), expected);
+    }
+
+    fn assert_band(actual: (f32, f32, f32), expected: (f32, f32, f32)) {
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn margin_strut_collapses_positive_only() {
+        let mut strut = MarginStrut::default();
+        strut.append(10.0);
+        strut.append(25.0);
+        strut.append(15.0);
+        assert_strut(strut, (25.0, 0.0, 25.0));
+        assert!(!strut.is_empty());
+    }
+
+    #[test]
+    fn margin_strut_collapses_negative_only() {
+        let mut strut = MarginStrut::default();
+        strut.append(-10.0);
+        strut.append(-30.0);
+        strut.append(-20.0);
+        assert_strut(strut, (0.0, -30.0, -30.0));
+        assert!(!strut.is_empty());
+    }
+
+    #[test]
+    fn margin_strut_collapses_mixed_and_combines() {
+        let mut strut = MarginStrut::default();
+        strut.append(20.0);
+        strut.append(-8.0);
+        strut.append(12.0);
+        strut.append(-15.0);
+        assert_strut(strut, (20.0, -15.0, 5.0));
+        strut.combine(MarginStrut {
+            positive: 30.0,
+            negative: -4.0,
+        });
+        assert_strut(strut, (30.0, -15.0, 15.0));
+        let empty = MarginStrut::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.sum(), 0.0);
+    }
+
+    #[test]
+    fn exclusion_space_narrows_band_and_stacks_below_floats() {
+        let mut space = ExclusionSpace::new();
+        assert!(space.is_empty());
+        assert_eq!(space.len(), 0);
+        space.add_float(exclusion(0.0, 0.0, 40.0, 50.0, FloatBandSide::Left));
+        space.add_float(exclusion(260.0, 10.0, 40.0, 60.0, FloatBandSide::Right));
+        assert_eq!(space.len(), 2);
+        assert!(!space.is_empty());
+        assert_eq!(space.available_band(0.0, 40.0, 300.0), (40.0, 260.0));
+        assert_eq!(space.available_band(80.0, 20.0, 300.0), (0.0, 300.0));
+
+        let mut left = ExclusionSpace::new();
+        left.add_float(exclusion(0.0, 0.0, 100.0, 30.0, FloatBandSide::Left));
+        let band = left.find_band_for_box(0.0, 250.0, 20.0, 300.0);
+        assert_band(band, (30.0, 0.0, 300.0));
+
+        let mut stacked = ExclusionSpace::new();
+        stacked.add_float(exclusion(0.0, 0.0, 100.0, 30.0, FloatBandSide::Left));
+        stacked.add_float(exclusion(200.0, 0.0, 100.0, 50.0, FloatBandSide::Right));
+        let band = stacked.find_band_for_box(0.0, 250.0, 20.0, 300.0);
+        assert_band(band, (50.0, 0.0, 300.0));
+    }
+
+    #[test]
+    fn exclusion_space_moves_oversized_box_past_floats() {
+        let mut space = ExclusionSpace::new();
+        space.add_float(exclusion(0.0, 10.0, 80.0, 40.0, FloatBandSide::Left));
+        space.add_float(exclusion(150.0, 0.0, 50.0, 70.0, FloatBandSide::Right));
+        let band = space.find_band_for_box(0.0, 400.0, 20.0, 300.0);
+        assert_band(band, (70.0, 0.0, 300.0));
+        assert_eq!(space.max_float_block_end(), 70.0);
+    }
+
+    #[test]
+    fn exclusion_space_clearance_and_fingerprint() {
+        let mut space = ExclusionSpace::new();
+        let empty_fp = space.fingerprint();
+        space.add_float(exclusion(0.0, 0.0, 80.0, 30.0, FloatBandSide::Left));
+        let one_float_fp = space.fingerprint();
+        space.add_float(exclusion(220.0, 0.0, 80.0, 50.0, FloatBandSide::Right));
+        assert_ne!(empty_fp, one_float_fp);
+        assert_ne!(one_float_fp, space.fingerprint());
+        assert_eq!(space.fingerprint(), space.clone().fingerprint());
+        assert_eq!(space.max_float_block_end(), 50.0);
+        assert_eq!(space.clearance_offset(true, false, 10.0), 30.0);
+        assert_eq!(space.clearance_offset(false, true, 10.0), 50.0);
+        assert_eq!(space.clearance_offset(true, true, 10.0), 50.0);
+        assert_eq!(space.clearance_offset(false, false, 10.0), 10.0);
+        assert_eq!(space.clearance_offset(true, true, 80.0), 80.0);
+        assert_eq!(ExclusionSpace::new().max_float_block_end(), 0.0);
+    }
+
+    #[test]
+    fn constraint_space_for_viewport_sets_logical_axes() {
+        let horizontal = viewport(800.0, 600.0);
+        assert_eq!(horizontal.available.inline, 800.0);
+        assert_eq!(horizontal.available.block, 600.0);
+        assert_eq!(horizontal.pct_inline, Some(800.0));
+        assert_eq!(horizontal.pct_block, Some(600.0));
+        assert_eq!(horizontal.fixed_inline, Some(800.0));
+        assert_eq!(horizontal.fixed_block, Some(600.0));
+        assert!(horizontal.is_new_bfc);
+        assert!(!horizontal.quirks_mode);
+
+        let vertical = ConstraintSpace::for_viewport(
+            800.0,
+            600.0,
+            WritingMode::VerticalRl,
+            Direction::Rtl,
+            true,
+        );
+        assert_eq!(vertical.available.inline, 600.0);
+        assert_eq!(vertical.available.block, 800.0);
+        assert_eq!(vertical.writing_mode, WritingMode::VerticalRl);
+        assert_eq!(vertical.direction, Direction::Rtl);
+        assert!(vertical.quirks_mode);
+    }
+
+    #[test]
+    fn constraint_space_cache_key_is_deterministic_and_sensitive() {
+        let base = viewport(800.0, 600.0);
+        assert_eq!(base.cache_key(7), base.cache_key(7));
+        assert_eq!(base.cache_key(7), base.clone().cache_key(7));
+        assert_ne!(base.cache_key(7), base.cache_key(8));
+        assert_ne!(base.cache_key(0), viewport(1024.0, 600.0).cache_key(0));
+
+        let mut vertical = base.clone();
+        vertical.writing_mode = WritingMode::VerticalRl;
+        assert_ne!(base.cache_key(0), vertical.cache_key(0));
+
+        let mut rtl = base.clone();
+        rtl.direction = Direction::Rtl;
+        assert_ne!(base.cache_key(0), rtl.cache_key(0));
+
+        let mut quirks = base.clone();
+        quirks.quirks_mode = true;
+        assert_ne!(base.cache_key(0), quirks.cache_key(0));
+
+        let mut subgrid = base.clone();
+        subgrid.subgrid_cols = Some(SubgridTracks {
+            track_sizes: vec![100.0, 50.0],
+            gutter: 10.0,
+        });
+        assert_ne!(base.cache_key(0), subgrid.cache_key(0));
+
+        let mut fragmentainer = base.clone();
+        fragmentainer.fragmentainer_block_size = Some(400.0);
+        fragmentainer.fragmentainer_offset = 20.0;
+        assert_ne!(base.cache_key(0), fragmentainer.cache_key(0));
+    }
+
+    #[test]
+    fn oof_types_preserve_static_position_and_fixed_flag() {
+        let box_id = BoxId::from_index(2).expect("index maps to a box id");
+        let static_pos = OofStaticPosition {
+            inline_offset: 12.0,
+            block_offset: 34.0,
+            inline_cb_rect: None,
+        };
+        let candidate = OofCandidate {
+            box_id,
+            static_pos,
+            is_fixed: true,
+        };
+        assert_eq!(candidate.box_id, box_id);
+        assert_eq!(candidate.static_pos, static_pos);
+        assert!(candidate.is_fixed);
+        assert!(OofStaticPosition::default().inline_cb_rect.is_none());
+    }
+}
