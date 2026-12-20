@@ -113,6 +113,7 @@ mod inner {
         let width_definite = space.used_inline.is_some() || bound_content(style.width, Some(basis), pb_inline, style.box_sizing).is_some();
         let min_w = bound_content(style.min_width, Some(basis), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
         let max_w = bound_content(style.max_width, Some(basis), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w);
+        let mut ratio_derived_block = None;
         if let Some(ratio) = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0) {
             if let Some(block_size) = explicit_content {
                 if !width_definite {
@@ -121,6 +122,7 @@ mod inner {
                 }
             } else {
                 let derived = if vertical { content_inline * ratio } else { content_inline / ratio };
+                ratio_derived_block = Some(derived);
                 explicit_content = Some(derived.max(min_h).min(max_h).max(0.0));
             }
         }
@@ -199,9 +201,15 @@ mod inner {
             let auto = if collapse_bottom_allowed { cursor.max(0.0) } else { (cursor + pending.sum()).max(0.0) };
             (auto, top, bottom)
         };
-        let mut content_block = explicit_content.unwrap_or_else(|| {
-            if establishes { auto_content.max(exclusions.max_float_block_end()) } else { auto_content }
-        });
+        let auto_min = if establishes { auto_content.max(exclusions.max_float_block_end()) } else { auto_content };
+        let mut content_block = if style.height.is_auto() {
+            ratio_derived_block.map_or_else(
+                || explicit_content.unwrap_or(auto_min),
+                |derived| derived.max(auto_min),
+            )
+        } else {
+            explicit_content.unwrap_or(auto_min)
+        };
         content_block = content_block.max(min_h).min(max_h).max(0.0);
         let border_block = content_block + pb_block;
         let intrinsic = finalize_intrinsic(style, basis, pb_inline, intrinsic);
@@ -289,6 +297,7 @@ mod inner {
 
         fn child_space(&self) -> ConstraintSpace {
             let mut space = self.space.clone();
+            space.direction = self.direction;
             space.available.inline = self.content_inline;
             if let Some(block) = self.definite_content_block { space.available.block = block; }
             space.pct_inline = Some(self.content_inline);
@@ -410,7 +419,7 @@ mod inner {
                     (Some(l), Some(r)) => (l, r),
                     _ => {
                         let free = self.content_inline - border_rect.width - left.unwrap_or(0.0) - right.unwrap_or(0.0);
-                        solve_auto_margins(left, right, free, style.direction)
+                        solve_auto_margins(left, right, free, self.direction)
                     }
                 };
                 margin = PhysicalEdges { top, right: mr, bottom, left: ml };
@@ -584,7 +593,7 @@ mod inner {
     }
 
     fn is_oof(style: &BoxStyle) -> bool { matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) }
-    fn clips_overflow(style: &BoxStyle) -> bool { style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible }
+    fn clips_overflow(style: &BoxStyle) -> bool { style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible || style.clips_paint_contain() }
     fn inline_basis(space: &ConstraintSpace) -> f32 { space.pct_inline.unwrap_or(space.available.inline).max(0.0) }
     fn height_basis(space: &ConstraintSpace) -> Option<f32> { if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { space.pct_block } }
 
@@ -622,7 +631,7 @@ mod inner {
         };
         let content = explicit.max(min).min(max).max(0.0);
         let free = basis - (content + pb_inline) - left.unwrap_or(0.0) - right.unwrap_or(0.0);
-        let (margin_left, margin_right) = solve_auto_margins(left, right, free, style.direction);
+        let (margin_left, margin_right) = solve_auto_margins(left, right, free, space.direction);
         InlinePlan { content, margin_left, margin_right }
     }
 
@@ -1084,6 +1093,72 @@ mod inner {
             let fragment = find(&result.fragments, result.root, float);
             close(fragment.border_rect.y, 0.0);
             close(fragment.border_rect.x, 12.0);
+        }
+
+        #[test]
+        fn aspect_ratio_auto_height_grows_to_content_before_bounds() {
+            let mut tree = BoxTree::new();
+            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
+            let child = alloc(&mut tree, Some(root), BoxKind::Block, style! { width: p(10.0), aspect_ratio: Some(2.0) });
+            alloc(&mut tree, Some(child), BoxKind::Block, style! { height: p(40.0) });
+            let result = run(&tree, root, &viewport());
+            rect(find(&result.fragments, result.root, child), 0.0, 0.0, 10.0, 40.0);
+
+            let mut tree = BoxTree::new();
+            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
+            let child = alloc(&mut tree, Some(root), BoxKind::Block, style! {
+                width: p(10.0), aspect_ratio: Some(2.0), max_height: p(20.0)
+            });
+            alloc(&mut tree, Some(child), BoxKind::Block, style! { height: p(40.0) });
+            let result = run(&tree, root, &viewport());
+            rect(find(&result.fragments, result.root, child), 0.0, 0.0, 10.0, 20.0);
+        }
+
+        #[test]
+        fn block_width_and_margins_use_containing_block_direction() {
+            let mut tree = BoxTree::new();
+            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(300.0) });
+            let child = alloc(&mut tree, Some(root), BoxKind::Block, style! {
+                width: p(200.0), height: p(10.0), direction: Direction::Rtl,
+                margin: [p(0.0); 4]
+            });
+            let result = run(&tree, root, &viewport());
+            rect(find(&result.fragments, result.root, child), 0.0, 0.0, 200.0, 10.0);
+
+            let mut tree = BoxTree::new();
+            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(300.0) });
+            let mid = alloc(&mut tree, Some(root), BoxKind::Block, style! {
+                width: p(300.0), height: p(10.0), direction: Direction::Rtl,
+                margin: [p(0.0); 4]
+            });
+            let leaf = alloc(&mut tree, Some(mid), BoxKind::Block, style! {
+                width: p(200.0), height: p(10.0), margin: [p(0.0); 4]
+            });
+            let result = run(&tree, root, &viewport());
+            rect(find(&result.fragments, result.root, leaf), 100.0, 0.0, 200.0, 10.0);
+        }
+
+        #[test]
+        fn replaced_auto_margin_overflow_uses_containing_block_direction() {
+            let mut tree = BoxTree::new();
+            let root = alloc(&mut tree, None, BoxKind::Block, style! {
+                width: p(200.0), direction: Direction::Rtl
+            });
+            let child = alloc(&mut tree, Some(root), BoxKind::Replaced, style! {
+                width: p(250.0), height: p(20.0), margin: [LengthPctAuto::Auto; 4]
+            });
+            let result = run(&tree, root, &viewport());
+            rect(find(&result.fragments, result.root, child), -50.0, 0.0, 250.0, 20.0);
+        }
+
+        #[test]
+        fn block_clips_paint_contain_sets_clips_overflow() {
+            let mut tree = BoxTree::new();
+            let root = alloc(&mut tree, None, BoxKind::Block, style! {
+                width: p(200.0), flags: crate::style_extract::FLAG_CLIPS_PAINT_CONTAIN
+            });
+            let result = run(&tree, root, &viewport());
+            assert!(find(&result.fragments, result.root, root).clips_overflow());
         }
     }
 }

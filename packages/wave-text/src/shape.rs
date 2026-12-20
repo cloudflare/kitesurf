@@ -14,6 +14,7 @@ use harfrust::{
 };
 use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory};
 use icu_properties::{CodePointMapData, CodePointSetData};
+use linebender_resource_handle::Blob;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -159,6 +160,8 @@ pub struct ShapeRunParams<'a> {
     pub font_id: u32,
     pub font_generation: u32,
     pub font_bytes: &'a [u8],
+    /// Shared font blob that avoids copying `font_bytes` per face.
+    pub font_blob: Option<&'a Blob<u8>>,
     pub face_index: u32,
     pub font_size_px: f32,
     pub text: &'a str,
@@ -186,6 +189,11 @@ struct WordShapeEntry {
     variation_key: u64,
 }
 const _: () = assert!(size_of::<WordShapeEntry>() <= 40);
+
+#[inline]
+fn has_font_data(params: &ShapeRunParams<'_>) -> bool {
+    !params.font_bytes.is_empty() || params.font_blob.is_some()
+}
 
 #[inline]
 fn word_shape_flags(params: &ShapeRunParams<'_>) -> u8 {
@@ -556,7 +564,7 @@ impl Shaper {
         known_single_word: bool,
         scratch: &mut ShapedBuffer,
     ) -> (f32, f32) {
-        if params.font_bytes.is_empty() {
+        if !has_font_data(&params) {
             return measure_fallback_advance(&params, trim_local_offset);
         }
         let Some((key, variation)) = self.cache_entry_params(&params, known_single_word) else {
@@ -716,7 +724,14 @@ impl Shaper {
                 self.base_font_cache.clear();
                 self.font_cache.clear();
             }
-            let entry = match Font::new(params.font_bytes.to_vec(), params.face_index) {
+            let source: harfrust::font::Source = match params.font_blob {
+                Some(blob) => {
+                    let (data, _) = blob.clone().into_raw_parts();
+                    harfrust::font::Blob::Shared(data).into()
+                }
+                None => params.font_bytes.to_vec().into(),
+            };
+            let entry = match Font::new(source, params.face_index) {
                 Some(font) => {
                     let axes = font.axes();
                     let has_wght = axes.get_by_tag(WGHT_TAG).is_some();
@@ -741,7 +756,7 @@ impl Shaper {
     }
 
     fn variation_key(&mut self, params: &ShapeRunParams<'_>) -> u64 {
-        if params.font_bytes.is_empty() {
+        if !has_font_data(params) {
             return 0;
         }
         let entry = self.base_font_for(params);
@@ -750,7 +765,7 @@ impl Shaper {
     }
 
     fn shape_unit_glyphs(&mut self, params: &ShapeRunParams<'_>, out: &mut ShapedBuffer) -> f32 {
-        if params.font_bytes.is_empty() {
+        if !has_font_data(params) {
             return shape_fallback_units(params, out);
         }
         let base_key = (params.font_id, params.font_generation, params.face_index);
@@ -1246,10 +1261,12 @@ mod tests {
         build_unit_glyph, contains_whitespace, ShapedBuffer, ShapedGlyph, ShapeRunOptions,
         ShapeRunParams, Shaper,
     };
+    use crate::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFamily};
     use harfrust::{
         shape, Buffer, Direction, Font, GlyphInfo, GlyphPosition, ShapeOptions, ShapePlan,
         ShaperFont,
     };
+    use linebender_resource_handle::Blob;
     use std::mem::size_of;
 
     fn params<'a>(text: &'a str) -> ShapeRunParams<'a> {
@@ -1257,6 +1274,7 @@ mod tests {
             font_id: 1,
             font_generation: 1,
             font_bytes: &[],
+            font_blob: None,
             face_index: 0,
             font_size_px: 10.0,
             text,
@@ -1934,6 +1952,80 @@ mod tests {
         shaper.release_scratch();
         assert!(shaper.font_cache.is_empty());
         assert!(shaper.base_font_cache.is_empty());
+    }
+
+    #[test]
+    fn shared_font_blob_is_not_copied_per_face() {
+        let Some(mut font_bytes) = real_font_bytes("Arimo.ttf") else {
+            return;
+        };
+        font_bytes.resize(8 * 1024 * 1024, 0);
+        let blob = Blob::from(font_bytes);
+        let mut shaper = Shaper::new();
+        let base_strong = blob.strong_count();
+        for face in 0..16u32 {
+            let mut p = params("abc");
+            p.font_id = 100 + face;
+            p.font_size_px = 16.0;
+            p.font_bytes = blob.data();
+            p.font_blob = Some(&blob);
+            let out = shape_one(&mut shaper, p);
+            assert_eq!(out.glyphs.len(), 3);
+            assert!(out.total_advance() > 0.0);
+        }
+        assert_eq!(shaper.base_font_cache.len(), 16);
+        assert!(shaper
+            .base_font_cache
+            .values()
+            .all(|entry| entry.font.is_some()));
+        assert!(blob.strong_count() >= base_strong + 16);
+    }
+
+    #[test]
+    fn resolved_weight_clamps_variable_axis_and_shaping() {
+        let Some(bytes) = real_font_bytes("InterVariable.ttf") else {
+            return;
+        };
+        let mut registry = FontRegistry::new();
+        registry
+            .register_font_with_descriptors(
+                bytes,
+                FontFaceDescriptors {
+                    family: Some("Inter".into()),
+                    weight_min: Some(600.0),
+                    weight_max: Some(900.0),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("variable font registers");
+        let resolved = registry
+            .resolve_detailed(
+                &["Inter"],
+                GenericFamily::SansSerif,
+                400.0,
+                FontStyle::Normal,
+                100.0,
+                Some('a'),
+            )
+            .expect("font resolves");
+        assert_eq!(resolved.weight, 600.0);
+        let (blob, face_index) = registry.font_blob(resolved.id).expect("font blob");
+        let mut clamped = params("Hamburgefonstiv");
+        clamped.font_id = resolved.id.index() + 1;
+        clamped.font_bytes = blob.data();
+        clamped.face_index = face_index;
+        clamped.font_size_px = 16.0;
+        clamped.options.weight = resolved.weight;
+        let mut shaper = Shaper::new();
+        let clamped_out = shape_one(&mut shaper, clamped);
+        let mut explicit = clamped;
+        explicit.options.weight = 600.0;
+        let explicit_out = shape_one(&mut shaper, explicit);
+        let mut unclamped = clamped;
+        unclamped.options.weight = 400.0;
+        let unclamped_out = shape_one(&mut shaper, unclamped);
+        assert_eq!(clamped_out, explicit_out);
+        assert_ne!(clamped_out.total_advance(), unclamped_out.total_advance());
     }
 
     #[test]

@@ -68,7 +68,7 @@ impl<'a> LayoutCtx<'a> {
             cache_hits: 0,
             cache_misses: 0,
             oof_candidates: Vec::new(),
-            inline_scratch: Some(Box::default()),
+            inline_scratch: None,
             flag_scratch: Vec::new(),
             flex_scratch_pool: Vec::new(),
         }
@@ -146,7 +146,8 @@ impl<'a> LayoutCtx<'a> {
             .map_or((None, StyleId::default()), |b| (b.node_id, b.style_id));
         let exclusions_before = exclusions.len();
         let exclusions_empty = exclusions_before == 0;
-        let cache_hash = space.layout_cache_hash();
+        let style_hash = self.boxes.style_hash(style_id);
+        let cache_hash = combine_cache_hash(space.layout_cache_hash(), style_hash);
         let style_changed =
             self.cache_enabled && self.box_style_changed(box_id, node_id, style_id, cache_hash);
         let invalidate_descendants = self.invalidate_descendant_cache || style_changed;
@@ -321,8 +322,8 @@ impl<'a> LayoutCtx<'a> {
     ) -> Option<FragmentId> {
         let reuse = entry.prev_frag_id.is_some_and(|prev_id| {
             let evicted_in_band = entry.flags & CACHE_FLAG_EVICTED != 0
-                && space.abs_block_y >= space.keep_inline_band.0
-                && space.abs_block_y <= space.keep_inline_band.1;
+                && space.abs_block_y <= space.keep_inline_band.1
+                && space.abs_block_y + entry.height >= space.keep_inline_band.0;
             prev.get(prev_id).is_some()
                 && !evicted_in_band
                 && entry.flags & CACHE_FLAG_UNRESOLVED_OOF == 0
@@ -568,6 +569,15 @@ impl<'a> LayoutCtx<'a> {
         }
         self.fragments.root()
     }
+}
+
+fn combine_cache_hash(constraint_hash: u64, style_hash: u64) -> u64 {
+    let mut hash = constraint_hash ^ style_hash.rotate_left(32);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51afd7ed558ccd);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xc4ceb9fe1a85ec53);
+    hash ^ (hash >> 33)
 }
 
 fn overflow_establishes_bfc(mode: OverflowMode) -> bool {

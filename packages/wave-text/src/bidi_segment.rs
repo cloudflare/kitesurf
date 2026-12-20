@@ -220,7 +220,7 @@ fn is_ascii_whitespace_byte(byte: u8) -> bool {
 
 #[inline]
 fn find_next_ascii_break_byte(bytes: &[u8], start: usize) -> usize {
-    find_next_of_six::<b' ', b'\t', b'\n', b'\r', b'-', b'?'>(bytes, start)
+    find_next_of(bytes, start, *b" \t\n\r-?([{<")
 }
 
 /// Find the first whitespace byte that is not a lone space inside a word.
@@ -308,17 +308,7 @@ fn scan_collapse_point(bytes: &[u8], start: usize) -> usize {
 }
 
 #[inline]
-fn find_next_of_six<
-    const N0: u8,
-    const N1: u8,
-    const N2: u8,
-    const N3: u8,
-    const N4: u8,
-    const N5: u8,
->(
-    bytes: &[u8],
-    start: usize,
-) -> usize {
+fn find_next_of<const N: usize>(bytes: &[u8], start: usize, needles: [u8; N]) -> usize {
     let len = bytes.len();
     if start >= len {
         return len;
@@ -332,12 +322,10 @@ fn find_next_of_six<
             let low = u64::from_le_bytes(chunk[..8].try_into().unwrap());
             let high = u64::from_le_bytes(chunk[8..].try_into().unwrap());
             let value = u64x2(low, high);
-            let mask = u8x16_eq(value, u8x16_splat(N0));
-            let mask = v128_or(mask, u8x16_eq(value, u8x16_splat(N1)));
-            let mask = v128_or(mask, u8x16_eq(value, u8x16_splat(N2)));
-            let mask = v128_or(mask, u8x16_eq(value, u8x16_splat(N3)));
-            let mask = v128_or(mask, u8x16_eq(value, u8x16_splat(N4)));
-            let mask = v128_or(mask, u8x16_eq(value, u8x16_splat(N5)));
+            let mut mask = u8x16_splat(0);
+            for &needle in &needles {
+                mask = v128_or(mask, u8x16_eq(value, u8x16_splat(needle)));
+            }
             let bits = u8x16_bitmask(mask);
             if bits != 0 {
                 return start + offset + bits.trailing_zeros() as usize;
@@ -346,8 +334,7 @@ fn find_next_of_six<
         }
         let mut pos = start + offset;
         while pos < len {
-            let b = bytes[pos];
-            if b == N0 || b == N1 || b == N2 || b == N3 || b == N4 || b == N5 {
+            if needles.contains(&bytes[pos]) {
                 return pos;
             }
             pos += 1;
@@ -358,22 +345,15 @@ fn find_next_of_six<
     {
         const LOW_BITS: u64 = 0x0101_0101_0101_0101;
         const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-        let s0 = u64::from(N0) * LOW_BITS;
-        let s1 = u64::from(N1) * LOW_BITS;
-        let s2 = u64::from(N2) * LOW_BITS;
-        let s3 = u64::from(N3) * LOW_BITS;
-        let s4 = u64::from(N4) * LOW_BITS;
-        let s5 = u64::from(N5) * LOW_BITS;
+        let scaled = needles.map(|needle| u64::from(needle) * LOW_BITS);
         let zero_mask = |word: u64| word.wrapping_sub(LOW_BITS) & !word & HIGH_BITS;
         let mut offset = 0usize;
         for chunk in rest.as_chunks::<8>().0 {
             let word = u64::from_le_bytes(*chunk);
-            let mask = zero_mask(word ^ s0)
-                | zero_mask(word ^ s1)
-                | zero_mask(word ^ s2)
-                | zero_mask(word ^ s3)
-                | zero_mask(word ^ s4)
-                | zero_mask(word ^ s5);
+            let mut mask = 0u64;
+            for &scale in &scaled {
+                mask |= zero_mask(word ^ scale);
+            }
             if mask != 0 {
                 return start + offset + (mask.trailing_zeros() / 8) as usize;
             }
@@ -381,8 +361,7 @@ fn find_next_of_six<
         }
         let mut pos = start + offset;
         while pos < len {
-            let b = bytes[pos];
-            if b == N0 || b == N1 || b == N2 || b == N3 || b == N4 || b == N5 {
+            if needles.contains(&bytes[pos]) {
                 return pos;
             }
             pos += 1;
@@ -1074,7 +1053,7 @@ fn ascii_line_breaks_configured(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
                     i += 1;
                 }
                 if i + 1 < len {
-                    out.push(BreakOpportunity::new(saturating_u32(i + 1), true));
+                    push_break(out, i + 1, true);
                 }
                 i += 1;
             }
@@ -1083,13 +1062,13 @@ fn ascii_line_breaks_configured(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
                     i += 1;
                 }
                 if i + 1 < len && bytes[i + 1] != b'\n' && bytes[i + 1] != b'\r' {
-                    out.push(BreakOpportunity::new(saturating_u32(i + 1), false));
+                    push_break(out, i + 1, false);
                 }
                 i += 1;
             }
             b'-' => {
                 if i + 1 < len && allows_break_after_hyphen(bytes[i + 1]) {
-                    out.push(BreakOpportunity::new(saturating_u32(i + 1), false));
+                    push_break(out, i + 1, false);
                 }
                 i += 1;
             }
@@ -1098,7 +1077,13 @@ fn ascii_line_breaks_configured(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
                     && !is_ascii_whitespace_byte(bytes[i + 1])
                     && !forbids_break_after_question(bytes[i + 1])
                 {
-                    out.push(BreakOpportunity::new(saturating_u32(i + 1), false));
+                    push_break(out, i + 1, false);
+                }
+                i += 1;
+            }
+            b'(' | b'[' | b'{' | b'<' => {
+                if i > 0 && allows_break_before_opening(bytes[i - 1]) {
+                    push_break(out, i, false);
                 }
                 i += 1;
             }
@@ -1108,12 +1093,67 @@ fn ascii_line_breaks_configured(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
     }
 }
 
+fn push_break(out: &mut Vec<BreakOpportunity>, offset: usize, mandatory: bool) {
+    let offset = saturating_u32(offset);
+    if let Some(last) = out.last_mut() {
+        if last.byte_offset == offset {
+            last.mandatory |= mandatory;
+            return;
+        }
+    }
+    out.push(BreakOpportunity::new(offset, mandatory));
+}
+
 fn allows_break_after_hyphen(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
             byte,
-            b'-' | b'(' | b'[' | b'{' | b'"' | b'\'' | b'+' | b'=' | b'*'
+            b'-' | b'('
+                | b'['
+                | b'{'
+                | b'"'
+                | b'\''
+                | b'+'
+                | b'='
+                | b'*'
+                | b'<'
+                | b'>'
+                | b'&'
+                | b'%'
+                | b'#'
+                | b'@'
+                | b'_'
+                | b'~'
+                | b'|'
+                | b'`'
+                | b'\\'
+                | b'^'
         )
+}
+
+fn allows_break_before_opening(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'!' | b'#'
+            | b'%'
+            | b'&'
+            | b')'
+            | b'*'
+            | b'+'
+            | b','
+            | b'-'
+            | b'.'
+            | b':'
+            | b';'
+            | b'='
+            | b'>'
+            | b'?'
+            | b'\\'
+            | b']'
+            | b'|'
+            | b'}'
+            | b'~'
+    )
 }
 
 fn forbids_break_after_question(byte: u8) -> bool {
@@ -1580,7 +1620,7 @@ mod tests {
     #[test]
     fn scanner_helpers_match_scalar_reference_at_boundaries() {
         let lengths = [0usize, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33];
-        let brk = *b" \t\n\r-?";
+        let brk = *b" \t\n\r-?([{<";
         for len in lengths {
             let mut bytes = vec![b'a'; len];
             for start in 0..=len {
@@ -1596,7 +1636,7 @@ mod tests {
                 );
             }
             for pos in 0..len {
-                for &needle in b" \t\n\r-" {
+                for &needle in b" \t\n\r-?([{<" {
                     bytes[pos] = needle;
                     for start in 0..=len {
                         assert_eq!(
@@ -1770,7 +1810,7 @@ mod tests {
 
     #[test]
     fn collapse_and_ascii_breaks_match_scalar_reference_at_boundaries() {
-        let pattern = "a b\tc\nd\r\n  e- f  g-h i \t j\nklmno pqrst";
+        let pattern = "a b\tc\nd\r\n  e-(f<g+h.i,j:k;l=m>n?o[p\\q]r|s}t~u  v-&w->x-<y-|z-<";
         assert!(pattern.len() > 33);
         let modes = [
             WhiteSpaceMode::Normal,
@@ -1816,7 +1856,7 @@ mod tests {
         let lengths = [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33];
         for len in lengths {
             for pos in 0..len {
-                for &needle in b" \t\n\r-" {
+                for &needle in b" \t\n\r-?([{<" {
                     let mut bytes = vec![b'a'; len];
                     bytes[pos] = needle;
                     let input = std::str::from_utf8(&bytes).expect("ascii probe");
@@ -1845,6 +1885,16 @@ mod tests {
         !text.is_empty() && text.chars().all(super::is_bidi_control)
     }
 
+    fn push_expected(out: &mut Vec<BreakOpportunity>, offset: u32, mandatory: bool) {
+        if let Some(last) = out.last_mut() {
+            if last.byte_offset == offset {
+                last.mandatory |= mandatory;
+                return;
+            }
+        }
+        out.push(br(offset, mandatory));
+    }
+
     fn scalar_ascii_line_breaks(bytes: &[u8]) -> Vec<BreakOpportunity> {
         let len = bytes.len();
         let mut out = Vec::new();
@@ -1857,7 +1907,7 @@ mod tests {
                         i += 1;
                     }
                     if i + 1 < len {
-                        out.push(br((i + 1) as u32, true));
+                        push_expected(&mut out, (i + 1) as u32, true);
                     }
                     i += 1;
                 }
@@ -1866,7 +1916,7 @@ mod tests {
                         i += 1;
                     }
                     if i + 1 < len && bytes[i + 1] != b'\n' && bytes[i + 1] != b'\r' {
-                        out.push(br((i + 1) as u32, false));
+                        push_expected(&mut out, (i + 1) as u32, false);
                     }
                     i += 1;
                 }
@@ -1875,10 +1925,29 @@ mod tests {
                         && (bytes[i + 1].is_ascii_alphanumeric()
                             || matches!(
                                 bytes[i + 1],
-                                b'-' | b'(' | b'[' | b'{' | b'"' | b'\'' | b'+' | b'=' | b'*'
+                                b'-' | b'('
+                                    | b'['
+                                    | b'{'
+                                    | b'"'
+                                    | b'\''
+                                    | b'+'
+                                    | b'='
+                                    | b'*'
+                                    | b'<'
+                                    | b'>'
+                                    | b'&'
+                                    | b'%'
+                                    | b'#'
+                                    | b'@'
+                                    | b'_'
+                                    | b'~'
+                                    | b'|'
+                                    | b'`'
+                                    | b'\\'
+                                    | b'^'
                             ))
                     {
-                        out.push(br((i + 1) as u32, false));
+                        push_expected(&mut out, (i + 1) as u32, false);
                     }
                     i += 1;
                 }
@@ -1900,7 +1969,36 @@ mod tests {
                                 | b'\''
                         )
                     {
-                        out.push(br((i + 1) as u32, false));
+                        push_expected(&mut out, (i + 1) as u32, false);
+                    }
+                    i += 1;
+                }
+                b'(' | b'[' | b'{' | b'<' => {
+                    if i > 0
+                        && matches!(
+                            bytes[i - 1],
+                            b'!' | b'#'
+                                | b'%'
+                                | b'&'
+                                | b')'
+                                | b'*'
+                                | b'+'
+                                | b','
+                                | b'-'
+                                | b'.'
+                                | b':'
+                                | b';'
+                                | b'='
+                                | b'>'
+                                | b'?'
+                                | b'\\'
+                                | b']'
+                                | b'|'
+                                | b'}'
+                                | b'~'
+                        )
+                    {
+                        push_expected(&mut out, i as u32, false);
                     }
                     i += 1;
                 }
@@ -2018,6 +2116,89 @@ mod tests {
         assert_eq!(line_break_opportunities("aaa-\""), vec![br(4, false)]);
         assert_eq!(line_break_opportunities("aaa-)"), Vec::new());
         assert_eq!(line_break_opportunities("aaa-,"), Vec::new());
+    }
+
+    #[test]
+    fn ascii_hyphen_and_opening_punctuation_breaks_match_chrome() {
+        let hyphen_cases = [
+            "aaa->bbb",
+            "aaa-<bbb",
+            "aaa-&bbb",
+            "aaa-|bbb",
+            "aaa-%bbb",
+            "aaa-#bbb",
+            "aaa-@bbb",
+            "aaa-_bbb",
+            "aaa-~bbb",
+            "aaa-`bbb",
+            "aaa-\\bbb",
+            "aaa-^bbb",
+        ];
+        for text in hyphen_cases {
+            assert_eq!(
+                line_break_opportunities(text),
+                vec![br(4, false)],
+                "{text:?}"
+            );
+        }
+        let opening_cases = [
+            "aaa=(bbb",
+            "aaa+(bbb",
+            "aaa.(bbb",
+            "aaa,(bbb",
+            "aaa:(bbb",
+            "aaa!(bbb",
+            "aaa!<bbb",
+            "aaa![bbb",
+            "aaa!{bbb",
+            "aaa)(bbb",
+            "aaa*(bbb",
+            "aaa;(bbb",
+            "aaa>(bbb",
+            "aaa](bbb",
+            "aaa}(bbb",
+            "aaa~(bbb",
+            "aaa\\(bbb",
+            "aaa|(bbb",
+            "aaa-(bbb",
+            "aaa?<bbb",
+            "aaa?[bbb",
+        ];
+        for text in opening_cases {
+            assert_eq!(
+                line_break_opportunities(text),
+                vec![br(4, false)],
+                "{text:?}"
+            );
+        }
+        assert_eq!(line_break_opportunities("aaa?.(bbb"), vec![br(5, false)]);
+        for text in [
+            "aaa=bbb", "aaa/(bbb", "aaa_(bbb", "aaa(bbb", "aaa((bbb", "aaa/<bbb",
+        ] {
+            assert_eq!(line_break_opportunities(text), Vec::new(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn ascii_opening_punctuation_breaks_match_scalar_across_chunk_boundaries() {
+        let pairs = [
+            "=(", "+(", ".(", ",(", ":(", ";(", "!(", ")(", "*(", ">(", "](", "}(", "~(", "\\(",
+            "|(", "?<", "?[", "->", "-<", "-&", "-|", "-(", "~[", "&{", "<{", "/(",
+        ];
+        for len in [16usize, 17, 24, 32, 33] {
+            for pair in pairs {
+                for pos in 0..=len {
+                    let mut bytes = vec![b'a'; len + pair.len()];
+                    bytes[pos..pos + pair.len()].copy_from_slice(pair.as_bytes());
+                    let input = std::str::from_utf8(&bytes).expect("ascii");
+                    let expected = scalar_ascii_line_breaks(&bytes);
+                    let mut breaks = Vec::new();
+                    ascii_line_breaks(&bytes, &mut breaks);
+                    assert_eq!(breaks, expected, "{input:?}");
+                    assert_eq!(line_break_opportunities(input), expected, "{input:?}");
+                }
+            }
+        }
     }
 
     #[test]

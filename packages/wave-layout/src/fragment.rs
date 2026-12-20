@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 use wave_dom::arena::ChunkedArena;
 use wave_dom::NodeId;
 use wave_text::shape::ShapedGlyph;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::geometry::{PhysicalEdges, PhysicalRect, PhysicalSize};
@@ -633,6 +633,7 @@ pub struct FragmentTree {
     node_first_fragment: FxHashMap<NodeId, FragmentId>,
     node_extra_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
     inline_node_fragment: FxHashMap<NodeId, FragmentId>,
+    inline_node_version: u64,
     alloc_order: Vec<FragmentId>,
 }
 
@@ -878,6 +879,7 @@ impl FragmentTree {
 
     pub fn register_inline_node(&mut self, node: NodeId, fragment: FragmentId) {
         self.inline_node_fragment.insert(node, fragment);
+        self.inline_node_version = self.inline_node_version.wrapping_add(1);
     }
 
     pub fn inline_fragment_for_node(&self, node: NodeId) -> Option<FragmentId> {
@@ -893,6 +895,8 @@ impl FragmentTree {
             glyphs: self.shaped_glyphs.len(),
             sticky: self.sticky_constraints.len(),
             grid: self.grid_infos.len(),
+            inline_nodes: self.inline_node_fragment.len(),
+            inline_version: self.inline_node_version,
         }
     }
 
@@ -913,6 +917,11 @@ impl FragmentTree {
         self.shaped_glyphs.truncate(mark.glyphs);
         self.sticky_constraints.truncate(mark.sticky);
         self.grid_infos.truncate(mark.grid);
+        let unchanged = self.inline_node_fragment.len() == mark.inline_nodes
+            && self.inline_node_version == mark.inline_version;
+        if unchanged {
+            return;
+        }
         let stale: Vec<NodeId> = self
             .inline_node_fragment
             .iter()
@@ -1181,6 +1190,7 @@ impl FragmentTree {
 
     fn detach_child_subtree(&mut self, first: Option<FragmentId>) {
         let mut stack: Vec<FragmentId> = Vec::new();
+        let mut detached: Vec<FragmentId> = Vec::new();
         let mut child = first;
         while let Some(id) = child {
             stack.push(id);
@@ -1198,8 +1208,19 @@ impl FragmentTree {
                 grandchild = self.get(next_id).and_then(|f| f.next_sibling);
             }
             self.transforms.remove(&id);
-            self.inline_node_fragment.retain(|_, frag| *frag != id);
+            detached.push(id);
         }
+        if detached.is_empty() {
+            return;
+        }
+        if detached.len() <= 8 {
+            self.inline_node_fragment
+                .retain(|_, frag| !detached.contains(frag));
+            return;
+        }
+        let set: FxHashSet<FragmentId> = detached.into_iter().collect();
+        self.inline_node_fragment
+            .retain(|_, frag| !set.contains(frag));
     }
 
     pub fn set_ink_overflow(&mut self, id: FragmentId, rect: PhysicalRect) {
@@ -1449,6 +1470,8 @@ pub struct FragmentMark {
     glyphs: usize,
     sticky: usize,
     grid: usize,
+    inline_nodes: usize,
+    inline_version: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1866,5 +1889,61 @@ mod tests {
             tree.get(old_child).map(|f| f.node_id),
             Some(Some(child_node))
         );
+    }
+
+    #[test]
+    fn replace_fragment_content_removes_detached_inline_mappings() {
+        let mut tree = FragmentTree::new();
+        let root = tree.alloc_fragment(empty_fragment(0, Some(0)));
+        let old = tree.alloc_fragment(empty_fragment(1, Some(1)));
+        tree.append_child(root, old);
+        let mut detached_nodes = Vec::new();
+        for index in 0..12u32 {
+            let node = NodeId::from_index(100 + index).expect("node");
+            let frag = tree.alloc_fragment(FragmentInit::new(
+                box_id(10 + index),
+                Some(node),
+                rect(0.0, 0.0, 10.0, 10.0),
+            ));
+            tree.append_child(old, frag);
+            tree.register_inline_node(node, frag);
+            detached_nodes.push((node, frag));
+        }
+        let keep_node = NodeId::from_index(200).expect("node");
+        let new = tree.alloc_fragment(empty_fragment(1, Some(1)));
+        let keep_frag = tree.alloc_fragment(FragmentInit::new(
+            box_id(2),
+            Some(keep_node),
+            rect(0.0, 0.0, 10.0, 10.0),
+        ));
+        tree.append_child(new, keep_frag);
+        tree.register_inline_node(keep_node, new);
+        tree.replace_fragment_content(old, new);
+        for (node, frag) in detached_nodes {
+            assert_eq!(tree.inline_fragment_for_node(node), None);
+            assert!(tree.fragments_for_node(node).is_empty(), "frag {frag:?}");
+        }
+        assert_eq!(tree.inline_fragment_for_node(keep_node), Some(old));
+        assert_eq!(tree.fragments_for_node(keep_node), &[keep_frag]);
+    }
+
+    #[test]
+    fn rollback_removes_only_new_inline_mappings() {
+        let mut tree = FragmentTree::new();
+        let root = tree.alloc_fragment(empty_fragment(0, Some(0)));
+        let kept_node = NodeId::from_index(7).expect("node");
+        tree.register_inline_node(kept_node, root);
+        let mark = tree.mark();
+        let probe = tree.alloc_fragment(empty_fragment(1, Some(1)));
+        tree.rollback(mark);
+        assert_eq!(tree.inline_fragment_for_node(kept_node), Some(root));
+        assert!(tree.get(probe).is_none());
+        let mark = tree.mark();
+        let probe = tree.alloc_fragment(empty_fragment(2, Some(2)));
+        let probe_node = NodeId::from_index(8).expect("node");
+        tree.register_inline_node(probe_node, probe);
+        tree.rollback(mark);
+        assert_eq!(tree.inline_fragment_for_node(probe_node), None);
+        assert_eq!(tree.inline_fragment_for_node(kept_node), Some(root));
     }
 }

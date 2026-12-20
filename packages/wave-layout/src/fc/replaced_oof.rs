@@ -186,6 +186,9 @@ pub fn layout_oof_candidates(
         );
         let cb_w = cb.width.max(0.0);
         let cb_h = cb.height.max(0.0);
+        let cb_direction = boxes
+            .style(cb_box)
+            .map_or(Direction::Ltr, |style| style.direction);
         let mode = style.writing_mode;
         let basis = Some(if mode.is_vertical() { cb_h } else { cb_w });
         let padding = resolved_padding(style, basis);
@@ -211,7 +214,7 @@ pub fn layout_oof_candidates(
             margins: [margin[3], margin[1]],
             static_offset: sx,
             inline: true,
-            reversed: style.direction == Direction::Rtl,
+            reversed: cb_direction == Direction::Rtl,
         };
         let vertical = AxisInput {
             cb: cb_h,
@@ -223,10 +226,25 @@ pub fn layout_oof_candidates(
             inline: false,
             reversed: false,
         };
-        let mut content_w = resolve_size(style.width, Some(cb_w), extra_w, style.box_sizing)
-            .or_else(|| stretch_content(cb_w, h_insets, margin[3], margin[1], extra_w));
-        let mut content_h = resolve_size(style.height, Some(cb_h), extra_h, style.box_sizing)
-            .or_else(|| stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h));
+        let spec_w = resolve_size(style.width, Some(cb_w), extra_w, style.box_sizing);
+        let spec_h = resolve_size(style.height, Some(cb_h), extra_h, style.box_sizing);
+        let ratio = style
+            .aspect_ratio
+            .or(meta.aspect_ratio)
+            .filter(|r| r.is_finite() && *r > 0.0);
+        let (pref_w, pref_h) = match ratio {
+            Some(r) => match (spec_w, spec_h) {
+                (Some(w), Some(h)) => (Some(w), Some(h)),
+                (Some(w), None) => (Some(w), Some(w / r)),
+                (None, Some(h)) => (Some(h * r), Some(h)),
+                (None, None) => (None, None),
+            },
+            None => (spec_w, spec_h),
+        };
+        let mut content_w =
+            pref_w.or_else(|| stretch_content(cb_w, h_insets, margin[3], margin[1], extra_w));
+        let mut content_h =
+            pref_h.or_else(|| stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h));
         let min_w = resolve_size(style.min_width, Some(cb_w), extra_w, style.box_sizing)
             .unwrap_or(0.0)
             .max(0.0);
@@ -239,17 +257,18 @@ pub fn layout_oof_candidates(
         let max_h = resolve_size(style.max_height, Some(cb_h), extra_h, style.box_sizing)
             .unwrap_or(f32::INFINITY)
             .max(min_h);
-        let ratio = style
-            .aspect_ratio
-            .or(meta.aspect_ratio)
-            .filter(|r| r.is_finite() && *r > 0.0);
         let (eff_min_w, eff_max_w, eff_min_h, eff_max_h) = match ratio {
             Some(r) => {
-                let min_w_eff = min_w.max(min_h * r);
-                let max_w_eff = max_w.min(max_h * r).max(min_w_eff);
-                let min_h_eff = min_h.max(min_w / r);
-                let max_h_eff = max_h.min(max_w / r).max(min_h_eff);
-                (min_w_eff, max_w_eff, min_h_eff, max_h_eff)
+                let min_w_eff = min_w.max((min_h * r).min(max_w));
+                let max_w_eff = max_w.min((max_h * r).max(min_w));
+                let min_h_eff = min_h.max((min_w / r).min(max_h));
+                let max_h_eff = max_h.min((max_w / r).max(min_h));
+                (
+                    min_w_eff,
+                    max_w_eff.max(min_w_eff),
+                    min_h_eff,
+                    max_h_eff.max(min_h_eff),
+                )
             }
             None => (min_w, max_w, min_h, max_h),
         };
@@ -682,19 +701,22 @@ mod round2_tests {
             false,
         )
     }
-    fn run_oof(mut style: BoxStyle, static_pos: OofStaticPosition, is_fixed: bool) -> PhysicalRect {
+    fn run_oof(style: BoxStyle, static_pos: OofStaticPosition, is_fixed: bool) -> PhysicalRect {
+        run_oof_with_cb(BoxStyle::default(), style, static_pos, is_fixed)
+    }
+    fn run_oof_with_cb(
+        cb_style: BoxStyle,
+        mut style: BoxStyle,
+        static_pos: OofStaticPosition,
+        is_fixed: bool,
+    ) -> PhysicalRect {
         style.position = if is_fixed {
             PositionKind::Fixed
         } else {
             PositionKind::Absolute
         };
         let mut boxes = BoxTree::new();
-        let cb_box = alloc(
-            &mut boxes,
-            BoxKind::Block,
-            BoxStyle::default(),
-            BoxMetadata::default(),
-        );
+        let cb_box = alloc(&mut boxes, BoxKind::Block, cb_style, BoxMetadata::default());
         let child = alloc(&mut boxes, BoxKind::Block, style, BoxMetadata::default());
         let mut text = TextContext::new();
         let mut fragments = FragmentTree::new();
@@ -750,15 +772,74 @@ mod round2_tests {
         let ltr = style! { width: px(30.0), height: px(10.0) };
         let rect = run_oof(ltr, OofStaticPosition::default(), false);
         close(rect.x, 5.0);
-        let rtl = style! { width: px(30.0), height: px(10.0), direction: Direction::Rtl };
-        let rect = run_oof(rtl, OofStaticPosition::default(), false);
+        let rtl = style! { width: px(30.0), height: px(10.0) };
+        let rect = run_oof_with_cb(
+            style! { direction: Direction::Rtl },
+            rtl,
+            OofStaticPosition::default(),
+            false,
+        );
         close(rect.x, 175.0);
         let rtl_margin = style! {
-            width: px(30.0), height: px(10.0), direction: Direction::Rtl,
+            width: px(30.0), height: px(10.0),
             margin: [px(0.0), px(10.0), px(0.0), px(0.0)]
         };
-        let rect = run_oof(rtl_margin, OofStaticPosition::default(), false);
+        let rect = run_oof_with_cb(
+            style! { direction: Direction::Rtl },
+            rtl_margin,
+            OofStaticPosition::default(),
+            false,
+        );
         close(rect.x, 165.0);
+    }
+
+    #[test]
+    fn abspos_reversed_uses_containing_block_direction() {
+        let rtl_element = style! { width: px(30.0), height: px(10.0), direction: Direction::Rtl };
+        let rect = run_oof(rtl_element, OofStaticPosition::default(), false);
+        close(rect.x, 5.0);
+        let ltr_element = style! { width: px(30.0), height: px(10.0) };
+        let rect = run_oof_with_cb(
+            style! { direction: Direction::Rtl },
+            ltr_element,
+            OofStaticPosition::default(),
+            false,
+        );
+        close(rect.x, 175.0);
+    }
+
+    #[test]
+    fn abspos_aspect_ratio_prefers_ratio_width_over_stretch() {
+        let stretched = style! {
+            height: px(60.0),
+            inset: [LengthPctAuto::Auto, px(0.0), LengthPctAuto::Auto, px(0.0)],
+            aspect_ratio: Some(2.0),
+        };
+        let rect = run_oof(stretched, OofStaticPosition::default(), false);
+        close(rect.width, 120.0);
+        close(rect.height, 60.0);
+    }
+
+    #[test]
+    fn abspos_aspect_ratio_constraint_transfer_does_not_inflate_explicit_bounds() {
+        let tall = style! {
+            height: px(50.0),
+            min_width: px(100.0),
+            max_height: px(40.0),
+            aspect_ratio: Some(2.0),
+        };
+        let rect = run_oof(tall, OofStaticPosition::default(), false);
+        close(rect.width, 100.0);
+        close(rect.height, 40.0);
+        let wide = style! {
+            width: px(100.0),
+            min_height: px(100.0),
+            max_width: px(80.0),
+            aspect_ratio: Some(2.0),
+        };
+        let rect = run_oof(wide, OofStaticPosition::default(), false);
+        close(rect.width, 80.0);
+        close(rect.height, 100.0);
     }
 
     #[test]

@@ -167,6 +167,8 @@ impl BoxNode {
 pub struct BoxTree {
     boxes: ChunkedArena<BoxNode>,
     styles: Vec<BoxStyle>,
+    style_hashes: Vec<u64>,
+    style_hash_index: FxHashMap<u64, StyleId>,
     computed_style_ids: FxHashMap<usize, StyleId>,
     inline_text_styles: FxHashMap<StyleId, StyleId>,
     meta_table: Vec<BoxMetadata>,
@@ -184,6 +186,8 @@ impl BoxTree {
     pub fn clear(&mut self) {
         self.boxes.clear();
         self.styles.clear();
+        self.style_hashes.clear();
+        self.style_hash_index.clear();
         self.computed_style_ids.clear();
         self.inline_text_styles.clear();
         self.meta_table.clear();
@@ -203,6 +207,12 @@ impl BoxTree {
         self.computed_style_ids.insert(ptr, id);
     }
 
+    /// Drop raw-pointer cached style ids before re-extracting dirty styles.
+    #[inline]
+    pub fn clear_computed_style_cache(&mut self) {
+        self.computed_style_ids.clear();
+    }
+
     /// Look up a cached inline text override for `base`.
     #[inline]
     pub fn inline_text_style(&self, base: StyleId) -> Option<StyleId> {
@@ -218,15 +228,44 @@ impl BoxTree {
     /// Append a [`BoxStyle`] to the style table and return its [`StyleId`].
     #[inline]
     pub fn push_style(&mut self, style: BoxStyle) -> StyleId {
+        let hash = style.hash64();
+        self.push_style_hashed(style, hash)
+    }
+
+    /// Append a [`BoxStyle`] with a precomputed layout hash.
+    #[inline]
+    pub fn push_style_hashed(&mut self, style: BoxStyle, hash: u64) -> StyleId {
         let id = StyleId(u32::try_from(self.styles.len()).expect("style table exceeded u32"));
         self.styles.push(style);
+        self.style_hashes.push(hash);
+        self.style_hash_index.entry(hash).or_insert(id);
         id
+    }
+
+    /// Find an existing style with the same hash and value.
+    pub fn find_style_with_hash(&self, style: &BoxStyle, hash: u64) -> Option<StyleId> {
+        if let Some(&id) = self.style_hash_index.get(&hash) {
+            if self.styles.get(id.0 as usize) == Some(style) {
+                return Some(id);
+            }
+        }
+        self.style_hashes
+            .iter()
+            .enumerate()
+            .find(|(index, cached)| **cached == hash && self.styles[*index] == *style)
+            .map(|(index, _)| StyleId(index as u32))
     }
 
     /// Borrow a [`BoxStyle`] by its [`StyleId`].
     #[inline]
     pub fn style_by_id(&self, id: StyleId) -> &BoxStyle {
         &self.styles[id.0 as usize]
+    }
+
+    /// Return the cached 64-bit layout hash of style `id`.
+    #[inline]
+    pub fn style_hash(&self, id: StyleId) -> u64 {
+        self.style_hashes.get(id.0 as usize).copied().unwrap_or(0)
     }
 
     /// Borrow the [`BoxStyle`] of box `id`.

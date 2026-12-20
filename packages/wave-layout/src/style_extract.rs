@@ -4,7 +4,10 @@
 
 //! Concrete CSS layout style extraction from Stylo computed values.
 
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+
+use rustc_hash::FxHasher;
 
 pub use wave_text::bidi_segment::{LineBreakStrictnessMode, OverflowWrap, WordBreak};
 use wave_text::bidi_segment::WhiteSpaceMode;
@@ -111,6 +114,7 @@ pub const FLAG_HAS_PERSPECTIVE: u16 = 1 << 8;
 pub const FLAG_HAS_WILL_CHANGE_CB: u16 = 1 << 9;
 pub const FLAG_HAS_CONTAIN_CB: u16 = 1 << 10;
 pub const FLAG_HAS_WILL_CHANGE_STACKING: u16 = 1 << 11;
+pub const FLAG_CLIPS_PAINT_CONTAIN: u16 = 1 << 12;
 
 /// Length or percentage resolved against an optional percentage basis.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -206,7 +210,7 @@ pub enum TrackSize {
 }
 
 /// Grid line placement.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum GridLine {
     #[default]
     Auto,
@@ -267,6 +271,7 @@ pub struct RareBoxStyle {
     pub transform_origin_pct: [f32; 2],
     pub content_text: Option<String>,
     pub content_pieces: Box<[ContentPiece]>,
+    pub content_none: bool,
 }
 
 /// Concrete layout style values for one box.
@@ -521,6 +526,32 @@ impl BoxStyle {
         self.flag(FLAG_HAS_CONTAIN_CB)
     }
 
+    /// Whether paint containment clips this box's overflow.
+    #[inline]
+    pub fn clips_paint_contain(&self) -> bool {
+        self.flag(FLAG_CLIPS_PAINT_CONTAIN)
+    }
+
+    /// Whether `content` was explicitly set to `none`.
+    #[inline]
+    pub fn content_none(&self) -> bool {
+        self.rare.as_ref().is_some_and(|rare| rare.content_none)
+    }
+
+    /// Return this style with `content: none` recorded.
+    pub fn with_content_none(mut self) -> Self {
+        let mut rare = self.rare.as_deref().cloned().unwrap_or(RareBoxStyle {
+            transform: None,
+            transform_origin_pct: [0.5, 0.5],
+            content_text: None,
+            content_pieces: Box::new([]),
+            content_none: false,
+        });
+        rare.content_none = true;
+        self.rare = Some(Arc::new(rare));
+        self
+    }
+
     /// CSS transform matrix, if the element has one.
     #[inline]
     pub fn transform(&self) -> Option<[f32; 6]> {
@@ -586,6 +617,102 @@ impl BoxStyle {
             || self.has_contain_cb()
     }
 
+    /// Fast deterministic 64-bit hash of every field that affects layout.
+    pub fn hash64(&self) -> u64 {
+        let mut h = StyleHasher::new();
+        h.hash(&self.display);
+        h.hash(&self.position);
+        h.hash(&self.float);
+        h.hash(&self.clear);
+        h.hash(&self.box_sizing);
+        h.hash(&self.writing_mode);
+        h.hash(&self.direction);
+        h.lpa(self.width);
+        h.lpa(self.height);
+        h.lpa(self.min_width);
+        h.lpa(self.min_height);
+        h.lpa(self.max_width);
+        h.lpa(self.max_height);
+        h.opt_f32(self.aspect_ratio);
+        for value in self.margin {
+            h.lpa(value);
+        }
+        for value in self.padding {
+            h.lp(value);
+        }
+        for value in self.border {
+            h.f32(value);
+        }
+        for value in self.inset {
+            h.lpa(value);
+        }
+        h.hash(&self.overflow_x);
+        h.hash(&self.overflow_y);
+        h.opt_i32(self.z_index);
+        h.f32(self.opacity);
+        h.u32(u32::from(self.flags));
+        h.i32(self.order);
+        h.hash(&self.flex_direction);
+        h.hash(&self.flex_wrap);
+        h.f32(self.flex_grow);
+        h.f32(self.flex_shrink);
+        h.lpa(self.flex_basis);
+        h.hash(&self.align_items);
+        h.hash(&self.align_self);
+        h.hash(&self.align_content);
+        h.hash(&self.justify_content);
+        h.hash(&self.justify_items);
+        h.hash(&self.justify_self);
+        h.lp(self.row_gap);
+        h.lp(self.column_gap);
+        h.track_list(&self.grid_template_columns);
+        h.track_list(&self.grid_template_rows);
+        h.track(&self.grid_auto_columns);
+        h.track(&self.grid_auto_rows);
+        h.bool(self.grid_auto_flow_column);
+        h.bool(self.grid_auto_flow_dense);
+        h.hash(&self.grid_column);
+        h.hash(&self.grid_row);
+        h.hash(&self.table_layout);
+        h.hash(&self.border_collapse);
+        h.f32(self.border_spacing.0);
+        h.f32(self.border_spacing.1);
+        h.hash(&self.caption_side);
+        h.f32(self.font_size);
+        h.opt_f32(self.line_height);
+        h.u32(self.font_families.len() as u32);
+        for family in self.font_families.iter() {
+            h.font_family(family);
+        }
+        h.hash(&self.generic_family);
+        h.f32(self.font_weight);
+        h.font_style(self.font_style);
+        h.f32(self.font_stretch);
+        h.bool(self.font_kerning);
+        h.bool(self.font_ligatures);
+        h.hash(&self.text_align);
+        h.white_space(self.white_space);
+        h.lp(self.text_indent);
+        h.word_break(self.word_break);
+        h.overflow_wrap(self.overflow_wrap);
+        h.line_break(self.line_break);
+        h.vertical_align(self.vertical_align);
+        h.f32(self.tab_size);
+        h.bool(self.tab_size_is_length);
+        h.f32(self.letter_spacing);
+        h.f32(self.word_spacing);
+        h.bool(self.visibility_hidden);
+        h.bool(self.pointer_events_none);
+        h.hash(&self.list_style_type);
+        h.bool(self.list_style_inside);
+        h.rare(self.rare.as_deref());
+        h.opt_u32(self.line_clamp);
+        h.hash(&self.break_before);
+        h.hash(&self.break_after);
+        h.hash(&self.break_inside);
+        h.finish()
+    }
+
     /// Build an anonymous box style inheriting only CSS inherited properties.
     pub fn inherited_for_anonymous(parent: &BoxStyle, display: DisplayMode) -> Self {
         Self {
@@ -617,6 +744,356 @@ impl BoxStyle {
             list_style_inside: parent.list_style_inside,
             ..BoxStyle::default()
         }
+    }
+}
+
+struct StyleHasher {
+    h: FxHasher,
+}
+
+impl StyleHasher {
+    fn new() -> Self {
+        Self {
+            h: FxHasher::default(),
+        }
+    }
+
+    fn finish(self) -> u64 {
+        self.h.finish()
+    }
+
+    fn u8(&mut self, value: u8) {
+        self.h.write_u8(value);
+    }
+
+    fn bool(&mut self, value: bool) {
+        self.u8(u8::from(value));
+    }
+
+    fn u32(&mut self, value: u32) {
+        self.h.write_u32(value);
+    }
+
+    fn i32(&mut self, value: i32) {
+        self.h.write_i32(value);
+    }
+
+    fn f32(&mut self, value: f32) {
+        let bits = if value == 0.0 {
+            0
+        } else if value.is_nan() {
+            f32::NAN.to_bits()
+        } else {
+            value.to_bits()
+        };
+        self.h.write_u32(bits);
+    }
+
+    fn opt_f32(&mut self, value: Option<f32>) {
+        match value {
+            Some(value) => {
+                self.u8(1);
+                self.f32(value);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    fn opt_i32(&mut self, value: Option<i32>) {
+        match value {
+            Some(value) => {
+                self.u8(1);
+                self.i32(value);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    fn opt_u32(&mut self, value: Option<u32>) {
+        match value {
+            Some(value) => {
+                self.u8(1);
+                self.u32(value);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    fn str(&mut self, value: &str) {
+        self.u32(value.len() as u32);
+        self.h.write(value.as_bytes());
+    }
+
+    fn hash<T: Hash>(&mut self, value: &T) {
+        value.hash(&mut self.h);
+    }
+
+    fn lp(&mut self, value: LengthPct) {
+        match value {
+            LengthPct::Px(px) => {
+                self.u8(0);
+                self.f32(px);
+            }
+            LengthPct::Percent(pct) => {
+                self.u8(1);
+                self.f32(pct);
+            }
+            LengthPct::Calc { px, pct } => {
+                self.u8(2);
+                self.f32(px);
+                self.f32(pct);
+            }
+        }
+    }
+
+    fn lpa(&mut self, value: LengthPctAuto) {
+        match value {
+            LengthPctAuto::Auto => self.u8(0),
+            LengthPctAuto::Px(px) => {
+                self.u8(1);
+                self.f32(px);
+            }
+            LengthPctAuto::Percent(pct) => {
+                self.u8(2);
+                self.f32(pct);
+            }
+            LengthPctAuto::Calc { px, pct } => {
+                self.u8(3);
+                self.f32(px);
+                self.f32(pct);
+            }
+            LengthPctAuto::MinContent => self.u8(4),
+            LengthPctAuto::MaxContent => self.u8(5),
+            LengthPctAuto::FitContent => self.u8(6),
+        }
+    }
+
+    fn track(&mut self, value: &TrackSize) {
+        match value {
+            TrackSize::Px(px) => {
+                self.u8(0);
+                self.f32(*px);
+            }
+            TrackSize::Percent(pct) => {
+                self.u8(1);
+                self.f32(*pct);
+            }
+            TrackSize::Calc { px, pct } => {
+                self.u8(2);
+                self.f32(*px);
+                self.f32(*pct);
+            }
+            TrackSize::Fr(fr) => {
+                self.u8(3);
+                self.f32(*fr);
+            }
+            TrackSize::Auto => self.u8(4),
+            TrackSize::MinContent => self.u8(5),
+            TrackSize::MaxContent => self.u8(6),
+            TrackSize::MinMax(min, max) => {
+                self.u8(7);
+                self.track(min);
+                self.track(max);
+            }
+            TrackSize::FitContent(limit) => {
+                self.u8(8);
+                self.lp(*limit);
+            }
+        }
+    }
+
+    fn track_list(&mut self, value: &GridTrackList) {
+        match value {
+            GridTrackList::Tracks(tracks) => {
+                self.u8(0);
+                self.tracks(tracks);
+            }
+            GridTrackList::AutoRepeat {
+                auto_fit,
+                before,
+                repeated,
+                after,
+            } => {
+                self.u8(1);
+                self.bool(*auto_fit);
+                self.tracks(before);
+                self.tracks(repeated);
+                self.tracks(after);
+            }
+            GridTrackList::Subgrid => self.u8(2),
+        }
+    }
+
+    fn tracks(&mut self, tracks: &[TrackSize]) {
+        self.u32(tracks.len() as u32);
+        for track in tracks {
+            self.track(track);
+        }
+    }
+
+    fn counter_style(&mut self, value: CounterStyleKind) {
+        let tag = match value {
+            CounterStyleKind::Decimal => 0,
+            CounterStyleKind::DecimalLeadingZero => 1,
+            CounterStyleKind::LowerRoman => 2,
+            CounterStyleKind::UpperRoman => 3,
+            CounterStyleKind::LowerAlpha => 4,
+            CounterStyleKind::UpperAlpha => 5,
+            CounterStyleKind::Disc => 6,
+            CounterStyleKind::Circle => 7,
+            CounterStyleKind::Square => 8,
+            CounterStyleKind::None => 9,
+        };
+        self.u8(tag);
+    }
+
+    fn font_style(&mut self, value: FontStyle) {
+        match value {
+            FontStyle::Normal => self.u8(0),
+            FontStyle::Italic => self.u8(1),
+            FontStyle::Oblique(degrees) => {
+                self.u8(2);
+                self.f32(degrees);
+            }
+        }
+    }
+
+    fn font_family(&mut self, value: &FontFamilyEntry) {
+        match value {
+            FontFamilyEntry::Named(name) => {
+                self.u8(0);
+                self.str(name);
+            }
+            FontFamilyEntry::Generic(family) => {
+                self.u8(1);
+                self.hash(family);
+            }
+        }
+    }
+
+    fn vertical_align(&mut self, value: VerticalAlign) {
+        match value {
+            VerticalAlign::Baseline => self.u8(0),
+            VerticalAlign::Sub => self.u8(1),
+            VerticalAlign::Super => self.u8(2),
+            VerticalAlign::Top => self.u8(3),
+            VerticalAlign::TextTop => self.u8(4),
+            VerticalAlign::Middle => self.u8(5),
+            VerticalAlign::Bottom => self.u8(6),
+            VerticalAlign::TextBottom => self.u8(7),
+            VerticalAlign::Length(px) => {
+                self.u8(8);
+                self.f32(px);
+            }
+            VerticalAlign::Percent(pct) => {
+                self.u8(9);
+                self.f32(pct);
+            }
+        }
+    }
+
+    fn white_space(&mut self, value: WhiteSpaceMode) {
+        let tag = match value {
+            WhiteSpaceMode::Normal => 0,
+            WhiteSpaceMode::Nowrap => 1,
+            WhiteSpaceMode::Pre => 2,
+            WhiteSpaceMode::PreWrap => 3,
+            WhiteSpaceMode::PreLine => 4,
+            WhiteSpaceMode::BreakSpaces => 5,
+        };
+        self.u8(tag);
+    }
+
+    fn word_break(&mut self, value: WordBreak) {
+        let tag = match value {
+            WordBreak::Normal => 0,
+            WordBreak::BreakAll => 1,
+            WordBreak::KeepAll => 2,
+        };
+        self.u8(tag);
+    }
+
+    fn overflow_wrap(&mut self, value: OverflowWrap) {
+        let tag = match value {
+            OverflowWrap::Normal => 0,
+            OverflowWrap::BreakWord => 1,
+            OverflowWrap::Anywhere => 2,
+        };
+        self.u8(tag);
+    }
+
+    fn line_break(&mut self, value: LineBreakStrictnessMode) {
+        let tag = match value {
+            LineBreakStrictnessMode::Auto => 0,
+            LineBreakStrictnessMode::Loose => 1,
+            LineBreakStrictnessMode::Normal => 2,
+            LineBreakStrictnessMode::Strict => 3,
+            LineBreakStrictnessMode::Anywhere => 4,
+        };
+        self.u8(tag);
+    }
+
+    fn content_piece(&mut self, piece: &ContentPiece) {
+        match piece {
+            ContentPiece::String(value) => {
+                self.u8(0);
+                self.str(value);
+            }
+            ContentPiece::Attr(value) => {
+                self.u8(1);
+                self.str(value);
+            }
+            ContentPiece::Counter { name, style } => {
+                self.u8(2);
+                self.str(name);
+                self.counter_style(*style);
+            }
+            ContentPiece::Counters {
+                name,
+                separator,
+                style,
+            } => {
+                self.u8(3);
+                self.str(name);
+                self.str(separator);
+                self.counter_style(*style);
+            }
+            ContentPiece::OpenQuote => self.u8(4),
+            ContentPiece::CloseQuote => self.u8(5),
+            ContentPiece::NoOpenQuote => self.u8(6),
+            ContentPiece::NoCloseQuote => self.u8(7),
+        }
+    }
+
+    fn rare(&mut self, value: Option<&RareBoxStyle>) {
+        let Some(rare) = value else {
+            self.u8(0);
+            return;
+        };
+        self.u8(1);
+        match rare.transform {
+            Some(matrix) => {
+                self.u8(1);
+                for value in matrix {
+                    self.f32(value);
+                }
+            }
+            None => self.u8(0),
+        }
+        self.f32(rare.transform_origin_pct[0]);
+        self.f32(rare.transform_origin_pct[1]);
+        match &rare.content_text {
+            Some(text) => {
+                self.u8(1);
+                self.str(text);
+            }
+            None => self.u8(0),
+        }
+        self.u32(rare.content_pieces.len() as u32);
+        for piece in rare.content_pieces.iter() {
+            self.content_piece(piece);
+        }
+        self.bool(rare.content_none);
     }
 }
 
@@ -715,8 +1192,23 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     if will_change_stacking(&box_style.will_change) {
         flags |= FLAG_HAS_WILL_CHANGE_STACKING;
     }
-    if box_style.contain.contains(Contain::LAYOUT) || box_style.contain.contains(Contain::PAINT) {
+    let contain = box_style.contain;
+    let contain_cb = contain.contains(Contain::LAYOUT)
+        || contain.contains(Contain::PAINT)
+        || contain.contains(Contain::STRICT)
+        || contain.contains(Contain::CONTENT)
+        || box_style
+            .will_change
+            .bits
+            .intersects(WillChangeBits::CONTAIN);
+    if contain_cb {
         flags |= FLAG_HAS_CONTAIN_CB;
+    }
+    let clips_paint_contain = contain.contains(Contain::PAINT)
+        || contain.contains(Contain::STRICT)
+        || contain.contains(Contain::CONTENT);
+    if clips_paint_contain {
+        flags |= FLAG_CLIPS_PAINT_CONTAIN;
     }
     let transform = if transform_list_has {
         static_transform_matrix(
@@ -733,18 +1225,21 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         origin_fraction(&transform_origin.horizontal),
         origin_fraction(&transform_origin.vertical),
     ];
+    let content_none = matches!(cv.get_content(), Content::None);
     let content_text = content_text(cv.get_content());
     let content_pieces = content_pieces(cv.get_content());
     let has_rare = transform.is_some()
         || transform_origin_pct != [0.5, 0.5]
         || content_text.is_some()
-        || !content_pieces.is_empty();
+        || !content_pieces.is_empty()
+        || content_none;
     let rare = has_rare.then(|| {
         Arc::new(RareBoxStyle {
             transform,
             transform_origin_pct,
             content_text,
             content_pieces,
+            content_none,
         })
     });
 
@@ -1675,6 +2170,25 @@ mod tests {
             ]
         );
         assert_eq!(style.generic_family, GenericFamily::Monospace);
+    }
+
+    #[test]
+    fn contain_paint_sets_clip_and_containing_block_flags() {
+        let paint = style_for("display: block; contain: paint;");
+        assert!(paint.clips_paint_contain());
+        assert!(paint.has_contain_cb());
+        let strict = style_for("display: block; contain: strict;");
+        assert!(strict.clips_paint_contain());
+        assert!(strict.has_contain_cb());
+        let content = style_for("display: block; contain: content;");
+        assert!(content.clips_paint_contain());
+        assert!(content.has_contain_cb());
+        let layout = style_for("display: block; contain: layout;");
+        assert!(!layout.clips_paint_contain());
+        assert!(layout.has_contain_cb());
+        let will_change = style_for("will-change: contain;");
+        assert!(will_change.has_contain_cb());
+        assert!(!will_change.clips_paint_contain());
     }
 
     #[test]

@@ -105,6 +105,8 @@ pub struct FontFaceDescriptors {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedFont {
     pub id: FontId,
+    /// Requested weight clamped to the face's declared weight range.
+    pub weight: f32,
     pub synthetic_bold: bool,
     pub synthetic_oblique: bool,
 }
@@ -474,6 +476,7 @@ impl FontRegistry {
         let id = FontId::from_index(0)?;
         Some(ResolvedFont {
             id,
+            weight: sanitize_weight(weight).clamp(face.weight_min, face.weight_max),
             synthetic_bold: weight >= SYNTHETIC_BOLD_THRESHOLD
                 && face.weight_max < SYNTHETIC_BOLD_THRESHOLD,
             synthetic_oblique: style != FontStyle::Normal && face.style == FontStyle::Normal,
@@ -484,6 +487,7 @@ impl FontRegistry {
         let face = self.fonts.get(id.index() as usize)?;
         Some(ResolvedFont {
             id,
+            weight: sanitize_weight(weight).clamp(face.weight_min, face.weight_max),
             synthetic_bold: weight >= SYNTHETIC_BOLD_THRESHOLD
                 && face.weight_max < SYNTHETIC_BOLD_THRESHOLD,
             synthetic_oblique: style != FontStyle::Normal && face.style == FontStyle::Normal,
@@ -1522,6 +1526,81 @@ mod tests {
             )
             .expect("below resolves");
         assert!(!below.synthetic_bold);
+    }
+
+    #[test]
+    fn resolved_weight_clamps_to_face_weight_range() {
+        let Some(bytes) = real_font_bytes("InterVariable.ttf") else {
+            return;
+        };
+        let mut registry = FontRegistry::new();
+        registry
+            .register_font_with_descriptors(
+                bytes.clone(),
+                FontFaceDescriptors {
+                    family: Some("Inter".into()),
+                    weight_min: Some(600.0),
+                    weight_max: Some(900.0),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("variable font registers");
+        let low = registry
+            .resolve_detailed(
+                &[],
+                GenericFamily::SansSerif,
+                400.0,
+                Normal,
+                100.0,
+                Some('a'),
+            )
+            .expect("single face resolves");
+        assert_eq!(low.weight, 600.0);
+        let high = registry
+            .resolve_detailed(
+                &[],
+                GenericFamily::SansSerif,
+                950.0,
+                Normal,
+                100.0,
+                Some('a'),
+            )
+            .expect("single face resolves");
+        assert_eq!(high.weight, 900.0);
+        let mid = registry
+            .resolve_detailed(
+                &[],
+                GenericFamily::SansSerif,
+                750.0,
+                Normal,
+                100.0,
+                Some('a'),
+            )
+            .expect("single face resolves");
+        assert_eq!(mid.weight, 750.0);
+
+        registry
+            .register_font_with_descriptors(
+                bytes,
+                FontFaceDescriptors {
+                    family: Some("Fallback".into()),
+                    weight_min: Some(100.0),
+                    weight_max: Some(900.0),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("fallback registers");
+        let selected = registry
+            .resolve_detailed(
+                &["Inter"],
+                GenericFamily::SansSerif,
+                400.0,
+                Normal,
+                100.0,
+                Some('a'),
+            )
+            .expect("named face resolves");
+        assert_eq!(selected.weight, 600.0);
     }
 
     #[test]

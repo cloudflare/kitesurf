@@ -119,15 +119,19 @@ fn transform_local_rect(m: Mat, local: PhysicalRect) -> PhysicalRect {
     )
 }
 
-fn fragment_to_viewport(
+fn raw_fragment_to_viewport(
     tree: &FragmentTree,
     frag_id: FragmentId,
     scroll: Option<&ScrollState>,
 ) -> Option<Mat> {
     let mut m = IDENTITY;
     let mut current = Some(frag_id);
+    let mut fixed_below = false;
     while let Some(id) = current {
         let fragment = tree.get(id)?;
+        if fragment.is_fixed_position() {
+            fixed_below = true;
+        }
         if let Some(transform) = tree.transform(id) {
             let origin = tree.transform_origin_pct(id);
             let ox = fragment.border_rect.width * origin[0];
@@ -138,13 +142,41 @@ fn fragment_to_viewport(
             mat_translate(fragment.border_rect.x, fragment.border_rect.y),
             m,
         );
+        if id == frag_id && tree.root() == Some(id) && !fixed_below {
+            if let Some(scroll) = scroll {
+                let offset = scroll.get(id);
+                m = mat_mul(mat_translate(-offset.x, -offset.y), m);
+            }
+        }
         current = fragment.parent;
         if let (Some(scroll), Some(parent_id)) = (scroll, current) {
             let parent = tree.get(parent_id)?;
-            if parent.clips_overflow() || tree.root() == Some(parent_id) {
+            if (parent.clips_overflow() || tree.root() == Some(parent_id)) && !fixed_below {
                 let offset = scroll.get(parent_id);
                 m = mat_mul(mat_translate(-offset.x, -offset.y), m);
             }
+        }
+    }
+    Some(m)
+}
+
+fn fragment_to_viewport(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    scroll: Option<&ScrollState>,
+) -> Option<Mat> {
+    let mut m = raw_fragment_to_viewport(tree, frag_id, scroll)?;
+    if let Some(scroll) = scroll.filter(|state| !state.offsets.is_empty()) {
+        let mut current = Some(frag_id);
+        while let Some(id) = current {
+            let fragment = tree.get(id)?;
+            if matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
+                let shift = sticky_offset(tree, id, scroll).unwrap_or_default();
+                if shift.x != 0.0 || shift.y != 0.0 {
+                    m = mat_mul(mat_translate(shift.x, shift.y), m);
+                }
+            }
+            current = fragment.parent;
         }
     }
     Some(m)
@@ -253,18 +285,7 @@ pub fn absolute_border_rect(
         fragment.border_rect.width,
         fragment.border_rect.height,
     );
-    let mut result = transform_local_rect(matrix, local);
-    let mut current = Some(frag_id);
-    while let Some(id) = current {
-        let current_fragment = tree.get(id)?;
-        if matches!(current_fragment.payload(), FragmentPayload::Sticky(_)) {
-            let shift = sticky_offset(tree, id, scroll).unwrap_or_default();
-            result.x += shift.x;
-            result.y += shift.y;
-        }
-        current = current_fragment.parent;
-    }
-    Some(result)
+    Some(transform_local_rect(matrix, local))
 }
 
 pub fn compute_sticky_offset(
@@ -523,31 +544,38 @@ fn point_in_clipping_ancestors(
     true
 }
 
+enum ZeroEntry {
+    Stack(FragmentId),
+    Auto(Vec<FragmentId>),
+}
+
 struct StackingBuckets {
-    flow: Vec<FragmentId>,
     neg: Vec<(i32, usize, FragmentId)>,
-    pos0: Vec<(usize, FragmentId)>,
+    pos0: Vec<(usize, ZeroEntry)>,
     pos: Vec<(i32, usize, FragmentId)>,
 }
 
 fn collect_stacking(tree: &FragmentTree, root: FragmentId, out: &mut Vec<FragmentId>) {
     out.push(root);
     let mut buckets = StackingBuckets {
-        flow: Vec::new(),
         neg: Vec::new(),
         pos0: Vec::new(),
         pos: Vec::new(),
     };
+    let mut flow = Vec::new();
     let mut counter = 0usize;
-    collect_participants(tree, root, &mut counter, &mut buckets);
+    collect_participants(tree, root, &mut counter, &mut flow, &mut buckets);
     buckets.neg.sort_by_key(|(z, order, _)| (*z, *order));
     for (_, _, id) in buckets.neg {
         collect_stacking(tree, id, out);
     }
-    out.extend(buckets.flow);
+    out.extend(flow);
     buckets.pos0.sort_by_key(|(order, _)| *order);
-    for (_, id) in buckets.pos0 {
-        collect_stacking(tree, id, out);
+    for (_, entry) in buckets.pos0 {
+        match entry {
+            ZeroEntry::Stack(id) => collect_stacking(tree, id, out),
+            ZeroEntry::Auto(flow) => out.extend(flow),
+        }
     }
     buckets.pos.sort_by_key(|(z, order, _)| (*z, *order));
     for (_, _, id) in buckets.pos {
@@ -559,6 +587,7 @@ fn collect_participants(
     tree: &FragmentTree,
     parent: FragmentId,
     counter: &mut usize,
+    flow: &mut Vec<FragmentId>,
     buckets: &mut StackingBuckets,
 ) {
     for child in tree.children(parent) {
@@ -574,11 +603,15 @@ fn collect_participants(
             } else if zval > 0 {
                 buckets.pos.push((zval, order, child));
             } else {
-                buckets.pos0.push((order, child));
+                buckets.pos0.push((order, ZeroEntry::Stack(child)));
             }
+        } else if fragment.is_positioned() {
+            let mut local = vec![child];
+            collect_participants(tree, child, counter, &mut local, buckets);
+            buckets.pos0.push((order, ZeroEntry::Auto(local)));
         } else {
-            buckets.flow.push(child);
-            collect_participants(tree, child, counter, buckets);
+            flow.push(child);
+            collect_participants(tree, child, counter, flow, buckets);
         }
     }
 }
@@ -588,7 +621,7 @@ fn origin(
     frag_id: FragmentId,
     scroll: Option<&ScrollState>,
 ) -> Option<PhysicalPoint> {
-    let matrix = fragment_to_viewport(tree, frag_id, scroll)?;
+    let matrix = raw_fragment_to_viewport(tree, frag_id, scroll)?;
     let (x, y) = mat_apply(matrix, 0.0, 0.0);
     Some(point(x, y))
 }
@@ -1034,6 +1067,96 @@ mod tests {
             "left={}",
             metrics.offset_left
         );
+    }
+
+    #[test]
+    fn root_scroll_offsets_root_and_fixed_elements_ignore_scroll() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 500.0, 500.0));
+        let fixed = add(&mut tree, Some(1), rect(10.0, 20.0, 50.0, 40.0));
+        edit(&mut tree, fixed).set_fixed_position(true);
+        let fixed_child = add(&mut tree, Some(2), rect(5.0, 5.0, 30.0, 20.0));
+        tree.append_child(root, fixed);
+        tree.append_child(fixed, fixed_child);
+        tree.set_root(root);
+        let mut scroll = ScrollState::default();
+        scroll.set(root, point(15.0, 30.0));
+        assert_eq!(
+            absolute_border_rect(&tree, root, &scroll),
+            Some(rect(-15.0, -30.0, 500.0, 500.0))
+        );
+        assert_eq!(
+            absolute_border_rect(&tree, fixed, &scroll),
+            Some(rect(10.0, 20.0, 50.0, 40.0))
+        );
+        assert_eq!(
+            absolute_border_rect(&tree, fixed_child, &scroll),
+            Some(rect(15.0, 25.0, 30.0, 20.0))
+        );
+        let hit = hit_test(&tree, point(20.0, 30.0), &scroll).map(|r| r.node_id);
+        assert_eq!(hit, Some(Some(node(2))));
+
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 500.0, 500.0));
+        let scroller = add(&mut tree, Some(1), rect(0.0, 0.0, 300.0, 200.0));
+        edit(&mut tree, scroller).set_clips_overflow(true);
+        let fixed = add(&mut tree, Some(3), rect(0.0, 50.0, 100.0, 40.0));
+        edit(&mut tree, fixed).set_fixed_position(true);
+        tree.append_child(root, scroller);
+        tree.append_child(scroller, fixed);
+        tree.set_root(root);
+        let mut scroll = ScrollState::default();
+        scroll.set(scroller, point(0.0, 100.0));
+        assert_eq!(
+            absolute_border_rect(&tree, fixed, &scroll),
+            Some(rect(0.0, 50.0, 100.0, 40.0))
+        );
+        let hit = hit_test(&tree, point(10.0, 60.0), &scroll).map(|r| r.node_id);
+        assert_eq!(hit, Some(Some(node(3))));
+    }
+
+    #[test]
+    fn sticky_hit_test_uses_pinned_position() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 800.0, 600.0));
+        let scroller = add(&mut tree, Some(1), rect(0.0, 0.0, 300.0, 200.0));
+        edit(&mut tree, scroller).set_clips_overflow(true);
+        let index = tree.push_sticky(StickyConstraint {
+            top: Some(10.0),
+            containing_block: rect(0.0, 0.0, 300.0, 200.0),
+            scroll_container_fragment: Some(scroller),
+            ..Default::default()
+        });
+        let sticky = add(&mut tree, Some(2), rect(0.0, 50.0, 100.0, 40.0));
+        edit(&mut tree, sticky).set_payload(FragmentPayload::Sticky(index));
+        tree.append_child(root, scroller);
+        tree.append_child(scroller, sticky);
+        tree.set_root(root);
+        let mut scroll = ScrollState::default();
+        scroll.set(scroller, point(0.0, 100.0));
+        let hit = hit_test(&tree, point(10.0, 20.0), &scroll).map(|r| r.node_id);
+        assert_eq!(hit, Some(Some(node(2))));
+        let miss = hit_test(&tree, point(10.0, 60.0), &scroll).map(|r| r.node_id);
+        assert_ne!(miss, Some(Some(node(2))));
+    }
+
+    #[test]
+    fn positioned_z_auto_hits_over_later_in_flow_sibling() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 100.0, 100.0));
+        let flow_before = add(&mut tree, Some(1), rect(0.0, 0.0, 80.0, 80.0));
+        let auto = add(&mut tree, Some(2), rect(0.0, 0.0, 60.0, 60.0));
+        edit(&mut tree, auto).set_positioned(true);
+        let flow_after = add(&mut tree, Some(3), rect(0.0, 0.0, 70.0, 70.0));
+        tree.append_child(root, flow_before);
+        tree.append_child(root, auto);
+        tree.append_child(root, flow_after);
+        tree.set_root(root);
+        let scroll = ScrollState::default();
+        let hit = hit_test(&tree, point(10.0, 10.0), &scroll).map(|r| r.node_id);
+        assert_eq!(hit, Some(Some(node(2))));
+        let hit_outside = hit_test(&tree, point(65.0, 65.0), &scroll).map(|r| r.node_id);
+        assert_eq!(hit_outside, Some(Some(node(3))));
     }
 
     #[test]

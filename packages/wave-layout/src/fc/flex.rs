@@ -86,9 +86,11 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         let min_w = resolve_box(s.min_width, Some(basis), inline_pb, s.box_sizing);
         let max_w = resolve_box(s.max_width, Some(basis), inline_pb, s.box_sizing);
         let explicit = resolve_box(s.width, Some(basis), inline_pb, s.box_sizing);
+        let flex_basis = if is_row { resolve_box(s.flex_basis, Some(basis), inline_pb, s.box_sizing) } else { None };
+        let preferred = explicit.or(flex_basis);
         let (lo_min, hi_max) = (min_w.unwrap_or(0.0), max_w.unwrap_or(f32::INFINITY).max(min_w.unwrap_or(0.0)));
-        let lo = explicit.unwrap_or(intrinsic.min_content.max(0.0)).max(lo_min).min(hi_max);
-        let hi = explicit.unwrap_or(intrinsic.max_content.max(0.0)).max(lo).max(lo_min).min(hi_max);
+        let lo = preferred.unwrap_or(intrinsic.min_content.max(0.0)).max(lo_min).min(hi_max);
+        let hi = preferred.unwrap_or(intrinsic.max_content.max(0.0)).max(lo).max(lo_min).min(hi_max);
         let (outer_lo, outer_hi) = (lo + inline_pb + inline_m, hi + inline_pb + inline_m);
         if is_row {
             min = if style.flex_wrap == FlexWrap::NoWrap { min + outer_lo } else { min.max(outer_lo) };
@@ -205,12 +207,14 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             };
             let mut deferred_stretch = false;
             let align = effective_align(item.align_self, style.align_items);
-            let stretchable = align == AlignValue::Stretch && item.cross_prop.is_none() && item.ratio.is_none()
+            let stretchable = align == AlignValue::Stretch && item.cross_prop.is_none()
                 && item.cross_margin[0].is_some() && item.cross_margin[1].is_some();
             let cross = if let Some(value) = item.cross_prop { value }
-            else if let Some(ratio) = item.ratio { if is_row { item.target / ratio } else { item.target * ratio } }
-            else if is_row {
-                let mut cs = child_space(space, mode, dir, item.target, 0.0, false);
+            else if let Some(ratio) = item.ratio {
+                if stretchable { deferred_stretch = true; }
+                if is_row { item.target / ratio } else { item.target * ratio }
+            } else if is_row {
+                let mut cs = child_space(&cfg, item.target, 0.0, false);
                 cs.abs_block_y = base_abs;
                 if stretchable {
                     deferred_stretch = true;
@@ -230,7 +234,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             if item.frag.is_none() && !deferred_stretch {
                 let known = if is_row { true } else { content_block_explicit.is_some() || (item.target - item.base).abs() > EPS };
                 let (inline, block) = if is_row { (item.target, item.cross) } else { (item.cross, item.target) };
-                let mut cs = child_space(space, mode, dir, inline, block, known);
+                let mut cs = child_space(&cfg, inline, block, known);
                 cs.abs_block_y = base_abs;
                 if !is_row && known { cs.definite_block = true; }
                 ensure_frag(ctx, item, &cs, &mut exclusions);
@@ -270,7 +274,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         for item in &mut items[line.start..line.end] {
             let align = effective_align(item.align_self, style.align_items);
             let has_auto = item.cross_margin[0].is_none() || item.cross_margin[1].is_none();
-            if align == AlignValue::Stretch && item.cross_prop.is_none() && item.ratio.is_none() && !has_auto {
+            if align == AlignValue::Stretch && item.cross_prop.is_none() && !has_auto {
                 let content = (line.cross - item.cross_pb - margin_sum(item.cross_margin)).max(0.0);
                 item.cross = clamp_size(content, item.min_cross, item.max_cross);
                 item.border_cross = item.cross + item.cross_pb;
@@ -287,7 +291,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             };
             let known = if is_row { true } else { content_block_explicit.is_some() || (item.target - item.base).abs() > EPS };
             let (inline, block) = if is_row { (item.target, item.cross) } else { (item.cross, item.target) };
-            let mut cs = child_space(space, mode, dir, inline, block, known);
+            let mut cs = child_space(&cfg, inline, block, known);
             cs.definite_block = known;
             cs.abs_block_y = base_abs;
             let frag = ctx.layout_child(item.box_id, &cs, &mut exclusions);
@@ -357,11 +361,17 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             if let Some(fragment) = ctx.fragments.get(frag) {
                 let ink_overflow = fragment.ink_overflow(ctx.fragments);
                 let margin = fragment.margin(ctx.fragments);
-                ink = union_rect(ink, ink_overflow);
+                let ink_parent = PhysicalRect {
+                    x: fragment.border_rect.x + ink_overflow.x,
+                    y: fragment.border_rect.y + ink_overflow.y,
+                    width: ink_overflow.width,
+                    height: ink_overflow.height,
+                };
+                ink = union_rect(ink, ink_parent);
                 let right = (fragment.border_rect.x + fragment.border_rect.width + margin.right)
-                    .max(ink_overflow.x + ink_overflow.width);
+                    .max(ink_parent.x + ink_parent.width);
                 let bottom = (fragment.border_rect.y + fragment.border_rect.height + margin.bottom)
-                    .max(ink_overflow.y + ink_overflow.height);
+                    .max(ink_parent.y + ink_parent.height);
                 (max_x, max_y) = (max_x.max(right), max_y.max(bottom));
                 let base = fragment.first_baseline().unwrap_or(fragment.border_rect.height) + fragment.border_rect.y;
                 if first_baseline.is_none() { first_baseline = Some(base); }
@@ -439,12 +449,13 @@ mod helpers {
             }
         };
         let frag = None;
+        let mut probed_height = None;
         let base = if let Some(value) = basis_prop { value }
         else if let Some(value) = main_prop { value }
         else if let (Some(ratio), Some(cross)) = (ratio, cross_prop) { if cfg.is_row { cross * ratio } else { cross / ratio } }
         else if cfg.is_row { ctx.measure_intrinsic(child, cfg.space).max_content.max(0.0) }
         else {
-            let mut cs = child_space(cfg.space, mode, dir, cross_pre, 0.0, false);
+            let mut cs = child_space(cfg, cross_pre, 0.0, false);
             cs.abs_block_y = if cfg.main_reverse {
                 cfg.space.abs_block_y
             } else {
@@ -452,12 +463,27 @@ mod helpers {
             };
             let height = probe_border_height(ctx, child, &cs);
             *running_col_y += height + margin_sum(main_margin) + cfg.main_gap;
-            if auto_min_main {
-                let content_h = (height - main_pb).max(0.0).min(max_main).min(main_prop.unwrap_or(f32::INFINITY));
-                min_main = min_main.max(content_h);
-            }
+            probed_height = Some(height);
             (height - main_pb).max(0.0)
         };
+        if auto_min_main && !cfg.is_row {
+            let has_content = ctx.has_only_inline_children(child) || ctx.boxes.children(child).next().is_some();
+            let height = if has_content {
+                probed_height.unwrap_or_else(|| {
+                    let mut cs = child_space(cfg, cross_pre, 0.0, false);
+                    cs.pct_block = None;
+                    cs.fixed_block = None;
+                    cs.abs_block_y = if cfg.main_reverse {
+                        cfg.space.abs_block_y
+                    } else {
+                        cfg.space.abs_block_y + cfg.content_origin_block + *running_col_y
+                    };
+                    probe_border_height(ctx, child, &cs)
+                })
+            } else { 0.0 };
+            let content_h = (height - main_pb).max(0.0).min(max_main).min(main_prop.unwrap_or(f32::INFINITY));
+            min_main = min_main.max(content_h);
+        }
         let hyp = clamp_size(base, min_main, max_main);
         items.push(Item {
             box_id: child, pad, border, main_pb, cross_pb, main_margin, cross_margin, base, hyp,
@@ -619,12 +645,14 @@ mod helpers {
     }
     pub(super) fn is_oof(style: &BoxStyle) -> bool { matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) }
 
-    pub(super) fn child_space(space: &ConstraintSpace, mode: WritingMode, dir: Direction, inline: f32, block: f32, block_known: bool) -> ConstraintSpace {
+    pub(super) fn child_space(cfg: &Cfg<'_>, inline: f32, block: f32, block_known: bool) -> ConstraintSpace {
+        let (mode, dir) = (cfg.style.writing_mode, cfg.style.direction);
         let (inline, block) = (inline.max(0.0), block.max(0.0));
         ConstraintSpace {
-            writing_mode: mode, direction: dir, available: LogicalSize { inline, block }, pct_inline: Some(inline),
-            pct_block: block_known.then_some(block), fixed_inline: Some(inline), fixed_block: block_known.then_some(block),
-            is_new_bfc: true, subgrid_cols: None, subgrid_rows: None, ..space.clone()
+            writing_mode: mode, direction: dir, available: LogicalSize { inline, block }, pct_inline: Some(cfg.content_inline.max(0.0)),
+            pct_block: cfg.content_block, fixed_inline: Some(inline), fixed_block: block_known.then_some(block),
+            used_inline: Some(inline), used_block: block_known.then_some(block),
+            is_new_bfc: true, definite_block: false, subgrid_cols: None, subgrid_rows: None, ..cfg.space.clone()
         }
     }
     pub(super) fn probe_border_height(ctx: &mut Ctx<'_>, child: BoxId, cs: &ConstraintSpace) -> f32 {
@@ -659,7 +687,7 @@ mod helpers {
         let intrinsic = ctx.measure_intrinsic(child, space);
         let avail_inline = (basis - pb_i - m_inline[0] - m_inline[1]).max(0.0);
         let inline_content = w_prop.unwrap_or_else(|| intrinsic.max_content.max(intrinsic.min_content).max(0.0).min(avail_inline));
-        let mut cs = child_space(space, mode, dir, inline_content + pb_i, 0.0, false);
+        let mut cs = child_space(cfg, inline_content, 0.0, false);
         cs.abs_block_y = space.abs_block_y;
         let border_i = inline_content + pb_i;
         let border_b = h_prop.map_or_else(|| probe_border_height(ctx, child, &cs), |v| v + pb_b);
@@ -694,20 +722,16 @@ mod helpers {
     }
     pub(super) fn place_fragment(ctx: &mut Ctx<'_>, frag_id: FragmentId, target: PhysicalRect, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges) {
         let Some(fragment) = ctx.fragments.get(frag_id) else { return };
-        let old = fragment.border_rect;
         let old_ink = fragment.ink_overflow(ctx.fragments);
         let old_scroll = fragment.scroll_overflow(ctx.fragments);
-        let (dx, dy) = (target.x - old.x, target.y - old.y);
         if let Some(f) = ctx.fragments.get_mut(frag_id) {
             f.border_rect = target;
         }
         ctx.fragments.set_padding(frag_id, padding);
         ctx.fragments.set_border(frag_id, border);
         ctx.fragments.set_margin(frag_id, margin);
-        let ink = if old_ink == old { target } else {
-            union_rect(target, PhysicalRect { x: old_ink.x + dx, y: old_ink.y + dy, width: old_ink.width, height: old_ink.height })
-        };
-        ctx.fragments.set_ink_overflow(frag_id, ink);
+        let border_local = rect(0.0, 0.0, target.width, target.height);
+        ctx.fragments.set_ink_overflow(frag_id, union_rect(border_local, old_ink));
         ctx.fragments.set_scroll_overflow(frag_id, PhysicalSize { width: old_scroll.width.max(target.width), height: old_scroll.height.max(target.height) });
     }
     pub(super) fn resolve_len(value: LengthPctAuto, basis: Option<f32>) -> Option<f32> { value.resolve(basis).filter(|v| v.is_finite()) }
@@ -1086,6 +1110,74 @@ mod tests {
         let pos = ctx.oof_candidates[0].static_pos;
         assert!((pos.inline_offset - 90.0).abs() < 1e-3, "inline={}", pos.inline_offset);
         assert!((pos.block_offset - 45.0).abs() < 1e-3, "block={}", pos.block_offset);
+    }
+
+    #[test]
+    fn percent_item_size_is_not_resolved_twice_for_children() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! { width: p(200.0), height: p(200.0) });
+        let item = child_box(&mut tree, flex, style! { width: LengthPctAuto::Percent(0.5), height: LengthPctAuto::Percent(0.5) });
+        let child = child_box(&mut tree, item, style! { height: LengthPctAuto::Percent(0.5) });
+        let (frags, root) = layout(&tree, flex);
+        at(&frags, root, item, (0.0, 0.0, 100.0, 100.0));
+        at(&frags, root, child, (0.0, 0.0, 100.0, 50.0));
+    }
+
+    #[test]
+    fn aspect_ratio_item_stretches_cross_axis() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! { width: p(200.0), height: p(100.0) });
+        let item = child_box(&mut tree, flex, style! { width: p(50.0), aspect_ratio: Some(2.0) });
+        let (frags, root) = layout(&tree, flex);
+        at(&frags, root, item, (0.0, 0.0, 50.0, 100.0));
+    }
+
+    #[test]
+    fn column_auto_min_main_respects_explicit_height_and_basis() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! { width: p(100.0), height: p(10.0), flex_direction: FlexDirection::Column });
+        let item = child_box(&mut tree, flex, style! { height: p(50.0) });
+        child_box(&mut tree, item, style! { height: p(80.0) });
+        let (frags, root) = layout(&tree, flex);
+        at(&frags, root, item, (0.0, 0.0, 100.0, 50.0));
+
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! { width: p(100.0), height: p(10.0), flex_direction: FlexDirection::Column });
+        let item = child_box(&mut tree, flex, style! { flex_basis: p(50.0) });
+        child_box(&mut tree, item, style! { height: p(80.0) });
+        let (frags, root) = layout(&tree, flex);
+        at(&frags, root, item, (0.0, 0.0, 100.0, 80.0));
+    }
+
+    #[test]
+    fn measure_flex_includes_resolved_flex_basis() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! { display: DisplayMode::InlineFlex, flex_direction: FlexDirection::Row });
+        child_box(&mut tree, flex, style! { flex_basis: p(100.0), flex_grow: 0.0, flex_shrink: 0.0 });
+        let (mut text_ctx, mut fragments, mut cache) = (TextContext::new(), FragmentTree::new(), LayoutCache::new());
+        let space = ConstraintSpace::for_viewport(800.0, 600.0, WritingMode::HorizontalTb, Direction::Ltr, false);
+        let sizes = {
+            let mut ctx = LayoutCtx::new(None, &tree, &mut text_ctx, &mut fragments, &mut cache);
+            measure_flex(&mut ctx, flex, &space)
+        };
+        assert!((sizes.min_content - 100.0).abs() < 1e-3, "min={}", sizes.min_content);
+        assert!((sizes.max_content - 100.0).abs() < 1e-3, "max={}", sizes.max_content);
+    }
+
+    #[test]
+    fn flex_item_ink_overflow_stays_border_local() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! { width: p(200.0), height: p(50.0) });
+        child_box(&mut tree, flex, style! { width: p(50.0), height: p(10.0) });
+        let item = child_box(&mut tree, flex, style! { width: p(50.0), height: p(10.0) });
+        child_box(&mut tree, item, style! { width: p(200.0), height: p(20.0) });
+        let (frags, root) = layout(&tree, flex);
+        let item_ink = find(&frags, root, item).ink_overflow(&frags);
+        assert!((item_ink.x - 0.0).abs() < 1e-3, "ink x={}", item_ink.x);
+        assert!((item_ink.y - 0.0).abs() < 1e-3, "ink y={}", item_ink.y);
+        assert!((item_ink.width - 200.0).abs() < 1e-3, "ink width={}", item_ink.width);
+        let flex_ink = find(&frags, root, flex).ink_overflow(&frags);
+        assert!(flex_ink.width >= 249.0, "container ink width={}", flex_ink.width);
     }
 
     #[test]
