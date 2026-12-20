@@ -6,9 +6,10 @@
 
 use std::iter::Peekable;
 use std::str::CharIndices;
+use std::sync::OnceLock;
 
 use icu_segmenter::options::LineBreakOptions;
-use icu_segmenter::LineSegmenter;
+use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed};
 use unicode_bidi::{BidiInfo, Level};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -87,6 +88,23 @@ pub fn collapse_whitespace_into(
     is_bidi_control_only(&out_text[start_len..])
 }
 
+/// Append collapsed bytes of `input`, returning `(is_bidi_control_only, is_ascii)`.
+pub fn collapse_whitespace_into_ascii_flag(
+    input: &str,
+    mode: WhiteSpaceMode,
+    trim_leading_space: bool,
+    out_text: &mut String,
+) -> (bool, bool) {
+    let start_len = out_text.len();
+    collapse_no_map(input, mode, trim_leading_space, out_text);
+    let slice = &out_text[start_len..];
+    if slice.is_ascii() {
+        (false, true)
+    } else {
+        (is_bidi_control_only(slice), false)
+    }
+}
+
 fn collapse_no_map(input: &str, mode: WhiteSpaceMode, trim_leading_space: bool, out: &mut String) {
     out.reserve(input.len());
     if !mode.collapses_spaces() {
@@ -133,12 +151,12 @@ fn collapse_single_line(input: &str, trim_leading_space: bool, out: &mut String)
     }
     while i < len {
         let run_start = i;
-        while i < len {
-            let b = bytes[i];
-            if !is_ascii_whitespace_byte(b) {
-                i += 1;
-                continue;
+        loop {
+            i = find_next_ws_byte(bytes, i);
+            if i >= len {
+                break;
             }
+            let b = bytes[i];
             if b == b' ' && i + 1 < len && !is_ascii_whitespace_byte(bytes[i + 1]) {
                 i += 1;
                 continue;
@@ -180,12 +198,12 @@ fn collapse_preserving_newlines(input: &str, trim_leading_space: bool, out: &mut
         }
         flush_pending_space_text(out, start_len, trim_leading_space, &mut pending);
         let run_start = i;
-        while i < len {
-            let c = bytes[i];
-            if !is_ascii_whitespace_byte(c) {
-                i += 1;
-                continue;
+        loop {
+            i = find_next_ws_byte(bytes, i);
+            if i >= len {
+                break;
             }
+            let c = bytes[i];
             if c == b' ' && i + 1 < len && !is_ascii_whitespace_byte(bytes[i + 1]) {
                 i += 1;
                 continue;
@@ -215,6 +233,87 @@ fn flush_pending_space_text(
 #[inline]
 fn is_ascii_whitespace_byte(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+#[inline]
+fn find_next_ws_byte(bytes: &[u8], start: usize) -> usize {
+    find_next_of_four::<b' ', b'\t', b'\n', b'\r'>(bytes, start)
+}
+
+#[inline]
+fn find_next_ascii_break_byte(bytes: &[u8], start: usize) -> usize {
+    find_next_of_four::<b' ', b'\t', b'\n', b'-'>(bytes, start)
+}
+
+#[inline]
+fn find_next_of_four<const N0: u8, const N1: u8, const N2: u8, const N3: u8>(
+    bytes: &[u8],
+    start: usize,
+) -> usize {
+    let len = bytes.len();
+    if start >= len {
+        return len;
+    }
+    let rest = &bytes[start..];
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{u64x2, u8x16_bitmask, u8x16_eq, u8x16_splat, v128_or};
+        let mut offset = 0usize;
+        for chunk in rest.chunks_exact(16) {
+            let low = u64::from_le_bytes(chunk[..8].try_into().unwrap());
+            let high = u64::from_le_bytes(chunk[8..].try_into().unwrap());
+            let value = u64x2(low, high);
+            let mask = u8x16_eq(value, u8x16_splat(N0));
+            let mask = v128_or(mask, u8x16_eq(value, u8x16_splat(N1)));
+            let mask = v128_or(mask, u8x16_eq(value, u8x16_splat(N2)));
+            let mask = v128_or(mask, u8x16_eq(value, u8x16_splat(N3)));
+            let bits = u8x16_bitmask(mask);
+            if bits != 0 {
+                return start + offset + bits.trailing_zeros() as usize;
+            }
+            offset += 16;
+        }
+        let mut pos = start + offset;
+        while pos < len {
+            let b = bytes[pos];
+            if b == N0 || b == N1 || b == N2 || b == N3 {
+                return pos;
+            }
+            pos += 1;
+        }
+        len
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+        const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+        let s0 = u64::from(N0) * LOW_BITS;
+        let s1 = u64::from(N1) * LOW_BITS;
+        let s2 = u64::from(N2) * LOW_BITS;
+        let s3 = u64::from(N3) * LOW_BITS;
+        let zero_mask = |word: u64| word.wrapping_sub(LOW_BITS) & !word & HIGH_BITS;
+        let mut offset = 0usize;
+        for chunk in rest.chunks_exact(8) {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            let mask = zero_mask(word ^ s0)
+                | zero_mask(word ^ s1)
+                | zero_mask(word ^ s2)
+                | zero_mask(word ^ s3);
+            if mask != 0 {
+                return start + offset + (mask.trailing_zeros() / 8) as usize;
+            }
+            offset += 8;
+        }
+        let mut pos = start + offset;
+        while pos < len {
+            let b = bytes[pos];
+            if b == N0 || b == N1 || b == N2 || b == N3 {
+                return pos;
+            }
+            pos += 1;
+        }
+        len
+    }
 }
 
 /// Apply CSS Text 3 white-space collapsing to `input`.
@@ -360,11 +459,21 @@ impl BidiRun {
 
 /// Resolve UAX #9 bidi runs into a caller-owned scratch buffer.
 pub fn resolve_bidi_runs_into(text: &str, base_rtl: bool, out: &mut Vec<BidiRun>) {
+    resolve_bidi_runs_known_ascii(text, base_rtl, text.is_ascii(), out);
+}
+
+/// Resolve UAX #9 bidi runs when the caller already knows whether `text` is ASCII.
+pub fn resolve_bidi_runs_known_ascii(
+    text: &str,
+    base_rtl: bool,
+    is_ascii: bool,
+    out: &mut Vec<BidiRun>,
+) {
     out.clear();
     if text.is_empty() {
         return;
     }
-    if !base_rtl && is_trivially_ltr(text) {
+    if !base_rtl && is_trivially_ltr_known_ascii(text, is_ascii) {
         out.push(BidiRun {
             start: 0,
             end: saturating_u32(text.len()),
@@ -378,8 +487,13 @@ pub fn resolve_bidi_runs_into(text: &str, base_rtl: bool, out: &mut Vec<BidiRun>
 }
 
 /// True when every scalar has an LTR-neutral or LTR bidi class under level 0.
+#[cfg(test)]
 fn is_trivially_ltr(text: &str) -> bool {
-    if text.is_ascii() {
+    is_trivially_ltr_known_ascii(text, text.is_ascii())
+}
+
+fn is_trivially_ltr_known_ascii(text: &str, is_ascii: bool) -> bool {
+    if is_ascii {
         return true;
     }
     !text.chars().any(char_may_trigger_bidi)
@@ -477,38 +591,43 @@ pub struct BreakOpportunity {
 
 /// Find UAX #14 line break opportunities into a caller-owned scratch buffer.
 pub fn line_break_opportunities_into(text: &str, out: &mut Vec<BreakOpportunity>) {
+    line_break_opportunities_known_ascii(text, text.is_ascii(), out);
+}
+
+/// Find UAX #14 line breaks when the caller already knows whether `text` is ASCII.
+pub fn line_break_opportunities_known_ascii(
+    text: &str,
+    is_ascii: bool,
+    out: &mut Vec<BreakOpportunity>,
+) {
     out.clear();
     if text.is_empty() {
         return;
     }
-    if text.is_ascii() {
+    if is_ascii {
         ascii_line_breaks(text.as_bytes(), out);
         return;
     }
-    thread_local! {
-        static SEGMENTER: icu_segmenter::LineSegmenterBorrowed<'static> =
-            LineSegmenter::new_auto(LineBreakOptions::default());
-    }
-    SEGMENTER.with(|segmenter| {
-        for offset in segmenter.segment_str(text) {
-            if offset == 0 || offset >= text.len() {
-                continue;
-            }
-            let mandatory = text[..offset]
-                .chars()
-                .next_back()
-                .is_some_and(is_mandatory_line_break);
-            out.push(BreakOpportunity {
-                byte_offset: saturating_u32(offset),
-                mandatory,
-            });
+    static SEGMENTER: OnceLock<LineSegmenterBorrowed<'static>> = OnceLock::new();
+    let segmenter = SEGMENTER.get_or_init(|| LineSegmenter::new_auto(LineBreakOptions::default()));
+    for offset in segmenter.segment_str(text) {
+        if offset == 0 || offset >= text.len() {
+            continue;
         }
-    });
+        let mandatory = text[..offset]
+            .chars()
+            .next_back()
+            .is_some_and(is_mandatory_line_break);
+        out.push(BreakOpportunity {
+            byte_offset: saturating_u32(offset),
+            mandatory,
+        });
+    }
 }
 
 fn ascii_line_breaks(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
     let len = bytes.len();
-    let mut i = 0;
+    let mut i = find_next_ascii_break_byte(bytes, 0);
     while i < len {
         let b = bytes[i];
         if b == b'\n' {
@@ -519,9 +638,7 @@ fn ascii_line_breaks(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
                 });
             }
             i += 1;
-            continue;
-        }
-        if b == b' ' || b == b'\t' {
+        } else if b == b' ' || b == b'\t' {
             while i + 1 < len && (bytes[i + 1] == b' ' || bytes[i + 1] == b'\t') {
                 i += 1;
             }
@@ -532,15 +649,16 @@ fn ascii_line_breaks(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
                 });
             }
             i += 1;
-            continue;
+        } else {
+            if i + 1 < len && bytes[i + 1].is_ascii_alphabetic() {
+                out.push(BreakOpportunity {
+                    byte_offset: saturating_u32(i + 1),
+                    mandatory: false,
+                });
+            }
+            i += 1;
         }
-        if b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_alphabetic() {
-            out.push(BreakOpportunity {
-                byte_offset: saturating_u32(i + 1),
-                mandatory: false,
-            });
-        }
-        i += 1;
+        i = find_next_ascii_break_byte(bytes, i);
     }
 }
 
@@ -571,9 +689,12 @@ fn saturating_u32(value: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        char_may_trigger_bidi, collapse_whitespace, collapse_whitespace_into, grapheme_boundaries,
-        is_trivially_ltr, line_break_opportunities, next_tab_stop, resolve_bidi_runs,
-        resolve_bidi_runs_into, visual_reorder_levels, BidiRun, BreakOpportunity, WhiteSpaceMode,
+        ascii_line_breaks, char_may_trigger_bidi, collapse_whitespace, collapse_whitespace_into,
+        collapse_whitespace_into_ascii_flag, find_next_ascii_break_byte, find_next_ws_byte,
+        grapheme_boundaries, is_trivially_ltr, line_break_opportunities,
+        line_break_opportunities_known_ascii, next_tab_stop, resolve_bidi_runs,
+        resolve_bidi_runs_into, resolve_bidi_runs_known_ascii, visual_reorder_levels, BidiRun,
+        BreakOpportunity, WhiteSpaceMode,
     };
     use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 
@@ -899,6 +1020,196 @@ mod tests {
             line_break_opportunities("a\u{2028}b\u{2029}c"),
             vec![br(4, true), br(8, true)]
         );
+    }
+
+    fn scalar_find_next(bytes: &[u8], start: usize, needles: &[u8]) -> usize {
+        if start >= bytes.len() {
+            return bytes.len();
+        }
+        for (index, &byte) in bytes.iter().enumerate().skip(start) {
+            if needles.contains(&byte) {
+                return index;
+            }
+        }
+        bytes.len()
+    }
+
+    #[test]
+    fn scanner_helpers_match_scalar_reference_at_boundaries() {
+        let lengths = [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33];
+        let ws = *b" \t\n\r";
+        let brk = *b" \t\n-";
+        for len in lengths {
+            let mut bytes = vec![b'a'; len];
+            for start in 0..=len {
+                assert_eq!(
+                    find_next_ws_byte(&bytes, start),
+                    scalar_find_next(&bytes, start, &ws),
+                    "ws len={len} start={start}"
+                );
+                assert_eq!(
+                    find_next_ascii_break_byte(&bytes, start),
+                    scalar_find_next(&bytes, start, &brk),
+                    "break len={len} start={start}"
+                );
+            }
+            for pos in 0..len {
+                for &needle in b" \t\n\r-" {
+                    bytes[pos] = needle;
+                    for start in 0..=len {
+                        assert_eq!(
+                            find_next_ws_byte(&bytes, start),
+                            scalar_find_next(&bytes, start, &ws),
+                            "ws len={len} pos={pos} start={start}"
+                        );
+                        assert_eq!(
+                            find_next_ascii_break_byte(&bytes, start),
+                            scalar_find_next(&bytes, start, &brk),
+                            "break len={len} pos={pos} start={start}"
+                        );
+                    }
+                    bytes[pos] = b'a';
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collapse_and_ascii_breaks_match_scalar_reference_at_boundaries() {
+        let pattern = "a b\tc\nd\r\n  e- f  g-h i \t j\nklmno pqrst";
+        assert!(pattern.len() > 33);
+        let modes = [
+            WhiteSpaceMode::Normal,
+            WhiteSpaceMode::Nowrap,
+            WhiteSpaceMode::Pre,
+            WhiteSpaceMode::PreWrap,
+            WhiteSpaceMode::PreLine,
+            WhiteSpaceMode::BreakSpaces,
+        ];
+        for end in 0..=pattern.len() {
+            let input = &pattern[..end];
+            for mode in modes {
+                for trim in [true, false] {
+                    let mut out = String::new();
+                    let bidi = collapse_whitespace_into(input, mode, trim, &mut out, None);
+                    let expected = collapse_reference(input, mode, trim);
+                    assert_eq!(out, expected, "{input:?} {mode:?} trim={trim}");
+                    assert_eq!(bidi, is_bidi_only(&expected));
+                    let mut flag_out = String::new();
+                    let (flag_bidi, is_ascii) =
+                        collapse_whitespace_into_ascii_flag(input, mode, trim, &mut flag_out);
+                    assert_eq!(flag_out, expected);
+                    assert_eq!(flag_bidi, is_bidi_only(&expected));
+                    assert_eq!(is_ascii, expected.is_ascii());
+                }
+            }
+            let expected_breaks = scalar_ascii_line_breaks(input.as_bytes());
+            let mut breaks = Vec::new();
+            ascii_line_breaks(input.as_bytes(), &mut breaks);
+            assert_eq!(breaks, expected_breaks, "{input:?}");
+            assert_eq!(
+                line_break_opportunities(input),
+                expected_breaks,
+                "{input:?}"
+            );
+        }
+        for input in ["", "a", "a ", "a-", "a-b", "a  b", "a\tb", "a\nb", "  \t\n"] {
+            assert_eq!(
+                line_break_opportunities(input),
+                scalar_ascii_line_breaks(input.as_bytes())
+            );
+        }
+        let lengths = [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33];
+        for len in lengths {
+            for pos in 0..len {
+                for &needle in b" \t\n\r-" {
+                    let mut bytes = vec![b'a'; len];
+                    bytes[pos] = needle;
+                    let input = std::str::from_utf8(&bytes).expect("ascii probe");
+                    let expected_breaks = scalar_ascii_line_breaks(&bytes);
+                    let mut breaks = Vec::new();
+                    ascii_line_breaks(&bytes, &mut breaks);
+                    assert_eq!(breaks, expected_breaks, "{input:?}");
+                    let mut out = String::new();
+                    collapse_whitespace_into(input, WhiteSpaceMode::Normal, true, &mut out, None);
+                    let expected = collapse_reference(input, WhiteSpaceMode::Normal, true);
+                    assert_eq!(out, expected, "{input:?}");
+                }
+            }
+        }
+        for input in ["\u{e9} x", "\u{4f60}\u{597d}  \u{4e16}\u{754c}", "\u{a0}"] {
+            let mut out = String::new();
+            let (flag_bidi, is_ascii) =
+                collapse_whitespace_into_ascii_flag(input, WhiteSpaceMode::Normal, true, &mut out);
+            assert_eq!(out, collapse_reference(input, WhiteSpaceMode::Normal, true));
+            assert_eq!(flag_bidi, is_bidi_only(&out));
+            assert!(!is_ascii, "{input:?}");
+        }
+    }
+
+    fn is_bidi_only(text: &str) -> bool {
+        !text.is_empty() && text.chars().all(super::is_bidi_control)
+    }
+
+    fn scalar_ascii_line_breaks(bytes: &[u8]) -> Vec<BreakOpportunity> {
+        let len = bytes.len();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < len {
+            let b = bytes[i];
+            if b == b'\n' {
+                if i + 1 < len {
+                    out.push(br((i + 1) as u32, true));
+                }
+                i += 1;
+                continue;
+            }
+            if b == b' ' || b == b'\t' {
+                while i + 1 < len && (bytes[i + 1] == b' ' || bytes[i + 1] == b'\t') {
+                    i += 1;
+                }
+                if i + 1 < len && bytes[i + 1] != b'\n' {
+                    out.push(br((i + 1) as u32, false));
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_alphabetic() {
+                out.push(br((i + 1) as u32, false));
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn known_ascii_variants_match_auto_detection() {
+        let samples = [
+            "",
+            "hello world",
+            "a\tb\nc-d",
+            "你好世界",
+            "abc אבג",
+            "emoji 👨‍👩‍👧 test",
+        ];
+        for text in samples {
+            let is_ascii = text.is_ascii();
+            let flags: &[bool] = if is_ascii { &[true, false] } else { &[false] };
+            for base_rtl in [false, true] {
+                let expected = resolve_bidi_runs(text, base_rtl);
+                for &flag in flags {
+                    let mut runs = Vec::new();
+                    resolve_bidi_runs_known_ascii(text, base_rtl, flag, &mut runs);
+                    assert_eq!(runs, expected, "{text:?} base_rtl={base_rtl} flag={flag}");
+                }
+            }
+            let expected_breaks = line_break_opportunities(text);
+            for &flag in flags {
+                let mut breaks = Vec::new();
+                line_break_opportunities_known_ascii(text, flag, &mut breaks);
+                assert_eq!(breaks, expected_breaks, "{text:?} flag={flag}");
+            }
+        }
     }
 
     #[test]

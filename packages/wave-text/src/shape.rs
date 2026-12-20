@@ -17,6 +17,8 @@ pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 8192;
 
 const PLAN_CACHE_MAX_ENTRIES: usize = 64;
 const CACHEABLE_WORD_MAX_BYTES: usize = 64;
+const ADVANCE_CACHE_MAX_ENTRIES: usize = 32_768;
+const ADVANCE_CACHE_WORD_BUF_MAX_BYTES: usize = 512 * 1024;
 const FLAG_UNSAFE_TO_BREAK: u8 = 0x01;
 const FALLBACK_ADVANCE_RATIO: f32 = 0.6;
 const _: () = assert!(size_of::<ShapedGlyph>() <= 28);
@@ -244,9 +246,94 @@ impl WordShapeCache {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct WordAdvanceEntry {
+    word_start: u32,
+    word_len: u16,
+    trim_len: u16,
+    unit_advance: f32,
+    unit_trailing: f32,
+}
+const _: () = assert!(size_of::<WordAdvanceEntry>() <= 20);
+
+#[derive(Debug)]
+struct WordAdvanceCache {
+    entries: FxHashMap<WordShapeKey, WordAdvanceEntry>,
+    word_buf: String,
+    hits: u64,
+    misses: u64,
+}
+
+impl WordAdvanceCache {
+    fn new() -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            word_buf: String::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    #[inline]
+    fn word_str(&self, entry: WordAdvanceEntry) -> &str {
+        let s = entry.word_start as usize;
+        &self.word_buf[s..s + entry.word_len as usize]
+    }
+
+    #[inline]
+    fn get(&self, key: WordShapeKey, word: &str, trim_local_offset: usize) -> Option<(f32, f32)> {
+        let entry = *self.entries.get(&key)?;
+        if self.word_str(entry) != word {
+            return None;
+        }
+        if trim_local_offset >= word.len() {
+            return Some((entry.unit_advance, 0.0));
+        }
+        if trim_local_offset == entry.trim_len as usize {
+            return Some((entry.unit_advance, entry.unit_trailing));
+        }
+        None
+    }
+
+    fn insert(
+        &mut self,
+        key: WordShapeKey,
+        word: &str,
+        trim_local_offset: usize,
+        unit_advance: f32,
+        unit_trailing: f32,
+    ) {
+        let Ok(word_len) = u16::try_from(word.len()) else {
+            return;
+        };
+        let trim_len = u16::try_from(trim_local_offset).unwrap_or(u16::MAX);
+        if self.entries.len() >= ADVANCE_CACHE_MAX_ENTRIES
+            || self.word_buf.len() + word.len() > ADVANCE_CACHE_WORD_BUF_MAX_BYTES
+        {
+            self.clear();
+        }
+        let word_start = u32::try_from(self.word_buf.len()).unwrap_or(u32::MAX);
+        self.word_buf.push_str(word);
+        let entry = WordAdvanceEntry {
+            word_start,
+            word_len,
+            trim_len,
+            unit_advance,
+            unit_trailing,
+        };
+        self.entries.insert(key, entry);
+    }
+
+    fn clear(&mut self) {
+        self.entries = FxHashMap::default();
+        self.word_buf = String::new();
+    }
+}
+
 /// Stateful text shaper with a bounded global word-shape cache.
 pub struct Shaper {
     cache: WordShapeCache,
+    advance_cache: WordAdvanceCache,
     buffer: Buffer,
     font_cache: FxHashMap<(u32, u32, u32), Font>,
     plan_cache: FxHashMap<PlanKey, ShapePlan>,
@@ -278,6 +365,7 @@ impl Shaper {
     pub fn with_cache_cap(max_entries: usize) -> Self {
         Self {
             cache: WordShapeCache::new(max_entries),
+            advance_cache: WordAdvanceCache::new(),
             buffer: Buffer::new(),
             font_cache: FxHashMap::default(),
             plan_cache: FxHashMap::default(),
@@ -328,25 +416,69 @@ impl Shaper {
         if params.font_bytes.is_empty() {
             return measure_fallback_advance(&params, trim_local_offset);
         }
-        let cache_key = self.cache_key_for(&params);
-        if let Some(key) = cache_key {
-            if let Some(&entry) = self.cache.entries.get(&key) {
-                if self.cache.word_str(entry) == params.text {
-                    self.cache.hits = self.cache.hits.saturating_add(1);
-                    let unit_trailing = if trim_local_offset >= params.text.len() {
-                        0.0
-                    } else {
-                        sum_trailing_advance(
-                            self.cache.glyph_slice(entry),
-                            trim_local_offset,
-                            params.is_vertical,
-                        )
-                    };
-                    let scale = params.font_size_px;
-                    return (entry.advance * scale, unit_trailing * scale);
-                }
+        let Some(key) = self.cache_key_for(&params) else {
+            return self.measure_uncached_advance(params, trim_local_offset, scratch);
+        };
+        if let Some((unit_advance, unit_trailing)) =
+            self.advance_cache.get(key, params.text, trim_local_offset)
+        {
+            self.advance_cache.hits = self.advance_cache.hits.saturating_add(1);
+            let scale = params.font_size_px;
+            return (unit_advance * scale, unit_trailing * scale);
+        }
+        if let Some(&entry) = self.cache.entries.get(&key) {
+            if self.cache.word_str(entry) == params.text {
+                self.cache.hits = self.cache.hits.saturating_add(1);
+                let unit_trailing = if trim_local_offset >= params.text.len() {
+                    0.0
+                } else {
+                    sum_trailing_advance(
+                        self.cache.glyph_slice(entry),
+                        trim_local_offset,
+                        params.is_vertical,
+                    )
+                };
+                self.advance_cache.insert(
+                    key,
+                    params.text,
+                    trim_local_offset,
+                    entry.advance,
+                    unit_trailing,
+                );
+                let scale = params.font_size_px;
+                return (entry.advance * scale, unit_trailing * scale);
             }
         }
+        self.advance_cache.misses = self.advance_cache.misses.saturating_add(1);
+        let mark = scratch.glyphs.len();
+        let run_mark = scratch.runs.len();
+        let unit_advance = self.shape_unit_glyphs(&params, scratch);
+        let unit_trailing = trailing_unit_advance(
+            &scratch.glyphs[mark..],
+            params.source_offset,
+            trim_local_offset,
+            params.text.len(),
+            params.is_vertical,
+        );
+        scratch.glyphs.truncate(mark);
+        scratch.runs.truncate(run_mark);
+        self.advance_cache.insert(
+            key,
+            params.text,
+            trim_local_offset,
+            unit_advance,
+            unit_trailing,
+        );
+        let scale = params.font_size_px;
+        (unit_advance * scale, unit_trailing * scale)
+    }
+
+    fn measure_uncached_advance(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        trim_local_offset: usize,
+        scratch: &mut ShapedBuffer,
+    ) -> (f32, f32) {
         let mark = scratch.glyphs.len();
         let run_mark = scratch.runs.len();
         self.shape_run(params, scratch);
@@ -371,23 +503,25 @@ impl Shaper {
     /// Release cached word shapes and shaping scratch allocations.
     pub fn release_scratch(&mut self) {
         self.cache.clear();
+        self.advance_cache.clear();
         self.plan_cache.clear();
         self.buffer = Buffer::new();
     }
 
     /// Return the number of cached word shapes.
     pub fn cache_len(&self) -> usize {
-        self.cache.entries.len()
+        self.cache.entries.len() + self.advance_cache.entries.len()
     }
     /// Return the number of word-shape cache hits.
     pub fn cache_hits(&self) -> u64 {
-        self.cache.hits
+        self.cache.hits.saturating_add(self.advance_cache.hits)
     }
     /// Return the number of word-shape cache misses.
     pub fn cache_misses(&self) -> u64 {
-        self.cache.misses
+        self.cache.misses.saturating_add(self.advance_cache.misses)
     }
 
+    #[inline]
     fn cache_key_for(&self, params: &ShapeRunParams<'_>) -> Option<WordShapeKey> {
         let text = params.text;
         let body = text.strip_suffix(' ').unwrap_or(text);
@@ -396,7 +530,7 @@ impl Shaper {
             || text.len() > CACHEABLE_WORD_MAX_BYTES
             || params.letter_spacing != 0.0
             || params.word_spacing != 0.0
-            || body.chars().any(char::is_whitespace)
+            || contains_whitespace(body)
         {
             return None;
         }
@@ -501,9 +635,58 @@ fn shape_with_cached_plan(
 }
 
 fn hash_word(text: &str) -> u64 {
-    text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let bytes = text.as_bytes();
+    let mut hash = 0u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    let remainder = chunks.remainder();
+    if !remainder.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..remainder.len()].copy_from_slice(remainder);
+        let word = u64::from_le_bytes(tail);
+        hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    hash
+}
+
+#[inline]
+fn contains_whitespace(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= 0x80 {
+            return text.chars().any(char::is_whitespace);
+        }
+        if matches!(b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn trailing_unit_advance(
+    glyphs: &[ShapedGlyph],
+    source_offset: u32,
+    trim_local_offset: usize,
+    text_len: usize,
+    is_vertical: bool,
+) -> f32 {
+    if trim_local_offset >= text_len {
+        return 0.0;
+    }
+    let trim_abs =
+        source_offset.saturating_add(u32::try_from(trim_local_offset).unwrap_or(u32::MAX));
+    glyphs
+        .iter()
+        .filter(|glyph| glyph.cluster >= trim_abs)
+        .map(|glyph| primary_advance(glyph, is_vertical))
+        .sum()
 }
 fn build_unit_glyph(
     info: &GlyphInfo,
@@ -696,7 +879,7 @@ fn push_fallback_unit_glyph(
 }
 #[cfg(test)]
 mod tests {
-    use super::{ShapedBuffer, ShapedGlyph, ShapeRunParams, Shaper};
+    use super::{contains_whitespace, ShapedBuffer, ShapedGlyph, ShapeRunParams, Shaper};
     use harfrust::{shape, Buffer, Direction, Font, ShapeOptions, ShapePlan, ShaperFont};
     use std::mem::size_of;
 
@@ -833,6 +1016,80 @@ mod tests {
             measure_and_shape(&mut shaper, vertical, 2).1
         );
     }
+    #[test]
+    fn contains_whitespace_matches_char_is_whitespace() {
+        let samples = [
+            "",
+            "abc",
+            "hello world",
+            "a\tb",
+            "a\nb",
+            "a\u{b}b",
+            "a\u{c}b",
+            "a\rb",
+            "a\u{a0}b",
+            "a\u{2000}b",
+            "caf\u{e9}",
+            "caf\u{e9} x",
+            "\u{200b}",
+        ];
+        for text in samples {
+            assert_eq!(
+                contains_whitespace(text),
+                text.chars().any(char::is_whitespace),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn measure_run_advance_matches_real_font_shaping_and_caches() {
+        let Some(font_bytes) =
+            real_font_bytes("NotoSans.ttf").or_else(|| real_font_bytes("Arimo.ttf"))
+        else {
+            return;
+        };
+        let mut shaper = Shaper::new();
+        let mut p = params("hello ");
+        p.font_id = 7;
+        p.font_bytes = &font_bytes;
+        p.font_size_px = 16.0;
+        let mut scratch = ShapedBuffer::default();
+        let first = shaper.measure_run_advance(p, 5, &mut scratch);
+        assert_eq!(shaper.cache.entries.len(), 0);
+        assert_eq!(shaper.advance_cache.entries.len(), 1);
+        assert_eq!((shaper.cache_hits(), shaper.cache_misses()), (0, 1));
+        let second = shaper.measure_run_advance(p, 5, &mut scratch);
+        assert_eq!(first, second);
+        assert_eq!((shaper.cache_hits(), shaper.cache_misses()), (1, 1));
+        assert_eq!(shaper.cache_len(), 1);
+        let shaped = shape_one(&mut shaper, p);
+        let total: f32 = shaped.runs.iter().map(|run| run.advance).sum();
+        let trailing: f32 = shaped
+            .glyphs
+            .iter()
+            .filter(|glyph| glyph.cluster >= 5)
+            .map(|glyph| glyph.x_advance)
+            .sum();
+        assert!((first.0 - total).abs() < 1e-4, "{first:?} vs {total}");
+        assert!((first.1 - trailing).abs() < 1e-4, "{first:?} vs {trailing}");
+        let other_trim = shaper.measure_run_advance(p, 2, &mut scratch);
+        let expected_trailing: f32 = shaped
+            .glyphs
+            .iter()
+            .filter(|glyph| glyph.cluster >= 2)
+            .map(|glyph| glyph.x_advance)
+            .sum();
+        assert!((other_trim.0 - total).abs() < 1e-4);
+        assert!((other_trim.1 - expected_trailing).abs() < 1e-4);
+        let no_trailing = shaper.measure_run_advance(p, p.text.len(), &mut scratch);
+        assert_eq!(no_trailing.1, 0.0);
+        assert_eq!(shaper.cache.entries.len(), 1);
+        shaper.release_scratch();
+        assert_eq!(shaper.cache_len(), 0);
+        assert_eq!(shaper.advance_cache.entries.len(), 0);
+    }
+
     #[test]
     fn word_cache_hits_caps_and_invalidates() {
         let mut shaper = Shaper::with_cache_cap(2);

@@ -104,6 +104,22 @@ impl FontMetrics {
     pub fn line_height_normal(&self) -> f32 {
         self.ascent + self.descent + self.line_gap
     }
+
+    #[inline]
+    fn scaled(self, size_px: f32) -> Self {
+        Self {
+            ascent: self.ascent * size_px,
+            descent: self.descent * size_px,
+            line_gap: self.line_gap * size_px,
+            units_per_em: self.units_per_em,
+            x_height: self.x_height * size_px,
+            cap_height: self.cap_height * size_px,
+            underline_offset: self.underline_offset * size_px,
+            underline_thickness: self.underline_thickness * size_px,
+            strikeout_offset: self.strikeout_offset * size_px,
+            strikeout_thickness: self.strikeout_thickness * size_px,
+        }
+    }
 }
 
 /// Failure while decompressing, parsing or registering font bytes.
@@ -137,6 +153,7 @@ pub struct RegisteredFont {
     weight: f32,
     style: FontStyle,
     unicode_ranges: Vec<UnicodeRange>,
+    unit_metrics: FontMetrics,
     #[allow(dead_code)]
     generation: u32,
 }
@@ -237,6 +254,7 @@ impl FontRegistry {
             };
             let index = start + face_index as usize;
             ids.push(FontId::from_index(index as u32).ok_or(FontError::TooManyFonts)?);
+            let unit_metrics = unit_metrics_for(&font);
             new_fonts.push(RegisteredFont {
                 blob: blob.clone(),
                 face_index,
@@ -244,6 +262,7 @@ impl FontRegistry {
                 weight: attributes.weight.value(),
                 style,
                 unicode_ranges: unicode_ranges.clone(),
+                unit_metrics,
                 generation,
             });
         }
@@ -295,12 +314,17 @@ impl FontRegistry {
     }
 
     /// Compute pixel-scaled metrics for a registered face.
+    #[inline]
     pub fn metrics(&self, id: FontId, font_size_px: f32) -> Option<FontMetrics> {
         let font = self.fonts.get(id.index() as usize)?;
-        let font_ref = FontRef::from_index(font.blob.data(), font.face_index).ok()?;
         let size_px = sanitize_size(font_size_px);
-        let metrics = Metrics::new(&font_ref, Size::new(size_px), LocationRef::default());
-        Some(metrics_from_skrifa(&metrics, size_px))
+        if font.unit_metrics.units_per_em == 0 {
+            // Skrifa ignores size when units_per_em is zero, so keep the slow path.
+            let font_ref = FontRef::from_index(font.blob.data(), font.face_index).ok()?;
+            let metrics = Metrics::new(&font_ref, Size::new(size_px), LocationRef::default());
+            return Some(metrics_from_skrifa(&metrics, size_px));
+        }
+        Some(font.unit_metrics.scaled(size_px))
     }
 
     /// Deterministic metrics used when no font has been loaded.
@@ -392,6 +416,10 @@ fn sanitize_size(font_size_px: f32) -> f32 {
         true => font_size_px,
         false => 0.0,
     }
+}
+fn unit_metrics_for(font: &FontRef<'_>) -> FontMetrics {
+    let metrics = Metrics::new(font, Size::new(1.0), LocationRef::default());
+    metrics_from_skrifa(&metrics, 1.0)
 }
 fn finite_or(value: f32, fallback: f32) -> f32 {
     match value.is_finite() {
@@ -513,10 +541,14 @@ fn oblique_candidate_rank(requested: f32, candidate: f32) -> (u8, f32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        style_match_score, weight_match_score, FontError, FontId, FontRegistry,
+        metrics_from_skrifa, sanitize_size, style_match_score, weight_match_score, FontError,
+        FontId, FontRegistry,
         FontStyle::{Italic, Normal, Oblique},
         FontWeight, GenericFamily, UnicodeRange,
     };
+    use skrifa::instance::{LocationRef, Size};
+    use skrifa::metrics::Metrics;
+    use skrifa::FontRef;
 
     #[test]
     fn unicode_range_and_fallback_metrics_checks() {
@@ -598,5 +630,81 @@ mod tests {
         let before = registry.generation();
         registry.set_generic_family(GenericFamily::Serif, "Noto Serif");
         assert_eq!(registry.generation(), before.wrapping_add(1));
+    }
+
+    fn real_font_bytes(name: &str) -> Option<Vec<u8>> {
+        let candidates = [
+            format!("packages/engine/public/fonts/{name}"),
+            format!("../../engine/public/fonts/{name}"),
+        ];
+        candidates.iter().find_map(|path| std::fs::read(path).ok())
+    }
+
+    #[test]
+    fn registered_metrics_match_direct_skrifa_scaling() {
+        let Some(bytes) = real_font_bytes("Arimo.ttf").or_else(|| real_font_bytes("NotoSans.ttf"))
+        else {
+            return;
+        };
+        let mut registry = FontRegistry::new();
+        let ids = registry
+            .register_font_bytes(bytes, Some("Test"), Vec::new())
+            .expect("font registers");
+        let id = ids[0];
+        let (data, face_index) = registry.font_data(id).expect("registered font data");
+        let font_ref = FontRef::from_index(data, face_index).expect("font parses");
+        let sizes = [
+            0.0_f32,
+            1.0,
+            10.0,
+            12.0,
+            13.5,
+            16.0,
+            24.0,
+            48.0,
+            -4.0,
+            f32::NAN,
+            f32::INFINITY,
+        ];
+        for size in sizes {
+            let got = registry.metrics(id, size).expect("metrics exist");
+            let expected_size = sanitize_size(size);
+            let metrics = Metrics::new(&font_ref, Size::new(expected_size), LocationRef::default());
+            let expected = metrics_from_skrifa(&metrics, expected_size);
+            assert_eq!(got.units_per_em, expected.units_per_em, "size={size}");
+            let pairs = [
+                ("ascent", got.ascent, expected.ascent),
+                ("descent", got.descent, expected.descent),
+                ("line_gap", got.line_gap, expected.line_gap),
+                ("x_height", got.x_height, expected.x_height),
+                ("cap_height", got.cap_height, expected.cap_height),
+                (
+                    "underline_offset",
+                    got.underline_offset,
+                    expected.underline_offset,
+                ),
+                (
+                    "underline_thickness",
+                    got.underline_thickness,
+                    expected.underline_thickness,
+                ),
+                (
+                    "strikeout_offset",
+                    got.strikeout_offset,
+                    expected.strikeout_offset,
+                ),
+                (
+                    "strikeout_thickness",
+                    got.strikeout_thickness,
+                    expected.strikeout_thickness,
+                ),
+            ];
+            for (name, got, expected) in pairs {
+                assert!(
+                    (got - expected).abs() <= 1e-4,
+                    "{name} size={size}: got={got} expected={expected}"
+                );
+            }
+        }
     }
 }
