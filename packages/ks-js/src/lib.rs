@@ -11,6 +11,7 @@ pub mod error;
 pub mod gc;
 pub mod heap;
 pub mod host;
+pub mod module;
 pub mod parser;
 pub mod shape;
 pub mod string;
