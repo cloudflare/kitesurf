@@ -22,6 +22,7 @@ _DEPS = [
     "@crates//:stylo",
     "@crates//:stylo_atoms",
     "@crates//:stylo_dom",
+    "@crates//:stylo_static_prefs",
     "@crates//:stylo_traits",
     "@crates//:tendril",
     "@crates//:url",

@@ -18,6 +18,7 @@ smallvec = { workspace = true }
 stylo = { version = "0.25", default-features = false, features = ["servo"] }
 stylo_atoms = "0.25"
 stylo_dom = "0.25"
+stylo_static_prefs = "0.25"
 stylo_traits = "0.25"
 tendril = "0.5"
 url = "2"

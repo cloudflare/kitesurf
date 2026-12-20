@@ -36,6 +36,7 @@ pub const EL_HAS_EXPORTPARTS: u8 = 1 << 3;
 pub const EL_IS_LINK: u8 = 1 << 4;
 pub const EL_HAS_ID: u8 = 1 << 5;
 pub const EL_HAS_STYLESHEET: u8 = 1 << 6;
+pub const EL_CONTENTEDITABLE: u8 = 1 << 7;
 
 /// Compact element and attribute namespace identifier.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -340,6 +341,8 @@ pub struct RareElementData {
     pub after_pseudo: Option<NodeId>,
     pub marker_pseudo: Option<NodeId>,
     pub replaced: Option<Box<ReplacedData>>,
+    pub selected_option: Option<NodeId>,
+    pub select_has_selection: bool,
 }
 
 /// Compact element data (one cache line) backed by [`AttrPool`] and cold [`RareElementData`].

@@ -13,6 +13,7 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 use markup5ever::{local_name, ns, LocalName as M5LocalName, Namespace as M5Namespace};
+use rustc_hash::FxHashMap;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
 use selectors::bloom::BLOOM_HASH_MASK;
 use selectors::matching::{ElementSelectorFlags, MatchingContext, VisitedHandlingMode};
@@ -67,6 +68,11 @@ thread_local! {
     static HINT_BLOCKS: RefCell<Vec<ServoArc<Locked<PropertyDeclarationBlock>>>> =
         const { RefCell::new(Vec::new()) };
     static PART_COLLECTION_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static RESTYLED_LAYOUT_DIRTY: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
+    static AUTO_DIR_CACHE: RefCell<FxHashMap<NodeId, Option<&'static str>>> =
+        RefCell::new(FxHashMap::default());
+    static AUTO_DIR_STACK: RefCell<Vec<AutoFrame>> = const { RefCell::new(Vec::new()) };
+    static AUTO_DIR_CACHING: Cell<bool> = const { Cell::new(false) };
 }
 
 struct PartCollectionGuard;
@@ -634,31 +640,217 @@ fn strong_char_dir(ch: char) -> Option<&'static str> {
     ch.is_alphabetic().then_some("ltr")
 }
 
-fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
-    let mut stack = vec![node];
-    while let Some(id) = stack.pop() {
-        let Some(links) = doc.links(id) else {
-            continue;
-        };
-        match links.kind {
-            NodeKind::Text => {
-                if let Some(dir) = doc
-                    .text(id)
-                    .and_then(|text| text.chars().find_map(strong_char_dir))
-                {
-                    return Some(dir);
-                }
-            }
-            NodeKind::Element | NodeKind::ShadowRoot | NodeKind::Document => {
-                let children = crate::flat_tree::flat_children(doc, id);
-                for child in children.into_iter().rev() {
-                    stack.push(child);
-                }
-            }
-            _ => {}
+const AUTO_FRAME_LIGHT: u8 = 0;
+const AUTO_FRAME_ASSIGNED: u8 = 1;
+
+#[derive(Clone, Copy)]
+struct AutoFrame {
+    node: NodeId,
+    next_child: Option<NodeId>,
+    assigned_index: usize,
+    mode: u8,
+}
+
+enum AutoCacheLookup {
+    Miss,
+    None,
+    Some(&'static str),
+}
+
+struct AutoDirCacheGuard;
+
+impl AutoDirCacheGuard {
+    fn enter() -> Self {
+        AUTO_DIR_CACHE.with(|cache| cache.borrow_mut().clear());
+        AUTO_DIR_CACHING.with(|caching| caching.set(true));
+        Self
+    }
+}
+
+impl Drop for AutoDirCacheGuard {
+    fn drop(&mut self) {
+        AUTO_DIR_CACHING.with(|caching| caching.set(false));
+        AUTO_DIR_CACHE.with(|cache| cache.borrow_mut().clear());
+    }
+}
+
+fn should_skip_auto_descendant(doc: &Document, node: NodeId) -> bool {
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    if doc.attr(node, &local_name!("dir")).is_some() {
+        return true;
+    }
+    if !el.ns.is_html() {
+        return false;
+    }
+    let name: &str = &el.local_name;
+    ["bdi", "script", "style", "textarea"]
+        .iter()
+        .any(|tag| name.eq_ignore_ascii_case(tag))
+}
+
+fn init_auto_frame(doc: &Document, node: NodeId) -> AutoFrame {
+    if doc.has_shadow_roots() {
+        if let Some(shadow) = doc.element(node).and_then(|el| el.shadow_root()) {
+            return AutoFrame {
+                node,
+                next_child: doc.links(shadow).and_then(|links| links.first_child),
+                assigned_index: 0,
+                mode: AUTO_FRAME_LIGHT,
+            };
+        }
+        let is_slot = doc
+            .element(node)
+            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "slot");
+        if is_slot
+            && doc
+                .slot_assignments
+                .get(&node)
+                .is_some_and(|nodes| !nodes.is_empty())
+        {
+            return AutoFrame {
+                node,
+                next_child: None,
+                assigned_index: 0,
+                mode: AUTO_FRAME_ASSIGNED,
+            };
         }
     }
+    AutoFrame {
+        node,
+        next_child: doc.links(node).and_then(|links| links.first_child),
+        assigned_index: 0,
+        mode: AUTO_FRAME_LIGHT,
+    }
+}
+
+fn next_auto_child(doc: &Document, frame: &mut AutoFrame) -> Option<NodeId> {
+    if frame.mode == AUTO_FRAME_ASSIGNED {
+        let nodes = doc.slot_assignments.get(&frame.node)?;
+        let id = *nodes.get(frame.assigned_index)?;
+        frame.assigned_index += 1;
+        return Some(id);
+    }
+    let id = frame.next_child?;
+    frame.next_child = doc.links(id).and_then(|links| links.next_sibling);
+    Some(id)
+}
+
+fn lookup_auto_dir_cache(node: NodeId) -> AutoCacheLookup {
+    AUTO_DIR_CACHE.with(|cache| match cache.borrow().get(&node) {
+        None => AutoCacheLookup::Miss,
+        Some(None) => AutoCacheLookup::None,
+        Some(Some(dir)) => AutoCacheLookup::Some(dir),
+    })
+}
+
+fn cache_auto_dir_ancestors(stack: &[AutoFrame], dir: &'static str) {
+    AUTO_DIR_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        for frame in stack {
+            cache.insert(frame.node, Some(dir));
+        }
+    });
+}
+
+fn visit_auto_child(
+    doc: &Document,
+    child: NodeId,
+    caching: bool,
+    stack: &mut Vec<AutoFrame>,
+) -> Option<Option<&'static str>> {
+    if caching {
+        match lookup_auto_dir_cache(child) {
+            AutoCacheLookup::Some(dir) => return Some(Some(dir)),
+            AutoCacheLookup::None => return Some(None),
+            AutoCacheLookup::Miss => {}
+        }
+    }
+    stack.push(init_auto_frame(doc, child));
     None
+}
+
+fn compute_auto_direction(doc: &Document, root: NodeId, caching: bool) -> Option<&'static str> {
+    AUTO_DIR_STACK.with(|stack_cell| {
+        let mut stack = stack_cell.borrow_mut();
+        stack.clear();
+        stack.push(init_auto_frame(doc, root));
+        let result = loop {
+            let next = {
+                let Some(frame) = stack.last_mut() else {
+                    break None;
+                };
+                next_auto_child(doc, frame)
+            };
+            let Some(child) = next else {
+                let Some(frame) = stack.pop() else {
+                    break None;
+                };
+                if caching {
+                    AUTO_DIR_CACHE.with(|cache| {
+                        cache.borrow_mut().insert(frame.node, None);
+                    });
+                }
+                continue;
+            };
+            match doc.links(child).map(|links| links.kind) {
+                Some(NodeKind::Text) => {
+                    if let Some(dir) = doc
+                        .text(child)
+                        .and_then(|text| text.chars().find_map(strong_char_dir))
+                    {
+                        if caching {
+                            cache_auto_dir_ancestors(&stack, dir);
+                        }
+                        break Some(dir);
+                    }
+                }
+                Some(NodeKind::Element) => {
+                    if should_skip_auto_descendant(doc, child) {
+                        continue;
+                    }
+                    if let Some(hit) = visit_auto_child(doc, child, caching, &mut stack) {
+                        if let Some(dir) = hit {
+                            cache_auto_dir_ancestors(&stack, dir);
+                            break Some(dir);
+                        }
+                        continue;
+                    }
+                }
+                Some(NodeKind::ShadowRoot) | Some(NodeKind::Document) => {
+                    if let Some(hit) = visit_auto_child(doc, child, caching, &mut stack) {
+                        if let Some(dir) = hit {
+                            cache_auto_dir_ancestors(&stack, dir);
+                            break Some(dir);
+                        }
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        };
+        stack.clear();
+        result
+    })
+}
+
+fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
+    let caching = AUTO_DIR_CACHING.with(|caching| caching.get());
+    if caching {
+        match lookup_auto_dir_cache(node) {
+            AutoCacheLookup::Some(dir) => return Some(dir),
+            AutoCacheLookup::None => return None,
+            AutoCacheLookup::Miss => {}
+        }
+    }
+    let result = compute_auto_direction(doc, node, caching);
+    if caching {
+        AUTO_DIR_CACHE.with(|cache| {
+            cache.borrow_mut().insert(node, result);
+        });
+    }
+    result
 }
 
 fn parse_positive_border(raw: &str) -> Option<u32> {
@@ -1248,10 +1440,18 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let Some(element) = node.as_element() else {
             return;
         };
+        let had_style = element
+            .borrow_data()
+            .is_some_and(|data| data.styles.get_primary().is_some());
         // SAFETY: the single-threaded traversal owns exclusive access to each node.
         let mut data = unsafe { element.ensure_data() };
         recalc_style_at(self, context, element, &mut data, note_child);
+        let changed = !had_style || !data.damage.is_empty();
         data.clear_restyle_flags_and_damage();
+        drop(data);
+        if changed {
+            RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(element.node_id()));
+        }
     }
 
     fn needs_postorder_traversal() -> bool {
@@ -1332,8 +1532,11 @@ fn prepare_inline_styles(doc: &mut Document) {
 
 /// Resolve computed styles for the document element subtree and shadow roots.
 pub fn resolve_styles(doc: &mut Document) {
+    crate::init_style_prefs();
     let _thread_guard = ThreadStateGuard::enter_layout();
+    let _auto_dir_guard = AutoDirCacheGuard::enter();
     HINT_BLOCKS.with(|blocks| blocks.borrow_mut().clear());
+    RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().clear());
     prepare_inline_styles(doc);
     let root_id = document_element(doc);
     let damage = doc.take_damage();
@@ -1393,6 +1596,10 @@ pub fn resolve_styles(doc: &mut Document) {
         if token.should_traverse() {
             traverse_dom(&recalc, token, None);
         }
+    }
+    let restyled = RESTYLED_LAYOUT_DIRTY.with(|dirty| std::mem::take(&mut *dirty.borrow_mut()));
+    for id in restyled {
+        doc.mark_layout_dirty(id);
     }
     doc.clear_style_dirty();
     doc.full_restyle_needed = false;
@@ -2696,5 +2903,281 @@ mod tests {
         assert_eq!(m(opt2, ":checked"), Ok(true));
         assert_eq!(m(svg_link, ":link"), Ok(true));
         assert_eq!(m(svg_link, ":any-link"), Ok(true));
+    }
+
+    #[test]
+    fn parsed_form_states_handle_required_textarea_selected_and_optgroup() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><body>\
+             <select id=\"sel\" required><option id=\"o1\">a</option></select>\
+             <textarea id=\"ta\" required placeholder=\"p\">hello</textarea>\
+             <textarea id=\"ta2\" required placeholder=\"p\"></textarea>\
+             <select id=\"s2\"><option id=\"s2a\">a</option>\
+             <option id=\"s2b\" selected>b</option></select>\
+             <select id=\"s3\"><optgroup id=\"g\" disabled>\
+             <option id=\"s3a\">a</option></optgroup>\
+             <option id=\"s3b\">b</option></select>\
+             <select id=\"s4\"><option>a</option></select>\
+             </body></html>",
+        );
+        let find = |doc: &Document, id: &str| {
+            query_selector(doc, doc.root(), &format!("#{id}"))
+                .expect("selector parses")
+                .expect("element exists")
+        };
+        let sel = find(&doc, "sel");
+        let o1 = find(&doc, "o1");
+        let ta = find(&doc, "ta");
+        let ta2 = find(&doc, "ta2");
+        let s2a = find(&doc, "s2a");
+        let s2b = find(&doc, "s2b");
+        let g = find(&doc, "g");
+        let s3a = find(&doc, "s3a");
+        let s3b = find(&doc, "s3b");
+        let s4 = find(&doc, "s4");
+        assert_eq!(matches_selector(&doc, sel, ":valid"), Ok(true));
+        assert_eq!(matches_selector(&doc, sel, ":invalid"), Ok(false));
+        assert_eq!(matches_selector(&doc, o1, ":checked"), Ok(true));
+        assert_eq!(matches_selector(&doc, ta, ":valid"), Ok(true));
+        assert_eq!(matches_selector(&doc, ta, ":placeholder-shown"), Ok(false));
+        assert_eq!(matches_selector(&doc, ta2, ":invalid"), Ok(true));
+        assert_eq!(matches_selector(&doc, ta2, ":placeholder-shown"), Ok(true));
+        assert_eq!(matches_selector(&doc, s2a, ":checked"), Ok(false));
+        assert_eq!(matches_selector(&doc, s2b, ":checked"), Ok(true));
+        assert_eq!(matches_selector(&doc, s3a, ":checked"), Ok(false));
+        assert_eq!(matches_selector(&doc, s3b, ":checked"), Ok(true));
+        assert!(doc.remove_attr(g, &LocalName::from("disabled"), NamespaceId::None));
+        assert_eq!(matches_selector(&doc, s3a, ":checked"), Ok(false));
+        assert_eq!(matches_selector(&doc, s3b, ":checked"), Ok(true));
+        assert_eq!(matches_selector(&doc, s3a, ":enabled"), Ok(true));
+        doc.set_attr(s4, LocalName::from("required"), NamespaceId::None, None, "");
+        assert_eq!(matches_selector(&doc, s4, ":valid"), Ok(true));
+    }
+
+    #[test]
+    fn target_has_following_wrap_flag_restyles_target() {
+        let mut doc = Document::new();
+        let body = create(&mut doc, "body", &[]);
+        let target = create(&mut doc, "p", &[("class", "target")]);
+        let wrap = create(&mut doc, "div", &[("class", "wrap")]);
+        let flag = create(&mut doc, "span", &[]);
+        doc.append_child(doc.root(), body);
+        doc.append_child(body, target);
+        doc.append_child(body, wrap);
+        doc.append_child(wrap, flag);
+        doc.add_author_stylesheet(".target:has(+ .wrap .flag) { color: rgb(255, 0, 0); }");
+        doc.resolve_styles();
+        assert_ne!(
+            *computed_style(&doc, target).expect("target").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+        doc.set_attr(
+            flag,
+            LocalName::from("class"),
+            NamespaceId::None,
+            None,
+            "flag",
+        );
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, target).expect("target").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+    }
+
+    #[test]
+    fn slot_class_change_restyles_slotted_elements() {
+        let mut doc = Document::new();
+        let host = create(&mut doc, "div", &[]);
+        doc.append_child(doc.root(), host);
+        let shadow = doc
+            .attach_shadow(host, ShadowRootMode::Open)
+            .expect("shadow root");
+        let slot = create(&mut doc, "slot", &[]);
+        doc.append_child(shadow, slot);
+        let slotted = create(&mut doc, "span", &[]);
+        doc.append_child(host, slotted);
+        doc.add_shadow_stylesheet(shadow, "slot.hot::slotted(span) { color: rgb(255, 0, 0); }");
+        doc.resolve_styles();
+        assert_ne!(
+            *computed_style(&doc, slotted).expect("slotted").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+        doc.set_attr(
+            slot,
+            LocalName::from("class"),
+            NamespaceId::None,
+            None,
+            "hot",
+        );
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, slotted).expect("slotted").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+    }
+
+    #[test]
+    fn restyled_elements_mark_layout_dirty_without_touching_clean_siblings() {
+        let mut doc = Document::new();
+        let body = create(&mut doc, "body", &[]);
+        let first = create(&mut doc, "p", &[]);
+        let second = create(&mut doc, "p", &[]);
+        let third = create(&mut doc, "p", &[]);
+        doc.append_child(doc.root(), body);
+        for node in [first, second, third] {
+            doc.append_child(body, node);
+        }
+        doc.add_author_stylesheet(".a + .b { color: rgb(255, 0, 0); }");
+        doc.resolve_styles();
+        doc.clear_all_layout_dirty();
+        doc.set_attr(
+            first,
+            LocalName::from("class"),
+            NamespaceId::None,
+            None,
+            "a",
+        );
+        doc.set_attr(
+            second,
+            LocalName::from("class"),
+            NamespaceId::None,
+            None,
+            "b",
+        );
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, second).expect("second").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+        assert!(doc.is_layout_dirty(second));
+        assert!(doc.has_dirty_layout_descendants(body));
+        assert!(!doc.is_layout_dirty(third));
+        assert!(!doc.has_dirty_layout_descendants(third));
+    }
+
+    #[test]
+    fn dir_auto_skips_bdi_script_style_textarea_and_dir_descendants() {
+        let doc = Document::from_html(
+            "<!doctype html><html><body>\
+             <div id=\"a\" dir=\"auto\"><bdi>שלום</bdi>hello</div>\
+             <div id=\"b\" dir=\"auto\"><span dir=\"rtl\">שלום</span>hello</div>\
+             <div id=\"c\" dir=\"auto\"><script>שלום</script>hello</div>\
+             <div id=\"d\" dir=\"auto\"><style>שלום</style>hello</div>\
+             <div id=\"e\" dir=\"auto\"><textarea>שלום</textarea>hello</div>\
+             <div id=\"f\" dir=\"auto\"><span>שלום</span></div>\
+             </body></html>",
+        );
+        let find = |doc: &Document, id: &str| {
+            query_selector(doc, doc.root(), &format!("#{id}"))
+                .expect("selector parses")
+                .expect("element exists")
+        };
+        for id in ["a", "b", "c", "d", "e"] {
+            let node = find(&doc, id);
+            assert_eq!(matches_selector(&doc, node, ":dir(ltr)"), Ok(true), "{id}");
+            assert_eq!(matches_selector(&doc, node, ":dir(rtl)"), Ok(false), "{id}");
+        }
+        let f = find(&doc, "f");
+        assert_eq!(matches_selector(&doc, f, ":dir(rtl)"), Ok(true));
+    }
+
+    #[test]
+    fn nested_dir_auto_is_time_bounded_and_memoized() {
+        use std::time::Instant;
+        let mut html = String::from("<!doctype html><html><body>");
+        for _ in 0..8_000 {
+            html.push_str("<div dir=\"auto\">");
+        }
+        html.push_str("שלום");
+        for _ in 0..8_000 {
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+        let doc = Document::from_html(&html);
+        let mut ids = Vec::new();
+        let mut stack = vec![doc.root()];
+        while let Some(id) = stack.pop() {
+            if doc
+                .element(id)
+                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "div")
+            {
+                ids.push(id);
+            }
+            let mut child = doc.last_child(id);
+            while let Some(child_id) = child {
+                stack.push(child_id);
+                child = doc.prev_sibling(child_id);
+            }
+        }
+        assert_eq!(ids.len(), 8_000);
+        let started = Instant::now();
+        {
+            let _guard = super::AutoDirCacheGuard::enter();
+            for &id in &ids {
+                let _ = super::auto_direction(&doc, id);
+            }
+        }
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "dir auto took {:?}",
+            started.elapsed()
+        );
+
+        let mut plain_html = String::from("<!doctype html><html><body><div dir=\"auto\">");
+        for _ in 0..4_000 {
+            plain_html.push_str("<div>");
+        }
+        plain_html.push_str("שלום");
+        for _ in 0..4_000 {
+            plain_html.push_str("</div>");
+        }
+        plain_html.push_str("</div></body></html>");
+        let plain = Document::from_html(&plain_html);
+        let root_div = query_selector(&plain, plain.root(), "body > div")
+            .expect("selector parses")
+            .expect("root div");
+        let started = Instant::now();
+        {
+            let _guard = super::AutoDirCacheGuard::enter();
+            for _ in 0..4_000 {
+                let _ = super::auto_direction(&plain, root_div);
+            }
+            super::AUTO_DIR_CACHE.with(|cache| {
+                assert!(cache.borrow().contains_key(&root_div));
+            });
+        }
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "memoized dir auto took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn contain_and_will_change_contain_compute_natively() {
+        use style::values::specified::{Contain, WillChangeBits};
+        let mut doc = Document::new();
+        let body = create(&mut doc, "body", &[]);
+        let contained = create(&mut doc, "div", &[("class", "c")]);
+        let changing = create(&mut doc, "div", &[("class", "w")]);
+        doc.append_child(doc.root(), body);
+        doc.append_child(body, contained);
+        doc.append_child(body, changing);
+        doc.add_author_stylesheet(".c { contain: layout paint; } .w { will-change: contain; }");
+        doc.resolve_styles();
+        let style = computed_style(&doc, contained).expect("contained style");
+        let contain = style.get_contain();
+        assert!(contain.contains(Contain::LAYOUT), "{contain:?}");
+        assert!(contain.contains(Contain::PAINT), "{contain:?}");
+        let changing_style = computed_style(&doc, changing).expect("changing style");
+        assert!(
+            changing_style
+                .get_box()
+                .will_change
+                .bits
+                .intersects(WillChangeBits::CONTAIN),
+            "will-change contain missing"
+        );
     }
 }

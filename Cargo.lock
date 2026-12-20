@@ -3805,6 +3805,7 @@ dependencies = [
  "stylo",
  "stylo_atoms",
  "stylo_dom",
+ "stylo_static_prefs",
  "stylo_traits",
  "tendril",
  "url",

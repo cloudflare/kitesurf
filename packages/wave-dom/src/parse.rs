@@ -152,6 +152,7 @@ pub fn parse_fragment(
     }
     doc.remove_node(temp_root);
     doc.remove_node(context_id);
+    doc.flush_dirty_controls();
     fragment
 }
 
@@ -643,6 +644,7 @@ impl TreeSink for WaveTreeSink<'_> {
             doc.remove_node(template);
         }
         attach_pending_declarative_shadows(doc);
+        doc.flush_dirty_controls();
     }
 
     fn parse_error(&self, _msg: Cow<'static, str>) {}
@@ -781,6 +783,7 @@ impl TreeSink for WaveTreeSink<'_> {
             }
         }
         finish_style(doc, node.id);
+        doc.finish_control_parse(node.id);
     }
 
     fn attach_declarative_shadow(
@@ -1380,6 +1383,127 @@ mod tests {
         assert!(html.contains("xmlns:b=\"urn:b\""), "{html}");
         assert!(html.contains("a:id=\"1\""), "{html}");
         assert!(html.contains("b:id=\"2\""), "{html}");
+    }
+
+    #[test]
+    fn many_options_parse_is_time_bounded_and_selects_one_option() {
+        use std::time::Instant;
+        let mut html = String::from("<!doctype html><html><body><select required>");
+        for i in 0..20_000 {
+            html.push_str(&format!("<option>o{i}</option>"));
+        }
+        html.push_str("</select></body></html>");
+        let started = Instant::now();
+        let doc = parse(&html);
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "option parse took {:?}",
+            started.elapsed()
+        );
+        let select = find_element(&doc, "select").expect("select");
+        assert_eq!(
+            crate::stylo_bridge::matches_selector(&doc, select, ":valid"),
+            Ok(true)
+        );
+        let mut checked = 0;
+        let mut stack = vec![select];
+        while let Some(id) = stack.pop() {
+            if doc
+                .element(id)
+                .is_some_and(|el| &*el.local_name == "option")
+                && doc
+                    .element(id)
+                    .is_some_and(|el| el.state.contains(stylo_dom::ElementState::CHECKED))
+            {
+                checked += 1;
+            }
+            let mut child = doc.last_child(id);
+            while let Some(child_id) = child {
+                stack.push(child_id);
+                child = doc.prev_sibling(child_id);
+            }
+        }
+        assert_eq!(checked, 1);
+    }
+
+    #[test]
+    fn deep_contenteditable_parse_is_time_bounded() {
+        use std::time::Instant;
+        let mut html = String::from("<!doctype html><html><body>");
+        for _ in 0..4_000 {
+            html.push_str("<div contenteditable=\"true\">");
+        }
+        html.push('x');
+        for _ in 0..4_000 {
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+        let started = Instant::now();
+        let doc = parse(&html);
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "contenteditable parse took {:?}",
+            started.elapsed()
+        );
+        let body = find_element(&doc, "body").expect("body");
+        let deepest = find_element(&doc, "div").expect("div");
+        assert!(doc
+            .element(deepest)
+            .expect("div")
+            .state
+            .contains(stylo_dom::ElementState::READWRITE));
+        assert!(doc.links(body).is_some());
+    }
+
+    #[test]
+    fn many_base_elements_parse_is_time_bounded_and_track_first() {
+        use std::time::Instant;
+        let mut html = String::from("<!doctype html><html><head>");
+        for i in 0..10_000 {
+            html.push_str(&format!("<base href=\"/b{i}/\">"));
+        }
+        html.push_str("</head><body></body></html>");
+        let started = Instant::now();
+        let mut doc = parse(&html);
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "base parse took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(doc.base_url().as_str(), "https://example.test/b0/");
+        let head = find_element(&doc, "head").expect("head");
+        let first = doc
+            .links(head)
+            .and_then(|links| links.first_child)
+            .expect("first base");
+        doc.remove_node(first);
+        assert_eq!(doc.base_url().as_str(), "https://example.test/b1/");
+        let inserted = doc.create_element(LocalName::from("base"), NamespaceId::Html, None);
+        doc.set_attr(
+            inserted,
+            LocalName::from("href"),
+            NamespaceId::None,
+            None,
+            "/before/",
+        );
+        let current_first = doc
+            .links(head)
+            .and_then(|links| links.first_child)
+            .expect("current first base");
+        assert!(doc.insert_before(current_first, inserted));
+        assert_eq!(doc.base_url().as_str(), "https://example.test/before/");
+    }
+
+    #[test]
+    fn template_style_is_not_counted_as_connected_style() {
+        let doc = parse(
+            "<!doctype html><html><head><template><style>p{color:red}</style></template></head><body><p>x</p></body></html>",
+        );
+        assert!(!doc.has_style_elements());
+        let styled = parse(
+            "<!doctype html><html><head><style>p{color:red}</style></head><body><p>x</p></body></html>",
+        );
+        assert!(styled.has_style_elements());
     }
 
     #[test]

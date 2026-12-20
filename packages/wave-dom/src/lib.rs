@@ -23,11 +23,11 @@ use arena::ChunkedArena;
 use cssparser::Parser as CssParser;
 use element::{
     AttrPool, AttrSpec, ElementData, NamespaceId, ShadowRootData, ShadowRootMode,
-    EL_HAS_STYLESHEET, EL_IS_LINK,
+    EL_CONTENTEDITABLE, EL_HAS_STYLESHEET, EL_IS_LINK,
 };
 use markup5ever::{local_name, LocalName, Namespace, Prefix};
 pub use parse::{ParseMode, ParseOptions};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use servo_arc::Arc as ServoArc;
 use style::context::QuirksMode;
 use style::device::servo::FontMetricsProvider;
@@ -262,6 +262,11 @@ pub(crate) struct RareDocumentData {
     pub template_owners: FxHashMap<NodeId, NodeId>,
     pub contenteditable_attr_count: u32,
     pub base_elements: u32,
+    pub first_base_href: Option<NodeId>,
+    pub style_elements: u32,
+    pub connected_style_elements: u32,
+    pub disabled_container_attr_count: u32,
+    pub dirty_controls: FxHashSet<NodeId>,
 }
 
 /// Viewport geometry driving Stylo media queries and layout.
@@ -330,6 +335,7 @@ impl Document {
 
     /// Create a new document with an explicit base URL and viewport.
     pub fn with_base_url(base_url: Url, viewport: Viewport) -> Self {
+        init_style_prefs();
         let mut nodes = ChunkedArena::new();
         let root_index = nodes.alloc(TreeLinks::new(NodeKind::Document));
         let root = NodeId::from_index(root_index).expect("root node index must fit");
@@ -465,9 +471,16 @@ impl Document {
             .as_deref()
             .cloned()
             .unwrap_or_else(|| self.base_url.clone());
-        let resolved = self
-            .find_first_base_href()
-            .and_then(|href| original.join(&href).ok());
+        let found = self.find_first_base_href_entry();
+        let resolved = found
+            .as_ref()
+            .and_then(|(_, href)| original.join(href).ok());
+        let first_id = found.as_ref().map(|(id, _)| *id);
+        if let Some(rare) = self.rare_doc.as_mut() {
+            rare.first_base_href = first_id;
+        } else if first_id.is_some() {
+            self.rare_doc_mut().first_base_href = first_id;
+        }
         let target = resolved.unwrap_or_else(|| original.clone());
         if target == self.base_url {
             return;
@@ -482,7 +495,7 @@ impl Document {
             .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
     }
 
-    fn find_first_base_href(&self) -> Option<String> {
+    fn find_first_base_href_entry(&self) -> Option<(NodeId, String)> {
         let mut stack = vec![(self.root, false)];
         while let Some((id, inert)) = stack.pop() {
             let Some(links) = self.links(id) else {
@@ -495,7 +508,7 @@ impl Document {
                     };
                     if !inert && el.ns.is_html() && &*el.local_name == "base" {
                         if let Some(href) = self.attr(id, &local_name!("href")) {
-                            return Some(href.to_owned());
+                            return Some((id, href.to_owned()));
                         }
                     }
                     if el.ns.is_html() && &*el.local_name == "template" {
@@ -548,9 +561,101 @@ impl Document {
         false
     }
 
-    fn maybe_refresh_base_after_insert(&mut self, child: NodeId) {
-        if self.subtree_has_base(child) {
+    fn is_ancestor_or_self(&self, ancestor: NodeId, node: NodeId) -> bool {
+        let mut current = Some(node);
+        while let Some(id) = current {
+            if id == ancestor {
+                return true;
+            }
+            current = self.next_ancestor_for_dirty(id);
+        }
+        false
+    }
+
+    fn appended_after_tracked(&self, tracked: NodeId, child: NodeId) -> bool {
+        let Some(parent) = self.links(child).and_then(|links| links.parent) else {
+            return false;
+        };
+        if let Some(tracked_parent) = self.links(tracked).and_then(|links| links.parent) {
+            if parent == tracked_parent {
+                return true;
+            }
+        }
+        if self.is_ancestor_or_self(tracked, parent) || self.is_ancestor_or_self(parent, tracked) {
+            return true;
+        }
+        self.node_precedes(tracked, child)
+    }
+
+    fn maybe_refresh_base_after_insert(&mut self, child: NodeId, appended_tail: bool) {
+        if !self.has_base_elements() {
+            return;
+        }
+        let tracked = self.rare_doc.as_ref().and_then(|rare| rare.first_base_href);
+        let Some(tracked) = tracked else {
+            if self.subtree_has_base(child) {
+                self.refresh_base_url();
+            }
+            return;
+        };
+        let tracked_ok = self.links(tracked).is_some()
+            && self.attr(tracked, &local_name!("href")).is_some()
+            && self.is_node_connected(tracked);
+        if !tracked_ok {
+            if self.subtree_has_base(child) {
+                self.refresh_base_url();
+            }
+            return;
+        }
+        if child == tracked || self.is_ancestor_or_self(child, tracked) {
             self.refresh_base_url();
+            return;
+        }
+        if !self.subtree_has_base(child) {
+            return;
+        }
+        if appended_tail && self.appended_after_tracked(tracked, child) {
+            return;
+        }
+        if self.node_precedes(child, tracked) {
+            self.refresh_base_url();
+        }
+    }
+
+    fn maybe_refresh_base_after_removal(&mut self, node: NodeId) {
+        if !self.has_base_elements() {
+            return;
+        }
+        let tracked = self.rare_doc.as_ref().and_then(|rare| rare.first_base_href);
+        if let Some(tracked) = tracked {
+            if self.is_ancestor_or_self(node, tracked) {
+                self.refresh_base_url();
+            }
+        }
+    }
+
+    fn maybe_refresh_base_after_href_change(&mut self, node: NodeId) {
+        if !self.has_base_elements() {
+            return;
+        }
+        let tracked = self.rare_doc.as_ref().and_then(|rare| rare.first_base_href);
+        match tracked {
+            None => {
+                let connected = self.is_node_connected(node);
+                if connected && self.attr(node, &local_name!("href")).is_some() {
+                    self.refresh_base_url();
+                }
+            }
+            Some(tracked) if tracked == node => self.refresh_base_url(),
+            Some(tracked) => {
+                let connected = self.is_node_connected(node);
+                if connected
+                    && self.attr(node, &local_name!("href")).is_some()
+                    && self.node_precedes(node, tracked)
+                {
+                    self.refresh_base_url();
+                }
+            }
         }
     }
 
@@ -627,6 +732,7 @@ impl Document {
         prefix: Option<Prefix>,
     ) -> NodeId {
         let is_base = ns.is_html() && &*local_name == "base";
+        let is_style = ns.is_html() && &*local_name == "style";
         let payload_idx = self
             .elements
             .alloc(ElementData::new(local_name, ns, prefix));
@@ -636,6 +742,10 @@ impl Document {
         if is_base {
             let rare = self.rare_doc_mut();
             rare.base_elements = rare.base_elements.saturating_add(1);
+        }
+        if is_style {
+            let rare = self.rare_doc_mut();
+            rare.style_elements = rare.style_elements.saturating_add(1);
         }
         self.refresh_element_state(id);
         id
@@ -880,42 +990,25 @@ impl Document {
         if self.links(node).is_none() {
             return;
         }
-        self.mark_style_subtree_dirty(node);
-        let mut prev = self.prev_sibling(node);
-        while let Some(id) = prev {
-            prev = self.prev_sibling(id);
-            if self.element(id).is_some() {
-                self.mark_style_subtree_dirty(id);
-            }
-        }
-        let mut next = self.links(node).and_then(|links| links.next_sibling);
-        while let Some(id) = next {
-            next = self.links(id).and_then(|links| links.next_sibling);
-            if self.element(id).is_some() {
-                self.mark_style_subtree_dirty(id);
-            }
-        }
-        let mut current = self.next_ancestor_for_dirty(node);
-        while let Some(id) = current {
-            if self.element(id).is_some() {
-                self.set_node_flags(id, NODE_STYLE_DIRTY);
-            }
-            let mut sibling = self.links(id).and_then(|links| links.next_sibling);
-            while let Some(sibling_id) = sibling {
-                sibling = self.links(sibling_id).and_then(|links| links.next_sibling);
-                if self.element(sibling_id).is_some() {
-                    self.mark_style_subtree_dirty(sibling_id);
-                }
-            }
-            current = self.next_ancestor_for_dirty(id);
-        }
         let mut ancestor = Some(node);
         while let Some(id) = ancestor {
             let slot = self.assigned_slot.get(&id).copied();
             if let Some(slot) = slot {
                 self.mark_slot_style_path_dirty(slot);
             }
-            ancestor = self.next_ancestor_for_dirty(id);
+            let parent = self.next_ancestor_for_dirty(id);
+            match parent {
+                Some(parent) => {
+                    let already_subtree = self
+                        .links(parent)
+                        .is_some_and(|links| links.flags & NODE_STYLE_SUBTREE_DIRTY != 0);
+                    if !already_subtree {
+                        self.mark_style_subtree_dirty(parent);
+                    }
+                }
+                None => self.mark_style_subtree_dirty(id),
+            }
+            ancestor = parent;
         }
     }
 
@@ -941,6 +1034,16 @@ impl Document {
                 .is_some_and(|links| links.flags & bits != 0)
             {
                 stack.push(shadow);
+            }
+        }
+        if let Some(assigned) = self.slot_assignments.get(&id) {
+            for &assigned_id in assigned {
+                let dirty = self.links(assigned_id).is_some_and(|links| {
+                    links.kind == NodeKind::Element && links.flags & bits != 0
+                });
+                if dirty {
+                    stack.push(assigned_id);
+                }
             }
         }
     }
@@ -995,6 +1098,7 @@ impl Document {
                     if let Some(links) = self.links_mut(assigned_id) {
                         links.flags |= NODE_STYLE_DIRTY | NODE_STYLE_SUBTREE_DIRTY;
                     }
+                    stack.push(assigned_id);
                 }
             }
         }
@@ -1258,6 +1362,9 @@ impl Document {
         if let Some(slot) = self.text_spans.get_mut(idx) {
             *slot = new_span;
         }
+        if let Some(parent) = self.links(node).and_then(|links| links.parent) {
+            self.mark_control_dirty_for_parent(parent);
+        }
         true
     }
 
@@ -1304,6 +1411,13 @@ impl Document {
             && self
                 .element(node)
                 .is_some_and(|el| el.has_attr(&self.attr_pool, &local));
+        let is_disabled_container = ns == NamespaceId::None
+            && local == local_name!("disabled")
+            && (self.is_html_tag(node, "fieldset") || self.is_html_tag(node, "optgroup"));
+        let was_disabled_container = is_disabled_container
+            && self
+                .element(node)
+                .is_some_and(|el| el.has_attr(&self.attr_pool, &local));
         let is_base_href = ns == NamespaceId::None
             && local == local_name!("href")
             && self.is_html_tag(node, "base");
@@ -1334,6 +1448,11 @@ impl Document {
             let rare = self.rare_doc_mut();
             rare.contenteditable_attr_count = rare.contenteditable_attr_count.saturating_add(1);
         }
+        if is_disabled_container && !was_disabled_container {
+            let rare = self.rare_doc_mut();
+            rare.disabled_container_attr_count =
+                rare.disabled_container_attr_count.saturating_add(1);
+        }
         self.refresh_element_state(node);
         self.mark_node_dirty(node, true, true);
         self.mark_style_change_at(node);
@@ -1342,7 +1461,7 @@ impl Document {
             self.mark_shadow_roots_dirty_for(node);
         }
         if is_base_href {
-            self.refresh_base_url();
+            self.maybe_refresh_base_after_href_change(node);
         }
         self.damage.insert(
             Damage::STYLE
@@ -1370,6 +1489,9 @@ impl Document {
         let is_contenteditable =
             ns == NamespaceId::None && local == &local_name!("contenteditable");
         let is_html = self.is_html_element(node);
+        let is_disabled_container = ns == NamespaceId::None
+            && local == &local_name!("disabled")
+            && (self.is_html_tag(node, "fieldset") || self.is_html_tag(node, "optgroup"));
         let is_base_href = ns == NamespaceId::None
             && local == &local_name!("href")
             && self.is_html_tag(node, "base");
@@ -1393,6 +1515,11 @@ impl Document {
             let rare = self.rare_doc_mut();
             rare.contenteditable_attr_count = rare.contenteditable_attr_count.saturating_sub(1);
         }
+        if is_disabled_container {
+            let rare = self.rare_doc_mut();
+            rare.disabled_container_attr_count =
+                rare.disabled_container_attr_count.saturating_sub(1);
+        }
         self.refresh_element_state(node);
         self.mark_node_dirty(node, true, true);
         self.mark_style_change_at(node);
@@ -1401,7 +1528,7 @@ impl Document {
             self.mark_shadow_roots_dirty_for(node);
         }
         if is_base_href {
-            self.refresh_base_url();
+            self.maybe_refresh_base_after_href_change(node);
         }
         self.damage.insert(Damage::ALL);
         if ns == NamespaceId::None
@@ -1466,6 +1593,9 @@ impl Document {
         let is_style = ns == NamespaceId::None && local == markup5ever::local_name!("style");
         let is_contenteditable = ns == NamespaceId::None && local == local_name!("contenteditable");
         let is_html = self.is_html_element(node);
+        let is_disabled_container = ns == NamespaceId::None
+            && local == local_name!("disabled")
+            && (self.is_html_tag(node, "fieldset") || self.is_html_tag(node, "optgroup"));
         let is_base_href = ns == NamespaceId::None
             && local == local_name!("href")
             && self.is_html_tag(node, "base");
@@ -1487,15 +1617,23 @@ impl Document {
             let rare = self.rare_doc_mut();
             rare.contenteditable_attr_count = rare.contenteditable_attr_count.saturating_add(1);
         }
+        if is_disabled_container {
+            let rare = self.rare_doc_mut();
+            rare.disabled_container_attr_count =
+                rare.disabled_container_attr_count.saturating_add(1);
+        }
         if is_style {
             self.inline_styles_dirty = true;
+        }
+        if is_contenteditable && is_html {
+            self.handle_contenteditable_attr_change(node);
         }
         let detached = self.links(node).is_some_and(|links| links.parent.is_none());
         if !detached {
             self.refresh_element_state(node);
             self.handle_attr_descendant_state_refresh(node, &local, ns);
             if is_base_href {
-                self.refresh_base_url();
+                self.maybe_refresh_base_after_href_change(node);
             }
         }
         if affects_slots {
@@ -1529,37 +1667,170 @@ impl Document {
             return;
         }
         let name: &str = &el.local_name;
-        let live = self.links(node).and_then(|links| links.parent).is_some();
         if local == &local_name!("contenteditable") {
-            if live {
-                self.refresh_descendant_states(node, true);
-            }
+            self.handle_contenteditable_attr_change(node);
             return;
         }
-        if local == &local_name!("disabled") && matches!(name, "fieldset" | "optgroup") {
-            if live {
-                self.refresh_descendant_states(node, false);
+        if local == &local_name!("disabled") && name == "fieldset" {
+            self.refresh_descendant_states(node, false);
+            return;
+        }
+        if local == &local_name!("disabled") && name == "optgroup" {
+            self.refresh_descendant_states(node, false);
+            if let Some(select) = select_ancestor(self, node) {
+                self.refresh_select_and_options(select);
             }
             return;
         }
         if name == "select" && matches!(&**local, "multiple" | "disabled" | "required") {
-            if live {
-                self.refresh_descendant_states(node, true);
-            }
+            self.refresh_select_and_options(node);
             return;
         }
         if matches!(name, "optgroup" | "option") && matches!(&**local, "selected" | "disabled") {
-            let mut current = self.links(node).and_then(|links| links.parent);
-            while let Some(id) = current {
-                if self.is_html_tag(id, "select") {
-                    self.refresh_descendant_states(id, true);
-                    break;
-                }
-                if !self.is_html_tag(id, "optgroup") {
-                    break;
-                }
-                current = self.links(id).and_then(|links| links.parent);
+            if let Some(select) = select_ancestor(self, node) {
+                self.refresh_select_and_options(select);
             }
+        }
+    }
+
+    fn own_contenteditable_state(&self, node: NodeId) -> Option<bool> {
+        let el = self.element(node)?;
+        if !el.ns.is_html() {
+            return None;
+        }
+        let value = self.attr(node, &local_name!("contenteditable"))?;
+        let value = value.trim();
+        if value.is_empty()
+            || value.eq_ignore_ascii_case("true")
+            || value.eq_ignore_ascii_case("plaintext-only")
+        {
+            return Some(true);
+        }
+        if value.eq_ignore_ascii_case("false") {
+            return Some(false);
+        }
+        None
+    }
+
+    fn effective_parent_contenteditable(&self, parent: NodeId) -> bool {
+        let element_id = match self.links(parent).map(|links| links.kind) {
+            Some(NodeKind::Element) => Some(parent),
+            Some(NodeKind::ShadowRoot) => self.shadow_root_data(parent).map(|data| data.host),
+            _ => None,
+        };
+        element_id.is_some_and(|id| {
+            self.element(id)
+                .is_some_and(|el| el.flags & EL_CONTENTEDITABLE != 0)
+        })
+    }
+
+    fn push_contenteditable_children(&self, node: NodeId, stack: &mut Vec<NodeId>) {
+        let mut child = self.links(node).and_then(|links| links.first_child);
+        while let Some(id) = child {
+            child = self.links(id).and_then(|links| links.next_sibling);
+            stack.push(id);
+        }
+        if let Some(shadow) = self.element(node).and_then(|el| el.shadow_root()) {
+            let mut shadow_child = self.links(shadow).and_then(|links| links.first_child);
+            while let Some(id) = shadow_child {
+                shadow_child = self.links(id).and_then(|links| links.next_sibling);
+                stack.push(id);
+            }
+        }
+    }
+
+    fn propagate_contenteditable(&mut self, node: NodeId, parent_effective: bool) {
+        let own = self.own_contenteditable_state(node);
+        let effective = own.unwrap_or(parent_effective);
+        let old = self
+            .element(node)
+            .is_some_and(|el| el.flags & EL_CONTENTEDITABLE != 0);
+        if old == effective {
+            return;
+        }
+        self.set_contenteditable_bit(node, effective);
+        self.refresh_element_state(node);
+        let mut stack = Vec::new();
+        self.push_contenteditable_children(node, &mut stack);
+        while let Some(id) = stack.pop() {
+            if self.element(id).is_none() {
+                continue;
+            }
+            let child_own = self.own_contenteditable_state(id);
+            let child_effective = child_own.unwrap_or(effective);
+            let child_old = self
+                .element(id)
+                .is_some_and(|el| el.flags & EL_CONTENTEDITABLE != 0);
+            if child_old != child_effective {
+                self.set_contenteditable_bit(id, child_effective);
+                self.refresh_element_state(id);
+            }
+            if child_own.is_some() {
+                continue;
+            }
+            self.push_contenteditable_children(id, &mut stack);
+        }
+    }
+
+    fn set_contenteditable_bit(&mut self, node: NodeId, editable: bool) {
+        if let Some(el) = self.element_mut(node) {
+            if editable {
+                el.flags |= EL_CONTENTEDITABLE;
+            } else {
+                el.flags &= !EL_CONTENTEDITABLE;
+            }
+        }
+    }
+
+    fn handle_contenteditable_attr_change(&mut self, node: NodeId) {
+        let parent_effective = self
+            .links(node)
+            .and_then(|links| links.parent)
+            .is_some_and(|parent| self.effective_parent_contenteditable(parent));
+        self.propagate_contenteditable(node, parent_effective);
+    }
+
+    fn is_disabled_form_container(&self, node: NodeId) -> bool {
+        (self.is_html_tag(node, "fieldset") || self.is_html_tag(node, "optgroup"))
+            && self.attr(node, &local_name!("disabled")).is_some()
+    }
+
+    fn node_in_disabled_form_context(&self, node: NodeId) -> bool {
+        let has_disabled = self
+            .rare_doc
+            .as_ref()
+            .is_some_and(|rare| rare.disabled_container_attr_count > 0);
+        if !has_disabled {
+            return false;
+        }
+        let mut current = Some(node);
+        while let Some(id) = current {
+            if self.is_disabled_form_container(id) {
+                return true;
+            }
+            current = self.next_ancestor_for_dirty(id);
+        }
+        false
+    }
+
+    fn refresh_inserted_inherited_states(&mut self, parent: NodeId, child: NodeId) {
+        if self.element(child).is_some() {
+            let parent_effective = self.effective_parent_contenteditable(parent);
+            let child_editable = self
+                .element(child)
+                .is_some_and(|el| el.flags & EL_CONTENTEDITABLE != 0);
+            let no_attrs = self
+                .rare_doc
+                .as_ref()
+                .is_none_or(|rare| rare.contenteditable_attr_count == 0);
+            if !(no_attrs && !parent_effective && !child_editable) {
+                self.propagate_contenteditable(child, parent_effective);
+            }
+        }
+        let disabled_context =
+            self.is_disabled_form_container(child) || self.node_in_disabled_form_context(parent);
+        if disabled_context {
+            self.refresh_descendant_states(child, false);
         }
     }
 
@@ -1584,6 +1855,220 @@ impl Document {
                     stack.push(child_id);
                 }
             }
+        }
+    }
+
+    fn is_node_connected(&self, node: NodeId) -> bool {
+        let mut current = Some(node);
+        while let Some(id) = current {
+            if id == self.root {
+                return true;
+            }
+            current = self.next_ancestor_for_dirty(id);
+        }
+        false
+    }
+
+    fn subtree_style_count(&self, root: NodeId) -> u32 {
+        let live = self.rare_doc.as_ref().map_or(0, |rare| rare.style_elements);
+        if live == 0 {
+            return 0;
+        }
+        let mut count = 0;
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if let Some(el) = self.element(id) {
+                if el.ns.is_html() && &*el.local_name == "style" {
+                    count += 1;
+                }
+                if let Some(shadow) = el.shadow_root() {
+                    let mut shadow_child = self.links(shadow).and_then(|links| links.first_child);
+                    while let Some(child_id) = shadow_child {
+                        shadow_child = self.links(child_id).and_then(|links| links.next_sibling);
+                        stack.push(child_id);
+                    }
+                }
+            }
+            let mut child = self.links(id).and_then(|links| links.first_child);
+            while let Some(child_id) = child {
+                child = self.links(child_id).and_then(|links| links.next_sibling);
+                stack.push(child_id);
+            }
+        }
+        count
+    }
+
+    fn adjust_connected_styles_on_insert(
+        &mut self,
+        old_parent: Option<NodeId>,
+        new_parent: NodeId,
+        child: NodeId,
+    ) {
+        let live = self.rare_doc.as_ref().map_or(0, |rare| rare.style_elements);
+        if live == 0 {
+            return;
+        }
+        let count = self.subtree_style_count(child);
+        if count == 0 {
+            return;
+        }
+        let was_connected = old_parent.is_some_and(|parent| self.is_node_connected(parent));
+        let now_connected = self.is_node_connected(new_parent);
+        if was_connected == now_connected {
+            return;
+        }
+        let rare = self.rare_doc_mut();
+        if now_connected {
+            rare.connected_style_elements = rare.connected_style_elements.saturating_add(count);
+        } else {
+            rare.connected_style_elements = rare.connected_style_elements.saturating_sub(count);
+        }
+    }
+
+    fn subtract_connected_styles(&mut self, node: NodeId) {
+        let live = self.rare_doc.as_ref().map_or(0, |rare| rare.style_elements);
+        if live == 0 || !self.is_node_connected(node) {
+            return;
+        }
+        let count = self.subtree_style_count(node);
+        if count == 0 {
+            return;
+        }
+        if let Some(rare) = self.rare_doc.as_mut() {
+            rare.connected_style_elements = rare.connected_style_elements.saturating_sub(count);
+        }
+    }
+
+    /// Whether any connected `<style>` element exists in the document tree.
+    #[inline]
+    pub fn has_style_elements(&self) -> bool {
+        self.rare_doc
+            .as_ref()
+            .is_some_and(|rare| rare.connected_style_elements > 0)
+    }
+
+    fn mark_control_dirty_for_parent(&mut self, parent: NodeId) {
+        let owner = if self.is_html_tag(parent, "select") || self.is_html_tag(parent, "textarea") {
+            Some(parent)
+        } else if self.is_html_tag(parent, "optgroup") {
+            self.links(parent)
+                .and_then(|links| links.parent)
+                .filter(|id| self.is_html_tag(*id, "select"))
+        } else {
+            None
+        };
+        if let Some(owner) = owner {
+            self.rare_doc_mut().dirty_controls.insert(owner);
+        }
+    }
+
+    pub(crate) fn finish_control_parse(&mut self, node: NodeId) {
+        let is_control = self.is_html_tag(node, "select") || self.is_html_tag(node, "textarea");
+        if !is_control {
+            return;
+        }
+        if let Some(rare) = self.rare_doc.as_mut() {
+            rare.dirty_controls.remove(&node);
+        }
+        self.refresh_control_owner(node);
+    }
+
+    pub(crate) fn flush_dirty_controls(&mut self) {
+        let dirty: Vec<NodeId> = match self.rare_doc.as_mut() {
+            Some(rare) if !rare.dirty_controls.is_empty() => rare.dirty_controls.drain().collect(),
+            _ => return,
+        };
+        for id in dirty {
+            if self.links(id).is_some() {
+                self.refresh_control_owner(id);
+            }
+        }
+    }
+
+    fn refresh_control_owner(&mut self, node: NodeId) {
+        if self.is_html_tag(node, "select") {
+            self.refresh_select_and_options(node);
+        } else if self.is_html_tag(node, "textarea") {
+            self.refresh_element_state(node);
+        } else if self.is_html_tag(node, "optgroup") {
+            if let Some(select) = select_ancestor(self, node) {
+                self.refresh_select_and_options(select);
+            } else {
+                self.refresh_descendant_states(node, true);
+            }
+        }
+    }
+
+    fn collect_select_options(&self, select: NodeId) -> Vec<(NodeId, bool, bool, bool)> {
+        let mut options = Vec::new();
+        let mut stack = Vec::new();
+        let mut child = self.last_child(select);
+        while let Some(child_id) = child {
+            stack.push(child_id);
+            child = self.prev_sibling(child_id);
+        }
+        while let Some(id) = stack.pop() {
+            let Some(el) = self.element(id) else {
+                continue;
+            };
+            let is_html = el.ns.is_html();
+            if is_html && &*el.local_name == "option" {
+                let disabled = self.attr(id, &local_name!("disabled")).is_some()
+                    || control_disabled_by_ancestor(self, id);
+                let explicit = self.attr(id, &local_name!("selected")).is_some();
+                let checked = el.state.contains(ElementState::CHECKED);
+                options.push((id, disabled, explicit, checked));
+                continue;
+            }
+            if is_html && &*el.local_name == "select" && id != select {
+                continue;
+            }
+            let mut nested = self.last_child(id);
+            while let Some(child_id) = nested {
+                stack.push(child_id);
+                nested = self.prev_sibling(child_id);
+            }
+        }
+        options
+    }
+
+    fn refresh_select_and_options(&mut self, select: NodeId) {
+        let options = self.collect_select_options(select);
+        let multiple = self.attr(select, &local_name!("multiple")).is_some();
+        let mut first_enabled = None;
+        let mut checked_enabled = None;
+        let mut last_explicit = None;
+        let mut any_explicit = false;
+        for &(id, disabled, explicit, checked) in &options {
+            if explicit {
+                any_explicit = true;
+                last_explicit = Some(id);
+            }
+            if disabled {
+                continue;
+            }
+            first_enabled.get_or_insert(id);
+            if checked && checked_enabled.is_none() {
+                checked_enabled = Some(id);
+            }
+        }
+        let (selected, has_selection) = if multiple {
+            (None, any_explicit)
+        } else if last_explicit.is_some() {
+            (last_explicit, true)
+        } else if let Some(id) = checked_enabled {
+            (Some(id), true)
+        } else {
+            (first_enabled, first_enabled.is_some())
+        };
+        if let Some(el) = self.element_mut(select) {
+            let rare = el.ensure_rare();
+            rare.selected_option = selected;
+            rare.select_has_selection = has_selection;
+        }
+        self.refresh_element_state(select);
+        for &(id, _, _, _) in &options {
+            self.refresh_element_state(id);
         }
     }
 
@@ -2161,11 +2646,13 @@ impl Document {
             self.remove_all_stylesheets_in_subtree(child);
         }
         self.link_child_at_tail(parent, child);
+        self.adjust_connected_styles_on_insert(old_parent, parent, child);
         self.mark_shadow_roots_dirty_for(parent);
         if let Some(old) = old_parent {
             self.mark_shadow_roots_dirty_for(old);
         }
         self.mark_shadow_roots_dirty_for(child);
+        self.refresh_inserted_inherited_states(parent, child);
         if self.element(child).is_some() {
             self.refresh_element_state(child);
         }
@@ -2177,7 +2664,7 @@ impl Document {
             self.mark_child_list_change(old);
         }
         self.after_child_list_change(parent, old_parent, child);
-        self.maybe_refresh_base_after_insert(child);
+        self.maybe_refresh_base_after_insert(child, true);
         self.damage.insert(Damage::ALL);
         true
     }
@@ -2227,13 +2714,9 @@ impl Document {
             }
         }
         self.update_style_elements_in_subtree(child);
-        if self.is_html_tag(parent, "select") || self.is_html_tag(parent, "optgroup") {
-            self.refresh_descendant_states(parent, true);
-        }
+        self.refresh_control_owner(parent);
         if let Some(old) = old_parent {
-            if self.is_html_tag(old, "select") || self.is_html_tag(old, "optgroup") {
-                self.refresh_descendant_states(old, true);
-            }
+            self.refresh_control_owner(old);
         }
     }
 
@@ -2244,10 +2727,13 @@ impl Document {
             return;
         }
         self.link_child_at_tail(parent, child);
+        self.adjust_connected_styles_on_insert(None, parent, child);
+        self.refresh_inserted_inherited_states(parent, child);
         if self.element(child).is_some() {
             self.refresh_element_state(child);
         }
-        self.maybe_refresh_base_after_insert(child);
+        self.mark_control_dirty_for_parent(parent);
+        self.maybe_refresh_base_after_insert(child, true);
     }
 
     /// Insert `child` immediately before `reference` under `reference`'s parent.
@@ -2268,11 +2754,13 @@ impl Document {
             self.remove_all_stylesheets_in_subtree(child);
         }
         self.link_before(reference, child);
+        self.adjust_connected_styles_on_insert(old_parent, parent, child);
         self.mark_shadow_roots_dirty_for(parent);
         if let Some(old) = old_parent {
             self.mark_shadow_roots_dirty_for(old);
         }
         self.mark_shadow_roots_dirty_for(child);
+        self.refresh_inserted_inherited_states(parent, child);
         if self.element(child).is_some() {
             self.refresh_element_state(child);
         }
@@ -2284,7 +2772,7 @@ impl Document {
             self.mark_child_list_change(old);
         }
         self.after_child_list_change(parent, old_parent, child);
-        self.maybe_refresh_base_after_insert(child);
+        self.maybe_refresh_base_after_insert(child, false);
         self.damage.insert(Damage::ALL);
         true
     }
@@ -2327,10 +2815,18 @@ impl Document {
             return;
         }
         self.link_before(reference, child);
+        let parent = self.links(reference).and_then(|links| links.parent);
+        if let Some(parent) = parent {
+            self.adjust_connected_styles_on_insert(None, parent, child);
+            self.refresh_inserted_inherited_states(parent, child);
+        }
         if self.element(child).is_some() {
             self.refresh_element_state(child);
         }
-        self.maybe_refresh_base_after_insert(child);
+        if let Some(parent) = parent {
+            self.mark_control_dirty_for_parent(parent);
+        }
+        self.maybe_refresh_base_after_insert(child, false);
     }
 
     /// Detach `node` from its parent without freeing it.
@@ -2339,6 +2835,7 @@ impl Document {
             return;
         }
         let old_parent = self.links(node).and_then(|links| links.parent);
+        self.subtract_connected_styles(node);
         self.detach_links(node);
         self.purge_slot_maps_for_subtree(node);
         self.remove_all_stylesheets_in_subtree(node);
@@ -2352,7 +2849,7 @@ impl Document {
             self.mark_child_list_change(parent);
         }
         self.after_child_list_change(old_parent.unwrap_or(node), old_parent, node);
-        self.maybe_refresh_base_after_insert(node);
+        self.maybe_refresh_base_after_removal(node);
         self.damage.insert(Damage::ALL);
     }
 
@@ -2362,6 +2859,7 @@ impl Document {
             return;
         }
         let old_parent = self.links(node).and_then(|links| links.parent);
+        self.subtract_connected_styles(node);
         self.detach_links(node);
         self.purge_slot_maps_for_subtree(node);
         self.mark_shadow_roots_dirty_for(node);
@@ -2373,15 +2871,13 @@ impl Document {
             self.mark_node_dirty(parent, true, true);
             self.mark_child_list_change(parent);
         }
-        self.maybe_refresh_base_after_insert(node);
+        self.maybe_refresh_base_after_removal(node);
         self.free_subtree(node);
         if let Some(parent) = old_parent {
             if is_style_element(self, parent) {
                 self.update_style_element(parent);
             }
-            if self.is_html_tag(parent, "select") || self.is_html_tag(parent, "optgroup") {
-                self.refresh_descendant_states(parent, true);
-            }
+            self.refresh_control_owner(parent);
         }
         self.damage.insert(Damage::ALL);
     }
@@ -2547,6 +3043,7 @@ impl Document {
 
     /// Run Stylo 0.25 cascade and style resolution on the document.
     pub fn resolve_styles(&mut self) {
+        self.flush_dirty_controls();
         if self.has_shadow_roots() {
             if self.has_dirty_shadow_roots() {
                 self.full_restyle_needed = true;
@@ -2870,14 +3367,27 @@ impl Document {
                     let had_contenteditable =
                         html && el.has_attr(&self.attr_pool, &local_name!("contenteditable"));
                     let was_base = html && &*el.local_name == "base";
+                    let was_style = html && &*el.local_name == "style";
+                    let was_disabled_container = html
+                        && matches!(&*el.local_name, "fieldset" | "optgroup")
+                        && el.has_attr(&self.attr_pool, &local_name!("disabled"));
                     if let Some(rare) = self.rare_doc.as_mut() {
                         rare.dynamic_state.remove(&node);
+                        rare.dirty_controls.remove(&node);
                         if had_contenteditable {
                             rare.contenteditable_attr_count =
                                 rare.contenteditable_attr_count.saturating_sub(1);
                         }
+                        if was_disabled_container {
+                            rare.disabled_container_attr_count =
+                                rare.disabled_container_attr_count.saturating_sub(1);
+                        }
                         if was_base {
                             rare.base_elements = rare.base_elements.saturating_sub(1);
+                            rare.first_base_href = rare.first_base_href.filter(|&id| id != node);
+                        }
+                        if was_style {
+                            rare.style_elements = rare.style_elements.saturating_sub(1);
                         }
                     }
                     if let Some(shadow) = el.shadow_root() {
@@ -3003,34 +3513,8 @@ fn element_value_is_empty(doc: &Document, node: NodeId, name: &str) -> bool {
 }
 
 fn is_contenteditable(doc: &Document, node: NodeId) -> bool {
-    let count = doc
-        .rare_doc
-        .as_ref()
-        .map_or(0, |rare| rare.contenteditable_attr_count);
-    if count == 0 {
-        return false;
-    }
-    let mut current = Some(node);
-    while let Some(id) = current {
-        let is_html = doc.element(id).is_some_and(|el| el.ns.is_html());
-        let value = is_html
-            .then(|| doc.attr(id, &local_name!("contenteditable")))
-            .flatten();
-        if let Some(value) = value {
-            let value = value.trim();
-            if value.is_empty()
-                || value.eq_ignore_ascii_case("true")
-                || value.eq_ignore_ascii_case("plaintext-only")
-            {
-                return true;
-            }
-            if value.eq_ignore_ascii_case("false") {
-                return false;
-            }
-        }
-        current = flat_tree::flat_parent(doc, id);
-    }
-    false
+    doc.element(node)
+        .is_some_and(|el| el.flags & EL_CONTENTEDITABLE != 0)
 }
 
 fn input_type_matches(raw: Option<&str>, expected: &str) -> bool {
@@ -3051,66 +3535,37 @@ fn is_text_like_input_type(raw: Option<&str>) -> bool {
         .any(|excluded| value.eq_ignore_ascii_case(excluded))
 }
 
-fn select_option_info(doc: &Document, select: NodeId) -> (Option<NodeId>, bool) {
-    let mut first_non_disabled = None;
-    let mut any_selected = false;
-    let mut stack = Vec::new();
-    let mut child = doc.last_child(select);
-    while let Some(child_id) = child {
-        stack.push(child_id);
-        child = doc.prev_sibling(child_id);
-    }
-    while let Some(id) = stack.pop() {
-        if let Some(el) = doc.element(id) {
-            if el.ns.is_html() && &*el.local_name == "option" {
-                if doc.attr(id, &local_name!("disabled")).is_some() {
-                    continue;
-                }
-                any_selected |= doc.attr(id, &local_name!("selected")).is_some();
-                first_non_disabled.get_or_insert(id);
-                continue;
-            }
-            if el.ns.is_html()
-                && &*el.local_name == "optgroup"
-                && doc.attr(id, &local_name!("disabled")).is_some()
-            {
-                continue;
-            }
+fn select_ancestor(doc: &Document, node: NodeId) -> Option<NodeId> {
+    let mut current = doc.links(node).and_then(|links| links.parent);
+    while let Some(id) = current {
+        let el = doc.element(id)?;
+        if !el.ns.is_html() {
+            return None;
         }
-        let mut child = doc.last_child(id);
-        while let Some(child_id) = child {
-            stack.push(child_id);
-            child = doc.prev_sibling(child_id);
+        let name: &str = &el.local_name;
+        if name == "select" {
+            return Some(id);
         }
+        if name == "optgroup" {
+            current = doc.links(id).and_then(|links| links.parent);
+            continue;
+        }
+        return None;
     }
-    (first_non_disabled, any_selected)
+    None
 }
 
-fn option_is_default_selected(doc: &Document, option: NodeId) -> bool {
-    let mut parent = doc.links(option).and_then(|links| links.parent);
-    if parent.is_some_and(|id| {
-        doc.element(id)
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "optgroup")
-    }) {
-        parent = parent.and_then(|id| doc.links(id).and_then(|links| links.parent));
-    }
-    let Some(select) = parent else {
-        return false;
+fn option_is_selected(doc: &Document, option: NodeId) -> bool {
+    let own = doc.attr(option, &local_name!("selected")).is_some();
+    let Some(select) = select_ancestor(doc, option) else {
+        return own;
     };
-    let is_select = doc
-        .element(select)
-        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "select");
-    if !is_select || doc.attr(select, &local_name!("multiple")).is_some() {
-        return false;
+    if doc.attr(select, &local_name!("multiple")).is_some() {
+        return own;
     }
-    let (first, any_selected) = select_option_info(doc, select);
-    !any_selected && first == Some(option)
-}
-
-fn select_has_selected_option(doc: &Document, select: NodeId) -> bool {
-    let multiple = doc.attr(select, &local_name!("multiple")).is_some();
-    let (first, any_selected) = select_option_info(doc, select);
-    any_selected || (!multiple && first.is_some())
+    doc.element(select)
+        .and_then(|el| el.rare.as_deref())
+        .is_some_and(|rare| rare.selected_option == Some(option))
 }
 
 fn control_disabled_by_ancestor(doc: &Document, node: NodeId) -> bool {
@@ -3184,8 +3639,7 @@ fn static_element_state(doc: &Document, node: NodeId, el: &ElementData) -> Eleme
         state.insert(ElementState::CHECKED);
     }
     if html && name == "option" {
-        let selected = doc.attr(node, &local_name!("selected")).is_some()
-            || option_is_default_selected(doc, node);
+        let selected = option_is_selected(doc, node);
         if selected {
             state.insert(ElementState::CHECKED);
         }
@@ -3226,7 +3680,11 @@ fn static_element_state(doc: &Document, node: NodeId, el: &ElementData) -> Eleme
     }
     if html && name == "select" {
         let required = state.contains(ElementState::REQUIRED);
-        let valid = !required || select_has_selected_option(doc, node);
+        let has_selection = el
+            .rare
+            .as_deref()
+            .is_some_and(|rare| rare.select_has_selection);
+        let valid = !required || has_selection;
         if valid {
             state.insert(ElementState::VALID);
         } else {
@@ -3249,6 +3707,36 @@ impl Default for Document {
     fn default() -> Self {
         Self::new()
     }
+}
+
+pub(crate) fn init_style_prefs() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        stylo_static_prefs::set_pref!("layout.css.contain.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.counters.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.nth-child-of.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.color-mix-multi-color.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.container-queries.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.font-variations.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.light-dark.images.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.tree-counting-functions.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.anchor-positioning.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.font-synthesis.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.font-variant-caps.all-values.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.font-variant-emoji.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.hyphens.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.text-autospace.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.text-combine-upright.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.text-emphasis.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.transform-box.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.filter-urls.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.flexbox-balance.enabled", true);
+    });
 }
 
 fn cached_ua_stylesheet() -> &'static (SharedRwLock, ServoArc<Stylesheet>) {
@@ -3936,6 +4424,188 @@ mod tests {
             hidpi_scale: 1.0,
         });
         assert!(doc.style_epoch() > epoch);
+    }
+
+    #[test]
+    fn has_style_elements_tracks_connected_styles() {
+        let mut doc = Document::new();
+        assert!(!doc.has_style_elements());
+        let style = doc.create_element(LocalName::from("style"), NamespaceId::Html, None);
+        assert!(!doc.has_style_elements());
+        doc.append_child(doc.root(), style);
+        assert!(doc.has_style_elements());
+        doc.detach_node(style);
+        assert!(!doc.has_style_elements());
+        doc.append_child(doc.root(), style);
+        assert!(doc.has_style_elements());
+        doc.remove_node(style);
+        assert!(!doc.has_style_elements());
+
+        let host = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        doc.append_child(doc.root(), host);
+        let shadow = doc
+            .attach_shadow(host, ShadowRootMode::Open)
+            .expect("shadow root");
+        let shadow_style = doc.create_element(LocalName::from("style"), NamespaceId::Html, None);
+        doc.append_child(shadow, shadow_style);
+        assert!(doc.has_style_elements());
+        doc.remove_node(host);
+        assert!(!doc.has_style_elements());
+    }
+
+    #[test]
+    fn detached_contenteditable_and_disabled_fieldset_insert_refresh_descendants() {
+        use stylo_dom::ElementState;
+        let mut doc = Document::new();
+        let body = doc.create_element(LocalName::from("body"), NamespaceId::Html, None);
+        doc.append_child(doc.root(), body);
+
+        let editable = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        doc.append_child(body, editable);
+        let detached = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        let span = doc.create_element(LocalName::from("span"), NamespaceId::Html, None);
+        doc.append_child(detached, span);
+        assert!(doc
+            .element(span)
+            .expect("span")
+            .state
+            .contains(ElementState::READONLY));
+        doc.set_attr(
+            editable,
+            LocalName::from("contenteditable"),
+            NamespaceId::None,
+            None,
+            "true",
+        );
+        assert!(doc.append_child(editable, detached));
+        assert!(doc
+            .element(span)
+            .expect("span")
+            .state
+            .contains(ElementState::READWRITE));
+        assert!(doc.remove_attr(
+            editable,
+            &LocalName::from("contenteditable"),
+            NamespaceId::None
+        ));
+        assert!(doc
+            .element(span)
+            .expect("span")
+            .state
+            .contains(ElementState::READONLY));
+
+        let detached_editable = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        let child_span = doc.create_element(LocalName::from("em"), NamespaceId::Html, None);
+        doc.append_child(detached_editable, child_span);
+        doc.set_attr(
+            detached_editable,
+            LocalName::from("contenteditable"),
+            NamespaceId::None,
+            None,
+            "true",
+        );
+        assert!(doc
+            .element(child_span)
+            .expect("child")
+            .state
+            .contains(ElementState::READWRITE));
+
+        let fieldset = doc.create_element(LocalName::from("fieldset"), NamespaceId::Html, None);
+        doc.append_child(body, fieldset);
+        doc.set_attr(
+            fieldset,
+            LocalName::from("disabled"),
+            NamespaceId::None,
+            None,
+            "",
+        );
+        let wrapper = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        let input = doc.create_element(LocalName::from("input"), NamespaceId::Html, None);
+        doc.append_child(wrapper, input);
+        assert!(doc.append_child(fieldset, wrapper));
+        assert!(doc
+            .element(input)
+            .expect("input")
+            .state
+            .contains(ElementState::DISABLED));
+
+        let detached_fieldset =
+            doc.create_element(LocalName::from("fieldset"), NamespaceId::Html, None);
+        let detached_input = doc.create_element(LocalName::from("input"), NamespaceId::Html, None);
+        doc.append_child(detached_fieldset, detached_input);
+        doc.set_attr(
+            detached_fieldset,
+            LocalName::from("disabled"),
+            NamespaceId::None,
+            None,
+            "",
+        );
+        assert!(doc.append_child(body, detached_fieldset));
+        assert!(doc
+            .element(detached_input)
+            .expect("detached input")
+            .state
+            .contains(ElementState::DISABLED));
+    }
+
+    #[test]
+    fn runtime_select_and_textarea_updates_refresh_owner_states() {
+        use stylo_dom::ElementState;
+        let mut doc = Document::new();
+        let body = doc.create_element(LocalName::from("body"), NamespaceId::Html, None);
+        doc.append_child(doc.root(), body);
+        let select = doc.create_element(LocalName::from("select"), NamespaceId::Html, None);
+        doc.set_attr(
+            select,
+            LocalName::from("required"),
+            NamespaceId::None,
+            None,
+            "",
+        );
+        doc.append_child(body, select);
+        assert!(doc
+            .element(select)
+            .expect("select")
+            .state
+            .contains(ElementState::INVALID));
+        let option = doc.create_element(LocalName::from("option"), NamespaceId::Html, None);
+        let text = doc.create_text("a");
+        doc.append_child(option, text);
+        doc.append_child(select, option);
+        let select_state = doc.element(select).expect("select").state;
+        assert!(select_state.contains(ElementState::VALID));
+        assert!(doc
+            .element(option)
+            .expect("option")
+            .state
+            .contains(ElementState::CHECKED));
+
+        let textarea = doc.create_element(LocalName::from("textarea"), NamespaceId::Html, None);
+        doc.set_attr(
+            textarea,
+            LocalName::from("required"),
+            NamespaceId::None,
+            None,
+            "",
+        );
+        doc.set_attr(
+            textarea,
+            LocalName::from("placeholder"),
+            NamespaceId::None,
+            None,
+            "p",
+        );
+        doc.append_child(body, textarea);
+        assert!(doc
+            .element(textarea)
+            .expect("textarea")
+            .state
+            .contains(ElementState::PLACEHOLDER_SHOWN));
+        let content = doc.create_text("hello");
+        doc.append_child(textarea, content);
+        let textarea_state = doc.element(textarea).expect("textarea").state;
+        assert!(textarea_state.contains(ElementState::VALID));
+        assert!(!textarea_state.contains(ElementState::PLACEHOLDER_SHOWN));
     }
 
     #[test]
