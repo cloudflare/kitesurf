@@ -15,22 +15,32 @@ pub mod stylo_bridge;
 pub mod text_buf;
 pub mod ua_css;
 
+use std::borrow::Cow;
 use std::mem::size_of;
 use std::num::NonZeroU32;
 
 use arena::ChunkedArena;
-use element::{AttrPool, ElementData, NamespaceId, ShadowRootData, ShadowRootMode};
-use markup5ever::{LocalName, Prefix};
+use cssparser::Parser as CssParser;
+use element::{AttrPool, ElementData, NamespaceId, ShadowRootData, ShadowRootMode, EL_IS_LINK};
+use markup5ever::{local_name, LocalName, Namespace, Prefix};
+pub use parse::{ParseMode, ParseOptions};
 use rustc_hash::FxHashMap;
 use servo_arc::Arc as ServoArc;
 use style::context::QuirksMode;
 use style::device::servo::FontMetricsProvider;
 use style::device::Device;
-use style::media_queries::MediaType;
-use style::shared_lock::SharedRwLock;
-use style::stylesheets::{AllowImportRules, Origin, Stylesheet, UrlExtraData};
-use style::stylist::Stylist;
+use style::media_queries::{MediaList, MediaType};
+use style::parser::ParserContext;
+use style::shared_lock::{Locked, SharedRwLock};
+use style::stylesheets::{
+    AllowImportRules, CssRule, DocumentStyleSheet, FontFaceRule, Namespaces, Origin, Stylesheet,
+    UrlExtraData,
+};
+use style::stylist::{CascadeDataDifference, Stylist};
+use style::substitution::AttrTaint;
 use style::values::specified::font::QueryFontMetricsFlags;
+use style_traits::ParsingMode;
+use stylo_dom::ElementState;
 use text_buf::{StringInterner, TextBuffer, TextSpan};
 use url::Url;
 
@@ -41,21 +51,53 @@ const _: () = assert!(size_of::<TreeLinks>() == 24);
 /// Sentinel `payload_idx` for nodes without a typed side-arena payload.
 pub const NO_PAYLOAD: u32 = u32::MAX;
 
+/// Per-node incremental style and layout dirty bits stored on [`TreeLinks::flags`].
+pub const NODE_STYLE_DIRTY: u8 = 1 << 0;
+pub const NODE_STYLE_DESCENDANT_DIRTY: u8 = 1 << 1;
+pub const NODE_LAYOUT_DIRTY: u8 = 1 << 2;
+pub const NODE_LAYOUT_DESCENDANT_DIRTY: u8 = 1 << 3;
+
+const NODE_INDEX_BITS: u32 = 24;
+const NODE_INDEX_MASK: u32 = (1 << NODE_INDEX_BITS) - 1;
+
 /// Identifier of a node in a [`Document`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct NodeId(NonZeroU32);
 
 impl NodeId {
-    /// Build an id from a zero-based arena index.
+    /// Build an id from a zero-based arena index and generation.
+    #[inline]
+    pub fn from_parts(index: u32, generation: u8) -> Option<Self> {
+        if index > NODE_INDEX_MASK {
+            return None;
+        }
+        let generation = generation.max(1);
+        let raw = (u32::from(generation) << NODE_INDEX_BITS) | index;
+        NonZeroU32::new(raw).map(Self)
+    }
+
+    /// Build an id from a zero-based arena index with generation 1.
     #[inline]
     pub fn from_index(index: u32) -> Option<Self> {
-        index.checked_add(1).and_then(NonZeroU32::new).map(Self)
+        Self::from_parts(index, 1)
+    }
+
+    /// Build an id from its raw non-zero identifier value.
+    #[inline]
+    pub fn from_raw(raw: u32) -> Option<Self> {
+        NonZeroU32::new(raw).map(Self)
     }
 
     /// Return the zero-based arena index.
     #[inline]
     pub fn index(self) -> u32 {
-        self.0.get() - 1
+        self.0.get() & NODE_INDEX_MASK
+    }
+
+    /// Return the node generation.
+    #[inline]
+    pub fn generation(self) -> u8 {
+        (self.0.get() >> NODE_INDEX_BITS) as u8
     }
 
     /// Return the raw non-zero identifier value.
@@ -76,6 +118,7 @@ pub enum NodeKind {
     Comment,
     ShadowRoot,
     DocumentType,
+    ProcessingInstruction,
 }
 
 /// Intrusive tree links, kind tag, and typed payload index (24 B).
@@ -89,7 +132,7 @@ pub struct TreeLinks {
     pub payload_idx: u32,
     pub kind: NodeKind,
     pub flags: u8,
-    pub generation: u16,
+    pub generation: u8,
 }
 
 impl Default for TreeLinks {
@@ -102,12 +145,21 @@ impl Default for TreeLinks {
             payload_idx: NO_PAYLOAD,
             kind: NodeKind::Document,
             flags: 0,
-            generation: 0,
+            generation: 1,
         }
     }
 }
 
 impl TreeLinks {
+    /// Incremental style dirty bit for this node.
+    pub const NODE_STYLE_DIRTY: u8 = NODE_STYLE_DIRTY;
+    /// Incremental style dirty bit for a descendant of this node.
+    pub const NODE_STYLE_DESCENDANT_DIRTY: u8 = NODE_STYLE_DESCENDANT_DIRTY;
+    /// Incremental layout dirty bit for this node.
+    pub const NODE_LAYOUT_DIRTY: u8 = NODE_LAYOUT_DIRTY;
+    /// Incremental layout dirty bit for a descendant of this node.
+    pub const NODE_LAYOUT_DESCENDANT_DIRTY: u8 = NODE_LAYOUT_DESCENDANT_DIRTY;
+
     /// Create unlinked links for a node of `kind`.
     pub fn new(kind: NodeKind) -> Self {
         Self {
@@ -177,12 +229,29 @@ impl std::ops::BitOr for Damage {
     }
 }
 
-/// Stored `<!DOCTYPE>` metadata on a document.
+/// Stored `<!DOCTYPE>` metadata for a document type node.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct DocType {
+pub struct DocTypeData {
     pub name: String,
     pub public_id: String,
     pub system_id: String,
+}
+
+/// Legacy alias for [`DocTypeData`].
+pub type DocType = DocTypeData;
+
+/// Stored processing instruction target and data.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PiData {
+    pub target: String,
+    pub data: String,
+}
+
+/// Rare per-document payloads allocated only when a document has them.
+#[derive(Default)]
+pub(crate) struct RareDocumentData {
+    pub doctypes: FxHashMap<u32, DocTypeData>,
+    pub pis: FxHashMap<u32, PiData>,
 }
 
 /// Viewport geometry driving Stylo media queries and layout.
@@ -203,6 +272,14 @@ impl Default for Viewport {
     }
 }
 
+/// An author stylesheet entry with its owning DOM node and media list.
+pub(crate) struct AuthorSheetEntry {
+    pub sheet: ServoArc<Stylesheet>,
+    pub owner: Option<NodeId>,
+    pub media: Option<String>,
+    pub disabled: bool,
+}
+
 /// SoA DOM tree, text/string arenas, Shadow DOM slot maps, and Stylo 0.25 stylist.
 pub struct Document {
     pub(crate) nodes: ChunkedArena<TreeLinks>,
@@ -214,18 +291,20 @@ pub struct Document {
     pub(crate) strings: StringInterner,
     pub(crate) slot_assignments: FxHashMap<NodeId, Vec<NodeId>>,
     pub(crate) assigned_slot: FxHashMap<NodeId, NodeId>,
-    pub(crate) doctype: Option<DocType>,
+    pub(crate) rare_doc: Option<Box<RareDocumentData>>,
     pub(crate) quirks_mode: QuirksMode,
     pub(crate) is_xml: bool,
     pub(crate) base_url: Url,
+    pub(crate) document_url: Option<Box<Url>>,
     pub(crate) url_extra_data: UrlExtraData,
     pub(crate) shared_lock: SharedRwLock,
     pub(crate) stylist: Box<Stylist>,
-    pub(crate) author_stylesheets: Vec<ServoArc<Stylesheet>>,
+    pub(crate) author_stylesheets: Vec<AuthorSheetEntry>,
     pub(crate) viewport: Viewport,
     root: NodeId,
     damage: Damage,
     pub(crate) inline_styles_dirty: bool,
+    pub(crate) full_restyle_needed: bool,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -264,10 +343,11 @@ impl Document {
             strings: StringInterner::new(),
             slot_assignments: FxHashMap::default(),
             assigned_slot: FxHashMap::default(),
-            doctype: None,
+            rare_doc: None,
             quirks_mode: QuirksMode::NoQuirks,
             is_xml: false,
             base_url,
+            document_url: None,
             url_extra_data,
             shared_lock: shared_lock.clone(),
             stylist,
@@ -276,6 +356,7 @@ impl Document {
             root,
             damage: Damage::ALL,
             inline_styles_dirty: false,
+            full_restyle_needed: true,
         }
     }
 
@@ -299,6 +380,7 @@ impl Document {
         let guard = self.shared_lock.read();
         self.stylist
             .append_stylesheet(style::stylesheets::DocumentStyleSheet(arc), &guard);
+        self.full_restyle_needed = true;
     }
 
     /// Return the document root node identifier.
@@ -324,6 +406,7 @@ impl Document {
         if self.quirks_mode != mode {
             self.quirks_mode = mode;
             self.stylist.set_quirks_mode(mode);
+            self.full_restyle_needed = true;
             self.damage.insert(Damage::STYLE | Damage::LAYOUT);
         }
     }
@@ -343,6 +426,24 @@ impl Document {
     #[inline]
     pub fn base_url(&self) -> &Url {
         &self.base_url
+    }
+
+    /// Return the document's original URL (before any `<base href>`).
+    #[inline]
+    pub fn document_url(&self) -> &Url {
+        self.document_url.as_deref().unwrap_or(&self.base_url)
+    }
+
+    /// Update the document base URL and Stylo URL extra data.
+    pub fn set_base_url(&mut self, url: Url) {
+        if self.document_url.is_none() {
+            self.document_url = Some(Box::new(self.base_url.clone()));
+        }
+        self.url_extra_data = UrlExtraData::from(url.clone());
+        self.base_url = url;
+        self.full_restyle_needed = true;
+        self.damage
+            .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
     }
 
     /// Return the shared Stylo lock.
@@ -368,14 +469,26 @@ impl Document {
         let guards = style::shared_lock::StylesheetGuards::same(&guard);
         let origins = self.stylist.set_device(device, &guards);
         self.stylist.force_stylesheet_origins_dirty(origins);
+        self.full_restyle_needed = true;
         self.damage
             .insert(Damage::STYLE | Damage::LAYOUT | Damage::PAINT);
     }
 
+    fn alloc_node(&mut self, links: TreeLinks) -> NodeId {
+        let index = self.nodes.alloc(links);
+        let generation = self
+            .nodes
+            .generation(index)
+            .expect("allocated node slot exists");
+        if let Some(stored) = self.nodes.get_mut(index) {
+            stored.generation = generation;
+        }
+        NodeId::from_parts(index, generation).expect("node index must fit in NodeId")
+    }
+
     /// Allocate a raw detached node with no side payload.
     pub fn create_node(&mut self, kind: NodeKind) -> NodeId {
-        let index = self.nodes.alloc(TreeLinks::new(kind));
-        NodeId::from_index(index).expect("node index must fit in NodeId")
+        self.alloc_node(TreeLinks::new(kind))
     }
 
     /// Allocate a detached element node with an `ElementData` payload.
@@ -390,8 +503,9 @@ impl Document {
             .alloc(ElementData::new(local_name, ns, prefix));
         let mut links = TreeLinks::new(NodeKind::Element);
         links.payload_idx = payload_idx;
-        let index = self.nodes.alloc(links);
-        NodeId::from_index(index).expect("element node index must fit")
+        let id = self.alloc_node(links);
+        self.refresh_element_state(id);
+        id
     }
 
     /// Allocate a detached text node storing its bytes in the chunked text buffer.
@@ -400,8 +514,7 @@ impl Document {
         let payload_idx = self.text_spans.alloc(span);
         let mut links = TreeLinks::new(NodeKind::Text);
         links.payload_idx = payload_idx;
-        let index = self.nodes.alloc(links);
-        NodeId::from_index(index).expect("text node index must fit")
+        self.alloc_node(links)
     }
 
     /// Allocate a detached comment node storing its bytes in the chunked text buffer.
@@ -410,14 +523,103 @@ impl Document {
         let payload_idx = self.text_spans.alloc(span);
         let mut links = TreeLinks::new(NodeKind::Comment);
         links.payload_idx = payload_idx;
-        let index = self.nodes.alloc(links);
-        NodeId::from_index(index).expect("comment node index must fit")
+        self.alloc_node(links)
+    }
+
+    fn rare_doc_mut(&mut self) -> &mut RareDocumentData {
+        self.rare_doc
+            .get_or_insert_with(|| Box::new(RareDocumentData::default()))
+    }
+
+    /// Allocate a detached document type node with its identifiers.
+    pub fn create_document_type(&mut self, name: &str, public_id: &str, system_id: &str) -> NodeId {
+        let id = self.alloc_node(TreeLinks::new(NodeKind::DocumentType));
+        if let Some(links) = self.links_mut(id) {
+            links.payload_idx = id.index();
+        }
+        self.rare_doc_mut().doctypes.insert(
+            id.index(),
+            DocTypeData {
+                name: name.to_owned(),
+                public_id: public_id.to_owned(),
+                system_id: system_id.to_owned(),
+            },
+        );
+        id
+    }
+
+    /// Allocate a detached processing instruction node.
+    pub fn create_processing_instruction(&mut self, target: &str, data: &str) -> NodeId {
+        let id = self.alloc_node(TreeLinks::new(NodeKind::ProcessingInstruction));
+        if let Some(links) = self.links_mut(id) {
+            links.payload_idx = id.index();
+        }
+        self.rare_doc_mut().pis.insert(
+            id.index(),
+            PiData {
+                target: target.to_owned(),
+                data: data.to_owned(),
+            },
+        );
+        id
+    }
+
+    /// Return the first document type node under the document root.
+    pub fn doctype_node(&self) -> Option<NodeId> {
+        let mut child = self.links(self.root).and_then(|links| links.first_child);
+        while let Some(id) = child {
+            if self
+                .links(id)
+                .is_some_and(|links| links.kind == NodeKind::DocumentType)
+            {
+                return Some(id);
+            }
+            child = self.links(id).and_then(|links| links.next_sibling);
+        }
+        None
+    }
+
+    /// Borrow document type metadata for `node`.
+    pub fn doctype_info(&self, node: NodeId) -> Option<&DocTypeData> {
+        let links = self.links(node)?;
+        if links.kind != NodeKind::DocumentType || links.payload_idx == NO_PAYLOAD {
+            return None;
+        }
+        self.rare_doc.as_deref()?.doctypes.get(&links.payload_idx)
+    }
+
+    /// Borrow processing instruction metadata for `node`.
+    pub fn pi_info(&self, node: NodeId) -> Option<&PiData> {
+        let links = self.links(node)?;
+        if links.kind != NodeKind::ProcessingInstruction || links.payload_idx == NO_PAYLOAD {
+            return None;
+        }
+        self.rare_doc.as_deref()?.pis.get(&links.payload_idx)
+    }
+
+    /// Return the exact namespace atom for an element, including custom XML namespaces.
+    pub fn element_namespace(&self, node: NodeId) -> Option<Namespace> {
+        let el = self.element(node)?;
+        if el.ns == NamespaceId::Custom {
+            return el.custom_namespace().cloned();
+        }
+        Some(el.ns.to_markup5ever())
+    }
+
+    /// Set the exact custom XML namespace for an element created with `NamespaceId::Custom`.
+    pub fn set_element_custom_namespace(&mut self, node: NodeId, namespace: Namespace) -> bool {
+        let Some(el) = self.element_mut(node) else {
+            return false;
+        };
+        el.ensure_rare().custom_ns = Some(namespace);
+        true
     }
 
     /// Allocate and attach a shadow root to `host`, returning its node id.
     pub fn attach_shadow(&mut self, host: NodeId, mode: ShadowRootMode) -> Option<NodeId> {
-        let host_payload = self.links(host)?.payload_idx;
-        if self.links(host)?.kind != NodeKind::Element || host_payload == NO_PAYLOAD {
+        let host_links = *self.links(host)?;
+        let host_payload = host_links.payload_idx;
+        if host_links.kind != NodeKind::Element || host_payload == NO_PAYLOAD {
             return None;
         }
         if self.elements.get(host_payload)?.shadow_root().is_some() {
@@ -426,20 +628,288 @@ impl Document {
         let shadow_idx = self.shadows.alloc(ShadowRootData::new(host, mode));
         let mut links = TreeLinks::new(NodeKind::ShadowRoot);
         links.payload_idx = shadow_idx;
-        let index = self.nodes.alloc(links);
-        let shadow_id = NodeId::from_index(index).expect("shadow node index must fit");
+        let shadow_id = self.alloc_node(links);
         if let Some(el) = self.elements.get_mut(host_payload) {
             el.ensure_rare().shadow_root = Some(shadow_id);
         }
+        self.full_restyle_needed = true;
+        self.mark_node_dirty(host, true, true);
         self.damage
             .insert(Damage::SLOTS | Damage::CONSTRUCT_BOX | Damage::STYLE);
         Some(shadow_id)
     }
 
+    /// Return the live node id at arena `index`, including its generation.
+    pub(crate) fn node_id_at(&self, index: u32) -> Option<NodeId> {
+        let generation = self.nodes.generation(index)?;
+        NodeId::from_parts(index, generation)
+    }
+
+    fn set_node_flags(&mut self, node: NodeId, bits: u8) {
+        if bits == 0 {
+            return;
+        }
+        if let Some(links) = self.links_mut(node) {
+            links.flags |= bits;
+        }
+    }
+
+    fn next_ancestor_for_dirty(&self, node: NodeId) -> Option<NodeId> {
+        let links = self.links(node)?;
+        if let Some(parent) = links.parent {
+            return Some(parent);
+        }
+        if links.kind == NodeKind::ShadowRoot {
+            return self.shadow_root_data(node).map(|data| data.host);
+        }
+        None
+    }
+
+    fn propagate_descendant_flags(&mut self, from: NodeId, needed: u8) {
+        if needed == 0 {
+            return;
+        }
+        let mut current = self.next_ancestor_for_dirty(from);
+        while let Some(id) = current {
+            let already = match self.links_mut(id) {
+                Some(links) => {
+                    let had = links.flags & needed == needed;
+                    links.flags |= needed;
+                    had
+                }
+                None => break,
+            };
+            if already {
+                break;
+            }
+            current = self.next_ancestor_for_dirty(id);
+        }
+    }
+
+    /// Mark `node` style/layout dirty and flag its ancestors with descendant dirty bits.
+    pub fn mark_node_dirty(&mut self, node: NodeId, style: bool, layout: bool) {
+        let self_bits = (if style { NODE_STYLE_DIRTY } else { 0 })
+            | (if layout { NODE_LAYOUT_DIRTY } else { 0 });
+        self.set_node_flags(node, self_bits);
+        let descendant_bits = (if style {
+            NODE_STYLE_DESCENDANT_DIRTY
+        } else {
+            0
+        }) | (if layout {
+            NODE_LAYOUT_DESCENDANT_DIRTY
+        } else {
+            0
+        });
+        self.propagate_descendant_flags(node, descendant_bits);
+    }
+
+    /// Whether `node` itself is marked layout dirty.
+    #[inline]
+    pub fn is_layout_dirty(&self, node: NodeId) -> bool {
+        self.links(node)
+            .is_some_and(|links| links.flags & NODE_LAYOUT_DIRTY != 0)
+    }
+
+    /// Whether `node` has a layout-dirty descendant.
+    #[inline]
+    pub fn has_dirty_layout_descendants(&self, node: NodeId) -> bool {
+        self.links(node)
+            .is_some_and(|links| links.flags & NODE_LAYOUT_DESCENDANT_DIRTY != 0)
+    }
+
+    /// Mark `node` layout dirty and flag its ancestors.
+    pub fn mark_layout_dirty(&mut self, node: NodeId) {
+        self.mark_node_dirty(node, false, true);
+    }
+
+    fn dirty_children(&self, node: NodeId) -> Vec<NodeId> {
+        let mut children = Vec::new();
+        let mut child = self.links(node).and_then(|links| links.first_child);
+        while let Some(id) = child {
+            children.push(id);
+            child = self.links(id).and_then(|links| links.next_sibling);
+        }
+        if let Some(shadow) = self.element(node).and_then(|el| el.shadow_root()) {
+            let mut child = self.links(shadow).and_then(|links| links.first_child);
+            while let Some(id) = child {
+                children.push(id);
+                child = self.links(id).and_then(|links| links.next_sibling);
+            }
+        }
+        children
+    }
+
+    fn mark_style_subtree_dirty(&mut self, root: NodeId) {
+        if self.links(root).is_none() {
+            return;
+        }
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if self.links(id).is_none() {
+                continue;
+            }
+            let children = self.dirty_children(id);
+            let has_children = !children.is_empty();
+            if let Some(links) = self.links_mut(id) {
+                links.flags |= NODE_STYLE_DIRTY;
+                if has_children {
+                    links.flags |= NODE_STYLE_DESCENDANT_DIRTY;
+                }
+            }
+            for child in children {
+                stack.push(child);
+            }
+        }
+        self.propagate_descendant_flags(root, NODE_STYLE_DESCENDANT_DIRTY);
+    }
+
+    fn mark_following_siblings_style_dirty(&mut self, node: NodeId) {
+        let mut sibling = self.links(node).and_then(|links| links.next_sibling);
+        while let Some(id) = sibling {
+            sibling = self.links(id).and_then(|links| links.next_sibling);
+            if self.element(id).is_some() {
+                self.mark_style_subtree_dirty(id);
+            }
+        }
+    }
+
+    fn mark_ancestors_style_dirty_self(&mut self, node: NodeId) {
+        let mut current = self.next_ancestor_for_dirty(node);
+        while let Some(id) = current {
+            if self.element(id).is_some() {
+                self.set_node_flags(id, NODE_STYLE_DIRTY);
+            }
+            current = self.next_ancestor_for_dirty(id);
+        }
+    }
+
+    fn mark_style_change_at(&mut self, node: NodeId) {
+        if self.links(node).is_none() {
+            return;
+        }
+        self.mark_style_subtree_dirty(node);
+        self.mark_following_siblings_style_dirty(node);
+        self.mark_ancestors_style_dirty_self(node);
+    }
+
+    fn mark_child_list_change(&mut self, parent: NodeId) {
+        if self.links(parent).is_none() {
+            return;
+        }
+        self.mark_style_subtree_dirty(parent);
+        self.mark_following_siblings_style_dirty(parent);
+        self.mark_ancestors_style_dirty_self(parent);
+    }
+
+    /// Clear every layout dirty bit by visiting only dirty subtrees.
+    pub fn clear_all_layout_dirty(&mut self) {
+        let root = self.root;
+        let bits = NODE_LAYOUT_DIRTY | NODE_LAYOUT_DESCENDANT_DIRTY;
+        if !self
+            .links(root)
+            .is_some_and(|links| links.flags & bits != 0)
+        {
+            return;
+        }
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some(links) = self.links(id).copied() else {
+                continue;
+            };
+            if links.flags & bits == 0 {
+                continue;
+            }
+            let has_dirty_descendants = links.flags & NODE_LAYOUT_DESCENDANT_DIRTY != 0;
+            if let Some(links) = self.links_mut(id) {
+                links.flags &= !bits;
+            }
+            if has_dirty_descendants {
+                for child in self.dirty_children(id) {
+                    if self
+                        .links(child)
+                        .is_some_and(|links| links.flags & bits != 0)
+                    {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear_style_dirty(&mut self) {
+        let root = self.root;
+        let bits = NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY;
+        if !self
+            .links(root)
+            .is_some_and(|links| links.flags & bits != 0)
+        {
+            return;
+        }
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some(links) = self.links(id).copied() else {
+                continue;
+            };
+            if links.flags & bits == 0 {
+                continue;
+            }
+            let has_dirty_descendants = links.flags & NODE_STYLE_DESCENDANT_DIRTY != 0;
+            if let Some(links) = self.links_mut(id) {
+                links.flags &= !bits;
+            }
+            if has_dirty_descendants {
+                for child in self.dirty_children(id) {
+                    if self
+                        .links(child)
+                        .is_some_and(|links| links.flags & bits != 0)
+                    {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn collect_style_dirty_elements(&self) -> Vec<NodeId> {
+        let root = self.root;
+        let bits = NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY;
+        if !self
+            .links(root)
+            .is_some_and(|links| links.flags & bits != 0)
+        {
+            return Vec::new();
+        }
+        let mut dirty = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some(links) = self.links(id) else {
+                continue;
+            };
+            if links.flags & bits == 0 {
+                continue;
+            }
+            if links.kind == NodeKind::Element && links.flags & NODE_STYLE_DIRTY != 0 {
+                dirty.push(id);
+            }
+            if links.flags & NODE_STYLE_DESCENDANT_DIRTY != 0 {
+                for child in self.dirty_children(id) {
+                    if self
+                        .links(child)
+                        .is_some_and(|links| links.flags & bits != 0)
+                    {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        dirty
+    }
+
     /// Borrow a node's tree links.
     #[inline]
     pub fn links(&self, node: NodeId) -> Option<&TreeLinks> {
-        self.nodes.get(node.index())
+        let links = self.nodes.get(node.index())?;
+        (links.generation == node.generation()).then_some(links)
     }
 
     /// Return the last child of `parent`, using the first child's circular back-link.
@@ -465,7 +935,7 @@ impl Document {
     /// Borrow an element's data by `NodeId` in O(1) via shift+mask arena indexing.
     #[inline]
     pub fn element(&self, node: NodeId) -> Option<&ElementData> {
-        let links = self.nodes.get(node.index())?;
+        let links = self.links(node)?;
         if links.kind != NodeKind::Element || links.payload_idx == NO_PAYLOAD {
             return None;
         }
@@ -475,22 +945,34 @@ impl Document {
     /// Mutably borrow an element's data by `NodeId`.
     #[inline]
     pub fn element_mut(&mut self, node: NodeId) -> Option<&mut ElementData> {
-        let links = self.nodes.get(node.index())?;
+        let idx = self.element_payload_idx(node)?;
+        self.elements.get_mut(idx)
+    }
+
+    fn element_payload_idx(&self, node: NodeId) -> Option<u32> {
+        let links = self.links(node)?;
         if links.kind != NodeKind::Element || links.payload_idx == NO_PAYLOAD {
             return None;
         }
-        let idx = links.payload_idx;
-        self.elements.get_mut(idx)
+        Some(links.payload_idx)
     }
 
     /// Borrow a shadow root's data by `NodeId`.
     #[inline]
     pub fn shadow_root_data(&self, node: NodeId) -> Option<&ShadowRootData> {
-        let links = self.nodes.get(node.index())?;
+        let links = self.links(node)?;
         if links.kind != NodeKind::ShadowRoot || links.payload_idx == NO_PAYLOAD {
             return None;
         }
         self.shadows.get(links.payload_idx)
+    }
+
+    fn shadow_payload_idx(&self, node: NodeId) -> Option<u32> {
+        let links = self.links(node)?;
+        if links.kind != NodeKind::ShadowRoot || links.payload_idx == NO_PAYLOAD {
+            return None;
+        }
+        Some(links.payload_idx)
     }
 
     /// Whether the document currently has any live shadow roots.
@@ -502,7 +984,7 @@ impl Document {
     /// Borrow the text slice of a Text or Comment node.
     #[inline]
     pub fn text(&self, node: NodeId) -> Option<&str> {
-        let links = self.nodes.get(node.index())?;
+        let links = self.links(node)?;
         if !matches!(links.kind, NodeKind::Text | NodeKind::Comment)
             || links.payload_idx == NO_PAYLOAD
         {
@@ -512,39 +994,53 @@ impl Document {
         Some(self.text_buf.get(span))
     }
 
+    fn text_payload_idx(&self, node: NodeId, allow_comment: bool) -> Option<u32> {
+        let links = self.links(node)?;
+        let kind_ok = if allow_comment {
+            matches!(links.kind, NodeKind::Text | NodeKind::Comment)
+        } else {
+            links.kind == NodeKind::Text
+        };
+        (kind_ok && links.payload_idx != NO_PAYLOAD).then_some(links.payload_idx)
+    }
+
     /// Replace the text of a Text or Comment node.
     pub fn set_text(&mut self, node: NodeId, text: &str) -> bool {
-        let Some(links) = self.nodes.get(node.index()) else {
+        let Some(idx) = self.text_payload_idx(node, true) else {
             return false;
         };
-        if !matches!(links.kind, NodeKind::Text | NodeKind::Comment)
-            || links.payload_idx == NO_PAYLOAD
-        {
-            return false;
-        }
-        let idx = links.payload_idx;
+        let parent = self.links(node).and_then(|links| links.parent);
         let Some(span) = self.text_spans.get_mut(idx) else {
             return false;
         };
         *span = self.text_buf.replace(*span, text);
-        self.damage.insert(Damage::LAYOUT | Damage::PAINT);
+        self.mark_node_dirty(node, true, true);
+        self.damage
+            .insert(Damage::STYLE | Damage::COUNTERS | Damage::LAYOUT | Damage::PAINT);
+        if let Some(parent) = parent {
+            self.refresh_element_state(parent);
+            self.mark_style_change_at(parent);
+        }
         true
     }
 
     /// Append text to an existing text node in place when it sits at the chunk tail.
     pub fn append_text_in_place(&mut self, node: NodeId, extra: &str) -> bool {
-        let Some(links) = self.nodes.get(node.index()) else {
+        let Some(idx) = self.text_payload_idx(node, false) else {
             return false;
         };
-        if links.kind != NodeKind::Text || links.payload_idx == NO_PAYLOAD {
-            return false;
-        }
-        let idx = links.payload_idx;
+        let parent = self.links(node).and_then(|links| links.parent);
         let Some(span) = self.text_spans.get_mut(idx) else {
             return false;
         };
         *span = self.text_buf.append_in_place(*span, extra);
-        self.damage.insert(Damage::LAYOUT | Damage::PAINT);
+        self.mark_node_dirty(node, true, true);
+        self.damage
+            .insert(Damage::STYLE | Damage::COUNTERS | Damage::LAYOUT | Damage::PAINT);
+        if let Some(parent) = parent {
+            self.refresh_element_state(parent);
+            self.mark_style_change_at(parent);
+        }
         true
     }
 
@@ -557,30 +1053,104 @@ impl Document {
         prefix: Option<Prefix>,
         value: &str,
     ) -> bool {
-        let Some(links) = self.nodes.get(node.index()) else {
+        let Some(idx) = self.element_payload_idx(node) else {
             return false;
         };
-        if links.kind != NodeKind::Element || links.payload_idx == NO_PAYLOAD {
+        let affects_slots = is_slot_attr(&local, ns);
+        let updates_style_sheet = ns == NamespaceId::None
+            && (local == local_name!("media") || local == local_name!("type"));
+        {
+            let Some(el) = self.elements.get_mut(idx) else {
+                return false;
+            };
+            if ns == NamespaceId::None && local == markup5ever::local_name!("style") {
+                el.set_inline_style(None);
+                self.inline_styles_dirty = true;
+            }
+            el.set_attr(
+                &mut self.attr_pool,
+                &mut self.strings,
+                local,
+                ns,
+                prefix,
+                value,
+            );
+        }
+        self.refresh_element_state(node);
+        self.mark_node_dirty(node, true, true);
+        self.mark_style_change_at(node);
+        if affects_slots {
+            self.mark_shadow_roots_dirty_for(node);
+        }
+        self.damage.insert(
+            Damage::STYLE
+                | Damage::CONSTRUCT_BOX
+                | Damage::LAYOUT
+                | Damage::PAINT
+                | if affects_slots {
+                    Damage::SLOTS
+                } else {
+                    Damage::NONE
+                },
+        );
+        if updates_style_sheet && is_style_element(self, node) {
+            self.update_style_element(node);
+        }
+        true
+    }
+
+    /// Remove an attribute from an element and sync derived element state.
+    pub fn remove_attr(&mut self, node: NodeId, local: &LocalName, ns: NamespaceId) -> bool {
+        let Some(idx) = self.element_payload_idx(node) else {
+            return false;
+        };
+        let is_style = ns == NamespaceId::None && local == &markup5ever::local_name!("style");
+        let affects_slots = is_slot_attr(local, ns);
+        let removed = {
+            let Some(el) = self.elements.get_mut(idx) else {
+                return false;
+            };
+            if is_style {
+                el.set_inline_style(None);
+            }
+            el.remove_attr(&mut self.attr_pool, local, ns)
+        };
+        if !removed {
             return false;
         }
-        let idx = links.payload_idx;
-        let Some(el) = self.elements.get_mut(idx) else {
-            return false;
-        };
-        if ns == NamespaceId::None && local == markup5ever::local_name!("style") {
-            el.set_inline_style(None);
+        if is_style {
             self.inline_styles_dirty = true;
         }
-        el.set_attr(
-            &mut self.attr_pool,
-            &mut self.strings,
-            local,
-            ns,
-            prefix,
-            value,
-        );
+        self.refresh_element_state(node);
+        self.mark_node_dirty(node, true, true);
+        self.mark_style_change_at(node);
+        if affects_slots {
+            self.mark_shadow_roots_dirty_for(node);
+        }
+        self.damage.insert(Damage::ALL);
+        if ns == NamespaceId::None
+            && (local == &local_name!("media") || local == &local_name!("type"))
+            && is_style_element(self, node)
+        {
+            self.update_style_element(node);
+        }
+        true
+    }
+
+    /// Set or clear dynamic element state bits used by pseudo-class matching.
+    pub fn set_element_state(&mut self, node: NodeId, state: ElementState, enabled: bool) -> bool {
+        let Some(el) = self.element_mut(node) else {
+            return false;
+        };
+        if enabled {
+            el.state.insert(state);
+        } else {
+            el.state.remove(state);
+        }
+        self.mark_node_dirty(node, true, true);
+        self.mark_style_change_at(node);
         self.damage
-            .insert(Damage::STYLE | Damage::LAYOUT | Damage::PAINT);
+            .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         true
     }
 
@@ -593,14 +1163,11 @@ impl Document {
         prefix: Option<Prefix>,
         value: &str,
     ) {
-        let Some(links) = self.nodes.get(node.index()) else {
+        let Some(idx) = self.element_payload_idx(node) else {
             return;
         };
-        if links.kind != NodeKind::Element || links.payload_idx == NO_PAYLOAD {
-            return;
-        }
-        let idx = links.payload_idx;
         let is_style = ns == NamespaceId::None && local == markup5ever::local_name!("style");
+        let affects_slots = is_slot_attr(&local, ns);
         if let Some(el) = self.elements.get_mut(idx) {
             el.push_fresh_attr(
                 &mut self.attr_pool,
@@ -613,6 +1180,10 @@ impl Document {
         }
         if is_style {
             self.inline_styles_dirty = true;
+        }
+        self.refresh_element_state(node);
+        if affects_slots {
+            self.mark_shadow_roots_dirty_for(node);
         }
     }
 
@@ -642,44 +1213,400 @@ impl Document {
         &self.strings
     }
 
-    /// Parse and append an author CSS stylesheet into Stylo.
-    pub fn add_author_stylesheet(&mut self, css: &str) {
+    fn parse_media_list(&self, media: Option<&str>) -> ServoArc<Locked<MediaList>> {
+        let list = match media {
+            Some(css) if !css.trim().is_empty() => {
+                let mut parser = CssParser::new(css);
+                let mut context = ParserContext::new(
+                    Origin::Author,
+                    &self.url_extra_data,
+                    None,
+                    ParsingMode::DEFAULT,
+                    self.quirks_mode,
+                    Cow::Owned(Namespaces::default()),
+                    None,
+                    None,
+                    AttrTaint::default(),
+                );
+                MediaList::parse(&mut context, &mut parser)
+            }
+            _ => MediaList::empty(),
+        };
+        ServoArc::new(self.shared_lock.wrap(list))
+    }
+
+    fn build_stylesheet(&self, css: &str, media: Option<&str>) -> ServoArc<Stylesheet> {
         let sheet = Stylesheet::from_str(
             css,
             self.url_extra_data.clone(),
             Origin::Author,
-            ServoArc::new(
-                self.shared_lock
-                    .wrap(style::media_queries::MediaList::empty()),
-            ),
+            self.parse_media_list(media),
             self.shared_lock.clone(),
             None,
             None,
             self.quirks_mode,
             AllowImportRules::No,
         );
-        let arc = ServoArc::new(sheet);
+        ServoArc::new(sheet)
+    }
+
+    /// Parse and append an author CSS stylesheet into Stylo.
+    pub fn add_author_stylesheet(&mut self, css: &str) {
+        let arc = self.build_stylesheet(css, None);
         let guard = self.shared_lock.read();
         self.stylist
-            .append_stylesheet(style::stylesheets::DocumentStyleSheet(arc.clone()), &guard);
-        self.author_stylesheets.push(arc);
+            .append_stylesheet(DocumentStyleSheet(arc.clone()), &guard);
+        drop(guard);
+        self.author_stylesheets.push(AuthorSheetEntry {
+            sheet: arc,
+            owner: None,
+            media: None,
+            disabled: false,
+        });
+        self.full_restyle_needed = true;
         self.damage
             .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
     }
 
+    /// Iterate over the document's author stylesheets in cascade order.
+    pub fn author_stylesheets(&self) -> impl Iterator<Item = &ServoArc<Stylesheet>> {
+        self.author_stylesheets.iter().map(|entry| &entry.sheet)
+    }
+
+    /// Return the media attribute text stored for author stylesheet `index`.
+    pub fn author_stylesheet_media(&self, index: usize) -> Option<&str> {
+        self.author_stylesheets
+            .get(index)
+            .and_then(|entry| entry.media.as_deref())
+    }
+
+    /// Collect every `@font-face` rule from the document's author stylesheets.
+    pub fn collect_font_face_rules(&self) -> Vec<ServoArc<Locked<FontFaceRule>>> {
+        let guard = self.shared_lock.read();
+        let mut rules = Vec::new();
+        for entry in &self.author_stylesheets {
+            if entry.disabled {
+                continue;
+            }
+            let contents = entry.sheet.contents.read_with(&guard);
+            for rule in contents.rules(&guard) {
+                if let CssRule::FontFace(rule) = rule {
+                    rules.push(rule.clone());
+                }
+            }
+        }
+        rules
+    }
+
+    /// Add a stylesheet scoped to `shadow_root`.
+    pub fn add_shadow_stylesheet(&mut self, shadow_root: NodeId, css: &str) {
+        let Some(payload) = self.shadow_payload_idx(shadow_root) else {
+            return;
+        };
+        let sheet = DocumentStyleSheet(self.build_stylesheet(css, None));
+        let guard = self.shared_lock.read();
+        if let Some(data) = self.shadows.get_mut(payload) {
+            data.author_stylesheets
+                .append_stylesheet(sheet.clone(), &guard);
+            data.sheet_owners.push((None, sheet));
+            data.author_styles_dirty = true;
+        }
+        drop(guard);
+        self.full_restyle_needed = true;
+        self.damage
+            .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+    }
+
+    /// Add an owner-tagged stylesheet (for a `<link>` element).
+    pub fn add_linked_stylesheet(&mut self, node: NodeId, css: &str, media: Option<&str>) {
+        self.remove_stylesheet_for_node(node);
+        let arc = self.build_stylesheet(css, media);
+        let guard = self.shared_lock.read();
+        self.stylist
+            .append_stylesheet(DocumentStyleSheet(arc.clone()), &guard);
+        drop(guard);
+        self.author_stylesheets.push(AuthorSheetEntry {
+            sheet: arc,
+            owner: Some(node),
+            media: media.map(str::to_owned),
+            disabled: false,
+        });
+        self.full_restyle_needed = true;
+        self.damage
+            .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+    }
+
+    /// Remove every stylesheet owned by `node` from the document or its shadow root.
+    pub fn remove_stylesheet_for_node(&mut self, node: NodeId) -> bool {
+        let mut removed = false;
+        let guard = self.shared_lock.read();
+        let mut index = 0;
+        while index < self.author_stylesheets.len() {
+            if self.author_stylesheets[index].owner == Some(node) {
+                let entry = self.author_stylesheets.remove(index);
+                self.stylist
+                    .remove_stylesheet(DocumentStyleSheet(entry.sheet), &guard);
+                removed = true;
+            } else {
+                index += 1;
+            }
+        }
+        drop(guard);
+        for shadow_index in 0..self.shadows.len() as u32 {
+            let Some(data) = self.shadows.get_mut(shadow_index) else {
+                continue;
+            };
+            let guard = self.shared_lock.read();
+            let custom_media = style::stylesheets::CustomMediaMap::default();
+            let mut pos = 0;
+            while pos < data.sheet_owners.len() {
+                if data.sheet_owners[pos].0 == Some(node) {
+                    let (_, sheet) = data.sheet_owners.remove(pos);
+                    data.author_stylesheets
+                        .remove_stylesheet(None, &custom_media, sheet, &guard);
+                    data.author_styles_dirty = true;
+                    removed = true;
+                } else {
+                    pos += 1;
+                }
+            }
+        }
+        if removed {
+            self.full_restyle_needed = true;
+            self.damage
+                .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
+        removed
+    }
+
+    fn remove_shadow_sheet_for_node(&mut self, shadow: NodeId, node: NodeId) -> bool {
+        let Some(payload) = self.shadow_payload_idx(shadow) else {
+            return false;
+        };
+        let guard = self.shared_lock.read();
+        let custom_media = style::stylesheets::CustomMediaMap::default();
+        let Some(data) = self.shadows.get_mut(payload) else {
+            return false;
+        };
+        let mut removed = false;
+        let mut pos = 0;
+        while pos < data.sheet_owners.len() {
+            if data.sheet_owners[pos].0 == Some(node) {
+                let (_, sheet) = data.sheet_owners.remove(pos);
+                data.author_stylesheets
+                    .remove_stylesheet(None, &custom_media, sheet, &guard);
+                data.author_styles_dirty = true;
+                removed = true;
+            } else {
+                pos += 1;
+            }
+        }
+        if removed {
+            self.full_restyle_needed = true;
+        }
+        removed
+    }
+
+    fn collect_element_text(&self, node: NodeId) -> String {
+        let mut css = String::new();
+        let mut child = self.links(node).and_then(|links| links.first_child);
+        while let Some(id) = child {
+            if self
+                .links(id)
+                .is_some_and(|links| links.kind == NodeKind::Text)
+            {
+                css.push_str(self.text(id).unwrap_or(""));
+            }
+            child = self.links(id).and_then(|links| links.next_sibling);
+        }
+        css
+    }
+
+    fn is_connected_to_root(&self, node: NodeId) -> bool {
+        let mut current = Some(node);
+        while let Some(id) = current {
+            if id == self.root {
+                return true;
+            }
+            current = self.links(id).and_then(|links| links.parent);
+        }
+        false
+    }
+
+    fn ancestor_path(&self, node: NodeId) -> Vec<NodeId> {
+        let mut path = Vec::new();
+        let mut current = Some(node);
+        while let Some(id) = current {
+            path.push(id);
+            current = self.links(id).and_then(|links| links.parent);
+        }
+        path.reverse();
+        path
+    }
+
+    fn node_precedes(&self, first: NodeId, second: NodeId) -> bool {
+        if first == second {
+            return false;
+        }
+        let path_a = self.ancestor_path(first);
+        let path_b = self.ancestor_path(second);
+        let common = path_a
+            .iter()
+            .zip(path_b.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common == 0 {
+            return false;
+        }
+        if common == path_a.len() || common == path_b.len() {
+            return path_a.len() < path_b.len();
+        }
+        let parent = path_a[common - 1];
+        let child_a = path_a[common];
+        let child_b = path_b[common];
+        let mut child = self.links(parent).and_then(|links| links.first_child);
+        while let Some(id) = child {
+            if id == child_a {
+                return true;
+            }
+            if id == child_b {
+                return false;
+            }
+            child = self.links(id).and_then(|links| links.next_sibling);
+        }
+        false
+    }
+
+    /// Re-parse and re-order a `<style>` element's stylesheet in tree order.
+    pub fn update_style_element(&mut self, node: NodeId) {
+        let Some(el) = self.element(node) else {
+            return;
+        };
+        if !(el.ns.is_html() && &*el.local_name == "style") {
+            return;
+        }
+        let type_ok = match self.attr(node, &local_name!("type")) {
+            Some(value) if !value.trim().is_empty() => {
+                value.trim().eq_ignore_ascii_case("text/css")
+            }
+            _ => true,
+        };
+        let media = self.attr(node, &local_name!("media")).map(str::to_owned);
+        let css = self.collect_element_text(node);
+        let containing_shadow = self.containing_shadow_root_for(node);
+        if let Some(shadow) = containing_shadow {
+            self.remove_shadow_sheet_for_node(shadow, node);
+            if type_ok {
+                let Some(payload) = self.shadow_payload_idx(shadow) else {
+                    return;
+                };
+                let sheet = DocumentStyleSheet(self.build_stylesheet(&css, media.as_deref()));
+                let guard = self.shared_lock.read();
+                if let Some(data) = self.shadows.get_mut(payload) {
+                    data.author_stylesheets
+                        .append_stylesheet(sheet.clone(), &guard);
+                    data.sheet_owners.push((Some(node), sheet));
+                    data.author_styles_dirty = true;
+                }
+            }
+            self.full_restyle_needed = true;
+            self.damage
+                .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+            return;
+        }
+        self.remove_stylesheet_for_node(node);
+        if !type_ok || !self.is_connected_to_root(node) {
+            return;
+        }
+        let arc = self.build_stylesheet(&css, media.as_deref());
+        let doc_sheet = DocumentStyleSheet(arc.clone());
+        let mut insert_at = self.author_stylesheets.len();
+        for (index, entry) in self.author_stylesheets.iter().enumerate() {
+            if let Some(other) = entry.owner {
+                if self.node_precedes(node, other) {
+                    insert_at = index;
+                    break;
+                }
+            }
+        }
+        let before = self
+            .author_stylesheets
+            .get(insert_at)
+            .map(|entry| DocumentStyleSheet(entry.sheet.clone()));
+        self.author_stylesheets.insert(
+            insert_at,
+            AuthorSheetEntry {
+                sheet: arc,
+                owner: Some(node),
+                media,
+                disabled: false,
+            },
+        );
+        let guard = self.shared_lock.read();
+        match before {
+            Some(before) => self
+                .stylist
+                .insert_stylesheet_before(doc_sheet, before, &guard),
+            None => self.stylist.append_stylesheet(doc_sheet, &guard),
+        }
+        drop(guard);
+        self.full_restyle_needed = true;
+        self.damage
+            .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+    }
+
+    fn containing_shadow_root_for(&self, node: NodeId) -> Option<NodeId> {
+        let mut current = self.links(node).and_then(|links| links.parent);
+        while let Some(id) = current {
+            let links = self.links(id)?;
+            if links.kind == NodeKind::ShadowRoot {
+                return Some(id);
+            }
+            current = links.parent;
+        }
+        None
+    }
+
+    fn can_link_child(&self, parent: NodeId, child: NodeId) -> bool {
+        if parent == child || child == self.root {
+            return false;
+        }
+        if self.links(parent).is_none() || self.links(child).is_none() {
+            return false;
+        }
+        let Some(child_links) = self.links(child) else {
+            return false;
+        };
+        if matches!(child_links.kind, NodeKind::Document | NodeKind::ShadowRoot) {
+            return false;
+        }
+        let mut current = Some(parent);
+        while let Some(id) = current {
+            if id == child {
+                return false;
+            }
+            let Some(links) = self.links(id) else {
+                break;
+            };
+            current = if let Some(parent_id) = links.parent {
+                Some(parent_id)
+            } else if links.kind == NodeKind::ShadowRoot {
+                self.shadow_root_data(id).map(|data| data.host)
+            } else {
+                None
+            };
+        }
+        true
+    }
+
     /// Append `child` as the last child of `parent`, detaching it from any prior parent.
-    pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
-        if parent == child || self.nodes.get(parent.index()).is_none() {
-            return;
+    pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool {
+        if !self.can_link_child(parent, child) {
+            return false;
         }
-        if self.nodes.get(child.index()).is_none() {
-            return;
-        }
+        let old_parent = self.links(child).and_then(|links| links.parent);
         self.detach_links(child);
-        let first = self
-            .nodes
-            .get(parent.index())
-            .and_then(|links| links.first_child);
+        let first = self.links(parent).and_then(|links| links.first_child);
         if let Some(first) = first {
             let last = self
                 .links(first)
@@ -706,17 +1633,29 @@ impl Document {
                 child_links.next_sibling = None;
             }
         }
+        self.mark_shadow_roots_dirty_for(parent);
+        if let Some(old) = old_parent {
+            self.mark_shadow_roots_dirty_for(old);
+        }
+        self.mark_shadow_roots_dirty_for(child);
+        if self.element(child).is_some() {
+            self.refresh_element_state(child);
+        }
+        self.mark_node_dirty(parent, true, true);
+        self.mark_node_dirty(child, true, true);
+        self.mark_child_list_change(parent);
+        if let Some(old) = old_parent {
+            self.mark_node_dirty(old, true, true);
+            self.mark_child_list_change(old);
+        }
         self.damage.insert(Damage::ALL);
+        true
     }
 
     /// Append a freshly created `child` at `parent`'s tail without detach or damage.
     pub(crate) fn append_fresh_child(&mut self, parent: NodeId, child: NodeId) {
         debug_assert!(self.links(child).is_some_and(|l| l.parent.is_none()));
-        let Some(first) = self
-            .nodes
-            .get(parent.index())
-            .map(|links| links.first_child)
-        else {
+        let Some(first) = self.links(parent).map(|links| links.first_child) else {
             return;
         };
         if let Some(first) = first {
@@ -735,6 +1674,9 @@ impl Document {
                 child_links.prev_sibling_raw = Some(last);
                 child_links.next_sibling = None;
             }
+            if self.element(child).is_some() {
+                self.refresh_element_state(child);
+            }
             return;
         }
         if let Some(parent_links) = self.links_mut(parent) {
@@ -745,19 +1687,23 @@ impl Document {
             child_links.prev_sibling_raw = Some(child);
             child_links.next_sibling = None;
         }
+        if self.element(child).is_some() {
+            self.refresh_element_state(child);
+        }
     }
 
     /// Insert `child` immediately before `reference` under `reference`'s parent.
-    pub fn insert_before(&mut self, reference: NodeId, child: NodeId) {
+    pub fn insert_before(&mut self, reference: NodeId, child: NodeId) -> bool {
         if reference == child {
-            return;
+            return false;
         }
         let Some(parent) = self.links(reference).and_then(|links| links.parent) else {
-            return;
+            return false;
         };
-        if self.nodes.get(child.index()).is_none() {
-            return;
+        if !self.can_link_child(parent, child) {
+            return false;
         }
+        let old_parent = self.links(child).and_then(|links| links.parent);
         self.detach_links(child);
         let prev = self.prev_sibling(reference);
         let prev_raw = if let Some(prev_id) = prev {
@@ -780,24 +1726,61 @@ impl Document {
         if let Some(ref_links) = self.links_mut(reference) {
             ref_links.prev_sibling_raw = Some(child);
         }
+        self.mark_shadow_roots_dirty_for(parent);
+        if let Some(old) = old_parent {
+            self.mark_shadow_roots_dirty_for(old);
+        }
+        self.mark_shadow_roots_dirty_for(child);
+        self.mark_node_dirty(parent, true, true);
+        self.mark_node_dirty(child, true, true);
+        self.mark_child_list_change(parent);
+        if let Some(old) = old_parent {
+            self.mark_node_dirty(old, true, true);
+            self.mark_child_list_change(old);
+        }
         self.damage.insert(Damage::ALL);
+        true
     }
 
     /// Detach `node` from its parent without freeing it.
     pub fn detach_node(&mut self, node: NodeId) {
-        if node == self.root {
+        if node == self.root || self.links(node).is_none() {
             return;
         }
+        let old_parent = self.links(node).and_then(|links| links.parent);
         self.detach_links(node);
+        self.purge_slot_maps_for_node(node);
+        self.mark_shadow_roots_dirty_for(node);
+        if let Some(parent) = old_parent {
+            self.mark_shadow_roots_dirty_for(parent);
+        }
+        self.mark_node_dirty(node, true, true);
+        if let Some(parent) = old_parent {
+            self.mark_node_dirty(parent, true, true);
+            self.mark_child_list_change(parent);
+        }
+        if self.element(node).is_some() {
+            self.remove_stylesheet_for_node(node);
+        }
         self.damage.insert(Damage::ALL);
     }
 
     /// Detach `node` and free its entire subtree from the arenas.
     pub fn remove_node(&mut self, node: NodeId) {
-        if node == self.root || self.nodes.get(node.index()).is_none() {
+        if node == self.root || self.links(node).is_none() {
             return;
         }
+        let old_parent = self.links(node).and_then(|links| links.parent);
         self.detach_links(node);
+        self.mark_shadow_roots_dirty_for(node);
+        if let Some(parent) = old_parent {
+            self.mark_shadow_roots_dirty_for(parent);
+        }
+        self.mark_node_dirty(node, true, true);
+        if let Some(parent) = old_parent {
+            self.mark_node_dirty(parent, true, true);
+            self.mark_child_list_change(parent);
+        }
         self.free_subtree(node);
         self.damage.insert(Damage::ALL);
     }
@@ -823,25 +1806,195 @@ impl Document {
     }
 
     /// Release temporary scratch allocations retained between resolves.
-    pub fn release_scratch(&mut self) {}
+    pub fn release_scratch(&mut self) {
+        let live = self.live_node_count().max(1);
+        let text_bytes = self
+            .text_buf
+            .total_bytes()
+            .saturating_add(self.strings.total_bytes());
+        let pool_slots = self
+            .attr_pool
+            .attrs
+            .len()
+            .saturating_add(self.attr_pool.classes.len());
+        if text_bytes > live.saturating_mul(512) || pool_slots > live.saturating_mul(16) {
+            self.compact_pools();
+        }
+    }
 
-    /// Parse an HTML or XHTML document string with the default URL and viewport.
+    /// Rebuild text, attribute, class, and string pools from live nodes only.
+    pub fn compact_pools(&mut self) {
+        self.compact_text_buffer();
+        self.compact_attr_and_string_pools();
+    }
+
+    fn compact_text_buffer(&mut self) {
+        let old_text = std::mem::take(&mut self.text_buf);
+        let mut new_text = TextBuffer::new();
+        let count = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
+        for index in 0..count {
+            let Some(node) = self.node_id_at(index) else {
+                continue;
+            };
+            let Some(links) = self.links(node).copied() else {
+                continue;
+            };
+            if !matches!(links.kind, NodeKind::Text | NodeKind::Comment)
+                || links.payload_idx == NO_PAYLOAD
+            {
+                continue;
+            }
+            let Some(span) = self.text_spans.get(links.payload_idx).copied() else {
+                continue;
+            };
+            let new_span = new_text.push(old_text.get(span));
+            if let Some(slot) = self.text_spans.get_mut(links.payload_idx) {
+                *slot = new_span;
+            }
+        }
+        self.text_buf = new_text;
+    }
+
+    fn compact_attr_and_string_pools(&mut self) {
+        let mut new_pool = AttrPool::new();
+        let mut new_strings = StringInterner::new();
+        let old_pool = &self.attr_pool;
+        let old_strings = &self.strings;
+        let elements = &mut self.elements;
+        let count = u32::try_from(elements.len()).unwrap_or(u32::MAX);
+        for index in 0..count {
+            let Some(el) = elements.get_mut(index) else {
+                continue;
+            };
+            let attr_len = el.attr_len as usize;
+            if attr_len == 0 {
+                el.attr_start = 0;
+            } else {
+                let old_start = el.attr_start as usize;
+                let new_start =
+                    u32::try_from(new_pool.attrs.len()).expect("attribute pool exceeded u32");
+                for rel in 0..attr_len {
+                    let old_slot = (old_start + rel) as u32;
+                    let old_entry = &old_pool.attrs[old_start + rel];
+                    let value = old_strings.get(old_entry.value);
+                    let interned = new_strings.intern_attr_value(value);
+                    let new_slot = new_pool.attrs.len() as u32;
+                    new_pool.attrs.push(element::AttrEntry {
+                        local: old_entry.local.clone(),
+                        value: interned,
+                        ns: old_entry.ns,
+                    });
+                    if let Some(prefix) = old_pool.prefixes.get(&old_slot) {
+                        new_pool.prefixes.insert(new_slot, prefix.clone());
+                    }
+                    if let Some(namespace) = old_pool.custom_attr_ns(old_slot) {
+                        new_pool.set_custom_attr_ns(new_slot, namespace.clone());
+                    }
+                }
+                el.attr_start = new_start;
+            }
+            let class_len = el.class_len as usize;
+            if class_len == 0 {
+                el.class_start = 0;
+            } else {
+                let old_start = el.class_start as usize;
+                let new_start =
+                    u32::try_from(new_pool.classes.len()).expect("class pool exceeded u32");
+                new_pool.classes.extend(
+                    old_pool.classes[old_start..old_start + class_len]
+                        .iter()
+                        .cloned(),
+                );
+                el.class_start = new_start;
+            }
+        }
+        self.attr_pool = new_pool;
+        self.strings = new_strings;
+    }
+
+    /// Parse an HTML document string with the default URL and viewport.
     pub fn from_html(html: &str) -> Self {
         let base_url = Url::parse("about:blank").expect("static URL must parse");
         Self::parse_html(html, base_url, Viewport::default())
     }
 
-    /// Parse an HTML or XHTML document string into a new [`Document`].
+    /// Parse an HTML document string using the HTML5 parser.
     pub fn parse_html(html: &str, base_url: Url, viewport: Viewport) -> Self {
         parse::parse_html(html, base_url, viewport)
+    }
+
+    /// Parse a document using explicit mode and scripting options.
+    pub fn parse_with_options(
+        input: &str,
+        base_url: Url,
+        viewport: Viewport,
+        opts: ParseOptions,
+    ) -> Self {
+        parse::parse_with_options(input, base_url, viewport, opts)
+    }
+
+    /// Parse an HTML fragment in the context of `context_local`/`context_ns`.
+    pub fn parse_fragment(
+        &mut self,
+        html: &str,
+        context_local: LocalName,
+        context_ns: NamespaceId,
+        scripting_enabled: bool,
+    ) -> NodeId {
+        parse::parse_fragment(self, html, context_local, context_ns, scripting_enabled)
     }
 
     /// Run Stylo 0.25 cascade and style resolution on the document.
     pub fn resolve_styles(&mut self) {
         if self.has_shadow_roots() {
+            if self.has_dirty_shadow_roots() {
+                self.full_restyle_needed = true;
+            }
+            self.rebuild_dirty_shadow_styles();
             flat_tree::assign_all_dirty_slots(self);
         }
         stylo_bridge::resolve_styles(self);
+    }
+
+    fn has_dirty_shadow_roots(&self) -> bool {
+        let count = self.shadows.len() as u32;
+        for index in 0..count {
+            if self
+                .shadows
+                .get(index)
+                .is_some_and(|data| data.slot_assignment_dirty || data.author_styles_dirty)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn rebuild_dirty_shadow_styles(&mut self) {
+        if self.shadows.live_count() == 0 {
+            return;
+        }
+        let device = make_stylo_device(self.viewport, self.quirks_mode);
+        let quirks = self.quirks_mode;
+        let guard = self.shared_lock.read();
+        let custom_media = style::stylesheets::CustomMediaMap::default();
+        let count = self.shadows.len() as u32;
+        for index in 0..count {
+            let Some(data) = self.shadows.get_mut(index) else {
+                continue;
+            };
+            if !data.author_styles_dirty {
+                continue;
+            }
+            data.author_styles_dirty = false;
+            let (flusher, _invalidations) =
+                data.author_stylesheets
+                    .flush(Some(&device), &custom_media, &guard);
+            let mut difference = CascadeDataDifference::default();
+            let _ =
+                data.cascade_data
+                    .rebuild(&device, quirks, flusher.sheets, &guard, &mut difference);
+        }
     }
 
     /// Return the computed styles for `node`, if resolved.
@@ -890,7 +2043,8 @@ impl Document {
 
     #[inline]
     fn links_mut(&mut self, node: NodeId) -> Option<&mut TreeLinks> {
-        self.nodes.get_mut(node.index())
+        let links = self.nodes.get_mut(node.index())?;
+        (links.generation == node.generation()).then_some(links)
     }
 
     fn set_prev_sibling_raw(&mut self, node: NodeId, prev: Option<NodeId>) {
@@ -899,14 +2053,103 @@ impl Document {
         }
     }
 
+    fn mark_shadow_root_dirty(&mut self, shadow: NodeId) {
+        if let Some(payload) = self.shadow_payload_idx(shadow) {
+            if let Some(data) = self.shadows.get_mut(payload) {
+                data.slot_assignment_dirty = true;
+            }
+        }
+    }
+
+    fn mark_shadow_roots_dirty_for(&mut self, node: NodeId) {
+        if !self.has_shadow_roots() {
+            return;
+        }
+        let mut current = Some(node);
+        while let Some(id) = current {
+            if self
+                .links(id)
+                .is_some_and(|links| links.kind == NodeKind::ShadowRoot)
+            {
+                self.mark_shadow_root_dirty(id);
+                self.full_restyle_needed = true;
+            }
+            let shadow_of_element = self.element(id).and_then(|el| el.shadow_root());
+            if let Some(shadow) = shadow_of_element {
+                self.mark_shadow_root_dirty(shadow);
+                self.full_restyle_needed = true;
+            }
+            current = self.links(id).and_then(|links| links.parent);
+        }
+    }
+
+    fn purge_slot_maps_for_node(&mut self, node: NodeId) {
+        if self.assigned_slot.is_empty() && self.slot_assignments.is_empty() {
+            return;
+        }
+        if let Some(slot) = self.assigned_slot.remove(&node) {
+            let empty = if let Some(list) = self.slot_assignments.get_mut(&slot) {
+                list.retain(|&id| id != node);
+                list.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.slot_assignments.remove(&slot);
+            }
+        }
+        if let Some(list) = self.slot_assignments.remove(&node) {
+            for id in list {
+                if self.assigned_slot.get(&id) == Some(&node) {
+                    self.assigned_slot.remove(&id);
+                }
+            }
+        }
+        self.slot_assignments.retain(|_, list| {
+            list.retain(|&id| id != node);
+            !list.is_empty()
+        });
+    }
+
+    fn invalidate_all_slot_assignments(&mut self) {
+        if self.slot_assignments.is_empty() && self.assigned_slot.is_empty() {
+            return;
+        }
+        self.slot_assignments.clear();
+        self.assigned_slot.clear();
+        let count = self.shadows.len() as u32;
+        for index in 0..count {
+            if let Some(data) = self.shadows.get_mut(index) {
+                data.slot_assignment_dirty = true;
+            }
+        }
+    }
+
+    fn refresh_element_state(&mut self, node: NodeId) {
+        let static_state = {
+            let Some(el) = self.element(node) else {
+                return;
+            };
+            static_element_state(self, node, el)
+        };
+        let managed = managed_static_state();
+        let is_link = static_state.contains(ElementState::UNVISITED);
+        if let Some(el) = self.element_mut(node) {
+            el.state.remove(managed);
+            if !is_link {
+                el.state.remove(ElementState::VISITED);
+            }
+            el.state.insert(static_state);
+        }
+    }
+
     fn detach_links(&mut self, node: NodeId) {
-        let Some(links) = self.nodes.get(node.index()).copied() else {
+        let Some(links) = self.links(node).copied() else {
             return;
         };
         if let Some(parent) = links.parent {
             let is_first = self
-                .nodes
-                .get(parent.index())
+                .links(parent)
                 .is_some_and(|parent_links| parent_links.first_child == Some(node));
             if is_first {
                 if let Some(parent_links) = self.links_mut(parent) {
@@ -923,8 +2166,7 @@ impl Document {
                     self.set_prev_sibling_raw(next, Some(prev));
                 } else {
                     let first = self
-                        .nodes
-                        .get(parent.index())
+                        .links(parent)
                         .and_then(|parent_links| parent_links.first_child);
                     if let Some(first) = first {
                         self.set_prev_sibling_raw(first, Some(prev));
@@ -942,23 +2184,31 @@ impl Document {
     fn free_subtree(&mut self, root: NodeId) {
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
-            let Some(links) = self.nodes.free(node.index()) else {
+            let Some(links) = self.links(node).copied() else {
                 continue;
             };
-            self.free_payload(links);
+            if links.kind == NodeKind::Element {
+                self.remove_stylesheet_for_node(node);
+            }
+            self.purge_slot_maps_for_node(node);
+            if links.kind == NodeKind::ShadowRoot {
+                self.invalidate_all_slot_assignments();
+            }
             let mut child = links.first_child;
             while let Some(child_id) = child {
-                let next = self
-                    .nodes
-                    .get(child_id.index())
-                    .and_then(|item| item.next_sibling);
+                let next = self.links(child_id).and_then(|item| item.next_sibling);
                 stack.push(child_id);
                 child = next;
             }
+            let Some(mut freed) = self.nodes.free(node.index()) else {
+                continue;
+            };
+            freed.generation = freed.generation.wrapping_add(1).max(1);
+            self.free_payload(node, freed);
         }
     }
 
-    fn free_payload(&mut self, links: TreeLinks) {
+    fn free_payload(&mut self, node: NodeId, links: TreeLinks) {
         if links.payload_idx == NO_PAYLOAD {
             return;
         }
@@ -977,11 +2227,160 @@ impl Document {
                 let _ = self.text_spans.free(links.payload_idx);
             }
             NodeKind::ShadowRoot => {
+                let host = self.shadows.get(links.payload_idx).map(|data| data.host);
                 let _ = self.shadows.free(links.payload_idx);
+                if let Some(host) = host {
+                    if let Some(el) = self.element_mut(host) {
+                        if el.shadow_root() == Some(node) {
+                            el.ensure_rare().shadow_root = None;
+                        }
+                    }
+                }
             }
-            NodeKind::Document | NodeKind::DocumentType => {}
+            NodeKind::DocumentType => {
+                if let Some(rare) = self.rare_doc.as_mut() {
+                    rare.doctypes.remove(&links.payload_idx);
+                }
+            }
+            NodeKind::ProcessingInstruction => {
+                if let Some(rare) = self.rare_doc.as_mut() {
+                    rare.pis.remove(&links.payload_idx);
+                }
+            }
+            NodeKind::Document => {}
         }
     }
+}
+
+fn is_slot_attr(local: &LocalName, ns: NamespaceId) -> bool {
+    ns == NamespaceId::None && (local == &local_name!("slot") || local == &local_name!("name"))
+}
+
+fn is_style_element(doc: &Document, node: NodeId) -> bool {
+    doc.element(node)
+        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "style")
+}
+
+fn managed_static_state() -> ElementState {
+    ElementState::DEFINED
+        | ElementState::ENABLED
+        | ElementState::DISABLED
+        | ElementState::REQUIRED
+        | ElementState::OPTIONAL_
+        | ElementState::CHECKED
+        | ElementState::READWRITE
+        | ElementState::READONLY
+        | ElementState::PLACEHOLDER_SHOWN
+        | ElementState::VALID
+        | ElementState::INVALID
+        | ElementState::OPEN
+        | ElementState::UNVISITED
+}
+
+fn element_value_is_empty(doc: &Document, node: NodeId, name: &str) -> bool {
+    if name == "textarea" {
+        let mut child = doc.links(node).and_then(|links| links.first_child);
+        while let Some(id) = child {
+            let is_text = doc
+                .links(id)
+                .is_some_and(|links| links.kind == NodeKind::Text);
+            if is_text && doc.text(id).is_some_and(|text| !text.is_empty()) {
+                return false;
+            }
+            child = doc.links(id).and_then(|links| links.next_sibling);
+        }
+        return true;
+    }
+    doc.attr(node, &local_name!("value"))
+        .is_none_or(str::is_empty)
+}
+
+fn is_contenteditable(doc: &Document, node: NodeId) -> bool {
+    let mut current = Some(node);
+    while let Some(id) = current {
+        let is_html = doc.element(id).is_some_and(|el| el.ns.is_html());
+        let value = is_html
+            .then(|| doc.attr(id, &local_name!("contenteditable")))
+            .flatten();
+        if let Some(value) = value {
+            let value = value.trim();
+            if value.is_empty()
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("plaintext-only")
+            {
+                return true;
+            }
+            if value.eq_ignore_ascii_case("false") {
+                return false;
+            }
+        }
+        current = flat_tree::flat_parent(doc, id);
+    }
+    false
+}
+
+fn static_element_state(doc: &Document, node: NodeId, el: &ElementData) -> ElementState {
+    let mut state = ElementState::empty();
+    let name: &str = &el.local_name;
+    let html = el.ns.is_html();
+    if !html || !name.contains('-') {
+        state.insert(ElementState::DEFINED);
+    }
+    let is_control = html
+        && matches!(
+            name,
+            "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"
+        );
+    if is_control {
+        if doc.attr(node, &local_name!("disabled")).is_some() {
+            state.insert(ElementState::DISABLED);
+        } else {
+            state.insert(ElementState::ENABLED);
+        }
+    }
+    if html && matches!(name, "input" | "select" | "textarea") {
+        if doc.attr(node, &local_name!("required")).is_some() {
+            state.insert(ElementState::REQUIRED);
+        } else {
+            state.insert(ElementState::OPTIONAL_);
+        }
+    }
+    if html && name == "input" && doc.attr(node, &local_name!("checked")).is_some() {
+        state.insert(ElementState::CHECKED);
+    }
+    if html && name == "option" && doc.attr(node, &local_name!("selected")).is_some() {
+        state.insert(ElementState::CHECKED);
+    }
+    let disabled = state.contains(ElementState::DISABLED);
+    let readonly_attr = doc.attr(node, &local_name!("readonly")).is_some();
+    let editable = html && matches!(name, "input" | "textarea") && !disabled && !readonly_attr;
+    if editable || is_contenteditable(doc, node) {
+        state.insert(ElementState::READWRITE);
+    } else {
+        state.insert(ElementState::READONLY);
+    }
+    if html && matches!(name, "input" | "textarea") {
+        let placeholder = doc.attr(node, &local_name!("placeholder")).unwrap_or("");
+        let value_empty = element_value_is_empty(doc, node, name);
+        if !placeholder.is_empty() && value_empty {
+            state.insert(ElementState::PLACEHOLDER_SHOWN);
+        }
+        if state.contains(ElementState::REQUIRED) && value_empty {
+            state.insert(ElementState::INVALID);
+        } else {
+            state.insert(ElementState::VALID);
+        }
+    }
+    if html
+        && matches!(name, "details" | "dialog")
+        && doc.attr(node, &local_name!("open")).is_some()
+    {
+        state.insert(ElementState::OPEN);
+    }
+    if el.flags & EL_IS_LINK != 0 {
+        state.insert(ElementState::UNVISITED);
+    }
+    state
 }
 
 impl Default for Document {
@@ -1285,5 +2684,218 @@ mod tests {
         assert!(doc.damage().contains(Damage::STYLE));
         assert!(doc.damage().contains(Damage::PAINT));
         assert!(!doc.damage().contains(Damage::LAYOUT));
+    }
+
+    #[test]
+    fn node_id_packs_generation_and_index() {
+        let id = NodeId::from_parts(0x00AB_CDEF, 7).expect("id fits");
+        assert_eq!(id.index(), 0x00AB_CDEF);
+        assert_eq!(id.generation(), 7);
+        assert_eq!(NodeId::from_raw(id.raw()), Some(id));
+        assert_eq!(NodeId::from_index(0).expect("zero index").generation(), 1);
+        assert!(NodeId::from_index(0x0100_0000).is_none());
+        assert!(NodeId::from_raw(0).is_none());
+    }
+
+    #[test]
+    fn removing_slotted_nodes_and_slot_keeps_slot_maps_and_generations_sound() {
+        let mut doc = Document::new();
+        let host = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        doc.append_child(doc.root(), host);
+        let shadow = doc
+            .attach_shadow(host, ShadowRootMode::Open)
+            .expect("shadow root");
+        let slot = doc.create_element(LocalName::from("slot"), NamespaceId::Html, None);
+        doc.append_child(shadow, slot);
+        let child = doc.create_element(LocalName::from("span"), NamespaceId::Html, None);
+        doc.append_child(host, child);
+        doc.resolve_styles();
+        assert_eq!(doc.assigned_slot.get(&child), Some(&slot));
+        assert_eq!(doc.slot_assignments.get(&slot), Some(&vec![child]));
+
+        let old_slot_raw = slot.raw();
+        let old_child_raw = child.raw();
+        doc.remove_node(slot);
+        doc.remove_node(child);
+        assert!(doc.links(slot).is_none());
+        assert!(doc.links(child).is_none());
+        assert!(!doc.assigned_slot.contains_key(&child));
+        assert!(!doc.slot_assignments.contains_key(&slot));
+
+        let new_a = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        let new_b = doc.create_element(LocalName::from("span"), NamespaceId::Html, None);
+        doc.append_child(host, new_a);
+        doc.append_child(shadow, new_b);
+        doc.resolve_styles();
+        assert!(doc.links(slot).is_none());
+        assert!(doc.links(child).is_none());
+        assert_ne!(new_a.raw(), old_slot_raw);
+        assert_ne!(new_b.raw(), old_child_raw);
+        assert!(doc.links(new_a).is_some());
+        assert!(doc.links(new_b).is_some());
+    }
+
+    #[test]
+    fn append_and_insert_reject_cycles_and_non_childable_nodes() {
+        let mut doc = Document::new();
+        let root = doc.root();
+        let parent = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        let child = doc.create_element(LocalName::from("span"), NamespaceId::Html, None);
+        assert!(doc.append_child(root, parent));
+        assert!(doc.append_child(parent, child));
+        assert!(!doc.append_child(child, parent));
+        assert!(!doc.append_child(parent, parent));
+        assert!(!doc.append_child(root, root));
+        let shadow = doc
+            .attach_shadow(parent, ShadowRootMode::Open)
+            .expect("shadow root");
+        assert!(!doc.append_child(root, shadow));
+        let template = doc.create_element(LocalName::from("template"), NamespaceId::Html, None);
+        let contents = doc.create_node(NodeKind::Document);
+        doc.element_mut(template)
+            .expect("template element")
+            .ensure_rare()
+            .template_contents = Some(contents);
+        assert!(doc.append_child(root, template));
+        assert!(!doc.append_child(root, contents));
+        let other = doc.create_element(LocalName::from("p"), NamespaceId::Html, None);
+        assert!(doc.append_child(parent, other));
+        assert!(!doc.insert_before(other, parent));
+        assert!(!doc.insert_before(other, shadow));
+        let inserted = doc.create_element(LocalName::from("em"), NamespaceId::Html, None);
+        assert!(doc.insert_before(other, inserted));
+        assert_eq!(doc.prev_sibling(other), Some(inserted));
+    }
+
+    #[test]
+    fn layout_dirty_bits_propagate_and_clear_only_dirty_nodes() {
+        let mut doc = Document::new();
+        let parent = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        let child = doc.create_element(LocalName::from("span"), NamespaceId::Html, None);
+        let clean = doc.create_element(LocalName::from("p"), NamespaceId::Html, None);
+        doc.append_child(doc.root(), parent);
+        doc.append_child(parent, child);
+        doc.append_child(parent, clean);
+        doc.clear_all_layout_dirty();
+        assert!(!doc.is_layout_dirty(child));
+        assert!(!doc.has_dirty_layout_descendants(parent));
+        assert!(!doc.is_layout_dirty(clean));
+
+        doc.mark_layout_dirty(child);
+        assert!(doc.is_layout_dirty(child));
+        assert!(doc.has_dirty_layout_descendants(parent));
+        assert!(doc.has_dirty_layout_descendants(doc.root()));
+        assert!(!doc.is_layout_dirty(parent));
+        assert!(!doc.is_layout_dirty(clean));
+        assert!(!doc.has_dirty_layout_descendants(clean));
+
+        doc.clear_all_layout_dirty();
+        assert!(!doc.is_layout_dirty(child));
+        assert!(!doc.has_dirty_layout_descendants(parent));
+        assert!(!doc.has_dirty_layout_descendants(doc.root()));
+        assert!(!doc.is_layout_dirty(clean));
+
+        doc.mark_node_dirty(parent, false, true);
+        assert!(doc.is_layout_dirty(parent));
+        doc.clear_all_layout_dirty();
+        assert!(!doc.is_layout_dirty(parent));
+    }
+
+    #[test]
+    fn compact_pools_reclaims_dead_text_and_attr_bytes_keeping_live_data() {
+        let mut doc = Document::new();
+        let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        let text = doc.create_text("start");
+        doc.append_child(doc.root(), div);
+        doc.append_child(div, text);
+        for i in 0..5000 {
+            let attr_value = format!("value-{i:04}-padding-padding-padding");
+            doc.set_attr(
+                div,
+                LocalName::from("data-i"),
+                NamespaceId::None,
+                None,
+                &attr_value,
+            );
+            let text_value = format!("text-{i:04}-padding-padding-padding");
+            doc.set_text(text, &text_value);
+        }
+        doc.set_attr(
+            div,
+            LocalName::from("id"),
+            NamespaceId::None,
+            None,
+            "live-id",
+        );
+        doc.set_text(text, "live text");
+        let text_before = doc.text_buf.total_bytes();
+        let strings_before = doc.strings.total_bytes();
+        let attrs_before = doc.attr_pool.attrs.len();
+        assert!(text_before > 50_000, "text_before={text_before}");
+        assert!(strings_before > 100_000, "strings_before={strings_before}");
+
+        doc.compact_pools();
+
+        assert_eq!(doc.text(text), Some("live text"));
+        assert_eq!(doc.attr(div, &LocalName::from("id")), Some("live-id"));
+        let data_i = doc
+            .attr(div, &LocalName::from("data-i"))
+            .expect("data-i live");
+        assert!(data_i.starts_with("value-4999-"));
+        assert_eq!(doc.attr_pool.attrs.len(), attrs_before);
+        let text_after = doc.text_buf.total_bytes();
+        let strings_after = doc.strings.total_bytes();
+        assert!(text_after < 1024, "text_after={text_after}");
+        assert!(strings_after < 1024, "strings_after={strings_after}");
+        assert!(text_after * 10 < text_before);
+        assert!(strings_after * 10 < strings_before);
+        assert!(doc.outer_html(div).contains("live text"));
+    }
+
+    #[test]
+    fn document_remove_attr_updates_state_damage_and_inline_style() {
+        use stylo_dom::ElementState;
+        let mut doc = Document::new();
+        let input = doc.create_element(LocalName::from("input"), NamespaceId::Html, None);
+        doc.append_child(doc.root(), input);
+        doc.set_attr(
+            input,
+            LocalName::from("required"),
+            NamespaceId::None,
+            None,
+            "",
+        );
+        doc.set_attr(
+            input,
+            LocalName::from("style"),
+            NamespaceId::None,
+            None,
+            "color: red",
+        );
+        doc.take_damage();
+        assert!(doc.remove_attr(input, &LocalName::from("required"), NamespaceId::None));
+        let damage = doc.damage();
+        assert!(damage.contains(Damage::STYLE));
+        assert!(damage.contains(Damage::CONSTRUCT_BOX));
+        assert!(damage.contains(Damage::COUNTERS));
+        assert!(damage.contains(Damage::SLOTS));
+        let state = doc.element(input).expect("element").state;
+        assert!(!state.contains(ElementState::REQUIRED));
+        assert!(state.contains(ElementState::OPTIONAL_));
+
+        doc.resolve_styles();
+        assert!(doc
+            .element(input)
+            .expect("element")
+            .inline_style()
+            .is_some());
+        assert!(doc.remove_attr(input, &LocalName::from("style"), NamespaceId::None));
+        assert!(doc
+            .element(input)
+            .expect("element")
+            .inline_style()
+            .is_none());
+        assert!(doc.inline_styles_dirty);
+        assert!(!doc.remove_attr(input, &LocalName::from("style"), NamespaceId::None));
     }
 }

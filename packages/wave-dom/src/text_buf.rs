@@ -306,6 +306,11 @@ impl StringInterner {
         self.spans.len()
     }
 
+    /// Total bytes stored in the backing text buffer.
+    pub fn total_bytes(&self) -> usize {
+        self.buffer.total_bytes()
+    }
+
     /// Whether no strings are currently interned.
     #[inline]
     pub fn is_empty(&self) -> bool {

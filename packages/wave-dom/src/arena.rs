@@ -9,8 +9,14 @@ pub const CHUNK_TARGET_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 enum Slot<T> {
-    Occupied(T),
-    Vacant { next_free: Option<u32> },
+    Occupied {
+        value: T,
+        generation: u8,
+    },
+    Vacant {
+        next_free: Option<u32>,
+        generation: u8,
+    },
 }
 
 /// Chunked arena with an O(1) intrusive free list; the first chunk grows progressively.
@@ -53,9 +59,14 @@ impl<T> ChunkedArena<T> {
     pub fn alloc(&mut self, value: T) -> u32 {
         if let Some(index) = self.free_head {
             if let Some(slot) = self.slot_mut(index) {
-                if let Slot::Vacant { next_free } = slot {
+                if let Slot::Vacant {
+                    next_free,
+                    generation,
+                } = slot
+                {
                     let next_free = *next_free;
-                    *slot = Slot::Occupied(value);
+                    let generation = *generation;
+                    *slot = Slot::Occupied { value, generation };
                     self.free_head = next_free;
                     self.live_count += 1;
                     return index;
@@ -73,17 +84,40 @@ impl<T> ChunkedArena<T> {
             slot,
             Slot::Vacant {
                 next_free: free_head,
+                generation: 1,
             },
         );
         match previous {
-            Slot::Occupied(value) => {
+            Slot::Occupied { value, generation } => {
+                let generation = generation.wrapping_add(1).max(1);
+                *slot = Slot::Vacant {
+                    next_free: free_head,
+                    generation,
+                };
                 self.free_head = Some(index);
                 self.live_count -= 1;
                 Some(value)
             }
-            Slot::Vacant { next_free } => {
-                *slot = Slot::Vacant { next_free };
+            Slot::Vacant {
+                next_free,
+                generation,
+            } => {
+                *slot = Slot::Vacant {
+                    next_free,
+                    generation,
+                };
                 None
+            }
+        }
+    }
+
+    /// Return the current generation counter for `index`.
+    #[inline]
+    pub fn generation(&self, index: u32) -> Option<u8> {
+        let (chunk_index, offset) = self.locate(index);
+        match self.chunks.get(chunk_index)?.get(offset)? {
+            Slot::Occupied { generation, .. } | Slot::Vacant { generation, .. } => {
+                Some(*generation)
             }
         }
     }
@@ -93,7 +127,7 @@ impl<T> ChunkedArena<T> {
     pub fn get(&self, index: u32) -> Option<&T> {
         let (chunk_index, offset) = self.locate(index);
         match self.chunks.get(chunk_index)?.get(offset)? {
-            Slot::Occupied(value) => Some(value),
+            Slot::Occupied { value, .. } => Some(value),
             Slot::Vacant { .. } => None,
         }
     }
@@ -103,7 +137,7 @@ impl<T> ChunkedArena<T> {
     pub fn get_mut(&mut self, index: u32) -> Option<&mut T> {
         let (chunk_index, offset) = self.locate(index);
         match self.chunks.get_mut(chunk_index)?.get_mut(offset)? {
-            Slot::Occupied(value) => Some(value),
+            Slot::Occupied { value, .. } => Some(value),
             Slot::Vacant { .. } => None,
         }
     }
@@ -166,7 +200,10 @@ impl<T> ChunkedArena<T> {
             let target = chunk.capacity().saturating_mul(2).min(Self::CHUNK_LEN);
             chunk.reserve_exact(target - chunk.len());
         }
-        chunk.push(Slot::Occupied(value));
+        chunk.push(Slot::Occupied {
+            value,
+            generation: 1,
+        });
         self.slots_allocated += 1;
         self.live_count += 1;
         index
@@ -261,6 +298,19 @@ mod tests {
             *value = 7;
         }
         assert_eq!(arena.get(index), Some(&7));
+    }
+
+    #[test]
+    fn free_bumps_slot_generation_and_reuse_preserves_it() {
+        let mut arena = ChunkedArena::new();
+        let index = arena.alloc(10_u32);
+        assert_eq!(arena.generation(index), Some(1));
+        assert_eq!(arena.free(index), Some(10));
+        assert_eq!(arena.generation(index), Some(2));
+        let reused = arena.alloc(20_u32);
+        assert_eq!(reused, index);
+        assert_eq!(arena.generation(reused), Some(2));
+        assert_eq!(arena.get(reused), Some(&20));
     }
 
     #[test]

@@ -12,6 +12,9 @@ use servo_arc::Arc;
 use style::data::ElementDataWrapper;
 use style::properties::PropertyDeclarationBlock;
 use style::shared_lock::Locked;
+use style::stylesheet_set::AuthorStylesheetSet;
+use style::stylesheets::DocumentStyleSheet;
+use style::stylist::CascadeData;
 use style::values::AtomIdent;
 use stylo_dom::ElementState;
 
@@ -44,6 +47,7 @@ pub enum NamespaceId {
     Xml = 4,
     Xmlns = 5,
     None = 6,
+    Custom = 7,
 }
 
 impl NamespaceId {
@@ -67,7 +71,10 @@ impl NamespaceId {
         if *namespace == ns!(xmlns) {
             return Self::Xmlns;
         }
-        Self::None
+        if namespace.is_empty() {
+            return Self::None;
+        }
+        Self::Custom
     }
 
     /// Convert this id back to a `markup5ever` namespace atom.
@@ -80,6 +87,7 @@ impl NamespaceId {
             Self::Xml => ns!(xml),
             Self::Xmlns => ns!(xmlns),
             Self::None => ns!(),
+            Self::Custom => ns!(),
         }
     }
 
@@ -91,6 +99,11 @@ impl NamespaceId {
     /// Whether this is the SVG namespace.
     pub const fn is_svg(self) -> bool {
         matches!(self, Self::Svg)
+    }
+
+    /// Whether this is an XML custom namespace preserved on the document.
+    pub const fn is_custom(self) -> bool {
+        matches!(self, Self::Custom)
     }
 }
 
@@ -123,6 +136,7 @@ pub struct AttrPool {
     pub(crate) attrs: Vec<AttrEntry>,
     pub(crate) classes: Vec<AtomIdent>,
     pub(crate) prefixes: FxHashMap<u32, Prefix>,
+    pub(crate) custom_ns: Option<Box<FxHashMap<u32, Namespace>>>,
 }
 
 impl AttrPool {
@@ -150,11 +164,31 @@ impl AttrPool {
         &self.classes[start..end]
     }
 
+    /// Return the exact custom XML namespace for attribute slot `slot`.
+    pub fn custom_attr_ns(&self, slot: u32) -> Option<&Namespace> {
+        self.custom_ns.as_deref().and_then(|map| map.get(&slot))
+    }
+
+    pub(crate) fn set_custom_attr_ns(&mut self, slot: u32, namespace: Namespace) {
+        self.custom_ns
+            .get_or_insert_with(|| Box::new(FxHashMap::default()))
+            .insert(slot, namespace);
+    }
+
+    fn remove_custom_attr_ns(&mut self, slot: u32) {
+        if let Some(map) = self.custom_ns.as_deref_mut() {
+            map.remove(&slot);
+        }
+    }
+
     /// Drop all pooled entries.
     pub fn clear(&mut self) {
         self.attrs.clear();
         self.classes.clear();
         self.prefixes.clear();
+        if let Some(map) = self.custom_ns.as_deref_mut() {
+            map.clear();
+        }
     }
 
     /// Push a freshly parsed attribute entry at the pool tail.
@@ -261,12 +295,14 @@ pub enum ShadowRootMode {
 }
 
 /// Metadata stored for a shadow root node.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShadowRootData {
     pub host: NodeId,
     pub mode: ShadowRootMode,
     pub slot_assignment_dirty: bool,
     pub author_styles_dirty: bool,
+    pub cascade_data: Box<CascadeData>,
+    pub author_stylesheets: Box<AuthorStylesheetSet<DocumentStyleSheet>>,
+    pub sheet_owners: Vec<(Option<NodeId>, DocumentStyleSheet)>,
 }
 
 impl ShadowRootData {
@@ -277,6 +313,9 @@ impl ShadowRootData {
             mode,
             slot_assignment_dirty: true,
             author_styles_dirty: true,
+            cascade_data: Box::new(CascadeData::new()),
+            author_stylesheets: Box::new(AuthorStylesheetSet::new()),
+            sheet_owners: Vec::new(),
         }
     }
 }
@@ -285,6 +324,7 @@ impl ShadowRootData {
 #[derive(Default)]
 pub struct RareElementData {
     pub prefix: Option<Prefix>,
+    pub custom_ns: Option<Namespace>,
     pub inline_style: Option<Arc<Locked<PropertyDeclarationBlock>>>,
     pub shadow_root: Option<NodeId>,
     pub template_contents: Option<NodeId>,
@@ -340,6 +380,11 @@ impl ElementData {
     /// Return the optional namespace prefix of this element.
     pub fn prefix(&self) -> Option<&Prefix> {
         self.rare.as_deref().and_then(|r| r.prefix.as_ref())
+    }
+
+    /// Return the exact custom XML namespace of this element, if any.
+    pub fn custom_namespace(&self) -> Option<&Namespace> {
+        self.rare.as_deref().and_then(|r| r.custom_ns.as_ref())
     }
 
     /// Return the parsed inline `style=""` declaration block, if any.
@@ -426,6 +471,9 @@ impl ElementData {
                 None => {
                     pool.prefixes.remove(&slot);
                 }
+            }
+            if ns != NamespaceId::Custom {
+                pool.remove_custom_attr_ns(slot);
             }
         } else {
             self.append_attr_to_pool(
@@ -519,7 +567,12 @@ impl ElementData {
             let old_slot = (start + offset) as u32;
             let cloned = pool.attrs[start + offset].clone();
             let old_prefix = pool.prefixes.remove(&old_slot);
-            pool.push_attr(cloned, old_prefix);
+            let old_custom = pool.custom_attr_ns(old_slot).cloned();
+            pool.remove_custom_attr_ns(old_slot);
+            let new_slot = pool.push_attr(cloned, old_prefix);
+            if let Some(namespace) = old_custom {
+                pool.set_custom_attr_ns(new_slot, namespace);
+            }
         }
         pool.push_attr(entry, prefix);
         self.attr_start = new_start;
@@ -527,7 +580,7 @@ impl ElementData {
     }
 
     /// Remove the attribute matching `local` and `ns`.
-    pub fn remove_attr(&mut self, pool: &mut AttrPool, local: &LocalName, ns: NamespaceId) {
+    pub fn remove_attr(&mut self, pool: &mut AttrPool, local: &LocalName, ns: NamespaceId) -> bool {
         let affects_id = is_id_attr(local, ns);
         let affects_class = is_class_attr(local, ns);
         let removed_flag = attr_flag(local, ns);
@@ -537,27 +590,45 @@ impl ElementData {
             .iter()
             .position(|attr| &attr.local == local && attr.ns == ns)
         else {
-            return;
+            return false;
         };
         let last = len - 1;
         pool.prefixes.remove(&((start + rel) as u32));
+        pool.remove_custom_attr_ns((start + rel) as u32);
         if rel != last {
             let last_slot = (start + last) as u32;
             pool.attrs.swap(start + rel, start + last);
             if let Some(p) = pool.prefixes.remove(&last_slot) {
                 pool.prefixes.insert((start + rel) as u32, p);
             }
+            let last_custom = pool.custom_attr_ns(last_slot).cloned();
+            pool.remove_custom_attr_ns(last_slot);
+            if let Some(namespace) = last_custom {
+                pool.set_custom_attr_ns((start + rel) as u32, namespace);
+            }
         }
         self.attr_len -= 1;
-        if removed_flag != 0 {
+        if removed_flag & EL_HAS_PRES_HINTS != 0 {
+            let any_hint = pool
+                .attrs(self)
+                .iter()
+                .any(|attr| is_presentational_hint_attr(&attr.local, attr.ns));
+            if any_hint {
+                self.flags |= EL_HAS_PRES_HINTS;
+            } else {
+                self.flags &= !EL_HAS_PRES_HINTS;
+            }
+        }
+        let single_flag = removed_flag & !EL_HAS_PRES_HINTS;
+        if single_flag != 0 {
             let still_present = pool
                 .attrs(self)
                 .iter()
                 .any(|attr| &attr.local == local && attr.ns == ns);
             if still_present {
-                self.flags |= removed_flag;
+                self.flags |= single_flag;
             } else {
-                self.flags &= !removed_flag;
+                self.flags &= !single_flag;
             }
         }
         if is_link_href(local, ns) && is_link_element(&self.local_name, self.ns) {
@@ -583,6 +654,7 @@ impl ElementData {
         if affects_class {
             self.class_len = 0;
         }
+        true
     }
 
     /// Look up a no-namespace attribute value.
@@ -659,11 +731,22 @@ fn is_class_attr(local: &LocalName, ns: NamespaceId) -> bool {
 /// Whether `local`/`ns` can produce presentational hints on HTML elements.
 pub(crate) fn is_presentational_hint_attr(local: &LocalName, ns: NamespaceId) -> bool {
     ns == NamespaceId::None
-        && (local == &local_name!("width")
-            || local == &local_name!("height")
-            || local == &local_name!("bgcolor")
-            || local == &local_name!("align")
-            || local == &local_name!("hidden"))
+        && matches!(
+            &**local,
+            "width"
+                | "height"
+                | "bgcolor"
+                | "align"
+                | "valign"
+                | "dir"
+                | "border"
+                | "nowrap"
+                | "color"
+                | "size"
+                | "face"
+                | "cellpadding"
+                | "cellspacing"
+        )
 }
 
 fn attr_flag(local: &LocalName, ns: NamespaceId) -> u8 {
@@ -765,7 +848,9 @@ mod tests {
         assert!(NamespaceId::Svg.is_svg());
         assert!(!NamespaceId::Svg.is_html());
         let unknown = Namespace::from("https://example.test/custom");
-        assert_eq!(NamespaceId::from_markup5ever(&unknown), NamespaceId::None);
+        assert_eq!(NamespaceId::from_markup5ever(&unknown), NamespaceId::Custom);
+        assert_eq!(NamespaceId::from_markup5ever(&ns!()), NamespaceId::None);
+        assert!(NamespaceId::Custom.is_custom());
     }
 
     #[test]
@@ -969,6 +1054,70 @@ mod tests {
         assert_eq!(element.flags, EL_HAS_ID);
         element.remove_attr(&mut pool, &local_name!("id"), NamespaceId::None);
         assert_eq!(element.flags, 0);
+    }
+
+    #[test]
+    fn removing_one_presentational_hint_keeps_flag_for_remaining_hint() {
+        let mut pool = super::AttrPool::new();
+        let mut interner = StringInterner::new();
+        let mut element = ElementData::new(local_name!("div"), NamespaceId::Html, None);
+        element.set_attr(
+            &mut pool,
+            &mut interner,
+            local_name!("width"),
+            NamespaceId::None,
+            None,
+            "10",
+        );
+        element.set_attr(
+            &mut pool,
+            &mut interner,
+            local_name!("height"),
+            NamespaceId::None,
+            None,
+            "20",
+        );
+        assert_ne!(element.flags & EL_HAS_PRES_HINTS, 0);
+        assert!(element.remove_attr(&mut pool, &local_name!("width"), NamespaceId::None));
+        assert_ne!(element.flags & EL_HAS_PRES_HINTS, 0);
+        assert!(element.remove_attr(&mut pool, &local_name!("height"), NamespaceId::None));
+        assert_eq!(element.flags & EL_HAS_PRES_HINTS, 0);
+    }
+
+    #[test]
+    fn expanded_presentational_hint_attrs_set_flag() {
+        let mut pool = super::AttrPool::new();
+        let mut interner = StringInterner::new();
+        for name in [
+            "width",
+            "height",
+            "bgcolor",
+            "align",
+            "valign",
+            "dir",
+            "border",
+            "nowrap",
+            "color",
+            "size",
+            "face",
+            "cellpadding",
+            "cellspacing",
+        ] {
+            let mut element = ElementData::new(local_name!("div"), NamespaceId::Html, None);
+            element.set_attr(
+                &mut pool,
+                &mut interner,
+                LocalName::from(name),
+                NamespaceId::None,
+                None,
+                "1",
+            );
+            assert_ne!(
+                element.flags & EL_HAS_PRES_HINTS,
+                0,
+                "{name} should set pres hint flag"
+            );
+        }
     }
 
     #[test]

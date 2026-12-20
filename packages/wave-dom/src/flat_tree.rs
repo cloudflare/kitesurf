@@ -29,9 +29,9 @@ pub fn assign_slots(doc: &mut Document, shadow_root: NodeId) {
 
 /// Reassign every dirty shadow root in the document.
 pub fn assign_all_dirty_slots(doc: &mut Document) {
-    let count = doc.nodes.len();
+    let count = doc.nodes.len() as u32;
     for index in 0..count {
-        let Some(node) = u32::try_from(index).ok().and_then(NodeId::from_index) else {
+        let Some(node) = doc.node_id_at(index) else {
             continue;
         };
         let dirty = doc
@@ -289,9 +289,44 @@ pub fn serialize_outer_html(doc: &Document, node: NodeId) -> String {
 pub fn serialize_inner_html(doc: &Document, node: NodeId) -> String {
     let mut out = String::new();
     let mut stack = Vec::new();
-    push_serialize_children_reversed(doc, node, &mut stack);
+    push_serialize_children_reversed(doc, serialization_children_parent(doc, node), &mut stack);
     write_serialized(doc, &mut stack, &mut out);
     out
+}
+
+fn serialization_children_parent(doc: &Document, node: NodeId) -> NodeId {
+    let Some(el) = doc.element(node) else {
+        return node;
+    };
+    if el.ns.is_html() && &*el.local_name == "template" {
+        if let Some(contents) = el.template_contents() {
+            return contents;
+        }
+    }
+    node
+}
+
+fn is_raw_text_element(el: &ElementData) -> bool {
+    let name: &str = &el.local_name;
+    el.ns.is_html()
+        && matches!(
+            name,
+            "script"
+                | "style"
+                | "xmp"
+                | "iframe"
+                | "noembed"
+                | "noframes"
+                | "plaintext"
+                | "noscript"
+        )
+}
+
+fn text_parent_is_raw(doc: &Document, node: NodeId) -> bool {
+    let Some(parent) = doc.links(node).and_then(|links| links.parent) else {
+        return false;
+    };
+    doc.element(parent).is_some_and(is_raw_text_element)
 }
 
 fn write_serialized(doc: &Document, stack: &mut Vec<SerializeStep>, out: &mut String) {
@@ -311,7 +346,13 @@ fn write_node_open(doc: &Document, node: NodeId, stack: &mut Vec<SerializeStep>,
         NodeKind::Element => write_element_open(doc, node, stack, out),
         NodeKind::Text => {
             if let Some(text) = doc.text(node) {
-                push_escaped::<false>(out, text);
+                if doc.is_xml() {
+                    push_escaped_xml::<false>(out, text);
+                } else if text_parent_is_raw(doc, node) {
+                    out.push_str(text);
+                } else {
+                    push_escaped::<false>(out, text);
+                }
             }
         }
         NodeKind::Comment => {
@@ -324,8 +365,61 @@ fn write_node_open(doc: &Document, node: NodeId, stack: &mut Vec<SerializeStep>,
         NodeKind::Document | NodeKind::ShadowRoot => {
             push_serialize_children_reversed(doc, node, stack);
         }
-        NodeKind::DocumentType => {}
+        NodeKind::DocumentType => {
+            if doc.is_xml() {
+                write_doctype(doc, node, out);
+            }
+        }
+        NodeKind::ProcessingInstruction => write_processing_instruction(doc, node, out),
     }
+}
+
+fn write_doctype(doc: &Document, node: NodeId, out: &mut String) {
+    let Some(info) = doc.doctype_info(node) else {
+        return;
+    };
+    out.push_str("<!DOCTYPE ");
+    out.push_str(&info.name);
+    if !info.public_id.is_empty() {
+        out.push_str(" PUBLIC \"");
+        out.push_str(&info.public_id);
+        out.push('"');
+        if !info.system_id.is_empty() {
+            out.push_str(" \"");
+            out.push_str(&info.system_id);
+            out.push('"');
+        }
+    } else if !info.system_id.is_empty() {
+        out.push_str(" SYSTEM \"");
+        out.push_str(&info.system_id);
+        out.push('"');
+    }
+    out.push('>');
+}
+
+fn write_processing_instruction(doc: &Document, node: NodeId, out: &mut String) {
+    let Some(info) = doc.pi_info(node) else {
+        return;
+    };
+    out.push_str("<?");
+    out.push_str(&info.target);
+    if !info.data.is_empty() {
+        out.push(' ');
+        out.push_str(&info.data);
+    }
+    out.push_str("?>");
+}
+
+fn write_qualified_element_name(el: &ElementData, out: &mut String) {
+    if let Some(prefix) = el
+        .prefix()
+        .map(|p| p.as_ref())
+        .filter(|p: &&str| !p.is_empty())
+    {
+        out.push_str(prefix);
+        out.push(':');
+    }
+    out.push_str(&el.local_name);
 }
 
 fn write_element_open(
@@ -338,30 +432,81 @@ fn write_element_open(
         return;
     };
     out.push('<');
-    out.push_str(&el.local_name);
+    write_qualified_element_name(el, out);
     let pool = doc.attr_pool();
+    let xml = doc.is_xml();
+    let mut declared: Vec<(&str, &str)> = Vec::new();
+    if xml {
+        if let Some(namespace) = el.custom_namespace() {
+            let prefix = el.prefix().map(|p| p.as_ref()).unwrap_or("");
+            let uri: &str = namespace;
+            push_xmlns_declaration(out, prefix, uri);
+            declared.push((prefix, uri));
+        }
+    }
     for (rel, attr) in el.attrs(pool).iter().enumerate() {
-        out.push(' ');
         let slot = el.attr_start + rel as u32;
         let prefix = pool
             .prefix(slot)
             .map(|p| p.as_ref())
             .filter(|p: &&str| !p.is_empty());
+        if xml && attr.ns == crate::element::NamespaceId::Custom {
+            if let (Some(prefix), Some(namespace)) = (prefix, pool.custom_attr_ns(slot)) {
+                let uri: &str = namespace;
+                if !declared.iter().any(|(p, _)| *p == prefix) {
+                    push_xmlns_declaration(out, prefix, uri);
+                    declared.push((prefix, uri));
+                }
+            }
+        }
+        out.push(' ');
         if let Some(prefix) = prefix {
             out.push_str(prefix);
             out.push(':');
         }
         out.push_str(&attr.local);
         out.push_str("=\"");
-        push_escaped::<true>(out, doc.strings().get(attr.value));
+        let value = doc.strings().get(attr.value);
+        if xml {
+            push_escaped_xml::<true>(out, value);
+        } else {
+            push_escaped::<true>(out, value);
+        }
         out.push('"');
+    }
+    let children_parent = serialization_children_parent(doc, node);
+    let has_children = doc
+        .links(children_parent)
+        .and_then(|links| links.first_child)
+        .is_some();
+    if xml {
+        if !has_children {
+            out.push_str("/>");
+            return;
+        }
+        out.push('>');
+        stack.push(SerializeStep::Close(node));
+        push_serialize_children_reversed(doc, children_parent, stack);
+        return;
     }
     out.push('>');
     if is_void_element(el) {
         return;
     }
     stack.push(SerializeStep::Close(node));
-    push_serialize_children_reversed(doc, node, stack);
+    push_serialize_children_reversed(doc, children_parent, stack);
+}
+
+fn push_xmlns_declaration(out: &mut String, prefix: &str, uri: &str) {
+    if prefix.is_empty() {
+        out.push_str(" xmlns=\"");
+    } else {
+        out.push_str(" xmlns:");
+        out.push_str(prefix);
+        out.push_str("=\"");
+    }
+    push_escaped_xml::<true>(out, uri);
+    out.push('"');
 }
 
 fn write_node_close(doc: &Document, node: NodeId, out: &mut String) {
@@ -369,7 +514,11 @@ fn write_node_close(doc: &Document, node: NodeId, out: &mut String) {
         return;
     };
     out.push_str("</");
-    out.push_str(&el.local_name);
+    if doc.is_xml() {
+        write_qualified_element_name(el, out);
+    } else {
+        out.push_str(&el.local_name);
+    }
     out.push('>');
 }
 
@@ -394,20 +543,37 @@ fn is_void_element(el: &ElementData) -> bool {
     el.ns.is_html() && VOID_ELEMENTS.contains(&name)
 }
 
-fn push_escaped<const ESCAPE_QUOTES: bool>(out: &mut String, text: &str) {
-    let bytes = text.as_bytes();
+fn push_escaped_xml<const ESCAPE_QUOTES: bool>(out: &mut String, text: &str) {
     let mut start = 0;
-    for (index, &byte) in bytes.iter().enumerate() {
-        let entity = match byte {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' if ESCAPE_QUOTES => "&quot;",
+    for (index, ch) in text.char_indices() {
+        let entity = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' if ESCAPE_QUOTES => "&quot;",
             _ => continue,
         };
         out.push_str(&text[start..index]);
         out.push_str(entity);
-        start = index + 1;
+        start = index + ch.len_utf8();
+    }
+    out.push_str(&text[start..]);
+}
+
+fn push_escaped<const ESCAPE_QUOTES: bool>(out: &mut String, text: &str) {
+    let mut start = 0;
+    for (index, ch) in text.char_indices() {
+        let entity = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' if ESCAPE_QUOTES => "&quot;",
+            '\u{00A0}' => "&nbsp;",
+            _ => continue,
+        };
+        out.push_str(&text[start..index]);
+        out.push_str(entity);
+        start = index + ch.len_utf8();
     }
     out.push_str(&text[start..]);
 }
@@ -648,6 +814,154 @@ mod tests {
             assert_eq!(serialize_outer_html(&doc, element), format!("<{name}>"));
             assert_eq!(serialize_inner_html(&doc, element), "");
         }
+    }
+
+    #[test]
+    fn appending_light_child_after_resolve_reassigns_slots() {
+        let mut doc = Document::new();
+        let (host, shadow) = shadow_host(&mut doc);
+        let slot = html_element(&mut doc, "slot");
+        doc.append_child(shadow, slot);
+        doc.resolve_styles();
+        let span = html_element(&mut doc, "span");
+        doc.append_child(host, span);
+        doc.resolve_styles();
+        assert_eq!(flat_parent(&doc, span), Some(slot));
+
+        let second = html_element(&mut doc, "span");
+        doc.append_child(host, second);
+        doc.resolve_styles();
+        assert_eq!(flat_parent(&doc, second), Some(slot));
+        assert_eq!(flat_children(&doc, slot), vec![span, second]);
+    }
+
+    #[test]
+    fn serialization_handles_template_contents_raw_text_and_nbsp() {
+        let mut doc = Document::new();
+        let template = html_element(&mut doc, "template");
+        let contents = doc.create_node(NodeKind::Document);
+        doc.element_mut(template)
+            .expect("template element")
+            .ensure_rare()
+            .template_contents = Some(contents);
+        let inner = html_element(&mut doc, "span");
+        doc.append_child(contents, inner);
+        let direct = html_element(&mut doc, "p");
+        doc.append_child(template, direct);
+        assert_eq!(
+            serialize_outer_html(&doc, template),
+            "<template><span></span></template>"
+        );
+        assert_eq!(serialize_inner_html(&doc, template), "<span></span>");
+
+        let script = html_element(&mut doc, "script");
+        let script_text = text_node(&mut doc, "if (a < b && c > d) {}");
+        doc.append_child(script, script_text);
+        assert_eq!(
+            serialize_outer_html(&doc, script),
+            "<script>if (a < b && c > d) {}</script>"
+        );
+
+        let div = html_element(&mut doc, "div");
+        let nbsp_text = text_node(&mut doc, "a\u{00A0}b");
+        doc.append_child(div, nbsp_text);
+        set_attr(&mut doc, div, "title", "x\u{00A0}y");
+        assert_eq!(
+            serialize_outer_html(&doc, div),
+            "<div title=\"x&nbsp;y\">a&nbsp;b</div>"
+        );
+    }
+
+    #[test]
+    fn xml_serialization_emits_pi_doctype_prefix_and_self_closing_elements() {
+        use crate::parse::parse_xml;
+        use crate::Viewport;
+        use url::Url;
+
+        let url = Url::parse("https://example.test/").expect("url parses");
+        let doc = parse_xml(
+            "<!DOCTYPE root SYSTEM \"sys\"><?pi data?><root xmlns:foo=\"urn:test\"><foo:bar><br/></foo:bar></root>",
+            url,
+            Viewport::default(),
+        );
+        assert!(doc.is_xml());
+        let doctype = doc.doctype_node().expect("doctype node");
+        assert_eq!(
+            doc.doctype_info(doctype).map(|d| d.name.as_str()),
+            Some("root")
+        );
+        assert_eq!(
+            doc.links(doc.root())
+                .and_then(|l| l.first_child)
+                .and_then(|id| doc.links(id))
+                .map(|l| l.kind),
+            Some(NodeKind::DocumentType)
+        );
+        assert_eq!(
+            serialize_outer_html(&doc, doctype),
+            "<!DOCTYPE root SYSTEM \"sys\">"
+        );
+
+        let mut stack = vec![doc.root()];
+        let mut root_el = None;
+        let mut foo_bar = None;
+        let mut pi = None;
+        while let Some(node) = stack.pop() {
+            let Some(links) = doc.links(node) else {
+                continue;
+            };
+            if links.kind == NodeKind::ProcessingInstruction {
+                pi = Some(node);
+            }
+            if let Some(el) = doc.element(node) {
+                if &*el.local_name == "root" {
+                    root_el = Some(node);
+                }
+                if &*el.local_name == "bar" {
+                    foo_bar = Some(node);
+                }
+            }
+            let mut child = links.first_child;
+            while let Some(id) = child {
+                stack.push(id);
+                child = doc.links(id).and_then(|l| l.next_sibling);
+            }
+        }
+        assert!(root_el.is_some());
+        let pi = pi.expect("pi node");
+        let info = doc.pi_info(pi).expect("pi info");
+        assert_eq!(info.target, "pi");
+        assert_eq!(info.data, "data");
+        assert_eq!(serialize_outer_html(&doc, pi), "<?pi data?>");
+
+        let foo_bar = foo_bar.expect("foo:bar element");
+        assert_eq!(
+            doc.element(foo_bar).map(|el| el.ns),
+            Some(NamespaceId::Custom)
+        );
+        assert_eq!(
+            doc.element_namespace(foo_bar),
+            Some(markup5ever::Namespace::from("urn:test"))
+        );
+        let html = serialize_outer_html(&doc, foo_bar);
+        assert!(html.starts_with("<foo:bar"), "{html}");
+        assert!(html.contains("xmlns:foo=\"urn:test\""), "{html}");
+        assert!(html.contains("<br/>"), "{html}");
+        assert!(serialize_outer_html(&doc, doc.root()).contains("<?pi data?>"));
+    }
+
+    #[test]
+    fn xml_serialization_self_closes_html_void_names() {
+        let mut doc = Document::new();
+        doc.set_xml(true);
+        let br = html_element(&mut doc, "br");
+        doc.append_child(doc.root(), br);
+        assert_eq!(serialize_outer_html(&doc, br), "<br/>");
+        let img = html_element(&mut doc, "img");
+        let text = text_node(&mut doc, "x");
+        doc.append_child(img, text);
+        doc.append_child(doc.root(), img);
+        assert_eq!(serialize_outer_html(&doc, img), "<img>x</img>");
     }
 
     #[test]
