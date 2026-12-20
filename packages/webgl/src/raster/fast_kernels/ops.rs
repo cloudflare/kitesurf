@@ -1493,7 +1493,33 @@ pub(super) fn tape_pow(
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) {
-    let dst = op.dst() as usize & (MAX_TEMPS - 1);
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let y_opt = match lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts) {
+            LaneSrc::Splat(v) => {
+                let y = v.to_f32s()[0];
+                (y > 0.0 && y.is_finite()).then_some(y)
+            }
+            LaneSrc::Lane(r) => crate::shader::vm::uniform_positive_lane16(*r),
+        };
+        if let Some(y) = y_opt {
+            match lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts) {
+                LaneSrc::Splat(v) => {
+                    let out = v.pow(Lane4::splat_f32(y));
+                    regs[dst] = Lane16([out; 4]);
+                }
+                LaneSrc::Lane(r) => {
+                    let val = *r;
+                    regs[dst] = val;
+                    crate::shader::vm::pow_log2_4quads_in_place(&mut regs[dst], y);
+                    crate::shader::vm::pow_exp2_4quads_in_place(&mut regs[dst], y);
+                }
+            }
+            return;
+        }
+    }
     for q in 0..4 {
         tape_pow_quad(regs, dst, q, op, inputs, uniforms, consts);
     }

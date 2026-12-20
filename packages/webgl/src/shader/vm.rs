@@ -77,6 +77,9 @@ mod dot3;
 mod interp;
 mod sample;
 mod scalar;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) use scalar::{pow_exp2_4quads_in_place, pow_log2_4quads_in_place};
+pub(crate) use scalar::uniform_positive_lane16;
 mod util;
 mod vector;
 #[cfg(test)]
