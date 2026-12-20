@@ -21,6 +21,7 @@ const ADVANCE_CACHE_MAX_ENTRIES: usize = 32_768;
 const ADVANCE_CACHE_WORD_BUF_MAX_BYTES: usize = 512 * 1024;
 const FLAG_UNSAFE_TO_BREAK: u8 = 0x01;
 const FALLBACK_ADVANCE_RATIO: f32 = 0.6;
+const WORD_KEY_MIX: u64 = 0x517c_c1b7_2722_0a95;
 const _: () = assert!(size_of::<ShapedGlyph>() <= 28);
 
 /// One positioned glyph in a shaped run.
@@ -137,16 +138,25 @@ pub struct ShapeRunParams<'a> {
     pub word_spacing: f32,
 }
 
-type WordShapeKey = (u32, u32, u8, u64);
+type WordShapeKey = u64;
 type PlanKey = (u32, u32, u32, u8, Option<u32>);
 
 #[derive(Clone, Copy, Debug)]
 struct WordShapeEntry {
     word_start: u32,
-    word_len: u16,
     glyph_start: u32,
-    glyph_len: u16,
+    font_id: u32,
+    font_generation: u32,
     advance: f32,
+    word_len: u16,
+    glyph_len: u16,
+    flags: u8,
+}
+const _: () = assert!(size_of::<WordShapeEntry>() <= 28);
+
+#[inline]
+fn word_shape_flags(params: &ShapeRunParams<'_>) -> u8 {
+    u8::from(params.is_rtl) | (u8::from(params.is_vertical) << 1)
 }
 
 #[derive(Debug)]
@@ -185,14 +195,27 @@ impl WordShapeCache {
         &self.glyph_buf[s..s + entry.glyph_len as usize]
     }
 
+    #[inline]
+    fn lookup(&self, key: WordShapeKey, params: &ShapeRunParams<'_>) -> Option<WordShapeEntry> {
+        let entry = *self.entries.get(&key)?;
+        if entry.font_id != params.font_id
+            || entry.font_generation != params.font_generation
+            || entry.flags != word_shape_flags(params)
+            || self.word_str(entry) != params.text
+        {
+            return None;
+        }
+        Some(entry)
+    }
+
     fn insert(
         &mut self,
         key: WordShapeKey,
-        word: &str,
+        params: &ShapeRunParams<'_>,
         glyphs: &[ShapedGlyph],
-        source_offset: u32,
         advance: f32,
     ) {
+        let word = params.text;
         let (Ok(word_len), Ok(glyph_len)) =
             (u16::try_from(word.len()), u16::try_from(glyphs.len()))
         else {
@@ -213,15 +236,18 @@ impl WordShapeCache {
         self.word_buf.push_str(word);
         for glyph in glyphs {
             let mut local = *glyph;
-            local.cluster = local.cluster.saturating_sub(source_offset);
+            local.cluster = local.cluster.saturating_sub(params.source_offset);
             self.glyph_buf.push(local);
         }
         let entry = WordShapeEntry {
             word_start,
-            word_len,
             glyph_start,
-            glyph_len,
+            font_id: params.font_id,
+            font_generation: params.font_generation,
             advance,
+            word_len,
+            glyph_len,
+            flags: word_shape_flags(params),
         };
         if let std::collections::hash_map::Entry::Occupied(mut occupied) = self.entries.entry(key) {
             occupied.insert(entry);
@@ -249,12 +275,15 @@ impl WordShapeCache {
 #[derive(Clone, Copy, Debug)]
 struct WordAdvanceEntry {
     word_start: u32,
-    word_len: u16,
-    trim_len: u16,
+    font_id: u32,
+    font_generation: u32,
     unit_advance: f32,
     unit_trailing: f32,
+    word_len: u16,
+    trim_len: u16,
+    flags: u8,
 }
-const _: () = assert!(size_of::<WordAdvanceEntry>() <= 20);
+const _: () = assert!(size_of::<WordAdvanceEntry>() <= 28);
 
 #[derive(Debug)]
 struct WordAdvanceCache {
@@ -284,14 +313,18 @@ impl WordAdvanceCache {
     fn lookup(
         &self,
         key: WordShapeKey,
-        word: &str,
+        params: &ShapeRunParams<'_>,
         trim_local_offset: usize,
     ) -> Option<(f32, f32)> {
         let entry = *self.entries.get(&key)?;
-        if self.word_str(entry) != word {
+        if entry.font_id != params.font_id
+            || entry.font_generation != params.font_generation
+            || entry.flags != word_shape_flags(params)
+            || self.word_str(entry) != params.text
+        {
             return None;
         }
-        if trim_local_offset >= word.len() {
+        if trim_local_offset >= params.text.len() {
             return Some((entry.unit_advance, 0.0));
         }
         if trim_local_offset == entry.trim_len as usize {
@@ -303,11 +336,12 @@ impl WordAdvanceCache {
     fn insert(
         &mut self,
         key: WordShapeKey,
-        word: &str,
+        params: &ShapeRunParams<'_>,
         trim_local_offset: usize,
         unit_advance: f32,
         unit_trailing: f32,
     ) {
+        let word = params.text;
         let Ok(word_len) = u16::try_from(word.len()) else {
             return;
         };
@@ -321,10 +355,13 @@ impl WordAdvanceCache {
         self.word_buf.push_str(word);
         let entry = WordAdvanceEntry {
             word_start,
-            word_len,
-            trim_len,
+            font_id: params.font_id,
+            font_generation: params.font_generation,
             unit_advance,
             unit_trailing,
+            word_len,
+            trim_len,
+            flags: word_shape_flags(params),
         };
         self.entries.insert(key, entry);
     }
@@ -384,14 +421,8 @@ impl Shaper {
         };
         let cache_key = self.cache_key_for(&params);
         if let Some(key) = cache_key {
-            let hit = self
-                .cache
-                .entries
-                .get(&key)
-                .copied()
-                .filter(|&entry| self.cache.word_str(entry) == params.text)
-                .map(|entry| append_cached_glyphs(out, self.cache.glyph_slice(entry), params));
-            if let Some(advance) = hit {
+            if let Some(entry) = self.cache.lookup(key, &params) {
+                let advance = append_cached_glyphs(out, self.cache.glyph_slice(entry), params);
                 self.cache.hits = self.cache.hits.saturating_add(1);
                 out.runs.push(build_run(params, glyph_start, advance, out));
                 return;
@@ -401,8 +432,7 @@ impl Shaper {
         let unit_advance = self.shape_unit_glyphs(&params, out);
         if let Some(key) = cache_key {
             let added = out.glyphs.get(glyph_start as usize..).unwrap_or(&[]);
-            self.cache
-                .insert(key, params.text, added, params.source_offset, unit_advance);
+            self.cache.insert(key, &params, added, unit_advance);
         }
         let advance = scale_glyphs(&mut out.glyphs[glyph_start as usize..], params);
         out.runs.push(build_run(params, glyph_start, advance, out));
@@ -438,35 +468,32 @@ impl Shaper {
             return self.measure_uncached_advance(params, trim_local_offset, scratch);
         };
         if let Some((unit_advance, unit_trailing)) =
-            self.advance_cache
-                .lookup(key, params.text, trim_local_offset)
+            self.advance_cache.lookup(key, &params, trim_local_offset)
         {
             self.advance_cache.hits = self.advance_cache.hits.saturating_add(1);
             let scale = params.font_size_px;
             return (unit_advance * scale, unit_trailing * scale);
         }
-        if let Some(&entry) = self.cache.entries.get(&key) {
-            if self.cache.word_str(entry) == params.text {
-                self.cache.hits = self.cache.hits.saturating_add(1);
-                let unit_trailing = if trim_local_offset >= params.text.len() {
-                    0.0
-                } else {
-                    sum_trailing_advance(
-                        self.cache.glyph_slice(entry),
-                        trim_local_offset,
-                        params.is_vertical,
-                    )
-                };
-                self.advance_cache.insert(
-                    key,
-                    params.text,
+        if let Some(entry) = self.cache.lookup(key, &params) {
+            self.cache.hits = self.cache.hits.saturating_add(1);
+            let unit_trailing = if trim_local_offset >= params.text.len() {
+                0.0
+            } else {
+                sum_trailing_advance(
+                    self.cache.glyph_slice(entry),
                     trim_local_offset,
-                    entry.advance,
-                    unit_trailing,
-                );
-                let scale = params.font_size_px;
-                return (entry.advance * scale, unit_trailing * scale);
-            }
+                    params.is_vertical,
+                )
+            };
+            self.advance_cache.insert(
+                key,
+                &params,
+                trim_local_offset,
+                entry.advance,
+                unit_trailing,
+            );
+            let scale = params.font_size_px;
+            return (entry.advance * scale, unit_trailing * scale);
         }
         self.advance_cache.misses = self.advance_cache.misses.saturating_add(1);
         let mark = scratch.glyphs.len();
@@ -481,13 +508,8 @@ impl Shaper {
         );
         scratch.glyphs.truncate(mark);
         scratch.runs.truncate(run_mark);
-        self.advance_cache.insert(
-            key,
-            params.text,
-            trim_local_offset,
-            unit_advance,
-            unit_trailing,
-        );
+        self.advance_cache
+            .insert(key, &params, trim_local_offset, unit_advance, unit_trailing);
         let scale = params.font_size_px;
         (unit_advance * scale, unit_trailing * scale)
     }
@@ -566,13 +588,7 @@ impl Shaper {
                 return None;
             }
         }
-        let key = (
-            params.font_id,
-            params.font_generation,
-            u8::from(params.is_rtl) | (u8::from(params.is_vertical) << 1),
-            hash_word(text),
-        );
-        Some(key)
+        Some(word_shape_key(params, text))
     }
 
     fn shape_unit_glyphs(&mut self, params: &ShapeRunParams<'_>, out: &mut ShapedBuffer) -> f32 {
@@ -667,21 +683,30 @@ fn shape_with_cached_plan(
 }
 
 fn hash_word(text: &str) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
     let bytes = text.as_bytes();
     let mut hash = 0u64;
     let mut chunks = bytes.chunks_exact(8);
     for chunk in &mut chunks {
         let word = u64::from_le_bytes(chunk.try_into().unwrap());
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+        hash = (hash.rotate_left(5) ^ word).wrapping_mul(WORD_KEY_MIX);
     }
     let remainder = chunks.remainder();
     if !remainder.is_empty() {
         let mut tail = [0u8; 8];
         tail[..remainder.len()].copy_from_slice(remainder);
         let word = u64::from_le_bytes(tail);
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+        hash = (hash.rotate_left(5) ^ word).wrapping_mul(WORD_KEY_MIX);
     }
+    hash
+}
+
+#[inline]
+fn word_shape_key(params: &ShapeRunParams<'_>, text: &str) -> WordShapeKey {
+    let mut hash = hash_word(text);
+    hash = (hash.rotate_left(5) ^ u64::from(params.font_id)).wrapping_mul(WORD_KEY_MIX);
+    hash = (hash.rotate_left(5) ^ u64::from(params.font_generation)).wrapping_mul(WORD_KEY_MIX);
+    let flags = word_shape_flags(params);
+    hash = (hash.rotate_left(5) ^ u64::from(flags)).wrapping_mul(WORD_KEY_MIX);
     hash
 }
 
@@ -1171,6 +1196,53 @@ mod tests {
         shape_one(&mut shaper, next_generation);
         assert_eq!((shaper.cache_len(), shaper.cache_misses()), (2, 5));
     }
+    #[test]
+    fn word_cache_keys_verify_font_and_direction_fields() {
+        let mut shaper = Shaper::new();
+        let base = params("hello");
+        let variants = [
+            ShapeRunParams { font_id: 2, ..base },
+            ShapeRunParams {
+                font_generation: 2,
+                ..base
+            },
+            ShapeRunParams {
+                is_rtl: true,
+                ..base
+            },
+            ShapeRunParams {
+                is_vertical: true,
+                ..base
+            },
+        ];
+        let base_key = shaper.cache_key_for(&base).expect("cacheable");
+        for &variant in &variants {
+            let variant_key = shaper.cache_key_for(&variant).expect("cacheable");
+            assert_ne!(base_key, variant_key);
+        }
+        let mut out = ShapedBuffer::default();
+        shaper.shape_run(base, &mut out);
+        for &variant in &variants {
+            shaper.shape_run(variant, &mut out);
+        }
+        assert_eq!((shaper.cache_hits(), shaper.cache_misses()), (0, 5));
+        assert_eq!(shaper.cache.entries.len(), 5);
+        shaper.shape_run(base, &mut out);
+        for &variant in &variants {
+            shaper.shape_run(variant, &mut out);
+        }
+        assert_eq!((shaper.cache_hits(), shaper.cache_misses()), (5, 5));
+        assert!(shaper.cache.lookup(base_key, &base).is_some());
+        for &variant in &variants {
+            assert!(shaper.cache.lookup(base_key, &variant).is_none());
+        }
+        shaper.advance_cache.insert(base_key, &base, 0, 1.0, 0.5);
+        assert!(shaper.advance_cache.lookup(base_key, &base, 0).is_some());
+        for &variant in &variants {
+            assert!(shaper.advance_cache.lookup(base_key, &variant, 0).is_none());
+        }
+    }
+
     #[test]
     fn word_cache_skips_ineligible_text_and_releases() {
         let mut shaper = Shaper::with_cache_cap(4);

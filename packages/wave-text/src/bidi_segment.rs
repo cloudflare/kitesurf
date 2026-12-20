@@ -151,18 +151,7 @@ fn collapse_single_line(input: &str, trim_leading_space: bool, out: &mut String)
     }
     while i < len {
         let run_start = i;
-        loop {
-            i = find_next_ws_byte(bytes, i);
-            if i >= len {
-                break;
-            }
-            let b = bytes[i];
-            if b == b' ' && i + 1 < len && !is_ascii_whitespace_byte(bytes[i + 1]) {
-                i += 1;
-                continue;
-            }
-            break;
-        }
+        i = find_next_collapse_point(bytes, i);
         out.push_str(&input[run_start..i]);
         if i == len {
             break;
@@ -198,18 +187,7 @@ fn collapse_preserving_newlines(input: &str, trim_leading_space: bool, out: &mut
         }
         flush_pending_space_text(out, start_len, trim_leading_space, &mut pending);
         let run_start = i;
-        loop {
-            i = find_next_ws_byte(bytes, i);
-            if i >= len {
-                break;
-            }
-            let c = bytes[i];
-            if c == b' ' && i + 1 < len && !is_ascii_whitespace_byte(bytes[i + 1]) {
-                i += 1;
-                continue;
-            }
-            break;
-        }
+        i = find_next_collapse_point(bytes, i);
         out.push_str(&input[run_start..i]);
     }
     flush_pending_space_text(out, start_len, trim_leading_space, &mut pending);
@@ -236,13 +214,92 @@ fn is_ascii_whitespace_byte(byte: u8) -> bool {
 }
 
 #[inline]
-fn find_next_ws_byte(bytes: &[u8], start: usize) -> usize {
-    find_next_of_four::<b' ', b'\t', b'\n', b'\r'>(bytes, start)
+fn find_next_ascii_break_byte(bytes: &[u8], start: usize) -> usize {
+    find_next_of_four::<b' ', b'\t', b'\n', b'-'>(bytes, start)
+}
+
+/// Find the first whitespace byte that is not a lone space inside a word.
+/// Returns `bytes.len()` when the remaining slice needs no collapsing.
+#[inline]
+fn find_next_collapse_point(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    if start >= len {
+        return len;
+    }
+    let rest = &bytes[start..];
+    let mut prev_was_space = false;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{u64x2, u8x16_bitmask, u8x16_eq, u8x16_splat, v128_or};
+        let tab = u8x16_splat(b'\t');
+        let newline = u8x16_splat(b'\n');
+        let carriage = u8x16_splat(b'\r');
+        let space = u8x16_splat(b' ');
+        let mut offset = 0usize;
+        while offset + 16 <= rest.len() {
+            let chunk = &rest[offset..offset + 16];
+            let low = u64::from_le_bytes(chunk[..8].try_into().unwrap());
+            let high = u64::from_le_bytes(chunk[8..].try_into().unwrap());
+            let value = u64x2(low, high);
+            let ctrl = v128_or(
+                u8x16_eq(value, tab),
+                v128_or(u8x16_eq(value, newline), u8x16_eq(value, carriage)),
+            );
+            let ctrl_bits = u32::from(u8x16_bitmask(ctrl));
+            let sp_bits = u32::from(u8x16_bitmask(u8x16_eq(value, space)));
+            let bad_sp = sp_bits & ((sp_bits << 1) | u32::from(prev_was_space));
+            if ctrl_bits != 0 || bad_sp != 0 {
+                let scan_start = offset.saturating_sub(usize::from(prev_was_space));
+                return scan_collapse_point(bytes, start + scan_start);
+            }
+            prev_was_space = (sp_bits & (1 << 15)) != 0;
+            offset += 16;
+        }
+        let tail_start = offset.saturating_sub(usize::from(prev_was_space));
+        return scan_collapse_point(bytes, start + tail_start);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+        const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+        let has_byte = |word: u64, byte: u8| -> u64 {
+            let x = word ^ (u64::from(byte) * LOW_BITS);
+            x.wrapping_sub(LOW_BITS) & !x & HIGH_BITS
+        };
+        let mut offset = 0usize;
+        while offset + 8 <= rest.len() {
+            let word = u64::from_le_bytes(rest[offset..offset + 8].try_into().unwrap());
+            let ctrl = has_byte(word, b'\t') | has_byte(word, b'\n') | has_byte(word, b'\r');
+            let sp = has_byte(word, b' ');
+            let carry = if prev_was_space { 0x80u64 } else { 0 };
+            let double_sp = sp & ((sp << 8) | carry);
+            if (ctrl | double_sp) != 0 {
+                let scan_start = offset.saturating_sub(usize::from(prev_was_space));
+                return scan_collapse_point(bytes, start + scan_start);
+            }
+            prev_was_space = (sp & (0x80u64 << 56)) != 0;
+            offset += 8;
+        }
+        let tail_start = offset.saturating_sub(usize::from(prev_was_space));
+        scan_collapse_point(bytes, start + tail_start)
+    }
 }
 
 #[inline]
-fn find_next_ascii_break_byte(bytes: &[u8], start: usize) -> usize {
-    find_next_of_four::<b' ', b'\t', b'\n', b'-'>(bytes, start)
+fn scan_collapse_point(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut k = start;
+    while k < len {
+        let b = bytes[k];
+        if b == b'\t' || b == b'\n' || b == b'\r' {
+            return k;
+        }
+        if b == b' ' && (k + 1 == len || is_ascii_whitespace_byte(bytes[k + 1])) {
+            return k;
+        }
+        k += 1;
+    }
+    len
 }
 
 #[inline]
@@ -715,7 +772,7 @@ mod tests {
     use super::{
         ascii_line_breaks, char_is_trivial_rtl, char_may_trigger_bidi, collapse_whitespace,
         collapse_whitespace_into, collapse_whitespace_into_ascii_flag, find_next_ascii_break_byte,
-        find_next_ws_byte, grapheme_boundaries, is_trivially_ltr, is_trivially_rtl,
+        find_next_collapse_point, grapheme_boundaries, is_trivially_ltr, is_trivially_rtl,
         line_break_opportunities, line_break_opportunities_known_ascii, next_tab_stop,
         resolve_bidi_runs, resolve_bidi_runs_into, resolve_bidi_runs_known_ascii,
         runs_from_levels_into, visual_reorder_levels, BidiRun, BreakOpportunity, WhiteSpaceMode,
@@ -1115,18 +1172,33 @@ mod tests {
         bytes.len()
     }
 
+    fn scalar_collapse_point(bytes: &[u8], start: usize) -> usize {
+        let len = bytes.len();
+        let mut k = start;
+        while k < len {
+            let b = bytes[k];
+            if matches!(b, b'\t' | b'\n' | b'\r') {
+                return k;
+            }
+            if b == b' ' && (k + 1 == len || matches!(bytes[k + 1], b' ' | b'\t' | b'\n' | b'\r')) {
+                return k;
+            }
+            k += 1;
+        }
+        len
+    }
+
     #[test]
     fn scanner_helpers_match_scalar_reference_at_boundaries() {
-        let lengths = [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33];
-        let ws = *b" \t\n\r";
+        let lengths = [0usize, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33];
         let brk = *b" \t\n-";
         for len in lengths {
             let mut bytes = vec![b'a'; len];
             for start in 0..=len {
                 assert_eq!(
-                    find_next_ws_byte(&bytes, start),
-                    scalar_find_next(&bytes, start, &ws),
-                    "ws len={len} start={start}"
+                    find_next_collapse_point(&bytes, start),
+                    scalar_collapse_point(&bytes, start),
+                    "collapse len={len} start={start}"
                 );
                 assert_eq!(
                     find_next_ascii_break_byte(&bytes, start),
@@ -1139,9 +1211,9 @@ mod tests {
                     bytes[pos] = needle;
                     for start in 0..=len {
                         assert_eq!(
-                            find_next_ws_byte(&bytes, start),
-                            scalar_find_next(&bytes, start, &ws),
-                            "ws len={len} pos={pos} start={start}"
+                            find_next_collapse_point(&bytes, start),
+                            scalar_collapse_point(&bytes, start),
+                            "collapse len={len} pos={pos} start={start}"
                         );
                         assert_eq!(
                             find_next_ascii_break_byte(&bytes, start),
@@ -1150,6 +1222,151 @@ mod tests {
                         );
                     }
                     bytes[pos] = b'a';
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collapse_point_matches_scalar_across_chunk_boundaries() {
+        let pairs = ["  ", " \t", " \n", " \r", "\r\n"];
+        for len in [16usize, 17, 24, 32, 33, 48] {
+            for pair in pairs {
+                for pos in 0..=len {
+                    let mut bytes = vec![b'a'; len + pair.len()];
+                    bytes[pos..pos + pair.len()].copy_from_slice(pair.as_bytes());
+                    assert_eq!(
+                        find_next_collapse_point(&bytes, 0),
+                        scalar_collapse_point(&bytes, 0),
+                        "len={len} pair={pair:?} pos={pos}"
+                    );
+                    if pos > 0 {
+                        let start = pos - 1;
+                        assert_eq!(
+                            find_next_collapse_point(&bytes, start),
+                            scalar_collapse_point(&bytes, start),
+                            "len={len} pair={pair:?} pos={pos} start={start}"
+                        );
+                    }
+                }
+            }
+            let mut trailing = vec![b'a'; len];
+            trailing[len - 1] = b' ';
+            assert_eq!(
+                find_next_collapse_point(&trailing, 0),
+                scalar_collapse_point(&trailing, 0),
+                "trailing len={len}"
+            );
+        }
+    }
+
+    fn naive_collapse_reference(input: &str, mode: WhiteSpaceMode, trim: bool) -> String {
+        let mut out = String::new();
+        let mut pending = false;
+        let mut chars = input.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let ch = if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                '\n'
+            } else {
+                ch
+            };
+            if ch == '\n' && mode.preserves_newlines() {
+                if pending && !(trim && out.is_empty()) {
+                    out.push(' ');
+                }
+                pending = false;
+                out.push('\n');
+                continue;
+            }
+            if matches!(ch, ' ' | '\t' | '\n') {
+                pending = true;
+                continue;
+            }
+            if pending && !(trim && out.is_empty()) {
+                out.push(' ');
+            }
+            pending = false;
+            out.push(ch);
+        }
+        if pending && !(trim && out.is_empty()) {
+            out.push(' ');
+        }
+        out
+    }
+
+    fn assert_collapse_matches_naive(input: &str, mode: WhiteSpaceMode, trim: bool) {
+        let expected = naive_collapse_reference(input, mode, trim);
+        let mut out = String::new();
+        collapse_whitespace_into(input, mode, trim, &mut out, None);
+        assert_eq!(out, expected, "input={input:?} mode={mode:?} trim={trim}");
+        let mut padded = String::with_capacity(input.len() + 1);
+        padded.push_str(input);
+        padded.push('X');
+        let mut mapped = collapse_whitespace(&padded, mode, trim).text;
+        mapped.pop();
+        assert_eq!(
+            mapped, expected,
+            "mapped input={input:?} mode={mode:?} trim={trim}"
+        );
+    }
+
+    #[test]
+    fn collapse_no_map_matches_naive_reference_across_chunk_boundaries() {
+        let modes = [
+            WhiteSpaceMode::Normal,
+            WhiteSpaceMode::Nowrap,
+            WhiteSpaceMode::PreLine,
+        ];
+        let fixed_inputs = [
+            "",
+            " ",
+            "   ",
+            "a",
+            " a",
+            "a ",
+            "  a  b  ",
+            "a  b",
+            "a\tb",
+            "a \t b",
+            "a\nb",
+            "a \n b",
+            "a\r\nb",
+            "a\rb",
+            "a\r\n\r\nb",
+            "\u{e9}",
+            "\u{e9}  x",
+            "caf\u{e9} na\u{ef}ve",
+            "\u{4f60}\u{597d}  \u{4e16}\u{754c}",
+            "emoji \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} test",
+            "The quick brown fox jumps over the lazy dog while the calm river carries \
+             boats past green hills and sunny fields.",
+        ];
+        let long_clean = fixed_inputs[fixed_inputs.len() - 1];
+        assert!(long_clean.len() > 100);
+        assert_eq!(
+            find_next_collapse_point(long_clean.as_bytes(), 0),
+            long_clean.len()
+        );
+        let gaps = ["  ", " \t", " \n", " \r", "\r\n", "\t\t", " \t "];
+        for mode in modes {
+            for trim in [true, false] {
+                for &input in &fixed_inputs {
+                    assert_collapse_matches_naive(input, mode, trim);
+                }
+                for pos in 0..=40 {
+                    for gap in gaps {
+                        let input = format!("{}{}{}", "a".repeat(pos), gap, "b".repeat(40));
+                        assert_collapse_matches_naive(&input, mode, trim);
+                    }
+                    let utf8 = format!("{}{}{}", "\u{e9}".repeat(pos), "  ", "b".repeat(20));
+                    assert_collapse_matches_naive(&utf8, mode, trim);
+                }
+                let spaced_utf8 = " \u{4f60}\u{597d} \t \u{4e16}\u{754c} ";
+                for &input in &[" ", "  ", " a ", "\u{e9}  x ", spaced_utf8] {
+                    assert_collapse_matches_naive(input, mode, trim);
                 }
             }
         }

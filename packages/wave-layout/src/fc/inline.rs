@@ -23,9 +23,63 @@ use crate::{BoxId, FragmentId};
 const FIT_SLACK: f32 = 1e-3;
 type NodeId = wave_dom::NodeId;
 
+const FONT_CACHE_UNSET: u32 = u32::MAX;
+const FONT_CACHE_NONE: u32 = u32::MAX - 1;
+
+/// Fixed zero-allocation cache of default sans-serif ASCII font resolutions.
+struct AsciiFontCache {
+    generation: u32,
+    len: usize,
+    slots: [u32; 129],
+}
+
+impl Default for AsciiFontCache {
+    fn default() -> Self {
+        Self { generation: u32::MAX, len: usize::MAX, slots: [FONT_CACHE_UNSET; 129] }
+    }
+}
+
+impl AsciiFontCache {
+    #[inline]
+    fn sync(&mut self, fonts: &wave_text::fonts::FontRegistry) {
+        let gen = fonts.generation();
+        let len = fonts.len();
+        if self.generation != gen || self.len != len {
+            self.generation = gen;
+            self.len = len;
+            self.slots.fill(FONT_CACHE_UNSET);
+        }
+    }
+
+    #[inline]
+    fn resolve(&mut self, fonts: &wave_text::fonts::FontRegistry, ch: Option<char>) -> Option<FontId> {
+        if self.len == 0 {
+            return None;
+        }
+        if self.len == 1 {
+            return FontId::from_index(0);
+        }
+        let slot = match ch {
+            Some(c) if (c as u32) < 128 => c as usize,
+            None => 128,
+            Some(_) => {
+                return fonts.resolve(&[], GenericFamily::SansSerif, 400.0, FontStyle::Normal, ch);
+            }
+        };
+        let cached = self.slots[slot];
+        if cached != FONT_CACHE_UNSET {
+            return if cached == FONT_CACHE_NONE { None } else { FontId::from_index(cached) };
+        }
+        let font = fonts.resolve(&[], GenericFamily::SansSerif, 400.0, FontStyle::Normal, ch);
+        self.slots[slot] = font.map_or(FONT_CACHE_NONE, FontId::index);
+        font
+    }
+}
+
 /// Reusable scratch buffers shared across inline formatting contexts in one layout pass.
 #[derive(Default)]
 pub struct InlineScratch {
+    ascii_font_cache: AsciiFontCache,
     collapsed_buf: String,
     raw: Vec<Raw>,
     visit_stack: Vec<Visit>,
@@ -560,6 +614,7 @@ fn prune(boxes: &BoxTree, s: &mut InlineScratch) {
 fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: bool) {
     let boxes = ctx.boxes;
     let fonts = &ctx.text.fonts;
+    s.ascii_font_cache.sync(fonts);
     let shaper = &mut ctx.text.shaper;
     for ri in 0..s.raw.len() {
         match s.raw[ri] {
@@ -584,10 +639,11 @@ fn shape_text(
     let source_start = text.start as usize;
     let source_end = source_start + text.len as usize;
     let source = &s.collapsed_buf[source_start..source_end];
-    let font_generation = fonts.generation();
+    let font_generation = s.ascii_font_cache.generation;
     let is_vertical = style.writing_mode.is_vertical();
-    let ascii_font = if !fonts.is_empty() && text.is_ascii {
-        let font = fonts.resolve(&[], GenericFamily::SansSerif, 400.0, FontStyle::Normal, source.chars().next());
+    let ascii_font = if s.ascii_font_cache.len > 0 && text.is_ascii {
+        let first_ch = source.as_bytes().first().map(|&b| b as char);
+        let font = s.ascii_font_cache.resolve(fonts, first_ch);
         let fid = font.map_or(0, FontId::index);
         let (bytes, face) = font.and_then(|id| fonts.font_data(id)).unwrap_or((&[], 0));
         Some((fid, bytes, face))
@@ -1347,6 +1403,38 @@ mod tests {
         assert_eq!(items.len(), 2);
         let widths: Vec<f32> = items.iter().map(|item| if let LineItem::TextRun { width, .. } = item { *width } else { 0.0 }).collect();
         assert!(widths[0] > 24.0); assert!((widths.iter().sum::<f32>() - output[0].rect.width).abs() < 1e-3);
+    }
+    fn real_font_bytes(name: &str) -> Option<Vec<u8>> {
+        let candidates = [format!("packages/engine/public/fonts/{name}"), format!("../../engine/public/fonts/{name}")];
+        candidates.iter().find_map(|path| std::fs::read(path).ok())
+    }
+    #[test] fn default_font_cache_matches_per_char_resolution() {
+        let Some(bytes) = real_font_bytes("Arimo.ttf") else { return };
+        let empty_registry = wave_text::fonts::FontRegistry::new();
+        let mut empty_cache = AsciiFontCache::default();
+        empty_cache.sync(&empty_registry);
+        assert_eq!(empty_cache.resolve(&empty_registry, Some('a')), empty_registry.resolve(&[], GenericFamily::SansSerif, 400.0, FontStyle::Normal, Some('a')));
+        let mut single = wave_text::fonts::FontRegistry::new();
+        single.register_font_bytes(bytes.clone(), Some("Only"), Vec::new()).expect("font registers");
+        single.set_generic_family(GenericFamily::SansSerif, "Only");
+        let mut single_cache = AsciiFontCache::default();
+        single_cache.sync(&single);
+        for ch in ['a', 'b', ' ', 'a', 'b', ' '] {
+            assert_eq!(single_cache.resolve(&single, Some(ch)), single.resolve(&[], GenericFamily::SansSerif, 400.0, FontStyle::Normal, Some(ch)), "single char={ch:?}");
+        }
+        let mut multi = wave_text::fonts::FontRegistry::new();
+        multi.register_font_bytes(bytes.clone(), Some("Sans"), vec![wave_text::fonts::UnicodeRange { start: 0x61, end: 0x61 }]).expect("font registers");
+        multi.register_font_bytes(bytes, Some("Sans"), vec![wave_text::fonts::UnicodeRange { start: 0x62, end: 0x62 }]).expect("font registers");
+        multi.set_generic_family(GenericFamily::SansSerif, "Sans");
+        let mut cache = AsciiFontCache::default();
+        cache.sync(&multi);
+        for ch in ['a', 'b', ' ', 'a', 'b', ' '] {
+            let direct = multi.resolve(&[], GenericFamily::SansSerif, 400.0, FontStyle::Normal, Some(ch));
+            assert_eq!(cache.resolve(&multi, Some(ch)), direct, "multi char={ch:?}");
+        }
+        assert_eq!(cache.resolve(&multi, Some('a')).map(FontId::index), Some(0));
+        assert_eq!(cache.resolve(&multi, Some('b')).map(FontId::index), Some(1));
+        assert_eq!(cache.resolve(&multi, Some(' ')).map(FontId::index), Some(0));
     }
     #[test] fn different_nodes_or_font_sizes_do_not_coalesce() {
         let mut tree = BoxTree::new(); let node_root = root(&mut tree, BoxStyle { font_size: 10.0, line_height: Some(12.0), ..BoxStyle::default() });
