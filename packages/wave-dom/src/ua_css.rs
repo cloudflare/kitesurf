@@ -74,6 +74,17 @@ button, select { box-sizing: border-box; }
 input, textarea { box-sizing: content-box; }
 textarea { white-space: pre-wrap; }
 img, svg, canvas, video, iframe, embed, object { display: inline; }
-[dir], bdi { unicode-bidi: isolate; }
-textarea[dir="auto" i], pre[dir="auto" i] { unicode-bidi: plaintext; }
+[dir="ltr" i], [dir="rtl" i], [dir="auto" i] { unicode-bidi: isolate; }
+bdo, bdo[dir] { unicode-bidi: isolate-override; }
+address, blockquote, center, div, figure, figcaption, footer, form, header, hr, legend,
+listing, main, p, plaintext, pre, summary, xmp, article, aside, h1, h2, h3, h4, h5, h6,
+hgroup, nav, section, table, caption, colgroup, col, thead, tbody, tfoot, tr, td, th,
+dir, dd, dl, dt, menu, ol, ul, li, bdi, output {
+  unicode-bidi: isolate;
+}
+textarea[dir="auto" i], pre[dir="auto" i], input[type="search" i][dir="auto" i],
+input[type="tel" i][dir="auto" i], input[type="url" i][dir="auto" i],
+input[type="email" i][dir="auto" i] {
+  unicode-bidi: plaintext;
+}
 "#;
