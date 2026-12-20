@@ -162,7 +162,7 @@ pub(crate) fn builtin_tag(vm: &Vm, value: Value) -> String {
             ObjectKind::Array => "Array", ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn | ObjectKind::Proxy | ObjectKind::Host => function_tag(vm, id),
             ObjectKind::RegExp => "RegExp", ObjectKind::Date => "Date", ObjectKind::ArrayBuffer => "ArrayBuffer", ObjectKind::TypedArray => "TypedArray",
             ObjectKind::Generator => if h.proto.is_none_or(|p| own_entry(vm, p, tag_atom).is_none()) { "Generator" } else { "Object" },
-            _ => if let Some(proto) = h.proto { if Some(proto) == vm.intrinsics.number_proto { "Number" } else if Some(proto) == vm.intrinsics.boolean_proto { "Boolean" } else if Some(proto) == vm.intrinsics.string_proto { "String" } else if Some(proto) == vm.intrinsics.bigint_proto && own_entry(vm, target, tag_atom).is_none() { "BigInt" } else { "Object" } } else { "Object" },
+            _ => if let Some(tag) = crate::builtins::number::boxed_tag_name(vm, target) { tag } else if let Some(proto) = h.proto { if Some(proto) == vm.intrinsics.number_proto { "Number" } else if Some(proto) == vm.intrinsics.boolean_proto { "Boolean" } else if Some(proto) == vm.intrinsics.string_proto { "String" } else if Some(proto) == vm.intrinsics.bigint_proto && own_entry(vm, target, tag_atom).is_none() { "BigInt" } else { "Object" } } else { "Object" },
         };
         return tag.to_owned();
     }
@@ -514,7 +514,7 @@ fn own_get(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKind) -> R<Value>
 fn own_set(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKind, value: Value) -> R<bool> {
     match key { KeyKind::Index(i) => set_element(vm, host, target, Value::from_number(f64::from(i)), value, true), KeyKind::Atom(atom) => set_property(vm, host, target, atom, value, true) }
 }
-fn str_idx(vm: &mut Vm, id: StringId, index: u32) -> Value {
+pub(crate) fn str_idx(vm: &mut Vm, id: StringId, index: u32) -> Value {
     let unit = vm.heap.strings.code_units(id).get(index as usize).copied().unwrap_or(0);
     let id = if unit <= 0xFF { vm.heap.strings.intern_latin1(&[unit as u8]) } else { vm.heap.strings.intern_utf16(&[unit]) };
     Value::from_string(id)
@@ -596,10 +596,10 @@ fn filter_symbol_keys(keys: Vec<KeyKind>, symbols: bool) -> Vec<KeyKind> {
 fn keys_of(vm: &mut Vm, host: Host<'_>, target: Value, symbols: bool) -> R<Vec<KeyKind>> {
     Ok(filter_symbol_keys(own_key_list(vm, host, target)?, symbols))
 }
-fn object_ctor(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
+fn object_ctor(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let source = arg(args, 0); if source.is_object() { return Ok(source); }
-    let proto = if source.is_string() { vm.intrinsics.string_proto } else if source.is_number() { vm.intrinsics.number_proto } else if source.is_bool() { vm.intrinsics.boolean_proto } else if source.is_bigint() { vm.intrinsics.bigint_proto } else { vm.intrinsics.object_proto };
-    with_roots(vm, |vm| Ok(Value::from_object(fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, proto))))
+    if !source.is_nullish() { let boxed = crate::builtins::number::box_primitive(vm, host, source)?; if !boxed.is_undefined() { return Ok(boxed); } }
+    with_roots(vm, |vm| Ok(Value::from_object(fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, vm.intrinsics.object_proto))))
 }
 fn is_host_object(vm: &Vm, target: Value) -> bool { target.as_object().is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Host) }
 fn collect_kinds(vm: &mut Vm, host: Host<'_>, args: &[Value], mode: u8) -> R<Value> {
@@ -928,7 +928,7 @@ fn proto_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Val
     if !is_callable(vm, method) { return Err(err(ErrorKind::TypeError, "toString is not a function")); }
     vm.call_value(method, this, &[], host)
 }
-fn proto_value_of(_vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> { nn(this) }
+fn proto_value_of(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> { let this = nn(this)?; if this.is_object() { Ok(this) } else { crate::builtins::number::box_primitive(vm, host, this) } }
 fn proto_to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     if this.is_undefined() { return Ok(sval(vm, "[object Undefined]")); }
     if this.is_null() { return Ok(sval(vm, "[object Null]")); }
@@ -966,7 +966,7 @@ pub fn install_object_builtins(vm: &mut Vm, realm: &mut Realm) {
         let _ = define_data(vm, object_id, prototype_atom, proto_value, PropertyFlags::NONE);
         set_function_meta(vm, object_value, "Object", 1);
         let ctor_atom = vm.atoms.intern("constructor");
-        let _ = define_data(vm, object_proto, ctor_atom, object_value, METHOD_FLAGS);
+        let _ = define_data(vm, object_proto, ctor_atom, object_value, METHOD_FLAGS); crate::builtins::number::install_boolean_builtins(vm, &mut host)?;
         let statics: &[(&str, NativeFnPtr, u32)] = &[
             ("assign", object_assign, 2), ("create", object_create, 2), ("defineProperty", object_define_property, 3),
             ("defineProperties", object_define_properties, 2), ("entries", object_entries, 1), ("freeze", object_freeze, 1),
@@ -992,7 +992,7 @@ pub fn install_object_builtins(vm: &mut Vm, realm: &mut Realm) {
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
     KeyKind, add_accessor, add_method, define_data, get_global, install_stdlib_tags, is_callable,
-    key_value, own_entry, own_keys, property_key_atom, set_function_meta,
+    key_value, own_entry, own_keys, property_key_atom, set_function_meta, str_idx,
 };
 
 #[cfg(test)]

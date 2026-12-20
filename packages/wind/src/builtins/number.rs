@@ -5,14 +5,253 @@
 //! Number constructor, statics, and prototype methods wired to `number_ops`.
 
 use super::bigint_ops;
+use super::object::{define_data, get_global};
 use super::{arg, err, number_ops, sval, with_roots, FALSE, R, TRUE};
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
 use crate::realm::Realm;
-use crate::value::Value;
-use crate::vm::{NativeFnPtr, Vm};
+use crate::shape::{DictObject, PropertyFlags};
+use crate::value::{BigIntId, ObjectId, ShapeId, StringId, SymbolId, Value};
+use crate::vm::{NativeFnPtr, Vm, get_property};
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+/// Hidden tag for a boxed `String` object.
+pub(crate) const BOX_TAG_STRING: u32 = 0x4b53_6201;
+const BOX_TAG_NUMBER: u32 = 0x4b53_6202;
+const BOX_TAG_BOOLEAN: u32 = 0x4b53_6203;
+const BOX_TAG_SYMBOL: u32 = 0x4b53_6204;
+const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
+/// Returns the boxed-wrapper tag name for Object.prototype.toString.
+pub(crate) fn boxed_tag_name(vm: &Vm, id: ObjectId) -> Option<&'static str> {
+    let header = vm.heap.header(id);
+    if header.kind != crate::heap::ObjectKind::Ordinary || header.shape != ShapeId::DICT {
+        return None;
+    }
+    match header.aux_u32 {
+        BOX_TAG_STRING => Some("String"),
+        BOX_TAG_NUMBER => Some("Number"),
+        BOX_TAG_BOOLEAN => Some("Boolean"),
+        _ => None,
+    }
+}
+/// Boxes one primitive into a dictionary object with a hidden GC-visible slot.
+fn boxed_wrapper(vm: &mut Vm, proto: Option<ObjectId>, tag: u32, payload: Value) -> R<Value> {
+    with_roots(vm, |vm| {
+        vm.root_temp(payload);
+        let id = super::fresh_object(
+            vm,
+            crate::heap::ObjectKind::Ordinary,
+            crate::heap::SlabClass::Class1,
+            ShapeId::DICT,
+            proto,
+        );
+        let dict_raw = vm.heap.alloc_dict(DictObject::new()).raw();
+        let mut header = vm.heap.header(id);
+        header.aux = dict_raw;
+        header.aux_u32 = tag;
+        vm.heap.set_header(id, &header);
+        let value = Value::from_object(id);
+        vm.root_temp(value);
+        vm.heap.set_inline(id, 0, payload);
+        Ok(value)
+    })
+}
+fn boxed_payload(vm: &Vm, value: Value, tag: u32) -> Option<Value> {
+    let id = value.as_object()?;
+    let header = vm.heap.header(id);
+    if header.kind != crate::heap::ObjectKind::Ordinary
+        || header.shape != ShapeId::DICT
+        || header.aux_u32 != tag
+    {
+        return None;
+    }
+    vm.heap.get_inline(id, 0)
+}
+/// Allocates a `String` exotic wrapper with own length and code-unit indices.
+pub(crate) fn make_string_wrapper(vm: &mut Vm, proto: Option<ObjectId>, id: StringId) -> R<Value> {
+    with_roots(vm, |vm| {
+        let value = boxed_wrapper(vm, proto, BOX_TAG_STRING, Value::from_string(id))?;
+        vm.root_temp(value);
+        let Some(oid) = value.as_object() else {
+            return Ok(value);
+        };
+        let len = vm.heap.strings.len(id);
+        let length_atom = vm.atoms.intern("length");
+        define_data(
+            vm,
+            oid,
+            length_atom,
+            Value::from_number(f64::from(len)),
+            PropertyFlags::NONE,
+        )?;
+        for index in 0..len {
+            let atom = vm.atoms.intern(&index.to_string());
+            let unit = crate::builtins::object::str_idx(vm, id, index);
+            define_data(vm, oid, atom, unit, PropertyFlags::ENUMERABLE)?;
+        }
+        Ok(value)
+    })
+}
+/// Allocates a `Number` wrapper with the given numeric value.
+pub(crate) fn make_number_wrapper(vm: &mut Vm, proto: Option<ObjectId>, number: f64) -> R<Value> {
+    boxed_wrapper(vm, proto, BOX_TAG_NUMBER, Value::from_number(number))
+}
+/// Allocates a `Boolean` wrapper with the given boolean value.
+fn make_boolean_wrapper(vm: &mut Vm, proto: Option<ObjectId>, flag: bool) -> R<Value> {
+    boxed_wrapper(vm, proto, BOX_TAG_BOOLEAN, if flag { TRUE } else { FALSE })
+}
+/// Tags an existing dictionary prototype object as a boxed wrapper value.
+pub(crate) fn mark_boxed_prototype(vm: &mut Vm, proto: ObjectId, tag: u32, payload: Value) {
+    let mut header = vm.heap.header(proto);
+    header.aux_u32 = tag;
+    vm.heap.set_header(proto, &header);
+    let _ = vm.heap.set_inline(proto, 0, payload);
+}
+/// Allocates a `Symbol` wrapper with the given symbol value.
+fn make_symbol_wrapper(vm: &mut Vm, proto: Option<ObjectId>, symbol: SymbolId) -> R<Value> {
+    boxed_wrapper(vm, proto, BOX_TAG_SYMBOL, Value::from_symbol(symbol))
+}
+/// Allocates a `BigInt` wrapper with the given bigint value.
+fn make_bigint_wrapper(vm: &mut Vm, proto: Option<ObjectId>, id: BigIntId) -> R<Value> {
+    boxed_wrapper(vm, proto, BOX_TAG_BIGINT, Value::from_bigint(id))
+}
+/// Returns the boxed string when `value` is a `String` wrapper object.
+pub(crate) fn boxed_string_id(vm: &Vm, value: Value) -> Option<StringId> {
+    boxed_payload(vm, value, BOX_TAG_STRING).and_then(Value::as_string)
+}
+/// Returns the boxed number when `value` is a `Number` wrapper object.
+pub(crate) fn boxed_number_value(vm: &Vm, value: Value) -> Option<f64> {
+    boxed_payload(vm, value, BOX_TAG_NUMBER).and_then(Value::as_f64)
+}
+/// Returns the boxed boolean when `value` is a `Boolean` wrapper object.
+pub(crate) fn boxed_boolean_value(vm: &Vm, value: Value) -> Option<bool> {
+    boxed_payload(vm, value, BOX_TAG_BOOLEAN).and_then(Value::as_bool)
+}
+/// Detects a native constructor invocation where `this` is the callee itself.
+pub(crate) fn is_construct_call(vm: &Vm, this: Value, func: NativeFnPtr) -> bool {
+    let Some(id) = this.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    if header.kind != crate::heap::ObjectKind::NativeFn {
+        return false;
+    }
+    vm.natives
+        .get(header.aux_u32 as usize)
+        .is_some_and(|native| core::ptr::fn_addr_eq(native.func, func))
+}
+/// Resolves `newTarget.prototype`, falling back to the intrinsic prototype.
+pub(crate) fn new_target_prototype(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    fallback: Option<ObjectId>,
+) -> Option<ObjectId> {
+    let atom = vm.atoms.intern("prototype");
+    get_property(vm, host, this, atom)
+        .ok()
+        .and_then(|value| value.as_object())
+        .or(fallback)
+}
+fn boolean_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let flag = super::to_bool(vm, arg(args, 0));
+    if is_construct_call(vm, this, boolean_ctor) {
+        let proto = new_target_prototype(vm, host, this, vm.intrinsics.boolean_proto);
+        return make_boolean_wrapper(vm, proto, flag);
+    }
+    Ok(if flag { TRUE } else { FALSE })
+}
+fn this_boolean(vm: &Vm, this: Value) -> R<bool> {
+    if let Some(flag) = this.as_bool() {
+        return Ok(flag);
+    }
+    boxed_boolean_value(vm, this).ok_or_else(|| {
+        err(
+            ErrorKind::TypeError,
+            "Boolean.prototype method called on non-Boolean",
+        )
+    })
+}
+fn boolean_value_of(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> R<Value> {
+    let flag = this_boolean(vm, this)?;
+    Ok(if flag { TRUE } else { FALSE })
+}
+fn boolean_to_string(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> R<Value> {
+    let text = if this_boolean(vm, this)? {
+        "true"
+    } else {
+        "false"
+    };
+    Ok(sval(vm, text))
+}
+/// Installs the `Boolean` constructor, prototype methods, and boxed prototype.
+pub(crate) fn install_boolean_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<()> {
+    let Some(proto) = vm.intrinsics.boolean_proto else {
+        return Ok(());
+    };
+    let ctor_atom = vm.atoms.intern("constructor");
+    let value = super::ctor(vm, host, "Boolean", boolean_ctor, Some(proto));
+    crate::builtins::object::set_function_meta(vm, value, "Boolean", 1);
+    let proto_value = Value::from_object(proto);
+    if let Some(id) = value.as_object() {
+        let prototype_atom = vm.atoms.intern("prototype");
+        let _ = crate::builtins::object::define_data(
+            vm,
+            id,
+            prototype_atom,
+            proto_value,
+            PropertyFlags::NONE,
+        );
+    }
+    let method_flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
+    let _ = crate::builtins::object::define_data(vm, proto, ctor_atom, value, method_flags);
+    crate::builtins::object::add_method(vm, proto_value, "toString", boolean_to_string, 0);
+    crate::builtins::object::add_method(vm, proto_value, "valueOf", boolean_value_of, 0);
+    mark_boxed_prototype(vm, proto, BOX_TAG_BOOLEAN, FALSE);
+    Ok(())
+}
+/// Converts one primitive value into its boxed wrapper object.
+pub(crate) fn box_primitive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<Value> {
+    if let Some(id) = source.as_string() {
+        return make_string_wrapper(vm, vm.intrinsics.string_proto, id);
+    }
+    if let Some(number) = source.as_f64() {
+        return make_number_wrapper(vm, vm.intrinsics.number_proto, number);
+    }
+    if let Some(flag) = source.as_bool() {
+        return make_boolean_wrapper(vm, vm.intrinsics.boolean_proto, flag);
+    }
+    if let Some(symbol) = source.as_symbol() {
+        let proto = if let Some(ctor) = get_global(vm, "Symbol") {
+            let atom = vm.atoms.intern("prototype");
+            get_property(vm, host, ctor, atom)
+                .ok()
+                .and_then(|proto| proto.as_object())
+        } else {
+            None
+        };
+        return make_symbol_wrapper(vm, proto, symbol);
+    }
+    if let Some(id) = source.as_bigint() {
+        return make_bigint_wrapper(vm, vm.intrinsics.bigint_proto, id);
+    }
+    Ok(Value::UNDEFINED)
+}
 
 struct BuiltinHost;
 impl HostHooks<Vm> for BuiltinHost {}
@@ -44,8 +283,11 @@ fn js_to_string(vm: &mut Vm, value: Value) -> R<String> {
     super::to_text(vm, value)
 }
 
-fn this_number(this: Value) -> R<f64> {
-    this.as_f64().ok_or_else(|| {
+fn this_number(vm: &Vm, this: Value) -> R<f64> {
+    if let Some(number) = this.as_f64() {
+        return Ok(number);
+    }
+    boxed_number_value(vm, this).ok_or_else(|| {
         err(
             ErrorKind::TypeError,
             "Number.prototype method called on non-Number",
@@ -85,27 +327,27 @@ fn add_method(
     native
 }
 
-fn number_ctor(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    if args.is_empty() {
-        return Ok(Value::from_i32(0));
+fn number_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    let number = if args.is_empty() {
+        0.0
+    } else {
+        let source = args[0];
+        if let Some(number) = source.as_f64() {
+            number
+        } else if source.is_bigint() {
+            bigint_f64(vm, source)
+        } else if source.is_string() {
+            let text = js_to_string(vm, source)?;
+            number_ops::string_to_number(&text)
+        } else {
+            super::to_num(vm, source)?
+        }
+    };
+    if is_construct_call(vm, this, number_ctor) {
+        let proto = new_target_prototype(vm, host, this, vm.intrinsics.number_proto);
+        return make_number_wrapper(vm, proto, number);
     }
-    let source = args[0];
-    if let Some(number) = source.as_f64() {
-        return Ok(Value::from_number(number));
-    }
-    if source.is_bigint() {
-        return Ok(Value::from_number(bigint_f64(vm, source)));
-    }
-    if source.is_string() {
-        let text = js_to_string(vm, source)?;
-        return Ok(Value::from_number(number_ops::string_to_number(&text)));
-    }
-    Ok(Value::from_number(super::to_num(vm, source)?))
+    Ok(Value::from_number(number))
 }
 
 fn number_is_finite(
@@ -184,7 +426,7 @@ fn number_to_string_method(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let value = this_number(this)?;
+    let value = this_number(vm, this)?;
     let radix_arg = arg(args, 0);
     let radix = if radix_arg.is_undefined() {
         10u8
@@ -207,7 +449,7 @@ fn number_to_fixed(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let value = this_number(this)?;
+    let value = this_number(vm, this)?;
     let digits = to_integer_arg(vm, arg(args, 0))?;
     if !(0.0..=100.0).contains(&digits) {
         return Err(range_error(
@@ -224,7 +466,7 @@ fn number_to_exponential(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let value = this_number(this)?;
+    let value = this_number(vm, this)?;
     let digits_arg = arg(args, 0);
     let digits = if digits_arg.is_undefined() {
         None
@@ -252,7 +494,7 @@ fn number_to_precision(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let value = this_number(this)?;
+    let value = this_number(vm, this)?;
     let precision_arg = arg(args, 0);
     if precision_arg.is_undefined() {
         let text = number_ops::number_to_string(value, 10);
@@ -273,13 +515,13 @@ fn number_to_precision(
 }
 
 fn number_value_of(
-    _vm: &mut Vm,
+    vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> R<Value> {
-    this_number(this)?;
-    Ok(this)
+    let value = this_number(vm, this)?;
+    Ok(Value::from_number(value))
 }
 
 fn number_to_locale_string(
@@ -288,7 +530,7 @@ fn number_to_locale_string(
     this: Value,
     _args: &[Value],
 ) -> R<Value> {
-    let value = this_number(this)?;
+    let value = this_number(vm, this)?;
     let text = number_ops::number_to_string(value, 10);
     Ok(sval(vm, &text))
 }
@@ -393,10 +635,21 @@ pub fn install_number_builtins(vm: &mut Vm, realm: &mut Realm) {
         let constructor = super::ctor(vm, &mut host, "Number", number_ctor, Some(proto));
         set_function_metadata(vm, &mut host, constructor, "Number", 1);
         let proto_value = Value::from_object(proto);
+        if let Some(constructor_id) = constructor.as_object() {
+            let prototype_atom = vm.atoms.intern("prototype");
+            let _ = define_data(
+                vm,
+                constructor_id,
+                prototype_atom,
+                proto_value,
+                PropertyFlags::NONE,
+            );
+        }
         super::set_prop(vm, &mut host, proto_value, "constructor", constructor);
         install_static_constants(vm, &mut host, constructor);
         install_static_methods(vm, &mut host, constructor);
         install_proto_methods(vm, &mut host, proto_value);
+        mark_boxed_prototype(vm, proto, BOX_TAG_NUMBER, Value::from_i32(0));
         Ok(())
     });
 }

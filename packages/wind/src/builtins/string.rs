@@ -6,6 +6,10 @@
 
 mod extra;
 
+use crate::builtins::number::{
+    BOX_TAG_STRING, boxed_string_id, is_construct_call, make_string_wrapper, mark_boxed_prototype,
+    new_target_prototype,
+};
 use crate::builtins::object::define_data;
 use crate::error::ErrorKind;
 use crate::heap::Heap;
@@ -487,15 +491,43 @@ fn s_upper(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -
     Ok(Value::from_string(result))
 }
 
-fn s_string(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    if this.is_string() {
-        return Ok(this);
+fn string_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    let constructing = is_construct_call(vm, this, string_ctor);
+    let id = if args.is_empty() {
+        StringId::EMPTY
+    } else if let Some(symbol) = args[0].as_symbol() {
+        if !constructing {
+            return super::symbol::descriptive_string(vm, symbol);
+        }
+        return Err(err(
+            ErrorKind::TypeError,
+            "cannot convert a Symbol value to a string",
+        ));
+    } else {
+        to_str(vm, args[0])?
+    };
+    if constructing {
+        let proto = new_target_prototype(vm, host, this, vm.intrinsics.string_proto);
+        return make_string_wrapper(vm, proto, id);
     }
-    let _ = vm;
-    Err(err(
-        ErrorKind::TypeError,
-        "String.prototype.toString requires a String",
-    ))
+    Ok(Value::from_string(id))
+}
+
+fn this_string_value(vm: &Vm, this: Value) -> R<StringId> {
+    if let Some(id) = this.as_string() {
+        return Ok(id);
+    }
+    boxed_string_id(vm, this).ok_or_else(|| {
+        err(
+            ErrorKind::TypeError,
+            "String.prototype.toString requires a String",
+        )
+    })
+}
+
+fn s_string(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
+    let id = this_string_value(vm, this)?;
+    Ok(Value::from_string(id))
 }
 
 fn s_trim(vm: &mut Vm, this: Value, start: bool, end: bool) -> R<Value> {
@@ -606,22 +638,26 @@ pub fn install_string_builtins(vm: &mut Vm, realm: &mut Realm) {
     let base = vm.enter_roots();
     let proto_value = Value::from_object(string_proto);
     vm.root_temp(proto_value);
-    let name = vm.atoms.intern("String");
-    let string_ctor = match vm.global_binding(name) {
-        Some(binding) => binding.value,
-        None => ctor(
-            vm,
-            &mut host,
-            "String",
-            super::string_ctor,
-            Some(string_proto),
-        ),
-    };
+    let string_ctor = ctor(vm, &mut host, "String", string_ctor, Some(string_proto));
     vm.root_temp(string_ctor);
     install_static_and_core(vm, &mut host, string_ctor, string_proto);
     #[cfg(feature = "annex-b")]
     annex::install(vm, &mut host, proto_value);
     extra::install_extra(vm, &mut host, proto_value);
+    let length_atom = vm.atoms.intern("length");
+    let _ = define_data(
+        vm,
+        string_proto,
+        length_atom,
+        Value::from_i32(0),
+        PropertyFlags::NONE,
+    );
+    mark_boxed_prototype(
+        vm,
+        string_proto,
+        BOX_TAG_STRING,
+        Value::from_string(StringId::EMPTY),
+    );
     vm.exit_roots(base);
 }
 

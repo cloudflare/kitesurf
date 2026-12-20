@@ -410,6 +410,43 @@ ok ? "ok" : "fail";
 }
 
 #[test]
+fn boxed_primitive_wrappers_match_constructor_and_object_semantics() {
+    let source = r#"
+function throws(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } }
+var ok = true;
+var s = new String("hi");
+ok = ok && typeof s === "object" && typeof String("hi") === "string";
+ok = ok && s[0] === "h" && s[1] === "i" && s.length === 2;
+ok = ok && s.valueOf() === "hi" && s.toString() === "hi";
+ok = ok && String.prototype.valueOf.call(s) === "hi";
+ok = ok && Object.getOwnPropertyNames(s).join(",") === "0,1,length";
+var lengthDesc = Object.getOwnPropertyDescriptor(s, "length");
+var indexDesc = Object.getOwnPropertyDescriptor(s, "0");
+ok = ok && lengthDesc.value === 2 && !lengthDesc.writable && !lengthDesc.enumerable && !lengthDesc.configurable;
+ok = ok && indexDesc.value === "h" && !indexDesc.writable && indexDesc.enumerable && !indexDesc.configurable;
+ok = ok && Object.prototype.toString.call(s) === "[object String]";
+var n = new Number(7);
+ok = ok && typeof n === "object" && typeof Number(7) === "number";
+ok = ok && n.valueOf() === 7 && n.toString() === "7" && n.toFixed(1) === "7.0";
+ok = ok && Number.prototype.valueOf.call(n) === 7;
+ok = ok && Object.prototype.toString.call(n) === "[object Number]";
+var b = new Boolean(false);
+ok = ok && typeof b === "object" && typeof Boolean(false) === "boolean";
+ok = ok && b.valueOf() === false && b.toString() === "false";
+ok = ok && Boolean(new Boolean(false)) === true;
+ok = ok && Object.prototype.toString.call(b) === "[object Boolean]";
+ok = ok && Object("x") instanceof String && Object(1) instanceof Number && Object(true) instanceof Boolean;
+ok = ok && Object("x").valueOf() === "x" && Object(1).valueOf() === 1 && Object(true).valueOf() === true;
+ok = ok && Object.prototype.valueOf.call("p").valueOf() === "p";
+ok = ok && throws(function() { String.prototype.valueOf.call({}); });
+ok = ok && throws(function() { Number.prototype.valueOf.call({}); });
+ok = ok && throws(function() { Boolean.prototype.valueOf.call({}); });
+ok ? "ok" : "fail";
+"#;
+    assert_eq!(run(source), "ok");
+}
+
+#[test]
 fn ordinary_behavior_negative_controls_are_unchanged() {
     let source = r#"
 var ok = Object.is("foo", String("foo")) && !Object.is(0, -0) && Object.is(NaN, NaN);

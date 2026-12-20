@@ -424,6 +424,17 @@ fn serialize_property(
         let raw = get_property(vm, host, value, atom)?;
         return to_text(vm, raw).map(Some);
     }
+    if value.is_object() {
+        if super::number::boxed_number_value(vm, value).is_some() {
+            value = Value::from_f64(super::to_num(vm, value)?);
+            vm.root_temp(value);
+        } else if super::number::boxed_string_id(vm, value).is_some() {
+            value = Value::from_string(super::to_str(vm, value)?);
+            vm.root_temp(value);
+        } else if let Some(b) = super::number::boxed_boolean_value(vm, value) {
+            value = if b { Value::TRUE } else { Value::FALSE };
+        }
+    }
     if value.is_bigint() {
         return Err(err(
             ErrorKind::TypeError,
