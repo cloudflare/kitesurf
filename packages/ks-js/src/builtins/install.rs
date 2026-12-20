@@ -32,6 +32,10 @@ pub fn install_all(
         vm: Vm::new(),
         intrinsics,
     };
+    super::symbol::install_symbol_builtins(vm, &mut realm);
+    super::object::install_object_builtins(vm, &mut realm);
+    super::function::install_function_builtins(vm, &mut realm);
+    super::error::install_error_builtins(vm, &mut realm);
     super::array::install_array_builtins(vm, &mut realm);
     super::number::install_number_builtins(vm, &mut realm);
     super::math::install_math_builtins(vm, &mut realm);

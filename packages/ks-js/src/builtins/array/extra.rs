@@ -797,7 +797,7 @@ mod tests {
         let snapshot = crate::RealmSnapshot::shared().expect("snapshot");
         let mut realm = snapshot.instantiate();
         let proto = Value::from_object(realm.intrinsics.array_proto.expect("array proto"));
-        let atom = Atom::from_symbol(SymbolId(3));
+        let atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_ITERATOR);
         let values_atom = realm.vm.atoms.intern("values");
         let mut host = DefaultHost;
         let vm = &mut realm.vm;
