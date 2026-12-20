@@ -4,8 +4,9 @@
 
 //! Cold class creation, super-call, Rust-invoked construct, and unwind helpers.
 
+use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ObjectKind, ObjHeader, SlabClass};
+use crate::heap::{FLAG_CTOR, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, Value};
 
@@ -129,15 +130,7 @@ pub(crate) fn construct_value(
     let header = vm.heap.header(id);
     match header.kind {
         ObjectKind::Closure => invoke_closure_construct(vm, host, id, callee, args),
-        ObjectKind::NativeFn => {
-            let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
-                return Err(JsError::new(
-                    ErrorKind::InternalError,
-                    "native function is missing",
-                ));
-            };
-            (native.func)(vm, host, callee, args)
-        }
+        ObjectKind::NativeFn => construct_native(vm, host, callee, header, args),
         ObjectKind::Host if is_host_callable(&header) => {
             host.host_construct(vm, header.host_handle(), callee, args)
         }
@@ -146,6 +139,29 @@ pub(crate) fn construct_value(
             "value is not a constructor",
         )),
     }
+}
+
+fn construct_native(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    header: ObjHeader,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let constructible = header.flags & FLAG_CTOR != 0 && header.flags & FLAG_NON_CONSTRUCTIBLE == 0;
+    if !constructible {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "value is not a constructor",
+        ));
+    }
+    let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
+        return Err(JsError::new(
+            ErrorKind::InternalError,
+            "native function is missing",
+        ));
+    };
+    (native.func)(vm, host, callee, args)
 }
 
 fn invoke_closure_construct(

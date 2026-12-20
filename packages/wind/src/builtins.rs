@@ -24,6 +24,7 @@ pub mod json;
 pub mod json_codec;
 pub mod math;
 pub mod math_ops;
+mod meta;
 pub mod number;
 pub mod number_ops;
 pub mod object;
@@ -44,10 +45,12 @@ use num_bigint::BigInt;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, FLAG_IS_PROTO, ObjHeader, ObjectKind, SlabClass};
 use crate::host::HostHooks;
-use crate::realm::TYPED_DATA_VIEW;
+use crate::realm::{Intrinsics, TYPED_DATA_VIEW};
 use crate::string::{StringArena, StringKind};
 use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
 use crate::vm::{NativeFnPtr, Vm, ops, set_property};
+
+pub(crate) use meta::FLAG_NON_CONSTRUCTIBLE;
 
 pub(crate) type R<T> = Result<T, JsError>;
 pub(crate) const TRUE: Value = Value::TRUE;
@@ -141,8 +144,7 @@ pub(crate) fn set_prop(
     name: &str,
     value: Value,
 ) {
-    let atom = vm.atoms.intern(name);
-    let _ = set_property(vm, host, target, atom, value, false);
+    meta::set_builtin_prop(vm, host, target, name, value);
 }
 
 pub(crate) fn method(
@@ -152,9 +154,7 @@ pub(crate) fn method(
     name: &str,
     func: NativeFnPtr,
 ) {
-    let atom = vm.atoms.intern(name);
-    let native = vm.register_native(atom, func);
-    let _ = set_property(vm, host, target, atom, native, false);
+    meta::install_method(vm, host, target, name, func);
 }
 
 pub(crate) fn ctor(
@@ -164,20 +164,11 @@ pub(crate) fn ctor(
     func: NativeFnPtr,
     proto: Option<ObjectId>,
 ) -> Value {
-    let atom = vm.atoms.intern(name);
-    let native = vm.register_native(atom, func);
-    if let Some(proto) = proto {
-        set_prop(vm, host, native, "prototype", Value::from_object(proto));
-    }
-    vm.declare_global(atom, native, true);
-    native
+    meta::install_ctor(vm, host, name, func, proto)
 }
 
 pub(crate) fn global_fn(vm: &mut Vm, name: &str, func: NativeFnPtr) -> Value {
-    let atom = vm.atoms.intern(name);
-    let native = vm.register_native(atom, func);
-    vm.declare_global(atom, native, true);
-    native
+    meta::install_global_fn(vm, name, func)
 }
 
 pub(crate) fn array_id(vm: &Vm, value: Value) -> R<ObjectId> {
@@ -958,7 +949,17 @@ fn math_clz32(
     Ok(Value::from_i32(value.leading_zeros() as i32))
 }
 
-pub use install::install_bootstrap_realm;
+/// Installs builtins and normalizes own `name`/`length` metadata on natives.
+pub fn install_bootstrap_realm(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+) -> Result<Intrinsics, JsError> {
+    let _scope = meta::InstallScope::enter();
+    let intrinsics = install::install_bootstrap_realm(vm, host)?;
+    meta::normalize_native_metadata(vm, host);
+    Ok(intrinsics)
+}
+
 use install::{
     error_ctor, eval_error_ctor, range_error_ctor, reference_error_ctor, syntax_error_ctor,
     type_error_ctor, uri_error_ctor,

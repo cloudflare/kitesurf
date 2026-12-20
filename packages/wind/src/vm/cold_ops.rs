@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::ExtOp;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::FLAG_IS_PROTO;
+use crate::heap::{FLAG_IS_PROTO, ObjectKind};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, SymbolId, Value};
@@ -106,6 +106,15 @@ fn chunk_atom(vm: &Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> {
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "atom index out of range"))
 }
 
+fn member_flags(vm: &Vm, id: crate::value::ObjectId) -> PropertyFlags {
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Closure || header.flags & FLAG_IS_PROTO != 0 {
+        PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE)
+    } else {
+        PropertyFlags::DEFAULT
+    }
+}
+
 fn define_data_prop(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -130,7 +139,8 @@ fn define_data_prop(
             JsError::new(ErrorKind::TypeError, "not an object"),
         );
     };
-    match property::define_data_property(vm, host, id, atom, value, PropertyFlags::DEFAULT) {
+    let flags = member_flags(vm, id);
+    match property::define_data_property(vm, host, id, atom, value, flags) {
         Ok(_) => ExtOutcome::Continue,
         Err(error) => error_outcome(vm, instr_pc, error),
     }
@@ -192,7 +202,8 @@ fn define_computed_prop(
         Ok(atom) => atom,
         Err(error) => return error_outcome(vm, instr_pc, error),
     };
-    match property::define_data_property(vm, host, id, atom, value, PropertyFlags::DEFAULT) {
+    let flags = member_flags(vm, id);
+    match property::define_data_property(vm, host, id, atom, value, flags) {
         Ok(_) => ExtOutcome::Continue,
         Err(error) => error_outcome(vm, instr_pc, error),
     }
