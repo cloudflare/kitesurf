@@ -2,15 +2,55 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! CSS border geometry and box-shadow painting.
+//! CSS border geometry, outlines, and box-shadow painting.
 
-use crate::{BoxShadowParams, PaintSink, Rgba8};
+use crate::{BoxShadowParams, ClipShape, PaintSink, Rgba8};
 use wave_layout::geometry::{PhysicalEdges, PhysicalRect};
 use kurbo::{BezPath, Point};
 
 const CIRCLE_KAPPA: f64 = 0.552_284_75;
 const SUPERELLIPSE_SEGMENTS: usize = 16;
 const DOUBLE_BANDS: [(f64, f64); 2] = [(0.0, 1.0 / 3.0), (2.0 / 3.0, 1.0)];
+
+/// Elliptical corner radius with independent horizontal and vertical axes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CornerRadius {
+    pub rx: f32,
+    pub ry: f32,
+}
+
+impl CornerRadius {
+    pub const ZERO: Self = Self { rx: 0.0, ry: 0.0 };
+
+    pub const fn new(rx: f32, ry: f32) -> Self {
+        Self { rx, ry }
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.rx <= 0.0 && self.ry <= 0.0
+    }
+
+    pub fn circular(radius: f32) -> Self {
+        Self {
+            rx: radius,
+            ry: radius,
+        }
+    }
+
+    pub fn inset(self, amount: f32) -> Self {
+        Self {
+            rx: (self.rx - amount).max(0.0),
+            ry: (self.ry - amount).max(0.0),
+        }
+    }
+
+    pub fn expand(self, amount: f32) -> Self {
+        Self {
+            rx: (self.rx + amount).max(0.0),
+            ry: (self.ry + amount).max(0.0),
+        }
+    }
+}
 
 /// Border stroke style for one physical side.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -59,7 +99,7 @@ pub struct BorderSpec {
     pub widths: PhysicalEdges,
     pub colors: [Rgba8; 4],
     pub styles: [BorderStyleKind; 4],
-    pub radii: [f32; 4],
+    pub radii: [CornerRadius; 4],
     pub corner_shape: CornerShape,
 }
 
@@ -80,6 +120,28 @@ fn non_negative(value: f32) -> f64 {
     }
 }
 
+fn circular_radii(radii: [CornerRadius; 4]) -> [f32; 4] {
+    radii.map(|r| r.rx.max(r.ry).max(0.0))
+}
+
+fn to_clip_shape(bounds: PhysicalRect, radii: [CornerRadius; 4]) -> Option<ClipShape> {
+    if radii.iter().all(|r| r.is_zero()) {
+        return None;
+    }
+    let uniform = radii.iter().all(|r| (r.rx - r.ry).abs() <= f32::EPSILON);
+    if uniform {
+        Some(ClipShape::RoundedRect {
+            rect: bounds,
+            radii: radii.map(|r| r.rx.max(0.0)),
+        })
+    } else {
+        Some(ClipShape::RoundedRectElliptical {
+            rect: bounds,
+            radii,
+        })
+    }
+}
+
 /// Build a closed clockwise contour path for a shaped rounded rectangle.
 pub fn build_contour_path(rect: PhysicalRect, radii: [f32; 4], shape: CornerShape) -> BezPath {
     let mut path = BezPath::new();
@@ -94,6 +156,28 @@ pub fn build_contour_path_into(
     shape: CornerShape,
     path: &mut BezPath,
 ) {
+    let radii = radii.map(CornerRadius::circular);
+    build_contour_path_elliptical_into(rect, radii, shape, path);
+}
+
+/// Build a closed clockwise contour path with elliptical corner radii.
+pub fn build_contour_path_elliptical(
+    rect: PhysicalRect,
+    radii: [CornerRadius; 4],
+    shape: CornerShape,
+) -> BezPath {
+    let mut path = BezPath::new();
+    build_contour_path_elliptical_into(rect, radii, shape, &mut path);
+    path
+}
+
+/// Build a closed clockwise elliptical contour path into `path`.
+pub fn build_contour_path_elliptical_into(
+    rect: PhysicalRect,
+    radii: [CornerRadius; 4],
+    shape: CornerShape,
+    path: &mut BezPath,
+) {
     path.truncate(0);
     if !rect.width.is_finite()
         || !rect.height.is_finite()
@@ -102,15 +186,17 @@ pub fn build_contour_path_into(
     {
         return;
     }
-    let r = clamp_radii(f64::from(rect.width), f64::from(rect.height), radii);
+    let r = clamp_radii_elliptical(f64::from(rect.width), f64::from(rect.height), radii);
     let (x0, y0) = (f64::from(rect.x), f64::from(rect.y));
     let (x1, y1) = (x0 + f64::from(rect.width), y0 + f64::from(rect.height));
     let ox = [x0, x1, x1, x0];
     let oy = [y0, y0, y1, y1];
-    let sx = [x0, x1 - r[1], x1, x0 + r[3]];
-    let sy = [y0 + r[0], y0, y1 - r[2], y1];
-    let ex = [x0 + r[0], x1, x1 - r[2], x0];
-    let ey = [y0, y0 + r[1], y1, y1 - r[3]];
+    let rx = r.map(|c| f64::from(c.rx));
+    let ry = r.map(|c| f64::from(c.ry));
+    let sx = [x0, x1 - rx[1], x1, x0 + rx[3]];
+    let sy = [y0 + ry[0], y0, y1 - ry[2], y1];
+    let ex = [x0 + rx[0], x1, x1 - rx[2], x0];
+    let ey = [y0, y0 + ry[1], y1, y1 - ry[3]];
     path.move_to(Point::new(sx[0], sy[0]));
     for i in 0..4 {
         let outer = Point::new(ox[i], oy[i]);
@@ -122,20 +208,30 @@ pub fn build_contour_path_into(
     path.close_path();
 }
 
-fn clamp_radii(width: f64, height: f64, radii: [f32; 4]) -> [f64; 4] {
-    let mut out = radii.map(non_negative);
-    let limits = [(0, 1, width), (1, 2, height), (2, 3, width), (3, 0, height)];
-    let scale = limits.iter().fold(1.0_f64, |scale, &(a, b, extent)| {
-        let sum = out[a] + out[b];
-        if sum > extent && sum > 0.0 {
-            scale.min(extent / sum)
-        } else {
-            scale
-        }
+fn clamp_radii_elliptical(width: f64, height: f64, radii: [CornerRadius; 4]) -> [CornerRadius; 4] {
+    let mut out: [CornerRadius; 4] = radii.map(|r| CornerRadius {
+        rx: non_negative(r.rx) as f32,
+        ry: non_negative(r.ry) as f32,
     });
+    let mut scale = 1.0_f64;
+    let edges = [
+        (0usize, 1usize, width, true),
+        (1usize, 2usize, height, false),
+        (2usize, 3usize, width, true),
+        (3usize, 0usize, height, false),
+    ];
+    for (a, b, extent, horizontal) in edges {
+        let ra = if horizontal { out[a].rx } else { out[a].ry } as f64;
+        let rb = if horizontal { out[b].rx } else { out[b].ry } as f64;
+        let sum = ra + rb;
+        if sum > extent && sum > 0.0 {
+            scale = scale.min(extent / sum);
+        }
+    }
     if scale < 1.0 {
         for r in &mut out {
-            *r *= scale;
+            r.rx = (f64::from(r.rx) * scale) as f32;
+            r.ry = (f64::from(r.ry) * scale) as f32;
         }
     }
     out
@@ -299,9 +395,55 @@ fn paint_dashed_side<S: PaintSink>(
     }
 }
 
+fn shade(color: Rgba8, factor: f32) -> Rgba8 {
+    let channel = |c: u8| {
+        let v = f32::from(c);
+        let mixed = if factor >= 0.0 {
+            v + (255.0 - v) * factor
+        } else {
+            v * (1.0 + factor)
+        };
+        mixed.round().clamp(0.0, 255.0) as u8
+    };
+    Rgba8::new(
+        channel(color.0[0]),
+        channel(color.0[1]),
+        channel(color.0[2]),
+        color.0[3],
+    )
+}
+
+fn paint_3d_side<S: PaintSink>(
+    sink: &mut S,
+    geometry: SideGeometry,
+    side: usize,
+    style: BorderStyleKind,
+    color: Rgba8,
+) {
+    let top_or_left = side == 0 || side == 3;
+    let (outer_dark, inner_light) = match style {
+        BorderStyleKind::Inset | BorderStyleKind::Groove => (top_or_left, top_or_left),
+        BorderStyleKind::Outset | BorderStyleKind::Ridge => (!top_or_left, !top_or_left),
+        _ => (true, false),
+    };
+    let outer_color = if outer_dark {
+        shade(color, -0.35)
+    } else {
+        shade(color, 0.35)
+    };
+    let inner_color = if inner_light {
+        shade(color, 0.35)
+    } else {
+        shade(color, -0.35)
+    };
+    sink.fill_path(&band_path(geometry, 0.0, 0.5), outer_color);
+    sink.fill_path(&band_path(geometry, 0.5, 1.0), inner_color);
+}
+
 fn paint_side_style<S: PaintSink>(
     sink: &mut S,
     geometry: SideGeometry,
+    side: usize,
     style: BorderStyleKind,
     color: Rgba8,
 ) {
@@ -312,6 +454,10 @@ fn paint_side_style<S: PaintSink>(
                 sink.fill_path(&band_path(geometry, from, to), color);
             }
         }
+        BorderStyleKind::Groove
+        | BorderStyleKind::Ridge
+        | BorderStyleKind::Inset
+        | BorderStyleKind::Outset => paint_3d_side(sink, geometry, side, style, color),
         _ => sink.fill_path(&band_path(geometry, 0.0, 1.0), color),
     }
 }
@@ -336,7 +482,7 @@ fn paint_uniform_solid<S: PaintSink>(
     width: f32,
 ) {
     let color = spec.colors[0];
-    let zero_radii = spec.radii.iter().all(|&r| r <= 0.0);
+    let zero_radii = spec.radii.iter().all(|r| r.is_zero());
     let rectangular = matches!(spec.corner_shape, CornerShape::Round | CornerShape::Square);
     if zero_radii && rectangular {
         let band_w = width.min(bounds.width * 0.5);
@@ -350,13 +496,13 @@ fn paint_uniform_solid<S: PaintSink>(
         fill(x + bounds.width - band_w, y + band_h, band_w, inner_h);
         return;
     }
-    let outer = build_contour_path(bounds, spec.radii, spec.corner_shape);
+    let outer = build_contour_path_elliptical(bounds, spec.radii, spec.corner_shape);
     let inner = inset_rect(bounds, width);
     if inner.width <= 0.0 || inner.height <= 0.0 {
         return sink.fill_path(&outer, color);
     }
-    let inner_radii = spec.radii.map(|r| (r - width).max(0.0));
-    let hole = build_contour_path(inner, inner_radii, spec.corner_shape);
+    let inner_radii = spec.radii.map(|r| r.inset(width));
+    let hole = build_contour_path_elliptical(inner, inner_radii, spec.corner_shape);
     let mut ring = outer;
     ring.extend(hole.reverse_subpaths().elements().iter().copied());
     sink.fill_path(&ring, color);
@@ -384,6 +530,10 @@ pub fn paint_borders<S: PaintSink>(sink: &mut S, bounds: PhysicalRect, spec: &Bo
     if is_uniform_solid(widths, spec) {
         return paint_uniform_solid(sink, bounds, spec, widths[0]);
     }
+    let clip = to_clip_shape(bounds, spec.radii);
+    if let Some(clip) = clip.clone() {
+        sink.push_clip(clip);
+    }
     let geometries = side_geometries(bounds, widths);
     for side in 0..4 {
         let (width, color, style) = (widths[side], spec.colors[side], spec.styles[side]);
@@ -393,8 +543,11 @@ pub fn paint_borders<S: PaintSink>(sink: &mut S, bounds: PhysicalRect, spec: &Bo
         match style {
             BorderStyleKind::Dashed => paint_dashed_side(sink, bounds, side, width, color, false),
             BorderStyleKind::Dotted => paint_dashed_side(sink, bounds, side, width, color, true),
-            _ => paint_side_style(sink, geometries[side], style, color),
+            _ => paint_side_style(sink, geometries[side], side, style, color),
         }
+    }
+    if clip.is_some() {
+        sink.pop_clip();
     }
 }
 
@@ -410,6 +563,59 @@ fn inset_rect(bounds: PhysicalRect, amount: f32) -> PhysicalRect {
         size(bounds.width),
         size(bounds.height),
     )
+}
+
+fn expand_rect(bounds: PhysicalRect, amount: f32) -> PhysicalRect {
+    rect(
+        bounds.x - amount,
+        bounds.y - amount,
+        bounds.width + amount * 2.0,
+        bounds.height + amount * 2.0,
+    )
+}
+
+/// Paint a CSS outline outside the border box with the given offset.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_outline<S: PaintSink>(
+    sink: &mut S,
+    bounds: PhysicalRect,
+    radii: [CornerRadius; 4],
+    width: f32,
+    offset: f32,
+    style: BorderStyleKind,
+    color: Rgba8,
+) {
+    if width <= 0.0 || style == BorderStyleKind::None || color.is_transparent() {
+        return;
+    }
+    if matches!(style, BorderStyleKind::Dashed | BorderStyleKind::Dotted) {
+        let mid = expand_rect(bounds, offset + width * 0.5);
+        sink.stroke_rect(mid, width, color);
+        return;
+    }
+    let outer_rect = expand_rect(bounds, offset + width);
+    let inner_rect = expand_rect(bounds, offset);
+    if inner_rect.width <= 0.0 || inner_rect.height <= 0.0 {
+        let outer = build_contour_path_elliptical(
+            outer_rect,
+            radii.map(|r| r.expand(offset + width)),
+            CornerShape::Round,
+        );
+        return sink.fill_path(&outer, color);
+    }
+    let outer = build_contour_path_elliptical(
+        outer_rect,
+        radii.map(|r| r.expand(offset + width)),
+        CornerShape::Round,
+    );
+    let hole = build_contour_path_elliptical(
+        inner_rect,
+        radii.map(|r| r.expand(offset)),
+        CornerShape::Round,
+    );
+    let mut ring = outer;
+    ring.extend(hole.reverse_subpaths().elements().iter().copied());
+    sink.fill_path(&ring, color);
 }
 
 fn coverage_radii(radii: [f32; 4], shape: CornerShape) -> [f32; 4] {
@@ -476,25 +682,31 @@ pub fn paint_box_shadows<S: PaintSink>(
     }
 }
 
+/// Convert elliptical radii to the circular approximation used by shadows.
+pub fn shadow_radii(radii: [CornerRadius; 4]) -> [f32; 4] {
+    circular_radii(radii)
+}
+
 #[cfg(test)]
 #[rustfmt::skip]
 mod tests {
-    use super::{build_contour_path, paint_borders, paint_box_shadows, rect, BorderSpec, BorderStyleKind, CornerShape};
+    use super::{build_contour_path, paint_borders, paint_box_shadows, paint_outline, rect, BorderSpec, BorderStyleKind, CornerRadius, CornerShape};
     use crate::{BoxShadowParams, ClipShape, PaintPartKind, PaintSink, Rgba8};
     use wave_dom::NodeId; use wave_layout::geometry::{PhysicalEdges, PhysicalRect}; use kurbo::{BezPath, PathEl, Point, Shape};
     #[derive(Default)]
-    struct RecordingSink { rects: Vec<(PhysicalRect, Rgba8)>, paths: Vec<(BezPath, Rgba8)>, shadows: Vec<BoxShadowParams> }
+    struct RecordingSink { rects: Vec<(PhysicalRect, Rgba8)>, paths: Vec<(BezPath, Rgba8)>, shadows: Vec<BoxShadowParams>, clips: Vec<ClipShape>, strokes: Vec<(PhysicalRect, f32, Rgba8)> }
     impl PaintSink for RecordingSink {
         fn push_transform(&mut self, _: [f64; 6]) {} fn pop_transform(&mut self) {}
-        fn push_clip(&mut self, _: ClipShape) {} fn pop_clip(&mut self) {}
+        fn push_clip(&mut self, c: ClipShape) { self.clips.push(c); } fn pop_clip(&mut self) {}
         fn push_opacity(&mut self, _: f32) {} fn pop_opacity(&mut self) {}
         fn fill_rect(&mut self, r: PhysicalRect, c: Rgba8) { self.rects.push((r, c)); }
         fn fill_path(&mut self, p: &BezPath, c: Rgba8) { self.paths.push((p.clone(), c)); }
         fn draw_box_shadow(&mut self, s: BoxShadowParams) { self.shadows.push(s); }
+        fn stroke_rect(&mut self, r: PhysicalRect, w: f32, c: Rgba8) { self.strokes.push((r, w, c)); }
         fn begin_part(&mut self, _: NodeId, _: PaintPartKind) {} fn end_part(&mut self) {}
     }
     fn spec(width: f32, style: BorderStyleKind, color: Rgba8) -> BorderSpec {
-        BorderSpec { widths: PhysicalEdges { top: width, right: width, bottom: width, left: width }, colors: [color; 4], styles: [style; 4], radii: [0.0; 4], corner_shape: CornerShape::Round }
+        BorderSpec { widths: PhysicalEdges { top: width, right: width, bottom: width, left: width }, colors: [color; 4], styles: [style; 4], radii: [CornerRadius::ZERO; 4], corner_shape: CornerShape::Round }
     }
     fn borders(spec: &BorderSpec) -> RecordingSink {
         let mut sink = RecordingSink::default();
@@ -517,6 +729,12 @@ mod tests {
         assert!(matches!(path.elements()[1], PathEl::CurveTo(_, _, end) if (end - Point::new(50.0, 0.0)).hypot() < 1e-4));
     }
     #[test]
+    fn elliptical_radii_clamp_independently() {
+        let path = super::build_contour_path_elliptical(rect(0.0, 0.0, 50.0, 25.0), [CornerRadius::new(80.0, 40.0), CornerRadius::ZERO, CornerRadius::ZERO, CornerRadius::ZERO], CornerShape::Round);
+        assert_eq!(path.elements()[0], PathEl::MoveTo(Point::new(0.0, 25.0)));
+        assert!(matches!(path.elements()[1], PathEl::CurveTo(_, _, end) if (end - Point::new(50.0, 0.0)).hypot() < 1e-4));
+    }
+    #[test]
     fn contour_paths_are_closed_for_every_shape() {
         for shape in [CornerShape::Round, CornerShape::Bevel, CornerShape::Notch, CornerShape::Scoop, CornerShape::Square, CornerShape::Superellipse(2.0)] {
             let path = build_contour_path(rect(5.0, 7.0, 100.0, 80.0), [20.0, 10.0, 15.0, 5.0], shape);
@@ -530,16 +748,20 @@ mod tests {
         let black = Rgba8::BLACK;
         let sink = borders(&spec(4.0, BorderStyleKind::Solid, black));
         assert_eq!(sink.rects.len(), 4); assert!(sink.paths.is_empty() && sink.rects.iter().all(|(_, c)| *c == black));
-        let mut rounded = spec(4.0, BorderStyleKind::Solid, black); rounded.radii = [10.0; 4];
+        let mut rounded = spec(4.0, BorderStyleKind::Solid, black); rounded.radii = [CornerRadius::circular(10.0); 4];
         let sink = borders(&rounded); assert_eq!(sink.paths.len(), 1); assert_eq!(moves(&sink.paths[0].0), 2);
     }
     #[test]
-    fn multi_color_border_emits_mitered_trapezoids() {
+    fn multi_color_border_emits_mitered_trapezoids_and_clips_when_rounded() {
         let mut border = spec(5.0, BorderStyleKind::Solid, Rgba8::BLACK);
         border.colors = [Rgba8::new(255, 0, 0, 255), Rgba8::new(0, 255, 0, 255), Rgba8::new(0, 0, 255, 255), Rgba8::new(255, 255, 0, 255)];
         let sink = borders(&border);
         assert_eq!(sink.paths.len(), 4); assert!(sink.rects.is_empty());
         assert_eq!(sink.paths[0].1, border.colors[0]); assert_eq!(sink.paths[3].1, border.colors[3]);
+        border.radii = [CornerRadius::circular(8.0); 4];
+        let rounded = borders(&border);
+        assert_eq!(rounded.clips.len(), 1);
+        assert!(matches!(rounded.clips[0], ClipShape::RoundedRect { .. }));
     }
     #[test]
     fn double_dashed_dotted_and_zero_width_borders() {
@@ -550,6 +772,23 @@ mod tests {
         let sink = borders(&dashed); assert!(sink.rects.len() > 4 && sink.paths.is_empty());
         assert!(borders(&spec(0.0, BorderStyleKind::Solid, color)).rects.is_empty());
         assert!(borders(&spec(4.0, BorderStyleKind::Solid, Rgba8::TRANSPARENT)).rects.is_empty());
+    }
+    #[test]
+    fn groove_ridge_inset_outset_emit_two_tones_per_side() {
+        for style in [BorderStyleKind::Groove, BorderStyleKind::Ridge, BorderStyleKind::Inset, BorderStyleKind::Outset] {
+            let sink = borders(&spec(8.0, style, Rgba8::new(120, 120, 120, 255)));
+            assert_eq!(sink.paths.len(), 8, "{style:?}");
+            assert_ne!(sink.paths[0].1, sink.paths[1].1, "{style:?}");
+            assert_ne!(sink.paths[0].1, sink.paths[2].1, "{style:?}");
+        }
+    }
+    #[test]
+    fn outline_paints_outside_border_box() {
+        let mut sink = RecordingSink::default();
+        paint_outline(&mut sink, rect(10.0, 10.0, 40.0, 20.0), [CornerRadius::ZERO; 4], 2.0, 3.0, BorderStyleKind::Solid, Rgba8::BLACK);
+        assert_eq!(sink.paths.len(), 1);
+        let bounds = sink.paths[0].0.bounding_box();
+        assert!((bounds.x0 - 5.0).abs() < 1e-4 && (bounds.x1 - 55.0).abs() < 1e-4);
     }
     #[test]
     fn box_shadows_paint_in_reverse_order_with_spread_and_inset() {

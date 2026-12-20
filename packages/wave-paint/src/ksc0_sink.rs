@@ -27,6 +27,7 @@ const TAG_GLYPH_RUN: u8 = 0x06;
 const TAG_BOX_SHADOW: u8 = 0x07;
 const TAG_PART: u8 = 0x09;
 const TAG_RECT_CLIP: u8 = 0x0d;
+const TAG_LAYER_FILTER: u8 = 0x0e;
 const TAG_BACKDROP_FILTER: u8 = 0x0f;
 const TAG_GLYPH_RUN_COMPACT: u8 = 0x10;
 const TAG_SCENE_META: u8 = 0x11;
@@ -61,9 +62,24 @@ const FILTER_GAUSSIAN_BLUR: u8 = 0x00;
 const FILTER_COLOR_MATRIX: u8 = 0x01;
 const FILTER_DROP_SHADOW: u8 = 0x02;
 
+const RES_KIND_IMAGE: u8 = 0;
+const RES_KIND_FONT_METADATA: u8 = 2;
+const FONT_METADATA_BYTES: usize = 20;
+const RESOURCE_ENTRY_RESERVED_BYTES: usize = 2;
+
 const Q3_SCALE: f32 = 8.0;
+const Q3_PIXELS_PER_UNIT: f32 = 0.125;
 const Q3_MAX_ABS: f32 = 4095.875;
 const IDENTITY_MATRIX: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+struct ResourceEntry {
+    hash: u64,
+    width: u32,
+    height: u32,
+    kind: u8,
+    format: u8,
+    data: Vec<u8>,
+}
 
 /// Binary KSC0 v19 scene encoder implementing [`PaintSink`] directly.
 pub struct Ksc0Sink {
@@ -75,6 +91,9 @@ pub struct Ksc0Sink {
     op_count: u32,
     scene_flags: u32,
     scene_meta_offset: usize,
+    resource_offset: u32,
+    resources: Vec<ResourceEntry>,
+    resources_appended: bool,
     layer_depth: i32,
     emit_parts: bool,
     transform_stack: Vec<[f64; 6]>,
@@ -95,6 +114,9 @@ impl Ksc0Sink {
             op_count: 0,
             scene_flags: 0,
             scene_meta_offset: 0,
+            resource_offset: 0,
+            resources: Vec::new(),
+            resources_appended: false,
             layer_depth: 0,
             emit_parts,
             transform_stack: Vec::with_capacity(8),
@@ -112,6 +134,48 @@ impl Ksc0Sink {
         self.scroll_y = scroll_y;
     }
 
+    /// Register an image resource written into the KSC0 resource table.
+    pub fn register_image_resource(
+        &mut self,
+        hash: u64,
+        width: u32,
+        height: u32,
+        format: u8,
+        data: &[u8],
+    ) {
+        self.resources.push(ResourceEntry {
+            hash,
+            width,
+            height,
+            kind: RES_KIND_IMAGE,
+            format,
+            data: data.to_vec(),
+        });
+    }
+
+    /// Register font metadata written into the KSC0 resource table.
+    pub fn register_font_resource(
+        &mut self,
+        font_id: u32,
+        stable_hash: u64,
+        blob_hash: u64,
+        face_index: u32,
+        upem: u32,
+    ) {
+        let mut payload = [0u8; FONT_METADATA_BYTES];
+        payload[0..8].copy_from_slice(&stable_hash.to_le_bytes());
+        payload[8..16].copy_from_slice(&blob_hash.to_le_bytes());
+        payload[16..20].copy_from_slice(&face_index.to_le_bytes());
+        self.resources.push(ResourceEntry {
+            hash: u64::from(font_id),
+            width: 0,
+            height: upem,
+            kind: RES_KIND_FONT_METADATA,
+            format: 0,
+            data: payload.to_vec(),
+        });
+    }
+
     /// Reset state for a new frame while retaining the underlying buffer capacity.
     pub fn reset(&mut self, viewport_w: u32, viewport_h: u32, emit_parts: bool) {
         self.buf.clear();
@@ -121,6 +185,9 @@ impl Ksc0Sink {
         self.scroll_y = 0;
         self.op_count = 0;
         self.scene_flags = 0;
+        self.resource_offset = 0;
+        self.resources.clear();
+        self.resources_appended = false;
         self.layer_depth = 0;
         self.emit_parts = emit_parts;
         self.transform_stack.clear();
@@ -135,17 +202,42 @@ impl Ksc0Sink {
         if self.layer_depth != 0 {
             self.scene_flags |= SCENE_FLAG_UNBALANCED;
         }
+        if !self.resources.is_empty() && !self.resources_appended {
+            self.resource_offset = self.buf.len() as u32;
+            self.append_resources();
+            self.resources_appended = true;
+        }
         self.patch_u32(4, WIRE_VERSION);
         self.patch_u32(8, self.viewport_w);
         self.patch_u32(12, self.viewport_h);
         self.patch_u32(16, self.scroll_x);
         self.patch_u32(20, self.scroll_y);
         self.patch_u32(24, self.op_count);
-        self.patch_u32(28, 0);
+        self.patch_u32(28, self.resource_offset);
         self.patch_u32(32, 0);
         self.patch_u32(36, self.viewport_h);
         self.patch_u32(self.scene_meta_offset + 1, self.scene_flags);
         &self.buf
+    }
+
+    fn append_resources(&mut self) {
+        let count = self.resources.len() as u32;
+        self.push_u32(count);
+        let mut entries: Vec<usize> = (0..self.resources.len()).collect();
+        entries.sort_unstable_by_key(|&index| self.resources[index].hash);
+        for index in entries {
+            let entry = &self.resources[index];
+            self.buf.extend_from_slice(&entry.hash.to_le_bytes());
+            self.buf.extend_from_slice(&entry.width.to_le_bytes());
+            self.buf.extend_from_slice(&entry.height.to_le_bytes());
+            self.buf.push(entry.kind);
+            self.buf.push(entry.format);
+            self.buf
+                .extend_from_slice(&[0u8; RESOURCE_ENTRY_RESERVED_BYTES]);
+            self.buf
+                .extend_from_slice(&(entry.data.len() as u32).to_le_bytes());
+            self.buf.extend_from_slice(&entry.data);
+        }
     }
 
     /// Number of drawing and layer ops recorded (excludes `Part` and `SceneMeta`).
@@ -210,24 +302,33 @@ impl Ksc0Sink {
             m[4] as f32,
             m[5] as f32,
         ];
+        if cur == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+            self.last_emitted_transform = Some(cur);
+            self.buf.push(TXFORM_IDENTITY);
+            return;
+        }
         if self.last_emitted_transform == Some(cur) {
             self.buf.push(TXFORM_SAME_AS_PREV);
             return;
         }
         self.last_emitted_transform = Some(cur);
-        if cur == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
-            self.buf.push(TXFORM_IDENTITY);
-            return;
-        }
         if cur[0] == 1.0 && cur[1] == 0.0 && cur[2] == 0.0 && cur[3] == 1.0 {
-            if fits_q3(cur[4]) && fits_q3(cur[5]) {
+            let tx = cur[4];
+            let ty = cur[5];
+            let qx = tx * Q3_SCALE;
+            let qy = ty * Q3_SCALE;
+            if fits_q3(tx)
+                && fits_q3(ty)
+                && (qx as i16) as f32 * Q3_PIXELS_PER_UNIT == tx
+                && (qy as i16) as f32 * Q3_PIXELS_PER_UNIT == ty
+            {
                 self.buf.push(TXFORM_TRANSLATE_Q3);
-                self.push_i16(to_q3(cur[4]));
-                self.push_i16(to_q3(cur[5]));
+                self.push_i16(qx as i16);
+                self.push_i16(qy as i16);
             } else {
                 self.buf.push(TXFORM_TRANSLATE_F32);
-                self.push_f32(cur[4]);
-                self.push_f32(cur[5]);
+                self.push_f32(tx);
+                self.push_f32(ty);
             }
             return;
         }
@@ -292,6 +393,16 @@ impl Ksc0Sink {
                 self.write_rounded_path(rect, radii);
                 write_path(&mut self.buf, &self.path_scratch);
             }
+            ClipShape::RoundedRectElliptical { rect, radii } => {
+                crate::borders_shadows::build_contour_path_elliptical_into(
+                    rect,
+                    radii,
+                    crate::borders_shadows::CornerShape::Round,
+                    &mut self.path_scratch,
+                );
+                write_path(&mut self.buf, &self.path_scratch);
+            }
+            ClipShape::Path(path) => write_path(&mut self.buf, &path),
         }
     }
 
@@ -326,6 +437,18 @@ impl Ksc0Sink {
                     }
                     self.buf.push(0);
                 }
+            }
+        }
+    }
+
+    fn write_gradient_stops(&mut self, stops: &[GradientStop]) {
+        let count = stops.len().min(u16::MAX as usize);
+        self.push_u16(count as u16);
+        for stop in stops.iter().take(count) {
+            self.push_f32(stop.offset);
+            self.buf.push(0);
+            for c in stop.color.0 {
+                self.push_f32(f32::from(c) / 255.0);
             }
         }
     }
@@ -365,6 +488,15 @@ impl PaintSink for Ksc0Sink {
 
     fn pop_opacity(&mut self) {
         self.pop_layer();
+    }
+
+    fn push_layer_filter(&mut self, filters: &[FilterOp]) {
+        if filters.is_empty() {
+            return;
+        }
+        self.scene_flags |= SCENE_FLAG_HAS_FILTER;
+        self.buf.push(TAG_LAYER_FILTER);
+        self.write_filter_ops(filters);
     }
 
     fn push_layer(&mut self, blend: BlendModeKind, alpha: f32, clip: Option<ClipShape>) {
@@ -410,6 +542,17 @@ impl PaintSink for Ksc0Sink {
         self.pop_layer();
     }
 
+    fn set_viewport_scroll(&mut self, scroll_x: f32, scroll_y: f32) {
+        let to_u32 = |v: f32| {
+            if v.is_finite() && v > 0.0 {
+                v.round().min(u32::MAX as f32) as u32
+            } else {
+                0
+            }
+        };
+        self.set_scroll(to_u32(scroll_x), to_u32(scroll_y));
+    }
+
     fn fill_rect(&mut self, rect: PhysicalRect, color: Rgba8) {
         let m = self.current_transform();
         self.buf.push(TAG_FILL);
@@ -450,6 +593,22 @@ impl PaintSink for Ksc0Sink {
 
     fn fill_path(&mut self, path: &BezPath, color: Rgba8) {
         self.begin_fill(color);
+        write_path(&mut self.buf, path);
+        self.op_count = self.op_count.saturating_add(1);
+    }
+
+    fn stroke_path(&mut self, path: &BezPath, width: f32, color: Rgba8) {
+        let m = self.current_transform();
+        self.buf.push(TAG_STROKE);
+        self.push_f32(width);
+        self.push_f32(4.0);
+        self.buf.push(0);
+        self.buf.push(0);
+        self.push_f32(0.0);
+        self.buf.push(0);
+        self.write_transform(m);
+        self.buf.push(0);
+        self.write_solid_paint(color);
         write_path(&mut self.buf, path);
         self.op_count = self.op_count.saturating_add(1);
     }
@@ -532,15 +691,58 @@ impl PaintSink for Ksc0Sink {
         self.push_f32(start[1]);
         self.push_f32(end[0]);
         self.push_f32(end[1]);
-        let count = stops.len().min(u16::MAX as usize);
-        self.push_u16(count as u16);
-        for stop in stops.iter().take(count) {
-            self.push_f32(stop.offset);
-            self.buf.push(0);
-            for c in stop.color.0 {
-                self.push_f32(f32::from(c) / 255.0);
-            }
-        }
+        self.write_gradient_stops(stops);
+        self.last_solid_paint = None;
+        self.write_rect(rect);
+        self.op_count = self.op_count.saturating_add(1);
+    }
+
+    fn draw_radial_gradient(
+        &mut self,
+        rect: PhysicalRect,
+        center: [f32; 2],
+        radii: [f32; 2],
+        stops: &[GradientStop],
+    ) {
+        let m = self.current_transform();
+        self.buf.push(TAG_FILL);
+        self.buf.push(0);
+        self.write_transform(m);
+        self.buf.push(0);
+        self.buf.push(PAINT_GRADIENT);
+        self.buf.extend_from_slice(&[1, 0, 0, 0, 0]);
+        self.push_f32(center[0]);
+        self.push_f32(center[1]);
+        self.push_f32(0.0);
+        self.push_f32(center[0]);
+        self.push_f32(center[1]);
+        self.push_f32(radii[0].max(radii[1]).max(0.0));
+        self.write_gradient_stops(stops);
+        self.last_solid_paint = None;
+        self.write_rect(rect);
+        self.op_count = self.op_count.saturating_add(1);
+    }
+
+    fn draw_conic_gradient(
+        &mut self,
+        rect: PhysicalRect,
+        center: [f32; 2],
+        angle_deg: f32,
+        stops: &[GradientStop],
+    ) {
+        let m = self.current_transform();
+        self.buf.push(TAG_FILL);
+        self.buf.push(0);
+        self.write_transform(m);
+        self.buf.push(0);
+        self.buf.push(PAINT_GRADIENT);
+        self.buf.extend_from_slice(&[2, 0, 0, 0, 0]);
+        let start_angle = angle_deg.to_radians();
+        self.push_f32(center[0]);
+        self.push_f32(center[1]);
+        self.push_f32(start_angle);
+        self.push_f32(start_angle + std::f32::consts::TAU);
+        self.write_gradient_stops(stops);
         self.last_solid_paint = None;
         self.write_rect(rect);
         self.op_count = self.op_count.saturating_add(1);
@@ -597,12 +799,10 @@ fn part_kind_to_scene_code(part: PaintPartKind) -> u8 {
     match part {
         PaintPartKind::Background => 0,
         PaintPartKind::Border => 1,
-        // ScenePart::from_code maps 2..=6 to Outline/TableBorder/etc.; use Unknown (0xff).
-        PaintPartKind::Text
-        | PaintPartKind::Image
-        | PaintPartKind::Svg
-        | PaintPartKind::FormControl
-        | PaintPartKind::Canvas => 0xff,
+        // ScenePart codes: 5 TextDecoration, 6 Marker, 7 Checkbox.
+        PaintPartKind::Text => 5,
+        PaintPartKind::Image | PaintPartKind::Svg | PaintPartKind::Canvas => 6,
+        PaintPartKind::FormControl => 7,
     }
 }
 
@@ -754,6 +954,102 @@ mod tests {
         assert_ne!(flags & SCENE_FLAG_NON_SOURCE_OVER, 0);
         assert_ne!(flags & SCENE_FLAG_HAS_FILTER, 0);
         assert_ne!(flags & SCENE_FLAG_UNBALANCED, 0);
+    }
+
+    #[test]
+    fn layer_filter_emits_tag_before_push_layer_and_sets_flag() {
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.push_layer_filter(&[FilterOp::GaussianBlur(2.0)]);
+        sink.push_layer(BlendModeKind::Normal, 1.0, None);
+        sink.pop_layer();
+        let bytes = sink.finish();
+        assert_eq!(bytes[HEADER_SIZE + 5], TAG_LAYER_FILTER);
+        let flags = u32_at(bytes, HEADER_SIZE + 1);
+        assert_ne!(flags & SCENE_FLAG_HAS_FILTER, 0);
+    }
+
+    #[test]
+    fn all_part_kinds_map_to_valid_scene_codes() {
+        for part in [
+            PaintPartKind::Background,
+            PaintPartKind::Border,
+            PaintPartKind::Text,
+            PaintPartKind::Image,
+            PaintPartKind::Svg,
+            PaintPartKind::FormControl,
+            PaintPartKind::Canvas,
+        ] {
+            let code = part_kind_to_scene_code(part);
+            assert!(code <= 10, "{part:?} -> {code}");
+            assert_ne!(code, 0xff, "{part:?}");
+        }
+    }
+
+    #[test]
+    fn q3_translate_only_used_for_exact_representable_values() {
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.push_transform([1.0, 0.0, 0.0, 1.0, 1.5, -2.25]);
+        sink.fill_rect(rect(0.0, 0.0, 10.0, 10.0), Rgba8::WHITE);
+        sink.pop_transform();
+        let exact = sink.buf[HEADER_SIZE + 5 + 2];
+        assert_eq!(exact, TXFORM_TRANSLATE_Q3);
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.push_transform([1.0, 0.0, 0.0, 1.0, 0.1, 0.2]);
+        sink.fill_rect(rect(0.0, 0.0, 10.0, 10.0), Rgba8::WHITE);
+        sink.pop_transform();
+        let inexact = sink.buf[HEADER_SIZE + 5 + 2];
+        assert_eq!(inexact, TXFORM_TRANSLATE_F32);
+    }
+
+    #[test]
+    fn resource_table_round_trips_image_and_font_entries() {
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.fill_rect(rect(0.0, 0.0, 10.0, 10.0), Rgba8::WHITE);
+        sink.register_image_resource(42, 2, 3, 0, &[1, 2, 3, 4]);
+        sink.register_font_resource(7, 11, 22, 1, 1000);
+        let bytes = sink.finish().to_vec();
+        let offset = u32_at(&bytes, 28) as usize;
+        assert_ne!(offset, 0);
+        assert!(offset > HEADER_SIZE && offset < bytes.len());
+        let count = u32_at(&bytes, offset) as usize;
+        assert_eq!(count, 2);
+        let mut pos = offset + 4;
+        let hash = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let width = u32_at(&bytes, pos);
+        pos += 4;
+        let height = u32_at(&bytes, pos);
+        pos += 4;
+        let kind = bytes[pos];
+        pos += 1;
+        let format = bytes[pos];
+        pos += 1;
+        pos += 2;
+        let len = u32_at(&bytes, pos) as usize;
+        pos += 4;
+        assert_eq!(
+            (hash, width, height, kind, format, len),
+            (7, 0, 1000, RES_KIND_FONT_METADATA, 0, 20)
+        );
+        pos += len;
+        let hash2 = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let width2 = u32_at(&bytes, pos);
+        pos += 4;
+        let height2 = u32_at(&bytes, pos);
+        pos += 4;
+        let kind2 = bytes[pos];
+        pos += 1;
+        let format2 = bytes[pos];
+        pos += 1;
+        pos += 2;
+        let len2 = u32_at(&bytes, pos) as usize;
+        pos += 4;
+        assert_eq!(
+            (hash2, width2, height2, kind2, format2, len2),
+            (42, 2, 3, RES_KIND_IMAGE, 0, 4)
+        );
+        assert_eq!(&bytes[pos..pos + 4], &[1, 2, 3, 4]);
     }
 
     #[test]

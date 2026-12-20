@@ -115,8 +115,8 @@ pub fn push_effects<S: PaintSink>(
         sink.push_backdrop_filter(clip, &spec.backdrop_filters);
         guard.pushed_backdrop = true;
     }
-    if let Some(clip) = spec.clip_path {
-        sink.push_clip(clip);
+    if let Some(clip) = &spec.clip_path {
+        sink.push_clip(clip.clone());
         guard.pushed_clip = true;
     }
     let needs_layer = spec.opacity < 1.0
@@ -125,6 +125,9 @@ pub fn push_effects<S: PaintSink>(
     if needs_layer && *layer_budget_remaining > 0 {
         *layer_budget_remaining -= 1;
         let alpha = spec.opacity.clamp(0.0, 1.0);
+        if has_effective_filters(&spec.filters) {
+            sink.push_layer_filter(&spec.filters);
+        }
         sink.push_layer(spec.blend_mode, alpha, None);
         guard.pushed_layer = true;
     }

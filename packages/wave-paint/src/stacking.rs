@@ -30,6 +30,7 @@ pub struct PaintEntry {
     pub fragment_id: FragmentId,
     pub abs_origin: PhysicalPoint,
     pub clip_rect: Option<PhysicalRect>,
+    pub clip_radii: [f32; 4],
     pub phase: PaintPhase,
     pub z_index: i32,
 }
@@ -47,6 +48,16 @@ pub fn build_stacking_plan(
     scroll: &ScrollState,
     viewport_clip: PhysicalRect,
 ) -> StackingPlan {
+    build_stacking_plan_with_radii(tree, scroll, viewport_clip, &|_| [0.0; 4])
+}
+
+/// Build a stacking plan with per-fragment padding-box corner radii for clips.
+pub fn build_stacking_plan_with_radii(
+    tree: &FragmentTree,
+    scroll: &ScrollState,
+    viewport_clip: PhysicalRect,
+    clip_radii: &dyn Fn(FragmentId) -> [f32; 4],
+) -> StackingPlan {
     let Some(root) = tree.root() else {
         return StackingPlan::default();
     };
@@ -54,38 +65,61 @@ pub fn build_stacking_plan(
         return StackingPlan::default();
     };
     let sticky = sticky_offset_for(tree, root, root_fragment, scroll);
+    let root_scroll = scroll.get(root);
     let origin = PhysicalPoint {
-        x: root_fragment.border_rect.x + sticky.x,
-        y: root_fragment.border_rect.y + sticky.y,
+        x: root_fragment.border_rect.x - root_scroll.x + sticky.x,
+        y: root_fragment.border_rect.y - root_scroll.y + sticky.y,
     };
     let builder = PlanBuilder {
         tree,
         scroll,
         viewport_clip,
+        clip_radii,
     };
     let mut plan = StackingPlan::default();
-    let mut scratch = PlanScratch::default();
+    let mut buckets = Vec::new();
+    let mut pending = Vec::new();
     builder.emit_context(
         root,
         origin,
         None,
         PaintPhase::BackgroundAndBorders,
         &mut plan,
-        &mut scratch,
+        &mut buckets,
+        &mut pending,
     );
     plan
 }
 
-const MAX_STACKING_SCRATCH_DEPTH: usize = 16;
+#[derive(Clone, Copy)]
+struct ClipInfo {
+    rect: PhysicalRect,
+    radii: [f32; 4],
+}
+
+impl ClipInfo {
+    fn intersect(self, other: ClipInfo) -> Self {
+        let rect = intersect_rect(self.rect, other.rect);
+        let radii = if other.radii.iter().any(|&r| r > 0.0) {
+            other.radii
+        } else {
+            self.radii
+        };
+        Self { rect, radii }
+    }
+}
+
+const NO_PSEUDO_GROUP: u32 = u32::MAX;
 
 #[derive(Clone, Copy)]
 struct ContextItem {
     id: FragmentId,
     origin: PhysicalPoint,
-    clip: Option<PhysicalRect>,
+    clip: Option<ClipInfo>,
     z_index: i32,
     phase: PaintPhase,
     is_stacking_context: bool,
+    pseudo_group: u32,
 }
 
 #[derive(Default)]
@@ -98,60 +132,32 @@ struct ContextBuckets {
     positive: Vec<ContextItem>,
 }
 
-impl ContextBuckets {
-    fn clear(&mut self) {
-        self.negative.clear();
-        self.blocks.clear();
-        self.floats.clear();
-        self.foreground.clear();
-        self.zero.clear();
-        self.positive.clear();
-    }
-}
-
-#[derive(Default)]
-struct PlanScratch {
-    pending: Vec<PendingFragment>,
-    buckets: Vec<ContextBuckets>,
-}
-
-impl PlanScratch {
-    fn take_buckets(&mut self) -> ContextBuckets {
-        let mut buckets = self.buckets.pop().unwrap_or_default();
-        buckets.clear();
-        buckets
-    }
-
-    fn return_buckets(&mut self, buckets: ContextBuckets) {
-        if self.buckets.len() < MAX_STACKING_SCRATCH_DEPTH {
-            self.buckets.push(buckets);
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct PendingFragment {
     id: FragmentId,
     parent_id: FragmentId,
     parent_origin: PhysicalPoint,
-    parent_clip: Option<PhysicalRect>,
+    parent_clip: Option<ClipInfo>,
 }
 
 struct PlanBuilder<'a> {
     tree: &'a FragmentTree,
     scroll: &'a ScrollState,
     viewport_clip: PhysicalRect,
+    clip_radii: &'a dyn Fn(FragmentId) -> [f32; 4],
 }
 
 impl PlanBuilder<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn emit_context(
         &self,
         id: FragmentId,
         origin: PhysicalPoint,
-        clip: Option<PhysicalRect>,
+        clip: Option<ClipInfo>,
         root_phase: PaintPhase,
         plan: &mut StackingPlan,
-        scratch: &mut PlanScratch,
+        buckets: &mut Vec<ContextBuckets>,
+        pending: &mut Vec<PendingFragment>,
     ) {
         let Some(fragment) = self.tree.get(id) else {
             return;
@@ -160,7 +166,8 @@ impl PlanBuilder<'_> {
             plan.entries.push(PaintEntry {
                 fragment_id: id,
                 abs_origin: origin,
-                clip_rect: clip,
+                clip_rect: clip.map(|c| c.rect),
+                clip_radii: clip.map_or([0.0; 4], |c| c.radii),
                 phase: root_phase,
                 z_index: fragment.z_index(self.tree).unwrap_or(0),
             });
@@ -170,26 +177,48 @@ impl PlanBuilder<'_> {
                 return;
             }
         }
-        let mut buckets = scratch.take_buckets();
-        let Some(first) = fragment.first_child else {
-            scratch.return_buckets(buckets);
-            return;
-        };
-        let pending = PendingFragment {
-            id: first,
-            parent_id: id,
-            parent_origin: origin,
-            parent_clip: clip,
-        };
-        self.collect_children(pending, plan, &mut buckets, &mut scratch.pending);
-        self.emit_buckets(plan, buckets, scratch);
+        let context_bucket = buckets.len();
+        buckets.push(ContextBuckets::default());
+        if self.has_lines(fragment) {
+            buckets[context_bucket].foreground.push(ContextItem {
+                id,
+                origin,
+                clip,
+                z_index: fragment.z_index(self.tree).unwrap_or(0),
+                phase: PaintPhase::ForegroundAndLines,
+                is_stacking_context: false,
+                pseudo_group: NO_PSEUDO_GROUP,
+            });
+        }
+        if let Some(first) = fragment.first_child {
+            let first = PendingFragment {
+                id: first,
+                parent_id: id,
+                parent_origin: origin,
+                parent_clip: clip,
+            };
+            self.collect_scope(
+                first,
+                context_bucket,
+                context_bucket,
+                false,
+                plan,
+                buckets,
+                pending,
+            );
+        }
+        self.emit_buckets(context_bucket, plan, buckets);
     }
 
-    fn collect_children(
+    #[allow(clippy::too_many_arguments)]
+    fn collect_scope(
         &self,
         first: PendingFragment,
+        real_bucket: usize,
+        local_bucket: usize,
+        pseudo_scope: bool,
         plan: &mut StackingPlan,
-        buckets: &mut ContextBuckets,
+        buckets: &mut Vec<ContextBuckets>,
         pending_stack: &mut Vec<PendingFragment>,
     ) {
         pending_stack.clear();
@@ -207,8 +236,61 @@ impl PlanBuilder<'_> {
                     parent_clip: pending.parent_clip,
                 });
             }
-            if !self.process_child(pending.id, child, origin, clip, plan, buckets) {
+            let z_index = child.z_index(self.tree);
+            if child.is_stacking_context() || z_index.is_some() {
+                let z = z_index.unwrap_or(0);
+                let item = ContextItem {
+                    id: pending.id,
+                    origin,
+                    clip,
+                    z_index: z,
+                    phase: stacking_context_phase(self.tree, child),
+                    is_stacking_context: true,
+                    pseudo_group: NO_PSEUDO_GROUP,
+                };
+                push_stacking_item(&mut buckets[real_bucket], z, item);
                 continue;
+            }
+            let visible = is_visible(self.tree, child, origin, self.viewport_clip);
+            if !visible {
+                plan.culled_count += 1;
+                if child.clips_overflow() {
+                    continue;
+                }
+            }
+            if child.is_positioned() || child.is_float() {
+                self.collect_pseudo_child(
+                    pending.id,
+                    child,
+                    origin,
+                    clip,
+                    visible,
+                    real_bucket,
+                    local_bucket,
+                    pseudo_scope,
+                    plan,
+                    buckets,
+                    pending_stack,
+                );
+                continue;
+            }
+            if visible {
+                let background = ContextItem {
+                    id: pending.id,
+                    origin,
+                    clip,
+                    z_index: 0,
+                    phase: PaintPhase::BackgroundAndBorders,
+                    is_stacking_context: false,
+                    pseudo_group: NO_PSEUDO_GROUP,
+                };
+                buckets[local_bucket].blocks.push(background);
+                if self.has_lines(child) {
+                    buckets[local_bucket].foreground.push(ContextItem {
+                        phase: PaintPhase::ForegroundAndLines,
+                        ..background
+                    });
+                }
             }
             let Some(first_child) = child.first_child else {
                 continue;
@@ -222,11 +304,140 @@ impl PlanBuilder<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn collect_pseudo_child(
+        &self,
+        id: FragmentId,
+        child: &Fragment,
+        origin: PhysicalPoint,
+        clip: Option<ClipInfo>,
+        visible: bool,
+        real_bucket: usize,
+        local_bucket: usize,
+        pseudo_scope: bool,
+        plan: &mut StackingPlan,
+        buckets: &mut Vec<ContextBuckets>,
+        pending_stack: &mut Vec<PendingFragment>,
+    ) {
+        let group_bucket = buckets.len();
+        buckets.push(ContextBuckets::default());
+        let phase = if child.is_positioned() {
+            PaintPhase::Positioned
+        } else {
+            PaintPhase::Floats
+        };
+        if visible {
+            let item = ContextItem {
+                id,
+                origin,
+                clip,
+                z_index: 0,
+                phase,
+                is_stacking_context: false,
+                pseudo_group: group_bucket as u32,
+            };
+            if child.is_positioned() {
+                buckets[real_bucket].zero.push(item);
+            } else if pseudo_scope {
+                buckets[local_bucket].floats.push(item);
+            } else {
+                buckets[real_bucket].floats.push(item);
+            }
+            if self.has_lines(child) {
+                buckets[group_bucket].foreground.push(ContextItem {
+                    id,
+                    origin,
+                    clip,
+                    z_index: 0,
+                    phase: PaintPhase::ForegroundAndLines,
+                    is_stacking_context: false,
+                    pseudo_group: NO_PSEUDO_GROUP,
+                });
+            }
+        }
+        if let Some(first_child) = child.first_child {
+            let first = PendingFragment {
+                id: first_child,
+                parent_id: id,
+                parent_origin: origin,
+                parent_clip: clip,
+            };
+            let mut local_pending = Vec::new();
+            self.collect_scope(
+                first,
+                real_bucket,
+                group_bucket,
+                true,
+                plan,
+                buckets,
+                &mut local_pending,
+            );
+        }
+        let _ = pending_stack;
+    }
+
+    fn emit_buckets(
+        &self,
+        bucket_index: usize,
+        plan: &mut StackingPlan,
+        buckets: &mut Vec<ContextBuckets>,
+    ) {
+        let mut context = std::mem::take(&mut buckets[bucket_index]);
+        context.negative.sort_by_key(|item| item.z_index);
+        self.emit_items(&mut context.negative, plan, buckets);
+        self.emit_items(&mut context.blocks, plan, buckets);
+        self.emit_items(&mut context.floats, plan, buckets);
+        self.emit_items(&mut context.foreground, plan, buckets);
+        self.emit_items(&mut context.zero, plan, buckets);
+        context.positive.sort_by_key(|item| item.z_index);
+        self.emit_items(&mut context.positive, plan, buckets);
+    }
+
+    fn emit_items(
+        &self,
+        items: &mut Vec<ContextItem>,
+        plan: &mut StackingPlan,
+        buckets: &mut Vec<ContextBuckets>,
+    ) {
+        for item in items.iter().copied() {
+            if item.is_stacking_context {
+                self.emit_context(
+                    item.id,
+                    item.origin,
+                    item.clip,
+                    item.phase,
+                    plan,
+                    buckets,
+                    &mut Vec::new(),
+                );
+            } else if item.pseudo_group != NO_PSEUDO_GROUP {
+                self.emit_pseudo_context(item, plan, buckets);
+            } else {
+                plan.entries.push(entry_from_item(item));
+            }
+        }
+        items.clear();
+    }
+
+    fn emit_pseudo_context(
+        &self,
+        item: ContextItem,
+        plan: &mut StackingPlan,
+        buckets: &mut Vec<ContextBuckets>,
+    ) {
+        plan.entries.push(entry_from_item(item));
+        let group = item.pseudo_group as usize;
+        let mut context = std::mem::take(&mut buckets[group]);
+        self.emit_items(&mut context.blocks, plan, buckets);
+        self.emit_items(&mut context.floats, plan, buckets);
+        self.emit_items(&mut context.foreground, plan, buckets);
+    }
+
     fn child_state(
         &self,
         pending: &PendingFragment,
         child: &Fragment,
-    ) -> (PhysicalPoint, Option<PhysicalRect>) {
+    ) -> (PhysicalPoint, Option<ClipInfo>) {
         let parent = self.tree.get(pending.parent_id);
         let clips = parent.is_some_and(|p| p.clips_overflow());
         let scroll_offset = if clips {
@@ -242,89 +453,35 @@ impl PlanBuilder<'_> {
         let clip = match parent {
             Some(p) if p.clips_overflow() => {
                 let padding = absolute_padding_rect(self.tree, p, pending.parent_origin);
-                Some(intersect_clip(pending.parent_clip, padding))
+                let radii = (self.clip_radii)(pending.parent_id);
+                let inner = ClipInfo {
+                    rect: padding,
+                    radii,
+                };
+                Some(match pending.parent_clip {
+                    Some(outer) => outer.intersect(inner),
+                    None => inner,
+                })
             }
             _ => pending.parent_clip,
         };
         (origin, clip)
     }
 
-    fn process_child(
-        &self,
-        id: FragmentId,
-        child: &Fragment,
-        origin: PhysicalPoint,
-        clip: Option<PhysicalRect>,
-        plan: &mut StackingPlan,
-        buckets: &mut ContextBuckets,
-    ) -> bool {
-        let z_index = child.z_index(self.tree);
-        if child.is_stacking_context() || z_index.is_some() {
-            let z = z_index.unwrap_or(0);
-            let item = ContextItem {
-                id,
-                origin,
-                clip,
-                z_index: z,
-                phase: stacking_context_phase(self.tree, child),
-                is_stacking_context: true,
-            };
-            push_stacking_item(buckets, z, item);
-            return false;
-        }
-        if !is_visible(self.tree, child, origin, self.viewport_clip) {
-            plan.culled_count += 1;
-            return !child.clips_overflow();
-        }
-        let item = ContextItem {
-            id,
-            origin,
-            clip,
-            z_index: z_index.unwrap_or(0),
-            phase: non_stacking_phase(child),
-            is_stacking_context: false,
-        };
-        push_non_stacking_item(buckets, item);
-        true
+    fn has_lines(&self, fragment: &Fragment) -> bool {
+        !self.tree.lines_for(fragment).is_empty()
+            || matches!(fragment.payload(), FragmentPayload::LineRange { .. })
     }
+}
 
-    fn emit_buckets(
-        &self,
-        plan: &mut StackingPlan,
-        mut buckets: ContextBuckets,
-        scratch: &mut PlanScratch,
-    ) {
-        buckets.negative.sort_by_key(|item| item.z_index);
-        self.emit_items(plan, &mut buckets.negative, scratch);
-        self.emit_items(plan, &mut buckets.blocks, scratch);
-        self.emit_items(plan, &mut buckets.floats, scratch);
-        self.emit_items(plan, &mut buckets.foreground, scratch);
-        self.emit_items(plan, &mut buckets.zero, scratch);
-        buckets.positive.sort_by_key(|item| item.z_index);
-        self.emit_items(plan, &mut buckets.positive, scratch);
-        scratch.return_buckets(buckets);
-    }
-
-    fn emit_items(
-        &self,
-        plan: &mut StackingPlan,
-        items: &mut Vec<ContextItem>,
-        scratch: &mut PlanScratch,
-    ) {
-        for item in items.iter().copied() {
-            if item.is_stacking_context {
-                self.emit_context(item.id, item.origin, item.clip, item.phase, plan, scratch);
-            } else {
-                plan.entries.push(PaintEntry {
-                    fragment_id: item.id,
-                    abs_origin: item.origin,
-                    clip_rect: item.clip,
-                    phase: item.phase,
-                    z_index: item.z_index,
-                });
-            }
-        }
-        items.clear();
+fn entry_from_item(item: ContextItem) -> PaintEntry {
+    PaintEntry {
+        fragment_id: item.id,
+        abs_origin: item.origin,
+        clip_rect: item.clip.map(|c| c.rect),
+        clip_radii: item.clip.map_or([0.0; 4], |c| c.radii),
+        phase: item.phase,
+        z_index: item.z_index,
     }
 }
 
@@ -336,30 +493,9 @@ fn push_stacking_item(buckets: &mut ContextBuckets, z_index: i32, item: ContextI
     }
 }
 
-fn push_non_stacking_item(buckets: &mut ContextBuckets, item: ContextItem) {
-    match item.phase {
-        PaintPhase::BackgroundAndBorders => buckets.blocks.push(item),
-        PaintPhase::Floats => buckets.floats.push(item),
-        PaintPhase::ForegroundAndLines => buckets.foreground.push(item),
-        PaintPhase::Positioned => buckets.zero.push(item),
-    }
-}
-
 fn stacking_context_phase(tree: &FragmentTree, fragment: &Fragment) -> PaintPhase {
     if fragment.is_positioned() || fragment.z_index(tree).is_some() {
         PaintPhase::Positioned
-    } else {
-        PaintPhase::BackgroundAndBorders
-    }
-}
-
-fn non_stacking_phase(fragment: &Fragment) -> PaintPhase {
-    if fragment.is_positioned() {
-        PaintPhase::Positioned
-    } else if fragment.is_float() {
-        PaintPhase::Floats
-    } else if matches!(fragment.payload(), FragmentPayload::LineRange { .. }) {
-        PaintPhase::ForegroundAndLines
     } else {
         PaintPhase::BackgroundAndBorders
     }
@@ -426,10 +562,6 @@ fn absolute_padding_rect(
         width: padding.width,
         height: padding.height,
     }
-}
-
-fn intersect_clip(outer: Option<PhysicalRect>, inner: PhysicalRect) -> PhysicalRect {
-    outer.map_or(inner, |outer| intersect_rect(outer, inner))
 }
 
 fn intersect_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
@@ -587,5 +719,80 @@ mod tests {
         let plan = build_stacking_plan(&tree, &ScrollState::default(), viewport());
         assert_eq!(ids(&plan), vec![root, overflowing]);
         assert_eq!(plan.culled_count, 2);
+    }
+
+    #[test]
+    fn pseudo_contexts_paint_their_children_over_own_background() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, rect(0.0, 0.0, 200.0, 200.0));
+        tree.set_root(root);
+        let positioned = child(&mut tree, root, rect(10.0, 10.0, 80.0, 80.0));
+        edit(&mut tree, positioned).set_positioned(true);
+        let positioned_child = child(&mut tree, positioned, rect(2.0, 3.0, 20.0, 20.0));
+        let float = child(&mut tree, root, rect(100.0, 10.0, 60.0, 60.0));
+        edit(&mut tree, float).set_float(true);
+        let float_child = child(&mut tree, float, rect(1.0, 2.0, 10.0, 10.0));
+        let later = child(&mut tree, root, rect(0.0, 120.0, 100.0, 20.0));
+        let plan = build_stacking_plan(&tree, &ScrollState::default(), viewport());
+        assert_eq!(
+            ids(&plan),
+            vec![
+                root,
+                later,
+                float,
+                float_child,
+                positioned,
+                positioned_child
+            ]
+        );
+    }
+
+    #[test]
+    fn block_lines_split_background_and_foreground_phases() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, rect(0.0, 0.0, 200.0, 200.0));
+        tree.set_root(root);
+        let block = child(&mut tree, root, rect(0.0, 0.0, 100.0, 40.0));
+        let (start, len) = tree.push_lines(std::iter::empty());
+        edit(&mut tree, block).set_payload(wave_layout::fragment::FragmentPayload::LineRange {
+            start,
+            len: len + 1,
+        });
+        let later = child(&mut tree, root, rect(0.0, 40.0, 100.0, 40.0));
+        let plan = build_stacking_plan(&tree, &ScrollState::default(), viewport());
+        let entries: Vec<_> = plan
+            .entries
+            .iter()
+            .map(|entry| (entry.fragment_id, entry.phase))
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                (root, PaintPhase::BackgroundAndBorders),
+                (block, PaintPhase::BackgroundAndBorders),
+                (later, PaintPhase::BackgroundAndBorders),
+                (block, PaintPhase::ForegroundAndLines),
+            ]
+        );
+    }
+
+    #[test]
+    fn root_scroll_applies_even_without_overflow_clip() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, rect(0.0, 0.0, 200.0, 200.0));
+        tree.set_root(root);
+        let child_id = child(&mut tree, root, rect(0.0, 50.0, 40.0, 40.0));
+        let mut scroll = ScrollState::default();
+        scroll.set(
+            root,
+            wave_layout::geometry::PhysicalPoint { x: 0.0, y: 20.0 },
+        );
+        let plan = build_stacking_plan(&tree, &scroll, viewport());
+        let entry = plan
+            .entries
+            .iter()
+            .find(|entry| entry.fragment_id == child_id)
+            .expect("child entry");
+        assert_eq!(entry.abs_origin.y, 30.0);
     }
 }

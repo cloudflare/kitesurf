@@ -4,8 +4,16 @@
 
 //! Viewport-clipped backgrounds, line-box text, and form control painting.
 
-use crate::{ClipShape, GradientStop, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintSink, Rgba8};
-use wave_dom::NodeId;
+use crate::borders_shadows::{build_contour_path_elliptical, CornerRadius};
+use crate::style_extract::{
+    absolute_to_rgba8, border_radii, computed_border_widths, extract_background_layers,
+    extract_border_spec, extract_text_decoration, extract_text_shadows, resolve_element_node,
+};
+use crate::{
+    ClipShape, GradientStop, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintResourceProvider,
+    PaintSink, Rgba8,
+};
+use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize};
 
@@ -20,9 +28,18 @@ const DEFAULT_THICKNESS: f32 = 1.0;
 #[derive(Clone, Debug, PartialEq)]
 #[rustfmt::skip]
 pub enum BackgroundLayer {
-    Solid(Rgba8),
-    LinearGradient { angle_deg: f32, stops: Vec<GradientStop> },
-    TiledImage { image_hash: u64, tile_size: PhysicalSize, repeat_x: bool, repeat_y: bool },
+    Solid { color: Rgba8, clip: Option<ClipShape> },
+    LinearGradient { rect: PhysicalRect, angle_deg: f32, stops: Vec<GradientStop>, clip: Option<ClipShape> },
+    RadialGradient { rect: PhysicalRect, center: [f32; 2], radii: [f32; 2], stops: Vec<GradientStop>, clip: Option<ClipShape> },
+    ConicGradient { rect: PhysicalRect, center: [f32; 2], angle_deg: f32, stops: Vec<GradientStop>, clip: Option<ClipShape> },
+    TiledImage {
+        image_hash: u64,
+        tile_size: PhysicalSize,
+        tile_position: PhysicalPoint,
+        repeat_x: bool,
+        repeat_y: bool,
+        clip: Option<ClipShape>,
+    },
 }
 
 /// Bit flags for CSS text decoration lines.
@@ -41,6 +58,15 @@ pub struct TextDecorationSpec {
     pub flags: u8,
     pub color: Rgba8,
     pub thickness: f32,
+}
+
+/// Resolved text-shadow draw parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextShadowSpec {
+    pub dx: f32,
+    pub dy: f32,
+    pub blur: f32,
+    pub color: Rgba8,
 }
 
 /// Semantic form control appearance and text payload.
@@ -71,12 +97,56 @@ fn positive_or(value: f32, fallback: f32) -> f32 {
     }
 }
 
+fn clip_bounds(clip: &ClipShape) -> PhysicalRect {
+    match clip {
+        ClipShape::Rect(rect) => *rect,
+        ClipShape::RoundedRect { rect, .. } => *rect,
+        ClipShape::RoundedRectElliptical { rect, .. } => *rect,
+        ClipShape::Path(path) => {
+            let bounds = kurbo::Shape::bounding_box(path);
+            rect(
+                bounds.x0 as f32,
+                bounds.y0 as f32,
+                (bounds.x1 - bounds.x0) as f32,
+                (bounds.y1 - bounds.y0) as f32,
+            )
+        }
+    }
+}
+
+fn intersect_rects(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+fn fill_rounded_shape<S: PaintSink>(
+    sink: &mut S,
+    rect: PhysicalRect,
+    radii: [CornerRadius; 4],
+    color: Rgba8,
+) {
+    if radii.iter().all(|r| r.is_zero()) {
+        sink.fill_rect(rect, color);
+        return;
+    }
+    if radii.iter().all(|r| (r.rx - r.ry).abs() <= f32::EPSILON) {
+        sink.fill_rounded_rect(rect, radii.map(|r| r.rx.max(0.0)), color);
+        return;
+    }
+    let path =
+        build_contour_path_elliptical(rect, radii, crate::borders_shadows::CornerShape::Round);
+    sink.fill_path(&path, color);
+}
+
 /// Paint clipped background layers for `node`.
 pub fn paint_backgrounds<S: PaintSink>(
     sink: &mut S,
     node: Option<NodeId>,
     border_rect: PhysicalRect,
-    radii: [f32; 4],
+    radii: [CornerRadius; 4],
     viewport_clip: PhysicalRect,
     layers: &[BackgroundLayer],
 ) {
@@ -91,19 +161,94 @@ pub fn paint_backgrounds<S: PaintSink>(
     if visible.width > 0.0 && visible.height > 0.0 {
         for layer in layers {
             match layer {
-                BackgroundLayer::Solid(color) => sink.fill_rounded_rect(border_rect, radii, *color),
-                BackgroundLayer::LinearGradient { angle_deg, stops } => {
-                    let (start, end) = linear_gradient_endpoints(border_rect, *angle_deg);
-                    sink.draw_linear_gradient(border_rect, start, end, stops);
+                BackgroundLayer::Solid { color, clip } => {
+                    if clip.is_some() {
+                        sink.push_clip(clip.clone().expect("clip checked"));
+                    }
+                    fill_rounded_shape(sink, border_rect, radii, *color);
+                    if clip.is_some() {
+                        sink.pop_clip();
+                    }
+                }
+                BackgroundLayer::LinearGradient {
+                    rect: layer_rect,
+                    angle_deg,
+                    stops,
+                    clip,
+                } => {
+                    if clip.is_some() {
+                        sink.push_clip(clip.clone().expect("clip checked"));
+                    }
+                    let (start, end) = linear_gradient_endpoints(*layer_rect, *angle_deg);
+                    sink.draw_linear_gradient(*layer_rect, start, end, stops);
+                    if clip.is_some() {
+                        sink.pop_clip();
+                    }
+                }
+                BackgroundLayer::RadialGradient {
+                    rect: layer_rect,
+                    center,
+                    radii: layer_radii,
+                    stops,
+                    clip,
+                } => {
+                    if clip.is_some() {
+                        sink.push_clip(clip.clone().expect("clip checked"));
+                    }
+                    sink.draw_radial_gradient(*layer_rect, *center, *layer_radii, stops);
+                    if clip.is_some() {
+                        sink.pop_clip();
+                    }
+                }
+                BackgroundLayer::ConicGradient {
+                    rect: layer_rect,
+                    center,
+                    angle_deg,
+                    stops,
+                    clip,
+                } => {
+                    if clip.is_some() {
+                        sink.push_clip(clip.clone().expect("clip checked"));
+                    }
+                    sink.draw_conic_gradient(*layer_rect, *center, *angle_deg, stops);
+                    if clip.is_some() {
+                        sink.pop_clip();
+                    }
                 }
                 BackgroundLayer::TiledImage {
                     image_hash,
                     tile_size,
+                    tile_position,
                     repeat_x,
                     repeat_y,
+                    clip,
                 } => {
-                    let repeat = [*repeat_x, *repeat_y];
-                    paint_tiled_image(sink, border_rect, visible, *image_hash, *tile_size, repeat);
+                    let clip_rect = clip.as_ref().map_or(border_rect, clip_bounds);
+                    let visible_clip = intersect_rects(clip_rect, viewport_clip);
+                    if visible_clip.width <= 0.0 || visible_clip.height <= 0.0 {
+                        continue;
+                    }
+                    let pushed = match clip {
+                        Some(clip) => {
+                            sink.push_clip(clip.clone());
+                            true
+                        }
+                        None => {
+                            sink.push_clip(ClipShape::Rect(visible_clip));
+                            true
+                        }
+                    };
+                    paint_tiled_image(
+                        sink,
+                        *tile_position,
+                        visible_clip,
+                        *image_hash,
+                        *tile_size,
+                        [*repeat_x, *repeat_y],
+                    );
+                    if pushed {
+                        sink.pop_clip();
+                    }
                 }
             }
         }
@@ -115,7 +260,7 @@ pub fn paint_backgrounds<S: PaintSink>(
 
 fn paint_tiled_image<S: PaintSink>(
     sink: &mut S,
-    border: PhysicalRect,
+    tile_position: PhysicalPoint,
     visible: PhysicalRect,
     image_hash: u64,
     tile: PhysicalSize,
@@ -123,20 +268,18 @@ fn paint_tiled_image<S: PaintSink>(
 ) {
     let (vx0, vx1) = (visible.x, visible.x + visible.width);
     let (vy0, vy1) = (visible.y, visible.y + visible.height);
-    let cols = tile_axis_range(border.x, tile.width, vx0, vx1, repeat[0]);
-    let rows = tile_axis_range(border.y, tile.height, vy0, vy1, repeat[1]);
+    let cols = tile_axis_range(tile_position.x, tile.width, vx0, vx1, repeat[0]);
+    let rows = tile_axis_range(tile_position.y, tile.height, vy0, vy1, repeat[1]);
     let (Some((col_start, col_count)), Some((row_start, row_count))) = (cols, rows) else {
         return;
     };
-    sink.push_clip(ClipShape::Rect(visible));
     for column in 0..col_count {
-        let x = border.x + (col_start + column) as f32 * tile.width;
+        let x = tile_position.x + (col_start + i64::from(column)) as f32 * tile.width;
         for row in 0..row_count {
-            let y = border.y + (row_start + row) as f32 * tile.height;
+            let y = tile_position.y + (row_start + i64::from(row)) as f32 * tile.height;
             sink.draw_image_ref(rect(x, y, tile.width, tile.height), image_hash);
         }
     }
-    sink.pop_clip();
 }
 
 fn tile_axis_range(
@@ -145,7 +288,7 @@ fn tile_axis_range(
     start: f32,
     end: f32,
     repeat: bool,
-) -> Option<(u32, u32)> {
+) -> Option<(i64, u32)> {
     let finite = origin.is_finite() && tile.is_finite() && start.is_finite() && end.is_finite();
     if !finite || tile <= 0.0 || end <= start {
         return None;
@@ -153,20 +296,22 @@ fn tile_axis_range(
     if !repeat {
         return (origin + tile > start && origin < end).then_some((0, 1));
     }
-    let start_f = ((start - origin) / tile).floor().max(0.0);
-    if !start_f.is_finite() || start_f >= u32::MAX as f32 {
+    let start_f = ((start - origin) / tile).floor();
+    if !start_f.is_finite() || start_f.abs() >= i64::MAX as f32 / 2.0 {
         return None;
     }
-    let first = origin + start_f as u32 as f32 * tile;
+    let start_index = start_f as i64;
+    let first = origin + start_index as f32 * tile;
     if first >= end {
         return None;
     }
     let count = ((end - first) / tile).ceil();
     let count = count.clamp(1.0, MAX_TILES_PER_AXIS as f32);
-    Some((start_f as u32, count as u32))
+    Some((start_index, count as u32))
 }
 
-fn linear_gradient_endpoints(rect: PhysicalRect, angle_deg: f32) -> ([f32; 2], [f32; 2]) {
+/// Compute CSS linear-gradient endpoints for an angle in degrees.
+pub fn linear_gradient_endpoints(rect: PhysicalRect, angle_deg: f32) -> ([f32; 2], [f32; 2]) {
     let angle = if angle_deg.is_finite() {
         angle_deg
     } else {
@@ -181,6 +326,19 @@ fn linear_gradient_endpoints(rect: PhysicalRect, angle_deg: f32) -> ([f32; 2], [
     ([cx - dx, cy - dy], [cx + dx, cy + dy])
 }
 
+/// Context for painting line boxes, carrying the document for per-run styles.
+pub struct LinePaintContext<'a> {
+    pub doc: Option<&'a Document>,
+    pub frag_node: Option<NodeId>,
+    pub abs_origin: PhysicalPoint,
+    pub text_color: Rgba8,
+    pub opacity: f32,
+    pub decoration: Option<TextDecorationSpec>,
+    pub viewport_clip: PhysicalRect,
+    pub provider: Option<&'a dyn PaintResourceProvider>,
+    pub fragment_hidden: bool,
+}
+
 /// Paint line-box text, inline decorations, and text decorations for `frag`.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_line_boxes<S: PaintSink>(
@@ -193,7 +351,29 @@ pub fn paint_line_boxes<S: PaintSink>(
     decoration: Option<TextDecorationSpec>,
     glyph_scratch: &mut Vec<PaintGlyph>,
 ) {
-    let opacity = opacity.clamp(0.0, 1.0);
+    let ctx = LinePaintContext {
+        doc: None,
+        frag_node: frag.node_id,
+        abs_origin,
+        text_color,
+        opacity,
+        decoration,
+        viewport_clip: rect(-1.0e7, -1.0e7, 2.0e7, 2.0e7),
+        provider: None,
+        fragment_hidden: false,
+    };
+    paint_line_boxes_with_context(sink, tree, frag, &ctx, glyph_scratch);
+}
+
+/// Paint line boxes with document-backed per-run colors, decorations, and spans.
+pub fn paint_line_boxes_with_context<S: PaintSink>(
+    sink: &mut S,
+    tree: &FragmentTree,
+    frag: &Fragment,
+    ctx: &LinePaintContext<'_>,
+    glyph_scratch: &mut Vec<PaintGlyph>,
+) {
+    let opacity = ctx.opacity.clamp(0.0, 1.0);
     for line in tree.lines_for(frag) {
         for item in tree.line_items(line) {
             match item {
@@ -201,28 +381,29 @@ pub fn paint_line_boxes<S: PaintSink>(
                     rect: local,
                     margin_offset_x,
                     opacity: item_opacity,
-                    ..
+                    node_id,
                 } => {
-                    let alpha = (item_opacity * opacity).clamp(0.0, 1.0);
-                    let pushed = alpha < 1.0;
-                    if pushed {
-                        sink.push_opacity(alpha);
-                    }
-                    let x = abs_origin.x + local.x + margin_offset_x;
-                    let target = rect(x, abs_origin.y + local.y, local.width, local.height);
-                    sink.fill_rect(target, decoration.map_or(text_color, |s| s.color));
-                    if pushed {
-                        sink.pop_opacity();
-                    }
+                    paint_inline_decoration(
+                        sink,
+                        ctx,
+                        *node_id,
+                        *local,
+                        *margin_offset_x,
+                        (*item_opacity * opacity).clamp(0.0, 1.0),
+                    );
                 }
                 LineItem::TextRun { .. } => {
-                    let style = TextRunPaintStyle {
-                        abs_origin,
-                        text_color,
-                        opacity,
-                        decoration,
-                    };
-                    paint_text_run(sink, tree, line, item, style, glyph_scratch);
+                    if let Some(style) = resolve_text_run_style(ctx, item) {
+                        paint_text_run(
+                            sink,
+                            tree,
+                            line,
+                            item,
+                            ctx.abs_origin,
+                            style,
+                            glyph_scratch,
+                        );
+                    }
                 }
                 LineItem::AtomicBox { .. } => {}
             }
@@ -230,11 +411,184 @@ pub fn paint_line_boxes<S: PaintSink>(
     }
 }
 
-struct TextRunPaintStyle {
-    abs_origin: PhysicalPoint,
-    text_color: Rgba8,
+fn paint_inline_decoration<S: PaintSink>(
+    sink: &mut S,
+    ctx: &LinePaintContext<'_>,
+    node_id: Option<NodeId>,
+    local: PhysicalRect,
+    margin_offset_x: f32,
+    alpha: f32,
+) {
+    let x = ctx.abs_origin.x + local.x + margin_offset_x;
+    let target = rect(x, ctx.abs_origin.y + local.y, local.width, local.height);
+    let pushed = alpha < 1.0;
+    if pushed {
+        sink.push_opacity(alpha);
+    }
+    let mut painted = false;
+    let styled = match (ctx.doc, node_id) {
+        (Some(doc), Some(node_id)) => resolve_element_node(doc, node_id)
+            .and_then(|element| doc.computed_style(element).map(|cv| (element, cv))),
+        _ => None,
+    };
+    if let Some((element, cv)) = styled {
+        if !matches!(
+            cv.get_inherited_box().visibility,
+            style::values::computed::Visibility::Visible
+        ) {
+            if pushed {
+                sink.pop_opacity();
+            }
+            return;
+        }
+        let radii = border_radii(&cv, target);
+        let border = computed_border_widths(&cv);
+        let padding = wave_layout::geometry::PhysicalEdges::default();
+        let layers = extract_background_layers(
+            &cv,
+            Some(element),
+            target,
+            target,
+            target,
+            radii,
+            border,
+            padding,
+            ctx.provider,
+        );
+        if !layers.is_empty() {
+            paint_backgrounds(
+                sink,
+                Some(element),
+                target,
+                radii,
+                ctx.viewport_clip,
+                &layers,
+            );
+            painted = true;
+        }
+        if border.top > 0.0 || border.right > 0.0 || border.bottom > 0.0 || border.left > 0.0 {
+            let spec = extract_border_spec(&cv, border, target);
+            sink.begin_part(element, PaintPartKind::Border);
+            crate::borders_shadows::paint_borders(sink, target, &spec);
+            sink.end_part();
+            painted = true;
+        }
+    }
+    if !painted && !(ctx.fragment_hidden && node_id.is_none()) {
+        let color = ctx.decoration.map_or(ctx.text_color, |spec| spec.color);
+        sink.fill_rect(target, color);
+    }
+    if pushed {
+        sink.pop_opacity();
+    }
+}
+
+struct ResolvedTextRunStyle {
+    color: Rgba8,
     opacity: f32,
     decoration: Option<TextDecorationSpec>,
+    shadows: Vec<TextShadowSpec>,
+}
+
+fn resolve_text_run_style(
+    ctx: &LinePaintContext<'_>,
+    item: &LineItem,
+) -> Option<ResolvedTextRunStyle> {
+    let LineItem::TextRun {
+        node_id,
+        font_size_px,
+        ..
+    } = item
+    else {
+        return Some(ResolvedTextRunStyle {
+            color: ctx.text_color,
+            opacity: ctx.opacity,
+            decoration: ctx.decoration,
+            shadows: Vec::new(),
+        });
+    };
+    let Some(doc) = ctx.doc else {
+        if ctx.fragment_hidden {
+            return None;
+        }
+        return Some(ResolvedTextRunStyle {
+            color: ctx.text_color,
+            opacity: ctx.opacity,
+            decoration: ctx.decoration,
+            shadows: Vec::new(),
+        });
+    };
+    let Some(node) = node_id else {
+        if ctx.fragment_hidden {
+            return None;
+        }
+        return Some(ResolvedTextRunStyle {
+            color: ctx.text_color,
+            opacity: ctx.opacity,
+            decoration: ctx.decoration,
+            shadows: Vec::new(),
+        });
+    };
+    let Some(element) = resolve_element_node(doc, *node) else {
+        return Some(ResolvedTextRunStyle {
+            color: ctx.text_color,
+            opacity: ctx.opacity,
+            decoration: ctx.decoration,
+            shadows: Vec::new(),
+        });
+    };
+    let Some(cv) = doc.computed_style(element) else {
+        return Some(ResolvedTextRunStyle {
+            color: ctx.text_color,
+            opacity: ctx.opacity,
+            decoration: ctx.decoration,
+            shadows: Vec::new(),
+        });
+    };
+    if !matches!(
+        cv.get_inherited_box().visibility,
+        style::values::computed::Visibility::Visible
+    ) {
+        return None;
+    }
+    let color = absolute_to_rgba8(&cv.get_inherited_text().color);
+    let shadows = extract_text_shadows(&cv);
+    let mut inline_opacity = 1.0_f32;
+    let mut cur = Some(element);
+    while let Some(id) = cur {
+        if Some(id) == ctx.frag_node {
+            break;
+        }
+        if let Some(style) = doc.computed_style(id) {
+            inline_opacity *= style.get_effects().opacity.clamp(0.0, 1.0);
+        }
+        cur = doc.links(id).and_then(|links| links.parent);
+    }
+    let mut decoration: Option<TextDecorationSpec> = None;
+    let mut cur = Some(element);
+    while let Some(id) = cur {
+        if let Some(style) = doc.computed_style(id) {
+            if let Some(spec) = extract_text_decoration(&style, *font_size_px) {
+                match &mut decoration {
+                    Some(existing) => existing.flags |= spec.flags,
+                    None => decoration = Some(spec),
+                }
+            }
+        }
+        if Some(id) == ctx.frag_node {
+            break;
+        }
+        cur = doc.links(id).and_then(|links| links.parent);
+    }
+    if decoration.is_none() {
+        decoration = ctx.decoration;
+    }
+    Some(ResolvedTextRunStyle {
+        color,
+        opacity: (inline_opacity * ctx.opacity).clamp(0.0, 1.0),
+        decoration,
+        shadows,
+    })
 }
 
 fn paint_text_run<S: PaintSink>(
@@ -242,15 +596,10 @@ fn paint_text_run<S: PaintSink>(
     tree: &FragmentTree,
     line: &LineBox,
     item: &LineItem,
-    style: TextRunPaintStyle,
+    abs_origin: PhysicalPoint,
+    style: ResolvedTextRunStyle,
     glyph_scratch: &mut Vec<PaintGlyph>,
 ) {
-    let TextRunPaintStyle {
-        abs_origin,
-        text_color,
-        opacity,
-        decoration,
-    } = style;
     let LineItem::TextRun {
         node_id,
         font_id,
@@ -295,6 +644,19 @@ fn paint_text_run<S: PaintSink>(
         pen += glyph.advance;
         prev = Some(cluster);
     }
+    let run_height = positive_or(*font_size_px, 16.0);
+    for shadow in &style.shadows {
+        sink.draw_box_shadow(crate::BoxShadowParams {
+            rect: rect(bx, by - run_height * 0.8, width.max(0.0), run_height),
+            radii: [0.0; 4],
+            offset_x: shadow.dx,
+            offset_y: shadow.dy,
+            blur_radius: shadow.blur,
+            spread_radius: 0.0,
+            color: shadow.color.with_opacity(style.opacity),
+            inset: false,
+        });
+    }
     if vert {
         sink.push_transform([0.0, 1.0, -1.0, 0.0, f64::from(bx), f64::from(by)]);
     }
@@ -304,7 +666,7 @@ fn paint_text_run<S: PaintSink>(
     sink.draw_glyph_run(PaintGlyphRun {
         font_id: *font_id,
         font_size_px: *font_size_px,
-        color: text_color.with_opacity(opacity),
+        color: style.color.with_opacity(style.opacity),
         baseline_y: by,
         is_vertical: vert,
         glyphs: glyph_scratch.as_slice(),
@@ -315,9 +677,9 @@ fn paint_text_run<S: PaintSink>(
     if vert {
         sink.pop_transform();
     }
-    if let Some(spec) = decoration {
+    if let Some(spec) = style.decoration {
         let thickness = positive_or(spec.thickness, DEFAULT_THICKNESS);
-        let color = spec.color.with_opacity(opacity);
+        let color = spec.color.with_opacity(style.opacity);
         let size = positive_or(*font_size_px, 0.0);
         let lines = [
             (TextDecorationFlags::UNDERLINE, 0.1),
@@ -416,6 +778,7 @@ fn inset_rect(control: PhysicalRect) -> PhysicalRect {
 mod tests {
     use super::{linear_gradient_endpoints, paint_backgrounds, paint_form_control, paint_line_boxes, rect};
     use super::{BackgroundLayer, FormControlPaintSpec, TextDecorationFlags, TextDecorationSpec, MAX_TILES_PER_AXIS};
+    use crate::borders_shadows::CornerRadius;
     use crate::{ClipShape, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintSink, Rgba8}; use wave_dom::NodeId;
     use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree, LineBox, LineItem};
     use wave_layout::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize}; use wave_layout::BoxId;
@@ -428,6 +791,7 @@ mod tests {
         fills: Vec<(PhysicalRect, Rgba8)>, images: Vec<(PhysicalRect, u64)>,
         transforms: Vec<[f64; 6]>, opacities: Vec<f32>,
         parts: Vec<PaintPartKind>, glyph_runs: Vec<GlyphRun>,
+        gradients: Vec<(&'static str, PhysicalRect)>,
     }
 
     impl PaintSink for RecordingSink {
@@ -438,6 +802,9 @@ mod tests {
         fn fill_rect(&mut self, r: PhysicalRect, c: Rgba8) { self.fills.push((r, c)); }
         fn draw_glyph_run(&mut self, run: PaintGlyphRun<'_>) { self.glyph_runs.push((run.color, run.baseline_y, run.is_vertical, run.glyphs.to_vec())); }
         fn draw_image_ref(&mut self, r: PhysicalRect, h: u64) { self.images.push((r, h)); }
+        fn draw_linear_gradient(&mut self, r: PhysicalRect, _: [f32;2], _: [f32;2], _: &[crate::GradientStop]) { self.gradients.push(("linear", r)); }
+        fn draw_radial_gradient(&mut self, r: PhysicalRect, _: [f32;2], _: [f32;2], _: &[crate::GradientStop]) { self.gradients.push(("radial", r)); }
+        fn draw_conic_gradient(&mut self, r: PhysicalRect, _: [f32;2], _: f32, _: &[crate::GradientStop]) { self.gradients.push(("conic", r)); }
         fn begin_part(&mut self, _: NodeId, p: PaintPartKind) { self.parts.push(p); } fn end_part(&mut self) {}
     }
 
@@ -472,11 +839,12 @@ mod tests {
     fn tiled_background_skips_offscreen_tiles_and_caps_count() {
         let tiled = |image_hash, size| BackgroundLayer::TiledImage {
             image_hash, tile_size: PhysicalSize { width: size, height: size },
-            repeat_x: true, repeat_y: true,
+            tile_position: PhysicalPoint { x: 0.0, y: 0.0 },
+            repeat_x: true, repeat_y: true, clip: None,
         };
         let mut sink = RecordingSink::default();
         let border = rect(0.0, 0.0, 1000.0, 1000.0);
-        paint_backgrounds(&mut sink, Some(node(0)), border, [0.0; 4], rect(500.0, 500.0, 20.0, 20.0), &[tiled(7, 10.0)]);
+        paint_backgrounds(&mut sink, Some(node(0)), border, [CornerRadius::ZERO; 4], rect(500.0, 500.0, 20.0, 20.0), &[tiled(7, 10.0)]);
         assert_eq!(sink.parts, [PaintPartKind::Background]);
         assert_eq!(sink.images.len(), 4);
         for (tile, hash) in &sink.images {
@@ -486,8 +854,21 @@ mod tests {
         }
         let mut capped = RecordingSink::default();
         let wide = rect(0.0, 0.0, 2048.0, 2.0);
-        paint_backgrounds(&mut capped, Some(node(0)), wide, [0.0; 4], wide, &[tiled(9, 1.0)]);
+        paint_backgrounds(&mut capped, Some(node(0)), wide, [CornerRadius::ZERO; 4], wide, &[tiled(9, 1.0)]);
         assert_eq!(capped.images.len(), MAX_TILES_PER_AXIS * 2);
+    }
+
+    #[test]
+    fn gradient_layers_emit_their_kinds() {
+        let mut sink = RecordingSink::default();
+        let border = rect(0.0, 0.0, 100.0, 50.0);
+        let layers = [
+            BackgroundLayer::LinearGradient { rect: border, angle_deg: 90.0, stops: Vec::new(), clip: None },
+            BackgroundLayer::RadialGradient { rect: border, center: [50.0, 25.0], radii: [25.0, 25.0], stops: Vec::new(), clip: None },
+            BackgroundLayer::ConicGradient { rect: border, center: [50.0, 25.0], angle_deg: 0.0, stops: Vec::new(), clip: None },
+        ];
+        paint_backgrounds(&mut sink, Some(node(0)), border, [CornerRadius::ZERO; 4], border, &layers);
+        assert_eq!(sink.gradients.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(), ["linear", "radial", "conic"]);
     }
 
     #[test]
