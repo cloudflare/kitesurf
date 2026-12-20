@@ -8,6 +8,7 @@ use std::mem::size_of;
 
 use ks_dom::arena::ChunkedArena;
 use ks_dom::{Document, NodeId};
+use rustc_hash::FxHashMap;
 
 use crate::style_extract::{BoxStyle, DisplayMode};
 use crate::BoxId;
@@ -105,6 +106,9 @@ impl BoxMetadata {
     }
 }
 
+/// Flag on [`BoxNode::flags`] indicating its inline/text subtree is read directly from `Document`.
+pub const BOX_FLAG_INLINE_DOM_DIRECT: u8 = 1;
+
 /// Compact 32-byte CSS layout box stored inside [`BoxTree`].
 #[derive(Clone, Copy, Debug)]
 pub struct BoxNode {
@@ -116,6 +120,7 @@ pub struct BoxNode {
     pub last_child: Option<BoxId>,
     pub next_sibling: Option<BoxId>,
     pub kind: BoxKind,
+    pub flags: u8,
 }
 
 impl BoxNode {
@@ -131,7 +136,14 @@ impl BoxNode {
             last_child: None,
             next_sibling: None,
             kind,
+            flags: 0,
         }
+    }
+
+    /// Whether this block's inline-only subtree is read directly from the DOM during layout.
+    #[inline]
+    pub const fn is_inline_dom_direct(&self) -> bool {
+        self.flags & BOX_FLAG_INLINE_DOM_DIRECT != 0
     }
 }
 
@@ -140,6 +152,7 @@ impl BoxNode {
 pub struct BoxTree {
     boxes: ChunkedArena<BoxNode>,
     styles: Vec<BoxStyle>,
+    computed_style_ids: FxHashMap<usize, StyleId>,
     meta_table: Vec<BoxMetadata>,
     synthetic_texts: Vec<String>,
     root: Option<BoxId>,
@@ -155,9 +168,22 @@ impl BoxTree {
     pub fn clear(&mut self) {
         self.boxes.clear();
         self.styles.clear();
+        self.computed_style_ids.clear();
         self.meta_table.clear();
         self.synthetic_texts.clear();
         self.root = None;
+    }
+
+    /// Look up or insert a [`StyleId`] keyed by a Stylo `ComputedValues` pointer.
+    #[inline]
+    pub fn style_id_for_computed(&self, ptr: usize) -> Option<StyleId> {
+        self.computed_style_ids.get(&ptr).copied()
+    }
+
+    /// Record a `ComputedValues` pointer -> [`StyleId`] mapping.
+    #[inline]
+    pub fn cache_computed_style(&mut self, ptr: usize, id: StyleId) {
+        self.computed_style_ids.insert(ptr, id);
     }
 
     /// Append a [`BoxStyle`] to the style table and return its [`StyleId`].

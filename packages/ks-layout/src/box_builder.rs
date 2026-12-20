@@ -11,8 +11,8 @@ use markup5ever::LocalName;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::box_tree::{BoxKind, BoxMetadata, BoxNode, BoxTree, StyleId};
-use crate::style_extract::{extract_box_style, BoxStyle, DisplayMode};
+use crate::box_tree::{BoxKind, BoxMetadata, BoxNode, BoxTree, StyleId, BOX_FLAG_INLINE_DOM_DIRECT};
+use crate::style_extract::{extract_box_style, BoxStyle, DisplayMode, FloatSide, PositionKind};
 use crate::BoxId;
 
 type Built = SmallVec<[BoxId; 1]>;
@@ -37,7 +37,6 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
     let mut builder = Builder {
         doc,
         tree,
-        computed_cache: FxHashMap::default(),
         display_override_cache: FxHashMap::default(),
         default_display_cache: FxHashMap::default(),
         depth: 0,
@@ -58,13 +57,36 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
 struct Builder<'a> {
     doc: &'a Document,
     tree: BoxTree,
-    computed_cache: FxHashMap<usize, StyleId>,
     display_override_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
     default_display_cache: FxHashMap<DisplayMode, StyleId>,
     depth: usize,
 }
 
 impl Builder<'_> {
+    fn text_style_for(&mut self, base: StyleId) -> StyleId {
+        let s = self.tree.style_by_id(base);
+        if s.display == DisplayMode::Inline
+            && s.position == PositionKind::Static
+            && s.float == FloatSide::None
+        {
+            return base;
+        }
+        if let Some(&cached) = self
+            .display_override_cache
+            .get(&(base, DisplayMode::Inline))
+        {
+            return cached;
+        }
+        let mut cloned = s.clone();
+        cloned.display = DisplayMode::Inline;
+        cloned.position = PositionKind::Static;
+        cloned.float = FloatSide::None;
+        let id = self.tree.push_style(cloned);
+        self.display_override_cache
+            .insert((base, DisplayMode::Inline), id);
+        id
+    }
+
     fn style_with_display(&mut self, base: StyleId, display: DisplayMode) -> StyleId {
         if self.tree.style_by_id(base).display == display {
             return base;
@@ -134,7 +156,7 @@ impl Builder<'_> {
         {
             return SmallVec::new();
         }
-        let text_style = self.style_with_display(style, DisplayMode::Inline);
+        let text_style = self.text_style_for(style);
         let id = self
             .tree
             .alloc_box(BoxNode::new(BoxKind::Text, Some(node), text_style));
@@ -158,6 +180,12 @@ impl Builder<'_> {
             return SmallVec::new();
         };
         let extra_idx = self.element_meta_idx(node, el, kind);
+        if is_direct_inline_host(kind) && self.is_pure_inline_dom_subtree(node, 0) {
+            let mut box_node = BoxNode::new(kind, Some(node), style);
+            box_node.extra_idx = extra_idx;
+            box_node.flags = BOX_FLAG_INLINE_DOM_DIRECT;
+            return SmallVec::from_buf([self.tree.alloc_box(box_node)]);
+        }
         let children = self.build_children(node, style, kind);
         let children = self.normalize_children(kind, children, style);
         let mut box_node = BoxNode::new(kind, Some(node), style);
@@ -167,6 +195,68 @@ impl Builder<'_> {
             self.tree.append_child(box_id, child);
         }
         SmallVec::from_buf([box_id])
+    }
+
+    /// Return `true` when every flat-tree descendant under `node` is pure in-flow text
+    /// or a non-replaced, non-OOF `display: inline` element, so layout can read the DOM
+    /// directly without materializing throwaway inline/text `BoxNode`s.
+    fn is_pure_inline_dom_subtree(&mut self, node: NodeId, depth: usize) -> bool {
+        if depth > 24 {
+            return false;
+        }
+        let mut ok = true;
+        let mut saw_content = false;
+        let doc = self.doc;
+        for_each_flat_child(doc, node, |child| {
+            if !ok {
+                return;
+            }
+            let Some(links) = doc.links(child) else {
+                return;
+            };
+            match links.kind {
+                NodeKind::Text => {
+                    if doc.text(child).is_some_and(|t| !t.is_empty()) {
+                        saw_content = true;
+                    }
+                }
+                NodeKind::Comment | NodeKind::DocumentType => {}
+                NodeKind::Element => {
+                    let Some(el) = doc.element(child) else {
+                        ok = false;
+                        return;
+                    };
+                    if is_replaced_tag(el) {
+                        ok = false;
+                        return;
+                    }
+                    if doc.with_computed_style(child, |_| ()).is_none() {
+                        ok = false;
+                        return;
+                    }
+                    let sid = self.element_style(child, el);
+                    let st = self.tree.style_by_id(sid);
+                    if st.display == DisplayMode::None {
+                        return;
+                    }
+                    if st.display != DisplayMode::Inline
+                        || st.position != PositionKind::Static
+                        || st.float != FloatSide::None
+                    {
+                        ok = false;
+                        return;
+                    }
+                    saw_content = true;
+                    if !self.is_pure_inline_dom_subtree(child, depth + 1) {
+                        ok = false;
+                    }
+                }
+                NodeKind::Document | NodeKind::ShadowRoot => {
+                    ok = false;
+                }
+            }
+        });
+        ok && (depth > 0 || saw_content)
     }
 
     fn element_meta_idx(&mut self, node: NodeId, el: &ElementData, kind: BoxKind) -> u32 {
@@ -188,13 +278,15 @@ impl Builder<'_> {
     }
 
     fn element_style(&mut self, node: NodeId, el: &ElementData) -> StyleId {
-        if let Some(computed) = self.doc.computed_style(node) {
-            let key = &*computed as *const _ as usize;
-            if let Some(&id) = self.computed_cache.get(&key) {
+        if let Some(id) = self.doc.with_computed_style(node, |computed| {
+            let key = computed as *const _ as usize;
+            if let Some(id) = self.tree.style_id_for_computed(key) {
                 return id;
             }
-            let id = self.tree.push_style(extract_box_style(&computed));
-            self.computed_cache.insert(key, id);
+            let id = self.tree.push_style(extract_box_style(computed));
+            self.tree.cache_computed_style(key, id);
+            id
+        }) {
             return id;
         }
         let display = default_display_for_element(el);
@@ -379,6 +471,13 @@ impl Builder<'_> {
         self.tree.append_child(wrapper, child);
         wrapper
     }
+}
+
+fn is_direct_inline_host(kind: BoxKind) -> bool {
+    matches!(
+        kind,
+        BoxKind::Block | BoxKind::InlineBlock | BoxKind::TableCell | BoxKind::TableCaption
+    )
 }
 
 fn is_block_container(kind: BoxKind) -> bool {

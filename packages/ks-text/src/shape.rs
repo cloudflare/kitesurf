@@ -134,16 +134,21 @@ pub struct ShapeRunParams<'a> {
 
 type WordShapeKey = (u32, u32, u32, u8, u64);
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct WordShapeEntry {
-    word: Box<str>,
-    glyphs: Box<[ShapedGlyph]>,
+    word_start: u32,
+    word_len: u16,
+    glyph_start: u32,
+    glyph_len: u16,
+    advance: f32,
 }
 
 #[derive(Debug)]
 struct WordShapeCache {
     entries: FxHashMap<WordShapeKey, WordShapeEntry>,
     order: VecDeque<WordShapeKey>,
+    word_buf: String,
+    glyph_buf: Vec<ShapedGlyph>,
     max_entries: usize,
     hits: u64,
     misses: u64,
@@ -154,16 +159,63 @@ impl WordShapeCache {
         Self {
             entries: FxHashMap::default(),
             order: VecDeque::new(),
+            word_buf: String::new(),
+            glyph_buf: Vec::new(),
             max_entries,
             hits: 0,
             misses: 0,
         }
     }
 
-    fn insert(&mut self, key: WordShapeKey, word: &str, glyphs: Box<[ShapedGlyph]>) {
+    #[inline]
+    fn word_str(&self, entry: WordShapeEntry) -> &str {
+        let s = entry.word_start as usize;
+        &self.word_buf[s..s + entry.word_len as usize]
+    }
+
+    #[inline]
+    fn glyph_slice(&self, entry: WordShapeEntry) -> &[ShapedGlyph] {
+        let s = entry.glyph_start as usize;
+        &self.glyph_buf[s..s + entry.glyph_len as usize]
+    }
+
+    fn insert(
+        &mut self,
+        key: WordShapeKey,
+        word: &str,
+        glyphs: &[ShapedGlyph],
+        source_offset: u32,
+        advance: f32,
+    ) {
+        let (Ok(word_len), Ok(glyph_len)) =
+            (u16::try_from(word.len()), u16::try_from(glyphs.len()))
+        else {
+            return;
+        };
+        let word_cap = self.max_entries.saturating_mul(16).max(1024);
+        let glyph_cap = self.max_entries.saturating_mul(8).max(1024);
+        if self.word_buf.len() + word.len() > word_cap
+            || self.glyph_buf.len() + glyphs.len() > glyph_cap
+        {
+            self.entries.clear();
+            self.order.clear();
+            self.word_buf.clear();
+            self.glyph_buf.clear();
+        }
+        let word_start = u32::try_from(self.word_buf.len()).unwrap_or(u32::MAX);
+        let glyph_start = u32::try_from(self.glyph_buf.len()).unwrap_or(u32::MAX);
+        self.word_buf.push_str(word);
+        for glyph in glyphs {
+            let mut local = *glyph;
+            local.cluster = local.cluster.saturating_sub(source_offset);
+            self.glyph_buf.push(local);
+        }
         let entry = WordShapeEntry {
-            word: word.into(),
-            glyphs,
+            word_start,
+            word_len,
+            glyph_start,
+            glyph_len,
+            advance,
         };
         if let std::collections::hash_map::Entry::Occupied(mut occupied) = self.entries.entry(key) {
             occupied.insert(entry);
@@ -183,6 +235,8 @@ impl WordShapeCache {
         self.entries = FxHashMap::default();
         self.order.clear();
         self.order.shrink_to_fit();
+        self.word_buf = String::new();
+        self.glyph_buf = Vec::new();
     }
 }
 
@@ -234,8 +288,9 @@ impl Shaper {
                 .cache
                 .entries
                 .get(&key)
-                .filter(|entry| entry.word.as_ref() == params.text)
-                .map(|entry| append_cached_glyphs(out, entry, params));
+                .copied()
+                .filter(|&entry| self.cache.word_str(entry) == params.text)
+                .map(|entry| append_cached_glyphs(out, self.cache.glyph_slice(entry), params));
             if let Some(advance) = hit {
                 self.cache.hits = self.cache.hits.saturating_add(1);
                 out.runs.push(build_run(params, glyph_start, advance, out));
@@ -246,18 +301,61 @@ impl Shaper {
         let advance = self.shape_with_harfrust_or_fallback(&params, out);
         if let Some(key) = cache_key {
             let added = out.glyphs.get(glyph_start as usize..).unwrap_or(&[]);
-            let glyphs = added
-                .iter()
-                .map(|glyph| {
-                    let mut local = *glyph;
-                    local.cluster = local.cluster.saturating_sub(params.source_offset);
-                    local
-                })
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
-            self.cache.insert(key, params.text, glyphs);
+            self.cache
+                .insert(key, params.text, added, params.source_offset, advance);
         }
         out.runs.push(build_run(params, glyph_start, advance, out));
+    }
+
+    /// Measure total advance of one run without materializing glyphs into a buffer.
+    /// Returns `(total_advance, trailing_advance)` where `trailing_advance` covers
+    /// bytes at or after `trim_local_offset` (relative to `params.text`).
+    pub fn measure_run_advance(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        trim_local_offset: usize,
+        scratch: &mut ShapedBuffer,
+    ) -> (f32, f32) {
+        if params.font_bytes.is_empty() {
+            return measure_fallback_advance(&params, trim_local_offset);
+        }
+        let cache_key = self.cache_key_for(&params);
+        if let Some(key) = cache_key {
+            if let Some(&entry) = self.cache.entries.get(&key) {
+                if self.cache.word_str(entry) == params.text {
+                    self.cache.hits = self.cache.hits.saturating_add(1);
+                    let trailing = if trim_local_offset >= params.text.len() {
+                        0.0
+                    } else {
+                        sum_trailing_advance(
+                            self.cache.glyph_slice(entry),
+                            trim_local_offset,
+                            params.is_vertical,
+                        )
+                    };
+                    return (entry.advance, trailing);
+                }
+            }
+        }
+        let mark = scratch.glyphs.len();
+        let run_mark = scratch.runs.len();
+        self.shape_run(params, scratch);
+        let advance = scratch.runs.get(run_mark).map_or(0.0, |r| r.advance);
+        let trailing = if trim_local_offset >= params.text.len() {
+            0.0
+        } else {
+            let trim_abs = params
+                .source_offset
+                .saturating_add(u32::try_from(trim_local_offset).unwrap_or(u32::MAX));
+            scratch.glyphs[mark..]
+                .iter()
+                .filter(|g| g.cluster >= trim_abs)
+                .map(|g| primary_advance(g, params.is_vertical))
+                .sum()
+        };
+        scratch.glyphs.truncate(mark);
+        scratch.runs.truncate(run_mark);
+        (advance, trailing)
     }
 
     /// Release cached word shapes and shaping scratch allocations.
@@ -401,11 +499,11 @@ fn build_shaped_glyph(
 }
 fn append_cached_glyphs(
     out: &mut ShapedBuffer,
-    entry: &WordShapeEntry,
+    glyphs: &[ShapedGlyph],
     params: ShapeRunParams<'_>,
 ) -> f32 {
     let mut advance = 0.0;
-    for glyph in entry.glyphs.iter() {
+    for glyph in glyphs {
         let mut copy = *glyph;
         copy.cluster = copy.cluster.saturating_add(params.source_offset);
         advance += primary_advance(&copy, params.is_vertical);
@@ -440,6 +538,35 @@ fn build_run(
         is_rtl: params.is_rtl,
         is_vertical: params.is_vertical,
     }
+}
+fn sum_trailing_advance(glyphs: &[ShapedGlyph], trim_local: usize, is_vertical: bool) -> f32 {
+    let mut total = 0.0;
+    for glyph in glyphs {
+        if (glyph.cluster as usize) >= trim_local {
+            total += primary_advance(glyph, is_vertical);
+        }
+    }
+    total
+}
+fn measure_fallback_advance(params: &ShapeRunParams<'_>, trim_local_offset: usize) -> (f32, f32) {
+    let base = FALLBACK_ADVANCE_RATIO * params.font_size_px;
+    if params.text.is_ascii() && params.letter_spacing == 0.0 && params.word_spacing == 0.0 {
+        let len = params.text.len();
+        let total = base * len as f32;
+        let trailing_bytes = len.saturating_sub(trim_local_offset);
+        return (total, base * trailing_bytes as f32);
+    }
+    let mut total = 0.0;
+    let mut trailing = 0.0;
+    for (offset, ch) in params.text.char_indices() {
+        let word = if ch == ' ' { params.word_spacing } else { 0.0 };
+        let adv = base + params.letter_spacing + word;
+        total += adv;
+        if offset >= trim_local_offset {
+            trailing += adv;
+        }
+    }
+    (total, trailing)
 }
 fn shape_fallback(params: &ShapeRunParams<'_>, out: &mut ShapedBuffer) -> f32 {
     let base = FALLBACK_ADVANCE_RATIO * params.font_size_px;

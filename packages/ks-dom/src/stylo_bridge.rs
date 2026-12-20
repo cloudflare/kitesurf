@@ -81,14 +81,14 @@ impl Drop for DocGuard {
     }
 }
 
-/// Pointer-sized node handle. Each public entry pins the current document for
-/// its whole call, so handles never escape a pinned document.
+/// Pointer-sized Stylo node handle (required by Stylo's StyleSharingCandidate size check).
 #[derive(Clone, Copy)]
 pub struct KsNode<'a> {
     raw: usize,
     marker: PhantomData<&'a Document>,
 }
 
+#[inline(always)]
 fn handle<'a>(id: NodeId) -> KsNode<'a> {
     KsNode {
         raw: id.index() as usize,
@@ -97,6 +97,7 @@ fn handle<'a>(id: NodeId) -> KsNode<'a> {
 }
 
 impl PartialEq for KsNode<'_> {
+    #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
         self.raw == other.raw
     }
@@ -105,6 +106,7 @@ impl PartialEq for KsNode<'_> {
 impl Eq for KsNode<'_> {}
 
 impl Hash for KsNode<'_> {
+    #[inline(always)]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.raw.hash(state);
     }
@@ -119,6 +121,7 @@ impl fmt::Debug for KsNode<'_> {
 }
 
 impl<'a> KsNode<'a> {
+    #[inline(always)]
     fn doc(&self) -> &'a Document {
         let ptr = CURRENT_DOC.with(|cell| cell.get());
         // SAFETY: public entry points pin the document in CURRENT_DOC for the
@@ -126,22 +129,27 @@ impl<'a> KsNode<'a> {
         unsafe { &*ptr }
     }
 
+    #[inline(always)]
     fn node_id(&self) -> NodeId {
         NodeId::from_index(self.raw as u32).expect("KsNode index must fit in NodeId")
     }
 
+    #[inline(always)]
     fn element(&self) -> Option<&'a ElementData> {
         self.doc().element(self.node_id())
     }
 
+    #[inline(always)]
     fn links(&self) -> Option<&'a crate::TreeLinks> {
         self.doc().links(self.node_id())
     }
 
+    #[inline(always)]
     fn kind(&self) -> Option<NodeKind> {
         self.links().map(|links| links.kind)
     }
 
+    #[inline(always)]
     fn node(&self, id: NodeId) -> Self {
         handle(id)
     }
@@ -263,9 +271,12 @@ impl<'a> TShadowRoot for KsNode<'a> {
     fn style_data<'b>(&self) -> Option<&'b style::stylist::CascadeData> where Self: 'b { None }
 }
 
+#[inline]
 fn flat_parent_element(doc: &Document, id: NodeId) -> Option<NodeId> {
-    if let Some(&slot) = doc.assigned_slot.get(&id) {
-        return Some(slot);
+    if !doc.assigned_slot.is_empty() {
+        if let Some(&slot) = doc.assigned_slot.get(&id) {
+            return Some(slot);
+        }
     }
     let parent = doc.links(id)?.parent?;
     match doc.links(parent)?.kind {
@@ -284,6 +295,7 @@ pub struct TraversalChildren<'a> {
 impl<'a> Iterator for TraversalChildren<'a> {
     type Item = KsNode<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if let Some((nodes, index)) = &mut self.assigned {
             let id = *nodes.get(*index)?;
@@ -336,7 +348,11 @@ impl<'a> selectors::Element for KsNode<'a> {
         self.parent_node().is_some_and(|node| node.kind() == Some(NodeKind::ShadowRoot))
     }
     fn assigned_slot(&self) -> Option<Self> {
-        self.doc().assigned_slot.get(&self.node_id()).copied().map(|id| self.node(id))
+        let doc = self.doc();
+        if doc.assigned_slot.is_empty() {
+            return None;
+        }
+        doc.assigned_slot.get(&self.node_id()).copied().map(|id| self.node(id))
     }
     fn containing_shadow_host(&self) -> Option<Self> {
         TElement::containing_shadow(self).map(|root| TShadowRoot::host(&root))
@@ -781,12 +797,26 @@ pub fn resolve_styles(doc: &mut Document) {
 }
 
 /// Return the resolved computed style for `node`.
+#[inline]
 pub fn computed_style(doc: &Document, node: NodeId) -> Option<ServoArc<ComputedValues>> {
-    let _doc_guard = DocGuard::set(doc);
-    let node = handle(node);
-    node.as_element()?
-        .borrow_data()
-        .and_then(|data| data.styles.get_primary().cloned())
+    doc.element(node)?
+        .stylo_data
+        .borrow()
+        .styles
+        .get_primary()
+        .cloned()
+}
+
+/// Inspect the resolved computed style for `node` without cloning its `Arc`.
+#[inline]
+pub fn with_computed_style<R>(
+    doc: &Document,
+    node: NodeId,
+    f: impl FnOnce(&ComputedValues) -> R,
+) -> Option<R> {
+    let data = doc.element(node)?.stylo_data.borrow();
+    let style = data.styles.get_primary()?;
+    Some(f(style))
 }
 
 fn parse_selector_list(

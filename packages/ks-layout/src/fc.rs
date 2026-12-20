@@ -224,6 +224,13 @@ impl<'a> LayoutCtx<'a> {
 
     /// Helper predicate checking whether `box_id` establishes an inline-only container.
     pub fn has_only_inline_children(&self, box_id: BoxId) -> bool {
+        if self
+            .boxes
+            .get(box_id)
+            .is_some_and(crate::box_tree::BoxNode::is_inline_dom_direct)
+        {
+            return true;
+        }
         let mut saw_any = false;
         for child_id in self.boxes.children(box_id) {
             saw_any = true;

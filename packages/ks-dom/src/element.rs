@@ -4,12 +4,10 @@
 
 //! Compact element storage and attribute helpers.
 
-use std::cell::Cell;
 use std::mem::size_of;
 
 use markup5ever::{local_name, ns, LocalName, Namespace, Prefix};
 use rustc_hash::FxHashMap;
-use selectors::matching::ElementSelectorFlags;
 use servo_arc::Arc;
 use style::data::ElementDataWrapper;
 use style::properties::PropertyDeclarationBlock;
@@ -23,7 +21,7 @@ use crate::NodeId;
 const _: () = assert!(size_of::<NamespaceId>() == 1);
 const _: () = assert!(size_of::<AttrEntry>() <= 16);
 #[cfg(not(debug_assertions))]
-const _: () = assert!(size_of::<ElementData>() <= 80);
+const _: () = assert!(size_of::<ElementData>() <= 72);
 
 /// Compact element and attribute namespace identifier.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -286,7 +284,7 @@ pub struct RareElementData {
     pub replaced: Option<Box<ReplacedData>>,
 }
 
-/// Compact element node data (<= 64 B) backed by [`AttrPool`] and cold [`RareElementData`].
+/// Compact element node data (<= 72 B) backed by [`AttrPool`] and cold [`RareElementData`].
 pub struct ElementData {
     pub local_name: LocalName,
     pub id: Option<Atom>,
@@ -295,7 +293,6 @@ pub struct ElementData {
     pub rare: Option<Box<RareElementData>>,
     pub attr_start: u32,
     pub class_start: u32,
-    pub selector_flags: Cell<ElementSelectorFlags>,
     pub attr_len: u16,
     pub class_len: u16,
     pub ns: NamespaceId,
@@ -318,7 +315,6 @@ impl ElementData {
             rare,
             attr_start: 0,
             class_start: 0,
-            selector_flags: Cell::new(ElementSelectorFlags::empty()),
             attr_len: 0,
             class_len: 0,
             ns,

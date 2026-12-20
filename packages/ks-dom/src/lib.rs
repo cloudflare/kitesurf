@@ -757,11 +757,22 @@ impl Document {
     }
 
     /// Return the computed styles for `node`, if resolved.
+    #[inline]
     pub fn computed_style(
         &self,
         node: NodeId,
     ) -> Option<ServoArc<style::properties::ComputedValues>> {
         stylo_bridge::computed_style(self, node)
+    }
+
+    /// Inspect resolved computed styles for `node` without cloning its `Arc`.
+    #[inline]
+    pub fn with_computed_style<R>(
+        &self,
+        node: NodeId,
+        f: impl FnOnce(&style::properties::ComputedValues) -> R,
+    ) -> Option<R> {
+        stylo_bridge::with_computed_style(self, node, f)
     }
 
     /// Find the first element matching a CSS selector list under `scope`.

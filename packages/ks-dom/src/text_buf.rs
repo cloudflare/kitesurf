@@ -10,17 +10,17 @@ use std::num::NonZeroU32;
 
 use rustc_hash::{FxHashMap, FxHasher};
 
-/// Target byte budget for each text chunk.
+/// Target byte budget for each text chunk (fits in `u16` offset).
 pub const TEXT_CHUNK_BYTES: usize = 64 * 1024;
 
-const _: () = assert!(size_of::<TextSpan>() == 12);
+const _: () = assert!(size_of::<TextSpan>() == 8);
 const _: () = assert!(size_of::<InternedStr>() == 4);
 
-/// Location of a UTF-8 string inside a [`TextBuffer`].
+/// Compact 8-byte location of a UTF-8 string inside a [`TextBuffer`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextSpan {
-    pub chunk: u32,
-    pub offset: u32,
+    pub chunk: u16,
+    pub offset: u16,
     pub len: u32,
 }
 
@@ -108,19 +108,23 @@ impl TextBuffer {
 
     fn append_to_current_chunk(&mut self, text: &str) -> Option<TextSpan> {
         let chunk_index = self.chunks.len().checked_sub(1)?;
+        let chunk_u16 = u16::try_from(chunk_index).ok()?;
         let chunk = &mut self.chunks[chunk_index];
+        let offset = u16::try_from(chunk.len()).ok()?;
         if chunk.capacity() - chunk.len() < text.len() {
             return None;
         }
-        let offset = u32::try_from(chunk.len()).expect("text chunk offset exceeds u32");
         let len = u32::try_from(text.len()).expect("text length exceeds u32");
         chunk.push_str(text);
-        let chunk = u32::try_from(chunk_index).expect("text chunk index exceeds u32");
-        Some(TextSpan { chunk, offset, len })
+        Some(TextSpan {
+            chunk: chunk_u16,
+            offset,
+            len,
+        })
     }
 
     fn push_new_chunk(&mut self, text: &str) -> TextSpan {
-        let chunk = u32::try_from(self.chunks.len()).expect("text chunk index exceeds u32");
+        let chunk = u16::try_from(self.chunks.len()).expect("text chunk index exceeds u16");
         let len = u32::try_from(text.len()).expect("text length exceeds u32");
         let mut buffer = String::with_capacity(text.len().max(TEXT_CHUNK_BYTES));
         buffer.push_str(text);
@@ -153,7 +157,7 @@ impl TextBuffer {
         let total = (span.len as usize)
             .checked_add(extra.len())
             .expect("joined text length overflows usize");
-        let chunk = u32::try_from(self.chunks.len()).expect("text chunk index exceeds u32");
+        let chunk = u16::try_from(self.chunks.len()).expect("text chunk index exceeds u16");
         let len = u32::try_from(total).expect("joined text length exceeds u32");
         let mut buffer = String::with_capacity(total.max(TEXT_CHUNK_BYTES));
         buffer.push_str(self.get(span));

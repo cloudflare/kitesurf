@@ -166,7 +166,8 @@ pub struct FragmentTree {
     sticky_constraints: Vec<StickyConstraint>,
     grid_infos: Vec<DetailedGridInfo>,
     root: Option<FragmentId>,
-    node_to_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
+    node_first_fragment: FxHashMap<NodeId, FragmentId>,
+    node_extra_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
 }
 
 impl FragmentTree {
@@ -176,13 +177,26 @@ impl FragmentTree {
     pub fn clear(&mut self) {
         *self = Self::default();
     }
-    // Index every fragment under its DOM node so inline splits stay discoverable.
+    // Index every fragment under its DOM node; only allocate a list when a node splits.
     pub fn alloc_fragment(&mut self, fragment: Fragment) -> FragmentId {
         let node_id = fragment.node_id;
         let index = self.fragments.alloc(fragment);
         let id = FragmentId::from_index(index).expect("fragment arena exhausted");
         if let Some(node) = node_id {
-            self.node_to_fragments.entry(node).or_default().push(id);
+            match self.node_first_fragment.entry(node) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(id);
+                }
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    let first = *slot.get();
+                    let list = self.node_extra_fragments.entry(node).or_insert_with(|| {
+                        let mut v = SmallVec::new();
+                        v.push(first);
+                        v
+                    });
+                    list.push(id);
+                }
+            }
         }
         id
     }
@@ -270,9 +284,14 @@ impl FragmentTree {
         self.grid_infos.get(idx as usize)
     }
     pub fn fragments_for_node(&self, node: NodeId) -> &[FragmentId] {
-        self.node_to_fragments
+        if !self.node_extra_fragments.is_empty() {
+            if let Some(list) = self.node_extra_fragments.get(&node) {
+                return list.as_slice();
+            }
+        }
+        self.node_first_fragment
             .get(&node)
-            .map_or(&[], |ids| ids.as_slice())
+            .map_or(&[], std::slice::from_ref)
     }
     pub fn set_root(&mut self, id: FragmentId) {
         self.root = Some(id);
