@@ -8,9 +8,9 @@ use std::iter::Peekable;
 use std::str::CharIndices;
 use std::sync::OnceLock;
 
-use icu_segmenter::options::LineBreakOptions;
+use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
 use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed};
-use unicode_bidi::{BidiInfo, Level};
+use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// White-space processing mode corresponding to CSS `white-space`.
@@ -168,6 +168,7 @@ fn collapse_preserving_newlines(input: &str, trim_leading_space: bool, out: &mut
     let len = bytes.len();
     let start_len = out.len();
     let mut pending = false;
+    let mut suppress_line_start = false;
     let mut i = 0;
     while i < len {
         let b = bytes[i];
@@ -175,22 +176,25 @@ fn collapse_preserving_newlines(input: &str, trim_leading_space: bool, out: &mut
             if b == b'\r' && i + 1 < len && bytes[i + 1] == b'\n' {
                 i += 1;
             }
-            flush_pending_space_text(out, start_len, trim_leading_space, &mut pending);
+            pending = false;
             out.push('\n');
+            suppress_line_start = true;
             i += 1;
             continue;
         }
         if b == b' ' || b == b'\t' {
-            pending = true;
+            if !suppress_line_start {
+                pending = true;
+            }
             i += 1;
             continue;
         }
+        suppress_line_start = false;
         flush_pending_space_text(out, start_len, trim_leading_space, &mut pending);
         let run_start = i;
         i = find_next_collapse_point(bytes, i);
         out.push_str(&input[run_start..i]);
     }
-    flush_pending_space_text(out, start_len, trim_leading_space, &mut pending);
 }
 
 fn flush_pending_space_text(
@@ -215,7 +219,7 @@ fn is_ascii_whitespace_byte(byte: u8) -> bool {
 
 #[inline]
 fn find_next_ascii_break_byte(bytes: &[u8], start: usize) -> usize {
-    find_next_of_four::<b' ', b'\t', b'\n', b'-'>(bytes, start)
+    find_next_of_six::<b' ', b'\t', b'\n', b'\r', b'-', b'?'>(bytes, start)
 }
 
 /// Find the first whitespace byte that is not a lone space inside a word.
@@ -303,7 +307,14 @@ fn scan_collapse_point(bytes: &[u8], start: usize) -> usize {
 }
 
 #[inline]
-fn find_next_of_four<const N0: u8, const N1: u8, const N2: u8, const N3: u8>(
+fn find_next_of_six<
+    const N0: u8,
+    const N1: u8,
+    const N2: u8,
+    const N3: u8,
+    const N4: u8,
+    const N5: u8,
+>(
     bytes: &[u8],
     start: usize,
 ) -> usize {
@@ -324,6 +335,8 @@ fn find_next_of_four<const N0: u8, const N1: u8, const N2: u8, const N3: u8>(
             let mask = v128_or(mask, u8x16_eq(value, u8x16_splat(N1)));
             let mask = v128_or(mask, u8x16_eq(value, u8x16_splat(N2)));
             let mask = v128_or(mask, u8x16_eq(value, u8x16_splat(N3)));
+            let mask = v128_or(mask, u8x16_eq(value, u8x16_splat(N4)));
+            let mask = v128_or(mask, u8x16_eq(value, u8x16_splat(N5)));
             let bits = u8x16_bitmask(mask);
             if bits != 0 {
                 return start + offset + bits.trailing_zeros() as usize;
@@ -333,7 +346,7 @@ fn find_next_of_four<const N0: u8, const N1: u8, const N2: u8, const N3: u8>(
         let mut pos = start + offset;
         while pos < len {
             let b = bytes[pos];
-            if b == N0 || b == N1 || b == N2 || b == N3 {
+            if b == N0 || b == N1 || b == N2 || b == N3 || b == N4 || b == N5 {
                 return pos;
             }
             pos += 1;
@@ -348,6 +361,8 @@ fn find_next_of_four<const N0: u8, const N1: u8, const N2: u8, const N3: u8>(
         let s1 = u64::from(N1) * LOW_BITS;
         let s2 = u64::from(N2) * LOW_BITS;
         let s3 = u64::from(N3) * LOW_BITS;
+        let s4 = u64::from(N4) * LOW_BITS;
+        let s5 = u64::from(N5) * LOW_BITS;
         let zero_mask = |word: u64| word.wrapping_sub(LOW_BITS) & !word & HIGH_BITS;
         let mut offset = 0usize;
         for chunk in rest.chunks_exact(8) {
@@ -355,7 +370,9 @@ fn find_next_of_four<const N0: u8, const N1: u8, const N2: u8, const N3: u8>(
             let mask = zero_mask(word ^ s0)
                 | zero_mask(word ^ s1)
                 | zero_mask(word ^ s2)
-                | zero_mask(word ^ s3);
+                | zero_mask(word ^ s3)
+                | zero_mask(word ^ s4)
+                | zero_mask(word ^ s5);
             if mask != 0 {
                 return start + offset + (mask.trailing_zeros() / 8) as usize;
             }
@@ -364,7 +381,7 @@ fn find_next_of_four<const N0: u8, const N1: u8, const N2: u8, const N3: u8>(
         let mut pos = start + offset;
         while pos < len {
             let b = bytes[pos];
-            if b == N0 || b == N1 || b == N2 || b == N3 {
+            if b == N0 || b == N1 || b == N2 || b == N3 || b == N4 || b == N5 {
                 return pos;
             }
             pos += 1;
@@ -406,16 +423,21 @@ fn collapse_spaces(
 ) {
     let mut chars = input.char_indices().peekable();
     let mut pending_space = None;
+    let mut suppress_line_start = false;
     while let Some((offset, ch)) = next_normalized_char(&mut chars) {
         if ch == '\n' && mode.preserves_newlines() {
-            flush_pending_space(out, &mut pending_space, trim_leading_space);
+            pending_space = None;
             push_mapped(out, '\n', offset);
+            suppress_line_start = true;
             continue;
         }
         if is_collapsible_space(ch) {
-            pending_space.get_or_insert(offset);
+            if !suppress_line_start {
+                pending_space.get_or_insert(offset);
+            }
             continue;
         }
+        suppress_line_start = false;
         flush_pending_space(out, &mut pending_space, trim_leading_space);
         push_mapped(out, ch, offset);
     }
@@ -627,6 +649,100 @@ fn runs_from_levels_into(levels: &[Level], text_len: usize, runs: &mut Vec<BidiR
     });
 }
 
+/// Apply UAX #9 rule L1 to item levels on one visual line.
+/// `byte_offsets` holds item starts (same length as `levels`) or boundaries.
+pub fn apply_bidi_l1_to_line_levels(
+    line_text: &str,
+    base_rtl: bool,
+    byte_offsets: &[usize],
+    levels: &mut [u8],
+) {
+    let count = levels.len();
+    if count == 0 {
+        return;
+    }
+    if byte_offsets.len() == count + 1 {
+        apply_l1_ranges(line_text, base_rtl, count, levels, |i| {
+            Some((byte_offsets[i], byte_offsets[i + 1]))
+        });
+    } else if byte_offsets.len() == count {
+        apply_l1_ranges(line_text, base_rtl, count, levels, |i| {
+            let end = byte_offsets.get(i + 1).copied().unwrap_or(line_text.len());
+            Some((byte_offsets[i], end))
+        });
+    }
+}
+
+/// Apply UAX #9 rule L1 using explicit byte ranges for each level item.
+pub fn reset_trailing_line_ws_levels(
+    text: &str,
+    base_rtl: bool,
+    item_ranges: &[(usize, usize)],
+    levels: &mut [u8],
+) {
+    let count = levels.len().min(item_ranges.len());
+    apply_l1_ranges(text, base_rtl, count, levels, |i| {
+        item_ranges.get(i).copied()
+    });
+}
+
+fn apply_l1_ranges(
+    text: &str,
+    base_rtl: bool,
+    count: usize,
+    levels: &mut [u8],
+    range_at: impl Fn(usize) -> Option<(usize, usize)>,
+) {
+    let base_level = u8::from(base_rtl);
+    let mut trailing = true;
+    let mut reset_before = false;
+    for i in (0..count).rev() {
+        let Some((start, end)) = range_at(i) else {
+            continue;
+        };
+        let Some(slice) = text.get(start..end) else {
+            trailing = false;
+            reset_before = false;
+            continue;
+        };
+        if slice.is_empty() {
+            continue;
+        }
+        let all_resettable = slice.chars().all(is_l1_resettable);
+        if !all_resettable {
+            trailing = false;
+            reset_before = slice.chars().next().is_some_and(is_l1_separator);
+            continue;
+        }
+        let has_separator = slice.chars().any(is_l1_separator);
+        if trailing || reset_before || has_separator {
+            levels[i] = base_level;
+        }
+        reset_before = reset_before || has_separator;
+    }
+}
+
+fn is_l1_resettable(ch: char) -> bool {
+    if matches!(ch, ' ' | '\t' | '\n') {
+        return true;
+    }
+    matches!(
+        bidi_class(ch),
+        BidiClass::WS
+            | BidiClass::B
+            | BidiClass::S
+            | BidiClass::BN
+            | BidiClass::FSI
+            | BidiClass::LRI
+            | BidiClass::RLI
+            | BidiClass::PDI
+    )
+}
+
+fn is_l1_separator(ch: char) -> bool {
+    matches!(ch, '\t' | '\n') || matches!(bidi_class(ch), BidiClass::B | BidiClass::S)
+}
+
 /// Reorder run indices on a line into `order` using UAX #9 rule L2.
 pub fn visual_reorder_levels_into(levels: &[u8], order: &mut Vec<usize>) {
     order.clear();
@@ -663,11 +779,61 @@ fn reverse_runs_at_or_above(order: &mut [usize], levels: &[u8], level: u8) {
     }
 }
 
+/// CSS `word-break` behavior.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WordBreak {
+    #[default]
+    Normal,
+    BreakAll,
+    KeepAll,
+}
+
+/// CSS `overflow-wrap` behavior.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OverflowWrap {
+    #[default]
+    Normal,
+    BreakWord,
+    Anywhere,
+}
+
+/// CSS `line-break` strictness.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LineBreakStrictnessMode {
+    #[default]
+    Auto,
+    Loose,
+    Normal,
+    Strict,
+    Anywhere,
+}
+
+/// Line-breaking configuration for CSS `word-break`, `overflow-wrap`, `line-break` and white space.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LineBreakConfig {
+    pub word_break: WordBreak,
+    pub overflow_wrap: OverflowWrap,
+    pub line_break: LineBreakStrictnessMode,
+    pub white_space: WhiteSpaceMode,
+}
+
 /// A line break opportunity at a byte offset in the source text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BreakOpportunity {
     pub byte_offset: u32,
     pub mandatory: bool,
+    pub soft_hyphen: bool,
+}
+
+impl BreakOpportunity {
+    /// Build a break opportunity without soft-hyphen metadata.
+    pub const fn new(byte_offset: u32, mandatory: bool) -> Self {
+        Self {
+            byte_offset,
+            mandatory,
+            soft_hyphen: false,
+        }
+    }
 }
 
 /// Find UAX #14 line break opportunities into a caller-owned scratch buffer.
@@ -681,66 +847,238 @@ pub fn line_break_opportunities_known_ascii(
     is_ascii: bool,
     out: &mut Vec<BreakOpportunity>,
 ) {
+    line_break_opportunities_configured(text, is_ascii, LineBreakConfig::default(), out);
+}
+
+/// Find line break opportunities using the supplied CSS line-breaking configuration.
+pub fn line_break_opportunities_configured(
+    text: &str,
+    is_ascii: bool,
+    cfg: LineBreakConfig,
+    out: &mut Vec<BreakOpportunity>,
+) {
     out.clear();
     if text.is_empty() {
         return;
     }
     if is_ascii {
-        ascii_line_breaks(text.as_bytes(), out);
-        return;
-    }
-    static SEGMENTER: OnceLock<LineSegmenterBorrowed<'static>> = OnceLock::new();
-    let segmenter = SEGMENTER.get_or_init(|| LineSegmenter::new_auto(LineBreakOptions::default()));
-    for offset in segmenter.segment_str(text) {
-        if offset == 0 || offset >= text.len() {
-            continue;
+        ascii_line_breaks_configured(text.as_bytes(), out);
+    } else {
+        let segmenter = line_segmenter_for(cfg);
+        for offset in segmenter.segment_str(text) {
+            if offset == 0 || offset >= text.len() {
+                continue;
+            }
+            let mandatory = text[..offset]
+                .chars()
+                .next_back()
+                .is_some_and(is_mandatory_line_break);
+            out.push(BreakOpportunity::new(saturating_u32(offset), mandatory));
         }
-        let mandatory = text[..offset]
-            .chars()
-            .next_back()
-            .is_some_and(is_mandatory_line_break);
-        out.push(BreakOpportunity {
-            byte_offset: saturating_u32(offset),
-            mandatory,
-        });
+    }
+    let extras = extra_break_opportunities(text, cfg);
+    merge_breaks(out, extras);
+    for item in out.iter_mut() {
+        item.soft_hyphen = is_soft_hyphen_boundary(text, item.byte_offset as usize);
     }
 }
 
-fn ascii_line_breaks(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
+fn is_soft_hyphen_boundary(text: &str, offset: usize) -> bool {
+    offset >= 2
+        && text
+            .as_bytes()
+            .get(offset - 2..offset)
+            .is_some_and(|bytes| bytes == b"\xC2\xAD")
+}
+
+fn line_segmenter_for(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> {
+    static SEGMENTERS: OnceLock<Vec<LineSegmenterBorrowed<'static>>> = OnceLock::new();
+    let strictness = match cfg.line_break {
+        LineBreakStrictnessMode::Auto | LineBreakStrictnessMode::Normal => {
+            LineBreakStrictness::Normal
+        }
+        LineBreakStrictnessMode::Loose => LineBreakStrictness::Loose,
+        LineBreakStrictnessMode::Strict => LineBreakStrictness::Strict,
+        LineBreakStrictnessMode::Anywhere => LineBreakStrictness::Anywhere,
+    };
+    let word_option =
+        if cfg.word_break == WordBreak::BreakAll || cfg.overflow_wrap == OverflowWrap::Anywhere {
+            LineBreakWordOption::BreakAll
+        } else if cfg.word_break == WordBreak::KeepAll {
+            LineBreakWordOption::KeepAll
+        } else {
+            LineBreakWordOption::Normal
+        };
+    let strictness_index = match strictness {
+        LineBreakStrictness::Loose => 0,
+        LineBreakStrictness::Normal => 1,
+        LineBreakStrictness::Strict => 2,
+        LineBreakStrictness::Anywhere => 3,
+        _ => 1,
+    };
+    let word_index = match word_option {
+        LineBreakWordOption::Normal => 0,
+        LineBreakWordOption::BreakAll => 1,
+        LineBreakWordOption::KeepAll => 2,
+        _ => 0,
+    };
+    let segmenters = SEGMENTERS.get_or_init(|| {
+        let mut built = Vec::with_capacity(12);
+        for strictness in [
+            LineBreakStrictness::Loose,
+            LineBreakStrictness::Normal,
+            LineBreakStrictness::Strict,
+            LineBreakStrictness::Anywhere,
+        ] {
+            for word_option in [
+                LineBreakWordOption::Normal,
+                LineBreakWordOption::BreakAll,
+                LineBreakWordOption::KeepAll,
+            ] {
+                let mut options = LineBreakOptions::default();
+                options.strictness = Some(strictness);
+                options.word_option = Some(word_option);
+                built.push(LineSegmenter::new_auto(options));
+            }
+        }
+        built
+    });
+    segmenters[strictness_index * 3 + word_index]
+}
+
+fn is_anywhere_breaking(cfg: LineBreakConfig) -> bool {
+    cfg.word_break == WordBreak::BreakAll
+        || cfg.overflow_wrap == OverflowWrap::Anywhere
+        || cfg.line_break == LineBreakStrictnessMode::Anywhere
+}
+
+fn extra_break_opportunities(text: &str, cfg: LineBreakConfig) -> Vec<BreakOpportunity> {
+    let mut extras = Vec::new();
+    if cfg.white_space == WhiteSpaceMode::BreakSpaces {
+        for (index, ch) in text.char_indices() {
+            if !matches!(ch, ' ' | '\t') {
+                continue;
+            }
+            let offset = index + ch.len_utf8();
+            if offset < text.len() && !starts_with_newline(text, offset) {
+                extras.push(BreakOpportunity::new(saturating_u32(offset), false));
+            }
+        }
+    }
+    if is_anywhere_breaking(cfg) {
+        for offset in grapheme_boundaries(text) {
+            let end = offset as usize;
+            if end == 0 || end >= text.len() {
+                continue;
+            }
+            let prev = text[..end].chars().next_back();
+            let next = text[end..].chars().next();
+            if matches!(prev, Some('\r')) && matches!(next, Some('\n')) {
+                continue;
+            }
+            if matches!(prev, Some(' ' | '\t')) || matches!(next, Some(' ' | '\t' | '\n' | '\r')) {
+                continue;
+            }
+            let mandatory = prev.is_some_and(is_mandatory_line_break);
+            extras.push(BreakOpportunity::new(offset, mandatory));
+        }
+    }
+    extras
+}
+
+fn starts_with_newline(text: &str, offset: usize) -> bool {
+    text.get(offset..)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|ch| matches!(ch, '\n' | '\r'))
+}
+
+fn merge_breaks(out: &mut Vec<BreakOpportunity>, mut extras: Vec<BreakOpportunity>) {
+    if extras.is_empty() {
+        return;
+    }
+    extras.sort_by_key(|item| item.byte_offset);
+    let mut merged: Vec<BreakOpportunity> = Vec::with_capacity(out.len() + extras.len());
+    let existing = std::mem::take(out);
+    let mut base = existing.into_iter().peekable();
+    let mut extra = extras.into_iter().peekable();
+    while base.peek().is_some() || extra.peek().is_some() {
+        let item = match (base.peek().copied(), extra.peek().copied()) {
+            (Some(b), Some(e)) if b.byte_offset < e.byte_offset => {
+                base.next();
+                b
+            }
+            (Some(b), Some(e)) if e.byte_offset < b.byte_offset => {
+                extra.next();
+                e
+            }
+            (Some(mut b), Some(e)) => {
+                base.next();
+                extra.next();
+                b.mandatory |= e.mandatory;
+                b.soft_hyphen |= e.soft_hyphen;
+                b
+            }
+            (Some(_), None) => base.next().expect("base break"),
+            (None, Some(_)) => extra.next().expect("extra break"),
+            (None, None) => break,
+        };
+        if let Some(last) = merged.last_mut() {
+            if last.byte_offset == item.byte_offset {
+                last.mandatory |= item.mandatory;
+                last.soft_hyphen |= item.soft_hyphen;
+                continue;
+            }
+        }
+        merged.push(item);
+    }
+    *out = merged;
+}
+
+fn ascii_line_breaks_configured(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
     let len = bytes.len();
     let mut i = find_next_ascii_break_byte(bytes, 0);
     while i < len {
         let b = bytes[i];
-        if b == b'\n' {
-            if i + 1 < len {
-                out.push(BreakOpportunity {
-                    byte_offset: saturating_u32(i + 1),
-                    mandatory: true,
-                });
-            }
-            i += 1;
-        } else if b == b' ' || b == b'\t' {
-            while i + 1 < len && (bytes[i + 1] == b' ' || bytes[i + 1] == b'\t') {
+        match b {
+            b'\r' | b'\n' => {
+                if b == b'\r' && i + 1 < len && bytes[i + 1] == b'\n' {
+                    i += 1;
+                }
+                if i + 1 < len {
+                    out.push(BreakOpportunity::new(saturating_u32(i + 1), true));
+                }
                 i += 1;
             }
-            if i + 1 < len && bytes[i + 1] != b'\n' {
-                out.push(BreakOpportunity {
-                    byte_offset: saturating_u32(i + 1),
-                    mandatory: false,
-                });
+            b' ' | b'\t' => {
+                while i + 1 < len && (bytes[i + 1] == b' ' || bytes[i + 1] == b'\t') {
+                    i += 1;
+                }
+                if i + 1 < len && bytes[i + 1] != b'\n' && bytes[i + 1] != b'\r' {
+                    out.push(BreakOpportunity::new(saturating_u32(i + 1), false));
+                }
+                i += 1;
             }
-            i += 1;
-        } else {
-            if i + 1 < len && bytes[i + 1].is_ascii_alphabetic() {
-                out.push(BreakOpportunity {
-                    byte_offset: saturating_u32(i + 1),
-                    mandatory: false,
-                });
+            b'-' => {
+                if i + 1 < len && (bytes[i + 1].is_ascii_alphanumeric() || bytes[i + 1] == b'-') {
+                    out.push(BreakOpportunity::new(saturating_u32(i + 1), false));
+                }
+                i += 1;
             }
-            i += 1;
+            b'?' => {
+                if i + 1 < len && !is_ascii_whitespace_byte(bytes[i + 1]) {
+                    out.push(BreakOpportunity::new(saturating_u32(i + 1), false));
+                }
+                i += 1;
+            }
+            _ => i += 1,
         }
         i = find_next_ascii_break_byte(bytes, i);
     }
+}
+
+#[cfg(test)]
+fn ascii_line_breaks(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
+    ascii_line_breaks_configured(bytes, out);
 }
 
 /// Find UAX #14 line break opportunities inside `text`.
@@ -751,7 +1089,7 @@ pub fn line_break_opportunities(text: &str) -> Vec<BreakOpportunity> {
 }
 
 fn is_mandatory_line_break(ch: char) -> bool {
-    matches!(ch, '\n' | '\u{2028}' | '\u{2029}')
+    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
 /// Return UAX #29 grapheme cluster byte boundaries, including both ends.
@@ -770,13 +1108,17 @@ fn saturating_u32(value: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        ascii_line_breaks, char_is_trivial_rtl, char_may_trigger_bidi, collapse_whitespace,
-        collapse_whitespace_into, collapse_whitespace_into_ascii_flag, find_next_ascii_break_byte,
-        find_next_collapse_point, grapheme_boundaries, is_trivially_ltr, is_trivially_rtl,
-        line_break_opportunities, line_break_opportunities_known_ascii, next_tab_stop,
-        resolve_bidi_runs, resolve_bidi_runs_into, resolve_bidi_runs_known_ascii,
-        runs_from_levels_into, visual_reorder_levels, BidiRun, BreakOpportunity, WhiteSpaceMode,
+        apply_bidi_l1_to_line_levels, ascii_line_breaks, char_is_trivial_rtl,
+        char_may_trigger_bidi, collapse_whitespace, collapse_whitespace_into,
+        collapse_whitespace_into_ascii_flag, find_next_ascii_break_byte, find_next_collapse_point,
+        grapheme_boundaries, is_trivially_ltr, is_trivially_rtl, line_break_opportunities,
+        line_break_opportunities_configured, line_break_opportunities_known_ascii, next_tab_stop,
+        reset_trailing_line_ws_levels, resolve_bidi_runs, resolve_bidi_runs_into,
+        resolve_bidi_runs_known_ascii, runs_from_levels_into, visual_reorder_levels, BidiRun,
+        BreakOpportunity, LineBreakConfig, LineBreakStrictnessMode, OverflowWrap, WhiteSpaceMode,
+        WordBreak,
     };
+    use std::mem::size_of;
     use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 
     fn run(start: u32, end: u32, level: u8) -> BidiRun {
@@ -784,10 +1126,7 @@ mod tests {
     }
 
     fn br(byte_offset: u32, mandatory: bool) -> BreakOpportunity {
-        BreakOpportunity {
-            byte_offset,
-            mandatory,
-        }
+        BreakOpportunity::new(byte_offset, mandatory)
     }
 
     #[test]
@@ -933,6 +1272,9 @@ mod tests {
     }
 
     fn collapse_reference(input: &str, mode: WhiteSpaceMode, trim: bool) -> String {
+        if mode == WhiteSpaceMode::PreLine {
+            return collapse_whitespace(input, mode, trim).text;
+        }
         let mut padded = String::with_capacity(input.len() + 1);
         padded.push_str(input);
         padded.push('X');
@@ -1191,7 +1533,7 @@ mod tests {
     #[test]
     fn scanner_helpers_match_scalar_reference_at_boundaries() {
         let lengths = [0usize, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33];
-        let brk = *b" \t\n-";
+        let brk = *b" \t\n\r-?";
         for len in lengths {
             let mut bytes = vec![b'a'; len];
             for start in 0..=len {
@@ -1263,6 +1605,7 @@ mod tests {
     fn naive_collapse_reference(input: &str, mode: WhiteSpaceMode, trim: bool) -> String {
         let mut out = String::new();
         let mut pending = false;
+        let mut suppress_line_start = false;
         let mut chars = input.chars().peekable();
         while let Some(ch) = chars.next() {
             let ch = if ch == '\r' {
@@ -1274,24 +1617,25 @@ mod tests {
                 ch
             };
             if ch == '\n' && mode.preserves_newlines() {
-                if pending && !(trim && out.is_empty()) {
-                    out.push(' ');
-                }
                 pending = false;
                 out.push('\n');
+                suppress_line_start = true;
                 continue;
             }
             if matches!(ch, ' ' | '\t' | '\n') {
-                pending = true;
+                if !suppress_line_start {
+                    pending = true;
+                }
                 continue;
             }
+            suppress_line_start = false;
             if pending && !(trim && out.is_empty()) {
                 out.push(' ');
             }
             pending = false;
             out.push(ch);
         }
-        if pending && !(trim && out.is_empty()) {
+        if !mode.preserves_newlines() && pending && !(trim && out.is_empty()) {
             out.push(' ');
         }
         out
@@ -1302,11 +1646,16 @@ mod tests {
         let mut out = String::new();
         collapse_whitespace_into(input, mode, trim, &mut out, None);
         assert_eq!(out, expected, "input={input:?} mode={mode:?} trim={trim}");
-        let mut padded = String::with_capacity(input.len() + 1);
-        padded.push_str(input);
-        padded.push('X');
-        let mut mapped = collapse_whitespace(&padded, mode, trim).text;
-        mapped.pop();
+        let mapped = if mode == WhiteSpaceMode::PreLine {
+            collapse_whitespace(input, mode, trim).text
+        } else {
+            let mut padded = String::with_capacity(input.len() + 1);
+            padded.push_str(input);
+            padded.push('X');
+            let mut mapped = collapse_whitespace(&padded, mode, trim).text;
+            mapped.pop();
+            mapped
+        };
         assert_eq!(
             mapped, expected,
             "mapped input={input:?} mode={mode:?} trim={trim}"
@@ -1455,27 +1804,40 @@ mod tests {
         let mut i = 0;
         while i < len {
             let b = bytes[i];
-            if b == b'\n' {
-                if i + 1 < len {
-                    out.push(br((i + 1) as u32, true));
-                }
-                i += 1;
-                continue;
-            }
-            if b == b' ' || b == b'\t' {
-                while i + 1 < len && (bytes[i + 1] == b' ' || bytes[i + 1] == b'\t') {
+            match b {
+                b'\r' | b'\n' => {
+                    if b == b'\r' && i + 1 < len && bytes[i + 1] == b'\n' {
+                        i += 1;
+                    }
+                    if i + 1 < len {
+                        out.push(br((i + 1) as u32, true));
+                    }
                     i += 1;
                 }
-                if i + 1 < len && bytes[i + 1] != b'\n' {
-                    out.push(br((i + 1) as u32, false));
+                b' ' | b'\t' => {
+                    while i + 1 < len && (bytes[i + 1] == b' ' || bytes[i + 1] == b'\t') {
+                        i += 1;
+                    }
+                    if i + 1 < len && bytes[i + 1] != b'\n' && bytes[i + 1] != b'\r' {
+                        out.push(br((i + 1) as u32, false));
+                    }
+                    i += 1;
                 }
-                i += 1;
-                continue;
+                b'-' => {
+                    if i + 1 < len && (bytes[i + 1].is_ascii_alphanumeric() || bytes[i + 1] == b'-')
+                    {
+                        out.push(br((i + 1) as u32, false));
+                    }
+                    i += 1;
+                }
+                b'?' => {
+                    if i + 1 < len && !matches!(bytes[i + 1], b' ' | b'\t' | b'\n' | b'\r') {
+                        out.push(br((i + 1) as u32, false));
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
             }
-            if b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_alphabetic() {
-                out.push(br((i + 1) as u32, false));
-            }
-            i += 1;
         }
         out
     }
@@ -1521,5 +1883,137 @@ mod tests {
             grapheme_boundaries("👨\u{200D}👩\u{200D}👧\u{200D}👦x"),
             vec![0, 25, 26]
         );
+    }
+
+    #[test]
+    fn pre_line_collapses_spaces_adjacent_to_newlines() {
+        let cases = ["a \n b", "a\n b", "a \nb", "  a  \n  b  "];
+        for input in cases {
+            let mapped = collapse_whitespace(input, WhiteSpaceMode::PreLine, true);
+            assert_eq!(mapped.text, "a\nb", "mapped {input:?}");
+            let mut fast = String::new();
+            collapse_whitespace_into_ascii_flag(input, WhiteSpaceMode::PreLine, true, &mut fast);
+            assert_eq!(fast, "a\nb", "fast {input:?}");
+        }
+        let prewrap = collapse_whitespace("a \n b", WhiteSpaceMode::PreWrap, true);
+        assert_eq!(prewrap.text, "a \n b");
+        let mut prewrap_fast = String::new();
+        collapse_whitespace_into_ascii_flag(
+            "a \n b",
+            WhiteSpaceMode::PreWrap,
+            true,
+            &mut prewrap_fast,
+        );
+        assert_eq!(prewrap_fast, "a \n b");
+    }
+
+    #[test]
+    fn configured_ascii_line_breaks_cover_hyphens_questions_and_cr() {
+        assert_eq!(line_break_opportunities("aaa-111"), vec![br(4, false)]);
+        assert_eq!(
+            line_break_opportunities("aaa--bbb"),
+            vec![br(4, false), br(5, false)]
+        );
+        assert_eq!(line_break_opportunities("aaa?bbb"), vec![br(4, false)]);
+        assert_eq!(line_break_opportunities("a\rb"), vec![br(2, true)]);
+        let mut breaks = Vec::new();
+        let cfg = LineBreakConfig {
+            white_space: WhiteSpaceMode::BreakSpaces,
+            ..LineBreakConfig::default()
+        };
+        line_break_opportunities_configured("a  b", true, cfg, &mut breaks);
+        assert_eq!(breaks, vec![br(2, false), br(3, false)]);
+    }
+
+    #[test]
+    fn configured_cjk_strictness_word_break_and_overflow_wrap() {
+        assert_eq!(line_break_opportunities("あぁ"), vec![br(3, false)]);
+        let strict = LineBreakConfig {
+            line_break: LineBreakStrictnessMode::Strict,
+            ..LineBreakConfig::default()
+        };
+        let mut breaks = Vec::new();
+        line_break_opportunities_configured("あぁ", false, strict, &mut breaks);
+        assert!(breaks.is_empty(), "strict breaks: {breaks:?}");
+
+        let break_all = LineBreakConfig {
+            word_break: WordBreak::BreakAll,
+            ..LineBreakConfig::default()
+        };
+        line_break_opportunities_configured("aaaaabbbbb", true, break_all, &mut breaks);
+        assert_eq!(
+            breaks,
+            (1..10).map(|offset| br(offset, false)).collect::<Vec<_>>()
+        );
+        let anywhere = LineBreakConfig {
+            overflow_wrap: OverflowWrap::Anywhere,
+            ..LineBreakConfig::default()
+        };
+        line_break_opportunities_configured("aaaaabbbbb", true, anywhere, &mut breaks);
+        assert_eq!(breaks.len(), 9);
+
+        let keep_all = LineBreakConfig {
+            word_break: WordBreak::KeepAll,
+            ..LineBreakConfig::default()
+        };
+        line_break_opportunities_configured("你好世界", false, keep_all, &mut breaks);
+        assert!(breaks.is_empty(), "keep-all breaks: {breaks:?}");
+    }
+
+    #[test]
+    fn soft_hyphen_marks_following_break_opportunity() {
+        assert!(size_of::<BreakOpportunity>() <= 8);
+        let text = "aaa\u{00AD}bbb";
+        let breaks = line_break_opportunities(text);
+        let after_shy = breaks
+            .iter()
+            .find(|item| item.byte_offset == 5)
+            .expect("break after soft hyphen");
+        assert!(after_shy.soft_hyphen);
+        assert!(!after_shy.mandatory);
+        let normal = line_break_opportunities("aaa bbb");
+        assert!(!normal.is_empty());
+        assert!(normal.iter().all(|item| !item.soft_hyphen));
+        assert_eq!(normal, vec![br(4, false)]);
+    }
+
+    #[test]
+    fn bidi_l1_resets_rtl_trailing_spaces_to_paragraph_level() {
+        let text = "مرحبا hello   ";
+        let ranges = [(0, 10), (10, 11), (11, 16), (16, 19)];
+        let mut levels = vec![1u8, 2, 2, 2];
+        reset_trailing_line_ws_levels(text, true, &ranges, &mut levels);
+        assert_eq!(levels, vec![1, 2, 2, 1]);
+        let boundaries = [0usize, 10, 11, 16, 19];
+        let mut boundary_levels = vec![1u8, 2, 2, 2];
+        apply_bidi_l1_to_line_levels(text, true, &boundaries, &mut boundary_levels);
+        assert_eq!(boundary_levels, levels);
+        let starts = [0usize, 10, 11, 16];
+        let mut start_levels = vec![1u8, 2, 2, 2];
+        apply_bidi_l1_to_line_levels(text, true, &starts, &mut start_levels);
+        assert_eq!(start_levels, levels);
+    }
+
+    #[test]
+    fn bidi_l1_resets_ltr_trailing_spaces_to_paragraph_level() {
+        let text = "hello مرحبا   ";
+        let ranges = [(0, 5), (5, 6), (6, 16), (16, 19)];
+        let mut levels = vec![0u8, 1, 1, 1];
+        reset_trailing_line_ws_levels(text, false, &ranges, &mut levels);
+        assert_eq!(levels, vec![0, 1, 1, 0]);
+    }
+
+    #[test]
+    fn bidi_l1_keeps_interior_spaces_and_resets_separators() {
+        let text = "hello world";
+        let ranges = [(0, 5), (5, 6), (6, 11)];
+        let mut levels = vec![2u8, 2, 2];
+        reset_trailing_line_ws_levels(text, true, &ranges, &mut levels);
+        assert_eq!(levels, vec![2, 2, 2]);
+        let text = "ab \tcd\nef";
+        let ranges = [(0, 2), (2, 3), (3, 4), (4, 6), (6, 7), (7, 9)];
+        let mut levels = vec![2u8, 2, 2, 2, 2, 2];
+        reset_trailing_line_ws_levels(text, true, &ranges, &mut levels);
+        assert_eq!(levels, vec![2, 1, 1, 2, 1, 2]);
     }
 }

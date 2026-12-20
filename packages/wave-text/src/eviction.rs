@@ -112,8 +112,8 @@ impl ReplayState {
         self.line_open = false;
     }
 
-    fn finish(mut self, line_height: f32, trailing_mandatory: bool) -> ReplayedLines {
-        if self.line_open || trailing_mandatory {
+    fn finish(mut self, line_height: f32) -> ReplayedLines {
+        if self.line_open {
             self.finish_line();
         }
         ReplayedLines {
@@ -135,8 +135,7 @@ fn replay_segments(
     for segment in segments {
         state.push(segment, max_width);
     }
-    let trailing_mandatory = segments.last().is_some_and(|last| last.mandatory_after);
-    state.finish(line_height, trailing_mandatory)
+    state.finish(line_height)
 }
 
 /// Fingerprints segment boundaries and flags so stale summaries invalidate.
@@ -193,8 +192,10 @@ impl SummarizedInline {
         let (line_count, max_content) =
             summary_extents(segments, first_line_indent, line_height, text_len);
         let mut min_content = 0.0_f32;
-        for segment in segments {
-            min_content = min_content.max((segment.width - segment.trailing_ws_width).max(0.0));
+        for (index, segment) in segments.iter().enumerate() {
+            let indent = if index == 0 { first_line_indent } else { 0.0 };
+            min_content =
+                min_content.max((indent + segment.width - segment.trailing_ws_width).max(0.0));
         }
         let baseline_offset = ascent + (line_height - (ascent + descent)) * 0.5;
         let single_line =
@@ -423,7 +424,7 @@ mod tests {
     #[test]
     fn summary_replays_lines_at_every_width() {
         let summary = fixture_summary();
-        assert_eq!(summary.summary.min_content, 50.0);
+        assert_eq!(summary.summary.min_content, 70.0);
         assert_eq!(summary.summary.max_content, 180.0);
         assert_eq!(summary.summary.baseline_offset, 17.0);
         assert_eq!(summary.summary.line_count, 2);
@@ -442,6 +443,35 @@ mod tests {
             };
             assert_replay(&summary, max_width, expected);
         }
+    }
+
+    #[test]
+    fn trailing_mandatory_segment_does_not_double_count_lines() {
+        let segments = [word(0, 2, 10.0, 0.0, true)];
+        let summary =
+            SummarizedInline::build_summary(&segments, 0.0, LINE_HEIGHT, ASCENT, DESCENT, 2, false)
+                .expect("segments summarize");
+        assert_eq!(summary.summary.line_count, 1);
+        let replayed = summary.replay_line_breaks(f32::INFINITY);
+        assert_eq!(replayed.line_count, 1);
+        assert_eq!(replayed.total_height, LINE_HEIGHT);
+        assert_eq!(replayed.max_line_width, 10.0);
+    }
+
+    #[test]
+    fn first_line_indent_counts_toward_min_content() {
+        let segments = [word(0, 4, 60.0, 10.0, false)];
+        let summary = SummarizedInline::build_summary(
+            &segments,
+            INDENT,
+            LINE_HEIGHT,
+            ASCENT,
+            DESCENT,
+            4,
+            false,
+        )
+        .expect("segments summarize");
+        assert_eq!(summary.summary.min_content, 70.0);
     }
 
     #[test]

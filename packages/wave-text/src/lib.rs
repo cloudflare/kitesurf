@@ -20,6 +20,7 @@ use shape::Shaper;
 const _: () = assert!(size_of::<TextRunId>() == 4);
 const _: () = assert!(size_of::<Option<TextRunId>>() == 4);
 const _: () = assert!(size_of::<BreakSummary>() <= 48);
+const _: () = assert!(size_of::<bidi_segment::BreakOpportunity>() <= 8);
 
 /// Identifier of a shaped text run.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -116,7 +117,7 @@ impl TextContext {
 
 #[cfg(test)]
 mod tests {
-    use super::{BreakSummary, EvictionPolicy, TextContext, TextRunId};
+    use super::{bidi_segment::BreakOpportunity, BreakSummary, EvictionPolicy, TextContext, TextRunId};
     use std::mem::size_of;
 
     #[test]
@@ -124,6 +125,7 @@ mod tests {
         assert_eq!(size_of::<TextRunId>(), 4);
         assert_eq!(size_of::<Option<TextRunId>>(), 4);
         assert!(size_of::<BreakSummary>() <= 48);
+        assert!(size_of::<BreakOpportunity>() <= 8);
     }
 
     #[test]

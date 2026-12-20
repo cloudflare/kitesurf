@@ -14,7 +14,7 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::metrics::Metrics;
 use skrifa::raw::ReadError;
 use skrifa::string::StringId;
-use skrifa::{FontRef, MetadataProvider};
+use skrifa::{FontRef, MetadataProvider, Tag};
 
 const _: () = assert!(size_of::<FontId>() == 4);
 const _: () = assert!(size_of::<Option<FontId>>() == 4);
@@ -22,6 +22,7 @@ const _: () = assert!(size_of::<Option<FontId>>() == 4);
 const DEFAULT_OBLIQUE_DEG: f32 = 14.0;
 const OBLIQUE_THRESHOLD_DEG: f32 = 14.0;
 const MAX_OBLIQUE_DEG: f32 = 90.0;
+const STRETCH_TIER_SCALE: f32 = 1_000.0;
 const STYLE_TIER_SCALE: f32 = 1_000.0;
 const WEIGHT_TIER_SCALE: f32 = 10_000.0;
 const FALLBACK_UNITS_PER_EM: u16 = 1000;
@@ -83,6 +84,25 @@ impl UnicodeRange {
         let code = ch as u32;
         self.start <= code && code <= self.end
     }
+}
+
+/// `@font-face` descriptor overrides applied while registering font bytes.
+#[derive(Clone, Debug, Default)]
+pub struct FontFaceDescriptors {
+    pub family: Option<String>,
+    pub weight_min: Option<f32>,
+    pub weight_max: Option<f32>,
+    pub style: Option<FontStyle>,
+    pub stretch: Option<f32>,
+    pub unicode_ranges: Vec<UnicodeRange>,
+}
+
+/// Resolved face id plus CSS font synthesis flags.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedFont {
+    pub id: FontId,
+    pub synthetic_bold: bool,
+    pub synthetic_oblique: bool,
 }
 
 /// Font metrics scaled to pixels for one requested font size.
@@ -150,8 +170,10 @@ pub struct RegisteredFont {
     blob: Blob<u8>,
     face_index: u32,
     family_lower: String,
-    weight: f32,
+    weight_min: f32,
+    weight_max: f32,
     style: FontStyle,
+    stretch: f32,
     unicode_ranges: Vec<UnicodeRange>,
     unit_metrics: FontMetrics,
     #[allow(dead_code)]
@@ -190,6 +212,20 @@ impl FontRegistry {
         bytes: Vec<u8>,
         family_override: Option<&str>,
         unicode_ranges: Vec<UnicodeRange>,
+    ) -> Result<Vec<FontId>, FontError> {
+        let desc = FontFaceDescriptors {
+            family: family_override.map(str::to_owned),
+            unicode_ranges,
+            ..FontFaceDescriptors::default()
+        };
+        self.register_font_with_descriptors(bytes, desc)
+    }
+
+    /// Register raw SFNT, WOFF or WOFF2 font bytes with `@font-face` descriptors.
+    pub fn register_font_with_descriptors(
+        &mut self,
+        bytes: Vec<u8>,
+        desc: FontFaceDescriptors,
     ) -> Result<Vec<FontId>, FontError> {
         const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
         const MAX_TTC_FACES: u32 = 256;
@@ -236,7 +272,7 @@ impl FontRegistry {
         for face_index in 0..face_count {
             let font =
                 FontRef::from_index(blob.data(), face_index).map_err(FontError::InvalidFont)?;
-            let family = match family_override {
+            let family = match desc.family.as_deref() {
                 Some(name) => name.to_owned(),
                 None => font
                     .localized_strings(StringId::FAMILY_NAME)
@@ -245,13 +281,38 @@ impl FontRegistry {
                     .ok_or(FontError::MissingFamilyName)?,
             };
             let attributes = font.attributes();
-            let style = match attributes.style {
+            let style = desc.style.unwrap_or(match attributes.style {
                 SkrifaStyle::Normal => FontStyle::Normal,
                 SkrifaStyle::Italic => FontStyle::Italic,
                 SkrifaStyle::Oblique(angle) => {
                     FontStyle::Oblique(angle.map_or(DEFAULT_OBLIQUE_DEG, |value| -value))
                 }
+            });
+            let mut weight_min = attributes.weight.value();
+            let mut weight_max = weight_min;
+            for axis in font.axes().iter() {
+                if axis.tag() == Tag::new(b"wght") {
+                    weight_min = axis.min_value();
+                    weight_max = axis.max_value();
+                    break;
+                }
+            }
+            let (weight_min, weight_max) = match (desc.weight_min, desc.weight_max) {
+                (Some(min), Some(max)) => (min, max),
+                (Some(weight), None) | (None, Some(weight)) => (weight, weight),
+                (None, None) => (weight_min, weight_max),
             };
+            let weight_min = sanitize_weight(weight_min);
+            let weight_max = sanitize_weight(weight_max);
+            let (weight_min, weight_max) = if weight_min <= weight_max {
+                (weight_min, weight_max)
+            } else {
+                (weight_max, weight_min)
+            };
+            let stretch = sanitize_stretch(
+                desc.stretch
+                    .unwrap_or_else(|| attributes.stretch.percentage()),
+            );
             let index = start + face_index as usize;
             ids.push(FontId::from_index(index as u32).ok_or(FontError::TooManyFonts)?);
             let unit_metrics = unit_metrics_for(&font);
@@ -259,9 +320,11 @@ impl FontRegistry {
                 blob: blob.clone(),
                 face_index,
                 family_lower: family.to_lowercase(),
-                weight: attributes.weight.value(),
+                weight_min,
+                weight_max,
                 style,
-                unicode_ranges: unicode_ranges.clone(),
+                stretch,
+                unicode_ranges: desc.unicode_ranges.clone(),
                 unit_metrics,
                 generation,
             });
@@ -285,23 +348,38 @@ impl FontRegistry {
         style: FontStyle,
         ch: Option<char>,
     ) -> Option<FontId> {
+        self.resolve_detailed(families, generic, weight, style, 100.0, ch)
+            .map(|resolved| resolved.id)
+    }
+
+    /// Resolve a face plus CSS synthesis flags for stretch, style, weight and character.
+    pub fn resolve_detailed(
+        &self,
+        families: &[&str],
+        generic: GenericFamily,
+        weight: f32,
+        style: FontStyle,
+        stretch: f32,
+        ch: Option<char>,
+    ) -> Option<ResolvedFont> {
         if self.fonts.is_empty() {
             return None;
         }
-        if self.fonts.len() == 1
-            && families.is_empty()
-            && self.generic_families[generic as usize].is_none()
-        {
-            return FontId::from_index(0);
-        }
-        families
+        let mut selected = families
             .iter()
-            .find_map(|family| self.best_in_family(family, weight, style, ch))
-            .or_else(|| {
-                let name = self.generic_families[generic as usize].as_deref()?;
-                self.best_in_family(name, weight, style, ch)
-            })
-            .or_else(|| FontId::from_index(0))
+            .find_map(|family| self.best_in_family(family, weight, style, stretch, ch));
+        if selected.is_none() {
+            if let Some(name) = self.generic_families[generic as usize].as_deref() {
+                selected = self.best_in_family(name, weight, style, stretch, ch);
+            }
+        }
+        let id = selected.or_else(|| self.best_across_registered(weight, style, stretch, ch))?;
+        let face = self.fonts.get(id.index() as usize)?;
+        Some(ResolvedFont {
+            id,
+            synthetic_bold: weight >= 600.0 && face.weight_max < 550.0,
+            synthetic_oblique: style != FontStyle::Normal && face.style == FontStyle::Normal,
+        })
     }
 
     pub fn font_data(&self, id: FontId) -> Option<(&[u8], u32)> {
@@ -359,23 +437,85 @@ impl FontRegistry {
         family: &str,
         weight: f32,
         style: FontStyle,
+        stretch: f32,
         ch: Option<char>,
     ) -> Option<FontId> {
-        self.fonts
-            .iter()
-            .enumerate()
-            .filter(|(_, font)| {
-                font.family_lower.eq_ignore_ascii_case(family) && font.covers_char(ch)
-            })
-            .map(|(index, font)| {
-                (
-                    index,
-                    style_match_score(style, font.style),
-                    weight_match_score(weight, font.weight),
-                )
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)))
-            .and_then(|(index, _, _)| FontId::from_index(index as u32))
+        let mut winning: Option<(f32, f32, f32)> = None;
+        for font in &self.fonts {
+            if !font.family_lower.eq_ignore_ascii_case(family) {
+                continue;
+            }
+            let score = face_match_scores(font, weight, style, stretch);
+            if winning.is_none_or(|current| score_order(score, current).is_lt()) {
+                winning = Some(score);
+            }
+        }
+        let winning = winning?;
+        for (index, font) in self.fonts.iter().enumerate() {
+            if !font.family_lower.eq_ignore_ascii_case(family) {
+                continue;
+            }
+            let score = face_match_scores(font, weight, style, stretch);
+            if score_order(score, winning).is_eq() && font.covers_char(ch) {
+                return FontId::from_index(index as u32);
+            }
+        }
+        None
+    }
+
+    fn best_across_registered(
+        &self,
+        weight: f32,
+        style: FontStyle,
+        stretch: f32,
+        ch: Option<char>,
+    ) -> Option<FontId> {
+        let mut best: Option<(usize, (f32, f32, f32))> = None;
+        for (index, font) in self.fonts.iter().enumerate() {
+            if !font.covers_char(ch) {
+                continue;
+            }
+            let score = face_match_scores(font, weight, style, stretch);
+            if best.is_none_or(|(_, current)| score_order(score, current).is_lt()) {
+                best = Some((index, score));
+            }
+        }
+        best.and_then(|(index, _)| FontId::from_index(index as u32))
+    }
+}
+
+fn face_match_scores(
+    font: &RegisteredFont,
+    weight: f32,
+    style: FontStyle,
+    stretch: f32,
+) -> (f32, f32, f32) {
+    (
+        stretch_match_score(stretch, font.stretch),
+        style_match_score(style, font.style),
+        weight_match_score_range(weight, font.weight_min, font.weight_max),
+    )
+}
+
+fn score_order(a: (f32, f32, f32), b: (f32, f32, f32)) -> std::cmp::Ordering {
+    a.0.total_cmp(&b.0)
+        .then_with(|| a.1.total_cmp(&b.1))
+        .then_with(|| a.2.total_cmp(&b.2))
+}
+
+fn sanitize_weight(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(1.0, 1000.0)
+    } else {
+        400.0
+    }
+}
+
+fn sanitize_stretch(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value.clamp(50.0, 200.0)
+    } else {
+        100.0
     }
 }
 
@@ -483,6 +623,47 @@ fn weight_match_score(requested: f32, candidate: f32) -> f32 {
     };
     tier as f32 * WEIGHT_TIER_SCALE + distance
 }
+fn weight_match_score_range(requested: f32, min: f32, max: f32) -> f32 {
+    let requested = if requested.is_finite() {
+        requested.clamp(1.0, 1000.0)
+    } else {
+        400.0
+    };
+    if min <= requested && requested <= max {
+        return 0.0;
+    }
+    if requested < min {
+        weight_match_score(requested, min)
+    } else {
+        weight_match_score(requested, max)
+    }
+}
+fn stretch_match_score(requested: f32, candidate: f32) -> f32 {
+    let normalize = |value: f32| {
+        if value.is_finite() && value > 0.0 {
+            value.clamp(50.0, 200.0)
+        } else {
+            100.0
+        }
+    };
+    let requested = normalize(requested);
+    let candidate = normalize(candidate);
+    if candidate == requested {
+        return 0.0;
+    }
+    let (tier, distance) = if requested <= 100.0 {
+        if candidate < requested {
+            (1, requested - candidate)
+        } else {
+            (2, candidate - requested)
+        }
+    } else if candidate > requested {
+        (1, candidate - requested)
+    } else {
+        (2, requested - candidate)
+    };
+    tier as f32 * STRETCH_TIER_SCALE + distance
+}
 fn style_match_score(requested: FontStyle, candidate: FontStyle) -> f32 {
     let normalize = |style| match style {
         FontStyle::Oblique(angle) if angle.is_finite() => {
@@ -509,13 +690,13 @@ fn style_match_score(requested: FontStyle, candidate: FontStyle) -> f32 {
                 (1, angle - OBLIQUE_THRESHOLD_DEG)
             }
             FontStyle::Oblique(angle) if angle > 0.0 => (2, OBLIQUE_THRESHOLD_DEG - angle),
-            FontStyle::Oblique(angle) => (3, -angle),
-            FontStyle::Normal => (4, 0.0),
+            FontStyle::Normal => (3, 0.0),
+            FontStyle::Oblique(angle) => (4, -angle),
         },
         FontStyle::Oblique(angle) => match candidate {
             FontStyle::Oblique(other) => oblique_candidate_rank(angle, other),
             FontStyle::Italic => (4, 0.0),
-            FontStyle::Normal => (6, 0.0),
+            FontStyle::Normal => (5, 0.0),
         },
     };
     tier as f32 * STYLE_TIER_SCALE + distance
@@ -533,7 +714,7 @@ fn oblique_candidate_rank(requested: f32, candidate: f32) -> (u8, f32) {
     } else if same_side {
         (2, (candidate - requested).abs())
     } else if requested >= 0.0 {
-        (5, -candidate)
+        (6, -candidate)
     } else {
         (5, candidate)
     }
@@ -542,7 +723,7 @@ fn oblique_candidate_rank(requested: f32, candidate: f32) -> (u8, f32) {
 mod tests {
     use super::{
         metrics_from_skrifa, sanitize_size, style_match_score, weight_match_score, FontError,
-        FontId, FontRegistry,
+        FontFaceDescriptors, FontId, FontRegistry,
         FontStyle::{Italic, Normal, Oblique},
         FontWeight, GenericFamily, UnicodeRange,
     };
@@ -706,5 +887,264 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn normal_beats_negative_oblique_for_italic_and_positive_oblique() {
+        let style = style_match_score;
+        assert!(style(Italic, Normal) < style(Italic, Oblique(-10.0)));
+        assert!(style(Oblique(5.0), Normal) < style(Oblique(5.0), Oblique(-10.0)));
+    }
+
+    #[test]
+    fn descriptor_weight_and_style_overrides_win_over_font_attributes() {
+        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
+            return;
+        };
+        let mut registry = FontRegistry::new();
+        let regular = registry
+            .register_font_with_descriptors(
+                bytes.clone(),
+                FontFaceDescriptors {
+                    family: Some("Face".into()),
+                    weight_min: Some(400.0),
+                    weight_max: Some(400.0),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("regular registers")[0];
+        let bold = registry
+            .register_font_with_descriptors(
+                bytes,
+                FontFaceDescriptors {
+                    family: Some("Face".into()),
+                    weight_min: Some(700.0),
+                    weight_max: Some(700.0),
+                    style: Some(Italic),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("bold registers")[0];
+        assert_eq!(
+            registry.resolve(&["Face"], GenericFamily::SansSerif, 400.0, Normal, None),
+            Some(regular)
+        );
+        assert_eq!(
+            registry.resolve(&["Face"], GenericFamily::SansSerif, 700.0, Italic, None),
+            Some(bold)
+        );
+    }
+
+    #[test]
+    fn best_in_family_ranks_descriptors_before_unicode_coverage() {
+        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
+            return;
+        };
+        let mut registry = FontRegistry::new();
+        let face_a = registry
+            .register_font_with_descriptors(
+                bytes.clone(),
+                FontFaceDescriptors {
+                    family: Some("Subset".into()),
+                    weight_min: Some(400.0),
+                    weight_max: Some(400.0),
+                    unicode_ranges: vec![UnicodeRange {
+                        start: 0x61,
+                        end: 0x61,
+                    }],
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("face a registers")[0];
+        let face_b = registry
+            .register_font_with_descriptors(
+                bytes.clone(),
+                FontFaceDescriptors {
+                    family: Some("Subset".into()),
+                    weight_min: Some(700.0),
+                    weight_max: Some(700.0),
+                    unicode_ranges: vec![UnicodeRange {
+                        start: 0x62,
+                        end: 0x62,
+                    }],
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("face b registers")[0];
+        assert_eq!(
+            registry.best_in_family("Subset", 400.0, Normal, 100.0, Some('a')),
+            Some(face_a)
+        );
+        assert_eq!(
+            registry.best_in_family("Subset", 400.0, Normal, 100.0, Some('b')),
+            None
+        );
+        assert_eq!(
+            registry.best_in_family("Subset", 700.0, Normal, 100.0, Some('b')),
+            Some(face_b)
+        );
+        let face_b_regular = registry
+            .register_font_with_descriptors(
+                bytes,
+                FontFaceDescriptors {
+                    family: Some("Subset".into()),
+                    weight_min: Some(400.0),
+                    weight_max: Some(400.0),
+                    unicode_ranges: vec![UnicodeRange {
+                        start: 0x62,
+                        end: 0x62,
+                    }],
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("face b regular registers")[0];
+        assert_eq!(
+            registry.best_in_family("Subset", 400.0, Normal, 100.0, Some('b')),
+            Some(face_b_regular)
+        );
+    }
+
+    #[test]
+    fn font_stretch_matches_requested_width() {
+        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
+            return;
+        };
+        let mut registry = FontRegistry::new();
+        let condensed = registry
+            .register_font_with_descriptors(
+                bytes.clone(),
+                FontFaceDescriptors {
+                    family: Some("Stretch".into()),
+                    stretch: Some(75.0),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("condensed registers")[0];
+        let normal = registry
+            .register_font_with_descriptors(
+                bytes,
+                FontFaceDescriptors {
+                    family: Some("Stretch".into()),
+                    stretch: Some(100.0),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("normal registers")[0];
+        let resolve = |stretch| {
+            registry
+                .resolve_detailed(
+                    &["Stretch"],
+                    GenericFamily::SansSerif,
+                    400.0,
+                    Normal,
+                    stretch,
+                    None,
+                )
+                .map(|resolved| resolved.id)
+        };
+        assert_eq!(resolve(75.0), Some(condensed));
+        assert_eq!(resolve(100.0), Some(normal));
+        assert_eq!(resolve(125.0), Some(normal));
+    }
+
+    #[test]
+    fn fallback_skips_non_covering_font_zero_and_returns_none_when_uncovered() {
+        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
+            return;
+        };
+        let mut single = FontRegistry::new();
+        let only = single
+            .register_font_bytes(bytes.clone(), Some("Only"), Vec::new())
+            .expect("font registers")[0];
+        assert_eq!(
+            single.resolve(&[], GenericFamily::SansSerif, 400.0, Normal, Some('a')),
+            Some(only)
+        );
+        assert_eq!(
+            single.resolve(
+                &[],
+                GenericFamily::SansSerif,
+                400.0,
+                Normal,
+                Some('\u{4f60}')
+            ),
+            None
+        );
+        let Some(cjk_bytes) = real_font_bytes("NotoSansCJKjp-Regular.otf") else {
+            return;
+        };
+        let mut registry = FontRegistry::new();
+        registry
+            .register_font_bytes(bytes, Some("Latin"), Vec::new())
+            .expect("latin registers");
+        let cjk = registry
+            .register_font_bytes(cjk_bytes, Some("CJK"), Vec::new())
+            .expect("cjk registers")[0];
+        assert_eq!(
+            registry.resolve(
+                &[],
+                GenericFamily::SansSerif,
+                400.0,
+                Normal,
+                Some('\u{4f60}')
+            ),
+            Some(cjk)
+        );
+    }
+
+    #[test]
+    fn resolve_detailed_reports_synthetic_bold_and_oblique() {
+        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
+            return;
+        };
+        let mut registry = FontRegistry::new();
+        registry
+            .register_font_bytes(bytes.clone(), Some("Only"), Vec::new())
+            .expect("font registers");
+        let plain = registry
+            .resolve_detailed(
+                &["Only"],
+                GenericFamily::SansSerif,
+                400.0,
+                Normal,
+                100.0,
+                Some('a'),
+            )
+            .expect("plain resolves");
+        assert!(!plain.synthetic_bold && !plain.synthetic_oblique);
+        let synthesized = registry
+            .resolve_detailed(
+                &["Only"],
+                GenericFamily::SansSerif,
+                700.0,
+                Italic,
+                100.0,
+                Some('a'),
+            )
+            .expect("synthesized resolves");
+        assert!(synthesized.synthetic_bold && synthesized.synthetic_oblique);
+        registry
+            .register_font_with_descriptors(
+                bytes,
+                FontFaceDescriptors {
+                    family: Some("BoldItalic".into()),
+                    weight_min: Some(700.0),
+                    weight_max: Some(700.0),
+                    style: Some(Italic),
+                    ..FontFaceDescriptors::default()
+                },
+            )
+            .expect("bold italic registers");
+        let native = registry
+            .resolve_detailed(
+                &["BoldItalic"],
+                GenericFamily::SansSerif,
+                700.0,
+                Italic,
+                100.0,
+                Some('a'),
+            )
+            .expect("native resolves");
+        assert!(!native.synthetic_bold && !native.synthetic_oblique);
     }
 }
