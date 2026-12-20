@@ -13,6 +13,7 @@ pub mod flat_tree;
 pub mod parse;
 pub mod stylo_bridge;
 pub mod text_buf;
+pub mod ua_css;
 
 use std::mem::size_of;
 use std::num::NonZeroU32;
@@ -241,7 +242,8 @@ impl Document {
         let url_extra_data = UrlExtraData::from(base_url.clone());
         let device = make_stylo_device(viewport, QuirksMode::NoQuirks);
         let stylist = Stylist::new(device, QuirksMode::NoQuirks);
-        Self {
+        let shared_lock = SharedRwLock::new();
+        let mut doc = Self {
             nodes,
             elements: ChunkedArena::new(),
             text_spans: ChunkedArena::new(),
@@ -255,13 +257,37 @@ impl Document {
             is_xml: false,
             base_url,
             url_extra_data,
-            shared_lock: SharedRwLock::new(),
+            shared_lock,
             stylist,
             author_stylesheets: Vec::new(),
             viewport,
             root,
             damage: Damage::ALL,
-        }
+        };
+        doc.add_ua_stylesheet(ua_css::HTML_UA_CSS);
+        doc
+    }
+
+    /// Parse and append a User-Agent stylesheet into Stylo.
+    pub fn add_ua_stylesheet(&mut self, css: &str) {
+        let sheet = Stylesheet::from_str(
+            css,
+            self.url_extra_data.clone(),
+            Origin::UserAgent,
+            ServoArc::new(
+                self.shared_lock
+                    .wrap(style::media_queries::MediaList::empty()),
+            ),
+            self.shared_lock.clone(),
+            None,
+            None,
+            self.quirks_mode,
+            AllowImportRules::No,
+        );
+        let arc = ServoArc::new(sheet);
+        let guard = self.shared_lock.read();
+        self.stylist
+            .append_stylesheet(style::stylesheets::DocumentStyleSheet(arc), &guard);
     }
 
     /// Return the document root node identifier.
@@ -658,6 +684,12 @@ impl Document {
 
     /// Release temporary scratch allocations retained between resolves.
     pub fn release_scratch(&mut self) {}
+
+    /// Parse an HTML or XHTML document string with the default URL and viewport.
+    pub fn from_html(html: &str) -> Self {
+        let base_url = Url::parse("about:blank").expect("static URL must parse");
+        Self::parse_html(html, base_url, Viewport::default())
+    }
 
     /// Parse an HTML or XHTML document string into a new [`Document`].
     pub fn parse_html(html: &str, base_url: Url, viewport: Viewport) -> Self {
