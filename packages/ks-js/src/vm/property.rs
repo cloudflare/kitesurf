@@ -168,16 +168,17 @@ pub(crate) fn define_data_property(
     if header.shape == ShapeId::PROXY {
         return Err(type_error("Proxy defineProperty is not supported yet"));
     }
-    if header.shape == ShapeId::DICT || flags != PropertyFlags::DEFAULT || flags.is_accessor() {
-        if shape_has_prop(vm, header.shape, atom)
-            && flags == PropertyFlags::DEFAULT
-            && header.shape != ShapeId::DICT
-        {
+    let existing = header.shape != ShapeId::DICT && shape_has_prop(vm, header.shape, atom);
+    if header.shape == ShapeId::DICT
+        || flags.is_accessor()
+        || (flags != PropertyFlags::DEFAULT && existing)
+    {
+        if existing && flags == PropertyFlags::DEFAULT {
             return update_existing_slot(vm, id, header, atom, value, flags);
         }
         return dict_define(vm, id, atom, flags, value, Value::UNDEFINED);
     }
-    if shape_has_prop(vm, header.shape, atom) {
+    if existing {
         return update_existing_slot(vm, id, header, atom, value, flags);
     }
     if header.flags & FLAG_EXTENSIBLE == 0 {
@@ -725,6 +726,106 @@ fn index_of_key(vm: &Vm, key: Value) -> Option<u32> {
     None
 }
 
+#[inline]
+pub(crate) fn fast_typed_get_inline(vm: &Vm, id: ObjectId, index: u32) -> Option<Value> {
+    let view = typed_view(vm, id)?;
+    let kind = view.kind;
+    if kind == crate::realm::TYPED_DATA_VIEW {
+        return None;
+    }
+    if index >= view.length {
+        return Some(Value::UNDEFINED);
+    }
+    if !matches!(
+        kind,
+        crate::realm::TYPED_UINT8
+            | crate::realm::TYPED_UINT8_CLAMPED
+            | crate::realm::TYPED_INT32
+            | crate::realm::TYPED_UINT32
+    ) {
+        return fast_typed_get(vm, id, index);
+    }
+    let Some(buffer) = view.buffer else {
+        return Some(Value::UNDEFINED);
+    };
+    let (bkind, bpayload) = vm.heap.kind_payload_of(buffer);
+    if bkind != ObjectKind::ArrayBuffer {
+        return Some(Value::UNDEFINED);
+    }
+    let Some(data) = vm.heap.array_buffers.get_raw(bpayload) else {
+        return Some(Value::UNDEFINED);
+    };
+    if kind == crate::realm::TYPED_UINT8 || kind == crate::realm::TYPED_UINT8_CLAMPED {
+        let offset = view.byte_offset as usize + index as usize;
+        return Some(
+            data.bytes
+                .get(offset)
+                .map_or(Value::UNDEFINED, |&b| Value::from_i32(i32::from(b))),
+        );
+    }
+    let offset = view.byte_offset as usize + index as usize * 4;
+    let Some(slice) = data.bytes.get(offset..offset + 4) else {
+        return Some(Value::UNDEFINED);
+    };
+    let raw = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+    if kind == crate::realm::TYPED_INT32 {
+        Some(Value::from_i32(raw as i32))
+    } else {
+        Some(Value::from_number(f64::from(raw)))
+    }
+}
+
+#[inline]
+pub(crate) fn fast_typed_set_inline(
+    vm: &mut Vm,
+    id: ObjectId,
+    index: u32,
+    value: Value,
+) -> Option<bool> {
+    let view = typed_view(vm, id)?;
+    let kind = view.kind;
+    if kind == crate::realm::TYPED_DATA_VIEW {
+        return None;
+    }
+    if index >= view.length {
+        return Some(true);
+    }
+    if !matches!(
+        kind,
+        crate::realm::TYPED_UINT8 | crate::realm::TYPED_INT32 | crate::realm::TYPED_UINT32
+    ) || !value.is_i32()
+    {
+        return fast_typed_set(vm, id, index, value);
+    }
+    let buffer = view.buffer?;
+    let (bkind, bpayload) = vm.heap.kind_payload_of(buffer);
+    if bkind != ObjectKind::ArrayBuffer {
+        return Some(true);
+    }
+    let Some(data) = vm.heap.array_buffers.get_raw_mut(bpayload) else {
+        return Some(true);
+    };
+    let int = value.as_i32_unchecked();
+    if kind == crate::realm::TYPED_UINT8 {
+        let offset = view.byte_offset as usize + index as usize;
+        let Some(dst) = data.bytes.get_mut(offset) else {
+            return Some(true);
+        };
+        *dst = int as u8;
+        return Some(true);
+    }
+    let offset = view.byte_offset as usize + index as usize * 4;
+    let Some(dst) = data.bytes.get_mut(offset..offset + 4) else {
+        return Some(true);
+    };
+    if kind == crate::realm::TYPED_INT32 {
+        dst.copy_from_slice(&int.to_le_bytes());
+    } else {
+        dst.copy_from_slice(&(int as u32).to_le_bytes());
+    }
+    Some(true)
+}
+
 /// Implements `[[Get]]` for a runtime key value.
 pub fn get_element(
     vm: &mut Vm,
@@ -739,12 +840,184 @@ pub fn get_element(
     get_property(vm, host, recv, atom)
 }
 
+#[inline]
 fn typed_view(vm: &Vm, id: ObjectId) -> Option<crate::heap::TypedArrayData> {
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::TypedArray {
+    let (kind, payload) = vm.heap.kind_payload_of(id);
+    if kind != ObjectKind::TypedArray {
         return None;
     }
-    vm.heap.typed_arrays.get_raw(header.payload as u32).copied()
+    vm.heap.typed_arrays.get_raw(payload).copied()
+}
+
+#[inline]
+pub(crate) fn fast_typed_get(vm: &Vm, id: ObjectId, index: u32) -> Option<Value> {
+    let view = typed_view(vm, id)?;
+    if view.kind == crate::realm::TYPED_DATA_VIEW {
+        return None;
+    }
+    if index >= view.length {
+        return Some(Value::UNDEFINED);
+    }
+    let size = crate::realm::typed_elem_size(view.kind);
+    if size == 0 {
+        return Some(Value::UNDEFINED);
+    }
+    let Some(buffer) = view.buffer else {
+        return Some(Value::UNDEFINED);
+    };
+    let (bkind, bpayload) = vm.heap.kind_payload_of(buffer);
+    if bkind != ObjectKind::ArrayBuffer {
+        return Some(Value::UNDEFINED);
+    }
+    let Some(data) = vm.heap.array_buffers.get_raw(bpayload) else {
+        return Some(Value::UNDEFINED);
+    };
+    let offset = view.byte_offset as usize + index as usize * size;
+    let value = match view.kind {
+        crate::realm::TYPED_UINT8 | crate::realm::TYPED_UINT8_CLAMPED => data
+            .bytes
+            .get(offset)
+            .map_or(Value::UNDEFINED, |&b| Value::from_i32(i32::from(b))),
+        crate::realm::TYPED_INT8 => data
+            .bytes
+            .get(offset)
+            .map_or(Value::UNDEFINED, |&b| Value::from_i32(i32::from(b as i8))),
+        crate::realm::TYPED_INT16 | crate::realm::TYPED_UINT16 => {
+            let Some(slice) = data.bytes.get(offset..offset + 2) else {
+                return Some(Value::UNDEFINED);
+            };
+            let raw = i16::from_le_bytes([slice[0], slice[1]]);
+            Value::from_i32(if view.kind == crate::realm::TYPED_INT16 {
+                i32::from(raw)
+            } else {
+                i32::from(raw as u16)
+            })
+        }
+        crate::realm::TYPED_INT32 => {
+            let Some(slice) = data.bytes.get(offset..offset + 4) else {
+                return Some(Value::UNDEFINED);
+            };
+            Value::from_i32(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+        }
+        crate::realm::TYPED_UINT32 => {
+            let Some(slice) = data.bytes.get(offset..offset + 4) else {
+                return Some(Value::UNDEFINED);
+            };
+            let raw = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+            Value::from_number(f64::from(raw))
+        }
+        crate::realm::TYPED_FLOAT32 => {
+            let Some(slice) = data.bytes.get(offset..offset + 4) else {
+                return Some(Value::UNDEFINED);
+            };
+            Value::from_f64(f64::from(f32::from_le_bytes([
+                slice[0], slice[1], slice[2], slice[3],
+            ])))
+        }
+        crate::realm::TYPED_FLOAT64 => {
+            let Some(slice) = data.bytes.get(offset..offset + 8) else {
+                return Some(Value::UNDEFINED);
+            };
+            Value::from_f64(f64::from_le_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ]))
+        }
+        _ => Value::UNDEFINED,
+    };
+    Some(value)
+}
+
+#[inline]
+pub(crate) fn fast_typed_set(vm: &mut Vm, id: ObjectId, index: u32, value: Value) -> Option<bool> {
+    let view = typed_view(vm, id)?;
+    if view.kind == crate::realm::TYPED_DATA_VIEW {
+        return None;
+    }
+    if index >= view.length {
+        return Some(true);
+    }
+    let size = crate::realm::typed_elem_size(view.kind);
+    if size == 0 {
+        return Some(true);
+    }
+    let is_float = matches!(
+        view.kind,
+        crate::realm::TYPED_FLOAT32 | crate::realm::TYPED_FLOAT64
+    );
+    if !is_float && !value.is_i32() {
+        return None;
+    }
+    if !value.is_i32() && !value.is_f64() {
+        return None;
+    }
+    let buffer = view.buffer?;
+    let (bkind, bpayload) = vm.heap.kind_payload_of(buffer);
+    if bkind != ObjectKind::ArrayBuffer {
+        return Some(true);
+    }
+    let offset = view.byte_offset as usize + index as usize * size;
+    let data = vm.heap.array_buffers.get_raw_mut(bpayload)?;
+    let int = if value.is_i32() {
+        value.as_i32_unchecked()
+    } else {
+        0
+    };
+    match view.kind {
+        crate::realm::TYPED_INT8 | crate::realm::TYPED_UINT8 => {
+            let Some(dst) = data.bytes.get_mut(offset) else {
+                return Some(true);
+            };
+            *dst = int as u8;
+        }
+        crate::realm::TYPED_UINT8_CLAMPED => {
+            let Some(dst) = data.bytes.get_mut(offset) else {
+                return Some(true);
+            };
+            *dst = int.clamp(0, 255) as u8;
+        }
+        crate::realm::TYPED_INT16 | crate::realm::TYPED_UINT16 => {
+            let Some(dst) = data.bytes.get_mut(offset..offset + 2) else {
+                return Some(true);
+            };
+            dst.copy_from_slice(&(int as u16).to_le_bytes());
+        }
+        crate::realm::TYPED_INT32 => {
+            let Some(dst) = data.bytes.get_mut(offset..offset + 4) else {
+                return Some(true);
+            };
+            dst.copy_from_slice(&int.to_le_bytes());
+        }
+        crate::realm::TYPED_UINT32 => {
+            let Some(dst) = data.bytes.get_mut(offset..offset + 4) else {
+                return Some(true);
+            };
+            dst.copy_from_slice(&(int as u32).to_le_bytes());
+        }
+        crate::realm::TYPED_FLOAT32 => {
+            let number = if value.is_i32() {
+                f64::from(int)
+            } else {
+                value.as_f64_unchecked()
+            };
+            let Some(dst) = data.bytes.get_mut(offset..offset + 4) else {
+                return Some(true);
+            };
+            dst.copy_from_slice(&(number as f32).to_le_bytes());
+        }
+        crate::realm::TYPED_FLOAT64 => {
+            let number = if value.is_i32() {
+                f64::from(int)
+            } else {
+                value.as_f64_unchecked()
+            };
+            let Some(dst) = data.bytes.get_mut(offset..offset + 8) else {
+                return Some(true);
+            };
+            dst.copy_from_slice(&number.to_le_bytes());
+        }
+        _ => return None,
+    }
+    Some(true)
 }
 
 fn typed_array_get(vm: &Vm, id: ObjectId, index: u32) -> Option<Value> {

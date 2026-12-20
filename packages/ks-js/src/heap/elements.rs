@@ -52,6 +52,7 @@ fn convert_f64_to_values(data: &[f64]) -> Vec<Value> {
 
 impl ElementsKind {
     /// Returns the dense length or sparse entry count.
+    #[inline(always)]
     pub fn len(&self) -> u32 {
         match self {
             Self::Empty => 0,
@@ -63,11 +64,13 @@ impl ElementsKind {
     }
 
     /// Returns `true` when no elements are present.
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Reads the element at `index`.
+    #[inline(always)]
     pub fn get(&self, index: u32) -> Option<Value> {
         match self {
             Self::Empty => None,
@@ -79,7 +82,33 @@ impl ElementsKind {
     }
 
     /// Writes an element, promoting the representation when needed.
+    #[inline]
     pub fn set(&mut self, index: u32, value: Value) {
+        let position = index as usize;
+        match self {
+            Self::PackedF64(data) if value.is_number() && position <= data.len() => {
+                Self::set_f64(data, index, value.as_f64().unwrap_or(f64::NAN));
+                return;
+            }
+            Self::PackedI32(data) if value.is_i32() && position <= data.len() => {
+                Self::set_i32(data, index, value.as_i32_unchecked());
+                return;
+            }
+            Self::PackedValues(data) if position <= data.len() => {
+                if position == data.len() {
+                    data.push(value);
+                } else {
+                    data[position] = value;
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.set_slow(index, value);
+    }
+
+    #[inline(never)]
+    fn set_slow(&mut self, index: u32, value: Value) {
         match self {
             Self::Empty => self.set_from_empty(index, value),
             Self::PackedI32(data) => {
@@ -212,13 +241,13 @@ impl ElementsArena {
     }
 
     /// Borrows the elements buffer at `id`.
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, id: ElementsId) -> Option<&ElementsKind> {
         self.slots.get_raw(id.raw())
     }
 
     /// Mutably borrows the elements buffer at `id`.
-    #[inline]
+    #[inline(always)]
     pub fn get_mut(&mut self, id: ElementsId) -> Option<&mut ElementsKind> {
         self.slots.get_raw_mut(id.raw())
     }
@@ -234,11 +263,13 @@ impl ElementsArena {
     }
 
     /// Reads an element from the buffer at `id`.
+    #[inline(always)]
     pub fn get_elem(&self, id: ElementsId, index: u32) -> Option<Value> {
         self.get(id)?.get(index)
     }
 
     /// Writes an element into the buffer at `id`.
+    #[inline(always)]
     pub fn set_elem(&mut self, id: ElementsId, index: u32, value: Value) -> bool {
         let Some(kind) = self.get_mut(id) else {
             return false;
@@ -256,6 +287,7 @@ impl ElementsArena {
     }
 
     /// Returns the length of the buffer at `id`.
+    #[inline(always)]
     pub fn len(&self, id: ElementsId) -> u32 {
         self.get(id).map(ElementsKind::len).unwrap_or(0)
     }

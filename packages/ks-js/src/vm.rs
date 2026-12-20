@@ -342,11 +342,19 @@ impl Vm {
     }
 
     /// Allocates an object cell after snapshotting VM roots for `gc_zeal`.
+    #[inline]
     pub(crate) fn rooted_alloc_object(&mut self, class: SlabClass, header: ObjHeader) -> ObjectId {
-        let base = self.enter_roots();
-        let id = self.heap.alloc_object(class, header);
-        self.exit_roots(base);
-        id
+        #[cfg(feature = "gc_zeal")]
+        {
+            let base = self.enter_roots();
+            let id = self.heap.alloc_object(class, header);
+            self.exit_roots(base);
+            id
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            self.heap.alloc_object(class, header)
+        }
     }
 
     /// Opens a root frame holding a snapshot of all live VM roots.

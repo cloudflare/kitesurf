@@ -13,6 +13,7 @@ use crate::value::{ChunkId, StringId, Value};
 use super::{OpResult, Vm, exception, property};
 
 /// Returns the boolean coercion of `value`.
+#[inline]
 pub(crate) fn to_boolean(vm: &Vm, value: Value) -> bool {
     if value.is_i32() {
         return value.as_i32_unchecked() != 0;
@@ -26,6 +27,9 @@ pub(crate) fn to_boolean(vm: &Vm, value: Value) -> bool {
     }
     if value.is_nullish() {
         return false;
+    }
+    if value.is_object() {
+        return true;
     }
     if let Some(id) = value.as_string() {
         return !vm.heap.strings.is_empty(id);

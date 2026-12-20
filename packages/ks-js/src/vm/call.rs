@@ -6,7 +6,7 @@
 
 use smallvec::SmallVec;
 
-use crate::compiler::bytecode::ChunkBody;
+use crate::compiler::bytecode::{ChunkBody, ChunkFlags};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
@@ -45,12 +45,164 @@ fn ensure_regs(vm: &mut Vm, length: usize) {
     }
 }
 
+/// Grows the register window and clears callee temporaries to `undefined`.
+#[inline]
+fn reserve_frame_regs(vm: &mut Vm, new_base: usize, max_regs: usize, first_free: usize) {
+    let end = new_base + max_regs;
+    let old_len = vm.regs.len();
+    if end > old_len {
+        vm.regs.resize(end, Value::UNDEFINED);
+    }
+    if first_free < end && first_free < old_len {
+        vm.regs[first_free..end.min(old_len)].fill(Value::UNDEFINED);
+    }
+}
+
 fn restore_regs(vm: &mut Vm, top: usize) {
     if vm.regs.len() < top {
         vm.regs.resize(top, Value::UNDEFINED);
     } else {
         vm.regs.truncate(top);
     }
+}
+
+/// Pushes a plain JS closure frame when the callee needs no cold state.
+#[inline]
+pub(crate) fn push_closure_fast(
+    vm: &mut Vm,
+    callee: ObjectId,
+    caller_base: usize,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+) -> Option<(ChunkId, usize)> {
+    if vm.frames.is_empty() || vm.frames.len() >= MAX_CALL_DEPTH {
+        return None;
+    }
+    let (kind, payload) = vm.heap.kind_payload_of(callee);
+    if kind != ObjectKind::Closure {
+        return None;
+    }
+    let chunk = vm
+        .heap
+        .closures
+        .get_raw(payload)
+        .and_then(|data| data.chunk)?;
+    let (max_regs, strict) = {
+        let body = vm.chunks.get(chunk).and_then(|entry| entry.as_resident())?;
+        (
+            usize::from(body.max_regs).max(1),
+            body.flags.has(ChunkFlags::STRICT),
+        )
+    };
+    let new_base = caller_base + usize::from(a) + 1;
+    let first_free = new_base + 1 + usize::from(argc);
+    reserve_frame_regs(vm, new_base, max_regs, first_free);
+    pin_chunk(vm, chunk);
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.pc = resume_pc;
+    }
+    let mut flags = 0u16;
+    if strict {
+        flags |= FRAME_IS_STRICT;
+    }
+    vm.frames.push(CallFrame {
+        chunk,
+        closure: callee,
+        pc: 0,
+        reg_base: new_base as u32,
+        ret_dst: u16::from(a),
+        argc: u16::from(argc),
+        flags,
+        cold_idx: u16::MAX,
+    });
+    vm.active_frames = vm.active_frames.saturating_add(1);
+    Some((chunk, new_base))
+}
+
+fn fast_prototype(vm: &Vm, callee: ObjectId, atom: crate::atom::Atom) -> Option<Option<ObjectId>> {
+    let header = vm.heap.header(callee);
+    if header.shape == ShapeId::PROXY {
+        return None;
+    }
+    if header.shape == ShapeId::DICT {
+        let dict = vm.heap.dicts.get_raw(header.aux)?;
+        let entry = dict.get(atom)?;
+        if entry.flags.is_accessor() {
+            return None;
+        }
+        return Some(entry.value.as_object());
+    }
+    let slot = vm.heap.shapes.lookup(header.shape, atom)?;
+    if slot.flags.is_accessor() {
+        return None;
+    }
+    let value = property::read_own_slot(vm, callee, header, slot.offset);
+    Some(value.as_object())
+}
+
+/// Pushes a constructor frame with a fast prototype lookup and allocation.
+#[inline]
+pub(crate) fn push_construct_fast(
+    vm: &mut Vm,
+    callee: ObjectId,
+    caller_base: usize,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+) -> Option<(ChunkId, usize)> {
+    if vm.frames.is_empty() || vm.frames.len() >= MAX_CALL_DEPTH {
+        return None;
+    }
+    let (kind, payload) = vm.heap.kind_payload_of(callee);
+    if kind != ObjectKind::Closure {
+        return None;
+    }
+    let chunk = vm
+        .heap
+        .closures
+        .get_raw(payload)
+        .and_then(|data| data.chunk)?;
+    let (max_regs, strict) = {
+        let body = vm.chunks.get(chunk).and_then(|entry| entry.as_resident())?;
+        (
+            usize::from(body.max_regs).max(1),
+            body.flags.has(ChunkFlags::STRICT),
+        )
+    };
+    let proto = fast_prototype(vm, callee, vm.atom_prototype)?;
+    let new_base = caller_base + usize::from(a);
+    let first_free = new_base + 1 + usize::from(argc);
+    reserve_frame_regs(vm, new_base, max_regs, first_free);
+    let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
+    instance_header.shape = ShapeId::EMPTY;
+    instance_header.proto = proto;
+    let instance_id = vm.rooted_alloc_object(SlabClass::Class3, instance_header);
+    vm.regs[new_base] = Value::from_object(instance_id);
+    let cold_idx = vm.cold_frames.len() as u16;
+    let mut cold = CallFrameCold::new();
+    cold.new_target = Value::from_object(callee);
+    vm.cold_frames.push(cold);
+    pin_chunk(vm, chunk);
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.pc = resume_pc;
+    }
+    let mut flags = FRAME_IS_CONSTRUCT | FRAME_HAS_COLD;
+    if strict {
+        flags |= FRAME_IS_STRICT;
+    }
+    vm.frames.push(CallFrame {
+        chunk,
+        closure: callee,
+        pc: 0,
+        reg_base: new_base as u32,
+        ret_dst: u16::from(a),
+        argc: u16::from(argc),
+        flags,
+        cold_idx,
+    });
+    vm.active_frames = vm.active_frames.saturating_add(1);
+    Some((chunk, new_base))
 }
 
 pub(crate) fn create_class(
@@ -149,6 +301,7 @@ pub(crate) fn super_construct(
     }
 }
 
+#[inline]
 pub(crate) fn caller_top(vm: &Vm, frame: CallFrame) -> usize {
     let max_regs = body_of(vm, frame.chunk).map_or(1, |body| usize::from(body.max_regs));
     (frame.reg_base as usize).saturating_add(max_regs)
@@ -418,6 +571,29 @@ fn dispatch_window_call(
         vm.regs[dest] = value;
     }
     CallOutcome::Value(value)
+}
+
+/// Dispatches a known callee value through the caller's overlapping window.
+pub(crate) fn call_known(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    a: u8,
+    argc: u8,
+    instr_pc: u32,
+    resume_pc: u32,
+) -> CallOutcome {
+    let Some(frame) = vm.frames.last().copied() else {
+        return CallOutcome::Unhandled;
+    };
+    let site = CallSite {
+        caller_base: frame.reg_base as usize,
+        a,
+        argc,
+        instr_pc,
+        resume_pc,
+    };
+    dispatch_window_call(vm, host, callee, site)
 }
 
 /// Executes `Call` against the caller's overlapping window.

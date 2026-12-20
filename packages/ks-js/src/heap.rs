@@ -448,13 +448,16 @@ impl Heap {
         }
     }
 
-    /// Reads the shape and [[Prototype]] word of `id`.
-    #[inline]
-    pub(crate) fn shape_proto_of(&self, id: ObjectId) -> (ShapeId, Option<ObjectId>) {
-        let word = self.get_word(id.raw(), 0);
+    /// Reads the kind and low payload word of `id`.
+    #[inline(always)]
+    pub(crate) fn kind_payload_of(&self, id: ObjectId) -> (ObjectKind, u32) {
+        let Some(cell) = self.cells.get(id.raw() as usize + 1) else {
+            return (ObjectKind::Free, 0);
+        };
+        let word3 = cell[1];
         (
-            ShapeId(word as u32),
-            ObjectId::from_raw((word >> 32) as u32),
+            ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8),
+            cell[0] as u32,
         )
     }
 
@@ -470,10 +473,21 @@ impl Heap {
         self.set_word(id.raw(), 4 + u32::from(slot), value.0);
     }
 
-    /// Reads the elements handle word of `id`.
+    /// Reads the shape, aux word, and inline slot capacity of `id`.
     #[inline]
-    pub(crate) fn elements_of(&self, id: ObjectId) -> Option<ElementsId> {
-        ElementsId::from_raw(self.get_word(id.raw(), 1) as u32)
+    pub(crate) fn shape_aux_cap_of(&self, id: ObjectId) -> (ShapeId, u32, u8) {
+        let granule = id.raw() as usize;
+        let mut shape = 0u32;
+        let mut aux = 0u32;
+        let mut inline_cap = 0u8;
+        if let Some(cell) = self.cells.get(granule) {
+            shape = cell[0] as u32;
+            aux = (cell[1] >> 32) as u32;
+        }
+        if let Some(cell) = self.cells.get(granule + 1) {
+            inline_cap = ((cell[1] >> 24) & 0xFF) as u8;
+        }
+        (ShapeId(shape), aux, inline_cap)
     }
 
     /// Returns the decoded header of `id`.
@@ -502,6 +516,12 @@ impl Heap {
     #[inline]
     pub fn proto_of(&self, id: ObjectId) -> Option<ObjectId> {
         ObjectId::from_raw((self.get_word(id.raw(), 0) >> 32) as u32)
+    }
+
+    /// Reads the elements handle word of `id`.
+    #[inline]
+    pub(crate) fn elements_of(&self, id: ObjectId) -> Option<ElementsId> {
+        ElementsId::from_raw(self.get_word(id.raw(), 1) as u32)
     }
 
     /// Returns the inline slot capacity of `id`.
@@ -561,6 +581,8 @@ impl Heap {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn open_page(&mut self, class: SlabClass) {
         let start = self.cells.len() as u32;
         self.reserve_granules(PAGE_GRANULES as usize);
@@ -574,6 +596,7 @@ impl Heap {
         self.bump_end[index] = start + cells_per_page * stride;
     }
 
+    #[inline]
     fn take_granule(&mut self, class: SlabClass) -> u32 {
         let index = class.index();
         let head = self.free_heads[index];
@@ -625,6 +648,7 @@ impl Heap {
 
     /// Allocates an object cell of `class` with `header`.
     /// Under `gc_zeal`, a full collection runs before every object allocation.
+    #[inline]
     pub fn alloc_object(&mut self, class: SlabClass, mut header: ObjHeader) -> ObjectId {
         #[cfg(feature = "gc_zeal")]
         {
@@ -632,10 +656,20 @@ impl Heap {
         }
         header.inline_cap = class.inline_slots();
         let granule = self.take_granule(class);
-        self.write_header_raw(granule, &header);
-        let cell_words = class.granules_per_cell() * 2;
-        for word in 4..cell_words {
-            self.set_word(granule, word, Value::UNDEFINED.to_bits());
+        let proto = header.proto.map_or(0, ObjectId::raw);
+        let elements = header.elements.map_or(0, ElementsId::raw);
+        let word0 = u64::from(header.shape.0) | (u64::from(proto) << 32);
+        let word1 = u64::from(elements) | (u64::from(header.aux) << 32);
+        let word3 = u64::from(header.flags)
+            | (u64::from(header.kind.as_u8()) << 16)
+            | (u64::from(header.inline_cap) << 24)
+            | (u64::from(header.aux_u32) << 32);
+        let start = granule as usize;
+        let cells = &mut self.cells[start..start + class.granules_per_cell() as usize];
+        cells[0] = [word0, word1];
+        cells[1] = [header.payload, word3];
+        for cell in &mut cells[2..] {
+            *cell = [Value::UNDEFINED.to_bits(); 2];
         }
         self.live_bytes += class.cell_bytes() as usize;
         self.alloc_count += 1;

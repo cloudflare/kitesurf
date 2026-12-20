@@ -45,6 +45,8 @@ impl ShapeId {
 pub const MAX_SHAPE_PROPS: u16 = 64;
 /// Property count above which a shape lazily caches its lookup map.
 pub const MAX_FAST_LOOKUP_PROPS: u16 = 8;
+/// Property count above which a shape caches a flat lookup slice.
+pub const FLAT_LOOKUP_MIN_PROPS: u16 = 4;
 /// Number of prototype-epoch buckets.
 pub const PROTO_EPOCH_BUCKETS: usize = 16;
 
@@ -151,6 +153,15 @@ enum Transitions {
     Table(Box<HashMap<(Atom, u8), ShapeId, FxBuildHasher>>),
 }
 
+/// Compact or hashed own-property lookup table cached on a shape.
+#[derive(Clone, Debug)]
+enum ShapeLookup {
+    /// Small property sets stored contiguously for a single-line scan.
+    Flat(Box<[(Atom, PropSlot)]>),
+    /// Larger property sets indexed by atom.
+    Hash(Box<HashMap<Atom, PropSlot, FxBuildHasher>>),
+}
+
 /// One node of the hidden-class transition tree.
 #[derive(Clone, Debug)]
 pub struct Shape {
@@ -159,7 +170,7 @@ pub struct Shape {
     slot: PropSlot,
     prop_count: u16,
     transitions: Transitions,
-    lookup: Option<Box<HashMap<Atom, PropSlot, FxBuildHasher>>>,
+    lookup: Option<Box<ShapeLookup>>,
 }
 
 impl Shape {
@@ -307,18 +318,26 @@ impl ShapeTable {
         parent: ShapeId,
         atom: Atom,
         slot: PropSlot,
-    ) -> Box<HashMap<Atom, PropSlot, FxBuildHasher>> {
-        let mut map = HashMap::with_hasher(FxBuildHasher);
+        prop_count: u16,
+    ) -> Box<ShapeLookup> {
+        let mut entries = Vec::with_capacity(usize::from(prop_count));
         let mut cursor = parent;
         while cursor.is_dynamic() {
             let Some(shape) = self.shapes.get(cursor.0 as usize) else {
                 break;
             };
-            map.insert(shape.atom, shape.slot);
+            entries.push((shape.atom, shape.slot));
             cursor = shape.parent.unwrap_or(ShapeId::EMPTY);
         }
-        map.insert(atom, slot);
-        Box::new(map)
+        entries.push((atom, slot));
+        if prop_count <= MAX_FAST_LOOKUP_PROPS {
+            return Box::new(ShapeLookup::Flat(entries.into_boxed_slice()));
+        }
+        let mut map = HashMap::with_hasher(FxBuildHasher);
+        for (key, value) in entries {
+            map.insert(key, value);
+        }
+        Box::new(ShapeLookup::Hash(Box::new(map)))
     }
 
     /// Adds `atom` to `parent`, reusing an existing transition when possible.
@@ -343,8 +362,8 @@ impl ShapeTable {
             offset: parent_shape.prop_count,
             flags,
         };
-        let lookup = if prop_count > MAX_FAST_LOOKUP_PROPS {
-            Some(self.build_lookup(parent, atom, slot))
+        let lookup = if prop_count >= FLAT_LOOKUP_MIN_PROPS {
+            Some(self.build_lookup(parent, atom, slot, prop_count))
         } else {
             None
         };
@@ -365,10 +384,21 @@ impl ShapeTable {
     }
 
     /// Looks up an own-property slot in `shape`.
+    #[inline]
     pub fn lookup(&self, shape: ShapeId, atom: Atom) -> Option<PropSlot> {
         let data = self.shapes.get(shape.0 as usize)?;
-        if let Some(map) = &data.lookup {
-            return map.get(&atom).copied();
+        if let Some(lookup) = &data.lookup {
+            return match &**lookup {
+                ShapeLookup::Flat(entries) => {
+                    for &(key, slot) in entries.iter() {
+                        if key == atom {
+                            return Some(slot);
+                        }
+                    }
+                    None
+                }
+                ShapeLookup::Hash(map) => map.get(&atom).copied(),
+            };
         }
         let mut cursor = shape;
         while cursor.is_dynamic() {
