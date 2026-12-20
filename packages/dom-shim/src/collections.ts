@@ -42,6 +42,7 @@ import {
   nodeListGetters,
   sheetCache,
   hasLiveWrapper,
+  liveWrapper,
   nodeOwnerDoc,
   type NodeOwnerDocument,
 } from "./registries.js";
@@ -69,7 +70,13 @@ import type {
 import type { HTMLElement } from "./element/html-element.js";
 import type { NodeBase, WrapperInfo } from "./node-base.js";
 import type { ParsedElement } from "./parser.js";
-import { cloneWrapper, dropUnwrappedSubtrees, stampOwnerDocument } from "./node-base.js";
+import {
+  SUBTREE_FLAGS,
+  SUBTREE_HAS_CHILDREN,
+  cloneWrapper,
+  dropUnwrappedSubtrees,
+  stampOwnerDocument,
+} from "./node-base.js";
 import { makeStylePropertyMap } from "./css-typed-om.js";
 
 // Captured once so a page that replaces Object.create/Object.assign cannot change how the
@@ -3542,6 +3549,8 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
     if (text) {
       mirrorTextId = dom.createTextNode(text);
       dom.appendChildNode(id, mirrorTextId);
+      const w = liveWrapper(id);
+      if (w) w[SUBTREE_FLAGS] |= SUBTREE_HAS_CHILDREN;
     }
   }
   function reparseFromText(text: string) {

@@ -7,10 +7,18 @@
 import type { RawCdpMutation } from "@kitesurf/jsrpc-types/shared";
 import type { DomHandle } from "../../core/pkg/kitesurf_core";
 import { dom, cdpMutations, type DomOperation } from "./state.js";
+import { liveWrapper } from "./registries.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
 import { isAttachedToDocument, safeChildNodeCount } from "./mutations/attached.js";
 import { ksInternals } from "./internals.js";
 import { namedGlobalIdOf, updateNamedGlobal } from "./window.js";
+import {
+  enqueueRemoveAttribute,
+  enqueueSetAttribute,
+  enqueueSetNodeText,
+  isWriteBatchEnabled,
+} from "./write-batch.js";
+import { SUBTREE_HAS_ID, markNodeSubtreeUnknown, propagateSubtreeFlags } from "./node-base.js";
 
 // Bound on first use because `dom` is still null at module load.
 let domSetAttr: DomHandle["setAttribute"] | null = null;
@@ -25,6 +33,53 @@ function bindAttrFns() {
 
 /** Applies a queued operation; direct node methods record structural CDP events separately. */
 function recordOpImpl(op: DomOperation): void {
+  if (op.kind === "setAttribute" && op.name === "id") {
+    const w = liveWrapper(op.node);
+    if (w) propagateSubtreeFlags(w, SUBTREE_HAS_ID);
+  }
+  if (isWriteBatchEnabled()) {
+    if (op.kind === "setAttribute") {
+      const value = op.value ?? "";
+      const previousId = op.name === "id" ? namedGlobalIdOf(op.node) : null;
+      enqueueSetAttribute(op.node, op.name, value);
+      bumpMutationSeq({ attribute: op.name, node: op.node });
+      if (op.name === "id") updateNamedGlobal(previousId, value);
+      if (ksInternals.cdpDomActive) {
+        cdpMutations.push({
+          kind: "attributeModified",
+          nodeId: op.node,
+          name: op.name,
+          value,
+        });
+      }
+      return;
+    }
+    if (op.kind === "removeAttribute") {
+      const previousId = op.name === "id" ? namedGlobalIdOf(op.node) : null;
+      enqueueRemoveAttribute(op.node, op.name);
+      bumpMutationSeq({ attribute: op.name, node: op.node });
+      if (op.name === "id") updateNamedGlobal(previousId, null);
+      if (ksInternals.cdpDomActive) {
+        cdpMutations.push({
+          kind: "attributeRemoved",
+          nodeId: op.node,
+          name: op.name,
+        });
+      }
+      return;
+    }
+    if (op.kind === "setNodeText") {
+      const text = op.text ?? "";
+      enqueueSetNodeText(op.node, text);
+      bumpMutationSeq("data");
+      recordCdpMutationImpl({
+        kind: "characterDataModified",
+        nodeId: op.node,
+        characterData: text,
+      });
+      return;
+    }
+  }
   bindAttrFns();
   if (op.kind === "setAttribute" && domSetAttr) {
     const value = op.value ?? "";
@@ -94,6 +149,10 @@ function recordOpImpl(op: DomOperation): void {
       case "appendChildHtml":
       case "setInnerHtml":
         const parentId = op.kind === "appendChildHtml" ? op.parent : op.node;
+        {
+          const target = liveWrapper(parentId);
+          if (target) markNodeSubtreeUnknown(target);
+        }
         recordCdpMutationImpl({
           kind: "childNodeCountUpdated",
           nodeId: parentId,

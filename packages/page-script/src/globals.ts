@@ -4,7 +4,7 @@
 
 // Installs browser-facing globals and adapters in the PageScript realm.
 
-import { isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
+import { flushPendingDomWrites, isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";
 import type { BuildDocumentResult, ShimDocument, ShimNavigator, ShimWindow } from "./types.ts";
@@ -671,6 +671,7 @@ export function installGlobals(
         ) {
           const body = args.length ? String(args[args.length - 1]) : "";
           const params = args.slice(0, -1).map(String).join(",");
+          flushPendingDomWrites();
           const generatedFunction = ks_eval_page("(function(" + params + "){" + body + "})");
           if (typeof generatedFunction === "function") return generatedFunction;
         }
@@ -826,6 +827,7 @@ export function installGlobals(
           typeof e.message === "string" &&
           e.message.includes("Code generation from strings disallowed")
         ) {
+          flushPendingDomWrites();
           return ks_eval_page(src);
         }
         throw e;

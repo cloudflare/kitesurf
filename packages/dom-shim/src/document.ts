@@ -15,6 +15,10 @@ import {
   isElementNode,
   isDoctypeNode,
   mintedNode,
+  mintFreshHtmlElement,
+  mintFreshTextNode,
+  mintFreshCommentNode,
+  mintFreshFragmentNode,
   makeNodeList,
   makeHtmlCollection,
   makeChildrenCollection,
@@ -46,6 +50,12 @@ import {
   topoFirstElementChild,
   topoLastElementChild,
 } from "./topology.js";
+import {
+  enqueueCreateComment,
+  enqueueCreateElement,
+  enqueueCreateText,
+  isWriteBatchEnabled,
+} from "./write-batch.js";
 import {
   elemNs,
   xmlOwned,
@@ -1059,18 +1069,8 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // distinct there. Both create an element in the HTML namespace.
     const isHtmlDocument = this.contentType === "text/html";
     const localName = isHtmlDocument ? t.replace(/[A-Z]/g, (c) => c.toLowerCase()) : t;
-    // The HTML entry point lowercases its wasm tag; the verbatim one keeps
-    // the case an XML document needs for selectors and serialization.
-    const id = isHtmlDocument
-      ? dom.createElement(localName)
-      : dom.createElementVerbatim(localName, HTML_NS);
-    if (localName === "script") {
-      markRuntimeCreatedScript(id);
-      markForceAsyncScript(id);
-    }
-    // HTML elements with pure-ASCII names match wasm's lowercase localName and
-    // uppercase nodeName, so elemNs is only needed for XML documents or non-ASCII
-    // names (where Rust's to_lowercase differs from ASCII lowercasing).
+    // HTML elements with pure-ASCII names match wasm's lowercase localName and uppercase
+    // nodeName, so elemNs is only needed for XML documents or non-ASCII names.
     let nonAscii = false;
     if (isHtmlDocument) {
       for (let i = 0; i < localName.length; i++) {
@@ -1079,6 +1079,16 @@ class DocumentImpl extends NodeBase implements Idl.Document {
           break;
         }
       }
+    }
+    const useBatchedHtml = isHtmlDocument && !nonAscii && isWriteBatchEnabled();
+    const id = useBatchedHtml
+      ? enqueueCreateElement(localName)
+      : isHtmlDocument
+        ? dom.createElement(localName)
+        : dom.createElementVerbatim(localName, HTML_NS);
+    if (localName === "script") {
+      markRuntimeCreatedScript(id);
+      markForceAsyncScript(id);
     }
     if (!isHtmlDocument || nonAscii) {
       // createElement never splits on a colon: prefix is null. viaNS=false
@@ -1092,7 +1102,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // The fast path answers from the wasm node name, not this qname; keep it
     // away from an XML element whose case it cannot reproduce.
     if (!isHtmlDocument) fastpathMarkSpecial(id);
-    const node = mintedNode(id, ELEMENT_NODE);
+    const node = useBatchedHtml
+      ? mintFreshHtmlElement(id, localName)
+      : mintedNode(id, ELEMENT_NODE);
     if (typeof options === "object" && options !== null && typeof options.is === "string") {
       customElementIsValue.set(node, options.is);
     }
@@ -1178,7 +1190,12 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   }
   createTextNode(data: string): TextNode {
     // WebIDL DOMString conversion preserves "null" and "undefined".
-    const id = dom.createTextNode(String(data));
+    const text = String(data);
+    if (isWriteBatchEnabled()) {
+      const id = enqueueCreateText(text);
+      return mintFreshTextNode(id, text);
+    }
+    const id = dom.createTextNode(text);
     return mintedNode(id, TEXT_NODE);
   }
   // Blitz has no detached attributes, so this builds the same Attr object
@@ -1204,6 +1221,11 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   createComment(data: string): CommentNode {
     // WebIDL DOMString conversion preserves "null" and "undefined".
     const text = String(data);
+    if (isWriteBatchEnabled()) {
+      const id = enqueueCreateComment(text);
+      commentData.set(id, text);
+      return mintFreshCommentNode(id, text);
+    }
     const id = dom.createComment(text);
     // Blitz's create_comment_node takes no data, so keep it here.
     commentData.set(id, text);
@@ -1257,6 +1279,11 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   // The wasm node is a <div>; fragmentIds makes nodeFor wrap it as a
   // DocumentFragment. Limitation: a "div" selector can match the fragment.
   createDocumentFragment(): DocumentFragmentImpl {
+    if (isWriteBatchEnabled()) {
+      const id = enqueueCreateElement("div");
+      fragmentIds.add(id);
+      return mintFreshFragmentNode(id);
+    }
     const id = dom.createElement("div");
     fragmentIds.add(id);
     return mintedNode(id, DOCUMENT_FRAGMENT_NODE);

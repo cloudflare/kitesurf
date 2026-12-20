@@ -5,6 +5,13 @@
 // Zero-copy linear-memory reader over DomHandle's paged DOM topology table.
 
 import { dom, registerDocumentResetHook } from "./state.js";
+import {
+  flushPendingAttrWrite,
+  flushPendingSubtreeAttrWrites,
+  flushPendingTreeWrites,
+  hasPendingChildInserts,
+  hasPendingSubtreeIdWrites,
+} from "./write-batch.js";
 
 /** Returned by integer topology readers when callers must fall back to wasm. */
 export const TOPO_FALLBACK = -2;
@@ -133,6 +140,7 @@ function noteFastPathHit(): void {
 }
 
 function getTopo(): Uint32Array | null {
+  flushPendingTreeWrites();
   if (
     topoHdr !== null &&
     topoHdr.byteLength !== 0 &&
@@ -158,8 +166,8 @@ function getTopo(): Uint32Array | null {
   return refreshTopo();
 }
 
-/** Returns the cached view only when already clean in wasm (never triggers a rebuild). */
-function getTopoIfClean(): Uint32Array | null {
+/** Returns the cached view only when already clean in wasm, without flushing tree writes. */
+function getTopoIfCleanNoFlush(): Uint32Array | null {
   if (
     topoHdr !== null &&
     topoHdr.byteLength !== 0 &&
@@ -175,6 +183,12 @@ function getTopoIfClean(): Uint32Array | null {
   const hdr = ensureHeader();
   if (hdr === null || hdr.length <= HDR_EPOCH || hdr[HDR_EPOCH] === 0) return null;
   return refreshTopo();
+}
+
+/** Returns the cached view only when already clean in wasm (never triggers a rebuild). */
+function getTopoIfClean(): Uint32Array | null {
+  flushPendingTreeWrites();
+  return getTopoIfCleanNoFlush();
 }
 
 /** Whether the document has had any shadow roots attached, or null on fallback. */
@@ -402,7 +416,8 @@ export function topoElementChildIds(id: number): number[] | null {
 
 export function topoHasId(id: number): boolean | null {
   if (id < 0) return null;
-  const topo = getTopoIfClean();
+  flushPendingAttrWrite(id);
+  const topo = getTopoIfCleanNoFlush();
   const dir = topoDir;
   if (topo === null || dir === null) return null;
   const base = liveBase(dir, topo, id);
@@ -412,7 +427,8 @@ export function topoHasId(id: number): boolean | null {
 
 export function topoHasAttrs(id: number): boolean | null {
   if (id < 0) return null;
-  const topo = getTopoIfClean();
+  flushPendingAttrWrite(id);
+  const topo = getTopoIfCleanNoFlush();
   const dir = topoDir;
   if (topo === null || dir === null) return null;
   const base = liveBase(dir, topo, id);
@@ -480,9 +496,59 @@ function pushChildrenForward(
   return true;
 }
 
+/** Whether any strict descendant of `rootId` has an unprefixed `id`, or null on fallback. */
+export function topoSubtreeHasAnyId(rootId: number): boolean | null {
+  if (rootId < 0 || hasPendingSubtreeIdWrites()) return null;
+  const topo = getTopoIfCleanNoFlush();
+  const dir = topoDir;
+  if (topo === null || dir === null) return null;
+  const rootBase = liveBase(dir, topo, rootId);
+  if (rootBase < 0) return null;
+  if (topo[rootBase + OFF_CHILD_ELEM_COUNT] === 0) return false;
+  const stack: number[] = [];
+  if (!pushChildrenForward(dir, topo, rootBase, stack)) return null;
+  while (stack.length > 0) {
+    const id = stack.pop();
+    if (id === undefined) break;
+    const base = liveBase(dir, topo, id);
+    if (base < 0) return null;
+    if ((topo[base + OFF_FLAGS] & FLAG_HAS_ID) !== 0) return true;
+    if (topo[base + OFF_CHILD_ELEM_COUNT] > 0 && !pushChildrenForward(dir, topo, base, stack)) {
+      return null;
+    }
+  }
+  return false;
+}
+
+/** Strict descendants of `rootId` when the topology table is clean and no inserts are pending. */
+export function topoCleanSubtreeIds(rootId: number): number[] | null {
+  if (rootId < 0 || hasPendingChildInserts()) return null;
+  const topo = getTopoIfCleanNoFlush();
+  const dir = topoDir;
+  if (topo === null || dir === null) return null;
+  const rootBase = liveBase(dir, topo, rootId);
+  if (rootBase < 0) return null;
+  if (topo[rootBase + OFF_CHILD_COUNT] === 0) return [];
+  const out: number[] = [];
+  const stack: number[] = [];
+  if (!pushChildrenForward(dir, topo, rootBase, stack)) return null;
+  while (stack.length > 0) {
+    const id = stack.pop();
+    if (id === undefined) break;
+    const base = liveBase(dir, topo, id);
+    if (base < 0) return null;
+    out.push(id);
+    if (topo[base + OFF_CHILD_COUNT] > 0 && !pushChildrenForward(dir, topo, base, stack)) {
+      return null;
+    }
+  }
+  return out;
+}
+
 /** Strict descendants of `rootId` with a non-empty unprefixed `id`, in preorder. */
 export function topoSubtreeIdNodes(rootId: number): number[] | null {
   if (rootId < 0) return null;
+  flushPendingSubtreeAttrWrites();
   const topo = getTopoIfClean();
   const dir = topoDir;
   if (topo === null || dir === null) return null;

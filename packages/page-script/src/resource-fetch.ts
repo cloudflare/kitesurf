@@ -11,6 +11,7 @@ import {
   responseIsOpaque,
 } from "@kitesurf/script-gate/gateway-headers";
 import { encodingFromContentType } from "@kitesurf/dom-shim/html-encoding";
+import { flushPendingDomWrites } from "./dom-shim.js";
 import { __setBridgeFetchResource, DomHandle } from "./wasm-glue.js";
 import {
   CLASS_IMAGE_VIEWPORT,
@@ -965,6 +966,7 @@ export async function fetchResource(
     const deliverResource = dom?.deliverResource;
     if (dom && deliverResource) {
       const deliverBytes = (): boolean => {
+        flushPendingDomWrites();
         const opaque = result.opaqueImage;
         if (opaque && dom.deliverResourceMeta) {
           return dom.deliverResourceMeta(id, opaque.key, opaque.w, opaque.h);

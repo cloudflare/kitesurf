@@ -19,7 +19,7 @@ import {
   shadowRootModes,
   shadowRootOptions,
 } from "../state.js";
-import { ensureTemplateContent, isTemplateElement } from "../node-base.js";
+import { ensureTemplateContent, isTemplateElement, markNodeSubtreeUnknown } from "../node-base.js";
 import { nodeOwnerDoc } from "../registries.js";
 import type { NodeBase } from "../node-base.js";
 import { ELEMENT_NODE, HTML_NS, TEXT_NODE } from "../constants.js";
@@ -219,6 +219,7 @@ Object.defineProperty(Element.prototype, "attachShadow", {
     if (rootId < 0) {
       throw new DOMException("Unable to attach a shadow root here", "NotSupportedError");
     }
+    markNodeSubtreeUnknown(this);
     shadowRootModes.set(rootId, mode);
     shadowRootOptions.set(rootId, {
       delegatesFocus: Boolean(opts.delegatesFocus),

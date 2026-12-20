@@ -298,6 +298,30 @@ impl NodeHandleMap {
         external
     }
 
+    /// Reserve `count` consecutive external handles for batched JS node creation.
+    pub(crate) fn reserve_external_ids(&mut self, count: u32) -> u32 {
+        let start = self.next_external;
+        self.next_external = self
+            .next_external
+            .checked_add(count)
+            .expect("external node handle space exhausted");
+        start
+    }
+
+    /// Bind a previously reserved external handle to a newly created internal node.
+    pub(crate) fn bind_reserved_external(&mut self, external: u32, internal: NodeId) -> bool {
+        if (external as usize) < self.seeded_versions.len() || external >= self.next_external {
+            return false;
+        }
+        self.dynamic_forward.insert(external, internal);
+        if let Some(previous) = self.set_latest(slot_of(internal), external) {
+            if let Some(previous_id) = self.resolve(previous) {
+                self.displaced.insert(previous_id, previous);
+            }
+        }
+        true
+    }
+
     /// Make `external` the latest handle of `slot` and return the one it replaced.
     fn set_latest(&mut self, slot: usize, external: u32) -> Option<u32> {
         if slot <= self.seeded_versions.len() {

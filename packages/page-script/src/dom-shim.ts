@@ -26,6 +26,7 @@ export {
   setEventListenerGate,
   armKsOtel,
   ksSpan,
+  flushPendingDomWrites,
 } from "@kitesurf/dom-shim/contract";
 export type {
   BuildDocumentOpts,
