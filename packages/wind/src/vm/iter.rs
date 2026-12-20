@@ -759,11 +759,6 @@ pub(crate) fn handle_yield(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Val
                 vm.root_temp(delegate_value); vm.root_temp(next_value); vm.root_temp(yielded);
             }
         }
-    } else if async_gen {
-        match await_sync(vm, host, value) {
-            Ok(result) => { yielded = result; vm.root_temp(yielded); }
-            Err(error) => { vm.exit_roots(base); return raise_step_error(vm, instr_pc, error); }
-        }
     } else { vm.root_temp(yielded); }
     let meta = GenMeta { pc: instr_pc + 2, reg: dest_reg, yielded, delegate: delegate_value, next: next_value, yieldstar, initial: false };
     if frame.has_flag(FRAME_IS_INVOKE) && frame.has_flag(FRAME_IS_GENERATOR) {
