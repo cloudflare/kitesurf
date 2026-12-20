@@ -4,11 +4,12 @@
 
 //! Cold class creation, super-call, Rust-invoked construct, and unwind helpers.
 
-use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
+use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, with_roots};
 use crate::compiler::bytecode::{ChunkFlags, Opcode, decode_op};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CTOR, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
+use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 use super::call::{body_of, caller_top, is_host_callable, pin_chunk, pop_frame_cleanup, restore_regs};
@@ -18,6 +19,15 @@ use super::frame::{
 };
 use super::Vm;
 use super::{property, upvalue};
+
+// Constructor payload tags from `builtins/typed_array/view.rs`.
+const TAG_ARRAY_BUFFER: u64 = 0x201;
+const TAG_SHARED_ARRAY_BUFFER: u64 = 0x202;
+const TAG_DATA_VIEW: u64 = 0x203;
+const NEW_TARGET_ATOM: &str = "\0ks_new_target";
+const FALLBACK_PROTO_ATOM: &str = "\0ks_new_target_fallback";
+const PROTOTYPE_READ_ATOM: &str = "\0ks_new_target_read";
+const PROTOTYPE_GETTER_ATOM: &str = "\0ks_new_target_getter";
 
 /// Reads `prototype` through own inline slots without invoking accessors.
 pub(crate) fn fast_prototype(
@@ -267,6 +277,101 @@ fn construct_with_target(
     }
 }
 
+// `typed_array::view::to_index` caps at u32::MAX, but array buffer lengths
+// up to MAX_SAFE_INTEGER are valid until allocation, after prototype lookup.
+fn large_buffer_length_checks_prototype_first(header: ObjHeader, args: &[Value]) -> bool {
+    if !matches!(header.payload, TAG_ARRAY_BUFFER | TAG_SHARED_ARRAY_BUFFER) {
+        return false;
+    }
+    let Some(number) = args.first().copied().and_then(Value::as_f64) else {
+        return false;
+    };
+    let truncated = number.trunc();
+    truncated > f64::from(u32::MAX) && truncated <= 9_007_199_254_740_991.0
+}
+
+/// Resolves `new_target.prototype`, falling back to its constructor's prototype.
+fn new_target_prototype_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        let new_target_atom = vm.atoms.intern(NEW_TARGET_ATOM);
+        let fallback_atom = vm.atoms.intern(FALLBACK_PROTO_ATOM);
+        let new_target = property::get_property(vm, host, this, new_target_atom)?;
+        let fallback = property::get_property(vm, host, this, fallback_atom)?;
+        vm.root_temp(new_target);
+        vm.root_temp(fallback);
+        let proto = property::get_property(vm, host, new_target, vm.atom_prototype)?;
+        let resolved = if proto.is_object() { proto } else { fallback };
+        if let Some(id) = this.as_object() {
+            let read_atom = vm.atoms.intern(PROTOTYPE_READ_ATOM);
+            let _ = property::define_data_property(
+                vm,
+                host,
+                id,
+                read_atom,
+                Value::TRUE,
+                PropertyFlags::NONE,
+            );
+        }
+        Ok(resolved)
+    })
+}
+
+fn new_target_prototype_getter_value(vm: &mut Vm) -> Value {
+    let atom = vm.atoms.intern(PROTOTYPE_GETTER_ATOM);
+    if let Some(binding) = vm.global_binding(atom) {
+        return binding.value;
+    }
+    let getter = vm.register_native(atom, new_target_prototype_getter);
+    vm.declare_global(atom, getter, true);
+    getter
+}
+
+/// Builds the constructor receiver a native constructor reads `prototype` from.
+fn new_target_context(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: ObjectId,
+    header: ObjHeader,
+    new_target: Value,
+) -> Result<Value, JsError> {
+    let fallback = fast_prototype(vm, callee, vm.atom_prototype)
+        .flatten()
+        .or(vm.intrinsics.object_proto)
+        .map_or(Value::UNDEFINED, Value::from_object);
+    let getter = new_target_prototype_getter_value(vm);
+    vm.root_temp(fallback);
+    vm.root_temp(getter);
+    vm.root_temp(new_target);
+    let mut context_header = ObjHeader::new(ObjectKind::NativeFn);
+    context_header.proto = header.proto;
+    context_header.payload = header.payload;
+    context_header.flags = header.flags;
+    context_header.aux_u32 = header.aux_u32;
+    let id = vm.rooted_alloc_object(SlabClass::Class2, context_header);
+    let context = Value::from_object(id);
+    vm.root_temp(context);
+    let prototype_atom = vm.atom_prototype;
+    property::define_accessor_property(vm, id, prototype_atom, getter, Value::UNDEFINED)?;
+    let new_target_atom = vm.atoms.intern(NEW_TARGET_ATOM);
+    let fallback_atom = vm.atoms.intern(FALLBACK_PROTO_ATOM);
+    property::define_data_property(
+        vm,
+        host,
+        id,
+        new_target_atom,
+        new_target,
+        PropertyFlags::NONE,
+    )?;
+    property::define_data_property(vm, host, id, fallback_atom, fallback, PropertyFlags::NONE)?;
+    Ok(context)
+}
+
 fn construct_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -288,6 +393,35 @@ fn construct_native(
             "native function is missing",
         ));
     };
+    let needs_context = new_target.to_bits() != callee.to_bits()
+        && matches!(
+            header.payload,
+            TAG_ARRAY_BUFFER | TAG_SHARED_ARRAY_BUFFER | TAG_DATA_VIEW
+        );
+    if needs_context {
+        let Some(callee_id) = callee.as_object() else {
+            return Err(JsError::new(
+                ErrorKind::TypeError,
+                "value is not a constructor",
+            ));
+        };
+        return with_roots(vm, |vm| {
+            if large_buffer_length_checks_prototype_first(header, args) {
+                let proto = property::get_property(vm, host, new_target, vm.atom_prototype)?;
+                let _ = proto;
+            }
+            let context = new_target_context(vm, host, callee_id, header, new_target)?;
+            vm.root_temp(context);
+            let result = (native.func)(vm, host, context, args)?;
+            vm.root_temp(result);
+            let read_atom = vm.atoms.intern(PROTOTYPE_READ_ATOM);
+            let read = property::get_property(vm, host, context, read_atom)?;
+            if read.as_bool() != Some(true) {
+                apply_new_target_prototype(vm, host, result, new_target)?;
+            }
+            Ok(result)
+        });
+    }
     let result = (native.func)(vm, host, callee, args)?;
     if new_target.to_bits() != callee.to_bits() {
         apply_new_target_prototype(vm, host, result, new_target)?;

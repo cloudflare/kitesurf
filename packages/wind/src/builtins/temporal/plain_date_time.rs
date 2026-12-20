@@ -154,7 +154,7 @@ fn get_week_of_year(
 ) -> R<Value> {
     Ok(match read_datetime(vm, this)?.week_of_year() {
         Some(value) => Value::from_i32(i32::from(value)),
-        None => Value::NULL,
+        None => Value::UNDEFINED,
     })
 }
 
@@ -166,7 +166,7 @@ fn get_year_of_week(
 ) -> R<Value> {
     Ok(match read_datetime(vm, this)?.year_of_week() {
         Some(value) => Value::from_i32(value),
-        None => Value::NULL,
+        None => Value::UNDEFINED,
     })
 }
 

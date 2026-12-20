@@ -104,59 +104,7 @@ pub(crate) fn construct_function(
     args: &[Value],
     new_target: Value,
 ) -> R<Value> {
-    if let Some(id) = target.as_object()
-        && super::reflect::is_proxy(vm, id)
-    {
-        return proxy_construct(vm, host, id, args, new_target);
-    }
-    construct_ordinary(vm, host, target, args, new_target)
-}
-fn construct_ordinary(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    args: &[Value],
-    new_target: Value,
-) -> R<Value> {
-    let Some(id) = target.as_object() else {
-        return Err(type_error("value is not a constructor"));
-    };
-    let header = vm.heap.header(id);
-    match header.kind {
-        ObjectKind::Closure => construct_closure(vm, host, target, args, new_target),
-        ObjectKind::NativeFn => vm.construct_value_with_target(host, target, args, new_target),
-        ObjectKind::Host if header.flags & FLAG_CALLABLE != 0 => {
-            host.host_construct(vm, header.host_handle(), target, args)
-        }
-        _ => Err(type_error("value is not a constructor")),
-    }
-}
-fn construct_closure(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    args: &[Value],
-    new_target: Value,
-) -> R<Value> {
-    with_roots(vm, |vm| {
-        vm.root_temp(target);
-        vm.root_temp(new_target);
-        for &value in args {
-            vm.root_temp(value);
-        }
-        let proto_atom = vm.atoms.intern("prototype");
-        let proto_value = object_get(vm, host, new_target, proto_atom, new_target)?;
-        let proto = proto_value.as_object().or(vm.intrinsics.object_proto);
-        let mut header = ObjHeader::new(ObjectKind::Ordinary);
-        header.shape = ShapeId::EMPTY;
-        header.proto = proto;
-        let id = vm.rooted_alloc_object(SlabClass::Class3, header);
-        let instance = Value::from_object(id);
-        vm.root_temp(instance);
-        let result = call_function(vm, host, target, instance, args)?;
-        vm.root_temp(result);
-        Ok(if result.is_object() { result } else { instance })
-    })
+    vm.construct_value_with_target(host, target, args, new_target)
 }
 fn same_optional(vm: &Vm, incoming: Option<Value>, current: Value) -> bool {
     incoming.is_none_or(|value| same_value(vm, value, current))
