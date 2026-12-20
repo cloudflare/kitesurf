@@ -15,3 +15,4 @@ pub mod json_codec;
 pub mod annex_b_string;
 pub mod string_ops;
 pub mod uri;
+pub mod typed_array_ops;
