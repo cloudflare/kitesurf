@@ -220,7 +220,7 @@ impl<'a> Compiler<'a> {
             ExprKind::Super => self.emit_this(dst, span),
             ExprKind::Array { elems } => self.emit_array_literal(dst, *elems, span),
             ExprKind::Object { props } => self.emit_object_literal(dst, *props, span),
-            ExprKind::Template { parts } => self.emit_template(dst, *parts, span),
+            ExprKind::Template { parts } => self.emit_template_ast(dst, *parts, span),
             ExprKind::TaggedTemplate { tag, parts } => {
                 self.emit_tagged_template(dst, *tag, *parts, span)
             }
@@ -235,7 +235,9 @@ impl<'a> Compiler<'a> {
                 }
                 self.emit_unary(dst, op, arg, span)
             }
-            ExprKind::Update { op, prefix, arg } => self.emit_update(dst, *op, *prefix, *arg, span),
+            ExprKind::Update { op, prefix, arg } => {
+                self.emit_update_ast(dst, *op, *prefix, *arg, span)
+            }
             ExprKind::Binary { op, left, right } => {
                 let (op, left, right) = (*op, *left, *right);
                 if let Some(folded) = self.fold_expr(expr) {
@@ -308,14 +310,7 @@ impl<'a> Compiler<'a> {
         match &node.kind {
             ExprKind::Paren { inner } => return self.emit_discard_expr(*inner),
             ExprKind::Update { op, arg, .. } => {
-                if let ExprKind::Identifier(atom) = self.arena.expr(*arg).kind
-                    && let Resolved::Local { reg, .. } = self.resolve_name(atom)?
-                {
-                    let imm = match op {
-                        UpdateOp::Increment => 1,
-                        UpdateOp::Decrement => -1,
-                    };
-                    self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
+                if self.emit_update_discard_maybe(*op, *arg, span)? {
                     return Ok(());
                 }
             }
