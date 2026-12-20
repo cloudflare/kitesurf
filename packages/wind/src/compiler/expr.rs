@@ -14,6 +14,8 @@ use crate::error::Span;
 use crate::parser::ast::*;
 use crate::value::Value;
 
+mod call;
+
 fn binary_opcode(op: BinaryOp) -> Option<Opcode> {
     Some(match op {
         BinaryOp::Add => Opcode::Add,
@@ -218,7 +220,7 @@ impl<'a> Compiler<'a> {
             ExprKind::Identifier(atom) => self.emit_identifier_into(*atom, span.start, span, dst),
             ExprKind::This => self.emit_this(dst, span),
             ExprKind::Super => self.emit_this(dst, span),
-            ExprKind::Array { elems } => self.emit_array_literal(dst, *elems, span),
+            ExprKind::Array { elems } => self.emit_array_expr(dst, *elems, span),
             ExprKind::Object { props } => self.emit_object_literal(dst, *props, span),
             ExprKind::Template { parts } => self.emit_template_ast(dst, *parts, span),
             ExprKind::TaggedTemplate { tag, parts } => {
@@ -262,7 +264,7 @@ impl<'a> Compiler<'a> {
                 property,
                 optional,
             } => {
-                if *optional {
+                if *optional || self.chain_needs_optional(expr) {
                     self.emit_optional_chain(expr, dst)
                 } else {
                     self.emit_member_into(dst, *object, *property, span)
@@ -273,7 +275,7 @@ impl<'a> Compiler<'a> {
                 args,
                 optional,
             } => {
-                if *optional {
+                if *optional || self.chain_needs_optional(expr) {
                     self.emit_optional_chain(expr, dst)
                 } else if let ExprKind::Member {
                     object,
@@ -402,25 +404,29 @@ impl<'a> Compiler<'a> {
             }
             UnaryOp::Typeof => self.emit_typeof(dst, arg, span),
             UnaryOp::Plus => {
-                let (reg, mark) = self.operand_reg(arg)?;
+                let mark = self.temp_mark();
+                let reg = self.operand_reg_or_scratch(arg, dst)?;
                 self.emit_ext(ExtOp::Pos, dst as u16, reg as u32, span);
                 self.free_temps(mark);
                 Ok(())
             }
             UnaryOp::Minus => {
-                let (reg, mark) = self.operand_reg(arg)?;
+                let mark = self.temp_mark();
+                let reg = self.operand_reg_or_scratch(arg, dst)?;
                 self.emit_abx(Opcode::Neg, dst, reg as u16, span);
                 self.free_temps(mark);
                 Ok(())
             }
             UnaryOp::BitNot => {
-                let (reg, mark) = self.operand_reg(arg)?;
+                let mark = self.temp_mark();
+                let reg = self.operand_reg_or_scratch(arg, dst)?;
                 self.emit_ext(ExtOp::BitNot, dst as u16, reg as u32, span);
                 self.free_temps(mark);
                 Ok(())
             }
             UnaryOp::Not => {
-                let (reg, mark) = self.operand_reg(arg)?;
+                let mark = self.temp_mark();
+                let reg = self.operand_reg_or_scratch(arg, dst)?;
                 self.emit_abx(Opcode::Not, dst, reg as u16, span);
                 self.free_temps(mark);
                 Ok(())
@@ -476,7 +482,8 @@ impl<'a> Compiler<'a> {
             self.emit_ext(ExtOp::TypeOfGlobal, dst as u16, atom_idx as u32, span);
             return Ok(());
         }
-        let (reg, mark) = self.operand_reg(arg)?;
+        let mark = self.temp_mark();
+        let reg = self.operand_reg_or_scratch(arg, dst)?;
         self.emit_ext(ExtOp::TypeOf, dst as u16, reg as u32, span);
         self.free_temps(mark);
         Ok(())
@@ -536,7 +543,8 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         if let Some(imm) = self.fused_imm(op, left, right) {
-            let (lreg, mark) = self.operand_reg(left)?;
+            let mark = self.temp_mark();
+            let lreg = self.binary_left_operand(left, right, dst, span)?;
             self.emit_abci(Opcode::AddIntImm, dst, lreg, imm, span);
             self.free_temps(mark);
             return Ok(());
@@ -544,22 +552,26 @@ impl<'a> Compiler<'a> {
         if let Some(spec) = binary_const_op(op) {
             if let Some(value) = self.const_expr_value(right) {
                 let mark = self.temp_mark();
-                let lreg = self.prepare_binary_left(left, right, span)?;
+                let lreg = self.binary_left_operand(left, right, dst, span)?;
                 let result = self.emit_binary_const(dst, spec, lreg, value, false, span);
                 self.free_temps(mark);
                 return result;
             }
             if let Some(value) = self.const_expr_value(left) {
                 let mark = self.temp_mark();
-                let rreg = self.operand_reg(right)?.0;
+                let rreg = self.operand_reg_or_scratch(right, dst)?;
                 let result = self.emit_binary_const(dst, spec, rreg, value, true, span);
                 self.free_temps(mark);
                 return result;
             }
         }
         let mark = self.temp_mark();
-        let left_reg = self.prepare_binary_left(left, right, span)?;
-        let right_reg = self.operand_reg(right)?.0;
+        let left_reg = self.binary_left_operand(left, right, dst, span)?;
+        let right_reg = if left_reg != dst && self.is_scratch_reg(dst) {
+            self.operand_reg_or_scratch(right, dst)?
+        } else {
+            self.operand_reg(right)?.0
+        };
         self.emit_binary_regs(dst, op, left_reg, right_reg, span);
         self.free_temps(mark);
         Ok(())
@@ -634,7 +646,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn prepare_binary_left(
+    pub(super) fn prepare_binary_left(
         &mut self,
         left: ExprId,
         right: ExprId,
@@ -652,7 +664,7 @@ impl<'a> Compiler<'a> {
         Ok(reg)
     }
 
-    fn left_is_captured(&self, expr: ExprId) -> bool {
+    pub(super) fn left_is_captured(&self, expr: ExprId) -> bool {
         let mut id = expr;
         while let ExprKind::Paren { inner } = self.arena.expr(id).kind {
             id = inner;
@@ -736,34 +748,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn emit_computed_method_call(
-        &mut self,
-        dst: u8,
-        object: ExprId,
-        key_expr: ExprId,
-        args: Range,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let arena = self.arena;
-        let arg_ids = arena.expr_items(args);
-        let argc = arg_ids.len() as u16;
-        let mark = self.temp_mark();
-        let base = self.alloc_temps(2 + argc, span)?;
-        self.compile_expr_to(object, base + 1)?;
-        let key = self.alloc_temp(span)?;
-        self.compile_expr_to(key_expr, key)?;
-        self.emit_abc(Opcode::GetElem, base, base + 1, key, span);
-        for (index, &arg) in arg_ids.iter().enumerate() {
-            self.compile_expr_to(arg, base + 2 + index as u8)?;
-        }
-        self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
-        if base != dst {
-            self.emit_mov(dst, base, span);
-        }
-        self.free_temps(mark);
-        Ok(())
-    }
-
     fn emit_super_prop(
         &mut self,
         dst: u8,
@@ -824,21 +808,6 @@ impl<'a> Compiler<'a> {
         let src = self.alloc_temp(span)?;
         self.compile_expr_to(arg, src)?;
         self.emit_ext(ExtOp::Await, dst as u16, src as u32, span);
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    fn emit_import_call(&mut self, dst: u8, args: Range, span: Span) -> Result<(), JsError> {
-        let arena = self.arena;
-        let arg_ids = arena.expr_items(args);
-        let argc = arg_ids.len() as u16;
-        let mark = self.temp_mark();
-        let base = self.alloc_temps(argc.max(1), span)?;
-        for (i, &arg) in arg_ids.iter().enumerate() {
-            self.compile_expr_to(arg, base + i as u8)?;
-        }
-        let payload = base as u32 | ((argc as u32) << 8);
-        self.emit_ext(ExtOp::DynamicImport, dst as u16, payload, span);
         self.free_temps(mark);
         Ok(())
     }

@@ -26,14 +26,14 @@ impl Parser<'_> {
                 TokenKind::Punct(Punct::Dot) => {
                     self.bump()?;
                     let (property, end) = self.parse_member_property()?;
-                    expr = self.make_member(expr, property, had_optional, end);
+                    expr = self.make_member(expr, property, false, end);
                     super_access = true;
                 }
                 TokenKind::Punct(Punct::LBracket) => {
                     self.bump()?;
                     let index = self.parse_expression()?;
                     let end = self.expect_punct(Punct::RBracket)?.end;
-                    expr = self.make_member(expr, MemberProp::Expr(index), had_optional, end);
+                    expr = self.make_member(expr, MemberProp::Expr(index), false, end);
                     super_access = true;
                 }
                 TokenKind::Punct(Punct::LParen) => {
@@ -45,7 +45,7 @@ impl Parser<'_> {
                         ));
                     }
                     let (args, end) = self.parse_call_arguments()?;
-                    expr = self.make_call(expr, args, had_optional, end);
+                    expr = self.make_call(expr, args, false, end);
                     super_access = true;
                 }
                 TokenKind::Punct(Punct::QuestionDot) => {
