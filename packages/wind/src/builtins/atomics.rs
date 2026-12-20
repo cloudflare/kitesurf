@@ -1,0 +1,798 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! `Atomics` object and its static methods over integer TypedArrays.
+
+use num_bigint::BigInt;
+
+use super::object::{define_data, is_callable};
+use super::symbol::{SYMBOL_TO_PRIMITIVE, SYMBOL_TO_STRING_TAG};
+use super::typed_array_ops::TypedArrayKind;
+use super::{
+    FALSE, R, TRUE, arg, bigint_ops, err, fresh_object, number_ops, set_prop, sval, to_bool,
+    to_num, with_roots,
+};
+use crate::atom::Atom;
+use crate::error::ErrorKind;
+use crate::heap::{ObjectKind, SlabClass};
+use crate::host::HostHooks;
+use crate::shape::PropertyFlags;
+use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::{NativeFnPtr, Vm, get_property};
+
+/// Flag bit marking a SharedArrayBuffer, mirroring `typed_array/view.rs`.
+const AB_SHARED_FLAG: u16 = 1 << 9;
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+struct BuiltinHost;
+impl HostHooks<Vm> for BuiltinHost {}
+
+#[derive(Clone, Copy)]
+struct Target {
+    kind: TypedArrayKind,
+    buffer: ObjectId,
+    offset: usize,
+    length: u32,
+    shared: bool,
+}
+
+fn type_error(message: &str) -> crate::error::JsError {
+    err(ErrorKind::TypeError, message)
+}
+
+fn range_error(message: &str) -> crate::error::JsError {
+    err(ErrorKind::RangeError, message)
+}
+
+fn validate_target(vm: &Vm, value: Value, waitable: bool) -> R<Target> {
+    let not_view = || type_error("Atomics requires an integer TypedArray");
+    let id = value
+        .as_object()
+        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::TypedArray)
+        .ok_or_else(not_view)?;
+    let header = vm.heap.header(id);
+    let view = *vm
+        .heap
+        .typed_arrays
+        .get_raw(header.payload as u32)
+        .ok_or_else(not_view)?;
+    let kind = TypedArrayKind::from_code(view.kind).ok_or_else(not_view)?;
+    if waitable && !matches!(kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
+        return Err(type_error(
+            "Atomics wait requires Int32Array or BigInt64Array",
+        ));
+    }
+    let integer = matches!(
+        kind,
+        TypedArrayKind::Int8
+            | TypedArrayKind::Uint8
+            | TypedArrayKind::Int16
+            | TypedArrayKind::Uint16
+            | TypedArrayKind::Int32
+            | TypedArrayKind::Uint32
+            | TypedArrayKind::BigInt64
+            | TypedArrayKind::BigUint64
+    );
+    if !waitable && !integer {
+        return Err(not_view());
+    }
+    let buffer = view.buffer.ok_or_else(not_view)?;
+    if vm.heap.kind_of(buffer) != ObjectKind::ArrayBuffer {
+        return Err(type_error("Atomics requires an ArrayBuffer-backed view"));
+    }
+    let buffer_header = vm.heap.header(buffer);
+    let data = vm
+        .heap
+        .array_buffers
+        .get_raw(buffer_header.payload as u32)
+        .ok_or_else(not_view)?;
+    if data.detached {
+        return Err(type_error("cannot use Atomics on a detached buffer"));
+    }
+    let size = kind.elem_size() as usize;
+    let span = (view.length as usize)
+        .checked_mul(size)
+        .ok_or_else(not_view)?;
+    let start = view.byte_offset as usize;
+    let end = start.checked_add(span).ok_or_else(not_view)?;
+    if end > data.bytes.len() {
+        return Err(type_error("TypedArray view is out of bounds"));
+    }
+    Ok(Target {
+        kind,
+        buffer,
+        offset: start,
+        length: view.length,
+        shared: buffer_header.flags & AB_SHARED_FLAG != 0,
+    })
+}
+
+fn require_shared(target: &Target) -> R<()> {
+    if target.shared {
+        return Ok(());
+    }
+    Err(type_error("Atomics wait requires a SharedArrayBuffer"))
+}
+
+fn access_index(vm: &mut Vm, target: &Target, value: Value) -> R<usize> {
+    let number = if let Some(int) = value.as_i32() {
+        f64::from(int)
+    } else {
+        to_num(vm, value)?
+    };
+    let trunc = if number.is_nan() { 0.0 } else { number.trunc() };
+    if !trunc.is_finite() || !(0.0..=MAX_SAFE_INTEGER).contains(&trunc) {
+        return Err(range_error("Atomics index is out of range"));
+    }
+    if trunc >= f64::from(target.length) {
+        return Err(range_error("Atomics index is out of range"));
+    }
+    Ok(trunc as usize)
+}
+
+fn mask_for(kind: TypedArrayKind) -> u64 {
+    let size = kind.elem_size();
+    if size == 8 {
+        u64::MAX
+    } else {
+        (1u64 << (size * 8)) - 1
+    }
+}
+
+fn read_raw(vm: &Vm, target: &Target, index: usize) -> R<u64> {
+    let header = vm.heap.header(target.buffer);
+    let data = vm
+        .heap
+        .array_buffers
+        .get_raw(header.payload as u32)
+        .ok_or_else(|| type_error("invalid ArrayBuffer"))?;
+    if data.detached {
+        return Err(type_error("cannot use Atomics on a detached buffer"));
+    }
+    let size = target.kind.elem_size() as usize;
+    let start = target.offset + index * size;
+    let bytes = data
+        .bytes
+        .get(start..start + size)
+        .ok_or_else(|| type_error("TypedArray view is out of bounds"))?;
+    Ok(bytes
+        .iter()
+        .rev()
+        .fold(0u64, |raw, &byte| (raw << 8) | u64::from(byte)))
+}
+
+fn write_raw(vm: &mut Vm, target: &Target, index: usize, raw: u64) -> R<()> {
+    let header = vm.heap.header(target.buffer);
+    let data = vm
+        .heap
+        .array_buffers
+        .get_raw_mut(header.payload as u32)
+        .ok_or_else(|| type_error("invalid ArrayBuffer"))?;
+    if data.detached {
+        return Err(type_error("cannot use Atomics on a detached buffer"));
+    }
+    let size = target.kind.elem_size() as usize;
+    let start = target.offset + index * size;
+    let bytes = data
+        .bytes
+        .get_mut(start..start + size)
+        .ok_or_else(|| type_error("TypedArray view is out of bounds"))?;
+    let mut value = raw;
+    for byte in bytes {
+        *byte = value as u8;
+        value >>= 8;
+    }
+    Ok(())
+}
+
+fn element_value(vm: &mut Vm, kind: TypedArrayKind, raw: u64) -> R<Value> {
+    let number = match kind {
+        TypedArrayKind::Int8 => f64::from(raw as u8 as i8),
+        TypedArrayKind::Uint8 => f64::from(raw as u8),
+        TypedArrayKind::Int16 => f64::from(raw as u16 as i16),
+        TypedArrayKind::Uint16 => f64::from(raw as u16),
+        TypedArrayKind::Int32 => f64::from(raw as u32 as i32),
+        TypedArrayKind::Uint32 => f64::from(raw as u32),
+        TypedArrayKind::BigInt64 => {
+            let id = vm.heap.alloc_bigint(BigInt::from(raw as i64));
+            return Ok(Value::from_bigint(id));
+        }
+        TypedArrayKind::BigUint64 => {
+            let id = vm.heap.alloc_bigint(BigInt::from(raw & mask_for(kind)));
+            return Ok(Value::from_bigint(id));
+        }
+        _ => return Err(type_error("invalid Atomics element kind")),
+    };
+    Ok(Value::from_number(number))
+}
+
+fn low_bits(big: &BigInt) -> u64 {
+    bigint_ops::as_uint_n(64, big)
+        .to_u64_digits()
+        .1
+        .first()
+        .copied()
+        .unwrap_or(0)
+}
+
+fn to_primitive_number(vm: &mut Vm, value: Value) -> R<Value> {
+    if !value.is_object() {
+        return Ok(value);
+    }
+    let base = vm.enter_roots();
+    vm.root_temp(value);
+    let result = to_primitive_object_number(vm, value);
+    vm.exit_roots(base);
+    result
+}
+
+fn to_primitive_object_number(vm: &mut Vm, value: Value) -> R<Value> {
+    let mut host = crate::DefaultHost;
+    let exotic_key = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
+    let exotic = get_property(vm, &mut host, value, exotic_key)?;
+    if !exotic.is_nullish() {
+        if !is_callable(vm, exotic) {
+            return Err(type_error("toPrimitive is not a function"));
+        }
+        let hint = sval(vm, "number");
+        let result = vm.call_value(exotic, value, &[hint], &mut host)?;
+        if result.is_object() {
+            return Err(type_error("Cannot convert object to primitive value"));
+        }
+        return Ok(result);
+    }
+    for name in ["valueOf", "toString"] {
+        let atom = vm.atoms.intern(name);
+        let method = get_property(vm, &mut host, value, atom)?;
+        if !is_callable(vm, method) {
+            continue;
+        }
+        let result = vm.call_value(method, value, &[], &mut host)?;
+        if !result.is_object() {
+            return Ok(result);
+        }
+    }
+    Err(type_error("Cannot convert object to primitive value"))
+}
+
+fn to_bigint_primitive(vm: &mut Vm, value: Value) -> R<Value> {
+    let primitive = to_primitive_number(vm, value)?;
+    if primitive.is_bigint() {
+        return Ok(primitive);
+    }
+    if primitive.is_bool() {
+        let integer = if to_bool(vm, primitive) { 1i32 } else { 0i32 };
+        let id = vm.heap.alloc_bigint(BigInt::from(integer));
+        return Ok(Value::from_bigint(id));
+    }
+    let Some(string) = primitive.as_string() else {
+        return Err(type_error("cannot convert value to BigInt"));
+    };
+    let text = vm.heap.strings.to_rust_string_lossy(string);
+    let parsed = bigint_ops::from_str_ecma(&text)
+        .ok_or_else(|| err(ErrorKind::SyntaxError, "invalid BigInt string"))?;
+    let id = vm.heap.alloc_bigint(parsed);
+    Ok(Value::from_bigint(id))
+}
+
+fn bigint_bits(vm: &Vm, value: Value) -> R<u64> {
+    let id = value
+        .as_bigint()
+        .ok_or_else(|| type_error("invalid BigInt value"))?;
+    let big = vm
+        .heap
+        .bigint(id)
+        .ok_or_else(|| type_error("invalid BigInt value"))?;
+    Ok(low_bits(big))
+}
+
+fn value_bits(vm: &mut Vm, kind: TypedArrayKind, value: Value) -> R<u64> {
+    if kind.is_bigint() {
+        let converted = to_bigint_primitive(vm, value)?;
+        return Ok(bigint_bits(vm, converted)? & mask_for(kind));
+    }
+    let number = to_num(vm, value)?;
+    let integer = number_ops::to_integer_or_infinity(number);
+    let bits = u64::from(number_ops::to_int32(integer) as u32);
+    Ok(bits & mask_for(kind))
+}
+
+#[derive(Clone, Copy)]
+enum ModifyOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Exchange,
+}
+
+fn apply_op(op: ModifyOp, old: u64, operand: u64, mask: u64) -> u64 {
+    let result = match op {
+        ModifyOp::Add => old.wrapping_add(operand),
+        ModifyOp::Sub => old.wrapping_sub(operand),
+        ModifyOp::And => old & operand,
+        ModifyOp::Or => old | operand,
+        ModifyOp::Xor => old ^ operand,
+        ModifyOp::Exchange => operand,
+    };
+    result & mask
+}
+
+fn atomics_load(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let target = validate_target(vm, arg(args, 0), false)?;
+    let index = access_index(vm, &target, arg(args, 1))?;
+    let raw = read_raw(vm, &target, index)?;
+    element_value(vm, target.kind, raw)
+}
+
+fn atomics_store(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let target = validate_target(vm, arg(args, 0), false)?;
+    let index = access_index(vm, &target, arg(args, 1))?;
+    let value = arg(args, 2);
+    if target.kind.is_bigint() {
+        let converted = to_bigint_primitive(vm, value)?;
+        let raw = bigint_bits(vm, converted)?;
+        write_raw(vm, &target, index, raw)?;
+        return Ok(converted);
+    }
+    let number = to_num(vm, value)?;
+    let integer = number_ops::to_integer_or_infinity(number);
+    let raw = u64::from(number_ops::to_int32(integer) as u32);
+    write_raw(vm, &target, index, raw)?;
+    Ok(Value::from_number(integer))
+}
+
+fn atomic_modify(vm: &mut Vm, args: &[Value], op: ModifyOp) -> R<Value> {
+    let target = validate_target(vm, arg(args, 0), false)?;
+    let index = access_index(vm, &target, arg(args, 1))?;
+    let mask = mask_for(target.kind);
+    let operand = value_bits(vm, target.kind, arg(args, 2))?;
+    let old = read_raw(vm, &target, index)?;
+    write_raw(vm, &target, index, apply_op(op, old, operand, mask))?;
+    element_value(vm, target.kind, old)
+}
+
+macro_rules! atomics_modify {
+    ($($native:ident => $op:ident),* $(,)?) => {
+        $(
+            fn $native(
+                vm: &mut Vm,
+                _host: &mut dyn HostHooks<Vm>,
+                _this: Value,
+                args: &[Value],
+            ) -> R<Value> {
+                atomic_modify(vm, args, ModifyOp::$op)
+            }
+        )*
+    };
+}
+
+atomics_modify! {
+    atomics_add => Add,
+    atomics_sub => Sub,
+    atomics_and => And,
+    atomics_or => Or,
+    atomics_xor => Xor,
+    atomics_exchange => Exchange,
+}
+
+fn atomics_compare_exchange(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let target = validate_target(vm, arg(args, 0), false)?;
+    let index = access_index(vm, &target, arg(args, 1))?;
+    let expected = value_bits(vm, target.kind, arg(args, 2))?;
+    let replacement = value_bits(vm, target.kind, arg(args, 3))?;
+    let old = read_raw(vm, &target, index)?;
+    if old == expected {
+        write_raw(vm, &target, index, replacement)?;
+    }
+    element_value(vm, target.kind, old)
+}
+
+fn atomics_is_lock_free(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let number = to_num(vm, arg(args, 0))?;
+    let size = number_ops::to_integer_or_infinity(number);
+    let locked = matches!(size, 1.0 | 2.0 | 4.0 | 8.0);
+    Ok(if locked { TRUE } else { FALSE })
+}
+
+fn wait_outcome(vm: &mut Vm, args: &[Value]) -> R<&'static str> {
+    let target = validate_target(vm, arg(args, 0), true)?;
+    require_shared(&target)?;
+    let index = access_index(vm, &target, arg(args, 1))?;
+    let expected = value_bits(vm, target.kind, arg(args, 2))?;
+    let _timeout = to_num(vm, arg(args, 3))?;
+    let old = read_raw(vm, &target, index)?;
+    Ok(if old == expected {
+        "timed-out"
+    } else {
+        "not-equal"
+    })
+}
+
+fn atomics_wait(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let outcome = wait_outcome(vm, args)?;
+    Ok(sval(vm, outcome))
+}
+
+fn wait_async_result(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, outcome: &str) -> R<Value> {
+    with_roots(vm, |vm| {
+        let id = fresh_object(
+            vm,
+            ObjectKind::Ordinary,
+            SlabClass::Class3,
+            ShapeId::EMPTY,
+            vm.intrinsics.object_proto,
+        );
+        let object = Value::from_object(id);
+        vm.root_temp(object);
+        set_prop(vm, host, object, "async", FALSE);
+        let value = sval(vm, outcome);
+        vm.root_temp(value);
+        set_prop(vm, host, object, "value", value);
+        Ok(object)
+    })
+}
+
+fn atomics_wait_async(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let outcome = wait_outcome(vm, args)?;
+    wait_async_result(vm, host, outcome)
+}
+
+fn atomics_notify(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let target = validate_target(vm, arg(args, 0), true)?;
+    let _index = access_index(vm, &target, arg(args, 1))?;
+    let count = arg(args, 2);
+    if !count.is_undefined() {
+        let number = to_num(vm, count)?;
+        let _ = number_ops::to_integer_or_infinity(number);
+    }
+    Ok(Value::from_i32(0))
+}
+
+fn atomics_pause(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let count = arg(args, 0);
+    if count.is_undefined() {
+        return Ok(Value::UNDEFINED);
+    }
+    let number = to_num(vm, count)?;
+    let value = number_ops::to_integer_or_infinity(number);
+    if !(0.0..=MAX_SAFE_INTEGER).contains(&value) {
+        return Err(range_error("Atomics.pause count is out of range"));
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn set_function_metadata(
+    vm: &mut Vm,
+    host: &mut BuiltinHost,
+    func: Value,
+    name: &str,
+    length: u32,
+) {
+    super::set_prop(vm, host, func, "length", Value::from_i32(length as i32));
+    let name_value = sval(vm, name);
+    vm.root_temp(name_value);
+    super::set_prop(vm, host, func, "name", name_value);
+}
+
+fn add_method(
+    vm: &mut Vm,
+    host: &mut BuiltinHost,
+    target: Value,
+    name: &str,
+    func: NativeFnPtr,
+    length: u32,
+) {
+    let atom = vm.atoms.intern(name);
+    let native = vm.register_native(atom, func);
+    super::set_prop(vm, host, target, name, native);
+    set_function_metadata(vm, host, native, name, length);
+}
+
+/// Installs the global `Atomics` object and its static methods.
+pub(crate) fn install_atomics_builtins(vm: &mut Vm) {
+    let mut host = BuiltinHost;
+    let atomics_atom = vm.atoms.intern("Atomics");
+    let existing = vm.global_binding(atomics_atom).map(|binding| binding.value);
+    let object_proto = vm.intrinsics.object_proto;
+    let _ = with_roots(vm, |vm| -> R<()> {
+        let atomics = existing.and_then(Value::as_object).unwrap_or_else(|| {
+            fresh_object(
+                vm,
+                ObjectKind::Ordinary,
+                SlabClass::Class3,
+                ShapeId::EMPTY,
+                object_proto,
+            )
+        });
+        let value = Value::from_object(atomics);
+        vm.root_temp(value);
+        vm.declare_global(atomics_atom, value, true);
+        let tag_atom = Atom::from_symbol(SYMBOL_TO_STRING_TAG);
+        let tag = sval(vm, "Atomics");
+        vm.root_temp(tag);
+        let _ = define_data(vm, atomics, tag_atom, tag, PropertyFlags::CONFIGURABLE)?;
+        let methods: [(&str, NativeFnPtr, u32); 14] = [
+            ("add", atomics_add, 3),
+            ("and", atomics_and, 3),
+            ("compareExchange", atomics_compare_exchange, 4),
+            ("exchange", atomics_exchange, 3),
+            ("isLockFree", atomics_is_lock_free, 1),
+            ("load", atomics_load, 2),
+            ("notify", atomics_notify, 3),
+            ("or", atomics_or, 3),
+            ("pause", atomics_pause, 0),
+            ("store", atomics_store, 3),
+            ("sub", atomics_sub, 3),
+            ("wait", atomics_wait, 4),
+            ("waitAsync", atomics_wait_async, 4),
+            ("xor", atomics_xor, 3),
+        ];
+        for (name, func, length) in methods {
+            add_method(vm, &mut host, value, name, func, length);
+        }
+        Ok(())
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::error::ErrorKind;
+
+    fn eval(source: &str) -> String {
+        crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    fn failure(source: &str) -> ErrorKind {
+        match crate::eval_fresh(source) {
+            Ok(value) => panic!("{source}: expected error, got {value}"),
+            Err(error) => error.kind,
+        }
+    }
+
+    fn assert_failure(sources: &[&str], kind: ErrorKind) {
+        for source in sources {
+            assert_eq!(failure(source), kind, "{source}");
+        }
+    }
+
+    #[test]
+    fn atomics_object_shape_and_descriptors() {
+        assert_eq!(eval("typeof Atomics"), "object");
+        let tag_checks = r#"
+            var tag = Object.getOwnPropertyDescriptor(Atomics, Symbol.toStringTag);
+            var global = Object.getOwnPropertyDescriptor(globalThis, "Atomics");
+            var load = Object.getOwnPropertyDescriptor(Atomics, "load");
+            [(Object.getPrototypeOf(Atomics) === Object.prototype), tag.value, tag.writable,
+             tag.enumerable, tag.configurable, global.writable, global.enumerable,
+             global.configurable, load.enumerable, load.writable, load.configurable].join(",");
+        "#;
+        assert_eq!(
+            eval(tag_checks),
+            "true,Atomics,false,false,true,true,false,true,false,true,true"
+        );
+        let names = "[Atomics.add.length, Atomics.compareExchange.length, Atomics.load.length, \
+                     Atomics.isLockFree.length, Atomics.notify.length, Atomics.wait.length, \
+                     Atomics.waitAsync.length, Atomics.pause.length].join(':');";
+        assert_eq!(eval(names), "3:4:2:1:3:4:4:0");
+        assert_eq!(eval("Atomics.load.name + Atomics.pause.name"), "loadpause");
+        assert_failure(&["Atomics()", "new Atomics()"], ErrorKind::TypeError);
+        assert_eq!(eval("typeof Atomics.pause()"), "undefined");
+        assert_eq!(
+            eval("typeof Atomics.pause(3) === typeof Atomics.pause(NaN)"),
+            "true"
+        );
+        assert_failure(&["Atomics.pause(Symbol())"], ErrorKind::TypeError);
+        assert_failure(
+            &["Atomics.pause(-1)", "Atomics.pause(Infinity)"],
+            ErrorKind::RangeError,
+        );
+    }
+
+    #[test]
+    fn atomics_load_and_store_across_integer_views() {
+        let src = r#"
+            var a = new Int32Array(new SharedArrayBuffer(16));
+            var loaded = [Atomics.store(a, 0, 42), Atomics.load(a, 0), a[0]].join(",");
+            Atomics.store(a, 1, 0x7fffffff); var wrapped = [Atomics.add(a, 1, 1), Atomics.load(a, 1)].join(",");
+            var b = new Uint8Array(new ArrayBuffer(4)); var closed = [Atomics.store(b, 0, 300), Atomics.load(b, 0)].join(",");
+            var c = new Int8Array(new SharedArrayBuffer(4)); var signed = [Atomics.store(c, 0, -1), Atomics.load(c, 0)].join(",");
+            var d = new Uint16Array(new SharedArrayBuffer(4)); var sixteen = [Atomics.store(d, 0, -2), Atomics.load(d, 0)].join(",");
+            [loaded, wrapped, closed, signed, sixteen].join("|");
+        "#;
+        assert_eq!(
+            eval(src),
+            "42,42,42|2147483647,-2147483648|300,44|-1,-1|-2,65534"
+        );
+        let src = r#"
+            var a = new Int32Array(new SharedArrayBuffer(8)); [Object.is(Atomics.store(a, 0, -0), 0),
+             a[0], Atomics.store(a, 1, 3.9), a[1], Atomics.store(a, 0, undefined), a[0]].join(",");
+        "#;
+        assert_eq!(eval(src), "true,0,3,3,0,0");
+    }
+
+    #[test]
+    fn atomics_bitwise_rmw_exchange_and_compare_exchange() {
+        let src = r#"
+            var a = new Int32Array(new SharedArrayBuffer(8));
+            Atomics.store(a, 0, 0x33333333); var and = [Atomics.and(a, 0, 0x55555555), a[0]].join(",");
+            Atomics.store(a, 0, 0x33333333); var xor = [Atomics.xor(a, 0, 0x55555555), a[0] === (0x33333333 ^ 0x55555555)].join(",");
+            Atomics.store(a, 0, 10); var sub = [Atomics.sub(a, 0, 3), a[0]].join(",");
+            var exchange = [Atomics.exchange(a, 0, 99), a[0]].join(",");
+            var b = new Uint8Array(new SharedArrayBuffer(2)); Atomics.store(b, 0, 0x0f);
+            var or = [Atomics.or(b, 0, 0x30), b[0]].join(",");
+            [and, xor, sub, exchange, or].join("|");
+        "#;
+        assert_eq!(
+            eval(src),
+            "858993459,286331153|858993459,true|10,7|7,99|15,63"
+        );
+        let src = r#"
+            var a = new Int32Array(new SharedArrayBuffer(8)); Atomics.store(a, 0, 7);
+            var hit = [Atomics.compareExchange(a, 0, 7, 11), Atomics.load(a, 0)].join(",");
+            Atomics.store(a, 0, 7); var miss = [Atomics.compareExchange(a, 0, 8, 11), Atomics.load(a, 0)].join(",");
+            [hit, miss].join("|");
+        "#;
+        assert_eq!(eval(src), "7,11|7,7");
+    }
+
+    #[test]
+    fn atomics_bigint64_and_biguint64_views() {
+        let src = r#"
+            var a = new BigInt64Array(new SharedArrayBuffer(16));
+            [String(Atomics.store(a, 0, 5n)), String(Atomics.add(a, 0, 10n)), String(Atomics.load(a, 0)),
+             String(Atomics.sub(a, 0, 3n)), String(Atomics.and(a, 0, 0xfn)), String(Atomics.load(a, 0))].join(",");
+        "#;
+        assert_eq!(eval(src), "5,5,15,15,12,12");
+        let src = r#"
+            var a = new BigUint64Array(new SharedArrayBuffer(16)); String(Atomics.store(a, 0, -1n));
+            [String(Atomics.load(a, 0)), String(Atomics.compareExchange(a, 0, -1n, 42n)),
+             String(Atomics.load(a, 0)), String(Atomics.exchange(a, 0, 7n)), String(Atomics.load(a, 0))].join(",");
+        "#;
+        assert_eq!(
+            eval(src),
+            "18446744073709551615,18446744073709551615,42,42,7"
+        );
+        let src = r#"
+            var a = new BigInt64Array(new SharedArrayBuffer(16));
+            var object = { valueOf: function() { return 7n; } };
+            var primitive = { [Symbol.toPrimitive]: function() { return 9n; } };
+            [String(Atomics.store(a, 0, object)), String(Atomics.store(a, 1, primitive)),
+             String(Atomics.load(a, 0)), String(Atomics.load(a, 1)), String(Atomics.store(a, 0, "3"))].join(",");
+        "#;
+        assert_eq!(eval(src), "7,9,7,9,3");
+    }
+
+    #[test]
+    fn atomics_validation_rejects_bad_views_and_indices() {
+        assert_failure(
+            &[
+                "Atomics.load(new Float32Array(new SharedArrayBuffer(4)), 0)",
+                "Atomics.store(new Float64Array(new SharedArrayBuffer(8)), 0, 1)",
+                "Atomics.add(new Uint8ClampedArray(new SharedArrayBuffer(4)), 0, 1)",
+                "Atomics.load(new DataView(new ArrayBuffer(4)), 0)",
+                "Atomics.load({}, 0)",
+                "var b = new ArrayBuffer(4); var a = new Int32Array(b); b.transfer(); Atomics.load(a, 0)",
+                "var a = new Float32Array(new SharedArrayBuffer(4)); \
+                 var i = { valueOf: function() { throw new Error('coerced'); } }; Atomics.load(a, i)",
+                "var a = new BigInt64Array(new SharedArrayBuffer(8)); Atomics.store(a, 0, 1)",
+                "var a = new Int32Array(new SharedArrayBuffer(8)); Atomics.store(a, 0, Symbol())",
+            ],
+            ErrorKind::TypeError,
+        );
+        assert_failure(
+            &[
+                "Atomics.load(new Int32Array(new SharedArrayBuffer(8)), 2)",
+                "Atomics.load(new Int32Array(new SharedArrayBuffer(8)), -1)",
+                "Atomics.load(new Int32Array(new SharedArrayBuffer(8)), Infinity)",
+                "Atomics.load(new Int32Array(new SharedArrayBuffer(0)), NaN)",
+            ],
+            ErrorKind::RangeError,
+        );
+    }
+
+    #[test]
+    fn atomics_is_lock_free_reports_supported_sizes() {
+        let src = "[1, 2, 4, 8].map(function(n) { return Atomics.isLockFree(n); }).join(',')";
+        assert_eq!(eval(src), "true,true,true,true");
+        let cases = "[Atomics.isLockFree(0), Atomics.isLockFree(3), Atomics.isLockFree(3.14), \
+                     Atomics.isLockFree('2'), Atomics.isLockFree(true), \
+                     Atomics.isLockFree(NaN), Atomics.isLockFree(Infinity)].join(',')";
+        assert_eq!(eval(cases), "false,false,false,true,true,false,false");
+    }
+
+    #[test]
+    fn atomics_wait_wait_async_and_notify() {
+        let src = r#"
+            var a = new Int32Array(new SharedArrayBuffer(8)); Atomics.store(a, 0, 5);
+            var equal = Atomics.wait(a, 0, 5, 0); var different = Atomics.wait(a, 0, 4, 0);
+            var b = new BigInt64Array(new SharedArrayBuffer(8)); var bigEqual = Atomics.wait(b, 0, 0n, 0);
+            Atomics.store(b, 0, 1n); var bigDifferent = Atomics.wait(b, 0, 0n, 0);
+            [equal, different, bigEqual, bigDifferent].join(",");
+        "#;
+        assert_eq!(eval(src), "timed-out,not-equal,timed-out,not-equal");
+        assert_failure(
+            &[
+                "Atomics.wait(new Int32Array(new ArrayBuffer(8)), 0, 0, 0)",
+                "Atomics.wait(new Int16Array(new SharedArrayBuffer(8)), 0, 0, 0)",
+                "Atomics.wait(new BigUint64Array(new SharedArrayBuffer(8)), 0, 0, 0)",
+                "Atomics.waitAsync(new Int32Array(new ArrayBuffer(8)), 0, 0)",
+                "Atomics.notify(new Int16Array(new SharedArrayBuffer(8)), 0, 0)",
+                "Atomics.notify(new Int32Array(new SharedArrayBuffer(8)), 0, Symbol())",
+            ],
+            ErrorKind::TypeError,
+        );
+        let async_src = r#"
+            var a = new Int32Array(new SharedArrayBuffer(8)); var one = Atomics.waitAsync(a, 0, 1);
+            var two = Atomics.waitAsync(a, 0, 0, 0); var b = new BigInt64Array(new SharedArrayBuffer(8));
+            var three = Atomics.waitAsync(b, 0, 1n);
+            [one.async, one.value, Object.keys(one).join("+"), two.async, two.value, three.value].join(",");
+        "#;
+        assert_eq!(
+            eval(async_src),
+            "false,not-equal,async+value,false,timed-out,not-equal"
+        );
+        let notify_src = r#"
+            var a = new Int32Array(new SharedArrayBuffer(8)); var b = new Int32Array(new ArrayBuffer(8));
+            [Atomics.notify(a, 0), Atomics.notify(a, 0, 1), Atomics.notify(a, 0, undefined), Atomics.notify(b, 0, 0)].join(",");
+        "#;
+        assert_eq!(eval(notify_src), "0,0,0,0");
+        let gsab = r#"
+            var gsab = new SharedArrayBuffer(0, { maxByteLength: 4 }); var ta = new Int32Array(gsab);
+            var index = { valueOf: function() { gsab.grow(4); return 0; } };
+            Atomics.wait(ta, index, 0, 0);
+        "#;
+        let bad_index = "var a = new Int32Array(new SharedArrayBuffer(8)); \
+                         Atomics.wait(a, { valueOf: function() { throw new RangeError('x'); } }, 0, 0)";
+        assert_failure(
+            &[
+                "Atomics.notify(new Int32Array(new SharedArrayBuffer(8)), 2, 0)",
+                gsab,
+                bad_index,
+            ],
+            ErrorKind::RangeError,
+        );
+    }
+}

@@ -7,6 +7,7 @@
 pub mod annex_b_string;
 pub mod array;
 pub mod array_ops;
+pub mod atomics;
 pub mod bigint;
 pub mod bigint_ops;
 pub mod bootstrap;
