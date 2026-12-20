@@ -67,6 +67,8 @@ pub(crate) struct ScopeFrame {
     atoms: SmallVec<[Atom; 8]>,
     index: Option<FxHashMap<Atom, u32>>,
     pub start_reg: u8,
+    /// True when this frame is a catch clause with a simple identifier parameter.
+    pub simple_catch: bool,
 }
 
 const SCOPE_INDEX_THRESHOLD: usize = 12;
@@ -78,6 +80,7 @@ impl ScopeFrame {
             atoms: SmallVec::new(),
             index: None,
             start_reg,
+            simple_catch: false,
         }
     }
 
@@ -147,6 +150,13 @@ pub(crate) struct LexDecl {
 
 /// Block-scope lexical declarations collected in source order.
 pub(crate) type LexDecls = SmallVec<[LexDecl; 8]>;
+
+/// Resolved Annex B outer var write for a block-level function declaration.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AnnexBWrite {
+    pub target: Binding,
+    pub source_reg: u8,
+}
 
 /// Collects identifier names bound by a pattern.
 pub(crate) fn pattern_names(arena: &AstArena, pat: PatId, out: &mut NameList) {
@@ -242,6 +252,252 @@ pub(crate) fn collect_block_lexicals(arena: &AstArena, stmts: &[StmtId]) -> LexD
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnnexBListKind {
+    Root,
+    Block,
+    Case,
+}
+
+/// Collects direct lexical declarations in a statement list for Annex B checks.
+fn collect_lexical_blockers(
+    arena: &AstArena,
+    stmts: &[StmtId],
+    include_functions: bool,
+    out: &mut SmallVec<[(Atom, StmtId); 8]>,
+) {
+    let mut names = NameList::new();
+    for &stmt_id in stmts {
+        if stmt_id.is_none() {
+            continue;
+        }
+        let stmt = arena.stmt(stmt_id);
+        match &stmt.kind {
+            StmtKind::VarDecl { kind, decls } if *kind != VarKind::Var => {
+                for decl in arena.declarators(*decls) {
+                    names.clear();
+                    pattern_names(arena, decl.pat, &mut names);
+                    for &(atom, _) in &names {
+                        out.push((atom, stmt_id));
+                    }
+                }
+            }
+            StmtKind::ClassDecl { class } => {
+                if let Some(atom) = arena.classes[class.0 as usize].name {
+                    out.push((atom, stmt_id));
+                }
+            }
+            StmtKind::FunctionDecl { func } if include_functions => {
+                if let Some(atom) = arena.functions[func.0 as usize].name {
+                    out.push((atom, stmt_id));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct AnnexBWalker<'a> {
+    arena: &'a AstArena,
+    sloppy: bool,
+    out: &'a mut SmallVec<[(Atom, BindingKind); 8]>,
+}
+
+impl AnnexBWalker<'_> {
+    fn walk_list(
+        &mut self,
+        stmts: &[StmtId],
+        ancestors: &mut SmallVec<[Atom; 8]>,
+        kind: AnnexBListKind,
+    ) {
+        let include_functions = kind != AnnexBListKind::Root;
+        let mut blockers: SmallVec<[(Atom, StmtId); 8]> = SmallVec::new();
+        collect_lexical_blockers(self.arena, stmts, include_functions, &mut blockers);
+        for &stmt_id in stmts {
+            if stmt_id.is_none() {
+                continue;
+            }
+            self.walk_list_item(stmt_id, kind, ancestors, &blockers);
+        }
+    }
+
+    fn walk_list_item(
+        &mut self,
+        stmt_id: StmtId,
+        kind: AnnexBListKind,
+        ancestors: &mut SmallVec<[Atom; 8]>,
+        blockers: &[(Atom, StmtId)],
+    ) {
+        let function = match &self.arena.stmt(stmt_id).kind {
+            StmtKind::FunctionDecl { func } => {
+                let node = &self.arena.functions[func.0 as usize];
+                (node.name, node.is_generator || node.is_async)
+            }
+            _ => return self.walk_descendant(stmt_id, ancestors, blockers),
+        };
+        let (atom, is_async_or_gen) = function;
+        let Some(atom) = atom else { return };
+        if kind == AnnexBListKind::Root {
+            self.out.push((atom, BindingKind::Function));
+            return;
+        }
+        if is_async_or_gen || !self.sloppy || ancestors.contains(&atom) {
+            return;
+        }
+        if blockers
+            .iter()
+            .any(|&(name, id)| name == atom && id != stmt_id)
+        {
+            return;
+        }
+        self.out.push((atom, BindingKind::Var));
+    }
+
+    fn walk_descendant(
+        &mut self,
+        stmt_id: StmtId,
+        ancestors: &mut SmallVec<[Atom; 8]>,
+        blockers: &[(Atom, StmtId)],
+    ) {
+        let base = ancestors.len();
+        for &(atom, _) in blockers {
+            ancestors.push(atom);
+        }
+        self.walk_stmt(stmt_id, ancestors);
+        ancestors.truncate(base);
+    }
+
+    fn walk_if_branch(&mut self, stmt_id: StmtId, ancestors: &mut SmallVec<[Atom; 8]>) {
+        if stmt_id.is_none() {
+            return;
+        }
+        let function = match &self.arena.stmt(stmt_id).kind {
+            StmtKind::FunctionDecl { func } => Some(*func),
+            _ => None,
+        };
+        if let Some(func) = function {
+            let node = &self.arena.functions[func.0 as usize];
+            if self.sloppy
+                && !node.is_generator
+                && !node.is_async
+                && let Some(atom) = node.name
+                && !ancestors.contains(&atom)
+            {
+                self.out.push((atom, BindingKind::Var));
+            }
+            return;
+        }
+        self.walk_stmt(stmt_id, ancestors);
+    }
+
+    fn push_var_names(&mut self, decls: Range) {
+        let arena = self.arena;
+        let mut names = NameList::new();
+        for decl in arena.declarators(decls) {
+            names.clear();
+            pattern_names(arena, decl.pat, &mut names);
+            for &(atom, _) in &names {
+                self.out.push((atom, BindingKind::Var));
+            }
+        }
+    }
+
+    fn walk_stmt(&mut self, stmt_id: StmtId, ancestors: &mut SmallVec<[Atom; 8]>) {
+        if stmt_id.is_none() {
+            return;
+        }
+        let arena = self.arena;
+        match &arena.stmt(stmt_id).kind {
+            StmtKind::Block { body } => {
+                let stmts = arena.stmt_items(*body);
+                self.walk_list(stmts, ancestors, AnnexBListKind::Block);
+            }
+            StmtKind::VarDecl {
+                kind: VarKind::Var,
+                decls,
+            } => self.push_var_names(*decls),
+            StmtKind::If {
+                consequent,
+                alternate,
+                ..
+            } => {
+                self.walk_if_branch(*consequent, ancestors);
+                self.walk_if_branch(*alternate, ancestors);
+            }
+            StmtKind::For { init, body, .. } => {
+                let base = ancestors.len();
+                match init {
+                    ForInit::Var(VarKind::Var, decls) => self.push_var_names(*decls),
+                    ForInit::Var(_, decls) => push_head_blockers(arena, *decls, ancestors),
+                    ForInit::Expr(_) | ForInit::None => {}
+                }
+                self.walk_stmt(*body, ancestors);
+                ancestors.truncate(base);
+            }
+            StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
+                let base = ancestors.len();
+                match left {
+                    ForHead::Var(VarKind::Var, decls) => self.push_var_names(*decls),
+                    ForHead::Var(_, decls) => push_head_blockers(arena, *decls, ancestors),
+                    ForHead::Expr(_) => {}
+                }
+                self.walk_stmt(*body, ancestors);
+                ancestors.truncate(base);
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::DoWhile { body, .. }
+            | StmtKind::With { body, .. } => self.walk_stmt(*body, ancestors),
+            StmtKind::Labeled { body, .. } => {
+                if !matches!(arena.stmt(*body).kind, StmtKind::FunctionDecl { .. }) {
+                    self.walk_stmt(*body, ancestors);
+                }
+            }
+            StmtKind::Switch { cases, .. } => {
+                let case_list: SmallVec<[StmtId; 8]> = arena
+                    .cases(*cases)
+                    .iter()
+                    .flat_map(|case| arena.stmt_items(case.consequent).iter().copied())
+                    .collect();
+                self.walk_list(&case_list, ancestors, AnnexBListKind::Case);
+            }
+            StmtKind::Try {
+                block,
+                handler,
+                finalizer,
+            } => {
+                self.walk_stmt(*block, ancestors);
+                if let Some(clause) = handler {
+                    let base = ancestors.len();
+                    let simple = !clause.param.is_none()
+                        && matches!(arena.pat(clause.param).kind, PatKind::Ident(_));
+                    if !clause.param.is_none() && !simple {
+                        let mut names = NameList::new();
+                        pattern_names(arena, clause.param, &mut names);
+                        for &(atom, _) in &names {
+                            ancestors.push(atom);
+                        }
+                    }
+                    self.walk_stmt(clause.body, ancestors);
+                    ancestors.truncate(base);
+                }
+                self.walk_stmt(*finalizer, ancestors);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_head_blockers(arena: &AstArena, decls: Range, out: &mut SmallVec<[Atom; 8]>) {
+    let mut names = NameList::new();
+    for decl in arena.declarators(decls) {
+        names.clear();
+        pattern_names(arena, decl.pat, &mut names);
+        for &(atom, _) in &names {
+            out.push(atom);
+        }
+    }
+}
+
 /// Collects `var` and function declarations hoisted to a function root.
 pub(crate) fn collect_function_vars(
     arena: &AstArena,
@@ -249,109 +505,21 @@ pub(crate) fn collect_function_vars(
     sloppy: bool,
 ) -> SmallVec<[(Atom, BindingKind); 8]> {
     let mut out = SmallVec::new();
-    for &stmt_id in stmts {
-        let stmt = arena.stmt(stmt_id);
-        if matches!(stmt.kind, StmtKind::FunctionDecl { .. }) {
-            if let StmtKind::FunctionDecl { func } = &stmt.kind {
-                let node = &arena.functions[func.0 as usize];
-                if let Some(atom) = node.name {
-                    out.push((atom, BindingKind::Function));
-                }
-            }
-            continue;
-        }
-        collect_vars_stmt(arena, stmt_id, sloppy, &mut out);
-    }
+    let mut ancestors = SmallVec::new();
+    let mut walker = AnnexBWalker {
+        arena,
+        sloppy,
+        out: &mut out,
+    };
+    walker.walk_list(stmts, &mut ancestors, AnnexBListKind::Root);
     out
 }
 
-fn collect_vars_stmt(
-    arena: &AstArena,
-    stmt_id: StmtId,
-    sloppy: bool,
-    out: &mut SmallVec<[(Atom, BindingKind); 8]>,
-) {
-    let stmt = arena.stmt(stmt_id);
-    match &stmt.kind {
-        StmtKind::VarDecl {
-            kind: VarKind::Var,
-            decls,
-        } => {
-            for decl in arena.declarators(*decls) {
-                let mut names = NameList::new();
-                pattern_names(arena, decl.pat, &mut names);
-                out.extend(names.into_iter().map(|(a, _)| (a, BindingKind::Var)));
-            }
-        }
-        StmtKind::FunctionDecl { func } if sloppy => {
-            let node = &arena.functions[func.0 as usize];
-            if let Some(atom) = node.name {
-                out.push((atom, BindingKind::Var));
-            }
-        }
-        StmtKind::Block { body } => {
-            for &child in arena.stmt_items(*body) {
-                collect_vars_stmt(arena, child, sloppy, out);
-            }
-        }
-        StmtKind::If {
-            consequent,
-            alternate,
-            ..
-        } => {
-            collect_vars_stmt(arena, *consequent, sloppy, out);
-            if !alternate.is_none() {
-                collect_vars_stmt(arena, *alternate, sloppy, out);
-            }
-        }
-        StmtKind::For { init, body, .. } => {
-            if let ForInit::Var(VarKind::Var, decls) = init {
-                for decl in arena.declarators(*decls) {
-                    let mut names = NameList::new();
-                    pattern_names(arena, decl.pat, &mut names);
-                    out.extend(names.into_iter().map(|(a, _)| (a, BindingKind::Var)));
-                }
-            }
-            collect_vars_stmt(arena, *body, sloppy, out);
-        }
-        StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
-            if let ForHead::Var(VarKind::Var, decls) = left {
-                for decl in arena.declarators(*decls) {
-                    let mut names = NameList::new();
-                    pattern_names(arena, decl.pat, &mut names);
-                    out.extend(names.into_iter().map(|(a, _)| (a, BindingKind::Var)));
-                }
-            }
-            collect_vars_stmt(arena, *body, sloppy, out);
-        }
-        StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } => {
-            collect_vars_stmt(arena, *body, sloppy, out);
-        }
-        StmtKind::With { body, .. } | StmtKind::Labeled { body, .. } => {
-            collect_vars_stmt(arena, *body, sloppy, out);
-        }
-        StmtKind::Switch { cases, .. } => {
-            for case in arena.cases(*cases) {
-                for &child in arena.stmt_items(case.consequent) {
-                    collect_vars_stmt(arena, child, sloppy, out);
-                }
-            }
-        }
-        StmtKind::Try {
-            block,
-            handler,
-            finalizer,
-        } => {
-            collect_vars_stmt(arena, *block, sloppy, out);
-            if let Some(clause) = handler {
-                collect_vars_stmt(arena, clause.body, sloppy, out);
-            }
-            if !finalizer.is_none() {
-                collect_vars_stmt(arena, *finalizer, sloppy, out);
-            }
-        }
-        _ => {}
-    }
+/// Returns true when an Annex B function candidate with `atom` is present.
+pub(crate) fn has_annex_b_function(arena: &AstArena, stmts: &[StmtId], atom: Atom) -> bool {
+    collect_function_vars(arena, stmts, true)
+        .iter()
+        .any(|&(name, kind)| name == atom && kind == BindingKind::Var)
 }
 
 impl<'a> crate::compiler::emit::Compiler<'a> {
@@ -472,10 +640,66 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         })
     }
 
-    /// Looks up a binding in the function root scope (for Annex B outer writes).
-    pub(crate) fn lookup_func_root(&self, atom: Atom) -> Option<Binding> {
+    /// Retypes a hoisted root `var arguments` binding as the arguments object.
+    pub(crate) fn retype_root_var_as_arguments(&mut self) -> Option<u8> {
+        let atom = self.atom_arguments;
+        let ctx = self.funcs.get_mut(self.cur)?;
+        let frame = ctx.scopes.get_mut(ctx.func_scope)?;
+        let binding = frame
+            .bindings
+            .iter_mut()
+            .find(|binding| binding.atom == atom)?;
+        if binding.global || binding.kind != BindingKind::Var {
+            return None;
+        }
+        binding.kind = BindingKind::Arguments;
+        Some(binding.reg)
+    }
+
+    /// Marks the current scope frame as a catch clause with a simple parameter.
+    pub(crate) fn set_current_catch_simple(&mut self, simple: bool) {
+        if let Some(ctx) = self.funcs.get_mut(self.cur)
+            && let Some(frame) = ctx.scopes.last_mut()
+        {
+            frame.simple_catch = simple;
+        }
+    }
+
+    /// Resolves an Annex B function declaration's outer var write, if eligible.
+    pub(crate) fn annex_b_outer_write(&self, atom: Atom) -> Option<AnnexBWrite> {
         let ctx = self.funcs.get(self.cur)?;
-        ctx.scopes.get(ctx.func_scope)?.find(atom)
+        let scope_idx = ctx.scopes.len().checked_sub(1)?;
+        if scope_idx == ctx.func_scope {
+            return None;
+        }
+        let candidate = ctx.scopes[scope_idx].find(atom)?;
+        if candidate.kind != BindingKind::Function {
+            return None;
+        }
+        let target = ctx.scopes.get(ctx.func_scope)?.find(atom)?;
+        if !matches!(target.kind, BindingKind::Var | BindingKind::Function) {
+            return None;
+        }
+        for (index, frame) in ctx.scopes.iter().enumerate() {
+            for binding in &frame.bindings {
+                if binding.atom != atom {
+                    continue;
+                }
+                if index == scope_idx && binding.id == candidate.id {
+                    continue;
+                }
+                match binding.kind {
+                    BindingKind::Var => {}
+                    BindingKind::Function if index == ctx.func_scope => {}
+                    BindingKind::Catch if frame.simple_catch => {}
+                    _ => return None,
+                }
+            }
+        }
+        Some(AnnexBWrite {
+            target,
+            source_reg: candidate.reg,
+        })
     }
 
     /// Returns true when the current function has any captured binding in scope.
@@ -578,6 +802,56 @@ mod tests {
         assert!(throws_reference_error("function f() { let x = x; } f()"));
         assert!(throws_reference_error(
             "function f() { const g = () => x; g(); let x; } f()"
+        ));
+    }
+
+    #[test]
+    fn annex_b_block_functions_hoist_and_update_outer_var() {
+        assert!(is_true(
+            "var init, after; (function() { init = f; { function f() { return 1; } } \
+             after = typeof f; }()); init === undefined && after === 'function'"
+        ));
+        assert!(is_true(
+            "var seen; (function() { { function f() { return 1; } } \
+             if (true) function f() { return 2; } seen = f(); }()); seen === 2"
+        ));
+        assert!(is_true(
+            "(function() { if (true) function f() { return 3; } return f(); }()) === 3"
+        ));
+        assert!(is_true(
+            "(function() { if (false) function f() {} return typeof f; }()) === 'undefined'"
+        ));
+    }
+
+    #[test]
+    fn annex_b_block_functions_respect_strict_early_errors_and_params() {
+        assert!(throws_reference_error(
+            "\"use strict\"; { function f() {} } f;"
+        ));
+        assert!(is_true(
+            "(function() { let f = 1; { function f() {} } return f === 1; }())"
+        ));
+        assert!(is_true(
+            "(function() { { function f() { return 1; } { function f() { return 2; } } \
+             return f() === 1; } }())"
+        ));
+        assert!(is_true(
+            "(function(f) { { function f() {} } return f === 7; }(7))"
+        ));
+        assert!(is_true(
+            "(function() { try { throw 1; } catch ({ f }) { \
+             if (true) function f() {} } return typeof f === 'undefined'; }())"
+        ));
+        assert!(is_true(
+            "(function() { try { throw 1; } catch (f) { \
+             if (true) function f() {} } return typeof f === 'function'; }())"
+        ));
+        assert!(is_true(
+            "(function() { let f = 5; if (true) function f() {} return f === 5; }())"
+        ));
+        assert!(is_true(
+            "(function() { var after; if (true) function f() { return 1; } \
+             after = f(); var f = 2; return after === 1; }())"
         ));
     }
 }

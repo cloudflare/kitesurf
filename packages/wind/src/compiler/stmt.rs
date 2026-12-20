@@ -23,6 +23,9 @@ mod stmt_with;
 #[path = "stmt_using.rs"]
 mod stmt_using;
 
+#[path = "stmt_annex_b.rs"]
+mod stmt_annex_b;
+
 use stmt_using::{collect_using_range_entries, collect_using_stmt_entries, UsingScope};
 
 type R = Result<(), JsError>;
@@ -78,6 +81,7 @@ fn stmt_terminates(a: &AstArena, s: StmtId) -> bool {
 
 impl<'a> Compiler<'a> {
     pub(crate) fn compile_statements(&mut self, stmts: &[StmtId]) -> Result<(), JsError> {
+        self.ensure_annex_b_arguments(stmts)?;
         let mut ctx = Ctx::default();
         let entries = collect_using_stmt_entries(self.arena, stmts);
         if entries.is_empty() {
@@ -136,50 +140,6 @@ impl<'a> Compiler<'a> {
             self.emit_ext(ExtOp::CloseUpvals, exit.start_reg as u16, 0, span);
         }
         self.pop_scope_frame();
-    }
-
-    fn emit_block_functions(&mut self, stmts: &[StmtId], span: Span) -> Result<(), JsError> {
-        for &stmt_id in stmts {
-            let StmtKind::FunctionDecl { func } = &self.arena.stmt(stmt_id).kind else {
-                continue;
-            };
-            let func = *func;
-            let name = self.arena.functions[func.0 as usize].name;
-            let Some(atom) = name else {
-                continue;
-            };
-            let mark = self.temp_mark();
-            let tmp = self.alloc_temp(span)?;
-            self.compile_closure_into(func, tmp, span)?;
-            if let Some(local) = self.local_binding(atom)
-                && !local.global
-            {
-                self.emit_mov(local.reg, tmp, span);
-            }
-            if !self.ctx().strict {
-                self.emit_annex_b_outer(atom, tmp, span)?;
-            }
-            self.free_temps(mark);
-        }
-        Ok(())
-    }
-
-    fn emit_annex_b_outer(&mut self, atom: Atom, tmp: u8, span: Span) -> Result<(), JsError> {
-        let Some(outer) = self.lookup_func_root(atom) else {
-            return Ok(());
-        };
-        if outer.global {
-            let idx = self.chunk_atom_idx(atom)?;
-            self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
-            return Ok(());
-        }
-        let Some(local) = self.local_binding(atom) else {
-            return Ok(());
-        };
-        if outer.reg != local.reg {
-            self.emit_mov(outer.reg, tmp, span);
-        }
-        Ok(())
     }
 
     fn compile_block_with(
@@ -263,7 +223,7 @@ impl<'a> Compiler<'a> {
             StmtKind::Switch {
                 discriminant,
                 cases,
-            } => self.compile_switch(*discriminant, *cases, span, ctx),
+            } => self.compile_switch_scoped(*discriminant, *cases, span, ctx),
             StmtKind::Try {
                 block,
                 handler,
@@ -275,7 +235,7 @@ impl<'a> Compiler<'a> {
             StmtKind::Continue { label } => self.compile_break_continue(*label, true, span, ctx),
             StmtKind::With { object, body } => self.compile_with(*object, *body, span, ctx),
             StmtKind::Labeled { label, body } => self.compile_labeled(*label, *body, span, ctx),
-            StmtKind::FunctionDecl { .. } => Ok(()),
+            StmtKind::FunctionDecl { func } => self.emit_annex_b_function_update(*func, span),
             StmtKind::ClassDecl { class } => self.compile_class_decl(*class, span),
         }
     }
@@ -402,7 +362,7 @@ impl<'a> Compiler<'a> {
         let else_label = self.new_label();
         let end_label = self.new_label();
         self.emit_branch_false(test, else_label, span)?;
-        self.compile_stmt_with(consequent, ctx)?;
+        self.compile_if_branch(consequent, span, ctx)?;
         if alternate.is_none() {
             self.bind_label(else_label);
             return Ok(());
@@ -411,9 +371,17 @@ impl<'a> Compiler<'a> {
             self.emit_jmp_label(end_label, span);
         }
         self.bind_label(else_label);
-        self.compile_stmt_with(alternate, ctx)?;
+        self.compile_if_branch(alternate, span, ctx)?;
         self.bind_label(end_label);
         Ok(())
+    }
+
+    fn compile_if_branch(&mut self, stmt: StmtId, span: Span, ctx: &mut Ctx) -> R {
+        if !self.ctx().strict && matches!(self.arena.stmt(stmt).kind, StmtKind::FunctionDecl { .. })
+        {
+            return self.compile_implicit_block_function(stmt, span);
+        }
+        self.compile_stmt_with(stmt, ctx)
     }
 
     fn compile_while(
@@ -688,60 +656,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn compile_switch(
-        &mut self,
-        discriminant: ExprId,
-        cases: Range,
-        span: Span,
-        ctx: &mut Ctx,
-    ) -> Result<(), JsError> {
-        let disc = self.alloc_hidden_local(span)?;
-        self.compile_expr_to(discriminant, disc)?;
-        let case_items: Vec<(ExprId, Range)> = self
-            .arena
-            .cases(cases)
-            .iter()
-            .map(|c| (c.test, c.consequent))
-            .collect();
-        let labels: Vec<usize> = case_items.iter().map(|_| self.new_label()).collect();
-        let end = self.new_label();
-        let mut default_label = None;
-        let mut test_labels = Vec::new();
-        for (index, (test, _)) in case_items.iter().enumerate() {
-            if test.is_none() {
-                default_label = Some(labels[index]);
-            }
-            test_labels.push(*test);
-        }
-        for (index, test) in test_labels.iter().enumerate() {
-            if test.is_none() {
-                continue;
-            }
-            let mark = self.temp_mark();
-            let tmp = self.alloc_temp(span)?;
-            self.compile_expr_to(*test, tmp)?;
-            let cmp = self.alloc_temp(span)?;
-            self.emit_abc(Opcode::StrictEq, cmp, disc, tmp, span);
-            self.emit_jmp_if_true_label(cmp, labels[index], span);
-            self.free_temps(mark);
-        }
-        let fallthrough_label = default_label.unwrap_or(end);
-        self.emit_jmp_label(fallthrough_label, span);
-        self.ctx_mut().break_stack.push((None, end, usize::MAX));
-        let arena = self.arena;
-        for (index, (_, consequent)) in case_items.iter().enumerate() {
-            self.bind_label(labels[index]);
-            let stmts = arena.stmt_items(*consequent);
-            if let Err(err) = self.compile_statements_with(stmts, ctx) {
-                self.ctx_mut().break_stack.pop();
-                return Err(err);
-            }
-        }
-        self.ctx_mut().break_stack.pop();
-        self.bind_label(end);
-        Ok(())
-    }
-
     fn compile_try(
         &mut self,
         block: StmtId,
@@ -859,6 +773,8 @@ impl<'a> Compiler<'a> {
     fn compile_catch_clause(&mut self, cl: &CatchClause, reg: u8, span: Span, ctx: &mut Ctx) -> R {
         let scope_idx = self.push_scope_frame(self.ctx().locals_next as u8);
         let pat = cl.param;
+        let simple = !pat.is_none() && matches!(self.arena.pat(pat).kind, PatKind::Ident(_));
+        self.set_current_catch_simple(simple);
         if !pat.is_none() {
             let node = self.arena.pat(pat);
             if let PatKind::Ident(atom) = node.kind {

@@ -17,6 +17,37 @@ use crate::atom::Atom;
 use crate::parser::PError as JsError;
 use crate::error::Span;
 
+/// Statement position context for declaration restrictions.
+#[derive(Clone, Copy)]
+struct StmtPos {
+    single: bool,
+    allow_annex_b_fn: bool,
+    allow_labelled_fn: bool,
+}
+
+impl StmtPos {
+    const LIST: Self = Self {
+        single: false,
+        allow_annex_b_fn: false,
+        allow_labelled_fn: false,
+    };
+    const SINGLE: Self = Self {
+        single: true,
+        allow_annex_b_fn: false,
+        allow_labelled_fn: false,
+    };
+    const IF_CLAUSE: Self = Self {
+        single: true,
+        allow_annex_b_fn: true,
+        allow_labelled_fn: false,
+    };
+    const LABEL_BODY: Self = Self {
+        single: true,
+        allow_annex_b_fn: true,
+        allow_labelled_fn: true,
+    };
+}
+
 impl Parser<'_> {
     pub(crate) fn parse_statement_list(
         &mut self,
@@ -62,13 +93,74 @@ impl Parser<'_> {
     }
 
     pub(crate) fn parse_statement(&mut self, single_position: bool) -> Result<StmtId, JsError> {
-        self.push_depth(self.cur.span)?;
-        let res = self.parse_statement_inner(single_position);
-        self.pop_depth();
-        res
+        let pos = if single_position {
+            StmtPos::SINGLE
+        } else {
+            StmtPos::LIST
+        };
+        self.parse_statement_pos(pos)
     }
 
-    fn parse_statement_inner(&mut self, single_position: bool) -> Result<StmtId, JsError> {
+    fn parse_statement_pos(&mut self, pos: StmtPos) -> Result<StmtId, JsError> {
+        self.push_depth(self.cur.span)?;
+        let res = self.parse_statement_inner(pos);
+        self.pop_depth();
+        let stmt = res?;
+        if pos.single && !pos.allow_labelled_fn && self.is_labelled_function(stmt) {
+            return Err(JsError::syntax(
+                "Labelled function declaration is not allowed in a single-statement context",
+                self.arena.stmt(stmt).span,
+            ));
+        }
+        Ok(stmt)
+    }
+
+    fn is_labelled_function(&self, stmt: StmtId) -> bool {
+        let mut cur = stmt;
+        let mut labelled = false;
+        while !cur.is_none() {
+            match &self.arena.stmt(cur).kind {
+                StmtKind::Labeled { body, .. } => {
+                    labelled = true;
+                    cur = *body;
+                }
+                StmtKind::FunctionDecl { .. } => return labelled,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn parse_function_statement(
+        &mut self,
+        start: u32,
+        is_async: bool,
+        pos: StmtPos,
+    ) -> Result<StmtId, JsError> {
+        if pos.single {
+            if !pos.allow_annex_b_fn || is_async {
+                return Err(JsError::syntax(
+                    "Function declaration cannot appear in a single-statement context",
+                    self.cur.span,
+                ));
+            }
+            if matches!(self.peek()?.kind, TokenKind::Punct(Punct::Star)) {
+                return Err(JsError::syntax(
+                    "Generator declaration cannot appear in a single-statement context",
+                    self.cur.span,
+                ));
+            }
+            if self.strict {
+                return Err(JsError::syntax(
+                    "In strict mode code, functions can only be declared at top level or inside a block",
+                    self.cur.span,
+                ));
+            }
+        }
+        self.parse_function_declaration(start, is_async, pos.single)
+    }
+
+    fn parse_statement_inner(&mut self, pos: StmtPos) -> Result<StmtId, JsError> {
         let start = self.cur.span.start;
         match self.cur.kind {
             TokenKind::Punct(Punct::LBrace) => self.parse_block_statement(),
@@ -78,7 +170,7 @@ impl Parser<'_> {
             }
             TokenKind::Keyword(Kw::Var) => self.parse_var_statement(VarKind::Var),
             TokenKind::Keyword(Kw::Const) => {
-                if single_position {
+                if pos.single {
                     return Err(JsError::syntax(
                         "Lexical declaration cannot appear in a single-statement context",
                         self.cur.span,
@@ -86,11 +178,9 @@ impl Parser<'_> {
                 }
                 self.parse_var_statement(VarKind::Const)
             }
-            TokenKind::Keyword(Kw::Function) => {
-                self.parse_function_declaration(start, false, single_position)
-            }
+            TokenKind::Keyword(Kw::Function) => self.parse_function_statement(start, false, pos),
             TokenKind::Keyword(Kw::Class) => {
-                if single_position {
+                if pos.single {
                     return Err(JsError::syntax(
                         "Class declaration cannot appear in a single-statement context",
                         self.cur.span,
@@ -120,37 +210,38 @@ impl Parser<'_> {
             TokenKind::Keyword(Kw::Export) => {
                 Err(JsError::syntax("Unexpected token 'export'", self.cur.span))
             }
-            TokenKind::Ident { .. } => self.parse_ident_statement(start, single_position),
+            TokenKind::Ident { .. } => self.parse_ident_statement(start, pos),
             _ => self.parse_expression_statement(),
         }
     }
 
-    fn parse_ident_statement(
-        &mut self,
-        start: u32,
-        single_position: bool,
-    ) -> Result<StmtId, JsError> {
-        if let Some(stmt) = self.try_parse_using_statement(single_position)? {
+    fn parse_ident_statement(&mut self, start: u32, pos: StmtPos) -> Result<StmtId, JsError> {
+        if let Some(stmt) = self.try_parse_using_statement(pos.single)? {
             return Ok(stmt);
         }
         if self.at_contextual("let") && self.let_starts_declaration()? {
-            if single_position {
-                return Err(JsError::syntax(
-                    "Lexical declaration cannot appear in a single-statement context",
-                    self.cur.span,
-                ));
+            let next = self.peek()?;
+            let declaration = matches!(next.kind, TokenKind::Punct(Punct::LBracket))
+                || !next.line_terminator_before;
+            if declaration {
+                if pos.single {
+                    return Err(JsError::syntax(
+                        "Lexical declaration cannot appear in a single-statement context",
+                        self.cur.span,
+                    ));
+                }
+                return self.parse_var_statement(VarKind::Let);
             }
-            return self.parse_var_statement(VarKind::Let);
         }
         let next = self.peek()?;
         if matches!(next.kind, TokenKind::Keyword(Kw::Function))
             && !next.line_terminator_before
             && self.at_contextual("async")
         {
-            return self.parse_function_declaration(start, true, single_position);
+            return self.parse_function_statement(start, true, pos);
         }
         if matches!(next.kind, TokenKind::Punct(Punct::Colon)) {
-            return self.parse_labeled_statement(start, single_position);
+            return self.parse_labeled_statement(start);
         }
         self.parse_expression_statement()
     }
@@ -194,9 +285,9 @@ impl Parser<'_> {
         self.expect_punct(Punct::LParen)?;
         let test = self.parse_expression()?;
         self.expect_punct(Punct::RParen)?;
-        let consequent = self.parse_statement(true)?;
+        let consequent = self.parse_statement_pos(StmtPos::IF_CLAUSE)?;
         let alternate = if self.eat_kw(Kw::Else)? {
-            self.parse_statement(true)?
+            self.parse_statement_pos(StmtPos::IF_CLAUSE)?
         } else {
             StmtId::NONE
         };
@@ -481,11 +572,7 @@ impl Parser<'_> {
             .push_stmt(StmtKind::With { object, body }, Span::new(start, end)))
     }
 
-    fn parse_labeled_statement(
-        &mut self,
-        start: u32,
-        single_position: bool,
-    ) -> Result<StmtId, JsError> {
+    fn parse_labeled_statement(&mut self, start: u32) -> Result<StmtId, JsError> {
         let token = self.cur;
         let has_escape = match token.kind {
             TokenKind::Ident { has_escape } => has_escape,
@@ -502,9 +589,8 @@ impl Parser<'_> {
         }
         self.expect_punct(Punct::Colon)?;
         let is_iteration = self.lookahead_is_iteration_body()?;
-        let _ = single_position;
         self.labels.push((atom, is_iteration));
-        let res = self.parse_statement(true);
+        let res = self.parse_statement_pos(StmtPos::LABEL_BODY);
         self.labels.pop();
         let body = res?;
         let end = self.arena.stmt(body).span.end;
