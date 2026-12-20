@@ -13,6 +13,8 @@ use super::err;
 
 pub use crate::heap::GeneratorState;
 
+pub(crate) const GENERATOR_PROTO_GLOBAL: &str = "__ksGeneratorProto";
+
 const ITERATOR_PRELUDE: &str = r#"(function() {
   function isObject(v) {
     return v !== null && (typeof v === "object" || typeof v === "function");
@@ -24,8 +26,15 @@ const ITERATOR_PRELUDE: &str = r#"(function() {
     throw new TypeError("Iterator is an abstract constructor");
   }
   var proto = {};
+  Object.defineProperty(proto, "constructor", {
+    value: Iterator, writable: true, configurable: true
+  });
+  Object.defineProperty(proto, Symbol.iterator, {
+    value: function() { return this; },
+    writable: true, configurable: true
+  });
   Iterator.prototype = proto;
-  proto.constructor = Iterator;
+  var generatorProto = Object.create(proto);
   function makeIter(nextFn) {
     var it = Object.create(proto);
     it.next = nextFn;
@@ -254,7 +263,7 @@ const ITERATOR_PRELUDE: &str = r#"(function() {
       index = index + 1;
     }
   };
-  return Iterator;
+  return [Iterator, proto, generatorProto];
 })()"#;
 
 /// Async generator suspension state.
@@ -357,12 +366,25 @@ suspension_record!(AsyncGeneratorRecord, AsyncGeneratorState, "AsyncGenerator");
 pub fn install_iterator_builtins(vm: &mut Vm, _realm: &mut Realm) {
     let mut host = crate::DefaultHost;
     let base = vm.enter_roots();
-    let iterator = vm
+    let result = vm
         .eval_source(ITERATOR_PRELUDE, &mut host)
         .expect("iterator prelude compiles");
+    vm.root_temp(result);
+    let iterator = crate::vm::get_element(vm, &mut host, result, Value::from_i32(0))
+        .expect("iterator prelude constructor");
     vm.root_temp(iterator);
-    let atom = vm.atoms.intern("Iterator");
-    vm.declare_global(atom, iterator, true);
+    let proto = crate::vm::get_element(vm, &mut host, result, Value::from_i32(1))
+        .expect("iterator prelude prototype");
+    vm.root_temp(proto);
+    let generator_proto = crate::vm::get_element(vm, &mut host, result, Value::from_i32(2))
+        .expect("generator prototype");
+    vm.root_temp(generator_proto);
+    let iterator_atom = vm.atoms.intern("Iterator");
+    vm.declare_global(iterator_atom, iterator, true);
+    let generator_proto_atom = vm.atoms.intern(GENERATOR_PROTO_GLOBAL);
+    vm.declare_global(generator_proto_atom, generator_proto, true);
+    vm.install_generator_methods(&mut host, generator_proto)
+        .expect("generator prototype methods");
     vm.exit_roots(base);
 }
 
@@ -468,6 +490,96 @@ mod tests {
             bad;
         "#;
         assert_eq!(eval_js(&mut realm, neg).expect("neg"), "true");
+    }
+
+    #[test]
+    fn generators_start_suspended_and_inherit_iterator_helpers() {
+        let mut realm = make_realm();
+        let empty = r#"
+            var ran = false;
+            function* g() { ran = true; }
+            var it = g();
+            var ranBeforeNext = ran;
+            var result = it.next();
+            [
+              ranBeforeNext === false,
+              ran === true,
+              result.value === undefined,
+              result.done,
+              typeof it.next,
+              Object.getOwnPropertyNames(it).length,
+              it.hasOwnProperty("next"),
+              Object.getPrototypeOf(it) === g.prototype,
+              Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf(it))) === Iterator.prototype
+            ].join("|");
+        "#;
+        assert_eq!(
+            eval_js(&mut realm, empty).expect("empty generator"),
+            "true|true|true|true|function|0|false|true|true"
+        );
+        let helpers = r#"
+            function* nums() { yield 1; yield 2; yield 3; }
+            var taken = nums().take(2).toArray().join(",");
+            var mapped = nums().map(function(x) { return x * 10; }).toArray().join(",");
+            taken + "|" + mapped;
+        "#;
+        assert_eq!(
+            eval_js(&mut realm, helpers).expect("iterator helpers"),
+            "1,2|10,20,30"
+        );
+        let resume = r#"
+            function* ids(a, b) {
+              var x = yield a;
+              yield x + b;
+              return 9;
+            }
+            var gen = ids(1, 2);
+            var first = gen.next();
+            var second = gen.next(10);
+            var third = gen.next();
+            [first.value, first.done, second.value, second.done, third.value, third.done].join(":");
+        "#;
+        assert_eq!(
+            eval_js(&mut realm, resume).expect("resume"),
+            "1:false:12:false:9:true"
+        );
+    }
+
+    #[test]
+    fn generator_array_iterator_override_does_not_recurse() {
+        let mut realm = make_realm();
+        let src = r#"
+            var original = Array.prototype[Symbol.iterator];
+            Array.prototype[Symbol.iterator] = function*() { yield 1; };
+            var [a] = [1];
+            Array.prototype[Symbol.iterator] = original;
+            a;
+        "#;
+        assert_eq!(eval_js(&mut realm, src).expect("array override"), "1");
+    }
+
+    #[test]
+    fn callable_proxy_routes_through_apply_trap() {
+        let mut realm = make_realm();
+        let src = r#"
+            var seen = [];
+            var target = function(x) { return x + 1; };
+            var proxy = new Proxy(target, {
+              apply: function(t, thisArg, args) {
+                seen.push(t === target);
+                seen.push(args[0]);
+                return 40 + args[0];
+              }
+            });
+            var direct = proxy(2);
+            var fallbackProxy = new Proxy(function(x) { return x * 2; }, {});
+            var fallback = fallbackProxy(21);
+            [direct, fallback, seen.join(":")].join("|");
+        "#;
+        assert_eq!(
+            eval_js(&mut realm, src).expect("proxy apply"),
+            "42|42|true:2"
+        );
     }
 
     #[test]

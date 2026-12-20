@@ -33,6 +33,23 @@ pub(super) fn pin_chunk(vm: &mut Vm, chunk: ChunkId) {
     }
 }
 
+fn closure_chunk(vm: &Vm, closure: ObjectId) -> Option<ChunkId> {
+    let header = vm.heap.header(closure);
+    vm.heap
+        .closures
+        .get_raw(header.payload as u32)
+        .and_then(|data| data.chunk)
+}
+
+fn chunk_layout(vm: &Vm, chunk: ChunkId) -> Result<(usize, bool, bool), JsError> {
+    let body = body_of(vm, chunk)?;
+    Ok((
+        usize::from(body.max_regs).max(1),
+        body.flags.has(ChunkFlags::STRICT),
+        body.flags.has(ChunkFlags::GENERATOR),
+    ))
+}
+
 fn unpin_chunk(vm: &mut Vm, chunk: ChunkId) {
     if let Some(entry) = vm.chunks.get_mut(chunk) {
         entry.active_frames = entry.active_frames.saturating_sub(1);
@@ -79,27 +96,16 @@ pub(crate) fn push_closure_fast(
     if vm.frames.is_empty() || vm.frames.len() >= MAX_CALL_DEPTH {
         return None;
     }
-    let (kind, payload) = vm.heap.kind_payload_of(callee);
+    let (kind, _) = vm.heap.kind_payload_of(callee);
     if kind != ObjectKind::Closure {
         return None;
     }
-    let chunk = vm
-        .heap
-        .closures
-        .get_raw(payload)
-        .and_then(|data| data.chunk)?;
-    let (max_regs, strict) = {
-        let entry = vm.chunks.get_mut(chunk)?;
-        let (max_regs, strict) = {
-            let body = entry.as_resident()?;
-            (
-                usize::from(body.max_regs).max(1),
-                body.flags.has(ChunkFlags::STRICT),
-            )
-        };
-        entry.active_frames = entry.active_frames.saturating_add(1);
-        (max_regs, strict)
-    };
+    let chunk = closure_chunk(vm, callee)?;
+    let (max_regs, strict, generator) = chunk_layout(vm, chunk).ok()?;
+    if generator {
+        return None;
+    }
+    pin_chunk(vm, chunk);
     let new_base = caller_base + usize::from(a) + 1;
     let first_free = new_base + 1 + usize::from(argc);
     reserve_frame_regs(vm, new_base, max_regs, first_free);
@@ -158,22 +164,15 @@ pub(crate) fn push_construct_fast(
     if vm.frames.is_empty() || vm.frames.len() >= MAX_CALL_DEPTH {
         return None;
     }
-    let (kind, payload) = vm.heap.kind_payload_of(callee);
+    let (kind, _) = vm.heap.kind_payload_of(callee);
     if kind != ObjectKind::Closure {
         return None;
     }
-    let chunk = vm
-        .heap
-        .closures
-        .get_raw(payload)
-        .and_then(|data| data.chunk)?;
-    let (max_regs, strict) = {
-        let body = vm.chunks.get(chunk).and_then(|entry| entry.as_resident())?;
-        (
-            usize::from(body.max_regs).max(1),
-            body.flags.has(ChunkFlags::STRICT),
-        )
-    };
+    let chunk = closure_chunk(vm, callee)?;
+    let (max_regs, strict, generator) = chunk_layout(vm, chunk).ok()?;
+    if generator {
+        return None;
+    }
     let proto = fast_prototype(vm, callee, vm.atom_prototype)?;
     let new_base = caller_base + usize::from(a);
     let first_free = new_base + 1 + usize::from(argc);
@@ -331,29 +330,46 @@ fn push_js_frame(
     if header.kind != ObjectKind::Closure {
         return CallOutcome::Unhandled;
     }
-    let closure_index = header.payload as u32;
-    let Some(chunk) = vm
-        .heap
-        .closures
-        .get_raw(closure_index)
-        .and_then(|data| data.chunk)
-    else {
+    let Some(chunk) = closure_chunk(vm, callee) else {
         let error = JsError::new(ErrorKind::InternalError, "closure has no chunk");
         return fail_call(vm, instr_pc, error);
     };
+    let (max_regs, strict, generator) = match chunk_layout(vm, chunk) {
+        Ok(layout) => layout,
+        Err(error) => return fail_call(vm, instr_pc, error),
+    };
+    if generator {
+        if construct {
+            let error = JsError::new(ErrorKind::TypeError, "value is not a constructor");
+            return fail_call(vm, instr_pc, error);
+        }
+        let this = vm
+            .regs
+            .get(caller_base + usize::from(a) + 1)
+            .copied()
+            .unwrap_or(Value::UNDEFINED);
+        let args = read_call_args(vm, caller_base, a, argc);
+        let value = match super::iter::create_suspended_generator(
+            vm,
+            host,
+            callee,
+            this,
+            &args,
+            u16::from(argc),
+        ) {
+            Ok(value) => value,
+            Err(error) => return fail_call(vm, instr_pc, error),
+        };
+        let dest = caller_base + usize::from(a);
+        if dest < vm.regs.len() {
+            vm.regs[dest] = value;
+        }
+        return CallOutcome::Value(value);
+    }
     if vm.frames.len() >= MAX_CALL_DEPTH {
         let error = JsError::new(ErrorKind::RangeError, "Maximum call stack size exceeded");
         return fail_call(vm, instr_pc, error);
     }
-    let (max_regs, param_count, strict) = match body_of(vm, chunk) {
-        Ok(body) => (
-            usize::from(body.max_regs).max(1),
-            usize::from(body.param_count),
-            body.flags
-                .has(crate::compiler::bytecode::ChunkFlags::STRICT),
-        ),
-        Err(error) => return fail_call(vm, instr_pc, error),
-    };
     let Some(caller_frame) = vm.frames.last_mut() else {
         let error = JsError::new(ErrorKind::InternalError, "no caller frame");
         return fail_call(vm, instr_pc, error);
@@ -393,7 +409,6 @@ fn push_js_frame(
     if first_free < end {
         vm.regs[first_free..end].fill(Value::UNDEFINED);
     }
-    let _ = param_count;
     pin_chunk(vm, chunk);
     vm.frames.push(CallFrame {
         chunk,
@@ -476,6 +491,7 @@ fn dispatch_window_call(
         ObjectKind::Host if word3 & u64::from(FLAG_CALLABLE) != 0 => {
             host.host_call(vm, HostHandle::new(payload), this, &args)
         }
+        ObjectKind::Proxy => crate::builtins::proxy::proxy_apply(vm, host, callee_id, this, &args),
         _ => Err(JsError::new(
             ErrorKind::TypeError,
             "value is not a function",
@@ -604,6 +620,9 @@ pub(crate) fn construct_ic(
         ObjectKind::Host if is_host_callable(&header) => {
             host.host_construct(vm, header.host_handle(), callee, &args)
         }
+        ObjectKind::Proxy => {
+            crate::builtins::proxy::proxy_construct(vm, host, callee_id, &args, callee)
+        }
         _ => Err(JsError::new(
             ErrorKind::TypeError,
             "value is not a constructor",
@@ -716,32 +735,23 @@ fn invoke_closure_frame(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let header = vm.heap.header(callee);
-    let Some(chunk) = vm
-        .heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
-    else {
+    let Some(chunk) = closure_chunk(vm, callee) else {
         return Err(JsError::new(
             ErrorKind::InternalError,
             "closure has no chunk",
         ));
     };
+    let (max_regs, strict, generator) = chunk_layout(vm, chunk)?;
+    if generator {
+        let argc = args.len().min(u16::MAX as usize) as u16;
+        return super::iter::create_suspended_generator(vm, host, callee, this, args, argc);
+    }
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return Err(JsError::new(
             ErrorKind::RangeError,
             "Maximum call stack size exceeded",
         ));
     }
-    let (max_regs, strict) = {
-        let body = body_of(vm, chunk)?;
-        (
-            usize::from(body.max_regs).max(1),
-            body.flags
-                .has(crate::compiler::bytecode::ChunkFlags::STRICT),
-        )
-    };
     let base = vm.regs.len();
     vm.regs
         .resize(base + max_regs.max(args.len() + 1), Value::UNDEFINED);
@@ -798,6 +808,7 @@ pub(crate) fn call_value_inner(
         ObjectKind::Host if is_host_callable(&header) => {
             host.host_call(vm, header.host_handle(), this, args)
         }
+        ObjectKind::Proxy => crate::builtins::proxy::proxy_apply(vm, host, id, this, args),
         _ => Err(JsError::new(
             ErrorKind::TypeError,
             "value is not a function",
