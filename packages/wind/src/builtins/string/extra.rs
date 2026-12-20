@@ -4,6 +4,10 @@
 
 //! RegExp-aware string methods, string iterators, Annex B HTML, and URI globals.
 
+#[rustfmt::skip]
+#[path = "../intl/collator.rs"]
+mod collator;
+
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -830,6 +834,7 @@ pub(super) fn install_extra(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Va
     let _ = global_fn(vm, "encodeURIComponent", g_encode_comp);
     let _ = global_fn(vm, "decodeURI", g_decode_uri);
     let _ = global_fn(vm, "decodeURIComponent", g_decode_comp);
+    collator::install(vm, host, proto);
 }
 
 #[cfg(test)]

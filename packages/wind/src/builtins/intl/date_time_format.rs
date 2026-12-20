@@ -4,7 +4,7 @@
 
 //! `Intl.DateTimeFormat`, formatting, parts, and resolved options.
 
-use super::{BRAND_DATE_TIME_FORMAT, BOUND_SLOT, DEFAULT_LOCALE, Host, add_method, brand_state, canonicalize_locale_list, canonicalize_tag, canonicalize_uvalue, finish_instance, get_option_bool, get_option_enum, get_option_number, get_option_string, install_constructor, join_fields, make_array_owned, make_bound_function, new_object, object_proto, options_object, receiver_for_call, sorted_list, split_fields, CALENDARS, NUMBERING_SYSTEMS};
+use super::{BRAND_DATE_TIME_FORMAT, BOUND_SLOT, DEFAULT_LOCALE, Host, add_method, brand_state, canonicalize_locale_list, canonicalize_tag, canonicalize_uvalue, define_hidden, finish_instance, get_option_bool, get_option_enum, get_option_number, get_option_string, hidden_value, install_constructor, join_fields, make_array_owned, make_native, new_object, object_proto, options_object, receiver_for_call, sorted_list, split_fields, CALENDARS, NUMBERING_SYSTEMS};
 use crate::builtins::date_math;
 #[cfg(feature = "temporal")]
 use crate::builtins::temporal;
@@ -29,6 +29,7 @@ impl Config {
 
 fn valid_type_value(value: &str) -> bool { !value.is_empty() && value.split('-').all(|part| (3..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())) }
 
+const TZ_CASE_EXCEPTIONS: &str = "America/Port-au-Prince CET EET EST HST MET MST WET Africa/Dar_es_Salaam America/Argentina/ComodRivadavia America/Knox_IN America/Port_of_Spain Antarctica/DumontDUrville Antarctica/McMurdo Australia/ACT Australia/LHI Australia/NSW Brazil/DeNoronha Chile/EasterIsland Europe/Isle_of_Man GB-Eire GMT+0 GMT-0 GMT0 Greenwich Kwajalein Mexico/BajaNorte Mexico/BajaSur NZ-CHAT Navajo PRC ROC ROK US/Alaska US/Aleutian US/Arizona US/Central US/East-Indiana US/Eastern US/Hawaii US/Indiana-Starke US/Michigan US/Mountain US/Pacific US/Samoa";
 fn canonical_time_zone(input: &str) -> Option<String> {
     if input.is_empty() || !input.is_ascii() { return None }
     let bytes = input.as_bytes();
@@ -41,6 +42,7 @@ fn canonical_time_zone(input: &str) -> Option<String> {
         if hour == 0 && minute == 0 { return Some("+00:00".to_owned()) }
         return Some(format!("{}{hour:02}:{minute:02}", bytes[0] as char));
     }
+    if let Some(found) = TZ_CASE_EXCEPTIONS.split_ascii_whitespace().find(|entry| entry.eq_ignore_ascii_case(input)) { return Some(found.to_owned()) }
     let lower = input.to_ascii_lowercase();
     let special = match lower.as_str() {
         "utc" => Some("UTC"), "gmt" => Some("GMT"), "etc/utc" => Some("Etc/UTC"), "etc/gmt" => Some("Etc/GMT"),
@@ -210,10 +212,12 @@ fn zone_offset_minutes(zone: &str) -> i64 {
         "Asia/Tokyo" | "Asia/Seoul" => 540, "Asia/Dubai" => 240, "Australia/Sydney" => 600, _ => 0,
     }
 }
-#[derive(Clone, Copy)] struct DateParts { weekday: usize, year: i64, month: usize, day: usize, hour: usize, minute: usize, second: usize, millis: usize }
+#[derive(Clone, Copy)] struct DateParts { weekday: usize, year: i64, month: usize, day: usize, hour: usize, minute: usize, second: usize, millis: usize, cal_year: i64, cal_era_year: i64, cal_month: usize, cal_day: usize, cal_month_code: usize, cal_leap: bool }
 fn local_components(config: &Config, time: f64) -> DateParts {
     let t = time + zone_offset_minutes(&config.time_zone) as f64 * 60_000.0;
-    DateParts { weekday: date_math::week_day(t) as usize, year: date_math::year_from_time(t) as i64, month: date_math::month_from_time(t) as usize, day: date_math::date_from_time(t) as usize, hour: date_math::hour_from_time(t) as usize, minute: date_math::min_from_time(t) as usize, second: date_math::sec_from_time(t) as usize, millis: date_math::ms_from_time(t) as usize }
+    let year = date_math::year_from_time(t) as i64; let month = date_math::month_from_time(t) as usize; let day = date_math::date_from_time(t) as usize;
+    let parts = DateParts { weekday: date_math::week_day(t) as usize, year, month, day, hour: date_math::hour_from_time(t) as usize, minute: date_math::min_from_time(t) as usize, second: date_math::sec_from_time(t) as usize, millis: date_math::ms_from_time(t) as usize, cal_year: year, cal_era_year: if year <= 0 { 1 - year } else { year }, cal_month: month + 1, cal_day: day, cal_month_code: month + 1, cal_leap: false };
+    convert_calendar_parts(&config.calendar, parts)
 }
 fn localize(text: &str, system: &str) -> String {
     const DIGIT_MAP: &str = "adlm=𞥐𞥑𞥒𞥓𞥔𞥕𞥖𞥗𞥘𞥙 arab=٠١٢٣٤٥٦٧٨٩ arabext=۰۱۲۳۴۵۶۷۸۹ beng=০১২৩৪৫৬৭৮৯ deva=०१२३४५६७८९ fullwide=０１２３４５６７８９ gujr=૦૧૨૩૪૫૬૭૮૯ guru=੦੧੨੩੪੫੬੭੮੯ hanidec=〇一二三四五六七八九 khmr=០១២៣៤៥៦៧៨៩ knda=೦೧೨೩೪೫೬೭೮೯ laoo=໐໑໒໓໔໕໖໗໘໙ latn=0123456789 mlym=൦൧൨൩൪൫൬൭൮൯ mymr=၀၁၂၃၄၅၆၇၈၉ orya=୦୧୨୩୪୫୬୭୮୯ taml=௦௧௨௩௪௫௬௭௮௯ telu=౦౧౨౩౪౫౬౭౮౯ thai=๐๑๒๓๔๕๖๗๘๙ tibt=༠༡༢༣༤༥༦༧༨༩";
@@ -277,22 +281,62 @@ fn push_era(out: &mut Vec<(String, String)>, config: &Config, era_text: &str) {
     if !out.is_empty() { out.push(("literal".to_owned(), " ".to_owned())); }
     out.push(("era".to_owned(), era_text.to_owned()));
 }
+fn hebrew_month_name(code: usize, leap: bool) -> &'static str {
+    match (code, leap) {
+        (1, _) => "Tishri", (2, _) => "Heshvan", (3, _) => "Kislev", (4, _) => "Tevet", (5, true) => "Adar I",
+        (5, false) => "Shevat", (6, _) => "Adar", (7, _) => "Nisan", (8, _) => "Iyar", (9, _) => "Sivan",
+        (10, _) => "Tamuz", (11, _) => "Av", (12, _) => "Elul", _ => "",
+    }
+}
+fn lunisolar_month_text(parts: &DateParts) -> String {
+    if parts.cal_leap { format!("{}bis", parts.cal_month_code) } else { parts.cal_month_code.to_string() }
+}
+fn calendar_month_name(config: &Config, parts: &DateParts, style: &str) -> String {
+    match config.calendar.as_str() {
+        "hebrew" => hebrew_month_name(parts.cal_month_code, parts.cal_leap).to_owned(),
+        "chinese" | "dangi" => if style == "numeric" || style == "2-digit" { lunisolar_month_text(parts) } else { format!("Month {}", lunisolar_month_text(parts)) },
+        calendar => month_name(calendar, parts.cal_month.saturating_sub(1).min(11), style).to_owned(),
+    }
+}
+fn month_number_text(config: &Config, parts: &DateParts) -> String {
+    match config.calendar.as_str() {
+        "chinese" | "dangi" => lunisolar_month_text(parts),
+        "hebrew" => hebrew_month_name(parts.cal_month_code, parts.cal_leap).to_owned(),
+        _ => parts.cal_month.to_string(),
+    }
+}
+fn year_text(config: &Config, parts: &DateParts) -> String {
+    let display = parts.cal_era_year;
+    if config.year == "2-digit" { format!("{:02}", display.rem_euclid(100)) } else { display.to_string() }
+}
 fn format_date_parts(config: &Config, parts: DateParts) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let localize_text = |text: &str| localize(text, &config.numbering_system);
     let push = |out: &mut Vec<(String, String)>, kind: &str, text: String| { out.push((kind.to_owned(), text)); };
-    let display_year = if parts.year <= 0 { 1 - parts.year } else { parts.year };
     let era_text = era_label(config, parts);
     let era_text = era_text.as_str();
-    if (config.calendar == "chinese" || config.calendar == "dangi") && config.date_style.is_empty() && !config.year.is_empty() {
+    let chinese = matches!(config.calendar.as_str(), "chinese" | "dangi");
+    if chinese && config.date_style.is_empty() && !config.year.is_empty() {
         let language = config.locale.split('-').next().unwrap_or("en");
-        push(&mut out, "relatedYear", localize_text(&display_year.to_string()));
+        push(&mut out, "relatedYear", localize_text(&parts.cal_year.to_string()));
         if language == "zh" {
-            push(&mut out, "yearName", chinese_year_name(parts.year));
+            push(&mut out, "yearName", chinese_year_name(parts.cal_year));
             push(&mut out, "literal", "年".to_owned());
         } else {
             push(&mut out, "literal", " ".to_owned());
-            push(&mut out, "yearName", chinese_year_name(parts.year));
+            push(&mut out, "yearName", chinese_year_name(parts.cal_year));
+        }
+        let has_month = !config.month.is_empty(); let has_day = !config.day.is_empty();
+        if has_month || has_day {
+            push(&mut out, "literal", " ".to_owned());
+            if has_month {
+                let value = if config.month == "numeric" || config.month == "2-digit" { lunisolar_month_text(&parts) } else { calendar_month_name(config, &parts, &config.month) };
+                push(&mut out, "month", localize_text(&value));
+            }
+            if has_day {
+                if has_month { push(&mut out, "literal", "/".to_owned()); }
+                push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
+            }
         }
         push_era(&mut out, config, era_text);
         return out;
@@ -301,19 +345,19 @@ fn format_date_parts(config: &Config, parts: DateParts) -> Vec<(String, String)>
         match config.date_style.as_str() {
             "full" => {
                 push(&mut out, "weekday", WEEKDAYS_LONG[parts.weekday].to_owned()); push(&mut out, "literal", ", ".to_owned());
-                push(&mut out, "month", month_name(&config.calendar, parts.month, "long").to_owned()); push(&mut out, "literal", " ".to_owned());
-                push(&mut out, "day", localize_text(&parts.day.to_string())); push(&mut out, "literal", ", ".to_owned());
-                push(&mut out, "year", localize_text(&display_year.to_string()));
+                push(&mut out, "month", calendar_month_name(config, &parts, "long")); push(&mut out, "literal", " ".to_owned());
+                push(&mut out, "day", localize_text(&parts.cal_day.to_string())); push(&mut out, "literal", ", ".to_owned());
+                push(&mut out, "year", localize_text(&year_text(config, &parts)));
             }
             "long" | "medium" => {
-                push(&mut out, "month", month_name(&config.calendar, parts.month, if config.date_style == "long" { "long" } else { "short" }).to_owned()); push(&mut out, "literal", " ".to_owned());
-                push(&mut out, "day", localize_text(&parts.day.to_string())); push(&mut out, "literal", ", ".to_owned());
-                push(&mut out, "year", localize_text(&display_year.to_string()));
+                push(&mut out, "month", calendar_month_name(config, &parts, if config.date_style == "long" { "long" } else { "short" })); push(&mut out, "literal", " ".to_owned());
+                push(&mut out, "day", localize_text(&parts.cal_day.to_string())); push(&mut out, "literal", ", ".to_owned());
+                push(&mut out, "year", localize_text(&year_text(config, &parts)));
             }
             _ => {
-                let month = (parts.month + 1).to_string(); push(&mut out, "month", localize_text(&month)); push(&mut out, "literal", "/".to_owned());
-                push(&mut out, "day", localize_text(&parts.day.to_string())); push(&mut out, "literal", "/".to_owned());
-                let two = format!("{:02}", display_year.rem_euclid(100)); push(&mut out, "year", localize_text(&two));
+                push(&mut out, "month", localize_text(&month_number_text(config, &parts))); push(&mut out, "literal", "/".to_owned());
+                push(&mut out, "day", localize_text(&parts.cal_day.to_string())); push(&mut out, "literal", "/".to_owned());
+                let two = format!("{:02}", parts.cal_era_year.rem_euclid(100)); push(&mut out, "year", localize_text(&two));
             }
         }
         return out;
@@ -324,33 +368,33 @@ fn format_date_parts(config: &Config, parts: DateParts) -> Vec<(String, String)>
         push(&mut out, "weekday", name.to_owned()); date_written = true;
     }
     let has_year = !config.year.is_empty(); let has_month = !config.month.is_empty(); let has_day = !config.day.is_empty();
-    if has_month && has_day && !has_year && config.day != "2-digit" {
-        push(&mut out, "month", localize_text(&(parts.month + 1).to_string())); push(&mut out, "literal", "/".to_owned());
-        push(&mut out, "day", localize_text(&parts.day.to_string())); push_era(&mut out, config, era_text); return out;
+    let month_is_name = has_month && (config.calendar == "hebrew" || !matches!(config.month.as_str(), "numeric" | "2-digit"));
+    let numeric_month = !month_is_name;
+    if has_month && has_day && !has_year && config.day != "2-digit" && config.calendar != "hebrew" {
+        push(&mut out, "month", localize_text(&month_number_text(config, &parts))); push(&mut out, "literal", "/".to_owned());
+        push(&mut out, "day", localize_text(&parts.cal_day.to_string())); push_era(&mut out, config, era_text); return out;
     }
-    if has_year && has_month && has_day && matches!(config.month.as_str(), "numeric" | "2-digit") {
-        push(&mut out, "month", localize_text(&(parts.month + 1).to_string())); push(&mut out, "literal", "/".to_owned());
-        push(&mut out, "day", localize_text(&parts.day.to_string())); push(&mut out, "literal", "/".to_owned());
-        push(&mut out, "year", localize_text(&display_year.to_string())); push_era(&mut out, config, era_text); return out;
+    if has_year && has_month && has_day && numeric_month {
+        push(&mut out, "month", localize_text(&month_number_text(config, &parts))); push(&mut out, "literal", "/".to_owned());
+        push(&mut out, "day", localize_text(&parts.cal_day.to_string())); push(&mut out, "literal", "/".to_owned());
+        push(&mut out, "year", localize_text(&year_text(config, &parts))); push_era(&mut out, config, era_text); return out;
     }
-    if has_year && has_month && !has_day && matches!(config.month.as_str(), "numeric" | "2-digit") {
-        push(&mut out, "month", localize_text(&(parts.month + 1).to_string())); push(&mut out, "literal", "/".to_owned());
-        let year = if config.year == "2-digit" { format!("{:02}", display_year.rem_euclid(100)) } else { display_year.to_string() };
-        push(&mut out, "year", localize_text(&year)); push_era(&mut out, config, era_text); return out;
+    if has_year && has_month && !has_day && numeric_month {
+        push(&mut out, "month", localize_text(&month_number_text(config, &parts))); push(&mut out, "literal", "/".to_owned());
+        push(&mut out, "year", localize_text(&year_text(config, &parts))); push_era(&mut out, config, era_text); return out;
     }
-    if has_month && !matches!(config.month.as_str(), "numeric" | "2-digit") {
-        let name = month_name(&config.calendar, parts.month, &config.month).to_owned();
+    if month_is_name {
+        let name = calendar_month_name(config, &parts, &config.month);
         if date_written { push(&mut out, "literal", " ".to_owned()); }
         push(&mut out, "month", name);
-        if has_day { push(&mut out, "literal", " ".to_owned()); push(&mut out, "day", localize_text(&parts.day.to_string())); }
-        if has_year { push(&mut out, "literal", ", ".to_owned()); push(&mut out, "year", localize_text(&display_year.to_string())); }
+        if has_day { push(&mut out, "literal", " ".to_owned()); push(&mut out, "day", localize_text(&parts.cal_day.to_string())); }
+        if has_year { push(&mut out, "literal", ", ".to_owned()); push(&mut out, "year", localize_text(&year_text(config, &parts))); }
     } else {
-        if has_month { if date_written { push(&mut out, "literal", " ".to_owned()); } push(&mut out, "month", localize_text(&(parts.month + 1).to_string())); date_written = true; }
-        if has_day { if date_written { push(&mut out, "literal", " ".to_owned()); } push(&mut out, "day", localize_text(&parts.day.to_string())); date_written = true; }
+        if has_month { if date_written { push(&mut out, "literal", " ".to_owned()); } push(&mut out, "month", localize_text(&month_number_text(config, &parts))); date_written = true; }
+        if has_day { if date_written { push(&mut out, "literal", " ".to_owned()); } push(&mut out, "day", localize_text(&parts.cal_day.to_string())); date_written = true; }
         if has_year {
             if date_written { push(&mut out, "literal", " ".to_owned()); }
-            let year = if config.year == "2-digit" { format!("{:02}", display_year.rem_euclid(100)) } else { display_year.to_string() };
-            push(&mut out, "year", localize_text(&year));
+            push(&mut out, "year", localize_text(&year_text(config, &parts)));
         }
     }
     push_era(&mut out, config, era_text);
@@ -476,7 +520,8 @@ fn temporal_kind(_vm: &Vm, _value: Value) -> Option<TemporalKind> { None }
 #[cfg(feature = "temporal")]
 fn parts_from_ymd(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8, millis: u16) -> DateParts {
     let days = date_math::make_day(f64::from(year), f64::from(month.saturating_sub(1)), f64::from(day)) as i64;
-    DateParts { weekday: ((days + 4).rem_euclid(7)) as usize, year: i64::from(year), month: usize::from(month.saturating_sub(1)), day: usize::from(day), hour: usize::from(hour), minute: usize::from(minute), second: usize::from(second), millis: usize::from(millis) }
+    let display = i64::from(year);
+    DateParts { weekday: ((days + 4).rem_euclid(7)) as usize, year: display, month: usize::from(month.saturating_sub(1)), day: usize::from(day), hour: usize::from(hour), minute: usize::from(minute), second: usize::from(second), millis: usize::from(millis), cal_year: display, cal_era_year: if display <= 0 { 1 - display } else { display }, cal_month: usize::from(month), cal_day: usize::from(day), cal_month_code: usize::from(month), cal_leap: false }
 }
 #[cfg(feature = "temporal")]
 fn temporal_parts(vm: &Vm, value: Value, kind: TemporalKind) -> Option<DateParts> {
@@ -526,20 +571,20 @@ fn prepare_temporal_config(config: &Config, kind: TemporalKind) -> R<Config> {
         TemporalKind::Zoned => { if c.default_date { add_time_defaults(&mut c); c.time_zone_name = "short".to_owned(); } }
         TemporalKind::DateTime => { c.time_zone_name.clear(); if c.default_date { add_time_defaults(&mut c); } }
         TemporalKind::Date => {
-            if has_time_style { return Err(err(ErrorKind::TypeError, "no overlap between PlainDate and timeStyle")) }
-            clear_time_fields(&mut c); c.time_zone_name.clear();
+            if has_time_style && !has_date_style { return Err(err(ErrorKind::TypeError, "no overlap between PlainDate and timeStyle")) }
+            clear_time_fields(&mut c); c.time_style.clear(); c.time_zone_name.clear();
         }
         TemporalKind::YearMonth => {
-            if has_time_style { return Err(err(ErrorKind::TypeError, "no overlap between PlainYearMonth and timeStyle")) }
-            c.day.clear(); c.weekday.clear(); clear_time_fields(&mut c); c.time_zone_name.clear();
+            if has_time_style && !has_date_style { return Err(err(ErrorKind::TypeError, "no overlap between PlainYearMonth and timeStyle")) }
+            c.day.clear(); c.weekday.clear(); clear_time_fields(&mut c); c.time_style.clear(); c.time_zone_name.clear();
         }
         TemporalKind::MonthDay => {
-            if has_time_style { return Err(err(ErrorKind::TypeError, "no overlap between PlainMonthDay and timeStyle")) }
-            c.year.clear(); c.era.clear(); c.weekday.clear(); clear_time_fields(&mut c); c.time_zone_name.clear();
+            if has_time_style && !has_date_style { return Err(err(ErrorKind::TypeError, "no overlap between PlainMonthDay and timeStyle")) }
+            c.year.clear(); c.era.clear(); c.weekday.clear(); clear_time_fields(&mut c); c.time_style.clear(); c.time_zone_name.clear();
         }
         TemporalKind::Time => {
-            if has_date_style { return Err(err(ErrorKind::TypeError, "no overlap between PlainTime and dateStyle")) }
-            c.weekday.clear(); c.era.clear(); c.year.clear(); c.month.clear(); c.day.clear(); c.time_zone_name.clear();
+            if has_date_style && !has_time_style { return Err(err(ErrorKind::TypeError, "no overlap between PlainTime and dateStyle")) }
+            c.date_style.clear(); c.weekday.clear(); c.era.clear(); c.year.clear(); c.month.clear(); c.day.clear(); c.time_zone_name.clear();
             if c.default_date { add_time_defaults(&mut c); }
         }
     }
@@ -578,19 +623,19 @@ fn temporal_date_style_parts(config: &Config, kind: TemporalKind, parts: DatePar
     let localize_text = |text: &str| localize(text, &config.numbering_system);
     let push = |out: &mut Vec<(String, String)>, kind: &str, text: String| { out.push((kind.to_owned(), text)); };
     let mut out = Vec::new();
-    let display_year = if parts.year <= 0 { 1 - parts.year } else { parts.year };
-    let month_long = month_name(&config.calendar, parts.month, "long").to_owned();
-    let month_short = month_name(&config.calendar, parts.month, "short").to_owned();
+    let display_year = parts.cal_era_year;
+    let month_long = calendar_month_name(config, &parts, "long");
+    let month_short = calendar_month_name(config, &parts, "short");
     match kind {
         TemporalKind::YearMonth => match config.date_style.as_str() {
             "full" | "long" => { push(&mut out, "month", month_long); push(&mut out, "literal", " ".to_owned()); push(&mut out, "year", localize_text(&display_year.to_string())); }
             "medium" => { push(&mut out, "month", month_short); push(&mut out, "literal", " ".to_owned()); push(&mut out, "year", localize_text(&display_year.to_string())); }
-            _ => { push(&mut out, "month", localize_text(&(parts.month + 1).to_string())); push(&mut out, "literal", "/".to_owned()); push(&mut out, "year", localize_text(&format!("{:02}", display_year.rem_euclid(100)))); }
+            _ => { push(&mut out, "month", localize_text(&month_number_text(config, &parts))); push(&mut out, "literal", "/".to_owned()); push(&mut out, "year", localize_text(&format!("{:02}", display_year.rem_euclid(100)))); }
         },
         TemporalKind::MonthDay => match config.date_style.as_str() {
-            "full" | "long" => { push(&mut out, "month", month_long); push(&mut out, "literal", " ".to_owned()); push(&mut out, "day", localize_text(&parts.day.to_string())); }
-            "medium" => { push(&mut out, "month", month_short); push(&mut out, "literal", " ".to_owned()); push(&mut out, "day", localize_text(&parts.day.to_string())); }
-            _ => { push(&mut out, "month", localize_text(&(parts.month + 1).to_string())); push(&mut out, "literal", "/".to_owned()); push(&mut out, "day", localize_text(&parts.day.to_string())); }
+            "full" | "long" => { push(&mut out, "month", month_long); push(&mut out, "literal", " ".to_owned()); push(&mut out, "day", localize_text(&parts.cal_day.to_string())); }
+            "medium" => { push(&mut out, "month", month_short); push(&mut out, "literal", " ".to_owned()); push(&mut out, "day", localize_text(&parts.cal_day.to_string())); }
+            _ => { push(&mut out, "month", localize_text(&month_number_text(config, &parts))); push(&mut out, "literal", "/".to_owned()); push(&mut out, "day", localize_text(&parts.cal_day.to_string())); }
         },
         _ => {}
     }
@@ -600,8 +645,11 @@ fn temporal_date_style_parts(config: &Config, kind: TemporalKind, parts: DatePar
 fn convert_calendar_parts(calendar: &str, parts: DateParts) -> DateParts {
     if matches!(calendar, "gregory" | "iso8601") { return parts }
     let Ok(parsed) = temporal::calendar::parse_calendar(calendar) else { return parts };
-    let Ok(date) = temporal_rs::PlainDate::try_new(parts.year as i32, u8::try_from(parts.month + 1).unwrap_or(1), u8::try_from(parts.day).unwrap_or(1), parsed) else { return parts };
-    DateParts { year: i64::from(date.year()), month: usize::from(date.month().saturating_sub(1)), day: usize::from(date.day()), ..parts }
+    let Ok(iso) = temporal_rs::PlainDate::try_new_iso(parts.year as i32, u8::try_from(parts.month + 1).unwrap_or(1), u8::try_from(parts.day).unwrap_or(1)) else { return parts };
+    let date = iso.with_calendar(parsed);
+    let code = date.month_code(); let digits: String = code.as_str().chars().filter(|ch| ch.is_ascii_digit()).collect();
+    let cal_month_code = digits.parse::<usize>().unwrap_or(usize::from(date.month()));
+    DateParts { cal_year: i64::from(date.year()), cal_era_year: i64::from(date.era_year().unwrap_or(date.year())), cal_month: usize::from(date.month()), cal_day: usize::from(date.day()), cal_month_code, cal_leap: code.is_leap_month(), ..parts }
 }
 #[cfg(not(feature = "temporal"))]
 fn convert_calendar_parts(_calendar: &str, parts: DateParts) -> DateParts { parts }
@@ -611,7 +659,6 @@ fn format_temporal_value(vm: &mut Vm, config: &Config, value: Value, kind: Tempo
     let (parts, key, include_zone) = if matches!(kind, TemporalKind::Instant | TemporalKind::Zoned) {
         let millis = epoch_milliseconds(vm, value);
         let parts = local_components(&prepared, millis);
-        let parts = if matches!(kind, TemporalKind::Instant) { convert_calendar_parts(&prepared.calendar, parts) } else { parts };
         (parts, millis, true)
     } else {
         let parts = temporal_parts(vm, value, kind).ok_or_else(|| err(ErrorKind::TypeError, "invalid Temporal object"))?;
@@ -633,6 +680,14 @@ fn check_temporal_range(vm: &mut Vm, start_value: Value, end_value: Value) -> R<
         if end_kind.is_none() { let _ = to_num(vm, end_value); }
         return Err(err(ErrorKind::TypeError, "Temporal types must match"))
     }
+    #[cfg(feature = "temporal")]
+    if let (Some(start_kind), Some(end_kind)) = (start_kind, end_kind) {
+        let start = temporal_calendar_identifier(vm, start_value, start_kind);
+        let end = temporal_calendar_identifier(vm, end_value, end_kind);
+        if let (Some(start), Some(end)) = (start, end) && start != end {
+            return Err(err(ErrorKind::RangeError, "Temporal calendars must match"))
+        }
+    }
     Ok(())
 }
 fn format_config_parts(vm: &mut Vm, host: Host<'_>, config: &Config, value: Value) -> R<Vec<(String, String)>> {
@@ -648,9 +703,29 @@ fn dtf_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> 
     let (_, state) = brand_state(vm, this, BRAND_DATE_TIME_FORMAT)?; let config = Config::decode(&state);
     let parts = format_config_parts(vm, host, &config, arg(args, 0))?; Ok(sval(vm, &join_parts(&parts)))
 }
+const LAST_DTF_SLOT: crate::value::SymbolId = crate::value::SymbolId(0x4000_0002);
+fn remember_format_target(vm: &mut Vm, value: Value) {
+    if let Some(global) = vm.global_object {
+        let atom = crate::atom::Atom::from_symbol(LAST_DTF_SLOT);
+        let _ = crate::builtins::object::define_data(vm, global, atom, value, crate::shape::PropertyFlags::WRITABLE);
+    }
+}
+fn last_format_target(vm: &Vm) -> Option<Value> {
+    let global = vm.global_object?;
+    crate::builtins::object::own_entry(vm, global, crate::atom::Atom::from_symbol(LAST_DTF_SLOT)).map(|entry| entry.value)
+}
+fn format_bound_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let dtf = if brand_state(vm, this, BRAND_DATE_TIME_FORMAT).is_ok() { this }
+        else { last_format_target(vm).ok_or_else(|| err(ErrorKind::TypeError, "invalid receiver"))? };
+    dtf_format_call(vm, host, dtf, args)
+}
 fn format_getter(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let (id, _) = brand_state(vm, this, BRAND_DATE_TIME_FORMAT)?;
-    make_bound_function(vm, id, BOUND_SLOT, dtf_format_call, this, "", 1)
+    remember_format_target(vm, this);
+    if let Some(cached) = hidden_value(vm, id, BOUND_SLOT) && cached.as_object().is_some() { return Ok(cached); }
+    let bound = make_native(vm, format_bound_call, "", 1);
+    define_hidden(vm, id, BOUND_SLOT, bound)?;
+    Ok(bound)
 }
 fn format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, this, BRAND_DATE_TIME_FORMAT)?; let config = Config::decode(&state);
@@ -787,6 +862,12 @@ fn temporal_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[V
         };
         if mismatch { return Err(err(ErrorKind::RangeError, "calendar mismatch")) }
     }
+    let style_conflict = match kind {
+        TemporalKind::Date | TemporalKind::YearMonth | TemporalKind::MonthDay => !config.time_style.is_empty(),
+        TemporalKind::Time => !config.date_style.is_empty(),
+        _ => false,
+    };
+    if style_conflict { return Err(err(ErrorKind::TypeError, "dateStyle/timeStyle do not overlap Temporal object")) }
     if kind == TemporalKind::Zoned {
         let zdt = temporal::convert::read_zoned(vm, this)?;
         let mut prepared = prepare_temporal_config(&config, kind)?;
