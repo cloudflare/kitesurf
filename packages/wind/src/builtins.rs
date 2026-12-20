@@ -39,6 +39,7 @@ pub mod regexp_cache;
 pub mod string;
 pub mod string_ops;
 pub mod symbol;
+#[cfg(feature = "temporal")]
 pub mod temporal;
 pub mod typed_array;
 pub mod typed_array_ops;

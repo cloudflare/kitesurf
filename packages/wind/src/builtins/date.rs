@@ -12,6 +12,7 @@ use super::{
 use crate::atom::Atom;
 use crate::builtins::object::{define_data, set_function_meta};
 use crate::builtins::symbol::SYMBOL_TO_PRIMITIVE;
+#[cfg(feature = "temporal")]
 use crate::builtins::temporal::instant::create_instant_value;
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, SlabClass};
@@ -678,6 +679,7 @@ fn to_locale_time_string(
     Ok(sval(vm, &dm::to_time_string(t)))
 }
 
+#[cfg(feature = "temporal")]
 fn to_temporal_instant(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -748,7 +750,7 @@ pub fn install_date_builtins(vm: &mut Vm, realm: &mut Realm) {
     method(vm, &mut host, constructor, "now", date_now);
     method(vm, &mut host, constructor, "parse", date_parse);
     method(vm, &mut host, constructor, "UTC", date_utc);
-    let methods: [(&str, crate::vm::NativeFnPtr); 46] = [
+    let methods: &[(&str, crate::vm::NativeFnPtr)] = &[
         ("getTime", get_time_native),
         ("valueOf", get_time_native),
         ("getFullYear", get_full_year),
@@ -792,11 +794,12 @@ pub fn install_date_builtins(vm: &mut Vm, realm: &mut Realm) {
         ("toLocaleTimeString", to_locale_time_string),
         ("toString", to_string),
         ("toJSON", to_json),
+        #[cfg(feature = "temporal")]
         ("toTemporalInstant", to_temporal_instant),
         ("getYear", get_year),
         ("setYear", set_year),
     ];
-    for (name, function) in methods {
+    for &(name, function) in methods {
         method(vm, &mut host, proto, name, function);
     }
     let utc_atom = vm.atoms.intern("toUTCString");
@@ -875,6 +878,7 @@ mod tests {
         assert_eq!(eval("JSON.stringify(new Date(0))"), "\"1970-01-01T00:00:00.000Z\"");
         assert_eq!(eval("Date.UTC(1970)"), "0");
         assert_eq!(eval("Date.prototype.toGMTString === Date.prototype.toUTCString"), "true");
+        #[cfg(feature = "temporal")]
         assert_eq!(eval("new Date(0).toTemporalInstant().epochNanoseconds"), "0");
         assert_eq!(eval("typeof Date.prototype.toLocaleString + typeof Date.prototype.toLocaleDateString + typeof Date.prototype.toLocaleTimeString"), "functionfunctionfunction");
         assert_eq!(eval("var log = []; var o = {}; o[Symbol.toPrimitive] = function (h) { log.push(h); return 5; }; new Date(o).getTime() + ':' + log.join()"), "5:default");
