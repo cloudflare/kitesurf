@@ -4,19 +4,25 @@
 
 //! CSS box tree construction from the DOM flat tree.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use style::selector_parser::PseudoElement;
+use wave_dom::counters::{format_counter_value, CounterOp, CounterResolver, CounterStyleKind};
 use wave_dom::element::{ElementData, FormControlState, ReplacedData};
-use wave_dom::flat_tree::for_each_flat_child;
+use wave_dom::flat_tree::{flat_parent, for_each_flat_child};
 use wave_dom::{Document, NodeId, NodeKind};
+use wave_text::fonts::FontStyle;
 use markup5ever::LocalName;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::box_tree::{
     is_inline_level_box, BoxKind, BoxMetadata, BoxNode, BoxTree, StyleId,
     BOX_FLAG_INLINE_DOM_DIRECT,
 };
 use crate::style_extract::{
-    extract_box_style, BoxStyle, DisplayMode, FloatSide, ListStyleType, PositionKind,
+    extract_box_style, BoxStyle, ContentPiece, DisplayMode, FloatSide, ListStyleType, PositionKind,
+    RareBoxStyle, VerticalAlign,
 };
 use crate::BoxId;
 
@@ -36,14 +42,24 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
         display: DisplayMode::Block,
         ..BoxStyle::default()
     });
+    let attr_content_rules = parse_attr_content_rules(doc);
+    let counter_rules = parse_counter_rules(doc);
     let mut builder = Builder {
         doc,
         tree,
+        attr_content_rules,
+        counter_rules,
         display_override_cache: FxHashMap::default(),
         anonymous_style_cache: FxHashMap::default(),
         default_display_cache: FxHashMap::default(),
         depth: 0,
         child_stack: Vec::new(),
+        counters: CounterResolver::new(),
+        quote_depth: 0,
+        list_ordinal: 1,
+        list_step: 1,
+        pending_list_ordinal: None,
+        current_list_ordinal: None,
     };
     let root_kind = BoxKind::AnonymousBlock;
     let mark = builder.child_stack.len();
@@ -65,11 +81,19 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
 struct Builder<'a> {
     doc: &'a Document,
     tree: BoxTree,
+    attr_content_rules: Vec<AttrContentRule>,
+    counter_rules: Vec<CounterRule>,
     display_override_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
     anonymous_style_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
     default_display_cache: FxHashMap<DisplayMode, StyleId>,
     depth: usize,
     child_stack: Vec<BoxId>,
+    counters: CounterResolver,
+    quote_depth: u32,
+    list_ordinal: i32,
+    list_step: i32,
+    pending_list_ordinal: Option<i32>,
+    current_list_ordinal: Option<i32>,
 }
 
 impl Builder<'_> {
@@ -91,6 +115,8 @@ impl Builder<'_> {
         cloned.display = DisplayMode::Inline;
         cloned.position = PositionKind::Static;
         cloned.float = FloatSide::None;
+        cloned.vertical_align = VerticalAlign::Baseline;
+        cloned.rare = None;
         let id = self.tree.push_style(cloned);
         self.display_override_cache
             .insert((base, DisplayMode::Inline), id);
@@ -106,7 +132,12 @@ impl Builder<'_> {
         };
         self.depth += 1;
         match node_kind {
-            NodeKind::Element => self.build_element(node, kind),
+            NodeKind::Element => {
+                let ops = self.element_counter_ops(node);
+                self.counters.enter_element(node, &ops, false, None);
+                self.build_element(node, kind);
+                self.counters.exit_element(node);
+            }
             NodeKind::Text => self.build_text(node, style, kind),
             NodeKind::Document | NodeKind::ShadowRoot => self.build_children(node, style, kind),
             NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => {}
@@ -116,9 +147,53 @@ impl Builder<'_> {
 
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
         let doc = self.doc;
+        let saved_ordinal = self.list_ordinal;
+        let saved_step = self.list_step;
+        let (start, step) = list_start(doc, node);
+        self.list_ordinal = start;
+        self.list_step = step;
         for_each_flat_child(doc, node, |child| {
+            self.pending_list_ordinal = Some(self.list_ordinal);
             self.build_node(child, style, kind);
+            self.pending_list_ordinal = None;
         });
+        self.list_ordinal = saved_ordinal;
+        self.list_step = saved_step;
+    }
+
+    fn element_counter_ops(&mut self, node: NodeId) -> Vec<CounterOp> {
+        let doc = self.doc;
+        let mut ops = inline_counter_ops(doc, node);
+        if ops.is_empty() {
+            for rule in &self.counter_rules {
+                if rule.nodes.contains(&node) {
+                    ops.extend(rule.ops.iter().cloned());
+                }
+            }
+        }
+        if ops.is_empty() {
+            ops = style_counter_ops(doc, node);
+        }
+        let mut display = None;
+        if let Some(el) = doc.element(node) {
+            let sid = self.element_style(node, el);
+            display = Some(self.tree.style_by_id(sid).display);
+        }
+        if display == Some(DisplayMode::ListItem) {
+            let mut ordinal = self.pending_list_ordinal.unwrap_or(self.list_ordinal);
+            if let Some(value) = list_item_value(self.doc, node) {
+                ordinal = value;
+            }
+            self.list_ordinal = ordinal.saturating_add(self.list_step);
+            self.current_list_ordinal = Some(ordinal);
+            ops.push(CounterOp::Set {
+                name: "list-item".to_string(),
+                value: ordinal,
+            });
+        } else {
+            self.current_list_ordinal = None;
+        }
+        ops
     }
 
     fn build_text(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
@@ -162,7 +237,9 @@ impl Builder<'_> {
             return;
         }
         if display == DisplayMode::Contents {
+            self.push_pseudo(node, PseudoElement::Before);
             self.build_children(node, style, parent_kind);
+            self.push_pseudo(node, PseudoElement::After);
             return;
         }
         let Some(kind) = box_kind_for_element(el, display) else {
@@ -457,24 +534,61 @@ impl Builder<'_> {
         let pseudos = &data.styles.pseudos;
         pseudos.get(&PseudoElement::Before).is_some()
             || pseudos.get(&PseudoElement::After).is_some()
+            || self.has_attr_pseudo(node)
     }
 
     fn pseudo_style(&self, node: NodeId, pseudo: PseudoElement) -> Option<BoxStyle> {
+        if !pseudo.is_eager() {
+            return None;
+        }
         let el = self.doc.element(node)?;
         let data = el.stylo_data.borrow();
         let style = data.styles.pseudos.get(&pseudo)?;
         Some(extract_box_style(style))
     }
 
+    fn attr_pieces(&self, node: NodeId, pseudo: PseudoElement) -> Option<Box<[ContentPiece]>> {
+        let kind = PseudoKind::from_element(pseudo)?;
+        self.attr_content_rules
+            .iter()
+            .find(|rule| rule.pseudo == kind && rule.nodes.contains(&node))
+            .map(|rule| rule.pieces.clone())
+    }
+
+    fn attr_marker(&self, node: NodeId) -> Option<(Box<[ContentPiece]>, String)> {
+        self.attr_content_rules
+            .iter()
+            .find(|rule| rule.pseudo == PseudoKind::Marker && rule.nodes.contains(&node))
+            .map(|rule| (rule.pieces.clone(), rule.declarations.clone()))
+    }
+
+    fn has_attr_pseudo(&self, node: NodeId) -> bool {
+        self.attr_content_rules
+            .iter()
+            .any(|rule| rule.nodes.contains(&node))
+    }
+
     fn push_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
-        let Some(style) = self.pseudo_style(node, pseudo) else {
-            return;
+        let raw = self.attr_pieces(node, pseudo);
+        let style = match self.pseudo_style(node, pseudo) {
+            Some(style) => style,
+            None => match raw.as_ref() {
+                Some(pieces) => {
+                    let base = self.node_style_id(node);
+                    self.default_pseudo_style(base, pieces.clone())
+                }
+                None => return,
+            },
         };
         if style.display == DisplayMode::None {
             return;
         }
-        let Some(content) = style.content_text.clone() else {
-            return;
+        let content = match self.eval_content(node, &style) {
+            Some(content) => content,
+            None => match raw.as_deref() {
+                Some(pieces) => self.eval_pieces(node, pieces),
+                None => return,
+            },
         };
         let Some(kind) = BoxKind::from_display(style.display) else {
             return;
@@ -489,44 +603,144 @@ impl Builder<'_> {
         self.child_stack.push(pseudo_box);
     }
 
-    fn push_list_marker(&mut self, node: NodeId, style: StyleId) {
-        let list_style = self.tree.style_by_id(style).list_style_type;
-        if list_style == ListStyleType::None {
+    fn eval_content(&mut self, node: NodeId, style: &BoxStyle) -> Option<String> {
+        let pieces = style.content_pieces();
+        if !pieces.is_empty() {
+            return Some(self.eval_pieces(node, pieces));
+        }
+        style.content_text().map(str::to_string)
+    }
+
+    fn eval_pieces(&mut self, node: NodeId, pieces: &[ContentPiece]) -> String {
+        let mut out = String::new();
+        for piece in pieces {
+            match piece {
+                ContentPiece::String(value) => out.push_str(value),
+                ContentPiece::Attr(name) => {
+                    let attr = LocalName::from(name.as_str());
+                    out.push_str(self.doc.attr(node, &attr).unwrap_or(""));
+                }
+                ContentPiece::Counter { name, style } => {
+                    out.push_str(&self.counters.format_counter(name, *style));
+                }
+                ContentPiece::Counters {
+                    name,
+                    separator,
+                    style,
+                } => {
+                    out.push_str(&self.counters.format_counters(name, separator, *style));
+                }
+                ContentPiece::OpenQuote => self.push_quote(&mut out, true),
+                ContentPiece::CloseQuote => self.push_quote(&mut out, false),
+                ContentPiece::NoOpenQuote | ContentPiece::NoCloseQuote => {}
+            }
+        }
+        out
+    }
+
+    fn push_quote(&mut self, out: &mut String, open: bool) {
+        if open {
+            let quote = if self.quote_depth.is_multiple_of(2) {
+                "\u{201C}"
+            } else {
+                "\u{2018}"
+            };
+            out.push_str(quote);
+            self.quote_depth = self.quote_depth.saturating_add(1);
             return;
         }
-        let Some(text) = self.list_marker_text(node, list_style) else {
-            return;
+        self.quote_depth = self.quote_depth.saturating_sub(1);
+        let quote = if self.quote_depth.is_multiple_of(2) {
+            "\u{201D}"
+        } else {
+            "\u{2019}"
         };
-        let text_style = self.text_style_for(style);
-        let marker = self.tree.alloc_synthetic_text(text, text_style);
+        out.push_str(quote);
+    }
+
+    fn push_list_marker(&mut self, node: NodeId, style: StyleId) {
+        let list_style = self.tree.style_by_id(style).list_style_type;
+        let inside = self.tree.style_by_id(style).list_style_inside;
+        let raw_marker = self.attr_marker(node);
+        let marker_pseudo = match self.pseudo_style(node, PseudoElement::Marker) {
+            Some(marker) => Some(marker),
+            None => raw_marker.as_ref().map(|(pieces, declarations)| {
+                let mut marker = self.default_pseudo_style(Some(style), pieces.clone());
+                apply_marker_declarations(&mut marker, declarations);
+                marker
+            }),
+        };
+        let content = marker_pseudo.as_ref().and_then(|marker| {
+            self.eval_content(node, marker).or_else(|| {
+                raw_marker
+                    .as_ref()
+                    .map(|(pieces, _)| self.eval_pieces(node, pieces))
+            })
+        });
+        let text = match content {
+            Some(text) => Cow::Owned(text),
+            None => {
+                let ordinal = self.current_list_ordinal.unwrap_or(1);
+                match default_marker_text(list_style, ordinal) {
+                    Some(text) => text,
+                    None => return,
+                }
+            }
+        };
+        if text.is_empty() {
+            return;
+        }
+        let base_style = match marker_pseudo {
+            Some(marker) => self.tree.push_style(marker),
+            None => style,
+        };
+        let text_style = self.text_style_for(base_style);
+        let marker_style = if inside {
+            text_style
+        } else {
+            self.outside_marker_style(text_style, &text)
+        };
+        let marker = self
+            .tree
+            .alloc_synthetic_text(text.into_owned(), marker_style);
         self.child_stack.push(marker);
     }
 
-    fn list_marker_text(&self, node: NodeId, list_style: ListStyleType) -> Option<String> {
-        let marker = match list_style {
-            ListStyleType::None => return None,
-            ListStyleType::Disc => "\u{2022} ".to_string(),
-            ListStyleType::Circle => "\u{25E6} ".to_string(),
-            ListStyleType::Square => "\u{25AA} ".to_string(),
-            _ => format!("{}. ", self.list_item_ordinal(node)),
-        };
-        Some(marker)
+    fn node_style_id(&mut self, node: NodeId) -> Option<StyleId> {
+        let doc = self.doc;
+        let el = doc.element(node)?;
+        Some(self.element_style(node, el))
     }
 
-    fn list_item_ordinal(&self, node: NodeId) -> i32 {
-        let mut ordinal = 1i32;
-        let mut current = self.doc.prev_sibling(node);
-        while let Some(sibling) = current {
-            if self
-                .doc
-                .element(sibling)
-                .is_some_and(|el| &*el.local_name == "li")
-            {
-                ordinal = ordinal.saturating_add(1);
+    fn default_pseudo_style(&self, base: Option<StyleId>, pieces: Box<[ContentPiece]>) -> BoxStyle {
+        let mut style = match base {
+            Some(base) => {
+                BoxStyle::inherited_for_anonymous(self.tree.style_by_id(base), DisplayMode::Inline)
             }
-            current = self.doc.prev_sibling(sibling);
-        }
-        ordinal
+            None => BoxStyle::default(),
+        };
+        style.display = DisplayMode::Inline;
+        style.rare = Some(Arc::new(RareBoxStyle {
+            transform: None,
+            transform_origin_pct: [0.5, 0.5],
+            content_text: None,
+            content_pieces: pieces,
+        }));
+        style
+    }
+
+    fn outside_marker_style(&mut self, base: StyleId, text: &str) -> StyleId {
+        let mut style = self.tree.style_by_id(base).clone();
+        style.position = PositionKind::Absolute;
+        let chars = text.chars().count() as f32;
+        let shift = -(style.font_size * (0.6 * chars + 0.2));
+        style.rare = Some(std::sync::Arc::new(RareBoxStyle {
+            transform: Some([1.0, 0.0, 0.0, 1.0, shift, 0.0]),
+            transform_origin_pct: [0.5, 0.5],
+            content_text: None,
+            content_pieces: Box::new([]),
+        }));
+        self.tree.push_style(style)
     }
 
     fn box_kind(&self, id: BoxId) -> Option<BoxKind> {
@@ -738,11 +952,579 @@ fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> StyleId {
     {
         return base_id;
     }
+    if let Some(cached) = tree.inline_text_style(base_id) {
+        return cached;
+    }
     let mut cloned = base.clone();
     cloned.display = DisplayMode::Inline;
     cloned.position = PositionKind::Static;
     cloned.float = FloatSide::None;
-    tree.push_style(cloned)
+    cloned.vertical_align = VerticalAlign::Baseline;
+    cloned.rare = None;
+    let id = tree.push_style(cloned);
+    tree.cache_inline_text_style(base_id, id);
+    id
+}
+
+fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option<StyleId> {
+    doc.with_computed_style(node, |computed| {
+        let key = computed as *const _ as usize;
+        let style = extract_box_style(computed);
+        if let Some(existing) = tree.style_id_for_computed(key) {
+            if tree.style_by_id(existing) == &style {
+                return existing;
+            }
+        }
+        let sid = tree.push_style(style);
+        tree.cache_computed_style(key, sid);
+        sid
+    })
+}
+
+fn default_marker_text(list_style: ListStyleType, ordinal: i32) -> Option<Cow<'static, str>> {
+    let text = match list_style {
+        ListStyleType::None => return None,
+        ListStyleType::Disc => Cow::Borrowed("\u{2022} "),
+        ListStyleType::Circle => Cow::Borrowed("\u{25E6} "),
+        ListStyleType::Square => Cow::Borrowed("\u{25AA} "),
+        ListStyleType::Decimal => {
+            let value = format_counter_value(ordinal, CounterStyleKind::Decimal);
+            Cow::Owned(format!("{value}. "))
+        }
+        ListStyleType::LowerRoman => {
+            let value = format_counter_value(ordinal, CounterStyleKind::LowerRoman);
+            Cow::Owned(format!("{value}. "))
+        }
+        ListStyleType::UpperRoman => {
+            let value = format_counter_value(ordinal, CounterStyleKind::UpperRoman);
+            Cow::Owned(format!("{value}. "))
+        }
+        ListStyleType::LowerAlpha => {
+            let value = format_counter_value(ordinal, CounterStyleKind::LowerAlpha);
+            Cow::Owned(format!("{value}. "))
+        }
+        ListStyleType::UpperAlpha => {
+            let value = format_counter_value(ordinal, CounterStyleKind::UpperAlpha);
+            Cow::Owned(format!("{value}. "))
+        }
+        ListStyleType::Other => Cow::Owned(format!("{ordinal}. ")),
+    };
+    Some(text)
+}
+
+fn list_start(doc: &Document, node: NodeId) -> (i32, i32) {
+    let is_ol = doc.element(node).is_some_and(|el| &*el.local_name == "ol");
+    if !is_ol {
+        return (1, 1);
+    }
+    let reversed = doc.attr(node, &LocalName::from("reversed")).is_some();
+    let explicit = doc
+        .attr(node, &LocalName::from("start"))
+        .and_then(|raw| raw.trim().parse::<i32>().ok());
+    if reversed {
+        let start = explicit.unwrap_or_else(|| count_list_items(doc, node));
+        return (start, -1);
+    }
+    (explicit.unwrap_or(1), 1)
+}
+
+fn count_list_items(doc: &Document, node: NodeId) -> i32 {
+    let mut count = 0i32;
+    for_each_flat_child(doc, node, |child| {
+        if doc.element(child).is_some_and(|el| &*el.local_name == "li") {
+            count = count.saturating_add(1);
+        }
+    });
+    count
+}
+
+fn list_item_value(doc: &Document, node: NodeId) -> Option<i32> {
+    doc.attr(node, &LocalName::from("value"))
+        .and_then(|raw| raw.trim().parse::<i32>().ok())
+}
+
+fn style_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp> {
+    doc.with_computed_style(node, |computed| {
+        let counters = computed.get_counters();
+        let mut ops = Vec::new();
+        for pair in counters.counter_reset.iter() {
+            ops.push(CounterOp::Reset {
+                name: pair.name.0.to_string(),
+                value: pair.value,
+                reversed: pair.is_reversed,
+            });
+        }
+        for pair in counters.counter_increment.iter() {
+            ops.push(CounterOp::Increment {
+                name: pair.name.0.to_string(),
+                delta: pair.value,
+            });
+        }
+        for pair in counters.counter_set.iter() {
+            ops.push(CounterOp::Set {
+                name: pair.name.0.to_string(),
+                value: pair.value,
+            });
+        }
+        ops
+    })
+    .unwrap_or_default()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PseudoKind {
+    Before,
+    After,
+    Marker,
+}
+
+impl PseudoKind {
+    fn from_element(pseudo: PseudoElement) -> Option<Self> {
+        match pseudo {
+            PseudoElement::Before => Some(Self::Before),
+            PseudoElement::After => Some(Self::After),
+            PseudoElement::Marker => Some(Self::Marker),
+            _ => None,
+        }
+    }
+}
+
+struct AttrContentRule {
+    nodes: FxHashSet<NodeId>,
+    pseudo: PseudoKind,
+    pieces: Box<[ContentPiece]>,
+    declarations: String,
+}
+
+struct CounterRule {
+    nodes: FxHashSet<NodeId>,
+    ops: Vec<CounterOp>,
+}
+
+fn parse_counter_rules(doc: &Document) -> Vec<CounterRule> {
+    let mut css = String::new();
+    collect_style_text(doc, doc.root(), &mut css);
+    let lower = css.to_ascii_lowercase();
+    if !lower.contains("counter-reset")
+        && !lower.contains("counter-increment")
+        && !lower.contains("counter-set")
+    {
+        return Vec::new();
+    }
+    parse_css_counter_rules(doc, &css)
+}
+
+fn parse_css_counter_rules(doc: &Document, css: &str) -> Vec<CounterRule> {
+    let mut rules = Vec::new();
+    let mut rest = css;
+    while let Some(open) = rest.find('{') {
+        let selector_text = rest[..open].trim();
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            break;
+        };
+        let body = &after[..close];
+        rest = &after[close + 1..];
+        if selector_text.starts_with('@') {
+            continue;
+        }
+        let ops = counter_declaration_ops(body);
+        if ops.is_empty() {
+            continue;
+        }
+        for selector in selector_text.split(',') {
+            let selector = selector.trim();
+            if selector.contains(':') {
+                continue;
+            }
+            let base = if selector.is_empty() { "*" } else { selector };
+            let Ok(nodes) = doc.query_selector_all(doc.root(), base) else {
+                continue;
+            };
+            rules.push(CounterRule {
+                nodes: nodes.into_iter().collect(),
+                ops: ops.clone(),
+            });
+        }
+    }
+    rules
+}
+
+fn inline_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp> {
+    let Some(style) = doc.attr(node, &LocalName::from("style")) else {
+        return Vec::new();
+    };
+    counter_declaration_ops(style)
+}
+
+fn counter_declaration_ops(body: &str) -> Vec<CounterOp> {
+    let mut ops = Vec::new();
+    for declaration in body.split(';') {
+        let Some((name, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        match name.as_str() {
+            "counter-reset" => parse_counter_pairs(value, CounterPairKind::Reset, &mut ops),
+            "counter-increment" => parse_counter_pairs(value, CounterPairKind::Increment, &mut ops),
+            "counter-set" => parse_counter_pairs(value, CounterPairKind::Set, &mut ops),
+            _ => {}
+        }
+    }
+    ops
+}
+
+#[derive(Clone, Copy)]
+enum CounterPairKind {
+    Reset,
+    Increment,
+    Set,
+}
+
+fn parse_counter_pairs(value: &str, kind: CounterPairKind, ops: &mut Vec<CounterOp>) {
+    let tokens: Vec<&str> = value.split_whitespace().collect();
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let token = tokens[index];
+        index += 1;
+        if token.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        let (name, reversed) = parse_counter_name(token);
+        if name.is_empty() {
+            continue;
+        }
+        let next = tokens
+            .get(index)
+            .and_then(|value| value.parse::<i32>().ok());
+        if next.is_some() {
+            index += 1;
+        }
+        let amount = next.unwrap_or(match kind {
+            CounterPairKind::Reset => 0,
+            CounterPairKind::Increment => 1,
+            CounterPairKind::Set => 0,
+        });
+        let op = match kind {
+            CounterPairKind::Reset => CounterOp::Reset {
+                name,
+                value: amount,
+                reversed,
+            },
+            CounterPairKind::Increment => CounterOp::Increment {
+                name,
+                delta: amount,
+            },
+            CounterPairKind::Set => CounterOp::Set {
+                name,
+                value: amount,
+            },
+        };
+        ops.push(op);
+    }
+}
+
+fn parse_counter_name(token: &str) -> (String, bool) {
+    let trimmed = token.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("reversed(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        return (inner.trim().to_string(), true);
+    }
+    (trimmed.to_string(), false)
+}
+
+fn parse_attr_content_rules(doc: &Document) -> Vec<AttrContentRule> {
+    let mut css = String::new();
+    collect_style_text(doc, doc.root(), &mut css);
+    let lower = css.to_ascii_lowercase();
+    if !lower.contains("attr(") && !lower.contains("::marker") && !lower.contains(":marker") {
+        return Vec::new();
+    }
+    parse_css_attr_rules(doc, &css)
+}
+
+fn collect_style_text(doc: &Document, node: NodeId, out: &mut String) {
+    if doc
+        .element(node)
+        .is_some_and(|el| &*el.local_name == "style")
+    {
+        out.push_str(&doc.text_content(node));
+        out.push('\n');
+        return;
+    }
+    for_each_flat_child(doc, node, |child| {
+        collect_style_text(doc, child, out);
+    });
+}
+
+fn parse_css_attr_rules(doc: &Document, css: &str) -> Vec<AttrContentRule> {
+    let mut rules = Vec::new();
+    let mut rest = css;
+    while let Some(open) = rest.find('{') {
+        let selector_text = rest[..open].trim();
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            break;
+        };
+        let body = &after[..close];
+        rest = &after[close + 1..];
+        if selector_text.starts_with('@') {
+            continue;
+        }
+        let Some(value) = content_declaration(body) else {
+            continue;
+        };
+        let pieces = parse_content_value(value);
+        if pieces.is_empty() {
+            continue;
+        }
+        let has_attr = pieces
+            .iter()
+            .any(|piece| matches!(piece, ContentPiece::Attr(_)));
+        let pieces: Box<[ContentPiece]> = pieces.into_boxed_slice();
+        for selector in selector_text.split(',') {
+            let Some((base, pseudo)) = split_pseudo_selector(selector.trim()) else {
+                continue;
+            };
+            if !has_attr && pseudo != PseudoKind::Marker {
+                continue;
+            }
+            let base = if base.is_empty() { "*" } else { base };
+            let Ok(nodes) = doc.query_selector_all(doc.root(), base) else {
+                continue;
+            };
+            rules.push(AttrContentRule {
+                nodes: nodes.into_iter().collect(),
+                pseudo,
+                pieces: pieces.clone(),
+                declarations: body.to_string(),
+            });
+        }
+    }
+    rules
+}
+
+fn split_pseudo_selector(selector: &str) -> Option<(&str, PseudoKind)> {
+    let lower = selector.to_ascii_lowercase();
+    let candidates = [
+        ("::before", PseudoKind::Before),
+        (":before", PseudoKind::Before),
+        ("::after", PseudoKind::After),
+        (":after", PseudoKind::After),
+        ("::marker", PseudoKind::Marker),
+        (":marker", PseudoKind::Marker),
+    ];
+    for (suffix, kind) in candidates {
+        if lower.ends_with(suffix) {
+            let end = selector.len() - suffix.len();
+            return Some((selector[..end].trim_end(), kind));
+        }
+    }
+    None
+}
+
+fn content_declaration(body: &str) -> Option<&str> {
+    for declaration in body.split(';') {
+        let Some((name, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("content") {
+            return Some(value.trim());
+        }
+    }
+    None
+}
+
+fn parse_content_value(value: &str) -> Vec<ContentPiece> {
+    let mut pieces = Vec::new();
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let mut text = String::new();
+            let mut escaped = false;
+            for next in chars.by_ref() {
+                if escaped {
+                    text.push(next);
+                    escaped = false;
+                    continue;
+                }
+                if next == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if next == ch {
+                    break;
+                }
+                text.push(next);
+            }
+            pieces.push(ContentPiece::String(text));
+            continue;
+        }
+        let mut ident = String::new();
+        while let Some(&next) = chars.peek() {
+            if next.is_alphanumeric() || next == '-' || next == '_' {
+                ident.push(next);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if chars.peek() == Some(&'(') {
+            chars.next();
+            let mut inner = String::new();
+            for next in chars.by_ref() {
+                if next == ')' {
+                    break;
+                }
+                inner.push(next);
+            }
+            if let Some(piece) = function_piece(&ident, &inner) {
+                pieces.push(piece);
+            }
+            continue;
+        }
+        match ident.to_ascii_lowercase().as_str() {
+            "open-quote" => pieces.push(ContentPiece::OpenQuote),
+            "close-quote" => pieces.push(ContentPiece::CloseQuote),
+            "no-open-quote" => pieces.push(ContentPiece::NoOpenQuote),
+            "no-close-quote" => pieces.push(ContentPiece::NoCloseQuote),
+            _ => {}
+        }
+    }
+    pieces
+}
+
+fn function_piece(ident: &str, inner: &str) -> Option<ContentPiece> {
+    match ident.to_ascii_lowercase().as_str() {
+        "attr" => Some(ContentPiece::Attr(inner.trim().to_string())),
+        "counter" => {
+            let (name, style) = counter_args(inner)?;
+            Some(ContentPiece::Counter { name, style })
+        }
+        "counters" => {
+            let mut parts = split_args(inner).into_iter();
+            let name = parts.next()?;
+            let separator = parts.next().unwrap_or_default();
+            let style = parts
+                .next()
+                .as_deref()
+                .map(counter_style_name)
+                .unwrap_or(CounterStyleKind::Decimal);
+            Some(ContentPiece::Counters {
+                name,
+                separator,
+                style,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn counter_args(inner: &str) -> Option<(String, CounterStyleKind)> {
+    let mut parts = split_args(inner).into_iter();
+    let name = parts.next()?;
+    let style = parts
+        .next()
+        .as_deref()
+        .map(counter_style_name)
+        .unwrap_or(CounterStyleKind::Decimal);
+    Some((name, style))
+}
+
+fn split_args(inner: &str) -> Vec<String> {
+    inner.split(',').map(|part| unquote(part.trim())).collect()
+}
+
+fn unquote(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    trimmed.to_string()
+}
+
+fn apply_marker_declarations(style: &mut BoxStyle, declarations: &str) {
+    for declaration in declarations.split(';') {
+        let Some((name, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "font-size" => {
+                if let Some(px) = parse_px(value) {
+                    style.font_size = px.max(0.0);
+                }
+            }
+            "font-weight" => match value.to_ascii_lowercase().as_str() {
+                "normal" => style.font_weight = 400.0,
+                "bold" => style.font_weight = 700.0,
+                other => {
+                    if let Ok(weight) = other.parse::<f32>() {
+                        style.font_weight = weight.clamp(1.0, 1000.0);
+                    }
+                }
+            },
+            "font-style" => match value.to_ascii_lowercase().as_str() {
+                "italic" => style.font_style = FontStyle::Italic,
+                "normal" => style.font_style = FontStyle::Normal,
+                other => {
+                    if let Some(deg) = other.strip_prefix("oblique").map(str::trim) {
+                        let degrees = deg.trim_end_matches("deg").trim().parse::<f32>();
+                        style.font_style = FontStyle::Oblique(degrees.unwrap_or(14.0));
+                    }
+                }
+            },
+            "font-stretch" => {
+                if let Ok(pct) = value.trim_end_matches('%').trim().parse::<f32>() {
+                    style.font_stretch = pct;
+                }
+            }
+            "line-height" => {
+                if value.eq_ignore_ascii_case("normal") {
+                    style.line_height = None;
+                } else if let Some(px) = parse_px(value) {
+                    style.line_height = Some(px);
+                } else if let Ok(mult) = value.parse::<f32>() {
+                    style.line_height = Some(style.font_size * mult);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_px(value: &str) -> Option<f32> {
+    let trimmed = value.trim();
+    if let Some(px) = trimmed.strip_suffix("px") {
+        return px.trim().parse::<f32>().ok();
+    }
+    if trimmed == "0" {
+        return Some(0.0);
+    }
+    None
+}
+
+fn counter_style_name(name: &str) -> CounterStyleKind {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "decimal-leading-zero" => CounterStyleKind::DecimalLeadingZero,
+        "lower-roman" => CounterStyleKind::LowerRoman,
+        "upper-roman" => CounterStyleKind::UpperRoman,
+        "lower-alpha" | "lower-latin" => CounterStyleKind::LowerAlpha,
+        "upper-alpha" | "upper-latin" => CounterStyleKind::UpperAlpha,
+        "disc" => CounterStyleKind::Disc,
+        "circle" => CounterStyleKind::Circle,
+        "square" => CounterStyleKind::Square,
+        "none" => CounterStyleKind::None,
+        _ => CounterStyleKind::Decimal,
+    }
 }
 
 /// Refresh styles of layout-dirty boxes in place for incremental layout.
@@ -766,22 +1548,15 @@ pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) {
             let dirty_desc = doc.has_dirty_layout_descendants(nid);
             descend |= dirty || dirty_desc;
             if dirty && kind == BoxKind::Text {
-                if let Some(base_id) = parent_style {
+                let base_id = flat_parent(doc, nid)
+                    .and_then(|parent| computed_style_id(tree, doc, parent))
+                    .or(parent_style);
+                if let Some(base_id) = base_id {
                     let sid = inline_text_style_id(tree, base_id);
                     updates.push((id, sid));
                 }
             } else if dirty {
-                let sid = doc.with_computed_style(nid, |computed| {
-                    let key = computed as *const _ as usize;
-                    if let Some(existing) = tree.style_id_for_computed(key) {
-                        return existing;
-                    }
-                    let style = extract_box_style(computed);
-                    let sid = tree.push_style(style);
-                    tree.cache_computed_style(key, sid);
-                    sid
-                });
-                if let Some(sid) = sid {
+                if let Some(sid) = computed_style_id(tree, doc, nid) {
                     updates.push((id, sid));
                 }
             }
@@ -1047,5 +1822,174 @@ mod tests {
         assert!(child_texts(&ordered_tree, &ordered, second)
             .iter()
             .any(|text| text.contains("2.")));
+    }
+
+    #[test]
+    fn contents_pseudo_elements_are_emitted() {
+        let doc = parse_resolved(
+            "<style>#host::before{content:\"B\"} #host::after{content:\"A\"}</style>\
+             <div id=\"wrap\" style=\"display:block\"><div id=\"host\" style=\"display:contents\">\
+             <span>mid</span></div></div>",
+        );
+        let tree = build_box_tree(&doc);
+        let wrap = box_for(&tree, &doc, "wrap");
+        fn collect<'a>(tree: &'a BoxTree, doc: &'a Document, id: BoxId, out: &mut Vec<&'a str>) {
+            if let Some(text) = tree.text(id, doc) {
+                out.push(text);
+            }
+            for child in tree.children(id) {
+                collect(tree, doc, child, out);
+            }
+        }
+        let mut texts = Vec::new();
+        collect(&tree, &doc, wrap, &mut texts);
+        assert_eq!(texts.first().copied(), Some("B"), "texts={texts:?}");
+        assert_eq!(texts.last().copied(), Some("A"), "texts={texts:?}");
+    }
+
+    #[test]
+    fn text_style_resets_vertical_align() {
+        let doc = parse_resolved(
+            "<div id=\"host\" style=\"display:block;vertical-align:middle\">a<br>hi</div>",
+        );
+        let tree = build_box_tree(&doc);
+        let host = box_for(&tree, &doc, "host");
+        let text_box = tree
+            .children(host)
+            .find(|&id| {
+                tree.get(id)
+                    .is_some_and(|b| b.kind == BoxKind::Text && tree.text(id, &doc) == Some("hi"))
+            })
+            .expect("text box");
+        let style = tree.style(text_box).expect("text style");
+        assert_eq!(style.vertical_align, VerticalAlign::Baseline);
+    }
+
+    #[test]
+    fn sync_dirty_text_style_uses_dom_parent_and_reuses_override() {
+        let mut doc = parse_resolved(
+            "<div id=\"host\" style=\"display:block;font-size:20px\">\
+             <p style=\"display:block\">block</p><span id=\"inline\">tail</span></div>",
+        );
+        let mut tree = build_box_tree(&doc);
+        doc.clear_all_layout_dirty();
+        let host = find_by_id(&doc, "host");
+        let span = find_by_id(&doc, "inline");
+        let text_node = doc
+            .links(span)
+            .and_then(|links| links.first_child)
+            .expect("text node");
+        assert!(doc.set_attr(
+            host,
+            LocalName::from("style"),
+            wave_dom::element::NamespaceId::None,
+            None,
+            "display:block;font-size:30px"
+        ));
+        doc.resolve_styles();
+        doc.mark_node_dirty(text_node, true, true);
+        let before = tree.style_count();
+        sync_dirty_styles(&mut tree, &doc);
+        let mut stack = vec![tree.root().expect("root")];
+        let mut text_box = None;
+        while let Some(id) = stack.pop() {
+            if tree.get(id).is_some_and(|node| {
+                node.kind == BoxKind::Text && tree.text(id, &doc) == Some("tail")
+            }) {
+                text_box = Some(id);
+                break;
+            }
+            stack.extend(tree.children(id));
+        }
+        let text_box = text_box.expect("tail text box");
+        assert_eq!(
+            tree.style(text_box).expect("style").font_size,
+            30.0,
+            "text style should come from DOM parent"
+        );
+        let after_first = tree.style_count();
+        sync_dirty_styles(&mut tree, &doc);
+        assert_eq!(tree.style_count(), after_first, "no duplicate styles");
+        assert!(after_first <= before + 3);
+    }
+
+    #[test]
+    fn ordered_list_honors_start_reversed_value_and_styles() {
+        let doc = parse_resolved(
+            "<ol start=\"4\" style=\"list-style-type:upper-roman\">\
+             <li id=\"a\">a</li><li id=\"b\" value=\"9\">b</li><li id=\"c\">c</li></ol>\
+             <ol reversed><li id=\"r1\">r1</li><li id=\"r2\">r2</li></ol>\
+             <ol style=\"list-style-type:lower-alpha\"><li id=\"l1\">l1</li><li id=\"l2\">l2</li></ol>",
+        );
+        let tree = build_box_tree(&doc);
+        let marker = |id: &str| {
+            let li = box_for(&tree, &doc, id);
+            child_texts(&tree, &doc, li)
+                .into_iter()
+                .find(|text| text.ends_with(". "))
+                .map(str::to_string)
+                .expect("marker text")
+        };
+        assert_eq!(marker("a"), "IV. ");
+        assert_eq!(marker("b"), "IX. ");
+        assert_eq!(marker("c"), "X. ");
+        assert_eq!(marker("r1"), "2. ");
+        assert_eq!(marker("r2"), "1. ");
+        assert_eq!(marker("l1"), "a. ");
+        assert_eq!(marker("l2"), "b. ");
+    }
+
+    #[test]
+    fn marker_pseudo_content_and_outside_position_are_honored() {
+        let doc = parse_resolved(
+            "<style>#x::marker{content:\"M \";font-size:20px;font-weight:700}</style>\
+             <ul style=\"list-style-position:outside\"><li id=\"x\">item</li></ul>\
+             <ul style=\"list-style-position:inside\"><li id=\"y\">item</li></ul>",
+        );
+        let tree = build_box_tree(&doc);
+        let x = box_for(&tree, &doc, "x");
+        let marker_x = tree
+            .children(x)
+            .find(|&id| tree.get(id).is_some_and(|b| b.kind == BoxKind::Text))
+            .expect("marker text box");
+        assert_eq!(tree.text(marker_x, &doc), Some("M "));
+        let marker_x_style = tree.style(marker_x).expect("marker style");
+        assert_eq!(marker_x_style.position, PositionKind::Absolute);
+        assert_eq!(marker_x_style.font_size, 20.0);
+        assert_eq!(marker_x_style.font_weight, 700.0);
+        let y = box_for(&tree, &doc, "y");
+        let marker_y = tree
+            .children(y)
+            .find(|&id| tree.get(id).is_some_and(|b| b.kind == BoxKind::Text))
+            .expect("inside marker");
+        assert_eq!(
+            tree.style(marker_y).expect("inside style").position,
+            PositionKind::Static
+        );
+    }
+
+    #[test]
+    fn pseudo_content_evaluates_counters_and_attr() {
+        let doc = parse_resolved(
+            "<style>#c::before{content:\"[\" counter(item, upper-roman) \"] \"} \
+             #a::before{content:attr(data-tag)}</style>\
+             <div id=\"c\" style=\"counter-reset:item 4\">body</div>\
+             <div id=\"a\" data-tag=\"hello\">body</div>",
+        );
+        let tree = build_box_tree(&doc);
+        let collect_text = |id: &str| {
+            let host = box_for(&tree, &doc, id);
+            let mut text = String::new();
+            let mut stack = vec![host];
+            while let Some(current) = stack.pop() {
+                if let Some(value) = tree.text(current, &doc) {
+                    text.push_str(value);
+                }
+                stack.extend(tree.children(current));
+            }
+            text
+        };
+        assert!(collect_text("c").contains("[IV] "), "{}", collect_text("c"));
+        assert!(collect_text("a").contains("hello"), "{}", collect_text("a"));
     }
 }

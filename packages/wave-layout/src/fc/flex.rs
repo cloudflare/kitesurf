@@ -5,6 +5,7 @@
 //! CSS Flexbox sizing, wrapping, alignment, and fragment placement.
 
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
+use crate::fc::block::solve_auto_margins;
 use crate::fc::LayoutCtx;
 use crate::fragment::FragmentInit;
 use crate::geometry::{
@@ -118,7 +119,8 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let (cross_reverse, (mode, dir)) = (style.flex_wrap == FlexWrap::WrapReverse, (style.writing_mode, style.direction));
     let inline_basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
     let (padding, border) = (style.padding.map(|v| v.resolve(inline_basis).max(0.0)), style.border.map(|v| v.max(0.0)));
-    let margin = style.margin.map(|v| resolve_len(v, Some(inline_basis)).unwrap_or(0.0));
+    let margin_raw = style.margin.map(|v| resolve_len(v, Some(inline_basis)));
+    let mut margin = margin_raw.map(|v| v.unwrap_or(0.0));
     let (pad_log, border_log) = (logical_f32(padding, mode, dir), logical_f32(border, mode, dir));
     let (pb_inline, pb_block) = (padding[1] + padding[3] + border[1] + border[3], padding[0] + padding[2] + border[0] + border[2]);
     let avail_inline = space.fixed_inline.unwrap_or(space.available.inline).max(0.0);
@@ -129,8 +131,17 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         style.max_width.resolve(Some(inline_basis)).map(|v| box_border_size(style, v.max(0.0), pb_inline)),
     );
     let border_inline = clamp_border(width, min_inline, max_inline, pb_inline);
+    if style.width.resolve(Some(inline_basis)).is_some() && space.used_inline.is_none() {
+        let margin_log = logical_margins(margin_raw, mode, dir);
+        if margin_log[0].is_none() || margin_log[1].is_none() {
+            let free = avail_inline - border_inline - margin_log[0].unwrap_or(0.0) - margin_log[1].unwrap_or(0.0);
+            let (start, end) = solve_auto_margins(margin_log[0], margin_log[1], free, dir);
+            let phys = LogicalEdges { inline_start: start, inline_end: end, block_start: margin_log[2].unwrap_or(0.0), block_end: margin_log[3].unwrap_or(0.0) }.to_physical(mode, dir);
+            margin = [phys.top, phys.right, phys.bottom, phys.left];
+        }
+    }
     let content_inline = (border_inline - pb_inline).max(0.0);
-    let block_basis = space.pct_block.or(Some(space.available.block));
+    let block_basis = space.pct_block;
     let explicit_block = style.height.resolve(block_basis).map(|v| box_border_size(style, v.max(0.0), pb_block));
     let (min_block, max_block) = (
         style.min_height.resolve(block_basis).map(|v| box_border_size(style, v.max(0.0), pb_block)),
@@ -152,11 +163,14 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     };
     let mut scratch = ctx.take_flex_scratch();
     let FlexScratch { child_ids, items, lines } = &mut scratch;
+    let mut oof_entries: Vec<(usize, BoxId)> = Vec::new();
     for child in boxes.children(box_id) {
         let Some(node) = boxes.get(child) else { continue };
         let child_style = boxes.style_by_id(node.style_id);
         if is_oof(child_style) {
+            let index = ctx.oof_candidates.len();
             ctx.oof_candidates.push(OofCandidate { box_id: child, static_pos: OofStaticPosition::default(), is_fixed: child_style.position == PositionKind::Fixed, inline_cb_owner: None });
+            oof_entries.push((index, child));
         } else { child_ids.push(child); }
     }
     child_ids.sort_by_key(|&id| boxes.style(id).map_or(0, |s| s.order));
@@ -190,11 +204,12 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
                 item.block_offset
             };
             let mut deferred_stretch = false;
+            let align = effective_align(item.align_self, style.align_items);
+            let stretchable = align == AlignValue::Stretch && item.cross_prop.is_none() && item.ratio.is_none()
+                && item.cross_margin[0].is_some() && item.cross_margin[1].is_some();
             let cross = if let Some(value) = item.cross_prop { value }
             else if let Some(ratio) = item.ratio { if is_row { item.target / ratio } else { item.target * ratio } }
             else if is_row {
-                let align = effective_align(item.align_self, style.align_items);
-                let stretchable = align == AlignValue::Stretch && item.cross_margin[0].is_some() && item.cross_margin[1].is_some();
                 let mut cs = child_space(space, mode, dir, item.target, 0.0, false);
                 cs.abs_block_y = base_abs;
                 if stretchable {
@@ -206,7 +221,10 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
                     let height = ctx.fragments.get(frag).map_or(0.0, |f| f.border_rect.height);
                     (height - item.cross_pb).max(0.0)
                 }
-            } else { item.cross_pre };
+            } else {
+                if stretchable { deferred_stretch = true; }
+                item.cross_pre
+            };
             item.cross = clamp_size(cross, item.min_cross, item.max_cross);
             item.border_cross = item.cross + item.cross_pb;
             if item.frag.is_none() && !deferred_stretch {
@@ -235,38 +253,45 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         (line.baseline, line.has_baseline) = (baseline, has_baseline);
         if is_row { line_cursor += line.cross + cross_gap; }
     }
-    let container_cross_definite = if is_row { content_block_explicit.is_some() } else { true };
-    if lines.len() == 1 && style.flex_wrap == FlexWrap::NoWrap && container_cross_definite {
-        lines[0].cross = if is_row { content_block_explicit.unwrap_or(0.0) } else { content_inline };
-    }
     let content_block = if is_row {
         let auto_block = lines.iter().map(|l| l.cross).sum::<f32>() + cross_gap * lines.len().saturating_sub(1) as f32;
         clamp_size(content_block_explicit.unwrap_or(auto_block), min_block_content, max_block_content)
     } else { column_block };
+    if lines.len() == 1 && style.flex_wrap == FlexWrap::NoWrap {
+        lines[0].cross = if is_row { content_block } else { content_inline };
+    }
     let container_cross = if is_row { content_block } else { content_inline };
-    align_lines(lines, style.align_content, container_cross, cross_gap);
+    for &(index, child) in &oof_entries {
+        let pos = oof_static_position(ctx, child, &cfg, content_block, [pad_log[0], pad_log[2]]);
+        if let Some(candidate) = ctx.oof_candidates.get_mut(index) { candidate.static_pos = pos; }
+    }
+    align_lines(lines, style.align_content, container_cross, cross_gap, style.flex_wrap);
     for line in lines.iter() {
         for item in &mut items[line.start..line.end] {
             let align = effective_align(item.align_self, style.align_items);
             let has_auto = item.cross_margin[0].is_none() || item.cross_margin[1].is_none();
-            if align == AlignValue::Stretch && item.cross_prop.is_none() && !has_auto {
+            if align == AlignValue::Stretch && item.cross_prop.is_none() && item.ratio.is_none() && !has_auto {
                 let content = (line.cross - item.cross_pb - margin_sum(item.cross_margin)).max(0.0);
                 item.cross = clamp_size(content, item.min_cross, item.max_cross);
                 item.border_cross = item.cross + item.cross_pb;
             }
         }
     }
-    if is_row {
-        for line in lines.iter() {
-            for item in &mut items[line.start..line.end] {
-                if item.frag.is_some() { continue; }
-                let mut cs = child_space(space, mode, dir, item.target, item.cross, true);
-                cs.definite_block = true;
-                cs.abs_block_y = space.abs_block_y + content_origin_block + line.origin
-                    + item.cross_margin[0].unwrap_or(0.0).min(0.0);
-                let frag = ctx.layout_child(item.box_id, &cs, &mut exclusions);
-                item.frag = Some(frag);
-            }
+    for line in lines.iter() {
+        for item in &mut items[line.start..line.end] {
+            if item.frag.is_some() { continue; }
+            let base_abs = space.abs_block_y + content_origin_block + if is_row {
+                line.origin + item.cross_margin[0].unwrap_or(0.0).min(0.0)
+            } else {
+                item.block_offset
+            };
+            let known = if is_row { true } else { content_block_explicit.is_some() || (item.target - item.base).abs() > EPS };
+            let (inline, block) = if is_row { (item.target, item.cross) } else { (item.cross, item.target) };
+            let mut cs = child_space(space, mode, dir, inline, block, known);
+            cs.definite_block = known;
+            cs.abs_block_y = base_abs;
+            let frag = ctx.layout_child(item.box_id, &cs, &mut exclusions);
+            item.frag = Some(frag);
         }
     }
     let (container_main_size, border_block) = (if is_row { content_inline } else { content_block }, content_block + pb_block);
@@ -405,10 +430,12 @@ mod helpers {
         let cross_pre = if cfg.is_row { 0.0 } else if let Some(value) = cross_prop { value } else {
             let align = effective_align(style.align_self, cfg.style.align_items);
             let has_auto = cross_margin[0].is_none() || cross_margin[1].is_none();
-            if align == AlignValue::Stretch && !has_auto {
+            if align == AlignValue::Stretch && !has_auto && cfg.style.flex_wrap == FlexWrap::NoWrap {
                 clamp_size((cfg.content_inline - cross_pb - margin_sum(cross_margin)).max(0.0), min_cross, max_cross)
             } else {
-                ctx.measure_intrinsic(child, cfg.space).max_content.clamp(min_cross, max_cross)
+                let intrinsic = ctx.measure_intrinsic(child, cfg.space);
+                let fit = intrinsic.max_content.max(0.0).min(cfg.content_inline.max(intrinsic.min_content.max(0.0)));
+                clamp_size(fit, min_cross, max_cross)
             }
         };
         let frag = None;
@@ -552,16 +579,16 @@ mod helpers {
         }
     }
 
-    pub(super) fn align_lines(lines: &mut [Line], align: AlignValue, container_cross: f32, gap: f32) {
+    pub(super) fn align_lines(lines: &mut [Line], align: AlignValue, container_cross: f32, gap: f32, wrap: FlexWrap) {
         if lines.is_empty() { return; }
-        if lines.len() == 1 { lines[0].origin = 0.0; return; }
+        if wrap == FlexWrap::NoWrap { lines[0].origin = 0.0; return; }
         let free = container_cross - (lines.iter().map(|l| l.cross).sum::<f32>() + gap * (lines.len() - 1) as f32);
         let (mut offset, mut extra) = (0.0f32, 0.0f32);
         match align {
             AlignValue::Normal | AlignValue::Stretch => if free > 0.0 { let share = free / lines.len() as f32; for l in lines.iter_mut() { l.cross += share; } },
             AlignValue::End => offset = free,
             AlignValue::Center => offset = free / 2.0,
-            AlignValue::SpaceBetween if free > 0.0 => extra = free / (lines.len() - 1) as f32,
+            AlignValue::SpaceBetween if free > 0.0 && lines.len() > 1 => extra = free / (lines.len() - 1) as f32,
             AlignValue::SpaceAround if free > 0.0 => { extra = free / lines.len() as f32; offset = extra / 2.0; }
             AlignValue::SpaceEvenly if free > 0.0 => { extra = free / (lines.len() + 1) as f32; offset = extra; }
             _ => {}
@@ -612,6 +639,44 @@ mod helpers {
         ctx.oof_candidates.truncate(oof_mark);
         ctx.suppress_cache = prev_suppress;
         height
+    }
+    pub(super) fn oof_static_position(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, content_block: f32, origin_pad: [f32; 2]) -> OofStaticPosition {
+        let (style, space) = (cfg.style, cfg.space);
+        let Some(node) = ctx.boxes.get(child) else { return OofStaticPosition::default() };
+        let s = ctx.boxes.style_by_id(node.style_id);
+        let (mode, dir) = (style.writing_mode, style.direction);
+        let basis = cfg.content_inline;
+        let pad = s.padding.map(|v| v.resolve(basis).max(0.0));
+        let border = s.border.map(|v| v.max(0.0));
+        let pb_log = logical_f32(std::array::from_fn(|i| pad[i] + border[i]), mode, dir);
+        let margin_log = logical_margins(s.margin.map(|v| resolve_len(v, Some(basis))), mode, dir);
+        let m_inline = [margin_log[0].unwrap_or(0.0), margin_log[1].unwrap_or(0.0)];
+        let m_block = [margin_log[2].unwrap_or(0.0), margin_log[3].unwrap_or(0.0)];
+        let (pb_i, pb_b) = (pb_log[0] + pb_log[1], pb_log[2] + pb_log[3]);
+        let to_content = |v: f32, inset: f32| match s.box_sizing { BoxSizing::BorderBox => (v.max(0.0) - inset).max(0.0), BoxSizing::ContentBox => v.max(0.0) };
+        let w_prop = s.width.resolve(Some(basis)).map(|v| to_content(v, pb_i));
+        let h_prop = s.height.resolve(space.pct_block).map(|v| to_content(v, pb_b));
+        let intrinsic = ctx.measure_intrinsic(child, space);
+        let avail_inline = (basis - pb_i - m_inline[0] - m_inline[1]).max(0.0);
+        let inline_content = w_prop.unwrap_or_else(|| intrinsic.max_content.max(intrinsic.min_content).max(0.0).min(avail_inline));
+        let mut cs = child_space(space, mode, dir, inline_content + pb_i, 0.0, false);
+        cs.abs_block_y = space.abs_block_y;
+        let border_i = inline_content + pb_i;
+        let border_b = h_prop.map_or_else(|| probe_border_height(ctx, child, &cs), |v| v + pb_b);
+        let (main_size, cross_size) = if cfg.is_row { (cfg.content_inline, content_block) } else { (content_block, cfg.content_inline) };
+        let (main_m, cross_m) = if cfg.is_row { (m_inline, m_block) } else { (m_block, m_inline) };
+        let (main_border, cross_border) = if cfg.is_row { (border_i, border_b) } else { (border_b, border_i) };
+        let align = effective_align(s.align_self, style.align_items);
+        let free_main = main_size - (main_border + main_m[0] + main_m[1]);
+        let free_cross = cross_size - (cross_border + cross_m[0] + cross_m[1]);
+        let (justify_offset, _) = justify(style.justify_content, free_main, 1);
+        let cross_offset = align_offset(align, free_cross, 0.0, 0.0, 0.0, false);
+        let main_coord = justify_offset + main_m[0];
+        let cross_coord = cross_offset + cross_m[0];
+        let main_logical = if cfg.main_reverse { main_size - (main_coord + main_border) } else { main_coord };
+        let cross_logical = if cfg.cross_reverse { cross_size - (cross_coord + cross_border) } else { cross_coord };
+        let (inline_from_content, block_from_content) = if cfg.is_row { (main_logical, cross_logical) } else { (cross_logical, main_logical) };
+        OofStaticPosition { inline_offset: origin_pad[0] + inline_from_content, block_offset: origin_pad[1] + block_from_content, inline_cb_rect: None }
     }
     pub(super) fn relative_offset(style: &BoxStyle, cb_inline: f32, cb_block: Option<f32>) -> (f32, f32) {
         if style.position != PositionKind::Relative { return (0.0, 0.0); }
@@ -919,6 +984,108 @@ mod tests {
         });
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, item, (10.0, 5.0, 50.0, 20.0));
+    }
+
+    #[test]
+    fn percent_height_ignores_indefinite_block_basis() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! { width: p(200.0), height: LengthPctAuto::Percent(0.5) });
+        let child = child_box(&mut tree, flex, style! { width: p(50.0), height: p(20.0) });
+        let (mut text, mut fragments, mut cache) = (TextContext::new(), FragmentTree::new(), LayoutCache::new());
+        let mut space = ConstraintSpace::for_viewport(800.0, 600.0, WritingMode::HorizontalTb, Direction::Ltr, false);
+        space.pct_block = None;
+        let root = { let mut ctx = LayoutCtx::new(None, &tree, &mut text, &mut fragments, &mut cache); layout_flex(&mut ctx, flex, &space) };
+        at(&fragments, root, child, (0.0, 0.0, 50.0, 20.0));
+        at(&fragments, root, flex, (0.0, 0.0, 200.0, 20.0));
+    }
+
+    #[test]
+    fn single_line_wrap_applies_align_content() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! {
+            width: p(200.0), height: p(100.0), flex_wrap: FlexWrap::Wrap, align_content: AlignValue::Center
+        });
+        let child = child_box(&mut tree, flex, style! { width: p(50.0), height: p(20.0) });
+        let (frags, root) = layout(&tree, flex);
+        at(&frags, root, child, (0.0, 40.0, 50.0, 20.0));
+    }
+
+    #[test]
+    fn single_line_wrap_space_between_stays_finite() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! {
+            width: p(200.0), height: p(100.0), flex_wrap: FlexWrap::Wrap, align_content: AlignValue::SpaceBetween
+        });
+        let child = child_box(&mut tree, flex, style! { width: p(50.0), height: p(20.0) });
+        let (frags, root) = layout(&tree, flex);
+        at(&frags, root, child, (0.0, 0.0, 50.0, 20.0));
+    }
+
+    #[test]
+    fn min_height_stretches_single_line_items() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! { width: p(200.0), min_height: p(100.0) });
+        let child = child_box(&mut tree, flex, style! { width: p(50.0) });
+        let (frags, root) = layout(&tree, flex);
+        at(&frags, root, child, (0.0, 0.0, 50.0, 100.0));
+        at(&frags, root, flex, (0.0, 0.0, 200.0, 100.0));
+    }
+
+    #[test]
+    fn column_wrap_stretches_items_after_align_content() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! {
+            width: p(200.0), height: p(100.0), flex_direction: FlexDirection::Column, flex_wrap: FlexWrap::Wrap
+        });
+        let first = child_box(&mut tree, flex, style! { height: p(60.0) });
+        let second = child_box(&mut tree, flex, style! { height: p(60.0) });
+        let (frags, root) = layout(&tree, flex);
+        at(&frags, root, first, (0.0, 0.0, 100.0, 60.0));
+        at(&frags, root, second, (100.0, 0.0, 100.0, 60.0));
+    }
+
+    #[test]
+    fn column_non_stretch_clamps_width_to_container() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! {
+            width: p(100.0), flex_direction: FlexDirection::Column, align_items: AlignValue::Start
+        });
+        let child = child_box(&mut tree, flex, style! { height: p(20.0) });
+        text(&mut tree, child, "hello world hello world hello world hello world", style! { font_size: 16.0 });
+        let (frags, root) = layout(&tree, flex);
+        at(&frags, root, child, (0.0, 0.0, 100.0, 20.0));
+    }
+
+    #[test]
+    fn block_auto_margins_center_flex_container() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! {
+            width: p(200.0), margin: [p(0.0), LengthPctAuto::Auto, p(0.0), LengthPctAuto::Auto]
+        });
+        let (frags, root) = layout(&tree, flex);
+        let fragment = find(&frags, root, flex);
+        let margin = fragment.margin(&frags);
+        assert!((margin.left - 300.0).abs() < 1e-3, "left={}", margin.left);
+        assert!((margin.right - 300.0).abs() < 1e-3, "right={}", margin.right);
+    }
+
+    #[test]
+    fn abspos_child_static_position_follows_alignment() {
+        let mut tree = BoxTree::new();
+        let flex = flex_box(&mut tree, style! {
+            width: p(200.0), height: p(100.0), justify_content: AlignValue::Center, align_items: AlignValue::Center
+        });
+        child_box(&mut tree, flex, style! {
+            position: PositionKind::Absolute, width: p(20.0), height: p(10.0)
+        });
+        let (mut text, mut fragments, mut cache) = (TextContext::new(), FragmentTree::new(), LayoutCache::new());
+        let space = ConstraintSpace::for_viewport(800.0, 600.0, WritingMode::HorizontalTb, Direction::Ltr, false);
+        let mut ctx = LayoutCtx::new(None, &tree, &mut text, &mut fragments, &mut cache);
+        layout_flex(&mut ctx, flex, &space);
+        assert_eq!(ctx.oof_candidates.len(), 1);
+        let pos = ctx.oof_candidates[0].static_pos;
+        assert!((pos.inline_offset - 90.0).abs() < 1e-3, "inline={}", pos.inline_offset);
+        assert!((pos.block_offset - 45.0).abs() < 1e-3, "block={}", pos.block_offset);
     }
 
     #[test]

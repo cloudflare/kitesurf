@@ -223,9 +223,50 @@ pub fn layout_oof_candidates(
             inline: false,
             reversed: false,
         };
-        let mut plan_w = plan_axis_size(&horizontal);
-        let mut plan_h = plan_axis_size(&vertical);
-        if plan_w.is_none() {
+        let mut content_w = resolve_size(style.width, Some(cb_w), extra_w, style.box_sizing)
+            .or_else(|| stretch_content(cb_w, h_insets, margin[3], margin[1], extra_w));
+        let mut content_h = resolve_size(style.height, Some(cb_h), extra_h, style.box_sizing)
+            .or_else(|| stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h));
+        let min_w = resolve_size(style.min_width, Some(cb_w), extra_w, style.box_sizing)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let max_w = resolve_size(style.max_width, Some(cb_w), extra_w, style.box_sizing)
+            .unwrap_or(f32::INFINITY)
+            .max(min_w);
+        let min_h = resolve_size(style.min_height, Some(cb_h), extra_h, style.box_sizing)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let max_h = resolve_size(style.max_height, Some(cb_h), extra_h, style.box_sizing)
+            .unwrap_or(f32::INFINITY)
+            .max(min_h);
+        let ratio = style
+            .aspect_ratio
+            .or(meta.aspect_ratio)
+            .filter(|r| r.is_finite() && *r > 0.0);
+        let (eff_min_w, eff_max_w, eff_min_h, eff_max_h) = match ratio {
+            Some(r) => {
+                let min_w_eff = min_w.max(min_h * r);
+                let max_w_eff = max_w.min(max_h * r).max(min_w_eff);
+                let min_h_eff = min_h.max(min_w / r);
+                let max_h_eff = max_h.min(max_w / r).max(min_h_eff);
+                (min_w_eff, max_w_eff, min_h_eff, max_h_eff)
+            }
+            None => (min_w, max_w, min_h, max_h),
+        };
+        if let Some(w) = content_w {
+            content_w = Some(w.clamp(eff_min_w, eff_max_w));
+        }
+        if let Some(h) = content_h {
+            content_h = Some(h.clamp(eff_min_h, eff_max_h));
+        }
+        if let Some(r) = ratio {
+            if content_w.is_some() && content_h.is_none() {
+                content_h = content_w.map(|w| (w / r).clamp(eff_min_h, eff_max_h));
+            } else if content_h.is_some() && content_w.is_none() {
+                content_w = content_h.map(|h| (h * r).clamp(eff_min_w, eff_max_w));
+            }
+        }
+        if content_w.is_none() {
             let mut measure_space =
                 ConstraintSpace::for_viewport(cb_w, cb_h, mode, style.direction, false);
             measure_space.pct_inline = Some(if mode.is_vertical() { cb_h } else { cb_w });
@@ -242,48 +283,23 @@ pub fn layout_oof_candidates(
                 .min_content
                 .max(intrinsic.max_content.min(available))
                 .max(0.0);
-            plan_w = Some(shrink + extra_w);
-        }
-        let ratio = style
-            .aspect_ratio
-            .or(meta.aspect_ratio)
-            .filter(|r| r.is_finite() && *r > 0.0);
-        if let Some(ratio) = ratio {
-            if plan_w.is_some() && plan_h.is_none() {
-                plan_h = plan_w.map(|w| w / ratio);
-            } else if plan_h.is_some() && plan_w.is_none() {
-                plan_w = plan_h.map(|h| h * ratio);
+            content_w = Some(shrink.clamp(eff_min_w, eff_max_w));
+            if let Some(r) = ratio {
+                if content_h.is_none() {
+                    content_h = content_w.map(|w| (w / r).clamp(eff_min_h, eff_max_h));
+                }
             }
         }
-        let min_w = resolve_length(style.min_width, Some(cb_w))
-            .map(|v| to_border_box(v.max(0.0), extra_w, style.box_sizing))
-            .unwrap_or(0.0)
-            .max(0.0);
-        let max_w = resolve_length(style.max_width, Some(cb_w))
-            .map(|v| to_border_box(v.max(0.0), extra_w, style.box_sizing))
-            .unwrap_or(f32::INFINITY)
-            .max(min_w);
-        let min_h = resolve_length(style.min_height, Some(cb_h))
-            .map(|v| to_border_box(v.max(0.0), extra_h, style.box_sizing))
-            .unwrap_or(0.0)
-            .max(0.0);
-        let max_h = resolve_length(style.max_height, Some(cb_h))
-            .map(|v| to_border_box(v.max(0.0), extra_h, style.box_sizing))
-            .unwrap_or(f32::INFINITY)
-            .max(min_h);
-        plan_w = plan_w.map(|w| w.clamp(min_w, max_w));
-        plan_h = plan_h.map(|h| h.clamp(min_h, max_h));
-        let explicit_height = resolve_length(style.height, Some(cb_h)).is_some();
-        let height_definite = explicit_height || (v_insets[0].is_some() && v_insets[1].is_some());
-        let border_w =
-            plan_w.unwrap_or((cb_w - margin[3].unwrap_or(0.0) - margin[1].unwrap_or(0.0)).max(0.0));
-        let content_w = (border_w - extra_w).max(0.0);
-        let content_h = plan_h.map(|h| (h - extra_h).max(0.0));
-        let space = child_constraint_space(cb, style, content_w, content_h, height_definite);
+        let border_w = content_w.map(|w| (w + extra_w).max(0.0));
+        let border_h = content_h.map(|h| (h + extra_h).max(0.0));
+        let height_definite = content_h.is_some();
+        let content_w_value = content_w.unwrap_or(0.0);
+        let space = child_constraint_space(cb, style, content_w_value, content_h, height_definite);
         let frag_id = ctx.layout_child(candidate.box_id, &space, &mut ExclusionSpace::new());
         let frag = ctx.fragments.get(frag_id);
-        let width = plan_w.unwrap_or_else(|| frag.map_or(0.0, |f| f.border_rect.width));
-        let height = plan_h.unwrap_or_else(|| frag.map_or(0.0, |f| f.border_rect.height));
+        let width = border_w.unwrap_or_else(|| frag.map_or(0.0, |f| f.border_rect.width));
+        let height = border_h.unwrap_or_else(|| frag.map_or(0.0, |f| f.border_rect.height));
+        let viewport_fixed = candidate.is_fixed && ctx.boxes.root() == Some(cb_box);
         let (hm_start, hm_end, h_pos) = solve_axis(&horizontal, width);
         let (vm_start, vm_end, v_pos) = solve_axis(&vertical, height);
         let rect = PhysicalRect {
@@ -295,6 +311,7 @@ pub fn layout_oof_candidates(
         if let Some(fragment) = ctx.fragments.get_mut(frag_id) {
             fragment.border_rect = rect;
             fragment.set_positioned(true);
+            fragment.set_fixed_position(viewport_fixed);
         }
         ctx.fragments
             .set_margin(frag_id, edges(vm_start, hm_end, vm_end, hm_start));
@@ -516,16 +533,20 @@ fn child_constraint_space(
     space
 }
 
-fn plan_axis_size(input: &AxisInput) -> Option<f32> {
-    if let Some(size) = input.size {
-        return Some(size.max(0.0));
-    }
-    let (Some(start), Some(end)) = (input.insets[0], input.insets[1]) else {
+fn stretch_content(
+    cb: f32,
+    insets: [Option<f32>; 2],
+    margin_start: Option<f32>,
+    margin_end: Option<f32>,
+    extra: f32,
+) -> Option<f32> {
+    let (Some(start), Some(end)) = (insets[0], insets[1]) else {
         return None;
     };
-    let ms = input.margins[0].unwrap_or(0.0);
-    let me = input.margins[1].unwrap_or(0.0);
-    Some((input.cb - start - end - ms - me).max(0.0))
+    Some(
+        (cb - start - end - margin_start.unwrap_or(0.0) - margin_end.unwrap_or(0.0) - extra)
+            .max(0.0),
+    )
 }
 
 fn solve_axis(input: &AxisInput, final_size: f32) -> (f32, f32, f32) {
@@ -551,6 +572,9 @@ fn solve_axis(input: &AxisInput, final_size: f32) -> (f32, f32, f32) {
         (Some(_), Some(e)) if over && input.reversed => input.cb - e - margin_end - size,
         (Some(s), _) => s + margin_start,
         (None, Some(e)) => input.cb - e - margin_end - size,
+        (None, None) if input.inline && input.reversed => {
+            input.cb - input.static_offset - margin_end - size
+        }
         (None, None) => input.static_offset + margin_start,
     };
     (margin_start, margin_end, position)
@@ -618,3 +642,199 @@ fn containing_block_for(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod round2_tests {
+    use super::*;
+    use crate::box_tree::{BoxKind, BoxNode, BoxTree};
+    use crate::fragment::{FragmentTree, LayoutCache};
+    use crate::style_extract::LengthPct;
+    use wave_text::TextContext;
+
+    const VIEWPORT: PhysicalSize = PhysicalSize {
+        width: 800.0,
+        height: 600.0,
+    };
+
+    macro_rules! style { ($($field:ident: $value:expr),* $(,)?) => { BoxStyle { $($field: $value,)* ..BoxStyle::default() } }; }
+    fn px(v: f32) -> LengthPctAuto {
+        LengthPctAuto::Px(v)
+    }
+    fn close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "expected {expected}, got {actual}"
+        );
+    }
+    fn alloc(tree: &mut BoxTree, kind: BoxKind, style: BoxStyle, meta: BoxMetadata) -> BoxId {
+        let sid = tree.push_style(style);
+        let mid = tree.push_meta(meta);
+        let mut node = BoxNode::new(kind, None, sid);
+        node.extra_idx = mid;
+        tree.alloc_box(node)
+    }
+    fn viewport_space() -> ConstraintSpace {
+        ConstraintSpace::for_viewport(
+            800.0,
+            600.0,
+            WritingMode::HorizontalTb,
+            Direction::Ltr,
+            false,
+        )
+    }
+    fn run_oof(mut style: BoxStyle, static_pos: OofStaticPosition, is_fixed: bool) -> PhysicalRect {
+        style.position = if is_fixed {
+            PositionKind::Fixed
+        } else {
+            PositionKind::Absolute
+        };
+        let mut boxes = BoxTree::new();
+        let cb_box = alloc(
+            &mut boxes,
+            BoxKind::Block,
+            BoxStyle::default(),
+            BoxMetadata::default(),
+        );
+        let child = alloc(&mut boxes, BoxKind::Block, style, BoxMetadata::default());
+        let mut text = TextContext::new();
+        let mut fragments = FragmentTree::new();
+        let mut cache = LayoutCache::new();
+        let cb_rect = PhysicalRect {
+            x: 5.0,
+            y: 7.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        let mut ctx = LayoutCtx::new(None, &boxes, &mut text, &mut fragments, &mut cache);
+        let cb_frag = ctx.layout_child(cb_box, &viewport_space(), &mut ExclusionSpace::new());
+        let candidate = OofCandidate {
+            box_id: child,
+            static_pos,
+            is_fixed,
+            inline_cb_owner: Some(cb_box),
+        };
+        layout_oof_candidates(&mut ctx, cb_frag, cb_rect, VIEWPORT, vec![candidate]);
+        let child_frag = ctx
+            .fragments
+            .children(cb_frag)
+            .next()
+            .expect("oof fragment");
+        ctx.fragments.get(child_frag).expect("fragment").border_rect
+    }
+
+    #[test]
+    fn abspos_aspect_ratio_uses_content_box_and_clamps_first() {
+        let padded = style! {
+            width: px(100.0), aspect_ratio: Some(2.0), padding: [LengthPct::Px(10.0); 4], border: [5.0; 4]
+        };
+        let rect = run_oof(padded, OofStaticPosition::default(), false);
+        close(rect.x, 5.0);
+        close(rect.y, 7.0);
+        close(rect.width, 130.0);
+        close(rect.height, 80.0);
+        let clamped = style! { width: px(200.0), max_width: px(120.0), aspect_ratio: Some(2.0) };
+        let rect = run_oof(clamped, OofStaticPosition::default(), false);
+        close(rect.width, 120.0);
+        close(rect.height, 60.0);
+        let border_box = style! {
+            width: px(100.0), aspect_ratio: Some(2.0), box_sizing: BoxSizing::BorderBox,
+            padding: [LengthPct::Px(10.0); 4], border: [5.0; 4]
+        };
+        let rect = run_oof(border_box, OofStaticPosition::default(), false);
+        close(rect.width, 100.0);
+        close(rect.height, 65.0);
+    }
+
+    #[test]
+    fn abspos_rtl_static_offset_mirrors_from_inline_start() {
+        let ltr = style! { width: px(30.0), height: px(10.0) };
+        let rect = run_oof(ltr, OofStaticPosition::default(), false);
+        close(rect.x, 5.0);
+        let rtl = style! { width: px(30.0), height: px(10.0), direction: Direction::Rtl };
+        let rect = run_oof(rtl, OofStaticPosition::default(), false);
+        close(rect.x, 175.0);
+        let rtl_margin = style! {
+            width: px(30.0), height: px(10.0), direction: Direction::Rtl,
+            margin: [px(0.0), px(10.0), px(0.0), px(0.0)]
+        };
+        let rect = run_oof(rtl_margin, OofStaticPosition::default(), false);
+        close(rect.x, 165.0);
+    }
+
+    #[test]
+    fn fixed_position_flag_marks_only_viewport_fixed_fragments() {
+        let mut boxes = BoxTree::new();
+        let root = alloc(
+            &mut boxes,
+            BoxKind::Block,
+            style! { width: px(200.0) },
+            BoxMetadata::default(),
+        );
+        boxes.set_root(root);
+        let fixed = alloc(
+            &mut boxes,
+            BoxKind::Block,
+            style! { position: PositionKind::Fixed, width: px(10.0), height: px(10.0) },
+            BoxMetadata::default(),
+        );
+        boxes.append_child(root, fixed);
+        let mut text = TextContext::new();
+        let mut fragments = FragmentTree::new();
+        let mut cache = LayoutCache::new();
+        let mut ctx = LayoutCtx::new(None, &boxes, &mut text, &mut fragments, &mut cache);
+        let root_frag = ctx.layout_child(root, &viewport_space(), &mut ExclusionSpace::new());
+        let fixed_frag = ctx
+            .fragments
+            .children(root_frag)
+            .next()
+            .expect("fixed fragment");
+        assert!(ctx
+            .fragments
+            .get(fixed_frag)
+            .expect("fragment")
+            .is_fixed_position());
+
+        let mut boxes = BoxTree::new();
+        let root = alloc(
+            &mut boxes,
+            BoxKind::Block,
+            style! { width: px(200.0) },
+            BoxMetadata::default(),
+        );
+        boxes.set_root(root);
+        let transformed = alloc(
+            &mut boxes,
+            BoxKind::Block,
+            style! { flags: crate::style_extract::FLAG_HAS_TRANSFORM },
+            BoxMetadata::default(),
+        );
+        boxes.append_child(root, transformed);
+        let fixed = alloc(
+            &mut boxes,
+            BoxKind::Block,
+            style! { position: PositionKind::Fixed, width: px(10.0), height: px(10.0) },
+            BoxMetadata::default(),
+        );
+        boxes.append_child(transformed, fixed);
+        let mut text = TextContext::new();
+        let mut fragments = FragmentTree::new();
+        let mut cache = LayoutCache::new();
+        let mut ctx = LayoutCtx::new(None, &boxes, &mut text, &mut fragments, &mut cache);
+        let root_frag = ctx.layout_child(root, &viewport_space(), &mut ExclusionSpace::new());
+        let transformed_frag = ctx
+            .fragments
+            .children(root_frag)
+            .next()
+            .expect("transformed fragment");
+        let fixed_frag = ctx
+            .fragments
+            .children(transformed_frag)
+            .next()
+            .expect("fixed fragment");
+        assert!(!ctx
+            .fragments
+            .get(fixed_frag)
+            .expect("fragment")
+            .is_fixed_position());
+    }
+}

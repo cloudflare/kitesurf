@@ -243,9 +243,7 @@ impl ConstraintSpace {
             subgrid_rows: None,
         }
     }
-    /// Hash constraints that affect local fragment geometry for incremental reuse.
-    pub fn constraint_hash(&self) -> u64 {
-        let mut hasher = Fnv1a::new();
+    fn write_common_constraints(&self, hasher: &mut Fnv1a) {
         hasher.write_f32(self.available.inline);
         hasher.write_f32(self.available.block);
         hasher.write_option_f32(self.pct_inline);
@@ -256,6 +254,34 @@ impl ConstraintSpace {
         hasher.write_byte(self.direction as u8);
         hasher.write_bool(self.is_new_bfc);
         hasher.write_bool(self.quirks_mode);
+        hasher.write_f32(self.bfc_inline_offset);
+        hasher.write_f32(self.bfc_container_inline);
+    }
+    /// Hash constraints that affect local fragment geometry for incremental reuse.
+    pub fn constraint_hash(&self) -> u64 {
+        let mut hasher = Fnv1a::new();
+        self.write_common_constraints(&mut hasher);
+        hasher.write_f32(self.fragmentainer_offset);
+        hasher.write_f32(self.keep_inline_band.0);
+        hasher.write_f32(self.keep_inline_band.1);
+        hasher.write_bool(self.definite_block);
+        hasher.write_option_f32(self.used_inline);
+        hasher.write_option_f32(self.used_block);
+        hasher.write_subgrid(self.subgrid_cols.as_ref());
+        hasher.write_subgrid(self.subgrid_rows.as_ref());
+        hasher.finish()
+    }
+    /// Hash constraints for subtree cache lookup, keeping absolute block offsets
+    /// out of the key when pagination is inactive.
+    pub fn layout_cache_hash(&self) -> u64 {
+        let mut hasher = Fnv1a::new();
+        self.write_common_constraints(&mut hasher);
+        let offset = if self.fragmentainer_block_size.is_some() {
+            self.fragmentainer_offset
+        } else {
+            0.0
+        };
+        hasher.write_f32(offset);
         hasher.write_f32(self.keep_inline_band.0);
         hasher.write_f32(self.keep_inline_band.1);
         hasher.write_bool(self.definite_block);
@@ -268,20 +294,9 @@ impl ConstraintSpace {
     /// Hash these constraints and an exclusion fingerprint for layout caching.
     pub fn cache_key(&self, exclusion_fingerprint: u64) -> u64 {
         let mut hasher = Fnv1a::new();
-        hasher.write_f32(self.available.inline);
-        hasher.write_f32(self.available.block);
-        hasher.write_option_f32(self.pct_inline);
-        hasher.write_option_f32(self.pct_block);
-        hasher.write_option_f32(self.fixed_inline);
-        hasher.write_option_f32(self.fixed_block);
-        hasher.write_byte(self.writing_mode as u8);
-        hasher.write_byte(self.direction as u8);
-        hasher.write_bool(self.is_new_bfc);
-        hasher.write_bool(self.quirks_mode);
+        self.write_common_constraints(&mut hasher);
         hasher.write_option_f32(self.fragmentainer_block_size);
         hasher.write_f32(self.fragmentainer_offset);
-        hasher.write_f32(self.bfc_inline_offset);
-        hasher.write_f32(self.bfc_container_inline);
         hasher.write_option_f32(self.used_inline);
         hasher.write_option_f32(self.used_block);
         hasher.write_subgrid(self.subgrid_cols.as_ref());
@@ -564,6 +579,14 @@ mod tests {
         fragmentainer.fragmentainer_block_size = Some(400.0);
         fragmentainer.fragmentainer_offset = 20.0;
         assert_ne!(base.cache_key(0), fragmentainer.cache_key(0));
+        assert_ne!(base.constraint_hash(), fragmentainer.constraint_hash());
+
+        let mut bfc = base.clone();
+        bfc.bfc_inline_offset = 12.0;
+        assert_ne!(base.constraint_hash(), bfc.constraint_hash());
+        bfc.bfc_inline_offset = 0.0;
+        bfc.bfc_container_inline = 320.0;
+        assert_ne!(base.constraint_hash(), bfc.constraint_hash());
     }
 
     #[test]

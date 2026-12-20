@@ -22,6 +22,7 @@ const _: () = assert!(std::mem::size_of::<Option<BoxId>>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<FragmentId>>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<NodeId>>() == 4);
 const _: () = assert!(std::mem::size_of::<FragmentGlyph>() == 20);
+const _: () = assert!(std::mem::size_of::<FragmentRare>() <= 80);
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FragmentGlyph {
     pub glyph_id: u32,
@@ -113,6 +114,8 @@ const FLAG_POINTER_EVENTS_NONE: u32 = 1 << 10;
 const FLAG_OFFSET_ROOT: u32 = 1 << 11;
 const FLAG_BODY: u32 = 1 << 12;
 const FLAG_TABLE_PART: u32 = 1 << 13;
+const FLAG_IS_FIXED_POSITION: u32 = 1 << 14;
+const FLAG_IS_INLINE_LEVEL: u32 = 1 << 15;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
 const PAYLOAD_NONE: u32 = 0;
@@ -120,6 +123,22 @@ const PAYLOAD_LINE_RANGE: u32 = 1;
 const PAYLOAD_EVICTED_INLINE: u32 = 2;
 const PAYLOAD_STICKY: u32 = 3;
 const PAYLOAD_GRID: u32 = 4;
+
+/// Bits describing context-dependent state found anywhere in a fragment subtree.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SubtreeFlags;
+
+impl SubtreeFlags {
+    pub const CONTAINS_UNCONTAINED_FLOAT: u32 = 1 << 8;
+    pub const CONTAINS_STICKY: u32 = 1 << 9;
+}
+
+/// CSS transform matrix and origin stored sparsely per fragment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FragmentTransform {
+    pub matrix: [f32; 6],
+    pub origin_pct: [f32; 2],
+}
 
 /// Cold fragment fields stored out of line so `Fragment` fits one cache line.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,8 +149,6 @@ pub struct FragmentRare {
     pub ink_overflow: PhysicalRect,
     pub scroll_overflow: PhysicalSize,
     pub z_index: Option<i32>,
-    pub transform: Option<[f32; 6]>,
-    pub transform_origin_pct: [f32; 2],
 }
 
 /// Hot fragment data packed into an exact 64-byte single-cache-line record.
@@ -309,6 +326,26 @@ impl Fragment {
     }
 
     #[inline]
+    pub fn is_fixed_position(&self) -> bool {
+        self.flags & FLAG_IS_FIXED_POSITION != 0
+    }
+
+    #[inline]
+    pub fn set_fixed_position(&mut self, value: bool) {
+        self.set_flag(FLAG_IS_FIXED_POSITION, value);
+    }
+
+    #[inline]
+    pub fn is_inline_level(&self) -> bool {
+        self.flags & FLAG_IS_INLINE_LEVEL != 0
+    }
+
+    #[inline]
+    pub fn set_inline_level(&mut self, value: bool) {
+        self.set_flag(FLAG_IS_INLINE_LEVEL, value);
+    }
+
+    #[inline]
     pub fn payload(&self) -> FragmentPayload {
         let kind = (self.flags & PAYLOAD_MASK) >> PAYLOAD_SHIFT;
         match kind {
@@ -402,17 +439,6 @@ impl Fragment {
         self.rare(tree).and_then(|rare| rare.z_index)
     }
 
-    #[inline]
-    pub fn transform(&self, tree: &FragmentTree) -> Option<[f32; 6]> {
-        self.rare(tree).and_then(|rare| rare.transform)
-    }
-
-    #[inline]
-    pub fn transform_origin_pct(&self, tree: &FragmentTree) -> [f32; 2] {
-        self.rare(tree)
-            .map_or([0.5, 0.5], |rare| rare.transform_origin_pct)
-    }
-
     pub fn padding_rect(&self, tree: &FragmentTree) -> PhysicalRect {
         inset_rect(self.border_rect, self.border(tree))
     }
@@ -450,6 +476,8 @@ pub struct FragmentInit {
     is_positioned: bool,
     is_float: bool,
     clips_overflow: bool,
+    is_fixed_position: bool,
+    is_inline_level: bool,
     payload: FragmentPayload,
 }
 
@@ -472,6 +500,8 @@ impl FragmentInit {
             is_positioned: false,
             is_float: false,
             clips_overflow: false,
+            is_fixed_position: false,
+            is_inline_level: false,
             payload: FragmentPayload::None,
         }
     }
@@ -544,6 +574,18 @@ impl FragmentInit {
     }
 
     #[inline]
+    pub fn fixed_position(mut self, value: bool) -> Self {
+        self.is_fixed_position = value;
+        self
+    }
+
+    #[inline]
+    pub fn inline_level(mut self, value: bool) -> Self {
+        self.is_inline_level = value;
+        self
+    }
+
+    #[inline]
     pub fn payload(mut self, value: FragmentPayload) -> Self {
         self.payload = value;
         self
@@ -586,6 +628,7 @@ pub struct FragmentTree {
     shaped_glyphs: Vec<FragmentGlyph>,
     sticky_constraints: Vec<StickyConstraint>,
     grid_infos: Vec<DetailedGridInfo>,
+    transforms: FxHashMap<FragmentId, FragmentTransform>,
     root: Option<FragmentId>,
     node_first_fragment: FxHashMap<NodeId, FragmentId>,
     node_extra_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
@@ -609,6 +652,8 @@ impl FragmentTree {
         fragment.set_positioned(init.is_positioned);
         fragment.set_float(init.is_float);
         fragment.set_clips_overflow(init.clips_overflow);
+        fragment.set_fixed_position(init.is_fixed_position);
+        fragment.set_inline_level(init.is_inline_level);
         fragment.set_payload(init.payload);
         let border_local = fragment.border_local();
         let border_size = fragment.border_size();
@@ -634,8 +679,6 @@ impl FragmentTree {
                 ink_overflow: ink,
                 scroll_overflow: scroll,
                 z_index: init.z_index,
-                transform: None,
-                transform_origin_pct: [0.5, 0.5],
             });
             fragment.rare_idx = slot;
         }
@@ -647,22 +690,25 @@ impl FragmentTree {
         let id = FragmentId::from_index(index).expect("fragment arena exhausted");
         self.alloc_order.push(id);
         if let Some(node) = node_id {
-            match self.node_first_fragment.entry(node) {
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(id);
-                }
-                std::collections::hash_map::Entry::Occupied(slot) => {
-                    let first = *slot.get();
-                    let list = self.node_extra_fragments.entry(node).or_insert_with(|| {
-                        let mut v = SmallVec::new();
-                        v.push(first);
-                        v
-                    });
-                    list.push(id);
-                }
-            }
+            self.register_node_fragment(node, id);
         }
         id
+    }
+    fn register_node_fragment(&mut self, node: NodeId, id: FragmentId) {
+        match self.node_first_fragment.entry(node) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(id);
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let first = *slot.get();
+                let list = self.node_extra_fragments.entry(node).or_insert_with(|| {
+                    let mut v = SmallVec::new();
+                    v.push(first);
+                    v
+                });
+                list.push(id);
+            }
+        }
     }
     fn unregister_node(&mut self, node_id: Option<NodeId>, id: FragmentId) {
         let Some(node) = node_id else { return };
@@ -767,18 +813,36 @@ impl FragmentTree {
         transform: Option<[f32; 6]>,
         origin_pct: [f32; 2],
     ) {
-        let Some(rare_idx) = self.get(id).map(|fragment| fragment.rare_idx) else {
-            return;
-        };
-        if rare_idx == NO_RARE && transform.is_none() {
-            return;
+        match transform {
+            Some(matrix) => {
+                self.transforms
+                    .insert(id, FragmentTransform { matrix, origin_pct });
+            }
+            None => {
+                self.transforms.remove(&id);
+            }
         }
-        let Some(index) = self.ensure_rare_index(id) else {
-            return;
-        };
-        if let Some(rare) = self.rare.get_mut(index) {
-            rare.transform = transform;
-            rare.transform_origin_pct = origin_pct;
+    }
+
+    pub fn transform(&self, id: FragmentId) -> Option<[f32; 6]> {
+        self.transforms.get(&id).map(|transform| transform.matrix)
+    }
+
+    pub fn transform_origin_pct(&self, id: FragmentId) -> [f32; 2] {
+        self.transforms
+            .get(&id)
+            .map_or([0.5, 0.5], |transform| transform.origin_pct)
+    }
+
+    pub fn set_fixed_position(&mut self, id: FragmentId, value: bool) {
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.set_fixed_position(value);
+        }
+    }
+
+    pub fn set_inline_level(&mut self, id: FragmentId, value: bool) {
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.set_inline_level(value);
         }
     }
 
@@ -839,6 +903,7 @@ impl FragmentTree {
                     let node = fragment.node_id;
                     self.unregister_node(node, id);
                 }
+                self.transforms.remove(&id);
                 self.fragments.free(id.index());
             }
         }
@@ -890,6 +955,9 @@ impl FragmentTree {
         fragment.rare_idx = NO_RARE;
         fragment.set_payload(FragmentPayload::None);
         let new_id = self.push_fragment(fragment);
+        if let Some(transform) = src.transforms.get(&src_id).copied() {
+            self.transforms.insert(new_id, transform);
+        }
         mapping.push((src_id, new_id));
         if let Some(rare) = rare {
             let slot = u32::try_from(self.rare.len()).expect("fragment rare storage exhausted");
@@ -1077,7 +1145,9 @@ impl FragmentTree {
         let old_parent = old.parent;
         let old_next = old.next_sibling;
         let old_rect = old.border_rect;
+        let old_node = old.node_id;
         let new_node = new.node_id;
+        self.detach_child_subtree(old.first_child);
         if let Some(slot) = self.get_mut(old_id) {
             *slot = new;
             slot.parent = old_parent;
@@ -1093,10 +1163,42 @@ impl FragmentTree {
             child = next;
         }
         self.unregister_node(new_node, new_id);
+        if old_node != new_node {
+            self.unregister_node(old_node, old_id);
+            if let Some(node) = new_node {
+                self.register_node_fragment(node, old_id);
+            }
+        }
+        if let Some(transform) = self.transforms.remove(&new_id) {
+            self.transforms.insert(old_id, transform);
+        }
         for fragment in self.inline_node_fragment.values_mut() {
             if *fragment == new_id {
                 *fragment = old_id;
             }
+        }
+    }
+
+    fn detach_child_subtree(&mut self, first: Option<FragmentId>) {
+        let mut stack: Vec<FragmentId> = Vec::new();
+        let mut child = first;
+        while let Some(id) = child {
+            stack.push(id);
+            child = self.get(id).and_then(|f| f.next_sibling);
+        }
+        while let Some(id) = stack.pop() {
+            let (node, first_child) = match self.get(id) {
+                Some(fragment) => (fragment.node_id, fragment.first_child),
+                None => (None, None),
+            };
+            self.unregister_node(node, id);
+            let mut grandchild = first_child;
+            while let Some(next_id) = grandchild {
+                stack.push(next_id);
+                grandchild = self.get(next_id).and_then(|f| f.next_sibling);
+            }
+            self.transforms.remove(&id);
+            self.inline_node_fragment.retain(|_, frag| *frag != id);
         }
     }
 
@@ -1163,8 +1265,6 @@ impl FragmentTree {
             ink_overflow: border_local,
             scroll_overflow: border_size,
             z_index: None,
-            transform: None,
-            transform_origin_pct: [0.5, 0.5],
         });
         if let Some(fragment) = self.get_mut(id) {
             fragment.rare_idx = slot;
@@ -1302,6 +1402,23 @@ impl FragmentTree {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    pub fn subtree_flags(&self, root: FragmentId) -> u32 {
+        let mut flags = 0u32;
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some(fragment) = self.get(id) else {
+                continue;
+            };
+            if matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
+                flags |= SubtreeFlags::CONTAINS_STICKY;
+            }
+            if fragment.is_float() {
+                flags |= SubtreeFlags::CONTAINS_UNCONTAINED_FLOAT;
+            }
+            stack.extend(self.children(id));
+        }
+        flags
     }
 }
 fn u32_len(len: usize) -> u32 {
@@ -1673,5 +1790,81 @@ mod tests {
         assert_eq!(cache.len(), DEFAULT_CACHE_CAP);
         let last = u32::try_from(total - 1).expect("index fits");
         assert!(cache.lookup(box_id(last), u64::from(last)).is_some());
+    }
+    #[test]
+    fn fragment_rare_and_flags_fit_budgets() {
+        assert!(size_of::<super::FragmentRare>() <= 80);
+        let init = FragmentInit::new(box_id(0), None, rect(0.0, 0.0, 10.0, 10.0))
+            .fixed_position(true)
+            .inline_level(true);
+        let mut tree = FragmentTree::new();
+        let id = tree.alloc_fragment(init);
+        let fragment = tree.get(id).expect("fragment");
+        assert!(fragment.is_fixed_position());
+        assert!(fragment.is_inline_level());
+        assert_eq!(super::SubtreeFlags::CONTAINS_STICKY, 1 << 9);
+    }
+    #[test]
+    fn transforms_live_in_sparse_map_and_copy() {
+        let mut tree = FragmentTree::new();
+        let root = tree.alloc_fragment(empty_fragment(0, Some(0)));
+        let child = tree.alloc_fragment(empty_fragment(1, Some(1)));
+        tree.append_child(root, child);
+        let matrix = [1.0, 0.0, 0.0, 1.0, 12.0, 34.0];
+        tree.set_transform(child, Some(matrix), [0.25, 0.75]);
+        assert_eq!(tree.transform(child), Some(matrix));
+        assert_eq!(tree.transform_origin_pct(child), [0.25, 0.75]);
+        assert_eq!(tree.transform(root), None);
+        assert_eq!(tree.transform_origin_pct(root), [0.5, 0.5]);
+        let mut copy = FragmentTree::new();
+        let (new_root, mapping) = copy.copy_subtree_from(&tree, root).expect("copy");
+        let new_child = mapping
+            .iter()
+            .find(|(old, _)| *old == child)
+            .map(|(_, new)| *new)
+            .expect("child mapping");
+        assert_eq!(copy.transform(new_root), None);
+        assert_eq!(copy.transform(new_child), Some(matrix));
+        assert_eq!(copy.transform_origin_pct(new_child), [0.25, 0.75]);
+    }
+    #[test]
+    fn replace_fragment_content_detaches_old_children() {
+        let mut tree = FragmentTree::new();
+        let root = tree.alloc_fragment(empty_fragment(0, Some(0)));
+        let old_node = NodeId::from_index(10).expect("node");
+        let child_node = NodeId::from_index(5).expect("node");
+        let old = tree.alloc_fragment(FragmentInit::new(
+            box_id(1),
+            Some(old_node),
+            rect(0.0, 0.0, 50.0, 20.0),
+        ));
+        let old_child = tree.alloc_fragment(FragmentInit::new(
+            box_id(2),
+            Some(child_node),
+            rect(0.0, 0.0, 50.0, 20.0),
+        ));
+        tree.append_child(old, old_child);
+        tree.append_child(root, old);
+        tree.register_inline_node(child_node, old_child);
+        let new = tree.alloc_fragment(FragmentInit::new(
+            box_id(1),
+            Some(old_node),
+            rect(0.0, 0.0, 50.0, 20.0),
+        ));
+        let new_child = tree.alloc_fragment(FragmentInit::new(
+            box_id(2),
+            Some(child_node),
+            rect(0.0, 0.0, 50.0, 20.0),
+        ));
+        tree.append_child(new, new_child);
+        tree.register_inline_node(child_node, new);
+        tree.replace_fragment_content(old, new);
+        assert_eq!(tree.fragments_for_node(child_node), &[new_child]);
+        assert_eq!(tree.inline_fragment_for_node(child_node), Some(old));
+        assert_eq!(tree.fragments_for_node(old_node), &[old]);
+        assert_eq!(
+            tree.get(old_child).map(|f| f.node_id),
+            Some(Some(child_node))
+        );
     }
 }

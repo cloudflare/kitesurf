@@ -168,6 +168,7 @@ pub struct BoxTree {
     boxes: ChunkedArena<BoxNode>,
     styles: Vec<BoxStyle>,
     computed_style_ids: FxHashMap<usize, StyleId>,
+    inline_text_styles: FxHashMap<StyleId, StyleId>,
     meta_table: Vec<BoxMetadata>,
     synthetic_texts: Vec<String>,
     root: Option<BoxId>,
@@ -184,6 +185,7 @@ impl BoxTree {
         self.boxes.clear();
         self.styles.clear();
         self.computed_style_ids.clear();
+        self.inline_text_styles.clear();
         self.meta_table.clear();
         self.synthetic_texts.clear();
         self.root = None;
@@ -199,6 +201,18 @@ impl BoxTree {
     #[inline]
     pub fn cache_computed_style(&mut self, ptr: usize, id: StyleId) {
         self.computed_style_ids.insert(ptr, id);
+    }
+
+    /// Look up a cached inline text override for `base`.
+    #[inline]
+    pub fn inline_text_style(&self, base: StyleId) -> Option<StyleId> {
+        self.inline_text_styles.get(&base).copied()
+    }
+
+    /// Cache the inline text override style for `base`.
+    #[inline]
+    pub fn cache_inline_text_style(&mut self, base: StyleId, inline: StyleId) {
+        self.inline_text_styles.insert(base, inline);
     }
 
     /// Append a [`BoxStyle`] to the style table and return its [`StyleId`].

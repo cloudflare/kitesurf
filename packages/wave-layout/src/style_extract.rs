@@ -4,9 +4,12 @@
 
 //! Concrete CSS layout style extraction from Stylo computed values.
 
+use std::sync::Arc;
+
 pub use wave_text::bidi_segment::{LineBreakStrictnessMode, OverflowWrap, WordBreak};
 use wave_text::bidi_segment::WhiteSpaceMode;
 use wave_text::fonts::{FontStyle, GenericFamily};
+use wave_dom::counters::CounterStyleKind;
 
 use style::counter_style::CounterStyle;
 use style::properties::ComputedValues;
@@ -107,6 +110,7 @@ pub const FLAG_HAS_MASK: u16 = 1 << 7;
 pub const FLAG_HAS_PERSPECTIVE: u16 = 1 << 8;
 pub const FLAG_HAS_WILL_CHANGE_CB: u16 = 1 << 9;
 pub const FLAG_HAS_CONTAIN_CB: u16 = 1 << 10;
+pub const FLAG_HAS_WILL_CHANGE_STACKING: u16 = 1 << 11;
 
 /// Length or percentage resolved against an optional percentage basis.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -188,6 +192,10 @@ impl LengthPctAuto {
 pub enum TrackSize {
     Px(f32),
     Percent(f32),
+    Calc {
+        px: f32,
+        pct: f32,
+    },
     Fr(f32),
     #[default]
     Auto,
@@ -223,6 +231,42 @@ impl Default for GridTrackList {
     fn default() -> Self {
         Self::Tracks(Vec::new())
     }
+}
+
+/// One entry of a CSS `font-family` list in declaration order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FontFamilyEntry {
+    Named(Arc<str>),
+    Generic(GenericFamily),
+}
+
+/// One evaluated piece of a CSS `content` property.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContentPiece {
+    String(String),
+    Attr(String),
+    Counter {
+        name: String,
+        style: CounterStyleKind,
+    },
+    Counters {
+        name: String,
+        separator: String,
+        style: CounterStyleKind,
+    },
+    OpenQuote,
+    CloseQuote,
+    NoOpenQuote,
+    NoCloseQuote,
+}
+
+/// Cold style fields stored out of line so [`BoxStyle`] stays compact and cheap to clone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RareBoxStyle {
+    pub transform: Option<[f32; 6]>,
+    pub transform_origin_pct: [f32; 2],
+    pub content_text: Option<String>,
+    pub content_pieces: Box<[ContentPiece]>,
 }
 
 /// Concrete layout style values for one box.
@@ -279,7 +323,7 @@ pub struct BoxStyle {
     pub caption_side: CaptionSide,
     pub font_size: f32,
     pub line_height: Option<f32>,
-    pub font_families: Box<[String]>,
+    pub font_families: Arc<[FontFamilyEntry]>,
     pub generic_family: GenericFamily,
     pub font_weight: f32,
     pub font_style: FontStyle,
@@ -301,9 +345,7 @@ pub struct BoxStyle {
     pub pointer_events_none: bool,
     pub list_style_type: ListStyleType,
     pub list_style_inside: bool,
-    pub transform: Option<[f32; 6]>,
-    pub transform_origin_pct: [f32; 2],
-    pub content_text: Option<String>,
+    pub rare: Option<Arc<RareBoxStyle>>,
     pub line_clamp: Option<u32>,
     pub break_before: BreakValue,
     pub break_after: BreakValue,
@@ -364,7 +406,7 @@ impl Default for BoxStyle {
             caption_side: CaptionSide::Top,
             font_size: 16.0,
             line_height: None,
-            font_families: Vec::new().into_boxed_slice(),
+            font_families: Vec::new().into(),
             generic_family: GenericFamily::Serif,
             font_weight: 400.0,
             font_style: FontStyle::Normal,
@@ -386,9 +428,7 @@ impl Default for BoxStyle {
             pointer_events_none: false,
             list_style_type: ListStyleType::Disc,
             list_style_inside: false,
-            transform: None,
-            transform_origin_pct: [0.5, 0.5],
-            content_text: None,
+            rare: None,
             line_clamp: None,
             break_before: BreakValue::Auto,
             break_after: BreakValue::Auto,
@@ -457,16 +497,56 @@ impl BoxStyle {
         self.flag(FLAG_HAS_PERSPECTIVE)
     }
 
-    /// Whether will-change hints at a stacking context or containing block.
+    /// Whether will-change hints at a fixed-position containing block.
     #[inline]
     pub fn has_will_change_cb(&self) -> bool {
         self.flag(FLAG_HAS_WILL_CHANGE_CB)
+    }
+
+    /// Whether will-change hints at a fixed-position containing block.
+    #[inline]
+    pub fn has_will_change_fixed_cb(&self) -> bool {
+        self.flag(FLAG_HAS_WILL_CHANGE_CB)
+    }
+
+    /// Whether will-change hints at a stacking context.
+    #[inline]
+    pub fn has_will_change_stacking(&self) -> bool {
+        self.flag(FLAG_HAS_WILL_CHANGE_STACKING)
     }
 
     /// Whether layout/paint containment creates a stacking context and CB.
     #[inline]
     pub fn has_contain_cb(&self) -> bool {
         self.flag(FLAG_HAS_CONTAIN_CB)
+    }
+
+    /// CSS transform matrix, if the element has one.
+    #[inline]
+    pub fn transform(&self) -> Option<[f32; 6]> {
+        self.rare.as_ref().and_then(|rare| rare.transform)
+    }
+
+    /// Transform origin as fractions of the border box.
+    #[inline]
+    pub fn transform_origin_pct(&self) -> [f32; 2] {
+        self.rare
+            .as_ref()
+            .map_or([0.5, 0.5], |rare| rare.transform_origin_pct)
+    }
+
+    /// Concatenated string content of a `content` property.
+    #[inline]
+    pub fn content_text(&self) -> Option<&str> {
+        self.rare
+            .as_ref()
+            .and_then(|rare| rare.content_text.as_deref())
+    }
+
+    /// Structured `content` pieces in declaration order.
+    #[inline]
+    pub fn content_pieces(&self) -> &[ContentPiece] {
+        self.rare.as_ref().map_or(&[], |rare| &rare.content_pieces)
     }
 
     /// Whether this box establishes a containing block for fixed descendants.
@@ -477,7 +557,7 @@ impl BoxStyle {
             || self.has_backdrop_filter()
             || self.has_perspective()
             || self.has_contain_cb()
-            || self.has_will_change_cb()
+            || self.has_will_change_fixed_cb()
     }
 
     /// Whether this box establishes a containing block for absolute descendants.
@@ -502,7 +582,7 @@ impl BoxStyle {
             || self.has_clip_path()
             || self.has_mask()
             || self.has_perspective()
-            || self.has_will_change_cb()
+            || self.has_will_change_stacking()
             || self.has_contain_cb()
     }
 
@@ -629,8 +709,11 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     if !matches!(box_style.perspective, Perspective::None) {
         flags |= FLAG_HAS_PERSPECTIVE;
     }
-    if will_change_cb(&box_style.will_change) {
+    if will_change_fixed_cb(&box_style.will_change) {
         flags |= FLAG_HAS_WILL_CHANGE_CB;
+    }
+    if will_change_stacking(&box_style.will_change) {
+        flags |= FLAG_HAS_WILL_CHANGE_STACKING;
     }
     if box_style.contain.contains(Contain::LAYOUT) || box_style.contain.contains(Contain::PAINT) {
         flags |= FLAG_HAS_CONTAIN_CB;
@@ -650,6 +733,20 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         origin_fraction(&transform_origin.horizontal),
         origin_fraction(&transform_origin.vertical),
     ];
+    let content_text = content_text(cv.get_content());
+    let content_pieces = content_pieces(cv.get_content());
+    let has_rare = transform.is_some()
+        || transform_origin_pct != [0.5, 0.5]
+        || content_text.is_some()
+        || !content_pieces.is_empty();
+    let rare = has_rare.then(|| {
+        Arc::new(RareBoxStyle {
+            transform,
+            transform_origin_pct,
+            content_text,
+            content_pieces,
+        })
+    });
 
     BoxStyle {
         display: display_mode(box_style.display),
@@ -736,9 +833,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         pointer_events_none: matches!(inherited_ui.pointer_events, PointerEvents::None),
         list_style_type: list_style_type(&list.list_style_type.0),
         list_style_inside: matches!(list.list_style_position, ListStylePosition::Inside),
-        transform,
-        transform_origin_pct,
-        content_text: content_text(cv.get_content()),
+        rare,
         line_clamp: line_clamp(&clamp),
         break_before: break_between(box_style.break_before),
         break_after: break_between(box_style.break_after),
@@ -746,22 +841,29 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     }
 }
 
-fn font_families(value: &FontFamily) -> (Box<[String]>, GenericFamily) {
+fn font_families(value: &FontFamily) -> (Arc<[FontFamilyEntry]>, GenericFamily) {
     let mut families = Vec::new();
     let mut generic = GenericFamily::Serif;
     let mut has_generic = false;
     for single in value.families.iter() {
         match single {
-            SingleFontFamily::FamilyName(name) => families.push(name.name.to_string()),
+            SingleFontFamily::FamilyName(name) => {
+                families.push(FontFamilyEntry::Named(Arc::from(name.name.to_string())));
+            }
             SingleFontFamily::Generic(g) => {
+                let mapped = generic_family(*g);
                 if !has_generic {
-                    generic = generic_family(*g);
+                    generic = mapped;
                     has_generic = true;
                 }
+                families.push(FontFamilyEntry::Generic(mapped));
             }
         }
     }
-    (families.into_boxed_slice(), generic)
+    if families.len() == 1 && families[0] == FontFamilyEntry::Generic(GenericFamily::Serif) {
+        families.clear();
+    }
+    (families.into(), generic)
 }
 
 fn generic_family(value: GenericFontFamily) -> GenericFamily {
@@ -856,15 +958,72 @@ fn content_text(value: &Content) -> Option<String> {
     Some(text)
 }
 
-fn will_change_cb(value: &WillChange) -> bool {
+fn content_pieces(value: &Content) -> Box<[ContentPiece]> {
+    let Content::Items(items) = value else {
+        return Box::new([]);
+    };
+    let end = items.alt_start.min(items.items.len());
+    let mut pieces = Vec::new();
+    for item in &items.items[..end] {
+        let piece = match item {
+            ContentItem::String(value) => ContentPiece::String(value.to_string()),
+            ContentItem::Counter(name, style) => ContentPiece::Counter {
+                name: name.0.to_string(),
+                style: counter_style_kind(style),
+            },
+            ContentItem::Counters(name, separator, style) => ContentPiece::Counters {
+                name: name.0.to_string(),
+                separator: separator.to_string(),
+                style: counter_style_kind(style),
+            },
+            ContentItem::OpenQuote => ContentPiece::OpenQuote,
+            ContentItem::CloseQuote => ContentPiece::CloseQuote,
+            ContentItem::NoOpenQuote => ContentPiece::NoOpenQuote,
+            ContentItem::NoCloseQuote => ContentPiece::NoCloseQuote,
+            _ => continue,
+        };
+        pieces.push(piece);
+    }
+    pieces.into_boxed_slice()
+}
+
+fn counter_style_kind(value: &CounterStyle) -> CounterStyleKind {
+    match value {
+        CounterStyle::None => CounterStyleKind::None,
+        CounterStyle::Name(name) => {
+            let name: &str = &name.0;
+            match name {
+                "decimal-leading-zero" => CounterStyleKind::DecimalLeadingZero,
+                "lower-roman" => CounterStyleKind::LowerRoman,
+                "upper-roman" => CounterStyleKind::UpperRoman,
+                "lower-alpha" | "lower-latin" => CounterStyleKind::LowerAlpha,
+                "upper-alpha" | "upper-latin" => CounterStyleKind::UpperAlpha,
+                "disc" => CounterStyleKind::Disc,
+                "circle" => CounterStyleKind::Circle,
+                "square" => CounterStyleKind::Square,
+                _ => CounterStyleKind::Decimal,
+            }
+        }
+        _ => CounterStyleKind::Decimal,
+    }
+}
+
+fn will_change_fixed_cb(value: &WillChange) -> bool {
     value.bits.intersects(
-        WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL
-            | WillChangeBits::TRANSFORM
+        WillChangeBits::TRANSFORM
             | WillChangeBits::PERSPECTIVE
-            | WillChangeBits::OPACITY
-            | WillChangeBits::CONTAIN
-            | WillChangeBits::BACKDROP_ROOT,
+            | WillChangeBits::FIXPOS_CB_NON_SVG
+            | WillChangeBits::CONTAIN,
     )
+}
+
+fn will_change_stacking(value: &WillChange) -> bool {
+    will_change_fixed_cb(value)
+        || value.bits.intersects(
+            WillChangeBits::OPACITY
+                | WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL
+                | WillChangeBits::BACKDROP_ROOT,
+        )
 }
 
 fn origin_fraction(lp: &LengthPercentage) -> f32 {
@@ -1276,8 +1435,7 @@ fn track_breadth(value: &TrackBreadth<LengthPercentage>) -> TrackSize {
         TrackBreadth::Breadth(lp) => match length_pct(lp) {
             LengthPct::Px(px) => TrackSize::Px(px),
             LengthPct::Percent(pct) => TrackSize::Percent(pct),
-            // TrackSize has no calc variant; keep its absolute part.
-            LengthPct::Calc { px, .. } => TrackSize::Px(px),
+            LengthPct::Calc { px, pct } => TrackSize::Calc { px, pct },
         },
         TrackBreadth::Flex(flex) => TrackSize::Fr(flex.0),
         TrackBreadth::Auto => TrackSize::Auto,
@@ -1408,7 +1566,7 @@ mod tests {
         assert_close(style.aspect_ratio.unwrap_or(0.0), 16.0 / 9.0);
         assert_eq!((style.z_index, style.order), (Some(7), 3));
         assert!(style.has_transform() && style.has_backdrop_filter());
-        assert_eq!(style.transform, Some([1.0, 0.0, 0.0, 1.0, 4.0, 0.0]));
+        assert_eq!(style.transform(), Some([1.0, 0.0, 0.0, 1.0, 4.0, 0.0]));
         assert_eq!(
             (style.flex_direction, style.flex_wrap),
             (FlexDirection::ColumnReverse, FlexWrap::Wrap)
@@ -1451,7 +1609,13 @@ mod tests {
              line-break: strict; visibility: hidden; pointer-events: none; \
              list-style-type: circle; list-style-position: inside;",
         );
-        assert_eq!(&*style.font_families, &["Custom".to_string()]);
+        assert_eq!(
+            &*style.font_families,
+            &[
+                FontFamilyEntry::Named(Arc::from("Custom")),
+                FontFamilyEntry::Generic(GenericFamily::Monospace),
+            ]
+        );
         assert_eq!(style.generic_family, GenericFamily::Monospace);
         assert_close(style.font_weight, 700.0);
         assert_eq!(style.font_style, FontStyle::Italic);
@@ -1495,8 +1659,74 @@ mod tests {
         assert!(style.has_perspective());
         assert!(style.has_will_change_cb());
         assert!(style.is_abs_cb() && style.is_fixed_cb());
-        assert_eq!(style.transform_origin_pct, [0.25, 0.75]);
-        assert_eq!(style.content_text.as_deref(), Some("hi"));
+        assert_eq!(style.transform_origin_pct(), [0.25, 0.75]);
+        assert_eq!(style.content_text(), Some("hi"));
+    }
+
+    #[test]
+    fn font_family_order_preserves_generic_before_named() {
+        let style = style_for("font-family: monospace, Arial, sans-serif;");
+        assert_eq!(
+            &*style.font_families,
+            &[
+                FontFamilyEntry::Generic(GenericFamily::Monospace),
+                FontFamilyEntry::Named(Arc::from("Arial")),
+                FontFamilyEntry::Generic(GenericFamily::SansSerif),
+            ]
+        );
+        assert_eq!(style.generic_family, GenericFamily::Monospace);
+    }
+
+    #[test]
+    fn will_change_opacity_is_stacking_but_not_fixed_cb() {
+        let opacity = style_for("will-change: opacity;");
+        assert!(opacity.has_will_change_stacking());
+        assert!(!opacity.has_will_change_fixed_cb());
+        assert!(!opacity.is_fixed_cb());
+        assert!(opacity.creates_stacking_context(false));
+        let transform = style_for("will-change: transform;");
+        assert!(transform.has_will_change_stacking());
+        assert!(transform.has_will_change_fixed_cb());
+        assert!(transform.is_fixed_cb());
+    }
+
+    #[test]
+    fn grid_track_calc_keeps_both_parts() {
+        let style = style_for("grid-template-columns: calc(10px + 25%);");
+        assert_eq!(
+            style.grid_template_columns,
+            GridTrackList::Tracks(vec![TrackSize::Calc {
+                px: 10.0,
+                pct: 0.25
+            }])
+        );
+    }
+
+    #[test]
+    fn content_pieces_extract_counters_and_strings() {
+        let style = style_for("content: \"a\" counter(item, upper-roman) \"b\";");
+        assert_eq!(
+            style.content_pieces(),
+            &[
+                ContentPiece::String("a".to_string()),
+                ContentPiece::Counter {
+                    name: "item".to_string(),
+                    style: CounterStyleKind::UpperRoman,
+                },
+                ContentPiece::String("b".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn box_style_rare_fields_clone_share_arc() {
+        let style = style_for("transform: translateX(2px); content: \"x\";");
+        let cloned = style.clone();
+        assert!(Arc::ptr_eq(
+            style.rare.as_ref().expect("rare"),
+            cloned.rare.as_ref().expect("rare")
+        ));
+        assert!(std::mem::size_of::<BoxStyle>() <= 672);
     }
 
     #[test]

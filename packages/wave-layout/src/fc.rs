@@ -15,11 +15,11 @@ pub mod table;
 use wave_dom::Document;
 use wave_text::TextContext;
 
-use crate::box_tree::{is_inline_level_box, BoxKind, BoxTree};
+use crate::box_tree::{is_inline_level_box, BoxKind, BoxTree, StyleId};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate};
-use crate::fragment::{FragmentInit, FragmentTree, LayoutCache};
+use crate::fragment::{FragmentInit, FragmentTree, LayoutCache, SubtreeFlags};
 use crate::geometry::{IntrinsicSizes, PhysicalRect, PhysicalSize};
-use crate::style_extract::{BoxStyle, OverflowMode, PositionKind};
+use crate::style_extract::{BoxStyle, DisplayMode, FloatSide, OverflowMode, PositionKind};
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 
 const MAX_FLEX_SCRATCH_DEPTH: usize = 16;
@@ -36,10 +36,13 @@ pub struct LayoutCtx<'a> {
     pub cache: &'a mut LayoutCache,
     pub prev_fragments: Option<&'a FragmentTree>,
     pub suppress_cache: bool,
+    pub cache_enabled: bool,
+    pub invalidate_descendant_cache: bool,
     pub cache_hits: u32,
     pub cache_misses: u32,
     pub oof_candidates: Vec<OofCandidate>,
     pub(crate) inline_scratch: Option<Box<inline::InlineScratch>>,
+    flag_scratch: Vec<FragmentId>,
     flex_scratch_pool: Vec<flex::FlexScratch>,
 }
 
@@ -60,10 +63,13 @@ impl<'a> LayoutCtx<'a> {
             cache,
             prev_fragments: None,
             suppress_cache: false,
+            cache_enabled: true,
+            invalidate_descendant_cache: false,
             cache_hits: 0,
             cache_misses: 0,
             oof_candidates: Vec::new(),
             inline_scratch: Some(Box::default()),
+            flag_scratch: Vec::new(),
             flex_scratch_pool: Vec::new(),
         }
     }
@@ -134,30 +140,30 @@ impl<'a> LayoutCtx<'a> {
         let Some(kind) = self.boxes.get(box_id).map(|b| b.kind) else {
             return self.alloc_empty_fragment(box_id);
         };
-        let exclusions_empty = exclusions.is_empty();
-        let cache_hash = space.constraint_hash();
+        let (node_id, style_id) = self
+            .boxes
+            .get(box_id)
+            .map_or((None, StyleId::default()), |b| (b.node_id, b.style_id));
+        let exclusions_before = exclusions.len();
+        let exclusions_empty = exclusions_before == 0;
+        let cache_hash = space.layout_cache_hash();
+        let style_changed =
+            self.cache_enabled && self.box_style_changed(box_id, node_id, style_id, cache_hash);
+        let invalidate_descendants = self.invalidate_descendant_cache || style_changed;
         let clean = exclusions_empty
+            && self.cache_enabled
             && !self.suppress_cache
-            && self
-                .boxes
-                .get(box_id)
-                .and_then(|b| b.node_id)
-                .is_some_and(|node| {
-                    self.doc.is_some_and(|doc| {
-                        !doc.is_layout_dirty(node) && !doc.has_dirty_layout_descendants(node)
-                    })
-                });
+            && !invalidate_descendants
+            && node_id.is_some_and(|node| {
+                self.doc.is_some_and(|doc| {
+                    !doc.is_layout_dirty(node) && !doc.has_dirty_layout_descendants(node)
+                })
+            });
         if clean {
-            if let Some(prev) = self.prev_fragments {
-                let cached = self
-                    .cache
-                    .lookup(box_id, cache_hash)
-                    .map(|(entry, _)| *entry);
-                if let Some(entry) = cached {
-                    if let Some(root) = self.try_reuse_cached(prev, entry, space) {
-                        return root;
-                    }
-                }
+            if let Some(root) = self.try_cache_hit(box_id, cache_hash, style_id, space) {
+                return root;
+            }
+            if self.prev_fragments.is_some() {
                 self.cache_misses += 1;
             }
         }
@@ -166,6 +172,8 @@ impl<'a> LayoutCtx<'a> {
             style.is_abs_cb() || b.parent.is_none()
         });
         let oof_mark = self.oof_candidates.len();
+        let prev_invalidate = self.invalidate_descendant_cache;
+        self.invalidate_descendant_cache = invalidate_descendants;
         let frag_id = match kind {
             BoxKind::Block
             | BoxKind::AnonymousBlock
@@ -177,13 +185,13 @@ impl<'a> LayoutCtx<'a> {
             | BoxKind::TableHeaderGroup
             | BoxKind::TableFooterGroup => {
                 if self.has_only_inline_children(box_id) {
-                    inline::layout_inline(self, box_id, space, exclusions)
+                    self.layout_inline_dispatch(box_id, space, exclusions)
                 } else {
                     block::layout_block(self, box_id, space, exclusions)
                 }
             }
             BoxKind::Inline | BoxKind::Text => {
-                inline::layout_inline(self, box_id, space, exclusions)
+                self.layout_inline_dispatch(box_id, space, exclusions)
             }
             BoxKind::Flex => flex::layout_flex(self, box_id, space),
             BoxKind::Grid => grid::layout_grid(self, box_id, space),
@@ -197,14 +205,16 @@ impl<'a> LayoutCtx<'a> {
             self.resolve_oof_for_cb(box_id, frag_id, oof_mark, space);
         }
         self.apply_style_flags(box_id, frag_id);
-        if !self.suppress_cache && exclusions_empty {
+        let added_uncontained_floats = exclusions.len() > exclusions_before;
+        if self.cache_enabled && !self.suppress_cache && exclusions_empty {
             let unresolved_oof = u32::from(self.oof_candidates.len() > oof_mark);
-            let flags = self.subtree_flags(frag_id)
-                | if unresolved_oof != 0 {
-                    CACHE_FLAG_UNRESOLVED_OOF
-                } else {
-                    0
-                };
+            let mut flags = self.subtree_flags(frag_id);
+            if added_uncontained_floats {
+                flags |= SubtreeFlags::CONTAINS_UNCONTAINED_FLOAT;
+            }
+            if unresolved_oof != 0 {
+                flags |= CACHE_FLAG_UNRESOLVED_OOF;
+            }
             let (width, height, content_width, content_height, first_baseline, last_baseline) =
                 self.fragments
                     .get(frag_id)
@@ -232,13 +242,75 @@ impl<'a> LayoutCtx<'a> {
                     min_content: 0.0,
                     max_content: 0.0,
                     flags,
+                    style_id: style_id.0,
                     prev_frag_id: Some(frag_id),
                     rare_idx: None,
                 },
                 None,
             );
         }
+        self.invalidate_descendant_cache = prev_invalidate;
         frag_id
+    }
+
+    fn try_cache_hit(
+        &mut self,
+        box_id: BoxId,
+        cache_hash: u64,
+        style_id: StyleId,
+        space: &ConstraintSpace,
+    ) -> Option<FragmentId> {
+        let prev = self.prev_fragments?;
+        let entry = self
+            .cache
+            .lookup(box_id, cache_hash)
+            .map(|(entry, _)| *entry)?;
+        if entry.style_id != style_id.0 {
+            return None;
+        }
+        self.try_reuse_cached(prev, entry, space)
+    }
+
+    fn box_style_changed(
+        &self,
+        box_id: BoxId,
+        node_id: Option<wave_dom::NodeId>,
+        style_id: StyleId,
+        cache_hash: u64,
+    ) -> bool {
+        if let (Some(node), Some(doc)) = (node_id, self.doc) {
+            let style_dirty = doc
+                .links(node)
+                .is_some_and(|links| links.flags & wave_dom::TreeLinks::NODE_STYLE_DIRTY != 0);
+            if style_dirty || doc.is_layout_dirty(node) {
+                return true;
+            }
+        }
+        self.cache
+            .lookup(box_id, cache_hash)
+            .is_some_and(|(entry, _)| entry.style_id != style_id.0)
+    }
+
+    fn layout_inline_dispatch(
+        &mut self,
+        box_id: BoxId,
+        space: &ConstraintSpace,
+        exclusions: &mut ExclusionSpace,
+    ) -> FragmentId {
+        let establishes = self
+            .boxes
+            .get(box_id)
+            .is_some_and(|node| inline_establishes_bfc(self.boxes.style_by_id(node.style_id)));
+        if establishes {
+            let mut local_exclusions = ExclusionSpace::new();
+            let mut local_space = space.clone();
+            local_space.bfc_inline_offset = 0.0;
+            local_space.fragmentainer_offset = 0.0;
+            local_space.is_new_bfc = true;
+            inline::layout_inline(self, box_id, &local_space, &mut local_exclusions)
+        } else {
+            inline::layout_inline(self, box_id, space, exclusions)
+        }
     }
 
     fn try_reuse_cached(
@@ -254,6 +326,9 @@ impl<'a> LayoutCtx<'a> {
             prev.get(prev_id).is_some()
                 && !evicted_in_band
                 && entry.flags & CACHE_FLAG_UNRESOLVED_OOF == 0
+                && entry.flags
+                    & (SubtreeFlags::CONTAINS_UNCONTAINED_FLOAT | SubtreeFlags::CONTAINS_STICKY)
+                    == 0
         });
         if !reuse {
             return None;
@@ -279,7 +354,7 @@ impl<'a> LayoutCtx<'a> {
         self.fragments
             .set_pointer_events_none(frag_id, style.pointer_events_none);
         self.fragments
-            .set_transform(frag_id, style.transform, style.transform_origin_pct);
+            .set_transform(frag_id, style.transform(), style.transform_origin_pct());
         let mut is_root_element = false;
         let mut is_body = false;
         if let (Some(node_id), Some(doc)) = (node.node_id, self.doc) {
@@ -301,25 +376,45 @@ impl<'a> LayoutCtx<'a> {
                 BoxKind::TableCell | BoxKind::Table | BoxKind::TableRow
             ),
         );
+        self.fragments
+            .set_fixed_position(frag_id, style.position == PositionKind::Fixed);
+        self.fragments
+            .set_inline_level(frag_id, is_inline_level_box(node.kind, style.display));
     }
 
-    fn subtree_flags(&self, root: FragmentId) -> u32 {
+    fn subtree_flags(&mut self, root: FragmentId) -> u32 {
         let mut flags = 0u32;
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
+        self.flag_scratch.clear();
+        self.flag_scratch.push(root);
+        while let Some(id) = self.flag_scratch.pop() {
             let Some(fragment) = self.fragments.get(id) else {
                 continue;
             };
-            match fragment.payload() {
+            let (payload, is_float, mut child) = (
+                fragment.payload(),
+                fragment.is_float(),
+                fragment.first_child,
+            );
+            match payload {
                 crate::fragment::FragmentPayload::EvictedInline { .. } => {
                     flags |= CACHE_FLAG_EVICTED;
                 }
                 crate::fragment::FragmentPayload::LineRange { .. } => {
                     flags |= CACHE_FLAG_SHAPED;
                 }
+                crate::fragment::FragmentPayload::Sticky(_) => {
+                    flags |= SubtreeFlags::CONTAINS_STICKY;
+                }
                 _ => {}
             }
-            stack.extend(self.fragments.children(id));
+            if is_float {
+                flags |= SubtreeFlags::CONTAINS_UNCONTAINED_FLOAT;
+            }
+            while let Some(child_id) = child {
+                let next = self.fragments.get(child_id).and_then(|f| f.next_sibling);
+                self.flag_scratch.push(child_id);
+                child = next;
+            }
         }
         flags
     }
@@ -473,4 +568,28 @@ impl<'a> LayoutCtx<'a> {
         }
         self.fragments.root()
     }
+}
+
+fn overflow_establishes_bfc(mode: OverflowMode) -> bool {
+    matches!(
+        mode,
+        OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto
+    )
+}
+
+fn inline_establishes_bfc(style: &BoxStyle) -> bool {
+    overflow_establishes_bfc(style.overflow_x)
+        || overflow_establishes_bfc(style.overflow_y)
+        || style.float != FloatSide::None
+        || style.has_contain_cb()
+        || matches!(
+            style.display,
+            DisplayMode::InlineBlock
+                | DisplayMode::FlowRoot
+                | DisplayMode::TableCell
+                | DisplayMode::Flex
+                | DisplayMode::InlineFlex
+                | DisplayMode::Grid
+                | DisplayMode::InlineGrid
+        )
 }
