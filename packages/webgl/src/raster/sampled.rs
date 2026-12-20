@@ -298,9 +298,16 @@ pub(super) fn write_sampled_quad_strip(
 
 impl<'a> Raster<'a> {
     /// Direct scanline blit for a 2-triangle axis-aligned affine `Sampled2D` opaque rect,
-    /// bypassing 32x32 tile load/store and per-quad tap recomputation.
+    /// bypassing 32x32 tile load/store and per-quad tap recomputation. Returns `true` when
+    /// the draw was handled (including an empty clip rect), `false` to fall back.
     #[inline(never)]
     pub(super) fn try_sampled_opaque_rect_blit(&mut self) -> bool {
+        /// Largest coordinate accepted before integer rounding makes the rect check inexact.
+        const MAX_RECT_COORD: f32 = 16_777_216.0;
+        const ZERO_GRAD_EPS: f32 = 1e-7;
+        const SAME_GRAD_EPS: f32 = 1e-6;
+        const SAME_CONST_EPS: f32 = 1e-5;
+
         let Some(TrivialFragment::Sampled2D {
             sampler_slot,
             uv_varying_slot,
@@ -321,8 +328,8 @@ impl<'a> Raster<'a> {
         for p in t0.pos.iter().chain(t1.pos.iter()) {
             if !p[0].is_finite()
                 || !p[1].is_finite()
-                || p[0].abs() > 16_777_216.0
-                || p[1].abs() > 16_777_216.0
+                || p[0].abs() > MAX_RECT_COORD
+                || p[1].abs() > MAX_RECT_COORD
             {
                 return false;
             }
@@ -364,6 +371,8 @@ impl<'a> Raster<'a> {
         let (Some(m0), Some(m1)) = (corner_mask(&t0.pos), corner_mask(&t1.pos)) else {
             return false;
         };
+        // Together the two corner triangles must cover all four rect corners over one shared
+        // diagonal, so their union is the full axis-aligned rect with no gap or overlap.
         let shared = m0 & m1;
         if (m0 | m1) != 0b1111 || (shared != 0b1001 && shared != 0b0110) {
             return false;
@@ -381,78 +390,70 @@ impl<'a> Raster<'a> {
             return true;
         }
         let width = self.target.width as usize;
-        if self.ctx.samplers.is_missing_2d(sampler_slot) {
-            let ok = match self.target.colors[0].as_mut() {
-                Some(ColorPlane::Rgba8(plane)) if !plane.srgb => {
-                    let row_bytes = width * 4;
-                    let x_byte = (x0 as usize) * 4;
-                    let span_px = (x1 - x0) as usize;
-                    let span_bytes = span_px * 4;
-                    for y in y0..y1 {
-                        let off = (y as usize) * row_bytes + x_byte;
-                        let Some(row) = plane.bytes.get_mut(off..off + span_bytes) else {
-                            return false;
-                        };
-                        for px in row.as_chunks_mut::<4>().0 {
-                            *px = [0, 0, 0, 255];
-                        }
-                    }
-                    true
-                }
-                _ => false,
+        let ok = if self.ctx.samplers.is_missing_2d(sampler_slot) {
+            let Some(ColorPlane::Rgba8(plane)) = self.target.colors[0].as_mut() else {
+                return false;
             };
-            if ok {
-                self.target.mark_color0_dirty(Rect {
-                    x: x0,
-                    y: y0,
-                    w: x1 - x0,
-                    h: y1 - y0,
-                });
+            if plane.srgb {
+                return false;
             }
-            return ok;
-        }
-        let s = uv_varying_slot as usize;
-        zless_tri(&mut self.zless, t0, x0, y0, x1, y1);
-        let u0_tri = vary_triple(self.vary, t0.vary_base, s);
-        let v0_tri = vary_triple(self.vary, t0.vary_base, s + 1);
-        let (gux0, guy0, guc0, gvx0, gvy0, gvc0) =
-            Self::affine_uv_grads(&self.zless, Lane4::splat_f32(t0.inv_inv_w), u0_tri, v0_tri);
-        zless_tri(&mut self.zless, t1, x0, y0, x1, y1);
-        let u1_tri = vary_triple(self.vary, t1.vary_base, s);
-        let v1_tri = vary_triple(self.vary, t1.vary_base, s + 1);
-        let (gux1, guy1, guc1, gvx1, gvy1, gvc1) =
-            Self::affine_uv_grads(&self.zless, Lane4::splat_f32(t1.inv_inv_w), u1_tri, v1_tri);
-        let lane0 = |v: Lane4| v.to_f32s()[0];
-        if lane0(guy0).abs() > 1e-7
-            || lane0(gvx0).abs() > 1e-7
-            || lane0(guy1).abs() > 1e-7
-            || lane0(gvx1).abs() > 1e-7
-            || (lane0(gux0) - lane0(gux1)).abs() > 1e-6
-            || (lane0(gvy0) - lane0(gvy1)).abs() > 1e-6
-            || (lane0(guc0) - lane0(guc1)).abs() > 1e-5
-            || (lane0(gvc0) - lane0(gvc1)).abs() > 1e-5
-        {
-            return false;
-        }
-        let Some(unit) = self.ctx.samplers.fast_2d_unit(sampler_slot) else {
-            return false;
-        };
-        let alpha_byte = if self.ctx.force_opaque_alpha { 0xFF } else { 0 };
-        let ok = match self.target.colors[0].as_mut() {
-            Some(ColorPlane::Rgba8(plane)) if !plane.srgb => unit.blit_axis_aligned_rgba8_rows(
-                &mut plane.bytes,
-                width,
-                x0,
-                y0,
-                x1,
-                y1,
-                gux0,
-                guc0,
-                gvy0,
-                gvc0,
-                alpha_byte,
-            ),
-            _ => false,
+            let row_bytes = width * 4;
+            let x_byte = (x0 as usize) * 4;
+            let span_bytes = (x1 - x0) as usize * 4;
+            for y in y0..y1 {
+                let off = (y as usize) * row_bytes + x_byte;
+                let Some(row) = plane.bytes.get_mut(off..off + span_bytes) else {
+                    return false;
+                };
+                for px in row.as_chunks_mut::<4>().0 {
+                    *px = [0, 0, 0, 255];
+                }
+            }
+            true
+        } else {
+            let s = uv_varying_slot as usize;
+            zless_tri(&mut self.zless, t0, x0, y0, x1, y1);
+            let u0_tri = vary_triple(self.vary, t0.vary_base, s);
+            let v0_tri = vary_triple(self.vary, t0.vary_base, s + 1);
+            let (gux0, guy0, guc0, gvx0, gvy0, gvc0) =
+                Self::affine_uv_grads(&self.zless, Lane4::splat_f32(t0.inv_inv_w), u0_tri, v0_tri);
+            zless_tri(&mut self.zless, t1, x0, y0, x1, y1);
+            let u1_tri = vary_triple(self.vary, t1.vary_base, s);
+            let v1_tri = vary_triple(self.vary, t1.vary_base, s + 1);
+            let (gux1, guy1, guc1, gvx1, gvy1, gvc1) =
+                Self::affine_uv_grads(&self.zless, Lane4::splat_f32(t1.inv_inv_w), u1_tri, v1_tri);
+            let lane0 = |v: Lane4| v.to_f32s()[0];
+            if lane0(guy0).abs() > ZERO_GRAD_EPS
+                || lane0(gvx0).abs() > ZERO_GRAD_EPS
+                || lane0(guy1).abs() > ZERO_GRAD_EPS
+                || lane0(gvx1).abs() > ZERO_GRAD_EPS
+                || (lane0(gux0) - lane0(gux1)).abs() > SAME_GRAD_EPS
+                || (lane0(gvy0) - lane0(gvy1)).abs() > SAME_GRAD_EPS
+                || (lane0(guc0) - lane0(guc1)).abs() > SAME_CONST_EPS
+                || (lane0(gvc0) - lane0(gvc1)).abs() > SAME_CONST_EPS
+            {
+                return false;
+            }
+            let Some(unit) = self.ctx.samplers.fast_2d_unit(sampler_slot) else {
+                return false;
+            };
+            let alpha_byte = if self.ctx.force_opaque_alpha { 0xFF } else { 0 };
+            match self.target.colors[0].as_mut() {
+                Some(ColorPlane::Rgba8(plane)) if !plane.srgb => unit.blit_axis_aligned_rgba8_rows(
+                    &mut plane.bytes,
+                    width,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    gux0,
+                    guc0,
+                    gvy0,
+                    gvc0,
+                    alpha_byte,
+                ),
+                _ => false,
+            }
         };
         if ok {
             self.target.mark_color0_dirty(Rect {

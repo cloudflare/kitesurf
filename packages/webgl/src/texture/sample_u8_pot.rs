@@ -2050,8 +2050,9 @@ impl Fast2DUnit<'_> {
 
     /// Direct scanline blit for an axis-aligned affine POT bilinear rect (`guy == 0, gvx == 0`),
     /// precomputing X taps once per span and writing directly into `dst` (RGBA8, `dst_stride` px).
+    /// `alpha_byte` replaces the output alpha channel (0 or 255).
     #[allow(clippy::too_many_arguments)]
-    pub fn blit_axis_aligned_rgba8_rows(
+    pub(crate) fn blit_axis_aligned_rgba8_rows(
         &self,
         dst: &mut [u8],
         dst_stride: usize,
@@ -2092,83 +2093,34 @@ impl Fast2DUnit<'_> {
             let alpha_mask = i32x4_shl(i32x4_splat(alpha_byte as i32), 24);
             let x_size = Lane4::splat_f32((xb + 1) as f32);
             let y_size = Lane4::splat_f32((yb + 1) as f32);
+            macro_rules! blit {
+                ($xr:literal, $yr:literal) => {
+                    blit_axis_aligned_pot_impl::<$xr, $yr>(
+                        self.pixels,
+                        xb,
+                        yb,
+                        w_shift,
+                        x_size,
+                        y_size,
+                        dst,
+                        dst_stride,
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        gux,
+                        guc,
+                        gvy,
+                        gvc,
+                        alpha_mask,
+                    )
+                };
+            }
             match (xr, yr) {
-                (true, true) => blit_axis_aligned_pot_impl::<true, true>(
-                    self.pixels,
-                    xb,
-                    yb,
-                    w_shift,
-                    x_size,
-                    y_size,
-                    dst,
-                    dst_stride,
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    gux,
-                    guc,
-                    gvy,
-                    gvc,
-                    alpha_mask,
-                ),
-                (true, false) => blit_axis_aligned_pot_impl::<true, false>(
-                    self.pixels,
-                    xb,
-                    yb,
-                    w_shift,
-                    x_size,
-                    y_size,
-                    dst,
-                    dst_stride,
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    gux,
-                    guc,
-                    gvy,
-                    gvc,
-                    alpha_mask,
-                ),
-                (false, true) => blit_axis_aligned_pot_impl::<false, true>(
-                    self.pixels,
-                    xb,
-                    yb,
-                    w_shift,
-                    x_size,
-                    y_size,
-                    dst,
-                    dst_stride,
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    gux,
-                    guc,
-                    gvy,
-                    gvc,
-                    alpha_mask,
-                ),
-                (false, false) => blit_axis_aligned_pot_impl::<false, false>(
-                    self.pixels,
-                    xb,
-                    yb,
-                    w_shift,
-                    x_size,
-                    y_size,
-                    dst,
-                    dst_stride,
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    gux,
-                    guc,
-                    gvy,
-                    gvc,
-                    alpha_mask,
-                ),
+                (true, true) => blit!(true, true),
+                (true, false) => blit!(true, false),
+                (false, true) => blit!(false, true),
+                (false, false) => blit!(false, false),
             }
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -2233,7 +2185,7 @@ fn blit_axis_aligned_pot_impl<const XR: bool, const YR: bool>(
     let x_byte = (x0 as usize) * 4;
     let span_bytes = span_w * 4;
     let tex_mask = tex_w - 1;
-    let mut prev_key = u64::MAX;
+    let mut prev_key: Option<(usize, usize, u32)> = None;
     let mut prev_off = 0usize;
     for y in y0..y1 {
         let v = gvy.mul_add(Lane4::splat_f32(y as f32 + 0.5), gvc);
@@ -2242,13 +2194,12 @@ fn blit_axis_aligned_pot_impl<const XR: bool, const YR: bool>(
         };
         let sy0 = tap_lane::<0>(ty0);
         let sy1 = tap_lane::<0>(ty1);
-        let wy_s = i32x4_extract_lane::<0>(wy) as u32;
-        let row_key = (sy0 as u64) | ((sy1 as u64) << 20) | ((wy_s as u64) << 40);
+        let row_key = (sy0, sy1, i32x4_extract_lane::<0>(wy) as u32);
         let dst_off = (y as usize) * row_bytes + x_byte;
         if dst_off + span_bytes > dst.len() {
             return false;
         }
-        if row_key == prev_key {
+        if prev_key == Some(row_key) {
             dst.copy_within(prev_off..prev_off + span_bytes, dst_off);
             continue;
         }
@@ -2292,7 +2243,7 @@ fn blit_axis_aligned_pot_impl<const XR: bool, const YR: bool>(
             dst_slot[0..8].copy_from_slice(&lo);
             dst_slot[8..16].copy_from_slice(&hi);
         }
-        prev_key = row_key;
+        prev_key = Some(row_key);
         prev_off = dst_off;
     }
     true
