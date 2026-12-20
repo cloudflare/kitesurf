@@ -111,7 +111,7 @@ impl<'a> Compiler<'a> {
             return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
         };
         self.compile_expr_to(object, base + 1)?;
-        let slot = self.ic_slot(atom);
+        let slot = self.reusable_ic_slot(atom);
         let has_spread = arg_ids
             .iter()
             .any(|id| matches!(self.arena.expr(*id).kind, ExprKind::Spread { .. }));
@@ -138,6 +138,9 @@ impl<'a> Compiler<'a> {
                 self.compile_expr_to(inner, reg)?;
             } else {
                 self.compile_expr_to(arg, reg)?;
+                if has_spread {
+                    self.wrap_spread_argument(reg, span);
+                }
             }
         }
         if has_spread {
@@ -224,7 +227,7 @@ impl<'a> Compiler<'a> {
             self.compile_expr_to(object, base + 1)?;
             match property {
                 MemberProp::Ident(atom) => {
-                    if let Some(slot) = self.ic_slot(atom) {
+                    if let Some(slot) = self.reusable_ic_slot(atom) {
                         self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, cspan);
                     } else {
                         let inner = self.temp_mark();
@@ -257,6 +260,7 @@ impl<'a> Compiler<'a> {
                 self.compile_expr_to(inner, reg)?;
             } else {
                 self.compile_expr_to(arg, reg)?;
+                self.wrap_spread_argument(reg, span);
             }
         }
         let payload = (base + 2) as u32 | ((argc as u32) << 8);
@@ -310,12 +314,16 @@ impl<'a> Compiler<'a> {
         let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len() as u16;
         let mark = self.temp_mark();
-        let base = self.alloc_temps(argc.max(1), span)?;
-        for (index, &arg) in arg_ids.iter().enumerate() {
-            self.compile_expr_to(arg, base + index as u8)?;
+        if self.args_have_spread(args) {
+            self.emit_super_spread_call(dst, args, span)?;
+        } else {
+            let base = self.alloc_temps(argc.max(1), span)?;
+            for (index, &arg) in arg_ids.iter().enumerate() {
+                self.compile_expr_to(arg, base + index as u8)?;
+            }
+            let payload = base as u32 | ((argc as u32) << 8);
+            self.emit_ext(ExtOp::SuperConstruct, dst as u16, payload, span);
         }
-        let payload = base as u32 | ((argc as u32) << 8);
-        self.emit_ext(ExtOp::SuperConstruct, dst as u16, payload, span);
         if self.ctx().flags & ChunkFlags::DERIVED_CTOR != 0
             && !self.pending_instance_fields.is_empty()
         {
@@ -385,10 +393,14 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         self.compile_expr_to(callee, base)?;
         for (index, &arg) in args.iter().enumerate() {
+            let reg = base + 1 + index as u8;
             if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {
-                self.compile_expr_to(inner, base + 1 + index as u8)?;
+                self.compile_expr_to(inner, reg)?;
             } else {
-                self.compile_expr_to(arg, base + 1 + index as u8)?;
+                self.compile_expr_to(arg, reg)?;
+                if has_spread {
+                    self.wrap_spread_argument(reg, span);
+                }
             }
         }
         if has_spread {
@@ -493,6 +505,9 @@ impl<'a> Compiler<'a> {
         let body_stmts = arena.stmt_items(body_range);
         self.push_func(Some(parent), strict, is_arrow, name);
         self.ctx_mut().source_span = span;
+        if !body_stmts.is_empty() || !expr_body.is_none() {
+            self.reserve_shared_ic_slots();
+        }
         let mut flags = extra_flags;
         if strict {
             flags |= ChunkFlags::STRICT;
@@ -814,6 +829,9 @@ impl<'a> Compiler<'a> {
         let strict_flag = strict || program.strict;
         self.push_func(None, strict_flag, false, name);
         self.ctx_mut().source_span = Span::new(0, u32::MAX);
+        if !program.statements().is_empty() {
+            self.reserve_shared_ic_slots();
+        }
         let mut flags = 0u16;
         if strict_flag {
             flags |= ChunkFlags::STRICT;

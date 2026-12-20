@@ -4,6 +4,7 @@
 
 //! Call, array literal, and destination-reuse lowering helpers.
 
+use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, MAX_LOCAL_REG};
 use crate::error::{ErrorKind, Span};
@@ -12,7 +13,106 @@ use crate::parser::ast::*;
 
 use super::expr_has_effects;
 
+/// Leaves slots for destructuring and class emitters, whose IC lookups have no uncached fallback.
+const OWNED_IC_SLOT_LIMIT: usize = 192;
+
 impl<'a> Compiler<'a> {
+    pub(crate) fn args_have_spread(&self, args: Range) -> bool {
+        self.arena
+            .expr_items(args)
+            .iter()
+            .any(|&id| matches!(self.arena.expr(id).kind, ExprKind::Spread { .. }))
+    }
+
+    /// Reuses an existing inline cache slot for `atom` before allocating another.
+    pub(crate) fn reusable_ic_slot(&mut self, atom: Atom) -> Option<u8> {
+        if let Some(idx) = self.ctx().ics.iter().position(|ic| ic.atom == atom) {
+            return Some(idx as u8);
+        }
+        if self.ctx().ics.len() >= OWNED_IC_SLOT_LIMIT {
+            return None;
+        }
+        self.ic_slot(atom)
+    }
+
+    /// Reserves the atoms pattern and class emitters look up without a fallback.
+    pub(crate) fn reserve_shared_ic_slots(&mut self) {
+        for name in [
+            "iterator",
+            "next",
+            "done",
+            "value",
+            "return",
+            "defineProperty",
+        ] {
+            let atom = self.atoms.intern(name);
+            let _ = self.ic_slot(atom);
+        }
+    }
+
+    /// Wraps a non-spread call argument so spread flattening keeps it as one value.
+    pub(crate) fn wrap_spread_argument(&mut self, reg: u8, span: Span) {
+        let payload = u32::from(reg) | (1u32 << 8);
+        self.emit_ext(ExtOp::NewArray, u16::from(reg), payload, span);
+    }
+
+    pub(crate) fn emit_super_spread_call(
+        &mut self,
+        dst: u8,
+        args: Range,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let arg_ids = self.arena.expr_items(args);
+        let argc = arg_ids.len() as u16;
+        let flat = self.alloc_temp(span)?;
+        let arg_base = self.alloc_temps(argc, span)?;
+        for (index, &arg) in arg_ids.iter().enumerate() {
+            let reg = arg_base + index as u8;
+            if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {
+                self.compile_expr_to(inner, reg)?;
+            } else {
+                self.compile_expr_to(arg, reg)?;
+                self.wrap_spread_argument(reg, span);
+            }
+        }
+        let payload = u32::from(arg_base) | ((u32::from(argc)) << 8);
+        self.emit_ext(ExtOp::NewArrayWithSpread, u16::from(flat), payload, span);
+        let length_atom = self.atoms.intern("length");
+        let len = self.alloc_temp(span)?;
+        let key = self.alloc_temp(span)?;
+        self.emit_atom_key_const(length_atom, key, span)?;
+        self.emit_abc(Opcode::GetElem, len, flat, key, span);
+        let index_reg = self.alloc_temp(span)?;
+        let cond = self.alloc_temp(span)?;
+        let used = usize::from(self.ctx().locals_next + self.ctx().temp_live);
+        let max_args = usize::from(MAX_LOCAL_REG).saturating_sub(used);
+        if max_args == 0 {
+            return Err(JsError::new(
+                ErrorKind::InternalError,
+                "register pressure exceeds 255 registers",
+            ));
+        }
+        let win = self.alloc_temps(max_args as u16, span)?;
+        for offset in 0..max_args {
+            self.emit_number(index_reg, offset as f64, span)?;
+            let reg = (usize::from(win) + offset) as u8;
+            self.emit_abc(Opcode::GetElem, reg, flat, index_reg, span);
+        }
+        let done = self.new_label();
+        for count in 0..=max_args {
+            let next = self.new_label();
+            self.emit_number(index_reg, count as f64, span)?;
+            self.emit_abc(Opcode::StrictEq, cond, len, index_reg, span);
+            self.emit_jmp_if_false_label(cond, next, span);
+            let payload = u32::from(win) | ((count as u32) << 8);
+            self.emit_ext(ExtOp::SuperConstruct, dst as u16, payload, span);
+            self.emit_jmp_label(done, span);
+            self.bind_label(next);
+        }
+        self.bind_label(done);
+        Ok(())
+    }
+
     pub(super) fn chain_needs_optional(&self, expr: ExprId) -> bool {
         let mut id = expr;
         loop {
@@ -47,10 +147,6 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let arena = self.arena;
         let items = arena.array_elems(elems);
-        let used = usize::from(self.ctx().locals_next + self.ctx().temp_live);
-        if used + items.len() <= usize::from(MAX_LOCAL_REG) {
-            return self.emit_array_literal(dst, elems, span);
-        }
         let has_spread = items.iter().any(|elem| {
             matches!(
                 elem,
@@ -59,10 +155,13 @@ impl<'a> Compiler<'a> {
             )
         });
         if has_spread {
-            self.emit_spread_array_chunked(dst, items, span)
-        } else {
-            self.emit_array_chunked(dst, items, span)
+            return self.emit_spread_array_chunked(dst, items, span);
         }
+        let used = usize::from(self.ctx().locals_next + self.ctx().temp_live);
+        if used + items.len() <= usize::from(MAX_LOCAL_REG) {
+            return self.emit_array_literal(dst, elems, span);
+        }
+        self.emit_array_chunked(dst, items, span)
     }
 
     fn emit_empty_array(&mut self, dst: u8, span: Span) -> Result<(), JsError> {
@@ -181,7 +280,7 @@ impl<'a> Compiler<'a> {
         self.emit_ext(ExtOp::NewArrayWithSpread, u16::from(chunk), payload, span);
         let length = self.alloc_temp(span)?;
         let length_atom = self.atoms.intern("length");
-        if let Some(slot) = self.ic_slot(length_atom) {
+        if let Some(slot) = self.reusable_ic_slot(length_atom) {
             self.emit_abc(Opcode::GetPropIc, length, chunk, slot, span);
         } else {
             let key = self.alloc_temp(span)?;
@@ -363,6 +462,81 @@ mod tests {
         assert_eq!(
             eval_fresh("null?.x.y").expect("optional chain"),
             "undefined"
+        );
+    }
+
+    #[test]
+    fn computed_method_call_spread_preserves_receiver() {
+        let source = "const o = { a: 7, f(x, y) { return this.a + ':' + x + ':' + y } }; \
+                      const k = 'f'; o[k](...[2, 3])";
+        assert_eq!(
+            eval_fresh(source).expect("computed method spread call"),
+            "7:2:3"
+        );
+        let source = "const o = { a: 7, f(x, y) { return this.a + ':' + x + ':' + y } }; \
+                      const k = 'f'; o[k](...[2], 3)";
+        assert_eq!(
+            eval_fresh(source).expect("computed method spread trailing"),
+            "7:2:3"
+        );
+    }
+
+    #[test]
+    fn new_spread_call_keeps_trailing_argument() {
+        let source = "function C(a, b, c) { this.r = a + ':' + b + ':' + c } \
+                      const args = [1, 2]; new C(...args, 3).r";
+        assert_eq!(
+            eval_fresh(source).expect("new spread trailing argument"),
+            "1:2:3"
+        );
+    }
+
+    #[test]
+    fn spread_call_keeps_non_spread_arguments_intact() {
+        let source = "function f(...a) { return a.join('|') } \
+                      const xs = [1, 2]; f(xs, ...xs, 'ab', [3])";
+        assert_eq!(
+            eval_fresh(source).expect("spread call non-spread arguments"),
+            "1,2|1|2|ab|3"
+        );
+        let source = "const xs = [1, 2]; [...xs, 'ab', [3]].join('|')";
+        assert_eq!(
+            eval_fresh(source).expect("spread array non-spread elements"),
+            "1|2|ab|3"
+        );
+    }
+
+    #[test]
+    fn super_call_forwards_spread_and_trailing_arguments() {
+        let source = "class A { constructor(...a) { this.a = a } } \
+                      class B extends A { constructor(...a) { super(...a, 'tail') } } \
+                      new B(1, 2).a.join('|')";
+        assert_eq!(
+            eval_fresh(source).expect("super spread trailing argument"),
+            "1|2|tail"
+        );
+    }
+
+    #[test]
+    fn large_functions_fall_back_after_inline_cache_cap() {
+        let mut source = String::from("function probe(o) { let sum = 0; let skip = o?.q;");
+        for index in 0..300 {
+            source.push_str(&format!("o.p{index} = {index}; sum += o.p{index};"));
+        }
+        source.push_str("const { p0 } = o; return sum + ':' + p0; } probe({});");
+        assert_eq!(
+            eval_fresh(&source).expect("large property function"),
+            "44850:0"
+        );
+
+        let mut source = String::from("function probe(o) { let sum = 0; let skip = o?.q;");
+        for index in 0..300 {
+            source.push_str(&format!("sum += o.p{index};"));
+        }
+        source.push_str("const { fresh } = o; return sum + ':' + fresh; } probe({});");
+        assert_eq!(
+            eval_fresh(&source).expect("large read-only property function"),
+            "NaN:undefined"
         );
     }
 }

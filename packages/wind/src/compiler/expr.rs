@@ -283,6 +283,7 @@ impl<'a> Compiler<'a> {
                     optional: false,
                 } = self.arena.expr(*callee).kind
                     && !matches!(self.arena.expr(object).kind, ExprKind::Super)
+                    && !self.args_have_spread(*args)
                 {
                     self.emit_computed_method_call(dst, object, key_expr, *args, span)
                 } else {
@@ -714,7 +715,7 @@ impl<'a> Compiler<'a> {
                         dst
                     }
                 };
-                if let Some(slot) = self.ic_slot(atom) {
+                if let Some(slot) = self.reusable_ic_slot(atom) {
                     self.emit_abc(Opcode::GetPropIc, dst, obj, slot, span);
                     return Ok(());
                 }
