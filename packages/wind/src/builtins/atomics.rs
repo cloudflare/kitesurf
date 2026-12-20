@@ -24,6 +24,40 @@ use crate::vm::{NativeFnPtr, Vm, get_property};
 /// Flag bit marking a SharedArrayBuffer, mirroring `typed_array/view.rs`.
 const AB_SHARED_FLAG: u16 = 1 << 9;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+const WAIT_HELPER_GLOBAL: &str = "__ks_atomics_wait_helpers";
+const WAIT_HELPER_PRELUDE: &str = r#"(function() {
+  var waiters = [];
+  function settle(waiter, outcome) {
+    if (waiter.done) { return false; }
+    waiter.done = true;
+    waiter.resolve(outcome);
+    return true;
+  }
+  return {
+    create: function(buffer, index, timeout) {
+      var cap = Promise.withResolvers();
+      var waiter = { buffer: buffer, index: index, done: false, resolve: cap.resolve };
+      waiters.push(waiter);
+      if (timeout !== Infinity) {
+        queueMicrotask(function() { settle(waiter, "timed-out"); });
+      }
+      return cap.promise;
+    },
+    notify: function(buffer, index, count) {
+      var woken = 0;
+      for (var i = 0; i < waiters.length && woken < count; i++) {
+        var waiter = waiters[i];
+        if (!waiter.done && waiter.buffer === buffer && waiter.index === index) {
+          if (settle(waiter, "ok")) { woken++; }
+        }
+      }
+      if (woken > 0) {
+        waiters = waiters.filter(function(waiter) { return !waiter.done; });
+      }
+      return woken;
+    }
+  };
+})()"#;
 
 struct BuiltinHost;
 impl HostHooks<Vm> for BuiltinHost {}
@@ -417,17 +451,58 @@ fn atomics_is_lock_free(
     Ok(if locked { TRUE } else { FALSE })
 }
 
-fn wait_outcome(vm: &mut Vm, args: &[Value]) -> R<&'static str> {
+struct WaitParams {
+    target: Target,
+    index: usize,
+    equal: bool,
+    timeout: f64,
+}
+
+fn prepare_wait(vm: &mut Vm, args: &[Value]) -> R<WaitParams> {
     let target = validate_target(vm, arg(args, 0), true)?;
     require_shared(&target)?;
     let index = access_index(vm, &target, arg(args, 1))?;
     let expected = value_bits(vm, target.kind, arg(args, 2))?;
-    let _timeout = to_num(vm, arg(args, 3))?;
-    let old = read_raw(vm, &target, index)?;
-    Ok(if old == expected {
-        "timed-out"
+    let timeout_number = to_num(vm, arg(args, 3))?;
+    let timeout = if timeout_number.is_nan() {
+        f64::INFINITY
     } else {
-        "not-equal"
+        timeout_number.max(0.0)
+    };
+    let old = read_raw(vm, &target, index)?;
+    Ok(WaitParams {
+        target,
+        index,
+        equal: old == expected,
+        timeout,
+    })
+}
+
+fn call_wait_helper(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    method: &str,
+    args: &[Value],
+) -> R<Value> {
+    with_roots(vm, |vm| {
+        for &value in args {
+            vm.root_temp(value);
+        }
+        let helper_atom = vm.atoms.intern(WAIT_HELPER_GLOBAL);
+        let helper = vm
+            .global_binding(helper_atom)
+            .map_or(Value::UNDEFINED, |binding| binding.value);
+        let method_atom = vm.atoms.intern(method);
+        let function = get_property(vm, host, helper, method_atom)?;
+        if !is_callable(vm, function) {
+            return Err(err(
+                ErrorKind::InternalError,
+                "Atomics wait helper is missing",
+            ));
+        }
+        vm.root_temp(helper);
+        vm.root_temp(function);
+        vm.call_value(function, helper, args, host)
     })
 }
 
@@ -437,12 +512,19 @@ fn atomics_wait(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let outcome = wait_outcome(vm, args)?;
+    let wait = prepare_wait(vm, args)?;
+    let outcome = if wait.equal { "timed-out" } else { "not-equal" };
     Ok(sval(vm, outcome))
 }
 
-fn wait_async_result(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, outcome: &str) -> R<Value> {
+fn wait_async_result(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    is_async: bool,
+    value: Value,
+) -> R<Value> {
     with_roots(vm, |vm| {
+        vm.root_temp(value);
         let id = fresh_object(
             vm,
             ObjectKind::Ordinary,
@@ -452,9 +534,13 @@ fn wait_async_result(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, outcome: &str) -
         );
         let object = Value::from_object(id);
         vm.root_temp(object);
-        set_prop(vm, host, object, "async", FALSE);
-        let value = sval(vm, outcome);
-        vm.root_temp(value);
+        set_prop(
+            vm,
+            host,
+            object,
+            "async",
+            if is_async { TRUE } else { FALSE },
+        );
         set_prop(vm, host, object, "value", value);
         Ok(object)
     })
@@ -466,24 +552,46 @@ fn atomics_wait_async(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let outcome = wait_outcome(vm, args)?;
-    wait_async_result(vm, host, outcome)
+    let wait = prepare_wait(vm, args)?;
+    if !wait.equal {
+        let value = sval(vm, "not-equal");
+        return wait_async_result(vm, host, false, value);
+    }
+    if wait.timeout == 0.0 {
+        let value = sval(vm, "timed-out");
+        return wait_async_result(vm, host, false, value);
+    }
+    let buffer = Value::from_object(wait.target.buffer);
+    let index = Value::from_number(wait.index as f64);
+    let timeout = Value::from_number(wait.timeout);
+    let promise = call_wait_helper(vm, host, "create", &[buffer, index, timeout])?;
+    wait_async_result(vm, host, true, promise)
+}
+
+fn notify_count(vm: &mut Vm, value: Value) -> R<f64> {
+    if value.is_undefined() {
+        return Ok(f64::INFINITY);
+    }
+    let number = to_num(vm, value)?;
+    Ok(number_ops::to_integer_or_infinity(number).max(0.0))
 }
 
 fn atomics_notify(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
     let target = validate_target(vm, arg(args, 0), true)?;
-    let _index = access_index(vm, &target, arg(args, 1))?;
-    let count = arg(args, 2);
-    if !count.is_undefined() {
-        let number = to_num(vm, count)?;
-        let _ = number_ops::to_integer_or_infinity(number);
+    let index = access_index(vm, &target, arg(args, 1))?;
+    let count = notify_count(vm, arg(args, 2))?;
+    if !target.shared {
+        return Ok(Value::from_i32(0));
     }
-    Ok(Value::from_i32(0))
+    let buffer = Value::from_object(target.buffer);
+    let index = Value::from_number(index as f64);
+    let count = Value::from_number(count);
+    call_wait_helper(vm, host, "notify", &[buffer, index, count])
 }
 
 fn atomics_pause(
@@ -573,6 +681,10 @@ pub(crate) fn install_atomics_builtins(vm: &mut Vm) {
         for (name, func, length) in methods {
             add_method(vm, &mut host, value, name, func, length);
         }
+        let helper = vm.eval_source(WAIT_HELPER_PRELUDE, &mut host)?;
+        vm.root_temp(helper);
+        let helper_atom = vm.atoms.intern(WAIT_HELPER_GLOBAL);
+        vm.declare_global(helper_atom, helper, true);
         Ok(())
     });
 }
@@ -794,5 +906,50 @@ mod tests {
             ],
             ErrorKind::RangeError,
         );
+    }
+
+    #[test]
+    fn atomics_wait_async_promises_and_notify_counts() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let setup = r#"
+            var i32a = new Int32Array(new SharedArrayBuffer(8));
+            var big = new BigInt64Array(new SharedArrayBuffer(8));
+            var outcomes = [];
+            var first = Atomics.waitAsync(i32a, 0, 0);
+            var second = Atomics.waitAsync(i32a, 0, 0);
+            first.value.then(function(value) { outcomes.push("i32:" + value); });
+            second.value.then(function(value) { outcomes.push("i32b:" + value); });
+            var bigWait = Atomics.waitAsync(big, 0, 0n);
+            bigWait.value.then(function(value) { outcomes.push("big:" + value); });
+            [first.async, second.async, bigWait.async].join(",");
+        "#;
+        assert_eq!(engine.eval_script(setup).expect("setup"), "true,true,true");
+        assert_eq!(
+            engine
+                .eval_script("Atomics.notify(i32a, 0, 1)")
+                .expect("one"),
+            "1"
+        );
+        assert_eq!(
+            engine.eval_script("Atomics.notify(i32a, 0)").expect("rest"),
+            "1"
+        );
+        assert_eq!(
+            engine.eval_script("Atomics.notify(big, 0)").expect("big"),
+            "1"
+        );
+        assert_eq!(
+            engine
+                .eval_script("outcomes.sort().join(',')")
+                .expect("outcomes"),
+            "big:ok,i32:ok,i32b:ok"
+        );
+        engine
+            .eval_script(
+                "var timed = null; \
+                 Atomics.waitAsync(i32a, 0, 0, 10).value.then(function(value) { timed = value; });",
+            )
+            .expect("timer");
+        assert_eq!(engine.eval_script("timed").expect("timed"), "timed-out");
     }
 }
