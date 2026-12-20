@@ -20,10 +20,10 @@
 resolver = "2"
 members = [
   "packages/core",
-  "packages/ks-dom",
-  "packages/ks-layout",
-  "packages/ks-paint",
-  "packages/ks-text",
+  "packages/wave-dom",
+  "packages/wave-layout",
+  "packages/wave-paint",
+  "packages/wave-text",
   "packages/renderer-core",
   "packages/scene-host-wasm",
   "scripts/wasm-bindgen",

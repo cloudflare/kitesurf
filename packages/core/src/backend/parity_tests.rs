@@ -3,11 +3,11 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Differential parity, KSC0 v19 decoder round-trip, and head-to-head benchmarks
-//! comparing `engine-ks` (`ks-*`) against `engine-blitz` (`DomHandle`).
+//! comparing `engine-wave` (`wave-*`) against `engine-blitz` (`DomHandle`).
 
 use std::time::Instant;
 
-use super::KsEngineState;
+use super::WaveEngineState;
 use crate::paint::scene_decode::{
     decode as decode_ksc0, DecodedBoxShadow, DecodedCap, DecodedFillRule, DecodedJoin,
     DecodedMaskMode, DecodedPaint, DecodedPathEl, DecodedTransform, ScenePart, SceneVisitor,
@@ -120,7 +120,7 @@ fn assert_rect_close(label: &str, ks: (f32, f32, f32, f32), blitz: (f32, f32, f3
 }
 
 fn compare_selector_rect(html: &str, selector: &str, tol: f32) {
-    let mut ks = KsEngineState::from_html(html, "https://example.test/", 800.0, 600.0);
+    let mut ks = WaveEngineState::from_html(html, "https://example.test/", 800.0, 600.0);
     ks.resolve_layout();
     let ks_id = ks
         .query_selector(selector)
@@ -137,7 +137,7 @@ fn compare_selector_rect(html: &str, selector: &str, tol: f32) {
 }
 
 #[test]
-fn ks_paint_ksc0_v19_decodes_cleanly_in_core_scene_decoder() {
+fn wave_paint_ksc0_v19_decodes_cleanly_in_core_scene_decoder() {
     let html = r#"<!doctype html><html><head><style>
         body { margin: 0; background: #ffffff; }
         .card { width: 240px; height: 90px; background: #1e90ff; border: 3px solid #112233;
@@ -146,7 +146,7 @@ fn ks_paint_ksc0_v19_decodes_cleanly_in_core_scene_decoder() {
     </style></head><body>
         <div class="card"><span class="label">Hello KSC0 v19</span></div>
     </body></html>"#;
-    let mut ks = KsEngineState::from_html(html, "https://example.test/", 800.0, 600.0);
+    let mut ks = WaveEngineState::from_html(html, "https://example.test/", 800.0, 600.0);
     ks.resolve_layout();
     let bytes = ks.render_ksc0_scene(true);
 
@@ -163,10 +163,10 @@ fn ks_paint_ksc0_v19_decodes_cleanly_in_core_scene_decoder() {
 
 #[test]
 fn ks_sink_all_ops_decode_cleanly_in_core_scene_decoder() {
-    use ks_dom::NodeId;
-    use ks_layout::geometry::PhysicalRect;
-    use ks_paint::ksc0_sink::Ksc0Sink;
-    use ks_paint::{
+    use wave_dom::NodeId;
+    use wave_layout::geometry::PhysicalRect;
+    use wave_paint::ksc0_sink::Ksc0Sink;
+    use wave_paint::{
         BlendModeKind, BoxShadowParams, ClipShape, FilterOp, GradientStop, PaintGlyph,
         PaintGlyphRun, PaintPartKind, PaintSink, Rgba8,
     };
@@ -315,7 +315,7 @@ fn parity_display_none_and_contents() {
         #inner { width: 180px; height: 45px; }
     </style></head><body><div id="gone"></div><div id="wrap"><div id="inner"></div></div></body></html>"#;
     compare_selector_rect(html, "#inner", 0.5);
-    let mut ks = KsEngineState::from_html(html, "https://example.test/", 800.0, 600.0);
+    let mut ks = WaveEngineState::from_html(html, "https://example.test/", 800.0, 600.0);
     ks.resolve_layout();
     let gone = ks.query_selector("#gone").unwrap().unwrap();
     assert!(ks.bounding_rect(gone).is_none());
@@ -337,14 +337,14 @@ fn parity_nested_flex_child_not_double_translated() {
 #[test]
 fn security_deep_dom_and_giant_grid_repeat_stay_bounded() {
     let deep = format!("{}{}", "<div>".repeat(1200), "</div>".repeat(1200));
-    let mut ks = KsEngineState::from_html(&deep, "https://sec.test/", 800.0, 600.0);
+    let mut ks = WaveEngineState::from_html(&deep, "https://sec.test/", 800.0, 600.0);
     ks.resolve_layout();
 
     let decl = "1px ".repeat(200);
     let grid = format!(
         "<style>.g{{display:grid;grid-template-columns:repeat(10000,{decl})}}</style><div class=g><div></div></div>"
     );
-    let mut ks_grid = KsEngineState::from_html(&grid, "https://sec.test/", 800.0, 600.0);
+    let mut ks_grid = WaveEngineState::from_html(&grid, "https://sec.test/", 800.0, 600.0);
     ks_grid.resolve_layout();
 }
 
@@ -355,11 +355,11 @@ fn viewport_resize_recomputes_media_queries() {
         #m { width: 200px; height: 40px; }
         @media (max-width: 500px) { #m { width: 100px; } }
     </style></head><body><div id="m"></div></body></html>"#;
-    let mut ks = KsEngineState::from_html(html, "https://vp.test/", 800.0, 600.0);
+    let mut ks = WaveEngineState::from_html(html, "https://vp.test/", 800.0, 600.0);
     ks.resolve_layout();
     let m = ks.query_selector("#m").unwrap().unwrap();
     assert!((ks.bounding_rect(m).unwrap().2 - 200.0).abs() < 0.5);
-    ks.dom.set_viewport(ks_dom::Viewport {
+    ks.dom.set_viewport(wave_dom::Viewport {
         width: 400.0,
         height: 600.0,
         hidpi_scale: 1.0,
@@ -386,7 +386,7 @@ fn security_tiny_crafted_woff1_rejected_before_alloc() {
     woff.extend_from_slice(&0xFFFF_FFF0u32.to_be_bytes());
     woff.extend_from_slice(&0u32.to_be_bytes());
     woff.push(0);
-    let mut reg = ks_text::fonts::FontRegistry::new();
+    let mut reg = wave_text::fonts::FontRegistry::new();
     assert!(reg
         .register_font_bytes(woff, Some("x"), Vec::new())
         .is_err());
@@ -482,7 +482,7 @@ fn build_text_page(paragraphs: usize) -> String {
 }
 
 #[test]
-#[ignore = "head-to-head release benchmark: run with --release --features engine-ks -- --ignored --nocapture"]
+#[ignore = "head-to-head release benchmark: run with --release --features engine-wave -- --ignored --nocapture"]
 fn ks_vs_blitz_bench() {
     let block_html = build_block_page(200);
     let flex_html = build_flex_page(100);
@@ -493,7 +493,7 @@ fn ks_vs_blitz_bench() {
         (
             "dom.parse (200 el)",
             median_us(25, || {
-                let _ = KsEngineState::from_html(&block_html, "https://b.test/", 800.0, 600.0);
+                let _ = WaveEngineState::from_html(&block_html, "https://b.test/", 800.0, 600.0);
             }),
             median_us(25, || {
                 let _ = DomHandle::new(&block_html, "https://b.test/");
@@ -502,7 +502,8 @@ fn ks_vs_blitz_bench() {
         (
             "parse+style+layout block (200 el)",
             median_us(20, || {
-                let mut ks = KsEngineState::from_html(&block_html, "https://b.test/", 800.0, 600.0);
+                let mut ks =
+                    WaveEngineState::from_html(&block_html, "https://b.test/", 800.0, 600.0);
                 ks.resolve_layout();
             }),
             median_us(20, || {
@@ -513,7 +514,8 @@ fn ks_vs_blitz_bench() {
         (
             "parse+style+layout flex (100 items)",
             median_us(20, || {
-                let mut ks = KsEngineState::from_html(&flex_html, "https://b.test/", 800.0, 600.0);
+                let mut ks =
+                    WaveEngineState::from_html(&flex_html, "https://b.test/", 800.0, 600.0);
                 ks.resolve_layout();
             }),
             median_us(20, || {
@@ -524,7 +526,8 @@ fn ks_vs_blitz_bench() {
         (
             "parse+style+layout grid (100 cells)",
             median_us(20, || {
-                let mut ks = KsEngineState::from_html(&grid_html, "https://b.test/", 800.0, 600.0);
+                let mut ks =
+                    WaveEngineState::from_html(&grid_html, "https://b.test/", 800.0, 600.0);
                 ks.resolve_layout();
             }),
             median_us(20, || {
@@ -535,7 +538,8 @@ fn ks_vs_blitz_bench() {
         (
             "parse+style+layout text (40 paras)",
             median_us(15, || {
-                let mut ks = KsEngineState::from_html(&text_html, "https://b.test/", 800.0, 600.0);
+                let mut ks =
+                    WaveEngineState::from_html(&text_html, "https://b.test/", 800.0, 600.0);
                 ks.resolve_layout();
             }),
             median_us(15, || {
@@ -544,7 +548,7 @@ fn ks_vs_blitz_bench() {
             }),
         ),
         {
-            let mut ks = KsEngineState::from_html(&block_html, "https://b.test/", 800.0, 600.0);
+            let mut ks = WaveEngineState::from_html(&block_html, "https://b.test/", 800.0, 600.0);
             ks.resolve_layout();
             let blitz = DomHandle::new(&block_html, "https://b.test/");
             blitz.resolve_layout();
@@ -561,7 +565,7 @@ fn ks_vs_blitz_bench() {
             )
         },
         {
-            let mut ks = KsEngineState::from_html(&block_html, "https://b.test/", 800.0, 600.0);
+            let mut ks = WaveEngineState::from_html(&block_html, "https://b.test/", 800.0, 600.0);
             ks.resolve_layout();
             let blitz = DomHandle::new(&block_html, "https://b.test/");
             blitz.resolve_layout();
@@ -591,7 +595,7 @@ fn ks_vs_blitz_bench() {
 }
 
 #[test]
-#[ignore = "real-page comparison: run with --release --features engine-ks real_pages_compare -- --ignored --nocapture"]
+#[ignore = "real-page comparison: run with --release --features engine-wave real_pages_compare -- --ignored --nocapture"]
 fn real_pages_compare() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let pages: Vec<(&str, std::path::PathBuf)> = vec![
@@ -640,7 +644,7 @@ fn real_pages_compare() {
             continue;
         };
         let t0 = Instant::now();
-        let mut ks = KsEngineState::from_html(&html, "https://real.test/", 800.0, 600.0);
+        let mut ks = WaveEngineState::from_html(&html, "https://real.test/", 800.0, 600.0);
         ks.resolve_layout();
         let ks_scene = ks.render_ksc0_scene(false);
         let ks_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -729,7 +733,7 @@ fn whatwg_html_spec_torture() {
     if mode == "both" || mode == "ks" {
         let t0 = Instant::now();
         let mut ks =
-            KsEngineState::from_html(&html, "https://html.spec.whatwg.org/", 1280.0, 800.0);
+            WaveEngineState::from_html(&html, "https://html.spec.whatwg.org/", 1280.0, 800.0);
         let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let nodes = ks.dom.live_node_count();
 

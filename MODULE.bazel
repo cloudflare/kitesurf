@@ -178,10 +178,10 @@ cargo_workspaces.workspace(
     lockfile = "//:Cargo.lock",
     members = {
         "packages/core": "//packages/core:Cargo.toml",
-        "packages/ks-dom": "//packages/ks-dom:Cargo.toml",
-        "packages/ks-layout": "//packages/ks-layout:Cargo.toml",
-        "packages/ks-paint": "//packages/ks-paint:Cargo.toml",
-        "packages/ks-text": "//packages/ks-text:Cargo.toml",
+        "packages/wave-dom": "//packages/wave-dom:Cargo.toml",
+        "packages/wave-layout": "//packages/wave-layout:Cargo.toml",
+        "packages/wave-paint": "//packages/wave-paint:Cargo.toml",
+        "packages/wave-text": "//packages/wave-text:Cargo.toml",
     },
 )
 cargo_workspaces.workspace(

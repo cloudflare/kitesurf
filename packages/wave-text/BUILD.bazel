@@ -1,0 +1,56 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:executors.bzl", "RUST")
+load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
+
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//:__pkg__"],
+)
+
+_DEPS = [
+    "@crates//:fontique",
+    "@crates//:harfrust",
+    "@crates//:icu_properties",
+    "@crates//:icu_segmenter",
+    "@crates//:linebender_resource_handle",
+    "@crates//:rustc-hash",
+    "@crates//:skrifa",
+    "@crates//:smallvec",
+    "@crates//:unicode-bidi",
+    "@crates//:unicode-segmentation",
+    "@crates//:wuff",
+]
+
+rust_library(
+    name = "wave_text",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "wave_text",
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    visibility = ["//visibility:public"],
+    deps = _DEPS,
+)
+
+rust_test(
+    name = "wave_text_test",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "wave_text",
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    exec_properties = RUST,
+    deps = _DEPS,
+)
+
+rust_nesting_test(
+    name = "nesting_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_comments_test(
+    name = "comments_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_lint_tests(
+    targets = ["wave_text", "wave_text_test"],
+)

@@ -1,0 +1,17 @@
+[package]
+name = "wave-layout"
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+app_units = "0.7"
+wave-dom = { path = "../wave-dom" }
+wave-text = { path = "../wave-text" }
+markup5ever = "0.40"
+rustc-hash = "2"
+smallvec = { workspace = true }
+stylo = { version = "0.25", default-features = false, features = ["servo"] }
+
+[lints]
+workspace = true
