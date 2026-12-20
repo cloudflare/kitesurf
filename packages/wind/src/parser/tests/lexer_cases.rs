@@ -295,7 +295,7 @@ fn swar_and_long_scanner_boundaries() {
 
 #[test]
 fn long_string_with_non_ascii_and_ls_ps() {
-    parse_err("'abcdabcdabcdabcdabcdabcdabcdabcd\u{2028}'");
+    parse_ok("'abcdabcdabcdabcdabcdabcdabcdabcd\u{2028}'");
     parse_err("'abcdabcdabcdabcdabcdabcdabcdabcd\n'");
     parse_ok("'abcdabcdabcdabcdabcdabcdabcdabcdé'");
     let (program, id) = string_units("'abcdefghijklmnopqrstuvwxyz0123456789é'");

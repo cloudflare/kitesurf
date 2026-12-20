@@ -435,14 +435,11 @@ impl<'a> Lexer<'a> {
             }
             b'-' => {
                 cfg!(feature = "annex-b")
-                    && (had_line_term || pos == 0)
                     && bytes.get(pos + 1) == Some(&b'-')
                     && bytes.get(pos..pos + 3) == Some(b"-->")
+                    && (had_line_term || self.first_line_trivia_only(pos))
             }
-            b'#' => {
-                (pos == 0 || (pos == 3 && bytes.starts_with(&[0xEF, 0xBB, 0xBF])))
-                    && bytes.get(pos + 1) == Some(&b'!')
-            }
+            b'#' => pos == 0 && bytes.get(pos + 1) == Some(&b'!'),
             _ => b >= 0x80,
         }
     }
@@ -488,15 +485,13 @@ impl<'a> Lexer<'a> {
                     pos = scan_line_comment(bytes, pos + 4);
                 }
                 b'-' if cfg!(feature = "annex-b")
-                    && (*had_line_term || pos == 0)
                     && bytes.get(pos + 1) == Some(&b'-')
-                    && bytes.get(pos..pos + 3) == Some(b"-->") =>
+                    && bytes.get(pos..pos + 3) == Some(b"-->")
+                    && (*had_line_term || self.first_line_trivia_only(pos)) =>
                 {
                     pos = scan_line_comment(bytes, pos + 3);
                 }
-                b'#' if (pos == 0 || (pos == 3 && bytes.starts_with(&[0xEF, 0xBB, 0xBF])))
-                    && bytes.get(pos + 1) == Some(&b'!') =>
-                {
+                b'#' if pos == 0 && bytes.get(pos + 1) == Some(&b'!') => {
                     pos = scan_line_comment(bytes, pos + 2);
                     *had_line_term = false;
                 }
@@ -513,6 +508,40 @@ impl<'a> Lexer<'a> {
         }
         self.pos = pos as u32;
         Ok(())
+    }
+
+    /// True when `source[..end]` holds only whitespace and line-free block comments.
+    fn first_line_trivia_only(&self, end: usize) -> bool {
+        let bytes = &self.bytes[..end];
+        let mut pos = 0usize;
+        while pos < end {
+            let b = bytes[pos];
+            if matches!(b, b' ' | b'\t' | 0x0B | 0x0C) {
+                pos += 1;
+                continue;
+            }
+            if b == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+                let body_start = pos + 2;
+                let Some(rel) = memmem::find(&bytes[body_start..], b"*/") else {
+                    return false;
+                };
+                if swar::has_line_terminator(&bytes[body_start..body_start + rel]) {
+                    return false;
+                }
+                pos = body_start + rel + 2;
+                continue;
+            }
+            if b >= 0x80 {
+                let ch = self.source[pos..].chars().next().unwrap_or('\0');
+                if !is_whitespace_char(ch) {
+                    return false;
+                }
+                pos += ch.len_utf8();
+                continue;
+            }
+            return false;
+        }
+        true
     }
 
     fn skip_block_comment(&mut self, had_line_term: &mut bool) -> Result<(), JsError> {
@@ -773,4 +802,51 @@ pub(crate) fn is_whitespace_char(ch: char) -> bool {
         '\t' | '\u{000B}' | '\u{000C}' | ' ' | '\u{00A0}' | '\u{FEFF}' | '\u{1680}' | '\u{2000}'
             ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Lexer, TokenKind};
+    use crate::atom::AtomTable;
+    use crate::parser::parse_script;
+
+    fn parses(source: &str) -> bool {
+        parse_script(source, &mut AtomTable::new(), false).is_ok()
+    }
+
+    #[test]
+    fn html_close_comment_on_first_line_after_leading_trivia() {
+        assert!(parses("   --> hidden\n1"));
+        assert!(parses("/*a*/ /*b*/--> hidden\n1"));
+        assert!(!parses(";--> not a comment"));
+        assert!(!parses("x=1; /*a*/--> not a comment"));
+    }
+
+    #[test]
+    fn hashbang_requires_source_start() {
+        let mut lexer = Lexer::new("#! comment\n1");
+        let token = lexer.next_token().ok().expect("hashbang at offset zero");
+        assert_eq!(
+            token.kind,
+            TokenKind::Number {
+                value: 1.0,
+                legacy_octal: false,
+            }
+        );
+        assert!(!parses("\u{FEFF}#! comment\n1"));
+        assert!(!parses(" #! comment\n1"));
+    }
+
+    #[test]
+    fn strings_allow_unicode_line_separators() {
+        for source in [
+            "\"a\u{2028}b\"",
+            "'abcdefghijklmnopqrstuvwxyz0123456789\u{2028}\u{2029}'",
+        ] {
+            let mut lexer = Lexer::new(source);
+            let token = lexer.next_token().ok().expect("string should lex");
+            assert_eq!(token.kind, TokenKind::String);
+        }
+        assert!(!parses("\"a\nb\""));
+    }
 }

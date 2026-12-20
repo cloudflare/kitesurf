@@ -8,7 +8,7 @@ use memchr::{memchr2, memchr3};
 use smallvec::SmallVec;
 
 use super::ident::{hex_val, parse_unicode_escape_cp};
-use super::swar::{find_ls_ps, swar_string_stop_len, swar_template_stop_len};
+use super::swar::{swar_string_stop_len, swar_template_stop_len};
 use super::{is_line_terminator_char, Lexer, Token, TokenKind};
 use crate::parser::PError as JsError;
 use crate::error::Span;
@@ -39,7 +39,7 @@ fn push_char(out: &mut SmallVec<[u16; 32]>, ch: char) {
     }
 }
 
-/// Lexes a single- or double-quoted string literal token.
+/// Lexes a single- or double-quoted string literal token. Raw U+2028/U+2029 are allowed.
 pub(super) fn lex_string(lexer: &mut Lexer, start: usize) -> Result<TokenKind, JsError> {
     let quote = lexer.bytes[start];
     let mut pos = start + 1;
@@ -73,12 +73,6 @@ pub(super) fn lex_string(lexer: &mut Lexer, start: usize) -> Result<TokenKind, J
         }
         if b >= 0x80 {
             let ch = char_at(lexer.source, pos);
-            if is_line_terminator_char(ch) {
-                return Err(JsError::syntax(
-                    "Unterminated string literal",
-                    Span::new(pos as u32, (pos + ch.len_utf8()) as u32),
-                ));
-            }
             pos += ch.len_utf8();
         }
     }
@@ -89,17 +83,8 @@ fn find_string_stop_long(rest: &[u8], quote: u8) -> usize {
         Some(i) => i,
         None => rest.len(),
     };
-    let slice = &rest[..idx];
-    if let Some(nl) = memchr2(b'\n', b'\r', slice) {
+    if let Some(nl) = memchr2(b'\n', b'\r', &rest[..idx]) {
         return nl;
-    }
-    if let Some(ls) = find_ls_ps(slice) {
-        return ls;
-    }
-    if let Some(&b) = rest.get(idx)
-        && b >= 0x80
-    {
-        return idx;
     }
     idx
 }
