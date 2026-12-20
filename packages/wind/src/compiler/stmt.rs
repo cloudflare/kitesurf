@@ -256,11 +256,42 @@ impl<'a> Compiler<'a> {
         for decl in arena.declarators(decls) {
             let (pat, init) = (decl.pat, decl.init);
             if init.is_none() {
+                if kind == VarKind::Let {
+                    self.emit_uninitialized_let(pat)?;
+                }
                 continue;
             }
             self.emit_decl_init(pat, init, kind, span)?;
         }
         Ok(())
+    }
+
+    fn emit_uninitialized_let(&mut self, pat: PatId) -> Result<(), JsError> {
+        let mut names = NameList::new();
+        pattern_names(self.arena, pat, &mut names);
+        for &(atom, name_span) in &names {
+            let declared = self
+                .local_binding(atom)
+                .is_some_and(|binding| binding.kind == BindingKind::Let);
+            if !declared {
+                continue;
+            }
+            self.store_undefined_binding(atom, name_span)?;
+        }
+        Ok(())
+    }
+
+    fn store_undefined_binding(&mut self, atom: Atom, span: Span) -> Result<(), JsError> {
+        if let Resolved::Local { reg, .. } = self.resolve_name(atom)? {
+            self.emit_undefined(reg, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let tmp = self.alloc_temp(span)?;
+        self.emit_undefined(tmp, span);
+        let result = self.store_ident_or_binding(atom, tmp, span);
+        self.free_temps(mark);
+        result
     }
 
     fn emit_decl_init(
