@@ -360,147 +360,11 @@ pub(crate) fn iter_next_register(
     Ok(())
 }
 
-pub(crate) fn collect_window_values(vm: &Vm, base: usize, start: u8, count: u8) -> Vec<Value> {
-    let mut values = Vec::with_capacity(usize::from(count));
-    for offset in 0..usize::from(count) {
-        let index = usize::from(start).saturating_add(offset);
-        let value = vm
-            .regs
-            .get(base + index)
-            .copied()
-            .unwrap_or(Value::UNDEFINED);
-        values.push(value);
-    }
-    values
-}
-
-fn flatten_array(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    id: ObjectId,
-    out: &mut Vec<Value>,
-) -> Result<(), JsError> {
-    let header = vm.heap.header(id);
-    let length = property::array_length(vm, id);
-    for index in 0..length {
-        let key = Value::from_i32(index as i32);
-        if let Some(elements) = header.elements
-            && let Some(element) = vm.heap.elements.get_elem(elements, index)
-            && element.is_empty()
-        {
-            out.push(Value::UNDEFINED);
-            continue;
-        }
-        out.push(property::get_element(vm, host, value, key)?);
-    }
-    Ok(())
-}
-
-fn flatten_string(vm: &mut Vm, id: StringId, out: &mut Vec<Value>) {
-    let length = vm.heap.strings.len(id);
-    let mut cursor = 0;
-    while cursor < length {
-        let (value, next_cursor) = string_step(vm, id, cursor);
-        out.push(value);
-        cursor = next_cursor;
-    }
-}
-
-fn flatten_iterator(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    iterator: Value,
-    next: Value,
-    out: &mut Vec<Value>,
-) -> Result<(), JsError> {
-    loop {
-        let (item, done) = protocol_step(vm, host, iterator, next)?;
-        if done {
-            return Ok(());
-        }
-        out.push(item);
-    }
-}
-
-pub(crate) fn flatten_values(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    values: Vec<Value>,
-) -> Result<Vec<Value>, JsError> {
-    let mut out = Vec::new();
-    for value in values {
-        if let Some(id) = value.as_string() {
-            flatten_string(vm, id, &mut out);
-            continue;
-        }
-        if let Some(id) = value.as_object() {
-            if vm.heap.header(id).kind == ObjectKind::Array {
-                flatten_array(vm, host, value, id, &mut out)?;
-                continue;
-            }
-            if let Some((iterator, next)) = iterator_pair(vm, host, value)? {
-                flatten_iterator(vm, host, iterator, next, &mut out)?;
-                continue;
-            }
-        }
-        out.push(value);
-    }
-    Ok(out)
-}
-
-pub(crate) fn spread_arguments(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    base: usize,
-    start: u8,
-    count: u8,
-) -> Result<Vec<Value>, JsError> {
-    let values = collect_window_values(vm, base, start, count);
-    flatten_values(vm, host, values)
-}
-
-pub(crate) fn array_from_values(vm: &mut Vm, values: &[Value]) -> Value {
-    let mut kind = ElementsKind::Empty;
-    for (index, &value) in values.iter().enumerate() {
-        kind.set(index as u32, value);
-    }
-    let mut header = ObjHeader::new(ObjectKind::Array);
-    header.shape = ShapeId::DENSE_ARRAY;
-    header.proto = vm.intrinsics.array_proto;
-    let base_roots = vm.enter_roots();
-    let object = vm.heap.alloc_object(SlabClass::Class0, header);
-    vm.root_temp(Value::from_object(object));
-    let elements = if values.is_empty() {
-        vm.heap.alloc_elements(ElementsKind::Empty)
-    } else {
-        vm.heap.alloc_elements(kind)
-    };
-    let mut patched = vm.heap.header(object);
-    patched.elements = Some(elements);
-    vm.heap.set_header(object, &patched);
-    vm.exit_roots(base_roots);
-    Value::from_object(object)
-}
-
-pub(crate) fn template_concat_values(vm: &mut Vm, values: Vec<Value>) -> Result<Value, JsError> {
-    let mut result: Option<StringId> = None;
-    for value in values {
-        let text = ops::to_string_value(vm, value)?;
-        let Some(id) = text.as_string() else {
-            return Err(JsError::new(
-                ErrorKind::TypeError,
-                "string conversion failed",
-            ));
-        };
-        result = Some(match result {
-            Some(left) => vm.heap.strings.rope(left, id),
-            None => id,
-        });
-    }
-    let value = result.map_or(Value::from_string(StringId::EMPTY), Value::from_string);
-    Ok(value)
-}
+#[path = "iter_gen.rs"]
+mod iter_gen;
+pub(crate) use iter_gen::{
+    array_from_values, collect_window_values, spread_arguments, template_concat_values,
+};
 
 #[rustfmt::skip] mod gen_impl {
 use super::*;
@@ -510,6 +374,7 @@ const META_CLOSURE: usize = 0; const META_ARGC: usize = 1; const META_PC: usize 
 const META_YIELDED: usize = 4; const META_DELEGATE: usize = 5; const META_NEXT: usize = 6; const META_YIELDSTAR: usize = 7; const META_INITIAL: usize = 8;
 const HIDDEN_ASYNC_PROTO: &str = "__ks_async_gen_proto"; const HIDDEN_ASYNC_WRAP: &str = "__ks_async_gen_wrap";
 const HIDDEN_TRY_CALL: &str = "__ks_try_call"; const HIDDEN_TRY_GET: &str = "__ks_try_get";
+const HIDDEN_ASYNC_RETURN_SENTINEL: &str = "__ks_async_return_sentinel";
 #[derive(Clone, Copy)]
 struct GenMeta { pc: u32, reg: u8, yielded: Value, delegate: Value, next: Value, yieldstar: bool, initial: bool }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -569,20 +434,11 @@ fn create_generator(vm: &mut Vm, closure: ObjectId, argc: u16, meta: GenMeta, st
     vm.exit_roots(base); Ok(value)
 }
 
-/// Creates a suspended-start generator object without running its body.
-pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, this: Value, args: &[Value], argc: u16) -> Result<Value, JsError> {
-    let header = vm.heap.header(closure);
-    let chunk = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).ok_or_else(|| JsError::new(ErrorKind::InternalError, "closure has no chunk"))?;
-    let max_regs = chunk_max_regs(vm, chunk).max(args.len() + 1);
-    let mut regs = vec![Value::UNDEFINED; max_regs];
-    regs[0] = this;
-    for (index, &arg) in args.iter().enumerate() { regs[index + 1] = arg; }
-    let meta = GenMeta { pc: 0, reg: 0, yielded: Value::UNDEFINED, delegate: Value::UNDEFINED, next: Value::UNDEFINED, yieldstar: false, initial: false };
-    if !chunk_is_async(vm, chunk) {
-        let proto = generator_object_proto(vm, host, closure)?;
-        return create_generator(vm, closure, argc, meta, GeneratorState::SuspendedStart, &regs, proto);
-    }
-    let sync_proto = hidden_global(vm, GENERATOR_PROTO_GLOBAL).and_then(Value::as_object);
+fn patch_generator_proto(vm: &mut Vm, gen_id: ObjectId, proto: Option<ObjectId>) {
+    let mut header = vm.heap.header(gen_id); header.proto = proto.or(vm.intrinsics.object_proto);
+    vm.heap.set_header(gen_id, &header); vm.heap.shapes.bump_proto_for_object(gen_id);
+}
+fn wrap_async_generator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, generator_value: Value) -> Result<Value, JsError> {
     let mut wrapper_proto = hidden_global(vm, HIDDEN_ASYNC_PROTO).and_then(Value::as_object);
     if let Ok(v) = property::get_property(vm, host, Value::from_object(closure), vm.atom_prototype) && let Some(proto_id) = v.as_object() {
         if let Some(shared) = wrapper_proto { let mut h = vm.heap.header(proto_id);
@@ -590,13 +446,66 @@ pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<V
         }
         wrapper_proto = Some(proto_id);
     }
-    let generator_value = create_generator(vm, closure, argc, meta, GeneratorState::SuspendedStart, &regs, sync_proto)?;
     let base = vm.enter_roots(); vm.root_temp(generator_value);
     let Some(helper) = hidden_global(vm, HIDDEN_ASYNC_WRAP) else { vm.exit_roots(base); return Err(JsError::new(ErrorKind::InternalError, "async generator helper missing")); };
     vm.root_temp(helper);
     let proto_value = wrapper_proto.map_or(Value::UNDEFINED, Value::from_object); vm.root_temp(proto_value);
     let result = vm.call_value(helper, Value::UNDEFINED, &[generator_value, proto_value], host);
     vm.exit_roots(base); result
+}
+fn create_generator_for_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, argc: u16, meta: GenMeta, state: GeneratorState, regs: &[Value]) -> Result<Value, JsError> {
+    let header = vm.heap.header(closure);
+    let async_gen = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).is_some_and(|chunk| chunk_is_async(vm, chunk));
+    if async_gen {
+        let sync_proto = hidden_global(vm, GENERATOR_PROTO_GLOBAL).and_then(Value::as_object);
+        let generator_value = create_generator(vm, closure, argc, meta, state, regs, sync_proto)?;
+        return wrap_async_generator(vm, host, closure, generator_value);
+    }
+    let proto = generator_object_proto(vm, host, closure)?;
+    create_generator(vm, closure, argc, meta, state, regs, proto)
+}
+fn empty_meta(pc: u32) -> GenMeta { GenMeta { pc, reg: 0, yielded: Value::UNDEFINED, delegate: Value::UNDEFINED, next: Value::UNDEFINED, yieldstar: false, initial: false } }
+
+/// Creates a suspended-start generator object after evaluating its parameter prologue.
+pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, this: Value, args: &[Value], argc: u16) -> Result<Value, JsError> {
+    let header = vm.heap.header(closure);
+    let chunk = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).ok_or_else(|| JsError::new(ErrorKind::InternalError, "closure has no chunk"))?;
+    let max_regs = chunk_max_regs(vm, chunk).max(args.len() + 1);
+    let mut regs = vec![Value::UNDEFINED; max_regs];
+    regs[0] = this;
+    for (index, &arg) in args.iter().enumerate() { regs[index + 1] = arg; }
+    let async_gen = chunk_is_async(vm, chunk);
+    let (prologue_end, code_len) = {
+        let body = vm.chunks.get(chunk).and_then(|e| e.as_resident()).ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator chunk is not resident"))?;
+        (super::iter_gen::prologue_end_pc(body), body.code.len())
+    };
+    let base = vm.enter_roots();
+    vm.root_temp(Value::from_object(closure)); vm.root_temp(this);
+    for &arg in args { vm.root_temp(arg); }
+    let outcome = (|| -> Result<Value, JsError> {
+        if prologue_end == 0 {
+            return create_generator_for_call(vm, host, closure, argc, empty_meta(0), GeneratorState::SuspendedStart, &regs);
+        }
+        if prologue_end >= code_len {
+            super::iter_gen::run_prologue_frame(vm, host, closure, chunk, None, this, args)?;
+            return create_generator_for_call(vm, host, closure, argc, empty_meta(0), GeneratorState::Completed, &regs);
+        }
+        let gen_value = create_generator(vm, closure, argc, empty_meta(prologue_end as u32), GeneratorState::SuspendedStart, &regs, None)?;
+        let gen_id = gen_value.as_object().ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator value is not an object"))?;
+        vm.root_temp(gen_value);
+        let prologue_chunk = super::iter_gen::cached_prologue_chunk(vm, host, chunk, prologue_end)?;
+        super::iter_gen::run_prologue_frame(vm, host, closure, prologue_chunk, Some(gen_id), this, args)?;
+        if async_gen {
+            let sync_proto = hidden_global(vm, GENERATOR_PROTO_GLOBAL).and_then(Value::as_object);
+            patch_generator_proto(vm, gen_id, sync_proto);
+            return wrap_async_generator(vm, host, closure, gen_value);
+        }
+        let proto = generator_object_proto(vm, host, closure)?;
+        patch_generator_proto(vm, gen_id, proto);
+        Ok(gen_value)
+    })();
+    vm.exit_roots(base);
+    outcome
 }
 fn generate_saved_regs(vm: &Vm, frame: CallFrame) -> Vec<Value> {
     let count = chunk_max_regs(vm, frame.chunk).max(usize::from(frame.argc) + 1);
@@ -744,9 +653,23 @@ fn raise_step_error(vm: &mut Vm, instr_pc: u32, error: StepError) -> ExtOutcome 
     }
 }
 
+fn suspend_prologue(vm: &mut Vm, frame: CallFrame) -> ExtOutcome {
+    let gen_id = if frame.has_cold() { vm.cold_frames.get(frame.cold_idx as usize).and_then(|c| c.dynamic_env) } else { None };
+    let Some(gen_id) = gen_id else { return ExtOutcome::Unhandled; };
+    let regs = generate_saved_regs(vm, frame);
+    let payload = vm.heap.header(gen_id).payload as u32;
+    let old = match vm.heap.generators.get_raw(payload) { Some(data) => data.saved.clone(), None => return ExtOutcome::Unhandled };
+    let Some(closure_id) = saved_get(&old, META_CLOSURE).as_object() else { return ExtOutcome::Unhandled; };
+    let saved = encode_saved(closure_id, saved_argc(&old), saved_meta(&old), &regs);
+    if let Some(data) = vm.heap.generators.get_raw_mut(payload) { data.saved = saved; }
+    crate::vm::call::pop_frame_for_unwind(vm);
+    ExtOutcome::Unhandled
+}
+
 /// Handles `yield` and `yield*` inside a generator frame.
 pub(crate) fn handle_yield(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, dest: usize, dest_reg: u8, delegate: bool, instr_pc: u32) -> ExtOutcome {
     let Some(frame) = vm.frames.last().copied() else { return ExtOutcome::Unhandled; };
+    if vm.chunks.get(frame.chunk).and_then(|e| e.as_resident()).is_some_and(|b| b.flags.has(super::iter_gen::PROLOGUE_CHUNK_FLAG)) { return suspend_prologue(vm, frame); }
     let async_gen = chunk_is_async(vm, frame.chunk);
     let base = vm.enter_roots(); vm.root_temp(value);
     let mut yielded = value; let mut delegate_value = Value::UNDEFINED; let mut next_value = Value::UNDEFINED; let mut yieldstar = false;
@@ -846,6 +769,13 @@ fn run_generator_loop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> GenRun {
     }
 }
 
+fn async_return_sentinel(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Option<Value> {
+    let sentinel = hidden_global(vm, HIDDEN_ASYNC_RETURN_SENTINEL)?;
+    if value != sentinel { return None; }
+    let atom = vm.atoms.intern("__ksValue");
+    property::get_property(vm, host, sentinel, atom).ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resume_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, payload: u32, saved: Vec<Value>, meta: GenMeta, deliver: Option<Value>, inject: Option<StepError>, write_reg: bool) -> Result<Result<Value, Value>, JsError> {
     let closure_id = saved_get(&saved, META_CLOSURE).as_object().ok_or_else(|| type_error("invalid generator closure"))?;
@@ -936,6 +866,9 @@ fn generator_core_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, o
     let mut deliver = None; let mut inject = None;
     let mut write_reg = state == GeneratorState::SuspendedYield;
     if meta.yieldstar && meta.delegate.is_object() {
+        let (op, sent) = if op == GenOp::Throw {
+            match async_return_sentinel(vm, host, sent) { Some(value) => (GenOp::Return, value), None => (op, sent) }
+        } else { (op, sent) };
         match delegate_op(vm, host, &meta, op, sent, async_gen) {
             Ok(Delegation::Yield(r)) => return Ok(Ok(suspend_delegate(vm, payload, r))),
             Ok(Delegation::CompleteReturn(v)) => { complete_generator(vm, payload); return gen_result(vm, v, true).map(Ok); }

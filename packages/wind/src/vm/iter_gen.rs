@@ -1,0 +1,407 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Generator parameter-prologue execution, spread flattening, and array builders.
+
+use super::*;
+use crate::compiler::bytecode::{
+    ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, decode_a, decode_bx, decode_c, decode_op,
+    decode_sbx, decode_sjx, encode_abx,
+};
+use crate::error::Span;
+
+pub(super) const PROLOGUE_CHUNK_FLAG: u16 = 1 << 15;
+const PROLOGUE_CACHE_GLOBAL: &str = "__ksGeneratorPrologueCache";
+
+pub(crate) fn collect_window_values(vm: &Vm, base: usize, start: u8, count: u8) -> Vec<Value> {
+    let mut values = Vec::with_capacity(usize::from(count));
+    for offset in 0..usize::from(count) {
+        let index = usize::from(start).saturating_add(offset);
+        let value = vm
+            .regs
+            .get(base + index)
+            .copied()
+            .unwrap_or(Value::UNDEFINED);
+        values.push(value);
+    }
+    values
+}
+
+fn flatten_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    id: ObjectId,
+    out: &mut Vec<Value>,
+) -> Result<(), JsError> {
+    let header = vm.heap.header(id);
+    let length = property::array_length(vm, id);
+    for index in 0..length {
+        let key = Value::from_i32(index as i32);
+        if let Some(elements) = header.elements
+            && let Some(element) = vm.heap.elements.get_elem(elements, index)
+            && element.is_empty()
+        {
+            out.push(Value::UNDEFINED);
+            continue;
+        }
+        out.push(property::get_element(vm, host, value, key)?);
+    }
+    Ok(())
+}
+
+fn flatten_string(vm: &mut Vm, id: StringId, out: &mut Vec<Value>) {
+    let length = vm.heap.strings.len(id);
+    let mut cursor = 0;
+    while cursor < length {
+        let (value, next_cursor) = string_step(vm, id, cursor);
+        out.push(value);
+        cursor = next_cursor;
+    }
+}
+
+fn flatten_iterator(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iterator: Value,
+    next: Value,
+    out: &mut Vec<Value>,
+) -> Result<(), JsError> {
+    loop {
+        let (item, done) = protocol_step(vm, host, iterator, next)?;
+        if done {
+            return Ok(());
+        }
+        out.push(item);
+    }
+}
+
+pub(crate) fn flatten_values(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    values: Vec<Value>,
+) -> Result<Vec<Value>, JsError> {
+    let mut out = Vec::new();
+    for value in values {
+        if let Some(id) = value.as_string() {
+            flatten_string(vm, id, &mut out);
+            continue;
+        }
+        if let Some(id) = value.as_object() {
+            if vm.heap.header(id).kind == ObjectKind::Array {
+                flatten_array(vm, host, value, id, &mut out)?;
+                continue;
+            }
+            if let Some((iterator, next)) = iterator_pair(vm, host, value)? {
+                flatten_iterator(vm, host, iterator, next, &mut out)?;
+                continue;
+            }
+        }
+        out.push(value);
+    }
+    Ok(out)
+}
+
+pub(crate) fn spread_arguments(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    start: u8,
+    count: u8,
+) -> Result<Vec<Value>, JsError> {
+    let values = collect_window_values(vm, base, start, count);
+    flatten_values(vm, host, values)
+}
+
+pub(crate) fn array_from_values(vm: &mut Vm, values: &[Value]) -> Value {
+    let mut kind = ElementsKind::Empty;
+    for (index, &value) in values.iter().enumerate() {
+        kind.set(index as u32, value);
+    }
+    let mut header = ObjHeader::new(ObjectKind::Array);
+    header.shape = ShapeId::DENSE_ARRAY;
+    header.proto = vm.intrinsics.array_proto;
+    let base_roots = vm.enter_roots();
+    let object = vm.heap.alloc_object(SlabClass::Class0, header);
+    vm.root_temp(Value::from_object(object));
+    let elements = if values.is_empty() {
+        vm.heap.alloc_elements(ElementsKind::Empty)
+    } else {
+        vm.heap.alloc_elements(kind)
+    };
+    let mut patched = vm.heap.header(object);
+    patched.elements = Some(elements);
+    vm.heap.set_header(object, &patched);
+    vm.exit_roots(base_roots);
+    Value::from_object(object)
+}
+
+pub(crate) fn template_concat_values(vm: &mut Vm, values: Vec<Value>) -> Result<Value, JsError> {
+    let mut result: Option<StringId> = None;
+    for value in values {
+        let text = ops::to_string_value(vm, value)?;
+        let Some(id) = text.as_string() else {
+            return Err(JsError::new(
+                ErrorKind::TypeError,
+                "string conversion failed",
+            ));
+        };
+        result = Some(match result {
+            Some(left) => vm.heap.strings.rope(left, id),
+            None => id,
+        });
+    }
+    let value = result.map_or(Value::from_string(StringId::EMPTY), Value::from_string);
+    Ok(value)
+}
+
+fn span_at(spans: &[Span], index: usize) -> Span {
+    spans.get(index).copied().unwrap_or_default()
+}
+
+fn instruction_words(op: Opcode) -> usize {
+    match op {
+        Opcode::Ext
+        | Opcode::BinaryConst
+        | Opcode::LtJmpFalseImm
+        | Opcode::LeJmpFalseImm
+        | Opcode::EqJmpFalseImm
+        | Opcode::AddIntImmJmp => 2,
+        _ => 1,
+    }
+}
+
+fn default_guard_end(body: &ChunkBody, pc: usize, cmp: u8) -> Option<usize> {
+    let func_span = body.source_span;
+    let code = &body.code;
+    let spans = &body.spans;
+    let eq = *code.get(pc + 1)?;
+    if span_at(spans, pc + 1) != func_span
+        || decode_op(eq) != Opcode::StrictEq
+        || decode_a(eq) != cmp
+        || decode_c(eq) != cmp
+    {
+        return None;
+    }
+    let jmp = *code.get(pc + 2)?;
+    if span_at(spans, pc + 2) != func_span {
+        return None;
+    }
+    if decode_op(jmp) == Opcode::JmpIfFalse && decode_a(jmp) == cmp {
+        let target = pc as i64 + 3 + i64::from(decode_sbx(jmp));
+        return usize::try_from(target).ok();
+    }
+    if decode_op(jmp) == Opcode::JmpIfTrue
+        && decode_a(jmp) == cmp
+        && decode_bx(jmp) == 1
+        && let Some(&tail) = code.get(pc + 3)
+        && span_at(spans, pc + 3) == func_span
+        && decode_op(tail) == Opcode::Jmp
+    {
+        let target = pc as i64 + 4 + i64::from(decode_sjx(tail));
+        return usize::try_from(target).ok();
+    }
+    None
+}
+
+fn next_func_span_pc(body: &ChunkBody, start: usize) -> Option<usize> {
+    let func_span = body.source_span;
+    let mut pc = start;
+    while pc < body.code.len() {
+        let op = decode_op(body.code[pc]);
+        if span_at(&body.spans, pc) == func_span {
+            return Some(pc);
+        }
+        pc += instruction_words(op);
+    }
+    None
+}
+
+fn is_implicit_return(body: &ChunkBody, pc: usize) -> bool {
+    let len = body.code.len();
+    if pc + 1 >= len || span_at(&body.spans, pc + 1) != body.source_span {
+        return false;
+    }
+    let word = body.code[pc];
+    decode_op(word) == Opcode::LoadPrim
+        && decode_bx(word) == PrimKind::Undefined as u16
+        && decode_op(body.code[pc + 1]) == Opcode::Return
+}
+
+/// Finds the pc of the first generator body instruction after its parameter prologue.
+pub(super) fn prologue_end_pc(body: &ChunkBody) -> usize {
+    let func_span = body.source_span;
+    if func_span == Span::default() {
+        return 0;
+    }
+    let len = body.code.len();
+    let mut pc = 0usize;
+    while pc < len {
+        let word = body.code[pc];
+        let op = decode_op(word);
+        if span_at(&body.spans, pc) != func_span {
+            if let Some(next) = next_func_span_pc(body, pc)
+                && !is_implicit_return(body, next)
+            {
+                pc = next;
+                continue;
+            }
+            return pc;
+        }
+        if op == Opcode::LoadPrim && decode_bx(word) == PrimKind::Undefined as u16 {
+            let cmp = decode_a(word);
+            if let Some(target) = default_guard_end(body, pc, cmp)
+                && target > pc
+                && target <= len
+            {
+                pc = target;
+                continue;
+            }
+        }
+        pc += instruction_words(op);
+    }
+    len
+}
+
+fn build_prologue_chunk(
+    vm: &mut Vm,
+    original: ChunkId,
+    prefix_end: usize,
+) -> Result<ChunkId, JsError> {
+    let body = vm
+        .chunks
+        .get(original)
+        .and_then(|entry| entry.as_resident())
+        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator chunk is not resident"))?;
+    let end = prefix_end.min(body.code.len());
+    let mut code = Vec::with_capacity(end + 3);
+    code.extend_from_slice(&body.code[..end]);
+    code.push(encode_abx(Opcode::Ext, ExtOp::Yield as u8, 0));
+    code.push(0);
+    code.push(encode_abx(Opcode::Return, 0, 0));
+    let mut spans = Vec::with_capacity(end + 3);
+    for index in 0..end {
+        spans.push(span_at(&body.spans, index));
+    }
+    spans.push(body.source_span);
+    spans.push(body.source_span);
+    spans.push(body.source_span);
+    let chunk = ChunkBody {
+        name: body.name,
+        flags: ChunkFlags(body.flags.0 | PROLOGUE_CHUNK_FLAG),
+        param_count: body.param_count,
+        max_regs: body.max_regs,
+        code,
+        consts: body.consts.clone(),
+        atoms: body.atoms.clone(),
+        ics: body.ics.clone(),
+        pics: body.pics.clone(),
+        upvalues: body.upvalues.clone(),
+        handlers: body.handlers.clone(),
+        child_chunks: body.child_chunks.clone(),
+        spans,
+        source_span: body.source_span,
+        expected_slots: body.expected_slots,
+        ctor_samples: body.ctor_samples,
+    };
+    Ok(vm.chunks.push(chunk))
+}
+
+fn chunk_id_from_value(value: Value) -> Option<ChunkId> {
+    let raw = u32::try_from(value.as_i32()?).ok()?;
+    core::num::NonZeroU32::new(raw).map(ChunkId::new)
+}
+
+/// Returns a cached chunk that executes only the generator parameter prologue.
+pub(super) fn cached_prologue_chunk(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    original: ChunkId,
+    prefix_end: usize,
+) -> Result<ChunkId, JsError> {
+    let key = i32::try_from(original.0.get())
+        .map_err(|_| JsError::new(ErrorKind::InternalError, "generator chunk id out of range"))?;
+    let atom = vm.atoms.intern(PROLOGUE_CACHE_GLOBAL);
+    let base = vm.enter_roots();
+    let cache = match vm.global_binding(atom).map(|binding| binding.value) {
+        Some(value) if value.is_object() => value,
+        _ => {
+            let created = array_from_values(vm, &[]);
+            vm.root_temp(created);
+            vm.declare_global(atom, created, true);
+            created
+        }
+    };
+    vm.root_temp(cache);
+    let outcome = (|| -> Result<ChunkId, JsError> {
+        let existing = property::get_element(vm, host, cache, Value::from_i32(key))?;
+        if let Some(id) = chunk_id_from_value(existing) {
+            return Ok(id);
+        }
+        let built = build_prologue_chunk(vm, original, prefix_end)?;
+        let built_key = i32::try_from(built.0.get()).map_err(|_| {
+            JsError::new(ErrorKind::InternalError, "prologue chunk id out of range")
+        })?;
+        property::set_element(
+            vm,
+            host,
+            cache,
+            Value::from_i32(key),
+            Value::from_i32(built_key),
+            false,
+        )?;
+        Ok(built)
+    })();
+    vm.exit_roots(base);
+    outcome
+}
+
+/// Runs a generator parameter prologue to its marker yield or completion.
+pub(super) fn run_prologue_frame(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    closure: ObjectId,
+    chunk: ChunkId,
+    gen_id: Option<ObjectId>,
+    this: Value,
+    args: &[Value],
+) -> Result<(), JsError> {
+    let frames_len = vm.frames.len();
+    let handles_len = vm.handle_stack.len();
+    let (max_regs, strict) = vm
+        .chunks
+        .get(chunk)
+        .and_then(|entry| entry.as_resident())
+        .map_or((1, false), |body| {
+            (
+                usize::from(body.max_regs).max(1).max(args.len() + 1),
+                body.flags.has(ChunkFlags::STRICT),
+            )
+        });
+    crate::vm::call::push_invoke_frame(vm, closure, chunk, max_regs, strict, this, args)?;
+    if let Some(gen_id) = gen_id {
+        let cold_idx = vm.cold_frames.len() as u16;
+        let mut cold = CallFrameCold::new();
+        cold.dynamic_env = Some(gen_id);
+        vm.cold_frames.push(cold);
+        if let Some(frame) = vm.frames.last_mut() {
+            frame.flags |= FRAME_HAS_COLD;
+            frame.cold_idx = cold_idx;
+        }
+    }
+    while let RunStep::TierUpYield = vm.run_u32(host) {}
+    let outcome = if let Some(error) = vm.pending_error.take() {
+        vm.pending_throw = None;
+        Err(error)
+    } else if let Some(value) = vm.pending_throw.take() {
+        Err(crate::vm::exception::thrown_to_error(vm, value))
+    } else {
+        Ok(())
+    };
+    while vm.frames.len() > frames_len {
+        crate::vm::call::pop_frame_for_unwind(vm);
+    }
+    vm.handle_stack.truncate(handles_len);
+    outcome
+}

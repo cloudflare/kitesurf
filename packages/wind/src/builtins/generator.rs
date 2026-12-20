@@ -137,6 +137,14 @@ pub fn install_iterator_builtins(vm: &mut Vm, _realm: &mut Realm) {
         "{}{}",
         prelude::ITERATOR_PRELUDE_CORE,
         sequencing::ITERATOR_PRELUDE_SEQUENCING
+    )
+    .replace(
+        "function asyncInjectReturn(st, value) {\n    st.sentinelActive = true;\n    st.returnValue = value;\n    return asyncResumeThrow(st, asyncReturnSentinel);\n  }",
+        "function asyncInjectReturn(st, value) {\n    st.sentinelActive = true;\n    st.returnValue = value;\n    asyncReturnSentinel.__ksValue = value;\n    return asyncResumeThrow(st, asyncReturnSentinel);\n  }",
+    )
+    .replace(
+        "return [Iterator, proto, generatorProto, asyncGenProto, asyncFromSyncProto, AsyncGeneratorFunction, wrapAsyncGen, tryCall, tryGet, meta];",
+        "return [Iterator, proto, generatorProto, asyncGenProto, asyncFromSyncProto, AsyncGeneratorFunction, wrapAsyncGen, tryCall, tryGet, meta, asyncReturnSentinel];",
     );
     let result = vm
         .eval_source(&prelude, &mut host)
@@ -152,6 +160,7 @@ pub fn install_iterator_builtins(vm: &mut Vm, _realm: &mut Realm) {
     let try_call = prelude_entry(vm, &mut host, result, 7, "try call helper");
     let try_get = prelude_entry(vm, &mut host, result, 8, "try get helper");
     let meta_fn = prelude_entry(vm, &mut host, result, 9, "meta helper");
+    let async_return_sentinel = prelude_entry(vm, &mut host, result, 10, "async return sentinel");
     let iterator_atom = vm.atoms.intern("Iterator");
     vm.declare_global(iterator_atom, iterator, true);
     let async_ctor_atom = vm.atoms.intern("AsyncGeneratorFunction");
@@ -163,6 +172,7 @@ pub fn install_iterator_builtins(vm: &mut Vm, _realm: &mut Realm) {
         ("__ks_async_gen_wrap", wrap_async_gen),
         ("__ks_try_call", try_call),
         ("__ks_try_get", try_get),
+        ("__ks_async_return_sentinel", async_return_sentinel),
     ];
     for (name, value) in hidden {
         let atom = vm.atoms.intern(name);
