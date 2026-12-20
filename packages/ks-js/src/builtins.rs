@@ -6,3 +6,4 @@
 
 pub mod array_ops;
 pub mod collections_ops;
+pub mod regexp_cache;
