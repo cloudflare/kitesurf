@@ -822,7 +822,7 @@ pub(crate) fn make_iter_result(vm: &mut Vm, value: Value, done: bool) -> Result<
 /// Finds the prototype holding `closure` on `recv`'s prototype chain.
 pub(crate) fn home_object_for_closure(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    _host: &mut dyn HostHooks<Vm>,
     recv: Value,
     closure: ObjectId,
 ) -> Option<ObjectId> {
@@ -830,21 +830,28 @@ pub(crate) fn home_object_for_closure(
     let id = recv.as_object()?;
     let mut current = vm.heap.header(id).proto;
     while let Some(proto) = current {
-        let proto_value = Value::from_object(proto);
-        if let Ok(keys) = own_enumerable_keys(vm, host, proto_value) {
-            for key in keys {
-                if let Ok(Some(desc)) = get_own_property_desc(vm, host, proto_value, key)
-                    && (desc.value == Some(closure_value)
-                        || desc.get == Some(closure_value)
-                        || desc.set == Some(closure_value))
-                {
-                    return Some(proto);
-                }
-            }
+        let header = vm.heap.header(proto);
+        if proto_owns_closure(vm, proto, header, closure_value) {
+            return Some(proto);
         }
-        current = vm.heap.header(proto).proto;
+        current = header.proto;
     }
     None
+}
+
+fn proto_owns_closure(vm: &Vm, proto: ObjectId, header: ObjHeader, closure_value: Value) -> bool {
+    if header.shape == ShapeId::DICT {
+        let Some(dict) = vm.heap.dicts.get_raw(header.aux) else {
+            return false;
+        };
+        return dict.iter().any(|entry| {
+            entry.value == closure_value
+                || (entry.flags.is_accessor() && entry.setter == closure_value)
+        });
+    }
+    shape_chain_props(vm, header.shape)
+        .into_iter()
+        .any(|(_, slot, _)| read_own_slot(vm, proto, header, slot) == closure_value)
 }
 
 /// Implements the `in` operator with dense elements and proxy support.
