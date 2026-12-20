@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, ObjectKind, ObjHeader, SlabClass};
-use crate::host::HostHooks;
+use crate::host::{HostHandle, HostHooks};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 use super::frame::{
@@ -20,14 +20,14 @@ use super::upvalue;
 use super::{CallOutcome, OpResult, ReturnOutcome, Vm};
 use super::{exception, ic, property};
 
-fn body_of(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
+pub(super) fn body_of(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
     vm.chunks
         .get(chunk)
         .and_then(|entry| entry.as_resident())
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))
 }
 
-fn pin_chunk(vm: &mut Vm, chunk: ChunkId) {
+pub(super) fn pin_chunk(vm: &mut Vm, chunk: ChunkId) {
     if let Some(entry) = vm.chunks.get_mut(chunk) {
         entry.active_frames = entry.active_frames.saturating_add(1);
     }
@@ -58,7 +58,7 @@ fn reserve_frame_regs(vm: &mut Vm, new_base: usize, max_regs: usize, first_free:
     }
 }
 
-fn restore_regs(vm: &mut Vm, top: usize) {
+pub(super) fn restore_regs(vm: &mut Vm, top: usize) {
     if vm.regs.len() < top {
         vm.regs.resize(top, Value::UNDEFINED);
     } else {
@@ -67,7 +67,7 @@ fn restore_regs(vm: &mut Vm, top: usize) {
 }
 
 /// Pushes a plain JS closure frame when the callee needs no cold state.
-#[inline]
+#[inline(always)]
 pub(crate) fn push_closure_fast(
     vm: &mut Vm,
     callee: ObjectId,
@@ -89,16 +89,20 @@ pub(crate) fn push_closure_fast(
         .get_raw(payload)
         .and_then(|data| data.chunk)?;
     let (max_regs, strict) = {
-        let body = vm.chunks.get(chunk).and_then(|entry| entry.as_resident())?;
-        (
-            usize::from(body.max_regs).max(1),
-            body.flags.has(ChunkFlags::STRICT),
-        )
+        let entry = vm.chunks.get_mut(chunk)?;
+        let (max_regs, strict) = {
+            let body = entry.as_resident()?;
+            (
+                usize::from(body.max_regs).max(1),
+                body.flags.has(ChunkFlags::STRICT),
+            )
+        };
+        entry.active_frames = entry.active_frames.saturating_add(1);
+        (max_regs, strict)
     };
     let new_base = caller_base + usize::from(a) + 1;
     let first_free = new_base + 1 + usize::from(argc);
     reserve_frame_regs(vm, new_base, max_regs, first_free);
-    pin_chunk(vm, chunk);
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = resume_pc;
     }
@@ -205,101 +209,10 @@ pub(crate) fn push_construct_fast(
     Some((chunk, new_base))
 }
 
-pub(crate) fn create_class(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    base: usize,
-    dest_reg: u8,
-    child_index: u16,
-    heritage_reg: u16,
-) -> Result<(), JsError> {
-    let frame_index = vm.frames.len().saturating_sub(1);
-    let ctor = upvalue::create_closure(vm, frame_index, usize::from(child_index))?;
-    let ctor_value = Value::from_object(ctor);
-    vm.root_temp(ctor_value);
-    let parent = if heritage_reg == 0xFFFF {
-        None
-    } else {
-        vm.regs
-            .get(base + usize::from(heritage_reg as u8))
-            .and_then(|value| value.as_object())
-    };
-    let proto_atom = vm.atom_prototype;
-    let parent_proto = parent.and_then(|parent_id| {
-        property::get_property(vm, host, Value::from_object(parent_id), proto_atom)
-            .ok()
-            .and_then(|value| value.as_object())
-    });
-    let mut proto_header = ObjHeader::new(ObjectKind::Ordinary);
-    proto_header.shape = ShapeId::EMPTY;
-    proto_header.proto = parent_proto.or(vm.intrinsics.object_proto);
-    proto_header.flags |= crate::heap::FLAG_IS_PROTO;
-    let proto_id = vm.rooted_alloc_object(SlabClass::Class3, proto_header);
-    if let Some(parent_id) = parent {
-        let mut header = vm.heap.header(ctor);
-        header.proto = Some(parent_id);
-        vm.heap.set_header(ctor, &header);
-    }
-    property::define_data_property(
-        vm,
-        host,
-        ctor,
-        proto_atom,
-        Value::from_object(proto_id),
-        crate::shape::PropertyFlags::WRITABLE,
-    )?;
-    let ctor_atom = vm.atoms.intern("constructor");
-    let ctor_flags =
-        crate::shape::PropertyFlags::WRITABLE | crate::shape::PropertyFlags::CONFIGURABLE;
-    property::define_data_property(vm, host, proto_id, ctor_atom, ctor_value, ctor_flags)?;
-    if let Some(slot) = vm.regs.get_mut(base + usize::from(dest_reg)) {
-        *slot = ctor_value;
-    }
-    Ok(())
-}
-
-pub(crate) fn super_proto_target(vm: &Vm, recv: Value) -> Option<ObjectId> {
-    let id = recv.as_object()?;
-    let home = vm.heap.header(id).proto?;
-    vm.heap.header(home).proto
-}
-
-pub(crate) fn super_construct(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    frame_closure: ObjectId,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let Some(parent_id) = vm.heap.header(frame_closure).proto else {
-        return Err(JsError::new(ErrorKind::TypeError, "no super constructor"));
-    };
-    let proto_atom = vm.atom_prototype;
-    let parent_value = Value::from_object(parent_id);
-    let bound_this = vm
-        .frames
-        .last()
-        .and_then(|frame| vm.regs.get(frame.reg_base as usize).copied())
-        .filter(|value| value.is_object());
-    let instance = match bound_this {
-        Some(value) => value,
-        None => {
-            let proto = property::get_property(vm, host, parent_value, proto_atom)
-                .ok()
-                .and_then(|value| value.as_object());
-            let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
-            instance_header.shape = ShapeId::EMPTY;
-            instance_header.proto = proto;
-            let id = vm.rooted_alloc_object(SlabClass::Class3, instance_header);
-            Value::from_object(id)
-        }
-    };
-    let result = vm.call_value(parent_value, instance, args, host);
-    match result {
-        Ok(value) if value.is_object() => Ok(value),
-        Ok(_) => Ok(instance),
-        Err(error) => Err(error),
-    }
-}
+pub(crate) use super::call_cold::{
+    construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, super_construct,
+    super_proto_target,
+};
 
 #[inline]
 pub(crate) fn caller_top(vm: &Vm, frame: CallFrame) -> usize {
@@ -387,7 +300,7 @@ pub(crate) fn push_entry_frame(
     Ok(())
 }
 
-fn is_host_callable(header: &ObjHeader) -> bool {
+pub(super) fn is_host_callable(header: &ObjHeader) -> bool {
     header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0
 }
 
@@ -503,16 +416,20 @@ fn fail_call(vm: &mut Vm, instr_pc: u32, error: JsError) -> CallOutcome {
     }
 }
 
+#[inline(always)]
 fn read_call_args(vm: &Vm, caller_base: usize, a: u8, argc: u8) -> SmallVec<[Value; 8]> {
     let start = caller_base + usize::from(a) + 2;
     let end = (start + usize::from(argc)).min(vm.regs.len());
     let mut args = SmallVec::new();
     if let Some(slice) = vm.regs.get(start..end) {
-        args.extend_from_slice(slice);
+        for &value in slice {
+            args.push(value);
+        }
     }
     args
 }
 
+#[inline(always)]
 fn dispatch_window_call(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -531,26 +448,33 @@ fn dispatch_window_call(
         let error = JsError::new(ErrorKind::TypeError, "value is not a function");
         return fail_call(vm, instr_pc, error);
     };
-    let header = vm.heap.header(callee_id);
-    if header.kind == ObjectKind::Closure {
+    let Some(cell) = vm.heap.cells.get(callee_id.raw() as usize + 1) else {
+        let error = JsError::new(ErrorKind::TypeError, "value is not a function");
+        return fail_call(vm, instr_pc, error);
+    };
+    let word3 = cell[1];
+    let kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
+    if kind == ObjectKind::Closure {
         return push_js_frame(vm, host, callee_id, site, false);
     }
+    let payload = cell[0] as u32;
     let this = vm
         .regs
         .get(caller_base + usize::from(a) + 1)
         .copied()
         .unwrap_or(Value::UNDEFINED);
     let args = read_call_args(vm, caller_base, a, argc);
-    let result = match header.kind {
+    let result = match kind {
         ObjectKind::NativeFn => {
-            let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
+            let aux = (word3 >> 32) as u32;
+            let Some(native) = vm.natives.get(aux as usize).copied() else {
                 let error = JsError::new(ErrorKind::InternalError, "native function is missing");
                 return fail_call(vm, instr_pc, error);
             };
             (native.func)(vm, host, this, &args)
         }
-        ObjectKind::Host if is_host_callable(&header) => {
-            host.host_call(vm, header.host_handle(), this, &args)
+        ObjectKind::Host if word3 & u64::from(FLAG_CALLABLE) != 0 => {
+            host.host_call(vm, HostHandle::new(payload), this, &args)
         }
         _ => Err(JsError::new(
             ErrorKind::TypeError,
@@ -574,6 +498,7 @@ fn dispatch_window_call(
 }
 
 /// Dispatches a known callee value through the caller's overlapping window.
+#[inline(always)]
 pub(crate) fn call_known(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -597,6 +522,7 @@ pub(crate) fn call_known(
 }
 
 /// Executes `Call` against the caller's overlapping window.
+#[inline(always)]
 pub(crate) fn call_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -663,7 +589,9 @@ pub(crate) fn construct_ic(
     let end = (start + usize::from(argc)).min(vm.regs.len());
     let mut args: SmallVec<[Value; 8]> = SmallVec::new();
     if let Some(slice) = vm.regs.get(start..end) {
-        args.extend_from_slice(slice);
+        for &value in slice {
+            args.push(value);
+        }
     }
     let result = match header.kind {
         ObjectKind::NativeFn => {
@@ -829,143 +757,6 @@ pub(crate) fn call_value_inner(
             "value is not a function",
         )),
     }
-}
-
-/// Constructs a value from Rust with flattened arguments.
-pub(crate) fn construct_value(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    callee: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let Some(id) = callee.as_object() else {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "value is not a constructor",
-        ));
-    };
-    let header = vm.heap.header(id);
-    match header.kind {
-        ObjectKind::Closure => invoke_closure_construct(vm, host, id, callee, args),
-        ObjectKind::NativeFn => {
-            let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
-                return Err(JsError::new(
-                    ErrorKind::InternalError,
-                    "native function is missing",
-                ));
-            };
-            (native.func)(vm, host, callee, args)
-        }
-        ObjectKind::Host if is_host_callable(&header) => {
-            host.host_construct(vm, header.host_handle(), callee, args)
-        }
-        _ => Err(JsError::new(
-            ErrorKind::TypeError,
-            "value is not a constructor",
-        )),
-    }
-}
-
-fn invoke_closure_construct(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    callee: ObjectId,
-    callee_value: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let header = vm.heap.header(callee);
-    let Some(chunk) = vm
-        .heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
-    else {
-        return Err(JsError::new(
-            ErrorKind::InternalError,
-            "closure has no chunk",
-        ));
-    };
-    if vm.frames.len() >= MAX_CALL_DEPTH {
-        return Err(JsError::new(
-            ErrorKind::RangeError,
-            "Maximum call stack size exceeded",
-        ));
-    }
-    let (max_regs, strict) = {
-        let body = body_of(vm, chunk)?;
-        (
-            usize::from(body.max_regs).max(1),
-            body.flags
-                .has(crate::compiler::bytecode::ChunkFlags::STRICT),
-        )
-    };
-    let proto_atom = vm.atom_prototype;
-    let proto = property::get_property(vm, host, callee_value, proto_atom)
-        .ok()
-        .and_then(|value| value.as_object());
-    let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
-    instance_header.shape = ShapeId::EMPTY;
-    instance_header.proto = proto;
-    let instance_id = vm.rooted_alloc_object(SlabClass::Class3, instance_header);
-    let instance = Value::from_object(instance_id);
-    let base = vm.regs.len();
-    vm.regs
-        .resize(base + max_regs.max(args.len() + 1), Value::UNDEFINED);
-    vm.regs[base] = instance;
-    for (index, &arg) in args.iter().enumerate() {
-        if base + 1 + index < vm.regs.len() {
-            vm.regs[base + 1 + index] = arg;
-        }
-    }
-    let mut flags = FRAME_IS_INVOKE | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD;
-    if strict {
-        flags |= FRAME_IS_STRICT;
-    }
-    let cold_idx = vm.cold_frames.len() as u16;
-    let mut cold = CallFrameCold::new();
-    cold.new_target = callee_value;
-    vm.cold_frames.push(cold);
-    pin_chunk(vm, chunk);
-    vm.frames.push(CallFrame {
-        chunk,
-        closure: callee,
-        pc: 0,
-        reg_base: base as u32,
-        ret_dst: 0,
-        argc: args.len().min(u16::MAX as usize) as u16,
-        flags,
-        cold_idx,
-    });
-    vm.active_frames = vm.active_frames.saturating_add(1);
-    vm.run_to_completion(host)
-}
-
-/// Pops the top frame after unwinding without delivering a value.
-pub(crate) fn pop_frame_for_unwind(vm: &mut Vm) {
-    let Some(frame) = vm.frames.last().copied() else {
-        return;
-    };
-    if vm.open_upvals_top >= frame.reg_base {
-        upvalue::close_upvalues(vm, frame.reg_base);
-    }
-    pop_frame_cleanup(vm, frame);
-    if let Some(caller) = vm.frames.last().copied() {
-        let top = caller_top(vm, caller);
-        restore_regs(vm, top);
-    } else {
-        vm.regs.clear();
-    }
-}
-
-/// Pops the top frame after a Rust panic caught by the unwind guard.
-pub(crate) fn pop_frame_after_panic(vm: &mut Vm) {
-    let Some(frame) = vm.frames.last().copied() else {
-        return;
-    };
-    if vm.open_upvals_top >= frame.reg_base {
-        upvalue::close_upvalues(vm, frame.reg_base);
-    }
-    pop_frame_cleanup(vm, frame);
 }
 
 /// Completes a `Return` instruction, handling finally completion and construction.

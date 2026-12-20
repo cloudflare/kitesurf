@@ -5,14 +5,18 @@
 //! Slim register VM: state, execution entrypoints, roots, and tier-up trampoline.
 
 mod call;
+mod call_cold;
 mod cold_ops;
 mod dispatch;
+mod dispatch_cold;
 mod exception;
 mod frame;
 mod ic;
+mod ic_cold;
 mod iter;
 pub(crate) mod ops;
 mod property;
+mod property_cold;
 mod upvalue;
 #[cfg(test)]
 mod tests;
@@ -254,6 +258,7 @@ pub struct Vm {
     pub active_frames: u32,
     pub tier_up_yields: u32,
     pub(crate) iterators: Vec<Option<iter::IteratorState>>,
+    pub(crate) proto_cache: [ic::ProtoCacheEntry; ic::PROTO_CACHE_LEN],
 }
 
 impl Default for Vm {
@@ -292,6 +297,7 @@ impl Vm {
             active_frames: 0,
             tier_up_yields: 0,
             iterators: Vec::new(),
+            proto_cache: [ic::ProtoCacheEntry::EMPTY; ic::PROTO_CACHE_LEN],
         }
     }
 

@@ -5,26 +5,30 @@
 //! Slim 40-arm `u32` register bytecode interpreter.
 
 use crate::compiler::bytecode::{
-    ChunkBody, IcKind, InlineCache, Opcode, PrimKind, decode_a, decode_b, decode_bx, decode_c,
-    decode_imm8, decode_op, decode_sbx, decode_sjx,
+    ChunkBody, ExtOp, IcKind, InlineCache, Opcode, PrimKind, decode_a, decode_b, decode_bx,
+    decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
 };
-use crate::heap::{FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
 use crate::host::HostHooks;
-use crate::value::{ChunkId, ElementsId, ObjectId, Value};
+use crate::value::{ChunkId, ObjectId, Value};
 
-use super::{
-    CallFrame, CallFrameCold, CallOutcome, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR,
-    FRAME_IS_INVOKE, OpResult, ReturnOutcome, RunStep, Vm,
+use super::dispatch_cold::{
+    CompareVerdict, compare_fast, compare_op, compare_verdict, ext_ordered_opcode,
+    ext_strict_not_eq, fast_add, fast_bit_op, fast_get_elem, fast_mul, fast_read_upval,
+    fast_return, fast_set_elem, fast_set_prop, fast_sub, fast_write_upval, mod_op, own_inline_get,
+    strict_eq_fast,
 };
+use super::{CallOutcome, OpResult, ReturnOutcome, RunStep, Vm};
 
 /// Pinned slices for the active frame, refreshed after any helper that can
 /// resize registers, allocate cells, or change the active chunk.
 #[derive(Clone, Copy)]
-struct Pin {
-    body: *const ChunkBody,
+pub(super) struct Pin {
+    pub(super) body: *const ChunkBody,
     code: *const u32,
     regs: *mut Value,
-    cells: *mut u64,
+    pub(super) cells: *mut u64,
+    pub(super) upvals: *const crate::value::UpvalId,
+    pub(super) upvals_len: u32,
 }
 
 impl Pin {
@@ -35,15 +39,36 @@ impl Pin {
             code: core::ptr::null(),
             regs: vm.regs.as_mut_ptr(),
             cells: vm.heap.cells.as_mut_ptr() as *mut u64,
+            upvals: core::ptr::null(),
+            upvals_len: 0,
         };
         if !pin.reload_chunk(vm, chunk) {
             return None;
+        }
+        if let Some(frame) = vm.frames.last() {
+            let closure = frame.closure;
+            pin.reload_closure(vm, closure);
         }
         Some(pin)
     }
 
     #[inline]
-    fn reload_chunk(&mut self, vm: &Vm, chunk: ChunkId) -> bool {
+    pub(super) fn reload_closure(&mut self, vm: &Vm, closure: ObjectId) {
+        let base = cell_base(closure);
+        // SAFETY: the closure ObjectId comes from alloc_object cells, which
+        // never shrink; its payload word lies inside the cell.
+        let payload = unsafe { *self.cells.add((base + 2) as usize) } as u32;
+        if let Some(data) = vm.heap.closures.get_raw(payload) {
+            self.upvals = data.upvalues.as_ptr();
+            self.upvals_len = data.upvalues.len() as u32;
+        } else {
+            self.upvals = core::ptr::null();
+            self.upvals_len = 0;
+        }
+    }
+
+    #[inline]
+    pub(super) fn reload_chunk(&mut self, vm: &Vm, chunk: ChunkId) -> bool {
         let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
             return false;
         };
@@ -65,24 +90,24 @@ impl Pin {
     }
 
     #[inline]
-    fn reload_regs(&mut self, vm: &mut Vm) {
+    pub(super) fn reload_regs(&mut self, vm: &mut Vm) {
         self.regs = vm.regs.as_mut_ptr();
     }
 
     #[inline]
-    fn reload_cells(&mut self, vm: &mut Vm) {
+    pub(super) fn reload_cells(&mut self, vm: &mut Vm) {
         self.cells = vm.heap.cells.as_mut_ptr() as *mut u64;
     }
 
     #[inline(always)]
-    fn reg(&self, index: usize) -> Value {
+    pub(super) fn reg(&self, index: usize) -> Value {
         // SAFETY: frame registers extend to reg_base + max_regs when pushed,
         // and verify_chunk bounds every operand below max_regs.
         unsafe { *self.regs.add(index) }
     }
 
     #[inline(always)]
-    fn set_reg(&self, index: usize, value: Value) {
+    pub(super) fn set_reg(&self, index: usize, value: Value) {
         // SAFETY: frame registers extend to reg_base + max_regs when pushed,
         // and verify_chunk bounds every operand below max_regs.
         unsafe { *self.regs.add(index) = value }
@@ -97,7 +122,7 @@ impl Pin {
     }
 
     #[inline(always)]
-    fn raw(&self) -> super::ic::RawView {
+    pub(super) fn raw(&self) -> super::ic::RawView {
         // SAFETY: the active frame pins the chunk body so its pics pointer
         // stays valid and current while no allocating helper runs.
         let body = unsafe { &*self.body };
@@ -120,6 +145,10 @@ impl Pin {
         let _ = self.reload_chunk(vm, chunk);
         self.reload_regs(vm);
         self.reload_cells(vm);
+        if let Some(frame) = vm.frames.last() {
+            let closure = frame.closure;
+            self.reload_closure(vm, closure);
+        }
     }
 }
 
@@ -137,6 +166,7 @@ macro_rules! reload_top {
         }
         $pin.reload_regs($vm);
         $pin.reload_cells($vm);
+        $pin.reload_closure($vm, frame.closure);
     }};
 }
 
@@ -209,7 +239,7 @@ macro_rules! backward_jump {
                 }
             }
         }
-        $back_edges = $back_edges.saturating_add(1);
+        $back_edges = $back_edges.wrapping_add(1);
         if $back_edges >= $threshold {
             if $vm.tier_up.note_threshold() {
                 $vm.tier_up_yields = $vm.tier_up_yields.saturating_add(1);
@@ -245,15 +275,9 @@ impl Pin {
         let ok = self.reload_chunk(vm, frame.chunk);
         self.reload_regs(vm);
         self.reload_cells(vm);
+        self.reload_closure(vm, frame.closure);
         ok
     }
-}
-
-#[derive(Clone, Copy)]
-enum CompareVerdict {
-    Bool(bool),
-    Caught,
-    Unhandled,
 }
 
 macro_rules! fused_cmp_arm {
@@ -289,154 +313,13 @@ macro_rules! fused_cmp_arm {
 }
 
 #[inline]
-fn bool_value(value: bool) -> Value {
+pub(super) fn bool_value(value: bool) -> Value {
     if value { Value::TRUE } else { Value::FALSE }
 }
 
 #[inline(always)]
-fn cell_base(id: ObjectId) -> u32 {
+pub(super) fn cell_base(id: ObjectId) -> u32 {
     id.raw() << 1
-}
-
-#[inline(always)]
-fn own_inline_get(pin: &Pin, cache: InlineCache, id: ObjectId) -> Option<Value> {
-    if cache.slot_or_pic & 0x8000_0000 != 0 {
-        return None;
-    }
-    let slot = cache.slot_or_pic & 0x7FFF;
-    let base = cell_base(id);
-    let word_index = base + 4 + slot;
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; the shape check and inline_cap bound the slot inside the cell.
-    unsafe {
-        let shape_word = *pin.cells.add(base as usize);
-        if (shape_word as u32) != cache.shape.0 {
-            return None;
-        }
-        let word3 = *pin.cells.add((base + 3) as usize);
-        if slot >= ((word3 >> 24) & 0xFF) as u32 {
-            return None;
-        }
-        Some(Value::from_bits(*pin.cells.add(word_index as usize)))
-    }
-}
-
-#[inline(always)]
-fn fast_transition_set(pin: &Pin, cache: InlineCache, id: ObjectId, value: Value) -> bool {
-    let offset = cache.aux >> 8;
-    if offset > 0xFF {
-        return false;
-    }
-    let base = cell_base(id);
-    let word_index = base + 4 + offset;
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; the shape check and inline_cap bound the slot inside the cell.
-    unsafe {
-        let word0 = *pin.cells.add(base as usize);
-        if (word0 as u32) != cache.shape.0 {
-            return false;
-        }
-        let word3 = *pin.cells.add((base + 3) as usize);
-        if word3 & u64::from(FLAG_EXTENSIBLE) == 0 || word3 & u64::from(FLAG_IS_PROTO) != 0 {
-            return false;
-        }
-        if offset >= ((word3 >> 24) & 0xFF) as u32 {
-            return false;
-        }
-        let next_shape = u64::from(cache.slot_or_pic);
-        *pin.cells.add(base as usize) = (word0 & 0xFFFF_FFFF_0000_0000) | next_shape;
-        *pin.cells.add(word_index as usize) = value.to_bits();
-    }
-    true
-}
-
-#[inline(always)]
-fn fast_set_prop(pin: &Pin, cache: InlineCache, target: Value, value: Value) -> bool {
-    let Some(id) = target.as_object() else {
-        return false;
-    };
-    match cache.kind() {
-        IcKind::TransitionInline => fast_transition_set(pin, cache, id, value),
-        IcKind::OwnInline => fast_own_inline_set(pin, cache, id, value),
-        IcKind::Polymorphic => super::ic::fast_pic_set(pin.raw(), cache, id, value),
-        _ => false,
-    }
-}
-
-#[inline(always)]
-fn fast_own_inline_set(pin: &Pin, cache: InlineCache, id: ObjectId, value: Value) -> bool {
-    if cache.slot_or_pic & 0x8000_0000 != 0 || (cache.aux >> 8) & 1 == 0 {
-        return false;
-    }
-    let slot = cache.slot_or_pic & 0x7FFF;
-    let base = cell_base(id);
-    let word_index = base + 4 + slot;
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; the shape check and inline_cap bound the slot inside the cell.
-    unsafe {
-        let shape_word = *pin.cells.add(base as usize);
-        if (shape_word as u32) != cache.shape.0 {
-            return false;
-        }
-        let word3 = *pin.cells.add((base + 3) as usize);
-        if word3 & u64::from(FLAG_IS_PROTO) != 0 {
-            return false;
-        }
-        if slot >= ((word3 >> 24) & 0xFF) as u32 {
-            return false;
-        }
-        *pin.cells.add(word_index as usize) = value.to_bits();
-    }
-    true
-}
-
-#[inline(always)]
-fn fast_get_elem(pin: &Pin, vm: &Vm, obj: Value, key: Value) -> Option<Value> {
-    let id = obj.as_object()?;
-    let index = super::ic::element_value_to_index(vm, key)?;
-    let base = cell_base(id);
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; header words lie inside the object's cell.
-    let (word1, word3) = unsafe {
-        (
-            *pin.cells.add((base + 1) as usize),
-            *pin.cells.add((base + 3) as usize),
-        )
-    };
-    let kind = (word3 >> 16) & 0xFF;
-    if kind == ObjectKind::TypedArray as u64 {
-        return super::property::fast_typed_get_inline(vm, id, index);
-    }
-    if kind == ObjectKind::Host as u64 {
-        return None;
-    }
-    let elements = ElementsId::from_raw(word1 as u32)?;
-    let value = vm.heap.elements.get_elem(elements, index)?;
-    if value.is_empty() { None } else { Some(value) }
-}
-
-#[inline(always)]
-fn fast_set_elem(pin: &Pin, vm: &mut Vm, target: Value, key: Value, value: Value) -> Option<bool> {
-    let id = target.as_object()?;
-    let index = super::ic::element_value_to_index(vm, key)?;
-    let base = cell_base(id);
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; header words lie inside the object's cell.
-    let (word1, word3) = unsafe {
-        (
-            *pin.cells.add((base + 1) as usize),
-            *pin.cells.add((base + 3) as usize),
-        )
-    };
-    let kind = (word3 >> 16) & 0xFF;
-    if kind == ObjectKind::Host as u64 {
-        return None;
-    }
-    if kind == ObjectKind::TypedArray as u64 {
-        return super::property::fast_typed_set_inline(vm, id, index, value);
-    }
-    let elements = ElementsId::from_raw(word1 as u32)?;
-    Some(vm.heap.elements.set_elem(elements, index, value))
 }
 
 impl Vm {
@@ -484,30 +367,93 @@ impl Vm {
                 }
                 Opcode::LoadPrim => {
                     let a = decode_a(word);
-                    let value = match decode_bx(word) {
-                        0 => Value::UNDEFINED,
-                        1 => Value::NULL,
-                        2 => Value::FALSE,
-                        3 => Value::TRUE,
-                        4 => Value::EMPTY,
-                        5 => pin.reg(reg_base),
-                        _ => Value::UNDEFINED,
+                    let which = decode_bx(word);
+                    let value = if which == 1 {
+                        Value::NULL
+                    } else if which == 5 {
+                        pin.reg(reg_base)
+                    } else if which == 0 {
+                        Value::UNDEFINED
+                    } else if which == 2 {
+                        Value::FALSE
+                    } else if which == 3 {
+                        Value::TRUE
+                    } else if which == 4 {
+                        Value::EMPTY
+                    } else {
+                        Value::UNDEFINED
                     };
                     pin.set_reg(reg_base + usize::from(a), value);
                 }
-                Opcode::BitAnd
-                | Opcode::BitOr
-                | Opcode::BitXor
-                | Opcode::Shl
-                | Opcode::Shr
-                | Opcode::Ushr => {
+                Opcode::BitAnd => {
                     let a = decode_a(word);
                     let left = pin.reg(reg_base + usize::from(decode_b(word)));
                     let right = pin.reg(reg_base + usize::from(decode_c(word)));
-                    if let Some(value) = fast_bit_op(op, left, right) {
+                    if let Some(value) = fast_bit_op(Opcode::BitAnd, left, right) {
                         pin.set_reg(reg_base + usize::from(a), value);
                     } else {
-                        let result = super::ops::bitwise_slow(self, op, left, right, instr_pc);
+                        let result =
+                            super::ops::bitwise_slow(self, Opcode::BitAnd, left, right, instr_pc);
+                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                    }
+                }
+                Opcode::BitOr => {
+                    let a = decode_a(word);
+                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
+                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
+                    if let Some(value) = fast_bit_op(Opcode::BitOr, left, right) {
+                        pin.set_reg(reg_base + usize::from(a), value);
+                    } else {
+                        let result =
+                            super::ops::bitwise_slow(self, Opcode::BitOr, left, right, instr_pc);
+                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                    }
+                }
+                Opcode::BitXor => {
+                    let a = decode_a(word);
+                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
+                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
+                    if let Some(value) = fast_bit_op(Opcode::BitXor, left, right) {
+                        pin.set_reg(reg_base + usize::from(a), value);
+                    } else {
+                        let result =
+                            super::ops::bitwise_slow(self, Opcode::BitXor, left, right, instr_pc);
+                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                    }
+                }
+                Opcode::Shl => {
+                    let a = decode_a(word);
+                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
+                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
+                    if let Some(value) = fast_bit_op(Opcode::Shl, left, right) {
+                        pin.set_reg(reg_base + usize::from(a), value);
+                    } else {
+                        let result =
+                            super::ops::bitwise_slow(self, Opcode::Shl, left, right, instr_pc);
+                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                    }
+                }
+                Opcode::Shr => {
+                    let a = decode_a(word);
+                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
+                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
+                    if let Some(value) = fast_bit_op(Opcode::Shr, left, right) {
+                        pin.set_reg(reg_base + usize::from(a), value);
+                    } else {
+                        let result =
+                            super::ops::bitwise_slow(self, Opcode::Shr, left, right, instr_pc);
+                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                    }
+                }
+                Opcode::Ushr => {
+                    let a = decode_a(word);
+                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
+                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
+                    if let Some(value) = fast_bit_op(Opcode::Ushr, left, right) {
+                        pin.set_reg(reg_base + usize::from(a), value);
+                    } else {
+                        let result =
+                            super::ops::bitwise_slow(self, Opcode::Ushr, left, right, instr_pc);
                         apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                     }
                 }
@@ -569,11 +515,10 @@ impl Vm {
                     let source = pin.reg(reg_base + usize::from(decode_b(word)));
                     let imm = i32::from(decode_imm8(word));
                     if source.is_i32() {
-                        let sum = i64::from(source.as_i32_unchecked()) + i64::from(imm);
-                        let value = if i32::try_from(sum).is_ok() {
-                            Value::from_i32(sum as i32)
-                        } else {
-                            Value::from_f64(sum as f64)
+                        let x = source.as_i32_unchecked();
+                        let value = match x.checked_add(imm) {
+                            Some(sum) => Value::from_i32(sum),
+                            None => Value::from_f64((i64::from(x) + i64::from(imm)) as f64),
                         };
                         pin.set_reg(reg_base + usize::from(a), value);
                     } else {
@@ -756,7 +701,7 @@ impl Vm {
                     let c = decode_c(word);
                     let obj = pin.reg(reg_base + usize::from(decode_b(word)));
                     let cache = pin.ic_at(c);
-                    if cache.kind() == IcKind::OwnInline
+                    if cache.aux & 0xFF == IcKind::OwnInline as u32
                         && let Some(id) = obj.as_object()
                         && let Some(value) = own_inline_get(&pin, cache, id)
                     {
@@ -942,7 +887,37 @@ impl Vm {
                     apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                 }
                 Opcode::Ext => {
-                    let outcome = cold_ops::exec_ext(self, host, instr_pc, &mut pc);
+                    let op_byte = decode_a(word);
+                    // SAFETY: verify_chunk bounds both words of every Ext
+                    // instruction and the active frame pins the chunk code.
+                    let payload = unsafe { *pin.code.add(instr_pc as usize + 1) };
+                    if op_byte == ExtOp::CheckTdz as u8 {
+                        let value = pin.reg(reg_base + usize::from(decode_bx(word) as u8));
+                        if !value.is_empty() {
+                            pc = instr_pc + 2;
+                            continue;
+                        }
+                    } else if let Some(result) = match op_byte {
+                        op if op == ExtOp::Gt as u8 || op == ExtOp::Ge as u8 => {
+                            let left = pin.reg(reg_base + usize::from(payload as u8));
+                            let right = pin.reg(reg_base + usize::from((payload >> 8) as u8));
+                            compare_fast(ext_ordered_opcode(op), right, left)
+                        }
+                        op if op == ExtOp::StrictNotEq as u8 => {
+                            let left = pin.reg(reg_base + usize::from(payload as u8));
+                            let right = pin.reg(reg_base + usize::from((payload >> 8) as u8));
+                            Some(ext_strict_not_eq(self, left, right))
+                        }
+                        _ => None,
+                    } {
+                        pc = instr_pc + 2;
+                        pin.set_reg(
+                            reg_base + usize::from(decode_bx(word) as u8),
+                            bool_value(result),
+                        );
+                        continue;
+                    }
+                    let outcome = cold_ops::exec_ext(self, host, instr_pc, &mut pc, word, payload);
                     match outcome {
                         super::ExtOutcome::Continue => {
                             pin.reload_regs(self);
@@ -956,314 +931,6 @@ impl Vm {
                 }
             }
         }
-    }
-}
-
-fn fast_return(
-    vm: &mut Vm,
-    pin: &mut Pin,
-    value: Value,
-    pc: &mut u32,
-    chunk_id: &mut ChunkId,
-    reg_base: &mut usize,
-) -> bool {
-    let Some(frame) = vm.frames.last().copied() else {
-        return false;
-    };
-    if vm.frames.len() < 2 {
-        return false;
-    }
-    if frame.flags & (FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR) != 0 {
-        return false;
-    }
-    if vm.open_upvals_top >= frame.reg_base {
-        return false;
-    }
-    if frame.has_cold() {
-        let Some(cold) = vm.cold_frames.get(frame.cold_idx as usize) else {
-            return false;
-        };
-        if cold.pending_completion.is_some() {
-            return false;
-        }
-    }
-    let mut value = value;
-    if frame.has_flag(FRAME_IS_CONSTRUCT) {
-        let instance = pin.reg(frame.reg_base as usize);
-        if !value.is_object() {
-            value = instance;
-        }
-    }
-    let caller: CallFrame = vm.frames[vm.frames.len() - 2];
-    if !pin.reload_chunk(vm, caller.chunk) {
-        return false;
-    }
-    let top = super::call::caller_top(vm, caller);
-    if let Some(entry) = vm.chunks.get_mut(frame.chunk) {
-        entry.active_frames = entry.active_frames.saturating_sub(1);
-    }
-    if frame.has_cold() {
-        let index = frame.cold_idx as usize;
-        if index + 1 == vm.cold_frames.len() {
-            vm.cold_frames.pop();
-        } else if let Some(cold) = vm.cold_frames.get_mut(index) {
-            *cold = CallFrameCold::new();
-        }
-    }
-    vm.frames.pop();
-    vm.active_frames = vm.active_frames.saturating_sub(1);
-    if vm.regs.len() < top {
-        vm.regs.resize(top, Value::UNDEFINED);
-    } else {
-        vm.regs.truncate(top);
-    }
-    *pc = caller.pc;
-    *chunk_id = caller.chunk;
-    *reg_base = caller.reg_base as usize;
-    pin.reload_regs(vm);
-    pin.reload_cells(vm);
-    let dest = caller.reg_base as usize + usize::from(frame.ret_dst);
-    if dest < vm.regs.len() {
-        pin.set_reg(dest, value);
-    }
-    true
-}
-
-#[inline(always)]
-fn fast_add(left: Value, right: Value) -> Option<Value> {
-    if Value::both_i32(left, right) {
-        let sum = i64::from(left.as_i32_unchecked()) + i64::from(right.as_i32_unchecked());
-        return Some(if i32::try_from(sum).is_ok() {
-            Value::from_i32(sum as i32)
-        } else {
-            Value::from_f64(sum as f64)
-        });
-    }
-    if left.is_number() && right.is_number() {
-        let sum = left.as_f64().unwrap_or(f64::NAN) + right.as_f64().unwrap_or(f64::NAN);
-        return Some(Value::from_number(sum));
-    }
-    None
-}
-
-#[inline(always)]
-fn fast_sub(left: Value, right: Value) -> Option<Value> {
-    if Value::both_i32(left, right) {
-        let diff = i64::from(left.as_i32_unchecked()) - i64::from(right.as_i32_unchecked());
-        return Some(if i32::try_from(diff).is_ok() {
-            Value::from_i32(diff as i32)
-        } else {
-            Value::from_f64(diff as f64)
-        });
-    }
-    if left.is_number() && right.is_number() {
-        let diff = left.as_f64().unwrap_or(f64::NAN) - right.as_f64().unwrap_or(f64::NAN);
-        return Some(Value::from_number(diff));
-    }
-    None
-}
-
-#[inline(always)]
-fn fast_mul(left: Value, right: Value) -> Option<Value> {
-    if Value::both_i32(left, right) {
-        return Some(mul_i32(left.as_i32_unchecked(), right.as_i32_unchecked()));
-    }
-    if left.is_number() && right.is_number() {
-        let product = left.as_f64().unwrap_or(f64::NAN) * right.as_f64().unwrap_or(f64::NAN);
-        return Some(Value::from_number(product));
-    }
-    None
-}
-
-fn mul_i32(left: i32, right: i32) -> Value {
-    if left == 0 || right == 0 {
-        let negative = (left < 0) != (right < 0);
-        return if negative {
-            Value::from_f64(-0.0)
-        } else {
-            Value::from_i32(0)
-        };
-    }
-    let product = i64::from(left) * i64::from(right);
-    if i32::try_from(product).is_ok() {
-        Value::from_i32(product as i32)
-    } else {
-        Value::from_f64(product as f64)
-    }
-}
-
-#[inline(always)]
-fn number_to_i32(value: Value) -> i32 {
-    if value.is_i32() {
-        return value.as_i32_unchecked();
-    }
-    let number = value.as_f64_unchecked();
-    if !number.is_finite() || number == 0.0 {
-        return 0;
-    }
-    let truncated = number.trunc();
-    let modulo = truncated.rem_euclid(4_294_967_296.0);
-    modulo as u32 as i32
-}
-
-#[inline(always)]
-fn fast_bit_op(op: Opcode, left: Value, right: Value) -> Option<Value> {
-    if !(Value::both_i32(left, right) || (left.is_number() && right.is_number())) {
-        return None;
-    }
-    let x = number_to_i32(left);
-    let y = number_to_i32(right);
-    let value = match op {
-        Opcode::BitAnd => x & y,
-        Opcode::BitOr => x | y,
-        Opcode::BitXor => x ^ y,
-        Opcode::Shl => x.wrapping_shl(y as u32 & 31),
-        Opcode::Shr => x.wrapping_shr(y as u32 & 31),
-        Opcode::Ushr => ((x as u32) >> (y as u32 & 31)) as i32,
-        _ => return None,
-    };
-    Some(Value::from_i32(value))
-}
-
-#[inline(always)]
-fn strict_eq_fast(left: Value, right: Value) -> Option<bool> {
-    if left.to_bits() == right.to_bits() {
-        if left.is_f64() && left.as_f64_unchecked().is_nan() {
-            return Some(false);
-        }
-        return Some(true);
-    }
-    if left.is_number() && right.is_number() {
-        let a = left.as_f64().unwrap_or(f64::NAN);
-        let b = right.as_f64().unwrap_or(f64::NAN);
-        return Some(a == b);
-    }
-    None
-}
-
-const CLOSED_UPVAL_SLOT: u32 = u32::MAX;
-
-#[inline]
-fn fast_read_upval(pin: &Pin, vm: &Vm, index: usize) -> Option<Value> {
-    let frame = vm.frames.last()?;
-    let base = cell_base(frame.closure);
-    // SAFETY: the closure ObjectId comes from alloc_object cells, which never
-    // shrink; its payload word lies inside the cell.
-    let payload = unsafe { *pin.cells.add((base + 2) as usize) } as u32;
-    let closure = vm.heap.closures.get_raw(payload)?;
-    let upval = closure.upvalues.get(index)?;
-    let raw = upval.raw();
-    if let Some(&slot) = vm.open_by_upval.get(raw as usize)
-        && slot != CLOSED_UPVAL_SLOT
-    {
-        if slot as usize >= vm.regs.len() {
-            return Some(Value::UNDEFINED);
-        }
-        return Some(pin.reg(slot as usize));
-    }
-    vm.heap.upvalues.get_raw(raw).map(|cell| cell.value)
-}
-
-#[inline]
-fn fast_write_upval(pin: &Pin, vm: &mut Vm, index: usize, value: Value) -> bool {
-    let Some(frame) = vm.frames.last().copied() else {
-        return false;
-    };
-    let base = cell_base(frame.closure);
-    // SAFETY: the closure ObjectId comes from alloc_object cells, which never
-    // shrink; its payload word lies inside the cell.
-    let payload = unsafe { *pin.cells.add((base + 2) as usize) } as u32;
-    let Some(upval) = vm
-        .heap
-        .closures
-        .get_raw(payload)
-        .and_then(|closure| closure.upvalues.get(index).copied())
-    else {
-        return false;
-    };
-    let raw = upval.raw();
-    if let Some(&slot) = vm.open_by_upval.get(raw as usize)
-        && slot != CLOSED_UPVAL_SLOT
-    {
-        if (slot as usize) < vm.regs.len() {
-            pin.set_reg(slot as usize, value);
-        }
-        return true;
-    }
-    if let Some(cell) = vm.heap.upvalues.get_raw_mut(raw) {
-        cell.value = value;
-        return true;
-    }
-    false
-}
-
-#[inline(always)]
-fn compare_fast(op: Opcode, left: Value, right: Value) -> Option<bool> {
-    if Value::both_i32(left, right) {
-        let x = left.as_i32_unchecked();
-        let y = right.as_i32_unchecked();
-        return Some(if op == Opcode::Lt { x < y } else { x <= y });
-    }
-    if left.is_number() && right.is_number() {
-        let x = left.as_f64().unwrap_or(f64::NAN);
-        let y = right.as_f64().unwrap_or(f64::NAN);
-        return Some(if op == Opcode::Lt { x < y } else { x <= y });
-    }
-    None
-}
-
-#[inline(never)]
-#[cold]
-fn cold_compare(vm: &mut Vm, op: Opcode, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    if op == Opcode::Lt {
-        super::ops::lt_slow(vm, left, right, instr_pc)
-    } else {
-        super::ops::le_slow(vm, left, right, instr_pc)
-    }
-}
-
-fn mod_op(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    if Value::both_i32(left, right) {
-        let divisor = right.as_i32_unchecked();
-        if divisor == 0 {
-            return OpResult::Value(Value::from_f64(f64::NAN));
-        }
-        let dividend = left.as_i32_unchecked();
-        let rem = i64::from(dividend) % i64::from(divisor);
-        if rem == 0 && dividend < 0 {
-            return OpResult::Value(Value::from_f64(-0.0));
-        }
-        return OpResult::Value(Value::from_i32(rem as i32));
-    }
-    if left.is_number() && right.is_number() {
-        let rem = left.as_f64().unwrap_or(f64::NAN) % right.as_f64().unwrap_or(f64::NAN);
-        return OpResult::Value(Value::from_number(rem));
-    }
-    super::ops::mod_slow(vm, left, right, instr_pc)
-}
-
-fn compare_op(vm: &mut Vm, op: Opcode, left: Value, right: Value, instr_pc: u32) -> OpResult {
-    match compare_fast(op, left, right) {
-        Some(value) => OpResult::Value(bool_value(value)),
-        None => cold_compare(vm, op, left, right, instr_pc),
-    }
-}
-
-#[inline]
-fn compare_verdict(
-    vm: &mut Vm,
-    op: Opcode,
-    left: Value,
-    right: Value,
-    instr_pc: u32,
-) -> CompareVerdict {
-    if let Some(value) = compare_fast(op, left, right) {
-        return CompareVerdict::Bool(value);
-    }
-    match cold_compare(vm, op, left, right, instr_pc) {
-        OpResult::Value(value) => CompareVerdict::Bool(super::ops::to_boolean(vm, value)),
-        OpResult::Caught => CompareVerdict::Caught,
-        OpResult::Unhandled => CompareVerdict::Unhandled,
     }
 }
 

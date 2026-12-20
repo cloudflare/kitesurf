@@ -257,7 +257,7 @@ fn call_spread(
     }
 }
 
-/// Executes one extended opcode whose operand word follows `instr_pc`.
+/// Executes one extended opcode from its pre-decoded header and payload words.
 #[cold]
 #[inline(never)]
 pub(crate) fn exec_ext(
@@ -265,17 +265,9 @@ pub(crate) fn exec_ext(
     host: &mut dyn HostHooks<Vm>,
     instr_pc: u32,
     pc: &mut u32,
+    header: u32,
+    payload: u32,
 ) -> ExtOutcome {
-    let Some(chunk) = top_chunk(vm) else {
-        return ExtOutcome::Unhandled;
-    };
-    let Some((header, payload)) = read_ext_words(vm, chunk, instr_pc) else {
-        return error_outcome(
-            vm,
-            instr_pc,
-            JsError::new(ErrorKind::InternalError, "truncated ext instruction"),
-        );
-    };
     *pc = instr_pc + 2;
     let op_byte = (header >> 8) as u8;
     let Some(op) = decode_extop(op_byte) else {
@@ -294,13 +286,6 @@ pub(crate) fn exec_ext(
     let outcome = run_ext(vm, host, op, args, payload, instr_pc, pc, base);
     vm.exit_roots(base_roots);
     outcome
-}
-
-fn read_ext_words(vm: &Vm, chunk: ChunkId, instr_pc: u32) -> Option<(u32, u32)> {
-    let body = vm.chunks.get(chunk)?.as_resident()?;
-    let header = *body.code.get(instr_pc as usize)?;
-    let payload = *body.code.get(instr_pc as usize + 1)?;
-    Some((header, payload))
 }
 
 #[allow(clippy::too_many_arguments)]
