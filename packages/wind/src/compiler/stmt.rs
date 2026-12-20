@@ -14,6 +14,9 @@ use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
 use crate::parser::ast::*;
 
+#[path = "for_await.rs"]
+mod for_await;
+
 type R = Result<(), JsError>;
 
 struct BlockExit {
@@ -213,8 +216,17 @@ impl<'a> Compiler<'a> {
                 self.compile_for_in(left, *right, *body, None, span, ctx)
             }
             StmtKind::ForOf {
-                left, right, body, ..
-            } => self.compile_for_of(left, *right, *body, None, span, ctx),
+                left,
+                right,
+                body,
+                is_await,
+            } => {
+                if *is_await {
+                    self.compile_for_await(left, *right, *body, None, span, ctx)
+                } else {
+                    self.compile_for_of(left, *right, *body, None, span, ctx)
+                }
+            }
             StmtKind::Switch {
                 discriminant,
                 cases,
@@ -561,70 +573,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn compile_for_of(
-        &mut self,
-        left: &ForHead,
-        right: ExprId,
-        body: StmtId,
-        label: Option<Atom>,
-        span: Span,
-        ctx: &mut Ctx,
-    ) -> Result<(), JsError> {
-        let scope_exit = self.enter_for_head_scope(left, span)?;
-        let result = self.compile_for_of_body(left, right, body, label, span, ctx);
-        if let Some(exit) = scope_exit {
-            self.leave_lexical_scope(exit, span);
-        }
-        result
-    }
-
-    fn compile_for_of_body(
-        &mut self,
-        left: &ForHead,
-        right: ExprId,
-        body: StmtId,
-        label: Option<Atom>,
-        span: Span,
-        ctx: &mut Ctx,
-    ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let obj = self.alloc_temp(span)?;
-        self.compile_expr_to(right, obj)?;
-        let iter = self.alloc_hidden_local(span)?;
-        self.emit_ext(ExtOp::GetIter, iter as u16, obj as u32, span);
-        let loop_label = self.new_label();
-        let done = self.new_label();
-        self.bind_label(loop_label);
-        let iter_mark = self.temp_mark();
-        let val = self.alloc_temp(span)?;
-        let pc = self.ctx().code.len();
-        self.emit_ext(
-            ExtOp::IterNext,
-            (val as u16) | ((iter as u16) << 8),
-            0,
-            span,
-        );
-        self.add_fixup(pc, done, FixupKind::ExtRel24);
-        let assigned = self.assign_for_head(left, val, span);
-        if assigned.is_ok() {
-            self.ctx_mut().break_stack.push((label, done, loop_label));
-            let body_result = self.compile_stmt_with(body, ctx);
-            self.ctx_mut().break_stack.pop();
-            if let Err(err) = body_result {
-                self.free_temps(iter_mark);
-                self.free_temps(mark);
-                return Err(err);
-            }
-        }
-        self.free_temps(iter_mark);
-        assigned?;
-        self.emit_jmp_label(loop_label, span);
-        self.bind_label(done);
-        self.emit_ext(ExtOp::IterClose, iter as u16, 0, span);
-        self.free_temps(mark);
-        Ok(())
-    }
-
     fn compile_switch(
         &mut self,
         discriminant: ExprId,
@@ -967,8 +915,17 @@ impl<'a> Compiler<'a> {
                 self.compile_for_in(left, *right, *body, Some(label), node.span, ctx)
             }
             StmtKind::ForOf {
-                left, right, body, ..
-            } => self.compile_for_of(left, *right, *body, Some(label), node.span, ctx),
+                left,
+                right,
+                body,
+                is_await,
+            } => {
+                if *is_await {
+                    self.compile_for_await(left, *right, *body, Some(label), node.span, ctx)
+                } else {
+                    self.compile_for_of(left, *right, *body, Some(label), node.span, ctx)
+                }
+            }
             _ => Ok(()),
         }
         .map_err(|err| err.with_span(span))
