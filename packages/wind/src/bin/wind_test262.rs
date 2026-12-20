@@ -36,7 +36,11 @@ function __ks_make_global() {
   return new Proxy({}, {
     get: function(target, key) { return __ks_global_get(key); },
     set: function(target, key, value) { __ks_global_set(key, value); return true; },
-    has: function(target, key) { return __ks_global_has(key); }
+    has: function(target, key) { return __ks_global_has(key); },
+    getOwnPropertyDescriptor: function(target, key) {
+      if (!__ks_global_has(key)) return undefined;
+      return { value: __ks_global_get(key), writable: true, enumerable: true, configurable: true };
+    }
   });
 }
 var globalThis = __ks_make_global();
