@@ -1,0 +1,260 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! RegExp compilation with duplicate named capture group backreferences.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+
+use super::super::R;
+use super::super::regexp_cache::{CompiledRegExp, RegExpCache, RegExpMatch};
+use super::backtrack::OwnRegex;
+use crate::heap::Heap;
+use crate::parser::RegExpFlags;
+use crate::value::StringId;
+
+const PATTERN_CACHE_CAPACITY: usize = 64;
+
+thread_local! {
+    static RAW_CACHE: RefCell<RegExpCache> = RefCell::new(RegExpCache::new());
+    static PATTERN_CACHE: RefCell<PatternCache> = RefCell::new(PatternCache::default());
+}
+
+/// A compiled pattern, with a backtracking override for duplicate named backrefs.
+#[derive(Debug)]
+pub struct CompiledPattern {
+    regress: Rc<CompiledRegExp>,
+    own: Option<OwnRegex>,
+}
+
+impl CompiledPattern {
+    /// Matches a heap string, using UTF-16 code unit offsets.
+    pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
+        if let Some(own) = &self.own {
+            return own.exec_heap(heap, input, start);
+        }
+        self.regress.exec_heap(heap, input, start)
+    }
+}
+
+#[derive(Default)]
+struct PatternCache {
+    entries: VecDeque<PatternEntry>,
+}
+
+struct PatternEntry {
+    pattern: Box<[u16]>,
+    flags: RegExpFlags,
+    compiled: Rc<CompiledPattern>,
+}
+
+/// Compiles a pattern from a heap string, caching by pattern and flags.
+pub fn compile(vm: &crate::vm::Vm, source: StringId, flags: RegExpFlags) -> R<Rc<CompiledPattern>> {
+    let units = vm.heap.strings.code_units(source);
+    PATTERN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(position) = cache
+            .entries
+            .iter()
+            .position(|entry| entry.flags == flags && entry.pattern.as_ref() == units)
+            && let Some(entry) = cache.entries.remove(position)
+        {
+            let compiled = Rc::clone(&entry.compiled);
+            cache.entries.push_back(entry);
+            return Ok(compiled);
+        }
+        let compiled = Rc::new(compile_variants(&units, flags)?);
+        if cache.entries.len() >= PATTERN_CACHE_CAPACITY {
+            cache.entries.pop_front();
+        }
+        cache.entries.push_back(PatternEntry {
+            pattern: units.into(),
+            flags,
+            compiled: Rc::clone(&compiled),
+        });
+        Ok(compiled)
+    })
+}
+
+fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
+    let regress = RAW_CACHE.with(|cell| cell.borrow_mut().compile(units, flags))?;
+    let scan = scan_pattern(units, flags);
+    let own = if has_duplicate_backref(&scan) {
+        OwnRegex::compile(units, flags)
+    } else {
+        None
+    };
+    Ok(CompiledPattern { regress, own })
+}
+
+struct ScanResult {
+    named: Vec<(String, u32)>,
+    backrefs: Vec<Backref>,
+}
+
+struct Backref {
+    name: String,
+}
+
+fn has_duplicate_backref(scan: &ScanResult) -> bool {
+    let mut names: HashMap<&str, Vec<u32>> = HashMap::new();
+    for (name, group) in &scan.named {
+        names.entry(name.as_str()).or_default().push(*group);
+    }
+    scan.backrefs.iter().any(|backref| {
+        names
+            .get(backref.name.as_str())
+            .is_some_and(|groups| groups.len() > 1)
+    })
+}
+
+fn scan_pattern(units: &[u16], flags: RegExpFlags) -> ScanResult {
+    let unicode_sets = flags.0 & RegExpFlags::UNICODE_SETS != 0;
+    let mut named = Vec::new();
+    let mut backrefs = Vec::new();
+    let mut group_count = 0u32;
+    let mut class_depth = 0u32;
+    let mut index = 0usize;
+    while index < units.len() {
+        let unit = units[index];
+        if unit == u16::from(b'\\') {
+            index += 1;
+            if class_depth == 0
+                && units.get(index) == Some(&u16::from(b'k'))
+                && units.get(index + 1) == Some(&u16::from(b'<'))
+            {
+                let (name, next) = read_group_name(units, index + 2);
+                if let Some(name) = name {
+                    backrefs.push(Backref { name });
+                }
+                index = next;
+                continue;
+            }
+            index = (index + 1).min(units.len());
+            continue;
+        }
+        if class_depth > 0 {
+            if unit == u16::from(b']') {
+                class_depth -= 1;
+            } else if unicode_sets && unit == u16::from(b'[') {
+                class_depth += 1;
+            }
+            index += 1;
+            continue;
+        }
+        if unit == u16::from(b'[') {
+            class_depth = 1;
+            index += 1;
+            continue;
+        }
+        if unit != u16::from(b'(') {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let Some(&next) = units.get(index) else {
+            group_count += 1;
+            continue;
+        };
+        if next != u16::from(b'?') {
+            group_count += 1;
+            continue;
+        }
+        index += 1;
+        if units.get(index) != Some(&u16::from(b'<')) {
+            continue;
+        }
+        if matches!(units.get(index + 1), Some(&u) if u == u16::from(b'=') || u == u16::from(b'!'))
+        {
+            continue;
+        }
+        group_count += 1;
+        let (name, next_index) = read_group_name(units, index + 1);
+        if let Some(name) = name {
+            named.push((name, group_count));
+        }
+        index = next_index;
+    }
+    ScanResult { named, backrefs }
+}
+
+pub(super) fn read_group_name(units: &[u16], start: usize) -> (Option<String>, usize) {
+    let mut out: Vec<u16> = Vec::new();
+    let mut index = start;
+    while index < units.len() {
+        let unit = units[index];
+        index += 1;
+        if unit == u16::from(b'>') {
+            if out.is_empty() {
+                return (None, index);
+            }
+            return (Some(String::from_utf16_lossy(&out)), index);
+        }
+        if unit == u16::from(b'\\') {
+            let (code, next) = decode_name_escape(units, index);
+            if let Some(code) = code {
+                push_code_point(&mut out, code);
+            }
+            index = next;
+            continue;
+        }
+        out.push(unit);
+    }
+    (None, index)
+}
+
+fn push_code_point(out: &mut Vec<u16>, code: u32) {
+    if code <= 0xFFFF {
+        out.push(code as u16);
+        return;
+    }
+    let adjusted = code - 0x1_0000;
+    out.push(0xD800 + ((adjusted >> 10) as u16));
+    out.push(0xDC00 + ((adjusted & 0x3FF) as u16));
+}
+
+fn decode_name_escape(units: &[u16], index: usize) -> (Option<u32>, usize) {
+    if units.get(index) != Some(&u16::from(b'u')) {
+        let next = (index + 1).min(units.len());
+        let code = units.get(index).map(|&unit| u32::from(unit));
+        return (code, next);
+    }
+    let mut cursor = index + 1;
+    let braced = units.get(cursor) == Some(&u16::from(b'{'));
+    if braced {
+        cursor += 1;
+    }
+    let limit = if braced { 6 } else { 4 };
+    let mut value = 0u32;
+    let mut digits = 0u8;
+    while let Some(&unit) = units.get(cursor) {
+        if braced && unit == u16::from(b'}') {
+            cursor += 1;
+            return ((digits > 0).then_some(value), cursor);
+        }
+        let Some(digit) = hex_value(unit) else {
+            break;
+        };
+        value = (value << 4) | digit;
+        digits += 1;
+        cursor += 1;
+        if digits > limit || value > 0x10_FFFF {
+            return (None, cursor);
+        }
+    }
+    if braced || digits == 0 {
+        return (None, cursor);
+    }
+    (Some(value), cursor)
+}
+
+fn hex_value(unit: u16) -> Option<u32> {
+    match unit {
+        0x30..=0x39 => Some(u32::from(unit - 0x30)),
+        0x41..=0x46 => Some(u32::from(unit - 0x41 + 10)),
+        0x61..=0x66 => Some(u32::from(unit - 0x61 + 10)),
+        _ => None,
+    }
+}
