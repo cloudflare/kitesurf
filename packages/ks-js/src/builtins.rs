@@ -4,4 +4,5 @@
 
 //! Built-in ECMAScript core kernels and constructors.
 
+pub mod array_ops;
 pub mod collections_ops;
