@@ -6,7 +6,9 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+#[cfg(not(target_arch = "wasm32"))]
+use std::cell::Cell;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -47,7 +49,10 @@ use style::values::{AtomIdent, AtomString};
 use style::Atom;
 use stylo_dom::ElementState;
 
-use crate::element::{ElementData, NamespaceId};
+use crate::element::{
+    ElementData, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_PART, EL_HAS_PRES_HINTS,
+    EL_HAS_STYLE_ATTR, EL_IS_LINK,
+};
 use crate::{Damage, Document, NodeId, NodeKind};
 
 static NS_ALL: [M5Namespace; 7] = [
@@ -63,21 +68,53 @@ static NS_ALL: [M5Namespace; 7] = [
 thread_local! {
     static HINT_BLOCKS: RefCell<Vec<ServoArc<Locked<PropertyDeclarationBlock>>>> =
         const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
     static CURRENT_DOC: Cell<*const Document> = const { Cell::new(std::ptr::null()) };
+}
+
+#[cfg(target_arch = "wasm32")]
+static CURRENT_DOC: std::sync::atomic::AtomicPtr<Document> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn current_doc_ptr() -> *const Document {
+    CURRENT_DOC.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn set_current_doc_ptr(ptr: *const Document) -> *const Document {
+    CURRENT_DOC.swap(ptr.cast_mut(), std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn current_doc_ptr() -> *const Document {
+    CURRENT_DOC.with(|cell| cell.get())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn set_current_doc_ptr(ptr: *const Document) -> *const Document {
+    CURRENT_DOC.with(|cell| cell.replace(ptr))
 }
 
 struct DocGuard(*const Document);
 
 impl DocGuard {
     fn set(doc: &Document) -> Self {
-        let previous = CURRENT_DOC.with(|cell| cell.replace(doc as *const Document));
+        let previous = set_current_doc_ptr(doc as *const Document);
         Self(previous)
     }
 }
 
 impl Drop for DocGuard {
     fn drop(&mut self) {
-        CURRENT_DOC.with(|cell| cell.set(self.0));
+        set_current_doc_ptr(self.0);
     }
 }
 
@@ -123,7 +160,7 @@ impl fmt::Debug for WaveNode<'_> {
 impl<'a> WaveNode<'a> {
     #[inline(always)]
     fn doc(&self) -> &'a Document {
-        let ptr = CURRENT_DOC.with(|cell| cell.get());
+        let ptr = current_doc_ptr();
         // SAFETY: public entry points pin the document in CURRENT_DOC for the
         // whole call and WaveNode handles never escape that call.
         unsafe { &*ptr }
@@ -273,6 +310,10 @@ impl<'a> TShadowRoot for WaveNode<'a> {
 
 #[inline]
 fn flat_parent_element(doc: &Document, id: NodeId) -> Option<NodeId> {
+    if !doc.has_shadow_roots() && doc.assigned_slot.is_empty() {
+        let parent = doc.links(id)?.parent?;
+        return (doc.links(parent)?.kind == NodeKind::Element).then_some(parent);
+    }
     if !doc.assigned_slot.is_empty() {
         if let Some(&slot) = doc.assigned_slot.get(&id) {
             return Some(slot);
@@ -313,14 +354,14 @@ impl<'a> TNode for WaveNode<'a> {
     type ConcreteElement = WaveNode<'a>;
     type ConcreteDocument = WaveNode<'a>;
     type ConcreteShadowRoot = WaveNode<'a>;
-    fn parent_node(&self) -> Option<Self> { self.link(|l| l.parent) }
-    fn first_child(&self) -> Option<Self> { self.link(|l| l.first_child) }
-    fn last_child(&self) -> Option<Self> { self.link(|l| l.last_child) }
-    fn prev_sibling(&self) -> Option<Self> { self.link(|l| l.prev_sibling) }
-    fn next_sibling(&self) -> Option<Self> { self.link(|l| l.next_sibling) }
+    #[inline] fn parent_node(&self) -> Option<Self> { self.link(|l| l.parent) }
+    #[inline] fn first_child(&self) -> Option<Self> { self.link(|l| l.first_child) }
+    #[inline] fn last_child(&self) -> Option<Self> { self.doc().last_child(self.node_id()).map(|id| self.node(id)) }
+    #[inline] fn prev_sibling(&self) -> Option<Self> { self.doc().prev_sibling(self.node_id()).map(|id| self.node(id)) }
+    #[inline] fn next_sibling(&self) -> Option<Self> { self.link(|l| l.next_sibling) }
     fn owner_doc(&self) -> Self::ConcreteDocument { self.node(self.doc().root()) }
     fn is_in_document(&self) -> bool { true }
-    fn traversal_parent(&self) -> Option<Self::ConcreteElement> {
+    #[inline] fn traversal_parent(&self) -> Option<Self::ConcreteElement> {
         flat_parent_element(self.doc(), self.node_id()).map(|id| self.node(id))
     }
     fn opaque(&self) -> OpaqueNode { OpaqueNode(self.node_id().raw() as usize) }
@@ -385,10 +426,10 @@ impl<'a> selectors::Element for WaveNode<'a> {
     fn is_html_element_in_html_document(&self) -> bool {
         self.element().is_some_and(|el| el.ns.is_html()) && !self.doc().is_xml()
     }
-    fn has_local_name(&self, local_name: &M5LocalName) -> bool {
+    #[inline] fn has_local_name(&self, local_name: &M5LocalName) -> bool {
         self.element().is_some_and(|el| &el.local_name == local_name)
     }
-    fn has_namespace(&self, ns: &M5Namespace) -> bool {
+    #[inline] fn has_namespace(&self, ns: &M5Namespace) -> bool {
         self.element().is_some_and(|el| namespace_atom(el.ns) == ns)
     }
     fn is_same_type(&self, other: &Self) -> bool {
@@ -446,8 +487,8 @@ impl<'a> selectors::Element for WaveNode<'a> {
         _context: &mut MatchingContext<SelectorImpl>,
     ) -> bool { false }
     fn apply_selector_flags(&self, _flags: ElementSelectorFlags) {}
-    fn is_link(&self) -> bool {
-        self.element().is_some_and(|el| el.local_name == local_name!("a"))
+    #[inline] fn is_link(&self) -> bool {
+        self.element().is_some_and(|el| el.flags & EL_IS_LINK != 0)
     }
     fn is_html_slot_element(&self) -> bool {
         self.element().is_some_and(|el| el.ns.is_html() && &*el.local_name == "slot")
@@ -497,11 +538,15 @@ impl<'doc> TElement for WaveNode<'doc> {
     type ConcreteNode = WaveNode<'doc>;
     type TraversalChildrenIterator = TraversalChildren<'doc>;
     fn as_node(&self) -> Self::ConcreteNode { *self }
-    fn traversal_children(&self) -> LayoutIterator<Self::TraversalChildrenIterator> {
+    #[inline] fn traversal_children(&self) -> LayoutIterator<Self::TraversalChildrenIterator> {
         let doc = self.doc();
         let Some(el) = self.element() else {
             return LayoutIterator(TraversalChildren { doc, next: None, assigned: None });
         };
+        if !doc.has_shadow_roots() && doc.slot_assignments.is_empty() {
+            let next = doc.links(self.node_id()).and_then(|links| links.first_child);
+            return LayoutIterator(TraversalChildren { doc, next, assigned: None });
+        }
         if let Some(shadow) = el.shadow_root() {
             let next = doc.links(shadow).and_then(|links| links.first_child);
             return LayoutIterator(TraversalChildren { doc, next, assigned: None });
@@ -515,21 +560,21 @@ impl<'doc> TElement for WaveNode<'doc> {
         let next = doc.links(self.node_id()).and_then(|links| links.first_child);
         LayoutIterator(TraversalChildren { doc, next, assigned: None })
     }
-    fn is_html_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_html()) }
-    fn is_mathml_element(&self) -> bool { self.element().is_some_and(|el| el.ns == NamespaceId::MathMl) }
-    fn is_svg_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_svg()) }
+    #[inline] fn is_html_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_html()) }
+    #[inline] fn is_mathml_element(&self) -> bool { self.element().is_some_and(|el| el.ns == NamespaceId::MathMl) }
+    #[inline] fn is_svg_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_svg()) }
     fn inheritance_parent(&self) -> Option<Self> { TNode::traversal_parent(self) }
-    fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
+    #[inline] fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
         self.element()?.inline_style().map(|arc| arc.borrow_arc())
     }
     fn animation_rule(&self, _context: &SharedStyleContext) -> Option<ServoArc<Locked<PropertyDeclarationBlock>>> { None }
     fn transition_rule(&self, _context: &SharedStyleContext) -> Option<ServoArc<Locked<PropertyDeclarationBlock>>> { None }
-    fn state(&self) -> ElementState {
+    #[inline] fn state(&self) -> ElementState {
         self.element().map_or(ElementState::empty(), |el| el.state)
     }
-    fn has_part_attr(&self) -> bool { self.doc().attr(self.node_id(), &local_name!("part")).is_some() }
-    fn exports_any_part(&self) -> bool { self.doc().attr(self.node_id(), &local_name!("exportparts")).is_some() }
-    fn id(&self) -> Option<&Atom> { self.element().and_then(|el| el.id.as_ref()) }
+    #[inline] fn has_part_attr(&self) -> bool { self.element().is_some_and(|el| el.flags & EL_HAS_PART != 0) }
+    #[inline] fn exports_any_part(&self) -> bool { self.element().is_some_and(|el| el.flags & EL_HAS_EXPORTPARTS != 0) }
+    #[inline] fn id(&self) -> Option<&Atom> { self.element().and_then(|el| el.id.as_ref()) }
     fn each_class<F>(&self, mut callback: F) where F: FnMut(&AtomIdent) {
         if let Some(el) = self.element() {
             for class in el.classes(&self.doc().attr_pool) { callback(AtomIdent::cast(class)); }
@@ -549,7 +594,7 @@ impl<'doc> TElement for WaveNode<'doc> {
     unsafe fn unset_dirty_descendants(&self) {}
     fn store_children_to_process(&self, _n: isize) {}
     fn did_process_child(&self) -> isize { 0 }
-    unsafe fn ensure_data(&self) -> ElementDataMut<'_> {
+    #[inline] unsafe fn ensure_data(&self) -> ElementDataMut<'_> {
         self.element().expect("ensure_data on non-element").stylo_data.borrow_mut()
     }
     unsafe fn clear_data(&self) {
@@ -557,11 +602,11 @@ impl<'doc> TElement for WaveNode<'doc> {
             *el.stylo_data.borrow_mut() = style::data::ElementData::default();
         }
     }
-    fn has_data(&self) -> bool { true }
-    fn borrow_data(&self) -> Option<ElementDataRef<'_>> {
+    #[inline] fn has_data(&self) -> bool { true }
+    #[inline] fn borrow_data(&self) -> Option<ElementDataRef<'_>> {
         Some(self.element()?.stylo_data.borrow())
     }
-    fn mutate_data(&self) -> Option<ElementDataMut<'_>> {
+    #[inline] fn mutate_data(&self) -> Option<ElementDataMut<'_>> {
         Some(self.element()?.stylo_data.borrow_mut())
     }
     fn skip_item_display_fixup(&self) -> bool { false }
@@ -570,11 +615,14 @@ impl<'doc> TElement for WaveNode<'doc> {
     fn has_animations(&self, _context: &SharedStyleContext) -> bool { false }
     fn has_css_animations(&self, _context: &SharedStyleContext, _pseudo_element: Option<PseudoElement>) -> bool { false }
     fn has_css_transitions(&self, _context: &SharedStyleContext, _pseudo_element: Option<PseudoElement>) -> bool { false }
-    fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
+    #[inline] fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
         self.element().and_then(|el| el.shadow_root()).map(|id| self.node(id))
     }
-    fn containing_shadow(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
+    #[inline] fn containing_shadow(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
         let doc = self.doc();
+        if !doc.has_shadow_roots() {
+            return None;
+        }
         let mut cur = self.links().and_then(|links| links.parent);
         while let Some(id) = cur {
             let links = doc.links(id)?;
@@ -603,19 +651,9 @@ impl<'doc> TElement for WaveNode<'doc> {
             && self.parent_node().and_then(|parent| parent.as_element())
                 .is_some_and(|parent| parent.local_name().as_str() == "html")
     }
-    fn may_have_presentational_hints(&self) -> bool {
+    #[inline] fn may_have_presentational_hints(&self) -> bool {
         let Some(el) = self.element() else { return false; };
-        if !el.ns.is_html() || el.attr_len == 0 {
-            return false;
-        }
-        el.attrs(&self.doc().attr_pool).iter().any(|attr| {
-            attr.ns == NamespaceId::None
-                && (attr.local == local_name!("width")
-                    || attr.local == local_name!("height")
-                    || attr.local == local_name!("bgcolor")
-                    || attr.local == local_name!("align")
-                    || attr.local == local_name!("hidden"))
-        })
+        el.ns.is_html() && el.flags & EL_HAS_PRES_HINTS != 0
     }
     fn synthesize_presentational_hints_for_legacy_attributes<'a, V>(
         &self,
@@ -629,10 +667,10 @@ impl<'doc> TElement for WaveNode<'doc> {
             push_hint_block(self.doc(), &css, hints);
         }
     }
-    fn local_name(&self) -> &M5LocalName {
+    #[inline] fn local_name(&self) -> &M5LocalName {
         &self.element().expect("local_name on non-element").local_name
     }
-    fn namespace(&self) -> &M5Namespace {
+    #[inline] fn namespace(&self) -> &M5Namespace {
         namespace_atom(self.element().expect("namespace on non-element").ns)
     }
     fn query_container_size(
@@ -723,6 +761,9 @@ impl Drop for ThreadStateGuard {
 }
 
 fn prepare_inline_styles(doc: &mut Document) {
+    if !doc.inline_styles_dirty {
+        return;
+    }
     let quirks = doc.quirks_mode();
     let url_data = doc.url_extra_data.clone();
     let lock = doc.shared_lock.clone();
@@ -734,7 +775,7 @@ fn prepare_inline_styles(doc: &mut Document) {
         let Some(el) = elements.get_mut(index) else {
             continue;
         };
-        if el.attr_len == 0 || el.inline_style().is_some() {
+        if el.flags & EL_HAS_STYLE_ATTR == 0 || el.inline_style().is_some() {
             continue;
         }
         let Some(css) = el
@@ -748,6 +789,7 @@ fn prepare_inline_styles(doc: &mut Document) {
         let block = parse_style_attribute(css, &url_data, None, quirks, CssRuleType::Style);
         el.set_inline_style(Some(ServoArc::new(lock.wrap(block))));
     }
+    doc.inline_styles_dirty = false;
 }
 
 /// Resolve computed styles for the document element subtree and shadow roots.

@@ -23,6 +23,13 @@ const _: () = assert!(size_of::<AttrEntry>() <= 16);
 #[cfg(not(debug_assertions))]
 const _: () = assert!(size_of::<ElementData>() <= 72);
 
+/// Attribute-name fast flags maintained on [`ElementData::flags`].
+pub const EL_HAS_STYLE_ATTR: u8 = 1 << 0;
+pub const EL_HAS_PRES_HINTS: u8 = 1 << 1;
+pub const EL_HAS_PART: u8 = 1 << 2;
+pub const EL_HAS_EXPORTPARTS: u8 = 1 << 3;
+pub const EL_IS_LINK: u8 = 1 << 4;
+
 /// Compact element and attribute namespace identifier.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
@@ -296,6 +303,7 @@ pub struct ElementData {
     pub attr_len: u16,
     pub class_len: u16,
     pub ns: NamespaceId,
+    pub flags: u8,
 }
 
 impl ElementData {
@@ -318,6 +326,7 @@ impl ElementData {
             attr_len: 0,
             class_len: 0,
             ns,
+            flags: 0,
         }
     }
 
@@ -381,7 +390,13 @@ impl ElementData {
     ) {
         let affects_id = is_id_attr(&local, ns);
         let affects_class = is_class_attr(&local, ns);
-        let interned = interner.intern_attr_value(value);
+        let flag = attr_flag(&local, ns);
+        let sets_link = is_link_href(&local, ns) && is_link_element(&self.local_name, self.ns);
+        let interned = if affects_id {
+            interner.push_unindexed(value)
+        } else {
+            interner.intern_attr_value(value)
+        };
         let start = self.attr_start as usize;
         let len = self.attr_len as usize;
         if let Some(rel) = pool.attrs[start..start + len]
@@ -409,6 +424,10 @@ impl ElementData {
                 prefix,
             );
         }
+        self.flags |= flag;
+        if sets_link {
+            self.flags |= EL_IS_LINK;
+        }
         if affects_id {
             self.id = Some(Atom::from(value));
         } else if affects_class {
@@ -428,7 +447,13 @@ impl ElementData {
     ) {
         let affects_id = is_id_attr(&local, ns);
         let affects_class = is_class_attr(&local, ns);
-        let interned = interner.intern_attr_value(value);
+        let flag = attr_flag(&local, ns);
+        let sets_link = is_link_href(&local, ns) && is_link_element(&self.local_name, self.ns);
+        let interned = if affects_id {
+            interner.push_unindexed(value)
+        } else {
+            interner.intern_attr_value(value)
+        };
         if self.attr_len == 0 {
             self.attr_start = u32::try_from(pool.attrs.len()).expect("attribute pool exceeded u32");
         }
@@ -441,6 +466,10 @@ impl ElementData {
             prefix,
         );
         self.attr_len = self.attr_len.saturating_add(1);
+        self.flags |= flag;
+        if sets_link {
+            self.flags |= EL_IS_LINK;
+        }
         if affects_id && self.id.is_none() {
             self.id = Some(Atom::from(value));
         } else if affects_class && self.class_len == 0 {
@@ -483,6 +512,7 @@ impl ElementData {
     pub fn remove_attr(&mut self, pool: &mut AttrPool, local: &LocalName, ns: NamespaceId) {
         let affects_id = is_id_attr(local, ns);
         let affects_class = is_class_attr(local, ns);
+        let removed_flag = attr_flag(local, ns);
         let start = self.attr_start as usize;
         let len = self.attr_len as usize;
         let Some(rel) = pool.attrs[start..start + len]
@@ -501,6 +531,28 @@ impl ElementData {
             }
         }
         self.attr_len -= 1;
+        if removed_flag != 0 {
+            let still_present = pool
+                .attrs(self)
+                .iter()
+                .any(|attr| &attr.local == local && attr.ns == ns);
+            if still_present {
+                self.flags |= removed_flag;
+            } else {
+                self.flags &= !removed_flag;
+            }
+        }
+        if is_link_href(local, ns) && is_link_element(&self.local_name, self.ns) {
+            let still_present = pool
+                .attrs(self)
+                .iter()
+                .any(|attr| is_link_href(&attr.local, attr.ns));
+            if still_present {
+                self.flags |= EL_IS_LINK;
+            } else {
+                self.flags &= !EL_IS_LINK;
+            }
+        }
         if affects_id {
             self.id = None;
         }
@@ -564,15 +616,56 @@ fn is_id_attr(local: &LocalName, ns: NamespaceId) -> bool {
     ns == NamespaceId::None && local == &local_name!("id")
 }
 
+fn is_link_element(local_name: &LocalName, ns: NamespaceId) -> bool {
+    ns.is_html() && matches!(&**local_name, "a" | "area" | "link")
+}
+
+fn is_link_href(local: &LocalName, ns: NamespaceId) -> bool {
+    ns == NamespaceId::None && local == &local_name!("href")
+}
+
 fn is_class_attr(local: &LocalName, ns: NamespaceId) -> bool {
     ns == NamespaceId::None && local == &local_name!("class")
 }
 
+/// Whether `local`/`ns` can produce presentational hints on HTML elements.
+pub(crate) fn is_presentational_hint_attr(local: &LocalName, ns: NamespaceId) -> bool {
+    ns == NamespaceId::None
+        && (local == &local_name!("width")
+            || local == &local_name!("height")
+            || local == &local_name!("bgcolor")
+            || local == &local_name!("align")
+            || local == &local_name!("hidden"))
+}
+
+fn attr_flag(local: &LocalName, ns: NamespaceId) -> u8 {
+    if ns != NamespaceId::None {
+        return 0;
+    }
+    let mut flag = 0;
+    if local == &local_name!("style") {
+        flag |= EL_HAS_STYLE_ATTR;
+    }
+    if is_presentational_hint_attr(local, ns) {
+        flag |= EL_HAS_PRES_HINTS;
+    }
+    if local == &local_name!("part") {
+        flag |= EL_HAS_PART;
+    }
+    if local == &local_name!("exportparts") {
+        flag |= EL_HAS_EXPORTPARTS;
+    }
+    flag
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ElementData, NamespaceId};
+    use super::{
+        ElementData, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_PART, EL_HAS_PRES_HINTS,
+        EL_HAS_STYLE_ATTR,
+    };
     use crate::text_buf::StringInterner;
-    use markup5ever::{local_name, ns, Namespace, Prefix};
+    use markup5ever::{local_name, ns, LocalName, Namespace, Prefix};
     use std::mem::size_of;
     use stylo_atoms::Atom;
 
@@ -747,5 +840,102 @@ mod tests {
         element.remove_attr(&mut pool, &local_name!("title"), NamespaceId::None);
         assert_eq!(element.id, Some(Atom::from("keep")));
         assert_eq!(element.attrs(&pool).len(), 2);
+    }
+
+    #[test]
+    fn attr_flags_track_set_and_remove_with_unindexed_id() {
+        let mut pool = super::AttrPool::new();
+        let mut interner = StringInterner::new();
+        let mut element = ElementData::new(local_name!("div"), NamespaceId::Html, None);
+        assert_eq!(element.flags, 0);
+        for (name, value) in [
+            ("style", "color: red"),
+            ("width", "10"),
+            ("part", "a"),
+            ("exportparts", "b:c"),
+        ] {
+            element.set_attr(
+                &mut pool,
+                &mut interner,
+                LocalName::from(name),
+                NamespaceId::None,
+                None,
+                value,
+            );
+        }
+        assert_ne!(element.flags & EL_HAS_STYLE_ATTR, 0);
+        assert_ne!(element.flags & EL_HAS_PRES_HINTS, 0);
+        assert_ne!(element.flags & EL_HAS_PART, 0);
+        assert_ne!(element.flags & EL_HAS_EXPORTPARTS, 0);
+
+        let before = interner.len();
+        element.set_attr(
+            &mut pool,
+            &mut interner,
+            local_name!("id"),
+            NamespaceId::None,
+            None,
+            "hero",
+        );
+        assert_eq!(interner.len(), before + 1);
+        assert_eq!(
+            element.attr(&pool, &interner, &local_name!("id")),
+            Some("hero")
+        );
+
+        for name in ["style", "width", "part", "exportparts"] {
+            element.remove_attr(&mut pool, &LocalName::from(name), NamespaceId::None);
+        }
+        assert_eq!(element.flags, 0);
+    }
+
+    #[test]
+    fn link_flag_tracks_href_on_html_link_elements() {
+        let mut pool = super::AttrPool::new();
+        let mut interner = StringInterner::new();
+        for tag in ["a", "area", "link"] {
+            let mut element = ElementData::new(LocalName::from(tag), NamespaceId::Html, None);
+            assert_eq!(element.flags & super::EL_IS_LINK, 0);
+            element.set_attr(
+                &mut pool,
+                &mut interner,
+                local_name!("href"),
+                NamespaceId::None,
+                None,
+                "https://example.test/",
+            );
+            assert_ne!(element.flags & super::EL_IS_LINK, 0);
+            element.remove_attr(&mut pool, &local_name!("href"), NamespaceId::None);
+            assert_eq!(element.flags & super::EL_IS_LINK, 0);
+        }
+        let mut div = ElementData::new(local_name!("div"), NamespaceId::Html, None);
+        div.set_attr(
+            &mut pool,
+            &mut interner,
+            local_name!("href"),
+            NamespaceId::None,
+            None,
+            "https://example.test/",
+        );
+        assert_eq!(div.flags & super::EL_IS_LINK, 0);
+        let mut anchor = ElementData::new(local_name!("a"), NamespaceId::Html, None);
+        anchor.push_fresh_attr(
+            &mut pool,
+            &mut interner,
+            local_name!("title"),
+            NamespaceId::None,
+            None,
+            "t",
+        );
+        assert_eq!(anchor.flags & super::EL_IS_LINK, 0);
+        anchor.push_fresh_attr(
+            &mut pool,
+            &mut interner,
+            local_name!("href"),
+            NamespaceId::None,
+            None,
+            "#top",
+        );
+        assert_ne!(anchor.flags & super::EL_IS_LINK, 0);
     }
 }

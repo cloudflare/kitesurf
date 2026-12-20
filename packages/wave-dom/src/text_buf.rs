@@ -72,6 +72,9 @@ impl TextBuffer {
         if let Some(extended) = self.extend_tail_in_place(span, extra) {
             return extended;
         }
+        if let Some(extended) = self.grow_owned_chunk_in_place(span, extra) {
+            return extended;
+        }
         self.copy_join(span, extra)
     }
 
@@ -153,13 +156,33 @@ impl TextBuffer {
         })
     }
 
+    /// Grow a span that owns its entire chunk past the `u16` offset limit.
+    fn grow_owned_chunk_in_place(&mut self, span: TextSpan, extra: &str) -> Option<TextSpan> {
+        let chunk = self.chunks.get_mut(span.chunk as usize)?;
+        if span.offset != 0 || span.len as usize != chunk.len() {
+            return None;
+        }
+        let extra_len = u32::try_from(extra.len()).ok()?;
+        let len = span.len.checked_add(extra_len)?;
+        chunk.push_str(extra);
+        Some(TextSpan {
+            chunk: span.chunk,
+            offset: 0,
+            len,
+        })
+    }
+
     fn copy_join(&mut self, span: TextSpan, extra: &str) -> TextSpan {
         let total = (span.len as usize)
             .checked_add(extra.len())
             .expect("joined text length overflows usize");
         let chunk = u16::try_from(self.chunks.len()).expect("text chunk index exceeds u16");
         let len = u32::try_from(total).expect("joined text length exceeds u32");
-        let mut buffer = String::with_capacity(total.max(TEXT_CHUNK_BYTES));
+        let capacity = total
+            .checked_next_power_of_two()
+            .unwrap_or(total)
+            .max(TEXT_CHUNK_BYTES);
+        let mut buffer = String::with_capacity(capacity);
         buffer.push_str(self.get(span));
         buffer.push_str(extra);
         self.chunks.push(buffer);
@@ -226,6 +249,11 @@ impl StringInterner {
         if value.len() <= MAX_INTERN_BYTES {
             return self.intern(value);
         }
+        self.push_unindexed(value)
+    }
+
+    /// Append `value` without hashing or adding it to the dedup index.
+    pub fn push_unindexed(&mut self, value: &str) -> InternedStr {
         InternedStr::new(self.push_raw(value))
     }
 
@@ -378,16 +406,16 @@ mod tests {
     }
 
     #[test]
-    fn append_in_place_copies_when_tail_chunk_lacks_capacity() {
+    fn append_in_place_grows_owned_chunk_when_tail_lacks_capacity() {
         let mut buffer = TextBuffer::new();
         let full_text = "a".repeat(TEXT_CHUNK_BYTES);
         let full = buffer.push(&full_text);
         assert_eq!(buffer.chunks[full.chunk as usize].len(), TEXT_CHUNK_BYTES);
         let extended = buffer.append_in_place(full, "b");
-        assert_ne!(extended.chunk, full.chunk);
+        assert_eq!(extended.chunk, full.chunk);
         assert_eq!(extended.offset, 0);
         assert_eq!(extended.len as usize, full_text.len() + 1);
-        assert_eq!(buffer.chunk_count(), 2);
+        assert_eq!(buffer.chunk_count(), 1);
         let value = buffer.get(extended);
         assert_eq!(value.len(), full_text.len() + 1);
         assert!(value.ends_with('b'));
@@ -396,10 +424,38 @@ mod tests {
         let mut partial = TextBuffer::new();
         let near_full = "x".repeat(TEXT_CHUNK_BYTES - 1);
         let near = partial.push(&near_full);
-        let copied = partial.append_in_place(near, "yz");
-        assert_ne!(copied.chunk, near.chunk);
-        assert_eq!(partial.chunk_count(), 2);
-        assert_eq!(partial.get(copied), format!("{near_full}yz"));
+        let extended = partial.append_in_place(near, "yz");
+        assert_eq!(extended.chunk, near.chunk);
+        assert_eq!(partial.chunk_count(), 1);
+        assert_eq!(partial.get(extended), format!("{near_full}yz"));
+    }
+
+    #[test]
+    fn large_text_appends_stay_linear() {
+        let piece = "z".repeat(512);
+        let expected = piece.repeat(1000);
+
+        let mut fresh = TextBuffer::new();
+        let mut span = fresh.push(&piece);
+        for _ in 1..1000 {
+            span = fresh.append_in_place(span, &piece);
+        }
+        assert_eq!(fresh.get(span), expected);
+        assert!(fresh.chunk_count() <= 4);
+        let capacity: usize = fresh.chunks.iter().map(String::capacity).sum();
+        assert!(capacity < 2 * 1024 * 1024);
+
+        let mut shared = TextBuffer::new();
+        let prefix = shared.push("prefix");
+        let mut span = shared.push(&piece);
+        for _ in 1..1000 {
+            span = shared.append_in_place(span, &piece);
+        }
+        assert_eq!(shared.get(span), expected);
+        assert_eq!(shared.get(prefix), "prefix");
+        assert!(shared.chunk_count() <= 4);
+        let capacity: usize = shared.chunks.iter().map(String::capacity).sum();
+        assert!(capacity < 2 * 1024 * 1024);
     }
 
     #[test]

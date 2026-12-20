@@ -36,7 +36,7 @@ use url::Url;
 
 const _: () = assert!(size_of::<NodeId>() == 4);
 const _: () = assert!(size_of::<Option<NodeId>>() == 4);
-const _: () = assert!(size_of::<TreeLinks>() <= 32);
+const _: () = assert!(size_of::<TreeLinks>() == 24);
 
 /// Sentinel `payload_idx` for nodes without a typed side-arena payload.
 pub const NO_PAYLOAD: u32 = u32::MAX;
@@ -78,13 +78,13 @@ pub enum NodeKind {
     DocumentType,
 }
 
-/// Intrusive tree links, kind tag, and typed payload index (28 B, 2 per 64 B cache line).
+/// Intrusive tree links, kind tag, and typed payload index (24 B).
+/// The first child's `prev_sibling_raw` stores the last child as a circular back-link.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TreeLinks {
     pub parent: Option<NodeId>,
     pub first_child: Option<NodeId>,
-    pub last_child: Option<NodeId>,
-    pub prev_sibling: Option<NodeId>,
+    pub(crate) prev_sibling_raw: Option<NodeId>,
     pub next_sibling: Option<NodeId>,
     pub payload_idx: u32,
     pub kind: NodeKind,
@@ -97,8 +97,7 @@ impl Default for TreeLinks {
         Self {
             parent: None,
             first_child: None,
-            last_child: None,
-            prev_sibling: None,
+            prev_sibling_raw: None,
             next_sibling: None,
             payload_idx: NO_PAYLOAD,
             kind: NodeKind::Document,
@@ -226,6 +225,7 @@ pub struct Document {
     pub(crate) viewport: Viewport,
     root: NodeId,
     damage: Damage,
+    pub(crate) inline_styles_dirty: bool,
 }
 
 impl Document {
@@ -272,6 +272,7 @@ impl Document {
             viewport,
             root,
             damage: Damage::ALL,
+            inline_styles_dirty: false,
         }
     }
 
@@ -438,6 +439,26 @@ impl Document {
         self.nodes.get(node.index())
     }
 
+    /// Return the last child of `parent`, using the first child's circular back-link.
+    #[inline]
+    pub fn last_child(&self, parent: NodeId) -> Option<NodeId> {
+        self.links(parent)?
+            .first_child
+            .and_then(|fc| self.links(fc)?.prev_sibling_raw)
+    }
+
+    /// Return the previous sibling of `node`, or `None` when it is first or detached.
+    #[inline]
+    pub fn prev_sibling(&self, node: NodeId) -> Option<NodeId> {
+        let links = self.links(node)?;
+        let parent = links.parent?;
+        if self.links(parent)?.first_child == Some(node) {
+            None
+        } else {
+            links.prev_sibling_raw
+        }
+    }
+
     /// Borrow an element's data by `NodeId` in O(1) via shift+mask arena indexing.
     #[inline]
     pub fn element(&self, node: NodeId) -> Option<&ElementData> {
@@ -467,6 +488,12 @@ impl Document {
             return None;
         }
         self.shadows.get(links.payload_idx)
+    }
+
+    /// Whether the document currently has any live shadow roots.
+    #[inline]
+    pub fn has_shadow_roots(&self) -> bool {
+        self.shadows.live_count() > 0
     }
 
     /// Borrow the text slice of a Text or Comment node.
@@ -539,6 +566,7 @@ impl Document {
         };
         if ns == NamespaceId::None && local == markup5ever::local_name!("style") {
             el.set_inline_style(None);
+            self.inline_styles_dirty = true;
         }
         el.set_attr(
             &mut self.attr_pool,
@@ -569,6 +597,7 @@ impl Document {
             return;
         }
         let idx = links.payload_idx;
+        let is_style = ns == NamespaceId::None && local == markup5ever::local_name!("style");
         if let Some(el) = self.elements.get_mut(idx) {
             el.push_fresh_attr(
                 &mut self.attr_pool,
@@ -578,6 +607,9 @@ impl Document {
                 prefix,
                 value,
             );
+        }
+        if is_style {
+            self.inline_styles_dirty = true;
         }
     }
 
@@ -641,25 +673,35 @@ impl Document {
             return;
         }
         self.detach_links(child);
-        let prev_last = self
+        let first = self
             .nodes
             .get(parent.index())
-            .and_then(|links| links.last_child);
-        if let Some(prev) = prev_last {
-            if let Some(prev_links) = self.nodes.get_mut(prev.index()) {
-                prev_links.next_sibling = Some(child);
+            .and_then(|links| links.first_child);
+        if let Some(first) = first {
+            let last = self
+                .links(first)
+                .and_then(|links| links.prev_sibling_raw)
+                .unwrap_or(first);
+            if let Some(last_links) = self.links_mut(last) {
+                last_links.next_sibling = Some(child);
             }
-        }
-        if let Some(parent_links) = self.nodes.get_mut(parent.index()) {
-            if parent_links.first_child.is_none() {
+            if let Some(first_links) = self.links_mut(first) {
+                first_links.prev_sibling_raw = Some(child);
+            }
+            if let Some(child_links) = self.links_mut(child) {
+                child_links.parent = Some(parent);
+                child_links.prev_sibling_raw = Some(last);
+                child_links.next_sibling = None;
+            }
+        } else {
+            if let Some(parent_links) = self.links_mut(parent) {
                 parent_links.first_child = Some(child);
             }
-            parent_links.last_child = Some(child);
-        }
-        if let Some(child_links) = self.nodes.get_mut(child.index()) {
-            child_links.parent = Some(parent);
-            child_links.prev_sibling = prev_last;
-            child_links.next_sibling = None;
+            if let Some(child_links) = self.links_mut(child) {
+                child_links.parent = Some(parent);
+                child_links.prev_sibling_raw = Some(child);
+                child_links.next_sibling = None;
+            }
         }
         self.damage.insert(Damage::ALL);
     }
@@ -676,21 +718,26 @@ impl Document {
             return;
         }
         self.detach_links(child);
-        let prev = self.links(reference).and_then(|links| links.prev_sibling);
-        if let Some(prev_id) = prev {
-            if let Some(prev_links) = self.nodes.get_mut(prev_id.index()) {
+        let prev = self.prev_sibling(reference);
+        let prev_raw = if let Some(prev_id) = prev {
+            if let Some(prev_links) = self.links_mut(prev_id) {
                 prev_links.next_sibling = Some(child);
             }
-        } else if let Some(parent_links) = self.nodes.get_mut(parent.index()) {
-            parent_links.first_child = Some(child);
-        }
-        if let Some(ref_links) = self.nodes.get_mut(reference.index()) {
-            ref_links.prev_sibling = Some(child);
-        }
-        if let Some(child_links) = self.nodes.get_mut(child.index()) {
+            Some(prev_id)
+        } else {
+            let last = self.last_child(parent);
+            if let Some(parent_links) = self.links_mut(parent) {
+                parent_links.first_child = Some(child);
+            }
+            last
+        };
+        if let Some(child_links) = self.links_mut(child) {
             child_links.parent = Some(parent);
-            child_links.prev_sibling = prev;
+            child_links.prev_sibling_raw = prev_raw;
             child_links.next_sibling = Some(reference);
+        }
+        if let Some(ref_links) = self.links_mut(reference) {
+            ref_links.prev_sibling_raw = Some(child);
         }
         self.damage.insert(Damage::ALL);
     }
@@ -750,7 +797,7 @@ impl Document {
 
     /// Run Stylo 0.25 cascade and style resolution on the document.
     pub fn resolve_styles(&mut self) {
-        if self.shadows.live_count() > 0 {
+        if self.has_shadow_roots() {
             flat_tree::assign_all_dirty_slots(self);
         }
         stylo_bridge::resolve_styles(self);
@@ -800,33 +847,53 @@ impl Document {
         flat_tree::text_content(self, node)
     }
 
+    #[inline]
+    fn links_mut(&mut self, node: NodeId) -> Option<&mut TreeLinks> {
+        self.nodes.get_mut(node.index())
+    }
+
+    fn set_prev_sibling_raw(&mut self, node: NodeId, prev: Option<NodeId>) {
+        if let Some(links) = self.links_mut(node) {
+            links.prev_sibling_raw = prev;
+        }
+    }
+
     fn detach_links(&mut self, node: NodeId) {
         let Some(links) = self.nodes.get(node.index()).copied() else {
             return;
         };
-        if let Some(prev) = links.prev_sibling {
-            if let Some(prev_links) = self.nodes.get_mut(prev.index()) {
-                prev_links.next_sibling = links.next_sibling;
-            }
-        }
-        if let Some(next) = links.next_sibling {
-            if let Some(next_links) = self.nodes.get_mut(next.index()) {
-                next_links.prev_sibling = links.prev_sibling;
-            }
-        }
         if let Some(parent) = links.parent {
-            if let Some(parent_links) = self.nodes.get_mut(parent.index()) {
-                if parent_links.first_child == Some(node) {
+            let is_first = self
+                .nodes
+                .get(parent.index())
+                .is_some_and(|parent_links| parent_links.first_child == Some(node));
+            if is_first {
+                if let Some(parent_links) = self.links_mut(parent) {
                     parent_links.first_child = links.next_sibling;
                 }
-                if parent_links.last_child == Some(node) {
-                    parent_links.last_child = links.prev_sibling;
+                if let Some(next) = links.next_sibling {
+                    self.set_prev_sibling_raw(next, links.prev_sibling_raw);
+                }
+            } else if let Some(prev) = links.prev_sibling_raw {
+                if let Some(prev_links) = self.links_mut(prev) {
+                    prev_links.next_sibling = links.next_sibling;
+                }
+                if let Some(next) = links.next_sibling {
+                    self.set_prev_sibling_raw(next, Some(prev));
+                } else {
+                    let first = self
+                        .nodes
+                        .get(parent.index())
+                        .and_then(|parent_links| parent_links.first_child);
+                    if let Some(first) = first {
+                        self.set_prev_sibling_raw(first, Some(prev));
+                    }
                 }
             }
         }
-        if let Some(node_links) = self.nodes.get_mut(node.index()) {
+        if let Some(node_links) = self.links_mut(node) {
             node_links.parent = None;
-            node_links.prev_sibling = None;
+            node_links.prev_sibling_raw = None;
             node_links.next_sibling = None;
         }
     }
@@ -981,7 +1048,7 @@ mod tests {
     fn size_budgets_hold() {
         assert_eq!(size_of::<NodeId>(), 4);
         assert_eq!(size_of::<Option<NodeId>>(), 4);
-        assert!(size_of::<TreeLinks>() <= 32);
+        assert_eq!(size_of::<TreeLinks>(), 24);
     }
 
     #[test]
@@ -1019,6 +1086,51 @@ mod tests {
         assert_eq!(doc.element(div).and_then(|e| e.shadow_root()), shadow);
     }
 
+    fn forward_children(doc: &Document, parent: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut cur = doc.links(parent).and_then(|links| links.first_child);
+        while let Some(id) = cur {
+            out.push(id);
+            cur = doc.links(id).and_then(|links| links.next_sibling);
+        }
+        out
+    }
+
+    fn backward_children(doc: &Document, parent: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut cur = doc.last_child(parent);
+        while let Some(id) = cur {
+            out.push(id);
+            cur = doc.prev_sibling(id);
+        }
+        out.reverse();
+        out
+    }
+
+    fn assert_children(doc: &Document, parent: NodeId, expected: &[NodeId]) {
+        assert_eq!(forward_children(doc, parent), expected);
+        assert_eq!(backward_children(doc, parent), expected);
+        assert_eq!(doc.last_child(parent), expected.last().copied());
+        if let Some(&first) = expected.first() {
+            assert_eq!(
+                doc.links(first).and_then(|links| links.prev_sibling_raw),
+                expected.last().copied()
+            );
+        } else {
+            assert_eq!(doc.links(parent).and_then(|links| links.first_child), None);
+        }
+        for (index, &child) in expected.iter().enumerate() {
+            assert_eq!(
+                doc.links(child).and_then(|links| links.parent),
+                Some(parent)
+            );
+            assert_eq!(
+                doc.prev_sibling(child),
+                index.checked_sub(1).map(|prev| expected[prev])
+            );
+        }
+    }
+
     #[test]
     fn tree_append_insert_before_and_remove_keep_links_consistent() {
         let mut doc = Document::new();
@@ -1032,11 +1144,83 @@ mod tests {
 
         assert_eq!(doc.links(first).and_then(|l| l.next_sibling), Some(middle));
         assert_eq!(doc.links(middle).and_then(|l| l.next_sibling), Some(second));
-        assert_eq!(doc.links(second).and_then(|l| l.prev_sibling), Some(middle));
+        assert_eq!(doc.prev_sibling(second), Some(middle));
 
         doc.remove_node(middle);
         assert_eq!(doc.links(first).and_then(|l| l.next_sibling), Some(second));
         assert!(doc.links(middle).is_none());
+    }
+
+    #[test]
+    fn circular_child_links_track_append_insert_and_detach() {
+        let mut doc = Document::new();
+        let root = doc.root();
+        assert_children(&doc, root, &[]);
+        let a = doc.create_node(NodeKind::Element);
+        let b = doc.create_node(NodeKind::Element);
+        let c = doc.create_node(NodeKind::Element);
+        let d = doc.create_node(NodeKind::Element);
+        let e = doc.create_node(NodeKind::Element);
+
+        doc.append_child(root, a);
+        assert_children(&doc, root, &[a]);
+        assert_eq!(
+            doc.links(a).and_then(|links| links.prev_sibling_raw),
+            Some(a)
+        );
+        assert_eq!(doc.prev_sibling(a), None);
+
+        doc.append_child(root, b);
+        assert_children(&doc, root, &[a, b]);
+        doc.append_child(root, c);
+        assert_children(&doc, root, &[a, b, c]);
+
+        doc.insert_before(a, d);
+        assert_children(&doc, root, &[d, a, b, c]);
+        doc.insert_before(b, e);
+        assert_children(&doc, root, &[d, a, e, b, c]);
+
+        doc.append_child(root, d);
+        assert_children(&doc, root, &[a, e, b, c, d]);
+        doc.insert_before(a, d);
+        assert_children(&doc, root, &[d, a, e, b, c]);
+
+        doc.detach_node(d);
+        assert_children(&doc, root, &[a, e, b, c]);
+        assert_eq!(doc.last_child(d), None);
+        assert_eq!(doc.prev_sibling(d), None);
+        assert_eq!(doc.links(d).and_then(|links| links.prev_sibling_raw), None);
+
+        doc.remove_node(e);
+        assert_children(&doc, root, &[a, b, c]);
+        assert!(doc.links(e).is_none());
+
+        doc.detach_node(c);
+        assert_children(&doc, root, &[a, b]);
+        doc.detach_node(a);
+        assert_children(&doc, root, &[b]);
+        doc.detach_node(b);
+        assert_children(&doc, root, &[]);
+    }
+
+    #[test]
+    fn circular_child_links_track_remove_node_positions() {
+        let mut doc = Document::new();
+        let root = doc.root();
+        let nodes: Vec<NodeId> = (0..4).map(|_| doc.create_node(NodeKind::Element)).collect();
+        for &node in &nodes {
+            doc.append_child(root, node);
+        }
+        assert_children(&doc, root, &nodes);
+
+        doc.remove_node(nodes[0]);
+        assert_children(&doc, root, &nodes[1..]);
+        doc.remove_node(nodes[2]);
+        assert_children(&doc, root, &[nodes[1], nodes[3]]);
+        doc.remove_node(nodes[3]);
+        assert_children(&doc, root, &[nodes[1]]);
+        doc.remove_node(nodes[1]);
+        assert_children(&doc, root, &[]);
     }
 
     #[test]

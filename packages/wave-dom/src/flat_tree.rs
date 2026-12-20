@@ -124,7 +124,11 @@ fn mark_slots_clean(doc: &mut Document, shadow_root: NodeId) {
 }
 
 /// Return `node`'s parent in the flat tree.
+#[inline]
 pub fn flat_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
+    if !doc.has_shadow_roots() {
+        return doc.links(node)?.parent;
+    }
     if let Some(&slot) = doc.assigned_slot.get(&node) {
         return Some(slot);
     }
@@ -147,7 +151,16 @@ pub fn flat_children(doc: &Document, node: NodeId) -> Vec<NodeId> {
 }
 
 /// Visit `node`'s children in the flat tree without allocating.
+#[inline]
 pub fn for_each_flat_child(doc: &Document, node: NodeId, mut f: impl FnMut(NodeId)) {
+    if !doc.has_shadow_roots() {
+        let mut child = doc.links(node).and_then(|links| links.first_child);
+        while let Some(id) = child {
+            child = doc.links(id).and_then(|links| links.next_sibling);
+            f(id);
+        }
+        return;
+    }
     if let Some(shadow) = doc.element(node).and_then(|el| el.shadow_root()) {
         for_each_light_child(doc, shadow, &mut f);
         return;
@@ -163,6 +176,7 @@ pub fn for_each_flat_child(doc: &Document, node: NodeId, mut f: impl FnMut(NodeI
     for_each_light_child(doc, node, &mut f);
 }
 
+#[inline]
 fn for_each_light_child(doc: &Document, node: NodeId, mut f: impl FnMut(NodeId)) {
     let mut child = doc.links(node).and_then(|links| links.first_child);
     while let Some(id) = child {
@@ -360,18 +374,18 @@ fn write_node_close(doc: &Document, node: NodeId, out: &mut String) {
 }
 
 fn push_serialize_children_reversed(doc: &Document, node: NodeId, stack: &mut Vec<SerializeStep>) {
-    let mut child = doc.links(node).and_then(|links| links.last_child);
+    let mut child = doc.last_child(node);
     while let Some(id) = child {
         stack.push(SerializeStep::Open(id));
-        child = doc.links(id).and_then(|links| links.prev_sibling);
+        child = doc.prev_sibling(id);
     }
 }
 
 fn push_light_children_reversed(doc: &Document, node: NodeId, stack: &mut Vec<NodeId>) {
-    let mut child = doc.links(node).and_then(|links| links.last_child);
+    let mut child = doc.last_child(node);
     while let Some(id) = child {
         stack.push(id);
-        child = doc.links(id).and_then(|links| links.prev_sibling);
+        child = doc.prev_sibling(id);
     }
 }
 
@@ -424,6 +438,43 @@ mod tests {
             .attach_shadow(host, ShadowRootMode::Open)
             .expect("shadow root attaches");
         (host, shadow)
+    }
+
+    #[test]
+    fn flat_child_fast_path_matches_light_dom_and_shadow_docs() {
+        let mut plain = Document::new();
+        let parent = html_element(&mut plain, "div");
+        plain.append_child(plain.root(), parent);
+        let first = html_element(&mut plain, "span");
+        let text = text_node(&mut plain, "hi");
+        let last = html_element(&mut plain, "p");
+        for child in [first, text, last] {
+            plain.append_child(parent, child);
+        }
+        let mut fast = Vec::new();
+        for_each_flat_child(&plain, parent, |child| fast.push(child));
+        assert_eq!(fast, vec![first, text, last]);
+        assert_eq!(flat_children(&plain, parent), fast);
+        assert_eq!(light_children(&plain, parent).collect::<Vec<_>>(), fast);
+        assert_eq!(flat_parent(&plain, first), Some(parent));
+        assert_eq!(flat_parent(&plain, plain.root()), None);
+
+        let mut shadowed = Document::new();
+        let _ = shadow_host(&mut shadowed);
+        let parent = html_element(&mut shadowed, "div");
+        shadowed.append_child(shadowed.root(), parent);
+        let first = html_element(&mut shadowed, "span");
+        let text = text_node(&mut shadowed, "hi");
+        let last = html_element(&mut shadowed, "p");
+        for child in [first, text, last] {
+            shadowed.append_child(parent, child);
+        }
+        let mut slow = Vec::new();
+        for_each_flat_child(&shadowed, parent, |child| slow.push(child));
+        assert_eq!(slow, vec![first, text, last]);
+        assert_eq!(slow.len(), fast.len());
+        assert_eq!(flat_children(&shadowed, parent), slow);
+        assert_eq!(flat_parent(&shadowed, first), Some(parent));
     }
 
     #[test]

@@ -340,7 +340,7 @@ fn append_text(doc: &mut Document, parent: NodeId, text: &str) {
     if text.is_empty() {
         return;
     }
-    let last = doc.links(parent).and_then(|links| links.last_child);
+    let last = doc.last_child(parent);
     if last.is_some_and(|id| merge_text(doc, id, text)) {
         return;
     }
@@ -352,7 +352,7 @@ fn insert_text_before(doc: &mut Document, sibling: NodeId, text: &str) {
     if text.is_empty() {
         return;
     }
-    let prev = doc.links(sibling).and_then(|links| links.prev_sibling);
+    let prev = doc.prev_sibling(sibling);
     if prev.is_some_and(|id| merge_text(doc, id, text)) {
         return;
     }
