@@ -845,7 +845,7 @@ pub fn line_break_opportunities_configured(
     if text.is_empty() {
         return;
     }
-    if is_ascii {
+    if is_ascii && cfg.word_break != WordBreak::BreakAll {
         ascii_line_breaks_configured(text.as_bytes(), out);
     } else {
         let segmenter = line_segmenter_for(cfg);
@@ -885,14 +885,13 @@ fn line_segmenter_for(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> {
         LineBreakStrictnessMode::Strict => LineBreakStrictness::Strict,
         LineBreakStrictnessMode::Anywhere => LineBreakStrictness::Anywhere,
     };
-    let word_option =
-        if cfg.word_break == WordBreak::BreakAll || cfg.overflow_wrap == OverflowWrap::Anywhere {
-            LineBreakWordOption::BreakAll
-        } else if cfg.word_break == WordBreak::KeepAll {
-            LineBreakWordOption::KeepAll
-        } else {
-            LineBreakWordOption::Normal
-        };
+    let word_option = if cfg.word_break == WordBreak::BreakAll {
+        LineBreakWordOption::BreakAll
+    } else if cfg.word_break == WordBreak::KeepAll {
+        LineBreakWordOption::KeepAll
+    } else {
+        LineBreakWordOption::Normal
+    };
     if cfg.ja_zh_locale && word_option == LineBreakWordOption::Normal {
         match strictness {
             LineBreakStrictness::Loose => return ja_zh_segmenter(LineBreakStrictness::Loose),
@@ -954,12 +953,6 @@ fn ja_zh_segmenter(strictness: LineBreakStrictness) -> LineSegmenterBorrowed<'st
     })
 }
 
-fn is_anywhere_breaking(cfg: LineBreakConfig) -> bool {
-    cfg.word_break == WordBreak::BreakAll
-        || cfg.overflow_wrap == OverflowWrap::Anywhere
-        || cfg.line_break == LineBreakStrictnessMode::Anywhere
-}
-
 fn extra_break_opportunities(text: &str, cfg: LineBreakConfig) -> Vec<BreakOpportunity> {
     let mut extras = Vec::new();
     if cfg.white_space == WhiteSpaceMode::BreakSpaces {
@@ -973,7 +966,7 @@ fn extra_break_opportunities(text: &str, cfg: LineBreakConfig) -> Vec<BreakOppor
             }
         }
     }
-    if is_anywhere_breaking(cfg) {
+    if cfg.line_break == LineBreakStrictnessMode::Anywhere {
         for offset in grapheme_boundaries(text) {
             let end = offset as usize;
             if end == 0 || end >= text.len() {
@@ -1067,7 +1060,7 @@ fn ascii_line_breaks_configured(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
                 i += 1;
             }
             b'-' => {
-                if i + 1 < len && allows_break_after_hyphen(bytes[i + 1]) {
+                if i + 1 < len && allows_break_after_hyphen_in_context(bytes, i) {
                     push_break(out, i + 1, false);
                 }
                 i += 1;
@@ -1131,10 +1124,19 @@ fn allows_break_after_hyphen(byte: u8) -> bool {
         )
 }
 
+fn allows_break_after_hyphen_in_context(bytes: &[u8], i: usize) -> bool {
+    let next = bytes[i + 1];
+    if next.is_ascii_digit() {
+        return i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+    }
+    allows_break_after_hyphen(next)
+}
+
 fn allows_break_before_opening(byte: u8) -> bool {
     matches!(
         byte,
-        b'!' | b'#'
+        b'!' | b'"'
+            | b'#'
             | b'%'
             | b'&'
             | b')'
@@ -1922,30 +1924,34 @@ mod tests {
                 }
                 b'-' => {
                     if i + 1 < len
-                        && (bytes[i + 1].is_ascii_alphanumeric()
-                            || matches!(
-                                bytes[i + 1],
-                                b'-' | b'('
-                                    | b'['
-                                    | b'{'
-                                    | b'"'
-                                    | b'\''
-                                    | b'+'
-                                    | b'='
-                                    | b'*'
-                                    | b'<'
-                                    | b'>'
-                                    | b'&'
-                                    | b'%'
-                                    | b'#'
-                                    | b'@'
-                                    | b'_'
-                                    | b'~'
-                                    | b'|'
-                                    | b'`'
-                                    | b'\\'
-                                    | b'^'
-                            ))
+                        && if bytes[i + 1].is_ascii_digit() {
+                            i > 0 && bytes[i - 1].is_ascii_alphanumeric()
+                        } else {
+                            bytes[i + 1].is_ascii_alphanumeric()
+                                || matches!(
+                                    bytes[i + 1],
+                                    b'-' | b'('
+                                        | b'['
+                                        | b'{'
+                                        | b'"'
+                                        | b'\''
+                                        | b'+'
+                                        | b'='
+                                        | b'*'
+                                        | b'<'
+                                        | b'>'
+                                        | b'&'
+                                        | b'%'
+                                        | b'#'
+                                        | b'@'
+                                        | b'_'
+                                        | b'~'
+                                        | b'|'
+                                        | b'`'
+                                        | b'\\'
+                                        | b'^'
+                                )
+                        }
                     {
                         push_expected(&mut out, (i + 1) as u32, false);
                     }
@@ -1977,7 +1983,8 @@ mod tests {
                     if i > 0
                         && matches!(
                             bytes[i - 1],
-                            b'!' | b'#'
+                            b'!' | b'"'
+                                | b'#'
                                 | b'%'
                                 | b'&'
                                 | b')'
@@ -2280,7 +2287,9 @@ mod tests {
             ..LineBreakConfig::default()
         };
         line_break_opportunities_configured("aaaaabbbbb", true, anywhere, &mut breaks);
-        assert_eq!(breaks.len(), 9);
+        assert!(breaks.is_empty(), "anywhere breaks: {breaks:?}");
+        line_break_opportunities_configured("ab-cd", true, anywhere, &mut breaks);
+        assert_eq!(breaks, vec![br(3, false)]);
 
         let keep_all = LineBreakConfig {
             word_break: WordBreak::KeepAll,
@@ -2288,6 +2297,41 @@ mod tests {
         };
         line_break_opportunities_configured("你好世界", false, keep_all, &mut breaks);
         assert!(breaks.is_empty(), "keep-all breaks: {breaks:?}");
+    }
+
+    #[test]
+    fn break_all_respects_punctuation_and_keeps_letters_breakable() {
+        let break_all = LineBreakConfig {
+            word_break: WordBreak::BreakAll,
+            ..LineBreakConfig::default()
+        };
+        let breaks = |text: &str| {
+            let mut out = Vec::new();
+            line_break_opportunities_configured(text, text.is_ascii(), break_all, &mut out);
+            out
+        };
+        assert_eq!(breaks("a!b"), vec![br(2, false)]);
+        assert_eq!(breaks("(a)"), Vec::new());
+        assert_eq!(breaks("abc"), vec![br(1, false), br(2, false)]);
+    }
+
+    #[test]
+    fn quote_before_opening_punctuation_allows_break() {
+        for text in ["aa\"(bb", "aa\"[bb", "aa\"{bb", "aa\"<bb"] {
+            assert_eq!(
+                line_break_opportunities(text),
+                vec![br(3, false)],
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hyphen_before_digit_requires_alphanumeric_context() {
+        assert_eq!(line_break_opportunities("-9"), Vec::new());
+        assert_eq!(line_break_opportunities("(-9)"), Vec::new());
+        assert_eq!(line_break_opportunities("a -9"), vec![br(2, false)]);
+        assert_eq!(line_break_opportunities("a1-9"), vec![br(3, false)]);
     }
 
     #[test]

@@ -247,12 +247,13 @@ impl FontRegistry {
         family_override: Option<&str>,
         unicode_ranges: Vec<UnicodeRange>,
     ) -> Result<Vec<FontId>, FontError> {
+        let explicit_face = family_override.is_some();
         let desc = FontFaceDescriptors {
             family: family_override.map(str::to_owned),
             unicode_ranges,
             ..FontFaceDescriptors::default()
         };
-        self.register_font_with_descriptors(bytes, desc)
+        self.register_font_inner(bytes, desc, explicit_face)
     }
 
     /// Register raw SFNT, WOFF or WOFF2 font bytes with `@font-face` descriptors.
@@ -260,6 +261,15 @@ impl FontRegistry {
         &mut self,
         bytes: Vec<u8>,
         desc: FontFaceDescriptors,
+    ) -> Result<Vec<FontId>, FontError> {
+        self.register_font_inner(bytes, desc, true)
+    }
+
+    fn register_font_inner(
+        &mut self,
+        bytes: Vec<u8>,
+        desc: FontFaceDescriptors,
+        explicit_face: bool,
     ) -> Result<Vec<FontId>, FontError> {
         const MAX_TTC_FACES: u32 = 256;
         const MAX_TOTAL_FONTS: usize = 512;
@@ -328,26 +338,35 @@ impl FontRegistry {
                     .ok_or(FontError::MissingFamilyName)?,
             };
             let attributes = font.attributes();
-            let style = desc.style.unwrap_or(match attributes.style {
-                SkrifaStyle::Normal => FontStyle::Normal,
-                SkrifaStyle::Italic => FontStyle::Italic,
-                SkrifaStyle::Oblique(angle) => {
-                    FontStyle::Oblique(angle.map_or(DEFAULT_OBLIQUE_DEG, |value| -value))
+            let style = desc.style.unwrap_or_else(|| {
+                if explicit_face {
+                    return FontStyle::Normal;
+                }
+                match attributes.style {
+                    SkrifaStyle::Normal => FontStyle::Normal,
+                    SkrifaStyle::Italic => FontStyle::Italic,
+                    SkrifaStyle::Oblique(angle) => {
+                        FontStyle::Oblique(angle.map_or(DEFAULT_OBLIQUE_DEG, |value| -value))
+                    }
                 }
             });
-            let mut weight_min = attributes.weight.value();
-            let mut weight_max = weight_min;
+            let mut wght_axis = None;
             for axis in font.axes().iter() {
                 if axis.tag() == Tag::new(b"wght") {
-                    weight_min = axis.min_value();
-                    weight_max = axis.max_value();
+                    wght_axis = Some((axis.min_value(), axis.max_value()));
                     break;
                 }
             }
+            let default_weight = if explicit_face {
+                wght_axis.unwrap_or((400.0, 400.0))
+            } else {
+                let weight = attributes.weight.value();
+                wght_axis.unwrap_or((weight, weight))
+            };
             let (weight_min, weight_max) = match (desc.weight_min, desc.weight_max) {
                 (Some(min), Some(max)) => (min, max),
                 (Some(weight), None) | (None, Some(weight)) => (weight, weight),
-                (None, None) => (weight_min, weight_max),
+                (None, None) => default_weight,
             };
             let weight_min = sanitize_weight(weight_min);
             let weight_max = sanitize_weight(weight_max);
@@ -356,10 +375,13 @@ impl FontRegistry {
             } else {
                 (weight_max, weight_min)
             };
-            let stretch = sanitize_stretch(
-                desc.stretch
-                    .unwrap_or_else(|| attributes.stretch.percentage()),
-            );
+            let stretch = sanitize_stretch(desc.stretch.unwrap_or_else(|| {
+                if explicit_face {
+                    100.0
+                } else {
+                    attributes.stretch.percentage()
+                }
+            }));
             let index = start + face_index as usize;
             ids.push(FontId::from_index(index as u32).ok_or(FontError::TooManyFonts)?);
             let unit_metrics = unit_metrics_for(&font);
@@ -561,12 +583,12 @@ impl FontRegistry {
                 continue;
             }
             let score = face_match_scores(font, weight, style, stretch);
-            if winning.is_none_or(|current| score_order(score, current).is_lt()) {
+            if winning.is_none_or(|current| score_order(score, current).is_le()) {
                 winning = Some(score);
             }
         }
         let winning = winning?;
-        for (index, font) in self.fonts.iter().enumerate() {
+        for (index, font) in self.fonts.iter().enumerate().rev() {
             if !font.family_lower.eq_ignore_ascii_case(family) {
                 continue;
             }
@@ -1100,6 +1122,63 @@ mod tests {
         let style = style_match_score;
         assert!(style(Italic, Normal) < style(Italic, Oblique(-10.0)));
         assert!(style(Oblique(5.0), Normal) < style(Oblique(5.0), Oblique(-10.0)));
+    }
+
+    #[test]
+    fn explicit_font_face_defaults_omitted_descriptors() {
+        let Some(italic_bytes) = real_font_bytes("Arimo-Italic.ttf") else {
+            return;
+        };
+        let mut registry = FontRegistry::new();
+        registry
+            .register_font_bytes(italic_bytes.clone(), Some("Explicit"), Vec::new())
+            .expect("explicit italic-named face registers");
+        let face = &registry.fonts[0];
+        assert_eq!(face.style, Normal);
+        assert_eq!(face.stretch, 100.0);
+        assert_eq!((face.weight_min, face.weight_max), (400.0, 400.0));
+
+        let Some(variable_bytes) = real_font_bytes("InterVariable.ttf") else {
+            return;
+        };
+        registry
+            .register_font_bytes(variable_bytes, Some("Variable"), Vec::new())
+            .expect("variable face registers");
+        let variable = &registry.fonts[1];
+        assert_eq!(variable.style, Normal);
+        assert_eq!(variable.stretch, 100.0);
+        assert_eq!((variable.weight_min, variable.weight_max), (100.0, 900.0));
+
+        let mut system = FontRegistry::new();
+        system
+            .register_font_bytes(italic_bytes, None, Vec::new())
+            .expect("system face registers");
+        let system_face = &system.fonts[0];
+        assert_eq!(system_face.style, Italic);
+        assert_eq!(system_face.stretch, 100.0);
+        assert_eq!(
+            (system_face.weight_min, system_face.weight_max),
+            (400.0, 400.0)
+        );
+    }
+
+    #[test]
+    fn best_in_family_last_registered_wins_on_equal_scores() {
+        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
+            return;
+        };
+        let mut registry = FontRegistry::new();
+        let first = registry
+            .register_font_bytes(bytes.clone(), Some("Tie"), Vec::new())
+            .expect("first registers")[0];
+        let second = registry
+            .register_font_bytes(bytes, Some("Tie"), Vec::new())
+            .expect("second registers")[0];
+        assert_eq!(
+            registry.best_in_family("Tie", 400.0, Normal, 100.0, Some('a')),
+            Some(second)
+        );
+        assert_ne!(first, second);
     }
 
     #[test]
