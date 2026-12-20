@@ -4,16 +4,150 @@
 
 //! Hot per-opcode element, typed-array, arithmetic, compare, and upvalue helpers.
 
-use crate::compiler::bytecode::{ExtOp, IcKind, InlineCache, Opcode};
+use crate::compiler::bytecode::{
+    BinaryConstOp, ChunkBody, ExtOp, IcKind, InlineCache, Opcode, decode_a, decode_op,
+};
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
 use crate::value::{ChunkId, ElementsId, ObjectId, Value};
 
-use super::dispatch::{Pin, bool_value, cell_base};
+use super::dispatch::{bool_value, cell_base};
 use super::frame::{
     CallFrame, CallFrameCold, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR,
     FRAME_IS_INVOKE,
 };
 use super::{OpResult, Vm};
+
+/// Pinned slices for the active frame, refreshed after any helper that can
+/// resize registers, allocate cells, or change the active chunk.
+#[derive(Clone, Copy)]
+pub(super) struct Pin {
+    pub(super) body: *const ChunkBody,
+    pub(super) code: *const u32,
+    regs: *mut Value,
+    pub(super) cells: *mut u64,
+    pub(super) upvals: *const crate::value::UpvalId,
+    pub(super) upvals_len: u32,
+}
+
+impl Pin {
+    #[inline]
+    pub(super) fn new(vm: &mut Vm, chunk: ChunkId) -> Option<Self> {
+        let mut pin = Self {
+            body: core::ptr::null(),
+            code: core::ptr::null(),
+            regs: vm.regs.as_mut_ptr(),
+            cells: vm.heap.cells.as_mut_ptr() as *mut u64,
+            upvals: core::ptr::null(),
+            upvals_len: 0,
+        };
+        if !pin.reload_chunk(vm, chunk) {
+            return None;
+        }
+        if let Some(frame) = vm.frames.last() {
+            let closure = frame.closure;
+            pin.reload_closure(vm, closure);
+        }
+        Some(pin)
+    }
+
+    #[inline]
+    pub(super) fn reload_closure(&mut self, vm: &Vm, closure: ObjectId) {
+        let base = cell_base(closure);
+        // SAFETY: the closure ObjectId comes from alloc_object cells, which
+        // never shrink; its payload word lies inside the cell.
+        let payload = unsafe { *self.cells.add((base + 2) as usize) } as u32;
+        if let Some(data) = vm.heap.closures.get_raw(payload) {
+            self.upvals = data.upvalues.as_ptr();
+            self.upvals_len = data.upvalues.len() as u32;
+        } else {
+            self.upvals = core::ptr::null();
+            self.upvals_len = 0;
+        }
+    }
+
+    #[inline]
+    pub(super) fn reload_chunk(&mut self, vm: &Vm, chunk: ChunkId) -> bool {
+        let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
+            return false;
+        };
+        let ends_in_return = body
+            .code
+            .last()
+            .is_some_and(|word| decode_op(*word) == Opcode::Return);
+        let ends_in_throw = body.code.len() >= 2 && {
+            let header = body.code[body.code.len() - 2];
+            decode_op(header) == Opcode::Ext && decode_a(header) == ExtOp::Throw as u8
+        };
+        if !ends_in_return && !ends_in_throw {
+            return false;
+        }
+        self.body = body as *const ChunkBody;
+        self.code = body.code.as_ptr();
+        true
+    }
+
+    #[inline]
+    pub(super) fn reload_regs(&mut self, vm: &mut Vm) {
+        self.regs = vm.regs.as_mut_ptr();
+    }
+
+    #[inline]
+    pub(super) fn reload_cells(&mut self, vm: &mut Vm) {
+        self.cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+    }
+
+    #[inline(always)]
+    pub(super) fn reg(&self, index: usize) -> Value {
+        // SAFETY: frame registers extend to reg_base + max_regs when pushed,
+        // and verify_chunk bounds every operand below max_regs.
+        unsafe { *self.regs.add(index) }
+    }
+
+    #[inline(always)]
+    pub(super) fn set_reg(&self, index: usize, value: Value) {
+        // SAFETY: frame registers extend to reg_base + max_regs when pushed,
+        // and verify_chunk bounds every operand below max_regs.
+        unsafe { *self.regs.add(index) = value }
+    }
+
+    #[inline(always)]
+    pub(super) fn const_at(&self, index: u16) -> Value {
+        // SAFETY: the active frame pins the chunk body, so its consts slice
+        // stays resident; verify_chunk bounds every const index.
+        let body = unsafe { &*self.body };
+        unsafe { *body.consts.as_ptr().add(usize::from(index)) }
+    }
+
+    #[inline(always)]
+    pub(super) fn raw(&self) -> super::ic::RawView {
+        // SAFETY: the active frame pins the chunk body so its pics pointer
+        // stays valid and current while no allocating helper runs.
+        let body = unsafe { &*self.body };
+        super::ic::RawView {
+            cells: self.cells,
+            pics: body.pics.as_ptr(),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn ic_at(&self, index: u8) -> InlineCache {
+        // SAFETY: the active frame pins the chunk body, so its IC slice stays
+        // resident; verify_chunk bounds every IC index.
+        let body = unsafe { &*self.body };
+        unsafe { *body.ics.as_ptr().add(usize::from(index)) }
+    }
+
+    #[inline]
+    pub(super) fn adopt(&mut self, vm: &mut Vm, chunk: ChunkId) {
+        let _ = self.reload_chunk(vm, chunk);
+        self.reload_regs(vm);
+        self.reload_cells(vm);
+        if let Some(frame) = vm.frames.last() {
+            let closure = frame.closure;
+            self.reload_closure(vm, closure);
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum CompareVerdict {
@@ -475,6 +609,101 @@ pub(super) fn fast_bit_op(op: Opcode, left: Value, right: Value) -> Option<Value
 }
 
 #[inline(always)]
+pub(super) fn fast_bit_imm(op: Opcode, left: Value, imm: i32) -> Option<Value> {
+    let x = if left.is_i32() {
+        left.as_i32_unchecked()
+    } else if left.is_number() {
+        number_to_i32(left)
+    } else {
+        return None;
+    };
+    let shift = imm as u32 & 31;
+    let value = match op {
+        Opcode::BitAnd => x & imm,
+        Opcode::BitOr => x | imm,
+        Opcode::BitXor => x ^ imm,
+        Opcode::Shl => x.wrapping_shl(shift),
+        Opcode::Shr => x.wrapping_shr(shift),
+        Opcode::Ushr => ((x as u32) >> shift) as i32,
+        _ => return None,
+    };
+    Some(Value::from_i32(value))
+}
+
+#[inline(always)]
+pub(super) fn fast_mul_imm(left: Value, imm: i32) -> Option<Value> {
+    if left.is_i32() {
+        return Some(mul_i32(left.as_i32_unchecked(), imm));
+    }
+    if left.is_number() {
+        let product = left.as_f64().unwrap_or(f64::NAN) * f64::from(imm);
+        return Some(Value::from_number(product));
+    }
+    None
+}
+
+#[inline(always)]
+pub(super) fn fast_binary_const(op: BinaryConstOp, left: Value, right: Value) -> Option<Value> {
+    match op {
+        BinaryConstOp::Add => fast_add(left, right),
+        BinaryConstOp::Sub => fast_sub(left, right),
+        BinaryConstOp::Mul => fast_mul(left, right),
+        BinaryConstOp::Div => {
+            if left.is_number() && right.is_number() {
+                let quotient =
+                    left.as_f64().unwrap_or(f64::NAN) / right.as_f64().unwrap_or(f64::NAN);
+                Some(Value::from_number(quotient))
+            } else {
+                None
+            }
+        }
+        BinaryConstOp::Mod => fast_mod_value(left, right),
+        BinaryConstOp::BitAnd => fast_bit_op(Opcode::BitAnd, left, right),
+        BinaryConstOp::BitOr => fast_bit_op(Opcode::BitOr, left, right),
+        BinaryConstOp::BitXor => fast_bit_op(Opcode::BitXor, left, right),
+        BinaryConstOp::Shl => fast_bit_op(Opcode::Shl, left, right),
+        BinaryConstOp::Shr => fast_bit_op(Opcode::Shr, left, right),
+        BinaryConstOp::Ushr => fast_bit_op(Opcode::Ushr, left, right),
+        BinaryConstOp::StrictEq => strict_eq_fast(left, right).map(bool_value),
+        BinaryConstOp::Lt => compare_fast(Opcode::Lt, left, right).map(bool_value),
+        BinaryConstOp::Le => compare_fast(Opcode::Le, left, right).map(bool_value),
+    }
+}
+
+#[inline(never)]
+#[cold]
+pub(super) fn binary_const_slow(
+    vm: &mut Vm,
+    op: BinaryConstOp,
+    left: Value,
+    right: Value,
+    instr_pc: u32,
+) -> OpResult {
+    match op {
+        BinaryConstOp::Add => super::ops::add_slow(vm, left, right, instr_pc),
+        BinaryConstOp::Sub => super::ops::sub_slow(vm, left, right, instr_pc),
+        BinaryConstOp::Mul => super::ops::mul_slow(vm, left, right, instr_pc),
+        BinaryConstOp::Div => super::ops::div_slow(vm, left, right, instr_pc),
+        BinaryConstOp::Mod => super::ops::mod_slow(vm, left, right, instr_pc),
+        BinaryConstOp::BitAnd => {
+            super::ops::bitwise_slow(vm, Opcode::BitAnd, left, right, instr_pc)
+        }
+        BinaryConstOp::BitOr => super::ops::bitwise_slow(vm, Opcode::BitOr, left, right, instr_pc),
+        BinaryConstOp::BitXor => {
+            super::ops::bitwise_slow(vm, Opcode::BitXor, left, right, instr_pc)
+        }
+        BinaryConstOp::Shl => super::ops::bitwise_slow(vm, Opcode::Shl, left, right, instr_pc),
+        BinaryConstOp::Shr => super::ops::bitwise_slow(vm, Opcode::Shr, left, right, instr_pc),
+        BinaryConstOp::Ushr => super::ops::bitwise_slow(vm, Opcode::Ushr, left, right, instr_pc),
+        BinaryConstOp::StrictEq => {
+            OpResult::Value(bool_value(super::ops::strict_eq_value(vm, left, right)))
+        }
+        BinaryConstOp::Lt => super::ops::lt_slow(vm, left, right, instr_pc),
+        BinaryConstOp::Le => super::ops::le_slow(vm, left, right, instr_pc),
+    }
+}
+
+#[inline(always)]
 pub(super) fn strict_eq_fast(left: Value, right: Value) -> Option<bool> {
     if Value::both_i32(left, right) {
         return Some(left.as_i32_unchecked() == right.as_i32_unchecked());
@@ -685,11 +914,12 @@ pub(super) fn fast_return(
     true
 }
 
-pub(super) fn mod_op(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
+#[inline(always)]
+pub(super) fn fast_mod_value(left: Value, right: Value) -> Option<Value> {
     if Value::both_i32(left, right) {
         let divisor = right.as_i32_unchecked();
         if divisor == 0 {
-            return OpResult::Value(Value::from_f64(f64::NAN));
+            return Some(Value::from_f64(f64::NAN));
         }
         let dividend = left.as_i32_unchecked();
         let rem = if divisor > 0 && divisor & (divisor - 1) == 0 {
@@ -703,13 +933,62 @@ pub(super) fn mod_op(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> O
             dividend.wrapping_rem(divisor)
         };
         if rem == 0 && dividend < 0 {
-            return OpResult::Value(Value::from_f64(-0.0));
+            return Some(Value::from_f64(-0.0));
         }
-        return OpResult::Value(Value::from_i32(rem));
+        return Some(Value::from_i32(rem));
     }
     if left.is_number() && right.is_number() {
         let rem = left.as_f64().unwrap_or(f64::NAN) % right.as_f64().unwrap_or(f64::NAN);
-        return OpResult::Value(Value::from_number(rem));
+        return Some(Value::from_number(rem));
+    }
+    None
+}
+
+pub(super) fn mod_op(vm: &mut Vm, left: Value, right: Value, instr_pc: u32) -> OpResult {
+    if let Some(value) = fast_mod_value(left, right) {
+        return OpResult::Value(value);
     }
     super::ops::mod_slow(vm, left, right, instr_pc)
+}
+
+/// Outcome of a slow backward-jump fuel or tier-up check.
+pub(super) enum BackwardOutcome {
+    Continue,
+    Caught,
+    Yield,
+    Return,
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn backward_slow(
+    vm: &mut Vm,
+    instr_pc: u32,
+    target: u32,
+    pc: &mut u32,
+    back_edges: &mut u32,
+    threshold: &mut u32,
+) -> BackwardOutcome {
+    if vm.fuel != u64::MAX {
+        vm.fuel = vm.fuel.saturating_sub(1);
+        if vm.fuel == 0 {
+            return match super::exception::fuel_exhausted(vm, instr_pc) {
+                OpResult::Caught => BackwardOutcome::Caught,
+                _ => BackwardOutcome::Return,
+            };
+        }
+    }
+    *back_edges = (*back_edges).wrapping_add(1);
+    if *back_edges >= *threshold {
+        if vm.tier_up.note_threshold() {
+            vm.tier_up_yields = vm.tier_up_yields.saturating_add(1);
+            let frame_index = vm.frames.len() - 1;
+            vm.frames[frame_index].pc = target;
+            return BackwardOutcome::Yield;
+        }
+        *threshold = u32::MAX;
+        *back_edges = 0;
+    }
+    *pc = target;
+    BackwardOutcome::Continue
 }

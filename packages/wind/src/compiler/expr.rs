@@ -7,11 +7,12 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, FixupKind};
-use crate::compiler::module::folded_number_i8;
-use crate::compiler::scope::Resolved;
+use crate::compiler::module::Folded;
+use crate::compiler::scope::{BindingKind, Resolved};
 use crate::parser::PError as JsError;
 use crate::error::Span;
 use crate::parser::ast::*;
+use crate::value::Value;
 
 fn binary_opcode(op: BinaryOp) -> Option<Opcode> {
     Some(match op {
@@ -31,6 +32,61 @@ fn binary_opcode(op: BinaryOp) -> Option<Opcode> {
         BinaryOp::Le => Opcode::Le,
         _ => return None,
     })
+}
+
+fn binary_const_op(op: BinaryOp) -> Option<BinaryConstOp> {
+    Some(match op {
+        BinaryOp::Add => BinaryConstOp::Add,
+        BinaryOp::Sub => BinaryConstOp::Sub,
+        BinaryOp::Mul => BinaryConstOp::Mul,
+        BinaryOp::Div => BinaryConstOp::Div,
+        BinaryOp::Mod => BinaryConstOp::Mod,
+        BinaryOp::Shl => BinaryConstOp::Shl,
+        BinaryOp::Shr => BinaryConstOp::Shr,
+        BinaryOp::Ushr => BinaryConstOp::Ushr,
+        BinaryOp::BitAnd => BinaryConstOp::BitAnd,
+        BinaryOp::BitOr => BinaryConstOp::BitOr,
+        BinaryOp::BitXor => BinaryConstOp::BitXor,
+        BinaryOp::StrictEq => BinaryConstOp::StrictEq,
+        BinaryOp::Lt => BinaryConstOp::Lt,
+        BinaryOp::Le => BinaryConstOp::Le,
+        _ => return None,
+    })
+}
+
+fn imm_opcode(spec: BinaryConstOp) -> Option<Opcode> {
+    Some(match spec {
+        BinaryConstOp::Mul => Opcode::MulImm,
+        BinaryConstOp::Shl => Opcode::ShlImm,
+        BinaryConstOp::Shr => Opcode::ShrImm,
+        BinaryConstOp::Ushr => Opcode::UshrImm,
+        BinaryConstOp::BitAnd => Opcode::BitAndImm,
+        BinaryConstOp::BitOr => Opcode::BitOrImm,
+        BinaryConstOp::BitXor => Opcode::BitXorImm,
+        _ => return None,
+    })
+}
+
+fn const_u8(value: Value) -> Option<u32> {
+    if !value.is_i32() {
+        return None;
+    }
+    let int = value.as_i32_unchecked();
+    if (0..=255).contains(&int) {
+        Some(int as u32)
+    } else {
+        None
+    }
+}
+
+fn folded_to_value(folded: Folded) -> Option<Value> {
+    match folded {
+        Folded::Number(number) => Some(Value::from_number(number)),
+        Folded::Bool(value) => Some(if value { Value::TRUE } else { Value::FALSE }),
+        Folded::Null => Some(Value::NULL),
+        Folded::Undefined => Some(Value::UNDEFINED),
+        Folded::Str(_) => None,
+    }
 }
 
 fn binary_ext(op: BinaryOp) -> Option<ExtOp> {
@@ -108,6 +164,12 @@ impl<'a> Compiler<'a> {
                 init_pos,
                 needs_tdz,
             } => {
+                if kind == BindingKind::Const
+                    && !(needs_tdz && at < init_pos)
+                    && let Some(value) = self.const_binding_value(atom, at)
+                {
+                    return self.emit_plain_const(dst, value, span);
+                }
                 self.emit_abx(Opcode::GetUpval, dst, index, span);
                 if needs_tdz && kind.is_lexical() && at < init_pos {
                     self.emit_check_tdz(dst, span);
@@ -476,6 +538,22 @@ impl<'a> Compiler<'a> {
             self.free_temps(mark);
             return Ok(());
         }
+        if let Some(spec) = binary_const_op(op) {
+            if let Some(value) = self.const_expr_value(right) {
+                let mark = self.temp_mark();
+                let lreg = self.prepare_binary_left(left, right, span)?;
+                let result = self.emit_binary_const(dst, spec, lreg, value, false, span);
+                self.free_temps(mark);
+                return result;
+            }
+            if let Some(value) = self.const_expr_value(left) {
+                let mark = self.temp_mark();
+                let rreg = self.operand_reg(right)?.0;
+                let result = self.emit_binary_const(dst, spec, rreg, value, true, span);
+                self.free_temps(mark);
+                return result;
+            }
+        }
         let mark = self.temp_mark();
         let left_reg = self.prepare_binary_left(left, right, span)?;
         let right_reg = self.operand_reg(right)?.0;
@@ -484,12 +562,64 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    fn emit_binary_const(
+        &mut self,
+        dst: u8,
+        spec: BinaryConstOp,
+        reg: u8,
+        value: Value,
+        const_left: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if !const_left
+            && let Some(op) = imm_opcode(spec)
+            && let Some(imm) = const_u8(value)
+        {
+            self.emit_abc(op, dst, reg, imm as u8, span);
+            return Ok(());
+        }
+        let idx = self.intern_const(value)?;
+        let sub = spec as u8 | if const_left { BINARY_CONST_LEFT } else { 0 };
+        self.emit_abc(Opcode::BinaryConst, dst, reg, sub, span);
+        self.emit(idx as u32, span);
+        Ok(())
+    }
+
+    fn const_expr_value(&mut self, expr: ExprId) -> Option<Value> {
+        let arena = self.arena;
+        let mut id = expr;
+        while let ExprKind::Paren { inner } = arena.expr(id).kind {
+            id = inner;
+        }
+        let at = arena.expr(id).span.start;
+        match arena.expr(id).kind {
+            ExprKind::Number(number) => Some(Value::from_number(number)),
+            ExprKind::Boolean(value) => Some(if value { Value::TRUE } else { Value::FALSE }),
+            ExprKind::Null => Some(Value::NULL),
+            ExprKind::Identifier(atom) => self.const_binding_value(atom, at),
+            ExprKind::Unary { .. } | ExprKind::Binary { .. } => {
+                if let Some(folded) = self.fold_expr(id) {
+                    return folded_to_value(folded);
+                }
+                self.eval_const_expr(id, self.cur)
+            }
+            _ => None,
+        }
+    }
+
     fn fused_imm(&mut self, op: BinaryOp, left: ExprId, right: ExprId) -> Option<i8> {
         if !matches!(op, BinaryOp::Add | BinaryOp::Sub) || left.is_none() {
             return None;
         }
-        let folded = self.fold_expr(right)?;
-        let value = folded_number_i8(&folded)?;
+        let value = self.const_expr_value(right)?;
+        if !value.is_i32() {
+            return None;
+        }
+        let raw = value.as_i32_unchecked();
+        if !(-128..=127).contains(&raw) {
+            return None;
+        }
+        let value = raw as i8;
         if op == BinaryOp::Add {
             return Some(value);
         }
@@ -651,114 +781,6 @@ impl<'a> Compiler<'a> {
         result
     }
 
-    fn emit_optional_chain(&mut self, expr: ExprId, dst: u8) -> Result<(), JsError> {
-        let fail = self.new_label();
-        let done = self.new_label();
-        self.emit_chain_node(expr, dst, fail)?;
-        self.emit_jmp_label(done, self.arena.expr(expr).span);
-        self.bind_label(fail);
-        let span = self.arena.expr(expr).span;
-        self.emit_undefined(dst, span);
-        self.bind_label(done);
-        Ok(())
-    }
-
-    fn emit_chain_node(&mut self, expr: ExprId, dst: u8, fail: usize) -> Result<(), JsError> {
-        let node = self.arena.expr(expr);
-        let span = node.span;
-        match &node.kind {
-            ExprKind::Paren { inner } => self.emit_chain_node(*inner, dst, fail),
-            ExprKind::Member {
-                object,
-                property,
-                optional,
-            } => {
-                self.emit_chain_node(*object, dst, fail)?;
-                if *optional {
-                    self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, dst, fail, span);
-                }
-                self.emit_member_on_reg(dst, dst, *property, span)
-            }
-            ExprKind::Call {
-                callee,
-                args,
-                optional,
-            } => {
-                let arena = self.arena;
-                let arg_ids = arena.expr_items(*args);
-                if *optional {
-                    self.emit_chain_node(*callee, dst, fail)?;
-                    self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, dst, fail, span);
-                    self.emit_chain_call(dst, arg_ids, span)
-                } else {
-                    let mark = self.temp_mark();
-                    let base = self.alloc_temps(2 + arg_ids.len() as u16, span)?;
-                    self.emit_chain_node(*callee, base, fail)?;
-                    self.emit_undefined(base + 1, span);
-                    for (i, &a) in arg_ids.iter().enumerate() {
-                        self.compile_expr_to(a, base + 2 + i as u8)?;
-                    }
-                    self.emit_abc(Opcode::Call, base, arg_ids.len() as u8, 0, span);
-                    self.emit_mov(dst, base, span);
-                    self.free_temps(mark);
-                    Ok(())
-                }
-            }
-            _ => self.compile_expr_to(expr, dst),
-        }
-    }
-
-    fn emit_chain_call(&mut self, dst: u8, arg_ids: &[ExprId], span: Span) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let base = self.alloc_temps(2 + arg_ids.len() as u16, span)?;
-        self.emit_mov(base, dst, span);
-        self.emit_undefined(base + 1, span);
-        for (i, &a) in arg_ids.iter().enumerate() {
-            self.compile_expr_to(a, base + 2 + i as u8)?;
-        }
-        self.emit_abc(Opcode::Call, base, arg_ids.len() as u8, 0, span);
-        self.emit_mov(dst, base, span);
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    fn emit_member_on_reg(
-        &mut self,
-        dst: u8,
-        obj: u8,
-        property: MemberProp,
-        span: Span,
-    ) -> Result<(), JsError> {
-        match property {
-            MemberProp::Ident(atom) => {
-                if let Some(slot) = self.ic_slot(atom) {
-                    self.emit_abc(Opcode::GetPropIc, dst, obj, slot, span);
-                    return Ok(());
-                }
-                let mark = self.temp_mark();
-                let key = self.alloc_temp(span)?;
-                self.emit_atom_key_const(atom, key, span)?;
-                self.emit_abc(Opcode::GetElem, dst, obj, key, span);
-                self.free_temps(mark);
-                Ok(())
-            }
-            MemberProp::Private(atom) => {
-                let idx = self.chunk_atom_idx(atom)?;
-                let payload = obj as u32 | ((idx as u32) << 8);
-                self.emit_ext(ExtOp::GetPrivate, dst as u16, payload, span);
-                Ok(())
-            }
-            MemberProp::Expr(key_expr) => {
-                let mark = self.temp_mark();
-                let key = self.alloc_temp(span)?;
-                self.compile_expr_to(key_expr, key)?;
-                self.emit_abc(Opcode::GetElem, dst, obj, key, span);
-                self.free_temps(mark);
-                Ok(())
-            }
-        }
-    }
-
     fn emit_yield(
         &mut self,
         dst: u8,
@@ -837,8 +859,24 @@ impl<'a> Compiler<'a> {
             id = unwrap_paren(self.arena, arg);
         }
         if let ExprKind::Binary { op, left, right } = self.arena.expr(id).kind
-            && let Some(fused) = fused_jump_op(op, flipped)
+            && !flipped
+            && let Some(fused) = fused_jump_op(op, false)
         {
+            if let Some(imm) = self.const_u16_operand(right) {
+                let mark = self.temp_mark();
+                let lreg = self.prepare_binary_left(left, right, node.span)?;
+                let imm_op = match fused {
+                    Opcode::LtJmpFalse => Opcode::LtJmpFalseImm,
+                    Opcode::LeJmpFalse => Opcode::LeJmpFalseImm,
+                    _ => Opcode::EqJmpFalseImm,
+                };
+                let pc = self.ctx().code.len();
+                self.emit_abx(imm_op, lreg, imm, span);
+                self.emit(0, span);
+                self.add_fixup(pc, label, FixupKind::ExtRel24);
+                self.free_temps(mark);
+                return Ok(());
+            }
             let mark = self.temp_mark();
             let lreg = self.prepare_binary_left(left, right, node.span)?;
             let rreg = self.operand_reg(right)?.0;
@@ -858,10 +896,28 @@ impl<'a> Compiler<'a> {
         }
         let mark = self.temp_mark();
         let cond = self.alloc_temp(span)?;
-        self.compile_expr_to(expr, cond)?;
-        self.emit_jmp_if_false_label(cond, label, span);
+        if flipped {
+            self.compile_expr_to(id, cond)?;
+            self.emit_jmp_if_true_label(cond, label, span);
+        } else {
+            self.compile_expr_to(expr, cond)?;
+            self.emit_jmp_if_false_label(cond, label, span);
+        }
         self.free_temps(mark);
         Ok(())
+    }
+
+    fn const_u16_operand(&mut self, expr: ExprId) -> Option<u16> {
+        let value = self.const_expr_value(expr)?;
+        if !value.is_i32() {
+            return None;
+        }
+        let int = value.as_i32_unchecked();
+        if (0..=u16::MAX as i32).contains(&int) {
+            Some(int as u16)
+        } else {
+            None
+        }
     }
 }
 

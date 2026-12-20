@@ -7,18 +7,22 @@
 //! `CallMethodIc` window `[dst, receiver, args..]` at `a` (`b=argc`, `c=ic`); `Ext` is two
 //! words (`encode_abx(Ext, op, arg0)` + payload); jumps are relative to the next instruction.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::scope::{Binding, BindingKind, ScopeFrame};
-use crate::compiler::verify::ext_op_from_byte;
+use crate::compiler::verify::verify_chunk_inner;
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
 use crate::heap::Heap;
-use crate::parser::ast::AstArena;
-use crate::parser::ast::StringPool;
+
+pub use crate::compiler::verify::verify_chunk;
+use crate::parser::ast::{
+    AstArena, BinaryOp, ExprId, ExprKind, MemberProp, PatKind, StmtKind, StringPool, UnaryOp,
+    VarKind,
+};
 use crate::value::{ChunkId, Value};
 
 /// Max normal register index (255 is reserved for the compare fallback scratch).
@@ -82,6 +86,9 @@ pub(crate) struct FuncCtx {
     pub ctor_samples: u8,
     /// `(label atom, break label, continue label)` for enclosing breakable statements.
     pub break_stack: SmallVec<[(Option<Atom>, usize, usize); 4]>,
+    /// Leading immutable primitive constants keyed by local register.
+    pub const_regs: FxHashMap<u8, Value>,
+    pub const_scan_done: bool,
 }
 
 const SMALL_MAP_LIMIT: usize = 8;
@@ -119,6 +126,8 @@ impl FuncCtx {
             expected_slots: 0,
             ctor_samples: 0,
             break_stack: SmallVec::new(),
+            const_regs: FxHashMap::default(),
+            const_scan_done: false,
         }
     }
 
@@ -152,6 +161,8 @@ pub(crate) struct Compiler<'a> {
     pub atom_arguments: Atom,
     pub atom_eval: Atom,
     pub atom_push: Atom,
+    pub const_atoms: FxHashSet<Atom>,
+    scratch_jump: Vec<bool>,
 }
 
 impl<'a> Compiler<'a> {
@@ -180,6 +191,8 @@ impl<'a> Compiler<'a> {
             atom_arguments,
             atom_eval,
             atom_push,
+            const_atoms: FxHashSet::default(),
+            scratch_jump: Vec::new(),
         }
     }
 
@@ -525,6 +538,9 @@ impl<'a> Compiler<'a> {
         needs_tdz: bool,
         global: bool,
     ) -> Result<(), JsError> {
+        if kind == BindingKind::Const {
+            self.const_atoms.insert(atom);
+        }
         let id = self.alloc_binding_id();
         let owner = self.cur;
         let binding = Binding {
@@ -543,6 +559,258 @@ impl<'a> Compiler<'a> {
             frame.push_binding(binding);
         }
         Ok(())
+    }
+
+    /// Returns the primitive value of a statically known leading `const` binding.
+    pub(crate) fn const_binding_value(&mut self, atom: Atom, at: u32) -> Option<Value> {
+        let cur = self.cur;
+        self.const_binding_value_from(cur, atom, at)
+    }
+
+    fn const_binding_value_from(&mut self, mut func: usize, atom: Atom, at: u32) -> Option<Value> {
+        if !self.const_atoms.contains(&atom) {
+            return None;
+        }
+        loop {
+            let found = self
+                .funcs
+                .get(func)
+                .and_then(|ctx| ctx.scopes.iter().rev().find_map(|frame| frame.find(atom)));
+            if let Some(binding) = found {
+                if binding.global || binding.kind != BindingKind::Const {
+                    return None;
+                }
+                if binding.needs_tdz && at < binding.init_pos {
+                    return None;
+                }
+                let owner = binding.owner;
+                self.scan_owner_consts(owner);
+                return self
+                    .funcs
+                    .get(owner)
+                    .and_then(|ctx| ctx.const_regs.get(&binding.reg).copied());
+            }
+            func = self.funcs.get(func)?.parent?;
+        }
+    }
+
+    /// Evaluates a leading pure-declaration prefix for `owner`'s const bindings.
+    fn scan_owner_consts(&mut self, owner: usize) {
+        if self.funcs.get(owner).is_none_or(|ctx| ctx.const_scan_done) {
+            return;
+        }
+        self.funcs[owner].const_scan_done = true;
+        let span = self.funcs[owner].source_span;
+        let arena = self.arena;
+        let Some(body) = arena
+            .functions
+            .iter()
+            .find(|func| func.span == span)
+            .map(|func| func.body)
+        else {
+            return;
+        };
+        for &stmt_id in arena.stmt_items(body) {
+            let (kind, decls) = match &arena.stmt(stmt_id).kind {
+                StmtKind::FunctionDecl { .. } | StmtKind::Empty => continue,
+                StmtKind::VarDecl { kind, decls } => (*kind, *decls),
+                _ => break,
+            };
+            let mut pure = true;
+            for decl in arena.declarators(decls) {
+                let (pat, init) = (decl.pat, decl.init);
+                let PatKind::Ident(atom) = arena.pat(pat).kind else {
+                    pure = false;
+                    break;
+                };
+                if init.is_none() {
+                    continue;
+                }
+                let Some(value) = self.eval_const_expr(init, owner) else {
+                    pure = false;
+                    break;
+                };
+                if kind == VarKind::Const
+                    && let Some(binding) = self.funcs[owner]
+                        .scopes
+                        .iter()
+                        .rev()
+                        .find_map(|frame| frame.find(atom))
+                    && binding.kind == BindingKind::Const
+                    && !binding.global
+                {
+                    self.funcs[owner].const_regs.insert(binding.reg, value);
+                }
+            }
+            if !pure {
+                break;
+            }
+        }
+    }
+
+    /// Evaluates a side-effect-free constant expression for `owner`.
+    pub(crate) fn eval_const_expr(&mut self, expr: ExprId, owner: usize) -> Option<Value> {
+        let arena = self.arena;
+        let node = arena.expr(expr);
+        let at = node.span.start;
+        match node.kind {
+            ExprKind::Number(number) => Some(Value::from_number(number)),
+            ExprKind::Boolean(value) => Some(if value { Value::TRUE } else { Value::FALSE }),
+            ExprKind::Null => Some(Value::NULL),
+            ExprKind::Paren { inner } => self.eval_const_expr(inner, owner),
+            ExprKind::Identifier(atom) => self.const_binding_value_from(owner, atom, at),
+            ExprKind::Unary { op, arg } => {
+                let value = self.eval_const_expr(arg, owner)?;
+                eval_const_unary(op, value)
+            }
+            ExprKind::Binary { op, left, right } => {
+                let left = self.eval_const_expr(left, owner)?;
+                let right = self.eval_const_expr(right, owner)?;
+                eval_const_binary(op, left, right)
+            }
+            _ => None,
+        }
+    }
+
+    /// Loads a primitive constant directly without a register copy.
+    pub(crate) fn emit_plain_const(
+        &mut self,
+        dst: u8,
+        value: Value,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if value.is_i32() {
+            let int = value.as_i32_unchecked();
+            if (-32768..=32767).contains(&int) {
+                self.emit_abx(Opcode::LoadSmi, dst, int as i16 as u16, span);
+                return Ok(());
+            }
+            return self.emit_const_value(dst, value, span);
+        }
+        if value.is_f64() {
+            return self.emit_const_value(dst, value, span);
+        }
+        if let Some(flag) = value.as_bool() {
+            self.emit_bool(flag, dst, span);
+        } else if value.is_null() {
+            self.emit_load_prim(PrimKind::Null, dst, span);
+        } else {
+            self.emit_undefined(dst, span);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn emit_optional_chain(&mut self, expr: ExprId, dst: u8) -> Result<(), JsError> {
+        let fail = self.new_label();
+        let done = self.new_label();
+        self.emit_chain_node(expr, dst, fail)?;
+        self.emit_jmp_label(done, self.arena.expr(expr).span);
+        self.bind_label(fail);
+        let span = self.arena.expr(expr).span;
+        self.emit_undefined(dst, span);
+        self.bind_label(done);
+        Ok(())
+    }
+
+    pub(crate) fn emit_chain_node(
+        &mut self,
+        expr: ExprId,
+        dst: u8,
+        fail: usize,
+    ) -> Result<(), JsError> {
+        let node = self.arena.expr(expr);
+        let span = node.span;
+        match &node.kind {
+            ExprKind::Paren { inner } => self.emit_chain_node(*inner, dst, fail),
+            ExprKind::Member {
+                object,
+                property,
+                optional,
+            } => {
+                self.emit_chain_node(*object, dst, fail)?;
+                if *optional {
+                    self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, dst, fail, span);
+                }
+                self.emit_member_on_reg(dst, dst, *property, span)
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                optional,
+            } => {
+                let arena = self.arena;
+                let arg_ids = arena.expr_items(*args);
+                if *optional {
+                    self.emit_chain_node(*callee, dst, fail)?;
+                    self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, dst, fail, span);
+                    self.emit_chain_call(dst, arg_ids, span)
+                } else {
+                    let mark = self.temp_mark();
+                    let base = self.alloc_temps(2 + arg_ids.len() as u16, span)?;
+                    self.emit_chain_node(*callee, base, fail)?;
+                    self.emit_undefined(base + 1, span);
+                    for (i, &a) in arg_ids.iter().enumerate() {
+                        self.compile_expr_to(a, base + 2 + i as u8)?;
+                    }
+                    self.emit_abc(Opcode::Call, base, arg_ids.len() as u8, 0, span);
+                    self.emit_mov(dst, base, span);
+                    self.free_temps(mark);
+                    Ok(())
+                }
+            }
+            _ => self.compile_expr_to(expr, dst),
+        }
+    }
+
+    fn emit_chain_call(&mut self, dst: u8, arg_ids: &[ExprId], span: Span) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let base = self.alloc_temps(2 + arg_ids.len() as u16, span)?;
+        self.emit_mov(base, dst, span);
+        self.emit_undefined(base + 1, span);
+        for (i, &a) in arg_ids.iter().enumerate() {
+            self.compile_expr_to(a, base + 2 + i as u8)?;
+        }
+        self.emit_abc(Opcode::Call, base, arg_ids.len() as u8, 0, span);
+        self.emit_mov(dst, base, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_member_on_reg(
+        &mut self,
+        dst: u8,
+        obj: u8,
+        property: MemberProp,
+        span: Span,
+    ) -> Result<(), JsError> {
+        match property {
+            MemberProp::Ident(atom) => {
+                if let Some(slot) = self.ic_slot(atom) {
+                    self.emit_abc(Opcode::GetPropIc, dst, obj, slot, span);
+                    return Ok(());
+                }
+                let mark = self.temp_mark();
+                let key = self.alloc_temp(span)?;
+                self.emit_atom_key_const(atom, key, span)?;
+                self.emit_abc(Opcode::GetElem, dst, obj, key, span);
+                self.free_temps(mark);
+                Ok(())
+            }
+            MemberProp::Private(atom) => {
+                let idx = self.chunk_atom_idx(atom)?;
+                let payload = obj as u32 | ((idx as u32) << 8);
+                self.emit_ext(ExtOp::GetPrivate, dst as u16, payload, span);
+                Ok(())
+            }
+            MemberProp::Expr(key_expr) => {
+                let mark = self.temp_mark();
+                let key = self.alloc_temp(span)?;
+                self.compile_expr_to(key_expr, key)?;
+                self.emit_abc(Opcode::GetElem, dst, obj, key, span);
+                self.free_temps(mark);
+                Ok(())
+            }
+        }
     }
 
     /// Compiles a script body starting from a global/root chunk.
@@ -569,7 +837,7 @@ impl<'a> Compiler<'a> {
                 is_finally: pending.is_finally,
             });
         }
-        let body = ChunkBody {
+        let mut body = ChunkBody {
             name: f.name,
             flags: ChunkFlags(f.flags),
             param_count: f.param_count,
@@ -587,411 +855,101 @@ impl<'a> Compiler<'a> {
             expected_slots: f.expected_slots,
             ctor_samples: f.ctor_samples,
         };
+        crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
         verify_chunk_inner(&body)?;
         self.cur = f.parent.unwrap_or(0);
         Ok(self.chunks.push(body))
     }
 }
 
-fn invalid(message: impl Into<String>) -> JsError {
-    JsError::new(ErrorKind::InternalError, message)
-}
-
-#[inline]
-fn check_reg(reg: u8, max_regs: u16) -> Result<(), JsError> {
-    if u16::from(reg) < max_regs {
-        return Ok(());
+fn const_number(value: Value) -> Option<f64> {
+    if value.is_i32() {
+        return Some(f64::from(value.as_i32_unchecked()));
     }
-    Err(reg_oob_error(reg, max_regs))
-}
-
-#[inline]
-fn check_reg2(a: u8, b: u8, max_regs: u16) -> Result<(), JsError> {
-    if u16::from(a) < max_regs && u16::from(b) < max_regs {
-        return Ok(());
+    if value.is_f64() {
+        return Some(value.as_f64_unchecked());
     }
-    Err(regs_oob2_error(a, b, max_regs))
+    None
 }
 
-#[cold]
-#[inline(never)]
-fn regs_oob2_error(a: u8, b: u8, max_regs: u16) -> JsError {
-    let reg = if u16::from(a) >= max_regs { a } else { b };
-    reg_oob_error(reg, max_regs)
-}
-
-#[inline]
-fn check_reg3(a: u8, b: u8, c: u8, max_regs: u16) -> Result<(), JsError> {
-    if u16::from(a) < max_regs && u16::from(b) < max_regs && u16::from(c) < max_regs {
-        return Ok(());
+fn const_to_i32(value: Value) -> Option<i32> {
+    if value.is_i32() {
+        return Some(value.as_i32_unchecked());
     }
-    Err(regs_oob3_error(a, b, c, max_regs))
-}
-
-#[cold]
-#[inline(never)]
-fn regs_oob3_error(a: u8, b: u8, c: u8, max_regs: u16) -> JsError {
-    let reg = if u16::from(a) >= max_regs {
-        a
-    } else if u16::from(b) >= max_regs {
-        b
-    } else {
-        c
-    };
-    reg_oob_error(reg, max_regs)
-}
-
-#[cold]
-#[inline(never)]
-fn reg_oob_error(reg: u8, max_regs: u16) -> JsError {
-    invalid(format!(
-        "register r{reg} out of bounds (max_regs={max_regs})"
-    ))
-}
-
-#[inline]
-fn check_window(base: u8, count: u16, max_regs: u16) -> Result<(), JsError> {
-    let end = usize::from(base) + usize::from(count);
-    if end <= usize::from(max_regs) && end <= 256 {
-        return Ok(());
+    let number = const_number(value)?;
+    if !number.is_finite() || number == 0.0 {
+        return Some(0);
     }
-    Err(window_oob_error(base, count))
+    let modulo = number.trunc().rem_euclid(4_294_967_296.0);
+    Some(modulo as u32 as i32)
 }
 
-#[cold]
-#[inline(never)]
-fn window_oob_error(base: u8, count: u16) -> JsError {
-    invalid(format!("register window r{base}..+{count} out of bounds"))
-}
-
-#[inline]
-fn check_index(idx: u32, len: usize, what: &str) -> Result<(), JsError> {
-    if (idx as usize) < len {
-        return Ok(());
-    }
-    Err(index_oob_error(idx, what))
-}
-
-#[cold]
-#[inline(never)]
-fn index_oob_error(idx: u32, what: &str) -> JsError {
-    invalid(format!("{what} index {idx} out of bounds"))
-}
-
-fn verify_ext(
-    body: &ChunkBody,
-    word: u32,
-    payload: u32,
-    pc: usize,
-    jumps: &mut SmallVec<[(usize, i64); 8]>,
-) -> Result<(), JsError> {
-    let raw = decode_a(word);
-    let op = ext_op_from_byte(raw)
-        .ok_or_else(|| invalid(format!("unknown Ext sub-opcode {raw} at pc {pc}")))?;
-    let arg0 = decode_bx(word);
-    let max = body.max_regs;
-    let b0 = (payload & 0xFF) as u8;
-    let b1 = ((payload >> 8) & 0xFF) as u8;
-    let b2 = ((payload >> 16) & 0xFF) as u8;
-    let atom_idx = payload >> 8;
+fn eval_const_unary(op: UnaryOp, value: Value) -> Option<Value> {
     match op {
-        ExtOp::Nop | ExtOp::PopWith | ExtOp::Debugger => {}
-        ExtOp::Pow
-        | ExtOp::Eq
-        | ExtOp::NotEq
-        | ExtOp::StrictNotEq
-        | ExtOp::Gt
-        | ExtOp::Ge
-        | ExtOp::In
-        | ExtOp::InstanceOf => {
-            check_reg3(arg0 as u8, b0, b1, max)?;
-        }
-        ExtOp::BitNot
-        | ExtOp::Pos
-        | ExtOp::TypeOf
-        | ExtOp::ToObject
-        | ExtOp::ToPropertyKey
-        | ExtOp::CopyDataProps
-        | ExtOp::Yield
-        | ExtOp::YieldStar
-        | ExtOp::Await => {
-            check_reg2(arg0 as u8, b0, max)?;
-        }
-        ExtOp::TypeOfGlobal
-        | ExtOp::SetGlobalIc
-        | ExtOp::DeclareGlobalVar
-        | ExtOp::DeclareGlobalLex => {
-            if matches!(op, ExtOp::TypeOfGlobal | ExtOp::SetGlobalIc) {
-                check_reg(arg0 as u8, max)?;
-            }
-            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
-        }
-        ExtOp::DeleteProp | ExtOp::GetSuperProp | ExtOp::GetPrivate | ExtOp::HasPrivate => {
-            check_reg2(arg0 as u8, b0, max)?;
-            check_index(atom_idx, body.atoms.len(), "atom")?;
-        }
-        ExtOp::DeleteElem | ExtOp::SetProto | ExtOp::DefineComputedProp => {
-            check_reg3(arg0 as u8, b0, b1, max)?;
-            if op == ExtOp::DefineComputedProp {
-                check_reg(b2, max)?;
-            }
-        }
-        ExtOp::NewClosure => {
-            check_reg(arg0 as u8, max)?;
-            check_index(payload & 0xFFFF, body.child_chunks.len(), "child chunk")?;
-        }
-        ExtOp::NewArray | ExtOp::NewArrayWithSpread => {
-            check_reg(arg0 as u8, max)?;
-            let start = b0;
-            let count = payload >> 8;
-            check_window(start, count as u16, max)?;
-        }
-        ExtOp::NewRegExp => {
-            check_reg(arg0 as u8, max)?;
-            check_index(payload & 0xFFFF, body.consts.len(), "const")?;
-            check_index(payload >> 16, body.consts.len(), "const")?;
-        }
-        ExtOp::Throw | ExtOp::CheckTdz | ExtOp::PushWith | ExtOp::CloseUpvals => {
-            check_reg(arg0 as u8, max)?;
-        }
-        ExtOp::GetIter | ExtOp::ForInStart | ExtOp::IterClose => {
-            check_reg2(arg0 as u8, b0, max)?;
-        }
-        ExtOp::IterNext | ExtOp::ForInNext => {
-            check_reg2((arg0 & 0xFF) as u8, (arg0 >> 8) as u8, max)?;
-            let delta = sign_extend_24(payload);
-            jumps.push((pc, (pc as i64) + 2 + delta));
-        }
-        ExtOp::DefineDataProp
-        | ExtOp::DefineGetter
-        | ExtOp::DefineSetter
-        | ExtOp::SetSuperProp
-        | ExtOp::SetPrivate => {
-            check_reg2(b0, b1, max)?;
-            check_index(payload >> 16, body.atoms.len(), "atom")?;
-        }
-        ExtOp::SuperConstruct
-        | ExtOp::CallDirectEval
-        | ExtOp::DynamicImport
-        | ExtOp::CallSpread
-        | ExtOp::ConstructSpread => {
-            check_reg(arg0 as u8, max)?;
-            let start = b0;
-            let argc = b1;
-            check_window(start, u16::from(argc), max)?;
-        }
-        ExtOp::CreateClass => {
-            check_reg(arg0 as u8, max)?;
-            check_index(payload & 0xFFFF, body.child_chunks.len(), "child chunk")?;
-            let heritage = payload >> 16;
-            if heritage != 0xFFFF {
-                check_reg(heritage as u8, max)?;
-            }
-        }
-        ExtOp::GetNewTarget | ExtOp::GetImportMeta | ExtOp::CreateArguments => {
-            check_reg(arg0 as u8, max)?;
-        }
-        ExtOp::RestParams | ExtOp::TemplateConcat => {
-            check_reg(arg0 as u8, max)?;
-            if op == ExtOp::TemplateConcat {
-                check_window(b0, u16::from(b1), max)?;
-            }
-        }
-        ExtOp::JmpIfNullish | ExtOp::JmpIfNotNullish => {
-            check_reg(arg0 as u8, max)?;
-            let delta = sign_extend_24(payload);
-            jumps.push((pc, (pc as i64) + 2 + delta));
-        }
+        UnaryOp::Plus => Some(Value::from_number(const_number(value)?)),
+        UnaryOp::Minus => Some(Value::from_number(-const_number(value)?)),
+        UnaryOp::Not => Some(if const_truthy(value) {
+            Value::FALSE
+        } else {
+            Value::TRUE
+        }),
+        UnaryOp::BitNot => Some(Value::from_i32(!const_to_i32(value)?)),
+        _ => None,
     }
-    Ok(())
 }
 
-fn sign_extend_24(value: u32) -> i64 {
-    let raw = (value & 0x00FF_FFFF) as i32;
-    i64::from((raw << 8) >> 8)
+fn const_truthy(value: Value) -> bool {
+    if value.is_i32() {
+        return value.as_i32_unchecked() != 0;
+    }
+    if value.is_f64() {
+        let number = value.as_f64_unchecked();
+        return number != 0.0 && !number.is_nan();
+    }
+    if let Some(flag) = value.as_bool() {
+        return flag;
+    }
+    !value.is_nullish()
 }
 
-#[inline]
-fn verify_instruction(
-    body: &ChunkBody,
-    pc: usize,
-    jumps: &mut SmallVec<[(usize, i64); 8]>,
-) -> Result<usize, JsError> {
-    let word = body.code[pc];
-    let op = decode_op(word);
-    let max = body.max_regs;
-    let a = decode_a(word);
-    let b = decode_b(word);
-    let c = decode_c(word);
-    match op {
-        Opcode::Mov => {
-            check_reg2(a, b, max)?;
-        }
-        Opcode::LoadConst => {
-            check_reg(a, max)?;
-            check_index(u32::from(decode_bx(word)), body.consts.len(), "const")?;
-        }
-        Opcode::LoadSmi => check_reg(a, max)?,
-        Opcode::LoadPrim => {
-            check_reg(a, max)?;
-            if decode_bx(word) > PrimKind::This as u16 {
-                return Err(invalid("invalid PrimKind immediate"));
+fn eval_const_binary(op: BinaryOp, left: Value, right: Value) -> Option<Value> {
+    if let (Some(a), Some(b)) = (const_number(left), const_number(right)) {
+        return match op {
+            BinaryOp::Add => Some(Value::from_number(a + b)),
+            BinaryOp::Sub => Some(Value::from_number(a - b)),
+            BinaryOp::Mul => Some(Value::from_number(a * b)),
+            BinaryOp::Div => Some(Value::from_number(a / b)),
+            BinaryOp::Mod => Some(Value::from_number(a % b)),
+            BinaryOp::Shl => Some(Value::from_i32(
+                const_to_i32(left)? << (const_to_i32(right)? as u32 & 31),
+            )),
+            BinaryOp::Shr => Some(Value::from_i32(
+                const_to_i32(left)? >> (const_to_i32(right)? as u32 & 31),
+            )),
+            BinaryOp::Ushr => {
+                let shift = const_to_i32(right)? as u32 & 31;
+                Some(Value::from_i32(
+                    ((const_to_i32(left)? as u32) >> shift) as i32,
+                ))
             }
-        }
-        Opcode::Add
-        | Opcode::Sub
-        | Opcode::Mul
-        | Opcode::Div
-        | Opcode::Mod
-        | Opcode::BitAnd
-        | Opcode::BitOr
-        | Opcode::BitXor
-        | Opcode::Shl
-        | Opcode::Shr
-        | Opcode::Ushr
-        | Opcode::StrictEq
-        | Opcode::Lt
-        | Opcode::Le => {
-            check_reg3(a, b, c, max)?;
-        }
-        Opcode::AddIntImm => {
-            check_reg2(a, b, max)?;
-        }
-        Opcode::Neg | Opcode::Not => {
-            check_reg2(a, decode_bx(word) as u8, max)?;
-        }
-        Opcode::Jmp => {
-            let target = (pc as i64) + 1 + i64::from(decode_sjx(word));
-            jumps.push((pc, target));
-        }
-        Opcode::JmpIfFalse | Opcode::JmpIfTrue => {
-            check_reg(a, max)?;
-            let target = (pc as i64) + 1 + i64::from(decode_sbx(word));
-            jumps.push((pc, target));
-        }
-        Opcode::LtJmpFalse | Opcode::LeJmpFalse | Opcode::EqJmpFalse => {
-            check_reg2(a, b, max)?;
-            let target = (pc as i64) + 1 + i64::from(decode_imm8(word));
-            jumps.push((pc, target));
-        }
-        Opcode::GetPropIc | Opcode::SetPropIc => {
-            check_reg2(a, b, max)?;
-            check_index(u32::from(c), body.ics.len(), "ic")?;
-        }
-        Opcode::GetElem | Opcode::SetElem => {
-            check_reg3(a, b, c, max)?;
-        }
-        Opcode::GetGlobalIc => {
-            check_reg(a, max)?;
-            check_index(u32::from(decode_bx(word)), body.atoms.len(), "atom")?;
-        }
-        Opcode::GetUpval | Opcode::SetUpval => {
-            check_reg(a, max)?;
-            check_index(u32::from(decode_bx(word)), body.upvalues.len(), "upvalue")?;
-        }
-        Opcode::Call => {
-            check_window(a, u16::from(b) + 2, max)?;
-        }
-        Opcode::CallMethodIc => {
-            check_window(a, u16::from(b) + 2, max)?;
-            check_index(u32::from(c), body.ics.len(), "ic")?;
-        }
-        Opcode::Construct => {
-            check_window(a, u16::from(b) + 1, max)?;
-        }
-        Opcode::Return => check_reg(a, max)?,
-        Opcode::NewObject => {
-            check_reg(a, max)?;
-            if decode_bx(word) >> 14 > 3 {
-                return Err(invalid("invalid NewObject slab class"));
-            }
-        }
-        Opcode::Ext => {
-            if pc + 1 >= body.code.len() {
-                return Err(invalid("truncated Ext instruction"));
-            }
-            verify_ext(body, word, body.code[pc + 1], pc, jumps)?;
-            return Ok(pc + 2);
-        }
+            BinaryOp::BitAnd => Some(Value::from_i32(const_to_i32(left)? & const_to_i32(right)?)),
+            BinaryOp::BitOr => Some(Value::from_i32(const_to_i32(left)? | const_to_i32(right)?)),
+            BinaryOp::BitXor => Some(Value::from_i32(const_to_i32(left)? ^ const_to_i32(right)?)),
+            BinaryOp::StrictEq => Some(if a == b { Value::TRUE } else { Value::FALSE }),
+            BinaryOp::StrictNeq => Some(if a != b { Value::TRUE } else { Value::FALSE }),
+            BinaryOp::Lt => Some(if a < b { Value::TRUE } else { Value::FALSE }),
+            BinaryOp::Le => Some(if a <= b { Value::TRUE } else { Value::FALSE }),
+            BinaryOp::Gt => Some(if a > b { Value::TRUE } else { Value::FALSE }),
+            BinaryOp::Ge => Some(if a >= b { Value::TRUE } else { Value::FALSE }),
+            _ => None,
+        };
     }
-    Ok(pc + 1)
-}
-
-/// Verifies one compiled chunk's registers, indices, jumps, and handler ranges.
-pub fn verify_chunk(body: &ChunkBody) -> Result<(), crate::error::JsError> {
-    verify_chunk_inner(body).map_err(JsError::into_inner)
-}
-
-#[inline(never)]
-fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
-    if body.max_regs == 0 || body.max_regs > 256 {
-        return Err(invalid(format!(
-            "invalid max_regs {} (expected 1..=256)",
-            body.max_regs
-        )));
+    if op == BinaryOp::StrictEq {
+        return Some(if left.to_bits() == right.to_bits() {
+            Value::TRUE
+        } else {
+            Value::FALSE
+        });
     }
-    if !body.spans.is_empty() && body.spans.len() != body.code.len() {
-        return Err(invalid("span table length does not match code length"));
-    }
-    let mut boundaries: SmallVec<[u64; 4]> = SmallVec::new();
-    let words = body.code.len().div_ceil(64) + 1;
-    boundaries.resize(words, 0);
-    let mut jumps: SmallVec<[(usize, i64); 8]> = SmallVec::new();
-    let mut pc = 0usize;
-    while pc < body.code.len() {
-        boundaries[pc >> 6] |= 1u64 << (pc & 63);
-        pc = verify_instruction(body, pc, &mut jumps)?;
-    }
-    if pc != body.code.len() {
-        return Err(invalid("instruction extends past end of code"));
-    }
-    boundaries[body.code.len() >> 6] |= 1u64 << (body.code.len() & 63);
-    let is_boundary = |pc: usize| boundaries[pc >> 6] & (1u64 << (pc & 63)) != 0;
-    for (pc, target) in jumps {
-        if target < 0 || target >= body.code.len() as i64 {
-            return Err(invalid(format!(
-                "jump at pc {pc} targets {target} outside code"
-            )));
-        }
-        if !is_boundary(target as usize) {
-            return Err(invalid(format!(
-                "jump at pc {pc} targets non-instruction boundary {target}"
-            )));
-        }
-    }
-    for (index, handler) in body.handlers.iter().enumerate() {
-        let start = handler.try_start as usize;
-        let end = handler.try_end as usize;
-        let handler_pc = handler.handler_pc as usize;
-        if start > end || end > body.code.len() {
-            return Err(invalid(format!(
-                "exception handler {index} range out of bounds"
-            )));
-        }
-        if !is_boundary(start) || !is_boundary(end) {
-            return Err(invalid(format!(
-                "exception handler {index} range not on instruction boundary"
-            )));
-        }
-        if handler_pc >= body.code.len() || !is_boundary(handler_pc) {
-            return Err(invalid(format!(
-                "exception handler {index} handler_pc invalid"
-            )));
-        }
-        check_reg(handler.catch_reg, body.max_regs)?;
-    }
-    for (index, ic) in body.ics.iter().enumerate() {
-        if ic.kind() == IcKind::Polymorphic {
-            check_index(ic.slot_or_pic, body.pics.len(), "pic")?;
-        }
-        if index >= 256 {
-            return Err(invalid("inline cache table exceeds 8-bit index limit"));
-        }
-    }
-    for pic in &body.pics {
-        if pic.len as usize > pic.entries.len() {
-            return Err(invalid("pic entry length out of bounds"));
-        }
-    }
-    Ok(())
+    None
 }

@@ -52,11 +52,24 @@ pub enum Opcode {
     Return = 37,
     NewObject = 38,
     Ext = 39,
+    BitAndImm = 40,
+    BitOrImm = 41,
+    BitXorImm = 42,
+    ShlImm = 43,
+    ShrImm = 44,
+    UshrImm = 45,
+    MulImm = 46,
+    BinaryConst = 47,
+    LtJmpFalseImm = 48,
+    LeJmpFalseImm = 49,
+    EqJmpFalseImm = 50,
+    AddIntImmJmp = 51,
+    Invalid = 52,
 }
 
 impl Opcode {
     /// Total number of hot dispatch arms in `run_u32`.
-    pub const COUNT: usize = 40;
+    pub const COUNT: usize = 53;
 
     /// Decodes the opcode byte from a 32-bit instruction word.
     #[inline]
@@ -101,8 +114,68 @@ impl Opcode {
             36 => Self::Construct,
             37 => Self::Return,
             38 => Self::NewObject,
-            _ => Self::Ext,
+            39 => Self::Ext,
+            40 => Self::BitAndImm,
+            41 => Self::BitOrImm,
+            42 => Self::BitXorImm,
+            43 => Self::ShlImm,
+            44 => Self::ShrImm,
+            45 => Self::UshrImm,
+            46 => Self::MulImm,
+            47 => Self::BinaryConst,
+            48 => Self::LtJmpFalseImm,
+            49 => Self::LeJmpFalseImm,
+            50 => Self::EqJmpFalseImm,
+            51 => Self::AddIntImmJmp,
+            _ => Self::Invalid,
         }
+    }
+}
+
+/// Binary sub-opcode packed into `BinaryConst` header `c` byte.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BinaryConstOp {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Div = 3,
+    Mod = 4,
+    BitAnd = 5,
+    BitOr = 6,
+    BitXor = 7,
+    Shl = 8,
+    Shr = 9,
+    Ushr = 10,
+    StrictEq = 11,
+    Lt = 12,
+    Le = 13,
+}
+
+/// Header flag marking a `BinaryConst` whose constant is the left operand.
+pub const BINARY_CONST_LEFT: u8 = 0x80;
+
+impl BinaryConstOp {
+    /// Decodes a packed sub-opcode byte, rejecting unknown values.
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        Some(match raw {
+            0 => Self::Add,
+            1 => Self::Sub,
+            2 => Self::Mul,
+            3 => Self::Div,
+            4 => Self::Mod,
+            5 => Self::BitAnd,
+            6 => Self::BitOr,
+            7 => Self::BitXor,
+            8 => Self::Shl,
+            9 => Self::Shr,
+            10 => Self::Ushr,
+            11 => Self::StrictEq,
+            12 => Self::Lt,
+            13 => Self::Le,
+            _ => return None,
+        })
     }
 }
 

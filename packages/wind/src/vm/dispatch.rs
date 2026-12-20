@@ -5,169 +5,54 @@
 //! Slim 40-arm `u32` register bytecode interpreter.
 
 use crate::compiler::bytecode::{
-    ChunkBody, ExtOp, IcKind, InlineCache, Opcode, PrimKind, decode_a, decode_b, decode_bx,
-    decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
+    BINARY_CONST_LEFT, BinaryConstOp, ExtOp, IcKind, Opcode, PrimKind, decode_a, decode_b,
+    decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
 };
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, Value};
 
 use super::dispatch_cold::{
-    CompareVerdict, compare_fast, compare_op, compare_verdict, ext_ordered_opcode,
-    ext_strict_not_eq, fast_add, fast_bit_op, fast_get_elem, fast_mul, fast_read_upval,
-    fast_return, fast_set_elem, fast_set_prop, fast_sub, fast_write_upval, mod_op, own_inline_get,
-    strict_eq_fast,
+    BackwardOutcome, CompareVerdict, Pin, backward_slow, binary_const_slow, compare_fast,
+    compare_op, compare_verdict, ext_ordered_opcode, ext_strict_not_eq, fast_add,
+    fast_binary_const, fast_bit_imm, fast_bit_op, fast_get_elem, fast_mul, fast_mul_imm,
+    fast_read_upval, fast_return, fast_set_elem, fast_set_prop, fast_sub, fast_write_upval, mod_op,
+    own_inline_get, strict_eq_fast,
 };
 use super::{CallOutcome, OpResult, ReturnOutcome, RunStep, Vm};
 
-/// Pinned slices for the active frame, refreshed after any helper that can
-/// resize registers, allocate cells, or change the active chunk.
-#[derive(Clone, Copy)]
-pub(super) struct Pin {
-    pub(super) body: *const ChunkBody,
-    code: *const u32,
-    regs: *mut Value,
-    pub(super) cells: *mut u64,
-    pub(super) upvals: *const crate::value::UpvalId,
-    pub(super) upvals_len: u32,
-}
-
 impl Pin {
-    #[inline]
-    fn new(vm: &mut Vm, chunk: ChunkId) -> Option<Self> {
-        let mut pin = Self {
-            body: core::ptr::null(),
-            code: core::ptr::null(),
-            regs: vm.regs.as_mut_ptr(),
-            cells: vm.heap.cells.as_mut_ptr() as *mut u64,
-            upvals: core::ptr::null(),
-            upvals_len: 0,
-        };
-        if !pin.reload_chunk(vm, chunk) {
-            return None;
-        }
-        if let Some(frame) = vm.frames.last() {
-            let closure = frame.closure;
-            pin.reload_closure(vm, closure);
-        }
-        Some(pin)
-    }
-
-    #[inline]
-    pub(super) fn reload_closure(&mut self, vm: &Vm, closure: ObjectId) {
-        let base = cell_base(closure);
-        // SAFETY: the closure ObjectId comes from alloc_object cells, which
-        // never shrink; its payload word lies inside the cell.
-        let payload = unsafe { *self.cells.add((base + 2) as usize) } as u32;
-        if let Some(data) = vm.heap.closures.get_raw(payload) {
-            self.upvals = data.upvalues.as_ptr();
-            self.upvals_len = data.upvalues.len() as u32;
-        } else {
-            self.upvals = core::ptr::null();
-            self.upvals_len = 0;
-        }
-    }
-
-    #[inline]
-    pub(super) fn reload_chunk(&mut self, vm: &Vm, chunk: ChunkId) -> bool {
-        let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
+    #[cold]
+    #[inline(never)]
+    fn reload_after_exception(
+        &mut self,
+        vm: &mut Vm,
+        chunk: &mut ChunkId,
+        pc: &mut u32,
+        base: &mut usize,
+    ) -> bool {
+        let Some(frame) = vm.frames.last().copied() else {
             return false;
         };
-        let ends_in_return = body
-            .code
-            .last()
-            .is_some_and(|word| decode_op(*word) == Opcode::Return);
-        let ends_in_throw = body.code.len() >= 2 && {
-            let header = body.code[body.code.len() - 2];
-            decode_op(header) == Opcode::Ext
-                && decode_a(header) == crate::compiler::bytecode::ExtOp::Throw as u8
-        };
-        if !ends_in_return && !ends_in_throw {
+        *pc = frame.pc;
+        *chunk = frame.chunk;
+        *base = frame.reg_base as usize;
+        if !self.reload_chunk(vm, frame.chunk) {
+            exception::fetch_error(vm, frame.chunk, frame.pc);
             return false;
         }
-        self.body = body as *const ChunkBody;
-        self.code = body.code.as_ptr();
-        true
-    }
-
-    #[inline]
-    pub(super) fn reload_regs(&mut self, vm: &mut Vm) {
-        self.regs = vm.regs.as_mut_ptr();
-    }
-
-    #[inline]
-    pub(super) fn reload_cells(&mut self, vm: &mut Vm) {
-        self.cells = vm.heap.cells.as_mut_ptr() as *mut u64;
-    }
-
-    #[inline(always)]
-    pub(super) fn reg(&self, index: usize) -> Value {
-        // SAFETY: frame registers extend to reg_base + max_regs when pushed,
-        // and verify_chunk bounds every operand below max_regs.
-        unsafe { *self.regs.add(index) }
-    }
-
-    #[inline(always)]
-    pub(super) fn set_reg(&self, index: usize, value: Value) {
-        // SAFETY: frame registers extend to reg_base + max_regs when pushed,
-        // and verify_chunk bounds every operand below max_regs.
-        unsafe { *self.regs.add(index) = value }
-    }
-
-    #[inline(always)]
-    fn const_at(&self, index: u16) -> Value {
-        // SAFETY: the active frame pins the chunk body, so its consts slice
-        // stays resident; verify_chunk bounds every const index.
-        let body = unsafe { &*self.body };
-        unsafe { *body.consts.as_ptr().add(usize::from(index)) }
-    }
-
-    #[inline(always)]
-    pub(super) fn raw(&self) -> super::ic::RawView {
-        // SAFETY: the active frame pins the chunk body so its pics pointer
-        // stays valid and current while no allocating helper runs.
-        let body = unsafe { &*self.body };
-        super::ic::RawView {
-            cells: self.cells,
-            pics: body.pics.as_ptr(),
-        }
-    }
-
-    #[inline(always)]
-    fn ic_at(&self, index: u8) -> InlineCache {
-        // SAFETY: the active frame pins the chunk body, so its IC slice stays
-        // resident; verify_chunk bounds every IC index.
-        let body = unsafe { &*self.body };
-        unsafe { *body.ics.as_ptr().add(usize::from(index)) }
-    }
-
-    #[inline]
-    fn adopt(&mut self, vm: &mut Vm, chunk: ChunkId) {
-        let _ = self.reload_chunk(vm, chunk);
         self.reload_regs(vm);
         self.reload_cells(vm);
-        if let Some(frame) = vm.frames.last() {
-            let closure = frame.closure;
-            self.reload_closure(vm, closure);
-        }
+        self.reload_closure(vm, frame.closure);
+        true
     }
 }
 
 macro_rules! reload_top {
-    ($vm:expr, $pin:expr, $pc:expr, $chunk:expr, $base:expr) => {{
-        let Some(frame) = $vm.frames.last().copied() else {
-            return RunStep::Return(Value::UNDEFINED);
-        };
-        $pc = frame.pc;
-        $chunk = frame.chunk;
-        $base = frame.reg_base as usize;
-        if !$pin.reload_chunk($vm, frame.chunk) {
-            exception::fetch_error($vm, frame.chunk, frame.pc);
+    ($vm:expr, $pin:expr, $pc:expr, $chunk:expr, $base:expr) => {
+        if !$pin.reload_after_exception($vm, &mut $chunk, &mut $pc, &mut $base) {
             return RunStep::Return(Value::UNDEFINED);
         }
-        $pin.reload_regs($vm);
-        $pin.reload_cells($vm);
-        $pin.reload_closure($vm, frame.closure);
-    }};
+    };
 }
 
 macro_rules! apply_op_result {
@@ -227,30 +112,27 @@ macro_rules! backward_jump {
     ($vm:expr, $pin:expr, $instr_pc:expr, $target:expr, $pc:expr, $chunk:expr, $base:expr,
      $back_edges:expr, $threshold:expr) => {{
         let target = $target;
-        if $vm.fuel != u64::MAX {
-            $vm.fuel = $vm.fuel.saturating_sub(1);
-            if $vm.fuel == 0 {
-                match exception::fuel_exhausted($vm, $instr_pc) {
-                    OpResult::Caught => {
-                        reload_top!($vm, $pin, $pc, $chunk, $base);
-                        continue;
-                    }
-                    _ => return RunStep::Return(Value::UNDEFINED),
+        if $vm.fuel != u64::MAX || $back_edges.wrapping_add(1) >= $threshold {
+            match backward_slow(
+                $vm,
+                $instr_pc,
+                target,
+                &mut $pc,
+                &mut $back_edges,
+                &mut $threshold,
+            ) {
+                BackwardOutcome::Continue => {}
+                BackwardOutcome::Caught => {
+                    reload_top!($vm, $pin, $pc, $chunk, $base);
+                    continue;
                 }
+                BackwardOutcome::Yield => return RunStep::TierUpYield,
+                BackwardOutcome::Return => return RunStep::Return(Value::UNDEFINED),
             }
+        } else {
+            $back_edges = $back_edges.wrapping_add(1);
+            $pc = target;
         }
-        $back_edges = $back_edges.wrapping_add(1);
-        if $back_edges >= $threshold {
-            if $vm.tier_up.note_threshold() {
-                $vm.tier_up_yields = $vm.tier_up_yields.saturating_add(1);
-                let frame_index = $vm.frames.len() - 1;
-                $vm.frames[frame_index].pc = target;
-                return RunStep::TierUpYield;
-            }
-            $threshold = u32::MAX;
-            $back_edges = 0;
-        }
-        $pc = target;
     }};
 }
 
@@ -280,6 +162,37 @@ impl Pin {
     }
 }
 
+macro_rules! bit_arm {
+    ($op:ident, $vm:expr, $pin:expr, $word:expr, $reg_base:expr, $instr_pc:expr, $pc:expr,
+     $chunk:expr) => {{
+        let a = decode_a($word);
+        let left = $pin.reg($reg_base + usize::from(decode_b($word)));
+        let right = $pin.reg($reg_base + usize::from(decode_c($word)));
+        if let Some(value) = fast_bit_op(Opcode::$op, left, right) {
+            $pin.set_reg($reg_base + usize::from(a), value);
+        } else {
+            let result = super::ops::bitwise_slow($vm, Opcode::$op, left, right, $instr_pc);
+            apply_op_result!($vm, $pin, result, $pc, $chunk, $reg_base, a);
+        }
+    }};
+}
+
+macro_rules! bit_imm_arm {
+    ($op:ident, $vm:expr, $pin:expr, $word:expr, $reg_base:expr, $instr_pc:expr, $pc:expr,
+     $chunk:expr) => {{
+        let a = decode_a($word);
+        let left = $pin.reg($reg_base + usize::from(decode_b($word)));
+        let imm = i32::from(decode_c($word));
+        if let Some(value) = fast_bit_imm(Opcode::$op, left, imm) {
+            $pin.set_reg($reg_base + usize::from(a), value);
+        } else {
+            let result =
+                super::ops::bitwise_slow($vm, Opcode::$op, left, Value::from_i32(imm), $instr_pc);
+            apply_op_result!($vm, $pin, result, $pc, $chunk, $reg_base, a);
+        }
+    }};
+}
+
 macro_rules! fused_cmp_arm {
     ($vm:expr, $pin:expr, $cmp:expr, $word:expr, $instr_pc:expr, $pc:expr, $chunk:expr,
      $base:expr, $back_edges:expr, $threshold:expr) => {{
@@ -291,6 +204,42 @@ macro_rules! fused_cmp_arm {
                 let imm = i32::from(decode_imm8($word));
                 let target = ($pc as i32).wrapping_add(imm) as u32;
                 if imm < 0 {
+                    backward_jump!(
+                        $vm,
+                        $pin,
+                        $instr_pc,
+                        target,
+                        $pc,
+                        $chunk,
+                        $base,
+                        $back_edges,
+                        $threshold
+                    );
+                } else {
+                    $pc = target;
+                }
+            }
+            CompareVerdict::Caught => reload_top!($vm, $pin, $pc, $chunk, $base),
+            CompareVerdict::Unhandled => return RunStep::Return(Value::UNDEFINED),
+        }
+    }};
+}
+
+macro_rules! imm_cmp_arm {
+    ($cmp:expr, $vm:expr, $pin:expr, $word:expr, $instr_pc:expr, $pc:expr, $chunk:expr,
+     $base:expr, $back_edges:expr, $threshold:expr) => {{
+        let left = $pin.reg($base + usize::from(decode_a($word)));
+        let imm = i32::from(decode_bx($word));
+        // SAFETY: verify_chunk bounds both words of every fused compare and
+        // the active frame pins chunk code.
+        let payload = unsafe { *$pin.code.add($instr_pc as usize + 1) };
+        let delta = super::sign_extend_24(payload) as i32;
+        $pc = $instr_pc + 2;
+        match compare_verdict($vm, $cmp, left, Value::from_i32(imm), $instr_pc) {
+            CompareVerdict::Bool(true) => {}
+            CompareVerdict::Bool(false) => {
+                let target = ($pc as i32).wrapping_add(delta) as u32;
+                if delta < 0 {
                     backward_jump!(
                         $vm,
                         $pin,
@@ -386,76 +335,22 @@ impl Vm {
                     pin.set_reg(reg_base + usize::from(a), value);
                 }
                 Opcode::BitAnd => {
-                    let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
-                    if let Some(value) = fast_bit_op(Opcode::BitAnd, left, right) {
-                        pin.set_reg(reg_base + usize::from(a), value);
-                    } else {
-                        let result =
-                            super::ops::bitwise_slow(self, Opcode::BitAnd, left, right, instr_pc);
-                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
-                    }
+                    bit_arm!(BitAnd, self, pin, word, reg_base, instr_pc, pc, chunk_id);
                 }
                 Opcode::BitOr => {
-                    let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
-                    if let Some(value) = fast_bit_op(Opcode::BitOr, left, right) {
-                        pin.set_reg(reg_base + usize::from(a), value);
-                    } else {
-                        let result =
-                            super::ops::bitwise_slow(self, Opcode::BitOr, left, right, instr_pc);
-                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
-                    }
+                    bit_arm!(BitOr, self, pin, word, reg_base, instr_pc, pc, chunk_id);
                 }
                 Opcode::BitXor => {
-                    let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
-                    if let Some(value) = fast_bit_op(Opcode::BitXor, left, right) {
-                        pin.set_reg(reg_base + usize::from(a), value);
-                    } else {
-                        let result =
-                            super::ops::bitwise_slow(self, Opcode::BitXor, left, right, instr_pc);
-                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
-                    }
+                    bit_arm!(BitXor, self, pin, word, reg_base, instr_pc, pc, chunk_id);
                 }
                 Opcode::Shl => {
-                    let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
-                    if let Some(value) = fast_bit_op(Opcode::Shl, left, right) {
-                        pin.set_reg(reg_base + usize::from(a), value);
-                    } else {
-                        let result =
-                            super::ops::bitwise_slow(self, Opcode::Shl, left, right, instr_pc);
-                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
-                    }
+                    bit_arm!(Shl, self, pin, word, reg_base, instr_pc, pc, chunk_id);
                 }
                 Opcode::Shr => {
-                    let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
-                    if let Some(value) = fast_bit_op(Opcode::Shr, left, right) {
-                        pin.set_reg(reg_base + usize::from(a), value);
-                    } else {
-                        let result =
-                            super::ops::bitwise_slow(self, Opcode::Shr, left, right, instr_pc);
-                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
-                    }
+                    bit_arm!(Shr, self, pin, word, reg_base, instr_pc, pc, chunk_id);
                 }
                 Opcode::Ushr => {
-                    let a = decode_a(word);
-                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
-                    let right = pin.reg(reg_base + usize::from(decode_c(word)));
-                    if let Some(value) = fast_bit_op(Opcode::Ushr, left, right) {
-                        pin.set_reg(reg_base + usize::from(a), value);
-                    } else {
-                        let result =
-                            super::ops::bitwise_slow(self, Opcode::Ushr, left, right, instr_pc);
-                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
-                    }
+                    bit_arm!(Ushr, self, pin, word, reg_base, instr_pc, pc, chunk_id);
                 }
                 Opcode::Add => {
                     let a = decode_a(word);
@@ -886,6 +781,172 @@ impl Vm {
                     let result = super::new_object(self, decode_bx(word));
                     apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                 }
+                Opcode::BitAndImm => {
+                    bit_imm_arm!(BitAnd, self, pin, word, reg_base, instr_pc, pc, chunk_id);
+                }
+                Opcode::BitOrImm => {
+                    bit_imm_arm!(BitOr, self, pin, word, reg_base, instr_pc, pc, chunk_id);
+                }
+                Opcode::BitXorImm => {
+                    bit_imm_arm!(BitXor, self, pin, word, reg_base, instr_pc, pc, chunk_id);
+                }
+                Opcode::ShlImm => {
+                    bit_imm_arm!(Shl, self, pin, word, reg_base, instr_pc, pc, chunk_id);
+                }
+                Opcode::ShrImm => {
+                    bit_imm_arm!(Shr, self, pin, word, reg_base, instr_pc, pc, chunk_id);
+                }
+                Opcode::UshrImm => {
+                    bit_imm_arm!(Ushr, self, pin, word, reg_base, instr_pc, pc, chunk_id);
+                }
+                Opcode::MulImm => {
+                    let a = decode_a(word);
+                    let left = pin.reg(reg_base + usize::from(decode_b(word)));
+                    let imm = i32::from(decode_c(word));
+                    if let Some(value) = fast_mul_imm(left, imm) {
+                        pin.set_reg(reg_base + usize::from(a), value);
+                    } else {
+                        let result =
+                            super::ops::mul_slow(self, left, Value::from_i32(imm), instr_pc);
+                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                    }
+                }
+                Opcode::BinaryConst => {
+                    let a = decode_a(word);
+                    let b = decode_b(word);
+                    let sub = decode_c(word);
+                    // SAFETY: verify_chunk bounds both words of every
+                    // BinaryConst and the active frame pins chunk code.
+                    let payload = unsafe { *pin.code.add(instr_pc as usize + 1) };
+                    let constant = pin.const_at(payload as u16);
+                    let operand = pin.reg(reg_base + usize::from(b));
+                    let (left, right) = if sub & BINARY_CONST_LEFT != 0 {
+                        (constant, operand)
+                    } else {
+                        (operand, constant)
+                    };
+                    let spec = BinaryConstOp::from_u8(sub & !BINARY_CONST_LEFT)
+                        .unwrap_or(BinaryConstOp::Add);
+                    pc = instr_pc + 2;
+                    if let Some(value) = fast_binary_const(spec, left, right) {
+                        pin.set_reg(reg_base + usize::from(a), value);
+                    } else {
+                        let result = binary_const_slow(self, spec, left, right, instr_pc);
+                        apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                    }
+                }
+                Opcode::AddIntImmJmp => {
+                    let a = decode_a(word);
+                    let source = pin.reg(reg_base + usize::from(decode_b(word)));
+                    let imm = i32::from(decode_imm8(word));
+                    // SAFETY: verify_chunk bounds both words of every fused
+                    // increment and the active frame pins chunk code.
+                    let payload = unsafe { *pin.code.add(instr_pc as usize + 1) };
+                    let delta = super::sign_extend_24(payload) as i32;
+                    pc = instr_pc + 2;
+                    let mut did_jump = true;
+                    if source.is_i32() {
+                        let x = source.as_i32_unchecked();
+                        let value = match x.checked_add(imm) {
+                            Some(sum) => Value::from_i32(sum),
+                            None => Value::from_f64((i64::from(x) + i64::from(imm)) as f64),
+                        };
+                        pin.set_reg(reg_base + usize::from(a), value);
+                    } else {
+                        let result =
+                            super::ops::add_slow(self, source, Value::from_i32(imm), instr_pc);
+                        match result {
+                            OpResult::Value(value) => {
+                                pin.reload_regs(self);
+                                pin.reload_cells(self);
+                                pin.set_reg(reg_base + usize::from(a), value);
+                            }
+                            OpResult::Caught => {
+                                reload_top!(self, pin, pc, chunk_id, reg_base);
+                                did_jump = false;
+                            }
+                            OpResult::Unhandled => return RunStep::Return(Value::UNDEFINED),
+                        }
+                    }
+                    if did_jump {
+                        let target = (pc as i32).wrapping_add(delta) as u32;
+                        if delta < 0 {
+                            backward_jump!(
+                                self,
+                                pin,
+                                instr_pc,
+                                target,
+                                pc,
+                                chunk_id,
+                                reg_base,
+                                back_edges,
+                                tier_threshold
+                            );
+                        } else {
+                            pc = target;
+                        }
+                    }
+                }
+                Opcode::LtJmpFalseImm => {
+                    imm_cmp_arm!(
+                        Opcode::Lt,
+                        self,
+                        pin,
+                        word,
+                        instr_pc,
+                        pc,
+                        chunk_id,
+                        reg_base,
+                        back_edges,
+                        tier_threshold
+                    );
+                }
+                Opcode::LeJmpFalseImm => {
+                    imm_cmp_arm!(
+                        Opcode::Le,
+                        self,
+                        pin,
+                        word,
+                        instr_pc,
+                        pc,
+                        chunk_id,
+                        reg_base,
+                        back_edges,
+                        tier_threshold
+                    );
+                }
+                Opcode::EqJmpFalseImm => {
+                    let left = pin.reg(reg_base + usize::from(decode_a(word)));
+                    let imm = Value::from_i32(i32::from(decode_bx(word)));
+                    // SAFETY: verify_chunk bounds both words of every fused
+                    // compare and the active frame pins chunk code.
+                    let payload = unsafe { *pin.code.add(instr_pc as usize + 1) };
+                    let delta = super::sign_extend_24(payload) as i32;
+                    pc = instr_pc + 2;
+                    let equal = match strict_eq_fast(left, imm) {
+                        Some(equal) => equal,
+                        None => super::ops::strict_eq_value(self, left, imm),
+                    };
+                    if !equal {
+                        let target = (pc as i32).wrapping_add(delta) as u32;
+                        if delta < 0 {
+                            backward_jump!(
+                                self,
+                                pin,
+                                instr_pc,
+                                target,
+                                pc,
+                                chunk_id,
+                                reg_base,
+                                back_edges,
+                                tier_threshold
+                            );
+                        } else {
+                            pc = target;
+                        }
+                    }
+                }
+                Opcode::Invalid => return RunStep::Return(Value::UNDEFINED),
                 Opcode::Ext => {
                     let op_byte = decode_a(word);
                     // SAFETY: verify_chunk bounds both words of every Ext
