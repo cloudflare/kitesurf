@@ -71,6 +71,8 @@ pub(crate) struct NodeHandleMap {
     /// handle (`NO_EXTERNAL` once that one is retired), and of outlier slots.
     sparse_latest: HandleMap<u32, u32>,
     displaced: HandleMap<NodeId, u32>,
+    /// Bitset of external IDs backed by a live JS wrapper; cleared when retired.
+    wrapped_externals: Vec<u64>,
 }
 
 /// [`NodeHandleMap::seeded_versions`] in about two bits a slot: almost every
@@ -212,6 +214,7 @@ impl NodeHandleMap {
             latest_beyond: Vec::new(),
             sparse_latest: HandleMap::default(),
             displaced: HandleMap::default(),
+            wrapped_externals: Vec::new(),
         }
     }
 
@@ -298,6 +301,64 @@ impl NodeHandleMap {
         external
     }
 
+    /// Reserve `count` consecutive external handles for batched JS node creation.
+    pub(crate) fn reserve_external_ids(&mut self, count: u32) -> u32 {
+        let start = self.next_external;
+        self.next_external = self
+            .next_external
+            .checked_add(count)
+            .expect("external node handle space exhausted");
+        start
+    }
+
+    /// Record that `external` has a live JS wrapper so batched removals keep it detached.
+    #[inline]
+    pub(crate) fn mark_wrapped(&mut self, external: u32) {
+        if external >= self.next_external {
+            return;
+        }
+        let word = (external as usize) >> 6;
+        if word >= self.wrapped_externals.len() {
+            self.wrapped_externals.resize(word + 1, 0);
+        }
+        self.wrapped_externals[word] |= 1u64 << (external & 63);
+    }
+
+    #[inline]
+    fn clear_wrapped(&mut self, external: u32) {
+        if let Some(bits) = self.wrapped_externals.get_mut((external as usize) >> 6) {
+            *bits &= !(1u64 << (external & 63));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_live_wrapper(&self, id: NodeId) -> bool {
+        let Some(external) = self.existing_external(id) else {
+            return false;
+        };
+        self.wrapped_externals
+            .get((external as usize) >> 6)
+            .is_some_and(|bits| (bits & (1u64 << (external & 63))) != 0)
+    }
+
+    /// Bind a previously reserved external handle to a newly created internal node.
+    pub(crate) fn bind_reserved_external(&mut self, external: u32, internal: NodeId) -> bool {
+        if (external as usize) < self.seeded_versions.len()
+            || external >= self.next_external
+            || self.dynamic_forward.contains_key(&external)
+        {
+            return false;
+        }
+        self.dynamic_forward.insert(external, internal);
+        if let Some(previous) = self.set_latest(slot_of(internal), external) {
+            if let Some(previous_id) = self.resolve(previous) {
+                self.displaced.insert(previous_id, previous);
+            }
+        }
+        self.mark_wrapped(external);
+        true
+    }
+
     /// Make `external` the latest handle of `slot` and return the one it replaced.
     fn set_latest(&mut self, slot: usize, external: u32) -> Option<u32> {
         if slot <= self.seeded_versions.len() {
@@ -346,6 +407,7 @@ impl NodeHandleMap {
             return;
         };
         let slot = slot_of(internal);
+        self.clear_wrapped(external);
         self.forget_handle(slot, external);
         self.displaced.remove(&internal);
         self.forget_latest(slot, external);
@@ -796,6 +858,8 @@ pub struct DomHandle {
     node_handles: Rc<RefCell<NodeHandleMap>>,
     /// Flat linear-memory mirror of tree links and flags exposed to JS without Wasm crossings.
     topology: RefCell<dom::topology::TopologyTable>,
+    /// Unprefixed `id` attribute values removed by batched `set textContent`, drained by JS.
+    removed_ids_scratch: RefCell<Vec<String>>,
     /// Elements whose aria-hidden the accessibility tree dropped because they held focus. Chrome
     /// keeps such an element exposed after focus moves on, for as long as the document lives.
     pub(crate) ax_discarded_aria_hidden: RefCell<HashSet<u32>>,
@@ -1040,6 +1104,7 @@ impl DomHandle {
             doc: Rc::new(RefCell::new(doc)),
             node_handles: Rc::new(RefCell::new(node_handles)),
             topology: RefCell::new(dom::topology::TopologyTable::new()),
+            removed_ids_scratch: RefCell::new(Vec::new()),
             ax_discarded_aria_hidden: RefCell::default(),
             base_url: resolved_base,
             scripting,

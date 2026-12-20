@@ -609,6 +609,7 @@ fn attr_method_call(
     if foreign_receiver(this, nid, handle, ctx) {
         return foreign_method_call(this, nid, handle, method, args, ctx);
     }
+    ensure_valid(op, ctx);
     let name_arg = args.first().cloned().unwrap_or_default();
     let fast_name = match name_arg.as_string() {
         Some(s) if !deopted(op) && !is_special(nid) => Some(s.to_std_string_escaped()),
@@ -674,6 +675,7 @@ fn contains_method_call(
     if foreign_receiver(this, nid, handle, ctx) {
         return foreign_method_call(this, nid, handle, "contains", args, ctx);
     }
+    ensure_valid(OP_CONTAINS, ctx);
     let arg = args.first().cloned().unwrap_or_default();
     if !deopted(OP_CONTAINS) {
         if arg.is_null() || arg.is_undefined() {
@@ -1074,6 +1076,7 @@ fn query_method_call(
     if foreign_receiver(this, nid, handle, ctx) {
         return foreign_method_call(this, nid, handle, method, args, ctx);
     }
+    ensure_valid(op, ctx);
     let live = !deopted(op) && (nid == DOCUMENT_NID || !is_special(nid));
     // Only a string argument: anything else needs ToString, which can run
     // page code, and the shim's coercion and error messages own that path.

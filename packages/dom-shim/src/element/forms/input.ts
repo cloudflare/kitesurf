@@ -8,6 +8,7 @@ import type * as Idl from "../../idl/types.generated.js";
 import { dom } from "../../state.js";
 import { inputState } from "../../registries.js";
 import { markDamageNode, bumpMutationSeq } from "../../mutations/seq.js";
+import { enqueueSetCheckboxChecked, isWriteBatchEnabled } from "../../write-batch.js";
 import {
   fileInputFiles,
   setInputFiles,
@@ -191,11 +192,17 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     if (s.checkedDirty && s.checked === bool) return;
     s.checkedDirty = true;
     s.checked = bool;
-    try {
-      dom.setCheckboxChecked(this._id, bool);
-    } catch {}
-    markDamageNode(this._id);
-    bumpMutationSeq();
+    if (isWriteBatchEnabled()) {
+      enqueueSetCheckboxChecked(this._id, bool);
+      markDamageNode(this._id);
+      bumpMutationSeq("style");
+    } else {
+      try {
+        dom.setCheckboxChecked(this._id, bool);
+      } catch {}
+      markDamageNode(this._id);
+      bumpMutationSeq();
+    }
     if (bool && inputTypeOf(this) === "radio") {
       const name = this.getAttribute("name");
       if (name) {
@@ -412,9 +419,13 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     if (type !== "checkbox" && type !== "radio") return;
     const state = inputState.get(this._id);
     const checked = state?.checkedDirty ? !!state.checked : value !== null;
-    try {
-      dom.setCheckboxChecked(this._id, checked);
-    } catch {}
+    if (isWriteBatchEnabled()) {
+      enqueueSetCheckboxChecked(this._id, checked);
+    } else {
+      try {
+        dom.setCheckboxChecked(this._id, checked);
+      } catch {}
+    }
     if (checked && !state?.checkedDirty && type === "radio") {
       const name = this.getAttribute("name");
       if (name) uncheckSiblingRadios(this, name);

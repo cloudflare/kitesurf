@@ -405,11 +405,16 @@ function runIteratorPreRemove(removedNode: Idl.Node | null): void {
   for (const ref of live) nodeIterators.push(ref);
 }
 
+function hasActiveIterators(): boolean {
+  return nodeIterators.length > 0;
+}
+
 export {
   NodeFilter,
   TreeWalker,
   NodeIterator,
   traversalFilterThrow,
+  hasActiveIterators,
   runIteratorPreRemove,
   nextInSubtree,
   prevInSubtree,

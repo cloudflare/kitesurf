@@ -465,6 +465,37 @@ export function nodePeek(nodeId: number): NodeBase | null {
   return nodePeekFn ? nodePeekFn(nodeId) : null;
 }
 
+// Direct wrapper constructors for batched node creation, bypassing nodeIdentity Wasm reads.
+let mintHtmlElementFn: ((nodeId: number, localName: string) => Element) | null = null;
+let mintTextNodeFn: ((nodeId: number, data: string) => TextNode) | null = null;
+let mintCommentNodeFn: ((nodeId: number, data: string) => CommentNode) | null = null;
+let mintFragmentNodeFn: ((nodeId: number) => DocumentFragmentImpl) | null = null;
+
+export function setFreshNodeMinters(minters: {
+  element: (nodeId: number, localName: string) => Element;
+  text: (nodeId: number, data: string) => TextNode;
+  comment: (nodeId: number, data: string) => CommentNode;
+  fragment: (nodeId: number) => DocumentFragmentImpl;
+}): void {
+  mintHtmlElementFn = minters.element;
+  mintTextNodeFn = minters.text;
+  mintCommentNodeFn = minters.comment;
+  mintFragmentNodeFn = minters.fragment;
+}
+
+export function mintFreshHtmlElement(nodeId: number, localName: string): Element {
+  return mintHtmlElementFn!(nodeId, localName);
+}
+export function mintFreshTextNode(nodeId: number, data: string): TextNode {
+  return mintTextNodeFn!(nodeId, data);
+}
+export function mintFreshCommentNode(nodeId: number, data: string): CommentNode {
+  return mintCommentNodeFn!(nodeId, data);
+}
+export function mintFreshFragmentNode(nodeId: number): DocumentFragmentImpl {
+  return mintFragmentNodeFn!(nodeId);
+}
+
 export type NodeListSeqKey = "mutationSeq" | "childSeq";
 type MakeNodeList = <T extends NodeBase>(
   getList: () => T[],

@@ -694,6 +694,25 @@ impl TopologyTable {
         }
     }
 
+    /// Marks dirty if inserting `child` can trigger flush-time `<select>` label syncs.
+    pub(crate) fn note_insert_dirty_if_select(
+        &mut self,
+        doc: &BaseDocument,
+        child: NodeId,
+    ) -> bool {
+        let has_select_in_child = if self.has_select {
+            subtree_contains_select(doc, child)
+        } else {
+            doc.get_node(child).is_some_and(is_select_node)
+        };
+        if has_select_in_child {
+            self.has_select = true;
+            self.mark_dirty();
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn on_drop(&mut self, root_ext: u32, dropped_exts: &[u32]) {
         if self.dirty {
             return;

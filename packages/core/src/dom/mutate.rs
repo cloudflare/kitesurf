@@ -843,6 +843,507 @@ impl DomHandle {
             .map(|doc| doc.style_text_epoch)
             .unwrap_or(0)
     }
+
+    /// Reserve consecutive external node IDs so JS can batch node creation and wiring.
+    #[wasm_bindgen(js_name = "reserveNodeIds")]
+    pub fn reserve_node_ids(&self, count: u32) -> u32 {
+        let clamped = count.clamp(1, MAX_RESERVE_NODE_IDS);
+        let mut node_handles = self.node_handles.borrow_mut();
+        let start = node_handles.reserve_external_ids(clamped);
+        drop(node_handles);
+        start
+    }
+
+    /// Drain unprefixed `id` attribute values removed by batched `set textContent` ops.
+    #[wasm_bindgen(js_name = "takeRemovedIds")]
+    pub fn take_removed_ids(&self) -> Vec<String> {
+        let mut ids = self.removed_ids_scratch.borrow_mut();
+        let out = std::mem::take(&mut *ids);
+        drop(ids);
+        out
+    }
+
+    /// Decode and apply a flat binary command buffer of DOM writes in one crossing.
+    /// Bitmask: 1 = mutated, 2 = removed node had `id`, 4 = borrow busy, 8 = decode error.
+    #[wasm_bindgen(js_name = "applyBinaryOps")]
+    pub fn apply_binary_ops(&self, data: &[u8]) -> u32 {
+        self.apply_binary_ops_inner(data)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn apply_binary_ops_inner(&self, data: &[u8]) -> u32 {
+        if data.is_empty() {
+            return 0;
+        }
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return BATCH_FLAG_BORROW_BUSY;
+        };
+        let Ok(mut node_handles) = self.node_handles.try_borrow_mut() else {
+            return BATCH_FLAG_BORROW_BUSY;
+        };
+        let Ok(mut template_contents) = self.template_contents.try_borrow_mut() else {
+            return BATCH_FLAG_BORROW_BUSY;
+        };
+        let Ok(mut topo) = self.topology.try_borrow_mut() else {
+            return BATCH_FLAG_BORROW_BUSY;
+        };
+        let mut mutr = doc.mutate();
+        let mut reader = BinReader::new(data);
+        let mut stack: Vec<NodeId> = Vec::new();
+        let mut removed_ids: Vec<String> = Vec::new();
+        let mut flags: u32 = 0;
+
+        while let Some(op) = reader.read_u8() {
+            let mut ctx = BinaryBatchCtx {
+                mutr: &mut mutr,
+                node_handles: &mut node_handles,
+                template_contents: &mut template_contents,
+                topo: &mut topo,
+                stack: &mut stack,
+                removed_ids: &mut removed_ids,
+            };
+            let Some(op_flags) = apply_binary_op(op, &mut reader, &mut ctx) else {
+                flags |= BATCH_FLAG_DECODE_ERROR;
+                break;
+            };
+            flags |= op_flags;
+        }
+
+        let tree_len_before_drop = mutr.doc.tree().len();
+        drop(mutr);
+        if !topo.is_dirty() && doc.tree().len() != tree_len_before_drop {
+            topo.mark_dirty();
+        }
+        drop(topo);
+        drop(template_contents);
+        drop(node_handles);
+        drop(doc);
+        if !removed_ids.is_empty() {
+            let mut scratch = self.removed_ids_scratch.borrow_mut();
+            scratch.extend(removed_ids);
+            drop(scratch);
+            flags |= BATCH_FLAG_REMOVED_ID;
+        }
+        if (flags & BATCH_FLAG_MUTATED) != 0 {
+            self.layout_dirty.set(true);
+        }
+        flags
+    }
+}
+
+const MAX_RESERVE_NODE_IDS: u32 = 4096;
+const BATCH_FLAG_MUTATED: u32 = 1;
+const BATCH_FLAG_REMOVED_ID: u32 = 2;
+const BATCH_FLAG_BORROW_BUSY: u32 = 4;
+const BATCH_FLAG_DECODE_ERROR: u32 = 8;
+
+const BIN_OP_CREATE_ELEMENT: u8 = 1;
+const BIN_OP_CREATE_TEXT: u8 = 2;
+const BIN_OP_CREATE_COMMENT: u8 = 3;
+const BIN_OP_SET_ATTR: u8 = 4;
+const BIN_OP_REMOVE_ATTR: u8 = 5;
+const BIN_OP_SET_NODE_TEXT: u8 = 6;
+const BIN_OP_SET_TEXT_CONTENT: u8 = 7;
+const BIN_OP_APPEND_CHILD: u8 = 8;
+const BIN_OP_INSERT_BEFORE: u8 = 9;
+const BIN_OP_REMOVE_NODE: u8 = 10;
+const BIN_OP_REPLACE_CHILD: u8 = 11;
+const BIN_OP_SET_CHECKBOX_CHECKED: u8 = 12;
+const BIN_OP_MARK_WRAPPED_BATCH: u8 = 13;
+
+struct BinaryBatchCtx<'a, 'doc> {
+    mutr: &'a mut blitz_dom::DocumentMutator<'doc>,
+    node_handles: &'a mut NodeHandleMap,
+    template_contents: &'a mut crate::dom::tree::TemplateContents,
+    topo: &'a mut crate::dom::topology::TopologyTable,
+    stack: &'a mut Vec<NodeId>,
+    removed_ids: &'a mut Vec<String>,
+}
+
+struct BinReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    #[inline]
+    fn read_u8(&mut self) -> Option<u8> {
+        let b = *self.bytes.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    #[inline]
+    fn read_u32(&mut self) -> Option<u32> {
+        let end = self.pos.checked_add(4)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    #[inline]
+    fn read_str(&mut self) -> Option<&'a str> {
+        let len = self.read_u32()? as usize;
+        let end = self.pos.checked_add(len)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        std::str::from_utf8(slice).ok()
+    }
+}
+
+fn inspect_removed_subtree(
+    doc: &BaseDocument,
+    node_handles: &NodeHandleMap,
+    template_contents: &crate::dom::tree::TemplateContents,
+    root: NodeId,
+    removed_ids: &mut Vec<String>,
+    stack: &mut Vec<NodeId>,
+) -> bool {
+    let mut keep_detached = false;
+    stack.clear();
+    stack.push(root);
+    while let Some(id) = stack.pop() {
+        if !keep_detached
+            && (template_contents.contains_key(&id) || node_handles.has_live_wrapper(id))
+        {
+            keep_detached = true;
+        }
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        if let Some(id_val) = node_unprefixed_id(node) {
+            removed_ids.push(id_val.to_string());
+        }
+        if !node.children().is_empty() {
+            stack.extend(node.children().iter());
+        }
+    }
+    keep_detached
+}
+
+fn node_unprefixed_id(node: &blitz_dom::Node) -> Option<&str> {
+    let elem = node.element_data()?;
+    elem.attrs
+        .iter()
+        .find(|a| a.prefix().is_none() && a.name.local == local_name!("id") && !a.value.is_empty())
+        .map(|a| a.value.as_str())
+}
+
+fn apply_binary_set_text_content(ctx: &mut BinaryBatchCtx<'_, '_>, nid: NodeId, text: &str) -> u32 {
+    let Some(has_children) = ctx.mutr.doc.get_node(nid).map(|n| !n.children().is_empty()) else {
+        return 0;
+    };
+    let mut flags = if has_children || !text.is_empty() {
+        BATCH_FLAG_MUTATED
+    } else {
+        0
+    };
+    if has_children {
+        let before_ids = ctx.removed_ids.len();
+        let child_ids = ctx.mutr.child_ids(nid);
+        for cid in child_ids {
+            let keep_detached = inspect_removed_subtree(
+                &*ctx.mutr.doc,
+                ctx.node_handles,
+                ctx.template_contents,
+                cid,
+                ctx.removed_ids,
+                ctx.stack,
+            );
+            if keep_detached {
+                ctx.mutr.remove_node(cid);
+            } else {
+                ctx.mutr.remove_and_drop_node_with(cid, &mut |dropped| {
+                    ctx.node_handles.retire(dropped);
+                    ctx.template_contents.remove(&dropped);
+                });
+            }
+        }
+        if ctx.removed_ids.len() > before_ids {
+            flags |= BATCH_FLAG_REMOVED_ID;
+        }
+    }
+    if !text.is_empty() {
+        let tid = ctx.mutr.create_text_node(text);
+        ctx.mutr.append_children(nid, &[tid]);
+    }
+    flags
+}
+
+fn apply_binary_append(ctx: &mut BinaryBatchCtx<'_, '_>, parent_ext: u32, child_ext: u32) -> u32 {
+    let (Some(parent), Some(child)) = (
+        ctx.node_handles.resolve(parent_ext),
+        ctx.node_handles.resolve(child_ext),
+    ) else {
+        return 0;
+    };
+    if !ctx
+        .mutr
+        .doc
+        .get_node(parent)
+        .is_some_and(|n| n.can_have_children())
+        || ctx.mutr.doc.get_node(child).is_none()
+    {
+        return 0;
+    }
+    if ctx.mutr.doc.get_node(child).and_then(|n| n.parent_id()) == Some(parent) {
+        ctx.mutr.remove_node(child);
+    }
+    ctx.mutr.append_children(parent, &[child]);
+    if !ctx.topo.is_dirty() && !ctx.topo.note_insert_dirty_if_select(&*ctx.mutr.doc, child) {
+        let expected = ctx
+            .mutr
+            .doc
+            .get_node(parent)
+            .map_or(0, |n| n.children().len()) as u32;
+        ctx.topo.on_append(parent_ext, child_ext, expected);
+    }
+    BATCH_FLAG_MUTATED
+}
+
+fn apply_binary_insert_before(
+    ctx: &mut BinaryBatchCtx<'_, '_>,
+    parent_ext: u32,
+    child_ext: u32,
+    ref_ext: u32,
+) -> u32 {
+    let (Some(parent), Some(child)) = (
+        ctx.node_handles.resolve(parent_ext),
+        ctx.node_handles.resolve(child_ext),
+    ) else {
+        return 0;
+    };
+    let ref_nid = (ref_ext != 0)
+        .then(|| ctx.node_handles.resolve(ref_ext))
+        .flatten();
+    if !ctx
+        .mutr
+        .doc
+        .get_node(parent)
+        .is_some_and(|n| n.can_have_children())
+        || ctx.mutr.doc.get_node(child).is_none()
+        || (ref_ext != 0 && ref_nid.is_none_or(|id| ctx.mutr.doc.get_node(id).is_none()))
+    {
+        return 0;
+    }
+    if ctx.mutr.doc.get_node(child).and_then(|n| n.parent_id()) == Some(parent) {
+        ctx.mutr.remove_node(child);
+    }
+    if let Some(anchor) = ref_nid {
+        ctx.mutr.insert_nodes_before(anchor, &[child]);
+    } else {
+        ctx.mutr.append_children(parent, &[child]);
+    }
+    if !ctx.topo.is_dirty() && !ctx.topo.note_insert_dirty_if_select(&*ctx.mutr.doc, child) {
+        let expected = ctx
+            .mutr
+            .doc
+            .get_node(parent)
+            .map_or(0, |n| n.children().len()) as u32;
+        ctx.topo
+            .on_insert_before(parent_ext, child_ext, ref_ext, expected);
+    }
+    BATCH_FLAG_MUTATED
+}
+
+fn apply_binary_op(
+    op: u8,
+    reader: &mut BinReader<'_>,
+    ctx: &mut BinaryBatchCtx<'_, '_>,
+) -> Option<u32> {
+    match op {
+        BIN_OP_CREATE_ELEMENT => {
+            let ext_id = reader.read_u32()?;
+            let tag = reader.read_str()?;
+            let qname = QualName::new(None, ns!(html), LocalName::from(tag));
+            let nid = ctx.mutr.create_element(qname, Vec::new());
+            if !ctx.node_handles.bind_reserved_external(ext_id, nid) {
+                return None;
+            }
+            if let Some(node) = ctx.mutr.doc.get_node(nid) {
+                ctx.topo.on_create(ext_id, node);
+            } else if !ctx.topo.is_dirty() {
+                ctx.topo.mark_dirty();
+            }
+            Some(0)
+        }
+        BIN_OP_CREATE_TEXT => {
+            let ext_id = reader.read_u32()?;
+            let text = reader.read_str()?;
+            let nid = ctx.mutr.create_text_node(text);
+            if !ctx.node_handles.bind_reserved_external(ext_id, nid) {
+                return None;
+            }
+            if !ctx.topo.is_dirty() {
+                if let Some(node) = ctx.mutr.doc.get_node(nid) {
+                    ctx.topo.on_create(ext_id, node);
+                } else {
+                    ctx.topo.mark_dirty();
+                }
+            }
+            Some(0)
+        }
+        BIN_OP_CREATE_COMMENT => {
+            let ext_id = reader.read_u32()?;
+            let text = reader.read_str()?;
+            let nid = ctx.mutr.create_comment_node(text);
+            if !ctx.node_handles.bind_reserved_external(ext_id, nid) {
+                return None;
+            }
+            if !ctx.topo.is_dirty() {
+                if let Some(node) = ctx.mutr.doc.get_node(nid) {
+                    ctx.topo.on_create(ext_id, node);
+                } else {
+                    ctx.topo.mark_dirty();
+                }
+            }
+            Some(0)
+        }
+        BIN_OP_SET_ATTR => {
+            let ext_id = reader.read_u32()?;
+            let name = reader.read_str()?;
+            let value = reader.read_str()?;
+            let Some(nid) = ctx.node_handles.resolve(ext_id) else {
+                return Some(0);
+            };
+            if ctx.mutr.doc.get_node(nid).is_none() {
+                return Some(0);
+            }
+            let qname = attr_name_for_key(&*ctx.mutr.doc, nid, name);
+            ctx.mutr.set_attribute(nid, qname, value);
+            if !ctx.topo.is_dirty() {
+                if let Some(node) = ctx.mutr.doc.get_node(nid) {
+                    ctx.topo.on_refresh_flags(ext_id, node);
+                } else {
+                    ctx.topo.mark_dirty();
+                }
+            }
+            Some(BATCH_FLAG_MUTATED)
+        }
+        BIN_OP_REMOVE_ATTR => {
+            let ext_id = reader.read_u32()?;
+            let name = reader.read_str()?;
+            let Some(nid) = ctx.node_handles.resolve(ext_id) else {
+                return Some(0);
+            };
+            if ctx.mutr.doc.get_node(nid).is_none() {
+                return Some(0);
+            }
+            let qname = attr_name_for_key(&*ctx.mutr.doc, nid, name);
+            ctx.mutr.clear_attribute(nid, qname);
+            if !ctx.topo.is_dirty() {
+                if let Some(node) = ctx.mutr.doc.get_node(nid) {
+                    ctx.topo.on_refresh_flags(ext_id, node);
+                } else {
+                    ctx.topo.mark_dirty();
+                }
+            }
+            Some(BATCH_FLAG_MUTATED)
+        }
+        BIN_OP_SET_NODE_TEXT => {
+            let ext_id = reader.read_u32()?;
+            let text = reader.read_str()?;
+            let Some(nid) = ctx.node_handles.resolve(ext_id) else {
+                return Some(0);
+            };
+            let is_text = matches!(
+                ctx.mutr.doc.get_node(nid).map(|n| &n.data),
+                Some(NodeData::Text(_))
+            );
+            if is_text {
+                ctx.mutr.set_node_text(nid, text);
+                return Some(BATCH_FLAG_MUTATED);
+            }
+            ctx.topo.mark_dirty();
+            Some(apply_binary_set_text_content(ctx, nid, text))
+        }
+        BIN_OP_SET_TEXT_CONTENT => {
+            let ext_id = reader.read_u32()?;
+            let text = reader.read_str()?;
+            let Some(nid) = ctx.node_handles.resolve(ext_id) else {
+                return Some(0);
+            };
+            ctx.topo.mark_dirty();
+            Some(apply_binary_set_text_content(ctx, nid, text))
+        }
+        BIN_OP_APPEND_CHILD => {
+            let parent_ext = reader.read_u32()?;
+            let child_ext = reader.read_u32()?;
+            Some(apply_binary_append(ctx, parent_ext, child_ext))
+        }
+        BIN_OP_INSERT_BEFORE => {
+            let parent_ext = reader.read_u32()?;
+            let child_ext = reader.read_u32()?;
+            let ref_ext = reader.read_u32()?;
+            Some(apply_binary_insert_before(
+                ctx, parent_ext, child_ext, ref_ext,
+            ))
+        }
+        BIN_OP_REMOVE_NODE => {
+            let ext_id = reader.read_u32()?;
+            let Some(nid) = ctx.node_handles.resolve(ext_id) else {
+                return Some(0);
+            };
+            if ctx.mutr.doc.get_node(nid).is_none() {
+                return Some(0);
+            }
+            ctx.mutr.remove_node(nid);
+            ctx.topo.on_remove(ext_id);
+            Some(BATCH_FLAG_MUTATED)
+        }
+        BIN_OP_REPLACE_CHILD => {
+            let new_ext = reader.read_u32()?;
+            let old_ext = reader.read_u32()?;
+            let (Some(new_nid), Some(old_nid)) = (
+                ctx.node_handles.resolve(new_ext),
+                ctx.node_handles.resolve(old_ext),
+            ) else {
+                return Some(0);
+            };
+            if ctx.mutr.doc.get_node(new_nid).is_none() || ctx.mutr.doc.get_node(old_nid).is_none()
+            {
+                return Some(0);
+            }
+            ctx.mutr.replace_node_with(old_nid, &[new_nid]);
+            if !ctx.topo.is_dirty()
+                && !ctx
+                    .topo
+                    .note_insert_dirty_if_select(&*ctx.mutr.doc, new_nid)
+            {
+                ctx.topo.on_replace(new_ext, old_ext);
+            }
+            Some(BATCH_FLAG_MUTATED)
+        }
+        BIN_OP_SET_CHECKBOX_CHECKED => {
+            let ext_id = reader.read_u32()?;
+            let checked = reader.read_u8()? != 0;
+            let Some(nid) = ctx.node_handles.resolve(ext_id) else {
+                return Some(0);
+            };
+            if crate::dom::input::set_checkbox_checked_on_doc(ctx.mutr.doc, nid, checked) {
+                Some(BATCH_FLAG_MUTATED)
+            } else {
+                Some(0)
+            }
+        }
+        BIN_OP_MARK_WRAPPED_BATCH => {
+            let count = reader.read_u32()? as usize;
+            let remaining = reader.bytes.len().saturating_sub(reader.pos);
+            if count.checked_mul(4).is_none_or(|bytes| bytes > remaining) {
+                return None;
+            }
+            for _ in 0..count {
+                let ext_id = reader.read_u32()?;
+                ctx.node_handles.mark_wrapped(ext_id);
+            }
+            Some(0)
+        }
+        _ => None,
+    }
 }
 
 impl DomHandle {
@@ -855,5 +1356,97 @@ impl DomHandle {
                 doc.get_node(template).is_some() && doc.get_node(contents).is_some()
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod binary_batch_tests {
+    use super::*;
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    #[test]
+    fn apply_binary_ops_reports_borrow_busy_and_decode_error() {
+        let dom = DomHandle::new(
+            "<!doctype html><html><body><div id=\"box\"></div></body></html>",
+            "https://example.test/",
+        );
+        let box_id = dom.query_selector("#box").unwrap() as u32;
+        let mut valid = Vec::new();
+        valid.push(BIN_OP_SET_ATTR);
+        valid.extend_from_slice(&box_id.to_le_bytes());
+        push_str(&mut valid, "data-k");
+        push_str(&mut valid, "v");
+
+        // Holding an active borrow returns BATCH_FLAG_BORROW_BUSY without mutating.
+        let held = dom.doc.borrow();
+        let busy_flags = dom.apply_binary_ops(&valid);
+        drop(held);
+        assert_eq!(busy_flags, BATCH_FLAG_BORROW_BUSY);
+        assert_eq!(dom.query_selector("[data-k='v']").unwrap(), -1);
+
+        // Retrying after the borrow drops applies the batch normally.
+        let ok_flags = dom.apply_binary_ops(&valid);
+        assert_eq!(ok_flags, BATCH_FLAG_MUTATED);
+        assert_eq!(dom.query_selector("[data-k='v']").unwrap(), box_id as i32);
+
+        // Unknown opcode and truncated op both set BATCH_FLAG_DECODE_ERROR.
+        assert_ne!(dom.apply_binary_ops(&[255]) & BATCH_FLAG_DECODE_ERROR, 0);
+        assert_ne!(
+            dom.apply_binary_ops(&[BIN_OP_SET_ATTR, 1, 2]) & BATCH_FLAG_DECODE_ERROR,
+            0
+        );
+    }
+
+    #[test]
+    fn binary_set_text_content_drops_unwrapped_children_and_records_removed_ids() {
+        let dom = DomHandle::new(
+            "<!doctype html><html><body><div id=\"box\"><span id=\"kept\">a</span><span id=\"gone\">b</span></div></body></html>",
+            "https://example.test/",
+        );
+        let box_id = dom.query_selector("#box").unwrap() as u32;
+        let kept = dom.query_selector("#kept").unwrap() as u32;
+        let gone = dom.query_selector("#gone").unwrap() as u32;
+
+        // Mark only #kept as having a live JS wrapper; #gone is seeded but unwrapped.
+        let mut buf = Vec::new();
+        buf.push(BIN_OP_MARK_WRAPPED_BATCH);
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&kept.to_le_bytes());
+        buf.push(BIN_OP_SET_TEXT_CONTENT);
+        buf.extend_from_slice(&box_id.to_le_bytes());
+        push_str(&mut buf, "new");
+        let flags = dom.apply_binary_ops(&buf);
+        assert_eq!(flags, BATCH_FLAG_MUTATED | BATCH_FLAG_REMOVED_ID);
+        // #kept stays detached for its live wrapper; #gone is retired and freed.
+        assert!(dom.resolve_node_id(kept).is_some());
+        assert!(dom.resolve_node_id(gone).is_none());
+        let mut removed = dom.take_removed_ids();
+        removed.sort();
+        assert_eq!(removed, vec!["gone".to_string(), "kept".to_string()]);
+        assert!(dom.take_removed_ids().is_empty());
+        assert_eq!(dom.text_content(box_id), "new");
+    }
+
+    #[test]
+    fn binary_set_checkbox_checked_under_shadow_root_does_not_panic() {
+        let dom = DomHandle::new(
+            "<!doctype html><html><body><div id=\"host\"></div></body></html>",
+            "https://example.test/",
+        );
+        let host = dom.query_selector("#host").unwrap() as u32;
+        let sr = dom.attach_shadow(host, "open") as u32;
+        let radio = dom.create_element("input");
+        assert!(dom.set_attribute(radio, "type", "radio"));
+        assert!(dom.append_child_node(sr, radio));
+
+        let mut buf = Vec::new();
+        buf.push(BIN_OP_SET_CHECKBOX_CHECKED);
+        buf.extend_from_slice(&radio.to_le_bytes());
+        buf.push(1);
+        assert_eq!(dom.apply_binary_ops(&buf), BATCH_FLAG_MUTATED);
     }
 }

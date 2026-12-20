@@ -229,6 +229,7 @@ function forEachMatchingTransientSource(
   targetId: number,
   visit: (source: ObserverRegistration) => void,
 ): void {
+  if (transientSourcesByTarget.size === 0) return;
   let cur = targetId;
   let safety = 0;
   while (safety <= OBSERVER_ANCESTOR_HOP_LIMIT) {

@@ -88,6 +88,7 @@ import {
   attrNs,
   attrInstances,
   childrenCache,
+  liveWrapper,
 } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
 import {
@@ -134,6 +135,9 @@ import {
 } from "../events/event.js";
 import {
   NodeBase,
+  SUBTREE_HAS_ID,
+  markNodeSubtreeUnknown,
+  propagateSubtreeFlags,
   isTemplateElement,
   ensureTemplateContent,
   subtreeHasCachedWrapper,
@@ -142,6 +146,11 @@ import {
   releaseAttr,
   stampOwnerDocument,
 } from "../node-base.js";
+import {
+  enqueueRemoveAttribute,
+  enqueueSetAttribute,
+  isWriteBatchEnabled,
+} from "../write-batch.js";
 import type { DetachedDocument } from "../document.js";
 import type { HTMLFormElement } from "./forms/form.js";
 import { StylePropertyMap, makeComputedStyleMap } from "../css-typed-om.js";
@@ -235,7 +244,7 @@ function syncParsedAttributeNamespaces(
 }
 
 // The attribute list of every attribute-less element; never mutated (frozen to keep it so).
-const NO_ATTRIBUTES: string[] = [];
+export const NO_ATTRIBUTES: string[] = [];
 Object.freeze(NO_ATTRIBUTES);
 
 // wasm receives UTF-8, so a lone UTF-16 surrogate in an attribute value reaches the
@@ -364,7 +373,11 @@ export function parseFragmentInContext(
     dom.appendChildNode(fragment._id, kid);
   }
   dom.dropNode(contextId);
-  if (kids.length > 0) bumpMutationSeq();
+  if (kids.length > 0) {
+    const w = liveWrapper(fragment._id);
+    if (w) markNodeSubtreeUnknown(w);
+    bumpMutationSeq();
+  }
   syncCheckedFromAttrs(fragment);
 }
 
@@ -1276,32 +1289,85 @@ class Element extends NodeBase implements Idl.Element {
       mutationObserverCount() === 0 && !customAttributeHook ? null : this.getAttribute(finalName);
     const needsResanitize = ksAttrNeedsResanitize(this, finalName);
     const oldInputType = needsResanitize && finalName === "type" ? inputTypeOf(this) : null;
+    const curAttrSeq = ksState().attrSeq | 0;
+    const prevMutSeq = ksState().mutationSeq | 0;
+    const flatBefore =
+      !attrNs.has(this._id) && this._attrFlatCache !== null && this._attrFlatCacheSeq === curAttrSeq
+        ? this._attrFlatCache
+        : null;
     this._attrFlatCache = null;
     const strValue = String(value);
-    recordExactAttribute(this, finalName, strValue);
-    ensureDomAttrFns();
-    if (domSetAttr) {
-      // The old name has to be read before the write; the deferred path updates it in recordOp.
-      const previousId = finalName === "id" ? namedGlobalIdOf(this._id) : null;
-      if (domSetAttr(this._id, finalName, strValue)) {
-        bumpMutationSeq({ attribute: finalName, node: this._id });
-        if (finalName === "id") updateNamedGlobal(previousId, strValue);
-        if (ksInternals.cdpDomActive) {
-          cdpMutations.push({
-            kind: "attributeModified",
-            nodeId: this._id,
-            name: finalName,
-            value: strValue,
-          });
+    let nextFlat: string[] | null = null;
+    if (flatBefore !== null) {
+      if (flatBefore === NO_ATTRIBUTES) {
+        nextFlat = [finalName, strValue];
+      } else {
+        let updated = false;
+        for (let i = 0; i < flatBefore.length; i += 2) {
+          if (flatBefore[i] === finalName) {
+            flatBefore[i + 1] = strValue;
+            updated = true;
+            break;
+          }
         }
+        if (!updated) flatBefore.push(finalName, strValue);
+        nextFlat = flatBefore;
+      }
+    }
+    recordExactAttribute(this, finalName, strValue);
+    if (finalName === "id") propagateSubtreeFlags(this, SUBTREE_HAS_ID);
+    let applied = false;
+    if (isWriteBatchEnabled()) {
+      const previousId = finalName === "id" ? namedGlobalIdOf(this._id) : null;
+      enqueueSetAttribute(this._id, finalName, strValue);
+      applied = true;
+      bumpMutationSeq({ attribute: finalName, node: this._id });
+      if (finalName === "id") updateNamedGlobal(previousId, strValue);
+      if (ksInternals.cdpDomActive) {
+        cdpMutations.push({
+          kind: "attributeModified",
+          nodeId: this._id,
+          name: finalName,
+          value: strValue,
+        });
       }
     } else {
-      recordOp({
-        kind: "setAttribute",
-        node: this._id,
-        name: finalName,
-        value: strValue,
-      });
+      ensureDomAttrFns();
+      if (domSetAttr) {
+        // The old name has to be read before the write; the deferred path updates it in recordOp.
+        const previousId = finalName === "id" ? namedGlobalIdOf(this._id) : null;
+        if (domSetAttr(this._id, finalName, strValue)) {
+          applied = true;
+          bumpMutationSeq({ attribute: finalName, node: this._id });
+          if (finalName === "id") updateNamedGlobal(previousId, strValue);
+          if (ksInternals.cdpDomActive) {
+            cdpMutations.push({
+              kind: "attributeModified",
+              nodeId: this._id,
+              name: finalName,
+              value: strValue,
+            });
+          }
+        }
+      } else {
+        recordOp({
+          kind: "setAttribute",
+          node: this._id,
+          name: finalName,
+          value: strValue,
+        });
+        applied = true;
+      }
+    }
+    if (
+      applied &&
+      nextFlat !== null &&
+      (ksState().attrSeq | 0) === curAttrSeq &&
+      (ksState().mutationSeq | 0) === prevMutSeq + 1
+    ) {
+      this._attrFlatCache = nextFlat;
+      this._attrFlatCacheSeq = curAttrSeq;
+      rememberAttrFlatCache(this);
     }
     recordAttributeMutation(this._id, finalName, null, oldValue);
     if (clearsExplicitElementRef(finalName)) clearExplicitElement(this, finalName);
@@ -1395,27 +1461,73 @@ class Element extends NodeBase implements Idl.Element {
             return null;
           })();
     if (nsMap) nsMap.delete(wasmKey);
-    this._attrFlatCache = null;
-    ensureDomAttrFns();
-    if (domRemoveAttr) {
-      const previousId = wasmKey === "id" ? namedGlobalIdOf(this._id) : null;
-      if (domRemoveAttr(this._id, wasmKey)) {
-        bumpMutationSeq({ attribute: wasmKey, node: this._id });
-        if (wasmKey === "id") updateNamedGlobal(previousId, null);
-        if (ksInternals.cdpDomActive) {
-          cdpMutations.push({
-            kind: "attributeRemoved",
-            nodeId: this._id,
-            name: wasmKey,
-          });
+    const curAttrSeq = ksState().attrSeq | 0;
+    const prevMutSeq = ksState().mutationSeq | 0;
+    let nextFlat: string[] | null = null;
+    if (
+      !attrNs.has(this._id) &&
+      this._attrFlatCache !== null &&
+      this._attrFlatCacheSeq === curAttrSeq &&
+      this._attrFlatCache !== NO_ATTRIBUTES
+    ) {
+      const arr = this._attrFlatCache;
+      for (let i = 0; i < arr.length; i += 2) {
+        if (arr[i] === wasmKey) {
+          arr.splice(i, 2);
+          break;
         }
       }
+      nextFlat = arr.length === 0 ? NO_ATTRIBUTES : arr;
+    }
+    this._attrFlatCache = null;
+    let applied = false;
+    if (isWriteBatchEnabled()) {
+      const previousId = wasmKey === "id" ? namedGlobalIdOf(this._id) : null;
+      enqueueRemoveAttribute(this._id, wasmKey);
+      applied = true;
+      bumpMutationSeq({ attribute: wasmKey, node: this._id });
+      if (wasmKey === "id") updateNamedGlobal(previousId, null);
+      if (ksInternals.cdpDomActive) {
+        cdpMutations.push({
+          kind: "attributeRemoved",
+          nodeId: this._id,
+          name: wasmKey,
+        });
+      }
     } else {
-      recordOp({
-        kind: "removeAttribute",
-        node: this._id,
-        name: wasmKey,
-      });
+      ensureDomAttrFns();
+      if (domRemoveAttr) {
+        const previousId = wasmKey === "id" ? namedGlobalIdOf(this._id) : null;
+        if (domRemoveAttr(this._id, wasmKey)) {
+          applied = true;
+          bumpMutationSeq({ attribute: wasmKey, node: this._id });
+          if (wasmKey === "id") updateNamedGlobal(previousId, null);
+          if (ksInternals.cdpDomActive) {
+            cdpMutations.push({
+              kind: "attributeRemoved",
+              nodeId: this._id,
+              name: wasmKey,
+            });
+          }
+        }
+      } else {
+        recordOp({
+          kind: "removeAttribute",
+          node: this._id,
+          name: wasmKey,
+        });
+        applied = true;
+      }
+    }
+    if (
+      applied &&
+      nextFlat !== null &&
+      (ksState().attrSeq | 0) === curAttrSeq &&
+      (ksState().mutationSeq | 0) === prevMutSeq + 1
+    ) {
+      this._attrFlatCache = nextFlat;
+      this._attrFlatCacheSeq = curAttrSeq;
+      if (nextFlat.length > 0) rememberAttrFlatCache(this);
     }
     const exposedName = removingNs ? removingNs.qname : lookup;
     const exposedNs = removingNs ? removingNs.ns : null;
@@ -1996,6 +2108,7 @@ class Element extends NodeBase implements Idl.Element {
       dom.insertBeforeNode(parent._id, k._id, refId);
       installConnectedNamedGlobals(k._id);
     }
+    if (moved.length > 0) markNodeSubtreeUnknown(parent);
     const removedSelfId = this._id;
     runIteratorPreRemove(this);
     try {

@@ -5,6 +5,15 @@
 // Zero-copy linear-memory reader over DomHandle's paged DOM topology table.
 
 import { dom, opts, registerDocumentResetHook } from "./state.js";
+import {
+  flushPendingAttrWrite,
+  flushPendingSubtreeAttrWrites,
+  flushPendingTreeWrites,
+  hasPendingParentClear,
+  hasPendingSubtreeIdWrites,
+  hasPendingTreeWrites,
+  lookupPendingParent,
+} from "./write-batch.js";
 
 const NativeUint32Array = Uint32Array;
 const nativeReflectApply = Reflect.apply;
@@ -175,6 +184,7 @@ function noteFastPathHit(): void {
 }
 
 function getTopo(): Uint32Array | null {
+  flushPendingTreeWrites();
   if (
     topoHdr !== null &&
     topoHdr.byteLength !== 0 &&
@@ -200,8 +210,8 @@ function getTopo(): Uint32Array | null {
   return refreshTopo();
 }
 
-/** Returns the cached view only when already clean in wasm (never triggers a rebuild). */
-function getTopoIfClean(): Uint32Array | null {
+/** Returns the cached view only when already clean in wasm, without flushing tree writes. */
+function getTopoIfCleanNoFlush(): Uint32Array | null {
   if (
     topoHdr !== null &&
     topoHdr.byteLength !== 0 &&
@@ -217,6 +227,12 @@ function getTopoIfClean(): Uint32Array | null {
   const hdr = ensureHeader();
   if (hdr === null || hdr.length <= HDR_EPOCH || hdr[HDR_EPOCH] === 0) return null;
   return refreshTopo();
+}
+
+/** Returns the cached view only when already clean in wasm (never triggers a rebuild). */
+function getTopoIfClean(): Uint32Array | null {
+  flushPendingTreeWrites();
+  return getTopoIfCleanNoFlush();
 }
 
 /** Whether the document has had any shadow roots attached, or null on fallback. */
@@ -245,12 +261,17 @@ function decodeLink(v: number): number {
 
 export function topoParentId(id: number): number {
   if (id < 0) return -1;
-  const topo = getTopo();
+  const pending = lookupPendingParent(id);
+  if (pending !== undefined) return pending;
+  const pendingTree = hasPendingTreeWrites();
+  const topo = pendingTree ? getTopoIfCleanNoFlush() : getTopo();
   const dir = topoDir;
   if (topo === null || dir === null) return TOPO_FALLBACK;
   const base = liveBase(dir, topo, id);
   if (base < 0) return TOPO_FALLBACK;
-  return decodeLink(topo[base + OFF_PARENT]);
+  const parent = decodeLink(topo[base + OFF_PARENT]);
+  if (pendingTree && parent >= 0 && hasPendingParentClear(parent)) return -1;
+  return parent;
 }
 
 /** Reads `parentId` from linear memory, falling back to `dom.parentId` if unavailable. */
@@ -445,7 +466,8 @@ export function topoElementChildIds(id: number): number[] | null {
 
 export function topoHasId(id: number): boolean | null {
   if (id < 0) return null;
-  const topo = getTopoIfClean();
+  flushPendingAttrWrite(id);
+  const topo = getTopoIfCleanNoFlush();
   const dir = topoDir;
   if (topo === null || dir === null) return null;
   const base = liveBase(dir, topo, id);
@@ -455,7 +477,8 @@ export function topoHasId(id: number): boolean | null {
 
 export function topoHasAttrs(id: number): boolean | null {
   if (id < 0) return null;
-  const topo = getTopoIfClean();
+  flushPendingAttrWrite(id);
+  const topo = getTopoIfCleanNoFlush();
   const dir = topoDir;
   if (topo === null || dir === null) return null;
   const base = liveBase(dir, topo, id);
@@ -469,7 +492,36 @@ export function topoIsInclusiveAncestor(
   maxHops = 4096,
 ): boolean | null {
   if (ancestorId < 0 || nodeId < 0) return false;
-  const topo = getTopoIfClean();
+  if (ancestorId === nodeId) return true;
+  if (hasPendingTreeWrites()) {
+    let topo: Uint32Array | null = null;
+    let dir: Uint32Array | null = null;
+    let checkedTopo = false;
+    let cur = nodeId;
+    for (let hops = 0; hops < maxHops; hops++) {
+      if (cur === ancestorId) return true;
+      const pending = lookupPendingParent(cur);
+      if (pending !== undefined) {
+        if (pending < 0 || pending === cur) return false;
+        cur = pending;
+        continue;
+      }
+      if (!checkedTopo) {
+        checkedTopo = true;
+        topo = getTopoIfCleanNoFlush();
+        dir = topoDir;
+      }
+      if (topo === null || dir === null) return null;
+      const base = liveBase(dir, topo, cur);
+      if (base < 0) return null;
+      const parent = topo[base + OFF_PARENT];
+      if (parent === TOPO_UNMINTED) return null;
+      if (parent === TOPO_NONE || parent === cur || hasPendingParentClear(parent)) return false;
+      cur = parent;
+    }
+    return false;
+  }
+  const topo = getTopoIfCleanNoFlush();
   const dir = topoDir;
   if (topo === null || dir === null) return null;
   const ancBase = liveBase(dir, topo, ancestorId);
@@ -523,9 +575,34 @@ function pushChildrenForward(
   return true;
 }
 
+/** Whether any strict descendant of `rootId` has an unprefixed `id`, or null on fallback. */
+export function topoSubtreeHasAnyId(rootId: number): boolean | null {
+  if (rootId < 0 || hasPendingSubtreeIdWrites()) return null;
+  const topo = getTopoIfCleanNoFlush();
+  const dir = topoDir;
+  if (topo === null || dir === null) return null;
+  const rootBase = liveBase(dir, topo, rootId);
+  if (rootBase < 0) return null;
+  if (topo[rootBase + OFF_CHILD_ELEM_COUNT] === 0) return false;
+  const stack: number[] = [];
+  if (!pushChildrenForward(dir, topo, rootBase, stack)) return null;
+  while (stack.length > 0) {
+    const id = stack.pop();
+    if (id === undefined) break;
+    const base = liveBase(dir, topo, id);
+    if (base < 0) return null;
+    if ((topo[base + OFF_FLAGS] & FLAG_HAS_ID) !== 0) return true;
+    if (topo[base + OFF_CHILD_ELEM_COUNT] > 0 && !pushChildrenForward(dir, topo, base, stack)) {
+      return null;
+    }
+  }
+  return false;
+}
+
 /** Strict descendants of `rootId` with a non-empty unprefixed `id`, in preorder. */
 export function topoSubtreeIdNodes(rootId: number): number[] | null {
   if (rootId < 0) return null;
+  flushPendingSubtreeAttrWrites();
   const topo = getTopoIfClean();
   const dir = topoDir;
   if (topo === null || dir === null) return null;

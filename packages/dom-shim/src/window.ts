@@ -1761,6 +1761,22 @@ export function forgetCapturedNamedGlobals(names: readonly string[]): void {
   for (const name of names) forgetNamedGlobal(name);
 }
 
+// Drops named globals for the exact ids removed inside a batched textContent write.
+export function pruneNamedGlobals(removedIds: readonly string[]): void {
+  const props = namedProperties;
+  if (props === null || props.count === 0) return;
+  for (let i = 0; i < removedIds.length; i++) {
+    const name = removedIds[i];
+    if (origHasOwnProperty.call(props.object, name)) {
+      forgetNamedGlobal(name);
+    }
+  }
+}
+
+export function hasInstalledNamedGlobals(): boolean {
+  return namedProperties !== null && namedProperties.count > 0;
+}
+
 // An id write: the old name may have lost its last owner, and the new one becomes visible.
 // `idAttributeOf` reports no id for an empty value, so "" and null both mean "no id".
 export function updateNamedGlobal(previousId: string | null, nextId: string | null): void {
