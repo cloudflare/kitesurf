@@ -83,108 +83,138 @@ pub fn collapse_whitespace_into(
         *map = tmp.source_map;
         return is_bidi_control_only(&out_text[start_len..]);
     }
-    if input.is_ascii() {
-        collapse_ascii_no_map(input.as_bytes(), mode, trim_leading_space, out_text);
-        return false;
-    }
-    collapse_unicode_no_map(input, mode, trim_leading_space, out_text);
+    collapse_no_map(input, mode, trim_leading_space, out_text);
     is_bidi_control_only(&out_text[start_len..])
 }
 
-fn collapse_ascii_no_map(
-    bytes: &[u8],
-    mode: WhiteSpaceMode,
-    trim_leading_space: bool,
-    out: &mut String,
-) {
-    let start_len = out.len();
-    out.reserve(bytes.len());
+fn collapse_no_map(input: &str, mode: WhiteSpaceMode, trim_leading_space: bool, out: &mut String) {
+    out.reserve(input.len());
     if !mode.collapses_spaces() {
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b == b'\r' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    i += 1;
-                }
-                out.push('\n');
-            } else {
-                out.push(b as char);
-            }
-            i += 1;
-        }
+        copy_preserving_newlines(input, out);
         return;
     }
-    let preserve_nl = mode.preserves_newlines();
-    let mut pending = false;
+    if mode.preserves_newlines() {
+        collapse_preserving_newlines(input, trim_leading_space, out);
+        return;
+    }
+    collapse_single_line(input, trim_leading_space, out);
+}
+
+fn copy_preserving_newlines(input: &str, out: &mut String) {
+    let bytes = input.as_bytes();
+    let mut run_start = 0;
     let mut i = 0;
     while i < bytes.len() {
-        let mut b = bytes[i];
-        if b == b'\r' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                i += 1;
-            }
-            b = b'\n';
+        if bytes[i] != b'\r' {
+            i += 1;
+            continue;
         }
-        if b == b'\n' && preserve_nl {
-            if pending && !(trim_leading_space && out.len() == start_len) {
-                out.push(' ');
-            }
-            pending = false;
-            out.push('\n');
-        } else if matches!(b, b' ' | b'\t' | b'\n') {
-            pending = true;
+        out.push_str(&input[run_start..i]);
+        out.push('\n');
+        if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            i += 2;
         } else {
-            if pending && !(trim_leading_space && out.len() == start_len) {
-                out.push(' ');
-            }
-            pending = false;
-            out.push(b as char);
+            i += 1;
         }
+        run_start = i;
+    }
+    out.push_str(&input[run_start..]);
+}
+
+fn collapse_single_line(input: &str, trim_leading_space: bool, out: &mut String) {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len && is_ascii_whitespace_byte(bytes[i]) {
         i += 1;
     }
-    if pending && !(trim_leading_space && out.len() == start_len) {
+    if i > 0 && !trim_leading_space {
+        out.push(' ');
+    }
+    while i < len {
+        let run_start = i;
+        while i < len {
+            let b = bytes[i];
+            if !is_ascii_whitespace_byte(b) {
+                i += 1;
+                continue;
+            }
+            if b == b' ' && i + 1 < len && !is_ascii_whitespace_byte(bytes[i + 1]) {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        out.push_str(&input[run_start..i]);
+        if i == len {
+            break;
+        }
+        while i < len && is_ascii_whitespace_byte(bytes[i]) {
+            i += 1;
+        }
         out.push(' ');
     }
 }
 
-fn collapse_unicode_no_map(
-    input: &str,
-    mode: WhiteSpaceMode,
-    trim_leading_space: bool,
-    out: &mut String,
-) {
+fn collapse_preserving_newlines(input: &str, trim_leading_space: bool, out: &mut String) {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
     let start_len = out.len();
-    out.reserve(input.len());
-    let mut chars = input.char_indices().peekable();
-    if !mode.collapses_spaces() {
-        while let Some((_, ch)) = next_normalized_char(&mut chars) {
-            out.push(ch);
+    let mut pending = false;
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\r' || b == b'\n' {
+            if b == b'\r' && i + 1 < len && bytes[i + 1] == b'\n' {
+                i += 1;
+            }
+            flush_pending_space_text(out, start_len, trim_leading_space, &mut pending);
+            out.push('\n');
+            i += 1;
+            continue;
         }
+        if b == b' ' || b == b'\t' {
+            pending = true;
+            i += 1;
+            continue;
+        }
+        flush_pending_space_text(out, start_len, trim_leading_space, &mut pending);
+        let run_start = i;
+        while i < len {
+            let c = bytes[i];
+            if !is_ascii_whitespace_byte(c) {
+                i += 1;
+                continue;
+            }
+            if c == b' ' && i + 1 < len && !is_ascii_whitespace_byte(bytes[i + 1]) {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        out.push_str(&input[run_start..i]);
+    }
+    flush_pending_space_text(out, start_len, trim_leading_space, &mut pending);
+}
+
+fn flush_pending_space_text(
+    out: &mut String,
+    start_len: usize,
+    trim_leading_space: bool,
+    pending: &mut bool,
+) {
+    if !*pending {
         return;
     }
-    let preserve_nl = mode.preserves_newlines();
-    let mut pending = false;
-    while let Some((_, ch)) = next_normalized_char(&mut chars) {
-        if ch == '\n' && preserve_nl {
-            if pending && !(trim_leading_space && out.len() == start_len) {
-                out.push(' ');
-            }
-            pending = false;
-            out.push('\n');
-        } else if is_collapsible_space(ch) {
-            pending = true;
-        } else {
-            if pending && !(trim_leading_space && out.len() == start_len) {
-                out.push(' ');
-            }
-            pending = false;
-            out.push(ch);
-        }
-    }
-    if pending && !(trim_leading_space && out.len() == start_len) {
+    *pending = false;
+    if !(trim_leading_space && out.len() == start_len) {
         out.push(' ');
     }
+}
+
+#[inline]
+fn is_ascii_whitespace_byte(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }
 
 /// Apply CSS Text 3 white-space collapsing to `input`.
@@ -334,7 +364,7 @@ pub fn resolve_bidi_runs_into(text: &str, base_rtl: bool, out: &mut Vec<BidiRun>
     if text.is_empty() {
         return;
     }
-    if text.is_ascii() && !base_rtl {
+    if !base_rtl && is_trivially_ltr(text) {
         out.push(BidiRun {
             start: 0,
             end: saturating_u32(text.len()),
@@ -345,6 +375,28 @@ pub fn resolve_bidi_runs_into(text: &str, base_rtl: bool, out: &mut Vec<BidiRun>
     let base_level = if base_rtl { Level::rtl() } else { Level::ltr() };
     let bidi = BidiInfo::new(text, Some(base_level));
     runs_from_levels_into(&bidi.levels, text.len(), out);
+}
+
+/// True when every scalar has an LTR-neutral or LTR bidi class under level 0.
+fn is_trivially_ltr(text: &str) -> bool {
+    if text.is_ascii() {
+        return true;
+    }
+    !text.chars().any(char_may_trigger_bidi)
+}
+
+/// Conservative superset of scalars whose bidi class can affect LTR resolution.
+fn char_may_trigger_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0590}'..='\u{08FF}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FB1D}'..='\u{FEFF}'
+            | '\u{10800}'..='\u{10FFF}'
+            | '\u{1E800}'..='\u{1EFFF}'
+    )
 }
 
 /// Resolve UAX #9 bidi runs for `text` under the requested base direction.
@@ -519,9 +571,11 @@ fn saturating_u32(value: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        collapse_whitespace, grapheme_boundaries, line_break_opportunities, next_tab_stop,
-        resolve_bidi_runs, visual_reorder_levels, BidiRun, BreakOpportunity, WhiteSpaceMode,
+        char_may_trigger_bidi, collapse_whitespace, collapse_whitespace_into, grapheme_boundaries,
+        is_trivially_ltr, line_break_opportunities, next_tab_stop, resolve_bidi_runs,
+        resolve_bidi_runs_into, visual_reorder_levels, BidiRun, BreakOpportunity, WhiteSpaceMode,
     };
+    use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 
     fn run(start: u32, end: u32, level: u8) -> BidiRun {
         BidiRun { start, end, level }
@@ -600,6 +654,92 @@ mod tests {
     }
 
     #[test]
+    fn collapse_whitespace_into_matches_mapped_modes() {
+        let modes = [
+            WhiteSpaceMode::Normal,
+            WhiteSpaceMode::Nowrap,
+            WhiteSpaceMode::Pre,
+            WhiteSpaceMode::PreWrap,
+            WhiteSpaceMode::PreLine,
+            WhiteSpaceMode::BreakSpaces,
+        ];
+        let inputs = [
+            "",
+            " ",
+            "   ",
+            "\t",
+            "\t \t",
+            "\n",
+            "\r",
+            "\r\n",
+            "\n\n",
+            "\r\n\r\n",
+            "a",
+            " a",
+            "a ",
+            " a ",
+            "  a  b  ",
+            "a  b",
+            "a\tb",
+            "a \t b",
+            "a\nb",
+            "a \n b",
+            "a\r\nb",
+            "a\rb",
+            "a\r\n\r\nb",
+            "a\rb\r\nc\n",
+            "The quick brown fox jumps over the lazy dog",
+            "The quick brown fox jumps over the lazy dog  ",
+            "  The quick brown fox jumps over the lazy dog",
+            "one two  three\tfour\nfive\r\nsix",
+            "é",
+            "é  x",
+            "é x ",
+            "café naïve",
+            "é\t\u{a0} x",
+            "a\u{a0}b",
+            "a\u{2000}b",
+            "a\u{a0}  \u{2000} b",
+            "你好世界",
+            "你好  世界",
+            "你好\t世界\r\n",
+            "emoji 👨‍👩‍👧 test",
+            "\u{200E}\u{2066}\u{2069}",
+            "\u{202E}\u{202C}",
+            "a\u{200E} b",
+            "\u{a0}",
+            " \u{a0} ",
+            "x\r",
+            "\r x",
+            "  \r\n  x  \r\n  ",
+        ];
+        for &input in &inputs {
+            for mode in modes {
+                for trim in [true, false] {
+                    let mut out = String::new();
+                    let bidi = collapse_whitespace_into(input, mode, trim, &mut out, None);
+                    let expected = collapse_reference(input, mode, trim);
+                    assert_eq!(out, expected, "{input:?} {mode:?} trim={trim}");
+                    assert_eq!(
+                        bidi,
+                        !expected.is_empty() && expected.chars().all(super::is_bidi_control),
+                        "{input:?} {mode:?} trim={trim}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn collapse_reference(input: &str, mode: WhiteSpaceMode, trim: bool) -> String {
+        let mut padded = String::with_capacity(input.len() + 1);
+        padded.push_str(input);
+        padded.push('X');
+        let mut text = collapse_whitespace(&padded, mode, trim).text;
+        text.pop();
+        text
+    }
+
+    #[test]
     fn source_map_tracks_collapsed_bytes() {
         let out = collapse_whitespace("  a\r\n\tb", WhiteSpaceMode::Normal, true);
         assert_eq!(out.text, "a b");
@@ -634,6 +774,66 @@ mod tests {
         assert_eq!(resolve_bidi_runs("", false), Vec::new());
         assert_eq!(resolve_bidi_runs("hello world", false), vec![run(0, 11, 0)]);
         assert_eq!(resolve_bidi_runs("hello", true), vec![run(0, 5, 2)]);
+    }
+
+    #[test]
+    fn char_may_trigger_bidi_covers_every_rtl_and_control_class() {
+        let mut missing = Vec::new();
+        for code in 0..=0x10FFFFu32 {
+            let Some(c) = char::from_u32(code) else {
+                continue;
+            };
+            let triggers = matches!(
+                bidi_class(c),
+                BidiClass::R
+                    | BidiClass::AL
+                    | BidiClass::AN
+                    | BidiClass::RLE
+                    | BidiClass::LRE
+                    | BidiClass::RLO
+                    | BidiClass::LRO
+                    | BidiClass::RLI
+                    | BidiClass::LRI
+                    | BidiClass::FSI
+                    | BidiClass::PDF
+                    | BidiClass::PDI
+            );
+            if triggers && !char_may_trigger_bidi(c) {
+                missing.push(c);
+            }
+        }
+        assert!(missing.is_empty(), "uncovered scalars: {missing:?}");
+    }
+
+    #[test]
+    fn trivially_ltr_matches_bidi_info_levels() {
+        let samples = [
+            "hello world",
+            "123 456",
+            "\u{a0}—–“”§…",
+            "caf\u{e9} na\u{ef}ve",
+            "你好世界",
+            "emoji 👨‍👩‍👧\u{200d} test",
+            "line\nbreak\n",
+            "soft\u{ad}hyphen",
+            "\u{2028}sep\u{2029}",
+            "a\u{200e}b",
+        ];
+        for text in samples {
+            assert!(is_trivially_ltr(text), "{text:?}");
+            let bidi = BidiInfo::new(text, Some(Level::ltr()));
+            assert!(
+                bidi.levels.iter().all(|level| level.number() == 0),
+                "{text:?}: {:?}",
+                bidi.levels
+            );
+            let mut runs = Vec::new();
+            resolve_bidi_runs_into(text, false, &mut runs);
+            assert_eq!(runs, vec![run(0, text.len() as u32, 0)], "{text:?}");
+        }
+        for text in ["אבג", "مرحبا", "abc אבג", "\u{202e}abc", "\u{2066}abc"] {
+            assert!(!is_trivially_ltr(text), "{text:?}");
+        }
     }
 
     #[test]

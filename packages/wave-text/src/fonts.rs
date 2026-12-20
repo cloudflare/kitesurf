@@ -269,9 +269,15 @@ impl FontRegistry {
         if self.fonts.is_empty() {
             return None;
         }
+        if self.fonts.len() == 1
+            && families.is_empty()
+            && self.generic_families[generic as usize].is_none()
+        {
+            return FontId::from_index(0);
+        }
         families
             .iter()
-            .find_map(|family| self.best_in_family(&family.to_lowercase(), weight, style, ch))
+            .find_map(|family| self.best_in_family(family, weight, style, ch))
             .or_else(|| {
                 let name = self.generic_families[generic as usize].as_deref()?;
                 self.best_in_family(name, weight, style, ch)
@@ -326,7 +332,7 @@ impl FontRegistry {
 
     fn best_in_family(
         &self,
-        family_lower: &str,
+        family: &str,
         weight: f32,
         style: FontStyle,
         ch: Option<char>,
@@ -334,7 +340,9 @@ impl FontRegistry {
         self.fonts
             .iter()
             .enumerate()
-            .filter(|(_, font)| font.family_lower == family_lower && font.covers_char(ch))
+            .filter(|(_, font)| {
+                font.family_lower.eq_ignore_ascii_case(family) && font.covers_char(ch)
+            })
             .map(|(index, font)| {
                 (
                     index,
