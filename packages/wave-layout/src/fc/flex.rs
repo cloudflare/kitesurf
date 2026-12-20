@@ -4,6 +4,10 @@
 
 //! CSS Flexbox sizing, wrapping, alignment, and fragment placement.
 
+use std::cell::{Cell, RefCell};
+
+use rustc_hash::FxHashMap;
+
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
 use crate::fc::block::solve_auto_margins;
@@ -22,6 +26,33 @@ use crate::{BoxId, FragmentId};
 type Ctx<'a> = LayoutCtx<'a>;
 type E4 = [f32; 4];
 const EPS: f32 = 1e-4;
+
+thread_local! {
+    static FLEX_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static FLEX_PROBE_HEIGHTS: RefCell<FxHashMap<(BoxId, u32, u32, u32), f32>> =
+        RefCell::new(FxHashMap::default());
+}
+
+struct FlexDepthGuard;
+
+impl FlexDepthGuard {
+    fn enter() -> Self {
+        FLEX_DEPTH.with(|depth| {
+            let value = depth.get();
+            if value == 0 {
+                FLEX_PROBE_HEIGHTS.with(|cache| cache.borrow_mut().clear());
+            }
+            depth.set(value.saturating_add(1));
+        });
+        Self
+    }
+}
+
+impl Drop for FlexDepthGuard {
+    fn drop(&mut self) {
+        FLEX_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
 
 #[rustfmt::skip]
 #[derive(Clone, Copy, Debug)]
@@ -120,6 +151,7 @@ fn non_pct_box(value: LengthPctAuto, basis: Option<f32>, pb: f32, sizing: BoxSiz
 /// Lay out a flex container and its in-flow children into fragments.
 #[rustfmt::skip]
 pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -> FragmentId {
+    let _flex_depth = FlexDepthGuard::enter();
     let boxes = ctx.boxes;
     let Some(container) = boxes.get(box_id) else { return ctx.layout_child(box_id, space, &mut ExclusionSpace::new()) };
     let style = boxes.style_by_id(container.style_id);
@@ -666,6 +698,15 @@ mod helpers {
         }
     }
     pub(super) fn probe_border_height(ctx: &mut Ctx<'_>, child: BoxId, cs: &ConstraintSpace) -> f32 {
+        let key = (
+            child,
+            cs.available.inline.to_bits(),
+            cs.pct_inline.map_or(u32::MAX, f32::to_bits),
+            cs.pct_block.map_or(u32::MAX, f32::to_bits),
+        );
+        if let Some(height) = FLEX_PROBE_HEIGHTS.with(|cache| cache.borrow().get(&key).copied()) {
+            return height;
+        }
         let mark = ctx.fragments.mark();
         let oof_mark = ctx.oof_candidates.len();
         let prev_suppress = ctx.suppress_cache;
@@ -676,6 +717,9 @@ mod helpers {
         ctx.fragments.rollback(mark);
         ctx.oof_candidates.truncate(oof_mark);
         ctx.suppress_cache = prev_suppress;
+        FLEX_PROBE_HEIGHTS.with(|cache| {
+            cache.borrow_mut().insert(key, height);
+        });
         height
     }
     pub(super) fn oof_static_position(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, content_block: f32, origin_pad: [f32; 2]) -> OofStaticPosition {
@@ -950,7 +994,9 @@ mod tests {
             });
         }
         let leaf = child_box(&mut tree, parent, style! { width: p(200.0), height: p(10.0) });
+        let started = std::time::Instant::now();
         let (frags, frag_root) = layout(&tree, root);
+        assert!(started.elapsed().as_millis() < 200, "took {:?}", started.elapsed());
         at(&frags, frag_root, root, (0.0, 0.0, 200.0, 10.0));
         at(&frags, frag_root, leaf, (0.0, 0.0, 200.0, 10.0));
     }
