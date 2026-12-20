@@ -298,9 +298,20 @@ pub(super) fn ab_slice(
     let start = norm_rel(vm, arg(args, 0), total, 0)?;
     let end = norm_rel(vm, arg(args, 1), total, total)?.max(start);
     let data = buffer_ref(vm, id)?;
-    let bytes = data.bytes[start as usize..end as usize].to_vec();
+    if data.detached {
+        return Err(te("detached ArrayBuffer"));
+    }
+    let new_len = end - start;
+    let mut bytes = vec![0u8; new_len as usize];
+    let avail = data.bytes.len();
+    let copy_start = (start as usize).min(avail);
+    let copy_end = (end as usize).min(avail);
+    if copy_end > copy_start {
+        let count = copy_end - copy_start;
+        bytes[..count].copy_from_slice(&data.bytes[copy_start..copy_end]);
+    }
     let proto = vm.intrinsics.array_buffer_proto;
-    let id = alloc_buffer_parts(vm, bytes, end - start, false, false, false, proto);
+    let id = alloc_buffer_parts(vm, bytes, new_len, false, false, false, proto);
     Ok(Value::from_object(id))
 }
 
